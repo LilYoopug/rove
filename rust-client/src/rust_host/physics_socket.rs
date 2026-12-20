@@ -159,6 +159,17 @@ impl Rail {
         }
         // Solve the six impulse rows together: even a pure slide motor
         // produces torque if either socket is off-center.
+        if !Self::solve_rows(&mut a, &mut b, r, t, axes, |matrix| rail_impulse(matrix,rhs,caps,stops)) {
+            return;
+        }
+        let shift = scale3(sub3(offset,travel),sum.recip());
+        a.finish(shift);
+        b.finish(scale3(shift,-1.));
+    }
+
+    fn solve_rows(a: &mut End, b: &mut End, r: [f64; 3], t: [f64; 3], axes: [[f64; 3]; 6],
+        solve: impl FnOnce([[f64; 6]; 6]) -> Option<[f64; 6]>) -> bool {
+        let sum = a.inv_mass + b.inv_mass;
         let mut matrix = [[0.;6];6];
         for (j,n) in axes.into_iter().enumerate() {
             let (push,turn) = if j<3 {(n,[0.;3])} else {([0.;3],n)};
@@ -169,26 +180,19 @@ impl Rail {
                 matrix[i][j] = dot3(axes[i],if i<3 {dv} else {add3(wa,wb)});
             }
         }
-        let Some(j) = rail_impulse(matrix,rhs,caps,stops) else { return };
+        let Some(j) = solve(matrix) else { return false };
         let combine = |i:usize|add3(scale3(axes[i],j[i]),add3(scale3(axes[i+1],j[i+1]),scale3(axes[i+2],j[i+2])));
         let (push,turn) = (combine(0),combine(3));
         a.linear = sub3(a.linear,scale3(push,a.inv_mass));
         b.linear = add3(b.linear,scale3(push,b.inv_mass));
         a.spin = sub3(a.spin,a.response(add3(turn,cross3(r,push))));
         b.spin = add3(b.spin,b.response(add3(turn,cross3(t,push))));
-        let shift = scale3(sub3(offset,travel),sum.recip());
-        a.finish(shift);
-        b.finish(scale3(shift,-1.));
+        true
     }
 }
 
-// Eliminate the four locked directions first. The remaining 2x2
-// slide/twist system can use the existing bounded motor solver.
-fn rail_impulse(mut m:[[f64;6];6],mut rhs:[f64;6],caps:[f64;6],
-    stops:[(Option<AngularStop>,f64);2]) -> Option<[f64;6]> {
-    let requested = [rhs[0],rhs[3]];
-    let locked = [1,2,4,5];
-    for k in locked {
+fn eliminate_locked(m: &mut [[f64; 6]; 6], rhs: &mut [f64; 6], locked: &[usize]) -> Option<()> {
+    for &k in locked {
         let pivot = m[k][k];
         if !(pivot>0.) { return None; }
         for x in &mut m[k] { *x /= pivot; }
@@ -200,6 +204,16 @@ fn rail_impulse(mut m:[[f64;6];6],mut rhs:[f64;6],caps:[f64;6],
             rhs[i] -= factor*rhs[k];
         }
     }
+    Some(())
+}
+
+// Eliminate the four locked directions first. The remaining 2x2
+// slide/twist system can use the existing bounded motor solver.
+fn rail_impulse(mut m:[[f64;6];6],mut rhs:[f64;6],caps:[f64;6],
+    stops:[(Option<AngularStop>,f64);2]) -> Option<[f64;6]> {
+    let requested = [rhs[0],rhs[3]];
+    let locked = [1,2,4,5];
+    eliminate_locked(&mut m, &mut rhs, &locked)?;
     let response = [[m[0][0],m[0][3],0.],[m[3][0],m[3][3],0.],[0.,0.,1.]];
     let bias = [requested[0]-rhs[0],requested[1]-rhs[3]];
     // Try free motion, each stop alone, then both. A stop can supply
@@ -315,8 +329,51 @@ impl Socket {
         true
     }
 
+    // Eliminate the pin and transverse spin before asking the motor for
+    // a speed change. This includes momentum carried by both lever arms.
+    fn pair_hinge(self, a: &mut End, b: &mut End, h: f64, motor: Option<&HingeSpin>) -> bool {
+        let (r, t) = (a.arm(), b.arm());
+        if r == [0.; 3] && t == [0.; 3] { return false; }
+        let (fa, fb) = (a.frame(), b.frame());
+        let x = col0(&fa);
+        if len3(sub3(x, col0(&fb))) > 1e-8 { return false; }
+        let angle = twist(&fa, &fb);
+        let stop = self.twist.and_then(|(lo, hi)| AngularStop::at(angle, lo, hi));
+        if self.twist.is_some_and(|(lo, hi)| angle < lo - 1e-10 || angle > hi + 1e-10) {
+            return false;
+        }
+        let v = sub3(add3(b.linear, cross3(b.spin, t)), add3(a.linear, cross3(a.spin, r)));
+        let w = sub3(b.spin, a.spin);
+        let y = col1(&fa);
+        let z = cross3(x, y);
+        let axes = [x, y, z, x, y, z];
+        Rail::solve_rows(a, b, r, t, axes, |mut m| {
+            let mut rhs: [f64; 6] = std::array::from_fn(|i| -dot3(axes[i], if i < 3 { v } else { w }));
+            let locked = [0, 1, 2, 4, 5];
+            eliminate_locked(&mut m, &mut rhs, &locked)?;
+            let inverse = m[3][3];
+            if inverse <= 0. { return None; }
+            let rate = -rhs[3];
+            let (change, cap) = motor.map_or((0., 0.), |drive| drive.request(rate, h, &fa, &fb));
+            let mut impulse = (change / inverse).clamp(-cap, cap);
+            let speed = rate + impulse * inverse;
+            if let Some(target) = stop.and_then(|s| s.twist_target(x, speed, self.restitution)) {
+                impulse = (dot3(target, x) - rate) / inverse;
+            }
+            rhs[3] = impulse;
+            for i in locked { rhs[i] -= m[i][3] * impulse; }
+            rhs.iter().all(|v| v.is_finite()).then_some(rhs)
+        })
+    }
+
     pub(super) fn solve_owned(self,mut a:End,mut b:End,h:f64,motor:Option<&HingeSpin>) {
         if self.cone == Some(0.) && !self.universal && self.friction == 0. {
+            if a.body.is_some() && b.body.is_some() && self.pair_hinge(&mut a, &mut b, h, motor) {
+                let shift = scale3(sub3(b.point(), a.point()), (a.inv_mass + b.inv_mass).recip());
+                a.finish(shift);
+                b.finish(scale3(shift, -1.));
+                return;
+            }
             if a.body.is_none() && self.fixed_hinge(&mut b, &a, 1., h, motor) {
                 let shift = scale3(sub3(a.point(), b.point()), b.inv_mass.recip());
                 b.finish(shift);
@@ -927,6 +984,38 @@ fn perpendicular(mc: &MechanicalConstraintSpec, bodies: &mut [SimulatedAssembly]
     let (_, b, _, wb, ..) = eval_endpoint(&mc.ep1, bodies);
     let (axis, error) = universal_bend(&a, &b, sub3(wb, wa));
     Socket::correct(mc, bodies, axis, error, None);
+}
+
+#[test]
+fn owned_pair_offset_hinge_preserves_momentum_and_pivot_speed() {
+    // Matching arms and unit masses give reduced hinge inertia (1+10²)/2.
+    for (torque, incoming, expected) in [(60600., 0., 4.), (3030., 0., 1.), (0., 2., -1.)] {
+        let frame = |id, w| PartFrame {
+            id, position: [0., -10., 0.], rotation: IDENTITY_ROT,
+            linear: [1., 2., 3. - 10. * w], angular: [w, 0., 0.],
+        };
+        let mut left = frame(1, -incoming / 2.);
+        let mut right = frame(2, incoming / 2.);
+        let inertia = JointInertia { diagonal: [1.; 3], wedge: None };
+        let arm = [0., 10., 0.];
+        let a = End::moving(&mut left, 1., inertia, arm, IDENTITY_ROT);
+        let b = End::moving(&mut right, 1., inertia, arm, IDENTITY_ROT);
+        let drive = HingeSpin::received(true, 1, |key| match key {
+            "MotorMaxTorque" => Some(json!(torque)),
+            "AngularVelocity" => Some(json!(4.)),
+            "LimitsEnabled" => Some(json!(incoming > 0.)),
+            "UpperAngle" => Some(json!(0.)),
+            "Restitution" => Some(json!(0.5)),
+            _ => None,
+        });
+        Socket::hinge(&drive).solve_owned(a, b, 1. / 60., Some(&drive));
+        for (part, speed) in [(left, -expected / 2.), (right, expected / 2.)] {
+            assert!(len3(sub3(part.angular, [speed, 0., 0.])) < 1e-8,
+                "torque={torque} spin={:?}", part.angular);
+            let pivot = add3(part.linear, cross3(part.angular, arm));
+            assert!(len3(sub3(pivot, [1., 2., 3.])) < 1e-8);
+        }
+    }
 }
 
 #[test]
