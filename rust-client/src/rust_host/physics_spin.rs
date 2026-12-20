@@ -1192,19 +1192,14 @@ impl Flight {
         }
     }
     fn speed_bound(&self) -> f64 {
-        let offset = sub3(self.part.position, self.center);
-        if let Some(spin) = &self.tumble {
-            return spin.tip_bound(offset, &self.part.rotation, self.part.size);
-        }
-        len3(self.angular) * (len3(offset) + len3(self.part.size) * 0.5)
+        self.sensor_speed_bound(None)
     }
     // Along a fixed separating axis n, a point's rotational velocity
     // projects to (n x omega) dot r. Only use this tighter bound when
     // the angular axis stays fixed for the entire flight.
-    fn projected_tip_bound(&self, axis: [f64;3]) -> f64 {
-        if self.tumble.is_some() { return self.speed_bound(); }
-        let radius = len3(sub3(self.part.position,self.center)) + 0.5*len3(self.part.size);
-        len3(cross3(axis,self.angular))*radius
+    fn projected_tip_bound(&self, axis: [f64;3], speed:f64) -> f64 {
+        if self.tumble.is_some() || speed==0. { return speed; }
+        speed*(len3(cross3(axis,self.angular))/len3(self.angular)).min(1.)
     }
     fn pivot(&self, time: f64) -> [f64; 3] {
         add3(self.center, scale3(self.linear, time + self.offset))
@@ -2232,7 +2227,8 @@ fn cast(a: Flight, b: Flight, limit: f64, check_edges: bool) -> Result<Option<(f
 fn cast_contact(a: Flight, b: Flight, limit: f64, check_edges: bool, resolve_edge: bool)
     -> Result<Option<(f64, summaries::Face)>, ()> {
     let translation = sub3(a.linear, b.linear);
-    let angular = a.speed_bound() + b.speed_bound();
+    let (tip_a,tip_b) = (a.speed_bound(),b.speed_bound());
+    let angular = tip_a + tip_b;
     let bound = angular + len3(translation);
     if bound < 1e-10 {
         return Ok(None);
@@ -2316,7 +2312,7 @@ fn cast_contact(a: Flight, b: Flight, limit: f64, check_edges: bool, resolve_edg
         } else if gap > 1e-8 && glancing {
             // For head-on impacts keep the same approach on adjacent
             // faces so rounding at the step boundary cannot split a seam.
-            (a.projected_tip_bound(axis) + b.projected_tip_bound(axis)
+            (a.projected_tip_bound(axis,tip_a) + b.projected_tip_bound(axis,tip_b)
                 - dot3(translation,axis)).max(0.)
         } else { bound };
         if time >= limit || gap > closing * (limit - time) + 1e-7 || closing == 0. {
@@ -2451,6 +2447,32 @@ pub(super) fn mesh_pair(
     cast_mesh(left, mesh, limit, Some(right), source)
         .ok()
         .flatten()
+}
+
+#[test]
+fn solid_axial_roll_hits_at_corner_angle() {
+    let part = Solid {position:[0.;3],rotation:IDENTITY_ROT,size:[80.,1.,1.],shape:1};
+    let tile = Solid {position:[36.,2.68,0.],size:[4.;3],..part};
+    let hull = |p:Solid| geometry::FixedGeometry::from_hulls(vec![
+        (0..8).map(|i| std::array::from_fn(|k| p.size[k]*if i&(1<<k)==0 {-0.5} else {0.5})).collect()
+    ]);
+    let mesh = hull(tile);
+    let beam = hull(part);
+    let fixed = Flight {part:tile,center:tile.position,linear:[0.;3],angular:[0.;3],offset:0.,tumble:None};
+    // Half-height of a rolling square is (sin(theta)+cos(theta))/2.
+    let angle = std::f64::consts::FRAC_PI_4-(0.68*std::f64::consts::SQRT_2).acos();
+    for rate in [-240_f64,240.] {
+        let roll = Flight {part,center:part.position,angular:[rate,0.,0.],..fixed};
+        let dt = 1./240.;
+        for hit in [cast(roll,fixed,dt,true),cast(fixed,roll,dt,true),
+            cast_mesh(roll,&mesh.at_pose(&tile),dt,None,None),
+            cast_mesh(roll,&beam,dt,Some(fixed),None),
+            cast_mesh(fixed,&mesh,dt,Some(roll),Some(&beam))] {
+            let (time,face) = hit.expect("cast budget").expect("corner strike");
+            assert!((time*rate.abs()-angle).abs()<1e-5,"{rate} {time} {angle}");
+            assert!(face.normal[1].abs()>0.999);
+        }
+    }
 }
 
 #[test]
@@ -2806,11 +2828,11 @@ fn cast_mesh(
     other: Option<Flight>,
     source: Option<&geometry::FixedGeometry>,
 ) -> Result<Option<(f64, summaries::Face)>, ()> {
-    let bound = flight.speed_bound()
-        + other.map_or_else(
-            || len3(flight.linear),
-            |b| b.speed_bound() + len3(sub3(flight.linear, b.linear)),
-        );
+    // With two flights, mesh is local to the first and source belongs to
+    // the second. With one, mesh is fixed and source moves with the flight.
+    let tip_a = flight.sensor_speed_bound(if other.is_some() {Some(mesh)} else {source});
+    let tip_b = other.map_or(0.,|b| b.sensor_speed_bound(source));
+    let bound = tip_a + tip_b + len3(sub3(flight.linear,other.map_or([0.;3],|b| b.linear)));
     if bound < 1e-10 {
         return Ok(None);
     }
@@ -2859,11 +2881,11 @@ fn cast_mesh(
         let closing_speed = |normal:[f64;3]| {
             let (axis,linear,tip) = if let Some(b) = other {
                 let axis = mul_mat_vec(&pose.rotation,normal);
-                (axis,sub3(flight.linear,b.linear),b.projected_tip_bound(axis))
+                (axis,sub3(flight.linear,b.linear),b.projected_tip_bound(axis,tip_b))
             } else {
                 (scale3(normal,-1.),flight.linear,0.)
             };
-            dot3(linear,axis) + flight.projected_tip_bound(axis) + tip
+            dot3(linear,axis) + flight.projected_tip_bound(axis,tip_a) + tip
         };
         let travel = |gap:f64, normal:[f64;3]| {
             let closing = closing_speed(normal);
@@ -2983,7 +3005,7 @@ pub(super) fn wall(
     for (member, (id, _, moving, _)) in round::solids(body).enumerate() {
         let flight = Flight::body(body, moving);
         let speed = flight.speed_bound();
-        let area = flight_bounds(body, moving, limit, speed);
+        let area = flight.sensor_area(limit,body.local_geometry(ctx,id).map(|(_,mesh)|mesh));
         let excluded = ignore.get(id);
         for (collider, col) in colliders.nearby(area) {
             if !round::eligible(body, col, area, excluded) {
@@ -3057,12 +3079,5 @@ pub(super) fn bounds(body: &SimulatedAssembly, h: f64) -> Aabb3 {
 
 pub(super) fn member_bounds(body: &SimulatedAssembly, part: Solid, h: f64) -> Aabb3 {
     let flight = Flight::body(body, part);
-    flight_bounds(body, part, h, flight.speed_bound())
-}
-
-fn flight_bounds(body: &SimulatedAssembly, part: Solid, h: f64, speed: f64) -> Aabb3 {
-    let ext = world_extents(&part.rotation, scale3(part.size, 0.5));
-    let margin = speed * h;
-    Aabb3::from_center_extents(part.position, ext.map(|s| s + margin))
-        .swept(scale3(body.lin_vel, h))
+    flight.sensor_area(h,None)
 }
