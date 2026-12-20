@@ -222,6 +222,15 @@ impl Builder {
                 self.layout_row += 1;
                 Some(parent)
             } else { None };
+            if kind == Some(b'J') {
+                let row = self.layout_row - 1;
+                let joint = frame.field("preview_joints").and_then(|rows| rows.get(row.to_string()))
+                    .ok_or_else(|| err("missing preview joint"))?;
+                let name = joint["name"].as_str().ok_or_else(|| err("missing preview joint name"))?;
+                self.create(lua, ctx, "Pose", name, parent.as_deref(), joint["props"].clone(),
+                    attrs.and_then(|a| a.get(format!("preview_pose:{row}"))))?;
+                return Ok(false);
+            }
             if kind == Some(b'S') {
                 let row = self.layout_row - 1;
                 let number = frame.field("preview_numbers").and_then(|rows| rows.get(row.to_string()))

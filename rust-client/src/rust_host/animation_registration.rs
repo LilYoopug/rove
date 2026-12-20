@@ -27,6 +27,8 @@ fn enum_number(ctx: &WorldRef, id: &str, key: &str, default: i64) -> mlua::Resul
     }
 }
 fn sequence(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Json> {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Branch { Joints, Face, Preview }
     let mut remaining = 8 * 1024 * 1024usize;
     let mut save = |node: &str, target: &mut Json, key: &dyn Fn() -> String| -> mlua::Result<()> {
         let w = ctx.borrow();
@@ -94,9 +96,9 @@ fn sequence(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Json> {
         let mut pending = world::children(ctx, key)
             .into_iter()
             .rev()
-            .map(|id| (id, Vec::<String>::new()))
+            .map(|id| (id, Vec::<String>::new(), Branch::Joints))
             .collect::<Vec<_>>();
-        while let Some((node, mut path)) = pending.pop() {
+        while let Some((node, mut path, branch)) = pending.pop() {
             count += 1;
             if count > 65_536 || path.len() >= 64 {
                 return Err(err("local animation preview size limit exceeded"));
@@ -118,7 +120,11 @@ fn sequence(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Json> {
             }
             path.push(node_name.clone());
             let depth = (b' ' + path.len() as u8) as char;
-            if world::is_a(ctx, &node, "Pose") {
+            // Match the asset decoder's class hierarchy, not just the names.
+            // A preview child of a scalar cannot become a live joint again.
+            let mut children = Branch::Preview;
+            if world::is_a(ctx, &node, "Pose") && branch == Branch::Joints {
+                children = Branch::Joints;
                 layout.push('P');
                 layout.push(depth);
                 save(&node, &mut metadata, &|| format!("pose:{}", poses.len()))?;
@@ -149,11 +155,21 @@ fn sequence(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Json> {
                     }
                 }
                 poses.push(sample);
+            } else if world::is_a(ctx, &node, "Pose") {
+                let row = layout.len()/2;
+                save(&node, &mut metadata, &|| format!("preview_pose:{row}"))?;
+                let mut props = json!({});
+                for key in ["CFrame", "Weight", "MaskWeight", "EasingStyle", "EasingDirection"] {
+                    props[key] = world::get_property(ctx, &node, key)?;
+                }
+                metadata["preview_joints"][row.to_string()] = json!({"name":node_name,"props":props});
+                layout.push('J');
+                layout.push(depth);
             } else if world::is_a(ctx, &node, "NumberPose") {
                 let mut sample = json!({"value":world::get_property(ctx,&node,"Value")?.as_f64().ok_or_else(||err("invalid number pose value"))?,
                     "weight":world::get_property(ctx,&node,"Weight")?.as_f64().ok_or_else(||err("invalid number pose weight"))?,
                     "easing_style":enum_number(ctx,&node,"EasingStyle",0)?,"easing_direction":enum_number(ctx,&node,"EasingDirection",0)?});
-                if path.len() >= 3 && path[path.len()-2] == "FaceControls" && path[path.len()-3] == "Head" {
+                if branch == Branch::Face {
                     save(&node, &mut metadata, &|| format!("number:{}", numbers.len()))?;
                     sample["path"] = json!(path);
                     numbers.push(sample);
@@ -169,10 +185,12 @@ fn sequence(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Json> {
                 }
                 layout.push(depth);
             } else if world::is_a(ctx, &node, "Folder")
+                && branch == Branch::Joints
                 && node_name == "FaceControls"
                 && path.len() >= 2
                 && path[path.len() - 2] == "Head"
             {
+                children = Branch::Face;
                 save(&node, &mut metadata, &|| format!("folder:{}", layout.len()/2))?;
                 layout.push('F');
                 layout.push(depth);
@@ -186,7 +204,7 @@ fn sequence(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Json> {
                 world::children(ctx, &node)
                     .into_iter()
                     .rev()
-                    .map(|id| (id, path.clone())),
+                    .map(|id| (id, path.clone(), children)),
             );
             if pending.len() + count > 65_536 {
                 return Err(err("local animation preview size limit exceeded"));
@@ -196,12 +214,7 @@ fn sequence(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Json> {
         if layout.len() != poses.len() * 2 {
             frame["preview_layout"] = Json::String(layout);
         }
-        if let Some(attrs) = metadata.get_mut("preview_attributes") {
-            frame["preview_attributes"] = attrs.take();
-        }
-        if let Some(rows) = metadata.get_mut("preview_numbers") {
-            frame["preview_numbers"] = rows.take();
-        }
+        frame.as_object_mut().unwrap().append(metadata.as_object_mut().unwrap());
         frames.push(frame);
     }
     frames.sort_by(|a, b| {
