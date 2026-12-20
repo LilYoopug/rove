@@ -3271,6 +3271,35 @@ fn wrap_field_moves_positions_and_uv_transfer_round_trips() -> Result<()> {
 }
 
 #[test]
+fn received_waveforms_keep_authored_tangents_and_explicit_clears() -> Result<()> {
+    use crate::rust_host::{world,values};
+    use serde_json::json;
+    let (lua,ctx)=setup()?;
+    let mut bytes=vec![2,0,0,0,2,0,0,0];
+    for (mode,flags,value) in [(2,2,0.25f32),(1,1,0.75)] {
+        bytes.extend([mode,flags]);
+        for v in [value,2.,2.] { bytes.extend(v.to_le_bytes()); }
+    }
+    for word in [1u32,2,0,240000] { bytes.extend(word.to_le_bytes()); }
+    world::apply_delta_with_lua(&lua,&ctx,&json!({"version":1,"delta":true,"sequence":2,"actions":[
+        {"kind":"create","sequence":2,"node":{"id":"buzz","class_name":"HapticEffect","name":"Buzz",
+        "parent":"ws","properties":{"Archivable":true,"WaveformData":{"$bytes_hex":values::hex_encode(&bytes)}},
+        "attributes":{},"attributes_known":true,"collection_tags":[],"collection_tags_known":true}}
+    ]}),None)?;
+    lua.load(r#"
+        local effect=workspace.Buzz
+        local keys=effect:GetWaveformKeys()
+        assert(#keys==2 and keys[2].Time==100 and keys[2].Value==.75)
+        assert(keys[1].LeftTangent==nil and keys[1].RightTangent==2)
+        assert(keys[2].LeftTangent==2 and keys[2].RightTangent==nil)
+        keys[1].Value=0
+        assert(effect:GetWaveformKeys()[1].Value==.25)
+        effect:SetWaveformKeys({})
+        assert(#effect:GetWaveformKeys()==0 and #effect:Clone():GetWaveformKeys()==0)
+    "#).exec()
+}
+
+#[test]
 fn haptic_waveforms_round_trip_without_sharing_mutable_keys() -> Result<()> {
     let (lua, _w) = setup()?;
     lua.load(r#"

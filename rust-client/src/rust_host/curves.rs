@@ -305,7 +305,8 @@ fn float_data(bytes: &[u8]) -> Option<Data> {
     let keys = animation_codec::decode_float_keys(bytes)?;
     let mut result = Vec::with_capacity(keys.len());
     for k in keys {
-        let left = result.last().is_some_and(|prev: &FloatCurveKey| prev.interpolation == 2)
+        let left = k.tangent_flags & 1 != 0
+            || result.last().is_some_and(|prev: &FloatCurveKey| prev.interpolation == 2)
             || k.mode == 2;
         result.push(FloatCurveKey {
             time: k.time, value: k.value, interpolation: i32::from(k.mode),
