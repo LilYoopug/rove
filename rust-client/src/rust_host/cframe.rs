@@ -503,7 +503,7 @@ pub(crate) fn slerp(a: [f64; 9], b: [f64; 9], alpha: f64) -> mlua::Result<[f64; 
 /// CFrame:AngleBetween: the angle of A^T * B from its trace, in double
 /// precision over the float components (each column's products summed,
 /// then the columns). Bit-exact against a live server on 880 pairs.
-fn angle_between(a: [f64; 9], b: [f64; 9]) -> f64 {
+pub(super) fn angle_between(a: [f64; 9], b: [f64; 9]) -> f64 {
     let column = |c: usize| a[c] * b[c] + a[3 + c] * b[3 + c] + a[6 + c] * b[6 + c];
     let cos2 = column(0) + column(1) + column(2) - 1.0;
     (cos2 * cos2 * -0.25 + 1.0).max(0.0).sqrt().atan2(cos2 * 0.5)
@@ -591,7 +591,7 @@ fn euler_g3d(m: [f32; 9], order: usize) -> (f32, f32, f32) {
     }
 }
 /// (x, y, z) angles for a RotationOrder value (XYZ = 0 ... ZYX = 5).
-fn ordered_euler_xyz(r: [f64; 9], order: usize) -> (f64, f64, f64) {
+pub(super) fn ordered_euler_xyz(r: [f64; 9], order: usize) -> (f64, f64, f64) {
     let (a, b, c) = euler_g3d(r.map(|v| v as f32), order);
     let (x, y, z) = match order {
         0 => (a, b, c),
@@ -795,7 +795,7 @@ pub(super) fn lerp_frame(a: &CFrameValue, b: &CFrameValue, t: f32) -> CFrameValu
 /// CFrame:ToAxisAngle, as RobloxPlayer's Matrix3 toAxisAngle in float32.
 // The `3.1415` threshold matches the native axis-angle extraction; keep it.
 #[allow(clippy::approx_constant)]
-fn to_axis_angle(c: &CFrameValue) -> (Value, f64) {
+pub(super) fn to_axis_angle(c: &CFrameValue) -> (Value, f64) {
     let a = c.rotation.map(|v| v as f32);
     let cosine = (((a[0] + a[4]) + a[8]) + -1.0) * 0.5;
     // The axis from the largest diagonal element, near a half turn.
@@ -845,7 +845,7 @@ fn to_axis_angle(c: &CFrameValue) -> (Value, f64) {
 }
 /// CFrame:Orthonormalize: RobloxPlayer's column Gram-Schmidt, float32 in
 /// its operand order (a zero column gives NaN, not an error).
-fn orthonormalize(r: [f64; 9]) -> [f64; 9] {
+pub(super) fn orthonormalize(r: [f64; 9]) -> [f64; 9] {
     let a = r.map(|v| v as f32);
     let (v1, v3, v2, v4, v5) = (a[1], a[2], a[3], a[6], a[7]);
     let v6 = 1.0 / ((a[0] * a[0] + v2 * v2) + v4 * v4).sqrt();

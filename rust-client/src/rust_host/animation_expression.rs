@@ -10,6 +10,12 @@ fn graph_cframe_math_matches_luau() {
     let defaults = serde_json::Map::new();
     for expression in [
         "CFrame.identity.LookVector.Z",
+        "CFrame.Angles(.4,.5,.6):ToOrientation()",
+        "CFrame.Angles(.4,.5,.6):toEulerAnglesXYZ()",
+        "CFrame.Angles(.4,.5,.6):ToAxisAngle().Z",
+        "CFrame.new(1,2,3):components()",
+        "CFrame.Angles(.4,.5,.6):AngleBetween(CFrame.identity)",
+        "CFrame.fromMatrix(Vector3.zero,Vector3.xAxis*2,Vector3.yAxis):Orthonormalize().RightVector.X",
         "CFrame.lookAt(Vector3.one,Vector3.new(4,6,8)).LookVector.X",
         "CFrame.lookAt(Vector3.zero,Vector3.yAxis,Vector3.yAxis).RightVector.Z",
         "CFrame.lookAlong(Vector3.one,Vector3.new(4,6,8),Vector3.zAxis).UpVector.Y",
@@ -138,10 +144,19 @@ fn vector_graph_inputs_support_components_and_arithmetic() {
 #[test]
 fn multiline_graphs_resolve_locals_and_early_returns() {
     let lua = Lua::new();
+    crate::rust_host::cframe::install(&lua).unwrap();
+    crate::rust_host::numeric::install(&lua).unwrap();
     let defaults = serde_json::Map::from_iter([("Speed".into(), json!(2.))]);
     for text in [
         "local x = Speed / 8\nlocal y = math.clamp(x,0,1)\nreturn y*y",
         "local Speed = Speed+1; local Speed = Speed*2; return Speed",
+        "local x,y,z=CFrame.Angles(.2,Speed,.4):ToOrientation() return x+y*2+z*3",
+        "local _,yaw=CFrame.Angles(.2,Speed,.4):ToEulerAnglesYXZ() return yaw",
+        "local axis,angle=CFrame.Angles(.1,Speed,.3):toAxisAngle() return axis.Y*angle",
+        "local a,b,c,d,e,f,g,h,i,j,k,l=CFrame.Angles(0,Speed,0):GetComponents() return d+f+j+l",
+        "local s,x,y,z=Speed,CFrame.Angles(.2,.4,.6):ToEulerAngles() return s+x+y+z",
+        "local a,b=(CFrame.identity:ToOrientation()) return if b==nil then a else 1",
+        "local a,b=Speed,Speed+1 local a,b=b,a return a-b",
         "local x = Speed > 2\nif x then return 1 elseif Speed==2 then return .5 else return 0 end",
         "if Speed == 0 then return 8 end\nlocal v=16/Speed\nreturn v",
         "local state=if Speed>2 then 'fast' else 'slow'\nreturn if state=='slow' then 0 else Speed",
@@ -337,7 +352,12 @@ enum VectorMethod {
     Unary(fn(f32) -> f32),
     Min, Max, Angle, FuzzyEq, IsClose,
 }
+enum FrameParts { Euler(usize), AxisAngle, Matrix }
 enum Op {
+    Unpack(FrameParts, usize),
+    AngleBetween,
+    Orthonormalize,
+    Drop(usize),
     VectorCall(VectorMethod, usize),
     Space(Space, bool, usize),
     Frame(FrameCtor, usize),
@@ -374,6 +394,7 @@ struct Parser<'a> {
     defaults: &'a serde_json::Map<String, Json>,
     code: Vec<Op>,
     locals: Vec<&'a str>,
+    expandable: Option<usize>,
 }
 
 impl Parser<'_> {
@@ -466,46 +487,70 @@ impl Parser<'_> {
     fn program(&mut self) -> Option<()> {
         loop {
             if self.keyword("local") {
-                self.rest = self.rest.trim_start();
-                let len = self
-                    .rest
-                    .bytes()
-                    .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
-                    .count();
-                let (name, rest) = self.rest.split_at(len);
-                if name.as_bytes().first()?.is_ascii_digit()
-                    || self.locals.len() >= 32
-                    || matches!(
-                        name,
-                        "and"
-                            | "break"
-                            | "do"
-                            | "else"
-                            | "elseif"
-                            | "end"
-                            | "false"
-                            | "for"
-                            | "function"
-                            | "if"
-                            | "in"
-                            | "local"
-                            | "nil"
-                            | "not"
-                            | "or"
-                            | "repeat"
-                            | "return"
-                            | "then"
-                            | "true"
-                            | "until"
-                            | "while"
-                    )
-                {
-                    return None;
+                let mut names = Vec::new();
+                loop {
+                    self.rest = self.rest.trim_start();
+                    let len = self
+                        .rest
+                        .bytes()
+                        .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                        .count();
+                    let (name, rest) = self.rest.split_at(len);
+                    if name.as_bytes().first()?.is_ascii_digit()
+                        || self.locals.len() + names.len() >= 32
+                        || matches!(
+                            name,
+                            "and"
+                                | "break"
+                                | "do"
+                                | "else"
+                                | "elseif"
+                                | "end"
+                                | "false"
+                                | "for"
+                                | "function"
+                                | "if"
+                                | "in"
+                                | "local"
+                                | "nil"
+                                | "not"
+                                | "or"
+                                | "repeat"
+                                | "return"
+                                | "then"
+                                | "true"
+                                | "until"
+                                | "while"
+                        )
+                    {
+                        return None;
+                    }
+                    self.rest = rest;
+                    names.push(name);
+                    if !self.eat(",") { break; }
                 }
-                self.rest = rest;
                 self.eat("=").then_some(())?;
-                self.expr(0, 0)?;
-                self.locals.push(name);
+                // All initializers see the old scope. Only a final bare
+                // method call may supply more than one result.
+                let mut count = 0;
+                loop {
+                    self.expandable = None;
+                    self.expr(0, 0)?;
+                    count += 1;
+                    if !self.eat(",") { break; }
+                }
+                if count > names.len() {
+                    self.code.push(Op::Drop(count - names.len()));
+                } else if count < names.len() {
+                    let extra = names.len() - count;
+                    if self.expandable == self.code.len().checked_sub(1) {
+                        let Op::Unpack(_, width) = self.code.last_mut()? else { return None };
+                        *width += extra;
+                    } else {
+                        self.code.extend((0..extra).map(|_| Op::Nil));
+                    }
+                }
+                self.locals.extend(names);
                 self.eat(";");
             } else if self.keyword("if") {
                 // At statement level an unmatched branch can fall through
@@ -825,8 +870,32 @@ impl Parser<'_> {
         }
         loop {
             if self.eat(":") {
+                let parts = if self.keyword("ToOrientation") || self.keyword("toOrientation")
+                    || self.keyword("ToEulerAnglesYXZ") || self.keyword("toEulerAnglesYXZ") {
+                    Some(FrameParts::Euler(3))
+                } else if self.keyword("ToEulerAnglesXYZ") || self.keyword("toEulerAnglesXYZ")
+                    || self.keyword("ToEulerAngles") || self.keyword("toEulerAngles") {
+                    Some(FrameParts::Euler(0))
+                } else if self.keyword("ToAxisAngle") || self.keyword("toAxisAngle") {
+                    Some(FrameParts::AxisAngle)
+                } else if self.keyword("GetComponents") || self.keyword("components") {
+                    Some(FrameParts::Matrix)
+                } else { None };
+                if let Some(parts) = parts {
+                    if self.arguments(depth)? != 0 { return None; }
+                    if depth == 0 { self.expandable = Some(self.code.len()); }
+                    self.code.push(Op::Unpack(parts, 1));
+                    continue;
+                }
+                if self.keyword("Orthonormalize") {
+                    if self.arguments(depth)? != 0 { return None; }
+                    self.code.push(Op::Orthonormalize);
+                    continue;
+                }
                 let method = if self.keyword("Dot") {
                     Op::Dot
+                } else if self.keyword("AngleBetween") {
+                    Op::AngleBetween
                 } else if self.keyword("Cross") {
                     Op::Cross
                 } else if self.keyword("Lerp") || self.keyword("lerp") {
@@ -952,6 +1021,7 @@ impl Formula {
             defaults,
             code: Vec::new(),
             locals: Vec::new(),
+            expandable: None,
         };
         parser.program()?;
         (parser.rest.trim().is_empty() && parser.code.len() <= 128).then_some(Self(parser.code))
@@ -1000,6 +1070,52 @@ impl Formula {
             pc += 1;
             let value = match op {
                 Op::Local(slot) => stack[*slot].clone(),
+                Op::Drop(count) => {
+                    n = n.checked_sub(*count)?;
+                    continue;
+                }
+                Op::AngleBetween => {
+                    n = n.checked_sub(2)?;
+                    let (Frame(a), Frame(b)) = (&stack[n], &stack[n+1]) else { return None };
+                    let angle = cframe::angle_between(a.1.map(f64::from), b.1.map(f64::from));
+                    Num(angle.is_finite().then_some(angle)?)
+                }
+                Op::Orthonormalize => {
+                    n = n.checked_sub(1)?;
+                    let Frame(f) = &stack[n] else { return None };
+                    Frame(FrameData::from_frame(CFrameValue::new(
+                        f.0.map(f64::from), cframe::orthonormalize(f.1.map(f64::from)),
+                    ))?)
+                }
+                Op::Unpack(parts, width) => {
+                    n = n.checked_sub(1)?;
+                    let Frame(f) = &stack[n] else { return None };
+                    let f = *f;
+                    let output = stack.get_mut(n..n + width)?;
+                    output.fill(Nil);
+                    match parts {
+                        FrameParts::Euler(order) => {
+                            let (x,y,z) = cframe::ordered_euler_xyz(f.1.map(f64::from), *order);
+                            for (slot, v) in output.iter_mut().zip([x,y,z]) {
+                                *slot = Num(v.is_finite().then_some(v)?);
+                            }
+                        }
+                        FrameParts::AxisAngle => {
+                            let (Value::Vector(v), angle) = cframe::to_axis_angle(&f.value()) else { return None };
+                            let axis = [v.x(),v.y(),v.z()];
+                            if !axis.iter().all(|x| x.is_finite()) || !angle.is_finite() { return None; }
+                            output[0] = Components(Tuple(Kind::V3, axis));
+                            if *width > 1 { output[1] = Num(angle); }
+                        }
+                        FrameParts::Matrix => {
+                            for (slot, v) in output.iter_mut().zip(f.0.into_iter().chain(f.1)) {
+                                *slot = Num(v as f64);
+                            }
+                        }
+                    }
+                    n += width;
+                    continue;
+                }
                 Op::Tuple(v) => Components(*v),
                 Op::VectorCall(method, count) => {
                     n = n.checked_sub(*count + 1)?;
