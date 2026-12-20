@@ -466,14 +466,22 @@ impl VisitTrace {
         // A straight sweep can cross several disconnected hulls inside
         // one sample interval. Work in the other body's translating frame,
         // including the offsets of partially overlapping substeps.
-        if cells.is_empty() && (left.is_some() || right.is_some())
+        if (!cells.is_empty() || left.is_some() || right.is_some())
             && a.angular == [0.;3] && b.angular == [0.;3] && a.linear != b.linear {
             let p = a.sample(0.,&mut SpinCursor::default()).0;
             let q = b.sample(0.,&mut SpinCursor::default()).0;
             let end = add3(p.position,scale3(sub3(a.linear,b.linear),dt));
             let mut intervals = Vec::new();
-            if let Some(length) = geometry::FixedGeometry::translation_intervals(
-                &p,left,end,&q,right,&mut intervals) {
+            // A rebound path can contain straight legs. Merge all terrain
+            // cells on each leg before emitting transitions, including at
+            // the turn. Discard partial results if any cast fails.
+            let length = if cells.is_empty() {
+                geometry::FixedGeometry::translation_intervals(&p,left,end,&q,right,&mut intervals)
+            } else {
+                cells.iter().try_fold(0.,|_,cell|
+                    geometry::FixedGeometry::translation_intervals(&p,left,end,cell,None,&mut intervals))
+            };
+            if let Some(length) = length {
                 let (runs,starts,ends) = geometry::FixedGeometry::merged_visits(&mut intervals,length);
                 if self.gaps.len()+runs > super::MAX_SWEEP_PAIRS { return None; }
                 self.starts.get_or_insert(starts);
@@ -2342,6 +2350,30 @@ pub(super) fn mesh_pair(
     cast_mesh(left, mesh, limit, Some(right), source)
         .ok()
         .flatten()
+}
+
+#[test]
+fn terrain_visits_preserve_short_gaps_and_join_rebound_legs() {
+    let cell = |x| Solid { position:[x,0.,0.],rotation:IDENTITY_ROT,size:[4.;3],shape:1 };
+    // The two cells at -12 and -8 share a face. The last cell contains
+    // the turnaround, so the return leg must not begin a fresh visit.
+    let cells = [cell(0.),cell(-8.),cell(-12.),cell(-8.)];
+    let flight = |part:Solid,speed| Flight {part,center:part.position,linear:[speed,0.,0.],
+        angular:[0.;3],offset:0.,tumble:None};
+    let post = flight(cells[0],0.);
+    let mut trace = VisitTrace::default();
+    for (t,x,v) in [(0.,-4096.,4096.),(1.,0.,-4096.)] {
+        let probe = flight(Solid {size:[1.;3],..cell(x)},v);
+        trace.segment(probe,post,t,1.,None,None,&cells).unwrap();
+        assert_eq!(trace.held,t==0.);
+    }
+    assert_eq!(trace.starts,Some(false));
+    assert_eq!(trace.gaps.len(),2,"{:?}",trace.gaps);
+    let distances = [trace.first.unwrap(),trace.gaps[0].0,trace.gaps[0].1,
+        trace.gaps[1].0,trace.gaps[1].1,trace.last];
+    for (time,want) in distances.into_iter().zip([-14.5,-5.5,-2.5,2.5,5.5,14.5]) {
+        assert!(((time-1.)*4096.-want).abs()<1e-5,"{time} {want}");
+    }
 }
 
 #[test]
