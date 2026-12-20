@@ -154,11 +154,38 @@ impl Bounds {
         slabs:&[Slab], ext:V)->Option<bool> {
         let center=[self.center[0],top+CELL_SIZE*0.5,self.center[2]];
         let ext=[ext[0],CELL_SIZE*0.5,ext[2]];
+        let low=sub3(center,ext);
+        let high=add3(center,ext);
         let mut tiles:Vec<_>=slabs.iter().copied().filter(|&(a,b,_)|
-            a[1]<top+CELL_SIZE && b[1]>top).collect();
+            (0..3).all(|i|a[i]<high[i] && b[i]>low[i])).collect();
         merge_slabs(&mut tiles,1);
-        let combined=if tiles.is_empty() {None} else {Some(shore.corner_tiles(center,ext,&tiles)?)};
-        let pool=combined.as_ref().unwrap_or(shore);
+        // The overhead column may see a different boundary than the body.
+        // Keep distant islands out of both the union and prism face budgets.
+        let local;
+        let combined;
+        let pool = match shore.boundary(center,low,high) {
+            Boundary::Uniform(true) => return Some(true),
+            Boundary::Uniform(false) if tiles.is_empty() => return Some(false),
+            Boundary::Plane(n,d) => {
+                combined = PoolMesh::with_tiles(center,ext,n,d,&tiles)?;
+                &combined
+            }
+            Boundary::Uniform(false) => {
+                // Put the plane outside the padded box so only tiles remain.
+                combined = PoolMesh::with_tiles(center,ext,WORLD[1],-2.*ext[1],&tiles)?;
+                &combined
+            }
+            Boundary::Multiple => {
+                let shore = if shore.faces.len()>128 {
+                    local = shore.local_shore(center,ext)?;
+                    &local
+                } else { shore };
+                if tiles.is_empty() { shore } else {
+                    combined = shore.corner_tiles(center,ext,&tiles)?;
+                    &combined
+                }
+            }
+        };
         if self.shape==2 {
             return tilted::shell_overhead(self,center,pool);
         }
@@ -1218,6 +1245,17 @@ fn mixed_pool_projected_mesh_gap_needs_no_water() {
         let slabs=[([x,-2.,-2.],[4.,6.,2.],1.)];
         assert_eq!(body.shell_overhead(Some(&mesh),1.,&shore,&slabs,body.half),Some(x<1.));
         assert_eq!(body.shell_overhead(None,1.,&shore,&slabs,body.half),Some(false));
+    }
+    // Remote islands must not consume the local headroom face budget.
+    let first = shore.faces.clone();
+    for i in 1..=44 {
+        let offset = [i as f64 * 20.,0.,0.];
+        shore.faces.extend(first.iter().map(|face| face.map(|p|add3(p,offset))));
+        shore.high = add3(high,offset);
+    }
+    for x in [0.5,1.1] {
+        let slabs=[([x,-2.,-2.],[4.,6.,2.],1.)];
+        assert_eq!(body.shell_overhead(Some(&mesh),1.,&shore,&slabs,body.half),Some(x<1.));
     }
 }
 
