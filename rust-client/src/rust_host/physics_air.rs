@@ -66,6 +66,26 @@ impl Load {
     }
 
     fn primitive(&mut self,density:f64,shape:u8,half:V,rot:[f64;9],offset:V,flow:V,w:V) {
+        if shape == 5 {
+            let (r,h) = geometry::part_mass_properties::capsule_dimensions(scale3(half,2.));
+            let velocity = add3(flow,cross3(w,offset));
+            if half[0] == r && half[2] == r {
+                let axis = normalize3(col1(&rot));
+                let turn = cross3(w,axis);
+                let lateral = sub3(velocity,scale3(axis,dot3(velocity,axis)));
+                let q = 0.5*density;
+                if h>0. {
+                    self.barrel(q,h,r,axis,offset,lateral,turn);
+                }
+                for side in [-1.,1.] {
+                    self.hemisphere(q,r,scale3(axis,side),add3(offset,scale3(axis,side*h)),
+                        add3(velocity,scale3(turn,side*h)));
+                }
+            } else {
+                self.stretched_capsule(density,half,h,r,rot,offset,velocity,w);
+            }
+            return;
+        }
         if matches!(shape, 3 | 4) {
             let local_flow = add3(flow, cross3(w, offset));
             poly::visit_faces(shape, rot, half, |normal, face| {
@@ -301,6 +321,90 @@ impl Load {
             self.weight += weight;
         }
 
+        self.barrel(q,h,r,axis,offset,lateral,turn);
+    }
+
+    // Intersect the windward hemisphere with the outward end of the
+    // capsule. In their common plane the illuminated arc has angle beta.
+    // Integrate cos² over that arc and the perpendicular latitude bands.
+    fn hemisphere(&mut self, q:f64, r:f64, axis:V, center:V, velocity:V) {
+        use std::f64::consts::PI;
+        let speed = len3(velocity);
+        if speed == 0. { return; }
+        let e = scale3(velocity,speed.recip());
+        let c = dot3(e,axis).clamp(-1.,1.);
+        let transverse = sub3(axis,scale3(e,c));
+        let s = len3(transverse);
+        let beta = s.atan2(-c);
+        let scale = q*(r*speed).powi(2);
+        let weight = scale*(2./3.)*(beta+s*c).max(0.);
+        let force = scale3(add3(scale3(e,(1.+c).powi(2)*(2.-c)),
+            scale3(transverse,s*s)), -scale*PI/8.);
+        self.force = add3(self.force,force);
+        self.torque = add3(self.torque,cross3(center,force));
+        self.moment = add3(self.moment,sub3(scale3(center,weight),scale3(force,r)));
+        self.weight += weight;
+    }
+
+    // Anisotropic scaling changes both the surface normal and area. Work
+    // in the local frame; the cofactor of the scale supplies both at once.
+    fn stretched_capsule(&mut self,density:f64,half:V,h:f64,r:f64,rot:[f64;9],offset:V,velocity:V,spin:V) {
+        use std::f64::consts::TAU;
+        let inv = transpose_mat(&rot);
+        let velocity = mul_mat_vec(&inv,velocity);
+        let spin = mul_mat_vec(&inv,spin);
+        if velocity == ZERO && spin == ZERO { return; }
+        let [x,_,z] = half;
+        let mut load = Load::default();
+        let mut sample = |p:V, area:V, weight:f64| {
+            let speed = dot3(add3(velocity,cross3(spin,p)),area);
+            if speed <= 0. {return;}
+            let len = len3(area);
+            let pressure = weight*speed*speed/len;
+            let force = scale3(area,-pressure/len);
+            load.force = add3(load.force,force);
+            load.torque = add3(load.torque,cross3(p,force));
+            load.moment = add3(load.moment,scale3(p,pressure));
+            load.weight += pressure;
+        };
+        const N:usize = 48;
+        let q = 0.5*density*TAU/N as f64;
+        for i in 0..N {
+            let (s,c) = (TAU*(i as f64+0.5)/N as f64).sin_cos();
+            let side = [z*c,0.,x*s];
+            if h>0. {
+                // Normal velocity is affine along each barrel generator.
+                // Split at reversal; two Gauss points integrate the cubic moment.
+                let p = [x*c,0.,z*s];
+                let base = dot3(add3(velocity,cross3(spin,p)),side);
+                let slope = dot3(cross3(spin,[0.,1.,0.]),side);
+                let (lo,hi) = if slope>0. {((-base/slope).max(-h),h)}
+                    else if slope<0. {(-h,(-base/slope).min(h))} else {(-h,h)};
+                if hi>lo {
+                    let mid = (hi+lo)*0.5;
+                    let width = (hi-lo)*0.5;
+                    let d = width/3_f64.sqrt();
+                    for y in [mid-d,mid+d] { sample([p[0],y,p[2]],side,q*width); }
+                }
+            }
+            // Latitude quadrature from equator to pole on each end.
+            for (radial,axial,weight) in cap_nodes() {
+                for sign in [-1.,1.] {
+                    sample([x*c*radial,sign*(h+r*axial),z*s*radial],
+                        [r*side[0]*radial,sign*x*z*axial,r*side[2]*radial],q*weight);
+                }
+            }
+        }
+        let force = mul_mat_vec(&rot,load.force);
+        self.force = add3(self.force,force);
+        self.torque = add3(self.torque,add3(mul_mat_vec(&rot,load.torque),cross3(offset,force)));
+        self.moment = add3(self.moment,add3(mul_mat_vec(&rot,load.moment),scale3(offset,load.weight)));
+        self.weight += load.weight;
+    }
+
+    fn barrel(&mut self,q:f64,h:f64,r:f64,axis:V,offset:V,lateral:V,turn:V) {
+        use std::f64::consts::PI;
+        let rate = len3(turn);
         // Integrate the leading semicircle analytically at each axial
         // station. Axial spin is tangent to both the barrel and caps.
         let mut strip = |at: f64, width: f64| {
@@ -336,6 +440,19 @@ impl Load {
         }
     }
 }
+fn cap_nodes() -> &'static [(f64,f64,f64);8] {
+    static NODES: std::sync::OnceLock<[(f64,f64,f64);8]> = std::sync::OnceLock::new();
+    NODES.get_or_init(||std::array::from_fn(|i| {
+        let (t,w) = [(0.1834346424956498,0.362683783378362),
+            (0.525532409916329,0.3137066458778873),
+            (0.7966664774136267,0.2223810344533745),
+            (0.9602898564975363,0.1012285362903763)][i/2];
+        let scale = std::f64::consts::FRAC_PI_4;
+        let (axial,radial) = (scale*if i%2==0 {1.-t} else {1.+t}).sin_cos();
+        (radial,axial,scale*w*radial)
+    }))
+}
+
 impl Air {
     pub(super) fn drives_resting(&self) -> bool {
         self.gust > 0. || non_zero_vec3(self.wind)
@@ -2491,6 +2608,52 @@ mod checks {
     }
 
     #[test]
+    fn capsule_air_pressure_matches_independent_surface_samples() {
+        use std::f64::consts::{PI,TAU};
+        let offset = [0.3,-0.5,0.1];
+        let spin = [1.1,-2.3,0.7];
+        for [x,y,z] in [[1.,3.,1.],[2.,3.,1.],[2.,1.,3.],[1.,1.,1.]] {
+            let r = 1.;
+            let h = y-r;
+            for flow in [[0.,8.,0.],[2.,-0.25,0.6],[0.,0.,0.]] {
+                let mut load = Load::default();
+                load.primitive(2.,5,[x,y,z],IDENTITY_ROT,offset,flow,spin);
+                let mut reference = Load::default();
+                let mut sample = |point:V,area:V| {
+                    let normal = normalize3(area);
+                    let arm = add3(offset,point);
+                    let speed = dot3(add3(flow,cross3(spin,arm)),normal).max(0.);
+                    let pressure = len3(area)*speed*speed;
+                    let force = scale3(normal,-pressure);
+                    reference.force = add3(reference.force,force);
+                    reference.torque = add3(reference.torque,cross3(arm,force));
+                    reference.moment = add3(reference.moment,scale3(arm,pressure));
+                    reference.weight += pressure;
+                };
+                let da = TAU/192.;
+                for i in 0..192 {
+                    let (s,c) = (da*(i as f64+0.5)).sin_cos();
+                    for j in 0..160 {
+                        let t = (j as f64+0.5)/160.;
+                        if h>0. {
+                            sample([x*c,h*(2.*t-1.),z*s],scale3([z*c,0.,x*s],da*2.*h/160.));
+                        }
+                        let (a,b) = (PI*(t-0.5)).sin_cos();
+                        let point = [x*c*b,h*a.signum()+r*a,z*s*b];
+                        let tangent = [-x*s*b,0.,z*c*b];
+                        let meridian = [-x*c*a,r*b,-z*s*a];
+                        sample(point,scale3(cross3(meridian,tangent),da*PI/160.));
+                    }
+                }
+                for (a,b) in [(load.force,reference.force),(load.torque,reference.torque),
+                    (load.center(),reference.center())] {
+                    assert!(len3(sub3(a,b))<0.002*len3(b).max(1.),"{x} {y} {z} {flow:?}: {a:?} vs {b:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn tumbling_cylinder_matches_independent_surface_samples() {
         use std::f64::consts::TAU;
         let offset = [0.2, -0.35, 0.52];
@@ -2541,6 +2704,43 @@ mod checks {
                 );
             }
         }
+    }
+
+    #[test]
+    fn capsule_air_sensor_and_step_ignore_axial_spin() {
+        let (lua,ctx,_) = tests::setup_world(vec![]);
+        world::set_engine_property(&ctx,"ws","FluidForces",
+            json!({"$enum":{"type":"FluidForces","value":1}}),None).unwrap();
+        lua.load(r#"
+            workspace.Gravity=0
+            local p=Instance.new("Part",workspace)
+            p.Shape=Enum.PartType.Capsule
+            p.Size=Vector3.new(4,10,4)
+            local f=Instance.new("FluidForceSensor",p)
+            local rho=Instance.new("AtmosphereSensor",p).AirDensity
+            local x,y,z=Vector3.xAxis,Vector3.yAxis,Vector3.zAxis
+            local zero=Vector3.zero
+            local function near(a,b)
+                assert((a-b).Magnitude<.001,tostring(a).." vs "..tostring(b))
+            end
+            local axial=-y*(rho*math.pi*30^2)
+            local side=-x*(rho*(math.pi+8)*30^2)
+            for _,spin in {0,17,-30} do
+                local pose=CFrame.Angles(0,.7,0)
+                local a,b,c=f:EvaluateAsync(y*30,y*spin,pose)
+                near(a,axial); near(b,zero); near(c,y*4.5)
+                a,b,c=f:EvaluateAsync(x*30,y*spin,pose)
+                near(a,side); near(b,zero)
+                a,b,c=f:EvaluateAsync(zero,z*5+y*spin,pose)
+                near(a,zero); near(c,zero); assert(b.Z<0)
+            end
+            p.AssemblyLinearVelocity=x*30
+            p.AssemblyAngularVelocity=y*17
+            near(f.Force,side); near(f.Torque,zero)
+            workspace:StepPhysics(1/240,{p})
+            near(p.AssemblyLinearVelocity,x*30+side/(240*p.Mass))
+            near(p.AssemblyAngularVelocity,y*17)
+        "#).exec().unwrap();
     }
 
     #[test]
