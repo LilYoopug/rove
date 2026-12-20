@@ -4012,7 +4012,8 @@ impl MechanicalConstraintSpec {
         let twist_only = matches!(self.kind, ConstraintKind::Socket(socket) if socket.twist_only());
         let (ep, other) = if side == 0 { (&mut self.ep0, &self.ep1) } else { (&mut self.ep1, &self.ep0) };
         if let ConstraintEndpoint::Static { world_pos, world_rot, velocity, angular } = ep {
-            let old_axis = col0(world_rot);
+            let old_frame = *world_rot;
+            let old_axis = col0(&old_frame);
             let travel = advance_support(world_rot, *angular, Some((velocity, linear)), h);
             *world_pos = add3(*world_pos, travel);
             // fixed_drive solved the free speed about the old axis. Carry
@@ -4032,8 +4033,33 @@ impl MechanicalConstraintSpec {
                         }
                     }
                     let speed = dot3(old_axis, relative);
-                    let delta = scale3(sub3(col0(world_rot), old_axis), speed);
+                    let new_frame = *world_rot;
+                    let delta = scale3(sub3(col0(&new_frame), old_axis), speed);
+                    // Free flight integrated the sum of support and relative
+                    // spin about one world axis. Undo that step only if it
+                    // reconstructs an aligned bearing, then compose the
+                    // relative turn in the support frame instead.
+                    let mut corrected = None;
+                    if bodies[i].joint_count == 1 && speed.abs() > 1e-8
+                        && len3(cross3(old_axis, relative)) < 1e-6
+                    {
+                        let omega = bodies[i].ang_vel;
+                        let undo = spin_rotation(IDENTITY_ROT, omega, -h, len3(omega));
+                        let (_, frame, ..) = eval_endpoint(other, bodies);
+                        if len3(sub3(mul_mat_vec(&undo, col0(&frame)), old_axis)) < 1e-6 {
+                            let local = mul_mat(&transpose_mat(&old_frame), &mul_mat(&undo, &bodies[i].rot));
+                            let turn = axis_angle_matrix([1., 0., 0.], speed * h);
+                            corrected = Some(orthonormalize(mul_mat(&new_frame, &mul_mat(&turn, &local))));
+                        }
+                    }
                     loads::solve(sample, self, bodies, h, |b| {
+                        if let Some(rotation) = corrected {
+                            let body = &mut b[i];
+                            let before = body.rot;
+                            body.rot = rotation;
+                            body.keep_center(before);
+                            body.step_extents = world_extents(&rotation, body.collision_half());
+                        }
                         b[i].ang_vel = add3(b[i].ang_vel, delta);
                     });
                 }
