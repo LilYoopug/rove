@@ -5558,8 +5558,12 @@ fn run_simulation(
             {
                 let mut st = state_rc.borrow_mut();
                 st.local_owned_humanoids.insert(hid.clone());
+                // A script can unanchor or replace a fixed support between
+                // steps. Only check fixed samples if another moving part
+                // could now carry the rider; static walking handles the rest.
                 let refresh_deck = walking && !settings.jump
-                    && st.active_humanoids.get(&hid).is_some_and(|c| c.grounded && c.loose_support.is_some())
+                    && st.active_humanoids.get(&hid).is_some_and(|c| c.grounded
+                        && (c.loose_support.is_some() || (scene.dynamic.len() > 1 && c.fixed_support.is_some())))
                     && stale_floor_sample(&st, ctx, &hid, root_part);
                 let ctrl = st.active_humanoids.entry(hid.clone()).or_default();
                 if ctrl.floor_world.as_deref() != Some(world_root_id)
@@ -5589,7 +5593,7 @@ fn run_simulation(
                     // Pair solving follows integration. Seed the first stride
                     // and refresh edited decks before applying relative motion.
                     let mut loose = None;
-                    let probe = settings.jump || refresh_deck || (walking
+                    let probe = settings.jump || (refresh_deck && ctrl.loose_support.is_some()) || (walking
                         && adj_lin_vel[1].abs() < 1e-6 && scene.dynamic.len() > 1);
                     if probe && (floor.is_none() || ctrl.loose_support.is_some()) {
                         ctrl.loose_support = None;
