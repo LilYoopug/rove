@@ -163,7 +163,7 @@ pub(super) fn solve<T>(
 pub(crate) fn rigid_joined(lua: &Lua, ctx: &world::WorldRef) {
     let Some(state) = lua.app_data_ref::<LocalPhysicsRef>() else { return };
     let Ok(mut st) = state.0.try_borrow_mut() else { return };
-    if !st.loads.is_empty() && st.world_uid == ctx.borrow().uid {
+    if st.may_have_pair_loads && st.world_uid == ctx.borrow().uid {
         retire_internal(ctx, &mut st);
     }
 }
@@ -173,7 +173,7 @@ pub(crate) fn container_joined(lua: &Lua, ctx: &world::WorldRef, id: &str) {
     let Ok(mut st) = state.0.try_borrow_mut() else { return };
     {
         let w = ctx.borrow();
-        if st.loads.is_empty() || st.world_uid != w.uid || !w.has_live_children(id)
+        if !st.may_have_pair_loads || st.loads.is_empty() || st.world_uid != w.uid || !w.has_live_children(id)
             || w.nodes.static_class_count(joint_graph::RIGID_CLASSES) == 0
             || joint_graph::leaf_instance(&w, id)
         {
@@ -192,19 +192,28 @@ pub(crate) fn container_joined(lua: &Lua, ctx: &world::WorldRef, id: &str) {
 pub(super) fn retire_internal(ctx: &world::WorldRef, state: &mut LocalPhysicsState) {
     if state.loads.is_empty() {
         state.load_topology = None;
+        state.may_have_pair_loads = false;
         return;
     }
+    if !state.may_have_pair_loads { return; }
     let topology = joint_graph::Graph::topology_mark(ctx);
     if state.load_topology == Some(topology) { return; }
+    #[cfg(test)]
+    { state.load_topology_scans += 1; }
     let pins = WakePins::default();
+    let mut retained_pair = false;
     state.loads.retain(|id, reading| {
         let Some(other) = reading.second.as_deref() else { return true };
         // These drives only use the other attachment as a coordinate frame.
         if matches!(ctx.borrow().nodes.class_name(id),Some("VectorForce" | "Torque")) {
             return true;
         }
-        !pins.same_body(ctx,&reading.first,other)
+        let keep = !pins.same_body(ctx,&reading.first,other);
+        retained_pair |= keep;
+        keep
     });
+    state.may_have_pair_loads = retained_pair;
+    trim_samples(&mut state.loads);
     state.load_topology = Some(topology);
 }
 

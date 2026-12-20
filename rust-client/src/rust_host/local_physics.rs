@@ -619,6 +619,11 @@ struct LocalPhysicsState {
     pending_departures: Vec<TouchPair>,
     sample_header_epoch: u64,
     load_topology: Option<(u64,usize)>,
+    // Conservative across filtered steps: another world's readings may
+    // still need checking. Only a full retirement pass clears this hint.
+    may_have_pair_loads: bool,
+    #[cfg(test)]
+    load_topology_scans: usize,
     /// The last world root scan (see `WorkspaceScan`).
     scan: Option<Rc<WorkspaceScan>>,
     /// Geometry sampled once per step, shared across unchanged frames.
@@ -4988,6 +4993,7 @@ fn run_simulation(
     let mut has_positions = false;
     let mut has_rockets = false;
     let mut readings = Vec::new();
+    let mut pair_mover = false;
 
     for (id, cls) in &scan.controls {
         let cls = *cls;
@@ -5022,8 +5028,9 @@ fn run_simulation(
         }
         if MOVER_CLASSES.contains(&cls) {
             if let Some((target_part, mut spec, sockets)) = build_mover_spec(ctx, id, cls, |p| root_set.contains_key(p)) {
-                if spec.relative_body().is_some_and(|other| rigid.same_body(ctx,&target_part,other)) {
-                    continue;
+                if let Some(other) = spec.relative_body() {
+                    if rigid.same_body(ctx,&target_part,other) { continue; }
+                    pair_mover = true;
                 }
                 if !cls.starts_with("Body") {
                     if let Some(frame) = spec.frame_mut() {
@@ -7342,7 +7349,9 @@ fn run_simulation(
         if let Some(root) = root {
             if !readings.is_empty() {
                 // Legacy JointInstances have no constraint debug-load API.
-                state_rc.borrow_mut().loads.extend(readings.into_iter().enumerate()
+                let mut state = state_rc.borrow_mut();
+                state.may_have_pair_loads |= pair_mover || !mech_constraints.is_empty();
+                state.loads.extend(readings.into_iter().enumerate()
                     .filter(|(i, (_, s))| s.applied && (*i < first_joint || !legacy_axis(&mech_constraints[*i-first_joint].class)))
                     .filter(|(_, (binding, _))| fallen.is_empty() || (
                         !fallen.contains(scan.parts[binding.first].as_ref())
