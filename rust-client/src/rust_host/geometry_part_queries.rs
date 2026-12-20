@@ -2061,9 +2061,14 @@ fn owned_compound_mesh_translation_merges_simultaneous_piece_hits() {
     }
 }
 
+struct FluidSurface {
+    faces: Box<[[V3;3]]>,
+    moments: std::sync::OnceLock<Option<(f64,V3,[V3;3])>>,
+}
+
 /// Immutable world-space geometry for a single fixed part. The stepper
 /// loads these only after a broad-phase hit and drops them on part edits.
-pub(crate) struct FixedGeometry(Body, std::sync::OnceLock<Option<Box<[[V3;3]]>>>, Option<Box<PieceIndex>>);
+pub(crate) struct FixedGeometry(Body, std::sync::OnceLock<Option<Box<FluidSurface>>>, Option<Box<PieceIndex>>);
 impl std::fmt::Debug for FixedGeometry {
     fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {
         f.debug_struct("FixedGeometry").field("pieces",&self.0.piece_count()).finish()
@@ -2273,25 +2278,33 @@ impl FixedGeometry {
         overlap(&Self::source(a),&Self::source(b),margin,&mut 0).ok()
     }
     pub(in crate::rust_host) fn water_faces(&self) -> Option<&[[V3;3]]> {
+        Some(&self.fluid_surface()?.faces)
+    }
+    fn fluid_surface(&self) -> Option<&FluidSurface> {
         self.1.get_or_init(|| {
             let Geometry::Hulls(pieces) = &self.0.geometry else { return None };
             let mut work = 0;
             let mut index = PieceIndex::new(&self.0, &self.0, &mut work).ok()?;
-            crate::rust_host::editable::water_faces(pieces, |low, high, margin, ids| {
+            let faces = crate::rust_host::editable::water_faces(pieces, |low, high, margin, ids| {
                 ids.clear();
                 ids.extend(index.query(Bounds { low, high }, margin, pieces.len(), &mut work).ok()?);
                 Some(())
-            })
+            })?;
+            Some(Box::new(FluidSurface { faces, moments: Default::default() }))
         }).as_deref()
     }
     pub(crate) fn solid_moments(&self) -> Option<(f64,V3,[V3;3])> {
+        let surface = self.fluid_surface()?;
+        *surface.moments.get_or_init(|| Self::integrate_moments(&surface.faces))
+    }
+    fn integrate_moments(faces: &[[V3;3]]) -> Option<(f64,V3,[V3;3])> {
         // Signed tetrahedra from the origin to each exterior face. The
         // common factor of six cancels in the normalized moments.
         let mut volume = 0.;
         let mut first = [0.;3];
         let mut magnitude = [0.;3];
         let mut second = [[0.;3];3];
-        for &[a,b,c] in self.water_faces()? {
+        for &[a,b,c] in faces {
             let weight = dot3(a,cross(b,c));
             let sum = add3(add3(a,b),c);
             volume += weight;
@@ -2321,7 +2334,7 @@ impl FixedGeometry {
     // Fluid-only consumers do not need to retain the source hull vertices.
     pub(in crate::rust_host) fn into_fluid_faces(self) -> Option<Box<[[V3;3]]>> {
         self.water_faces()?;
-        self.1.into_inner().flatten()
+        Some(self.1.into_inner().flatten()?.faces)
     }
     pub(in crate::rust_host) fn query_mesh(ctx: &WorldRef, id: &str, work: &mut usize)
         -> mlua::Result<Option<Self>> {
@@ -2705,7 +2718,9 @@ impl FixedGeometry {
     pub(in crate::rust_host) fn bytes(&self)->usize {
         let index = self.2.as_ref().map_or(0, |i| std::mem::size_of::<PieceIndex>()
             + i.spans.capacity() * std::mem::size_of::<(f64,f64,FaceSpan)>());
-        std::mem::size_of::<Self>()+index+match &self.0.geometry {
+        let surface = self.1.get().and_then(Option::as_ref).map_or(0, |s|
+            std::mem::size_of::<FluidSurface>() + std::mem::size_of_val(&*s.faces));
+        std::mem::size_of::<Self>()+index+surface+match &self.0.geometry {
             Geometry::Primitive(_)=>0,
             Geometry::Hulls(h)=>h.capacity()*std::mem::size_of::<Vec<V3>>()+
                 h.iter().map(|v|v.capacity()*std::mem::size_of::<V3>()).sum::<usize>(),

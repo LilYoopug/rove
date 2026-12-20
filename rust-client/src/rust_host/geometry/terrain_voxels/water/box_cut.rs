@@ -1222,6 +1222,34 @@ fn mixed_pool_projected_mesh_gap_needs_no_water() {
 }
 
 #[test]
+fn fully_wet_mesh_keeps_offset_center_and_intrinsic_spin() {
+    let points = Bounds::cell([-10.;3],[10.;3]).corners();
+    let mut pool = PoolMesh {
+        low:[-10.;3], high:[10.;3], winding:1., drained:vec![], index:vec![], faces:vec![],
+    };
+    for face in Bounds::BOX_FACES {
+        let [a,b,c,d] = face.map(|i|points[i]);
+        pool.faces.extend([[a,b,c],[a,c,d]]);
+    }
+    // The hull fills only the positive half of local X, rotated onto world Y.
+    let mesh = FixedGeometry::from_hulls(vec![
+        Bounds::cell([0.,-1.,-1.],[1.;3]).corners().to_vec()
+    ]);
+    let rot = [0.,-1.,0., 1.,0.,0., 0.,0.,1.];
+    for spin in [None,Some([1.,2.,3.])] {
+        let wet = pool.owned(&Default::default(),1,[2.,3.,4.],&rot,[2.;3],Some(&mesh),spin).unwrap();
+        assert_eq!(wet.fraction,1.);
+        assert_eq!(wet.gradient,0.);
+        assert!(length3(sub3(wet.center,[2.,3.5,4.])) < 1e-12,"{wet:?}");
+        if spin.is_some() {
+            assert!(length3(sub3(wet.spin_load.unwrap(),[5./12.,4./3.,1.25])) < 1e-12);
+        } else {
+            assert!(wet.spin_load.is_none());
+        }
+    }
+}
+
+#[test]
 fn mesh_water_plane_preserves_spin_gradient_and_reversed_winding() {
     let mesh = crate::rust_host::geometry::FixedGeometry::from_hulls(vec![
         (0..8).map(|i| std::array::from_fn(|j| if i & (1<<j) == 0 { -1. } else { 1. })).collect()
