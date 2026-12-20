@@ -7,6 +7,16 @@ use std::collections::{BTreeSet, HashMap};
 #[derive(Default)]
 pub(super) struct Receipt(HashMap<usize, Vec<(String, String)>>);
 impl Receipt {
+    pub(super) fn publish_all(&mut self, lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
+        if self.0.is_empty() { return Ok(()); }
+        let mut indices: Vec<_> = self.0.keys().copied().collect();
+        indices.sort_unstable();
+        for index in indices {
+            self.publish(lua, ctx, index)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn publish(&mut self, lua: &Lua, ctx: &WorldRef, index: usize) -> mlua::Result<()> {
         for (id, name) in self.0.remove(&index).unwrap_or_default() {
             world::fire_attribute_changed(lua, ctx, &id, &name)?;
