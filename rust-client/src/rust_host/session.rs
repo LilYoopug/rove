@@ -163,7 +163,7 @@ impl Session {
         [
             scheduler::next_wake_at(&vm.scheduler, earliest),
             world.debris.next_deadline(earliest),
-            vm.lagged.front().map(|(arrival, _, _)| {
+            vm.lagged.front().map(|(arrival, _)| {
                 arrival.checked_add(vm.replication_lag()).unwrap_or(*arrival).max(earliest)
             }),
             super::actors::next_timer_wake(&vm.lua, &world, earliest),
@@ -277,8 +277,39 @@ impl Session {
     }
 }
 
+const LAG_LIMIT: usize = 4 * 1024 * 1024;
+
+// Keep the queue bound in actual payload bytes, not the encoded size of
+// a retained tree of maps, strings and vectors. Local inputs run immediately.
+fn pack_replication(delta: &Json, remaining: usize) -> Result<Box<[u8]>, String> {
+    struct Limited(Vec<u8>, usize);
+    impl std::io::Write for Limited {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if bytes.len() > self.1 - self.0.len() {
+                return Err(std::io::Error::other("offline replication lag queue is full"));
+            }
+            self.0.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+    }
+    use serde::Serializer;
+    let mut out = Limited(Vec::new(), remaining);
+    let fields = delta.as_object().ok_or("expected a replication object")?;
+    serde_json::Serializer::new(&mut out).collect_map(fields.iter().filter(|(key, _)| {
+        !matches!(key.as_str(), "input_events" | "input_capabilities" | "engine_poses" | "engine_owned_part_updates")
+    })).map_err(|e| e.to_string())?;
+    Ok(out.0.into_boxed_slice())
+}
+
+fn actor_receipt(action: &Json, previous: u64) -> bool {
+    action["sequence"].as_u64().unwrap_or(0) > previous
+        && (super::collection_events::relevant(action) || super::attribute_events::relevant(action)
+            || super::property_events::relevant(action))
+}
+
 struct Vm {
-    lagged: std::collections::VecDeque<(Instant, usize, Json)>,
+    lagged: std::collections::VecDeque<(Instant, Box<[u8]>)>,
     lagged_bytes: usize,
     deferred_receipts: Vec<Json>,
     /// An upper bound on the summed compact JSON sizes of `deferred_receipts`.
@@ -550,20 +581,12 @@ impl Vm {
         Duration::try_from_secs_f64(seconds).unwrap_or_default()
     }
 
-    fn receive<'a>(&mut self, delta: &'a Json, shared: Option<&SharedProjectedWorldView>,
-        received_changes: &mut Vec<&'a Json>) -> Result<(), String> {
+    fn receive(&mut self, delta: &Json, shared: Option<&SharedProjectedWorldView>) -> Result<u64, String> {
         let previous_sequence = self.world.borrow().sequence;
         let stage = Instant::now();
         world::apply_delta_with_lua(&self.lua, &self.world, delta, shared)
             .map_err(|e| e.to_string())?;
         self.stage_timings.entry("apply_delta").or_default().observe(stage);
-        // Forward ordered event-producing receipts through the existing
-        // Actor frame sync, without another world copy or persistent queue.
-        let actions = delta["actions"].as_array().unwrap();
-        received_changes.extend(actions.iter().filter(|a| {
-            a["sequence"].as_u64().unwrap_or(0) > previous_sequence
-                && (super::collection_events::relevant(a) || super::attribute_events::relevant(a) || super::property_events::relevant(a))
-        }));
         self.actor_io
             .queue_delta_events(delta, previous_sequence)
             .map_err(|e| e.to_string())?;
@@ -579,7 +602,7 @@ impl Vm {
             previous_sequence,
         )
         .map_err(|e| e.to_string())?;
-        Ok(())
+        Ok(previous_sequence)
     }
 
     fn request(
@@ -637,30 +660,26 @@ impl Vm {
         let mut engine_owned = None;
         let mut local_update = None;
         let mut received_changes = Vec::new();
-        let mut released = Vec::new();
         if !self.lagged.is_empty() {
             let lag = self.replication_lag();
             let now = Instant::now();
             // Never let a projected view overtake an older standalone batch.
-            while self.lagged.front().is_some_and(|(arrival, _, _)|
+            while self.lagged.front().is_some_and(|(arrival, _)|
                 shared.is_some() || now.duration_since(*arrival) >= lag)
             {
-                let item = self.lagged.pop_front().unwrap();
-                self.lagged_bytes -= item.1;
-                released.push(item);
-            }
-            let mut applied = 0;
-            for (_, _, delta) in &released {
-                if let Err(error) = self.receive(delta, None, &mut received_changes) {
-                    // Reject only the faulty receipt. Later items must still
-                    // precede everything that hasn't reached its deadline.
-                    for item in released.into_iter().skip(applied + 1).rev() {
-                        self.lagged_bytes += item.1;
-                        self.lagged.push_front(item);
+                let (_, packed) = self.lagged.pop_front().unwrap();
+                self.lagged_bytes -= packed.len();
+                let mut delta: Json = serde_json::from_slice(&packed).map_err(|e| e.to_string())?;
+                let previous = self.receive(&delta, None)?;
+                // Move only the event-producing rows into the next Actor
+                // sync. A rejected later update cannot lose these receipts.
+                if let Some(actions) = delta["actions"].as_array_mut() {
+                    for action in actions.drain(..).filter(|a| actor_receipt(a, previous)) {
+                        self.deferred_receipt_bytes = self.deferred_receipt_bytes.saturating_add(
+                            crate::json_bounds::upper_bound(&action, LAG_LIMIT).unwrap_or(LAG_LIMIT + 1));
+                        self.deferred_receipts.push(action);
                     }
-                    return Err(error);
                 }
-                applied += 1;
             }
         }
         match op {
@@ -703,18 +722,16 @@ impl Vm {
                 if shared.is_none() && !local_only && !self.replication_lag().is_zero()
                     && delta["sequence"].is_u64() && delta["actions"].is_array()
                 {
-                    let bytes = crate::json_bounds::encoded_len(delta);
-                    if self.lagged.len() >= 256 || self.lagged_bytes.saturating_add(bytes) > 4 * 1024 * 1024 {
+                    if self.lagged.len() >= 256 {
                         return Err("offline replication lag queue is full".into());
                     }
-                    let mut held = delta.clone();
-                    for key in ["input_events", "input_capabilities", "engine_poses", "engine_owned_part_updates"] {
-                        held.as_object_mut().unwrap().remove(key);
-                    }
-                    self.lagged.push_back((Instant::now(), bytes, held));
-                    self.lagged_bytes += bytes;
+                    let packed = pack_replication(delta, LAG_LIMIT - self.lagged_bytes)?;
+                    self.lagged_bytes += packed.len();
+                    self.lagged.push_back((Instant::now(), packed));
                 } else {
-                    self.receive(delta, shared, &mut received_changes)?;
+                    let previous = self.receive(delta, shared)?;
+                    received_changes.extend(delta["actions"].as_array().unwrap().iter()
+                        .filter(|a| actor_receipt(a, previous)));
                 }
                 if let Some(capabilities) = delta.get("input_capabilities") {
                     input::update_capabilities(&self.lua, capabilities)
