@@ -838,6 +838,49 @@ mod tests {
     }
 
     #[test]
+    fn separation_restores_authored_surface_drives_and_part_settings() -> Result<()> {
+        let (lua, _world) = crate::rust_host::editable_tests::setup()?;
+        lua.load(r#"
+            local g=game:GetService("GeometryService")
+            local a,b=Instance.new("Part"),Instance.new("Part")
+            a.Size,b.Size=p(2,2,2),p(2,2,2)
+            b.Position=p(2,0,0)
+            a.RightSurface=Enum.SurfaceType.Motor
+            a.RightSurfaceInput=Enum.InputType.Constant
+            a.RightParamA,a.RightParamB=-.25,.125
+            a.Locked,a.EnableFluidForces,a.RootPriority=true,false,32
+            b.RootPriority=-12
+            b.BackSurface=Enum.SurfaceType.Glue
+            local u=g:UnionAsync(a,{b})[1]
+            a.RightSurface=Enum.SurfaceType.Smooth
+            a:Destroy()
+            b:Destroy()
+            local parts=g:SeparateAsync({u})
+            local first,second=parts[1],parts[2]
+            assert(first.RightSurface==Enum.SurfaceType.Motor,"missing motor")
+            assert(first.RightSurfaceInput==Enum.InputType.Constant)
+            assert(first.RightParamA==-.25 and first.RightParamB==.125)
+            assert(first.Locked and not first.EnableFluidForces and first.RootPriority==32)
+            assert(second.RootPriority==-12 and second.BackSurface==Enum.SurfaceType.Glue)
+            first.Parent,second.Parent=workspace,workspace
+            first:MakeJoints({second})
+            assert(first:GetJoints()[1]:IsA("RotateV"))
+            local seat=Instance.new("VehicleSeat")
+            seat.Disabled,seat.HeadsUpDisplay=true,false
+            seat.Torque,seat.MaxSpeed,seat.TurnSpeed=22,80,3
+            local spawn=Instance.new("SpawnLocation")
+            spawn.Enabled,spawn.Duration,spawn.Neutral=false,19,false
+            spawn.AllowTeamChangeOnTouch=true
+            spawn.TeamColor=BrickColor.new("Bright red")
+            local restored=g:SeparateAsync(g:NegateAsync({seat,spawn}))
+            local v,s=restored[1],restored[2]
+            assert(v.Disabled and not v.HeadsUpDisplay and v.Torque==22 and v.MaxSpeed==80 and v.TurnSpeed==3)
+            assert(not s.Enabled and s.Duration==19 and not s.Neutral and s.AllowTeamChangeOnTouch)
+            assert(s.TeamColor==spawn.TeamColor)
+        "#).exec()
+    }
+
+    #[test]
     fn separate_restores_nested_inputs_relative_to_current_solid() -> Result<()> {
         let (lua, _world) = crate::rust_host::editable_tests::setup()?;
         lua.load(
