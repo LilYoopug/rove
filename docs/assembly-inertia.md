@@ -19,14 +19,18 @@ dimension, consistent with this runtime's primitive mass rules.
 Anchored assemblies and parts without a Workspace physics container return an
 infinite torque vector or zero angular acceleration. Destroyed receivers, invalid
 arguments, unknown mass or geometry, and nonfinite results are errors. Mesh and
-union inertia are not inferred from a bounding box or render mesh. WorldModel
+union parts use stored covariance, valid received volume inertia, or collision
+hull moments when available. Without those, the accumulator uses block
+covariance about the resolved local center. WorldModel
 physics behavior and exact native edge-case agreement remain unverified.
 
 Queries read the current world each time. They do not set properties, apply a
 force, enqueue outgoing movement, or retain tensor caches. Accumulation stores one
 member's tensor at a time, with a maximum of 4096 members. Existing graph traversal
-also applies its own limits. Online centered accumulation avoids cancellation
-from subtracting large world-origin moments; inverse solves use a scaled Cholesky
+also applies its own limits. Accumulation subtracts the first contributing
+part's pivot before adding rotated local center offsets. This preserves
+small offsets even when adding them directly to world coordinates would
+round them away. Inverse solves use a scaled Cholesky
 factorization. This is not a measured peak-RAM claim.
 
 Verification uses synthetic received updates and authored Luau scripts in the
