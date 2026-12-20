@@ -203,6 +203,9 @@ const MOVE_TO_TIMEOUT_SECONDS: f64 = 8.0;
 const MAX_AUTO_DT: f64 = 0.25;
 const MAX_SUBSTEP_DT: f64 = 1.0 / 60.0;
 const TIME_EPS: f64 = 1e-9;
+// A fast moving pin can cover more than the distance solver's contact
+// tolerance during TIME_EPS. Keep these short corrections distinct.
+const PIN_CATCH_EPS: f64 = 1e-13;
 
 // All predictors share the same clock. Charge the step budget only
 // once per distinct time, before adding the regular grid and deadlines.
@@ -3341,7 +3344,7 @@ fn moving_support_load(
                 read_vec3_prop(ctx, part, "AssemblyLinearVelocity").unwrap_or_default()
             } else { velocity };
             if matches!(class, "RopeConstraint" | "SpringConstraint") && hi.is_finite()
-                && (!driven || class == "RopeConstraint") && angular != [0.;3]
+                && angular != [0.;3]
                 && rod::ballistic_catch(delta, sub3(velocity,linear), angular,
                     scale3(linear,-1.), 0., (lo,hi), dt).is_some() {
                 return true;
@@ -3941,6 +3944,59 @@ struct MechanicalConstraintSpec {
     ep0: ConstraintEndpoint,
     ep1: ConstraintEndpoint,
     kind: ConstraintKind,
+}
+
+fn driven_catch(mc: &MechanicalConstraintSpec, assemblies: &[SimulatedAssembly],
+    side: usize, linear: [f64;3], gravity: f64, dt: f64, lo: f64, hi: f64,
+) -> Option<(f64, [f64;3])> {
+    let (pin,load) = if side == 0 { (&mc.ep0,&mc.ep1) } else { (&mc.ep1,&mc.ep0) };
+    let ConstraintEndpoint::Static { world_pos, angular, velocity, .. } = pin else { return None };
+    let (position,_,speed,_,inverse,_) = eval_endpoint(load,assemblies);
+    let delta = sub3(position,*world_pos);
+    let tangent = sub3(*velocity,linear);
+    let drift = sub3(speed,linear);
+    let distance = len3(delta);
+    let motor = match mc.kind {
+        ConstraintKind::Rope { winch, .. } => winch,
+        _ => None,
+    };
+    let driven_spring = matches!(mc.kind, ConstraintKind::Spring { .. })
+        && rod::passive_limits(&mc.kind).is_none();
+    // Predict the drive impulse over the actual flight to the
+    // catch. The attachment is centered, so its inverse mass is
+    // the full radial response. Gravity is split around the drift.
+    let launch = |h: f64| {
+        if driven_spring {
+            let mut free = speed;
+            free[1] -= 0.5 * gravity * h;
+            // spring_impulse returns the impulse on endpoint 1.
+            let (impulse, sign) = if side == 0 {
+                (spring_impulse(mc, assemblies, h, *world_pos, position, *velocity, free), 1.)
+            } else {
+                (spring_impulse(mc, assemblies, h, position, *world_pos, free, *velocity), -1.)
+            };
+            return add3(drift, scale3(impulse.unwrap_or_default(), sign * inverse));
+        }
+        let Some(motor) = motor else { return drift };
+        let mut relative = sub3(drift, tangent);
+        relative[1] -= 0.5 * gravity * h;
+        let axis = separation_axis(delta, distance, relative);
+        let (desired, cap) = motor.command(distance, h);
+        let change = (desired - dot3(relative, axis)).clamp(-cap * inverse, cap * inverse);
+        add3(drift, scale3(axis, change))
+    };
+    let catch = |h| rod::ballistic_catch(delta,tangent,*angular,launch(h),gravity,(lo,hi),dt);
+    let mut hit = catch(dt);
+    if motor.is_some() || driven_spring {
+        for _ in 0..6 {
+            let Some(h) = hit else { break };
+            if h <= TIME_EPS { break; }
+            let Some(next) = catch(h) else { break };
+            hit = Some(next);
+            if (next - h).abs() < 1e-12 { break; }
+        }
+    }
+    hit.map(|time| (time, launch(time)))
 }
 
 // Keep the absolute rest threshold for coincident attachments, but never
@@ -5811,6 +5867,8 @@ fn run_simulation(
     // solvers get the remaining flight, including the rebound.
     let mut orbital_gravity = false;
     let mut initial_orbital_stops = Vec::new();
+    let mut driven_pins = Vec::new();
+    let mut split_budget = 0;
     if !end_pins.is_empty() {
         let count = assemblies.len().max(1);
         let budget = MAX_SIMULATED_ASSEMBLIES.pow(2) * substep_count(MAX_AUTO_DT);
@@ -5819,15 +5877,14 @@ fn run_simulation(
             let mc = &mech_constraints[index];
             let (lo, hi, restitution) = match mc.kind {
                 ConstraintKind::Rope { length, restitution, .. } => (0., length, restitution),
-                _ => match rod::passive_limits(&mc.kind) {
-                    Some((lo, hi)) => (lo, hi, 0.),
-                    None => continue,
-                },
+                ConstraintKind::Spring { limits_enabled: true, min_length, max_length, .. }
+                    if max_length > 0. => (min_length, max_length, 0.),
+                _ => continue,
             };
             let (pin,load) = if side == 0 { (&mc.ep0,&mc.ep1) } else { (&mc.ep1,&mc.ep0) };
             let ConstraintEndpoint::Static { world_pos, angular, velocity, .. } = pin else { continue };
             if *angular == [0.;3] || !rod::passive_load(mc,&assemblies) { continue; }
-            let (position,_,speed,_,inverse,_) = eval_endpoint(load,&assemblies);
+            let (position,_,speed,..) = eval_endpoint(load,&assemblies);
             let delta = sub3(position,*world_pos);
             let tangent = sub3(*velocity,linear);
             let drift = sub3(speed,linear);
@@ -5836,47 +5893,25 @@ fn run_simulation(
             // speed here is the incoming speed at the attachment.
             let distance = len3(delta);
             let radial = dot3(delta,sub3(drift,tangent));
-            let motor = match mc.kind {
-                ConstraintKind::Rope { winch, .. } => winch,
-                _ => None,
-            };
-            // Predict the motor impulse over the actual flight to the
-            // catch. The attachment is centered, so its inverse mass is
-            // the full radial response. Gravity is split around the drift.
-            let launch = |h: f64| {
-                let Some(motor) = motor else { return drift };
-                let mut relative = sub3(drift, tangent);
-                relative[1] -= 0.5 * gravity * h;
-                let axis = separation_axis(delta, distance, relative);
-                let (desired, cap) = motor.command(distance, h);
-                let change = (desired - dot3(relative, axis)).clamp(-cap * inverse, cap * inverse);
-                add3(drift, scale3(axis, change))
-            };
             let initial = (distance == hi && radial > 0.) || (distance == lo && radial < 0.);
             let impact = if initial {
                 initial_orbital_stops.push((index,distance,restitution,radial > 0.));
-                Some(0.)
+                Some((0., drift))
             } else if boundaries.len() >= cap {
                 // No space for new flight boundaries, but subsequent
                 // contacts at t=0 don't require any extra steps.
                 continue;
             } else {
-                let catch = |h| rod::ballistic_catch(delta,tangent,*angular,launch(h),gravity,(lo,hi),dt);
-                let mut hit = catch(dt);
-                if motor.is_some() {
-                    for _ in 0..6 {
-                        let Some(h) = hit else { break };
-                        if h <= TIME_EPS { break; }
-                        let Some(next) = catch(h) else { break };
-                        hit = Some(next);
-                        if (next - h).abs() < 1e-12 { break; }
-                    }
-                }
-                hit
+                driven_catch(mc, &assemblies, side, linear, gravity, dt, lo, hi)
             };
-            if let Some(time) = impact {
+            if let Some((time, incoming)) = impact {
+                if matches!(mc.kind, ConstraintKind::Rope { winch: Some(_), .. })
+                    || matches!(mc.kind, ConstraintKind::Spring { .. }) && rod::passive_limits(&mc.kind).is_none()
+                {
+                    driven_pins.push((index,side,linear,lo,hi));
+                    split_budget = (cap + regular_steps).min(MAX_EXPLICIT_BODY_STEPS / count);
+                }
                 if !initial { insert_boundary(&mut boundaries,time); }
-                let incoming = if initial { drift } else { launch(time) };
                 rod::rebound_boundaries(delta,tangent,*angular,incoming,gravity,(lo,hi),restitution,
                     dt,time,&mut boundaries,cap);
                 if gravity != 0. {
@@ -5960,7 +5995,7 @@ fn run_simulation(
             boundaries.dedup_by(|a,b| (*a - *b).abs() <= TIME_EPS);
         }
     }
-    let substeps = regular_steps.max(boundaries.len());
+    let mut substeps = regular_steps.max(boundaries.len());
     // Preserve the ordinary semi-implicit force clock for isolated
     // free bodies. Extra impact times subdivide their drift, not the
     // gravity kick. Bodies near a contact still need every force sample.
@@ -6036,7 +6071,26 @@ fn run_simulation(
         observe_touches && assemblies.iter().any(|a|a.can_collide && a.can_touch));
     let mut previous_h = 0.;
     let mut gravity_clock = 0.;
-    for substep in 0..substeps {
+    let mut substep = 0;
+    while substep < substeps {
+        // A split for another joint changes the drive impulse and can move
+        // a later catch just past its planned boundary. Recheck the actual
+        // remaining flight, within the original subdivision budget.
+        if substep > 0 && substeps < split_budget && !boundaries.is_empty() {
+            let span = boundaries[substep] - elapsed;
+            let mut first = span;
+            for &(index,side,linear,lo,hi) in &driven_pins {
+                if let Some((time,_)) = driven_catch(&mech_constraints[index], &assemblies,
+                    side, linear, gravity, span, lo, hi)
+                {
+                    if time > PIN_CATCH_EPS { first = first.min(time); }
+                }
+            }
+            if first < span - PIN_CATCH_EPS {
+                boundaries.insert(substep, elapsed + first);
+                substeps += 1;
+            }
+        }
         let (end, h) = if let Some(&end) = boundaries.get(substep) {
             (end, end - elapsed)
         } else {
@@ -6423,6 +6477,7 @@ fn run_simulation(
             frame.finish_impacts(&mut visits,substep,start_time+elapsed,h);
             visits.frame_end=(substep+1) as f64;
         }
+        substep += 1;
     }
 
     if !explicit_call && !full_gravity && mech_constraints.is_empty() {

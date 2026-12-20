@@ -13475,6 +13475,59 @@ fn orbiting_spring_compresses_and_releases_between_samples() {
 }
 
 #[test]
+fn driven_spring_catches_both_stops_during_a_full_anchor_turn() {
+    for automatic in [true, false] {
+        let (lua,ctx,sched)=tests::setup_world(Vec::new());
+        lua.load(r#"
+            workspace.Gravity=0
+            cases={}
+            for _,sign in {-1,1} do
+                for _,reverse in {false,true} do
+                    local base=Instance.new("Part",workspace)
+                    base.Anchored,base.CanCollide=true,false
+                    base.Position=Vector3.new(0,50,#cases*10)
+                    local tip=Instance.new("Part",workspace)
+                    tip.CanCollide=false
+                    tip.Position=base.Position+Vector3.xAxis*(4+sign*.25)
+                    local a,b=Instance.new("Attachment",base),Instance.new("Attachment",tip)
+                    a.Position=Vector3.xAxis*(sign*.25)
+                    local c=Instance.new("SpringConstraint",workspace)
+                    c.Attachment0,c.Attachment1=if reverse then b else a,if reverse then a else b
+                    c.LimitsEnabled,c.MinLength,c.MaxLength=true,3.51,4.49
+                    c.FreeLength,c.Stiffness,c.Damping,c.MaxForce=4,1000,10,tip.AssemblyMass*6
+                    table.insert(cases,{base,tip,c,sign})
+                end
+            end
+        "#).exec().unwrap();
+        tests::pump_frames(&lua,&ctx,&sched,5,1./60.);
+        lua.load("for _,t in cases do t[1].AssemblyAngularVelocity=Vector3.zAxis*(120*math.pi) end").exec().unwrap();
+        if automatic {
+            tests::pump_frames(&lua,&ctx,&sched,1,1./60.);
+        } else {
+            lua.load("workspace:StepPhysics(1/60)").exec().unwrap();
+        }
+        lua.load(r#"
+            for _,t in cases do
+                local base,tip,c,sign=unpack(t)
+                local radius=sign*.25
+                local x=4+radius
+                local stop=if sign>0 then c.MaxLength else c.MinLength
+                local theta=math.acos((x*x+radius*radius-stop*stop)/(2*x*radius))
+                local arm=CFrame.Angles(0,0,theta).RightVector*radius
+                local normal=(Vector3.xAxis*x-arm).Unit
+                local w=base.AssemblyAngularVelocity
+                local remaining=1/60-theta/w.Z
+                -- At contact the radial speeds match. The spring then
+                -- pulls away from the stop at its force cap.
+                local v=normal*(w:Cross(arm):Dot(normal)-sign*6*remaining)
+                assert((tip.AssemblyLinearVelocity-v).Magnitude<.002,tostring(tip.AssemblyLinearVelocity).." vs "..tostring(v))
+                assert((tip.Position-base.Position-Vector3.xAxis*x-v*remaining).Magnitude<.0001)
+            end
+        "#).exec().unwrap();
+    }
+}
+
+#[test]
 fn winched_rope_catches_a_full_anchor_turn_from_rest() {
     for automatic in [true, false] {
         let (lua,ctx,sched)=tests::setup_world(Vec::new());
