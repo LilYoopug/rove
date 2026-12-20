@@ -79,55 +79,51 @@ fn rate(t: &TrackState, store: &Store) -> f64 {
 
 // The requested joints may already be unparented. Walk backwards from
 // Part0 using both the supplied motors and links still on the assembly.
-fn ancestry(ctx: &WorldRef, graph: &joint_graph::Graph, joints: &[Joint]) -> Vec<Vec<String>> {
-    let mut incoming = HashMap::new();
+fn ancestry(ctx: &WorldRef, graph: &joint_graph::Graph, joints: &[Joint]) -> targets::Branches {
+    let mut endpoints = Vec::new();
+    let mut owners = HashMap::new();
+    let mut requested = HashSet::new();
+    let mut queue = std::collections::VecDeque::new();
     for j in joints {
-        incoming
-            .entry(j.child.as_str())
-            .and_modify(|parent| {
-                if *parent != Some(j.parent.as_str()) {
-                    *parent = None;
-                }
-            })
-            .or_insert(Some(j.parent.as_str()));
+        requested.insert(j.id.as_str());
+        endpoints.push((Rc::from(j.id.as_str()), j.parent.clone(), j.child.clone()));
+        queue.push_back((j.parent.clone(), 0));
     }
+    // Only follow links upstream of requested motors. Shared ancestors
+    // are visited once, even when many fingers use the same wrist.
+    let mut seen = HashSet::new();
     let w = ctx.borrow();
-    joints
-        .iter()
-        .map(|j| {
-            let mut names = Vec::new();
-            let mut part = j.parent.as_str();
-            let mut seen = HashSet::new();
-            while names.len() < 62 && seen.insert(part) {
-                let mut parent = incoming.get(part).copied().unwrap_or(None);
-                if incoming.get(part) == Some(&None) {
-                    break;
-                }
-                for &slot in graph.incident.get(part).into_iter().flatten() {
-                    let edge = &graph.edges[slot];
-                    if edge.class != "Motor6D" || edge.b.as_deref() != Some(part) {
-                        continue;
-                    }
-                    let Some(a) = edge.a.as_deref() else { continue };
-                    if parent.is_some_and(|p| p != a) {
-                        parent = None;
-                        break;
-                    }
-                    parent = Some(a);
-                }
-                let Some(next) = parent else { break };
-                if seen.contains(next) {
-                    break;
-                }
-                let Some(name) = w.nodes.header_name(next) else {
-                    break;
-                };
-                names.push(name.into_owned());
-                part = next;
+    while let Some((part, depth)) = queue.pop_front() {
+        if depth >= 62 || !seen.insert(part.clone()) { continue; }
+        if w.nodes.class_name(&part) == Some("Bone") {
+            if let Some(parent) = w.nodes.live_parent(&part) {
+                endpoints.push((Rc::from(part.as_str()), parent.clone(), part));
+                queue.push_back((parent, depth+1));
             }
-            names
-        })
-        .collect()
+            continue;
+        }
+        for &slot in graph.incident.get(&part).into_iter().flatten() {
+            let edge = &graph.edges[slot];
+            if edge.b.as_deref() != Some(&part) || requested.contains(edge.id.as_str()) { continue; }
+            let Some(owner) = edge.a.as_ref() else { continue };
+            let parent = match edge.class.as_str() {
+                "Motor6D" => owner.clone(),
+                "AnimationConstraint" => {
+                    let Some(socket) = stored_ref(ctx,&edge.id,"Attachment0").as_ref().and_then(world::ref_id) else { continue };
+                    let Some(driver) = socket_endpoint(ctx,socket,true,|_,_| Some(())) else { continue };
+                    if &driver != owner {
+                        owners.insert(edge.id.clone(),owner.clone());
+                        queue.push_back((owner.clone(),depth+1));
+                    }
+                    driver
+                }
+                _ => continue,
+            };
+            endpoints.push((Rc::from(edge.id.as_str()), parent.clone(), part.clone()));
+            queue.push_back((parent, depth+1));
+        }
+    }
+    targets::build_branches(ctx,&endpoints,&owners,&HashMap::new(),|id| requested.contains(id))
 }
 
 fn sample(
@@ -288,7 +284,7 @@ fn sample(
                 let score = |index: usize| -> Option<usize> {
                     if explicit.is_some() || channel.path.len() <= 2 { return Some(0); }
                     let paths = ancestors.get_or_init(|| ancestry(ctx, graph, joints));
-                    targets::branch_depth(&paths[index], &channel.path[..channel.path.len()-2])
+                    paths.depth(&joints[index].id, &channel.path[..channel.path.len()-1])
                 };
                 let Some(best) = targets.iter().filter_map(|&i| score(i)).max() else { continue };
                 for &index in targets {
