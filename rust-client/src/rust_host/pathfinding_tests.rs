@@ -3170,6 +3170,20 @@ fn received_legacy_root_speed_survives_weld_refresh() -> mlua::Result<()> {
     }), None)?;
     assert_eq!(read()?, (7,4));
     assert_eq!(root()?, (7,4));
+    lua.load(r#"
+        local t = workspace.Base
+        assert((t.Velocity - t:GetVelocityAtPosition(t.Position)).Magnitude < 1e-5, tostring(t.Velocity))
+    "#).exec()?;
+    super::world::apply_delta_with_lua(&lua, &world, &json!({
+        "version":1,"delta":true,"sequence":6,"actions":[
+            {"kind":"set","sequence":6,"id":"Base","fields":{"AssemblyAngularVelocity":{"$vector3":[0,0,0]}}}
+        ]
+    }), None)?;
+    lua.load(r#"
+        local t = workspace.Base
+        assert(t.RotVelocity == Vector3.zero)
+        assert(t.Velocity == Vector3.new(7,0,0))
+    "#).exec()?;
     Ok(())
 }
 
