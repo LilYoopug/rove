@@ -60,6 +60,8 @@ type ObservedProperty = (String, &'static str, Value);
 fn host_value(lua: &Lua, ctx: &world::WorldRef, id: &str, key: &str) -> Option<Value> {
     match key {
         "PartyId" => Some(Value::String(party_id(lua, ctx, id))),
+        "Version" | "BaseUrl" | "SelectionThickness" =>
+            super::compat_members::observed_client_setting(lua, ctx, id, key),
         // Compare the same effective values as the solver, including
         // received properties and script overrides ahead of host defaults.
         "Gravity" | "AirDensity" | "AirTurbulenceIntensity" | "GlobalWind"
@@ -101,6 +103,9 @@ fn observed_properties(
         ("Player", "LocaleId", "property:LocaleId", settings || changed("playerLocales")),
         ("LocalizationService", "RobloxLocaleId", "property:RobloxLocaleId", settings),
         ("LocalizationService", "SystemLocaleId", "property:SystemLocaleId", settings),
+        ("CoreGui", "Version", "property:Version", settings),
+        ("ContentProvider", "BaseUrl", "property:BaseUrl", settings),
+        ("Selection", "SelectionThickness", "property:SelectionThickness", settings),
         ("UserGameSettings", "CameraYInverted", "property:CameraYInverted", settings),
         ("UserGameSettings", "MouseSensitivity", "property:MouseSensitivity", settings),
         ("UserGameSettings", "GamepadCameraSensitivity", "property:GamepadCameraSensitivity", settings),
@@ -219,6 +224,40 @@ fn gamepad_snapshot_and_hotplug_updates_reconcile_only_changed_slots() {
     vm.step_frame().unwrap();
     let check=vm.execute_control("return #changes,#u:GetConnectedGamepads()".into(),500).unwrap();
     assert_eq!(check["values"],json!([4.,0.]));
+}
+
+#[cfg(test)]
+#[test]
+fn client_metadata_signals_follow_effective_host_values() {
+    use serde_json::json;
+    let mut vm = Runtime::new(json!({
+        "version":1,"sequence":0,"offline_sandbox":true,"initial_replication_complete":true,
+        "services":{"Workspace":"ws"},
+        "nodes":[{"id":"game","class_name":"DataModel","name":"game"},
+            {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game"}]
+    }),32).unwrap();
+    let setup = vm.execute_control(r#"
+        counts = {0,0,0,0}
+        for i,pair in {{"CoreGui","Version"},{"ContentProvider","BaseUrl"},{"Selection","SelectionThickness"}} do
+            local obj = game:GetService(pair[1])
+            obj:GetPropertyChangedSignal(pair[2]):Connect(function() counts[i] += 1 end)
+            if i==1 then obj.Changed:Connect(function(k) if k=="Version" then counts[4]+=1 end end) end
+        end
+        return true
+    "#.into(),500).unwrap();
+    assert_eq!(setup["values"],json!([true]),"{setup}");
+    let mut check = |settings, expected| {
+        vm.patch_client_data(json!({"clientSettings":settings})).unwrap();
+        vm.step_frame().unwrap();
+        let reply = vm.execute_control("return table.concat(counts, ',')".into(),500).unwrap();
+        assert_eq!(reply["values"],json!([expected]));
+    };
+    let settings = json!({"Version":42,"BaseUrl":"https://www.roblox.com/custom/","SelectionThickness":0.125});
+    check(settings.clone(),"1,1,1,1");
+    check(settings,"1,1,1,1");
+    check(json!({"Version":43,"SelectionThickness":-1}),"2,2,2,2");
+    check(json!({"Version":-1}),"3,2,2,3");
+    check(json!(null),"3,2,2,3");
 }
 
 #[cfg(test)]
