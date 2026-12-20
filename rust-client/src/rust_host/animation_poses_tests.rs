@@ -4910,6 +4910,37 @@ fn repeated_constraint_branches_resolve_body_and_bone_paths() {
 }
 
 #[test]
+fn model_rooted_bone_folds_static_mounts_in_authoring_and_playback() {
+    let (lua, ctx) = setup();
+    lua.load(r#"
+        mount=Instance.new("Attachment",rig)
+        mount.CFrame=CFrame.new(0,3,0)*CFrame.Angles(0,0,math.pi/2)
+        local spacer=Instance.new("Attachment",mount)
+        spacer.CFrame=CFrame.new(2,0,0)
+        hip=Instance.new("Bone",spacer)
+        hip.Name="Hip"
+        hip.CFrame=CFrame.new(1,0,0)
+        local data=Instance.new("AnimationRigData")
+        assert(data:LoadFromModel(rig))
+        local index=assert(table.find(data:GetNames(),"Hip"),"missing mounted root")
+        assert(data:GetParents()[index]==0)
+        assert(data:GetPreTransforms()[index]==mount.CFrame*spacer.CFrame*hip.CFrame)
+    "#).exec().unwrap();
+    let mut data = clip(4.);
+    for frame in data["keyframes"].as_array_mut().unwrap() {
+        frame["poses"] = json!([pose(&["Rig","Hip"], 3.)]);
+    }
+    complete(&lua, "test", data);
+    lua.load("track:Play(0)").exec().unwrap();
+    step(&lua, &ctx, 0.1);
+    lua.load("assert(hip.Transform.X==3); mount.Parent=arm").exec().unwrap();
+    step(&lua, &ctx, 0.1);
+    lua.load("assert(hip.Transform.X==0); mount.Parent=rig").exec().unwrap();
+    step(&lua, &ctx, 0.1);
+    lua.load("assert(hip.Transform.X==3)").exec().unwrap();
+}
+
+#[test]
 fn nested_constraint_binds_driving_bone_to_driven_part() {
     let (lua, ctx) = setup();
     lua.load(r#"
