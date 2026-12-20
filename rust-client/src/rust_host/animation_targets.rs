@@ -99,19 +99,26 @@ pub(super) fn joints<'a>(
     Some(matching(rig, candidates, &path[..path.len()-2]))
 }
 
+// Ancestors run outward from the joint, while clip paths run inward.
+// An incomplete chain can match, but a known conflicting name cannot.
+pub(super) fn branch_depth<A: AsRef<str>, S: AsRef<str>>(ancestors: &[A], prefix: &[S]) -> Option<usize> {
+    for (actual, requested) in ancestors.iter().zip(prefix.iter().rev()) {
+        if actual.as_ref() != requested.as_ref() { return None; }
+    }
+    Some(ancestors.len().min(prefix.len()))
+}
+
 pub(super) fn matching<'a, S: AsRef<str>>(
     rig: &'a Rig, candidates: &'a [Rc<str>], prefix: &'a [S],
 ) -> impl Iterator<Item=&'a Rc<str>> {
     let score = move |id: &Rc<str>| {
-        rig.branches.as_ref().and_then(|b| b.get(id)).map_or(0, |ancestors| {
-            ancestors.iter().zip(prefix.iter().rev())
-                .take_while(|(a,b)| a.as_ref() == b.as_ref()).count()
-        })
+        rig.branches.as_ref().and_then(|b| b.get(id))
+            .map_or(Some(0), |ancestors| branch_depth(ancestors, prefix))
     };
-    let best = if candidates.len() > 1 && !prefix.is_empty() {
-        candidates.iter().map(score).max().unwrap_or(0)
-    } else { 0 };
-    candidates.iter().filter(move |id| best == 0 || score(id) == best)
+    // Explicit overrides are already resolved to a single target.
+    let disambiguate = candidates.len() > 1 && !prefix.is_empty();
+    let best = disambiguate.then(|| candidates.iter().filter_map(score).max()).flatten();
+    candidates.iter().filter(move |id| !disambiguate || best.is_some() && score(id) == best)
 }
 
 pub(super) fn faces<'a>(
