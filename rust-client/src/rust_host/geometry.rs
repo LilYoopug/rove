@@ -263,27 +263,7 @@ fn parse_frame_inner(inner: &Json) -> mlua::Result<([f64; 3], [f64; 9], bool)> {
     Ok((pos, rot, is_identity))
 }
 
-/// CFrames are float32 (like Roblox's), so a rotation is orthonormal only to
-/// ~1e-7. The convex solvers need it exact: re-orthonormalize in float64
-/// (Gram-Schmidt over the columns), which moves it by at most that much.
-pub(super) fn orthonormal_rotation(r: [f64; 9]) -> [f64; 9] {
-    // Float32 noise on an axis-aligned rotation (sin(pi) is -8.7e-8): snap it
-    // to zero so faces that are parallel stay exactly parallel for GJK.
-    let r = r.map(|v| if v.abs() < 1e-6 { 0. } else { v });
-    let col = |i: usize| [r[i], r[3 + i], r[6 + i]];
-    let norm = |v: [f64; 3]| {
-        let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-        if l > 0. && l.is_finite() { Some([v[0] / l, v[1] / l, v[2] / l]) } else { None }
-    };
-    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-    let (Some(x), y0) = (norm(col(0)), col(1)) else { return r };
-    let d = dot(x, y0);
-    let Some(y) = norm([y0[0] - d * x[0], y0[1] - d * x[1], y0[2] - d * x[2]]) else { return r };
-    let z = [x[1] * y[2] - x[2] * y[1], x[2] * y[0] - x[0] * y[2], x[0] * y[1] - x[1] * y[0]];
-    // Keep a reflection a reflection (validate_rotation decides about it).
-    let z = if dot(z, col(2)) < 0. { [-z[0], -z[1], -z[2]] } else { z };
-    [x[0], y[0], z[0], x[1], y[1], z[1], x[2], y[2], z[2]]
-}
+pub(super) use crate::movement_math::orthonormal_rotation;
 fn read_frame(v: &Json) -> mlua::Result<CFrameValue> {
     let inner = v
         .get("$cframe")

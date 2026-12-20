@@ -125,7 +125,7 @@ pub(crate) fn node_frame(node: &rove_client_core::world::ReadOnlyNode) -> Option
     } else {
         ["CFrame", "ReplicationPV"]
     };
-    keys.into_iter().find_map(|key| {
+    let base = keys.into_iter().find_map(|key| {
         let mut value = node.property(key)?;
         if let Value::Object(map) = &mut value {
             if let Some(frame) = map.remove("$cframe") { value = frame; }
@@ -133,8 +133,33 @@ pub(crate) fn node_frame(node: &rove_client_core::world::ReadOnlyNode) -> Option
         let position = value.get("position")?;
         let xyz = position.get("$vector3").unwrap_or(position).as_array()?;
         (xyz.len() == 3 && xyz.iter().all(|v| v.as_f64().is_some_and(f64::is_finite)))
-            .then_some(value)
-    })
+            .then_some((key, value))
+    });
+    // A split observation replaces only its own component. Prefer the
+    // complete frame on ties; a missing frame has no implicit rotation.
+    let newer = |key| node.has_property(key)
+        && base.as_ref().is_none_or(|(source, _)| revision(key) > revision(source));
+    let moved = newer("Position");
+    let angles = node.latest_key("Orientation", "Rotation");
+    let turned = newer(angles);
+    let mut frame = match base {
+        Some((_, value)) => value,
+        None if moved => Value::Object(Default::default()),
+        None => return None,
+    };
+    if moved {
+        frame["position"] = serde_json::json!(vector(node.property("Position"))?);
+    }
+    if turned {
+        let [x,y,z] = vector(node.property(angles))?.map(f64::to_radians);
+        let rotation = crate::movement_math::euler_rotation(x,y,z,angles == "Orientation");
+        if !rotation.iter().all(|n| n.is_finite()) { return None; }
+        let fields = frame.as_object_mut()?;
+        fields.remove("rotation_id");
+        fields.remove("packed_rotation");
+        frame["rotation"] = serde_json::json!(crate::movement_math::orthonormal_rotation(rotation));
+    }
+    Some(frame)
 }
 
 pub fn name_is(view: &WorldView, id: &str, expected: &str) -> bool {
@@ -157,6 +182,27 @@ mod tests {
     use super::*;
     use rove_client_core::world::WorldStore;
     use serde_json::json;
+
+    #[test]
+    fn split_frames_respect_missing_axes_and_revision_ties() {
+        let world = WorldStore::from_snapshot(&json!({"version":1,"sequence":8,"nodes":[
+            {"id":"center","class_name":"Part","properties":{"Position":[1,2,3]}},
+            {"id":"angles","class_name":"Part","properties":{
+                "Position":{"$vector3":[2,3,4]},"Orientation":[90,90,0],"Rotation":[90,90,0]}},
+            {"id":"full","class_name":"Part","properties":{
+                "Position":[9,9,9],"Rotation":[90,0,0],
+                "CFrame":{"$cframe":{"position":[1,2,3],"rotation_id":2}}}},
+            {"id":"missing","class_name":"Part","properties":{"Orientation":[0,0,0]}}
+        ]})).unwrap();
+        let view = world.view();
+        assert_eq!(frame(&view, "center"), Some(json!({"position":[1.,2.,3.]})));
+        let angles = frame(&view, "angles").unwrap();
+        assert_eq!(angles["position"], json!([2.,3.,4.]));
+        assert_eq!(crate::live_physics::parse_frame_rotation(&angles),
+            Some([0.,1.,0., 0.,0.,-1., -1.,0.,0.]));
+        assert_eq!(frame(&view, "full"), Some(json!({"position":[1,2,3],"rotation_id":2})));
+        assert_eq!(frame(&view, "missing"), None);
+    }
 
     #[test]
     fn physics_defaults_equal_the_pinned_constructor_values() {

@@ -87,8 +87,8 @@ pub(crate) fn flush(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     let actual = workspace(ctx, &watch.part);
     let live = ctx.borrow().nodes.is_live(&watch.part);
     let available = live && actual.is_some() && actual == expected;
-    // Prediction's received pose contains CFrame/ReplicationPV only. A
-    // newer component needs a resolved sample until a full frame catches up.
+    // Keep the VM's resolved split pose until a full frame catches up.
+    // Prediction can also read newer components between these samples.
     let use_received = available && watch.received
         && world::raw_property_origin(ctx, &watch.part, "CFrame").ok().as_deref() != Some("local")
         && crate::rust_host::geometry::pose_components(&ctx.borrow(), &watch.part, true) == (false, false)
