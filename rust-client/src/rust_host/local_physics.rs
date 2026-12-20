@@ -19062,6 +19062,47 @@ mod tests {
     }
 
     #[test]
+    fn mesh_rebound_respects_each_rail_at_the_clipped_edges() {
+        let (lua, _, _) = setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=0
+            for _,sign in {-1,1} do
+                for _,case in {{0,false},{.42,false},{0,true},{.42,true}} do
+                    local rot=CFrame.Angles(0,case[1],0)
+                    local function rail(side)
+                        local model=Instance.new("Model")
+                        local p=Instance.new("Part",model)
+                        p.Size=Vector3.one*2
+                        if case[2] then p=game:GetService("GeometryService"):BakeToMeshAsync(model) end
+                        p.Parent=workspace
+                        p.Anchored=true
+                        p.CFrame=rot*CFrame.new(side*1.5,48,0)
+                        p.CustomPhysicalProperties=PhysicalProperties.new(1,0,if side==sign then 1 else 0)
+                        return p
+                    end
+                    local left,right=rail(-1),rail(1)
+                    local model=Instance.new("Model")
+                    local p=Instance.new("Part",model)
+                    p.Size=Vector3.one*2
+                    local mesh=game:GetService("GeometryService"):BakeToMeshAsync(model)
+                    mesh.Anchored=false
+                    mesh.CFrame=rot*CFrame.new(0,50.125,0)
+                    mesh.CustomPhysicalProperties=PhysicalProperties.new(1,0,.5)
+                    mesh.Parent=workspace
+                    mesh.AssemblyLinearVelocity=Vector3.yAxis*-15
+                    workspace:StepPhysics(1/60,{mesh})
+                    -- v-w=3.75 on the outer edge, v+.5w=11.25 on the inner edge.
+                    assert((mesh.AssemblyLinearVelocity-Vector3.yAxis*8.75).Magnitude<.005,tostring(mesh.AssemblyLinearVelocity))
+                    assert((mesh.AssemblyAngularVelocity-rot*Vector3.zAxis*sign*5).Magnitude<.005,tostring(mesh.AssemblyAngularVelocity))
+                    mesh:Destroy()
+                    left:Destroy()
+                    right:Destroy()
+                end
+            end
+        "#).exec().unwrap();
+    }
+
+    #[test]
     fn unequal_mesh_load_stays_level_across_different_floor_materials() {
         let (lua, _, _) = setup_world(vec![]);
         lua.load(r#"

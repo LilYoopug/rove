@@ -2427,6 +2427,67 @@ fn sliding_ledge(
     false
 }
 
+// Distinct rebound speeds on a mesh require simultaneous constraints at
+// the clipped edges. A single averaged impulse loses the resulting roll.
+fn mesh_rebound(
+    ctx: &world::WorldRef, body: &mut SimulatedAssembly, colliders: Colliders<'_>,
+    surfaces: &[SurfaceProps], first: Patch, ties: &[Patch],
+) -> Option<Support> {
+    if body.horizontal_drive || body.humanoid_id.is_some() || ties.is_empty() { return None; }
+    let n = normalize3(first.2.normal);
+    let mut patches = Vec::with_capacity(1 + ties.len());
+    body.ensure_inertia(ctx);
+    let center = body.center();
+    let mut split = false;
+    let mut previous = None;
+    for &(ordinal, index, face) in std::iter::once(&first).chain(ties) {
+        if face.area <= 0. || dot3(face.normal,n) < 1.-1e-8
+            || dot3(sub3(face.point,first.2.point),n).abs() > 1e-6 { return None; }
+        let col = colliders.get(index);
+        let (id, _, pose, _) = solids(body).nth(ordinal)?;
+        let material = if body.compound() { read_surface_props(ctx,id) } else { body.surface };
+        let (mu,bounce) = combine_surface_props(material,col.surface(surfaces));
+        let motion = summaries::Motion::fixed(ctx,col);
+        let speed = dot3(motion.at(face.point),n);
+        let approach = (speed-dot3(body.lin_vel,n)).max(0.);
+        let rebound = (speed+approach*contact_restitution(approach,bounce)).max(0.);
+        split |= previous.is_some_and(|old:f64| (old-rebound).abs()>1e-8)
+            || len3(cross3(motion.angular,n))>1e-8;
+        previous = Some(rebound);
+        patches.push((id,pose,col,face.point,mu,bounce,motion));
+    }
+    if !split { return None; }
+    let seed = if n[0].abs()<0.8 { [1.,0.,0.] } else { [0.,0.,1.] };
+    let z = normalize3(cross3(seed,n));
+    let x = cross3(n,z);
+    let local = [x[0],x[1],x[2],n[0],n[1],n[2],z[0],z[1],z[2]];
+    let linear = mul_mat_vec(&local,body.lin_vel);
+    let mut contacts = Vec::new();
+    let mut cached_id = None;
+    let mut posed = None;
+    for (id,pose,col,point,mu,bounce,motion) in patches {
+        if cached_id != Some(id) {
+            cached_id = Some(id);
+            posed = None;
+        }
+        let source = body.local_geometry(ctx,id).map(|(_,m)| m);
+        let tile = precise::posed(ctx,&col.id,col.shape,col.bounds)?;
+        let target = colliders.scene.mesh(ctx,col);
+        if col.shape & precise::MESH != 0 && target.is_none() { return None; }
+        let start = contacts.len();
+        spin::support_points(&pose,center,n,source,&tile,target.as_deref(),point,&mut posed,|arm| {
+            let mut speed = mul_mat_vec(&local,motion.at(add3(center,arm)));
+            let approach = (speed[1]-linear[1]-dot3(n,cross3(body.ang_vel,arm))).max(0.);
+            speed[1] = (speed[1]+approach*contact_restitution(approach,bounce)).max(0.);
+            contacts.push((mul_mat_vec(&local,arm),mu,speed));
+        });
+        if start == contacts.len() { return None; }
+    }
+    contacts.sort_unstable_by(|a,b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    contacts.dedup();
+    solve_face(body,contacts.into_iter(),linear,transpose_mat(&local))
+}
+
 // Express coplanar patches in a right-handed frame with local Y
 // pointing out of the obstacle. Inertia remains in world space.
 pub(super) fn rotating_face_support(
@@ -2434,6 +2495,10 @@ pub(super) fn rotating_face_support(
     surfaces: &[SurfaceProps], first: Patch, ties: &[Patch],
 ) -> Option<Support> {
     let n = normalize3(first.2.normal);
+    if body.local_mesh.is_some() || colliders.get(first.1).shape & precise::MESH != 0
+        || ties.iter().any(|p| colliders.get(p.1).shape & precise::MESH != 0) {
+        return mesh_rebound(ctx,body,colliders,surfaces,first,ties);
+    }
     if first.2.area <= 0. || (!body.compound() && !matches!(body.shape, 1 | 3 | 4)) { return None; }
     let patches = std::iter::once(&first).chain(ties);
     // Swept casts number only collidable members; axis casts already
@@ -2506,7 +2571,8 @@ pub(super) fn vertical_box_support(
         || body.members.iter().any(|m| m.can_collide && matches!(m.shape, 3 | 4))
         || matches!(colliders.get(first.1).shape & 7, 3 | 4)
         || ties.iter().any(|&(_,i,_)| matches!(colliders.get(i).shape & 7, 3 | 4));
-    let resolved = if wedge {
+    let resolved = if wedge || body.local_mesh.is_some() || colliders.get(first.1).shape & precise::MESH != 0
+        || ties.iter().any(|p| colliders.get(p.1).shape & precise::MESH != 0) {
         rotating_face_support(ctx, body, colliders, surfaces, first, ties)
     } else if body.compound() {
         // Swept contacts number colliding solids, not all welded members.

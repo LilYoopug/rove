@@ -1496,32 +1496,38 @@ pub(super) fn extend_span<'a>(span: &mut SupportSpan, part: &Solid, center:[f64;
     let mut posed = None;
     for (tile,target,point) in tiles {
         if span.balanced() { break; }
-        let mut emit = |r| span.add([dot3(r,x),dot3(r,z)]);
-        match (source,target) {
-            (None,None) if part.shape==2 || tile.shape==2 => {
-                if let Some((face,_)) = round::member_contact(part,&tile,[0.;3]) {
-                    drum::boundary(part,&tile,face,[0.;3],|p| emit(sub3(p,center)));
-                }
+        support_points(part, center, n, source, &tile, target, point, &mut posed,
+            |r| span.add([dot3(r,x),dot3(r,z)]));
+    }
+}
+
+pub(super) fn support_points(part: &Solid, center: [f64;3], n: [f64;3],
+    source: Option<&geometry::FixedGeometry>, tile: &Solid, target: Option<&geometry::FixedGeometry>,
+    point: [f64;3], posed: &mut Option<geometry::FixedGeometry>, mut emit: impl FnMut([f64;3])) {
+    match (source,target) {
+        (None,None) if part.shape==2 || tile.shape==2 => {
+            if let Some((face,_)) = round::member_contact(part,tile,[0.;3]) {
+                drum::boundary(part,tile,face,[0.;3],|p| emit(sub3(p,center)));
             }
-            (None,None) => { poly::face_points(center,n,part,&tile,emit); }
-            (Some(mesh),None) => {
-                let local = precise::relative_to(part,&tile);
-                let inv = transpose_mat(&part.rotation);
-                let origin = mul_mat_vec(&inv,sub3(point,part.position));
-                let axis = mul_mat_vec(&inv,scale3(n,-1.));
-                let pivot = mul_mat_vec(&inv,sub3(center,part.position));
-                box_contact::mesh_patch(&local,mesh,origin,axis,Some(pivot),|p| {
-                    emit(add3(sub3(part.position,center),mul_mat_vec(&part.rotation,p)));
-                });
-            }
-            (None,Some(mesh)) => {
-                box_contact::mesh_patch(part,mesh,point,n,Some(center),|p| emit(sub3(p,center)));
-            }
-            (Some(mesh),Some(fixed)) => {
-                let moving = posed.get_or_insert_with(|| mesh.at_pose(part));
-                let offset = sub3(point,center);
-                box_contact::mesh_pair_patch(moving,fixed,point,n,[0.;3],|p| emit(add3(offset,p)));
-            }
+        }
+        (None,None) => { poly::face_points(center,n,part,tile,emit); }
+        (Some(mesh),None) => {
+            let local = precise::relative_to(part,tile);
+            let inv = transpose_mat(&part.rotation);
+            let origin = mul_mat_vec(&inv,sub3(point,part.position));
+            let axis = mul_mat_vec(&inv,scale3(n,-1.));
+            let pivot = mul_mat_vec(&inv,sub3(center,part.position));
+            box_contact::mesh_patch(&local,mesh,origin,axis,Some(pivot),|p| {
+                emit(add3(sub3(part.position,center),mul_mat_vec(&part.rotation,p)));
+            });
+        }
+        (None,Some(mesh)) => {
+            box_contact::mesh_patch(part,mesh,point,n,Some(center),|p| emit(sub3(p,center)));
+        }
+        (Some(mesh),Some(fixed)) => {
+            let moving = posed.get_or_insert_with(|| mesh.at_pose(part));
+            let offset = sub3(point,center);
+            box_contact::mesh_pair_patch(moving,fixed,point,n,[0.;3],|p| emit(add3(offset,p)));
         }
     }
 }
