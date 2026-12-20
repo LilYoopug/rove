@@ -282,17 +282,22 @@ fn sample(
                         Some((CFrameValue::new(frame.position.map(|x| x*scale),frame.rotation),weight))
                     });
                 }
-                for &index in targets {
-                    if explicit.is_none() && channel.path.len() > 2 {
-                        let paths = ancestors.get_or_init(|| ancestry(ctx, graph, joints));
-                        if paths[index]
-                            .iter()
-                            .zip(channel.path.iter().rev().skip(2))
-                            .any(|(actual, requested)| actual != requested)
-                        {
-                            continue;
-                        }
+                // Detached motors may have only a suffix of the authored
+                // path. Prefer the longest compatible suffix, preserving ties
+                // and rejecting known conflicts even for a single motor.
+                let score = |index: usize| -> Option<usize> {
+                    if explicit.is_some() || channel.path.len() <= 2 { return Some(0); }
+                    let paths = ancestors.get_or_init(|| ancestry(ctx, graph, joints));
+                    let mut depth = 0;
+                    for (actual, requested) in paths[index].iter().zip(channel.path.iter().rev().skip(2)) {
+                        if actual != requested { return None; }
+                        depth += 1;
                     }
+                    Some(depth)
+                };
+                let Some(best) = targets.iter().filter_map(|&i| score(i)).max() else { continue };
+                for &index in targets {
+                    if targets.len() > 1 && score(index) != Some(best) { continue; }
                     for (k, time) in times.into_iter().enumerate() {
                         if poses[k].is_none() {
                             let (mut pose, weight) = clip.sample_joint(channel_index,channel,time)?;
