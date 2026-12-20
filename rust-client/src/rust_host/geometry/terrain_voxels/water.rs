@@ -1409,6 +1409,37 @@ fn grid_runs(grid: &TerrainGrid, interval: impl Fn(Voxel) -> Option<(f64,f64)>,
     Some(runs)
 }
 
+// Dense regions are visited in XYZ order, so coalesce wet rows in one
+// pass without probing neighboring cells. Sparse grids visit hash entries
+// out of order; use the ordinary run finder there, skipping distant rows.
+fn mesh_grid_runs(grid: &TerrainGrid, low: Vector, high: Vector) -> Option<Vec<box_cut::Slab>> {
+    let (lo, hi) = aabb_cell_bounds(low, high)?;
+    let volume = (0..3).map(|i| {
+        let start = lo[i].max(grid.bounds_min[i]) as i64;
+        let end = hi[i].min(grid.bounds_max[i]) as i64;
+        (end-start+1).max(0) as u128
+    }).product::<u128>();
+    if volume > grid.len() as u128 {
+        return local_runs(grid, |a,b| (0..3).all(|i| b[i]>=low[i] && a[i]<=high[i]));
+    }
+    let mut runs: Vec<box_cut::Slab> = Vec::new();
+    for_each_cell_in_grid_aabb(grid, low, high, |cell, voxel| {
+        let Some((base, top)) = layer(voxel) else { return true };
+        let [x,y,z] = cell.map(|c| f64::from(c)*CELL_SIZE);
+        if let Some((a,b,_)) = runs.last_mut() {
+            if a[0]==x && a[1]==y+base && b[1]==y+top && b[2]==z {
+                b[2]+=CELL_SIZE;
+                return true;
+            }
+        }
+        runs.push(([x,y+base,z],[x+CELL_SIZE,y+top,z+CELL_SIZE],1.));
+        runs.len()<=8192
+    });
+    if runs.len()>8192 { return None; }
+    box_cut::merge_slabs(&mut runs,1);
+    Some(runs)
+}
+
 // A distant edit invalidates the whole grid but leaves covered disks
 // valid. Check them before paying for another whole-grid scan.
 fn disk_slabs(grid: &TerrainGrid, min: Vector, max: Vector) -> Option<std::rc::Rc<[box_cut::Slab]>> {
@@ -2456,16 +2487,26 @@ pub(crate) fn sample_bounds(
             dx*dx + dz*dz <= radius*radius
         };
         let local = if (needs_shape || circular) && lake.is_none() && tanks.is_empty() && cost > 4096 {
-            grid.and_then(|g| if circular { disk_slabs(g, min, max) } else { local_slabs(g) })
+            grid.and_then(|g| if circular { disk_slabs(g, min, max) }
+                else if mesh.is_some() && pool.is_none() && cost <= 262_144 && cost < g.len() as u64 {
+                    g.water.slabs.get().cloned().flatten()
+                } else { local_slabs(g) })
         } else { None };
         let local = local.as_deref();
+        // A failed whole-grid cache can still contain a small mesh footprint.
+        // Collect local runs before applying the same face filter as snapshots.
+        // Keep the temporary scan bounded and never cache a part-specific cut.
+        let mesh_grid = grid.filter(|_| mesh.is_some() && local.is_none()
+            && lake.is_none() && pool.is_none() && (4097..=262_144).contains(&cost));
         if let Some(slabs) = local {
             cost = slabs.len() as u64;
         } else if (mesh.is_some() || (needs_shape && cost > direct_limit))
             && (sensor || cost > 512)
-            && ((2..=limit).contains(&cost) || !tanks.is_empty())
+            && ((2..=limit).contains(&cost) || !tanks.is_empty() || mesh_grid.is_some())
         {
-            compact = if !tanks.is_empty() {
+            compact = if let Some(g) = mesh_grid {
+                mesh_grid_runs(g, low, high)
+            } else if !tanks.is_empty() {
                 // Rectilinear mesh pools already have disjoint boxes.
                 // Overlay edits before sampling, including extensions
                 // outside the original shell and cuts inside its banks.

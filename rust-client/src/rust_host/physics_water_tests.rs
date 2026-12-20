@@ -211,6 +211,24 @@ fn received_hull_gaps_exclude_water_from_touch_lift_and_overhead() {
         t:FillBlock(cf(14,82,2),v(4,4,4),Enum.Material.Air)
         near(s.BuoyancyForce.Y/workspace.Gravity,204800-64,0.1)
         assert(not probe.FullySubmerged,"dry patch inside the body")
+        t:FillBlock(cf(14,82,2),v(4,4,4),Enum.Material.Water)
+        -- Over 512 disconnected cells between the bars, all created locally.
+        for x=-6,6,4 do
+            for y=42,122,4 do
+                for z=-38,38,4 do
+                    if (x+y+z)%8==2 then
+                        t:FillBlock(cf(x,y,z),v(4,4,4),Enum.Material.Water)
+                    end
+                end
+            end
+        end
+        assert(probe.FullySubmerged,"fragmented local gap")
+        -- More grid cells than the probe region: use the bounded row walk.
+        t:FillBlock(cf(200,80,0),v(80,80,80),Enum.Material.Water)
+        assert(probe.FullySubmerged,"distant pool changed coverage")
+        t:FillBlock(cf(14,82,2),v(4,4,4),Enum.Material.Air)
+        assert(not probe.FullySubmerged,"drained after local fragmentation")
+        near(s.BuoyancyForce.Y/workspace.Gravity,204800-64,0.1)
     "#)).exec().unwrap();
 }
 
