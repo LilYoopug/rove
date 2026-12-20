@@ -516,6 +516,14 @@ pub(super) struct Turn {
     drift: [f64; 2],
 }
 
+impl Turn {
+    pub(super) fn sample(ctx: &world::WorldRef, part: &str) -> Self {
+        let yaw = read_vec3_prop(ctx, part, "AssemblyAngularVelocity").unwrap_or_default()[1];
+        let [x, _, z] = read_vec3_prop(ctx, part, "AssemblyLinearVelocity").unwrap_or_default();
+        Self { yaw, drift: [x, z] }
+    }
+}
+
 pub(super) struct Walk {
     pub(super) turn: Turn,
     pub(super) motion: Motion,
