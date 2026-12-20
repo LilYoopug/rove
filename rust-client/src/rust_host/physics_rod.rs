@@ -660,6 +660,21 @@ pub(super) fn force_travel(bodies: &[SimulatedAssembly], constraints: &[Mechanic
     let zero = Aabb3 { min: [0.;3], max: [0.;3] };
     for mc in constraints {
         let (first, reaction) = match mc.kind {
+            ConstraintKind::Hinge(_) | ConstraintKind::Prismatic { spin: Some(_), .. }
+                if (mc.ep0.body().is_none() || mc.ep1.body().is_none())
+                    && fixed_axis_drive(mc).is_some_and(|(spin, _)| spin.powered()) => {
+                let (spin, rail) = fixed_axis_drive(mc).unwrap();
+                if let Some((i, velocity, _)) = spin.fixed_motion(mc, bodies, dt, gravity, rail, true) {
+                    let mut free = bodies[i].lin_vel;
+                    if !bodies[i].humanoid_flying { free[1] -= gravity * dt; }
+                    let change = sub3(velocity, free);
+                    if change != [0.;3] {
+                        if travel.is_empty() { travel.resize(bodies.len(), zero); }
+                        travel[i] = travel[i].swept(scale3(change, dt));
+                    }
+                }
+                continue;
+            }
             ConstraintKind::Rope { winch: Some(motor), .. } => {
                 let Some((_, _, impulse)) = motor.sample(mc, bodies, dt, gravity * dt) else { continue };
                 (scale3(impulse, -1.), true)

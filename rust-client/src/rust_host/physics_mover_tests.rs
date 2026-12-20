@@ -3410,6 +3410,51 @@ fn rail_turnaround_hits_a_body_accelerating_into_the_sweep() {
 }
 
 #[test]
+fn rail_turnaround_detects_offset_angular_drives() {
+    run(r#"
+        p.Anchored=true
+        local q,b=body(0)
+        local rail=Instance.new("PrismaticConstraint",workspace)
+        rail.Attachment0,rail.Attachment1=a,b
+        rail.LimitsEnabled,rail.Restitution=true,1
+        rail.LowerLimit,rail.UpperLimit=-1,1
+        q.Size,q.CanCollide=Vector3.one*.25,true
+        local anchor,ref=body(1)
+        -- The swinging body crosses the rail's extended path beyond its
+        -- stop. Neither body should receive a spurious collision impulse.
+        anchor.Anchored=true
+        anchor.Position=v(1.5,51.5,-10)
+        local target,att=body(1)
+        target.Size,target.CanCollide=Vector3.one*.25,true
+        att.Position=v(0,0,-10)
+        for _,class in {"HingeConstraint","CylindricalConstraint"} do
+            local drive=Instance.new(class,workspace)
+            if class=="HingeConstraint" then
+                drive.ActuatorType=Enum.ActuatorType.Motor
+            else
+                drive.AngularActuatorType=Enum.ActuatorType.Motor
+            end
+            drive.MotorMaxTorque=1e6
+            for _,reverse in {false,true} do
+                drive.Attachment0,drive.Attachment1=if reverse then att else ref,if reverse then ref else att
+                drive.AngularVelocity=if reverse then -12 else 12
+                q.CFrame=p.CFrame
+                q.AssemblyLinearVelocity=v(120,0,0)
+                q.AssemblyAngularVelocity=Vector3.zero
+                target.CFrame=p.CFrame+v(1.5,1.5,0)
+                target.AssemblyLinearVelocity=Vector3.zero
+                target.AssemblyAngularVelocity=Vector3.zero
+                step()
+                local label=class.." reversed="..tostring(reverse)
+                near(q.Position,p.Position,label)
+                near(target.Position,anchor.Position+v(0,-10*math.sin(.2),10*math.cos(.2)),label)
+            end
+            drive:Destroy()
+        end
+    "#)
+}
+
+#[test]
 fn rail_reversal_bounds_winches_and_animation_reactions() {
     run(r#"
         p.Anchored=true

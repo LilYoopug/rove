@@ -393,6 +393,12 @@ fn drive_bucket(mc: &MechanicalConstraintSpec, bodies: &mut [SimulatedAssembly],
     let spring = matches!(mc.kind, ConstraintKind::Animation(_));
     let h = if spring { short_tick } else { 1. / DEFAULT_STEP_HZ };
     let ends = [mc.ep0.body(), mc.ep1.body()];
+    if ends.contains(&None) {
+        if let Some((spin, rail)) = fixed_axis_drive(mc) {
+            let Some((i, v, w)) = spin.fixed_motion(mc, bodies, h, gravity, rail, true) else { return 0 };
+            return demand_bucket((dot3(v, v) / motion_width(&bodies[i]).powi(2)).max(dot3(w, w)));
+        }
+    }
     let saved = ends.map(|idx| idx.map(|i| (i, bodies[i].lin_vel, bodies[i].ang_vel)));
     for i in ends.into_iter().flatten() {
         if !bodies[i].humanoid_flying { bodies[i].lin_vel[1] -= gravity * h; }
@@ -400,8 +406,6 @@ fn drive_bucket(mc: &MechanicalConstraintSpec, bodies: &mut [SimulatedAssembly],
     match &mc.kind {
         ConstraintKind::Animation(drive) => drive.apply(mc, bodies, h),
         ConstraintKind::Rope { winch: Some(motor), .. } => motor.apply(mc, bodies, h),
-        ConstraintKind::Hinge(_) | ConstraintKind::Prismatic { spin: Some(_), .. }
-            if ends.contains(&None) => apply_fixed_drive(mc, bodies, h, gravity),
         _ => apply_constraint_actuators(mc, bodies, h, gravity),
     }
     let mut demand = 0_f64;
@@ -419,19 +423,18 @@ fn drive_bucket(mc: &MechanicalConstraintSpec, bodies: &mut [SimulatedAssembly],
     demand_bucket(demand)
 }
 
-fn apply_fixed_drive(mc: &MechanicalConstraintSpec, bodies: &mut [SimulatedAssembly],
-    h: f64, gravity: f64) {
+fn fixed_axis_drive(mc: &MechanicalConstraintSpec) -> Option<(&cylinder::Spin, Option<slider::Stop>)> {
     match &mc.kind {
-        ConstraintKind::Hinge(spin) => spin.fixed_drive(mc, bodies, h, gravity, None),
+        ConstraintKind::Hinge(spin) => Some((spin, None)),
         ConstraintKind::Prismatic { spin: Some(spin), limits_enabled, lower_limit, upper_limit, .. } => {
             let rail = if *limits_enabled && lower_limit == upper_limit {
                 slider::Stop::Locked
             } else {
                 slider::Stop::Free
             };
-            spin.fixed_drive(mc, bodies, h, gravity, Some(rail));
+            Some((spin, Some(rail)))
         }
-        _ => unreachable!(),
+        _ => None,
     }
 }
 
@@ -6667,8 +6670,10 @@ fn run_simulation(
                     |b| match &mc.kind {
                         ConstraintKind::Animation(drive) => drive.apply(mc, b, h),
                         ConstraintKind::Rope { winch: Some(motor), .. } => motor.apply(mc, b, h),
-                        ConstraintKind::Hinge(_) | ConstraintKind::Prismatic { spin: Some(_), .. } =>
-                            apply_fixed_drive(mc, b, h, gravity),
+                        ConstraintKind::Hinge(_) | ConstraintKind::Prismatic { spin: Some(_), .. } => {
+                            let (spin, rail) = fixed_axis_drive(mc).unwrap();
+                            spin.fixed_drive(mc, b, h, gravity, rail);
+                        }
                         ConstraintKind::Socket(_) => bearing.as_ref().unwrap().fixed_drive(mc, b, h, gravity, None),
                         _ => unreachable!(),
                     });
