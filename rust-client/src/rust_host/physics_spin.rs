@@ -435,6 +435,8 @@ pub(super) struct VisitTrace {
     starts: Option<bool>,
     held: bool,
     work: usize,
+    // Piece windows are merged across independent sampling grids.
+    merging: bool,
 }
 
 impl VisitTrace {
@@ -478,7 +480,7 @@ impl VisitTrace {
                 let ext = world_extents(&cell.rotation,scale3(cell.size,0.5));
                 if !bounds.overlaps(&Aabb3::from_center_extents(cell.position,ext),1e-6) { continue; }
             }
-            let mut visit = VisitTrace { work:self.work, ..Default::default() };
+            let mut visit = VisitTrace { work:self.work, merging:true, ..Default::default() };
             visit.segment(a,Flight {part:cell,center:cell.position,..b},0.,dt,left,None,
                 std::slice::from_ref(&cell))?;
             self.work = visit.work;
@@ -528,7 +530,7 @@ impl VisitTrace {
             // original part size here would retain every other hull.
             let vertices = hull.iter().map(|&v| sub3(v,center)).collect();
             let piece = geometry::FixedGeometry::from_hulls(vec![vertices]);
-            let mut visit = VisitTrace {work:self.work,..Default::default()};
+            let mut visit = VisitTrace {work:self.work,merging:true,..Default::default()};
             visit.segment(bounds,b,0.,dt,Some(&piece),right,&[])?;
             self.work = visit.work;
             let Some(mut entry) = visit.first else {continue};
@@ -624,14 +626,23 @@ impl VisitTrace {
         self.transition(start,hit);
         // Refine only intervals containing an edge. A time budget or mesh
         // work limit should not discard an already established crossing.
+        let merging = self.merging;
         let boundary=|mut lo:f64,mut hi:f64,inside:bool,work:&mut usize,
                       within:&mut dyn FnMut(f64,f64,&mut usize)->Option<bool>| {
-            for _ in 0..10 {
+            // Two midpoint estimates can invent a gap at a flush handoff.
+            // For a union, refine to spatial precision and use the outside
+            // endpoints so overlapping uncertainty intervals stay connected.
+            for _ in 0..if merging { 40 } else { 10 } {
+                if merging && (hi-lo)*speed <= 1e-7 { break; }
                 let mid=(lo+hi)*0.5;
                 let Some(state)=within(mid,0.,work) else {break};
                 if state==inside {lo=mid;} else {hi=mid;}
             }
-            (lo+hi)*0.5
+            // Preserve the exact endpoint samples: a transition just inside
+            // the segment must not turn into a held start or end.
+            if merging && lo > 0. && hi < dt {
+                if inside {hi} else {lo}
+            } else { (lo+hi)*0.5 }
         };
         let mut budget=256;
         for i in 0..count {
@@ -2718,6 +2729,45 @@ fn rotating_mesh_sensor_resolves_late_crossing_between_sparse_hulls() {
         assert!(crosses(0.));
         assert!(!crosses(2.));
     }
+}
+
+#[test]
+fn rotating_hull_handoff_distinguishes_flush_contact_from_a_short_gap() {
+    let block = |lo,hi| (0..8).map(|i| [
+        if i&1==0 {lo} else {hi}, if i&2==0 {-1.} else {1.}, if i&4==0 {-1.} else {1.},
+    ]).collect();
+    let part = Solid {position:[0.;3],rotation:IDENTITY_ROT,size:[1.;3],shape:1};
+    let probe = Flight {part,center:part.position,linear:[5.,0.,0.],
+        angular:[0.1,0.,0.],offset:0.,tumble:None};
+    let deck = Flight {part:Solid {size:[8.;3],..part},linear:[0.;3],angular:[0.;3],..probe};
+    // Different strip widths give different sample grids. At t=.43 the
+    // back edge leaves one strip as the front reaches the next.
+    for gap in [0.,-0.0001,0.0001] {
+        let mesh = geometry::FixedGeometry::from_hulls(vec![
+            block(-1.,1.65),block(2.65+gap,3.35+gap),
+        ]);
+        for (a,b,l,r) in [(deck,probe,Some(&mesh),None),(probe,deck,None,Some(&mesh))] {
+            let mut trace = VisitTrace::default();
+            trace.segment(a,b,0.,1.,l,r,&[]).unwrap();
+            assert_eq!(trace.starts,Some(true));
+            assert!(!trace.held);
+            assert_eq!(trace.gaps.len(),usize::from(gap>0.),"{gap}: {:?}",trace.gaps);
+            if gap>0. {
+                let (exit,entry)=trace.gaps[0];
+                assert!((exit-0.43).abs()<1e-7 && (entry-0.43002).abs()<1e-7);
+            }
+        }
+    }
+    // Both endpoints are clear by more than the contact tolerance, but
+    // closer than the spatial resolution of the boundary search.
+    let mesh = geometry::FixedGeometry::from_hulls(vec![
+        block(0.50000003,2.5),block(2.5,4.49999997),
+    ]);
+    let mut trace = VisitTrace::default();
+    trace.segment(probe,deck,0.,1.,None,Some(&mesh),&[]).unwrap();
+    assert_eq!(trace.starts,Some(false));
+    assert!(!trace.held && trace.gaps.is_empty());
+    assert!(trace.first.unwrap()>0. && trace.last<1.);
 }
 
 #[test]
