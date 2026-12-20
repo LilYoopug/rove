@@ -723,9 +723,16 @@ impl NodeMap {
     pub(crate) fn physics_changes_with_pose_since(
         &self, cursor: SyncCursor, mut visit: impl FnMut(&str, bool),
     ) -> bool {
+        self.physics_changes_with_position_since(cursor, |id, pose, _| visit(id, pose))
+    }
+    // Absolute journal positions let one traversal serve consumers with
+    // different starting cursors, even when cosmetic entries are skipped.
+    pub(crate) fn physics_changes_with_position_since(
+        &self, cursor: SyncCursor, mut visit: impl FnMut(&str, bool, u64),
+    ) -> bool {
         self.visit_physics_changes(cursor, |log, start| {
             log.visit_physics(start, |i| {
-                visit(log.ids.get(i), log.poses[i / 64] & (1 << (i % 64)) != 0);
+                visit(log.ids.get(i), log.poses[i / 64] & (1 << (i % 64)) != 0, log.start + i as u64);
             });
         })
     }
