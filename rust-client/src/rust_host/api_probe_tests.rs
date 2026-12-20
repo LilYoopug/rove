@@ -144,6 +144,29 @@ fn setup() -> (mlua::Lua, super::world::WorldRef, mlua::Function, mlua::Function
 }
 
 #[test]
+fn default_chat_hierarchy_routes_system_messages_and_preserves_edits() {
+    let (lua, _world, _, _) = setup();
+    lua.load(r#"
+        local chat = game:GetService("TextChatService")
+        assert(chat.CreateDefaultCommands and chat.CreateDefaultTextChannels)
+        local channels, commands = chat.TextChannels, chat.TextChatCommands
+        assert(channels:IsA("Folder") and commands:IsA("Folder"))
+        assert(#commands:GetChildren() == 9)
+        assert(commands.RBXWhisperCommand.PrimaryAlias == "/whisper")
+        assert(commands.RBXEmoteCommand.SecondaryAlias == "/e")
+        local input = chat.ChatInputBarConfiguration
+        assert(input.TargetTextChannel == channels.RBXGeneral)
+        local m = channels.RBXSystem:DisplaySystemMessage("notice")
+        assert(m.Text == "notice" and m.TextChannel == channels.RBXSystem and not m.TextSource)
+        input.TargetTextChannel = channels.RBXSystem
+        commands.RBXEmoteCommand:Destroy()
+        local again = game:GetService("TextChatService")
+        assert(again.ChatInputBarConfiguration.TargetTextChannel == channels.RBXSystem)
+        assert(#again.TextChatCommands:GetChildren() == 8)
+    "#).exec().unwrap();
+}
+
+#[test]
 fn local_chat_window_derives_independent_message_styles() {
     let (lua, _world, _, _) = setup();
     lua.load(r#"

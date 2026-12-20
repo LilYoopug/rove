@@ -1187,6 +1187,49 @@ fn send_getter(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Option<Value
     Ok(Some(Value::Function(factory.call::<Function>(begin)?)))
 }
 
+// Only a newly created, client-owned service needs this hierarchy. Replicated
+// services receive their own channels, participants, and commands from the place.
+pub(super) fn initialize_local_service(lua: &Lua, ctx: &WorldRef, service: &str) -> mlua::Result<()> {
+    let child = |parent: &str, class: &str, name: &str, fields: Map<String, Json>| {
+        let object = world::create_initialized_instance(
+            lua, ctx, class, Some(parent), Some((name, fields)), None,
+        )?;
+        world::instance_id(&object).ok_or_else(|| error("missing chat instance"))
+    };
+    let channels = child(service, "Folder", "TextChannels", Map::new())?;
+    let channel = |name| child(&channels, "TextChannel", name, Map::from_iter([
+        ("IsDefaultTextChannel".into(), Json::Bool(true)),
+    ]));
+    let general = channel("RBXGeneral")?;
+    channel("RBXSystem")?;
+    let commands = child(service, "Folder", "TextChatCommands", Map::new())?;
+    for (name, primary, secondary) in [
+        ("RBXClearCommand", "/clear", "/cls"),
+        ("RBXConsoleCommand", "/console", ""),
+        ("RBXEmoteCommand", "/emote", "/e"),
+        ("RBXHelpCommand", "/help", "/?"),
+        ("RBXMuteCommand", "/mute", "/m"),
+        ("RBXTeamCommand", "/team", "/t"),
+        ("RBXUnmuteCommand", "/unmute", "/um"),
+        ("RBXVersionCommand", "/version", "/v"),
+        ("RBXWhisperCommand", "/whisper", "/w"),
+    ] {
+        child(&commands, "TextChatCommand", name, Map::from_iter([
+            ("PrimaryAlias".into(), json!(primary)),
+            ("SecondaryAlias".into(), json!(secondary)),
+        ]))?;
+    }
+    for kind in ["ChatWindowConfiguration", "ChatInputBarConfiguration",
+                 "ChannelTabsConfiguration", "BubbleChatConfiguration"] {
+        let object = world::create_internal_instance(lua, ctx, kind, Some(service))?;
+        if kind == "ChatInputBarConfiguration" {
+            let id = world::instance_id(&object).ok_or_else(|| error("missing chat input bar"))?;
+            world::set_property(lua, ctx, &id, "TargetTextChannel", json!({"$ref": general}))?;
+        }
+    }
+    Ok(())
+}
+
 fn user_id_getter(_lua: &Lua, ctx: &WorldRef, id: &str, _key: &str) -> mlua::Result<Option<Value>> {
     if class_of(ctx, id).as_deref() != Some("TextSource") {
         return Ok(None);
@@ -1381,6 +1424,21 @@ mod tests {
         assert_eq!(m.message_id, "12093424022-{995DAB53-F5E0-4740-BE84-725023F524E1}");
         assert_eq!((m.text_source.as_deref(), m.text_channel.as_deref()), (Some("src_me"), Some("general")));
         assert_eq!(m.timestamp_ms, 1796500227997);
+    }
+
+    #[test]
+    fn replicated_chat_settings_take_precedence_over_client_defaults() {
+        let (lua, ctx, _sched) = runtime();
+        for key in ["CreateDefaultCommands", "CreateDefaultTextChannels"] {
+            world::set_engine_property(&ctx, "tcs", key, json!(false), None).unwrap();
+        }
+        lua.load(r#"
+            local chat = game:GetService("TextChatService")
+            assert(not chat.CreateDefaultCommands and not chat.CreateDefaultTextChannels)
+            assert(not chat:FindFirstChild("TextChatCommands"))
+            assert(#chat.TextChannels:GetChildren() == 2)
+            assert(chat.TextChannels.RBXGeneral:FindFirstChildOfClass("TextSource"))
+        "#).exec().unwrap();
     }
 
     #[test]
