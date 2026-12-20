@@ -11460,6 +11460,33 @@ fn universal_joint_keeps_offset_pivot_and_oblique_cone_together() {
 }
 
 #[test]
+fn offset_socket_step_keeps_free_twist_speed_and_phase() {
+    run(r#"
+        p.Anchored=true
+        local q,b=body(0)
+        b.Position=v(0,0,10)
+        local j=Instance.new("BallSocketConstraint",workspace)
+        j.LimitsEnabled,j.UpperAngle=true,0
+        for _,reverse in {false,true} do
+            j.Attachment0,j.Attachment1=if reverse then b else a,if reverse then a else b
+            for _,rate in {2,-2} do
+                q.CFrame=p.CFrame*CFrame.new(0,0,-10)
+                q.AssemblyAngularVelocity=v(rate,0,0)
+                q.AssemblyLinearVelocity=v(0,10*rate,0)
+                for i=1,30 do
+                    step()
+                    local arm=CFrame.Angles(rate*i/60,0,0)*v(0,0,-10)
+                    near(q.AssemblyAngularVelocity,v(rate,0,0),"free twist")
+                    near(q.Position,p.Position+arm,"phase")
+                    near(q.AssemblyLinearVelocity,v(rate,0,0):Cross(arm),"tangent")
+                    near(b.WorldPosition,a.WorldPosition,"pin")
+                end
+            end
+        end
+    "#);
+}
+
+#[test]
 fn offset_socket_step_zero_tilt_stops_swing_but_respects_free_twist() {
     run(r#"
         p.Anchored=true

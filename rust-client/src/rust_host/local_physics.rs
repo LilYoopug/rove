@@ -6287,13 +6287,18 @@ fn run_simulation(
             }
             let fixed_cylinder = matches!(mc.kind, ConstraintKind::Prismatic { spin: Some(_), .. })
                 && (mc.ep0.body().is_none() || mc.ep1.body().is_none());
-            if fixed_cylinder || matches!(mc.kind, ConstraintKind::Animation(_) | ConstraintKind::Hinge(_)
+            let bearing = match mc.kind {
+                ConstraintKind::Socket(s) => s.fixed_bearing(mc, &assemblies),
+                _ => None,
+            };
+            if fixed_cylinder || bearing.is_some() || matches!(mc.kind, ConstraintKind::Animation(_) | ConstraintKind::Hinge(_)
                 | ConstraintKind::Rope { winch: Some(_), .. }) {
                 loads::solve(joint_loads.get_mut(index).map(|r| &mut r.1), mc, &mut assemblies, h,
                     |b| match &mc.kind {
                         ConstraintKind::Animation(drive) => drive.apply(mc, b, h),
                         ConstraintKind::Rope { winch: Some(motor), .. } => motor.apply(mc, b, h),
                         ConstraintKind::Hinge(spin) => spin.fixed_drive(mc, b, h, gravity, None),
+                        ConstraintKind::Socket(_) => bearing.as_ref().unwrap().fixed_drive(mc, b, h, gravity, None),
                         ConstraintKind::Prismatic { spin: Some(spin), limits_enabled,
                             lower_limit, upper_limit, .. } => {
                             let rail = if *limits_enabled && lower_limit == upper_limit {
@@ -8583,6 +8588,9 @@ fn project_mechanical_constraint(
         ConstraintKind::Torsion(spring) => spring.project(mc, assemblies),
         ConstraintKind::Plane => { project_plane(mc, assemblies); }
         ConstraintKind::Socket(socket) => {
+            if let Some(spin) = socket.fixed_bearing(mc, assemblies) {
+                return spin.hinge_project(mc, assemblies);
+            }
             socket.project_angles(mc, assemblies, true);
             physics_socket::pin(mc, assemblies);
         }
