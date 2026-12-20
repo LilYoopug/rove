@@ -3908,6 +3908,29 @@ fn socket_swing_keeps_residual_angle_through_multiple_cone_hits() {
 }
 
 #[test]
+fn antiparallel_socket_cones_preserve_inward_motion_in_either_order() {
+    run(r#"
+        p.Anchored=true
+        for _,class in ipairs({"BallSocketConstraint","UniversalConstraint"}) do
+            for _,reverse in ipairs({false,true}) do
+                local q,b=body(0)
+                b.CFrame=CFrame.new(0,0,0,-1,0,0,0,0,1,0,1,0)
+                local joint=Instance.new(class,workspace)
+                joint.Attachment0,joint.Attachment1=reverse and b or a,reverse and a or b
+                if class=="UniversalConstraint" then joint.MaxAngle=140 else joint.UpperAngle=140 end
+                joint.LimitsEnabled,joint.Restitution=true,1
+                q.AssemblyAngularVelocity=v(0,1,0)
+                step()
+                near(q.AssemblyAngularVelocity,v(0,1,0),class.." inward swing")
+                assert(b.WorldAxis.Z>0.6,class.." wrong correction direction")
+                joint:Destroy()
+                q:Destroy()
+            end
+        end
+    "#);
+}
+
+#[test]
 fn socket_twist_stop_preserves_tilt_and_rebounds_before_wrap() {
     run(r#"
         p.Anchored=true

@@ -331,7 +331,7 @@ impl Socket {
                 Self::owned_stop(&mut a,&mut b,axis,-dot3(u,v).atan2(len),AngularStop::Locked,0.);
             }
             if let Some(max) = self.cone {
-                let (axis,angle) = swing(&a.frame(),&b.frame());
+                let (axis,angle) = moving_swing(&a.frame(),&b.frame(),sub3(b.spin,a.spin));
                 if max==0. {
                     Self::owned_stop(&mut a,&mut b,axis,angle,AngularStop::Locked,0.);
                     let tangent = cross3(col0(&a.frame()),axis);
@@ -540,7 +540,7 @@ impl Socket {
             if max == 0. {
                 return !self.universal && dot3(torque, primary).abs() > GRAVITY_ARM_EPS;
             }
-            let (axis, angle) = swing(a, b);
+            let (axis, angle) = moving_swing(a, b, torque);
             if max < std::f64::consts::PI && angle >= max - 1e-7 {
                 // A cone reaction cannot restore a universal joint's locked axis.
                 let axis = normalize3(free(axis));
@@ -558,7 +558,7 @@ impl Socket {
             if max == 0. {
                 if non_zero_vec3(cross3(col0(a), relative)) { return true; }
             } else if max < std::f64::consts::PI {
-                let (axis, angle) = swing(a, b);
+                let (axis, angle) = moving_swing(a, b, relative);
                 if angle >= max - 1e-7 && dot3(relative, axis) > 1e-6 { return true; }
             }
         }
@@ -590,9 +590,9 @@ impl Socket {
             perpendicular(mc, bodies);
         }
         if let Some(max) = self.cone {
-            let (_, r0, ..) = eval_endpoint(&mc.ep0, bodies);
-            let (_, r1, ..) = eval_endpoint(&mc.ep1, bodies);
-            let (axis, angle) = swing(&r0, &r1);
+            let (_, r0, _, w0, ..) = eval_endpoint(&mc.ep0, bodies);
+            let (_, r1, _, w1, ..) = eval_endpoint(&mc.ep1, bodies);
+            let (axis, angle) = moving_swing(&r0, &r1, sub3(w1, w0));
             if max < std::f64::consts::PI && angle >= max - 1e-7 {
                 if max == 0. {
                     Self::lock_swing(mc, bodies, axis, angle, col0);
@@ -756,14 +756,50 @@ fn perpendicular(mc: &MechanicalConstraintSpec, bodies: &mut [SimulatedAssembly]
     Socket::correct(mc, bodies, axis, error, None);
 }
 
+#[test]
+fn antiparallel_socket_owned_cones_preserve_inward_motion() {
+    for universal in [false, true] {
+        for reverse in [false, true] {
+            let mut body = PartFrame {
+                id: 1, position: [0.; 3], linear: [0.; 3], angular: [0., 1., 0.],
+                rotation: [-1., 0., 0., 0., 0., 1., 0., 1., 0.],
+            };
+            let inertia = JointInertia { diagonal: [1.; 3], wedge: None };
+            let fixed = End::fixed([0.; 3], IDENTITY_ROT, [0.; 3], [0.; 3]);
+            let moving = End::moving(&mut body, 1., inertia, [0.; 3], IDENTITY_ROT);
+            let (a, b) = if reverse { (moving, fixed) } else { (fixed, moving) };
+            let joint = Socket {
+                universal, cone: Some(140_f64.to_radians()), restitution: 1., ..Socket::pin_only()
+            };
+            joint.solve_owned(a, b, 1. / 60., None);
+            assert!(len3(sub3(body.angular, [0., 1., 0.])) < 1e-8, "{:?}", body.angular);
+            assert!(col0(&body.rotation)[2] > 0.6);
+        }
+    }
+}
+
 fn swing(r0: &[f64; 9], r1: &[f64; 9]) -> ([f64; 3], f64) {
+    moving_swing(r0, r1, [0.; 3])
+}
+
+fn moving_swing(r0: &[f64; 9], r1: &[f64; 9], relative: [f64; 3]) -> ([f64; 3], f64) {
     let (x0, x1) = (col0(r0), col0(r1));
     let cross = cross3(x0, x1);
-    let angle = len3(cross).atan2(dot3(x0, x1));
-    let axis = if len3(cross) < 1e-10 {
+    let length = len3(cross);
+    let cosine = dot3(x0, x1);
+    let angle = length.atan2(cosine);
+    let axis = if length < 1e-10 {
+        // Opposite axes can only swing inward. Follow the emerging cross
+        // product so the cone stop does not reflect that motion.
+        if cosine < 0. {
+            let incoming = cross3(x0, cross3(relative, x1));
+            if len3(incoming) > 1e-10 {
+                return (normalize3(incoming), angle);
+            }
+        }
         col1(r0)
     } else {
-        normalize3(cross)
+        scale3(cross, length.recip())
     };
     (axis, angle)
 }
