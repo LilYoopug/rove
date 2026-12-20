@@ -186,7 +186,39 @@ impl Cut {
         if (0..3).any(|i| hi[i] <= lo[i]) {
             return;
         }
+        // When only one axis is clipped, integrate full disks along it.
+        // Volume and both moments are polynomials of degree at most four,
+        // so three Gauss points are exact even for a thin vertical bank.
         let near = |i: usize| lo[i].max(-hi[i]).max(0.);
+        // A cut near a pole has a smaller disk. A neighboring cell wall
+        // outside that disk doesn't split the cap, even inside its AABB.
+        let slab = (0..3).find(|&i| {
+            let rr = 1. - near(i).powi(2);
+            (0..3).all(|j| i == j || (lo[j] <= 0. && hi[j] >= 0.
+                && lo[j]*lo[j] >= rr && hi[j]*hi[j] >= rr))
+        });
+        if let Some(axis) = slab {
+            let mid = (lo[axis] + hi[axis]) * 0.5;
+            let half = (hi[axis] - lo[axis]) * 0.5;
+            if axis == 1 {
+                self.slope += sign * PI * (lo[1] - hi[1]) * (lo[1] + hi[1]);
+            }
+            let shift = half * (3_f64 / 5.).sqrt();
+            for (x, weight) in [(mid-shift,5.), (mid,8.), (mid+shift,5.)] {
+                let rr = (1.-x)*(1.+x);
+                let dv = sign * PI * half * weight * rr / 9.;
+                self.volume += dv;
+                self.moment[axis] += dv * x;
+                if let Some(omega) = self.omega {
+                    let mut diagonal = [dv * (x*x + rr*0.25); 3];
+                    diagonal[axis] = dv * rr * 0.5;
+                    for i in 0..3 {
+                        self.load[i] += diagonal[i] * omega[i];
+                    }
+                }
+            }
+            return;
+        }
         let reach = 1. - near(0).powi(2) - near(2).powi(2);
         if reach <= 0. {
             return;
@@ -227,15 +259,20 @@ impl Cut {
     }
 
     fn band(&mut self, lo: V, hi: V, bottom: f64, top: f64, sign: f64) {
-        // Six-point Gauss integration of horizontal disks. No per-cell
-        // allocations; snapshot cuts enter with the opposite sign.
+        // Cluster samples near edge crossings: disk segments vary like
+        // distance^1.5 there. A cubic map makes both endpoint slopes zero.
+        // Snapshot cuts enter with the opposite sign.
         let mid = (bottom + top) * 0.5;
         let half = (top - bottom) * 0.5;
         for (node, weight) in [
-            (0.238619186083197, 0.467913934572691),
-            (0.661209386466265, 0.360761573048139),
-            (0.932469514203152, 0.171324492379170),
+            (0.1488743389816312, 0.2955242247147529),
+            (0.4333953941292472, 0.2692667193099963),
+            (0.6794095682990244, 0.2190863625159820),
+            (0.8650633666889845, 0.1494513491505806),
+            (0.9739065285171717, 0.0666713443086881),
         ] {
+            let weight = weight * 1.5 * (1. - node * node);
+            let node = node * (1.5 - 0.5 * node * node);
             for y in [mid - node * half, mid + node * half] {
                 let [area, x, z, xx, zz, xz] = disk_slice(lo, hi, 1.-y*y, self.omega.is_some());
                 let w = weight * half * sign;
@@ -266,6 +303,34 @@ impl Cut {
             center: std::array::from_fn(|i| p[i] + r * self.moment[i] / self.volume),
             touches: true,
             submerged: false,
+        }
+    }
+}
+
+#[test]
+fn spherical_water_slabs_preserve_volume_centroid_and_spin_under_axis_changes() {
+    for (lower, upper) in [(-1.,0.),(-0.4,0.6),(0.99,1.),(-1.,0.82)] {
+        let slab = |axis: usize, sign: f64| {
+            let mut lo = [-1.;3];
+            let mut hi = [1.;3];
+            lo[axis] = if sign > 0. { lower } else { -upper };
+            hi[axis] = if sign > 0. { upper } else { -lower };
+            let mut omega = [1.;3];
+            omega[axis] = 2.;
+            let mut cut = Cut { omega: Some(omega), ..Default::default() };
+            cut.add([0.;3],1.,lo,hi,1.);
+            let wet = cut.finish([0.;3],1.);
+            let spin = wet.spin_load.unwrap();
+            [wet.fraction, sign*wet.center[axis], spin[axis], spin[(axis+1)%3]]
+        };
+        let reference = slab(1,1.);
+        for axis in [0,2] {
+            for sign in [-1.,1.] {
+                let actual = slab(axis,sign);
+                for (a,b) in actual.into_iter().zip(reference) {
+                    assert!((a-b).abs()<1e-10,"{lower}..{upper}: {actual:?} vs {reference:?}");
+                }
+            }
         }
     }
 }
