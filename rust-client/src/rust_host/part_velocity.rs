@@ -947,17 +947,17 @@ fn legacy_get(_: &Lua, ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Opti
         // PV normalization mirrors the center velocity into Velocity.
         // A spinning part moves at the speed of its own origin instead.
         // Preserve independent legacy reports and incomplete snapshots.
-        let report = world::get_property(ctx, id, key).ok();
-        let angular = current_motion_or_zero(ctx, id, "AssemblyAngularVelocity")?;
-        if key == "RotVelocity" || angular == [0.; 3] {
-            if report.is_none() {
-                let field = if key == "RotVelocity" { "AssemblyAngularVelocity" } else { "AssemblyLinearVelocity" };
-                if let Ok(value) = world::get_property(ctx, id, field) {
-                    let [x,y,z] = motion_vector(&value, field)?;
-                    return Ok(Some(Value::Vector(Vector::new(x as f32, y as f32, z as f32))));
-                }
-            }
-            return Ok(None);
+        let field = if key == "RotVelocity" { "AssemblyAngularVelocity" } else { "AssemblyLinearVelocity" };
+        let report = world::get_property(ctx, id, key).ok().filter(|_| {
+            let w = ctx.borrow();
+            world::local_data(&w, id).is_some_and(|d| d.local_overrides.contains_key(key))
+                || world::property_revision_in(&w, id, key) >= world::property_revision_in(&w, id, field)
+        });
+        if key == "RotVelocity" || current_motion_or_zero(ctx, id, "AssemblyAngularVelocity")? == [0.; 3] {
+            if report.is_some() { return Ok(None); }
+            let Ok(value) = world::get_property(ctx, id, field) else { return Ok(None); };
+            let [x,y,z] = motion_vector(&value, field)?;
+            return Ok(Some(Value::Vector(Vector::new(x as f32, y as f32, z as f32))));
         }
         let Ok(linear) = world::get_property(ctx, id, "AssemblyLinearVelocity") else {
             return Ok(None);
