@@ -285,10 +285,19 @@ fn point_velocity(linear: [f64; 3], angular: [f64; 3], r: [f64; 3]) -> [f64; 3] 
     add3(linear, cross3(angular, r))
 }
 
+use assembly_inertia::MotionCenter;
+
+fn motion_center(ctx: &WorldRef, id: &str) -> Option<MotionCenter> {
+    let members = mass_assembly_members(ctx, id).ok()?;
+    let origin = mass_frame(ctx, id, false).map(|f| f.position).unwrap_or_default();
+    let offset = assembly_relative_center(ctx, id, &members, origin).ok()?;
+    Some(MotionCenter { origin, offset })
+}
+
 struct IncomingBody {
     massless_root: Option<String>,
     mass: f64,
-    center: [f64; 3],
+    center: MotionCenter,
     linear: [f64; 3],
     spin: [f64; 3],
 }
@@ -366,7 +375,7 @@ impl JoinMotion {
             // Sample the old velocity field at the fragment's own center.
             let (linear, angular) = if let Some(old) = split.filter(|old| old.parts.contains(id)) {
                 (
-                    point_velocity(old.linear, old.angular, sub3(inertia.center, old.center)),
+                    point_velocity(old.linear, old.angular, inertia.center.delta(old.center)),
                     old.angular,
                 )
             } else {
@@ -424,7 +433,7 @@ impl JoinMotion {
             let momentum = scale3(body.linear, body.mass);
             p = add3(p, momentum);
             // Intrinsic spin plus orbital angular momentum about the new center.
-            let r = sub3(body.center, combined.center);
+            let r = body.center.delta(combined.center);
             l = add3(l, add3(body.spin, cross3(r, momentum)));
         }
         let linear = scale3(p, 1. / mass);
@@ -473,7 +482,7 @@ impl JoinMotion {
 pub(crate) struct SplitMotion {
     parts: std::collections::BTreeSet<String>,
     was_anchored: bool,
-    center: [f64; 3],
+    center: MotionCenter,
     linear: [f64; 3],
     angular: [f64; 3],
 }
@@ -563,8 +572,8 @@ impl SplitMotion {
         let linear = if self.angular == [0.; 3] {
             self.linear
         } else {
-            let Some(center) = assembly_center_for_motion(ctx, root) else { return Ok(()) };
-            point_velocity(self.linear, self.angular, sub3(center, self.center))
+            let Some(center) = motion_center(ctx, root) else { return Ok(()) };
+            point_velocity(self.linear, self.angular, center.delta(self.center))
         };
         for (key, velocity) in [
             ("AssemblyLinearVelocity", linear),
@@ -617,7 +626,7 @@ impl SplitMotion {
         let linear = current_motion_or_zero(ctx, &root, "AssemblyLinearVelocity").ok()?;
         // A resting split still needs a contact pass, but only rotation
         // needs a center to transfer momentum to the new fragments.
-        let center = if angular == [0.; 3] { [0.; 3] } else { assembly_center_for_motion(ctx, &root)? };
+        let center = if angular == [0.; 3] { MotionCenter::default() } else { motion_center(ctx, &root)? };
         let parts = members
             .into_iter()
             .chain(std::iter::once(id.to_owned()))
@@ -659,10 +668,10 @@ impl SplitMotion {
                 continue;
             }
             if self.angular == [0.; 3] { continue; }
-            let Some(center) = assembly_center_for_motion(ctx, &id) else {
+            let Some(center) = motion_center(ctx, &id) else {
                 continue;
             };
-            let v = point_velocity(self.linear, self.angular, sub3(center, self.center));
+            let v = point_velocity(self.linear, self.angular, center.delta(self.center));
             if v != self.linear
                 && v.iter()
                     .all(|x| x.is_finite() && x.abs() <= f32::MAX as f64)
@@ -846,7 +855,7 @@ impl ParentMotion {
                 massless_root,
                 mass,
                 center: inertia.center,
-                linear: point_velocity(old.linear, old.angular, sub3(inertia.center, old.center)),
+                linear: point_velocity(old.linear, old.angular, inertia.center.delta(old.center)),
                 spin: assembly_inertia::multiply(inertia.tensor, old.angular),
             });
         }

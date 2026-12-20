@@ -150,11 +150,30 @@ fn tensor(ctx: &WorldRef, id: &str) -> mlua::Result<Option<Matrix>> {
     Ok(Some(component_inertia(ctx, id, &members, None)?.1.tensor))
 }
 
-pub(in crate::rust_host) fn component(ctx: &WorldRef, id: &str, members: &[String], root: &str) -> mlua::Result<(f64, Inertia)> {
+// Subtract the origins before adding local offsets: a world-space centroid
+// can round to its pivot even when the offset contributes substantial spin.
+#[derive(Clone, Copy, Default)]
+pub(super) struct MotionCenter {
+    pub origin: [f64; 3],
+    pub offset: [f64; 3],
+}
+
+impl MotionCenter {
+    pub(super) fn delta(self, other: Self) -> [f64; 3] {
+        add3(sub3(self.origin, other.origin), sub3(self.offset, other.offset))
+    }
+}
+
+pub(in crate::rust_host) struct ComponentInertia {
+    pub(super) center: MotionCenter,
+    pub tensor: Matrix,
+}
+
+pub(in crate::rust_host) fn component(ctx: &WorldRef, id: &str, members: &[String], root: &str) -> mlua::Result<(f64, ComponentInertia)> {
     component_inertia(ctx, id, members, Some(root))
 }
 
-fn component_inertia(ctx: &WorldRef, id: &str, members: &[String], root: Option<&str>) -> mlua::Result<(f64, Inertia)> {
+fn component_inertia(ctx: &WorldRef, id: &str, members: &[String], root: Option<&str>) -> mlua::Result<(f64, ComponentInertia)> {
     let mut combined = Accumulator::default();
     for_each_mass_contributor(ctx, id, members, root, |part| {
         let size = part_mass_properties::size(ctx, part)?;
@@ -174,7 +193,8 @@ fn component_inertia(ctx: &WorldRef, id: &str, members: &[String], root: Option<
         }
         combined.add((ctx, part), mass, size, shape, frame.position, frame.rotation)
     })?;
-    Ok((combined.mass, combined.finish()?))
+    let center = MotionCenter { origin: combined.origin, offset: combined.center };
+    Ok((combined.mass, ComponentInertia { center, tensor: combined.finish()?.tensor }))
 }
 
 /// Incremental parallel-axis accumulation in any single reference frame.
