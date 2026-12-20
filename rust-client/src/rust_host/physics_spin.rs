@@ -2362,6 +2362,25 @@ fn cast(a: Flight, b: Flight, limit: f64, check_edges: bool) -> Result<Option<(f
     cast_contact(a,b,limit,check_edges,false)
 }
 
+#[test]
+fn tipping_capsule_contacts_the_closing_end_of_the_clipped_barrel() {
+    let cap = Flight {
+        part: Solid {position:[0.,2.,0.],shape:5,size:[2.,8.,2.],
+            rotation:[0.,1.,0.,-1.,0.,0.,0.,0.,1.]},
+        center:[0.,2.,0.],angular:[0.,0.,1.],linear:[0.;3],offset:0.,tumble:None,
+    };
+    let floor = Flight {
+        part: Solid {position:[0.;3],shape:1,size:[4.,2.,6.],rotation:IDENTITY_ROT},
+        center:[0.;3],angular:[0.;3],linear:[0.;3],offset:0.,tumble:None,
+    };
+    for (a,b,sign) in [(cap,floor,1.),(floor,cap,-1.)] {
+        let (time,face) = cast_contact(a,b,0.01,true,true).unwrap().unwrap();
+        assert_eq!(time,0.);
+        assert_eq!(face.normal,[0.,sign,0.]);
+        assert_eq!(face.point,[-2.,1.,0.]);
+    }
+}
+
 fn cast_contact(a: Flight, b: Flight, limit: f64, check_edges: bool, resolve_edge: bool)
     -> Result<Option<(f64, summaries::Face)>, ()> {
     let translation = sub3(a.linear, b.linear);
@@ -2413,7 +2432,12 @@ fn cast_contact(a: Flight, b: Flight, limit: f64, check_edges: bool, resolve_edg
                                 count += 1;
                             }
                         };
-                        if p.shape != 2 && q.shape != 2 {
+                        if face.length>0. && (p.shape==5 || q.shape==5) {
+                            let cap = if p.shape==5 {&p} else {&q};
+                            let edge = scale3(normalize3(col1(&cap.rotation)),face.length*0.5);
+                            check(sub3(face.point,edge));
+                            check(add3(face.point,edge));
+                        } else if p.shape != 2 && q.shape != 2 {
                             poly::face_points(a.pivot(time), face.normal, &p, &q,
                                 |arm| check(add3(a.pivot(time), arm)));
                         } else {

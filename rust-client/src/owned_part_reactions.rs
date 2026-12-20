@@ -19,6 +19,23 @@ struct Member {
 }
 
 impl Member {
+    // Circular barrels can spin about a horizontal axle without changing
+    // their support height. Tumbling still needs the swept impact solver.
+    fn roller(&self) -> Option<(f64,usize,[f64;2])> {
+        let (r,i) = match self.solved.loads.primitive {
+            Some(2) => (0.5*self.size[1].min(self.size[2]),0),
+            Some(5) if self.size[0]==self.size[2] && self.size[1]>self.size[0] =>
+                (0.5*self.size[0],1),
+            _ => return None,
+        };
+        let p = &self.solved.frame;
+        let (x,z) = (p.rotation[i],p.rotation[6+i]);
+        if p.rotation[3+i].abs()>1e-7 || p.angular[1].abs()>1e-8
+            || (p.angular[0]*z-p.angular[2]*x).abs()>1e-8 { return None; }
+        let length = x.hypot(z);
+        (length>0.).then(|| (r,i,[x/length,z/length]))
+    }
+
     fn ball_radius(&self) -> Option<f64> {
         match self.solved.loads.primitive {
             Some(0) => Some(0.5*self.size[0].min(self.size[1]).min(self.size[2])),
@@ -300,8 +317,8 @@ fn resting_support(members:&[Member], pairs:&[(usize,usize,(f64,f64))],
             // A weightless middle box still transmits a load from above.
             if start.linear[1].abs()>1e-9 || predicted[top].1.linear[1]>0.
                 || start.position[1]<=b.solved.frame.position[1]
-                || [a,b].iter().any(|m| m.ball_radius().is_none() &&
-                    m.solved.frame.angular[0].hypot(m.solved.frame.angular[2])>1e-9) { continue; }
+                || [a,b].iter().any(|m| m.solved.frame.angular[0].hypot(m.solved.frame.angular[2])>1e-9
+                    && m.ball_radius().is_none() && m.roller().is_none()) { continue; }
             let Some((n,_)) = pair_overlap(a,b)
                 else { continue };
             if n[1]<1.-1e-9 { continue; }
@@ -350,8 +367,8 @@ fn stack_drag(members:&[Member], pairs:&[(usize,usize,(f64,f64))], predicted:&[(
         };
         if n[1]<=1.-1e-9 {continue;}
         let rolling = area==0. && mu>0. && supported[i] && supported[j]
-            && [i,j].iter().any(|&k| members[k].ball_radius().is_some())
-            && [i,j].iter().all(|&k| members[k].ball_radius().is_some()
+            && [i,j].iter().any(|&k| members[k].ball_radius().is_some() || members[k].roller().is_some())
+            && [i,j].iter().all(|&k| members[k].ball_radius().is_some() || members[k].roller().is_some()
                 || (members[k].solved.loads.primitive.unwrap_or(1)==1
                     && members[k].solved.loads.moving_mesh.is_none()));
         if rolling && spin.is_empty() {spin.resize(members.len(),[0.;3]);}
@@ -510,24 +527,37 @@ fn stack_drag(members:&[Member], pairs:&[(usize,usize,(f64,f64))], predicted:&[(
         }
         for &mut (i,j,limit,ref mut impulse,area) in &mut rows {
             if limit<=0. {continue;}
-            let mut inv = members[i].mass.recip()+members[j].mass.recip();
+            let inv = members[i].mass.recip()+members[j].mass.recip();
+            let (mut xx,mut xz,mut zz) = (inv,0.,inv);
             let mut surface = [0.;3];
-            // Both spheres receive the same sign of torque: the contact
+            // Both rollers receive the same sign of torque: the contact
             // arms and the applied impulses both reverse at the lower body.
             if area==0. {
                 for k in [i,j] {
-                    if let Some(r) = members[k].ball_radius() {
-                        inv += r*r*members[k].inverse[0];
-                        surface[0] += r*(predicted[k].1.angular[2]+spin[k][2]);
-                        surface[2] -= r*(predicted[k].1.angular[0]+spin[k][0]);
-                    }
+                    let r = if let Some(r) = members[k].ball_radius() {
+                        let gain = r*r*members[k].inverse[0];
+                        xx += gain;
+                        zz += gain;
+                        r
+                    } else if let Some((r,index,[x,z])) = members[k].roller() {
+                        // Only the impulse perpendicular to the axle rolls
+                        // the barrel. Add its rank-one inverse inertia.
+                        let gain = r*r*members[k].inverse[index];
+                        xx += gain*z*z;
+                        xz -= gain*x*z;
+                        zz += gain*x*x;
+                        r
+                    } else {continue};
+                    surface[0] += r*(predicted[k].1.angular[2]+spin[k][2]);
+                    surface[2] -= r*(predicted[k].1.angular[0]+spin[k][0]);
                 }
             }
             let mut next = *impulse;
-            for k in [0,2] {
-                let slip = predicted[i].1.linear[k]+drag[i][k]-predicted[j].1.linear[k]-drag[j][k]+surface[k];
-                next[k] -= slip/inv;
-            }
+            let slip = |k:usize| predicted[i].1.linear[k]+drag[i][k]-predicted[j].1.linear[k]-drag[j][k]+surface[k];
+            let (sx,sz) = (slip(0),slip(2));
+            let det = xx*zz-xz*xz;
+            next[0] -= (zz*sx-xz*sz)/det;
+            next[2] -= (xx*sz-xz*sx)/det;
             let length = next[0].hypot(next[2]);
             if length>limit { next = next.map(|x| x*limit/length); }
             if area==0. {
@@ -536,6 +566,11 @@ fn stack_drag(members:&[Member], pairs:&[(usize,usize,(f64,f64))], predicted:&[(
                         let gain = r*members[k].inverse[0];
                         spin[k][0] -= gain*(next[2]-impulse[2]);
                         spin[k][2] += gain*(next[0]-impulse[0]);
+                    } else if let Some((r,index,[x,z])) = members[k].roller() {
+                        let turn = r*members[k].inverse[index]
+                            *(z*(next[0]-impulse[0])-x*(next[2]-impulse[2]));
+                        spin[k][0] += x*turn;
+                        spin[k][2] += z*turn;
                     }
                 }
             }

@@ -39,6 +39,41 @@ pub(super) fn contact(
     )
 }
 
+// For a circular capsule parallel to a box face, clip the contact line
+// to the face itself. A convex sweep may return an arbitrary point along
+// the barrel, introducing a tiny closing velocity during pure axial spin.
+fn capsule_face(cap:&geometry::PosedPrimitive, block:&geometry::PosedPrimitive)
+    -> Option<(summaries::Face,f64)> {
+    let r = cap.size[0]*0.5;
+    if cap.size[2]!=cap.size[0] || cap.size[1]<cap.size[0] {return None;}
+    let span = cap.size[1]*0.5-r;
+    let inv = transpose_mat(&block.rotation);
+    let delta = mul_mat_vec(&inv,sub3(cap.position,block.position));
+    let axis = normalize3(col1(&cap.rotation));
+    let dir = mul_mat_vec(&inv,axis);
+    let half = scale3(block.size,0.5);
+    for i in 0..3 {
+        let gap = delta[i].abs()-half[i];
+        if gap<0. || gap>r+1e-7 || dir[i].abs()*span>1e-10 {continue;}
+        let (mut lo,mut hi) = (-span,span);
+        for k in [(i+1)%3,(i+2)%3] {
+            if dir[k].abs()<1e-12 {
+                if delta[k].abs()>half[k] {return None;}
+            } else {
+                let a = (-half[k]-delta[k])/dir[k];
+                let b = (half[k]-delta[k])/dir[k];
+                lo = lo.max(a.min(b));
+                hi = hi.min(a.max(b));
+            }
+        }
+        if lo>hi {continue;}
+        let normal = scale3([inv[3*i],inv[3*i+1],inv[3*i+2]],delta[i].signum());
+        let point = sub3(add3(cap.position,scale3(axis,(lo+hi)*0.5)),scale3(normal,(r+gap)*0.5));
+        return Some((summaries::Face {normal,point,area:0.,length:hi-lo},r-gap));
+    }
+    None
+}
+
 pub(super) fn member_contact(
     a: &geometry::PosedPrimitive,
     b: &geometry::PosedPrimitive,
@@ -46,6 +81,14 @@ pub(super) fn member_contact(
 ) -> Option<(summaries::Face, f64)> {
     if a.shape != 0 && b.shape != 0 {
         if a.shape == 5 || b.shape == 5 {
+            if a.shape==5 && b.shape==1 {
+                if let Some(hit) = capsule_face(a,b) {return Some(hit);}
+            } else if a.shape==1 && b.shape==5 {
+                if let Some((mut face,depth)) = capsule_face(b,a) {
+                    face.normal = scale3(face.normal,-1.);
+                    return Some((face,depth));
+                }
+            }
             return drum::convex_contact(a, b, v);
         }
         if a.shape == 2 {
