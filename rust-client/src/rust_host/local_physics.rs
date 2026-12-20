@@ -289,12 +289,28 @@ fn motion_bucket(body: &SimulatedAssembly, gravity: f64) -> usize {
                 MoverSpec::Torque { torque: t, frame } => {
                     torque = add3(torque, mul_mat_vec(&frame.basis(&body.rot), *t));
                 }
-                MoverSpec::LinearVelocity(drive) => {
-                    let speed = drive.preview_linear(body, 1. / DEFAULT_STEP_HZ);
+                MoverSpec::LinearVelocity(_) | MoverSpec::BodyVelocity { .. } | MoverSpec::BodyPosition(_) => {
+                    let h = 1. / DEFAULT_STEP_HZ;
+                    let speed = match mover {
+                        MoverSpec::LinearVelocity(drive) => drive.preview_linear(body, h),
+                        MoverSpec::BodyVelocity { velocity, max_force, p } =>
+                            velocity::legacy_linear(body, *velocity, *max_force, *p, h),
+                        MoverSpec::BodyPosition(servo) => {
+                            // solve() also publishes the force. Preview only the impulse.
+                            let impulse = servo.project(body, h, [0.; 3], 1.);
+                            add3(body.lin_vel, scale3(impulse, body.mass.recip()))
+                        }
+                        _ => unreachable!(),
+                    };
                     demand = demand.max(dot3(speed, speed) / (width * width));
                 }
-                MoverSpec::AngularVelocity(drive) => {
-                    let spin = drive.preview_angular(body, 1. / DEFAULT_STEP_HZ);
+                MoverSpec::AngularVelocity(_) | MoverSpec::BodyAngularVelocity { .. } | MoverSpec::BodyGyro { .. } => {
+                    let h = 1. / DEFAULT_STEP_HZ;
+                    let spin = if let MoverSpec::AngularVelocity(drive) = mover {
+                        drive.preview_angular(body, h)
+                    } else {
+                        velocity::legacy_spin(body, mover, h)
+                    };
                     demand = demand.max(dot3(spin, spin));
                 }
                 _ => {}
