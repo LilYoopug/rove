@@ -4103,6 +4103,71 @@ fn unrestricted_rails_carry_only_transverse_motion_through_frame_end() {
 }
 
 #[test]
+fn adaptive_stepping_keeps_light_alignment_reaction_on_the_drive_clock() {
+    let (lua,ctx,_) = tests::setup_world(Vec::new());
+    world::set_engine_property(&ctx,"ws","PhysicsSteppingMethod",
+        serde_json::json!({"$enum":{"type":"PhysicsSteppingMethod","value":2}}),None).unwrap();
+    lua.load(r#"
+        workspace.Gravity = 144
+        local p,q = Instance.new("Part",workspace),Instance.new("Part",workspace)
+        p.Size,q.Size = Vector3.one*2,Vector3.one
+        p.CanCollide,q.CanCollide = false,false
+        p.Position,q.Position = Vector3.new(0,50,0),Vector3.new(100,50,0)
+        local d = Instance.new("AlignPosition",p)
+        d.Attachment0,d.Attachment1 = Instance.new("Attachment",p),Instance.new("Attachment",q)
+        d.ApplyAtCenterOfMass,d.ReactionForceEnabled = true,true
+        d.Responsiveness,d.MaxVelocity = 200,1000
+        d.ForceLimitMode = Enum.ForceLimitMode.PerAxis
+        d.MaxAxesForce = Vector3.xAxis*q:GetMass()*180*60
+        workspace:StepPhysics(1/60)
+        for _,part in {p,q} do
+            assert(math.abs(part.Position.Y-49.975)<.0001,tostring(part.Position))
+        end
+        assert(math.abs(q.AssemblyLinearVelocity.X+180)<.001)
+        assert(math.abs(p.AssemblyLinearVelocity.X-22.5)<.001)
+    "#).exec().unwrap();
+}
+
+#[test]
+fn adaptive_stepping_previews_alignment_impulses() {
+    let (lua,ctx,_) = tests::setup_world(Vec::new());
+    world::set_engine_property(&ctx,"ws","PhysicsSteppingMethod",
+        serde_json::json!({"$enum":{"type":"PhysicsSteppingMethod","value":2}}),None).unwrap();
+    lua.load(r#"
+        workspace.Gravity = 144
+        for _,kind in {"center","offset","orientation"} do
+            for i,rate in {30,90,150} do
+                local p = Instance.new("Part",workspace)
+                p.Size,p.CanCollide = Vector3.one,false
+                p.Position = Vector3.new(0,50,0)
+                local a = Instance.new("Attachment",p)
+                local cap = p:GetMass()*rate*60
+                if kind=="orientation" then
+                    local d = Instance.new("AlignOrientation",p)
+                    d.Attachment0,d.Mode = a,Enum.OrientationAlignmentMode.OneAttachment
+                    d.CFrame = CFrame.Angles(0,3,0)
+                    d.Responsiveness,d.MaxAngularVelocity,d.MaxTorque = 200,500,cap/6
+                else
+                    local d = Instance.new("AlignPosition",p)
+                    d.Attachment0,d.Mode = a,Enum.PositionAlignmentMode.OneAttachment
+                    d.ApplyAtCenterOfMass = kind=="center"
+                    if kind=="offset" then a.Position,cap = Vector3.yAxis,cap/6 end
+                    d.Position = a.WorldPosition + Vector3.xAxis*100
+                    d.Responsiveness,d.MaxVelocity = 200,1000
+                    d.ForceLimitMode = Enum.ForceLimitMode.PerAxis
+                    d.MaxAxesForce = Vector3.xAxis*cap
+                end
+                workspace:StepPhysics(1/60)
+                local steps = 2^(i-1)
+                local drop = 144/3600*(steps+1)/(2*steps)
+                assert(math.abs(p.Position.Y-(50-drop))<.0001,kind.." "..rate.." "..p.Position.Y)
+                p:Destroy()
+            end
+        end
+    "#).exec().unwrap();
+}
+
+#[test]
 fn adaptive_stepping_previews_legacy_mover_limits() {
     let (lua,ctx,_) = tests::setup_world(Vec::new());
     world::set_engine_property(&ctx,"ws","PhysicsSteppingMethod",
