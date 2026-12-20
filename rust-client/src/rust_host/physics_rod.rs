@@ -176,13 +176,18 @@ pub(super) fn fixed_radius(kind: &ConstraintKind) -> Option<f64> {
 // use the rotated lever arm, not the center-of-mass rebound formula.
 pub(super) fn spinning_load_catch(
     mc: &MechanicalConstraintSpec, bodies: &[SimulatedAssembly], gravity: f64, dt: f64,
-    pin_linear: Option<[f64;3]>,
+    pin_linear: Option<[f64;3]>, after_split: bool,
 ) -> Option<f64> {
     let (lo, hi) = match mc.kind {
         ConstraintKind::Rope { length, winch: None, .. } => (0., length),
         _ => passive_limits(&mc.kind)?,
     };
     if lo >= hi { return None; }
+    // At a tangent release, rounding can put the just-solved point a few
+    // ulps outside the shell. Search just beyond that band to avoid a
+    // zero-time repeat while still detecting a return to the same stop.
+    let margin = if after_split { ((hi-lo)*1e-6).min(hi*1e-12) } else { 0. };
+    let (lo, hi) = ((lo-margin).max(0.), hi+margin);
     for (load, other) in [(&mc.ep0, &mc.ep1), (&mc.ep1, &mc.ep0)] {
         let Some(i) = load.body() else { continue };
         let body = &bodies[i];
