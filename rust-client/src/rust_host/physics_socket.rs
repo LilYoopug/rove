@@ -258,22 +258,10 @@ impl Socket {
         let error = torsion::angle(&ra,&rb)-limit;
         let axis = torsion::axis(&ra,&rb,sub3(b.spin,a.spin));
         if limit==0. {
-            let ia = dot3(axis,a.response(axis));
-            let ib = dot3(axis,b.response(axis));
-            if ia+ib<=0. { return; }
-            a.turn(axis,error*ia/(ia+ib));
-            b.turn(axis,-error*ib/(ia+ib));
-            // Project the two swing directions together for unequal inertias.
+            owned_turn(&mut a, &mut b, axis, error);
             let x = col0(&a.frame());
             let y = cross3(col1(&a.frame()),x);
-            let response = |n|add3(a.response(n),b.response(n));
-            let (u,v) = (response(x),response(y));
-            let rel = sub3(b.spin,a.spin);
-            let [jx,jy] = torsion::swing_torque(dot3(x,u),dot3(y,v),dot3(x,v),
-                [dot3(x,rel),dot3(y,rel)],f64::INFINITY);
-            let j = add3(scale3(x,jx),scale3(y,jy));
-            a.spin = add3(a.spin,a.response(j));
-            b.spin = sub3(b.spin,b.response(j));
+            owned_lock_swing(&mut a, &mut b, x, y);
         } else if limit<std::f64::consts::PI && error>=-1e-7 {
             Self::owned_stop(&mut a,&mut b,axis,error.max(0.),AngularStop::Upper,spring.restitution);
         }
@@ -330,9 +318,11 @@ impl Socket {
             if let Some(max) = self.cone {
                 let (axis,angle) = moving_swing(&a.frame(),&b.frame(),sub3(b.spin,a.spin));
                 if max==0. {
-                    Self::owned_stop(&mut a,&mut b,axis,angle,AngularStop::Locked,0.);
+                    owned_turn(&mut a, &mut b, axis, angle);
                     let tangent = cross3(col0(&a.frame()),axis);
-                    Self::owned_stop(&mut a,&mut b,tangent,0.,AngularStop::Locked,0.);
+                    if !self.universal {
+                        owned_lock_swing(&mut a, &mut b, axis, tangent);
+                    }
                 } else if max<std::f64::consts::PI && angle>=max-1e-7 {
                     let error = (angle-max).max(0.);
                     if self.universal {
@@ -354,6 +344,14 @@ impl Socket {
                     }
                     let (n, error) = universal_bend(&a.frame(), &b.frame(), sub3(b.spin, a.spin));
                     Self::owned_stop(&mut a, &mut b, n, error, AngularStop::Locked, 0.);
+                }
+                if self.universal && max == 0. {
+                    // No tilt plus perpendicular secondary axes locks all spin.
+                    let matrix = unit.map(|n| add3(a.response(n), b.response(n)));
+                    if let Ok(j) = geometry::assembly_inertia::solve(matrix, sub3(b.spin, a.spin)) {
+                        a.spin = add3(a.spin, a.response(j));
+                        b.spin = sub3(b.spin, b.response(j));
+                    }
                 }
             }
             if let Some((lo,hi)) = self.twist {
@@ -760,6 +758,21 @@ impl Socket {
     }
 }
 
+// Solve both swing rows together: a single-axis impulse can undo the
+// previous row when the attachment is oblique to the inertia axes.
+fn owned_lock_swing(a: &mut End, b: &mut End, x: [f64; 3], y: [f64; 3]) {
+    let response = |n| add3(a.response(n), b.response(n));
+    let (u, v) = (response(x), response(y));
+    let rel = sub3(b.spin, a.spin);
+    let (xx, yy, xy) = (dot3(x, u), dot3(y, v), dot3(x, v));
+    if xx * yy <= xy * xy { return; }
+    let [jx, jy] = torsion::swing_torque(xx, yy, xy,
+        [dot3(x, rel), dot3(y, rel)], f64::INFINITY);
+    let j = add3(scale3(x, jx), scale3(y, jy));
+    a.spin = add3(a.spin, a.response(j));
+    b.spin = sub3(b.spin, b.response(j));
+}
+
 fn owned_turn(a: &mut End, b: &mut End, n: [f64; 3], error: f64) {
     if error.abs() < 1e-12 { return; }
     let ia = dot3(n, a.response(n));
@@ -819,6 +832,29 @@ fn perpendicular(mc: &MechanicalConstraintSpec, bodies: &mut [SimulatedAssembly]
     let (_, b, _, wb, ..) = eval_endpoint(&mc.ep1, bodies);
     let (axis, error) = universal_bend(&a, &b, sub3(wb, wa));
     Socket::correct(mc, bodies, axis, error, None);
+}
+
+#[test]
+fn owned_zero_cones_cancel_coupled_swing_without_losing_free_twist() {
+    let s = std::f64::consts::FRAC_1_SQRT_2;
+    for universal in [false, true] {
+        for reverse in [false, true] {
+            let mut body = PartFrame {
+                id: 1, position: [0.; 3], linear: [0.; 3], angular: [2., 3., 4.],
+                rotation: [1., 0., 0., 0., s, -s, 0., s, s],
+            };
+            let inertia = JointInertia { diagonal: [1., 2., 5.], wedge: None };
+            let fixed = End::fixed([0.; 3], IDENTITY_ROT, [0.; 3], [0.; 3]);
+            let moving = End::moving(&mut body, 1., inertia, [0.; 3],
+                [1., 0., 0., 0., s, -s, 0., s, s]);
+            let (a, b) = if reverse { (moving, fixed) } else { (fixed, moving) };
+            let joint = Socket { universal, cone: Some(0.), ..Socket::pin_only() };
+            joint.solve_owned(a, b, 1. / 60., None);
+            let expected = if universal { [0.; 3] } else { [2., 0., 0.] };
+            assert!(len3(sub3(body.angular, expected)) < 1e-8,
+                "universal={universal} reversed={reverse} spin={:?}", body.angular);
+        }
+    }
 }
 
 #[test]
