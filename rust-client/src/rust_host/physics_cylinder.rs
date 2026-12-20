@@ -406,29 +406,24 @@ impl Spin {
                 })
     }
 
-    pub(super) fn drive(
+    pub(super) fn pair_motion(
         &self,
         mc: &MechanicalConstraintSpec,
-        bodies: &mut [SimulatedAssembly],
+        left: &SimulatedAssembly,
+        right: &SimulatedAssembly,
         h: f64,
         a: &Frame,
         b: &Frame,
         pivot: [f64; 3],
-    ) {
+    ) -> Option<slider::PairMotion> {
         if self.torque == 0. {
-            return;
+            return None;
         }
         let axis = col0(&mul_mat(a, &self.incline));
-        let (Some(i), Some(j)) = (mc.ep0.body(), mc.ep1.body()) else {
-            return;
-        };
-        let Ok([left, right]) = bodies.get_disjoint_mut([i, j]) else {
-            return;
-        };
         let speed = dot3(sub3(right.ang_vel, left.ang_vel), axis);
         let change = self.change(speed, h, a, b);
         if change == 0. {
-            return;
+            return None;
         }
         // Eliminate unconstrained travel: the angular motor cannot supply
         // linear impulse along a free rail.
@@ -456,21 +451,16 @@ impl Spin {
         });
         let spin = right.momentum(axis);
         let coupling = add3(spin, scale3(cross3(r, tangent), mu));
-        let Ok(response) = geometry::assembly_inertia::solve(inertia, coupling) else {
-            return;
-        };
+        let response = geometry::assembly_inertia::solve(inertia, coupling).ok()?;
         let effective = dot3(axis, spin) + mu * dot3(tangent, tangent) - dot3(coupling, response);
         if effective <= 0. {
-            return;
+            return None;
         }
         let cap = h * self.torque / effective;
         let delta = change.clamp(-cap, cap);
         let common = scale3(response, -delta);
         let dv = add3(project(cross3(common, r)), scale3(tangent, delta));
-        left.ang_vel = add3(left.ang_vel, common);
-        right.ang_vel = add3(right.ang_vel, add3(common, scale3(axis, delta)));
-        left.lin_vel = sub3(left.lin_vel, scale3(dv, right.mass / total));
-        right.lin_vel = add3(right.lin_vel, scale3(dv, left.mass / total));
+        Some(slider::PairMotion { dv, common, twist: scale3(axis, delta) })
     }
 
     pub(super) fn request(&self, speed: f64, h: f64, a: &Frame, b: &Frame) -> (f64, f64) {

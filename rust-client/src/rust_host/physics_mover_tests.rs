@@ -3422,8 +3422,7 @@ fn rail_turnaround_detects_offset_angular_drives() {
         local anchor,ref=body(1)
         -- The swinging body crosses the rail's extended path beyond its
         -- stop. Neither body should receive a spurious collision impulse.
-        anchor.Anchored=true
-        anchor.Position=v(1.5,51.5,-10)
+        anchor.Size=Vector3.one*12
         local target,att=body(1)
         target.Size,target.CanCollide=Vector3.one*.25,true
         att.Position=v(0,0,-10)
@@ -3435,7 +3434,12 @@ fn rail_turnaround_detects_offset_angular_drives() {
                 drive.AngularActuatorType=Enum.ActuatorType.Motor
             end
             drive.MotorMaxTorque=1e6
-            for _,reverse in {false,true} do
+            for _,fixed in {true,false} do
+              for _,reverse in {false,true} do
+                anchor.Anchored=fixed
+                anchor.CFrame=CFrame.new(1.5,51.5,-10)
+                anchor.AssemblyLinearVelocity=Vector3.zero
+                anchor.AssemblyAngularVelocity=Vector3.zero
                 drive.Attachment0,drive.Attachment1=if reverse then att else ref,if reverse then ref else att
                 drive.AngularVelocity=if reverse then -12 else 12
                 q.CFrame=p.CFrame
@@ -3445,9 +3449,13 @@ fn rail_turnaround_detects_offset_angular_drives() {
                 target.AssemblyLinearVelocity=Vector3.zero
                 target.AssemblyAngularVelocity=Vector3.zero
                 step()
-                local label=class.." reversed="..tostring(reverse)
+                local label=class.." reversed="..tostring(reverse).." fixed="..tostring(fixed)
                 near(q.Position,p.Position,label)
                 near(target.Position,anchor.Position+v(0,-10*math.sin(.2),10*math.cos(.2)),label)
+                if not fixed then
+                    near(anchor.AssemblyLinearVelocity*anchor:GetMass()+target.AssemblyLinearVelocity*target:GetMass(),Vector3.zero,label)
+                end
+              end
             end
             drive:Destroy()
         end

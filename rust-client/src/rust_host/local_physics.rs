@@ -8779,16 +8779,22 @@ fn apply_constraint_actuators(
     let (p0, r0, v0, _, inv_m0, _) = eval_endpoint(&mc.ep0, assemblies);
     let (p1, r1, v1, _, inv_m1, _) = eval_endpoint(&mc.ep1, assemblies);
 
+    if matches!(mc.kind, ConstraintKind::Hinge(_) | ConstraintKind::Prismatic { .. }) {
+        if let (Some(i), Some(j)) = (mc.ep0.body(), mc.ep1.body()) {
+            if let Ok([a, b]) = assemblies.get_disjoint_mut([i, j]) {
+                if let Some(motion) = slider::pair_motion(mc, a, b, &r0, &r1, p0, p1, h, gravity, false) {
+                    motion.apply(a, b);
+                }
+            }
+            return;
+        }
+    }
+
     match mc.kind {
         ConstraintKind::Spring { .. } => {
             if let Some(impulse) = spring_impulse(mc, assemblies, h, p0, p1, v0, v1) {
                 mc.ep0.push(assemblies, p0, scale3(impulse, -1.));
                 mc.ep1.push(assemblies, p1, impulse);
-            }
-        }
-        ConstraintKind::Hinge(ref spin) => {
-            if mc.ep0.body().is_some() && mc.ep1.body().is_some() {
-                spin.drive(mc, assemblies, h, &r0, &r1, p1);
             }
         }
         ConstraintKind::Prismatic {
@@ -8811,25 +8817,8 @@ fn apply_constraint_actuators(
             let s = dot3(sub3(p1, p0), axis);
             let vs = dot3(sub3(v1, v0), axis);
             let drive = slider::drive_limits(&mc.kind, s, h).filter(|_| !locked);
-            let Some(drive) = drive else {
-                if let Some(spin) = spin {
-                    spin.drive(mc, assemblies, h, &r0, &r1, p1);
-                }
-                return;
-            };
+            let Some(drive) = drive else { return };
             let kick = slider::relative_gravity(mc, assemblies, axis[1], gravity * h);
-            if let (Some(i), Some(j)) = (mc.ep0.body(), mc.ep1.body()) {
-                if let Ok([a, b]) = assemblies.get_disjoint_mut([i, j]) {
-                    let pivot = spin.as_ref().map(|spin| {
-                        let axis = col0(&r1);
-                        let rate = dot3(axis, sub3(b.ang_vel, a.ang_vel));
-                        let pivot = slider::Pivot { point: p1, axis, stop: spin.angular_stop(&r0, &r1) };
-                        (pivot, spin.request(rate, h, &r0, &r1))
-                    });
-                    slider::drive_pair(a, b, axis, p1, pivot, drive, kick);
-                }
-                return;
-            }
             let applied_dv = drive.applied_change(vs, inv_sum, kick);
             if let ConstraintEndpoint::Assembly { asm_idx, .. } = mc.ep0 {
                 assemblies[asm_idx].lin_vel = sub3(
