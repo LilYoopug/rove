@@ -553,6 +553,7 @@ struct HumanoidController {
     loose_turn: physics_walk::Turn,
     floor_world: Option<Arc<str>>,
     loose_support: Option<Arc<str>>,
+    compound_support: bool,
     sampled_floor: bool,
     // Compare at published CFrame precision, not solver precision.
     sample_position: [f32; 3],
@@ -7197,7 +7198,10 @@ fn run_simulation(
 
         if let Some(ref hid) = asm.humanoid_id {
             physics_walk::publish_floor(lua, ctx, hid, asm, colliders, &assemblies, &mut last_floor)?;
-            let loose_support = asm.resting_on.map(|(idx, member)| assemblies[idx].support_id(member));
+            let loose_support = asm.resting_on.map(|(idx, member)| {
+                let deck = &assemblies[idx];
+                (deck.support_id(member), !deck.members.is_empty())
+            });
             let fixed_support = asm.floor_index.map(|index| &colliders.get(index).id);
             finalize_humanoid_step(lua, ctx, state_rc, asm, hid, loose_support, fixed_support)?;
         } else {
@@ -9534,7 +9538,7 @@ fn finalize_humanoid_step(
     state_rc: &Rc<RefCell<LocalPhysicsState>>,
     asm: &SimulatedAssembly,
     hid: &str,
-    loose_support: Option<&Arc<str>>,
+    loose_support: Option<(&Arc<str>, bool)>,
     fixed_support: Option<&Arc<str>>,
 ) -> mlua::Result<()> {
     // Check if character arrived within 1.5 studs during this step's integration!
@@ -9546,7 +9550,8 @@ fn finalize_humanoid_step(
             ctrl.grounded = asm.grounded;
             ctrl.sliding = asm.walk.as_ref().is_some_and(|w| w.motion.sliding && !asm.grounded);
             ctrl.grip = asm.walk.as_ref().and_then(|w| w.grip);
-            ctrl.loose_support = loose_support.cloned();
+            ctrl.loose_support = loose_support.map(|(id, _)| id.clone());
+            ctrl.compound_support = loose_support.is_some_and(|(_, compound)| compound);
             ctrl.loose_turn = asm.walk.as_ref().map(|walk| walk.turn).unwrap_or_default();
             ctrl.sampled_floor = asm.walk.is_some();
             ctrl.sample_position = asm.pos.map(|x| x as f32);
@@ -9803,7 +9808,10 @@ impl FloorEdits {
         let edited = |i| self.changed.get(i).is_some_and(|&position| position >= cursor);
         if edited(parts.get(root)?) { return None; }
         let support = ctrl.loose_support.as_ref().or(ctrl.fixed_support.as_ref())?;
-        Some(edited(parts.get(support)?))
+        if edited(parts.get(support)?) { return Some(true); }
+        // A sibling can shift the center of mass without editing the deck.
+        if ctrl.compound_support && !self.changed.is_empty() { return None; }
+        Some(false)
     }
 }
 
@@ -9838,6 +9846,8 @@ fn stale_floor_sample(st: &LocalPhysicsState, ctx: &world::WorldRef, id: &str, r
         return false;
     };
     let mut edited = !w.nodes.is_live(support);
+    let compound = !sleeping && st.active_humanoids.get(id).is_some_and(|c| c.compound_support);
+    let mut rigid = None;
     let mut humanoid_changed = false;
     let mut limb_changed = false;
     // Collision rules can remove a contact without moving either part.
@@ -9854,6 +9864,10 @@ fn stale_floor_sample(st: &LocalPhysicsState, ctx: &world::WorldRef, id: &str, r
         edited = part == support || (part == root && (sleeping || !pose_only))
             || (!pose_only && matches!(w.nodes.class_name(part),
                 Some("NoCollisionConstraint" | "Workspace" | "WorldModel") | None));
+        if compound && !edited && part != root && part != id && world::is_a(ctx, part, "BasePart") {
+            let graph = rigid.get_or_insert_with(|| joint_graph::Graph::build(ctx, joint_graph::Scope::Rigid).ok());
+            edited = graph.as_ref().is_none_or(|g| g.same_body(support, part));
+        }
     });
     if edited || !known { return true; }
     // State feedback and movement commands also write the Humanoid.
