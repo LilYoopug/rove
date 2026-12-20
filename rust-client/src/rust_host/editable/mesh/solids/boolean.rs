@@ -661,9 +661,25 @@ fn sweep(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> Result<MultiVa
     if path.len() == 1 {
         out = hull(&source, &mut budget)?;
     }
+    // The endpoint hull is independent of traversal direction. Identify
+    // exact poses by their first occurrence (at most 256 frames), so no
+    // vertex buffers or approximate transforms are kept in the seen set.
+    let mut seen = std::collections::HashSet::new();
+    let mut ids = [None; 256];
+    let mut pose_id = |i: usize| {
+        *ids[i].get_or_insert_with(|| {
+            path[..i].iter().position(|p| p == &path[i]).unwrap_or(i)
+        })
+    };
     let mut points = Vec::with_capacity(source.len() * 2);
     let mut last = None;
     for (from, to) in sweep_segments(&path) {
+        if path.len() > 2 {
+            let (a, b) = (pose_id(from), pose_id(to));
+            if !seen.insert((a.min(b), a.max(b))) {
+                continue;
+            }
+        }
         if last == Some(from) {
             points.copy_within(source.len().., 0);
             points.truncate(source.len());
@@ -1123,6 +1139,35 @@ mod tests {
         "#,
         )
         .exec()
+    }
+
+    #[test]
+    fn repeated_rotating_sweeps_reuse_only_identical_pose_pairs() -> Result<()> {
+        let (lua, _world) = crate::rust_host::editable_tests::setup()?;
+        lua.load(r#"
+            local g=game:GetService("GeometryService")
+            local part=Instance.new("Part")
+            part.Shape=Enum.PartType.Cylinder
+            part.Size=p(8,2,2)
+            part.CustomPhysicalProperties=PhysicalProperties.new(1,0,0)
+            local start=CFrame.new(4,2,-8)
+            local up=start*CFrame.Angles(0,0,math.pi/2)
+            local path={}
+            for i=1,255 do path[i]=if i%2==1 then start else up end
+            local once=g:SweepPartAsync(part,{start,up})
+            local repeated=g:SweepPartAsync(part,path)
+            assert((repeated.Size-once.Size).Magnitude<.001)
+            assert(math.abs(repeated.Mass-once.Mass)<.001)
+            -- The last leg has the same center but a new orientation.
+            part.Shape=Enum.PartType.Block
+            local forward=start*CFrame.Angles(0,math.pi/2,0)
+            path[256]=forward
+            local branched=g:SweepPartAsync(part,path)
+            assert((branched.Size-p(8,8,8)).Magnitude<.001,tostring(branched.Size))
+            branched.Parent=workspace
+            assert(workspace:Raycast(p(4,6,-5),p(0,-8,0)),"missing last rotation")
+            assert(not workspace:Raycast(p(3,4,-6),p(2,0,0)),"shortcut between rotations")
+        "#).exec()
     }
 
     #[test]
