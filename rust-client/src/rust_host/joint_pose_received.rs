@@ -123,7 +123,12 @@ pub(crate) fn received(
                     if matches!(key, "DesiredAngle" | "MaxVelocity" | "CurrentAngle") {
                         state::changed(lua, ctx, id, key)?;
                     }
-                    if key == "CFrame" && world::is_a(ctx, id, "BasePart") {
+                    // Component updates are authoritative too. Resolve the
+                    // combined frame after the entire batch, so unrelated
+                    // hinge movement cannot overwrite an explicit child pose.
+                    if matches!(key, "CFrame" | "Position" | "Orientation" | "Rotation")
+                        && world::is_a(ctx, id, "BasePart")
+                    {
                         authoritative.insert(id.into());
                     } else if state::socket_change(ctx, id, key) {
                         sockets.insert(id.to_owned());
@@ -249,7 +254,7 @@ fn joint_offset(ctx: &WorldRef, edge: &crate::rust_host::joint_graph::Edge) -> m
 /// The server replicates only the part it moved, so the client places the
 /// others from their joints. weird strict dad opens a door by turning its
 /// anchored hinge; the door leaf stayed shut and blocked the doorway.
-/// Parts with their own CFrame in the same receipt, and anchored parts, stay
+/// Parts with their own pose in the same receipt, and anchored parts, stay
 /// where they were put.
 fn follow_moved_anchored_parts(lua: &Lua, ctx: &WorldRef, moved: &HashSet<String>) -> mlua::Result<()> {
     let roots = moved
