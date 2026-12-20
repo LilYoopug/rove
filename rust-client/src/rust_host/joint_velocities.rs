@@ -469,11 +469,16 @@ fn transfer(lua: &Lua, ctx: &WorldRef, mut j: Joint, dt: f64) -> mlua::Result<()
     let linear = geometry::current_motion_or_zero(ctx, &j.source, "AssemblyLinearVelocity")?;
     let angular = geometry::current_motion_or_zero(ctx, &j.source, "AssemblyAngularVelocity")?;
     let position = frame(ctx, &j.child, "CFrame")?.position;
-    let child_center = geometry::assembly_center_for_motion(ctx, &j.target).unwrap_or(position);
-    let parent_center =
-        geometry::assembly_center_for_motion(ctx, &j.source).unwrap_or(parent.position);
-    let inherited = cross(angular, sub(child_center, parent_center));
-    let spin = cross(relative, sub(child_center, position));
+    let child_offset = geometry::center_from_pivot(ctx, &j.target, position).unwrap_or_default();
+    let inherited = if angular == [0.; 3] {
+        [0.; 3]
+    } else {
+        let parent_offset = geometry::center_from_pivot(ctx, &j.source, parent.position).unwrap_or_default();
+        let pivots = sub(position, parent.position);
+        let centers = std::array::from_fn(|i| pivots[i] + (child_offset[i] - parent_offset[i]));
+        cross(angular, centers)
+    };
+    let spin = cross(relative, child_offset);
     // Difference the rotations before applying the socket arm. Subtracting
     // two already-offset positions can erase a small translation entirely.
     let mut dv = sub(b.position, a.position);

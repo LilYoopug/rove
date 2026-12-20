@@ -2984,6 +2984,40 @@ fn separated_joint_velocity_is_independent_of_world_translation() {
 }
 
 #[test]
+fn detached_joint_keeps_both_centroid_offsets_at_distant_origins() {
+    let (lua, ctx) = setup();
+    let mut data = clip(0.);
+    data["keyframes"][1]["poses"][0]["rotation"] = json!([0.,-1.,0.,1.,0.,0.,0.,0.,1.]);
+    complete(&lua, "test", data);
+    lua.load("track:Play(0)").exec().unwrap();
+    step(&lua, &ctx, 1.);
+    lua.load(r#"
+        joint.Enabled=false
+        root.Name="OldRoot"
+        arm.Name="OldArm"
+        local parent=Instance.new("WedgePart",rig)
+        local child=Instance.new("WedgePart",rig)
+        parent.Name="Root"
+        child.Name="Arm"
+        parent.Size=Vector3.new(12,12,12)
+        child.Size=Vector3.new(6,6,6)
+        joint.Part0,joint.Part1=parent,child
+        joint.C0=CFrame.identity
+        for _,origin in {0,2^60,-2^60} do
+            parent.CFrame=CFrame.new(0,origin,origin)
+            child.CFrame=parent.CFrame
+            parent.AssemblyAngularVelocity=Vector3.zAxis*2
+            animator:ApplyJointVelocities({joint})
+            -- The parent spins about y=-2, the child about y=-1.
+            -- Parent rotation contributes -2 on X and child spin adds pi/4.
+            local v=child.AssemblyLinearVelocity
+            assert(math.abs(child.AssemblyAngularVelocity.Z-2-math.pi/4)<.002)
+            assert((v-Vector3.xAxis*(math.pi/4-2)).Magnitude<.002,tostring(origin)..": "..tostring(v))
+        end
+    "#).exec().unwrap();
+}
+
+#[test]
 fn rotating_joint_velocity_includes_the_child_socket_arm() {
     let (lua,ctx)=setup();
     let mut data=clip(0.);

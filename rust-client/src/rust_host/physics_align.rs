@@ -506,8 +506,8 @@ impl Push {
 impl Position {
     pub(super) fn bind_fixed_arm(&mut self, ctx: &world::WorldRef, part: &str) {
         if !self.centered {
-            if let Some(center) = geometry::assembly_center_for_motion(ctx,part) {
-                self.fixed_arm = sub3(self.target,center);
+            if let Some(offset) = geometry::center_from_pivot(ctx, part, self.target) {
+                self.fixed_arm = offset.map(|v| -v);
             }
         }
     }

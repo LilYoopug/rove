@@ -81,12 +81,12 @@ impl Sample {
             };
             if force == [0.; 3] { continue; }
             let part = &parts[index];
-            let Some(mut center) = geometry::assembly_center_for_motion(ctx, part) else { continue };
+            let Some(mut offset) = geometry::center_from_pivot(ctx, part, *world_pos) else { continue };
             if time > 0. && ctx.borrow().nodes.class_name(part) != Some("Terrain") {
                 let linear = read_vec3_prop(ctx, part, "AssemblyLinearVelocity").unwrap_or_default();
-                center = add3(center, scale3(linear, time));
+                offset = add3(offset, scale3(linear, time));
             }
-            *torque = add3(*torque, cross3(sub3(*world_pos, center), force));
+            *torque = add3(*torque, cross3(force, offset));
         }
     }
 

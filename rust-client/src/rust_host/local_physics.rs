@@ -3006,7 +3006,7 @@ fn active_mechanical_constraint_parts(
                     pins.record_support(ctx, cid, tip);
                     return None;
                 }
-                let arm = sub3(geometry::assembly_center_for_motion(ctx, tip)?, pivot);
+                let arm = geometry::center_from_pivot(ctx, tip, pivot)?;
                 if dot3(col0(&r), [arm[2],0.,-arm[0]]).abs() <= GRAVITY_ARM_EPS {
                     pins.record_support(ctx, cid, tip);
                     return None;
@@ -3473,8 +3473,7 @@ fn distance_gravity_load(
         }
         if len3(tangent) > 1e-6 { return true; }
     }
-    let Some(center) = geometry::assembly_center_for_motion(ctx, part) else { return false };
-    let arm = sub3(center, tip);
+    let Some(arm) = geometry::center_from_pivot(ctx, part, tip) else { return false };
     let mut torque = [arm[2], 0., -arm[0]];
     if let Some(angles) = limits {
         let back = scale3(delta, -1.);
@@ -3502,8 +3501,8 @@ fn pivot_gravity_load(
         // plane the reaction acts through attachment 1 in either order,
         // not through the arbitrary origin of the plane.
         if normal[0].hypot(normal[2]) > JOINT_REST_ANGLE { return true; }
-        return geometry::assembly_center_for_motion(ctx, part)
-            .is_some_and(|center| len3(cross3(sub3(center, q), normal)) > GRAVITY_ARM_EPS);
+        return geometry::center_from_pivot(ctx, part, q)
+            .is_some_and(|arm| len3(cross3(arm, normal)) > GRAVITY_ARM_EPS);
     }
     if matches!(class, "SpringConstraint" | "RopeConstraint" | "RodConstraint") {
         let fixed = usize::from(reversed);
@@ -3524,11 +3523,11 @@ fn pivot_gravity_load(
         }
         if !cylinder { return false; }
     }
-    let Some(center) = geometry::assembly_center_for_motion(ctx, part) else { return false };
     // A cylinder spins through attachment 1, even when the rail itself
     // moves and attachment 0 is several studs away from that pivot.
     let pivot = if reversed && !cylinder { p } else { q };
-    let arm = if reversed { sub3(pivot, center) } else { sub3(center, pivot) };
+    let Some(mut arm) = geometry::center_from_pivot(ctx, part, pivot) else { return false };
+    if reversed { arm = arm.map(|v| -v); }
     let torque = [arm[2], 0., -arm[0]];
     if len3(torque) <= GRAVITY_ARM_EPS { return false; }
     if cylinder || class == "HingeConstraint" {
@@ -21128,6 +21127,26 @@ mod tests {
         )
         .exec()
         .unwrap();
+    }
+
+    #[test]
+    fn hinge_gravity_detects_distant_wedge_offset() {
+        for z in [0., 2_f64.powi(60), -2_f64.powi(60)] {
+            let pose = json!({"$cframe":{"position":[0,0,z],"rotation":IDENTITY_ROT}});
+            let (_, ctx, _) = setup_world(vec![
+                json!({"id":"base","class_name":"Part","parent":"ws",
+                    "properties":{"CFrame":pose,"Anchored":true}}),
+                json!({"id":"tip","class_name":"WedgePart","parent":"ws",
+                    "properties":{"CFrame":pose,"Size":{"$vector3":[6,6,6]},"Anchored":false}}),
+                json!({"id":"a","class_name":"Attachment","parent":"base"}),
+                json!({"id":"b","class_name":"Attachment","parent":"tip"}),
+                json!({"id":"joint","class_name":"HingeConstraint","parent":"base"}),
+            ]);
+            for (ends, reversed) in [(["a","b"], false), (["b","a"], true)] {
+                assert!(pivot_gravity_load(&ctx, "joint", "HingeConstraint", "tip",
+                    ends, reversed, 196.2, &mut Vec::new()), "z={z}, reversed={reversed}");
+            }
+        }
     }
 
     #[test]

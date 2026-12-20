@@ -6582,6 +6582,13 @@ fn validate_assembly_report(value: Json, center: bool) -> mlua::Result<Json> {
     Ok(value)
 }
 
+/// Center minus pivot, preserving local offsets even when both positions
+/// would round to the same world coordinate.
+pub(super) fn center_from_pivot(ctx: &WorldRef, id: &str, pivot: [f64; 3]) -> Option<[f64; 3]> {
+    let members = mass_assembly_members(ctx, id).ok()?;
+    assembly_relative_center(ctx, id, &members, pivot).ok()
+}
+
 pub(crate) fn assembly_center_for_motion(ctx: &WorldRef, id: &str) -> Option<[f64;3]> {
     let members = mass_assembly_members(ctx, id).ok()?;
     assembly_center_for_members(ctx, id, &members)
