@@ -3217,8 +3217,48 @@ fn welded_parts_follow_a_received_anchored_hinge_and_open_the_doorway() -> mlua:
         assert((workspace.Leaf.Position-v(12.5,4,0)).Magnitude<.001,tostring(workspace.Leaf.Position))
         assert((workspace.Handle.Position-v(14.5,4,.5)).Magnitude<.001,tostring(workspace.Handle.Position))
         assert(math.abs(workspace.Pinned.Rotation.Z-45)<.001,tostring(workspace.Pinned.Rotation))
-    "#)
-    .exec()
+    "#).exec()?;
+    // An explicitly moved intermediate part still carries its own branch.
+    for reverse in [false, true] {
+        let seq = if reverse { 10 } else { 8 };
+        let hinge = json!({"kind":"set","id":"Hinge","fields":{"Position":{"$vector3":[seq,4,0]}}});
+        let leaf = json!({"kind":"set","id":"Leaf","fields":{
+            "CFrame":{"$cframe":{"position":[seq,6,2],"rotation_id":32}}}});
+        let mut actions = [hinge, leaf];
+        if reverse { actions.reverse(); }
+        actions[0]["sequence"] = json!(seq);
+        actions[1]["sequence"] = json!(seq+1);
+        super::world::apply_delta_with_lua(&lua, &world, &json!({
+            "version":1,"delta":true,"sequence":seq+1,"actions":actions
+        }), None)?;
+        lua.load(format!(r#"
+            local v=Vector3.new
+            assert(workspace.Leaf.Position==v({seq},6,2),tostring(workspace.Leaf.Position))
+            assert((workspace.Handle.Position-v({seq}+.5,6,0)).Magnitude<.001,tostring(workspace.Handle.Position))
+            assert((workspace.Handle.CFrame.RightVector-v(0,0,-1)).Magnitude<.001)
+        "#)).exec()?;
+    }
+    // A streamed part's own initial pose wins for this receipt only.
+    super::world::apply_delta_with_lua(&lua, &world, &json!({
+        "version":1,"delta":true,"sequence":14,"actions":[
+            {"kind":"create","sequence":12,"node":part("Latch",[1.,1.,1.],[7.,8.,9.],false)},
+            {"kind":"create","sequence":13,"node":{
+                "id":"latch_joint","class_name":"WeldConstraint","parent":"Latch","received_creation_complete":true,
+                "properties":{"Enabled":true,"Part0Internal":{"$ref":"Hinge"},"Part1Internal":{"$ref":"Latch"},
+                    "CFrame0":{"$cframe":{"position":[1,0,0],"rotation_id":2}}}
+            }},
+            {"kind":"set","sequence":14,"id":"Hinge","fields":{
+                "CFrame":{"$cframe":{"position":[20,4,0],"rotation_id":2}}}}
+        ]
+    }), None)?;
+    lua.load("assert(workspace.Latch.Position==Vector3.new(7,8,9),tostring(workspace.Latch.Position))").exec()?;
+    super::world::apply_delta_with_lua(&lua, &world, &json!({
+        "version":1,"delta":true,"sequence":15,"actions":[
+            {"kind":"set","sequence":15,"id":"Hinge","fields":{"Position":{"$vector3":[30,4,0]}}}
+        ]
+    }), None)?;
+    lua.load("assert(workspace.Latch.Position==Vector3.new(31,4,0),tostring(workspace.Latch.Position))").exec()?;
+    Ok(())
 }
 
 /// A start beside a wall, closer to it than the agent's radius, with the

@@ -149,7 +149,7 @@ pub(crate) fn received(
             _ => {}
         }
     }
-    follow_moved_anchored_parts(lua, ctx, &authoritative)?;
+    follow_moved_anchored_parts(lua, ctx, &mut authoritative, &mut created)?;
     if edits.is_empty() && !topology && sockets.is_empty() {
         return Ok(());
     }
@@ -168,12 +168,7 @@ pub(crate) fn received(
             edits.entry(id).or_default();
         }
     }
-    // Unconnected received parts can stay cold in the shared world store.
-    for id in created {
-        if graph.incident.contains_key(&id) && world::get_property(ctx, &id, "CFrame").is_ok() {
-            authoritative.insert(id);
-        }
-    }
+    register_created_poses(ctx, &graph, &mut authoritative, &mut created);
     if topology {
         state.borrow_mut().dirty = true;
         for edge in &graph.edges {
@@ -233,6 +228,15 @@ pub(crate) fn received(
     Ok(())
 }
 
+fn register_created_poses(ctx: &WorldRef, graph: &Graph, moved: &mut HashSet<String>, created: &mut Vec<String>) {
+    // Unconnected received parts can stay cold in the shared world store.
+    for id in created.drain(..) {
+        if graph.incident.contains_key(&id) && world::get_property(ctx, &id, "CFrame").is_ok() {
+            moved.insert(id);
+        }
+    }
+}
+
 fn anchored(ctx: &WorldRef, id: &str) -> bool {
     world::get_property(ctx, id, "Anchored").ok().and_then(|v| v.as_bool()) == Some(true)
 }
@@ -256,7 +260,9 @@ fn joint_offset(ctx: &WorldRef, edge: &crate::rust_host::joint_graph::Edge) -> m
 /// anchored hinge; the door leaf stayed shut and blocked the doorway.
 /// Parts with their own pose in the same receipt, and anchored parts, stay
 /// where they were put.
-fn follow_moved_anchored_parts(lua: &Lua, ctx: &WorldRef, moved: &HashSet<String>) -> mlua::Result<()> {
+fn follow_moved_anchored_parts(
+    lua: &Lua, ctx: &WorldRef, moved: &mut HashSet<String>, created: &mut Vec<String>,
+) -> mlua::Result<()> {
     let roots = moved
         .iter()
         .filter(|id| anchored(ctx, id))
@@ -266,6 +272,9 @@ fn follow_moved_anchored_parts(lua: &Lua, ctx: &WorldRef, moved: &HashSet<String
         return Ok(());
     }
     let graph = Graph::build(ctx, Scope::Rigid)?;
+    // Creation protects a supplied pose, but does not itself move an
+    // existing assembly. Register only after selecting moving roots.
+    register_created_poses(ctx, &graph, moved, created);
     let mut posed = HashMap::new();
     let mut queue = VecDeque::new();
     for root in roots {
@@ -287,7 +296,17 @@ fn follow_moved_anchored_parts(lua: &Lua, ctx: &WorldRef, moved: &HashSet<String
                 continue;
             };
             let child = if a == parent { b } else { a };
-            if posed.contains_key(child) || moved.contains(child) || anchored(ctx, child) {
+            if posed.contains_key(child) || anchored(ctx, child) {
+                continue;
+            }
+            // A server pose overrides the incoming joint, not the rest of
+            // its branch. Continue from that pose even if the incoming weld
+            // has no stored offset. Never infer an incomplete server pose.
+            if moved.contains(child) {
+                if let Ok(pose) = frame(ctx, child, "CFrame") {
+                    posed.insert(child.to_owned(), pose);
+                    queue.push_back(child.to_owned());
+                }
                 continue;
             }
             let Ok(offset) = joint_offset(ctx, edge) else {
