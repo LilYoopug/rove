@@ -175,45 +175,69 @@ fn socket_offset(ctx: &WorldRef, id: String, batch: Option<(&Store, &Poses)>) ->
     Some((owner, offset))
 }
 
-// A welded accessory is not an animation channel. Follow active rigid
-// connections in either direction to its driver, keeping the current
-// relative pose (including WeldConstraint's captured offset).
-fn welded_driver(
+// A fixed mount is not an animation channel. Find its driver first, then
+// read only the sockets on that path, not every sibling accessory.
+fn rigid_driver(
     ctx: &WorldRef,
     start: &str,
     index: &HashMap<String, Option<Link>>,
     chain_root: Option<&str>,
+    batch: (&Store, &Poses),
 ) -> Option<(String, Pose)> {
     use crate::rust_host::joint_graph::{Graph, Scope};
+    const FIXED: &[&str] = &["Weld", "ManualWeld", "WeldConstraint", "Snap", "Glue", "ManualGlue", "RigidConstraint"];
     if !world::is_a(ctx, start, "BasePart") || truth(ctx, start, "Anchored")
-        || ctx.borrow().nodes.class_count(&["Weld", "ManualWeld", "WeldConstraint", "Snap", "Glue", "ManualGlue"]) == 0
+        || ctx.borrow().nodes.class_count(FIXED) == 0
     {
         return None;
     }
     let graph = Graph::build(ctx, Scope::Rigid).ok()?;
     let mut queue = std::collections::VecDeque::new();
-    let mut seen = HashSet::new();
+    let mut path = HashMap::new();
     let mut current = start;
     let mut budget = MAX_LINKS * 4;
     loop {
-        seen.insert(current);
         let slots = graph.incident.get(current)?;
         budget = budget.checked_sub(slots.len())?;
         for &slot in slots {
             let edge = &graph.edges[slot];
-            if !edge.active || !matches!(edge.class.as_str(),
-                "Weld" | "ManualWeld" | "WeldConstraint" | "Snap" | "Glue" | "ManualGlue") {
+            if !edge.active || !FIXED.contains(&edge.class.as_str()) {
                 continue;
             }
             let next = if edge.a.as_deref() == Some(current) { edge.b.as_deref()? } else { edge.a.as_deref()? };
             let at_root = chain_root == Some(next);
-            if !seen.insert(next) || (!at_root && truth(ctx, next, "Anchored")) {
+            if next == start || path.contains_key(next) || (!at_root && truth(ctx, next, "Anchored")) {
                 continue;
             }
+            path.insert(next, (current, slot));
             if at_root || index.get(next).is_some_and(Option::is_some) {
-                let base = movement::spatial_frame(ctx, next)?;
-                let frame = movement::spatial_frame(ctx, start)?;
-                return Some((next.to_owned(), mul(&inv(&base), &frame)));
+                let mut cursor = next;
+                let mut anchor = next;
+                let mut offset = identity();
+                while cursor != start {
+                    let &(child, slot) = path.get(cursor)?;
+                    let joint = &graph.edges[slot];
+                    if joint.class == "RigidConstraint" {
+                        if anchor != cursor {
+                            let base = movement::spatial_frame(ctx, anchor)?;
+                            let frame = movement::spatial_frame(ctx, cursor)?;
+                            offset = mul(&offset, &mul(&inv(&base), &frame));
+                        }
+                        let socket = |key| socket_offset(ctx, reference(ctx, &joint.id, key)?, Some(batch));
+                        let (owner, a) = socket("Attachment0")?;
+                        let (_, b) = socket("Attachment1")?;
+                        let rel = if cursor == owner { mul(&a, &inv(&b)) } else { mul(&b, &inv(&a)) };
+                        offset = mul(&offset, &rel);
+                        anchor = child;
+                    }
+                    cursor = child;
+                }
+                if anchor != start {
+                    let base = movement::spatial_frame(ctx, anchor)?;
+                    let frame = movement::spatial_frame(ctx, start)?;
+                    offset = mul(&offset, &mul(&inv(&base), &frame));
+                }
+                return valid(&offset).then(|| (next.to_owned(), offset));
             }
             queue.push_back(next);
         }
@@ -240,7 +264,7 @@ fn part_pose(ctx: &WorldRef, id: &str, rig: &Rig, store: &Store, desired: &Poses
     let mut seen = HashSet::new();
     loop {
         if !index.contains_key(&owner) {
-            let Some((driver, offset)) = welded_driver(ctx, &owner, index, None) else { break };
+            let Some((driver, offset)) = rigid_driver(ctx, &owner, index, None, (store, desired)) else { break };
             local = mul(&offset, &local);
             owner = driver;
         }
@@ -320,7 +344,7 @@ fn resolve<'a>(
     // A rigid accessory contributes a grip offset, not another movable
     // joint. Compose it outside the local attachment and user offsets.
     if current != root && !index.contains_key(&current) {
-        let (driver, mount) = welded_driver(ctx, &current, index, Some(&root))?;
+        let (driver, mount) = rigid_driver(ctx, &current, index, Some(&root), (store, desired))?;
         current = driver;
         grip = mul(&mount, &grip);
     }
@@ -335,7 +359,7 @@ fn resolve<'a>(
         // Part0 may be mounted on a rigid extension of the preceding
         // joint. Fold that extension into C0 for both solving and writeback.
         if current != root && !index.contains_key(&current) {
-            let (driver, mount) = welded_driver(ctx, &current, index, Some(&root))?;
+            let (driver, mount) = rigid_driver(ctx, &current, index, Some(&root), (store, desired))?;
             segment.c0 = mul(&mount, &segment.c0);
             current = driver;
         }
