@@ -132,6 +132,57 @@ fn actor_apply_mesh_replays_read_only_fields_atomically_and_rejects_stale_inputs
         .exec().unwrap();
 }
 
+#[test]
+fn actor_substitute_geometry_replays_a_solid_and_rejects_changed_input() {
+    let (lua, root, worker, actor) = setup_worlds();
+    lua.load(r#"
+        local a = Instance.new("Part")
+        a.Size = Vector3.new(2,2,2)
+        local b = a:Clone()
+        b.Position = Vector3.new(1,0,0)
+        gs = game:GetService("GeometryService")
+        source = gs:UnionAsync(a, {b})[1]
+        source.Name = "SourceSolid"
+        source.Parent = workspace
+        target = Instance.new("UnionOperation", workspace)
+        target.Name = "TargetSolid"
+        target.Size = Vector3.new(4,5,6)
+        target.Position = Vector3.new(12,0,0)
+    "#).exec().unwrap();
+    let src = world::instance_id(&lua.globals().get::<Value>("source").unwrap()).unwrap();
+    let dst = world::instance_id(&lua.globals().get::<Value>("target").unwrap()).unwrap();
+    actor.borrow_mut().sync_actor_fork(&root.borrow());
+    let edit = r#"
+        workspace.TargetSolid:SubstituteGeometry(workspace.SourceSolid)
+        workspace.TargetSolid.Anchored = true
+    "#;
+    worker.load(edit).exec().unwrap();
+    let journal = actor_journal(&actor);
+    let cursor = mutation_rows(&root);
+    let report = merge_actor_journal(&lua, &root, &actor, "worker", &journal).unwrap();
+    assert!(report.conflicts.is_empty());
+    assert_eq!(report.applied, 2);
+    assert!(root.borrow().effects["mutations"].as_array().unwrap()[cursor..]
+        .iter().all(|row| row["kind"] == "set" && row["actor_origin"] == "worker"));
+    let geometry = world::stored_property(&root, &src, "CollisionGeometry").unwrap();
+    assert_eq!(world::stored_property(&root, &dst, "CollisionGeometry"), Some(geometry));
+    lua.load(r#"
+        assert(target.Anchored and target.Position == Vector3.new(12,0,0))
+        assert(gs:BakeToMeshAsync(target).Size == Vector3.new(4,5,6))
+        target.Anchored = false
+    "#).exec().unwrap();
+    actor.borrow_mut().effects.remove("mutations");
+    actor.borrow_mut().sync_actor_fork(&root.borrow());
+    worker.load(edit).exec().unwrap();
+    lua.load("source:Destroy()").exec().unwrap();
+    let cursor = mutation_rows(&root);
+    let report = merge_actor_journal(&lua, &root, &actor, "worker", &actor_journal(&actor)).unwrap();
+    assert_eq!(report.applied, 0);
+    assert_eq!(report.conflicts.len(), 2);
+    assert_eq!(mutation_rows(&root), cursor);
+    worker.load("assert(not workspace.TargetSolid.Anchored)").exec().unwrap();
+}
+
 fn actor_instance(lua: &Lua, world: &WorldRef, id: &str) -> AnyUserData {
     match world::instance(lua, world, id).unwrap() {
         Value::UserData(value) => value,

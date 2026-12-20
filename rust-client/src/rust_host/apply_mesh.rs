@@ -131,7 +131,7 @@ pub(super) fn apply(
     }
     let (fields, changes) = plan(ctx, id, &source)?;
     if !fields.is_empty() {
-        world::commit_mesh_from(ctx, id, fields, Some(&source))?;
+        world::commit_mesh_from(ctx, id, fields, Some(world::MeshSource::Mesh(&source)))?;
         notify(lua, ctx, id, changes)?;
     }
     Ok(MultiValue::new())

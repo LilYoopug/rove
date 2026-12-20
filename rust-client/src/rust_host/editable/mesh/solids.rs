@@ -9,7 +9,7 @@ use query::{add, cross, dot, mul, sub, unit};
 mod fracture;
 mod boolean;
 pub(super) use boolean::air_hull;
-pub(in crate::rust_host) use boolean::water_faces;
+pub(in crate::rust_host) use boolean::{replay_substitution, water_faces};
 mod history;
 pub(super) use history::History;
 mod primitives;

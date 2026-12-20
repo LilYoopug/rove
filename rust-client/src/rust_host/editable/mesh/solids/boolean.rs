@@ -710,6 +710,19 @@ fn substitute(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> Result<M
     if id == source.id {
         return Ok(MultiValue::new());
     }
+    if !ctx.borrow().nodes.is_live(id) {
+        return Err(err("SubstituteGeometry target is destroyed"));
+    }
+    let fields = substitution_fields(ctx, id, &source.id)?;
+    world::commit_mesh_from(ctx, id, fields, Some(world::MeshSource::Solid(&source.id)))?;
+    world::live_collections::refresh(lua, ctx)?;
+    world::refresh_derived_properties(lua)?;
+    Ok(MultiValue::new())
+}
+
+fn substitution_fields(
+    ctx: &WorldRef, id: &str, source: &str,
+) -> Result<serde_json::Map<String, Json>> {
     let mut fields = serde_json::Map::new();
     for name in [
         "CollisionGeometry",
@@ -729,7 +742,7 @@ fn substitute(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> Result<M
         "UnscaledVolInertiaDiags",
         "UnscaledVolInertiaOffDiags",
     ] {
-        let v = world::stored_property(ctx, &source.id, name);
+        let v = world::stored_property(ctx, source, name);
         if v.is_some() || world::stored_property(ctx, id, name).is_some() {
             fields.insert(name.into(), v.unwrap_or_default());
         }
@@ -740,10 +753,24 @@ fn substitute(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> Result<M
     {
         return Err(err("No geometry available to substitute"));
     }
+    Ok(fields)
+}
+
+pub(in crate::rust_host) fn replay_substitution(
+    ctx: &WorldRef, id: &str, source: &str, expected: &Json,
+) -> Result<bool> {
+    if id == source || !world::is_a(ctx, id, "PartOperation")
+        || !world::is_a(ctx, source, "PartOperation") || Input::new(ctx, source).is_err()
+    {
+        return Ok(false);
+    }
+    // Replication can change geometry without advancing local revisions.
+    let Ok(fields) = substitution_fields(ctx, id, source) else { return Ok(false) };
+    if Some(&fields) != expected.as_object() {
+        return Ok(false);
+    }
     world::commit_mesh(ctx, id, fields)?;
-    world::live_collections::refresh(lua, ctx)?;
-    world::refresh_derived_properties(lua)?;
-    Ok(MultiValue::new())
+    Ok(true)
 }
 
 pub(super) fn install(ctx: &WorldRef) {

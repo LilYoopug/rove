@@ -45,7 +45,7 @@ pub(crate) use world_frame_poses::{
 };
 #[path = "world_model_scale.rs"]
 mod world_model_scale;
-pub(crate) use world_model_scale::{apply_scale_batch, commit_mesh, commit_mesh_from};
+pub(crate) use world_model_scale::{apply_scale_batch, commit_mesh, commit_mesh_from, MeshSource};
 #[path = "world_nodes.rs"]
 mod world_nodes;
 #[path = "world_snapshot_meta.rs"]

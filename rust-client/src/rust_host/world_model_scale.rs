@@ -93,11 +93,17 @@ pub(crate) fn commit_mesh(
     commit_mesh_from(ctx, id, fields, None)
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum MeshSource<'a> {
+    Mesh(&'a str),
+    Solid(&'a str),
+}
+
 pub(crate) fn commit_mesh_from(
     ctx: &WorldRef,
     id: &str,
     fields: JsonMap<String, Json>,
-    source: Option<&str>,
+    source: Option<MeshSource<'_>>,
 ) -> mlua::Result<()> {
     let error = || mlua::Error::RuntimeError("ApplyMesh mutation budget exceeded".into());
     let mut w = ctx.borrow_mut();
@@ -127,9 +133,13 @@ pub(crate) fn commit_mesh_from(
         rows.push(row);
     }
     if let Some(source) = transfer {
+        let (kind, source) = match source {
+            MeshSource::Mesh(id) => ("apply_mesh", id),
+            MeshSource::Solid(id) => ("substitute_geometry", id),
+        };
         let input = w.nodes.local_revision(source).ok_or_else(error)?;
         rows.push(json!({
-            "kind":"apply_mesh", "id":id, "source":source, "fields":fields,
+            "kind":kind, "id":id, "source":source, "fields":fields,
             "_base_local_revision":base, "_result_local_revision":revision,
             "_base_local_revisions":{(source):input}
         }));
