@@ -97,6 +97,7 @@ pub fn status_name(status: i64) -> &'static str {
 
 #[derive(Default)]
 struct ChatState {
+    muted: std::collections::HashSet<i64>,
     bubbles: VecDeque<Bubble>,
     log: VecDeque<Json>,
     sent: VecDeque<Instant>,
@@ -581,6 +582,8 @@ pub fn record_legacy(lua: &Lua, ctx: &WorldRef, remote: &str, args: &Json) {
         return;
     };
     let field = |name: &str| data.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone());
+    let speaker = field("SpeakerUserId").as_ref().and_then(json_i64);
+    if speaker.is_some_and(|user| muted(lua, ctx, user)) { return; }
     let text = field("Message").as_ref().and_then(wire_string).unwrap_or_default();
     let entry = json!({
         "kind": "legacy",
@@ -588,7 +591,7 @@ pub fn record_legacy(lua: &Lua, ctx: &WorldRef, remote: &str, args: &Json) {
         "channel": field("OriginalChannel").as_ref().and_then(wire_string).unwrap_or_default(),
         "from": field("FromSpeaker").as_ref().and_then(wire_string),
         "display_name": Json::Null,
-        "user_id": field("SpeakerUserId").as_ref().and_then(json_i64),
+        "user_id": speaker,
         "text": text.chars().take(FIELD_LIMIT).collect::<String>(),
         "prefix": "",
         "status": "Success",
@@ -879,7 +882,25 @@ fn speaker_character(ctx: &WorldRef, message: &ChatMessage) -> Option<String> {
     wire_ref(&world::get_property(ctx, &player, "Character").ok()?)
 }
 
+fn muted(lua: &Lua, ctx: &WorldRef, user: i64) -> bool {
+    let Some(owner) = local_user_id(ctx) else { return false };
+    if user == owner || user <= 0 { return false; }
+    if states(lua).0.borrow().get(&wk(ctx)).is_some_and(|s| s.muted.contains(&user)) {
+        return true;
+    }
+    let mut found = false;
+    let _ = super::client_data::visit_social_list(lua, ctx, owner, "mutedUserIds", |row| {
+        found = super::client_data::friend_id(row) == Some(user);
+        Ok(!found)
+    });
+    found
+}
+
 fn deliver(lua: &Lua, ctx: &WorldRef, message: &ChatMessage) -> mlua::Result<()> {
+    if message.text_source.as_deref().and_then(|id| source_user_id(ctx, id))
+        .is_some_and(|user| muted(lua, ctx, user)) {
+        return Ok(());
+    }
     let instance = world::create_internal_node(lua, ctx, "TextChatMessage", None, message.properties())?;
     let channel = message
         .text_channel
@@ -995,6 +1016,94 @@ enum CommandRoute {
     Server,
 }
 
+fn command_player(ctx: &WorldRef, query: &str) -> Option<String> {
+    let query = query.trim();
+    if query.is_empty() { return None; }
+    let players = ctx.borrow().services.get("Players").cloned()?;
+    let mut display = None;
+    let mut ambiguous = false;
+    for id in world::children(ctx, &players) {
+        if !world::is_a(ctx, &id, "Player") { continue; }
+        if node_name(ctx, &id).eq_ignore_ascii_case(query.trim_start_matches('@')) {
+            return Some(id);
+        }
+        if !query.starts_with('@') && world::get_property(ctx, &id, "DisplayName").ok()
+            .is_some_and(|v| v.as_str().is_some_and(|name| name.eq_ignore_ascii_case(query))) {
+            ambiguous |= display.replace(id).is_some();
+        }
+    }
+    if ambiguous { None } else { display }
+}
+
+fn show_command_help(lua: &Lua, ctx: &WorldRef, service: &str) -> mlua::Result<()> {
+    let Some(channels) = ctx.borrow().first_child_named(service, "TextChannels") else { return Ok(()) };
+    let Some(system) = ctx.borrow().first_child_named(&channels, "RBXSystem") else { return Ok(()) };
+    if !world::is_a(ctx, &system, "TextChannel") { return Ok(()); }
+    let mut aliases = Vec::new();
+    let commands = ctx.borrow().nodes.class_ids("TextChatCommand");
+    for id in commands {
+        if !ctx.borrow().nodes.is_live(&id) || !world::is_inside(ctx, &id, service)
+            || ["Enabled", "AutocompleteVisible"].iter()
+                .any(|key| world::stored_property(ctx, &id, key) == Some(Json::Bool(false))) {
+            continue;
+        }
+        for key in ["PrimaryAlias", "SecondaryAlias"] {
+            if let Some(Json::String(alias)) = world::stored_property(ctx, &id, key) {
+                if !alias.is_empty() && alias.len() <= 128 && !alias.contains(['<', '>', '\n', '\r']) {
+                    aliases.push(alias);
+                }
+            }
+        }
+        if aliases.len() >= 128 { break; }
+    }
+    aliases.sort_unstable();
+    aliases.dedup();
+    let text = format!("Chat commands: {}", aliases.join(", "));
+    display_system_message(lua, ctx, &system, MultiValue::from_vec(vec![Value::String(lua.create_string(text)?)]))?;
+    Ok(())
+}
+
+fn builtin_command(lua: &Lua, ctx: &WorldRef, service: &str, id: &str, text: &str) -> mlua::Result<()> {
+    let Some(folder) = ctx.borrow().first_child_named(service, "TextChatCommands") else { return Ok(()) };
+    if ctx.borrow().nodes.live_parent(id).as_deref() != Some(folder.as_str()) { return Ok(()); }
+    let mute = match node_name(ctx, id).as_str() {
+        "RBXHelpCommand" => return show_command_help(lua, ctx, service),
+        "RBXConsoleCommand" => {
+            super::services::set_dev_console_visible(lua, ctx, true);
+            return Ok(());
+        }
+        "RBXClearCommand" => {
+            if let Some(state) = states(lua).0.borrow_mut().get_mut(&wk(ctx)) {
+                state.log.clear();
+            }
+            return Ok(());
+        }
+        "RBXMuteCommand" => true,
+        "RBXUnmuteCommand" => false,
+        _ => return Ok(()),
+    };
+    let Some((_, query)) = text.split_once(' ') else { return Ok(()) };
+    let Some(player) = command_player(ctx, query) else { return Ok(()) };
+    let user = super::services::player_user_id(ctx, &player);
+    if user <= 0 || Some(user) == local_user_id(ctx) { return Ok(()); }
+    let before = muted(lua, ctx, user);
+    {
+        let data = states(lua);
+        let mut all = data.0.borrow_mut();
+        let local = &mut all.entry(wk(ctx)).or_default().muted;
+        if mute { local.insert(user); } else { local.remove(&user); }
+    }
+    // A local unmute cannot remove a host-side restriction.
+    if before != muted(lua, ctx, user) {
+        let name = if mute { "PlayerMutedEvent" } else { "PlayerUnmutedEvent" };
+        let event = lua.named_registry_value::<Value>(&format!("rove.getcore.{name}"))?;
+        if let Some(event) = world::instance_id_in(&event, ctx) {
+            signals::fire(lua, ctx, &event, "Event", MultiValue::from_vec(vec![world::instance(lua, ctx, &player)?]))?;
+        }
+    }
+    Ok(())
+}
+
 fn trigger_commands(lua: &Lua, ctx: &WorldRef, service: &str, source: &str, text: &str)
     -> mlua::Result<CommandRoute>
 {
@@ -1041,6 +1150,7 @@ fn trigger_commands(lua: &Lua, ctx: &WorldRef, service: &str, source: &str, text
     }
     for (id, deliver, alias) in matches {
         if deliver != (route == CommandRoute::Chat) { continue; }
+        if !deliver { builtin_command(lua, ctx, service, &id, text)?; }
         let argument = if deliver { alias.as_str() } else { text };
         signals::fire(lua, ctx, &id, "Triggered", MultiValue::from_vec(vec![
             world::instance(lua, ctx, source)?, Value::String(lua.create_string(argument)?),
@@ -1457,6 +1567,86 @@ mod tests {
         for mode in 0..=2 {
             assert!(!matches_alias("hello", "", mode));
         }
+    }
+
+    #[test]
+    fn help_and_console_commands_use_system_channel_and_starter_gui_state() {
+        let (lua, ctx, sched) = runtime();
+        lua.load(r#"
+            local chat = game:GetService("TextChatService")
+            local folder = Instance.new("Folder", chat)
+            folder.Name = "TextChatCommands"
+            for name, alias in pairs({Help="/help", Console="/console", Disabled="/off", Hidden="/hidden"}) do
+                local cmd = Instance.new("TextChatCommand", folder)
+                cmd.Name = "RBX" .. name .. "Command"
+                cmd.PrimaryAlias = alias
+                cmd.Enabled = name ~= "Disabled"
+                cmd.AutocompleteVisible = name ~= "Hidden"
+            end
+            chat.TextChannels.RBXSystem.MessageReceived:Connect(function(m) helpText = m.Text end)
+            task.spawn(function()
+                chat.TextChannels.RBXGeneral:SendAsync("/help")
+                chat.TextChannels.RBXGeneral:SendAsync("/console")
+            end)
+        "#).exec().unwrap();
+        for _ in 0..4 { step(&lua, &sched); }
+        lua.load(r#"
+            assert(helpText == "Chat commands: /console, /help, /wave", tostring(helpText))
+            assert(game:GetService("StarterGui"):GetCore("DevConsoleVisible"))
+        "#).exec().unwrap();
+        assert!(sent(&ctx).is_empty());
+    }
+
+    #[test]
+    fn mute_commands_filter_incoming_messages_and_clear_only_session_history() {
+        let (lua, ctx, sched) = runtime();
+        lua.load(r#"
+            local chat = game:GetService("TextChatService")
+            local folder = Instance.new("Folder", chat)
+            folder.Name = "TextChatCommands"
+            for name, alias in pairs({Mute="/mute", Unmute="/unmute", Clear="/clear"}) do
+                local command = Instance.new("TextChatCommand", folder)
+                command.Name = "RBX" .. name .. "Command"
+                command.PrimaryAlias = alias
+            end
+            events = {}
+            local gui = game:GetService("StarterGui")
+            gui:GetCore("PlayerMutedEvent").Event:Connect(function(p) table.insert(events, "mute:" .. p.Name) end)
+            gui:GetCore("PlayerUnmutedEvent").Event:Connect(function(p) table.insert(events, "unmute:" .. p.Name) end)
+            chat.MessageReceived:Connect(function(m) table.insert(events, m.Text) end)
+            function command(text)
+                task.spawn(function() chat.TextChannels.RBXGeneral:SendAsync(text) end)
+            end
+        "#).exec().unwrap();
+        let command = |text: &str| {
+            lua.globals().get::<Function>("command").unwrap().call::<()>(text).unwrap();
+            for _ in 0..3 { step(&lua, &sched); }
+        };
+        let receive = |text: &str| {
+            deliver(&lua, &ctx, &ChatMessage {
+                text: text.into(), translation: String::new(), prefix_text: String::new(),
+                metadata: String::new(), message_id: text.into(), timestamp_ms: now_ms(),
+                text_source: Some("src_them".into()), text_channel: Some("general".into()),
+                status: STATUS_SUCCESS,
+            }).unwrap();
+            step(&lua, &sched);
+        };
+        command("/mute raven");
+        command("/mute @RavenPaws72");
+        receive("hidden");
+        assert!(chat_log(&lua, &ctx, 10).is_empty());
+        command("/unmute ravenpaws72");
+        receive("shown");
+        assert_eq!(chat_log(&lua, &ctx, 10).len(), 1);
+        command("/clear");
+        assert!(chat_log(&lua, &ctx, 10).is_empty());
+        assert!(sent(&ctx).is_empty());
+        let events: Vec<String> = lua.globals().get("events").unwrap();
+        assert_eq!(events, ["mute:RavenPaws72", "unmute:RavenPaws72", "shown"]);
+        ctx.borrow_mut().snapshot["client_api"] = json!({"mutedUserIds":{(ME.to_string()):[OTHER]}});
+        command("/unmute Raven");
+        receive("still hidden");
+        assert!(chat_log(&lua, &ctx, 10).is_empty());
     }
 
     #[test]
