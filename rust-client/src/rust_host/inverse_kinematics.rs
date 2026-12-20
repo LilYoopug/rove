@@ -774,11 +774,20 @@ impl Chain<'_> {
         }
         let mut nodes = self.nodes.clone();
         let last = nodes.len() - 1;
-        if weight > 0. {
+        let pole = if mode < 2 {
+            reference(ctx, id, "Pole").and_then(|s| endpoint(&s)).map(|cf| cf.position)
+        } else {
+            None
+        };
+        // Weight blends the target, not the whole control. A moving spring
+        // or pole can still affect the chain at zero weight. Release joints
+        // once the relevant components settle, ignoring roundoff.
+        let active = weight > 0. || pole.is_some()
+            || (mode != 2 && length(sub(smoothed.position, raw.position)) > EPS)
+            || (matches!(mode, 0 | 2) && smoothed.rotation.iter().zip(raw.rotation)
+                .any(|(a, b)| (a - b).abs() > EPS));
+        if active {
             if mode < 2 {
-                let pole = reference(ctx, id, "Pole")
-                    .and_then(|s| endpoint(&s))
-                    .map(|cf| cf.position);
                 let points = positions(&nodes, smoothed.position, pole);
                 for i in 0..last {
                     if i > 0 || self.root_joint.is_some() {
@@ -802,8 +811,9 @@ impl Chain<'_> {
             }
         }
 
-        let mut edits = Vec::with_capacity(nodes.len());
-        if weight > 0. {
+        let mut edits = Vec::new();
+        if active {
+            edits.reserve(nodes.len());
             let root_frame = if let Some(s) = &self.root_joint {
                 let parent = mul(&self.nodes[0], &inv(&s.relative()));
                 Some((s, mul(&inv(&parent), &nodes[0])))
