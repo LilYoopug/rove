@@ -4867,6 +4867,42 @@ fn fast_belt_stops_at_a_thin_wall_without_reporting_idle() {
 }
 
 #[test]
+fn rotating_welded_seam_prefers_center_support_in_either_member_order() {
+    for side in [-1, 1] {
+        run(&format!(r#"
+            local chassis=block(0,.5,0,10,1,10)
+            local first=block({side}*2.5,1.5,0,5,1,10)
+            local second=block(-({side})*2.5,1.5,0,5,1,10)
+            first.Material=Enum.Material.Brick
+            second.Material=Enum.Material.Slate
+            chassis.RootPriority=100
+            for _,panel in {{chassis,first,second}} do
+                panel.CustomPhysicalProperties=PhysicalProperties.new(5,0,0)
+                panel.Anchored=false
+                if panel~=chassis then
+                    local weld=Instance.new("WeldConstraint",chassis)
+                    weld.Part0,weld.Part1=chassis,panel
+                end
+            end
+            chassis.AssemblyAngularVelocity=v(0,1,0)
+            h:Move(Vector3.zero,false)
+            for _,x in {{.4,-.4}} do
+                root.CFrame=CFrame.new(x,5,0)
+                local center=if {side}*x>0 then first else second
+                for i=1,8 do
+                    workspace:StepPhysics(1/240)
+                    assert(math.abs(chassis.AssemblyAngularVelocity.Y)>.9)
+                    local base=chassis:GetVelocityAtPosition(root.Position-v(0,3,0))
+                    local sampled=root.AssemblyLinearVelocity-h:GetRelativeVelocityAtFloor()
+                    assert((sampled-base).Magnitude<.02,tostring(sampled).." vs "..tostring(base))
+                    assert(h.FloorMaterial==center.Material,tostring(h.FloorMaterial).." at "..tostring(root.Position).." frame "..i.." side "..({side}))
+                end
+            end
+        "#));
+    }
+}
+
+#[test]
 fn loose_turntable_carries_the_supporting_corner_after_pair_solves() {
     for side in [-1, 1] {
         run(&format!(r#"

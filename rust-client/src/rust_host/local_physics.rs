@@ -7674,6 +7674,7 @@ fn solve_dynamic_collisions(
                 blocks.moved(rb, j, b);
                 continue;
             }
+            let mut support_probe = landing.map(|hit| hit.4.probe);
             let (Aabb3 { min: min_a, max: max_a }, Aabb3 { min: min_b, max: max_b }, part_a, part_b) = if let Some((ba,bb,ma,mb,..)) = landing {
                 (ba,bb,ma,mb)
             } else if linked {
@@ -7681,7 +7682,10 @@ fn solve_dynamic_collisions(
                     continue;
                 };
                 match pair {
-                    compound::Contact::Character(x,y,left,right) => (x,y,left,right),
+                    compound::Contact::Character(x,y,left,right,probe) => {
+                        support_probe = Some(probe);
+                        (x,y,left,right)
+                    }
                     compound::Contact::Members(hit) => {
                         hit.resolve(ctx,a,b,i,j,limits);
                         blocks.moved(ra,i,a);
@@ -7864,7 +7868,10 @@ fn solve_dynamic_collisions(
                     if supported {
                         rider.grounded = true;
                         rider.resting_on = Some((index, Some(part)));
-                        physics_walk::ride(rider, deck, top - drop, landing.map_or(0, |hit| hit.4.probe));
+                        let probe = support_probe.or_else(|| {
+                            if deck.ang_vel == [0.; 3] { None } else { compound::resting_probe(rider, deck, part) }
+                        });
+                        physics_walk::ride(rider, deck, top - drop, probe.unwrap_or(0));
                     }
                 }
             }

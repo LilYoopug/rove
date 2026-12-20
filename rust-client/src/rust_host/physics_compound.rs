@@ -660,11 +660,20 @@ impl Shapes {
                 let Some((t, normal)) = c.raycast(origin, [0.,-1.,0.], probe) else { continue };
                 let depth = probe - t;
                 if normal[1] < slope || depth <= 0. { continue; }
-                if best.is_none_or(|old: Landing|
-                    time < old.time || (time == old.time && depth > old.depth)) {
+                // Equal-height panels of one welded deck can cover different
+                // rays. Match the standing probe order across the whole deck,
+                // not just within each member.
+                let probe_index = ray as u8;
+                if best.is_none_or(|old: Landing| {
+                    if (time - old.time).abs() <= 1e-8 && (depth - old.depth).abs() <= 1e-7 {
+                        probe_index < old.probe
+                    } else {
+                        time < old.time || (time == old.time && depth > old.depth)
+                    }
+                }) {
                     let mut bounds = p.bounds;
                     bounds.max[1] = end[1] + depth;
-                    best = Some(Landing { bounds, member: p.index, depth, time, point, normal: n, shared_fall, probe: ray as u8 });
+                    best = Some(Landing { bounds, member: p.index, depth, time, point, normal: n, shared_fall, probe: probe_index });
                 }
                 // A valid center support takes precedence on this piece.
                 // Otherwise the first corner in probe order may be downhill
@@ -844,6 +853,7 @@ impl Shapes {
         }
         let mut best: Option<Contact> = None;
         let mut deepest = 0.;
+        let mut best_probe = None;
         for left in self.pieces(i, a) {
             if !left.bounds.overlaps(&bb, 0.) {
                 continue;
@@ -918,7 +928,21 @@ impl Shapes {
                         }
                     }
                 }
-                if depth > deepest {
+                // A resting overlap may bypass the swept landing query.
+                // Rank coplanar supports in the standing probe order.
+                let coplanar = (depth - deepest).abs() <= 1e-7;
+                let probe = if exact || (depth < deepest && !coplanar) || depth != x.max[1].min(y.max[1]) - x.min[1].max(y.min[1]) {
+                    None
+                } else if b.humanoid_id.is_none() && x.min[1] > y.min[1] {
+                    resting_probe(a, b, right.index)
+                } else if a.humanoid_id.is_none() && y.min[1] > x.min[1] {
+                    resting_probe(b, a, left.index)
+                } else { None };
+                let prefer = if coplanar && (probe.is_some() || best_probe.is_some()) {
+                    probe.unwrap_or(u8::MAX) < best_probe.unwrap_or(u8::MAX)
+                } else { depth > deepest };
+                if prefer {
+                    best_probe = probe;
                     best = Some(if exact {
                         Contact::Members(MemberContact::new(
                             ctx,
@@ -930,7 +954,7 @@ impl Shapes {
                             depth,
                         ))
                     } else {
-                        Contact::Character(x, y, left.index, right.index)
+                        Contact::Character(x, y, left.index, right.index, probe.unwrap_or(0))
                     });
                     deepest = depth;
                 }
@@ -940,8 +964,22 @@ impl Shapes {
     }
 }
 
+pub(super) fn resting_probe(rider: &SimulatedAssembly, deck: &SimulatedAssembly, member: usize) -> Option<u8> {
+    use crate::collision_world::{Collider, ShapeKind};
+    let slope = rider.walk.as_ref()?.params.max_slope_cos;
+    let pose = precise::piece(deck, member);
+    let kind = ShapeKind::of("Part", Some(pose.shape));
+    let c = Collider::new(kind, pose.position, pose.rotation, pose.size, false)?;
+    let half = rider.collision_half();
+    let reach = half[1] + rider.foot_clearance + TOUCH_MARGIN;
+    (0..=4).find(|&ray| {
+        let origin = crate::humanoid_motion::Floor::probe_point(ray, rider.pos, half, rider.pos[1]);
+        c.raycast(origin, [0.,-1.,0.], reach).is_some_and(|(_, n)| n[1] >= slope)
+    })
+}
+
 pub(super) enum Contact {
-    Character(Aabb3, Aabb3, usize, usize),
+    Character(Aabb3, Aabb3, usize, usize, u8),
     Members(MemberContact),
 }
 
