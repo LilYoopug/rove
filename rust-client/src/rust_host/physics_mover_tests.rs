@@ -17388,6 +17388,25 @@ fn check_received_socket_torque(shared: bool) {
 }
 
 #[test]
+fn ball_socket_friction_stops_an_offset_arm_in_one_step() {
+    run(r#"
+        p.Anchored=true
+        local q,b=body(0)
+        q.Position=p.Position-v(0,10,0)
+        b.Position=v(0,10,0)
+        local joint=Instance.new("BallSocketConstraint",workspace)
+        joint.Attachment0,joint.Attachment1=a,b
+        joint.MaxFrictionTorque=1e8
+        q.AssemblyAngularVelocity=v(2,0,0)
+        q.AssemblyLinearVelocity=v(0,0,-20)
+        step()
+        near(q.AssemblyAngularVelocity,v(0,0,0),"offset spin")
+        near(q.AssemblyLinearVelocity,v(0,0,0),"offset travel")
+        near(a.WorldPosition,b.WorldPosition,"pin")
+    "#)
+}
+
+#[test]
 fn ball_socket_shares_corrections_and_caps_frictional_torque() {
     run(r#"
         local q,b=body(6)
