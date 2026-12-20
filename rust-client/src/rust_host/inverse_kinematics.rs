@@ -333,6 +333,28 @@ fn turn(cf: &mut Pose, a: Point, b: Point) {
         cf.rotation = mul(&rot, cf).rotation;
     }
 }
+fn aim_grip(tip: &Pose, grip: &Pose, goal: Point) -> Pose {
+    let mut turned = tip.clone();
+    let forward = unit([-grip.rotation[2], -grip.rotation[5], -grip.rotation[8]], [0., 0., -1.]);
+    let offset = sub(grip.position, tip.position);
+    let to_goal = sub(goal, tip.position);
+    // The grip rotates around the tip. Intersect its forward ray with
+    // the sphere swept by the goal in tip space, then rotate that hit
+    // onto the goal. For a ray crossing twice prefer the smaller turn.
+    let along = dot(offset, forward);
+    let lateral = step(offset, forward, -along);
+    let d2 = dot(to_goal, to_goal) - dot(lateral, lateral);
+    if d2 >= 0. && d2.sqrt() > along {
+        let d = d2.sqrt();
+        let z = if -d > along && dot(forward, to_goal) < 0. { -d } else { d };
+        turn(&mut turned, step(lateral, forward, z), to_goal);
+    } else {
+        // No forward intersection: point the closest point of the ray
+        // toward the target without moving the joint.
+        turn(&mut turned, step(lateral, forward, along.max(0.)), to_goal);
+    }
+    turned
+}
 fn blend_pose(a: &Pose, b: &Pose, t: f64) -> Option<Pose> {
     if t <= 0. {
         return Some(a.clone());
@@ -537,9 +559,7 @@ impl Chain<'_> {
             }
             if mode == 3 {
                 let grip = mul(tip, &self.grip);
-                let forward = [-grip.rotation[2], -grip.rotation[5], -grip.rotation[8]];
-                let mut turned = tip.clone();
-                turn(&mut turned, forward, sub(smoothed.position, grip.position));
+                let turned = aim_grip(tip, &grip, smoothed.position);
                 nodes[last] = blend_pose(tip, &turned, weight)?;
             }
         }
