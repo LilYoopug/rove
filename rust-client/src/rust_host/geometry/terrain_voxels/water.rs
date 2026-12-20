@@ -2419,6 +2419,8 @@ pub(crate) fn sample_bounds(
         // A dense pool can cover thousands of cells but only a few slabs.
         // Share the compacted visit across contact, overhead and volume tests.
         let mut compact = None;
+        let mut footprint_probe = None;
+        let mut filtered_mesh = false;
         // Small force queries already compact only when their triangle
         // budget requires it. Avoid sorting those cells every physics step.
         // Count both sources in the work bound, even when every local cell
@@ -2484,6 +2486,14 @@ pub(crate) fn sample_bounds(
                 // Keep tangencies for face-only sensor contacts.
                 if slabs.len() > 512 && circular {
                     slabs.retain(|&(a,b,_)| overlaps_disk(a,b));
+                }
+                if slabs.len() > 512 && !matches!(pool, Some(Pool::Shell(_))) {
+                    if let Some((part,center,rotation,half)) = mesh {
+                        footprint_probe = box_cut::MeshProbe::new(&w,part,center,rotation,half,1);
+                        if let Some(probe) = &footprint_probe {
+                            filtered_mesh = probe.retain_footprint(slabs);
+                        }
+                    }
                 }
                 cost = slabs.len() as u64;
             }
@@ -2638,7 +2648,8 @@ pub(crate) fn sample_bounds(
                 }
                 if let Some((part, center, rotation, half)) = mesh.filter(|_| sensor) {
                     let probe = mesh_probe.get_or_init(|| {
-                        let probe = box_cut::MeshProbe::new(&w, part, center, rotation, half, 1)?;
+                        let probe = footprint_probe.take().or_else(||
+                            box_cut::MeshProbe::new(&w, part, center, rotation, half, 1))?;
                         let index = probe.cell_index(cost, &mut probe_work);
                         Some((probe, index))
                     });
@@ -2840,7 +2851,7 @@ pub(crate) fn sample_bounds(
                     // convex pieces must be clipped even for a flat shoreline.
                     let received = mesh.is_some_and(|(part,_,rot,half)|
                         crate::rust_host::geometry::fluid_surface::Surface::new(&w,part,rot,half).is_none());
-                    if !planar || received { return clip_cells().unwrap_or(wet); }
+                    if filtered_mesh || !planar || received { return clip_cells().unwrap_or(wet); }
                 }
             }
         }
