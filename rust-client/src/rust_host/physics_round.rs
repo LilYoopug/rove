@@ -1342,7 +1342,6 @@ fn resolve_batch(
         let mut expanded = false;
         if (face.area > 0. || face.length > 1e-7)
             && (!straight || material.mixed_bounce || material.mixed_friction)
-            && a.local_mesh.is_none() && b.local_mesh.is_none()
         {
             let mut footprints = Vec::new();
             let mut centers = Vec::new();
@@ -1363,7 +1362,9 @@ fn resolve_batch(
                     if straight { points.push(hit.left.arm); }
                     hits.push(hit);
                 };
-                let valid = if p.shape == 2 || q.shape == 2 {
+                let valid = if let Some(valid) = mesh_pair_points(ctx, (a,x), (b,y), patch, half, &mut add) {
+                    valid
+                } else if p.shape == 2 || q.shape == 2 {
                     drum::boundary(&p, &q, patch, spin, add)
                 } else {
                     poly::face_points(a.center(), n, &p, &q, |arm| {
@@ -3231,12 +3232,12 @@ fn mesh_pressure_center(
         return span.balanced().then(|| add3(center, scale3(n, dot3(sub3(face.point, center), n))));
     }
     let (id, _, pose, _) = solids(body).nth(first.0)?;
-    let (_, mesh) = body.local_geometry(ctx, id)?;
+    let mesh = body.local_geometry(ctx, id).map(|(_, m)| m);
     // Keep the common single-floor case on the stack.
     let primary = tile_at(first.1, first.2.point)?;
     let mut extra = Vec::with_capacity(ties.len());
     for &(_, index, patch) in ties { extra.push(tile_at(index, patch.point)?); }
-    let balanced = spin::spans_center(&pose, center, n, Some(mesh),
+    let balanced = spin::spans_center(&pose, center, n, mesh,
         std::iter::once(&primary).chain(&extra).map(|(tile, target, point)| (*tile, target.as_deref(), *point)));
     balanced.then(|| add3(center, scale3(n, dot3(sub3(face.point, center), n))))
 }
@@ -3415,7 +3416,13 @@ pub(super) fn fixed_impulse(
                 && share == 1. && area > 0. && restitution == 0. && impulse > 0.
                 && len3(cross3(local.arm, n)) < 1e-6
                 && len3(cross3(body.ang_vel, n)) < 1e-7;
-            let balanced = if supported && mesh_patch {
+            // Friction on a rebounding face can tip its leading edge straight
+            // back into the wall. Balance that moment within the actual patch
+            // instead of treating it as a second impact with fresh restitution.
+            let mesh_rebound = restitution > 0. && share == 1. && area > 0. && impulse > 0.
+                && len3(cross3(local.arm, n)) < 1e-6
+                && (mesh_patch || colliders.get(first.1).shape & precise::MESH != 0);
+            let balanced = if (supported && mesh_patch) || mesh_rebound {
                 // The drag impulse acts below the center. Its torque is
                 // cancelled by moving pressure toward the leading edge,
                 // but only if the clipped contacts surround that point.
@@ -3621,6 +3628,30 @@ fn record_footprint(
     true
 }
 
+// Clip the real surfaces at the common contact plane. In the simultaneous
+// solver each member is still half the penetration away from that plane.
+fn mesh_pair_points(
+    ctx: &world::WorldRef, (a,i): (&SimulatedAssembly, usize),
+    (b,j): (&SimulatedAssembly, usize), face: summaries::Face, half: [f64;3],
+    mut emit: impl FnMut([f64;3]),
+) -> Option<bool> {
+    let left = a.local_geometry(ctx, a.contact_id(i).0).map(|(_,m)| m);
+    let right = b.local_geometry(ctx, b.contact_id(j).0).map(|(_,m)| m);
+    if left.is_none() && right.is_none() { return None; }
+    let mut p = precise::piece(a,i);
+    let mut q = precise::piece(b,j);
+    p.position = add3(p.position, half);
+    q.position = sub3(q.position, half);
+    let target = right.map(|m| m.at_pose(&q));
+    let mut found = false;
+    spin::support_points(&p, face.point, face.normal, left, &q, target.as_ref(),
+        face.point, &mut None, |arm| {
+            found = true;
+            emit(add3(face.point, arm));
+        });
+    Some(found)
+}
+
 // A centroid impulse cannot reverse relative tilt: one side of the
 // shared face may be closing while the other is already separating.
 fn resolve_patch_edges(
@@ -3663,9 +3694,12 @@ fn resolve_patch_edges(
             edges.push(contact(arm));
         };
         let center = impact.map(|hit| hit.relative_point(patch));
-        if p.shape == 2 || q.shape == 2 {
-            let point = center.map_or(patch.point, |arm| add3(a.center(), arm));
-            let corrected = summaries::Face { point, ..patch };
+        let point = center.map_or(patch.point, |arm| add3(a.center(), arm));
+        let corrected = summaries::Face { point, ..patch };
+        if let Some(valid) = mesh_pair_points(ctx, (a,i), (b,j), corrected, [0.;3],
+            |p| emit(sub3(p,a.center()))) {
+            if !valid { return false; }
+        } else if p.shape == 2 || q.shape == 2 {
             if !drum::boundary(&p, &q, corrected, sub3(a.ang_vel, b.ang_vel),
                 |point| emit(sub3(point, a.center()))) { return false; }
         } else if !poly::face_points(a.center(), n, &p, &q, emit)
@@ -3812,7 +3846,6 @@ pub(super) fn resolve_material(
         face.area > 0. && ((a.shape == 1 && b.shape == 1) || poly::pair(a, b))
     };
     if patch
-        && a.local_mesh.is_none() && b.local_mesh.is_none()
         && (len3(cross3(sub3(a.ang_vel, b.ang_vel), n)) > 1e-8
             || (impact.is_some() && (material.mixed_bounce || material.mixed_friction) && vn < 0.))
         && resolve_patch_edges(ctx, a, b, summaries::Face { point: add3(a.center(), left.arm), ..face },

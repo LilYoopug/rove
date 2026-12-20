@@ -422,6 +422,43 @@ fn welded_drum_sweeps_preserve_distinct_rebound_speeds() {
 }
 
 #[test]
+fn free_mesh_pairs_exchange_tilt_at_closing_edges() {
+    run(r#"
+        local function block(y,baked)
+            local model=Instance.new("Model")
+            local box=Instance.new("Part",model)
+            box.Size=v(2,2,2)
+            if baked then box=game:GetService("GeometryService"):BakeToMeshAsync(model) end
+            box.Anchored=false
+            box.Position=v(0,y,0)
+            box.CustomPhysicalProperties=PhysicalProperties.new(1,0,.5)
+            box.Parent=workspace
+            return box
+        end
+        for i,case in {{true,false},{false,true},{true,true}} do
+            for _,sign in {-1,1} do
+                for _,speed in {-20,0,2} do
+                    local a,b=block(52,case[1]),block(50,case[2])
+                    a.AssemblyAngularVelocity=v(0,0,sign*12)
+                    a.AssemblyLinearVelocity=v(0,speed,0)
+                    step()
+                    -- Equal cubes: each contributes (1 + 3/2)/m at the closing edge.
+                    local kick=if speed<0 then -speed*.75 else (12-speed)*1.5/5
+                    local transfer=sign*(if speed<0 then 9 else kick*1.5)
+                    local label=string.format("case %d spin %d speed %d ",i,sign,speed)
+                    near(a.AssemblyLinearVelocity,v(0,speed+kick,0),label.."upper lift")
+                    near(b.AssemblyLinearVelocity,v(0,-kick,0),label.."lower lift")
+                    near(a.AssemblyAngularVelocity,v(0,0,sign*12-transfer),label.."upper tilt")
+                    near(b.AssemblyAngularVelocity,v(0,0,transfer),label.."lower tilt")
+                    a:Destroy()
+                    b:Destroy()
+                end
+            end
+        end
+    "#)
+}
+
+#[test]
 fn welded_cylinder_pairs_resolve_closing_rims_on_each_member() {
     run(r#"
         local function pair(y,sign,cap)
@@ -2287,10 +2324,18 @@ fn simultaneous_welded_impacts_preserve_member_restitution() {
 #[test]
 fn simultaneous_rotating_faces_share_pitch_in_both_orders() {
     run(r#"
-        for _,shape in {"box","cap","side","weld"} do
+        for _,shape in {"box","cap","side","weld","mesh","meshCenter","meshEnds"} do
             for _,sign in {-1,1} do
                 local function part(x)
                     local p=body(x)
+                    if shape=="mesh" or (shape=="meshCenter" and x==0) or (shape=="meshEnds" and x~=0) then
+                        local model=Instance.new("Model")
+                        p.Parent=model
+                        p=game:GetService("GeometryService"):BakeToMeshAsync(model)
+                        p.Anchored=false
+                        p.Position=v(x,50,0)
+                        p.Parent=workspace
+                    end
                     if shape=="cap" or shape=="side" then p.Shape=Enum.PartType.Cylinder end
                     if shape=="side" then p.CFrame=p.CFrame*CFrame.Angles(0,0,math.pi/2) end
                     p.CanCollide=true
