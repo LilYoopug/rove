@@ -562,6 +562,7 @@ impl Chain<'_> {
         store: &Store,
         desired: &mut Poses,
         next: &mut Results,
+        mut external: impl FnMut(&str) -> Option<Rc<Rig>>,
     ) -> Option<Solved> {
         let mode = world::get_property(ctx, id, "Type").ok()?;
         let mode = mode["$enum"]["value"]
@@ -570,7 +571,11 @@ impl Chain<'_> {
             .unwrap_or(0);
         let weight = number(ctx, id, "Weight", 1.).clamp(0., 1.);
         let offset = read(ctx, id, "Offset").unwrap_or_else(identity);
-        let goal = mul(&part_pose(ctx, &self.target, &rig, store, desired)?, &offset);
+        let mut endpoint = |id: &str| {
+            let other = external(id);
+            part_pose(ctx, id, other.as_deref().unwrap_or(&rig), store, desired)
+        };
+        let goal = mul(&endpoint(&self.target)?, &offset);
         let tip = self.nodes.last()?;
         let mut target = mul(&goal, &inv(&self.grip));
         match mode {
@@ -604,7 +609,7 @@ impl Chain<'_> {
         if weight > 0. {
             if mode < 2 {
                 let pole = reference(ctx, id, "Pole")
-                    .and_then(|s| part_pose(ctx, &s, &rig, store, desired))
+                    .and_then(|s| endpoint(&s))
                     .map(|cf| cf.position);
                 let points = positions(&nodes, smoothed.position, pole);
                 for i in 0..last {
@@ -676,6 +681,7 @@ pub(super) fn evaluate(
     ctx: &WorldRef,
     store: &Store,
     targets: &mut Vec<(String, Pose)>,
+    models: &FrameMap<String, String>,
     mut get_rig: impl FnMut(&str) -> Option<Rc<Rig>>,
 ) -> Results {
     let mut result = Results::default();
@@ -714,7 +720,23 @@ pub(super) fn evaluate(
             continue;
         }
         remaining -= chain.nodes.len();
-        if let Some(value) = chain.solve(ctx, &id, rig.clone(), store, &mut desired, &mut result) {
+        let external = |target: &str| {
+            if models.is_empty() || (models.len() == 1 && models.contains_key(&rig.model)) {
+                return None;
+            }
+            let mut cursor = target.to_owned();
+            for _ in 0..256 {
+                if cursor == rig.model {
+                    return None;
+                }
+                if let Some(animator) = models.get(&cursor) {
+                    return get_rig(animator).filter(|other| other.model == cursor);
+                }
+                cursor = parent(ctx, &cursor)?;
+            }
+            None
+        };
+        if let Some(value) = chain.solve(ctx, &id, rig.clone(), store, &mut desired, &mut result, external) {
             result.controls.insert(id, value);
         }
     }
@@ -791,7 +813,7 @@ fn query(
                 return node_answer(lua, &query, index, nodes);
             }
             let mut temp = Results::default();
-            resolved = chain.solve(ctx, id, rig.clone(), &store, &mut pose, &mut temp);
+            resolved = chain.solve(ctx, id, rig.clone(), &store, &mut pose, &mut temp, |_| None);
         }
     }
     answer(lua, &query, index, resolved.as_ref())
