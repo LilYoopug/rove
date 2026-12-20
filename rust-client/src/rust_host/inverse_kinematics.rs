@@ -205,12 +205,25 @@ fn rigid_driver(
                 continue;
             }
             let next = if edge.a.as_deref() == Some(current) { edge.b.as_deref()? } else { edge.a.as_deref()? };
+            if next == start || path.contains_key(next) {
+                continue;
+            }
+            // The rigid graph connects bodies, but the driving socket can
+            // move independently on a bone, even on an anchored body.
+            let bone = if edge.class == "RigidConstraint" {
+                let key = if edge.a.as_deref() == Some(next) { "Attachment0" } else { "Attachment1" };
+                socket_offset(ctx, reference(ctx, &edge.id, key)?, None)
+                    .filter(|(id, _)| id != next && (chain_root == Some(id.as_str())
+                        || index.get(id).is_some_and(Option::is_some)))
+            } else {
+                None
+            };
             let at_root = chain_root == Some(next);
-            if next == start || path.contains_key(next) || (!at_root && truth(ctx, next, "Anchored")) {
+            if bone.is_none() && !at_root && truth(ctx, next, "Anchored") {
                 continue;
             }
             path.insert(next, (current, slot));
-            if at_root || index.get(next).is_some_and(Option::is_some) {
+            if bone.is_some() || at_root || index.get(next).is_some_and(Option::is_some) {
                 let mut cursor = next;
                 let mut anchor = next;
                 let mut offset = identity();
@@ -224,9 +237,16 @@ fn rigid_driver(
                             offset = mul(&offset, &mul(&inv(&base), &frame));
                         }
                         let socket = |key| socket_offset(ctx, reference(ctx, &joint.id, key)?, Some(batch));
-                        let (owner, a) = socket("Attachment0")?;
-                        let (_, b) = socket("Attachment1")?;
-                        let rel = if cursor == owner { mul(&a, &inv(&b)) } else { mul(&b, &inv(&a)) };
+                        let (from, to) = if joint.a.as_deref() == Some(cursor) {
+                            ("Attachment0", "Attachment1")
+                        } else {
+                            ("Attachment1", "Attachment0")
+                        };
+                        let a = match &bone {
+                            Some((_, frame)) if cursor == next => frame.clone(),
+                            _ => socket(from)?.1,
+                        };
+                        let rel = mul(&a, &inv(&socket(to)?.1));
                         offset = mul(&offset, &rel);
                         anchor = child;
                     }
@@ -237,7 +257,7 @@ fn rigid_driver(
                     let frame = movement::spatial_frame(ctx, start)?;
                     offset = mul(&offset, &mul(&inv(&base), &frame));
                 }
-                return valid(&offset).then(|| (next.to_owned(), offset));
+                return valid(&offset).then(|| (bone.map_or_else(|| next.to_owned(), |b| b.0), offset));
             }
             queue.push_back(next);
         }
