@@ -1568,6 +1568,19 @@ fn dense_mesh_headroom_keeps_dry_gaps_between_pieces() {
         assert!(strips.faces.len()*mesh.water_faces().unwrap().len()>16384);
         assert_eq!(body.mesh_column_overhead(&mesh,[0.,3.,0.],&strips),Some(!exposed));
         assert_eq!(body.shell_overhead(Some(&mesh),1.,&strips,&[],body.half),Some(!exposed));
+        // Shift each strip into the narrow air gap, then back into exact
+        // tangency. Bounding boxes overlap in both cases.
+        let mut narrow=strips.clone();
+        narrow.index.clear();
+        for p in narrow.faces.iter_mut().flatten() {
+            let row=((p[2]+0.95)*8.).round();
+            p[2]=-1.+row/8.+if p[2]+1.-row/8.>0.05 {0.12} else {0.105};
+        }
+        let mut dry=MeshProbe {center:[0.;3],triangles:mesh.water_faces().unwrap().to_vec()};
+        assert_eq!(dry.touches_shell(&strips),Some(true));
+        assert_eq!(dry.touches_shell(&narrow),Some(false));
+        dry.center[2]=0.005;
+        assert_eq!(dry.touches_shell(&narrow),Some(true));
         let wet=strips.owned(&Default::default(),1,[0.;3],&IDENTITY_ROT,[6.,2.,2.],
             Some(&mesh),Some([0.,0.,1.])).unwrap();
         let fraction=if exposed {1.-0.1/32.} else {1.};
