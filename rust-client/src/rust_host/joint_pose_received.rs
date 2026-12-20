@@ -376,8 +376,13 @@ fn follow_moved_roots(
                 // connected_into omits the starting part. It can be a child
                 // with only one velocity explicitly supplied in this batch.
                 let values = [0, 1].map(|i| {
-                    let key = sources[i].or_else(|| refresh.then_some(state::SPEEDS[i].0))?;
-                    world::get_property_from_world(&ctx.borrow(), &root, key).ok()
+                    if let Some(key) = sources[i] {
+                        world::get_property_from_world(&ctx.borrow(), &root, key).ok()
+                    } else if refresh {
+                        crate::rust_host::geometry::reported_root_speed(&ctx.borrow(), &root, state::SPEEDS[i].0)
+                    } else {
+                        None
+                    }
                 });
                 let mut w = ctx.borrow_mut();
                 let sequence = w.sequence;
