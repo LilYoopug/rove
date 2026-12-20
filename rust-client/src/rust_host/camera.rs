@@ -1898,7 +1898,7 @@ fn read_part_pose_fast(
     id: &str,
     class_name: &str,
 ) -> Option<([f64; 3], [f64; 3], [f64; 9], bool)> {
-    if !world.nodes.is_materialized(id) {
+    let parsed = if !world.nodes.is_materialized(id) {
         let proj = world.nodes.projected(id)?;
         let server_owned = world.nodes.server_owned(id).unwrap_or(true);
         read_projected_part_pose(world, proj, class_name, server_owned)
@@ -1910,7 +1910,8 @@ fn read_part_pose_fast(
             .nodes
             .with_node(id, |node| read_node_part_pose(world, node, class_name))
             .flatten()
-    }
+    };
+    super::geometry::spatial_pose(world, id, parsed)
 }
 
 fn read_part_shape_fast(world: &world::World, id: &str, kind: CamPartKind) -> i64 {
