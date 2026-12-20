@@ -226,7 +226,7 @@ impl Index {
     }
 }
 
-/// A journal-free Actor merge exposes only final membership. Parent overrides
+/// An Actor snapshot exposes only final membership. Parent overrides
 /// can make that differ from root, so compare the fork before and after sync.
 pub(super) struct Snapshot {
     candidates: Option<HashSet<String>>,
@@ -281,14 +281,29 @@ impl Snapshot {
         Some(Self { candidates, before })
     }
 
-    pub(super) fn finish(self, actor: &world::World) -> Receipt {
+    pub(super) fn supplement(mut self, actor: &world::World, receipt: &mut Receipt, after_rows: usize) {
+        // Reconstruct what listeners will see after the ordered edits. A tag
+        // can be added and removed several times before the final snapshot.
+        if !receipt.0.is_empty() {
+            let mut indices: Vec<_> = receipt.0.keys().copied().collect();
+            indices.sort_unstable();
+            for index in indices {
+                for (id, tag, added) in &receipt.0[&index] {
+                    if self.candidates.as_ref().is_some_and(|ids| !ids.contains(id)) { continue; }
+                    let pair = (id.clone(), tag.clone());
+                    if *added {
+                        self.before.insert(pair);
+                    } else {
+                        self.before.remove(&pair);
+                    }
+                }
+            }
+        }
         let after = visible_tags(actor, self.candidates.as_ref());
         let mut changes: Vec<_> = self.before.symmetric_difference(&after)
             .map(|pair| (pair.0.clone(), pair.1.clone(), after.contains(pair))).collect();
         changes.sort_unstable();
-        let mut receipt = Receipt::default();
-        if !changes.is_empty() { receipt.0.insert(0, changes); }
-        receipt
+        if !changes.is_empty() { receipt.0.insert(after_rows, changes); }
     }
 }
 

@@ -1264,6 +1264,41 @@ fn actor_live_collections_follow_each_root_sync_without_a_frame() {
 }
 
 #[test]
+fn actor_partial_tag_journal_reconciles_final_membership_in_order() {
+    let (_, root, alua, actor) = setup_worlds();
+    world::sync_actor_fork_with_lua(&alua, &actor, &root, &[]).unwrap();
+    alua.load(r#"
+        local cs = game:GetService("CollectionService")
+        events = ""
+        for _, key in {"A", "B"} do
+            cs:GetInstanceAddedSignal(key):Connect(function(p)
+                assert(p == workspace.Part)
+                events ..= "+" .. key
+            end)
+            cs:GetInstanceRemovedSignal(key):Connect(function(p)
+                assert(p == workspace.Part)
+                events ..= "-" .. key
+            end)
+        end
+    "#).exec().unwrap();
+    let queue = alua.app_data_ref::<scheduler::SchedulerRef>().unwrap().clone();
+    let tags = |seq, values: &[&str]| json!({"kind":"set_tags","sequence":seq,"id":"part","tags":values});
+    for (rows, count, expected) in [
+        (vec![tags(1,&["A"]), tags(2,&["A","B"])], 1, "+A+B"),
+        (vec![tags(3,&["B"]), tags(4,&["A","B"]), tags(5,&[])], 2, "+A+B-A+A-A-B"),
+        (vec![tags(6,&["A"]), tags(7,&[])], 2, "+A+B-A+A-A-B+A-A"),
+    ] {
+        root.borrow_mut().apply_delta(&json!({"version":1,"delta":true,
+            "sequence":rows.last().unwrap()["sequence"],"actions":rows}),None).unwrap();
+        world::sync_actor_fork_with_lua(&alua, &actor, &root, &rows[..count]).unwrap();
+        world::sync_actor_fork_with_lua(&alua, &actor, &root, &[]).unwrap();
+        let step = scheduler::step(&alua, &queue, Instant::now(), Duration::from_secs(1));
+        assert!(step.errors.is_empty(), "{:?}", step.errors);
+        assert_eq!(alua.globals().get::<String>("events").unwrap(), expected);
+    }
+}
+
+#[test]
 fn actor_property_journal_keeps_unrelated_snapshot_changes_and_touch_teardown() {
     let (lua, root, alua, actor) = setup_worlds();
     lua.load("workspace.Part.CanTouch = true").exec().unwrap();
