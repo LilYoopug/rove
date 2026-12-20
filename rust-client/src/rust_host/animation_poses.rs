@@ -422,13 +422,13 @@ impl<'a> Overlay<'a> {
         weight * self.graph.overlay_mask(base,name)
     }
 
-    fn joint(&self, path: &[String], position: f64, frame: &mut CFrameValue, weight: f64) -> mlua::Result<f64> {
+    fn joint(&self, path: &[String], clip_time: f64, frame: &mut CFrameValue, weight: f64) -> mlua::Result<f64> {
         let name = &path[path.len()-1];
         let poses = self.clip.poses();
         let Ok(i) = poses.channels.binary_search_by(|c| c.path.as_slice().cmp(path)) else {
             return Ok(self.base_weight(name,weight));
         };
-        let (extra,top_weight) = self.clip.sample_joint(i,&poses.channels[i],self.time(position))?;
+        let (extra,top_weight) = self.clip.sample_joint(i,&poses.channels[i],clip_time)?;
         let amount = self.influence * top_weight * self.graph.overlay_mask(self.window,name);
         let base = self.base_weight(name,weight);
         if self.base.is_some() {
@@ -860,7 +860,7 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
                     Overlay::delta(&mut frame,&extra,influence)?;
                     1.
                 } else { influence };
-                let weight = above.map_or(Ok(weight),|o| o.joint(path,position,&mut frame,weight))?;
+                let weight = above.map_or(Ok(weight),|o| o.joint(path,o.time(position),&mut frame,weight))?;
                 if weight == 0. && above.is_some() { continue; }
                 if scale != 1. {
                     frame = CFrameValue::new(frame.position.map(|v| v * scale), frame.rotation);

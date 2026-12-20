@@ -570,6 +570,19 @@ impl GraphSource {
         else { t / length * duration }
     }
 
+    // Independent inputs wrap at different times. Shift both samples into
+    // the current cycle so a loop reset never becomes a velocity impulse.
+    pub fn child_velocity_times(
+        &self, w: ClipWindow, position: f64, length: f64, duration: f64, span: f64,
+    ) -> [f64; 2] {
+        if w.once() { return self.once_velocity_times(w, position, length, duration, span); }
+        let time = self.sample_time(w, position, length, duration);
+        let delta = span * self.child_rate(w);
+        let a = (time + delta.min(0.)).clamp(0., (duration - delta.abs()).max(0.));
+        let z = (a + delta.abs()).min(duration);
+        if delta < 0. { [z, a] } else { [a, z] }
+    }
+
     /// Differentiate the moving side of a one-shot, never its reset jump.
     /// A clock at the end can move back into the clip on a negative step.
     pub fn once_velocity_times(
