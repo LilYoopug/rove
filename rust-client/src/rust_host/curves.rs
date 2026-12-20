@@ -80,7 +80,7 @@ impl Data {
             Self::Float(keys) => keys[index].time,
             Self::Rotation(keys) => keys[index].time,
             Self::Marker(keys) => keys[index].time,
-            Self::Variant(keys) => keys[index].time as f64,
+            Self::Variant(keys) => keys[index].time,
             Self::Unknown => unreachable!(),
         }
     }
@@ -667,11 +667,11 @@ fn partition(d: &Data, n: usize, time: f64, strict: bool) -> usize {
     let mut hi = n;
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
-        if if strict {
-            d.time(mid) < time
-        } else {
-            d.time(mid) <= time
-        } {
+        let key_time = match d {
+            Data::Variant(keys) => keys[mid].time as f32 as f64,
+            _ => d.time(mid),
+        };
+        if key_time < time || (!strict && key_time == time) {
             lo = mid + 1
         } else {
             hi = mid
@@ -825,8 +825,17 @@ fn set_keys(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Resu
                 }
                 keys.push(key);
             }
-            keys.sort_by(|a, b| a.time.partial_cmp(&b.time).unwrap());
-            keys.dedup_by(|a, b| a.time == b.time);
+            keys.sort_by(|a, b| (a.time as f32).partial_cmp(&(b.time as f32)).unwrap());
+            keys.dedup_by(|a, b| a.time as f32 == b.time as f32);
+            if let Data::Variant(old) = original.as_ref() {
+                let mut previous = old.iter().peekable();
+                for key in &mut keys {
+                    while previous.next_if(|k| (k.time as f32) < key.time as f32).is_some() {}
+                    if let Some(k) = previous.next_if(|k| k.time as f32 == key.time as f32) {
+                        key.time = k.time;
+                    }
+                }
+            }
             if keys.len() < len { keys.shrink_to_fit(); }
             Data::Variant(keys)
         }
