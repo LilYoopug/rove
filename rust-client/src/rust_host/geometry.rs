@@ -400,7 +400,7 @@ fn decode_mesh_points(vertices: &[Json]) -> mlua::Result<Vec<[f64; 3]>> {
 
 // Recover part-space vertices directly from the receipt. Never pass them
 // through the current world position when applying a different pose.
-fn mesh_local_points(
+pub(super) fn mesh_local_points(
     ctx: &WorldRef, id: &str, vertices: &[Json], local_scaled: bool,
     current: &CFrameValue, size: [f64; 3],
 ) -> mlua::Result<Vec<[f64; 3]>> {

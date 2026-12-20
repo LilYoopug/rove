@@ -4261,6 +4261,44 @@ fn mesh_part(id: &str, name: &str, vertices: &[[f64; 3]], faces: &[[usize; 3]]) 
 }
 
 #[test]
+fn received_mesh_solid_round_trip_keeps_local_shape_and_inertia() -> mlua::Result<()> {
+    let (vertices, faces) = mesh_box([20., 0., 0.], 1., 0, false);
+    let mut mesh = mesh_part("source", "Source", &vertices, &faces);
+    let props = &mut mesh["properties"];
+    props["CFrame"]["$cframe"]["position"] = json!([20,0,0]);
+    props["Anchored"] = json!(false);
+    props["InitialSize"] = json!({"$vector3":[4,4,4]});
+    props["UnscaledVolume"] = json!(8);
+    props["UnscaledCofm"] = json!({"$vector3":[0,0,0]});
+    props["UnscaledVolInertiaDiags"] = json!({"$vector3":[5,6,7]});
+    props["UnscaledVolInertiaOffDiags"] = json!({"$vector3":[0.2,0.1,0.3]});
+    let (lua, _) = spatial_test_world(vec![mesh]);
+    lua.load(r#"
+        local g = game:GetService("GeometryService")
+        local src = workspace.Source
+        src.Position = Vector3.new(30,0,0)
+        src.Size = Vector3.new(8,4,4)
+        src.CustomPhysicalProperties = PhysicalProperties.new(1,0,0)
+        src.Massless = false
+        local axis = Vector3.new(1,2,3)
+        local mass = src.Mass
+        local torque = src:AngularAccelerationToTorque(axis)
+        local solid = g:NegateAsync({src})[1]
+        assert(solid.Position == src.Position, tostring(solid.Position))
+        assert(solid.Size == Vector3.new(4,2,2), tostring(solid.Size))
+        solid.Position = Vector3.new(50,0,0)
+        local part = g:SeparateAsync({solid})[1]
+        assert(part.Position == solid.Position and part.Size == src.Size)
+        assert(math.abs(part.Mass - mass) < 0.001)
+        part.Parent = workspace
+        local restored = part:AngularAccelerationToTorque(axis)
+        assert((restored - torque).Magnitude < 0.001, tostring(restored) .. " vs " .. tostring(torque))
+        local hit = workspace:Raycast(Vector3.new(51.5,10,0), Vector3.new(0,-20,0))
+        assert(hit and hit.Instance == part and math.abs(hit.Distance - 9) < 0.001)
+    "#).exec()
+}
+
+#[test]
 fn navigation_culls_remote_mesh_faces_before_budgeting_local_walls() -> mlua::Result<()> {
     let mut vertices = vec![];
     let mut faces = vec![];
