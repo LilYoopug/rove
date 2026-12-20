@@ -707,6 +707,7 @@ impl MeshPiece {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct Item {
     group: Option<u8>,
     pub id: String,
@@ -758,17 +759,17 @@ impl Item {
     }
 }
 
-/// The listener `Item` for `id` (a part with a TouchTransmitter), when it can
-/// be touched: an anchored BasePart in a Workspace with CanTouch true. Same
-/// admission as `Scene::build`.
+/// Character sensors can move independently of the rig. Isolated body
+/// contacts use the separate, anchored-only list in Scene::build.
 fn listener_item(view: &WorldView, parents: &HashMap<String, String>, id: &str) -> Option<Item> {
     let node = view.read_only_node(id)?;
     // A Seat or VehicleSeat is touch-interested without a script: touching
     // one is how a character sits (the server seats it), welded into an
     // unanchored vehicle or not. A disabled seat seats no one.
     let seat = is_seat(node.class_name());
+    let anchored = field(view, id, "Anchored").and_then(|v| v.as_bool());
     if !isa(node.class_name(), "BasePart", parents)
-        || (!seat && field(view, id, "Anchored") != Some(json!(true)))
+        || (!seat && anchored.is_none())
         || (seat && field(view, id, "Disabled") == Some(json!(true)))
         || field(view, id, "CanTouch") != Some(json!(true))
     {
@@ -781,7 +782,7 @@ fn listener_item(view: &WorldView, parents: &HashMap<String, String>, id: &str) 
         workspace: node_workspace(view, &node)?,
         bounds: node_bounds(view, &node),
         supported: shape.is_some(),
-        anchored: true,
+        anchored: anchored.unwrap_or(false),
         shape,
         hulls: touch_hulls(&node, parents),
     })

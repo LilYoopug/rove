@@ -74,6 +74,28 @@ fn vector<const N: usize>(value: &Value) -> Option<[f64; N]> {
     }
     Some(out)
 }
+fn newer_part_state(node: &rove_client_core::world::ReadOnlyNode, revision: u64) -> bool {
+    [
+        "CFrame",
+        "ReplicationPV",
+        "Position",
+        "Orientation",
+        "Rotation",
+        "Parent",
+        "NetworkOwnerV3",
+        "Anchored",
+        "PhysicsRepRootPart",
+        "PhysicsRepRootRef",
+        "AssemblyRootPart",
+    ]
+    .iter()
+    .any(|name| {
+        node.metadata_field("property_revisions", name)
+            .and_then(|v| v.as_u64())
+            .is_some_and(|n| n > revision)
+    })
+}
+
 fn owner(value: &Value) -> Option<u64> {
     value
         .as_u64()
@@ -379,25 +401,7 @@ impl OwnedPartPoses {
         {
             return Err("connected_assembly_unsupported");
         }
-        if [
-            "CFrame",
-            "ReplicationPV",
-            "Position",
-            "Orientation",
-            "Rotation",
-            "Parent",
-            "NetworkOwnerV3",
-            "Anchored",
-            "PhysicsRepRootPart",
-            "PhysicsRepRootRef",
-            "AssemblyRootPart",
-        ]
-        .iter()
-        .any(|name| {
-            node.metadata_field("property_revisions", name)
-                .and_then(|v| v.as_u64())
-                .is_some_and(|n| n > revision)
-        }) {
+        if newer_part_state(&node, revision) {
             return Err("newer_received_state");
         }
         {
