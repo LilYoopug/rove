@@ -21,6 +21,7 @@ impl Results {
     }
 }
 struct Solved {
+    topology: u64,
     mode: u64,
     rig: Rc<Rig>,
     root: String,
@@ -313,6 +314,13 @@ fn resolve<'a>(
         grip = mul(&offset, &grip);
     } else if world::is_a(ctx, &end, "Motor6D") {
         current = reference(ctx, &end, "Part1")?;
+    }
+    // A rigid accessory contributes a grip offset, not another movable
+    // joint. Compose it outside the local attachment and user offsets.
+    if current != root && !index.contains_key(&current) {
+        let (driver, mount) = welded_driver(ctx, &current, index)?;
+        current = driver;
+        grip = mul(&mount, &grip);
     }
     let mut joints = Vec::new();
     while current != root {
@@ -713,6 +721,7 @@ impl Chain<'_> {
             desired.insert(key.to_string(), frame);
         }
         Some(Solved {
+            topology: ctx.borrow().joint_topology_revision,
             mode,
             rig,
             root: self.root,
@@ -855,6 +864,7 @@ fn query(
     if let Some(rig) = rig {
         let prior = store.animation_poses.ik.controls.get(id).filter(|p| {
             Rc::ptr_eq(&p.rig, &rig)
+                && p.topology == ctx.borrow().joint_topology_revision
                 && truth(ctx, id, "Enabled")
                 && reference(ctx, id, "ChainRoot").as_deref() == Some(&*p.root)
                 && reference(ctx, id, "EndEffector").as_deref() == Some(&*p.end)

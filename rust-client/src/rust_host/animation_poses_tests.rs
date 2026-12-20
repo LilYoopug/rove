@@ -4055,6 +4055,44 @@ fn ik_look_at_aims_from_the_rotated_grip_not_its_rest_position() {
 }
 
 #[test]
+fn ik_welded_end_effector_preserves_the_mount_and_releases_on_disconnect() {
+    let (lua, ctx) = setup();
+    lua.load(IK_RIG).exec().unwrap();
+    lua.load(r#"
+        handle=Instance.new("Part",rig)
+        handle.Massless=true
+        mount=CFrame.new(0,.5,0)*CFrame.Angles(0,0,math.pi/2)
+        handle.CFrame=hand.CFrame*mount
+        weld=Instance.new("Weld",handle)
+        weld.Part0=handle;weld.Part1=hand;weld.C1=mount
+        grip=Instance.new("Attachment",handle)
+        grip.Position=Vector3.xAxis*.5
+        ik.EndEffector=grip
+        ik.EndEffectorOffset=CFrame.new(.25,0,0)
+        ik.Type=Enum.IKControlType.Transform
+        ik.Enabled=true
+        goal.CFrame=CFrame.new(4,3,0)*CFrame.Angles(0,0,math.pi/2)
+        assert(ik:GetChainCount()==2,tostring(ik:GetChainCount()))
+    "#).exec().unwrap();
+    for action in ["", "ik.EndEffector=handle;goal.CFrame=CFrame.new(3,2,0)"] {
+        lua.load(action).exec().unwrap();
+        step(&lua, &ctx, 0.02);
+        movement::flush_joint_poses(&lua, &ctx).unwrap();
+        lua.load(r#"
+            local at=if ik.EndEffector==grip then grip.WorldCFrame else handle.CFrame
+            local result=at*ik.EndEffectorOffset
+            assert((result.Position-goal.Position).Magnitude<.001,tostring(result))
+            assert((result.RightVector-goal.CFrame.RightVector).Magnitude<.001)
+            assert(math.abs(ik:GetChainLength()-7)<.001)
+        "#).exec().unwrap();
+    }
+    lua.load("weld.Enabled=false;assert(ik:GetChainCount()==0)").exec().unwrap();
+    step(&lua, &ctx, 0.02);
+    movement::flush_joint_poses(&lua, &ctx).unwrap();
+    lua.load("assert(ik:GetChainCount()==0 and wrist.Transform==CFrame.identity)").exec().unwrap();
+}
+
+#[test]
 fn ik_nested_grip_and_target_include_rotated_attachment_offsets() {
     let (lua, ctx) = setup();
     lua.load(IK_RIG).exec().unwrap();
