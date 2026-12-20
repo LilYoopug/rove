@@ -321,26 +321,55 @@ fn stack_drag(members:&[Member], pairs:&[(usize,usize,(f64,f64))], predicted:&[(
     }
     if rows.is_empty() { return; }
     rows.sort_unstable_by(|a,b| members[b.0].solved.frame.position[1].total_cmp(&members[a.0].solved.frame.position[1]));
+    // Candidate pairs span the workspace. Only compression across an actual
+    // support patch can switch its connected stack to the impulse solver.
+    let mut dynamic_count = 0;
+    if airborne {
+        let mut dynamic = vec![false;members.len()];
+        for &(i,j,_,_,_) in &rows {
+            if (!supported[i] || !supported[j]) && predicted[j].1.linear[1]-predicted[i].1.linear[1]>1e-9 {
+                dynamic[i] = true;
+                dynamic[j] = true;
+            }
+        }
+        loop {
+            let mut changed = false;
+            for &(i,j,_,_,_) in &rows {
+                if dynamic[i]!=dynamic[j] {
+                    dynamic[i] = true;
+                    dynamic[j] = true;
+                    changed = true;
+                }
+            }
+            if !changed { break; }
+        }
+        rows.retain(|&(i,j,_,_,_)| dynamic[i] || (supported[i] && supported[j]));
+        if rows.is_empty() { return; }
+        // Preserve top-down load propagation within each group.
+        rows.sort_by_key(|r| !dynamic[r.0]);
+        dynamic_count = rows.partition_point(|r| dynamic[r.0]);
+    }
     let mut load:Vec<_> = members.iter().enumerate().map(|(i,m)|
         m.mass*(-predicted[i].1.linear[1]).max(0.)).collect();
     let mut support_area = vec![0.;members.len()];
     for &(i,_,_,_,area) in &rows { support_area[i]+=area; }
     let mut ceilings = Vec::new();
-    if airborne {
+    let (moving,grounded) = rows.split_at_mut(dynamic_count);
+    if !moving.is_empty() {
         // A lifting base can carry several boxes or stay pinned beneath
         // their combined weight. Solve nonnegative normal impulses before
         // friction; separating faces cannot pull the lower body along.
         let mut velocity:Vec<_> = predicted.iter().map(|p|p.1.linear[1]).collect();
-        let mut impulses = vec![0_f64;rows.len()];
+        let mut impulses = vec![0_f64;moving.len()];
         let mut floor_delta = vec![0_f64;members.len()];
-        for (i,m) in members.iter().enumerate() {
-            if support_area[i]>0. && !m.solved.loads.ceiling_patches.is_empty() {
+        for &(i,_,_,_,_) in moving.iter() {
+            if !members[i].solved.loads.ceiling_patches.is_empty() && !ceilings.iter().any(|&(k,_)| k==i) {
                 ceilings.push((i,0_f64));
             }
         }
         for _ in 0..128 {
             let mut change = 0_f64;
-            for (&(i,j,_,_,_),impulse) in rows.iter().zip(&mut impulses) {
+            for (&(i,j,_,_,_),impulse) in moving.iter().zip(&mut impulses) {
                 let inv = members[i].mass.recip()+members[j].mass.recip();
                 let delta = ((velocity[j]-velocity[i])/inv).max(-*impulse);
                 *impulse += delta;
@@ -364,21 +393,19 @@ fn stack_drag(members:&[Member], pairs:&[(usize,usize,(f64,f64))], predicted:&[(
             }
             if change<1e-13 { break; }
         }
-        load.fill(0.);
-        for (&mut (i,j,ref mut limit,_,_),impulse) in rows.iter_mut().zip(impulses) {
+        for (&mut (i,j,ref mut limit,_,_),impulse) in moving.iter_mut().zip(impulses) {
             *limit *= impulse;
             load[j] = floor_delta[j]*members[j].mass;
             for k in [i,j] {
                 drag[k][1] = velocity[k]-predicted[k].1.linear[1];
             }
         }
-    } else {
-        // Use the same uniform-pressure model as tiled fixed floors.
-        for &mut (i,j,ref mut limit,_,area) in &mut rows {
-            let share = load[i]*(area/support_area[i]);
-            load[j] += share;
-            *limit *= share;
-        }
+    }
+    // Use the same uniform-pressure model as tiled fixed floors.
+    for &mut (i,j,ref mut limit,_,area) in grounded {
+        let share = load[i]*(area/support_area[i]);
+        load[j] += share;
+        *limit *= share;
     }
     // A floor under a stack bears the transmitted load even when the
     // inter-box friction is zero. Include the floor as a fixed velocity
