@@ -119,6 +119,20 @@ pub(super) fn relative_gravity(
     }
 }
 
+// Subtracting two Vector3 world positions can put an endpoint just
+// outside a stop. Bound that error along the rail only, and never snap
+// legal travel or treat a substantial fraction of a short rail as noise.
+fn rail_station(p: [f64; 3], q: [f64; 3], axis: [f64; 3], lo: f64, hi: f64) -> f64 {
+    let station = dot3(sub3(q, p), axis);
+    if station < lo || station > hi {
+        let stop = if station < lo { lo } else { hi };
+        let scale = (0..3).map(|i| axis[i].abs() * (p[i].abs() + q[i].abs())).sum::<f64>();
+        let tolerance = (scale * f32::EPSILON as f64).min((hi - lo) * 1e-6);
+        if (station - stop).abs() <= tolerance { return stop; }
+    }
+    station
+}
+
 // Schedule each change of direction before collision sweeps. A stop at
 // the beginning of a step is handled by release_stop instead.
 pub(super) fn crossings(
@@ -134,8 +148,8 @@ pub(super) fn crossings(
     let (q, _, u, _, mb, _) = eval_endpoint(&mc.ep1, bodies);
     let axis = normalize3(col0(&r));
     let initial = dot3(sub3(u, v), axis);
-    let station = dot3(sub3(q, p), axis);
     let (lo, hi) = (lower_limit.min(upper_limit), lower_limit.max(upper_limit));
+    let station = rail_station(p, q, axis, lo, hi);
     if station < lo || station > hi || hi == lo { return; }
     // The motor acts after gravity. Only equal accelerations cancel.
     let acceleration = relative_gravity(mc, bodies, axis[1], gravity);
@@ -231,8 +245,8 @@ pub(super) fn release_stop(
     let (q, _, u, _, mb, _) = eval_endpoint(&mc.ep1, bodies);
     let axis = normalize3(col0(&r));
     if ma + mb <= 0. || non_zero_vec3(cross3(axis, w)) { return; }
-    let station = dot3(sub3(q, p), axis);
     let (lo, hi) = (lower_limit.min(upper_limit), lower_limit.max(upper_limit));
+    let station = rail_station(p, q, axis, lo, hi);
     let rate = dot3(sub3(u, v), axis);
     // A rotated axis or subtraction of world positions can put a
     // projected stop a few ulps inside the rail on the next substep.
@@ -280,9 +294,9 @@ pub(super) fn impact(
     }
     let delta = sub3(q, p);
     let speed = sub3(u, v);
-    let station = dot3(delta, axis);
     let rate = dot3(speed, axis);
     let (lo, hi) = (lower_limit.min(upper_limit), lower_limit.max(upper_limit));
+    let station = rail_station(p, q, axis, lo, hi);
     let (target, outgoing) = rebound(station, rate, h, (lo, hi, e), BOUNCE_VELOCITY_THRESHOLD)?;
     let end = add3(delta, scale3(speed, h));
     Some(rod::Impact {
