@@ -313,7 +313,10 @@ impl Piece<'_> {
 }
 
 fn finite_frame(value: &Json) -> mlua::Result<CFrameValue> {
-    let frame = read_frame(value)?;
+    finite_position(read_frame(value)?)
+}
+
+fn finite_position(frame: CFrameValue) -> mlua::Result<CFrameValue> {
     if frame.position.iter().any(|v| v.abs() > f32::MAX as f64) {
         return Err(err(
             "spatial query CFrame must fit finite Vector3 coordinates",
@@ -441,7 +444,7 @@ impl Body {
         work: &mut usize,
     ) -> mlua::Result<Self> {
         charge(work, 1)?;
-        let frame = finite_frame(&world::get_property(ctx, id, "CFrame")?)?;
+        let frame = finite_position(current_part_frame(&ctx.borrow(), id, true)?)?;
         let original_size = point(&world::get_property(ctx, id, "Size")?)?;
         let actual_frame = pose.unwrap_or_else(|| frame.clone());
         let actual_size = size.unwrap_or(original_size);
@@ -596,7 +599,7 @@ impl Body {
     ) -> mlua::Result<Self> {
         match Self::load(ctx, id, pose.clone(), size, work) {
             Err(e) if e.to_string().contains("collision geometry is unavailable") => {
-                let frame = finite_frame(&world::get_property(ctx, id, "CFrame")?)?;
+                let frame = finite_position(current_part_frame(&ctx.borrow(), id, true)?)?;
                 let actual_frame = pose.unwrap_or(frame);
                 let actual_size = match size {
                     Some(s) => s,

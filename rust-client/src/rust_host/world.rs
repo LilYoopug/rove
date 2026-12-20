@@ -7008,7 +7008,10 @@ pub(super) fn latest_wire_alias(key: &str, class: &str) -> Option<&'static str> 
 }
 
 pub fn get_property_revision(ctx: &WorldRef, id: &str, key: &str) -> Option<u64> {
-    let world = ctx.borrow();
+    property_revision_in(&ctx.borrow(), id, key)
+}
+
+pub(super) fn property_revision_in(world: &World, id: &str, key: &str) -> Option<u64> {
     let entry = world.nodes.entry(id)?;
     let data = entry_local_data(entry);
     if let Some(wire) = latest_wire_alias(key, entry.class_name()) {

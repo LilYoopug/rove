@@ -180,6 +180,46 @@ fn local_physical_edits_make_mass_property_and_method_agree() {
     }
 }
 #[test]
+fn spatial_queries_track_partial_pose_changes_after_cache_warmup() {
+    for shared in [false, true] {
+        let mut p = part("p", 10.);
+        p["properties"]["Size"] = json!({"$vector3":[6,2,2]});
+        p["properties"]["CanQuery"] = json!(true);
+        p["properties"]["CanCollide"] = json!(true);
+        let mut h = Harness::new(shared, vec![p]);
+        let sample = r#"
+            local hit = workspace:Raycast(Vector3.zero,Vector3.new(40,0,0))
+            local center = CFrame.new(18,0,0)
+            local box = workspace:GetPartBoundsInBox(center,Vector3.one)
+            local sphere = workspace:GetPartBoundsInRadius(center.Position,0.5)
+            return hit and hit.Distance, #box, #sphere, workspace.p:GetClosestPointOnSurface(Vector3.zero).X
+        "#;
+        assert_eq!(h.run(sample), json!([7.,0.,0.,7.]));
+        let detailed = r#"
+            local probe = Instance.new("Part")
+            probe.Anchored = true
+            probe.Size = Vector3.one
+            probe.Position = Vector3.new(18,0,0)
+            probe.Parent = workspace
+            local count = #workspace:GetPartsInPart(probe)
+            local reverse = #workspace:GetPartsInPart(workspace.p)
+            probe.Position = Vector3.zero
+            local hit = workspace:Shapecast(probe,Vector3.new(40,0,0))
+            probe:Destroy()
+            return count, reverse, hit and hit.Distance
+        "#;
+        h.update("p", json!({"Position":{"$vector3":[20,0,0]}}));
+        assert_eq!(h.run(sample), json!([17.,1.,1.,17.]));
+        assert_eq!(h.run(detailed), json!([1.,1.,16.5]));
+        h.update("p", json!({"Orientation":{"$vector3":[0,90,0]}}));
+        assert_eq!(h.run(sample), json!([19.,0.,0.,19.]));
+        assert_eq!(h.run(detailed), json!([0.,0.,18.5]));
+        h.update("p", json!({"CFrame":frame(10.)}));
+        assert_eq!(h.run(sample), json!([7.,0.,0.,7.]));
+    }
+}
+
+#[test]
 fn newer_partial_pose_updates_preserve_the_other_mass_frame_component() {
     for shared in [false, true] {
         let mut p = part("p", 10.);

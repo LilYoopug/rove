@@ -2185,7 +2185,7 @@ impl RayCache {
         } else {
             world.nodes.with_node(id, |node| read_node_size_and_frame(world, node, class_name)).flatten()
         };
-        let Some((size, pos, rot, is_identity)) = parsed else {
+        let Some((size, pos, rot, is_identity)) = spatial_pose(world, id, parsed) else {
             return fallback;
         };
         let half = [size[0] * 0.5, size[1] * 0.5, size[2] * 0.5];
@@ -2526,6 +2526,19 @@ fn parse_shape_json(v: &Json, mode: ShapeMode) -> Option<i64> {
         ShapeMode::Lenient => Some(crate::collision_world::ShapeKind::part_type(v).unwrap_or(1)),
         ShapeMode::Strict => crate::collision_world::ShapeKind::part_type(v),
     }
+}
+
+type SpatialPose = ([f64; 3], [f64; 3], [f64; 9], bool);
+
+// Correct the bounds before culling: the exact query never sees candidates
+// discarded by a stale box. Keep packed reads for ordinary full poses.
+fn spatial_pose(w: &world::World, id: &str, parsed: Option<SpatialPose>) -> Option<SpatialPose> {
+    let (size, _, _, _) = parsed?;
+    if pose_components(w, id, true) == (false, false) {
+        return parsed;
+    }
+    let frame = current_part_frame(w, id, true).ok()?;
+    Some((size, frame.position, frame.rotation, frame.rotation == IDENTITY_ROT))
 }
 
 fn read_projected_size_and_frame(
@@ -2897,7 +2910,7 @@ fn fast_cull_part(
             .flatten()
     };
 
-    let Some((size, pos, rot, is_identity)) = parsed else {
+    let Some((size, pos, rot, is_identity)) = spatial_pose(world, id, parsed) else {
         return FastCull::Fallback;
     };
 
@@ -3824,7 +3837,7 @@ fn cast_ray_rows<'a>(
                 }
 
                 let size = point(&world::get_property_from_world(world, id, "Size")?)?;
-                let frame = read_frame(&world::get_property_from_world(world, id, "CFrame")?)?;
+                let frame = current_part_frame(world, id, true)?;
                 let half = [size[0] * 0.5, size[1] * 0.5, size[2] * 0.5];
                 if part_class == PartClass::TriangleMesh {
                     let fidelity = FixedGeometry::ray_fidelity(ctx, id);
@@ -4257,7 +4270,7 @@ pub(crate) fn ladder_cuts(
             let (pos,rot) = if displaced || row.flags & PREP_POSE != 0 {
                 (pos,rot)
             } else {
-                let frame = read_frame(&world::get_property_from_world(&world, &row.id, "CFrame")?)?;
+                let frame = current_part_frame(&world, &row.id, true)?;
                 let half = scale3(point(&world::get_property_from_world(&world,&row.id,"Size")?)?,0.5);
                 if !bounds.overlaps_center_extents(frame.position, obb_world_extents(&frame.rotation,half,false)) {
                     return Ok(true);
@@ -4387,7 +4400,7 @@ pub(crate) fn sensor_rays<'a>(
                 let (old_pos, old_rot) = if row.flags & PREP_POSE != 0 {
                     (row.pos, row.rotation())
                 } else {
-                    let frame = read_frame(&world::get_property_from_world(&world, pose.id, "CFrame")?)?;
+                    let frame = current_part_frame(&world, pose.id, true)?;
                     (frame.position, frame.rotation)
                 };
                 let into_old = |v| rotate(old_rot, mul_t(pose.rot, v));
@@ -5800,7 +5813,7 @@ fn overlap_query(
                             }
                             let s = point(&world::get_property_from_world(&world, id, "Size")?)?;
                             let part_cf =
-                                read_frame(&world::get_property_from_world(&world, id, "CFrame")?)?;
+                                current_part_frame(&world, id, true)?;
                             if sphere_box(
                                 center,
                                 eff_r,
@@ -5896,7 +5909,7 @@ fn overlap_query(
                             }
                             let s = point(&world::get_property_from_world(&world, id, "Size")?)?;
                             let part_cf =
-                                read_frame(&world::get_property_from_world(&world, id, "CFrame")?)?;
+                                current_part_frame(&world, id, true)?;
                             if boxes_overlap(
                                 &shape,
                                 ah,
@@ -6085,7 +6098,7 @@ fn region_query(
                             continue;
                         }
                         let s = point(&world::get_property_from_world(&world, id, "Size")?)?;
-                        let cf = read_frame(&world::get_property_from_world(&world, id, "CFrame")?)?;
+                        let cf = current_part_frame(&world, id, true)?;
                         let ext = obb_world_extents(
                             &cf.rotation,
                             [s[0] * 0.5, s[1] * 0.5, s[2] * 0.5],
@@ -6189,11 +6202,12 @@ fn nearest_part_point(ctx:&WorldRef,id:&str,p:[f64;3])->mlua::Result<[f64;3]> {
     }
     let shape = read_part_shape_fast(&ctx.borrow(), id, part_class, ShapeMode::Strict)
         .ok_or_else(|| err("unsupported primitive Shape"))?;
+    let projected = spatial_pose(&ctx.borrow(), id, projected);
     let (size, frame) = if let Some((size, pos, rot, _)) = projected {
         (size, CFrameValue::new(pos, orthonormal_rotation(rot)))
     } else {
         (point(&world::get_property(ctx, id, "Size")?)?,
-         read_frame(&world::get_property(ctx, id, "CFrame")?)?)
+         current_part_frame(&ctx.borrow(), id, true)?)
     };
     let d = [
         p[0] - frame.position[0],
@@ -6385,28 +6399,33 @@ fn mass_local_center(ctx: &WorldRef, id: &str) -> mlua::Result<[f64; 3]> {
 }
 
 fn mass_frame(ctx: &WorldRef, id: &str, need_rotation: bool) -> mlua::Result<CFrameValue> {
-    let base = world::get_property(ctx, id, "CFrame");
+    current_part_frame(&ctx.borrow(), id, need_rotation)
+}
+
+fn pose_components(w: &world::World, id: &str, need_rotation: bool) -> (bool, bool) {
+    let data = world::local_data(w, id);
+    let projected = w.nodes.projected(id);
+    let newer = |key| super::movement::independent_part_alias(data, projected, key);
+    (newer("Position"), need_rotation && (newer("Orientation") || newer("Rotation")))
+}
+
+fn current_part_frame(w: &world::World, id: &str, need_rotation: bool) -> mlua::Result<CFrameValue> {
+    let base = world::get_property_from_world(w, id, "CFrame");
     let mut frame = match &base {
         Ok(value) => {
             let mut frame = read_frame(value)?;
             // Use the same component precedence as the part property reader.
             // Keep a full matrix intact unless newer angles actually arrived.
-            let (position, angles) = {
-                let w = ctx.borrow();
-                let data = world::local_data(&w, id);
-                let projected = w.nodes.projected(id);
-                let newer = |key| super::movement::independent_part_alias(data, projected, key);
-                (newer("Position"), need_rotation && (newer("Orientation") || newer("Rotation")))
-            };
+            let (position, angles) = pose_components(w, id, need_rotation);
             if position {
                 frame.position = part_velocity::motion_vector(
-                    &world::get_property(ctx, id, "Position")?, "Position")?;
+                    &world::get_property_from_world(w, id, "Position")?, "Position")?;
             }
             if !angles { return Ok(frame); }
             frame
         }
         Err(_) => {
-            let position = world::get_property(ctx, id, "Position")?;
+            let position = world::get_property_from_world(w, id, "Position")?;
             let position = part_velocity::motion_vector(&position, "Position")?;
             CFrameValue::new(position, [1.,0.,0.,0.,1.,0.,0.,0.,1.])
         }
@@ -6417,13 +6436,13 @@ fn mass_frame(ctx: &WorldRef, id: &str, need_rotation: bool) -> mlua::Result<CFr
     }
     // Partial observations may carry Euler angles instead of a matrix.
     // Orientation uses YXZ, Rotation uses XYZ. Prefer the newest report.
-    let revision = |key| world::get_property_revision(ctx, id, key).unwrap_or(0);
+    let revision = |key| world::property_revision_in(w, id, key).unwrap_or(0);
     let mut keys = ["Orientation", "Rotation"];
     if revision(keys[1]) > revision(keys[0]) {
         keys.swap(0, 1);
     }
     for key in keys {
-        let Ok(value) = world::get_property(ctx, id, key) else { continue };
+        let Ok(value) = world::get_property_from_world(w, id, key) else { continue };
         if value.is_null() { continue; }
         let [x,y,z] = part_velocity::motion_vector(&value, key)?.map(f64::to_radians);
         let rotation = super::cframe::euler(x, y, z, key == "Orientation")?.rotation;
