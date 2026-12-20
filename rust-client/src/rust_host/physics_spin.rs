@@ -929,7 +929,7 @@ fn owned_flight(start: &crate::owned_part_poses::PartFrame, end: [f64;3], size: 
 
 type PairSweep<'a> = (&'a [(crate::owned_part_poses::PartFrame,[f64;3],f64)],[f64;3],i64,SpinGeometry<'a>,Option<&'a geometry::FixedGeometry>);
 pub(crate) fn owned_pair_hit(a: PairSweep<'_>, b: PairSweep<'_>)
-    -> Option<(f64,[f64;3],[f64;3])> {
+    -> Option<(f64,[f64;3],Option<[f64;3]>,[f64;3])> {
     // Merge the two timelines. A wall bounce can reverse either trajectory
     // midway through a flight of the other body, including its free spin.
     let radius = (len3(a.1)+len3(b.1))*0.5+2.*(len3(a.3.0)+len3(b.3.0))+1e-5;
@@ -954,7 +954,20 @@ pub(crate) fn owned_pair_hit(a: PairSweep<'_>, b: PairSweep<'_>)
                 _=>cast_contact(p,q,dt,true,true),
             };
             if let Ok(Some((time,face))) = hit {
-                return Some((start+time,face.point,face.normal));
+                // A tilted roller has different closing speeds at the two
+                // ends. Sample the axle at impact, not at the start of the
+                // frame: either body may already have bounced off a wall.
+                if face.length > 1e-7 && a.4.is_none() && b.4.is_none() {
+                    let (left,wa) = p.sample(time,&mut SpinCursor::default());
+                    let (right,wb) = q.sample(time,&mut SpinCursor::default());
+                    if let Some([first,last]) = round::barrel_ends(&left,&right,face) {
+                        let tilt = cross3(sub3(wa,wb),sub3(last,first));
+                        if dot3(tilt,face.normal).abs() > 1e-9 {
+                            return Some((start+time,first,Some(last),face.normal));
+                        }
+                    }
+                }
+                return Some((start+time,face.point,None,face.normal));
             }
         }
         if ea<=eb { ta=ea; pa=left.next()?; }
@@ -2452,7 +2465,10 @@ fn cast_contact(a: Flight, b: Flight, limit: f64, check_edges: bool, resolve_edg
                         }
                         if count>0 {
                             let point = if resolve_edge { scale3(sum,1./count as f64) } else { face.point };
-                            return Ok(Some((time,summaries::Face { point,..face })));
+                            // A resolved tip is already the point of impact,
+                            // not the midpoint of a segment.
+                            let length = if resolve_edge { 0. } else { face.length };
+                            return Ok(Some((time,summaries::Face { point,length,..face })));
                         }
                     }
                     // A rebounding tip can be moving away while the opposite

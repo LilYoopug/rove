@@ -88,18 +88,20 @@ pub(super) fn barrel_contact(a: &geometry::PosedPrimitive, b: &geometry::PosedPr
     }
 }
 
-// A capsule's straight side runs along local Y. Only the part of that
-// line clipped to the other face can carry pressure.
+// Only the part of the axle clipped to the other face carries pressure.
 pub(super) fn barrel_ends(
     a: &geometry::PosedPrimitive, b: &geometry::PosedPrimitive, face: summaries::Face,
 ) -> Option<[[f64; 3]; 2]> {
     if face.length <= 1e-7 { return None; }
-    let cap = match (a.shape, b.shape) {
-        (5, 1) => a,
-        (1, 5) => b,
+    let axis = match (a.shape, b.shape) {
+        (5, 1) => col1(&a.rotation),
+        (1, 5) => col1(&b.rotation),
+        (2, _) => col0(&a.rotation),
+        (_, 2) => col0(&b.rotation),
         _ => return None,
     };
-    let edge = scale3(normalize3(col1(&cap.rotation)), face.length * 0.5);
+    if dot3(axis,face.normal).abs() > 2e-6 { return None; }
+    let edge = scale3(normalize3(axis), face.length * 0.5);
     Some([sub3(face.point, edge), add3(face.point, edge)])
 }
 
