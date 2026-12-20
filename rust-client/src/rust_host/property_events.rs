@@ -864,6 +864,38 @@ fn prepare_where<'a>(
             .get("CFrame")
             .copied()
             .filter(|_| received && is_basepart);
+        let mut derived_frame = None;
+        if received && is_basepart && (received_frame.is_some()
+            || fields.keys().any(|k| matches!(*k, "Position" | "Orientation" | "Rotation")))
+            && !physics_silent(action, "CFrame")
+        {
+            // A prior receipt may have changed only part of the frame. Seed
+            // from the public pose once, then compare each intermediate edit.
+            if !values.contains_key("CFrame") && (received_frame.is_none()
+                || geometry::pose_components(&ctx.borrow(), id, true) != (false, false))
+            {
+                let baseline = if let Some(node) = created.get(id) {
+                    node["properties"].get("CFrame").cloned()
+                } else {
+                    geometry::current_part_frame(&ctx.borrow(), id, true).ok()
+                        .map(|cf| super::movement::encode_frame(&cf))
+                };
+                if let Some(cf) = baseline {
+                    remember_motion(values, "CFrame", cf);
+                }
+            }
+            if received_frame.is_none() {
+                if let Some(old) = values.get("CFrame").and_then(Option::as_deref) {
+                    if let Some(next) = edit_frame(old, &fields) {
+                        if !property_equal("CFrame", old, &next) {
+                            changes.push(Change { id: id.to_owned(), key: "CFrame".into(), value: None });
+                        }
+                        derived_frame = Some(next);
+                    }
+                }
+            }
+        }
+        let received_frame = received_frame.or(derived_frame.as_ref());
         let mut public_aliases = BTreeMap::new();
         for key in fields.keys() {
             if !received && *key == "CollisionGroupId" { continue; }
@@ -964,6 +996,9 @@ fn prepare_where<'a>(
                 }
                 *old = next.map(Cow::Owned);
             }
+        }
+        if let Some(frame) = derived_frame {
+            values.insert("CFrame".into(), Some(Cow::Owned(frame)));
         }
         for (public, wire) in public_aliases {
             let table = std::cell::OnceCell::new();
@@ -1106,6 +1141,24 @@ fn prepare_where<'a>(
         }
     }
     receipt
+}
+
+fn edit_frame(previous: &Json, fields: &BTreeMap<&str, &Json>) -> Option<Json> {
+    let mut frame = super::movement::cframe_from_json(previous).ok()?;
+    if let Some(value) = fields.get("Position") {
+        let xyz = value.get("$vector3")?.as_array()?;
+        if xyz.len() != 3 { return None; }
+        for (component, value) in frame.position.iter_mut().zip(xyz) {
+            *component = value.as_f64().filter(|v| v.is_finite() && v.abs() <= f32::MAX as f64)?;
+        }
+    }
+    for key in ["Orientation", "Rotation"] {
+        if let Some(value) = fields.get(key) {
+            frame.rotation = geometry::part_angle_rotation(value, key).ok()?;
+            break;
+        }
+    }
+    Some(super::movement::encode_frame(&frame))
 }
 
 fn remember_motion(values: &mut HashMap<String, Option<Cow<'_, Json>>>, key: &str, value: Json) {

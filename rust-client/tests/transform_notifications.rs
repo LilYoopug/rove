@@ -99,6 +99,26 @@ fn intermediate_transforms_notify_root_and_actor_even_when_final_pose_is_unchang
     assert_eq!(counts(&mut vm), json!([3., 3., 2., 2., 3., 3., 2., 2.]));
 }
 #[test]
+fn component_updates_notify_derived_frames_once_in_root_and_actor() {
+    let mut vm = fixture();
+    call(&mut vm, json!({"op":"update","timeout_ms":100,"delta":{
+        "version":1,"delta":true,"sequence":3,"actions":[
+            {"kind":"set","id":"p","sequence":1,"fields":{"Position":{"$vector3":[4,0,0]}}},
+            {"kind":"set","id":"p","sequence":2,"fields":{"Orientation":{"$vector3":[0,90,0]}}},
+            {"kind":"set","id":"p","sequence":3,"fields":{"Rotation":{"$vector3":[0,90,0]}}}
+        ]}}));
+    settle(&mut vm);
+    assert_eq!(counts(&mut vm), json!([2.,1.,1.,1.,2.,1.,1.,1.]));
+    call(&mut vm, json!({"op":"update","timeout_ms":100,"delta":{
+        "version":1,"delta":true,"sequence":5,"actions":[
+            {"kind":"set","id":"p","sequence":4,"fields":{"CFrame":frame(4.,true)}},
+            {"kind":"set","id":"p","sequence":5,"fields":{"Position":{"$vector3":[0,0,0]},"Rotation":{"$vector3":[0,0,0]}}}
+        ]}}));
+    settle(&mut vm);
+    assert_eq!(counts(&mut vm), json!([3.,2.,2.,2.,3.,2.,2.,2.]));
+}
+
+#[test]
 fn received_translation_notifies_position_in_actor_without_rotation_events() {
     let mut vm = fixture();
     call(
