@@ -8795,9 +8795,21 @@ pub fn create_internal_node(
 /// Recreate the two local engine singletons without adding a server service or
 /// producing a script-visible create mutation.
 pub fn ensure_engine_global_node(lua: &Lua, ctx: &WorldRef, class: &str) -> mlua::Result<Value> {
+    let global = engine_singleton(lua, ctx, class, None)?;
+    if class == "GlobalSettings" {
+        for service in ["NetworkSettings", "TaskScheduler"] {
+            engine_singleton(lua, ctx, service, Some("local:engine:GlobalSettings"))?;
+        }
+    }
+    Ok(global)
+}
+
+fn engine_singleton(lua: &Lua, ctx: &WorldRef, class: &str, parent: Option<&str>) -> mlua::Result<Value> {
     let id = match class {
         "GlobalSettings" => "local:engine:GlobalSettings",
         "PluginManager" => "local:engine:PluginManager",
+        "NetworkSettings" if parent.is_some() => "local:engine:NetworkSettings",
+        "TaskScheduler" if parent.is_some() => "local:engine:TaskScheduler",
         _ => {
             return Err(mlua::Error::RuntimeError(
                 "class is not an engine global singleton".into(),
@@ -8817,22 +8829,41 @@ pub fn ensure_engine_global_node(lua: &Lua, ctx: &WorldRef, class: &str) -> mlua
             if !world.nodes.contains_key(id) {
                 world.record_order(id);
             }
+            let mut properties = JsonMap::from_iter([("Archivable".into(), json!(true))]);
+            match class {
+                "TaskScheduler" => {
+                    // Rove schedules each VM on a single execution lane.
+                    properties.insert("ThreadPoolSize".into(), json!(1));
+                    properties.insert("ThreadPoolConfig".into(),
+                        json!({"$enum":{"type":"ThreadPoolConfig","name":"Auto","value":0}}));
+                }
+                "NetworkSettings" => {
+                    for key in ["HttpProxyEnabled", "PrintJoinSizeBreakdown", "PrintPhysicsErrors",
+                        "PrintStreamInstanceQuota", "RandomizeJoinInstanceOrder", "RenderStreamedRegions",
+                        "ShowActiveAnimationAsset"] {
+                        properties.insert(key.into(), json!(false));
+                    }
+                    properties.insert("HttpProxyURL".into(), json!(""));
+                    properties.insert("IncomingReplicationLag".into(), json!(0.0));
+                }
+                _ => {}
+            }
             world.nodes.insert(
                 id.to_owned(),
                 Node {
                     id: id.to_owned(),
                     class_name: class.to_owned(),
-                    name: service_default_name(class).to_owned(),
-                    parent: None,
+                    name: if class == "NetworkSettings" { "Network" } else { service_default_name(class) }.to_owned(),
+                    parent: parent.map(str::to_owned),
                     destroyed: false,
-                    parent_locked: false,
+                    parent_locked: parent.is_some(),
                     server_owned: false,
                     received_creation_complete: false,
                     attributes_known: true,
                     collection_tags_known: true,
                     projected: None,
                     data: crate::rust_host::world::NodeData {
-                        properties: JsonMap::new().into(),
+                        properties: properties.into(),
                         local_overrides: Default::default(),
                         attributes: JsonMap::new().into(),
                         revisions: Default::default(),
@@ -12872,6 +12903,12 @@ fn get_service_member(lua: &Lua, this: &InstanceHandle, name: String) -> mlua::R
             },
         )
     };
+    if receiver_class == "GlobalSettings" {
+        return match name.as_str() {
+            "NetworkSettings" | "TaskScheduler" => engine_singleton(lua, &ctx, &name, Some(&this.id)),
+            _ => Err(mlua::Error::runtime("unknown global settings service")),
+        };
+    }
     if receiver_is_settings {
         if name != "UserGameSettings" {
             return Err(mlua::Error::RuntimeError(
@@ -12942,6 +12979,13 @@ fn locked_service_hidden(lua: &Lua, name: &str) -> bool {
 /// `FindService` on a service provider.
 fn find_service_member(lua: &Lua, this: &InstanceHandle, name: String) -> mlua::Result<Value> {
     let ctx = this.ctx()?;
+    if ctx.borrow().nodes.class_name(&this.id) == Some("GlobalSettings") {
+        let id = ctx.borrow().first_child_of_class(&this.id, &name);
+        return match id {
+            Some(id) => instance(lua, &ctx, &id),
+            None => Ok(Value::Nil),
+        };
+    }
     let (receiver_is_game, receiver_is_settings, mapped, local_id) = {
         let world = ctx.borrow();
         let receiver_class = world.nodes.class_name(&this.id).ok_or_else(|| {
