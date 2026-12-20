@@ -11460,6 +11460,46 @@ fn universal_joint_keeps_offset_pivot_and_oblique_cone_together() {
 }
 
 #[test]
+fn turning_support_preserves_hinge_and_socket_travel_after_twist_impact() {
+    run(r#"
+        p.Anchored=true
+        local w=v(0,0,24)
+        p.AssemblyAngularVelocity=w
+        local q,b=body(0)
+        for _,cls in {"HingeConstraint","BallSocketConstraint"} do
+            local j=Instance.new(cls,workspace)
+            j.LimitsEnabled,j.Restitution=true,.5
+            if cls=="HingeConstraint" then
+                j.LowerAngle,j.UpperAngle=-5,5
+            else
+                j.UpperAngle,j.TwistLimitsEnabled=0,true
+                j.TwistLowerAngle,j.TwistUpperAngle=-5,5
+            end
+            for _,reverse in {false,true} do
+                j.Attachment0,j.Attachment1=if reverse then b else a,if reverse then a else b
+                for _,offset in {0,10} do
+                    b.Position=v(0,0,offset)
+                    for _,sign in {-1,1} do
+                        q.CFrame=p.CFrame*CFrame.new(0,0,-offset)
+                        local rate=sign*math.rad(10)*60
+                        q.AssemblyAngularVelocity=w+v(rate,0,0)
+                        q.AssemblyLinearVelocity=q.AssemblyAngularVelocity:Cross(q.Position-p.Position)
+                        workspace:StepPhysics(1/60,{q})
+                        local support=CFrame.Angles(0,0,w.Z/60)
+                        local pose=support*CFrame.Angles(sign*math.rad(2.5),0,0)
+                        near(b.WorldSecondaryAxis,pose.UpVector,cls.." rebound phase")
+                        near(q.AssemblyAngularVelocity,w-support.RightVector*rate*.5,cls.." rebound rate")
+                        near(q.Position,p.Position-pose*b.Position,"arm position")
+                        near(q:GetVelocityAtPosition(b.WorldPosition),Vector3.zero,"pin velocity")
+                    end
+                end
+            end
+            j:Destroy()
+        end
+    "#);
+}
+
+#[test]
 fn socket_step_transports_free_twist_with_turning_support() {
     run(r#"
         p.Anchored=true
