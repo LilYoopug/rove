@@ -265,9 +265,38 @@ fn solver_steps(ctx: &world::WorldRef, dt: f64) -> usize {
 fn motion_bucket(body: &SimulatedAssembly, gravity: f64) -> usize {
     let [x,y,z] = body.half_size;
     let width = (2. * x.min(y).min(z)).max(0.1);
-    let demand = dot3(body.ang_vel, body.ang_vel)
-        .max(dot3(body.lin_vel, body.lin_vel) / (width * width))
-        .max(gravity / width);
+    let mut demand = dot3(body.ang_vel, body.ang_vel)
+        .max(dot3(body.lin_vel, body.lin_vel) / (width * width));
+    if demand > 120.*120. { return 2; }
+    let gravity = if body.humanoid_flying { 0. } else { gravity };
+    if body.movers.is_empty() {
+        demand = demand.max(gravity / width);
+    } else {
+        // Sum loads in world space before estimating acceleration. Opposing
+        // forces can cancel translation but still produce an angular couple.
+        let mut force = [0.; 3];
+        let mut torque = [0.; 3];
+        for mover in &body.movers {
+            match mover {
+                MoverSpec::Force { force: f, frame, location } => {
+                    let f = mul_mat_vec(&frame.basis(&body.rot), *f);
+                    force = add3(force, f);
+                    if let (Some(point), Some(mass)) = (location, &body.inertia) {
+                        let arm = mul_mat_vec(&body.rot, sub3(*point, mass.center));
+                        torque = add3(torque, cross3(arm, f));
+                    }
+                }
+                MoverSpec::Torque { torque: t, frame } => {
+                    torque = add3(torque, mul_mat_vec(&frame.basis(&body.rot), *t));
+                }
+                _ => {}
+            }
+        }
+        let mut acceleration = scale3(force, body.mass.recip());
+        acceleration[1] -= gravity;
+        demand = demand.max(len3(acceleration) / width);
+        if torque != [0.; 3] { demand = demand.max(len3(body.spin(torque))); }
+    }
     if demand > 120.*120. { 2 } else if demand > 60.*60. { 1 } else { 0 }
 }
 

@@ -4103,6 +4103,64 @@ fn unrestricted_rails_carry_only_transverse_motion_through_frame_end() {
 }
 
 #[test]
+fn adaptive_stepping_uses_net_force_and_torque_before_launch() {
+    let (lua,ctx,_) = tests::setup_world(Vec::new());
+    world::set_engine_property(&ctx,"ws","PhysicsSteppingMethod",
+        serde_json::json!({"$enum":{"type":"PhysicsSteppingMethod","value":2}}),None).unwrap();
+    lua.load(r#"
+        workspace.Gravity = 144
+        local parts = {}
+        for i,accel in {0,7200,18000,0,0} do
+            local p = Instance.new("Part",workspace)
+            p.Size,p.CanCollide = Vector3.one,false
+            p.Position = Vector3.new(i*20,50,0)
+            local mass = p:GetMass()
+            if i == 5 then
+                for _,sign in {-1,1} do
+                    local t = Instance.new("BodyThrust",p)
+                    t.Location = Vector3.xAxis*(sign*.5)
+                    t.Force = Vector3.zAxis*(-sign*mass*18000/6)
+                end
+            elseif i == 4 then
+                local torque = Instance.new("Torque",p)
+                torque.Attachment0 = Instance.new("Attachment",p)
+                torque.RelativeTo = Enum.ActuatorRelativeTo.World
+                torque.Torque = Vector3.yAxis*(mass*18000/6)
+            else
+                for _,a in {18000,accel-18000} do
+                    Instance.new("BodyForce",p).Force = Vector3.xAxis*(a*mass)
+                end
+            end
+            parts[i] = p
+        end
+        workspace:StepPhysics(1/60)
+        for i,steps in {1,2,4,4,4} do
+            local p = parts[i]
+            local drop = 144/3600*(steps+1)/(2*steps)
+            assert(math.abs(p.Position.Y-(50-drop))<.0001,i.." drop "..tostring(50-p.Position.Y))
+        end
+        assert(math.abs(parts[2].Position.X-41.5)<.001)
+        assert(math.abs(parts[3].Position.X-63.125)<.001)
+        assert(math.abs(parts[4].AssemblyAngularVelocity.Y-300)<.01)
+        assert(math.abs(parts[5].AssemblyAngularVelocity.Y-300)<.01)
+        assert(math.abs(parts[5].Position.X-100)<.001)
+        -- A faster neighbor would also refine the shared collision clock.
+        -- Repeat each torque launch by itself to check its own rate choice.
+        for i=1,3 do parts[i]:Destroy() end
+        for i=4,5 do
+            local p = parts[i]
+            if i == 4 then parts[5].Parent = nil else p.Parent = workspace end
+            p.CFrame = CFrame.new(0,50,0)
+            p.AssemblyLinearVelocity = Vector3.zero
+            p.AssemblyAngularVelocity = Vector3.zero
+            workspace:StepPhysics(1/60)
+            assert(math.abs(p.Position.Y-49.975)<.0001,"isolated torque "..i)
+            p:Destroy()
+        end
+    "#).exec().unwrap();
+}
+
+#[test]
 fn adaptive_stepping_separates_fast_spin_from_quiet_free_fall() {
     let (lua,ctx,_) = tests::setup_world(Vec::new());
     world::set_engine_property(&ctx,"ws","PhysicsSteppingMethod",
