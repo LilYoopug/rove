@@ -526,6 +526,12 @@ fn curve_evaluator_preserves_steps_and_cubic_motion_between_preview_frames() {
         assert(before.Head.X==0 and before.JawDrop==0, tostring(before.Head.X))
         assert(ev:Sample(1).Head.X==1 and ev:Sample(1).JawDrop==1)
         assert(math.abs(ev:Sample(1/60).Head.Y-expected)<1e-6)
+        local seq=game:GetService("KeyframeSequenceProvider"):GetKeyframeSequenceAsync(id)
+        local replay=provider:GetClipEvaluatorAsync(provider:RegisterAnimationClip(seq))
+        local held=replay:Sample(.999)
+        assert(held.Head.X==0,"early step: "..tostring(held.Head.X))
+        assert(held.Head.Y>9.99 and held.JawDrop==0)
+        assert(replay:Sample(1).Head.X==1)
         completed=true
     "#);
     finish(&lua,&ctx,&scheduler);

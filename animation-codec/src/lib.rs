@@ -416,7 +416,7 @@ pub const CURVE_TREE: &str = "curve_tree";
 /// All authored times are retained separately, including the ends of holds.
 pub fn motion_runs<T>(
     spans: &mut Vec<(f64, f64)>, keys: &[T],
-    time: impl Fn(&T) -> f64, moving: impl Fn(&T, &T) -> bool,
+    time: impl Fn(&T) -> f64, mut moving: impl FnMut(&T, &T) -> bool,
 ) {
     let mut start = None;
     for pair in keys.windows(2) {
@@ -436,26 +436,55 @@ pub fn scalar_moves(a: f64, b: f64, cubic: bool, outgoing: f64, incoming: f64) -
     a != b || (cubic && (outgoing != 0. || incoming != 0.))
 }
 
-/// A pose has only one easing style for all axes. Hold it only when at
-/// least one axis steps and none of the other axes are interpolating.
+// A pose shares one easing style across all axes. For mixed motion, hold
+// only the final float timestamp before a jump, leaving other axes free.
+fn before_jump(t: f64) -> f64 {
+    (t as f32).next_down() as f64
+}
+
+pub fn guard_jumps(times: &mut Vec<f64>, mut jumps: Vec<f64>, budget: usize,
+    mixed: impl Fn(f64) -> bool) {
+    if jumps.is_empty() || times.len() >= budget { return; }
+    jumps.sort_unstable_by(f64::total_cmp);
+    jumps.dedup();
+    let mut guards = Vec::new();
+    for jump in jumps {
+        let at = before_jump(jump);
+        let Ok(i) = times.binary_search_by(|t| t.total_cmp(&jump)) else { continue };
+        if i > 0 && at > times[i-1] && mixed(at) {
+            guards.push(at);
+            if times.len() + guards.len() >= budget { break; }
+        }
+    }
+    if !guards.is_empty() {
+        times.extend(guards);
+        times.sort_unstable_by(f64::total_cmp);
+    }
+}
+
 #[derive(Default)]
 pub struct PoseMotion {
     step: bool,
+    jumping: bool,
     smooth: bool,
 }
 impl PoseMotion {
     pub fn include<T>(&mut self, keys: &[T], at: f64, time: impl Fn(&T)->f64,
         step: impl Fn(&T)->bool, changes: impl Fn(&T,&T)->bool) {
-        if self.smooth || keys.len() < 2 { return; }
+        if (self.smooth && self.jumping) || keys.len() < 2 { return; }
         let end = keys.partition_point(|k| time(k) <= at);
         if end == 0 || end == keys.len() { return; }
         let a = &keys[end-1];
         if changes(a,&keys[end]) {
-            if step(a) { self.step = true; } else { self.smooth = true; }
+            if step(a) {
+                self.step = true;
+                self.jumping |= at >= before_jump(time(&keys[end]));
+            } else { self.smooth = true; }
         }
     }
 
-    pub fn constant(&self) -> bool { self.step && !self.smooth }
+    pub fn mixed_jump(&self) -> bool { self.smooth && self.jumping }
+    pub fn constant(&self) -> bool { self.jumping || (self.step && !self.smooth) }
 }
 pub use curves::{decode_rotation_keys, RotationKey};
 
@@ -764,6 +793,16 @@ mod curves {
         rotation: [Vec<Key>; 3],
         order: u32,
     }
+    impl Channel {
+        fn motion(&self, t: f64) -> PoseMotion {
+            let mut motion = PoseMotion::default();
+            for axis in self.position.iter().chain(self.rotation.iter().filter(|_| self.quaternion.is_empty())) {
+                motion.include(axis,t,|k| k.time,|k| k.mode==0,scalar_changes);
+            }
+            motion.include(&self.quaternion,t,|k| k.time,|k| k.mode==0,rotation_changes);
+            motion
+        }
+    }
     struct NumberChannel {
         path: Vec<String>,
         keys: Vec<Key>,
@@ -1037,13 +1076,16 @@ mod curves {
             .flat_map(|c| c.position.iter().chain(c.rotation.iter()))
             .chain(numbers.iter().map(|n| &n.keys));
         let mut spans = Vec::new();
+        let mut jumps = Vec::new();
         for keys in floats.clone() {
             motion_runs(&mut spans, keys, |k| k.time, |a,b| {
+                if a.mode == 0 && scalar_changes(a,b) { jumps.push(b.time); }
                 a.mode != 0 && scalar_changes(a,b)
             });
         }
         for channel in &channels {
             motion_runs(&mut spans, &channel.quaternion, |k| k.time, |a,b| {
+                if a.mode == 0 && rotation_changes(a,b) { jumps.push(b.time); }
                 a.mode != 0 && rotation_changes(a,b)
             });
         }
@@ -1060,7 +1102,8 @@ mod curves {
         }
         let mut required: Vec<_> = markers.iter().map(|m| m.0).collect();
         required.push(length);
-        let times = curve_preview_times(times, sampled_end, budget, required, spans)?;
+        let mut times = curve_preview_times(times, sampled_end, budget, required, spans)?;
+        guard_jumps(&mut times, jumps, budget, |at| channels.iter().any(|c| c.motion(at).mixed_jump()));
         let mut markers = markers.into_iter().peekable();
         let frames: Vec<Value> = times
             .iter()
@@ -1073,13 +1116,8 @@ mod curves {
                             let r = [0, 1, 2].map(|i| sample(&c.rotation[i], t));
                             euler(c.order, r[0], r[1], r[2])
                         } else { sample_rotation(&c.quaternion, t) };
-                        let mut motion = PoseMotion::default();
-                        for axis in c.position.iter().chain(c.rotation.iter().filter(|_| c.quaternion.is_empty())) {
-                            motion.include(axis,t,|k| k.time,|k| k.mode==0,scalar_changes);
-                        }
-                        motion.include(&c.quaternion,t,|k| k.time,|k| k.mode==0,rotation_changes);
                         let mut row = json!({"path":c.path,"position":position,"rotation":rotation});
-                        if motion.constant() { row["easing_style"] = json!(1); }
+                        if c.motion(t).constant() { row["easing_style"] = json!(1); }
                         row
                     })
                     .collect();
@@ -1361,6 +1399,11 @@ mod tests {
         let middle=&out["keyframes"][15]["poses"][0];
         assert_eq!(middle["position"],json!([0.,1.,0.]));
         assert_ne!(middle["easing_style"],1);
+        let frames=out["keyframes"].as_array().unwrap();
+        let guard=&frames[frames.len()-2];
+        assert!(guard["time"].as_f64().unwrap()>0.99999);
+        assert_eq!(guard["poses"][0]["position"][0],0.);
+        assert_eq!(guard["poses"][0]["easing_style"],1);
     }
 
     #[test]
