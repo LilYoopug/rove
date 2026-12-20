@@ -161,6 +161,32 @@ fn apply_joint_velocities_transfers_playback_only_after_separation() {
 }
 
 #[test]
+fn tiny_fade_on_one_limb_does_not_erase_another_limbs_velocity() {
+    let (lua, ctx) = setup();
+    lua.load(r#"
+        other=load("other")
+        leg=Instance.new("Part",rig);leg.Name="Leg"
+        hip=Instance.new("Motor6D",root)
+        hip.Part0=root;hip.Part1=leg
+    "#).exec().unwrap();
+    complete(&lua,"test",clip(4.));
+    let mut data=clip(2.);
+    for frame in data["keyframes"].as_array_mut().unwrap() {
+        frame["poses"]=json!([pose(&["Root","Leg"],1.)]);
+    }
+    complete(&lua,"other",data);
+    lua.load("track:Play(0);other:Play(0)").exec().unwrap();
+    step(&lua,&ctx,1.);
+    lua.load(r#"
+        joint.Enabled=false;hip.Enabled=false
+        other:AdjustWeight(0,1e-14)
+        animator:ApplyJointVelocities({hip,joint})
+        assert(math.abs(arm.AssemblyLinearVelocity.X-2)<.001,tostring(arm.AssemblyLinearVelocity))
+        assert(math.abs(leg.AssemblyLinearVelocity.X/1e14+1)<.001,tostring(leg.AssemblyLinearVelocity))
+    "#).exec().unwrap();
+}
+
+#[test]
 fn detached_joint_velocity_includes_scaled_track_fades_without_advancing_them() {
     let (lua, ctx) = setup();
     complete(&lua, "test", clip(4.));

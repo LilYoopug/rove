@@ -143,27 +143,42 @@ fn ancestry(ctx: &WorldRef, graph: &joint_graph::Graph, joints: &[Joint]) -> tar
     targets::build_branches(ctx,&endpoints,&owners,&HashMap::new(),|id| requested.contains(id))
 }
 
+// Join only tracks sharing a requested motor. A very short fade or fast
+// clip on a separate limb must not shrink another limb's time delta below
+// the precision of its playback clock.
+fn clock_root(parents: &mut [usize], mut i: usize) -> usize {
+    while parents[i] != i {
+        parents[i] = parents[parents[i]];
+        i = parents[i];
+    }
+    i
+}
+
 fn sample(
     lua: &Lua,
     ctx: &WorldRef,
     animator: &str,
     joints: &mut [Joint],
     graph: &joint_graph::Graph,
-) -> mlua::Result<f64> {
+) -> mlua::Result<Vec<f64>> {
     // Never difference across a loop seam. Use a one-sided derivative at
     // the end of the clip, and bound the interval at high playback speeds.
     let store = ensure_store(lua);
     let scale = model_scale(ctx, animator);
-    let mut dt = 1. / 1024_f64;
+    let mut active = Vec::new();
+    let mut intervals = Vec::new();
     for track in &store.tracks {
         let t = track.borrow();
         if t.animator != animator || !contributes(&t) {
             continue;
         }
+        active.push(track);
+        intervals.push(1. / 1024_f64);
+        let dt = intervals.last_mut().unwrap();
         if t.fade_elapsed < t.fade_duration && t.target_weight != t.fade_from {
             // Subnormal durations must not turn the shared divisor into zero.
             let step = t.fade_duration / 1024.;
-            if step > 0. { dt = dt.min(step); }
+            if step > 0. { *dt = dt.min(step); }
         }
         if !t.playing { continue; }
         let speed = rate(&t, &store).abs();
@@ -177,7 +192,7 @@ fn sample(
             if duration <= 0. || rate <= 0. || scale <= 0. { return; }
             let leg = if bounce { duration * 0.5 } else { duration };
             let step = leg.min((1. / 1024.) / scale) / rate / speed;
-            if step > 0. { dt = dt.min(step); }
+            if step > 0. { *dt = dt.min(step); }
         };
         limit(length, 1., 1., false);
         let Some(g) = t.graph_source.as_ref() else { continue };
@@ -213,15 +228,54 @@ fn sample(
             by_id.entry(id).or_default().push(index);
         }
     }
+    let mut joint_dt = vec![intervals[0]; joints.len()];
+    if intervals.iter().any(|&dt| dt != intervals[0]) {
+        let mut parents: Vec<_> = (0..intervals.len()).collect();
+        let mut first = vec![None; joints.len()];
+        let mut budget = 65536usize;
+        for (i, track) in active.iter().copied().enumerate() {
+            let t = track.borrow();
+            let blend = t.graph_source.as_ref().and_then(|g| g.blend.as_ref());
+            let sources = blend.map_or_else(
+                || [(t.timeline(), 1., Default::default()), ("", 0., Default::default()), ("", 0., Default::default())],
+                |b| b.samples(t.parameters.as_deref()),
+            );
+            for (source, weight, _) in sources.into_iter().chain(blend.into_iter().flat_map(|b| b.composite_inputs())) {
+                if weight == 0. { continue; }
+                let Some(clip) = store.animation_clips.get(source) else { continue };
+                for channel in &clip.poses().channels {
+                    budget = budget.checked_sub(1).ok_or_else(|| err("ApplyJointVelocities exceeds channel limit"))?;
+                    let [.., a, b] = channel.path.as_slice() else { continue };
+                    let targets = if let Some(id) = t.targets.as_ref().and_then(|m| m.get(b)) {
+                        by_id.get(id.as_ref())
+                    } else {
+                        by_path.get(a).and_then(|v| v.get(b))
+                    };
+                    let Some(targets) = targets else { continue };
+                    budget = budget.checked_sub(targets.len()).ok_or_else(|| err("ApplyJointVelocities exceeds channel limit"))?;
+                    for &j in targets {
+                        let other = *first[j].get_or_insert(i);
+                        let left = clock_root(&mut parents, other);
+                        let right = clock_root(&mut parents, i);
+                        parents[right] = left;
+                        intervals[left] = intervals[left].min(intervals[right]);
+                    }
+                }
+            }
+        }
+        for i in 0..intervals.len() {
+            intervals[i] = intervals[clock_root(&mut parents, i)];
+        }
+        for (dt, first) in joint_dt.iter_mut().zip(first) {
+            if let Some(i) = first { *dt = intervals[i]; }
+        }
+    }
     let mut work = 0usize;
     let ancestors = std::cell::OnceCell::new();
     let mut samples: Vec<[Vec<Contribution>; 2]> =
         (0..joints.len()).map(|_| Default::default()).collect();
-    for track in &store.tracks {
+    for (track, dt) in active.into_iter().zip(intervals) {
         let t = track.borrow();
-        if t.animator != animator || !contributes(&t) {
-            continue;
-        }
         let weights = sample_weights(&t, dt);
         let end = t.length.unwrap_or(t.position).max(0.);
         let span = if t.playing { dt * rate(&t, &store) } else { 0. };
@@ -343,7 +397,7 @@ fn sample(
     for (joint, poses) in joints.iter_mut().zip(samples) {
         joint.samples = poses;
     }
-    Ok(dt)
+    Ok(joint_dt)
 }
 
 fn transfer(lua: &Lua, ctx: &WorldRef, mut j: Joint, dt: f64) -> mlua::Result<()> {
@@ -478,7 +532,7 @@ pub(crate) fn apply(
     if !joints.is_empty() {
         let dt = sample(lua, ctx, animator, &mut joints, &graph)?;
         drop(graph);
-        for j in joints {
+        for (j, dt) in joints.into_iter().zip(dt) {
             transfer(lua, ctx, j, dt)?;
         }
     }
