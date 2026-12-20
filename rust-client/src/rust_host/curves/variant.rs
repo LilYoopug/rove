@@ -285,6 +285,46 @@ fn encode(u: &AnyUserData) -> Result<Option<Json>> {
     Ok(Some(json!({(TAG):&*k})))
 }
 
+/// Version 2 stores length-prefixed typed values before a separate v1 time array.
+pub(super) fn decode_binary(bytes: &[u8]) -> Option<Data> {
+    use rove_client_core::{replication::decode_received_attribute, wire::Reader};
+    let mut input = Reader::new(bytes);
+    if input.u32().ok()? != 2 { return None; }
+    let count = input.u32().ok()? as usize;
+    if count > MAX_KEYS || input.remaining() < 8 + count * 19 { return None; }
+    let mut records = Reader::new(input.take(input.remaining() - 8 - count * 4).ok()?);
+    if input.u32().ok()? != 1 || input.u32().ok()? as usize != count { return None; }
+    let mut keys = Vec::with_capacity(count);
+    let mut remaining = MAX_BYTES - 128;
+    for _ in 0..count {
+        let interpolation = i32::from(records.u8().ok()?);
+        let flags = records.u8().ok()?;
+        let len = records.u32().ok()? as usize;
+        if flags > 3 || len > MAX_VALUE_BYTES { return None; }
+        let raw = records.take(len).ok()?;
+        // Reject containers before expanding them into a JSON tree.
+        if !matches!(*raw.first()?, 1..=6 | 9 | 10 | 14..=21 | 23 | 25 | 27 | 28) {
+            return None;
+        }
+        let wire = decode_received_attribute(raw).ok()?;
+        let left = finite(records.f32().ok()? as f64).ok()?;
+        let right = finite(records.f32().ok()? as f64).ok()?;
+        let key = Key {
+            time: (input.i32().ok()? as f64 / 2400.) as f32,
+            value: Arc::new(Payload::from_wire(wire).ok()?),
+            interpolation,
+            left: (flags & 1 != 0).then_some(left),
+            right: (flags & 2 != 0).then_some(right),
+        };
+        remaining = remaining.checked_sub(key.bytes())?;
+        keys.push(key);
+    }
+    if records.remaining() != 0 { return None; }
+    let data = Data::Variant(keys);
+    data.validate("ValueCurve", false).ok()?;
+    Some(data)
+}
+
 pub(super) fn validate(keys: &[Key]) -> Result<()> {
     for key in keys {
         key.check()?;

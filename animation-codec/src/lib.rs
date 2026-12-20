@@ -456,7 +456,7 @@ mod curves {
             let payload = match node.class {
                 "Folder" | "Vector3Curve" => Value::Null,
                 "EulerRotationCurve" => enumeration(&node,"RotationOrder").ok()?,
-                "FloatCurve" | "MarkerCurve" | "RotationCurve" => match node.props.get("ValuesAndTimes") {
+                "FloatCurve" | "MarkerCurve" | "RotationCurve" | "ValueCurve" => match node.props.get("ValuesAndTimes") {
                     PropRef::Bin(bytes) => {
                         remaining = remaining.checked_sub(bytes.len()*2)?;
                         let mut hex = String::with_capacity(bytes.len()*2);
@@ -1228,9 +1228,13 @@ mod tests {
         }
         let marker = |name: &str| InstanceBuilder::new("MarkerCurve").with_name(name)
             .with_property("ValuesAndTimes", BinaryString::from(bytes.clone()));
+        let empty = vec![2u8,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0];
         let clip = InstanceBuilder::new("CurveAnimation").with_child(marker("Left"))
+            .with_child(InstanceBuilder::new("ValueCurve").with_name("Gain")
+                .with_property("ValuesAndTimes", BinaryString::from(empty)))
             .with_child(InstanceBuilder::new("Folder").with_child(marker("Right")));
         let out = decode_authored(clip).unwrap();
+        assert_eq!(out[CURVE_TREE][1][3], "02000000000000000100000000000000");
         let frames = out["keyframes"].as_array().unwrap();
         assert_eq!(frames.len(), 3);
         assert_eq!(frames[1]["time"], 601./2400.);

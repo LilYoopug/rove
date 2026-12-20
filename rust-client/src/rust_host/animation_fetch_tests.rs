@@ -350,8 +350,19 @@ fn imported_quaternion_rotation_drives_evaluator_and_editable_curve() {
     }
     for word in [1u32,2,0,2400] { bytes.extend(word.to_le_bytes()); }
     let encoded=base64::engine::general_purpose::STANDARD.encode(bytes);
+    let mut typed=vec![2,0,0,0,2,0,0,0];
+    for value in [2f64,6.] {
+        typed.extend([2,3,9,0,0,0,6]);
+        typed.extend(value.to_le_bytes());
+        typed.extend(4f32.to_le_bytes());
+        typed.extend(4f32.to_le_bytes());
+    }
+    for word in [1u32,2,0,2400] { typed.extend(word.to_le_bytes()); }
+    let typed=base64::engine::general_purpose::STANDARD.encode(typed);
     let xml=format!(r#"<roblox version="4">
         <Item class="CurveAnimation" referent="a"><Properties><string name="Name">Turn</string></Properties>
+        <Item class="ValueCurve" referent="v"><Properties><string name="Name">Gain</string>
+        <BinaryString name="ValuesAndTimes">{typed}</BinaryString></Properties></Item>
         <Item class="Folder" referent="b"><Properties><string name="Name">Root</string></Properties>
         <Item class="RotationCurve" referent="c"><Properties><string name="Name">Rotation</string>
         <BinaryString name="ValuesAndTimes">{encoded}</BinaryString></Properties></Item></Item></Item></roblox>"#);
@@ -361,6 +372,8 @@ fn imported_quaternion_rotation_drives_evaluator_and_editable_curve() {
         local provider=game:GetService("AnimationClipProvider")
         local copy=provider:GetAnimationClipAsync("asset")
         local rot=copy.Root.Rotation
+        assert(copy.Gain.ValueType=="number" and copy.Gain:GetValueAtTime(.25)==3)
+        assert(copy.Gain:GetKeyAtIndex(1).RightTangent==4)
         assert(rot.Length==2 and copy.Length==1)
         local ev=provider:GetClipEvaluatorAsync("asset")
         local function check(frame,t)
