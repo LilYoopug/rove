@@ -342,9 +342,14 @@ fn locally_registered_graph_copies_are_editable_and_do_not_request_assets() {
 
 #[test]
 fn imported_quaternion_rotation_drives_evaluator_and_editable_curve() {
+    check_imported_rotation(-0.70710677, -0.70710677, std::f64::consts::FRAC_PI_2);
+    check_imported_rotation(-1., 0., std::f64::consts::PI);
+}
+
+fn check_imported_rotation(end_y: f32, end_w: f32, angle: f64) {
     use base64::Engine;
     let mut bytes=vec![1,0,0,0,2,0,0,0];
-    for (y,w) in [(0f32,1f32),(-0.70710677,-0.70710677)] {
+    for (y,w) in [(0f32,1f32),(end_y,end_w)] {
         bytes.push(13);
         for v in [0.,y,0.,w,0.,0.] { bytes.extend(v.to_le_bytes()); }
     }
@@ -368,6 +373,7 @@ fn imported_quaternion_rotation_drives_evaluator_and_editable_curve() {
         <BinaryString name="ValuesAndTimes">{encoded}</BinaryString></Properties></Item></Item></Item></roblox>"#);
     let (clip,_)=animation_codec::decode_packed(xml.as_bytes()).unwrap();
     let (lua,ctx,scheduler)=setup();
+    lua.globals().set("expectedAngle",angle).unwrap();
     start(&lua,&scheduler,r#"
         local provider=game:GetService("AnimationClipProvider")
         local copy=provider:GetAnimationClipAsync("asset")
@@ -377,7 +383,7 @@ fn imported_quaternion_rotation_drives_evaluator_and_editable_curve() {
         assert(rot.Length==2 and copy.Length==1)
         local ev=provider:GetClipEvaluatorAsync("asset")
         local function check(frame,t)
-            local expected=CFrame.Angles(0,t*math.pi/2,0)
+            local expected=CFrame.Angles(0,t*expectedAngle,0)
             assert((frame.LookVector-expected.LookVector).Magnitude<.00001)
         end
         check(rot:GetValueAtTime(.37),.37)
