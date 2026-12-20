@@ -592,6 +592,16 @@ impl PoolMesh {
                     shape,rotation,half,center,normal,height,omega));
             }
         }
+        if tiles.is_empty() && matches!(boundary,Boundary::Multiple) {
+            if let Some(faces)=mesh.and_then(FixedGeometry::water_faces) {
+                if faces.len().saturating_mul(self.faces.len())>16384 {
+                    let rotate=|v:Vector|std::array::from_fn(|i|(0..3).map(|k|axes[k][i]*v[k]).sum());
+                    if let Some(wet)=box_cut::mesh_columns(center,ext[1],faces.iter().map(|t|t.map(rotate)),self,omega) {
+                        return Some(wet);
+                    }
+                }
+            }
+        }
         // Preserve the shape solver's face budget for the actual contact
         // region, even when the snapshot contains many distant islands.
         let local=if matches!(boundary,Boundary::Multiple) && self.faces.len()>128 {
