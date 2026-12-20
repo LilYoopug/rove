@@ -873,18 +873,41 @@ fn prepare_where<'a>(
             // A prior receipt may have changed only part of the frame. Seed
             // from the public pose once, then compare each intermediate edit.
             if !values.contains_key("CFrame") {
-                let baseline = if let Some(node) = created.get(id) {
-                    node["properties"].get("CFrame").cloned()
-                } else if received_frame.is_some()
-                    && geometry::pose_components(&ctx.borrow(), id, true) == (false, false)
-                {
-                    initial(ctx, id, "CFrame", None)
+                let (baseline, explicit_angles) = if let Some(node) = created.get(id) {
+                    (node["properties"].get("CFrame").cloned(), false)
                 } else {
-                    geometry::current_part_frame(&ctx.borrow(), id, true).ok()
-                        .map(|cf| super::movement::encode_frame(&cf))
+                    let w = ctx.borrow();
+                    let (position, angles) = geometry::pose_components(&w, id, true);
+                    let raw = if !position && !angles {
+                        world::get_property_from_world(&w, id, "CFrame").ok()
+                    } else {
+                        None
+                    };
+                    if raw.is_some() {
+                        (raw, false)
+                    } else {
+                        let frame = geometry::current_part_frame(&w, id, true).ok()
+                            .map(|cf| super::movement::encode_frame(&cf));
+                        let explicit = angles || !position
+                            || world::get_property_from_world(&w, id, "CFrame").is_err();
+                        (frame, explicit)
+                    }
                 };
                 if let Some(cf) = baseline {
                     remember_motion(values, "CFrame", cf);
+                    // An explicit Euler field retains its float precision.
+                    // Only the opposite order is rounded to millidegrees.
+                    if explicit_angles {
+                        let w = ctx.borrow();
+                        let revision = |key| world::property_revision_in(&w,id,key).unwrap_or(0);
+                        for (key, other) in [("Orientation","Rotation"), ("Rotation","Orientation")] {
+                            if revision(key) >= revision(other) {
+                                if let Ok(value) = world::get_property_from_world(&w,id,key) {
+                                    values.insert(key.into(), Some(Cow::Owned(value)));
+                                }
+                            }
+                        }
+                    }
                 } else if !values.contains_key("Position") {
                     // No complete pose yet. Keep the components that are
                     // already readable, including the opposite Euler order.
@@ -1029,6 +1052,12 @@ fn prepare_where<'a>(
         }
         if let Some(frame) = received_frame {
             for key in ["Position", "Orientation", "Rotation"] {
+                // A translation never changes the existing Euler reports.
+                if derived_frame.is_some() && key != "Position"
+                    && !fields.contains_key("Orientation") && !fields.contains_key("Rotation")
+                {
+                    continue;
+                }
                 let silent_physics = physics_silent(action, "CFrame");
                 let old = values.entry(key.to_owned()).or_insert_with(|| {
                     if silent_physics {
@@ -1042,8 +1071,12 @@ fn prepare_where<'a>(
                             .map(Cow::Owned)
                     }
                 });
-                let next = super::movement::part_alias_from_frame(frame, key).ok();
-                let changed = !silent_physics && match (old.as_deref(), next.as_ref()) {
+                let next = if derived_frame.is_some() && fields.contains_key(key) {
+                    Some(Cow::Borrowed(fields[key]))
+                } else {
+                    super::movement::part_alias_from_frame(frame, key).ok().map(Cow::Owned)
+                };
+                let changed = !silent_physics && match (old.as_deref(), next.as_deref()) {
                     (Some(a), Some(b)) => !property_equal(key, a, b),
                     (None, None) => false,
                     _ => true,
@@ -1055,7 +1088,7 @@ fn prepare_where<'a>(
                         value: None,
                     });
                 }
-                *old = next.map(Cow::Owned);
+                *old = next;
             }
         }
         if let Some(frame) = derived_frame {

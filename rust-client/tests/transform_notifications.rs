@@ -133,6 +133,29 @@ fn split_pose_becomes_available_only_after_both_components_arrive() {
 }
 
 #[test]
+fn explicit_angle_precision_survives_translation_and_repeated_updates() {
+    let mut vm = fixture_with_pose(json!({"Rotation":{"$vector3":[0,0,30.0001]}}));
+    for (i, fields) in [
+        json!({"Position":{"$vector3":[1,0,0]}}),
+        json!({"Rotation":{"$vector3":[0,0,30.0002]}}),
+        json!({"Rotation":{"$vector3":[0,0,30.0002]}}),
+        json!({"Position":{"$vector3":[2,0,0]}}),
+    ].into_iter().enumerate() {
+        call(&mut vm, json!({"op":"update","timeout_ms":100,"delta":{
+            "version":1,"delta":true,"sequence":i+1,"actions":[
+                {"kind":"set","id":"p","sequence":i+1,"fields":fields}
+            ]}}));
+        settle(&mut vm);
+        let expected = match i {
+            0 => json!([1.,1.,0.,0.,1.,1.,null,null]),
+            1 | 2 => json!([2.,1.,0.,1.,2.,1.,null,1.]),
+            _ => json!([3.,2.,0.,1.,3.,2.,null,1.]),
+        };
+        assert_eq!(counts(&mut vm), expected, "update {i}");
+    }
+}
+
+#[test]
 fn completing_an_angle_only_snapshot_does_not_repeat_angle_signals() {
     let mut vm = fixture_with_pose(json!({"Rotation":{"$vector3":[0,90,0]}}));
     call(&mut vm, json!({"op":"update","timeout_ms":100,"delta":{
