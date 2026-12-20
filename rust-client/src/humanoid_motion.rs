@@ -2123,6 +2123,82 @@ pub(crate) fn cylinder_rung(
     Some(edges.into_iter().take(len))
 }
 
+/// Intersect the ladder scan plane with each of the capsule's three
+/// quadrics. In scaled part coordinates a ray is p + y*up + t*d, where
+/// y is launch height relative to the part center. Keep only roots on
+/// the exposed section and within reach, including the two barrel seams.
+pub(crate) fn capsule_rung(
+    origin: Vec3, dir: Vec3, reach: f64, center: Vec3, rot: [f64;9], half: Vec3,
+    mut cut: impl FnMut(f64) -> bool,
+) -> bool {
+    let r = half[0].min(half[1]).min(half[2]);
+    if r<=0. {return true;}
+    let span = half[1]-r;
+    let local = |v:Vec3| -> Vec3 {
+        std::array::from_fn(|i| v[0]*rot[i]+v[1]*rot[3+i]+v[2]*rot[6+i])
+    };
+    let base = local([origin[0]-center[0],0.,origin[2]-center[2]]);
+    let step = local(dir);
+    let rise = [rot[3],rot[4],rot[5]];
+    let plus = |a:Vec3,b:Vec3,t:f64| -> Vec3 {std::array::from_fn(|i|a[i]+b[i]*t)};
+    // Intersections of a line and a unit sphere (or a unit circle when
+    // the axial component has been zeroed).
+    let roots = |p:Vec3,v:Vec3| {
+        let a = dot_axis(v,v);
+        if a==0. {return None;}
+        let mid = -dot_axis(p,v)/a;
+        let q = plus(p,v,mid);
+        let gap = 1.-dot_axis(q,q);
+        if gap<0. {return None;}
+        let radius = (gap/a).sqrt();
+        Some([mid-radius,mid+radius])
+    };
+    for side in [0.,-1.,1.] {
+        if span==0. && side==0. {continue;}
+        let scale = [1./half[0],if side==0. {0.} else {1./r},1./half[2]];
+        let scaled = |v:Vec3| -> Vec3 {std::array::from_fn(|i|v[i]*scale[i])};
+        let p = scaled([base[0],base[1]-side*span,base[2]]);
+        let u = scaled(rise);
+        let d = scaled(step);
+        let mut emit = |y:f64,t:f64| {
+            if t < -1e-8 || t>reach+1e-8 {return true;}
+            let axial = base[1]+rise[1]*y+step[1]*t;
+            if (side==0. && axial.abs()>span+1e-8) || (side!=0. && side*axial<span-1e-8) {
+                return true;
+            }
+            cut(center[1]+y)
+        };
+        for t in [0.,reach] {
+            if let Some(ys) = roots(plus(p,d,t),u) {
+                for y in ys { if !emit(y,t) {return false;} }
+            }
+        }
+        // Tangent rays and the point of horizontal surface normal have
+        // affine constraints on (y,t). The latter splits a very thin
+        // climbable band even when the cap is stretched.
+        let mut line = |a:f64,b:f64,c:f64| {
+            if a==0. && b==0. {return true;}
+            let (y,t,dy,dt) = if a.abs()>b.abs() {(-c/a,0.,-b/a,1.)}
+                else {(0.,-c/b,1.,-a/b)};
+            let start = plus(plus(p,u,y),d,t);
+            let v = plus(plus([0.;3],u,dy),d,dt);
+            if let Some(ts) = roots(start,v) {
+                for k in ts { if !emit(y+dy*k,t+dt*k) {return false;} }
+            }
+            true
+        };
+        for axis in [d,u] {
+            if !line(dot_axis(u,axis),dot_axis(d,axis),dot_axis(p,axis)) {return false;}
+        }
+        if side==0. {
+            for end in [-span,span] {
+                if !line(rise[1],step[1],base[1]-end) {return false;}
+            }
+        }
+    }
+    true
+}
+
 /// Launch heights that enter a near-vertical box face. In part space the
 /// distance to each face is affine in launch height. Clip it to the ray
 /// length and the other two slabs, without allocating a polygon.
@@ -2249,6 +2325,10 @@ pub(crate) fn ladder_ahead(world: &CollisionWorld, p: Vec3, dims: &Dimensions, d
         let mut add = |y| { insert_ladder_cut(&mut cuts, &mut n, y); };
         if c.kind == crate::collision_world::ShapeKind::Ball {
             if !ball_rung(p,dir,reach,c.center,c.half,|y| insert_ladder_cut(&mut cuts,&mut n,y)) {
+                break;
+            }
+        } else if c.kind == crate::collision_world::ShapeKind::Capsule {
+            if !capsule_rung(p,dir,reach,c.center,c.rotation,c.half,|y| insert_ladder_cut(&mut cuts,&mut n,y)) {
                 break;
             }
         } else if c.kind == crate::collision_world::ShapeKind::Cylinder {
@@ -3487,6 +3567,22 @@ mod tests {
             for i in -8..=8 {
                 let pos = [0.,3.+i as f64/128.,0.];
                 assert!(ladder_ahead(&world,pos,&r15(),[0.,0.,-1.],&mut vec![]).is_some(),"{kind:?} offset {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn slanted_capsule_rungs_follow_the_character_across_the_barrel() {
+        let (s,c) = 0.4_f64.sin_cos();
+        let rot = [s,c,0.,-c,s,0.,0.,0.,1.];
+        for width in [0.0625,0.125] {
+            let rung = |y| Collider::new(ShapeKind::Capsule,[0.,y,-1.25],rot,[width,8.,0.0625],false).unwrap();
+            for (gap, expected) in [(1.,true), (0.25,false), (2.25,false)] {
+                let world = floor_world(vec![rung(1.),rung(1.+gap)]);
+                for x in [0.,0.5,-0.5,0.13] {
+                    let hit = ladder_ahead(&world,[x,3.,0.],&r15(),[0.,0.,-1.],&mut vec![]);
+                    assert_eq!(hit.is_some(),expected,"x={x} spacing={gap} width={width}");
+                }
             }
         }
     }
