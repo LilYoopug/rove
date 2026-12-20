@@ -153,7 +153,7 @@ impl Bounds {
     // covered by disjoint tiles. This avoids extruding eight faces per
     // triangle and intersecting each with the entire shoreline.
     fn mesh_plane_overhead(self, mesh: &FixedGeometry, center: V, normal: V,
-        level: f64, tiles: &[Slab]) -> Option<bool> {
+        level: f64, tiles: &[Slab], work: &mut usize) -> Option<bool> {
         let faces = mesh.water_faces()?;
         let mut heights = vec![-CELL_SIZE*0.5, CELL_SIZE*0.5];
         for &(a,b,_) in tiles {
@@ -163,9 +163,8 @@ impl Bounds {
         }
         heights.sort_unstable_by(f64::total_cmp);
         heights.dedup();
-        if faces.len().checked_mul((heights.len()-1)*(1+tiles.len()))? > 16384 {
-            return None;
-        }
+        let cost = faces.len().checked_mul((heights.len()-1)*(1+tiles.len()))?;
+        *work = work.checked_sub(cost)?;
         let mut total = 0.;
         for tri in faces {
             let points = tri.map(|v| std::array::from_fn(|i|
@@ -199,6 +198,37 @@ impl Bounds {
         Some(total>0.)
     }
 
+    // For a convex pool, a point outside the water violates at least one
+    // face plane. Check each such region against the same disjoint tiles.
+    // Verify convexity first: an inward wall or a separate island invalidates
+    // the intersection-of-half-spaces representation.
+    fn convex_mesh_overhead(self, mesh: &FixedGeometry, center: V, ext: V,
+        shore: &PoolMesh, tiles: &[Slab]) -> Option<bool> {
+        if shore.faces.len()>64 { return None; }
+        let mut planes: Vec<(V,f64)> = Vec::new();
+        let eps = length3(ext)*1e-10;
+        for &[a,b,c] in &shore.faces {
+            let n = cross(sub3(b,a),sub3(c,a));
+            let len = length3(n);
+            if len==0. { continue; }
+            let n = scale3(n,shore.winding/len);
+            let d = dot3(n,sub3(a,center));
+            if planes.iter().any(|&(v,h)| length3(sub3(v,n))<1e-12 && (d-h).abs()<=eps) {
+                continue;
+            }
+            if shore.faces.iter().flatten().any(|&p| dot3(n,sub3(p,a))>eps) {
+                return None;
+            }
+            if d < dot3(n.map(f64::abs),ext) { planes.push((n,d)); }
+        }
+        if planes.is_empty() { return None; }
+        let mut work = 16384;
+        for (n,d) in planes {
+            if !self.mesh_plane_overhead(mesh,center,n,d,tiles,&mut work)? { return Some(false); }
+        }
+        Some(true)
+    }
+
     // Extrude projected triangles into closed prisms. Layers may overlap:
     // each must be covered, and all prisms have the same winding.
     pub(super) fn shell_overhead(self, mesh:Option<&FixedGeometry>, top:f64, shore:&PoolMesh,
@@ -219,7 +249,7 @@ impl Bounds {
             Boundary::Uniform(false) if tiles.is_empty() => return Some(false),
             Boundary::Plane(n,d) => {
                 if let Some(mesh)=mesh {
-                    if let Some(covered)=self.mesh_plane_overhead(mesh,center,n,d,&tiles) {
+                    if let Some(covered)=self.mesh_plane_overhead(mesh,center,n,d,&tiles,&mut 16384) {
                         return Some(covered);
                     }
                 }
@@ -228,7 +258,7 @@ impl Bounds {
             }
             Boundary::Uniform(false) => {
                 if let Some(mesh)=mesh {
-                    if let Some(covered)=self.mesh_plane_overhead(mesh,center,WORLD[1],-CELL_SIZE,&tiles) {
+                    if let Some(covered)=self.mesh_plane_overhead(mesh,center,WORLD[1],-CELL_SIZE,&tiles,&mut 16384) {
                         return Some(covered);
                     }
                 }
@@ -241,6 +271,11 @@ impl Bounds {
                     local = shore.local_shore(center,ext)?;
                     &local
                 } else { shore };
+                if let Some(mesh)=mesh {
+                    if let Some(covered)=self.convex_mesh_overhead(mesh,center,ext,shore,&tiles) {
+                        return Some(covered);
+                    }
+                }
                 if tiles.is_empty() { shore } else {
                     combined = shore.corner_tiles(center,ext,&tiles)?;
                     &combined
@@ -1308,6 +1343,20 @@ fn dense_mesh_headroom_keeps_dry_gaps_between_pieces() {
     for (x,y,expected) in [(0.5,5.,true),(1.1,5.,false),(0.5,4.99,false)] {
         let slabs=[([x,1.,-2.],[4.,y,2.],1.)];
         assert_eq!(body.shell_overhead(Some(&mesh),1.,&shore,&slabs,body.half),Some(expected));
+    }
+    // The two-bank corner cuts the box at x=-0.5 and z=0.99. The last
+    // strip ends at z=0.975, so only moving the bank inward exposes it.
+    for (z,expected) in [(0.99,true),(0.97,false)] {
+        shore.high[2]=z;
+        for p in shore.faces.iter_mut().flatten() {
+            if p[2]>0. { p[2]=z; }
+        }
+        for _ in 0..2 {
+            let slabs=[([0.5,1.,-2.],[4.,5.,2.],1.)];
+            assert_eq!(body.shell_overhead(Some(&mesh),1.,&shore,&slabs,body.half),Some(expected));
+            for face in &mut shore.faces { face.swap(1,2); }
+            shore.winding *= -1.;
+        }
     }
 }
 
