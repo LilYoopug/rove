@@ -348,7 +348,30 @@ fn inverse_pose(pos: [f64; 3], rot: [f64; 9]) -> ([f64; 3], [f64; 9]) {
     ([-p[0], -p[1], -p[2]], r)
 }
 #[inline]
-fn inverse(c: &CFrameValue) -> mlua::Result<CFrameValue> {
+pub(super) fn map_space(
+    c: &CFrameValue, v: [f64; 3], invert: bool, translate: bool,
+) -> [f64; 3] {
+    if invert && translate {
+        // Roblox: R^T * (p - position), in float32.
+        let d = [
+            r32(v[0] - c.position[0]),
+            r32(v[1] - c.position[1]),
+            r32(v[2] - c.position[2]),
+        ];
+        rotate(transpose(c.rotation), d)
+    } else {
+        let r = if invert { transpose(c.rotation) } else { c.rotation };
+        let mut p = rotate(r, v);
+        if translate {
+            for i in 0..3 {
+                p[i] = r32(p[i] + c.position[i]);
+            }
+        }
+        p
+    }
+}
+
+pub(super) fn inverse(c: &CFrameValue) -> mlua::Result<CFrameValue> {
     require_rotation(c)?;
     // Roblox's server computes 0 - R^T p here: a zero position stays +0
     // (ToObjectSpace's own subtraction keeps inverse_pose's signs).
@@ -1090,26 +1113,7 @@ impl UserData for CFrameUd {
         ] {
             m.add_function(name, move |lua, args: MultiValue| {
                 let c = check_cframe(lua, &args, 0, name)?;
-                let map = |v: [f64; 3]| {
-                    if invert && translate {
-                        // Roblox: R^T * (p - position), in float32.
-                        let d = [
-                            r32(v[0] - c.position[0]),
-                            r32(v[1] - c.position[1]),
-                            r32(v[2] - c.position[2]),
-                        ];
-                        rotate(transpose(c.rotation), d)
-                    } else {
-                        let r = if invert { transpose(c.rotation) } else { c.rotation };
-                        let mut p = rotate(r, v);
-                        if translate {
-                            for i in 0..3 {
-                                p[i] = r32(p[i] + c.position[i]);
-                            }
-                        }
-                        p
-                    }
-                };
+                let map = |v| map_space(&c, v, invert, translate);
                 let mut out = MultiValue::with_capacity(args.len().max(2) - 1);
                 if args.len() <= 1 {
                     out.push_back(native(map([0.0; 3])));
