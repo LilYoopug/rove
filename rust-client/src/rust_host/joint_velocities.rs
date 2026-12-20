@@ -79,55 +79,51 @@ fn rate(t: &TrackState, store: &Store) -> f64 {
 
 // The requested joints may already be unparented. Walk backwards from
 // Part0 using both the supplied motors and links still on the assembly.
-fn ancestry(ctx: &WorldRef, graph: &joint_graph::Graph, joints: &[Joint]) -> Vec<Vec<String>> {
-    let mut incoming = HashMap::new();
+fn ancestry(ctx: &WorldRef, graph: &joint_graph::Graph, joints: &[Joint]) -> targets::Branches {
+    let mut endpoints = Vec::new();
+    let mut owners = HashMap::new();
+    let mut requested = HashSet::new();
+    let mut queue = std::collections::VecDeque::new();
     for j in joints {
-        incoming
-            .entry(j.child.as_str())
-            .and_modify(|parent| {
-                if *parent != Some(j.parent.as_str()) {
-                    *parent = None;
-                }
-            })
-            .or_insert(Some(j.parent.as_str()));
+        requested.insert(j.id.as_str());
+        endpoints.push((Rc::from(j.id.as_str()), j.parent.clone(), j.child.clone()));
+        queue.push_back((j.parent.clone(), 0));
     }
+    // Only follow links upstream of requested motors. Shared ancestors
+    // are visited once, even when many fingers use the same wrist.
+    let mut seen = HashSet::new();
     let w = ctx.borrow();
-    joints
-        .iter()
-        .map(|j| {
-            let mut names = Vec::new();
-            let mut part = j.parent.as_str();
-            let mut seen = HashSet::new();
-            while names.len() < 62 && seen.insert(part) {
-                let mut parent = incoming.get(part).copied().unwrap_or(None);
-                if incoming.get(part) == Some(&None) {
-                    break;
-                }
-                for &slot in graph.incident.get(part).into_iter().flatten() {
-                    let edge = &graph.edges[slot];
-                    if edge.class != "Motor6D" || edge.b.as_deref() != Some(part) {
-                        continue;
-                    }
-                    let Some(a) = edge.a.as_deref() else { continue };
-                    if parent.is_some_and(|p| p != a) {
-                        parent = None;
-                        break;
-                    }
-                    parent = Some(a);
-                }
-                let Some(next) = parent else { break };
-                if seen.contains(next) {
-                    break;
-                }
-                let Some(name) = w.nodes.header_name(next) else {
-                    break;
-                };
-                names.push(name.into_owned());
-                part = next;
+    while let Some((part, depth)) = queue.pop_front() {
+        if depth >= 62 || !seen.insert(part.clone()) { continue; }
+        if w.nodes.class_name(&part) == Some("Bone") {
+            if let Some(parent) = w.nodes.live_parent(&part) {
+                endpoints.push((Rc::from(part.as_str()), parent.clone(), part));
+                queue.push_back((parent, depth+1));
             }
-            names
-        })
-        .collect()
+            continue;
+        }
+        for &slot in graph.incident.get(&part).into_iter().flatten() {
+            let edge = &graph.edges[slot];
+            if edge.b.as_deref() != Some(&part) || requested.contains(edge.id.as_str()) { continue; }
+            let Some(owner) = edge.a.as_ref() else { continue };
+            let parent = match edge.class.as_str() {
+                "Motor6D" => owner.clone(),
+                "AnimationConstraint" => {
+                    let Some(socket) = stored_ref(ctx,&edge.id,"Attachment0").as_ref().and_then(world::ref_id) else { continue };
+                    let Some(driver) = socket_endpoint(ctx,socket,true,|_,_| Some(())) else { continue };
+                    if &driver != owner {
+                        owners.insert(edge.id.clone(),owner.clone());
+                        queue.push_back((owner.clone(),depth+1));
+                    }
+                    driver
+                }
+                _ => continue,
+            };
+            endpoints.push((Rc::from(edge.id.as_str()), parent.clone(), part.clone()));
+            queue.push_back((parent, depth+1));
+        }
+    }
+    targets::build_branches(ctx,&endpoints,&owners,&HashMap::new(),|id| requested.contains(id))
 }
 
 fn sample(
@@ -144,8 +140,35 @@ fn sample(
     let mut dt = 1. / 1024_f64;
     for track in &store.tracks {
         let t = track.borrow();
-        if t.animator == animator && t.active && t.playing && t.weight > 0. {
-            dt = dt.min(1. / (1024. * rate(&t, &store).abs().max(1.)));
+        if t.animator != animator || !t.active || !t.playing || t.weight <= 0. {
+            continue;
+        }
+        let speed = rate(&t, &store).abs();
+        if speed == 0. { continue; }
+        let length = t.length.unwrap_or(t.position);
+        if length <= 0. { continue; }
+        // Both poses must represent the same wall-clock interval for every
+        // contributing input. Otherwise a short leg gets clipped while the
+        // final displacement is still divided by the longer parent interval.
+        let mut limit = |duration: f64, rate: f64, scale: f64, bounce: bool| {
+            if duration <= 0. || rate <= 0. || scale <= 0. { return; }
+            let leg = if bounce { duration * 0.5 } else { duration };
+            let step = leg.min((1. / 1024.) / scale) / rate / speed;
+            if step > 0. { dt = dt.min(step); }
+        };
+        limit(length, 1., 1., false);
+        let Some(g) = t.graph_source.as_ref() else { continue };
+        let Some(b) = &g.blend else {
+            limit(length, 1., g.window.speed, g.window.ping_pong());
+            continue;
+        };
+        let inputs = b.samples(t.parameters.as_deref()).into_iter().chain(b.composite_inputs());
+        for (id, weight, window) in inputs {
+            if weight == 0. { continue; }
+            let Some(clip) = store.animation_clips.get(id) else { continue };
+            let duration = window.duration(clip["length"].as_f64().unwrap_or(length));
+            let rate = if g.independent() { g.child_rate(window).abs() } else { duration / length };
+            limit(duration, rate, window.speed, window.ping_pong());
         }
     }
     let mut by_path = HashMap::<String, HashMap<String, Vec<usize>>>::new();
@@ -193,15 +216,19 @@ fn sample(
             |b| b.samples(t.parameters.as_deref()),
         );
         let overlay = Overlay::new(&store,t.graph_source.as_deref(),sources[1],end);
+        let overlay_samples = overlay.as_ref().map(|o| {
+            let times = o.graph.child_velocity_times(o.window,t.position,end,o.window.duration(o.full),span)
+                .map(|time| o.window.time(time,o.full));
+            (o, times)
+        });
         let mut folded = if let Some(g) = t.graph_source.as_ref().filter(|_| blend.is_some_and(|b| b.layers.is_some())) {
             let mut sample = |k| composite::Fold::sample(&store,g,t.parameters.as_deref(),t.position,end,&mut work,Some((span,k)));
             Some([sample(0)?,sample(1)?])
         } else { None };
         let inputs = sources.into_iter().chain(blend.into_iter().flat_map(|b| b.composite_inputs()));
         for (layer,(source, influence, window)) in inputs.enumerate() {
-            let above = overlay.as_ref().filter(|_| layer==0);
+            let above = overlay_samples.filter(|_| layer==0);
             let base = overlay.as_ref().filter(|_| layer==1).and_then(|o| o.base);
-            let parent_times = times;
             if influence == 0. {
                 continue;
             }
@@ -211,19 +238,7 @@ fn sample(
             let full = clip["length"].as_f64().unwrap_or(end);
             let times = if let Some(g) = t.graph_source.as_ref().filter(|_| end > 0.) {
                 let duration = window.duration(full);
-                if window.once() {
-                    g.once_velocity_times(window, t.position, end, duration, span)
-                } else if g.independent() && duration > 0. {
-                    // Different inputs can reach a seam at different moments.
-                    // Estimate velocity on one side, never across the pose reset.
-                    let position = g.sample_time(window, t.position, end, duration);
-                    let span = span * g.child_rate(window);
-                    let a = (position + span.min(0.)).clamp(0., (duration - span.abs()).max(0.));
-                    let z = (a + span.abs()).min(duration);
-                    if span < 0. { [z, a] } else { [a, z] }
-                } else {
-                    times.map(|time| g.sample_time(window, time, end, duration))
-                }
+                g.child_velocity_times(window, t.position, end, duration, span)
             } else {
                 times
             };
@@ -263,17 +278,17 @@ fn sample(
                         Some((CFrameValue::new(frame.position.map(|x| x*scale),frame.rotation),weight))
                     });
                 }
+                // Detached motors may have only a suffix of the authored
+                // path. Prefer the longest compatible suffix, preserving ties
+                // and rejecting known conflicts even for a single motor.
+                let score = |index: usize| -> Option<usize> {
+                    if explicit.is_some() || channel.path.len() <= 2 { return Some(0); }
+                    let paths = ancestors.get_or_init(|| ancestry(ctx, graph, joints));
+                    paths.depth(&joints[index].id, &channel.path[..channel.path.len()-1])
+                };
+                let Some(best) = targets.iter().filter_map(|&i| score(i)).max() else { continue };
                 for &index in targets {
-                    if explicit.is_none() && channel.path.len() > 2 {
-                        let paths = ancestors.get_or_init(|| ancestry(ctx, graph, joints));
-                        if paths[index]
-                            .iter()
-                            .zip(channel.path.iter().rev().skip(2))
-                            .any(|(actual, requested)| actual != requested)
-                        {
-                            continue;
-                        }
-                    }
+                    if targets.len() > 1 && score(index) != Some(best) { continue; }
                     for (k, time) in times.into_iter().enumerate() {
                         if poses[k].is_none() {
                             let (mut pose, weight) = clip.sample_joint(channel_index,channel,time)?;
@@ -281,7 +296,7 @@ fn sample(
                                 let extra = std::mem::replace(&mut pose,identity());
                                 Overlay::delta(&mut pose,&extra,influence)?;
                             }
-                            let weight = above.map_or(Ok(weight),|o| o.joint(&channel.path,parent_times[k],&mut pose,weight))?;
+                            let weight = above.map_or(Ok(weight),|(o,times)| o.joint(&channel.path,times[k],&mut pose,weight))?;
                             if scale != 1. {
                                 pose = CFrameValue::new(
                                     pose.position.map(|v| v * scale),
@@ -312,16 +327,15 @@ fn transfer(lua: &Lua, ctx: &WorldRef, mut j: Joint, dt: f64) -> mlua::Result<()
         return Ok(());
     }
     let parent = frame(ctx, &j.parent, "CFrame")?;
-    let base = movement::compose(&parent, &frame(ctx, &j.id, "C0")?);
+    let mut base = movement::compose(&parent, &frame(ctx, &j.id, "C0")?);
+    // The parent and C0 translation are common to both samples. Cancel
+    // them before adding small pose deltas, not after rounding to world
+    // coordinates. Keep C1: the rotating child offset contributes motion.
+    base.position = [0.; 3];
     let offset = movement::inverse(&frame(ctx, &j.id, "C1")?);
-    let local = |s: &mut [Contribution]| -> mlua::Result<_> {
-        Ok(movement::compose(
-            &movement::compose(&base, &blend(s)?),
-            &offset,
-        ))
-    };
-    let a = local(&mut j.samples[0])?;
-    let b = local(&mut j.samples[1])?;
+    let a = movement::compose(&base, &blend(&mut j.samples[0])?);
+    let b = movement::compose(&base, &blend(&mut j.samples[1])?);
+    // The fixed C1 rotation cancels in the relative orientation.
     let delta = movement::compose(&b, &movement::inverse(&a));
     let [x, y, z, w] = cframe::matrix_quat(delta.rotation)?;
     let sine = (x * x + y * y + z * z).sqrt();
@@ -339,7 +353,14 @@ fn transfer(lua: &Lua, ctx: &WorldRef, mut j: Joint, dt: f64) -> mlua::Result<()
         geometry::assembly_center_for_motion(ctx, &j.source).unwrap_or(parent.position);
     let inherited = cross(angular, sub(child_center, parent_center));
     let spin = cross(relative, sub(child_center, position));
-    let dv = sub(b.position, a.position);
+    // Difference the rotations before applying the socket arm. Subtracting
+    // two already-offset positions can erase a small translation entirely.
+    let mut dv = sub(b.position, a.position);
+    for (i, value) in dv.iter_mut().enumerate() {
+        for (k, arm) in offset.position.iter().enumerate() {
+            *value += (b.rotation[3*i+k] - a.rotation[3*i+k]) * arm;
+        }
+    }
     let velocity: V = std::array::from_fn(|i| linear[i] + inherited[i] + dv[i] / dt + spin[i]);
     let omega: V = std::array::from_fn(|i| angular[i] + relative[i]);
     if velocity

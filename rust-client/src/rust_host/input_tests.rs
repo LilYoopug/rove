@@ -77,6 +77,83 @@ fn touch_samples_keep_each_fingers_position_through_focus_cancellation() -> mlua
 }
 
 #[test]
+fn mouse_samples_preserve_screen_and_viewport_positions_across_focus_loss() -> mlua::Result<()> {
+    let lua=Lua::new();
+    let ctx=fixture();
+    let sched=Rc::new(RefCell::new(Scheduler::new()));
+    scheduler::install(&lua,&sched)?;
+    crate::rust_host::install_bindings(&lua,&ctx)?;
+    input::update_capabilities(&lua,&json!({"MouseEnabled":true}))?;
+    lua.globals().set("uis",world::instance(&lua,&ctx,"uis")?)?;
+    lua.load(r#"
+        v=vector.create
+        uis.InputBegan:Connect(function(i) pressed=i; start=i.Position end)
+        uis.InputChanged:Connect(function(i) moved=i.Position end)
+        uis.InputEnded:Connect(function(i) ended=i end)
+    "#).exec()?;
+    let send=|events| {
+        input::action(&lua,&ctx,&events)?;
+        let step=scheduler::step(&lua,&sched,Instant::now(),Duration::from_millis(100));
+        assert!(step.errors.is_empty(),"{:?}",step.errors);
+        Ok::<_,mlua::Error>(())
+    };
+    send(json!([
+        {"input_type":"MouseMovement","phase":"change","mouse_location":[50,80]},
+        {"input_type":"MouseButton1","phase":"begin"}
+    ]))?;
+    lua.load("assert(moved==v(50,80,0) and start==moved,'missing click position')").exec()?;
+    send(json!([
+        {"input_type":"MouseMovement","phase":"change","mouse_location":[62,96],"position":[62,60,0]},
+        {"input_type":"MouseMovement","phase":"change","position":[70,65,0]},
+        {"input_type":"MouseWheel","phase":"change","delta":[0,0,-1]}
+    ]))?;
+    lua.load(r#"
+        assert(moved==v(70,65,-1),'wheel lost viewport position or scroll')
+        assert(uis:GetMouseLocation()==Vector2.new(70,101),'lost screen inset')
+    "#).exec()?;
+    send(json!([{"input_type":"Focus","phase":"end"}]))?;
+    lua.load(r#"
+        assert(ended==pressed and ended.UserInputState==Enum.UserInputState.Cancel)
+        assert(ended.Position==v(70,65,0),'cancel lost pointer or inherited scroll')
+    "#).exec()
+}
+
+#[test]
+fn mouse_playback_restores_initial_inset_and_defaults_old_tapes_to_zero() -> mlua::Result<()> {
+    let lua=Lua::new();
+    let ctx=fixture();
+    let sched=install(&lua,&ctx)?;
+    input::update_capabilities(&lua,&json!({"MouseEnabled":true}))?;
+    lua.globals().set("vim",world::instance(&lua,&ctx,"vim")?)?;
+    lua.globals().set("uis",world::instance(&lua,&ctx,"uis")?)?;
+    input::action(&lua,&ctx,&json!([{
+        "input_type":"MouseMovement","phase":"change","mouse_location":[80,96],"position":[80,60,0]
+    }]))?;
+    lua.load("vim:StartRecording()").exec()?;
+    input::action(&lua,&ctx,&json!([
+        {"input_type":"MouseButton1","phase":"begin"},
+        {"input_type":"MouseButton1","phase":"end"}
+    ]))?;
+    lua.load("vim:StopRecording()").exec()?;
+    let mut tape=input::recording_document(&lua)?;
+    input::action(&lua,&ctx,&json!([{
+        "input_type":"MouseMovement","phase":"change","mouse_location":[2,2],"position":[2,2,0]
+    }]))?;
+    scheduler::step(&lua,&sched,Instant::now(),Duration::from_millis(100));
+    lua.load("uis.InputEnded:Connect(function(i) released=i.Position end)").exec()?;
+    for y in [60,96] {
+        lua.globals().set("tape",tape.to_string())?;
+        lua.load("released=nil; vim:StartPlayingJSON(tape)").exec()?;
+        let start=input::state(&lua)?.borrow().playback_started_at.unwrap();
+        input::step(&lua,&ctx,start+Duration::from_secs(2),start)?;
+        scheduler::step(&lua,&sched,Instant::now(),Duration::from_millis(100));
+        lua.load(format!("assert(released==vector.create(80,{y},0),tostring(released))")).exec()?;
+        tape.as_object_mut().unwrap().remove("initialMouseInset");
+    }
+    Ok(())
+}
+
+#[test]
 fn mouse_delta_accumulates_only_mouse_motion_and_expires_between_frames() -> mlua::Result<()> {
     let lua=Lua::new();
     let ctx=fixture();

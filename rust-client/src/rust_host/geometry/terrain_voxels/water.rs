@@ -560,12 +560,28 @@ impl PoolMesh {
             }) {return None;}
         }
         let boundary=self.boundary(center,lo,hi);
+        // A fully flooded hull displaces its own volume, not its enclosing
+        // box. Rotate cached local moments instead of clipping every face.
+        let fully_wet = || {
+            if let Some((_,offset,cov)) = mesh.and_then(FixedGeometry::solid_moments) {
+                let rotate = |v: Vector| std::array::from_fn(|i|
+                    (0..3).map(|k| axes[k][i]*v[k]).sum());
+                let spin_load = omega.map(|w| {
+                    let local = axes.map(|axis| dot3(axis,w));
+                    let trace = cov[0][0]+cov[1][1]+cov[2][2];
+                    rotate(sub3(scale3(local,trace),cov.map(|row| dot3(row,local))))
+                });
+                return Immersion {
+                    fraction:1., center:add3(center,rotate(offset)), spin_load,
+                    touches:true, shape_clipped:true, ..Default::default()
+                };
+            }
+            crate::rust_host::frame_phases::local_physics::owned_shore_cut(
+                shape,rotation,half,center,[0.,1.,0.],f64::INFINITY,omega)
+        };
         if tiles.is_empty() || matches!(boundary,Boundary::Uniform(true)) {
             if let Boundary::Uniform(full)=boundary {
-                return Some(if full {
-                    crate::rust_host::frame_phases::local_physics::owned_shore_cut(
-                        shape,rotation,half,center,[0.,1.,0.],f64::INFINITY,omega)
-                } else { Immersion::default() });
+                return Some(if full { fully_wet() } else { Immersion::default() });
             }
             if let Boundary::Plane(normal,height)=boundary {
                 if let Some(faces)=mesh.and_then(|m|m.water_faces()).filter(|f|f.len()<=16384) {
@@ -574,6 +590,16 @@ impl PoolMesh {
                 }
                 return Some(crate::rust_host::frame_phases::local_physics::owned_shore_cut(
                     shape,rotation,half,center,normal,height,omega));
+            }
+        }
+        if tiles.is_empty() && matches!(boundary,Boundary::Multiple) {
+            if let Some(faces)=mesh.and_then(FixedGeometry::water_faces) {
+                if faces.len().saturating_mul(self.faces.len())>16384 {
+                    let rotate=|v:Vector|std::array::from_fn(|i|(0..3).map(|k|axes[k][i]*v[k]).sum());
+                    if let Some(wet)=box_cut::mesh_columns(center,ext[1],faces.iter().map(|t|t.map(rotate)),self,omega) {
+                        return Some(wet);
+                    }
+                }
             }
         }
         // Preserve the shape solver's face budget for the actual contact
@@ -592,6 +618,21 @@ impl PoolMesh {
                 Boundary::Plane(n,d)=>combined=Self::with_tiles(center,ext,n,d,&tiles),
                 Boundary::Multiple=>combined=shore.corner_tiles(center,ext,&tiles),
                 Boundary::Uniform(true)=>unreachable!(),
+            }
+        }
+        // Composite shores are temporary and normally unindexed. For dense
+        // bodies, index the union once so overlapping water isn't counted twice.
+        if let Some(pool)=combined.as_mut() {
+            if let Some(faces)=mesh.and_then(FixedGeometry::water_faces) {
+                if faces.len().saturating_mul(pool.faces.len())>16384 {
+                    if pool.index.is_empty() && pool.faces.len()>PoolBranch::LEAF {
+                        PoolBranch::build(&mut pool.index,&mut pool.faces,0);
+                    }
+                    let rotate=|v:Vector|std::array::from_fn(|i|(0..3).map(|k|axes[k][i]*v[k]).sum());
+                    if let Some(wet)=box_cut::mesh_columns(center,ext[1],faces.iter().map(|t|t.map(rotate)),pool,omega) {
+                        return Some(wet);
+                    }
+                }
             }
         }
         if let Some(pool)=combined.as_ref().or_else(||tiles.is_empty().then_some(shore)) {
@@ -639,8 +680,7 @@ impl PoolMesh {
         let volume=base.volume+cuts.volume;
         let fraction=(volume/total).min(1.);
         if fraction>=1.-1e-12 {
-            return Some(crate::rust_host::frame_phases::local_physics::owned_shore_cut(
-                shape,rotation,half,center,[0.,1.,0.],f64::INFINITY,omega));
+            return Some(fully_wet());
         }
         let moment=add3(base.moment,cuts.moment);
         Some(Immersion {
@@ -1369,6 +1409,37 @@ fn grid_runs(grid: &TerrainGrid, interval: impl Fn(Voxel) -> Option<(f64,f64)>,
     Some(runs)
 }
 
+// Dense regions are visited in XYZ order, so coalesce wet rows in one
+// pass without probing neighboring cells. Sparse grids visit hash entries
+// out of order; use the ordinary run finder there, skipping distant rows.
+fn mesh_grid_runs(grid: &TerrainGrid, low: Vector, high: Vector) -> Option<Vec<box_cut::Slab>> {
+    let (lo, hi) = aabb_cell_bounds(low, high)?;
+    let volume = (0..3).map(|i| {
+        let start = lo[i].max(grid.bounds_min[i]) as i64;
+        let end = hi[i].min(grid.bounds_max[i]) as i64;
+        (end-start+1).max(0) as u128
+    }).product::<u128>();
+    if volume > grid.len() as u128 {
+        return local_runs(grid, |a,b| (0..3).all(|i| b[i]>=low[i] && a[i]<=high[i]));
+    }
+    let mut runs: Vec<box_cut::Slab> = Vec::new();
+    for_each_cell_in_grid_aabb(grid, low, high, |cell, voxel| {
+        let Some((base, top)) = layer(voxel) else { return true };
+        let [x,y,z] = cell.map(|c| f64::from(c)*CELL_SIZE);
+        if let Some((a,b,_)) = runs.last_mut() {
+            if a[0]==x && a[1]==y+base && b[1]==y+top && b[2]==z {
+                b[2]+=CELL_SIZE;
+                return true;
+            }
+        }
+        runs.push(([x,y+base,z],[x+CELL_SIZE,y+top,z+CELL_SIZE],1.));
+        runs.len()<=8192
+    });
+    if runs.len()>8192 { return None; }
+    box_cut::merge_slabs(&mut runs,1);
+    Some(runs)
+}
+
 // A distant edit invalidates the whole grid but leaves covered disks
 // valid. Check them before paying for another whole-grid scan.
 fn disk_slabs(grid: &TerrainGrid, min: Vector, max: Vector) -> Option<std::rc::Rc<[box_cut::Slab]>> {
@@ -2078,7 +2149,7 @@ pub(crate) fn combined_sample(ctx:&WorldRef,pools:&[std::sync::Arc<str>],part:Op
     let mesh=part.filter(|id|shape==1 && assembly_inertia::is_mesh(ctx,id));
     if !shells.is_empty() {
         let shore=joined_shore(ctx,&ids,&shells)?;
-        let local=mesh.and_then(|id|FixedGeometry::local(ctx,id));
+        let local=mesh.and_then(|id|FixedGeometry::local_for_water(ctx,id,half));
         if mesh.is_some() && local.is_none() {return None;}
         let mut wet=shore.owned_with_slabs(&Default::default(),shape,center,rot,
             scale3(half,2.),local.as_ref(),omega,&slabs)?;
@@ -2248,12 +2319,22 @@ pub(crate) fn sample_bounds(
             if cost == 0 || edited.is_some() {
                 if let Some(cut) = plane_cut(high,true) { return cut; }
                 if !sensor {
+                    // The indexed column solver budgets actual intersections.
+                    // Limit probe storage here, not the Cartesian face count.
+                    let probe=mesh.and_then(|(part,center,rotation,half)|
+                        box_cut::MeshProbe::new(&w,part,center,rotation,half,1));
+                    if let Some(wet)=probe.as_ref().and_then(|p|p.in_shell(shell,omega)) {
+                        return wet;
+                    }
                     // Spend the face budget on the nearby shore, not distant
                     // islands. Aligned boxes already use indexed columns.
                     let local = if needs_shape && shell.faces.len() > 128 {
                         shell.local_shore(scale3(add3(min,max),0.5),scale3(size,0.5))
                             .filter(|shore| shore.faces.len() < shell.faces.len())
                     } else { None };
+                    if let (Some(probe),Some(shore))=(&probe,&local) {
+                        if let Some(wet)=probe.in_shell(shore,omega) { return wet; }
+                    }
                     let shell = local.as_ref().unwrap_or(shell);
                     if let Some((center,r))=sphere {
                         if let Some(wet)=sphere::shell(shell,center,r,omega) { return wet; }
@@ -2264,10 +2345,6 @@ pub(crate) fn sample_bounds(
                         if let Some(wet)=tilted::shell(shell,center,dir,size[axis]*0.5,size[(axis+1)%3]*0.5,omega) {
                             return wet;
                         }
-                    }
-                    if let Some((part,center,rotation,half))=mesh {
-                        if let Some(wet)=box_cut::MeshProbe::new(&w,part,center,rotation,half,shell.faces.len() as u64)
-                            .and_then(|probe|probe.in_shell(shell,omega)) { return wet; }
                     }
                     if let Some((center,rotation,half,shape))=oriented {
                         let body=box_cut::Bounds {center,axes:axes_rot(&rotation),half,shape};
@@ -2373,6 +2450,8 @@ pub(crate) fn sample_bounds(
         // A dense pool can cover thousands of cells but only a few slabs.
         // Share the compacted visit across contact, overhead and volume tests.
         let mut compact = None;
+        let mut footprint_probe = None;
+        let mut filtered_mesh = false;
         // Small force queries already compact only when their triangle
         // budget requires it. Avoid sorting those cells every physics step.
         // Count both sources in the work bound, even when every local cell
@@ -2408,16 +2487,26 @@ pub(crate) fn sample_bounds(
             dx*dx + dz*dz <= radius*radius
         };
         let local = if (needs_shape || circular) && lake.is_none() && tanks.is_empty() && cost > 4096 {
-            grid.and_then(|g| if circular { disk_slabs(g, min, max) } else { local_slabs(g) })
+            grid.and_then(|g| if circular { disk_slabs(g, min, max) }
+                else if mesh.is_some() && pool.is_none() && cost <= 262_144 && cost < g.len() as u64 {
+                    g.water.slabs.get().cloned().flatten()
+                } else { local_slabs(g) })
         } else { None };
         let local = local.as_deref();
+        // A failed whole-grid cache can still contain a small mesh footprint.
+        // Collect local runs before applying the same face filter as snapshots.
+        // Keep the temporary scan bounded and never cache a part-specific cut.
+        let mesh_grid = grid.filter(|_| mesh.is_some() && local.is_none()
+            && lake.is_none() && pool.is_none() && (4097..=262_144).contains(&cost));
         if let Some(slabs) = local {
             cost = slabs.len() as u64;
         } else if (mesh.is_some() || (needs_shape && cost > direct_limit))
             && (sensor || cost > 512)
-            && ((2..=limit).contains(&cost) || !tanks.is_empty())
+            && ((2..=limit).contains(&cost) || !tanks.is_empty() || mesh_grid.is_some())
         {
-            compact = if !tanks.is_empty() {
+            compact = if let Some(g) = mesh_grid {
+                mesh_grid_runs(g, low, high)
+            } else if !tanks.is_empty() {
                 // Rectilinear mesh pools already have disjoint boxes.
                 // Overlay edits before sampling, including extensions
                 // outside the original shell and cuts inside its banks.
@@ -2438,6 +2527,14 @@ pub(crate) fn sample_bounds(
                 // Keep tangencies for face-only sensor contacts.
                 if slabs.len() > 512 && circular {
                     slabs.retain(|&(a,b,_)| overlaps_disk(a,b));
+                }
+                if slabs.len() > 512 && !matches!(pool, Some(Pool::Shell(_))) {
+                    if let Some((part,center,rotation,half)) = mesh {
+                        footprint_probe = box_cut::MeshProbe::new(&w,part,center,rotation,half,1);
+                        if let Some(probe) = &footprint_probe {
+                            filtered_mesh = probe.retain_footprint(slabs);
+                        }
+                    }
                 }
                 cost = slabs.len() as u64;
             }
@@ -2529,20 +2626,24 @@ pub(crate) fn sample_bounds(
             // If the overhead region exhausts the geometry budget, still
             // try the smaller body region for exact tangent contacts.
             let shared = if check_surface && cost>0 { edited_surface(shell) } else { None };
-            let edited = if check_surface && cost>0 && shared.is_none_or(|s| s.faces.len()>512) {
+            let limit = part_queries::MAX_CONTACT_FACES;
+            let edited = if check_surface && cost>0 && shared.is_none_or(|s| s.faces.len()>limit) {
                 let top = max.map(|v| v+pad);
                 let end = aabb_cell_bounds(low,top).map_or(hi,|(_,end)|end);
                 shell.edited_shore(grid,low,top,lo,end)
             } else { None };
-            let local = if check_surface && cost==0 && shell.faces.len()>512 {
+            // Cropping is an optimization, not a contact limit. Skip rebuilding
+            // the surface when the probe already encloses the entire lake.
+            let local = if check_surface && cost==0 && shell.faces.len()>512
+                && (0..3).any(|i| shell.low[i]<min[i] || shell.high[i]>max[i]) {
                 shell.local_shore(p,scale3(size,0.5))
             } else { None };
             let shell = edited.as_ref().or(shared).or(local.as_ref()).unwrap_or(shell);
-            if check_surface && shell.faces.len()<=512
+            if check_surface && shell.faces.len()<=limit
                 && (edited.is_some() || shared.is_some() || (cost==0 && contact[0]>0.)) {
                 if shell.faces.is_empty() { return Immersion::default(); }
                 shell_touch = if let Some((part,center,rotation,half))=mesh {
-                    box_cut::MeshProbe::new(&w,part,center,rotation,half,shell.faces.len() as u64)
+                    box_cut::MeshProbe::new(&w,part,center,rotation,half,1)
                         .and_then(|probe|probe.touches_shell(shell))
                 } else {
                     let part = if let Some(box_cut::Bounds {center,axes,half,shape})=oriented {
@@ -2588,10 +2689,13 @@ pub(crate) fn sample_bounds(
                 }
                 if let Some((part, center, rotation, half)) = mesh.filter(|_| sensor) {
                     let probe = mesh_probe.get_or_init(|| {
-                        box_cut::MeshProbe::new(&w, part, center, rotation, half, cost)
+                        let probe = footprint_probe.take().or_else(||
+                            box_cut::MeshProbe::new(&w, part, center, rotation, half, 1))?;
+                        let index = probe.cell_index(cost, &mut probe_work);
+                        Some((probe, index))
                     });
-                    if let Some(probe) = probe {
-                        touches = probe.touches(a, b, &mut probe_work);
+                    if let Some((probe, index)) = probe {
+                        touches = probe.touches(a, b, &mut probe_work, index.as_ref());
                     }
                 }
                 if let Some(axis) = cylinder_axis.filter(|_| sensor) {
@@ -2712,7 +2816,7 @@ pub(crate) fn sample_bounds(
                                 (2,rot,h)
                             } else { (0,IDENTITY_ROT,scale3(size,0.5)) };
                             let local = match mesh {
-                                Some((id,..)) => Some(FixedGeometry::local(ctx,id)?),
+                                Some((id,..)) => Some(FixedGeometry::local_for_water(ctx,id,half)?),
                                 None => None,
                             };
                             if wet.fraction < FULL {
@@ -2749,7 +2853,7 @@ pub(crate) fn sample_bounds(
                         } else {
                             body.overhead(max[1], visit)
                         };
-                    } else if let Some(Some(probe)) = mesh_probe.get() {
+                    } else if let Some(Some((probe, None))) = mesh_probe.get() {
                         covered = probe.overhead(max[1], visit);
                     }
                 }
@@ -2788,7 +2892,7 @@ pub(crate) fn sample_bounds(
                     // convex pieces must be clipped even for a flat shoreline.
                     let received = mesh.is_some_and(|(part,_,rot,half)|
                         crate::rust_host::geometry::fluid_surface::Surface::new(&w,part,rot,half).is_none());
-                    if !planar || received { return clip_cells().unwrap_or(wet); }
+                    if filtered_mesh || !planar || received { return clip_cells().unwrap_or(wet); }
                 }
             }
         }

@@ -590,6 +590,133 @@ fn invalid_input_and_budget_failures_are_atomic() {
 }
 
 #[test]
+fn adjacent_received_ticks_survive_float_time_collisions() {
+    let (lua,ctx,_)=setup();
+    let mut bytes=vec![2,0,0,0,2,0,0,0];
+    for n in [1f64,2.] {
+        bytes.extend([0,0,9,0,0,0,6]);
+        bytes.extend(n.to_le_bytes());
+        bytes.extend([0;8]);
+    }
+    // At 8192 seconds ticks 2 and 3 round to the same float.
+    let tick=8192*2400;
+    for word in [1i32,2,tick+2,tick+3] { bytes.extend(word.to_le_bytes()); }
+    world::apply_delta_with_lua(&lua,&ctx,&json!({
+        "version":1,"delta":true,"sequence":1,"actions":[
+        {"kind":"create","sequence":1,"node":{"id":"long","class_name":"ValueCurve","name":"Long",
+        "parent":"workspace","properties":{"ValuesAndTimes":{"$bytes_hex":values::hex_encode(&bytes)}},
+        "attributes":{},"attributes_known":true,"collection_tags":[],"collection_tags_known":true}}
+    ]}),None).unwrap();
+    lua.load(r#"
+        local c=workspace.Long
+        local keys=c:GetKeys()
+        assert(keys[1].Time==keys[2].Time)
+        assert(c:SetKeys({keys[2],keys[1]})==2,"lost a tick")
+        keys[2].Value=9
+        local edit=c:InsertKey(keys[2])
+        assert(not edit[1] and edit[2]==2)
+        assert(c:GetKeyAtIndex(1).Value==1 and c:GetKeyAtIndex(2).Value==9)
+        local pair=c:GetKeyIndicesAtTime(keys[2].Time)
+        assert(pair[1]==pair[2] and c:GetValueAtTime(keys[2].Time)==c:GetKeyAtIndex(pair[1]).Value)
+    "#).exec().unwrap();
+}
+
+#[test]
+fn received_value_curve_decodes_typed_keys_and_rejects_corrupt_updates() {
+    let (lua,ctx,_)=setup();
+    let payload = |rows: &[Vec<u8>]| {
+        let mut bytes=vec![2,0,0,0,2,0,0,0];
+        for row in rows {
+            bytes.extend([1,0]);
+            bytes.extend((row.len() as u32).to_le_bytes());
+            bytes.extend(row);
+            bytes.extend([0;8]);
+        }
+        for word in [1i32,2,-2400,2400] { bytes.extend(word.to_le_bytes()); }
+        bytes
+    };
+    let vector = |x:f32| {
+        let mut row=vec![17];
+        for n in [x,2.,3.] { row.extend(n.to_le_bytes()); }
+        row
+    };
+    let bytes=payload(&[vector(0.),vector(4.)]);
+    for end in 0..bytes.len() { assert!(variant::decode_binary(&bytes[..end]).is_none()); }
+    assert!(variant::decode_binary(&payload(&[vector(1.),vec![3,1]])).is_none());
+    let wire=|bytes:&[u8]| json!({"$bytes_hex":values::hex_encode(bytes)});
+    world::apply_delta_with_lua(&lua,&ctx,&json!({"version":1,"delta":true,"sequence":1,"actions":[
+        {"kind":"create","sequence":1,"node":{"id":"v","class_name":"ValueCurve","name":"Motion",
+        "parent":"workspace","properties":{"Archivable":true,"ValuesAndTimes":wire(&bytes)},
+        "attributes":{},"attributes_known":true,"collection_tags":[],"collection_tags_known":true}}
+    ]}),None).unwrap();
+    lua.load(r#"
+        local c=workspace.Motion
+        assert(c.Length==2 and c.ValueType=="Vector3")
+        assert(c:GetValueAtTime(0)==Vector3.new(2,2,3))
+        copy=c:Clone()
+        assert(copy:GetKeys()[1].Time==-1)
+    "#).exec().unwrap();
+    let update=|seq,bytes:&[u8]| world::apply_delta_with_lua(&lua,&ctx,&json!({
+        "version":1,"delta":true,"sequence":seq,"actions":[
+        {"kind":"set","sequence":seq,"id":"v","property":"ValuesAndTimes","value":wire(bytes)}
+    ]}),None).unwrap();
+    update(2,&payload(&[vec![3,1],vec![3,0]]));
+    lua.load("assert(workspace.Motion:GetValueAtTime(0)==true and workspace.Motion:GetValueAtTime(1)==false)").exec().unwrap();
+    update(3,&bytes[..12]);
+    lua.load("assert(not pcall(function() workspace.Motion:GetKeys() end) and copy.ValueType=='Vector3')").exec().unwrap();
+}
+
+#[test]
+fn received_rotation_curve_retains_tangents_and_step_keys() {
+    let (lua,ctx,_)=setup();
+    let mut bytes=vec![1,0,0,0,3,0,0,0];
+    for (tag,y,w) in [(14,0f32,1f32),(12,1.,1.),(13,0.,1.)] {
+        bytes.push(tag);
+        for v in [0.,y,0.,w,1.,2.] { bytes.extend(v.to_le_bytes()); }
+    }
+    for word in [1i32,3,-2400,0,2400] { bytes.extend(word.to_le_bytes()); }
+    let payload=json!({"$bytes_hex":values::hex_encode(&bytes)});
+    world::apply_delta_with_lua(&lua,&ctx,&json!({"version":1,"delta":true,"sequence":1,"actions":[
+        {"kind":"create","sequence":1,"node":{"id":"turn","class_name":"RotationCurve","name":"Turn",
+        "parent":"workspace","properties":{"Archivable":true,"ValuesAndTimes":payload},
+        "attributes":{},"attributes_known":true,"collection_tags":[],"collection_tags_known":true}}
+    ]}),None).unwrap();
+    lua.load(r#"
+        local c=workspace.Turn
+        local k=c:GetKeys()
+        assert(#k==3 and k[1].Time==-1 and k[1].RightTangent==2)
+        assert(k[2].LeftTangent==1 and k[2].Interpolation==Enum.KeyInterpolationMode.Constant)
+        assert(math.abs(c:GetValueAtTime(.99).LookVector.X+1)<.00001)
+        assert(c:GetValueAtTime(1).LookVector.Z==-1)
+    "#).exec().unwrap();
+}
+
+#[test]
+fn received_marker_keys_refresh_and_clone_independently() {
+    let (lua,ctx,_)=setup();
+    let mut bytes=vec![2,0,0,0,1,0,0,0];
+    bytes.extend(b"beat\0");
+    for word in [1i32,1,-1200] { bytes.extend(word.to_le_bytes()); }
+    let payload=json!({"$bytes_hex":values::hex_encode(&bytes)});
+    world::apply_delta_with_lua(&lua,&ctx,&json!({"version":1,"delta":true,"sequence":1,"actions":[
+        {"kind":"create","sequence":1,"node":{"id":"received","class_name":"MarkerCurve","name":"Received",
+        "parent":"workspace","properties":{"Archivable":true,"ValuesAndTimes":payload},
+        "attributes":{},"attributes_known":true,"collection_tags":[],"collection_tags_known":true}}
+    ]}),None).unwrap();
+    lua.load(r#"
+        local c=workspace.Received
+        assert(c.Length==1 and c:GetMarkerAtIndex(1).Time==-.5)
+        copy=c:Clone()
+        copy:InsertMarkerAtTime(1,"new")
+        assert(c.Length==1 and copy.Length==2)
+    "#).exec().unwrap();
+    world::apply_delta_with_lua(&lua,&ctx,&json!({"version":1,"delta":true,"sequence":2,"actions":[
+        {"kind":"set","sequence":2,"id":"received","property":"ValuesAndTimes","value":{"$bytes_hex":"02"}}
+    ]}),None).unwrap();
+    lua.load("assert(not pcall(function() workspace.Received:GetMarkers() end) and copy:GetMarkers()[1].Value=='beat')").exec().unwrap();
+}
+
+#[test]
 fn received_float_keys_drive_sampling_cloning_and_clip_duration() {
     let (lua, ctx, _) = setup();
     let payload = |ticks:u32| {

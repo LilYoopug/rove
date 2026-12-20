@@ -169,7 +169,8 @@ fn deserialize_value<'de, D: serde::Deserializer<'de>>(
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(super) struct Key {
-    pub(super) time: f32,
+    // Registration needs the original tick; script lookups use float precision.
+    pub(super) time: f64,
     #[serde(
         serialize_with = "serialize_value",
         deserialize_with = "deserialize_value"
@@ -203,7 +204,7 @@ impl Key {
             _ => return Err(err("Enum.KeyInterpolationMode expected")),
         };
         Ok(Self {
-            time: number(args.front())? as f32,
+            time: number(args.front())? as f32 as f64,
             value: Payload::capture(lua, &args[1])?,
             interpolation,
             left: None,
@@ -226,15 +227,16 @@ impl Key {
         self.value.same_type(&b.value)
     }
     fn check(&self) -> Result<()> {
-        valid_key(self.time as f64, self.interpolation, self.left, self.right)
+        valid_key(self.time, self.interpolation, self.left, self.right)
     }
 }
 impl UserData for Key {
     fn add_fields<F: UserDataFields<Self>>(f: &mut F) {
         f.add_meta_field("__type", "ValueCurveKey");
-        f.add_field_method_get("Time", |_, k| Ok(k.time));
+        f.add_field_method_get("Time", |_, k| Ok(k.time as f32));
         f.add_field_method_set("Time", |_, k, t: f64| {
-            k.time = finite(t)? as f32;
+            let time = finite(t)? as f32;
+            if time != k.time as f32 { k.time = time as f64; }
             Ok(())
         });
         f.add_field_method_get("Value", |lua, k| values::from_json(lua, &k.value.wire));
@@ -285,6 +287,46 @@ fn encode(u: &AnyUserData) -> Result<Option<Json>> {
     Ok(Some(json!({(TAG):&*k})))
 }
 
+/// Version 2 stores length-prefixed typed values before a separate v1 time array.
+pub(super) fn decode_binary(bytes: &[u8]) -> Option<Data> {
+    use rove_client_core::{replication::decode_received_attribute, wire::Reader};
+    let mut input = Reader::new(bytes);
+    if input.u32().ok()? != 2 { return None; }
+    let count = input.u32().ok()? as usize;
+    if count > MAX_KEYS || input.remaining() < 8 + count * 19 { return None; }
+    let mut records = Reader::new(input.take(input.remaining() - 8 - count * 4).ok()?);
+    if input.u32().ok()? != 1 || input.u32().ok()? as usize != count { return None; }
+    let mut keys = Vec::with_capacity(count);
+    let mut remaining = MAX_BYTES - 128;
+    for _ in 0..count {
+        let interpolation = i32::from(records.u8().ok()?);
+        let flags = records.u8().ok()?;
+        let len = records.u32().ok()? as usize;
+        if flags > 3 || len > MAX_VALUE_BYTES { return None; }
+        let raw = records.take(len).ok()?;
+        // Reject containers before expanding them into a JSON tree.
+        if !matches!(*raw.first()?, 1..=6 | 9 | 10 | 14..=21 | 23 | 25 | 27 | 28) {
+            return None;
+        }
+        let wire = decode_received_attribute(raw).ok()?;
+        let left = finite(records.f32().ok()? as f64).ok()?;
+        let right = finite(records.f32().ok()? as f64).ok()?;
+        let key = Key {
+            time: input.i32().ok()? as f64 / 2400.,
+            value: Arc::new(Payload::from_wire(wire).ok()?),
+            interpolation,
+            left: (flags & 1 != 0).then_some(left),
+            right: (flags & 2 != 0).then_some(right),
+        };
+        remaining = remaining.checked_sub(key.bytes())?;
+        keys.push(key);
+    }
+    if records.remaining() != 0 { return None; }
+    let data = Data::Variant(keys);
+    data.validate("ValueCurve", false).ok()?;
+    Some(data)
+}
+
 pub(super) fn validate(keys: &[Key]) -> Result<()> {
     for key in keys {
         key.check()?;
@@ -323,20 +365,29 @@ pub(super) fn mismatch(lua: &Lua, ctx: &WorldRef) -> Result<()> {
     )
 }
 
+// A script time denotes the last key visible at that float, as in sampling.
+// A copied key can also carry a finer source tick; never round that away.
+pub(super) fn resolve_time(keys: &[Key], time: f64) -> f64 {
+    let visible = time as f32;
+    if time != visible as f64 { return time; }
+    let end = keys.partition_point(|k| (k.time as f32) <= visible);
+    keys[..end].last().filter(|k| k.time as f32 == visible).map_or(time, |k| k.time)
+}
+
 pub(super) fn sample(lua: &Lua, keys: &[Key], time: f64) -> Result<Value> {
-    let time = time as f32;
-    let end = keys.partition_point(|k| k.time <= time);
+    let time = time as f32 as f64;
+    let end = keys.partition_point(|k| (k.time as f32 as f64) <= time);
     let Some(a) = keys.get(end.saturating_sub(1)) else {
         return Ok(Value::Nil);
     };
     let Some(b) = keys
         .get(end)
-        .filter(|_| end > 0 && time > a.time && a.value.continuous && a.interpolation != 0)
+        .filter(|_| end > 0 && time > a.time as f32 as f64 && a.value.continuous && a.interpolation != 0)
     else {
         return values::from_json(lua, &a.value.wire);
     };
-    let dt = b.time as f64 - a.time as f64;
-    let t = (time as f64 - a.time as f64) / dt;
+    let dt = b.time - a.time;
+    let t = (time - a.time) / dt;
     let (x, y) = (&a.value.wire, &b.value.wire);
     let cubic = |x, y| hermite(x, y, a.right.unwrap_or(0.), b.left.unwrap_or(0.), dt, t);
     if let (Some(x), Some(y)) = (x.as_f64(), y.as_f64()) {
@@ -365,7 +416,7 @@ pub(super) fn insert_key(
     ctx: &WorldRef,
     id: &str,
     current: &Data,
-    key: Key,
+    mut key: Key,
 ) -> Result<MultiValue> {
     let Data::Variant(keys) = current else {
         return Err(err("ValueCurve key data unavailable"));
@@ -374,7 +425,8 @@ pub(super) fn insert_key(
         mismatch(lua, ctx)?;
         return insertion_result(lua, false, -1);
     }
-    let (next, added, index) = insert_sorted(keys, key, |k| k.time as f64, Data::Variant)?;
+    key.time = resolve_time(keys, key.time);
+    let (next, added, index) = insert_sorted(keys, key, |k| k.time, Data::Variant)?;
     commit(lua, ctx, id, next)?;
     insertion_result(lua, added, index as i64 + 1)
 }

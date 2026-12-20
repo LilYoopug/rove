@@ -341,6 +341,159 @@ fn locally_registered_graph_copies_are_editable_and_do_not_request_assets() {
 }
 
 #[test]
+fn imported_quaternion_rotation_drives_evaluator_and_editable_curve() {
+    check_imported_rotation(-0.70710677, -0.70710677, std::f64::consts::FRAC_PI_2);
+    check_imported_rotation(-1., 0., std::f64::consts::PI);
+}
+
+fn check_imported_rotation(end_y: f32, end_w: f32, angle: f64) {
+    use base64::Engine;
+    let mut bytes=vec![1,0,0,0,2,0,0,0];
+    for (y,w) in [(0f32,1f32),(end_y,end_w)] {
+        bytes.push(13);
+        for v in [0.,y,0.,w,0.,0.] { bytes.extend(v.to_le_bytes()); }
+    }
+    for word in [1u32,2,0,2400] { bytes.extend(word.to_le_bytes()); }
+    let encoded=base64::engine::general_purpose::STANDARD.encode(bytes);
+    let mut typed=vec![2,0,0,0,2,0,0,0];
+    for value in [2f64,6.] {
+        typed.extend([2,3,9,0,0,0,6]);
+        typed.extend(value.to_le_bytes());
+        typed.extend(4f32.to_le_bytes());
+        typed.extend(4f32.to_le_bytes());
+    }
+    for word in [1u32,2,0,2400] { typed.extend(word.to_le_bytes()); }
+    let typed=base64::engine::general_purpose::STANDARD.encode(typed);
+    let xml=format!(r#"<roblox version="4">
+        <Item class="CurveAnimation" referent="a"><Properties><string name="Name">Turn</string></Properties>
+        <Item class="ValueCurve" referent="v"><Properties><string name="Name">Gain</string>
+        <BinaryString name="ValuesAndTimes">{typed}</BinaryString></Properties></Item>
+        <Item class="Folder" referent="b"><Properties><string name="Name">Root</string></Properties>
+        <Item class="RotationCurve" referent="c"><Properties><string name="Name">Rotation</string>
+        <BinaryString name="ValuesAndTimes">{encoded}</BinaryString></Properties></Item></Item></Item></roblox>"#);
+    let (clip,_)=animation_codec::decode_packed(xml.as_bytes()).unwrap();
+    let (lua,ctx,scheduler)=setup();
+    lua.globals().set("expectedAngle",angle).unwrap();
+    start(&lua,&scheduler,r#"
+        local provider=game:GetService("AnimationClipProvider")
+        local copy=provider:GetAnimationClipAsync("asset")
+        local rot=copy.Root.Rotation
+        assert(copy.Gain.ValueType=="number" and copy.Gain:GetValueAtTime(.25)==3)
+        assert(copy.Gain:GetKeyAtIndex(1).RightTangent==4)
+        assert(rot.Length==2 and copy.Length==1)
+        local ev=provider:GetClipEvaluatorAsync("asset")
+        local function check(frame,t)
+            local expected=CFrame.Angles(0,t*expectedAngle,0)
+            assert((frame.LookVector-expected.LookVector).Magnitude<.00001)
+        end
+        check(rot:GetValueAtTime(.37),.37)
+        rot:SetKeys({})
+        check(ev:Sample(.37).Root,.37)
+        local seq=game:GetService("KeyframeSequenceProvider"):GetKeyframeSequenceAsync("asset")
+        check(seq:GetKeyframes()[16].Root.CFrame,.5)
+        completed=true
+    "#);
+    complete(&lua,clip);
+    finish(&lua,&ctx,&scheduler);
+    assert!(lua.globals().get::<bool>("completed").unwrap());
+}
+
+#[test]
+fn imported_marker_and_value_edits_stay_on_the_matching_motion_tick() {
+    use base64::Engine;
+    let mut marker = vec![2,0,0,0,1,0,0,0];
+    marker.extend(b"beat\0");
+    for word in [1u32,1,640] { marker.extend(word.to_le_bytes()); }
+    let mut typed = vec![2,0,0,0,2,0,0,0];
+    for value in [1f64,2.] {
+        typed.extend([1,0,9,0,0,0,6]);
+        typed.extend(value.to_le_bytes());
+        typed.extend([0;8]);
+    }
+    for word in [1u32,2,0,640] { typed.extend(word.to_le_bytes()); }
+    let mut motion = vec![2,0,0,0,2,0,0,0];
+    for value in [0f32,1.] {
+        motion.extend([0,0]);
+        motion.extend(value.to_le_bytes());
+        motion.extend([0;8]);
+    }
+    for word in [1u32,2,0,640] { motion.extend(word.to_le_bytes()); }
+    let encode = base64::engine::general_purpose::STANDARD;
+    let xml = format!(r#"<roblox version="4"><Item class="CurveAnimation" referent="a">
+        <Item class="MarkerCurve" referent="b"><Properties><string name="Name">Cue</string>
+        <BinaryString name="ValuesAndTimes">{}</BinaryString></Properties></Item>
+        <Item class="ValueCurve" referent="v"><Properties><string name="Name">Gain</string>
+        <BinaryString name="ValuesAndTimes">{}</BinaryString></Properties></Item>
+        <Item class="Folder" referent="c"><Properties><string name="Name">Root</string></Properties>
+        <Item class="Vector3Curve" referent="d"><Properties><string name="Name">Position</string></Properties>
+        <Item class="FloatCurve" referent="e"><Properties><string name="Name">X</string>
+        <BinaryString name="ValuesAndTimes">{}</BinaryString></Properties></Item></Item></Item>
+        </Item></roblox>"#, encode.encode(marker), encode.encode(typed), encode.encode(motion));
+    let (clip,_)=animation_codec::decode_packed(xml.as_bytes()).unwrap();
+    let (lua,ctx,scheduler)=setup();
+    start(&lua,&scheduler,r#"
+        local provider=game:GetService("AnimationClipProvider")
+        local copy=provider:GetAnimationClipAsync("asset")
+        local cue=copy.Cue
+        local result=cue:InsertMarkerAtTime(cue:GetMarkerAtIndex(1).Time,"edited")
+        assert(not result[1] and cue.Length==1)
+        local gain=copy.Gain
+        local key=gain:GetKeyAtIndex(2)
+        key.Time=key.Time
+        key.Value=3
+        assert(not gain:InsertKey(key)[1])
+        gain:SetKeys(gain:GetKeys())
+        assert(gain.Length==2 and gain:GetValueAtTime(key.Time)==3)
+        local id=provider:RegisterAnimationClip(copy)
+        local frames=game:GetService("KeyframeSequenceProvider"):GetKeyframeSequenceAsync(id):GetKeyframes()
+        assert(#frames==2,tostring(#frames))
+        assert(frames[2].Root.CFrame.X==1 and frames[2].Cue.Value=="edited")
+        completed=true
+    "#);
+    complete(&lua,clip);
+    finish(&lua,&ctx,&scheduler);
+    assert!(lua.globals().get::<bool>("completed").unwrap());
+}
+
+#[test]
+fn imported_marker_curves_drive_track_events_and_editable_keys() {
+    use base64::Engine;
+    let mut bytes = vec![2,0,0,0, 2,0,0,0];
+    bytes.extend(b"left\0right\0");
+    for word in [1u32,2,600,2400] { bytes.extend(word.to_le_bytes()); }
+    let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+    let xml = format!(r#"<roblox version="4">
+        <Item class="CurveAnimation" referent="a"><Properties><string name="Name">Steps</string></Properties>
+        <Item class="Folder" referent="b"><Properties><string name="Name">Events</string></Properties>
+        <Item class="MarkerCurve" referent="c"><Properties><string name="Name">Foot</string>
+        <BinaryString name="ValuesAndTimes">{encoded}</BinaryString></Properties></Item></Item></Item></roblox>"#);
+    let (clip,_)=animation_codec::decode_packed(xml.as_bytes()).unwrap();
+    let (lua,ctx,scheduler)=setup();
+    start(&lua,&scheduler,r#"
+        local provider=game:GetService("AnimationClipProvider")
+        local copy=provider:GetAnimationClipAsync("asset")
+        local foot=copy.Events.Foot
+        assert(copy:IsA("CurveAnimation") and foot.Length==2 and copy.Length==1)
+        assert(foot:GetMarkerAtIndex(1).Time==.25 and foot:GetMarkerAtIndex(2).Value=="right")
+        foot:InsertMarkerAtTime(.25,"edited")
+        local seq=game:GetService("KeyframeSequenceProvider"):GetKeyframeSequenceAsync("asset")
+        assert(seq:GetKeyframes()[2].Foot.Value=="left")
+        local animator=Instance.new("Animator",Instance.new("AnimationController",workspace))
+        local a=Instance.new("Animation")
+        a.AnimationId="asset"
+        track=animator:LoadAnimation(a)
+        hits={}
+        track:GetMarkerReachedSignal("Foot"):Connect(function(v) table.insert(hits,v) end)
+        track:Play(0)
+    "#);
+    complete(&lua,clip);
+    finish(&lua,&ctx,&scheduler);
+    super::super::step(&lua,&ctx,0.25).unwrap();
+    run(&lua,&scheduler);
+    lua.load("assert(#hits==1 and hits[1]=='left')").exec().unwrap();
+}
+
+#[test]
 fn imported_curve_asset_preserves_authored_steps_and_editable_keys() {
     use base64::Engine;
     let mut bytes = Vec::new();
@@ -356,6 +509,10 @@ fn imported_curve_asset_preserves_authored_steps_and_editable_keys() {
         <Item class="CurveAnimation" referent="a"><Properties><string name="Name">Move</string></Properties>
         <Item class="AnimationRigData" referent="rig"><Properties><string name="Name">Skeleton</string>
         <BinaryString name="Generic">gAD9</BinaryString></Properties></Item>
+        <Item class="Folder" referent="torso"><Properties><string name="Name">Torso</string></Properties>
+        <Item class="Folder" referent="guideface"><Properties><string name="Name">FaceControls</string></Properties>
+        <Item class="FloatCurve" referent="jaw"><Properties><string name="Name">JawDrop</string>
+        <BinaryString name="ValuesAndTimes">{encoded}</BinaryString></Properties></Item></Item></Item>
         <Item class="Folder" referent="b"><Properties><string name="Name">Head</string></Properties>
         <Item class="IntValue" referent="note"><Properties><string name="Name">Null</string></Properties>
         <Item class="FloatCurve" referent="unused"><Properties><string name="Name">X</string></Properties></Item>
@@ -379,6 +536,8 @@ fn imported_curve_asset_preserves_authored_steps_and_editable_keys() {
             assert(ev:Sample(1).Head.Y==0)
             local copy=provider:GetAnimationClipAsync("asset")
             assert(copy:IsA("CurveAnimation") and copy.Name=="Move")
+            assert(ev:Sample(1).JawDrop==nil)
+            assert(copy.Torso.FaceControls.JawDrop:GetValueAtTime(1)==1)
             assert(copy.Head.Guide:Y():GetValueAtTime(1)==1)
             assert(copy.Head.Position:Y().Length==0)
             assert(copy.Skeleton:IsA("AnimationRigData"))
@@ -430,6 +589,12 @@ fn curve_evaluator_preserves_steps_and_cubic_motion_between_preview_frames() {
         assert(before.Head.X==0 and before.JawDrop==0, tostring(before.Head.X))
         assert(ev:Sample(1).Head.X==1 and ev:Sample(1).JawDrop==1)
         assert(math.abs(ev:Sample(1/60).Head.Y-expected)<1e-6)
+        local seq=game:GetService("KeyframeSequenceProvider"):GetKeyframeSequenceAsync(id)
+        local replay=provider:GetClipEvaluatorAsync(provider:RegisterAnimationClip(seq))
+        local held=replay:Sample(.999)
+        assert(held.Head.X==0,"early step: "..tostring(held.Head.X))
+        assert(held.Head.Y>9.99 and held.JawDrop==0)
+        assert(replay:Sample(1).Head.X==1)
         completed=true
     "#);
     finish(&lua,&ctx,&scheduler);
@@ -462,6 +627,94 @@ fn editable_pose_values_survive_playback_normalization() {
             end
         end
         assert(provider:RegisterAnimationClip(copy)==hash)
+        completed=true
+    "#);
+    finish(&lua,&ctx,&scheduler);
+    assert!(lua.globals().get::<bool>("completed").unwrap());
+}
+
+#[test]
+fn only_face_folders_drive_numeric_channels_and_only_pose_chains_drive_joints() {
+    let (lua,ctx,scheduler)=setup();
+    start(&lua,&scheduler,r#"
+        local provider=game:GetService("AnimationClipProvider")
+        local seq=Instance.new("KeyframeSequence")
+        local f=Instance.new("Keyframe",seq)
+        local head=Instance.new("Pose",f)
+        head.Name="Head"
+        for i,class in {"Folder","Pose"} do
+            local face=Instance.new(class,head)
+            face.Name="FaceControls"
+            local jaw=Instance.new("NumberPose",face)
+            jaw.Name="JawDrop"
+            jaw.Value=i/4
+            local tip=Instance.new("Pose",jaw)
+            tip.Name="Tip"
+            tip.CFrame=CFrame.new(i,0,0)
+            tip.Weight=0.5
+            tip:SetAttribute("Index",i)
+        end
+        collisionId=provider:RegisterAnimationClip(seq)
+        local copy=provider:GetAnimationClipAsync(collisionId)
+        for i,face in copy:GetKeyframes()[1].Head:GetChildren() do
+            local jaw=face.JawDrop
+            assert(jaw.Value==i/4 and jaw.Tip.CFrame.X==i and jaw.Tip.Weight==0.5)
+            assert(jaw.Tip:GetAttribute("Index")==i)
+        end
+        assert(provider:RegisterAnimationClip(copy)==collisionId)
+        completed=true
+    "#);
+    finish(&lua,&ctx,&scheduler);
+    assert!(lua.globals().get::<bool>("completed").unwrap());
+    let id=lua.globals().get::<String>("collisionId").unwrap();
+    let store=ensure_store(&lua);
+    let clip=&store.animation_clips[&id];
+    let poses=clip.poses();
+    assert_eq!(poses.numbers.len(),1);
+    assert_eq!(clip.sample_number(0,&poses.numbers[0],0.).unwrap().0,0.25);
+    assert_eq!(poses.channels.len(),2);
+}
+
+#[test]
+fn nested_number_poses_survive_local_clip_registration() {
+    let (lua,ctx,scheduler)=setup();
+    start(&lua,&scheduler,r#"
+        local provider=game:GetService("AnimationClipProvider")
+        local seq=Instance.new("KeyframeSequence")
+        local frame=Instance.new("Keyframe",seq)
+        local head=Instance.new("Pose",frame)
+        head.Name="Head"
+        local face=Instance.new("Folder",head)
+        face.Name="FaceControls"
+        local jaw=Instance.new("NumberPose",face)
+        jaw.Name="JawDrop"
+        jaw.Value=0.25
+        for i,parent in {frame,jaw} do
+            local n=Instance.new("NumberPose",parent)
+            n.Name="Custom"
+            n.Value=i/4
+            n.Weight=0.75
+            n.EasingStyle=Enum.PoseEasingStyle.Constant
+            n:SetAttribute("Index",i)
+            local p=Instance.new("Pose",n)
+            p.Name="Tip"
+            p.CFrame=CFrame.new(i,0,0)
+        end
+        local id=provider:RegisterAnimationClip(seq)
+        frame.Custom.Value=0
+        assert(provider:RegisterAnimationClip(seq)~=id)
+        seq:Destroy()
+        local copy=provider:GetAnimationClipAsync(id)
+        local f=copy:GetKeyframes()[1]
+        local j=f.Head.FaceControls.JawDrop
+        assert(j.Value==0.25)
+        for i,parent in {f,j} do
+            local n=parent.Custom
+            assert(n:IsA("NumberPose") and n.Value==i/4 and n.Weight==0.75)
+            assert(n.EasingStyle==Enum.PoseEasingStyle.Constant and n:GetAttribute("Index")==i)
+            assert(n.Tip.CFrame==CFrame.new(i,0,0))
+        end
+        assert(provider:RegisterAnimationClip(copy)==id)
         completed=true
     "#);
     finish(&lua,&ctx,&scheduler);
@@ -634,6 +887,289 @@ fn curve_preview_attributes_are_snapshotted_and_isolated() {
     "#);
     finish(&lua,&ctx,&scheduler);
     assert!(lua.globals().get::<bool>("completed").unwrap());
+}
+
+#[test]
+fn stepped_joints_and_facial_keys_hold_through_intervening_events() {
+    let (lua,ctx,scheduler)=setup();
+    start(&lua,&scheduler,r#"
+        local provider=game:GetService("AnimationClipProvider")
+        local clip=Instance.new("CurveAnimation")
+        local head=Instance.new("Folder",clip)
+        head.Name="Head"
+        local pos=Instance.new("Vector3Curve",head)
+        pos.Name="Position"
+        local face=Instance.new("Folder",head)
+        face.Name="FaceControls"
+        local jaw=Instance.new("FloatCurve",face)
+        jaw.Name="JawDrop"
+        local hold=Enum.KeyInterpolationMode.Constant
+        for _,axis in {pos:X(),jaw} do
+            axis:SetKeys({FloatCurveKey.new(0,0,hold),FloatCurveKey.new(60,1)})
+        end
+        local rotation=Instance.new("RotationCurve",head)
+        rotation.Name="Rotation"
+        rotation:SetKeys({RotationCurveKey.new(0,CFrame.identity,hold),
+            RotationCurveKey.new(60,CFrame.Angles(0,1,0))})
+        local marker=Instance.new("MarkerCurve",clip)
+        marker.Name="Cue"
+        marker:InsertMarkerAtTime(20,"hold")
+        local id=provider:RegisterAnimationClip(clip)
+        local seq=game:GetService("KeyframeSequenceProvider"):GetKeyframeSequenceAsync(id)
+        local frames=seq:GetKeyframes()
+        assert(#frames==3 and frames[2].Cue.Value=="hold",tostring(#frames))
+        for i=1,2 do
+            local h=frames[i].Head
+            assert(h.EasingStyle==Enum.PoseEasingStyle.Constant)
+            assert(h.FaceControls.JawDrop.EasingStyle==Enum.PoseEasingStyle.Constant)
+        end
+        local replay=provider:GetClipEvaluatorAsync(provider:RegisterAnimationClip(seq))
+        local before=replay:Sample(59.99)
+        assert(before.Head.X==0 and before.JawDrop==0 and before.Head.LookVector.X==0)
+        assert(replay:Sample(60).Head.X==1 and replay:Sample(60).JawDrop==1)
+        completed=true
+    "#);
+    finish(&lua,&ctx,&scheduler);
+    assert!(lua.globals().get::<bool>("completed").unwrap());
+}
+
+#[test]
+fn stationary_segments_keep_tangent_motion_and_events_inside_holds() {
+    let (lua,ctx,scheduler)=setup();
+    start(&lua,&scheduler,r#"
+        local clip=Instance.new("CurveAnimation")
+        local root=Instance.new("Folder",clip)
+        root.Name="Root"
+        local pos=Instance.new("Vector3Curve",root)
+        pos.Name="Position"
+        local bend=FloatCurveKey.new(60,1)
+        bend.RightTangent=4
+        pos:X():SetKeys({FloatCurveKey.new(0,0),FloatCurveKey.new(1,1),bend,FloatCurveKey.new(61,1)})
+        local rot=Instance.new("RotationCurve",root)
+        rot.Name="Rotation"
+        rot:SetKeys({RotationCurveKey.new(0,CFrame.identity),RotationCurveKey.new(61,CFrame.identity)})
+        local cue=Instance.new("MarkerCurve",clip)
+        cue.Name="Cue"
+        cue:InsertMarkerAtTime(30,"hold")
+        local id=game:GetService("AnimationClipProvider"):RegisterAnimationClip(clip)
+        local seq=game:GetService("KeyframeSequenceProvider"):GetKeyframeSequenceAsync(id)
+        local frames=seq:GetKeyframes()
+        assert(#frames==63,tostring(#frames))
+        assert(frames[32].Cue.Value=="hold" and frames[32].Root.CFrame.X==1)
+        assert(frames[48].Time==60.5 and frames[48].Root.CFrame.X==1.5)
+        completed=true
+    "#);
+    finish(&lua,&ctx,&scheduler);
+    assert!(lua.globals().get::<bool>("completed").unwrap());
+}
+
+#[test]
+fn separate_motion_windows_skip_idle_frames_but_keep_early_and_gap_events() {
+    let (lua,ctx,scheduler)=setup();
+    start(&lua,&scheduler,r#"
+        local clip=Instance.new("CurveAnimation")
+        local root=Instance.new("Folder",clip)
+        root.Name="Root"
+        local pos=Instance.new("Vector3Curve",root)
+        pos.Name="Position"
+        local linear=Enum.KeyInterpolationMode.Linear
+        pos:X():SetKeys({FloatCurveKey.new(10,1,linear),FloatCurveKey.new(11,3)})
+        pos:Y():SetKeys({FloatCurveKey.new(60,4,linear),FloatCurveKey.new(61,6)})
+        pos:Z():InsertKey(FloatCurveKey.new(0,7))
+        local cue=Instance.new("MarkerCurve",clip)
+        cue.Name="Cue"
+        cue:InsertMarkerAtTime(2,"early")
+        cue:InsertMarkerAtTime(30,"gap")
+        local id=game:GetService("AnimationClipProvider"):RegisterAnimationClip(clip)
+        local seq=game:GetService("KeyframeSequenceProvider"):GetKeyframeSequenceAsync(id)
+        local frames=seq:GetKeyframes()
+        assert(#frames==65,tostring(#frames))
+        assert(frames[2].Cue.Value=="early" and frames[2].Root.CFrame.X==1)
+        assert(frames[18].Time==10.5 and frames[18].Root.CFrame.X==2)
+        assert(frames[34].Cue.Value=="gap" and frames[34].Root.CFrame.Position==Vector3.new(3,4,7))
+        assert(frames[50].Time==60.5 and frames[50].Root.CFrame.Y==5)
+        completed=true
+    "#);
+    finish(&lua,&ctx,&scheduler);
+    assert!(lua.globals().get::<bool>("completed").unwrap());
+}
+
+#[test]
+fn simultaneous_markers_keep_tree_order_across_registration() {
+    let (lua,ctx,scheduler)=setup();
+    start(&lua,&scheduler,r#"
+        local clip=Instance.new("CurveAnimation")
+        local function cue(parent,value)
+            local m=Instance.new("MarkerCurve",parent)
+            m.Name="Cue"
+            m:InsertMarkerAtTime(.5,value)
+        end
+        local left=Instance.new("Folder",clip)
+        left.Name="Left"
+        cue(left,"first")
+        cue(Instance.new("Folder",left),"nested")
+        cue(left,"third")
+        cue(clip,"root")
+        cue(Instance.new("Folder",clip),"last")
+        local provider=game:GetService("AnimationClipProvider")
+        for pass=1,2 do
+            local id=provider:RegisterAnimationClip(clip)
+            local seq=game:GetService("KeyframeSequenceProvider"):GetKeyframeSequenceAsync(id)
+            local events=seq:GetKeyframes()[2]:GetMarkers()
+            assert(#events==5)
+            for i,value in {"first","nested","third","root","last"} do
+                assert(events[i].Value==value,events[i].Value)
+            end
+            clip=provider:GetAnimationClipAsync(id)
+        end
+        completed=true
+    "#);
+    finish(&lua,&ctx,&scheduler);
+    assert!(lua.globals().get::<bool>("completed").unwrap());
+}
+
+#[test]
+fn late_markers_keep_exact_times_without_padding_registered_animation() {
+    let (lua,ctx,scheduler)=setup();
+    start(&lua,&scheduler,r#"
+        local clip=Instance.new("CurveAnimation")
+        local root=Instance.new("Folder",clip)
+        root.Name="Root"
+        local pos=Instance.new("Vector3Curve",root)
+        pos.Name="Position"
+        pos:X():SetKeys({FloatCurveKey.new(0,0),FloatCurveKey.new(1,2)})
+        local cue=Instance.new("MarkerCurve",clip)
+        cue.Name="Cue"
+        cue:InsertMarkerAtTime(3.125,"hold")
+        cue:InsertMarkerAtTime(60,"end")
+        local id=game:GetService("AnimationClipProvider"):RegisterAnimationClip(clip)
+        local seq=game:GetService("KeyframeSequenceProvider"):GetKeyframeSequenceAsync(id)
+        local frames=seq:GetKeyframes()
+        assert(seq.Length==60 and #frames==33,tostring(#frames))
+        assert(frames[31].Time==1 and frames[32].Time==3.125 and frames[32].Cue.Value=="hold")
+        assert(frames[33].Time==60 and frames[33].Cue.Value=="end" and frames[33].Root.CFrame.X==2)
+        completed=true
+    "#);
+    finish(&lua,&ctx,&scheduler);
+    assert!(lua.globals().get::<bool>("completed").unwrap());
+}
+
+#[test]
+fn auxiliary_keys_extend_registered_duration_without_creating_joints() {
+    let (lua,ctx,scheduler)=setup();
+    start(&lua,&scheduler,r#"
+        local provider=game:GetService("AnimationClipProvider")
+        local clip=Instance.new("CurveAnimation")
+        local gain=Instance.new("ValueCurve",clip)
+        gain.Name="Gain"
+        gain:InsertKeyValue(3,42)
+        local only=provider:RegisterAnimationClip(clip)
+        local root=Instance.new("Folder",clip)
+        root.Name="Root"
+        local pos=Instance.new("Vector3Curve",root)
+        pos.Name="Position"
+        pos:X():InsertKey(FloatCurveKey.new(1,7))
+        local mixed=provider:RegisterAnimationClip(clip)
+        clip:Destroy()
+        for _,id in {only,mixed} do
+            local copy=provider:GetAnimationClipAsync(id)
+            assert(copy.Length==3 and copy.Gain:GetValueAtTime(3)==42)
+            local seq=game:GetService("KeyframeSequenceProvider"):GetKeyframeSequenceAsync(id)
+            local frames=seq:GetKeyframes()
+            local last=frames[#frames]
+            assert(seq.Length==3 and last.Time==3 and #last:GetMarkers()==0)
+            if id==only then
+                assert(#frames==2 and #last:GetPoses()==0)
+            else
+                assert(#last:GetPoses()==1 and last.Root.CFrame.X==7)
+            end
+        end
+        completed=true
+    "#);
+    finish(&lua,&ctx,&scheduler);
+    assert!(lua.globals().get::<bool>("completed").unwrap());
+}
+
+#[test]
+fn local_preroll_shapes_initial_pose_without_moving_markers_to_zero() {
+    let (lua,ctx,scheduler)=setup();
+    start(&lua,&scheduler,r#"
+        local provider=game:GetService("AnimationClipProvider")
+        local clip=Instance.new("CurveAnimation")
+        local root=Instance.new("Folder",clip)
+        root.Name="Root"
+        local pos=Instance.new("Vector3Curve",root)
+        pos.Name="Position"
+        local linear=Enum.KeyInterpolationMode.Linear
+        pos:X():SetKeys({FloatCurveKey.new(-1,2,linear), FloatCurveKey.new(1,6)})
+        local rot=Instance.new("RotationCurve",root)
+        rot.Name="Rotation"
+        rot:SetKeys({RotationCurveKey.new(-1,CFrame.identity,linear),
+            RotationCurveKey.new(1,CFrame.Angles(0,math.pi/2,0))})
+        local step=Instance.new("MarkerCurve",clip)
+        step.Name="Step"
+        step:InsertMarkerAtTime(-.5,"before")
+        step:InsertMarkerAtTime(0,"start")
+        local id=provider:RegisterAnimationClip(clip)
+        local copy=provider:GetAnimationClipAsync(id)
+        assert(copy.Length==1 and copy.Step:GetMarkerAtIndex(1).Time==-.5)
+        assert(copy.Root.Position:X():GetKeyAtIndex(1).Time==-1)
+        assert(copy.Root.Rotation:GetKeyAtIndex(1).Time==-1)
+        local first=game:GetService("KeyframeSequenceProvider"):GetKeyframeSequenceAsync(id):GetKeyframes()[1]
+        assert(first.Time==0 and #first:GetMarkers()==1 and first.Step.Value=="start")
+        local live=provider:GetClipEvaluatorAsync(id):Sample(0).Root
+        for _,frame in {first.Root.CFrame,live} do
+            assert(frame.X==4 and math.abs(frame.LookVector.X+math.sqrt(.5))<1e-5)
+        end
+        completed=true
+    "#);
+    finish(&lua,&ctx,&scheduler);
+    assert!(lua.globals().get::<bool>("completed").unwrap());
+}
+
+#[test]
+fn dense_local_curves_keep_exact_keys_and_marker_times_when_preview_is_thinned() {
+    let (lua,ctx,scheduler)=setup();
+    start(&lua,&scheduler,r#"
+        local provider=game:GetService("AnimationClipProvider")
+        local clip=Instance.new("CurveAnimation")
+        local function leaf(parent, create)
+            for i=1,32 do
+                if create then Instance.new("Folder",parent).Name="Joint"..i end
+                parent=parent["Joint"..i]
+            end
+            return parent
+        end
+        local pos=Instance.new("Vector3Curve",leaf(clip,true))
+        pos.Name="Position"
+        local keys={}
+        for i=0,2048 do
+            keys[i+1]=FloatCurveKey.new(i/256,i%2,Enum.KeyInterpolationMode.Constant)
+        end
+        pos:X():SetKeys(keys)
+        for _,name in {"Left","Right"} do
+            local marker=Instance.new("MarkerCurve",clip)
+            marker.Name=name
+            marker:InsertMarkerAtTime(1/512,"step")
+        end
+        denseId=provider:RegisterAnimationClip(clip)
+        clip:Destroy()
+        local copy=provider:GetAnimationClipAsync(denseId)
+        assert(leaf(copy,false).Position:X().Length==2049)
+        local ev=provider:GetClipEvaluatorAsync(denseId)
+        assert(ev:Sample(1/256).Joint32.X==1 and ev:Sample(2/256).Joint32.X==0)
+        completed=true
+    "#);
+    finish(&lua,&ctx,&scheduler);
+    assert!(lua.globals().get::<bool>("completed").unwrap());
+    let id=lua.globals().get::<String>("denseId").unwrap();
+    let store=ensure_store(&lua);
+    let frames=store.animation_clips[&id].keyframes();
+    assert!(frames.len()*33+3<=65_536);
+    assert_eq!(frames.first().unwrap().time,0.);
+    assert_eq!(frames.last().unwrap().time,8.);
+    let step=frames.iter().find(|f|f.time==1./512.).unwrap();
+    assert_eq!(step.markers().len(),2);
 }
 
 #[test]

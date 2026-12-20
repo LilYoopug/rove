@@ -148,19 +148,213 @@ impl Bounds {
         }
     }
 
+    // Between tile heights the solid water half-space covers the least
+    // area at one end. At that height every dry projected patch must be
+    // covered by disjoint tiles. This avoids extruding eight faces per
+    // triangle and intersecting each with the entire shoreline.
+    fn mesh_plane_overhead(self, mesh: &FixedGeometry, center: V, normal: V,
+        level: f64, tiles: &[Slab], work: &mut usize) -> Option<bool> {
+        let faces = mesh.water_faces()?;
+        let mut heights = vec![-CELL_SIZE*0.5, CELL_SIZE*0.5];
+        for &(a,b,_) in tiles {
+            for y in [a[1]-center[1], b[1]-center[1]] {
+                if y.abs() < CELL_SIZE*0.5 { heights.push(y); }
+            }
+        }
+        heights.sort_unstable_by(f64::total_cmp);
+        heights.dedup();
+        let cost = faces.len().checked_mul((heights.len()-1)*(1+tiles.len()))?;
+        *work = work.checked_sub(cost)?;
+        let mut total = 0.;
+        for tri in faces {
+            let points = tri.map(|v| std::array::from_fn(|i|
+                (0..3).map(|k|self.axes[k][i]*v[k]).sum()));
+            let area = projected_area(&points);
+            if area == 0. { continue; }
+            total += area;
+            for band in heights.windows(2) {
+                let y = if normal[1] > 0. { band[1] } else { band[0] };
+                let mut dry = [[0.;3];10];
+                dry[..3].copy_from_slice(&points);
+                let limit = normal[1]*y-level;
+                if normal[0]==0. && normal[2]==0. && limit<=0. { continue; }
+                let n = Cut::clip(&mut dry,3,&[([-normal[0],0.,-normal[2]],limit)]);
+                if n==0 { continue; }
+                let mut missing = projected_area(&dry[..n]);
+                for &(a,b,sign) in tiles {
+                    let lo = sub3(a,center);
+                    let hi = sub3(b,center);
+                    if lo[1]>=band[1] || hi[1]<=band[0] { continue; }
+                    let mut patch = dry;
+                    let count = Cut::clip(&mut patch,n,&[
+                        (WORLD[0],hi[0]), ([-1.,0.,0.],-lo[0]),
+                        (WORLD[2],hi[2]), ([0.,0.,-1.],-lo[2]),
+                    ]);
+                    missing -= sign*projected_area(&patch[..count]);
+                }
+                if missing > area*1e-9 { return Some(false); }
+            }
+        }
+        Some(total>0.)
+    }
+
+    // For a convex pool, a point outside the water violates at least one
+    // face plane. Check each such region against the same disjoint tiles.
+    // Verify convexity first: an inward wall or a separate island invalidates
+    // the intersection-of-half-spaces representation.
+    fn convex_mesh_overhead(self, mesh: &FixedGeometry, center: V, ext: V,
+        shore: &PoolMesh, tiles: &[Slab]) -> Option<bool> {
+        if shore.faces.len()>64 { return None; }
+        let mut planes: Vec<(V,f64)> = Vec::new();
+        let eps = length3(ext)*1e-10;
+        for &[a,b,c] in &shore.faces {
+            let n = cross(sub3(b,a),sub3(c,a));
+            let len = length3(n);
+            if len==0. { continue; }
+            let n = scale3(n,shore.winding/len);
+            let d = dot3(n,sub3(a,center));
+            if planes.iter().any(|&(v,h)| length3(sub3(v,n))<1e-12 && (d-h).abs()<=eps) {
+                continue;
+            }
+            if shore.faces.iter().flatten().any(|&p| dot3(n,sub3(p,a))>eps) {
+                return None;
+            }
+            if d < dot3(n.map(f64::abs),ext) { planes.push((n,d)); }
+        }
+        if planes.is_empty() { return None; }
+        let mut work = 16384;
+        for (n,d) in planes {
+            if !self.mesh_plane_overhead(mesh,center,n,d,tiles,&mut work)? { return Some(false); }
+        }
+        Some(true)
+    }
+
+    // Clip the pool's signed vertical columns to each projected mesh face.
+    // Opposite water surfaces cancel in cavities. A triangle clipped by
+    // three projected edges and two height limits fits Cut's scratch array.
+    fn mesh_column_overhead(self, mesh:&FixedGeometry, center:V, pool:&PoolMesh) -> Option<bool> {
+        let faces=mesh.water_faces()?;
+        // Bound cheap candidate checks separately from polygon clipping.
+        // Never report coverage for a truncated set of columns.
+        let mut checks = 65536usize;
+        let mut clips = 16384usize;
+        if faces.len()>clips { return None; }
+        let bottom=sub3(center,[0.,CELL_SIZE*0.5,0.]);
+        let mut total=0.;
+        let mut covered=0.;
+        for tri in faces {
+            let points=tri.map(|v|std::array::from_fn(|i|
+                (0..3).map(|k|self.axes[k][i]*v[k]).sum()));
+            let area=cross(sub3(points[1],points[0]),sub3(points[2],points[0]))[1];
+            if area==0. { continue; }
+            let mut limits=[([0.,-1.,0.],0.);4];
+            for i in 0..3 {
+                let p=points[i];
+                let edge=sub3(points[(i+1)%3],p);
+                let n=scale3([-edge[2],0.,edge[0]],area.signum());
+                limits[i]=(n,dot3(n,p));
+            }
+            let mut columns=Columns::default();
+            let mut low=bottom;
+            let mut high=bottom;
+            for i in [0,2] {
+                low[i]+=points[0][i].min(points[1][i]).min(points[2][i]);
+                high[i]+=points[0][i].max(points[1][i]).max(points[2][i]);
+            }
+            high[1]+=CELL_SIZE;
+            for face in pool.candidates(low,high) {
+                checks=checks.checked_sub(1)?;
+                if face.iter().all(|p|p[1]<=low[1]) || [0,2].into_iter().any(|i|
+                    face.iter().all(|p|p[i]<=low[i]) || face.iter().all(|p|p[i]>=high[i]))
+                    || projected_area(face)==0. { continue; }
+                clips=clips.checked_sub(1)?;
+                let mut poly=[[0.;3];10];
+                poly[..3].copy_from_slice(&face.map(|p|sub3(p,bottom)));
+                let n=Cut::clip(&mut poly,3,&limits);
+                if n==0 { continue; }
+                if poly[..n].iter().any(|p|p[1]>CELL_SIZE) {
+                    let mut above=poly;
+                    let count=Cut::clip(&mut above,n,&[([0.,-1.,0.],-CELL_SIZE)]);
+                    columns.add::<false>(&above[..count],Some(CELL_SIZE),None);
+                }
+                let count=Cut::clip(&mut poly,n,&[(WORLD[1],CELL_SIZE)]);
+                columns.add::<false>(&poly[..count],None,None);
+            }
+            total+=area.abs()*0.5*CELL_SIZE;
+            covered+=columns.volume.abs();
+        }
+        Some(total>0. && covered>=total*(1.-1e-9))
+    }
+
     // Extrude projected triangles into closed prisms. Layers may overlap:
     // each must be covered, and all prisms have the same winding.
     pub(super) fn shell_overhead(self, mesh:Option<&FixedGeometry>, top:f64, shore:&PoolMesh,
         slabs:&[Slab], ext:V)->Option<bool> {
         let center=[self.center[0],top+CELL_SIZE*0.5,self.center[2]];
         let ext=[ext[0],CELL_SIZE*0.5,ext[2]];
+        let low=sub3(center,ext);
+        let high=add3(center,ext);
         let mut tiles:Vec<_>=slabs.iter().copied().filter(|&(a,b,_)|
-            a[1]<top+CELL_SIZE && b[1]>top).collect();
+            (0..3).all(|i|a[i]<high[i] && b[i]>low[i])).collect();
         merge_slabs(&mut tiles,1);
-        let combined=if tiles.is_empty() {None} else {Some(shore.corner_tiles(center,ext,&tiles)?)};
-        let pool=combined.as_ref().unwrap_or(shore);
+        // The overhead column may see a different boundary than the body.
+        // Keep distant islands out of both the union and prism face budgets.
+        let local;
+        let combined;
+        let pool = match shore.boundary(center,low,high) {
+            Boundary::Uniform(true) => return Some(true),
+            Boundary::Uniform(false) if tiles.is_empty() => return Some(false),
+            Boundary::Plane(n,d) => {
+                if let Some(mesh)=mesh {
+                    if let Some(covered)=self.mesh_plane_overhead(mesh,center,n,d,&tiles,&mut 16384) {
+                        return Some(covered);
+                    }
+                }
+                combined = PoolMesh::with_tiles(center,ext,n,d,&tiles)?;
+                &combined
+            }
+            Boundary::Uniform(false) => {
+                if let Some(mesh)=mesh {
+                    if let Some(covered)=self.mesh_plane_overhead(mesh,center,WORLD[1],-CELL_SIZE,&tiles,&mut 16384) {
+                        return Some(covered);
+                    }
+                }
+                // Put the plane outside the padded box so only tiles remain.
+                combined = PoolMesh::with_tiles(center,ext,WORLD[1],-2.*ext[1],&tiles)?;
+                &combined
+            }
+            Boundary::Multiple => {
+                // Cropping replaces the indexed mesh with an unindexed
+                // shell. Query the source first for fragmented shorelines.
+                if tiles.is_empty() && shore.faces.len()>128 && !shore.index.is_empty() {
+                    if let Some(mesh)=mesh {
+                        if let Some(covered)=self.mesh_column_overhead(mesh,center,shore) {
+                            return Some(covered);
+                        }
+                    }
+                }
+                let shore = if shore.faces.len()>128 {
+                    local = shore.local_shore(center,ext)?;
+                    &local
+                } else { shore };
+                if let Some(mesh)=mesh {
+                    if let Some(covered)=self.convex_mesh_overhead(mesh,center,ext,shore,&tiles) {
+                        return Some(covered);
+                    }
+                }
+                if tiles.is_empty() { shore } else {
+                    combined = shore.corner_tiles(center,ext,&tiles)?;
+                    &combined
+                }
+            }
+        };
         if self.shape==2 {
             return tilted::shell_overhead(self,center,pool);
+        }
+        if let Some(mesh)=mesh {
+            if let Some(covered)=self.mesh_column_overhead(mesh,center,pool) {
+                return Some(covered);
+            }
         }
         let mut faces=Vec::new();
         let mut prism=|tri:[V;3]|->Option<()> {
@@ -537,6 +731,26 @@ pub(super) struct MeshProbe {
 }
 
 impl MeshProbe {
+    // Every vertical line through a closed solid crosses a projected face.
+    // Keep face bounds inclusive for tangent sensors and retain both signs
+    // of edits. Limit the scan even if nearly every slab is in a gap.
+    pub(super) fn retain_footprint(&self, slabs: &mut Vec<Slab>) -> bool {
+        if self.triangles.len().saturating_mul(slabs.len()) > 262_144 { return false; }
+        let spans: Vec<_> = self.triangles.iter().map(|tri| {
+            [0,2].map(|i| {
+                let [a,b,c] = tri.map(|p| p[i]);
+                (a.min(b).min(c)-1e-7, a.max(b).max(c)+1e-7)
+            })
+        }).collect();
+        let before = slabs.len();
+        slabs.retain(|(a,b,_)| {
+            let x = (a[0]-self.center[0], b[0]-self.center[0]);
+            let z = (a[2]-self.center[2], b[2]-self.center[2]);
+            spans.iter().any(|&[(l,r),(n,f)]| l<=x.1 && r>=x.0 && n<=z.1 && f>=z.0)
+        });
+        before != slabs.len()
+    }
+
     pub(super) fn touches_shell(&self,shell:&PoolMesh) -> Option<bool> {
         part_queries::shell_contact(&shell.faces,part_queries::ShellProbe::Mesh(self.center,&self.triangles))
     }
@@ -563,12 +777,101 @@ impl MeshProbe {
     }
 
     pub(super) fn in_shell(&self, shell:&PoolMesh, omega:Option<V>) -> Option<Immersion> {
+        if self.triangles.len().saturating_mul(shell.faces.len())>16384 {
+            // Anchor columns below every transformed vertex, including
+            // off-center hulls and small rotation rounding errors.
+            let half_y=self.triangles.iter().flatten().map(|p|p[1].abs()).fold(0.,f64::max);
+            return mesh_columns(self.center,half_y,self.triangles.iter().copied(),shell,omega);
+        }
         mesh_shell(self.center,self.triangles.iter().copied(),shell,omega)
     }
 
     pub(super) fn plane(&self, normal: V, height: f64, top: f64, omega: Option<V>) -> Option<Immersion> {
         mesh_plane(self.center, self.triangles.iter().copied(), normal, height, top, omega)
     }
+}
+
+// Each oriented surface describes a signed stack of columns. Multiplying
+// the two stacks intersects the solids: each pair ends at the lower face.
+// Split their projected overlap along the line where the heights cross.
+pub(super) fn mesh_columns(center:V, half_y:f64, triangles:impl ExactSizeIterator<Item=[V;3]>,
+    shell:&PoolMesh, omega:Option<V>) -> Option<Immersion> {
+    if triangles.len()>16384 || half_y<=0. { return None; }
+    let mut checks=65536usize;
+    let mut clips=16384usize;
+    let bottom=sub3(center,[0.,half_y,0.]);
+    let spin=omega.map(|w|(w,[0.,-half_y,0.]));
+    let mut total=Columns::default();
+    let mut wet=Columns::default();
+    let mut flux=0.;
+    for tri in triangles {
+        let points=tri.map(|[x,y,z]|[x,y+half_y,z]);
+        let normal=cross(sub3(points[1],points[0]),sub3(points[2],points[0]));
+        if normal[1]==0. { continue; }
+        total.add::<false>(&points,None,None);
+        let mut low=bottom;
+        let mut high=center;
+        for i in [0,2] {
+            low[i]+=points[0][i].min(points[1][i]).min(points[2][i]);
+            high[i]+=points[0][i].max(points[1][i]).max(points[2][i]);
+        }
+        let body_n=scale3(normal,normal[1].signum());
+        let body_d=dot3(body_n,points[0]);
+        let sides=|p:[V;3],sign:f64| -> [(V,f64);3] {
+            std::array::from_fn(|i| {
+                let e=sub3(p[(i+1)%3],p[i]);
+                let n=scale3([-e[2],0.,e[0]],sign);
+                (n,dot3(n,p[i]))
+            })
+        };
+        let limits=sides(points,normal[1].signum());
+        for face in shell.candidates(low,high) {
+            checks=checks.checked_sub(1)?;
+            if face.iter().all(|p|p[1]<=low[1]) || [0,2].into_iter().any(|i|
+                face.iter().all(|p|p[i]<=low[i]) || face.iter().all(|p|p[i]>=high[i])) {continue;}
+            let water=face.map(|p|sub3(p,bottom));
+            let n=cross(sub3(water[1],water[0]),sub3(water[2],water[0]));
+            if n[1]==0. {continue;}
+            clips=clips.checked_sub(1)?;
+            let water_n=scale3(n,n[1].signum());
+            let water_d=dot3(water_n,water[0]);
+            let mut poly=[[0.;3];10];
+            poly[..3].copy_from_slice(&points);
+            let count=Cut::clip(&mut poly,3,&sides(water,n[1].signum()));
+            if count==0 {continue;}
+            let mut pair=Columns::default();
+            let sign=n[1].signum()*shell.winding;
+            let crosses=poly[..count].iter().any(|&p| dot3(water_n,p)>water_d);
+            let count=Cut::clip(&mut poly,count,&[(water_n,water_d)]);
+            pair.add::<true>(&poly[..count],None,spin);
+            flux+=pair.area*sign;
+            if crosses {
+                poly[..3].copy_from_slice(&water);
+                let count=Cut::clip(&mut poly,3,&limits);
+                if count>0 {
+                    let count=Cut::clip(&mut poly,count,&[(body_n,body_d),([0.,-1.,0.],0.)]);
+                    if normal[1].signum()!=n[1].signum() { poly[..count].reverse(); }
+                    pair.add::<true>(&poly[..count],None,spin);
+                }
+            }
+            wet.volume+=sign*pair.volume;
+            wet.moment=add3(wet.moment,scale3(pair.moment,sign));
+            wet.load=add3(wet.load,scale3(pair.load,sign));
+        }
+    }
+    if total.volume==0. {return None;}
+    let fraction=wet.volume/total.volume;
+    if !(-1e-9..=1.+1e-9).contains(&fraction) {return None;}
+    if fraction<=1e-12 {return Some(Immersion::default());}
+    let moment=sub3(wet.moment,[0.,half_y*wet.volume,0.]);
+    let full=fraction>=1.-1e-12;
+    Some(Immersion {
+        fraction:if full {1.} else {fraction},
+        center:add3(center,scale3(moment,wet.volume.recip())),
+        spin_load:omega.map(|w|center_load(w,wet.load,moment,wet.volume)),
+        gradient:if full {0.} else {(-flux/total.volume).max(0.)},
+        touches:true,shape_clipped:true,..Default::default()
+    })
 }
 
 pub(super) fn mesh_shell(center:V, triangles:impl ExactSizeIterator<Item=[V;3]>,
@@ -663,11 +966,20 @@ impl MeshProbe {
         })
     }
 
-    pub(super) fn touches(&self, a: V, b: V, work: &mut usize) -> bool {
-        let cell = Bounds::cell(sub3(a, self.center), sub3(b, self.center));
+    pub(super) fn cell_index(&self, cost: u64, work: &mut usize) -> Option<part_queries::WaterCellIndex> {
+        if cost.saturating_mul(self.triangles.len() as u64) <= 16384 { return None; }
+        part_queries::WaterCellIndex::new(&self.triangles, cost, work)
+    }
+
+    pub(super) fn touches(&self, a: V, b: V, work: &mut usize,
+        index: Option<&part_queries::WaterCellIndex>) -> bool {
+        let low = sub3(a, self.center);
+        let high = sub3(b, self.center);
+        let cell = Bounds::cell(low, high);
         // Triangle-box separating axes include the face normals and all
         // edge cross products. Equality is contact, even at zero volume.
-        for tri in &self.triangles {
+        let intersects = |id: usize| {
+            let tri = &self.triangles[id];
             let points = tri.map(|p| sub3(p, cell.center));
             let separate = |axis: V| {
                 let radius = dot3(axis.map(f64::abs), cell.half) + 1e-9 * length3(axis);
@@ -675,20 +987,21 @@ impl MeshProbe {
                 d.iter().all(|&v| v > radius) || d.iter().all(|&v| v < -radius)
             };
             if WORLD.into_iter().any(separate) {
-                continue;
+                return false;
             }
             let [p, q, r] = points;
             let edges = [sub3(q, p), sub3(r, q), sub3(p, r)];
             if separate(cross(edges[0], edges[1])) {
-                continue;
+                return false;
             }
-            if !edges
+            !edges
                 .into_iter()
                 .any(|e| WORLD.into_iter().any(|axis| separate(cross(e, axis))))
-            {
-                return true;
-            }
+        };
+        if let Some(index) = index {
+            return index.touches(low, high, cell.center, work, intersects).unwrap_or(true);
         }
+        if (0..self.triangles.len()).any(intersects) { return true; }
         // A cell entirely inside a solid never intersects its surface.
         crate::rust_host::geometry::mesh_contains(&self.triangles, cell.center, work)
             .unwrap_or(true)
@@ -1202,6 +1515,158 @@ fn shoreline_corners_match_box_intersections_in_both_windings() {
 }
 
 #[test]
+fn mesh_columns_match_sloping_plane_moments() {
+    let center=[5.,2.,-8.];
+    let omega=Some([1.,-2.,3.]);
+    let n=[0.6,0.8,0.];
+    let mut body=Bounds::cell([-1.;3],[1.;3]);
+    body.axes=[[0.8,0.6,0.],[-0.6,0.8,0.],[0.,0.,1.]];
+    let points=body.corners();
+    let mut faces:Vec<_>=Bounds::BOX_FACES.iter().flat_map(|face| {
+        let [a,b,c,d]=face.map(|i|points[i]);
+        [[a,b,c],[a,c,d]]
+    }).collect();
+    for height in [-0.8,-0.13,0.3,0.95] {
+        let mut shell=PoolMesh::with_tiles(center,[2.;3],n,height,&[]).unwrap();
+        let reference=mesh_plane(center,faces.iter().copied(),n,height,3.4,omega).unwrap();
+        for _ in 0..2 {
+            for _ in 0..2 {
+                let wet=mesh_columns(center,1.4,faces.iter().copied(),&shell,omega).unwrap();
+                assert!((wet.fraction-reference.fraction).abs()<1e-10,"{wet:?} {reference:?}");
+                assert!((wet.gradient-reference.gradient).abs()<1e-10,"{wet:?} {reference:?}");
+                assert!(length3(sub3(wet.center,reference.center))<1e-10);
+                assert!(length3(sub3(wet.spin_load.unwrap(),reference.spin_load.unwrap()))<1e-10);
+                for face in &mut faces { face.swap(1,2); }
+            }
+            for face in &mut shell.faces { face.swap(1,2); }
+            shell.winding *= -1.;
+        }
+    }
+}
+
+#[test]
+fn dense_mesh_headroom_keeps_dry_gaps_between_pieces() {
+    let body=Bounds::cell([-3.,-1.,-1.],[3.,1.,1.]);
+    let mesh=FixedGeometry::from_hulls((0..32).map(|i| {
+        let x=if i<16 {-2.} else {2.};
+        let z=(i%16) as f64/8.-1.;
+        Bounds::cell([x-1.,-1.,z],[x+1.,1.,z+0.1]).corners().to_vec()
+    }).collect());
+    let low=[-4.,-2.,-2.];
+    let high=[-0.5,6.,2.];
+    let points=Bounds::cell(low,high).corners();
+    let mut shore=PoolMesh {low,high,winding:1.,faces:vec![],index:vec![],drained:vec![]};
+    for face in Bounds::BOX_FACES {
+        let [a,b,c,d]=face.map(|i|points[i]);
+        shore.faces.extend([[a,b,c],[a,c,d]]);
+    }
+    for (x,y,expected) in [(0.5,5.,true),(1.1,5.,false),(0.5,4.99,false)] {
+        let slabs=[([x,1.,-2.],[4.,y,2.],1.)];
+        assert_eq!(body.shell_overhead(Some(&mesh),1.,&shore,&slabs,body.half),Some(expected));
+    }
+    // The left bank covers sixteen hulls. Disjoint voxel strips fill the
+    // right side, with no water required in the gaps between hulls.
+    for height in [0.,1.25] {
+        let slabs:Vec<_>=(0..16).map(|i| {
+            let z=i as f64/8.-1.;
+            ([0.5,-2.,z-0.01],[4.,height,z+0.11],1.)
+        }).collect();
+        let wet=shore.owned_with_slabs(&Default::default(),1,[0.;3],&IDENTITY_ROT,
+            [6.,2.,2.],Some(&mesh),Some([0.,0.,1.]),&slabs).unwrap();
+        let full=height>1.;
+        let fraction=if full {1.} else {0.75};
+        let center=if full {[0.,0.,-0.0125]} else {[-2./3.,-1./6.,-0.0125]};
+        assert!((wet.fraction-fraction).abs()<1e-9,"{wet:?}");
+        assert!(length3(sub3(wet.center,center))<1e-9,"{wet:?}");
+        assert!((wet.gradient-if full {0.} else {0.25}).abs()<1e-9);
+        assert!(wet.spin_load.unwrap()[2]>0.);
+    }
+    // Each narrow strip has its own pool. Most face pairs are disjoint.
+    for exposed in [false,true] {
+        let mut strips=PoolMesh {low,high:[4.,6.,2.],winding:1.,faces:vec![],index:vec![],drained:vec![]};
+        for i in 0..32 {
+            let x=if i<16 {-2.} else {2.};
+            let z=(i%16) as f64/8.-1.;
+            let end=if exposed && i==31 {z+0.09} else {z+0.11};
+            let points=Bounds::cell([x-1.1,-2.,z-0.01],[x+1.1,6.,end]).corners();
+            for face in Bounds::BOX_FACES {
+                let [a,b,c,d]=face.map(|i|points[i]);
+                strips.faces.extend([[a,b,c],[a,c,d]]);
+            }
+        }
+        PoolBranch::build(&mut strips.index,&mut strips.faces,0);
+        assert!(strips.faces.len()*mesh.water_faces().unwrap().len()>16384);
+        assert_eq!(body.mesh_column_overhead(&mesh,[0.,3.,0.],&strips),Some(!exposed));
+        assert_eq!(body.shell_overhead(Some(&mesh),1.,&strips,&[],body.half),Some(!exposed));
+        // Shift each strip into the narrow air gap, then back into exact
+        // tangency. Bounding boxes overlap in both cases.
+        let mut narrow=strips.clone();
+        narrow.index.clear();
+        for p in narrow.faces.iter_mut().flatten() {
+            let row=((p[2]+0.95)*8.).round();
+            p[2]=-1.+row/8.+if p[2]+1.-row/8.>0.05 {0.12} else {0.105};
+        }
+        let mut dry=MeshProbe {center:[0.;3],triangles:mesh.water_faces().unwrap().to_vec()};
+        let mut work = 0;
+        let index = dry.cell_index(512, &mut work).unwrap();
+        for i in 0..16 {
+            let z = i as f64/8.-1.;
+            let cell = |start, end, work: &mut usize| dry.touches(
+                [-2.1,-0.1,z+start], [-1.9,0.1,z+end], work, Some(&index));
+            assert!(!cell(0.105,0.12,&mut work));
+            assert!(cell(0.1,0.12,&mut work));
+            assert!(cell(0.01,0.09,&mut work));
+        }
+        assert_eq!(dry.touches_shell(&strips),Some(true));
+        assert_eq!(dry.touches_shell(&narrow),Some(false));
+        dry.center[2]=0.005;
+        assert_eq!(dry.touches_shell(&narrow),Some(true));
+        let wet=strips.owned(&Default::default(),1,[0.;3],&IDENTITY_ROT,[6.,2.,2.],
+            Some(&mesh),Some([0.,0.,1.])).unwrap();
+        let fraction=if exposed {1.-0.1/32.} else {1.};
+        assert!((wet.fraction-fraction).abs()<1e-9,"{wet:?}");
+        assert!((wet.center[0]+2.*(1.-fraction)/fraction).abs()<1e-9);
+        let probe=MeshProbe { center:[0.;3], triangles:mesh.water_faces().unwrap().to_vec() };
+        let local=probe.in_shell(&strips,Some([0.,0.,1.])).expect("local mesh lost displacement");
+        assert!((local.fraction-fraction).abs()<1e-9);
+        assert!(length3(sub3(local.center,wet.center))<1e-9);
+        assert!(length3(sub3(local.spin_load.unwrap(),wet.spin_load.unwrap()))<1e-9);
+        if !exposed {
+            assert!((wet.spin_load.unwrap()[2]-(4.+2./3.)).abs()<1e-9);
+        }
+    }
+    // Separate closed pools leave the space between the pieces dry.
+    for (x,expected) in [(0.5,true),(1.1,false)] {
+        let mut split=shore.clone();
+        split.high[0]=4.;
+        let points=Bounds::cell([x,-2.,-2.],[4.,6.,2.]).corners();
+        for face in Bounds::BOX_FACES {
+            let [a,b,c,d]=face.map(|i|points[i]);
+            split.faces.extend([[a,b,c],[a,c,d]]);
+        }
+        for _ in 0..2 {
+            assert_eq!(body.shell_overhead(Some(&mesh),1.,&split,&[],body.half),Some(expected));
+            for face in &mut split.faces { face.swap(1,2); }
+            split.winding *= -1.;
+        }
+    }
+    // The two-bank corner cuts the box at x=-0.5 and z=0.99. The last
+    // strip ends at z=0.975, so only moving the bank inward exposes it.
+    for (z,expected) in [(0.99,true),(0.97,false)] {
+        shore.high[2]=z;
+        for p in shore.faces.iter_mut().flatten() {
+            if p[2]>0. { p[2]=z; }
+        }
+        for _ in 0..2 {
+            let slabs=[([0.5,1.,-2.],[4.,5.,2.],1.)];
+            assert_eq!(body.shell_overhead(Some(&mesh),1.,&shore,&slabs,body.half),Some(expected));
+            for face in &mut shore.faces { face.swap(1,2); }
+            shore.winding *= -1.;
+        }
+    }
+}
+
+#[test]
 fn mixed_pool_projected_mesh_gap_needs_no_water() {
     let body=Bounds::cell([-3.,-1.,-1.],[3.,1.,1.]);
     let mesh=FixedGeometry::from_hulls([-2.,2.].map(|x|
@@ -1218,6 +1683,45 @@ fn mixed_pool_projected_mesh_gap_needs_no_water() {
         let slabs=[([x,-2.,-2.],[4.,6.,2.],1.)];
         assert_eq!(body.shell_overhead(Some(&mesh),1.,&shore,&slabs,body.half),Some(x<1.));
         assert_eq!(body.shell_overhead(None,1.,&shore,&slabs,body.half),Some(false));
+    }
+    // Remote islands must not consume the local headroom face budget.
+    let first = shore.faces.clone();
+    for i in 1..=44 {
+        let offset = [i as f64 * 20.,0.,0.];
+        shore.faces.extend(first.iter().map(|face| face.map(|p|add3(p,offset))));
+        shore.high = add3(high,offset);
+    }
+    for x in [0.5,1.1] {
+        let slabs=[([x,-2.,-2.],[4.,6.,2.],1.)];
+        assert_eq!(body.shell_overhead(Some(&mesh),1.,&shore,&slabs,body.half),Some(x<1.));
+    }
+}
+
+#[test]
+fn fully_wet_mesh_keeps_offset_center_and_intrinsic_spin() {
+    let points = Bounds::cell([-10.;3],[10.;3]).corners();
+    let mut pool = PoolMesh {
+        low:[-10.;3], high:[10.;3], winding:1., drained:vec![], index:vec![], faces:vec![],
+    };
+    for face in Bounds::BOX_FACES {
+        let [a,b,c,d] = face.map(|i|points[i]);
+        pool.faces.extend([[a,b,c],[a,c,d]]);
+    }
+    // The hull fills only the positive half of local X, rotated onto world Y.
+    let mesh = FixedGeometry::from_hulls(vec![
+        Bounds::cell([0.,-1.,-1.],[1.;3]).corners().to_vec()
+    ]);
+    let rot = [0.,-1.,0., 1.,0.,0., 0.,0.,1.];
+    for spin in [None,Some([1.,2.,3.])] {
+        let wet = pool.owned(&Default::default(),1,[2.,3.,4.],&rot,[2.;3],Some(&mesh),spin).unwrap();
+        assert_eq!(wet.fraction,1.);
+        assert_eq!(wet.gradient,0.);
+        assert!(length3(sub3(wet.center,[2.,3.5,4.])) < 1e-12,"{wet:?}");
+        if spin.is_some() {
+            assert!(length3(sub3(wet.spin_load.unwrap(),[5./12.,4./3.,1.25])) < 1e-12);
+        } else {
+            assert!(wet.spin_load.is_none());
+        }
     }
 }
 
