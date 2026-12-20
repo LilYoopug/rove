@@ -11463,7 +11463,7 @@ fn universal_joint_keeps_offset_pivot_and_oblique_cone_together() {
 fn socket_step_transports_free_twist_with_turning_support() {
     run(r#"
         p.Anchored=true
-        local drift,w=v(1,2,3),v(0,0,6)
+        local drift,w=v(1,2,3),v(0,0,24)
         p.AssemblyLinearVelocity,p.AssemblyAngularVelocity=drift,w
         a.Position=v(3,0,0)
         local q,b=body(0)
@@ -11473,14 +11473,18 @@ fn socket_step_transports_free_twist_with_turning_support() {
             j.Attachment0,j.Attachment1=if reverse then b else a,if reverse then a else b
             for _,offset in {0,10} do
                 b.Position=v(0,0,offset)
-                for _,rate in {2,-2} do
+                for _,rate in {12,-12} do
                     q.CFrame=a.WorldCFrame*CFrame.new(0,0,-offset)
                     q.AssemblyAngularVelocity=w+v(rate,0,0)
                     local velocity=drift+w:Cross(a.Position)
                     q.AssemblyLinearVelocity=velocity+q.AssemblyAngularVelocity:Cross(q.Position-a.WorldPosition)
                     workspace:StepPhysics(1/60,{q})
-                    local axis=CFrame.Angles(0,0,6/60).RightVector
+                    local support=CFrame.Angles(0,0,w.Z/60)
+                    local axis=support.RightVector
+                    local pose=support*CFrame.Angles(rate/60,0,0)
                     near(b.WorldAxis,axis,"turning axis")
+                    near(b.WorldSecondaryAxis,pose.UpVector,"twist phase")
+                    near(q.Position,p.Position+drift/60+axis*3-pose*b.Position,"arm orbit")
                     near(q.AssemblyAngularVelocity,w+axis*rate,"transported twist")
                     near(b.WorldPosition,p.Position+drift/60+axis*3,"orbiting pin")
                     near(q:GetVelocityAtPosition(b.WorldPosition),drift+w:Cross(axis*3),"pin velocity")
