@@ -26,8 +26,13 @@ export async function compositeScreenCapture({worldCanvas,guiRoot,fontCss=''}){
     const clone=guiRoot.cloneNode(true);
     clone.setAttribute('xmlns','http://www.w3.org/1999/xhtml');
     inlineComputedStyles(guiRoot,clone);
-    clone.style.left='0px';clone.style.top='0px';clone.style.transform='scale(1)';
-    clone.style.width=output.width+'px';clone.style.height=output.height+'px';
+    // GUI coordinates are CSS pixels, but the renderer can use a high-DPI
+    // backing store or a reduced software buffer. Ignore preview zoom.
+    const width=worldCanvas.clientWidth||output.width,height=worldCanvas.clientHeight||output.height;
+    const sx=output.width/width,sy=output.height/height;
+    clone.style.left='0px';clone.style.top='0px';clone.style.transformOrigin='0 0';
+    clone.style.transform=sx===sy?'scale('+sx+')':'scale('+sx+','+sy+')';
+    clone.style.width=width+'px';clone.style.height=height+'px';
     const style=document.createElement('style');style.textContent=fontCss;
     clone.prepend(style);
     const serialized=new XMLSerializer().serializeToString(clone);
