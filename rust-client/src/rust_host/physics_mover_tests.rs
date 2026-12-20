@@ -7642,6 +7642,50 @@ fn received_attachment_ancestry_round_trip_invalidates_only_changed_owners() {
 }
 
 #[test]
+fn recreated_force_and_socket_ids_do_not_inherit_solver_samples() {
+    let (lua,ctx,_) = tests::setup_world(Vec::new());
+    lua.load(r#"
+        workspace.Gravity=0
+        p=Instance.new("Part",workspace)
+        p.Position=Vector3.new(0,50,0)
+        kept=Instance.new("VectorForce",p)
+        kept.Attachment0=Instance.new("Attachment",p)
+        kept.RelativeTo=Enum.ActuatorRelativeTo.World
+        kept.Force=Vector3.yAxis*4
+    "#).exec().unwrap();
+    let part = world::instance_id(&lua.globals().get::<Value>("p").unwrap()).unwrap();
+    let folder = json!({"id":"mount","parent":part,"class_name":"Folder","name":"Mount"});
+    let socket = json!({"id":"socket","parent":"mount","class_name":"Attachment","name":"Socket",
+        "properties":{"Position":{"$vector3":[0,0,0]}}});
+    let drive = json!({"id":"drive","parent":part,"class_name":"VectorForce","name":"Drive",
+        "properties":{"Attachment0":{"$ref":"socket"},"Enabled":true,"ApplyAtCenterOfMass":true,
+            "RelativeTo":{"$enum":{"type":"ActuatorRelativeTo","name":"World","value":2}},
+            "Force":{"$vector3":[8,0,0]}}});
+    let apply = |mut actions: Vec<Json>| {
+        let mut sequence = ctx.borrow().sequence;
+        for action in &mut actions {
+            sequence += 1;
+            action["sequence"] = json!(sequence);
+        }
+        world::apply_delta_with_lua(&lua,&ctx,&json!({
+            "version":1,"delta":true,"sequence":sequence,"actions":actions
+        }),None).unwrap();
+    };
+    apply(vec![json!({"kind":"create","node":folder}),json!({"kind":"create","node":socket}),json!({"kind":"create","node":drive})]);
+    for node in [&drive,&socket,&folder] {
+        lua.load("workspace:StepPhysics(1/60); assert(p.Drive:GetDebugAppliedForce(0).X==8)").exec().unwrap();
+        let mut actions = vec![json!({"kind":"destroy","id":node["id"]}),json!({"kind":"create","node":node})];
+        if node == &folder { actions.push(json!({"kind":"create","node":socket})); }
+        apply(actions);
+        lua.load(r#"
+            assert(p.Drive:GetDebugAppliedForce(0)==Vector3.zero,"inherited old sample")
+            assert(kept:GetDebugAppliedForce(0).Y==4,"lost unrelated sample")
+        "#).exec().unwrap();
+    }
+    lua.load("workspace:StepPhysics(1/60); assert(p.Drive:GetDebugAppliedForce(0).X==8)").exec().unwrap();
+}
+
+#[test]
 fn received_socket_round_trip_retires_only_displaced_loads() {
     let (lua, ctx, _) = tests::setup_world(Vec::new());
     lua.load(r#"

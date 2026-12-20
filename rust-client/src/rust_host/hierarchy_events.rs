@@ -43,6 +43,10 @@ impl Receipt {
             .map(move |change| (index, change.id.as_str(), change.old.as_deref())))
     }
 
+    pub(super) fn destroyed_ids(&self) -> impl Iterator<Item = &str> {
+        self.0.values().flatten().filter(|change| change.destroy).map(|change| change.id.as_str())
+    }
+
     pub(super) fn removed(&self, index: usize) -> impl Iterator<Item = &str> {
         self.0.get(&index).into_iter().flatten()
             .filter(|change| change.destroy).map(|change| change.id.as_str())
