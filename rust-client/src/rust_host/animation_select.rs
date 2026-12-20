@@ -2,6 +2,16 @@ use super::*;
 use crate::rust_host::temporal::RandomValue;
 use std::cell::Cell;
 
+// A freshly selected clip starts at phase zero in either direction.
+// Reversing mid-cycle returns to zero before entering another cycle.
+fn distance_to_boundary(phase: f64, rate: f64, duration: f64) -> f64 {
+    if phase * rate.signum() < 0. {
+        phase.abs()
+    } else {
+        duration - phase.abs()
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 struct State {
     current: Option<usize>,
@@ -392,10 +402,10 @@ impl Selector {
             if !wait.trigger && can_leave(at, s.cycles) && delta > 0. {
                 let (_, id, w) = &b.stops[i];
                 let (rate, bias) = g.clock(*w);
-                let elapsed = if restart || s.current.is_none() {
+                let phase = if restart || s.current.is_none() {
                     0.
                 } else {
-                    (start * rate + bias - self.origins[i].get()).abs()
+                    start * rate + bias - self.origins[i].get()
                 };
                 if let Some(full) = clips.get(id).and_then(|c| c["length"].as_f64()) {
                     let duration = w.duration(full);
@@ -405,7 +415,7 @@ impl Selector {
                         } else {
                             0.
                         };
-                        let left = (duration - elapsed) / rate.abs() - overlap;
+                        let left = distance_to_boundary(phase, rate, duration) / rate.abs() - overlap;
                         if left <= delta {
                             s.boundary = true;
                             // Never spin on a zero-duration cycle.
@@ -449,12 +459,12 @@ impl Selector {
                     "Finished" => {
                         let (_, id, w) = &b.stops[i];
                         let (rate, bias) = g.clock(*w);
-                        let elapsed = (start * rate + bias - self.origins[i].get()).abs();
+                        let phase = start * rate + bias - self.origins[i].get();
                         clips
                             .get(id)
                             .and_then(|c| c["length"].as_f64())
                             .is_some_and(|full| {
-                                let left = w.duration(full) - elapsed;
+                                let left = distance_to_boundary(phase, rate, w.duration(full));
                                 if left <= 0. {
                                     return true;
                                 }

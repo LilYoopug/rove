@@ -1042,7 +1042,12 @@ fn sequence_setup(player:bool,gated:bool,seed:Option<i32>) -> (Lua,WorldRef) {
 }
 
 fn sequence_layers(player:bool,gated:bool,seed:Option<i32>,layered:bool) -> (Lua,WorldRef) {
+    sequence_with_speed(player,gated,seed,layered,false)
+}
+
+fn sequence_with_speed(player:bool,gated:bool,seed:Option<i32>,layered:bool,variable:bool) -> (Lua,WorldRef) {
             let (lua,ctx)=setup();
+            lua.globals().set("variable",variable).unwrap();
             lua.globals().set("layered",layered).unwrap();
             lua.globals().set("randomSeed",seed).unwrap();
             lua.globals().set("gated",gated).unwrap();
@@ -1050,6 +1055,7 @@ fn sequence_layers(player:bool,gated:bool,seed:Option<i32>,layered:bool) -> (Lua
             lua.load(r#"
                 local g=Instance.new("AnimationGraphDefinition")
                 g:SetAttribute("Advance",false)
+                g:SetAttribute("Rate",1)
                 local function node(kind)
                     local n=Instance.new("AnimationNodeDefinition",g)
                     n.NodeType=Enum.AnimationNodeType[kind]
@@ -1072,6 +1078,12 @@ fn sequence_layers(player:bool,gated:bool,seed:Option<i32>,layered:bool) -> (Lua
                     n:SetAttribute("AnimationId",key)
                     if randomSeed or key=="C" then n:SetAttribute("PlayMode",Enum.AnimationNodePlayMode.OnceAndHold) end
                     local input=wire(s,key,n)
+                    if variable and key=="A" then
+                        local v=Instance.new("AnimationValueNodeDefinition",g)
+                        v.NodeType=Enum.AnimationValueNodeType.Expression
+                        v:SetAttribute("Expression","Rate")
+                        wire(n,"Speed",Instance.new("AnimationValueOutputDefinition",v))
+                    end
                     if randomSeed then input:SetAttribute("Weight",if key=="B" then 0 else 1) end
                     if gated and key=="A" then
                         input:SetAttribute("TransitionOverrideWaitFor",Enum.AnimationNodeWaitFor.Trigger)
@@ -1124,6 +1136,30 @@ fn sequence_layers(player:bool,gated:bool,seed:Option<i32>,layered:bool) -> (Lua
                 complete(&lua,name,data);
             }
             (lua,ctx)
+}
+
+#[test]
+fn sequence_reversal_reaches_start_before_handoff() {
+    for player in [false,true] {
+        for layered in [false,true] {
+            for (split, backwards) in [(false,false),(true,false),(false,true),(true,true)] {
+                let (lua,ctx)=sequence_with_speed(player,false,None,layered,true);
+                if backwards { lua.load("m:SetParameter('Rate',-1)").exec().unwrap(); }
+                step(&lua,&ctx,0.375);
+                lua.load(if backwards { "m:SetParameter('Rate',1)" } else { "m:SetParameter('Rate',-1)" }).exec().unwrap();
+                if split { for _ in 0..4 { step(&lua,&ctx,0.0625); } }
+                else { step(&lua,&ctx,0.25); }
+                let x = || lua.load("return joint.Transform.X").eval::<f64>().unwrap();
+                // A is .125 from its origin; its sibling keeps playing forward.
+                let expected = (if backwards { 1.5 } else { 0.5 }) + if layered { 0.625 } else { 0. };
+                assert!((x()-expected).abs()<0.001,"{player} {layered} {split}: {}",x());
+                step(&lua,&ctx,0.375);
+                // A reached zero after .125, leaving .25 for B.
+                let expected = 1. + if layered { 1. } else { 0. };
+                assert!((x()-expected).abs()<0.001,"{player} {layered} {split}: {}",x());
+            }
+        }
+    }
 }
 
 #[test]
@@ -1230,11 +1266,13 @@ fn sequence_node_crosses_clips_in_pin_order_and_holds_last_input() {
 fn priority_select_uses_pin_order_and_interrupt_gates() {
     for (gate,split,fast,layered) in [("Always",false,false,false),("Trigger",false,false,false),
         ("Finished",true,false,false),("Finished",false,false,false),("Finished",false,true,false),
-        ("Finished",false,true,true),("Trigger",false,false,true)] {
+        ("Finished",false,true,true),("Trigger",false,false,true),
+        ("Finished",true,true,false),("Finished",true,true,true)] {
         let (lua,ctx)=setup();
         lua.globals().set("layered",layered).unwrap();
         lua.globals().set("gate",gate).unwrap();
         lua.globals().set("fast",fast).unwrap();
+        lua.globals().set("reversing",fast && split).unwrap();
         lua.load(r#"
             local g=Instance.new("AnimationGraphDefinition")
             g:SetAttribute("Jumping",false)
@@ -1260,7 +1298,10 @@ fn priority_select_uses_pin_order_and_interrupt_gates() {
             s:SetOrderedInputPinNames({"Jump","Walk"})
             local walk,jump=node("ClipNode"),node("ClipNode")
             walk:SetAttribute("AnimationId","walk")
-            if fast then walk:SetAttribute("Speed",2) end
+            if reversing then
+                g:SetAttribute("WalkRate",2)
+                condition(walk,"Speed","WalkRate")
+            elseif fast then walk:SetAttribute("Speed",2) end
             jump:SetAttribute("AnimationId","jump")
             local fallback=wire(s,"Walk",walk)
             fallback:SetAttribute("Trigger",true)
@@ -1290,6 +1331,13 @@ fn priority_select_uses_pin_order_and_interrupt_gates() {
         };
         check(if fast {0.25} else {0.5},1.);
         lua.load("m:SetParameter('Jumping',true)").exec().unwrap();
+        if fast && split {
+            lua.load("m:SetParameter('WalkRate',-2)").exec().unwrap();
+            check(0.125,0.5);
+            // Finish rewinding in .125 seconds, then advance jump by .5.
+            check(0.625,3.);
+            continue;
+        }
         if gate!="Always" { check(if fast {0.25} else {0.5},2.); }
         if gate=="Finished" && split { check(1.,0.); }
         lua.load("m:SetParameter('Free',true)").exec().unwrap();
