@@ -89,6 +89,7 @@ pub(crate) fn received(
     let mut authoritative = HashSet::new();
     let mut speeds = HashMap::<String, [Option<&'static str>; 2]>::new();
     let mut rewired = HashSet::new();
+    let mut reranked = HashSet::new();
     let mut sockets = HashSet::new();
     let mut created = Vec::new();
     let mut topology = false;
@@ -125,6 +126,13 @@ pub(crate) fn received(
             }
             "set" | "set_property" => {
                 for key in keys(action) {
+                    // These fields participate in geometry::root_score even
+                    // when no joint or motion property changed in this batch.
+                    if matches!(key, "Anchored" | "Massless" | "RootPriority" | "Size" | "Name")
+                        && world::is_a(ctx, id, "BasePart")
+                    {
+                        reranked.insert(id.to_owned());
+                    }
                     if (topology_key(key) || matches!(key, "Part0Internal" | "Part1Internal"))
                         && ctx.borrow().nodes.class_name(id).is_some_and(crate::rust_host::joint_graph::rigid_class)
                     {
@@ -176,7 +184,7 @@ pub(crate) fn received(
             _ => {}
         }
     }
-    follow_moved_roots(lua, ctx, &mut authoritative, &mut created, &speeds, &rewired)?;
+    follow_moved_roots(lua, ctx, &mut authoritative, &mut created, &speeds, &rewired, &reranked)?;
     if edits.is_empty() && !topology && sockets.is_empty() {
         return Ok(());
     }
@@ -291,8 +299,9 @@ fn follow_moved_roots(
     lua: &Lua, ctx: &WorldRef, moved: &mut HashSet<String>, created: &mut Vec<String>,
     speeds: &HashMap<String, [Option<&'static str>; 2]>,
     rewired: &HashSet<String>,
+    reranked: &HashSet<String>,
 ) -> mlua::Result<()> {
-    if moved.is_empty() && speeds.is_empty() && rewired.is_empty() {
+    if moved.is_empty() && speeds.is_empty() && rewired.is_empty() && reranked.is_empty() {
         return Ok(());
     }
     let graph = Graph::build(ctx, Scope::Rigid)?;
@@ -307,7 +316,8 @@ fn follow_moved_roots(
         edge.a.as_ref().map(|id| (id, true))
     });
     let reported = moved.iter().chain(speeds.keys().filter(|id| !moved.contains(*id)));
-    for (id, refresh) in joined.chain(reported.map(|id| (id, false))) {
+    let refreshes = joined.chain(reranked.iter().map(|id| (id, true)));
+    for (id, refresh) in refreshes.chain(reported.map(|id| (id, false))) {
         if !graph.incident.contains_key(id) { continue; }
         if anchored(ctx, id) {
             if !refresh && moved.contains(id) { roots.push(id.clone()); }

@@ -3103,8 +3103,7 @@ fn received_conveyor_member_reads_anchored_root_motion_before_first_step() -> ml
     "#).exec()
 }
 
-#[test]
-fn received_free_assembly_follows_only_its_moving_root() -> mlua::Result<()> {
+fn received_free_assembly() -> mlua::Result<(Lua, WorldRef)> {
     let part = |name: &str, x: f64, priority: i32| json!({
         "id":name,"name":name,"class_name":"Part","parent":"ws","received_creation_complete":true,
         "properties":{"Anchored":false,"Massless":false,"RootPriority":priority,
@@ -3135,6 +3134,44 @@ fn received_free_assembly_follows_only_its_moving_root() -> mlua::Result<()> {
     let sched = Rc::new(RefCell::new(Scheduler::new()));
     scheduler::install(&lua, &sched)?;
     install_bindings(&lua, &world)?;
+    Ok((lua, world))
+}
+
+#[test]
+fn received_root_rank_changes_refresh_inferred_speeds_without_rewelding() -> mlua::Result<()> {
+    let (lua, world) = received_free_assembly()?;
+    super::world::apply_delta_with_lua(&lua, &world, &json!({
+        "version":1,"delta":true,"sequence":3,"actions":[
+            {"kind":"set","sequence":2,"id":"Panel","fields":{"AssemblyLinearVelocity":{"$vector3":[9,0,0]}}},
+            {"kind":"set","sequence":3,"id":"Base","fields":{"AssemblyLinearVelocity":{"$vector3":[6,0,0]}}}
+        ]
+    }), None)?;
+    lua.load("assert(workspace.Trim.AssemblyLinearVelocity.X==6)").exec()?;
+    for (seq, fields, name, speed) in [
+        (4,json!({"RootPriority":120}),"Panel",9),
+        (5,json!({"Massless":true}),"Base",6),
+        (6,json!({"Anchored":true}),"Panel",9),
+        (7,json!({"Anchored":false}),"Base",6),
+        (8,json!({"Massless":false,"RootPriority":100,"Size":{"$vector3":[3,3,3]}}),"Panel",9),
+        (9,json!({"Size":{"$vector3":[1,1,1]}}),"Base",6),
+        (10,json!({"Name":"HumanoidRootPart"}),"HumanoidRootPart",9),
+        (11,json!({"Name":"Panel"}),"Base",6),
+    ] {
+        super::world::apply_delta_with_lua(&lua,&world,&json!({
+            "version":1,"delta":true,"sequence":seq,"actions":[
+                {"kind":"set","sequence":seq,"id":"Panel","fields":fields}
+            ]
+        }),None)?;
+        assert_eq!(lua.load("return workspace.Trim.AssemblyRootPart.Name").eval::<String>()?, name);
+        assert_eq!(lua.load("return workspace.Trim.AssemblyLinearVelocity.X").eval::<i32>()?,speed,"{fields}");
+        lua.load("local p=workspace:FindFirstChild('Panel') or workspace.HumanoidRootPart; assert(p.AssemblyLinearVelocity.X==9 and workspace.Base.AssemblyLinearVelocity.X==6)").exec()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn received_free_assembly_follows_only_its_moving_root() -> mlua::Result<()> {
+    let (lua, world) = received_free_assembly()?;
     let update = |seq, id: &str, x| super::world::apply_delta_with_lua(&lua, &world, &json!({
         "version":1,"delta":true,"sequence":seq,"actions":[
             {"kind":"set","sequence":seq,"id":id,"fields":{
