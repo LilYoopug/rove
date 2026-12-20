@@ -2741,6 +2741,20 @@ impl FixedGeometry {
         matches!(&self.0.geometry, Geometry::Hulls(parts) if parts.len() > 1)
     }
 
+    pub(in crate::rust_host) fn sensor_hulls(&self,work:&mut usize)
+        -> Option<impl Iterator<Item=(&[V3],V3,V3)> + '_> {
+        let Geometry::Hulls(parts) = &self.0.geometry else { return None };
+        // Count even the rejected hulls. Two sparse compound sensors can
+        // otherwise do quadratic work before any narrow-phase query.
+        charge(work,parts.len()).ok()?;
+        let batches = parts.iter().map(|h| h.len().div_ceil(8)).sum();
+        charge(work,batches).ok()?;
+        Some(parts.iter().map(|h| {
+            let bounds = vertex_bounds(h);
+            (h.as_slice(),bounds.low,bounds.high)
+        }))
+    }
+
     #[cfg(test)]
     pub(in crate::rust_host) fn test_triangles(vertices: Vec<V3>, faces: Vec<[usize;3]>) -> Self {
         let data = serde_json::json!({"triangles":faces});

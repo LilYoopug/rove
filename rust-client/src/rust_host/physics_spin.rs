@@ -489,6 +489,11 @@ impl VisitTrace {
             }
             windows.push((entry,if visit.held {dt} else {visit.last}));
         }
+        self.merge_windows(start,dt,windows)
+    }
+
+    fn merge_windows(&mut self,start:f64,dt:f64,mut windows:Vec<(f64,f64)>) -> Option<()> {
+        if windows.len()+self.gaps.len()>super::MAX_SWEEP_PAIRS { return None; }
         windows.sort_unstable_by(|a,b| a.0.total_cmp(&b.0));
         let starts = windows.first().is_some_and(|w|w.0==0.);
         self.starts.get_or_insert(starts);
@@ -503,6 +508,38 @@ impl VisitTrace {
         }
         if end<dt { self.transition(start+end,false); }
         Some(())
+    }
+
+    // Trace disconnected convex pieces independently. A rotating sweep can
+    // leave one piece and enter another between two occupied samples.
+    fn rotating_hulls(&mut self, a:Flight, b:Flight, start:f64, dt:f64,
+        mesh:&geometry::FixedGeometry, right:Option<&geometry::FixedGeometry>) -> Option<()> {
+        let area = b.sensor_area(dt,right);
+        let mut windows = Vec::new();
+        for (hull,lo,hi) in mesh.sensor_hulls(&mut self.work)? {
+            // Center the bounds, but preserve the original rotation pivot
+            // and time offset when computing the swept envelope.
+            let center = scale3(add3(lo,hi),0.5);
+            let offset = mul_mat_vec(&a.part.rotation,center);
+            let bounds = Flight {part:Solid {position:add3(a.part.position,offset),
+                size:sub3(hi,lo),..a.part},..a};
+            if !area.overlaps(&bounds.sensor_area(dt,None),1e-6) { continue; }
+            // Keep this frame for the next pruning pass too. Using the
+            // original part size here would retain every other hull.
+            let vertices = hull.iter().map(|&v| sub3(v,center)).collect();
+            let piece = geometry::FixedGeometry::from_hulls(vec![vertices]);
+            let mut visit = VisitTrace {work:self.work,..Default::default()};
+            visit.segment(bounds,b,0.,dt,Some(&piece),right,&[])?;
+            self.work = visit.work;
+            let Some(mut entry) = visit.first else {continue};
+            if windows.len()+visit.gaps.len()>=super::MAX_SWEEP_PAIRS {return None;}
+            for (exit,next) in visit.gaps {
+                windows.push((entry,exit));
+                entry=next;
+            }
+            windows.push((entry,if visit.held {dt} else {visit.last}));
+        }
+        self.merge_windows(start,dt,windows)
     }
 
     fn segment(&mut self, a:Flight, b:Flight, start:f64, dt:f64, left:Option<&geometry::FixedGeometry>,
@@ -541,6 +578,14 @@ impl VisitTrace {
                 return Some(());
             }
             // Degenerate or over-budget casts retain the sampled fallback.
+        }
+        if cells.is_empty() && (a.angular != [0.;3] || b.angular != [0.;3]) {
+            if let Some(hulls) = left.filter(|m|m.compound_hulls()) {
+                return self.rotating_hulls(a,b,start,dt,hulls,right);
+            }
+            if let Some(hulls) = right.filter(|m|m.compound_hulls()) {
+                return self.rotating_hulls(b,a,start,dt,hulls,left);
+            }
         }
         let rate = |f:Flight| f.tumble.as_ref().map_or_else(||len3(f.angular),|s|s.angular_bounds().0);
         let speed = sensor_closing_speed(a,left,b,right);
@@ -2672,6 +2717,36 @@ fn rotating_mesh_sensor_resolves_late_crossing_between_sparse_hulls() {
         });
         assert!(crosses(0.));
         assert!(!crosses(2.));
+    }
+}
+
+#[test]
+fn rotating_hull_visits_keep_subsample_gaps_in_both_orders() {
+    let strip = |x:f64| (0..8).map(|i| [
+        x+if i&1==0 {-0.05} else {0.05}, if i&2==0 {-1.} else {1.},
+        if i&4==0 {-1.} else {1.},
+    ]).collect();
+    let mesh = geometry::FixedGeometry::from_hulls(vec![strip(0.5),strip(0.),strip(0.)]);
+    let flight = |x:f64,speed:f64,size,rate| {
+        let part = Solid { position:[x,0.,0.],rotation:IDENTITY_ROT,size,shape:1 };
+        Flight { part,center:part.position,linear:[speed,0.,0.],angular:[rate,0.,0.],offset:0.,tumble:None }
+    };
+    // Rotation about X preserves the crossing times but disables the linear sweep.
+    let probe = Flight {offset:0.25,..flight(-650.,600.,[0.1;3],0.3)};
+    let deck = flight(0.,-400.,[1.1,2.,2.],-0.4);
+    let cube = geometry::FixedGeometry::from_hulls(vec![strip(0.)]);
+    for other in [None,Some(&cube)] {
+        for (a,b,l,r) in [(deck,probe,Some(&mesh),other),(probe,deck,other,Some(&mesh))] {
+            let mut trace = VisitTrace::default();
+            trace.segment(a,b,2.,1.,l,r,&[]).unwrap();
+            assert_eq!(trace.starts,Some(false));
+            assert!(!trace.held);
+            assert_eq!(trace.gaps.len(),1,"{:?}",trace.gaps);
+            for (time,expected) in [(trace.first.unwrap(),2.4999),(trace.gaps[0].0,2.5001),
+                (trace.gaps[0].1,2.5004),(trace.last,2.5006)] {
+                assert!((time-expected).abs()<1e-5,"{time} vs {expected}");
+            }
+        }
     }
 }
 
