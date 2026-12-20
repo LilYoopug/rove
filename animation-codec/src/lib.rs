@@ -879,8 +879,8 @@ mod curves {
         curve_preview_times(times, length, budget, Vec::new())
     }
 
-    /// Marker instants and endpoints are mandatory even when motion samples
-    /// must be thinned. Original curve keys remain available for evaluation.
+    /// Length here is the end of motion, not the clip. Required times may
+    /// extend beyond it; keep those events without sampling the held pose.
     pub fn curve_preview_times(mut times: Vec<f64>, length: f64, budget: usize, mut required: Vec<f64>) -> Result<Vec<f64>, &'static str> {
         times.push(0.);
         times.push(length);
@@ -965,24 +965,14 @@ mod curves {
             // Pre-roll keys affect the sample at zero, not the clip duration.
             .filter(|&time| time >= 0.)
             .collect();
-        let sampled_end = times.iter().copied().fold(markers.last().map_or(0., |m| m.0), f64::max);
-        let length = sampled_end.max(duration.unwrap_or(0.));
+        let sampled_end = times.iter().copied().fold(0., f64::max);
+        let length = sampled_end.max(duration.unwrap_or(0.)).max(markers.last().map_or(0., |m| m.0));
         if !(0.0..=86400.0).contains(&length) {
             return Err("keyframe_time_limit");
         }
         let mut required: Vec<_> = markers.iter().map(|m| m.0).collect();
-        let times = if no_motion {
-            required.insert(0, 0.);
-            required.push(length);
-            required.dedup();
-            if required.len() > budget { return Err("marker_limit"); }
-            required
-        } else {
-            let tail = length > sampled_end;
-            let mut frames = curve_preview_times(times, sampled_end, budget.saturating_sub(tail as usize), required)?;
-            if tail { frames.push(length); }
-            frames
-        };
+        required.push(length);
+        let times = curve_preview_times(times, sampled_end, budget, required)?;
         let mut markers = markers.into_iter().peekable();
         let frames: Vec<Value> = times
             .iter()
@@ -1251,6 +1241,35 @@ mod tests {
         assert_eq!(frames.len(),2);
         assert_eq!(frames[1]["time"],3.);
         assert_eq!(frames[1]["poses"],json!([]));
+    }
+
+    #[test]
+    fn late_markers_do_not_resample_stationary_motion() {
+        let mut bytes=vec![2,0,0,0,2,0,0,0];
+        for value in [0f32,2.] {
+            bytes.extend([1,0]);
+            for n in [value,0.,0.] { bytes.extend(n.to_le_bytes()); }
+        }
+        for word in [1i32,2,0,2400] { bytes.extend(word.to_le_bytes()); }
+        let axis=InstanceBuilder::new("FloatCurve").with_name("X")
+            .with_property("ValuesAndTimes",BinaryString::from(bytes));
+        let pos=InstanceBuilder::new("Vector3Curve").with_name("Position").with_child(axis);
+        let root=InstanceBuilder::new("Folder").with_name("Root").with_child(pos);
+        let mut events=vec![2,0,0,0,2,0,0,0];
+        events.extend(b"hold\0end\0");
+        for word in [1i32,2,7201,144000] { events.extend(word.to_le_bytes()); }
+        let marker=InstanceBuilder::new("MarkerCurve").with_name("Cue")
+            .with_property("ValuesAndTimes",BinaryString::from(events));
+        let out=decode_authored(InstanceBuilder::new("CurveAnimation")
+            .with_child(root).with_child(marker)).unwrap();
+        let frames=out["keyframes"].as_array().unwrap();
+        assert_eq!(frames.len(),33);
+        assert_eq!(frames[30]["time"],1.);
+        assert_eq!(frames[31]["time"],7201./2400.);
+        assert_eq!(frames[31]["markers"][0]["value"],"hold");
+        assert_eq!(frames[32]["time"],60.);
+        assert_eq!(frames[32]["markers"][0]["value"],"end");
+        assert_eq!(frames[32]["poses"][0]["position"][0],2.);
     }
 
     #[test]

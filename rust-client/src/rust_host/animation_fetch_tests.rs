@@ -821,6 +821,32 @@ fn curve_preview_attributes_are_snapshotted_and_isolated() {
 }
 
 #[test]
+fn late_markers_keep_exact_times_without_padding_registered_animation() {
+    let (lua,ctx,scheduler)=setup();
+    start(&lua,&scheduler,r#"
+        local clip=Instance.new("CurveAnimation")
+        local root=Instance.new("Folder",clip)
+        root.Name="Root"
+        local pos=Instance.new("Vector3Curve",root)
+        pos.Name="Position"
+        pos:X():SetKeys({FloatCurveKey.new(0,0),FloatCurveKey.new(1,2)})
+        local cue=Instance.new("MarkerCurve",clip)
+        cue.Name="Cue"
+        cue:InsertMarkerAtTime(3.125,"hold")
+        cue:InsertMarkerAtTime(60,"end")
+        local id=game:GetService("AnimationClipProvider"):RegisterAnimationClip(clip)
+        local seq=game:GetService("KeyframeSequenceProvider"):GetKeyframeSequenceAsync(id)
+        local frames=seq:GetKeyframes()
+        assert(seq.Length==60 and #frames==33,tostring(#frames))
+        assert(frames[31].Time==1 and frames[32].Time==3.125 and frames[32].Cue.Value=="hold")
+        assert(frames[33].Time==60 and frames[33].Cue.Value=="end" and frames[33].Root.CFrame.X==2)
+        completed=true
+    "#);
+    finish(&lua,&ctx,&scheduler);
+    assert!(lua.globals().get::<bool>("completed").unwrap());
+}
+
+#[test]
 fn auxiliary_keys_extend_registered_duration_without_creating_joints() {
     let (lua,ctx,scheduler)=setup();
     start(&lua,&scheduler,r#"

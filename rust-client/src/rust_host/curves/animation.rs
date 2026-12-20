@@ -367,12 +367,14 @@ pub(in crate::rust_host) fn animation_frames(
     let mut joints = Vec::new();
     let mut numbers = Vec::new();
     let mut markers = Vec::new();
-    let mut times = vec![0.];
+    let mut times = Vec::new();
+    let mut key_count = 0;
     let mut nodes = 0;
     let mut read = |key: &str| -> mlua::Result<Arc<Data>> {
         let data = data(ctx, key)?;
         let len = data.len()?;
-        if times.len() + len > 65537 {
+        key_count += len;
+        if key_count > 65536 {
             return Err(err("curve animation key limit exceeded"));
         }
         for i in 0..len {
@@ -380,7 +382,9 @@ pub(in crate::rust_host) fn animation_frames(
             if !t.is_finite() || t > 86400. {
                 return Err(err("invalid curve animation time"));
             }
-            times.push(t);
+            if t >= 0. && !matches!(data.as_ref(), Data::Marker(_)) {
+                times.push(t);
+            }
         }
         Ok(data)
     };
@@ -463,7 +467,6 @@ pub(in crate::rust_host) fn animation_frames(
             joints.push((path, joint));
         }
     }
-    let channels = joints.len() + numbers.len();
     // Auxiliary curves contribute duration but never become motion channels.
     // Inspect the captured tree so its editable copy and timeline agree.
     let mut preview = CurvePreview::capture(ctx, id)?;
@@ -483,26 +486,16 @@ pub(in crate::rust_host) fn animation_frames(
     if markers.len() > 20_000 {
         return Err(err("curve animation exceeds preview limits"));
     }
-    times.retain(|&t| t >= 0.);
     markers.retain(|m| m.0 >= 0.);
     let budget = animation_codec::preview_budget(
         joints.iter().map(|j| j.0.as_slice()),
         numbers.iter().map(|n| n.0.as_slice()),
         markers.len() + rigs,
     ).map_err(|_| err("curve animation exceeds preview limits"))?;
-    if channels == 0 {
-        times.push(duration);
-        times.sort_by(f64::total_cmp);
-        times.dedup();
-        if times.len() > budget { return Err(err("curve animation exceeds preview limits")); }
-    } else {
-        let length = times.iter().copied().fold(0., f64::max);
-        let tail = duration > length;
-        times = animation_codec::curve_preview_times(times, length, budget.saturating_sub(tail as usize),
-            markers.iter().map(|m| m.0).collect())
-            .map_err(|_| err("curve animation exceeds preview limits"))?;
-        if tail { times.push(duration); }
-    }
+    let motion_end = times.iter().copied().fold(0., f64::max);
+    let required = markers.iter().map(|m| m.0).chain([duration]).collect();
+    let times = animation_codec::curve_preview_times(times, motion_end, budget, required)
+        .map_err(|_| err("curve animation exceeds preview limits"))?;
     markers.sort_by(|a, b| a.0.total_cmp(&b.0));
     let mut markers = markers.into_iter().peekable();
     let mut frames = Vec::with_capacity(times.len());
