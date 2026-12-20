@@ -5328,6 +5328,37 @@ fn ik_queries_longer_chain_uses_live_endpoints_and_releases_the_manual_rest_pose
 }
 
 #[test]
+fn ik_same_motors_on_replacement_parts_drop_stale_nodes_and_smoothing() {
+    let (lua, ctx) = setup();
+    lua.load(IK_RIG).exec().unwrap();
+    lua.load("ik.Enabled=true;ik.SmoothTime=.5").exec().unwrap();
+    step(&lua, &ctx, 0.02);
+    lua.load(r#"
+        local replacement=Instance.new("Part",rig)
+        replacement.Name=arm.Name
+        joint.Part1=replacement
+        wrist.Part0=replacement
+        joint.C0=CFrame.new(5,0,0)
+        goal.Position=Vector3.new(3,4,0)
+        assert(ik:GetChainCount()==2)
+        assert(ik:GetChainLength()==8,tostring(ik:GetChainLength()))
+        assert(ik:GetNodeWorldCFrame(2).Position==Vector3.new(5,0,0))
+        assert(ik:GetRawFinalTarget().Position==goal.Position)
+        assert(ik:GetSmoothedFinalTarget().Position==goal.Position)
+    "#).exec().unwrap();
+    step(&lua, &ctx, 0.02);
+    movement::flush_joint_poses(&lua, &ctx).unwrap();
+    lua.load(r#"
+        assert(hand.Position:FuzzyEq(goal.Position,.001),tostring(hand.Position))
+        assert(ik:GetSmoothedFinalTarget()==ik:GetRawFinalTarget())
+        goal.Position=Vector3.new(5,2,0)
+        Instance.new("Folder",rig)
+    "#).exec().unwrap();
+    step(&lua, &ctx, 0.02);
+    lua.load("assert(ik:GetSmoothedFinalTarget()~=ik:GetRawFinalTarget())").exec().unwrap();
+}
+
+#[test]
 fn ik_queries_keep_the_solved_chain_across_unrelated_topology_edits() {
     let (lua, ctx) = setup();
     lua.load(IK_RIG).exec().unwrap();
