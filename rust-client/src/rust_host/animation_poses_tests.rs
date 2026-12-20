@@ -4055,6 +4055,42 @@ fn ik_look_at_aims_from_the_rotated_grip_not_its_rest_position() {
 }
 
 #[test]
+fn ik_rigid_mount_keeps_driving_bone_as_a_joint() {
+    let (lua, ctx) = setup();
+    lua.load(IK_RIG).exec().unwrap();
+    lua.load(r#"
+        bracket=Instance.new("Part",rig)
+        bracket.Massless=true
+        inner=Instance.new("Attachment",bracket)
+        outer=Instance.new("Attachment",bone)
+        outer.Position=Vector3.new(.5,0,0)
+        mount=Instance.new("RigidConstraint",bracket)
+        mount.Attachment0=inner;mount.Attachment1=outer
+        wrist.Part0=bracket
+        wrist.C0=CFrame.new(2.5,0,0)
+        ik.ChainRoot=arm
+        ik.Enabled=true
+        goal.Position=Vector3.new(6,3,0)
+    "#).exec().unwrap();
+    movement::flush_joint_poses(&lua, &ctx).unwrap();
+    for (action,count,len) in [
+        ("",2,5),
+        ("mount.Attachment0=outer;mount.Attachment1=inner;ik.ChainRoot=bone;goal.Position=Vector3.new(4,5,0)",1,3),
+    ] {
+        lua.load(action).exec().unwrap();
+        step(&lua, &ctx, 0.02);
+        movement::flush_joint_poses(&lua, &ctx).unwrap();
+        lua.load(format!(r#"
+            assert(ik:GetChainCount()=={count},tostring(ik:GetChainCount()))
+            assert(math.abs(ik:GetChainLength()-{len})<.001,tostring(ik:GetChainLength()))
+            assert((hand.Position-goal.Position).Magnitude<.001,tostring(hand.Position))
+            local socket=bone.TransformedWorldCFrame*outer.CFrame
+            assert((inner.WorldPosition-socket.Position).Magnitude<.001,tostring(inner.WorldPosition))
+        "#)).exec().unwrap();
+    }
+}
+
+#[test]
 fn ik_rigid_mount_uses_current_socket_offsets_in_both_directions() {
     let (lua, ctx) = setup();
     lua.load(IK_RIG).exec().unwrap();
