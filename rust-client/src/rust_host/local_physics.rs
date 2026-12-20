@@ -262,9 +262,14 @@ fn solver_steps(ctx: &world::WorldRef, dt: f64) -> usize {
 
 // Adaptive heuristic: limit rotation to about one radian and translation
 // to one body width per sample, up to the fastest supported clock.
-fn motion_bucket(body: &SimulatedAssembly, gravity: f64) -> usize {
+fn motion_width(body: &SimulatedAssembly) -> f64 {
     let [x,y,z] = body.half_size;
-    let width = (2. * x.min(y).min(z)).max(0.1);
+    (2. * x.min(y).min(z)).max(0.1)
+}
+
+fn motion_bucket(bodies: &[SimulatedAssembly], i: usize, gravity: f64) -> usize {
+    let body = &bodies[i];
+    let width = motion_width(body);
     let mut demand = dot3(body.ang_vel, body.ang_vel)
         .max(dot3(body.lin_vel, body.lin_vel) / (width * width));
     if demand > 120.*120. { return 2; }
@@ -313,7 +318,29 @@ fn motion_bucket(body: &SimulatedAssembly, gravity: f64) -> usize {
                     };
                     demand = demand.max(dot3(spin, spin));
                 }
-                _ => {}
+                MoverSpec::AlignPosition(drive) => {
+                    if let Some(push) = drive.impulse(bodies, i, 1. / DEFAULT_STEP_HZ) {
+                        push.preview(|index, point, impulse| {
+                            let b = &bodies[index];
+                            let speed = add3(b.lin_vel, scale3(impulse, b.mass.recip()));
+                            let spin = add3(b.ang_vel, b.spin(cross3(sub3(point, b.center()), impulse)));
+                            demand = demand.max(dot3(speed, speed) / motion_width(b).powi(2))
+                                .max(dot3(spin, spin));
+                        });
+                    }
+                }
+                MoverSpec::AlignOrientation(drive) => {
+                    if let Some((other, impulse)) = drive.impulse(bodies, i, 1. / DEFAULT_STEP_HZ) {
+                        let spin = add3(body.ang_vel, body.spin(impulse));
+                        demand = demand.max(dot3(spin, spin));
+                        if let Some(j) = other {
+                            let b = &bodies[j];
+                            let spin = sub3(b.ang_vel, b.spin(impulse));
+                            demand = demand.max(dot3(spin, spin));
+                        }
+                    }
+                }
+                MoverSpec::Rocket(_) => {}
             }
         }
         let mut acceleration = scale3(force, body.mass.recip());
@@ -5738,19 +5765,7 @@ fn run_simulation(
     let mut moving_pins = Vec::new();
     let adaptive = stepping_method(ctx) == Some(2);
     let clocks = [gravity_steps, steps_at_rate(dt, 120.), steps_at_rate(dt, 240.)];
-    let mut regular_steps = gravity_steps;
-    if adaptive {
-        let count = assemblies.len().max(1);
-        let work = if explicit_call { MAX_EXPLICIT_PAIR_WORK }
-            else { MAX_SIMULATED_ASSEMBLIES.pow(2) * substep_count(MAX_AUTO_DT) };
-        let cap = (work / count / count).min(MAX_EXPLICIT_BODY_STEPS / count);
-        for body in &assemblies {
-            let steps = clocks[motion_bucket(body, gravity)];
-            if steps <= cap { regular_steps = regular_steps.max(steps); }
-            if regular_steps == clocks[2] { break; }
-        }
-    }
-    let may_substep = regular_steps > 1 || !deadlines.is_empty()
+    let may_substep = gravity_steps > 1 || (adaptive && clocks[2] > 1) || !deadlines.is_empty()
         || joints.iter().any(|j| matches!(j.cls, "RodConstraint" | "RopeConstraint" | "SpringConstraint"
             | "PrismaticConstraint" | "CylindricalConstraint"));
     let mut member_lookup = MemberLookup::default();
@@ -5838,6 +5853,20 @@ fn run_simulation(
                     }
                 }
             }
+        }
+    }
+    // Bind reference assemblies first: the reaction endpoint can be
+    // lighter and move faster than the one carrying the alignment drive.
+    let mut regular_steps = gravity_steps;
+    if adaptive && clocks[2] > gravity_steps {
+        let count = assemblies.len().max(1);
+        let work = if explicit_call { MAX_EXPLICIT_PAIR_WORK }
+            else { MAX_SIMULATED_ASSEMBLIES.pow(2) * substep_count(MAX_AUTO_DT) };
+        let cap = (work / count / count).min(MAX_EXPLICIT_BODY_STEPS / count);
+        for i in 0..assemblies.len() {
+            let steps = clocks[motion_bucket(&assemblies, i, gravity)];
+            if steps <= cap { regular_steps = regular_steps.max(steps); }
+            if regular_steps == clocks[2] { break; }
         }
     }
     let mut rockets = if has_rockets {
@@ -6279,10 +6308,21 @@ fn run_simulation(
                 // noncolliding body entering the water mid-frame.
                 if water.as_ref().is_some_and(|w| w.may_wet(ctx,area)) { continue; }
             }
-            let bucket = if adaptive { motion_bucket(body, gravity) } else { 0 };
+            let bucket = if adaptive { motion_bucket(&assemblies, i, gravity) } else { 0 };
             if clocks[bucket] < substeps {
                 used_clocks[bucket] = true;
                 assemblies[i].fall_clock = Some(bucket as u8);
+            }
+        }
+    }
+    // A referenced assembly may have no movers of its own, yet its
+    // velocity feeds a drive or receives the opposite impulse each tick.
+    if extra_steps && adaptive && drive_references != 0 {
+        for i in 0..assemblies.len() {
+            for k in 0..assemblies[i].movers.len() {
+                if let Some(j) = assemblies[i].movers[k].frame().and_then(|f| f.bound_body()) {
+                    assemblies[j].fall_clock = None;
+                }
             }
         }
     }
