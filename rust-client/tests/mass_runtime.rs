@@ -180,6 +180,35 @@ fn local_physical_edits_make_mass_property_and_method_agree() {
     }
 }
 #[test]
+fn manual_physics_integrates_from_latest_received_pose() {
+    for shared in [false,true] {
+        let mut p = part("p",10.);
+        p["parent"] = json!("scene");
+        p["properties"]["CanCollide"] = json!(false);
+        p["properties"]["AssemblyAngularVelocity"] = json!({"$vector3":[0,0,0]});
+        let scene = json!({"id":"scene","class_name":"WorldModel","parent":"ws","name":"Scene"});
+        let mut h = Harness::new(shared, vec![scene,p]);
+        h.update("p", json!({"Position":{"$vector3":[20,40,0]},"Orientation":{"$vector3":[0,90,0]}}));
+        let step = r#"
+            workspace.Gravity=0
+            local p = workspace.Scene.p
+            p.AssemblyLinearVelocity=Vector3.new(60,0,0)
+            workspace.Scene:StepPhysics(1/60)
+            return p.CFrame.X,p.CFrame.Y,p.CFrame.RightVector.Z
+        "#;
+        assert_eq!(h.run(step), json!([21.,40.,-1.]));
+        h.update("p", json!({"Position":{"$vector3":[30,50,0]}}));
+        assert_eq!(h.run("local p=workspace.Scene.p;return p.Position.X,p.CFrame.X"),json!([30.,30.]));
+        assert_eq!(h.run(step), json!([31.,50.,-1.]));
+        h.update("p", json!({"Rotation":{"$vector3":[0,-90,0]}}));
+        assert_eq!(h.run(step), json!([32.,50.,1.]));
+        assert_eq!(h.run(step), json!([33.,50.,1.]));
+        h.update("p", json!({"CFrame":frame(8.)}));
+        assert_eq!(h.run(step), json!([9.,0.,0.]));
+    }
+}
+
+#[test]
 fn angle_aliases_use_the_latest_rotation_in_their_own_euler_order() {
     for shared in [false, true] {
         let mut h = Harness::new(shared, vec![part("p", 10.)]);
