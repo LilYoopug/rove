@@ -5919,6 +5919,26 @@ fn run_simulation(
     // solvers get the remaining flight, including the rebound.
     let mut orbital_gravity = false;
     let mut initial_orbital_stops = Vec::new();
+    // An initially taut rope reflects the launch velocity, not the
+    // velocity after the first half-kick. Only a prescribed endpoint
+    // creates relative gravity; free pairs share the same acceleration.
+    if gravity != 0. {
+        for &index in &pendulums {
+            let mc = &mech_constraints[index];
+            let ConstraintKind::Rope { length, restitution, winch: None } = mc.kind else { continue };
+            if restitution <= 0. || length <= 0. || mc.ep0.body().is_some() == mc.ep1.body().is_some() {
+                continue;
+            }
+            let (p, _, v, ..) = eval_endpoint(&mc.ep0, &assemblies);
+            let (q, _, u, ..) = eval_endpoint(&mc.ep1, &assemblies);
+            let delta = sub3(q, p);
+            let distance = len3(delta);
+            if distance >= length && rod::rounded_stop(p, q, distance, length)
+                && dot3(delta, sub3(u, v)) > distance * BOUNCE_VELOCITY_THRESHOLD {
+                initial_orbital_stops.push((index, length, restitution, true));
+            }
+        }
+    }
     let mut driven_pins = Vec::new();
     let mut spinning_loads = Vec::new();
     let mut split_budget = 0;
