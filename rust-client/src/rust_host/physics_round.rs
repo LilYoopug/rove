@@ -3091,26 +3091,27 @@ fn cylinder_traction(
 // patches can share normal load across a gap, but not past the outer rim.
 fn mesh_pressure_center(
     ctx: &world::WorldRef, body: &SimulatedAssembly, colliders: Colliders<'_>,
-    first: Patch, ties: &[Patch], face: summaries::Face,
+    first: Patch, ties: &[Patch], face: summaries::Face, center: [f64; 3],
 ) -> Option<[f64; 3]> {
     let n = face.normal;
-    let center = body.center();
-    if face.area <= 0. || len3(cross3(body.ang_vel, n)) > 1e-8
-        || len3(cross3(sub3(face.point, center), n)) < 1e-7 { return None; }
+    if face.area <= 0. || len3(cross3(body.ang_vel, n)) > 1e-8 { return None; }
     let (id, _, pose, _) = solids(body).nth(first.0)?;
     let (_, mesh) = body.local_geometry(ctx, id)?;
     let motion = summaries::Motion::fixed(ctx, colliders.get(first.1));
     if len3(cross3(motion.angular, n)) > 1e-8 { return None; }
-    let mut tiles = Vec::new();
-    for &(_, index, patch) in std::iter::once(&first).chain(ties) {
+    let tile_at = |index, point| {
         let tile = colliders.get(index);
         let solid = precise::posed(ctx, &tile.id, tile.shape, tile.bounds)?;
         let target = colliders.scene.mesh(ctx, tile);
         if tile.shape & precise::MESH != 0 && target.is_none() { return None; }
-        tiles.push((solid, target, patch.point));
-    }
+        Some((solid, target, point))
+    };
+    // Keep the common single-floor case on the stack.
+    let primary = tile_at(first.1, first.2.point)?;
+    let mut extra = Vec::with_capacity(ties.len());
+    for &(_, index, patch) in ties { extra.push(tile_at(index, patch.point)?); }
     let balanced = spin::spans_center(&pose, center, n, Some(mesh),
-        tiles.iter().map(|(tile, target, point)| (*tile, target.as_deref(), *point)));
+        std::iter::once(&primary).chain(&extra).map(|(tile, target, point)| (*tile, target.as_deref(), *point)));
     balanced.then(|| add3(center, scale3(n, dot3(sub3(face.point, center), n))))
 }
 
@@ -3183,11 +3184,10 @@ pub(super) fn fixed_impulse(
         ctx, colliders, surfaces, first.0, first.1, combined.point,
         ties.iter().map(|(member, index, face)| (*member, *index, face.area)),
     );
-    let mut first = first;
-    if body.local_mesh.is_some() && (ties.is_empty() || uniform) {
-        if let Some(point) = mesh_pressure_center(ctx, body, colliders, first, ties, combined) {
+    let mesh_patch = body.local_mesh.is_some() && (ties.is_empty() || uniform);
+    if mesh_patch && len3(cross3(sub3(combined.point, body.center()), n)) >= 1e-7 {
+        if let Some(point) = mesh_pressure_center(ctx, body, colliders, first, ties, combined, body.center()) {
             combined.point = point;
-            first.2.point = point;
         }
     }
     let arm = ContactArm {
@@ -3201,7 +3201,7 @@ pub(super) fn fixed_impulse(
     // keeps a balanced object from tipping on a seam between identical tiles.
     let mut extra = Vec::new();
     let mut primary = None;
-    let (contact, rest) = if uniform {
+    let (contact, rest) = if uniform || ties.is_empty() {
         ((first.0, first.1, combined), &[][..])
     } else {
         (first, ties)
@@ -3281,11 +3281,18 @@ pub(super) fn fixed_impulse(
             // while the resultant still passes through the contact face.
             let slide = (speed / arm.inverse).min(budget);
             let supported = (body.was_grounded || dot3(sub3(body.pos, body.step_start), n).abs() < 1e-6)
-                && body.shape == 1 && !body.compound() && body.local_mesh.is_none()
                 && share == 1. && area > 0. && restitution == 0. && impulse > 0.
                 && len3(cross3(local.arm, n)) < 1e-6
                 && len3(cross3(body.ang_vel, n)) < 1e-7;
-            let balanced = supported && {
+            let balanced = if supported && mesh_patch {
+                // The drag impulse acts below the center. Its torque is
+                // cancelled by moving pressure toward the leading edge,
+                // but only if the clipped contacts surround that point.
+                let shift = scale3(axis, -dot3(local.arm, n) * slide / impulse);
+                mesh_pressure_center(ctx, body, colliders, first, ties, combined,
+                    add3(body.center(), shift)).is_some()
+            } else {
+                supported && body.shape == 1 && !body.compound() && body.local_mesh.is_none() && {
                     let rot = transpose_mat(&body.rot);
                     let normal = mul_mat_vec(&rot, n);
                     let shift = mul_mat_vec(&rot, scale3(axis, len3(local.arm) * slide / impulse));
@@ -3310,7 +3317,8 @@ pub(super) fn fixed_impulse(
                         }
                         (0..3).all(|i| shift[i].abs() <= body.half_size[i])
                     } else { false }
-                };
+                }
+            };
             drag = if balanced { slide } else { (share * speed / local.response(body, axis)).min(budget) };
             let push = scale3(axis, -drag);
             linear = add3(linear, push);
