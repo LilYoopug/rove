@@ -11479,16 +11479,20 @@ fn translating_support_preserves_hinge_and_socket_twist_impact() {
                 j.Attachment0,j.Attachment1=if reverse then b else a,if reverse then a else b
                 for _,offset in {0,10} do
                     b.Position=v(0,0,offset)
-                    q.CFrame=p.CFrame*CFrame.new(0,0,-offset)
-                    local w=v(math.rad(10)*60,0,0)
-                    q.AssemblyAngularVelocity=w
-                    q.AssemblyLinearVelocity=drift+w:Cross(q.Position-p.Position)
-                    workspace:StepPhysics(1/60,{q})
-                    local pose=CFrame.Angles(math.rad(2.5),0,0)
-                    near(b.WorldSecondaryAxis,pose.UpVector,cls.." moving rebound phase")
-                    near(q.AssemblyAngularVelocity,-w*.5,cls.." moving rebound rate")
-                    near(q.Position,p.Position+drift/60-pose*b.Position,"arm position")
-                    near(q:GetVelocityAtPosition(b.WorldPosition),drift,"pin velocity")
+                    for _,spin in {0,6,-6} do
+                        local support=v(spin,0,0)
+                        p.AssemblyAngularVelocity=support
+                        q.CFrame=p.CFrame*CFrame.new(0,0,-offset)
+                        local w=v(math.rad(10)*60,0,0)
+                        q.AssemblyAngularVelocity=support+w
+                        q.AssemblyLinearVelocity=drift+(support+w):Cross(q.Position-p.Position)
+                        workspace:StepPhysics(1/60,{q})
+                        local pose=CFrame.Angles(spin/60+math.rad(2.5),0,0)
+                        near(b.WorldSecondaryAxis,pose.UpVector,cls.." moving rebound phase")
+                        near(q.AssemblyAngularVelocity,support-w*.5,cls.." moving rebound rate")
+                        near(q.Position,p.Position+drift/60-pose*b.Position,"arm position")
+                        near(q:GetVelocityAtPosition(b.WorldPosition),drift,"pin velocity")
+                    end
                 end
             end
             j:Destroy()
