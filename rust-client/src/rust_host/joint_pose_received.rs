@@ -111,7 +111,7 @@ pub(crate) fn received(
 ) -> mlua::Result<()> {
     let mut edits = Edits::new();
     let mut authoritative = HashSet::new();
-    let mut speeds = HashMap::<String, [Option<&'static str>; 2]>::new();
+    let mut speeds = HashMap::<String, [bool; 2]>::new();
     let mut rewired = HashSet::new();
     let mut reranked = previous.old_endpoints;
     let mut changed_paths = HashSet::new();
@@ -180,7 +180,9 @@ pub(crate) fn received(
                             if (key == "ReplicationPV" || key == source)
                                 && world::property_revision_in(&w, id, source) == action["sequence"].as_u64()
                             {
-                                speeds.entry(id.to_owned()).or_default()[i] = Some(source);
+                                // Record the component, not the last spelling visited.
+                                // A single packet can supply distinct point and assembly speeds.
+                                speeds.entry(id.to_owned()).or_default()[i] = true;
                             }
                         }
                     }
@@ -332,7 +334,7 @@ fn joint_offset(ctx: &WorldRef, edge: &crate::rust_host::joint_graph::Edge) -> m
 /// where they were put.
 fn follow_moved_roots(
     lua: &Lua, ctx: &WorldRef, moved: &mut HashSet<String>, created: &mut Vec<String>,
-    speeds: &HashMap<String, [Option<&'static str>; 2]>,
+    speeds: &HashMap<String, [bool; 2]>,
     rewired: &HashSet<String>,
     reranked: &HashSet<String>,
 ) -> mlua::Result<()> {
@@ -372,12 +374,12 @@ fn follow_moved_roots(
         if let Ok(root) = crate::rust_host::geometry::mass_assembly_root(ctx, &members, id) {
             let pinned = anchored(ctx, &root);
             if refresh || speeds.contains_key(&root) {
-                let sources = speeds.get(&root).copied().unwrap_or_default();
+                let reported = speeds.get(&root).copied().unwrap_or_default();
                 // connected_into omits the starting part. It can be a child
                 // with only one velocity explicitly supplied in this batch.
                 let values = [0, 1].map(|i| {
-                    let key = sources[i].or_else(|| refresh.then_some(state::SPEEDS[i].0))?;
-                    world::get_property_from_world(&ctx.borrow(), &root, key).ok()
+                    if !reported[i] && !refresh { return None; }
+                    world::get_property_from_world(&ctx.borrow(), &root, state::SPEEDS[i].0).ok()
                 });
                 let mut w = ctx.borrow_mut();
                 let sequence = w.sequence;
@@ -385,11 +387,11 @@ fn follow_moved_roots(
                     if member == root || w.simulates_locally(member) { continue; }
                     let explicit = speeds.get(member);
                     for (i, value) in values.iter().enumerate() {
-                        if explicit.is_some_and(|s| s[i].is_some()) { continue; }
+                        if explicit.is_some_and(|s| s[i]) { continue; }
                         // Rewiring alone supersedes inferred values, not
                         // independent observations of an individual part.
                         let slot = state::SPEEDS[i].2;
-                        if sources[i].is_none() && (!refresh || world::local_data(&w, member)
+                        if !reported[i] && (!refresh || world::local_data(&w, member)
                             .and_then(|data| data.properties.local(slot)).is_none()) {
                             continue;
                         }
