@@ -768,6 +768,68 @@ fn hinged_reach(nodes: &mut [Pose], a: &Pose, b: &Pose, wrist: &Segment<'_>,
     }
 }
 
+fn hinge_frame(angle: f64) -> Pose {
+    let (s, c) = angle.sin_cos();
+    Pose::new([0.; 3], [1., 0., 0., 0., c, -s, 0., s, c])
+}
+
+// Parallel hinge axes reduce the reach problem to two arcs in the
+// shoulder's YZ plane. The axial component is fixed for every pose.
+fn planar_reach(
+    nodes: &mut [Pose], base: &Pose, shoulder: &Pose, a: &Pose, b: &Pose,
+    wrist: &Segment<'_>, bounds: [(f64, f64); 2], goal: Point, pole: Option<Point>,
+) {
+    use std::f64::consts::{PI, TAU};
+    let bridge = mul(&inv(shoulder), a);
+    if bridge.rotation[3].hypot(bridge.rotation[6]) > 1e-5 { return; }
+    let sign = bridge.rotation[0].signum();
+    let u = bridge.position;
+    let rest = mul(&bridge, &mul(&inv(b), &wrist.c0)).position;
+    let v = sub(rest, u);
+    let target = mul(&inv(base), &Pose::new(goal, cframe::IDENTITY_ROT)).position;
+    let arg = |p: Point| p[2].atan2(p[1]);
+    let radius = |p: Point| p[1].hypot(p[2]);
+    let (l, r, d) = (radius(u), radius(v), radius(target));
+    if l < EPS || r < EPS { return; }
+    let wrap = |t: f64| (t + PI).rem_euclid(TAU) - PI;
+    let phase = arg(v) - arg(u);
+    let bend = ((d*d - l*l - r*r) / (2.*l*r)).clamp(-1., 1.).acos();
+    let [(s0, s1), (e0, e1)] = bounds;
+    let hint = pole.unwrap_or(nodes[1].position);
+    let mut best = (f64::INFINITY, f64::INFINITY);
+    let mut consider = |s: f64, e: f64| {
+        let root = mul(&mul(base, &hinge_frame(s)), &inv(shoulder));
+        let joint = mul(&root, a);
+        let arm = mul(&mul(&joint, &hinge_frame(e)), &inv(b));
+        let pin = mul(&arm, &wrist.c0).position;
+        let miss = length(sub(pin, goal));
+        let cost = length(sub(joint.position, hint));
+        if miss > best.0 + 1e-6 || (miss >= best.0 - 1e-6 && cost >= best.1) { return; }
+        best = (miss, cost);
+        nodes[0] = root;
+        nodes[1] = arm;
+        let offset = sub(mul(&nodes[2], &wrist.c1).position, nodes[2].position);
+        nodes[2].position = sub(pin, offset);
+    };
+    // Interior solutions, folded/straight singularities and elbow stops.
+    for e in [e0, e1, wrap(sign*(bend-phase)), wrap(sign*(-bend-phase)),
+              wrap(-sign*phase), wrap(sign*(PI-phase))] {
+        if e < e0 || e > e1 { continue; }
+        let theta = phase + sign*e;
+        let s = wrap(arg(target) - arg(u) - (r*theta.sin()).atan2(l+r*theta.cos()));
+        if (s0..=s1).contains(&s) { consider(s, e); }
+    }
+    // On either shoulder stop the wrist describes a circle about the
+    // elbow. Check its nearest point and both corners of the angle box.
+    for s in [s0, s1] {
+        let local = mul(&hinge_frame(-s), &Pose::new(target, cframe::IDENTITY_ROT));
+        let e = wrap(sign*(arg(sub(local.position, u)) - arg(v)));
+        if (e0..=e1).contains(&e) { consider(s, e); }
+        consider(s, e0);
+        consider(s, e1);
+    }
+}
+
 impl Chain<'_> {
     fn constrain(&self, ctx: &WorldRef, rig: &Rig, nodes: &mut [Pose], reach: Option<Point>, pole: Option<Point>) {
         use crate::rust_host::frame_phases::local_physics::Socket;
@@ -800,13 +862,24 @@ impl Chain<'_> {
             let mounted = mul(&mul(&seg.c0, &inv(&c0)), &a);
             limits.insert(i, (id, *hinge, mounted, b));
         }
-        if nodes.len() == 3 && self.root_joint.is_some() && !limits.contains_key(&0) {
+        if nodes.len() == 3 && self.root_joint.is_some() {
             if let (Some(goal), Some((id, true, a, b))) = (reach, limits.get(&1)) {
                 let wrist = &self.joints[1];
                 let offset = sub(mul(&nodes[2], &wrist.c1).position, nodes[2].position);
                 let bounds = Socket::ik_hinge_limits(ctx, id)
                     .unwrap_or((-std::f64::consts::PI, std::f64::consts::PI));
-                hinged_reach(nodes, a, b, wrist, bounds, step(goal, offset, 1.), pole);
+                let pin = step(goal, offset, 1.);
+                match limits.get(&0) {
+                    None => hinged_reach(nodes, a, b, wrist, bounds, pin, pole),
+                    Some((root_id, true, fixed, moving)) => {
+                        let parent = mul(&self.nodes[0], &inv(&self.root_joint.as_ref().unwrap().relative()));
+                        let shoulder = Socket::ik_hinge_limits(ctx, root_id)
+                            .unwrap_or((-std::f64::consts::PI, std::f64::consts::PI));
+                        planar_reach(nodes, &mul(&parent, fixed), moving, a, b, wrist,
+                            [shoulder, bounds], pin, pole);
+                    }
+                    _ => {}
+                }
             }
         }
         // Carry the cumulative correction down the chain once. Each
