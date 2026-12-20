@@ -324,6 +324,14 @@ impl Socket {
             restitution:drive.limits.map_or(0.,|l|l.2),friction:0.}
     }
 
+    // With tilt locked, only axial motion spends the friction budget.
+    // Settle passes have zero elapsed time, even for unlimited friction.
+    fn brake_twist(self, speed: f64, inverse: f64, h: f64) -> f64 {
+        if self.friction <= 0. || h <= 0. { return speed; }
+        let loss = self.friction * h * inverse;
+        speed - speed.clamp(-loss, loss)
+    }
+
     // An anchored hinge has just one velocity coordinate. Solving the pin
     // and motor separately converges very slowly on long lever arms.
     fn fixed_hinge(self, moving: &mut End, support: &End, sign: f64,
@@ -341,7 +349,7 @@ impl Socket {
         let inertia = dot3(axis, moment) + dot3(tangent, tangent) / moving.inv_mass;
         let momentum = dot3(moment, sub3(moving.spin, support.spin))
             + dot3(tangent, sub3(moving.linear, carried)) / moving.inv_mass;
-        let mut speed = sign * momentum / inertia;
+        let mut speed = self.brake_twist(sign * momentum / inertia, inertia.recip(), h);
         let (a, b) = if sign > 0. { (&support.axes, &frame) } else { (&frame, &support.axes) };
         if let Some(drive) = motor {
             let (change, cap) = drive.request(speed, h, a, b);
@@ -385,13 +393,14 @@ impl Socket {
             eliminate_locked(&mut m, &mut rhs, &locked)?;
             let inverse = m[3][3];
             if inverse <= 0. { return None; }
-            let rate = -rhs[3];
+            let incoming = -rhs[3];
+            let rate = self.brake_twist(incoming, inverse, h);
             let (change, cap) = motor.map_or((0., 0.), |drive| drive.request(rate, h, &fa, &fb));
-            let mut impulse = (change / inverse).clamp(-cap, cap);
-            let speed = rate + impulse * inverse;
+            let mut speed = rate + change.clamp(-cap * inverse, cap * inverse);
             if let Some(target) = stop.and_then(|s| s.twist_target(x, speed, self.restitution)) {
-                impulse = (dot3(target, x) - rate) / inverse;
+                speed = dot3(target, x);
             }
+            let impulse = (speed - incoming) / inverse;
             rhs[3] = impulse;
             for i in locked { rhs[i] -= m[i][3] * impulse; }
             rhs.iter().all(|v| v.is_finite()).then_some(rhs)
@@ -410,7 +419,7 @@ impl Socket {
     }
 
     pub(super) fn solve_owned(self,mut a:End,mut b:End,h:f64,motor:Option<&HingeSpin>) {
-        if self.cone == Some(0.) && !self.universal && self.friction == 0. {
+        if self.cone == Some(0.) && !self.universal {
             if a.body.is_some() && b.body.is_some() && self.pair_hinge(&mut a, &mut b, h, motor) {
                 let shift = scale3(sub3(b.point(), a.point()), (a.inv_mass + b.inv_mass).recip());
                 a.finish(shift);
@@ -1050,6 +1059,46 @@ fn perpendicular(mc: &MechanicalConstraintSpec, bodies: &mut [SimulatedAssembly]
     let (_, b, _, wb, ..) = eval_endpoint(&mc.ep1, bodies);
     let (axis, error) = universal_bend(&a, &b, sub3(wb, wa));
     Socket::correct(mc, bodies, axis, error, None);
+}
+
+#[test]
+fn owned_socket_friction_keeps_offset_twist_rebound() {
+    let arm = [0., 10., 0.];
+    for pair in [false, true] {
+        for reverse in [false, true] {
+            let frame = |id, speed| PartFrame {
+                id, position: [0., -10., 0.], rotation: IDENTITY_ROT,
+                linear: [0., 0., -10. * speed], angular: [speed, 0., 0.],
+            };
+            let mut left = frame(1, -2.);
+            let mut right = frame(2, 2.);
+            let inertia = JointInertia { diagonal: [1.; 3], wedge: None };
+            let a = if pair { End::moving(&mut left, 1., inertia, arm, IDENTITY_ROT) }
+                else { End::fixed([0.; 3], IDENTITY_ROT, [0.; 3], [0.; 3]) };
+            let b = End::moving(&mut right, 1., inertia, arm, IDENTITY_ROT);
+            let (a, b) = if reverse { (b, a) } else { (a, b) };
+            let limits = if reverse { (0., 1.) } else { (-1., 0.) };
+            let joint = Socket {
+                friction: 50.5 * 60., cone: Some(0.), twist: Some(limits),
+                restitution: 0.5, ..Socket::pin_only()
+            };
+            joint.solve_owned(a, b, 1. / 60., None);
+            // The friction impulse removes 0.5 rad/s before the half-speed rebound.
+            // Reconcile the same pin again without spending more friction.
+            let a = if pair { End::moving(&mut left, 1., inertia, arm, IDENTITY_ROT) }
+                else { End::fixed([0.; 3], IDENTITY_ROT, [0.; 3], [0.; 3]) };
+            let b = End::moving(&mut right, 1., inertia, arm, IDENTITY_ROT);
+            let (a, b) = if reverse { (b, a) } else { (a, b) };
+            joint.solve_owned(a, b, 0., None);
+            assert!((right.angular[0] + 0.75).abs() < 1e-8,
+                "pair={pair} reverse={reverse} spin={:?}", right.angular);
+            assert!(len3(add3(right.linear, cross3(right.angular, arm))) < 1e-8);
+            if pair {
+                assert!(len3(add3(left.angular, right.angular)) < 1e-8);
+                assert!(len3(add3(left.linear, right.linear)) < 1e-8);
+            }
+        }
+    }
 }
 
 #[test]
