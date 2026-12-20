@@ -4021,6 +4021,40 @@ fn ik_queries_target_offsets_rotation_smoothing_and_priority() {
 }
 
 #[test]
+fn ik_look_at_aims_from_the_rotated_grip_not_its_rest_position() {
+    let (lua, ctx) = setup();
+    lua.load(IK_RIG).exec().unwrap();
+    lua.load(r#"
+        grip=Instance.new("Attachment",hand)
+        grip.CFrame=CFrame.new(1,0,0)*CFrame.Angles(0,0,math.pi/2)
+        ik.EndEffector=grip
+        ik.EndEffectorOffset=CFrame.new(.5,0,0)
+        ik.Type=Enum.IKControlType.LookAt
+        ik.Enabled=true
+        function checkAim()
+            local at=grip.WorldCFrame*ik.EndEffectorOffset
+            local ray=(goal.Position-at.Position).Unit
+            assert((at.LookVector-ray).Magnitude<.001,tostring(at.LookVector).." vs "..tostring(ray))
+            assert((hand.Position-Vector3.new(7,0,0)).Magnitude<.001)
+        end
+    "#).exec().unwrap();
+    for target in ["4,3,0","8,0,4","7,0,-2"] {
+        lua.load(format!("goal.Position=Vector3.new({target})")).exec().unwrap();
+        step(&lua, &ctx, 0.02);
+        movement::flush_joint_poses(&lua, &ctx).unwrap();
+        lua.load("checkAim()").exec().unwrap();
+    }
+    lua.load(r#"
+        grip.CFrame=CFrame.new(0,0,3)
+        ik.EndEffectorOffset=CFrame.identity
+        goal.Position=Vector3.new(7,0,1)
+    "#).exec().unwrap();
+    step(&lua, &ctx, 0.02);
+    movement::flush_joint_poses(&lua, &ctx).unwrap();
+    lua.load("checkAim();assert(hand.CFrame.LookVector.Z<-.999)").exec().unwrap();
+}
+
+#[test]
 fn ik_nested_grip_and_target_include_rotated_attachment_offsets() {
     let (lua, ctx) = setup();
     lua.load(IK_RIG).exec().unwrap();
