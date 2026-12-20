@@ -54,6 +54,9 @@ pub(super) fn class(name: &str) -> Option<&'static Value> {
     static VIDEO_INPUT: OnceLock<Value> = OnceLock::new();
     static NOISE: OnceLock<Value> = OnceLock::new();
     static TRACKER: OnceLock<Value> = OnceLock::new();
+    static PLUGIN_ACTION: OnceLock<Value> = OnceLock::new();
+    static PLUGIN_CAPS: OnceLock<Value> = OnceLock::new();
+    static PLUGIN_SCRIPTS: OnceLock<Value> = OnceLock::new();
     if name == "RelativeGui" {
         static RELATIVE: OnceLock<Value> = OnceLock::new();
         return Some(RELATIVE.get_or_init(|| {
@@ -78,13 +81,20 @@ pub(super) fn class(name: &str) -> Option<&'static Value> {
         "VideoDeviceInput" => Some(&VIDEO_INPUT),
         "Noise" => Some(&NOISE),
         "RTAnimationTracker" => Some(&TRACKER),
+        "PluginAction" => Some(&PLUGIN_ACTION),
+        "PluginCapabilities" => Some(&PLUGIN_CAPS),
+        "StandalonePluginScripts" => Some(&PLUGIN_SCRIPTS),
         _ => None,
     };
     if let Some(slot) = restricted {
         let class = super::super::reflection::class(name)?;
         return Some(slot.get_or_init(|| {
+            let capability = match name {
+                "PluginAction" | "PluginCapabilities" | "StandalonePluginScripts" => "Plugin",
+                _ => "RobloxScript",
+            };
             let mut record = serde_json::json!({
-                "name":name,"creatable":true,"create_capability":"RobloxScript",
+                "name":name,"creatable":true,"create_capability":capability,
                 "properties":{"archivable":{"value":true,"writable":true}}
             });
             for property in class.properties() {
@@ -92,6 +102,22 @@ pub(super) fn class(name: &str) -> Option<&'static Value> {
                     record["properties"][property.name] = serde_json::json!({
                         "value":value,"writable":!property.read_only()
                     });
+                }
+            }
+            // Non-replicated action fields are omitted from the compact
+            // schema. Use the defaults and read-only flags in the full dump.
+            if name == "PluginAction" {
+                for (key, value, writable) in [
+                    ("ActionId", Value::from(""), false),
+                    ("AllowBinding", Value::Bool(true), false),
+                    ("StatusTip", Value::from(""), false),
+                    ("Checked", Value::Bool(false), true),
+                    ("DefaultShortcut", Value::from(""), true),
+                    ("Enabled", Value::Bool(true), true),
+                    ("Text", Value::from(""), true),
+                    ("Visible", Value::Bool(true), true),
+                ] {
+                    record["properties"][key] = serde_json::json!({"value":value,"writable":writable});
                 }
             }
             // Active requests capture; it does not establish that a camera

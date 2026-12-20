@@ -144,6 +144,32 @@ fn setup() -> (mlua::Lua, super::world::WorldRef, mlua::Function, mlua::Function
 }
 
 #[test]
+fn plugin_data_preserves_defaults_readonly_fields_and_clone_isolation() {
+    let (lua, _world, _, _) = setup();
+    lua.load(r#"
+        local folder=Instance.new("Folder")
+        local scripts=Instance.new("StandalonePluginScripts",folder)
+        local action=Instance.new("PluginAction",scripts)
+        local caps=Instance.new("PluginCapabilities",scripts)
+        assert(action.ActionId=="" and action.AllowBinding and action.StatusTip=="")
+        assert(action.Enabled and action.Visible and not action.Checked)
+        assert(action.Text=="" and action.DefaultShortcut=="")
+        for _,key in {"ActionId","StatusTip","AllowBinding"} do
+            assert(not pcall(function() action[key]=action[key] end),key)
+        end
+        local original=caps.Manifest
+        assert(string.find(original,"TargetDataModels",1,true))
+        caps.Manifest="{}"
+        action.Text="Preview"
+        local copy=folder:Clone().StandalonePluginScripts
+        caps:ResetPropertyToDefault("Manifest")
+        action:ResetPropertyToDefault("Text")
+        assert(caps.Manifest==original and copy.PluginCapabilities.Manifest=="{}")
+        assert(action.Text=="" and copy.PluginAction.Text=="Preview")
+    "#).exec().unwrap();
+}
+
+#[test]
 fn restricted_constructors_keep_typed_defaults_and_independent_copies() {
     let (lua, _world, _, _) = setup();
     lua.load(r#"
@@ -290,6 +316,10 @@ fn animation_and_avatar_constructors_preserve_defaults_and_clone_state() {
     let script = lua.load(r#"
         -- Exercise the access checks as a normal game script.
         setthreadidentity(2)
+        for _,class in {"PluginAction","StandalonePluginScripts","PluginCapabilities"} do
+            local ok,why=pcall(Instance.new,class)
+            assert(not ok and string.find(tostring(why),"lacking capability Plugin",1,true),class)
+        end
         for _,class in {"AvatarAbilityRules","StateMachineDefinition","TrackerStreamAnimation","VideoDeviceInput","CustomFaceControls",
             "RelativeGui","RTAnimationTracker","Noise"} do
             local ok,why = pcall(Instance.new,class)
