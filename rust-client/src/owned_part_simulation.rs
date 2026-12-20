@@ -25,22 +25,17 @@ fn sweep_radius(size:[f64;3],shape:i64)->f64 {
 // The replay solver samples one rigid turntable at the projected mass
 // center. Match that velocity in the stack solver before clamping friction.
 // Separate belts and mixed materials still act at their individual patches.
-fn stack_surface_velocity(loads:&mut dynamics::Loads, body:&PosedPrimitive,
-    tiles:&[(usize,f64)], above:bool) {
-    let Some(&(first,y)) = tiles.first() else { return };
-    if tiles.iter().any(|&(_,h)| (h-y).abs()>=1e-6) { return; }
+fn stack_surface_velocity(loads:&dynamics::Loads, body:&PosedPrimitive,
+    n:[f64;3], tiles:impl Iterator<Item=(usize,f64)>+Clone) -> Option<[f64;3]> {
+    let (first,plane) = tiles.clone().next()?;
+    if tiles.clone().any(|(_,h)| (h-plane).abs()>=1e-6) { return None; }
     let offset = loads.sweep_offset(body.size);
-    let mut foot = body.position;
-    for i in [0,2] {
-        foot[i] += (0..3).map(|k| body.rotation[3*i+k]*offset[k]).sum::<f64>();
-    }
-    foot[1]=y;
-    let n = [0.,if above {-1.} else {1.},0.];
-    if !crate::rust_host::frame_phases::local_physics::shared_footprint(
-        loads,foot,n,tiles.iter().map(|t|t.0),false) { return; }
-    let velocity = loads.belt(first,foot,n);
-    let patches = if above { &mut loads.ceiling_patches } else { &mut loads.floor_patches };
-    for patch in patches { patch.2 = velocity; }
+    let center:[f64;3] = std::array::from_fn(|i| body.position[i]+
+        (0..3).map(|k| body.rotation[3*i+k]*offset[k]).sum::<f64>());
+    let depth = (0..3).map(|i| n[i]*center[i]).sum::<f64>()-plane;
+    let foot = std::array::from_fn(|i| center[i]-depth*n[i]);
+    crate::rust_host::frame_phases::local_physics::shared_footprint(
+        loads,foot,n,tiles.map(|t|t.0),false).then(|| loads.belt(first,foot,n))
 }
 
 // A belt, ramp or rebound can redirect the body outside its free-flight
@@ -82,6 +77,8 @@ fn step_in_scene(scene: &Scene, view: &WorldView, id: &str, root: &str,
         if !loads.peers.is_empty() && matches!(shape,1..=4) {
             let body = PosedPrimitive { position:frame.position,rotation:frame.rotation,size,shape };
             let spinning = loads.belts.iter().any(|b| b.angular[1]!=0.);
+            let rolling = loads.belts.iter().any(|b| b.angular[0]!=0. || b.angular[2]!=0.);
+            let mut walls = Vec::new();
             let (mut floors,mut ceilings) = (Vec::new(),Vec::new());
             for (i,surface) in geometry.iter().enumerate() {
                 let b = surface.bounds;
@@ -106,15 +103,30 @@ fn step_in_scene(scene: &Scene, view: &WorldView, id: &str, root: &str,
                         if spinning { floors.push((i,point[1])); }
                     } else if n[1]< -1.+1e-9 && frame.linear[1].abs()<1e-9 {
                         loads.ceiling_patches.push((area,loads.contacts[i].0,loads.belt(i,point,[0.,-1.,0.])));
-                        if spinning { ceilings.push((i,point[1])); }
+                        if spinning { ceilings.push((i,-point[1])); }
                     } else if n[1].abs()<1e-9 && (n[0]*frame.linear[0]+n[2]*frame.linear[2]).abs()<1e-9 {
                         loads.wall_patches.push((n,area,loads.contacts[i].0,loads.belt(i,point,n)));
+                        if rolling { walls.push((i,n,point)); }
                     }
                 }
             }
             if spinning {
-                stack_surface_velocity(loads,&body,&floors,false);
-                stack_surface_velocity(loads,&body,&ceilings,true);
+                if let Some(v) = stack_surface_velocity(loads,&body,[0.,1.,0.],floors.into_iter()) {
+                    for patch in &mut loads.floor_patches { patch.2 = v; }
+                }
+                if let Some(v) = stack_surface_velocity(loads,&body,[0.,-1.,0.],ceilings.into_iter()) {
+                    for patch in &mut loads.ceiling_patches { patch.2 = v; }
+                }
+            }
+            for (k,&(_,n,_)) in walls.iter().enumerate() {
+                let dot = |v:[f64;3]| (0..3).map(|i|n[i]*v[i]).sum::<f64>();
+                if walls[..k].iter().any(|w|dot(w.1)>1.-1e-9) { continue; }
+                let tiles = walls.iter().filter(|w|dot(w.1)>1.-1e-9).map(|w|(w.0,dot(w.2)));
+                if let Some(v) = stack_surface_velocity(loads,&body,n,tiles) {
+                    for patch in &mut loads.wall_patches {
+                        if dot(patch.0)>1.-1e-9 { patch.3 = v; }
+                    }
+                }
             }
         }
         let (mut min,mut max) = (low,high);
@@ -4558,7 +4570,11 @@ mod scene_cache_tests {
         let parents = HashMap::from([("Part".into(),"BasePart".into()),("BodyForce".into(),"BodyMover".into())]);
         for (push,wall,belt) in [(60.,None,0_f64),(120.,None,0.),(240.,None,0.),(240.,Some(6.),0.),
             (480.,Some(6.),0.),(240.,Some(-2.),0.),(240.,Some(6.),20.),(480.,Some(6.),-20.),
-            (240.,Some(6.),0.1),(240.,Some(-2.),20.),(360.,Some(6.),20.)] {
+            (240.,Some(6.),0.1),(240.,Some(-2.),20.),(360.,Some(6.),20.),
+            (360.,Some(6.),0.1),(360.,Some(6.),-0.1)] {
+            // With a slow common translation, the two halves of a rotating
+            // wall have opposite slip at their individual patch centers.
+            let spin = if push==360. && belt.abs()<1. {8.*belt.signum()} else {0.};
             let mut nodes = vec![
                 json!({"id":"ws","class_name":"Workspace","properties":{"Gravity":if belt==0. {120.} else {0.}}}),
                 json!({"id":"floor","class_name":"Part","parent":"ws","received_creation_complete":true,
@@ -4575,7 +4591,8 @@ mod scene_cache_tests {
                 for &(id,y,height) in tiles {
                     nodes.push(json!({"id":id,"class_name":"Part","parent":"ws","received_creation_complete":true,
                         "properties":{"Anchored":true,"Size":{"$vector3":[2,height,20]},
-                            "AssemblyLinearVelocity":{"$vector3":[0,0,belt]},
+                            "AssemblyLinearVelocity":{"$vector3":[0,0,belt+spin*(y-1.)]},
+                            "AssemblyAngularVelocity":{"$vector3":[spin,0,0]},
                             "CustomPhysicalProperties":{"$physical_properties":[1,0.25,0,1,1]},
                             "CFrame":{"position":[x,y,0],"rotation_id":2}}}));
                 }
@@ -4595,7 +4612,7 @@ mod scene_cache_tests {
                     "cframe":{"$cframe":{"position":[x,1,0],"rotation":[1,0,0,0,1,0,0,0,1]}}})]);
             }
             owner.advance(&view,&parents,9,true,0.);
-            let t = 1./30.;
+            let t = if spin==0. {1./30.} else {1./240.};
             let step = owner.advance(&view,&parents,9,true,t);
             assert_eq!(step.parts.len(),3,"{push} {:?}",owner.simulation.skipped);
             let a = if wall==Some(6.) {0.} else {(push/6_f64-if belt==0. {30.} else {0.}).max(0.)};
