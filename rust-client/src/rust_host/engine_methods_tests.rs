@@ -1051,6 +1051,46 @@ fn authors_rigs_and_orders_pins() -> Result<()> {
 }
 
 #[test]
+fn inspect_rig_checks_plugin_context_and_returns_independent_joint_rows() -> Result<()> {
+    let (lua, w) = setup()?;
+    let sched = scheduler_for(&lua)?;
+    lua.load(r#"
+        rig=Instance.new("AnimationRigData")
+        local ok,msg=pcall(rig.Inspect,rig)
+        assert(not ok and string.find(tostring(msg),"PluginOrOpenCloud"))
+    "#).exec()?;
+    w.borrow_mut().snapshot["client_api"]=serde_json::json!({"pluginTest":true});
+    let scenario=lua.load(r#"
+        assert(#rig:Inspect()==0)
+        local m=Instance.new("Model")
+        local a,b,c=Instance.new("Part",m),Instance.new("Part",m),Instance.new("Part",m)
+        b.Name,c.Name="Torso","Head"
+        local neck=Instance.new("Motor6D",m)
+        neck.Name,neck.Part0,neck.Part1="Neck",b,c
+        neck.C0,neck.C1,neck.Transform=CFrame.new(1,2,3),CFrame.new(0,1,0),CFrame.Angles(0,.5,0)
+        local root=Instance.new("Motor6D",m)
+        root.Part0,root.Part1=a,b
+        assert(rig:LoadFromModel(m))
+        local copy=rig:Clone()
+        setthreadidentity(5)
+        local rows=rig:Inspect()
+        assert(#rows==2 and rows[1].Parent==0 and rows[1].Name=="Torso")
+        assert(rows[2].Parent==1 and rows[2].Name=="Head" and rows[2].Label==Enum.RigLabel.Neck)
+        assert(rows[2].PreTransform==neck.C0 and rows[2].PostTransform==neck.C1:Inverse())
+        assert(rows[2].Transform==neck.Transform)
+        rows[2].Name="Edited"
+        assert(rig:Inspect()[2].Name=="Head" and copy:Inspect()[2].Name=="Head")
+        local inspect=rig.Inspect
+        setthreadidentity(2)
+        assert(not pcall(inspect,rig))
+        inspected=true
+    "#).into_function()?;
+    scheduler::enqueue(&lua,scenario,mlua::MultiValue::new())?;
+    tick(&lua,&sched);
+    lua.load("assert(inspected)").exec()
+}
+
+#[test]
 fn state_is_private_and_copies_arrays() -> Result<()> {
     let (lua, _world) = setup()?;
     lua.load(
