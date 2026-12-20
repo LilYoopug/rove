@@ -3140,15 +3140,19 @@ fn visit_graph_input<'a>(
             }
             let distance = if forward { duration - start } else { start };
             let limit = if forward { duration } else { 0. };
+            // A selector splits in parent seconds, then this visitor converts
+            // back to clip seconds. Roundoff can put the handoff just short
+            // of the endpoint or just inside a nonexistent next cycle.
+            if handing_off && remaining > 0. {
+                let scale = duration.max(from.abs() * rate.abs()).max(to.abs() * rate.abs());
+                if scale.is_finite() && (remaining - distance).abs() <= 8. * f64::EPSILON * scale {
+                    return emit(start, limit, include);
+                }
+            }
             let end = if remaining >= distance { limit }
                 else if forward { start + remaining } else { start - remaining };
             emit(start, end, include)?;
             if remaining < distance { return Ok(()); }
-            // The next selector input owns the restart marker, not the
-            // outgoing clip's hypothetical next loop.
-            if remaining == distance && handing_off {
-                return Ok(());
-            }
             remaining -= distance;
             wraps += 1;
             start = if forward { 0. } else { duration };

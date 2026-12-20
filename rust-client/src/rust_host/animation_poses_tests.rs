@@ -1139,6 +1139,28 @@ fn sequence_with_speed(player:bool,gated:bool,seed:Option<i32>,layered:bool,vari
 }
 
 #[test]
+fn sequence_reversal_markers_survive_fractional_frame_splits() {
+    for layered in [false, true] {
+        for backwards in [false, true] {
+            for speed in [3., 1.7, 2.3] {
+                let (lua,ctx) = sequence_with_speed(false,false,None,layered,true);
+                let set_rate = |v:f64| lua.load(format!("m:SetParameter('Rate',{v})")).exec().unwrap();
+                let sign = if backwards { -1. } else { 1. };
+                set_rate(sign);
+                step(&lua,&ctx,0.1);
+                set_rate(-sign * speed);
+                step(&lua,&ctx,0.2);
+                let sched=lua.app_data_ref::<scheduler::SchedulerRef>().unwrap().clone();
+                scheduler::step(&lua,&sched,std::time::Instant::now(),std::time::Duration::from_secs(1));
+                let edges=lua.load("return table.concat(edges,',')").eval::<String>().unwrap();
+                assert_eq!(edges, if backwards { "A-,A-,B+" } else { "A+,A+,B+" },
+                    "layered={layered}, backwards={backwards}, speed={speed}");
+            }
+        }
+    }
+}
+
+#[test]
 fn sequence_reversal_reaches_start_before_handoff() {
     for player in [false,true] {
         for layered in [false,true] {
