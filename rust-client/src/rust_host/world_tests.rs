@@ -5223,10 +5223,27 @@ fn projected_scale_keeps_untouched_descendants_cold_and_parts_in_overlays() -> m
     for i in 0..64 {
         assert!(!root.nodes.is_materialized(&format!("f{i}")));
         assert!(worker.nodes.same_entry(&format!("p{i}"), &root.nodes));
+        if i >= 2 { assert!(root.nodes.has_overlay(&format!("p{i}")), "expanded on rejection: {i}"); }
     }
     drop(worker);
     drop(root);
     actor_lua.load("assert(workspace.Rig:GetScale() == 1 and workspace.Rig.P1.Size.X == 9)").exec()?;
+    actor.borrow_mut().effects.clear();
+    actor_lua.load("workspace.Rig:ScaleTo(2); workspace.Rig:ScaleTo(4)").exec()?;
+    lua.load("Instance.new('Folder', workspace).Name = 'Unrelated'").exec()?;
+    let journal = actor.borrow().effects["mutations"].as_array().unwrap().clone();
+    let report = super::actor_shadow::merge_actor_journal(&lua, &world, &actor, "worker", &journal)?;
+    assert_eq!(report.applied, 2, "{:?}", report.conflicts);
+    for vm in [&lua, &actor_lua] {
+        vm.load("assert(workspace.Rig.P1.Size.X == 36 and workspace.Rig.P63.Position.X == 252)").exec()?;
+    }
+    let root = world.borrow();
+    let worker = actor.borrow();
+    for i in 2..64 {
+        let id = format!("p{i}");
+        assert!(root.nodes.has_overlay(&id), "expanded {id}");
+        assert!(worker.nodes.same_entry(&id, &root.nodes), "copied {id}");
+    }
     Ok(())
 }
 

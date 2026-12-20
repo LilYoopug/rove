@@ -842,11 +842,19 @@ fn reconcile_batch(
         let Some(actual) = root.nodes.local_revision(&write.id) else { continue };
         if actual != stamp {
             revisions.insert((write.id.clone(), stamp), actual);
-            if worker.nodes.local_revision(&write.id) == Some(stamp) {
-                if let Some(node) = worker.nodes.get_mut(&write.id) {
-                    node.local_revision = actual;
-                }
-            }
+        }
+        let id = write.id.as_str();
+        if worker.nodes.local_revision(id) != Some(stamp) { continue; }
+        // Only the worker's final write can be shared. Check all overrides,
+        // not just this batch, so unrelated worker edits are never discarded.
+        if worker.nodes.has_overlay(id) && root.nodes.has_overlay(id)
+            && world::local_data(&worker, id).zip(world::local_data(&root, id))
+                .is_some_and(|(a, b)| a.local_overrides.keys().all(|key|
+                    b.local_overrides.matches(key, &a.local_overrides[key]) == Some(true)))
+        {
+            worker.nodes.adopt_entry(id, &root.nodes);
+        } else if actual != stamp {
+            if let Some(data) = worker.nodes.data_mut(id) { data.local_revision = actual; }
         }
     }
 }

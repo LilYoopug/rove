@@ -646,8 +646,8 @@ pub(crate) fn merge_actor_journal_traced(
         let root = root_world.borrow();
         let mut worker = actor_world.borrow_mut();
         for id in rejected.keys() {
-            if let Some(node) = root.nodes.get(id) {
-                worker.nodes.insert(id.clone(), node.clone());
+            if root.nodes.contains_key(id) && !worker.nodes.same_entry(id, &root.nodes) {
+                worker.nodes.adopt_entry(id, &root.nodes);
             }
         }
         worker.sync_actor_fork(&root);
