@@ -681,8 +681,8 @@ pub(super) fn evaluate(
     ctx: &WorldRef,
     store: &Store,
     targets: &mut Vec<(String, Pose)>,
-    models: &FrameMap<String, String>,
-    mut get_rig: impl FnMut(&str) -> Option<Rc<Rig>>,
+    cache: &mut HashMap<String, CachedRig>,
+    mut get_rig: impl FnMut(&str, &mut HashMap<String, CachedRig>) -> Option<Rc<Rig>>,
 ) -> Results {
     let mut result = Results::default();
     let mut controls = {
@@ -701,6 +701,14 @@ pub(super) fn evaluate(
     if controls.is_empty() {
         return result;
     }
+    // Include prior rigs for pending releases. Build this index only when
+    // a control is enabled, and extend it as IK-only rigs enter the batch.
+    let mut models = FrameMap::default();
+    for (animator, entry) in cache.iter() {
+        if let Some(rig) = &entry.rig {
+            models.insert(rig.model.clone(), animator.clone());
+        }
+    }
     // Only active controls need random access and ordered insertions.
     // Move the blends, then restore the sorted slice for normal playback.
     let mut desired: Poses = targets.drain(..).collect();
@@ -710,7 +718,7 @@ pub(super) fn evaluate(
         let Some(animator) = animator(ctx, &id) else {
             continue;
         };
-        let Some(rig) = get_rig(&animator) else {
+        let Some(rig) = get_rig(&animator, cache) else {
             continue;
         };
         let Some(chain) = resolve(ctx, &id, &rig, store, &desired) else {
@@ -730,13 +738,16 @@ pub(super) fn evaluate(
                     return None;
                 }
                 if let Some(animator) = models.get(&cursor) {
-                    return get_rig(animator).filter(|other| other.model == cursor);
+                    return get_rig(animator, cache).filter(|other| other.model == cursor);
                 }
                 cursor = parent(ctx, &cursor)?;
             }
             None
         };
         if let Some(value) = chain.solve(ctx, &id, rig.clone(), store, &mut desired, &mut result, external) {
+            if !models.contains_key(&rig.model) {
+                models.insert(rig.model.clone(), animator);
+            }
             result.controls.insert(id, value);
         }
     }

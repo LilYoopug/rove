@@ -4082,6 +4082,41 @@ fn ik_nested_grip_and_target_include_rotated_attachment_offsets() {
 }
 
 #[test]
+fn ik_follows_another_controls_first_pose_and_release_without_tracks() {
+    let (lua, ctx) = setup();
+    lua.load(IK_RIG).exec().unwrap();
+    lua.load(r#"
+        local other=Instance.new("Model",workspace)
+        local base=Instance.new("Part",other);base.Anchored=true
+        local guide=Instance.new("Part",other)
+        local drive=Instance.new("Motor6D",base)
+        drive.Part0=base;drive.Part1=guide
+        drive.C0=CFrame.new(4,2,0)
+        marker=Instance.new("Attachment",guide)
+        marker.Position=Vector3.xAxis
+        local ctrl=Instance.new("AnimationController",other)
+        Instance.new("Animator",ctrl)
+        source=Instance.new("IKControl",ctrl)
+        source.ChainRoot=base;source.EndEffector=guide;source.Target=goal
+        source.Type=Enum.IKControlType.Rotation
+        source.Priority=1;source.Enabled=true;source.SmoothTime=0
+        goal.CFrame=CFrame.Angles(0,0,math.pi/2)
+        ik.Priority=2;ik.Target=marker;ik.Enabled=true
+    "#).exec().unwrap();
+    movement::flush_joint_poses(&lua, &ctx).unwrap();
+    for (action,x,y) in [("",4,3),("goal.CFrame=CFrame.Angles(0,0,-math.pi/2)",4,1),("source.Enabled=false",5,2)] {
+        lua.load(action).exec().unwrap();
+        step(&lua, &ctx, 0.02);
+        movement::flush_joint_poses(&lua, &ctx).unwrap();
+        lua.load(format!(r#"
+            local point=Vector3.new({x},{y},0)
+            assert((marker.WorldPosition-point).Magnitude<.001,tostring(marker.WorldPosition))
+            assert((hand.Position-point).Magnitude<.001,tostring(hand.Position))
+        "#)).exec().unwrap();
+    }
+}
+
+#[test]
 fn ik_reads_motor_driven_targets_before_joint_flush() {
     check_motor_target(false);
     check_motor_target(true);
