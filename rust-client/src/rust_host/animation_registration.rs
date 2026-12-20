@@ -149,20 +149,25 @@ fn sequence(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Json> {
                     }
                 }
                 poses.push(sample);
-            } else if world::is_a(ctx, &node, "NumberPose")
-                && path.len() >= 3
-                && path[path.len() - 2] == "FaceControls"
-            {
-                if world::children(ctx, &node).iter().any(|id| world::is_a(ctx, id, "PoseBase")) {
-                    return Err(err("number pose children are unsupported"));
-                }
-                layout.push('N');
-                layout.push(depth);
-                save(&node, &mut metadata, &|| format!("number:{}", numbers.len()))?;
-                numbers.push(json!({"path":path,"value":world::get_property(ctx,&node,"Value")?.as_f64().ok_or_else(||err("invalid number pose value"))?,
+            } else if world::is_a(ctx, &node, "NumberPose") {
+                let mut sample = json!({"value":world::get_property(ctx,&node,"Value")?.as_f64().ok_or_else(||err("invalid number pose value"))?,
                     "weight":world::get_property(ctx,&node,"Weight")?.as_f64().ok_or_else(||err("invalid number pose weight"))?,
-                    "easing_style":enum_number(ctx,&node,"EasingStyle",0)?,"easing_direction":enum_number(ctx,&node,"EasingDirection",0)?}));
-                continue;
+                    "easing_style":enum_number(ctx,&node,"EasingStyle",0)?,"easing_direction":enum_number(ctx,&node,"EasingDirection",0)?});
+                if path.len() >= 3 && path[path.len()-2] == "FaceControls" && path[path.len()-3] == "Head" {
+                    save(&node, &mut metadata, &|| format!("number:{}", numbers.len()))?;
+                    sample["path"] = json!(path);
+                    numbers.push(sample);
+                    layout.push('N');
+                } else {
+                    // Editable numeric nodes are not necessarily facial channels.
+                    // Their parent is already encoded by the depth-first layout.
+                    let row = layout.len()/2;
+                    save(&node, &mut metadata, &|| format!("scalar:{row}"))?;
+                    sample["name"] = json!(node_name);
+                    metadata["preview_numbers"][row.to_string()] = sample;
+                    layout.push('S');
+                }
+                layout.push(depth);
             } else if world::is_a(ctx, &node, "Folder")
                 && node_name == "FaceControls"
                 && path.len() >= 2
@@ -193,6 +198,9 @@ fn sequence(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Json> {
         }
         if let Some(attrs) = metadata.get_mut("preview_attributes") {
             frame["preview_attributes"] = attrs.take();
+        }
+        if let Some(rows) = metadata.get_mut("preview_numbers") {
+            frame["preview_numbers"] = rows.take();
         }
         frames.push(frame);
     }
