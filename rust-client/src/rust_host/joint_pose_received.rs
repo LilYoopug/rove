@@ -87,6 +87,7 @@ pub(crate) fn received(
 ) -> mlua::Result<()> {
     let mut edits = Edits::new();
     let mut authoritative = HashSet::new();
+    let mut speeds = HashMap::<String, [Option<&'static str>; 2]>::new();
     let mut sockets = HashSet::new();
     let mut created = Vec::new();
     let mut topology = false;
@@ -128,6 +129,19 @@ pub(crate) fn received(
                     // hinge movement cannot overwrite an explicit child pose.
                     // Only a committed motion frame can drive a weld. The
                     // world ignores stray PVs for locally simulated parts.
+                    if matches!(key, "ReplicationPV" | "AssemblyLinearVelocity" | "AssemblyAngularVelocity" | "Velocity" | "RotVelocity")
+                        && world::is_a(ctx, id, "BasePart")
+                    {
+                        let w = ctx.borrow();
+                        for (i, (name, alias, _)) in state::SPEEDS.into_iter().enumerate() {
+                            let source = if key == alias { alias } else { name };
+                            if (key == "ReplicationPV" || key == source)
+                                && world::property_revision_in(&w, id, source) == action["sequence"].as_u64()
+                            {
+                                speeds.entry(id.to_owned()).or_default()[i] = Some(source);
+                            }
+                        }
+                    }
                     let motion = key == "ReplicationPV"
                         && world::property_revision_in(&ctx.borrow(), id, "CFrame") == action["sequence"].as_u64();
                     if (motion || matches!(key, "CFrame" | "Position" | "Orientation" | "Rotation"))
@@ -153,7 +167,7 @@ pub(crate) fn received(
             _ => {}
         }
     }
-    follow_moved_roots(lua, ctx, &mut authoritative, &mut created)?;
+    follow_moved_roots(lua, ctx, &mut authoritative, &mut created, &speeds)?;
     if edits.is_empty() && !topology && sockets.is_empty() {
         return Ok(());
     }
@@ -266,18 +280,19 @@ fn joint_offset(ctx: &WorldRef, edge: &crate::rust_host::joint_graph::Edge) -> m
 /// where they were put.
 fn follow_moved_roots(
     lua: &Lua, ctx: &WorldRef, moved: &mut HashSet<String>, created: &mut Vec<String>,
+    speeds: &HashMap<String, [Option<&'static str>; 2]>,
 ) -> mlua::Result<()> {
-    if moved.is_empty() {
+    if moved.is_empty() && speeds.is_empty() {
         return Ok(());
     }
     let graph = Graph::build(ctx, Scope::Rigid)?;
     let mut roots = Vec::new();
     let mut covered = HashSet::default();
     let mut members = Vec::new();
-    for id in moved.iter() {
+    for id in moved.iter().chain(speeds.keys().filter(|id| !moved.contains(*id))) {
         if !graph.incident.contains_key(id) { continue; }
         if anchored(ctx, id) {
-            roots.push(id.clone());
+            if moved.contains(id) { roots.push(id.clone()); }
             continue;
         }
         // Free assemblies can receive just their root physics frame. Rank
@@ -290,9 +305,26 @@ fn follow_moved_roots(
             continue;
         }
         if let Ok(root) = crate::rust_host::geometry::mass_assembly_root(ctx, &members, id) {
-            if moved.contains(&root) && !anchored(ctx, &root) {
-                roots.push(root);
+            if anchored(ctx, &root) { continue; }
+            if let Some(sources) = speeds.get(&root) {
+                // connected_into omits the starting part. It can be a child
+                // with only one velocity explicitly supplied in this batch.
+                let values = sources.map(|key| key.and_then(|k| world::get_property(ctx, &root, k).ok()));
+                let mut w = ctx.borrow_mut();
+                let sequence = w.sequence;
+                for member in members.iter().copied().chain(std::iter::once(id.as_str())) {
+                    if member == root || w.simulates_locally(member) { continue; }
+                    let explicit = speeds.get(member);
+                    for (i, value) in values.iter().enumerate() {
+                        let Some(value) = value else { continue; };
+                        if explicit.is_some_and(|s| s[i].is_some()) { continue; }
+                        if let Some(node) = w.nodes.get_mut(member) {
+                            node.properties.insert(state::SPEEDS[i].2.into(), json!([sequence, value]));
+                        }
+                    }
+                }
             }
+            if moved.contains(&root) { roots.push(root); }
         }
     }
     if roots.is_empty() { return Ok(()); }

@@ -3093,7 +3093,8 @@ fn received_free_assembly_follows_only_its_moving_root() -> mlua::Result<()> {
     let update = |seq, id: &str, x| super::world::apply_delta_with_lua(&lua, &world, &json!({
         "version":1,"delta":true,"sequence":seq,"actions":[
             {"kind":"set","sequence":seq,"id":id,"fields":{
-                "ReplicationPV":{"$cframe":{"position":[x,4,0],"rotation_id":32}}}}
+                "ReplicationPV":{"$cframe":{"position":[x,4,0],"rotation_id":32,
+                    "decoded_velocities":[[4,0,0],[0,2,0]]}}}}
         ]
     }), None);
     update(2,"Base",10)?;
@@ -3102,6 +3103,10 @@ fn received_free_assembly_follows_only_its_moving_root() -> mlua::Result<()> {
         assert(workspace.Panel.AssemblyRootPart==workspace.Base)
         assert(workspace.Panel.Position==v(10,4,-2), tostring(workspace.Panel.Position))
         assert(workspace.Trim.Position==v(10,4,-3), tostring(workspace.Trim.Position))
+        for _,p in ipairs({workspace.Base,workspace.Panel,workspace.Trim}) do
+            assert(p.AssemblyLinearVelocity==v(4,0,0), p.Name..": "..tostring(p.AssemblyLinearVelocity))
+            assert(p.AssemblyAngularVelocity==v(0,2,0), p.Name..": "..tostring(p.AssemblyAngularVelocity))
+        end
     "#).exec()?;
     update(3,"Trim",20)?;
     lua.load(r#"
@@ -3109,6 +3114,24 @@ fn received_free_assembly_follows_only_its_moving_root() -> mlua::Result<()> {
         assert(workspace.Base.Position==v(10,4,0))
         assert(workspace.Panel.Position==v(10,4,-2))
         assert(workspace.Trim.Position==v(20,4,0))
+    "#).exec()?;
+    super::world::apply_delta_with_lua(&lua, &world, &json!({
+        "version":1,"delta":true,"sequence":5,"actions":[
+            {"kind":"set","sequence":4,"id":"Panel","fields":{"AssemblyLinearVelocity":{"$vector3":[9,0,0]}}},
+            {"kind":"set","sequence":5,"id":"Base","fields":{"AssemblyLinearVelocity":{"$vector3":[6,0,0]}}}
+        ]
+    }), None)?;
+    lua.load(r#"
+        local v=Vector3.new
+        assert(workspace.Panel.AssemblyLinearVelocity==v(9,0,0))
+        assert(workspace.Trim.AssemblyLinearVelocity==v(6,0,0))
+        assert(workspace.Trim.Position==v(20,4,0))
+        assert(workspace.Panel.AssemblyAngularVelocity==v(0,2,0))
+    "#).exec()?;
+    update(6,"Base",12)?;
+    lua.load(r#"
+        assert(workspace.Panel.AssemblyLinearVelocity==Vector3.new(4,0,0))
+        assert(workspace.Trim.RotVelocity==Vector3.new(0,2,0))
     "#).exec()
 }
 

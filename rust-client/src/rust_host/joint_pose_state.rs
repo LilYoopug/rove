@@ -3,6 +3,18 @@ use super::*;
 
 pub(super) const MOTOR: &str = "__RoveMotorPoseState";
 pub(super) const RECEIVED: &str = "__RoveJointReceivedPose";
+pub(super) const SPEEDS: [(&str, &str, &str); 2] = [
+    ("AssemblyLinearVelocity", "Velocity", "__RoveJointLinear"),
+    ("AssemblyAngularVelocity", "RotVelocity", "__RoveJointAngular"),
+];
+
+fn speed_slot(key: &str) -> Option<&'static str> {
+    match key {
+        "AssemblyLinearVelocity" | "Velocity" => Some(SPEEDS[0].2),
+        "AssemblyAngularVelocity" | "RotVelocity" => Some(SPEEDS[1].2),
+        _ => None,
+    }
+}
 #[derive(Default)]
 pub(super) struct State {
     pub motors: HashSet<String>,
@@ -103,6 +115,19 @@ pub(crate) fn remember_received_motor(
             json!({"applied":applied,"pending":true,"source":sequence}),
         );
     }
+    // A pose-only packet must not discard the previous assembly speeds.
+    // Decode only when replacing an inferred member velocity.
+    if node.data.is_some() && SPEEDS.iter().any(|&(_, _, slot)| node.properties.local(slot).is_some()) {
+        let motion = fields.get("ReplicationPV").filter(|_| !keeps_local_pose)
+            .and_then(|pv| world::motion_row(pv.clone(), sequence).ok());
+        for (key, alias, slot) in SPEEDS {
+            if fields.contains_key(key) || fields.contains_key(alias)
+                || motion.as_ref().is_some_and(|row| row.contains_key(key))
+            {
+                node.properties.remove(slot);
+            }
+        }
+    }
     // Both packed and standalone motion records derive a CFrame from
     // a position-bearing PV. Velocity-only records leave the pose intact.
     let received_frame = !keeps_local_pose && fields.get("ReplicationPV").is_some_and(|pv|
@@ -146,9 +171,15 @@ pub(crate) fn received_property(node: &world::Node, key: &str) -> Option<Json> {
 }
 
 pub(crate) fn received_property_ref<'a>(data: &'a world::NodeData, key: &str) -> Option<&'a Json> {
+    if let Some(slot) = speed_slot(key) {
+        return data.properties.local(slot)?.get(1);
+    }
     data.properties.get(RECEIVED)?.get("fields")?.get(key)
 }
 pub(crate) fn received_revision(node: &world::NodeData, key: &str) -> Option<u64> {
+    if let Some(slot) = speed_slot(key) {
+        return node.properties.local(slot)?.get(0)?.as_u64();
+    }
     received_property_ref(node, key)?;
     node.properties.get(RECEIVED)?["sequence"].as_u64()
 }
@@ -168,6 +199,15 @@ pub(crate) fn preserve_received(
         }
     }
     properties.remove(RECEIVED);
+    for (key, alias, slot) in SPEEDS {
+        if let Some(speed) = properties.remove(slot).and_then(|mut row| row.get_mut(1).map(Json::take)) {
+            for name in [key, alias] {
+                if !node.local_overrides.contains_key(name) {
+                    properties.insert(name.into(), speed.clone());
+                }
+            }
+        }
+    }
 }
 pub(super) fn socket_change(ctx: &WorldRef, id: &str, key: &str) -> bool {
     if !matches!(key, "CFrame" | "Transform" | "Parent" | "Position" | "Rotation"
