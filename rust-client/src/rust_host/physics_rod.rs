@@ -183,11 +183,6 @@ pub(super) fn spinning_load_catch(
         _ => passive_limits(&mc.kind)?,
     };
     if lo >= hi { return None; }
-    // At a tangent release, rounding can put the just-solved point a few
-    // ulps outside the shell. Search just beyond that band to avoid a
-    // zero-time repeat while still detecting a return to the same stop.
-    let margin = if after_split { ((hi-lo)*1e-6).min(hi*1e-12) } else { 0. };
-    let (lo, hi) = ((lo-margin).max(0.), hi+margin);
     for (load, other) in [(&mc.ep0, &mc.ep1), (&mc.ep1, &mc.ep0)] {
         let Some(i) = load.body() else { continue };
         let body = &bodies[i];
@@ -206,11 +201,19 @@ pub(super) fn spinning_load_catch(
             (pin_linear.unwrap_or(speed), -gravity)
         };
         let delta = sub3(target, point);
+        // A tangential release can separate only cubically in time. Give
+        // the just-solved stop its rest tolerance so the bounded search
+        // does not exhaust its work there. Keep the opposite stop exact.
+        let distance = len3(delta);
+        let margin = |limit| {
+            let band = distance_stop_tolerance(limit).min((hi-lo)*1e-6);
+            if after_split && (distance-limit).abs() <= band { band } else { 0. }
+        };
+        let (lo, hi) = ((lo-margin(lo)).max(0.), hi+margin(hi));
         if !after_split {
             // A point already moving into the stop must react before
             // rotation carries it back inside the permitted interval.
             let radial = dot3(delta, sub3(speed, add3(body.lin_vel, tangent)));
-            let distance = len3(delta);
             if (distance == hi && radial > 0.) || (distance == lo && lo > 0. && radial < 0.) {
                 return Some(0.);
             }

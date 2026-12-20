@@ -5887,7 +5887,26 @@ fn run_simulation(
                         ConstraintKind::Rope { restitution, .. } => restitution,
                         _ => 0.,
                     };
-                    initial_orbital_stops.push((index, len3(delta), restitution, dot3(delta, sub3(u,v)) > 0.));
+                    let length = len3(delta);
+                    let upper = dot3(delta, sub3(u,v)) > 0.;
+                    initial_orbital_stops.push((index, length, restitution, upper));
+                    // A t=0 impact creates no boundary itself. Preview it
+                    // before finalizing the clock, then restore both bodies
+                    // so the real impulse is recorded once in the solver.
+                    if boundaries.len() < cap {
+                        let saved = [mc.ep0.body(), mc.ep1.body()].map(|end| end.map(|i| {
+                            let b = &assemblies[i];
+                            (i, b.pos, b.lin_vel, b.ang_vel, b.grounded)
+                        }));
+                        project_distance_constraint(&mc.ep0, &mc.ep1, &mut assemblies,
+                            length, restitution, upper, !upper);
+                        let next = rod::spinning_load_catch(mc, &assemblies, gravity, dt, linear, true);
+                        for (i, pos, velocity, spin, grounded) in saved.into_iter().flatten() {
+                            let b = &mut assemblies[i];
+                            (b.pos, b.lin_vel, b.ang_vel, b.grounded) = (pos, velocity, spin, grounded);
+                        }
+                        if let Some(t) = next { insert_boundary(&mut boundaries, t); }
+                    }
                 } else if boundaries.len() < cap {
                     insert_boundary(&mut boundaries, time);
                 } else {

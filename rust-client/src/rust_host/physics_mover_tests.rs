@@ -13509,6 +13509,62 @@ fn spinning_load_at_distance_stop_reacts_before_first_drift() {
 }
 
 #[test]
+fn spinning_spring_reaches_opposite_stop_after_frame_start_impact() {
+    run(r#"
+        p.Anchored=true
+        local q,b=body(4)
+        a.Position,b.Position=v(0,.25,0),v(0,.25,0)
+        local j=Instance.new("SpringConstraint",workspace)
+        j.Attachment0,j.Attachment1=a,b
+        j.LimitsEnabled,j.MinLength,j.MaxLength=true,3.4,4
+        j.Stiffness,j.Damping=0,0
+        for _,limit in {3.4,2.9} do
+            j.MinLength=limit
+            local duration=1/60
+            local scale=if limit>3 then 1 else 1.25
+            q.CFrame=CFrame.new(p.Position+v(4,0,0))
+            q.AssemblyLinearVelocity=Vector3.zero
+            q.AssemblyAngularVelocity=v(0,0,-210*scale)
+            workspace:StepPhysics(duration)
+            -- Before scaling, the initial stop sets the center speed to -48 and spin to -192.
+            local function arm(t)
+                return v(.25*math.sin(192*t),.25*math.cos(192*t),0)
+            end
+            local function delta(t)
+                return v(4-48*t,-.25,0)+arm(t)
+            end
+            local lo,hi=0,duration*scale
+            for i=1,30 do
+                local t=(lo+hi)/2
+                if delta(t).Magnitude>j.MinLength then lo=t else hi=t end
+            end
+            local normal=delta(hi).Unit
+            local lever=arm(hi):Cross(normal).Z
+            local dv=(48*normal.X+192*lever)/(1+1.5*lever^2)
+            local velocity=v(-48,0,0)+normal*dv
+            local spin=-192+1.5*lever*dv
+            local remaining=duration*scale-hi
+            local pos=v(4-48*duration*scale,0,0)+normal*dv*remaining
+            local r=CFrame.Angles(0,0,spin*remaining)*arm(hi)
+            local d=pos+r-a.Position
+            if d.Magnitude<j.MinLength then
+                -- Continued compression applies another reaction at the
+                -- rotated arm when the end pose is projected to the stop.
+                local n=d.Unit
+                pos+=n*(j.MinLength-d.Magnitude)
+                local k=r:Cross(n).Z
+                local correction=math.max(0,-(velocity:Dot(n)+spin*k)/(1+1.5*k*k))
+                velocity+=n*correction
+                spin+=1.5*k*correction
+            end
+            near(q.AssemblyLinearVelocity,velocity*scale,"compression impulse")
+            near(q.AssemblyAngularVelocity,v(0,0,spin*scale),"compression spin")
+            near(q.Position-p.Position,pos,"residual travel")
+        end
+    "#);
+}
+
+#[test]
 fn spinning_spring_rechecks_compression_after_extension_changes_spin() {
     run(r#"
         p.Anchored=true
