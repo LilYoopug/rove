@@ -3410,6 +3410,68 @@ fn rail_turnaround_hits_a_body_accelerating_into_the_sweep() {
 }
 
 #[test]
+fn rail_reversal_bounds_winches_and_animation_reactions() {
+    run(r#"
+        p.Anchored=true
+        local q,b=body(0)
+        local rail=Instance.new("PrismaticConstraint",workspace)
+        rail.Attachment0,rail.Attachment1=a,b
+        rail.LimitsEnabled,rail.Restitution=true,1
+        rail.LowerLimit,rail.UpperLimit=-1,1
+        q.Size,q.CanCollide=Vector3.one*.25,true
+        local anchor,ref=body(1.5)
+        anchor.Position,anchor.Anchored=v(1.5,20,0),true
+        local target,att=body(1.5)
+        target.Size,target.CanCollide=Vector3.one*.25,true
+        for _,class in {"RopeConstraint","AnimationConstraint"} do
+            -- Exercise the direct scan for the rope and the moving-path
+            -- index for animation. Keep the extra parts out of the sweep.
+            if class=="AnimationConstraint" then
+                for i=1,35 do
+                    local extra=body(50+i*5)
+                    extra.CanCollide=true
+                    extra.AssemblyLinearVelocity=v(0,0,1)
+                end
+            end
+            local drive=Instance.new(class,workspace)
+            local force=target:GetMass()*14400
+            if class=="RopeConstraint" then
+                drive.Length,drive.WinchTarget,drive.WinchEnabled=50,1,true
+                drive.WinchForce,drive.WinchSpeed=force,500
+            else
+                drive.IsKinematic,drive.MaxForce,drive.MaxTorque=false,force,0
+            end
+            for _,reverse in {false,true} do
+                drive.Attachment0,drive.Attachment1=if reverse then att else ref,if reverse then ref else att
+                q.CFrame=p.CFrame
+                q.AssemblyLinearVelocity=v(120,0,0)
+                q.AssemblyAngularVelocity=Vector3.zero
+                target.CFrame=p.CFrame+v(1.5,1.5,0)
+                target.AssemblyLinearVelocity=Vector3.zero
+                target.AssemblyAngularVelocity=Vector3.zero
+                step()
+                -- The target crosses the extended rail after the reversal.
+                -- A single unsplit outward sweep would incorrectly hit it.
+                near(q.Position,p.Position,class.." reversed="..tostring(reverse))
+                near(target.AssemblyLinearVelocity,v(0,-240,0),class)
+                near(target.Position,p.Position+v(1.5,-1.5,0),class.." split travel")
+                anchor.Position=v(1,20,0)
+                q.CFrame=p.CFrame
+                q.AssemblyLinearVelocity=v(120,0,0)
+                q.AssemblyAngularVelocity=Vector3.zero
+                target.CFrame=p.CFrame+v(1,1.2,0)
+                target.AssemblyLinearVelocity=Vector3.zero
+                target.AssemblyAngularVelocity=Vector3.zero
+                step()
+                assert(target.AssemblyLinearVelocity.Y>-239,class.." missed turnaround")
+                anchor.Position=v(1.5,20,0)
+            end
+            drive:Destroy()
+        end
+    "#)
+}
+
+#[test]
 fn rail_reversal_avoids_a_motorized_crossing_beyond_the_stop() {
     run(r#"
         p.Anchored=true
