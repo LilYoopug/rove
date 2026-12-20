@@ -204,15 +204,19 @@ fn combine(a: Surface, b: Surface, op: Op, budget: &mut Budget) -> Result<Surfac
     Ok(result)
 }
 fn volume(s: &Surface) -> f64 {
+    // Closed shells are translation invariant. Tetrahedra relative to a
+    // nearby vertex avoid subtracting large, almost equal world volumes.
+    let Some(&origin) = s.first().and_then(|p| p.first()) else { return 0. };
     let mut total = 0.;
     for p in s {
+        let a = sub(p[0], origin);
         for edge in p[1..].windows(2) {
-            total += dot(p[0], cross(edge[0], edge[1])) / 6.;
+            total += dot(a, cross(sub(edge[0], origin), sub(edge[1], origin)));
         }
     }
-    total
+    total / 6.
 }
-fn bounds(s: &Surface) -> (V, V) {
+pub(super) fn bounds(s: &Surface) -> (V, V) {
     let mut min = [f64::INFINITY; 3];
     let mut max = [f64::NEG_INFINITY; 3];
     for p in s.iter().flatten() {
@@ -648,6 +652,7 @@ fn substitute(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> Result<M
         "InitialSize",
         "VertexCount",
         "__EditableMeshCenter",
+        "__SolidOrigin",
         "__MeshCovariance",
         "__AeroGeometry",
         "__AeroHull",
@@ -685,6 +690,33 @@ pub(super) fn install(ctx: &WorldRef) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn distant_small_solids_retain_volume_size_and_separation_frame() -> Result<()> {
+        let mut cube = primitives::make(1, [0.025; 3], 0.)?;
+        for v in cube.iter_mut().flatten() {
+            *v = add(*v, [1e6, -2e6, 3e6]);
+        }
+        let expected = 0.025_f64.powi(3);
+        assert!((volume(&cube) - expected).abs() < 1e-11, "{}", volume(&cube));
+        let (lua, _world) = crate::rust_host::editable_tests::setup()?;
+        lua.load(r#"
+            local g=game:GetService("GeometryService")
+            local a=Instance.new("Part")
+            a.Size=p(.025,.025,.025)
+            local b=a:Clone()
+            b.Position=p(1e6,0,0)
+            local pieces=g:UnionAsync(a,{b})
+            assert(#pieces==2,#pieces)
+            for _,piece in pieces do
+                assert((piece.Size-a.Size).Magnitude<.00001,tostring(piece.Size))
+                local sources=g:SeparateAsync({piece})
+                assert(#sources==2)
+                assert((sources[1].Position-a.Position).Magnitude<.001)
+                assert((sources[2].Position-b.Position).Magnitude<.001)
+            end
+        "#).exec()
+    }
+
     #[test]
     fn cavity_belongs_to_the_solid_not_a_smaller_overlapping_box() -> Result<()> {
         let mut diagonal = primitives::make(1, [14., 0.5, 1.5], 0.)?;

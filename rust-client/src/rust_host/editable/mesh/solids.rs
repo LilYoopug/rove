@@ -209,6 +209,10 @@ fn bake_as(
         })
         .ok_or_else(|| err("EditableMesh memory budget exceeded"))?,
     );
+    // Rebase before the first f32 conversion. A distant island can be
+    // narrower than one float step in the first operand's coordinate frame.
+    let (lo, hi) = boolean::bounds(&surface);
+    let origin = mul(add(lo, hi), 0.5);
     let center = mesh.write(|g, core| {
         let mut ids = HashMap::<Key, Id>::new();
         for poly in &surface {
@@ -224,7 +228,7 @@ fn bake_as(
                 let id = match ids.entry(key(p)) {
                     std::collections::hash_map::Entry::Occupied(row) => *row.get(),
                     std::collections::hash_map::Entry::Vacant(row) => {
-                        *row.insert(g.add_element(core, VERT, Some(&vector64(p)), None)?)
+                        *row.insert(g.add_element(core, VERT, Some(&vector64(sub(p, origin))), None)?)
                     }
                 };
                 vertices.push(id);
@@ -246,7 +250,10 @@ fn bake_as(
         Ok(g.aabb().0)
     })?;
     let mut properties = source.map_or_else(serde_json::Map::new, |v| fields(ctx, &v.id));
-    let local = CFrameValue::new(center, IDENTITY_ROT);
+    if class != "MeshPart" && origin != [0.; 3] {
+        properties.insert("__SolidOrigin".into(), json!(origin));
+    }
+    let local = CFrameValue::new(add(origin, center), IDENTITY_ROT);
     let cf = match source {
         Some(input) => movement::compose(&input.cf, &local),
         None => local,

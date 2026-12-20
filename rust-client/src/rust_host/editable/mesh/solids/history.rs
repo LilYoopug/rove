@@ -64,6 +64,7 @@ impl History {
                 "__AeroGeometry",
                 "__AeroHull",
                 "__EditableMeshCenter",
+                "__SolidOrigin",
                 "UnscaledVolume",
                 "UnscaledCofm",
                 "UsePartColor",
@@ -140,7 +141,10 @@ pub(super) fn separate(lua: &Lua, ctx: &WorldRef, args: MultiValue) -> Result<Ta
             return Err(err("Too many separated parts"));
         }
         let size = prop(ctx, &id, "MeshSize")?;
-        let center = vec3(&world::get_property(ctx, &id, "__EditableMeshCenter")?)?;
+        let mut center = vec3(&world::get_property(ctx, &id, "__EditableMeshCenter")?)?;
+        if let Some(offset) = world::stored_property(ctx, &id, "__SolidOrigin").filter(|v| !v.is_null()) {
+            center = add(center, vec3(&offset)?);
+        }
         let scale: V = std::array::from_fn(|i| input.size[i] / size[i].max(0.001));
         let inverse = movement::inverse(&history.sources[0].pose);
         pending.push((input, history, center, scale, inverse));
