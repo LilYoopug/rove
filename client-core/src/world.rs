@@ -2258,6 +2258,8 @@ fn is_revision_tracked_property(key: &str) -> bool {
             | "Position"
             | "Orientation"
             | "Rotation"
+            | "Axis"
+            | "SecondaryAxis"
             | "AssemblyLinearVelocity"
             | "Velocity"
             | "AssemblyAngularVelocity"

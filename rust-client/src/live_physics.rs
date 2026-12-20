@@ -3316,9 +3316,8 @@ pub(crate) fn socket_endpoint(
                         pose = frame_mul(weld_frame(transform)?, pose);
                     }
                 }
-                if let Some(rest) = node.property("CFrame") {
-                    pose = frame_mul(weld_frame(rest)?, pose);
-                }
+                let rest = crate::rust_host::movement::physics_attachment_frame(&node,true)?;
+                pose = frame_mul(rest, pose);
             }
             _ if depth == 0 => return None,
             class if is_base_part_class(parents, class) => return Some((id.to_owned(), pose)),
@@ -4696,7 +4695,8 @@ impl LocalPrediction {
                                     // A new parent can change the dependency path
                                     // even when both transforms happen to match.
                                     if (fields.get("Parent").is_some() && memo.socket_links.contains_key(id))
-                                        || ((fields.get("Transform").is_some() || fields.get("CFrame").is_some())
+                                        || ((split_pose || fields.get("Axis").is_some() || fields.get("SecondaryAxis").is_some()
+                                            || fields.get("Transform").is_some() || fields.get("CFrame").is_some())
                                             && !memo.queue_socket_links(id)) {
                                         self.cached_colliders = None;
                                     }
@@ -6766,6 +6766,8 @@ mod tests {
             for (id,fields) in [
                 ("bone",json!({"Transform":{"position":[100,0,0],"rotation_id":2}})),
                 ("socket",json!({"CFrame":{"position":[100,0,0],"rotation_id":2}})),
+                ("socket",json!({"Position":[100,0,0]})),
+                ("bone",json!({"Position":{"$vector3":[100,0,0]}})),
                 ("deck_socket",json!({"Parent":{"$ref":"1:4"}})),
             ] {
                 let mut source = received_world(7.).to_snapshot();

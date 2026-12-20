@@ -496,6 +496,10 @@ fn hinge_membership_tracks_late_nested_attachment_frames() {
         (19,"bone",json!({"Transform":pose}),true),
         (20,"other",json!({"CFrame":{}}),false),
         (21,"other",json!({"CFrame":pose}),true),
+        (22,"other",json!({"CFrame":{"position":[1,2,3]}}),false),
+        (23,"other",json!({"Axis":[0,1,0]}),false),
+        (24,"other",json!({"SecondaryAxis":[-1,0,0]}),true),
+        (25,"other",json!({"CFrame":pose,"Position":[9,9,9]}),true),
     ] {
         let delta = json!({"version":1,"delta":true,"sequence":seq,"actions":[
             {"kind":"set","sequence":seq,"id":id,"fields":fields}
@@ -507,6 +511,17 @@ fn hinge_membership_tracks_late_nested_attachment_frames() {
         });
         assert!(model.topology.borrow().ready);
         model.ensure_topology(&store.view(),&schema);
+        if seq == 24 || seq == 25 {
+            let node = store.view().read_only_node("other").unwrap();
+            let (p,r) = crate::rust_host::movement::physics_attachment_frame(&node,false).unwrap();
+            if seq == 24 {
+                assert_eq!(p,[1.,2.,3.]);
+                assert_eq!(r,[0.,-1.,0.,1.,0.,0.,0.,0.,1.]);
+            } else {
+                assert_eq!(p,[0.,1.,0.]);
+                assert_eq!(r,rove_client_core::physics::IDENTITY_ROTATION);
+            }
+        }
         for part in ["1:7","1:8"] {
             assert_eq!(model.topology.borrow().connected.contains(part),!ready,"{seq} {part}");
         }
