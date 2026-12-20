@@ -11685,13 +11685,17 @@ fn offset_socket_step_rebounds_with_tangential_velocity() {
             b.CFrame=CFrame.new(0,0,10)*CFrame.Angles(math.pi/2,0,0)
             for _,reverse in {false,true} do
                 j.Attachment0,j.Attachment1=if reverse then b else a,if reverse then a else b
-                for _,start in {math.pi/6, math.pi/6-.004} do
+                for _,start in {math.pi/6-.004, math.pi/6} do
                     q.CFrame=p.CFrame*CFrame.Angles(0,start,0)*CFrame.new(0,0,-10)
                     q.AssemblyAngularVelocity=v(0,2,0)
                     q.AssemblyLinearVelocity=q.AssemblyAngularVelocity:Cross(q.Position-p.Position)
                     step()
                     local rate=q.AssemblyAngularVelocity.Y
                     assert(math.abs(rate+1)<.01,cls.." rate="..rate)
+                    local after=1/60-(math.pi/6-start)/2
+                    local pose=CFrame.Angles(0,math.pi/6-after,0)
+                    near(b.WorldAxis,pose.RightVector,cls.." swing phase")
+                    near(q.Position,p.Position-pose*v(0,0,10),cls.." post-impact orbit")
                     near(a.WorldPosition,b.WorldPosition,"pin")
                     near(q:GetVelocityAtPosition(b.WorldPosition),Vector3.zero,"pin speed")
                 end

@@ -143,7 +143,12 @@ impl AngularImpact {
         if let Some((limits, (angle, rate))) = swing {
             let axis = scale3(relative, rate.recip());
             if non_zero_vec3(cross3(axis, w)) { return None; }
-            let (target, outgoing) = slider::rebound(angle, rate, h, limits, 0.)?;
+            // A float attachment frame can place an exact boundary a few
+            // ulps outside the cone. Match the projection tolerance, but
+            // retain the measured angle for the free-flight check.
+            let start = angle.clamp(limits.0, limits.1);
+            if (angle - start).abs() > 1e-7 { return None; }
+            let (target, outgoing) = slider::rebound(start, rate, h, limits, 0.)?;
             return Some(Self { swing: true, axis, rate, end: angle + rate*h, target, outgoing });
         }
         let limits = Self::limits(&mc.kind)?;

@@ -266,9 +266,10 @@ pub(super) fn passive_load(mc: &MechanicalConstraintSpec, bodies: &[SimulatedAss
     // A fixed hinge or prismatic rail has a single degree of freedom
     // even when mounted at the edge. The hinge drive includes orbital
     // inertia; a prismatic rail locks rotation and translates as a unit.
-    let fixed_axis = (matches!(mc.kind, ConstraintKind::Hinge(_)
+    // Socket impacts also solve the pin reaction at the corrected arm.
+    // AngularImpact checks planarity and rejects changed trajectories.
+    let offset_allowed = matches!(mc.kind, ConstraintKind::Hinge(_) | ConstraintKind::Socket(_)
         | ConstraintKind::Prismatic { spin: None, .. })
-        || matches!(mc.kind, ConstraintKind::Socket(s) if s.twist_only()))
         && (mc.ep0.body().is_none() != mc.ep1.body().is_none());
     [&mc.ep0, &mc.ep1].into_iter().all(|ep| match ep {
         ConstraintEndpoint::Static { .. } => true,
@@ -279,7 +280,7 @@ pub(super) fn passive_load(mc: &MechanicalConstraintSpec, bodies: &[SimulatedAss
             // humanoid on a rail has no ground reaction or walking solver.
             let flying_rail = body.humanoid_flying && matches!(mc.kind, ConstraintKind::Prismatic { .. });
             body.joint_count == 1 && body.movers.is_empty() && (body.humanoid_id.is_none() || flying_rail)
-                && !body.controller_driven && (fixed_axis || matches!(mc.kind, ConstraintKind::Torsion(_))
+                && !body.controller_driven && (offset_allowed || matches!(mc.kind, ConstraintKind::Torsion(_))
                     || len3(sub3(*local_pos, center)) < 1e-8)
         }
     })
