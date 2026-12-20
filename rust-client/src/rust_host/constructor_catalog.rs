@@ -142,6 +142,70 @@ pub(super) fn class(name: &str) -> Option<&'static Value> {
     }
     // 751 data objects absent from the measured 745 constructor table.
     // Keep each record lazy and shared, including its typed defaults.
+    // Editor records use the 751 Full-API-Dump defaults, including
+    // non-replicated fields that are absent from the compact table.
+    match name {
+        "Breakpoint" => {
+            static RECORD: OnceLock<Value> = OnceLock::new();
+            return Some(RECORD.get_or_init(|| serde_json::json!({
+                "name":name,"creatable":true,
+                "properties":{
+                    "archivable":{"value":true,"writable":true},
+                    "Condition":{"value":"","writable":true},
+                    "ContinueExecution":{"value":false,"writable":true},
+                    "Enabled":{"value":true,"writable":true},
+                    "Id":{"value":0,"writable":false},
+                    "Line":{"value":0,"writable":false},
+                    "LogMessage":{"value":"","writable":true},
+                    "MetaBreakpointId":{"value":0,"writable":false},
+                    "RemoveOnHit":{"value":false,"writable":true},
+                    "Script":{"value":"","writable":false},
+                    "Valid":{"value":true,"writable":false},
+                    "Verified":{"value":false,"writable":false}
+                }
+            })));
+        }
+        "DebuggerWatch" => {
+            static RECORD: OnceLock<Value> = OnceLock::new();
+            return Some(RECORD.get_or_init(|| serde_json::json!({
+                "name":name,"creatable":true,"create_capability":"LocalUser",
+                "properties":{
+                    "archivable":{"value":true,"writable":true},
+                    "Expression":{"value":"","writable":true}
+                }
+            })));
+        }
+        "StudioAttachment" => {
+            static RECORD: OnceLock<Value> = OnceLock::new();
+            return Some(RECORD.get_or_init(|| serde_json::json!({
+                "name":name,"creatable":true,
+                "properties":{
+                    "archivable":{"value":true,"writable":true},
+                    "AutoHideParent":{"value":false,"writable":true},
+                    "IsArrowVisible":{"value":false,"writable":true},
+                    "Offset":{"value":{"$vector2":[0,0]},"writable":true},
+                    "SourceAnchorPoint":{"value":{"$vector2":[0,0]},"writable":true},
+                    "TargetAnchorPoint":{"value":{"$vector2":[0,0]},"writable":true}
+                }
+            })));
+        }
+        "StudioCallout" => {
+            static RECORD: OnceLock<Value> = OnceLock::new();
+            return Some(RECORD.get_or_init(|| serde_json::json!({
+                "name":name,"creatable":true,
+                "properties":{
+                    "archivable":{"value":true,"writable":true},
+                    "AnchorPoint":{"value":{"$vector2":[0.5,0]},"writable":true},
+                    "IsArrowVisible":{"value":true,"writable":true},
+                    "IsNextVisible":{"value":false,"writable":true},
+                    "RowName":{"value":"","writable":true},
+                    "Text":{"value":"","writable":true},
+                    "Title":{"value":"","writable":true}
+                }
+            })));
+        }
+        _ => {}
+    }
     if matches!(name, "AudioStreamReader" | "AudioStreamWriter") {
         static READER: OnceLock<Value> = OnceLock::new();
         static WRITER: OnceLock<Value> = OnceLock::new();
