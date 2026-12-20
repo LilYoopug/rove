@@ -899,10 +899,14 @@ pub(crate) fn velocity_at_point(ctx: &WorldRef, id: &str, position: [f64; 3]) ->
     // members use the same root selection as the existing assembly mass APIs.
     let received = ctx.borrow().nodes.server_owned(id) == Some(true);
     let root;
+    let mut members = Vec::new();
     let source = if received {
         id
     } else {
-        root = mass_assembly_root(ctx, &mass_assembly_members(ctx, id)?, id)?;
+        members = mass_assembly_members(ctx, id)?;
+        root = mass_assembly_root(ctx, &members, id)?;
+        // The walk omitted the caller. Reuse it for the root's center
+        // without counting the root twice or dropping the caller.
         &root
     };
     let mut linear = motion_vector(
@@ -914,8 +918,16 @@ pub(crate) fn velocity_at_point(ctx: &WorldRef, id: &str, position: [f64; 3]) ->
         "AssemblyAngularVelocity",
     )?;
     if angular.iter().any(|v| *v != 0.) {
+        if received {
+            members = mass_assembly_members(ctx, source)?;
+        } else if source != id {
+            if let Some(slot) = members.iter_mut().find(|part| *part == source) {
+                slot.clear();
+                slot.push_str(id);
+            }
+        }
         let center = motion_vector(
-            &mass_assembly_value(ctx, source, "AssemblyCenterOfMass")?,
+            &mass_value_for_members(ctx, source, "AssemblyCenterOfMass", &members)?,
             "AssemblyCenterOfMass",
         )?;
         linear = point_velocity(linear, angular, sub3(position, center));
