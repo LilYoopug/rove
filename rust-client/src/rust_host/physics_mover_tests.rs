@@ -7811,6 +7811,51 @@ fn received_weld_release_cannot_restore_loads_between_steps() {
 }
 
 #[test]
+fn direction_only_loads_skip_topology_scans_until_pair_is_published() {
+    let (lua, ctx, _) = tests::setup_world(Vec::new());
+    lua.load(r#"
+        workspace.Gravity=0
+        local p,q=Instance.new("Part",workspace),Instance.new("Part",workspace)
+        p.Position,q.Position=Vector3.new(0,40,0),Vector3.new(10,40,0)
+        p.CanCollide,q.CanCollide=false,false
+        local a,b=Instance.new("Attachment",p),Instance.new("Attachment",q)
+        push=Instance.new("VectorForce",p)
+        push.Attachment0,push.Attachment1=a,b
+        push.RelativeTo=Enum.ActuatorRelativeTo.Attachment1
+        push.Force=Vector3.yAxis*5
+        weld=Instance.new("WeldConstraint",workspace)
+        weld.Enabled=false
+        weld.Part0,weld.Part1=p,q
+        workspace:StepPhysics(1/60)
+        function toggle()
+            for i=1,16 do
+                weld.Enabled=true
+                assert(push:GetDebugAppliedForce(0).Magnitude>4)
+                weld.Enabled=false
+            end
+        end
+        toggle()
+        line=Instance.new("LineForce",p)
+        line.Attachment0,line.Attachment1=a,b
+        line.Magnitude=50
+    "#).exec().unwrap();
+    let state = ensure_state(&lua);
+    assert_eq!(state.borrow().load_topology_scans, 0);
+    lua.load(r#"
+        workspace:StepPhysics(1/60)
+        assert(line:GetDebugAppliedForce(0).Magnitude>49)
+        weld.Enabled=true
+        weld.Enabled=false
+        assert(line:GetDebugAppliedForce(0)==Vector3.zero)
+    "#).exec().unwrap();
+    let scans = state.borrow().load_topology_scans;
+    assert!(scans > 0);
+    lua.load("toggle()").exec().unwrap();
+    assert_eq!(state.borrow().load_topology_scans, scans);
+    assert_eq!(state.borrow().world_uid, ctx.borrow().uid);
+}
+
+#[test]
 fn transient_model_join_retires_external_constraint_readings() {
     run(r#"
         local q,b=body(10)
