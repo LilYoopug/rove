@@ -670,6 +670,73 @@ mod curves {
         [m[0][0], m[0][1], m[0][2], m[1][0], m[1][1], m[1][2], m[2][0], m[2][1], m[2][2]]
     }
 
+    // The compatibility timeline must fit both playback and reconstruction
+    // as a KeyframeSequence. Body poses can be shared ancestors, but a facial
+    // folder and a body pose with the same path are separate instances.
+    fn preview_budget(joints: &[Channel], numbers: &[NumberChannel], rigs: usize) -> Result<usize, &'static str> {
+        use std::collections::HashSet;
+        let channels = joints.len() + numbers.len();
+        if channels > 4096 {
+            return Err("pose_limit");
+        }
+        let mut bodies = HashSet::new();
+        let mut folders = HashSet::new();
+        let mut nodes = 1 + channels; // Keyframe and explicit samples
+        for joint in joints {
+            bodies.insert(joint.path.as_slice());
+        }
+        for number in numbers {
+            if folders.insert(&number.path[..number.path.len() - 1]) {
+                nodes += 1;
+            }
+        }
+        for path in joints.iter().map(|j| &j.path[..j.path.len()-1])
+            .chain(numbers.iter().map(|n| &n.path[..n.path.len()-2]))
+        {
+            for depth in 1..=path.len() {
+                if bodies.insert(&path[..depth]) {
+                    nodes += 1;
+                }
+            }
+        }
+        Ok((60_000 / channels.max(1)).min(20_000).min(MAX_NODES.saturating_sub(1 + rigs) / nodes))
+    }
+
+    fn preview_times(mut times: Vec<f64>, length: f64, budget: usize) -> Result<Vec<f64>, &'static str> {
+        times.push(0.);
+        times.sort_unstable_by(f64::total_cmp);
+        times.dedup();
+        if budget == 0 || (budget == 1 && length > 0.) {
+            return Err("pose_limit");
+        }
+        if times.len() > budget {
+            // Only thin authored times when they alone exceed the budget.
+            // Include both endpoints; the original curve keys stay in CURVE_TREE.
+            let last = times.len() - 1;
+            for i in 1..budget {
+                let source = i as u64 * last as u64 / (budget - 1) as u64;
+                times[i] = times[source as usize];
+            }
+            times.truncate(budget);
+        } else {
+            let steps = ((length * SAMPLE_RATE).ceil() as usize).min(budget - times.len() + 1);
+            times.extend((1..steps).map(|i| length * i as f64 / steps as f64));
+            times.sort_unstable_by(f64::total_cmp);
+            times.dedup();
+        }
+        Ok(times)
+    }
+
+    #[test]
+    fn dense_preview_respects_exact_capacity_and_endpoints() {
+        let keys = vec![9., 2., 1., 2., 5., 6., 8.];
+        assert_eq!(preview_times(keys.clone(), 9., 4).unwrap(), [0., 2., 6., 9.]);
+        assert_eq!(preview_times(keys.clone(), 9., 2).unwrap(), [0., 9.]);
+        assert_eq!(preview_times(keys, 9., 1), Err("pose_limit"));
+        assert_eq!(preview_times(vec![0.], 0., 1).unwrap(), [0.]);
+        assert_eq!(preview_times(vec![], 0., 0), Err("pose_limit"));
+    }
+
     pub(super) fn decode<D: Dom>(
         dom: &D,
         clip: &Node<D::Id>,
@@ -694,7 +761,8 @@ mod curves {
         if channels.is_empty() && numbers.is_empty() {
             return Err("empty_curve_animation");
         }
-        let mut times: Vec<f64> = channels
+        let budget = preview_budget(&channels, &numbers, rigs.len())?;
+        let times: Vec<f64> = channels
             .iter()
             .flat_map(|c| c.position.iter().chain(c.rotation.iter()))
             .chain(numbers.iter().map(|n| &n.keys))
@@ -704,24 +772,7 @@ mod curves {
         if !(0.0..=86400.0).contains(&length) {
             return Err("keyframe_time_limit");
         }
-        // Resample cubic curves on a grid as well as at every key, within the
-        // engine's sample budget.
-        let per_frame = (channels.len() + numbers.len()).max(1);
-        let budget = (60_000 / per_frame).max(2);
-        let steps = ((length * SAMPLE_RATE).ceil() as usize).min(budget);
-        for i in 0..=steps {
-            times.push(if steps == 0 { 0.0 } else { length * i as f64 / steps as f64 });
-        }
-        times.sort_by(|a, b| a.total_cmp(b));
-        times.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
-        if times.len() > budget {
-            let stride = times.len().div_ceil(budget);
-            let last = *times.last().unwrap();
-            times = times.into_iter().step_by(stride).collect();
-            if *times.last().unwrap() != last {
-                times.push(last);
-            }
-        }
+        let times = preview_times(times, length, budget)?;
         let frames: Vec<Value> = times
             .iter()
             .map(|&t| {
@@ -967,6 +1018,39 @@ mod tests {
         assert_eq!(numbers.len(), 1);
         assert_eq!(numbers[0]["path"], json!(["Head", "FaceControls", "JawDrop"]));
         assert_eq!(numbers[0]["value"], 0.25);
+    }
+
+    #[test]
+    fn long_curve_preview_fits_runtime_and_keeps_off_grid_steps() {
+        let mut bytes = vec![2,0,0,0, 3,0,0,0];
+        for v in [0.0f32, 0.75, 1.0] {
+            bytes.extend([0,0]);
+            bytes.extend(v.to_le_bytes());
+            bytes.extend([0;8]);
+        }
+        for word in [1u32, 3, 0, 2401, 2_400_000] {
+            bytes.extend(word.to_le_bytes());
+        }
+        let curve = InstanceBuilder::new("FloatCurve").with_name("JawDrop")
+            .with_property("ValuesAndTimes", BinaryString::from(bytes));
+        let mut branch = curve;
+        for name in ["FaceControls", "Head", "Neck", "Root"] {
+            branch = InstanceBuilder::new("Folder").with_name(name).with_child(branch);
+        }
+        let clip = InstanceBuilder::new("CurveAnimation").with_child(branch);
+        let dom = WeakDom::new(InstanceBuilder::new("DataModel").with_child(clip));
+        let mut data = Vec::new();
+        rbx_binary::to_writer(&mut data, &dom, dom.root().children()).unwrap();
+        let out = decode(&data).unwrap();
+        let frames = out["keyframes"].as_array().unwrap();
+        assert!(frames.len() <= 20_000, "{} frames", frames.len());
+        assert!(1 + frames.len() * 6 <= MAX_NODES);
+        assert_eq!(frames[0]["time"], 0.);
+        let step = frames.iter().find(|f| f["time"] == 2401. / 2400.).unwrap();
+        assert_eq!(step["number_poses"][0]["value"], 0.75);
+        let last = frames.last().unwrap();
+        assert_eq!(last["time"], 1000.);
+        assert_eq!(last["number_poses"][0]["value"], 1.);
     }
 
     #[test]
