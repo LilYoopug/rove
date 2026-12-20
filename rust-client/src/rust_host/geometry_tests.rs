@@ -3755,6 +3755,38 @@ fn cached_shape_queries_follow_part_churn_and_keep_tie_order() -> mlua::Result<(
 }
 
 #[test]
+fn spatial_queries_follow_scale_batches_without_a_physics_step() -> mlua::Result<()> {
+    let (lua, _world) = spatial_test_world(vec![]);
+    lua.load(r#"
+        local model = Instance.new("Model", workspace)
+        model.WorldPivot = CFrame.identity
+        local part = Instance.new("Part", model)
+        part.Anchored = true
+        part.Size = Vector3.new(2, 2, 2)
+        part.Position = Vector3.new(8, 0, 0)
+        local function probe(x, height)
+            local hit = workspace:Raycast(Vector3.new(x, 10, 0), Vector3.new(0, -20, 0))
+            local parts = workspace:GetPartBoundsInBox(CFrame.new(x, 0, 0), Vector3.one * .1)
+            if height then
+                assert(hit and hit.Instance == part and math.abs(hit.Position.Y - height) < 1e-5)
+                assert(#parts == 1 and parts[1] == part)
+            else
+                assert(not hit and #parts == 0)
+            end
+        end
+        probe(8, 1)
+        local previous = 8
+        for _, scale in {2, .5, 1} do
+            model:ScaleTo(scale)
+            probe(previous, nil)
+            probe(8.75 * scale, scale)
+            probe(9.25 * scale, nil)
+            previous = 8 * scale
+        end
+    "#).exec()
+}
+
+#[test]
 fn raycast_cache_follows_moved_destroyed_and_new_parts() -> mlua::Result<()> {
     let (lua, _world) = spatial_test_world(vec![]);
     let ok: bool = lua
