@@ -815,7 +815,7 @@ pub(super) fn fixed_cast(
                 return Some((d, face, depth));
             }
         }
-        if body.shape == 0 && other.shape <= 4 {
+        if body.shape == 0 && other.shape <= 5 {
             let [x, y, z] = scale3(body.size, 0.5);
             let (d, normal, depth) =
                 round::cast_sphere(body.position, x.min(y).min(z), other, dir, distance)?;
@@ -854,6 +854,14 @@ pub(super) fn fixed_cast(
                     return None;
                 }
                 solid.position = add3(body.position, scale3(dir, travel));
+                // A rounded end has one exact support point. A small lateral
+                // error in the convex witness otherwise creates false spin.
+                // Keep the clipped witness for contacts along the barrel.
+                let point = if solid.shape == 5 && dot3(n, col1(&solid.rotation)).abs() > 1e-6 {
+                    solid.world_support(scale3(solid.size, 0.5), scale3(n, -1.))
+                } else {
+                    point
+                };
                 let face = match &mesh {
                     Some(mesh) => box_contact::mesh_face(&solid, mesh, point, n),
                     None => summaries::Face {
