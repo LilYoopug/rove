@@ -4261,6 +4261,38 @@ fn mesh_part(id: &str, name: &str, vertices: &[[f64; 3]], faces: &[[usize; 3]]) 
 }
 
 #[test]
+fn capsule_mass_and_inertia_follow_the_barrel_and_both_caps() -> mlua::Result<()> {
+    let (lua, _) = spatial_test_world(vec![]);
+    lua.load(r#"
+        local v = Vector3.new
+        local part = Instance.new("Part", workspace)
+        part.CustomPhysicalProperties = PhysicalProperties.new(1,0,0)
+        part.Shape = Enum.PartType.Capsule
+        part.Size = v(2,6,2)
+        local function near(a,b) assert(math.abs(a-b)<0.0001, tostring(a).." vs "..tostring(b)) end
+        near(part.Mass, 16*math.pi/3)
+        near(part:GetMass(), part.Mass)
+        near(part.AssemblyMass, part.Mass)
+        assert(part.CenterOfMass == Vector3.zero)
+        local axis = v(1,2,3)
+        local torque = part:AngularAccelerationToTorque(axis)
+        near(torque.X, 71*math.pi/5)
+        near(torque.Y, 2*38*math.pi/15)
+        near(torque.Z, 3*71*math.pi/5)
+        near((part:TorqueToAngularAcceleration(torque)-axis).Magnitude, 0)
+        part.Size = v(2,2,2)
+        near(part.Mass, 4*math.pi/3)
+        near(part:AngularAccelerationToTorque(Vector3.xAxis).X, part.Mass*0.4)
+        part.Size = v(2,2,4)
+        near(part.Mass, 8*math.pi/3)
+        near(part:AngularAccelerationToTorque(Vector3.xAxis).X, part.Mass)
+        near(part:AngularAccelerationToTorque(Vector3.zAxis).Z, part.Mass*0.4)
+        part.Shape = Enum.PartType.Block
+        near(part.Mass,16)
+    "#).exec()
+}
+
+#[test]
 fn solid_operations_reject_bad_received_faces_before_publishing_parts() -> mlua::Result<()> {
     let (vertices, faces) = mesh_box([0.; 3], 1., 0, false);
     let good = mesh_part("good", "Good", &vertices, &faces);

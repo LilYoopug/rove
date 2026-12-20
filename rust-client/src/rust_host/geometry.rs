@@ -6397,7 +6397,7 @@ fn mass_local_center(ctx: &WorldRef, id: &str) -> mlua::Result<[f64; 3]> {
     }
     let shape = part_mass_properties::shape(ctx, id)?;
     // A symmetric primitive's centroid is independent of its dimensions.
-    if matches!(shape, 0..=2) {
+    if matches!(shape, 0..=2 | 5) {
         return Ok([0.; 3]);
     }
     let size = part_mass_properties::size(ctx, id)?;
