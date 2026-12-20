@@ -19030,6 +19030,75 @@ mod tests {
     }
 
     #[test]
+    fn mesh_drag_tips_only_towards_the_missing_edge() {
+        let (lua, _, _) = setup_world(vec![]);
+        lua.load(r#"
+            local model=Instance.new("Model")
+            for _,z in {-3,3} do
+                local foot=Instance.new("Part",model)
+                foot.Size=Vector3.new(8,2,2)
+                foot.Position=Vector3.new(0,1,z)
+            end
+            local floor=Instance.new("Part",workspace)
+            floor.Anchored=true
+            floor.Size=Vector3.new(10,2,16)
+            floor.Position=Vector3.new(4.75,19,0)
+            for _,speed in {20,-20} do
+                local deck=game:GetService("GeometryService"):BakeToMeshAsync(model)
+                deck.Anchored=false
+                deck.CustomPhysicalProperties=PhysicalProperties.new(1,.5,0)
+                deck.CFrame=CFrame.new(0,21,0)
+                deck.Parent=workspace
+                deck.AssemblyLinearVelocity=Vector3.xAxis*speed
+                workspace:StepPhysics(1/240)
+                local spin=deck.AssemblyAngularVelocity
+                -- Pressure must shift half a stud along travel. The floor
+                -- extends only a quarter stud to the left of the center.
+                if speed>0 then assert(spin.Magnitude<.001,tostring(spin))
+                else assert(spin.Z>.01,tostring(spin)) end
+                deck:Destroy()
+            end
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn sliding_mesh_balances_friction_only_within_its_support_span() {
+        let (lua, _, _) = setup_world(vec![]);
+        lua.load(r#"
+            local floor=workspace.Baseplate
+            for _,belt in {0,20,-20} do
+                for _,tall in {false,true} do
+                    local model=Instance.new("Model")
+                    local height=if tall then 10 else 2
+                    for _,z in {-3,3} do
+                        local foot=Instance.new("Part",model)
+                        foot.Size=Vector3.new(if tall then 1 else 8,height,2)
+                        foot.Position=Vector3.new(0,height/2,z)
+                    end
+                    local deck=game:GetService("GeometryService"):BakeToMeshAsync(model)
+                    deck.Anchored=false
+                    deck.CustomPhysicalProperties=PhysicalProperties.new(1,.5,0)
+                    deck.CFrame=CFrame.new(0,height/2,0)
+                    deck.Parent=workspace
+                    floor.AssemblyLinearVelocity=Vector3.xAxis*belt
+                    local initial=if belt==0 then 20 else 0
+                    deck.AssemblyLinearVelocity=Vector3.xAxis*initial
+                    workspace:StepPhysics(1/240)
+                    local spin=deck.AssemblyAngularVelocity
+                    if tall then
+                        assert(spin.Z*math.sign(belt-initial)>.01,tostring(spin))
+                    else
+                        assert(spin.Magnitude<.001,tostring(spin))
+                        local target=initial+math.sign(belt-initial)*workspace.Gravity*.5/240
+                        assert((deck.AssemblyLinearVelocity-Vector3.xAxis*target).Magnitude<.001,tostring(deck.AssemblyLinearVelocity))
+                    end
+                    deck:Destroy()
+                end
+            end
+        "#).exec().unwrap();
+    }
+
+    #[test]
     fn uneven_mesh_shares_load_across_posts_until_support_is_removed() {
         let (lua, _, _) = setup_world(vec![]);
         lua.load(r#"
