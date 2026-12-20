@@ -26,6 +26,39 @@ fn run(scenario: &str) {
 }
 
 #[test]
+fn capsule_sensors_and_physics_agree_at_the_waterline() {
+    run(r#"
+        fill()
+        local p,probe=part(0,42,0.25)
+        p.Shape=Enum.PartType.Capsule
+        p.Size=v(2,6,2)
+        local sensor=Instance.new("FluidForceSensor",p)
+        local volume=16*math.pi/3
+        local function displaced()
+            return sensor.BuoyancyForce.Y/workspace.Gravity
+        end
+        assert(probe.TouchingSurface and not probe.FullySubmerged)
+        near(displaced(),volume/8)
+        workspace:StepPhysics(1/240,{p})
+        assert(p.AssemblyLinearVelocity.Y<0,"a single wet cap should sink")
+        p.AssemblyLinearVelocity=Vector3.zero
+        p.CFrame=cf(0,40,0)
+        near(displaced(),volume/2)
+        workspace:StepPhysics(1/240,{p})
+        assert(p.AssemblyLinearVelocity.Y>0,"half immersion should lift")
+        p.CFrame=cf(0,24,0)
+        assert(probe.TouchingSurface and probe.FullySubmerged)
+        near(displaced(),volume)
+        -- A corner of the bounding box overlaps the pool, but the cap clears it.
+        p.CFrame=cf(16.9,42.9,0)
+        near(displaced(),0)
+        assert(not probe.TouchingSurface,"dry rounded corner")
+        p.CFrame=cf(16.6,42.6,0)
+        assert(probe.TouchingSurface and displaced()>0,"wet rounded corner")
+    "#)
+}
+
+#[test]
 fn buoyant_crossing_splits_a_dry_rail_at_its_turnaround() {
     run(r#"
         fill()
@@ -2291,7 +2324,7 @@ fn round_submersion_ignores_dry_corners_but_requires_water_over_the_rim() {
         local function cell(x,y,z,mat)
             t:FillBlock(cf(x,y,z),v(4,4,4),mat)
         end
-        for _,shape in {Enum.PartType.Ball,Enum.PartType.Cylinder} do
+        for _,shape in {Enum.PartType.Ball,Enum.PartType.Cylinder,Enum.PartType.Capsule} do
             p.Shape=shape
             p.CFrame=cf(0,24,0)*CFrame.Angles(0,0,math.pi/2)
             cell(6,26,6,Enum.Material.Air)
