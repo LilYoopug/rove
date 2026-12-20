@@ -59,6 +59,7 @@ struct Registry {
     by_id: RefCell<HashMap<String, Weak<Core>>>,
     used: Cell<usize>,
     pixels: Cell<usize>,
+    csg: Cell<usize>,
     next: Cell<u64>,
     preview_bytes: Cell<usize>,
 }
@@ -80,6 +81,10 @@ impl Assets {
 
     pub(super) fn texture_bytes(&self) -> usize {
         self.registry.pixels.get()
+    }
+
+    pub(super) fn csg_bytes(&self) -> usize {
+        self.registry.csg.get()
     }
 
     // The registry has one weak entry per asset, independent of the number

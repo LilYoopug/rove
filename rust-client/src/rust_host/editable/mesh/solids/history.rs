@@ -18,13 +18,15 @@ pub(in crate::rust_host::editable::mesh) struct History {
     sources: Vec<Source>,
     depth: usize,
     registry: Weak<Registry>,
-    pub(in crate::rust_host::editable::mesh) bytes: usize,
+    bytes: usize,
+    retained: usize,
 }
 
 impl Drop for History {
     fn drop(&mut self) {
         if let Some(registry) = self.registry.upgrade() {
             registry.used.set(registry.used.get() - self.bytes);
+            registry.csg.set(registry.csg.get() - self.retained);
         }
     }
 }
@@ -160,8 +162,22 @@ impl History {
         if bytes > LIMIT - used {
             return Err(err("Solid history memory budget exceeded"));
         }
+        // The reservation is a conservative limit, not a measurement.
+        // Count each immutable source group once, even across clones and
+        // nested operations. Referenced assets retain their own tags.
+        use std::mem::size_of;
+        let retained = size_of::<Self>() + sources.capacity() * size_of::<Source>()
+            + sources.iter().map(|s| {
+                s.class.capacity() + s.name.capacity()
+                    + s.tags.capacity() * size_of::<String>()
+                    + s.tags.iter().map(String::capacity).sum::<usize>()
+                    + crate::json_bounds::field_storage(&s.properties)
+                    + crate::json_bounds::field_storage(&s.attributes)
+            }).sum::<usize>();
+        registry.csg.set(registry.csg.get() + retained);
         registry.used.set(used + bytes);
         Ok(Rc::new(Self {
+            retained,
             sources,
             depth,
             registry: Rc::downgrade(registry),
@@ -235,6 +251,7 @@ fn insufficient_history_budget_rolls_back_the_entire_batch() -> Result<()> {
         assert(string.find(tostring(msg),"memory budget"),tostring(msg))
     "#).exec()?;
     assert_eq!(registry.used.get(), held);
+    assert_eq!(registry.csg.get(), 0);
     assert!(ctx.borrow().nodes.live_class_ids("NegateOperation").is_empty());
     drop(reservation);
     lua.load(r#"
@@ -300,6 +317,12 @@ fn split_history_is_charged_once_and_released_with_last_piece() -> Result<()> {
         b.Position=p(8,0,0)
         pieces=game:GetService("GeometryService"):UnionAsync(a,{b})
         assert(#pieces==2)
+        function csg() return stats():GetMemoryUsageMbForTag(Enum.DeveloperMemoryTag.GeometryCSG)*1048576 end
+        charged=csg()
+        assert(charged>=4096)
+        local copy=pieces[1]:Clone()
+        assert(csg()==charged)
+        copy:Destroy()
     "#).exec()?;
     let total = registry.used.get() - baseline;
     let pieces = lua.globals().get::<Table>("pieces")?;
@@ -313,13 +336,14 @@ fn split_history_is_charged_once_and_released_with_last_piece() -> Result<()> {
         assert!(Rc::ptr_eq(&history, &get(2)));
         history.bytes
     };
-    lua.load("pieces[1]:Destroy()").exec()?;
+    lua.load("pieces[1]:Destroy(); assert(csg()==charged)").exec()?;
     let remaining = registry.used.get() - baseline;
     assert_eq!(total - remaining, remaining - history_bytes);
     lua.load(r#"
         local original=game:GetService("GeometryService"):SeparateAsync({pieces[2]})
         assert(#original==2 and #original[1]:GetAttribute("Label")==2048)
         pieces[2]:Destroy()
+        assert(csg()==0)
     "#).exec()?;
     assert_eq!(registry.used.get(), baseline);
     Ok(())

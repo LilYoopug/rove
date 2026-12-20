@@ -7,22 +7,7 @@ fn optional<T>(column: &Option<Box<[T]>>) -> usize {
     column.as_deref().map_or(0, size_of_val)
 }
 
-fn fields(map: &serde_json::Map<String, Json>) -> usize {
-    map.len() * size_of::<(String, Json)>()
-        + map
-            .iter()
-            .map(|(k, v)| k.capacity() + nested(v))
-            .sum::<usize>()
-}
-
-fn nested(value: &Json) -> usize {
-    match value {
-        Json::String(s) => s.capacity(),
-        Json::Array(a) => a.capacity() * size_of::<Json>() + a.iter().map(nested).sum::<usize>(),
-        Json::Object(map) => fields(map),
-        _ => 0,
-    }
-}
+use crate::json_bounds::{field_storage as fields, nested_storage as nested};
 
 fn frame_bytes(frames: &Frames) -> usize {
     match frames {

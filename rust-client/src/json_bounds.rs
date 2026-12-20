@@ -2,6 +2,23 @@
 //! checked without formatting every number and string of a large value.
 use serde_json::Value;
 
+/// Retained keys, values and buffers, excluding map-node allocator overhead.
+pub(crate) fn field_storage(map: &serde_json::Map<String, Value>) -> usize {
+    map.len() * std::mem::size_of::<(String, Value)>()
+        + map.iter().map(|(k, v)| k.capacity() + nested_storage(v)).sum::<usize>()
+}
+
+/// Heap storage below a value whose inline size is already accounted for.
+pub(crate) fn nested_storage(value: &Value) -> usize {
+    match value {
+        Value::String(s) => s.capacity(),
+        Value::Array(a) => a.capacity() * std::mem::size_of::<Value>()
+            + a.iter().map(nested_storage).sum::<usize>(),
+        Value::Object(map) => field_storage(map),
+        _ => 0,
+    }
+}
+
 /// Whether serde_json's compact encoding of `value` is surely at most `limit`
 /// bytes. False means only "not proven": encode it to know.
 pub(crate) fn surely_within(value: &Value, limit: usize) -> bool {

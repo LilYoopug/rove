@@ -244,11 +244,6 @@ impl Geometry {
             + self.vertex_index.storage_bytes(shared)
             + self.face_index.storage_bytes(shared);
         bytes += self.vertices.values().map(|v| v.faces.capacity()).sum::<usize>() * size_of::<Id>();
-        if let Some(history) = &self.history {
-            if shared.insert(Rc::as_ptr(history).cast()) {
-                bytes += history.bytes;
-            }
-        }
         if let Some(auto) = self.auto.get() {
             bytes += auto.capacity() * size_of::<(Id, Point)>();
         }
