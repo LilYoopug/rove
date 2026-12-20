@@ -426,6 +426,30 @@ pub(crate) fn merge_actor_journal_traced(
                 set_property(lua, root_world, actor_id, row)?;
                 report.applied += 1;
             }
+            "apply_mesh" => {
+                let id = row["id"].as_str().ok_or_else(|| error("Actor mesh needs a target"))?;
+                let source = row["source"].as_str().ok_or_else(|| error("Actor mesh needs a source"))?;
+                let input = row["_base_local_revisions"][source].as_u64()
+                    .ok_or_else(|| error("Actor mesh needs a source revision"))?;
+                let cursor = mutation_rows(root_world);
+                let changes = if revision_matches(root_world, id, base_revision(row)?)
+                    && revision_matches(root_world, source, input)
+                    && source_node_matches(actor_world, root_world, id, retiring(id))
+                    && source_node_matches(actor_world, root_world, source, retiring(source))
+                {
+                    super::geometry::apply_mesh::replay(root_world, id, source, &row["fields"])?
+                } else {
+                    None
+                };
+                if let Some(changes) = changes {
+                    tag_new_root_mutations(root_world, cursor, actor_id)?;
+                    super::geometry::apply_mesh::notify(lua, root_world, id, changes)?;
+                    report.applied += 1;
+                } else {
+                    report.first_conflict.get_or_insert(index);
+                    report.conflicts.push(format!("apply_mesh:{id}"));
+                }
+            }
             "pose_batch" => {
                 let list = row
                     .get("writes")

@@ -129,10 +129,21 @@ pub(super) fn apply(
     if source == id {
         return Ok(MultiValue::new());
     }
+    let (fields, changes) = plan(ctx, id, &source)?;
+    if !fields.is_empty() {
+        world::commit_mesh_from(ctx, id, fields, Some(&source))?;
+        notify(lua, ctx, id, changes)?;
+    }
+    Ok(MultiValue::new())
+}
+
+fn plan(
+    ctx: &WorldRef, id: &str, source: &str,
+) -> mlua::Result<(serde_json::Map<String, Json>, Vec<&'static str>)> {
     let mut changes = Vec::new();
     let mut fields = serde_json::Map::new();
     for &key in VISIBLE {
-        let value = read(ctx, &source, key)?;
+        let value = read(ctx, source, key)?;
         let before = read(ctx, id, key)?;
         let changed = !world::attribute_value_eq(&before, &value);
         if changed {
@@ -147,16 +158,16 @@ pub(super) fn apply(
         // Don't turn a texture-only edit into a physics change by writing
         // absent wire aliases for unchanged constructor defaults.
         let stored = world::stored_property(ctx, id, alias);
-        if (changed || stored.is_some() || world::stored_property(ctx, &source, alias).is_some())
+        if (changed || stored.is_some() || world::stored_property(ctx, source, alias).is_some())
             && stored.as_ref() != Some(&value)
         {
             fields.insert(alias.to_owned(), value);
         }
     }
     for &key in GEOMETRY {
-        let mut value = world::stored_property(ctx, &source, key).unwrap_or_default();
+        let mut value = world::stored_property(ctx, source, key).unwrap_or_default();
         if key == "CollisionGeometry" {
-            local_geometry(ctx, &source, id, &mut value)?;
+            local_geometry(ctx, source, id, &mut value)?;
             // Applying geometry never copies the source part's material.
             if let Some(data) = value.as_object_mut() {
                 data.remove("material");
@@ -166,13 +177,32 @@ pub(super) fn apply(
             fields.insert(key.to_owned(), value);
         }
     }
-    if !fields.is_empty() {
-        world::commit_mesh(ctx, id, fields)?;
-        world::live_collections::refresh(lua, ctx)?;
-        for key in changes {
-            world::emit_property_changed_direct(lua, ctx, id, key)?;
-        }
-        world::refresh_derived_properties(lua)?;
+    Ok((fields, changes))
+}
+
+// Recompute rather than trusting internal field names or geometry from
+// the fork. Replication can change inputs without a local revision bump.
+pub(in crate::rust_host) fn replay(
+    ctx: &WorldRef, id: &str, source: &str, expected: &Json,
+) -> mlua::Result<Option<Vec<&'static str>>> {
+    if id == source || !world::is_a(ctx, id, "MeshPart") || !world::is_a(ctx, source, "MeshPart") {
+        return Ok(None);
     }
-    Ok(MultiValue::new())
+    let Ok((fields, changes)) = plan(ctx, id, source) else { return Ok(None) };
+    if fields.is_empty() || Some(&fields) != expected.as_object() {
+        return Ok(None);
+    }
+    world::commit_mesh(ctx, id, fields)?;
+    Ok(Some(changes))
+}
+
+pub(in crate::rust_host) fn notify(
+    lua: &Lua, ctx: &WorldRef, id: &str, changes: Vec<&str>,
+) -> mlua::Result<()> {
+    world::live_collections::refresh(lua, ctx)?;
+    for key in changes {
+        world::emit_property_changed_direct(lua, ctx, id, key)?;
+    }
+    world::refresh_derived_properties(lua)?;
+    Ok(())
 }
