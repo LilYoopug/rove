@@ -35,7 +35,7 @@ pub(crate) use rocket::OwnedRocket;
 mod board;
 #[path = "physics_loads.rs"]
 mod loads;
-pub(crate) use loads::{binding_changed, rigid_joined};
+pub(crate) use loads::{binding_changed, container_joined, rigid_joined};
 pub(in crate::rust_host) use loads::received_bindings;
 #[path = "physics_align.rs"]
 mod align;
