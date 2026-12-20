@@ -516,6 +516,43 @@ fn late_mesh_centroid_updates_local_and_welded_point_velocity() {
 }
 
 #[test]
+fn spinning_weld_preserves_off_pivot_motion() {
+    for shared in [false, true] {
+        let mut h = Harness::new(shared, vec![]);
+        assert_eq!(h.run(r#"
+            for _,origin in ipairs({0,2^60,-2^60}) do
+                local block,wedge=Instance.new("Part"),Instance.new("WedgePart")
+                for _,p in ipairs({block,wedge}) do
+                    p.Size=Vector3.new(6,6,6)
+                    p.CFrame=CFrame.new(0,origin,origin)
+                    p.Anchored=false
+                    p.Parent=workspace
+                end
+                block.RootPriority=10
+                local weld=Instance.new("WeldConstraint")
+                weld.Part0,weld.Part1=block,wedge
+                weld.Parent=block
+                block.AssemblyLinearVelocity=Vector3.zero
+                block.AssemblyAngularVelocity=Vector3.xAxis*3
+                weld.Enabled=false
+                -- Wedge centroid (0,-1,1) has a third of the total mass.
+                local function check(actual,expected)
+                    assert((actual-expected).Magnitude<1e-5,tostring(origin)..": "..tostring(actual))
+                end
+                check(block.AssemblyLinearVelocity,Vector3.new(0,1,1))
+                check(wedge.AssemblyLinearVelocity,Vector3.new(0,-2,-2))
+                weld.Enabled=true
+                check(block.AssemblyAngularVelocity,Vector3.xAxis*3)
+                check(block.AssemblyLinearVelocity,Vector3.zero)
+                block:Destroy()
+                wedge:Destroy()
+            end
+            return true
+        "#), json!([true]));
+    }
+}
+
+#[test]
 fn welded_mesh_inertia_keeps_local_offsets_at_distant_origins() {
     for shared in [false,true] {
         for origin in [0.,2_f64.powi(60),-2_f64.powi(60)] {
