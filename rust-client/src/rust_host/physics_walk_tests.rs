@@ -2067,6 +2067,49 @@ fn jump_uses_remaining_welded_panel_when_primary_contact_is_filtered() {
 }
 
 #[test]
+fn welded_rider_follows_chassis_edits_and_mass_redistribution() {
+    run(r#"
+        local chassis=block(0,.5,0,24,1,12)
+        local deck=block(0,1.5,0,24,1,12)
+        chassis.RootPriority=100
+        local ballast
+        for _,x in {-6,6} do
+            ballast=block(x,1,0,4,1,4)
+            ballast.CanCollide=false
+            ballast.Anchored=false
+            ballast.CustomPhysicalProperties=PhysicalProperties.new(5,0,0)
+            local link=Instance.new("WeldConstraint",chassis)
+            link.Part0,link.Part1=chassis,ballast
+        end
+        for _,part in {chassis,deck} do
+            part.CustomPhysicalProperties=PhysicalProperties.new(5,0,0)
+            part.Anchored=false
+        end
+        local weld=Instance.new("WeldConstraint",chassis)
+        weld.Part0,weld.Part1=chassis,deck
+        root.CFrame=CFrame.new(0,5,0)
+        h:Move(Vector3.zero,false)
+        chassis.AssemblyLinearVelocity=v(6,0,0)
+        steps(3)
+        local function check(label)
+            local before=root.Position
+            local expected=deck:GetVelocityAtPosition(before-v(0,3,0))
+            local sampled=root.AssemblyLinearVelocity-h:GetRelativeVelocityAtFloor()
+            assert(h.FloorMaterial~=Enum.Material.Air,label)
+            assert((sampled-expected).Magnitude<.02,label.." sampled "..tostring(sampled).." vs "..tostring(expected))
+            workspace:StepPhysics(1/240)
+            local actual=(root.Position-before)*240
+            assert(((actual-expected)*v(1,0,1)).Magnitude<.2,label.." "..tostring(actual).." vs "..tostring(expected))
+        end
+        chassis.AssemblyLinearVelocity=v(-12,0,0)
+        chassis.AssemblyAngularVelocity=v(0,2,0)
+        check("reverse")
+        ballast.CustomPhysicalProperties=PhysicalProperties.new(100,0,0)
+        check("mass")
+    "#);
+}
+
+#[test]
 fn moving_welded_platform_reports_the_deck_instead_of_the_chassis() {
     run(r#"
         local chassis = block(0,.5,0,24,1,12)
