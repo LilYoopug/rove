@@ -254,6 +254,8 @@ pub(super) struct Blend {
     subtract: bool,
     second: Option<Box<SecondAxis>>,
     speeds: Vec<ChildSpeed>,
+    reverse_start: std::cell::Cell<Option<bool>>,
+    advanced: std::cell::Cell<bool>,
     pub independent: bool,
     pub stops: Vec<(f64, String, ClipWindow)>,
     position: f64,
@@ -261,6 +263,15 @@ pub(super) struct Blend {
 }
 
 impl Blend {
+    fn starts_reversed(&self, w: ClipWindow) -> bool {
+        let child = w.driver.is_some_and(|i| self.speeds[i as usize].reverse_start.get() == Some(true));
+        if let Some(i) = w.selection {
+            // Nested selectors already recorded the combined direction.
+            return self.selector.as_ref().map_or(child, |s| s.reverse_start(i as usize));
+        }
+        (self.reverse_start.get() == Some(true)) ^ child
+    }
+
     // For a layered selector the window stores the first layer index;
     // its clock driver identifies the individual input within that group.
     pub fn nested_event(&self,w:ClipWindow,at:f64) -> Option<(bool,bool,bool)> {
@@ -404,6 +415,8 @@ impl GraphSource {
     pub fn reset_clock(&self) {
         self.offset.set(0.);
         if let Some(b) = &self.blend {
+            b.reverse_start.set(None);
+            b.advanced.set(false);
             if let Some(s) = &b.shot { s.reset(); }
             for layer in b.layers.iter().flatten() {
                 if let Some(s) = &layer.gesture { s.reset(); }
@@ -437,6 +450,12 @@ impl GraphSource {
     pub fn step_nodes(&self, position:f64, delta:f64, params:Option<&mlua::Table>,
         clips:&HashMap<String,Rc<animation_clip::Clip>>) -> f64 {
         let Some(b)=&self.blend else { return delta };
+        // A reverse track at zero emits its initial marker on a -0.0
+        // segment before wrapping. Honor that sign even before it moves.
+        let starting = !b.advanced.get();
+        if b.independent && starting {
+            b.reverse_start.set(Some(delta.is_sign_negative()));
+        }
         let mut delta = delta;
         if let Some(layers) = &b.layers {
             let t = self.offset.get()+position;
@@ -510,7 +529,7 @@ impl GraphSource {
                     let clock = &speed.clock;
                     let (old,bias) = clock.get();
                     let next = rate*factor;
-                    if (t == 0. || speed.reverse_start.get().is_none()) && next != 0. {
+                    if (starting || speed.reverse_start.get().is_none()) && next != 0. {
                         speed.reverse_start.set(Some(next < 0.));
                     }
                     let shift = bias+t*(old-next);
@@ -518,6 +537,7 @@ impl GraphSource {
                 }
             }
         }
+        if starting && delta != 0. { b.advanced.set(true); }
         if let Some(s)=&b.selector {
             return s.step(self,b,params,self.offset.get()+position,delta,clips);
         }
@@ -541,7 +561,7 @@ impl GraphSource {
             if speed.factors.is_empty() { continue; }
             // Loading can prepare the clock at zero before scripts supply
             // their initial parameters. No playback time has passed yet.
-            if (t == 0. || speed.reverse_start.get().is_none()) && rate != 0. {
+            if (!b.advanced.get() || speed.reverse_start.get().is_none()) && rate != 0. {
                 speed.reverse_start.set(Some(rate < 0.));
             }
             let (old, bias) = speed.clock.get();
@@ -577,9 +597,7 @@ impl GraphSource {
                 self.blend.as_ref().and_then(|b| b.selector.as_ref()).map_or(0.,|s| s.origin(i))
             } else if let Some(index) = w.shot {
                 self.blend.as_ref().and_then(|b| b.gesture(index)).map_or(0.,|s| s.origin())
-            } else if w.once() && w.driver.is_some_and(|i|
-                self.blend.as_ref().unwrap().speeds[i as usize].reverse_start.get() == Some(true)
-            ) {
+            } else if w.once() && self.blend.as_ref().unwrap().starts_reversed(w) {
                 -duration
             } else { 0. };
             t * rate + bias - start
@@ -591,13 +609,7 @@ impl GraphSource {
     // a pause or a rate change. Authored reversal is applied by ClipWindow::time.
     fn once_pose(&self, w: ClipWindow, at: f64, duration: f64) -> f64 {
         if w.mode == PlayMode::Reset && (at <= 0. || at >= duration) {
-            let reversed = self.blend.as_ref().filter(|b| b.independent).is_some_and(|b| {
-                if let (Some(selector), Some(i)) = (&b.selector, w.selection) {
-                    selector.reverse_start(i as usize)
-                } else {
-                    w.driver.is_some_and(|i| b.speeds[i as usize].reverse_start.get() == Some(true))
-                }
-            });
+            let reversed = self.blend.as_ref().is_some_and(|b| b.independent && b.starts_reversed(w));
             return if reversed { duration } else { 0. };
         }
         at.clamp(0., duration)
@@ -1185,7 +1197,7 @@ impl LocalGraph {
                         v.as_str() == Some("Unsynced") || v.as_i64() == Some(1)
                             || v["$enum"]["value"].as_i64() == Some(1)
                     });
-                    let blend = Some(Box::new(Blend { layers, moving, stops, position, driver, independent, speeds, second, overlay, arithmetic, subtract, shot, selector }));
+                    let blend = Some(Box::new(Blend { layers, moving, stops, position, driver, independent, speeds, reverse_start: Default::default(), advanced: Default::default(), second, overlay, arithmetic, subtract, shot, selector }));
                     return Some(GraphSource { id, rate, factors, masks, root_mask, blend, window, offset: Default::default() });
                 }
                 _ => return None,

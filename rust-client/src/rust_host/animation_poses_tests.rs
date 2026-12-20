@@ -2903,6 +2903,62 @@ fn blend_scales_child_clips_and_speed_nodes() {
 }
 
 #[test]
+fn once_blend_combines_parent_and_input_directions() {
+    for player in [false,true] {
+        for nested in [false,true] {
+            for child in [None,Some(1),Some(-1)] {
+                let (lua,ctx)=setup();
+                lua.globals().set("onceRun","OnceAndReset").unwrap();
+                lua.globals().set("nestedBlend",nested).unwrap();
+                lua.globals().set("unsynced",true).unwrap();
+                lua.globals().set("liveStride",child.is_some()).unwrap();
+                start_blend_for(&lua,player);
+                step(&lua,&ctx,0.);
+                for (name,x) in [("Idle",0.),("Walk",4.),("Run",12.)] {
+                    let mut data=clip(x);
+                    if name=="Run" {
+                        data["keyframes"][0]["markers"]=json!([{"name":"Edge","value":"start"}]);
+                        data["keyframes"][1]["markers"]=json!([{"name":"Edge","value":"end"}]);
+                    }
+                    complete(&lua,name,data);
+                }
+                lua.globals().set("stride",child.unwrap_or(1)).unwrap();
+                lua.load(r#"
+                    movement:SetParameter("Travel",1)
+                    movement:SetParameter("Stride",stride)
+                    if usePlayer then movement.Loop=true; movement.Speed=-1
+                    else
+                        edges={}
+                        movement:GetMarkerReachedSignal("Edge"):Connect(function(v) table.insert(edges,v) end)
+                        movement.Looped=true
+                        movement:AdjustSpeed(-1)
+                    end
+                "#).exec().unwrap();
+                let check = |dt,expected:f64| {
+                    step(&lua,&ctx,dt);
+                    let x=lua.load("return joint.Transform.X").eval::<f64>().unwrap();
+                    assert!((x-expected).abs()<0.001,"player={player} nested={nested} child={child:?}: {x} vs {expected}");
+                };
+                let reverse = child != Some(-1);
+                check(0.5,if reverse {9.} else {3.});
+                check(1.5,if reverse {12.} else {0.});
+                if !player {
+                    let sched=lua.app_data_ref::<scheduler::SchedulerRef>().unwrap().clone();
+                    scheduler::step(&lua,&sched,std::time::Instant::now(),std::time::Duration::from_secs(1));
+                    let edges=lua.load("return table.concat(edges,',')").eval::<String>().unwrap();
+                    assert_eq!(edges,if reverse {"end,start"} else {"start,end"});
+                }
+                lua.load("if usePlayer then movement.Speed=1 else movement:AdjustSpeed(1) end").exec().unwrap();
+                check(0.25,if reverse {1.5} else {10.5});
+                // Returning to the original timestamp is not a fresh play.
+                check(1.75,if reverse {12.} else {0.});
+                check(0.125,if reverse {12.} else {0.});
+            }
+        }
+    }
+}
+
+#[test]
 fn reversed_once_blends_match_authored_speed_at_and_after_completion() {
     for player in [false,true] {
         for nested in [false,true] {
