@@ -2145,6 +2145,51 @@ pub(in crate::rust_host) struct MeshGapSearch<'a> {
     vertices: Vec<V3>,
 }
 
+// Keep the target in its own frame across sensor samples. Rebuilding the
+// interval index for every midpoint can exhaust the visit budget before
+// a late crossing, even when the two meshes have few nearby pieces.
+pub(in crate::rust_host) struct MeshSensor<'a> {
+    target: &'a FixedGeometry,
+    source: &'a FixedGeometry,
+    index: Option<PieceIndex>,
+    posed: Option<(PosedPrimitive, FixedGeometry)>,
+}
+
+impl MeshSensor<'_> {
+    pub(in crate::rust_host) fn within(&mut self, pose: &PosedPrimitive, margin: f64,
+        work: &mut usize) -> Option<bool> {
+        let (last, posed) = self.posed.get_or_insert_with(|| (*pose, self.source.at_pose(pose)));
+        let body = &mut posed.0;
+        // The broad margin and exact check often use the same midpoint.
+        if last.position != pose.position || last.rotation != pose.rotation {
+            let transform = |p| pose_vertex(pose,p);
+            body.center = transform(self.source.0.center);
+            body.bounds = match (&self.source.0.geometry, &mut body.geometry) {
+                (Geometry::Mesh(src), Geometry::Mesh(dst)) => {
+                    for (out,&p) in dst.vertices.iter_mut().zip(&src.vertices) { *out = transform(p); }
+                    vertex_bounds(&dst.vertices)
+                }
+                (Geometry::Hulls(src), Geometry::Hulls(dst)) => {
+                    for (out,&p) in dst.iter_mut().flatten().zip(src.iter().flatten()) { *out = transform(p); }
+                    vertex_bounds(dst.iter().flatten())
+                }
+                _ => unreachable!("sensor topology is fixed for the sweep"),
+            };
+            *last = *pose;
+        }
+        if !body.bounds.overlaps(self.target.0.bounds, margin + CONTACT_EPS) { return Some(false); }
+        let index = if let Some(cached) = self.target.2.as_deref() {
+            cached
+        } else {
+            if self.index.is_none() {
+                self.index = Some(PieceIndex::new(body,&self.target.0,work).ok()?);
+            }
+            self.index.as_ref()?
+        };
+        overlap_volumes::<true>(body,&self.target.0,margin,work,Some(index)).ok()
+    }
+}
+
 fn pose_vertex(pose: &PosedPrimitive, p: V3) -> V3 {
     let r = pose.rotation;
     std::array::from_fn(|i| pose.position[i] + r[3*i]*p[0] + r[3*i+1]*p[1] + r[3*i+2]*p[2])
@@ -2964,6 +3009,10 @@ fn mesh_gap_search_reuses_index_and_vertices_across_poses() {
 }
 
 impl FixedGeometry {
+    pub(in crate::rust_host) fn sensor_search<'a>(&'a self, source: &'a Self) -> MeshSensor<'a> {
+        MeshSensor {target:self,source,index:None,posed:None}
+    }
+
     pub(in crate::rust_host) fn mesh_within(&self, other:&Self, margin:f64, work:&mut usize) -> Option<bool> {
         overlap_indexed(&self.0,&other.0,margin,work,other.2.as_deref()).ok()
     }

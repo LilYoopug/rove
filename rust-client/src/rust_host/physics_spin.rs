@@ -369,6 +369,7 @@ fn mesh_interval(
     // At the midpoint every point of the moving shape is within
     // speed * half_duration of its position anywhere in this interval.
     // Reject empty intervals against actual mesh pieces, not their box.
+    let mut search = source.map(|m| mesh.sensor_search(m));
     let mut pending = [(0., 0.); 40];
     pending[0] = (0., duration);
     let mut count = 1;
@@ -379,9 +380,8 @@ fn mesh_interval(
         let mid = (start + end) * 0.5;
         let part = sample(mid);
         let margin = speed * (end - start) * 0.5;
-        let posed = source.map(|m| m.at_pose(&part));
-        let mut within = |d| match &posed {
-            Some(other) => mesh.sensor_mesh_within(other, d, work),
+        let mut within = |d| match &mut search {
+            Some(pair) => pair.within(&part, d, work),
             None => mesh.sensor_part_within(&part, d, work),
         };
         match within(margin) {
@@ -552,7 +552,8 @@ impl VisitTrace {
         let count=steps.clamp(1.,128.) as usize;
         let h=dt/count as f64;
         let sample=|f:Flight,t|f.sample(t,&mut SpinCursor::default()).0;
-        let within=|t,margin,work:&mut usize| {
+        let mut pair = left.zip(right).map(|(x,y)| y.sensor_search(x));
+        let mut within=|t,margin,work:&mut usize| {
             let (p,q)=(sample(a,t),sample(b,t));
             // Adjacent terrain cells describe a single sensor. Sample
             // their union at a common time, including on rebound arcs.
@@ -567,7 +568,7 @@ impl VisitTrace {
                 return Some(false);
             }
             match (left,right) {
-                (Some(x),Some(y))=>y.sensor_mesh_within(&x.at_pose(&precise::relative_to(&q,&p)),margin,work),
+                (Some(_),Some(_))=>pair.as_mut()?.within(&precise::relative_to(&q,&p),margin,work),
                 (Some(x),None)=>x.sensor_part_within(&precise::relative_to(&p,&q),margin,work),
                 (None,Some(y))=>y.sensor_part_within(&precise::relative_to(&q,&p),margin,work),
                 (None,None)=>geometry::FixedGeometry::primitives_within(&p,&q,margin),
@@ -578,7 +579,8 @@ impl VisitTrace {
         self.transition(start,hit);
         // Refine only intervals containing an edge. A time budget or mesh
         // work limit should not discard an already established crossing.
-        let boundary=|mut lo:f64,mut hi:f64,inside:bool,work:&mut usize| {
+        let boundary=|mut lo:f64,mut hi:f64,inside:bool,work:&mut usize,
+                      within:&mut dyn FnMut(f64,f64,&mut usize)->Option<bool>| {
             for _ in 0..10 {
                 let mid=(lo+hi)*0.5;
                 let Some(state)=within(mid,0.,work) else {break};
@@ -591,7 +593,7 @@ impl VisitTrace {
             let t=h*i as f64;
             let next=within(t+h,0.,&mut self.work)?;
             if hit!=next {
-                let edge=boundary(t,t+h,hit,&mut self.work);
+                let edge=boundary(t,t+h,hit,&mut self.work,&mut within);
                 self.transition(start+edge,next);
             } else if !hit {
                 let mut witness=None;
@@ -638,8 +640,8 @@ impl VisitTrace {
                     }
                 }
                 if let Some(mid)=witness {
-                    let lo=boundary(t,mid,false,&mut self.work);
-                    let hi=boundary(mid,t+h,true,&mut self.work);
+                    let lo=boundary(t,mid,false,&mut self.work,&mut within);
+                    let hi=boundary(mid,t+h,true,&mut self.work,&mut within);
                     self.transition(start+lo,true);
                     self.transition(start+hi,false);
                 }
@@ -2629,6 +2631,47 @@ fn terrain_visits_preserve_short_gaps_and_join_rebound_legs() {
         trace.gaps[1].0,trace.gaps[1].1,trace.last];
     for (time,want) in distances.into_iter().zip([-14.5,-5.5,-2.5,2.5,5.5,14.5]) {
         assert!(((time-1.)*4096.-want).abs()<1e-5,"{time} {want}");
+    }
+}
+
+#[test]
+fn rotating_mesh_sensor_resolves_late_crossing_between_sparse_hulls() {
+    let strip = |x:f64,z:f64| (0..8).map(|i| [
+        x+if i&1==0 {-0.05} else {0.05}, if i&2==0 {-0.05} else {0.05},
+        z+if i&4==0 {-0.05} else {0.05},
+    ]).collect();
+    let mesh = |side:f64| {
+        let mut pieces: Vec<_> = (1..=400).map(|i| strip(0.,i as f64*3.+side)).collect();
+        // Remote protrusions overlap in bounds throughout the sweep but
+        // only the two central pieces can actually touch.
+        pieces.push(strip(24.*side,-10.*side));
+        pieces.push(strip(0.,0.));
+        geometry::FixedGeometry::from_hulls(pieces)
+    };
+    let (left,right) = (mesh(1.),mesh(-1.));
+    let flight = |x:f64,speed:f64,rate:f64| {
+        let part = Solid {position:[x,0.,0.], rotation:IDENTITY_ROT,size:[48.,0.1,2404.],shape:1};
+        Flight {part,center:part.position,linear:[speed,0.,0.],angular:[rate,0.,0.],offset:0.,tumble:None}
+    };
+    let probe = flight(-19.,20.,0.0001);
+    let deck = flight(0.,0.,0.);
+    for (a,b,l,r) in [(probe,deck,&left,&right),(deck,probe,&right,&left)] {
+        let mut trace = VisitTrace::default();
+        trace.segment(a,b,0.,1.,Some(l),Some(r),&[]).expect("mesh visit budget");
+        assert_eq!(trace.starts,Some(false));
+        assert!(!trace.held && trace.gaps.is_empty());
+        assert!((trace.first.unwrap()-0.945).abs()<1e-5);
+        assert!((trace.last-0.955).abs()<1e-5);
+        let speed = sensor_closing_speed(a,Some(l),b,Some(r));
+        let crosses = |offset:f64| mesh_interval(r,Some(l),1.,speed,&mut 0,&mut 256,|t| {
+            let p = a.sample(t,&mut SpinCursor::default()).0;
+            let q = b.sample(t,&mut SpinCursor::default()).0;
+            let mut relative = precise::relative_to(&q,&p);
+            relative.position[1] += offset;
+            relative
+        });
+        assert!(crosses(0.));
+        assert!(!crosses(2.));
     }
 }
 
