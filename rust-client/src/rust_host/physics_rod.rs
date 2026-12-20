@@ -454,7 +454,7 @@ fn accelerated_stop_finds_first_crossing_even_if_the_endpoint_returns() {
 // Bound its sagitta by a fraction of the bob's smallest half extent.
 pub(super) fn sweep_steps(
     mc: &MechanicalConstraintSpec, bodies: &[SimulatedAssembly], colliders: Colliders<'_>,
-    sensors: Option<&Passives<'_>>, dt: f64, gravity: f64, catches: &mut Vec<f64>, forces: &[Aabb3],
+    sensors: Option<&Passives<'_>>, dt: f64, gravity: f64, catches: &mut Vec<f64>, forces: &Travel,
     catch_cap: usize,
 ) -> usize {
     let ends = [mc.ep0.body(), mc.ep1.body()];
@@ -655,7 +655,7 @@ pub(super) fn sweep_steps(
 // Build once per frame, not once per candidate pair. A world force has
 // a known direction; a thrust in a turning frame can point anywhere.
 pub(super) fn force_travel(bodies: &[SimulatedAssembly], constraints: &[MechanicalConstraintSpec],
-                           dt: f64, gravity: f64) -> Vec<Aabb3> {
+                           dt: f64, gravity: f64) -> Travel {
     let mut travel = Vec::new();
     let zero = Aabb3 { min: [0.;3], max: [0.;3] };
     for mc in constraints {
@@ -746,12 +746,103 @@ pub(super) fn force_travel(bodies: &[SimulatedAssembly], constraints: &[Mechanic
             }
         }
     }
-    travel
+    Travel { forces: travel, paths: Default::default() }
+}
+
+// Fixed colliders often satisfy the query before any moving paths are
+// needed. Build the moving index lazily and only for larger scenes.
+pub(super) struct Travel {
+    forces: Vec<Aabb3>,
+    paths: std::cell::OnceCell<PathIndex>,
+}
+
+struct PathIndex {
+    axis: usize,
+    // Bounds sorted by lower edge, with a monotonic prefix of upper edges.
+    rows: Vec<(Aabb3, usize, f64)>,
+}
+
+impl PathIndex {
+    fn new(mut rows: Vec<(Aabb3, usize, f64)>) -> Self {
+        let mut lo = [f64::INFINITY; 3];
+        let mut hi = [f64::NEG_INFINITY; 3];
+        for (path, ..) in &rows {
+            for k in 0..3 {
+                lo[k] = lo[k].min(path.min[k]);
+                hi[k] = hi[k].max(path.min[k]);
+            }
+        }
+        let span = sub3(hi, lo);
+        let axis = (0..3).max_by(|&a,&b| span[a].total_cmp(&span[b])).unwrap();
+        rows.sort_unstable_by(|a,b| a.0.min[axis].total_cmp(&b.0.min[axis]));
+        let mut high = f64::NEG_INFINITY;
+        for (path, _, prefix) in &mut rows {
+            high = high.max(path.max[axis]);
+            *prefix = high;
+        }
+        Self { axis, rows }
+    }
+
+    fn nearby(&self, area: Aabb3) -> &[(Aabb3, usize, f64)] {
+        let k = self.axis;
+        let end = self.rows.partition_point(|r| area.max[k] >= r.0.min[k] - TOUCH_MARGIN);
+        let start = self.rows[..end].partition_point(|r| area.min[k] > r.2 + TOUCH_MARGIN);
+        &self.rows[start..end]
+    }
+}
+
+#[test]
+fn moving_path_index_matches_full_scan() {
+    for axis in 0..3 {
+        let mut rows = Vec::new();
+        for j in 0..512 {
+            let mut center = [0.;3];
+            center[axis] = ((j*73)%257) as f64 - 128.;
+            center[(axis+1)%3] = (j%5) as f64;
+            let radius = if j%57 == 0 { 20. } else { 0.5 };
+            rows.push((Aabb3::from_center_extents(center,[radius;3]),j,0.));
+        }
+        let index = PathIndex::new(rows.clone());
+        assert_eq!(index.axis,axis);
+        let mut visits = 0;
+        for n in -160..160 {
+            let mut center = [1.;3];
+            center[axis] = n as f64 + TOUCH_MARGIN;
+            let area = Aabb3::from_center_extents(center,[0.5;3]);
+            let hits = |slice: &[(Aabb3,usize,f64)]| {
+                let mut ids = slice.iter().filter(|r| area.overlaps(&r.0,TOUCH_MARGIN))
+                    .map(|r| r.1).collect::<Vec<_>>();
+                ids.sort_unstable();
+                ids
+            };
+            let nearby = index.nearby(area);
+            visits += nearby.len();
+            assert_eq!(hits(nearby), hits(&rows));
+        }
+        assert!(visits < 320*rows.len()/10);
+    }
+}
+
+fn moving_path(other: &SimulatedAssembly, dt: f64, gravity: f64, force: Option<&Aabb3>) -> Aabb3 {
+    let center = other.center();
+    let extent = len3(other.collision_half()) + len3(sub3(center, other.pos));
+    let mut path = Aabb3::from_center_extents(center, [extent; 3]).swept(scale3(other.lin_vel, dt));
+    // Combining gravity with the initial tangent can hide the apex.
+    if !other.humanoid_flying {
+        let fall = gravity * dt * dt;
+        path.min[1] -= fall.max(0.);
+        path.max[1] -= fall.min(0.);
+    }
+    if let Some(force) = force {
+        path.min = add3(path.min,force.min);
+        path.max = add3(path.max,force.max);
+    }
+    path
 }
 
 pub(super) fn sweep_candidate(
     bob: &SimulatedAssembly, bodies: &[SimulatedAssembly], ends: [Option<usize>; 2],
-    colliders: Colliders<'_>, sensors: Option<&Passives<'_>>, dt: f64, gravity: f64, forces: &[Aabb3],
+    colliders: Colliders<'_>, sensors: Option<&Passives<'_>>, dt: f64, gravity: f64, travel: &Travel,
     area: Aabb3, intersects: impl Fn(&Aabb3) -> bool,
 ) -> bool {
     let observe = sensors.is_some() && bob.can_touch;
@@ -765,24 +856,20 @@ pub(super) fn sweep_candidate(
     }
     passive_hit || colliders.nearby(area).any(|(_, c)|
         relevant(c.can_collide, c.can_touch) && intersects(&c.bounds))
-        || bodies.iter().enumerate().any(|(j, other)| {
-            if !relevant(other.can_collide, other.can_touch) || ends.contains(&Some(j)) { return false; }
-            let extent = len3(other.collision_half()) + len3(sub3(other.center(), other.pos));
-            let mut path = Aabb3::from_center_extents(other.center(), [extent; 3])
-                .swept(scale3(other.lin_vel, dt));
-            // Bound both the initial tangent and the full gravity kick.
-            // Combining the two displacements first can hide the apex.
-            if !other.humanoid_flying {
-                let fall = gravity * dt * dt;
-                path.min[1] -= fall.max(0.);
-                path.max[1] -= fall.min(0.);
+        || {
+            let eligible = |j: usize| {
+                let other = &bodies[j];
+                relevant(other.can_collide, other.can_touch) && !ends.contains(&Some(j))
+            };
+            let path = |j: usize| moving_path(&bodies[j], dt, gravity, travel.forces.get(j));
+            if bodies.len() < 32 {
+                (0..bodies.len()).any(|j| eligible(j) && intersects(&path(j)))
+            } else {
+                let paths = travel.paths.get_or_init(|| PathIndex::new(
+                    (0..bodies.len()).map(|j| (path(j), j, 0.)).collect()));
+                paths.nearby(area).iter().any(|(bounds, j, _)| eligible(*j) && intersects(bounds))
             }
-            if let Some(force) = forces.get(j) {
-                path.min = add3(path.min,force.min);
-                path.max = add3(path.max,force.max);
-            }
-            intersects(&path)
-        })
+        }
 }
 
 pub(super) fn radial_rate(length:f64, distance:f64, tangent:[f64;3], h:f64) -> Option<f64> {

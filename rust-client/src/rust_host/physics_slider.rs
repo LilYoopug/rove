@@ -138,7 +138,7 @@ fn rail_station(p: [f64; 3], q: [f64; 3], axis: [f64; 3], lo: f64, hi: f64) -> f
 pub(super) fn crossings(
     mc: &MechanicalConstraintSpec, bodies: &[SimulatedAssembly], dt: f64, gravity: f64,
     times: &mut Vec<f64>, cap: usize, colliders: Colliders<'_>, sensors: Option<&Passives<'_>>,
-    forces: &[Aabb3],
+    forces: &rod::Travel,
 ) {
     let ConstraintKind::Prismatic { lower_limit, upper_limit, restitution, .. } = mc.kind
         else { return };

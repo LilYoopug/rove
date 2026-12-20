@@ -6450,6 +6450,7 @@ fn run_simulation(
             }
         }
     }
+    drop(force_travel);
     // A referenced assembly may have no movers of its own, yet its
     // velocity feeds a drive or receives the opposite impulse each tick.
     if extra_steps && adaptive && drive_references != 0 {
