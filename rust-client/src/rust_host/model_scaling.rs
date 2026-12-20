@@ -626,6 +626,7 @@ fn scaled(
             if ratio == 1. {
                 return Ok(base.clone());
             }
+            let original_position = cf.p;
             cf.p = if field.shape == LocalFrame {
                 cf.p.map(|v| v * ratio)
             } else {
@@ -640,6 +641,11 @@ fn scaled(
                     std::array::from_fn(|i| (cf.p[i] - p[i]).mul_add(ratio, p[i]))
                 }
             };
+            // Scaling only translates frames. Preserve the existing encoding
+            // at the pivot instead of expanding an unchanged compact rotation.
+            if cf.p == original_position {
+                return Ok(base.clone());
+            }
             Frame::from_cf(&cf.value())?;
             Ok(cf.json())
         }
@@ -838,11 +844,14 @@ fn apply(
                 if !world::attribute_value_eq(&next["$cframe"]["position"], &value["$cframe"]["position"]) {
                     after.insert("Position".into(), json!({"$vector3":next["$cframe"]["position"]}));
                 }
-            } else if field.name == "CFrame" {
+            } else if field.name == "CFrame" && next != value {
                 let frame = Frame::decode(&next)?;
-                for (key, value) in part_fields(&frame.value()) {
-                    if world::get_property(ctx, id, key).as_ref().ok() != Some(&value) {
-                        after.insert(key.into(), value);
+                for (key, alias) in part_fields(&frame.value()) {
+                    // The canonical frame is staged below with its baseline.
+                    if key != "CFrame" && !world::get_property(ctx, id, key)
+                        .is_ok_and(|old| world::attribute_value_eq(&old, &alias))
+                    {
+                        after.insert(key.into(), alias);
                     }
                 }
             }
