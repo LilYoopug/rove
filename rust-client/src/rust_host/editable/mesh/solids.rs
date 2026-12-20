@@ -148,13 +148,7 @@ impl Input {
             }
             return Err(err("Source mesh data is unavailable"));
         }
-        // The collision primitive reader only recognizes PartTypes 0..=4.
-        // The solid tessellator also supports the authored capsule (5).
-        let shape = authored_shape(ctx, &self.id)
-            .and_then(|v| v.as_u64().or_else(|| v["$enum"]["value"].as_u64()))
-            .filter(|&n| n <= 5)
-            .map(|n| n as u8)
-            .unwrap_or_else(|| geometry::simulation_shape(&ctx.borrow(), &self.id));
+        let shape = geometry::simulation_shape(&ctx.borrow(), &self.id);
         primitives::make(shape, self.size, 0.)
     }
 }

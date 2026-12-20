@@ -576,7 +576,7 @@ impl Body {
                     )))
                 }
             };
-            if !(0..=4).contains(&kind) {
+            if !(0..=5).contains(&kind) {
                 return Err(err("unsupported primitive Shape"));
             }
             Ok(Self::primitive(
