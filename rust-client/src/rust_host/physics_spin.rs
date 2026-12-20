@@ -1823,7 +1823,7 @@ pub(crate) fn owned_box_flight(
     let support_contact = |i,p:&Solid,velocity,axis| {
         let mut limits = (f64::INFINITY,f64::NEG_INFINITY);
         let target = hull(i);
-        let (face,depth) = if let Some(mesh) = target.filter(|_| source.is_none() && shape==2) {
+        let (face,depth) = if let Some(mesh) = target.filter(|_| source.is_none() && matches!(shape, 2 | 5)) {
             owned_mesh_patch(p,mesh,|point| {
                 let offset = dot3(sub3(point,p.position),axis);
                 limits.0 = limits.0.min(offset);

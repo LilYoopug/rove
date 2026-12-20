@@ -460,10 +460,23 @@ pub(super) fn mesh_patch(
         (0..3).map(|j| part.rotation[3*i+j].abs()*half[j]).sum::<f64>() + 4e-6*len3(half)
     });
     let region = (sub3(part.position,extent),add3(part.position,extent));
-    let triangles = support_triangles(mesh, point, normal, region);
-    if part.shape == 2 && dot3(col0(&part.rotation), normal).abs() < 4e-6 {
-        return drum::mesh_side(part, normal, triangles, emit).unwrap_or(fallback);
+    if let Some((axis, _)) = drum::barrel(part) {
+        if dot3(axis, normal).abs() < 4e-6 {
+            let mut clip = |n| drum::mesh_side(part, n, support_triangles(mesh, point, n, region), &mut emit);
+            if let Some(face) = clip(normal) { return face; }
+            // At a tiny cast gap the witness normal can be too noisy to
+            // select coplanar hull vertices. Probe from farther outside
+            // and accept only the same plane at the original witness.
+            let step = half[0].min(half[1]).min(half[2]).min(1.) * 0.01;
+            if let Some((n, distance)) = mesh.surface_from(add3(point,scale3(normal,step)), &mut 0) {
+                if (distance-step).abs() < 2e-7 && len3(sub3(n,normal)) < 4e-6 {
+                    if let Some(face) = clip(n) { return face; }
+                }
+            }
+            return fallback;
+        }
     }
+    let triangles = support_triangles(mesh, point, normal, region);
     let mut planes = [([0.; 3], 0.); 4];
     let (origin, n, sides) = match part.shape {
         1 | 2 => {

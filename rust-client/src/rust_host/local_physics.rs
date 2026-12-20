@@ -20477,12 +20477,13 @@ mod tests {
     }
 
     #[test]
-    fn cylinder_side_rebounds_across_disconnected_mesh_strips() {
+    fn roller_side_rebounds_across_disconnected_mesh_strips() {
         let (lua, _world, _sched) = setup_world(vec![]);
         lua.load(r#"
             workspace.Gravity=0
             local g=game:GetService("GeometryService")
-            for i,spin in {0,30,0,30} do
+            for i,spin in {0,30,0,30,0,30,0,30} do
+                local balanced=(i-1)%4<2
                 local center=Vector3.yAxis*(i*40)
                 local model=Instance.new("Model")
                 local function strip(x,width)
@@ -20491,7 +20492,7 @@ mod tests {
                     p.Size=Vector3.new(width,12,1)
                     p.Position=center+Vector3.new(x,0,4.5)
                 end
-                if i<=2 then
+                if balanced then
                     strip(-3,2)
                     strip(3,2)
                 else
@@ -20502,15 +20503,21 @@ mod tests {
                 mesh.Parent=workspace
                 mesh.CustomPhysicalProperties=PhysicalProperties.new(1,0,1)
                 local roller=Instance.new("Part",workspace)
-                roller.Shape=Enum.PartType.Cylinder
-                roller.Size=Vector3.new(10,2,2)
-                roller.Position=center
+                if i<=4 then
+                    roller.Shape=Enum.PartType.Cylinder
+                    roller.Size=Vector3.new(10,2,2)
+                    roller.Position=center
+                else
+                    roller.Shape=Enum.PartType.Capsule
+                    roller.Size=Vector3.new(2,12,2)
+                    roller.CFrame=CFrame.new(center)*CFrame.Angles(0,0,math.pi/2)
+                end
                 roller.CustomPhysicalProperties=mesh.CustomPhysicalProperties
                 roller.AssemblyLinearVelocity=Vector3.zAxis*360
                 roller.AssemblyAngularVelocity=Vector3.xAxis*spin
                 workspace:StepPhysics(1/60,{roller})
                 local v,w=roller.AssemblyLinearVelocity,roller.AssemblyAngularVelocity
-                if i<=2 then
+                if balanced then
                     assert((v+Vector3.zAxis*360).Magnitude<.1,i..": "..tostring(v))
                     assert((w-Vector3.xAxis*spin).Magnitude<.1,tostring(w))
                 else
