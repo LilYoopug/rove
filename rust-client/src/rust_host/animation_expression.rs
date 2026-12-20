@@ -395,6 +395,35 @@ fn graph_text_combines_defaults_and_runtime_strings_with_bounded_growth() {
 }
 
 #[test]
+fn graph_number_guards_match_luau_without_exporting_nonfinite_rates() {
+    let lua = Lua::new();
+    let defaults = serde_json::Map::from_iter([("X".into(), json!(1.))]);
+    let params = lua.create_table().unwrap();
+    for expression in [
+        "if math.isfinite(X) then 1 else 0",
+        "if math.isnan(X) then 2 else 3",
+        "if math.isinf(X) then 4 else 5",
+        "if math.isfinite(1/X) then 1/X else 0",
+        "if math.isnan(math.sqrt(X)) then 0 else 1",
+        "if math.isinf(-math.huge) then math.clamp(X,-2,2) else 3",
+        "if math.isnan(math.min(X,1)) then 0 else 1",
+        "if math.isnan(math.max(1,X)) then 0 else 1",
+        "math.sign(X)",
+    ] {
+        let expected = lua.load(format!("local X=...; return {expression}")).into_function().unwrap();
+        let formula = Formula::parse(expression, &defaults).unwrap_or_else(|| panic!("{expression}"));
+        for x in [0., -2., 4., f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            params.set("X", x).unwrap();
+            let value = expected.call::<f64>(x).unwrap();
+            assert_eq!(formula.evaluate(Some(&params)), value.is_finite().then_some(value), "{expression} at {x}");
+        }
+    }
+    for expression in ["math.huge", "-math.huge", "math.clamp(0,0/0,2)", "math.clamp(1,0,0/0)", "0/0"] {
+        assert_eq!(Formula::parse(expression, &defaults).unwrap().evaluate(None), None);
+    }
+}
+
+#[test]
 fn graph_noise_matches_luau_at_cell_edges_and_runtime_coordinates() {
     let lua = Lua::new();
     let defaults = serde_json::Map::from_iter([("X".into(), json!(0.))]);
@@ -511,6 +540,7 @@ enum Op {
     Binary(u8),
     SplitMath(fn(f64) -> [f64; 2], usize),
     UnaryMath(fn(f64) -> f64),
+    NumberTest(fn(f64) -> bool),
     BinaryMath(fn(f64, f64) -> f64),
     Noise(usize),
     Lerp,
@@ -777,8 +807,8 @@ impl Parser<'_> {
             .count();
         let (name, rest) = self.rest.split_at(len);
         self.rest = rest;
-        if name == "pi" {
-            self.code.push(Op::Number(std::f64::consts::PI));
+        if matches!(name, "pi" | "huge") {
+            self.code.push(Op::Number(if name == "pi" { std::f64::consts::PI } else { f64::INFINITY }));
             return Some(());
         }
         if matches!(name, "min" | "max") {
@@ -789,7 +819,12 @@ impl Parser<'_> {
                 let last = self.eat(")");
                 let width = if last { self.expand(depth + 1, None) } else { 1 };
                 for _ in usize::from(first)..width {
-                    self.code.push(Op::BinaryMath(if name == "min" { f64::min } else { f64::max }));
+                    // Luau keeps the left operand on ties and unordered comparisons.
+                    self.code.push(Op::BinaryMath(if name == "min" {
+                        |a,b| if b < a { b } else { a }
+                    } else {
+                        |a,b| if b > a { b } else { a }
+                    }));
                 }
                 if last { return Some(()); }
                 self.eat(",").then_some(())?;
@@ -814,7 +849,7 @@ impl Parser<'_> {
             "sinh" => (1, Op::UnaryMath(f64::sinh)),
             "cosh" => (1, Op::UnaryMath(f64::cosh)),
             "tanh" => (1, Op::UnaryMath(f64::tanh)),
-            "modf" => (1, Op::SplitMath(|x| [x.trunc(), x.fract().copysign(x)], 1)),
+            "modf" => (1, Op::SplitMath(|x| [x.trunc(), if x.is_infinite() { 0f64.copysign(x) } else { x.fract().copysign(x) }], 1)),
             "frexp" => (1, Op::SplitMath(split_exponent, 1)),
             "fmod" => (2, Op::BinaryMath(|a, b| a % b)),
             "ldexp" => (2, Op::BinaryMath(scale_exponent)),
@@ -823,7 +858,10 @@ impl Parser<'_> {
             "round" => (1, Op::UnaryMath(f64::round)),
             "floor" => (1, Op::UnaryMath(f64::floor)),
             "ceil" => (1, Op::UnaryMath(f64::ceil)),
-            "sign" => (1, Op::UnaryMath(|x| if x == 0. { 0. } else { x.signum() })),
+            "sign" => (1, Op::UnaryMath(|x| if x > 0. { 1. } else if x < 0. { -1. } else { 0. })),
+            "isnan" => (1, Op::NumberTest(f64::is_nan)),
+            "isinf" => (1, Op::NumberTest(f64::is_infinite)),
+            "isfinite" => (1, Op::NumberTest(f64::is_finite)),
             "sin" => (1, Op::UnaryMath(f64::sin)),
             "cos" => (1, Op::UnaryMath(f64::cos)),
             "tan" => (1, Op::UnaryMath(f64::tan)),
@@ -1224,7 +1262,7 @@ fn noise(point: [f32; 3]) -> f64 {
 }
 
 fn split_exponent(x: f64) -> [f64; 2] {
-    if x == 0. { return [x, 0.]; }
+    if x == 0. || !x.is_finite() { return [x, 0.]; }
     // Normalize subnormals exactly before extracting the biased exponent.
     let (value, offset) = if x.is_subnormal() { (x * (1u64 << 52) as f64, 52) } else { (x, 0) };
     let bits = value.to_bits();
@@ -1304,7 +1342,7 @@ impl Formula {
     pub(super) fn evaluate(&self, params: Option<&mlua::Table>) -> Option<f64> {
         // Direct speed and position wires need no typed stack.
         match self.0.as_slice() {
-            [Op::Number(v)] => return Some(*v),
+            [Op::Number(v)] => return v.is_finite().then_some(*v),
             [Op::Param(key, default)] => {
                 return match params {
                     None => default.as_f64(),
@@ -1316,7 +1354,9 @@ impl Formula {
                     },
                 }
             }
-            _ => self.run(params)?.number(),
+            // Expressions may guard nonfinite intermediates, but never
+            // feed a nonfinite rate or weight into the animation engine.
+            _ => self.run(params)?.number().filter(|v| v.is_finite()),
         }
     }
 
@@ -1638,7 +1678,7 @@ impl Formula {
                             }
                         }
                         Value::Integer(v) => Num(v as f64),
-                        Value::Number(v) if v.is_finite() => Num(v),
+                        Value::Number(v) => Num(v),
                         Value::Nil => match default {
                             Json::String(s) => Text(s.as_bytes()),
                             Json::Bool(b) => Bool(*b),
@@ -1658,6 +1698,10 @@ impl Formula {
                 Op::Not => {
                     n -= 1;
                     Bool(!stack[n].truth())
+                }
+                Op::NumberTest(test) => {
+                    n = n.checked_sub(1)?;
+                    Bool(test(stack[n].number()?))
                 }
                 Op::Compare(cmp) => {
                     n -= 2;
@@ -1732,18 +1776,12 @@ impl Formula {
                         }
                         Op::Clamp => {
                             n -= 3;
-                            if stack[n + 1].number()? > stack[n + 2].number()? {
-                                return None;
-                            }
-                            stack[n]
-                                .number()?
-                                .clamp(stack[n + 1].number()?, stack[n + 2].number()?)
+                            let (lo, hi) = (stack[n+1].number()?, stack[n+2].number()?);
+                            if lo.is_nan() || hi.is_nan() || lo > hi { return None; }
+                            stack[n].number()?.clamp(lo, hi)
                         }
                         _ => return None,
                     };
-                    if !v.is_finite() {
-                        return None;
-                    }
                     Num(v)
                 }
             };
