@@ -81,6 +81,57 @@ fn actor_journal_limit_counts_escaped_bytes_before_applying_any_row() {
         .unwrap();
 }
 
+#[test]
+fn actor_apply_mesh_replays_read_only_fields_atomically_and_rejects_stale_inputs() {
+    let (lua, root, worker, actor) = setup_worlds();
+    lua.load(r#"
+        src = Instance.new("MeshPart", workspace)
+        src.Name = "SourceMesh"
+        src.TextureID = "rbxassetid://123"
+        dst = Instance.new("MeshPart", workspace)
+        dst.Name = "TargetMesh"
+        seen = {}
+        dst:GetPropertyChangedSignal("MeshId"):Connect(function()
+            table.insert(seen, dst.TextureID)
+        end)
+    "#).exec().unwrap();
+    let src = world::instance_id(&lua.globals().get::<Value>("src").unwrap()).unwrap();
+    let dst = world::instance_id(&lua.globals().get::<Value>("dst").unwrap()).unwrap();
+    world::commit_mesh(&root, &src, [
+        ("MeshId".into(), json!("rbxassetid://456")),
+        ("MeshSize".into(), json!({"$vector3":[3,4,5]})),
+        ("UnscaledVolume".into(), json!(60)),
+    ].into_iter().collect()).unwrap();
+    actor.borrow_mut().sync_actor_fork(&root.borrow());
+    worker.load("workspace.TargetMesh:ApplyMesh(workspace.SourceMesh); workspace.TargetMesh.Anchored = true")
+        .exec().unwrap();
+    lua.load("workspace.Part.Anchored = true").exec().unwrap();
+    let cursor = mutation_rows(&root);
+    let report = merge_actor_journal(&lua, &root, &actor, "worker", &actor_journal(&actor)).unwrap();
+    assert!(report.conflicts.is_empty());
+    assert!(root.borrow().effects["mutations"].as_array().unwrap()[cursor..]
+        .iter().all(|row| row["actor_origin"] == "worker" && row["kind"] == "set"));
+    assert_eq!(world::stored_property(&root, &dst, "UnscaledVolume"), Some(json!(60)));
+    let scheduler = lua.app_data_ref::<scheduler::SchedulerRef>().unwrap().clone();
+    scheduler::step(&lua, &scheduler, Instant::now(), Duration::from_millis(30));
+    lua.load(r#"
+        assert(dst.Anchored and dst.MeshSize == Vector3.new(3,4,5))
+        assert(#seen == 1 and seen[1] == "rbxassetid://123")
+        src.TextureID = "rbxassetid://789"
+    "#).exec().unwrap();
+    actor.borrow_mut().effects.remove("mutations");
+    actor.borrow_mut().sync_actor_fork(&root.borrow());
+    worker.load("workspace.TargetMesh:ApplyMesh(workspace.SourceMesh); workspace.TargetMesh.Anchored = false")
+        .exec().unwrap();
+    lua.load("src.TextureID = 'rbxassetid://999'").exec().unwrap();
+    let report = merge_actor_journal(&lua, &root, &actor, "worker", &actor_journal(&actor)).unwrap();
+    assert_eq!(report.applied, 0);
+    assert_eq!(report.conflicts.len(), 2);
+    lua.load("assert(dst.Anchored and dst.TextureID == 'rbxassetid://123')").exec().unwrap();
+    worker.load("assert(workspace.TargetMesh.Anchored and workspace.TargetMesh.TextureID == 'rbxassetid://123')")
+        .exec().unwrap();
+}
+
 fn actor_instance(lua: &Lua, world: &WorldRef, id: &str) -> AnyUserData {
     match world::instance(lua, world, id).unwrap() {
         Value::UserData(value) => value,

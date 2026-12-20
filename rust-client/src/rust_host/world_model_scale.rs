@@ -90,6 +90,15 @@ pub(crate) fn commit_mesh(
     id: &str,
     fields: JsonMap<String, Json>,
 ) -> mlua::Result<()> {
+    commit_mesh_from(ctx, id, fields, None)
+}
+
+pub(crate) fn commit_mesh_from(
+    ctx: &WorldRef,
+    id: &str,
+    fields: JsonMap<String, Json>,
+    source: Option<&str>,
+) -> mlua::Result<()> {
     let error = || mlua::Error::RuntimeError("ApplyMesh mutation budget exceeded".into());
     let mut w = ctx.borrow_mut();
     let actor = w.local_namespace.starts_with("local:actor:");
@@ -98,14 +107,17 @@ pub(crate) fn commit_mesh(
         Some(Json::Array(rows)) => Some(rows),
         _ => return Err(error()),
     };
-    if existing.map_or(0, Vec::len) + fields.len() > if actor { 4096 } else { 16_384 } {
+    let transfer = source.filter(|_| actor);
+    let count = if transfer.is_some() { 1 } else { fields.len() };
+    if existing.map_or(0, Vec::len) + count > if actor { 4096 } else { 16_384 } {
         return Err(error());
     }
     let mut revision = w.local_revision;
     let mut base = w.nodes.local_revision(id).unwrap_or_default();
-    let mut rows = Vec::with_capacity(fields.len());
+    let mut rows = Vec::with_capacity(count);
     for (key, value) in &fields {
         revision = revision.wrapping_add(1).max(1);
+        if transfer.is_some() { continue; }
         let mut row = json!({"kind":"set", "id":id, "property":key, "value":value});
         if actor {
             row["_base_local_revision"] = json!(base);
@@ -113,6 +125,14 @@ pub(crate) fn commit_mesh(
             base = revision;
         }
         rows.push(row);
+    }
+    if let Some(source) = transfer {
+        let input = w.nodes.local_revision(source).ok_or_else(error)?;
+        rows.push(json!({
+            "kind":"apply_mesh", "id":id, "source":source, "fields":fields,
+            "_base_local_revision":base, "_result_local_revision":revision,
+            "_base_local_revisions":{(source):input}
+        }));
     }
     if !batch_fits(actor, existing, &rows) {
         return Err(error());
@@ -126,8 +146,13 @@ pub(crate) fn commit_mesh(
         data.local_overrides.insert(key, value);
     }
     data.local_revision = revision;
-    for row in &rows {
-        if let Some(key) = row["property"].as_str() {
+    if transfer.is_some() {
+        for (key, value) in rows[0]["fields"].as_object().unwrap() {
+            w.assets.bind(id, key, value);
+        }
+    } else {
+        for row in &rows {
+            let key = row["property"].as_str().unwrap();
             w.assets.bind(id, key, &row["value"]);
         }
     }
