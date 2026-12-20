@@ -168,6 +168,7 @@ fn actor_substitute_geometry_replays_a_solid_and_rejects_changed_input() {
     assert_eq!(world::stored_property(&root, &dst, "CollisionGeometry"), Some(geometry));
     lua.load(r#"
         assert(target.Anchored and target.Position == Vector3.new(12,0,0))
+        assert(target.TriangleCount > 0 and target.TriangleCount == source.TriangleCount)
         assert(gs:BakeToMeshAsync(target).Size == Vector3.new(4,5,6))
         target.Anchored = false
     "#).exec().unwrap();

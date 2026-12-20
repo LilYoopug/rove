@@ -1061,17 +1061,16 @@ fn solid_from_geometry(
         }
         fields.insert("MeshContent".into(), mesh.0.content());
         fields.insert("VertexCount".into(), json!(g.vertices.len()));
+        if class != "MeshPart" {
+            // PartOperation reports rendered triangles even with box collision.
+            fields.insert("TriangleCount".into(), json!(g.triangles));
+        }
         for key in ["Size", "MeshSize", "InitialSize"] {
             fields.insert(key.into(), json!({"$vector3":size}));
         }
         Ok(())
     })?;
-    if actor
-        && serde_json::to_vec(&fields)
-            .map_err(mlua::Error::external)?
-            .len()
-            > 960 * 1024
-    {
+    if actor && !crate::json_bounds::exact_within(&fields, 960 * 1024) {
         return Err(err("MeshPart exceeds the Actor creation budget"));
     }
     let part = world::create_initialized_instance(

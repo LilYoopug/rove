@@ -730,6 +730,7 @@ fn substitution_fields(
         "MeshSize",
         "InitialSize",
         "VertexCount",
+        "TriangleCount",
         "__EditableMeshCenter",
         "__SolidOrigin",
         "__MeshCovariance",
@@ -783,6 +784,36 @@ pub(super) fn install(ctx: &WorldRef) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn solid_triangle_count_tracks_render_geometry_across_reuse() -> Result<()> {
+        let (lua, ctx) = crate::rust_host::editable_tests::setup()?;
+        let union: Value = lua.load(r#"
+            local g = game:GetService("GeometryService")
+            local a = Instance.new("Part")
+            a.Size = p(2,2,2)
+            local b = a:Clone()
+            b.Position = p(1,0,0)
+            local u = g:UnionAsync(a,{b})[1]
+            local count = u.TriangleCount
+            assert(count > 0, count)
+            assert(u:Clone().TriangleCount == count)
+            local box = g:UnionAsync(a,{b},{CollisionFidelity=Enum.CollisionFidelity.Box})[1]
+            assert(box.TriangleCount == count)
+            local dest = Instance.new("UnionOperation")
+            assert(dest.TriangleCount == 0)
+            dest:SubstituteGeometry(box)
+            assert(dest.TriangleCount == count)
+            local neg = g:NegateAsync({u})[1]
+            assert(g:SeparateAsync({neg})[1].TriangleCount == count)
+            return u
+        "#).eval()?;
+        let id = world::instance_id(&union).unwrap();
+        let geometry = world::stored_property(&ctx, &id, "CollisionGeometry").unwrap();
+        let triangles = geometry["triangles"].as_array().unwrap().len();
+        assert_eq!(world::get_property(&ctx, &id, "TriangleCount")?, json!(triangles));
+        Ok(())
+    }
+
     #[test]
     fn distant_small_solids_retain_volume_size_and_separation_frame() -> Result<()> {
         let mut cube = primitives::make(1, [0.025; 3], 0.)?;
