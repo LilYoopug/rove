@@ -5121,6 +5121,73 @@ fn ik_uses_driven_socket_animation_and_release_in_the_same_frame() {
 }
 
 #[test]
+fn ik_replacing_a_socket_on_the_same_part_refreshes_queries_and_smoothing() {
+    let (lua, ctx) = setup();
+    lua.load(IK_RIG).exec().unwrap();
+    lua.load(r#"
+        wrist:Destroy()
+        link=Instance.new("AnimationConstraint",hand)
+        link.IsKinematic=true
+        link.Attachment0=Instance.new("Attachment",arm)
+        link.Attachment0.Position=Vector3.new(3,0,0)
+        link.Attachment1=Instance.new("Attachment",hand)
+        alt=Instance.new("Attachment",arm)
+        alt.Position=Vector3.new(5,0,0)
+        inner=Instance.new("Attachment",hand)
+        inner.Position=Vector3.xAxis
+        ik.SmoothTime=.5
+        ik.Enabled=true
+    "#).exec().unwrap();
+    step(&lua, &ctx, 0.02);
+    for (edit, len) in [("link.Attachment0=alt; goal.Position=Vector3.new(5,3,0)",9),
+                        ("link.Attachment1=inner; goal.Position=Vector3.new(4,2,0)",8)] {
+        lua.load(edit).exec().unwrap();
+        lua.load(format!("assert(ik:GetChainLength()=={len},tostring(ik:GetChainLength()))")).exec().unwrap();
+        step(&lua, &ctx, 0.02);
+        movement::flush_joint_poses(&lua, &ctx).unwrap();
+        lua.load("assert(hand.Position:FuzzyEq(goal.Position,.001),tostring(hand.Position))").exec().unwrap();
+    }
+}
+
+#[test]
+fn ik_kinematic_constraint_matches_limits_through_nested_mounts() {
+    let (lua, ctx) = setup();
+    lua.load(IK_RIG).exec().unwrap();
+    lua.load(r#"
+        wrist:Destroy()
+        local mount=Instance.new("Attachment",arm)
+        mount.CFrame=CFrame.new(2,0,0)*CFrame.Angles(0,0,math.pi/2)
+        link=Instance.new("AnimationConstraint",hand)
+        link.IsKinematic=true
+        link.Attachment0=Instance.new("Attachment",mount)
+        link.Attachment0.CFrame=CFrame.new(0,-1,0)*CFrame.Angles(0,0,-math.pi/2)
+        link.Attachment1=Instance.new("Attachment",hand)
+        local axis=CFrame.Angles(0,-math.pi/2,0)
+        hinge=Instance.new("HingeConstraint",arm)
+        hinge.Attachment0=Instance.new("Attachment",arm)
+        hinge.Attachment0.CFrame=CFrame.new(3,0,0)*axis
+        hinge.Attachment1=Instance.new("Attachment",hand)
+        hinge.Attachment1.CFrame=axis
+        hinge.LimitsEnabled=true;hinge.LowerAngle=-20;hinge.UpperAngle=30
+        ik.Enabled=true
+        ik.Type=Enum.IKControlType.Rotation
+        goal.CFrame=CFrame.Angles(0,0,math.pi/2)
+    "#).exec().unwrap();
+    for (edit, angle) in [("",30),("hinge.UpperAngle=45",45),
+        ("hinge.Attachment0.Position=Vector3.new(2,0,0)",90),
+        ("link.Attachment0.Position=Vector3.zero",45)] {
+        lua.load(edit).exec().unwrap();
+        step(&lua, &ctx, 0.02);
+        movement::flush_joint_poses(&lua, &ctx).unwrap();
+        lua.load(format!(r#"
+            local expected=CFrame.Angles(0,0,math.rad({angle})).RightVector
+            assert(hand.CFrame.RightVector:FuzzyEq(expected,.001),tostring(hand.CFrame))
+            assert(ik:GetNodeWorldCFrame(3).RightVector:FuzzyEq(expected,.001))
+        "#)).exec().unwrap();
+    }
+}
+
+#[test]
 fn ik_constraint_follows_bone_and_reads_live_socket_offsets() {
     let (lua, ctx) = setup();
     lua.load(IK_RIG).exec().unwrap();
