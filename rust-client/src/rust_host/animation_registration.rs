@@ -26,6 +26,26 @@ fn enum_number(ctx: &WorldRef, id: &str, key: &str, default: i64) -> mlua::Resul
         }
     }
 }
+fn rig_snapshot(ctx: &WorldRef, key: &str) -> mlua::Result<Json> {
+    let mut fields = serde_json::Map::new();
+    for field in animation_codec::RIG_FIELDS {
+        if let Ok(value) = world::get_property(ctx, key, field) {
+            if value.is_null() {
+                continue;
+            }
+            let hex = if let Some(hex) = value.get("$bytes_hex").and_then(Json::as_str) {
+                hex.to_owned()
+            } else if let Some(text) = value.as_str() {
+                text.bytes().map(|b| format!("{b:02x}")).collect::<String>()
+            } else {
+                return Err(err("animation rig field must contain bytes"));
+            };
+            fields.insert(field.into(), json!({"bytes_hex":hex}));
+        }
+    }
+    Ok(json!({"name":name(ctx,key)?,"fields":fields,"interpreted":false}))
+}
+
 fn sequence(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Json> {
     #[derive(Clone, Copy, PartialEq)]
     enum Branch { Joints, Face, Preview }
@@ -49,23 +69,7 @@ fn sequence(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Json> {
     let mut count = 1;
     for key in &world::children(ctx, id) {
         if world::is_a(ctx, key, "AnimationRigData") {
-            let mut fields = serde_json::Map::new();
-            for field in animation_codec::RIG_FIELDS {
-                if let Ok(value) = world::get_property(ctx, key, field) {
-                    if value.is_null() {
-                        continue;
-                    }
-                    let hex = if let Some(hex) = value.get("$bytes_hex").and_then(Json::as_str) {
-                        hex.to_owned()
-                    } else if let Some(text) = value.as_str() {
-                        text.bytes().map(|b| format!("{b:02x}")).collect::<String>()
-                    } else {
-                        return Err(err("animation rig field must contain bytes"));
-                    };
-                    fields.insert(field.into(), json!({"bytes_hex":hex}));
-                }
-            }
-            let mut rig = json!({"name":name(ctx,key)?,"fields":fields,"interpreted":false});
+            let mut rig = rig_snapshot(ctx,key)?;
             save(key, &mut rig, &|| "rig".into())?;
             if let Some(rows) = crate::rust_host::engine_methods::snapshot_rig(lua, key)? {
                 count += rows.as_array().map_or(0, Vec::len);
@@ -241,10 +245,19 @@ fn register_graph(lua: &Lua, ctx: &WorldRef, id: &str, active: bool) -> mlua::Re
     let mut nodes = Vec::new();
     let mut remaining = 64 * 1024usize;
     let children = world::children(ctx, id);
-    let mut indices: HashMap<_,_> = children.iter().enumerate().map(|(i,n)| (n.clone(),i)).collect();
+    let mut indices = HashMap::new();
     let mut outputs = Vec::new();
     let mut wires = Vec::new();
     for (parent, child) in children.iter().enumerate() {
+        // Keep the original child slot for reconstruction, but a skeleton
+        // cannot be the source or destination of a pose wire.
+        if world::is_a(ctx, child, "AnimationRigData") {
+            if !world::children(ctx,child).is_empty() {
+                return Err(err("unsupported animation rig child"));
+            }
+            continue;
+        }
+        indices.insert(child.clone(),parent);
         for input in world::children(ctx, child) {
             if world::is_a(ctx, &input, "AnimationValueOutputDefinition") {
                 if !world::is_a(ctx, child, "AnimationValueNodeDefinition") || !world::children(ctx,&input).is_empty() {
@@ -309,12 +322,22 @@ fn register_graph(lua: &Lua, ctx: &WorldRef, id: &str, active: bool) -> mlua::Re
             links.push(link);
     }
     for child in children {
+        let mut rig = None;
         let pins = if world::is_a(ctx, &child, "AnimationNodeDefinition") {
             let Value::UserData(node) = world::instance(lua, ctx, &child)? else {
                 return Err(err("invalid animation graph node"));
             };
             Some(node.call_method::<Vec<String>>("GetOrderedInputPinNames", ())?)
         } else if world::is_a(ctx, &child, "AnimationValueNodeDefinition") {
+            None
+        } else if world::is_a(ctx, &child, "AnimationRigData") {
+            let mut data = rig_snapshot(ctx,&child)?;
+            animation_tree::rig_properties(&data)?;
+            if let Some(rows) = crate::rust_host::engine_methods::snapshot_rig(lua,&child)? {
+                crate::rust_host::engine_methods::validate_rig(&rows)?;
+                data["authored_joints"] = rows;
+            }
+            rig = Some(Box::new(data));
             None
         } else {
             return Err(err("unsupported animation graph child"));
@@ -323,10 +346,11 @@ fn register_graph(lua: &Lua, ctx: &WorldRef, id: &str, active: bool) -> mlua::Re
             .ok_or_else(|| err("animation node attributes are unavailable"))?.attributes.to_map();
         let node = animation_parameters::GraphNode {
             name: name(ctx, &child)?,
-            properties: serde_json::Map::from_iter([
+            properties: if rig.is_some() { serde_json::Map::new() } else { serde_json::Map::from_iter([
                 ("NodeId".into(), world::get_property(ctx, &child, "NodeId")?),
                 ("NodeType".into(), world::get_property(ctx, &child, "NodeType")?),
-            ]),
+            ]) },
+            rig,
             attributes,
             pins,
         };

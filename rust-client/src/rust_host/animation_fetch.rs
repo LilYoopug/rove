@@ -54,10 +54,19 @@ impl Builder {
             ids.push(world::instance_id(&root).ok_or_else(|| err("invalid graph root"))?);
         } else if ids.len() <= graph.nodes.len() {
             let node = &graph.nodes[ids.len() - 1];
-            let class = if node.pins.is_some() { "AnimationNodeDefinition" } else { "AnimationValueNodeDefinition" };
+            let (class, props) = if let Some(rig) = &node.rig {
+                ("AnimationRigData", animation_tree::rig_properties(rig)?)
+            } else if node.pins.is_some() {
+                ("AnimationNodeDefinition", node.properties.clone())
+            } else {
+                ("AnimationValueNodeDefinition", node.properties.clone())
+            };
             let value = world::create_initialized_instance(lua, ctx, class, Some(&ids[0]),
-                Some((&node.name, node.properties.clone())), Some(&node.attributes))?;
+                Some((&node.name, props)), Some(&node.attributes))?;
             ids.push(world::instance_id(&value).ok_or_else(|| err("invalid graph node"))?);
+            if let Some(rows) = node.rig.as_ref().and_then(|rig| rig.get("authored_joints")) {
+                crate::rust_host::engine_methods::restore_rig(lua, ids.last().unwrap(), rows)?;
+            }
             if let (Some(pins), Value::UserData(ud)) = (&node.pins, value) {
                 ud.call_method::<()>("SetOrderedInputPinNames", lua.create_sequence_from(pins.iter().cloned())?)?;
             }
