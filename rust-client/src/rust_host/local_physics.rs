@@ -15545,6 +15545,54 @@ mod tests {
     }
 
     #[test]
+    fn rotating_baked_islands_report_every_part_and_mesh_crossing() {
+        let (lua,_ctx,sched)=setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=0
+            local function sensor(y,islands)
+                local model=Instance.new("Model")
+                for _,x in islands do
+                    local part=Instance.new("Part",model)
+                    part.Size=Vector3.one
+                    part.Position=Vector3.xAxis*x
+                end
+                local mesh=game:GetService("GeometryService"):BakeToMeshAsync(model)
+                mesh.CanCollide=false
+                mesh.Position=Vector3.yAxis*y
+                mesh.Parent=workspace
+                return mesh
+            end
+            seen={}
+            for i,mode in {"part","fixed","moving","reverse","both","fixedPair"} do
+                local y=30*i
+                -- Narrower than the spacing of samples along the sweep:
+                -- the first exit and second entry are only .05 studs apart.
+                local pair={-1.025,1.025}
+                local a=sensor(y,if mode=="reverse" then {0} else pair)
+                local b=if mode=="part" then Instance.new("Part",workspace)
+                    else sensor(y,if mode=="reverse" or mode=="both" or mode=="fixedPair" then pair else {0})
+                if mode=="part" then b.Size=Vector3.one end
+                a.Position=Vector3.new(-9.5,y,0)
+                b.Position=Vector3.new(0,y,0)
+                a.Anchored=false
+                b.Anchored=mode=="part" or mode=="fixed" or mode=="fixedPair"
+                a.AssemblyAngularVelocity=Vector3.xAxis*25
+                a.AssemblyLinearVelocity=Vector3.xAxis*(if b.Anchored then 5000 else 4000)
+                if not b.Anchored then b.AssemblyLinearVelocity=-Vector3.xAxis*1000 end
+                seen[i]=""
+                a.Touched:Connect(function(o) if o==b then seen[i]..="+" end end)
+                a.TouchEnded:Connect(function(o) if o==b then seen[i]..="-" end end)
+                workspace:StepPhysics(.004,if b.Anchored then {a} else {a,b})
+                assert(not table.find(a:GetTouchingParts(),b))
+            end
+        "#).exec().unwrap();
+        let result=scheduler::step(&lua,&sched,Instant::now(),Duration::from_millis(50));
+        assert!(result.errors.is_empty(),"{:?}",result.errors);
+        let seen: Vec<String> = lua.globals().get("seen").unwrap();
+        assert_eq!(seen,["+-+-","+-+-","+-+-","+-+-","+-+-+-","+-+-+-"]);
+    }
+
+    #[test]
     fn rotating_mesh_feet_emit_separate_terrain_events_only_when_both_clear() {
         for (bridge, expected) in [(false,"+-+-"),(true,"+-")] {
             let (lua,_ctx,sched)=setup_world(vec![]);
