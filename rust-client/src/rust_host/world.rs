@@ -3339,7 +3339,7 @@ pub fn apply_delta_with_lua(
         ctx,
         actions,
         starting_sequence,
-        &joint_registration,
+        joint_registration,
     )?;
     super::seats::after_delta(lua, ctx, actions, starting_sequence, seats)?;
     super::audio_wiring::publish(lua, ctx, wiring)?;

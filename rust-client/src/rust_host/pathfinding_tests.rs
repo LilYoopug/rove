@@ -3138,6 +3138,34 @@ fn received_free_assembly() -> mlua::Result<(Lua, WorldRef)> {
 }
 
 #[test]
+fn received_split_refreshes_inferred_speed_on_the_detached_branch() -> mlua::Result<()> {
+    for edit in [
+        json!({"kind":"set","sequence":4,"id":"w1","fields":{"Enabled":false}}),
+        json!({"kind":"destroy","sequence":4,"id":"w1"}),
+        json!({"kind":"set","sequence":4,"id":"w1","fields":{"Part0Internal":{"$ref":"Other"}}}),
+    ] {
+        let (lua, world) = received_free_assembly()?;
+        super::world::apply_delta_with_lua(&lua, &world, &json!({
+            "version":1,"delta":true,"sequence":3,"actions":[
+                {"kind":"set","sequence":2,"id":"Panel","fields":{
+                    "AssemblyLinearVelocity":{"$vector3":[9,0,0]},"AssemblyAngularVelocity":{"$vector3":[0,3,0]}}},
+                {"kind":"set","sequence":3,"id":"Base","fields":{
+                    "AssemblyLinearVelocity":{"$vector3":[6,0,0]},"AssemblyAngularVelocity":{"$vector3":[0,2,0]}}}
+            ]
+        }), None)?;
+        lua.load("assert(workspace.Trim.AssemblyLinearVelocity.X==6 and workspace.Trim.AssemblyAngularVelocity.Y==2)").exec()?;
+        super::world::apply_delta_with_lua(&lua,&world,&json!({
+            "version":1,"delta":true,"sequence":4,"actions":[edit]
+        }),None)?;
+        assert_eq!(lua.load("return workspace.Trim.AssemblyRootPart.Name").eval::<String>()?, "Panel", "{edit}");
+        assert_eq!(lua.load("return workspace.Trim.AssemblyLinearVelocity.X").eval::<i32>()?,9,"{edit}");
+        assert_eq!(lua.load("return workspace.Trim.AssemblyAngularVelocity.Y").eval::<i32>()?,3,"{edit}");
+        lua.load("assert(workspace.Base.AssemblyLinearVelocity.X==6)").exec()?;
+    }
+    Ok(())
+}
+
+#[test]
 fn received_root_rank_changes_refresh_inferred_speeds_without_rewelding() -> mlua::Result<()> {
     let (lua, world) = received_free_assembly()?;
     super::world::apply_delta_with_lua(&lua, &world, &json!({

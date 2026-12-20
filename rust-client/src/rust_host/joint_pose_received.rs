@@ -1,7 +1,11 @@
 //! Solve a complete receipt before callbacks, without authoring outbound edits.
 use super::*;
 
-pub(crate) type Registration = HashMap<String, (String, String)>;
+#[derive(Default)]
+pub(crate) struct Registration {
+    poses: HashMap<String, (String, String)>,
+    old_endpoints: HashSet<String>,
+}
 fn topology_key(key: &str) -> bool {
     matches!(key, "Parent" | "Anchored" | "Enabled" | "Part0" | "Part1"
         | "Attachment0" | "Attachment1" | "IsKinematic")
@@ -32,9 +36,9 @@ pub(crate) fn before_received(
         .collect::<Vec<_>>();
     if !actions.iter().any(|a| {
         matches!(a["kind"].as_str(), Some("create" | "remove" | "destroy"))
-            || keys(a).into_iter().any(topology_key)
+            || keys(a).into_iter().any(|key| topology_key(key) || matches!(key, "Part0Internal" | "Part1Internal"))
     }) {
-        return Ok(HashMap::new());
+        return Ok(Registration::default());
     }
     let graph = Graph::build(ctx, Scope::Rigid)?;
     let mut previous = graph
@@ -42,10 +46,24 @@ pub(crate) fn before_received(
         .iter()
         .filter(|e| registers_pose(e))
         .map(|e| (e.id.clone(), (e.a.clone().unwrap(), e.b.clone().unwrap())))
-        .collect::<Registration>();
+        .collect::<HashMap<_, _>>();
+    let mut old_endpoints = HashSet::new();
     for action in actions {
         let id = action["id"].as_str().unwrap_or("");
         let keys = keys(action);
+        // A removed or retargeted weld no longer exposes both sides of
+        // the split in the committed graph. Save only affected endpoints.
+        if matches!(action["kind"].as_str(), Some("destroy" | "remove" | "create"))
+            || keys.iter().any(|key| topology_key(key) || matches!(*key, "Part0Internal" | "Part1Internal"))
+        {
+            for joint in action["id"].as_str().or_else(|| action["node"]["id"].as_str()).into_iter()
+                .chain(action["ids"].as_array().into_iter().flatten().filter_map(Json::as_str))
+            {
+                if let Some(edge) = graph.edge(joint).filter(|edge| edge.rigid && edge.active) {
+                    old_endpoints.extend(edge.a.iter().chain(&edge.b).cloned());
+                }
+            }
+        }
         if keys
             .iter()
             .any(|k| topology_key(k) && *k != "Parent" && *k != "Anchored")
@@ -75,7 +93,7 @@ pub(crate) fn before_received(
             });
         }
     }
-    Ok(previous)
+    Ok(Registration { poses: previous, old_endpoints })
 }
 
 pub(crate) fn received(
@@ -83,13 +101,13 @@ pub(crate) fn received(
     ctx: &WorldRef,
     actions: &[Json],
     start: u64,
-    previous: &Registration,
+    previous: Registration,
 ) -> mlua::Result<()> {
     let mut edits = Edits::new();
     let mut authoritative = HashSet::new();
     let mut speeds = HashMap::<String, [Option<&'static str>; 2]>::new();
     let mut rewired = HashSet::new();
-    let mut reranked = HashSet::new();
+    let mut reranked = previous.old_endpoints;
     let mut sockets = HashSet::new();
     let mut created = Vec::new();
     let mut topology = false;
@@ -209,7 +227,7 @@ pub(crate) fn received(
         for edge in &graph.edges {
             if registers_pose(edge) {
                 let pair = (edge.a.clone().unwrap(), edge.b.clone().unwrap());
-                if previous.get(&edge.id) != Some(&pair) {
+                if previous.poses.get(&edge.id) != Some(&pair) {
                     edits.entry(edge.id.clone()).or_default();
                 }
             }
