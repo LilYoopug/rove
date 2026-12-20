@@ -54,8 +54,27 @@ fn resolve_impulse_assembly(
     Ok((root, members, false))
 }
 
-fn effective_assembly_mass(ctx: &WorldRef, source: &str) -> Option<f64> {
-    if let Ok(val) = mass_assembly_value(ctx, source, "AssemblyMass") {
+fn impulse_mass(ctx: &WorldRef, part: &str) -> f64 {
+    part_mass_properties::read(ctx, part)
+        .ok()
+        .or_else(|| world::get_property(ctx, part, "Mass").ok()
+            .and_then(|v| v.as_f64()).filter(|m| m.is_finite() && *m > 0.))
+        .unwrap_or_else(|| {
+            let s = part_mass_properties::size(ctx, part).unwrap_or([4., 1., 2.]);
+            (s[0] * s[1] * s[2] * 0.7).max(1e-4)
+        })
+}
+
+fn impulse_contributors<'a>(
+    ctx: &'a WorldRef, source: &'a str, members: &'a [String],
+) -> impl Iterator<Item = &'a str> {
+    members.iter().map(String::as_str).filter(move |part| {
+        world::get_property(ctx, part, "Massless").ok().and_then(|v| v.as_bool()) != Some(true)
+    }).chain(std::iter::once(source))
+}
+
+fn effective_assembly_mass(ctx: &WorldRef, source: &str, members: &[String]) -> Option<f64> {
+    if let Ok(val) = mass_value_for_members(ctx, source, "AssemblyMass", members) {
         if val.get("$number").and_then(Json::as_str) == Some("inf") {
             return None;
         }
@@ -63,77 +82,21 @@ fn effective_assembly_mass(ctx: &WorldRef, source: &str) -> Option<f64> {
             return Some(m);
         }
     }
-    if let Ok(m) = part_mass_properties::read(ctx, source) {
-        if m.is_finite() && m > 0. {
-            return Some(m);
-        }
-    }
-    if let Ok(val) = world::get_property(ctx, source, "Mass") {
-        if let Some(m) = val.as_f64().filter(|m| m.is_finite() && *m > 0.) {
-            return Some(m);
-        }
-    }
-    let size = part_mass_properties::size(ctx, source).unwrap_or([4.0, 1.0, 2.0]);
-    let fallback = (size[0] * size[1] * size[2] * 0.7).max(1e-4);
-    Some(fallback)
+    // A partial snapshot can lack material or shape for just one member.
+    // Use the same per-part fallback as inertia, not just the root's mass.
+    let total: f64 = impulse_contributors(ctx, source, members)
+        .map(|part| impulse_mass(ctx, part)).sum();
+    (total.is_finite() && total > 0.).then_some(total)
 }
 
-fn effective_center_of_mass(ctx: &WorldRef, source: &str) -> [f64; 3] {
-    if let Ok(val) = mass_assembly_value(ctx, source, "AssemblyCenterOfMass") {
-        if let Ok(center) = motion_vector(&val, "AssemblyCenterOfMass") {
-            return center;
-        }
-    }
-    if let Ok(center) = mass_world_center(ctx, source) {
-        return center;
-    }
-    if let Ok(cf) = world::get_property(ctx, source, "CFrame") {
-        if let Ok(frame) = read_frame(&cf) {
-            return frame.position;
-        }
-    }
-    if let Ok(pos) = world::get_property(ctx, source, "Position") {
-        if let Ok(v) = motion_vector(&pos, "Position") {
-            return v;
-        }
-    }
-    [0.0; 3]
-}
-
-fn angular_velocity_delta_from_impulse(
+fn impulse_inertia(
     ctx: &WorldRef,
     source: &str,
     members: &[String],
-    impulse: [f64; 3],
-) -> mlua::Result<[f64; 3]> {
-    // Accumulate rigid assembly inertia tensor about center of mass (with clean
-    // cuboid fallback if a partial snapshot omits primitive shape/material).
+) -> mlua::Result<Option<assembly_inertia::Inertia>> {
     let mut combined = assembly_inertia::Accumulator::default();
-    for part in members
-        .iter()
-        .map(String::as_str)
-        .chain(std::iter::once(source))
-    {
-        if part != source
-            && world::get_property(ctx, part, "Massless")
-                .ok()
-                .and_then(|v| v.as_bool())
-                == Some(true)
-        {
-            continue;
-        }
-        let mass = part_mass_properties::read(ctx, part)
-            .ok()
-            .or_else(|| {
-                world::get_property(ctx, part, "Mass")
-                    .ok()
-                    .and_then(|v| v.as_f64())
-                    .filter(|m| m.is_finite() && *m > 0.0)
-            })
-            .unwrap_or_else(|| {
-                let s = part_mass_properties::size(ctx, part).unwrap_or([4.0, 1.0, 2.0]);
-                (s[0] * s[1] * s[2] * 0.7).max(1e-4)
-            });
+    for part in impulse_contributors(ctx, source, members) {
+        let mass = impulse_mass(ctx, part);
         if mass <= 0.0 {
             continue;
         }
@@ -146,13 +109,15 @@ fn angular_velocity_delta_from_impulse(
             .ok()
             .and_then(|cf| read_frame(&cf).ok())
             .map(|f| (f.position, f.rotation))
-            .unwrap_or(([0.0; 3], [1., 0., 0., 0., 1., 0., 0., 0., 1.]));
+            .unwrap_or_else(|| {
+                let position = world::get_property(ctx, part, "Position")
+                    .and_then(|v| motion_vector(&v, "Position"))
+                    .unwrap_or([0.; 3]);
+                (position, [1., 0., 0., 0., 1., 0., 0., 0., 1.])
+            });
         combined.add((ctx, part), mass, s, shape, pos, rot)?;
     }
-    let Ok(inertia) = combined.finish() else {
-        return Ok([0.; 3]);
-    };
-    assembly_inertia::solve(inertia.tensor, impulse)
+    Ok(combined.finish().ok())
 }
 
 pub(crate) fn current_motion_or_zero(ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<[f64; 3]> {
@@ -179,14 +144,14 @@ fn linear_impulse(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue, specifi
         return Err(err(format!("{method} expects one Vector3")));
     }
     let impulse = finite_vector_arg(args.front(), method)?;
-    let (source, _members, anchored) = resolve_impulse_assembly(ctx, id, method)?;
+    let (source, members, anchored) = resolve_impulse_assembly(ctx, id, method)?;
     if anchored {
         return Ok(MultiValue::new());
     }
     // Specific impulse is already a world-space velocity increment.
     let mass = if specific {
         1.0
-    } else if let Some(mass) = effective_assembly_mass(ctx, &source) {
+    } else if let Some(mass) = effective_assembly_mass(ctx, &source, &members) {
         mass
     } else {
         return Ok(MultiValue::new());
@@ -219,7 +184,10 @@ fn apply_angular_impulse(
         return Ok(MultiValue::new());
     }
     let current = current_motion_or_zero(ctx, &source, "AssemblyAngularVelocity")?;
-    let delta = angular_velocity_delta_from_impulse(ctx, &source, &members, impulse)?;
+    let Some(inertia) = impulse_inertia(ctx, &source, &members)? else {
+        return Ok(MultiValue::new());
+    };
+    let delta = assembly_inertia::solve(inertia.tensor, impulse)?;
     let next = [
         current[0] + delta[0],
         current[1] + delta[1],
@@ -259,19 +227,25 @@ pub(super) fn impulse_at(lua:&Lua,ctx:&WorldRef,id:&str,impulse:[f64;3],position
     if anchored {
         return Ok(MultiValue::new());
     }
-    let Some(mass) = effective_assembly_mass(ctx, &source) else {
+    let Some(mass) = effective_assembly_mass(ctx, &source, &members) else {
         return Ok(MultiValue::new());
     };
     let current_lin = current_motion_or_zero(ctx, &source, "AssemblyLinearVelocity")?;
     let current_ang = current_motion_or_zero(ctx, &source, "AssemblyAngularVelocity")?;
-    let com = effective_center_of_mass(ctx, &source);
+    let inertia = impulse_inertia(ctx, &source, &members)?;
+    let com = mass_value_for_members(ctx, &source, "AssemblyCenterOfMass", &members)
+        .and_then(|val| motion_vector(&val, "AssemblyCenterOfMass"))
+        .unwrap_or_else(|_| inertia.as_ref().map_or(position, |body| body.center));
     let r = [position[0] - com[0], position[1] - com[1], position[2] - com[2]];
     let torque_impulse = [
         r[1] * impulse[2] - r[2] * impulse[1],
         r[2] * impulse[0] - r[0] * impulse[2],
         r[0] * impulse[1] - r[1] * impulse[0],
     ];
-    let delta_ang = angular_velocity_delta_from_impulse(ctx, &source, &members, torque_impulse)?;
+    let delta_ang = match inertia {
+        Some(body) => assembly_inertia::solve(body.tensor, torque_impulse)?,
+        None => [0.; 3],
+    };
     let next_lin = [
         current_lin[0] + impulse[0] / mass,
         current_lin[1] + impulse[1] / mass,
@@ -1062,6 +1036,51 @@ mod tests {
             assert!(world.nodes.peek(&format!("untouched{i}")).is_none());
         }
         assert!(world.effects.get("mutations").is_none());
+    }
+
+    #[test]
+    fn incomplete_welded_impulses_share_mass_and_center() {
+        let part = |id: &str, x: f64, priority: i32| json!({
+            "id":id,"class_name":"Part","name":id,"parent":"ws","properties":{
+                "Size":{"$vector3":[2,2,2]}, "RootPriority":priority,
+                "Anchored":false, "Massless":false,
+                "CFrame":{"$cframe":{"position":[x,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}},
+                "AssemblyLinearVelocity":{"$vector3":[0,0,0]},
+                "AssemblyAngularVelocity":{"$vector3":[0,0,0]}
+            }
+        });
+        let mut root = part("root", 0., 10);
+        root["properties"]["Mass"] = json!(11.2);
+        let mut tip = part("tip", 6., 0);
+        tip["properties"].as_object_mut().unwrap().remove("CFrame");
+        tip["properties"]["Position"] = json!({"$vector3":[6,0,0]});
+        let snapshot = json!({"version":1,"sequence":0,"nodes":[
+            {"id":"game","class_name":"DataModel"},
+            {"id":"ws","class_name":"Workspace","parent":"game"},
+            root, tip,
+            {"id":"w","class_name":"WeldConstraint","parent":"ws","properties":{
+                "Part0":{"$ref":"root"},"Part1":{"$ref":"tip"},"Enabled":true}}
+        ]});
+        let ctx = Rc::new(RefCell::new(world::World::from_snapshot(&snapshot, None).unwrap()));
+        let lua = Lua::new();
+        crate::rust_host::signals::install(&lua, &ctx).unwrap();
+        world::install(&lua, &ctx).unwrap();
+        crate::rust_host::movement::install(&lua, &ctx).unwrap();
+        let (source, members, pinned) = resolve_impulse_assembly(&ctx, "tip", "test").unwrap();
+        assert!(!pinned);
+        assert_eq!(source, "root");
+        assert_eq!(members, ["tip"]);
+        assert!(mass_value_for_members(&ctx, &source, "AssemblyMass", &members).is_err());
+        // Root mass 11.2, estimated tip mass 5.6: center lies at x=2.
+        impulse_at(&lua, &ctx, "tip", [0.,16.8,0.], [2.,0.,0.]).unwrap();
+        let v = current_motion_or_zero(&ctx, "root", "AssemblyLinearVelocity").unwrap();
+        let w = current_motion_or_zero(&ctx, "root", "AssemblyAngularVelocity").unwrap();
+        assert!((v[1]-1.).abs() < 1e-6, "{v:?}");
+        assert!(w[2].abs() < 1e-6, "{w:?}");
+        // Izz = 16.8 * 2/3 + 11.2 * 2² + 5.6 * 4² = 145.6.
+        impulse_at(&lua, &ctx, "root", [0.,36.4,0.], [6.,0.,0.]).unwrap();
+        let w = current_motion_or_zero(&ctx, "root", "AssemblyAngularVelocity").unwrap();
+        assert!((w[2]-1.).abs() < 1e-6, "{w:?}");
     }
 
     #[test]
