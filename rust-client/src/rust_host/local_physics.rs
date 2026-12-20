@@ -15545,6 +15545,41 @@ mod tests {
     }
 
     #[test]
+    fn rotating_mesh_feet_emit_separate_terrain_events_only_when_both_clear() {
+        for (bridge, expected) in [(false,"+-+-"),(true,"+-")] {
+            let (lua,_ctx,sched)=setup_world(vec![]);
+            lua.globals().set("bridge",bridge).unwrap();
+            lua.load(r#"
+                workspace.Gravity=0
+                local t=workspace.Terrain
+                t:FillBlock(CFrame.new(2,18,2),Vector3.one*4,Enum.Material.Rock)
+                if bridge then t:FillBlock(CFrame.new(6,18,2),Vector3.one*4,Enum.Material.Rock) end
+                local model=Instance.new("Model")
+                for _,x in {-2.55,2.55} do
+                    local foot=Instance.new("Part",model)
+                    foot.Size=Vector3.one
+                    foot.Position=Vector3.xAxis*x
+                end
+                local sensor=game:GetService("GeometryService"):BakeToMeshAsync(model)
+                sensor.Anchored=false
+                sensor.CanCollide=false
+                sensor.Position=Vector3.new(-5,18,2)
+                sensor.Parent=workspace
+                sensor.AssemblyLinearVelocity=Vector3.xAxis*5000
+                sensor.AssemblyAngularVelocity=Vector3.xAxis*25
+                seen=""
+                sensor.Touched:Connect(function(o) if o==t then seen..="+" end end)
+                sensor.TouchEnded:Connect(function(o) if o==t then seen..="-" end end)
+                workspace:StepPhysics(.004,{sensor})
+                assert(not table.find(sensor:GetTouchingParts(),t))
+            "#).exec().unwrap();
+            let result=scheduler::step(&lua,&sched,Instant::now(),Duration::from_millis(50));
+            assert!(result.errors.is_empty(),"{:?}",result.errors);
+            assert_eq!(lua.globals().get::<String>("seen").unwrap(),expected,"bridge={bridge}");
+        }
+    }
+
+    #[test]
     fn sensor_rotating_terrain_visits_follow_the_arc_across_cells() {
         for (x,y,expected) in [(14,26,"+-"),(6,30,"+-+-"),(26,30,"+-")] {
             let (lua,_ctx,sched)=setup_world(vec![]);

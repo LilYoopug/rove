@@ -2741,6 +2741,60 @@ impl FixedGeometry {
         matches!(&self.0.geometry, Geometry::Hulls(parts) if parts.len() > 1)
     }
 
+    // A clear plane between triangles proves the shells are independent.
+    // Never separate nested surfaces: parity inside a cavity needs both.
+    pub(in crate::rust_host) fn sensor_islands(&self, work:&mut usize) -> Option<Vec<Self>> {
+        let Geometry::Mesh(mesh) = &self.0.geometry else { return None };
+        let n = mesh.faces.len();
+        if n < 2 { return None; }
+        let cost = n * (n.ilog2() as usize + 2) * 3;
+        // Leave most of the query budget available for actual overlaps.
+        if cost > WORK_LIMIT.saturating_sub(*work)/4 { return None; }
+        *work += cost;
+        let mut order: Vec<_> = (0..n).collect();
+        let mut groups = vec![0usize;n];
+        let mut count = 1;
+        for axis in 0..3 {
+            let span = |i:usize| {
+                let [a,b,c] = mesh.faces[i].map(|j| mesh.vertices[j][axis]);
+                (a.min(b).min(c),a.max(b).max(c))
+            };
+            order.sort_unstable_by(|&a,&b| groups[a].cmp(&groups[b])
+                .then_with(||span(a).0.total_cmp(&span(b).0)));
+            let mut previous = None;
+            let mut high = f64::NEG_INFINITY;
+            count = 0;
+            for &i in &order {
+                let (lo,hi) = span(i);
+                if previous != Some(groups[i]) || lo > high + CONTACT_EPS {
+                    count += 1;
+                    high = hi;
+                } else { high = high.max(hi); }
+                previous = Some(groups[i]);
+                groups[i] = count-1;
+            }
+        }
+        if count == 1 { return None; }
+        let mut parts: Vec<_> = (0..count).map(|_| (Vec::new(),Vec::new())).collect();
+        let mut remap = vec![usize::MAX;mesh.vertices.len()];
+        for (face,group) in mesh.faces.iter().zip(groups) {
+            let (vertices,faces) = &mut parts[group];
+            faces.push(face.map(|i| {
+                if remap[i]==usize::MAX {
+                    remap[i]=vertices.len();
+                    vertices.push(mesh.vertices[i]);
+                }
+                remap[i]
+            }));
+        }
+        Some(parts.into_iter().map(|(vertices,faces)| {
+            let bounds = vertex_bounds(&vertices);
+            let geometry = Geometry::Mesh(Mesh {vertices,faces:std::sync::Arc::new(faces),
+                closed:mesh.closed,welded_shell:mesh.welded_shell});
+            Self(Body {geometry,bounds,center:self.0.center},Default::default(),None)
+        }).collect())
+    }
+
     pub(in crate::rust_host) fn sensor_hulls(&self,work:&mut usize)
         -> Option<impl Iterator<Item=(&[V3],V3,V3)> + '_> {
         let Geometry::Hulls(parts) = &self.0.geometry else { return None };
