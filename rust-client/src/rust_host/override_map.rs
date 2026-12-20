@@ -82,6 +82,17 @@ impl Field {
         same.unwrap_or_else(|| self.json() == proposed)
     }
 
+    // Compare stored numbers, not the presence of a lazy JSON cache. Solver
+    // ownership is checked separately by callers that care about provenance.
+    fn same_value(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Raw(value), field) | (field, Self::Raw(value)) => field.matches(value),
+            (Self::Frame(a, _), Self::Frame(b, _)) => a.numbers == b.numbers,
+            (Self::Frame(..), _) | (_, Self::Frame(..)) => false,
+            _ => self.numbers() == other.numbers(),
+        }
+    }
+
     fn numbers(&self) -> Option<Vec3> {
         match self {
             Self::Vector(v, _) => Some(v.numbers),
@@ -267,6 +278,11 @@ pub struct Overrides {
 }
 
 impl Overrides {
+    pub(crate) fn same_value(&self, key: &str, other: &Self) -> bool {
+        self.fields.get(key).zip(other.fields.get(key))
+            .is_some_and(|(a, b)| a.same_value(b))
+    }
+
     pub(super) fn solver_field(&self, key: &str) -> bool {
         let key = match key {
             "Position" | "Orientation" | "Rotation" if !self.contains_key(key) => "CFrame",
@@ -677,6 +693,34 @@ mod tests {
             f.insert_ref("C1", &raw);
             assert_eq!(f.packed_matrix("C1"), None);
             assert_eq!(f.get("C1"), Some(&raw));
+        }
+    }
+
+    #[test]
+    fn actor_comparison_keeps_both_pose_caches_cold() {
+        let mut root = Overrides::default();
+        root.insert_ref("CFrame", &json!({"$cframe":{"position":[1.,2.,3.],"rotation":ID}}));
+        root.write_vector("Position", [1., 2., 3.]);
+        root.write_vector("AssemblyLinearVelocity", [0.1, 2., 3.]);
+        root.insert_ref("Name", &json!("Body"));
+        let mut actor = root.clone();
+        actor.mark_solver("Position");
+        for key in actor.keys() {
+            assert!(root.same_value(key, &actor), "{key}");
+        }
+        actor.write_vector("AssemblyLinearVelocity", [0.1 + f64::EPSILON, 2., 3.]);
+        actor.write_vector("Position", [1., 2., 3. + 1e-10]);
+        actor.insert_ref("Name", &json!("Other"));
+        for key in ["AssemblyLinearVelocity", "Position", "Name", "Missing"] {
+            assert!(!root.same_value(key, &actor), "{key}");
+        }
+        for map in [&root, &actor] {
+            assert!(map.fields.values().all(|field| match field {
+                Field::Frame(v, _) => v.encoded.get().is_none(),
+                Field::Vector(v, _) => v.encoded.get().is_none(),
+                Field::Inline(_, cell, _) => cell.get().is_none(),
+                Field::Raw(_) => true,
+            }));
         }
     }
 

@@ -850,7 +850,7 @@ fn reconcile_batch(
         if worker.nodes.has_overlay(id) && root.nodes.has_overlay(id)
             && world::local_data(&worker, id).zip(world::local_data(&root, id))
                 .is_some_and(|(a, b)| a.local_overrides.keys().all(|key|
-                    b.local_overrides.matches(key, &a.local_overrides[key]) == Some(true)))
+                    b.local_overrides.same_value(key, &a.local_overrides)))
         {
             worker.nodes.adopt_entry(id, &root.nodes);
         } else if actual != stamp {
