@@ -19062,6 +19062,51 @@ mod tests {
     }
 
     #[test]
+    fn mesh_rebound_reverses_incoming_tilt_only_at_loaded_edges() {
+        let (lua, _, _) = setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=0
+            local function block(size,baked)
+                local model=Instance.new("Model")
+                local p=Instance.new("Part",model)
+                p.Size=size
+                if baked then p=game:GetService("GeometryService"):BakeToMeshAsync(model) end
+                p.CustomPhysicalProperties=PhysicalProperties.new(1,0,.5)
+                p.Parent=workspace
+                return p
+            end
+            for i,case in {{true,false},{true,true},{false,true}} do
+                for _,rate in {-3,3} do
+                    for _,speed in {-15,0,.5,1.25} do
+                        local floor=block(Vector3.new(8,2,8),case[2])
+                        floor.Anchored=true
+                        floor.Position=Vector3.new(0,48,0)
+                        local cube=block(Vector3.one*2,case[1])
+                        cube.Anchored=false
+                        cube.Position=Vector3.new(0,50,0)
+                        cube.AssemblyAngularVelocity=Vector3.zAxis*rate
+                        cube.AssemblyLinearVelocity=Vector3.yAxis*speed
+                        workspace:StepPhysics(1/60,{cube})
+                        local v,w=cube.AssemblyLinearVelocity,cube.AssemblyAngularVelocity
+                        local detail=string.format("%d %g %g: %s %s",i,rate,speed,tostring(v),tostring(w))
+                        -- At low approach speeds only the descending edge can push.
+                        -- Its unit lever and I/m=2/3 give an effective inverse mass of 2.5/m.
+                        local approach=math.abs(rate)-speed
+                        local bounce=if approach*.5>1 then .5 else 0
+                        local kick=(1+bounce)*approach/2.5
+                        local lift=if speed<0 then -speed*.5 else speed+kick
+                        local spin=if speed<0 then -rate*.5 else rate-math.sign(rate)*1.5*kick
+                        assert((v-Vector3.yAxis*lift).Magnitude<.01,detail)
+                        assert((w-Vector3.zAxis*spin).Magnitude<.01,detail)
+                        cube:Destroy()
+                        floor:Destroy()
+                    end
+                end
+            end
+        "#).exec().unwrap();
+    }
+
+    #[test]
     fn single_pitch_mesh_rebound_tracks_normal_velocity_across_the_face() {
         let (lua, _, _) = setup_world(vec![]);
         lua.load(r#"

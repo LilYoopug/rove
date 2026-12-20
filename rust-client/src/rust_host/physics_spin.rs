@@ -2420,24 +2420,17 @@ impl Wall {
             }
         }
         body.ensure_inertia(ctx);
-        if self.face.normal[1] < 1. - 1e-12 && round::rotating_face_support(
-            ctx, body, colliders, surfaces, (self.member, self.collider, self.face), &self.tied,
-        ).is_some() {
+        let first = (self.member, self.collider, self.face);
+        let support = if self.face.normal[1] < 1. - 1e-12 {
+            round::rotating_face_support(ctx, body, colliders, surfaces, first, &self.tied)
+        } else {
+            round::vertical_box_support(ctx, body, colliders, surfaces, first, &self.tied)
+        };
+        if support.is_none() {
+            round::fixed_impulse(ctx, body, colliders, surfaces, first, &self.tied);
+        } else if dot3(body.lin_vel, self.face.normal) <= 1e-8 {
             return;
         }
-        if round::vertical_box_support(
-            ctx, body, colliders, surfaces, (self.member, self.collider, self.face), &self.tied,
-        ).is_some() {
-            return;
-        }
-        round::fixed_impulse(
-            ctx,
-            body,
-            colliders,
-            surfaces,
-            (self.member, self.collider, self.face),
-            &self.tied,
-        );
         if col.shape & precise::MESH != 0 {
             // A grazing rotation can immediately curve back into the same
             // triangle. Leave a small fraction of the touch tolerance so
@@ -2849,6 +2842,17 @@ fn cast_mesh(
     other: Option<Flight>,
     source: Option<&geometry::FixedGeometry>,
 ) -> Result<Option<(f64, summaries::Face)>, ()> {
+    cast_mesh_contact(flight, mesh, limit, other, source, false)
+}
+
+fn cast_mesh_contact(
+    flight: Flight,
+    mesh: &geometry::FixedGeometry,
+    limit: f64,
+    other: Option<Flight>,
+    source: Option<&geometry::FixedGeometry>,
+    check_edges: bool,
+) -> Result<Option<(f64, summaries::Face)>, ()> {
     // With two flights, mesh is local to the first and source belongs to
     // the second. With one, mesh is fixed and source moves with the flight.
     let tip_a = flight.sensor_speed_bound(if other.is_some() {Some(mesh)} else {source});
@@ -2880,16 +2884,32 @@ fn cast_mesh(
             }
         };
         let contact = |point, normal| {
-            let mut face = if let Some(source)=source {
-                box_contact::mesh_pair_face(&source.at_pose(&part),mesh,point,normal)
-            } else {
-                box_contact::mesh_face(&part, mesh, point, normal)
+            // The face solver needs the full patch even when just one edge
+            // closes. Test vertices in world space without moving the centroid.
+            let world_point = |p| if other.is_some() {
+                add3(pose.position, mul_mat_vec(&pose.rotation, p))
+            } else { p };
+            let axis = if other.is_some() {
+                scale3(mul_mat_vec(&pose.rotation, normal), -1.)
+            } else { normal };
+            let mut incoming = false;
+            let mut check = |p| {
+                if check_edges && !incoming {
+                    incoming = dot3(velocity(world_point(p)), axis) < -1e-9;
+                }
             };
+            let mut face = if let Some(source)=source {
+                box_contact::mesh_pair_patch(&source.at_pose(&part),mesh,point,normal,[0.;3],
+                    |offset| check(add3(point,offset)))
+            } else {
+                box_contact::mesh_patch(&part, mesh, point, normal, None, check)
+            };
+            face.point = world_point(face.point);
             if other.is_some() {
-                face.point = add3(pose.position, mul_mat_vec(&pose.rotation, face.point));
                 face.normal = scale3(mul_mat_vec(&pose.rotation, face.normal), -1.);
             }
-            face
+            let closing = (incoming && face.area > 0.) || dot3(velocity(face.point), face.normal) < -1e-9;
+            (face, closing)
         };
         let reach = bound * (limit - time) + 1e-7;
         let spin =
@@ -2924,6 +2944,22 @@ fn cast_mesh(
             return Ok(None);
         };
         if normal == [0.; 3] {
+            // Rewinding a flat pivot drives the opposite edge into the
+            // support. Recover the plane at the actual pose first.
+            if check_edges && time == 0. {
+                let patch = match source {
+                    Some(m) => mesh_pair_contact(&part, m, mesh),
+                    None => owned_mesh_contact(&part, mesh),
+                };
+                if let Some((face, depth)) = patch {
+                    if depth.abs() <= 1e-7 && face.area > 0. {
+                        let (face, closing) = contact(face.point, face.normal);
+                        if closing && dot3(velocity(face.point),face.normal) >= -1e-9 {
+                            return Ok(Some((time, face)));
+                        }
+                    }
+                }
+            }
             // At exact contact the closest points coincide. Recover the
             // incoming normal from a tiny reverse step about the mass center.
             // Never commit the probe pose or rewind the tumble integrator.
@@ -2964,8 +3000,8 @@ fn cast_mesh(
                 };
                 if let Some((_, _, point, normal)) = query.map_err(|_| ())? {
                     if normal != [0.; 3] {
-                        let face = contact(point, normal);
-                        if dot3(velocity(face.point), face.normal) < -1e-9 {
+                        let (face, closing) = contact(point, normal);
+                        if closing {
                             return Ok(Some((time, face)));
                         }
                     }
@@ -2992,9 +3028,8 @@ fn cast_mesh(
             return Err(());
         }
         if distance <= 1e-7 && gap <= 1e-7 {
-            let face = contact(point, normal);
-            let closing = -dot3(velocity(face.point), face.normal);
-            if closing > 1e-9 {
+            let (face, closing) = contact(point, normal);
+            if closing {
                 return Ok(Some((time, face)));
             }
             if time >= limit {
@@ -3032,14 +3067,17 @@ pub(super) fn wall(
             if !round::eligible(body, col, area, excluded) {
                 continue;
             }
+            let supported = body.grounded && (body.floor_index == Some(collider)
+                || body.other_supports.as_ref().is_some_and(|ids| ids.contains(&col.id)));
             let impact = if col.shape & precise::MESH != 0 {
                 let mesh = colliders.scene.mesh(ctx, col).ok_or(())?;
-                cast_mesh(
+                cast_mesh_contact(
                     flight,
                     &mesh,
                     limit,
                     None,
                     body.local_geometry(ctx, id).map(|(_, m)| m),
+                    !supported,
                 )?
             } else {
                 let part = precise::posed(ctx, &col.id, col.shape, col.bounds).ok_or(())?;
@@ -3052,12 +3090,10 @@ pub(super) fn wall(
                     angular: [0.; 3],
                 };
                 if let Some((_, mesh)) = body.local_geometry(ctx, id) {
-                    cast_mesh(flight, mesh, limit, Some(fixed), None)?
+                    cast_mesh_contact(flight, mesh, limit, Some(fixed), None, !supported)?
                 } else {
                     // A support impulse can itself start a pivot. Don't
                     // count that pivot as a second landing on the same tile.
-                    let supported = body.grounded && (body.floor_index == Some(collider)
-                        || body.other_supports.as_ref().is_some_and(|ids| ids.contains(&col.id)));
                     cast(flight, fixed, limit, !supported)?
                 }
             };
