@@ -13475,6 +13475,55 @@ fn orbiting_spring_compresses_and_releases_between_samples() {
 }
 
 #[test]
+fn winched_rope_catches_a_full_anchor_turn_from_rest() {
+    for automatic in [true, false] {
+        let (lua,ctx,sched)=tests::setup_world(Vec::new());
+        lua.load(r#"
+            workspace.Gravity=0
+            cases={}
+            for _,reverse in {false,true} do
+                local base=Instance.new("Part",workspace)
+                base.Anchored,base.CanCollide=true,false
+                base.Position=Vector3.new(0,50,#cases*10)
+                local tip=Instance.new("Part",workspace)
+                tip.CanCollide=false
+                tip.Position=base.Position+Vector3.xAxis*4.25
+                local a,b=Instance.new("Attachment",base),Instance.new("Attachment",tip)
+                a.Position=Vector3.xAxis*.25
+                local c=Instance.new("RopeConstraint",workspace)
+                c.Attachment0,c.Attachment1=if reverse then b else a,if reverse then a else b
+                c.Length,c.Restitution=4.49,.5
+                c.WinchTarget,c.WinchEnabled,c.WinchForce=4,true,tip.AssemblyMass*.06
+                table.insert(cases,{base,tip,c})
+            end
+        "#).exec().unwrap();
+        tests::pump_frames(&lua,&ctx,&sched,5,1./60.);
+        lua.load("for _,t in cases do t[1].AssemblyAngularVelocity=Vector3.zAxis*(120*math.pi) end").exec().unwrap();
+        if automatic {
+            tests::pump_frames(&lua,&ctx,&sched,1,1./60.);
+        } else {
+            lua.load("workspace:StepPhysics(1/60)").exec().unwrap();
+        }
+        lua.load(r#"
+            for _,t in cases do
+                local base,tip,c=unpack(t)
+                -- At t=0 the motor is at target and the pin moves tangentially.
+                -- Both frame endpoints are slack; only the interior crosses.
+                local start=Vector3.xAxis*4.25
+                local theta=math.acos((4.25^2+.25^2-c.Length^2)/(2*4.25*.25))
+                local arm=CFrame.Angles(0,0,theta).RightVector*.25
+                local normal=(start-arm).Unit
+                local w=base.AssemblyAngularVelocity
+                local remaining=1/60-theta/w.Z
+                local v=normal*(1.5*w:Cross(arm):Dot(normal)+.06*remaining)
+                assert((tip.AssemblyLinearVelocity-v).Magnitude<.002,tostring(tip.AssemblyLinearVelocity))
+                assert((tip.Position-base.Position-start-v*remaining).Magnitude<.0001)
+            end
+        "#).exec().unwrap();
+    }
+}
+
+#[test]
 fn rotating_pin_catches_then_releases_a_slack_rope_within_one_sample() {
     for automatic in [true,false] {
         let (lua,ctx,sched)=tests::setup_world(Vec::new());
