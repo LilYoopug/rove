@@ -153,7 +153,7 @@ pub(crate) fn received(
             _ => {}
         }
     }
-    follow_moved_anchored_parts(lua, ctx, &mut authoritative, &mut created)?;
+    follow_moved_roots(lua, ctx, &mut authoritative, &mut created)?;
     if edits.is_empty() && !topology && sockets.is_empty() {
         return Ok(());
     }
@@ -264,29 +264,47 @@ fn joint_offset(ctx: &WorldRef, edge: &crate::rust_host::joint_graph::Edge) -> m
 /// anchored hinge; the door leaf stayed shut and blocked the doorway.
 /// Parts with their own pose in the same receipt, and anchored parts, stay
 /// where they were put.
-fn follow_moved_anchored_parts(
+fn follow_moved_roots(
     lua: &Lua, ctx: &WorldRef, moved: &mut HashSet<String>, created: &mut Vec<String>,
 ) -> mlua::Result<()> {
-    let roots = moved
-        .iter()
-        .filter(|id| anchored(ctx, id))
-        .cloned()
-        .collect::<Vec<_>>();
-    if roots.is_empty() {
+    if moved.is_empty() {
         return Ok(());
     }
     let graph = Graph::build(ctx, Scope::Rigid)?;
+    let mut roots = Vec::new();
+    let mut covered = HashSet::default();
+    let mut members = Vec::new();
+    for id in moved.iter() {
+        if !graph.incident.contains_key(id) { continue; }
+        if anchored(ctx, id) {
+            roots.push(id.clone());
+            continue;
+        }
+        // Free assemblies can receive just their root physics frame. Rank
+        // each connected group once, even if many members were reported.
+        // A correction to a non-root member must not reposition its root.
+        if covered.contains(id.as_str())
+            || graph.connected_into(id, &mut covered, &mut members).is_err()
+            || members.is_empty()
+        {
+            continue;
+        }
+        if let Ok(root) = crate::rust_host::geometry::mass_assembly_root(ctx, &members, id) {
+            if moved.contains(&root) && !anchored(ctx, &root) {
+                roots.push(root);
+            }
+        }
+    }
+    if roots.is_empty() { return Ok(()); }
     // Creation protects a supplied pose, but does not itself move an
     // existing assembly. Register only after selecting moving roots.
     register_created_poses(ctx, &graph, moved, created);
     let mut posed = HashMap::new();
     let mut queue = VecDeque::new();
     for root in roots {
-        if graph.incident.get(&root).is_some_and(|edges| !edges.is_empty()) {
-            if let Ok(pose) = frame(ctx, &root, "CFrame") {
-                posed.insert(root.clone(), pose);
-                queue.push_back(root);
-            }
+        if let Ok(pose) = frame(ctx, &root, "CFrame") {
+            posed.insert(root.clone(), pose);
+            queue.push_back(root);
         }
     }
     let mut writes = Vec::new();
