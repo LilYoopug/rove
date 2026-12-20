@@ -664,6 +664,7 @@ fn prepare_where<'a>(
     let mut masses = HashMap::<String, super::geometry::part_mass_properties::Observation>::new();
     // Retain only touched values, not a second copy of each node's property map.
     let mut state = HashMap::<String, HashMap<String, Option<Cow<'_, Json>>>>::new();
+    let mut angle_sources = HashMap::<&str, &'static str>::new();
     let mut created = HashMap::<&str, Cow<'_, Json>>::new();
     let mut group_nodes = HashMap::new();
     let mut group_parents = HashMap::new();
@@ -871,17 +872,43 @@ fn prepare_where<'a>(
         {
             // A prior receipt may have changed only part of the frame. Seed
             // from the public pose once, then compare each intermediate edit.
-            if !values.contains_key("CFrame") && (received_frame.is_none()
-                || geometry::pose_components(&ctx.borrow(), id, true) != (false, false))
-            {
+            if !values.contains_key("CFrame") {
                 let baseline = if let Some(node) = created.get(id) {
                     node["properties"].get("CFrame").cloned()
+                } else if received_frame.is_some()
+                    && geometry::pose_components(&ctx.borrow(), id, true) == (false, false)
+                {
+                    initial(ctx, id, "CFrame", None)
                 } else {
                     geometry::current_part_frame(&ctx.borrow(), id, true).ok()
                         .map(|cf| super::movement::encode_frame(&cf))
                 };
                 if let Some(cf) = baseline {
                     remember_motion(values, "CFrame", cf);
+                } else if !values.contains_key("Position") {
+                    // No complete pose yet. Keep the components that are
+                    // already readable, including the opposite Euler order.
+                    // Preserve the source order for later reconstruction:
+                    // rounding the other alias to millidegrees loses precision.
+                    for key in ["Position", "Orientation", "Rotation"] {
+                        let value = initial(ctx, id, key, created.get(id).map(Cow::as_ref));
+                        values.insert(key.into(), value.map(Cow::Owned));
+                    }
+                    if let Some(key) = ["Orientation","Rotation"].into_iter()
+                        .filter(|key| values[*key].is_some())
+                        .max_by_key(|key| (world::get_property_revision(ctx,id,key), *key == "Orientation"))
+                    {
+                        angle_sources.insert(id, key);
+                    }
+                    for (key, other) in [("Orientation","Rotation"), ("Rotation","Orientation")] {
+                        if values[other].is_none() {
+                            if let Some(rotation) = values[key].as_deref()
+                                .and_then(|v| geometry::part_angle_rotation(v,key).ok())
+                            {
+                                values.insert(other.into(), Some(Cow::Owned(angle_value(rotation, other))));
+                            }
+                        }
+                    }
                 }
             }
             if received_frame.is_none() {
@@ -891,6 +918,40 @@ fn prepare_where<'a>(
                             changes.push(Change { id: id.to_owned(), key: "CFrame".into(), value: None });
                         }
                         derived_frame = Some(next);
+                    }
+                } else {
+                    // Compare each visible component independently. In
+                    // particular, rotation is readable without a position.
+                    let position = fields.get("Position").copied()
+                        .or_else(|| values.get("Position")?.as_deref())
+                        .and_then(frame_position);
+                    let source = ["Orientation","Rotation"].into_iter()
+                        .find_map(|key| fields.get(key).map(|v| (key,*v)));
+                    let rotation = source.or_else(|| {
+                            let key = *angle_sources.get(id)?;
+                            Some((key, values.get(key)?.as_deref()?))
+                        })
+                        .and_then(|(key,value)| geometry::part_angle_rotation(value,key).ok());
+                    if let Some(rotation) = rotation {
+                        if let Some(position) = position {
+                            let frame = super::cframe::CFrameValue::new(position, rotation);
+                            derived_frame = Some(super::movement::encode_frame(&frame));
+                            changes.push(Change { id: id.to_owned(), key: "CFrame".into(), value: None });
+                        } else {
+                            if let Some((key,_)) = source {
+                                angle_sources.insert(id, key);
+                            }
+                            for key in ["Orientation","Rotation"] {
+                                if fields.contains_key(key) { continue; }
+                                let next = angle_value(rotation,key);
+                                if !values.get(key).and_then(Option::as_deref)
+                                    .is_some_and(|old| property_equal(key,old,&next))
+                                {
+                                    changes.push(Change { id: id.to_owned(), key: key.into(), value: None });
+                                }
+                                values.insert(key.into(), Some(Cow::Owned(next)));
+                            }
+                        }
                     }
                 }
             }
@@ -1143,14 +1204,24 @@ fn prepare_where<'a>(
     receipt
 }
 
+fn angle_value(rotation: [f64; 9], key: &str) -> Json {
+    serde_json::json!({"$vector3":super::movement::part_euler_angles(rotation, key == "Orientation")})
+}
+
+fn frame_position(value: &Json) -> Option<[f64; 3]> {
+    let xyz = value.get("$vector3")?.as_array()?;
+    if xyz.len() != 3 { return None; }
+    let mut position = [0.; 3];
+    for (component, value) in position.iter_mut().zip(xyz) {
+        *component = value.as_f64().filter(|v| v.is_finite() && v.abs() <= f32::MAX as f64)?;
+    }
+    Some(position)
+}
+
 fn edit_frame(previous: &Json, fields: &BTreeMap<&str, &Json>) -> Option<Json> {
     let mut frame = super::movement::cframe_from_json(previous).ok()?;
     if let Some(value) = fields.get("Position") {
-        let xyz = value.get("$vector3")?.as_array()?;
-        if xyz.len() != 3 { return None; }
-        for (component, value) in frame.position.iter_mut().zip(xyz) {
-            *component = value.as_f64().filter(|v| v.is_finite() && v.abs() <= f32::MAX as f64)?;
-        }
+        frame.position = frame_position(value)?;
     }
     for key in ["Orientation", "Rotation"] {
         if let Some(value) = fields.get(key) {
