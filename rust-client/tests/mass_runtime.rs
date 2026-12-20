@@ -180,6 +180,33 @@ fn local_physical_edits_make_mass_property_and_method_agree() {
     }
 }
 #[test]
+fn newer_partial_pose_updates_preserve_the_other_mass_frame_component() {
+    for shared in [false, true] {
+        let mut p = part("p", 10.);
+        p["class_name"] = json!("WedgePart");
+        p["properties"]["Size"] = json!({"$vector3":[2,6,12]});
+        p["properties"]["AssemblyAngularVelocity"] = json!({"$vector3":[0,0,1]});
+        p["properties"]["AssemblyLinearVelocity"] = json!({"$vector3":[0,0,0]});
+        let mut h = Harness::new(shared, vec![p]);
+        let sample = "local p=workspace.p; local c=p.AssemblyCenterOfMass; local v=p:GetVelocityAtPosition(Vector3.zero); return c.X,c.Y,c.Z,v.X,v.Y";
+        assert_eq!(h.run(sample), json!([10.,-1.,2.,-1.,-10.]));
+        h.update("p", json!({"Position":{"$vector3":[20,3,4]}}));
+        assert_eq!(h.run(sample), json!([20.,2.,6.,2.,-20.]));
+        h.update("p", json!({"Orientation":{"$vector3":[90,90,0]}}));
+        assert_eq!(h.run(sample), json!([19.,1.,4.,1.,-19.]));
+        h.update("p", json!({"Rotation":{"$vector3":[90,90,0]}}));
+        assert_eq!(h.run(sample), json!([22.,3.,3.,3.,-22.]));
+        h.update("p", json!({"Position":{"$vector3":[24,5,8]}}));
+        assert_eq!(h.run(sample), json!([26.,5.,7.,5.,-26.]));
+        let torque = "local t=workspace.p:AngularAccelerationToTorque(Vector3.new(1,2,3)); return t.X,t.Y,t.Z";
+        assert_eq!(h.run(torque), json!([-264.,1440.,1656.]));
+        h.update("p", json!({"CFrame":frame(30.)}));
+        assert_eq!(h.run(sample), json!([30.,-1.,2.,-1.,-30.]));
+        assert_eq!(h.run(torque), json!([720.,768.,216.]));
+    }
+}
+
+#[test]
 fn received_primitives_derive_mass_and_follow_received_size_and_density() {
     for shared in [false, true] {
         let mut h = Harness::new(shared, vec![part("p", 0.)]);
