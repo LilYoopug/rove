@@ -7865,7 +7865,7 @@ fn set_property_value_watched(
             ctx.borrow_mut().rocket_arrivals.remove(id);
         }
         if matches!(key, "Attachment0" | "Attachment1" | "Enabled" | "Mode" | "RelativeTo"
-            | "ReactionForceEnabled" | "ReactionTorqueEnabled")
+            | "ReactionForceEnabled" | "ReactionTorqueEnabled" | "IsKinematic")
         {
             super::frame_phases::local_physics::binding_changed(lua, ctx, id, key);
         }

@@ -30,6 +30,10 @@ impl Reading {
         // changing either socket property. A load belongs to the binding
         // that produced it, not to the newly selected reference.
         let Some(class) = w.nodes.class_name(id) else { return false };
+        // Kinematic animation links leave the force solver entirely.
+        if class == "AnimationConstraint" && !animation::Drive::enabled(ctx, id) {
+            return false;
+        }
         if joint_graph::single_endpoint(&w, id, class)
             .is_ok_and(|single| single != self.second.is_none())
         {
@@ -164,7 +168,7 @@ pub(super) fn retire_internal(ctx: &world::WorldRef, state: &mut LocalPhysicsSta
     }
     let topology = joint_graph::Graph::topology_mark(ctx);
     if state.load_topology == Some(topology) { return; }
-    let mut pins = WakePins::default();
+    let pins = WakePins::default();
     state.loads.retain(|id, reading| {
         let Some(other) = reading.second.as_deref() else { return true };
         // These drives only use the other attachment as a coordinate frame.
@@ -318,6 +322,7 @@ pub(in crate::rust_host) fn received_bindings(lua: &Lua, ctx: &world::WorldRef, 
         let class = w.nodes.class_name(id).unwrap_or_default();
         let number = |v: &Json| v.as_i64().or_else(|| v["$enum"]["value"].as_i64());
         let switched = match class {
+            "AnimationConstraint" => field("IsKinematic") == Some(&Json::Bool(true)),
             "LinearVelocity" | "AngularVelocity" | "VectorForce" | "Torque" =>
                 field("RelativeTo").and_then(number).is_some_and(|v| (v == 1) != reading.second.is_some()),
             "AlignPosition" | "AlignOrientation" =>
