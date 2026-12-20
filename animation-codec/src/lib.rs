@@ -442,7 +442,7 @@ fn before_jump(t: f64) -> f64 {
     (t as f32).next_down() as f64
 }
 
-pub fn guard_jumps(times: &mut Vec<f64>, mut jumps: Vec<f64>, budget: usize,
+fn guard_jumps(times: &mut Vec<f64>, mut jumps: Vec<f64>, budget: usize,
     mixed: impl Fn(f64) -> bool) {
     if jumps.is_empty() || times.len() >= budget { return; }
     jumps.sort_unstable_by(f64::total_cmp);
@@ -966,13 +966,14 @@ mod curves {
 
     #[cfg(test)]
     fn preview_times(times: Vec<f64>, length: f64, budget: usize) -> Result<Vec<f64>, &'static str> {
-        curve_preview_times(times, length, budget, Vec::new(), vec![(0.,length)])
+        curve_preview_times(times, length, budget, Vec::new(), vec![(0.,length)], Vec::new(), |_| false)
     }
 
     /// Length here is the end of motion, not the clip. Required times may
     /// extend beyond it; keep those events without sampling the held pose.
     pub fn curve_preview_times(mut times: Vec<f64>, length: f64, budget: usize, mut required: Vec<f64>,
-        mut spans: Vec<(f64,f64)>) -> Result<Vec<f64>, &'static str> {
+        mut spans: Vec<(f64,f64)>, jumps: Vec<f64>, mixed: impl Fn(f64) -> bool,
+    ) -> Result<Vec<f64>, &'static str> {
         times.push(0.);
         times.push(length);
         times.extend_from_slice(&required);
@@ -997,6 +998,10 @@ mod curves {
             times.extend(required);
             times.sort_unstable_by(f64::total_cmp);
         } else {
+            // Preserve discontinuities before spending spare frames on the
+            // smooth grid. Never displace an authored key or a marker for one.
+            guard_jumps(&mut times, jumps, budget, mixed);
+            if times.len() == budget { return Ok(times); }
             // Curves hold their endpoint values outside the authored range.
             // Merge overlapping channels so a dense rig gets just one grid.
             spans.sort_unstable_by(|a,b| a.0.total_cmp(&b.0));
@@ -1027,6 +1032,17 @@ mod curves {
             times.dedup();
         }
         Ok(times)
+    }
+
+    #[test]
+    fn mixed_jumps_take_priority_over_grid_but_not_authored_times() {
+        let sample = |budget| curve_preview_times(
+            vec![0., 0.25, 1.], 1., budget, vec![0.75, 2.],
+            vec![(0., 1.)], vec![1., 1.], |_| true,
+        ).unwrap();
+        assert_eq!(sample(5), [0., 0.25, 0.75, 1., 2.]);
+        assert_eq!(sample(6), [0., 0.25, 0.75, before_jump(1.), 1., 2.]);
+        assert_eq!(sample(7), [0., 0.25, 0.5, 0.75, before_jump(1.), 1., 2.]);
     }
 
     #[test]
@@ -1102,8 +1118,8 @@ mod curves {
         }
         let mut required: Vec<_> = markers.iter().map(|m| m.0).collect();
         required.push(length);
-        let mut times = curve_preview_times(times, sampled_end, budget, required, spans)?;
-        guard_jumps(&mut times, jumps, budget, |at| channels.iter().any(|c| c.motion(at).mixed_jump()));
+        let times = curve_preview_times(times, sampled_end, budget, required, spans, jumps,
+            |at| channels.iter().any(|c| c.motion(at).mixed_jump()))?;
         let mut markers = markers.into_iter().peekable();
         let frames: Vec<Value> = times
             .iter()

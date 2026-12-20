@@ -525,10 +525,9 @@ pub(in crate::rust_host) fn animation_frames(
     ).map_err(|_| err("curve animation exceeds preview limits"))?;
     let motion_end = times.iter().copied().fold(0., f64::max);
     let required = markers.iter().map(|m| m.0).chain([duration]).collect();
-    let mut times = animation_codec::curve_preview_times(times, motion_end, budget, required, spans)
+    let times = animation_codec::curve_preview_times(times, motion_end, budget, required, spans, jumps,
+        |at| joints.iter().any(|(_,j)| j.motion(at).mixed_jump()))
         .map_err(|_| err("curve animation exceeds preview limits"))?;
-    animation_codec::guard_jumps(&mut times, jumps, budget,
-        |at| joints.iter().any(|(_,j)| j.motion(at).mixed_jump()));
     markers.sort_by(|a, b| a.0.total_cmp(&b.0));
     let mut markers = markers.into_iter().peekable();
     let mut frames = Vec::with_capacity(times.len());
