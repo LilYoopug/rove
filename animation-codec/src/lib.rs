@@ -751,9 +751,34 @@ mod curves {
             {
                 return None;
             }
-            keys.push(RotationKey { time, mode, quaternion: q.map(|v| v/norm), left, right });
+            // Match CFrame's matrix-to-quaternion sign convention. At a
+            // half turn the dot product is zero, so shortest-arc selection
+            // alone cannot resolve opposite encodings of the same key.
+            let mut quaternion = q.map(|v| v/norm);
+            let [x,y,z,w] = quaternion.map(f64::abs);
+            let pivot = if w > 0.5 { 3 } else if x >= y && x >= z { 0 }
+                else if y >= z { 1 } else { 2 };
+            if quaternion[pivot] < 0. {
+                quaternion = quaternion.map(|v| -v);
+            }
+            keys.push(RotationKey { time, mode, quaternion, left, right });
         }
         Some(keys)
+    }
+
+    #[test]
+    fn rotation_preview_is_sign_independent_at_half_turns_and_keeps_tiny_turns() {
+        let midpoint = |y: f32, w: f32| {
+            let mut bytes = vec![1,0,0,0,2,0,0,0];
+            for (axis,scalar) in [(0f32,1f32),(y,w)] {
+                bytes.push(13);
+                for v in [0.,axis,0.,scalar,0.,0.] { bytes.extend(v.to_le_bytes()); }
+            }
+            for word in [1u32,2,0,2400] { bytes.extend(word.to_le_bytes()); }
+            sample_rotation(&decode_rotation_keys(&bytes).unwrap(), 0.5)[2]
+        };
+        assert!((midpoint(-1.,0.) - midpoint(1.,0.)).abs() < 1e-12);
+        assert!((midpoint(1e-10,1.) - 1e-10).abs() < 1e-16);
     }
 
     fn sample_rotation(keys: &[RotationKey], time: f64) -> [f64; 9] {
@@ -767,12 +792,18 @@ mod curves {
                 t*t*(3.-2.*t) + dt*t*(1.-t)*((1.-t)*a.right - t*b.left)
             };
             let dot = (0..4).map(|i| q[i]*b.quaternion[i]).sum::<f64>();
-            let angle = dot.abs().min(1.).acos();
-            if angle > 1e-8 {
-                let u = ((1.-alpha)*angle).sin()/angle.sin();
-                let v = (alpha*angle).sin()/angle.sin() * if dot < 0. { -1. } else { 1. };
-                q = std::array::from_fn(|i| u*q[i] + v*b.quaternion[i]);
-            }
+            let d = dot.abs().min(1.);
+            let sine = (1. - d*d).sqrt();
+            let (u,v) = if sine > 1e-8 {
+                let angle = sine.atan2(d);
+                (((1.-alpha)*angle).sin()/sine, (alpha*angle).sin()/sine)
+            } else {
+                (1.-alpha, alpha)
+            };
+            let v = if dot < 0. { -v } else { v };
+            let blended: [f64;4] = std::array::from_fn(|i| u*q[i] + v*b.quaternion[i]);
+            let norm = blended.iter().map(|v| v*v).sum::<f64>().sqrt();
+            if norm > 0. { q = blended.map(|v| v/norm); }
         }
         let [x,y,z,w] = q;
         [1.-2.*(y*y+z*z), 2.*(x*y-z*w), 2.*(x*z+y*w),
