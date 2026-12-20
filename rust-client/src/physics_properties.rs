@@ -118,6 +118,12 @@ pub fn frame(view: &WorldView, id: &str) -> Option<Value> {
 // Match the projected script pose: creation is the implicit revision and
 // only a strictly newer physics receipt supersedes an explicit CFrame.
 pub(crate) fn node_frame(node: &rove_client_core::world::ReadOnlyNode) -> Option<Value> {
+    node_frame_source(node, true).map(|(frame, _)| frame)
+}
+
+// The flag identifies a reliable position, independent of which update
+// supplied the axes. Rewind can request the last non-physics pose alone.
+pub(crate) fn node_frame_source(node: &ReadOnlyNode, include_pv: bool) -> Option<(Value, bool)> {
     let created = node.created_sequence().unwrap_or(0);
     let revision = |key| node.metadata_u64("property_revisions", key).unwrap_or(created);
     let keys = if revision("ReplicationPV") > revision("CFrame") {
@@ -126,6 +132,7 @@ pub(crate) fn node_frame(node: &rove_client_core::world::ReadOnlyNode) -> Option
         ["CFrame", "ReplicationPV"]
     };
     let base = keys.into_iter().find_map(|key| {
+        if !include_pv && key == "ReplicationPV" { return None; }
         let mut value = node.property(key)?;
         if let Value::Object(map) = &mut value {
             if let Some(frame) = map.remove("$cframe") { value = frame; }
@@ -140,6 +147,7 @@ pub(crate) fn node_frame(node: &rove_client_core::world::ReadOnlyNode) -> Option
     let newer = |key| node.has_property(key)
         && base.as_ref().is_none_or(|(source, _)| revision(key) > revision(source));
     let moved = newer("Position");
+    let reliable = moved || matches!(base, Some(("CFrame", _)));
     let angles = node.latest_key("Orientation", "Rotation");
     let turned = newer(angles);
     let mut frame = match base {
@@ -159,7 +167,7 @@ pub(crate) fn node_frame(node: &rove_client_core::world::ReadOnlyNode) -> Option
         fields.remove("packed_rotation");
         frame["rotation"] = serde_json::json!(crate::movement_math::orthonormal_rotation(rotation));
     }
-    Some(frame)
+    Some((frame, reliable))
 }
 
 pub fn name_is(view: &WorldView, id: &str, expected: &str) -> bool {

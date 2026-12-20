@@ -1789,21 +1789,8 @@ fn received_instance_key(id: &str) -> Option<u64> {
     Some((scope.parse::<u64>().ok()? << 32) | index.parse::<u64>().ok()?)
 }
 
-fn extract_frame_value(v: serde_json::Value) -> Option<serde_json::Value> {
-    let has_pos = received_vector_ref(v.get("$cframe").unwrap_or(&v).get("position")).is_some();
-    if !has_pos {
-        return None;
-    }
-    Some(match v {
-        serde_json::Value::Object(mut map) => map
-            .remove("$cframe")
-            .unwrap_or(serde_json::Value::Object(map)),
-        other => other,
-    })
-}
-
 fn read_node_cframe(node: &ReadOnlyNode) -> Option<([f64; 3], Option<[f64; 9]>)> {
-    let frame = extract_frame_value(node.property("CFrame")?)?;
+    let (frame, _) = received::node_frame_source(node, false)?;
     let position = received_vector_ref(frame.get("position"))?;
     let rotation = parse_frame_rotation_for_character(&frame);
     Some((position, rotation))
@@ -1813,14 +1800,6 @@ fn read_node_assembly_linear_velocity(node: &ReadOnlyNode) -> Option<[f64; 3]> {
     node.property_vec3("AssemblyLinearVelocity")
         .filter(|v| v.iter().all(|n| n.is_finite()))
         .or_else(|| received_vector(node.property("AssemblyLinearVelocity")))
-}
-
-fn read_node_frame_source(node: &ReadOnlyNode) -> Option<(serde_json::Value, bool)> {
-    let key = node.latest_key("CFrame", "ReplicationPV");
-    let other = if key == "CFrame" { "ReplicationPV" } else { "CFrame" };
-    let read = |name: &str| extract_frame_value(node.property(name)?)
-        .map(|frame| (frame, name == "CFrame"));
-    read(key).or_else(|| read(other))
 }
 
 /// Surface reads do not need velocities or other packet metadata.
@@ -1836,7 +1815,7 @@ fn read_surface_pose(node: &ReadOnlyNode) -> Option<([f64; 3], [f64; 9])> {
 }
 
 fn read_node_frame(node: &ReadOnlyNode) -> Option<serde_json::Value> {
-    read_node_frame_source(node).map(|(frame, _)| frame)
+    received::node_frame(node)
 }
 
 fn read_node_bool_with_default(view: &WorldView, node: &ReadOnlyNode, key: &str) -> Option<bool> {
@@ -2107,7 +2086,7 @@ fn resolve_snapshot_parts(
     named_root(&mut root, "UpperTorso");
     let root = root?;
     let root_node = view.read_only_node(&root)?;
-    let (frame, cframe_won) = read_node_frame_source(&root_node)?;
+    let (frame, cframe_won) = received::node_frame_source(&root_node, true)?;
     let position = received_vector_ref(frame.get("position"))?;
     let received_rotation = parse_frame_rotation_for_character(&frame);
     let mut half_size = read_node_vec3_with_default(view, &root_node, "Size")?.map(|v| v / 2.0);
@@ -2153,9 +2132,9 @@ fn resolve_snapshot_parts(
     // a discarded movement packet's speed onto a reliable teleport.
     let packet_velocity = || crate::owned_part_poses::packet_component(&frame, 0).ok();
     let explicit_velocity = || read_node_assembly_linear_velocity(&root_node);
-    let velocity = if !cframe_won
-        && root_node.latest_key("AssemblyLinearVelocity", "ReplicationPV") == "ReplicationPV"
-    {
+    let velocity = if cframe_won {
+        explicit_velocity()
+    } else if root_node.latest_key("AssemblyLinearVelocity", "ReplicationPV") == "ReplicationPV" {
         packet_velocity().or_else(explicit_velocity)
     } else {
         explicit_velocity().or_else(packet_velocity)
@@ -2213,6 +2192,7 @@ fn resolve_snapshot_parts(
     let reliable_pose_revision = root_node
         .metadata_u64("property_revisions", "CFrame")
         .unwrap_or(0)
+        .max(root_node.metadata_u64("property_revisions", "Position").unwrap_or(0))
         .max(root_node.created_sequence().unwrap_or(0));
     let pose_revision = if server_authority.is_some_and(|flag| flag.value) {
         reliable_pose_revision
@@ -4771,7 +4751,8 @@ impl LocalPrediction {
                     changed = true;
                 }
                 Some("set") => {
-                    let has_cframe = action["fields"].get("CFrame").is_some();
+                    let has_cframe = action["fields"].get("CFrame").is_some()
+                        || action["fields"].get("Position").is_some();
                     let has_pv = action["fields"].get("ReplicationPV").is_some();
                     if has_cframe || has_pv {
                         changed = true;
@@ -5212,7 +5193,7 @@ impl LocalPrediction {
                 streaming_region_confirmed,
                 Some(&humanoid),
                 char_children,
-                |char_str, root_str, received_center, received_rotation, is_server_authority, pose_revision| {
+                |char_str, root_str, received_center, _, is_server_authority, pose_revision| {
                     let char_key = received_instance_key(char_str).unwrap_or(u64::MAX);
                     let root_key = received_instance_key(root_str).unwrap_or(u64::MAX);
                     let terrain_floor_stale = terrain_voxels_received
@@ -5231,10 +5212,9 @@ impl LocalPrediction {
                                     || entry.root_part_id != root_key
                                     || entry.received_center != received_center
                             }),
-                            Some((prev_center, prev_rot, prev_rev)) => {
+                            Some((prev_center, _, prev_rev)) => {
                                 !is_server_authority
-                                    && (prev_center, prev_rot, prev_rev)
-                                        != (received_center, received_rotation, received_pose_revision)
+                                    && (prev_center, prev_rev) != (received_center, received_pose_revision)
                             }
                         };
                     if !pose_changed {
@@ -5496,7 +5476,10 @@ impl LocalPrediction {
                 simulator.state.half_size = snapshot.body.half_size;
             }
             Some(simulator) if simulator.binding() == snapshot.evidence.binding => {
-                if self.last_received_pose != Some(received_pose)
+                // A turn without a position receipt must not rewind the
+                // character to the last observed center. Apply axes below.
+                if self.last_received_pose.is_none_or(|(center, _, revision)|
+                    center != received_pose.0 || revision != received_pose.2)
                     && snapshot.revision > simulator.received_revision()
                 {
                     *self.resets.entry("reconciled").or_default() += 1;
@@ -7946,6 +7929,40 @@ mod tests {
     }
 
     #[test]
+    fn split_character_turn_keeps_motion_and_position_receipts_correct_it() {
+        use serde_json::json;
+        let mut world = received_world(7.);
+        let parents = test_parents();
+        let mut p = LocalPrediction::default();
+        let intent = json!({"sequence":1,"kind":"Move","instance_id":"1:5",
+            "vector":[1,0,0],"relative_to_camera":false});
+        p.advance(&world.view(),&parents,"1:2",42,7,true,&[intent],1.).unwrap();
+        let first = p.advance(&world.view(),&parents,"1:2",42,7,true,&[],1.05).unwrap().unwrap();
+        assert!(first.position[0] > 0.6);
+        let builds = p.collider_builds;
+        for (seq,fields) in [
+            (11,json!({"Orientation":[0,90,0]})),
+            (12,json!({"Position":{"$vector3":[5,2,0]}})),
+            (13,json!({"Position":[5,2,0]})),
+        ] {
+            let actions = json!([{"kind":"set","sequence":seq,"id":"1:6","fields":fields}]);
+            world.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":actions})).unwrap();
+            p.observe_replication(&make_session_record(131,seq,actions));
+            let frame = p.advance(&world.view(),&parents,"1:2",42,7,true,&[],
+                1.05 + (seq-10) as f64 * 0.05).unwrap().unwrap();
+            assert_eq!(p.last_received_pose.unwrap().1, Some([0.,0.,1.,0.,1.,0.,-1.,0.,0.]));
+            if seq == 11 {
+                assert!(frame.position[0] > first.position[0]+0.6);
+                assert!(!p.resets.contains_key("reconciled"));
+                assert_eq!(p.collider_builds, builds);
+            } else {
+                assert_eq!(p.last_received_pose.unwrap().0, [5.,2.,0.]);
+                assert_eq!(p.resets["reconciled"],seq-11);
+            }
+        }
+    }
+
+    #[test]
     fn character_receipts_choose_current_velocity_and_reliable_pose_on_ties() {
         use serde_json::json;
         let mut world = received_world(7.);
@@ -7959,6 +7976,8 @@ mod tests {
                 "AssemblyLinearVelocity":[7,0,0]}), 5., 7.),
             (15, json!({"ReplicationPV":{"position":[6,2,0],"rotation":1,
                 "packed_velocities":[[32,0x7ff00000u32],null]}}), 6., 2.),
+            (16, json!({"Rotation":[0,90,0]}), 6., 2.),
+            (17, json!({"Position":[7,2,0]}), 7., 7.),
         ] {
             world.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":[
                 {"kind":"set","sequence":seq,"id":"1:6","fields":fields}
