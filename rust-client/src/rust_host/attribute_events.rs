@@ -104,10 +104,11 @@ pub(super) fn prepare_for_actor(
 
 /// Compare final snapshot values only for surviving listeners. A single-key
 /// listener must not force materialization of a projected instance's full map.
-pub(super) fn prepare_snapshot(
+pub(super) fn supplement_snapshot(
     lua: &Lua, ctx: &WorldRef, actor: &world::World, root: &world::World,
     listened: &std::collections::HashSet<std::sync::Arc<str>>,
-) -> Receipt {
+    receipt: &mut Receipt, after_rows: usize,
+) {
     let mut changes = Vec::new();
     for id in listened {
         if actor.nodes.same_entry(id, &root.nodes) { continue; }
@@ -135,12 +136,16 @@ pub(super) fn prepare_snapshot(
             });
         }
     }
-    let mut receipt = Receipt::default();
+    // Preserve every intermediate write from the journal. Only add keys
+    // that changed independently in the snapshot, after all explicit rows.
+    if !changes.is_empty() && !receipt.0.is_empty() {
+        let covered: std::collections::HashSet<_> = receipt.0.values().flatten().collect();
+        changes.retain(|change| !covered.contains(change));
+    }
     if !changes.is_empty() {
         changes.sort_unstable();
-        receipt.0.insert(0, changes);
+        receipt.0.insert(after_rows, changes);
     }
-    receipt
 }
 
 pub(super) fn prepare_received(ctx: &WorldRef, actions: &[Json], previous: Option<u64>,

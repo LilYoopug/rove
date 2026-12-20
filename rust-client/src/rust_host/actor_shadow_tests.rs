@@ -1264,6 +1264,34 @@ fn actor_live_collections_follow_each_root_sync_without_a_frame() {
 }
 
 #[test]
+fn actor_merges_snapshot_attributes_with_partial_journals_once() {
+    for mixed in [false, true] {
+        let (lua, root, alua, actor) = setup_worlds();
+        world::sync_actor_fork_with_lua(&alua, &actor, &root, &[]).unwrap();
+        alua.load(r#"
+            events = ""
+            local p = workspace.Part
+            p.AttributeChanged:Connect(function(key) events ..= key end)
+            p:GetAttributeChangedSignal("Score"):Connect(function() events ..= "!" end)
+        "#).exec().unwrap();
+        root.borrow_mut().apply_delta(&json!({"version":1,"delta":true,"sequence":1,"actions":[
+            {"sequence":1,"kind":"set","id":"part","fields":{},"attribute_snapshot":{
+                "attributes_known":true,"attributes":{"Score":7}}}
+        ]}), None).unwrap();
+        root.borrow_mut().effects.clear();
+        lua.load("local p=workspace.Part; p:SetAttribute('A',1); p:SetAttribute('A',2)").exec().unwrap();
+        if mixed { lua.load("workspace.Part.Anchored=true").exec().unwrap(); }
+        let rows = actor_journal(&root);
+        world::sync_actor_fork_with_lua(&alua, &actor, &root, &rows).unwrap();
+        world::sync_actor_fork_with_lua(&alua, &actor, &root, &[]).unwrap();
+        let queue = alua.app_data_ref::<scheduler::SchedulerRef>().unwrap().clone();
+        let step = scheduler::step(&alua, &queue, Instant::now(), Duration::from_secs(1));
+        assert!(step.errors.is_empty(), "{:?}", step.errors);
+        assert_eq!(alua.globals().get::<String>("events").unwrap(), "AAScore!", "mixed={mixed}");
+    }
+}
+
+#[test]
 fn actor_attribute_journal_preserves_other_snapshot_notifications() {
     let (lua, root, alua, actor) = setup_worlds();
     world::sync_actor_fork_with_lua(&alua, &actor, &root, &[]).unwrap();
