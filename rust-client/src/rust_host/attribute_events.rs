@@ -107,9 +107,17 @@ pub(super) fn prepare_for_actor(
 pub(super) fn supplement_snapshot(
     lua: &Lua, ctx: &WorldRef, actor: &world::World, root: &world::World,
     listened: &std::collections::HashSet<std::sync::Arc<str>>,
-    receipt: &mut Receipt, after_rows: usize,
+    receipt: &mut Receipt, rows: &[Json],
 ) {
     let mut changes = Vec::new();
+    // Use the last emitted value, not just the key's presence. A partial
+    // journal can stop at B while the committed snapshot went A -> B -> A.
+    let mut last = HashMap::<(&str, &str), usize>::new();
+    for (&index, events) in &receipt.0 {
+        for (id, key) in events {
+            last.entry((id, key)).and_modify(|i| *i = (*i).max(index)).or_insert(index);
+        }
+    }
     for id in listened {
         if actor.nodes.same_entry(id, &root.nodes) { continue; }
         let Some(class) = actor.nodes.live_class_name(id) else { continue };
@@ -117,7 +125,7 @@ pub(super) fn supplement_snapshot(
         let all = super::signals::attribute_interest(lua, ctx, id, |key| {
             let read = |w: &world::World| w.nodes.attribute(id, key)
                 .or_else(|| (w.nodes.attributes_known(id) == Some(true)).then_some(Json::Null));
-            if !equal(read(actor).as_ref(), read(root).as_ref()) {
+            if !last.contains_key(&(id.as_ref(), key)) && !equal(read(actor).as_ref(), read(root).as_ref()) {
                 changes.push((id.to_string(), key.to_owned()));
             }
         });
@@ -126,6 +134,7 @@ pub(super) fn supplement_snapshot(
                 root.nodes.with_node(id, |after| {
                     let names: BTreeSet<_> = before.attributes.keys().chain(after.attributes.keys()).collect();
                     for name in names {
+                        if last.contains_key(&(id.as_ref(), name.as_str())) { continue; }
                         let old = before.attributes.get(name).or(before.attributes_known.then_some(&Json::Null));
                         let new = after.attributes.get(name).or(after.attributes_known.then_some(&Json::Null));
                         if !equal(old, new) {
@@ -136,15 +145,27 @@ pub(super) fn supplement_snapshot(
             });
         }
     }
-    // Preserve every intermediate write from the journal. Only add keys
-    // that changed independently in the snapshot, after all explicit rows.
-    if !changes.is_empty() && !receipt.0.is_empty() {
-        let covered: std::collections::HashSet<_> = receipt.0.values().flatten().collect();
-        changes.retain(|change| !covered.contains(change));
+    for ((id, key), index) in last {
+        let Some(class) = actor.nodes.live_class_name(id) else { continue };
+        if root.nodes.live_class_name(id) != Some(class) { continue; }
+        let row = &rows[index];
+        let reported = if row["kind"] != "attribute" {
+            let snapshot = &row["attribute_snapshot"];
+            snapshot["attributes"].get(key).or((snapshot["attributes_known"] == true).then_some(&Json::Null))
+        } else if let Some(update) = row.get("attribute_update") {
+            update.get("value").filter(|_| update["known"] == true)
+        } else {
+            row.get("value")
+        };
+        let final_value = root.nodes.attribute(id, key)
+            .or_else(|| (root.nodes.attributes_known(id) == Some(true)).then_some(Json::Null));
+        if !equal(reported, final_value.as_ref()) {
+            changes.push((id.to_owned(), key.to_owned()));
+        }
     }
     if !changes.is_empty() {
         changes.sort_unstable();
-        receipt.0.insert(after_rows, changes);
+        receipt.0.insert(rows.len(), changes);
     }
 }
 

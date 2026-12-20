@@ -1264,6 +1264,36 @@ fn actor_live_collections_follow_each_root_sync_without_a_frame() {
 }
 
 #[test]
+fn actor_partial_attribute_updates_compare_the_last_reported_value() {
+    let (lua, root, alua, actor) = setup_worlds();
+    world::sync_actor_fork_with_lua(&alua, &actor, &root, &[]).unwrap();
+    alua.load(r#"
+        seen = 0
+        workspace.Part:GetAttributeChangedSignal("Score"):Connect(function() seen += 1 end)
+    "#).exec().unwrap();
+    let queue = alua.app_data_ref::<scheduler::SchedulerRef>().unwrap().clone();
+    for (writes, reported, expected) in [
+        ("1, 2, 3", 2, 3),
+        ("4, 3", 1, 5),
+        ("5, 6", 2, 7),
+        ("7, false", 1, 9),
+    ] {
+        root.borrow_mut().effects.clear();
+        lua.load(format!(r#"
+            for _, value in {{{writes}}} do
+                workspace.Part:SetAttribute("Score", value or nil)
+            end
+        "#)).exec().unwrap();
+        let rows = actor_journal(&root);
+        world::sync_actor_fork_with_lua(&alua, &actor, &root, &rows[..reported]).unwrap();
+        world::sync_actor_fork_with_lua(&alua, &actor, &root, &[]).unwrap();
+        let step = scheduler::step(&alua, &queue, Instant::now(), Duration::from_secs(1));
+        assert!(step.errors.is_empty(), "{:?}", step.errors);
+        assert_eq!(alua.globals().get::<i32>("seen").unwrap(), expected, "{writes}");
+    }
+}
+
+#[test]
 fn actor_partial_hierarchy_journal_finishes_from_last_reported_parent() {
     let (_, root, alua, actor) = setup_worlds();
     world::sync_actor_fork_with_lua(&alua, &actor, &root, &[]).unwrap();

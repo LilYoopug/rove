@@ -3973,6 +3973,7 @@ pub fn sync_actor_fork_with_lua(
     let attributes_only = !journal.is_empty() && journal.iter().all(|row| row["kind"] == "attribute");
     let row_count = journal.len();
     let mut attribute_events = super::attribute_events::prepare_for_actor(lua, actor_world, journal, &listened);
+    let attribute_rows = journal;
     let journal = if attributes_only { &[][..] } else { journal };
     let mut player_events = super::player_lifecycle::prepare(lua, actor_world, journal, None, None,
         &EarlyFields::default(), root_world.borrow().services.get("Players").map(String::as_str));
@@ -3994,7 +3995,7 @@ pub fn sync_actor_fork_with_lua(
             actor.nodes.epoch(), actor.node_order.len()));
         if changed {
             super::attribute_events::supplement_snapshot(
-                lua, actor_world, &actor, &root, &listened, &mut attribute_events, row_count,
+                lua, actor_world, &actor, &root, &listened, &mut attribute_events, attribute_rows,
             );
             property_snapshot = Some(super::property_events::Snapshot::capture(
                 lua, actor_world, &actor, &root, &listened,
