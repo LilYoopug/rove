@@ -1969,13 +1969,39 @@ fn make_joints(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::R
         targets.extend(world::descendants(ctx,id).into_iter()
             .filter(|part| world::is_a(ctx,part,"BasePart")));
     }
-    if targets.is_empty() { return Ok(MultiValue::new()); }
-    let pairs = geometry::surface_joints::contacts(ctx, &targets, filter.as_ref());
-    if pairs.is_empty() { return Ok(MultiValue::new()); }
+    attach_surfaces(lua, ctx, &root, &targets, filter.as_ref(), false)?;
+    Ok(MultiValue::new())
+}
+
+pub(super) fn join_outside_surfaces(
+    lua: &Lua, ctx: &WorldRef, ws: Value, parts: mlua::Table,
+) -> mlua::Result<()> {
+    let root = world::instance_id_in(&ws, ctx)
+        .filter(|id| world::is_a(ctx, id, "Workspace"))
+        .ok_or_else(|| err("Expected Workspace"))?;
+    let mut targets = HashSet::new();
+    for part in parts.sequence_values::<Value>() {
+        let id = world::instance_id_in(&part?, ctx).ok_or_else(|| err("Expected local part"))?;
+        if world_root(ctx, &id).as_ref() == Some(&root)
+            && ctx.borrow().nodes.server_owned(&id) == Some(false) {
+            targets.insert(id);
+        }
+    }
+    attach_surfaces(lua, ctx, &root, &targets, None, true)
+}
+
+fn attach_surfaces(
+    lua: &Lua, ctx: &WorldRef, root: &str, targets: &HashSet<String>,
+    filter: Option<&HashSet<String>>, outsiders_only: bool,
+) -> mlua::Result<()> {
+    if targets.is_empty() { return Ok(()); }
+    let pairs = geometry::surface_joints::contacts(ctx, targets, filter, outsiders_only);
+    if pairs.is_empty() { return Ok(()); }
     let graph = Graph::build(ctx,Scope::All)?;
     for pair in pairs {
         let (a,b) = (&pair.a,&pair.b);
-        if [a,b].iter().any(|part| world_root(ctx,part).as_ref()!=Some(&root)) { continue; }
+        if [a,b].iter().any(|part| world_root(ctx,part).as_deref()!=Some(root)
+            || (outsiders_only && ctx.borrow().nodes.server_owned(part) != Some(false))) { continue; }
         if graph.incident.get(a.as_str()).into_iter().flatten().any(|&i| {
             let edge = &graph.edges[i];
             edge.connected && breakable_joint_class(&edge.class)
@@ -1988,7 +2014,7 @@ fn make_joints(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::R
             world::set_property(lua,ctx,&jid,key,value)?;
         }
     }
-    Ok(MultiValue::new())
+    Ok(())
 }
 
 pub(crate) fn install(ctx: &WorldRef) {

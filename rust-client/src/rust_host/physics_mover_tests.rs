@@ -11223,6 +11223,56 @@ fn make_joints_wedge_back_and_part_hinge_exclude_nonplanar_contacts() {
 }
 
 #[test]
+fn outsider_surface_motor_drives_only_the_external_part() {
+    run(r#"
+        local q=body(2)
+        local other=body(-2)
+        p.Anchored=true
+        p.LeftSurface=Enum.SurfaceType.Weld
+        p.RightSurface=Enum.SurfaceType.Motor
+        p.RightSurfaceInput=Enum.InputType.Constant
+        p.RightParamB=.1
+        q.Shape=Enum.PartType.Cylinder
+        local selection={p,other}
+        workspace:JoinToOutsiders(selection,Enum.JointCreationMode.Surface)
+        workspace:JoinToOutsiders(selection,Enum.JointCreationMode.Surface)
+        assert(#p:GetJoints()==1 and #other:GetJoints()==0)
+        local j=p:GetJoints()[1]
+        assert(j:IsA("RotateV") and j.Part0==p and j.Part1==q)
+        step()
+        near(q.AssemblyAngularVelocity,v(6,0,0))
+        workspace:UnjoinFromOutsiders(selection)
+        assert(#q:GetJoints()==0)
+    "#);
+}
+
+#[test]
+fn outsider_surfaces_require_matching_faces_and_positive_contact_area() {
+    run(r#"
+        local m=Instance.new("Model",workspace)
+        p.Parent=m
+        local frame=CFrame.new(0,50,0)*CFrame.Angles(.2,.3,.4)
+        p.CFrame=frame
+        p.TopSurface=Enum.SurfaceType.Studs
+        p.RightSurface=Enum.SurfaceType.Weld
+        local top,edge,left=body(0),body(0),body(0)
+        top.CFrame=frame*CFrame.new(0,2,0)
+        top.BottomSurface=Enum.SurfaceType.Studs
+        edge.CFrame=frame*CFrame.new(2,0,2)
+        left.CFrame=frame*CFrame.new(-2,0,0)
+        left.RightSurface=Enum.SurfaceType.Glue
+        workspace:JoinToOutsiders({m},Enum.JointCreationMode.Surface)
+        assert(#top:GetJoints()==0 and #edge:GetJoints()==0)
+        assert(#p:GetJoints()==1 and left:GetJoints()[1]:IsA("Glue"))
+        top.BottomSurface=Enum.SurfaceType.Inlet
+        workspace:JoinToOutsiders({m},Enum.JointCreationMode.Surface)
+        assert(#p:GetJoints()==2 and top:GetJoints()[1]:IsA("Snap"))
+        workspace:UnjoinFromOutsiders({m})
+        assert(#p:GetJoints()==0)
+    "#);
+}
+
+#[test]
 fn make_joints_filters_faces_and_drives_generated_motor() {
     run(r#"
         local q=body(2)
