@@ -99,7 +99,7 @@ export class GuiScene {
   private nextGradient = 0;
   private images = new Map<string, Promise<string | null>>();
   private imageUrls = new Set<string>();
-  private pointer: { id: string; target: string; pointerId: number } | null = null;
+  private pointer: { id: string; target: string; pointerId: number; accepted: Promise<boolean> } | null = null;
   private actionTail: Promise<unknown> = Promise.resolve();
   private wheelQueue: GuiAction[] = [];
   private wheelBusy = false;
@@ -175,9 +175,10 @@ export class GuiScene {
   // ---------- actions ----------
 
   /** Ordered: pointer down/up and clicks must reach the client in the order they happened. */
-  private queueAction(action: GuiAction): Promise<boolean> {
+  private queueAction(action: GuiAction, accepted?: Promise<boolean>): Promise<boolean> {
     const run = this.actionTail.then(async () => {
-      if (this.disposed) return false;
+      if (accepted && !(await accepted)) return false;
+      if (this.disposed && !accepted) return false;
       try {
         this.o.onAction?.(action);
         await this.o.send(action);
@@ -196,27 +197,32 @@ export class GuiScene {
   private onPointerDown(entry: Entry, event: PointerEvent) {
     const target = entry.element.dataset.pointerTarget;
     if (!target || event.button !== 0 || this.pointer || !this.o.enabled()) return;
-    this.pointer = { id: entry.frame?.id ?? "", target, pointerId: event.pointerId };
+    const accepted = this.queueAction({ id: target, kind: "pointer_down" });
+    this.pointer = { id: entry.frame?.id ?? "", target, pointerId: event.pointerId, accepted };
     // Capture so the release reaches us even off the button; a TextBox keeps the
     // browser's own caret and selection dragging instead.
     if (entry.element.tagName !== "TEXTAREA") {
       try { entry.element.setPointerCapture(event.pointerId); } catch { /* element detached */ }
     }
-    void this.queueAction({ id: target, kind: "pointer_down" });
   }
 
   private onPointerUp = (event: PointerEvent) => {
     const pointer = this.pointer;
     if (!pointer || pointer.pointerId !== event.pointerId) return;
+    const element = this.nodes.get(pointer.id)?.element;
+    if (event.type === "lostpointercapture" && event.currentTarget && event.currentTarget !== element) return;
+    const hit = event.type === "pointerup" && this.o.enabled()
+      ? document.elementFromPoint(event.clientX, event.clientY) : null;
+    if (!hit || !element?.contains(hit)) return this.releasePointer();
     this.pointer = null;
-    void this.queueAction({ id: pointer.target, kind: "pointer_up" });
+    void this.queueAction({ id: pointer.target, kind: "pointer_up" }, pointer.accepted);
   };
 
   /** Release a held pointer (tab hidden, client switched) so the client's button isn't stuck down. */
   releasePointer() {
     const pointer = this.pointer;
     this.pointer = null;
-    if (pointer) void this.queueAction({ id: pointer.target, kind: "pointer_up" });
+    if (pointer) void this.queueAction({ id: pointer.target, kind: "pointer_cancel" }, pointer.accepted);
   }
 
   // ---------- wheel (gui-scroll.js) ----------
@@ -646,8 +652,9 @@ export class GuiScene {
       const entry = this.nodes.get(g.id) ?? this.create(g);
       entry.frame = g;
       const e = entry.element, [x, y, w, h, angle] = g.box;
-      if (g.class === "ImageButton") (e as HTMLButtonElement).disabled = g.imageButtonEnabled === false;
-      e.dataset.pointerTarget = g.pointerTarget || "";
+      const disabled = g.buttonEnabled === false || g.imageButtonEnabled === false;
+      if (e.tagName === "BUTTON") (e as HTMLButtonElement).disabled = disabled;
+      e.dataset.pointerTarget = disabled ? "" : g.pointerTarget || "";
       e.classList.toggle("interactive", !!g.interactive);
       e.classList.toggle("scrollable", Boolean(g.scrollTarget || g.wheelTarget));
       e.setAttribute("aria-label", String(g.contentText || g.text || g.name));
@@ -657,9 +664,12 @@ export class GuiScene {
       e.style.height = `${h}px`;
       e.style.transform = `rotate(${angle}deg)`;
       applyClip(e, g);
+      if (this.pointer?.id === g.id &&
+          (this.pointer.target !== e.dataset.pointerTarget || e.style.visibility === "hidden")) this.releasePointer();
       // Background alpha must not fade text or children.
       e.style.borderRadius = `${Math.max(0, Math.min(w / 2, h / 2, finite(g.cornerRadius)))}px`;
-      e.style.zIndex = String(Math.max(-100000, Math.min(100000, finite(g.displayOrder) * 1000 + finite(g.z, 1))));
+      const order = finite(g.paintOrder, finite(g.displayOrder) * 1000 + finite(g.z, 1));
+      e.style.zIndex = String(Math.max(-100000, Math.min(100000, order)));
       const backgroundAlpha = Math.max(0, Math.min(1, 1 - finite(g.backgroundTransparency)));
       e.style.backgroundColor = this.updateGradientFill(entry, g, backgroundAlpha) ? "transparent" : rgb(g.background, backgroundAlpha);
       this.updateBorderStrokes(entry, g);
@@ -678,6 +688,7 @@ export class GuiScene {
     }
     for (const [id, entry] of this.nodes)
       if (!seen.has(id)) {
+        if (this.pointer?.id === id) this.releasePointer();
         if (entry.image) clearImage(entry);
         this.removeEntry(entry);
         this.nodes.delete(id);
@@ -689,7 +700,7 @@ export class GuiScene {
   clear(assets = false) {
     this.generation++;
     this.wheelQueue = [];
-    this.pointer = null;
+    this.releasePointer();
     this.fonts.clear();
     clearMeasurer();
     this.textFocus.mirroring = true;
@@ -750,16 +761,20 @@ function conicPaint(gradient: Gradient, origin: string, stops: number[][], color
 }
 
 /** gui-clip.js: ancestor clips are display rectangles; CSS clip paths use the node's unrotated box. */
-export function clipping(box: number[], clip: unknown) {
-  if (!Array.isArray(clip)) return { path: "", visible: true };
-  if (clip.length !== 4 || clip.some((v) => !Number.isFinite(v))) return { path: "polygon(0px 0px, 0px 0px, 0px 0px)", visible: false };
-  const [x, y, w, h, angle] = box, [left, top, width, height] = clip as number[];
+export function clipping(box: number[], clip: unknown, mask?: unknown) {
+  if (mask == null && !Array.isArray(clip)) return { path: "", visible: true };
+  const hidden = { path: "polygon(0px 0px, 0px 0px, 0px 0px)", visible: false };
+  if (mask != null && (!Array.isArray(mask) || mask.length < 3 ||
+    mask.some(p => !Array.isArray(p) || p.length !== 2 || !p.every(Number.isFinite)))) return hidden;
+  if (Array.isArray(clip) && (clip.length !== 4 || !clip.every(Number.isFinite))) return hidden;
+  const [x, y, w, h, angle] = box, [left, top, width, height] = (clip ?? [0, 0, 1, 1]) as number[];
   const radians = (-angle * Math.PI) / 180, c = Math.cos(radians), s = Math.sin(radians);
   const local = ([px, py]: number[]) => {
     const dx = px - x - w / 2, dy = py - y - h / 2;
     return [dx * c - dy * s + w / 2, dx * s + dy * c + h / 2];
   };
-  const points = [[left, top], [left + width, top], [left + width, top + height], [left, top + height]].map(local);
+  // The engine already intersects the group mask with the ancestor rectangle.
+  const points = (Array.isArray(mask) ? mask : [[left, top], [left + width, top], [left + width, top + height], [left, top + height]]).map(local);
   // Intersect with the node's own box only to decide visibility; draw with the full polygon so strokes survive.
   let visible = points;
   for (const [axis, bound, sign] of [[0, 0, 1], [0, w, -1], [1, 0, 1], [1, h, -1]]) {
@@ -784,7 +799,7 @@ export function clipping(box: number[], clip: unknown) {
 }
 
 function applyClip(element: HTMLElement, frame: GuiNode) {
-  const result = clipping(frame.box, frame.clip);
+  const result = clipping(frame.box, frame.clip, frame.clipPolygon);
   element.style.clipPath = result.path;
   element.style.visibility = result.visible ? "" : "hidden";
   element.inert = !result.visible;

@@ -433,7 +433,8 @@ window.addEventListener("rove:workspace", () => {
             scrolling.update(e,g);
             // Background alpha must not fade text or children.
             e.style.borderRadius=Math.max(0,Math.min(w/2,h/2,finite(g.cornerRadius)))+'px';
-            e.style.zIndex=String(Math.max(-100000,Math.min(100000,finite(g.displayOrder)*1000+finite(g.z,1))));
+            const order=finite(g.paintOrder,finite(g.displayOrder)*1000+finite(g.z,1));
+            e.style.zIndex=String(Math.max(-100000,Math.min(100000,order)));
             const backgroundAlpha=Math.max(0,Math.min(1,1-finite(g.backgroundTransparency)));
             e.style.backgroundColor=updateGradientFill(entry,g,backgroundAlpha)?'transparent':rgb(g.background,backgroundAlpha);
             updateBorderStrokes(entry,g);
