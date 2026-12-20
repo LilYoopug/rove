@@ -185,7 +185,12 @@ fn pose<D: Dom>(
                     return Err("pose_limit");
                 }
                 let scalar = dom.get(*reference).ok_or("missing_number_pose")?;
-                if scalar.class != "NumberPose" || !scalar.children.is_empty() {
+                // Only direct NumberPose children contribute samples. Never
+                // promote a nested editor node to a second facial channel.
+                if editor_annotation(scalar.class) {
+                    continue;
+                }
+                if scalar.class != "NumberPose" {
                     return Err("unsupported_face_controls_child");
                 }
                 if scalar.name.len() > 256 {
@@ -205,6 +210,10 @@ fn pose<D: Dom>(
         // ignored. Checked on a Roblox server with rbxassetid://122257458498464.
     }
     Ok(())
+}
+
+fn editor_annotation(class: &str) -> bool {
+    matches!(class, "IntValue" | "NumberValue" | "StringValue" | "BoolValue" | "ObjectValue")
 }
 
 pub fn decode(data: &[u8]) -> Result<Value, &'static str> {
@@ -439,7 +448,7 @@ mod curves {
             if parent == 0 && node.class == "AnimationRigData" { continue; }
             // These editor annotations are not animation channels. As in
             // walk(), ignore the whole subtree, including any nested curves.
-            if matches!(node.class, "IntValue" | "NumberValue" | "StringValue" | "BoolValue" | "ObjectValue") {
+            if editor_annotation(node.class) {
                 continue;
             }
             remaining = remaining.checked_sub(256 + node.name.len())?;
@@ -596,7 +605,7 @@ mod curves {
                     };
                     has = true;
                 }
-                ("Folder", "FaceControls") => {
+                ("Folder", "FaceControls") if folder.name == "Head" => {
                     for r in child.children {
                         let Some(curve) = dom.get(*r) else { continue };
                         if curve.class == "FloatCurve" {
@@ -942,11 +951,46 @@ mod tests {
     }
 
     #[test]
-    fn facial_channels_reject_nested_unknown_and_nonfinite_data() {
-        for child in [
-            InstanceBuilder::new("NumberPose").with_child(InstanceBuilder::new("NumberPose")),
-            InstanceBuilder::new("StringValue"),
-        ] {
+    fn facial_channels_ignore_annotations_and_do_not_promote_nested_numbers() {
+        let jaw = InstanceBuilder::new("NumberPose").with_name("JawDrop")
+            .with_property("Value", 0.25f64)
+            .with_child(InstanceBuilder::new("StringValue"))
+            .with_child(InstanceBuilder::new("NumberPose").with_name("JawLeft"));
+        let note = InstanceBuilder::new("IntValue")
+            .with_child(InstanceBuilder::new("NumberPose").with_name("JawRight"));
+        let face = InstanceBuilder::new("Folder").with_name("FaceControls")
+            .with_child(note).with_child(jaw);
+        let head = InstanceBuilder::new("Pose").with_name("Head").with_child(face);
+        let frame = InstanceBuilder::new("Keyframe").with_child(head);
+        let out = decode_authored(InstanceBuilder::new("KeyframeSequence").with_child(frame)).unwrap();
+        let numbers = out["keyframes"][0]["number_poses"].as_array().unwrap();
+        assert_eq!(numbers.len(), 1);
+        assert_eq!(numbers[0]["path"], json!(["Head", "FaceControls", "JawDrop"]));
+        assert_eq!(numbers[0]["value"], 0.25);
+    }
+
+    #[test]
+    fn curve_facial_channels_require_a_head_parent() {
+        let branch = |name: &str| {
+            let mut bytes = vec![2,0,0,0, 1,0,0,0, 1,0];
+            bytes.extend(0.5f32.to_le_bytes());
+            bytes.extend([0; 8]);
+            bytes.extend([1,0,0,0, 1,0,0,0, 0,0,0,0]);
+            let curve = InstanceBuilder::new("FloatCurve").with_name("JawDrop")
+                .with_property("ValuesAndTimes", BinaryString::from(bytes));
+            InstanceBuilder::new("Folder").with_name(name)
+                .with_child(InstanceBuilder::new("Folder").with_name("FaceControls").with_child(curve))
+        };
+        let out = decode_authored(InstanceBuilder::new("CurveAnimation")
+            .with_child(branch("Torso")).with_child(branch("Head"))).unwrap();
+        let numbers = out["keyframes"][0]["number_poses"].as_array().unwrap();
+        assert_eq!(numbers.len(), 1);
+        assert_eq!(numbers[0]["path"], json!(["Head", "FaceControls", "JawDrop"]));
+    }
+
+    #[test]
+    fn facial_channels_reject_unknown_and_nonfinite_data() {
+        for child in [InstanceBuilder::new("Pose"), InstanceBuilder::new("Folder")] {
             let clip = InstanceBuilder::new("KeyframeSequence").with_child(
                 InstanceBuilder::new("Keyframe").with_child(
                     InstanceBuilder::new("Pose").with_name("Head").with_child(

@@ -356,6 +356,10 @@ fn imported_curve_asset_preserves_authored_steps_and_editable_keys() {
         <Item class="CurveAnimation" referent="a"><Properties><string name="Name">Move</string></Properties>
         <Item class="AnimationRigData" referent="rig"><Properties><string name="Name">Skeleton</string>
         <BinaryString name="Generic">gAD9</BinaryString></Properties></Item>
+        <Item class="Folder" referent="torso"><Properties><string name="Name">Torso</string></Properties>
+        <Item class="Folder" referent="guideface"><Properties><string name="Name">FaceControls</string></Properties>
+        <Item class="FloatCurve" referent="jaw"><Properties><string name="Name">JawDrop</string>
+        <BinaryString name="ValuesAndTimes">{encoded}</BinaryString></Properties></Item></Item></Item>
         <Item class="Folder" referent="b"><Properties><string name="Name">Head</string></Properties>
         <Item class="IntValue" referent="note"><Properties><string name="Name">Null</string></Properties>
         <Item class="FloatCurve" referent="unused"><Properties><string name="Name">X</string></Properties></Item>
@@ -379,6 +383,8 @@ fn imported_curve_asset_preserves_authored_steps_and_editable_keys() {
             assert(ev:Sample(1).Head.Y==0)
             local copy=provider:GetAnimationClipAsync("asset")
             assert(copy:IsA("CurveAnimation") and copy.Name=="Move")
+            assert(ev:Sample(1).JawDrop==nil)
+            assert(copy.Torso.FaceControls.JawDrop:GetValueAtTime(1)==1)
             assert(copy.Head.Guide:Y():GetValueAtTime(1)==1)
             assert(copy.Head.Position:Y().Length==0)
             assert(copy.Skeleton:IsA("AnimationRigData"))
