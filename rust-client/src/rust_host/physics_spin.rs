@@ -2864,6 +2864,7 @@ fn cast_mesh_contact(
     let mut work = 0;
     let mut time = 0.;
     let mut release = 1e-6 / bound;
+    let mut search = source.map(|m| mesh.mesh_gap_search(m, &mut work)).transpose().map_err(|_| ())?;
     let rates = flight
         .tumble
         .as_ref()
@@ -2935,8 +2936,8 @@ fn cast_mesh_contact(
             ((gap-5e-8)*bound/closing).max(gap)
         };
         let budget = Some(&travel as &dyn Fn(f64,[f64;3])->f64);
-        let query = match source {
-            Some(m) => mesh.mesh_gap(&m.at_pose(&part), part.rotation, reach, &mut work, budget),
+        let query = match search.as_mut() {
+            Some(pair) => pair.probe(&part, reach, &mut work, budget),
             None => mesh.motion_gap(&part, reach, &mut work, spin, budget),
         };
         let Some((gap, distance, point, normal)) = query.map_err(|_| ())? else {
@@ -2993,8 +2994,8 @@ fn cast_mesh_contact(
                 let incoming = |gap:f64, normal:[f64;3]| {
                     if closing_speed(normal) <= 1e-9 { f64::INFINITY } else { gap }
                 };
-                let query = match source {
-                    Some(m) => mesh.mesh_gap(&m.at_pose(&before), before.rotation, 2. * bound * probe, &mut work, Some(&incoming)),
+                let query = match search.as_mut() {
+                    Some(pair) => pair.probe(&before, 2. * bound * probe, &mut work, Some(&incoming)),
                     None => mesh.motion_gap(&before, 2. * bound * probe, &mut work, None, Some(&incoming)),
                 };
                 if let Some((_, _, point, normal)) = query.map_err(|_| ())? {
