@@ -1,5 +1,5 @@
 local fire, set, owned, state = ...
-local partsWithin = select(12, ...)
+local partsWithin, joinSurfaces = select(12, ...)
 local M = {}
 local function base(p)
     return typeof(p)=="Instance" and p:IsA("BasePart")
@@ -27,26 +27,16 @@ local function linked(a,b)
     end
     return false
 end
-local function connectable(a,b)
-    local direction=a.CFrame:PointToObjectSpace(b.Position)
-    local n=direction/a.Size
-    local x,y,z=math.abs(n.X),math.abs(n.Y),math.abs(n.Z)
-    local face
-    if x>=y and x>=z then face=n.X>0 and "Right" or "Left"
-    elseif y>=z then face=n.Y>0 and "Top" or "Bottom"
-    else face=n.Z>0 and "Back" or "Front" end
-    return a[face.."Surface"]~=Enum.SurfaceType.Smooth and a[face.."Surface"]~=Enum.SurfaceType.SmoothNoOutlines
-end
 function M.JoinToOutsiders(ws,objects,mode)
     if mode==Enum.JointCreationMode.None then return end
     local parts,inside=selected(objects)
+    if mode==Enum.JointCreationMode.Surface then return joinSurfaces(ws,parts) end
     local params=OverlapParams.new()
     params.Tolerance=0.001
     for _,a in parts do
         if not owned(a) or not a:IsDescendantOf(ws) or a:IsA("Terrain") then continue end
         for _,b in ws:GetPartsInPart(a,params) do
             if inside[b] or not owned(b) or linked(a,b) then continue end
-            if mode==Enum.JointCreationMode.Surface and not (connectable(a,b) or connectable(b,a)) then continue end
             local joint=Instance.new("Weld")
             joint.Part0,joint.Part1=a,b
             joint.C0=a.CFrame:ToObjectSpace(b.CFrame)

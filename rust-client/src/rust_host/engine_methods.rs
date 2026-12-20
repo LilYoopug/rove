@@ -1175,7 +1175,15 @@ fn library(lua: &Lua, ctx: &WorldRef, slot: &str, source: &str) -> Result<Table>
         } else {
             None
         },
-        if slot == "Rove.Captures" { Some(capture_index(lua, ctx)?) } else { None },
+        if slot == "Rove.Captures" {
+            Some(capture_index(lua, ctx)?)
+        } else if slot == "Rove.Assembly" {
+            let weak = std::rc::Rc::downgrade(ctx);
+            Some(lua.create_function(move |lua, (ws, parts): (Value, Table)| {
+                let ctx = weak.upgrade().ok_or_else(|| mlua::Error::runtime("world released"))?;
+                super::joint_graph::join_outside_surfaces(lua, &ctx, ws, parts)
+            })?)
+        } else { None },
     ))?;
     lua.set_named_registry_value(slot, &table)?;
     Ok(table)

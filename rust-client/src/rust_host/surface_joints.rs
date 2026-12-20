@@ -303,6 +303,7 @@ pub(crate) fn contacts(
     ctx: &WorldRef,
     targets: &HashSet<String>,
     filter: Option<&HashSet<String>>,
+    outsiders_only: bool,
 ) -> Vec<Contact> {
     let w = ctx.borrow();
     let cache = RayCache::navigation_rows(&w);
@@ -373,7 +374,8 @@ pub(crate) fn contacts(
             if b.pos[0] - b.ext[0] > a.pos[0] + a.ext[0] + EPS {
                 break;
             }
-            if !selected && !targets.contains(b.id.as_ref()) {
+            let other_selected = targets.contains(b.id.as_ref());
+            if (!selected && !other_selected) || (outsiders_only && selected && other_selected) {
                 continue;
             }
             if (1..3).any(|k| (a.pos[k] - b.pos[k]).abs() > a.ext[k] + b.ext[k] + EPS) {
