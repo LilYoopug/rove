@@ -34,6 +34,17 @@ pub(super) struct System {
     motion: Vec<Motion>,
 }
 
+// A stop cancels motion into the forbidden region but cannot pull the
+// load back toward itself. Apply the spring's force cap before this step:
+// the hard stop's reaction is independent of the actuator budget.
+pub(super) fn at_stop(sign: f64, speed: f64, response: f64, change: f64) -> f64 {
+    if response > 0. && sign * (speed + response * change) > 0. {
+        -speed / response
+    } else {
+        change
+    }
+}
+
 pub(super) fn loaded_stop(
     mc: &MechanicalConstraintSpec, bodies: &[SimulatedAssembly],
 ) -> Option<(f64, bool)> {
@@ -349,15 +360,10 @@ impl System {
                     let error = residual(r);
                     let mut force = (r.force + error / r.product).clamp(-r.cap, r.cap);
                     if r.stop != 0. {
-                        // The stop can resist but cannot pull the load back
-                        // toward itself. Bound the *net* force by the force
-                        // yielding zero radial velocity, after applying the
-                        // spring's own cap. Re-evaluate as neighbors change.
+                        // Re-evaluate the remaining reaction as neighbors change.
                         let response = r.product - r.compliance;
                         let speed = r.bias - r.compliance * r.force - error;
-                        if response > 0. && r.stop * (speed + response * (force - r.force)) > 0. {
-                            force = r.force - speed / response;
-                        }
+                        force = r.force + at_stop(r.stop, speed, response, force - r.force);
                     }
                     [force, 0.]
                 } else {

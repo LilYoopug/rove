@@ -8201,7 +8201,14 @@ fn spring_impulse(mc: &MechanicalConstraintSpec, assemblies: &[SimulatedAssembly
     let drag = damping + stiffness * h;
     let force = -(stiffness * (dist - free_length) + drag * rel_v)
         / (1. + h * drag * inverse);
-    force.is_finite().then(|| scale3(dir, force.clamp(-max_force, max_force) * h))
+    if !force.is_finite() { return None; }
+    let mut impulse = force.clamp(-max_force, max_force) * h;
+    if let Some((_, sign, _)) = chain::stop(mc, dist) {
+        // Resolve preload before the collision sweep, including any
+        // angular response at off-center attachments.
+        impulse = springs::at_stop(sign, rel_v, inverse, impulse);
+    }
+    Some(scale3(dir, impulse))
 }
 
 fn apply_constraint_actuators(

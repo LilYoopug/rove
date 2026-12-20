@@ -15944,6 +15944,39 @@ fn gravity_driven_distance_limits_catch_before_an_unreachable_floor() {
 }
 
 #[test]
+fn offset_spring_at_stop_cannot_spin_or_strike_a_post_from_preload() {
+    run(r#"
+        p.Anchored=true
+        local q,b=body(3)
+        q.Size=Vector3.one*.5
+        q.CanCollide=true
+        local post=body(0)
+        post.Size=v(.25,4,1)
+        post.CanCollide=true
+        local j=Instance.new("SpringConstraint",workspace)
+        j.LimitsEnabled,j.MaxLength,j.MinLength=true,4,2
+        j.Stiffness,j.Damping=1e6,100
+        for _,reverse in {false,true} do
+            j.Attachment0,j.Attachment1=if reverse then b else a,if reverse then a else b
+            for _,sign in {-1,1} do
+                local radius=3+sign
+                local start=p.Position+v(radius,0,0)
+                q.CFrame=CFrame.new(start)
+                a.Position,b.Position=v(0,.125,0),v(0,.125,0)
+                post.Position=start+v(sign*.5,0,0)
+                j.FreeLength=radius+sign
+                step()
+                near(post.AssemblyLinearVelocity,Vector3.zero,"unreachable post")
+                near(q.Position,start,"blocked position")
+                near(q.CFrame.UpVector,Vector3.yAxis,"blocked rotation")
+                near(q.AssemblyAngularVelocity,Vector3.zero,"blocked spin")
+                near(j:GetDebugAppliedForce(1),Vector3.zero,"internal preload")
+            end
+        end
+    "#);
+}
+
+#[test]
 fn spring_stops_prevent_impacts_beyond_either_limit() {
     run(r#"
         p.Anchored=true
