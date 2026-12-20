@@ -229,6 +229,48 @@ impl Bounds {
         Some(true)
     }
 
+    // Clip the pool's signed vertical columns to each projected mesh face.
+    // Opposite water surfaces cancel in cavities. A triangle clipped by
+    // three projected edges and two height limits fits Cut's scratch array.
+    fn mesh_column_overhead(self, mesh:&FixedGeometry, center:V, pool:&PoolMesh) -> Option<bool> {
+        let faces=mesh.water_faces()?;
+        if faces.len().checked_mul(pool.faces.len())?>16384 { return None; }
+        let bottom=sub3(center,[0.,CELL_SIZE*0.5,0.]);
+        let mut total=0.;
+        let mut covered=0.;
+        for tri in faces {
+            let points=tri.map(|v|std::array::from_fn(|i|
+                (0..3).map(|k|self.axes[k][i]*v[k]).sum()));
+            let area=cross(sub3(points[1],points[0]),sub3(points[2],points[0]))[1];
+            if area==0. { continue; }
+            let mut limits=[([0.,-1.,0.],0.);4];
+            for i in 0..3 {
+                let p=points[i];
+                let edge=sub3(points[(i+1)%3],p);
+                let n=scale3([-edge[2],0.,edge[0]],area.signum());
+                limits[i]=(n,dot3(n,p));
+            }
+            let mut columns=Columns::default();
+            for face in &pool.faces {
+                if projected_area(face)==0. { continue; }
+                let mut poly=[[0.;3];10];
+                poly[..3].copy_from_slice(&face.map(|p|sub3(p,bottom)));
+                let n=Cut::clip(&mut poly,3,&limits);
+                if n==0 { continue; }
+                if poly[..n].iter().any(|p|p[1]>CELL_SIZE) {
+                    let mut above=poly;
+                    let count=Cut::clip(&mut above,n,&[([0.,-1.,0.],-CELL_SIZE)]);
+                    columns.add::<false>(&above[..count],Some(CELL_SIZE),None);
+                }
+                let count=Cut::clip(&mut poly,n,&[(WORLD[1],CELL_SIZE)]);
+                columns.add::<false>(&poly[..count],None,None);
+            }
+            total+=area.abs()*0.5*CELL_SIZE;
+            covered+=columns.volume.abs();
+        }
+        Some(total>0. && covered>=total*(1.-1e-9))
+    }
+
     // Extrude projected triangles into closed prisms. Layers may overlap:
     // each must be covered, and all prisms have the same winding.
     pub(super) fn shell_overhead(self, mesh:Option<&FixedGeometry>, top:f64, shore:&PoolMesh,
@@ -284,6 +326,11 @@ impl Bounds {
         };
         if self.shape==2 {
             return tilted::shell_overhead(self,center,pool);
+        }
+        if let Some(mesh)=mesh {
+            if let Some(covered)=self.mesh_column_overhead(mesh,center,pool) {
+                return Some(covered);
+            }
         }
         let mut faces=Vec::new();
         let mut prism=|tri:[V;3]|->Option<()> {
@@ -1343,6 +1390,21 @@ fn dense_mesh_headroom_keeps_dry_gaps_between_pieces() {
     for (x,y,expected) in [(0.5,5.,true),(1.1,5.,false),(0.5,4.99,false)] {
         let slabs=[([x,1.,-2.],[4.,y,2.],1.)];
         assert_eq!(body.shell_overhead(Some(&mesh),1.,&shore,&slabs,body.half),Some(expected));
+    }
+    // Separate closed pools leave the space between the pieces dry.
+    for (x,expected) in [(0.5,true),(1.1,false)] {
+        let mut split=shore.clone();
+        split.high[0]=4.;
+        let points=Bounds::cell([x,-2.,-2.],[4.,6.,2.]).corners();
+        for face in Bounds::BOX_FACES {
+            let [a,b,c,d]=face.map(|i|points[i]);
+            split.faces.extend([[a,b,c],[a,c,d]]);
+        }
+        for _ in 0..2 {
+            assert_eq!(body.shell_overhead(Some(&mesh),1.,&split,&[],body.half),Some(expected));
+            for face in &mut split.faces { face.swap(1,2); }
+            split.winding *= -1.;
+        }
     }
     // The two-bank corner cuts the box at x=-0.5 and z=0.99. The last
     // strip ends at z=0.975, so only moving the bank inward exposes it.
