@@ -4103,6 +4103,31 @@ fn unrestricted_rails_carry_only_transverse_motion_through_frame_end() {
 }
 
 #[test]
+fn rounded_rail_stops_preserve_rebound_travel() {
+    run(r#"
+        p.Anchored = true
+        p.Position = v(16,50,0)
+        local q,b = body(0)
+        for _,kind in {"PrismaticConstraint","CylindricalConstraint"} do
+            local j = Instance.new(kind,workspace)
+            j.LimitsEnabled,j.Restitution = true,.5
+            j.LowerLimit,j.UpperLimit = -1.1,1.1
+            for _,reverse in {false,true} do
+                j.Attachment0,j.Attachment1 = if reverse then b else a,if reverse then a else b
+                for _,sign in {-1,1} do
+                    q.Position = p.Position + v(1.1*sign,0,0)
+                    q.AssemblyLinearVelocity = v(12*sign,0,0)
+                    step()
+                    near(q.Position,p.Position + v(sign,0,0),kind.." travel")
+                    near(q.AssemblyLinearVelocity,v(-6*sign,0,0),kind.." rate")
+                end
+            end
+            j:Destroy()
+        end
+    "#);
+}
+
+#[test]
 fn translating_rail_rebounds_at_the_midframe_stop() {
     for automatic in [false,true] {
         let (lua,ctx,sched) = tests::setup_world(Vec::new());
