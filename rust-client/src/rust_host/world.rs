@@ -3969,9 +3969,8 @@ pub fn sync_actor_fork_with_lua(
     let camera_before = super::camera::observe_actor(actor_world, root_world, &listened);
     // Pure attribute journals have no hierarchy, property, or simulation
     // events. Keep their row order, but avoid scanning them in every planner.
-    // An empty journal instead requests a full snapshot comparison.
-    let snapshot_only = journal.is_empty();
-    let attributes_only = !snapshot_only && journal.iter().all(|row| row["kind"] == "attribute");
+    // Other changes may still arrive through the snapshot in the same sync.
+    let attributes_only = !journal.is_empty() && journal.iter().all(|row| row["kind"] == "attribute");
     let mut attribute_events = super::attribute_events::prepare_for_actor(lua, actor_world, journal, &listened);
     let journal = if attributes_only { &[][..] } else { journal };
     let mut player_events = super::player_lifecycle::prepare(lua, actor_world, journal, None, None,
@@ -3986,16 +3985,20 @@ pub fn sync_actor_fork_with_lua(
         Default::default()
     };
     let mut hierarchy_events = super::hierarchy_events::prepare(lua, actor_world, journal, None)?;
-    if snapshot_only && !listened.is_empty() {
+    if journal.is_empty() && !listened.is_empty() {
         let actor = actor_world.borrow();
         let root = root_world.borrow();
         let previous = actor.actor_sync.as_ref().filter(|state| state.root_uid == root.uid);
         if actor.actor_sync_stamp != Some((root.nodes.epoch(), root.node_order.len(),
             actor.nodes.epoch(), actor.node_order.len()))
         {
-            attribute_events = super::attribute_events::prepare_snapshot(
-                lua, actor_world, &actor, &root, &listened,
-            );
+            // Snapshot comparison would collapse intermediate attribute
+            // writes, including a set and clear in the same round.
+            if !attributes_only {
+                attribute_events = super::attribute_events::prepare_snapshot(
+                    lua, actor_world, &actor, &root, &listened,
+                );
+            }
             property_snapshot = Some(super::property_events::Snapshot::capture(
                 lua, actor_world, &actor, &root, &listened,
             ));
@@ -4172,11 +4175,9 @@ pub fn sync_actor_fork_with_lua(
             super::curves::replay_events(lua, actor_world, row)?;
         }
     }
-    if attributes_only {
-        attribute_events.publish_all(lua, actor_world)?;
-    } else if snapshot_only {
+    if journal.is_empty() {
         collection_events.publish(lua, actor_world, 0)?;
-        attribute_events.publish(lua, actor_world, 0)?;
+        attribute_events.publish_all(lua, actor_world)?;
         for id in hierarchy_events.publish(lua, actor_world, 0)? {
             cleanup_received_destruction(lua, actor_world, &id);
         }
