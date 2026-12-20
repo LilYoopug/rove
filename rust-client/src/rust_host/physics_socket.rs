@@ -347,11 +347,7 @@ impl Socket {
                 }
                 if self.universal && max == 0. {
                     // No tilt plus perpendicular secondary axes locks all spin.
-                    let matrix = unit.map(|n| add3(a.response(n), b.response(n)));
-                    if let Ok(j) = geometry::assembly_inertia::solve(matrix, sub3(b.spin, a.spin)) {
-                        a.spin = add3(a.spin, a.response(j));
-                        b.spin = sub3(b.spin, b.response(j));
-                    }
+                    owned_target_spin(&mut a, &mut b, [0.; 3]);
                 }
             }
             if let Some((lo,hi)) = self.twist {
@@ -359,10 +355,19 @@ impl Socket {
                 if let Some(side) = AngularStop::at(angle,lo,hi) {
                     let axis = col0(&b.frame());
                     // A stop owns the rebound for the rest of this step.
-                    if side.blocks(dot3(sub3(b.spin,a.spin),axis)) {
+                    let rate = dot3(sub3(b.spin,a.spin),axis);
+                    if side.blocks(rate) {
                         request = None;
                     }
-                    Self::owned_stop(&mut a,&mut b,axis,angle-angle.clamp(lo,hi),side,self.restitution);
+                    let error = angle - angle.clamp(lo, hi);
+                    if self.cone == Some(0.) {
+                        owned_turn(&mut a, &mut b, axis, error);
+                        if let Some(target) = side.twist_target(axis, rate, self.restitution) {
+                            owned_target_spin(&mut a, &mut b, target);
+                        }
+                    } else {
+                        Self::owned_stop(&mut a,&mut b,axis,error,side,self.restitution);
+                    }
                 }
             }
             let (ra,rb) = (a.arm(),b.arm());
@@ -415,6 +420,15 @@ impl AngularStop {
             Some(Self::Upper)
         } else {
             None
+        }
+    }
+
+    // With swing locked, a twist stop prescribes the entire relative spin.
+    fn twist_target(self, axis: [f64; 3], rate: f64, bounce: f64) -> Option<[f64; 3]> {
+        match self {
+            Self::Locked => Some([0.; 3]),
+            _ if self.blocks(rate) => Some(scale3(axis, -bounce * rate)),
+            _ => None,
         }
     }
 
@@ -642,8 +656,23 @@ impl Socket {
             let (_, r1, ..) = eval_endpoint(&mc.ep1, bodies);
             let angle = twist(&r0, &r1);
             if let Some(stop) = AngularStop::at(angle, lo, hi) {
-                Self::correct(mc, bodies, col0(&r1), angle - angle.clamp(lo, hi),
-                    Some((stop, self.restitution)));
+                let axis = col0(&r1);
+                let error = angle - angle.clamp(lo, hi);
+                if self.cone == Some(0.) {
+                    let rate = dot3(axis, sub3(mc.ep1.angular(bodies), mc.ep0.angular(bodies)));
+                    if error != 0. { Self::rotate(mc, bodies, axis, error, 0.); }
+                    if let Some(target) = stop.twist_target(axis, rate, self.restitution) {
+                        if let Some(i) = mc.ep1.body() {
+                            let goal = add3(mc.ep0.angular(bodies), target);
+                            physics_angular::drive(bodies, i, mc.ep0.body(), goal, f64::INFINITY);
+                        } else if let Some(i) = mc.ep0.body() {
+                            let goal = sub3(mc.ep1.angular(bodies), target);
+                            physics_angular::drive(bodies, i, None, goal, f64::INFINITY);
+                        }
+                    }
+                } else {
+                    Self::correct(mc, bodies, axis, error, Some((stop, self.restitution)));
+                }
             }
         }
     }
@@ -758,6 +787,17 @@ impl Socket {
     }
 }
 
+fn owned_target_spin(a: &mut End, b: &mut End, target: [f64; 3]) {
+    let delta = sub3(sub3(b.spin, a.spin), target);
+    if delta == [0.; 3] { return; }
+    let unit = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
+    let matrix = unit.map(|n| add3(a.response(n), b.response(n)));
+    if let Ok(j) = geometry::assembly_inertia::solve(matrix, delta) {
+        a.spin = add3(a.spin, a.response(j));
+        b.spin = sub3(b.spin, b.response(j));
+    }
+}
+
 // Solve both swing rows together: a single-axis impulse can undo the
 // previous row when the attachment is oblique to the inertia axes.
 fn owned_lock_swing(a: &mut End, b: &mut End, x: [f64; 3], y: [f64; 3]) {
@@ -832,6 +872,34 @@ fn perpendicular(mc: &MechanicalConstraintSpec, bodies: &mut [SimulatedAssembly]
     let (_, b, _, wb, ..) = eval_endpoint(&mc.ep1, bodies);
     let (axis, error) = universal_bend(&a, &b, sub3(wb, wa));
     Socket::correct(mc, bodies, axis, error, None);
+}
+
+#[test]
+fn owned_zero_cone_twist_stops_do_not_restart_swing() {
+    let s = std::f64::consts::FRAC_1_SQRT_2;
+    let rotation = [s, -s, 0., s, s, 0., 0., 0., 1.];
+    for reverse in [false, true] {
+        for (limits, speed, expected) in [
+            ((0., 0.), 2., 0.), ((-1., 0.), 2., -1.),
+            ((0., 1.), -2., 1.), ((-1., 0.), -2., -2.),
+        ] {
+            let sign = if reverse { -1. } else { 1. };
+            let mut body = PartFrame {
+                id: 1, position: [0.; 3], linear: [0.; 3], rotation,
+                angular: [sign * speed, 0., 0.],
+            };
+            let inertia = JointInertia { diagonal: [1., 4., 3.], wedge: None };
+            let fixed = End::fixed([0.; 3], IDENTITY_ROT, [0.; 3], [0.; 3]);
+            let moving = End::moving(&mut body, 1., inertia, [0.; 3], transpose_mat(&rotation));
+            let (a, b) = if reverse { (moving, fixed) } else { (fixed, moving) };
+            let joint = Socket {
+                cone: Some(0.), twist: Some(limits), restitution: 0.5, ..Socket::pin_only()
+            };
+            joint.solve_owned(a, b, 1. / 60., None);
+            assert!(len3(sub3(body.angular, [sign * expected, 0., 0.])) < 1e-8,
+                "reversed={reverse} limits={limits:?} spin={:?}", body.angular);
+        }
+    }
 }
 
 #[test]
