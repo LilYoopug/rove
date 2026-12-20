@@ -1459,10 +1459,7 @@ pub fn cast_enum_arg(
         }
         Some(Value::String(text)) => {
             let text = text.to_string_lossy();
-            items
-                .and_then(|list| list.iter().find(|it| it.name == text.as_str()))
-                .map(|it| it.value)
-                .or_else(|| legacy_enum_name(enum_name, text.as_str()))
+            cast_enum_name(enum_name, text.as_str())
                 .ok_or_else(|| fail("string".into()))
         }
         Some(other) => Err(fail(super::arg_cast::cast_source_name(lua, other))),
@@ -1501,6 +1498,12 @@ fn legacy_enum_name(enum_name: &str, text: &str) -> Option<i32> {
         ("NormalId", "front") => Some(5),
         _ => None,
     }
+}
+
+pub(super) fn cast_enum_name(kind: &str, text: &str) -> Option<i32> {
+    catalog_iter(kind)?.find(|(name, _)| *name == text)
+        .map(|(_, value)| value)
+        .or_else(|| legacy_enum_name(kind, text))
 }
 
 /// The enum an EnumItem belongs to ("NormalId" for Enum.NormalId.Top).
