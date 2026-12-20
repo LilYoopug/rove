@@ -90,6 +90,9 @@ const PROBE: &str = r#"
 local className, isService, members, isStandIn = ...
 local ok, obj = pcall(function()
     if className == "UserGameSettings" then return UserSettings():GetService(className) end
+    if className == "TaskScheduler" or className == "NetworkSettings" then
+        return settings():GetService(className)
+    end
     if isService then return game:GetService(className) end
     return Instance.new(className)
 end)

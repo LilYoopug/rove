@@ -676,6 +676,21 @@ fn current_camera_is_replaced_a_frame_after_nil_or_destroy() {
 #[test]
 fn physics_rate_and_jobs_follow_completed_frames_not_scheduler_polls() {
     let (lua, ctx, sched) = setup();
+    lua.load(r#"
+        local s=settings()
+        local tasks=s:GetService("TaskScheduler")
+        assert(s:FindService("TaskScheduler")==tasks and tasks.Parent==s)
+        assert(tasks.SchedulerRate==0 and tasks.SchedulerDutyCycle==0)
+        assert(tasks.ThreadPoolSize==1 and tasks.ThreadPoolConfig==Enum.ThreadPoolConfig.Auto)
+        assert(not pcall(function() tasks.SchedulerRate=99 end))
+        local net=s:GetService("NetworkSettings")
+        assert(net==s.Network and net==s:FindService("NetworkSettings"))
+        assert(net.IncomingReplicationLag==0)
+        net.IncomingReplicationLag=0.125
+        assert(settings().Network.IncomingReplicationLag==0.125)
+        assert(not pcall(function() game:GetService("NetworkSettings") end))
+        assert(s:FindService("Workspace")==nil)
+    "#).exec().unwrap();
     let step = |dt| {
         let report = super::frame_phases::step(
             &lua, &ctx, &sched, Instant::now(), dt, Duration::from_millis(20),
@@ -687,11 +702,15 @@ fn physics_rate_and_jobs_follow_completed_frames_not_scheduler_polls() {
     lua.load("assert(workspace:GetRealPhysicsFPS() == 40)").exec().unwrap();
     step(0.004);
     lua.load("assert(workspace:GetRealPhysicsFPS() == 40, 'poll counted as frame')").exec().unwrap();
+    lua.load("assert(settings().TaskScheduler.SchedulerRate==40)").exec().unwrap();
     step(0.016);
     lua.load(r#"
         local stats = game:GetService("Stats")
         setfpscap(144)
         assert(workspace:GetRealPhysicsFPS() == 50)
+        local tasks=settings().TaskScheduler
+        assert(tasks.SchedulerRate==50)
+        assert(math.abs(tasks.SchedulerDutyCycle-stats.HeartbeatTime/stats.FrameTime)<1e-9)
         local seen = {}
         for _, job in game:GetJobsInfo() do
             assert(job.StepsPerSecond == 50, job.Name)

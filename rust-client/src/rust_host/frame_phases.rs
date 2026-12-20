@@ -25,6 +25,9 @@ pub(super) fn last_frame(lua: &Lua, ctx: &world::WorldRef) -> Option<FrameStats>
 
 pub(crate) fn install_world(ctx: &world::WorldRef) {
     local_physics::install_world(ctx);
+    for key in ["SchedulerRate", "SchedulerDutyCycle"] {
+        world::register_class_keyed_getter(ctx, "TaskScheduler", key, scheduler_stat);
+    }
     for key in [
         "FrameTime",
         "HeartbeatTime",
@@ -34,6 +37,15 @@ pub(crate) fn install_world(ctx: &world::WorldRef) {
     ] {
         world::register_keyed_getter(ctx, key, frame_stat);
     }
+}
+
+fn scheduler_stat(lua: &Lua, ctx: &world::WorldRef, _: &str, key: &str) -> mlua::Result<Option<Value>> {
+    let value = match last_frame(lua, ctx) {
+        None => 0.0,
+        Some(stats) if key == "SchedulerRate" => stats.frame.recip(),
+        Some(stats) => stats.heartbeat / stats.frame,
+    };
+    Ok(Some(Value::Number(value)))
 }
 
 fn frame_stat(
