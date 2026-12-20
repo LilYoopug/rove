@@ -22,6 +22,27 @@ fn sweep_radius(size:[f64;3],shape:i64)->f64 {
     factor*size[0].hypot(size[1]).hypot(size[2])+1e-5
 }
 
+// The replay solver samples one rigid turntable at the projected mass
+// center. Match that velocity in the stack solver before clamping friction.
+// Separate belts and mixed materials still act at their individual patches.
+fn stack_surface_velocity(loads:&mut dynamics::Loads, body:&PosedPrimitive,
+    tiles:&[(usize,f64)], above:bool) {
+    let Some(&(first,y)) = tiles.first() else { return };
+    if tiles.iter().any(|&(_,h)| (h-y).abs()>=1e-6) { return; }
+    let offset = loads.sweep_offset(body.size);
+    let mut foot = body.position;
+    for i in [0,2] {
+        foot[i] += (0..3).map(|k| body.rotation[3*i+k]*offset[k]).sum::<f64>();
+    }
+    foot[1]=y;
+    let n = [0.,if above {-1.} else {1.},0.];
+    if !crate::rust_host::frame_phases::local_physics::shared_footprint(
+        loads,foot,n,tiles.iter().map(|t|t.0),false) { return; }
+    let velocity = loads.belt(first,foot,n);
+    let patches = if above { &mut loads.ceiling_patches } else { &mut loads.floor_patches };
+    for patch in patches { patch.2 = velocity; }
+}
+
 // A belt, ramp or rebound can redirect the body outside its free-flight
 // envelope. Grow the query monotonically and replay only when new colliders
 // enter it. Never publish touches from a discarded trajectory.
@@ -60,6 +81,8 @@ fn step_in_scene(scene: &Scene, view: &WorldView, id: &str, root: &str,
         let shape = loads.primitive.unwrap_or(1);
         if !loads.peers.is_empty() && matches!(shape,1..=4) {
             let body = PosedPrimitive { position:frame.position,rotation:frame.rotation,size,shape };
+            let spinning = loads.belts.iter().any(|b| b.angular[1]!=0.);
+            let (mut floors,mut ceilings) = (Vec::new(),Vec::new());
             for (i,surface) in geometry.iter().enumerate() {
                 let b = surface.bounds;
                 let floor = PosedPrimitive { position:b.center,rotation:b.rotation,
@@ -80,12 +103,18 @@ fn step_in_scene(scene: &Scene, view: &WorldView, id: &str, root: &str,
                 if let Some((n,area,point)) = patch {
                     if n[1]>1.-1e-9 && frame.linear[1].abs()<1e-9 {
                         loads.floor_patches.push((area,loads.contacts[i].0,loads.belt(i,point,[0.,1.,0.])));
+                        if spinning { floors.push((i,point[1])); }
                     } else if n[1]< -1.+1e-9 && frame.linear[1].abs()<1e-9 {
                         loads.ceiling_patches.push((area,loads.contacts[i].0,loads.belt(i,point,[0.,-1.,0.])));
+                        if spinning { ceilings.push((i,point[1])); }
                     } else if n[1].abs()<1e-9 && (n[0]*frame.linear[0]+n[2]*frame.linear[2]).abs()<1e-9 {
                         loads.wall_patches.push((n,area,loads.contacts[i].0,loads.belt(i,point,n)));
                     }
                 }
+            }
+            if spinning {
+                stack_surface_velocity(loads,&body,&floors,false);
+                stack_surface_velocity(loads,&body,&ceilings,true);
             }
         }
         let (mut min,mut max) = (low,high);
@@ -4277,7 +4306,7 @@ mod scene_cache_tests {
     }
 
     fn stack_scene(grounded:bool, friction:f64, floor_mu:f64, belt:([f64;3],[f64;3]), speeds:[f64;3],
-        tiled:bool, top_shape:i64, check:impl Fn(f64,&[PartFrame])) {
+        tiled:bool, top_shape:i64, mut check:impl FnMut(f64,&[PartFrame])) {
         let parents = HashMap::from([("Part".into(),"BasePart".into())]);
             let mut nodes = vec![json!({"id":"ws","class_name":"Workspace","received_creation_complete":true,
                 "properties":{"Gravity":120.}})];
@@ -4288,10 +4317,12 @@ mod scene_cache_tests {
                         "CFrame":{"position":[-3,0,0],"rotation_id":2}}}));
                 }
                 for (id,z) in if tiled { vec![("west",-10),("east",10)] } else { vec![("floor",0)] } {
+                let mut linear = belt.0;
+                linear[0] += belt.1[1]*f64::from(z);
                 nodes.push(json!({"id":id,"class_name":"Part","parent":"ws","received_creation_complete":true,
                     "properties":{"Anchored":true,"CanCollide":true,"Size":{"$vector3":[40,2,if tiled {20} else {40}]},
                         "CustomPhysicalProperties":{"$physical_properties":[1,floor_mu,0,1,1]},
-                        "AssemblyLinearVelocity":{"$vector3":belt.0},
+                        "AssemblyLinearVelocity":{"$vector3":linear},
                         "AssemblyAngularVelocity":{"$vector3":belt.1},
                         "CFrame":{"position":[0,-1,z],"rotation_id":2}}}));
                 }
@@ -4667,6 +4698,28 @@ mod scene_cache_tests {
                 assert!((parts[2].linear[0]-speed).abs()<1e-6,"{shape} {t} {parts:?}");
                 for upper in &parts[..2] {
                     assert!((upper.linear[0]-2.).abs()<1e-6,"{shape} {t} {upper:?}");
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn owned_stack_turntable_matches_across_tile_seam() {
+        // Opposite patch velocities saturate separately if the stack solver
+        // samples each tile independently, losing the common translation.
+        for rate in [-8.,8.] {
+            let belt=([2.,0.,0.],[0.,rate,0.]);
+            let mut reference=Vec::new();
+            stack_scene(true,0.8,0.25,belt,[0.;3],false,1,|_,parts| {
+                reference.push(parts.iter().map(|p|p.linear).collect::<Vec<_>>());
+            });
+            assert!(reference[0][0][0]>0.);
+            let mut frames=reference.into_iter();
+            stack_scene(true,0.8,0.25,belt,[0.;3],true,1,|t,parts| {
+                for (p,expected) in parts.iter().zip(frames.next().unwrap()) {
+                    for k in 0..3 {
+                        assert!((p.linear[k]-expected[k]).abs()<1e-6,"{rate} {t} {expected:?} {p:?}");
+                    }
                 }
             });
         }
