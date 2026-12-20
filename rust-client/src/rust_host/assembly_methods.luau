@@ -21,11 +21,11 @@ local function selected(items)
     end
     return list,seen
 end
-local function linked(a,b)
-    for _,joint in a:GetJoints() do
-        if not joint:IsA("NoCollisionConstraint") and (joint.Part0==b or joint.Part1==b) then return true end
-    end
-    return false
+local function partJoint(joint)
+    return joint:IsA("JointInstance") or joint:IsA("WeldConstraint")
+end
+local function inWorld(p,ws)
+    return p:FindFirstAncestorWhichIsA("WorldRoot")==ws
 end
 function M.JoinToOutsiders(ws,objects,mode)
     if mode==Enum.JointCreationMode.None then return end
@@ -34,9 +34,22 @@ function M.JoinToOutsiders(ws,objects,mode)
     local params=OverlapParams.new()
     params.Tolerance=0.001
     for _,a in parts do
-        if not owned(a) or not a:IsDescendantOf(ws) or a:IsA("Terrain") then continue end
+        if not owned(a) or not inWorld(a,ws) or a:IsA("Terrain") then continue end
+        local linked
         for _,b in ws:GetPartsInPart(a,params) do
-            if inside[b] or not owned(b) or linked(a,b) then continue end
+            if inside[b] or not owned(b) then continue end
+            -- Snapshot existing endpoints once per selected part. Springs
+            -- and other attachment constraints have no Part0 or Part1.
+            if not linked then
+                linked={}
+                for _,joint in a:GetJoints() do
+                    if not partJoint(joint) then continue end
+                    local peer=if joint.Part0==a then joint.Part1 else joint.Part0
+                    if peer then linked[peer]=true end
+                end
+            end
+            if linked[b] or not inWorld(b,ws) then continue end
+            if not inWorld(a,ws) then break end
             local joint=Instance.new("Weld")
             joint.Part0,joint.Part1=a,b
             joint.C0=a.CFrame:ToObjectSpace(b.CFrame)
@@ -44,12 +57,15 @@ function M.JoinToOutsiders(ws,objects,mode)
         end
     end
 end
-function M.UnjoinFromOutsiders(_,objects)
+function M.UnjoinFromOutsiders(ws,objects)
     local parts,inside=selected(objects)
     for _,a in parts do
+        if not inWorld(a,ws) then continue end
         for _,joint in a:GetJoints() do
-            if owned(joint) and (joint:IsA("JointInstance") or joint:IsA("WeldConstraint"))
-                and joint.Part0 and joint.Part1 and not (inside[joint.Part0] and inside[joint.Part1]) then
+            if not owned(joint) or not partJoint(joint) then continue end
+            local first,second=joint.Part0,joint.Part1
+            if first and second and inside[first]~=inside[second]
+                and inWorld(first,ws) and inWorld(second,ws) and inWorld(joint,ws) then
                 joint:Destroy()
             end
         end
