@@ -2,10 +2,12 @@ use super::*;
 use crate::rust_host::temporal::RandomValue;
 use std::cell::Cell;
 
-// A freshly selected clip starts at phase zero in either direction.
-// Reversing mid-cycle returns to zero before entering another cycle.
-fn distance_to_boundary(phase: f64, rate: f64, duration: f64) -> f64 {
-    if phase * rate.signum() < 0. {
+// Looping clips wrap negative phase around zero. Once clips instead
+// traverse a bounded interval and can start at either endpoint.
+fn distance_to_boundary(phase: f64, rate: f64, duration: f64, once: bool) -> f64 {
+    if once {
+        if rate < 0. { phase } else { duration - phase }
+    } else if phase * rate.signum() < 0. {
         phase.abs()
     } else {
         duration - phase.abs()
@@ -403,11 +405,6 @@ impl Selector {
             if !wait.trigger && can_leave(at, s.cycles) && delta >= 0. {
                 let (_, id, w) = &b.stops[i];
                 let (rate, bias) = g.clock(*w);
-                let phase = if restart || s.current.is_none() {
-                    0.
-                } else {
-                    start * rate + bias - self.origins[i].get()
-                };
                 if let Some(full) = clips.get(id).and_then(|c| c["length"].as_f64()) {
                     let duration = w.duration(full);
                     if rate != 0. && duration > 0. {
@@ -416,7 +413,12 @@ impl Selector {
                         } else {
                             0.
                         };
-                        let remaining = distance_to_boundary(phase, rate, duration) / rate.abs();
+                        let remaining = if restart || s.current.is_none() {
+                            duration
+                        } else {
+                            let phase = start * rate + bias - self.origins[i].get();
+                            distance_to_boundary(phase, rate, duration, w.once())
+                        } / rate.abs();
                         // A second immediate handoff would discard the first
                         // blend and could cycle forever. Keep this decision for
                         // the entire input, not just its first simulation step.
@@ -470,7 +472,7 @@ impl Selector {
                             .get(id)
                             .and_then(|c| c["length"].as_f64())
                             .is_some_and(|full| {
-                                let left = distance_to_boundary(phase, rate, w.duration(full));
+                                let left = distance_to_boundary(phase, rate, w.duration(full), w.once());
                                 if left <= 0. {
                                     return true;
                                 }
@@ -506,8 +508,14 @@ impl Selector {
             s.current = next;
             s.age = 0.;
             if let Some(i) = next {
-                let (rate, bias) = g.clock(b.stops[i].2);
-                *origin = Some((i, self.origins[i].replace(start * rate + bias)));
+                let (_, id, w) = &b.stops[i];
+                let (rate, bias) = g.clock(*w);
+                let backwards = delta.is_sign_negative() != rate.is_sign_negative();
+                let initial = if w.once() && backwards {
+                    clips.get(id).and_then(|c| c["length"].as_f64())
+                        .map_or(0., |full| w.duration(full))
+                } else { 0. };
+                *origin = Some((i, self.origins[i].replace(start * rate + bias - initial)));
             }
         }
         s.before = s.age;

@@ -607,6 +607,9 @@ impl GraphSource {
     pub fn sample_time(&self, w: ClipWindow, position: f64, length: f64, duration: f64) -> f64 {
         if w.once() {
             let t = self.elapsed(w, position, length, duration);
+            if w.selection.is_some() && t == duration && self.child_rate(w) < 0. {
+                return duration;
+            }
             if t >= duration { w.terminal(duration) } else { t.max(0.) }
         } else if self.independent() && duration > 0. {
             self.elapsed(w, position, length, duration).rem_euclid(duration)
