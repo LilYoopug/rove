@@ -521,6 +521,11 @@ fn brick_entries() -> &'static [BrickEntry] {
 fn brick_entry(n: i32) -> Option<&'static BrickEntry> {
     brick_entries().iter().find(|e| e.number == n)
 }
+pub(super) fn brick_name(value: &Json) -> Option<&'static str> {
+    let number = i32::try_from(value.get("$brickcolor")?.as_i64()?).ok()?;
+    Some(brick_entry(number)?.name)
+}
+
 fn brick_close(c: Color3) -> i32 {
     let mut best = (f64::INFINITY, 194);
     for e in brick_entries() {
