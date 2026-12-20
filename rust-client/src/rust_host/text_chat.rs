@@ -1114,6 +1114,14 @@ fn builtin_command(lua: &Lua, ctx: &WorldRef, service: &str, id: &str, text: &st
     let Some(folder) = ctx.borrow().first_child_named(service, "TextChatCommands") else { return Ok(()) };
     if ctx.borrow().nodes.live_parent(id).as_deref() != Some(folder.as_str()) { return Ok(()); }
     let mute = match node_name(ctx, id).as_str() {
+        "RBXEmoteCommand" => {
+            let Some((_, name)) = text.split_once(' ') else { return Ok(()) };
+            let name = name.trim();
+            if !name.is_empty() {
+                super::avatar::chat_emote(lua, ctx, name)?;
+            }
+            return Ok(());
+        }
         command @ ("RBXTeamCommand" | "RBXWhisperCommand") => {
             let query = if command == "RBXWhisperCommand" {
                 let Some((_, query)) = text.split_once(' ') else { return Ok(()) };
@@ -1674,6 +1682,58 @@ mod tests {
         world::set_engine_property(&ctx, "recipient", "UserIdReplicated", json!(OTHER), None).unwrap();
         check("/w Raven", "whisper");
         assert!(sent(&ctx).is_empty());
+    }
+
+    #[test]
+    fn chat_emote_waits_for_clip_and_skips_replaced_character() {
+        for replaced in [false, true] {
+            let (lua, ctx, sched) = runtime();
+            lua.load(r#"
+                local chat = game:GetService("TextChatService")
+                local folder = Instance.new("Folder", chat)
+                folder.Name = "TextChatCommands"
+                local cmd = Instance.new("TextChatCommand", folder)
+                cmd.Name = "RBXEmoteCommand"
+                cmd.PrimaryAlias = "/emote"
+                cmd.SecondaryAlias = "/e"
+                rig = Instance.new("Model", game)
+                h = Instance.new("Humanoid", rig)
+                Instance.new("Animator", h)
+                local d = Instance.new("HumanoidDescription", h)
+                d:SetEmotes({["Hello World"]={1234}})
+                function command(text)
+                    task.spawn(function() chat.TextChannels.RBXGeneral:SendAsync(text) end)
+                end
+            "#).exec().unwrap();
+            let rig = world::instance_id(&lua.globals().get::<Value>("rig").unwrap()).unwrap();
+            world::set_engine_property(&ctx, "me", "Character", json!({"$ref":rig}), None).unwrap();
+            lua.load(if replaced { "command('/emote Hello World')" } else { "command('/e hello world')" }).exec().unwrap();
+            for _ in 0..3 { step(&lua, &sched); }
+            lua.load("assert(#h:GetPlayingAnimationTracks()==0)").exec().unwrap();
+            if replaced {
+                world::set_engine_property(&ctx, "me", "Character", Json::Null, None).unwrap();
+            }
+            crate::rust_host::playback::complete_animation_requests(&lua, &json!([{
+                "reference":"rbxassetid://1234",
+                "clip":{"version":1,"kind":"KeyframeSequence","length":1.0,"looped":false,
+                    "priority":1000,"keyframes":[
+                        {"time":0.0,"name":"Start","markers":[],"poses":[]},
+                        {"time":1.0,"name":"End","markers":[],"poses":[]}
+                    ]}
+            }])).unwrap();
+            let report = scheduler::step(&lua, &sched, Instant::now() + Duration::from_millis(100), Duration::from_millis(100));
+            assert!(report.errors.is_empty(), "{:?}", report.errors);
+            if replaced {
+                lua.load("assert(#h:GetPlayingAnimationTracks()==0)").exec().unwrap();
+            } else {
+                lua.load(r#"
+                    local tracks = h:GetPlayingAnimationTracks()
+                    assert(#tracks==1 and tracks[1].Animation.Name=="Hello World")
+                    assert(tracks[1].Priority==Enum.AnimationPriority.Action)
+                "#).exec().unwrap();
+            }
+            assert!(sent(&ctx).is_empty());
+        }
     }
 
     #[test]
