@@ -2588,7 +2588,7 @@ pub(crate) fn sample_bounds(
                 && (edited.is_some() || shared.is_some() || (cost==0 && contact[0]>0.)) {
                 if shell.faces.is_empty() { return Immersion::default(); }
                 shell_touch = if let Some((part,center,rotation,half))=mesh {
-                    box_cut::MeshProbe::new(&w,part,center,rotation,half,shell.faces.len() as u64)
+                    box_cut::MeshProbe::new(&w,part,center,rotation,half,1)
                         .and_then(|probe|probe.touches_shell(shell))
                 } else {
                     let part = if let Some(box_cut::Bounds {center,axes,half,shape})=oriented {

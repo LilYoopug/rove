@@ -792,6 +792,29 @@ pub(super) enum ShellProbe<'a> {
     Mesh(V3, &'a [[V3;3]]),
 }
 
+// Both inputs are already closed surfaces. Recover shared vertices so the
+// indexed overlap query can check containment once per connected island.
+fn water_contact_body(tris: &[[V3; 3]], offset: V3, work: &mut usize) -> Option<Body> {
+    if tris.len() > 16384 { return None; }
+    charge(work, tris.len() * 3).ok()?;
+    let mut ids = HashMap::new();
+    let mut vertices = Vec::new();
+    let faces = tris.iter().map(|tri| tri.map(|p| {
+        let key = p.map(|v| if v == 0. { 0 } else { v.to_bits() });
+        *ids.entry(key).or_insert_with(|| {
+            vertices.push(add3(p, offset));
+            vertices.len() - 1
+        })
+    })).collect();
+    Some(Body {
+        center: offset,
+        bounds: vertex_bounds(&vertices),
+        geometry: Geometry::Mesh(Mesh {
+            vertices, faces: std::sync::Arc::new(faces), closed: true, welded_shell: false,
+        }),
+    })
+}
+
 // Closed water shells use the same convex distance as part queries,
 // including the analytic sphere radius for exact edge tangencies.
 pub(super) fn shell_contact(shell:&[[V3;3]], probe:ShellProbe<'_>) -> Option<bool> {
@@ -801,7 +824,11 @@ pub(super) fn shell_contact(shell:&[[V3;3]], probe:ShellProbe<'_>) -> Option<boo
         Some(piece_distance(a,b,&mut work).ok()? <= 1e-7)
     };
     if let ShellProbe::Mesh(center,tris) = probe {
-        if tris.len().checked_mul(shell.len())? > 16384 { return None; }
+        if tris.len().checked_mul(shell.len())? > 16384 {
+            let body = water_contact_body(tris, [0.; 3], &mut work)?;
+            let water = water_contact_body(shell, scale3(center, -1.), &mut work)?;
+            return overlap(&body, &water, 1e-7 - CONTACT_EPS, &mut work).ok();
+        }
         for &tri in tris {
             let face = Piece::Triangle(tri.map(|p|add3(p,center)));
             for &bank in shell {
