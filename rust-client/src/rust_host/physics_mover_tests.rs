@@ -13475,6 +13475,52 @@ fn orbiting_spring_compresses_and_releases_between_samples() {
 }
 
 #[test]
+fn counter_rotating_attachments_share_distance_stop_impulses() {
+    run(r#"
+        for _,fixed in {false,true} do
+            for _,kind in {"rope","extension","compression"} do
+                for _,reverse in {false,true} do
+                    local left,l=body(0)
+                    local right,r=body(4)
+                    left.Anchored=fixed
+                    local sign=if kind=="compression" then -1 else 1
+                    l.Position,r.Position=v(.25*sign,0,0),v(-.25*sign,0,0)
+                    local j=Instance.new(if kind=="rope" then "RopeConstraint" else "SpringConstraint",workspace)
+                    j.Attachment0,j.Attachment1=if reverse then r else l,if reverse then l else r
+                    local limit=4+.48*sign
+                    if kind=="rope" then
+                        j.Length,j.Restitution=limit,.5
+                    else
+                        j.LimitsEnabled=true
+                        j.MinLength,j.MaxLength=if sign<0 then limit else 0,if sign>0 then limit else 10
+                        j.Stiffness,j.Damping=0,0
+                    end
+                    local w=120*math.pi
+                    left.AssemblyAngularVelocity,right.AssemblyAngularVelocity=v(0,0,w),v(0,0,-w)
+                    step()
+                    -- Opposite spins cancel vertical separation. Both arms
+                    -- have the same height at impact, even for a fixed pin.
+                    local theta=math.acos(-.96)
+                    local y=.25*sign*math.sin(theta)
+                    local response=(if fixed then 1 else 2)*(1+1.5*y*y)
+                    local dv=-(if kind=="rope" then 1.5 else 1)*2*w*y/response
+                    near(right.AssemblyLinearVelocity,v(dv,0,0),kind.." impulse")
+                    near(right.AssemblyAngularVelocity,v(0,0,-w-1.5*y*dv),kind.." spin")
+                    near(right.Position,v(4+dv*(1/60-theta/w),50,0),kind.." travel")
+                    if not fixed then
+                        near(left.AssemblyLinearVelocity,-right.AssemblyLinearVelocity,"momentum")
+                        near(left.AssemblyAngularVelocity,-right.AssemblyAngularVelocity,"spin")
+                    end
+                    j:Destroy()
+                    left:Destroy()
+                    right:Destroy()
+                end
+            end
+        end
+    "#);
+}
+
+#[test]
 fn spinning_load_hits_distance_stops_between_slack_samples() {
     run(r#"
         p.Anchored=true

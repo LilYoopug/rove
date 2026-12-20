@@ -5875,9 +5875,10 @@ fn run_simulation(
         let count = assemblies.len().max(1);
         let budget = MAX_SIMULATED_ASSEMBLIES.pow(2) * substep_count(MAX_AUTO_DT);
         let cap = (budget / count / count).min(regular_steps * 16).saturating_sub(regular_steps);
-        for mc in &mech_constraints {
+        for (index, mc) in mech_constraints.iter().enumerate() {
             if boundaries.len() >= cap { break; }
-            if let Some(time) = rod::spinning_load_catch(mc, &assemblies, gravity, dt) {
+            let linear = end_pins.binary_search_by_key(&index, |p| p.0).ok().map(|i| end_pins[i].2);
+            if let Some(time) = rod::spinning_load_catch(mc, &assemblies, gravity, dt, linear) {
                 insert_boundary(&mut boundaries, time);
                 if gravity != 0. {
                     for i in mc.recipients() { assemblies[i].split_gravity = true; }

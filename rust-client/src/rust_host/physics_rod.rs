@@ -56,6 +56,13 @@ pub(super) fn ballistic_catch(delta: [f64;3], tangent: [f64;3], angular: [f64;3]
         p[1] -= 0.5*gravity*t*t;
         sub3(add3(p,scale3(arm,1.-cos)),scale3(tangent,sin/omega))
     };
+    curve_catch(delta, limits, dt, acceleration, position)
+}
+
+fn curve_catch(delta: [f64;3], (lo,hi): (f64,f64), dt: f64,
+    acceleration: f64, position: impl Fn(f64) -> [f64;3]) -> Option<f64> {
+    let distance = len3(delta);
+    if distance < lo || distance > hi { return None; }
     // Bound work for nearly grazing or very fast orbits.
     let mut stack = [(0.,[0.;3]); 52];
     let mut depth = 1;
@@ -169,6 +176,7 @@ pub(super) fn fixed_radius(kind: &ConstraintKind) -> Option<f64> {
 // use the rotated lever arm, not the center-of-mass rebound formula.
 pub(super) fn spinning_load_catch(
     mc: &MechanicalConstraintSpec, bodies: &[SimulatedAssembly], gravity: f64, dt: f64,
+    pin_linear: Option<[f64;3]>,
 ) -> Option<f64> {
     let (lo, hi) = match mc.kind {
         ConstraintKind::Rope { length, winch: None, .. } => (0., length),
@@ -184,17 +192,40 @@ pub(super) fn spinning_load_catch(
         let tangent = cross3(body.ang_vel, sub3(point, body.center()));
         if tangent == [0.; 3] { continue; }
         let (target, _, speed, spin, ..) = eval_endpoint(other, bodies);
-        let relative_g = if let Some(j) = other.body() {
+        let (linear, relative_g) = if let Some(j) = other.body() {
             let peer = &bodies[j];
             if peer.joint_count != 1 || !peer.movers.is_empty() || peer.controller_driven
-                || peer.humanoid_id.is_some() || speed != peer.lin_vel { continue; }
-            0.
+                || peer.humanoid_id.is_some() { continue; }
+            (peer.lin_vel, 0.)
         } else {
-            if spin != [0.; 3] { continue; }
-            -gravity
+            (pin_linear.unwrap_or(speed), -gravity)
         };
-        return ballistic_catch(sub3(target, point), tangent, body.ang_vel,
-            sub3(speed, body.lin_vel), relative_g, (lo, hi), dt);
+        let delta = sub3(target, point);
+        let drift = sub3(linear, body.lin_vel);
+        let second = sub3(speed, linear);
+        if second == [0.;3] || spin == body.ang_vel {
+            return ballistic_catch(delta, sub3(tangent, second), body.ang_vel,
+                drift, relative_g, (lo, hi), dt);
+        }
+        // Independent spin axes: integrate each rotating point velocity
+        // separately. Their acceleration magnitudes bound relative curvature.
+        let travel = |w, v| {
+            let rate = len3(w);
+            let arm = scale3(cross3(v, w), 1. / (rate * rate));
+            move |t: f64| {
+                let (sin, cos) = (rate*t).sin_cos();
+                add3(scale3(arm, cos-1.), scale3(v, sin/rate))
+            }
+        };
+        if len3(spin) <= 1e-8 || len3(body.ang_vel) <= 1e-8 { continue; }
+        let a = travel(body.ang_vel, tangent);
+        let b = travel(spin, second);
+        let acceleration = relative_g.abs() + len3(body.ang_vel)*len3(tangent) + len3(spin)*len3(second);
+        return curve_catch(delta, (lo, hi), dt, acceleration, |t| {
+            let mut offset = add3(delta, scale3(drift, t));
+            offset[1] -= 0.5*relative_g*t*t;
+            add3(offset, sub3(b(t), a(t)))
+        });
     }
     None
 }
