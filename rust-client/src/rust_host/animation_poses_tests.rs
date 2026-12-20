@@ -161,6 +161,35 @@ fn apply_joint_velocities_transfers_playback_only_after_separation() {
 }
 
 #[test]
+fn detached_joint_velocity_includes_scaled_track_fades_without_advancing_them() {
+    let (lua, ctx) = setup();
+    complete(&lua, "test", clip(4.));
+    lua.load(r#"
+        rig:ScaleTo(2)
+        track:Play(0,1,0);track.TimePosition=1
+        track:AdjustWeight(0,.5)
+        joint.Enabled=false
+        function checkVelocity(expected)
+            local before=track.WeightCurrent
+            animator:ApplyJointVelocities({joint})
+            local v=arm.AssemblyLinearVelocity-root.AssemblyLinearVelocity
+            assert(math.abs(v.X-expected)<.001,tostring(v))
+            assert(track.WeightCurrent==before and track.TimePosition==1)
+        end
+    "#).exec().unwrap();
+    step(&lua, &ctx, 0.25);
+    lua.load("checkVelocity(-8);track:AdjustWeight(1,.25)").exec().unwrap();
+    step(&lua, &ctx, 0.2499);
+    lua.load("checkVelocity(8)").exec().unwrap();
+    step(&lua, &ctx, 0.01);
+    lua.load("checkVelocity(0);track:Stop(.25)").exec().unwrap();
+    step(&lua, &ctx, 0.125);
+    lua.load("checkVelocity(-16)").exec().unwrap();
+    step(&lua, &ctx, 0.25);
+    lua.load("track:Play(.25,1,0);track.TimePosition=1;checkVelocity(16)").exec().unwrap();
+}
+
+#[test]
 fn apply_joint_velocities_includes_spin_and_inherited_motion_in_order() {
     let (lua,ctx)=setup();
     let mut data=clip(4.);

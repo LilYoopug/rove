@@ -70,6 +70,22 @@ fn assembly(
     Ok(Some(root))
 }
 
+fn contributes(t: &TrackState) -> bool {
+    t.active && (t.weight > 0. || (t.fade_elapsed < t.fade_duration && t.target_weight > 0.))
+}
+
+// Fade time advances in wall seconds, independently of playback direction
+// and even during Stop(fade). Keep both samples on the active ramp.
+fn sample_weights(t: &TrackState, dt: f64) -> [f64; 2] {
+    if t.fade_elapsed >= t.fade_duration {
+        return [t.weight; 2];
+    }
+    let start = t.fade_elapsed.min((t.fade_duration - dt).max(0.));
+    [start, start + dt].map(|time| {
+        t.fade_from + (t.target_weight - t.fade_from) * (time / t.fade_duration).min(1.)
+    })
+}
+
 fn rate(t: &TrackState, store: &Store) -> f64 {
     t.speed
         * t.graph_source
@@ -141,9 +157,15 @@ fn sample(
     let mut dt = 1. / 1024_f64;
     for track in &store.tracks {
         let t = track.borrow();
-        if t.animator != animator || !t.active || !t.playing || t.weight <= 0. {
+        if t.animator != animator || !contributes(&t) {
             continue;
         }
+        if t.fade_elapsed < t.fade_duration && t.target_weight != t.fade_from {
+            // Subnormal durations must not turn the shared divisor into zero.
+            let step = t.fade_duration / 1024.;
+            if step > 0. { dt = dt.min(step); }
+        }
+        if !t.playing { continue; }
         let speed = rate(&t, &store).abs();
         if speed == 0. { continue; }
         let length = t.length.unwrap_or(t.position);
@@ -197,9 +219,10 @@ fn sample(
         (0..joints.len()).map(|_| Default::default()).collect();
     for track in &store.tracks {
         let t = track.borrow();
-        if t.animator != animator || !t.active || t.weight <= 0. {
+        if t.animator != animator || !contributes(&t) {
             continue;
         }
+        let weights = sample_weights(&t, dt);
         let end = t.length.unwrap_or(t.position).max(0.);
         let span = if t.playing { dt * rate(&t, &store) } else { 0. };
         let start = (t.position + span.min(0.)).clamp(0., (end - span.abs()).max(0.));
@@ -309,7 +332,7 @@ fn sample(
                         let (pose, weight) = poses[k].as_ref().unwrap();
                         samples[index][k].push(Contribution {
                             priority: if t.priority == 1000 { -1 } else { t.priority },
-                            weight: weight * t.weight * (if base.is_some() { 1. } else { influence }) * mask,
+                            weight: weight * weights[k] * (if base.is_some() { 1. } else { influence }) * mask,
                             frame: pose.clone(),
                         });
                     }
@@ -408,8 +431,7 @@ pub(crate) fn apply(
             store.tracks.iter().any(|t| {
                 let t = t.borrow();
                 t.animator == animator
-                    && t.active
-                    && t.weight > 0.
+                    && contributes(&t)
                     && t.clip_ids()
                         .any(|id| store.animation_clips.contains_key(id))
             })
