@@ -1035,10 +1035,15 @@ fn command_player(ctx: &WorldRef, query: &str) -> Option<String> {
     if ambiguous { None } else { display }
 }
 
-fn show_command_help(lua: &Lua, ctx: &WorldRef, service: &str) -> mlua::Result<()> {
+fn command_reply(lua: &Lua, ctx: &WorldRef, service: &str, text: &str) -> mlua::Result<()> {
     let Some(channels) = ctx.borrow().first_child_named(service, "TextChannels") else { return Ok(()) };
     let Some(system) = ctx.borrow().first_child_named(&channels, "RBXSystem") else { return Ok(()) };
     if !world::is_a(ctx, &system, "TextChannel") { return Ok(()); }
+    display_system_message(lua, ctx, &system, MultiValue::from_vec(vec![Value::String(lua.create_string(text)?)]))?;
+    Ok(())
+}
+
+fn show_command_help(lua: &Lua, ctx: &WorldRef, service: &str) -> mlua::Result<()> {
     let mut aliases = Vec::new();
     let commands = ctx.borrow().nodes.class_ids("TextChatCommand");
     for id in commands {
@@ -1059,8 +1064,7 @@ fn show_command_help(lua: &Lua, ctx: &WorldRef, service: &str) -> mlua::Result<(
     aliases.sort_unstable();
     aliases.dedup();
     let text = format!("Chat commands: {}", aliases.join(", "));
-    display_system_message(lua, ctx, &system, MultiValue::from_vec(vec![Value::String(lua.create_string(text)?)]))?;
-    Ok(())
+    command_reply(lua, ctx, service, &text)
 }
 
 // Switching the input bar never creates a private channel, grants membership,
@@ -1135,6 +1139,16 @@ fn builtin_command(lua: &Lua, ctx: &WorldRef, service: &str, id: &str, text: &st
             return Ok(());
         }
         "RBXHelpCommand" => return show_command_help(lua, ctx, service),
+        "RBXVersionCommand" => {
+            let Some(Value::UserData(item)) =
+                super::service_requests::chat_property(lua, ctx, service, "ChatVersion")?
+                else { return Ok(()) };
+            if super::enums::enum_item_type(&item) == Some("ChatVersion") {
+                let name = super::enums::enum_item_name(&item)?;
+                command_reply(lua, ctx, service, &format!("Chat version: {name}"))?;
+            }
+            return Ok(());
+        }
         "RBXConsoleCommand" => {
             super::services::set_dev_console_visible(lua, ctx, true);
             return Ok(());
@@ -1734,6 +1748,41 @@ mod tests {
             }
             assert!(sent(&ctx).is_empty());
         }
+    }
+
+    #[test]
+    fn version_aliases_report_effective_chat_version_locally() {
+        let (lua, ctx, sched) = runtime();
+        lua.load(r#"
+            local chat = game:GetService("TextChatService")
+            local folder = Instance.new("Folder", chat)
+            folder.Name = "TextChatCommands"
+            local cmd = Instance.new("TextChatCommand", folder)
+            cmd.Name = "RBXVersionCommand"
+            cmd.PrimaryAlias = "/version"
+            cmd.SecondaryAlias = "/v"
+            replies = {}
+            chat.TextChannels.RBXSystem.MessageReceived:Connect(function(m)
+                assert(m.TextSource == nil)
+                table.insert(replies, m.Text)
+            end)
+            function ask(alias)
+                task.spawn(function() chat.TextChannels.RBXGeneral:SendAsync(alias) end)
+            end
+            ask("/version")
+        "#).exec().unwrap();
+        for _ in 0..4 { step(&lua, &sched); }
+        world::set_engine_property(&ctx, "tcs", "ChatVersion", json!({
+            "$enum":{"type":"ChatVersion","name":"LegacyChatService","value":0}
+        }), None).unwrap();
+        lua.load("ask('/v')").exec().unwrap();
+        for _ in 0..4 { step(&lua, &sched); }
+        lua.load(r#"
+            assert(#replies == 2)
+            assert(replies[1] == "Chat version: TextChatService", replies[1])
+            assert(replies[2] == "Chat version: LegacyChatService", replies[2])
+        "#).exec().unwrap();
+        assert!(sent(&ctx).is_empty());
     }
 
     #[test]
