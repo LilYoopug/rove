@@ -3138,6 +3138,38 @@ fn received_free_assembly() -> mlua::Result<(Lua, WorldRef)> {
 }
 
 #[test]
+fn received_legacy_root_speed_survives_weld_refresh() -> mlua::Result<()> {
+    let (lua, world) = received_free_assembly()?;
+    super::world::apply_delta_with_lua(&lua, &world, &json!({
+        "version":1,"delta":true,"sequence":2,"actions":[
+            {"kind":"set","sequence":2,"id":"Base","fields":{
+                "Velocity":{"$vector3":[8,0,0]},"RotVelocity":{"$vector3":[0,4,0]}}}
+        ]
+    }), None)?;
+    let read = || lua.load("local t = workspace.Trim; return t.AssemblyLinearVelocity.X, t.AssemblyAngularVelocity.Y")
+        .eval::<(i32, i32)>();
+    assert_eq!(read()?, (8,4));
+    super::world::apply_delta_with_lua(&lua, &world, &json!({
+        "version":1,"delta":true,"sequence":3,"actions":[
+            {"kind":"set","sequence":3,"id":"Base","fields":{"RootPriority":101}}
+        ]
+    }), None)?;
+    assert_eq!(read()?, (8,4));
+    super::world::apply_delta_with_lua(&lua, &world, &json!({
+        "version":1,"delta":true,"sequence":4,"actions":[
+            {"kind":"set","sequence":4,"id":"Base","fields":{"AssemblyLinearVelocity":{"$vector3":[7,0,0]}}}
+        ]
+    }), None)?;
+    super::world::apply_delta_with_lua(&lua, &world, &json!({
+        "version":1,"delta":true,"sequence":5,"actions":[
+            {"kind":"set","sequence":5,"id":"Base","fields":{"RootPriority":102}}
+        ]
+    }), None)?;
+    assert_eq!(read()?, (7,4));
+    Ok(())
+}
+
+#[test]
 fn received_late_weld_endpoint_refreshes_existing_branch() -> mlua::Result<()> {
     let (lua, world) = received_free_assembly()?;
     super::world::apply_delta_with_lua(&lua, &world, &json!({

@@ -6260,6 +6260,25 @@ pub(super) fn mass_assembly_members(ctx: &WorldRef, id: &str) -> mlua::Result<Ve
     super::joint_graph::Graph::build(ctx, super::joint_graph::Scope::Rigid)?.connected(id, true)
 }
 
+// Assembly refreshes can happen long after the last speed packet. Use
+// the same report that moved the members, preserving local overrides
+// and preferring the assembly field when a PV supplied both names.
+pub(crate) fn reported_root_speed(w: &world::World, root: &str, key: &str) -> Option<Json> {
+    let alias = match key {
+        "AssemblyLinearVelocity" => "Velocity",
+        "AssemblyAngularVelocity" => "RotVelocity",
+        _ => return None,
+    };
+    let current = world::get_property_from_world(w, root, key).ok();
+    if world::local_data(w, root).is_some_and(|data| data.local_overrides.contains_key(key)) {
+        return current;
+    }
+    if current.is_none() || world::property_revision_in(w, root, alias) > world::property_revision_in(w, root, key) {
+        return world::get_property_from_world(w, root, alias).ok().or(current);
+    }
+    current
+}
+
 // Initial snapshots and newly streamed members may have no motion row
 // until the next physics packet. Resolve only missing fields, without
 // copying root data that could become stale after a weld is detached.
@@ -6275,7 +6294,7 @@ pub(super) fn missing_member_speed(ctx: &WorldRef, id: &str, key: &str) -> Optio
     // An anchored root can still prescribe conveyor motion. Read its
     // reported speed without moving the geometry or caching it on the pad.
     if root == id { return None; }
-    world::get_property_from_world(&ctx.borrow(), &root, key).ok()
+    reported_root_speed(&ctx.borrow(), &root, key)
 }
 
 pub(crate) type RootScore = (bool, bool, i64, f64);
