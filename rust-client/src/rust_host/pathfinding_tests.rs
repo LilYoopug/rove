@@ -3083,10 +3083,15 @@ fn received_free_assembly_follows_only_its_moving_root() -> mlua::Result<()> {
     let mut base = part("Base",0.,100);
     base["properties"]["AssemblyLinearVelocity"] = json!({"$vector3":[1,2,3]});
     base["properties"]["AssemblyAngularVelocity"] = json!({"$vector3":[0,1,0]});
+    let mut other = part("Other",30.,110);
+    other["properties"]["AssemblyLinearVelocity"] = json!({"$vector3":[0,5,0]});
+    other["properties"]["AssemblyAngularVelocity"] = json!({"$vector3":[0,0,3]});
+    let mut alternate = weld("alternate","Other","Panel",1.);
+    alternate["properties"]["Enabled"] = json!(false);
     let snapshot = json!({"version":1,"sequence":1,"services":{"Workspace":"ws"},"nodes":[
         {"id":"game","class_name":"DataModel","name":"game","parent":null},
         {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game"},
-        part("Panel",2.,0),base,part("Trim",3.,0),
+        part("Panel",2.,0),base,part("Trim",3.,0),other,alternate,
         weld("w1","Panel","Base",-2.),weld("w2","Panel","Trim",1.)
     ]});
     let world = Rc::new(RefCell::new(World::from_snapshot(&snapshot, None).unwrap()));
@@ -3153,6 +3158,19 @@ fn received_free_assembly_follows_only_its_moving_root() -> mlua::Result<()> {
     lua.load(r#"
         assert(workspace.Panel.AssemblyLinearVelocity==Vector3.new(4,0,0))
         assert(workspace.Trim.RotVelocity==Vector3.new(0,2,0))
+    "#).exec()?;
+    super::world::apply_delta_with_lua(&lua, &world, &json!({
+        "version":1,"delta":true,"sequence":8,"actions":[
+            {"kind":"set","sequence":7,"id":"w1","fields":{"Enabled":false}},
+            {"kind":"set","sequence":8,"id":"alternate","fields":{"Enabled":true}}
+        ]
+    }), None)?;
+    lua.load(r#"
+        local v=Vector3.new
+        assert(workspace.Panel.AssemblyRootPart==workspace.Other)
+        assert(workspace.Panel.AssemblyLinearVelocity==v(0,5,0), tostring(workspace.Panel.AssemblyLinearVelocity))
+        assert(workspace.Trim.AssemblyAngularVelocity==v(0,0,3))
+        assert(workspace.Base.AssemblyLinearVelocity==v(4,0,0))
     "#).exec()
 }
 
