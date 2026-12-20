@@ -519,15 +519,29 @@ impl Spin {
         gravity: f64,
         rail_position: Option<slider::Stop>,
     ) {
+        if let Some((i, linear, angular)) = self.fixed_motion(mc, bodies, h, gravity, rail_position, false) {
+            bodies[i].ang_vel = angular;
+            bodies[i].lin_vel = linear;
+        }
+    }
+
+    // Sweep planning reads pre-gravity velocity. The live pass already
+    // includes gravity and any other impulses accumulated this substep.
+    pub(super) fn fixed_motion(
+        &self, mc: &MechanicalConstraintSpec, bodies: &[SimulatedAssembly],
+        h: f64, gravity: f64, rail_position: Option<slider::Stop>, preview: bool,
+    ) -> Option<(usize, [f64;3], [f64;3])> {
         let (i, sign) = match (mc.ep0.body(), mc.ep1.body()) {
             (None, Some(i)) => (i, 1.),
             (Some(i), None) => (i, -1.),
-            _ => return,
+            _ => return None,
         };
         let (p, a, v0, w0, ..) = eval_endpoint(&mc.ep0, bodies);
         let (q, b, v1, w1, ..) = eval_endpoint(&mc.ep1, bodies);
         let (pivot_velocity, support_spin) = if sign > 0. { (v0, w0) } else { (v1, w1) };
-        let body = &mut bodies[i];
+        let body = &bodies[i];
+        let mut linear = body.lin_vel;
+        if preview && !body.humanoid_flying { linear[1] -= gravity * h; }
         let axis = if sign < 0. {
             col0(&b)
         } else {
@@ -551,16 +565,16 @@ impl Spin {
         let tangent = sub3(tangent, scale3(rail, lever));
         let inertia = dot3(axis, body.momentum(axis)) + body.mass * dot3(tangent, tangent);
         if inertia <= 0. {
-            return;
+            return None;
         }
         // Project relative to the support's rigid motion. A passive hinge
         // transmits transverse spin but cannot drive the free axis.
         let support_arm = if sign > 0. { add3(arm, station) } else { arm };
         let carried = add3(pivot_velocity, cross3(support_spin, support_arm));
-        let center_speed = sign * dot3(rail, sub3(body.lin_vel, carried));
+        let center_speed = sign * dot3(rail, sub3(linear, carried));
         let mut carried = add3(carried, scale3(rail, sign * center_speed));
         let momentum = dot3(axis, body.momentum(sub3(body.ang_vel, support_spin)))
-            + body.mass * dot3(tangent, sub3(body.lin_vel, carried));
+            + body.mass * dot3(tangent, sub3(linear, carried));
         let mut speed = sign * momentum / inertia;
         // At an engaged angular stop, the weight of an offset arm is
         // supported by the pin. Only incoming motion can cause a bounce.
@@ -612,8 +626,8 @@ impl Spin {
         if supported * speed < 0. {
             speed = if speed.abs() > supported.abs() { speed + supported } else { 0. };
         }
-        body.ang_vel = add3(support_spin, scale3(axis, sign * speed));
-        body.lin_vel = add3(carried, scale3(tangent, sign * speed));
+        Some((i, add3(carried, scale3(tangent, sign * speed)),
+            add3(support_spin, scale3(axis, sign * speed))))
     }
 
     // A rail impulse acts at Attachment1, so it cannot change angular
