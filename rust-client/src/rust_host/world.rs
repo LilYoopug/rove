@@ -3495,7 +3495,7 @@ fn actor_overlay_is_noop(root_node: &Node, actor_node: &Node) -> bool {
     root_node.local_revision == actor_node.local_revision
         && actor_node.local_overrides.keys().all(|key| {
             root_owned_overlay_key(root_node, key) || inherited_motion(root_node, actor_node, key)
-                || root_node.local_overrides.get(key) == actor_node.local_overrides.get(key)
+                || root_node.local_overrides.same_value(key, &actor_node.local_overrides)
         })
         && (!actor_node.local_overrides.contains_key("Name") || root_node.name == actor_node.name)
         && (!actor_node.local_overrides.contains_key("Parent") || root_node.parent == actor_node.parent)
