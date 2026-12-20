@@ -369,6 +369,7 @@ pub(in crate::rust_host) fn animation_frames(
     let mut markers = Vec::new();
     let mut times = Vec::new();
     let mut key_count = 0;
+    let mut spans = Vec::new();
     let mut nodes = 0;
     let mut read = |key: &str| -> mlua::Result<Arc<Data>> {
         let data = data(ctx, key)?;
@@ -376,6 +377,9 @@ pub(in crate::rust_host) fn animation_frames(
         key_count += len;
         if key_count > 65536 {
             return Err(err("curve animation key limit exceeded"));
+        }
+        if len > 1 && !matches!(data.as_ref(), Data::Marker(_)) {
+            spans.push((data.time(0), data.time(len-1)));
         }
         for i in 0..len {
             let t = data.time(i);
@@ -494,7 +498,7 @@ pub(in crate::rust_host) fn animation_frames(
     ).map_err(|_| err("curve animation exceeds preview limits"))?;
     let motion_end = times.iter().copied().fold(0., f64::max);
     let required = markers.iter().map(|m| m.0).chain([duration]).collect();
-    let times = animation_codec::curve_preview_times(times, motion_end, budget, required)
+    let times = animation_codec::curve_preview_times(times, motion_end, budget, required, spans)
         .map_err(|_| err("curve animation exceeds preview limits"))?;
     markers.sort_by(|a, b| a.0.total_cmp(&b.0));
     let mut markers = markers.into_iter().peekable();
