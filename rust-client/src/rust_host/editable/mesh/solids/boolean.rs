@@ -223,6 +223,26 @@ fn bounds(s: &Surface) -> (V, V) {
     }
     (min, max)
 }
+// A closed shell subtends 4π steradians at an interior point and zero
+// outside. Unlike a single ray, this doesn't double-count shared edges.
+fn encloses(shell: &Surface, point: V, budget: &mut Budget) -> Result<bool> {
+    let mut angle = 0.;
+    for face in shell {
+        budget.spend(face.len())?;
+        let a = sub(face[0], point);
+        let la = length(a);
+        for edge in face[1..].windows(2) {
+            let b = sub(edge[0], point);
+            let c = sub(edge[1], point);
+            let (lb, lc) = (length(b), length(c));
+            let numerator = dot(a, cross(b, c));
+            let denominator = la * lb * lc + dot(a, b) * lc + dot(b, c) * la + dot(c, a) * lb;
+            angle += 2. * numerator.atan2(denominator);
+        }
+    }
+    Ok(angle.abs() > std::f64::consts::TAU)
+}
+
 pub(super) fn connected(s: Surface, split: bool) -> Result<Vec<Surface>> {
     if s.is_empty() {
         return Ok(vec![]);
@@ -243,14 +263,27 @@ pub(super) fn connected(s: Surface, split: bool) -> Result<Vec<Surface>> {
     if shells.len() > 256 {
         return Err(err("Too many disjoint results"));
     }
-    for hole in cavities {
-        let (lo, hi) = bounds(&hole);
-        let outer = shells
-            .iter_mut()
-            .filter(|((a, b), _, _)| (0..3).all(|i| a[i] <= lo[i] + EPS && b[i] >= hi[i] - EPS))
-            .min_by(|a, b| a.1.total_cmp(&b.1))
-            .ok_or_else(|| err("Cannot assign an open or inverted surface"))?;
-        outer.2.extend(hole);
+    let mut budget = Budget(6_000_000);
+    let mut destinations = Vec::with_capacity(cavities.len());
+    for hole in &cavities {
+        let (lo, hi) = bounds(hole);
+        let mut best = f64::INFINITY;
+        let mut owner = None;
+        for (index, ((a, b), vol, shell)) in shells.iter().enumerate() {
+            if *vol >= best || (0..3).any(|i| a[i] > lo[i] + EPS || b[i] < hi[i] - EPS) {
+                continue;
+            }
+            // Disjoint closed components cannot cross, so one boundary
+            // point suffices, even for cavities with an exterior centroid.
+            if encloses(shell, hole[0][0], &mut budget)? {
+                best = *vol;
+                owner = Some(index);
+            }
+        }
+        destinations.push(owner.ok_or_else(|| err("Cannot assign an open or inverted surface"))?);
+    }
+    for (index, hole) in destinations.into_iter().zip(cavities) {
+        shells[index].2.extend(hole);
     }
     Ok(shells.into_iter().map(|s| s.2).collect())
 }
@@ -652,6 +685,34 @@ pub(super) fn install(ctx: &WorldRef) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cavity_belongs_to_the_solid_not_a_smaller_overlapping_box() -> Result<()> {
+        let mut diagonal = primitives::make(1, [14., 0.5, 1.5], 0.)?;
+        for p in diagonal.iter_mut().flatten() {
+            let [x, y, z] = *p;
+            *p = [(x - y) / 2f64.sqrt(), (x + y) / 2f64.sqrt(), z];
+        }
+        let shifted = |size: f64| -> Result<Surface> {
+            let mut s = primitives::make(1, [size; 3], 0.)?;
+            for p in s.iter_mut().flatten() {
+                p[0] -= 3.;
+                p[1] += 3.;
+            }
+            Ok(s)
+        };
+        let mut hole = shifted(1.)?;
+        for face in &mut hole { face.reverse(); }
+        let mut input = diagonal;
+        input.extend(shifted(3.)?);
+        input.extend(hole);
+        let pieces = connected(input, true)?;
+        assert_eq!(pieces.len(), 2);
+        let mut masses = pieces.iter().map(volume).collect::<Vec<_>>();
+        masses.sort_by(f64::total_cmp);
+        assert!((masses[0] - 10.5).abs() < EPS && (masses[1] - 26.).abs() < EPS, "{masses:?}");
+        Ok(())
+    }
+
     #[test]
     fn constructive_volumes_and_cavities() -> Result<()> {
         let a = primitives::make(1, [2.; 3], 0.)?;
