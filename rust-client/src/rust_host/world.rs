@@ -8927,6 +8927,7 @@ fn local_service_supported(class: &str) -> bool {
             | "ContextActionService"
             | "Lighting"
             | "CoreGui"
+            | "CoreGuiConfiguration"
             | "Debris"
             | "CollectionService"
             | "TweenService"
@@ -9199,6 +9200,12 @@ pub fn ensure_client_service(lua: &Lua, ctx: &WorldRef, class: &str) -> mlua::Re
             "server_owned":false,"property_revisions":{}
         }}),
     );
+    if class == "CoreGuiConfiguration" {
+        for kind in ["CapturesViewConfiguration", "PlayerListConfiguration", "SelfViewConfiguration"] {
+            let child = create_internal_instance(lua, ctx, kind, Some(&id))?;
+            set_property(lua, ctx, &id, kind, json!({"$ref": instance_id(&child)}))?;
+        }
+    }
     hierarchy_changed(lua, ctx, &id, None, Some(game_id))?;
     if class == "ControllerService" {
         super::input::ensure_humanoid_controller(lua, ctx, &id)?;

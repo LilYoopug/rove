@@ -144,6 +144,29 @@ fn setup() -> (mlua::Lua, super::world::WorldRef, mlua::Function, mlua::Function
 }
 
 #[test]
+fn core_gui_configurations_are_local_and_reused() {
+    let (lua, _world, _, _) = setup();
+    lua.load(r#"
+        local service = game:GetService("CoreGuiConfiguration")
+        for kind, open in pairs({
+            PlayerListConfiguration = true,
+            CapturesViewConfiguration = false,
+            SelfViewConfiguration = false,
+        }) do
+            local item = service[kind]
+            assert(item:IsA("BaseCoreGuiConfiguration") and item.ClassName == kind)
+            assert(item.Parent == service and item == service:FindFirstChild(kind))
+            assert(item.Enabled and item.Open == open, kind)
+            assert(not pcall(Instance.new, kind))
+            item.Open = not open
+            local again = game:GetService("CoreGuiConfiguration")[kind]
+            assert(again == item and again.Open == not open)
+        end
+        assert(#service:GetChildren() == 3)
+    "#).exec().unwrap();
+}
+
+#[test]
 fn reflection_metadata_hierarchy_clones_and_resets_inherited_defaults() {
     let (lua, _world, _, _) = setup();
     lua.load(r#"
