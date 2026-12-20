@@ -153,13 +153,11 @@ pub(crate) fn apply_scale_batch(
         if !seen.insert(&write.id) {
             return Err(error("duplicate scale target"));
         }
-        let node = w
-            .nodes
-            .get(&write.id)
-            .filter(|n| !n.destroyed)
+        let entry = w.nodes.entry(&write.id)
+            .filter(|entry| !entry.destroyed())
             .ok_or_else(|| error("scale target is unavailable"))?;
         for (key, value) in &write.fields {
-            if node_property(node, key).as_ref() != Some(value) {
+            if get_property_from_entry(&w, &write.id, key, entry).as_ref().ok() != Some(value) {
                 changes.push((write.id.clone(), key.clone()));
             }
             if !actor {

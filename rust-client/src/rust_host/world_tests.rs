@@ -5171,6 +5171,48 @@ fn assert_noop_set_attribute_nil_keeps_data_none(lua: &Lua, world: &WorldRef, id
 }
 
 #[test]
+fn projected_scale_keeps_untouched_descendants_cold_and_parts_in_overlays() -> mlua::Result<()> {
+    use crate::{engine_world_projection::ProjectionContext, engine_world_view::SharedWorldView};
+    use rove_client_core::{schema::Schema, world::WorldStore};
+    let mut nodes = vec![
+        json!({"id":"game","class_name":"DataModel","name":"game"}),
+        json!({"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game"}),
+        json!({"id":"rig","class_name":"Model","name":"Rig","parent":"ws",
+            "properties":{"Scale":1,"PrimaryPart":{"$ref":"p0"}}}),
+    ];
+    for i in 0..64 {
+        nodes.push(json!({"id":format!("f{i}"),"class_name":"Folder","parent":"rig","name":"Folder"}));
+        nodes.push(json!({"id":format!("p{i}"),"class_name":"Part","name":format!("P{i}"),"parent":"rig",
+            "properties":{"Size":{"$vector3":[2,2,2]},"Anchored":true,
+                "CFrame":{"$cframe":{"position":[i,0,0],"rotation_id":2}},
+                "PivotOffset":{"$cframe":{"position":[0,0,0],"rotation_id":2}}}}));
+    }
+    let store = WorldStore::from_snapshot(&json!({"version":1,"sequence":1,"nodes":nodes})).unwrap();
+    let schema = Schema { version: 3, flags: 0, enums: vec![], classes: vec![], properties: vec![], events: vec![],
+        strings: vec![], names: vec![], lr_types: vec![], parent_property_id: 0, decoded_bytes: 0 };
+    let view = SharedWorldView::projected(store.view(), ProjectionContext::new(&schema, Default::default()).unwrap());
+    let world = Rc::new(RefCell::new(World::from_snapshot(
+        &json!({"version":1,"sequence":1,"services":{"Workspace":"ws"},"nodes":[]}), Some(&view)).unwrap()));
+    let lua = Lua::new();
+    super::install_bindings(&lua, &world)?;
+    let actor = Rc::new(RefCell::new(world.borrow().fork_for_actor("worker")));
+    let actor_lua = Lua::new();
+    super::install_bindings(&actor_lua, &actor)?;
+    for (lua, world) in [(&lua, &world), (&actor_lua, &actor)] {
+        for scale in [2, 1] {
+            lua.load(format!("workspace.Rig:ScaleTo({scale})")).exec()?;
+            let w = world.borrow();
+            let cold = (0..64).filter(|i| !w.nodes.is_materialized(&format!("f{i}"))).count();
+            let overlays = (0..64).filter(|i| w.nodes.has_overlay(&format!("p{i}"))).count();
+            assert_eq!((cold, overlays), (64, 64));
+            drop(w);
+            assert_eq!(lua.load("return workspace.Rig.P63.Position.X").eval::<i32>()?, 63 * scale);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn property_reads_on_projected_records_do_not_expand_wrappers() {
     use crate::{engine_world_projection::ProjectionContext, engine_world_view::SharedWorldView};
     use rove_client_core::{schema::Schema, world::WorldStore};
