@@ -324,11 +324,8 @@ impl Socket {
                 }
             }
             if self.universal {
-                let (u,v) = (col1(&a.frame()),col1(&b.frame()));
-                let cross = cross3(u,v);
-                let len = len3(cross);
-                let axis = if len<1e-10 {col0(&a.frame())} else {scale3(cross,len.recip())};
-                Self::owned_stop(&mut a,&mut b,axis,-dot3(u,v).atan2(len),AngularStop::Locked,0.);
+                let (axis, error) = universal_bend(&a.frame(), &b.frame(), sub3(b.spin, a.spin));
+                Self::owned_stop(&mut a,&mut b,axis,error,AngularStop::Locked,0.);
             }
             if let Some(max) = self.cone {
                 let (axis,angle) = moving_swing(&a.frame(),&b.frame(),sub3(b.spin,a.spin));
@@ -740,20 +737,47 @@ impl Socket {
 }
 
 // A universal joint allows rotation about either secondary axis but not
-// about their cross product. Parallel axes need a deterministic initial bend.
-fn perpendicular(mc: &MechanicalConstraintSpec, bodies: &mut [SimulatedAssembly]) {
-    let (_, a, ..) = eval_endpoint(&mc.ep0, bodies);
-    let (_, b, ..) = eval_endpoint(&mc.ep1, bodies);
-    let (u, v) = (col1(&a), col1(&b));
+// about their cross product. At either pole, follow the same limiting
+// direction as a torsion spring acting on the two secondary axes.
+fn universal_bend(a: &[f64; 9], b: &[f64; 9], relative: [f64; 3]) -> ([f64; 3], f64) {
+    let (u, v) = (col1(a), col1(b));
     let cross = cross3(u, v);
     let length = len3(cross);
     let axis = if length < 1e-10 {
-        col0(&a)
+        torsion::axis(a, b, relative)
     } else {
         scale3(cross, 1. / length)
     };
-    let error = -dot3(u, v).atan2(length);
+    (axis, -dot3(u, v).atan2(length))
+}
+
+fn perpendicular(mc: &MechanicalConstraintSpec, bodies: &mut [SimulatedAssembly]) {
+    let (_, a, _, wa, ..) = eval_endpoint(&mc.ep0, bodies);
+    let (_, b, _, wb, ..) = eval_endpoint(&mc.ep1, bodies);
+    let (axis, error) = universal_bend(&a, &b, sub3(wb, wa));
     Socket::correct(mc, bodies, axis, error, None);
+}
+
+#[test]
+fn universal_owned_follows_incoming_bend_at_both_secondary_poles() {
+    for sign in [-1., 1.] {
+        for reverse in [false, true] {
+            let mut body = PartFrame {
+                id: 1, position: [0.; 3], linear: [0.; 3], angular: [0., 2., 3.],
+                rotation: [1., 0., 0., 0., sign, 0., 0., 0., sign],
+            };
+            let inertia = JointInertia { diagonal: [1.; 3], wedge: None };
+            let fixed = End::fixed([0.; 3], IDENTITY_ROT, [0.; 3], [0.; 3]);
+            let moving = End::moving(&mut body, 1., inertia, [0.; 3], IDENTITY_ROT);
+            let (a, b) = if reverse { (moving, fixed) } else { (fixed, moving) };
+            let joint = Socket { universal: true, ..Socket::pin_only() };
+            joint.solve_owned(a, b, 1. / 60., None);
+            // The transverse Z motion selects the bend plane and is then
+            // blocked; spin about the fixed secondary axis remains free.
+            assert!(len3(sub3(body.angular, [0., 2., 0.])) < 1e-8, "{:?}", body.angular);
+            assert!(len3(sub3(col1(&body.rotation), [-sign, 0., 0.])) < 1e-8);
+        }
+    }
 }
 
 #[test]
