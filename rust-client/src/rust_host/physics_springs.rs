@@ -54,7 +54,10 @@ pub(super) fn loaded_stop(
     let delta = sub3(q, p);
     let upper = dot3(delta, sub3(u, v)) > 0.;
     let length = if upper { max_length } else { min_length };
-    (length > 0. && len3(delta) == length).then_some((length, upper))
+    let distance = len3(delta);
+    let outside = if upper { distance > length } else { distance < length };
+    (length > 0. && (distance == length || (outside && rod::rounded_stop(p, q, distance, length))))
+        .then_some((length, upper))
 }
 
 pub(super) fn impact(

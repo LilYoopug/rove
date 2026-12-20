@@ -734,6 +734,16 @@ pub(super) struct Impact {
 
 // Solve |delta + speed*t| = length for the outward crossing. The
 // rationalized root avoids cancellation when the rope is almost taut.
+// A Vector3 subtraction may leave a nominally taut link just outside
+// its legal range. Only admit errors compatible with the radial component
+// of world-coordinate rounding, capped relative to the link itself.
+pub(super) fn rounded_stop(p: [f64; 3], q: [f64; 3], distance: f64, length: f64) -> bool {
+    let error = (distance - length).abs();
+    if distance <= 0. || error > length * 1e-6 { return false; }
+    let scale = (0..3).map(|i| (q[i]-p[i]).abs() * (p[i].abs()+q[i].abs())).sum::<f64>();
+    error * distance <= scale * f32::EPSILON as f64
+}
+
 pub(super) fn impact(
     mc: &MechanicalConstraintSpec, bodies: &[SimulatedAssembly], h: f64,
 ) -> Option<Impact> {
@@ -743,13 +753,23 @@ pub(super) fn impact(
     let (q, _, u, ..) = eval_endpoint(&mc.ep1, bodies);
     let delta = sub3(q, p);
     let speed = sub3(u, v);
+    let distance = len3(delta);
+    if distance > length && rounded_stop(p, q, distance, length) {
+        // Predict on the sphere, but validate against the actual free flight.
+        let start = scale3(delta, length / distance);
+        let mut hit = extension(start, speed, length, restitution, h)?;
+        hit.end = add3(delta, scale3(speed, h));
+        hit.shift = add3(hit.shift, sub3(start, delta));
+        return Some(hit);
+    }
     extension(delta, speed, length, restitution, h)
 }
 
 fn crossing(delta: [f64; 3], speed: [f64; 3], length: f64, h: f64) -> Option<(f64, f64)> {
     let end = add3(delta, scale3(speed, h));
     let slack = length * length - dot3(delta, delta);
-    if slack < 0. || dot3(end, end) <= length * length { return None; }
+    if slack < -8. * f64::EPSILON * length * length || dot3(end, end) <= length * length { return None; }
+    let slack = slack.max(0.);
     let a = dot3(speed, speed);
     let b = dot3(delta, speed);
     let root = (b*b + a*slack).sqrt();
