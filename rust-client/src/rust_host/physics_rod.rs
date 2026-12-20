@@ -206,6 +206,15 @@ pub(super) fn spinning_load_catch(
             (pin_linear.unwrap_or(speed), -gravity)
         };
         let delta = sub3(target, point);
+        if !after_split {
+            // A point already moving into the stop must react before
+            // rotation carries it back inside the permitted interval.
+            let radial = dot3(delta, sub3(speed, add3(body.lin_vel, tangent)));
+            let distance = len3(delta);
+            if (distance == hi && radial > 0.) || (distance == lo && lo > 0. && radial < 0.) {
+                return Some(0.);
+            }
+        }
         let drift = sub3(linear, body.lin_vel);
         let second = sub3(speed, linear);
         if second == [0.;3] || spin == body.ang_vel {
