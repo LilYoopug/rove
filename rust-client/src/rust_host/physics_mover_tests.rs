@@ -15444,6 +15444,40 @@ fn gravity_wakes_preloaded_stops_only_when_weight_exceeds_support() {
 }
 
 #[test]
+fn one_sided_spring_preload_balances_neighbor_until_overpowered() {
+    run(r#"
+        p.Anchored=true
+        local q,b=body(2)
+        local r,c=body(4)
+        r.Anchored=true
+        local stop=Instance.new("SpringConstraint",workspace)
+        stop.Attachment0,stop.Attachment1=a,b
+        stop.LimitsEnabled=true
+        stop.Stiffness,stop.Damping,stop.MaxForce=2000,100,300
+        local neighbor=Instance.new("SpringConstraint",workspace)
+        neighbor.Attachment0,neighbor.Attachment1=b,c
+        neighbor.Stiffness,neighbor.Damping=1000,100
+        for _,sign in {-1,1} do
+            q.Position=p.Position+v(2,0,0)
+            q.AssemblyLinearVelocity=Vector3.zero
+            stop.MinLength,stop.MaxLength=if sign<0 then 2 else 1,if sign<0 then 3 else 2
+            stop.FreeLength=2+sign
+            for _,load in {0,100,-100,300} do
+                neighbor.FreeLength=2+sign*load/1000
+                step()
+                near(q.Position-p.Position,v(2,0,0),"blocked position")
+                near(q.AssemblyLinearVelocity,Vector3.zero,"blocked velocity")
+                near(neighbor:GetDebugAppliedForce(1),v(sign*load,0,0),"neighbor force")
+                near(stop:GetDebugAppliedForce(1),v(sign*load,0,0),"net stop reaction")
+            end
+            neighbor.FreeLength=2+sign
+            step()
+            assert(sign*q.AssemblyLinearVelocity.X<0,"force above cap must release")
+        end
+    "#);
+}
+
+#[test]
 fn locked_spring_preload_cannot_drive_a_neighbor_until_unlocked() {
     run(r#"
         p.Anchored=true

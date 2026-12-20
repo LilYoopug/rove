@@ -17,6 +17,9 @@ struct Row {
     angular: bool,
     partner: usize,
     compliance: f64,
+    // Engaged distance stop: sign points out of the permitted interval.
+    stop: f64,
+    bias: f64,
     cap: f64,
     force: f64,
     residual: f64,
@@ -153,6 +156,7 @@ impl System {
         // At alignment both perpendicular swing directions can receive
         // torque from neighboring joints, even from rest.
         self.rows.truncate(self.primary);
+        let mut has_stop = false;
         for i in 0..self.primary {
             let row = &mut self.rows[i];
             let mc = &joints[row.index];
@@ -205,14 +209,18 @@ impl System {
             let relative = sub3(v, u);
             let axis = separation_axis(d, length, relative);
             let compliance = 1. / (damping + h * stiffness);
+            let stop = chain::stop(mc, length).map_or(0., |(_, sign, _)| sign);
+            has_stop |= stop != 0.;
+            let bias = stiffness * compliance * (free_length - length);
             *row = Row {
                 index: row.index,
                 points: [p, q],
                 axis,
                 compliance,
                 cap: max_force,
-                residual: -(stiffness * compliance * (length - free_length)
-                    + dot3(axis, relative)),
+                stop,
+                bias,
+                residual: bias - dot3(axis, relative),
                 ..Row::default()
             };
         }
@@ -276,7 +284,7 @@ impl System {
             && self.rows[..self.primary]
                 .iter()
                 .any(|r| r.partner != 0 && r.force.hypot(self.rows[r.partner].force) > r.cap);
-        if unfinished || clipped_swing {
+        if unfinished || clipped_swing || has_stop {
             self.refine_limits(joints, bodies, h);
         }
         for r in &self.rows {
@@ -338,7 +346,20 @@ impl System {
                 let residual =
                     |row: &Row| row.residual - h * row.project(joints, bodies, &self.motion);
                 let [x, y] = if j == 0 {
-                    [(r.force + residual(r) / r.product).clamp(-r.cap, r.cap), 0.]
+                    let error = residual(r);
+                    let mut force = (r.force + error / r.product).clamp(-r.cap, r.cap);
+                    if r.stop != 0. {
+                        // The stop can resist but cannot pull the load back
+                        // toward itself. Bound the *net* force by the force
+                        // yielding zero radial velocity, after applying the
+                        // spring's own cap. Re-evaluate as neighbors change.
+                        let response = r.product - r.compliance;
+                        let speed = r.bias - r.compliance * r.force - error;
+                        if response > 0. && r.stop * (speed + response * (force - r.force)) > 0. {
+                            force = r.force - speed / response;
+                        }
+                    }
+                    [force, 0.]
                 } else {
                     let other = &self.rows[j];
                     // Remove this pair's contribution, keeping every other
