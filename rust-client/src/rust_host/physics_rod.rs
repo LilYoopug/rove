@@ -146,16 +146,21 @@ pub(super) fn rebound_boundaries(mut delta: [f64;3], mut tangent: [f64;3], angul
     }
 }
 
+pub(super) fn passive_limits(kind: &ConstraintKind) -> Option<(f64, f64)> {
+    match *kind {
+        ConstraintKind::Spring {
+            limits_enabled: true, min_length, max_length, stiffness, damping, max_force, ..
+        } if max_force == 0. || (stiffness == 0. && damping == 0.) => Some((min_length, max_length)),
+        _ => None,
+    }
+}
+
 // With both stops at the same radius there is no free flight between
 // impacts. Integrate the bilateral constraint along the arc instead.
 pub(super) fn fixed_radius(kind: &ConstraintKind) -> Option<f64> {
     match *kind {
         ConstraintKind::Rod { length, limits: None } => Some(length),
-        ConstraintKind::Spring {
-            limits_enabled: true, min_length, max_length, stiffness, damping, max_force, ..
-        } if min_length == max_length && max_length >= 1e-6
-            && (max_force == 0. || (stiffness == 0. && damping == 0.)) => Some(max_length),
-        _ => None,
+        _ => passive_limits(kind).and_then(|(lo, hi)| (lo == hi && hi >= 1e-6).then_some(hi)),
     }
 }
 
@@ -379,18 +384,21 @@ pub(super) fn sweep_steps(
     let slack = gap > (length * 1e-5).min(1e-5);
     let releasing = gap == 0. && dot3(delta, speed) < -1e-6 * length;
     let fixed = fixed_radius(&mc.kind).is_some();
+    let passive = passive_limits(&mc.kind).is_some();
+    let gravity_factor = if matches!(mc.kind, ConstraintKind::Spring { .. }) && !passive {
+        1.
+    } else {
+        0.5
+    };
     let spring_min = match mc.kind {
-        ConstraintKind::Spring { min_length, .. } if !fixed => Some(min_length),
+        ConstraintKind::Spring { min_length, .. } if !fixed && (!passive || slack || releasing) =>
+            Some(min_length),
         _ => None,
     };
     if accel != 0. && (spring_min.is_some()
         || (matches!(mc.kind, ConstraintKind::Rope { .. }) && (slack || releasing))) {
-        let (min, factor) = match mc.kind {
-            ConstraintKind::Spring { min_length, .. } => (min_length, 1.),
-            _ => (0., 0.5),
-        };
-        let kick = accel * dt * factor;
-        catch = accelerated_stop(delta, speed, kick * dt, dt, min, length);
+        let kick = accel * dt * gravity_factor;
+        catch = accelerated_stop(delta, speed, kick * dt, dt, spring_min.unwrap_or(0.), length);
         if catch.is_none() { return 1; }
         speed[1] += kick;
     } else if let Some(min_length) = spring_min {
@@ -414,8 +422,7 @@ pub(super) fn sweep_steps(
     let free_pair = ma > 0. && mb > 0.;
     let mut translation = Aabb3::from_center_extents([0.; 3], [0.; 3]).swept(drift);
     if free_pair {
-        let factor = if spring_min.is_some() { 1. } else { 0.5 };
-        translation = translation.swept([0., -gravity * dt * dt * factor, 0.]);
+        translation = translation.swept([0., -gravity * dt * dt * gravity_factor, 0.]);
     }
     let mut required = 0;
     for (end, inverse) in ends.into_iter().zip([ma, mb]) {
@@ -748,7 +755,11 @@ pub(super) fn drift(
 ) -> Option<Impact> {
     let (length, rope) = match mc.kind {
         ConstraintKind::Rope { length, winch: None, .. } => (length, true),
-        _ => (fixed_radius(&mc.kind)?, false),
+        ConstraintKind::Rod { length, limits: None } => (length, false),
+        _ => {
+            let (lo, hi) = passive_limits(&mc.kind)?;
+            (hi, lo < hi)
+        }
     };
     let state = |ep: &ConstraintEndpoint| match *ep {
         ConstraintEndpoint::Static { world_pos, velocity, .. } => (world_pos, velocity, 0.),

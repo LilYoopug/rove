@@ -5774,8 +5774,11 @@ fn run_simulation(
     });
     angular_limits.retain(|&index| rod::passive(&mech_constraints[index], &assemblies)
         || spinning_pins.binary_search_by_key(&index, |&(i, _)| i).is_ok());
-    for &index in &pendulums {
+    for &index in pendulums.iter().chain(&spring_stops) {
         let mc = &mech_constraints[index];
+        if matches!(mc.kind, ConstraintKind::Spring { .. }) && rod::passive_limits(&mc.kind).is_none() {
+            continue;
+        }
         for i in [mc.ep0.body(), mc.ep1.body()].into_iter().flatten() {
             assemblies[i].split_gravity = true;
         }
@@ -5812,10 +5815,10 @@ fn run_simulation(
             let mc = &mech_constraints[index];
             let (lo, hi, restitution) = match mc.kind {
                 ConstraintKind::Rope { length, winch: None, restitution } => (0., length, restitution),
-                ConstraintKind::Spring { limits_enabled: true, min_length, max_length, stiffness,
-                    damping, max_force, .. } if max_force == 0. || (stiffness == 0. && damping == 0.) =>
-                    (min_length, max_length, 0.),
-                _ => continue,
+                _ => match rod::passive_limits(&mc.kind) {
+                    Some((lo, hi)) => (lo, hi, 0.),
+                    None => continue,
+                },
             };
             let (pin,load) = if side == 0 { (&mc.ep0,&mc.ep1) } else { (&mc.ep1,&mc.ep0) };
             let ConstraintEndpoint::Static { world_pos, angular, velocity, .. } = pin else { continue };
@@ -6173,6 +6176,16 @@ fn run_simulation(
         }
         for &index in &spring_stops {
             let mc = &mech_constraints[index];
+            // An unloaded spring at full extension can pull like a rope.
+            // On release, keep both stops available for the remaining flight.
+            if rod::passive_limits(&mc.kind).is_some() {
+                let orbit = loads::solve(joint_loads.get_mut(index).map(|r| &mut r.1), mc,
+                    &mut assemblies, h, |b| rod::drift(mc, b, h, gravity));
+                if let Some(hit) = orbit {
+                    limit_impacts.push((index, hit));
+                    continue;
+                }
+            }
             // A stop at t=0 cannot create a shorter substep. Remove
             // closing speed before sweeping against unrelated bodies.
             if let Some((length, upper)) = springs::loaded_stop(mc, &assemblies) {
@@ -6271,7 +6284,8 @@ fn run_simulation(
             loads::solve(joint_loads.get_mut(index).map(|r| &mut r.1), mc, &mut assemblies, h,
                 |b| hit.resolve(mc, b));
         }
-        if orbital_gravity || !plane_steps.is_empty() || !pendulums.is_empty() || pivots.has_planes() {
+        if orbital_gravity || !plane_steps.is_empty() || !pendulums.is_empty()
+            || !spring_stops.is_empty() || pivots.has_planes() {
             for asm in &mut assemblies {
                 if asm.split_gravity && !asm.grounded {
                     asm.lin_vel[1] -= 0.5 * gravity * h;

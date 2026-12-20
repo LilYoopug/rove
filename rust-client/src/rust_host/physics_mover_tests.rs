@@ -14005,7 +14005,9 @@ fn passive_pendulums_preserve_swing_energy_and_report_tension() {
         let peak: f64 = lua.load(r#"
             workspace.Gravity=60
             local worst = 0
-            for _,cls in {"RodConstraint","RopeConstraint","SpringConstraint"} do
+            for _,spec in {{"RodConstraint"},{"RopeConstraint"},{"SpringConstraint",5},
+                           {"SpringConstraint",0},{"SpringConstraint",2}} do
+                local cls,minimum=unpack(spec)
                 for _,reverse in {false,true} do
                     local p = Instance.new("Part",workspace)
                     p.Anchored,p.CanCollide = true,false
@@ -14017,7 +14019,7 @@ fn passive_pendulums_preserve_swing_energy_and_report_tension() {
                     local j = Instance.new(cls,workspace)
                     if cls=="SpringConstraint" then
                         j.Stiffness,j.Damping=0,0
-                        j.LimitsEnabled,j.MinLength,j.MaxLength=true,5,5
+                        j.LimitsEnabled,j.MinLength,j.MaxLength=true,minimum,5
                     else
                         j.Length = 5
                     end
@@ -15923,6 +15925,30 @@ fn spring_crosses_both_stops_in_one_step() {
         local c,s=math.cos(theta),math.sin(theta)
         near(q.Position-p.Position,v(2.5*c,2.5*s,0))
         near(q.AssemblyLinearVelocity,v(-120*s,120*c,0))
+    "#);
+}
+
+#[test]
+fn passive_spring_releases_to_free_fall_then_catches_the_inner_stop() {
+    run(r#"
+        workspace.Gravity=72
+        p.Anchored=true
+        local q,b=body(0)
+        local j=Instance.new("SpringConstraint",workspace)
+        j.MaxForce=0
+        j.LimitsEnabled,j.MinLength,j.MaxLength=true,2,5
+        for _,reverse in {false,true} do
+            j.Attachment0,j.Attachment1=if reverse then b else a,if reverse then a else b
+            q.Position=p.Position+v(0,5,0)
+            q.AssemblyLinearVelocity=Vector3.zero
+            step()
+            near(q.Position-p.Position,v(0,4.99,0),"released from outer stop")
+            near(q.AssemblyLinearVelocity,v(0,-1.2,0),"free fall")
+            q.AssemblyLinearVelocity=v(0,-480,0)
+            step()
+            near(q.Position-p.Position,v(0,2,0),"caught at inner stop")
+            near(q.AssemblyLinearVelocity,Vector3.zero,"supported load")
+        end
     "#);
 }
 
