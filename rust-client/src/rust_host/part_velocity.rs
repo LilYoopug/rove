@@ -105,9 +105,8 @@ fn impulse_inertia(
             .filter(|s| s.iter().all(|v| v.is_finite() && *v > 0.0))
             .unwrap_or([4.0, 1.0, 2.0]);
         let shape = part_mass_properties::shape(ctx, part).unwrap_or(1);
-        let (pos, rot) = world::get_property(ctx, part, "CFrame")
+        let (pos, rot) = mass_frame(ctx, part, true)
             .ok()
-            .and_then(|cf| read_frame(&cf).ok())
             .map(|f| (f.position, f.rotation))
             .unwrap_or_else(|| {
                 let position = world::get_property(ctx, part, "Position")

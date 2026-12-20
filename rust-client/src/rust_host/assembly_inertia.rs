@@ -163,7 +163,7 @@ fn component_inertia(ctx: &WorldRef, id: &str, members: &[String], root: Option<
         if mass == 0. {
             return Ok(());
         }
-        let frame = read_frame(&world::get_property(ctx, part, "CFrame")?)?;
+        let frame = mass_frame(ctx, part, true)?;
         if frame
             .position
             .iter()

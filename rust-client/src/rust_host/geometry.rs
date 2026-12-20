@@ -6384,18 +6384,37 @@ fn mass_local_center(ctx: &WorldRef, id: &str) -> mlua::Result<[f64; 3]> {
     }
 }
 
+fn mass_frame(ctx: &WorldRef, id: &str, need_rotation: bool) -> mlua::Result<CFrameValue> {
+    let missing = match world::get_property(ctx, id, "CFrame") {
+        Ok(value) => return read_frame(&value),
+        Err(error) => error,
+    };
+    let Ok(position) = world::get_property(ctx, id, "Position") else { return Err(missing) };
+    let position = part_velocity::motion_vector(&position, "Position")?;
+    // A centroid at the origin is independent of the part's orientation.
+    if !need_rotation {
+        return Ok(CFrameValue::new(position, [1.,0.,0.,0.,1.,0.,0.,0.,1.]));
+    }
+    // Partial observations may carry Euler angles instead of a matrix.
+    // Orientation uses YXZ, Rotation uses XYZ. Prefer the newest report.
+    let revision = |key| world::get_property_revision(ctx, id, key).unwrap_or(0);
+    let mut keys = ["Orientation", "Rotation"];
+    if revision(keys[1]) > revision(keys[0]) {
+        keys.swap(0, 1);
+    }
+    for key in keys {
+        let Ok(value) = world::get_property(ctx, id, key) else { continue };
+        if value.is_null() { continue; }
+        let [x,y,z] = part_velocity::motion_vector(&value, key)?.map(f64::to_radians);
+        let rotation = super::cframe::euler(x, y, z, key == "Orientation")?.rotation;
+        return Ok(CFrameValue::new(position, orthonormal_rotation(rotation)));
+    }
+    Err(missing)
+}
+
 fn mass_world_center(ctx: &WorldRef, id: &str) -> mlua::Result<[f64; 3]> {
     let local = mass_local_center(ctx, id)?;
-    let frame = match world::get_property(ctx, id, "CFrame") {
-        Ok(value) => read_frame(&value)?,
-        // Rotation cannot move a centroid at the local origin. Partial
-        // snapshots can carry Position without a full rigid transform.
-        Err(missing) if local == [0.; 3] => {
-            let position = world::get_property(ctx, id, "Position").map_err(|_| missing)?;
-            return part_velocity::motion_vector(&position, "Position");
-        }
-        Err(error) => return Err(error),
-    };
+    let frame = mass_frame(ctx, id, local != [0.; 3])?;
     Ok([
         frame.position[0]
             + frame.rotation[0] * local[0]
