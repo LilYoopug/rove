@@ -600,25 +600,35 @@ fn hull(points: &[V], budget: &mut Budget) -> Result<Surface> {
     }
     Ok(out)
 }
-// With fixed orientation each segment is the convex input swept along a
-// line. Joining consecutive forward segments on that line gives exactly
-// the endpoint hull. Never collapse a bend, a reversal or a rotation.
-fn push_sweep_pose(path: &mut Vec<CFrameValue>, next: CFrameValue) {
-    if let [.., last] = path.as_slice() {
-        if last == &next {
-            return;
-        }
-    }
-    if let [.., a, b] = path.as_slice() {
-        if a.rotation == b.rotation && b.rotation == next.rotation {
-            let ab = sub(b.position, a.position);
-            let bc = sub(next.position, b.position);
-            if dot(ab, bc) > 0. && cross(ab, bc) == [0.; 3] {
-                path.pop();
+// A connected run on a line covers the whole interval between its extrema,
+// even if it reverses. The next segment starts at the actual last pose,
+// which may be in the middle of that interval.
+fn sweep_segments(path: &[CFrameValue]) -> impl Iterator<Item = (usize, usize)> + '_ {
+    let mut start = 0;
+    std::iter::from_fn(move || {
+        let a = path.get(start)?;
+        let b = path.get(start + 1)?;
+        let (mut lo, mut hi) = (start, start + 1);
+        start += 1;
+        if a.rotation == b.rotation {
+            let direction = sub(b.position, a.position);
+            let axis = (0..3).max_by(|&i, &j| direction[i].abs().total_cmp(&direction[j].abs())).unwrap();
+            let coordinate = |i: usize| path[i].position[axis];
+            if coordinate(lo) > coordinate(hi) {
+                std::mem::swap(&mut lo, &mut hi);
             }
+            while let Some(next) = path.get(start + 1) {
+                if next.rotation != a.rotation || cross(direction, sub(next.position, a.position)) != [0.; 3] {
+                    break;
+                }
+                start += 1;
+                if coordinate(start) < coordinate(lo) { lo = start; }
+                if coordinate(start) > coordinate(hi) { hi = start; }
+            }
+            if lo > hi { std::mem::swap(&mut lo, &mut hi); }
         }
-    }
-    path.push(next);
+        Some((lo, hi))
+    })
 }
 
 fn sweep(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> Result<MultiValue> {
@@ -631,7 +641,10 @@ fn sweep(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> Result<MultiVa
     let mut path = Vec::new();
     for i in 1..=frames.raw_len() {
         let raw = values::to_json(lua, &frames.raw_get::<Value>(i)?)?;
-        push_sweep_pose(&mut path, movement::cframe_from_json(&raw)?);
+        let pose = movement::cframe_from_json(&raw)?;
+        if path.last() != Some(&pose) {
+            path.push(pose);
+        }
     }
     let mut vertices = BTreeMap::new();
     for p in part.surface(ctx)?.into_iter().flatten() {
@@ -641,22 +654,33 @@ fn sweep(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> Result<MultiVa
         return Err(err("Too many vertices for a convex sweep"));
     }
     let mut budget = Budget(6_000_000);
-    let mut poses = path.into_iter();
-    part.cf = poses.next().unwrap();
+    part.cf = path[0].clone();
     let inverse = movement::inverse(&part.cf);
-    let mut points = vertices.into_values().collect::<Vec<_>>();
-    let n = points.len();
+    let source = vertices.into_values().collect::<Vec<_>>();
     let mut out = Surface::new();
-    if poses.len() == 0 {
-        out = hull(&points, &mut budget)?;
+    if path.len() == 1 {
+        out = hull(&source, &mut budget)?;
     }
-    let source = points.clone();
-    for pose in poses {
-        let relative = movement::compose(&inverse, &pose);
+    let mut points = Vec::with_capacity(source.len() * 2);
+    let mut last = None;
+    for (from, to) in sweep_segments(&path) {
+        if last == Some(from) {
+            points.copy_within(source.len().., 0);
+            points.truncate(source.len());
+        } else {
+            points.clear();
+            if from == 0 {
+                points.extend_from_slice(&source);
+            } else {
+                let relative = movement::compose(&inverse, &path[from]);
+                points.extend(source.iter().map(|&p| transform(&relative, p)));
+            }
+        }
+        let relative = movement::compose(&inverse, &path[to]);
         points.extend(source.iter().map(|&p| transform(&relative, p)));
         let segment = hull(&points, &mut budget)?;
         out = combine(out, segment, Op::Union, &mut budget)?;
-        points.drain(0..n);
+        last = Some(to);
     }
     let result = bake_surface(lua, ctx, Some(&part), out, opts, false)?;
     Ok(MultiValue::from_vec(vec![result]))
@@ -1099,6 +1123,35 @@ mod tests {
         "#,
         )
         .exec()
+    }
+
+    #[test]
+    fn retraced_sweeps_keep_extrema_and_start_next_leg_at_actual_turn() -> Result<()> {
+        let (lua, _world) = crate::rust_host::editable_tests::setup()?;
+        lua.load(r#"
+            local g=game:GetService("GeometryService")
+            local a=Instance.new("Part")
+            a.Size=p(2,2,2)
+            a.Shape=Enum.PartType.Ball
+            a.CustomPhysicalProperties=PhysicalProperties.new(1,0,0)
+            local path={CFrame.identity}
+            for i=1,255 do
+                path[i+1]=CFrame.new((if i%2==0 then -i else i)/16,0,0)
+            end
+            local dense=g:SweepPartAsync(a,path)
+            local straight=g:SweepPartAsync(a,{path[255],path[256]})
+            assert(dense.Size==straight.Size and dense.Position==straight.Position)
+            assert(math.abs(dense.Mass-straight.Mass)<.001)
+            a.Shape=Enum.PartType.Block
+            local turn=CFrame.new(2,0,0)
+            local tip=CFrame.new(2,0,6)
+            local elbow=g:SweepPartAsync(a,{CFrame.identity,CFrame.new(8,0,0),turn,tip,turn,tip})
+            elbow.Parent=workspace
+            assert(math.abs(elbow.Mass-64)<.001,tostring(elbow.Mass))
+            assert(not workspace:Raycast(p(5,4,3),p(0,-8,0)),"extra connector")
+            assert(workspace:Raycast(p(2,4,5),p(0,-8,0)),"lost branch")
+            assert(workspace:Raycast(p(8,4,0),p(0,-8,0)),"lost extremum")
+        "#).exec()
     }
 
     #[test]
