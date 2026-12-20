@@ -344,14 +344,7 @@ fn touch_shape_node(view: &WorldView, node: &ReadOnlyNode) -> Option<i64> {
         "WedgePart" => Some(3),
         "CornerWedgePart" => Some(4),
         class if crate::collision_world::ShapeKind::has_shape(class) => match node.property(received::latest_key(node,"Shape","shape")) {
-            Some(v) => {
-                // Older snapshots omit the enum type, sometimes even the $enum wrapper.
-                let item = v.get("$enum").unwrap_or(&v);
-                if item.get("type").is_some_and(|ty| ty != "PartType") {
-                    return None;
-                }
-                crate::rust_host::world_aliases::received_part_type(item.get("value").unwrap_or(item))
-            }
+            Some(v) => crate::collision_world::ShapeKind::part_type(&v),
             None => received::constructor_known(view, node.id()).then_some(1),
         },
         _ => Some(1),

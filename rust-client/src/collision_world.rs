@@ -26,6 +26,7 @@ pub(crate) enum ShapeKind {
     CornerWedge,
     Cylinder,
     Ball,
+    Capsule,
 }
 
 impl ShapeKind {
@@ -37,11 +38,14 @@ impl ShapeKind {
 
     pub(crate) fn part_type(value: &serde_json::Value) -> Option<i64> {
         let item = value.get("$enum").unwrap_or(value);
-        item.get("value").unwrap_or(item).as_i64().filter(|v| (0..=4).contains(v))
+        if item.get("type").is_some_and(|ty| ty != "PartType") {
+            return None;
+        }
+        crate::rust_host::world_aliases::received_part_type(item.get("value").unwrap_or(item))
     }
 
     /// The shape of a received BasePart from its class and `Shape` (Enum.PartType:
-    /// Ball 0, Block 1, Cylinder 2, Wedge 3, CornerWedge 4).
+    /// Ball 0, Block 1, Cylinder 2, Wedge 3, CornerWedge 4, Capsule 5).
     pub(crate) fn of(class: &str, part_type: Option<i64>) -> Self {
         match class {
             "WedgePart" => Self::Wedge,
@@ -51,6 +55,7 @@ impl ShapeKind {
                 Some(2) => Self::Cylinder,
                 Some(3) => Self::Wedge,
                 Some(4) => Self::CornerWedge,
+                Some(5) => Self::Capsule,
                 _ => Self::Block,
             },
             _ => Self::Block,
@@ -630,7 +635,7 @@ impl Collider {
             let y = (self.center[1] - dir[1] * t).clamp(bottom[1], bottom[1] + height);
             return Some((t, normal, y));
         }
-        if self.kind != ShapeKind::Cylinder && radius > 0. {
+        if !matches!(self.kind, ShapeKind::Cylinder | ShapeKind::Capsule) && radius > 0. {
             return self.polytope_impact(bottom, height, dir, radius, limit);
         }
         if self.kind == ShapeKind::Cylinder && radius > 0. {
@@ -693,6 +698,14 @@ impl Collider {
         // A cylinder projects to its axial segment plus the projected disk.
         let extent: Vec3 = match kind {
             ShapeKind::Ball => [half[0].min(half[1]).min(half[2]); 3],
+            ShapeKind::Capsule => {
+                let (cap, span) = crate::rust_host::geometry::part_mass_properties::capsule_dimensions(scale(half, 2.));
+                std::array::from_fn(|i| {
+                    let row = i * 3;
+                    let y = rotation[row + 1];
+                    y.abs() * span + length([rotation[row] * half[0], y * cap, rotation[row + 2] * half[2]])
+                })
+            }
             ShapeKind::Cylinder => {
                 let radius = half[1].min(half[2]);
                 std::array::from_fn(|i| {
@@ -834,6 +847,8 @@ impl Collider {
         let o = self.to_local(origin);
         let d = self.dir_to_local(dir);
         let local = match self.kind {
+            ShapeKind::Capsule => crate::rust_host::geometry::ray_capsule(o, d, self.half, max)
+                .filter(|(_, normal)| dot(*normal, d) <= 0.),
             ShapeKind::Block | ShapeKind::Wedge | ShapeKind::CornerWedge => {
                 let (planes, n) = self.planes();
                 let mut t_in = f64::NEG_INFINITY;
@@ -933,6 +948,12 @@ impl Collider {
     // Signed distance, negative inside. Keep it separate from the probe
     // radius so a long sweep doesn't lose precision near a tangent.
     fn surface_distance(&self, center: Vec3, radius: f64) -> Option<(Vec3, f64)> {
+        if self.kind == ShapeKind::Capsule {
+            let hit = crate::rust_host::frame_phases::local_physics::primitive_surface_distance(
+                sub(center, self.center), &self.rotation, self.half, 5,
+            );
+            return (hit.1 < radius).then_some(hit);
+        }
         let p = self.to_local(center);
         let (normal, distance) = match self.kind {
             ShapeKind::Ball => {
@@ -1013,6 +1034,11 @@ impl Collider {
         let p = self.to_local(point);
         match self.kind {
             ShapeKind::Ball => length(p) <= self.half[0].min(self.half[1]).min(self.half[2]),
+            ShapeKind::Capsule => {
+                let (cap, span) = crate::rust_host::geometry::part_mass_properties::capsule_dimensions(scale(self.half, 2.));
+                let q = [p[0] / self.half[0], (p[1].abs() - span).max(0.) / cap, p[2] / self.half[2]];
+                dot(q, q) <= 1.
+            }
             ShapeKind::Cylinder => {
                 let r = self.half[1].min(self.half[2]);
                 p[0].abs() <= self.half[0] && p[1] * p[1] + p[2] * p[2] <= r * r
@@ -1804,7 +1830,7 @@ impl CollisionWorld {
         ];
         let mut best = None;
         for (i, shape) in shapes {
-            if radius == 0. && shape.kind != ShapeKind::Ball {
+            if radius == 0. && !matches!(shape.kind, ShapeKind::Ball | ShapeKind::Capsule) {
                 // A foot is a point, not a rounded probe. Intersect the
                 // parabola with each walkable face so a simultaneous side
                 // and floor crossing cannot replace the floor normal.
@@ -1961,6 +1987,35 @@ impl CollisionWorld {
 mod tests {
     use super::*;
     const I: [f64; 9] = [1., 0., 0., 0., 1., 0., 0., 0., 1.];
+
+    #[test]
+    fn received_capsule_character_sweeps_and_landings() {
+        let ty = ShapeKind::part_type(&serde_json::json!({"$enum":{"type":"PartType","value":5}}));
+        let c = Collider::new(ShapeKind::of("Part", ty), [0.;3], I, [2.,6.,2.], false).unwrap();
+        assert_eq!(c.kind, ShapeKind::Capsule);
+        assert!(c.contains([0.,2.99,0.]));
+        assert!(!c.contains([0.9,2.9,0.]));
+        assert!(c.raycast([0.;3], [1.,0.,0.], 10.).is_none());
+        let (t,n) = c.raycast([0.6,5.,0.], [0.,-1.,0.], 10.).unwrap();
+        assert!((t-2.2).abs()<1e-8 && length(sub(n,[0.6,0.8,0.]))<1e-8);
+        let (t,n,y) = c.capsule_impact([-5.,-4.,0.], 8., [1.,0.,0.], 0.5, 10.).unwrap();
+        assert!((t-3.5).abs()<1e-7 && n[0]< -0.999 && y.abs()<=2.);
+        assert!(c.capsule_impact([-5.,2.9,0.9], 2., [1.,0.,0.], 0.1, 10.).is_none());
+        let (rise,n) = c.head_impact([0.,-5.,0.], [0.,1.,0.], 0.5, 5.).unwrap();
+        assert!((rise-1.5).abs()<1e-7 && n[1]< -0.999);
+        let (time,hit) = CollisionWorld::moving_foot(&c,[0.,4.,0.],[0.;3],-4.,0.7).unwrap();
+        assert!((time-0.5).abs()<1e-7 && hit.normal[1]>0.999);
+    }
+
+    #[test]
+    fn rotated_stretched_capsule_has_tight_bounds_and_round_contacts() {
+        let s = std::f64::consts::FRAC_1_SQRT_2;
+        let c = Collider::new(ShapeKind::Capsule,[0.;3],[s,-s,0.,s,s,0.,0.,0.,1.],[4.,6.,2.],false).unwrap();
+        let reach = 2.*s + 2.5_f64.sqrt();
+        assert!(length(sub(c.maximum,[reach,reach,1.]))<1e-8);
+        let (normal,depth) = c.sphere_contact([2.2*s,2.2*s,0.],0.5).unwrap();
+        assert!(length(sub(normal,[s,s,0.]))<1e-7 && (depth-0.3).abs()<1e-7);
+    }
 
     #[test]
     fn shape_classes_match_pinned_part_ancestry() {
