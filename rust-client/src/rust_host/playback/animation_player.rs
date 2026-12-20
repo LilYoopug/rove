@@ -453,7 +453,9 @@ pub(super) fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> 
                     if let Some(g)=&p.graph {
                         let mut consumed=0.;
                         for _ in 0..1024 {
-                            let left=delta-consumed;
+                            // Preserve direction on the zero-time segment that
+                            // starts a new input at an exact reverse boundary.
+                            let left=(delta-consumed).copysign(delta);
                             let part=g.step_nodes(position+consumed,left,store.player_parameters.get(&id),&store.animation_clips);
                             if part==left && !g.pending_selection() { break; }
                             consumed+=part;
