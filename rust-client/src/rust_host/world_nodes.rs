@@ -2152,6 +2152,10 @@ impl NodeMap {
             .count()
     }
     /// Entries holding only a write overlay over their shared record.
+    #[cfg(test)]
+    pub(crate) fn has_overlay(&self, id: &str) -> bool {
+        self.entry(id).is_some_and(NodeEntry::has_overlay)
+    }
     pub fn overlay_count(&self) -> usize {
         self.records.iter().filter(|entry| entry.has_overlay()).count()
     }

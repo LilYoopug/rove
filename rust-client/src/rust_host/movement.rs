@@ -406,8 +406,8 @@ pub(super) fn inverse(a: &CFrameValue) -> CFrameValue {
 fn class(ctx: &WorldRef, id: &str) -> mlua::Result<String> {
     ctx.borrow()
         .nodes
-        .get(id)
-        .map(|n| n.class_name.clone())
+        .class_name(id)
+        .map(str::to_owned)
         .ok_or_else(|| err("instance is not in this world"))
 }
 fn is_basepart(ctx: &WorldRef, id: &str) -> bool {

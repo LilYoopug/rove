@@ -363,10 +363,7 @@ fn primary(ctx: &WorldRef, id: &str) -> mlua::Result<Option<String>> {
     let w = ctx.borrow();
     // A reference can arrive before its target while streaming; fall back to
     // descendant bounds rather than failing the pivot query.
-    let Some(n) = w.nodes.get(id) else {
-        return Ok(None);
-    };
-    if n.destroyed {
+    if !w.nodes.is_live(id) {
         return Ok(None);
     }
     drop(w);

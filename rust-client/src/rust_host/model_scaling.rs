@@ -215,7 +215,7 @@ pub(crate) fn clone_scale_state(
     let mut state = world.scale_state.clone();
     state
         .caches
-        .retain(|id, _| world.nodes.get(id).is_some_and(|n| !n.destroyed));
+        .retain(|id, _| world.nodes.is_live(id));
     for (old, new) in ids {
         if let Some(cache) = world.scale_state.caches.get(old) {
             let rows = cache
@@ -264,7 +264,7 @@ fn scale(ctx: &WorldRef, id: &str) -> mlua::Result<f64> {
             .filter(|v| v.is_finite() && *v > 0.)
             .ok_or_else(|| err("Model canonical scale is unavailable or invalid")),
         Err(_) if world::received_creation_complete(ctx, id) => Ok(1.),
-        Err(_) if ctx.borrow().nodes.get(id).is_some_and(|n| !n.server_owned) => Ok(1.),
+        Err(_) if ctx.borrow().nodes.server_owned(id) == Some(false) => Ok(1.),
         Err(_) => Err(err("Model canonical scale is unavailable in snapshot")),
     }
 }
@@ -733,11 +733,12 @@ fn read_fingerprint(ctx: &WorldRef, id: &str, root: &str) -> mlua::Result<String
         inputs.insert("MeshType", world::get_property(ctx, id, "MeshType").ok());
     }
     let world = ctx.borrow();
-    let node = world
-        .nodes
-        .get(id)
+    let class = world.nodes.class_name(id)
         .ok_or_else(|| err("scale read target disappeared"))?;
-    let bytes=serde_json::to_vec(&json!({"class":node.class_name,"parent":node.parent,"server_owned":node.server_owned,"values":inputs})).map_err(mlua::Error::external)?;
+    let bytes = serde_json::to_vec(&json!({
+        "class":class, "parent":world.nodes.parent_str(id).flatten(),
+        "server_owned":world.nodes.server_owned(id), "values":inputs
+    })).map_err(mlua::Error::external)?;
     Ok(format!("{:x}", Sha256::digest(bytes)))
 }
 
@@ -954,7 +955,7 @@ fn apply(
     let mut state = ctx.borrow().scale_state.clone();
     state
         .caches
-        .retain(|id, _| ctx.borrow().nodes.get(id).is_some_and(|n| !n.destroyed));
+        .retain(|id, _| ctx.borrow().nodes.is_live(id));
     for id in &ids {
         if id != root && model(ctx, id) {
             state.caches.remove(id);
@@ -966,7 +967,11 @@ fn apply(
         if ids.len() > 4096 {
             return Err(err("Actor ScaleTo target limit exceeded"));
         }
-        let reads=ids.iter().map(|id| Ok(json!({"id":id,"revision":ctx.borrow().nodes[id].local_revision,"fingerprint":read_fingerprint(ctx,id,root)?}))).collect::<mlua::Result<Vec<_>>>()?;
+        let reads = ids.iter().map(|id| {
+            let revision = ctx.borrow().nodes.local_revision(id)
+                .ok_or_else(|| err("scale read target disappeared"))?;
+            Ok(json!({"id":id,"revision":revision,"fingerprint":read_fingerprint(ctx,id,root)?}))
+        }).collect::<mlua::Result<Vec<_>>>()?;
         let w = ctx.borrow();
         Some(
             json!({"kind":"model_scale","id":root,"target":target,"sequence":w.sequence,
@@ -1014,11 +1019,8 @@ pub(crate) fn replay_scale(
             .as_u64()
             .ok_or_else(|| err("invalid Actor ScaleTo revision"))?;
         matched &= expected.get(i).map(String::as_str) == Some(id)
-            && root
-                .borrow()
-                .nodes
-                .get(id)
-                .is_some_and(|n| !n.destroyed && n.local_revision == revision);
+            && root.borrow().nodes.is_live(id)
+            && root.borrow().nodes.local_revision(id) == Some(revision);
         // Physics feedback can change geometry without a script-local revision.
         matched &= read["fingerprint"].as_str().is_some_and(|expected| {
             read_fingerprint(root, id, row["id"].as_str().unwrap())
