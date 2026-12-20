@@ -198,6 +198,17 @@ fn socket_brake(
     arms: [[f64; 3]; 2], inv_mass: f64, velocity: [f64; 3], spin: [f64; 3],
     cap: f64, response: impl Fn(usize, [f64; 3]) -> [f64; 3],
 ) -> Option<([f64; 3], [f64; 3])> {
+    pinned_impulse(arms, inv_mass, velocity, spin, response, |angular, relative| {
+        let torque = geometry::assembly_inertia::solve(angular, relative).ok()?;
+        Some(align::cap(torque, cap))
+    })
+}
+
+fn pinned_impulse(
+    arms: [[f64; 3]; 2], inv_mass: f64, velocity: [f64; 3], spin: [f64; 3],
+    response: impl Fn(usize, [f64; 3]) -> [f64; 3],
+    solve: impl FnOnce([[f64; 3]; 3], [f64; 3]) -> Option<[f64; 3]>,
+) -> Option<([f64; 3], [f64; 3])> {
     let unit = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
     let mut m = [[0.; 6]; 6];
     for j in 0..6 {
@@ -217,8 +228,7 @@ fn socket_brake(
     let mut rhs = [velocity[0], velocity[1], velocity[2], spin[0], spin[1], spin[2]];
     eliminate_locked(&mut m, &mut rhs, &[0, 1, 2])?;
     let angular = std::array::from_fn(|i| std::array::from_fn(|j| m[i+3][j+3]));
-    let torque = geometry::assembly_inertia::solve(angular, [rhs[3], rhs[4], rhs[5]]).ok()?;
-    let torque = align::cap(torque, cap);
+    let torque = solve(angular, [rhs[3], rhs[4], rhs[5]])?;
     let push = std::array::from_fn(|i| rhs[i] - dot3([m[i][3], m[i][4], m[i][5]], torque));
     Some((push, torque))
 }
@@ -414,7 +424,62 @@ impl Socket {
         solved
     }
 
+    fn offset_universal(self, a: &mut End, b: &mut End) -> bool {
+        let (r, t) = (a.arm(), b.arm());
+        if r == [0.; 3] && t == [0.; 3] { return false; }
+        let (fa, fb) = (a.frame(), b.frame());
+        let (locked, bend) = universal_bend(&fa, &fb, sub3(b.spin, a.spin));
+        owned_turn(a, b, locked, bend);
+        let (fa, fb) = (a.frame(), b.frame());
+        let va = add3(a.linear, cross3(a.spin, a.arm()));
+        let vb = add3(b.linear, cross3(b.spin, b.arm()));
+        let mut tilt = None;
+        let Some((push, turn)) = pinned_impulse([a.arm(), b.arm()], a.inv_mass + b.inv_mass,
+            sub3(vb, va), sub3(b.spin, a.spin),
+            |i, n| if i == 0 { a.response(n) } else { b.response(n) },
+            |matrix, relative| {
+                let response = |n| geometry::assembly_inertia::multiply(matrix, n);
+                let weight = dot3(locked, response(locked));
+                if weight <= 0. { return None; }
+                let mut torque = scale3(locked, dot3(locked, relative) / weight);
+                if let Some(max) = self.cone {
+                    let free = sub3(relative, response(torque));
+                    let (normal, angle) = moving_swing(&fa, &fb, free);
+                    if angle > max { tilt = Some((normal, angle - max)); }
+                    if max == 0. {
+                        return geometry::assembly_inertia::solve(matrix, relative).ok();
+                    }
+                    if max < std::f64::consts::PI && angle >= max - 1e-7 {
+                        if let Some(j) = universal_rebound(&fa, &fb, normal, free, self.restitution, response) {
+                            torque = add3(torque, j);
+                        }
+                    }
+                }
+                Some(torque)
+            }) else { return false };
+        a.linear = add3(a.linear, scale3(push, a.inv_mass));
+        b.linear = sub3(b.linear, scale3(push, b.inv_mass));
+        a.spin = add3(a.spin, a.response(add3(turn, cross3(a.arm(), push))));
+        b.spin = sub3(b.spin, b.response(add3(turn, cross3(b.arm(), push))));
+        if let Some((normal, error)) = tilt {
+            owned_turn(a, b, normal, error);
+            if let Some((n, twist)) = universal_twist(&a.frame(), &b.frame()) {
+                owned_turn(a, b, n, twist);
+            }
+            let (n, error) = universal_bend(&a.frame(), &b.frame(), sub3(b.spin, a.spin));
+            Self::owned_stop(a, b, n, error, AngularStop::Locked, 0.);
+            match_pin_velocity(a, b);
+        }
+        true
+    }
+
     pub(super) fn solve_owned(self,mut a:End,mut b:End,h:f64,motor:Option<&HingeSpin>) {
+        if self.universal && self.offset_universal(&mut a, &mut b) {
+            let shift = scale3(sub3(b.point(), a.point()), (a.inv_mass + b.inv_mass).recip());
+            a.finish(shift);
+            b.finish(scale3(shift, -1.));
+            return;
+        }
         if self.cone == Some(0.) && !self.universal {
             if a.body.is_some() && b.body.is_some() && self.pair_hinge(&mut a, &mut b, h, motor) {
                 let shift = scale3(sub3(b.point(), a.point()), (a.inv_mass + b.inv_mass).recip());
@@ -1094,6 +1159,45 @@ fn perpendicular(mc: &MechanicalConstraintSpec, bodies: &mut [SimulatedAssembly]
     let (_, b, _, wb, ..) = eval_endpoint(&mc.ep1, bodies);
     let (axis, error) = universal_bend(&a, &b, sub3(wb, wa));
     Socket::correct(mc, bodies, axis, error, None);
+}
+
+#[test]
+fn owned_offset_universal_preserves_pin_and_locked_axis_on_impact() {
+    let arm = [3., 10., 4.];
+    for pair in [false, true] {
+        for reverse in [false, true] {
+            for (limit, incoming, expected) in [(0.5, 2., -1.), (0.5, -2., -2.), (0., 2., 0.)] {
+                let frame = |id, speed| {
+                    let angular = [0., speed, 0.];
+                    PartFrame { id, position: scale3(arm, -1.), rotation: IDENTITY_ROT,
+                        angular, linear: cross3(arm, angular) }
+                };
+                let mut left = frame(1, -incoming);
+                let mut right = frame(2, incoming);
+                let inertia = JointInertia { diagonal: [1.; 3], wedge: None };
+                let a = if pair { End::moving(&mut left, 1., inertia, arm, IDENTITY_ROT) }
+                    else { End::fixed([0.; 3], IDENTITY_ROT, [0.; 3], [0.; 3]) };
+                let axes = mul_mat(&axis_angle_matrix([0., 1., 0.], limit),
+                    &axis_angle_matrix([1., 0., 0.], std::f64::consts::FRAC_PI_2));
+                let b = End::moving(&mut right, 1., inertia, arm, axes);
+                let (a, b) = if reverse { (b, a) } else { (a, b) };
+                let joint = Socket {
+                    universal: true, cone: Some(limit), restitution: 0.5, ..Socket::pin_only()
+                };
+                joint.solve_owned(a, b, 1. / 60., None);
+                let locked = cross3([0., 1., 0.], col1(&axes));
+                assert!((right.angular[1] - expected).abs() < 1e-8,
+                    "pair={pair} reverse={reverse} limit={limit} spin={:?}", right.angular);
+                assert!(dot3(locked, right.angular).abs() < 1e-8);
+                assert!(len3(add3(right.linear, cross3(right.angular, arm))) < 1e-8);
+                if limit == 0. { assert!(len3(right.angular) < 1e-8); }
+                if pair {
+                    assert!(len3(add3(left.linear, right.linear)) < 1e-8);
+                    assert!(len3(add3(left.angular, right.angular)) < 1e-8);
+                }
+            }
+        }
+    }
 }
 
 #[test]
