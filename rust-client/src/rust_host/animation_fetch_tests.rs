@@ -821,6 +821,50 @@ fn curve_preview_attributes_are_snapshotted_and_isolated() {
 }
 
 #[test]
+fn stepped_joints_and_facial_keys_hold_through_intervening_events() {
+    let (lua,ctx,scheduler)=setup();
+    start(&lua,&scheduler,r#"
+        local provider=game:GetService("AnimationClipProvider")
+        local clip=Instance.new("CurveAnimation")
+        local head=Instance.new("Folder",clip)
+        head.Name="Head"
+        local pos=Instance.new("Vector3Curve",head)
+        pos.Name="Position"
+        local face=Instance.new("Folder",head)
+        face.Name="FaceControls"
+        local jaw=Instance.new("FloatCurve",face)
+        jaw.Name="JawDrop"
+        local hold=Enum.KeyInterpolationMode.Constant
+        for _,axis in {pos:X(),jaw} do
+            axis:SetKeys({FloatCurveKey.new(0,0,hold),FloatCurveKey.new(60,1)})
+        end
+        local rotation=Instance.new("RotationCurve",head)
+        rotation.Name="Rotation"
+        rotation:SetKeys({RotationCurveKey.new(0,CFrame.identity,hold),
+            RotationCurveKey.new(60,CFrame.Angles(0,1,0))})
+        local marker=Instance.new("MarkerCurve",clip)
+        marker.Name="Cue"
+        marker:InsertMarkerAtTime(20,"hold")
+        local id=provider:RegisterAnimationClip(clip)
+        local seq=game:GetService("KeyframeSequenceProvider"):GetKeyframeSequenceAsync(id)
+        local frames=seq:GetKeyframes()
+        assert(#frames==3 and frames[2].Cue.Value=="hold",tostring(#frames))
+        for i=1,2 do
+            local h=frames[i].Head
+            assert(h.EasingStyle==Enum.PoseEasingStyle.Constant)
+            assert(h.FaceControls.JawDrop.EasingStyle==Enum.PoseEasingStyle.Constant)
+        end
+        local replay=provider:GetClipEvaluatorAsync(provider:RegisterAnimationClip(seq))
+        local before=replay:Sample(59.99)
+        assert(before.Head.X==0 and before.JawDrop==0 and before.Head.LookVector.X==0)
+        assert(replay:Sample(60).Head.X==1 and replay:Sample(60).JawDrop==1)
+        completed=true
+    "#);
+    finish(&lua,&ctx,&scheduler);
+    assert!(lua.globals().get::<bool>("completed").unwrap());
+}
+
+#[test]
 fn stationary_segments_keep_tangent_motion_and_events_inside_holds() {
     let (lua,ctx,scheduler)=setup();
     start(&lua,&scheduler,r#"

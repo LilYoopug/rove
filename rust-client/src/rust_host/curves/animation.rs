@@ -345,7 +345,24 @@ fn values(axes: &[Option<Arc<Data>>; 3], t: f64) -> [f64; 3] {
     })
 }
 
+fn scalar_changes(a: &FloatCurveKey, b: &FloatCurveKey) -> bool {
+    animation_codec::scalar_moves(a.value,b.value,a.interpolation==2,
+        a.right.unwrap_or(0.),b.left.unwrap_or(0.))
+}
+
 impl Joint {
+    fn constant(&self, time: f64) -> bool {
+        let mut motion = animation_codec::PoseMotion::default();
+        for axis in self.position.iter().chain(self.angles.iter().filter(|_| self.rotation.is_none())).flatten() {
+            if let Data::Float(keys) = axis.as_ref() {
+                motion.include(keys,time,|k| k.time,|k| k.interpolation==0,scalar_changes);
+            }
+        }
+        if let Some(Data::Rotation(keys)) = self.rotation.as_deref() {
+            motion.include(keys,time,|k| k.time,|k| k.interpolation==0,|a,b| a.rotation!=b.rotation);
+        }
+        motion.constant()
+    }
     fn sample(&self, time: f64) -> mlua::Result<CFrameValue> {
         let position = values(&self.position, time);
         let rotation = if let Some(Data::Rotation(keys)) = self.rotation.as_deref() {
@@ -380,11 +397,10 @@ pub(in crate::rust_host) fn animation_frames(
         }
         match data.as_ref() {
             Data::Float(keys) => animation_codec::motion_runs(&mut spans, keys, |k| k.time, |a,b| {
-                animation_codec::scalar_moves(a.value, b.value, a.interpolation == 2,
-                    a.right.unwrap_or(0.), b.left.unwrap_or(0.))
+                a.interpolation != 0 && scalar_changes(a,b)
             }),
             Data::Rotation(keys) => animation_codec::motion_runs(&mut spans, keys,
-                |k| k.time, |a,b| a.rotation != b.rotation),
+                |k| k.time, |a,b| a.interpolation != 0 && a.rotation != b.rotation),
             _ => {}
         }
         for i in 0..len {
@@ -514,12 +530,18 @@ pub(in crate::rust_host) fn animation_frames(
         let mut poses = Vec::with_capacity(joints.len());
         for (path, joint) in &joints {
             let pose = joint.sample(time)?;
-            poses.push(json!({"path":path,"position":pose.position,"rotation":pose.rotation}));
+            let mut row=json!({"path":path,"position":pose.position,"rotation":pose.rotation});
+            if joint.constant(time) { row["easing_style"]=json!(1); }
+            poses.push(row);
         }
         let mut faces = Vec::with_capacity(numbers.len());
         for (path, data) in &numbers {
             if let Data::Float(keys) = data.as_ref() {
-                faces.push(json!({"path":path,"value":sample_float(keys,time)}));
+                let mut motion = animation_codec::PoseMotion::default();
+                motion.include(keys,time,|k| k.time,|k| k.interpolation==0,scalar_changes);
+                let mut row=json!({"path":path,"value":sample_float(keys,time)});
+                if motion.constant() { row["easing_style"]=json!(1); }
+                faces.push(row);
             }
         }
         let mut events = Vec::new();
