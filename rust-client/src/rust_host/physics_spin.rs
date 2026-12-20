@@ -2458,7 +2458,7 @@ pub(super) fn mesh_pair(
             f.tumble = None;
         }
     }
-    cast_mesh(left, mesh, limit, Some(right), source)
+    cast_mesh_contact(left, mesh, limit, Some(right), source, true)
         .ok()
         .flatten()
 }
