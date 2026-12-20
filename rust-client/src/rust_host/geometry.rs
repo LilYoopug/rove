@@ -2532,11 +2532,21 @@ type SpatialPose = ([f64; 3], [f64; 3], [f64; 9], bool);
 
 // Correct the bounds before culling: the exact query never sees candidates
 // discarded by a stale box. Keep packed reads for ordinary full poses.
-fn spatial_pose(w: &world::World, id: &str, parsed: Option<SpatialPose>) -> Option<SpatialPose> {
-    let (size, _, _, _) = parsed?;
-    if pose_components(w, id, true) == (false, false) {
-        return parsed;
-    }
+pub(super) fn spatial_pose(w: &world::World, id: &str, parsed: Option<SpatialPose>) -> Option<SpatialPose> {
+    let size = match parsed {
+        Some((size, _, _, _)) => {
+            if pose_components(w, id, true) == (false, false) {
+                return parsed;
+            }
+            size
+        }
+        // A streamed part can have separate position and Euler fields
+        // before its first complete frame. Don't replace an invalid frame.
+        None => {
+            if world::get_property_from_world(w, id, "CFrame").is_ok() { return None; }
+            parse_size_ref(&world::get_property_from_world(w, id, "Size").ok()?)?
+        }
+    };
     let frame = current_part_frame(w, id, true).ok()?;
     Some((size, frame.position, frame.rotation, frame.rotation == IDENTITY_ROT))
 }
@@ -6202,7 +6212,7 @@ fn nearest_part_point(ctx:&WorldRef,id:&str,p:[f64;3])->mlua::Result<[f64;3]> {
     }
     let shape = read_part_shape_fast(&ctx.borrow(), id, part_class, ShapeMode::Strict)
         .ok_or_else(|| err("unsupported primitive Shape"))?;
-    let projected = spatial_pose(&ctx.borrow(), id, projected);
+    let projected = projected.and_then(|pose| spatial_pose(&ctx.borrow(), id, Some(pose)));
     let (size, frame) = if let Some((size, pos, rot, _)) = projected {
         (size, CFrameValue::new(pos, orthonormal_rotation(rot)))
     } else {

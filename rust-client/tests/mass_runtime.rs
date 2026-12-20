@@ -180,6 +180,38 @@ fn local_physical_edits_make_mass_property_and_method_agree() {
     }
 }
 #[test]
+fn camera_obstruction_follows_independent_position_and_rotation_reports() {
+    for shared in [false, true] {
+        let mut p = part("p", 10.);
+        p["properties"]["Size"] = json!({"$vector3":[6,2,2]});
+        p["properties"]["CanCollide"] = json!(true);
+        let camera = json!({"id":"cam","name":"Cam","class_name":"Camera","parent":"ws",
+            "properties":{"CFrame":frame(0.),"Focus":frame(40.)}});
+        let mut split = p.clone();
+        split["properties"].as_object_mut().unwrap().remove("CFrame");
+        split["properties"]["Position"] = json!({"$vector3":[20,0,0]});
+        split["properties"]["Rotation"] = json!({"$vector3":[0,90,0]});
+        let mut partial = Harness::new(shared, vec![split,camera.clone()]);
+        let mut h = Harness::new(shared, vec![p,camera]);
+        let sample = r#"
+            local cam = workspace.Cam
+            local hits = cam:GetPartsObscuringTarget({Vector3.new(18,0,0)}, {})
+            return #hits, cam:GetLargestCutoffDistance({})
+        "#;
+        assert_eq!(h.run(sample), json!([1.,13.]));
+        assert_eq!(partial.run(sample), json!([0.,21.]));
+        h.update("p", json!({"Position":{"$vector3":[20,0,0]}}));
+        assert_eq!(h.run(sample), json!([1.,23.]));
+        h.update("p", json!({"Orientation":{"$vector3":[0,90,0]}}));
+        assert_eq!(h.run(sample), json!([0.,21.]));
+        h.update("p", json!({"Position":{"$vector3":[10,0,5]}}));
+        assert_eq!(h.run(sample), json!([0.,0.]));
+        h.update("p", json!({"CFrame":frame(10.)}));
+        assert_eq!(h.run(sample), json!([1.,13.]));
+    }
+}
+
+#[test]
 fn spatial_queries_track_partial_pose_changes_after_cache_warmup() {
     for shared in [false, true] {
         let mut p = part("p", 10.);
