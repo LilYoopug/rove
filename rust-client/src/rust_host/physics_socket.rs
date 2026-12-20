@@ -857,6 +857,68 @@ impl Socket {
         })
     }
 
+    // A predicted impact sets both the final angle and outgoing rate.
+    // Use the corrected arms for the pin reaction, otherwise pinning the
+    // old center velocities after the bounce can undo almost all of it.
+    pub(super) fn pinned_impact(
+        self, mc: &MechanicalConstraintSpec, bodies: &mut [SimulatedAssembly],
+        axis: [f64; 3], error: f64, outgoing: f64,
+    ) -> bool {
+        let ids = [mc.ep0.body(), mc.ep1.body()];
+        let arm = |id: Option<usize>, p, bodies: &[SimulatedAssembly]| {
+            id.map_or([0.; 3], |i| sub3(p, bodies[i].center()))
+        };
+        let (p, ..) = eval_endpoint(&mc.ep0, bodies);
+        let (q, ..) = eval_endpoint(&mc.ep1, bodies);
+        if arm(ids[0], p, bodies) == [0.; 3] && arm(ids[1], q, bodies) == [0.; 3] {
+            return false;
+        }
+        Self::rotate(mc, bodies, axis, error, 0.);
+        let (p, a, va, wa, ia, _) = eval_endpoint(&mc.ep0, bodies);
+        let (q, b, vb, wb, ib, _) = eval_endpoint(&mc.ep1, bodies);
+        let arms = [arm(ids[0], p, bodies), arm(ids[1], q, bodies)];
+        let result = pinned_impulse(arms, ia + ib, sub3(vb, va), sub3(wb, wa),
+            |i, n| ids[i].map_or([0.; 3], |j| bodies[j].spin(n)),
+            |matrix, relative| {
+                if self.cone == Some(0.) {
+                    return geometry::assembly_inertia::solve(matrix,
+                        sub3(relative, scale3(axis, outgoing))).ok();
+                }
+                let response = |n| geometry::assembly_inertia::multiply(matrix, n);
+                let mut direction = axis;
+                let mut lock = [0.; 3];
+                if self.universal {
+                    let n = cross3(col1(&a), col1(&b));
+                    let w = response(n);
+                    let k = dot3(n, w);
+                    if k <= 0. { return None; }
+                    lock = scale3(n, dot3(n, relative) / k);
+                    direction = sub3(axis, scale3(n, dot3(axis, w) / k));
+                }
+                let inverse = dot3(axis, response(direction));
+                if inverse <= 0. { return None; }
+                let rate = dot3(axis, sub3(relative, response(lock)));
+                Some(add3(lock, scale3(direction, (rate - outgoing) / inverse)))
+            });
+        if let Some((push, turn)) = result {
+            mc.ep0.push(bodies, p, push);
+            mc.ep1.push(bodies, q, scale3(push, -1.));
+            for (id, sign) in ids.into_iter().zip([1., -1.]) {
+                if let Some(i) = id {
+                    bodies[i].ang_vel = add3(bodies[i].ang_vel, bodies[i].spin(scale3(turn, sign)));
+                }
+            }
+        } else {
+            // The pose has already been corrected. Fall back to a pure
+            // angular impulse if the pivot system is singular.
+            let inverse: f64 = ids.into_iter().flatten().map(|i| dot3(axis, bodies[i].spin(axis))).sum();
+            if inverse > 0. {
+                Self::rotate(mc, bodies, axis, 0., (dot3(axis, sub3(wb, wa)) - outgoing) / inverse);
+            }
+        }
+        true
+    }
+
     pub(super) fn damp(
         self,
         mc: &MechanicalConstraintSpec,
@@ -892,7 +954,7 @@ impl Socket {
         }
     }
 
-    pub(super) fn project_angles(self, mc: &MechanicalConstraintSpec, bodies: &mut [SimulatedAssembly]) {
+    pub(super) fn project_angles(self, mc: &MechanicalConstraintSpec, bodies: &mut [SimulatedAssembly], pin_now: bool) {
         if self.universal {
             perpendicular(mc, bodies);
         }
@@ -901,9 +963,12 @@ impl Socket {
             let (_, r1, _, w1, ..) = eval_endpoint(&mc.ep1, bodies);
             let (axis, angle) = moving_swing(&r0, &r1, sub3(w1, w0));
             if max < std::f64::consts::PI && angle >= max - 1e-7 {
+                let rate = dot3(axis, sub3(w1, w0));
+                let bounced = pin_now && max > 0. && rate > 1e-10 &&
+                    self.pinned_impact(mc, bodies, axis, (angle - max).max(0.), -self.restitution * rate);
                 if max == 0. {
                     Self::lock_swing(mc, bodies, axis, angle, col0);
-                } else if self.universal {
+                } else if self.universal && !bounced {
                     let ids = [mc.ep0.body(), mc.ep1.body()];
                     let impulse = universal_rebound(&r0, &r1, axis, sub3(w1, w0), self.restitution,
                         |n| ids.into_iter().flatten().fold([0.; 3], |sum, i| add3(sum, bodies[i].spin(n))));
@@ -917,7 +982,7 @@ impl Socket {
                     if angle > max {
                         Self::rotate(mc, bodies, axis, angle - max, 0.);
                     }
-                } else {
+                } else if !bounced {
                     Self::limit(mc, bodies, axis, (angle - max).max(0.), self.restitution);
                 }
                 if self.universal {
@@ -937,8 +1002,12 @@ impl Socket {
             if let Some(stop) = AngularStop::at(angle, lo, hi) {
                 let axis = col0(&r1);
                 let error = angle - angle.clamp(lo, hi);
+                let rate = dot3(axis, sub3(mc.ep1.angular(bodies), mc.ep0.angular(bodies)));
+                if pin_now && stop.blocks(rate) {
+                    let outgoing = if matches!(stop, AngularStop::Locked) { 0. } else { -self.restitution * rate };
+                    if self.pinned_impact(mc, bodies, axis, error, outgoing) { return; }
+                }
                 if self.cone == Some(0.) {
-                    let rate = dot3(axis, sub3(mc.ep1.angular(bodies), mc.ep0.angular(bodies)));
                     if error != 0. { Self::rotate(mc, bodies, axis, error, 0.); }
                     if let Some(target) = stop.twist_target(axis, rate, self.restitution) {
                         if let Some(i) = mc.ep1.body() {
