@@ -311,7 +311,9 @@ fn follow_moved_roots(
         if !graph.incident.contains_key(id) { continue; }
         if anchored(ctx, id) {
             if !refresh && moved.contains(id) { roots.push(id.clone()); }
-            continue;
+            // A pinned conveyor can drive velocity without moving its pose.
+            // Keep the cheap pose-only path for anchored doors and platforms.
+            if !refresh && !speeds.contains_key(id) { continue; }
         }
         // Free assemblies can receive just their root physics frame. Rank
         // each connected group once, even if many members were reported.
@@ -323,7 +325,7 @@ fn follow_moved_roots(
             continue;
         }
         if let Ok(root) = crate::rust_host::geometry::mass_assembly_root(ctx, &members, id) {
-            if anchored(ctx, &root) { continue; }
+            let pinned = anchored(ctx, &root);
             if refresh || speeds.contains_key(&root) {
                 let sources = speeds.get(&root).copied().unwrap_or_default();
                 // connected_into omits the starting part. It can be a child
@@ -356,7 +358,9 @@ fn follow_moved_roots(
                     }
                 }
             }
-            if moved.contains(&root) { roots.push(root); }
+            // Anchored poses are queued directly above, even if the
+            // component was already visited through a rewired joint.
+            if !pinned && moved.contains(&root) { roots.push(root); }
         }
     }
     if roots.is_empty() { return Ok(()); }

@@ -3207,6 +3207,41 @@ fn received_free_assembly_follows_only_its_moving_root() -> mlua::Result<()> {
         assert(workspace.Panel.AssemblyLinearVelocity==v(0,5,0), tostring(workspace.Panel.AssemblyLinearVelocity))
         assert(workspace.Trim.AssemblyAngularVelocity==v(0,0,3))
         assert(workspace.Base.AssemblyLinearVelocity==v(4,0,0))
+    "#).exec()?;
+    // Reconnect to a pinned conveyor after both members inherited free motion.
+    super::world::apply_delta_with_lua(&lua, &world, &json!({
+        "version":1,"delta":true,"sequence":12,"actions":[
+            {"kind":"set","sequence":9,"id":"alternate","fields":{"Enabled":false}},
+            {"kind":"set","sequence":10,"id":"Base","fields":{"Anchored":true}},
+            {"kind":"set","sequence":11,"id":"Base","fields":{"AssemblyLinearVelocity":{"$vector3":[7,0,0]}}},
+            {"kind":"set","sequence":12,"id":"w1","fields":{"Enabled":true}}
+        ]
+    }), None)?;
+    lua.load(r#"
+        for _,p in {workspace.Panel,workspace.Trim} do
+            assert(p.AssemblyRootPart == workspace.Base)
+            assert(p.AssemblyLinearVelocity == Vector3.new(7,0,0), tostring(p.AssemblyLinearVelocity))
+            assert(p.AssemblyAngularVelocity == Vector3.new(0,2,0), tostring(p.AssemblyAngularVelocity))
+        end
+    "#).exec()?;
+    super::world::apply_delta_with_lua(&lua, &world, &json!({
+        "version":1,"delta":true,"sequence":13,"actions":[
+            {"kind":"set","sequence":13,"id":"Base","fields":{"AssemblyLinearVelocity":{"$vector3":[8,0,0]}}}
+        ]
+    }), None)?;
+    lua.load(r#"
+        assert(workspace.Trim.AssemblyLinearVelocity == Vector3.new(8,0,0))
+        assert(workspace.Panel.AssemblyAngularVelocity == Vector3.new(0,2,0))
+    "#).exec()?;
+    super::world::apply_delta_with_lua(&lua, &world, &json!({
+        "version":1,"delta":true,"sequence":15,"actions":[
+            {"kind":"set","sequence":14,"id":"w1","fields":{"Enabled":false}},
+            {"kind":"set","sequence":15,"id":"Base","fields":{"AssemblyLinearVelocity":{"$vector3":[12,0,0]}}}
+        ]
+    }), None)?;
+    lua.load(r#"
+        assert(workspace.Trim.AssemblyRootPart ~= workspace.Base)
+        assert(workspace.Trim.AssemblyLinearVelocity ~= workspace.Base.AssemblyLinearVelocity)
     "#).exec()
 }
 
