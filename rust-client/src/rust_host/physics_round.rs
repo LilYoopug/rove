@@ -2435,9 +2435,10 @@ fn mesh_rebound(
 ) -> Option<Support> {
     if body.horizontal_drive || body.humanoid_id.is_some() { return None; }
     let n = normalize3(first.2.normal);
-    // Even one pitching surface has different normal speeds at opposite edges.
+    // Pitch of either body changes the approach speed across a single face.
     // Keep uniform single contacts on the cheap path without building patches.
-    if ties.is_empty() {
+    let tilting = len3(cross3(body.ang_vel, n)) >= 1e-8;
+    if !tilting && ties.is_empty() {
         let floor = colliders.get(first.1);
         let spin = read_vec3_prop(ctx, &floor.id, "AssemblyAngularVelocity").unwrap_or_default();
         if len3(cross3(spin, n)) <= 1e-8 { return None; }
@@ -2445,7 +2446,7 @@ fn mesh_rebound(
     let mut patches = Vec::with_capacity(1 + ties.len());
     body.ensure_inertia(ctx);
     let center = body.center();
-    let mut split = false;
+    let mut split = tilting;
     let mut previous = None;
     for &(ordinal, index, face) in std::iter::once(&first).chain(ties) {
         if face.area <= 0. || dot3(face.normal,n) < 1.-1e-8
