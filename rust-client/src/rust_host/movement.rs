@@ -848,6 +848,26 @@ fn humanoid_move(
     queue_intent(_lua, ctx, intent)?;
     Ok(MultiValue::new())
 }
+// A position alone is enough to aim at the origin, but an off-center
+// walk must wait for a real basis before converting its displacement.
+pub(crate) fn walk_target_pose(ctx: &WorldRef, id: &str) -> Option<([f64;3], Option<[f64;9]>)> {
+    let w = ctx.borrow();
+    let (moved, turned) = super::geometry::pose_components(&w, id, true);
+    let base = world::get_property_from_world(&w, id, "CFrame").ok();
+    let parsed = base.as_ref().and_then(|v| frame_position(v).ok());
+    let position = if moved || parsed.is_none() {
+        crate::physics_properties::vector(world::get_property_from_world(&w,id,"Position").ok())?
+    } else {
+        parsed?.1
+    };
+    let rotation = if turned || base.is_none() {
+        super::geometry::current_part_frame(&w, id, true).ok().map(|cf| cf.rotation)
+    } else {
+        parsed.and_then(|(raw,_)| frame_with_rotation(raw,position).ok()).map(|cf| cf.rotation)
+    };
+    Some((position, rotation.filter(|r| crate::physics_sender::validate_rotation(*r))))
+}
+
 fn humanoid_move_to(
     _lua: &Lua,
     ctx: &WorldRef,
@@ -866,22 +886,16 @@ fn humanoid_move_to(
     // follows the part if it moves. The walk target resolves WalkToPoint
     // through the part's pose.
     if let Some(part) = part.as_deref() {
-        if let Ok(value) = property(ctx, part, "CFrame") {
-            if let Ok((raw, position)) = frame_position(&value) {
-                // Lua exposes Position as float32. The part origin is always
-                // zero in object space, even before its rotation arrives.
-                if target == position.map(|v| v as f32 as f64) {
-                    target = [0.; 3];
+        if let Some((position, rotation)) = walk_target_pose(ctx, part) {
+            if target == position.map(|v| v as f32 as f64) {
+                target = [0.; 3];
+            } else {
+                let delta = std::array::from_fn(|i| target[i] - position[i]);
+                if let Some(rotation) = rotation {
+                    target = crate::movement_math::part_offset(&rotation, delta);
                 } else {
-                    let delta = std::array::from_fn(|i| target[i] - position[i]);
-                    if let Some(frame) = frame_with_rotation(raw, position).ok()
-                        .filter(|f| crate::physics_sender::validate_rotation(f.rotation))
-                    {
-                        target = crate::movement_math::part_offset(&frame.rotation, delta);
-                    } else {
-                        target = delta;
-                        pending_rotation = true;
-                    }
+                    target = delta;
+                    pending_rotation = true;
                 }
             }
         }

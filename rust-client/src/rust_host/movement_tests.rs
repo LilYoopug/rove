@@ -680,6 +680,44 @@ fn move_to_rejects_degenerate_bases_until_a_valid_rotation_arrives() {
 }
 
 #[test]
+fn move_to_binds_split_target_rotation_once() {
+    let (lua, world) = runtime();
+    let update = |sequence: u64, fields: serde_json::Value| {
+        world.borrow_mut().apply_delta(&json!({"version":1,"delta":true,"sequence":sequence,
+            "actions":[{"kind":"set","sequence":sequence,"id":"loose","fields":fields}]
+        }), None).unwrap();
+    };
+    update(12, json!({"CFrame":{"$cframe":{"position":[1,2,3]}}}));
+    update(13, json!({"Position":{"$vector3":[7,2,-3]}}));
+    lua.load("h=workspace.Character.Humanoid; h:MoveTo(Vector3.new(7,4,-3), workspace.Loose)").exec().unwrap();
+    super::flush_move_to_target(&lua,&world).unwrap();
+    let queue = world.borrow_mut().effects.remove("movement_intents").unwrap();
+    assert_eq!(queue[0]["vector"],json!([0.,2.,0.]));
+    assert_eq!(queue[0]["pending_rotation"],true);
+    update(14, json!({"Orientation":{"$vector3":[90,0,0]}}));
+    super::flush_move_to_target(&lua,&world).unwrap();
+    lua.load("assert(h.WalkToPoint == Vector3.new(0,0,-2))").exec().unwrap();
+    let updates = world.borrow_mut().effects.remove("movement_intents").unwrap();
+    let sample = updates.as_array().unwrap().last().unwrap();
+    assert_eq!(sample["use_received"], false);
+    assert_eq!(sample["bound_offset"], json!([0.,0.,-2.]));
+    assert_eq!(sample["cframe"]["$cframe"]["position"], json!([7.,2.,-3.]));
+    update(15, json!({"Rotation":{"$vector3":[0,90,0]}}));
+    super::flush_move_to_target(&lua,&world).unwrap();
+    update(16, json!({"CFrame":{"$cframe":{"position":[7,2,-3],"rotation_id":2}}}));
+    super::flush_move_to_target(&lua,&world).unwrap();
+    let updates = world.borrow_mut().effects.remove("movement_intents").unwrap();
+    assert_eq!(updates[0]["use_received"], false);
+    assert_eq!(updates[1]["use_received"], true);
+    update(17, json!({"Rotation":{"$vector3":[0,90,0]}}));
+    lua.load(r#"
+        assert(h.WalkToPoint == Vector3.new(0,0,-2))
+        h:MoveTo(Vector3.new(9,2,-3), workspace.Loose)
+        assert(h.WalkToPoint == Vector3.new(0,0,2))
+    "#).exec().unwrap();
+}
+
+#[test]
 fn move_to_streaming_part_keeps_displacement_until_rotation_arrives() {
     let (lua, world) = runtime();
     world.borrow_mut().apply_delta(&json!({"version":1,"delta":true,"sequence":12,"actions":[

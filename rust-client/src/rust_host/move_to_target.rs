@@ -84,14 +84,18 @@ pub(crate) fn flush(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     let actual = workspace(ctx, &watch.part);
     let live = ctx.borrow().nodes.is_live(&watch.part);
     let available = live && actual.is_some() && actual == expected;
+    // Prediction's received pose contains CFrame/ReplicationPV only. A
+    // newer component needs a resolved sample until a full frame catches up.
     let use_received = available && watch.received
-        && world::raw_property_origin(ctx, &watch.part, "CFrame").ok().as_deref() != Some("local");
+        && world::raw_property_origin(ctx, &watch.part, "CFrame").ok().as_deref() != Some("local")
+        && crate::rust_host::geometry::pose_components(&ctx.borrow(), &watch.part, true) == (false, false)
+        && (world::get_property(ctx, &watch.part, "CFrame").is_ok()
+            || world::get_property(ctx, &watch.part, "Position").is_err());
     // Bind the offset and report the override from the same validated pose.
     let frame = if available && (!use_received || waiting) {
-        property(ctx, &watch.part, "CFrame").ok().and_then(|v| cframe_from_json(&v).ok())
-            .filter(|v| v.rotation_known && v.position.iter().all(|x| x.is_finite() && x.abs()<1e9)
-                && crate::physics_sender::validate_rotation(v.rotation))
-            .map(|v| (v.position, v.rotation))
+        walk_target_pose(ctx, &watch.part)
+            .filter(|(p,_)| p.iter().all(|x| x.is_finite() && x.abs()<1e9))
+            .and_then(|(p,r)| Some((p,r?)))
     } else { None };
     if let (Binding::Waiting(delta), Some((_, rotation))) = (watch.binding.get(), frame) {
         let offset = crate::movement_math::part_offset(&rotation, delta);

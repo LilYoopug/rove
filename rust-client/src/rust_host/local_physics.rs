@@ -10759,18 +10759,15 @@ fn resolve_move_to_goal(ctx: &world::WorldRef, hid: &str, goal: &mut MoveToGoal)
     }
     // Collision geometry can use an identity fallback, but it would aim
     // a relative walk at the wrong point until the rotation arrives.
-    let packed = world::local_fields(&ctx.borrow(), part_id).and_then(|f| f.packed_frame());
+    let packed = world::local_fields(&ctx.borrow(), part_id).and_then(|f| f.packed_frame())
+        .filter(|_| !has_received_components(&ctx.borrow(), part_id));
     let (p, r) = if let Some(frame) = packed {
         frame
     } else if goal.point == [0.; 3] || ctx.borrow().nodes.class_name(part_id) == Some("Terrain") {
         read_part_frame(ctx, part_id)?
     } else {
-        let value = world::get_property(ctx, part_id, "CFrame").ok()?;
-        let raw = value.get("$cframe").unwrap_or(&value);
-        if raw.get("rotation").is_none() && raw.get("rotation_id").is_none() {
-            return None;
-        }
-        parse_cframe_json(&value)?
+        let (position, rotation) = crate::rust_host::movement::walk_target_pose(ctx, part_id)?;
+        (position, rotation?)
     };
     if !crate::physics_sender::validate_rotation(r) { return None; }
     if goal.pending_rotation {
