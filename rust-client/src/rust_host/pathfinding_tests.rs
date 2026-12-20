@@ -3199,6 +3199,26 @@ fn received_socket_moves_refresh_inherited_motion() -> mlua::Result<()> {
         assert_eq!(lua.load("local t = workspace.Trim; local v, w = t.AssemblyLinearVelocity, t.AssemblyAngularVelocity; return v.X, v.Y, w.Y, w.Z")
             .eval::<(i32,i32,i32,i32)>()?, motion, "{edit}");
     }
+    // A replacement can change the offset even if both endpoint IDs survive.
+    let mut shifted = socket("late", "Base");
+    shifted["properties"]["CFrame"]["$cframe"]["position"] = json!([5,0,0]);
+    super::world::apply_delta_with_lua(&lua, &world, &json!({
+        "version":1,"delta":true,"sequence":12,"actions":[
+            {"kind":"create","sequence":12,"node":shifted}
+        ]
+    }), None)?;
+    assert_eq!(lua.load("return workspace.Panel.Position.X - workspace.Base.Position.X").eval::<f64>()?, 5.);
+    // Replacing the other endpoint leaves Panel outside the new constraint.
+    super::world::apply_delta_with_lua(&lua, &world, &json!({
+        "version":1,"delta":true,"sequence":13,"actions":[
+            {"kind":"create","sequence":13,"node":socket("b","Other")}
+        ]
+    }), None)?;
+    lua.load(r#"
+        assert(workspace.Trim.AssemblyRootPart == workspace.Panel)
+        assert(workspace.Trim.AssemblyLinearVelocity.X == 9)
+        assert(workspace.Trim.AssemblyAngularVelocity.Y == 3)
+    "#).exec()?;
     Ok(())
 }
 

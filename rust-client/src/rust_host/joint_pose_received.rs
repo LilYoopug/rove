@@ -60,13 +60,21 @@ pub(crate) fn before_received(
             for joint in action["id"].as_str().or_else(|| action["node"]["id"].as_str()).into_iter()
                 .chain(action["ids"].as_array().into_iter().flatten().filter_map(Json::as_str))
             {
-                if keys.contains(&"Parent") || matches!(action["kind"].as_str(), Some("destroy" | "remove")) {
+                // A create with an existing ID replaces the old node in place.
+                // New IDs have no old assembly to detach.
+                if action["kind"] == "create" && ctx.borrow().nodes.class_name(joint).is_none() {
+                    continue;
+                }
+                if keys.contains(&"Parent") || matches!(action["kind"].as_str(), Some("destroy" | "remove" | "create")) {
                     // The row can name a folder above a joint or either part.
                     if state::socket_change(ctx, joint, "Parent") {
                         old_sockets.insert(joint.to_owned());
                     }
                     graph.visit_parent_joints(ctx, joint, |edge| {
                         if edge.active {
+                            // Re-register even if a replacement or leave/reenter
+                            // pair preserves the final endpoint IDs.
+                            previous.remove(&edge.id);
                             old_endpoints.extend(edge.a.iter().chain(&edge.b).cloned());
                         }
                     });
@@ -81,34 +89,13 @@ pub(crate) fn before_received(
         {
             previous.remove(id);
         }
-        if keys.contains(&"Parent") {
-            // A leave/reenter pair still re-registers a joint, even if its final
-            // endpoint pair matches the one at the start of the receipt.
-            previous.retain(|joint, (a, b)| {
-                ![joint.as_str(), a.as_str(), b.as_str()]
-                    .iter()
-                    .any(|start| {
-                        let mut cursor = Some((*start).to_owned());
-                        let mut seen = HashSet::new();
-                        while let Some(node) = cursor {
-                            if node == id {
-                                return true;
-                            }
-                            if !seen.insert(node.clone()) {
-                                break;
-                            }
-                            cursor = ctx.borrow().nodes.get(&node).and_then(|n| n.parent.clone());
-                        }
-                        false
-                    })
-            });
-        }
     }
     // An attachment can disappear without moving either part or the constraint.
     if !old_sockets.is_empty() {
         let mut joints = HashSet::new();
         graph.add_socket_targets(ctx, &old_sockets, &mut joints);
         for edge in joints.iter().filter_map(|id| graph.edge(id)) {
+            previous.remove(&edge.id);
             old_endpoints.extend(edge.a.iter().chain(&edge.b).cloned());
         }
     }
