@@ -3072,6 +3072,7 @@ fn received_free_assembly_follows_only_its_moving_root() -> mlua::Result<()> {
     let part = |name: &str, x: f64, priority: i32| json!({
         "id":name,"name":name,"class_name":"Part","parent":"ws","received_creation_complete":true,
         "properties":{"Anchored":false,"Massless":false,"RootPriority":priority,
+            "Mass":1,"Shape":1,"Material":256,
             "Size":{"$vector3":[2,2,2]},"CFrame":{"$cframe":{"position":[x,4,0],"rotation_id":2}}}
     });
     let weld = |id: &str, a: &str, b: &str, x: f64| json!({
@@ -3106,6 +3107,10 @@ fn received_free_assembly_follows_only_its_moving_root() -> mlua::Result<()> {
         for _,p in ipairs({workspace.Base,workspace.Panel,workspace.Trim}) do
             assert(p.AssemblyLinearVelocity==v(4,0,0), p.Name..": "..tostring(p.AssemblyLinearVelocity))
             assert(p.AssemblyAngularVelocity==v(0,2,0), p.Name..": "..tostring(p.AssemblyAngularVelocity))
+            local speed=p:GetVelocityAtPosition(workspace.Trim.Position)
+            assert((speed-v(4/3,0,0)).Magnitude<1e-5, p.Name..": "..tostring(speed))
+            local expected=p:GetVelocityAtPosition(p.Position)
+            assert((p.Velocity-expected).Magnitude<1e-5, p.Name..": "..tostring(p.Velocity).." vs "..tostring(expected))
         end
     "#).exec()?;
     update(3,"Trim",20)?;

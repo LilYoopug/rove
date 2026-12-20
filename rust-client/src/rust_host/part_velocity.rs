@@ -944,7 +944,24 @@ pub(crate) fn velocity_at_point(ctx: &WorldRef, id: &str, position: [f64; 3]) ->
 
 fn legacy_get(_: &Lua, ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Option<Value>> {
     if ctx.borrow().nodes.server_owned(id) != Some(false) {
-        return Ok(None);
+        // PV normalization mirrors the center velocity into Velocity.
+        // A spinning part moves at the speed of its own origin instead.
+        // Preserve independent legacy reports and incomplete snapshots.
+        if key != "Velocity" || current_motion_or_zero(ctx, id, "AssemblyAngularVelocity")
+            .map_or(true, |omega| omega == [0.; 3])
+        {
+            return Ok(None);
+        }
+        let Ok(linear) = world::get_property(ctx, id, "AssemblyLinearVelocity") else {
+            return Ok(None);
+        };
+        if world::get_property(ctx, id, key).is_ok_and(|v| !world::attribute_value_eq(&v, &linear)) {
+            return Ok(None);
+        }
+        let Ok(frame) = current_part_frame(&ctx.borrow(), id, false) else {
+            return Ok(None);
+        };
+        return Ok(velocity_at(ctx, id, frame.position).ok());
     }
     let angular = current_motion_or_zero(ctx, id, "AssemblyAngularVelocity")?;
     // Local writes and solver updates mirror assembly motion onto members.
