@@ -88,6 +88,7 @@ pub(crate) fn received(
     let mut edits = Edits::new();
     let mut authoritative = HashSet::new();
     let mut speeds = HashMap::<String, [Option<&'static str>; 2]>::new();
+    let mut rewired = HashSet::new();
     let mut sockets = HashSet::new();
     let mut created = Vec::new();
     let mut topology = false;
@@ -101,6 +102,9 @@ pub(crate) fn received(
             .unwrap_or("");
         match action["kind"].as_str().unwrap_or("") {
             "create" => {
+                if ctx.borrow().nodes.class_name(id).is_some_and(crate::rust_host::joint_graph::rigid_class) {
+                    rewired.insert(id.to_owned());
+                }
                 // Orphans received earlier, or children created in this batch, may hang
                 // under it: the whole subtree must be leaves.
                 if !(action
@@ -121,6 +125,11 @@ pub(crate) fn received(
             }
             "set" | "set_property" => {
                 for key in keys(action) {
+                    if (topology_key(key) || matches!(key, "Part0Internal" | "Part1Internal"))
+                        && ctx.borrow().nodes.class_name(id).is_some_and(crate::rust_host::joint_graph::rigid_class)
+                    {
+                        rewired.insert(id.to_owned());
+                    }
                     if matches!(key, "DesiredAngle" | "MaxVelocity" | "CurrentAngle") {
                         state::changed(lua, ctx, id, key)?;
                     }
@@ -167,7 +176,7 @@ pub(crate) fn received(
             _ => {}
         }
     }
-    follow_moved_roots(lua, ctx, &mut authoritative, &mut created, &speeds)?;
+    follow_moved_roots(lua, ctx, &mut authoritative, &mut created, &speeds, &rewired)?;
     if edits.is_empty() && !topology && sockets.is_empty() {
         return Ok(());
     }
@@ -281,18 +290,27 @@ fn joint_offset(ctx: &WorldRef, edge: &crate::rust_host::joint_graph::Edge) -> m
 fn follow_moved_roots(
     lua: &Lua, ctx: &WorldRef, moved: &mut HashSet<String>, created: &mut Vec<String>,
     speeds: &HashMap<String, [Option<&'static str>; 2]>,
+    rewired: &HashSet<String>,
 ) -> mlua::Result<()> {
-    if moved.is_empty() && speeds.is_empty() {
+    if moved.is_empty() && speeds.is_empty() && rewired.is_empty() {
         return Ok(());
     }
     let graph = Graph::build(ctx, Scope::Rigid)?;
     let mut roots = Vec::new();
     let mut covered = HashSet::default();
     let mut members = Vec::new();
-    for id in moved.iter().chain(speeds.keys().filter(|id| !moved.contains(*id))) {
+    // Walk newly joined components first, so the shared covered set
+    // doesn't suppress a speed refresh when the pose also changed.
+    let joined = rewired.iter().filter_map(|key| {
+        let edge = graph.edge(key)?;
+        if !edge.active || !edge.rigid { return None; }
+        edge.a.as_ref().map(|id| (id, true))
+    });
+    let reported = moved.iter().chain(speeds.keys().filter(|id| !moved.contains(*id)));
+    for (id, refresh) in joined.chain(reported.map(|id| (id, false))) {
         if !graph.incident.contains_key(id) { continue; }
         if anchored(ctx, id) {
-            if moved.contains(id) { roots.push(id.clone()); }
+            if !refresh && moved.contains(id) { roots.push(id.clone()); }
             continue;
         }
         // Free assemblies can receive just their root physics frame. Rank
@@ -306,20 +324,34 @@ fn follow_moved_roots(
         }
         if let Ok(root) = crate::rust_host::geometry::mass_assembly_root(ctx, &members, id) {
             if anchored(ctx, &root) { continue; }
-            if let Some(sources) = speeds.get(&root) {
+            if refresh || speeds.contains_key(&root) {
+                let sources = speeds.get(&root).copied().unwrap_or_default();
                 // connected_into omits the starting part. It can be a child
                 // with only one velocity explicitly supplied in this batch.
-                let values = sources.map(|key| key.and_then(|k| world::get_property(ctx, &root, k).ok()));
+                let values = [0, 1].map(|i| {
+                    let key = sources[i].or_else(|| refresh.then_some(state::SPEEDS[i].0))?;
+                    world::get_property_from_world(&ctx.borrow(), &root, key).ok()
+                });
                 let mut w = ctx.borrow_mut();
                 let sequence = w.sequence;
                 for member in members.iter().copied().chain(std::iter::once(id.as_str())) {
                     if member == root || w.simulates_locally(member) { continue; }
                     let explicit = speeds.get(member);
                     for (i, value) in values.iter().enumerate() {
-                        let Some(value) = value else { continue; };
                         if explicit.is_some_and(|s| s[i].is_some()) { continue; }
+                        // Rewiring alone supersedes inferred values, not
+                        // independent observations of an individual part.
+                        let slot = state::SPEEDS[i].2;
+                        if sources[i].is_none() && (!refresh || world::local_data(&w, member)
+                            .and_then(|data| data.properties.local(slot)).is_none()) {
+                            continue;
+                        }
                         if let Some(node) = w.nodes.get_mut(member) {
-                            node.properties.insert(state::SPEEDS[i].2.into(), json!([sequence, value]));
+                            if let Some(value) = value {
+                                node.properties.insert(slot.into(), json!([sequence, value]));
+                            } else {
+                                node.properties.remove(slot);
+                            }
                         }
                     }
                 }
