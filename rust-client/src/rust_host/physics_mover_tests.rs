@@ -13110,13 +13110,18 @@ fn orbiting_passive_pairs_keep_relative_energy_and_fall_together() {
         workspace.Gravity = 30
         local q,b = body(5)
         q.CustomPhysicalProperties = PhysicalProperties.new(3,0,0)
-        for _,cls in {"RodConstraint","RopeConstraint"} do
+        for _,cls in {"RodConstraint","RopeConstraint","SpringConstraint"} do
             for _,reverse in {false,true} do
                 p.Position,q.Position = v(0,50,0),v(5,50,0)
                 p.AssemblyLinearVelocity,q.AssemblyLinearVelocity = v(2,0,-9),v(2,0,3)
                 local joint = Instance.new(cls,workspace)
                 joint.Attachment0,joint.Attachment1 = if reverse then b else a,if reverse then a else b
-                joint.Length = 5
+                if cls=="SpringConstraint" then
+                    joint.MaxForce=0
+                    joint.LimitsEnabled,joint.MinLength,joint.MaxLength=true,5,5
+                else
+                    joint.Length = 5
+                end
                 local peak = 0
                 for i=1,60 do
                     step()
@@ -13923,9 +13928,14 @@ fn fast_passive_orbits_keep_phase_and_speed_across_step_sizes() {
     run(r#"
         p.Anchored=true
         local q,b=body(1)
-        for _,class in {"RodConstraint","RopeConstraint"} do
+        for _,class in {"RodConstraint","RopeConstraint","SpringConstraint"} do
             local j=Instance.new(class,workspace)
-            j.Length=1
+            if class=="SpringConstraint" then
+                j.Stiffness,j.Damping=0,0
+                j.LimitsEnabled,j.MinLength,j.MaxLength=true,1,1
+            else
+                j.Length=1
+            end
             j.Attachment0,j.Attachment1=a,b
             for _,hz in {60,240} do
                 q.Position=p.Position+v(1,0,0)
@@ -13995,7 +14005,7 @@ fn passive_pendulums_preserve_swing_energy_and_report_tension() {
         let peak: f64 = lua.load(r#"
             workspace.Gravity=60
             local worst = 0
-            for _,cls in {"RodConstraint","RopeConstraint"} do
+            for _,cls in {"RodConstraint","RopeConstraint","SpringConstraint"} do
                 for _,reverse in {false,true} do
                     local p = Instance.new("Part",workspace)
                     p.Anchored,p.CanCollide = true,false
@@ -14005,7 +14015,12 @@ fn passive_pendulums_preserve_swing_energy_and_report_tension() {
                     q.Position = p.Position + Vector3.new(4,-3,0)
                     local a,b = Instance.new("Attachment",p),Instance.new("Attachment",q)
                     local j = Instance.new(cls,workspace)
-                    j.Length = 5
+                    if cls=="SpringConstraint" then
+                        j.Stiffness,j.Damping=0,0
+                        j.LimitsEnabled,j.MinLength,j.MaxLength=true,5,5
+                    else
+                        j.Length = 5
+                    end
                     j.Attachment0,j.Attachment1 = if reverse then b else a,if reverse then a else b
                     local peak = 0
                     for i=1,hz do

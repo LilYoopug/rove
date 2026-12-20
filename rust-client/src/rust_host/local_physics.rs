@@ -5702,8 +5702,8 @@ fn run_simulation(
                     && !body.controller_driven && !body.humanoid_flying;
             }
         }
-        if matches!(mc.kind, ConstraintKind::Rod { limits: None, .. }
-            | ConstraintKind::Rope { winch: None, .. }) {
+        if rod::fixed_radius(&mc.kind).is_some()
+            || matches!(mc.kind, ConstraintKind::Rope { winch: None, .. }) {
             pendulums.push(index);
         } else if matches!(mc.kind, ConstraintKind::Prismatic {
             limits_enabled: true, ..
