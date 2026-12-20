@@ -11460,6 +11460,43 @@ fn universal_joint_keeps_offset_pivot_and_oblique_cone_together() {
 }
 
 #[test]
+fn translating_support_preserves_hinge_and_socket_twist_impact() {
+    run(r#"
+        p.Anchored=true
+        local q,b=body(0)
+        local drift=v(6,3,-9)
+        p.AssemblyLinearVelocity=drift
+        for _,cls in {"HingeConstraint","BallSocketConstraint"} do
+            local j=Instance.new(cls,workspace)
+            j.LimitsEnabled,j.Restitution=true,.5
+            if cls=="HingeConstraint" then
+                j.LowerAngle,j.UpperAngle=-5,5
+            else
+                j.UpperAngle,j.TwistLimitsEnabled=0,true
+                j.TwistLowerAngle,j.TwistUpperAngle=-5,5
+            end
+            for _,reverse in {false,true} do
+                j.Attachment0,j.Attachment1=if reverse then b else a,if reverse then a else b
+                for _,offset in {0,10} do
+                    b.Position=v(0,0,offset)
+                    q.CFrame=p.CFrame*CFrame.new(0,0,-offset)
+                    local w=v(math.rad(10)*60,0,0)
+                    q.AssemblyAngularVelocity=w
+                    q.AssemblyLinearVelocity=drift+w:Cross(q.Position-p.Position)
+                    workspace:StepPhysics(1/60,{q})
+                    local pose=CFrame.Angles(math.rad(2.5),0,0)
+                    near(b.WorldSecondaryAxis,pose.UpVector,cls.." moving rebound phase")
+                    near(q.AssemblyAngularVelocity,-w*.5,cls.." moving rebound rate")
+                    near(q.Position,p.Position+drift/60-pose*b.Position,"arm position")
+                    near(q:GetVelocityAtPosition(b.WorldPosition),drift,"pin velocity")
+                end
+            end
+            j:Destroy()
+        end
+    "#);
+}
+
+#[test]
 fn turning_support_preserves_hinge_and_socket_travel_after_twist_impact() {
     run(r#"
         p.Anchored=true
