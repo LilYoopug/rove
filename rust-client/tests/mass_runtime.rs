@@ -180,6 +180,40 @@ fn local_physical_edits_make_mass_property_and_method_agree() {
     }
 }
 #[test]
+fn partial_pose_updates_move_model_bounds_pivots_and_child_attachments() {
+    for shared in [false,true] {
+        let mut p = part("p", 10.);
+        p["parent"] = json!("m");
+        p["properties"]["Size"] = json!({"$vector3":[6,2,2]});
+        p["properties"]["PivotOffset"] = frame(1.);
+        let model = json!({"id":"m","class_name":"Model","name":"M","parent":"ws",
+            "properties":{"PrimaryPart":null,"Scale":1.}});
+        let socket = json!({"id":"a","class_name":"Attachment","name":"A","parent":"p",
+            "properties":{"CFrame":frame(2.)}});
+        let mut h = Harness::new(shared, vec![model,p,socket]);
+        let sample = r#"
+            local m = workspace.M
+            local box,size = m:GetBoundingBox()
+            local pivot = m.p:GetPivot()
+            local socket = m.p.A.WorldPosition
+            return box.X, size.X, size.Z, pivot.X, pivot.Z, socket.X, socket.Z
+        "#;
+        assert_eq!(h.run(sample),json!([10.,6.,2.,11.,0.,12.,0.]));
+        h.update("p",json!({"Position":{"$vector3":[20,0,0]}}));
+        assert_eq!(h.run(sample),json!([20.,6.,2.,21.,0.,22.,0.]));
+        h.update("p",json!({"Orientation":{"$vector3":[0,90,0]}}));
+        assert_eq!(h.run(sample),json!([20.,2.,6.,20.,-1.,20.,-2.]));
+        h.update("p",json!({"CFrame":frame(30.)}));
+        assert_eq!(h.run(sample),json!([30.,6.,2.,31.,0.,32.,0.]));
+        h.update("p",json!({"Position":{"$vector3":[40,0,0]},"Rotation":{"$vector3":[0,90,0]}}));
+        h.run("workspace.M:ScaleTo(2)");
+        assert_eq!(h.run(sample),json!([40.,4.,12.,40.,-2.,40.,-4.]));
+        h.run("workspace.M:ScaleTo(1)");
+        assert_eq!(h.run(sample),json!([40.,2.,6.,40.,-1.,40.,-2.]));
+    }
+}
+
+#[test]
 fn camera_obstruction_follows_independent_position_and_rotation_reports() {
     for shared in [false, true] {
         let mut p = part("p", 10.);

@@ -6412,14 +6412,14 @@ fn mass_frame(ctx: &WorldRef, id: &str, need_rotation: bool) -> mlua::Result<CFr
     current_part_frame(&ctx.borrow(), id, need_rotation)
 }
 
-fn pose_components(w: &world::World, id: &str, need_rotation: bool) -> (bool, bool) {
+pub(super) fn pose_components(w: &world::World, id: &str, need_rotation: bool) -> (bool, bool) {
     let data = world::local_data(w, id);
     let projected = w.nodes.projected(id);
     let newer = |key| super::movement::independent_part_alias(data, projected, key);
     (newer("Position"), need_rotation && (newer("Orientation") || newer("Rotation")))
 }
 
-fn current_part_frame(w: &world::World, id: &str, need_rotation: bool) -> mlua::Result<CFrameValue> {
+pub(super) fn current_part_frame(w: &world::World, id: &str, need_rotation: bool) -> mlua::Result<CFrameValue> {
     let base = world::get_property_from_world(w, id, "CFrame");
     let mut frame = match &base {
         Ok(value) => {
