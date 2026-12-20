@@ -682,8 +682,7 @@ fn text_bounds_getter(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Optio
 fn universe_send_getter(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Option<Value>> {
     yielding_getter(lua, ctx, id, "SendUniverseChatMessageAsync", false)
 }
-/// Client-only TextChatService configuration properties. The runtime hosts
-/// the modern chat version and enables default commands/channels.
+/// Defaults for missing configuration. Never override settings from the place.
 fn chat_property(
     lua: &Lua,
     ctx: &WorldRef,
@@ -692,6 +691,9 @@ fn chat_property(
 ) -> mlua::Result<Option<Value>> {
     if ctx.borrow().nodes.get(id).map(|n| n.class_name.as_str()) != Some("TextChatService") {
         return Ok(None);
+    }
+    if let Some(value) = world::stored_property(ctx, id, key) {
+        return world::value_from_json(lua, ctx, &value).map(Some);
     }
     let value = match key {
         "ChatVersion" => json!({"$enum":{"type":"ChatVersion","name":"TextChatService","value":1}}),

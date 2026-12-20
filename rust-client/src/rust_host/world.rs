@@ -9202,10 +9202,7 @@ pub fn ensure_client_service(lua: &Lua, ctx: &WorldRef, class: &str) -> mlua::Re
         }}),
     );
     if class == "TextChatService" {
-        for kind in ["ChatWindowConfiguration", "ChatInputBarConfiguration",
-                     "ChannelTabsConfiguration", "BubbleChatConfiguration"] {
-            create_internal_instance(lua, ctx, kind, Some(&id))?;
-        }
+        super::text_chat::initialize_local_service(lua, ctx, &id)?;
     }
     if class == "CoreGuiConfiguration" {
         for kind in ["CapturesViewConfiguration", "PlayerListConfiguration", "SelfViewConfiguration"] {
