@@ -155,7 +155,8 @@ impl OwnedPartPoses {
             .is_some_and(|actions| {
                 actions.iter().any(|a| {
                     if t.ready && !t.hinge_frames.is_empty() &&
-                        (a["fields"].get("CFrame").is_some() || a["fields"].get("Transform").is_some()) {
+                        ["CFrame","Transform","Position","Orientation","Rotation","Axis","SecondaryAxis"]
+                            .iter().any(|key| a["fields"].get(*key).is_some()) {
                         if let Some((id,_)) = a["id"].as_str().and_then(|id|t.hinge_frames.get_key_value(id)) {
                             t.pending_frames.insert(id.clone());
                         }

@@ -975,9 +975,14 @@ pub(crate) fn attachment_owner<'a>(
     None
 }
 
+fn attachment_rest(view: &WorldView, id: &str) -> Option<crate::character_contacts::Frame> {
+    let node = view.read_only_node(id)?;
+    crate::rust_host::movement::physics_attachment_frame(&node,received::constructor_known(view,id))
+}
+
 pub(crate) fn attachment_frame_ready(view:&WorldView,id:&str) -> bool {
     use crate::character_contacts::parse_frame;
-    field(view,id,"CFrame").is_some_and(|v|parse_frame(&v).is_some()) &&
+    attachment_rest(view,id).is_some() &&
         (view.class_name(id)!=Some("Bone") ||
             view.get_property(id,"Transform").is_none_or(|v|parse_frame(&v).is_some()))
 }
@@ -992,7 +997,7 @@ fn attachment_pose(view: &WorldView, id: &str, part: &str) -> Option<crate::char
                     p = mul(&parse_frame(&v)?, &p);
                 }
             }
-            Some(mul(&parse_frame(&field(view,cursor,"CFrame")?)?, &p))
+            Some(mul(&attachment_rest(view,cursor)?, &p))
         });
     })?;
     if owner == Some(part) { pose } else { None }

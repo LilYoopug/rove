@@ -290,24 +290,69 @@ fn received_frame(node: &world::Node) -> mlua::Result<Json> {
     if let Some(state) = node.properties.get(RECEIVED_POSE) {
         return Ok(state["frame"].clone());
     }
-    let original = received_property(node, "CFrame");
+    compose_received(|key| received_property(node,key), |key| received_revision(node,key),
+        node.received_creation_complete)
+}
+
+// Physics views use compact vectors and unwrapped frames. Normalize only
+// split observations; keep ordinary full-frame reads on the direct path.
+pub(crate) fn physics_attachment_frame(node: &rove_client_core::world::ReadOnlyNode,
+    default_identity: bool) -> Option<crate::character_contacts::Frame> {
+    use crate::character_contacts::parse_frame;
+    let raw = node.property("CFrame");
+    if !LOCAL[1..].iter().any(|key| node.has_property(key)) {
+        return match raw {
+            Some(value) => parse_frame(&value),
+            None => default_identity.then_some(([0.;3],rove_client_core::physics::IDENTITY_ROTATION)),
+        };
+    }
+    let original = match raw {
+        Some(value) => {
+            let cf = value.get("$cframe").unwrap_or(&value);
+            let pos = cf.get("position")?;
+            let pos = pos.get("$vector3").unwrap_or(pos);
+            let mut frame = json!({"$cframe":{"position":pos}});
+            if let Some(r) = crate::live_physics::parse_frame_rotation(cf) {
+                frame["$cframe"]["rotation"] = json!(r);
+            } else if ["rotation","rotation_id","packed_rotation"].iter().any(|k| cf.get(*k).is_some()) {
+                return None;
+            }
+            Some(frame)
+        }
+        None if default_identity => Some(json!({"$cframe":{"position":[0,0,0],
+            "rotation":rove_client_core::physics::IDENTITY_ROTATION}})),
+        None => None,
+    };
+    let frame = compose_received(|key| {
+        if key == "CFrame" { return original.clone(); }
+        node.property(key).map(|v| if v.is_array() { json!({"$vector3":v}) } else { v })
+    }, |key| {
+        if key == "CFrame" && !node.has_property(key) { return 0; }
+        node.metadata_u64("property_revisions",key).unwrap_or(0).saturating_add(1)
+    }, default_identity).ok()?;
+    parse_frame(&frame)
+}
+
+fn compose_received(property: impl Fn(&str) -> Option<Json>, revision: impl Fn(&str) -> u64,
+    complete: bool) -> mlua::Result<Json> {
+    let original = property("CFrame");
     let mut raw = original.clone().unwrap_or_else(|| json!({"$cframe":{}}));
     if raw.get("$cframe").and_then(|v| v.get("position")).is_none() {
-        if let Some(v) = received_property(node, "Position") {
+        if let Some(v) = property("Position") {
             raw["$cframe"]["position"] = json!(vector_json(&v)?);
-        } else if original.is_none() && node.received_creation_complete {
+        } else if original.is_none() && complete {
             // A server leaves CFrame out when it is the default: at the parent's origin,
             // not rotated.
             raw = json!({"$cframe":{"position":[0.0,0.0,0.0],"rotation":[1.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,1.0]}});
         }
     }
     let missing_position = rotation_workspace(&mut raw)?;
-    let base = received_revision(node, "CFrame");
-    let axis_revision = received_revision(node, "Axis");
-    let secondary_revision = received_revision(node, "SecondaryAxis");
+    let base = revision("CFrame");
+    let axis_revision = revision("Axis");
+    let secondary_revision = revision("SecondaryAxis");
     let pair = if original.is_none() || axis_revision.min(secondary_revision) >= base
     {
-        received_property(node, "Axis").zip(received_property(node, "SecondaryAxis"))
+        property("Axis").zip(property("SecondaryAxis"))
             .filter(|_| {
                 (axis_revision == secondary_revision && (original.is_none() || axis_revision > base))
                     || Frame::decode(&raw).is_err()
@@ -323,7 +368,7 @@ fn received_frame(node: &world::Node) -> mlua::Result<Json> {
             let sequence = if pair.is_some() && *key == "Axis" {
                 axis_revision.max(secondary_revision)
             } else {
-                received_revision(node, key)
+                revision(key)
             };
             (sequence > base || original.is_none() || (*key == "Axis" && pair.is_some()))
                 .then_some((sequence, order, *key))
@@ -335,7 +380,7 @@ fn received_frame(node: &world::Node) -> mlua::Result<Json> {
             raw = received_axes(&raw, x, y)?;
         } else if key == "SecondaryAxis" && pair.is_some() {
             continue;
-        } else if let Some(value) = received_property(node, key) {
+        } else if let Some(value) = property(key) {
             if matches!(key, "Axis" | "SecondaryAxis") && Frame::decode(&raw).is_err() {
                 unit(vector_json(&value)?)?;
                 continue;

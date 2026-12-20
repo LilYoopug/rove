@@ -3461,6 +3461,16 @@ mod scene_cache_tests {
             let out = dynamics::step_traced(&frame,[2.;3],0.25,0.,&loads,&[],&mut |_,_,_| {}).unwrap();
             for i in 0..3 { assert!((out.position[i]-expected[i]).abs()<0.001,"step {seq}: {out:?}"); }
         }
+        for (seq,fields,target) in [
+            (10,json!({"Position":[2,0,0]}),[6.,1.,0.]),
+            (11,json!({"CFrame":{"position":[0,3,0],"rotation_id":2}}),[4.,4.,0.]),
+        ] {
+            store.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":[
+                {"kind":"set","sequence":seq,"id":"b","fields":fields}
+            ]})).unwrap();
+            let loads = scene.loads(&store.view(),"box",[2.;3]).unwrap();
+            assert_eq!(loads.positions[0].target,target);
+        }
     }
 
     #[test]
