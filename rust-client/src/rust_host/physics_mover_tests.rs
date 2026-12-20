@@ -13475,6 +13475,40 @@ fn orbiting_spring_compresses_and_releases_between_samples() {
 }
 
 #[test]
+fn spinning_load_at_distance_stop_reacts_before_first_drift() {
+    run(r#"
+        p.Anchored=true
+        a.Position=v(0,.25,0)
+        for _,kind in {"rope","extension","compression"} do
+            for _,reverse in {false,true} do
+                local q,b=body(4)
+                b.Position=a.Position
+                local j=Instance.new(if kind=="rope" then "RopeConstraint" else "SpringConstraint",workspace)
+                j.Attachment0,j.Attachment1=if reverse then b else a,if reverse then a else b
+                local lower=kind=="compression"
+                if kind=="rope" then
+                    j.Length,j.Restitution=4,.5
+                else
+                    j.LimitsEnabled=true
+                    j.MinLength,j.MaxLength=if lower then 4 else 0,if lower then 10 else 4
+                    j.Stiffness,j.Damping=0,0
+                end
+                local w=if lower then 240 else -240
+                q.AssemblyAngularVelocity=v(0,0,w)
+                step()
+                -- The contact normal is X at time zero, before rotation.
+                local dv=(if kind=="rope" then 1.5 else 1)*.25*w/(1+1.5*.25^2)
+                near(q.AssemblyLinearVelocity,v(dv,0,0),kind.." initial impulse")
+                near(q.AssemblyAngularVelocity,v(0,0,w-1.5*.25*dv),kind.." initial spin")
+                near(q.Position-p.Position,v(4+dv/60,0,0),kind.." full flight")
+                j:Destroy()
+                q:Destroy()
+            end
+        end
+    "#);
+}
+
+#[test]
 fn spinning_spring_rechecks_compression_after_extension_changes_spin() {
     run(r#"
         p.Anchored=true

@@ -5877,10 +5877,22 @@ fn run_simulation(
         let budget = MAX_SIMULATED_ASSEMBLIES.pow(2) * substep_count(MAX_AUTO_DT);
         let cap = (budget / count / count).min(regular_steps * 16).saturating_sub(regular_steps);
         for (index, mc) in mech_constraints.iter().enumerate() {
-            if boundaries.len() >= cap { break; }
             let linear = end_pins.binary_search_by_key(&index, |p| p.0).ok().map(|i| end_pins[i].2);
             if let Some(time) = rod::spinning_load_catch(mc, &assemblies, gravity, dt, linear, false) {
-                insert_boundary(&mut boundaries, time);
+                if time == 0. {
+                    let (p, _, v, ..) = eval_endpoint(&mc.ep0, &assemblies);
+                    let (q, _, u, ..) = eval_endpoint(&mc.ep1, &assemblies);
+                    let delta = sub3(q, p);
+                    let restitution = match mc.kind {
+                        ConstraintKind::Rope { restitution, .. } => restitution,
+                        _ => 0.,
+                    };
+                    initial_orbital_stops.push((index, len3(delta), restitution, dot3(delta, sub3(u,v)) > 0.));
+                } else if boundaries.len() < cap {
+                    insert_boundary(&mut boundaries, time);
+                } else {
+                    continue;
+                }
                 spinning_loads.push((index, linear));
                 split_budget = (cap + regular_steps).min(MAX_EXPLICIT_BODY_STEPS / count);
                 if gravity != 0. {
