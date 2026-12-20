@@ -194,11 +194,16 @@ local function pins(node)
 end
 function M.GetOrderedInputPinNames(node) return table.clone(pins(node)) end
 function M.SetOrderedInputPinNames(node,list)
+    assert(type(list)=="table","Expected an array of input pins")
+    local count=0
+    for key in next,list do
+        assert(type(key)=="number" and key>=1 and key<=256 and key%1==0,"Invalid pin index")
+        count+=1
+    end
     local old=pins(node)
-    assert(#list<=256,"Too many input pins")
     local nextPins,seen={},{}
-    local changed=#list~=#old
-    for i=1,#list do
+    local changed=count~=#old
+    for i=1,count do
         local name=rawget(list,i)
         assert(type(name)=="string" and #name>0 and #name<=128 and not seen[name],"Invalid or duplicate pin name")
         nextPins[i],seen[name]=name,true
@@ -210,11 +215,13 @@ function M.SetOrderedInputPinNames(node,list)
     end
 end
 function M.AddInputPin(node,pin)
+    assert(type(pin)=="string","Expected a pin name")
     local list=M.GetOrderedInputPinNames(node)
     table.insert(list,pin)
     M.SetOrderedInputPinNames(node,list)
 end
 function M.RemoveInputPin(node,pin)
+    assert(type(pin)=="string","Expected a pin name")
     local list=M.GetOrderedInputPinNames(node)
     local at=table.find(list,pin)
     if at then table.remove(list,at); M.SetOrderedInputPinNames(node,list) end

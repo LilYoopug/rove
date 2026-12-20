@@ -977,6 +977,30 @@ fn animation_pin_events_only_fire_for_changed_lists() -> Result<()> {
 }
 
 #[test]
+fn animation_pins_reject_malformed_edits_atomically() -> Result<()> {
+    let (lua, _world) = setup()?;
+    let s = scheduler_for(&lua)?;
+    lua.load(r#"
+        local n=Instance.new("AnimationNodeDefinition")
+        n.NodeType=Enum.AnimationNodeType.SequenceNode
+        n:SetOrderedInputPinNames({"Walk","Run"})
+        changes=0
+        n.InputPinsChanged:Connect(function() changes+=1 end)
+        for _,list in { {Bad="Run"}, {[0]="Walk"}, {"Idle",[8]="Run"},
+            {"Idle",1}, {"Idle","Idle"}, setmetatable({[8]="Run"},{__len=function() return 0 end}) } do
+            assert(not pcall(n.SetOrderedInputPinNames,n,list))
+        end
+        assert(not pcall(n.AddInputPin,n,nil))
+        assert(not pcall(n.RemoveInputPin,n,nil))
+        -- String parameters accept numeric arguments through reflection.
+        n:RemoveInputPin(42)
+        assert(table.concat(n:GetOrderedInputPinNames(),",")=="Walk,Run")
+    "#).exec()?;
+    tick(&lua,&s);
+    lua.load("assert(changes==0)").exec()
+}
+
+#[test]
 fn animation_pins_reset_on_each_type_change() -> Result<()> {
     let (lua, _world) = setup()?;
     lua.load(r#"
