@@ -537,12 +537,14 @@ pub(super) fn sweep_steps(
     }
     // An initially taut elastic rope can also start a return flight at t=0.
     let elastic = match mc.kind {
-        ConstraintKind::Rope { restitution, winch: None, .. } if accel == 0. => restitution,
+        ConstraintKind::Rope { restitution, winch: None, .. } => restitution,
         _ => 0.,
     };
     if elastic > 0. && catch.is_none() && !slack && dot3(delta, speed) > 0.
         && (gap >= 0. || rounded_stop(p, q, distance, length)) {
-        catch = if gap <= 0. { Some(0.) } else { crossing(delta, speed, length, dt).map(|x| x.0) };
+        catch = if gap <= 0. { Some(0.) } else if accel != 0. {
+            accelerated_stop(delta, speed, 0.5 * accel * dt * dt, dt, 0., length)
+        } else { crossing(delta, speed, length, dt).map(|x| x.0) };
     }
     let angle = len3(cross3(delta, speed)) * dt / (length * length);
     let drift = scale3(add3(scale3(v, mb), scale3(u, ma)), dt / (ma + mb));
@@ -600,7 +602,35 @@ pub(super) fn sweep_steps(
     }
     if let Some(mut time) = catch.filter(|_| required > 0) {
         if time > 0. { insert_boundary(catches,time); }
-        if elastic > 0. {
+        if elastic > 0. && accel != 0. {
+            let mut velocity = sub3(u, v);
+            let mut point = delta;
+            let mut flight = time;
+            for _ in 0..catch_cap.saturating_sub(catches.len()) {
+                point = add3(point, scale3(velocity, flight));
+                point[1] += 0.5 * accel * flight * flight;
+                velocity[1] += accel * flight;
+                let normal = normalize3(point);
+                let radial = dot3(normal, velocity);
+                if radial <= BOUNCE_VELOCITY_THRESHOLD { break; }
+                velocity = sub3(velocity, scale3(normal, radial * (1. + elastic)));
+                point = scale3(normal, length);
+                // The flight starts on the sphere. Factor out the t=0
+                // root so roundoff cannot masquerade as the next impact.
+                let remaining = dt - time;
+                let travel = scale3(velocity, remaining);
+                let drop = 0.5 * accel * remaining * remaining;
+                let coefficients = [2. * dot3(point, travel),
+                    dot3(travel, travel) + 2. * point[1] * drop,
+                    2. * travel[1] * drop, drop * drop];
+                let mut hits = [0.; 4];
+                if roots(&coefficients, &mut hits) == 0 { break; }
+                flight = remaining * hits[0];
+                if flight <= TIME_EPS { break; }
+                time += flight;
+                insert_boundary(catches, time);
+            }
+        } else if elastic > 0. {
             // Each chord preserves tangential speed. Its incoming radial
             // speed is the previous rebound's outgoing radial speed.
             let tangent = len3(cross3(delta, speed)) / length;
