@@ -854,6 +854,18 @@ pub(super) fn fixed_cast(
                     return None;
                 }
                 solid.position = add3(body.position, scale3(dir, travel));
+                // A convex witness can lie anywhere along the barrel. Recover
+                // the clipped support line at impact before applying friction.
+                if solid.shape == 5 {
+                    if let Some(block) = target.as_ref().filter(|p| p.shape == 1) {
+                        if let Some((mut face, overlap)) = round::capsule_face(&solid, block) {
+                            if face.length > 1e-7 && dot3(n, face.normal) > 1. - 1e-6 {
+                                face.point = add3(face.point, scale3(face.normal, overlap * 0.5));
+                                return Some((travel.max(0.), face, depth));
+                            }
+                        }
+                    }
+                }
                 // A rounded end has one exact support point. A small lateral
                 // error in the convex witness otherwise creates false spin.
                 // Keep the clipped witness for contacts along the barrel.
