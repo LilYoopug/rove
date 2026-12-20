@@ -3004,6 +3004,59 @@ fn blend_scales_child_clips_and_speed_nodes() {
 }
 
 #[test]
+fn paused_blend_input_uses_first_motion_for_pose_and_markers() {
+    for player in [false,true] {
+        for nested in [false,true] {
+            for reverse_parent in [false,true] {
+                let (lua,ctx)=setup();
+                lua.globals().set("onceRun","OnceAndHold").unwrap();
+                lua.globals().set("nestedBlend",nested).unwrap();
+                lua.globals().set("unsynced",true).unwrap();
+                lua.globals().set("liveStride",true).unwrap();
+                start_blend_for(&lua,player);
+                step(&lua,&ctx,0.);
+                for (name,x) in [("Idle",0.),("Walk",4.),("Run",12.)] {
+                    let mut data=clip(x);
+                    if name=="Run" {
+                        data["keyframes"][0]["markers"]=json!([{"name":"Edge","value":"start"}]);
+                        data["keyframes"][1]["markers"]=json!([{"name":"Edge","value":"end"}]);
+                    }
+                    complete(&lua,name,data);
+                }
+                lua.load(r#"
+                    movement:SetParameter("Travel",1)
+                    movement:SetParameter("Stride",0)
+                    if usePlayer then movement.Loop=true else
+                        edges={}
+                        movement:GetMarkerReachedSignal("Edge"):Connect(function(v) table.insert(edges,v) end)
+                        movement.Looped=true
+                    end
+                "#).exec().unwrap();
+                let check=|dt,want:f64,events:&str| {
+                    step(&lua,&ctx,dt);
+                    let x=lua.load("return joint.Transform.X").eval::<f64>().unwrap();
+                    assert!((x-want).abs()<0.001,"player={player} nested={nested} reverse_parent={reverse_parent}: {x} vs {want}");
+                    if !player {
+                        let sched=lua.app_data_ref::<scheduler::SchedulerRef>().unwrap().clone();
+                        scheduler::step(&lua,&sched,std::time::Instant::now(),std::time::Duration::from_secs(1));
+                        assert_eq!(lua.load("return table.concat(edges,',')").eval::<String>().unwrap(),events);
+                    }
+                };
+                check(0.25,0.,"");
+                if reverse_parent {
+                    lua.load("if usePlayer then movement.Speed=-1 else movement:AdjustSpeed(-1) end; movement:SetParameter('Stride',1)").exec().unwrap();
+                } else {
+                    lua.load("movement:SetParameter('Stride',-1)").exec().unwrap();
+                }
+                check(0.5,9.,"end");
+                lua.load("movement:SetParameter('Stride',0)").exec().unwrap();
+                check(0.25,9.,"end");
+            }
+        }
+    }
+}
+
+#[test]
 fn once_blend_combines_parent_and_input_directions() {
     for player in [false,true] {
         for nested in [false,true] {

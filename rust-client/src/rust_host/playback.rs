@@ -3085,6 +3085,7 @@ fn visit_graph_input<'a>(
     let Some(full) = clip["length"].as_f64() else { return Ok(()) };
     let duration = window.duration(full);
     if duration <= 0. { return Ok(()); }
+    let include_start = graph.include_input_start(window, include_start);
     let mut traversed = 0.;
     let rate = graph.child_rate(window).abs();
     let mut emit = |a: f64, b: f64, include: bool| -> mlua::Result<()> {
