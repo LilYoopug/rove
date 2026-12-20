@@ -4103,6 +4103,44 @@ fn unrestricted_rails_carry_only_transverse_motion_through_frame_end() {
 }
 
 #[test]
+fn adaptive_stepping_samples_line_force_caps_levers_and_reactions() {
+    let (lua,ctx,_) = tests::setup_world(Vec::new());
+    world::set_engine_property(&ctx,"ws","PhysicsSteppingMethod",
+        serde_json::json!({"$enum":{"type":"PhysicsSteppingMethod","value":2}}),None).unwrap();
+    lua.load(r#"
+        workspace.Gravity = 144
+        for _,case in {{"capped",2},{"lever",4},{"oneway",1},{"reaction",4},{"balanced",1}} do
+            local kind,steps = case[1],case[2]
+            local p,q = Instance.new("Part",workspace),Instance.new("Part",workspace)
+            p.CanCollide,q.CanCollide = false,false
+            p.Position,q.Position = Vector3.new(0,50,0),Vector3.new(100,50,0)
+            p.Size,q.Size = Vector3.one,Vector3.one
+            if kind=="reaction" or kind=="oneway" then p.Size = Vector3.one*2 end
+            local a,b = Instance.new("Attachment",p),Instance.new("Attachment",q)
+            local d = Instance.new("LineForce",p)
+            d.Attachment0,d.Attachment1 = a,b
+            d.ApplyAtCenterOfMass = kind~="lever"
+            d.ReactionForceEnabled = kind=="reaction"
+            d.Magnitude = q:GetMass()*18000
+            if kind=="capped" then
+                d.InverseSquareLaw,d.MaxForce,d.Magnitude = true,p:GetMass()*7200,1e10
+            elseif kind=="lever" then
+                a.Position,b.Position = Vector3.zAxis,Vector3.zAxis
+                d.Magnitude = p:GetMass()*3000
+            elseif kind=="balanced" then
+                Instance.new("BodyForce",p).Force = -Vector3.xAxis*d.Magnitude
+            end
+            workspace:StepPhysics(1/60)
+            local drop = 144/3600*(steps+1)/(2*steps)
+            assert(math.abs(p.Position.Y-(50-drop))<.0001,kind.." "..p.Position.Y)
+            if kind=="reaction" then assert(math.abs(p.Position.Y-q.Position.Y)<.0001) end
+            p:Destroy()
+            q:Destroy()
+        end
+    "#).exec().unwrap();
+}
+
+#[test]
 fn adaptive_stepping_tracks_velocity_reactions_on_lighter_bodies() {
     let (lua,ctx,_) = tests::setup_world(Vec::new());
     world::set_engine_property(&ctx,"ws","PhysicsSteppingMethod",
