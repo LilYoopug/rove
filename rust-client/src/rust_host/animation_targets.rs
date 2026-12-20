@@ -46,7 +46,7 @@ pub(super) struct Branches {
 }
 
 impl Branches {
-    fn depth<S: AsRef<str>>(&self, id: &Rc<str>, prefix: &[S]) -> Option<usize> {
+    pub(super) fn depth<S: AsRef<str>>(&self, id: &str, prefix: &[S]) -> Option<usize> {
         let mut current = *self.roots.get(id)?;
         let mut pending = Vec::<usize>::new();
         let mut next = Vec::new();
@@ -89,6 +89,16 @@ pub(super) fn branches(
     let repeated: HashSet<&str> = bindings.values().flat_map(|m| m.values())
         .filter(|ids| ids.len() > 1).flatten().map(|id| id.as_ref()).collect();
     if repeated.is_empty() && faces.values().all(|ids| ids.len() <= 1) { return None; }
+    Some(Box::new(build_branches(ctx, &endpoints, body_parents, faces, |id| repeated.contains(id))))
+}
+
+pub(super) fn build_branches(
+    ctx: &WorldRef,
+    endpoints: &[(Rc<str>, String, String)],
+    body_parents: &HashMap<String,String>,
+    faces: &HashMap<String, Vec<Rc<str>>>,
+    include: impl Fn(&str) -> bool,
+) -> Branches {
     let w = ctx.borrow();
     let mut roots = HashMap::new();
     let mut nodes = Vec::new();
@@ -101,9 +111,9 @@ pub(super) fn branches(
         Some(index)
     };
     let mut incoming = HashMap::new();
-    for (id,a,b) in &endpoints {
+    for (id,a,b) in endpoints {
         let parents = [intern(a), body_parents.get(id.as_ref()).and_then(|owner| intern(owner))];
-        if repeated.contains(id.as_ref()) { roots.insert(id.clone(),parents); }
+        if include(id) { roots.insert(id.clone(),parents); }
         if let Some(child) = intern(b) {
             incoming.entry(child).and_modify(|prev: &mut Parents| {
                 // Stop each route independently at ambiguous incoming links.
@@ -119,7 +129,7 @@ pub(super) fn branches(
         }
     }
     for (child, parents) in incoming { nodes[child].1 = parents; }
-    Some(Box::new(Branches { roots, nodes }))
+    Branches { roots, nodes }
 }
 
 pub(super) fn joints<'a>(
@@ -137,15 +147,6 @@ pub(super) fn joints<'a>(
         rig.bindings.get(parent)?.get(name)?.as_slice()
     };
     Some(matching(rig, candidates, &path[..path.len()-1]))
-}
-
-// Ancestors run outward from the joint, while clip paths run inward.
-// An incomplete chain can match, but a known conflicting name cannot.
-pub(super) fn branch_depth<A: AsRef<str>, S: AsRef<str>>(ancestors: &[A], prefix: &[S]) -> Option<usize> {
-    for (actual, requested) in ancestors.iter().zip(prefix.iter().rev()) {
-        if actual.as_ref() != requested.as_ref() { return None; }
-    }
-    Some(ancestors.len().min(prefix.len()))
 }
 
 pub(super) fn matching<'a, S: AsRef<str>>(
