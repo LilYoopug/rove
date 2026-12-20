@@ -3191,6 +3191,33 @@ fn welded_parts_follow_a_received_anchored_hinge_and_open_the_doorway() -> mlua:
         assert(p.Status == Enum.PathStatus.Success and len < 16, "through the open door: " .. tostring(p.Status) .. " " .. len)
         "#,
     )
+    .exec()?;
+    // Component receipts can move the hinge without resending its matrix.
+    // A sibling with an explicit position must not be overwritten by the weld.
+    super::world::apply_delta_with_lua(&lua, &world, &json!({
+        "version":1,"delta":true,"sequence":5,"actions":[
+            {"kind":"set","sequence":4,"id":"Hinge","fields":{"Position":{"$vector3":[10,4,0]}}},
+            {"kind":"set","sequence":5,"id":"Pinned","fields":{"Position":{"$vector3":[6,7,8]}}}
+        ]
+    }), None)?;
+    lua.load(r#"
+        local v=Vector3.new
+        assert((workspace.Leaf.Position-v(10,4,-2.5)).Magnitude<.001,tostring(workspace.Leaf.Position))
+        assert((workspace.Handle.Position-v(10.5,4,-4.5)).Magnitude<.001,tostring(workspace.Handle.Position))
+        assert(workspace.Pinned.Position==v(6,7,8),tostring(workspace.Pinned.Position))
+    "#).exec()?;
+    super::world::apply_delta_with_lua(&lua, &world, &json!({
+        "version":1,"delta":true,"sequence":7,"actions":[
+            {"kind":"set","sequence":6,"id":"Hinge","fields":{"Orientation":{"$vector3":[0,0,0]}}},
+            {"kind":"set","sequence":7,"id":"Pinned","fields":{"Rotation":{"$vector3":[0,0,45]}}}
+        ]
+    }), None)?;
+    lua.load(r#"
+        local v=Vector3.new
+        assert((workspace.Leaf.Position-v(12.5,4,0)).Magnitude<.001,tostring(workspace.Leaf.Position))
+        assert((workspace.Handle.Position-v(14.5,4,.5)).Magnitude<.001,tostring(workspace.Handle.Position))
+        assert(math.abs(workspace.Pinned.Rotation.Z-45)<.001,tostring(workspace.Pinned.Rotation))
+    "#)
     .exec()
 }
 
