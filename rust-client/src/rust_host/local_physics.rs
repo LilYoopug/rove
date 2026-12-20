@@ -4055,7 +4055,7 @@ impl MechanicalConstraintSpec {
                                 let sign = if side == 0 { 1. } else { -1. };
                                 let initial = mul_mat(&undo, &frame);
                                 let start = sign * hinge_angle_rad(&old_frame, &initial);
-                                if let Some((target, rate)) = slider::rebound(start, sign * speed, h, limits, 0.) {
+                                if let Some((target, rate)) = cylinder::AngularImpact::rebound(start, sign * speed, h, limits) {
                                     travel = sign * (target - start);
                                     outgoing = sign * rate;
                                 }

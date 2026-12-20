@@ -123,6 +123,16 @@ impl AngularImpact {
         }
     }
 
+    // Float attachment frames can put an exact stop slightly outside the
+    // interval. Snap only the impact calculation, not free-flight checks.
+    pub(super) fn rebound(angle: f64, rate: f64, h: f64, limits: (f64, f64, f64))
+        -> Option<(f64, f64)> {
+        if limits.0 >= limits.1 { return None; }
+        let start = angle.clamp(limits.0, limits.1);
+        if (angle - start).abs() > 1e-7 { return None; }
+        slider::rebound(start, rate, h, limits, 0.)
+    }
+
     pub(super) fn predict(mc: &MechanicalConstraintSpec, bodies: &[SimulatedAssembly], h: f64)
         -> Option<Self> {
         // On an inclined cylinder the first body carries the rail. If
@@ -143,12 +153,7 @@ impl AngularImpact {
         if let Some((limits, (angle, rate))) = swing {
             let axis = scale3(relative, rate.recip());
             if non_zero_vec3(cross3(axis, w)) { return None; }
-            // A float attachment frame can place an exact boundary a few
-            // ulps outside the cone. Match the projection tolerance, but
-            // retain the measured angle for the free-flight check.
-            let start = angle.clamp(limits.0, limits.1);
-            if (angle - start).abs() > 1e-7 { return None; }
-            let (target, outgoing) = slider::rebound(start, rate, h, limits, 0.)?;
+            let (target, outgoing) = Self::rebound(angle, rate, h, limits)?;
             return Some(Self { swing: true, axis, rate, end: angle + rate*h, target, outgoing });
         }
         let limits = Self::limits(&mc.kind)?;
@@ -159,7 +164,7 @@ impl AngularImpact {
             || transverse(w) || transverse(z) { return None; }
         let angle = hinge_angle_rad(&reference, &b);
         let rate = dot3(sub3(z, w), axis);
-        let (target, outgoing) = slider::rebound(angle, rate, h, limits, 0.)?;
+        let (target, outgoing) = Self::rebound(angle, rate, h, limits)?;
         Some(Self { swing: false, axis, rate, end: angle + rate*h, target, outgoing })
     }
 }

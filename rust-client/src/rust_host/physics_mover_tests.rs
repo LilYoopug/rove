@@ -11460,6 +11460,41 @@ fn universal_joint_keeps_offset_pivot_and_oblique_cone_together() {
 }
 
 #[test]
+fn rounded_twist_boundaries_preserve_rebound_travel_in_both_directions() {
+    run(r#"
+        p.Anchored=true
+        local q,b=body(0)
+        for _,cls in {"HingeConstraint","BallSocketConstraint","CylindricalConstraint"} do
+            local j=Instance.new(cls,workspace)
+            if cls=="CylindricalConstraint" then
+                j.AngularLimitsEnabled,j.AngularRestitution=true,.5
+            else
+                j.LimitsEnabled,j.Restitution=true,.5
+            end
+            if cls=="BallSocketConstraint" then
+                j.UpperAngle,j.TwistLimitsEnabled=0,true
+                j.TwistLowerAngle,j.TwistUpperAngle=-30,30
+            else
+                j.LowerAngle,j.UpperAngle=-30,30
+            end
+            for _,reverse in {false,true} do
+                j.Attachment0,j.Attachment1=if reverse then b else a,if reverse then a else b
+                for _,sign in {-1,1} do
+                    -- Float32 sine and cosine for a thirty degree rotation.
+                    local s,c=sign*.5,.8660253882408142
+                    q.CFrame=p.CFrame*CFrame.new(0,0,0,1,0,0,0,c,-s,0,s,c)
+                    q.AssemblyAngularVelocity=v(sign*math.rad(10)*60,0,0)
+                    step()
+                    near(b.WorldSecondaryAxis,CFrame.Angles(sign*math.rad(25),0,0).UpVector,cls.." angle")
+                    near(q.AssemblyAngularVelocity,v(-sign*math.rad(5)*60,0,0),cls.." rate")
+                end
+            end
+            j:Destroy()
+        end
+    "#);
+}
+
+#[test]
 fn orbiting_support_rebounds_even_when_initial_pin_velocity_cancels() {
     run(r#"
         p.Anchored=true
