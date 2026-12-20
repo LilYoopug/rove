@@ -59,7 +59,14 @@ pub(crate) fn before_received(
             for joint in action["id"].as_str().or_else(|| action["node"]["id"].as_str()).into_iter()
                 .chain(action["ids"].as_array().into_iter().flatten().filter_map(Json::as_str))
             {
-                if let Some(edge) = graph.edge(joint).filter(|edge| edge.rigid && edge.active) {
+                if keys.contains(&"Parent") || matches!(action["kind"].as_str(), Some("destroy" | "remove")) {
+                    // The row can name a folder above a joint or either part.
+                    graph.visit_parent_joints(ctx, joint, |edge| {
+                        if edge.active {
+                            old_endpoints.extend(edge.a.iter().chain(&edge.b).cloned());
+                        }
+                    });
+                } else if let Some(edge) = graph.edge(joint).filter(|edge| edge.rigid && edge.active) {
                     old_endpoints.extend(edge.a.iter().chain(&edge.b).cloned());
                 }
             }
@@ -108,6 +115,7 @@ pub(crate) fn received(
     let mut speeds = HashMap::<String, [Option<&'static str>; 2]>::new();
     let mut rewired = HashSet::new();
     let mut reranked = previous.old_endpoints;
+    let mut reparented = HashSet::new();
     let mut sockets = HashSet::new();
     let mut created = Vec::new();
     let mut topology = false;
@@ -195,11 +203,20 @@ pub(crate) fn received(
                             && (ctx.borrow().nodes.class_name(id).is_none()
                                 || crate::rust_host::joint_graph::leaf_instance(&ctx.borrow(), id)))
                     {
+                        if key == "Parent" { reparented.insert(id); }
                         topology = true;
                     }
                 }
             }
             _ => {}
+        }
+    }
+    if !reparented.is_empty() {
+        let graph = Graph::build(ctx, Scope::Rigid)?;
+        for id in reparented {
+            graph.visit_parent_joints(ctx, id, |edge| {
+                if edge.active { rewired.insert(edge.id.clone()); }
+            });
         }
     }
     follow_moved_roots(lua, ctx, &mut authoritative, &mut created, &speeds, &rewired, &reranked)?;
