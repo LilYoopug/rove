@@ -4103,6 +4103,29 @@ fn unrestricted_rails_carry_only_transverse_motion_through_frame_end() {
 }
 
 #[test]
+fn taut_rope_rebounds_before_the_first_gravity_kick() {
+    run(r#"
+        workspace.Gravity = 180
+        p.Anchored = true
+        local q,b = body(0)
+        local j = Instance.new("RopeConstraint",workspace)
+        j.Length,j.Restitution = 2,.5
+        for _,reverse in {false,true} do
+            j.Attachment0,j.Attachment1 = if reverse then b else a,if reverse then a else b
+            for _,sign in {-1,1} do
+                local start = p.Position + v(0,2*sign,0)
+                local outgoing = v(3,-6*sign,0)
+                q.Position = start
+                q.AssemblyLinearVelocity = v(3,12*sign,0)
+                step()
+                near(q.Position,start + (outgoing - v(0,1.5,0))/60,"initial rebound travel")
+                near(q.AssemblyLinearVelocity,outgoing - v(0,3,0),"initial rebound speed")
+            end
+        end
+    "#);
+}
+
+#[test]
 fn isolated_rope_rebounds_use_gravity_at_the_instant_of_impact() {
     run(r#"
         workspace.Gravity = 180
