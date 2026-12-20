@@ -44,6 +44,11 @@ fn easing(value: &Json, max: i64) -> mlua::Result<i64> {
         .filter(|v| (0..=max).contains(v))
         .ok_or_else(|| err("invalid pose easing"))
 }
+fn number_properties(number: &Json) -> mlua::Result<Json> {
+    Ok(json!({"Value":finite(&number["value"],0.)?,"Weight":finite(&number["weight"],1.)?,
+        "EasingStyle":enum_value("PoseEasingStyle",easing(&number["easing_style"],5)?),
+        "EasingDirection":enum_value("PoseEasingDirection",easing(&number["easing_direction"],2)?)}))
+}
 fn path(value: &Json) -> mlua::Result<Vec<String>> {
     value
         .as_array()
@@ -217,6 +222,15 @@ impl Builder {
                 self.layout_row += 1;
                 Some(parent)
             } else { None };
+            if kind == Some(b'S') {
+                let row = self.layout_row - 1;
+                let number = frame.field("preview_numbers").and_then(|rows| rows.get(row.to_string()))
+                    .ok_or_else(|| err("missing numeric preview pose"))?;
+                let name = number["name"].as_str().ok_or_else(|| err("missing numeric pose name"))?;
+                self.create(lua, ctx, "NumberPose", name, parent.as_deref(), number_properties(number)?,
+                    attrs.and_then(|a| a.get(format!("scalar:{row}"))))?;
+                return Ok(false);
+            }
             if kind == Some(b'F') {
                 self.create(lua,ctx,"Folder","FaceControls",parent.as_deref(),json!({}),
                     attrs.and_then(|a|a.get(format!("folder:{}",self.layout_row-1))))?;
@@ -276,9 +290,7 @@ impl Builder {
                     return Ok(false);
                 };
                 self.create(lua, ctx, "NumberPose", path.last().unwrap(), Some(&folder),
-                    json!({"Value":finite(&number["value"],0.)?,"Weight":finite(&number["weight"],1.)?,
-                    "EasingStyle":enum_value("PoseEasingStyle",easing(&number["easing_style"],5)?),
-                    "EasingDirection":enum_value("PoseEasingDirection",easing(&number["easing_direction"],2)?)}),
+                    number_properties(&number)?,
                     attrs.and_then(|a|a.get(format!("number:{}",self.number))))?;
                 self.number += 1;
                 return Ok(false);

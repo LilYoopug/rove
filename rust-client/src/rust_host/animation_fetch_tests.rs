@@ -469,6 +469,52 @@ fn editable_pose_values_survive_playback_normalization() {
 }
 
 #[test]
+fn nested_number_poses_survive_local_clip_registration() {
+    let (lua,ctx,scheduler)=setup();
+    start(&lua,&scheduler,r#"
+        local provider=game:GetService("AnimationClipProvider")
+        local seq=Instance.new("KeyframeSequence")
+        local frame=Instance.new("Keyframe",seq)
+        local head=Instance.new("Pose",frame)
+        head.Name="Head"
+        local face=Instance.new("Folder",head)
+        face.Name="FaceControls"
+        local jaw=Instance.new("NumberPose",face)
+        jaw.Name="JawDrop"
+        jaw.Value=0.25
+        for i,parent in {frame,jaw} do
+            local n=Instance.new("NumberPose",parent)
+            n.Name="Custom"
+            n.Value=i/4
+            n.Weight=0.75
+            n.EasingStyle=Enum.PoseEasingStyle.Constant
+            n:SetAttribute("Index",i)
+            local p=Instance.new("Pose",n)
+            p.Name="Tip"
+            p.CFrame=CFrame.new(i,0,0)
+        end
+        local id=provider:RegisterAnimationClip(seq)
+        frame.Custom.Value=0
+        assert(provider:RegisterAnimationClip(seq)~=id)
+        seq:Destroy()
+        local copy=provider:GetAnimationClipAsync(id)
+        local f=copy:GetKeyframes()[1]
+        local j=f.Head.FaceControls.JawDrop
+        assert(j.Value==0.25)
+        for i,parent in {f,j} do
+            local n=parent.Custom
+            assert(n:IsA("NumberPose") and n.Value==i/4 and n.Weight==0.75)
+            assert(n.EasingStyle==Enum.PoseEasingStyle.Constant and n:GetAttribute("Index")==i)
+            assert(n.Tip.CFrame==CFrame.new(i,0,0))
+        end
+        assert(provider:RegisterAnimationClip(copy)==id)
+        completed=true
+    "#);
+    finish(&lua,&ctx,&scheduler);
+    assert!(lua.globals().get::<bool>("completed").unwrap());
+}
+
+#[test]
 fn local_facial_branches_keep_parents_empty_folders_and_sibling_order() {
     let (lua,ctx,scheduler)=setup();
     start(&lua,&scheduler,r#"
