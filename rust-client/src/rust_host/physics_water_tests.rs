@@ -1543,7 +1543,7 @@ fn automatic_buoyancy_notices_initial_and_updated_snapshot_water() {
 #[test]
 fn mixed_pool_projected_headroom_excludes_dry_corners() {
     for height in [10.,9.99] {
-        let (_,ctx,_)=tests::setup_world(vec![
+        let (lua,ctx,_)=tests::setup_world(vec![
             json!({"id":"bank","class_name":"Terrain","parent":"ws","server_owned":true,
                 "properties":{"CollisionGeometry":{"kind":"triangle_mesh","material":2048,
                 "vertices":[[-7,8,-4],[0,8,-4],[0,8,3],[-7,24,-4],[0,24,-4],[0,24,3]],
@@ -1553,6 +1553,21 @@ fn mixed_pool_projected_headroom_excludes_dry_corners() {
                 "cell_size":[4,height,8],"dimensions":[1,1,1],"occupancy":[true],"materials":[2048]}}})
         ]);
         // The bank z=x+3 clears the disk and yawed square but cuts their bounds.
+        lua.load(r#"
+            local assets=game:GetService("AssetService")
+            local m=assets:CreateEditableMesh()
+            local v=Vector3.new
+            local a,b,c,d=m:AddVertex(v(0,0,0)),m:AddVertex(v(4,0,0)),m:AddVertex(v(0,4,0)),m:AddVertex(v(0,0,4))
+            m:AddTriangle(a,c,b);m:AddTriangle(a,b,d);m:AddTriangle(a,d,c);m:AddTriangle(b,c,d)
+            local mesh=assets:CreateMeshPartAsync(Content.fromObject(m))
+            mesh.Parent=workspace
+            mesh.CFrame=CFrame.new(0,12,-1.5)
+            mesh.CustomPhysicalProperties=PhysicalProperties.new(1,0,0)
+            local f=Instance.new("FluidForceSensor",mesh)
+            local weight=mesh.Mass*workspace.Gravity
+            assert(math.abs(f.BuoyancyForce.Y-weight)<.01,tostring(f.BuoyancyForce.Y/weight))
+            assert(f.BuoyancyTorque.Magnitude<.01,tostring(f.BuoyancyTorque))
+        "#).exec().unwrap();
         let upright=[0.,-1.,0.,1.,0.,0.,0.,0.,1.];
         let c=std::f64::consts::FRAC_1_SQRT_2;
         let yaw=[c,0.,c,0.,1.,0.,-c,0.,c];

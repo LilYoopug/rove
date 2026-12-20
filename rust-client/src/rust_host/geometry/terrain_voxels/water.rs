@@ -2093,7 +2093,7 @@ pub(crate) fn combined_sample(ctx:&WorldRef,pools:&[std::sync::Arc<str>],part:Op
     let mesh=part.filter(|id|shape==1 && assembly_inertia::is_mesh(ctx,id));
     if !shells.is_empty() {
         let shore=joined_shore(ctx,&ids,&shells)?;
-        let local=mesh.and_then(|id|FixedGeometry::local(ctx,id));
+        let local=mesh.and_then(|id|FixedGeometry::local_for_water(ctx,id,half));
         if mesh.is_some() && local.is_none() {return None;}
         let mut wet=shore.owned_with_slabs(&Default::default(),shape,center,rot,
             scale3(half,2.),local.as_ref(),omega,&slabs)?;
@@ -2727,7 +2727,7 @@ pub(crate) fn sample_bounds(
                                 (2,rot,h)
                             } else { (0,IDENTITY_ROT,scale3(size,0.5)) };
                             let local = match mesh {
-                                Some((id,..)) => Some(FixedGeometry::local(ctx,id)?),
+                                Some((id,..)) => Some(FixedGeometry::local_for_water(ctx,id,half)?),
                                 None => None,
                             };
                             if wet.fraction < FULL {

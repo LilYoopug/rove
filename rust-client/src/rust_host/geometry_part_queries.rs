@@ -2633,6 +2633,22 @@ impl FixedGeometry {
     pub(in crate::rust_host) fn supports_point(&self,p:V3,tolerance:f64)->bool {
         self.nearest_delta(p,&mut 0).is_ok_and(|(_,d)|d<=tolerance)
     }
+    // Only use baked triangles with solid mass properties. Ordinary collision
+    // meshes may be open and cannot be used for signed volume integration.
+    pub(in crate::rust_host) fn local_for_water(ctx: &WorldRef, id: &str, half: V3) -> Option<Self> {
+        let geometry = Self::local(ctx, id)?;
+        let w = ctx.borrow();
+        if let Some(surface) = fluid_surface::Surface::new(&w, id, IDENTITY_ROT, half) {
+            if surface.triangles.len() > 16384 { return None; }
+            let faces = surface.triangles.iter().map(|tri| surface.triangle(tri))
+                .collect::<Option<Box<[_]>>>()?;
+            geometry.1.set(Some(Box::new(FluidSurface {
+                faces, moments: Default::default(),
+            }))).ok()?;
+        }
+        Some(geometry)
+    }
+
     pub(in crate::rust_host) fn local(ctx: &WorldRef, id: &str) -> Option<Self> {
         let frame = CFrameValue::new([0.;3], [1.,0.,0.,0.,1.,0.,0.,0.,1.]);
         let body = Body::load(ctx, id, Some(frame), None, &mut 0).ok()?;
