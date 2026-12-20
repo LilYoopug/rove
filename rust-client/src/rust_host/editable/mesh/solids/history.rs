@@ -61,6 +61,9 @@ impl History {
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
             let mut properties = fields(ctx, id);
+            if let Some(shape) = authored_shape(ctx, id) {
+                properties.insert("Shape".into(), shape);
+            }
             // Save authored settings, not transient state (occupants, live
             // control inputs or assembly velocities). Constructor defaults
             // are supplied by create_with_tags when the part is restored.
@@ -93,7 +96,6 @@ impl History {
                 "BottomSurface", "BottomSurfaceInput", "BottomParamA", "BottomParamB",
                 "FrontSurface", "FrontSurfaceInput", "FrontParamA", "FrontParamB",
                 "BackSurface", "BackSurfaceInput", "BackParamA", "BackParamB",
-                "Shape",
                 "PivotOffset",
                 "CollisionFidelity",
                 "RenderFidelity",
