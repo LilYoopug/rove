@@ -688,6 +688,25 @@ fn graph_space_conversions_update_locomotion_when_facing_changes() {
 }
 
 #[test]
+fn graph_turn_angle_drives_directional_blend() {
+    for player in [false, true] {
+        let (lua, ctx) = setup();
+        start_blend_expression(&lua, player,
+            "if Move:FuzzyEq(Vector3.zero) then return 0 end\nreturn Facing.LookVector:Angle(Move,Vector3.yAxis) > 0 and 1 or 0");
+        step(&lua, &ctx, 0.);
+        for (name, x) in [("Idle", 0.), ("Walk", 4.), ("Run", 12.)] {
+            complete(&lua, name, clip(x));
+        }
+        step(&lua, &ctx, 1.);
+        lua.load("assert(joint.Transform.X==0); movement:SetParameter('Move',-Vector3.xAxis)").exec().unwrap();
+        step(&lua, &ctx, 0.);
+        lua.load("assert(joint.Transform.X==6); movement:SetParameter('Move',Vector3.xAxis)").exec().unwrap();
+        step(&lua, &ctx, 0.);
+        lua.load("assert(joint.Transform.X==0)").exec().unwrap();
+    }
+}
+
+#[test]
 fn graph_vector_methods_drive_live_movement_blends() {
     for player in [false,true] {
         let (lua,ctx)=setup();
