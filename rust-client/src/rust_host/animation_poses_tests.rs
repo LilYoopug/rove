@@ -1046,7 +1046,12 @@ fn sequence_layers(player:bool,gated:bool,seed:Option<i32>,layered:bool) -> (Lua
 }
 
 fn sequence_with_speed(player:bool,gated:bool,seed:Option<i32>,layered:bool,variable:bool) -> (Lua,WorldRef) {
+    sequence_with_mode(player,gated,seed,layered,variable,None)
+}
+
+fn sequence_with_mode(player:bool,gated:bool,seed:Option<i32>,layered:bool,variable:bool,mode:Option<&str>) -> (Lua,WorldRef) {
             let (lua,ctx)=setup();
+            lua.globals().set("onceMode",mode).unwrap();
             lua.globals().set("variable",variable).unwrap();
             lua.globals().set("layered",layered).unwrap();
             lua.globals().set("randomSeed",seed).unwrap();
@@ -1078,6 +1083,7 @@ fn sequence_with_speed(player:bool,gated:bool,seed:Option<i32>,layered:bool,vari
                     n:SetAttribute("AnimationId",key)
                     if randomSeed or key=="C" then n:SetAttribute("PlayMode",Enum.AnimationNodePlayMode.OnceAndHold) end
                     local input=wire(s,key,n)
+                    if onceMode and key=="A" then n:SetAttribute("PlayMode",Enum.AnimationNodePlayMode[onceMode]) end
                     if variable and key=="A" then
                         local v=Instance.new("AnimationValueNodeDefinition",g)
                         v.NodeType=Enum.AnimationValueNodeType.Expression
@@ -1140,6 +1146,53 @@ fn sequence_with_speed(player:bool,gated:bool,seed:Option<i32>,layered:bool,vari
                 complete(&lua,name,data);
             }
             (lua,ctx)
+}
+
+#[test]
+fn reverse_once_sequence_can_pause_and_turn_before_finishing() {
+    for player in [false,true] {
+        for layered in [false,true] {
+            let (lua,ctx)=sequence_with_mode(player,false,None,layered,true,Some("OnceAndReset"));
+            let sample = |rate:i32, dt:f64, time:f64, pose:f64| {
+                lua.load(format!("m:SetParameter('Rate',{rate})")).exec().unwrap();
+                step(&lua,&ctx,dt);
+                let x = lua.load("return joint.Transform.X").eval::<f64>().unwrap();
+                let want = pose + if layered { time } else { 0. };
+                assert!((x-want).abs()<0.001,"{player} {layered} at {time}: {x} vs {want}");
+            };
+            sample(-1,0.,0.,2.);
+            sample(-1,0.125,0.125,1.5);
+            sample(0,0.25,0.375,1.5);
+            // Return to the far endpoint after .125, leaving .25 for B.
+            sample(1,0.375,0.75,1.);
+        }
+    }
+}
+
+#[test]
+fn reversed_once_sequence_plays_from_end_and_hands_off_at_zero() {
+    for player in [false,true] {
+        for layered in [false,true] {
+            for mode in ["OnceAndHold", "OnceAndReset"] {
+                let (lua,ctx)=sequence_with_mode(player,false,None,layered,true,Some(mode));
+                lua.load("m:SetParameter('Rate',-1)").exec().unwrap();
+                step(&lua,&ctx,0.125);
+                let check = |want:f64| {
+                    let x = lua.load("return joint.Transform.X").eval::<f64>().unwrap();
+                    assert!((x-want).abs()<0.001,"{mode} player={player} layered={layered}: {x} vs {want}");
+                };
+                check(if layered {1.625} else {1.5});
+                step(&lua,&ctx,0.5);
+                check(if layered {1.125} else {0.5});
+                if !player {
+                    let sched=lua.app_data_ref::<scheduler::SchedulerRef>().unwrap().clone();
+                    scheduler::step(&lua,&sched,std::time::Instant::now(),std::time::Duration::from_secs(1));
+                    assert_eq!(lua.load("return table.concat(edges,',')").eval::<String>().unwrap(),"A-,A+,B+");
+                    assert_eq!(lua.load("return table.concat(marks,',')").eval::<String>().unwrap(),"A,B");
+                }
+            }
+        }
+    }
 }
 
 #[test]
