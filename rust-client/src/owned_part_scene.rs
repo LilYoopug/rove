@@ -262,17 +262,29 @@ fn mesh_volume(view:&WorldView,id:&str,size:[f64;3])->Option<f64> {
     ).map(|(_,v)|f64::from(v))
 }
 
-pub(crate) fn mesh_offset(view:&WorldView,id:&str,size:[f64;3])->[f64;3] {
-    received_mesh_offset(view,id,size).unwrap_or([0.;3])
+// CenterOfMass is already in scaled part coordinates. Like the script
+// reader, use it only while no newer shape or mass geometry supersedes it.
+fn reported_mesh_center(node: &ReadOnlyNode) -> Option<[f64;3]> {
+    if !node.has_property("CenterOfMass") { return None; }
+    let created = node.created_sequence().unwrap_or(0);
+    let revision = |key| node.metadata_u64("property_revisions",key).unwrap_or(created);
+    let report = revision("CenterOfMass");
+    if ["Size","size","Shape","shape","InitialSize","UnscaledVolume","UnscaledCofm",
+        "PhysicalConfigData","CollisionFidelity"].iter().any(|key| revision(key) > report) {
+        return None;
+    }
+    node.property_vec3("CenterOfMass")
+        .or_else(|| vec3_ref(&node.property("CenterOfMass")?))
+        .filter(|v| v.iter().all(|x| x.is_finite()))
 }
 
-fn received_mesh_offset(view:&WorldView,id:&str,size:[f64;3])->Option<[f64;3]> {
-    let node = view.read_only_node(id)?;
+fn received_mesh_offset(node:&ReadOnlyNode,size:impl FnOnce()->Option<[f64;3]>)->Option<[f64;3]> {
     if !mesh_class(node.class_name()) { return None; }
+    if let Some(center) = reported_mesh_center(node) { return Some(center); }
     let local = node.property_vec3("UnscaledCofm")
         .or_else(|| vec3_ref(&node.property("UnscaledCofm")?))?;
     let (scale,_) = crate::rust_host::geometry::part_mass_properties::scaled_mesh_geometry(
-        size,node.property("InitialSize").as_ref(),node.property("UnscaledVolume").as_ref()
+        size()?,node.property("InitialSize").as_ref(),node.property("UnscaledVolume").as_ref()
     )?;
     Some(std::array::from_fn(|i| {
         let c=local[i] as f32*scale[i];
@@ -1024,7 +1036,7 @@ fn support_center(view: &WorldView, node: &ReadOnlyNode, base: crate::character_
 pub(crate) fn shape_center(view: &WorldView, node: &ReadOnlyNode, origin: [f64;3],
     frame: Option<crate::character_contacts::Frame>) -> [f64;3] {
     let offset = if mesh_class(node.class_name()) {
-        size_node(view,node).map(|size| mesh_offset(view,node.id(),size))
+        received_mesh_offset(node, || size_node(view,node))
     } else if let Some(shape @ (3|4)) = primitive_node(view,node) {
         size_node(view,node).and_then(|size|
             crate::rust_host::frame_phases::local_physics::unit_primitive(size,shape).map(|p|p.0))
@@ -1847,7 +1859,7 @@ impl Scene {
     }
 
     pub(crate) fn moving_offset(&self, view: &WorldView, id: &str, size: [f64;3]) -> [f64;3] {
-        received_mesh_offset(view,id,size).unwrap_or_else(||
+        view.read_only_node(id).and_then(|node| received_mesh_offset(&node, || Some(size))).unwrap_or_else(||
             self.solid_moments(view,id,size).map_or([0.;3],|m| m.center))
     }
 

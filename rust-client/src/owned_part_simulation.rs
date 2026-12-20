@@ -5431,6 +5431,20 @@ mod scene_cache_tests {
         let loads=sim.scene.loads(&store.view(),"m",size).unwrap();
         assert_eq!(loads.mass,48.);
         assert_eq!(loads.center_offset(),[1.,0.,0.]);
+        for (fields,x) in [
+            (json!({"CenterOfMass":{"$vector3":[0.25,0,0]}}),0.25),
+            (json!({"UnscaledCofm":[-0.5,0,0]}),-1.),
+            (json!({"CenterOfMass":[0,0,0]}),0.),
+            (json!({"CenterOfMass":null}),-1.),
+        ] {
+            let seq=store.view().sequence()+1;
+            let rows=vec![json!({"kind":"set","sequence":seq,"id":"m","fields":fields})];
+            store.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":rows})).unwrap();
+            sim.observe_scene_actions(&rows);
+            sim.refresh_scene(&store.view(),&parents);
+            let loads=sim.scene.loads(&store.view(),"m",size).unwrap();
+            assert_eq!(loads.center_offset(),[x,0.,0.],"revision {seq}");
+        }
     }
 
     #[test]
