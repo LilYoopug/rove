@@ -590,6 +590,31 @@ fn invalid_input_and_budget_failures_are_atomic() {
 }
 
 #[test]
+fn received_rotation_curve_retains_tangents_and_step_keys() {
+    let (lua,ctx,_)=setup();
+    let mut bytes=vec![1,0,0,0,3,0,0,0];
+    for (tag,y,w) in [(14,0f32,1f32),(12,1.,1.),(13,0.,1.)] {
+        bytes.push(tag);
+        for v in [0.,y,0.,w,1.,2.] { bytes.extend(v.to_le_bytes()); }
+    }
+    for word in [1i32,3,-2400,0,2400] { bytes.extend(word.to_le_bytes()); }
+    let payload=json!({"$bytes_hex":values::hex_encode(&bytes)});
+    world::apply_delta_with_lua(&lua,&ctx,&json!({"version":1,"delta":true,"sequence":1,"actions":[
+        {"kind":"create","sequence":1,"node":{"id":"turn","class_name":"RotationCurve","name":"Turn",
+        "parent":"workspace","properties":{"Archivable":true,"ValuesAndTimes":payload},
+        "attributes":{},"attributes_known":true,"collection_tags":[],"collection_tags_known":true}}
+    ]}),None).unwrap();
+    lua.load(r#"
+        local c=workspace.Turn
+        local k=c:GetKeys()
+        assert(#k==3 and k[1].Time==-1 and k[1].RightTangent==2)
+        assert(k[2].LeftTangent==1 and k[2].Interpolation==Enum.KeyInterpolationMode.Constant)
+        assert(math.abs(c:GetValueAtTime(.99).LookVector.X+1)<.00001)
+        assert(c:GetValueAtTime(1).LookVector.Z==-1)
+    "#).exec().unwrap();
+}
+
+#[test]
 fn received_marker_keys_refresh_and_clone_independently() {
     let (lua,ctx,_)=setup();
     let mut bytes=vec![2,0,0,0,1,0,0,0];

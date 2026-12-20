@@ -412,6 +412,7 @@ fn object<const N: usize>(fields: [(&str, Value); N]) -> Value {
 
 pub use curves::{decode_float_keys, decode_marker_keys, preview_budget, curve_preview_times, Key as FloatKey};
 pub const CURVE_TREE: &str = "curve_tree";
+pub use curves::{decode_rotation_keys, RotationKey};
 
 mod curves {
     //! CurveAnimation: per-joint Folder hierarchy with Vector3Curve
@@ -455,7 +456,7 @@ mod curves {
             let payload = match node.class {
                 "Folder" | "Vector3Curve" => Value::Null,
                 "EulerRotationCurve" => enumeration(&node,"RotationOrder").ok()?,
-                "FloatCurve" | "MarkerCurve" => match node.props.get("ValuesAndTimes") {
+                "FloatCurve" | "MarkerCurve" | "RotationCurve" => match node.props.get("ValuesAndTimes") {
                     PropRef::Bin(bytes) => {
                         remaining = remaining.checked_sub(bytes.len()*2)?;
                         let mut hex = String::with_capacity(bytes.len()*2);
@@ -607,7 +608,72 @@ mod curves {
         }
     }
 
+    #[derive(Clone, Copy)]
+    pub struct RotationKey {
+        pub time: f64,
+        pub mode: u8,
+        pub quaternion: [f64; 4],
+        pub left: f64,
+        pub right: f64,
+    }
+
+    /// Version 1: interpolation tag, XYZW quaternion and two scalar tangents
+    /// per key, followed by signed 2400 Hz ticks.
+    pub fn decode_rotation_keys(bytes: &[u8]) -> Option<Vec<RotationKey>> {
+        let n = u32_at(bytes, 4)?;
+        if u32_at(bytes, 0)? != 1 || n > 16_384 || bytes.len() != 16 + 29*n {
+            return None;
+        }
+        let times = 8 + 25*n;
+        if u32_at(bytes, times)? != 1 || u32_at(bytes, times+4)? != n {
+            return None;
+        }
+        let mut keys = Vec::with_capacity(n);
+        for i in 0..n {
+            let at = 8 + 25*i;
+            let mode = bytes[at].checked_sub(12)?;
+            let q = [f32_at(bytes, at+1)?, f32_at(bytes, at+5)?,
+                     f32_at(bytes, at+9)?, f32_at(bytes, at+13)?];
+            let norm = q.iter().map(|v| v*v).sum::<f64>().sqrt();
+            let left = f32_at(bytes, at+17)?;
+            let right = f32_at(bytes, at+21)?;
+            let time = u32_at(bytes, times+8+4*i)? as i32 as f64 / TICKS_PER_SECOND;
+            if mode > 2 || !norm.is_finite() || norm == 0. || !left.is_finite()
+                || !right.is_finite() || keys.last().is_some_and(|k: &RotationKey| k.time >= time)
+            {
+                return None;
+            }
+            keys.push(RotationKey { time, mode, quaternion: q.map(|v| v/norm), left, right });
+        }
+        Some(keys)
+    }
+
+    fn sample_rotation(keys: &[RotationKey], time: f64) -> [f64; 9] {
+        let end = keys.partition_point(|k| k.time <= time);
+        let a = keys[end.saturating_sub(1)];
+        let mut q = a.quaternion;
+        if let Some(b) = keys.get(end).filter(|_| end > 0 && a.mode != 0) {
+            let dt = b.time - a.time;
+            let t = (time - a.time) / dt;
+            let alpha = if a.mode == 1 { t } else {
+                t*t*(3.-2.*t) + dt*t*(1.-t)*((1.-t)*a.right - t*b.left)
+            };
+            let dot = (0..4).map(|i| q[i]*b.quaternion[i]).sum::<f64>();
+            let angle = dot.abs().min(1.).acos();
+            if angle > 1e-8 {
+                let u = ((1.-alpha)*angle).sin()/angle.sin();
+                let v = (alpha*angle).sin()/angle.sin() * if dot < 0. { -1. } else { 1. };
+                q = std::array::from_fn(|i| u*q[i] + v*b.quaternion[i]);
+            }
+        }
+        let [x,y,z,w] = q;
+        [1.-2.*(y*y+z*z), 2.*(x*y-z*w), 2.*(x*z+y*w),
+         2.*(x*y+z*w), 1.-2.*(x*x+z*z), 2.*(y*z-x*w),
+         2.*(x*z-y*w), 2.*(y*z+x*w), 1.-2.*(x*x+y*y)]
+    }
+
     struct Channel {
+        quaternion: Vec<RotationKey>,
         path: Vec<String>,
         position: [Vec<Key>; 3],
         rotation: [Vec<Key>; 3],
@@ -640,6 +706,7 @@ mod curves {
             return Err("pose_limit");
         }
         let mut channel = Channel {
+            quaternion: Vec::new(),
             path: path.clone(),
             position: Default::default(),
             rotation: Default::default(),
@@ -652,6 +719,16 @@ mod curves {
                 ("Vector3Curve", "Position") => {
                     channel.position = ["X", "Y", "Z"].map(|a| component(dom, &child, a));
                     has = true;
+                }
+                ("RotationCurve", "Rotation") => {
+                    if let PropRef::Bin(bytes) = child.props.get("ValuesAndTimes") {
+                        let keys = decode_rotation_keys(bytes).ok_or("invalid_rotation_curve")?;
+                        if keys.first().is_some_and(|k| k.time < 0.) { return Err("keyframe_time_limit"); }
+                        if !keys.is_empty() {
+                            channel.quaternion = keys;
+                            has = true;
+                        }
+                    }
                 }
                 ("EulerRotationCurve", "Rotation") => {
                     channel.rotation = ["X", "Y", "Z"].map(|a| component(dom, &child, a));
@@ -847,6 +924,7 @@ mod curves {
             .flat_map(|c| c.position.iter().chain(c.rotation.iter()))
             .chain(numbers.iter().map(|n| &n.keys))
             .flat_map(|keys| keys.iter().map(|k| k.time))
+            .chain(channels.iter().flat_map(|c| c.quaternion.iter().map(|k| k.time)))
             .collect();
         let length = times.iter().copied().fold(markers.last().map_or(0., |m| m.0), f64::max);
         if !(0.0..=86400.0).contains(&length) {
@@ -869,8 +947,11 @@ mod curves {
                     .iter()
                     .map(|c| {
                         let position = [0, 1, 2].map(|i| sample(&c.position[i], t));
-                        let r = [0, 1, 2].map(|i| sample(&c.rotation[i], t));
-                        json!({"path":c.path,"position":position,"rotation":euler(c.order, r[0], r[1], r[2])})
+                        let rotation = if c.quaternion.is_empty() {
+                            let r = [0, 1, 2].map(|i| sample(&c.rotation[i], t));
+                            euler(c.order, r[0], r[1], r[2])
+                        } else { sample_rotation(&c.quaternion, t) };
+                        json!({"path":c.path,"position":position,"rotation":rotation})
                     })
                     .collect();
                 let number_poses: Vec<Value> = numbers
@@ -1111,6 +1192,30 @@ mod tests {
         assert_eq!(numbers.len(), 1);
         assert_eq!(numbers[0]["path"], json!(["Head", "FaceControls", "JawDrop"]));
         assert_eq!(numbers[0]["value"], 0.25);
+    }
+
+    #[test]
+    fn binary_rotation_validates_records_and_samples_cubic_keys() {
+        let mut bytes = vec![1,0,0,0,2,0,0,0];
+        for (y,w) in [(0f32,1f32),(1.,1.)] {
+            bytes.push(14);
+            for value in [0.,y,0.,w,0.,0.] { bytes.extend(value.to_le_bytes()); }
+        }
+        for word in [1u32,2,0,2400] { bytes.extend(word.to_le_bytes()); }
+        for end in 0..bytes.len() { assert!(decode_rotation_keys(&bytes[..end]).is_none()); }
+        for (offset,value) in [(8,15),(21,0),(58,2),(62,1)] {
+            let mut invalid = bytes.clone();
+            invalid[offset] = value;
+            if offset == 21 { invalid[21..25].fill(0); }
+            assert!(decode_rotation_keys(&invalid).is_none());
+        }
+        let curve = InstanceBuilder::new("RotationCurve").with_name("Rotation")
+            .with_property("ValuesAndTimes", BinaryString::from(bytes));
+        let out = decode_authored(InstanceBuilder::new("CurveAnimation")
+            .with_child(InstanceBuilder::new("Folder").with_name("Root").with_child(curve))).unwrap();
+        let rotation = &out["keyframes"][10]["poses"][0]["rotation"];
+        let angle = std::f64::consts::FRAC_PI_2 * 7. / 27.;
+        assert!((rotation[2].as_f64().unwrap()-angle.sin()).abs()<1e-6);
     }
 
     #[test]

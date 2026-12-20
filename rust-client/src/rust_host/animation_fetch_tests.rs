@@ -341,6 +341,45 @@ fn locally_registered_graph_copies_are_editable_and_do_not_request_assets() {
 }
 
 #[test]
+fn imported_quaternion_rotation_drives_evaluator_and_editable_curve() {
+    use base64::Engine;
+    let mut bytes=vec![1,0,0,0,2,0,0,0];
+    for (y,w) in [(0f32,1f32),(-0.70710677,-0.70710677)] {
+        bytes.push(13);
+        for v in [0.,y,0.,w,0.,0.] { bytes.extend(v.to_le_bytes()); }
+    }
+    for word in [1u32,2,0,2400] { bytes.extend(word.to_le_bytes()); }
+    let encoded=base64::engine::general_purpose::STANDARD.encode(bytes);
+    let xml=format!(r#"<roblox version="4">
+        <Item class="CurveAnimation" referent="a"><Properties><string name="Name">Turn</string></Properties>
+        <Item class="Folder" referent="b"><Properties><string name="Name">Root</string></Properties>
+        <Item class="RotationCurve" referent="c"><Properties><string name="Name">Rotation</string>
+        <BinaryString name="ValuesAndTimes">{encoded}</BinaryString></Properties></Item></Item></Item></roblox>"#);
+    let (clip,_)=animation_codec::decode_packed(xml.as_bytes()).unwrap();
+    let (lua,ctx,scheduler)=setup();
+    start(&lua,&scheduler,r#"
+        local provider=game:GetService("AnimationClipProvider")
+        local copy=provider:GetAnimationClipAsync("asset")
+        local rot=copy.Root.Rotation
+        assert(rot.Length==2 and copy.Length==1)
+        local ev=provider:GetClipEvaluatorAsync("asset")
+        local function check(frame,t)
+            local expected=CFrame.Angles(0,t*math.pi/2,0)
+            assert((frame.LookVector-expected.LookVector).Magnitude<.00001)
+        end
+        check(rot:GetValueAtTime(.37),.37)
+        rot:SetKeys({})
+        check(ev:Sample(.37).Root,.37)
+        local seq=game:GetService("KeyframeSequenceProvider"):GetKeyframeSequenceAsync("asset")
+        check(seq:GetKeyframes()[16].Root.CFrame,.5)
+        completed=true
+    "#);
+    complete(&lua,clip);
+    finish(&lua,&ctx,&scheduler);
+    assert!(lua.globals().get::<bool>("completed").unwrap());
+}
+
+#[test]
 fn imported_marker_curves_drive_track_events_and_editable_keys() {
     use base64::Engine;
     let mut bytes = vec![2,0,0,0, 2,0,0,0];

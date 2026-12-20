@@ -73,7 +73,7 @@ impl CurvePreview {
                     bytes += data.bytes();
                     keys = Some(Arc::new(data));
                 }
-                "Vector3Curve" | "EulerRotationCurve" | "FloatCurve" => {
+                "Vector3Curve" | "EulerRotationCurve" | "FloatCurve" | "RotationCurve" => {
                     let mut path = Vec::new();
                     let mut cursor = Some(parent);
                     while let Some(i) = cursor {
@@ -90,7 +90,18 @@ impl CurvePreview {
                     let facial_folder = owner.class == "Folder" && owner.name == "FaceControls"
                         && owner.parent.and_then(|i| nodes.get(i))
                             .is_some_and(|p| p.class == "Folder" && p.name == "Head");
-                    if class == "FloatCurve" {
+                    if class == "RotationCurve" {
+                        let data = Arc::new(if row[3].is_null() {
+                            Data::Rotation(Vec::new())
+                        } else {
+                            rotation_data(&values::decode_hex(row[3].as_str()?, MAX_ROTATION_BYTES).ok()?)?
+                        });
+                        bytes += data.bytes();
+                        keys = Some(data.clone());
+                        if owner.class == "Folder" && !facial_folder && name == "Rotation" && data.len().ok()? > 0 {
+                            joints.entry(path).or_default().rotation = Some(data);
+                        }
+                    } else if class == "FloatCurve" {
                         let data = Arc::new(if row[3].is_null() {
                             Data::Float(Vec::new())
                         } else {
