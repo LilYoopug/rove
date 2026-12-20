@@ -4117,6 +4117,101 @@ fn sorted_ownership_follows_controls_and_discards_one_frame_releases() {
 }
 
 #[test]
+fn ik_root_hinge_carries_the_forearm_and_respects_the_wrist_stop() {
+    let (lua, ctx) = setup();
+    lua.load(IK_RIG).exec().unwrap();
+    lua.load(r#"
+        ik.ChainRoot=arm
+        ik.Enabled=true
+        ik.Pole=nil
+        function hinge(motor,maximum)
+            local h=Instance.new("HingeConstraint",rig)
+            local axis=CFrame.Angles(0,-math.pi/2,0)
+            local a=Instance.new("Attachment",motor.Part0)
+            local b=Instance.new("Attachment",motor.Part1)
+            a.CFrame=motor.C0*axis
+            b.CFrame=motor.C1*axis
+            h.Attachment0=a;h.Attachment1=b
+            h.LimitsEnabled=true
+            h.LowerAngle=-maximum;h.UpperAngle=maximum
+        end
+        hinge(joint,30)
+    "#).exec().unwrap();
+    for (edit, angle) in [("", -60), ("hinge(wrist,10)",20)] {
+        lua.load(edit).exec().unwrap();
+        step(&lua, &ctx, 0.02);
+        movement::flush_joint_poses(&lua, &ctx).unwrap();
+        lua.load(format!(r#"
+            local reach=CFrame.Angles(0,0,math.rad(30)).RightVector
+            local expected=Vector3.new(4,0,0)+3*reach
+            assert(arm.CFrame.RightVector:FuzzyEq(reach,.001),tostring(arm.CFrame))
+            assert(hand.Position:FuzzyEq(expected,.001),tostring(hand.Position))
+            assert(ik:GetNodeWorldCFrame(2).Position:FuzzyEq(expected,.001))
+            local facing=CFrame.Angles(0,0,math.rad({angle})).RightVector
+            assert(hand.CFrame.RightVector:FuzzyEq(facing,.001),tostring(hand.CFrame))
+        "#)).exec().unwrap();
+    }
+}
+
+#[test]
+fn ik_motor_limits_follow_nested_attachments_and_live_edits() {
+    let (lua, ctx) = setup();
+    lua.load(IK_RIG).exec().unwrap();
+    lua.load(r#"
+        ik.Enabled=true
+        ik.Type=Enum.IKControlType.Rotation
+        goal.CFrame=CFrame.Angles(0,0,math.pi/2)
+        local a=Instance.new("Attachment",arm)
+        a.CFrame=wrist.C0
+        local b=Instance.new("Attachment",hand)
+        b.CFrame=wrist.C1
+        x=Instance.new("Attachment",a)
+        y=Instance.new("Attachment",b)
+        x.CFrame=CFrame.Angles(0,-math.pi/2,0)
+        y.CFrame=x.CFrame
+        h=Instance.new("HingeConstraint",hand)
+        h.Attachment0=x;h.Attachment1=y
+        h.LimitsEnabled=true;h.LowerAngle=-10;h.UpperAngle=30
+    "#).exec().unwrap();
+    for (edit, angle) in [
+        ("",30),
+        ("h.UpperAngle=55",55),
+        ("h.Enabled=false",90),
+        ("h.Enabled=true; y.Position=Vector3.xAxis",90),
+        ("y.Position=Vector3.zero; h.Parent=workspace",90),
+        ("h.Parent=rig; h.Attachment1=nil",90),
+        ("h.Attachment1=y; goal.CFrame=CFrame.Angles(0,0,-1)",-10),
+        ("h.LimitsEnabled=false; goal.CFrame=CFrame.Angles(1,0,0)",0),
+        ("h:Destroy(); x.CFrame=CFrame.identity; y.CFrame=CFrame.identity;
+          ball=Instance.new('BallSocketConstraint',rig);ball.Attachment0=x;ball.Attachment1=y;
+          ball.LimitsEnabled=true;ball.UpperAngle=35;goal.CFrame=CFrame.Angles(0,0,1.5)",35),
+        ("ball.UpperAngle=60",60),
+    ] {
+        lua.load(edit).exec().unwrap();
+        step(&lua, &ctx, 0.02);
+        movement::flush_joint_poses(&lua, &ctx).unwrap();
+        lua.load(format!(r#"
+            local expected=CFrame.Angles(0,0,math.rad({angle}))
+            for _,at in {{hand.CFrame,ik:GetNodeWorldCFrame(3)}} do
+                assert(at.RightVector:FuzzyEq(expected.RightVector,.001),tostring(at))
+                assert(at.UpVector:FuzzyEq(expected.UpVector,.001),tostring(at))
+                assert(at.Position:FuzzyEq(Vector3.new(7,0,0),.001))
+            end
+        "#)).exec().unwrap();
+    }
+    lua.load(r#"
+        ball.TwistLimitsEnabled=true;ball.TwistLowerAngle=-15;ball.TwistUpperAngle=20
+        goal.CFrame=CFrame.Angles(0,0,1.4)*CFrame.Angles(-1,0,0)
+    "#).exec().unwrap();
+    step(&lua, &ctx, 0.02);
+    movement::flush_joint_poses(&lua, &ctx).unwrap();
+    lua.load(r#"
+        local expected=CFrame.Angles(0,0,math.rad(60))*CFrame.Angles(math.rad(-15),0,0)
+        assert(hand.CFrame.UpVector:FuzzyEq(expected.UpVector,.001),tostring(hand.CFrame))
+    "#).exec().unwrap();
+}
+
+#[test]
 fn zero_weight_ik_keeps_smoothing_until_settled_or_disabled() {
     for mode in ["Position", "Transform", "Rotation", "LookAt"] {
         let (lua, ctx) = setup();

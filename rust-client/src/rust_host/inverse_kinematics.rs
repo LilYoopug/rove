@@ -705,6 +705,60 @@ fn positions(nodes: &[Pose], target: Point, pole: Option<Point>) -> Vec<Point> {
 }
 
 impl Chain<'_> {
+    fn constrain(&self, ctx: &WorldRef, rig: &Rig, nodes: &mut [Pose]) {
+        use crate::rust_host::frame_phases::local_physics::Socket;
+        if rig.ik_limits.is_empty() { return; }
+        let mut candidates = HashMap::new();
+        for (i, seg) in self.root_joint.iter().map(|s| (0, s))
+            .chain(self.joints.iter().enumerate().map(|(i, s)| (i + 1, s))) {
+            if !seg.link.bone && !seg.link.socket {
+                if let Some(child) = reference(ctx, &seg.link.joint, "Part1") {
+                    candidates.insert(child, (i, seg));
+                }
+            }
+        }
+        if candidates.is_empty() { return; }
+        // Re-read sockets: a script can edit the axes, limits or attachments
+        // without changing the rig hierarchy. Match in the parts' local frames.
+        let mut limits = BTreeMap::new();
+        for (id, hinge) in &rig.ik_limits {
+            if !truth(ctx, id, "Enabled") { continue; }
+            let socket = |key| socket_offset(ctx, reference(ctx, id, key)?, None);
+            let Some((child, b)) = socket("Attachment1") else { continue };
+            let Some(&(i, seg)) = candidates.get(&child) else { continue };
+            let Some((parent, a)) = socket("Attachment0") else { continue };
+            if parent != seg.link.parent || length(sub(b.position, seg.c1.position)) > 1e-4 {
+                continue;
+            }
+            let Some(c0) = read(ctx, &seg.link.joint, "C0") else { continue };
+            if length(sub(a.position, c0.position)) > 1e-4 { continue; }
+            // The segment may include a welded extension before the motor.
+            let mounted = mul(&mul(&seg.c0, &inv(&c0)), &a);
+            limits.insert(i, (id, *hinge, mounted, b));
+        }
+        // Carry the cumulative correction down the chain once. Each
+        // following joint starts in its corrected parent's frame.
+        let mut carry = None;
+        for i in 0..nodes.len() {
+            let Some((id, hinge, a, b)) = limits.remove(&i) else {
+                if let Some(delta) = &carry { nodes[i] = mul(delta, &nodes[i]); }
+                continue;
+            };
+            let parent = if i == 0 {
+                mul(&self.nodes[0], &inv(&self.root_joint.as_ref().unwrap().relative()))
+            } else {
+                nodes[i - 1].clone()
+            };
+            let fixed = mul(&parent, &a);
+            let mut moving = mul(&nodes[i], &b);
+            if let Some(delta) = &carry { moving = mul(delta, &moving); }
+            let rotation = Socket::ik_rotation(ctx, id, hinge, &fixed.rotation, &moving.rotation);
+            let corrected = mul(&Pose::new(fixed.position, rotation), &inv(&b));
+            carry = Some(mul(&corrected, &inv(&nodes[i])));
+            nodes[i] = corrected;
+        }
+    }
+
     fn solve(
         self,
         ctx: &WorldRef,
@@ -813,6 +867,7 @@ impl Chain<'_> {
 
         let mut edits = Vec::new();
         if active {
+            self.constrain(ctx, &rig, &mut nodes);
             edits.reserve(nodes.len());
             let root_frame = if let Some(s) = &self.root_joint {
                 let parent = mul(&self.nodes[0], &inv(&s.relative()));
