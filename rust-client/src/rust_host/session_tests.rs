@@ -1,6 +1,17 @@
 use super::*;
 
 #[test]
+fn packed_lag_limit_counts_only_delayed_data() {
+    let mut delta = json!({"sequence":3,"actions":[{"fields":{"name":"🚀\n","fraction":0.1234567890123456}}]});
+    let bytes = serde_json::to_vec(&delta).unwrap();
+    delta["input_events"] = json!(["a".repeat(2048)]);
+    delta["engine_poses"] = json!([0,1,2]);
+    let packed = pack_replication(&delta,bytes.len()).unwrap();
+    assert_eq!(packed.as_ref(),bytes.as_slice());
+    assert!(pack_replication(&delta,bytes.len()-1).is_err());
+}
+
+#[test]
 fn offline_replication_lag_holds_order_and_releases_events_on_poll() {
     let mut session = Session::new();
     command(&mut session, json!({"op":"init","memory_mb":32,"snapshot":{
@@ -38,6 +49,8 @@ fn offline_replication_lag_holds_order_and_releases_events_on_poll() {
     malformed["delta"]["actions"][0]["kind"] = json!("invalid_kind");
     command(&mut session,malformed);
     command(&mut session,update(6));
+    let vm = session.vm.as_ref().unwrap();
+    assert_eq!(vm.lagged_bytes,vm.lagged.iter().map(|(_,b)| b.len()).sum::<usize>());
     command(&mut session,json!({"op":"execute","source":"settings().Network.IncomingReplicationLag=0"}));
     let vm = session.vm.as_mut().unwrap();
     assert!(vm.request(&json!({"op":"poll"}),None,true,None).is_err());
