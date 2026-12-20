@@ -10,6 +10,15 @@ fn graph_cframe_math_matches_luau() {
     let defaults = serde_json::Map::new();
     for expression in [
         "CFrame.identity.LookVector.Z",
+        "CFrame.lookAt(Vector3.one,Vector3.new(4,6,8)).LookVector.X",
+        "CFrame.lookAt(Vector3.zero,Vector3.yAxis,Vector3.yAxis).RightVector.Z",
+        "CFrame.lookAlong(Vector3.one,Vector3.new(4,6,8),Vector3.zAxis).UpVector.Y",
+        "CFrame.lookAlong(Vector3.one,Vector3.xAxis).LookVector.X",
+        "CFrame.fromMatrix(Vector3.one,Vector3.xAxis*2,Vector3.yAxis*3).ZVector.Z",
+        "CFrame.fromMatrix(Vector3.one,Vector3.xAxis,Vector3.yAxis,-Vector3.zAxis).LookVector.Z",
+        "CFrame.fromAxisAngle(Vector3.new(1,2,3),.8).RightVector.Y",
+        "CFrame.fromRotationBetweenVectors(Vector3.xAxis,-Vector3.xAxis).RightVector.X",
+        "CFrame.fromRotationBetweenVectors(Vector3.zAxis,Vector3.one).LookVector.Y",
         "CFrame.new(Vector3.new(1,2,3)).Position.Magnitude",
         "CFrame.new(Vector3.zero,Vector3.xAxis).LookVector.X",
         "(CFrame.Angles(0,math.pi/2,0)*Vector3.xAxis).Z",
@@ -96,6 +105,13 @@ fn vector_graph_inputs_support_components_and_arithmetic() {
         "Stick:Dot()",
         "Move:Dot(Move,1)",
         "Move:Destroy()",
+        "CFrame.lookAt(Move,Stick).X",
+        "CFrame.lookAlong(Move,Move,Tint).Y",
+        "CFrame.fromMatrix(Move,Move).X",
+        "CFrame.fromMatrix(Move,Move,Move,Stick).X",
+        "CFrame.fromAxisAngle(Move,Move).X",
+        "CFrame.fromAxisAngle(Vector3.zero,1).Y",
+        "CFrame.fromRotationBetweenVectors(Stick,Move).Z",
         "Move:Angle(Move,true)",
         "Move:Angle(Move,nil)",
         "Stick:Angle(Move)",
@@ -372,6 +388,16 @@ impl Parser<'_> {
             FrameCtor::Angles
         } else if self.keyword("fromOrientation") || self.keyword("fromEulerAnglesYXZ") {
             FrameCtor::Orientation
+        } else if self.keyword("lookAt") {
+            FrameCtor::LookAt
+        } else if self.keyword("lookAlong") {
+            FrameCtor::LookAlong
+        } else if self.keyword("fromMatrix") {
+            FrameCtor::Matrix
+        } else if self.keyword("fromAxisAngle") {
+            FrameCtor::AxisAngle
+        } else if self.keyword("fromRotationBetweenVectors") {
+            FrameCtor::Between
         } else {
             return None;
         };
@@ -391,7 +417,11 @@ impl Parser<'_> {
             self.eat(")").then_some(())?;
         }
         match (ctor, n) {
-            (_, 3) | (FrameCtor::New, 0 | 1 | 2 | 7 | 12) => self.code.push(Op::Frame(ctor, n)),
+            (FrameCtor::New, 0 | 1 | 2 | 3 | 7 | 12)
+            | (FrameCtor::Angles | FrameCtor::Orientation, 3)
+            | (FrameCtor::LookAt | FrameCtor::LookAlong, 2 | 3)
+            | (FrameCtor::Matrix, 3 | 4)
+            | (FrameCtor::AxisAngle | FrameCtor::Between, 2) => self.code.push(Op::Frame(ctor, n)),
             _ => return None,
         }
         Some(())
@@ -1395,6 +1425,11 @@ enum FrameCtor {
     New,
     Angles,
     Orientation,
+    LookAt,
+    LookAlong,
+    Matrix,
+    AxisAngle,
+    Between,
 }
 
 // Keep only float components, not the wire JSON carried by CFrameValue.
@@ -1414,7 +1449,7 @@ impl FrameData {
             _ => None,
         };
         let mut numbers = [0.; 12];
-        if args.len() >= 3 {
+        if args.len() >= 3 && matches!(ctor, FrameCtor::New | FrameCtor::Angles | FrameCtor::Orientation) {
             for (s, n) in args.iter().zip(&mut numbers) {
                 *n = s.number()? as f32;
             }
@@ -1437,7 +1472,34 @@ impl FrameData {
                     },
                 ),
             },
-            _ => cframe::euler(
+            FrameCtor::LookAt | FrameCtor::LookAlong => {
+                let at = vector(args.first()?)?;
+                let mut direction = vector(args.get(1)?)?;
+                if matches!(ctor, FrameCtor::LookAt) {
+                    direction = cframe::sub_f(direction, at);
+                }
+                let up = match args.get(2) {
+                    Some(v) => vector(v)?,
+                    None => [0., 1., 0.],
+                };
+                cframe::look_frame(at, direction, up)
+            }
+            FrameCtor::Matrix => cframe::from_matrix(
+                vector(args.first()?)?,
+                vector(args.get(1)?)?,
+                vector(args.get(2)?)?,
+                match args.get(3) {
+                    Some(v) => Some(vector(v)?),
+                    None => None,
+                },
+            ),
+            FrameCtor::AxisAngle => cframe::from_axis_angle(
+                vector(args.first()?)?, args.get(1)?.number()? as f32 as f64,
+            ),
+            FrameCtor::Between => CFrameValue::new(
+                [0.; 3], cframe::rotation_between(vector(args.first()?)?, vector(args.get(1)?)?),
+            ),
+            FrameCtor::Angles | FrameCtor::Orientation => cframe::euler(
                 pos[0],
                 pos[1],
                 pos[2],
