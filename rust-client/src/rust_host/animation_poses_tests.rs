@@ -4117,6 +4117,61 @@ fn sorted_ownership_follows_controls_and_discards_one_frame_releases() {
 }
 
 #[test]
+fn ik_two_hinges_choose_the_reachable_branch_and_nearest_stop() {
+    let (lua, ctx) = setup();
+    lua.load(IK_RIG).exec().unwrap();
+    lua.load(r#"
+        torso=Instance.new("Part",rig)
+        torso.Anchored=true
+        torso.CFrame=CFrame.new(8,2,-1)*CFrame.Angles(.3,.4,.5)
+        shoulder=Instance.new("Motor6D",torso)
+        shoulder.Part0=torso; shoulder.Part1=root
+        shoulder.C0=CFrame.new(1,2,0)
+        shoulder.C1=CFrame.new(-1,0,0)
+        function hinge(motor)
+            local axis=CFrame.Angles(0,-math.pi/2,0)
+            local a=Instance.new("Attachment",motor.Part0)
+            local b=Instance.new("Attachment",motor.Part1)
+            a.CFrame=motor.C0*axis
+            b.CFrame=motor.C1*axis
+            local h=Instance.new("HingeConstraint",motor.Part1)
+            h.Attachment0=a; h.Attachment1=b
+            h.LimitsEnabled=true; h.LowerAngle=-120; h.UpperAngle=120
+            return h
+        end
+        s=hinge(shoulder); e=hinge(joint)
+        ik.Enabled=true
+        ik.Type=Enum.IKControlType.Transform
+        ik.Pole=nil
+        base=torso.CFrame*shoulder.C0
+        function at(a,b)
+            return base*CFrame.Angles(0,0,math.rad(a))*CFrame.new(5,0,0)
+                *CFrame.Angles(0,0,math.rad(b))*CFrame.new(3,0,0)
+        end
+        goal.CFrame=at(50,-90)
+        s.LowerAngle=20
+    "#).exec().unwrap();
+    for (edit,a,b) in [
+        ("",50.,-90.),
+        ("goal.CFrame=at(30,60); e.LowerAngle=0",30.,60.),
+        ("s.UpperAngle=40; goal.CFrame=base*CFrame.Angles(0,0,math.rad(40))*CFrame.new(5,6,0)",40.,90.),
+        ("e.UpperAngle=45",40.,45.),
+        ("goal.CFrame=at(25,35)*CFrame.new(0,0,3)",25.,35.),
+    ] {
+        lua.load(edit).exec().unwrap();
+        step(&lua, &ctx, 0.02);
+        movement::flush_joint_poses(&lua, &ctx).unwrap();
+        lua.load(format!(r#"
+            local expected=at({a},{b}).Position
+            assert(hand.Position:FuzzyEq(expected,.001),tostring(hand.Position).." vs "..tostring(expected))
+            assert(ik:GetNodeWorldCFrame(3).Position:FuzzyEq(expected,.001))
+            assert(hand.CFrame.UpVector:FuzzyEq(goal.CFrame.UpVector,.001))
+            for _,m in {{shoulder,joint,wrist}} do assert(m.Transform.Position.Magnitude<.001) end
+        "#)).exec().unwrap();
+    }
+}
+
+#[test]
 fn ik_free_shoulder_recovers_reach_with_a_one_sided_elbow() {
     let (lua, ctx) = setup();
     lua.load(IK_RIG).exec().unwrap();
