@@ -461,8 +461,45 @@ impl VisitTrace {
         contacts.pairs.insert(pair,super::SweepWindow{info,window,gaps});
     }
 
+    // Sampling the union can hide a gap when two different cells are
+    // occupied at consecutive samples. Trace each cell on the same clock
+    // and merge the time windows before changing the terrain touch state.
+    fn rotating_cells(&mut self, a:Flight, b:Flight, start:f64, dt:f64,
+        left:Option<&geometry::FixedGeometry>, cells:&[Solid]) -> Option<()> {
+        let mut windows = Vec::new();
+        for &cell in cells {
+            let mut visit = VisitTrace { work:self.work, ..Default::default() };
+            visit.segment(a,Flight {part:cell,center:cell.position,..b},0.,dt,left,None,
+                std::slice::from_ref(&cell))?;
+            self.work = visit.work;
+            let Some(mut entry) = visit.first else { continue };
+            for (exit,next) in visit.gaps {
+                windows.push((entry,exit));
+                entry = next;
+            }
+            windows.push((entry,if visit.held {dt} else {visit.last}));
+        }
+        windows.sort_unstable_by(|a,b| a.0.total_cmp(&b.0));
+        let starts = windows.first().is_some_and(|w|w.0==0.);
+        self.starts.get_or_insert(starts);
+        self.transition(start,starts);
+        let mut end = 0_f64;
+        for (lo,hi) in windows {
+            if self.held && lo>end {
+                self.transition(start+end,false);
+            }
+            self.transition(start+lo,true);
+            end = end.max(hi);
+        }
+        if end<dt { self.transition(start+end,false); }
+        Some(())
+    }
+
     fn segment(&mut self, a:Flight, b:Flight, start:f64, dt:f64, left:Option<&geometry::FixedGeometry>,
         right:Option<&geometry::FixedGeometry>, cells:&[Solid]) -> Option<()> {
+        if cells.len()>1 && a.angular!=[0.;3] {
+            return self.rotating_cells(a,b,start,dt,left,cells);
+        }
         // A straight sweep can cross several disconnected hulls inside
         // one sample interval. Work in the other body's translating frame,
         // including the offsets of partially overlapping substeps.
@@ -2350,6 +2387,34 @@ pub(super) fn mesh_pair(
     cast_mesh(left, mesh, limit, Some(right), source)
         .ok()
         .flatten()
+}
+
+#[test]
+fn terrain_visits_find_a_gap_between_occupied_rotation_samples() {
+    let cell = |x| Solid { position:[x,0.,0.],rotation:IDENTITY_ROT,size:[4.;3],shape:1 };
+    let probe = Flight { part:Solid {size:[1.;3],..cell(-2.)},center:[-2.,0.,0.],
+        linear:[5.,0.,0.],angular:[0.1,0.,0.],offset:0.,tumble:None };
+    for separation in [4.,5.1] {
+        let cells = [cell(separation/2.),cell(-separation/2.)];
+        // The original six-interval union sampler sees continuous contact.
+        let touches = |t| {
+            let p = probe.sample(t,&mut SpinCursor::default()).0;
+            cells.iter().any(|cell| geometry::FixedGeometry::primitives_within(&p,cell,0.).unwrap())
+        };
+        assert!((0..=6).all(|i|touches(i as f64/6.)));
+        assert_eq!(touches(0.4),separation==4.);
+        let post = Flight {part:cells[0],center:cells[0].position,linear:[0.;3],angular:[0.;3],offset:0.,tumble:None};
+        let mut trace = VisitTrace::default();
+        trace.segment(probe,post,3.,1.,None,None,&cells).unwrap();
+        assert_eq!(trace.first,Some(3.));
+        assert!(trace.held);
+        if separation==4. { assert!(trace.gaps.is_empty()); }
+        else {
+            assert_eq!(trace.gaps.len(),1);
+            let (exit,entry)=trace.gaps[0];
+            assert!((exit-3.39).abs()<0.0002 && (entry-3.41).abs()<0.0002);
+        }
+    }
 }
 
 #[test]
