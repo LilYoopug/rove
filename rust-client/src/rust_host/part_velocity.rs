@@ -232,10 +232,8 @@ pub(super) fn impulse_at(lua:&Lua,ctx:&WorldRef,id:&str,impulse:[f64;3],position
     let current_lin = current_motion_or_zero(ctx, &source, "AssemblyLinearVelocity")?;
     let current_ang = current_motion_or_zero(ctx, &source, "AssemblyAngularVelocity")?;
     let inertia = impulse_inertia(ctx, &source, &members)?;
-    let com = mass_value_for_members(ctx, &source, "AssemblyCenterOfMass", &members)
-        .and_then(|val| motion_vector(&val, "AssemblyCenterOfMass"))
-        .unwrap_or_else(|_| inertia.as_ref().map_or(position, |body| body.center));
-    let r = [position[0] - com[0], position[1] - com[1], position[2] - com[2]];
+    let r = assembly_lever_arm(ctx, &source, &members, position)
+        .unwrap_or_else(|_| inertia.as_ref().map_or([0.;3], |body| sub3(position,body.center)));
     let torque_impulse = [
         r[1] * impulse[2] - r[2] * impulse[1],
         r[2] * impulse[0] - r[0] * impulse[2],
@@ -925,11 +923,7 @@ pub(crate) fn velocity_at_point(ctx: &WorldRef, id: &str, position: [f64; 3]) ->
                 slot.push_str(id);
             }
         }
-        let center = motion_vector(
-            &mass_value_for_members(ctx, source, "AssemblyCenterOfMass", &members)?,
-            "AssemblyCenterOfMass",
-        )?;
-        linear = point_velocity(linear, angular, sub3(position, center));
+        linear = point_velocity(linear, angular, assembly_lever_arm(ctx,source,&members,position)?);
     }
     if linear
         .iter()

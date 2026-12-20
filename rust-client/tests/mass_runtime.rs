@@ -519,7 +519,10 @@ fn late_mesh_centroid_updates_local_and_welded_point_velocity() {
 fn welded_mesh_inertia_keeps_local_offsets_at_distant_origins() {
     for shared in [false,true] {
         for origin in [0.,2_f64.powi(60),-2_f64.powi(60)] {
-            let p = part("p",origin);
+            let mut p = part("p",origin);
+            p["properties"]["RootPriority"] = json!(10);
+            p["properties"]["AssemblyAngularVelocity"] = json!({"$vector3":[0,0,2]});
+            p["properties"]["AssemblyLinearVelocity"] = json!({"$vector3":[0,0,0]});
             let mut mesh = part("q",origin);
             mesh["class_name"] = json!("MeshPart");
             mesh["properties"]["InitialSize"] = json!([2,2,2]);
@@ -537,6 +540,15 @@ fn welded_mesh_inertia_keeps_local_offsets_at_distant_origins() {
                 local a=workspace.q:TorqueToAngularAcceleration(Vector3.yAxis*expected)
                 return math.round(t.Y*3),math.round(a.Y*1000)
             "#),json!([35.,1000.]),"origin {origin}, shared {shared}");
+            assert_eq!(h.run(r#"
+                local p=workspace.p
+                local pivot=p.CFrame.Position
+                local v=p:GetVelocityAtPosition(pivot)
+                -- The lever arm is -1/4 stud. Torque impulse -35/3
+                -- changes the angular velocity from 2 to 1 rad/s.
+                p:ApplyImpulseAtPosition(Vector3.yAxis*(140/3),pivot)
+                return v.Y,math.round(p.AssemblyAngularVelocity.Z*1000)
+            "#),json!([-0.5,1000.]),"origin {origin}, shared {shared}");
         }
     }
 }
