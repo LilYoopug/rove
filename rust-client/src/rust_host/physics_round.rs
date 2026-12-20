@@ -3087,27 +3087,44 @@ fn cylinder_traction(
     Some((scale3(request,scale),cross3(local.arm,scale3(rolling,scale))))
 }
 
-// Different members may have different densities but still transmit
-// identical friction and restitution to the same moving surface.
-fn uniform_mesh_feet(ctx: &world::WorldRef, body: &SimulatedAssembly,
+enum SharedLoad {
+    Independent,
+    NormalOnly,
+    Full,
+}
+
+// Coplanar feet may share the normal reaction even when they cannot
+// share traction. Compare actual rebound speeds, not raw material IDs.
+fn mesh_support_agreement(ctx: &world::WorldRef, body: &SimulatedAssembly,
     colliders: Colliders<'_>, surfaces: &[SurfaceProps], first: Patch, ties: &[Patch],
-) -> bool {
-    if !body.compound() || body.local_mesh.is_none() || first.2.area <= 0.
-        || !ties.iter().any(|p| p.0 != first.0) { return false; }
+) -> Option<SharedLoad> {
+    let normal = first.2.normal;
+    if body.local_mesh.is_none() || first.2.area <= 0. { return None; }
     let surface = |member, index| {
-        let (id, _, _, _) = solids(body).nth(member)?;
-        Some(combine_surface_props(read_surface_props(ctx, id), colliders.get(index).surface(surfaces)))
+        let material = if body.compound() {
+            read_surface_props(ctx, solids(body).nth(member)?.0)
+        } else { body.surface };
+        Some(combine_surface_props(material, colliders.get(index).surface(surfaces)))
     };
-    let Some(props) = surface(first.0, first.1) else { return false };
+    let props = surface(first.0, first.1)?;
     let motion = summaries::Motion::fixed(ctx, colliders.get(first.1));
     let speed = motion.at(first.2.point);
-    ties.iter().all(|&(member, index, face)| {
-        if face.area <= 0. || dot3(face.normal, first.2.normal) < 1. - 1e-8
-            || dot3(sub3(face.point, first.2.point), first.2.normal).abs() > 1e-6
-            || surface(member, index) != Some(props) { return false; }
+    let approach = dot3(sub3(speed, body.lin_vel), normal);
+    let mut uniform = true;
+    for &(member, index, face) in ties {
+        if face.area <= 0. || dot3(face.normal, normal) < 1. - 1e-8
+            || dot3(sub3(face.point, first.2.point), normal).abs() > 1e-6 { return None; }
+        let other = surface(member, index)?;
         let next = summaries::Motion::fixed(ctx, colliders.get(index));
-        next.angular == motion.angular && len3(sub3(next.at(first.2.point), speed)) <= 1e-7
-    })
+        let delta = sub3(next.at(first.2.point), speed);
+        uniform &= other == props && next.angular == motion.angular && len3(delta) <= 1e-7;
+        if !uniform && (dot3(delta, normal).abs() > 1e-7
+            || len3(cross3(next.angular, normal)) > 1e-8
+            || contact_restitution(approach, props.1) != contact_restitution(approach, other.1)) {
+            return None;
+        }
+    }
+    Some(if uniform { SharedLoad::Full } else { SharedLoad::NormalOnly })
 }
 
 // A mesh's contact centroid need not be below its mass center. Coplanar
@@ -3215,12 +3232,16 @@ pub(super) fn fixed_impulse(
     if body.shape != 0 || body.compound() {
         body.ensure_inertia(ctx);
     }
-    let uniform = uniform_line || uniform_mesh_feet(ctx, body, colliders, surfaces, first, ties)
-        || !ties.is_empty() && first.2.area > 0. && uniform_support(
+    let same_patch = uniform_line || !ties.is_empty() && first.2.area > 0. && uniform_support(
         ctx, colliders, surfaces, first.0, first.1, combined.point,
         ties.iter().map(|(member, index, face)| (*member, *index, face.area)),
     );
-    let mesh_patch = body.local_mesh.is_some() && (ties.is_empty() || uniform);
+    let agreement = if same_patch || ties.is_empty() { SharedLoad::Full } else {
+        mesh_support_agreement(ctx, body, colliders, surfaces, first, ties)
+            .unwrap_or(SharedLoad::Independent)
+    };
+    let uniform = matches!(agreement, SharedLoad::Full);
+    let mesh_patch = body.local_mesh.is_some() && !matches!(agreement, SharedLoad::Independent);
     if mesh_patch && len3(cross3(sub3(combined.point, body.center()), n)) >= 1e-7 {
         if let Some(point) = mesh_pressure_center(ctx, body, colliders, first, ties, combined, body.center()) {
             combined.point = point;
@@ -3237,7 +3258,7 @@ pub(super) fn fixed_impulse(
     // keeps a balanced object from tipping on a seam between identical tiles.
     let mut extra = Vec::new();
     let mut primary = None;
-    let (contact, rest) = if uniform || ties.is_empty() {
+    let (contact, rest) = if uniform {
         ((first.0, first.1, combined), &[][..])
     } else {
         (first, ties)

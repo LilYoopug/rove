@@ -19062,6 +19062,57 @@ mod tests {
     }
 
     #[test]
+    fn unequal_mesh_load_stays_level_across_different_floor_materials() {
+        let (lua, _, _) = setup_world(vec![]);
+        lua.load(r#"
+            local function tile(x,friction)
+                local p=Instance.new("Part",workspace)
+                p.Anchored=true
+                p.Size=Vector3.new(6,2,10)
+                p.Position=Vector3.new(x,19,0)
+                p.CustomPhysicalProperties=PhysicalProperties.new(1,friction,0)
+                return p
+            end
+            local left,right=tile(-6,0),tile(6,.8)
+            for _,welded in {false,true} do
+                local model=Instance.new("Model")
+                local function pad(x,h)
+                    local p=Instance.new("Part",model)
+                    p.Size=Vector3.new(4,h,6)
+                    p.Position=Vector3.new(x,20+h/2,0)
+                end
+                local function bake()
+                    local p=game:GetService("GeometryService"):BakeToMeshAsync(model)
+                    p.Anchored=false
+                    p.Parent=workspace
+                    return p
+                end
+                pad(-6,2)
+                local a
+                if welded then a=bake(); model=Instance.new("Model") end
+                pad(6,4)
+                local b=bake()
+                if welded then
+                    local w=Instance.new("WeldConstraint",a)
+                    w.Part0,w.Part1=a,b
+                end
+                assert(math.abs(b.AssemblyCenterOfMass.X-2)<.001,tostring(b.AssemblyCenterOfMass))
+                for i=1,12 do
+                    workspace:StepPhysics(1/60)
+                    assert(b.AssemblyAngularVelocity.Magnitude<.001,tostring(b.AssemblyAngularVelocity))
+                    assert(b.AssemblyLinearVelocity.Magnitude<.001,tostring(b.AssemblyLinearVelocity))
+                end
+                right.AssemblyLinearVelocity=Vector3.zAxis*10
+                workspace:StepPhysics(1/240)
+                assert(b.AssemblyAngularVelocity.Y<-.001,tostring(b.AssemblyAngularVelocity))
+                right.AssemblyLinearVelocity=Vector3.zero
+                if a then a:Destroy() end
+                b:Destroy()
+            end
+        "#).exec().unwrap();
+    }
+
+    #[test]
     fn welded_mesh_feet_keep_independent_belt_and_material_response() {
         let (lua, _, _) = setup_world(vec![]);
         lua.load(r#"
