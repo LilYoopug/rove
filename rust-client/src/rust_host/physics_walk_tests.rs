@@ -4810,6 +4810,35 @@ fn moving_deck_carries_a_new_rider_on_the_first_step() {
 }
 
 #[test]
+fn walking_transfers_from_a_fixed_floor_to_a_live_deck_without_a_lost_step() {
+    for mode in ["unanchor", "destroy", "move", "disable"] {
+        run(&format!(r#"
+            local old=block(0,1,0,28,2,12)
+            old.AssemblyLinearVelocity=v(6,0,0)
+            root.CFrame=CFrame.new(0,5,0)
+            h:Move(Vector3.zero,false)
+            steps(3)
+            assert(h.FloorMaterial~=Enum.Material.Air)
+            local mode="{mode}"
+            local deck=old
+            if mode~="unanchor" then
+                if mode=="destroy" then old:Destroy()
+                elseif mode=="move" then old.Position=v(100,1,0)
+                else old.CanCollide=false end
+                deck=block(0,1,0,28,2,12)
+            end
+            deck.CustomPhysicalProperties=PhysicalProperties.new(5,0,0)
+            deck.Anchored=false
+            deck.AssemblyLinearVelocity=v(-30,0,0)
+            local offset=root.Position.X-deck.Position.X
+            steps(1)
+            assert(math.abs(root.Position.X-deck.Position.X-offset)<.001,mode.." "..tostring(root.Position))
+            assert(h.FloorMaterial~=Enum.Material.Air)
+        "#));
+    }
+}
+
+#[test]
 fn moving_deck_does_not_carry_a_separated_or_ascending_rider() {
     for (height, speed) in [(5.5, 0), (5., 20)] {
         run(&format!(r#"
