@@ -5328,6 +5328,42 @@ fn ik_queries_longer_chain_uses_live_endpoints_and_releases_the_manual_rest_pose
 }
 
 #[test]
+fn ik_queries_keep_the_solved_chain_across_unrelated_topology_edits() {
+    let (lua, ctx) = setup();
+    lua.load(IK_RIG).exec().unwrap();
+    lua.load("ik.Enabled=true; ik.SmoothTime=.25").exec().unwrap();
+    step(&lua, &ctx, 0.02);
+    lua.load("goal.Position=Vector3.new(2,4,0)").exec().unwrap();
+    step(&lua, &ctx, 0.02);
+    movement::flush_joint_poses(&lua, &ctx).unwrap();
+    lua.load(r#"
+        local solved=ik:GetNodeWorldCFrame(3)
+        local localPose=ik:GetNodeLocalCFrame(3)
+        local raw=ik:GetRawFinalTarget()
+        local smoothed=ik:GetSmoothedFinalTarget()
+        assert(raw~=smoothed and solved.Position:FuzzyEq(hand.Position,.001))
+        function checkSolved()
+            local at=ik:GetNodeWorldCFrame(3)
+            assert(at.Position:FuzzyEq(solved.Position,.001),tostring(at))
+            assert(ik:GetNodeLocalCFrame(3).Position:FuzzyEq(localPose.Position,.001))
+            assert(ik:GetRawFinalTarget()==raw and ik:GetSmoothedFinalTarget()==smoothed)
+        end
+        local scenery=Instance.new("Part",workspace)
+        scenery.Anchored=true
+        checkSolved()
+        Instance.new("Folder",rig)
+        checkSolved()
+        scenery:Destroy()
+        checkSolved()
+        wrist.Enabled=false
+        assert(ik:GetChainCount()==0 and ik:GetNodeWorldCFrame(3)==CFrame.identity)
+        wrist.Enabled=true
+        wrist.Part0=root
+        assert(ik:GetChainCount()==1 and ik:GetNodeWorldCFrame(3)==CFrame.identity)
+    "#).exec().unwrap();
+}
+
+#[test]
 fn ik_queries_layer_on_a_playing_clip_without_replacing_its_rest_pose() {
     let (lua, ctx) = setup();
     complete(&lua, "test", clip(4.));
