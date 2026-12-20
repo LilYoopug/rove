@@ -983,7 +983,17 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
     }
     // Process controls in priority order on top of the blended tracks. A rig
     // can have controls without playing a clip, or both in the same frame.
-    let ik = ik::evaluate(ctx, store, &mut targets, |animator| {
+    // Include last frame's rigs: a stopped track still has a pending release.
+    // Only index models when IK is present; never scan the workspace for targets.
+    let mut models = FrameMap::default();
+    if ctx.borrow().nodes.class_count(&["IKControl"]) != 0 {
+        for (animator, entry) in cache.iter() {
+            if let Some(rig) = &entry.rig {
+                models.insert(rig.model.clone(), animator.clone());
+            }
+        }
+    }
+    let ik = ik::evaluate(ctx, store, &mut targets, &models, |animator| {
         if let Some((rig, _)) = rigs.get(animator) {
             return rig.clone();
         }

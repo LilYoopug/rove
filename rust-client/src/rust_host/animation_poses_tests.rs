@@ -4083,6 +4083,11 @@ fn ik_nested_grip_and_target_include_rotated_attachment_offsets() {
 
 #[test]
 fn ik_reads_motor_driven_targets_before_joint_flush() {
+    check_motor_target(false);
+    check_motor_target(true);
+}
+
+fn check_motor_target(separate: bool) {
     let (lua, ctx) = setup();
     lua.load(IK_RIG).exec().unwrap();
     lua.load(r#"
@@ -4094,6 +4099,19 @@ fn ik_reads_motor_driven_targets_before_joint_flush() {
         tip=Instance.new("Attachment",marker);tip.Position=.25*Vector3.xAxis
         ik.Target=tip;ik.Enabled=true
     "#).exec().unwrap();
+    if separate {
+        lua.load(r#"
+            local other=Instance.new("Model",workspace)
+            local base=Instance.new("Part",other)
+            base.Anchored=true;base.Name="Root"
+            drive.Part0=base;drive.Parent=base;guide.Parent=other
+            local ctrl=Instance.new("AnimationController",other)
+            local anim=Instance.new("Animator",ctrl)
+            local clip=Instance.new("Animation")
+            clip.AnimationId="test"
+            track=anim:LoadAnimation(clip)
+        "#).exec().unwrap();
+    }
     movement::flush_joint_poses(&lua, &ctx).unwrap();
     let mut data = clip(4.);
     for (i, frame) in data["keyframes"].as_array_mut().unwrap().iter_mut().enumerate() {
