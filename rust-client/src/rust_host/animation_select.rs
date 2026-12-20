@@ -354,6 +354,9 @@ impl Selector {
     ) -> f64 {
         let mut s = self.state.get();
         let mut consumed = delta;
+        // Clocks store derivatives against signed graph time. Predict the
+        // endpoint in the travel direction, then return signed graph seconds.
+        let direction = delta.signum();
         let mut restart = false;
         let next = if let Some(seq) = &self.sequence {
             let mut i = match s.current {
@@ -409,7 +412,7 @@ impl Selector {
             }
             s.boundary = false;
             let wait = &seq.waits[i];
-            if !wait.trigger && can_leave(at, s.cycles) && delta >= 0. {
+            if !wait.trigger && can_leave(at, s.cycles) {
                 let (_, id, w) = &b.stops[i];
                 let (rate, bias) = g.clock(*w);
                 if let Some(full) = clips.get(id).and_then(|c| c["length"].as_f64()) {
@@ -424,7 +427,7 @@ impl Selector {
                             duration
                         } else {
                             let phase = start * rate + bias - self.origins[i].get();
-                            distance_to_boundary(phase, rate, duration, w.once())
+                            distance_to_boundary(phase, direction * rate, duration, w.once())
                         } / rate.abs();
                         // A second immediate handoff would discard the first
                         // blend and could cycle forever. Keep this decision for
@@ -433,10 +436,10 @@ impl Selector {
                             s.defer_overlap &= overlap >= remaining;
                         }
                         let left = if s.defer_overlap { remaining } else { remaining - overlap };
-                        if left <= delta {
+                        if left <= delta.abs() {
                             s.boundary = true;
                             s.defer_overlap = left <= 0.;
-                            consumed = left.max(0.);
+                            consumed = left.max(0.).copysign(delta);
                         }
                     }
                 }
@@ -479,14 +482,14 @@ impl Selector {
                             .get(id)
                             .and_then(|c| c["length"].as_f64())
                             .is_some_and(|full| {
-                                let left = distance_to_boundary(phase, rate, w.duration(full), w.once());
+                                let left = distance_to_boundary(phase, direction * rate, w.duration(full), w.once());
                                 if left <= 0. {
                                     return true;
                                 }
-                                if rate != 0. && delta > 0. {
+                                if rate != 0. && delta != 0. {
                                     let until = left / rate.abs();
-                                    if until > 0. && until <= delta {
-                                        consumed = until;
+                                    if until > 0. && until <= delta.abs() {
+                                        consumed = until.copysign(delta);
                                         s.boundary = true;
                                     }
                                 }

@@ -448,10 +448,10 @@ impl GraphSource {
                 let rate = n.scale * parent * n.source.rate(params,clips);
                 let span = delta*rate;
                 let local = n.time.get();
-                if span <= 0. || !(local+span).is_finite() { continue; }
+                if span == 0. || !(local+span).is_finite() { continue; }
                 n.source.prepare_clock(local,params);
                 let part = selector.preview(&n.source,child,params,local,span,clips);
-                if part >= 0. && part < span { delta = part/rate; }
+                if part.abs() < span.abs() { delta = part/rate; }
             }
             for (start,layer) in layers.iter().enumerate() {
                 if let Some(s) = &layer.gesture {

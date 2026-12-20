@@ -1149,6 +1149,36 @@ fn sequence_with_mode(player:bool,gated:bool,seed:Option<i32>,layered:bool,varia
 }
 
 #[test]
+fn reverse_parent_clock_splits_sequence_at_each_clip_endpoint() {
+    for player in [false,true] {
+        for layered in [false,true] {
+            for split in [false,true] {
+                let (lua,ctx)=sequence_layers(player,false,None,layered);
+                lua.load("if player then m.Speed=-1 else m:AdjustSpeed(-1) end").exec().unwrap();
+                if split {
+                    for _ in 0..12 { step(&lua,&ctx,0.125); }
+                } else {
+                    step(&lua,&ctx,1.5);
+                }
+                let check=|expected:f64| {
+                    let x=lua.load("return joint.Transform.X").eval::<f64>().unwrap();
+                    assert!((x-expected).abs()<0.001,"player={player} layered={layered} split={split}: {x} vs {expected}");
+                };
+                // A and B have finished. C starts at its far endpoint.
+                check(if layered {12.5} else {12.});
+                step(&lua,&ctx,0.25);
+                check(if layered {10.75} else {10.5});
+                if !player {
+                    let sched=lua.app_data_ref::<scheduler::SchedulerRef>().unwrap().clone();
+                    scheduler::step(&lua,&sched,std::time::Instant::now(),std::time::Duration::from_secs(1));
+                    assert_eq!(lua.load("return table.concat(edges,',')").eval::<String>().unwrap(),"A-,A+,B-,B+,C-");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn reverse_reset_keeps_origin_while_waiting_for_trigger() {
     for player in [false,true] {
         for layered in [false,true] {
@@ -1397,10 +1427,15 @@ fn sequence_node_crosses_clips_in_pin_order_and_holds_last_input() {
 
 #[test]
 fn priority_select_uses_pin_order_and_interrupt_gates() {
-    for (gate,split,fast,layered) in [("Always",false,false,false),("Trigger",false,false,false),
-        ("Finished",true,false,false),("Finished",false,false,false),("Finished",false,true,false),
-        ("Finished",false,true,true),("Trigger",false,false,true),
-        ("Finished",true,true,false),("Finished",true,true,true)] {
+    for (gate,split,fast,layered,reverse_parent) in [
+        ("Always",false,false,false,false),("Trigger",false,false,false,false),
+        ("Finished",true,false,false,false),("Finished",false,false,false,false),
+        ("Finished",false,true,false,false),("Finished",false,true,true,false),
+        ("Trigger",false,false,true,false),("Finished",true,true,false,false),
+        ("Finished",true,true,true,false),("Finished",true,false,false,true),
+        ("Finished",false,false,false,true),("Finished",false,true,false,true),
+        ("Finished",false,true,true,true),
+    ] {
         let (lua,ctx)=setup();
         lua.globals().set("layered",layered).unwrap();
         lua.globals().set("gate",gate).unwrap();
@@ -1463,6 +1498,13 @@ fn priority_select_uses_pin_order_and_interrupt_gates() {
             lua.load("assert(math.abs(joint.Transform.X-expected)<.001,gate..':'..tostring(joint.Transform.X))").exec().unwrap();
         };
         check(if fast {0.25} else {0.5},1.);
+        if reverse_parent {
+            lua.load("m:SetParameter('Jumping',true); m:AdjustSpeed(-1)").exec().unwrap();
+            // Walk rewinds to its origin, then Jump runs backward for .25.
+            if split { check(0.25,0.5); }
+            check(if fast || split {0.5} else {0.75},10.5);
+            continue;
+        }
         lua.load("m:SetParameter('Jumping',true)").exec().unwrap();
         if fast && split {
             lua.load("m:SetParameter('WalkRate',-2)").exec().unwrap();
