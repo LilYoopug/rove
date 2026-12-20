@@ -3967,6 +3967,13 @@ pub fn sync_actor_fork_with_lua(
     let wiring = super::audio_wiring::before_actor_sync(lua, actor_world);
     let lifecycle;
     let camera_before = super::camera::observe_actor(actor_world, root_world, &listened);
+    // Pure attribute journals have no hierarchy, property, or simulation
+    // events. Keep their row order, but avoid scanning them in every planner.
+    // An empty journal instead requests a full snapshot comparison.
+    let snapshot_only = journal.is_empty();
+    let attributes_only = !snapshot_only && journal.iter().all(|row| row["kind"] == "attribute");
+    let mut attribute_events = super::attribute_events::prepare_for_actor(lua, actor_world, journal, &listened);
+    let journal = if attributes_only { &[][..] } else { journal };
     let mut player_events = super::player_lifecycle::prepare(lua, actor_world, journal, None, None,
         &EarlyFields::default(), root_world.borrow().services.get("Players").map(String::as_str));
     let collection_service = actor_world.borrow().services.get("CollectionService").cloned();
@@ -3978,9 +3985,8 @@ pub fn sync_actor_fork_with_lua(
     } else {
         Default::default()
     };
-    let mut attribute_events = super::attribute_events::prepare_for_actor(lua, actor_world, journal, &listened);
     let mut hierarchy_events = super::hierarchy_events::prepare(lua, actor_world, journal, None)?;
-    if journal.is_empty() && !listened.is_empty() {
+    if snapshot_only && !listened.is_empty() {
         let actor = actor_world.borrow();
         let root = root_world.borrow();
         let previous = actor.actor_sync.as_ref().filter(|state| state.root_uid == root.uid);
@@ -4166,7 +4172,9 @@ pub fn sync_actor_fork_with_lua(
             super::curves::replay_events(lua, actor_world, row)?;
         }
     }
-    if journal.is_empty() {
+    if attributes_only {
+        attribute_events.publish_all(lua, actor_world)?;
+    } else if snapshot_only {
         collection_events.publish(lua, actor_world, 0)?;
         attribute_events.publish(lua, actor_world, 0)?;
         for id in hierarchy_events.publish(lua, actor_world, 0)? {

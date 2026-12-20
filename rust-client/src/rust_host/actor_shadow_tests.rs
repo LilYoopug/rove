@@ -1264,6 +1264,33 @@ fn actor_live_collections_follow_each_root_sync_without_a_frame() {
 }
 
 #[test]
+fn actor_attribute_batch_keeps_intermediate_changes_in_write_order() {
+    let (lua, root, alua, actor) = setup_worlds();
+    root.borrow_mut().effects.clear();
+    alua.load(r#"
+        events = ""
+        workspace.Part.AttributeChanged:Connect(function(key) events ..= key end)
+    "#).exec().unwrap();
+    lua.load(r#"
+        local p = workspace.Part
+        p:SetAttribute("Z", 1)
+        workspace:SetAttribute("Quiet", true)
+        p:SetAttribute("A", 2)
+        p:SetAttribute("Z", nil)
+        p:SetAttribute("B", 3)
+    "#).exec().unwrap();
+    let rows = actor_journal(&root);
+    assert_eq!(rows.len(), 5);
+    assert!(rows.iter().all(|row| row["kind"] == "attribute"));
+    world::sync_actor_fork_with_lua(&alua, &actor, &root, &rows).unwrap();
+    let queue = alua.app_data_ref::<scheduler::SchedulerRef>().unwrap().clone();
+    let step = scheduler::step(&alua, &queue, Instant::now(), Duration::from_secs(1));
+    assert!(step.errors.is_empty(), "{:?}", step.errors);
+    assert_eq!(alua.globals().get::<String>("events").unwrap(), "ZAZB");
+    alua.load("assert(workspace:GetAttribute('Quiet') and workspace.Part:GetAttribute('Z') == nil)").exec().unwrap();
+}
+
+#[test]
 fn actor_attribute_collection_tracks_unobserved_parts() {
     let (lua, root, alua, actor) = setup_worlds();
     alua.load(r#"
