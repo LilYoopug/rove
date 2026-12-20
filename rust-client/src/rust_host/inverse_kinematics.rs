@@ -704,12 +704,72 @@ fn positions(nodes: &[Pose], target: Point, pole: Option<Point>) -> Vec<Point> {
     points
 }
 
+struct Shoulder {
+    base: Pose,
+    cone: Option<f64>,
+    twist: Option<(f64, f64)>,
+}
+
+impl Shoulder {
+    // Rotating about the shoulder-to-wrist line preserves the endpoint.
+    // In socket coordinates q(t) = q*cos(t/2) + p*sin(t/2). Swing depends
+    // on w²+x², while twist is twice atan2(x,w). The closest legal swivel
+    // to the preferred pole is either zero or one of the limit crossings.
+    fn swivel(&self, pose: &mut Pose, axis: Point) -> Option<f64> {
+        if self.cone.is_none() && self.twist.is_none() { return Some(0.); }
+        let inverse = inv(&self.base);
+        let local = mul(&inverse, pose);
+        let [x,y,z,w] = cframe::matrix_quat(local.rotation).ok()?;
+        let row = |i| dot(axis, [inverse.rotation[i],inverse.rotation[i+1],inverse.rotation[i+2]]);
+        // Model frames carry f32 roundoff. The half-angle coefficients
+        // need a unit axis, especially when zero swing requires w²+x²=1.
+        let [u,v,r] = unit([row(0),row(3),row(6)], [1.,0.,0.]);
+        let px = u*w + v*z - r*y;
+        let pw = -u*x - v*y - r*z;
+        let min = self.cone.map_or(0., |limit| (limit*0.5).cos().powi(2));
+        let legal = |angle: f64| {
+            let (s,c) = (angle*0.5).sin_cos();
+            let (a,b) = (x*c + px*s, w*c + pw*s);
+            if a*a + b*b < min - 1e-8 { return false; }
+            self.twist.is_none_or(|(lo,hi)| {
+                let twist = (2.*a*b).atan2(b*b-a*a);
+                twist >= lo - EPS && twist <= hi + EPS
+            })
+        };
+        if legal(0.) { return Some(0.); }
+        let mut best = f64::INFINITY;
+        let mut check = |t: f64| {
+            let t = t.sin().atan2(t.cos());
+            if t.abs() < best.abs() && legal(t) { best = t; }
+        };
+        if self.cone.is_some() {
+            let (a,b) = (x*x+w*w, px*px+pw*pw);
+            let (c,s) = ((a-b)*0.5, x*px+w*pw);
+            let phase = s.atan2(c);
+            let width = ((min-(a+b)*0.5)/c.hypot(s).max(EPS)).clamp(-1.,1.).acos();
+            check(phase-width);
+            check(phase+width);
+        }
+        if let Some((lo,hi)) = self.twist {
+            for stop in [lo,hi] {
+                let (s,c) = (stop*0.5).sin_cos();
+                check(2.*(w*s-x*c).atan2(px*c-pw*s));
+            }
+        }
+        if !best.is_finite() { return None; }
+        let (s,c) = (best*0.5).sin_cos();
+        let rotation = Pose::new([0.;3], cframe::quat_matrix([axis[0]*s,axis[1]*s,axis[2]*s,c]));
+        pose.rotation = mul(&rotation, pose).rotation;
+        Some(best.abs())
+    }
+}
+
 // With a free shoulder the elbow angle determines reach. In the hinge
 // frame the wrist travels on a circle around X, so squared reach is
 // constant + cosine*cos(angle) + sine*sin(angle). Check both solutions
 // and the allowed endpoints before orienting the arm toward the target.
 fn hinged_reach(nodes: &mut [Pose], a: &Pose, b: &Pose, wrist: &Segment<'_>,
-    bounds: (f64, f64), goal: Point, pole: Option<Point>) {
+    bounds: (f64, f64), goal: Point, pole: Option<Point>, socket: Option<&Shoulder>) {
     let origin = nodes[0].position;
     let target = sub(goal, origin);
     let radius = length(target);
@@ -727,6 +787,7 @@ fn hinged_reach(nodes: &mut [Pose], a: &Pose, b: &Pose, wrist: &Segment<'_>,
     let hint = sub(pole.unwrap_or(nodes[1].position), origin);
     let axis = unit(target, [1.,0.,0.]);
     let mut best_turn = f64::INFINITY;
+    let mut best_roll = f64::INFINITY;
     let initial = nodes[0].clone();
     for t in [lo, hi, phase-angle, phase+angle] {
         let t = if t.abs() > std::f64::consts::PI { t.sin().atan2(t.cos()) } else { t };
@@ -755,9 +816,15 @@ fn hinged_reach(nodes: &mut [Pose], a: &Pose, b: &Pose, wrist: &Segment<'_>,
             let rotation = Pose::new([0.;3], cframe::quat_matrix([x*s,y*s,z*s,c]));
             shoulder.rotation = mul(&rotation,&shoulder).rotation;
         }
+        let roll = if let Some(socket) = socket {
+            let Some(roll) = socket.swivel(&mut shoulder,axis) else { continue };
+            roll
+        } else { 0. };
         let cost = shoulder.rotation.iter().zip(initial.rotation)
             .map(|(x,y)| (x-y)*(x-y)).sum::<f64>();
-        if error >= best-1e-6 && cost >= best_turn { continue; }
+        if error >= best-1e-6 && (roll > best_roll+EPS ||
+            (roll >= best_roll-EPS && cost >= best_turn)) { continue; }
+        best_roll = roll;
         best = error;
         best_turn = cost;
         nodes[0] = shoulder;
@@ -926,7 +993,7 @@ impl Chain<'_> {
                     .unwrap_or((-std::f64::consts::PI, std::f64::consts::PI));
                 let pin = step(goal, offset, 1.);
                 match limits.get(&0) {
-                    None => hinged_reach(nodes, a, b, wrist, bounds, pin, pole),
+                    None => hinged_reach(nodes, a, b, wrist, bounds, pin, pole, None),
                     Some((root_id, true, fixed, moving)) => {
                         let parent = mul(&self.nodes[0], &inv(&self.root_joint.as_ref().unwrap().relative()));
                         let shoulder = Socket::ik_hinge_limits(ctx, root_id)
@@ -934,7 +1001,18 @@ impl Chain<'_> {
                         two_hinge_reach(nodes, &mul(&parent, fixed), moving, a, b, wrist,
                             [shoulder, bounds], pin, pole);
                     }
-                    _ => {}
+                    Some((root_id, false, fixed, moving)) => {
+                        let parent = mul(&self.nodes[0], &inv(&self.root_joint.as_ref().unwrap().relative()));
+                        let (cone, twist) = Socket::ik_ball_limits(ctx, root_id);
+                        let socket = Shoulder { base: mul(&parent, fixed), cone, twist };
+                        // Solve about the joint pin rather than the part center.
+                        let local = inv(moving);
+                        let mut candidate = [mul(&nodes[0], moving), nodes[1].clone(), nodes[2].clone()];
+                        candidate[0].position = socket.base.position;
+                        hinged_reach(&mut candidate, &mul(&local, a), b, wrist, bounds, pin, pole, Some(&socket));
+                        nodes[0] = mul(&candidate[0], &local);
+                        nodes[1..].clone_from_slice(&candidate[1..]);
+                    }
                 }
             }
         }

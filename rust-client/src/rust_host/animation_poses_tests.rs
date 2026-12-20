@@ -4186,6 +4186,61 @@ fn ik_two_hinges_choose_the_reachable_branch_and_nearest_stop() {
 }
 
 #[test]
+fn ik_ball_shoulder_rolls_inside_cone_and_twist_to_reach_with_hinged_elbow() {
+    let (lua, ctx) = setup();
+    lua.load(IK_RIG).exec().unwrap();
+    lua.load(r#"
+        local torso=Instance.new("Part",rig)
+        torso.Anchored=true
+        torso.CFrame=CFrame.new(3,1,2)*CFrame.Angles(.2,.4,.6)
+        shoulder=Instance.new("Motor6D",torso)
+        shoulder.Part0=torso; shoulder.Part1=root
+        shoulder.C0=CFrame.new(0,1,0)
+        shoulder.C1=CFrame.new(-1,0,0)
+        local function connect(h,m,axis)
+            local a=Instance.new("Attachment",m.Part0)
+            local b=Instance.new("Attachment",m.Part1)
+            a.CFrame=m.C0*axis; b.CFrame=m.C1*axis
+            h.Attachment0=a; h.Attachment1=b
+        end
+        ball=Instance.new("BallSocketConstraint",root)
+        connect(ball,shoulder,CFrame.identity)
+        local elbow=Instance.new("HingeConstraint",arm)
+        connect(elbow,joint,CFrame.Angles(0,-math.pi/2,0))
+        elbow.LimitsEnabled=true; elbow.LowerAngle=0; elbow.UpperAngle=120
+        base=torso.CFrame*shoulder.C0
+        ik.Enabled=true
+        ik.Type=Enum.IKControlType.Transform
+        function aim(twist)
+            goal.CFrame=base*CFrame.Angles(math.rad(twist),0,0)*CFrame.new(5,3,0)
+            pole.Position=base:PointToWorldSpace(Vector3.new(-1,4,0))
+        end
+        aim(0)
+    "#).exec().unwrap();
+    for edit in [
+        "",
+        "ball.LimitsEnabled=true;ball.UpperAngle=20",
+        "ball.TwistLimitsEnabled=true;ball.TwistLowerAngle=-5;ball.TwistUpperAngle=5",
+        "aim(35); ball.TwistUpperAngle=35;ball.TwistLowerAngle=35",
+        "ball.UpperAngle=0",
+    ] {
+        lua.load(edit).exec().unwrap();
+        step(&lua, &ctx, 0.02);
+        movement::flush_joint_poses(&lua, &ctx).unwrap();
+        lua.load(r#"
+            assert(hand.Position:FuzzyEq(goal.Position,.001),"cone "..ball.UpperAngle..": "..tostring(hand.Position).." vs "..tostring(goal.Position))
+            assert(ik:GetNodeWorldCFrame(3).Position:FuzzyEq(goal.Position,.001))
+            assert(hand.CFrame.UpVector:FuzzyEq(goal.CFrame.UpVector,.001))
+            assert(joint.Transform.RightVector:FuzzyEq(Vector3.yAxis,.001))
+            for _,m in {shoulder,joint,wrist} do assert(m.Transform.Position.Magnitude<.001) end
+            if ball.LimitsEnabled then
+                assert(shoulder.Transform.RightVector.X>=math.cos(math.rad(ball.UpperAngle))-.001)
+            end
+        "#).exec().unwrap();
+    }
+}
+
+#[test]
 fn ik_free_shoulder_recovers_reach_with_a_one_sided_elbow() {
     let (lua, ctx) = setup();
     lua.load(IK_RIG).exec().unwrap();
