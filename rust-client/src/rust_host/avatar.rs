@@ -184,7 +184,7 @@ fn load(lua: &Lua, ctx: &WorldRef) -> mlua::Result<mlua::Table> {
         rebuild_appearance,
     ))
 }
-fn getter(lua: &Lua, ctx: &WorldRef, _: &str, name: &str) -> mlua::Result<Option<Value>> {
+fn library(lua: &Lua, ctx: &WorldRef) -> mlua::Result<mlua::Table> {
     const SLOT: &str = "Rove.Appearance";
     let library = match lua.named_registry_value::<Option<mlua::Table>>(SLOT)? {
         Some(v) => v,
@@ -194,7 +194,23 @@ fn getter(lua: &Lua, ctx: &WorldRef, _: &str, name: &str) -> mlua::Result<Option
             v
         }
     };
-    Ok(Some(Value::Function(library.get(name)?)))
+    Ok(library)
+}
+
+fn getter(lua: &Lua, ctx: &WorldRef, _: &str, name: &str) -> mlua::Result<Option<Value>> {
+    Ok(Some(Value::Function(library(lua, ctx)?.get(name)?)))
+}
+
+pub(super) fn chat_emote(lua: &Lua, ctx: &WorldRef, name: &str) -> mlua::Result<()> {
+    let Some(player) = super::services::live_local_player(&ctx.borrow()).map(str::to_owned)
+        else { return Ok(()) };
+    let Some(character) = world::get_property(ctx, &player, "Character").ok()
+        .and_then(|v| world::ref_id(&v)) else { return Ok(()) };
+    let Some(humanoid) = ctx.borrow().first_child_of_class(&character, "Humanoid")
+        else { return Ok(()) };
+    library(lua, ctx)?.get::<Function>("chatEmote")?.call((
+        world::instance(lua, ctx, &player)?, world::instance(lua, ctx, &humanoid)?, name,
+    ))
 }
 
 const LAYERED_MODE: &str = "LoadCharacterLayeredClothing";

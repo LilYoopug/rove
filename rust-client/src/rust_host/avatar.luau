@@ -460,7 +460,7 @@ M.ApplyDescription=M.ApplyDescriptionAsync
 M.ApplyDescriptionResetAsync=change(true)
 M.ApplyDescriptionReset=M.ApplyDescriptionResetAsync
 
-local function emote(h,name)
+local function emote(h,name,owner)
     assertInstance(h,"Humanoid")
     assert(type(name)=="string","Expected emote name")
     local description=h:FindFirstChildOfClass("HumanoidDescription")
@@ -478,6 +478,7 @@ local function emote(h,name)
         local ready=animationReady(uri)
         while ready==nil and task and coroutine.isyieldable() and elapsed<30 do
             elapsed+=task.wait(0.05)
+            if owner and owner.Character~=h.Parent then return false end
             if description.Parent~=h or not h:IsDescendantOf(game) then return false end
             ready=animationReady(uri)
         end
@@ -496,7 +497,32 @@ local function emote(h,name)
     end
     return false
 end
-M.PlayEmoteAsync=emote
-M.PlayEmote=emote
+function M.PlayEmoteAsync(h,name)
+    return emote(h,name,nil)
+end
+M.PlayEmote=M.PlayEmoteAsync
+
+-- Chat should not hold up SendAsync while the clip is downloading.
+function M.chatEmote(player,h,query)
+    local description=h:FindFirstChildOfClass("HumanoidDescription")
+    if not description then return end
+    local names=description:GetEmotes()
+    local name=names[query] and query
+    if not name then
+        local lower=string.lower(query)
+        for candidate in pairs(names) do
+            if string.lower(candidate)==lower then
+                if name then return end
+                name=candidate
+            end
+        end
+    end
+    if not name then return end
+    task.defer(function()
+        if not h.Parent or player.Character~=h.Parent or not h:IsDescendantOf(game) then return end
+        if description.Parent~=h or not description:GetEmotes()[name] then return end
+        emote(h,name,player)
+    end)
+end
 return M
 end
