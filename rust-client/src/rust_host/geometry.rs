@@ -1319,7 +1319,7 @@ pub(super) fn collision_half(half: [f64; 3], shape: i64) -> [f64; 3] {
 
 // Intersect the open barrel and the two outward half-ellipsoids. Both
 // roots matter when the ray starts inside or crosses a cap's hidden half.
-fn ray_capsule(o: [f64; 3], d: [f64; 3], half: [f64; 3], limit: f64) -> Option<(f64, [f64; 3])> {
+pub(crate) fn ray_capsule(o: [f64; 3], d: [f64; 3], half: [f64; 3], limit: f64) -> Option<(f64, [f64; 3])> {
     let (cap, span) = part_mass_properties::capsule_dimensions(scale3(half, 2.));
     let radii = [half[0], cap, half[2]];
     if span == 0. {

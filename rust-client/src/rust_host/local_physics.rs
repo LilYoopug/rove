@@ -84,6 +84,7 @@ mod summaries;
 mod precise;
 #[path = "physics_round.rs"]
 mod round;
+pub(crate) use round::surface_distance as primitive_surface_distance;
 #[path = "physics_spin.rs"]
 mod spin;
 pub(crate) fn owned_compound_patch(a:&geometry::PosedPrimitive,b:&geometry::PosedPrimitive,

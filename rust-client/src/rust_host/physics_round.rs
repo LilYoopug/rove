@@ -130,7 +130,7 @@ fn inside_capsule(p: [f64; 3], r: [f64; 3], barrel: bool) -> ([f64; 3], f64) {
     (normal, dot3(gap, normal))
 }
 
-pub(super) fn surface_distance(delta: [f64; 3], rot: &[f64; 9], h: [f64; 3], shape: u8) -> ([f64; 3], f64) {
+pub(crate) fn surface_distance(delta: [f64; 3], rot: &[f64; 9], h: [f64; 3], shape: u8) -> ([f64; 3], f64) {
     if shape == 0 {
         // Ball collision geometry uses the inscribed sphere regardless
         // of orientation. At the center all radial directions tie.
