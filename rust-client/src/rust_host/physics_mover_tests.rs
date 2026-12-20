@@ -7749,6 +7749,68 @@ fn loads_follow_active_endpoint_modes_not_just_socket_ids() {
 }
 
 #[test]
+fn received_weld_release_cannot_restore_loads_between_steps() {
+    let (lua, ctx, _) = tests::setup_world(Vec::new());
+    lua.load(r#"
+        workspace.Gravity=0
+        local function part(x)
+            local p=Instance.new("Part",workspace)
+            p.Position=Vector3.new(x,50,0)
+            p.CanCollide=false
+            return p,Instance.new("Attachment",p)
+        end
+        local p,a=part(0)
+        local q,b=part(10)
+        local mid=part(5)
+        local fixed=Instance.new("WeldConstraint",workspace)
+        fixed.Part0,fixed.Part1=p,mid
+        link=Instance.new("WeldConstraint",workspace)
+        link.Enabled=false
+        link.Part0,link.Part1=mid,q
+        line=Instance.new("LineForce",workspace)
+        line.Attachment0,line.Attachment1=a,b
+        line.Magnitude=50
+        line.ReactionForceEnabled=true
+        push=Instance.new("VectorForce",p)
+        push.Attachment0,push.Attachment1=a,b
+        push.RelativeTo=Enum.ActuatorRelativeTo.Attachment1
+        push.Force=Vector3.yAxis*5
+        function check(expected)
+            for side=0,1 do
+                assert(math.abs(line:GetDebugAppliedForce(side).Magnitude-expected)<.001,"old load")
+            end
+            assert(math.abs(push:GetDebugAppliedForce(0).Magnitude-5)<.001,"direction-only load")
+        end
+        workspace:StepPhysics(1/60)
+        check(50)
+    "#).exec().unwrap();
+    let link = world::instance_id(&lua.globals().get::<Value>("link").unwrap()).unwrap();
+    let set = |enabled: bool| {
+        let sequence = ctx.borrow().sequence + 1;
+        world::apply_delta_with_lua(&lua, &ctx, &json!({
+            "version":1,"delta":true,"sequence":sequence,"actions":[
+                {"kind":"set_property","id":link,"sequence":sequence,"property":"Enabled","value":enabled}
+            ]
+        }),None).unwrap();
+    };
+    set(false);
+    lua.load("check(50)").exec().unwrap();
+    let start = ctx.borrow().sequence;
+    assert!(world::apply_delta_with_lua(&lua,&ctx,&json!({
+        "version":1,"delta":true,"sequence":start+2,"actions":[
+            {"kind":"set","id":link,"sequence":start+1,"fields":{"Enabled":true}},
+            {"kind":"set","id":link,"sequence":start+2,"fields":{"archivable":123}}
+        ]
+    }),None).is_err());
+    lua.load("assert(not link.Enabled); check(50)").exec().unwrap();
+    set(true);
+    lua.load("assert(link.Enabled)").exec().unwrap();
+    set(false);
+    lua.load("check(0)").exec().unwrap();
+    lua.load("workspace:StepPhysics(1/60); check(50)").exec().unwrap();
+}
+
+#[test]
 fn internal_welds_retire_loads_without_erasing_direction_only_forces() {
     run(r#"
         local q,b=body(10)

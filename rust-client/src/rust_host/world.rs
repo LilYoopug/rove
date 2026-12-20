@@ -3239,6 +3239,7 @@ pub fn apply_delta_with_lua(
                 && super::signals::has_instance_signals(lua, ctx, id)).then_some(id)
         }).collect::<std::collections::HashSet<_>>()
     };
+    let prior_joint_revision = ctx.borrow().joint_topology_revision;
     ctx.borrow_mut()
         .apply_delta_collecting_services(delta, shared, &mut adopted)
         .map_err(mlua::Error::RuntimeError)?;
@@ -3256,6 +3257,11 @@ pub fn apply_delta_with_lua(
     adopted.retain(|id| !ctx.borrow().nodes.live_parent_str(id)
         .is_some_and(|p| hierarchy_events.finish_service_move(id, &p)));
     super::frame_phases::local_physics::received_bindings(lua, ctx, actions, starting_sequence, &hierarchy_events);
+    // Another receipt can split these assemblies before any solver step or
+    // getter. Retire internal readings at commit, never on rejected updates.
+    if ctx.borrow().joint_topology_revision != prior_joint_revision {
+        super::frame_phases::local_physics::rigid_joined(lua, ctx);
+    }
     if let Some(receipt) = collision {
         receipt.commit(lua,ctx,&mut property_events)?;
     }
