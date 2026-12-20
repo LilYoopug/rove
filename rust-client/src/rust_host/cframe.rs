@@ -755,7 +755,7 @@ fn order_value(args: &MultiValue, index: usize) -> mlua::Result<usize> {
 /// eps when that overflows; NaN passes), then |A^T B - I|_F / sqrt(2) <= eps
 /// in float32 (the server build divides by sqrtf(2), not the 1.4142 of the
 /// Mac client; probed at eps-sized rotations).
-fn fuzzy_eq(a: &CFrameValue, b: &CFrameValue, eps: f32) -> bool {
+pub(super) fn fuzzy_eq(a: &CFrameValue, b: &CFrameValue, eps: f32) -> bool {
     for i in 0..3 {
         let (x, y) = (a.position[i] as f32, b.position[i] as f32);
         if x != y {
