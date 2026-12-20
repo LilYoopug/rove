@@ -22,14 +22,25 @@ fn scaling_nested_models_only_notifies_changed_dimensions() {
         watch(mesh, "Offset")
         watch(p, "AssemblyLinearVelocity")
         watch(p, "Size")
+        watch(p, "CFrame")
+        watch(p, "Orientation")
+        watch(p, "Rotation")
+        watch(p, "Position")
+        moves = 0
+        m.A:GetPropertyChangedSignal("Position"):Connect(function() moves += 1 end)
+        watch(m.A, "Orientation")
+        watch(m.A, "Rotation")
         size = p.Size
         m:ScaleTo(2)
     "#).exec().unwrap();
     step();
     lua.load(r#"
         assert(child:GetScale() == 2 and p.Size == size * 2)
+        assert(moves == 1 and workspace.Mover.A.Position.X == -4)
         assert(changed.Size == 1, tostring(changed.Size))
-        assert(not changed.Position, "stationary socket moved")
+        assert(not changed.CFrame, "pivot part changed frame")
+        assert(not changed.Orientation and not changed.Rotation, "pivot part rotated")
+        assert(not changed.Position, "stationary part or socket moved")
         assert(not changed.Offset, "centered mesh moved")
         assert(not changed.AssemblyLinearVelocity, "stationary part accelerated")
         socket.Position = Vector3.xAxis
@@ -40,8 +51,10 @@ fn scaling_nested_models_only_notifies_changed_dimensions() {
     step();
     lua.load(r#"
         assert(child:GetScale() == 1 and p.Size == size)
+        assert(moves == 2 and workspace.Mover.A.Position.X == -2)
         assert(socket.Position == Vector3.xAxis * .5 and mesh.Offset == Vector3.yAxis * .5)
         assert(changed.Position == 1 and changed.Offset == 1 and changed.Size == 1)
+        assert(not changed.CFrame and not changed.Orientation and not changed.Rotation)
     "#).exec().unwrap();
 }
 
