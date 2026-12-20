@@ -3227,6 +3227,46 @@ fn detached_motor_velocity_resolves_bone_and_body_constraint_ancestors() {
 }
 
 #[test]
+fn repeated_limb_names_do_not_couple_unrelated_velocity_clocks() {
+    let (lua,ctx)=setup();
+    lua.load(r#"
+        other=load("other")
+        local function branch(name)
+            local side=Instance.new("Part",rig)
+            side.Name=name
+            local limb=Instance.new("Part",rig)
+            limb.Name="Arm"
+            local elbow=Instance.new("Motor6D",rig)
+            elbow.Part0,elbow.Part1=side,limb
+            local hand=Instance.new("Part",rig)
+            hand.Name="Hand"
+            local wrist=Instance.new("Motor6D")
+            wrist.Part0,wrist.Part1=limb,hand
+            return wrist,hand
+        end
+        l,a=branch("Left")
+        r,b=branch("Right")
+    "#).exec().unwrap();
+    for (name,side) in [("test","Left"),("other","Right")] {
+        let mut data=clip(2.);
+        for (i,frame) in data["keyframes"].as_array_mut().unwrap().iter_mut().enumerate() {
+            frame["poses"]=json!([pose(&[side,"Arm","Hand"],4.*i as f64)]);
+        }
+        complete(&lua,name,data);
+    }
+    lua.load("track:Play(0);other:Play(0)").exec().unwrap();
+    step(&lua,&ctx,1.);
+    lua.load(r#"
+        other:AdjustWeight(0,1e-14)
+        for _,list in {{l,r},{r,l},{l}} do
+            animator:ApplyJointVelocities(list)
+            assert(math.abs(a.AssemblyLinearVelocity.X-2)<.001,tostring(a.AssemblyLinearVelocity))
+            assert(math.abs(b.AssemblyLinearVelocity.X/2e14+1)<.001,tostring(b.AssemblyLinearVelocity))
+        end
+    "#).exec().unwrap();
+}
+
+#[test]
 fn separated_motors_match_specific_ancestor_paths() {
     let (lua,ctx)=setup();
     let mut data=clip(2.);
