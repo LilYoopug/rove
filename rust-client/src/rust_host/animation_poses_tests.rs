@@ -689,6 +689,24 @@ fn graph_space_conversions_update_locomotion_when_facing_changes() {
 }
 
 #[test]
+fn graph_face_parameter_guides_directional_blend() {
+    for player in [false, true] {
+        let (lua, ctx) = setup();
+        start_blend_expression(&lua, player,
+            "local axis=Vector3.FromAxis(Enum.Axis.Z) return Vector3.FromNormalId(Mode):Dot(axis)*.5+.5");
+        step(&lua, &ctx, 0.);
+        for (name, x) in [("Idle", 0.), ("Walk", 4.), ("Run", 12.)] {
+            complete(&lua, name, clip(x));
+        }
+        for (face, x) in [("Enum.NormalId.Back", 6), ("'Front'", 0), ("Enum.NormalId.Top", 2)] {
+            lua.load(format!("movement:SetParameter('Mode',{face})")).exec().unwrap();
+            step(&lua, &ctx, 1.);
+            lua.load(format!("assert(joint.Transform.X=={x},\"{face}: \"..joint.Transform.X)")).exec().unwrap();
+        }
+    }
+}
+
+#[test]
 fn graph_enum_blend_tracks_typed_overrides_and_defaults() {
     for player in [false, true] {
         let (lua, ctx) = setup();

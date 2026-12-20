@@ -62,11 +62,21 @@ fn graph_rotation_orders_match_luau() {
 #[test]
 fn graph_cframe_math_matches_luau() {
     let lua = Lua::new();
+    enums::install(&lua).unwrap();
     crate::rust_host::cframe::install(&lua).unwrap();
     crate::rust_host::numeric::install(&lua).unwrap();
     let defaults = serde_json::Map::new();
     for expression in [
         "CFrame.identity.LookVector.Z",
+        "Vector3.FromAxis(Enum.Axis.X).X",
+        "Vector3.fromAxis('Top').Y",
+        "Vector3.FromAxis(2.9).Z",
+        "Vector3.FromNormalId(Enum.NormalId.Front).Z",
+        "Vector3.fromNormalId('le'..'ft').X",
+        "Vector3.FromNormalId(4).Y",
+        "Vector3.max(Vector3.zero,Vector3.new(-1,2),Vector3.new(4)).Magnitude",
+        "Vector3.min(CFrame.identity:PointToWorldSpace(Vector3.one,-Vector3.xAxis)).X",
+        "Vector3.max(Vector3.new(1,2,3)).Z",
         "if CFrame.identity:FuzzyEq(CFrame.new(.000009,0,0)) then 1 else 0",
         "if CFrame.new(1000,0,0):FuzzyEq(CFrame.new(1001,0,0),-.001) then 1 else 0",
         "if CFrame.identity:FuzzyEq(CFrame.Angles(0,.0101,0),.01) then 1 else 0",
@@ -163,6 +173,13 @@ fn vector_graph_inputs_support_components_and_arithmetic() {
     }
     for bad in [
         "Move.R",
+        "Vector3.FromAxis(Enum.NormalId.Right).X",
+        "Vector3.FromNormalId(Enum.Axis.X).X",
+        "Vector3.FromAxis(3).X",
+        "Vector3.FromNormalId('Bad').X",
+        "Vector3.min(Stick).X",
+        "Vector3.max(Move,Stick).X",
+        "Vector3.min().X",
         "Stick.Z",
         "(Move + Stick).X",
         "Vector3.zero.Unit.X",
@@ -447,6 +464,8 @@ enum Op {
     Orthonormalize,
     Drop(usize),
     VectorCall(VectorMethod, usize),
+    Direction(&'static str),
+    VectorLimit(bool, usize),
     Space { kind: Space, invert: bool, count: usize, width: usize },
     Frame(FrameCtor, usize),
     Tuple(Tuple),
@@ -527,6 +546,27 @@ impl Parser<'_> {
     }
 
     fn constructor(&mut self, kind: Kind, depth: usize) -> Option<()> {
+        if kind == Kind::V3 {
+            let direction = if self.keyword("FromAxis") || self.keyword("fromAxis") {
+                Some("Axis")
+            } else if self.keyword("FromNormalId") || self.keyword("fromNormalId") {
+                Some("NormalId")
+            } else { None };
+            if let Some(name) = direction {
+                let count = self.arguments(depth)?;
+                if count == 0 { return None; }
+                if count > 1 { self.code.push(Op::Drop(count - 1)); }
+                self.code.push(Op::Direction(name));
+                return Some(());
+            }
+            let maximum = self.keyword("max");
+            if maximum || self.keyword("min") {
+                let count = self.arguments(depth)?;
+                if count == 0 { return None; }
+                self.code.push(Op::VectorLimit(maximum, count));
+                return Some(());
+            }
+        }
         let rgb = kind == Kind::Color && self.keyword("fromRGB");
         if rgb || self.keyword("new") {
             let count = self.arguments(depth)?;
@@ -534,7 +574,10 @@ impl Parser<'_> {
                 self.code.push(Op::Tuple(Tuple(kind, [0.; 3])));
                 return Some(());
             }
-            if count != kind.len() { return None; }
+            if kind == Kind::V3 {
+                if count > 3 { self.code.push(Op::Drop(count - 3)); }
+                self.code.extend((count..3).map(|_| Op::Number(0.)));
+            } else if count != kind.len() { return None; }
             self.code.push(Op::Construct(kind, rgb));
         } else {
             if kind == Kind::Color {
@@ -1267,6 +1310,33 @@ impl Formula {
                     continue;
                 }
                 Op::Tuple(v) => Components(*v),
+                Op::Direction(kind) => {
+                    n = n.checked_sub(1)?;
+                    let by_name = |bytes: &[u8]| enums::cast_enum_name(kind, std::str::from_utf8(bytes).ok()?);
+                    let index = match &stack[n] {
+                        EnumItem(ty, _, value) if ty == kind => *value,
+                        Num(value) => value.trunc() as i32,
+                        Text(bytes) => by_name(bytes)?,
+                        Joined(bytes) => by_name(bytes)?,
+                        RuntimeText(text) => by_name(&text.as_bytes())?,
+                        _ => return None,
+                    };
+                    let limit = if *kind == "Axis" { 3 } else { 6 };
+                    if !(0..limit).contains(&index) { return None; }
+                    let mut v = [0.; 3];
+                    v[index as usize % 3] = if index < 3 { 1. } else { -1. };
+                    Components(Tuple(Kind::V3, v))
+                }
+                Op::VectorLimit(maximum, count) => {
+                    n = n.checked_sub(*count)?;
+                    let Components(Tuple(Kind::V3, mut result)) = stack[n] else { return None };
+                    let pick = if *maximum { f32::max } else { f32::min };
+                    for arg in &stack[n + 1..n + count] {
+                        let Components(Tuple(Kind::V3, v)) = arg else { return None };
+                        for i in 0..3 { result[i] = pick(result[i], v[i]); }
+                    }
+                    Components(Tuple(Kind::V3, result))
+                }
                 Op::VectorCall(method, count) => {
                     n = n.checked_sub(*count + 1)?;
                     let args = &stack[n + 1..n + 1 + count];
