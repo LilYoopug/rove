@@ -611,13 +611,7 @@ pub(super) fn prepare_for_actor<'a>(
     if !actions.iter().any(relevant) {
         return Receipt::default();
     }
-    let previous = ctx.borrow().sequence;
     prepare_where(lua, ctx, actions, None, &Default::default(), |action| {
-        // Peer writes have no sequence. Replaying a received batch, though,
-        // must not repeat intermediate changes such as a CanTouch teardown.
-        if action["sequence"].as_u64().is_some_and(|seq| seq <= previous) {
-            return false;
-        }
         !relevant(action)
             || action["id"].as_str().is_some_and(|id| listened.contains(id))
             || any_field_key(action, |key| ENGINE_OBSERVED_KEYS.contains(&key) || matrix_field(key))

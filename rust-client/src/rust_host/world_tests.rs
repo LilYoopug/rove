@@ -1516,6 +1516,50 @@ fn actor_snapshot_properties_publish_final_values_and_skip_unchanged_keys() -> m
 }
 
 #[test]
+fn actor_overlapping_journals_publish_only_new_events() -> mlua::Result<()> {
+    let root = fixture();
+    root.borrow_mut().apply_delta(&json!({"version":1,"delta":true,"sequence":5,
+        "services":{"CollectionService":"cs"},"actions":[
+            {"kind":"create","sequence":4,"node":{"id":"cs","class_name":"CollectionService","parent":"game"}},
+            {"kind":"create","sequence":5,"node":{"id":"folder","class_name":"Folder","parent":"ws"}}
+        ]}),None).unwrap();
+    let actor = Rc::new(RefCell::new(root.borrow().fork_for_actor("worker")));
+    let lua = Lua::new();
+    let queue = Rc::new(RefCell::new(super::scheduler::Scheduler::new()));
+    super::scheduler::install(&lua,&queue)?;
+    super::install_bindings(&lua,&actor)?;
+    lua.load(r#"
+        local p = workspace.Part
+        local cs = game:GetService("CollectionService")
+        events = ""
+        p.AttributeChanged:Connect(function() events ..= "A" end)
+        p.AncestryChanged:Connect(function() events ..= "P" end)
+        cs:GetInstanceAddedSignal("watch"):Connect(function() events ..= "+" end)
+        cs:GetInstanceRemovedSignal("watch"):Connect(function() events ..= "-" end)
+    "#).exec()?;
+    let rows = [
+        json!({"sequence":6,"kind":"set","id":"p","fields":{},"attribute_snapshot":{"attributes_known":true,"attributes":{"Score":1}}}),
+        json!({"sequence":7,"kind":"set_tags","id":"p","tags":["watch"]}),
+        json!({"sequence":8,"kind":"set","id":"p","fields":{"Parent":{"$ref":"folder"}}}),
+        json!({"sequence":9,"kind":"set","id":"p","fields":{},"attribute_snapshot":{"attributes_known":true,"attributes":{"Score":2}}}),
+        json!({"sequence":10,"kind":"set_tags","id":"p","tags":[]}),
+        json!({"sequence":11,"kind":"set","id":"p","fields":{"Parent":{"$ref":"ws"}}}),
+        json!({"sequence":12,"kind":"set_tags","id":"p","tags":["watch"]}),
+    ];
+    for (start,end,expected) in [(0,6,"A+PA-P"),(6,7,"A+PA-P+"),(7,7,"A+PA-P+")] {
+        if start < end {
+            root.borrow_mut().apply_delta(&json!({"version":1,"delta":true,"sequence":5+end,
+                "actions":&rows[start..end]}),None).unwrap();
+        }
+        super::world::sync_actor_fork_with_lua(&lua,&actor,&root,&rows[..end])?;
+        let step = super::scheduler::step(&lua,&queue,std::time::Instant::now(),std::time::Duration::from_secs(1));
+        assert!(step.errors.is_empty(),"{:?}",step.errors);
+        assert_eq!(lua.globals().get::<String>("events")?,expected,"start={start}");
+    }
+    Ok(())
+}
+
+#[test]
 fn actor_snapshot_tags_follow_tree_membership_and_tag_edits() -> mlua::Result<()> {
     let root = fixture();
     root.borrow_mut().apply_delta(&json!({"version":1,"delta":true,"sequence":6,

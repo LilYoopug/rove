@@ -3946,6 +3946,21 @@ pub fn sync_actor_fork_with_lua(
     root_world: &WorldRef,
     journal: &[Json],
 ) -> mlua::Result<()> {
+    // Filter once before planning any events so all receipts share row indices.
+    // Overlapping network batches normally have a stale prefix. Borrow the
+    // suffix unless stale rows are interleaved with fresh or local writes.
+    let previous = actor_world.borrow().sequence;
+    let committed = root_world.borrow().sequence;
+    let accepted = |row: &Json| row["sequence"].as_u64()
+        .is_none_or(|seq| seq > previous && seq <= committed);
+    let journal = &journal[journal.iter().position(accepted).unwrap_or(journal.len())..];
+    let filtered;
+    let journal = if journal.iter().all(accepted) {
+        journal
+    } else {
+        filtered = journal.iter().filter(|row| accepted(row)).cloned().collect::<Vec<_>>();
+        filtered.as_slice()
+    };
     // Instances this VM listens to: received changes to any other instance fire
     // nothing here, so the Actor skips planning their property, tag and camera events.
     let listened = super::signals::ids_with_receivers(lua, actor_world);
@@ -4048,10 +4063,7 @@ pub fn sync_actor_fork_with_lua(
         // overlays superseded by accepted receipts. Local journals have no
         // sequence; stale receipts must not undo subsequent script writes.
         for row in journal {
-            if !row["sequence"]
-                .as_u64()
-                .is_some_and(|s| s > actor.sequence && s <= root.sequence)
-                || !super::property_events::relevant(row)
+            if row["sequence"].as_u64().is_none() || !super::property_events::relevant(row)
             {
                 continue;
             }
