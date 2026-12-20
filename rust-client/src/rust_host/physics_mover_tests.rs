@@ -11460,6 +11460,37 @@ fn universal_joint_keeps_offset_pivot_and_oblique_cone_together() {
 }
 
 #[test]
+fn offset_socket_step_zero_tilt_stops_swing_but_respects_free_twist() {
+    run(r#"
+        p.Anchored=true
+        for _,cls in {"BallSocketConstraint","UniversalConstraint"} do
+            local q,b=body(0)
+            local j=Instance.new(cls,workspace)
+            j.LimitsEnabled,j.Restitution=true,1
+            if cls=="UniversalConstraint" then j.MaxAngle=0 else j.UpperAngle=0 end
+            -- Put the lever along the twist axis: swing moves the center,
+            -- while pure twist has no orbital integration error.
+            b.CFrame=CFrame.new(10,0,0)*CFrame.Angles(math.pi/2,0,0)
+            for _,reverse in {false,true} do
+                j.Attachment0,j.Attachment1=if reverse then b else a,if reverse then a else b
+                for _,spin in {v(0,2,0),v(2,0,0)} do
+                    q.CFrame=p.CFrame*CFrame.new(-10,0,0)
+                    q.AssemblyAngularVelocity=spin
+                    q.AssemblyLinearVelocity=spin:Cross(q.Position-p.Position)
+                    step()
+                    local expected=if cls=="UniversalConstraint" then 0 else spin.X
+                    near(q.AssemblyAngularVelocity,v(expected,0,0),cls.." spin")
+                    near(a.WorldPosition,b.WorldPosition,"pin")
+                    near(q:GetVelocityAtPosition(b.WorldPosition),Vector3.zero,"pin speed")
+                end
+            end
+            j:Destroy()
+            q:Destroy()
+        end
+    "#);
+}
+
+#[test]
 fn offset_socket_step_rebounds_with_tangential_velocity() {
     run(r#"
         p.Anchored=true
@@ -11472,14 +11503,14 @@ fn offset_socket_step_rebounds_with_tangential_velocity() {
             for _,reverse in {false,true} do
                 j.Attachment0,j.Attachment1=if reverse then b else a,if reverse then a else b
                 for _,start in {math.pi/6, math.pi/6-.004} do
-                q.CFrame=p.CFrame*CFrame.Angles(0,start,0)*CFrame.new(0,0,-10)
-                q.AssemblyAngularVelocity=v(0,2,0)
-                q.AssemblyLinearVelocity=q.AssemblyAngularVelocity:Cross(q.Position-p.Position)
-                step()
-                local rate=q.AssemblyAngularVelocity.Y
-                assert(math.abs(rate+1)<.01,cls.." rate="..rate)
-                near(a.WorldPosition,b.WorldPosition,"pin")
-                near(q:GetVelocityAtPosition(b.WorldPosition),Vector3.zero,"pin speed")
+                    q.CFrame=p.CFrame*CFrame.Angles(0,start,0)*CFrame.new(0,0,-10)
+                    q.AssemblyAngularVelocity=v(0,2,0)
+                    q.AssemblyLinearVelocity=q.AssemblyAngularVelocity:Cross(q.Position-p.Position)
+                    step()
+                    local rate=q.AssemblyAngularVelocity.Y
+                    assert(math.abs(rate+1)<.01,cls.." rate="..rate)
+                    near(a.WorldPosition,b.WorldPosition,"pin")
+                    near(q:GetVelocityAtPosition(b.WorldPosition),Vector3.zero,"pin speed")
                 end
             end
             j:Destroy()

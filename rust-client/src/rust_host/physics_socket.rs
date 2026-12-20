@@ -919,15 +919,11 @@ impl Socket {
         true
     }
 
-    pub(super) fn damp(
-        self,
+    fn project_offset_spin(
         mc: &MechanicalConstraintSpec,
         bodies: &mut [SimulatedAssembly],
-        h: f64,
-    ) {
-        if self.friction == 0. {
-            return;
-        }
+        solve: impl FnOnce([[f64; 3]; 3], [f64; 3]) -> Option<[f64; 3]>,
+    ) -> bool {
         let (a, b) = (mc.ep0.body(), mc.ep1.body());
         let (p, _, va, wa, ia, _) = eval_endpoint(&mc.ep0, bodies);
         let (q, _, vb, wb, ib, _) = eval_endpoint(&mc.ep1, bodies);
@@ -935,8 +931,8 @@ impl Socket {
         let arms = [a.map_or([0.; 3], |i| sub3(p, bodies[i].center())),
                     b.map_or([0.; 3], |i| sub3(q, bodies[i].center()))];
         if arms != [[0.; 3]; 2] {
-            if let Some((push, turn)) = socket_brake(arms, ia + ib, sub3(vb, va), sub3(wb, wa),
-                self.friction * h, |i, n| ids[i].map_or([0.; 3], |j| bodies[j].spin(n))) {
+            if let Some((push, turn)) = pinned_impulse(arms, ia + ib, sub3(vb, va), sub3(wb, wa),
+                |i, n| ids[i].map_or([0.; 3], |j| bodies[j].spin(n)), solve) {
                 mc.ep0.push(bodies, p, push);
                 mc.ep1.push(bodies, q, scale3(push, -1.));
                 for (id, sign) in ids.into_iter().zip([1., -1.]) {
@@ -944,9 +940,24 @@ impl Socket {
                         bodies[i].ang_vel = add3(bodies[i].ang_vel, bodies[i].spin(scale3(turn, sign)));
                     }
                 }
-                return;
+                return true;
             }
         }
+        false
+    }
+
+    pub(super) fn damp(
+        self,
+        mc: &MechanicalConstraintSpec,
+        bodies: &mut [SimulatedAssembly],
+        h: f64,
+    ) {
+        if self.friction == 0. { return; }
+        if Self::project_offset_spin(mc, bodies, |matrix, relative| {
+            let torque = geometry::assembly_inertia::solve(matrix, relative).ok()?;
+            Some(align::cap(torque, self.friction * h))
+        }) { return; }
+        let (a, b) = (mc.ep0.body(), mc.ep1.body());
         if let Some(i) = a.or(b) {
             let other = if a.is_some() { b } else { None };
             let target = if a.is_some() { &mc.ep1 } else { &mc.ep0 }.angular(bodies);
@@ -967,7 +978,26 @@ impl Socket {
                 let bounced = pin_now && max > 0. && rate > 1e-10 &&
                     self.pinned_impact(mc, bodies, axis, (angle - max).max(0.), -self.restitution * rate);
                 if max == 0. {
-                    Self::lock_swing(mc, bodies, axis, angle, col0);
+                    let primary = if angle > 1e-10 {
+                        Self::rotate(mc, bodies, axis, angle, 0.);
+                        col0(&eval_endpoint(&mc.ep0, bodies).1)
+                    } else { col0(&r0) };
+                    // Remove swing in the inertia frame of the pinned pair.
+                    // A ball socket cannot exert torque about its free axis.
+                    let projected = pin_now && Self::project_offset_spin(mc, bodies, |matrix, relative| {
+                        if self.universal {
+                            return geometry::assembly_inertia::solve(matrix, relative).ok();
+                        }
+                        let tangent = cross3(primary, axis);
+                        let u = geometry::assembly_inertia::multiply(matrix, axis);
+                        let v = geometry::assembly_inertia::multiply(matrix, tangent);
+                        let (aa, ab, bb) = (dot3(axis, u), dot3(axis, v), dot3(tangent, v));
+                        if aa * bb <= ab * ab { return None; }
+                        let [x, y] = torsion::swing_torque(aa, bb, ab,
+                            [dot3(axis, relative), dot3(tangent, relative)], f64::INFINITY);
+                        Some(add3(scale3(axis, x), scale3(tangent, y)))
+                    });
+                    if !projected { Self::lock_swing(mc, bodies, axis, 0., col0); }
                 } else if self.universal && !bounced {
                     let ids = [mc.ep0.body(), mc.ep1.body()];
                     let impulse = universal_rebound(&r0, &r1, axis, sub3(w1, w0), self.restitution,
