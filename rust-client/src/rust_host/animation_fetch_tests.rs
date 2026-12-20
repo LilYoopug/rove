@@ -938,6 +938,40 @@ fn separate_motion_windows_skip_idle_frames_but_keep_early_and_gap_events() {
 }
 
 #[test]
+fn simultaneous_markers_keep_tree_order_across_registration() {
+    let (lua,ctx,scheduler)=setup();
+    start(&lua,&scheduler,r#"
+        local clip=Instance.new("CurveAnimation")
+        local function cue(parent,value)
+            local m=Instance.new("MarkerCurve",parent)
+            m.Name="Cue"
+            m:InsertMarkerAtTime(.5,value)
+        end
+        local left=Instance.new("Folder",clip)
+        left.Name="Left"
+        cue(left,"first")
+        cue(Instance.new("Folder",left),"nested")
+        cue(left,"third")
+        cue(clip,"root")
+        cue(Instance.new("Folder",clip),"last")
+        local provider=game:GetService("AnimationClipProvider")
+        for pass=1,2 do
+            local id=provider:RegisterAnimationClip(clip)
+            local seq=game:GetService("KeyframeSequenceProvider"):GetKeyframeSequenceAsync(id)
+            local events=seq:GetKeyframes()[2]:GetMarkers()
+            assert(#events==5)
+            for i,value in {"first","nested","third","root","last"} do
+                assert(events[i].Value==value,events[i].Value)
+            end
+            clip=provider:GetAnimationClipAsync(id)
+        end
+        completed=true
+    "#);
+    finish(&lua,&ctx,&scheduler);
+    assert!(lua.globals().get::<bool>("completed").unwrap());
+}
+
+#[test]
 fn late_markers_keep_exact_times_without_padding_registered_animation() {
     let (lua,ctx,scheduler)=setup();
     start(&lua,&scheduler,r#"

@@ -413,7 +413,7 @@ pub(in crate::rust_host) fn animation_frames(
             if !t.is_finite() || t > 86400. {
                 return Err(err("invalid curve animation time"));
             }
-            if t >= 0. && !matches!(data.as_ref(), Data::Marker(_)) {
+            if t >= 0. {
                 times.push(t);
             }
         }
@@ -442,14 +442,6 @@ pub(in crate::rust_host) fn animation_frames(
                     let mut next = path.clone();
                     next.push(name);
                     pending.push((child, next));
-                }
-                "MarkerCurve" => {
-                    let data = read(&child)?;
-                    if let Data::Marker(keys) = data.as_ref() {
-                        for key in keys {
-                            markers.push((key.time as f64, json!({"name":name,"value":key.value})));
-                        }
-                    }
                 }
                 "FloatCurve" if path.ends_with(&["Head".into(), "FaceControls".into()]) => {
                     let data = read(&child)?;
@@ -502,7 +494,29 @@ pub(in crate::rust_host) fn animation_frames(
     // Inspect the captured tree so its editable copy and timeline agree.
     let mut preview = CurvePreview::capture(ctx, id)?;
     let mut duration: Option<f64> = None;
-    for keys in preview.nodes.iter().filter_map(|node| node.keys.as_ref()) {
+    // Capture is in authored depth-first order, unlike the joint work stack.
+    // Match imported clips: only descend through folders for marker events.
+    let mut event_parents = Vec::with_capacity(preview.nodes.len());
+    let mut marker_count = 0;
+    for node in &preview.nodes {
+        let in_tree = node.parent.is_none_or(|p| event_parents[p]);
+        event_parents.push(node.parent.is_none() || (in_tree && node.class == "Folder"));
+        let Some(keys) = &node.keys else { continue };
+        if let Data::Marker(events) = keys.as_ref() {
+            if in_tree {
+                marker_count += events.len();
+                key_count += events.len();
+                if key_count > 65536 {
+                    return Err(err("curve animation key limit exceeded"));
+                }
+                if marker_count > 20_000 {
+                    return Err(err("curve animation exceeds preview limits"));
+                }
+                for event in events.iter().filter(|e| e.time >= 0.) {
+                    markers.push((event.time as f64, json!({"name":node.name,"value":event.value})));
+                }
+            }
+        }
         if let Some(last) = keys.len()?.checked_sub(1) {
             let end = keys.time(last);
             if !end.is_finite() || end > 86400. { return Err(err("invalid curve animation time")); }
@@ -512,12 +526,6 @@ pub(in crate::rust_host) fn animation_frames(
     let Some(duration) = duration else {
         return Err(err("empty curve animation"));
     };
-    // Count all authored keys against the limits before excluding pre-roll
-    // from the timeline. Sampling still uses the full original curves.
-    if markers.len() > 20_000 {
-        return Err(err("curve animation exceeds preview limits"));
-    }
-    markers.retain(|m| m.0 >= 0.);
     let budget = animation_codec::preview_budget(
         joints.iter().map(|j| j.0.as_slice()),
         numbers.iter().map(|n| n.0.as_slice()),
