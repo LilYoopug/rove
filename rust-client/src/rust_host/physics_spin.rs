@@ -1479,7 +1479,7 @@ fn streaming_support_span_matches_polygon_for_permuted_contacts() {
 
 // A gap below the center is stable if the clipped support polygon
 // surrounds its projection. Work in the plane of the contact, not XZ.
-fn spans_center<'a>(part: &Solid, center:[f64;3], n: [f64;3],
+pub(super) fn spans_center<'a>(part: &Solid, center:[f64;3], n: [f64;3],
     source: Option<&geometry::FixedGeometry>,
     tiles: impl Iterator<Item=(Solid,Option<&'a geometry::FixedGeometry>,[f64;3])>) -> bool {
     let seed = if n[0].abs()<0.8 { [1.,0.,0.] } else { [0.,0.,1.] };

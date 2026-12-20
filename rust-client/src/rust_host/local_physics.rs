@@ -19030,6 +19030,40 @@ mod tests {
     }
 
     #[test]
+    fn uneven_mesh_shares_load_across_posts_until_support_is_removed() {
+        let (lua, _, _) = setup_world(vec![]);
+        lua.load(r#"
+            local model=Instance.new("Model")
+            for _,x in {-8,8} do
+                local panel=Instance.new("Part",model)
+                local height=if x<0 then 2 else 4
+                panel.Size=Vector3.new(6,height,8)
+                panel.Position=Vector3.new(x,height/2,0)
+            end
+            local deck=game:GetService("GeometryService"):BakeToMeshAsync(model)
+            deck.Anchored=false
+            deck.CustomPhysicalProperties=PhysicalProperties.new(1,0,0)
+            deck.CFrame=CFrame.new(0,22,0)
+            deck.Parent=workspace
+            local function post(x)
+                local p=Instance.new("Part",workspace)
+                p.Size=Vector3.new(4,2,8)
+                p.Position=Vector3.new(x,19,0)
+                p.Anchored=true
+                return p
+            end
+            local left,right=post(-8),post(8)
+            assert(deck.AssemblyCenterOfMass.X>2 and deck.AssemblyCenterOfMass.X<5)
+            for i=1,12 do workspace:StepPhysics(1/60) end
+            assert(deck.AssemblyAngularVelocity.Magnitude<.001,tostring(deck.AssemblyAngularVelocity))
+            assert(math.abs(deck.Position.Y-22)<.001,tostring(deck.Position))
+            right:Destroy()
+            workspace:StepPhysics(1/60)
+            assert(deck.AssemblyAngularVelocity.Z<-.01,tostring(deck.AssemblyAngularVelocity))
+        "#).exec().unwrap();
+    }
+
+    #[test]
     fn tilted_edges_share_mesh_support_across_gaps() {
         let (lua, _world, _sched) = setup_world(vec![]);
         lua.load(r#"

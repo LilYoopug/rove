@@ -3087,6 +3087,33 @@ fn cylinder_traction(
     Some((scale3(request,scale),cross3(local.arm,scale3(rolling,scale))))
 }
 
+// A mesh's contact centroid need not be below its mass center. Coplanar
+// patches can share normal load across a gap, but not past the outer rim.
+fn mesh_pressure_center(
+    ctx: &world::WorldRef, body: &SimulatedAssembly, colliders: Colliders<'_>,
+    first: Patch, ties: &[Patch], face: summaries::Face,
+) -> Option<[f64; 3]> {
+    let n = face.normal;
+    let center = body.center();
+    if face.area <= 0. || len3(cross3(body.ang_vel, n)) > 1e-8
+        || len3(cross3(sub3(face.point, center), n)) < 1e-7 { return None; }
+    let (id, _, pose, _) = solids(body).nth(first.0)?;
+    let (_, mesh) = body.local_geometry(ctx, id)?;
+    let motion = summaries::Motion::fixed(ctx, colliders.get(first.1));
+    if len3(cross3(motion.angular, n)) > 1e-8 { return None; }
+    let mut tiles = Vec::new();
+    for &(_, index, patch) in std::iter::once(&first).chain(ties) {
+        let tile = colliders.get(index);
+        let solid = precise::posed(ctx, &tile.id, tile.shape, tile.bounds)?;
+        let target = colliders.scene.mesh(ctx, tile);
+        if tile.shape & precise::MESH != 0 && target.is_none() { return None; }
+        tiles.push((solid, target, patch.point));
+    }
+    let balanced = spin::spans_center(&pose, center, n, Some(mesh),
+        tiles.iter().map(|(tile, target, point)| (*tile, target.as_deref(), *point)));
+    balanced.then(|| add3(center, scale3(n, dot3(sub3(face.point, center), n))))
+}
+
 pub(super) fn fixed_impulse(
     ctx: &world::WorldRef,
     body: &mut SimulatedAssembly,
@@ -3152,6 +3179,17 @@ pub(super) fn fixed_impulse(
     if body.shape != 0 || body.compound() {
         body.ensure_inertia(ctx);
     }
+    let uniform = uniform_line || !ties.is_empty() && first.2.area > 0. && uniform_support(
+        ctx, colliders, surfaces, first.0, first.1, combined.point,
+        ties.iter().map(|(member, index, face)| (*member, *index, face.area)),
+    );
+    let mut first = first;
+    if body.local_mesh.is_some() && (ties.is_empty() || uniform) {
+        if let Some(point) = mesh_pressure_center(ctx, body, colliders, first, ties, combined) {
+            combined.point = point;
+            first.2.point = point;
+        }
+    }
     let arm = ContactArm {
         arm: sub3(combined.point, body.center()),
         inverse: 1. / body.mass,
@@ -3163,10 +3201,6 @@ pub(super) fn fixed_impulse(
     // keeps a balanced object from tipping on a seam between identical tiles.
     let mut extra = Vec::new();
     let mut primary = None;
-    let uniform = uniform_line || !ties.is_empty() && first.2.area > 0. && uniform_support(
-        ctx, colliders, surfaces, first.0, first.1, combined.point,
-        ties.iter().map(|(member, index, face)| (*member, *index, face.area)),
-    );
     let (contact, rest) = if uniform {
         ((first.0, first.1, combined), &[][..])
     } else {
