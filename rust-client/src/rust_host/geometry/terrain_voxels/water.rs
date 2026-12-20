@@ -620,6 +620,21 @@ impl PoolMesh {
                 Boundary::Uniform(true)=>unreachable!(),
             }
         }
+        // Composite shores are temporary and normally unindexed. For dense
+        // bodies, index the union once so overlapping water isn't counted twice.
+        if let Some(pool)=combined.as_mut() {
+            if let Some(faces)=mesh.and_then(FixedGeometry::water_faces) {
+                if faces.len().saturating_mul(pool.faces.len())>16384 {
+                    if pool.index.is_empty() && pool.faces.len()>PoolBranch::LEAF {
+                        PoolBranch::build(&mut pool.index,&mut pool.faces,0);
+                    }
+                    let rotate=|v:Vector|std::array::from_fn(|i|(0..3).map(|k|axes[k][i]*v[k]).sum());
+                    if let Some(wet)=box_cut::mesh_columns(center,ext[1],faces.iter().map(|t|t.map(rotate)),pool,omega) {
+                        return Some(wet);
+                    }
+                }
+            }
+        }
         if let Some(pool)=combined.as_ref().or_else(||tiles.is_empty().then_some(shore)) {
             if let Some(faces)=mesh.and_then(|m|m.water_faces()) {
                 let rotate=|v:Vector|std::array::from_fn(|i|(0..3).map(|k|axes[k][i]*v[k]).sum());
