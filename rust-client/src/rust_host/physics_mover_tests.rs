@@ -11865,6 +11865,40 @@ fn vehicle_drive_uses_coaxial_welded_tire_until_detached() {
 }
 
 #[test]
+fn vehicle_drive_uses_the_round_capsule_rim_not_its_axial_length() {
+    run(r#"
+        local seat=Instance.new("VehicleSeat",workspace)
+        seat.Anchored,seat.CanCollide=true,false
+        seat.CFrame=p.CFrame*CFrame.new(-5,0,0)
+        local axle=Instance.new("Rotate",seat)
+        axle.Part0,axle.Part1=seat,p
+        axle.C1=CFrame.Angles(0,math.pi/2,0)
+        axle.C0=CFrame.new(5,0,0)*axle.C1
+        seat.MaxSpeed,seat.Torque,seat.Throttle=12,1000000,1
+        local tire=Instance.new("Part",workspace)
+        tire.Shape=Enum.PartType.Capsule
+        local function attach(size,pose,radius)
+            tire.Size=size
+            tire.CFrame=p.CFrame*pose
+            local weld=Instance.new("WeldConstraint",p)
+            weld.Part0,weld.Part1=p,tire
+            workspace:StepPhysics(1/60,{tire})
+            near(p.AssemblyAngularVelocity,v(-12/radius,0,0),"capsule "..tostring(size))
+            weld:Destroy()
+        end
+        local aligned=CFrame.Angles(0,0,math.pi/2)
+        attach(v(6,10,6),aligned,3)
+        attach(v(4,1,4),aligned,2)
+        attach(v(6,6,6),CFrame.Angles(.2,.4,.6),3)
+        attach(v(8,4,4),CFrame.identity,2)
+        attach(v(6,10,6),CFrame.identity,1)
+        attach(v(6,10,4),aligned,1)
+        tire.CanCollide=false
+        attach(v(6,10,6),aligned,1)
+    "#)
+}
+
+#[test]
 fn vehicle_steering_uses_chassis_mount_before_the_axle_settles() {
     run(r#"
         local seat=Instance.new("VehicleSeat",workspace)

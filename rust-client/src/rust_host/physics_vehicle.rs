@@ -2,6 +2,20 @@
 //! modern HingeConstraints or wheels beyond a second flexible link.
 use super::*;
 
+// A capsule's barrel runs along local Y. With no straight section it
+// becomes an ellipsoid, which can also be round about another axle.
+fn capsule_rim(half: [f64;3], axis: [f64;3]) -> Option<f64> {
+    let round = |a:f64,b:f64| (a-b).abs() <= a.max(b)*1e-6;
+    if round(half[0],half[2]) && (round(half[0],half[1]) || axis[0].hypot(axis[2]) <= 1e-4) {
+        return Some(half[0]);
+    }
+    if half[1] <= half[0].min(half[2]) {
+        if round(half[1],half[2]) && axis[1].hypot(axis[2]) <= 1e-4 { return Some(half[1]); }
+        if round(half[0],half[1]) && axis[0].hypot(axis[1]) <= 1e-4 { return Some(half[1]); }
+    }
+    None
+}
+
 #[derive(Clone, Copy)]
 struct Control {
     center: [f64; 3],
@@ -108,12 +122,14 @@ impl Vehicles {
         let shape = geometry::simulation_shape(&ctx.borrow(), wheel);
         let half = geometry::collision_half(scale3(size, 0.5), shape.into());
         let axis = col0(&local);
+        let projected = || (0..3)
+            .map(|i| half[i] * axis[(i+1)%3].hypot(axis[(i+2)%3]))
+            .fold(0., f64::max);
         let mut radius = match shape {
             0 => half[0],
             2 => half[1].max(half[0] * axis[1].hypot(axis[2])),
-            _ => (0..3)
-                .map(|i| half[i] * axis[(i+1)%3].hypot(axis[(i+2)%3]))
-                .fold(0., f64::max),
+            5 => capsule_rim(half,axis).unwrap_or_else(projected),
+            _ => projected(),
         };
         // The Rotate endpoint can be a small hub. Use the solver's rigid
         // component so suspension links and adjacent wheels stay separate.
@@ -133,21 +149,27 @@ impl Vehicles {
                     physical_radius = physical_radius.max(radius);
                     continue;
                 }
-                if !matches!(part.shape, 0 | 2) {
+                if !matches!(part.shape, 0 | 2 | 5) {
                     continue;
                 }
                 let center = add3(body.pos, mul_mat_vec(&body.rot, *part.rel_pos));
                 let half = geometry::collision_half(part.half_size, part.shape.into());
                 // Only coaxial round members are tires. Ignore counterweights,
                 // crossbars and decorative parts attached to the wheel.
-                if len3(cross3(sub3(center, hub), direction)) > half[1] * 1e-4 {
+                let rim = if part.shape == 5 {
+                    let local_axis = mul_mat_vec(&transpose_mat(part.rel_rot),
+                        mul_mat_vec(&transpose_mat(&body.rot), direction));
+                    let Some(r) = capsule_rim(half,local_axis) else {continue};
+                    r
+                } else {half[1]};
+                if len3(cross3(sub3(center, hub), direction)) > rim * 1e-4 {
                     continue;
                 }
                 if part.shape == 2 {
                     let axis = mul_mat_vec(&body.rot, col0(part.rel_rot));
                     if len3(cross3(axis, direction)) > 1e-4 { continue; }
                 }
-                physical_radius = physical_radius.max(half[1]);
+                physical_radius = physical_radius.max(rim);
             }
             if physical_radius > 0. {
                 radius = physical_radius;
