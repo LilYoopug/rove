@@ -11512,6 +11512,47 @@ fn automatic_torsion_wakes_on_misalignment_and_converges_under_damping() {
 }
 
 #[test]
+fn antiparallel_torsion_continues_incoming_swing_in_either_attachment_order() {
+    run(r#"
+        p.Anchored=true
+        local q,b=body(6)
+        local joint=Instance.new("TorsionSpringConstraint",workspace)
+        joint.Stiffness,joint.Damping,joint.MaxTorque=1000,0,32
+        for _,swap in {false,true} do
+            joint.Attachment0,joint.Attachment1=if swap then b else a,if swap then a else b
+            for _,sign in {-1,1} do
+                for _,sine in {1e-5,0} do
+                    -- Use an exact half turn, not sin(float(pi)).
+                    q.CFrame=CFrame.new(6,50,0)
+                    b.CFrame=CFrame.new(0,0,0,-1,sign*sine,0,-sign*sine,-1,0,0,0,1)
+                    q.AssemblyAngularVelocity=v(0,0,sign)
+                    step()
+                    near(q.AssemblyAngularVelocity,v(0,0,sign*1.1),"swing "..sine)
+                    assert(joint.CurrentAngle<180)
+                end
+            end
+        end
+    "#);
+}
+
+#[test]
+fn antiparallel_torsion_stop_does_not_bounce_an_inward_swing() {
+    run(r#"
+        p.Anchored=true
+        local q,b=body(6)
+        b.CFrame=CFrame.new(0,0,0,-1,0,0,0,-1,0,0,0,1)
+        local joint=Instance.new("TorsionSpringConstraint",workspace)
+        joint.Attachment0,joint.Attachment1=a,b
+        joint.Stiffness,joint.Damping=0,0
+        joint.LimitsEnabled,joint.MaxAngle,joint.Restitution=true,140,1
+        q.AssemblyAngularVelocity=v(0,0,1)
+        step()
+        near(q.AssemblyAngularVelocity,v(0,0,1),"inward swing")
+        assert(joint.CurrentAngle<=140.001,tostring(joint.CurrentAngle))
+    "#);
+}
+
+#[test]
 fn torsion_spring_caps_opposite_torques_without_pinning_positions() {
     run(r#"
         local q,b = body(10)
