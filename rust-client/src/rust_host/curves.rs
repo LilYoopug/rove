@@ -255,8 +255,22 @@ fn class(ctx: &WorldRef, id: &str) -> mlua::Result<String> {
         .map(str::to_owned)
         .ok_or_else(|| err("curve instance is unavailable or destroyed"))
 }
-fn received_float(ctx: &WorldRef, id: &str) -> Option<Data> {
+const MAX_MARKER_BYTES: usize = 16 + MAX_KEYS * (64 * 4 + 1 + 4);
+
+fn marker_data(bytes: &[u8]) -> Option<Data> {
+    let keys = animation_codec::decode_marker_keys(bytes)?;
+    let result = Data::Marker(keys.into_iter().map(|(time, value)| Marker {
+        time: time as f32, value: value.into(),
+    }).collect());
+    result.validate("MarkerCurve", false).ok()?;
+    Some(result)
+}
+
+fn received_keys(ctx: &WorldRef, id: &str, class: &str) -> Option<Data> {
     let raw = world::get_property(ctx, id, "ValuesAndTimes").ok()?;
+    if class == "MarkerCurve" {
+        return marker_data(&values::decode_hex(raw.get("$bytes_hex")?.as_str()?, MAX_MARKER_BYTES).ok()?);
+    }
     let bytes = values::decode_hex(raw.get("$bytes_hex")?.as_str()?, 16 + MAX_KEYS * 18).ok()?;
     float_data(&bytes)
 }
@@ -296,8 +310,8 @@ fn data(ctx: &WorldRef, id: &str) -> mlua::Result<Arc<Data>> {
     }
     let received = w.nodes.get(id).unwrap().server_owned;
     drop(w);
-    if received && class == "FloatCurve" {
-        if let Some(keys) = received_float(ctx, id) {
+    if received && matches!(class.as_str(), "FloatCurve" | "MarkerCurve") {
+        if let Some(keys) = received_keys(ctx, id, &class) {
             let data = Arc::new(keys);
             // A read is not a local edit: cache only against this revision,
             // without journaling or displacing edits when the cache is full.

@@ -64,6 +64,15 @@ impl CurvePreview {
             let mut axis_kind = None;
             match class {
                 "Folder" => {}
+                "MarkerCurve" => {
+                    let data = if row[3].is_null() {
+                        Data::Marker(Vec::new())
+                    } else {
+                        marker_data(&values::decode_hex(row[3].as_str()?, MAX_MARKER_BYTES).ok()?)?
+                    };
+                    bytes += data.bytes();
+                    keys = Some(Arc::new(data));
+                }
                 "Vector3Curve" | "EulerRotationCurve" | "FloatCurve" => {
                     let mut path = Vec::new();
                     let mut cursor = Some(parent);
