@@ -1825,6 +1825,9 @@ fn read_node_frame_source(node: &ReadOnlyNode) -> Option<(serde_json::Value, boo
 
 /// Surface reads do not need velocities or other packet metadata.
 fn read_surface_pose(node: &ReadOnlyNode) -> Option<([f64; 3], [f64; 9])> {
+    if ["Position", "Orientation", "Rotation"].iter().any(|key| node.has_property(key)) {
+        return weld_frame(received::node_frame(node)?);
+    }
     let key = node.latest_key("CFrame", "ReplicationPV");
     if let Some((position, Some(rotation))) = node.property_cframe_with_axes(key) {
         return Some((position, rotation));
@@ -2671,14 +2674,35 @@ impl ColliderMemo {
         parents:&HashMap<String,String>, character:Option<&str>) -> bool {
         if self.pending_parts.is_empty() { return false; }
         let workspace = character.and_then(|id| received_workspace_id(view,id));
-        self.pending_parts.drain().any(|id| {
+        let mut pending = std::mem::take(&mut self.pending_parts);
+        let changed = pending.drain().any(|id| {
             let Some(node) = view.read_only_node(&id) else { return false };
             if !is_base_part_class(parents,node.class_name()) { return false; }
-            let Some((c,_)) = part_collider(view,&node) else { return false };
+            // Resolve split edits after the batch commits. A part can leave
+            // the path (or lose its pose), not just stream into it.
+            if self.floor_members.contains_key(&id)
+                && ["Position","Orientation","Rotation"].iter().any(|key| node.has_property(key)) {
+                // A distant hub can swing a welded deck into the path.
+                // Check its resolved delta instead of rebuilding every deck.
+                let fields = serde_json::json!({"CFrame":received::node_frame(&node)});
+                if self.changes_path(&id,sim,Some(&fields)) { return true; }
+            }
+            let next = part_collider(view,&node);
+            if let Some(entry) = self.parts.get(&id) {
+                if let Some(old) = entry.collider.as_deref() {
+                    if next.as_ref().is_some_and(|(c,_)| (c.center,c.rotation) == (old.center,old.rotation)
+                        && c.half == old.half && c.kind == old.kind) { return false; }
+                    if entry.floor_index != u32::MAX && (entry.welded_floor
+                        || Self::near_path(sim,(old.center,old.rotation),old.half)) { return true; }
+                }
+            }
+            let Some((c,_)) = next else { return false };
             Self::near_path(sim,(c.center,c.rotation),c.half)
                 && received_workspace_id(view,&id) == workspace
                 && !character.is_some_and(|ch| is_descendant_of(view,&id,ch))
-        })
+        });
+        self.pending_parts = pending;
+        changed
     }
 
     // The support check only covers the current floor. During a fall, a
@@ -3350,7 +3374,7 @@ fn frame_inverse(a: ([f64; 3], [f64; 9])) -> ([f64; 3], [f64; 9]) {
 
 fn pose_revision(view: &WorldView, id: &str) -> Option<u64> {
     let node = view.read_only_node(id)?;
-    Some(["CFrame", "ReplicationPV"].into_iter()
+    Some(["CFrame", "ReplicationPV", "Position", "Orientation", "Rotation"].into_iter()
         .filter_map(|key| node.metadata_u64("property_revisions", key)).max().unwrap_or(0))
 }
 
@@ -4611,11 +4635,12 @@ impl LocalPrediction {
                             }
                             // A streamed part can get its first usable pose or
                             // size in a later packet, before the normal scan.
-                            if self.cached_colliders.is_some() && ["CFrame","ReplicationPV","Size","size","CanCollide","Parent"]
-                                .iter().any(|key| fields.get(*key).is_some()) {
+                            let split_pose = ["Position","Orientation","Rotation"].iter().any(|key| fields.get(*key).is_some());
+                            if self.cached_colliders.is_some() && (split_pose || ["CFrame","ReplicationPV","Size","size","CanCollide","Parent"]
+                                .iter().any(|key| fields.get(*key).is_some())) {
                                 if let Some(id) = action["id"].as_str() {
                                     if !own_root.as_ref().is_some_and(|root| root.as_str()==id)
-                                        && memo.parts.get(id).is_none_or(|entry| entry.collider.is_none())
+                                        && (split_pose || memo.parts.get(id).is_none_or(|entry| entry.collider.is_none()))
                                         && !memo.queue_part(id) { self.cached_colliders = None; }
                                 }
                             }
@@ -4664,8 +4689,8 @@ impl LocalPrediction {
                                             || fields.get("CollisionFidelity").is_some()
                                             || part.collider.as_ref().is_none_or(|c| c.dimensions_changed(fields)))))
                                 || (memo.terrain_ids.iter().any(|t| t.as_ref()==id)
-                                    && ["Parent","CanCollide","CollisionGeometry","Size","size","CFrame","ReplicationPV","NetworkOwnerV3"]
-                                        .iter().any(|key| fields.get(*key).is_some()))
+                                    && (split_pose || ["Parent","CanCollide","CollisionGeometry","Size","size","CFrame","ReplicationPV","NetworkOwnerV3"]
+                                        .iter().any(|key| fields.get(*key).is_some())))
                                 || (fields.get("Parent").is_some() && memo.collider_parents.contains(id))) {
                                 self.cached_colliders = None;
                             }
@@ -6779,6 +6804,32 @@ mod tests {
             let frame = p.advance(&world.view(), &parents, "1:2", 42, 7, true, &[jump], 1.04)
                 .unwrap().unwrap();
             assert!(!frame.grounded && frame.velocity[1] < 0., "{action}: {frame:?}");
+        }
+    }
+
+    #[test]
+    fn cached_platform_follows_split_pose_before_next_scan() {
+        use serde_json::json;
+        let mut world = received_world(7.);
+        let parents = test_parents();
+        let mut p = LocalPrediction::default();
+        p.advance(&world.view(), &parents, "1:2",42,7,true,&[],1.).unwrap();
+        for (seq,fields,hit,builds) in [
+            (11,json!({"Position":[40,-0.5,0]}),false,2),
+            (12,json!({"Position":[0,-0.5,0]}),true,3),
+            (13,json!({"Orientation":[0,0,90]}),false,4),
+            (14,json!({"Rotation":[0,0,0]}),true,5),
+            (15,json!({"Position":[0,-0.5,0]}),true,5),
+            (16,json!({"Position":[0,0]}),false,6),
+            (17,json!({"CFrame":{"position":[0,-0.5,0],"rotation_id":2}}),true,7),
+        ] {
+            let actions = json!([{"kind":"set","sequence":seq,"id":"1:7","fields":fields}]);
+            world.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":actions})).unwrap();
+            p.observe_replication(&make_session_record(131,seq,actions));
+            p.advance(&world.view(),&parents,"1:2",42,7,true,&[],1.+(seq-10) as f64*0.005).unwrap();
+            let ray = p.geometry.raycast([5.,4.,0.],[0.,-1.,0.],10.,&mut Vec::new());
+            assert_eq!(ray.is_some(),hit,"seq={seq}");
+            assert_eq!(p.collider_builds,builds,"seq={seq}");
         }
     }
 
@@ -10456,7 +10507,7 @@ mod tests {
         use serde_json::json;
         let mut parents = test_parents();
         parents.insert("MeshPart".into(),"BasePart".into());
-        for mesh in [false,true] {
+        for (mesh,split) in [(false,false),(true,false),(false,true),(true,true)] {
             let mut source = received_world(7.).to_snapshot();
             let nodes = source["nodes"].as_array_mut().unwrap();
             nodes.iter_mut().find(|n| n["id"]=="1:6").unwrap()["properties"]["CFrame"]["$cframe"]["position"] = json!([0,3,0]);
@@ -10484,8 +10535,12 @@ mod tests {
                 (13,[-24,-1,0],32,false,3),
                 (14,[0,-1,24],32,true,4),
             ] {
-                let actions = json!([{"kind":"set","id":"1:8","sequence":seq,
-                    "fields":{"ReplicationPV":{"position":position,"rotation_id":rot}}}]);
+                let fields = if split && seq != 13 {
+                    json!({"Position":position})
+                } else {
+                    json!({"ReplicationPV":{"position":position,"rotation_id":rot}})
+                };
+                let actions = json!([{"kind":"set","id":"1:8","sequence":seq,"fields":fields}]);
                 world.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":actions})).unwrap();
                 p.observe_replication(&make_session_record(131,seq,actions));
                 p.advance(&world.view(),&parents,"1:2",42,7,true,&[],1.+(seq-10) as f64*0.01).unwrap();
