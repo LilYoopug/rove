@@ -163,6 +163,9 @@ impl Session {
         [
             scheduler::next_wake_at(&vm.scheduler, earliest),
             world.debris.next_deadline(earliest),
+            vm.lagged.front().map(|(arrival, _, _)| {
+                arrival.checked_add(vm.replication_lag()).unwrap_or(*arrival).max(earliest)
+            }),
             super::actors::next_timer_wake(&vm.lua, &world, earliest),
         ].into_iter().flatten().min()
     }
@@ -275,6 +278,8 @@ impl Session {
 }
 
 struct Vm {
+    lagged: std::collections::VecDeque<(Instant, usize, Json)>,
+    lagged_bytes: usize,
     deferred_receipts: Vec<Json>,
     /// An upper bound on the summed compact JSON sizes of `deferred_receipts`.
     deferred_receipt_bytes: usize,
@@ -432,6 +437,8 @@ impl Vm {
         let started = Instant::now();
         crate::memory_maintenance::start_cold_page_release();
         Ok(Self {
+            lagged: Default::default(),
+            lagged_bytes: 0,
             deferred_receipts: Vec::new(),
             deferred_receipt_bytes: 0,
             lua,
@@ -534,6 +541,47 @@ impl Vm {
         Ok(id)
     }
 
+    fn replication_lag(&self) -> Duration {
+        let w = self.world.borrow();
+        if w.snapshot["offline_sandbox"] != true { return Duration::ZERO; }
+        let seconds = world::local_data(&w, "local:engine:NetworkSettings")
+            .and_then(|d| d.local_overrides.get("IncomingReplicationLag"))
+            .and_then(Json::as_f64).unwrap_or(0.);
+        Duration::try_from_secs_f64(seconds).unwrap_or_default()
+    }
+
+    fn receive<'a>(&mut self, delta: &'a Json, shared: Option<&SharedProjectedWorldView>,
+        received_changes: &mut Vec<&'a Json>) -> Result<(), String> {
+        let previous_sequence = self.world.borrow().sequence;
+        let stage = Instant::now();
+        world::apply_delta_with_lua(&self.lua, &self.world, delta, shared)
+            .map_err(|e| e.to_string())?;
+        self.stage_timings.entry("apply_delta").or_default().observe(stage);
+        // Forward ordered event-producing receipts through the existing
+        // Actor frame sync, without another world copy or persistent queue.
+        let actions = delta["actions"].as_array().unwrap();
+        received_changes.extend(actions.iter().filter(|a| {
+            a["sequence"].as_u64().unwrap_or(0) > previous_sequence
+                && (super::collection_events::relevant(a) || super::attribute_events::relevant(a) || super::property_events::relevant(a))
+        }));
+        self.actor_io
+            .queue_delta_events(delta, previous_sequence)
+            .map_err(|e| e.to_string())?;
+        // `apply_delta` already admitted any catalog change into the world.
+        if let Some(responses) = delta.get("animation_responses") {
+            playback::complete_animation_requests(&self.lua, responses)
+                .map_err(|e| e.to_string())?;
+        }
+        super::remotes::process_delta_events(
+            &self.lua,
+            &self.world,
+            delta,
+            previous_sequence,
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     fn request(
         &mut self,
         command: &Json,
@@ -589,6 +637,32 @@ impl Vm {
         let mut engine_owned = None;
         let mut local_update = None;
         let mut received_changes = Vec::new();
+        let mut released = Vec::new();
+        if !self.lagged.is_empty() {
+            let lag = self.replication_lag();
+            let now = Instant::now();
+            // Never let a projected view overtake an older standalone batch.
+            while self.lagged.front().is_some_and(|(arrival, _, _)|
+                shared.is_some() || now.duration_since(*arrival) >= lag)
+            {
+                let item = self.lagged.pop_front().unwrap();
+                self.lagged_bytes -= item.1;
+                released.push(item);
+            }
+            let mut applied = 0;
+            for (_, _, delta) in &released {
+                if let Err(error) = self.receive(delta, None, &mut received_changes) {
+                    // Reject only the faulty receipt. Later items must still
+                    // precede everything that hasn't reached its deadline.
+                    for item in released.into_iter().skip(applied + 1).rev() {
+                        self.lagged_bytes += item.1;
+                        self.lagged.push_front(item);
+                    }
+                    return Err(error);
+                }
+                applied += 1;
+            }
+        }
         match op {
             "init" | "poll" => {}
             "execute" => {
@@ -615,42 +689,33 @@ impl Vm {
                 let delta = command.get("delta").ok_or("update requires delta")?;
                 // A frontend's display or input update replicates nothing, so it
                 // has no sequence of its own: apply it at the world's current one.
-                let delta = if delta.get("sequence").is_none()
-                    && delta["actions"].as_array().is_some_and(Vec::is_empty)
-                {
+                let local_only = delta.get("sequence").is_none()
+                    && delta["actions"].as_array().is_some_and(Vec::is_empty);
+                let delta = if local_only {
                     let mut filled = delta.clone();
                     filled["sequence"] = json!(self.world.borrow().sequence);
                     &*local_update.insert(filled)
                 } else {
                     delta
                 };
-                let previous_sequence = self.world.borrow().sequence;
-                let stage = Instant::now();
-                world::apply_delta_with_lua(&self.lua, &self.world, delta, shared)
-                    .map_err(|e| e.to_string())?;
-                self.stage_timings.entry("apply_delta").or_default().observe(stage);
-                // Forward ordered event-producing receipts through the existing
-                // Actor frame sync, without another world copy or persistent queue.
-                let actions = delta["actions"].as_array().unwrap();
-                received_changes = actions.iter().filter(|a| {
-                    a["sequence"].as_u64().unwrap_or(0) > previous_sequence
-                        && (super::collection_events::relevant(a) || super::attribute_events::relevant(a) || super::property_events::relevant(a))
-                }).collect();
-                self.actor_io
-                    .queue_delta_events(delta, previous_sequence)
-                    .map_err(|e| e.to_string())?;
-                // `apply_delta` already admitted any catalog change into the world.
-                if let Some(responses) = delta.get("animation_responses") {
-                    playback::complete_animation_requests(&self.lua, responses)
-                        .map_err(|e| e.to_string())?;
+                // Only offline, standalone replication is simulated. Display
+                // and input commands without a sequence remain immediate.
+                if shared.is_none() && !local_only && !self.replication_lag().is_zero()
+                    && delta["sequence"].is_u64() && delta["actions"].is_array()
+                {
+                    let bytes = crate::json_bounds::encoded_len(delta);
+                    if self.lagged.len() >= 256 || self.lagged_bytes.saturating_add(bytes) > 4 * 1024 * 1024 {
+                        return Err("offline replication lag queue is full".into());
+                    }
+                    let mut held = delta.clone();
+                    for key in ["input_events", "input_capabilities", "engine_poses", "engine_owned_part_updates"] {
+                        held.as_object_mut().unwrap().remove(key);
+                    }
+                    self.lagged.push_back((Instant::now(), bytes, held));
+                    self.lagged_bytes += bytes;
+                } else {
+                    self.receive(delta, shared, &mut received_changes)?;
                 }
-                super::remotes::process_delta_events(
-                    &self.lua,
-                    &self.world,
-                    delta,
-                    previous_sequence,
-                )
-                .map_err(|e| e.to_string())?;
                 if let Some(capabilities) = delta.get("input_capabilities") {
                     input::update_capabilities(&self.lua, capabilities)
                         .map_err(|e| e.to_string())?;

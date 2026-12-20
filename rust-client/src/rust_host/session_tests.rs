@@ -1,6 +1,53 @@
 use super::*;
 
 #[test]
+fn offline_replication_lag_holds_order_and_releases_events_on_poll() {
+    let mut session = Session::new();
+    command(&mut session, json!({"op":"init","memory_mb":32,"snapshot":{
+        "version":1,"sequence":1,"offline_sandbox":true,"initial_replication_complete":true,
+        "services":{"Workspace":"ws"},"nodes":[
+            {"id":"game","class_name":"DataModel","name":"game"},
+            {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game"},
+            {"id":"n","class_name":"IntValue","name":"Counter","parent":"ws","properties":{"Value":0}}
+        ]
+    }}));
+    let init = command(&mut session, json!({"op":"execute","source":r#"
+        settings().Network.IncomingReplicationLag=60
+        seen={}
+        workspace.Counter.Changed:Connect(function(v) table.insert(seen,v) end)
+        return workspace.Counter.Value
+    "#}));
+    assert_eq!(init["values"],json!([0.0]),"{init}");
+    let update = |seq| json!({"op":"update","delta":{"version":1,"delta":true,"sequence":seq,
+        "actions":[{"kind":"set","id":"n","sequence":seq,"fields":{"Value":seq}}]}});
+    command(&mut session, update(2));
+    command(&mut session, update(3));
+    let read = json!({"op":"execute","source":"return workspace.Counter.Value,table.concat(seen,',')"});
+    assert_eq!(command(&mut session,read.clone())["values"],json!([0.0,""]));
+    let first = session.vm.as_mut().unwrap().lagged.front_mut().unwrap();
+    first.0 -= Duration::from_secs(61);
+    command(&mut session,json!({"op":"poll"}));
+    assert_eq!(command(&mut session,read.clone())["values"],json!([2.0,"2"]));
+    command(&mut session,json!({"op":"execute","source":"settings().Network.IncomingReplicationLag=0"}));
+    command(&mut session,json!({"op":"poll"}));
+    assert_eq!(command(&mut session,read.clone())["values"],json!([3.0,"2,3"]));
+    command(&mut session, update(4));
+    assert_eq!(command(&mut session,read)["values"],json!([4.0,"2,3,4"]));
+    command(&mut session,json!({"op":"execute","source":"settings().Network.IncomingReplicationLag=60"}));
+    let mut malformed = update(5);
+    malformed["delta"]["actions"][0]["kind"] = json!("invalid_kind");
+    command(&mut session,malformed);
+    command(&mut session,update(6));
+    command(&mut session,json!({"op":"execute","source":"settings().Network.IncomingReplicationLag=0"}));
+    let vm = session.vm.as_mut().unwrap();
+    assert!(vm.request(&json!({"op":"poll"}),None,true,None).is_err());
+    assert_eq!(vm.lagged.len(),1);
+    vm.request(&json!({"op":"poll"}),None,true,None).unwrap();
+    assert_eq!(vm.lagged_bytes,0);
+    assert_eq!(vm.world.borrow().sequence,6);
+}
+
+#[test]
 fn body_mover_legacy_snapshots_and_received_changes_share_force() {
     use crate::{engine_world_projection::ProjectionContext, engine_world_view::SharedWorldView};
     use rove_client_core::{schema::Schema, world::WorldStore};
