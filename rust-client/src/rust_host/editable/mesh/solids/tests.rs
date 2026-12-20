@@ -213,6 +213,30 @@ fn hollow_fragments_keep_closed_cavities_and_open_cut_rims() -> Result<()> {
 }
 
 #[test]
+fn capsule_part_bakes_and_negates_with_the_basic_capsule_surface() -> Result<()> {
+    let (lua, _ctx) = setup()?;
+    lua.load(r#"
+        local g = game:GetService("GeometryService")
+        local part = Instance.new("Part")
+        part.Shape = Enum.PartType.Capsule
+        part.Size = p(2,6,2)
+        local reference = g:CreateBasicMeshPart(Enum.BasicMeshPartShape.Capsule, {Size=part.Size})
+        local baked = g:BakeToMeshAsync(part)
+        local faces = #reference.MeshContent.Object:GetFaces()
+        assert(#baked.MeshContent.Object:GetFaces() == faces, "capsule baked as another shape")
+        assert(baked.Size == part.Size)
+        local neg = g:NegateAsync({part})[1]
+        assert(neg.TriangleCount == faces)
+        local restored = g:SeparateAsync({neg})[1]
+        assert(restored.Shape == Enum.PartType.Capsule)
+        baked.Anchored = true
+        baked.Parent = workspace
+        assert(workspace:Raycast(p(0,0,-2),p(0,0,4)))
+        assert(not workspace:Raycast(p(.9,2.9,-2),p(0,0,4)))
+    "#).exec()
+}
+
+#[test]
 fn bake_primitives_and_model_preserves_bounds_and_local_mesh_source() -> Result<()> {
     let (lua, _ctx) = setup()?;
     lua.load(

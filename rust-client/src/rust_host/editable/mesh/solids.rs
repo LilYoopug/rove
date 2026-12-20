@@ -148,10 +148,25 @@ impl Input {
             }
             return Err(err("Source mesh data is unavailable"));
         }
-        let shape = geometry::simulation_shape(&ctx.borrow(), &self.id);
+        // The collision primitive reader only recognizes PartTypes 0..=4.
+        // The solid tessellator also supports the authored capsule (5).
+        let shape = authored_shape(ctx, &self.id)
+            .and_then(|v| v.as_u64().or_else(|| v["$enum"]["value"].as_u64()))
+            .filter(|&n| n <= 5)
+            .map(|n| n as u8)
+            .unwrap_or_else(|| geometry::simulation_shape(&ctx.borrow(), &self.id));
         primitives::make(shape, self.size, 0.)
     }
 }
+
+fn authored_shape(ctx: &WorldRef, id: &str) -> Option<Json> {
+    if !world::is_a(ctx, id, "Part") {
+        return None;
+    }
+    let shape = world::get_property(ctx, id, "Shape").ok()?;
+    (shape.is_u64() || shape["$enum"]["type"] == "PartType").then_some(shape)
+}
+
 fn fields(ctx: &WorldRef, id: &str) -> serde_json::Map<String, Json> {
     let mut out = serde_json::Map::new();
     for k in [
