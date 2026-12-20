@@ -175,8 +175,17 @@ fn pending_pose(ctx: &WorldRef, id: &str, store: &Store, desired: &Poses) -> Opt
 }
 
 fn socket_offset(ctx: &WorldRef, id: String, batch: Option<(&Store, &Poses)>) -> Option<(String, Pose)> {
+    attachment_offset(ctx, id, batch, false)
+}
+
+fn attachment_offset(
+    ctx: &WorldRef,
+    id: String,
+    batch: Option<(&Store, &Poses)>,
+    allow_model: bool,
+) -> Option<(String, Pose)> {
     let mut offset = identity();
-    let owner = socket_endpoint(ctx, id, batch.is_none(), |node, bone| {
+    let owner = attachment_owner(ctx, id, batch.is_none(), allow_model, |node, bone| {
         let mut frame = read(ctx, node, "CFrame")?;
         if bone {
             let (store, desired) = batch?;
@@ -327,7 +336,8 @@ impl<'a> Segment<'a> {
             let mut frame = read(ctx, id, "CFrame")?;
             let immediate = parent(ctx, id)?;
             if immediate != link.parent {
-                let (owner, offset) = socket_offset(ctx, immediate, None)?;
+                // Match bone_parent: a static mount can end at a model pivot.
+                let (owner, offset) = attachment_offset(ctx, immediate, None, true)?;
                 if owner != link.parent {
                     return None;
                 }

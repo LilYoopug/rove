@@ -89,7 +89,7 @@ function M.SetTposeAdjustment(d,l,cf) d[label(d,l).."TposeAdjustment"]=cf end
 
 -- Fold static attachments into the socket offset. Stop at a parent bone
 -- on the driving side so its animated transform is applied only once.
-local function socket(a,driven,root)
+local function socket(a,driven,allowModel)
     local offset=CFrame.identity
     while a and is(a,"Attachment") do
         if is(a,"Bone") then
@@ -100,7 +100,7 @@ local function socket(a,driven,root)
         end
         a=a.Parent
     end
-    if a and (a==root or is(a,"BasePart")) then return a,offset end
+    if a and (is(a,"BasePart") or (allowModel and is(a,"Model"))) then return a,offset end
 end
 
 function M.LoadFromModel(rig,model)
@@ -123,7 +123,7 @@ function M.LoadFromModel(rig,model)
         elseif is(j,"Motor6D") then
             a,b,c0,c1=j.Part0,j.Part1,j.C0,j.C1
         elseif is(j,"Bone") then
-            a,c0=socket(j.Parent,false,model)
+            a,c0=socket(j.Parent,false,true)
             if a then
                 b,c0,c1=j,c0*j.CFrame,CFrame.identity
             end
