@@ -52,11 +52,32 @@ pub(super) fn class(name: &str) -> Option<&'static Value> {
     static MACHINE: OnceLock<Value> = OnceLock::new();
     static STREAM: OnceLock<Value> = OnceLock::new();
     static VIDEO_INPUT: OnceLock<Value> = OnceLock::new();
+    static NOISE: OnceLock<Value> = OnceLock::new();
+    static TRACKER: OnceLock<Value> = OnceLock::new();
+    if name == "RelativeGui" {
+        static RELATIVE: OnceLock<Value> = OnceLock::new();
+        return Some(RELATIVE.get_or_init(|| {
+            // No additional members in 751. Use the common GuiObject
+            // fields, excluding any Frame-specific members.
+            let mut record = class("Frame").expect("Frame catalog").clone();
+            record["name"] = name.into();
+            record["create_capability"] = "RobloxScript".into();
+            record["properties"].as_object_mut().unwrap().retain(|key, _| {
+                super::super::reflection::property("GuiObject", key).is_some()
+            });
+            record["properties"]["InputSink"] = serde_json::json!({
+                "value":{"$enum":{"type":"InputSink","name":"None","value":0}},"writable":true
+            });
+            record
+        }));
+    }
     let restricted = match name {
         "AvatarAbilityRules" => Some(&RULES),
         "StateMachineDefinition" => Some(&MACHINE),
         "TrackerStreamAnimation" => Some(&STREAM),
         "VideoDeviceInput" => Some(&VIDEO_INPUT),
+        "Noise" => Some(&NOISE),
+        "RTAnimationTracker" => Some(&TRACKER),
         _ => None,
     };
     if let Some(slot) = restricted {
@@ -77,6 +98,18 @@ pub(super) fn class(name: &str) -> Option<&'static Value> {
             // supplied a frame. Readiness is runtime-only and not serialized.
             if name == "VideoDeviceInput" {
                 record["properties"]["IsReady"] = serde_json::json!({"value":false,"writable":false});
+            }
+            if name == "RTAnimationTracker" {
+                // Hidden, non-replicated defaults from the 751 full dump.
+                // An active request does not imply any tracking input.
+                record["properties"] = serde_json::json!({
+                    "archivable":{"value":true,"writable":true},
+                    "Active":{"value":false,"writable":true},
+                    "EnableFallbackAudioInput":{"value":false,"writable":true},
+                    "SessionName":{"value":"","writable":true},
+                    "TrackerMode":{"value":{"$enum":{"type":"TrackerMode","name":"None","value":0}},"writable":false},
+                    "TrackerType":{"value":{"$enum":{"type":"TrackerType","name":"Face","value":1}},"writable":true}
+                });
             }
             record
         }));
