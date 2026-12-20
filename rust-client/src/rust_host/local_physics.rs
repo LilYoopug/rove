@@ -5008,7 +5008,11 @@ fn run_simulation(
             chosen.as_str()
         };
 
-        let local = world::local_fields(&ctx.borrow(), root_part).and_then(|f| f.motion_inputs());
+        let local = {
+            let w = ctx.borrow();
+            world::local_fields(&w, root_part).and_then(|f| f.motion_inputs())
+                .filter(|_| !has_received_components(&w, root_part))
+        };
         let ((root_pos, root_rot), size, lin_vel, ang_vel) = if let Some(inputs) = local {
             inputs
         } else {
@@ -11037,20 +11041,42 @@ pub(super) fn read_part_size(ctx: &world::WorldRef, id: &str) -> Option<[f64; 3]
         .filter(|s| s.iter().all(|c| c.is_finite() && *c >= 0.0))
 }
 
+fn has_received_components(w: &world::World, id: &str) -> bool {
+    if w.nodes.server_owned(id) != Some(true) { return false; }
+    let data = world::local_data(w, id);
+    let projected = w.nodes.projected(id);
+    ["Position", "Orientation", "Rotation"].into_iter().any(|key| {
+        !data.is_some_and(|d| d.local_overrides.contains_key(key))
+            && crate::rust_host::movement::independent_part_alias(data, projected, key)
+    })
+}
+
 pub(super) fn read_part_frame(ctx: &world::WorldRef, id: &str) -> Option<([f64; 3], [f64; 9])> {
-    if let Some(cf) = world::local_fields(&ctx.borrow(), id)
+    let w = ctx.borrow();
+    // A received component can supersede even a packed pose published by
+    // the previous solver step. Keep authored bodies on the packed path.
+    if has_received_components(&w, id) {
+        if let Ok(frame) = geometry::current_part_frame(&w, id, true) {
+            return Some((frame.position, frame.rotation));
+        }
+    }
+    if let Some(cf) = world::local_fields(&w, id)
         .and_then(|f| f.packed_frame().or_else(|| f.get("CFrame").and_then(parse_cframe_json)))
     {
         return Some(cf);
     }
-    if let Ok(value) = world::get_property(ctx, id, "CFrame") {
+    if let Ok(value) = world::get_property_from_world(&w, id, "CFrame") {
         if !value.is_null() {
             return parse_cframe_json(&value);
         }
     }
-    if ctx.borrow().nodes.class_name(id) == Some("Terrain") {
+    if w.nodes.class_name(id) == Some("Terrain") {
         return Some(([0.; 3], IDENTITY_ROT));
     }
+    if let Ok(frame) = geometry::current_part_frame(&w, id, true) {
+        return Some((frame.position, frame.rotation));
+    }
+    drop(w);
     let pos = read_vec3_prop(ctx, id, "Position")?;
     Some((pos, IDENTITY_ROT))
 }
