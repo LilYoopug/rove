@@ -560,12 +560,28 @@ impl PoolMesh {
             }) {return None;}
         }
         let boundary=self.boundary(center,lo,hi);
+        // A fully flooded hull displaces its own volume, not its enclosing
+        // box. Rotate cached local moments instead of clipping every face.
+        let fully_wet = || {
+            if let Some((_,offset,cov)) = mesh.and_then(FixedGeometry::solid_moments) {
+                let rotate = |v: Vector| std::array::from_fn(|i|
+                    (0..3).map(|k| axes[k][i]*v[k]).sum());
+                let spin_load = omega.map(|w| {
+                    let local = axes.map(|axis| dot3(axis,w));
+                    let trace = cov[0][0]+cov[1][1]+cov[2][2];
+                    rotate(sub3(scale3(local,trace),cov.map(|row| dot3(row,local))))
+                });
+                return Immersion {
+                    fraction:1., center:add3(center,rotate(offset)), spin_load,
+                    touches:true, shape_clipped:true, ..Default::default()
+                };
+            }
+            crate::rust_host::frame_phases::local_physics::owned_shore_cut(
+                shape,rotation,half,center,[0.,1.,0.],f64::INFINITY,omega)
+        };
         if tiles.is_empty() || matches!(boundary,Boundary::Uniform(true)) {
             if let Boundary::Uniform(full)=boundary {
-                return Some(if full {
-                    crate::rust_host::frame_phases::local_physics::owned_shore_cut(
-                        shape,rotation,half,center,[0.,1.,0.],f64::INFINITY,omega)
-                } else { Immersion::default() });
+                return Some(if full { fully_wet() } else { Immersion::default() });
             }
             if let Boundary::Plane(normal,height)=boundary {
                 if let Some(faces)=mesh.and_then(|m|m.water_faces()).filter(|f|f.len()<=16384) {
@@ -639,8 +655,7 @@ impl PoolMesh {
         let volume=base.volume+cuts.volume;
         let fraction=(volume/total).min(1.);
         if fraction>=1.-1e-12 {
-            return Some(crate::rust_host::frame_phases::local_physics::owned_shore_cut(
-                shape,rotation,half,center,[0.,1.,0.],f64::INFINITY,omega));
+            return Some(fully_wet());
         }
         let moment=add3(base.moment,cuts.moment);
         Some(Immersion {
