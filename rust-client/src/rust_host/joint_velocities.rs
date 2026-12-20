@@ -173,6 +173,9 @@ fn sample(
             continue;
         }
         active.push(track);
+        if let Some(g) = &t.graph_source {
+            g.prepare_masks(t.parameters.as_deref());
+        }
         intervals.push(1. / 1024_f64);
         let dt = intervals.last_mut().unwrap();
         if t.fade_elapsed < t.fade_duration && t.target_weight != t.fade_from {
@@ -258,15 +261,21 @@ fn sample(
             let t = track.borrow();
             let blend = t.graph_source.as_ref().and_then(|g| g.blend.as_ref());
             let sources = blend.map_or_else(
-                || [(t.timeline(), 1., Default::default()), ("", 0., Default::default()), ("", 0., Default::default())],
+                || [(t.timeline(), 1., t.graph_source.as_ref().map(|g| g.window).unwrap_or_default()),
+                    ("", 0., Default::default()), ("", 0., Default::default())],
                 |b| b.samples(t.parameters.as_deref()),
             );
-            for (source, weight, _) in sources.into_iter().chain(blend.into_iter().flat_map(|b| b.composite_inputs())) {
+            for (source, weight, window) in sources.into_iter().chain(blend.into_iter().flat_map(|b| b.composite_inputs())) {
                 if weight == 0. { continue; }
                 let Some(clip) = store.animation_clips.get(source) else { continue };
                 for channel in &clip.poses().channels {
                     budget = budget.checked_sub(1).ok_or_else(|| err("ApplyJointVelocities exceeds channel limit"))?;
                     let [.., a, b] = channel.path.as_slice() else { continue };
+                    // Each input is visited separately here, so test its
+                    // branch coverage before merging motor clocks.
+                    if t.graph_source.as_ref().is_some_and(|g| g.mask_weight(window, b) == 0.) {
+                        continue;
+                    }
                     let explicit = t.targets.as_ref().and_then(|m| m.get(b));
                     let targets = if let Some(id) = explicit {
                         by_id.get(id.as_ref())
@@ -309,7 +318,6 @@ fn sample(
             [start, stop]
         };
         let blend = t.graph_source.as_ref().and_then(|g| g.blend.as_ref());
-        if let Some(g) = &t.graph_source { g.prepare_masks(t.parameters.as_deref()); }
         let sources = blend.map_or_else(
             || [(t.timeline(), 1., t.graph_source.as_ref().map(|g| g.window).unwrap_or_default()),
                 ("", 0., Default::default()), ("", 0., Default::default())],
