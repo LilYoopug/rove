@@ -273,6 +273,40 @@ struct AppliedLoad {
     torque: [f64; 3],
 }
 
+impl AppliedLoad {
+    // Only continuous forces precede the fluid passes. Velocity drives
+    // and mechanical joint reactions are solved after the fluid impulses.
+    fn external(body: &SimulatedAssembly) -> Self {
+        let mut load = Self::default();
+        for mover in &body.movers {
+            match mover {
+                MoverSpec::Force { force, frame, location } => {
+                    let f = mul_mat_vec(&frame.basis(&body.rot), *force);
+                    load.force = add3(load.force, f);
+                    if let (Some(point), Some(mass)) = (location, &body.inertia) {
+                        let arm = mul_mat_vec(&body.rot, sub3(*point, mass.center));
+                        load.torque = add3(load.torque, cross3(arm, f));
+                    }
+                }
+                MoverSpec::Torque { torque, frame } => {
+                    load.torque = add3(load.torque, mul_mat_vec(&frame.basis(&body.rot), *torque));
+                }
+                _ => {}
+            }
+        }
+        load
+    }
+
+    fn free_velocity(&self, body: &SimulatedAssembly, gravity: f64, h: f64) -> ([f64;3], [f64;3]) {
+        let mut linear = add3(body.lin_vel, scale3(self.force, h / body.mass));
+        if !body.humanoid_flying { linear[1] -= gravity * h; }
+        let spin = if self.torque == [0.;3] { body.ang_vel } else {
+            add3(body.ang_vel, body.spin(scale3(self.torque, h)))
+        };
+        (linear, spin)
+    }
+}
+
 fn motion_bucket(bodies: &[SimulatedAssembly], i: usize, gravity: f64, load: AppliedLoad) -> usize {
     let body = &bodies[i];
     let width = motion_width(body);
@@ -285,20 +319,10 @@ fn motion_bucket(bodies: &[SimulatedAssembly], i: usize, gravity: f64, load: App
     } else {
         // Sum loads in world space before estimating acceleration. Opposing
         // forces can cancel translation but still produce an angular couple.
-        let AppliedLoad { mut force, mut torque } = load;
+        let AppliedLoad { force, torque } = load;
         for mover in &body.movers {
             match mover {
-                MoverSpec::Force { force: f, frame, location } => {
-                    let f = mul_mat_vec(&frame.basis(&body.rot), *f);
-                    force = add3(force, f);
-                    if let (Some(point), Some(mass)) = (location, &body.inertia) {
-                        let arm = mul_mat_vec(&body.rot, sub3(*point, mass.center));
-                        torque = add3(torque, cross3(arm, f));
-                    }
-                }
-                MoverSpec::Torque { torque: t, frame } => {
-                    torque = add3(torque, mul_mat_vec(&frame.basis(&body.rot), *t));
-                }
+                MoverSpec::Force { .. } | MoverSpec::Torque { .. } => {}
                 MoverSpec::LinearVelocity(drive) => {
                     if let Some((other, impulse)) = drive.preview_impulse(bodies, i, 1. / DEFAULT_STEP_HZ, false) {
                         let speed = add3(body.lin_vel, scale3(impulse, body.mass.recip()));
@@ -6103,12 +6127,16 @@ fn run_simulation(
         let preview_h = dt / clocks[2] as f64;
         for i in 0..assemblies.len() {
             if regular_steps == clocks[2] { break; }
-            let mut load = joint_forces.get(&i).copied().unwrap_or_default();
+            let mut load = AppliedLoad::external(&assemblies[i]);
             if let Some(air) = &atmosphere {
-                air.velocity_change(ctx, &mut assemblies[i], preview_h, start_time, Some(&mut load));
+                air.preview(ctx, &mut assemblies[i], gravity, preview_h, start_time, &mut load);
             }
             if let Some(water) = &mut water {
                 water.preview(ctx, &mut assemblies[i], gravity, preview_h, &mut water_cursor, &mut load);
+            }
+            if let Some(joint) = joint_forces.get(&i) {
+                load.force = add3(load.force, joint.force);
+                load.torque = add3(load.torque, joint.torque);
             }
             let steps = clocks[motion_bucket(&assemblies, i, gravity, load)];
             if steps <= cap { regular_steps = regular_steps.max(steps); }
@@ -6465,7 +6493,7 @@ fn run_simulation(
                 // noncolliding body entering the water mid-frame.
                 if water.as_ref().is_some_and(|w| w.may_wet(ctx,area)) { continue; }
             }
-            let bucket = if adaptive { motion_bucket(&assemblies, i, gravity, AppliedLoad::default()) } else { 0 };
+            let bucket = if adaptive { motion_bucket(&assemblies, i, gravity, AppliedLoad::external(&assemblies[i])) } else { 0 };
             if clocks[bucket] < substeps {
                 used_clocks[bucket] = true;
                 assemblies[i].fall_clock = Some(bucket as u8);

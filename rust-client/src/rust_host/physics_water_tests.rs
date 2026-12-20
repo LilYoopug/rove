@@ -70,6 +70,45 @@ fn buoyant_crossing_splits_a_dry_rail_at_its_turnaround() {
 }
 
 #[test]
+fn adaptive_stepping_applies_external_force_before_fluid_drag() {
+    let (lua,ctx,_) = tests::setup_world(Vec::new());
+    for (key,value) in [("PhysicsSteppingMethod",2),("FluidForces",1)] {
+        world::set_engine_property(&ctx,"ws",key,json!({"$enum":{"type":key,"value":value}}),None).unwrap();
+    }
+    let scenario = r#"
+        fill()
+        workspace.Gravity=0
+        workspace.AirDensity=.01
+        for _,case in {{.05,7200,1},{.2,18000,2},{.05,60000,4},{.01,15000,2,true}} do
+            local density,accel,steps,air=table.unpack(case)
+            local p=part(air and 60 or 0,24,density)
+            p.Size=Vector3.one
+            p.CanCollide=false
+            p.EnableFluidForces=air==true
+            local drive=Instance.new("BodyForce",p)
+            drive.Force=v(p:GetMass()*accel,0,0)
+            local h=1/(60*steps)
+            local x,speed=p.Position.X,0
+            for n=1,steps do
+                speed+=accel*h
+                if air then
+                    local rho=workspace.AirDensity*20^(-24/100000)
+                    speed-=.5*rho*speed^2*h/p:GetMass()
+                else
+                    speed/=1+h*(10+.3*math.min(speed,60))/p:GetMass()
+                end
+                x+=speed*h
+            end
+            workspace:StepPhysics(1/60)
+            near(p.Position.X,x)
+            near(p.AssemblyLinearVelocity.X,speed)
+            p:Destroy()
+        end
+    "#;
+    lua.load(format!("{SETUP}\n{scenario}")).exec().unwrap();
+}
+
+#[test]
 fn adaptive_stepping_samples_buoyancy_after_implicit_drag() {
     let (lua,ctx,_) = tests::setup_world(Vec::new());
     world::set_engine_property(&ctx,"ws","PhysicsSteppingMethod",
