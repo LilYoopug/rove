@@ -4261,6 +4261,43 @@ fn mesh_part(id: &str, name: &str, vertices: &[[f64; 3]], faces: &[[usize; 3]]) 
 }
 
 #[test]
+fn received_solid_substitution_rebases_collision_before_commit() -> mlua::Result<()> {
+    let (vertices, faces) = mesh_box([20., 0., 0.], 1., 0, false);
+    let mut src = mesh_part("solid", "SourceSolid", &vertices, &faces);
+    src["class_name"] = json!("UnionOperation");
+    src["properties"]["CFrame"]["$cframe"]["position"] = json!([20,0,0]);
+    src["properties"]["TriangleCount"] = json!(faces.len());
+    let mut bad = src.clone();
+    bad["id"] = json!("broken");
+    bad["name"] = json!("Broken");
+    bad["parent"] = json!("rs");
+    bad["properties"]["CollisionGeometry"]["triangles"][0] = json!([0,1,999]);
+    bad["properties"]["TriangleCount"] = json!(999);
+    let (lua, _) = spatial_test_world(vec![src, bad]);
+    lua.load(r#"
+        local src = workspace.SourceSolid
+        src.Position = Vector3.new(30,0,0)
+        src.Size = Vector3.new(2,2,2)
+        local dst = Instance.new("IntersectOperation", workspace)
+        dst.Anchored = true
+        dst.Position = Vector3.new(50,0,0)
+        dst.Size = Vector3.new(8,4,4)
+        dst:SubstituteGeometry(src)
+        local function check(x)
+            local hit = workspace:Raycast(Vector3.new(x+1.5,10,0),Vector3.new(0,-20,0))
+            assert(hit and hit.Instance == dst and math.abs(hit.Distance-9) < 0.001, "wrong collision")
+            assert(not workspace:Raycast(Vector3.new(x+3,10,0),Vector3.new(0,-20,0)))
+        end
+        check(50)
+        dst.Position = Vector3.new(70,0,0)
+        src.Position = Vector3.new(10,0,0)
+        assert(not pcall(dst.SubstituteGeometry,dst,game:GetService("ReplicatedStorage").Broken))
+        assert(dst.TriangleCount == src.TriangleCount)
+        check(70)
+    "#).exec()
+}
+
+#[test]
 fn received_mesh_solid_round_trip_keeps_local_shape_and_inertia() -> mlua::Result<()> {
     let (vertices, faces) = mesh_box([20., 0., 0.], 1., 0, false);
     let mut mesh = mesh_part("source", "Source", &vertices, &faces);

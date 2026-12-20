@@ -752,6 +752,14 @@ fn substitution_fields(
         "UnscaledVolInertiaOffDiags",
     ] {
         let mut value = world::stored_property(ctx, source, name).unwrap_or_default();
+        if name == "CollisionGeometry" {
+            // Received triangles are in the source's original world frame.
+            // Validate and normalize before comparing or publishing any field.
+            geometry::apply_mesh::local_geometry(ctx, source, id, &mut value)?;
+            if let Some(data) = value.as_object_mut() {
+                data.remove("material");
+            }
+        }
         // A populated destination is not evidence of usable source geometry.
         if matches!(name, "CollisionGeometry" | "MeshContent" | "PhysicsData")
             && !value.is_null() && value != "" && value["$content"]["source_type"] != 0
