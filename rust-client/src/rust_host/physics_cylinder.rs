@@ -113,6 +113,11 @@ impl AngularImpact {
             dot3(self.axis, bodies[i].spin(self.axis)));
         let sum = response(&mc.ep0) + response(&mc.ep1);
         if sum > 0. {
+            if let ConstraintKind::Socket(socket) = mc.kind {
+                if socket.pinned_impact(mc, bodies, self.axis, self.end - self.target, self.outgoing) {
+                    return;
+                }
+            }
             physics_socket::Socket::rotate(mc, bodies, self.axis,
                 self.end - self.target, (self.rate - self.outgoing) / sum);
         }

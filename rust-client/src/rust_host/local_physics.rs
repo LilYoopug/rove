@@ -6468,7 +6468,7 @@ fn run_simulation(
             if pivots.deferred(index) {
                 if let ConstraintKind::Socket(socket) = mc.kind {
                     loads::solve(joint_loads.get_mut(index).map(|r| &mut r.1), mc, &mut assemblies, h,
-                        |b| socket.project_angles(mc, b));
+                        |b| socket.project_angles(mc, b, false));
                 }
                 continue;
             }
@@ -8583,7 +8583,7 @@ fn project_mechanical_constraint(
         ConstraintKind::Torsion(spring) => spring.project(mc, assemblies),
         ConstraintKind::Plane => { project_plane(mc, assemblies); }
         ConstraintKind::Socket(socket) => {
-            socket.project_angles(mc, assemblies);
+            socket.project_angles(mc, assemblies, true);
             physics_socket::pin(mc, assemblies);
         }
         ConstraintKind::Line(_) | ConstraintKind::Animation(_) => {}
