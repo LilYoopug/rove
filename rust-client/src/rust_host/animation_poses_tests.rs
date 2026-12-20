@@ -510,6 +510,9 @@ fn start_blend_expression(lua: &Lua, player: bool, expression: &str) {
         for _,pair in {{"Run",1},{"Idle",0},{"Walk",.5}} do
             local n=node(types.ClipNode)
             n:SetAttribute("AnimationId",pair[1])
+            if onceRun and pair[1]=="Run" then
+                n:SetAttribute("PlayMode",Enum.AnimationNodePlayMode[onceRun])
+            end
             if liveStride and pair[1]=="Run" then
                 local drive=Instance.new("AnimationValueNodeDefinition",g)
                 drive.NodeType=Enum.AnimationValueNodeType.Expression
@@ -529,9 +532,6 @@ fn start_blend_expression(lua: &Lua, player: bool, expression: &str) {
             end
             if bounceRun and pair[1]=="Run" then
                 n:SetAttribute("PlayMode",Enum.AnimationNodePlayMode.PingPong)
-            end
-            if onceRun and pair[1]=="Run" then
-                n:SetAttribute("PlayMode",Enum.AnimationNodePlayMode[onceRun])
             end
             if sharedWindows then
                 n:SetAttribute("AnimationId","Shared")
@@ -2840,6 +2840,61 @@ fn blend_scales_child_clips_and_speed_nodes() {
                     assert(math.abs(arm.AssemblyLinearVelocity.X-v)<.01)
                 end
             "#).exec().unwrap();
+        }
+    }
+}
+
+#[test]
+fn independent_once_blend_reverses_from_end_without_jumping_on_rate_changes() {
+    for player in [false,true] {
+        for mode in ["OnceAndHold","OnceAndReset"] {
+            let (lua,ctx)=setup();
+            lua.globals().set("onceRun",mode).unwrap();
+            lua.globals().set("unsynced",true).unwrap();
+            lua.globals().set("liveStride",true).unwrap();
+            start_blend_for(&lua,player);
+            step(&lua,&ctx,0.);
+            for (name,x) in [("Idle",0.),("Walk",4.),("Run",12.)] {
+                let mut data=clip(x);
+                if name=="Run" {
+                    for time in [1.75,1.25] {
+                        data["keyframes"].as_array_mut().unwrap().insert(1,json!({
+                            "time":time,"name":"Keyframe","poses":[],"markers":[{"name":"Hit","value":time.to_string()}]
+                        }));
+                    }
+                }
+                complete(&lua,name,data);
+            }
+            lua.load(r#"
+                movement:SetParameter("Travel",1)
+                if not usePlayer then
+                    hits={}
+                    movement:GetMarkerReachedSignal("Hit"):Connect(function(v) table.insert(hits,v) end)
+                end
+            "#).exec().unwrap();
+            let check=|speed:i32,dt:f64,want:f64| {
+                lua.load(format!("movement:SetParameter('Stride',{speed})")).exec().unwrap();
+                step(&lua,&ctx,dt);
+                let x=lua.load("return joint.Transform.X").eval::<f64>().unwrap();
+                assert!((x-want).abs()<0.001,"{mode} player={player} speed={speed}: {x} vs {want}");
+            };
+            check(-1,0.5,9.);
+            if !player {
+                lua.load(r#"
+                    joint.Enabled=false
+                    animator:ApplyJointVelocities({joint})
+                    assert(math.abs(arm.AssemblyLinearVelocity.X+6)<.01)
+                    joint.Enabled=true
+                "#).exec().unwrap();
+            }
+            check(0,0.125,9.);
+            check(-2,0.25,6.);
+            check(1,0.5,9.);
+            if !player {
+                let sched=lua.app_data_ref::<scheduler::SchedulerRef>().unwrap().clone();
+                scheduler::step(&lua,&sched,std::time::Instant::now(),std::time::Duration::from_secs(1));
+                assert_eq!(lua.load("return table.concat(hits,',')").eval::<String>().unwrap(),"1.75,1.25,1.25");
+            }
         }
     }
 }
