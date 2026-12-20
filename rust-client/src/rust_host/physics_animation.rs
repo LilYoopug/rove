@@ -94,6 +94,27 @@ impl Drive {
         })
     }
 
+    fn linear_impulse(&self, mc: &MechanicalConstraintSpec, bodies: &[SimulatedAssembly],
+        goal: [f64;3], q: [f64;3], relative: [f64;3], h: f64) -> Option<[f64;3]> {
+        let delta = self.linear.delta(sub3(goal, q), relative, h);
+        let response = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]].map(|axis| {
+            add3(mc.ep0.point_delta(bodies, goal, axis), mc.ep1.point_delta(bodies, q, axis))
+        });
+        let raw = geometry::assembly_inertia::solve(response, delta).ok()?;
+        Some(align::cap(raw, self.linear.limit * h))
+    }
+
+    pub(super) fn sweep_impulse(&self, mc: &MechanicalConstraintSpec, bodies: &[SimulatedAssembly],
+        h: f64, gravity: f64) -> Option<[f64;3]> {
+        if !self.linear.active() { return None; }
+        let (p, r, v, w, ..) = eval_endpoint(&mc.ep0, bodies);
+        let (q, _, u, ..) = eval_endpoint(&mc.ep1, bodies);
+        let offset = mul_mat_vec(&r, self.pos);
+        let mut relative = sub3(u, add3(v, cross3(w, offset)));
+        relative[1] += slider::relative_gravity(mc, bodies, 1., gravity * h);
+        self.linear_impulse(mc, bodies, add3(p, offset), q, relative, h)
+    }
+
     pub(super) fn apply(
         &self,
         mc: &MechanicalConstraintSpec,
@@ -105,15 +126,7 @@ impl Drive {
         let (goal, basis) = compose_frame(p, r, self.pos, self.rot);
         if self.linear.active() {
             let velocity = add3(v, cross3(w, sub3(goal, p)));
-            let delta = self.linear.delta(sub3(goal, q), sub3(u, velocity), h);
-            let response = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]].map(|axis| {
-                add3(
-                    mc.ep0.point_delta(bodies, goal, axis),
-                    mc.ep1.point_delta(bodies, q, axis),
-                )
-            });
-            if let Ok(raw) = geometry::assembly_inertia::solve(response, delta) {
-                let impulse = align::cap(raw, self.linear.limit * h);
+            if let Some(impulse) = self.linear_impulse(mc, bodies, goal, q, sub3(u, velocity), h) {
                 mc.ep0.push(bodies, goal, scale3(impulse, -1.));
                 mc.ep1.push(bodies, q, impulse);
             }

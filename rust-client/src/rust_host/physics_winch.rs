@@ -58,25 +58,40 @@ impl Winch {
         (desired, self.force * h)
     }
 
+    pub(super) fn sample(
+        self,
+        mc: &MechanicalConstraintSpec,
+        bodies: &[SimulatedAssembly],
+        h: f64,
+        gravity_kick: f64,
+    ) -> Option<([f64;3], [f64;3], [f64;3])> {
+        let (p0, _, v0, ..) = eval_endpoint(&mc.ep0, bodies);
+        let (p1, _, v1, ..) = eval_endpoint(&mc.ep1, bodies);
+        let diff = sub3(p1, p0);
+        let distance = len3(diff);
+        let mut relative = sub3(v1, v0);
+        if gravity_kick != 0. {
+            relative[1] += slider::relative_gravity(mc, bodies, 1., gravity_kick);
+        }
+        let axis = separation_axis(diff, distance, relative);
+        let inv = mc.ep0.response(bodies, p0, axis) + mc.ep1.response(bodies, p1, axis);
+        if inv <= 0. {
+            return None;
+        }
+        // Slow down near the target without commanding a step past it.
+        let (desired, cap) = self.command(distance, h);
+        let current = dot3(relative, axis);
+        let impulse = scale3(axis, ((desired - current) / inv).clamp(-cap, cap));
+        Some((p0, p1, impulse))
+    }
+
     pub(super) fn apply(
         self,
         mc: &MechanicalConstraintSpec,
         bodies: &mut [SimulatedAssembly],
         h: f64,
     ) {
-        let (p0, _, v0, ..) = eval_endpoint(&mc.ep0, bodies);
-        let (p1, _, v1, ..) = eval_endpoint(&mc.ep1, bodies);
-        let diff = sub3(p1, p0);
-        let distance = len3(diff);
-        let axis = separation_axis(diff, distance, sub3(v1, v0));
-        let inv = mc.ep0.response(bodies, p0, axis) + mc.ep1.response(bodies, p1, axis);
-        if inv <= 0. {
-            return;
-        }
-        // Slow down near the target without commanding a step past it.
-        let (desired, cap) = self.command(distance, h);
-        let current = dot3(sub3(v1, v0), axis);
-        let impulse = scale3(axis, ((desired - current) / inv).clamp(-cap, cap));
+        let Some((p0, p1, impulse)) = self.sample(mc, bodies, h, 0.) else { return };
         mc.ep0.push(bodies, p0, scale3(impulse, -1.));
         mc.ep1.push(bodies, p1, impulse);
     }

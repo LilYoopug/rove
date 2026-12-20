@@ -660,6 +660,14 @@ pub(super) fn force_travel(bodies: &[SimulatedAssembly], constraints: &[Mechanic
     let zero = Aabb3 { min: [0.;3], max: [0.;3] };
     for mc in constraints {
         let (first, reaction) = match mc.kind {
+            ConstraintKind::Rope { winch: Some(motor), .. } => {
+                let Some((_, _, impulse)) = motor.sample(mc, bodies, dt, gravity * dt) else { continue };
+                (scale3(impulse, -1.), true)
+            }
+            ConstraintKind::Animation(ref drive) => {
+                let Some(impulse) = drive.sweep_impulse(mc, bodies, dt, gravity) else { continue };
+                (scale3(impulse, -1.), true)
+            }
             ConstraintKind::Prismatic { actuator_type: 1 | 2, limits_enabled, lower_limit, upper_limit, .. }
                 if !limits_enabled || lower_limit != upper_limit => {
                 let (p, r, v, _, ma, _) = eval_endpoint(&mc.ep0, bodies);
