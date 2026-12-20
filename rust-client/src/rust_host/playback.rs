@@ -31,6 +31,7 @@ const TWEEN_GOAL_LIMIT: usize = 32;
 mod animation_clip;
 #[path = "animation_poses.rs"]
 mod animation_poses;
+pub(crate) use animation_poses::prepare_pose_scale;
 #[path = "rig_description.rs"]
 mod rig_description;
 #[path = "finger_controls.rs"]

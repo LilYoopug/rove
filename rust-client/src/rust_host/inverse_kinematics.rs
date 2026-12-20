@@ -16,6 +16,19 @@ pub(super) struct Results {
     rest: Poses,
 }
 impl Results {
+    pub(super) fn scale(&mut self, ids: &[String], ratio: f64) {
+        if !self.rest.is_empty() {
+            for id in ids {
+                if let Some(rest) = self.rest.get_mut(id) {
+                    rest.position = rest.position.map(|v| v * ratio);
+                }
+            }
+        }
+        // Cached nodes and smoothed targets are in pre-scale world space.
+        self.controls.retain(|id, s| !ids.iter().any(|node| node == id
+            || node == &s.root || node == &s.end || node == &s.target));
+    }
+
     pub(super) fn rest(&self, id: &str) -> Option<Pose> {
         self.rest.get(id).cloned()
     }

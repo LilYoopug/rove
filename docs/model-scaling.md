@@ -50,12 +50,14 @@ data-structure budgets, not a process RSS measurement.
 
 ## limits and evidence
 
-Animator descendants are rejected until skeletal pose scaling is integrated.
+Animator descendants are supported. Playback scales clip translations with
+the model and keeps ownership of scaled joint and bone transforms until
+release. Scaling also resizes IK rest translations and invalidates cached
+chain results before property callbacks run.
 Terrain and unsupported mesh/constraint subclasses are also explicit errors.
 Received models need known canonical scale and required geometry; unavailable
-snapshot fields are not replaced with invented defaults. This change scales
-attachment local frames; it does not add the missing independent attachment
-world-transform API.
+snapshot fields are not replaced with invented defaults. For attachment
+world transforms, see [attachment transforms](attachment-transforms.md).
 
 The tests replay 453 property observations from the saved Studio
 `0.745.0.7451137` physics capture, plus regressions for exact restoration, clones,

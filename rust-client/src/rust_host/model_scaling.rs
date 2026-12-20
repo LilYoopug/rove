@@ -956,7 +956,9 @@ fn apply(
     } else {
         None
     };
+    let commit_poses = crate::rust_host::playback::prepare_pose_scale(lua, ctx, &writes);
     let changes = world::apply_scale_batch(ctx, &writes, state, command)?;
+    commit_poses(lua, &ids, target / current);
     if let Some((actor, results, revisions)) = replay_revisions {
         reconcile_batch(ctx, actor, &writes, results, revisions);
     }
