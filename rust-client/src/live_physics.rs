@@ -2403,6 +2403,8 @@ pub(crate) struct ColliderMemo {
     /// Seat welds present at the last collision build, including at join.
     seat_welds: Vec<Arc<str>>,
     seat_mount: Option<SeatMount>,
+    seat_center: Option<AttachedCenter>,
+    floor_centers: HashMap<Arc<str>, Option<AttachedCenter>>,
     // Resolve newly created and edited links against the committed view,
     // after all endpoint updates in the batch have arrived.
     pending_links: std::collections::HashSet<Arc<str>, foldhash::fast::RandomState>,
@@ -2458,15 +2460,48 @@ struct WeldMemo {
     stamp: u32,
 }
 
+// A world-space mass center belongs to the pose at which it was observed.
+// Keep the offset in the source body's axes, not the passenger's axes.
+struct AttachedCenter {
+    id: Arc<str>,
+    created: Option<u64>,
+    revision: u64,
+    offset: [f64; 3],
+}
+
+impl AttachedCenter {
+    fn resolve(cache: &mut Option<Self>, node: &ReadOnlyNode,
+        (origin, axes): crate::character_contacts::Frame) -> Option<[f64; 3]> {
+        if !node.has_property("AssemblyCenterOfMass") {
+            *cache = None;
+            return None;
+        }
+        let created = node.created_sequence();
+        let revision = node.metadata_u64("property_revisions", "AssemblyCenterOfMass").unwrap_or(0);
+        if let Some(saved) = cache.as_ref().filter(|v| v.id.as_ref() == node.id()
+            && v.created == created && v.revision == revision) {
+            return Some(std::array::from_fn(|i| origin[i] +
+                (0..3).map(|j| axes[i*3+j]*saved.offset[j]).sum::<f64>()));
+        }
+        *cache = None;
+        let center = received_vector(node.property("AssemblyCenterOfMass"))?;
+        let offset = crate::movement_math::part_offset(&axes,
+            std::array::from_fn(|i| center[i]-origin[i]));
+        *cache = Some(Self { id: node.shared_id(), created, revision, offset });
+        Some(center)
+    }
+}
+
 struct SeatBase {
     pose: crate::character_contacts::Frame,
     source: ReadOnlyNode,
     origin: [f64; 3],
+    center: Option<[f64; 3]>,
 }
 
 impl SeatBase {
     fn rider_velocity(&self, view: &WorldView, position: [f64; 3]) -> [f64; 3] {
-        SurfaceMotion::read(view, &self.source, self.origin, None, None).at(position)
+        SurfaceMotion::read(view, &self.source, self.origin, self.center, None).at(position)
     }
 }
 
@@ -2492,6 +2527,17 @@ pub(crate) struct SurfaceMotion {
 }
 
 impl SurfaceMotion {
+    fn floor(view: &WorldView, node: &ReadOnlyNode, pose: crate::character_contacts::Frame,
+        centers: &mut HashMap<Arc<str>, Option<AttachedCenter>>) -> Option<Self> {
+        let center = if node.has_property("AssemblyCenterOfMass") {
+            let saved = centers.entry(node.shared_id()).or_default();
+            AttachedCenter::resolve(saved, node, pose)
+        } else {
+            None
+        };
+        Self::placed(view, node, pose.0, center, Some(pose.1))
+    }
+
     pub(crate) fn received(view: &WorldView, node: &ReadOnlyNode, origin: [f64; 3]) -> Option<Self> {
         Self::received_with_center(view, node, origin, None)
     }
@@ -2775,11 +2821,11 @@ impl ColliderMemo {
         let motions = Arc::make_mut(&mut self.floor_motion);
         // Expanded hulls have their own axes. The mass offset belongs to
         // the parent mesh at its resolved weld pose, not the first hull.
-        let placed_motion = |index, node: &ReadOnlyNode| {
+        let placed_motion = |index, node: &ReadOnlyNode, centers: &mut HashMap<Arc<str>, Option<AttachedCenter>>| {
             let c = simulator.surfaces.collider(index);
             let center = self.mesh_floors.get(&index).map_or(c.center, |m| m.center);
             let axes = self.welded_rotations.get(&index).copied().unwrap_or(c.rotation);
-            SurfaceMotion::placed(view, node, center, None, Some(axes))
+            SurfaceMotion::floor(view, node, (center,axes), centers)
         };
         let mut update = |index, motion| {
             let extra = self.mesh_floors.get(&index).map_or(0..0, |m| m.extra.clone());
@@ -2792,10 +2838,12 @@ impl ColliderMemo {
             let Some(entry) = self.parts.get(&id) else { continue };
             let motion = view.read_only_node(&id).and_then(|node| {
                 if entry.welded_floor && entry.floor_index != u32::MAX {
-                    return placed_motion(entry.floor_index, &node);
+                    return placed_motion(entry.floor_index, &node, &mut self.floor_centers);
                 }
-                let origin = read_surface_pose(&node).map(|pose| pose.0)
-                    .or_else(|| received_vector_ref(read_node_frame(&node)?.get("position")))?;
+                if let Some(pose) = read_surface_pose(&node) {
+                    return SurfaceMotion::floor(view, &node, pose, &mut self.floor_centers);
+                }
+                let origin = received_vector_ref(read_node_frame(&node)?.get("position"))?;
                 SurfaceMotion::received(view, &node, origin)
             });
             if !entry.inherits_motion && entry.floor_index != u32::MAX {
@@ -2810,7 +2858,7 @@ impl ColliderMemo {
                 }
                 let motion = motion.or_else(|| {
                     let node = view.read_only_node(member)?;
-                    placed_motion(index, &node)
+                    placed_motion(index, &node, &mut self.floor_centers)
                 });
                 update(index,motion);
             }
@@ -2920,14 +2968,16 @@ impl ColliderMemo {
     fn seat_base(
         welds: &mut HashMap<Arc<str>, WeldMemo, foldhash::fast::RandomState>,
         mount_cache: &mut Option<SeatMount>,
+        center_cache: &mut Option<AttachedCenter>,
         view: &WorldView,
         parents: &HashMap<String, String>,
         seat: &str,
     ) -> Option<SeatBase> {
-        let direct = |id: &str| {
+        let mut direct = |id: &str| {
             let source = view.read_only_node(id)?;
             let pose = read_surface_pose(&source)?;
-            Some(SeatBase { pose, source, origin: pose.0 })
+            let center = AttachedCenter::resolve(center_cache, &source, pose);
+            Some(SeatBase { pose, source, origin: pose.0, center })
         };
         let anchored = |id: &str| view.read_only_node(id)
             .is_some_and(|node| node.property_bool("Anchored") == Some(true));
@@ -3825,7 +3875,7 @@ fn received_surfaces_near(
                     }
                     parts.get_mut(node.id()).unwrap().floor_index = surfaces.len() as u32;
                     SurfaceMotion::collect(floor_motion, surfaces.len(),
-                        SurfaceMotion::received(view, &node, bounds.center));
+                        SurfaceMotion::floor(view, &node, (bounds.center,bounds.rotation), &mut memo.floor_centers));
                     surfaces.push(bounds);
                 } else {
                     unanchored.push((bounds, node.shared_id()));
@@ -3928,7 +3978,7 @@ fn received_surfaces_near(
                             pose:(origin,rotation),members:Vec::new(),
                         });
                     }
-                    SurfaceMotion::received(view, &node, origin)
+                    SurfaceMotion::floor(view, &node, (origin,rotation), &mut memo.floor_centers)
                 })
             });
             if let Some(hub) = placement.and_then(|&(root,_)| memo.floor_members.get_mut(root)) {
@@ -3949,7 +3999,7 @@ fn received_surfaces_near(
                 record_material(materials, surfaces.len(), surface_material(&raw));
             }
             SurfaceMotion::collect(floor_motion, surfaces.len(), inherited.or_else(|| {
-                SurfaceMotion::placed(view, &view.read_only_node(id)?, bounds.center, None, Some(bounds.rotation))
+                SurfaceMotion::floor(view, &view.read_only_node(id)?, (bounds.center,bounds.rotation), &mut memo.floor_centers)
             }));
             surfaces.push(bounds);
         }
@@ -4021,6 +4071,7 @@ fn received_surfaces_near(
     }
     // Parts that are gone (or no longer parts) were not visited this build.
     memo.parts.retain(|_, entry| entry.stamp == stamp);
+    memo.floor_centers.retain(|key, saved| saved.is_some() && memo.parts.contains_key(key));
     memo.counts[0] = surfaces.len();
     if materials.capacity() > materials.len().saturating_mul(4).max(64) {
         materials.shrink_to_fit();
@@ -5646,7 +5697,7 @@ impl LocalPrediction {
         let mut pose = seat_pose(view, welds, root_key, self.released_seat_weld.as_deref(),
             class_parents, &mut self.seat_rig, |seat| {
                 ColliderMemo::seat_base(&mut self.collider_memo.welds, &mut self.collider_memo.seat_mount,
-                    view, class_parents, seat)
+                    &mut self.collider_memo.seat_center, view, class_parents, seat)
             });
         for control in controls {
             match control["kind"].as_str() {
@@ -7026,6 +7077,9 @@ mod tests {
             (16,json!({"CenterOfMass":[0,0,0]}),0.),
             (17,json!({"AssemblyCenterOfMass":{"$vector3":[5,-0.5,0]}}),5.),
             (18,json!({"UnscaledCofm":{"$vector3":[3,0,0]}}),5.),
+            (19,json!({"Position":[2,-0.5,0]}),7.),
+            (20,json!({"AssemblyAngularVelocity":[0,2,0]}),7.),
+            (21,json!({"Orientation":[0,180,0]}),-3.),
         ] {
             let delta = json!({"version":1,"delta":true,"sequence":seq,"actions":[
                 {"kind":"set","sequence":seq,"id":"1:7","fields":fields}
@@ -7040,7 +7094,7 @@ mod tests {
                 1. + (seq-10) as f64 * 0.01).unwrap();
             let motion = p.collider_memo.floor_motion.values().next().unwrap();
             assert_eq!(motion.at([0.;3]),[0.,0.,2.*x],"seq {seq}");
-            assert_eq!(p.collider_builds,1);
+            assert_eq!(p.collider_builds,if seq < 19 {1} else if seq < 21 {2} else {3});
         }
     }
 
@@ -12277,6 +12331,11 @@ mod tests {
             (7, serde_json::json!({"ReplicationPV":{"position":[10,1,10],"rotation_id":2,
                 "decoded_velocities":[[6,0,0],[0,1,0]]}}), [6.,0.,-1.]),
             (8, serde_json::json!({"AssemblyLinearVelocity":{"$vector3":[0,0,0]}}), [0.,0.,-1.]),
+            (9, serde_json::json!({"Position":[15,1,10]}), [0.,0.,-1.]),
+            (10, serde_json::json!({"Orientation":[0,90,0]}), [-1.,0.,0.]),
+            (11, serde_json::json!({"AssemblyCenterOfMass":[13,1,10]}), [0.,0.,-2.]),
+            (12, serde_json::json!({"Position":[17,1,10]}), [0.,0.,-2.]),
+            (13, serde_json::json!({"AssemblyCenterOfMass":null}), [0.;3]),
         ] {
             world.apply_delta(&serde_json::json!({"version":1,"delta":true,"sequence":seq,"actions":[
                 {"kind":"set","sequence":seq,"id":"1:30","fields":fields}
