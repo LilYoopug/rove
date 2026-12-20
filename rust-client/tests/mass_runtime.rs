@@ -180,6 +180,38 @@ fn local_physical_edits_make_mass_property_and_method_agree() {
     }
 }
 #[test]
+fn angle_aliases_use_the_latest_rotation_in_their_own_euler_order() {
+    for shared in [false, true] {
+        let mut h = Harness::new(shared, vec![part("p", 10.)]);
+        let sample = r#"
+            local p = workspace.p
+            local o,r = p.Orientation,p.Rotation
+            local function check(cf)
+                return (cf.RightVector-p.CFrame.RightVector).Magnitude < 0.00005
+                   and (cf.UpVector-p.CFrame.UpVector).Magnitude < 0.00005
+            end
+            return check(CFrame.fromOrientation(math.rad(o.X),math.rad(o.Y),math.rad(o.Z))),
+                check(CFrame.Angles(math.rad(r.X),math.rad(r.Y),math.rad(r.Z)))
+        "#;
+        assert_eq!(h.run(sample),json!([true,true]));
+        for fields in [
+            json!({"Orientation":{"$vector3":[30,45,60]}}),
+            json!({"Rotation":{"$vector3":[-50,20,15]}}),
+            json!({"Orientation":{"$vector3":[70,-30,0]}}),
+            json!({"CFrame":frame(20.)}),
+        ] {
+            h.update("p",fields);
+            assert_eq!(h.run(sample),json!([true,true]));
+        }
+        let mut p = part("p", 0.);
+        p["properties"].as_object_mut().unwrap().remove("CFrame");
+        p["properties"]["Rotation"] = json!({"$vector3":[0,0,45]});
+        let mut partial = Harness::new(shared, vec![p]);
+        assert_eq!(partial.run("return workspace.p.Orientation.Z"),json!([45.]));
+    }
+}
+
+#[test]
 fn script_and_render_frames_follow_split_pose_edits() {
     for shared in [false,true] {
         let mut p = part("p",10.);
