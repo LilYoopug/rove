@@ -6092,6 +6092,30 @@ fn game_settings_noop(_l: &Lua, _c: &WorldRef, _i: &str, _a: MultiValue) -> mlua
     Ok(MultiValue::new())
 }
 
+fn engine_setting_setter(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, value: Value) -> mlua::Result<bool> {
+    let Some(default) = ctx.borrow().nodes.class_name(id)
+        .and_then(world::settings_defaults).and_then(|map| map.get(key)) else {
+        return Ok(false);
+    };
+    let encoded = match (key, value) {
+        ("ThreadPoolConfig", value) => {
+            let code = super::enums::cast_enum_arg(lua, "ThreadPoolConfig", Some(&value), 1)?;
+            let name = super::enums::catalog_name("ThreadPoolConfig", code.into())
+                .ok_or_else(|| mlua::Error::runtime("invalid ThreadPoolConfig"))?;
+            json!({"$enum":{"type":"ThreadPoolConfig","name":name,"value":code}})
+        }
+        ("IncomingReplicationLag", Value::Integer(n)) => json!(n as f64),
+        ("IncomingReplicationLag", Value::Number(n)) if n.is_finite() => json!(n),
+        (_, Value::Boolean(b)) if default.is_boolean() => json!(b),
+        _ => return Err(mlua::Error::runtime(format!("invalid value for {key}"))),
+    };
+    if !world::get_property(ctx, id, key).is_ok_and(|old| world::attribute_value_eq(&old, &encoded)) {
+        world::set_engine_property(ctx, id, key, encoded, None)?;
+        world::emit_property_changed(lua, ctx, id, key)?;
+    }
+    Ok(true)
+}
+
 fn client_setting_setter(
     lua: &Lua,
     ctx: &WorldRef,
@@ -9844,6 +9868,13 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     })?;
     lua.globals().set("Stats", stats.clone())?;
     lua.globals().set("stats", stats)?;
+    for class in ["TaskScheduler", "NetworkSettings"] {
+        for key in world::settings_defaults(class).unwrap().keys() {
+            if !matches!(key.as_str(), "HttpProxyEnabled" | "HttpProxyURL" | "ThreadPoolSize") {
+                world::register_keyed_setter(ctx, key, engine_setting_setter);
+            }
+        }
+    }
     for property in [
         "MouseSensitivity",
         "GamepadCameraSensitivity",
