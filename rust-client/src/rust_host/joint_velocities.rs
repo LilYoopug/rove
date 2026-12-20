@@ -165,53 +165,6 @@ fn sample(
     // the end of the clip, and bound the interval at high playback speeds.
     let store = ensure_store(lua);
     let scale = model_scale(ctx, animator);
-    let mut active = Vec::new();
-    let mut intervals = Vec::new();
-    for track in &store.tracks {
-        let t = track.borrow();
-        if t.animator != animator || !contributes(&t) {
-            continue;
-        }
-        active.push(track);
-        if let Some(g) = &t.graph_source {
-            g.prepare_masks(t.parameters.as_deref());
-        }
-        intervals.push(1. / 1024_f64);
-        let dt = intervals.last_mut().unwrap();
-        if t.fade_elapsed < t.fade_duration && t.target_weight != t.fade_from {
-            // Subnormal durations must not turn the shared divisor into zero.
-            let step = t.fade_duration / 1024.;
-            if step > 0. { *dt = dt.min(step); }
-        }
-        if !t.playing { continue; }
-        let speed = rate(&t, &store).abs();
-        if speed == 0. { continue; }
-        let length = t.length.unwrap_or(t.position);
-        if length <= 0. { continue; }
-        // Both poses must represent the same wall-clock interval for every
-        // contributing input. Otherwise a short leg gets clipped while the
-        // final displacement is still divided by the longer parent interval.
-        let mut limit = |duration: f64, rate: f64, scale: f64, bounce: bool| {
-            if duration <= 0. || rate <= 0. || scale <= 0. { return; }
-            let leg = if bounce { duration * 0.5 } else { duration };
-            let step = leg.min((1. / 1024.) / scale) / rate / speed;
-            if step > 0. { *dt = dt.min(step); }
-        };
-        limit(length, 1., 1., false);
-        let Some(g) = t.graph_source.as_ref() else { continue };
-        let Some(b) = &g.blend else {
-            limit(length, 1., g.window.speed, g.window.ping_pong());
-            continue;
-        };
-        let inputs = b.samples(t.parameters.as_deref()).into_iter().chain(b.composite_inputs());
-        for (id, weight, window) in inputs {
-            if weight == 0. { continue; }
-            let Some(clip) = store.animation_clips.get(id) else { continue };
-            let duration = window.duration(clip["length"].as_f64().unwrap_or(length));
-            let rate = if g.independent() { g.child_rate(window).abs() } else { duration / length };
-            limit(duration, rate, window.speed, window.ping_pong());
-        }
-    }
     let mut by_path = HashMap::<String, HashMap<String, Vec<usize>>>::new();
     let mut by_id = HashMap::<&str, Vec<usize>>::new();
     for (index, j) in joints.iter().enumerate() {
@@ -252,6 +205,75 @@ fn sample(
             if depth == best { out.push(index); }
         }
     };
+    let mut scan_budget = 65536usize;
+    let mut active = Vec::new();
+    let mut intervals = Vec::new();
+    for track in &store.tracks {
+        let t = track.borrow();
+        if t.animator != animator || !contributes(&t) {
+            continue;
+        }
+        active.push(track);
+        if let Some(g) = &t.graph_source {
+            g.prepare_masks(t.parameters.as_deref());
+        }
+        intervals.push(1. / 1024_f64);
+        let dt = intervals.last_mut().unwrap();
+        if t.fade_elapsed < t.fade_duration && t.target_weight != t.fade_from {
+            // Subnormal durations must not turn the shared divisor into zero.
+            let step = t.fade_duration / 1024.;
+            if step > 0. { *dt = dt.min(step); }
+        }
+        if !t.playing { continue; }
+        let speed = rate(&t, &store).abs();
+        if speed == 0. { continue; }
+        let length = t.length.unwrap_or(t.position);
+        if length <= 0. { continue; }
+        // Both poses must represent the same wall-clock interval for every
+        // contributing input. Otherwise a short leg gets clipped while the
+        // final displacement is still divided by the longer parent interval.
+        let interval = |duration: f64, rate: f64, scale: f64, bounce: bool| {
+            if duration <= 0. || rate <= 0. || scale <= 0. { return f64::INFINITY; }
+            let leg = if bounce { duration * 0.5 } else { duration };
+            let step = leg.min((1. / 1024.) / scale) / rate / speed;
+            if step > 0. { step } else { f64::INFINITY }
+        };
+        *dt = dt.min(interval(length, 1., 1., false));
+        let Some(g) = t.graph_source.as_ref() else { continue };
+        let Some(b) = &g.blend else {
+            *dt = dt.min(interval(length, 1., g.window.speed, g.window.ping_pong()));
+            continue;
+        };
+        let inputs = b.samples(t.parameters.as_deref()).into_iter().chain(b.composite_inputs());
+        for (id, weight, window) in inputs {
+            if weight == 0. { continue; }
+            let Some(clip) = store.animation_clips.get(id) else { continue };
+            let duration = window.duration(clip["length"].as_f64().unwrap_or(length));
+            let rate = if g.independent() { g.child_rate(window).abs() } else { duration / length };
+            let candidate = interval(duration, rate, window.speed, window.ping_pong());
+            if candidate >= *dt { continue; }
+            // Only pay for branch resolution when a child would actually
+            // shorten the sampling window for this track.
+            for channel in &clip.poses().channels {
+                scan_budget = scan_budget.checked_sub(1).ok_or_else(|| err("ApplyJointVelocities exceeds channel limit"))?;
+                let [.., a, b] = channel.path.as_slice() else { continue };
+                if g.mask_weight(window, b) == 0. { continue; }
+                let explicit = t.targets.as_ref().and_then(|m| m.get(b));
+                let targets = if let Some(id) = explicit {
+                    by_id.get(id.as_ref())
+                } else {
+                    by_path.get(a).and_then(|v| v.get(b))
+                };
+                let Some(targets) = targets else { continue };
+                scan_budget = scan_budget.checked_sub(targets.len()).ok_or_else(|| err("ApplyJointVelocities exceeds channel limit"))?;
+                select(targets, &channel.path, explicit.is_some(), &mut matched);
+                if !matched.is_empty() {
+                    *dt = candidate;
+                    break;
+                }
+            }
+        }
+    }
     let mut joint_dt = vec![intervals[0]; joints.len()];
     if intervals.iter().any(|&dt| dt != intervals[0]) {
         let mut parents: Vec<_> = (0..intervals.len()).collect();

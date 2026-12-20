@@ -547,7 +547,7 @@ fn start_blend_expression(lua: &Lua, player: bool, expression: &str) {
                     local m=node(types.MaskNode)
                     wire(m,"Pose",n)
                     local mask=wire(m,"Mask",nil)
-                    mask:SetAttribute("Arm",amount)
+                    mask:SetAttribute("Arm",if hideRunArm then 0 else amount)
                     mask:SetAttribute("Bone",1)
                     n=m
                 end
@@ -3000,6 +3000,30 @@ fn rotating_joint_velocity_includes_the_child_socket_arm() {
         local expected=-math.sqrt(2)*math.pi/4
         assert(math.abs(v.X-expected)<.002 and math.abs(v.Y-expected)<.002,tostring(v))
         assert(math.abs(arm.AssemblyAngularVelocity.Z-math.pi/4)<.002)
+    "#).exec().unwrap();
+}
+
+#[test]
+fn masked_short_child_does_not_shrink_the_visible_motor_clock() {
+    let (lua,ctx)=setup();
+    lua.load("unsynced=true;maskRun=true;hideRunArm=true").exec().unwrap();
+    start_blend(&lua);
+    complete(&lua,"Idle",clip(0.));
+    complete(&lua,"Walk",clip(4.));
+    let mut run=clip(1.);
+    run["length"]=json!(1e-17);
+    run["keyframes"][1]["time"]=json!(1e-17);
+    complete(&lua,"Run",run);
+    lua.load("movement:SetParameter('Travel',.75)").exec().unwrap();
+    step(&lua,&ctx,0.5);
+    lua.load(r#"
+        assert(math.abs(joint.Transform.X-.5)<.001,tostring(joint.Transform))
+        joint.Enabled=false
+        for _,direction in {1,-1} do
+            movement:AdjustSpeed(direction)
+            animator:ApplyJointVelocities({joint})
+            assert(math.abs(arm.AssemblyLinearVelocity.X-direction)<.001,tostring(arm.AssemblyLinearVelocity))
+        end
     "#).exec().unwrap();
 }
 
