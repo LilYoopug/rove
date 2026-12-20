@@ -247,7 +247,9 @@ fn pair_contact(first:&Member,second:&Member,pressure:bool)->Option<([f64;3],f64
     if !pressure {return owned_overlap(a,b);}
     match (a.shape,b.shape) {
         (1,1) => owned_overlap(a,b),
-        (1|2,1|2) => owned_support_patch(a,b).map(|p|(p.0,0.)),
+        // Wedge bases and vertical faces can also carry pressure. Require
+        // a finite contact patch so a ridge or corner cannot act as a face.
+        (1..=4,1..=4) => owned_support_patch(a,b).map(|p|(p.0,0.)),
         _ => None,
     }
 }
@@ -474,7 +476,7 @@ fn side_pressure(members:&[Member], pairs:&[(usize,usize,(f64,f64))],
         predicted[i].1.linear[k]-predicted[j].1.linear[k]+dt*(d[i][k]-d[j][k]));
     for &(i,j,(mu,_)) in pairs {
         let (a,b) = (&members[i],&members[j]);
-        if [a,b].iter().any(|m| !matches!(m.solved.loads.primitive.unwrap_or(1),1|2) ||
+        if [a,b].iter().any(|m| !matches!(m.solved.loads.primitive.unwrap_or(1),1..=4) ||
             m.solved.frame.angular.iter().any(|w|w.abs()>1e-9)) { continue; }
         let Some((n,_)) = pair_contact(a,b,true) else { continue };
         if n[1].abs()>1e-9 || dot(n,std::array::from_fn(|k|
