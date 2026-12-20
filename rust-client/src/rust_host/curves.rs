@@ -36,7 +36,9 @@ struct RotationKey {
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct Marker {
-    time: f32,
+    // Keep decoded 2400 Hz ticks aligned with motion keys internally.
+    // Luau still reads and replaces markers at float precision.
+    time: f64,
     value: Box<str>,
 }
 
@@ -77,8 +79,8 @@ impl Data {
         match self {
             Self::Float(keys) => keys[index].time,
             Self::Rotation(keys) => keys[index].time,
-            Self::Marker(keys) => keys[index].time as f64,
-            Self::Variant(keys) => keys[index].time as f64,
+            Self::Marker(keys) => keys[index].time,
+            Self::Variant(keys) => keys[index].time,
             Self::Unknown => unreachable!(),
         }
     }
@@ -118,7 +120,7 @@ impl Data {
             Self::Variant(keys) if class == "ValueCurve" => variant::validate(keys)?,
             Self::Marker(keys) if class == "MarkerCurve" => {
                 for key in keys {
-                    finite(key.time as f64)?;
+                    finite(key.time)?;
                     validate_marker(&key.value)?;
                 }
             }
@@ -134,7 +136,7 @@ impl Data {
             Self::Marker(keys) => {
                 let key = &keys[index];
                 let row = lua.create_table_with_capacity(0, 2)?;
-                row.raw_set("Time", key.time)?;
+                row.raw_set("Time", key.time as f32)?;
                 row.raw_set("Value", key.value.as_ref())?;
                 return Ok(Value::Table(row));
             }
@@ -255,8 +257,48 @@ fn class(ctx: &WorldRef, id: &str) -> mlua::Result<String> {
         .map(str::to_owned)
         .ok_or_else(|| err("curve instance is unavailable or destroyed"))
 }
-fn received_float(ctx: &WorldRef, id: &str) -> Option<Data> {
+const MAX_MARKER_BYTES: usize = 16 + MAX_KEYS * (64 * 4 + 1 + 4);
+
+fn marker_data(bytes: &[u8]) -> Option<Data> {
+    let keys = animation_codec::decode_marker_keys(bytes)?;
+    let result = Data::Marker(keys.into_iter().map(|(time, value)| Marker {
+        time, value: value.into(),
+    }).collect());
+    result.validate("MarkerCurve", false).ok()?;
+    Some(result)
+}
+
+const MAX_ROTATION_BYTES: usize = 16 + MAX_KEYS * 29;
+
+fn rotation_data(bytes: &[u8]) -> Option<Data> {
+    let keys = animation_codec::decode_rotation_keys(bytes)?;
+    let mut result = Vec::with_capacity(keys.len());
+    for k in keys {
+        let left = k.mode == 2 || result.last().is_some_and(|p: &RotationKey| p.interpolation == 2);
+        result.push(RotationKey {
+            time: k.time,
+            rotation: cframe::quat_matrix(k.quaternion),
+            interpolation: k.mode.into(),
+            left: left.then_some(k.left),
+            right: (k.mode == 2).then_some(k.right),
+        });
+    }
+    let data = Data::Rotation(result);
+    data.validate("RotationCurve", false).ok()?;
+    Some(data)
+}
+
+fn received_keys(ctx: &WorldRef, id: &str, class: &str) -> Option<Data> {
     let raw = world::get_property(ctx, id, "ValuesAndTimes").ok()?;
+    if class == "ValueCurve" {
+        return variant::decode_binary(&values::decode_hex(raw.get("$bytes_hex")?.as_str()?, MAX_BYTES).ok()?);
+    }
+    if class == "RotationCurve" {
+        return rotation_data(&values::decode_hex(raw.get("$bytes_hex")?.as_str()?, MAX_ROTATION_BYTES).ok()?);
+    }
+    if class == "MarkerCurve" {
+        return marker_data(&values::decode_hex(raw.get("$bytes_hex")?.as_str()?, MAX_MARKER_BYTES).ok()?);
+    }
     let bytes = values::decode_hex(raw.get("$bytes_hex")?.as_str()?, 16 + MAX_KEYS * 18).ok()?;
     float_data(&bytes)
 }
@@ -265,7 +307,8 @@ fn float_data(bytes: &[u8]) -> Option<Data> {
     let keys = animation_codec::decode_float_keys(bytes)?;
     let mut result = Vec::with_capacity(keys.len());
     for k in keys {
-        let left = result.last().is_some_and(|prev: &FloatCurveKey| prev.interpolation == 2)
+        let left = k.tangent_flags & 1 != 0
+            || result.last().is_some_and(|prev: &FloatCurveKey| prev.interpolation == 2)
             || k.mode == 2;
         result.push(FloatCurveKey {
             time: k.time, value: k.value, interpolation: i32::from(k.mode),
@@ -296,8 +339,8 @@ fn data(ctx: &WorldRef, id: &str) -> mlua::Result<Arc<Data>> {
     }
     let received = w.nodes.get(id).unwrap().server_owned;
     drop(w);
-    if received && class == "FloatCurve" {
-        if let Some(keys) = received_float(ctx, id) {
+    if received {
+        if let Some(keys) = received_keys(ctx, id, &class) {
             let data = Arc::new(keys);
             // A read is not a local edit: cache only against this revision,
             // without journaling or displacing edits when the cache is full.
@@ -607,8 +650,8 @@ fn indices(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Resul
     let time = number(args.front())?;
     let d = data(ctx, id)?;
     let n = d.len()?;
-    let time = if matches!(&*d, Data::Variant(_)) {
-        time as f32 as f64
+    let time = if let Data::Variant(keys) = &*d {
+        variant::resolve_time(keys, time as f32 as f64)
     } else {
         time
     };
@@ -624,11 +667,8 @@ fn partition(d: &Data, n: usize, time: f64, strict: bool) -> usize {
     let mut hi = n;
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
-        if if strict {
-            d.time(mid) < time
-        } else {
-            d.time(mid) <= time
-        } {
+        let key_time = d.time(mid);
+        if key_time < time || (!strict && key_time == time) {
             lo = mid + 1
         } else {
             hi = mid
@@ -685,11 +725,13 @@ fn insert(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result
             };
             let value = value.to_str()?;
             validate_marker(&value)?;
+            let at = keys.partition_point(|k| (k.time as f32) < time);
+            let existing = keys.get(at).filter(|k| k.time as f32 == time);
             let marker = Marker {
-                time,
+                time: existing.map_or(time as f64, |k| k.time),
                 value: value.as_ref().into(),
             };
-            insert_sorted(keys, marker, |k| k.time as f64, Data::Marker)?
+            insert_sorted(keys, marker, |k| k.time, Data::Marker)?
         }
         Data::Float(keys) => {
             let key = float_key(&args[0])?;
@@ -779,6 +821,11 @@ fn set_keys(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Resu
                     return Err(err("curve storage limit exceeded"));
                 }
                 keys.push(key);
+            }
+            if let Data::Variant(old) = original.as_ref() {
+                for key in &mut keys {
+                    key.time = variant::resolve_time(old, key.time);
+                }
             }
             keys.sort_by(|a, b| a.time.partial_cmp(&b.time).unwrap());
             keys.dedup_by(|a, b| a.time == b.time);

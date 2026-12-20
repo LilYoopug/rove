@@ -116,10 +116,53 @@ fn sampled_water_in_a_received_hull_gap_produces_no_lift() {
     })]);
     lua.load(format!("{SETUP}\n{}",r#"
         local sensor=Instance.new("FluidForceSensor",workspace.Bars)
+        local probe=Instance.new("BuoyancySensor",workspace.Bars)
         near(sensor.BuoyancyForce.Y/workspace.Gravity,0)
+        assert(not probe.TouchingSurface,"fragmented water inside the gap")
         t:FillBlock(cf(48,64,0),v(32,128,128),Enum.Material.Water)
+        assert(probe.TouchingSurface,"water inside the right bar")
         near(sensor.BuoyancyForce.Y/workspace.Gravity,32*128*128,1)
         near(sensor.BuoyancyTorque.Z/workspace.Gravity,48*32*128*128,10)
+    "#)).exec().unwrap();
+}
+
+#[test]
+fn fragmented_gap_does_not_hide_submerged_bars() {
+    let mut cells = Vec::new();
+    for x in 0..36 {
+        for y in 0..33 {
+            for z in 0..32 {
+                cells.push(x<12 || x>=24 || ((14..22).contains(&x) && (x+y+z)%2==0));
+            }
+        }
+    }
+    let (lua,_,_) = tests::setup_world(vec![json!({
+        "id":"lake","class_name":"Terrain","name":"Terrain","parent":"ws","server_owned":true,
+        "properties":{"CollisionGeometry":{
+            "kind":"voxel_grid","origin":[-72,0,-64],"cell_size":[4,4,4],
+            "dimensions":[36,33,32],"occupancy":cells,
+            "material":{"$enum":{"type":"Material","value":2048}}
+        }}
+    }), json!({
+        "id":"bars","class_name":"MeshPart","name":"Bars","parent":"ws",
+        "received_creation_complete":true,"properties":{
+            "Size":{"$vector3":[144,128,128]},"InitialSize":{"$vector3":[144,128,128]},
+            "UnscaledVolume":1572864,"Anchored":false,"Massless":false,
+            "CFrame":{"$cframe":{"position":[0,64,0],"rotation":[1,0,0,0,1,0,0,0,1]}},
+            "PhysicalConfigData":{"$bytes_hex":crate::physical_config::tests::platform_hex(1)}
+        }
+    })]);
+    lua.load(format!("{SETUP}\n{}",r#"
+        local probe=Instance.new("BuoyancySensor",workspace.Bars)
+        assert(probe.FullySubmerged,"wet bars with a fragmented gap")
+        t:FillBlock(cf(42,130,2),v(4,4,4),Enum.Material.Air)
+        assert(not probe.FullySubmerged,"hole above the bar")
+        t:FillBlock(cf(42,130,2),v(4,4,4),Enum.Material.Water)
+        assert(probe.FullySubmerged,"restored headroom")
+        t:FillBlock(cf(-42,62,2),v(4,4,4),Enum.Material.Air)
+        assert(not probe.FullySubmerged,"hole inside the bar")
+        local s=Instance.new("FluidForceSensor",workspace.Bars)
+        near(s.BuoyancyForce.Y/workspace.Gravity,1572864-64,1)
     "#)).exec().unwrap();
 }
 
@@ -168,6 +211,24 @@ fn received_hull_gaps_exclude_water_from_touch_lift_and_overhead() {
         t:FillBlock(cf(14,82,2),v(4,4,4),Enum.Material.Air)
         near(s.BuoyancyForce.Y/workspace.Gravity,204800-64,0.1)
         assert(not probe.FullySubmerged,"dry patch inside the body")
+        t:FillBlock(cf(14,82,2),v(4,4,4),Enum.Material.Water)
+        -- Over 512 disconnected cells between the bars, all created locally.
+        for x=-6,6,4 do
+            for y=42,122,4 do
+                for z=-38,38,4 do
+                    if (x+y+z)%8==2 then
+                        t:FillBlock(cf(x,y,z),v(4,4,4),Enum.Material.Water)
+                    end
+                end
+            end
+        end
+        assert(probe.FullySubmerged,"fragmented local gap")
+        -- More grid cells than the probe region: use the bounded row walk.
+        t:FillBlock(cf(200,80,0),v(80,80,80),Enum.Material.Water)
+        assert(probe.FullySubmerged,"distant pool changed coverage")
+        t:FillBlock(cf(14,82,2),v(4,4,4),Enum.Material.Air)
+        assert(not probe.FullySubmerged,"drained after local fragmentation")
+        near(s.BuoyancyForce.Y/workspace.Gravity,204800-64,0.1)
     "#)).exec().unwrap();
 }
 
@@ -1177,6 +1238,33 @@ fn distant_water_islands_preserve_rotated_shore_moments() {
 }
 
 #[test]
+fn dense_water_banks_reject_empty_sphere_corners() {
+    // All 520 faces lie inside the padded crop, even for the dry probe.
+    // The closest point on the first wedge is (3/8, 1/2, 0).
+    let mut vertices = Vec::new();
+    let mut triangles = Vec::new();
+    for i in 0..65 {
+        let base = vertices.len();
+        for [x,y,z] in [[3,4,0],[5,4,0],[5,5,0],[3,4,1],[5,4,1],[5,5,1]] {
+            vertices.push([x as f64/8., y as f64/8., (i*2+z) as f64/256.]);
+        }
+        for face in [[0,2,1],[3,4,5],[0,1,4],[0,4,3],[1,2,5],[1,5,4],[2,0,3],[2,3,5]] {
+            triangles.push(face.map(|j| base+j));
+        }
+    }
+    let (_lua,ctx,_) = tests::setup_world(vec![json!({
+        "id":"pond","class_name":"Terrain","name":"Terrain","parent":"ws","server_owned":true,
+        "properties":{"CollisionGeometry":{"kind":"triangle_mesh","material":2048,
+            "vertices":vertices,"triangles":triangles}}
+    })]);
+    let ball = |radius:f64| geometry::terrain_voxels::water::sample_bounds(
+        &ctx,"pond",[-radius;3],[radius;3],true,Some(([0.;3],radius)),None,None,None,None,None);
+    assert!(!ball(0.62).touches);
+    assert!(ball(0.625).touches);
+    assert!(ball(0.63).touches);
+}
+
+#[test]
 fn sloping_water_shell_local_buoyancy_and_sensor() {
     let (lua,ctx,_) = tests::setup_world(vec![json!({
         "id":"pond","class_name":"Terrain","name":"Terrain","parent":"ws","server_owned":true,
@@ -1543,7 +1631,7 @@ fn automatic_buoyancy_notices_initial_and_updated_snapshot_water() {
 #[test]
 fn mixed_pool_projected_headroom_excludes_dry_corners() {
     for height in [10.,9.99] {
-        let (_,ctx,_)=tests::setup_world(vec![
+        let (lua,ctx,_)=tests::setup_world(vec![
             json!({"id":"bank","class_name":"Terrain","parent":"ws","server_owned":true,
                 "properties":{"CollisionGeometry":{"kind":"triangle_mesh","material":2048,
                 "vertices":[[-7,8,-4],[0,8,-4],[0,8,3],[-7,24,-4],[0,24,-4],[0,24,3]],
@@ -1553,6 +1641,32 @@ fn mixed_pool_projected_headroom_excludes_dry_corners() {
                 "cell_size":[4,height,8],"dimensions":[1,1,1],"occupancy":[true],"materials":[2048]}}})
         ]);
         // The bank z=x+3 clears the disk and yawed square but cuts their bounds.
+        lua.globals().set("full_column",height==10.).unwrap();
+        lua.load(r#"
+            local assets=game:GetService("AssetService")
+            local m=assets:CreateEditableMesh()
+            local v=Vector3.new
+            local a,b,c,d=m:AddVertex(v(0,0,0)),m:AddVertex(v(4,0,0)),m:AddVertex(v(0,4,0)),m:AddVertex(v(0,0,4))
+            m:AddTriangle(a,c,b);m:AddTriangle(a,b,d);m:AddTriangle(a,d,c);m:AddTriangle(b,c,d)
+            local mesh=assets:CreateMeshPartAsync(Content.fromObject(m))
+            mesh.Parent=workspace
+            mesh.CFrame=CFrame.new(0,12,-1.5)
+            mesh.CustomPhysicalProperties=PhysicalProperties.new(1,0,0)
+            local f=Instance.new("FluidForceSensor",mesh)
+            local weight=mesh.Mass*workspace.Gravity
+            assert(math.abs(f.BuoyancyForce.Y-weight)<.01,tostring(f.BuoyancyForce.Y/weight))
+            assert(f.BuoyancyTorque.Magnitude<.01,tostring(f.BuoyancyTorque))
+            local sensor=Instance.new("BuoyancySensor",mesh)
+            assert(sensor.TouchingSurface and sensor.FullySubmerged==full_column,"initial")
+            mesh.CFrame=CFrame.new(0,12,0)
+            assert(sensor.TouchingSurface and not sensor.FullySubmerged,"exposed tip")
+            assert(f.BuoyancyForce.Y<weight-.01)
+            -- Same bounding box, but the dry corner is outside the rotated hull.
+            mesh.CFrame=CFrame.new(0,12,0,0,0,-1,0,1,0,1,0,0)
+            assert(sensor.TouchingSurface and sensor.FullySubmerged==full_column,"rotated")
+            assert(math.abs(f.BuoyancyForce.Y-weight)<.01)
+            assert(f.BuoyancyTorque.Magnitude<.01)
+        "#).exec().unwrap();
         let upright=[0.,-1.,0.,1.,0.,0.,0.,0.,1.];
         let c=std::f64::consts::FRAC_1_SQRT_2;
         let yaw=[c,0.,c,0.,1.,0.,-c,0.,c];

@@ -189,20 +189,10 @@ impl Fold {
             clip.touch(store.clock);
             let full = clip["length"].as_f64().unwrap_or_default();
             let duration = window.duration(full);
-            let mut time = graph.sample_time(*window, position, length, duration);
-            if let Some((span, k)) = velocity {
-                if window.once() {
-                    time = graph.once_velocity_times(*window, position, length, duration, span)[k];
-                } else {
-                    let delta = span * graph.child_rate(*window);
-                    let a = (time + delta.min(0.)).clamp(0., (duration - delta.abs()).max(0.));
-                    time = if (delta < 0.) == (k == 0) {
-                        (a + delta.abs()).min(duration)
-                    } else {
-                        a
-                    };
-                }
-            }
+            let time = match velocity {
+                Some((span, k)) => graph.child_velocity_times(*window, position, length, duration, span)[k],
+                None => graph.sample_time(*window, position, length, duration),
+            };
             let time = window.time(time, full);
             let poses = clip.poses();
             let initial = if layer.rest_base { 1. } else { 0. };

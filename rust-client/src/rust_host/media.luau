@@ -1,4 +1,4 @@
-local fire,set,owned,state,object,read,emit,_,running=...
+local fire,set,owned,state,object,read,emit,_,running,_,_,receivedWaveform=...
 local M={}
 local status=Enum.AssetFetchStatus
 local function key(o)
@@ -109,7 +109,7 @@ function M.Unload(o)
     if o:IsA("VideoPlayer") then set(o,"Resolution",Vector2.zero) end
 end
 local durations={UIClick=0.05,UIHover=0.03,UINotification=0.2,GameplayExplosion=0.55,GameplayCollision=0.12}
-function M.SetWaveformKeys(h,keys)
+local function freezeWaveform(keys)
     assert(#keys<=256,"Too many haptic keys")
     local copy={}
     local time=-1
@@ -120,10 +120,19 @@ function M.SetWaveformKeys(h,keys)
         copy[i]=table.freeze({Time=k.Time,Value=k.Value,Interpolation=k.Interpolation.Name,
             LeftTangent=k.LeftTangent,RightTangent=k.RightTangent})
     end
-    state(h).waveform=if #copy>0 then table.freeze(copy) else nil
+    return table.freeze(copy)
+end
+function M.SetWaveformKeys(h,keys)
+    state(h).waveform=freezeWaveform(keys)
+end
+local function waveformFor(h)
+    local authored=state(h).waveform
+    if authored then return authored end
+    local keys=receivedWaveform(h)
+    return if keys then freezeWaveform(keys) else nil
 end
 function M.GetWaveformKeys(h)
-    local waveform=state(h).waveform
+    local waveform=waveformFor(h)
     if not waveform then return {} end
     local keys=table.create(#waveform)
     for i,k in ipairs(waveform) do
@@ -143,7 +152,7 @@ function M.Play(o)
     if o:IsA("HapticEffect") then
         local s=state(o)
         local custom=o.Type==Enum.HapticEffectType.Custom
-        local waveform=if custom then s.waveform else nil
+        local waveform=if custom then waveformFor(o) else nil
         local length=if custom then (waveform and #waveform>0 and waveform[#waveform].Time/1000 or 0) else durations[o.Type.Name]
         if not length or length<=0 then return end
         running(o,true)

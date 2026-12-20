@@ -298,6 +298,15 @@ pub(crate) const CLASSES: &[ClassInfo] = &[
         ],
     },
     ClassInfo {
+        name: "ValueCurve",
+        superclass: Some("Instance"),
+        properties: &[
+            ("Length", T::Int32, DoesNotSerialize),
+            ("ValueType", T::String, DoesNotSerialize),
+            ("ValuesAndTimes", T::BinaryString, Serializes),
+        ],
+    },
+    ClassInfo {
         name: "MarkerCurve",
         superclass: Some("Instance"),
         properties: &[

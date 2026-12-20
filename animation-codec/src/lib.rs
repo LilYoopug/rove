@@ -185,7 +185,12 @@ fn pose<D: Dom>(
                     return Err("pose_limit");
                 }
                 let scalar = dom.get(*reference).ok_or("missing_number_pose")?;
-                if scalar.class != "NumberPose" || !scalar.children.is_empty() {
+                // Only direct NumberPose children contribute samples. Never
+                // promote a nested editor node to a second facial channel.
+                if editor_annotation(scalar.class) {
+                    continue;
+                }
+                if scalar.class != "NumberPose" {
                     return Err("unsupported_face_controls_child");
                 }
                 if scalar.name.len() > 256 {
@@ -205,6 +210,10 @@ fn pose<D: Dom>(
         // ignored. Checked on a Roblox server with rbxassetid://122257458498464.
     }
     Ok(())
+}
+
+fn editor_annotation(class: &str) -> bool {
+    matches!(class, "IntValue" | "NumberValue" | "StringValue" | "BoolValue" | "ObjectValue")
 }
 
 pub fn decode(data: &[u8]) -> Result<Value, &'static str> {
@@ -401,8 +410,83 @@ fn object<const N: usize>(fields: [(&str, Value); N]) -> Value {
     Value::Object(fields.into_iter().map(|(key, value)| (key.to_owned(), value)).collect())
 }
 
-pub use curves::{decode_float_keys, Key as FloatKey};
+pub use curves::{decode_float_keys, decode_marker_keys, preview_budget, curve_preview_times, Key as FloatKey};
 pub const CURVE_TREE: &str = "curve_tree";
+/// Collect contiguous moving runs without allocating a span per key.
+/// All authored times are retained separately, including the ends of holds.
+pub fn motion_runs<T>(
+    spans: &mut Vec<(f64, f64)>, keys: &[T],
+    time: impl Fn(&T) -> f64, mut moving: impl FnMut(&T, &T) -> bool,
+) {
+    let mut start = None;
+    for pair in keys.windows(2) {
+        let (a,b) = (&pair[0], &pair[1]);
+        if time(b) > 0. && moving(a,b) {
+            start.get_or_insert_with(|| time(a).max(0.));
+        } else if let Some(first) = start.take() {
+            spans.push((first,time(a)));
+        }
+    }
+    if let (Some(first),Some(last)) = (start,keys.last()) {
+        spans.push((first,time(last)));
+    }
+}
+
+pub fn scalar_moves(a: f64, b: f64, cubic: bool, outgoing: f64, incoming: f64) -> bool {
+    a != b || (cubic && (outgoing != 0. || incoming != 0.))
+}
+
+// A pose shares one easing style across all axes. For mixed motion, hold
+// only the final float timestamp before a jump, leaving other axes free.
+fn before_jump(t: f64) -> f64 {
+    (t as f32).next_down() as f64
+}
+
+fn guard_jumps(times: &mut Vec<f64>, mut jumps: Vec<f64>, budget: usize,
+    mixed: impl Fn(f64) -> bool) {
+    if jumps.is_empty() || times.len() >= budget { return; }
+    jumps.sort_unstable_by(f64::total_cmp);
+    jumps.dedup();
+    let mut guards = Vec::new();
+    for jump in jumps {
+        let at = before_jump(jump);
+        let Ok(i) = times.binary_search_by(|t| t.total_cmp(&jump)) else { continue };
+        if i > 0 && at > times[i-1] && mixed(at) {
+            guards.push(at);
+            if times.len() + guards.len() >= budget { break; }
+        }
+    }
+    if !guards.is_empty() {
+        times.extend(guards);
+        times.sort_unstable_by(f64::total_cmp);
+    }
+}
+
+#[derive(Default)]
+pub struct PoseMotion {
+    step: bool,
+    jumping: bool,
+    smooth: bool,
+}
+impl PoseMotion {
+    pub fn include<T>(&mut self, keys: &[T], at: f64, time: impl Fn(&T)->f64,
+        step: impl Fn(&T)->bool, changes: impl Fn(&T,&T)->bool) {
+        if (self.smooth && self.jumping) || keys.len() < 2 { return; }
+        let end = keys.partition_point(|k| time(k) <= at);
+        if end == 0 || end == keys.len() { return; }
+        let a = &keys[end-1];
+        if changes(a,&keys[end]) {
+            if step(a) {
+                self.step = true;
+                self.jumping |= at >= before_jump(time(&keys[end]));
+            } else { self.smooth = true; }
+        }
+    }
+
+    pub fn mixed_jump(&self) -> bool { self.smooth && self.jumping }
+    pub fn constant(&self) -> bool { self.jumping || (self.step && !self.smooth) }
+}
+pub use curves::{decode_rotation_keys, RotationKey};
 
 mod curves {
     //! CurveAnimation: per-joint Folder hierarchy with Vector3Curve
@@ -416,6 +500,7 @@ mod curves {
     #[derive(Clone, Copy)]
     pub struct Key {
         pub mode: u8,
+        pub tangent_flags: u8,
         pub value: f64,
         pub left: f64,
         pub right: f64,
@@ -427,8 +512,36 @@ mod curves {
 
     // Keep original binary keys alongside the compatibility timeline. Skip
     // unsupported trees as a unit rather than exposing a partial editable clip.
-    fn source<D: Dom>(dom: &D, clip: &Node<D::Id>) -> Option<Value> {
+    // All supported curve formats end with a v1 array of signed ticks.
+    // Check the variable-length ValueCurve records before using their times.
+    fn curve_end(class: &str, bytes: &[u8]) -> Option<f64> {
+        let n = u32_at(bytes, 4)?;
+        if n == 0 || n > 100_000 || bytes.len() < 16 + 4*n { return None; }
+        let at = bytes.len() - 8 - 4*n;
+        if u32_at(bytes, at)? != 1 || u32_at(bytes, at+4)? != n { return None; }
+        match class {
+            "ValueCurve" => {
+                if n > 16_384 || u32_at(bytes, 0)? != 2 { return None; }
+                let mut pos = 8;
+                for _ in 0..n {
+                    let len = u32_at(bytes, pos+2)?;
+                    if len == 0 || len > at.saturating_sub(pos+14) { return None; }
+                    pos += 14 + len;
+                }
+                if pos != at { return None; }
+            }
+            "FloatCurve" if at == 8 + 14*n && u32_at(bytes, 0)? == 2 => {}
+            "RotationCurve" if at == 8 + 25*n && u32_at(bytes, 0)? == 1 => {}
+            _ => return None,
+        }
+        let ticks = bytes[at+8..].chunks_exact(4)
+            .map(|v| i32::from_le_bytes(v.try_into().unwrap())).max()?;
+        Some(ticks.max(0) as f64 / TICKS_PER_SECOND)
+    }
+
+    fn source<D: Dom>(dom: &D, clip: &Node<D::Id>) -> Option<(Value, Option<f64>)> {
         use std::fmt::Write;
+        let mut duration: Option<f64> = None;
         let mut rows = Vec::new();
         let mut pending: Vec<_> = clip.children.iter().rev().map(|id| (*id, 0usize)).collect();
         let mut remaining = 4 * 1024 * 1024usize;
@@ -439,16 +552,19 @@ mod curves {
             if parent == 0 && node.class == "AnimationRigData" { continue; }
             // These editor annotations are not animation channels. As in
             // walk(), ignore the whole subtree, including any nested curves.
-            if matches!(node.class, "IntValue" | "NumberValue" | "StringValue" | "BoolValue" | "ObjectValue") {
+            if editor_annotation(node.class) {
                 continue;
             }
             remaining = remaining.checked_sub(256 + node.name.len())?;
             let payload = match node.class {
                 "Folder" | "Vector3Curve" => Value::Null,
                 "EulerRotationCurve" => enumeration(&node,"RotationOrder").ok()?,
-                "FloatCurve" => match node.props.get("ValuesAndTimes") {
+                "FloatCurve" | "MarkerCurve" | "RotationCurve" | "ValueCurve" => match node.props.get("ValuesAndTimes") {
                     PropRef::Bin(bytes) => {
                         remaining = remaining.checked_sub(bytes.len()*2)?;
+                        if let Some(end) = curve_end(node.class, bytes) {
+                            duration = Some(duration.unwrap_or(0.).max(end));
+                        }
                         let mut hex = String::with_capacity(bytes.len()*2);
                         for b in bytes { write!(hex, "{b:02x}").ok()?; }
                         Value::String(hex)
@@ -461,7 +577,7 @@ mod curves {
             rows.push(json!([parent,node.class,node.name,payload]));
             pending.extend(node.children.iter().rev().map(|id| (*id, rows.len())));
         }
-        Some(Value::Array(rows))
+        Some((Value::Array(rows), duration))
     }
 
     fn f32_at(b: &[u8], at: usize) -> Option<f64> {
@@ -473,13 +589,69 @@ mod curves {
 
     /// FloatCurve.ValuesAndTimes: u32 version (2), u32 n, n keys of 14 bytes
     /// (u8 mode, u8 tangent flags, f32 value, f32 left, f32 right), then u32
-    /// version (1), u32 n, n u32 times in 1/2400 s ticks.
-    fn float_keys<Id>(node: &Node<Id>) -> Option<Vec<Key>> {
-        let bytes: &[u8] = match node.props.get("ValuesAndTimes") {
-            PropRef::Bin(v) => v,
-            _ => return None,
-        };
-        decode_float_keys(bytes)
+    /// version (1), u32 n, n signed i32 times in 1/2400 s ticks.
+    fn float_keys<Id>(node: &Node<Id>) -> Result<Option<Vec<Key>>, &'static str> {
+        match node.props.get("ValuesAndTimes") {
+            PropRef::Missing => Ok(None),
+            PropRef::Bin(bytes) => decode_float_keys(bytes).map(Some).ok_or("invalid_float_curve"),
+            _ => Err("invalid_float_curve"),
+        }
+    }
+
+    /// Version 2 marker strings are NUL-terminated and followed by a
+    /// version 1 array of signed 2400 Hz timestamps. Borrow text until use.
+    pub fn decode_marker_keys(bytes: &[u8]) -> Option<Vec<(f64, &str)>> {
+        let count = u32_at(bytes, 4)?;
+        if count > 16_384 || u32_at(bytes, 0)? != 2 || bytes.len() < 16 + count * 5 {
+            return None;
+        }
+        let at = bytes.len() - 8 - count * 4;
+        if u32_at(bytes, at)? != 1 || u32_at(bytes, at + 4)? != count {
+            return None;
+        }
+        let mut text = &bytes[8..at];
+        let mut keys = Vec::with_capacity(count);
+        for i in 0..count {
+            let end = text.iter().position(|&b| b == 0)?;
+            let value = std::str::from_utf8(&text[..end]).ok()?;
+            if value.chars().take(65).count() > 64 || value.chars().any(char::is_control) {
+                return None;
+            }
+            text = &text[end+1..];
+            let ticks = u32_at(bytes, at + 8 + i*4)? as i32;
+            let time = ticks as f64 / TICKS_PER_SECOND;
+            if keys.last().is_some_and(|&(prev, _)| prev >= time) {
+                return None;
+            }
+            keys.push((time, value));
+        }
+        text.is_empty().then_some(keys)
+    }
+
+    fn collect_markers<D: Dom>(dom: &D, clip: &Node<D::Id>) -> Result<Vec<(f64, Value)>, &'static str> {
+        let mut markers = Vec::new();
+        let mut pending: Vec<_> = clip.children.iter().rev().copied().collect();
+        while let Some(id) = pending.pop() {
+            let node = dom.get(id).ok_or("missing_curve_node")?;
+            if node.class == "Folder" {
+                pending.extend(node.children.iter().rev().copied());
+            } else if node.class == "MarkerCurve" {
+                let keys = match node.props.get("ValuesAndTimes") {
+                    PropRef::Missing => continue,
+                    PropRef::Bin(bytes) => decode_marker_keys(bytes).ok_or("invalid_marker_curve")?,
+                    _ => return Err("invalid_marker_curve"),
+                };
+                if node.name.len() > 256 || markers.len() + keys.len() > 20_000 {
+                    return Err("marker_limit");
+                }
+                for (time, value) in keys {
+                    if time > 86400.0 { return Err("keyframe_time_limit"); }
+                    markers.push((time, json!({"name":node.name,"value":value})));
+                }
+            }
+        }
+        markers.sort_by(|a,b| a.0.total_cmp(&b.0));
+        Ok(markers)
     }
 
     pub fn decode_float_keys(bytes: &[u8]) -> Option<Vec<Key>> {
@@ -487,7 +659,7 @@ mod curves {
             return None;
         }
         let n = u32_at(bytes, 4)?;
-        if n > 100_000 || bytes.len() < 16 + n * 18 {
+        if n > 100_000 || bytes.len() != 16 + n * 18 {
             return None;
         }
         let times_at = 8 + n * 14;
@@ -499,12 +671,14 @@ mod curves {
             let at = 8 + i * 14;
             let key = Key {
                 mode: *bytes.get(at)?,
+                tangent_flags: bytes[at + 1],
                 value: f32_at(bytes, at + 2)?,
                 left: f32_at(bytes, at + 6)?,
                 right: f32_at(bytes, at + 10)?,
-                time: u32_at(bytes, times_at + 8 + i * 4)? as f64 / TICKS_PER_SECOND,
+                time: u32_at(bytes, times_at + 8 + i * 4)? as i32 as f64 / TICKS_PER_SECOND,
             };
-            if !(key.value.is_finite() && key.left.is_finite() && key.right.is_finite()) {
+            if key.mode > 2 || key.tangent_flags > 3
+                || !(key.value.is_finite() && key.left.is_finite() && key.right.is_finite()) {
                 return None;
             }
             keys.push(key);
@@ -542,25 +716,139 @@ mod curves {
         }
     }
 
+    #[derive(Clone, Copy)]
+    pub struct RotationKey {
+        pub time: f64,
+        pub mode: u8,
+        pub quaternion: [f64; 4],
+        pub left: f64,
+        pub right: f64,
+    }
+
+    /// Version 1: interpolation tag, XYZW quaternion and two scalar tangents
+    /// per key, followed by signed 2400 Hz ticks.
+    pub fn decode_rotation_keys(bytes: &[u8]) -> Option<Vec<RotationKey>> {
+        let n = u32_at(bytes, 4)?;
+        if u32_at(bytes, 0)? != 1 || n > 16_384 || bytes.len() != 16 + 29*n {
+            return None;
+        }
+        let times = 8 + 25*n;
+        if u32_at(bytes, times)? != 1 || u32_at(bytes, times+4)? != n {
+            return None;
+        }
+        let mut keys = Vec::with_capacity(n);
+        for i in 0..n {
+            let at = 8 + 25*i;
+            let mode = bytes[at].checked_sub(12)?;
+            let q = [f32_at(bytes, at+1)?, f32_at(bytes, at+5)?,
+                     f32_at(bytes, at+9)?, f32_at(bytes, at+13)?];
+            let norm = q.iter().map(|v| v*v).sum::<f64>().sqrt();
+            let left = f32_at(bytes, at+17)?;
+            let right = f32_at(bytes, at+21)?;
+            let time = u32_at(bytes, times+8+4*i)? as i32 as f64 / TICKS_PER_SECOND;
+            if mode > 2 || !norm.is_finite() || norm == 0. || !left.is_finite()
+                || !right.is_finite() || keys.last().is_some_and(|k: &RotationKey| k.time >= time)
+            {
+                return None;
+            }
+            // Match CFrame's matrix-to-quaternion sign convention. At a
+            // half turn the dot product is zero, so shortest-arc selection
+            // alone cannot resolve opposite encodings of the same key.
+            let mut quaternion = q.map(|v| v/norm);
+            let [x,y,z,w] = quaternion.map(f64::abs);
+            let pivot = if w > 0.5 { 3 } else if x >= y && x >= z { 0 }
+                else if y >= z { 1 } else { 2 };
+            if quaternion[pivot] < 0. {
+                quaternion = quaternion.map(|v| -v);
+            }
+            keys.push(RotationKey { time, mode, quaternion, left, right });
+        }
+        Some(keys)
+    }
+
+    #[test]
+    fn rotation_preview_is_sign_independent_at_half_turns_and_keeps_tiny_turns() {
+        let midpoint = |y: f32, w: f32| {
+            let mut bytes = vec![1,0,0,0,2,0,0,0];
+            for (axis,scalar) in [(0f32,1f32),(y,w)] {
+                bytes.push(13);
+                for v in [0.,axis,0.,scalar,0.,0.] { bytes.extend(v.to_le_bytes()); }
+            }
+            for word in [1u32,2,0,2400] { bytes.extend(word.to_le_bytes()); }
+            sample_rotation(&decode_rotation_keys(&bytes).unwrap(), 0.5)[2]
+        };
+        assert!((midpoint(-1.,0.) - midpoint(1.,0.)).abs() < 1e-12);
+        assert!((midpoint(1e-10,1.) - 1e-10).abs() < 1e-16);
+    }
+
+    fn sample_rotation(keys: &[RotationKey], time: f64) -> [f64; 9] {
+        let end = keys.partition_point(|k| k.time <= time);
+        let a = keys[end.saturating_sub(1)];
+        let mut q = a.quaternion;
+        if let Some(b) = keys.get(end).filter(|_| end > 0 && a.mode != 0) {
+            let dt = b.time - a.time;
+            let t = (time - a.time) / dt;
+            let alpha = if a.mode == 1 { t } else {
+                t*t*(3.-2.*t) + dt*t*(1.-t)*((1.-t)*a.right - t*b.left)
+            };
+            let dot = (0..4).map(|i| q[i]*b.quaternion[i]).sum::<f64>();
+            let d = dot.abs().min(1.);
+            let sine = (1. - d*d).sqrt();
+            let (u,v) = if sine > 1e-8 {
+                let angle = sine.atan2(d);
+                (((1.-alpha)*angle).sin()/sine, (alpha*angle).sin()/sine)
+            } else {
+                (1.-alpha, alpha)
+            };
+            let v = if dot < 0. { -v } else { v };
+            let blended: [f64;4] = std::array::from_fn(|i| u*q[i] + v*b.quaternion[i]);
+            let norm = blended.iter().map(|v| v*v).sum::<f64>().sqrt();
+            if norm > 0. { q = blended.map(|v| v/norm); }
+        }
+        let [x,y,z,w] = q;
+        [1.-2.*(y*y+z*z), 2.*(x*y-z*w), 2.*(x*z+y*w),
+         2.*(x*y+z*w), 1.-2.*(x*x+z*z), 2.*(y*z-x*w),
+         2.*(x*z-y*w), 2.*(y*z+x*w), 1.-2.*(x*x+y*y)]
+    }
+
+    fn scalar_changes(a: &Key, b: &Key) -> bool {
+        scalar_moves(a.value, b.value, a.mode == 2, a.right, b.left)
+    }
+    fn rotation_changes(a: &RotationKey, b: &RotationKey) -> bool {
+        a.quaternion != b.quaternion && a.quaternion != b.quaternion.map(|v| -v)
+    }
     struct Channel {
+        quaternion: Vec<RotationKey>,
         path: Vec<String>,
         position: [Vec<Key>; 3],
         rotation: [Vec<Key>; 3],
         order: u32,
+    }
+    impl Channel {
+        fn motion(&self, t: f64) -> PoseMotion {
+            let mut motion = PoseMotion::default();
+            for axis in self.position.iter().chain(self.rotation.iter().filter(|_| self.quaternion.is_empty())) {
+                motion.include(axis,t,|k| k.time,|k| k.mode==0,scalar_changes);
+            }
+            motion.include(&self.quaternion,t,|k| k.time,|k| k.mode==0,rotation_changes);
+            motion
+        }
     }
     struct NumberChannel {
         path: Vec<String>,
         keys: Vec<Key>,
     }
 
-    fn component<D: Dom>(dom: &D, curve: &Node<D::Id>, axis: &str) -> Vec<Key> {
-        curve
-            .children
-            .iter()
-            .filter_map(|r| dom.get(*r))
-            .find(|c| c.class == "FloatCurve" && c.name == axis)
-            .and_then(|c| float_keys(&c))
-            .unwrap_or_default()
+    fn components<D: Dom>(dom: &D, curve: &Node<D::Id>) -> Result<[Vec<Key>; 3], &'static str> {
+        let mut axes = [None, None, None];
+        for child in curve.children.iter().filter_map(|r| dom.get(*r)) {
+            if child.class != "FloatCurve" { continue; }
+            let index = match child.name { "X" => 0, "Y" => 1, "Z" => 2, _ => continue };
+            if axes[index].is_none() {
+                axes[index] = Some(float_keys(&child)?.unwrap_or_default());
+            }
+        }
+        Ok(axes.map(Option::unwrap_or_default))
     }
 
     fn walk<D: Dom>(
@@ -575,6 +863,7 @@ mod curves {
             return Err("pose_limit");
         }
         let mut channel = Channel {
+            quaternion: Vec::new(),
             path: path.clone(),
             position: Default::default(),
             rotation: Default::default(),
@@ -585,22 +874,33 @@ mod curves {
             let Some(child) = dom.get(*r) else { continue };
             match (child.class, child.name) {
                 ("Vector3Curve", "Position") => {
-                    channel.position = ["X", "Y", "Z"].map(|a| component(dom, &child, a));
+                    channel.position = components(dom, &child)?;
                     has = true;
                 }
+                ("RotationCurve", "Rotation") => {
+                    let keys = match child.props.get("ValuesAndTimes") {
+                        PropRef::Missing => continue,
+                        PropRef::Bin(bytes) => decode_rotation_keys(bytes).ok_or("invalid_rotation_curve")?,
+                        _ => return Err("invalid_rotation_curve"),
+                    };
+                    if !keys.is_empty() {
+                        channel.quaternion = keys;
+                        has = true;
+                    }
+                }
                 ("EulerRotationCurve", "Rotation") => {
-                    channel.rotation = ["X", "Y", "Z"].map(|a| component(dom, &child, a));
+                    channel.rotation = components(dom, &child)?;
                     channel.order = match child.props.get("RotationOrder") {
                         PropRef::Enum(v) => v,
                         _ => 0,
                     };
                     has = true;
                 }
-                ("Folder", "FaceControls") => {
+                ("Folder", "FaceControls") if folder.name == "Head" => {
                     for r in child.children {
                         let Some(curve) = dom.get(*r) else { continue };
                         if curve.class == "FloatCurve" {
-                            if let Some(keys) = float_keys(&curve) {
+                            if let Some(keys) = float_keys(&curve)? {
                                 let mut p = path.clone();
                                 p.push("FaceControls".into());
                                 p.push(curve.name.to_owned());
@@ -614,7 +914,7 @@ mod curves {
                     walk(dom, &child, path, depth + 1, channels, numbers)?;
                     path.pop();
                 }
-                _ => {} // RotationCurve, MarkerCurve ...: not sampled.
+                _ => {} // Markers are collected separately, including at the root.
             }
         }
         if has && !channel.path.is_empty() {
@@ -661,6 +961,135 @@ mod curves {
         [m[0][0], m[0][1], m[0][2], m[1][0], m[1][1], m[1][2], m[2][0], m[2][1], m[2][2]]
     }
 
+    // The compatibility timeline must fit both playback and reconstruction
+    // as a KeyframeSequence. Body poses can be shared ancestors, but a facial
+    // folder and a body pose with the same path are separate instances.
+    pub fn preview_budget<'a>(
+        joints: impl Iterator<Item = &'a [String]> + Clone,
+        numbers: impl Iterator<Item = &'a [String]> + Clone,
+        extra_nodes: usize,
+    ) -> Result<usize, &'static str> {
+        use std::collections::HashSet;
+        let channels = joints.clone().count() + numbers.clone().count();
+        if channels > 4096 {
+            return Err("pose_limit");
+        }
+        let mut bodies = HashSet::new();
+        let mut folders = HashSet::new();
+        let mut nodes = 1 + channels; // Keyframe and explicit samples
+        for joint in joints.clone() {
+            if joint.is_empty() || joint.len() > 64 { return Err("pose_limit"); }
+            bodies.insert(joint);
+        }
+        for number in numbers.clone() {
+            if !(3..=64).contains(&number.len()) { return Err("pose_limit"); }
+            if folders.insert(&number[..number.len() - 1]) {
+                nodes += 1;
+            }
+        }
+        for path in joints.map(|j| &j[..j.len()-1])
+            .chain(numbers.map(|n| &n[..n.len()-2]))
+        {
+            for depth in 1..=path.len() {
+                if bodies.insert(&path[..depth]) {
+                    nodes += 1;
+                }
+            }
+        }
+        Ok((60_000 / channels.max(1)).min(20_000).min((MAX_NODES - 1).saturating_sub(extra_nodes) / nodes))
+    }
+
+    #[cfg(test)]
+    fn preview_times(times: Vec<f64>, length: f64, budget: usize) -> Result<Vec<f64>, &'static str> {
+        curve_preview_times(times, length, budget, Vec::new(), vec![(0.,length)], Vec::new(), |_| false)
+    }
+
+    /// Length here is the end of motion, not the clip. Required times may
+    /// extend beyond it; keep those events without sampling the held pose.
+    pub fn curve_preview_times(mut times: Vec<f64>, length: f64, budget: usize, mut required: Vec<f64>,
+        mut spans: Vec<(f64,f64)>, jumps: Vec<f64>, mixed: impl Fn(f64) -> bool,
+    ) -> Result<Vec<f64>, &'static str> {
+        times.push(0.);
+        times.push(length);
+        times.extend_from_slice(&required);
+        times.sort_unstable_by(f64::total_cmp);
+        times.dedup();
+        if budget == 0 || (budget == 1 && length > 0.) {
+            return Err("pose_limit");
+        }
+        if times.len() > budget {
+            // Only thin authored times when they alone exceed the budget.
+            // Include both endpoints; the original curve keys stay in CURVE_TREE.
+            required.extend([0., length]);
+            required.sort_unstable_by(f64::total_cmp);
+            required.dedup();
+            let slots = budget.checked_sub(required.len()).ok_or("pose_limit")?;
+            times.retain(|t| required.binary_search_by(|v| v.total_cmp(t)).is_err());
+            for i in 1..=slots {
+                let source = i as u64 * (times.len() as u64 + 1) / (slots as u64 + 1);
+                times[i - 1] = times[source as usize - 1];
+            }
+            times.truncate(slots);
+            times.extend(required);
+            times.sort_unstable_by(f64::total_cmp);
+        } else {
+            // Preserve discontinuities before spending spare frames on the
+            // smooth grid. Never displace an authored key or a marker for one.
+            guard_jumps(&mut times, jumps, budget, mixed);
+            if times.len() == budget { return Ok(times); }
+            // Curves hold their endpoint values outside the authored range.
+            // Merge overlapping channels so a dense rig gets just one grid.
+            spans.sort_unstable_by(|a,b| a.0.total_cmp(&b.0));
+            let mut used = 0;
+            for i in 0..spans.len() {
+                let (start,end) = spans[i];
+                let start = start.max(0.);
+                if end <= start { continue; }
+                if used > 0 && start <= spans[used-1].1 {
+                    spans[used-1].1 = spans[used-1].1.max(end);
+                } else {
+                    spans[used] = (start,end);
+                    used += 1;
+                }
+            }
+            spans.truncate(used);
+            let mut active: f64 = spans.iter().map(|(a,b)| b-a).sum();
+            for (start,end) in spans {
+                let duration = end-start;
+                let free = budget - times.len();
+                if free == 0 { break; }
+                let share = (free as f64 * duration / active).round() as usize;
+                let steps = ((duration * SAMPLE_RATE).ceil() as usize).min(share.min(free)+1);
+                times.extend((1..steps).map(|i| start + duration * i as f64 / steps as f64));
+                active -= duration;
+            }
+            times.sort_unstable_by(f64::total_cmp);
+            times.dedup();
+        }
+        Ok(times)
+    }
+
+    #[test]
+    fn mixed_jumps_take_priority_over_grid_but_not_authored_times() {
+        let sample = |budget| curve_preview_times(
+            vec![0., 0.25, 1.], 1., budget, vec![0.75, 2.],
+            vec![(0., 1.)], vec![1., 1.], |_| true,
+        ).unwrap();
+        assert_eq!(sample(5), [0., 0.25, 0.75, 1., 2.]);
+        assert_eq!(sample(6), [0., 0.25, 0.75, before_jump(1.), 1., 2.]);
+        assert_eq!(sample(7), [0., 0.25, 0.5, 0.75, before_jump(1.), 1., 2.]);
+    }
+
+    #[test]
+    fn dense_preview_respects_exact_capacity_and_endpoints() {
+        let keys = vec![9., 2., 1., 2., 5., 6., 8.];
+        assert_eq!(preview_times(keys.clone(), 9., 4).unwrap(), [0., 2., 6., 9.]);
+        assert_eq!(preview_times(keys.clone(), 9., 2).unwrap(), [0., 9.]);
+        assert_eq!(preview_times(keys, 9., 1), Err("pose_limit"));
+        assert_eq!(preview_times(vec![0.], 0., 1).unwrap(), [0.]);
+        assert_eq!(preview_times(vec![], 0., 0), Err("pose_limit"));
+    }
+
     pub(super) fn decode<D: Dom>(
         dom: &D,
         clip: &Node<D::Id>,
@@ -682,37 +1111,51 @@ mod curves {
                 walk(dom, &root, &mut path, 0, &mut channels, &mut numbers)?;
             }
         }
-        if channels.is_empty() && numbers.is_empty() {
+        let mut markers = collect_markers(dom, clip)?;
+        let (tree, duration) = source(dom,clip).unwrap_or((Value::Null,None));
+        let no_motion = channels.is_empty() && numbers.is_empty();
+        if no_motion && markers.is_empty() && duration.is_none() {
             return Err("empty_curve_animation");
         }
-        let mut times: Vec<f64> = channels
+        // Keep negative markers in the editable source only. A marker-only
+        // clip with all events before zero still has a valid empty first frame.
+        markers.retain(|m| m.0 >= 0.);
+        let budget = preview_budget(channels.iter().map(|c| c.path.as_slice()),
+            numbers.iter().map(|n| n.path.as_slice()), rigs.len() + markers.len())?;
+        let floats = channels
             .iter()
             .flat_map(|c| c.position.iter().chain(c.rotation.iter()))
-            .chain(numbers.iter().map(|n| &n.keys))
+            .chain(numbers.iter().map(|n| &n.keys));
+        let mut spans = Vec::new();
+        let mut jumps = Vec::new();
+        for keys in floats.clone() {
+            motion_runs(&mut spans, keys, |k| k.time, |a,b| {
+                if a.mode == 0 && scalar_changes(a,b) { jumps.push(b.time); }
+                a.mode != 0 && scalar_changes(a,b)
+            });
+        }
+        for channel in &channels {
+            motion_runs(&mut spans, &channel.quaternion, |k| k.time, |a,b| {
+                if a.mode == 0 && rotation_changes(a,b) { jumps.push(b.time); }
+                a.mode != 0 && rotation_changes(a,b)
+            });
+        }
+        let times: Vec<f64> = floats
             .flat_map(|keys| keys.iter().map(|k| k.time))
+            .chain(channels.iter().flat_map(|c| c.quaternion.iter().map(|k| k.time)))
+            // Pre-roll keys affect the sample at zero, not the clip duration.
+            .filter(|&time| time >= 0.)
             .collect();
-        let length = times.iter().cloned().fold(0.0f64, f64::max);
+        let sampled_end = times.iter().copied().fold(0., f64::max);
+        let length = sampled_end.max(duration.unwrap_or(0.)).max(markers.last().map_or(0., |m| m.0));
         if !(0.0..=86400.0).contains(&length) {
             return Err("keyframe_time_limit");
         }
-        // Resample cubic curves on a grid as well as at every key, within the
-        // engine's sample budget.
-        let per_frame = (channels.len() + numbers.len()).max(1);
-        let budget = (60_000 / per_frame).max(2);
-        let steps = ((length * SAMPLE_RATE).ceil() as usize).min(budget);
-        for i in 0..=steps {
-            times.push(if steps == 0 { 0.0 } else { length * i as f64 / steps as f64 });
-        }
-        times.sort_by(|a, b| a.total_cmp(b));
-        times.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
-        if times.len() > budget {
-            let stride = times.len().div_ceil(budget);
-            let last = *times.last().unwrap();
-            times = times.into_iter().step_by(stride).collect();
-            if *times.last().unwrap() != last {
-                times.push(last);
-            }
-        }
+        let mut required: Vec<_> = markers.iter().map(|m| m.0).collect();
+        required.push(length);
+        let times = curve_preview_times(times, sampled_end, budget, required, spans, jumps,
+            |at| channels.iter().any(|c| c.motion(at).mixed_jump()))?;
+        let mut markers = markers.into_iter().peekable();
         let frames: Vec<Value> = times
             .iter()
             .map(|&t| {
@@ -720,21 +1163,34 @@ mod curves {
                     .iter()
                     .map(|c| {
                         let position = [0, 1, 2].map(|i| sample(&c.position[i], t));
-                        let r = [0, 1, 2].map(|i| sample(&c.rotation[i], t));
-                        json!({"path":c.path,"position":position,"rotation":euler(c.order, r[0], r[1], r[2])})
+                        let rotation = if c.quaternion.is_empty() {
+                            let r = [0, 1, 2].map(|i| sample(&c.rotation[i], t));
+                            euler(c.order, r[0], r[1], r[2])
+                        } else { sample_rotation(&c.quaternion, t) };
+                        let mut row = json!({"path":c.path,"position":position,"rotation":rotation});
+                        if c.motion(t).constant() { row["easing_style"] = json!(1); }
+                        row
                     })
                     .collect();
                 let number_poses: Vec<Value> = numbers
                     .iter()
-                    .map(|n| json!({"path":n.path,"value":sample(&n.keys, t),"weight":1.0,
-                        "easing_style":Value::Null,"easing_direction":Value::Null}))
+                    .map(|n| {
+                        let mut motion = PoseMotion::default();
+                        motion.include(&n.keys,t,|k| k.time,|k| k.mode==0,scalar_changes);
+                        json!({"path":n.path,"value":sample(&n.keys, t),"weight":1.0,
+                            "easing_style":motion.constant().then_some(1),"easing_direction":Value::Null})
+                    })
                     .collect();
+                let mut events = Vec::new();
+                while markers.peek().is_some_and(|m| m.0 == t) {
+                    events.push(markers.next().unwrap().1);
+                }
                 object([
                     ("time", json!(t)),
                     ("name", json!("Keyframe")),
                     ("poses", rows(packer, poses, false)),
                     ("number_poses", rows(packer, number_poses, true)),
-                    ("markers", json!([])),
+                    ("markers", Value::Array(events)),
                 ])
             })
             .collect();
@@ -744,7 +1200,7 @@ mod curves {
             ("name", json!(clip.name)),
             ("looped", json!(looped)),
             ("authored_hip_height", json!(1.35)),
-            (CURVE_TREE, source(dom,clip).unwrap_or(Value::Null)),
+            (CURVE_TREE, tree),
             ("priority", json!(enumeration(clip, "Priority")?)),
             ("length", json!(length)),
             ("keyframes", Value::Array(frames)),
@@ -942,11 +1398,322 @@ mod tests {
     }
 
     #[test]
-    fn facial_channels_reject_nested_unknown_and_nonfinite_data() {
-        for child in [
-            InstanceBuilder::new("NumberPose").with_child(InstanceBuilder::new("NumberPose")),
-            InstanceBuilder::new("StringValue"),
-        ] {
+    fn facial_channels_ignore_annotations_and_do_not_promote_nested_numbers() {
+        let jaw = InstanceBuilder::new("NumberPose").with_name("JawDrop")
+            .with_property("Value", 0.25f64)
+            .with_child(InstanceBuilder::new("StringValue"))
+            .with_child(InstanceBuilder::new("NumberPose").with_name("JawLeft"));
+        let note = InstanceBuilder::new("IntValue")
+            .with_child(InstanceBuilder::new("NumberPose").with_name("JawRight"));
+        let face = InstanceBuilder::new("Folder").with_name("FaceControls")
+            .with_child(note).with_child(jaw);
+        let head = InstanceBuilder::new("Pose").with_name("Head").with_child(face);
+        let frame = InstanceBuilder::new("Keyframe").with_child(head);
+        let out = decode_authored(InstanceBuilder::new("KeyframeSequence").with_child(frame)).unwrap();
+        let numbers = out["keyframes"][0]["number_poses"].as_array().unwrap();
+        assert_eq!(numbers.len(), 1);
+        assert_eq!(numbers[0]["path"], json!(["Head", "FaceControls", "JawDrop"]));
+        assert_eq!(numbers[0]["value"], 0.25);
+    }
+
+    #[test]
+    fn auxiliary_curve_duration_survives_binary_import_without_motion() {
+        let mut bytes = vec![2u8,0,0,0,1,0,0,0,0,0,2,0,0,0,3,1];
+        bytes.extend([0;8]);
+        for word in [1u32,1,7200] { bytes.extend(word.to_le_bytes()); }
+        let gain = InstanceBuilder::new("ValueCurve").with_name("Gain")
+            .with_property("ValuesAndTimes", BinaryString::from(bytes));
+        let out = decode_authored(InstanceBuilder::new("CurveAnimation").with_child(gain)).unwrap();
+        assert_eq!(out["length"],3.);
+        let frames = out["keyframes"].as_array().unwrap();
+        assert_eq!(frames.len(),2);
+        assert_eq!(frames[1]["time"],3.);
+        assert_eq!(frames[1]["poses"],json!([]));
+    }
+
+    #[test]
+    fn mixed_step_and_smooth_axes_do_not_freeze_the_pose() {
+        let axis = |name: &str, mode| {
+            let mut bytes=vec![2,0,0,0,2,0,0,0];
+            for value in [0f32,2.] {
+                bytes.extend([mode,0]);
+                for n in [value,0.,0.] { bytes.extend(n.to_le_bytes()); }
+            }
+            for word in [1i32,2,0,2400] { bytes.extend(word.to_le_bytes()); }
+            InstanceBuilder::new("FloatCurve").with_name(name)
+                .with_property("ValuesAndTimes",BinaryString::from(bytes))
+        };
+        let pos=InstanceBuilder::new("Vector3Curve").with_name("Position")
+            .with_child(axis("X",0)).with_child(axis("Y",1));
+        let root=InstanceBuilder::new("Folder").with_name("Root").with_child(pos);
+        let out=decode_authored(InstanceBuilder::new("CurveAnimation").with_child(root)).unwrap();
+        let middle=&out["keyframes"][15]["poses"][0];
+        assert_eq!(middle["position"],json!([0.,1.,0.]));
+        assert_ne!(middle["easing_style"],1);
+        let frames=out["keyframes"].as_array().unwrap();
+        let guard=&frames[frames.len()-2];
+        assert!(guard["time"].as_f64().unwrap()>0.99999);
+        assert_eq!(guard["poses"][0]["position"][0],0.);
+        assert_eq!(guard["poses"][0]["easing_style"],1);
+    }
+
+    #[test]
+    fn flat_middle_segment_skips_grid_but_equal_value_cubic_still_moves() {
+        let mut bytes=vec![2,0,0,0,4,0,0,0];
+        for (mode,value,right) in [(1,0f32,0f32),(1,1.,0.),(2,1.,4.),(1,1.,0.)] {
+            bytes.extend([mode,0]);
+            for n in [value,0.,right] { bytes.extend(n.to_le_bytes()); }
+        }
+        for word in [1i32,4,0,2400,144000,146400] { bytes.extend(word.to_le_bytes()); }
+        let axis=InstanceBuilder::new("FloatCurve").with_name("X")
+            .with_property("ValuesAndTimes",BinaryString::from(bytes));
+        let pos=InstanceBuilder::new("Vector3Curve").with_name("Position").with_child(axis);
+        let root=InstanceBuilder::new("Folder").with_name("Root").with_child(pos);
+        let out=decode_authored(InstanceBuilder::new("CurveAnimation").with_child(root)).unwrap();
+        let frames=out["keyframes"].as_array().unwrap();
+        assert_eq!(frames.len(),62);
+        assert_eq!(frames[30]["time"],1.);
+        assert_eq!(frames[31]["time"],60.);
+        assert_eq!(frames[46]["time"],60.5);
+        assert_eq!(frames[46]["poses"][0]["position"][0],1.5);
+    }
+
+    #[test]
+    fn delayed_float_motion_uses_preview_budget_for_the_active_second() {
+        let mut bytes=vec![2,0,0,0,2,0,0,0];
+        for value in [0f32,2.] {
+            bytes.extend([1,0]);
+            for n in [value,0.,0.] { bytes.extend(n.to_le_bytes()); }
+        }
+        for word in [1i32,2,144000,146400] { bytes.extend(word.to_le_bytes()); }
+        let axis=InstanceBuilder::new("FloatCurve").with_name("X")
+            .with_property("ValuesAndTimes",BinaryString::from(bytes));
+        let pos=InstanceBuilder::new("Vector3Curve").with_name("Position").with_child(axis);
+        let root=InstanceBuilder::new("Folder").with_name("Root").with_child(pos);
+        let out=decode_authored(InstanceBuilder::new("CurveAnimation").with_child(root)).unwrap();
+        let frames=out["keyframes"].as_array().unwrap();
+        assert_eq!(frames.len(),32);
+        assert_eq!(frames[0]["time"],0.);
+        assert_eq!(frames[1]["time"],60.);
+        assert_eq!(frames[16]["time"],60.5);
+        assert_eq!(frames[16]["poses"][0]["position"][0],1.);
+        assert_eq!(frames[31]["time"],61.);
+    }
+
+    #[test]
+    fn late_markers_do_not_resample_stationary_motion() {
+        let mut bytes=vec![2,0,0,0,2,0,0,0];
+        for value in [0f32,2.] {
+            bytes.extend([1,0]);
+            for n in [value,0.,0.] { bytes.extend(n.to_le_bytes()); }
+        }
+        for word in [1i32,2,0,2400] { bytes.extend(word.to_le_bytes()); }
+        let axis=InstanceBuilder::new("FloatCurve").with_name("X")
+            .with_property("ValuesAndTimes",BinaryString::from(bytes));
+        let pos=InstanceBuilder::new("Vector3Curve").with_name("Position").with_child(axis);
+        let root=InstanceBuilder::new("Folder").with_name("Root").with_child(pos);
+        let mut events=vec![2,0,0,0,2,0,0,0];
+        events.extend(b"hold\0end\0");
+        for word in [1i32,2,7201,144000] { events.extend(word.to_le_bytes()); }
+        let marker=InstanceBuilder::new("MarkerCurve").with_name("Cue")
+            .with_property("ValuesAndTimes",BinaryString::from(events));
+        let out=decode_authored(InstanceBuilder::new("CurveAnimation")
+            .with_child(root).with_child(marker)).unwrap();
+        let frames=out["keyframes"].as_array().unwrap();
+        assert_eq!(frames.len(),33);
+        assert_eq!(frames[30]["time"],1.);
+        assert_eq!(frames[31]["time"],7201./2400.);
+        assert_eq!(frames[31]["markers"][0]["value"],"hold");
+        assert_eq!(frames[32]["time"],60.);
+        assert_eq!(frames[32]["markers"][0]["value"],"end");
+        assert_eq!(frames[32]["poses"][0]["position"][0],2.);
+    }
+
+    #[test]
+    fn signed_float_ticks_keep_preroll_out_of_preview_times() {
+        let mut bytes=vec![2,0,0,0,2,0,0,0];
+        for value in [0f32,2.] {
+            bytes.extend([1,1]);
+            for n in [value,1.,1.] { bytes.extend(n.to_le_bytes()); }
+        }
+        for word in [1i32,2,-2400,2400] { bytes.extend(word.to_le_bytes()); }
+        let keys=decode_float_keys(&bytes).unwrap();
+        assert_eq!(keys[0].time,-1.);
+        assert_eq!(keys[0].tangent_flags,1);
+        let axis=InstanceBuilder::new("FloatCurve").with_name("X")
+            .with_property("ValuesAndTimes",BinaryString::from(bytes));
+        let pos=InstanceBuilder::new("Vector3Curve").with_name("Position").with_child(axis);
+        let root=InstanceBuilder::new("Folder").with_name("Root").with_child(pos);
+        let out=decode_authored(InstanceBuilder::new("CurveAnimation").with_child(root)).unwrap();
+        assert_eq!(out["length"],1.);
+        assert_eq!(out["keyframes"][0]["time"],0.);
+        assert_eq!(out["keyframes"][0]["poses"][0]["position"][0],1.);
+    }
+
+    #[test]
+    fn imported_preroll_rotates_initial_pose_without_early_marker_events() {
+        let mut turn = vec![1,0,0,0,2,0,0,0];
+        for y in [0f32,1.] {
+            turn.push(13);
+            for v in [0.,y,0.,1.,0.,0.] { turn.extend(v.to_le_bytes()); }
+        }
+        let mut steps = vec![2,0,0,0,2,0,0,0];
+        steps.extend(b"before\0end\0");
+        for word in [1i32,2,-2400,2400] {
+            turn.extend(word.to_le_bytes());
+            steps.extend(word.to_le_bytes());
+        }
+        let rot = InstanceBuilder::new("RotationCurve").with_name("Rotation")
+            .with_property("ValuesAndTimes",BinaryString::from(turn));
+        let marker = InstanceBuilder::new("MarkerCurve").with_name("Step")
+            .with_property("ValuesAndTimes",BinaryString::from(steps));
+        let root = InstanceBuilder::new("Folder").with_name("Root").with_child(rot);
+        let out = decode_authored(InstanceBuilder::new("CurveAnimation")
+            .with_child(root).with_child(marker)).unwrap();
+        let frames = out["keyframes"].as_array().unwrap();
+        assert_eq!(frames[0]["time"],0.);
+        let x = frames[0]["poses"][0]["rotation"][2].as_f64().unwrap();
+        assert!((x - std::f64::consts::FRAC_1_SQRT_2).abs() < 1e-6);
+        assert_eq!(frames.iter().map(|f|f["markers"].as_array().unwrap().len()).sum::<usize>(),1);
+        assert_eq!(frames.last().unwrap()["markers"][0]["value"],"end");
+    }
+
+    #[test]
+    fn binary_rotation_validates_records_and_samples_cubic_keys() {
+        let mut bytes = vec![1,0,0,0,2,0,0,0];
+        for (y,w) in [(0f32,1f32),(1.,1.)] {
+            bytes.push(14);
+            for value in [0.,y,0.,w,0.,0.] { bytes.extend(value.to_le_bytes()); }
+        }
+        for word in [1u32,2,0,2400] { bytes.extend(word.to_le_bytes()); }
+        for end in 0..bytes.len() { assert!(decode_rotation_keys(&bytes[..end]).is_none()); }
+        for (offset,value) in [(8,15),(21,0),(58,2),(62,1)] {
+            let mut invalid = bytes.clone();
+            invalid[offset] = value;
+            if offset == 21 { invalid[21..25].fill(0); }
+            assert!(decode_rotation_keys(&invalid).is_none());
+        }
+        let curve = InstanceBuilder::new("RotationCurve").with_name("Rotation")
+            .with_property("ValuesAndTimes", BinaryString::from(bytes));
+        let out = decode_authored(InstanceBuilder::new("CurveAnimation")
+            .with_child(InstanceBuilder::new("Folder").with_name("Root").with_child(curve))).unwrap();
+        let rotation = &out["keyframes"][10]["poses"][0]["rotation"];
+        let angle = std::f64::consts::FRAC_PI_2 * 7. / 27.;
+        assert!((rotation[2].as_f64().unwrap()-angle.sin()).abs()<1e-6);
+    }
+
+    #[test]
+    fn malformed_axes_and_facial_channels_are_not_silent_defaults() {
+        let clip = |class: &str, name: &str, axis: InstanceBuilder| {
+            decode_authored(InstanceBuilder::new("CurveAnimation").with_child(
+                InstanceBuilder::new("Folder").with_name("Head")
+                    .with_child(InstanceBuilder::new(class).with_name(name).with_child(axis))))
+        };
+        let axis = || InstanceBuilder::new("FloatCurve").with_name("X");
+        let broken = || axis().with_property("ValuesAndTimes", BinaryString::from(vec![2u8,0,0]));
+        for (class, name) in [("Vector3Curve","Position"), ("EulerRotationCurve","Rotation"),
+                              ("Folder","FaceControls")] {
+            assert_eq!(clip(class, name, broken()).unwrap_err(), "invalid_float_curve");
+        }
+        let empty = clip("Vector3Curve", "Position", axis()).unwrap();
+        assert_eq!(empty["keyframes"][0]["poses"][0]["position"], json!([0.,0.,0.]));
+        // Binary models serialize properties column-wise. Check the writer's
+        // default for an absent axis alongside an explicit empty key list.
+        let bytes = vec![2u8,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0];
+        let position = InstanceBuilder::new("Vector3Curve").with_name("Position")
+            .with_child(axis()).with_child(InstanceBuilder::new("FloatCurve").with_name("Y")
+                .with_property("ValuesAndTimes", BinaryString::from(bytes)));
+        decode_authored(InstanceBuilder::new("CurveAnimation").with_child(
+            InstanceBuilder::new("Folder").with_name("Head").with_child(position))).unwrap();
+    }
+
+    #[test]
+    fn binary_markers_keep_shared_times_and_validate_sections() {
+        let mut bytes = vec![2,0,0,0, 2,0,0,0];
+        bytes.extend(b"step\0\0");
+        for word in [1u32,2,601,2400] { bytes.extend(word.to_le_bytes()); }
+        for end in 0..bytes.len() {
+            assert!(decode_marker_keys(&bytes[..end]).is_none());
+        }
+        let marker = |name: &str| InstanceBuilder::new("MarkerCurve").with_name(name)
+            .with_property("ValuesAndTimes", BinaryString::from(bytes.clone()));
+        let empty = vec![2u8,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0];
+        let clip = InstanceBuilder::new("CurveAnimation").with_child(marker("Left"))
+            .with_child(InstanceBuilder::new("ValueCurve").with_name("Gain")
+                .with_property("ValuesAndTimes", BinaryString::from(empty)))
+            .with_child(InstanceBuilder::new("Folder").with_child(marker("Right")));
+        let out = decode_authored(clip).unwrap();
+        assert_eq!(out[CURVE_TREE][1][3], "02000000000000000100000000000000");
+        let frames = out["keyframes"].as_array().unwrap();
+        assert_eq!(frames.len(), 3);
+        assert_eq!(frames[1]["time"], 601./2400.);
+        assert_eq!(frames[1]["markers"], json!([
+            {"name":"Left","value":"step"},{"name":"Right","value":"step"}
+        ]));
+        assert_eq!(frames[2]["markers"][0]["value"], "");
+        assert_eq!(out["length"], 1.);
+        bytes[8] = 255;
+        assert!(decode_marker_keys(&bytes).is_none());
+    }
+
+    #[test]
+    fn long_curve_preview_fits_runtime_and_keeps_off_grid_steps() {
+        let mut bytes = vec![2,0,0,0, 3,0,0,0];
+        for v in [0.0f32, 0.75, 1.0] {
+            bytes.extend([0,0]);
+            bytes.extend(v.to_le_bytes());
+            bytes.extend([0;8]);
+        }
+        for word in [1u32, 3, 0, 2401, 2_400_000] {
+            bytes.extend(word.to_le_bytes());
+        }
+        let curve = InstanceBuilder::new("FloatCurve").with_name("JawDrop")
+            .with_property("ValuesAndTimes", BinaryString::from(bytes));
+        let mut branch = curve;
+        for name in ["FaceControls", "Head", "Neck", "Root"] {
+            branch = InstanceBuilder::new("Folder").with_name(name).with_child(branch);
+        }
+        let clip = InstanceBuilder::new("CurveAnimation").with_child(branch);
+        let dom = WeakDom::new(InstanceBuilder::new("DataModel").with_child(clip));
+        let mut data = Vec::new();
+        rbx_binary::to_writer(&mut data, &dom, dom.root().children()).unwrap();
+        let out = decode(&data).unwrap();
+        let frames = out["keyframes"].as_array().unwrap();
+        assert!(frames.len() <= 20_000, "{} frames", frames.len());
+        assert!(1 + frames.len() * 6 <= MAX_NODES);
+        assert_eq!(frames.len(),3);
+        assert_eq!(frames[0]["number_poses"][0]["easing_style"],1);
+        assert_eq!(frames[0]["time"], 0.);
+        let step = frames.iter().find(|f| f["time"] == 2401. / 2400.).unwrap();
+        assert_eq!(step["number_poses"][0]["value"], 0.75);
+        assert_eq!(step["number_poses"][0]["easing_style"],1);
+        let last = frames.last().unwrap();
+        assert_eq!(last["time"], 1000.);
+        assert_eq!(last["number_poses"][0]["value"], 1.);
+    }
+
+    #[test]
+    fn curve_facial_channels_require_a_head_parent() {
+        let branch = |name: &str| {
+            let mut bytes = vec![2,0,0,0, 1,0,0,0, 1,0];
+            bytes.extend(0.5f32.to_le_bytes());
+            bytes.extend([0; 8]);
+            bytes.extend([1,0,0,0, 1,0,0,0, 0,0,0,0]);
+            let curve = InstanceBuilder::new("FloatCurve").with_name("JawDrop")
+                .with_property("ValuesAndTimes", BinaryString::from(bytes));
+            InstanceBuilder::new("Folder").with_name(name)
+                .with_child(InstanceBuilder::new("Folder").with_name("FaceControls").with_child(curve))
+        };
+        let out = decode_authored(InstanceBuilder::new("CurveAnimation")
+            .with_child(branch("Torso")).with_child(branch("Head"))).unwrap();
+        let numbers = out["keyframes"][0]["number_poses"].as_array().unwrap();
+        assert_eq!(numbers.len(), 1);
+        assert_eq!(numbers[0]["path"], json!(["Head", "FaceControls", "JawDrop"]));
+    }
+
+    #[test]
+    fn facial_channels_reject_unknown_and_nonfinite_data() {
+        for child in [InstanceBuilder::new("Pose"), InstanceBuilder::new("Folder")] {
             let clip = InstanceBuilder::new("KeyframeSequence").with_child(
                 InstanceBuilder::new("Keyframe").with_child(
                     InstanceBuilder::new("Pose").with_name("Head").with_child(

@@ -84,6 +84,23 @@ fn repeated_joint_names_follow_the_authored_branch() {
     "#).exec().unwrap();
     step(&lua,&ctx,0.1);
     lua.load("assert(a.Transform.X==0 and b.Transform.X==3)").exec().unwrap();
+    // The nearest ancestor (Hand) matches both, but neither side is
+    // Center. A partial suffix must not broadcast the channel to both.
+    let mut missing=clip(4.);
+    for frame in missing["keyframes"].as_array_mut().unwrap() {
+        frame["poses"]=json!([pose(&["Center","Hand","Finger","Tip"], 5.)]);
+    }
+    lua.load("single:Stop(0); missing=load('missing')").exec().unwrap();
+    complete(&lua,"missing",missing);
+    lua.load("missing:Play(0)").exec().unwrap();
+    step(&lua,&ctx,0.1);
+    lua.load(r#"
+        assert(a.Transform.X==0 and b.Transform.X==0,tostring(a.Transform.X)..":"..b.Transform.X)
+        assert(missing:GetTargetInstance("Tip")==nil)
+        missing:SetTargetInstance("Tip",a)
+    "#).exec().unwrap();
+    step(&lua,&ctx,0.1);
+    lua.load("assert(a.Transform.X==5 and b.Transform.X==0);missing:Stop(0)").exec().unwrap();
     let mut short=clip(4.);
     for frame in short["keyframes"].as_array_mut().unwrap() {
         frame["poses"]=json!([pose(&["Finger","Tip"], 2.)]);
@@ -424,6 +441,16 @@ fn start_blend_expression(lua: &Lua, player: bool, expression: &str) {
         speed.NodeType=Enum.AnimationValueNodeType.Expression
         speed:SetAttribute("Expression","Tempo")
         wire(blend,"Speed",Instance.new("AnimationValueOutputDefinition",speed))
+        local function speedWrapper(n)
+            local wrapper=node(speedMask and types.MaskNode or types.SpeedNode)
+            if speedMask then
+                local mask=wire(wrapper,"Mask",nil)
+                mask:SetAttribute("Arm",1)
+                mask:SetAttribute("Bone",1)
+            end
+            wire(wrapper,"Pose",n)
+            return wrapper
+        end
         for _,pair in {{"Run",1},{"Idle",0},{"Walk",.5}} do
             local n=node(types.ClipNode)
             n:SetAttribute("AnimationId",pair[1])
@@ -431,19 +458,16 @@ fn start_blend_expression(lua: &Lua, player: bool, expression: &str) {
                 local drive=Instance.new("AnimationValueNodeDefinition",g)
                 drive.NodeType=Enum.AnimationValueNodeType.Expression
                 drive:SetAttribute("Expression","Stride")
-                if usePlayer then
-                    local wrapper=node(types.SpeedNode)
-                    wire(wrapper,"Pose",n)
-                    n=wrapper
+                if usePlayer or speedMask then
+                    n=speedWrapper(n)
                 end
                 wire(n,"Speed",Instance.new("AnimationValueOutputDefinition",drive))
             end
             if childSpeed and pair[1]=="Run" then
                 n:SetAttribute("Speed",childSpeed)
                 if wrapperSpeed then
-                    local wrapper=node(types.SpeedNode)
+                    local wrapper=speedWrapper(n)
                     wrapper:SetAttribute("Speed",wrapperSpeed)
-                    wire(wrapper,"Pose",n)
                     n=wrapper
                 end
             end
@@ -613,7 +637,12 @@ fn layer_graph(kind: &str) -> (Lua,WorldRef) {
 }
 
 fn masked_layer_graph(kind: &str,base_weight:f64) -> (Lua,WorldRef) {
+    masked_layer_at_speed(kind,base_weight,1.)
+}
+
+fn masked_layer_at_speed(kind: &str,base_weight:f64,speed:f64) -> (Lua,WorldRef) {
     let (lua,ctx)=setup();
+    lua.globals().set("layerSpeed",speed).unwrap();
     lua.globals().set("baseWeight",base_weight).unwrap();
     lua.globals().set("layerKind",kind).unwrap();
     lua.load(r#"
@@ -633,6 +662,7 @@ fn masked_layer_graph(kind: &str,base_weight:f64) -> (Lua,WorldRef) {
         base:SetAttribute("AnimationId","Walk")
         top:SetAttribute("AnimationId","Wave")
         local mask=node("MaskNode")
+        mask:SetAttribute("Speed",layerSpeed)
         wire(mask,"Pose",top)
         local weights=wire(mask,"Mask",nil)
         weights:SetAttribute("Arm",.5)
@@ -674,6 +704,29 @@ fn masked_layer_graph(kind: &str,base_weight:f64) -> (Lua,WorldRef) {
         complete(&lua,name,data);
     }
     (lua,ctx)
+}
+
+#[test]
+fn masked_layer_velocity_does_not_include_the_child_loop_jump() {
+    for (kind,expected) in [("AddNode",5.),("SubtractNode",-1.),("OverNode",4.5)] {
+        let (lua,ctx)=masked_layer_at_speed(kind,1.,2.);
+        // Walk moves at 2; Wave moves at 12 with a combined gain of .25.
+        // The child wraps inside the velocity sample, but the parent does not.
+        step(&lua,&ctx,1.-1./4096.);
+        lua.globals().set("expected",expected).unwrap();
+        lua.load(r#"
+            joint.Enabled=false
+            animator:ApplyJointVelocities({joint})
+            assert(math.abs(arm.AssemblyLinearVelocity.X-expected)<.01,
+                layerKind.." "..tostring(arm.AssemblyLinearVelocity.X))
+            movement:AdjustSpeed(-1)
+            movement.TimePosition=1+1/4096
+            arm.AssemblyLinearVelocity=Vector3.zero
+            animator:ApplyJointVelocities({joint})
+            assert(math.abs(arm.AssemblyLinearVelocity.X+expected)<.01,
+                layerKind.." reverse "..tostring(arm.AssemblyLinearVelocity.X))
+        "#).exec().unwrap();
+    }
 }
 
 fn start_shot(player:bool) -> (Lua,WorldRef) {
@@ -1750,8 +1803,10 @@ fn nested_masks_scale_completed_branches_without_suppressing_markers() {
 
 #[test]
 fn nested_speed_clocks_pause_resume_and_order_markers_across_siblings() {
-    for (player,dynamic) in [(false,false),(true,false),(false,true),(true,true)] {
+    for (player,dynamic,mask) in [(false,false,false),(true,false,false),
+        (false,true,false),(true,true,false),(false,true,true),(true,true,true)] {
         let (lua,ctx)=setup();
+        lua.globals().set("maskedClock",mask).unwrap();
         lua.globals().set("player",player).unwrap();
         lua.globals().set("dynamic",dynamic).unwrap();
         lua.load(r#"
@@ -1774,7 +1829,13 @@ fn nested_speed_clocks_pause_resume_and_order_markers_across_siblings() {
             end
             local outer=node("AddNode")
             local inner=node("AddNode")
-            local wrapper=node("SpeedNode")
+            local wrapper=node(if maskedClock then "MaskNode" else "SpeedNode")
+            if maskedClock then
+                local mask=Instance.new("ObjectValue",wrapper)
+                mask.Name="Mask"
+                mask:SetAttribute("Arm",1)
+                mask:SetAttribute("Bone",1)
+            end
             wire(node("GraphOutput"),"Pose",outer)
             wire(outer,"Base",clip("Walk"))
             wire(outer,"Additive",wrapper)
@@ -2247,8 +2308,9 @@ fn blend2d_drives_pose_velocity_and_dominant_events() {
 #[test]
 fn live_child_speed_preserves_phase_across_pause_and_resume() {
     for independent in [false,true] {
-        for player in [false,true] {
+        for (player,mask) in [(false,false),(true,false),(false,true),(true,true)] {
             let (lua,ctx)=setup();
+            lua.globals().set("speedMask",mask).unwrap();
             lua.globals().set("liveStride",true).unwrap();
             lua.globals().set("unsynced",independent).unwrap();
             start_blend_for(&lua,player);
@@ -2296,8 +2358,9 @@ fn live_child_speed_preserves_phase_across_pause_and_resume() {
 #[test]
 fn blend_scales_child_clips_and_speed_nodes() {
     for independent in [false,true] {
-        for player in [false,true] {
+        for (player,mask) in [(false,false),(true,false),(false,true),(true,true)] {
             let (lua,ctx)=setup();
+            lua.globals().set("speedMask",mask).unwrap();
             lua.globals().set("childSpeed",4.).unwrap();
             lua.globals().set("wrapperSpeed",0.5).unwrap();
             lua.globals().set("unsynced",independent).unwrap();
@@ -2467,6 +2530,47 @@ fn synced_blend_restarts_markers_on_the_loop_tick() {
 }
 
 #[test]
+fn ping_pong_velocity_stays_on_the_current_leg_near_a_turn() {
+    for independent in [false,true] {
+        let (lua,ctx)=setup();
+        lua.globals().set("bounceRun",true).unwrap();
+        lua.globals().set("unsynced",independent).unwrap();
+        start_blend(&lua);
+        for name in ["Idle","Walk","Run"] {
+            let mut data=clip(4.);
+            if name=="Run" {
+                data["length"]=json!(0.5);
+                data["keyframes"][1]["time"]=json!(0.5);
+            }
+            complete(&lua,name,data);
+        }
+        lua.load(r#"
+            movement.Looped=true
+            movement:SetParameter("Travel",1)
+            function velocity(expected)
+                joint.Enabled=false
+                arm.AssemblyLinearVelocity=Vector3.zero
+                animator:ApplyJointVelocities({joint})
+                local actual=arm.AssemblyLinearVelocity.X-root.AssemblyLinearVelocity.X
+                assert(math.abs(actual-expected)<.01,tostring(actual).." vs "..expected)
+                joint.Enabled=true
+            end
+        "#).exec().unwrap();
+        let epsilon=1./8192.;
+        step(&lua,&ctx,0.5-epsilon);
+        lua.load("velocity(8)").exec().unwrap();
+        step(&lua,&ctx,epsilon);
+        lua.load("velocity(-8)").exec().unwrap();
+        step(&lua,&ctx,epsilon);
+        lua.load("velocity(-8); movement:AdjustSpeed(-1); velocity(8)").exec().unwrap();
+        step(&lua,&ctx,epsilon);
+        lua.load("velocity(-8)").exec().unwrap();
+        step(&lua,&ctx,0.5);
+        lua.load("velocity(8)").exec().unwrap();
+    }
+}
+
+#[test]
 fn ping_pong_blend_crosses_multiple_turns_without_duplicate_events() {
     for independent in [false,true] {
         let (lua,ctx)=setup();
@@ -2539,7 +2643,8 @@ fn ping_pong_clip_turns_once_at_each_boundary() {
 fn once_graph_velocity_follows_rewind_without_measuring_reset_jump() {
     for mode in ["OnceAndHold", "OnceAndReset"] {
         let (lua, ctx) = reverse_graph(false, mode);
-        step(&lua, &ctx, 1.25);
+        let epsilon = 1./8192.;
+        step(&lua, &ctx, 1.-epsilon);
         lua.load(r#"
             function checkSpeed(speed, expected)
                 m:AdjustSpeed(speed)
@@ -2551,12 +2656,18 @@ fn once_graph_velocity_follows_rewind_without_measuring_reset_jump() {
                 assert(math.abs(v - expected) < .01, tostring(v))
                 joint.Enabled = true
             end
+            checkSpeed(1, -4)
+        "#).exec().unwrap();
+        step(&lua, &ctx, epsilon);
+        lua.load(r#"
             assert(m.TimePosition == 1)
             checkSpeed(1, 0)
             checkSpeed(0, 0)
             checkSpeed(-1, 4)
         "#).exec().unwrap();
-        step(&lua, &ctx, 1.25);
+        step(&lua, &ctx, 1.-epsilon);
+        lua.load("checkSpeed(-1, 4)").exec().unwrap();
+        step(&lua, &ctx, epsilon);
         lua.load(r#"
             assert(m.TimePosition == 0)
             checkSpeed(-1, 0)
@@ -2658,7 +2769,20 @@ fn once_blend_finishes_while_other_inputs_continue() {
                 complete(&lua,name,clip(x));
             }
             lua.load("movement.Looped=true; movement:SetParameter('Travel',.75)").exec().unwrap();
-            step(&lua,&ctx,4.5);
+            let epsilon=1./8192.;
+            step(&lua,&ctx,2.-epsilon);
+            lua.load(r#"
+                function velocity(expected)
+                    joint.Enabled=false
+                    animator:ApplyJointVelocities({joint})
+                    local v=arm.AssemblyLinearVelocity.X-root.AssemblyLinearVelocity.X
+                    assert(math.abs(v-expected)<.01,tostring(v))
+                    joint.Enabled=true
+                end
+                velocity(4)
+            "#).exec().unwrap();
+            step(&lua,&ctx,2.5+epsilon);
+            lua.load("velocity(1)").exec().unwrap();
             lua.globals().set("expected",x).unwrap();
             lua.load("assert(math.abs(joint.Transform.X-expected)<.001,tostring(joint.Transform.X))").exec().unwrap();
         }
@@ -2765,6 +2889,84 @@ fn unsynced_blend_keeps_independent_clocks_across_loops_and_seeks() {
         lua.load("assert(math.abs(joint.Transform.X-4.25)<.001,tostring(joint.Transform.X)); movement.TimePosition=1").exec().unwrap();
         step(&lua,&ctx,0.);
         lua.load("assert(math.abs(joint.Transform.X-2.5)<.001,tostring(joint.Transform.X))").exec().unwrap();
+    }
+}
+
+#[test]
+fn separated_joint_velocity_is_independent_of_world_translation() {
+    let (lua,ctx)=setup();
+    complete(&lua,"test",clip(1./16384.));
+    lua.load("track:Play(0)").exec().unwrap();
+    step(&lua,&ctx,0.5);
+    lua.load(r#"
+        joint.Enabled=false
+        for _,offset in {{0,4},{2^30,4},{-2^30,4},{0,2^30},{0,4,2^30}} do
+            local origin=offset[1]
+            joint.C1=CFrame.new(offset[3] or 0,0,0)
+            root.CFrame=CFrame.new(origin,origin,0)*CFrame.Angles(0,math.pi/2,0)
+            for _,angle in {0,math.pi/2} do
+                joint.C0=CFrame.new(offset[2],0,0)*CFrame.Angles(0,0,angle)
+                animator:ApplyJointVelocities({joint})
+                local expected=(root.CFrame*joint.C0).RightVector/32768
+                local actual=arm.AssemblyLinearVelocity-root.AssemblyLinearVelocity
+                assert((actual-expected).Magnitude<1e-9,tostring(origin).." "..tostring(actual))
+            end
+        end
+    "#).exec().unwrap();
+}
+
+#[test]
+fn rotating_joint_velocity_includes_the_child_socket_arm() {
+    let (lua,ctx)=setup();
+    let mut data=clip(0.);
+    data["keyframes"][1]["poses"][0]["rotation"]=json!([0.,-1.,0.,1.,0.,0.,0.,0.,1.]);
+    complete(&lua,"test",data);
+    lua.load("track:Play(0)").exec().unwrap();
+    step(&lua,&ctx,1.);
+    lua.load(r#"
+        joint.Enabled=false
+        joint.C1=CFrame.new(2,0,0)*CFrame.Angles(0,0,math.pi/2)
+        animator:ApplyJointVelocities({joint})
+        -- Inverse C1 places the child at (0,2), then the joint turns 45 degrees.
+        local v=arm.AssemblyLinearVelocity
+        local expected=-math.sqrt(2)*math.pi/4
+        assert(math.abs(v.X-expected)<.002 and math.abs(v.Y-expected)<.002,tostring(v))
+        assert(math.abs(arm.AssemblyAngularVelocity.Z-math.pi/4)<.002)
+    "#).exec().unwrap();
+}
+
+#[test]
+fn fast_child_velocity_uses_its_own_sampling_interval() {
+    for live in [false,true] {
+        for ping_pong in [false,true] {
+            let (lua,ctx)=setup();
+            lua.globals().set("unsynced",true).unwrap();
+            lua.globals().set("bounceRun",ping_pong).unwrap();
+            if live {
+                lua.globals().set("liveStride",true).unwrap();
+            } else {
+                lua.globals().set("childSpeed",32.).unwrap();
+            }
+            start_blend(&lua);
+            complete(&lua,"Idle",clip(0.));
+            complete(&lua,"Walk",clip(4.));
+            let mut run=clip(0.125);
+            run["length"]=json!(0.015625);
+            run["keyframes"][1]["time"]=json!(0.015625);
+            complete(&lua,"Run",run);
+            lua.load("movement:SetParameter('Travel',.75);movement:SetParameter('Stride',32)").exec().unwrap();
+            step(&lua,&ctx,1./8192.);
+            // The two equally weighted inputs move at 2 and 256 studs/s.
+            lua.load(r#"
+                joint.Enabled=false
+                for _,direction in {1,-1} do
+                    movement:AdjustSpeed(direction)
+                    animator:ApplyJointVelocities({joint})
+                    local v=arm.AssemblyLinearVelocity.X
+                    assert(math.abs(v-129*direction)<.01,tostring(v))
+                end
+            "#).exec().unwrap();
+        }
     }
 }
 
@@ -2925,6 +3127,50 @@ fn separated_joint_velocities_match_blend_weights_and_graph_speed() {
 }
 
 #[test]
+fn detached_motor_velocity_resolves_bone_and_body_constraint_ancestors() {
+    let (lua,ctx)=setup();
+    let mut data=clip(2.);
+    for (i,frame) in data["keyframes"].as_array_mut().unwrap().iter_mut().enumerate() {
+        frame["poses"]=json!([
+            pose(&["Left","Driver","Hand","Finger"],4.*i as f64),
+            pose(&["Right","Hand","Finger"],-2.*i as f64)
+        ]);
+    }
+    complete(&lua,"test",data);
+    lua.load(r#"
+        local function branch(name)
+            local side=Instance.new("Part",rig)
+            side.Name=name
+            local driver=Instance.new("Bone",side)
+            driver.Name="Driver"
+            local hand=Instance.new("Part",rig)
+            hand.Name="Hand"
+            local wrist=Instance.new("AnimationConstraint",rig)
+            wrist.IsKinematic=true
+            wrist.Attachment0=Instance.new("Attachment",driver)
+            wrist.Attachment1=Instance.new("Attachment",hand)
+            local finger=Instance.new("Part",rig)
+            finger.Name="Finger"
+            local motor=Instance.new("Motor6D")
+            motor.Part0,motor.Part1=hand,finger
+            return motor,finger,side
+        end
+        l,a,left=branch("Left")
+        r,b,right=branch("Right")
+        track:Play(0)
+    "#).exec().unwrap();
+    step(&lua,&ctx,0.5);
+    lua.load(r#"
+        animator:ApplyJointVelocities({r,l})
+        assert(a.AssemblyLinearVelocity.X==2 and b.AssemblyLinearVelocity.X==-1,
+            tostring(a.AssemblyLinearVelocity)..":"..tostring(b.AssemblyLinearVelocity))
+        left.Name,right.Name="Right","Left"
+        animator:ApplyJointVelocities({l,r})
+        assert(a.AssemblyLinearVelocity.X==-1 and b.AssemblyLinearVelocity.X==2)
+    "#).exec().unwrap();
+}
+
+#[test]
 fn separated_motors_match_specific_ancestor_paths() {
     let (lua,ctx)=setup();
     let mut data=clip(2.);
@@ -2949,15 +3195,38 @@ fn separated_motors_match_specific_ancestor_paths() {
         end
         l,a=branch("Left")
         r,b=branch("Right")
+        -- A detached pair has the same endpoint names but no matching
+        -- ancestors. It must not steal motion from a more specific path.
+        local limb=Instance.new("Part",rig)
+        limb.Name="Arm"
+        orphan=Instance.new("Part",rig)
+        orphan.Name="Hand"
+        detached=Instance.new("Motor6D")
+        detached.Part0,detached.Part1=limb,orphan
         track:Play(0)
     "#).exec().unwrap();
     step(&lua,&ctx,0.5);
     lua.load(r#"
-        animator:ApplyJointVelocities({r,l})
+        for _,list in {{detached,r,l},{l,r,detached}} do
+            orphan.AssemblyLinearVelocity=Vector3.new(7,0,0)
+            animator:ApplyJointVelocities(list)
+            assert(orphan.AssemblyLinearVelocity.X==7,tostring(orphan.AssemblyLinearVelocity))
+        end
         assert(math.abs(a.AssemblyLinearVelocity.X-2)<.01,tostring(a.AssemblyLinearVelocity))
         assert(math.abs(b.AssemblyLinearVelocity.X+1)<.01)
         animator:ApplyJointVelocities({l})
         assert(math.abs(a.AssemblyLinearVelocity.X-2)<.01)
+        -- With no known ancestor on either channel the short path is
+        -- still usable, and both contributions have equal specificity.
+        animator:ApplyJointVelocities({detached})
+        assert(math.abs(orphan.AssemblyLinearVelocity.X-.5)<.01)
+        detached.Parent=rig
+        track:SetTargetInstance("Hand",orphan)
+        detached.Parent=nil
+        detached.Part0.AssemblyLinearVelocity=Vector3.zero
+        orphan.AssemblyLinearVelocity=Vector3.zero
+        animator:ApplyJointVelocities({l,detached,r})
+        assert(math.abs(orphan.AssemblyLinearVelocity.X-.5)<.01,tostring(orphan.AssemblyLinearVelocity))
     "#).exec().unwrap();
 }
 
@@ -3340,7 +3609,8 @@ fn facial_channels_resolve_each_authored_head_branch() {
         frame["number_poses"] = json!([
             {"path":["Left","Head","FaceControls","JawDrop"],"value":0.75,"weight":1.},
             {"path":["Right","Head","FaceControls","JawDrop"],"value":0.25,"weight":1.},
-            {"path":["Left","Head","FaceControls","JawLeft"],"value":0.5,"weight":1.}
+            {"path":["Left","Head","FaceControls","JawLeft"],"value":0.5,"weight":1.},
+            {"path":["Center","Head","FaceControls","JawRight"],"value":0.5,"weight":1.}
         ]);
     }
     complete(&lua,"test",data);
@@ -3362,6 +3632,7 @@ fn facial_channels_resolve_each_authored_head_branch() {
     lua.load(r#"
         assert(a.JawDrop==.75 and b.JawDrop==.25,tostring(a.JawDrop)..":"..b.JawDrop)
         assert(a.JawLeft==.5 and b.JawLeft==0)
+        assert(a.JawRight==0 and b.JawRight==0)
         assert(track:GetTargetInstance("FaceControls")==nil)
         left.Name,right.Name="Right","Left"
     "#).exec().unwrap();
@@ -3372,7 +3643,7 @@ fn facial_channels_resolve_each_authored_head_branch() {
         track:SetTargetInstance("FaceControls",a)
     "#).exec().unwrap();
     step(&lua,&ctx,0.);
-    lua.load("assert(a.JawDrop==.5 and b.JawDrop==0 and b.JawLeft==0)").exec().unwrap();
+    lua.load("assert(a.JawDrop==.5 and b.JawDrop==0 and b.JawLeft==0 and a.JawRight==.5)").exec().unwrap();
     let mut single = clip(2.);
     for frame in single["keyframes"].as_array_mut().unwrap() {
         frame["number_poses"] = json!([
@@ -4029,6 +4300,59 @@ fn ik_queries_layer_on_a_playing_clip_without_replacing_its_rest_pose() {
     lua.load("assert((hand.Position-Vector3.new(7,0,0)).Magnitude<.001)")
         .exec()
         .unwrap();
+}
+
+#[test]
+fn repeated_constraint_branches_resolve_body_and_bone_paths() {
+    let (lua,ctx)=setup();
+    lua.load(r#"
+        local function branch(name)
+            local side=Instance.new("Part",rig)
+            side.Name=name
+            local limb=Instance.new("Part",rig)
+            limb.Name="Limb"
+            local elbow=Instance.new("Motor6D",rig)
+            elbow.Part0,elbow.Part1=side,limb
+            local driver=Instance.new("Bone",limb)
+            driver.Name="Driver"
+            local hand=Instance.new("Part",rig)
+            hand.Name="Hand"
+            local link=Instance.new("AnimationConstraint",hand)
+            link.IsKinematic=true
+            link.Attachment0=Instance.new("Attachment",driver)
+            link.Attachment1=Instance.new("Attachment",hand)
+            local tip=Instance.new("Bone",hand)
+            tip.Name="Tip"
+            local finger=Instance.new("Part",rig)
+            finger.Name="Finger"
+            local knuckle=Instance.new("AnimationConstraint",finger)
+            knuckle.IsKinematic=true
+            knuckle.Attachment0=Instance.new("Attachment",tip)
+            knuckle.Attachment1=Instance.new("Attachment",finger)
+            return link,tip,knuckle
+        end
+        left,a,l=branch("Left")
+        right,b,r=branch("Right")
+    "#).exec().unwrap();
+    let mut data=clip(4.);
+    for frame in data["keyframes"].as_array_mut().unwrap() {
+        frame["poses"]=json!([
+            pose(&["Left","Limb","Hand"],3.),
+            pose(&["Right","Limb","Driver","Hand"],5.),
+            pose(&["Left","Limb","Hand","Tip"],7.),
+            pose(&["Right","Limb","Driver","Hand","Tip"],9.),
+            pose(&["Left","Limb","Hand","Tip","Finger"],11.),
+            pose(&["Right","Limb","Driver","Hand","Finger"],13.)
+        ]);
+    }
+    complete(&lua,"test",data);
+    lua.load("track:Play(0)").exec().unwrap();
+    step(&lua,&ctx,0.1);
+    lua.load(r#"
+        assert(left.Transform.X==3 and right.Transform.X==5,tostring(left.Transform)..":"..tostring(right.Transform))
+        assert(a.Transform.X==7 and b.Transform.X==9,tostring(a.Transform)..":"..tostring(b.Transform))
+        assert(l.Transform.X==11 and r.Transform.X==13,tostring(l.Transform)..":"..tostring(r.Transform))
+    "#).exec().unwrap();
 }
 
 #[test]

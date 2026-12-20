@@ -570,20 +570,38 @@ impl GraphSource {
         else { t / length * duration }
     }
 
-    /// Differentiate the moving side of a one-shot, never its reset jump.
-    /// A clock at the end can move back into the clip on a negative step.
-    pub fn once_velocity_times(
+    // Independent inputs wrap at different times. Shift both samples into
+    // the current cycle so a loop reset never becomes a velocity impulse.
+    pub fn child_velocity_times(
         &self, w: ClipWindow, position: f64, length: f64, duration: f64, span: f64,
     ) -> [f64; 2] {
-        let at = self.elapsed(w, position, length, duration);
-        if at < 0. || at > duration {
-            return [self.sample_time(w, position, length, duration); 2];
-        }
-        let next = self.elapsed(w, position + span, length, duration);
-        if at == duration && next >= duration {
-            return [w.terminal(duration); 2];
-        }
-        [at, next.clamp(0., duration)]
+        let delta = if !self.independent() && length > 0. {
+            span * (duration / length)
+        } else { span * self.child_rate(w) };
+        let mut time = if w.once() {
+            // Outside the moving interval, hold the actual displayed pose.
+            // At an endpoint moving inward, use the authored endpoint, not
+            // the reset pose. Shift the full sample interval inside below.
+            let at = self.elapsed(w, position, length, duration);
+            if at < 0. || (at == 0. && delta <= 0.) { return [0.; 2]; }
+            if at > duration || (at == duration && delta >= 0.) {
+                return [w.terminal(duration); 2];
+            }
+            at
+        } else { self.sample_time(w, position, length, duration) };
+        // Straddling a reversal averages opposite velocities. At the turn
+        // itself use the outgoing leg, including a backward wrap at zero.
+        let (low, high) = if w.ping_pong() {
+            if time == 0. && delta < 0. { time = duration; }
+            else if time == duration && delta > 0. { time = 0.; }
+            let turn = duration * 0.5;
+            if time < turn || (time == turn && delta < 0.) {
+                (0., turn)
+            } else { (turn, duration) }
+        } else { (0., duration) };
+        let a = (time + delta.min(0.)).clamp(low, (high - delta.abs()).max(low));
+        let z = (a + delta.abs()).min(high);
+        if delta < 0. { [z, a] } else { [a, z] }
     }
 
     pub fn sample_time(&self, w: ClipWindow, position: f64, length: f64, duration: f64) -> f64 {
@@ -646,7 +664,8 @@ impl LocalGraph {
         let mut gain_driver = None;
         for link in self.links[first..].iter().take_while(|l| l.target == index) {
             match link.name.as_str() {
-                "Pose" => (),
+                // The enclosing clock traversal validates and consumes Speed.
+                "Pose" | "Speed" => (),
                 "Mask" if weights.is_none() => {
                     weights = Some(link.attributes.iter().filter_map(|(name,v)|
                         Some((name.clone(), v.as_f64()?.clamp(0.,1.)))).collect());
@@ -707,7 +726,7 @@ impl LocalGraph {
             if operation.gesture.is_some() && !matches!(ty,"SpeedNode"|"MaskNode"|"ClipNode") {
                 return None;
             }
-            if current != root && matches!(ty,"SpeedNode"|"AddNode"|"SubtractNode"|"OverNode"|"CompositeNode"|"OneShotNode") {
+            if current != root && matches!(ty,"SpeedNode"|"MaskNode"|"AddNode"|"SubtractNode"|"OverNode"|"CompositeNode"|"OneShotNode") {
                 let mut rates = inputs.clone().filter(|l| l.name == "Speed");
                 if let Some(wire) = rates.next() {
                     if rates.next().is_some() || speeds.len() >= 256 { return None; }
@@ -999,14 +1018,6 @@ impl LocalGraph {
                             let input = self.nodes.get(child)?;
                             let start = self.links.partition_point(|l| l.target < child);
                             let links = self.links[start..].iter().take_while(move |l| l.target == child);
-                            if kind(input)? == "MaskNode" {
-                                if !input.pins.as_ref()?.iter().any(|p| p == "Pose") { return None; }
-                                mask = Some(self.add_mask(child,&mut masks,mask)?);
-                                let mut poses = links.filter(|l| l.name == "Pose");
-                                child = poses.next()?.source?;
-                                if poses.next().is_some() { return None; }
-                                continue;
-                            }
                             let mut values = links.clone().filter(|l| l.name == "Speed");
                             if let Some(wire) = values.next() {
                                 if values.next().is_some() || drivers.len() >= 32 { return None; }
@@ -1018,6 +1029,13 @@ impl LocalGraph {
                             }
                             let mut links = links.filter(|l| l.name != "Speed");
                             match kind(input)? {
+                                "MaskNode" => {
+                                    if !input.pins.as_ref()?.iter().any(|p| p == "Pose") { return None; }
+                                    mask = Some(self.add_mask(child,&mut masks,mask)?);
+                                    let mut poses = links.filter(|l| l.name == "Pose");
+                                    child = poses.next()?.source?;
+                                    if poses.next().is_some() { return None; }
+                                }
                                 "SpeedNode" => {
                                     let pose = links.next()?;
                                     if pose.name != "Pose" || links.next().is_some()

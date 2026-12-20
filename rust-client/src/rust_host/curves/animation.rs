@@ -64,7 +64,25 @@ impl CurvePreview {
             let mut axis_kind = None;
             match class {
                 "Folder" => {}
-                "Vector3Curve" | "EulerRotationCurve" | "FloatCurve" => {
+                "ValueCurve" => {
+                    let data = if row[3].is_null() {
+                        Data::Variant(Vec::new())
+                    } else {
+                        variant::decode_binary(&values::decode_hex(row[3].as_str()?, MAX_BYTES).ok()?)?
+                    };
+                    bytes += data.bytes();
+                    keys = Some(Arc::new(data));
+                }
+                "MarkerCurve" => {
+                    let data = if row[3].is_null() {
+                        Data::Marker(Vec::new())
+                    } else {
+                        marker_data(&values::decode_hex(row[3].as_str()?, MAX_MARKER_BYTES).ok()?)?
+                    };
+                    bytes += data.bytes();
+                    keys = Some(Arc::new(data));
+                }
+                "Vector3Curve" | "EulerRotationCurve" | "FloatCurve" | "RotationCurve" => {
                     let mut path = Vec::new();
                     let mut cursor = Some(parent);
                     while let Some(i) = cursor {
@@ -78,7 +96,21 @@ impl CurvePreview {
                         cursor = node.parent;
                     }
                     path.reverse();
-                    if class == "FloatCurve" {
+                    let facial_folder = owner.class == "Folder" && owner.name == "FaceControls"
+                        && owner.parent.and_then(|i| nodes.get(i))
+                            .is_some_and(|p| p.class == "Folder" && p.name == "Head");
+                    if class == "RotationCurve" {
+                        let data = Arc::new(if row[3].is_null() {
+                            Data::Rotation(Vec::new())
+                        } else {
+                            rotation_data(&values::decode_hex(row[3].as_str()?, MAX_ROTATION_BYTES).ok()?)?
+                        });
+                        bytes += data.bytes();
+                        keys = Some(data.clone());
+                        if owner.class == "Folder" && !facial_folder && name == "Rotation" && data.len().ok()? > 0 {
+                            joints.entry(path).or_default().rotation = Some(data);
+                        }
+                    } else if class == "FloatCurve" {
                         let data = Arc::new(if row[3].is_null() {
                             Data::Float(Vec::new())
                         } else {
@@ -88,9 +120,7 @@ impl CurvePreview {
                         });
                         bytes += data.bytes();
                         keys = Some(data.clone());
-                        if owner.class == "Folder"
-                            && owner.name == "FaceControls"
-                            && !row[3].is_null()
+                        if facial_folder && !row[3].is_null()
                         {
                             path.push(name.into());
                             numbers.insert(path, data);
@@ -119,7 +149,7 @@ impl CurvePreview {
                             );
                         }
                         if owner.class == "Folder"
-                            && owner.name != "FaceControls"
+                            && !facial_folder
                             && name == if rotation { "Rotation" } else { "Position" }
                         {
                             let joint = joints.entry(path).or_default();
@@ -315,7 +345,24 @@ fn values(axes: &[Option<Arc<Data>>; 3], t: f64) -> [f64; 3] {
     })
 }
 
+fn scalar_changes(a: &FloatCurveKey, b: &FloatCurveKey) -> bool {
+    animation_codec::scalar_moves(a.value,b.value,a.interpolation==2,
+        a.right.unwrap_or(0.),b.left.unwrap_or(0.))
+}
+
 impl Joint {
+    fn motion(&self, time: f64) -> animation_codec::PoseMotion {
+        let mut motion = animation_codec::PoseMotion::default();
+        for axis in self.position.iter().chain(self.angles.iter().filter(|_| self.rotation.is_none())).flatten() {
+            if let Data::Float(keys) = axis.as_ref() {
+                motion.include(keys,time,|k| k.time,|k| k.interpolation==0,scalar_changes);
+            }
+        }
+        if let Some(Data::Rotation(keys)) = self.rotation.as_deref() {
+            motion.include(keys,time,|k| k.time,|k| k.interpolation==0,|a,b| a.rotation!=b.rotation);
+        }
+        motion
+    }
     fn sample(&self, time: f64) -> mlua::Result<CFrameValue> {
         let position = values(&self.position, time);
         let rotation = if let Some(Data::Rotation(keys)) = self.rotation.as_deref() {
@@ -331,25 +378,44 @@ impl Joint {
 pub(in crate::rust_host) fn animation_frames(
     ctx: &WorldRef,
     id: &str,
+    rigs: usize,
 ) -> mlua::Result<(Vec<Json>, CurvePreview)> {
     let mut pending = vec![(id.to_owned(), Vec::<String>::new())];
     let mut joints = Vec::new();
     let mut numbers = Vec::new();
     let mut markers = Vec::new();
-    let mut times = vec![0.];
+    let mut times = Vec::new();
+    let mut key_count = 0;
+    let mut spans = Vec::new();
+    let mut jumps = Vec::new();
     let mut nodes = 0;
     let mut read = |key: &str| -> mlua::Result<Arc<Data>> {
         let data = data(ctx, key)?;
         let len = data.len()?;
-        if times.len() + len > 65537 {
+        key_count += len;
+        if key_count > 65536 {
             return Err(err("curve animation key limit exceeded"));
+        }
+        match data.as_ref() {
+            Data::Float(keys) => animation_codec::motion_runs(&mut spans, keys, |k| k.time, |a,b| {
+                if a.interpolation == 0 && scalar_changes(a,b) { jumps.push(b.time); }
+                a.interpolation != 0 && scalar_changes(a,b)
+            }),
+            Data::Rotation(keys) => animation_codec::motion_runs(&mut spans, keys,
+                |k| k.time, |a,b| {
+                    if a.interpolation == 0 && a.rotation != b.rotation { jumps.push(b.time); }
+                    a.interpolation != 0 && a.rotation != b.rotation
+                }),
+            _ => {}
         }
         for i in 0..len {
             let t = data.time(i);
-            if !(0. ..=86400.).contains(&t) {
+            if !t.is_finite() || t > 86400. {
                 return Err(err("invalid curve animation time"));
             }
-            times.push(t);
+            if t >= 0. {
+                times.push(t);
+            }
         }
         Ok(data)
     };
@@ -376,14 +442,6 @@ pub(in crate::rust_host) fn animation_frames(
                     let mut next = path.clone();
                     next.push(name);
                     pending.push((child, next));
-                }
-                "MarkerCurve" => {
-                    let data = read(&child)?;
-                    if let Data::Marker(keys) = data.as_ref() {
-                        for key in keys {
-                            markers.push((key.time as f64, json!({"name":name,"value":key.value})));
-                        }
-                    }
                 }
                 "FloatCurve" if path.ends_with(&["Head".into(), "FaceControls".into()]) => {
                     let data = read(&child)?;
@@ -432,37 +490,52 @@ pub(in crate::rust_host) fn animation_frames(
             joints.push((path, joint));
         }
     }
-    let channels = joints.len() + numbers.len();
-    if channels == 0 && markers.is_empty() {
-        return Err(err("empty curve animation"));
-    }
-    // The editable tree also needs one Keyframe and all intermediate
-    // folders/poses per sample. Count shared ancestors only once.
-    let mut paths = std::collections::HashSet::new();
-    for path in joints
-        .iter()
-        .map(|j| &j.0)
-        .chain(numbers.iter().map(|n| &n.0))
-    {
-        for depth in 1..=path.len() {
-            paths.insert(&path[..depth]);
+    // Auxiliary curves contribute duration but never become motion channels.
+    // Inspect the captured tree so its editable copy and timeline agree.
+    let mut preview = CurvePreview::capture(ctx, id)?;
+    let mut duration: Option<f64> = None;
+    // Capture is in authored depth-first order, unlike the joint work stack.
+    // Match imported clips: only descend through folders for marker events.
+    let mut event_parents = Vec::with_capacity(preview.nodes.len());
+    let mut marker_count = 0;
+    for node in &preview.nodes {
+        let in_tree = node.parent.is_none_or(|p| event_parents[p]);
+        event_parents.push(node.parent.is_none() || (in_tree && node.class == "Folder"));
+        let Some(keys) = &node.keys else { continue };
+        if let Data::Marker(events) = keys.as_ref() {
+            if in_tree {
+                marker_count += events.len();
+                key_count += events.len();
+                if key_count > 65536 {
+                    return Err(err("curve animation key limit exceeded"));
+                }
+                if marker_count > 20_000 {
+                    return Err(err("curve animation exceeds preview limits"));
+                }
+                for event in events.iter().filter(|e| e.time >= 0.) {
+                    markers.push((event.time, json!({"name":node.name,"value":event.value})));
+                }
+            }
+        }
+        if let Some(last) = keys.len()?.checked_sub(1) {
+            let end = keys.time(last);
+            if !end.is_finite() || end > 86400. { return Err(err("invalid curve animation time")); }
+            duration = Some(duration.unwrap_or(0.).max(end));
         }
     }
-    let node_budget = 65_535usize.saturating_sub(markers.len()) / (1 + paths.len());
-    let budget = (60_000 / channels.max(1)).min(20_000).min(node_budget);
-    times.sort_by(f64::total_cmp);
-    times.dedup();
-    if channels > 4096 || times.len() > budget || markers.len() > 20_000 {
-        return Err(err("curve animation exceeds preview limits"));
-    }
-    // Keep every authored time, even when reducing the 30 Hz sampling grid.
-    let length = *times.last().unwrap();
-    let steps = ((length * 30.).ceil() as usize).min(budget - times.len() + 1);
-    if channels != 0 {
-        times.extend((1..steps).map(|i| length * i as f64 / steps as f64));
-        times.sort_by(f64::total_cmp);
-        times.dedup();
-    }
+    let Some(duration) = duration else {
+        return Err(err("empty curve animation"));
+    };
+    let budget = animation_codec::preview_budget(
+        joints.iter().map(|j| j.0.as_slice()),
+        numbers.iter().map(|n| n.0.as_slice()),
+        markers.len() + rigs,
+    ).map_err(|_| err("curve animation exceeds preview limits"))?;
+    let motion_end = times.iter().copied().fold(0., f64::max);
+    let required = markers.iter().map(|m| m.0).chain([duration]).collect();
+    let times = animation_codec::curve_preview_times(times, motion_end, budget, required, spans, jumps,
+        |at| joints.iter().any(|(_,j)| j.motion(at).mixed_jump()))
+        .map_err(|_| err("curve animation exceeds preview limits"))?;
     markers.sort_by(|a, b| a.0.total_cmp(&b.0));
     let mut markers = markers.into_iter().peekable();
     let mut frames = Vec::with_capacity(times.len());
@@ -471,12 +544,18 @@ pub(in crate::rust_host) fn animation_frames(
         let mut poses = Vec::with_capacity(joints.len());
         for (path, joint) in &joints {
             let pose = joint.sample(time)?;
-            poses.push(json!({"path":path,"position":pose.position,"rotation":pose.rotation}));
+            let mut row=json!({"path":path,"position":pose.position,"rotation":pose.rotation});
+            if joint.motion(time).constant() { row["easing_style"]=json!(1); }
+            poses.push(row);
         }
         let mut faces = Vec::with_capacity(numbers.len());
         for (path, data) in &numbers {
             if let Data::Float(keys) = data.as_ref() {
-                faces.push(json!({"path":path,"value":sample_float(keys,time)}));
+                let mut motion = animation_codec::PoseMotion::default();
+                motion.include(keys,time,|k| k.time,|k| k.interpolation==0,scalar_changes);
+                let mut row=json!({"path":path,"value":sample_float(keys,time)});
+                if motion.constant() { row["easing_style"]=json!(1); }
+                faces.push(row);
             }
         }
         let mut events = Vec::new();
@@ -492,7 +571,6 @@ pub(in crate::rust_host) fn animation_frames(
     }
     // Match the compiled channel order, including last-key-wins for
     // duplicate paths. Keep shared authored keys outside cold storage.
-    let mut preview = CurvePreview::capture(ctx, id)?;
     preview.joints = joints
         .into_iter()
         .collect::<std::collections::BTreeMap<_, _>>()
