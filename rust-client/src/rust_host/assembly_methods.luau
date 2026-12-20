@@ -88,17 +88,37 @@ function M.CalculateConstraintsToPreserve(_,src,dest,options)
         end
         return best,dist
     end
+    local byConstraint
     for _,att in src:GetChildren() do
         if not att:IsA("Attachment") then continue end
+        local items=att:GetConstraints()
+        if #items==0 and options.dropAttachmentsWithoutConstraints~=false then
+            table.insert(out,{Attachment=att})
+            continue
+        end
         local point=att.WorldPosition
         local candidate,dist=closest(point)
         if dist>(src:GetClosestPointOnSurface(point)-point).Magnitude+tolerance then candidate=nil end
-        local items=att:GetConstraints()
         if #items==0 then
-            table.insert(out,{Attachment=att,AttachmentParent=options.dropAttachmentsWithoutConstraints==false and candidate or nil})
+            table.insert(out,{Attachment=att,AttachmentParent=candidate})
         else
+            byConstraint=byConstraint or {}
             for _,joint in items do
-                table.insert(out,{Attachment=att,Constraint=joint,AttachmentParent=candidate,ConstraintParent=candidate})
+                local row={Attachment=att,Constraint=joint,AttachmentParent=candidate,ConstraintParent=candidate}
+                local previous=byConstraint[joint]
+                if previous then
+                    -- Both endpoints belong to the split source. Keep separate
+                    -- attachment parents but one decision for the shared joint.
+                    local parent
+                    if previous.AttachmentParent and candidate then
+                        parent=if joint.Attachment0==att then candidate else previous.AttachmentParent
+                    end
+                    previous.ConstraintParent=parent
+                    row.ConstraintParent=parent
+                else
+                    byConstraint[joint]=row
+                end
+                table.insert(out,row)
             end
         end
     end
