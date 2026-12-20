@@ -42,6 +42,11 @@ fn graph_cframe_math_matches_luau() {
     let defaults = serde_json::Map::new();
     for expression in [
         "CFrame.identity.LookVector.Z",
+        "if CFrame.identity:FuzzyEq(CFrame.new(.000009,0,0)) then 1 else 0",
+        "if CFrame.new(1000,0,0):FuzzyEq(CFrame.new(1001,0,0),-.001) then 1 else 0",
+        "if CFrame.identity:FuzzyEq(CFrame.Angles(0,.0101,0),.01) then 1 else 0",
+        "if CFrame.identity:FuzzyEq(CFrame.Angles(.01,0,0),.01) then 1 else 0",
+        "if CFrame.identity:FuzzyEq(CFrame.identity,.1) then 1 else 0",
         "CFrame.Angles(.4,.5,.6):ToOrientation()",
         "CFrame.Angles(.4,.5,.6):toEulerAnglesXYZ()",
         "CFrame.Angles(.4,.5,.6):ToAxisAngle().Z",
@@ -156,6 +161,10 @@ fn vector_graph_inputs_support_components_and_arithmetic() {
         "Move:Min(Move,Stick).X",
         "Tint:Abs().R",
         "if Stick:FuzzyEq(Stick,1) then 1 else 0",
+        "if CFrame.identity:FuzzyEq(CFrame.identity,.101) then 1 else 0",
+        "if CFrame.identity:FuzzyEq(Move) then 1 else 0",
+        "if CFrame.identity:FuzzyEq(CFrame.identity,nil) then 1 else 0",
+        "if CFrame.identity:isClose(CFrame.identity) then 1 else 0",
         "if Stick:isClose(Stick) then 1 else 0",
         "Move:Lerp(Move,true).X",
         "Move:Inverse().X",
@@ -1225,8 +1234,20 @@ impl Formula {
                 Op::Tuple(v) => Components(*v),
                 Op::VectorCall(method, count) => {
                     n = n.checked_sub(*count + 1)?;
-                    let Components(receiver) = &stack[n] else { return None };
-                    receiver.call(method, &stack[n + 1..n + 1 + count])?
+                    let args = &stack[n + 1..n + 1 + count];
+                    match (&stack[n], method) {
+                        (Components(receiver), _) => receiver.call(method, args)?,
+                        (Frame(a), VectorMethod::FuzzyEq) => {
+                            let Frame(b) = args.first()? else { return None };
+                            let eps = match args.get(1) {
+                                Some(v) => (v.number()? as f32).abs(),
+                                None => 1e-5,
+                            };
+                            if eps > 0.1 { return None; }
+                            Bool(cframe::fuzzy_eq(&a.value(), &b.value(), eps))
+                        }
+                        _ => return None,
+                    }
                 }
                 Op::Space { kind, invert, count, width } => {
                     n = n.checked_sub(*count + 1)?;

@@ -688,6 +688,31 @@ fn graph_space_conversions_update_locomotion_when_facing_changes() {
 }
 
 #[test]
+fn graph_fuzzy_frame_blend_tracks_translation_and_rotation() {
+    for player in [false, true] {
+        let (lua, ctx) = setup();
+        start_blend_expression(&lua, player,
+            "return if Facing:FuzzyEq(CFrame.identity,.01) then 0 else 1");
+        step(&lua, &ctx, 0.);
+        for (name, x) in [("Idle", 0.), ("Walk", 4.), ("Run", 12.)] {
+            complete(&lua, name, clip(x));
+        }
+        step(&lua, &ctx, 1.);
+        for (frame, expected) in [
+            ("CFrame.Angles(0,.02,0)", 6),
+            ("CFrame.Angles(0,.005,0)", 0),
+            ("CFrame.new(0,0,.02)", 6),
+            ("CFrame.identity", 0),
+            ("nil", 6), // Clearing restores the graph's .25-stud offset.
+        ] {
+            lua.load(format!("movement:SetParameter('Facing',{frame})")).exec().unwrap();
+            step(&lua, &ctx, 0.);
+            lua.load(format!("assert(joint.Transform.X=={expected},'{frame}: '..joint.Transform.X)")).exec().unwrap();
+        }
+    }
+}
+
+#[test]
 fn graph_yaw_blend_tracks_orientation_changes() {
     for player in [false, true] {
         let (lua, ctx) = setup();
