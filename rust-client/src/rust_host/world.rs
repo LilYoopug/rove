@@ -8724,6 +8724,7 @@ pub fn create_internal_node(
         "PlayerMouse"
             | "PlayerData"
             | "TextChatMessage"
+            | "ChatWindowMessageProperties"
             | "Status"
             | "StatsItem"
             | "PlayerScripts"
@@ -9200,6 +9201,12 @@ pub fn ensure_client_service(lua: &Lua, ctx: &WorldRef, class: &str) -> mlua::Re
             "server_owned":false,"property_revisions":{}
         }}),
     );
+    if class == "TextChatService" {
+        for kind in ["ChatWindowConfiguration", "ChatInputBarConfiguration",
+                     "ChannelTabsConfiguration", "BubbleChatConfiguration"] {
+            create_internal_instance(lua, ctx, kind, Some(&id))?;
+        }
+    }
     if class == "CoreGuiConfiguration" {
         for kind in ["CapturesViewConfiguration", "PlayerListConfiguration", "SelfViewConfiguration"] {
             let child = create_internal_instance(lua, ctx, kind, Some(&id))?;

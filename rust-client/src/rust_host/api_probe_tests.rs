@@ -144,6 +144,35 @@ fn setup() -> (mlua::Lua, super::world::WorldRef, mlua::Function, mlua::Function
 }
 
 #[test]
+fn local_chat_window_derives_independent_message_styles() {
+    let (lua, _world, _, _) = setup();
+    lua.load(r#"
+        local chat = game:GetService("TextChatService")
+        assert(chat.ChatInputBarConfiguration.Enabled and chat.BubbleChatConfiguration.Enabled)
+        assert(not chat.ChannelTabsConfiguration.Enabled)
+        local window = chat.ChatWindowConfiguration
+        local initial = window:DeriveNewMessageProperties()
+        assert(initial.TextSize == 14 and initial.TextStrokeTransparency == 0.5)
+        assert(initial:IsA("TextChatMessageProperties") and initial.Parent == nil)
+        assert(initial.Text == "" and initial.PrefixText == "" and initial.Translation == "")
+        assert(initial.PrefixTextProperties == nil)
+        window.TextSize = 22
+        window.TextColor3 = Color3.fromRGB(10, 20, 30)
+        window.TextStrokeColor3 = Color3.fromRGB(40, 50, 60)
+        window.TextStrokeTransparency = 0.25
+        window.FontFace = Font.fromEnum(Enum.Font.Code)
+        local nextStyle = window:DeriveNewMessageProperties()
+        for _, key in ipairs({"TextSize", "TextColor3", "TextStrokeColor3", "TextStrokeTransparency", "FontFace"}) do
+            assert(nextStyle[key] == window[key], key)
+        end
+        nextStyle.PrefixTextProperties = initial
+        nextStyle.TextSize = 30
+        assert(initial.TextSize == 14 and window.TextSize == 22)
+        assert(nextStyle.PrefixTextProperties == initial)
+    "#).exec().unwrap();
+}
+
+#[test]
 fn core_gui_configurations_are_local_and_reused() {
     let (lua, _world, _, _) = setup();
     lua.load(r#"

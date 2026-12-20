@@ -610,6 +610,29 @@ pub fn chat_log(lua: &Lua, ctx: &WorldRef, limit: usize) -> Vec<Json> {
 
 // ---------- engine behaviour ----------
 
+// Decorate only the local message instance. The original text remains the
+// input for outgoing requests and the record of what the server delivered.
+fn apply_message_properties(ctx: &WorldRef, message: &Value, result: &Value) -> mlua::Result<()> {
+    let Some(style) = world::instance_id_in(result, ctx) else { return Ok(()) };
+    if !world::is_a(ctx, &style, "TextChatMessageProperties") {
+        return Ok(());
+    }
+    let Some(id) = world::instance_id_in(message, ctx) else { return Ok(()) };
+    for key in ["Text", "PrefixText", "Translation"] {
+        if let Some(value) = world::stored_property(ctx, &style, key) {
+            if value.as_str().is_some_and(|s| !s.is_empty()) {
+                world::set_engine_property(ctx, &id, key, value, None)?;
+            }
+        }
+    }
+    if let Some(kind) = class_of(ctx, &style) {
+        if matches!(kind.as_str(), "ChatWindowMessageProperties" | "BubbleChatMessageProperties") {
+            world::set_engine_property(ctx, &id, &kind, json!({"$ref": style}), None)?;
+        }
+    }
+    Ok(())
+}
+
 /// OnIncomingMessage: TextChatService's callback, then the channel's. Errors
 /// are reported the way the client words them and don't stop delivery.
 fn run_incoming_callbacks(lua: &Lua, ctx: &WorldRef, channel: Option<&str>, message: &Value) -> mlua::Result<()> {
@@ -622,12 +645,13 @@ fn run_incoming_callbacks(lua: &Lua, ctx: &WorldRef, channel: Option<&str>, mess
     }
     for (owner, label) in owners {
         if let Value::Function(callback) = callback_members::assigned(lua, &owner, "OnIncomingMessage")? {
-            if let Err(e) = callback.call::<MultiValue>(message.clone()) {
-                source_helpers::engine_warning(
+            match callback.call::<Value>(message.clone()) {
+                Ok(result) => apply_message_properties(ctx, message, &result)?,
+                Err(e) => source_helpers::engine_warning(
                     lua,
                     ctx,
                     &format!("Error occurred while calling {label}.OnIncomingMessage: {e}"),
-                )?;
+                )?,
             }
         }
     }
@@ -835,7 +859,30 @@ fn user_id_getter(_lua: &Lua, ctx: &WorldRef, id: &str, _key: &str) -> mlua::Res
     Ok(Some(Value::Number(source_user_id(ctx, id).unwrap_or(0) as f64)))
 }
 
+fn derive_message_properties(
+    lua: &Lua, ctx: &WorldRef, window: &str, _: MultiValue,
+) -> mlua::Result<MultiValue> {
+    let mut properties = Map::new();
+    for key in ["FontFace", "TextColor3", "TextSize", "TextStrokeColor3", "TextStrokeTransparency"] {
+        let value = world::get_property(ctx, window, key).or_else(|err| {
+            if err.to_string().contains("unavailable in snapshot") {
+                super::reflection::missing_property_value(ctx, window, key).ok_or(err)
+            } else {
+                Err(err)
+            }
+        })?;
+        properties.insert(key.into(), value);
+    }
+    for key in ["Text", "PrefixText", "Translation"] {
+        properties.insert(key.into(), json!(""));
+    }
+    properties.insert("PrefixTextProperties".into(), Json::Null);
+    let message = world::create_internal_node(lua, ctx, "ChatWindowMessageProperties", None, properties)?;
+    Ok(MultiValue::from_vec(vec![message]))
+}
+
 pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
+    world::register_method(ctx, "ChatWindowConfiguration", "DeriveNewMessageProperties", derive_message_properties);
     world::register_getter(ctx, "SendAsync", send_getter);
     world::register_method(ctx, "TextChannel", "DisplaySystemMessage", display_system_message);
     world::register_keyed_getter(ctx, "UserId", user_id_getter);
@@ -1111,6 +1158,33 @@ mod tests {
         assert_eq!(entries, 1);
         let text: String = lua.load("return getchatlog()[1].text").eval().unwrap();
         assert_eq!(text, "hello");
+    }
+
+    #[test]
+    fn incoming_styles_merge_before_channel_and_listener_delivery() {
+        let (lua, _ctx, sched) = runtime();
+        lua.load(r#"
+            local chat = game:GetService("TextChatService")
+            local general = chat.TextChannels.RBXGeneral
+            chat.OnIncomingMessage = function(message)
+                local props = Instance.new("TextChatMessageProperties")
+                props.PrefixText = "[Notice]"
+                props.Text = message.Text .. "!"
+                return props
+            end
+            general.OnIncomingMessage = function(message)
+                local props = Instance.new("BubbleChatMessageProperties")
+                props.Translation = message.PrefixText .. message.Text
+                return props
+            end
+            general.MessageReceived:Connect(function(m) delivered = m.Translation end)
+            local msg = general:DisplaySystemMessage("welcome", "notice")
+            assert(msg.Text == "welcome!" and msg.PrefixText == "[Notice]")
+            assert(msg.Translation == "[Notice]welcome!" and msg.Metadata == "notice")
+            assert(msg.BubbleChatMessageProperties.Translation == msg.Translation)
+        "#).exec().unwrap();
+        step(&lua, &sched);
+        assert_eq!(lua.globals().get::<String>("delivered").unwrap(), "[Notice]welcome!");
     }
 
     #[test]
