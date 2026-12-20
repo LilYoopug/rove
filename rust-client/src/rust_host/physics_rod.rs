@@ -790,6 +790,24 @@ pub(super) struct Travel {
     paths: std::cell::OnceCell<PathIndex>,
 }
 
+impl Travel {
+    // Add only the wind impulse: initial velocity and gravity are already
+    // swept by moving_path. Use the same work cap as the live air pass.
+    pub(super) fn include_air(&mut self, ctx: &world::WorldRef, air: &air::Air,
+        bodies: &mut [SimulatedAssembly], dt: f64, t: f64, observe: bool) {
+        let count = bodies.len();
+        for (i, body) in bodies.iter_mut().enumerate() {
+            if !body.can_collide && !(observe && body.can_touch) { continue; }
+            let Some((dv, _)) = air.velocity_change(ctx, body, dt, t, None) else { continue };
+            if dv == [0.; 3] { continue; }
+            if self.forces.is_empty() {
+                self.forces.resize(count, Aabb3 { min: [0.;3], max: [0.;3] });
+            }
+            self.forces[i] = self.forces[i].swept(scale3(dv, dt));
+        }
+    }
+}
+
 struct PathIndex {
     axis: usize,
     // Bounds sorted by lower edge, with a monotonic prefix of upper edges.
