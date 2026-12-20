@@ -3971,6 +3971,7 @@ pub fn sync_actor_fork_with_lua(
     // events. Keep their row order, but avoid scanning them in every planner.
     // Other changes may still arrive through the snapshot in the same sync.
     let attributes_only = !journal.is_empty() && journal.iter().all(|row| row["kind"] == "attribute");
+    let row_count = journal.len();
     let mut attribute_events = super::attribute_events::prepare_for_actor(lua, actor_world, journal, &listened);
     let journal = if attributes_only { &[][..] } else { journal };
     let mut player_events = super::player_lifecycle::prepare(lua, actor_world, journal, None, None,
@@ -3985,20 +3986,18 @@ pub fn sync_actor_fork_with_lua(
         Default::default()
     };
     let mut hierarchy_events = super::hierarchy_events::prepare(lua, actor_world, journal, None)?;
-    if journal.is_empty() && !listened.is_empty() {
+    if !listened.is_empty() {
         let actor = actor_world.borrow();
         let root = root_world.borrow();
         let previous = actor.actor_sync.as_ref().filter(|state| state.root_uid == root.uid);
-        if actor.actor_sync_stamp != Some((root.nodes.epoch(), root.node_order.len(),
-            actor.nodes.epoch(), actor.node_order.len()))
-        {
-            // Snapshot comparison would collapse intermediate attribute
-            // writes, including a set and clear in the same round.
-            if !attributes_only {
-                attribute_events = super::attribute_events::prepare_snapshot(
-                    lua, actor_world, &actor, &root, &listened,
-                );
-            }
+        let changed = actor.actor_sync_stamp != Some((root.nodes.epoch(), root.node_order.len(),
+            actor.nodes.epoch(), actor.node_order.len()));
+        if changed {
+            super::attribute_events::supplement_snapshot(
+                lua, actor_world, &actor, &root, &listened, &mut attribute_events, row_count,
+            );
+        }
+        if journal.is_empty() && changed {
             property_snapshot = Some(super::property_events::Snapshot::capture(
                 lua, actor_world, &actor, &root, &listened,
             ));
@@ -4010,7 +4009,7 @@ pub fn sync_actor_fork_with_lua(
                 tag_snapshot = super::collection_events::Snapshot::capture(&actor, &root, cursors);
             }
         }
-        if previous.is_none_or(|state| state.root_header_epoch != root.nodes.header_epoch()) {
+        if journal.is_empty() && previous.is_none_or(|state| state.root_header_epoch != root.nodes.header_epoch()) {
             hierarchy_events = super::hierarchy_events::prepare_snapshot(
                 lua, actor_world, &actor, &root, previous.and_then(|state| state.root_header_mark),
                 &actor.local_namespace,
@@ -4182,6 +4181,8 @@ pub fn sync_actor_fork_with_lua(
             cleanup_received_destruction(lua, actor_world, &id);
         }
         property_events.publish(lua, actor_world, 0)?;
+    } else {
+        attribute_events.publish(lua, actor_world, row_count)?;
     }
     // Explicit removals already cleaned their listeners. Check the merged
     // fork, not just root: Actor-local instances are absent from root.
