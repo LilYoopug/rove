@@ -1084,6 +1084,10 @@ fn sequence_with_speed(player:bool,gated:bool,seed:Option<i32>,layered:bool,vari
                         v:SetAttribute("Expression","Rate")
                         wire(n,"Speed",Instance.new("AnimationValueOutputDefinition",v))
                     end
+                    if variable and randomSeed then
+                        input:SetAttribute("TransitionOverrideWhen",Enum.AnimationNodeTransitionWhen.BeforeFinished)
+                        input:SetAttribute("TransitionOverrideDuration",2)
+                    end
                     if randomSeed then input:SetAttribute("Weight",if key=="B" then 0 else 1) end
                     if gated and key=="A" then
                         input:SetAttribute("TransitionOverrideWaitFor",Enum.AnimationNodeWaitFor.Trigger)
@@ -1093,7 +1097,7 @@ fn sequence_with_speed(player:bool,gated:bool,seed:Option<i32>,layered:bool,vari
                         wire(input,"WaitForTrigger",Instance.new("AnimationValueOutputDefinition",v))
                     elseif gated and key=="B" then
                         input:SetAttribute("TransitionOverrideWhen",Enum.AnimationNodeTransitionWhen.BeforeFinished)
-                        input:SetAttribute("TransitionOverrideDuration",.5)
+                        input:SetAttribute("TransitionOverrideDuration",if variable then 1 else .5)
                     end
                 end
                 if layered then
@@ -1249,6 +1253,44 @@ fn random_sequence_seed_play_count_and_weight_filter_survive_frame_splits() {
     assert_eq!(first,run(42,true,true));
     assert_eq!(first,run(42,false,true));
     assert_ne!(first,run(17,false,false));
+}
+
+#[test]
+fn consecutive_full_overlaps_are_frame_independent() {
+    for player in [false,true] {
+        for layered in [false,true] {
+            let run = |steps| {
+                let (lua,ctx)=sequence_with_speed(player,false,Some(42),layered,true);
+                for _ in 0..steps { step(&lua,&ctx,0.375/steps as f64); }
+                lua.load("return joint.Transform.X").eval::<f64>().unwrap()
+            };
+            let (whole, split) = (run(1),run(6));
+            assert!((whole-split).abs()<0.001,"{player} {layered}: {whole} vs {split}");
+        }
+    }
+}
+
+#[test]
+fn sequence_full_overlap_starts_without_consuming_a_frame() {
+    for player in [false, true] {
+        for layered in [false, true] {
+            for split in [false, true] {
+                let (lua,ctx) = sequence_with_speed(player,true,None,layered,true);
+                step(&lua,&ctx,0.25);
+                lua.load("m:SetParameter('Advance',true)").exec().unwrap();
+                if split {
+                    for _ in 0..4 { step(&lua,&ctx,0.125); }
+                } else {
+                    step(&lua,&ctx,0.5);
+                }
+                // B and C both began at the trigger. At half a second
+                // they contribute equally, and the base never restarted.
+                let expected = 2.5 + if layered { 0.75 } else { 0. };
+                let x = lua.load("return joint.Transform.X").eval::<f64>().unwrap();
+                assert!((x-expected).abs()<0.001,"{player} {layered} {split}: {x}");
+            }
+        }
+    }
 }
 
 #[test]

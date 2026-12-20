@@ -21,6 +21,7 @@ struct State {
     started: bool,
     cycles: u32,
     boundary: bool,
+    defer_overlap: bool,
     fade: Option<(f64, bool)>,
 }
 
@@ -399,7 +400,7 @@ impl Selector {
             }
             s.boundary = false;
             let wait = &seq.waits[i];
-            if !wait.trigger && can_leave(at, s.cycles) && delta > 0. {
+            if !wait.trigger && can_leave(at, s.cycles) && delta >= 0. {
                 let (_, id, w) = &b.stops[i];
                 let (rate, bias) = g.clock(*w);
                 let phase = if restart || s.current.is_none() {
@@ -415,13 +416,18 @@ impl Selector {
                         } else {
                             0.
                         };
-                        let left = distance_to_boundary(phase, rate, duration) / rate.abs() - overlap;
+                        let remaining = distance_to_boundary(phase, rate, duration) / rate.abs();
+                        // A second immediate handoff would discard the first
+                        // blend and could cycle forever. Keep this decision for
+                        // the entire input, not just its first simulation step.
+                        if restart {
+                            s.defer_overlap &= overlap >= remaining;
+                        }
+                        let left = if s.defer_overlap { remaining } else { remaining - overlap };
                         if left <= delta {
                             s.boundary = true;
-                            // Never spin on a zero-duration cycle.
-                            if left > 0. {
-                                consumed = left;
-                            }
+                            s.defer_overlap = left <= 0.;
+                            consumed = left.max(0.);
                         }
                     }
                 }

@@ -449,7 +449,7 @@ impl GraphSource {
                 if span <= 0. || !(local+span).is_finite() { continue; }
                 n.source.prepare_clock(local,params);
                 let part = selector.preview(&n.source,child,params,local,span,clips);
-                if part > 0. && part < span { delta = part/rate; }
+                if part >= 0. && part < span { delta = part/rate; }
             }
             for (start,layer) in layers.iter().enumerate() {
                 if let Some(s) = &layer.gesture {
