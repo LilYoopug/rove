@@ -6091,6 +6091,7 @@ fn run_simulation(
 
     // Both the reference bindings and the inertia of offset loads must
     // be available before predicting the fastest assembly.
+    let atmosphere = air::Air::simulation(ctx, world_root_id);
     let mut regular_steps = gravity_steps;
     if adaptive && clocks[2] > gravity_steps {
         let count = assemblies.len().max(1);
@@ -6099,10 +6100,13 @@ fn run_simulation(
         let cap = (work / count / count).min(MAX_EXPLICIT_BODY_STEPS / count);
         if clocks[drive_rate] <= cap { regular_steps = regular_steps.max(clocks[drive_rate]); }
         for i in 0..assemblies.len() {
-            let load = joint_forces.get(&i).copied().unwrap_or_default();
+            if regular_steps == clocks[2] { break; }
+            let mut load = joint_forces.get(&i).copied().unwrap_or_default();
+            if let Some(air) = &atmosphere {
+                air.velocity_change(ctx, &mut assemblies[i], dt / clocks[2] as f64, start_time, Some(&mut load));
+            }
             let steps = clocks[motion_bucket(&assemblies, i, gravity, load)];
             if steps <= cap { regular_steps = regular_steps.max(steps); }
-            if regular_steps == clocks[2] { break; }
         }
     }
     drop(joint_forces);
@@ -6174,7 +6178,6 @@ fn run_simulation(
             assemblies[i].split_gravity = true;
         }
     }
-    let atmosphere = air::Air::simulation(ctx, world_root_id);
     let colliders = Colliders { scene: &scene, frozen, terrain: &terrain.cells, terrain_triggers: terrain.has_triggers };
     let linked_stops = physics_socket::linked(&mech_constraints, assemblies.len());
     let mut pivots = pivots::System::prepare(&mech_constraints, &linked_stops, assemblies.len());
