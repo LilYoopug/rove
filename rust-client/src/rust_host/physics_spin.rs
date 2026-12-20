@@ -481,7 +481,7 @@ impl VisitTrace {
                 if !bounds.overlaps(&Aabb3::from_center_extents(cell.position,ext),1e-6) { continue; }
             }
             let mut visit = VisitTrace { work:self.work, merging:true, ..Default::default() };
-            visit.segment(a,Flight {part:cell,center:cell.position,..b},0.,dt,left,None,
+            visit.piece_segment(a,Flight {part:cell,center:cell.position,..b},0.,dt,left,None,
                 std::slice::from_ref(&cell))?;
             self.work = visit.work;
             let Some(mut entry) = visit.first else { continue };
@@ -546,6 +546,31 @@ impl VisitTrace {
 
     fn segment(&mut self, a:Flight, b:Flight, start:f64, dt:f64, left:Option<&geometry::FixedGeometry>,
         right:Option<&geometry::FixedGeometry>, cells:&[Solid]) -> Option<()> {
+        if !cells.is_empty() && a.angular != [0.;3] {
+            if let Some(parts) = left.and_then(|m|m.sensor_islands(&mut self.work)) {
+                let mut windows = Vec::new();
+                for piece in parts {
+                    let mut visit = VisitTrace {work:self.work,merging:true,..Default::default()};
+                    visit.piece_segment(a,b,0.,dt,Some(&piece),right,cells)?;
+                    self.work = visit.work;
+                    let Some(mut entry) = visit.first else {continue};
+                    if windows.len()+visit.gaps.len()>=super::MAX_SWEEP_PAIRS {return None;}
+                    for (exit,next) in visit.gaps {
+                        windows.push((entry,exit));
+                        entry=next;
+                    }
+                    windows.push((entry,if visit.held {dt} else {visit.last}));
+                }
+                return self.merge_windows(start,dt,windows);
+            }
+        }
+        self.piece_segment(a,b,start,dt,left,right,cells)
+    }
+
+    // Triangle islands have already been identified for this arc. Do not
+    // repartition the same mesh for each occupied terrain cell.
+    fn piece_segment(&mut self, a:Flight, b:Flight, start:f64, dt:f64, left:Option<&geometry::FixedGeometry>,
+        right:Option<&geometry::FixedGeometry>, cells:&[Solid]) -> Option<()> {
         if cells.len()>1 && a.angular!=[0.;3] {
             return self.rotating_cells::<true>(a,b,start,dt,left,cells);
         }
@@ -581,8 +606,15 @@ impl VisitTrace {
             }
             // Degenerate or over-budget casts retain the sampled fallback.
         }
-        if cells.is_empty() && (a.angular != [0.;3] || b.angular != [0.;3]) {
+        // rotating_cells has already split terrain into individual posts.
+        // A single cell is still reachable by multiple disconnected feet;
+        // resolve their windows before merging with neighboring cells.
+        if a.angular != [0.;3] || b.angular != [0.;3] {
             if let Some(hulls) = left.filter(|m|m.compound_hulls()) {
+                if let [cell] = cells {
+                    let post = Flight {part:*cell,center:cell.position,..b};
+                    return self.rotating_hulls(a,post,start,dt,hulls,None);
+                }
                 return self.rotating_hulls(a,b,start,dt,hulls,right);
             }
             if let Some(hulls) = right.filter(|m|m.compound_hulls()) {
@@ -2634,6 +2666,37 @@ fn rotating_sensor_bounds_limit_axial_roll_and_keep_offset_orbits() {
                 assert!(pose.position[k]-ext[k]>=bounds.min[k]-1e-8);
                 assert!(pose.position[k]+ext[k]<=bounds.max[k]+1e-8);
             }
+        }
+    }
+}
+
+#[test]
+fn terrain_visits_separate_rotating_mesh_feet_and_merge_neighboring_cells() {
+    let foot = |x:f64| (0..8).map(|i| [
+        x+if i&1==0 {-0.5} else {0.5}, if i&2==0 {-0.5} else {0.5},
+        if i&4==0 {-0.5} else {0.5},
+    ]).collect();
+    let mesh = geometry::FixedGeometry::from_hulls(vec![foot(-2.55),foot(2.55)]);
+    let cell = |x| Solid {position:[x,0.,0.],rotation:IDENTITY_ROT,size:[4.;3],shape:1};
+    let probe = Flight {part:Solid {size:[6.1,1.,1.],..cell(-2.)},center:[-2.,0.,0.],
+        linear:[5.,0.,0.],angular:[0.1,0.,0.],offset:0.,tumble:None};
+    let post = Flight {part:cell(0.),center:[0.;3],linear:[0.;3],angular:[0.;3],offset:0.,tumble:None};
+    // The leading foot exits at .39 and the trailing foot enters at .41.
+    // A second occupied cell at x=4 bridges the gap, a distant one cannot.
+    for (other,bridged) in [(None,false),(Some(12.),false),(Some(4.),true)] {
+        let mut cells = vec![post.part];
+        if let Some(x) = other { cells.push(cell(x)); }
+        for _ in 0..2 {
+            let mut trace = VisitTrace::default();
+            trace.segment(probe,post,3.,1.,Some(&mesh),None,&cells).unwrap();
+            assert_eq!(trace.starts,Some(true));
+            assert!(trace.held);
+            assert_eq!(trace.gaps.len(),usize::from(!bridged),"{other:?}");
+            if !bridged {
+                let (exit,entry) = trace.gaps[0];
+                assert!((exit-3.39).abs()<1e-7 && (entry-3.41).abs()<1e-7);
+            }
+            cells.reverse();
         }
     }
 }
