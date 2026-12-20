@@ -463,6 +463,30 @@ impl VisitTrace {
 
     fn segment(&mut self, a:Flight, b:Flight, start:f64, dt:f64, left:Option<&geometry::FixedGeometry>,
         right:Option<&geometry::FixedGeometry>, cells:&[Solid]) -> Option<()> {
+        // A straight sweep can cross several disconnected hulls inside
+        // one sample interval. Work in the other body's translating frame,
+        // including the offsets of partially overlapping substeps.
+        if cells.is_empty() && (left.is_some() || right.is_some())
+            && a.angular == [0.;3] && b.angular == [0.;3] && a.linear != b.linear {
+            let p = a.sample(0.,&mut SpinCursor::default()).0;
+            let q = b.sample(0.,&mut SpinCursor::default()).0;
+            let end = add3(p.position,scale3(sub3(a.linear,b.linear),dt));
+            let mut intervals = Vec::new();
+            if let Some(length) = geometry::FixedGeometry::translation_intervals(
+                &p,left,end,&q,right,&mut intervals) {
+                let (runs,starts,ends) = geometry::FixedGeometry::merged_visits(&mut intervals,length);
+                if self.gaps.len()+runs > super::MAX_SWEEP_PAIRS { return None; }
+                self.starts.get_or_insert(starts);
+                self.transition(start,starts);
+                let time = |d:f64| start+dt*(d/length).clamp(0.,1.);
+                for (i,&(lo,hi)) in intervals[..runs].iter().enumerate() {
+                    self.transition(time(lo),true);
+                    if i+1<runs || !ends { self.transition(time(hi),false); }
+                }
+                return Some(());
+            }
+            // Degenerate or over-budget casts retain the sampled fallback.
+        }
         let rate = |f:Flight| f.tumble.as_ref().map_or_else(||len3(f.angular),|s|s.angular_bounds().0);
         let speed = a.speed_bound()+b.speed_bound()+len3(sub3(a.linear,b.linear));
         let mut steps = ((rate(a)+rate(b))*dt/(std::f64::consts::PI/16.)).ceil();
@@ -2318,6 +2342,35 @@ pub(super) fn mesh_pair(
     cast_mesh(left, mesh, limit, Some(right), source)
         .ok()
         .flatten()
+}
+
+#[test]
+fn moving_mesh_visits_keep_subsample_gaps_in_both_orders() {
+    let strip = |x:f64| (0..8).map(|i| [
+        x+if i&1==0 {-0.05} else {0.05}, if i&2==0 {-1.} else {1.},
+        if i&4==0 {-1.} else {1.},
+    ]).collect();
+    let mesh = geometry::FixedGeometry::from_hulls(vec![strip(0.5),strip(0.),strip(0.)]);
+    let flight = |x:f64,speed:f64,size| {
+        let part = Solid { position:[x,0.,0.],rotation:IDENTITY_ROT,size,shape:1 };
+        Flight { part,center:part.position,linear:[speed,0.,0.],angular:[0.;3],offset:0.,tumble:None }
+    };
+    // Both strips are crossed within 1/128 of the step. The duplicate
+    // hull must not produce a third visit. Relative start is -500.
+    let probe = Flight { offset:0.25,..flight(-650.,600.,[0.1;3]) };
+    let deck = flight(0.,-400.,[1.1,2.,2.]);
+    for reverse in [false,true] {
+        let mut trace = VisitTrace::default();
+        let (a,b,l,r) = if reverse {(deck,probe,Some(&mesh),None)} else {(probe,deck,None,Some(&mesh))};
+        trace.segment(a,b,2.,1.,l,r,&[]).unwrap();
+        assert_eq!(trace.starts,Some(false));
+        assert!(!trace.held);
+        assert_eq!(trace.gaps.len(),1,"{:?}",trace.gaps);
+        for (time,expected) in [(trace.first.unwrap(),2.4999),(trace.gaps[0].0,2.5001),
+            (trace.gaps[0].1,2.5004),(trace.last,2.5006)] {
+            assert!((time-expected).abs()<1e-7,"{reverse}: {time} vs {expected}");
+        }
+    }
 }
 
 #[test]
