@@ -3996,12 +3996,10 @@ pub fn sync_actor_fork_with_lua(
             super::attribute_events::supplement_snapshot(
                 lua, actor_world, &actor, &root, &listened, &mut attribute_events, row_count,
             );
-        }
-        if journal.is_empty() && changed {
             property_snapshot = Some(super::property_events::Snapshot::capture(
                 lua, actor_world, &actor, &root, &listened,
             ));
-            if watches_tags {
+            if journal.is_empty() && watches_tags {
                 let cursors = previous.filter(|state|
                     state.root_header_epoch == root.nodes.header_epoch()
                         && state.own_header_epoch == actor.nodes.header_epoch())
@@ -4094,7 +4092,7 @@ pub fn sync_actor_fork_with_lua(
         }
         actor.sync_actor_fork(&root);
         if let Some(snapshot) = property_snapshot {
-            property_events = snapshot.finish(&actor);
+            snapshot.supplement(&actor, &mut property_events, journal.len());
         }
         if let Some(snapshot) = tag_snapshot {
             collection_events = snapshot.finish(&actor);
@@ -4180,10 +4178,10 @@ pub fn sync_actor_fork_with_lua(
         for id in hierarchy_events.publish(lua, actor_world, 0)? {
             cleanup_received_destruction(lua, actor_world, &id);
         }
-        property_events.publish(lua, actor_world, 0)?;
     } else {
         attribute_events.publish(lua, actor_world, row_count)?;
     }
+    property_events.publish(lua, actor_world, journal.len())?;
     // Explicit removals already cleaned their listeners. Check the merged
     // fork, not just root: Actor-local instances are absent from root.
     for id in lifecycle.removed {

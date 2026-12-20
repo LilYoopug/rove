@@ -1264,6 +1264,32 @@ fn actor_live_collections_follow_each_root_sync_without_a_frame() {
 }
 
 #[test]
+fn actor_property_journal_keeps_unrelated_snapshot_changes_and_touch_teardown() {
+    let (lua, root, alua, actor) = setup_worlds();
+    lua.load("workspace.Part.CanTouch = true").exec().unwrap();
+    world::sync_actor_fork_with_lua(&alua, &actor, &root, &[]).unwrap();
+    alua.load(r#"
+        local p = workspace.Part
+        touch = p.Touched:Connect(function() end)
+        events = {}
+        p.Changed:Connect(function(key) table.insert(events,key) end)
+    "#).exec().unwrap();
+    lua.load("workspace.Part.CanTouch=false; workspace.Part.Anchored=true").exec().unwrap();
+    root.borrow_mut().effects.clear();
+    lua.load("workspace.Part.Transparency=0.25; workspace.Part.Transparency=0.5").exec().unwrap();
+    let rows = actor_journal(&root);
+    assert_eq!(rows.len(), 2);
+    world::sync_actor_fork_with_lua(&alua, &actor, &root, &rows).unwrap();
+    alua.load("assert(not workspace.Part.CanTouch and not touch.Connected, 'stale listener')").exec().unwrap();
+    world::sync_actor_fork_with_lua(&alua, &actor, &root, &[]).unwrap();
+    let queue = alua.app_data_ref::<scheduler::SchedulerRef>().unwrap().clone();
+    let step = scheduler::step(&alua, &queue, Instant::now(), Duration::from_secs(1));
+    assert!(step.errors.is_empty(), "{:?}", step.errors);
+    let events: String = alua.load("return table.concat(events, ',')").eval().unwrap();
+    assert_eq!(events, "Transparency,Transparency,Anchored,CanTouch");
+}
+
+#[test]
 fn actor_merges_snapshot_attributes_with_partial_journals_once() {
     for mixed in [false, true] {
         let (lua, root, alua, actor) = setup_worlds();

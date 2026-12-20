@@ -503,7 +503,7 @@ pub(super) fn prepare_received<'a>(
     prepare_where(lua, ctx, actions, previous, hierarchy, |_| true)
 }
 
-/// Snapshot-only merges have no intermediate values. Capture the Actor's
+/// Snapshot changes have no intermediate values. Capture the Actor's
 /// public reads and compare again after local overrides have been applied.
 #[derive(Default)]
 pub(super) struct Snapshot(Vec<(std::sync::Arc<str>, String, Option<Json>)>);
@@ -573,20 +573,28 @@ impl Snapshot {
         Self(before)
     }
 
-    pub(super) fn finish(self, actor: &world::World) -> Receipt<'static> {
+    pub(super) fn supplement(self, actor: &world::World, receipt: &mut Receipt<'_>, after_rows: usize) {
+        if self.0.is_empty() { return; }
+        // Ordered writes already include aliases; don't replay their final
+        // values as extra changes when the journal covers only part of a sync.
+        let covered: HashSet<_> = receipt.0.values().flatten()
+            .map(|change| (change.id.as_str(), change.key.as_str())).collect();
         let mut changes = Vec::new();
         for (id,key,old) in self.0 {
+            if covered.contains(&(id.as_ref(), key.as_str())) { continue; }
+            // Frame receipts own their derived pose events, including
+            // deliberately silent aliases in FireCFrameChanged mode.
+            if matches!(key.as_str(), "Position" | "Orientation" | "Rotation")
+                && covered.contains(&(id.as_ref(), "CFrame")) { continue; }
             let Ok(new) = world::get_property_from_world(actor, &id, &key) else { continue };
             let Some(class) = actor.nodes.live_class_name(&id) else { continue };
             if old.as_ref().is_some_and(|v| member_equal(class, &key, v, &new)) { continue; }
             changes.push(Change { id: id.to_string(), key, value: Some(Cow::Owned(new)) });
         }
-        let mut receipt = Receipt::default();
         if !changes.is_empty() {
             changes.sort_unstable_by(|a,b| (&a.id,&a.key).cmp(&(&b.id,&b.key)));
-            receipt.0.insert(0,changes);
+            receipt.0.insert(after_rows, changes);
         }
-        receipt
     }
 }
 
