@@ -650,8 +650,8 @@ fn indices(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Resul
     let time = number(args.front())?;
     let d = data(ctx, id)?;
     let n = d.len()?;
-    let time = if matches!(&*d, Data::Variant(_)) {
-        time as f32 as f64
+    let time = if let Data::Variant(keys) = &*d {
+        variant::resolve_time(keys, time as f32 as f64)
     } else {
         time
     };
@@ -667,10 +667,7 @@ fn partition(d: &Data, n: usize, time: f64, strict: bool) -> usize {
     let mut hi = n;
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
-        let key_time = match d {
-            Data::Variant(keys) => keys[mid].time as f32 as f64,
-            _ => d.time(mid),
-        };
+        let key_time = d.time(mid);
         if key_time < time || (!strict && key_time == time) {
             lo = mid + 1
         } else {
@@ -825,17 +822,13 @@ fn set_keys(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Resu
                 }
                 keys.push(key);
             }
-            keys.sort_by(|a, b| (a.time as f32).partial_cmp(&(b.time as f32)).unwrap());
-            keys.dedup_by(|a, b| a.time as f32 == b.time as f32);
             if let Data::Variant(old) = original.as_ref() {
-                let mut previous = old.iter().peekable();
                 for key in &mut keys {
-                    while previous.next_if(|k| (k.time as f32) < key.time as f32).is_some() {}
-                    if let Some(k) = previous.next_if(|k| k.time as f32 == key.time as f32) {
-                        key.time = k.time;
-                    }
+                    key.time = variant::resolve_time(old, key.time);
                 }
             }
+            keys.sort_by(|a, b| a.time.partial_cmp(&b.time).unwrap());
+            keys.dedup_by(|a, b| a.time == b.time);
             if keys.len() < len { keys.shrink_to_fit(); }
             Data::Variant(keys)
         }

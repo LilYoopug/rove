@@ -365,6 +365,15 @@ pub(super) fn mismatch(lua: &Lua, ctx: &WorldRef) -> Result<()> {
     )
 }
 
+// A script time denotes the last key visible at that float, as in sampling.
+// A copied key can also carry a finer source tick; never round that away.
+pub(super) fn resolve_time(keys: &[Key], time: f64) -> f64 {
+    let visible = time as f32;
+    if time != visible as f64 { return time; }
+    let end = keys.partition_point(|k| (k.time as f32) <= visible);
+    keys[..end].last().filter(|k| k.time as f32 == visible).map_or(time, |k| k.time)
+}
+
 pub(super) fn sample(lua: &Lua, keys: &[Key], time: f64) -> Result<Value> {
     let time = time as f32 as f64;
     let end = keys.partition_point(|k| (k.time as f32 as f64) <= time);
@@ -416,10 +425,7 @@ pub(super) fn insert_key(
         mismatch(lua, ctx)?;
         return insertion_result(lua, false, -1);
     }
-    let at = keys.partition_point(|k| (k.time as f32) < key.time as f32);
-    if let Some(old) = keys.get(at).filter(|k| k.time as f32 == key.time as f32) {
-        key.time = old.time;
-    }
+    key.time = resolve_time(keys, key.time);
     let (next, added, index) = insert_sorted(keys, key, |k| k.time, Data::Variant)?;
     commit(lua, ctx, id, next)?;
     insertion_result(lua, added, index as i64 + 1)
