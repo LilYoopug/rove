@@ -4428,6 +4428,84 @@ fn ik_follows_another_controls_first_pose_and_release_without_tracks() {
 }
 
 #[test]
+fn ik_target_under_world_root_uses_identity_frame() {
+    let (lua, ctx) = setup();
+    lua.load(IK_RIG).exec().unwrap();
+    lua.load(r#"
+        marker=Instance.new("Attachment",workspace)
+        marker.CFrame=CFrame.new(4,3,0)
+        ik.Enabled=true
+        ik.Target=marker
+    "#).exec().unwrap();
+    for edit in ["", "marker.Parent=Instance.new('WorldModel',workspace); marker.Position=Vector3.new(5,2,0)"] {
+        lua.load(edit).exec().unwrap();
+        step(&lua, &ctx, 0.02);
+        movement::flush_joint_poses(&lua, &ctx).unwrap();
+        lua.load("assert(hand.Position:FuzzyEq(marker.WorldPosition,.001),tostring(hand.Position))")
+            .exec().unwrap();
+    }
+}
+
+#[test]
+fn ik_tracks_another_models_animated_primary_pivot_without_frame_lag() {
+    let (lua, ctx) = setup();
+    lua.load(IK_RIG).exec().unwrap();
+    lua.load(r#"
+        other=Instance.new("Model",workspace)
+        other.Name="Other"
+        local base=Instance.new("Part",other)
+        base.Anchored=true
+        base.Name="Root"
+        guide=Instance.new("Part",other)
+        guide.Name="Guide"
+        guide.PivotOffset=CFrame.new(.5,0,0)*CFrame.Angles(0,0,-math.pi/2)
+        other.PrimaryPart=guide
+        local motor=Instance.new("Motor6D",base)
+        motor.Part0=base;motor.Part1=guide
+        motor.C0=CFrame.new(4,2,0)*CFrame.Angles(0,0,math.pi/2)
+        marker=Instance.new("Bone",other)
+        marker.Name="Marker"
+        tip=Instance.new("Attachment",marker)
+        tip.Position=Vector3.xAxis*.25
+        local ctrl=Instance.new("AnimationController",other)
+        local anim=Instance.new("Animator",ctrl)
+        local clip=Instance.new("Animation")
+        clip.AnimationId="test"
+        track=anim:LoadAnimation(clip)
+        ik.Enabled=true;ik.Target=tip
+    "#).exec().unwrap();
+    movement::flush_joint_poses(&lua, &ctx).unwrap();
+    let mut data = clip(4.);
+    for (i, frame) in data["keyframes"].as_array_mut().unwrap().iter_mut().enumerate() {
+        frame["poses"] = json!([
+            pose(&["Root","Guide"], i as f64),
+            pose(&["Other","Marker"], i as f64)
+        ]);
+    }
+    complete(&lua, "test", data);
+    lua.load("track:Play(0)").exec().unwrap();
+    for (action,x,y) in [
+        ("",4.5,2.75),
+        ("ik.Target=marker",4.5,3.),
+        ("guide.PivotOffset=CFrame.new(.25,0,0)",4.,3.75),
+        ("track:Stop(0)",4.,2.25),
+    ] {
+        lua.load(action).exec().unwrap();
+        step(&lua, &ctx, 0.5);
+        movement::flush_joint_poses(&lua, &ctx).unwrap();
+        lua.load(format!(r#"
+            local expected=Vector3.new({x},{y},0)
+            local actual=marker.TransformedWorldCFrame
+            if ik.Target==tip then actual=actual*tip.CFrame end
+            assert(actual.Position:FuzzyEq(expected,.001),tostring(actual.Position))
+            local raw=ik:GetRawFinalTarget().Position
+            assert(raw:FuzzyEq(expected,.001),"stale target: "..tostring(raw))
+            assert(hand.Position:FuzzyEq(expected,.001),tostring(hand.Position))
+        "#)).exec().unwrap();
+    }
+}
+
+#[test]
 fn ik_reads_motor_driven_targets_before_joint_flush() {
     check_motor_target(false, false);
     check_motor_target(true, false);
