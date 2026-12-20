@@ -447,7 +447,16 @@ impl Air {
         }
     }
 
-    pub(super) fn velocity_change(&self, ctx: &world::WorldRef, body: &mut SimulatedAssembly,
+    pub(super) fn preview(&self, ctx: &world::WorldRef, body: &mut SimulatedAssembly,
+        gravity: f64, h: f64, t: f64, load: &mut AppliedLoad) -> Option<(V,V)> {
+        let saved = (body.lin_vel, body.ang_vel);
+        (body.lin_vel, body.ang_vel) = load.free_velocity(body, gravity, h);
+        let change = self.velocity_change(ctx, body, h, t, Some(load));
+        (body.lin_vel, body.ang_vel) = saved;
+        change
+    }
+
+    fn velocity_change(&self, ctx: &world::WorldRef, body: &mut SimulatedAssembly,
         h: f64, t: f64, preview: Option<&mut AppliedLoad>) -> Option<(V, V)> {
         if body.air_disabled { return None; }
         // A translating wedge or mesh can reach the air pass before any other

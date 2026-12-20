@@ -899,11 +899,7 @@ impl<'a> Water<'a> {
             *cursor += body.members.len().max(1);
             return ([0.;3], [0.;3]);
         }
-        let mut free = add3(linear, scale3(load.force, h / body.mass));
-        if !body.humanoid_flying { free[1] -= gravity * h; }
-        let spin = if load.torque == [0.;3] { angular } else {
-            add3(angular, body.spin(scale3(load.torque, h)))
-        };
+        let (free, spin) = load.free_velocity(body, gravity, h);
         body.lin_vel = free;
         body.ang_vel = spin;
         self.apply_body(ctx, body, gravity, h, cursor);

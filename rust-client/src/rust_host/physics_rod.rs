@@ -811,9 +811,9 @@ impl Travel {
                 }
                 self.forces[i] = self.forces[i].swept(scale3(dv, dt));
             };
-            let mut load = AppliedLoad::default();
+            let mut load = AppliedLoad::external(body);
             if let Some(air) = air {
-                if let Some((dv, _)) = air.velocity_change(ctx, body, dt, t, Some(&mut load)) {
+                if let Some((dv, _)) = air.preview(ctx, body, gravity, dt, t, &mut load) {
                     extend(dv);
                 }
             }
