@@ -821,6 +821,36 @@ fn curve_preview_attributes_are_snapshotted_and_isolated() {
 }
 
 #[test]
+fn stationary_segments_keep_tangent_motion_and_events_inside_holds() {
+    let (lua,ctx,scheduler)=setup();
+    start(&lua,&scheduler,r#"
+        local clip=Instance.new("CurveAnimation")
+        local root=Instance.new("Folder",clip)
+        root.Name="Root"
+        local pos=Instance.new("Vector3Curve",root)
+        pos.Name="Position"
+        local bend=FloatCurveKey.new(60,1)
+        bend.RightTangent=4
+        pos:X():SetKeys({FloatCurveKey.new(0,0),FloatCurveKey.new(1,1),bend,FloatCurveKey.new(61,1)})
+        local rot=Instance.new("RotationCurve",root)
+        rot.Name="Rotation"
+        rot:SetKeys({RotationCurveKey.new(0,CFrame.identity),RotationCurveKey.new(61,CFrame.identity)})
+        local cue=Instance.new("MarkerCurve",clip)
+        cue.Name="Cue"
+        cue:InsertMarkerAtTime(30,"hold")
+        local id=game:GetService("AnimationClipProvider"):RegisterAnimationClip(clip)
+        local seq=game:GetService("KeyframeSequenceProvider"):GetKeyframeSequenceAsync(id)
+        local frames=seq:GetKeyframes()
+        assert(#frames==63,tostring(#frames))
+        assert(frames[32].Cue.Value=="hold" and frames[32].Root.CFrame.X==1)
+        assert(frames[48].Time==60.5 and frames[48].Root.CFrame.X==1.5)
+        completed=true
+    "#);
+    finish(&lua,&ctx,&scheduler);
+    assert!(lua.globals().get::<bool>("completed").unwrap());
+}
+
+#[test]
 fn separate_motion_windows_skip_idle_frames_but_keep_early_and_gap_events() {
     let (lua,ctx,scheduler)=setup();
     start(&lua,&scheduler,r#"

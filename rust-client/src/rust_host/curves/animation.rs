@@ -378,8 +378,14 @@ pub(in crate::rust_host) fn animation_frames(
         if key_count > 65536 {
             return Err(err("curve animation key limit exceeded"));
         }
-        if len > 1 && !matches!(data.as_ref(), Data::Marker(_)) {
-            spans.push((data.time(0), data.time(len-1)));
+        match data.as_ref() {
+            Data::Float(keys) => animation_codec::motion_runs(&mut spans, keys, |k| k.time, |a,b| {
+                animation_codec::scalar_moves(a.value, b.value, a.interpolation == 2,
+                    a.right.unwrap_or(0.), b.left.unwrap_or(0.))
+            }),
+            Data::Rotation(keys) => animation_codec::motion_runs(&mut spans, keys,
+                |k| k.time, |a,b| a.rotation != b.rotation),
+            _ => {}
         }
         for i in 0..len {
             let t = data.time(i);

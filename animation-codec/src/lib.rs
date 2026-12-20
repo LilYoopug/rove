@@ -412,6 +412,29 @@ fn object<const N: usize>(fields: [(&str, Value); N]) -> Value {
 
 pub use curves::{decode_float_keys, decode_marker_keys, preview_budget, curve_preview_times, Key as FloatKey};
 pub const CURVE_TREE: &str = "curve_tree";
+/// Collect contiguous moving runs without allocating a span per key.
+/// All authored times are retained separately, including the ends of holds.
+pub fn motion_runs<T>(
+    spans: &mut Vec<(f64, f64)>, keys: &[T],
+    time: impl Fn(&T) -> f64, moving: impl Fn(&T, &T) -> bool,
+) {
+    let mut start = None;
+    for pair in keys.windows(2) {
+        let (a,b) = (&pair[0], &pair[1]);
+        if time(b) > 0. && moving(a,b) {
+            start.get_or_insert_with(|| time(a).max(0.));
+        } else if let Some(first) = start.take() {
+            spans.push((first,time(a)));
+        }
+    }
+    if let (Some(first),Some(last)) = (start,keys.last()) {
+        spans.push((first,time(last)));
+    }
+}
+
+pub fn scalar_moves(a: f64, b: f64, cubic: bool, outgoing: f64, incoming: f64) -> bool {
+    a != b || (cubic && (outgoing != 0. || incoming != 0.))
+}
 pub use curves::{decode_rotation_keys, RotationKey};
 
 mod curves {
@@ -985,9 +1008,17 @@ mod curves {
             .iter()
             .flat_map(|c| c.position.iter().chain(c.rotation.iter()))
             .chain(numbers.iter().map(|n| &n.keys));
-        let spans = floats.clone().filter_map(|keys| Some((keys.first()?.time,keys.last()?.time)))
-            .chain(channels.iter().filter_map(|c| Some((c.quaternion.first()?.time,c.quaternion.last()?.time))))
-            .collect();
+        let mut spans = Vec::new();
+        for keys in floats.clone() {
+            motion_runs(&mut spans, keys, |k| k.time, |a,b| {
+                scalar_moves(a.value, b.value, a.mode == 2, a.right, b.left)
+            });
+        }
+        for channel in &channels {
+            motion_runs(&mut spans, &channel.quaternion, |k| k.time, |a,b| {
+                a.quaternion != b.quaternion && a.quaternion != b.quaternion.map(|v| -v)
+            });
+        }
         let times: Vec<f64> = floats
             .flat_map(|keys| keys.iter().map(|k| k.time))
             .chain(channels.iter().flat_map(|c| c.quaternion.iter().map(|k| k.time)))
@@ -1270,6 +1301,27 @@ mod tests {
         assert_eq!(frames.len(),2);
         assert_eq!(frames[1]["time"],3.);
         assert_eq!(frames[1]["poses"],json!([]));
+    }
+
+    #[test]
+    fn flat_middle_segment_skips_grid_but_equal_value_cubic_still_moves() {
+        let mut bytes=vec![2,0,0,0,4,0,0,0];
+        for (mode,value,right) in [(1,0f32,0f32),(1,1.,0.),(2,1.,4.),(1,1.,0.)] {
+            bytes.extend([mode,0]);
+            for n in [value,0.,right] { bytes.extend(n.to_le_bytes()); }
+        }
+        for word in [1i32,4,0,2400,144000,146400] { bytes.extend(word.to_le_bytes()); }
+        let axis=InstanceBuilder::new("FloatCurve").with_name("X")
+            .with_property("ValuesAndTimes",BinaryString::from(bytes));
+        let pos=InstanceBuilder::new("Vector3Curve").with_name("Position").with_child(axis);
+        let root=InstanceBuilder::new("Folder").with_name("Root").with_child(pos);
+        let out=decode_authored(InstanceBuilder::new("CurveAnimation").with_child(root)).unwrap();
+        let frames=out["keyframes"].as_array().unwrap();
+        assert_eq!(frames.len(),62);
+        assert_eq!(frames[30]["time"],1.);
+        assert_eq!(frames[31]["time"],60.);
+        assert_eq!(frames[46]["time"],60.5);
+        assert_eq!(frames[46]["poses"][0]["position"][0],1.5);
     }
 
     #[test]
