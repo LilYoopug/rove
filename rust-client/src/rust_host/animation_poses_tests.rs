@@ -2876,6 +2876,49 @@ fn unsynced_blend_keeps_independent_clocks_across_loops_and_seeks() {
 }
 
 #[test]
+fn separated_joint_velocity_is_independent_of_world_translation() {
+    let (lua,ctx)=setup();
+    complete(&lua,"test",clip(1./16384.));
+    lua.load("track:Play(0)").exec().unwrap();
+    step(&lua,&ctx,0.5);
+    lua.load(r#"
+        joint.Enabled=false
+        for _,offset in {{0,4},{2^30,4},{-2^30,4},{0,2^30},{0,4,2^30}} do
+            local origin=offset[1]
+            joint.C1=CFrame.new(offset[3] or 0,0,0)
+            root.CFrame=CFrame.new(origin,origin,0)*CFrame.Angles(0,math.pi/2,0)
+            for _,angle in {0,math.pi/2} do
+                joint.C0=CFrame.new(offset[2],0,0)*CFrame.Angles(0,0,angle)
+                animator:ApplyJointVelocities({joint})
+                local expected=(root.CFrame*joint.C0).RightVector/32768
+                local actual=arm.AssemblyLinearVelocity-root.AssemblyLinearVelocity
+                assert((actual-expected).Magnitude<1e-9,tostring(origin).." "..tostring(actual))
+            end
+        end
+    "#).exec().unwrap();
+}
+
+#[test]
+fn rotating_joint_velocity_includes_the_child_socket_arm() {
+    let (lua,ctx)=setup();
+    let mut data=clip(0.);
+    data["keyframes"][1]["poses"][0]["rotation"]=json!([0.,-1.,0.,1.,0.,0.,0.,0.,1.]);
+    complete(&lua,"test",data);
+    lua.load("track:Play(0)").exec().unwrap();
+    step(&lua,&ctx,1.);
+    lua.load(r#"
+        joint.Enabled=false
+        joint.C1=CFrame.new(2,0,0)*CFrame.Angles(0,0,math.pi/2)
+        animator:ApplyJointVelocities({joint})
+        -- Inverse C1 places the child at (0,2), then the joint turns 45 degrees.
+        local v=arm.AssemblyLinearVelocity
+        local expected=-math.sqrt(2)*math.pi/4
+        assert(math.abs(v.X-expected)<.002 and math.abs(v.Y-expected)<.002,tostring(v))
+        assert(math.abs(arm.AssemblyAngularVelocity.Z-math.pi/4)<.002)
+    "#).exec().unwrap();
+}
+
+#[test]
 fn fast_child_velocity_uses_its_own_sampling_interval() {
     for live in [false,true] {
         for ping_pong in [false,true] {
