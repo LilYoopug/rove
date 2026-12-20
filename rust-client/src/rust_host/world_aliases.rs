@@ -8,7 +8,8 @@ pub(super) fn received_part_type(value: &Value) -> Option<i64> {
     if !value.is_i64() && !value.get("$enum").is_some_and(|e| e["type"] == "PartType") {
         return None;
     }
-    crate::collision_world::ShapeKind::part_type(value)
+    let item = value.get("$enum").unwrap_or(value);
+    item.get("value").unwrap_or(item).as_i64().filter(|v| (0..=5).contains(v))
 }
 
 fn stored_enum(value: &Value, ty: &str) -> Result<Option<Value>, String> {

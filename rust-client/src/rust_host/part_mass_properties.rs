@@ -328,6 +328,13 @@ pub(crate) fn assembly_inputs_current(
         && observation.material_report_current(sequence))
 }
 
+/// Y-axis capsule with the same elliptical cross-section and end radii
+/// as the solid tessellator. Return cap height and straight half-length.
+pub(crate) fn capsule_dimensions([x, y, z]: [f64; 3]) -> (f64, f64) {
+    let cap = x.min(y).min(z) * 0.5;
+    (cap, y * 0.5 - cap)
+}
+
 pub(crate) fn primitive_volume(size: [f64; 3], shape: i64) -> f64 {
     let mut volume = size[0] * size[1] * size[2];
     match shape {
@@ -342,6 +349,10 @@ pub(crate) fn primitive_volume(size: [f64; 3], shape: i64) -> f64 {
         }
         3 => volume *= 0.5,
         4 => volume /= 3.,
+        5 => {
+            let (cap, half) = capsule_dimensions(size);
+            volume = std::f64::consts::PI * size[0] * size[2] * (half / 2. + cap / 3.);
+        }
         _ => unreachable!(),
     }
     volume

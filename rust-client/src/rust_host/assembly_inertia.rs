@@ -76,6 +76,19 @@ fn primitive(size: [f64; 3], shape: i64) -> mlua::Result<([f64; 3], Matrix)> {
                 outer_add(&mut c, sub3(centroid, center), 0.5);
             }
         }
+        5 => {
+            let (cap, half) = part_mass_properties::capsule_dimensions(size);
+            // Common cross-sectional area cancels in the volume weights.
+            let ends = 2. * cap / (3. * half + 2. * cap);
+            let barrel = 1. - ends;
+            let radial = barrel / 4. + ends / 5.;
+            c[0][0] = x * x * radial / 4.;
+            c[2][2] = z * z * radial / 4.;
+            // Each half-ellipsoid's centroid is 3/8 of its cap height
+            // from the join. Translate its second moment to the part center.
+            c[1][1] = barrel * half * half / 3.
+                + ends * (half * half + 0.75 * half * cap + cap * cap / 5.);
+        }
         _ => return Err(err("assembly inertia geometry is unavailable")),
     }
     Ok((center, c))

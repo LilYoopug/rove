@@ -88,7 +88,7 @@ pub(super) fn make(shape: u8, size: V, radius: f64) -> Result<Surface> {
             let cap = if shape == 0 {
                 1.
             } else {
-                (x.min(z) / y).min(1.)
+                geometry::part_mass_properties::capsule_dimensions(size).0 / y
             };
             let mut levels = Vec::new();
             for side in [-1., 1.] {

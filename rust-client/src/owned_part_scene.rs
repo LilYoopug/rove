@@ -314,7 +314,7 @@ pub(crate) fn moving_shape(view: &WorldView,id: &str) -> Option<i64> {
 }
 
 pub(crate) fn moments(size: [f64;3], shape: i64) -> [f64;3] {
-    if matches!(shape,3|4) {
+    if matches!(shape,3..=5) {
         if let Some((_,tensor)) = crate::rust_host::frame_phases::local_physics::unit_primitive(size,shape) {
             return std::array::from_fn(|i|tensor[i][i]);
         }
