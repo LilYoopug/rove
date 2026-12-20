@@ -169,7 +169,8 @@ fn deserialize_value<'de, D: serde::Deserializer<'de>>(
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(super) struct Key {
-    pub(super) time: f32,
+    // Registration needs the original tick; script lookups use float precision.
+    pub(super) time: f64,
     #[serde(
         serialize_with = "serialize_value",
         deserialize_with = "deserialize_value"
@@ -203,7 +204,7 @@ impl Key {
             _ => return Err(err("Enum.KeyInterpolationMode expected")),
         };
         Ok(Self {
-            time: number(args.front())? as f32,
+            time: number(args.front())? as f32 as f64,
             value: Payload::capture(lua, &args[1])?,
             interpolation,
             left: None,
@@ -226,15 +227,16 @@ impl Key {
         self.value.same_type(&b.value)
     }
     fn check(&self) -> Result<()> {
-        valid_key(self.time as f64, self.interpolation, self.left, self.right)
+        valid_key(self.time, self.interpolation, self.left, self.right)
     }
 }
 impl UserData for Key {
     fn add_fields<F: UserDataFields<Self>>(f: &mut F) {
         f.add_meta_field("__type", "ValueCurveKey");
-        f.add_field_method_get("Time", |_, k| Ok(k.time));
+        f.add_field_method_get("Time", |_, k| Ok(k.time as f32));
         f.add_field_method_set("Time", |_, k, t: f64| {
-            k.time = finite(t)? as f32;
+            let time = finite(t)? as f32;
+            if time != k.time as f32 { k.time = time as f64; }
             Ok(())
         });
         f.add_field_method_get("Value", |lua, k| values::from_json(lua, &k.value.wire));
@@ -310,7 +312,7 @@ pub(super) fn decode_binary(bytes: &[u8]) -> Option<Data> {
         let left = finite(records.f32().ok()? as f64).ok()?;
         let right = finite(records.f32().ok()? as f64).ok()?;
         let key = Key {
-            time: (input.i32().ok()? as f64 / 2400.) as f32,
+            time: input.i32().ok()? as f64 / 2400.,
             value: Arc::new(Payload::from_wire(wire).ok()?),
             interpolation,
             left: (flags & 1 != 0).then_some(left),
@@ -364,19 +366,19 @@ pub(super) fn mismatch(lua: &Lua, ctx: &WorldRef) -> Result<()> {
 }
 
 pub(super) fn sample(lua: &Lua, keys: &[Key], time: f64) -> Result<Value> {
-    let time = time as f32;
-    let end = keys.partition_point(|k| k.time <= time);
+    let time = time as f32 as f64;
+    let end = keys.partition_point(|k| (k.time as f32 as f64) <= time);
     let Some(a) = keys.get(end.saturating_sub(1)) else {
         return Ok(Value::Nil);
     };
     let Some(b) = keys
         .get(end)
-        .filter(|_| end > 0 && time > a.time && a.value.continuous && a.interpolation != 0)
+        .filter(|_| end > 0 && time > a.time as f32 as f64 && a.value.continuous && a.interpolation != 0)
     else {
         return values::from_json(lua, &a.value.wire);
     };
-    let dt = b.time as f64 - a.time as f64;
-    let t = (time as f64 - a.time as f64) / dt;
+    let dt = b.time - a.time;
+    let t = (time - a.time) / dt;
     let (x, y) = (&a.value.wire, &b.value.wire);
     let cubic = |x, y| hermite(x, y, a.right.unwrap_or(0.), b.left.unwrap_or(0.), dt, t);
     if let (Some(x), Some(y)) = (x.as_f64(), y.as_f64()) {
@@ -405,7 +407,7 @@ pub(super) fn insert_key(
     ctx: &WorldRef,
     id: &str,
     current: &Data,
-    key: Key,
+    mut key: Key,
 ) -> Result<MultiValue> {
     let Data::Variant(keys) = current else {
         return Err(err("ValueCurve key data unavailable"));
@@ -414,7 +416,11 @@ pub(super) fn insert_key(
         mismatch(lua, ctx)?;
         return insertion_result(lua, false, -1);
     }
-    let (next, added, index) = insert_sorted(keys, key, |k| k.time as f64, Data::Variant)?;
+    let at = keys.partition_point(|k| (k.time as f32) < key.time as f32);
+    if let Some(old) = keys.get(at).filter(|k| k.time as f32 == key.time as f32) {
+        key.time = old.time;
+    }
+    let (next, added, index) = insert_sorted(keys, key, |k| k.time, Data::Variant)?;
     commit(lua, ctx, id, next)?;
     insertion_result(lua, added, index as i64 + 1)
 }
