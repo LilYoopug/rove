@@ -4082,6 +4082,45 @@ fn ik_nested_grip_and_target_include_rotated_attachment_offsets() {
 }
 
 #[test]
+fn ik_reads_motor_driven_targets_before_joint_flush() {
+    let (lua, ctx) = setup();
+    lua.load(IK_RIG).exec().unwrap();
+    lua.load(r#"
+        guide=Instance.new("Part",rig);guide.Name="Guide"
+        drive=Instance.new("Motor6D",root)
+        drive.Part0=root;drive.Part1=guide
+        drive.C0=CFrame.new(4,2,0)*CFrame.Angles(0,0,math.pi/2)
+        marker=Instance.new("Bone",guide);marker.Name="Marker"
+        tip=Instance.new("Attachment",marker);tip.Position=.25*Vector3.xAxis
+        ik.Target=tip;ik.Enabled=true
+    "#).exec().unwrap();
+    movement::flush_joint_poses(&lua, &ctx).unwrap();
+    let mut data = clip(4.);
+    for (i, frame) in data["keyframes"].as_array_mut().unwrap().iter_mut().enumerate() {
+        frame["poses"] = json!([
+            pose(&["Root","Guide"], i as f64),
+            pose(&["Root","Guide","Marker"], 0.5*i as f64)
+        ]);
+    }
+    complete(&lua, "test", data);
+    lua.load("track:Play(0)").exec().unwrap();
+    for (action,y) in [("",2.625),("ik.Target=guide",2.5),("track:Stop(0);ik.Target=tip",2.25)] {
+        lua.load(action).exec().unwrap();
+        step(&lua, &ctx, 0.5);
+        movement::flush_joint_poses(&lua, &ctx).unwrap();
+        lua.load(format!(r#"
+            local expected=Vector3.new(4,{y},0)
+            local actual=guide.Position
+            if ik.Target==tip then actual=(marker.TransformedWorldCFrame*tip.CFrame).Position end
+            assert((actual-expected).Magnitude<.001,tostring(actual))
+            local raw=ik:GetRawFinalTarget().Position
+            assert((raw-actual).Magnitude<.001,tostring(raw))
+            assert((hand.Position-actual).Magnitude<.001,tostring(hand.Position))
+        "#)).exec().unwrap();
+    }
+}
+
+#[test]
 fn ik_follows_current_animated_target_ancestors_and_release() {
     for model_root in [false, true] {
         check_animated_target(model_root);
