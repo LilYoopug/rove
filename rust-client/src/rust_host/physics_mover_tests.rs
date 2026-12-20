@@ -4103,6 +4103,36 @@ fn unrestricted_rails_carry_only_transverse_motion_through_frame_end() {
 }
 
 #[test]
+fn rounded_rope_and_spring_stops_catch_initial_motion() {
+    run(r#"
+        p.Anchored = true
+        p.Position = v(16,50,0)
+        local q,b = body(0)
+        for _,kind in {"RopeConstraint","SpringConstraint"} do
+            local j = Instance.new(kind,workspace)
+            j.Attachment0,j.Attachment1 = a,b
+            if kind == "RopeConstraint" then
+                j.Length,j.Restitution = 1.1,.5
+                q.Position = p.Position + v(1.1,0,0)
+                q.AssemblyLinearVelocity = v(12,0,0)
+                step()
+                near(q.Position,v(17,50,0),"rope travel")
+                near(q.AssemblyLinearVelocity,v(-6,0,0),"rope rate")
+            else
+                j.Stiffness,j.Damping = 0,0
+                j.LimitsEnabled,j.MaxLength,j.MinLength = true,10,1.2
+                q.Position = p.Position + v(-1.2,0,0)
+                q.AssemblyLinearVelocity = v(180,0,0)
+                step()
+                near(q.Position,v(14.8,50,0),"spring stop")
+                near(q.AssemblyLinearVelocity,Vector3.zero,"spring rate")
+            end
+            j:Destroy()
+        end
+    "#);
+}
+
+#[test]
 fn rounded_rail_stops_preserve_rebound_travel() {
     run(r#"
         p.Anchored = true
