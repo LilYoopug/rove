@@ -351,7 +351,7 @@ fn scalar_changes(a: &FloatCurveKey, b: &FloatCurveKey) -> bool {
 }
 
 impl Joint {
-    fn constant(&self, time: f64) -> bool {
+    fn motion(&self, time: f64) -> animation_codec::PoseMotion {
         let mut motion = animation_codec::PoseMotion::default();
         for axis in self.position.iter().chain(self.angles.iter().filter(|_| self.rotation.is_none())).flatten() {
             if let Data::Float(keys) = axis.as_ref() {
@@ -361,7 +361,7 @@ impl Joint {
         if let Some(Data::Rotation(keys)) = self.rotation.as_deref() {
             motion.include(keys,time,|k| k.time,|k| k.interpolation==0,|a,b| a.rotation!=b.rotation);
         }
-        motion.constant()
+        motion
     }
     fn sample(&self, time: f64) -> mlua::Result<CFrameValue> {
         let position = values(&self.position, time);
@@ -387,6 +387,7 @@ pub(in crate::rust_host) fn animation_frames(
     let mut times = Vec::new();
     let mut key_count = 0;
     let mut spans = Vec::new();
+    let mut jumps = Vec::new();
     let mut nodes = 0;
     let mut read = |key: &str| -> mlua::Result<Arc<Data>> {
         let data = data(ctx, key)?;
@@ -397,10 +398,14 @@ pub(in crate::rust_host) fn animation_frames(
         }
         match data.as_ref() {
             Data::Float(keys) => animation_codec::motion_runs(&mut spans, keys, |k| k.time, |a,b| {
+                if a.interpolation == 0 && scalar_changes(a,b) { jumps.push(b.time); }
                 a.interpolation != 0 && scalar_changes(a,b)
             }),
             Data::Rotation(keys) => animation_codec::motion_runs(&mut spans, keys,
-                |k| k.time, |a,b| a.interpolation != 0 && a.rotation != b.rotation),
+                |k| k.time, |a,b| {
+                    if a.interpolation == 0 && a.rotation != b.rotation { jumps.push(b.time); }
+                    a.interpolation != 0 && a.rotation != b.rotation
+                }),
             _ => {}
         }
         for i in 0..len {
@@ -520,8 +525,10 @@ pub(in crate::rust_host) fn animation_frames(
     ).map_err(|_| err("curve animation exceeds preview limits"))?;
     let motion_end = times.iter().copied().fold(0., f64::max);
     let required = markers.iter().map(|m| m.0).chain([duration]).collect();
-    let times = animation_codec::curve_preview_times(times, motion_end, budget, required, spans)
+    let mut times = animation_codec::curve_preview_times(times, motion_end, budget, required, spans)
         .map_err(|_| err("curve animation exceeds preview limits"))?;
+    animation_codec::guard_jumps(&mut times, jumps, budget,
+        |at| joints.iter().any(|(_,j)| j.motion(at).mixed_jump()));
     markers.sort_by(|a, b| a.0.total_cmp(&b.0));
     let mut markers = markers.into_iter().peekable();
     let mut frames = Vec::with_capacity(times.len());
@@ -531,7 +538,7 @@ pub(in crate::rust_host) fn animation_frames(
         for (path, joint) in &joints {
             let pose = joint.sample(time)?;
             let mut row=json!({"path":path,"position":pose.position,"rotation":pose.rotation});
-            if joint.constant(time) { row["easing_style"]=json!(1); }
+            if joint.motion(time).constant() { row["easing_style"]=json!(1); }
             poses.push(row);
         }
         let mut faces = Vec::with_capacity(numbers.len());
