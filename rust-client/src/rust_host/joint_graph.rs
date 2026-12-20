@@ -1774,6 +1774,13 @@ pub(super) fn break_attached_joints(
             }
         }
     }
+    break_selected(lua, ctx, id, &target_parts, journal, created_after_death, false)
+}
+
+fn break_selected(
+    lua: &Lua, ctx: &WorldRef, id: &str, target_parts: &HashSet<String>,
+    journal: bool, created_after_death: Option<&dyn Fn(&str) -> bool>, workspace_only: bool,
+) -> mlua::Result<MultiValue> {
     if target_parts.is_empty() {
         return Ok(MultiValue::new());
     }
@@ -1797,6 +1804,9 @@ pub(super) fn break_attached_joints(
             }
         }
         for jid in w.nodes.matching_class_ids(breakable_joint_class) {
+            if workspace_only && w.nodes.server_owned(jid) != Some(false) {
+                continue;
+            }
             if created_after_death.is_some_and(|later| later(jid))
                 || !w.nodes.is_live(jid) || w.nodes.live_parent(jid).is_none()
             {
@@ -1813,7 +1823,7 @@ pub(super) fn break_attached_joints(
                 || part_ref("Part1")
                     .as_deref()
                     .is_some_and(|p| target_parts.contains(p));
-            if hit {
+            if hit && (!workspace_only || world_root(ctx, jid).as_deref() == Some(id)) {
                 joints.push(jid.to_owned());
             }
         }
@@ -1969,8 +1979,46 @@ fn make_joints(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::R
         targets.extend(world::descendants(ctx,id).into_iter()
             .filter(|part| world::is_a(ctx,part,"BasePart")));
     }
-    attach_surfaces(lua, ctx, &root, &targets, filter.as_ref(), false)?;
+    attach_surfaces(lua, ctx, &root, &targets, filter.as_ref(), JoinScope::Model)?;
     Ok(MultiValue::new())
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum JoinScope { Model, Workspace, Outsiders }
+
+// Validate the full list before changing any joints. A WorldModel nested
+// under Workspace has a separate simulation, even when selected by ancestor.
+fn workspace_parts(ctx: &WorldRef, root: &str, args: MultiValue) -> mlua::Result<HashSet<String>> {
+    let Some(Value::Table(items)) = args.front() else { return Err(err("Expected Instances")) };
+    let mut selected = HashSet::new();
+    let mut seen = HashSet::new();
+    for item in items.clone().sequence_values::<Value>() {
+        let id = world::instance_id_in(&item?, ctx).ok_or_else(|| err("Expected Instances"))?;
+        if !seen.insert(id.clone()) { continue; }
+        let mut pending = vec![id];
+        while let Some(part) = pending.pop() {
+            if world::is_a(ctx, &part, "BasePart") {
+                if ctx.borrow().nodes.server_owned(&part) == Some(false)
+                    && world_root(ctx, &part).as_deref() == Some(root) {
+                    selected.insert(part);
+                }
+            } else if part == root || !world::is_a(ctx, &part, "WorldRoot") {
+                pending.extend(world::children(ctx, &part).into_iter().filter(|p| seen.insert(p.clone())));
+            }
+        }
+    }
+    Ok(selected)
+}
+
+fn workspace_make(lua: &Lua, ctx: &WorldRef, root: &str, args: MultiValue) -> mlua::Result<MultiValue> {
+    let targets = workspace_parts(ctx, root, args)?;
+    attach_surfaces(lua, ctx, root, &targets, None, JoinScope::Workspace)?;
+    Ok(MultiValue::new())
+}
+
+fn workspace_break(lua: &Lua, ctx: &WorldRef, root: &str, args: MultiValue) -> mlua::Result<MultiValue> {
+    let targets = workspace_parts(ctx, root, args)?;
+    break_selected(lua, ctx, root, &targets, true, None, true)
 }
 
 pub(super) fn join_outside_surfaces(
@@ -1987,21 +2035,21 @@ pub(super) fn join_outside_surfaces(
             targets.insert(id);
         }
     }
-    attach_surfaces(lua, ctx, &root, &targets, None, true)
+    attach_surfaces(lua, ctx, &root, &targets, None, JoinScope::Outsiders)
 }
 
 fn attach_surfaces(
     lua: &Lua, ctx: &WorldRef, root: &str, targets: &HashSet<String>,
-    filter: Option<&HashSet<String>>, outsiders_only: bool,
+    filter: Option<&HashSet<String>>, scope: JoinScope,
 ) -> mlua::Result<()> {
     if targets.is_empty() { return Ok(()); }
-    let pairs = geometry::surface_joints::contacts(ctx, targets, filter, outsiders_only);
+    let pairs = geometry::surface_joints::contacts(ctx, targets, filter, scope == JoinScope::Outsiders);
     if pairs.is_empty() { return Ok(()); }
     let graph = Graph::build(ctx,Scope::All)?;
     for pair in pairs {
         let (a,b) = (&pair.a,&pair.b);
         if [a,b].iter().any(|part| world_root(ctx,part).as_deref()!=Some(root)
-            || (outsiders_only && ctx.borrow().nodes.server_owned(part) != Some(false))) { continue; }
+            || (scope != JoinScope::Model && ctx.borrow().nodes.server_owned(part) != Some(false))) { continue; }
         if graph.incident.get(a.as_str()).into_iter().flatten().any(|&i| {
             let edge = &graph.edges[i];
             edge.connected && breakable_joint_class(&edge.class)
@@ -2039,6 +2087,8 @@ pub(crate) fn install(ctx: &WorldRef) {
     world::register_method(ctx, "Model", "BreakJoints", break_joints);
     world::register_method(ctx, "BasePart", "MakeJoints", make_joints);
     world::register_method(ctx, "Model", "MakeJoints", make_joints);
+    world::register_method(ctx, "Workspace", "MakeJoints", workspace_make);
+    world::register_method(ctx, "Workspace", "BreakJoints", workspace_break);
     if ctx
         .borrow()
         .methods
