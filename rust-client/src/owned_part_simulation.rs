@@ -4608,6 +4608,46 @@ mod scene_cache_tests {
     }
 
     #[test]
+    fn owned_bridge_shares_weight_by_clipped_support_area() {
+        let parents = HashMap::from([("Part".into(),"BasePart".into())]);
+        for sign in [-1.,1.] {
+            // Equal-sized supports meet at z=0. A four-stud bridge covers
+            // three studs on one and one on the other. Slide along the seam.
+            let parts = [("1:1",3.,sign),("1:2",1.,-2.),("1:3",1.,2.)];
+            let mut nodes = vec![
+                json!({"id":"ws","class_name":"Workspace","properties":{"Gravity":120.}}),
+                json!({"id":"floor","class_name":"Part","parent":"ws","received_creation_complete":true,
+                    "properties":{"Anchored":true,"Size":{"$vector3":[40,2,40]},
+                        "CustomPhysicalProperties":{"$physical_properties":[1,0.25,0,1,1]},
+                        "CFrame":{"position":[0,-1,0],"rotation_id":2}}})
+            ];
+            for (id,_,_) in parts {
+                nodes.push(json!({"id":id,"class_name":"Part","parent":"ws","received_creation_complete":true,
+                    "properties":{"Mass":1.,"Size":{"$vector3":[2,2,4]},"NetworkOwnerV3":9,
+                        "CustomPhysicalProperties":{"$physical_properties":[1,0,0,if id=="1:1" {1} else {0},1]}}}));
+            }
+            let store = created(json!(nodes));
+            let view = store.view();
+            let mut owner = OwnedPartPoses::default();
+            for (id,y,z) in parts {
+                owner.observe(&[json!({"kind":"OwnedPartCFrame","instance_id":id,"received_sequence":view.sequence(),
+                    "created_sequence":view.read_only_node(id).unwrap().created_sequence(),"received_owner":9,
+                    "cframe":{"$cframe":{"position":[0,y,z],"rotation":[1,0,0,0,1,0,0,0,1]}}})]);
+            }
+            owner.advance(&view,&parents,9,true,0.);
+            for body in owner.simulation.bodies.values_mut() { body.frame.linear[0]=2.; }
+            let dt=1./240.;
+            let step=owner.advance(&view,&parents,9,true,dt);
+            assert_eq!(step.parts.len(),3,"{:?}",owner.simulation.skipped);
+            for (p,(_,y,z)) in step.parts.iter().zip(parts) {
+                let weight=if y>1. {0.} else if z*sign>0. {1.75} else {1.25};
+                assert!((p.linear[0]-(2.-30.*weight*dt)).abs()<1e-7,"{sign} {p:?}");
+                assert!((p.position[1]-y).abs()<1e-8);
+            }
+        }
+    }
+
+    #[test]
     fn owned_moving_pairs_wedge_bases_transfer_stack_weight() {
         for shape in [3,4] {
             stack_scene(true,0.,0.25,Default::default(),[2.;3],false,shape,|t,parts| {

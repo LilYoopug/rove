@@ -233,25 +233,29 @@ fn external_acceleration(m:&Member) -> [f64;3] {
         (0..3).map(|j| rotation[3*i+j]*loads.local_linear[j]).sum::<f64>())
 }
 
-// A cylinder cap has a finite pressure patch, unlike a rolling side or
-// rim. Use the same contact geometry as static support for mixed faces.
-fn pair_contact(first:&Member,second:&Member,pressure:bool)->Option<([f64;3],f64)> {
-    use crate::rust_host::frame_phases::local_physics::{owned_overlap,owned_support_patch};
+fn pair_overlap(first:&Member,second:&Member)->Option<([f64;3],f64)> {
+    use crate::rust_host::frame_phases::local_physics::{owned_overlap,owned_compound_patch};
+    let (a,b)=(&pose(first),&pose(second));
+    let left=first.solved.loads.moving_mesh.as_deref();
+    let right=second.solved.loads.moving_mesh.as_deref();
+    if left.is_some() || right.is_some() {
+        return owned_compound_patch(a,b,left,right).map(|(n,_,_,depth)|(n,depth));
+    }
+    owned_overlap(a,b)
+}
+
+// Only finite patches sustain pressure. Return the clipped contact area,
+// not the full face area or penetration depth.
+fn pressure_patch(first:&Member,second:&Member)->Option<([f64;3],f64)> {
+    use crate::rust_host::frame_phases::local_physics::owned_support_patch;
     let (a,b)=(&pose(first),&pose(second));
     let left=first.solved.loads.moving_mesh.as_deref();
     let right=second.solved.loads.moving_mesh.as_deref();
     if left.is_some() || right.is_some() {
         let (n,area,_,depth)=crate::rust_host::frame_phases::local_physics::owned_compound_patch(a,b,left,right)?;
-        return (!pressure || (area>0. && depth<=0.05)).then_some((n,depth));
+        return (area>0. && depth<=0.05).then_some((n,area));
     }
-    if !pressure {return owned_overlap(a,b);}
-    match (a.shape,b.shape) {
-        (1,1) => owned_overlap(a,b),
-        // Wedge bases and vertical faces can also carry pressure. Require
-        // a finite contact patch so a ridge or corner cannot act as a face.
-        (1..=4,1..=4) => owned_support_patch(a,b).map(|p|(p.0,0.)),
-        _ => None,
-    }
+    owned_support_patch(a,b).map(|(n,area,_)|(n,area))
 }
 
 // Propagate support from a body whose own scene step already resisted
@@ -278,7 +282,7 @@ fn resting_support(members:&[Member], pairs:&[(usize,usize,(f64,f64))],
             if start.linear[1].abs()>1e-9 || predicted[top].1.linear[1]>0.
                 || start.position[1]<=b.solved.frame.position[1]
                 || [start,&b.solved.frame].iter().any(|p| p.angular[0].hypot(p.angular[2])>1e-9) { continue; }
-            let Some((n,_)) = pair_contact(a,b,false)
+            let Some((n,_)) = pair_overlap(a,b)
                 else { continue };
             if n[1]<1.-1e-9 { continue; }
             supported[top] = true;
@@ -312,15 +316,15 @@ fn stack_drag(members:&[Member], pairs:&[(usize,usize,(f64,f64))], predicted:&[(
                 [a,b].iter().any(|p|p.angular[0].hypot(p.angular[2])>1e-9) { continue; }
         }
         let (i,j) = if members[i].solved.frame.position[1]>members[j].solved.frame.position[1] {(i,j)} else {(j,i)};
-        let Some((n,_)) = pair_contact(&members[i],&members[j],true) else { continue };
-        if n[1]>1.-1e-9 { rows.push((i,j,mu,[0.;3])); }
+        let Some((n,area)) = pressure_patch(&members[i],&members[j]) else { continue };
+        if n[1]>1.-1e-9 { rows.push((i,j,mu,[0.;3],area)); }
     }
     if rows.is_empty() { return; }
     rows.sort_unstable_by(|a,b| members[b.0].solved.frame.position[1].total_cmp(&members[a.0].solved.frame.position[1]));
     let mut load:Vec<_> = members.iter().enumerate().map(|(i,m)|
         m.mass*(-predicted[i].1.linear[1]).max(0.)).collect();
-    let mut count = vec![0;members.len()];
-    for &(i,_,_,_) in &rows { count[i]+=1; }
+    let mut support_area = vec![0.;members.len()];
+    for &(i,_,_,_,area) in &rows { support_area[i]+=area; }
     let mut ceilings = Vec::new();
     if airborne {
         // A lifting base can carry several boxes or stay pinned beneath
@@ -330,13 +334,13 @@ fn stack_drag(members:&[Member], pairs:&[(usize,usize,(f64,f64))], predicted:&[(
         let mut impulses = vec![0_f64;rows.len()];
         let mut floor_delta = vec![0_f64;members.len()];
         for (i,m) in members.iter().enumerate() {
-            if count[i]>0 && !m.solved.loads.ceiling_patches.is_empty() {
+            if support_area[i]>0. && !m.solved.loads.ceiling_patches.is_empty() {
                 ceilings.push((i,0_f64));
             }
         }
         for _ in 0..128 {
             let mut change = 0_f64;
-            for (&(i,j,_,_),impulse) in rows.iter().zip(&mut impulses) {
+            for (&(i,j,_,_,_),impulse) in rows.iter().zip(&mut impulses) {
                 let inv = members[i].mass.recip()+members[j].mass.recip();
                 let delta = ((velocity[j]-velocity[i])/inv).max(-*impulse);
                 *impulse += delta;
@@ -361,7 +365,7 @@ fn stack_drag(members:&[Member], pairs:&[(usize,usize,(f64,f64))], predicted:&[(
             if change<1e-13 { break; }
         }
         load.fill(0.);
-        for (&mut (i,j,ref mut limit,_),impulse) in rows.iter_mut().zip(impulses) {
+        for (&mut (i,j,ref mut limit,_,_),impulse) in rows.iter_mut().zip(impulses) {
             *limit *= impulse;
             load[j] = floor_delta[j]*members[j].mass;
             for k in [i,j] {
@@ -369,8 +373,9 @@ fn stack_drag(members:&[Member], pairs:&[(usize,usize,(f64,f64))], predicted:&[(
             }
         }
     } else {
-        for &mut (i,j,ref mut limit,_) in &mut rows {
-            let share = load[i]/count[i] as f64;
+        // Use the same uniform-pressure model as tiled fixed floors.
+        for &mut (i,j,ref mut limit,_,area) in &mut rows {
+            let share = load[i]*(area/support_area[i]);
             load[j] += share;
             *limit *= share;
         }
@@ -380,7 +385,7 @@ fn stack_drag(members:&[Member], pairs:&[(usize,usize,(f64,f64))], predicted:&[(
     // constraint so the stack can come to rest together without overshoot.
     let mut floors = Vec::new();
     for (i,m) in members.iter().enumerate() {
-        if count[i]!=0 || load[i]<=0. { continue; }
+        if support_area[i]>0. || load[i]<=0. { continue; }
         let loads = &m.solved.loads;
         if !supported[i] && loads.floor_patches.is_empty() { continue; }
         // Only the part of the downward impulse not already spent
@@ -433,7 +438,7 @@ fn stack_drag(members:&[Member], pairs:&[(usize,usize,(f64,f64))], predicted:&[(
             }
             *impulse = next;
         }
-        for &mut (i,j,limit,ref mut impulse) in &mut rows {
+        for &mut (i,j,limit,ref mut impulse,_) in &mut rows {
             let inv = members[i].mass.recip()+members[j].mass.recip();
             let mut next = *impulse;
             for k in [0,2] {
@@ -478,7 +483,7 @@ fn side_pressure(members:&[Member], pairs:&[(usize,usize,(f64,f64))],
         let (a,b) = (&members[i],&members[j]);
         if [a,b].iter().any(|m| !matches!(m.solved.loads.primitive.unwrap_or(1),1..=4) ||
             m.solved.frame.angular.iter().any(|w|w.abs()>1e-9)) { continue; }
-        let Some((n,_)) = pair_contact(a,b,true) else { continue };
+        let Some((n,_)) = pressure_patch(a,b) else { continue };
         if n[1].abs()>1e-9 || dot(n,std::array::from_fn(|k|
             a.solved.frame.linear[k]-b.solved.frame.linear[k])).abs()>1e-9 { continue; }
         closing |= dot(n,relative(i,j,drag)) < -1e-10;
@@ -590,7 +595,7 @@ fn separate(members:&mut [Member], pairs:&[(usize,usize,(f64,f64))], dt:f64) {
         let (a,b) = (pose(&members[i]),pose(&members[j]));
         let radius = 0.5*(a.size.iter().sum::<f64>()+b.size.iter().sum::<f64>());
         if (0..3).any(|k| (a.position[k]-b.position[k]).abs()>radius) { continue; }
-        let Some((normal,depth)) = pair_contact(&members[i],&members[j],false)
+        let Some((normal,depth)) = pair_overlap(&members[i],&members[j])
             else { continue };
         let push = dynamics::overlap_push(depth,dt);
         if push>0. { rows.push((i,j,normal,push,0_f64)); }
@@ -808,7 +813,7 @@ fn solve(
                 let (p,q) = (&a.solved.frame,&b.solved.frame);
                 if (p.linear[1]-q.linear[1]).abs()>1e-9 ||
                     [p,q].iter().any(|f| f.angular[0].hypot(f.angular[2])>1e-9) {continue;}
-                if pair_contact(a,b,true).is_some_and(|(n,_)| n[1].abs()>1.-1e-9) {
+                if pressure_patch(a,b).is_some_and(|(n,_)| n[1].abs()>1.-1e-9) {
                     stacked[i] = true;
                     stacked[j] = true;
                 }
