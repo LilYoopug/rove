@@ -234,28 +234,37 @@ fn external_acceleration(m:&Member) -> [f64;3] {
 }
 
 fn pair_overlap(first:&Member,second:&Member)->Option<([f64;3],f64)> {
-    use crate::rust_host::frame_phases::local_physics::{owned_overlap,owned_compound_patch};
-    let (a,b)=(&pose(first),&pose(second));
-    let left=first.solved.loads.moving_mesh.as_deref();
-    let right=second.solved.loads.moving_mesh.as_deref();
-    if left.is_some() || right.is_some() {
-        return owned_compound_patch(a,b,left,right).map(|(n,_,_,depth)|(n,depth));
-    }
-    owned_overlap(a,b)
+    pair_contact(first,second).map(|(n,depth,_)|(n,depth))
 }
 
-// Only finite patches sustain pressure. Return the clipped contact area,
-// not the full face area or penetration depth.
-fn pressure_patch(first:&Member,second:&Member)->Option<([f64;3],f64)> {
-    use crate::rust_host::frame_phases::local_physics::owned_support_patch;
+fn pair_contact(first:&Member,second:&Member)->Option<([f64;3],f64,f64)> {
+    use crate::rust_host::frame_phases::local_physics::{owned_primitive_contact,owned_compound_patch};
     let (a,b)=(&pose(first),&pose(second));
     let left=first.solved.loads.moving_mesh.as_deref();
     let right=second.solved.loads.moving_mesh.as_deref();
     if left.is_some() || right.is_some() {
-        let (n,area,_,depth)=crate::rust_host::frame_phases::local_physics::owned_compound_patch(a,b,left,right)?;
-        return (area>0. && depth<=0.05).then_some((n,area));
+        return owned_compound_patch(a,b,left,right).map(|(n,area,_,depth)|(n,depth,area));
     }
-    owned_support_patch(a,b).map(|(n,area,_)|(n,area))
+    owned_primitive_contact(a,b)
+}
+
+// A centered normal force can pass through a point contact without
+// spinning either body. Do not assign it a fictitious area or sliding
+// friction: off-center and rolling impacts need the angular solver.
+fn pressure_patch(a:&Member,b:&Member)->Option<([f64;3],f64)> {
+    let (normal,depth,area) = pair_contact(a,b)?;
+    if depth>0.05 {return None;}
+    if area>0. {return Some((normal,area));}
+    if ![a,b].iter().any(|m|matches!(m.solved.loads.primitive,Some(0|2|5)))
+        || [a,b].iter().any(|m| m.solved.loads.moving_mesh.is_some()
+        || matches!(m.solved.loads.primitive,Some(3|4))
+        || m.solved.frame.angular.iter().any(|w|w.abs()>1e-9)) {return None;}
+    let delta:[f64;3] = std::array::from_fn(|k|
+        a.solved.frame.position[k]-b.solved.frame.position[k]);
+    let distance = delta.iter().map(|x|x*x).sum::<f64>().sqrt();
+    if distance<1e-9 {return None;}
+    let axis = delta.map(|v|v/distance);
+    ((0..3).map(|k|axis[k]*normal[k]).sum::<f64>()>=1.-1e-10).then_some((axis,0.))
 }
 
 // Propagate support from a body whose own scene step already resisted
@@ -316,8 +325,10 @@ fn stack_drag(members:&[Member], pairs:&[(usize,usize,(f64,f64))], predicted:&[(
                 [a,b].iter().any(|p|p.angular[0].hypot(p.angular[2])>1e-9) { continue; }
         }
         let (i,j) = if members[i].solved.frame.position[1]>members[j].solved.frame.position[1] {(i,j)} else {(j,i)};
-        let Some((n,area)) = pressure_patch(&members[i],&members[j]) else { continue };
-        if n[1]>1.-1e-9 { rows.push((i,j,mu,[0.;3],area)); }
+        let Some((n,area)) = pressure_patch(&members[i],&members[j]) else {continue};
+        // Zero-area contacts cannot share a grounded load by surface area.
+        if area==0. && supported[i] && supported[j] {continue;}
+        if n[1]>1.-1e-9 { rows.push((i,j,if area>0. {mu} else {0.},[0.;3],area)); }
     }
     if rows.is_empty() { return; }
     rows.sort_unstable_by(|a,b| members[b.0].solved.frame.position[1].total_cmp(&members[a.0].solved.frame.position[1]));
@@ -508,9 +519,9 @@ fn side_pressure(members:&[Member], pairs:&[(usize,usize,(f64,f64))],
         predicted[i].1.linear[k]-predicted[j].1.linear[k]+dt*(d[i][k]-d[j][k]));
     for &(i,j,(mu,_)) in pairs {
         let (a,b) = (&members[i],&members[j]);
-        if [a,b].iter().any(|m| !matches!(m.solved.loads.primitive.unwrap_or(1),1..=4) ||
-            m.solved.frame.angular.iter().any(|w|w.abs()>1e-9)) { continue; }
-        let Some((n,_)) = pressure_patch(a,b) else { continue };
+        if [a,b].iter().any(|m| m.solved.frame.angular.iter().any(|w|w.abs()>1e-9)) { continue; }
+        let Some((n,area)) = pressure_patch(a,b) else {continue};
+        let mu = if area>0. {mu} else {0.};
         if n[1].abs()>1e-9 || dot(n,std::array::from_fn(|k|
             a.solved.frame.linear[k]-b.solved.frame.linear[k])).abs()>1e-9 { continue; }
         closing |= dot(n,relative(i,j,drag)) < -1e-10;

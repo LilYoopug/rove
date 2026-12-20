@@ -4497,6 +4497,51 @@ mod scene_cache_tests {
     }
 
     #[test]
+    fn owned_round_pairs_share_centered_pushes_without_interpenetrating() {
+        let parents = HashMap::from([("Part".into(),"BasePart".into()),("BodyForce".into(),"BodyMover".into())]);
+        for shapes in [[0,0,0],[0,1,5],[5,0,5],[1,0,1],[5,5,5],[0,2,1]] {
+          for (axis,force) in [(0,60.),(0,-60.),(1,60.),(1,-60.)] {
+            let mut push = [0.;3];
+            push[axis] = force;
+            let mut nodes = vec![
+                json!({"id":"ws","class_name":"Workspace","properties":{"Gravity":120.}}),
+                json!({"id":"push","class_name":"BodyForce","parent":"1:1","received_creation_complete":true,
+                    "properties":{"Force":{"$vector3":push}}})
+            ];
+            let ids = ["1:1","1:2","1:3"];
+            for (i,id) in ids.iter().enumerate() {
+                nodes.push(json!({"id":id,"class_name":"Part","parent":"ws","received_creation_complete":true,
+                    "properties":{"Shape":shapes[i],"Mass":i+1,"Size":{"$vector3":[2,if shapes[i]==5 && axis==0 {6} else {2},2]},
+                        "NetworkOwnerV3":9,"CustomPhysicalProperties":{"$physical_properties":[1,0.5,0,1,1]}}}));
+            }
+            let store = created(json!(nodes));
+            let view = store.view();
+            let mut owner = OwnedPartPoses::default();
+            for (i,id) in ids.iter().enumerate() {
+                let mut position = [0.;3];
+                position[axis] = 2.*i as f64;
+                owner.observe(&[json!({"kind":"OwnedPartCFrame","instance_id":id,"received_sequence":4,
+                    "created_sequence":view.read_only_node(id).unwrap().created_sequence(),"received_owner":9,
+                    "cframe":{"$cframe":{"position":position,"rotation":[1,0,0,0,1,0,0,0,1]}}})]);
+            }
+            owner.advance(&view,&parents,9,true,0.);
+            for tick in 1..=4 {
+                let t = tick as f64/60.;
+                let step = owner.advance(&view,&parents,9,true,t);
+                assert_eq!(step.parts.len(),3,"{shapes:?} {:?}",owner.simulation.skipped);
+                for (i,p) in step.parts.iter().enumerate() {
+                    let a = (if force>0. {10.} else if i==0 {force} else {0.})
+                        - if axis==1 {120.} else {0.};
+                    assert!((p.linear[axis]-a*t).abs()<1e-6,"{shapes:?} {t} {p:?}");
+                    assert!((p.position[axis]-2.*i as f64-0.5*a*t*t).abs()<1e-6,"{shapes:?} {t} {p:?}");
+                    assert!(p.angular.iter().all(|w| w.abs()<1e-6));
+                }
+            }
+          }
+        }
+    }
+
+    #[test]
     fn owned_moving_pairs_share_side_pressure_without_stalling() {
         check_compression_axis(0,2,0);
         check_compression_axis(2,0,0);
