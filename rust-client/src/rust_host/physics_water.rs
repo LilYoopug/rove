@@ -873,85 +873,122 @@ impl<'a> Water<'a> {
                 }
                 continue;
             }
-            let mut displaced = 0.;
-            let mut support=0;
-            let mut gradient = 0.;
-            let mut moment = [0.; 3];
-            let mut spin_load = [0.; 3];
-            let spinning = body.ang_vel != [0.; 3];
-            let center = body.center();
-            for part in body.parts() {
-                let index = i;
-                i += 1;
-                let (pos, rot) = if body.members.is_empty() {
-                    (body.pos, body.rot)
-                } else {
-                    compose_frame(body.pos, body.rot, *part.rel_pos, *part.rel_rot)
-                };
-                let mut spin = spinning.then(|| MeshSpin {
-                    world: body.ang_vel,
-                    omega: mul_mat_vec(&transpose_mat(&rot), body.ang_vel), load: None,
-                });
-                let (pool,wet)=pool_sample(ctx,self.pools,part.id,part.shape,pos,&rot,
-                    part.half_size,spin.as_mut());
-                if wet.fraction <= 0. {
-                    continue;
-                }
-                if self.volumes.len() <= index {
-                    self.volumes.resize(index + 1, 0.);
-                }
-                if self.volumes[index] == 0. {
-                    let size = scale3(part.half_size, 2.);
-                    self.volumes[index] =
-                        geometry::part_mass_properties::volume(ctx, part.id, size);
-                }
-                let volume = self.volumes[index] * wet.fraction;
-                if displaced==0. {support=pool;}
-                gradient += self.volumes[index] * wet.gradient;
-                let arm = sub3(wet.center, center);
-                if spinning && volume > 0. {
-                    let load = wet.spin_load.unwrap_or_else(|| {
-                        let intrinsic = spin.as_ref().and_then(|s| s.load).unwrap_or_else(|| {
-                            let local = spin.map_or_else(|| mul_mat_vec(&transpose_mat(&rot), body.ang_vel), |s| s.omega);
-                            wet_spin(part.shape, part.half_size, &rot, pos, &wet, local)
-                        });
-                        mul_mat_vec(&rot, intrinsic)
-                    });
-                    spin_load = add3(spin_load, scale3(load, volume));
-                }
-                if spinning && displaced > 0. && volume > 0. {
-                    // Parallel-axis update about the wet centroid. Accumulate
-                    // J_water * omega directly, without a tensor or second pass.
-                    let delta = sub3(arm, scale3(moment, 1. / displaced));
-                    let weight = volume * (displaced / (displaced + volume));
-                    let tangent = cross3(body.ang_vel, delta);
-                    spin_load = add3(spin_load, scale3(cross3(delta, tangent), weight));
-                }
-                displaced += volume;
-                moment = add3(moment, scale3(arm, volume));
-            }
-            if displaced > 0. && displaced.is_finite() {
-                // A stationary wedge or mesh can lack an inertia tensor. Shift
-                // the moment to its mass center only once it displaces water.
-                if body.inertia.is_none() && (matches!(body.shape, 3 | 4)
-                    || geometry::assembly_inertia::is_mesh(ctx, &body.root_id)) {
-                    body.ensure_inertia(ctx);
-                    moment = add3(moment, scale3(sub3(center, body.center()), displaced));
-                }
-                if spinning {
-                    body.ensure_inertia(ctx);
-                    body.ang_vel = damp_wet_spin(body.ang_vel, spin_load, displaced, h, |v| body.spin(v));
-                }
-                respond(ctx, body, gravity, h, displaced, moment, gradient);
-                // A turning point at the top of a bob is not equilibrium.
-                if gravity > 0.
-                    && (1. - displaced / body.mass).abs() < 0.0002
-                    && moment[0].abs() + moment[2].abs() < 1.0e-6 * displaced
-                {
-                    self.mark_resting(index,support);
-                }
+            if let Some(pool) = self.apply_body(ctx, body, gravity, h, &mut i) {
+                self.mark_resting(index, pool);
             }
         }
+    }
+
+    // Use the same member order as step so the per-frame volume cache
+    // remains valid. Do not publish resting supports from a preview.
+    pub(super) fn preview(&mut self, ctx: &world::WorldRef, body: &mut SimulatedAssembly,
+        gravity: f64, h: f64, cursor: &mut usize, load: &mut AppliedLoad) {
+        if body.humanoid_id.is_some() { return; }
+        let (linear, angular) = (body.lin_vel, body.ang_vel);
+        if gravity == 0. && linear == [0.;3] && angular == [0.;3]
+            && load.force == [0.;3] && load.torque == [0.;3] {
+            *cursor += body.members.len().max(1);
+            return;
+        }
+        let mut free = add3(linear, scale3(load.force, h / body.mass));
+        if !body.humanoid_flying { free[1] -= gravity * h; }
+        let spin = if load.torque == [0.;3] { angular } else {
+            add3(angular, body.spin(scale3(load.torque, h)))
+        };
+        body.lin_vel = free;
+        body.ang_vel = spin;
+        self.apply_body(ctx, body, gravity, h, cursor);
+        let dv = sub3(body.lin_vel, free);
+        let dw = sub3(body.ang_vel, spin);
+        body.lin_vel = linear;
+        body.ang_vel = angular;
+        load.force = add3(load.force, scale3(dv, body.mass / h));
+        if dw != [0.;3] {
+            load.torque = add3(load.torque, body.momentum(scale3(dw, 1. / h)));
+        }
+    }
+
+    fn apply_body(&mut self, ctx: &world::WorldRef, body: &mut SimulatedAssembly,
+        gravity: f64, h: f64, cursor: &mut usize) -> Option<usize> {
+        let mut displaced = 0.;
+        let mut support=0;
+        let mut gradient = 0.;
+        let mut moment = [0.; 3];
+        let mut spin_load = [0.; 3];
+        let spinning = body.ang_vel != [0.; 3];
+        let center = body.center();
+        for part in body.parts() {
+            let index = *cursor;
+            *cursor += 1;
+            let (pos, rot) = if body.members.is_empty() {
+                (body.pos, body.rot)
+            } else {
+                compose_frame(body.pos, body.rot, *part.rel_pos, *part.rel_rot)
+            };
+            let mut spin = spinning.then(|| MeshSpin {
+                world: body.ang_vel,
+                omega: mul_mat_vec(&transpose_mat(&rot), body.ang_vel), load: None,
+            });
+            let (pool,wet)=pool_sample(ctx,self.pools,part.id,part.shape,pos,&rot,
+                part.half_size,spin.as_mut());
+            if wet.fraction <= 0. {
+                continue;
+            }
+            if self.volumes.len() <= index {
+                self.volumes.resize(index + 1, 0.);
+            }
+            if self.volumes[index] == 0. {
+                let size = scale3(part.half_size, 2.);
+                self.volumes[index] =
+                    geometry::part_mass_properties::volume(ctx, part.id, size);
+            }
+            let volume = self.volumes[index] * wet.fraction;
+            if displaced==0. {support=pool;}
+            gradient += self.volumes[index] * wet.gradient;
+            let arm = sub3(wet.center, center);
+            if spinning && volume > 0. {
+                let load = wet.spin_load.unwrap_or_else(|| {
+                    let intrinsic = spin.as_ref().and_then(|s| s.load).unwrap_or_else(|| {
+                        let local = spin.map_or_else(|| mul_mat_vec(&transpose_mat(&rot), body.ang_vel), |s| s.omega);
+                        wet_spin(part.shape, part.half_size, &rot, pos, &wet, local)
+                    });
+                    mul_mat_vec(&rot, intrinsic)
+                });
+                spin_load = add3(spin_load, scale3(load, volume));
+            }
+            if spinning && displaced > 0. && volume > 0. {
+                // Parallel-axis update about the wet centroid. Accumulate
+                // J_water * omega directly, without a tensor or second pass.
+                let delta = sub3(arm, scale3(moment, 1. / displaced));
+                let weight = volume * (displaced / (displaced + volume));
+                let tangent = cross3(body.ang_vel, delta);
+                spin_load = add3(spin_load, scale3(cross3(delta, tangent), weight));
+            }
+            displaced += volume;
+            moment = add3(moment, scale3(arm, volume));
+        }
+        if displaced > 0. && displaced.is_finite() {
+            // A stationary wedge or mesh can lack an inertia tensor. Shift
+            // the moment to its mass center only once it displaces water.
+            if body.inertia.is_none() && (matches!(body.shape, 3 | 4)
+                || geometry::assembly_inertia::is_mesh(ctx, &body.root_id)) {
+                body.ensure_inertia(ctx);
+                moment = add3(moment, scale3(sub3(center, body.center()), displaced));
+            }
+            if spinning {
+                body.ensure_inertia(ctx);
+                body.ang_vel = damp_wet_spin(body.ang_vel, spin_load, displaced, h, |v| body.spin(v));
+            }
+            respond(ctx, body, gravity, h, displaced, moment, gradient);
+            // A turning point at the top of a bob is not equilibrium.
+            if gravity > 0.
+                && (1. - displaced / body.mass).abs() < 0.0002
+                && moment[0].abs() + moment[2].abs() < 1.0e-6 * displaced
+            {
+                return Some(support);
+            }
+        }
+        None
     }
 }
 

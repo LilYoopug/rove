@@ -26,6 +26,42 @@ fn run(scenario: &str) {
 }
 
 #[test]
+fn adaptive_stepping_samples_buoyancy_after_implicit_drag() {
+    let (lua,ctx,_) = tests::setup_world(Vec::new());
+    world::set_engine_property(&ctx,"ws","PhysicsSteppingMethod",
+        json!({"$enum":{"type":"PhysicsSteppingMethod","value":2}}),None).unwrap();
+    let scenario = r#"
+        fill()
+        workspace.Gravity=3000
+        -- The dry part occupies a volume-cache slot before the wet pair.
+        -- The neutral part has eight times the volume of the test cube.
+        local dry=part(-50,24,1)
+        local neutral=part(-10,24,1)
+        for _,case in {{2/3,1},{.25,2},{.1,2},{.05,4}} do
+            local density,steps=case[1],case[2]
+            local p=part(0,24,density)
+            p.Size=Vector3.one
+            p.CanCollide=false
+            local ratio=1/p:GetMass()
+            local h=1/(60*steps)
+            local y,speed=24,0
+            for n=1,steps do
+                speed+=3000*h*(ratio-1)
+                speed/=1+h*ratio*(10+.3*math.min(math.abs(speed),60))
+                y+=speed*h
+            end
+            workspace:StepPhysics(1/60)
+            near(p.Position.Y,y)
+            near(p.AssemblyLinearVelocity.Y,speed)
+            near(neutral.Position.Y,24)
+            near(neutral.AssemblyLinearVelocity.Y,0)
+            p:Destroy()
+        end
+    "#;
+    lua.load(format!("{SETUP}\n{scenario}")).exec().unwrap();
+}
+
+#[test]
 fn dense_snapshot_mesh_respects_drained_and_restored_cells() {
     check_snapshot_mesh([4,4,4],[12,12,20]);
 }
