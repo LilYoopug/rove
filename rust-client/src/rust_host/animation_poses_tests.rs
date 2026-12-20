@@ -3134,15 +3134,38 @@ fn separated_motors_match_specific_ancestor_paths() {
         end
         l,a=branch("Left")
         r,b=branch("Right")
+        -- A detached pair has the same endpoint names but no matching
+        -- ancestors. It must not steal motion from a more specific path.
+        local limb=Instance.new("Part",rig)
+        limb.Name="Arm"
+        orphan=Instance.new("Part",rig)
+        orphan.Name="Hand"
+        detached=Instance.new("Motor6D")
+        detached.Part0,detached.Part1=limb,orphan
         track:Play(0)
     "#).exec().unwrap();
     step(&lua,&ctx,0.5);
     lua.load(r#"
-        animator:ApplyJointVelocities({r,l})
+        for _,list in {{detached,r,l},{l,r,detached}} do
+            orphan.AssemblyLinearVelocity=Vector3.new(7,0,0)
+            animator:ApplyJointVelocities(list)
+            assert(orphan.AssemblyLinearVelocity.X==7,tostring(orphan.AssemblyLinearVelocity))
+        end
         assert(math.abs(a.AssemblyLinearVelocity.X-2)<.01,tostring(a.AssemblyLinearVelocity))
         assert(math.abs(b.AssemblyLinearVelocity.X+1)<.01)
         animator:ApplyJointVelocities({l})
         assert(math.abs(a.AssemblyLinearVelocity.X-2)<.01)
+        -- With no known ancestor on either channel the short path is
+        -- still usable, and both contributions have equal specificity.
+        animator:ApplyJointVelocities({detached})
+        assert(math.abs(orphan.AssemblyLinearVelocity.X-.5)<.01)
+        detached.Parent=rig
+        track:SetTargetInstance("Hand",orphan)
+        detached.Parent=nil
+        detached.Part0.AssemblyLinearVelocity=Vector3.zero
+        orphan.AssemblyLinearVelocity=Vector3.zero
+        animator:ApplyJointVelocities({l,detached,r})
+        assert(math.abs(orphan.AssemblyLinearVelocity.X-.5)<.01,tostring(orphan.AssemblyLinearVelocity))
     "#).exec().unwrap();
 }
 
