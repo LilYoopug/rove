@@ -186,23 +186,35 @@ impl Cut {
         if (0..3).any(|i| hi[i] <= lo[i]) {
             return;
         }
-        // A cell wholly inside the ball has constant horizontal area.
-        // Integrate its box moments directly, including signed removals.
-        let far: V = std::array::from_fn(|i| hi[i].max(-lo[i]));
-        if far[0]*far[0] + far[1]*far[1] + far[2]*far[2] <= 1. {
-            let size = sub3(hi, lo);
-            let dv = sign * size[0] * size[1] * size[2];
-            let mid = scale3(add3(lo, hi), 0.5);
-            self.volume += dv;
-            self.moment = add3(self.moment, scale3(mid, dv));
-            if let Some(omega) = self.omega {
-                let [x,y,z] = mid;
-                let [xx,yy,zz] = size.map(|d| d*d/12.);
-                let load = super::disk_load(omega, [xx+x*x, yy+y*y, zz+z*z, x*y, x*z, y*z]);
-                self.load = add3(self.load, scale3(load, dv));
-            }
+        let near = |i: usize| lo[i].max(-hi[i]).max(0.);
+        let reach = 1. - near(0).powi(2) - near(2).powi(2);
+        if reach <= near(1).powi(2) {
             return;
         }
+        let far: V = std::array::from_fn(|i| hi[i].max(-lo[i]));
+        let core = 1. - far[0]*far[0] - far[2]*far[2];
+        if far[1]*far[1] <= core {
+            self.interior(lo, hi, sign);
+            return;
+        }
+        self.boundary(lo, hi, sign, reach, core);
+    }
+
+    fn interior(&mut self, lo: V, hi: V, sign: f64) {
+        let size = sub3(hi, lo);
+        let dv = sign * size[0] * size[1] * size[2];
+        let mid = scale3(add3(lo, hi), 0.5);
+        self.volume += dv;
+        self.moment = add3(self.moment, scale3(mid, dv));
+        if let Some(omega) = self.omega {
+            let [x,y,z] = mid;
+            let [xx,yy,zz] = size.map(|d| d*d/12.);
+            let load = super::disk_load(omega, [xx+x*x, yy+y*y, zz+z*z, x*y, x*z, y*z]);
+            self.load = add3(self.load, scale3(load, dv));
+        }
+    }
+
+    fn boundary(&mut self, lo: V, hi: V, sign: f64, reach: f64, core: f64) {
         // When only one axis is clipped, integrate full disks along it.
         // Volume and both moments are polynomials of degree at most four,
         // so three Gauss points are exact even for a thin vertical bank.
@@ -236,10 +248,6 @@ impl Cut {
             }
             return;
         }
-        let reach = 1. - near(0).powi(2) - near(2).powi(2);
-        if reach <= 0. {
-            return;
-        }
         let bottom = lo[1].max(-reach.sqrt());
         let top = hi[1].min(reach.sqrt());
         if top <= bottom {
@@ -252,7 +260,9 @@ impl Cut {
         cuts[0] = bottom;
         let mut count = 1;
         for x in [lo[0], 0., hi[0]] {
+            if x == 0. && (lo[0] > 0. || hi[0] < 0.) { continue; }
             for z in [lo[2], 0., hi[2]] {
+                if z == 0. && (lo[2] > 0. || hi[2] < 0.) { continue; }
                 let rr = 1. - x * x - z * z;
                 if rr <= 0. || rr == 1. {
                     continue;
@@ -270,7 +280,13 @@ impl Cut {
         cuts[1..count].sort_unstable_by(f64::total_cmp);
         for pair in cuts[..=count].windows(2) {
             if pair[0] < pair[1] {
-                self.band(lo, hi, pair[0], pair[1], sign);
+                // Each band ends at a corner crossing. If its midpoint
+                // covers the far corner the entire band is a box.
+                if ((pair[0] + pair[1]) * 0.5).powi(2) < core {
+                    self.interior([lo[0],pair[0],lo[2]], [hi[0],pair[1],hi[2]], sign);
+                } else {
+                    self.band(lo, hi, pair[0], pair[1], sign);
+                }
             }
         }
     }
@@ -322,6 +338,23 @@ impl Cut {
             submerged: false,
         }
     }
+}
+
+#[test]
+fn spherical_boundary_cells_preserve_moments_when_split_and_drained() {
+    let omega = [0.5, -2., 1.];
+    let lo = [0.2, -1., 0.1];
+    let hi = [0.6, 1., 0.5];
+    let mut whole = Cut {omega:Some(omega), ..Default::default()};
+    whole.add([0.;3], 1., lo, hi, 1.);
+    let mut split = Cut {omega:Some(omega), ..Default::default()};
+    split.add([0.;3], 1., lo, [0.6,0.25,0.5], 1.);
+    split.add([0.;3], 1., [0.2,-0.25,0.1], hi, 1.);
+    split.add([0.;3], 1., [0.2,-0.25,0.1], [0.6,0.25,0.5], -1.);
+    assert!((whole.volume-split.volume).abs()<1e-12);
+    assert!(length3(sub3(whole.moment,split.moment))<1e-12);
+    assert!(length3(sub3(whole.load,split.load))<1e-12);
+    assert!((whole.slope-split.slope).abs()<1e-12);
 }
 
 #[test]
