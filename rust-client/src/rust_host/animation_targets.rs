@@ -36,13 +36,17 @@ fn resolve<'a>(ctx: &WorldRef, rig: &'a Rig, id: &str, kind: Kind) -> Option<&'a
     None
 }
 
-pub(super) type Branches = HashMap<Rc<str>, Vec<Rc<str>>>;
+pub(super) struct Branches {
+    skeleton: HashMap<Rc<str>, Vec<Rc<str>>>,
+    body: HashMap<Rc<str>, Vec<Rc<str>>>,
+}
 
 pub(super) fn branches(
     ctx: &WorldRef,
     bindings: &HashMap<String, HashMap<String, Vec<Rc<str>>>>,
     faces: &HashMap<String, Vec<Rc<str>>>,
     endpoints: Vec<(Rc<str>, String, String)>,
+    body_parents: &HashMap<String,String>,
 ) -> Option<Box<Branches>> {
     let repeated: HashSet<&str> = bindings.values().flat_map(|m| m.values())
         .filter(|ids| ids.len() > 1).flatten().map(|id| id.as_ref()).collect();
@@ -50,34 +54,55 @@ pub(super) fn branches(
     if repeated.is_empty() && faces.values().all(|ids| ids.len() <= 1) { return None; }
     // Follow actual joint endpoints, not Instance parents: motors may be
     // stored anywhere in the model. Stop at ambiguous incoming links.
-    let mut incoming = HashMap::new();
-    for (_, a, b) in &endpoints {
-        incoming.entry(b.as_str()).and_modify(|prev| {
-            if *prev != Some(a.as_str()) { *prev = None; }
-        }).or_insert(Some(a.as_str()));
-    }
+    let incoming = |body: bool| {
+        let mut incoming = HashMap::new();
+        for (id, a, b) in &endpoints {
+            let a = if body { body_parents.get(id.as_ref()).unwrap_or(a) } else { a };
+            incoming.entry(b.as_str()).and_modify(|prev| {
+                if *prev != Some(a.as_str()) { *prev = None; }
+            }).or_insert(Some(a.as_str()));
+        }
+        incoming
+    };
+    let skeleton = incoming(false);
+    let body = (!body_parents.is_empty()).then(|| incoming(true));
     let w = ctx.borrow();
-    let mut names = HashMap::<&str,Rc<str>>::new();
-    let mut branches = HashMap::new();
+    let mut names = HashMap::<String,Rc<str>>::new();
+    let mut branches = Branches { skeleton: HashMap::new(), body: HashMap::new() };
     let joints = endpoints.iter().filter(|(id,_,_)| repeated.contains(id.as_ref()))
         .map(|(id,a,_)| (id, a.as_str()));
     let heads = repeated_faces.filter_map(|id| {
         let node = w.nodes.get(id)?;
         Some((id, node.parent.as_deref()?.to_owned()))
     }).collect::<Vec<_>>();
-    for (id, a) in joints.chain(heads.iter().map(|(id,head)| (*id,head.as_str()))) {
+    // Include the immediate parent so a body alias cannot be mistaken for
+    // a bone path. Only retain a second path where the two actually differ.
+    let mut path = |a: &str, incoming: &HashMap<&str, Option<&str>>| {
         let mut parents = Vec::new();
         let mut current = a;
         let mut seen = HashSet::new();
-        // Clip paths are bounded at 64 components including the pair.
-        while parents.len() < 62 {
+        while parents.len() < 63 && seen.insert(current) {
+            if let Some(name) = names.get(current) {
+                parents.push(name.clone());
+            } else {
+                let Some(name) = w.nodes.header_name(current) else { break };
+                let name: Rc<str> = name.as_ref().into();
+                names.insert(current.to_owned(),name.clone());
+                parents.push(name);
+            }
             let Some(&Some(parent)) = incoming.get(current) else { break };
-            if !seen.insert(current) || seen.contains(parent) { break; }
-            let Some(name) = w.nodes.header_name(parent) else { break };
-            parents.push(names.entry(parent).or_insert_with(|| Rc::from(name.as_ref())).clone());
             current = parent;
         }
-        branches.insert(id.clone(), parents);
+        parents
+    };
+    for (id, a) in joints.chain(heads.iter().map(|(id,head)| (*id,head.as_str()))) {
+        let parents = path(a, &skeleton);
+        if let Some(body) = &body {
+            let owner = body_parents.get(id.as_ref()).map_or(a,String::as_str);
+            let alternate = path(owner,body);
+            if alternate != parents { branches.body.insert(id.clone(),alternate); }
+        }
+        branches.skeleton.insert(id.clone(), parents);
     }
     Some(Box::new(branches))
 }
@@ -96,7 +121,7 @@ pub(super) fn joints<'a>(
     } else {
         rig.bindings.get(parent)?.get(name)?.as_slice()
     };
-    Some(matching(rig, candidates, &path[..path.len()-2]))
+    Some(matching(rig, candidates, &path[..path.len()-1]))
 }
 
 // Ancestors run outward from the joint, while clip paths run inward.
@@ -112,11 +137,12 @@ pub(super) fn matching<'a, S: AsRef<str>>(
     rig: &'a Rig, candidates: &'a [Rc<str>], prefix: &'a [S],
 ) -> impl Iterator<Item=&'a Rc<str>> {
     let score = move |id: &Rc<str>| {
-        rig.branches.as_ref().and_then(|b| b.get(id))
-            .map_or(Some(0), |ancestors| branch_depth(ancestors, prefix))
+        let branches = rig.branches.as_ref()?;
+        let primary = branch_depth(branches.skeleton.get(id)?, prefix);
+        primary.max(branches.body.get(id).and_then(|p| branch_depth(p,prefix)))
     };
     // Explicit overrides are already resolved to a single target.
-    let disambiguate = candidates.len() > 1 && !prefix.is_empty();
+    let disambiguate = candidates.len() > 1 && prefix.len() > 1;
     let best = disambiguate.then(|| candidates.iter().filter_map(score).max()).flatten();
     candidates.iter().filter(move |id| !disambiguate || best.is_some() && score(id) == best)
 }
@@ -202,7 +228,7 @@ fn current(lua: &Lua, t: &TrackState, name: &str) -> mlua::Result<Option<Rc<str>
                     .filter(|c| matches!(&*c.path,[..,_,n,_] if n.as_ref()==name))
                     .flat_map(|c| {
                         let ids = faces(&t.world, &rig, Some(t), &c.path).unwrap_or_default();
-                        matching(&rig, ids, &c.path[..c.path.len()-3])
+                        matching(&rig, ids, &c.path[..c.path.len()-2])
                     }),
             );
         for id in matches {
