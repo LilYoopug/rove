@@ -846,6 +846,36 @@ fn welded_cylinder_supports_follow_pitch_and_member_restitution() {
 }
 
 #[test]
+fn pitching_capsule_and_block_exchange_rebound_along_the_clipped_barrel() {
+    run(r#"
+        for _,fixedCapsule in {true,false} do
+            for _,rot in {CFrame.identity,CFrame.Angles(.31,.45,.76)} do
+                local wall,falling=body(0),body(0)
+                local origin=CFrame.new(0,50,0)*rot
+                wall.Anchored=true
+                wall.CFrame=origin*CFrame.new(0,-2,0)
+                falling.CFrame=origin*CFrame.new(0,.125,0)
+                local cap=if fixedCapsule then wall else falling
+                cap.Shape=Enum.PartType.Capsule
+                cap.Size=v(2,6,2)
+                cap.CFrame=cap.CFrame*CFrame.Angles(0,0,math.pi/2)
+                for _,part in {wall,falling} do
+                    part.CanCollide=true
+                    part.CustomPhysicalProperties=PhysicalProperties.new(1,0,.5)
+                end
+                wall.AssemblyAngularVelocity=rot*v(0,0,-2)
+                falling.AssemblyLinearVelocity=rot*v(0,-15,0)
+                step()
+                near(falling.AssemblyLinearVelocity,rot*v(0,7.5,0),"barrel lift")
+                near(falling.AssemblyAngularVelocity,rot*v(0,0,-3),"barrel pitch")
+                falling:Destroy()
+                wall:Destroy()
+            end
+        end
+    "#)
+}
+
+#[test]
 fn falling_box_responds_to_rotating_cylinder_caps_and_sides() {
     run(r#"
         for _,cap in {true,false} do
