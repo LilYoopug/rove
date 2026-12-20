@@ -24,6 +24,17 @@ fn graph_cframe_math_matches_luau() {
         "Color3.fromRGB(15,200,30):Lerp(Color3.new(1,0,0),.3).G",
         "CFrame.Angles(0,.5,0):Lerp(CFrame.new(1,2,3),.5).LookVector.X",
         "CFrame.new(3,4,5):Inverse().Y",
+        "Vector2.xAxis:Angle(-Vector2.yAxis,true)",
+        "Vector2.xAxis:Angle(-Vector2.yAxis)",
+        "Vector3.xAxis:Angle(Vector3.yAxis,-Vector3.zAxis)",
+        "Vector3.new(1,2,3):Angle(Vector3.new(-1,5,2))",
+        "Vector3.zero:Angle(Vector3.one)",
+        "Vector3.new(-2.7,1.3,0):Floor():Abs():Sign().Magnitude",
+        "Vector2.new(-1.2,3.9):Ceil():Max(Vector2.zero).Y",
+        "Vector3.new(2,3,4):Min(Vector3.one,Vector3.xAxis):Max().Magnitude",
+        "if Vector2.one:FuzzyEq(Vector2.new(1.01,1),.01) then 1 else 0",
+        "if Vector3.one:isClose(Vector3.new(1,1,1.01)) then 1 else 0",
+        "if Vector3.one:FuzzyEq(Vector3.new(1,1,1.01),-.01) then 1 else 0",
         "CFrame.Angles(.4,.7,.8):ToObjectSpace(CFrame.new(3,4,5)).X",
         "CFrame.Angles(.4,.7,.8):ToWorldSpace(CFrame.new(3,4,5)).Z",
         "CFrame.new(1,2,3):toObjectSpace():inverse().Y",
@@ -85,6 +96,13 @@ fn vector_graph_inputs_support_components_and_arithmetic() {
         "Stick:Dot()",
         "Move:Dot(Move,1)",
         "Move:Destroy()",
+        "Move:Angle(Move,true)",
+        "Move:Angle(Move,nil)",
+        "Stick:Angle(Move)",
+        "Move:Min(Move,Stick).X",
+        "Tint:Abs().R",
+        "if Stick:FuzzyEq(Stick,1) then 1 else 0",
+        "if Stick:isClose(Stick) then 1 else 0",
         "Move:Lerp(Move,true).X",
         "Move:Inverse().X",
         "CFrame.identity:VectorToWorldSpace(Stick).X",
@@ -299,7 +317,12 @@ fn graph_math_matches_luau() {
 
 pub(super) struct Formula(Vec<Op>);
 enum Space { Frame, Point, Vector }
+enum VectorMethod {
+    Unary(fn(f32) -> f32),
+    Min, Max, Angle, FuzzyEq, IsClose,
+}
 enum Op {
+    VectorCall(VectorMethod, usize),
     Space(Space, bool, usize),
     Frame(FrameCtor, usize),
     Tuple(Tuple),
@@ -629,10 +652,16 @@ impl Parser<'_> {
             ].into_iter().find(|(a,b,_,_)| self.keyword(a) || self.keyword(b))?;
             (kind, invert)
         };
+        let count = self.arguments(depth)?;
+        if inverse && count != 0 { return None; }
+        self.code.push(Op::Space(kind, invert, count));
+        Some(())
+    }
+
+    fn arguments(&mut self, depth: usize) -> Option<usize> {
         self.eat("(").then_some(())?;
         let mut count = 0;
         if !self.eat(")") {
-            if inverse { return None; }
             loop {
                 self.expr(0, depth + 1)?;
                 count += 1;
@@ -640,8 +669,19 @@ impl Parser<'_> {
                 self.eat(",").then_some(())?;
             }
         }
-        self.code.push(Op::Space(kind, invert, count));
-        Some(())
+        Some(count)
+    }
+
+    fn vector_method(&mut self) -> Option<VectorMethod> {
+        use VectorMethod::*;
+        [
+            ("Abs", Unary(f32::abs)),
+            ("Floor", Unary(f32::floor)),
+            ("Ceil", Unary(f32::ceil)),
+            ("Sign", Unary(|x| if x > 0. { 1. } else if x < 0. { -1. } else { 0. })),
+            ("Min", Min), ("Max", Max), ("Angle", Angle),
+            ("FuzzyEq", FuzzyEq), ("isClose", IsClose),
+        ].into_iter().find(|(name, _)| self.keyword(name)).map(|(_, op)| op)
     }
 
     fn expr(&mut self, min: u8, depth: usize) -> Option<()> {
@@ -761,6 +801,10 @@ impl Parser<'_> {
                     Op::Cross
                 } else if self.keyword("Lerp") || self.keyword("lerp") {
                     Op::Interpolate
+                } else if let Some(op) = self.vector_method() {
+                    let count = self.arguments(depth)?;
+                    self.code.push(Op::VectorCall(op, count));
+                    continue;
                 } else {
                     self.space(depth)?;
                     continue;
@@ -927,6 +971,11 @@ impl Formula {
             let value = match op {
                 Op::Local(slot) => stack[*slot].clone(),
                 Op::Tuple(v) => Components(*v),
+                Op::VectorCall(method, count) => {
+                    n = n.checked_sub(*count + 1)?;
+                    let Components(receiver) = &stack[n] else { return None };
+                    receiver.call(method, &stack[n + 1..n + 1 + count])?
+                }
                 Op::Space(kind, invert, count) => {
                     n = n.checked_sub(*count + 1)?;
                     let Frame(source) = &stack[n] else { return None };
@@ -1217,6 +1266,64 @@ impl Kind {
 #[derive(Clone, Copy, PartialEq)]
 struct Tuple(Kind, [f32; 3]);
 impl Tuple {
+    fn call(self, method: &VectorMethod, args: &[Scalar<'_>]) -> Option<Scalar<'static>> {
+        use crate::rust_host::numeric;
+        use Scalar::*;
+        use VectorMethod::*;
+        let Self(kind, mut a) = self;
+        if kind == Kind::Color { return None; }
+        let vector = |arg: &Scalar<'_>| match arg {
+            Components(Tuple(k, v)) if *k == kind => Some(*v),
+            _ => None,
+        };
+        match method {
+            Unary(f) => a = a.map(f),
+            Min | Max => {
+                for arg in args {
+                    let b = vector(arg)?;
+                    for i in 0..kind.len() {
+                        let keep = if matches!(method, Max) { b[i] < a[i] } else { b[i] > a[i] };
+                        if !keep { a[i] = b[i]; }
+                    }
+                }
+            }
+            Angle => {
+                let b = vector(args.first()?)?;
+                let angle = if kind == Kind::V2 {
+                    let signed = match args.get(1) {
+                        None => false,
+                        Some(Bool(s)) => *s,
+                        _ => return None,
+                    };
+                    let xy = |v: [f32; 3]| [v[0] as f64, v[1] as f64];
+                    numeric::angle2(xy(a), xy(b), signed)
+                } else {
+                    let axis = match args.get(1) {
+                        None => None,
+                        Some(v) => Some(vector(v)?),
+                    };
+                    numeric::angle3(a, b, axis)
+                };
+                return angle.is_finite().then_some(Num(angle));
+            }
+            FuzzyEq | IsClose => {
+                let b = vector(args.first()?)?;
+                let eps = match args.get(1) {
+                    Some(Num(e)) => e.abs(),
+                    Some(_) if kind == Kind::V2 => return None,
+                    _ => 1e-5,
+                };
+                if kind == Kind::V2 && (matches!(method, IsClose) || eps > 0.1) {
+                    return None;
+                }
+                return Some(Bool((0..kind.len()).all(|i| {
+                    numeric::fuzzy(a[i] as f64, b[i] as f64, eps)
+                })));
+            }
+        }
+        Some(Components(Self(kind, a)))
+    }
+
     fn decode(value: &Json) -> Option<Self> {
         let (tag, data) = value.as_object()?.iter().next()?;
         let kind = match tag.as_str() {

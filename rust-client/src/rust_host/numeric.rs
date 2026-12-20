@@ -196,8 +196,7 @@ impl UserData for Vector2 {
             } else {
                 false
             };
-            let v = (a.x * b.y - a.y * b.x).atan2(a.x * b.x + a.y * b.y);
-            Ok((if signed { v } else { v.abs() }) as f32 as f64)
+            Ok(angle2([a.x, a.y], [b.x, b.y], signed))
         });
         m.add_function("FuzzyEq", |lua, args: mlua::MultiValue| {
             if args.len() < 2 {
@@ -276,7 +275,27 @@ fn sign(v: f64) -> f64 {
         0.0
     }
 }
-fn fuzzy(a: f64, b: f64, e: f64) -> bool {
+pub(super) fn angle2(a: [f64; 2], b: [f64; 2], signed: bool) -> f64 {
+    let v = (a[0] * b[1] - a[1] * b[0]).atan2(a[0] * b[0] + a[1] * b[1]);
+    (if signed { v } else { v.abs() }) as f32 as f64
+}
+
+pub(super) fn angle3(a: [f32; 3], b: [f32; 3], axis: Option<[f32; 3]>) -> f64 {
+    let c = v3_cross(a, b);
+    let sin = (c.x() * c.x() + c.y() * c.y() + c.z() * c.z()).sqrt();
+    let cos = a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    // The result is a float: Vector3.xAxis:Angle(Vector3.yAxis) is
+    // 1.5707963705062866.
+    let mut angle = (sin as f64).atan2(cos as f64) as f32;
+    if let Some(axis) = axis {
+        if c.x() * axis[0] + c.y() * axis[1] + c.z() * axis[2] < 0.0 {
+            angle = -angle;
+        }
+    }
+    angle as f64
+}
+
+pub(super) fn fuzzy(a: f64, b: f64, e: f64) -> bool {
     let (a, b, e) = (a as f32, b as f32, e as f32);
     a == b || (a - b).abs() <= e * (1.0 + a.abs())
 }
@@ -905,18 +924,7 @@ fn install_vector3(lua: &Lua) -> Result<()> {
         let (a, b) = (v3_arg(lua, &args, 0, "Angle")?, v3_arg(lua, &args, 1, "Angle")?);
         // An explicit nil axis is an error; only a missing one is optional.
         let axis = if args.len() >= 3 { Some(v3_arg(lua, &args, 2, "Angle")?) } else { None };
-        let c = v3_cross(a, b);
-        let sin = (c.x() * c.x() + c.y() * c.y() + c.z() * c.z()).sqrt();
-        let cos = a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-        // The result is a float: Vector3.xAxis:Angle(Vector3.yAxis) is
-        // 1.5707963705062866.
-        let mut angle = (sin as f64).atan2(cos as f64) as f32;
-        if let Some(axis) = axis {
-            if c.x() * axis[0] + c.y() * axis[1] + c.z() * axis[2] < 0.0 {
-                angle = -angle;
-            }
-        }
-        Ok(angle as f64)
+        Ok(angle3(a, b, axis))
     })?)?;
     let fn_fuzzy_eq = named("FuzzyEq", lua.create_function(|lua, args: mlua::MultiValue| {
         let (a, b) = (v3_arg(lua, &args, 0, "FuzzyEq")?, v3_arg(lua, &args, 1, "FuzzyEq")?);
