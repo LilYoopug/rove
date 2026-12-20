@@ -5421,6 +5421,16 @@ mod scene_cache_tests {
                 assert!((loads.mesh_tensor.unwrap()[0][1]-scale*8./27.).abs()<1e-8);
             }
         }
+        let seq=store.view().sequence()+1;
+        let rows=vec![json!({"kind":"set","sequence":seq,"id":"m","fields":{
+            "InitialSize":[6,2,4],"UnscaledVolume":12.,"UnscaledCofm":[0.5,0,0]
+        }})];
+        store.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":rows})).unwrap();
+        sim.observe_scene_actions(&rows);
+        sim.refresh_scene(&store.view(),&parents);
+        let loads=sim.scene.loads(&store.view(),"m",size).unwrap();
+        assert_eq!(loads.mass,48.);
+        assert_eq!(loads.center_offset(),[1.,0.,0.]);
     }
 
     #[test]

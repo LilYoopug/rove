@@ -427,6 +427,25 @@ fn received_primitives_derive_mass_and_follow_received_size_and_density() {
     }
 }
 #[test]
+fn raw_mesh_vectors_drive_mass_center_and_torque() {
+    for shared in [false, true] {
+        let mut p = part("p", 0.);
+        p["class_name"] = json!("MeshPart");
+        p["properties"]["Size"] = json!({"$vector3":[4,2,2]});
+        p["properties"]["InitialSize"] = json!([2,2,2]);
+        p["properties"]["UnscaledVolume"] = json!(4.);
+        p["properties"]["UnscaledCofm"] = json!([0.5,0,0]);
+        p["properties"]["UnscaledVolInertiaDiags"] = json!([1.6,1.6,1.6]);
+        p["properties"]["UnscaledVolInertiaOffDiags"] = json!([0,0,0]);
+        let mut h = Harness::new(shared, vec![p]);
+        let sample = "local p=workspace.p; local t=p:AngularAccelerationToTorque(Vector3.one); return p.Mass,p.CenterOfMass.X,math.round(t.X*10),math.round(t.Y*10)";
+        assert_eq!(h.run(sample), json!([8.,1.,32.,80.]));
+        h.update("p", json!({"UnscaledCofm":[-0.25,0,0],"UnscaledVolInertiaOffDiags":[0.1,0.1,0.1]}));
+        assert_eq!(h.run(sample), json!([8.,-0.5,40.,86.]));
+    }
+}
+
+#[test]
 fn received_mesh_inertia_scales_before_torque_and_impulse() {
     for shared in [false, true] {
         let mut p = part("p", 0.);
