@@ -7864,7 +7864,7 @@ fn solve_dynamic_collisions(
                     if supported {
                         rider.grounded = true;
                         rider.resting_on = Some((index, Some(part)));
-                        physics_walk::ride(rider, deck, top - drop);
+                        physics_walk::ride(rider, deck, top - drop, landing.map_or(0, |hit| hit.4.probe));
                     }
                 }
             }

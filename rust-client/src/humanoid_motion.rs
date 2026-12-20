@@ -364,11 +364,15 @@ pub(crate) struct Floor {
 
 impl Floor {
     pub(crate) fn support_point(self, position: Vec3, root_half: Vec3) -> Vec3 {
-        let (dx, dz) = match self.probe {
+        Self::probe_point(self.probe, position, root_half, self.height)
+    }
+
+    pub(crate) fn probe_point(probe: u8, position: Vec3, root_half: Vec3, height: f64) -> Vec3 {
+        let (dx, dz) = match probe {
             0 => (0., 0.),
             i => floor_corners(root_half)[i as usize - 1],
         };
-        [position[0] + dx, self.height, position[2] + dz]
+        [position[0] + dx, height, position[2] + dz]
     }
 
     fn touchdown_time(self, height: f64, dims: &Dimensions, vy: f64, end_vy: f64, dt: f64) -> f64 {

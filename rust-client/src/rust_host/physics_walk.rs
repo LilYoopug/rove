@@ -60,14 +60,14 @@ impl FloorMotion {
 
 /// Moving bodies are solved after the static walk. Carry their velocity
 /// into the next integration step, including the frame a rider jumps.
-pub(super) fn ride(rider: &mut SimulatedAssembly, platform: &SimulatedAssembly, height: f64) {
+pub(super) fn ride(rider: &mut SimulatedAssembly, platform: &SimulatedAssembly, height: f64, probe: u8) {
+    let point = motion::Floor::probe_point(probe, rider.pos, rider.collision_half(), height);
     let Some(walk) = &mut rider.walk else { return };
     walk.loose = true;
     walk.turn = Turn {
         yaw: platform.ang_vel[1],
         drift: [platform.lin_vel[0], platform.lin_vel[2]],
     };
-    let point = [rider.pos[0], height, rider.pos[2]];
     walk.base = FloorMotion {
         linear: platform.lin_vel,
         angular: platform.ang_vel,
