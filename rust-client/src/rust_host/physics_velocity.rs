@@ -566,19 +566,33 @@ impl Drive {
         if let Some(j) = reaction { extend(j,-other/(inv+other)); }
     }
 
-    // Preview one base tick before reference bodies are bound. The frame
-    // already contains the reference's initial velocity and orientation.
-    pub(super) fn preview_linear(&self, body: &SimulatedAssembly, h: f64) -> [f64; 3] {
-        let relative = sub3(body.lin_vel, self.frame.support_velocity());
-        let (change, _) = self.correction(&self.frame.basis(&body.rot), relative, h / body.mass);
-        add3(body.lin_vel, change)
+    // A reference contributes velocity even when it receives no reaction.
+    fn endpoints(&self, bodies: &[SimulatedAssembly], i: usize, angular: bool)
+        -> Option<([f64; 3], Option<usize>)> {
+        let Some(j) = self.frame.bound_body() else {
+            return Some((self.frame.support_velocity(), None));
+        };
+        if i == j { return None; }
+        let speed = if angular { bodies[j].ang_vel } else { bodies[j].lin_vel };
+        Some((speed, self.frame.reaction_part().map(|_| j)))
     }
 
-    pub(super) fn preview_angular(&self, body: &SimulatedAssembly, h: f64) -> [f64; 3] {
-        let Limit::Magnitude(cap) = self.limit else { return body.ang_vel };
-        let target = add3(self.frame.support_velocity(), mul_mat_vec(&self.frame.basis(&body.rot), self.target));
-        let impulse = body.momentum(sub3(target, body.ang_vel));
-        add3(body.ang_vel, body.spin(align::cap(impulse, cap * h)))
+    pub(super) fn preview_impulse(&self, bodies: &[SimulatedAssembly], i: usize, h: f64,
+        angular: bool) -> Option<(Option<usize>, [f64; 3])> {
+        let (reference, other) = self.endpoints(bodies, i, angular)?;
+        let body = &bodies[i];
+        let basis = self.frame.basis(&body.rot);
+        let impulse = if angular {
+            let Limit::Magnitude(cap) = self.limit else { return None };
+            let target = add3(reference, mul_mat_vec(&basis, self.target));
+            let delta = sub3(target, body.ang_vel);
+            align::cap(physics_angular::drive_impulse(bodies, i, other, delta), cap * h)
+        } else {
+            let sum = body.mass.recip() + other.map_or(0., |j| bodies[j].mass.recip());
+            let (change, _) = self.correction(&basis, sub3(body.lin_vel, reference), h * sum);
+            scale3(change, sum.recip())
+        };
+        Some((other, impulse))
     }
 
     fn correction(
@@ -1581,25 +1595,7 @@ pub(super) fn solve(
             };
             let sample = &mut readings[d.frame.slot].1;
             sample.record([0.; 3], [0.; 3], false);
-            let mut reference = [0.; 3];
-            let mut other = None;
-            if let Some(r) = &d.frame.reference {
-                if let Some((j, _)) = r.motion.bound() {
-                    if j == i {
-                        continue;
-                    }
-                    reference = if angular {
-                        bodies[j].ang_vel
-                    } else {
-                        bodies[j].lin_vel
-                    };
-                    if r.reaction {
-                        other = Some(j);
-                    }
-                } else {
-                    reference = r.velocity;
-                }
-            }
+            let Some((reference, other)) = d.endpoints(bodies, i, angular) else { continue };
             let basis = d.frame.basis(&body.rot);
             if angular {
                 let Limit::Magnitude(max) = d.limit else {
