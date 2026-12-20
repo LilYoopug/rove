@@ -4279,10 +4279,16 @@ fn repeated_constraint_branches_resolve_body_and_bone_paths() {
             link.Attachment1=Instance.new("Attachment",hand)
             local tip=Instance.new("Bone",hand)
             tip.Name="Tip"
-            return link,tip
+            local finger=Instance.new("Part",rig)
+            finger.Name="Finger"
+            local knuckle=Instance.new("AnimationConstraint",finger)
+            knuckle.IsKinematic=true
+            knuckle.Attachment0=Instance.new("Attachment",tip)
+            knuckle.Attachment1=Instance.new("Attachment",finger)
+            return link,tip,knuckle
         end
-        left,a=branch("Left")
-        right,b=branch("Right")
+        left,a,l=branch("Left")
+        right,b,r=branch("Right")
     "#).exec().unwrap();
     let mut data=clip(4.);
     for frame in data["keyframes"].as_array_mut().unwrap() {
@@ -4290,7 +4296,9 @@ fn repeated_constraint_branches_resolve_body_and_bone_paths() {
             pose(&["Left","Limb","Hand"],3.),
             pose(&["Right","Limb","Driver","Hand"],5.),
             pose(&["Left","Limb","Hand","Tip"],7.),
-            pose(&["Right","Limb","Driver","Hand","Tip"],9.)
+            pose(&["Right","Limb","Driver","Hand","Tip"],9.),
+            pose(&["Left","Limb","Hand","Tip","Finger"],11.),
+            pose(&["Right","Limb","Driver","Hand","Finger"],13.)
         ]);
     }
     complete(&lua,"test",data);
@@ -4299,6 +4307,7 @@ fn repeated_constraint_branches_resolve_body_and_bone_paths() {
     lua.load(r#"
         assert(left.Transform.X==3 and right.Transform.X==5,tostring(left.Transform)..":"..tostring(right.Transform))
         assert(a.Transform.X==7 and b.Transform.X==9,tostring(a.Transform)..":"..tostring(b.Transform))
+        assert(l.Transform.X==11 and r.Transform.X==13,tostring(l.Transform)..":"..tostring(r.Transform))
     "#).exec().unwrap();
 }
 
