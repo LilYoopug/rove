@@ -128,6 +128,14 @@ impl Input {
                         .as_array()
                         .filter(|v| v.len() <= MAX_TRIANGLES)
                         .ok_or_else(|| err("Invalid triangle data"))?;
+                    // Snapshot vertices are in the original world frame.
+                    // Convert once per vertex, not once per triangle corner.
+                    let points = geometry::mesh_local_points(
+                        ctx, &self.id, vertices, c["local_scaled"] == true, &self.cf, self.size,
+                    )?;
+                    if points.iter().flatten().any(|v| v.abs() > 1e9) {
+                        return Err(err("Invalid geometry component"));
+                    }
                     let mut out = Vec::with_capacity(triangles.len());
                     for tri in triangles {
                         let Some(ids) = tri.as_array().filter(|v| v.len() == 3) else {
@@ -135,16 +143,10 @@ impl Input {
                         };
                         let mut poly = Vec::with_capacity(3);
                         for idx in ids {
-                            let p = vec3(
-                                idx.as_u64()
-                                    .and_then(|i| vertices.get(i as usize))
-                                    .ok_or_else(|| err("Invalid vertex"))?,
-                            )?;
-                            poly.push(if c["local_scaled"] == true {
-                                std::array::from_fn(|i| p[i] * self.size[i])
-                            } else {
-                                p
-                            });
+                            let p = idx.as_u64()
+                                .and_then(|i| points.get(i as usize))
+                                .ok_or_else(|| err("Invalid vertex"))?;
+                            poly.push(*p);
                         }
                         out.push(poly);
                     }

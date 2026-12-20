@@ -111,9 +111,19 @@ impl History {
                 "__SolidOrigin",
                 "UnscaledVolume",
                 "UnscaledCofm",
+                "UnscaledVolInertiaDiags",
+                "UnscaledVolInertiaOffDiags",
+                "InertiaMigrated",
+                "PhysicalConfigData",
+                "PhysicsData",
+                "AeroMeshData",
+                "FluidFidelityInternal",
                 "UsePartColor",
             ] {
-                if let Some(value) = world::stored_property(ctx, id, key) {
+                if let Some(mut value) = world::stored_property(ctx, id, key) {
+                    if key == "CollisionGeometry" {
+                        geometry::preserve_clone_mesh(ctx, id, &mut value);
+                    }
                     properties.insert(key.into(), value);
                 }
             }
