@@ -96,6 +96,40 @@ pub(super) fn member_contact(
     ))
 }
 
+// Project an interior point onto the nearest ellipsoid boundary. Measure
+// the Lagrange multiplier from its pole at -min_radius² so that points
+// very close to a symmetry plane do not lose their shortest-axis offset.
+fn inside_capsule(p: [f64; 3], r: [f64; 3], barrel: bool) -> ([f64; 3], f64) {
+    let min = r[1];
+    let delta = r.map(|x| (x - min) * (x + min));
+    let project = |shift: f64| -> [f64; 3] {
+        std::array::from_fn(|i| {
+            if p[i] == 0. { 0. } else { p[i] * r[i] / (delta[i] + shift) }
+        })
+    };
+    let mut unit = project(0.);
+    let norm = dot3(unit, unit);
+    if norm <= 1. {
+        // On the medial axis the closest points tie. Choose a radial
+        // direction for the barrel; an axial one would still be inside.
+        let axis = if r[0] == min { 0 } else if barrel { 2 } else { 1 };
+        unit[axis] = (1. - norm).sqrt();
+    } else {
+        let mut lo = 0.;
+        let mut hi = min * min;
+        for _ in 0..256 {
+            let mid = 0.5 * (lo + hi);
+            if mid == lo || mid == hi { break; }
+            let q = project(mid);
+            if dot3(q, q) > 1. { lo = mid; } else { hi = mid; }
+        }
+        unit = project(hi);
+    }
+    let normal = normalize3(std::array::from_fn(|i| unit[i] / r[i]));
+    let gap = std::array::from_fn(|i| p[i] - unit[i] * r[i]);
+    (normal, dot3(gap, normal))
+}
+
 pub(super) fn surface_distance(delta: [f64; 3], rot: &[f64; 9], h: [f64; 3], shape: u8) -> ([f64; 3], f64) {
     if shape == 0 {
         // Ball collision geometry uses the inscribed sphere regardless
@@ -111,22 +145,20 @@ pub(super) fn surface_distance(delta: [f64; 3], rot: &[f64; 9], h: [f64; 3], sha
     if shape == 5 {
         let (cap, span) = geometry::part_mass_properties::capsule_dimensions(scale3(h, 2.));
         let offset = [p[0], p[1] - p[1].clamp(-span, span), p[2]];
-        let mut radial = offset;
         if h[0] != cap || h[2] != cap {
-            let closest = geometry::closest_primitive(offset, [h[0], cap, h[2]], 0).unwrap_or(offset);
-            if closest != offset {
-                let gap = sub3(offset, closest);
-                return (mul_mat_vec(rot, normalize3(gap)), len3(gap));
-            }
-            radial = [offset[0]/h[0], offset[1]/cap, offset[2]/h[2]];
-            let dist = len3(radial);
-            if dist > 1e-10 {
-                let grad = [radial[0]/h[0], radial[1]/cap, radial[2]/h[2]];
-                return (mul_mat_vec(rot, normalize3(grad)), (dist-1.)*dist/len3(grad));
-            }
+            let radii = [h[0], cap, h[2]];
+            let closest = geometry::closest_primitive(offset, radii, 0).unwrap_or(offset);
+            let (normal, gap) = if closest == offset {
+                inside_capsule(offset, radii, span > 0.)
+            } else {
+                // Use the surface gradient even for sub-epsilon separations.
+                let grad = std::array::from_fn(|i| closest[i] / (radii[i] * radii[i]));
+                (normalize3(grad), len3(sub3(offset, closest)))
+            };
+            return (mul_mat_vec(rot, normal), gap);
         }
-        let dist = len3(radial);
-        let n = if dist > 1e-10 { scale3(radial, 1./dist) } else { [1.,0.,0.] };
+        let dist = len3(offset);
+        let n = if dist > 1e-10 { scale3(offset, 1./dist) } else { [1.,0.,0.] };
         return (mul_mat_vec(rot, n), dist - cap);
     }
     if matches!(shape, 3 | 4) {
@@ -160,6 +192,36 @@ pub(super) fn cast_simple(
     limit: f64,
 ) -> Option<(f64, [f64; 3], f64)> {
     cast_sphere(body.pos, radius(body), other, dir, limit)
+}
+
+#[test]
+fn stretched_capsule_contacts_use_the_nearest_exit_even_on_the_axis() {
+    let half = [3., 5., 1.];
+    let (normal, gap) = surface_distance([0.; 3], &IDENTITY_ROT, half, 5);
+    assert_eq!(gap, -1.);
+    assert_eq!(normal, [0., 0., 1.]);
+    // At x=1 on the major axis, the nearest point is on the side,
+    // not the tip at x=3. Either sign of z is an equally short exit.
+    let p = [1., 2., 0.];
+    let (normal, gap) = surface_distance(p, &IDENTITY_ROT, half, 5);
+    let q = sub3(p, scale3(normal, gap));
+    assert!((q[0]-1.125).abs()<1e-10 && q[1]==2. && (q[2].abs()-0.859375_f64.sqrt()).abs()<1e-10,
+        "{q:?} {normal:?} {gap}");
+    for (q, gradient) in [
+        ([1.8, 1., 0.8], [0.2, 0., 0.8]),
+        ([1.8, -4.48, 0.64], [0.2, -0.48, 0.64]),
+        ([0., 5., 0.], [0., 1., 0.]),
+    ] {
+        let n = normalize3(gradient);
+        for depth in [-0.15, 0., 0.15] {
+            let p = sub3(q, scale3(n, depth));
+            let (normal, gap) = surface_distance(p, &IDENTITY_ROT, half, 5);
+            assert!(len3(sub3(normal, n)) < 1e-8 && (gap+depth).abs() < 1e-8,
+                "{p:?} {normal:?} {gap}");
+        }
+    }
+    let (n, d) = surface_distance([0.;3], &IDENTITY_ROT, [3.,1.,2.], 5);
+    assert_eq!((n, d), ([0.,1.,0.], -1.));
 }
 
 #[test]
