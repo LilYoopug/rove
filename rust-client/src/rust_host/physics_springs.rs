@@ -83,7 +83,7 @@ pub(super) fn impact(
             return Some(hit);
         }
     }
-    rod::extension(delta, speed, max_length, 0., h)
+    rod::endpoint_extension(p, q, speed, max_length, 0., h)
 }
 
 // A positive minimum excludes a sphere in relative space. Both ends of
