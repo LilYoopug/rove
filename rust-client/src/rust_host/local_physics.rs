@@ -5937,7 +5937,7 @@ fn run_simulation(
     let mut bouncing_rails = Vec::new();
     let mut spring_stops = Vec::new();
     let mut angular_limits = Vec::new();
-    let mut line_loads = HashMap::<usize, AppliedLoad>::default();
+    let mut joint_forces = HashMap::<usize, AppliedLoad>::default();
     for (index, mc) in mech_constraints.iter().enumerate() {
         // Constraint impulses must not be overwritten by walking input.
         for i in mc.recipients() {
@@ -5948,20 +5948,41 @@ fn run_simulation(
             }
         }
         if adaptive && clocks[2] > gravity_steps {
-            if let ConstraintKind::Line(line) = mc.kind {
-                // Sampling one second gives force, including inverse-square
-                // attenuation and its cap, without applying an impulse.
-                if let Some((p, q, force)) = line.sample(mc, &assemblies, 1.) {
-                    let mut add = |ep: &ConstraintEndpoint, point, f| {
-                        if let Some(i) = ep.body() {
-                            let load = line_loads.entry(i).or_default();
-                            load.force = add3(load.force, f);
-                            let arm = sub3(point, assemblies[i].center());
-                            load.torque = add3(load.torque, cross3(arm, f));
+            // Probe the shortest regular tick: implicit damping over a
+            // whole frame can hide the peak acceleration of a stiff spring.
+            let h = dt / clocks[2] as f64;
+            let sample = match mc.kind {
+                ConstraintKind::Line(line) => line.sample(mc, &assemblies, 1.),
+                ConstraintKind::Spring { max_force, stiffness, damping, .. }
+                    if max_force > 0. && (stiffness > 0. || damping > 0.) => {
+                    let (p, _, u, ..) = eval_endpoint(&mc.ep0, &assemblies);
+                    let (q, _, v, ..) = eval_endpoint(&mc.ep1, &assemblies);
+                    // spring_impulse returns the impulse on endpoint one.
+                    spring_impulse(mc, &assemblies, h, p, q, u, v)
+                        .map(|impulse| (p, q, scale3(impulse, -1. / h)))
+                }
+                ConstraintKind::Torsion(spring) => {
+                    let impulse = spring.sample(mc, &assemblies, h);
+                    if impulse != [0.; 3] {
+                        for (ep, sign) in [(&mc.ep0, 1.), (&mc.ep1, -1.)] {
+                            if let Some(i) = ep.body() {
+                                let load = joint_forces.entry(i).or_default();
+                                load.torque = add3(load.torque, scale3(impulse, sign / h));
+                            }
                         }
-                    };
-                    add(&mc.ep0, p, force);
-                    if line.reaction { add(&mc.ep1, q, scale3(force, -1.)); }
+                    }
+                    None
+                }
+                _ => None,
+            };
+            if let Some((p, q, force)) = sample.filter(|s| s.2 != [0.; 3]) {
+                for (index, point, f) in [(mc.ep0.body(), p, force),
+                    (mc.ep1.body().filter(|_| mc.reacts()), q, scale3(force, -1.))] {
+                    let Some(i) = index else { continue };
+                    let load = joint_forces.entry(i).or_default();
+                    load.force = add3(load.force, f);
+                    let arm = sub3(point, assemblies[i].center());
+                    load.torque = add3(load.torque, cross3(arm, f));
                 }
             }
         }
@@ -5999,13 +6020,13 @@ fn run_simulation(
             else { MAX_SIMULATED_ASSEMBLIES.pow(2) * substep_count(MAX_AUTO_DT) };
         let cap = (work / count / count).min(MAX_EXPLICIT_BODY_STEPS / count);
         for i in 0..assemblies.len() {
-            let load = line_loads.get(&i).copied().unwrap_or_default();
+            let load = joint_forces.get(&i).copied().unwrap_or_default();
             let steps = clocks[motion_bucket(&assemblies, i, gravity, load)];
             if steps <= cap { regular_steps = regular_steps.max(steps); }
             if regular_steps == clocks[2] { break; }
         }
     }
-    drop(line_loads);
+    drop(joint_forces);
 
     // Split gravity only on passive bodies. Motors and other joint
     // solvers need the full gravitational impulse when budgeting forces.
