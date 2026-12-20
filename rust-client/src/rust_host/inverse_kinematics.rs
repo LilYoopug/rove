@@ -35,6 +35,7 @@ impl Results {
 }
 struct Solved {
     topology: u64,
+    path: Rc<[Rc<str>]>,
     mode: u64,
     rig: Rc<Rig>,
     root: String,
@@ -954,6 +955,10 @@ fn two_hinge_reach(
 }
 
 impl Chain<'_> {
+    fn path(&self) -> impl Iterator<Item = &Rc<str>> {
+        self.root_joint.iter().chain(&self.joints).map(|segment| &segment.link.joint)
+    }
+
     fn constrain(&self, ctx: &WorldRef, rig: &Rig, nodes: &mut [Pose], reach: Option<Point>, pole: Option<Point>) {
         use crate::rust_host::frame_phases::local_physics::Socket;
         if rig.ik_limits.is_empty() { return; }
@@ -1221,8 +1226,12 @@ impl Chain<'_> {
             }
             desired.insert(key.to_string(), frame);
         }
+        // Keep the usual unchanged chain allocation-free across frames.
+        let path = prev.filter(|s| self.path().eq(s.path.iter()))
+            .map_or_else(|| self.path().cloned().collect(), |s| s.path.clone());
         Some(Solved {
             topology: ctx.borrow().joint_topology_revision,
+            path,
             mode,
             rig,
             root: self.root,
@@ -1364,18 +1373,24 @@ fn query(
     });
     if let Some(rig) = rig {
         let prior = store.animation_poses.ik.controls.get(id).filter(|p| {
-            Rc::ptr_eq(&p.rig, &rig)
-                && p.topology == ctx.borrow().joint_topology_revision
-                && truth(ctx, id, "Enabled")
+            truth(ctx, id, "Enabled")
                 && reference(ctx, id, "ChainRoot").as_deref() == Some(&*p.root)
                 && reference(ctx, id, "EndEffector").as_deref() == Some(&*p.end)
                 && reference(ctx, id, "Target").as_deref() == Some(&*p.target)
         });
-        if let Some(s) = prior {
+        if let Some(s) = prior.filter(|s| Rc::ptr_eq(&s.rig, &rig)
+            && s.topology == ctx.borrow().joint_topology_revision) {
             return answer(lua, &query, index, Some(s));
         }
         let mut pose = Poses::new();
         if let Some(chain) = resolve(ctx, id, &rig, &store, &pose) {
+            // A world topology change or a rig rebuild need not touch this
+            // control. Resolution checks the live links and rigid mounts,
+            // but its nodes use the pre-IK rest pose, not the last solution.
+            if let Some(s) = prior.filter(|s| s.nodes.len() == chain.nodes.len()
+                && s.rig.model == rig.model && chain.path().eq(s.path.iter())) {
+                return answer(lua, &query, index, Some(s));
+            }
             if !matches!(query, Query::Raw | Query::Smoothed) {
                 let nodes = if part_pose(ctx, &chain.target, &rig, &store, &pose).is_some() {
                     &chain.nodes[..]
