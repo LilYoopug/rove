@@ -285,7 +285,7 @@ impl Socket {
             let axis = col0(&ra);
             let speed = dot3(sub3(b.spin,a.spin),axis);
             let (delta,cap) = drive.request(speed,h,&ra,&rb);
-            (axis,speed+delta,cap)
+            (speed+delta,cap)
         });
         let unit = [[1.,0.,0.],[0.,1.,0.],[0.,0.,1.]];
         if self.friction>0. && h>0. {
@@ -300,17 +300,6 @@ impl Socket {
         // angular and point rows together, spending friction only once.
         let sum = a.inv_mass+b.inv_mass;
         for _ in 0..16 {
-            if let Some((axis,target,cap)) = request {
-                let inverse = dot3(axis,add3(a.response(axis),b.response(axis)));
-                if cap>0. && inverse>0. {
-                    let speed = dot3(sub3(b.spin,a.spin),axis);
-                    let next = (applied+(target-speed)/inverse).clamp(-cap,cap);
-                    let j = scale3(axis,next-applied);
-                    a.spin = sub3(a.spin,a.response(j));
-                    b.spin = add3(b.spin,b.response(j));
-                    applied = next;
-                }
-            }
             if self.universal {
                 let (axis, error) = universal_bend(&a.frame(), &b.frame(), sub3(b.spin, a.spin));
                 Self::owned_stop(&mut a,&mut b,axis,error,AngularStop::Locked,0.);
@@ -322,6 +311,23 @@ impl Socket {
                     let tangent = cross3(col0(&a.frame()),axis);
                     if !self.universal {
                         owned_lock_swing(&mut a, &mut b, axis, tangent);
+                        if let Some((target, cap)) = request.filter(|&(_, cap)| cap > 0.) {
+                            // Drive only the remaining axial freedom. The transverse
+                            // impulse is a hinge reaction, not part of motor torque.
+                            let n = col0(&a.frame());
+                            let speed = dot3(sub3(b.spin, a.spin), n);
+                            let matrix = unit.map(|v| add3(a.response(v), b.response(v)));
+                            if let Ok(push) = geometry::assembly_inertia::solve(matrix, n) {
+                                let inertia = dot3(n, push);
+                                if inertia > 0. {
+                                    let next = (applied + (target - speed) * inertia).clamp(-cap, cap);
+                                    let j = scale3(push, (next - applied) / inertia);
+                                    a.spin = sub3(a.spin, a.response(j));
+                                    b.spin = add3(b.spin, b.response(j));
+                                    applied = next;
+                                }
+                            }
+                        }
                     }
                 } else if max<std::f64::consts::PI && angle>=max-1e-7 {
                     let error = (angle-max).max(0.);
@@ -872,6 +878,35 @@ fn perpendicular(mc: &MechanicalConstraintSpec, bodies: &mut [SimulatedAssembly]
     let (_, b, _, wb, ..) = eval_endpoint(&mc.ep1, bodies);
     let (axis, error) = universal_bend(&a, &b, sub3(wb, wa));
     Socket::correct(mc, bodies, axis, error, None);
+}
+
+#[test]
+fn owned_oblique_hinge_drive_respects_speed_and_axial_torque() {
+    let s = std::f64::consts::FRAC_1_SQRT_2;
+    let rotation = [s, -s, 0., s, s, 0., 0., 0., 1.];
+    for reverse in [false, true] {
+        for (torque, acceleration, expected) in [(600., 600., 4.), (60., 600., 1.6), (600., 120., 2.)] {
+            let mut body = PartFrame {
+                id: 1, position: [0.; 3], linear: [0.; 3], rotation, angular: [0.; 3],
+            };
+            // Axial inertia is (1 + 1/4)/2, so one unit of motor impulse
+            // gives 1.6 rad/s after the sideways reaction is accounted for.
+            let inertia = JointInertia { diagonal: [1., 4., 3.], wedge: None };
+            let fixed = End::fixed([0.; 3], IDENTITY_ROT, [0.; 3], [0.; 3]);
+            let moving = End::moving(&mut body, 1., inertia, [0.; 3], transpose_mat(&rotation));
+            let (a, b) = if reverse { (moving, fixed) } else { (fixed, moving) };
+            let drive = HingeSpin::received(true, 1, |key| match key {
+                "MotorMaxTorque" => Some(json!(torque)),
+                "MotorMaxAcceleration" => Some(json!(acceleration)),
+                "AngularVelocity" => Some(json!(4.)),
+                _ => None,
+            });
+            Socket::hinge(&drive).solve_owned(a, b, 1. / 60., Some(&drive));
+            let speed = if reverse { -expected } else { expected };
+            assert!(len3(sub3(body.angular, [speed, 0., 0.])) < 1e-8,
+                "reversed={reverse} torque={torque} spin={:?}", body.angular);
+        }
+    }
 }
 
 #[test]
