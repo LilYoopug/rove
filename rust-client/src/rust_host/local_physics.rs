@@ -7511,10 +7511,10 @@ fn solve_dynamic_collisions(
                     if deck.humanoid_id.is_some()
                         || !spin::walker_bounds(deck, blocks.shapes.bounds(d, deck)).overlaps(&path, 0.)
                         || resolved_walkers.contains(&(d, r))
-                        || blocks.shapes.landing(rider, deck, d, no_collide, blocks.substep).is_some() {
+                        || blocks.shapes.landing(ctx, rider, deck, d, no_collide, blocks.substep).is_some() {
                         continue;
                     }
-                    let Some(hit) = blocks.shapes.body_hit_since(rider, deck, d, no_collide, row.since, blocks.substep) else { continue };
+                    let Some(hit) = blocks.shapes.body_hit_since(ctx, rider, deck, d, no_collide, row.since, blocks.substep) else { continue };
                     if hit.time < elapsed || hit.time >= 1. { continue; }
                     if row.next.is_some_and(|(_, old)| (old.time - hit.time).abs() <= 1e-8) {
                         row.simultaneous.push((deck_rank, hit));
@@ -7623,12 +7623,12 @@ fn solve_dynamic_collisions(
             if let Some((r, d)) = walker {
                 if resolved_walkers.binary_search(&(d,r)).is_ok() { continue; }
                 let rider = &assemblies[r];
-                if let Some(hit) = blocks.shapes.landing(rider, &assemblies[d], d, no_collide, blocks.substep) {
+                if let Some(hit) = blocks.shapes.landing(ctx, rider, &assemblies[d], d, no_collide, blocks.substep) {
                     if hit.time > 1e-7 && order.len() > 2 {
                         let path = rider.contact_bounds().swept(sub3(rider.step_start, rider.pos));
                         let earlier = blocks.nearby_from(order, path, 0).any(|(_, &k)| {
                             k != d && assemblies[k].humanoid_id.is_none()
-                                && blocks.shapes.landing(rider, &assemblies[k], k, no_collide, blocks.substep)
+                                && blocks.shapes.landing(ctx, rider, &assemblies[k], k, no_collide, blocks.substep)
                                     .is_some_and(|other| other.time + 1e-7 < hit.time)
                         });
                         if earlier { continue; }
@@ -7638,7 +7638,7 @@ fn solve_dynamic_collisions(
                     } else {
                         (hit.bounds, rider.contact_bounds(), hit.member, 0, hit, 1.)
                     });
-                } else if let Some(hit) = blocks.shapes.moving_body_hit(rider, &assemblies[d], d, no_collide, blocks.substep) {
+                } else if let Some(hit) = blocks.shapes.moving_body_hit(ctx, rider, &assemblies[d], d, no_collide, blocks.substep) {
                     // The root of a welded ceiling can sit above a later
                     // obstruction. Compare member impacts before dispatch.
                     if hit.time > 1e-7 && order.len() > 2 && rider.pos != rider.step_start {
@@ -7646,7 +7646,7 @@ fn solve_dynamic_collisions(
                             .swept(sub3(rider.step_start, rider.pos));
                         if blocks.nearby_from(order, path, 0).any(|(_, &k)| {
                             k != d && assemblies[k].humanoid_id.is_none()
-                                && blocks.shapes.moving_body_hit(rider, &assemblies[k], k, no_collide, blocks.substep)
+                                && blocks.shapes.moving_body_hit(ctx, rider, &assemblies[k], k, no_collide, blocks.substep)
                                     .is_some_and(|other| other.time + 1e-7 < hit.time)
                         }) { continue; }
                     }
@@ -7726,7 +7726,7 @@ fn solve_dynamic_collisions(
                 blocks.moved(rb, j, b);
                 continue;
             }
-            if !linked && landing.is_none() && !precise::dynamic(a,b) {
+            if !linked && landing.is_none() && !precise::dynamic(ctx,a,b) {
                 continue;
             }
 
@@ -7869,7 +7869,7 @@ fn solve_dynamic_collisions(
                         rider.grounded = true;
                         rider.resting_on = Some((index, Some(part)));
                         let probe = support_probe.or_else(|| {
-                            if deck.ang_vel == [0.; 3] { None } else { compound::resting_probe(rider, deck, part) }
+                            if deck.ang_vel == [0.; 3] { None } else { compound::resting_probe(ctx, rider, deck, part) }
                         });
                         physics_walk::ride(rider, deck, top - drop, probe.unwrap_or(0));
                     }

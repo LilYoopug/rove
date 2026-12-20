@@ -401,8 +401,10 @@ pub(super) fn piece(b: &SimulatedAssembly, index: usize) -> Solid {
 // The walker box includes the standing clearance below the root. Preserve
 // that support volume, but reject empty corners of a moving part's bounds
 // before publishing a touch or applying a separation impulse.
-fn walker_overlap(rider: &SimulatedAssembly, part: Solid) -> bool {
-    if oriented(part.shape as u8, &part.rotation) == 1 { return true; }
+fn walker_overlap(ctx: &world::WorldRef, rider: &SimulatedAssembly, deck: &SimulatedAssembly, member: usize) -> bool {
+    let part = piece(deck, member);
+    let mesh = deck.local_geometry(ctx, deck.contact_id(member).0);
+    if mesh.is_none() && oriented(part.shape as u8, &part.rotation) == 1 { return true; }
     let bounds = rider.contact_bounds();
     let body = Solid {
         position: scale3(add3(bounds.min, bounds.max), 0.5),
@@ -410,15 +412,18 @@ fn walker_overlap(rider: &SimulatedAssembly, part: Solid) -> bool {
         rotation: IDENTITY_ROT,
         shape: 1,
     };
+    if let Some((_, mesh)) = mesh {
+        return mesh.overlaps(&relative_to(&part, &body)).unwrap_or(false);
+    }
     geometry::primitives_overlap(&body, &part).unwrap_or(true)
 }
 
-pub(super) fn pair(a: &SimulatedAssembly, i: usize, b: &SimulatedAssembly, j: usize) -> bool {
+pub(super) fn pair(ctx: &world::WorldRef, a: &SimulatedAssembly, i: usize, b: &SimulatedAssembly, j: usize) -> bool {
     if a.walk.is_some() && b.humanoid_id.is_none() {
-        return walker_overlap(a, piece(b, j));
+        return walker_overlap(ctx, a, b, j);
     }
     if b.walk.is_some() && a.humanoid_id.is_none() {
-        return walker_overlap(b, piece(a, i));
+        return walker_overlap(ctx, b, a, i);
     }
     a.humanoid_id.is_some()
         || b.humanoid_id.is_some()
@@ -439,9 +444,9 @@ pub(super) fn touches(
         .and_then(|(pa, pb)| geometry::primitives_overlap(&pa, &pb))
         .unwrap_or(true)
 }
-pub(super) fn dynamic(a: &SimulatedAssembly, b: &SimulatedAssembly) -> bool {
+pub(super) fn dynamic(ctx: &world::WorldRef, a: &SimulatedAssembly, b: &SimulatedAssembly) -> bool {
     if a.walk.is_some() || b.walk.is_some() {
-        return pair(a, 0, b, 0);
+        return pair(ctx, a, 0, b, 0);
     }
     if a.humanoid_id.is_some()
         || b.humanoid_id.is_some()

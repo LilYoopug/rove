@@ -246,8 +246,8 @@ pub(super) struct WalkerImpact {
 /// Advance by the gap divided by a bound on closing speed. Unlike a chord
 /// cast this also finds a beam that swings through and exits in one step.
 pub(super) fn walker_impact(body: &SimulatedAssembly, member: MemberView<'_>, rider: &SimulatedAssembly,
+    mesh: Option<&geometry::FixedGeometry>,
     radius: f64, height: f64, since: f64) -> Option<WalkerImpact> {
-    use crate::collision_world::{Collider, ShapeKind};
     let path = body.arcs.as_ref()?;
     let last = path.last()?;
     let duration = last.start + last.duration;
@@ -264,12 +264,20 @@ pub(super) fn walker_impact(body: &SimulatedAssembly, member: MemberView<'_>, ri
         if t >= step.duration { continue; }
         for _ in 0..64 {
             let (pose, angular) = flight.sample(t, &mut cursor);
-            let shape = Collider::new(ShapeKind::of("Part", Some(pose.shape)), pose.position,
-                pose.rotation, pose.size, false)?;
             let elapsed = step.start + t;
             let bottom = add3(base, scale3(velocity, elapsed));
             let reach = radius + speed * (step.duration - t) + 1e-6;
-            let Some((normal, depth, y)) = shape.axis_contact(bottom, height, reach) else { break };
+            let mut area = Aabb3::from_center_extents(bottom, [reach; 3]);
+            area.max[1] += height;
+            let mut closest = None;
+            physics_walk::moving_shapes(pose, mesh, area, |shape| {
+                if let Some(hit) = shape.axis_contact(bottom, height, reach) {
+                    if closest.is_none_or(|(_, depth, _)| hit.1 > depth) {
+                        closest = Some(hit);
+                    }
+                }
+            });
+            let Some((normal, depth, y)) = closest else { break };
             let gap = reach - depth - radius;
             if gap <= 1e-6 {
                 let point = sub3([bottom[0], y, bottom[2]], scale3(normal, radius));
