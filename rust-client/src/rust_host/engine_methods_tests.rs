@@ -2053,6 +2053,48 @@ fn workspace_joint_selection_is_atomic_scoped_and_plugin_only() -> Result<()> {
 }
 
 #[test]
+fn outsider_operations_stay_in_workspace_and_keep_attachment_constraints() -> Result<()> {
+    let (lua, _world) = setup()?;
+    lua.load(r#"
+        local function block(parent,x)
+            local part=Instance.new("Part",parent)
+            part.Size=p(2,2,2)
+            part.Position=p(x,0,0)
+            return part
+        end
+        local function weld(a,b)
+            local j=Instance.new("WeldConstraint",a)
+            j.Part0,j.Part1=a,b
+            return j
+        end
+        local wm=Instance.new("WorldModel",workspace)
+        local inner,peer=block(wm,0),block(wm,2)
+        local outside=block(workspace,2)
+        local nested=weld(inner,peer)
+        workspace:JoinToOutsiders({inner},Enum.JointCreationMode.All)
+        assert(not inner:FindFirstChildOfClass("Weld"),"cross-world weld")
+        workspace:UnjoinFromOutsiders({inner})
+        assert(nested.Parent==inner,"removed nested weld")
+        local a,b=block(workspace,0),block(workspace,-2)
+        local keep=weld(a,b)
+        local spring=Instance.new("SpringConstraint",a)
+        spring.Attachment0=Instance.new("Attachment",a)
+        spring.Attachment1=Instance.new("Attachment",outside)
+        local mask=Instance.new("NoCollisionConstraint",a)
+        mask.Part0,mask.Part1=a,outside
+        local items={a,b,inner}
+        workspace:JoinToOutsiders(items,Enum.JointCreationMode.All)
+        workspace:JoinToOutsiders(items,Enum.JointCreationMode.All)
+        local joint=a:FindFirstChildOfClass("Weld")
+        assert(joint and joint.Part1==outside)
+        assert(not inner:FindFirstChildOfClass("Weld"))
+        workspace:UnjoinFromOutsiders(items)
+        assert(not joint.Parent and not a:FindFirstChildOfClass("Weld"))
+        assert(keep.Parent==a and spring.Parent==a and mask.Parent==a and nested.Parent==inner)
+    "#).exec()
+}
+
+#[test]
 fn outsider_welds_and_preservation_check_occupied_shapes() -> Result<()> {
     let (lua, _world) = setup()?;
     lua.load(r#"
