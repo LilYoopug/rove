@@ -90,6 +90,7 @@ struct InputState {
     last_type: String,
     preferred: String,
     mouse: [f32; 2],
+    mouse_inset: [f32; 2],
     frame_delta: [f32; 2],
     mouse_motion_pending: bool,
     pointer_clock: Option<Instant>,
@@ -113,6 +114,7 @@ struct InputState {
     recording_events: Vec<Json>,
     recording_bytes: usize,
     recording_initial_mouse: [f32; 2],
+    recording_initial_inset: [f32; 2],
     additional_lua_state: String,
     recording_last_error: String,
     playback_events: Vec<Json>,
@@ -1055,6 +1057,29 @@ fn dispatch_batch(lua:&Lua,ctx:&WorldRef,action:&Json,synthetic:bool,record:bool
                 return Err(mlua::Error::RuntimeError(
                     "input must begin before change or end".into(),
                 ));
+            }
+            if matches!(input_type.as_str(), "MouseButton1" | "MouseButton2" | "MouseButton3" | "MouseMovement" | "MouseWheel") {
+                // Paired samples establish the screen-to-viewport offset.
+                // Button releases and focus cancellation may omit both points.
+                let screen = event.get("mouse_location");
+                let bounded = |v: f32| v.clamp(f32::MIN, f32::MAX);
+                if let Some(point) = event.get("position") {
+                    let xy = [0, 1].map(|i| point[i].as_f64().unwrap() as f32);
+                    if let Some(loc) = screen {
+                        s.mouse_inset = [0, 1].map(|i| bounded(loc[i].as_f64().unwrap() as f32 - xy[i]));
+                    } else {
+                        event["mouse_location"] = json!([0, 1].map(|i| bounded(xy[i] + s.mouse_inset[i])));
+                    }
+                } else {
+                    let xy = [0, 1].map(|i| {
+                        let raw = screen.map_or(s.mouse[i], |loc| loc[i].as_f64().unwrap() as f32);
+                        bounded(raw - s.mouse_inset[i])
+                    });
+                    let steps = if input_type == "MouseWheel" {
+                        event["delta"][2].as_f64().unwrap_or_default()
+                    } else { 0.0 };
+                    event["position"] = json!([xy[0], xy[1], steps]);
+                }
             }
             let mut touch_position=None;
             if input_type=="Touch" {
@@ -2315,7 +2340,8 @@ fn recording_document(lua: &Lua) -> mlua::Result<Json> {
         .unwrap_or(state.recording_duration);
     Ok(
         json!({"format":"rove.virtual-input","version":1,"duration":duration,"additionalLuaState":state.additional_lua_state,
-        "initialMousePosition":state.recording_initial_mouse,"events":state.recording_events}),
+        "initialMousePosition":state.recording_initial_mouse,"initialMouseInset":state.recording_initial_inset,
+        "events":state.recording_events}),
     )
 }
 fn record_input_events(lua: &Lua, events: &[Json]) -> mlua::Result<()> {
@@ -2381,7 +2407,7 @@ fn validate_tape(
     lua: &Lua,
     ctx: &WorldRef,
     content: &str,
-) -> mlua::Result<(Vec<Json>, f64, String, [f32; 2])> {
+) -> mlua::Result<(Vec<Json>, f64, String, [f32; 2], [f32; 2])> {
     if content.len() > MAX_TAPE_BYTES {
         return Err(mlua::Error::RuntimeError("recording exceeds 2 MiB".into()));
     }
@@ -2406,6 +2432,11 @@ fn validate_tape(
         .ok_or_else(|| mlua::Error::RuntimeError("recording additionalLuaState is invalid".into()))?
         .to_owned();
     let mut initial_mouse = [0.0f32; 2];
+    let mut initial_inset = [0.0f32; 2];
+    if let Some(inset) = doc.get("initialMouseInset") {
+        check_vector(inset, 2, "initialMouseInset")?;
+        initial_inset = [0, 1].map(|i| inset[i].as_f64().unwrap() as f32);
+    }
     if let Some(mouse) = doc.get("initialMousePosition") {
         let items = mouse.as_array().filter(|a| a.len() == 2).ok_or_else(|| {
             mlua::Error::RuntimeError("recording initial mouse position is invalid".into())
@@ -2505,7 +2536,7 @@ fn validate_tape(
         }
         validated.push(event.clone());
     }
-    Ok((validated, duration, additional, initial_mouse))
+    Ok((validated, duration, additional, initial_mouse, initial_inset))
 }
 
 fn validate_vim_tape_args(method: &str, args: &[Json]) -> mlua::Result<()> {
@@ -2655,7 +2686,7 @@ fn validate_recorded_input(lua: &Lua, event: &Json) -> mlua::Result<()> {
 }
 
 fn start_playback(lua: &Lua, ctx: &WorldRef, content: &str) -> mlua::Result<()> {
-    let (events, duration, additional, initial_mouse) = validate_tape(lua, ctx, content)?;
+    let (events, duration, additional, initial_mouse, initial_inset) = validate_tape(lua, ctx, content)?;
     let state = state(lua)?;
     let mut state = state.borrow_mut();
     if state.recording_started.is_some() || state.playback_started_at.is_some() {
@@ -2668,6 +2699,7 @@ fn start_playback(lua: &Lua, ctx: &WorldRef, content: &str) -> mlua::Result<()> 
     state.playback_cursor = 0;
     state.playback_additional_state = additional;
     state.mouse = initial_mouse;
+    state.mouse_inset = initial_inset;
     state.playback_last_error.clear();
     state.playback_owned_gui_pointer = None;
     state.playback_started_at = Some(Instant::now());
@@ -3342,6 +3374,7 @@ fn virtual_tape_method(
             state.recording_duration = 0.;
             state.recording_last_error.clear();
             state.recording_initial_mouse = state.mouse;
+            state.recording_initial_inset = state.mouse_inset;
             state.recording_started = Some(Instant::now());
         }
         "StopRecording" => {
