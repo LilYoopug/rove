@@ -482,10 +482,8 @@ pub(super) fn mesh_patch(
     let mut sum = [0.; 3];
     for triangle in triangles {
         let local = triangle.map(|v| sub3(v, origin));
-        if local.iter().any(|&v| dot3(v, n).abs() > tolerance) {
-            continue;
-        }
         if part.shape == 2 {
+            if local.iter().any(|&v| dot3(v, n).abs() > tolerance) { continue; }
             if let Some((center, weight)) =
                 poly::disc_patch([0.; 3], half[1].min(half[2]), n, &local)
             {
@@ -504,6 +502,9 @@ pub(super) fn mesh_patch(
         for &(axis, limit) in &planes[..sides] {
             count = clip(&mut poly, count, axis, limit);
         }
+        // Test coplanarity on the actual footprint. A tiny rotation error at
+        // a distant triangle corner can exceed the tolerance outside the box.
+        if poly[..count].iter().any(|&v| dot3(v, n).abs() > tolerance) { continue; }
         for i in 2..count {
             let (a, b, c) = (poly[0], poly[i - 1], poly[i]);
             let weight = 0.5 * dot3(n, cross3(sub3(b, a), sub3(c, a))).abs();

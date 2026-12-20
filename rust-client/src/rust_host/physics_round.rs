@@ -2433,8 +2433,15 @@ fn mesh_rebound(
     ctx: &world::WorldRef, body: &mut SimulatedAssembly, colliders: Colliders<'_>,
     surfaces: &[SurfaceProps], first: Patch, ties: &[Patch],
 ) -> Option<Support> {
-    if body.horizontal_drive || body.humanoid_id.is_some() || ties.is_empty() { return None; }
+    if body.horizontal_drive || body.humanoid_id.is_some() { return None; }
     let n = normalize3(first.2.normal);
+    // Even one pitching surface has different normal speeds at opposite edges.
+    // Keep uniform single contacts on the cheap path without building patches.
+    if ties.is_empty() {
+        let floor = colliders.get(first.1);
+        let spin = read_vec3_prop(ctx, &floor.id, "AssemblyAngularVelocity").unwrap_or_default();
+        if len3(cross3(spin, n)) <= 1e-8 { return None; }
+    }
     let mut patches = Vec::with_capacity(1 + ties.len());
     body.ensure_inertia(ctx);
     let center = body.center();

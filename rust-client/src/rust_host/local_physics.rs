@@ -19062,6 +19062,46 @@ mod tests {
     }
 
     #[test]
+    fn single_pitch_mesh_rebound_tracks_normal_velocity_across_the_face() {
+        let (lua, _, _) = setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=0
+            local function block(size,baked)
+                local model=Instance.new("Model")
+                local p=Instance.new("Part",model)
+                p.Size=size
+                if baked then p=game:GetService("GeometryService"):BakeToMeshAsync(model) end
+                p.CustomPhysicalProperties=PhysicalProperties.new(1,0,.5)
+                p.Parent=workspace
+                return p
+            end
+            for i,case in {{true,false},{true,true},{false,true}} do
+                for j,rot in {CFrame.identity,CFrame.Angles(0,.42,0),CFrame.Angles(0,0,math.pi/2),CFrame.Angles(.31,.45,.76)} do
+                    for _,rate in {-3,3} do
+                        local origin=CFrame.new(0,50,0)*rot
+                        local floor=block(Vector3.new(8,2,8),case[2])
+                        floor.Anchored=true
+                        floor.CFrame=origin*CFrame.new(0,-2,0)
+                        local cube=block(Vector3.one*2,case[1])
+                        cube.Anchored=false
+                        cube.CFrame=origin*CFrame.new(0,.125,0)
+                        floor.AssemblyAngularVelocity=rot*Vector3.zAxis*rate
+                        cube.AssemblyLinearVelocity=rot*Vector3.yAxis*-15
+                        workspace:StepPhysics(1/60,{cube})
+                        -- Each edge rebounds at half its incoming speed relative to the floor.
+                        local v,w=cube.AssemblyLinearVelocity,cube.AssemblyAngularVelocity
+                        local detail=string.format("%d %d %g: %s %s",i,j,rate,tostring(v),tostring(w))
+                        assert((v-rot*Vector3.yAxis*7.5).Magnitude<.01,detail)
+                        assert((w-rot*Vector3.zAxis*1.5*rate).Magnitude<.01,detail)
+                        cube:Destroy()
+                        floor:Destroy()
+                    end
+                end
+            end
+        "#).exec().unwrap();
+    }
+
+    #[test]
     fn mesh_rebound_respects_each_rail_at_the_clipped_edges() {
         let (lua, _, _) = setup_world(vec![]);
         lua.load(r#"
