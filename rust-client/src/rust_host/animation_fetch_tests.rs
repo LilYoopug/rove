@@ -270,6 +270,50 @@ fn priority_select_nested_condition_round_trips_with_local_references() {
 }
 
 #[test]
+fn graph_value_nodes_keep_interleaved_wires_and_forward_references() {
+    let (lua, ctx, scheduler) = setup();
+    start(&lua, &scheduler, r#"
+        local provider=game:GetService("AnimationClipProvider")
+        local graph=Instance.new("AnimationGraphDefinition")
+        local function node(name)
+            local n=Instance.new("AnimationValueNodeDefinition",graph)
+            n.Name=name
+            return n
+        end
+        local function child(n,name,output)
+            local c=Instance.new(output and "AnimationValueOutputDefinition" or "ObjectValue",n)
+            c.Name=name
+            return c
+        end
+        local a,b=node("First"),node("Second")
+        local x=child(a,"X")
+        local out=child(a,"Result",true)
+        local y=child(a,"Y")
+        local other=child(a,"Other",true)
+        child(b,"Input").Value=other
+        x.Value=child(b,"Output",true)
+        y.Value=out
+        local id=provider:RegisterAnimationClip(graph)
+        graph:Destroy()
+        local copy=provider:GetAnimationClipAsync(id)
+        local first,second=copy.First,copy.Second
+        local children=first:GetChildren()
+        assert(children[1]==first.X and children[2]==first.Result)
+        assert(children[3]==first.Y and children[4]==first.Other)
+        assert(second:GetChildren()[1]==second.Input)
+        assert(first.X.Value==second.Output and first.Y.Value==first.Result)
+        assert(second.Input.Value==first.Other)
+        assert(provider:RegisterAnimationClip(copy)==id)
+        first.Y:Destroy()
+        child(first,"Y").Value=first.Result
+        assert(provider:RegisterAnimationClip(copy)~=id)
+        completed=true
+    "#);
+    finish(&lua,&ctx,&scheduler);
+    assert!(lua.globals().get::<bool>("completed").unwrap());
+}
+
+#[test]
 fn graph_rig_roundtrip_keeps_joint_data_and_wire_indices() {
     let (lua, ctx, scheduler) = setup();
     start(&lua, &scheduler, r#"
@@ -1603,7 +1647,7 @@ fn cancelled_graph_fetch_cleans_up_nodes_across_frame_boundaries() {
     ctx.borrow_mut().effects.clear();
     step(&lua).unwrap();
     let created = match state(&lua).borrow().pending[0].builder.as_ref().unwrap() {
-        Builder::Graph(_, ids) => ids.clone(),
+        Builder::Graph(_, ids, ..) => ids.clone(),
         Builder::Timeline(_) => panic!("expected graph"),
     };
     assert!((2..=NODES_PER_FRAME).contains(&created.len()));
@@ -1627,7 +1671,7 @@ fn cancelled_request_destroys_partial_tree_without_resuming_the_script() {
     step(&lua).unwrap();
     let created = match state(&lua).borrow().pending[0].builder.as_ref().unwrap() {
         Builder::Timeline(tree) => tree.created.clone(),
-        Builder::Graph(_, _) => panic!("expected timeline"),
+        Builder::Graph(..) => panic!("expected timeline"),
     };
     assert!(!created.is_empty());
     lua.globals().set("pending", thread).unwrap();
