@@ -131,12 +131,33 @@ struct ChildSpeed {
     // Shared clocks can drive windows of different lengths. Record the
     // initial direction here, but apply the offset per once-only window.
     reverse_start: std::cell::Cell<Option<bool>>,
+    resumed_start: std::cell::Cell<bool>,
     factors: Vec<expression::Formula>,
     // Anchor each rate change to the current unwrapped parent time.
     clock: std::cell::Cell<(f64, f64)>,
 }
 
 impl ChildSpeed {
+    fn new(parent: Option<u16>, factors: Vec<expression::Formula>) -> Self {
+        Self {
+            parent, factors,
+            resumed_start: Default::default(),
+            reverse_start: Default::default(),
+            clock: std::cell::Cell::new((1., 0.)),
+        }
+    }
+
+    fn begin_segment(&self, starting: bool, delta: f64) {
+        let waiting = self.reverse_start.get().is_none();
+        let rate = self.clock.get().0;
+        self.resumed_start.set(!starting && waiting && rate != 0.);
+        if starting || waiting {
+            self.reverse_start.set((rate != 0.).then_some(
+                delta.is_sign_negative() != rate.is_sign_negative()
+            ));
+        }
+    }
+
     fn evaluate(&self, params: Option<&mlua::Table>) -> f64 {
         let rate = self.factors.iter().fold(1., |v, f| v * f.evaluate(params).unwrap_or(0.));
         if rate.is_finite() { rate } else { 0. }
@@ -264,12 +285,12 @@ pub(super) struct Blend {
 
 impl Blend {
     fn starts_reversed(&self, w: ClipWindow) -> bool {
-        let child = w.driver.is_some_and(|i| self.speeds[i as usize].reverse_start.get() == Some(true));
+        let child = w.driver.and_then(|i| self.speeds[i as usize].reverse_start.get());
         if let Some(i) = w.selection {
             // Nested selectors already recorded the combined direction.
-            return self.selector.as_ref().map_or(child, |s| s.reverse_start(i as usize));
+            return self.selector.as_ref().map_or(child == Some(true), |s| s.reverse_start(i as usize));
         }
-        (self.reverse_start.get() == Some(true)) ^ child
+        child.unwrap_or(w.driver.is_none() && self.reverse_start.get() == Some(true))
     }
 
     // For a layered selector the window stores the first layer index;
@@ -429,6 +450,7 @@ impl GraphSource {
             for speed in &b.speeds {
                 speed.clock.set((1., 0.));
                 speed.reverse_start.set(None);
+                speed.resumed_start.set(false);
             }
         }
     }
@@ -529,12 +551,18 @@ impl GraphSource {
                     let clock = &speed.clock;
                     let (old,bias) = clock.get();
                     let next = rate*factor;
-                    if (starting || speed.reverse_start.get().is_none()) && next != 0. {
-                        speed.reverse_start.set(Some(next < 0.));
-                    }
                     let shift = bias+t*(old-next);
                     if shift.is_finite() && next != old { clock.set((next,shift)); }
+                    speed.begin_segment(starting, delta);
                 }
+            }
+        }
+        if b.independent && b.selector.is_none() {
+            // The parent may already have changed direction while a child
+            // was paused. Use the sign of its first moving segment.
+            for speed in &b.speeds {
+                // Empty factors belong to nested layers, handled above.
+                if !speed.factors.is_empty() { speed.begin_segment(starting, delta); }
             }
         }
         if starting && delta != 0. { b.advanced.set(true); }
@@ -559,11 +587,6 @@ impl GraphSource {
             let rate = parent * speed.evaluate(params);
             let rate = if rate.is_finite() { rate } else { 0. };
             if speed.factors.is_empty() { continue; }
-            // Loading can prepare the clock at zero before scripts supply
-            // their initial parameters. No playback time has passed yet.
-            if (!b.advanced.get() || speed.reverse_start.get().is_none()) && rate != 0. {
-                speed.reverse_start.set(Some(rate < 0.));
-            }
             let (old, bias) = speed.clock.get();
             if rate != old {
                 let shift = bias + t * (old - rate);
@@ -580,6 +603,14 @@ impl GraphSource {
     }
 
     pub fn child_rate(&self, w: ClipWindow) -> f64 { self.clock(w).0 }
+
+    pub fn include_input_start(&self, w: ClipWindow, include: bool) -> bool {
+        if w.shot.is_some() || w.selection.is_some() { return include; }
+        let Some(b) = self.blend.as_ref().filter(|b| b.independent) else { return include };
+        let Some(i) = w.driver else { return include };
+        let speed = &b.speeds[i as usize];
+        speed.resumed_start.get() || (include && speed.reverse_start.get().is_some())
+    }
 
     pub fn single_once(&self) -> bool {
         self.blend.is_none() && self.window.once()
@@ -776,8 +807,7 @@ impl LocalGraph {
                 if let Some(wire) = rates.next() {
                     if rates.next().is_some() || speeds.len() >= 256 { return None; }
                     let index = speeds.len() as u16;
-                    speeds.push(ChildSpeed { parent, reverse_start: Default::default(), factors: vec![self.formula(wire)?],
-                        clock: std::cell::Cell::new((1.,0.)) });
+                    speeds.push(ChildSpeed::new(parent, vec![self.formula(wire)?]));
                     parent = Some(index);
                 } else {
                     scale *= node.attributes.get("Speed").map_or(Some(1.),Json::as_f64)?;
@@ -1020,7 +1050,7 @@ impl LocalGraph {
                                 let mut window = *w;
                                 window.selection = group.source.blend.as_ref()?.selects().then_some(ordinal as u16);
                                 window.driver = Some(speeds.len().try_into().ok()?);
-                                speeds.push(ChildSpeed { parent:None, reverse_start: Default::default(), factors:vec![], clock:std::cell::Cell::new((1.,0.)) });
+                                speeds.push(ChildSpeed::new(None, vec![]));
                                 stops.push((stops.len() as f64,id.clone(),window));
                             }
                             continue;
@@ -1096,7 +1126,7 @@ impl LocalGraph {
                                     window.driver = parent;
                                     if !drivers.is_empty() {
                                         window.driver = Some(speeds.len().try_into().ok()?);
-                                        speeds.push(ChildSpeed { parent, reverse_start: Default::default(), factors: drivers, clock: std::cell::Cell::new((1.,0.)) });
+                                        speeds.push(ChildSpeed::new(parent, drivers));
                                     }
                                     window.speed = speed.abs();
                                     window.reverse ^= speed < 0.;
