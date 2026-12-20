@@ -29,6 +29,7 @@ pub(super) struct State {
 }
 struct Rig {
     ik_links: std::cell::OnceCell<ik::Links>,
+    ik_limits: Vec<(String, bool)>,
     explicit_targets: std::cell::OnceCell<Box<targets::Index>>,
     /// Part0's name, then Part1's name, to the joints between them.
     bindings: HashMap<String, HashMap<String, Vec<Rc<str>>>>,
@@ -242,6 +243,7 @@ fn rig(
     let mut body_parents = HashMap::new();
     let mut face_controls: HashMap<String, Vec<Rc<str>>> = HashMap::new();
     let mut count = 0;
+    let mut ik_limits = Vec::new();
     for id in &ids {
         let Some((class, parent, name)) = ctx
             .borrow()
@@ -252,6 +254,10 @@ fn rig(
         else {
             continue;
         };
+        if matches!(class.as_str(), "HingeConstraint" | "BallSocketConstraint") {
+            ik_limits.push((id.clone(), class == "HingeConstraint"));
+            continue;
+        }
         if world::class_is_a_pub(&class, "FaceControls") {
             let Some(parent) = parent else { continue };
             let Some(parent_name) = ctx
@@ -401,6 +407,7 @@ fn rig(
     Ok(Some(Rig {
         branches,
         ik_links: Default::default(),
+        ik_limits,
         explicit_targets: Default::default(),
         bindings,
         face_controls,
