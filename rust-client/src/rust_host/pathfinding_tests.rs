@@ -3148,6 +3148,9 @@ fn received_legacy_root_speed_survives_weld_refresh() -> mlua::Result<()> {
     }), None)?;
     let read = || lua.load("local t = workspace.Trim; return t.AssemblyLinearVelocity.X, t.AssemblyAngularVelocity.Y")
         .eval::<(i32, i32)>();
+    let root = || lua.load("local t = workspace.Base; return t.AssemblyLinearVelocity.X, t.AssemblyAngularVelocity.Y")
+        .eval::<(i32, i32)>();
+    assert_eq!(root()?, (8,4));
     assert_eq!(read()?, (8,4));
     super::world::apply_delta_with_lua(&lua, &world, &json!({
         "version":1,"delta":true,"sequence":3,"actions":[
@@ -3166,6 +3169,7 @@ fn received_legacy_root_speed_survives_weld_refresh() -> mlua::Result<()> {
         ]
     }), None)?;
     assert_eq!(read()?, (7,4));
+    assert_eq!(root()?, (7,4));
     Ok(())
 }
 
