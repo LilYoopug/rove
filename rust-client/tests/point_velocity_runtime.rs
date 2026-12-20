@@ -81,6 +81,37 @@ fn position_alone_locates_centered_shapes_but_not_offset_centroids() {
 }
 
 #[test]
+fn split_pose_wedges_use_the_reported_euler_order_for_center_and_inertia() {
+    // Local inertia has diagonal (120,100,28) and Iyz = -24. Check
+    // world torque directly: a round trip alone could hide a wrong basis.
+    for (key, expected, torque) in [
+        ("Orientation", [9.,18.,30.], [148.,80.,360.]),
+        ("Rotation", [12.,20.,29.], [-44.,240.,276.]),
+    ] {
+        let mut p = props();
+        p.as_object_mut().unwrap().remove("AssemblyCenterOfMass");
+        p["Position"] = json!({"$vector3":[10,20,30]});
+        p[key] = json!({"$vector3":[90,90,0]});
+        p["Size"] = json!({"$vector3":[2,6,12]});
+        p["Mass"] = json!(12);
+        p["Anchored"] = json!(false);
+        let mut vm = fixture("WedgePart", p);
+        let result = run(&mut vm, r#"
+            local p = workspace.Part
+            local c = p.AssemblyCenterOfMass
+            local v = p:GetVelocityAtPosition(c)
+            local torque = p:AngularAccelerationToTorque(Vector3.new(1,2,3))
+            local a = p:TorqueToAngularAcceleration(torque)
+            return c.X,c.Y,c.Z,v.X,v.Y,v.Z,a.X,a.Y,a.Z,torque.X,torque.Y,torque.Z
+        "#);
+        let [x,y,z] = expected;
+        for (i, value) in [x,y,z,1.,2.,3.,1.,2.,3.].into_iter().chain(torque).enumerate() {
+            assert!((result[i].as_f64().unwrap() - value).abs() < 1e-5, "{key}: {result}");
+        }
+    }
+}
+
+#[test]
 fn pure_translation_needs_no_center_but_unknown_motion_is_not_zero() {
     let mut p = props();
     p.as_object_mut().unwrap().remove("AssemblyCenterOfMass");
