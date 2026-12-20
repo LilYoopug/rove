@@ -2747,6 +2747,17 @@ impl FixedGeometry {
         let Geometry::Mesh(mesh) = &self.0.geometry else { return None };
         let n = mesh.faces.len();
         if n < 2 { return None; }
+        // If every axis has a triangle spanning the full projection there
+        // cannot be a separating plane. Common boxes need no sorting.
+        let mut spans = [false;3];
+        for face in mesh.faces.iter().take(12) {
+            for axis in 0..3 {
+                let [a,b,c] = face.map(|j|mesh.vertices[j][axis]);
+                spans[axis] |= a.min(b).min(c) <= self.0.bounds.low[axis]
+                    && a.max(b).max(c) >= self.0.bounds.high[axis];
+            }
+            if spans == [true;3] { return None; }
+        }
         let cost = n * (n.ilog2() as usize + 2) * 3;
         // Leave most of the query budget available for actual overlaps.
         if cost > WORK_LIMIT.saturating_sub(*work)/4 { return None; }

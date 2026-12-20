@@ -531,7 +531,7 @@ impl VisitTrace {
             let vertices = hull.iter().map(|&v| sub3(v,center)).collect();
             let piece = geometry::FixedGeometry::from_hulls(vec![vertices]);
             let mut visit = VisitTrace {work:self.work,merging:true,..Default::default()};
-            visit.segment(bounds,b,0.,dt,Some(&piece),right,&[])?;
+            visit.piece_segment(bounds,b,0.,dt,Some(&piece),right,&[])?;
             self.work = visit.work;
             let Some(mut entry) = visit.first else {continue};
             if windows.len()+visit.gaps.len()>=super::MAX_SWEEP_PAIRS {return None;}
@@ -546,12 +546,40 @@ impl VisitTrace {
 
     fn segment(&mut self, a:Flight, b:Flight, start:f64, dt:f64, left:Option<&geometry::FixedGeometry>,
         right:Option<&geometry::FixedGeometry>, cells:&[Solid]) -> Option<()> {
-        if !cells.is_empty() && a.angular != [0.;3] {
-            if let Some(parts) = left.and_then(|m|m.sensor_islands(&mut self.work)) {
+        if a.angular != [0.;3] || b.angular != [0.;3] {
+            let first = left.and_then(|m|m.sensor_islands(&mut self.work));
+            let second = right.and_then(|m|m.sensor_islands(&mut self.work));
+            if first.is_some() || second.is_some() {
+                // Both sides can have disconnected surfaces. Trace their
+                // pairwise intersections on one clock and union only once.
+                let sources = first.as_deref().unwrap_or_default();
+                let targets = second.as_deref().unwrap_or_default();
+                let columns = targets.len().max(1);
+                let pairs = sources.len().max(1).checked_mul(columns)?;
+                if pairs > super::MAX_SWEEP_PAIRS { return None; }
+                let areas = |flight:Flight, pieces:&[geometry::FixedGeometry], whole:Option<&geometry::FixedGeometry>| {
+                    if pieces.is_empty() { return vec![flight.sensor_area(dt,whole)]; }
+                    pieces.iter().map(|piece| {
+                        let (lo,hi) = piece.translated_bounds([0.;3]);
+                        let offset = mul_mat_vec(&flight.part.rotation,scale3(add3(lo,hi),0.5));
+                        let part = Solid { position:add3(flight.part.position,offset),
+                            size:sub3(hi,lo),..flight.part };
+                        Flight {part,..flight}.sensor_area(dt,None)
+                    }).collect()
+                };
+                // Terrain culls each cell separately; its first cell alone
+                // cannot bound the other occupied cells.
+                let bounds = cells.is_empty().then(|| (areas(a,sources,left),areas(b,targets,right)));
                 let mut windows = Vec::new();
-                for piece in parts {
+                for i in 0..pairs {
+                    let (row,col) = (i/columns,i%columns);
+                    if let Some((sa,sb)) = &bounds {
+                        if !sa[row].overlaps(&sb[col],1e-6) { continue; }
+                    }
+                    let x = sources.get(row).or(left);
+                    let y = targets.get(col).or(right);
                     let mut visit = VisitTrace {work:self.work,merging:true,..Default::default()};
-                    visit.piece_segment(a,b,0.,dt,Some(&piece),right,cells)?;
+                    visit.piece_segment(a,b,0.,dt,x,y,cells)?;
                     self.work = visit.work;
                     let Some(mut entry) = visit.first else {continue};
                     if windows.len()+visit.gaps.len()>=super::MAX_SWEEP_PAIRS {return None;}
