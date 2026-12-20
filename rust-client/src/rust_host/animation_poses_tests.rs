@@ -688,6 +688,25 @@ fn graph_space_conversions_update_locomotion_when_facing_changes() {
 }
 
 #[test]
+fn graph_yaw_blend_tracks_orientation_changes() {
+    for player in [false, true] {
+        let (lua, ctx) = setup();
+        start_blend_expression(&lua, player,
+            "local _,yaw,_=Facing:ToOrientation()\nreturn math.abs(yaw)/(math.pi/2)");
+        step(&lua, &ctx, 0.);
+        for (name, x) in [("Idle", 0.), ("Walk", 4.), ("Run", 12.)] {
+            complete(&lua, name, clip(x));
+        }
+        step(&lua, &ctx, 1.);
+        lua.load("assert(joint.Transform.X==0); movement:SetParameter('Facing',CFrame.fromOrientation(.3,-math.pi/2,.1))").exec().unwrap();
+        step(&lua, &ctx, 0.);
+        lua.load("assert(math.abs(joint.Transform.X-6)<.001); movement:SetParameter('Facing',nil)").exec().unwrap();
+        step(&lua, &ctx, 0.);
+        lua.load("assert(joint.Transform.X==0)").exec().unwrap();
+    }
+}
+
+#[test]
 fn graph_aim_frame_follows_live_direction_and_facing() {
     for player in [false, true] {
         let (lua, ctx) = setup();
