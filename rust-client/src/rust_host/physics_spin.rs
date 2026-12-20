@@ -293,13 +293,7 @@ pub(super) fn walker_impact(body: &SimulatedAssembly, member: MemberView<'_>, ri
 }
 
 pub(super) fn sensor_bounds(b: &SimulatedAssembly, m: MemberView<'_>) -> Option<Aabb3> {
-    let mut areas = b.arcs.as_ref()?.iter().map(|s| {
-        let f = s.flight(m);
-        let margin = f.speed_bound() * s.duration;
-        let ext = world_extents(&f.part.rotation, m.half_size);
-        Aabb3::from_center_extents(f.part.position, ext.map(|x| x + margin))
-            .swept(scale3(f.linear, s.duration))
-    });
+    let mut areas = b.arcs.as_ref()?.iter().map(|s| s.flight(m).sensor_area(s.duration,None));
     let mut area = areas.next()?;
     for next in areas {
         area.include(next);
@@ -467,7 +461,10 @@ impl VisitTrace {
     fn rotating_cells(&mut self, a:Flight, b:Flight, start:f64, dt:f64,
         left:Option<&geometry::FixedGeometry>, cells:&[Solid]) -> Option<()> {
         let mut windows = Vec::new();
+        let area = a.sensor_area(dt,left);
         for &cell in cells {
+            let ext = world_extents(&cell.rotation,scale3(cell.size,0.5));
+            if !area.overlaps(&Aabb3::from_center_extents(cell.position,ext),1e-6) { continue; }
             let mut visit = VisitTrace { work:self.work, ..Default::default() };
             visit.segment(a,Flight {part:cell,center:cell.position,..b},0.,dt,left,None,
                 std::slice::from_ref(&cell))?;
@@ -1117,6 +1114,40 @@ fn sensor_crosses(a: Flight, b: Flight, dt: f64) -> bool {
 }
 
 impl Flight {
+    // Bound the arc by both the distance a tip can travel and its maximum
+    // orbit. Fixed-axis rotation never enlarges the axial projection.
+    fn sensor_area(&self, dt:f64, mesh:Option<&geometry::FixedGeometry>) -> Aabb3 {
+        let mut half = scale3(self.part.size,0.5);
+        if let Some(mesh) = mesh {
+            let (lo,hi) = mesh.translated_bounds([0.;3]);
+            for i in 0..3 { half[i] = half[i].max(lo[i].abs()).max(hi[i].abs()); }
+        }
+        let part = self.sample(0.,&mut SpinCursor::default()).0;
+        let mut ext = world_extents(&part.rotation,half);
+        let offset = sub3(part.position,self.pivot(0.));
+        let speed = len3(self.angular);
+        if let Some(spin) = &self.tumble {
+            // FreeSpin's symmetry axes are in the original flight frame,
+            // even when this interval starts partway through the flight.
+            let travel = spin.tip_bound(sub3(self.part.position,self.center),
+                &self.part.rotation,scale3(half,2.))*dt;
+            let radius = len3(offset)+len3(half);
+            for i in 0..3 { ext[i] = (ext[i]+travel).min(radius+offset[i].abs()); }
+        } else if speed>=1e-8 {
+            let axis = scale3(self.angular,speed.recip());
+            let mut radius = len3(cross3(axis,offset));
+            for j in 0..3 {
+                let edge = [part.rotation[j],part.rotation[j+3],part.rotation[j+6]];
+                radius += half[j]*len3(cross3(axis,edge));
+            }
+            let chord = radius*(speed*dt).min(2.);
+            for i in 0..3 {
+                ext[i] += chord*axis[(i+1)%3].hypot(axis[(i+2)%3]);
+            }
+        }
+        Aabb3::from_center_extents(part.position,ext).swept(scale3(self.linear,dt))
+    }
+
     fn body(b: &SimulatedAssembly, part: Solid) -> Self {
         Self {
             tumble: FreeSpin::new(b, len3(b.ang_vel)),
@@ -2387,6 +2418,29 @@ pub(super) fn mesh_pair(
     cast_mesh(left, mesh, limit, Some(right), source)
         .ok()
         .flatten()
+}
+
+#[test]
+fn rotating_sensor_bounds_limit_axial_roll_and_keep_offset_orbits() {
+    let part = Solid { position:[0.;3],rotation:IDENTITY_ROT,size:[80.,1.,1.],shape:1 };
+    let flight = Flight {part,center:[0.;3],linear:[1.,0.,0.],angular:[300.,0.,0.],
+        offset:0.,tumble:None};
+    let area = flight.sensor_area(1.,None);
+    assert_eq!((area.min[0],area.max[0]),(-40.,41.));
+    assert!(area.max[1]<3. && area.min[2]>-3.);
+    for dt in [0.001,0.1,1.] {
+        let moving = Flight {center:[3.,8.,-4.],angular:[3.,-6.,9.],offset:0.25,
+            linear:[-5.,1.,4.],..flight};
+        let bounds = moving.sensor_area(dt,None);
+        for i in 0..=64 {
+            let pose = moving.sample(dt*i as f64/64.,&mut SpinCursor::default()).0;
+            let ext = world_extents(&pose.rotation,scale3(pose.size,0.5));
+            for k in 0..3 {
+                assert!(pose.position[k]-ext[k]>=bounds.min[k]-1e-8);
+                assert!(pose.position[k]+ext[k]<=bounds.max[k]+1e-8);
+            }
+        }
+    }
 }
 
 #[test]
