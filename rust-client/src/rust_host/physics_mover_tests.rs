@@ -4103,6 +4103,50 @@ fn unrestricted_rails_carry_only_transverse_motion_through_frame_end() {
 }
 
 #[test]
+fn adaptive_stepping_samples_capped_linear_and_torsion_springs() {
+    let (lua,ctx,_) = tests::setup_world(Vec::new());
+    world::set_engine_property(&ctx,"ws","PhysicsSteppingMethod",
+        serde_json::json!({"$enum":{"type":"PhysicsSteppingMethod","value":2}}),None).unwrap();
+    lua.load(r#"
+        workspace.Gravity = 144
+        for _,kind in {"SpringConstraint","TorsionSpringConstraint"} do
+            for i,acceleration in {900,7200,18000} do
+                local p,q = Instance.new("Part",workspace),Instance.new("Part",workspace)
+                p.CanCollide,q.CanCollide = false,false
+                p.Position,q.Position = Vector3.new(0,50,0),Vector3.new(100,50,0)
+                p.Size,q.Size = Vector3.one*2,Vector3.one
+                local a,b = Instance.new("Attachment",p),Instance.new("Attachment",q)
+                local d = Instance.new(kind,workspace)
+                d.Attachment0,d.Attachment1 = a,b
+                d.Stiffness,d.Damping = 1e6,0
+                if kind=="SpringConstraint" then
+                    d.FreeLength,d.MaxForce = 1,q:GetMass()*acceleration
+                else
+                    b.CFrame = CFrame.Angles(0,0,2.9)
+                    d.MaxTorque = q:GetMass()*acceleration/6
+                end
+                workspace:StepPhysics(1/60)
+                local steps = 2^(i-1)
+                local drop = 144/3600*(steps+1)/(2*steps)
+                for _,part in {p,q} do
+                    assert(math.abs(part.Position.Y-(50-drop))<.0001,kind.." "..i.." "..part.Position.Y)
+                end
+                if kind=="SpringConstraint" then
+                    assert(math.abs(q.AssemblyLinearVelocity.X+acceleration/60)<.001)
+                    assert(math.abs(p.AssemblyLinearVelocity.X-acceleration/480)<.001)
+                else
+                    assert(math.abs(q.AssemblyAngularVelocity.Z)>1)
+                    assert(math.abs(p.AssemblyAngularVelocity.Z*32+q.AssemblyAngularVelocity.Z)<.001)
+                end
+                d:Destroy()
+                p:Destroy()
+                q:Destroy()
+            end
+        end
+    "#).exec().unwrap();
+}
+
+#[test]
 fn adaptive_stepping_samples_line_force_caps_levers_and_reactions() {
     let (lua,ctx,_) = tests::setup_world(Vec::new());
     world::set_engine_property(&ctx,"ws","PhysicsSteppingMethod",

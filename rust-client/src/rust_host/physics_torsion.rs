@@ -86,22 +86,27 @@ impl Spring {
                 && angle(a, b) >= max - 1e-7 && rate > 1e-6)
     }
 
-    pub(super) fn apply(
+    pub(super) fn sample(
         self,
         mc: &MechanicalConstraintSpec,
-        bodies: &mut [SimulatedAssembly],
+        bodies: &[SimulatedAssembly],
         h: f64,
-    ) {
+    ) -> [f64; 3] {
         if self.cap == 0. || (self.stiffness == 0. && self.damping == 0.) {
-            return;
+            return [0.; 3];
         }
         let (_, a, _, wa, ..) = eval_endpoint(&mc.ep0, bodies);
         let (_, b, _, wb, ..) = eval_endpoint(&mc.ep1, bodies);
         let relative = sub3(wb, wa);
-        let impulse = self.impulse(a,b,relative,h,|axis| {
+        self.impulse(a,b,relative,h,|axis| {
             let spin = |ep:&ConstraintEndpoint|ep.body().map_or([0.;3],|i|bodies[i].spin(axis));
             add3(spin(&mc.ep0),spin(&mc.ep1))
-        });
+        })
+    }
+
+    pub(super) fn apply(self, mc: &MechanicalConstraintSpec, bodies: &mut [SimulatedAssembly], h: f64) {
+        let impulse = self.sample(mc, bodies, h);
+        if impulse == [0.; 3] { return; }
         for (ep, sign) in [(&mc.ep0, 1.), (&mc.ep1, -1.)] {
             if let Some(i) = ep.body() {
                 let body = &mut bodies[i];
