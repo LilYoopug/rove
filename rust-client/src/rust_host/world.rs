@@ -1976,7 +1976,7 @@ impl World {
 
     /// Whether this client simulates the part itself: part of its own
     /// character, or owned by the same network peer as its character's root.
-    fn simulates_locally(&self, id: &str) -> bool {
+    pub(super) fn simulates_locally(&self, id: &str) -> bool {
         let Some(char_id) = self
             .snapshot
             .get("local_player")
