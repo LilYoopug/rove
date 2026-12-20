@@ -130,8 +130,10 @@ fn quadrant(x: f64, z: f64, rr: f64, second: bool) -> [f64; 6] {
     let mut xz = area * area / 4.;
     if a * a + b * b > rr {
         // Full-height strip up to u, then the circular arc up to a.
-        let u = (rr - b * b).max(0.).sqrt();
-        let v = (rr - a * a).max(0.).sqrt();
+        // At a clamped endpoint sqrt(rr)² may round below rr. The
+        // complementary coordinate there is exactly zero.
+        let u = if b == r { 0. } else { (rr - b * b).sqrt() };
+        let v = if a == r { 0. } else { (rr - a * a).sqrt() };
         let angle = (a * b - u * v).atan2(a * u + b * v);
         area = 0.5 * (u * b + a * v + rr * angle);
         mx = 0.5 * u * u * b + (b.powi(3) - v.powi(3)) / 3.;
@@ -160,9 +162,32 @@ fn slice(lo: V, hi: V, y: f64) -> [f64; 6] {
 }
 
 pub(super) fn disk_slice(lo: V, hi: V, rr: f64, second: bool) -> [f64; 6] {
-    if rr <= 0. {
+    let dx = hi[0] - lo[0];
+    let dz = hi[2] - lo[2];
+    let near = |i: usize| lo[i].max(-hi[i]).max(0.);
+    if dx <= 0. || dz <= 0. || near(0).powi(2) + near(2).powi(2) >= rr {
         return [0.; 6];
     }
+    // Subtracting four large quadrant integrals can erase a small
+    // off-center patch completely. Integrate in patch coordinates instead.
+    let far = |i: usize| hi[i].max(-lo[i]);
+    if far(0).powi(2) + far(2).powi(2) <= rr {
+        let area = dx * dz;
+        let x = (lo[0] + hi[0]) * 0.5;
+        let z = (lo[2] + hi[2]) * 0.5;
+        return [area, area*x, area*z, area*(x*x + dx*dx/12.),
+            area*(z*z + dz*dz/12.), area*x*z];
+    }
+    let margin = hi[0].min(-lo[0]).min(hi[2]).min(-lo[2]);
+    if margin >= 0. && margin*margin >= rr {
+        let area = PI * rr;
+        let moment = area * rr * 0.25;
+        return [area, 0., 0., moment, moment, 0.];
+    }
+    clipped_disk(lo, hi, rr, second)
+}
+
+fn clipped_disk(lo: V, hi: V, rr: f64, second: bool) -> [f64; 6] {
     let a = quadrant(hi[0], hi[2], rr, second);
     let b = quadrant(lo[0], hi[2], rr, second);
     let c = quadrant(hi[0], lo[2], rr, second);
@@ -307,7 +332,9 @@ impl Cut {
             let weight = weight * 1.5 * (1. - node * node);
             let node = node * (1.5 - 0.5 * node * node);
             for y in [mid - node * half, mid + node * half] {
-                let [area, x, z, xx, zz, xz] = disk_slice(lo, hi, 1.-y*y, self.omega.is_some());
+                // The band was already clipped to the sphere and split
+                // at full-rectangle crossings.
+                let [area, x, z, xx, zz, xz] = clipped_disk(lo, hi, (1.-y)*(1.+y), self.omega.is_some());
                 let w = weight * half * sign;
                 if let Some(omega) = self.omega {
                     let load = super::disk_load(omega, [xx, area*y*y, zz, x*y, xz, y*z]);
@@ -337,6 +364,31 @@ impl Cut {
             touches: true,
             submerged: false,
         }
+    }
+}
+
+#[test]
+fn tiny_interior_disk_patches_retain_area_and_signed_moments() {
+    let d = 2_f64.powi(-32);
+    let lo = [-0.5, 0., 0.25];
+    let hi = [-0.5+d, 0., 0.25+2.*d];
+    let [area, x, z, xx, zz, xz] = disk_slice(lo, hi, 1., true);
+    let cx = -0.5 + d/2.;
+    let cz = 0.25 + d;
+    assert_eq!(area, 2.*d*d);
+    assert_eq!([x/area,z/area,xz/area], [cx,cz,cx*cz]);
+    assert_eq!([xx/area,zz/area], [cx*cx,cz*cz]);
+    assert_eq!(disk_slice(lo, hi, 0.1, true), [0.;6]);
+}
+
+#[test]
+fn disk_moments_match_across_asymmetric_splits() {
+    let rr = 0.7;
+    let whole = disk_slice([-1.;3], [1.;3], rr, true);
+    let left = disk_slice([-1.;3], [0.2,1.,1.], rr, true);
+    let right = disk_slice([0.2,-1.,-1.], [1.;3], rr, true);
+    for i in 0..6 {
+        assert!((whole[i] - left[i] - right[i]).abs() < 1e-14);
     }
 }
 
