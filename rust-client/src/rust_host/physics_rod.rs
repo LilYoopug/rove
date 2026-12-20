@@ -455,6 +455,7 @@ fn accelerated_stop_finds_first_crossing_even_if_the_endpoint_returns() {
 pub(super) fn sweep_steps(
     mc: &MechanicalConstraintSpec, bodies: &[SimulatedAssembly], colliders: Colliders<'_>,
     sensors: Option<&Passives<'_>>, dt: f64, gravity: f64, catches: &mut Vec<f64>, forces: &[Aabb3],
+    catch_cap: usize,
 ) -> usize {
     let ends = [mc.ep0.body(), mc.ep1.body()];
     let active = |b: &SimulatedAssembly| b.can_collide || (sensors.is_some() && b.can_touch);
@@ -534,6 +535,15 @@ pub(super) fn sweep_steps(
         let Some((time, _)) = crossing(delta, speed, length, dt) else { return 1 };
         catch = Some(time);
     }
+    // An initially taut elastic rope can also start a return flight at t=0.
+    let elastic = match mc.kind {
+        ConstraintKind::Rope { restitution, winch: None, .. } if accel == 0. => restitution,
+        _ => 0.,
+    };
+    if elastic > 0. && catch.is_none() && !slack && dot3(delta, speed) > 0.
+        && (gap >= 0. || rounded_stop(p, q, distance, length)) {
+        catch = if gap <= 0. { Some(0.) } else { crossing(delta, speed, length, dt).map(|x| x.0) };
+    }
     let angle = len3(cross3(delta, speed)) * dt / (length * length);
     let drift = scale3(add3(scale3(v, mb), scale3(u, ma)), dt / (ma + mb));
     // With two free ends gravity moves the orbit's center, not its
@@ -588,8 +598,22 @@ pub(super) fn sweep_steps(
             required = steps;
         }
     }
-    if required > 0 {
-        if let Some(time) = catch { insert_boundary(catches,time); }
+    if let Some(mut time) = catch.filter(|_| required > 0) {
+        if time > 0. { insert_boundary(catches,time); }
+        if elastic > 0. {
+            // Each chord preserves tangential speed. Its incoming radial
+            // speed is the previous rebound's outgoing radial speed.
+            let tangent = len3(cross3(delta, speed)) / length;
+            let mut radial = dot3(add3(delta, scale3(speed, time)), speed) / length;
+            for _ in 0..catch_cap.saturating_sub(catches.len()) {
+                if radial <= BOUNCE_VELOCITY_THRESHOLD { break; }
+                radial *= elastic;
+                let next = time + 2. * length * radial / (tangent*tangent + radial*radial);
+                if next >= dt || next <= time { break; }
+                insert_boundary(catches, next);
+                time = next;
+            }
+        }
     }
     required.max(1)
 }

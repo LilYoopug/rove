@@ -4103,6 +4103,32 @@ fn unrestricted_rails_carry_only_transverse_motion_through_frame_end() {
 }
 
 #[test]
+fn repeated_rope_rebounds_do_not_sweep_beyond_the_second_catch() {
+    run(r#"
+        p.Anchored = true
+        local q,b = body(0)
+        local post = body(-.9)
+        local upper = body(.9)
+        upper.Size,upper.CanCollide = Vector3.one*.2,true
+        q.Size,post.Size = Vector3.one*.2,Vector3.one*.2
+        q.CanCollide,post.CanCollide = true,true
+        local j = Instance.new("RopeConstraint",workspace)
+        j.Attachment0,j.Attachment1,j.Length = a,b,.5
+        for _,case in {{0,120,1,0,120},{0,180,.5,-.375,45},{.5,108,1,.3,108}} do
+            local start,speed,e,finish,rate = table.unpack(case)
+            j.Restitution = e
+            q.Position = p.Position + v(start,0,0)
+            q.AssemblyLinearVelocity = v(speed,0,0)
+            step()
+            near(post.AssemblyLinearVelocity,Vector3.zero,"unreachable post")
+            near(upper.AssemblyLinearVelocity,Vector3.zero,"upper post")
+            near(q.Position,p.Position + v(finish,0,0),"remaining travel")
+            near(q.AssemblyLinearVelocity,v(rate,0,0),"outgoing speed")
+        end
+    "#);
+}
+
+#[test]
 fn releasing_rope_and_spring_do_not_strike_posts_beyond_the_far_stop() {
     for kind in ["RopeConstraint", "SpringConstraint"] {
         for length in [1., 1.1] {

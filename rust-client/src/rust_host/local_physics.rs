@@ -6040,7 +6040,8 @@ fn run_simulation(
             if regular_steps + boundaries.len() >= cap { break; }
             let required = rod::sweep_steps(&mech_constraints[index], &assemblies, colliders,
                 sensors, dt, gravity, &mut boundaries,
-                force_travel.get_or_init(|| rod::force_travel(&assemblies,&mech_constraints,dt,gravity)));
+                force_travel.get_or_init(|| rod::force_travel(&assemblies,&mech_constraints,dt,gravity)),
+                cap - regular_steps);
             regular_steps = regular_steps.max(required.min(cap - boundaries.len()));
         }
         // Staggered turnarounds need separate sweeps: a chord alone can
@@ -6369,9 +6370,11 @@ fn run_simulation(
             let orbit = loads::solve(joint_loads.get_mut(index).map(|r| &mut r.1), mc, &mut assemblies, h,
                 |b| rod::drift(mc, b, h, gravity));
             if let Some(mut hit) = orbit.or_else(|| rod::impact(mc, &assemblies, h)) {
-                if matches!(mc.kind, ConstraintKind::Rope { winch: Some(_), .. }) {
-                    // The force cap changes with substep duration. A catch
-                    // may precede the predicted split even after refinement.
+                if rail_budget_full || matches!(mc.kind, ConstraintKind::Rope { winch, restitution, .. }
+                    if winch.is_some() || restitution > 0.) {
+                    // An immediate rebound has no earlier split, and a winch
+                    // can catch before its predicted time. Sweep the actual
+                    // chord instead of extending the incoming trajectory.
                     loads::solve(joint_loads.get_mut(index).map(|r| &mut r.1), mc, &mut assemblies, h,
                         |b| hit.sweep_chord(mc, b, h));
                 }
