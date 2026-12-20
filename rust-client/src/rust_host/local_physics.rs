@@ -4008,11 +4008,8 @@ fn spring_tolerance(length: f64) -> f64 {
 impl MechanicalConstraintSpec {
     fn advance_pin(&mut self, side: usize, linear: [f64; 3], h: f64,
                    bodies: &mut [SimulatedAssembly], sample: Option<&mut loads::Sample>) {
-        let carry_twist = match self.kind {
-            ConstraintKind::Hinge(_) => true,
-            ConstraintKind::Socket(socket) => socket.fixed_bearing(self, bodies).is_some(),
-            _ => false,
-        };
+        let hinge = matches!(self.kind, ConstraintKind::Hinge(_));
+        let twist_only = matches!(self.kind, ConstraintKind::Socket(socket) if socket.twist_only());
         let (ep, other) = if side == 0 { (&mut self.ep0, &self.ep1) } else { (&mut self.ep1, &self.ep0) };
         if let ConstraintEndpoint::Static { world_pos, world_rot, velocity, angular } = ep {
             let old_axis = col0(world_rot);
@@ -4021,9 +4018,20 @@ impl MechanicalConstraintSpec {
             // fixed_drive solved the free speed about the old axis. Carry
             // it to the new axis before projection, otherwise each turn
             // attenuates the hinge or zero-tilt socket speed by cos(turn).
-            if carry_twist && old_axis != col0(world_rot) {
+            if (hinge || twist_only) && old_axis != col0(world_rot) {
                 if let Some(i) = other.body() {
-                    let speed = dot3(old_axis, sub3(bodies[i].ang_vel, *angular));
+                    let relative = sub3(bodies[i].ang_vel, *angular);
+                    if twist_only {
+                        if bodies[i].joint_count != 1 { return; }
+                        // Centered sockets do not run fixed_drive. Transport
+                        // established axial motion only; transverse motion
+                        // still needs the inertia-aware swing projection.
+                        let (point, ..) = eval_endpoint(other, bodies);
+                        if point == bodies[i].center() && len3(cross3(old_axis, relative)) > 1e-6 {
+                            return;
+                        }
+                    }
+                    let speed = dot3(old_axis, relative);
                     let delta = scale3(sub3(col0(world_rot), old_axis), speed);
                     loads::solve(sample, self, bodies, h, |b| {
                         b[i].ang_vel = add3(b[i].ang_vel, delta);

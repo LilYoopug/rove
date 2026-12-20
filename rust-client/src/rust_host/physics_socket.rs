@@ -749,12 +749,16 @@ impl Socket {
         Some(mul_mat(&axis_angle_matrix(axis, angle), a))
     }
 
+    pub(super) fn twist_only(self) -> bool {
+        !self.universal && self.cone == Some(0.)
+    }
+
     // A zero cone leaves exactly the same degree of freedom as a passive
     // hinge. Carry the center velocity around the pivot during free flight
     // instead of projecting the previous tangent onto the new one each step.
     pub(super) fn fixed_bearing(self, mc: &MechanicalConstraintSpec, bodies: &[SimulatedAssembly])
         -> Option<HingeSpin> {
-        if self.universal || self.cone != Some(0.) { return None; }
+        if !self.twist_only() { return None; }
         let (i, moving) = match (mc.ep0.body(), mc.ep1.body()) {
             (Some(i), None) => (i, &mc.ep0),
             (None, Some(i)) => (i, &mc.ep1),
