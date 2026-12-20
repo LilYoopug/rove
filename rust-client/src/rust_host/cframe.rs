@@ -1325,16 +1325,8 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             let p = check_vector3(lua, &args, 0, "fromMatrix")?;
             let x = check_vector3(lua, &args, 1, "fromMatrix")?;
             let y = check_vector3(lua, &args, 2, "fromMatrix")?;
-            // Without a z axis Roblox uses x cross y, unitized (a zero
-            // product stays zero).
-            let z = match args.len() {
-                0..=3 => unitize_f(cross_f(x, y)),
-                _ => check_vector3(lua, &args, 3, "fromMatrix")?,
-            };
-            make_userdata(
-                lua,
-                CFrameValue::new(f32x3_f64(p), columns(f32x3_f64(x), f32x3_f64(y), f32x3_f64(z))),
-            )
+            let z = (args.len() > 3).then(|| check_vector3(lua, &args, 3, "fromMatrix")).transpose()?;
+            make_userdata(lua, from_matrix(p, x, y, z))
         })?,
     )?;
     t.set(
@@ -1342,30 +1334,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         lua.create_function(|lua, args: MultiValue| {
             let axis = reflect_vector3(lua, &args, 0)?;
             let angle = reflect_float(lua, &args, 1)? as f64;
-            // A zero axis gives NaN components, an overflowing one zero.
-            let a = f32x3_f64(direction_f(axis));
-            let (x, y, z) = (a[0], a[1], a[2]);
-            let (s, c) = (r32(angle.sin()), r32(angle.cos()));
-            let t = r32(1. - c);
-            let (xym, xzm, yzm) = (r32(r32(x * y) * t), r32(r32(x * z) * t), r32(r32(y * z) * t));
-            let (xs, ys, zs) = (r32(x * s), r32(y * s), r32(z * s));
-            make_userdata(
-                lua,
-                CFrameValue::new(
-                    [0.; 3],
-                    [
-                        r32(r32(r32(x * x) * t) + c),
-                        r32(xym - zs),
-                        r32(xzm + ys),
-                        r32(xym + zs),
-                        r32(r32(r32(y * y) * t) + c),
-                        r32(yzm - xs),
-                        r32(xzm - ys),
-                        r32(yzm + xs),
-                        r32(r32(r32(z * z) * t) + c),
-                    ],
-                ),
-            )
+            make_userdata(lua, from_axis_angle(axis, angle))
         })?,
     )?;
     t.set(
@@ -1404,6 +1373,36 @@ fn euler_func(lua: &Lua, yxz: bool) -> mlua::Result<mlua::Function> {
 // Float32 vector helpers for the constructors below. Each sum and product
 // rounds to float32 in source order, as Roblox's own code does.
 type F3 = [f32; 3];
+
+pub(super) fn from_matrix(p: F3, x: F3, y: F3, z: Option<F3>) -> CFrameValue {
+    // A zero cross product stays zero.
+    let z = z.unwrap_or_else(|| unitize_f(cross_f(x, y)));
+    CFrameValue::new(f32x3_f64(p), columns(f32x3_f64(x), f32x3_f64(y), f32x3_f64(z)))
+}
+
+pub(super) fn from_axis_angle(axis: F3, angle: f64) -> CFrameValue {
+    // A zero axis gives NaN components, an overflowing one zero.
+    let a = f32x3_f64(direction_f(axis));
+    let (x, y, z) = (a[0], a[1], a[2]);
+    let (s, c) = (r32(angle.sin()), r32(angle.cos()));
+    let t = r32(1. - c);
+    let (xym, xzm, yzm) = (r32(r32(x * y) * t), r32(r32(x * z) * t), r32(r32(y * z) * t));
+    let (xs, ys, zs) = (r32(x * s), r32(y * s), r32(z * s));
+    CFrameValue::new(
+        [0.; 3],
+        [
+            r32(r32(r32(x * x) * t) + c),
+            r32(xym - zs),
+            r32(xzm + ys),
+            r32(xym + zs),
+            r32(r32(r32(y * y) * t) + c),
+            r32(yzm - xs),
+            r32(xzm - ys),
+            r32(yzm + xs),
+            r32(r32(r32(z * z) * t) + c),
+        ],
+    )
+}
 const X_AXIS: F3 = [1., 0., 0.];
 const Y_AXIS: F3 = [0., 1., 0.];
 #[inline]
@@ -1419,7 +1418,7 @@ fn cross_f(a: F3, b: F3) -> F3 {
     [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 }
 #[inline]
-fn sub_f(a: F3, b: F3) -> F3 {
+pub(super) fn sub_f(a: F3, b: F3) -> F3 {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
 #[inline]
@@ -1468,7 +1467,7 @@ const LOOK_PARALLEL: f32 = 5e-7;
 /// CFrame.lookAt / lookAlong (matched bit for bit against Roblox): right is
 /// look x up, or look x X (then look x Y) when look is parallel to up.
 /// Degenerate input gives NaN components rather than an error.
-fn look_frame(at: F3, direction: F3, up: F3) -> CFrameValue {
+pub(super) fn look_frame(at: F3, direction: F3, up: F3) -> CFrameValue {
     let look = direction_f(direction);
     let up = direction_f(up);
     let mut right = cross_f(look, up);
@@ -1498,7 +1497,7 @@ pub(super) fn quat_matrix_new(q: [f32; 4]) -> [f64; 9] {
 /// about from x X (or from x Y); a zero vector gives NaN components.
 /// Roblox's own last bits come from an approximate square root and are not
 /// reproduced: about half of the regular cases match bit for bit.
-fn rotation_between(from: F3, to: F3) -> [f64; 9] {
+pub(super) fn rotation_between(from: F3, to: F3) -> [f64; 9] {
     let (lf, lt) = (dot_f(from, from), dot_f(to, to));
     if !(lf.is_finite() && lt.is_finite()) {
         return [f64::NAN; 9];
