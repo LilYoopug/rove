@@ -142,7 +142,7 @@ impl Frame {
 }
 // Keep the original representation for unchanged frames (including mirrored
 // script poses). Only synthesize a frame for split BasePart observations.
-fn pose_property(ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Json> {
+pub(super) fn pose_property(ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Json> {
     let raw = world::get_property(ctx, id, key);
     if key == "CFrame" && world::is_a(ctx, id, "BasePart") {
         use crate::rust_host::geometry;

@@ -180,6 +180,36 @@ fn local_physical_edits_make_mass_property_and_method_agree() {
     }
 }
 #[test]
+fn script_and_render_frames_follow_split_pose_edits() {
+    for shared in [false,true] {
+        let mut p = part("p",10.);
+        p["properties"]["PivotOffset"] = frame(0.);
+        let mut split = p.clone();
+        split["properties"].as_object_mut().unwrap().remove("CFrame");
+        split["properties"]["Position"] = json!({"$vector3":[14,0,0]});
+        split["properties"]["Rotation"] = json!({"$vector3":[0,90,0]});
+        let mut partial = Harness::new(shared, vec![split]);
+        let mut h = Harness::new(shared, vec![p]);
+        let sample = r#"
+            local p = workspace.p
+            local cf = p.CFrame
+            assert(cf == p.CFrame and cf == p:GetRenderCFrame())
+            return cf.X, cf.RightVector.Z, p:GetPivot().X
+        "#;
+        assert_eq!(h.run(sample),json!([10.,0.,10.]));
+        assert_eq!(partial.run(sample),json!([14.,-1.,14.]));
+        partial.run("workspace.p:Resize(Enum.NormalId.Right,2)");
+        assert_eq!(partial.run("return workspace.p.CFrame.Z"),json!([-1.]));
+        h.update("p",json!({"Position":{"$vector3":[20,0,0]}}));
+        assert_eq!(h.run(sample),json!([20.,0.,20.]));
+        h.update("p",json!({"Orientation":{"$vector3":[0,90,0]}}));
+        assert_eq!(h.run(sample),json!([20.,-1.,20.]));
+        h.run("workspace.p.Position = Vector3.new(30,0,0)");
+        assert_eq!(h.run(sample),json!([30.,-1.,30.]));
+    }
+}
+
+#[test]
 fn partial_pose_updates_move_model_bounds_pivots_and_child_attachments() {
     for shared in [false,true] {
         let mut p = part("p", 10.);
