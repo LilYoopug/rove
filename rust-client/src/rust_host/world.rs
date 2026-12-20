@@ -3507,7 +3507,7 @@ fn apply_actor_overlay(node: &mut Node, actor_node: &Node) {
         if root_owned_overlay_key(node, key) || inherited_motion(node, actor_node, key) {
             continue;
         }
-        node.local_overrides.insert_ref(key, &actor_node.local_overrides[key]);
+        node.local_overrides.copy_script_field(key, &actor_node.local_overrides);
     }
     if actor_node.local_overrides.contains_key("Name") {
         node.name = actor_node.name.clone();

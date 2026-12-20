@@ -278,6 +278,17 @@ pub struct Overrides {
 }
 
 impl Overrides {
+    /// Copy a script override without constructing a JSON view of the
+    /// source. Reuse any existing destination storage and clear solver flags.
+    pub(crate) fn copy_script_field(&mut self, key: &str, source: &Self) {
+        match source.fields.get(key).expect("key from source overrides") {
+            Field::Frame(f, _) => self.write_matrix(key, f.numbers.0, f.numbers.1),
+            Field::Vector(v, _) => self.write_vector(key, v.numbers),
+            Field::Inline(v, _, _) => self.write_vector(key, v.map(f64::from)),
+            Field::Raw(value) => self.insert_ref(key, value),
+        }
+    }
+
     pub(crate) fn same_value(&self, key: &str, other: &Self) -> bool {
         self.fields.get(key).zip(other.fields.get(key))
             .is_some_and(|(a, b)| a.same_value(b))
@@ -694,6 +705,35 @@ mod tests {
             assert_eq!(f.packed_matrix("C1"), None);
             assert_eq!(f.get("C1"), Some(&raw));
         }
+    }
+
+    #[test]
+    fn actor_copy_keeps_source_cold_and_updates_cached_destination() {
+        let mut source = Overrides::default();
+        source.write_frame([1., 2., 3.], ID);
+        source.write_vector("Position", [1., 2., 3.]);
+        source.write_vector("AssemblyLinearVelocity", [0.1, 2., 3.]);
+        source.insert_ref("Name", &json!("Panel"));
+        let mut dest = Overrides::default();
+        dest.write_frame([0.; 3], ID);
+        dest.write_vector("AssemblyLinearVelocity", [0.; 3]);
+        for key in ["CFrame", "AssemblyLinearVelocity"] {
+            dest.mark_solver(key);
+            assert!(dest.get(key).is_some());
+        }
+        for key in source.keys() {
+            dest.copy_script_field(key, &source);
+            assert!(!dest.solver_field(key));
+            assert!(dest.same_value(key, &source));
+        }
+        assert_eq!(dest["CFrame"]["$cframe"]["position"], json!([1.,2.,3.]));
+        assert_eq!(dest["AssemblyLinearVelocity"]["$vector3"][0], 0.1);
+        assert!(source.fields.values().all(|field| match field {
+            Field::Frame(v, _) => v.encoded.get().is_none(),
+            Field::Vector(v, _) => v.encoded.get().is_none(),
+            Field::Inline(_, cell, _) => cell.get().is_none(),
+            Field::Raw(_) => true,
+        }));
     }
 
     #[test]
