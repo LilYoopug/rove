@@ -4371,6 +4371,10 @@ pub(crate) fn ladder_cuts(
             return Ok(crate::humanoid_motion::ball_rung(
                 origin,dir,reach,pos,scale3(row.size,0.5),cut));
         }
+        if row.shape == 5 {
+            return Ok(crate::humanoid_motion::capsule_rung(
+                origin,dir,reach,pos,rot,scale3(row.size,0.5),cut));
+        }
         if row.shape == 2 {
             if let Some(mut edges) = crate::humanoid_motion::cylinder_rung(
                 origin,dir,reach,pos,rot,scale3(row.size,0.5))
