@@ -13,6 +13,7 @@ struct State {
     fade: Option<(f64, f64)>,
     weight: f64,
     started: bool,
+    waiting_for_rate: bool,
     emit: bool,
 }
 
@@ -145,8 +146,9 @@ impl Shot {
         if s.started {
             s = State {
                 active: true,
-                started: true,
-                origin: if backward { start - duration } else { start },
+                started: rate != 0.,
+                waiting_for_rate: rate == 0.,
+                origin: if backward && rate != 0. { start - duration } else { start },
                 times: [time(0), 0.],
                 ..State::default()
             };
@@ -160,6 +162,19 @@ impl Shot {
             if flag(1, self.cancel) && s.fade.is_none() {
                 s.fade = Some((s.age, s.weight));
             }
+            // A zero-rate trigger starts the node fade, not the clip clock.
+            // Choose the clip endpoint once the direction is known. Do not
+            // restart the fade or re-arm a gesture cancelled while paused.
+            if s.waiting_for_rate && rate != 0. {
+                if s.fade.is_some() {
+                    // Keep the paused pose fixed while cancellation fades out.
+                    s.origin = start + delta * rate;
+                } else {
+                    s.origin = if backward { start - duration } else { start };
+                    s.waiting_for_rate = false;
+                    s.started = true;
+                }
+            }
             let old = s.age;
             s.segment_start = old;
             s.segment_rate = node_rate.abs();
@@ -168,7 +183,9 @@ impl Shot {
             // clip end depends on the child clock and its current speed.
             let phase = start - s.origin;
             let distance = if backward { phase } else { duration - phase };
-            let remaining = if distance <= 0. {
+            let remaining = if s.waiting_for_rate {
+                f64::INFINITY
+            } else if distance <= 0. {
                 0.
             } else if rate == 0. || s.segment_rate == 0. {
                 f64::INFINITY
@@ -184,7 +201,7 @@ impl Shot {
                 Some((at, gain)) => gain * (1. - self.curve(1, s.age - at, s.times[1])),
                 None => self.curve(0, s.age, s.times[0]),
             };
-            s.emit = distance > 0.
+            s.emit = !s.waiting_for_rate && distance > 0.
                 && (s.weight > 0.
                     || s.fade
                         .is_some_and(|(at, gain)| gain > 0. && (at > old || s.times[1] > 0.)));

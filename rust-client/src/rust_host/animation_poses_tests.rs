@@ -1766,6 +1766,65 @@ fn one_shot_cancellation_returns_to_moving_blend() {
 }
 
 #[test]
+fn paused_one_shot_chooses_its_endpoint_on_first_motion() {
+    for player in [false, true] {
+        for before in [false, true] {
+            for reverse in [false, true] {
+                let (lua,ctx)=shot_with_controls(player,before,false);
+                complete(&lua,"Walk",clip(0.));
+                let mut wave=clip(12.);
+                for (i,name) in ["low","high"].into_iter().enumerate() {
+                    wave["keyframes"][i]["markers"]=json!([{"name":"Step","value":name}]);
+                }
+                complete(&lua,"Wave",wave);
+                lua.load("m:SetParameter('Rate',0); m:SetParameter('Fire',true)").exec().unwrap();
+                let sample=|dt,expected:f64| {
+                    step(&lua,&ctx,dt);
+                    let x=lua.load("return joint.Transform.X").eval::<f64>().unwrap();
+                    assert!((x-expected).abs()<0.001,"player={player} before={before} reverse={reverse}: {x} vs {expected}");
+                };
+                sample(0.5,0.);
+                let rate=if reverse {-1} else {1};
+                lua.load(format!("m:SetParameter('Rate',{rate})")).exec().unwrap();
+                sample(0.25,if reverse {10.5} else {1.5});
+                lua.load("m:SetParameter('Rate',0)").exec().unwrap();
+                sample(0.25,if reverse {10.5} else {1.5});
+                lua.load(format!("m:SetParameter('Rate',{rate})")).exec().unwrap();
+                sample(0.25,if reverse {9.} else {3.});
+                if !player {
+                    let sched=lua.app_data_ref::<scheduler::SchedulerRef>().unwrap().clone();
+                    scheduler::step(&lua,&sched,std::time::Instant::now(),std::time::Duration::from_secs(1));
+                    let marks=lua.load("return table.concat(marks,',')").eval::<String>().unwrap();
+                    assert_eq!(marks,if reverse {"high"} else {"low"});
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn cancelling_a_paused_start_does_not_relaunch_on_resume() {
+    for player in [false,true] {
+        let (lua,ctx)=start_shot(player);
+        complete(&lua,"Walk",clip(0.));
+        complete(&lua,"Wave",clip(12.));
+        lua.load("m:SetParameter('Rate',0); m:SetParameter('Fire',true)").exec().unwrap();
+        step(&lua,&ctx,0.5);
+        lua.load("m:SetParameter('Abort',true)").exec().unwrap();
+        step(&lua,&ctx,0.125);
+        lua.load("m:SetParameter('Abort',false); m:SetParameter('Rate',1)").exec().unwrap();
+        step(&lua,&ctx,0.125);
+        lua.load("assert(joint.Transform.X==0); m:SetParameter('Rate',-1)").exec().unwrap();
+        step(&lua,&ctx,0.5);
+        lua.load("assert(joint.Transform.X==0); m:SetParameter('Fire',false)").exec().unwrap();
+        step(&lua,&ctx,0.);
+        lua.load("m:SetParameter('Fire',true)").exec().unwrap();
+        step(&lua,&ctx,0.5);
+        lua.load("assert(math.abs(joint.Transform.X-9)<.001)").exec().unwrap();
+    }
+}
+
+#[test]
 fn shot_transitions_use_parent_seconds_even_when_the_child_is_paused() {
     for player in [false,true] {
         for timed in [false,true] {
