@@ -83,7 +83,7 @@ fn primitive(size: [f64; 3], shape: i64) -> mlua::Result<([f64; 3], Matrix)> {
 
 pub(crate) fn unit_primitive(size:[f64;3], shape:i64) -> Option<([f64;3], Matrix)> {
     let (center,covariance) = primitive(size,shape).ok()?;
-    let inertia = Accumulator { mass:1., center, covariance }.finish().ok()?;
+    let inertia = Accumulator { mass:1., center, covariance, ..Default::default() }.finish().ok()?;
     Some((center,inertia.tensor))
 }
 
@@ -103,7 +103,7 @@ pub(crate) fn unit_mesh(ctx: &WorldRef, id: &str, size: [f64; 3]) -> Option<Matr
 }
 
 pub(crate) fn unit_tensor(covariance: Matrix) -> Option<Matrix> {
-    Some(Accumulator { mass: 1., center: [0.; 3], covariance }.finish().ok()?.tensor)
+    Some(Accumulator { mass: 1., covariance, ..Default::default() }.finish().ok()?.tensor)
 }
 
 fn rotate(c: Matrix, r: [f64; 9]) -> Matrix {
@@ -182,6 +182,7 @@ fn component_inertia(ctx: &WorldRef, id: &str, members: &[String], root: Option<
 #[derive(Default)]
 pub(in crate::rust_host) struct Accumulator {
     mass: f64,
+    origin: [f64; 3],
     center: [f64; 3],
     covariance: Matrix,
 }
@@ -213,7 +214,10 @@ impl Accumulator {
                 c = mesh;
             }
         }
-        let position = add3(pos, transform(rot, local));
+        // Subtract the first pivot before adding the local centroid. At
+        // distant origins even f64 can round away the entire local offset.
+        if self.mass == 0. { self.origin = pos; }
+        let position = add3(sub3(pos,self.origin), transform(rot, local));
         let rotated = rotate(c, rot);
         let next = self.mass + mass;
         let delta = sub3(position, self.center);
@@ -231,6 +235,7 @@ impl Accumulator {
     pub(in crate::rust_host) fn finish(self) -> mlua::Result<Inertia> {
         let Self {
             mass,
+            origin,
             center,
             covariance,
         } = self;
@@ -249,7 +254,7 @@ impl Accumulator {
         if tensor.iter().flatten().any(|v| !v.is_finite()) {
             return Err(err("assembly inertia exceeds finite range"));
         }
-        Ok(Inertia { center, tensor })
+        Ok(Inertia { center:add3(origin,center), tensor })
     }
 }
 
