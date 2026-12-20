@@ -632,6 +632,7 @@ impl Vm {
             // second copy of the nested geometry, effects and GUI.
             let mut reply = json!({"ok":true,"values":[]});
             reply["frame"] = frame.map_err(|e| e.to_string())?;
+            super::text_chat::render_bubbles(&self.lua, &self.world, &mut reply["frame"]);
             return Ok(reply);
         }
         if op == "host_io" {

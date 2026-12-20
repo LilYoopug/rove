@@ -97,6 +97,7 @@ pub fn status_name(status: i64) -> &'static str {
 
 #[derive(Default)]
 struct ChatState {
+    bubbles: VecDeque<Bubble>,
     log: VecDeque<Json>,
     sent: VecDeque<Instant>,
     /// Lines in each history file this client appended to (counted once).
@@ -692,6 +693,106 @@ fn display_style(
     Ok(())
 }
 
+struct Bubble {
+    target: String,
+    expires: Instant,
+    label: Json,
+}
+
+fn bubble_config(ctx: &WorldRef, service: &str) -> Option<String> {
+    ctx.borrow().first_child_of_class(service, "BubbleChatConfiguration")
+}
+
+fn queue_bubble(lua: &Lua, ctx: &WorldRef, service: &str, target: &Value, text: &str, message: Option<&Value>) {
+    let Some(target) = world::instance_id_in(target, ctx) else { return };
+    if !world::is_a(ctx, &target, "BasePart") && !world::is_a(ctx, &target, "Model") { return; }
+    let config = bubble_config(ctx, service);
+    let setting = |key| config.as_ref().and_then(|id| world::stored_property(ctx, id, key));
+    if setting("Enabled") == Some(json!(false)) { return; }
+    let limit = setting("MaxBubbles").and_then(|v| v.as_f64()).unwrap_or(3.).clamp(0., 16.) as usize;
+    let duration = setting("BubbleDuration").and_then(|v| v.as_f64()).unwrap_or(15.).clamp(0., 3600.);
+    if limit == 0 || duration <= 0. { return; }
+    let id = message.and_then(|m| world::instance_id_in(m, ctx));
+    let style = id.as_ref().and_then(|id| world::stored_property(ctx, id, "BubbleChatMessageProperties"))
+        .and_then(|v| wire_ref(&v));
+    let field = |key| style.as_ref().and_then(|id| world::stored_property(ctx, id, key))
+        .or_else(|| setting(key)).or_else(|| world::instance_new_default("BubbleChatMessageProperties", key));
+    let decorated = id.as_ref().and_then(|id| world::stored_property(ctx, id, "Text"));
+    let text: String = decorated.as_ref().and_then(Json::as_str).unwrap_or(text).chars().take(512).collect();
+    if text.is_empty() { return; }
+    let now = Instant::now();
+    let data = states(lua);
+    let mut states = data.0.borrow_mut();
+    let bubbles = &mut states.entry(wk(ctx)).or_default().bubbles;
+    bubbles.retain(|b| b.expires > now);
+    while bubbles.len() >= 64 { bubbles.pop_front(); }
+    let mut remove = bubbles.iter().filter(|b| b.target == target).count().saturating_sub(limit - 1);
+    bubbles.retain(|b| {
+        if remove == 0 || b.target != target { return true; }
+        remove -= 1;
+        false
+    });
+    let label = json!({"class":"TextLabel","name":"ChatBubble","interactive":false,"pointerTarget":"",
+        "text":text,"textWrapped":true,"textSize":field("TextSize"),"textColor":field("TextColor3"),
+        "background":field("BackgroundColor3"),"backgroundTransparency":field("BackgroundTransparency"),
+        "textTransparency":0,"cornerRadius":10,"z":0});
+    bubbles.push_back(Bubble { target, label, expires: now + Duration::from_secs_f64(duration) });
+}
+
+pub(super) fn render_bubbles(lua: &Lua, ctx: &WorldRef, frame: &mut Json) {
+    let Some(data) = lua.app_data_ref::<Rc<ChatStates>>().map(|s| s.clone()) else { return };
+    let mut states = data.0.borrow_mut();
+    let Some(state) = states.get_mut(&wk(ctx)) else { return };
+    let now = Instant::now();
+    state.bubbles.retain(|b| b.expires > now && ctx.borrow().nodes.is_live(&b.target));
+    if state.bubbles.is_empty() { return; }
+    let Some(workspace) = ctx.borrow().services.get("Workspace").cloned() else { return };
+    let Some(project) = super::camera::overlay_projection(lua, ctx) else { return };
+    let Some(gui) = frame["gui"].as_array_mut() else { return };
+    let config = service_id(ctx).and_then(|id| bubble_config(ctx, &id));
+    let setting = |key| config.as_ref().and_then(|id| world::stored_property(ctx, id, key));
+    if setting("Enabled") == Some(json!(false)) { return; }
+    let number = |key, default| setting(key).and_then(|v| v.as_f64()).unwrap_or(default);
+    let max_distance = number("MaxDistance", 100.);
+    let minimize = number("MinimizeDistance", 40.);
+    let offset = number("VerticalStudsOffset", 0.);
+    let spacing = number("BubblesSpacing", 6.);
+    let name = setting("AdorneeName");
+    let name = name.as_ref().and_then(Json::as_str).unwrap_or("HumanoidRootPart");
+    let mut stacks = HashMap::new();
+    let mut labels = Vec::new();
+    for b in state.bubbles.iter().rev() {
+        if !world::is_inside(ctx, &b.target, &workspace) { continue; }
+        let part = if world::is_a(ctx, &b.target, "Model") {
+            ctx.borrow().first_child_named(&b.target, name)
+        } else { None };
+        let anchor = part.as_deref().unwrap_or(&b.target);
+        if !world::is_a(ctx, anchor, "BasePart") { continue; }
+        let Ok(position) = world::get_property(ctx, anchor, "Position") else { continue };
+        let Some(v) = position.get("$vector3") else { continue };
+        let (Some(x), Some(y), Some(z)) = (v[0].as_f64(), v[1].as_f64(), v[2].as_f64()) else { continue };
+        let half = world::get_property(ctx, anchor, "Size").ok()
+            .and_then(|s| s["$vector3"][1].as_f64()).unwrap_or(1.) * 0.5;
+        let Some(([cx, cy], distance)) = project([x, y + half + offset, z]) else { continue };
+        if distance > max_distance { continue; }
+        let height = stacks.entry(&b.target).or_insert(0.);
+        let mut label = b.label.clone();
+        if distance > minimize {
+            if *height > 0. { continue; }
+            label["text"] = json!("…");
+        }
+        let size = label["textSize"].as_f64().unwrap_or(16.).clamp(1., 96.);
+        let width = label["text"].as_str().unwrap_or("").chars().count() as f64 * size * 0.6;
+        let w = (width + 24.).clamp(36., 320.);
+        let h = (width / (w - 24.)).ceil().max(1.) * size * 1.25 + 12.;
+        *height += h + spacing;
+        label["box"] = json!([cx - w / 2., cy - *height, w, h, 0]);
+        label["id"] = json!(format!("chat-bubble:{}", labels.len()));
+        labels.push(label);
+    }
+    gui.splice(..0, labels);
+}
+
 fn display_bubble(lua: &Lua, ctx: &WorldRef, service: &str, args: MultiValue) -> mlua::Result<MultiValue> {
     let mut args = args.into_iter();
     let target = args.next().unwrap_or(Value::Nil);
@@ -701,6 +802,7 @@ fn display_bubble(lua: &Lua, ctx: &WorldRef, service: &str, args: MultiValue) ->
     let text = string_arg(lua, args.next(), 2, "DisplayBubble", true)?;
     let callback = callback_members::assigned(lua, service, "OnBubbleAdded")?;
     if callback.is_nil() && !signals::has_listeners(lua, ctx, service, "BubbleDisplayed")? {
+        queue_bubble(lua, ctx, service, &target, &text, None);
         return Ok(MultiValue::new());
     }
     let bubble = ChatMessage {
@@ -712,8 +814,18 @@ fn display_bubble(lua: &Lua, ctx: &WorldRef, service: &str, args: MultiValue) ->
     if let Value::Function(callback) = callback {
         display_style(lua, ctx, service, &message, Some(target.clone()), callback)?;
     }
+    queue_bubble(lua, ctx, service, &target, &bubble.text, Some(&message));
     signals::fire(lua, ctx, service, "BubbleDisplayed", MultiValue::from_vec(vec![target, message]))?;
     Ok(MultiValue::new())
+}
+
+fn speaker_character(ctx: &WorldRef, message: &ChatMessage) -> Option<String> {
+    let user = source_user_id(ctx, message.text_source.as_deref()?)?;
+    let players = ctx.borrow().services.get("Players").cloned()?;
+    let player = world::children(ctx, &players).into_iter().find(|id| {
+        world::get_property(ctx, id, "UserId").ok().as_ref().and_then(json_i64) == Some(user)
+    })?;
+    wire_ref(&world::get_property(ctx, &player, "Character").ok()?)
 }
 
 fn deliver(lua: &Lua, ctx: &WorldRef, message: &ChatMessage) -> mlua::Result<()> {
@@ -730,6 +842,11 @@ fn deliver(lua: &Lua, ctx: &WorldRef, message: &ChatMessage) -> mlua::Result<()>
         if message.text_source.is_some() && message.status == STATUS_SUCCESS {
             if let Value::Function(callback) = callback_members::assigned(lua, &service, "OnBubbleAdded")? {
                 display_style(lua, ctx, &service, &instance, Some(Value::Nil), callback)?;
+            }
+            if let Some(character) = speaker_character(ctx, message) {
+                if let Ok(target) = world::instance(lua, ctx, &character) {
+                    queue_bubble(lua, ctx, &service, &target, &message.text, Some(&instance));
+                }
             }
         }
     }
@@ -1219,6 +1336,15 @@ mod tests {
         step(&lua, &sched);
         lua.load("assert(observed and not leaked)").exec().unwrap();
         assert!(sent(&ctx).is_empty());
+        let data = states(&lua);
+        {
+            let mut states = data.0.borrow_mut();
+            let bubble = states.get_mut(&wk(&ctx)).unwrap().bubbles.front_mut().unwrap();
+            assert_eq!(bubble.label["textSize"].as_f64(), Some(23.));
+            bubble.expires = Instant::now();
+        }
+        render_bubbles(&lua, &ctx, &mut json!({"gui":[]}));
+        assert!(data.0.borrow()[&wk(&ctx)].bubbles.is_empty());
     }
 
     #[test]

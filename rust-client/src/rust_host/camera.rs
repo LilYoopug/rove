@@ -797,6 +797,31 @@ fn project(
         return Err(error("world point must be finite"));
     }
     let (cf, vp, focal, _) = projection(lua, ctx, id, false)?;
+    let ([x, y, depth], on_screen) = projected_point(&cf, vp, focal, p);
+    let inset = if screen { vp.core } else { vp.device };
+    Ok(MultiValue::from_vec(vec![
+        Value::Vector(Vector::new(
+            (x - inset[0]) as f32,
+            (y - inset[1]) as f32,
+            depth as f32,
+        )),
+        Value::Boolean(on_screen),
+    ]))
+}
+
+pub(super) fn overlay_projection(lua: &Lua, ctx: &WorldRef)
+    -> Option<impl Fn([f64; 3]) -> Option<([f64; 2], f64)>> {
+    let (cf, vp, lens, _) = projection(lua, ctx, &current(ctx)?, false).ok()?;
+    Some(move |point| {
+        let ([x, y, _], visible) = projected_point(&cf, vp, lens, point);
+        visible.then(|| {
+            let distance = (0..3).map(|i| (point[i] - cf.position[i]).powi(2)).sum::<f64>().sqrt();
+            ([x, y], distance)
+        })
+    })
+}
+
+fn projected_point(cf: &CFrameValue, vp: Surface, focal: Lens, p: [f64; 3]) -> ([f64; 3], bool) {
     let v = std::array::from_fn::<_, 3, _>(|i| p[i] - cf.position[i]);
     let local = std::array::from_fn::<_, 3, _>(|i| {
         (0..3).map(|j| cf.rotation[j * 3 + i] * v[j]).sum::<f64>()
@@ -816,15 +841,7 @@ fn project(
         && y >= vp.device[1] - roundoff
         && x <= vp.size[0] - vp.device[2] + roundoff
         && y <= vp.size[1] - vp.device[3] + roundoff;
-    let inset = if screen { vp.core } else { vp.device };
-    Ok(MultiValue::from_vec(vec![
-        Value::Vector(Vector::new(
-            (x - inset[0]) as f32,
-            (y - inset[1]) as f32,
-            depth as f32,
-        )),
-        Value::Boolean(on_screen),
-    ]))
+    ([x, y, depth], on_screen)
 }
 /// Build a world-space ray from a viewport/screen point. Shared with local
 /// mouse picking used by VirtualUser and Player:GetMouse().

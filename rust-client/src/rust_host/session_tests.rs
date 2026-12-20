@@ -1881,6 +1881,53 @@ fn direct_and_byte_requests_return_the_same_values_and_preserve_session_state() 
 }
 
 #[test]
+fn rendered_chat_bubbles_track_parts_and_respect_limits() {
+    let mut session = Session::new();
+    let init = command(&mut session, json!({"op":"init","snapshot":empty_snapshot("bubble"),"memory_mb":16}));
+    assert_eq!(init["ok"], true, "{init}");
+    let mut render = |source: &str| {
+        let ran = command(&mut session, json!({"op":"execute","source":source}));
+        assert_eq!(ran["ok"], true, "{ran}");
+        let result = command(&mut session, json!({"op":"render","parts":false}));
+        result["frame"]["gui"].clone()
+    };
+    let gui = render(r#"
+        workspace.CurrentCamera.CFrame = CFrame.new()
+        target = Instance.new("Part", workspace)
+        target.Anchored = true
+        target.Position = Vector3.new(0,0,-12)
+        chat = game:GetService("TextChatService")
+        chat.BubbleChatConfiguration.MaxBubbles = 1
+        chat:DisplayBubble(target, "first")
+        chat:DisplayBubble(target, "second")
+    "#);
+    assert_eq!(gui[0]["text"], "second", "{gui}");
+    assert_eq!(gui.as_array().unwrap().len(), 1);
+    let moved = render("target.Position = Vector3.new(2,0,-12)");
+    assert!(moved[0]["box"][0].as_f64().unwrap() > gui[0]["box"][0].as_f64().unwrap());
+    assert_eq!(render("target.Position = Vector3.new(0,0,12)"), json!([]));
+    assert_eq!(render("target.Position = Vector3.new(0,0,-12); target.Parent = nil"), json!([]));
+    let far = render("target.Parent = workspace; target.Position = Vector3.new(0,0,-60)");
+    assert_eq!(far[0]["text"], "…");
+    assert_eq!(render("chat.BubbleChatConfiguration.MaxDistance = 20"), json!([]));
+    let styled = render(r#"
+        local avatar = Instance.new("Model", workspace)
+        target.Name = "HumanoidRootPart"
+        target.Parent = avatar
+        target.Position = Vector3.new(0,0,-12)
+        chat.OnBubbleAdded = function()
+            local props = Instance.new("BubbleChatMessageProperties")
+            props.TextSize = 24
+            return props
+        end
+        chat:DisplayBubble(avatar, "avatar")
+    "#);
+    assert_eq!(styled[0]["text"], "avatar");
+    assert_eq!(styled[0]["textSize"].as_f64(), Some(24.));
+    assert_eq!(render("target:Destroy()"), json!([]));
+}
+
+#[test]
 fn drawings_persist_across_response_drain_and_repeated_render() {
     let mut session = Session::new();
     let initialized = command(
