@@ -5210,6 +5210,45 @@ mod scene_cache_tests {
     }
 
     #[test]
+    fn owned_moving_pairs_roller_transfers_pitch_across_clipped_contact() {
+        let parents = HashMap::from([("Part".into(),"BasePart".into())]);
+        for (shape,size,rotation,inertia) in [
+            (5,[2,6,2],[1,0,0,0,1,0,0,0,1],213./80.),
+            (2,[4,2,2],[0,-1,0,1,0,0,0,0,1],19./12.),
+        ] {
+            for rate in [-2.,2.] {
+                let mut nodes = vec![json!({"id":"ws","class_name":"Workspace","received_creation_complete":true,
+                    "properties":{"Gravity":0.}})];
+                let parts = [("1:1",-1.,shape,size,rotation),("1:2",1.,1,[2;3],[1,0,0,0,1,0,0,0,1])];
+                for (id,_,kind,dims,_) in parts {
+                    nodes.push(json!({"id":id,"class_name":"Part","parent":"ws","received_creation_complete":true,
+                        "properties":{"Mass":1.,"Shape":kind,"Size":{"$vector3":dims},"NetworkOwnerV3":9,
+                            "CanCollide":true,"CustomPhysicalProperties":{"$physical_properties":[1,0,0.5,1,1]}}}));
+                }
+                let store = created(json!(nodes));
+                let view = store.view();
+                let mut owner = OwnedPartPoses::default();
+                for (id,x,_,_,rot) in parts {
+                    owner.observe(&[json!({"kind":"OwnedPartCFrame","instance_id":id,"received_sequence":3,
+                        "created_sequence":view.read_only_node(id).unwrap().created_sequence(),"received_owner":9,
+                        "cframe":{"$cframe":{"position":[x,0,0],"rotation":rot}}})]);
+                }
+                owner.advance(&view,&parents,9,true,0.);
+                let left = &mut owner.simulation.bodies.get_mut("1:1").unwrap().frame;
+                left.linear[0] = 15.;
+                left.angular[2] = rate;
+                let step = owner.advance(&view,&parents,9,true,1./240.);
+                assert_eq!(step.parts.len(),2,"{:?}",owner.simulation.skipped);
+                let torque = 1.5*rate/(1./inertia+1.5);
+                for (part,(v,w)) in step.parts.iter().zip([(3.75,rate-torque/inertia),(11.25,torque*1.5)]) {
+                    assert!((part.linear[0]-v).abs()<1e-5 && (part.angular[2]-w).abs()<1e-5,
+                        "{shape} expected {v} {w}, got {part:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn owned_moving_pairs_rotating_edge_hits_while_centers_retreat() {
         let parents = HashMap::from([("Part".into(),"BasePart".into())]);
         for shape in [1,2] {

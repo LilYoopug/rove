@@ -1200,9 +1200,12 @@ fn solve(
             hits.clear();
             let mut elapsed = remaining;
             for &(i,j,contact) in &pairs {
-                if let Some((t,p,n)) = owned_pair_hit(sweep(i),sweep(j)) {
+                if let Some((t,p,other,n)) = owned_pair_hit(sweep(i),sweep(j)) {
                     elapsed = elapsed.min(t);
                     hits.push((t,i,j,contact,p,n,PairImpulse::default()));
+                    if let Some(end) = other {
+                        hits.push((t,i,j,contact,end,n,PairImpulse::default()));
+                    }
                 }
             }
             hits.retain(|hit| hit.0 <= elapsed+1e-10);
