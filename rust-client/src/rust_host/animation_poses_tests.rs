@@ -1149,6 +1149,38 @@ fn sequence_with_mode(player:bool,gated:bool,seed:Option<i32>,layered:bool,varia
 }
 
 #[test]
+fn paused_sequence_waits_for_direction_before_firing_start_marker() {
+    for player in [false,true] {
+        for layered in [false,true] {
+            for reverse in [false,true] {
+                let (lua,ctx)=sequence_with_mode(player,false,None,layered,true,Some("OnceAndHold"));
+                let check = |dt,expected:f64,base:f64,edges:&str| {
+                    step(&lua,&ctx,dt);
+                    let x=lua.load("return joint.Transform.X").eval::<f64>().unwrap();
+                    let want=expected+if layered {base} else {0.};
+                    assert!((x-want).abs()<0.001,"player={player} layered={layered} reverse={reverse}: {x} vs {want}");
+                    if !player {
+                        let sched=lua.app_data_ref::<scheduler::SchedulerRef>().unwrap().clone();
+                        scheduler::step(&lua,&sched,std::time::Instant::now(),std::time::Duration::from_secs(1));
+                        assert_eq!(lua.load("return table.concat(edges,',')").eval::<String>().unwrap(),edges);
+                    }
+                };
+                lua.load("m:SetParameter('Rate',0)").exec().unwrap();
+                check(0.25,0.,0.25,"");
+                let rate=if reverse {-1} else {1};
+                lua.load(format!("m:SetParameter('Rate',{rate})")).exec().unwrap();
+                let edge=if reverse {"A-"} else {"A+"};
+                check(0.125,if reverse {1.5} else {0.5},0.375,edge);
+                lua.load("m:SetParameter('Rate',0)").exec().unwrap();
+                check(0.25,if reverse {1.5} else {0.5},0.625,edge);
+                lua.load(format!("m:SetParameter('Rate',{rate})")).exec().unwrap();
+                check(0.5,0.5,1.125,if reverse {"A-,A+,B+"} else {"A+,A-,B+"});
+            }
+        }
+    }
+}
+
+#[test]
 fn reverse_parent_clock_splits_sequence_at_each_clip_endpoint() {
     for player in [false,true] {
         for layered in [false,true] {
@@ -1434,13 +1466,15 @@ fn priority_select_uses_pin_order_and_interrupt_gates() {
         ("Trigger",false,false,true,false),("Finished",true,true,false,false),
         ("Finished",true,true,true,false),("Finished",true,false,false,true),
         ("Finished",false,false,false,true),("Finished",false,true,false,true),
-        ("Finished",false,true,true,true),
+        ("Finished",false,true,true,true),("Finished",true,true,false,true),
+        ("Finished",true,true,true,true),
     ] {
         let (lua,ctx)=setup();
         lua.globals().set("layered",layered).unwrap();
         lua.globals().set("gate",gate).unwrap();
         lua.globals().set("fast",fast).unwrap();
         lua.globals().set("reversing",fast && split).unwrap();
+        lua.globals().set("pausedStart",fast && split && reverse_parent).unwrap();
         lua.load(r#"
             local g=Instance.new("AnimationGraphDefinition")
             g:SetAttribute("Jumping",false)
@@ -1467,7 +1501,8 @@ fn priority_select_uses_pin_order_and_interrupt_gates() {
             local walk,jump=node("ClipNode"),node("ClipNode")
             walk:SetAttribute("AnimationId","walk")
             if reversing then
-                g:SetAttribute("WalkRate",2)
+                g:SetAttribute("WalkRate",if pausedStart then 0 else 2)
+                if pausedStart then walk:SetAttribute("PlayMode",Enum.AnimationNodePlayMode.OnceAndHold) end
                 condition(walk,"Speed","WalkRate")
             elseif fast then walk:SetAttribute("Speed",2) end
             jump:SetAttribute("AnimationId","jump")
@@ -1497,6 +1532,13 @@ fn priority_select_uses_pin_order_and_interrupt_gates() {
             lua.globals().set("expected",x).unwrap();
             lua.load("assert(math.abs(joint.Transform.X-expected)<.001,gate..':'..tostring(joint.Transform.X))").exec().unwrap();
         };
+        if fast && split && reverse_parent {
+            check(0.25,0.);
+            lua.load("m:SetParameter('Jumping',true); m:AdjustSpeed(-1); m:SetParameter('WalkRate',2)").exec().unwrap();
+            check(0.25,3.);
+            check(1.,10.5);
+            continue;
+        }
         check(if fast {0.25} else {0.5},1.);
         if reverse_parent {
             lua.load("m:SetParameter('Jumping',true); m:AdjustSpeed(-1)").exec().unwrap();

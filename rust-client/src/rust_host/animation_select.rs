@@ -23,6 +23,7 @@ struct State {
     age: f64,
     before: f64,
     started: bool,
+    waiting_for_rate: bool,
     cycles: u32,
     boundary: bool,
     defer_overlap: bool,
@@ -423,7 +424,7 @@ impl Selector {
                         } else {
                             0.
                         };
-                        let remaining = if restart || s.current.is_none() {
+                        let remaining = if restart || s.current.is_none() || s.waiting_for_rate {
                             duration
                         } else {
                             let phase = start * rate + bias - self.origins[i].get();
@@ -482,7 +483,11 @@ impl Selector {
                             .get(id)
                             .and_then(|c| c["length"].as_f64())
                             .is_some_and(|full| {
-                                let left = distance_to_boundary(phase, direction * rate, w.duration(full), w.once());
+                                let left = if s.waiting_for_rate {
+                                    w.duration(full)
+                                } else {
+                                    distance_to_boundary(phase, direction * rate, w.duration(full), w.once())
+                                };
                                 if left <= 0. {
                                     return true;
                                 }
@@ -509,8 +514,8 @@ impl Selector {
                 None => self.names.get(&self.default).copied(),
             }
         };
-        s.started = restart || next != s.current;
-        if s.started {
+        let changed = restart || next != s.current;
+        if changed {
             s.previous = s.current;
             s.previous_reversed = s.current_reversed;
             if s.previous == next {
@@ -518,10 +523,18 @@ impl Selector {
             }
             s.current = next;
             s.age = 0.;
+        }
+        // A paused selection can begin its crossfade before its clip has a
+        // direction. Anchor the first moving segment without resetting age.
+        s.started = false;
+        if changed || s.waiting_for_rate {
+            s.waiting_for_rate = false;
             if let Some(i) = next {
                 let (_, id, w) = &b.stops[i];
                 let (rate, bias) = g.clock(*w);
-                let backwards = delta.is_sign_negative() != rate.is_sign_negative();
+                s.waiting_for_rate = rate == 0.;
+                s.started = !s.waiting_for_rate;
+                let backwards = s.started && delta.is_sign_negative() != rate.is_sign_negative();
                 s.current_reversed = backwards;
                 let initial = if w.once() && backwards {
                     clips.get(id).and_then(|c| c["length"].as_f64())
