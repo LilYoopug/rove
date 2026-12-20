@@ -8248,6 +8248,56 @@ fn physical_animation_wakes_only_when_a_drive_can_apply_force() {
 }
 
 #[test]
+fn animation_mode_round_trip_retires_physical_loads() {
+    for replicated in [false,true] {
+        let (lua, ctx, _) = tests::setup_world(Vec::new());
+        lua.load(r#"
+            workspace.Gravity=0
+            local function body(x)
+                local p=Instance.new("Part",workspace)
+                p.CanCollide=false
+                p.Position=Vector3.new(x,50,0)
+                return Instance.new("Attachment",p)
+            end
+            j=Instance.new("AnimationConstraint",workspace)
+            j.Attachment0,j.Attachment1=body(0),body(6)
+            j.Transform=CFrame.Angles(0,0,1)
+            j.MaxForce,j.MaxTorque=40,5
+            j.IsKinematic=false
+            workspace:StepPhysics(1/60)
+            function loaded()
+                for side=0,1 do
+                    assert(j:GetDebugAppliedForce(side).Magnitude>1,"missing force")
+                    assert(j:GetDebugAppliedTorque(side).Magnitude>1,"missing torque")
+                end
+            end
+            loaded()
+        "#).exec().unwrap();
+        if replicated {
+            let id = world::instance_id(&lua.globals().get::<Value>("j").unwrap()).unwrap();
+            let start = ctx.borrow().sequence;
+            world::apply_delta_with_lua(&lua,&ctx,&json!({
+                "version":1,"delta":true,"sequence":start+2,"actions":[
+                    {"kind":"set","id":id,"sequence":start+1,"fields":{"IsKinematic":true}},
+                    {"kind":"set_property","id":id,"sequence":start+2,"property":"IsKinematic","value":false}
+                ]
+            }),None).unwrap();
+        } else {
+            lua.load("j.IsKinematic=false; loaded(); j.IsKinematic=true; j.IsKinematic=false").exec().unwrap();
+        }
+        lua.load(r#"
+            for side=0,1 do
+                assert(j:GetDebugAppliedForce(side)==Vector3.zero,"stale force")
+                assert(j:GetDebugAppliedTorque(side)==Vector3.zero,"stale torque")
+            end
+            j.Transform=CFrame.new(3,0,0)*CFrame.Angles(0,0,-1)
+            workspace:StepPhysics(1/60)
+            loaded()
+        "#).exec().unwrap();
+    }
+}
+
+#[test]
 fn physical_animation_joint_caps_both_reactions() {
     run(r#"
         local q,b = body(4)
