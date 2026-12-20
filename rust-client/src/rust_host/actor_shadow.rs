@@ -426,7 +426,7 @@ pub(crate) fn merge_actor_journal_traced(
                 set_property(lua, root_world, actor_id, row)?;
                 report.applied += 1;
             }
-            "apply_mesh" => {
+            "apply_mesh" | "substitute_geometry" => {
                 let id = row["id"].as_str().ok_or_else(|| error("Actor mesh needs a target"))?;
                 let source = row["source"].as_str().ok_or_else(|| error("Actor mesh needs a source"))?;
                 let input = row["_base_local_revisions"][source].as_u64()
@@ -437,7 +437,12 @@ pub(crate) fn merge_actor_journal_traced(
                     && source_node_matches(actor_world, root_world, id, retiring(id))
                     && source_node_matches(actor_world, root_world, source, retiring(source))
                 {
-                    super::geometry::apply_mesh::replay(root_world, id, source, &row["fields"])?
+                    if kind == "substitute_geometry" {
+                        super::editable::replay_substitution(root_world, id, source, &row["fields"])?
+                            .then(Vec::new)
+                    } else {
+                        super::geometry::apply_mesh::replay(root_world, id, source, &row["fields"])?
+                    }
                 } else {
                     None
                 };
@@ -447,7 +452,7 @@ pub(crate) fn merge_actor_journal_traced(
                     report.applied += 1;
                 } else {
                     report.first_conflict.get_or_insert(index);
-                    report.conflicts.push(format!("apply_mesh:{id}"));
+                    report.conflicts.push(format!("{kind}:{id}"));
                 }
             }
             "pose_batch" => {
