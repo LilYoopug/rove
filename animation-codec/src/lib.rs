@@ -590,12 +590,12 @@ mod curves {
     /// FloatCurve.ValuesAndTimes: u32 version (2), u32 n, n keys of 14 bytes
     /// (u8 mode, u8 tangent flags, f32 value, f32 left, f32 right), then u32
     /// version (1), u32 n, n signed i32 times in 1/2400 s ticks.
-    fn float_keys<Id>(node: &Node<Id>) -> Option<Vec<Key>> {
-        let bytes: &[u8] = match node.props.get("ValuesAndTimes") {
-            PropRef::Bin(v) => v,
-            _ => return None,
-        };
-        decode_float_keys(bytes)
+    fn float_keys<Id>(node: &Node<Id>) -> Result<Option<Vec<Key>>, &'static str> {
+        match node.props.get("ValuesAndTimes") {
+            PropRef::Missing => Ok(None),
+            PropRef::Bin(bytes) => decode_float_keys(bytes).map(Some).ok_or("invalid_float_curve"),
+            _ => Err("invalid_float_curve"),
+        }
     }
 
     /// Version 2 marker strings are NUL-terminated and followed by a
@@ -839,14 +839,16 @@ mod curves {
         keys: Vec<Key>,
     }
 
-    fn component<D: Dom>(dom: &D, curve: &Node<D::Id>, axis: &str) -> Vec<Key> {
-        curve
-            .children
-            .iter()
-            .filter_map(|r| dom.get(*r))
-            .find(|c| c.class == "FloatCurve" && c.name == axis)
-            .and_then(|c| float_keys(&c))
-            .unwrap_or_default()
+    fn components<D: Dom>(dom: &D, curve: &Node<D::Id>) -> Result<[Vec<Key>; 3], &'static str> {
+        let mut axes = [None, None, None];
+        for child in curve.children.iter().filter_map(|r| dom.get(*r)) {
+            if child.class != "FloatCurve" { continue; }
+            let index = match child.name { "X" => 0, "Y" => 1, "Z" => 2, _ => continue };
+            if axes[index].is_none() {
+                axes[index] = Some(float_keys(&child)?.unwrap_or_default());
+            }
+        }
+        Ok(axes.map(Option::unwrap_or_default))
     }
 
     fn walk<D: Dom>(
@@ -872,20 +874,22 @@ mod curves {
             let Some(child) = dom.get(*r) else { continue };
             match (child.class, child.name) {
                 ("Vector3Curve", "Position") => {
-                    channel.position = ["X", "Y", "Z"].map(|a| component(dom, &child, a));
+                    channel.position = components(dom, &child)?;
                     has = true;
                 }
                 ("RotationCurve", "Rotation") => {
-                    if let PropRef::Bin(bytes) = child.props.get("ValuesAndTimes") {
-                        let keys = decode_rotation_keys(bytes).ok_or("invalid_rotation_curve")?;
-                        if !keys.is_empty() {
-                            channel.quaternion = keys;
-                            has = true;
-                        }
+                    let keys = match child.props.get("ValuesAndTimes") {
+                        PropRef::Missing => continue,
+                        PropRef::Bin(bytes) => decode_rotation_keys(bytes).ok_or("invalid_rotation_curve")?,
+                        _ => return Err("invalid_rotation_curve"),
+                    };
+                    if !keys.is_empty() {
+                        channel.quaternion = keys;
+                        has = true;
                     }
                 }
                 ("EulerRotationCurve", "Rotation") => {
-                    channel.rotation = ["X", "Y", "Z"].map(|a| component(dom, &child, a));
+                    channel.rotation = components(dom, &child)?;
                     channel.order = match child.props.get("RotationOrder") {
                         PropRef::Enum(v) => v,
                         _ => 0,
@@ -896,7 +900,7 @@ mod curves {
                     for r in child.children {
                         let Some(curve) = dom.get(*r) else { continue };
                         if curve.class == "FloatCurve" {
-                            if let Some(keys) = float_keys(&curve) {
+                            if let Some(keys) = float_keys(&curve)? {
                                 let mut p = path.clone();
                                 p.push("FaceControls".into());
                                 p.push(curve.name.to_owned());
@@ -1596,6 +1600,31 @@ mod tests {
         let rotation = &out["keyframes"][10]["poses"][0]["rotation"];
         let angle = std::f64::consts::FRAC_PI_2 * 7. / 27.;
         assert!((rotation[2].as_f64().unwrap()-angle.sin()).abs()<1e-6);
+    }
+
+    #[test]
+    fn malformed_axes_and_facial_channels_are_not_silent_defaults() {
+        let clip = |class: &str, name: &str, axis: InstanceBuilder| {
+            decode_authored(InstanceBuilder::new("CurveAnimation").with_child(
+                InstanceBuilder::new("Folder").with_name("Head")
+                    .with_child(InstanceBuilder::new(class).with_name(name).with_child(axis))))
+        };
+        let axis = || InstanceBuilder::new("FloatCurve").with_name("X");
+        let broken = || axis().with_property("ValuesAndTimes", BinaryString::from(vec![2u8,0,0]));
+        for (class, name) in [("Vector3Curve","Position"), ("EulerRotationCurve","Rotation"),
+                              ("Folder","FaceControls")] {
+            assert_eq!(clip(class, name, broken()).unwrap_err(), "invalid_float_curve");
+        }
+        let empty = clip("Vector3Curve", "Position", axis()).unwrap();
+        assert_eq!(empty["keyframes"][0]["poses"][0]["position"], json!([0.,0.,0.]));
+        // Binary models serialize properties column-wise. Check the writer's
+        // default for an absent axis alongside an explicit empty key list.
+        let bytes = vec![2u8,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0];
+        let position = InstanceBuilder::new("Vector3Curve").with_name("Position")
+            .with_child(axis()).with_child(InstanceBuilder::new("FloatCurve").with_name("Y")
+                .with_property("ValuesAndTimes", BinaryString::from(bytes)));
+        decode_authored(InstanceBuilder::new("CurveAnimation").with_child(
+            InstanceBuilder::new("Folder").with_name("Head").with_child(position))).unwrap();
     }
 
     #[test]
