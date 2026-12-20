@@ -457,6 +457,7 @@ fn start_blend_expression(lua: &Lua, player: bool, expression: &str) {
         g:SetAttribute("Stick",Vector2.zero)
         g:SetAttribute("Tint",Color3.new())
         g:SetAttribute("Mode","walk")
+        if enumGraph then g:SetAttribute("Motion",Enum.HumanoidStateType.Running) end
         g:SetAttribute("Tempo",1)
         local function node(kind)
             local n=Instance.new("AnimationNodeDefinition",g)
@@ -684,6 +685,31 @@ fn graph_space_conversions_update_locomotion_when_facing_changes() {
         lua.load("assert(math.abs(joint.Transform.X)<.001); movement:SetParameter('Facing',nil)").exec().unwrap();
         step(&lua,&ctx,0.);
         lua.load("assert(joint.Transform.X==6)").exec().unwrap();
+    }
+}
+
+#[test]
+fn graph_enum_blend_tracks_typed_overrides_and_defaults() {
+    for player in [false, true] {
+        let (lua, ctx) = setup();
+        lua.globals().set("enumGraph", true).unwrap();
+        start_blend_expression(&lua, player,
+            "if Motion==Enum.HumanoidStateType.Running then return 1 end\nreturn if Motion.Name=='Swimming' then 0.5 else 0");
+        step(&lua, &ctx, 0.);
+        for (name, x) in [("Idle", 0.), ("Walk", 4.), ("Run", 12.)] {
+            complete(&lua, name, clip(x));
+        }
+        step(&lua, &ctx, 1.);
+        lua.load("assert(joint.Transform.X==6)").exec().unwrap();
+        for (state, expected) in [
+            ("Enum.HumanoidStateType.Swimming", 2),
+            ("Enum.HumanoidStateType.Jumping", 0),
+            ("nil", 6),
+        ] {
+            lua.load(format!("movement:SetParameter('Motion',{state})")).exec().unwrap();
+            step(&lua, &ctx, 0.);
+            lua.load(format!("assert(joint.Transform.X=={expected},'{state}: '..joint.Transform.X)")).exec().unwrap();
+        }
     }
 }
 

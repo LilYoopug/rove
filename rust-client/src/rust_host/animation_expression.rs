@@ -1,6 +1,31 @@
 //! Graph expressions driving numeric inputs. Never run asset text as Luau.
 use super::*;
 use crate::rust_host::cframe::{self, CFrameValue};
+use crate::rust_host::enums;
+
+#[test]
+fn graph_enum_parameters_keep_their_type() {
+    let lua = Lua::new();
+    crate::rust_host::enums::install(&lua).unwrap();
+    cframe::install(&lua).unwrap();
+    crate::rust_host::numeric::install(&lua).unwrap();
+    let defaults = serde_json::Map::from_iter([("Order".into(),json!({"$enum":{"type":"RotationOrder","value":0}}))]);
+    let params = lua.create_table().unwrap();
+    for text in [
+        "return if Order==Enum.Axis.X then 99 else Order.Value",
+        "return if Order.Name=='XYZ' then 2 else 1",
+        "return if Order.EnumType==Enum.RotationOrder then 1 else 0",
+        "return CFrame.fromEulerAngles(.3,.4,.5,Order).LookVector.X",
+    ] {
+        let formula = Formula::parse(text, &defaults).unwrap_or_else(|| panic!("{text}"));
+        for order in ["XYZ","ZXY","YXZ"] {
+            let item = crate::rust_host::enums::enum_item(&lua,"RotationOrder",order).unwrap();
+            lua.globals().set("Order",item.clone()).unwrap();
+            params.set("Order",if order=="XYZ" { None } else { Some(item) }).unwrap();
+            assert_eq!(formula.evaluate(Some(&params)), Some(lua.load(text).eval::<f64>().unwrap()), "{text}");
+        }
+    }
+}
 
 #[test]
 fn graph_rotation_orders_match_luau() {
@@ -415,7 +440,8 @@ enum VectorMethod {
 }
 enum FrameParts { Euler(usize), OrderedEuler, AxisAngle, Matrix }
 enum Op {
-    RotationOrder(usize),
+    EnumType(&'static str),
+    EnumItem(&'static str, &'static str, i32),
     Unpack(FrameParts, usize),
     AngleBetween,
     Orthonormalize,
@@ -881,10 +907,16 @@ impl Parser<'_> {
             self.eat(")").then_some(())?;
         } else if self.eat("math.") {
             self.math(depth)?;
-        } else if self.eat("Enum.RotationOrder.") {
-            let (_, order) = crate::rust_host::enums::catalog_iter("RotationOrder")?
-                .find(|(name, _)| self.keyword(name))?;
-            self.code.push(Op::RotationOrder(order as usize));
+        } else if self.eat("Enum.") {
+            let len = self.rest.bytes().take_while(|b| b.is_ascii_alphanumeric() || *b == b'_').count();
+            let kind = enums::catalog_type(&self.rest[..len])?;
+            self.rest = &self.rest[len..];
+            if !self.rest.trim_start().starts_with("..") && self.eat(".") {
+                let (name, value) = enums::catalog_iter(kind)?.find(|(name, _)| self.keyword(name))?;
+                self.code.push(Op::EnumItem(kind, name, value));
+            } else {
+                self.code.push(Op::EnumType(kind));
+            }
         } else if self.eat("CFrame.") {
             self.frame(depth)?;
         } else if self.eat("Vector3.") {
@@ -940,6 +972,7 @@ impl Parser<'_> {
                     || default.is_boolean()
                     || default.is_string()
                     || Tuple::decode(default).is_some()
+                    || enum_default(default).is_some()
                     || default.get("$cframe").is_some())
                 {
                     return None;
@@ -1024,6 +1057,7 @@ impl Parser<'_> {
                 "YVector",
                 "ZVector",
                 "Name",
+                "EnumType",
                 "Value",
             ]
             .into_iter()
@@ -1195,12 +1229,13 @@ impl Formula {
                     n += width;
                     continue;
                 }
-                Op::RotationOrder(order) => RotationOrder(*order),
+                Op::EnumType(kind) => EnumType(kind),
+                Op::EnumItem(kind, name, value) => EnumItem(kind, name, *value),
                 Op::Unpack(parts, width) => {
                     let parts = if matches!(parts, FrameParts::OrderedEuler) {
                         n = n.checked_sub(1)?;
-                        let RotationOrder(order) = stack[n] else { return None };
-                        &FrameParts::Euler(order)
+                        let EnumItem("RotationOrder", _, order @ 0..=5) = stack[n] else { return None };
+                        &FrameParts::Euler(order as usize)
                     } else { parts };
                     n = n.checked_sub(1)?;
                     let Frame(f) = &stack[n] else { return None };
@@ -1336,9 +1371,10 @@ impl Formula {
                     match &stack[n] {
                         Components(v) => v.member(key)?,
                         Frame(f) => f.member(key)?,
-                        RotationOrder(order) => match *key {
-                            "Name" => Text(crate::rust_host::enums::catalog_name("RotationOrder", *order as i64)?.as_bytes()),
-                            "Value" => Num(*order as f64),
+                        EnumItem(kind, name, value) => match *key {
+                            "EnumType" => EnumType(kind),
+                            "Name" => Text(name.as_bytes()),
+                            "Value" => Num(*value as f64),
                             _ => return None,
                         },
                         _ => return None,
@@ -1419,6 +1455,8 @@ impl Formula {
                                 Components(Tuple(Kind::V2, [t.x as f32, t.y as f32, 0.]))
                             } else if cframe::is_cframe(&v) {
                                 Frame(FrameData::from_frame(cframe::userdata_value(&v).ok()?)?)
+                            } else if let Some((kind, name, value)) = enums::item_parts(&v) {
+                                EnumItem(kind, name, value)
                             } else {
                                 let t = v.borrow::<Color3>().ok()?;
                                 Components(Tuple(Kind::Color, [t.r as f32, t.g as f32, t.b as f32]))
@@ -1435,6 +1473,7 @@ impl Formula {
                                         .ok()?,
                                 )?)
                             }
+                            Json::Object(_) if default.get("$enum").is_some() => enum_default(default)?,
                             Json::Object(_) => Components(Tuple::decode(default)?),
                             _ => Num(default.as_f64()?),
                         },
@@ -1719,7 +1758,7 @@ impl FrameData {
             FrameCtor::OrderedEuler => {
                 let order = match args.get(3) {
                     None => 0,
-                    Some(Scalar::RotationOrder(order)) => *order,
+                    Some(Scalar::EnumItem("RotationOrder", _, order @ 0..=5)) => *order as usize,
                     _ => return None,
                 };
                 cframe::ordered_euler(args[0].number()?, args[1].number()?, args[2].number()?, order).ok()?
@@ -1822,9 +1861,18 @@ impl FrameData {
     }
 }
 
+fn enum_default(default: &Json) -> Option<Scalar<'static>> {
+    let body = default.get("$enum")?;
+    let kind = enums::catalog_type(body.get("type")?.as_str()?)?;
+    let value = body.get("value")?.as_i64()?;
+    let name = enums::catalog_name(kind, value)?;
+    Some(Scalar::EnumItem(kind, name, value as i32))
+}
+
 #[derive(Clone)]
 enum Scalar<'a> {
-    RotationOrder(usize),
+    EnumType(&'static str),
+    EnumItem(&'static str, &'static str, i32),
     Frame(FrameData),
     Components(Tuple),
     Nil,
@@ -1865,7 +1913,8 @@ impl Scalar<'_> {
         use Scalar::*;
         match (self, other) {
             (Nil, Nil) => true,
-            (RotationOrder(a), RotationOrder(b)) => a == b,
+            (EnumType(a), EnumType(b)) => a == b,
+            (EnumItem(a, _, x), EnumItem(b, _, y)) => a == b && x == y,
             (Frame(a), Frame(b)) => a == b,
             (Components(a), Components(b)) => a == b,
             (Bool(a), Bool(b)) => a == b,
