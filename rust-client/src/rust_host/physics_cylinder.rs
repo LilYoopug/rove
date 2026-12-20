@@ -170,6 +170,10 @@ impl AngularImpact {
 }
 
 impl Spin {
+    pub(super) fn powered(&self) -> bool {
+        self.torque > 0. && (self.mode != 1 || self.acceleration > 0.)
+    }
+
     pub(super) fn surface(
         ctx: &world::WorldRef, id: &str, cls: &str, part: &str,
         clock: Option<&mut dyn FnMut(f64, f64, f64) -> f64>,

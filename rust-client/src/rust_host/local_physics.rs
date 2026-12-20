@@ -364,7 +364,66 @@ fn motion_bucket(bodies: &[SimulatedAssembly], i: usize, gravity: f64, load: App
         demand = demand.max(len3(acceleration) / width);
         if torque != [0.; 3] { demand = demand.max(len3(body.spin(torque))); }
     }
+    demand_bucket(demand)
+}
+
+fn demand_bucket(demand: f64) -> usize {
     if demand > 120.*120. { 2 } else if demand > 60.*60. { 1 } else { 0 }
+}
+
+// These drives only write endpoint velocities. Probe one slow tick and
+// restore both endpoints before sampling another joint or integrating.
+fn drive_bucket(mc: &MechanicalConstraintSpec, bodies: &mut [SimulatedAssembly], gravity: f64) -> usize {
+    let powered = match &mc.kind {
+        ConstraintKind::Hinge(spin) => spin.powered(),
+        ConstraintKind::Prismatic { spin, actuator_type, motor_max_force, motor_max_accel,
+            servo_max_force, limits_enabled, lower_limit, upper_limit, .. } => {
+            spin.as_ref().is_some_and(|s| s.powered()) ||
+                (!(*limits_enabled && lower_limit == upper_limit) && match actuator_type {
+                    1 => *motor_max_force > 0. && *motor_max_accel > 0.,
+                    2 => *servo_max_force > 0.,
+                    _ => false,
+                })
+        }
+        _ => false,
+    };
+    if !powered { return 0; }
+    let h = 1. / DEFAULT_STEP_HZ;
+    let ends = [mc.ep0.body(), mc.ep1.body()];
+    let saved = ends.map(|idx| idx.map(|i| (i, bodies[i].lin_vel, bodies[i].ang_vel)));
+    for i in ends.into_iter().flatten() {
+        if !bodies[i].humanoid_flying { bodies[i].lin_vel[1] -= gravity * h; }
+    }
+    if ends.contains(&None) && !matches!(mc.kind, ConstraintKind::Prismatic { spin: None, .. }) {
+        apply_fixed_drive(mc, bodies, h, gravity);
+    } else {
+        apply_constraint_actuators(mc, bodies, h, gravity);
+    }
+    let mut demand = 0_f64;
+    for (i, linear, angular) in saved.into_iter().flatten() {
+        let b = &mut bodies[i];
+        demand = demand.max(dot3(b.lin_vel, b.lin_vel) / motion_width(b).powi(2))
+            .max(dot3(b.ang_vel, b.ang_vel));
+        b.lin_vel = linear;
+        b.ang_vel = angular;
+    }
+    demand_bucket(demand)
+}
+
+fn apply_fixed_drive(mc: &MechanicalConstraintSpec, bodies: &mut [SimulatedAssembly],
+    h: f64, gravity: f64) {
+    match &mc.kind {
+        ConstraintKind::Hinge(spin) => spin.fixed_drive(mc, bodies, h, gravity, None),
+        ConstraintKind::Prismatic { spin: Some(spin), limits_enabled, lower_limit, upper_limit, .. } => {
+            let rail = if *limits_enabled && lower_limit == upper_limit {
+                slider::Stop::Locked
+            } else {
+                slider::Stop::Free
+            };
+            spin.fixed_drive(mc, bodies, h, gravity, Some(rail));
+        }
+        _ => unreachable!(),
+    }
 }
 
 // Preserve the old worst-case 512-body, quarter-second pair budget.
@@ -5938,6 +5997,7 @@ fn run_simulation(
     let mut spring_stops = Vec::new();
     let mut angular_limits = Vec::new();
     let mut joint_forces = HashMap::<usize, AppliedLoad>::default();
+    let mut drive_rate = 0;
     for (index, mc) in mech_constraints.iter().enumerate() {
         // Constraint impulses must not be overwritten by walking input.
         for i in mc.recipients() {
@@ -5952,6 +6012,10 @@ fn run_simulation(
             // whole frame can hide the peak acceleration of a stiff spring.
             let h = dt / clocks[2] as f64;
             let sample = match mc.kind {
+                ConstraintKind::Hinge(_) | ConstraintKind::Prismatic { .. } if drive_rate < 2 => {
+                    drive_rate = drive_rate.max(drive_bucket(mc, &mut assemblies, gravity));
+                    None
+                }
                 ConstraintKind::Line(line) => line.sample(mc, &assemblies, 1.),
                 ConstraintKind::Spring { max_force, stiffness, damping, .. }
                     if max_force > 0. && (stiffness > 0. || damping > 0.) => {
@@ -6019,6 +6083,7 @@ fn run_simulation(
         let work = if explicit_call { MAX_EXPLICIT_PAIR_WORK }
             else { MAX_SIMULATED_ASSEMBLIES.pow(2) * substep_count(MAX_AUTO_DT) };
         let cap = (work / count / count).min(MAX_EXPLICIT_BODY_STEPS / count);
+        if clocks[drive_rate] <= cap { regular_steps = regular_steps.max(clocks[drive_rate]); }
         for i in 0..assemblies.len() {
             let load = joint_forces.get(&i).copied().unwrap_or_default();
             let steps = clocks[motion_bucket(&assemblies, i, gravity, load)];
@@ -6590,17 +6655,9 @@ fn run_simulation(
                     |b| match &mc.kind {
                         ConstraintKind::Animation(drive) => drive.apply(mc, b, h),
                         ConstraintKind::Rope { winch: Some(motor), .. } => motor.apply(mc, b, h),
-                        ConstraintKind::Hinge(spin) => spin.fixed_drive(mc, b, h, gravity, None),
+                        ConstraintKind::Hinge(_) | ConstraintKind::Prismatic { spin: Some(_), .. } =>
+                            apply_fixed_drive(mc, b, h, gravity),
                         ConstraintKind::Socket(_) => bearing.as_ref().unwrap().fixed_drive(mc, b, h, gravity, None),
-                        ConstraintKind::Prismatic { spin: Some(spin), limits_enabled,
-                            lower_limit, upper_limit, .. } => {
-                            let rail = if *limits_enabled && lower_limit == upper_limit {
-                                slider::Stop::Locked
-                            } else {
-                                slider::Stop::Free
-                            };
-                            spin.fixed_drive(mc, b, h, gravity, Some(rail));
-                        }
                         _ => unreachable!(),
                     });
             }
