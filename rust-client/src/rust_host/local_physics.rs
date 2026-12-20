@@ -289,6 +289,14 @@ fn motion_bucket(body: &SimulatedAssembly, gravity: f64) -> usize {
                 MoverSpec::Torque { torque: t, frame } => {
                     torque = add3(torque, mul_mat_vec(&frame.basis(&body.rot), *t));
                 }
+                MoverSpec::LinearVelocity(drive) => {
+                    let speed = drive.preview_linear(body, 1. / DEFAULT_STEP_HZ);
+                    demand = demand.max(dot3(speed, speed) / (width * width));
+                }
+                MoverSpec::AngularVelocity(drive) => {
+                    let spin = drive.preview_angular(body, 1. / DEFAULT_STEP_HZ);
+                    demand = demand.max(dot3(spin, spin));
+                }
                 _ => {}
             }
         }
