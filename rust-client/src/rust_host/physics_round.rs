@@ -88,6 +88,21 @@ pub(super) fn barrel_contact(a: &geometry::PosedPrimitive, b: &geometry::PosedPr
     }
 }
 
+// A capsule's straight side runs along local Y. Only the part of that
+// line clipped to the other face can carry pressure.
+pub(super) fn barrel_ends(
+    a: &geometry::PosedPrimitive, b: &geometry::PosedPrimitive, face: summaries::Face,
+) -> Option<[[f64; 3]; 2]> {
+    if face.length <= 1e-7 { return None; }
+    let cap = match (a.shape, b.shape) {
+        (5, 1) => a,
+        (1, 5) => b,
+        _ => return None,
+    };
+    let edge = scale3(normalize3(col1(&cap.rotation)), face.length * 0.5);
+    Some([sub3(face.point, edge), add3(face.point, edge)])
+}
+
 pub(super) fn member_contact(
     a: &geometry::PosedPrimitive,
     b: &geometry::PosedPrimitive,
@@ -1500,6 +1515,9 @@ fn resolve_batch(
                 };
                 let valid = if let Some(valid) = mesh_pair_points(ctx, (a,x), (b,y), patch, half, &mut add) {
                     valid
+                } else if let Some(ends) = barrel_ends(&p, &q, patch) {
+                    for end in ends { add(end); }
+                    true
                 } else if p.shape == 2 || q.shape == 2 {
                     drum::boundary(&p, &q, patch, spin, add)
                 } else {
@@ -3854,6 +3872,8 @@ fn resolve_patch_edges(
         if let Some(valid) = mesh_pair_points(ctx, (a,i), (b,j), corrected, [0.;3],
             |p| emit(sub3(p,a.center()))) {
             if !valid { return false; }
+        } else if let Some(ends) = barrel_ends(&p, &q, corrected) {
+            for end in ends { emit(sub3(end, a.center())); }
         } else if p.shape == 2 || q.shape == 2 {
             if !drum::boundary(&p, &q, corrected, sub3(a.ang_vel, b.ang_vel),
                 |point| emit(sub3(point, a.center()))) { return false; }
@@ -3995,7 +4015,7 @@ pub(super) fn resolve_material(
         face.area > 0. || face.length > 1e-7
     } else if a.compound() || b.compound() {
         false
-    } else if a.shape == 2 || b.shape == 2 {
+    } else if a.shape == 2 || b.shape == 2 || matches!((a.shape, b.shape), (1, 5) | (5, 1)) {
         face.area > 0. || face.length > 1e-7
     } else {
         face.area > 0. && ((a.shape == 1 && b.shape == 1) || poly::pair(a, b))

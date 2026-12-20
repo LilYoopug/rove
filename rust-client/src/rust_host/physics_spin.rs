@@ -2442,11 +2442,8 @@ fn cast_contact(a: Flight, b: Flight, limit: f64, check_edges: bool, resolve_edg
                                 count += 1;
                             }
                         };
-                        if face.length>0. && (p.shape==5 || q.shape==5) {
-                            let cap = if p.shape==5 {&p} else {&q};
-                            let edge = scale3(normalize3(col1(&cap.rotation)),face.length*0.5);
-                            check(sub3(face.point,edge));
-                            check(add3(face.point,edge));
+                        if let Some(ends) = round::barrel_ends(&p, &q, face) {
+                            for end in ends { check(end); }
                         } else if p.shape != 2 && q.shape != 2 {
                             poly::face_points(a.pivot(time), face.normal, &p, &q,
                                 |arm| check(add3(a.pivot(time), arm)));

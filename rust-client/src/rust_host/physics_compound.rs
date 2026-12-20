@@ -1226,7 +1226,7 @@ fn cast_pair(
     }
     // The convex sweep reports a single witness. Recover the actual
     // segment or disc at entry before merging simultaneous member hits.
-    if a.shape == 2 || b.shape == 2 {
+    if a.shape == 2 || b.shape == 2 || matches!((a.shape, b.shape), (5, 1) | (1, 5)) {
         let mut moved = *a;
         moved.position = add3(a.position, scale3(dir, d));
         if let Some((face, depth)) = round::member_contact(&moved, b, v) {
@@ -1396,6 +1396,8 @@ impl Shapes {
                     && !(angular
                         && (((left_mesh.is_some() || right_mesh.is_some()) && face.area > 0.)
                             || (matches!(moving.shape, 1 | 3 | 4) && matches!(target_piece.shape, 1 | 3 | 4) && face.area > 0.)
+                            || (matches!((moving.shape, target_piece.shape), (5, 1) | (1, 5))
+                                && face.length > 1e-7)
                             || ((moving.shape == 2 || target_piece.shape == 2)
                                 && (face.area > 0. || face.length > 1e-7))))
                 {

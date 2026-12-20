@@ -358,6 +358,49 @@ fn welded_boxes_exchange_impulses_across_both_halves() {
 }
 
 #[test]
+fn free_capsule_and_block_exchange_pitch_and_rebound() {
+    run(r#"
+        for _,rate in {-2,2} do
+            local cap,box=body(0),body(0)
+            if rate<0 then cap,box=box,cap end
+            cap.Shape=Enum.PartType.Capsule
+            cap.Size=v(2,6,2)
+            cap.CFrame=CFrame.new(0,52,0)*CFrame.Angles(0,0,math.pi/2)
+            for _,part in {cap,box} do
+                part.CanCollide=true
+                part.CustomPhysicalProperties=PhysicalProperties.new(1,0,.5)
+            end
+            cap.AssemblyAngularVelocity=v(0,0,rate)
+            cap.AssemblyLinearVelocity=v(0,-15,0)
+            local ma,mb=cap.AssemblyMass,box.AssemblyMass
+            local ia,ib=ma*213/80,mb*2/3
+            local impulse=22.5/(1/ma+1/mb)
+            local torque=1.5*rate/(1/ia+1/ib)
+            workspace:StepPhysics(1/240,{cap,box})
+            near(cap.AssemblyLinearVelocity,v(0,-15+impulse/ma,0),"capsule rebound")
+            near(box.AssemblyLinearVelocity,v(0,-impulse/mb,0),"block rebound")
+            near(cap.AssemblyAngularVelocity,v(0,0,rate-torque/ia),"capsule pitch")
+            near(box.AssemblyAngularVelocity,v(0,0,torque/ib),"block pitch")
+            -- Even with separating centers, one end closes at 10 studs/s.
+            cap.CFrame=CFrame.new(0,52,0)*CFrame.Angles(0,0,math.pi/2)
+            box.CFrame=CFrame.new(0,50,0)
+            cap.AssemblyLinearVelocity=v(0,2,0)
+            cap.AssemblyAngularVelocity=v(0,0,rate*6)
+            box.AssemblyLinearVelocity=v(0,0,0)
+            box.AssemblyAngularVelocity=v(0,0,0)
+            workspace:StepPhysics(1/240,{cap,box})
+            local kick=15/(1/ma+1/mb+1/ia+1/ib)
+            near(cap.AssemblyLinearVelocity,v(0,2+kick/ma,0),"tip lift")
+            near(box.AssemblyLinearVelocity,v(0,-kick/mb,0),"tip push")
+            near(cap.AssemblyAngularVelocity,v(0,0,rate*6-math.sign(rate)*kick/ia),"tip pitch")
+            near(box.AssemblyAngularVelocity,v(0,0,math.sign(rate)*kick/ib),"tip transfer")
+            cap:Destroy()
+            box:Destroy()
+        end
+    "#)
+}
+
+#[test]
 fn rotating_cylinder_and_free_box_share_a_closing_rim() {
     run(r#"
         for _,cap in {false,true} do
