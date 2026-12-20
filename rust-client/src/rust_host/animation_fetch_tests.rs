@@ -731,6 +731,51 @@ fn curve_preview_attributes_are_snapshotted_and_isolated() {
 }
 
 #[test]
+fn dense_local_curves_keep_exact_keys_and_marker_times_when_preview_is_thinned() {
+    let (lua,ctx,scheduler)=setup();
+    start(&lua,&scheduler,r#"
+        local provider=game:GetService("AnimationClipProvider")
+        local clip=Instance.new("CurveAnimation")
+        local function leaf(parent, create)
+            for i=1,32 do
+                if create then Instance.new("Folder",parent).Name="Joint"..i end
+                parent=parent["Joint"..i]
+            end
+            return parent
+        end
+        local pos=Instance.new("Vector3Curve",leaf(clip,true))
+        pos.Name="Position"
+        local keys={}
+        for i=0,2048 do
+            keys[i+1]=FloatCurveKey.new(i/256,i%2,Enum.KeyInterpolationMode.Constant)
+        end
+        pos:X():SetKeys(keys)
+        for _,name in {"Left","Right"} do
+            local marker=Instance.new("MarkerCurve",clip)
+            marker.Name=name
+            marker:InsertMarkerAtTime(1/512,"step")
+        end
+        denseId=provider:RegisterAnimationClip(clip)
+        clip:Destroy()
+        local copy=provider:GetAnimationClipAsync(denseId)
+        assert(leaf(copy,false).Position:X().Length==2049)
+        local ev=provider:GetClipEvaluatorAsync(denseId)
+        assert(ev:Sample(1/256).Joint32.X==1 and ev:Sample(2/256).Joint32.X==0)
+        completed=true
+    "#);
+    finish(&lua,&ctx,&scheduler);
+    assert!(lua.globals().get::<bool>("completed").unwrap());
+    let id=lua.globals().get::<String>("denseId").unwrap();
+    let store=ensure_store(&lua);
+    let frames=store.animation_clips[&id].keyframes();
+    assert!(frames.len()*33+3<=65_536);
+    assert_eq!(frames.first().unwrap().time,0.);
+    assert_eq!(frames.last().unwrap().time,8.);
+    let step=frames.iter().find(|f|f.time==1./512.).unwrap();
+    assert_eq!(step.markers().len(),2);
+}
+
+#[test]
 fn local_curve_registration_snapshots_motion_and_markers() {
     let (lua,ctx,scheduler)=setup();
     start(&lua,&scheduler,r#"

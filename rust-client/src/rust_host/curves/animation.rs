@@ -332,6 +332,7 @@ impl Joint {
 pub(in crate::rust_host) fn animation_frames(
     ctx: &WorldRef,
     id: &str,
+    rigs: usize,
 ) -> mlua::Result<(Vec<Json>, CurvePreview)> {
     let mut pending = vec![(id.to_owned(), Vec::<String>::new())];
     let mut joints = Vec::new();
@@ -437,32 +438,23 @@ pub(in crate::rust_host) fn animation_frames(
     if channels == 0 && markers.is_empty() {
         return Err(err("empty curve animation"));
     }
-    // The editable tree also needs one Keyframe and all intermediate
-    // folders/poses per sample. Count shared ancestors only once.
-    let mut paths = std::collections::HashSet::new();
-    for path in joints
-        .iter()
-        .map(|j| &j.0)
-        .chain(numbers.iter().map(|n| &n.0))
-    {
-        for depth in 1..=path.len() {
-            paths.insert(&path[..depth]);
-        }
-    }
-    let node_budget = 65_535usize.saturating_sub(markers.len()) / (1 + paths.len());
-    let budget = (60_000 / channels.max(1)).min(20_000).min(node_budget);
-    times.sort_by(f64::total_cmp);
-    times.dedup();
-    if channels > 4096 || times.len() > budget || markers.len() > 20_000 {
+    let budget = animation_codec::preview_budget(
+        joints.iter().map(|j| j.0.as_slice()),
+        numbers.iter().map(|n| n.0.as_slice()),
+        markers.len() + rigs,
+    ).map_err(|_| err("curve animation exceeds preview limits"))?;
+    if markers.len() > 20_000 {
         return Err(err("curve animation exceeds preview limits"));
     }
-    // Keep every authored time, even when reducing the 30 Hz sampling grid.
-    let length = *times.last().unwrap();
-    let steps = ((length * 30.).ceil() as usize).min(budget - times.len() + 1);
-    if channels != 0 {
-        times.extend((1..steps).map(|i| length * i as f64 / steps as f64));
+    if channels == 0 {
         times.sort_by(f64::total_cmp);
         times.dedup();
+        if times.len() > budget { return Err(err("curve animation exceeds preview limits")); }
+    } else {
+        let length = times.iter().copied().fold(0., f64::max);
+        times = animation_codec::curve_preview_times(times, length, budget,
+            markers.iter().map(|m| m.0).collect())
+            .map_err(|_| err("curve animation exceeds preview limits"))?;
     }
     markers.sort_by(|a, b| a.0.total_cmp(&b.0));
     let mut markers = markers.into_iter().peekable();

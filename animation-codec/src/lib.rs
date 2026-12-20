@@ -410,7 +410,7 @@ fn object<const N: usize>(fields: [(&str, Value); N]) -> Value {
     Value::Object(fields.into_iter().map(|(key, value)| (key.to_owned(), value)).collect())
 }
 
-pub use curves::{decode_float_keys, Key as FloatKey};
+pub use curves::{decode_float_keys, preview_budget, curve_preview_times, Key as FloatKey};
 pub const CURVE_TREE: &str = "curve_tree";
 
 mod curves {
@@ -673,25 +673,31 @@ mod curves {
     // The compatibility timeline must fit both playback and reconstruction
     // as a KeyframeSequence. Body poses can be shared ancestors, but a facial
     // folder and a body pose with the same path are separate instances.
-    fn preview_budget(joints: &[Channel], numbers: &[NumberChannel], rigs: usize) -> Result<usize, &'static str> {
+    pub fn preview_budget<'a>(
+        joints: impl Iterator<Item = &'a [String]> + Clone,
+        numbers: impl Iterator<Item = &'a [String]> + Clone,
+        extra_nodes: usize,
+    ) -> Result<usize, &'static str> {
         use std::collections::HashSet;
-        let channels = joints.len() + numbers.len();
+        let channels = joints.clone().count() + numbers.clone().count();
         if channels > 4096 {
             return Err("pose_limit");
         }
         let mut bodies = HashSet::new();
         let mut folders = HashSet::new();
         let mut nodes = 1 + channels; // Keyframe and explicit samples
-        for joint in joints {
-            bodies.insert(joint.path.as_slice());
+        for joint in joints.clone() {
+            if joint.is_empty() || joint.len() > 64 { return Err("pose_limit"); }
+            bodies.insert(joint);
         }
-        for number in numbers {
-            if folders.insert(&number.path[..number.path.len() - 1]) {
+        for number in numbers.clone() {
+            if !(3..=64).contains(&number.len()) { return Err("pose_limit"); }
+            if folders.insert(&number[..number.len() - 1]) {
                 nodes += 1;
             }
         }
-        for path in joints.iter().map(|j| &j.path[..j.path.len()-1])
-            .chain(numbers.iter().map(|n| &n.path[..n.path.len()-2]))
+        for path in joints.map(|j| &j[..j.len()-1])
+            .chain(numbers.map(|n| &n[..n.len()-2]))
         {
             for depth in 1..=path.len() {
                 if bodies.insert(&path[..depth]) {
@@ -699,11 +705,19 @@ mod curves {
                 }
             }
         }
-        Ok((60_000 / channels.max(1)).min(20_000).min(MAX_NODES.saturating_sub(1 + rigs) / nodes))
+        Ok((60_000 / channels.max(1)).min(20_000).min((MAX_NODES - 1).saturating_sub(extra_nodes) / nodes))
     }
 
-    fn preview_times(mut times: Vec<f64>, length: f64, budget: usize) -> Result<Vec<f64>, &'static str> {
+    fn preview_times(times: Vec<f64>, length: f64, budget: usize) -> Result<Vec<f64>, &'static str> {
+        curve_preview_times(times, length, budget, Vec::new())
+    }
+
+    /// Marker instants and endpoints are mandatory even when motion samples
+    /// must be thinned. Original curve keys remain available for evaluation.
+    pub fn curve_preview_times(mut times: Vec<f64>, length: f64, budget: usize, mut required: Vec<f64>) -> Result<Vec<f64>, &'static str> {
         times.push(0.);
+        times.push(length);
+        times.extend_from_slice(&required);
         times.sort_unstable_by(f64::total_cmp);
         times.dedup();
         if budget == 0 || (budget == 1 && length > 0.) {
@@ -712,12 +726,18 @@ mod curves {
         if times.len() > budget {
             // Only thin authored times when they alone exceed the budget.
             // Include both endpoints; the original curve keys stay in CURVE_TREE.
-            let last = times.len() - 1;
-            for i in 1..budget {
-                let source = i as u64 * last as u64 / (budget - 1) as u64;
-                times[i] = times[source as usize];
+            required.extend([0., length]);
+            required.sort_unstable_by(f64::total_cmp);
+            required.dedup();
+            let slots = budget.checked_sub(required.len()).ok_or("pose_limit")?;
+            times.retain(|t| required.binary_search_by(|v| v.total_cmp(t)).is_err());
+            for i in 1..=slots {
+                let source = i as u64 * (times.len() as u64 + 1) / (slots as u64 + 1);
+                times[i - 1] = times[source as usize - 1];
             }
-            times.truncate(budget);
+            times.truncate(slots);
+            times.extend(required);
+            times.sort_unstable_by(f64::total_cmp);
         } else {
             let steps = ((length * SAMPLE_RATE).ceil() as usize).min(budget - times.len() + 1);
             times.extend((1..steps).map(|i| length * i as f64 / steps as f64));
@@ -761,7 +781,8 @@ mod curves {
         if channels.is_empty() && numbers.is_empty() {
             return Err("empty_curve_animation");
         }
-        let budget = preview_budget(&channels, &numbers, rigs.len())?;
+        let budget = preview_budget(channels.iter().map(|c| c.path.as_slice()),
+            numbers.iter().map(|n| n.path.as_slice()), rigs.len())?;
         let times: Vec<f64> = channels
             .iter()
             .flat_map(|c| c.position.iter().chain(c.rotation.iter()))
