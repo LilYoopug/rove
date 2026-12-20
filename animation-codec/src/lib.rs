@@ -438,8 +438,36 @@ mod curves {
 
     // Keep original binary keys alongside the compatibility timeline. Skip
     // unsupported trees as a unit rather than exposing a partial editable clip.
-    fn source<D: Dom>(dom: &D, clip: &Node<D::Id>) -> Option<Value> {
+    // All supported curve formats end with a v1 array of signed ticks.
+    // Check the variable-length ValueCurve records before using their times.
+    fn curve_end(class: &str, bytes: &[u8]) -> Option<f64> {
+        let n = u32_at(bytes, 4)?;
+        if n == 0 || n > 100_000 || bytes.len() < 16 + 4*n { return None; }
+        let at = bytes.len() - 8 - 4*n;
+        if u32_at(bytes, at)? != 1 || u32_at(bytes, at+4)? != n { return None; }
+        match class {
+            "ValueCurve" => {
+                if n > 16_384 || u32_at(bytes, 0)? != 2 { return None; }
+                let mut pos = 8;
+                for _ in 0..n {
+                    let len = u32_at(bytes, pos+2)?;
+                    if len == 0 || len > at.saturating_sub(pos+14) { return None; }
+                    pos += 14 + len;
+                }
+                if pos != at { return None; }
+            }
+            "FloatCurve" if at == 8 + 14*n && u32_at(bytes, 0)? == 2 => {}
+            "RotationCurve" if at == 8 + 25*n && u32_at(bytes, 0)? == 1 => {}
+            _ => return None,
+        }
+        let ticks = bytes[at+8..].chunks_exact(4)
+            .map(|v| i32::from_le_bytes(v.try_into().unwrap())).max()?;
+        Some(ticks.max(0) as f64 / TICKS_PER_SECOND)
+    }
+
+    fn source<D: Dom>(dom: &D, clip: &Node<D::Id>) -> Option<(Value, Option<f64>)> {
         use std::fmt::Write;
+        let mut duration: Option<f64> = None;
         let mut rows = Vec::new();
         let mut pending: Vec<_> = clip.children.iter().rev().map(|id| (*id, 0usize)).collect();
         let mut remaining = 4 * 1024 * 1024usize;
@@ -460,6 +488,9 @@ mod curves {
                 "FloatCurve" | "MarkerCurve" | "RotationCurve" | "ValueCurve" => match node.props.get("ValuesAndTimes") {
                     PropRef::Bin(bytes) => {
                         remaining = remaining.checked_sub(bytes.len()*2)?;
+                        if let Some(end) = curve_end(node.class, bytes) {
+                            duration = Some(duration.unwrap_or(0.).max(end));
+                        }
                         let mut hex = String::with_capacity(bytes.len()*2);
                         for b in bytes { write!(hex, "{b:02x}").ok()?; }
                         Value::String(hex)
@@ -472,7 +503,7 @@ mod curves {
             rows.push(json!([parent,node.class,node.name,payload]));
             pending.extend(node.children.iter().rev().map(|id| (*id, rows.len())));
         }
-        Some(Value::Array(rows))
+        Some((Value::Array(rows), duration))
     }
 
     fn f32_at(b: &[u8], at: usize) -> Option<f64> {
@@ -915,8 +946,9 @@ mod curves {
             }
         }
         let mut markers = collect_markers(dom, clip)?;
-        let markers_only = channels.is_empty() && numbers.is_empty();
-        if markers_only && markers.is_empty() {
+        let (tree, duration) = source(dom,clip).unwrap_or((Value::Null,None));
+        let no_motion = channels.is_empty() && numbers.is_empty();
+        if no_motion && markers.is_empty() && duration.is_none() {
             return Err("empty_curve_animation");
         }
         // Keep negative markers in the editable source only. A marker-only
@@ -933,18 +965,23 @@ mod curves {
             // Pre-roll keys affect the sample at zero, not the clip duration.
             .filter(|&time| time >= 0.)
             .collect();
-        let length = times.iter().copied().fold(markers.last().map_or(0., |m| m.0), f64::max);
+        let sampled_end = times.iter().copied().fold(markers.last().map_or(0., |m| m.0), f64::max);
+        let length = sampled_end.max(duration.unwrap_or(0.));
         if !(0.0..=86400.0).contains(&length) {
             return Err("keyframe_time_limit");
         }
         let mut required: Vec<_> = markers.iter().map(|m| m.0).collect();
-        let times = if markers_only {
+        let times = if no_motion {
             required.insert(0, 0.);
+            required.push(length);
             required.dedup();
             if required.len() > budget { return Err("marker_limit"); }
             required
         } else {
-            curve_preview_times(times, length, budget, required)?
+            let tail = length > sampled_end;
+            let mut frames = curve_preview_times(times, sampled_end, budget.saturating_sub(tail as usize), required)?;
+            if tail { frames.push(length); }
+            frames
         };
         let mut markers = markers.into_iter().peekable();
         let frames: Vec<Value> = times
@@ -985,7 +1022,7 @@ mod curves {
             ("name", json!(clip.name)),
             ("looped", json!(looped)),
             ("authored_hip_height", json!(1.35)),
-            (CURVE_TREE, source(dom,clip).unwrap_or(Value::Null)),
+            (CURVE_TREE, tree),
             ("priority", json!(enumeration(clip, "Priority")?)),
             ("length", json!(length)),
             ("keyframes", Value::Array(frames)),
@@ -1199,6 +1236,21 @@ mod tests {
         assert_eq!(numbers.len(), 1);
         assert_eq!(numbers[0]["path"], json!(["Head", "FaceControls", "JawDrop"]));
         assert_eq!(numbers[0]["value"], 0.25);
+    }
+
+    #[test]
+    fn auxiliary_curve_duration_survives_binary_import_without_motion() {
+        let mut bytes = vec![2u8,0,0,0,1,0,0,0,0,0,2,0,0,0,3,1];
+        bytes.extend([0;8]);
+        for word in [1u32,1,7200] { bytes.extend(word.to_le_bytes()); }
+        let gain = InstanceBuilder::new("ValueCurve").with_name("Gain")
+            .with_property("ValuesAndTimes", BinaryString::from(bytes));
+        let out = decode_authored(InstanceBuilder::new("CurveAnimation").with_child(gain)).unwrap();
+        assert_eq!(out["length"],3.);
+        let frames = out["keyframes"].as_array().unwrap();
+        assert_eq!(frames.len(),2);
+        assert_eq!(frames[1]["time"],3.);
+        assert_eq!(frames[1]["poses"],json!([]));
     }
 
     #[test]

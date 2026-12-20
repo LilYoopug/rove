@@ -821,6 +821,42 @@ fn curve_preview_attributes_are_snapshotted_and_isolated() {
 }
 
 #[test]
+fn auxiliary_keys_extend_registered_duration_without_creating_joints() {
+    let (lua,ctx,scheduler)=setup();
+    start(&lua,&scheduler,r#"
+        local provider=game:GetService("AnimationClipProvider")
+        local clip=Instance.new("CurveAnimation")
+        local gain=Instance.new("ValueCurve",clip)
+        gain.Name="Gain"
+        gain:InsertKeyValue(3,42)
+        local only=provider:RegisterAnimationClip(clip)
+        local root=Instance.new("Folder",clip)
+        root.Name="Root"
+        local pos=Instance.new("Vector3Curve",root)
+        pos.Name="Position"
+        pos:X():InsertKey(FloatCurveKey.new(1,7))
+        local mixed=provider:RegisterAnimationClip(clip)
+        clip:Destroy()
+        for _,id in {only,mixed} do
+            local copy=provider:GetAnimationClipAsync(id)
+            assert(copy.Length==3 and copy.Gain:GetValueAtTime(3)==42)
+            local seq=game:GetService("KeyframeSequenceProvider"):GetKeyframeSequenceAsync(id)
+            local frames=seq:GetKeyframes()
+            local last=frames[#frames]
+            assert(seq.Length==3 and last.Time==3 and #last:GetMarkers()==0)
+            if id==only then
+                assert(#frames==2 and #last:GetPoses()==0)
+            else
+                assert(#last:GetPoses()==1 and last.Root.CFrame.X==7)
+            end
+        end
+        completed=true
+    "#);
+    finish(&lua,&ctx,&scheduler);
+    assert!(lua.globals().get::<bool>("completed").unwrap());
+}
+
+#[test]
 fn local_preroll_shapes_initial_pose_without_moving_markers_to_zero() {
     let (lua,ctx,scheduler)=setup();
     start(&lua,&scheduler,r#"

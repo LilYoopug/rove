@@ -464,9 +464,20 @@ pub(in crate::rust_host) fn animation_frames(
         }
     }
     let channels = joints.len() + numbers.len();
-    if channels == 0 && markers.is_empty() {
-        return Err(err("empty curve animation"));
+    // Auxiliary curves contribute duration but never become motion channels.
+    // Inspect the captured tree so its editable copy and timeline agree.
+    let mut preview = CurvePreview::capture(ctx, id)?;
+    let mut duration: Option<f64> = None;
+    for keys in preview.nodes.iter().filter_map(|node| node.keys.as_ref()) {
+        if let Some(last) = keys.len()?.checked_sub(1) {
+            let end = keys.time(last);
+            if !end.is_finite() || end > 86400. { return Err(err("invalid curve animation time")); }
+            duration = Some(duration.unwrap_or(0.).max(end));
+        }
     }
+    let Some(duration) = duration else {
+        return Err(err("empty curve animation"));
+    };
     // Count all authored keys against the limits before excluding pre-roll
     // from the timeline. Sampling still uses the full original curves.
     if markers.len() > 20_000 {
@@ -480,14 +491,17 @@ pub(in crate::rust_host) fn animation_frames(
         markers.len() + rigs,
     ).map_err(|_| err("curve animation exceeds preview limits"))?;
     if channels == 0 {
+        times.push(duration);
         times.sort_by(f64::total_cmp);
         times.dedup();
         if times.len() > budget { return Err(err("curve animation exceeds preview limits")); }
     } else {
         let length = times.iter().copied().fold(0., f64::max);
-        times = animation_codec::curve_preview_times(times, length, budget,
+        let tail = duration > length;
+        times = animation_codec::curve_preview_times(times, length, budget.saturating_sub(tail as usize),
             markers.iter().map(|m| m.0).collect())
             .map_err(|_| err("curve animation exceeds preview limits"))?;
+        if tail { times.push(duration); }
     }
     markers.sort_by(|a, b| a.0.total_cmp(&b.0));
     let mut markers = markers.into_iter().peekable();
@@ -518,7 +532,6 @@ pub(in crate::rust_host) fn animation_frames(
     }
     // Match the compiled channel order, including last-key-wins for
     // duplicate paths. Keep shared authored keys outside cold storage.
-    let mut preview = CurvePreview::capture(ctx, id)?;
     preview.joints = joints
         .into_iter()
         .collect::<std::collections::BTreeMap<_, _>>()
