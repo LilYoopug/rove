@@ -4259,6 +4259,50 @@ fn ik_queries_layer_on_a_playing_clip_without_replacing_its_rest_pose() {
 }
 
 #[test]
+fn repeated_constraint_branches_resolve_body_and_bone_paths() {
+    let (lua,ctx)=setup();
+    lua.load(r#"
+        local function branch(name)
+            local side=Instance.new("Part",rig)
+            side.Name=name
+            local limb=Instance.new("Part",rig)
+            limb.Name="Limb"
+            local elbow=Instance.new("Motor6D",rig)
+            elbow.Part0,elbow.Part1=side,limb
+            local driver=Instance.new("Bone",limb)
+            driver.Name="Driver"
+            local hand=Instance.new("Part",rig)
+            hand.Name="Hand"
+            local link=Instance.new("AnimationConstraint",hand)
+            link.IsKinematic=true
+            link.Attachment0=Instance.new("Attachment",driver)
+            link.Attachment1=Instance.new("Attachment",hand)
+            local tip=Instance.new("Bone",hand)
+            tip.Name="Tip"
+            return link,tip
+        end
+        left,a=branch("Left")
+        right,b=branch("Right")
+    "#).exec().unwrap();
+    let mut data=clip(4.);
+    for frame in data["keyframes"].as_array_mut().unwrap() {
+        frame["poses"]=json!([
+            pose(&["Left","Limb","Hand"],3.),
+            pose(&["Right","Limb","Driver","Hand"],5.),
+            pose(&["Left","Limb","Hand","Tip"],7.),
+            pose(&["Right","Limb","Driver","Hand","Tip"],9.)
+        ]);
+    }
+    complete(&lua,"test",data);
+    lua.load("track:Play(0)").exec().unwrap();
+    step(&lua,&ctx,0.1);
+    lua.load(r#"
+        assert(left.Transform.X==3 and right.Transform.X==5,tostring(left.Transform)..":"..tostring(right.Transform))
+        assert(a.Transform.X==7 and b.Transform.X==9,tostring(a.Transform)..":"..tostring(b.Transform))
+    "#).exec().unwrap();
+}
+
+#[test]
 fn nested_constraint_binds_driving_bone_to_driven_part() {
     let (lua, ctx) = setup();
     lua.load(r#"

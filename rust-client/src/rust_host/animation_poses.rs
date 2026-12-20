@@ -217,6 +217,7 @@ fn rig(
     let members = ids.iter().map(String::as_str).collect::<HashSet<_>>();
     let mut bindings: HashMap<String, HashMap<String, Vec<Rc<str>>>> = HashMap::new();
     let mut endpoints = Vec::new();
+    let mut body_parents = HashMap::new();
     let mut face_controls: HashMap<String, Vec<Rc<str>>> = HashMap::new();
     let mut count = 0;
     for id in &ids {
@@ -288,6 +289,7 @@ fn rig(
                 if let Some(left) = owner(&a) {
                     if let (Some(l), Some(r)) = (w.nodes.header_name(&left), w.nodes.header_name(&b)) {
                         body_path = Some((l.into_owned(), r.into_owned()));
+                        body_parents.insert(id.clone(), left.clone());
                         guards.insert(left);
                     }
                 }
@@ -370,7 +372,7 @@ fn rig(
             .or_default()
             .push(target);
     }
-    let branches = targets::branches(ctx, &bindings, &face_controls, endpoints);
+    let branches = targets::branches(ctx, &bindings, &face_controls, endpoints, &body_parents);
     Ok(Some(Rig {
         branches,
         ik_links: Default::default(),
@@ -931,7 +933,7 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
                 if let Some(group) = &mut single {
                     add(group)?;
                 } else {
-                    for id in targets::matching(rig, faces, &channel.path[..channel.path.len()-3]) {
+                    for id in targets::matching(rig, faces, &channel.path[..channel.path.len()-2]) {
                         add(face_groups.entry(id.clone()).or_default())?;
                     }
                 }
