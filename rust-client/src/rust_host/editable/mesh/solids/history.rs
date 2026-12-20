@@ -302,6 +302,24 @@ pub(super) fn separate(lua: &Lua, ctx: &WorldRef, args: MultiValue) -> Result<Ta
             local.position = std::array::from_fn(|i| (local.position[i] - center[i]) * scale[i]);
             let pose = movement::compose(&input.cf, &local);
             let mut props = source.properties.clone();
+            if scale != [1.; 3] {
+                if let Some(raw) = props.get_mut("PivotOffset") {
+                    if let Ok(mut pivot) = movement::cframe_from_json_lenient(raw) {
+                        // The scale axes belong to the solid, not the source.
+                        // Rotate only the displacement into that frame and back;
+                        // the authored pivot orientation stays local to the part.
+                        if scale[0] == scale[1] && scale[1] == scale[2] {
+                            pivot.position = mul(pivot.position, scale[0]);
+                        } else {
+                            let axes = CFrameValue::new([0.; 3], local.rotation);
+                            let offset = transform(&axes, pivot.position);
+                            let scaled = std::array::from_fn(|i| offset[i] * scale[i]);
+                            pivot.position = transform(&movement::inverse(&axes), scaled);
+                        }
+                        *raw = movement::encode_frame(&pivot);
+                    }
+                }
+            }
             let size: V = std::array::from_fn(|i| {
                 let axis: V = std::array::from_fn(|j| local.rotation[3 * j + i] * scale[j]);
                 source.size[i] * length(axis)

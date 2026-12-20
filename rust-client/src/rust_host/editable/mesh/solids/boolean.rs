@@ -838,6 +838,37 @@ mod tests {
     }
 
     #[test]
+    fn separated_pivots_follow_solid_scale_in_the_original_frame() -> Result<()> {
+        let (lua, _world) = crate::rust_host::editable_tests::setup()?;
+        lua.load(r#"
+            local g=game:GetService("GeometryService")
+            local a,b=Instance.new("Part"),Instance.new("Part")
+            a.Size,b.Size=p(4,4,4),p(2,2,2)
+            a.CFrame=CFrame.new(6,8,-4)*CFrame.Angles(.2,.4,-.1)
+            b.CFrame=a.CFrame*CFrame.new(1.75,0,0)*CFrame.Angles(0,0,.65)
+            a.PivotOffset=CFrame.new(.1,1,-.5)*CFrame.Angles(.3,.1,0)
+            b.PivotOffset=CFrame.new(.75,-.5,.25)*CFrame.Angles(0,.2,-.3)
+            local u=g:UnionAsync(a,{b})[1]
+            local initial,size=u.CFrame,u.Size
+            local originals={a,b}
+            for _,scale in {p(2,2,2),p(.5,3,1.5),Vector3.one} do
+                u.Size=size*scale
+                u.CFrame=CFrame.new(-3,7,5)*CFrame.Angles(-.2,.1,.4)
+                local parts=g:SeparateAsync({u})
+                assert(#parts==2)
+                for i,part in parts do
+                    local original=originals[i]
+                    local point=initial:PointToObjectSpace(original:GetPivot().Position)
+                    local expected=u.CFrame:PointToWorldSpace(point*scale)
+                    assert((part:GetPivot().Position-expected).Magnitude<.0001,"pivot drift "..i)
+                    assert((part.PivotOffset.LookVector-original.PivotOffset.LookVector).Magnitude<.0001)
+                    assert((part.PivotOffset.UpVector-original.PivotOffset.UpVector).Magnitude<.0001)
+                end
+            end
+        "#).exec()
+    }
+
+    #[test]
     fn separation_restores_authored_surface_drives_and_part_settings() -> Result<()> {
         let (lua, _world) = crate::rust_host::editable_tests::setup()?;
         lua.load(r#"
