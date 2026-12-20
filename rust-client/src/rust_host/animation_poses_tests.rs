@@ -424,6 +424,16 @@ fn start_blend_expression(lua: &Lua, player: bool, expression: &str) {
         speed.NodeType=Enum.AnimationValueNodeType.Expression
         speed:SetAttribute("Expression","Tempo")
         wire(blend,"Speed",Instance.new("AnimationValueOutputDefinition",speed))
+        local function speedWrapper(n)
+            local wrapper=node(speedMask and types.MaskNode or types.SpeedNode)
+            if speedMask then
+                local mask=wire(wrapper,"Mask",nil)
+                mask:SetAttribute("Arm",1)
+                mask:SetAttribute("Bone",1)
+            end
+            wire(wrapper,"Pose",n)
+            return wrapper
+        end
         for _,pair in {{"Run",1},{"Idle",0},{"Walk",.5}} do
             local n=node(types.ClipNode)
             n:SetAttribute("AnimationId",pair[1])
@@ -431,19 +441,16 @@ fn start_blend_expression(lua: &Lua, player: bool, expression: &str) {
                 local drive=Instance.new("AnimationValueNodeDefinition",g)
                 drive.NodeType=Enum.AnimationValueNodeType.Expression
                 drive:SetAttribute("Expression","Stride")
-                if usePlayer then
-                    local wrapper=node(types.SpeedNode)
-                    wire(wrapper,"Pose",n)
-                    n=wrapper
+                if usePlayer or speedMask then
+                    n=speedWrapper(n)
                 end
                 wire(n,"Speed",Instance.new("AnimationValueOutputDefinition",drive))
             end
             if childSpeed and pair[1]=="Run" then
                 n:SetAttribute("Speed",childSpeed)
                 if wrapperSpeed then
-                    local wrapper=node(types.SpeedNode)
+                    local wrapper=speedWrapper(n)
                     wrapper:SetAttribute("Speed",wrapperSpeed)
-                    wire(wrapper,"Pose",n)
                     n=wrapper
                 end
             end
@@ -1750,8 +1757,10 @@ fn nested_masks_scale_completed_branches_without_suppressing_markers() {
 
 #[test]
 fn nested_speed_clocks_pause_resume_and_order_markers_across_siblings() {
-    for (player,dynamic) in [(false,false),(true,false),(false,true),(true,true)] {
+    for (player,dynamic,mask) in [(false,false,false),(true,false,false),
+        (false,true,false),(true,true,false),(false,true,true),(true,true,true)] {
         let (lua,ctx)=setup();
+        lua.globals().set("maskedClock",mask).unwrap();
         lua.globals().set("player",player).unwrap();
         lua.globals().set("dynamic",dynamic).unwrap();
         lua.load(r#"
@@ -1774,7 +1783,13 @@ fn nested_speed_clocks_pause_resume_and_order_markers_across_siblings() {
             end
             local outer=node("AddNode")
             local inner=node("AddNode")
-            local wrapper=node("SpeedNode")
+            local wrapper=node(if maskedClock then "MaskNode" else "SpeedNode")
+            if maskedClock then
+                local mask=Instance.new("ObjectValue",wrapper)
+                mask.Name="Mask"
+                mask:SetAttribute("Arm",1)
+                mask:SetAttribute("Bone",1)
+            end
             wire(node("GraphOutput"),"Pose",outer)
             wire(outer,"Base",clip("Walk"))
             wire(outer,"Additive",wrapper)
@@ -2247,8 +2262,9 @@ fn blend2d_drives_pose_velocity_and_dominant_events() {
 #[test]
 fn live_child_speed_preserves_phase_across_pause_and_resume() {
     for independent in [false,true] {
-        for player in [false,true] {
+        for (player,mask) in [(false,false),(true,false),(false,true),(true,true)] {
             let (lua,ctx)=setup();
+            lua.globals().set("speedMask",mask).unwrap();
             lua.globals().set("liveStride",true).unwrap();
             lua.globals().set("unsynced",independent).unwrap();
             start_blend_for(&lua,player);
@@ -2296,8 +2312,9 @@ fn live_child_speed_preserves_phase_across_pause_and_resume() {
 #[test]
 fn blend_scales_child_clips_and_speed_nodes() {
     for independent in [false,true] {
-        for player in [false,true] {
+        for (player,mask) in [(false,false),(true,false),(false,true),(true,true)] {
             let (lua,ctx)=setup();
+            lua.globals().set("speedMask",mask).unwrap();
             lua.globals().set("childSpeed",4.).unwrap();
             lua.globals().set("wrapperSpeed",0.5).unwrap();
             lua.globals().set("unsynced",independent).unwrap();
