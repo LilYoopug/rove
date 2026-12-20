@@ -1807,6 +1807,30 @@ fn geometry_piece_index_keeps_long_spans_margin_and_original_order() {
 }
 
 #[test]
+fn sensor_islands_keep_nested_shells_together_at_large_offsets() {
+    let mut vertices = Vec::new();
+    let mut faces = Vec::new();
+    // The second tetrahedron is the inner boundary of the first.
+    for (origin,size) in [(0.,8.),(1.,1.)] {
+        let base = vertices.len();
+        for [x,y,z] in [[0.,0.,0.],[size,0.,0.],[0.,size,0.],[0.,0.,size]] {
+            vertices.push([1e6+0.8*x-0.6*z+0.2*origin,y+origin,
+                -1e6+0.6*x+0.8*z+1.4*origin]);
+        }
+        for f in [[0,1,2],[0,1,3],[0,2,3],[1,2,3]] {
+            faces.push(f.map(|i| i+base));
+        }
+    }
+    let shell = FixedGeometry::test_triangles(vertices,faces);
+    let mut work = 0;
+    assert!(shell.sensor_islands(&mut work).is_none());
+    assert!(work>0);
+    let mut limited = WORK_LIMIT-1;
+    assert!(shell.sensor_islands(&mut limited).is_none());
+    assert_eq!(limited,WORK_LIMIT-1);
+}
+
+#[test]
 fn geometry_overlap_checks_each_disconnected_surface_for_containment() {
     let target = Body::mesh(
         vec![[0.; 3], [8., 0., 0.], [0., 8., 0.], [0., 0., 8.]],
@@ -2747,8 +2771,8 @@ impl FixedGeometry {
         let Geometry::Mesh(mesh) = &self.0.geometry else { return None };
         let n = mesh.faces.len();
         if n < 2 { return None; }
-        // If every axis has a triangle spanning the full projection there
-        // cannot be a separating plane. Common boxes need no sorting.
+        // A single triangle spanning a projection rules out a gap on
+        // that axis. A rotated mesh may still have a diagonal gap.
         let mut spans = [false;3];
         for face in mesh.faces.iter().take(12) {
             for axis in 0..3 {
@@ -2756,27 +2780,54 @@ impl FixedGeometry {
                 spans[axis] |= a.min(b).min(c) <= self.0.bounds.low[axis]
                     && a.max(b).max(c) >= self.0.bounds.high[axis];
             }
-            if spans == [true;3] { return None; }
         }
-        let cost = n * (n.ilog2() as usize + 2) * 3;
+        let cost = n * (n.ilog2() as usize + 2);
         // Leave most of the query budget available for actual overlaps.
-        if cost > WORK_LIMIT.saturating_sub(*work)/4 { return None; }
-        *work += cost;
+        let limit = *work + WORK_LIMIT.saturating_sub(*work)/4;
+        if cost > limit.saturating_sub(*work) { return None; }
+        let mut axes = Vec::with_capacity(9);
+        for axis in 0..3 {
+            if !spans[axis] {
+                let mut dir = [0.;3];
+                dir[axis] = 1.;
+                axes.push(dir);
+            }
+        }
+        // Sample across the face list rather than assuming adjacent
+        // triangles belong to different planes. Opposite normals give
+        // identical partitions. Keep the projection work bounded.
+        let samples = n.min(24);
+        for i in 0..samples {
+            let [a,b,c] = mesh.faces[i*n/samples].map(|j| mesh.vertices[j]);
+            let normal = cross(sub3(b,a),sub3(c,a));
+            let len = length3(normal);
+            if len <= 1e-12 { continue; }
+            let dir = scale3(normal,1./len);
+            if dir.iter().any(|v| v.abs() >= 1.-1e-12)
+                || axes.iter().any(|&v| dot3(v,dir).abs() >= 1.-1e-12) { continue; }
+            axes.push(dir);
+            if axes.len() == 9 { break; }
+        }
+        if axes.is_empty() { return None; }
         let mut order: Vec<_> = (0..n).collect();
         let mut groups = vec![0usize;n];
         let mut count = 1;
-        for axis in 0..3 {
-            let span = |i:usize| {
-                let [a,b,c] = mesh.faces[i].map(|j| mesh.vertices[j][axis]);
+        let mut intervals = Vec::with_capacity(n);
+        for axis in axes {
+            if cost > limit.saturating_sub(*work) { break; }
+            *work += cost;
+            intervals.clear();
+            intervals.extend(mesh.faces.iter().map(|face| {
+                let [a,b,c] = face.map(|j| dot3(sub3(mesh.vertices[j],self.0.bounds.low),axis));
                 (a.min(b).min(c),a.max(b).max(c))
-            };
+            }));
             order.sort_unstable_by(|&a,&b| groups[a].cmp(&groups[b])
-                .then_with(||span(a).0.total_cmp(&span(b).0)));
+                .then_with(||intervals[a].0.total_cmp(&intervals[b].0)));
             let mut previous = None;
             let mut high = f64::NEG_INFINITY;
             count = 0;
             for &i in &order {
-                let (lo,hi) = span(i);
+                let (lo,hi) = intervals[i];
                 if previous != Some(groups[i]) || lo > high + CONTACT_EPS {
                     count += 1;
                     high = hi;

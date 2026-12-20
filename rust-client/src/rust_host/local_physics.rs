@@ -15545,6 +15545,42 @@ mod tests {
     }
 
     #[test]
+    fn rotating_probe_preserves_touches_through_diagonal_baked_slats() {
+        let (lua,_ctx,sched)=setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=0
+            seen={}
+            for i,angle in {0,.62,-.81} do
+                local origin=CFrame.new(0,30*i,0)*CFrame.Angles(0,angle,0)
+                local model=Instance.new("Model")
+                for _,x in {-1.025,1.025} do
+                    local slat=Instance.new("Part",model)
+                    slat.Size=Vector3.new(1,4,8)
+                    slat.Position=Vector3.xAxis*x
+                end
+                local wall=game:GetService("GeometryService"):BakeToMeshAsync(model)
+                wall.CFrame=origin
+                wall.Anchored=true
+                wall.Parent=workspace
+                local probe=Instance.new("Part",workspace)
+                probe.Size=Vector3.one
+                probe.CanCollide=false
+                probe.CFrame=origin*CFrame.new(-10,0,0)
+                probe.AssemblyAngularVelocity=origin.RightVector*25
+                probe.AssemblyLinearVelocity=origin.RightVector*5000
+                seen[i]=""
+                probe.Touched:Connect(function(o) if o==wall then seen[i]..="+" end end)
+                probe.TouchEnded:Connect(function(o) if o==wall then seen[i]..="-" end end)
+                workspace:StepPhysics(.004,{probe})
+            end
+        "#).exec().unwrap();
+        let result=scheduler::step(&lua,&sched,Instant::now(),Duration::from_millis(50));
+        assert!(result.errors.is_empty(),"{:?}",result.errors);
+        let seen: Vec<String> = lua.globals().get("seen").unwrap();
+        assert_eq!(seen,["+-+-","+-+-","+-+-"]);
+    }
+
+    #[test]
     fn rotating_baked_islands_report_every_part_and_mesh_crossing() {
         let (lua,_ctx,sched)=setup_world(vec![]);
         lua.load(r#"
