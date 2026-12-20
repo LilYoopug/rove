@@ -1063,10 +1063,69 @@ fn show_command_help(lua: &Lua, ctx: &WorldRef, service: &str) -> mlua::Result<(
     Ok(())
 }
 
+// Switching the input bar never creates a private channel, grants membership,
+// or resends the command's arguments as an ordinary chat message.
+fn choose_default_channel(ctx: &WorldRef, service: &str, whisper: Option<&str>) -> Option<String> {
+    let me = local_user_id(ctx)?;
+    let channels = ctx.borrow().first_child_named(service, "TextChannels")?;
+    let (channel, recipient) = if let Some(query) = whisper {
+        let player = command_player(ctx, query)?;
+        let other = super::services::player_user_id(ctx, &player);
+        if other <= 0 || other == me { return None; }
+        let world = ctx.borrow();
+        let channel = world.first_child_named(&channels, &format!("RBXWhisper:{me}_{other}"))
+            .or_else(|| world.first_child_named(&channels, &format!("RBXWhisper:{other}_{me}")))?;
+        (channel, Some(other))
+    } else {
+        let player = super::services::live_local_player(&ctx.borrow())?.to_owned();
+        if world::get_property(ctx, &player, "Neutral").ok()?.as_bool()? { return None; }
+        let color = world::stored_property(ctx, &player, "TeamColor").or_else(|| {
+            let team = wire_ref(&world::stored_property(ctx, &player, "Team")?)?;
+            world::stored_property(ctx, &team, "TeamColor")
+        })?;
+        let name = format!("RBXTeam{}", super::sequences::brick_name(&color)?);
+        (ctx.borrow().first_child_named(&channels, &name)?, None)
+    };
+    if !world::is_a(ctx, &channel, "TextChannel")
+        || ctx.borrow().nodes.server_owned(&channel) != Some(true) {
+        return None;
+    }
+    let source = local_text_source(ctx, &channel)?;
+    if ctx.borrow().nodes.server_owned(&source) != Some(true)
+        || !world::get_property(ctx, &source, "CanSend").ok()?.as_bool()? {
+        return None;
+    }
+    if let Some(other) = recipient {
+        let mut found = false;
+        for child in world::children(ctx, &channel) {
+            if !world::is_a(ctx, &child, "TextSource") || child == source { continue; }
+            if found || ctx.borrow().nodes.server_owned(&child) != Some(true)
+                || source_user_id(ctx, &child)? != other {
+                return None;
+            }
+            found = true;
+        }
+        if !found { return None; }
+    }
+    Some(channel)
+}
+
 fn builtin_command(lua: &Lua, ctx: &WorldRef, service: &str, id: &str, text: &str) -> mlua::Result<()> {
     let Some(folder) = ctx.borrow().first_child_named(service, "TextChatCommands") else { return Ok(()) };
     if ctx.borrow().nodes.live_parent(id).as_deref() != Some(folder.as_str()) { return Ok(()); }
     let mute = match node_name(ctx, id).as_str() {
+        command @ ("RBXTeamCommand" | "RBXWhisperCommand") => {
+            let query = if command == "RBXWhisperCommand" {
+                let Some((_, query)) = text.split_once(' ') else { return Ok(()) };
+                Some(query)
+            } else { None };
+            let Some(input) = ctx.borrow().first_child_of_class(service, "ChatInputBarConfiguration")
+                else { return Ok(()) };
+            if let Some(channel) = choose_default_channel(ctx, service, query) {
+                world::set_property(lua, ctx, &input, "TargetTextChannel", json!({"$ref": channel}))?;
+            }
+            return Ok(());
+        }
         "RBXHelpCommand" => return show_command_help(lua, ctx, service),
         "RBXConsoleCommand" => {
             super::services::set_dev_console_visible(lua, ctx, true);
@@ -1428,7 +1487,11 @@ mod tests {
     // TextSource for us and one for another player, as the server sends it
     // (UserIdReplicated, CanSend), and the server schema's V4 signature.
     fn runtime() -> (Lua, WorldRef, SchedulerRef) {
-        let snapshot = json!({"version":1,"sequence":3,"persistent":true,
+        runtime_with_nodes(vec![])
+    }
+
+    fn runtime_with_nodes(extra: Vec<Json>) -> (Lua, WorldRef, SchedulerRef) {
+        let mut snapshot = json!({"version":1,"sequence":3,"persistent":true,
             "services":{"TextChatService":"tcs","Players":"players"},
             "local_player":"me",
             "class_event_signatures":{"TextChatService":{
@@ -1447,6 +1510,7 @@ mod tests {
                 {"id":"src_them","class_name":"TextSource","name":"RavenPaws72","parent":"general","server_owned":true,"properties":{"UserIdReplicated":OTHER,"CanSend":true}},
                 {"id":"sys_me","class_name":"TextSource","name":"EvXx4149385","parent":"system","server_owned":true,"properties":{"UserIdReplicated":ME,"CanSend":false}}
             ]});
+        snapshot["nodes"].as_array_mut().unwrap().extend(extra);
         let ctx = Rc::new(RefCell::new(World::from_snapshot(&snapshot, None).unwrap()));
         let lua = Lua::new();
         let sched = Rc::new(RefCell::new(Scheduler::new()));
@@ -1567,6 +1631,49 @@ mod tests {
         for mode in 0..=2 {
             assert!(!matches_alias("hello", "", mode));
         }
+    }
+
+    #[test]
+    fn channel_commands_require_permitted_membership_and_the_right_recipient() {
+        let (lua, ctx, sched) = runtime_with_nodes(vec![
+            json!({"id":"bar","class_name":"ChatInputBarConfiguration","name":"Bar","parent":"tcs","properties":{"TargetTextChannel":{"$ref":"general"}}}),
+            json!({"id":"team","class_name":"TextChannel","name":"RBXTeamBright red","parent":"folder","server_owned":true,"properties":{}}),
+            json!({"id":"red","class_name":"TextSource","name":"Me","parent":"team","server_owned":true,"properties":{"UserIdReplicated":ME,"CanSend":true}}),
+            json!({"id":"whisper","class_name":"TextChannel","name":format!("RBXWhisper:{OTHER}_{ME}"),"parent":"folder","server_owned":true,"properties":{}}),
+            json!({"id":"sender","class_name":"TextSource","name":"Me","parent":"whisper","server_owned":true,"properties":{"UserIdReplicated":ME,"CanSend":false}}),
+            json!({"id":"recipient","class_name":"TextSource","name":"Other","parent":"whisper","server_owned":true,"properties":{"UserIdReplicated":OTHER,"CanSend":true}}),
+        ]);
+        lua.load(r#"
+            local chat = game:GetService("TextChatService")
+            local folder = Instance.new("Folder", chat)
+            folder.Name = "TextChatCommands"
+            for name, alias in pairs({Team="/t", Whisper="/w"}) do
+                local cmd = Instance.new("TextChatCommand", folder)
+                cmd.Name = "RBX" .. name .. "Command"
+                cmd.PrimaryAlias = alias
+            end
+            function choose(text)
+                task.spawn(function() chat.TextChannels.RBXGeneral:SendAsync(text) end)
+            end
+        "#).exec().unwrap();
+        let check = |text: &str, target: &str| {
+            lua.globals().get::<Function>("choose").unwrap().call::<()>(text).unwrap();
+            for _ in 0..3 { step(&lua, &sched); }
+            let channel = world::get_property(&ctx, "bar", "TargetTextChannel").unwrap();
+            assert_eq!(channel["$ref"], target, "{text}");
+        };
+        world::set_engine_property(&ctx, "me", "TeamColor", json!({"$brickcolor":21}), None).unwrap();
+        world::set_engine_property(&ctx, "me", "Neutral", json!(true), None).unwrap();
+        check("/t", "general");
+        world::set_engine_property(&ctx, "me", "Neutral", json!(false), None).unwrap();
+        check("/t", "team");
+        check("/w Raven", "team");
+        world::set_engine_property(&ctx, "sender", "CanSend", json!(true), None).unwrap();
+        world::set_engine_property(&ctx, "recipient", "UserIdReplicated", json!(42), None).unwrap();
+        check("/w @RavenPaws72", "team");
+        world::set_engine_property(&ctx, "recipient", "UserIdReplicated", json!(OTHER), None).unwrap();
+        check("/w Raven", "whisper");
+        assert!(sent(&ctx).is_empty());
     }
 
     #[test]
