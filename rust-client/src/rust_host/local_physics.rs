@@ -6099,11 +6099,16 @@ fn run_simulation(
             else { MAX_SIMULATED_ASSEMBLIES.pow(2) * substep_count(MAX_AUTO_DT) };
         let cap = (work / count / count).min(MAX_EXPLICIT_BODY_STEPS / count);
         if clocks[drive_rate] <= cap { regular_steps = regular_steps.max(clocks[drive_rate]); }
+        let mut water_cursor = 0;
+        let preview_h = dt / clocks[2] as f64;
         for i in 0..assemblies.len() {
             if regular_steps == clocks[2] { break; }
             let mut load = joint_forces.get(&i).copied().unwrap_or_default();
             if let Some(air) = &atmosphere {
-                air.velocity_change(ctx, &mut assemblies[i], dt / clocks[2] as f64, start_time, Some(&mut load));
+                air.velocity_change(ctx, &mut assemblies[i], preview_h, start_time, Some(&mut load));
+            }
+            if let Some(water) = &mut water {
+                water.preview(ctx, &mut assemblies[i], gravity, preview_h, &mut water_cursor, &mut load);
             }
             let steps = clocks[motion_bucket(&assemblies, i, gravity, load)];
             if steps <= cap { regular_steps = regular_steps.max(steps); }
