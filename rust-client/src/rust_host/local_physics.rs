@@ -9819,6 +9819,14 @@ impl FloorEdits {
 // velocity even if a script changes or removes the old platform.
 fn stale_floor_sample(st: &LocalPhysicsState, ctx: &world::WorldRef, id: &str, root: &str) -> bool {
     let w = ctx.borrow();
+    // Moving a folder can bring an exclusion into this world without an
+    // edit to the constraint, either endpoint or the character itself.
+    let valid_support = |scene: &str, support: &str| {
+        valid_floor_parent(&w, support, scene, id)
+            && (w.nodes.class_count(&["NoCollisionConstraint"]) == 0
+                || geometry::sensor_exclusions(ctx, scene, root)
+                    .is_ok_and(|excluded| !excluded.iter().any(|part| part == support)))
+    };
     let (support, cursor, sleeping) = if let Some(ctrl) = st.active_humanoids.get(id).filter(|c| c.sampled_floor) {
         if !ctrl.floor_world.as_deref().is_some_and(|scene| in_world_root(&w, root, scene))
             || read_part_frame(ctx, root).is_none_or(|(p, _)| ctrl.sample_position != p.map(|x| x as f32))
@@ -9830,7 +9838,7 @@ fn stale_floor_sample(st: &LocalPhysicsState, ctx: &world::WorldRef, id: &str, r
         // Reparenting an ancestor can move a conveyor out of this simulation
         // without a single write to the supporting part itself.
         if ctrl.support_header_epoch != w.nodes.header_epoch()
-            && !ctrl.floor_world.as_deref().is_some_and(|scene| valid_floor_parent(&w, support, scene, id))
+            && !ctrl.floor_world.as_deref().is_some_and(|scene| valid_support(scene, support))
         {
             return true;
         }
@@ -9839,7 +9847,7 @@ fn stale_floor_sample(st: &LocalPhysicsState, ctx: &world::WorldRef, id: &str, r
         let Some(cursor) = st.sleep_cursor else { return true };
         if st.sleep_headers != Some(w.nodes.header_mark()) {
             let Some(scene) = joint_graph::world_root(ctx, root) else { return true };
-            if !valid_floor_parent(&w, &body.support, &scene, id) { return true; }
+            if !valid_support(&scene, &body.support) { return true; }
         }
         (body.support.as_ref(), cursor, true)
     } else {
