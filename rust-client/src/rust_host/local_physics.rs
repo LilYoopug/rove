@@ -19062,6 +19062,81 @@ mod tests {
     }
 
     #[test]
+    fn welded_mesh_feet_keep_independent_belt_and_material_response() {
+        let (lua, _, _) = setup_world(vec![]);
+        lua.load(r#"
+            for _,opposed in {false,true} do
+                local function foot(side)
+                    local floor=Instance.new("Part",workspace)
+                    floor.Size=Vector3.new(6,2,12)
+                    floor.Anchored=true
+                    floor.Position=Vector3.new(side*5,19,0)
+                    floor.AssemblyLinearVelocity=Vector3.zAxis*(if opposed then side*20 else 20)
+                    local model=Instance.new("Model")
+                    local box=Instance.new("Part",model)
+                    box.Size=Vector3.new(3,2,6)
+                    local p=game:GetService("GeometryService"):BakeToMeshAsync(model)
+                    p.Anchored=false
+                    p.CFrame=CFrame.new(side*5,21,0)
+                    local friction=if opposed or side>0 then .5 else 0
+                    p.CustomPhysicalProperties=PhysicalProperties.new(1,friction,0)
+                    p.Parent=workspace
+                    return p,floor
+                end
+                local a,left=foot(-1)
+                local b,right=foot(1)
+                local weld=Instance.new("WeldConstraint",a)
+                weld.Part0,weld.Part1=a,b
+                workspace:StepPhysics(1/240)
+                assert(a.AssemblyAngularVelocity.Y<-.01,tostring(a.AssemblyAngularVelocity))
+                local speed=a.AssemblyLinearVelocity.Z
+                assert(if opposed then math.abs(speed)<.001 else speed>.1,tostring(speed))
+                a:Destroy()
+                b:Destroy()
+                left:Destroy()
+                right:Destroy()
+            end
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn welded_mesh_feet_share_pressure_even_with_unequal_mass() {
+        let (lua, _, _) = setup_world(vec![]);
+        lua.load(r#"
+            local function foot(x,density,baked)
+                local model=Instance.new("Model")
+                local p=Instance.new("Part",model)
+                p.Size=Vector3.new(3,2,6)
+                if baked then p=game:GetService("GeometryService"):BakeToMeshAsync(model) end
+                p.Anchored=false
+                p.CFrame=CFrame.new(x,1,0)
+                p.CustomPhysicalProperties=PhysicalProperties.new(density,.25,0)
+                p.Parent=workspace
+                return p
+            end
+            for _,both in {true,false} do
+                for _,side in {-1,1} do
+                    local a=foot(5*side,1,true)
+                    local b=foot(-5*side,3,both)
+                    local weld=Instance.new("WeldConstraint",a)
+                    weld.Part0,weld.Part1=a,b
+                    assert(math.abs(a.AssemblyCenterOfMass.X+2.5*side)<.001)
+                    a.AssemblyLinearVelocity=Vector3.zAxis*12
+                    for i=1,6 do
+                        workspace:StepPhysics(1/60)
+                        local expected=12-i*.25*workspace.Gravity/60
+                        assert(a.AssemblyAngularVelocity.Magnitude<.001,tostring(a.AssemblyAngularVelocity))
+                        assert((a.AssemblyLinearVelocity-Vector3.zAxis*expected).Magnitude<.002,tostring(a.AssemblyLinearVelocity))
+                        assert(math.abs(a.Position.Y-1)<.001 and math.abs(b.Position.Y-1)<.001)
+                    end
+                    a:Destroy()
+                    b:Destroy()
+                end
+            end
+        "#).exec().unwrap();
+    }
+
+    #[test]
     fn sliding_mesh_balances_friction_only_within_its_support_span() {
         let (lua, _, _) = setup_world(vec![]);
         lua.load(r#"
