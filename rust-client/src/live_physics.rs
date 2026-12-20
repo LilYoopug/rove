@@ -1949,6 +1949,7 @@ struct ResolvedSnapshotParts {
     root_id: String,
     workspace_id: String,
     received_rotation: Option<[f64; 9]>,
+    rotation_revision: u64,
     /// The received root position as sent (`body.center` may be lifted out
     /// of a collider the body starts inside).
     received_center: [f64; 3],
@@ -2189,19 +2190,21 @@ fn resolve_snapshot_parts(
                     source: EvidenceSource::VerifiedConstructorDefault,
                 })
         });
-    let reliable_pose_revision = root_node
-        .metadata_u64("property_revisions", "CFrame")
-        .unwrap_or(0)
-        .max(root_node.metadata_u64("property_revisions", "Position").unwrap_or(0))
+    let revision = |key| root_node.metadata_u64("property_revisions", key).unwrap_or(0);
+    let cframe_revision = revision("CFrame");
+    let pv_revision = revision("ReplicationPV");
+    let mut rotation_revision = cframe_revision.max(pv_revision);
+    for key in ["Orientation", "Rotation"] {
+        if root_node.has_property(key) {
+            rotation_revision = rotation_revision.max(revision(key));
+        }
+    }
+    let reliable_pose_revision = cframe_revision.max(revision("Position"))
         .max(root_node.created_sequence().unwrap_or(0));
     let pose_revision = if server_authority.is_some_and(|flag| flag.value) {
         reliable_pose_revision
     } else {
-        reliable_pose_revision.max(
-            root_node
-                .metadata_u64("property_revisions", "ReplicationPV")
-                .unwrap_or(0),
-        )
+        reliable_pose_revision.max(pv_revision)
     };
     let character_key = received_instance_key(&character)?;
     let root_part_key = received_instance_key(&root)?;
@@ -2291,6 +2294,7 @@ fn resolve_snapshot_parts(
         root_id: root,
         workspace_id: workspace,
         received_rotation,
+        rotation_revision,
         received_center,
         walk_speed_revision,
         pose_revision,
@@ -4355,6 +4359,7 @@ pub struct LocalPrediction {
     facing: prediction_facing::Facing,
     humanoid: Option<String>,
     last_received_pose: Option<([f64; 3], Option<[f64; 9]>, u64)>,
+    last_rotation_revision: u64,
     last_received_velocity: Option<([f64; 3], u64)>,
     received_velocity_revision: u64,
     received_pose_revision: u64,
@@ -4504,6 +4509,7 @@ impl Default for LocalPrediction {
             facing: prediction_facing::Facing::default(),
             humanoid: None,
             last_received_pose: None,
+            last_rotation_revision: 0,
             last_received_velocity: None,
             received_velocity_revision: 0,
             received_pose_revision: 0,
@@ -5399,7 +5405,10 @@ impl LocalPrediction {
         let received_rotation = snapshot.received_rotation;
         let mut received_pose = (snapshot.received_center, received_rotation, self.received_pose_revision);
         let mut received_velocity = (snapshot.body.velocity, self.received_velocity_revision);
-        let reset_rotation = self.last_received_pose != Some(received_pose)
+        // Position-only corrections retain the simulated heading. Conversely,
+        // an explicit repeat of the old axes can correct a local turn.
+        let reset_rotation = self.last_received_pose.is_none_or(|(_, axes, _)| axes != received_rotation)
+            || self.last_rotation_revision != snapshot.rotation_revision
             || self.simulator.as_ref().is_none_or(|s| s.binding() != snapshot.evidence.binding);
         let server_authority = snapshot.evidence.server_authority();
         if server_authority != self.server_authority {
@@ -5546,6 +5555,7 @@ impl LocalPrediction {
             }
         }
         self.last_received_pose = Some(received_pose);
+        self.last_rotation_revision = snapshot.rotation_revision;
         self.last_received_velocity = Some(received_velocity);
         let simulator = self.simulator.as_mut().unwrap();
         simulator.streamed_water = water.cloned();
@@ -7926,6 +7936,34 @@ mod tests {
             .unwrap();
         assert!(frame.simulated_seconds <= 0.25 + 1e-9);
         assert!(frame.dropped_seconds >= 1.75);
+    }
+
+    #[test]
+    fn position_only_receipt_preserves_heading_but_repeated_axes_correct_it() {
+        use serde_json::json;
+        let mut world = received_world(7.);
+        let parents = test_parents();
+        let mut p = LocalPrediction::default();
+        let turned = [0.,0.,1.,0.,1.,0.,-1.,0.,0.];
+        let original = [1.,0.,0.,0.,1.,0.,0.,0.,1.];
+        for (seq, fields, expected) in [
+            (11,json!({"CFrame":{"position":[0,2,0],"rotation_id":2}}),original),
+            (12,json!({"Position":[3,2,0]}),turned),
+            (13,json!({"Orientation":[0,0,0]}),original),
+            (14,json!({"Position":[4,2,0]}),turned),
+            (15,json!({"Orientation":[0,0,0]}),original),
+            (16,json!({"CFrame":{"position":[5,2,0],"rotation_id":2}}),original),
+        ] {
+            if let Some(sim) = p.simulator.as_mut() {
+                sim.rotation = turned;
+            }
+            let actions = json!([{"kind":"set","sequence":seq,"id":"1:6","fields":fields}]);
+            world.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":actions})).unwrap();
+            p.observe_replication(&make_session_record(131,seq,actions));
+            let frame = p.advance(&world.view(),&parents,"1:2",42,7,true,&[],
+                1. + (seq-11) as f64 * 0.01).unwrap().unwrap();
+            assert_eq!(frame.rotation,expected,"sequence {seq}");
+        }
     }
 
     #[test]
