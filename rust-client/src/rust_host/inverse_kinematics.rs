@@ -21,6 +21,7 @@ impl Results {
     }
 }
 struct Solved {
+    mode: u64,
     rig: Rc<Rig>,
     root: String,
     end: String,
@@ -410,6 +411,37 @@ fn lengths(nodes: &[Pose]) -> Vec<f64> {
         .collect()
 }
 
+// Near a straight or folded chain the iterative solve can stall. Project
+// its joint hints onto feasible triangles, keeping the remaining links
+// within reach of the target at every step.
+fn finish_reach(points: &mut [Point], size: &[f64], target: Point, bend: Point) {
+    let mut suffix = Vec::with_capacity(size.len());
+    let (mut total, mut longest) = (0., 0_f64);
+    for &len in size.iter().rev() {
+        suffix.push(((2. * longest - total).max(0.), total));
+        total += len;
+        longest = longest.max(len);
+    }
+    for (i, (&len, (min, max))) in size.iter().zip(suffix.into_iter().rev()).enumerate() {
+        let start = points[i];
+        let hint = sub(points[i + 1], start);
+        let goal = sub(target, start);
+        let d = length(goal);
+        let dir = if d <= EPS || len <= EPS {
+            unit(hint, bend)
+        } else {
+            let axis = unit(goal, bend);
+            let low = min.max((d - len).abs());
+            let high = max.min(d + len);
+            let radius = length(sub(points[i + 1], target)).max(low).min(high);
+            let cosine = ((d*d + len*len - radius*radius) / (2.*d*len)).clamp(-1., 1.);
+            let side = unit(step(hint, axis, -dot(hint, axis)), direction(axis, bend));
+            step(axis.map(|v| v * cosine), side, (1. - cosine*cosine).sqrt())
+        };
+        points[i + 1] = step(start, dir, len);
+    }
+}
+
 // Preserve the length of every link. Two-segment limbs have an exact
 // solution. Use bounded forward/backward passes for longer spines and tails.
 fn positions(nodes: &[Pose], target: Point, pole: Option<Point>) -> Vec<Point> {
@@ -442,6 +474,14 @@ fn positions(nodes: &[Pose], target: Point, pole: Option<Point>) -> Vec<Point> {
         let height = (a * a - along * along).max(0.).sqrt();
         points[1] = step(step(origin, axis, along), bend, height);
         points[2] = step(origin, axis, reach);
+        return points;
+    }
+    let longest = size.iter().copied().fold(0., f64::max);
+    let inner = 2. * longest - total;
+    if inner > 0. && d <= inner {
+        for (i, &len) in size.iter().enumerate() {
+            points[i + 1] = step(points[i], axis, if len == longest { len } else { -len });
+        }
         return points;
     }
     // Seed a bend when the initial pose is perfectly straight. Otherwise
@@ -482,9 +522,10 @@ fn positions(nodes: &[Pose], target: Point, pole: Option<Point>) -> Vec<Point> {
             );
         }
         if length(sub(points[last], target)) < 1e-5 {
-            break;
+            return points;
         }
     }
+    finish_reach(&mut points, &size, target, bend);
     points
 }
 
@@ -528,7 +569,7 @@ impl Chain<'_> {
             .ik
             .controls
             .get(id)
-            .filter(|r| r.root == self.root && r.end == self.end && r.target == self.target);
+            .filter(|r| r.mode == mode && r.root == self.root && r.end == self.end && r.target == self.target);
         let (smoothed, velocity) =
             smooth(prev, &raw, store.clock, number(ctx, id, "SmoothTime", 0.05))?;
         if !valid(&raw) || !valid(&smoothed) {
@@ -593,6 +634,7 @@ impl Chain<'_> {
             desired.insert(key.to_string(), frame);
         }
         Some(Solved {
+            mode,
             rig,
             root: self.root,
             end: self.end,

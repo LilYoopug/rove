@@ -4305,6 +4305,50 @@ fn ik_queries_bone_attachments_and_invalidated_hierarchy() {
 }
 
 #[test]
+fn ik_switching_from_look_at_does_not_smooth_from_a_distant_aim_point() {
+    let (lua, ctx) = setup();
+    lua.load(IK_RIG).exec().unwrap();
+    lua.load(r#"
+        ik.Type=Enum.IKControlType.LookAt
+        ik.Enabled=true
+        ik.SmoothTime=.5
+        goal.Position=Vector3.new(0,0,-500)
+    "#).exec().unwrap();
+    step(&lua, &ctx, 0.02);
+    lua.load("ik.Type=Enum.IKControlType.Position;goal.Position=Vector3.new(4,3,0)").exec().unwrap();
+    step(&lua, &ctx, 0.02);
+    movement::flush_joint_poses(&lua, &ctx).unwrap();
+    lua.load(r#"
+        assert((hand.Position-goal.Position).Magnitude<.001,tostring(hand.Position))
+        assert(ik:GetSmoothedFinalTarget()==ik:GetRawFinalTarget())
+    "#).exec().unwrap();
+}
+
+#[test]
+fn ik_long_chain_handles_near_extension_and_unreachable_inner_targets() {
+    let (lua, ctx) = setup();
+    lua.load(IK_RIG).exec().unwrap();
+    lua.load(r#"
+        tip=Instance.new("Part",rig)
+        extension=Instance.new("Motor6D",hand)
+        extension.Part0=hand;extension.Part1=tip
+        extension.C0=CFrame.new(2,0,0)
+        ik.EndEffector=tip;ik.Enabled=true
+    "#).exec().unwrap();
+    for (middle, target, expected) in [(3.,8.999,8.999),(10.,1.,4.),(10.,4.001,4.001),(3.,0.,0.)] {
+        lua.load(format!("wrist.C0=CFrame.new({middle},0,0);goal.Position=Vector3.new({target},0,0)")).exec().unwrap();
+        step(&lua, &ctx, 0.02);
+        movement::flush_joint_poses(&lua, &ctx).unwrap();
+        lua.load(format!(r#"
+            assert((tip.Position-Vector3.new({expected},0,0)).Magnitude<.0001,tostring(tip.Position))
+            assert(math.abs((tip.Position-hand.Position).Magnitude-2)<.0001)
+            assert(math.abs((hand.Position-arm.Position).Magnitude-{middle})<.0001)
+            assert(math.abs((arm.Position-root.Position).Magnitude-4)<.0001)
+        "#)).exec().unwrap();
+    }
+}
+
+#[test]
 fn ik_queries_longer_chain_uses_live_endpoints_and_releases_the_manual_rest_pose() {
     let (lua, ctx) = setup();
     lua.load(IK_RIG).exec().unwrap();
