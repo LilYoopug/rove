@@ -5850,6 +5850,24 @@ fn read_entry_property(
     entry: &world_nodes::NodeEntry,
 ) -> mlua::Result<Json> {
     let class_name = entry.class_name();
+    // Legacy motion reports can arrive after a physics frame. Resolve them
+    // here so direct script reads and welded members use the same sample.
+    // Keep the raw revisions separate for per-field receipt checks.
+    if matches!(key, "AssemblyLinearVelocity" | "AssemblyAngularVelocity")
+        && entry.server_owned() && class_is_a(class_name, "BasePart")
+    {
+        let alias = if key == "AssemblyLinearVelocity" { "Velocity" } else { "RotVelocity" };
+        let overridden = entry_local_data(entry).is_some_and(|data| {
+            data.local_overrides.contains_key(key)
+                || super::movement::received_joint_property_ref(data, key).is_some()
+        });
+        if !overridden && entry.full_node().map_or_else(
+            || entry.projected().is_some_and(|p| projected_wire_wins(p, key, alias)),
+            |node| newer_wire(node, key, alias),
+        ) {
+            return read_entry_property(world, id, alias, entry);
+        }
+    }
     if key == "CollisionGroup" && class_is_a(class_name, "BasePart") {
         if let Some(number) = received_group_id(world, id) {
             return Ok(Json::String(super::geometry::received_group_name(world, id, number)));
