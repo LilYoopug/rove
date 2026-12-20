@@ -463,7 +463,7 @@ fn blocked_heights(a: &BoxPose, b: &BoxPose) -> Option<(f64, f64)> {
         }
     }
     if !high.is_finite() || high <= 0. { return None; }
-    if (a.shape == 1 && b.shape == 1) || a.shape > 4 || b.shape > 4 {
+    if (a.shape == 1 && b.shape == 1) || a.shape > 5 || b.shape > 5 {
         return Some((low, high));
     }
 

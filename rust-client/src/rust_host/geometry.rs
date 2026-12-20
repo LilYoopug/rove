@@ -1317,6 +1317,52 @@ pub(super) fn collision_half(half: [f64; 3], shape: i64) -> [f64; 3] {
     }
 }
 
+// Intersect the open barrel and the two outward half-ellipsoids. Both
+// roots matter when the ray starts inside or crosses a cap's hidden half.
+fn ray_capsule(o: [f64; 3], d: [f64; 3], half: [f64; 3], limit: f64) -> Option<(f64, [f64; 3])> {
+    let (cap, span) = part_mass_properties::capsule_dimensions(scale3(half, 2.));
+    let radii = [half[0], cap, half[2]];
+    if span == 0. {
+        return ray_primitive(o, d, radii, 0, limit);
+    }
+    let mut best = None;
+    let mut end = limit;
+    for side in [0., -1., 1.] {
+        let y = side * span;
+        let mut p = [o[0] / radii[0], (o[1] - y) / cap, o[2] / radii[2]];
+        let mut v = [d[0] / radii[0], d[1] / cap, d[2] / radii[2]];
+        if side == 0. {
+            p[1] = 0.;
+            v[1] = 0.;
+        }
+        let a = dot3(v, v);
+        let b = dot3(p, v);
+        let offset = [
+            p[1]*v[2] - p[2]*v[1],
+            p[2]*v[0] - p[0]*v[2],
+            p[0]*v[1] - p[1]*v[0],
+        ];
+        let disc = a - dot3(offset, offset);
+        if a == 0. || disc < 0. { continue; }
+        let root = disc.sqrt();
+        for distance in [(-b - root) / a, (-b + root) / a] {
+            let Some(t) = segment_distance(distance, end) else { continue };
+            let height = o[1] + d[1] * t;
+            if (side == 0. && height.abs() > span) || (side != 0. && side * height < span) {
+                continue;
+            }
+            let n = std::array::from_fn(|i| (p[i] + v[i] * t) / radii[i]);
+            let len = length3(n);
+            if len > 0. {
+                best = Some((t, scale3(n, 1. / len)));
+                end = t;
+                break;
+            }
+        }
+    }
+    best
+}
+
 pub(super) fn ray_primitive(
     o: [f64; 3],
     d: [f64; 3],
@@ -1324,6 +1370,9 @@ pub(super) fn ray_primitive(
     shape: i64,
     limit: f64,
 ) -> Option<(f64, [f64; 3])> {
+    if shape == 5 {
+        return ray_capsule(o, d, half, limit);
+    }
     if shape == 1 {
         return ray_box(
             o,
@@ -1444,6 +1493,13 @@ pub(super) fn ray_primitive(
     }
 }
 fn closest_primitive(point: [f64; 3], half: [f64; 3], shape: i64) -> mlua::Result<[f64; 3]> {
+    if shape == 5 {
+        let (cap, span) = part_mass_properties::capsule_dimensions(scale3(half, 2.));
+        let center = [0., point[1].clamp(-span, span), 0.];
+        let local = sub3(point, center);
+        let nearest = closest_primitive(local, [half[0], cap, half[2]], 0)?;
+        return Ok(if local == nearest { point } else { add3(nearest, center) });
+    }
     if shape == 1 {
         return Ok([
             point[0].clamp(-half[0], half[0]),
@@ -1934,7 +1990,7 @@ struct CachedPart {
     /// None when the rotation is exactly the identity, bit for bit.
     rot: Option<Box<[f64; 9]>>,
     shape: i64,
-    /// The shape `ShapeMode::Strict` reads (0..=4), or -1 when it reads none.
+    /// The shape `ShapeMode::Strict` reads (0..=5), or -1 when it reads none.
     strict_shape: i8,
     class: u8,
     flags: u8,
@@ -2505,8 +2561,8 @@ fn received_joint_field<'a>(node: &'a world::Node, key: &str) -> Option<&'a Json
 fn parse_shape_json(v: &Json, mode: ShapeMode) -> Option<i64> {
     match mode {
         ShapeMode::Ignore => Some(1),
-        ShapeMode::Lenient => Some(crate::collision_world::ShapeKind::part_type(v).unwrap_or(1)),
-        ShapeMode::Strict => crate::collision_world::ShapeKind::part_type(v),
+        ShapeMode::Lenient => Some(super::world_aliases::received_part_type(v).unwrap_or(1)),
+        ShapeMode::Strict => super::world_aliases::received_part_type(v),
     }
 }
 
@@ -2718,8 +2774,8 @@ fn read_part_shape_fast(
                 if let Some(n) = raw.property_i64(key) {
                     return match mode {
                         ShapeMode::Ignore => Some(1),
-                        ShapeMode::Lenient => Some(if (0..=4).contains(&n) { n } else { 1 }),
-                        ShapeMode::Strict => (0..=4).contains(&n).then_some(n),
+                        ShapeMode::Lenient => Some(if (0..=5).contains(&n) { n } else { 1 }),
+                        ShapeMode::Strict => (0..=5).contains(&n).then_some(n),
                     };
                 }
                 let v = raw.property(key)?;
@@ -2741,8 +2797,8 @@ fn read_part_shape_fast(
                 if let Some(n) = v.as_i64() {
                     return match mode {
                         ShapeMode::Ignore => Some(1),
-                        ShapeMode::Lenient => Some(if (0..=4).contains(&n) { n } else { 1 }),
-                        ShapeMode::Strict => (0..=4).contains(&n).then_some(n),
+                        ShapeMode::Lenient => Some(if (0..=5).contains(&n) { n } else { 1 }),
+                        ShapeMode::Strict => (0..=5).contains(&n).then_some(n),
                     };
                 }
                 return parse_shape_json(v, mode);
@@ -4182,6 +4238,12 @@ impl SensorFilter {
 // Footprint corners can reach into walls beyond the character capsule.
 // Match the controller's containment test after ray and collision filtering.
 fn contains_probe(origin: [f64; 3], center: [f64; 3], rotation: [f64; 9], half: [f64; 3], shape: i64) -> bool {
+    if shape == 5 {
+        let p = mul_t(rotation, sub3(origin, center));
+        let (cap, span) = part_mass_properties::capsule_dimensions(scale3(half, 2.));
+        let q = [p[0]/half[0], (p[1].abs()-span).max(0.)/cap, p[2]/half[2]];
+        return dot3(q, q) <= 1.;
+    }
     use crate::collision_world::{Collider, ShapeKind};
     Collider::from_half(ShapeKind::of("Part", Some(shape)), center, rotation, half, false).contains(origin)
 }
@@ -5061,6 +5123,12 @@ fn box_support(axes: [[f64; 3]; 3], half: [f64; 3], axis: [f64; 3]) -> [f64; 3] 
     p
 }
 fn primitive_support(half: [f64; 3], shape: i64, axis: [f64; 3]) -> [f64; 3] {
+    if shape == 5 {
+        let (cap, span) = part_mass_properties::capsule_dimensions(scale3(half, 2.));
+        let mut support = primitive_support([half[0], cap, half[2]], 0, axis);
+        support[1] += span.copysign(axis[1]);
+        return support;
+    }
     if shape == 1 {
         return [
             if axis[0] >= 0. { half[0] } else { -half[0] },
@@ -5526,7 +5594,7 @@ pub(crate) fn primitives_overlap(a: &PosedPrimitive, b: &PosedPrimitive) -> Opti
             // Box support is well-defined even for a planar, linear or
             // point sensor. Keep other shapes strictly volumetric.
             && p.size.iter().all(|v| *v > 0. || (p.shape == 1 && *v == 0.))
-            && (0..=4).contains(&p.shape)
+            && (0..=5).contains(&p.shape)
     };
     if !finite(a) || !finite(b) {
         return None;
@@ -5559,7 +5627,7 @@ pub(crate) fn hull_overlaps_primitive(points: &[[f64; 3]], b: &PosedPrimitive) -
         || !points.iter().flatten().all(|v| v.is_finite())
         || !b.position.iter().chain(&b.rotation).chain(&b.size).all(|v| v.is_finite())
         || b.size.iter().any(|v| *v <= 0.)
-        || !(0..=4).contains(&b.shape)
+        || !(0..=5).contains(&b.shape)
     {
         return None;
     }

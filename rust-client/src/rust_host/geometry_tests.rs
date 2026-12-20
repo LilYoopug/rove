@@ -4261,6 +4261,48 @@ fn mesh_part(id: &str, name: &str, vertices: &[[f64; 3]], faces: &[[usize; 3]]) 
 }
 
 #[test]
+fn capsule_queries_follow_rounded_ends_rotation_and_resizing() -> mlua::Result<()> {
+    let (lua, _) = spatial_test_world(vec![]);
+    lua.load(r#"
+        local v = Vector3.new
+        local part = Instance.new("Part", workspace)
+        part.Anchored = true
+        part.Shape = Enum.PartType.Capsule
+        part.Size = v(2,6,2)
+        local function check(o, d, dist, normal)
+            local hit = workspace:Raycast(o,d)
+            assert(hit and hit.Instance == part and math.abs(hit.Distance-dist)<0.0001, "distance")
+            assert((hit.Normal-normal).Magnitude < 0.0001, tostring(hit.Normal))
+        end
+        check(v(0,0,-4),v(0,0,4),3,-Vector3.zAxis)
+        check(v(0,6,0),v(0,-3,0),3,Vector3.yAxis)
+        check(v(0,-2.6,-4),v(0,0,5),3.2,v(0,-.6,-.8))
+        local swept = workspace:Spherecast(v(0,6,0),.5,v(0,-6,0))
+        assert(swept and math.abs(swept.Distance-2.5)<.001)
+        assert(not workspace:Spherecast(v(.9,2.9,-4),.1,v(0,0,8)))
+        assert(not workspace:Raycast(v(.9,2.9,-4),v(0,0,8)))
+        assert(not workspace:Raycast(Vector3.zero,v(0,4,0)))
+        local p = part:GetClosestPointOnSurface(v(0,5,4))
+        assert((p-v(0,2.6,.8)).Magnitude < .0001, tostring(p))
+        local probe = Instance.new("Part",workspace)
+        probe.Anchored = true
+        probe.Size = v(.1,.1,.1)
+        probe.Position = v(.9,2.9,0)
+        assert(#workspace:GetPartsInPart(probe)==0)
+        probe.Position = v(.3,2.7,0)
+        assert(workspace:GetPartsInPart(part)[1] == probe)
+        probe:Destroy()
+        part.CFrame = CFrame.new(10,0,0)*CFrame.Angles(0,0,math.pi/2)
+        check(v(16,0,0),v(-6,0,0),3,Vector3.xAxis)
+        part.CFrame = CFrame.identity
+        part.Size = v(4,2,2)
+        check(v(1.2,0,-3),v(0,0,6),2.2,v(.3,0,-.8).Unit)
+        part.Shape = Enum.PartType.Block
+        check(v(1.2,0,-3),v(0,0,6),2,-Vector3.zAxis)
+    "#).exec()
+}
+
+#[test]
 fn capsule_mass_and_inertia_follow_the_barrel_and_both_caps() -> mlua::Result<()> {
     let (lua, _) = spatial_test_world(vec![]);
     lua.load(r#"
