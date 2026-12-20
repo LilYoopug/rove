@@ -144,8 +144,35 @@ fn sample(
     let mut dt = 1. / 1024_f64;
     for track in &store.tracks {
         let t = track.borrow();
-        if t.animator == animator && t.active && t.playing && t.weight > 0. {
-            dt = dt.min(1. / (1024. * rate(&t, &store).abs().max(1.)));
+        if t.animator != animator || !t.active || !t.playing || t.weight <= 0. {
+            continue;
+        }
+        let speed = rate(&t, &store).abs();
+        if speed == 0. { continue; }
+        let length = t.length.unwrap_or(t.position);
+        if length <= 0. { continue; }
+        // Both poses must represent the same wall-clock interval for every
+        // contributing input. Otherwise a short leg gets clipped while the
+        // final displacement is still divided by the longer parent interval.
+        let mut limit = |duration: f64, rate: f64, scale: f64, bounce: bool| {
+            if duration <= 0. || rate <= 0. || scale <= 0. { return; }
+            let leg = if bounce { duration * 0.5 } else { duration };
+            let step = leg.min((1. / 1024.) / scale) / rate / speed;
+            if step > 0. { dt = dt.min(step); }
+        };
+        limit(length, 1., 1., false);
+        let Some(g) = t.graph_source.as_ref() else { continue };
+        let Some(b) = &g.blend else {
+            limit(length, 1., g.window.speed, g.window.ping_pong());
+            continue;
+        };
+        let inputs = b.samples(t.parameters.as_deref()).into_iter().chain(b.composite_inputs());
+        for (id, weight, window) in inputs {
+            if weight == 0. { continue; }
+            let Some(clip) = store.animation_clips.get(id) else { continue };
+            let duration = window.duration(clip["length"].as_f64().unwrap_or(length));
+            let rate = if g.independent() { g.child_rate(window).abs() } else { duration / length };
+            limit(duration, rate, window.speed, window.ping_pong());
         }
     }
     let mut by_path = HashMap::<String, HashMap<String, Vec<usize>>>::new();

@@ -2876,6 +2876,41 @@ fn unsynced_blend_keeps_independent_clocks_across_loops_and_seeks() {
 }
 
 #[test]
+fn fast_child_velocity_uses_its_own_sampling_interval() {
+    for live in [false,true] {
+        for ping_pong in [false,true] {
+            let (lua,ctx)=setup();
+            lua.globals().set("unsynced",true).unwrap();
+            lua.globals().set("bounceRun",ping_pong).unwrap();
+            if live {
+                lua.globals().set("liveStride",true).unwrap();
+            } else {
+                lua.globals().set("childSpeed",32.).unwrap();
+            }
+            start_blend(&lua);
+            complete(&lua,"Idle",clip(0.));
+            complete(&lua,"Walk",clip(4.));
+            let mut run=clip(0.125);
+            run["length"]=json!(0.015625);
+            run["keyframes"][1]["time"]=json!(0.015625);
+            complete(&lua,"Run",run);
+            lua.load("movement:SetParameter('Travel',.75);movement:SetParameter('Stride',32)").exec().unwrap();
+            step(&lua,&ctx,1./8192.);
+            // The two equally weighted inputs move at 2 and 256 studs/s.
+            lua.load(r#"
+                joint.Enabled=false
+                for _,direction in {1,-1} do
+                    movement:AdjustSpeed(direction)
+                    animator:ApplyJointVelocities({joint})
+                    local v=arm.AssemblyLinearVelocity.X
+                    assert(math.abs(v-129*direction)<.01,tostring(v))
+                end
+            "#).exec().unwrap();
+        }
+    }
+}
+
+#[test]
 fn unsynced_blend_velocity_does_not_spike_at_child_loop() {
     let (lua,ctx)=setup();
     lua.globals().set("unsynced",true).unwrap();
