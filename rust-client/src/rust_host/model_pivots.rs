@@ -140,8 +140,26 @@ impl Frame {
         move |member: Frame| basis.mul(member.relative_to(self.p))
     }
 }
+// Keep the original representation for unchanged frames (including mirrored
+// script poses). Only synthesize a frame for split BasePart observations.
+fn pose_property(ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Json> {
+    let raw = world::get_property(ctx, id, key);
+    if key == "CFrame" && world::is_a(ctx, id, "BasePart") {
+        use crate::rust_host::geometry;
+        let w = ctx.borrow();
+        if raw.is_err() || geometry::pose_components(&w, id, true) != (false, false) {
+            return match geometry::current_part_frame(&w, id, true) {
+                Ok(cf) => Ok(encode_frame(&cf)),
+                Err(_) if raw.is_err() => raw,
+                Err(error) => Err(error),
+            };
+        }
+    }
+    raw
+}
+
 fn frame(ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Frame> {
-    Frame::decode_shorthand(&world::get_property(ctx, id, key)?)
+    Frame::decode_shorthand(&pose_property(ctx, id, key)?)
 }
 fn live(ctx: &WorldRef, id: &str) -> mlua::Result<()> {
     // Header-only check: do not expand a shared received record into a wrapper.
@@ -396,7 +414,7 @@ fn bounds_impl(
     axes: Frame,
     tolerate_missing_size: bool,
 ) -> mlua::Result<(Frame, [f64; 3])> {
-    bounds_with(ctx, ids, axes, tolerate_missing_size, |id, key| world::get_property(ctx, id, key))
+    bounds_with(ctx, ids, axes, tolerate_missing_size, |id, key| pose_property(ctx, id, key))
 }
 
 fn bounds_with(

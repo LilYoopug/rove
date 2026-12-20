@@ -691,7 +691,7 @@ fn read_fingerprint(ctx: &WorldRef, id: &str, root: &str) -> mlua::Result<String
         let value = if field.name == "Scale" && model(ctx, id) {
             Some(json!(scale(ctx, id)?))
         } else {
-            world::get_property(ctx, id, field.name).ok()
+            pose_property(ctx, id, field.name).ok()
         };
         inputs.insert(field.name, value);
     }
@@ -768,7 +768,7 @@ fn apply(
             let value = if child_scale {
                 json!(scale(ctx, id)?)
             } else {
-                match world::get_property(ctx, id, field.name) {
+                match pose_property(ctx, id, field.name) {
                     Ok(v) => v,
                     Err(error) if field.required => return Err(error),
                     Err(_) => continue,
@@ -890,7 +890,7 @@ fn apply(
             .and_then(|fields| fields.get(key))
             .cloned()
             .map(Ok)
-            .unwrap_or_else(|| world::get_property(ctx, id, key))
+            .unwrap_or_else(|| pose_property(ctx, id, key))
     };
     // Cache the getter's resulting pivot, including cancellation roundoff in
     // primary offsets and automatic bounding boxes. The original stays in each entry.
