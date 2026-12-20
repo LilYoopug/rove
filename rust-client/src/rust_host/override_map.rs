@@ -35,7 +35,7 @@ impl<T: Copy> Clone for Packed<T> {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 enum Field {
     Raw(Json),
     // Provenance lives in the enum's existing padding, not on every node.
@@ -44,6 +44,38 @@ enum Field {
     // Exact f32 triples fit alongside a lazy view in the existing slot.
     // Wider values (e.g. solver velocities) are never rounded to fit.
     Inline([f32; 3], OnceCell<Box<Json>>, bool),
+}
+
+impl Clone for Field {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Raw(value) => Self::Raw(value.clone()),
+            Self::Frame(frame, solver) => Self::Frame(frame.clone(), *solver),
+            Self::Vector(vector, solver) => Self::Vector(vector.clone(), *solver),
+            Self::Inline(xyz, _, solver) => Self::Inline(*xyz, OnceCell::new(), *solver),
+        }
+    }
+}
+
+impl serde::Serialize for Field {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(serde::Serialize)]
+        struct Matrix {
+            position: Vec3,
+            rotation: [f64; 9],
+        }
+        // Export the wire shape directly. A one-off export should not leave
+        // a second, expanded copy of every motion field in the world.
+        match self {
+            Self::Raw(value) => value.serialize(serializer),
+            Self::Frame(frame, _) => {
+                let (position, rotation) = frame.numbers;
+                serializer.collect_map([("$cframe", Matrix { position, rotation })])
+            }
+            Self::Vector(v, _) => serializer.collect_map([("$vector3", v.numbers)]),
+            Self::Inline(v, _, _) => serializer.collect_map([("$vector3", v.map(f64::from))]),
+        }
+    }
 }
 
 impl Field {
@@ -593,7 +625,7 @@ impl std::ops::Index<&str> for Overrides {
 
 impl serde::Serialize for Overrides {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_map(self.iter())
+        serializer.collect_map(self.fields.iter())
     }
 }
 
@@ -639,6 +671,43 @@ mod tests {
         }
         assert!(!f.update_motion(next, angular, linear));
         assert!(f.motion_inputs().is_none());
+    }
+
+    #[test]
+    fn serializing_motion_matches_json_without_retaining_expanded_arrays() {
+        let mut f = Overrides::default();
+        f.write_frame([0.1, -0., 1. + f64::EPSILON], ID);
+        f.write_vector("Size", [0.1, 2., 3.]);
+        f.write_vector("Position", [0.1_f32 as f64, -0., 1.]);
+        f.insert_ref("Other", &json!({"raw":[42, "x"]}));
+        let expected = serde_json::to_vec(&f.to_map()).unwrap();
+        assert_eq!(serde_json::to_vec(&f).unwrap(), expected);
+        assert!(f.fields.values().all(|field| match field {
+            Field::Frame(v, _) => v.encoded.get().is_none(),
+            Field::Vector(v, _) => v.encoded.get().is_none(),
+            Field::Inline(_, cell, _) => cell.get().is_none(),
+            Field::Raw(_) => true,
+        }));
+    }
+
+    #[test]
+    fn cloning_read_inline_motion_drops_json_but_preserves_solver_ownership() {
+        let mut original = Overrides::default();
+        let key = "AssemblyLinearVelocity";
+        original.write_vector(key, [1., -0., 3.]);
+        original.mark_solver(key);
+        let cached = original[key]["$vector3"].as_array().unwrap().as_ptr();
+        let mut fork = original.clone();
+        assert!(matches!(fork.fields.get(key), Some(Field::Inline(_, cache, true)) if cache.get().is_none()));
+        assert!(fork.packed_vector(key).unwrap()[1].is_sign_negative());
+        assert!(fork.solver_field("Velocity"));
+        assert_eq!(fork[key], original[key]);
+        fork.write_vector(key, [0.1, 4., 5.]);
+        assert!(!fork.solver_field("Velocity"));
+        assert!(original.solver_field("Velocity"));
+        assert_eq!(original[key]["$vector3"].as_array().unwrap().as_ptr(), cached);
+        assert_eq!(original[key]["$vector3"][0], 1.);
+        assert_eq!(fork[key]["$vector3"][0], 0.1);
     }
 
     #[test]
