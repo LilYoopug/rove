@@ -1060,6 +1060,54 @@ fn bench_actor_vm_memory_and_sync() {
 }
 
 #[test]
+fn actors_share_rotating_writes_with_a_read_only_peer() {
+    let (lua, world, pool) = setup();
+    lua.load(r#"
+        local target = Instance.new("Folder")
+        target.Name = "Target"
+        target.Parent = workspace
+        local actors = {workspace.worker, workspace.other}
+        for i = 3, 4 do
+            actors[i] = Instance.new("Actor")
+            actors[i].Name = "Extra" .. i
+            actors[i].Parent = workspace
+        end
+        for i, actor in actors do
+            run_on_actor(actor, [[
+                local target, i = ...
+                local n = 0
+                _G.seen = {0,0,0}
+                target.AttributeChanged:Connect(function(key)
+                    local j = tonumber(key:sub(2))
+                    _G.seen[j] += 1
+                end)
+                game:GetService("RunService").Heartbeat:Connect(function()
+                    n += 1
+                    if i < 4 and n <= 8 then target:SetAttribute("N"..i, n) end
+                end)
+            ]], target, i)
+        end
+    "#).exec().unwrap();
+    for frame in 1..=10 {
+        step(&lua, &world, &pool, Duration::from_millis(200)).unwrap();
+        world.borrow_mut().effects.clear();
+        let runtime = runtime_ref(&lua).unwrap();
+        let state = runtime.borrow();
+        assert_eq!(state.actors.len(), 4);
+        for (id, vm) in &state.actors {
+            let vm = vm.borrow();
+            for writer in 1..=3 {
+                let value = vm.lua.load(format!("return workspace.Target:GetAttribute('N{writer}')")).eval::<i32>().unwrap();
+                assert_eq!(value, frame.min(8), "{id} writer {writer}");
+            }
+            if frame == 10 {
+                assert_eq!(vm.lua.load("return table.concat(_G.seen, ',')").eval::<String>().unwrap(), "8,8,8", "{id}");
+            }
+        }
+    }
+}
+
+#[test]
 fn actors_see_every_commit_of_their_peers_in_order() {
     // Two Actors each write their own part every frame and listen to the other's.
     // A peer's commits reach a VM before its next turn (batched per step): each

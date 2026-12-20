@@ -2479,14 +2479,18 @@ pub(super) fn step_with_received(
     // takes them in one refresh just before its own turn (and the rest after the
     // round), instead of one refresh per committing Actor: with every Actor writing
     // each frame that was N*(N-1) refreshes a frame, most of the VM thread.
-    // Each entry keeps the root journal length after the last commit it holds: the
-    // VM's cursor moves there, as it did when it was refreshed right after that commit.
-    let mut unseen: HashMap<String, (Vec<Json>, usize)> = HashMap::new();
-    let catch_up = |actor_id: &str, (rows, cursor): (Vec<Json>, usize)| -> Result<()> {
+    // Each VM runs once. Before its turn it needs the entire prefix; after
+    // the round it needs only the suffix following its own writes. Keep one
+    // copy of the rows and track commit position separately from row count:
+    // even an empty successful merge can require a peer refresh.
+    let mut committed = Vec::new();
+    let mut resume = Vec::new();
+    let mut last_commit = None;
+    let catch_up = |actor_id: &str, rows: &[Json], cursor: usize| -> Result<()> {
         let peer = &actor_map[actor_id];
         {
             let peer_ref = peer.borrow();
-            super::actor_shadow::sync_peer(&peer_ref.lua, &peer_ref.world, root_world, &rows)?;
+            super::actor_shadow::sync_peer(&peer_ref.lua, &peer_ref.world, root_world, rows)?;
         }
         peer.borrow_mut().last_synced_root_mutation_cursor = cursor;
         Ok(())
@@ -2495,8 +2499,8 @@ pub(super) fn step_with_received(
         let index = (start + offset) % vm_order.len();
         let actor_id = &vm_order[index];
         let actor = &actor_map[actor_id];
-        if let Some(rows) = unseen.remove(actor_id) {
-            catch_up(actor_id, rows)?;
+        if let Some((_, cursor)) = last_commit {
+            catch_up(actor_id, &committed, cursor)?;
         }
         {
             let state = runtime.borrow();
@@ -2517,7 +2521,7 @@ pub(super) fn step_with_received(
         let journal = status
             .get("mutations")
             .and_then(Json::as_array)
-            .cloned()
+            .map(Vec::as_slice)
             .unwrap_or_default();
         if !journal.is_empty() {
             let root_cursor = root_world.borrow().effects.get("mutations")
@@ -2530,7 +2534,7 @@ pub(super) fn step_with_received(
                 root_world,
                 &actor_world,
                 actor_id,
-                &journal,
+                journal,
                 has_movement,
             ) {
                 Ok(report) => {
@@ -2541,23 +2545,23 @@ pub(super) fn step_with_received(
                     movement_trace=report;
                     let new_root_len = root_mutation_count(root_world);
                     actor.borrow_mut().last_synced_root_mutation_cursor = new_root_len;
-                    let committed = if vm_order.len() > 1 {
-                        root_world.borrow().effects.get("mutations")
-                            .and_then(Json::as_array).map(|rows|rows[root_cursor..new_root_len].to_vec()).unwrap_or_default()
-                    } else { Vec::new() };
-                    for peer_id in &vm_order {
-                        if peer_id == actor_id {
-                            continue;
+                    if vm_order.len() > 1 {
+                        if let Some(rows) = root_world.borrow().effects.get("mutations").and_then(Json::as_array) {
+                            committed.extend_from_slice(&rows[root_cursor..new_root_len]);
                         }
-                        let (rows, cursor) = unseen.entry(peer_id.clone()).or_default();
-                        rows.extend(committed.iter().cloned());
-                        *cursor = new_root_len;
+                        last_commit = Some((offset, new_root_len));
                     }
                 }
                 Err(error) => {
                     status["shadow_merge_error"] = json!(error.to_string());
                 }
             }
+        }
+        if last_commit.is_some() {
+            if resume.is_empty() {
+                resume.resize(vm_order.len(), 0);
+            }
+            resume[index] = committed.len();
         }
         if has_movement {
             let report=super::actor_movement::forward(root_lua,root_world,actor_id,&status,&movement_trace);
@@ -2566,9 +2570,11 @@ pub(super) fn step_with_received(
         super::actor_shadow::strip_internal_fields(&mut status);
         statuses_by_actor.insert(actor_id.clone(), status);
     }
-    for actor_id in &vm_order {
-        if let Some(rows) = unseen.remove(actor_id) {
-            catch_up(actor_id, rows)?;
+    if let Some((last, cursor)) = last_commit {
+        for (index, actor_id) in vm_order.iter().enumerate() {
+            if (index + vm_order.len() - start) % vm_order.len() < last {
+                catch_up(actor_id, &committed[resume[index]..], cursor)?;
+            }
         }
     }
     pump_comm_channels_from_root(root_lua, root_world)?;
