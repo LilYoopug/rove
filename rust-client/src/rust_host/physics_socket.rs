@@ -409,11 +409,7 @@ impl Socket {
             owned_turn(a, b, x, error);
             // Keep the solved rebound and carry both centers around the
             // corrected pin without changing the pair's linear momentum.
-            let va = add3(a.linear, cross3(a.spin, a.arm()));
-            let vb = add3(b.linear, cross3(b.spin, b.arm()));
-            let correction = scale3(sub3(vb, va), (a.inv_mass + b.inv_mass).recip());
-            a.linear = add3(a.linear, scale3(correction, a.inv_mass));
-            b.linear = sub3(b.linear, scale3(correction, b.inv_mass));
+            match_pin_velocity(a, b);
         }
         solved
     }
@@ -504,7 +500,7 @@ impl Socket {
                         }
                         owned_turn(&mut a, &mut b, axis, error);
                     } else {
-                        Self::owned_stop(&mut a,&mut b,axis,error,AngularStop::Upper,self.restitution);
+                        Self::pinned_stop(&mut a,&mut b,axis,error,AngularStop::Upper,self.restitution);
                     }
                 }
                 if self.universal && angle > max {
@@ -535,7 +531,7 @@ impl Socket {
                             owned_target_spin(&mut a, &mut b, target);
                         }
                     } else {
-                        Self::owned_stop(&mut a,&mut b,axis,error,side,self.restitution);
+                        Self::pinned_stop(&mut a,&mut b,axis,error,side,self.restitution);
                     }
                 }
             }
@@ -553,6 +549,37 @@ impl Socket {
         let shift = scale3(sub3(b.point(),a.point()),sum.recip());
         a.finish(shift);
         b.finish(scale3(shift,-1.));
+    }
+
+    // A stop on an offset socket must reverse the motion about the pin,
+    // not just the body's spin. Eliminate the three pivot velocity rows
+    // before measuring impact speed and applying the unilateral impulse.
+    fn pinned_stop(a: &mut End, b: &mut End, axis: [f64; 3], error: f64,
+        side: AngularStop, bounce: f64) {
+        let (r, t) = (a.arm(), b.arm());
+        if r == [0.; 3] && t == [0.; 3] {
+            return Self::owned_stop(a, b, axis, error, side, bounce);
+        }
+        let va = add3(a.linear, cross3(a.spin, r));
+        let vb = add3(b.linear, cross3(b.spin, t));
+        let [x, y, z] = sub3(va, vb);
+        let spin = dot3(axis, sub3(a.spin, b.spin));
+        let axes = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.], axis, [0.; 3], [0.; 3]];
+        let solved = Rail::solve_rows(a, b, r, t, axes, |mut m| {
+            let mut rhs = [x, y, z, spin, 0., 0.];
+            eliminate_locked(&mut m, &mut rhs, &[0, 1, 2])?;
+            if m[3][3] <= 0. { return None; }
+            let rate = -rhs[3];
+            let target = side.twist_target(axis, rate, bounce).map_or(rate, |w| dot3(w, axis));
+            rhs[3] = (target - rate) / m[3][3];
+            for i in 0..3 { rhs[i] -= m[i][3] * rhs[3]; }
+            rhs.iter().all(|v| v.is_finite()).then_some(rhs)
+        });
+        if !solved { return Self::owned_stop(a, b, axis, error, side, bounce); }
+        if error.abs() > 1e-12 {
+            owned_turn(a, b, axis, error);
+            match_pin_velocity(a, b);
+        }
     }
 
     fn owned_stop(a:&mut End,b:&mut End,n:[f64;3],error:f64,side:AngularStop,bounce:f64) {
@@ -974,6 +1001,14 @@ impl Socket {
     }
 }
 
+fn match_pin_velocity(a: &mut End, b: &mut End) {
+    let va = add3(a.linear, cross3(a.spin, a.arm()));
+    let vb = add3(b.linear, cross3(b.spin, b.arm()));
+    let correction = scale3(sub3(vb, va), (a.inv_mass + b.inv_mass).recip());
+    a.linear = add3(a.linear, scale3(correction, a.inv_mass));
+    b.linear = sub3(b.linear, scale3(correction, b.inv_mass));
+}
+
 fn owned_target_spin(a: &mut End, b: &mut End, target: [f64; 3]) {
     let delta = sub3(sub3(b.spin, a.spin), target);
     if delta == [0.; 3] { return; }
@@ -1059,6 +1094,42 @@ fn perpendicular(mc: &MechanicalConstraintSpec, bodies: &mut [SimulatedAssembly]
     let (_, b, _, wb, ..) = eval_endpoint(&mc.ep1, bodies);
     let (axis, error) = universal_bend(&a, &b, sub3(wb, wa));
     Socket::correct(mc, bodies, axis, error, None);
+}
+
+#[test]
+fn owned_offset_socket_rebounds_at_free_swing_and_twist_stops() {
+    let arm = [0., 10., 0.];
+    for twist in [false, true] {
+        let axis = if twist { [1., 0., 0.] } else { [0., 0., 1.] };
+        for pair in [false, true] {
+            for incoming in [2., -2.] {
+                let frame = |id, speed| {
+                    let angular = scale3(axis, speed);
+                    PartFrame { id, position: [0., -10., 0.], rotation: IDENTITY_ROT,
+                        angular, linear: cross3(arm, angular) }
+                };
+                let mut left = frame(1, -incoming);
+                let mut right = frame(2, incoming);
+                let inertia = JointInertia { diagonal: [1.; 3], wedge: None };
+                let a = if pair { End::moving(&mut left, 1., inertia, arm, IDENTITY_ROT) }
+                    else { End::fixed([0.; 3], IDENTITY_ROT, [0.; 3], [0.; 3]) };
+                let b = End::moving(&mut right, 1., inertia, arm, axis_angle_matrix(axis, 0.5));
+                let joint = Socket {
+                    cone: (!twist).then_some(0.5), twist: twist.then_some((-0.5, 0.5)),
+                    restitution: 0.5, ..Socket::pin_only()
+                };
+                joint.solve_owned(a, b, 1. / 60., None);
+                let expected = if incoming > 0. { -1. } else { incoming };
+                assert!(len3(sub3(right.angular, scale3(axis, expected))) < 1e-8,
+                    "twist={twist} pair={pair} incoming={incoming} spin={:?}", right.angular);
+                assert!(len3(add3(right.linear, cross3(right.angular, arm))) < 1e-8);
+                if pair {
+                    assert!(len3(add3(left.linear, right.linear)) < 1e-8);
+                    assert!(len3(add3(left.angular, right.angular)) < 1e-8);
+                }
+            }
+        }
+    }
 }
 
 #[test]
