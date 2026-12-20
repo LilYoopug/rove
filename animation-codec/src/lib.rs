@@ -435,6 +435,28 @@ pub fn motion_runs<T>(
 pub fn scalar_moves(a: f64, b: f64, cubic: bool, outgoing: f64, incoming: f64) -> bool {
     a != b || (cubic && (outgoing != 0. || incoming != 0.))
 }
+
+/// A pose has only one easing style for all axes. Hold it only when at
+/// least one axis steps and none of the other axes are interpolating.
+#[derive(Default)]
+pub struct PoseMotion {
+    step: bool,
+    smooth: bool,
+}
+impl PoseMotion {
+    pub fn include<T>(&mut self, keys: &[T], at: f64, time: impl Fn(&T)->f64,
+        step: impl Fn(&T)->bool, changes: impl Fn(&T,&T)->bool) {
+        if self.smooth || keys.len() < 2 { return; }
+        let end = keys.partition_point(|k| time(k) <= at);
+        if end == 0 || end == keys.len() { return; }
+        let a = &keys[end-1];
+        if changes(a,&keys[end]) {
+            if step(a) { self.step = true; } else { self.smooth = true; }
+        }
+    }
+
+    pub fn constant(&self) -> bool { self.step && !self.smooth }
+}
 pub use curves::{decode_rotation_keys, RotationKey};
 
 mod curves {
@@ -729,6 +751,12 @@ mod curves {
          2.*(x*z-y*w), 2.*(y*z+x*w), 1.-2.*(x*x+y*y)]
     }
 
+    fn scalar_changes(a: &Key, b: &Key) -> bool {
+        scalar_moves(a.value, b.value, a.mode == 2, a.right, b.left)
+    }
+    fn rotation_changes(a: &RotationKey, b: &RotationKey) -> bool {
+        a.quaternion != b.quaternion && a.quaternion != b.quaternion.map(|v| -v)
+    }
     struct Channel {
         quaternion: Vec<RotationKey>,
         path: Vec<String>,
@@ -1011,12 +1039,12 @@ mod curves {
         let mut spans = Vec::new();
         for keys in floats.clone() {
             motion_runs(&mut spans, keys, |k| k.time, |a,b| {
-                scalar_moves(a.value, b.value, a.mode == 2, a.right, b.left)
+                a.mode != 0 && scalar_changes(a,b)
             });
         }
         for channel in &channels {
             motion_runs(&mut spans, &channel.quaternion, |k| k.time, |a,b| {
-                a.quaternion != b.quaternion && a.quaternion != b.quaternion.map(|v| -v)
+                a.mode != 0 && rotation_changes(a,b)
             });
         }
         let times: Vec<f64> = floats
@@ -1045,13 +1073,24 @@ mod curves {
                             let r = [0, 1, 2].map(|i| sample(&c.rotation[i], t));
                             euler(c.order, r[0], r[1], r[2])
                         } else { sample_rotation(&c.quaternion, t) };
-                        json!({"path":c.path,"position":position,"rotation":rotation})
+                        let mut motion = PoseMotion::default();
+                        for axis in c.position.iter().chain(c.rotation.iter().filter(|_| c.quaternion.is_empty())) {
+                            motion.include(axis,t,|k| k.time,|k| k.mode==0,scalar_changes);
+                        }
+                        motion.include(&c.quaternion,t,|k| k.time,|k| k.mode==0,rotation_changes);
+                        let mut row = json!({"path":c.path,"position":position,"rotation":rotation});
+                        if motion.constant() { row["easing_style"] = json!(1); }
+                        row
                     })
                     .collect();
                 let number_poses: Vec<Value> = numbers
                     .iter()
-                    .map(|n| json!({"path":n.path,"value":sample(&n.keys, t),"weight":1.0,
-                        "easing_style":Value::Null,"easing_direction":Value::Null}))
+                    .map(|n| {
+                        let mut motion = PoseMotion::default();
+                        motion.include(&n.keys,t,|k| k.time,|k| k.mode==0,scalar_changes);
+                        json!({"path":n.path,"value":sample(&n.keys, t),"weight":1.0,
+                            "easing_style":motion.constant().then_some(1),"easing_direction":Value::Null})
+                    })
                     .collect();
                 let mut events = Vec::new();
                 while markers.peek().is_some_and(|m| m.0 == t) {
@@ -1304,6 +1343,27 @@ mod tests {
     }
 
     #[test]
+    fn mixed_step_and_smooth_axes_do_not_freeze_the_pose() {
+        let axis = |name: &str, mode| {
+            let mut bytes=vec![2,0,0,0,2,0,0,0];
+            for value in [0f32,2.] {
+                bytes.extend([mode,0]);
+                for n in [value,0.,0.] { bytes.extend(n.to_le_bytes()); }
+            }
+            for word in [1i32,2,0,2400] { bytes.extend(word.to_le_bytes()); }
+            InstanceBuilder::new("FloatCurve").with_name(name)
+                .with_property("ValuesAndTimes",BinaryString::from(bytes))
+        };
+        let pos=InstanceBuilder::new("Vector3Curve").with_name("Position")
+            .with_child(axis("X",0)).with_child(axis("Y",1));
+        let root=InstanceBuilder::new("Folder").with_name("Root").with_child(pos);
+        let out=decode_authored(InstanceBuilder::new("CurveAnimation").with_child(root)).unwrap();
+        let middle=&out["keyframes"][15]["poses"][0];
+        assert_eq!(middle["position"],json!([0.,1.,0.]));
+        assert_ne!(middle["easing_style"],1);
+    }
+
+    #[test]
     fn flat_middle_segment_skips_grid_but_equal_value_cubic_still_moves() {
         let mut bytes=vec![2,0,0,0,4,0,0,0];
         for (mode,value,right) in [(1,0f32,0f32),(1,1.,0.),(2,1.,4.),(1,1.,0.)] {
@@ -1502,9 +1562,12 @@ mod tests {
         let frames = out["keyframes"].as_array().unwrap();
         assert!(frames.len() <= 20_000, "{} frames", frames.len());
         assert!(1 + frames.len() * 6 <= MAX_NODES);
+        assert_eq!(frames.len(),3);
+        assert_eq!(frames[0]["number_poses"][0]["easing_style"],1);
         assert_eq!(frames[0]["time"], 0.);
         let step = frames.iter().find(|f| f["time"] == 2401. / 2400.).unwrap();
         assert_eq!(step["number_poses"][0]["value"], 0.75);
+        assert_eq!(step["number_poses"][0]["easing_style"],1);
         let last = frames.last().unwrap();
         assert_eq!(last["time"], 1000.);
         assert_eq!(last["number_poses"][0]["value"], 1.);
