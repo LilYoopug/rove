@@ -234,7 +234,11 @@ impl Bounds {
     // three projected edges and two height limits fits Cut's scratch array.
     fn mesh_column_overhead(self, mesh:&FixedGeometry, center:V, pool:&PoolMesh) -> Option<bool> {
         let faces=mesh.water_faces()?;
-        if faces.len().checked_mul(pool.faces.len())?>16384 { return None; }
+        // Bound cheap candidate checks separately from polygon clipping.
+        // Never report coverage for a truncated set of columns.
+        let mut checks = 65536usize;
+        let mut clips = 16384usize;
+        if faces.len()>clips { return None; }
         let bottom=sub3(center,[0.,CELL_SIZE*0.5,0.]);
         let mut total=0.;
         let mut covered=0.;
@@ -251,8 +255,19 @@ impl Bounds {
                 limits[i]=(n,dot3(n,p));
             }
             let mut columns=Columns::default();
-            for face in &pool.faces {
-                if projected_area(face)==0. { continue; }
+            let mut low=bottom;
+            let mut high=bottom;
+            for i in [0,2] {
+                low[i]+=points[0][i].min(points[1][i]).min(points[2][i]);
+                high[i]+=points[0][i].max(points[1][i]).max(points[2][i]);
+            }
+            high[1]+=CELL_SIZE;
+            for face in pool.candidates(low,high) {
+                checks=checks.checked_sub(1)?;
+                if face.iter().all(|p|p[1]<=low[1]) || [0,2].into_iter().any(|i|
+                    face.iter().all(|p|p[i]<=low[i]) || face.iter().all(|p|p[i]>=high[i]))
+                    || projected_area(face)==0. { continue; }
+                clips=clips.checked_sub(1)?;
                 let mut poly=[[0.;3];10];
                 poly[..3].copy_from_slice(&face.map(|p|sub3(p,bottom)));
                 let n=Cut::clip(&mut poly,3,&limits);
@@ -309,6 +324,15 @@ impl Bounds {
                 &combined
             }
             Boundary::Multiple => {
+                // Cropping replaces the indexed mesh with an unindexed
+                // shell. Query the source first for fragmented shorelines.
+                if tiles.is_empty() && shore.faces.len()>128 && !shore.index.is_empty() {
+                    if let Some(mesh)=mesh {
+                        if let Some(covered)=self.mesh_column_overhead(mesh,center,shore) {
+                            return Some(covered);
+                        }
+                    }
+                }
                 let shore = if shore.faces.len()>128 {
                     local = shore.local_shore(center,ext)?;
                     &local
@@ -1390,6 +1414,24 @@ fn dense_mesh_headroom_keeps_dry_gaps_between_pieces() {
     for (x,y,expected) in [(0.5,5.,true),(1.1,5.,false),(0.5,4.99,false)] {
         let slabs=[([x,1.,-2.],[4.,y,2.],1.)];
         assert_eq!(body.shell_overhead(Some(&mesh),1.,&shore,&slabs,body.half),Some(expected));
+    }
+    // Each narrow strip has its own pool. Most face pairs are disjoint.
+    for exposed in [false,true] {
+        let mut strips=PoolMesh {low,high:[4.,6.,2.],winding:1.,faces:vec![],index:vec![],drained:vec![]};
+        for i in 0..32 {
+            let x=if i<16 {-2.} else {2.};
+            let z=(i%16) as f64/8.-1.;
+            let end=if exposed && i==31 {z+0.09} else {z+0.11};
+            let points=Bounds::cell([x-1.1,-2.,z-0.01],[x+1.1,6.,end]).corners();
+            for face in Bounds::BOX_FACES {
+                let [a,b,c,d]=face.map(|i|points[i]);
+                strips.faces.extend([[a,b,c],[a,c,d]]);
+            }
+        }
+        PoolBranch::build(&mut strips.index,&mut strips.faces,0);
+        assert!(strips.faces.len()*mesh.water_faces().unwrap().len()>16384);
+        assert_eq!(body.mesh_column_overhead(&mesh,[0.,3.,0.],&strips),Some(!exposed));
+        assert_eq!(body.shell_overhead(Some(&mesh),1.,&strips,&[],body.half),Some(!exposed));
     }
     // Separate closed pools leave the space between the pieces dry.
     for (x,expected) in [(0.5,true),(1.1,false)] {
