@@ -5135,18 +5135,60 @@ fn ik_replacing_a_socket_on_the_same_part_refreshes_queries_and_smoothing() {
         alt.Position=Vector3.new(5,0,0)
         inner=Instance.new("Attachment",hand)
         inner.Position=Vector3.xAxis
+        driver=Instance.new("Attachment",arm)
+        driver.Position=Vector3.xAxis
+        spacer=Instance.new("Attachment",arm)
+        spacer.Position=Vector3.xAxis
+        driven=Instance.new("Attachment",hand)
+        driven.Position=Vector3.xAxis
         ik.SmoothTime=.5
         ik.Enabled=true
     "#).exec().unwrap();
     step(&lua, &ctx, 0.02);
     for (edit, len) in [("link.Attachment0=alt; goal.Position=Vector3.new(5,3,0)",9),
-                        ("link.Attachment1=inner; goal.Position=Vector3.new(4,2,0)",8)] {
+                        ("link.Attachment1=inner; goal.Position=Vector3.new(4,2,0)",8),
+                        ("alt.Parent=driver; goal.Position=Vector3.new(5,3,0)",9),
+                        ("driver.Parent=spacer; goal.Position=Vector3.new(4,3,0)",10),
+                        ("inner.Parent=driven; goal.Position=Vector3.new(5,2,0)",9)] {
         lua.load(edit).exec().unwrap();
         lua.load(format!("assert(ik:GetChainLength()=={len},tostring(ik:GetChainLength()))")).exec().unwrap();
         step(&lua, &ctx, 0.02);
         movement::flush_joint_poses(&lua, &ctx).unwrap();
         lua.load("assert(hand.Position:FuzzyEq(goal.Position,.001),tostring(hand.Position))").exec().unwrap();
     }
+}
+
+#[test]
+fn ik_bone_remount_on_same_parent_refreshes_the_solved_chain() {
+    let (lua, ctx) = setup();
+    lua.load(IK_RIG).exec().unwrap();
+    lua.load(r#"
+        local mount=Instance.new("Attachment",bone)
+        mount.Position=Vector3.yAxis
+        spacer=Instance.new("Attachment",mount)
+        spacer.Position=Vector3.yAxis
+        other=Instance.new("Attachment",bone)
+        other.Position=3*Vector3.yAxis
+        finger=Instance.new("Bone",spacer)
+        finger.Position=Vector3.yAxis
+        ik.ChainRoot=bone; ik.EndEffector=finger
+        ik.Enabled=true
+    "#).exec().unwrap();
+    step(&lua, &ctx, 0.02);
+    lua.load(r#"
+        assert(math.abs(ik:GetChainLength()-3)<.001)
+        spacer.Parent=other
+        assert(math.abs(ik:GetChainLength()-5)<.001,tostring(ik:GetChainLength()))
+    "#).exec().unwrap();
+    lua.load(r#"
+        local folder=Instance.new("Folder",rig)
+        other.Parent=folder
+        ik.ChainRoot=finger
+        ik.Type=Enum.IKControlType.Rotation
+        ik.Enabled=false
+        local frame=ik:GetNodeWorldCFrame(1)
+        assert(frame.Position:FuzzyEq(finger.WorldPosition,.001),tostring(frame))
+    "#).exec().unwrap();
 }
 
 #[test]

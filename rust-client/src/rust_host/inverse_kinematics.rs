@@ -52,8 +52,30 @@ struct Link {
     joint: Rc<str>,
     parent: String,
     bone: bool,
-    // These references are guarded by CachedRig. Read their frames live.
-    sockets: Option<Box<[String; 2]>>,
+    socket: bool,
+    // CachedRig guards parentage and references. Keep only the ordered
+    // path, never a snapshot of the frames or animated transforms.
+    mounts: Box<[Mount]>,
+    driving: usize,
+}
+#[derive(PartialEq)]
+struct Mount {
+    id: Box<str>,
+    bone: bool,
+}
+
+fn mount_offset(ctx: &WorldRef, path: &[Mount], batch: Option<(&Store, &Poses)>) -> Option<Pose> {
+    let mut offset = identity();
+    for mount in path {
+        let mut frame = read(ctx, &mount.id, "CFrame")?;
+        if mount.bone {
+            let (store, desired) = batch?;
+            frame = mul(&frame, &pending_pose(ctx, &mount.id, store, desired)?);
+        }
+        offset = mul(&frame, &offset);
+        if !valid(&offset) { return None; }
+    }
+    Some(offset)
 }
 // Compute this reverse index only for IK or explicit part targets. The
 // animator cache already invalidates it on hierarchy or joint endpoint edits.
@@ -95,16 +117,28 @@ fn links(ctx: &WorldRef, rig: &Rig) -> Links {
     let mut map = HashMap::<String, Option<Link>>::new();
     for id in rig.bindings.values().flat_map(|row| row.values()).flatten() {
         let bone = world::is_a(ctx, id, "Bone");
-        let sockets = if world::is_a(ctx, id, "AnimationConstraint") {
-            let (Some(a), Some(b)) = (reference(ctx, id, "Attachment0"), reference(ctx, id, "Attachment1"))
-                else { continue };
-            Some(Box::new([a,b]))
-        } else { None };
+        let socket = world::is_a(ctx, id, "AnimationConstraint");
+        let mut mounts = Vec::new();
+        let mut driving = 0;
         let (a, b) = if bone {
-            (parent(ctx, id).map(|p| bone_parent(ctx, p, |_| {})), Some(id.to_string()))
-        } else if let Some(pair) = &sockets {
-            (socket_endpoint(ctx, pair[0].clone(), true, |_, _| Some(())),
-             socket_endpoint(ctx, pair[1].clone(), false, |_, _| Some(())))
+            let owner = parent(ctx, id).map(|p| bone_parent(ctx, p, |node| {
+                mounts.push(Mount { id: node.into(), bone: false });
+            }));
+            // If traversal falls back to the immediate parent, its world
+            // frame already includes every mount visited on that walk.
+            if mounts.first().is_some_and(|m| Some(&*m.id) == owner.as_deref()) {
+                mounts.clear();
+            }
+            (owner, Some(id.to_string()))
+        } else if socket {
+            let mut endpoint = |key, driver| {
+                socket_endpoint(ctx, reference(ctx, id, key)?, driver, |node, bone| {
+                    mounts.push(Mount { id: node.into(), bone });
+                    if driver { driving += 1; }
+                    Some(())
+                })
+            };
+            (endpoint("Attachment0", true), endpoint("Attachment1", false))
         } else {
             (reference(ctx, id, "Part0"), reference(ctx, id, "Part1"))
         };
@@ -115,7 +149,9 @@ fn links(ctx: &WorldRef, rig: &Rig) -> Links {
             parent,
             joint: id.clone(),
             bone,
-            sockets,
+            socket,
+            mounts: mounts.into_boxed_slice(),
+            driving,
         };
         // A socket may have both a bone path and a body path. Only two
         // distinct incoming joints make a parent ambiguous.
@@ -335,7 +371,7 @@ fn part_pose(ctx: &WorldRef, id: &str, rig: &Rig, store: &Store, desired: &Poses
         let Some((child, Some(link))) = index.get_key_value(&owner) else { break };
         if !link.bone && (truth(ctx, &owner, "Anchored")
             || !truth(ctx, &link.joint, "Enabled")
-            || (link.sockets.is_some() && !truth(ctx, &link.joint, "IsKinematic"))) {
+            || (link.socket && !truth(ctx, &link.joint, "IsKinematic"))) {
             break;
         }
         if seen.len() >= MAX_LINKS || !seen.insert(owner.clone()) {
@@ -356,20 +392,13 @@ impl<'a> Segment<'a> {
         }
         let (c0, c1) = if link.bone {
             let mut frame = read(ctx, id, "CFrame")?;
-            let immediate = parent(ctx, id)?;
-            if immediate != link.parent {
-                // Match bone_parent: a static mount can end at a model pivot.
-                let (owner, offset) = attachment_offset(ctx, immediate, None, true)?;
-                if owner != link.parent {
-                    return None;
-                }
-                frame = mul(&offset, &frame);
+            if !link.mounts.is_empty() {
+                frame = mul(&mount_offset(ctx, &link.mounts, None)?, &frame);
             }
             (frame, identity())
-        } else if let Some(pair) = &link.sockets {
-            let (_, c0) = socket_offset(ctx, pair[0].clone(), None)?;
-            let (_, c1) = socket_offset(ctx, pair[1].clone(), Some((store, desired)))?;
-            (c0, c1)
+        } else if link.socket {
+            let (a, b) = link.mounts.split_at(link.driving);
+            (mount_offset(ctx, a, None)?, mount_offset(ctx, b, Some((store, desired)))?)
         } else {
             (read(ctx, id, "C0")?, read(ctx, id, "C1")?)
         };
@@ -971,7 +1000,7 @@ impl Chain<'_> {
             seg.child == child.as_ref() && (unchanged ||
                 old.0.get(seg.child).and_then(Option::as_ref).is_some_and(|link|
                     link.joint == seg.link.joint && link.parent == seg.link.parent
-                        && link.sockets == seg.link.sockets))
+                        && link.driving == seg.link.driving && link.mounts == seg.link.mounts))
         })
     }
 
@@ -981,7 +1010,7 @@ impl Chain<'_> {
         let mut candidates = HashMap::new();
         for (i, seg) in self.root_joint.iter().map(|s| (0, s))
             .chain(self.joints.iter().enumerate().map(|(i, s)| (i + 1, s))) {
-            if !seg.link.bone && (seg.link.sockets.is_none() || truth(ctx, &seg.link.joint, "IsKinematic")) {
+            if !seg.link.bone && (!seg.link.socket || truth(ctx, &seg.link.joint, "IsKinematic")) {
                 candidates.insert(seg.child, (i, seg));
             }
         }
@@ -1000,8 +1029,8 @@ impl Chain<'_> {
             }
             // AnimationConstraint.C0 is relative to its immediate mount,
             // whereas the limit must match the whole driving socket.
-            let c0 = if let Some(pair) = &seg.link.sockets {
-                socket_offset(ctx, pair[0].clone(), None).map(|(_, frame)| frame)
+            let c0 = if seg.link.socket {
+                mount_offset(ctx, &seg.link.mounts[..seg.link.driving], None)
             } else {
                 read(ctx, &seg.link.joint, "C0")
             };
