@@ -139,6 +139,27 @@ struct Body {
     frame: PartFrame,
     at: f64,
 }
+
+impl Body {
+    // Never write a predicted pose into the received listener cache.
+    fn posed_listener(&self, view: &WorldView, item: &scene::Item) -> Option<scene::Item> {
+        let node = view.read_only_node(&item.id)?;
+        let revision = self.intent["received_sequence"].as_u64()?;
+        let scope = owner(&self.intent["received_owner"])?;
+        if revision > view.sequence()
+            || node.created_sequence()? != self.intent["created_sequence"].as_u64()?
+            || node.property("NetworkOwnerV3").as_ref().and_then(owner) != Some(scope)
+            || newer_part_state(&node, revision)
+        {
+            return None;
+        }
+        let mut posed = item.clone();
+        posed.bounds = Some(rove_client_core::physics::OrientedBox::new(
+            self.frame.position, item.bounds?.half_size, self.frame.rotation,
+        ).ok()?);
+        Some(posed)
+    }
+}
 #[derive(Default)]
 pub(crate) struct Step {
     pub parts: Vec<PartFrame>,
@@ -462,7 +483,7 @@ impl Simulation {
         *self.skipped.entry(reason).or_default() += 1;
     }
     /// Touch transitions between the own character's parts (posed from the
-    /// predicted root) and anchored parts with touch listeners, as the
+    /// predicted root) and stationary or moving touch listeners, as the
     /// reliable channel 7 contact packet a real client sends for the parts it
     /// simulates. `parts` empty (no character, not owned) forgets every
     /// contact without inventing ends, like a stream-out.
@@ -507,8 +528,6 @@ impl Simulation {
             current.get(a.as_str()) == Some(ga)
                 && !current.contains_key(b.as_str())
                 && generation(b) == Some(*gb)
-                && (scene::field(view, b, "Anchored") == Some(json!(true))
-                    || view.class_name(b).is_some_and(scene::is_seat))
                 && scene::field(view, b, "CanTouch") == Some(json!(true))
                 && listeners
                     .binary_search_by(|item| item.id.as_str().cmp(b.as_str()))
@@ -548,6 +567,10 @@ impl Simulation {
         let mut updated = BTreeMap::new();
         let mut transitions = Vec::new();
         for target in listeners {
+            let predicted = if target.anchored { None } else {
+                self.bodies.get(&target.id).and_then(|body| body.posed_listener(view, target))
+            };
+            let target = predicted.as_ref().unwrap_or(target);
             let Some(bounds) = target.bounds else { continue };
             let d: f64 = (0..3).map(|i| {
                 let p = bounds.center[i];
@@ -6695,10 +6718,15 @@ mod scene_cache_tests {
 
     #[test]
     fn character_contacts_track_split_listener_edits_between_scans() {
+        check_listener_edits(true);
+        check_listener_edits(false);
+    }
+
+    fn check_listener_edits(anchored: bool) {
         let mut store = created(json!([
             {"id":"1:1","class_name":"Workspace","received_creation_complete":true,"properties":{}},
             {"id":"1:8","class_name":"Part","parent":"1:1","received_creation_complete":true,
-             "properties":{"Anchored":true,"CanTouch":true,"CanCollide":false,"Shape":1,
+             "properties":{"Anchored":anchored,"NetworkOwnerV3":9,"CanTouch":true,"CanCollide":false,"Shape":1,
                 "Size":{"$vector3":[8,1,1]},"CFrame":{"position":[20,0,0],"rotation_id":2}}},
             {"id":"1:9","class_name":"TouchTransmitter","parent":"1:8","properties":{}},
             {"id":"2:5","class_name":"Part","parent":"1:1","properties":{}}
@@ -6720,10 +6748,28 @@ mod scene_cache_tests {
             sim.observe_scene_actions(&rows);
             // Contact state changes immediately even when reports are batched.
             sim.character_contacts(&store.view(),&parents,"1:1",&limbs,1.+seq as f64/100.);
+            sim.character_contacts(&store.view(),&parents,"1:1",&limbs,1.001+seq as f64/100.);
             assert_eq!(sim.character.begins + sim.character.ends,seq-4,"sequence {seq}");
             assert_eq!(sim.character.active.len(),usize::from(active),"sequence {seq}");
             assert_eq!(sim.listeners.builds,1);
         }
+        if anchored { return; }
+        sim.bodies.insert("1:8".into(), Body {
+            intent: json!({"received_sequence":8,"created_sequence":2,"received_owner":9}),
+            frame: PartFrame { id: (1<<32)+8, position:[0.;3],
+                rotation:rove_client_core::physics::IDENTITY_ROTATION,
+                linear:[0.;3],angular:[0.;3] },
+            at:1.09,
+        });
+        sim.character_contacts(&store.view(),&parents,"1:1",&limbs,1.09);
+        assert_eq!(sim.character.active.len(),1);
+        assert_eq!(sim.listeners.items()[0].bounds.unwrap().center,[20.,0.,0.]);
+        let rows = vec![json!({"kind":"set","sequence":9,"id":"1:8","fields":{"Position":[22,0,0]}})];
+        store.apply_delta(&json!({"version":1,"delta":true,"sequence":9,"actions":rows})).unwrap();
+        sim.observe_scene_actions(&rows);
+        sim.character_contacts(&store.view(),&parents,"1:1",&limbs,1.1);
+        assert!(sim.character.active.is_empty());
+        assert_eq!((sim.character.begins,sim.character.ends),(3,3));
     }
 
     #[test]

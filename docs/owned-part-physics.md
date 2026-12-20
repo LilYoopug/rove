@@ -36,7 +36,12 @@ choice. Unsupported rotation, angular motion, nearby dynamic or non-box geometry
 non-default collision groups, unknown material mass, and other force classes
 remain explicit limitations. This is not Roblox solver parity.
 
-Only a completed supported physical step can produce contact begins/ends against
+Character contacts use a separate listener index. Both anchored and loose parts
+can act as sensors. A locally simulated sensor uses its predicted pose until
+a newer received transform or ownership change invalidates that prediction.
+The received geometry stays cached separately.
+
+For isolated bodies, only a completed supported step can produce contacts against
 received anchored Part listeners with TouchTransmitters. Detection uses oriented
 boxes and current ownership, creation, CanTouch and Workspace facts. Teleport-only
 frames do not produce touches. Loss of authority clears history without inventing
