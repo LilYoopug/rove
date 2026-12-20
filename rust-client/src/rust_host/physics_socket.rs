@@ -191,6 +191,38 @@ impl Rail {
     }
 }
 
+// Solve the pin first so the torque required to stop relative rotation
+// includes the orbital momentum of both centers. Cap only the friction
+// impulse, then recover the pin reaction for that actual impulse.
+fn socket_brake(
+    arms: [[f64; 3]; 2], inv_mass: f64, velocity: [f64; 3], spin: [f64; 3],
+    cap: f64, response: impl Fn(usize, [f64; 3]) -> [f64; 3],
+) -> Option<([f64; 3], [f64; 3])> {
+    let unit = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
+    let mut m = [[0.; 6]; 6];
+    for j in 0..6 {
+        let (push, turn) = if j < 3 { (unit[j], [0.; 3]) } else { ([0.; 3], unit[j-3]) };
+        let mut dv = scale3(push, inv_mass);
+        let mut dw = [0.; 3];
+        for (i, arm) in arms.into_iter().enumerate() {
+            let w = response(i, add3(turn, cross3(arm, push)));
+            dv = add3(dv, cross3(w, arm));
+            dw = add3(dw, w);
+        }
+        for i in 0..3 {
+            m[i][j] = dv[i];
+            m[i+3][j] = dw[i];
+        }
+    }
+    let mut rhs = [velocity[0], velocity[1], velocity[2], spin[0], spin[1], spin[2]];
+    eliminate_locked(&mut m, &mut rhs, &[0, 1, 2])?;
+    let angular = std::array::from_fn(|i| std::array::from_fn(|j| m[i+3][j+3]));
+    let torque = geometry::assembly_inertia::solve(angular, [rhs[3], rhs[4], rhs[5]]).ok()?;
+    let torque = align::cap(torque, cap);
+    let push = std::array::from_fn(|i| rhs[i] - dot3([m[i][3], m[i][4], m[i][5]], torque));
+    Some((push, torque))
+}
+
 fn eliminate_locked(m: &mut [[f64; 6]; 6], rhs: &mut [f64; 6], locked: &[usize]) -> Option<()> {
     for &k in locked {
         let pivot = m[k][k];
@@ -406,11 +438,16 @@ impl Socket {
         });
         let unit = [[1.,0.,0.],[0.,1.,0.],[0.,0.,1.]];
         if self.friction>0. && h>0. {
-            let matrix = unit.map(|n|add3(a.response(n),b.response(n)));
-            if let Ok(t) = geometry::assembly_inertia::solve(matrix,sub3(b.spin,a.spin)) {
-                let t = align::cap(t,self.friction*h);
-                a.spin = add3(a.spin,a.response(t));
-                b.spin = sub3(b.spin,b.response(t));
+            let (r, t) = (a.arm(), b.arm());
+            let va = add3(a.linear, cross3(a.spin, r));
+            let vb = add3(b.linear, cross3(b.spin, t));
+            if let Some((push, turn)) = socket_brake([r, t], a.inv_mass + b.inv_mass,
+                sub3(vb, va), sub3(b.spin, a.spin), self.friction * h,
+                |i, n| if i == 0 { a.response(n) } else { b.response(n) }) {
+                a.linear = add3(a.linear, scale3(push, a.inv_mass));
+                b.linear = sub3(b.linear, scale3(push, b.inv_mass));
+                a.spin = add3(a.spin, a.response(add3(turn, cross3(r, push))));
+                b.spin = sub3(b.spin, b.response(add3(turn, cross3(t, push))));
             }
         }
         // Pinning an off-center socket changes angular speed. Iterate the
@@ -729,6 +766,24 @@ impl Socket {
             return;
         }
         let (a, b) = (mc.ep0.body(), mc.ep1.body());
+        let (p, _, va, wa, ia, _) = eval_endpoint(&mc.ep0, bodies);
+        let (q, _, vb, wb, ib, _) = eval_endpoint(&mc.ep1, bodies);
+        let ids = [a, b];
+        let arms = [a.map_or([0.; 3], |i| sub3(p, bodies[i].center())),
+                    b.map_or([0.; 3], |i| sub3(q, bodies[i].center()))];
+        if arms != [[0.; 3]; 2] {
+            if let Some((push, turn)) = socket_brake(arms, ia + ib, sub3(vb, va), sub3(wb, wa),
+                self.friction * h, |i, n| ids[i].map_or([0.; 3], |j| bodies[j].spin(n))) {
+                mc.ep0.push(bodies, p, push);
+                mc.ep1.push(bodies, q, scale3(push, -1.));
+                for (id, sign) in ids.into_iter().zip([1., -1.]) {
+                    if let Some(i) = id {
+                        bodies[i].ang_vel = add3(bodies[i].ang_vel, bodies[i].spin(scale3(turn, sign)));
+                    }
+                }
+                return;
+            }
+        }
         if let Some(i) = a.or(b) {
             let other = if a.is_some() { b } else { None };
             let target = if a.is_some() { &mc.ep1 } else { &mc.ep0 }.angular(bodies);
@@ -995,6 +1050,37 @@ fn perpendicular(mc: &MechanicalConstraintSpec, bodies: &mut [SimulatedAssembly]
     let (_, b, _, wb, ..) = eval_endpoint(&mc.ep1, bodies);
     let (axis, error) = universal_bend(&a, &b, sub3(wb, wa));
     Socket::correct(mc, bodies, axis, error, None);
+}
+
+#[test]
+fn owned_socket_friction_brakes_offset_motion_about_the_pin() {
+    let arm = [0., 10., 0.];
+    for pair in [false, true] {
+        for reverse in [false, true] {
+            for (budget, remaining) in [(50.5, 1.5), (202., 0.), (300., 0.)] {
+                let frame = |id, speed| PartFrame {
+                    id, position: [0., -10., 0.], rotation: IDENTITY_ROT,
+                    linear: [0., 0., -10. * speed], angular: [speed, 0., 0.],
+                };
+                let mut left = frame(1, -2.);
+                let mut right = frame(2, 2.);
+                let inertia = JointInertia { diagonal: [1.; 3], wedge: None };
+                let a = if pair { End::moving(&mut left, 1., inertia, arm, IDENTITY_ROT) }
+                    else { End::fixed([0.; 3], IDENTITY_ROT, [0.; 3], [0.; 3]) };
+                let b = End::moving(&mut right, 1., inertia, arm, IDENTITY_ROT);
+                let (a, b) = if reverse { (b, a) } else { (a, b) };
+                let joint = Socket { friction: budget * 60., ..Socket::pin_only() };
+                joint.solve_owned(a, b, 1. / 60., None);
+                assert!((right.angular[0] - remaining).abs() < 1e-8,
+                    "pair={pair} reverse={reverse} budget={budget} spin={:?}", right.angular);
+                assert!(len3(add3(right.linear, cross3(right.angular, arm))) < 1e-8);
+                if pair {
+                    assert!(len3(add3(left.linear, right.linear)) < 1e-8);
+                    assert!(len3(add3(left.angular, right.angular)) < 1e-8);
+                }
+            }
+        }
+    }
 }
 
 #[test]
