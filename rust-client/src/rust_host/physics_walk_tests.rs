@@ -4793,6 +4793,41 @@ fn powered_lift_supports_riders_in_both_directions() {
 }
 
 #[test]
+fn moving_deck_carries_a_new_rider_on_the_first_step() {
+    run(r#"
+        local deck=block(0,1,0,28,2,12)
+        deck.CustomPhysicalProperties=PhysicalProperties.new(5,0,0)
+        deck.Anchored=false
+        deck.AssemblyLinearVelocity=v(60,0,0)
+        root.CFrame=CFrame.new(0,5,0)
+        h:Move(Vector3.zero,false)
+        steps(1)
+        assert(math.abs(root.Position.X-deck.Position.X)<.001,tostring(root.Position))
+        deck.AssemblyLinearVelocity=v(-30,0,0)
+        steps(1)
+        assert(math.abs(root.Position.X-deck.Position.X)<.001,tostring(root.Position))
+    "#);
+}
+
+#[test]
+fn moving_deck_does_not_carry_a_separated_or_ascending_rider() {
+    for (height, speed) in [(5.5, 0), (5., 20)] {
+        run(&format!(r#"
+            local deck=block(0,1,0,28,2,12)
+            deck.Anchored=false
+            deck.AssemblyLinearVelocity=v(60,0,0)
+            root.CFrame=CFrame.new(0,{height},0)
+            root.AssemblyLinearVelocity=v(0,{speed},0)
+            h:Move(Vector3.zero,false)
+            steps(1)
+            assert(deck.Position.X>.9)
+            assert(root.Position.Y>5 and math.abs(root.Position.X)<.001,tostring(root.Position))
+            assert(h.FloorMaterial==Enum.Material.Air,tostring(h.FloorMaterial))
+        "#));
+    }
+}
+
+#[test]
 fn dynamic_platform_rider_can_jump_after_being_carried() {
     run(r#"
         local slide=block(0,1,0,28,2,12)

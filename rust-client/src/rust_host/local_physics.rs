@@ -5558,6 +5558,9 @@ fn run_simulation(
             {
                 let mut st = state_rc.borrow_mut();
                 st.local_owned_humanoids.insert(hid.clone());
+                let refresh_deck = walking && !settings.jump
+                    && st.active_humanoids.get(&hid).is_some_and(|c| c.grounded && c.loose_support.is_some())
+                    && stale_floor_sample(&st, ctx, &hid, root_part);
                 let ctrl = st.active_humanoids.entry(hid.clone()).or_default();
                 if ctrl.floor_world.as_deref() != Some(world_root_id)
                     || (ctrl.sampled_floor && ctrl.sample_position != root_pos.map(|x| x as f32))
@@ -5575,7 +5578,7 @@ fn run_simulation(
                     ctrl.sliding = false;
                 }
                 let mut climbing = cur_state == 12;
-                let initially_grounded = if !ctrl.initialized || settings.jump {
+                let initially_grounded = if !ctrl.initialized || settings.jump || refresh_deck {
                     let colliders = Colliders { scene: &scene, frozen, terrain: &terrain.cells, terrain_triggers: terrain.has_triggers };
                     let grip = (settings.jump && climbing && settings.enabled_states & (1 << 12) != 0)
                         .then(|| ctrl.grip.unwrap_or([-root_rot[2], -root_rot[8]]));
@@ -5583,14 +5586,14 @@ fn run_simulation(
                         character_id, &settings.params, grip, |id| !no_collide.is_empty() && component().any(|m|
                             no_collide.get(m).is_some_and(|ids| ids.contains(id))));
                     if settings.jump { climbing = holding; }
-                    // The pair solver runs after takeoff. A platform may have
-                    // changed motion, rotated out from under the feet, or
-                    // disappeared since the previous pair was solved.
+                    // Pair solving follows integration. Seed the first stride
+                    // and refresh edited decks before applying relative motion.
                     let mut loose = None;
-                    // A first-frame jump or a newly arrived deck need not
-                    // have a previous pair. Probe the live footprint before
-                    // takeoff; static and frozen contacts already use standing.
-                    if settings.jump && (floor.is_none() || ctrl.loose_support.is_some()) {
+                    let probe = settings.jump || refresh_deck || (walking
+                        && adj_lin_vel[1].abs() < 1e-6 && scene.dynamic.len() > 1);
+                    if probe && (floor.is_none() || ctrl.loose_support.is_some()) {
+                        ctrl.loose_support = None;
+                        ctrl.loose_turn = Default::default();
                         if let Some((hit, point)) = floor_probe(ctx, &hid, cid.clone(), root_part, false)? {
                             let contact: &str = hit.id.as_ref();
                             let feet = root_pos[1] - root_half[1] - foot_clearance;
@@ -5600,30 +5603,21 @@ fn run_simulation(
                                     no_collide.get(m).is_some_and(|ids| ids.contains(contact)))
                             {
                                 loose = Some(support_velocity(ctx, contact, point));
+                                if !settings.jump {
+                                    ctrl.loose_support = ctx.borrow().nodes.shared_id(contact);
+                                    ctrl.loose_turn = physics_walk::Turn::sample(ctx, contact);
+                                }
                             }
                         }
                     }
                     if let Some(base) = loose.or(floor) {
                         ctrl.floor_velocity = base;
                     }
-                    loose.is_some() || floor.is_some() || (!settings.jump && ctrl.loose_support.as_deref().is_some_and(|id| {
-                        // Loose assemblies are solved in pairs, outside the static
-                        // floor query. A stale contact must not enable a midair jump.
-                        in_world_root(&ctx.borrow(), id, world_root_id)
-                            && read_bool(ctx, id, "Anchored") == Some(false)
-                            && read_bool(ctx, id, "CanCollide") == Some(true)
-                            && !component().any(|m| no_collide.get(m).is_some_and(|ids| ids.contains(id)))
-                            && part_world_aabb(ctx, id).is_some_and(|b| {
-                                (-0.25..=crate::humanoid_motion::LAND_TOLERANCE)
-                                    .contains(&(root_pos[1] - root_half[1] - foot_clearance - b.max[1]))
-                                    && [0, 2].into_iter().all(|i| root_pos[i] + root_half[i] > b.min[i]
-                                        && root_pos[i] - root_half[i] < b.max[i])
-                            })
-                    }))
+                    loose.is_some() || floor.is_some()
                 } else {
                     ctrl.grounded
                 };
-                if !ctrl.initialized {
+                if !ctrl.initialized || refresh_deck {
                     ctrl.initialized = true;
                     ctrl.grounded = initially_grounded;
                 }
