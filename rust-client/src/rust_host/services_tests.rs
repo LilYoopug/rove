@@ -685,6 +685,42 @@ fn datamodel_is_loaded_reflects_only_received_replication_state() {
 }
 
 #[test]
+fn engine_settings_reset_uses_the_same_defaults_as_initial_creation() {
+    let (lua, _world, sched) = collection_runtime();
+    super::enums::install(&lua).unwrap();
+    lua.load(r#"
+        local s=settings()
+        local n,t=s.Network,s.TaskScheduler
+        assert(not pcall(function() t.ThreadPoolSize=32 end))
+        assert(not pcall(function() t.SchedulerDutyCycle=1 end))
+        n.IncomingReplicationLag={}
+        assert(n.IncomingReplicationLag==0)
+        assert(not pcall(function() n.IncomingReplicationLag=math.huge end))
+        assert(not pcall(function() t.ThreadPoolConfig=Enum.Material.Plastic end))
+        changes={}
+        for _, case in {
+            {n,"IncomingReplicationLag",0.25},
+            {n,"PrintPhysicsErrors",true},
+            {n,"RandomizeJoinInstanceOrder",true},
+            {t,"ThreadPoolConfig",Enum.ThreadPoolConfig.Threads2},
+        } do
+            local obj,key,value=table.unpack(case)
+            local original=obj[key]
+            changes[key]=0
+            obj:GetPropertyChangedSignal(key):Connect(function() changes[key]+=1 end)
+            assert(not obj:IsPropertyModified(key),key)
+            obj[key]=value
+            obj[key]=value
+            assert(obj[key]==value and obj:IsPropertyModified(key),key)
+            obj:ResetPropertyToDefault(key)
+            assert(obj[key]==original and not obj:IsPropertyModified(key),key)
+        end
+    "#).exec().unwrap();
+    collection_pump(&lua, &sched);
+    lua.load("for k,v in changes do assert(v==2,k..': '..v) end").exec().unwrap();
+}
+
+#[test]
 fn engine_globals_are_local_singletons_with_explicit_unavailable_operations() {
     let (lua, world) = setup();
     let bootstrap_mutations = world.borrow().effects.get("mutations").cloned();

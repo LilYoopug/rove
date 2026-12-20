@@ -8405,6 +8405,9 @@ fn local_part_mass_default(class: &str, key: &str) -> Option<Json> {
 }
 
 pub(crate) fn constructor_default(class: &str, key: &str) -> mlua::Result<(Json, bool)> {
+    if let Some(value) = settings_defaults(class).and_then(|map| map.get(key)) {
+        return Ok((value.clone(), !matches!(key, "ThreadPoolSize" | "HttpProxyEnabled" | "HttpProxyURL")));
+    }
     if key == "BrickColor" && class_chain(class).iter().any(|base| base == "BasePart") {
         let (color, writable) = constructor_default(class, "Color")?;
         return Ok((super::sequences::closest_brick_json(&color)?, writable));
@@ -8792,6 +8795,30 @@ pub fn create_internal_node(
     instance(lua, ctx, &id)
 }
 
+pub(super) fn settings_defaults(class: &str) -> Option<&'static JsonMap<String, Json>> {
+    static NETWORK: OnceLock<JsonMap<String, Json>> = OnceLock::new();
+    static TASKS: OnceLock<JsonMap<String, Json>> = OnceLock::new();
+    match class {
+        "NetworkSettings" => Some(NETWORK.get_or_init(|| JsonMap::from_iter([
+            ("HttpProxyEnabled".into(), json!(false)),
+            ("HttpProxyURL".into(), json!("")),
+            ("IncomingReplicationLag".into(), json!(0.0)),
+            ("PrintJoinSizeBreakdown".into(), json!(false)),
+            ("PrintPhysicsErrors".into(), json!(false)),
+            ("PrintStreamInstanceQuota".into(), json!(false)),
+            ("RandomizeJoinInstanceOrder".into(), json!(false)),
+            ("RenderStreamedRegions".into(), json!(false)),
+            ("ShowActiveAnimationAsset".into(), json!(false)),
+        ]))),
+        "TaskScheduler" => Some(TASKS.get_or_init(|| JsonMap::from_iter([
+            // Each VM runs on one execution lane.
+            ("ThreadPoolSize".into(), json!(1)),
+            ("ThreadPoolConfig".into(), json!({"$enum":{"type":"ThreadPoolConfig","name":"Auto","value":0}})),
+        ]))),
+        _ => None,
+    }
+}
+
 /// Recreate the two local engine singletons without adding a server service or
 /// producing a script-visible create mutation.
 pub fn ensure_engine_global_node(lua: &Lua, ctx: &WorldRef, class: &str) -> mlua::Result<Value> {
@@ -8830,23 +8857,8 @@ fn engine_singleton(lua: &Lua, ctx: &WorldRef, class: &str, parent: Option<&str>
                 world.record_order(id);
             }
             let mut properties = JsonMap::from_iter([("Archivable".into(), json!(true))]);
-            match class {
-                "TaskScheduler" => {
-                    // Rove schedules each VM on a single execution lane.
-                    properties.insert("ThreadPoolSize".into(), json!(1));
-                    properties.insert("ThreadPoolConfig".into(),
-                        json!({"$enum":{"type":"ThreadPoolConfig","name":"Auto","value":0}}));
-                }
-                "NetworkSettings" => {
-                    for key in ["HttpProxyEnabled", "PrintJoinSizeBreakdown", "PrintPhysicsErrors",
-                        "PrintStreamInstanceQuota", "RandomizeJoinInstanceOrder", "RenderStreamedRegions",
-                        "ShowActiveAnimationAsset"] {
-                        properties.insert(key.into(), json!(false));
-                    }
-                    properties.insert("HttpProxyURL".into(), json!(""));
-                    properties.insert("IncomingReplicationLag".into(), json!(0.0));
-                }
-                _ => {}
+            if let Some(defaults) = settings_defaults(class) {
+                properties.extend(defaults.clone());
             }
             world.nodes.insert(
                 id.to_owned(),
