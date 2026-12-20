@@ -540,7 +540,7 @@ mod curves {
                     return Err("marker_limit");
                 }
                 for (time, value) in keys {
-                    if !(0.0..=86400.0).contains(&time) { return Err("keyframe_time_limit"); }
+                    if time > 86400.0 { return Err("keyframe_time_limit"); }
                     markers.push((time, json!({"name":node.name,"value":value})));
                 }
             }
@@ -726,7 +726,6 @@ mod curves {
                 ("RotationCurve", "Rotation") => {
                     if let PropRef::Bin(bytes) = child.props.get("ValuesAndTimes") {
                         let keys = decode_rotation_keys(bytes).ok_or("invalid_rotation_curve")?;
-                        if keys.first().is_some_and(|k| k.time < 0.) { return Err("keyframe_time_limit"); }
                         if !keys.is_empty() {
                             channel.quaternion = keys;
                             has = true;
@@ -915,11 +914,14 @@ mod curves {
                 walk(dom, &root, &mut path, 0, &mut channels, &mut numbers)?;
             }
         }
-        let markers = collect_markers(dom, clip)?;
+        let mut markers = collect_markers(dom, clip)?;
         let markers_only = channels.is_empty() && numbers.is_empty();
         if markers_only && markers.is_empty() {
             return Err("empty_curve_animation");
         }
+        // Keep negative markers in the editable source only. A marker-only
+        // clip with all events before zero still has a valid empty first frame.
+        markers.retain(|m| m.0 >= 0.);
         let budget = preview_budget(channels.iter().map(|c| c.path.as_slice()),
             numbers.iter().map(|n| n.path.as_slice()), rigs.len() + markers.len())?;
         let times: Vec<f64> = channels
@@ -927,9 +929,9 @@ mod curves {
             .flat_map(|c| c.position.iter().chain(c.rotation.iter()))
             .chain(numbers.iter().map(|n| &n.keys))
             .flat_map(|keys| keys.iter().map(|k| k.time))
+            .chain(channels.iter().flat_map(|c| c.quaternion.iter().map(|k| k.time)))
             // Pre-roll keys affect the sample at zero, not the clip duration.
             .filter(|&time| time >= 0.)
-            .chain(channels.iter().flat_map(|c| c.quaternion.iter().map(|k| k.time)))
             .collect();
         let length = times.iter().copied().fold(markers.last().map_or(0., |m| m.0), f64::max);
         if !(0.0..=86400.0).contains(&length) {
@@ -1218,6 +1220,34 @@ mod tests {
         assert_eq!(out["length"],1.);
         assert_eq!(out["keyframes"][0]["time"],0.);
         assert_eq!(out["keyframes"][0]["poses"][0]["position"][0],1.);
+    }
+
+    #[test]
+    fn imported_preroll_rotates_initial_pose_without_early_marker_events() {
+        let mut turn = vec![1,0,0,0,2,0,0,0];
+        for y in [0f32,1.] {
+            turn.push(13);
+            for v in [0.,y,0.,1.,0.,0.] { turn.extend(v.to_le_bytes()); }
+        }
+        let mut steps = vec![2,0,0,0,2,0,0,0];
+        steps.extend(b"before\0end\0");
+        for word in [1i32,2,-2400,2400] {
+            turn.extend(word.to_le_bytes());
+            steps.extend(word.to_le_bytes());
+        }
+        let rot = InstanceBuilder::new("RotationCurve").with_name("Rotation")
+            .with_property("ValuesAndTimes",BinaryString::from(turn));
+        let marker = InstanceBuilder::new("MarkerCurve").with_name("Step")
+            .with_property("ValuesAndTimes",BinaryString::from(steps));
+        let root = InstanceBuilder::new("Folder").with_name("Root").with_child(rot);
+        let out = decode_authored(InstanceBuilder::new("CurveAnimation")
+            .with_child(root).with_child(marker)).unwrap();
+        let frames = out["keyframes"].as_array().unwrap();
+        assert_eq!(frames[0]["time"],0.);
+        let x = frames[0]["poses"][0]["rotation"][2].as_f64().unwrap();
+        assert!((x - std::f64::consts::FRAC_1_SQRT_2).abs() < 1e-6);
+        assert_eq!(frames.iter().map(|f|f["markers"].as_array().unwrap().len()).sum::<usize>(),1);
+        assert_eq!(frames.last().unwrap()["markers"][0]["value"],"end");
     }
 
     #[test]

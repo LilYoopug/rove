@@ -821,6 +821,43 @@ fn curve_preview_attributes_are_snapshotted_and_isolated() {
 }
 
 #[test]
+fn local_preroll_shapes_initial_pose_without_moving_markers_to_zero() {
+    let (lua,ctx,scheduler)=setup();
+    start(&lua,&scheduler,r#"
+        local provider=game:GetService("AnimationClipProvider")
+        local clip=Instance.new("CurveAnimation")
+        local root=Instance.new("Folder",clip)
+        root.Name="Root"
+        local pos=Instance.new("Vector3Curve",root)
+        pos.Name="Position"
+        local linear=Enum.KeyInterpolationMode.Linear
+        pos:X():SetKeys({FloatCurveKey.new(-1,2,linear), FloatCurveKey.new(1,6)})
+        local rot=Instance.new("RotationCurve",root)
+        rot.Name="Rotation"
+        rot:SetKeys({RotationCurveKey.new(-1,CFrame.identity,linear),
+            RotationCurveKey.new(1,CFrame.Angles(0,math.pi/2,0))})
+        local step=Instance.new("MarkerCurve",clip)
+        step.Name="Step"
+        step:InsertMarkerAtTime(-.5,"before")
+        step:InsertMarkerAtTime(0,"start")
+        local id=provider:RegisterAnimationClip(clip)
+        local copy=provider:GetAnimationClipAsync(id)
+        assert(copy.Length==1 and copy.Step:GetMarkerAtIndex(1).Time==-.5)
+        assert(copy.Root.Position:X():GetKeyAtIndex(1).Time==-1)
+        assert(copy.Root.Rotation:GetKeyAtIndex(1).Time==-1)
+        local first=game:GetService("KeyframeSequenceProvider"):GetKeyframeSequenceAsync(id):GetKeyframes()[1]
+        assert(first.Time==0 and #first:GetMarkers()==1 and first.Step.Value=="start")
+        local live=provider:GetClipEvaluatorAsync(id):Sample(0).Root
+        for _,frame in {first.Root.CFrame,live} do
+            assert(frame.X==4 and math.abs(frame.LookVector.X+math.sqrt(.5))<1e-5)
+        end
+        completed=true
+    "#);
+    finish(&lua,&ctx,&scheduler);
+    assert!(lua.globals().get::<bool>("completed").unwrap());
+}
+
+#[test]
 fn dense_local_curves_keep_exact_keys_and_marker_times_when_preview_is_thinned() {
     let (lua,ctx,scheduler)=setup();
     start(&lua,&scheduler,r#"

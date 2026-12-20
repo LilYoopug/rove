@@ -65,7 +65,9 @@ changes fail before replacing stored keys.
 
 Received FloatCurve, RotationCurve, MarkerCurve and ValueCurve instances decode supported ValuesAndTimes
 payloads. Imported CurveAnimation clips can drive AnimationTracks, including
-marker signals from root and nested MarkerCurves. Marker times are preserved
+marker signals from root and nested MarkerCurves. Negative-time keys remain
+editable and can affect the initial pose, but playback starts at zero and
+does not fire pre-roll markers. Nonnegative marker times are preserved
 when reducing motion samples for the KeyframeSequence preview. Missing or
 malformed received key data stays unavailable. Native Studio checks, including nonzero
 rotation tangents and duplicate-key edge cases, remain to be measured.
