@@ -964,6 +964,91 @@ fn live_session(ctx: &WorldRef) -> bool {
     world.snapshot["persistent"] == true || world.sequence > 0
 }
 
+fn command_mode(value: Option<Json>) -> i64 {
+    value.and_then(|v| {
+        v.pointer("/$enum/value").and_then(json_i64).or_else(|| json_i64(&v))
+    }).unwrap_or(0)
+}
+
+fn matches_alias(text: &str, alias: &str, mode: i64) -> bool {
+    let (text, alias) = (text.as_bytes(), alias.as_bytes());
+    if alias.is_empty() || alias.len() > text.len() {
+        return false;
+    }
+    match mode {
+        0 => text[..alias.len()].eq_ignore_ascii_case(alias)
+            && matches!(text.get(alias.len()), None | Some(b' ')),
+        1 => alias.len() >= 2 && text.eq_ignore_ascii_case(alias),
+        2 => alias.len() >= 2 && text.windows(alias.len()).enumerate().any(|(i, word)| {
+            (i == 0 || text[i - 1].is_ascii_whitespace())
+                && word.eq_ignore_ascii_case(alias)
+                && text.get(i + alias.len()).is_none_or(|b| b.is_ascii_whitespace() || b.is_ascii_punctuation())
+        }),
+        _ => false,
+    }
+}
+
+#[derive(PartialEq, Eq)]
+enum CommandRoute {
+    Chat,
+    Local,
+    Server,
+}
+
+fn trigger_commands(lua: &Lua, ctx: &WorldRef, service: &str, source: &str, text: &str)
+    -> mlua::Result<CommandRoute>
+{
+    let mut matches = Vec::new();
+    let mut route = CommandRoute::Chat;
+    // Resolve every match before firing anything: one consuming command
+    // suppresses all pass-through matches, regardless of creation order.
+    let commands = ctx.borrow().nodes.class_ids("TextChatCommand");
+    for id in commands {
+        if !ctx.borrow().nodes.is_live(&id) || !world::is_inside(ctx, &id, service) {
+            continue;
+        }
+        let property = |key| world::stored_property(ctx, &id, key);
+        if property("Enabled") == Some(Json::Bool(false)) { continue; }
+        let mode = command_mode(property("MatchMode"));
+        let Some(alias) = ["PrimaryAlias", "SecondaryAlias"].into_iter().find_map(|key| {
+            let value = property(key)?;
+            let alias = value.as_str()?;
+            matches_alias(text, alias, mode).then(|| alias.to_owned())
+        }) else { continue };
+        let deliver = property("DeliverMessage") == Some(Json::Bool(true));
+        if !deliver {
+            // A client-only alias edit must not turn private command arguments
+            // into ordinary chat on a server that does not know that alias.
+            let replicated = {
+                let world = ctx.borrow();
+                let received = |key| world::stored_parts(&world, &id, key).1;
+                world.nodes.server_owned(&id) == Some(true)
+                    && received("Enabled") != Some(Json::Bool(false))
+                    && received("DeliverMessage") != Some(Json::Bool(true))
+                    && ["PrimaryAlias", "SecondaryAlias"].iter().any(|key| {
+                        let Some(value) = received(key) else { return false };
+                        let original_mode = command_mode(received("MatchMode"));
+                        value.as_str().is_some_and(|a| matches_alias(text, a, original_mode))
+                    })
+            };
+            if replicated {
+                route = CommandRoute::Server;
+            } else if route == CommandRoute::Chat {
+                route = CommandRoute::Local;
+            }
+        }
+        matches.push((id, deliver, alias));
+    }
+    for (id, deliver, alias) in matches {
+        if deliver != (route == CommandRoute::Chat) { continue; }
+        let argument = if deliver { alias.as_str() } else { text };
+        signals::fire(lua, ctx, &id, "Triggered", MultiValue::from_vec(vec![
+            world::instance(lua, ctx, source)?, Value::String(lua.create_string(argument)?),
+        ]))?;
+    }
+    Ok(route)
+}
+
 /// TextChannel:SendAsync(message, metadata). Returns the TextChatMessage.
 pub fn send(lua: &Lua, ctx: &WorldRef, channel: &str, args: MultiValue) -> mlua::Result<Value> {
     let mut args = args.into_iter();
@@ -1009,8 +1094,15 @@ pub fn send(lua: &Lua, ctx: &WorldRef, channel: &str, args: MultiValue) -> mlua:
         record(lua, ctx, "refused", &message);
         return Ok(instance);
     }
-    run_incoming_callbacks(lua, ctx, Some(channel), &instance)?;
-    signals::fire(lua, ctx, &service, "SendingMessage", MultiValue::from_vec(vec![instance.clone()]))?;
+    let route = trigger_commands(lua, ctx, &service, source.as_deref().unwrap_or_default(), &text)?;
+    match route {
+        CommandRoute::Local => return Ok(instance),
+        CommandRoute::Server => {} // The server also needs the command, through normal chat transport.
+        CommandRoute::Chat => {
+            run_incoming_callbacks(lua, ctx, Some(channel), &instance)?;
+            signals::fire(lua, ctx, &service, "SendingMessage", MultiValue::from_vec(vec![instance.clone()]))?;
+        }
+    }
     let escaped = current_place(ctx).is_some_and(|place| ESCAPE_POST_FILTER_PLACES.contains(&place));
     let mut wire = vec![
         Value::String(lua.create_string(&text)?),
@@ -1034,7 +1126,9 @@ pub fn send(lua: &Lua, ctx: &WorldRef, channel: &str, args: MultiValue) -> mlua:
         let mut all = all.0.borrow_mut();
         all.entry(wk(ctx)).or_default().sent.push_back(now);
     }
-    record(lua, ctx, "sent", &message);
+    if route == CommandRoute::Chat {
+        record(lua, ctx, "sent", &message);
+    }
     Ok(instance)
 }
 
@@ -1193,6 +1287,7 @@ mod tests {
                 {"id":"them","class_name":"Player","name":"RavenPaws72","parent":"players","server_owned":true,"properties":{"UserId":OTHER,"DisplayName":"Raven"}},
                 {"id":"tcs","class_name":"TextChatService","name":"TextChatService","parent":"game","server_owned":true,"properties":{}},
                 {"id":"folder","class_name":"Folder","name":"TextChannels","parent":"tcs","server_owned":true,"properties":{}},
+                {"id":"cmd","class_name":"TextChatCommand","name":"Wave","parent":"tcs","server_owned":true,"properties":{"PrimaryAlias":"/wave"}},
                 {"id":"general","class_name":"TextChannel","name":"RBXGeneral","parent":"folder","server_owned":true,"properties":{}},
                 {"id":"system","class_name":"TextChannel","name":"RBXSystem","parent":"folder","server_owned":true,"properties":{}},
                 {"id":"src_me","class_name":"TextSource","name":"EvXx4149385","parent":"general","server_owned":true,"properties":{"UserIdReplicated":ME,"CanSend":true}},
@@ -1286,6 +1381,90 @@ mod tests {
         assert_eq!(m.message_id, "12093424022-{995DAB53-F5E0-4740-BE84-725023F524E1}");
         assert_eq!((m.text_source.as_deref(), m.text_channel.as_deref()), (Some("src_me"), Some("general")));
         assert_eq!(m.timestamp_ms, 1796500227997);
+    }
+
+    #[test]
+    fn command_alias_boundaries_follow_the_selected_mode() {
+        assert!(matches_alias("/E dance", "/e", 0));
+        assert!(!matches_alias("/emote", "/e", 0));
+        assert!(!matches_alias("/e\tdance", "/e", 0));
+        assert!(matches_alias("a", "A", 0));
+        assert!(!matches_alias("a", "A", 1));
+        assert!(matches_alias("WaVe", "wave", 1));
+        assert!(!matches_alias("wave hi", "wave", 1));
+        assert!(matches_alias("waves\tWAVE!", "wave", 2));
+        assert!(!matches_alias("hi,wave!", "wave", 2));
+        assert!(!matches_alias("a!", "a", 2));
+        assert!(matches_alias("hi é.", "é", 2));
+        for mode in 0..=2 {
+            assert!(!matches_alias("hello", "", mode));
+        }
+    }
+
+    #[test]
+    fn server_commands_send_once_but_client_only_aliases_stay_local() {
+        let (lua, ctx, sched) = runtime();
+        lua.load(r#"
+            local chat = game:GetService("TextChatService")
+            local channel = chat.TextChannels.RBXGeneral
+            commands = {}
+            chat.Wave.Triggered:Connect(function(_, text) table.insert(commands, text) end)
+            chat.SendingMessage:Connect(function() leaked = true end)
+            task.spawn(function()
+                channel:SendAsync("/wave one")
+                chat.Wave.SecondaryAlias = "/local"
+                channel:SendAsync("/local two")
+                channel:SendAsync("/wave three")
+            end)
+        "#).exec().unwrap();
+        for _ in 0..5 { step(&lua, &sched); }
+        lua.load("assert(not leaked)").exec().unwrap();
+        let commands: Vec<String> = lua.globals().get("commands").unwrap();
+        assert_eq!(commands, ["/wave one", "/local two", "/wave three"]);
+        let rows = sent(&ctx);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["arguments"][0], "/wave one");
+        assert_eq!(rows[1]["arguments"][0], "/wave three");
+        assert!(chat_log(&lua, &ctx, 10).is_empty());
+    }
+
+    #[test]
+    fn local_commands_consume_before_chat_and_pass_through_aliases_keep_authored_case() {
+        let (lua, ctx, sched) = runtime();
+        lua.load(r#"
+            local chat = game:GetService("TextChatService")
+            local channel = chat.TextChannels.RBXGeneral
+            seen = {}
+            local pass = Instance.new("TextChatCommand", chat)
+            pass.PrimaryAlias = "Wave"
+            pass.SecondaryAlias = "hello"
+            pass.MatchMode = Enum.TextChatCommandMatchMode.WholeWord
+            pass.DeliverMessage = true
+            pass.Triggered:Connect(function(_, text) table.insert(seen, "alias:" .. text) end)
+            local cmd = Instance.new("TextChatCommand", Instance.new("Folder", chat))
+            cmd.PrimaryAlias = "/wave"
+            cmd.SecondaryAlias = "hello"
+            cmd.AutocompleteVisible = false
+            cmd.Triggered:Connect(function(source, text)
+                assert(source == channel.EvXx4149385)
+                table.insert(seen, "local:" .. text)
+            end)
+            chat.SendingMessage:Connect(function(m) table.insert(seen, "send:" .. m.Text) end)
+            task.spawn(function()
+                channel:SendAsync("HELLO wave!")
+                cmd.Enabled = false
+                channel:SendAsync("hello WAVE!")
+                cmd.Enabled = true
+                cmd.Parent = nil
+                pass.MatchMode = Enum.TextChatCommandMatchMode.Exact
+                channel:SendAsync("HELLO there")
+            end)
+        "#).exec().unwrap();
+        for _ in 0..6 { step(&lua, &sched); }
+        let seen: Vec<String> = lua.globals().get("seen").unwrap();
+        assert_eq!(seen, ["local:HELLO wave!", "alias:Wave", "send:hello WAVE!", "send:HELLO there"]);
+        assert_eq!(sent(&ctx).len(), 2);
+        assert_eq!(chat_log(&lua, &ctx, 10).len(), 2);
     }
 
     #[test]
