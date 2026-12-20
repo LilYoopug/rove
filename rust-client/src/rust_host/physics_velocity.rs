@@ -765,6 +765,25 @@ enum AngularCommand {
     Resolved,
 }
 
+// Shared by the isolated solver and the adaptive clock's read-only preview.
+pub(super) fn legacy_linear(body: &SimulatedAssembly, velocity: [f64; 3],
+    max_force: [f64; 3], p: f64, h: f64) -> [f64; 3] {
+    // Even high gains must respect MaxForce and stop at the target.
+    let scale = h / body.mass;
+    let gain = (p * scale).min(1.);
+    std::array::from_fn(|axis| {
+        let limit = max_force[axis].max(0.) * scale;
+        let v = body.lin_vel[axis];
+        v + ((velocity[axis] - v) * gain).clamp(-limit, limit)
+    })
+}
+
+pub(super) fn legacy_spin(body: &SimulatedAssembly, mover: &MoverSpec, h: f64) -> [f64; 3] {
+    let motor = body.legacy_motor(mover, h);
+    let impulse = motor.project(body, [0.; 3], 1., inverse_inertia(body));
+    add3(body.ang_vel, body.spin(impulse))
+}
+
 fn inverse_inertia(body: &SimulatedAssembly) -> [[f64; 3]; 3] {
     [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]].map(|axis| body.spin(axis))
 }
@@ -1521,15 +1540,7 @@ pub(super) fn solve(
                     continue;
                 }
                 MoverSpec::BodyVelocity { velocity, max_force, p } => {
-                    // Limit proportional feedback to the impulse needed to reach
-                    // the target this step. Even high gains must respect MaxForce.
-                    let scale = h / body.mass;
-                    let gain = (p * scale).min(1.);
-                    bodies[i].lin_vel = std::array::from_fn(|axis| {
-                        let limit = max_force[axis].max(0.) * scale;
-                        let v = body.lin_vel[axis];
-                        v + ((velocity[axis] - v) * gain).clamp(-limit, limit)
-                    });
+                    bodies[i].lin_vel = legacy_linear(body, *velocity, *max_force, *p, h);
                     continue;
                 }
                 MoverSpec::BodyPosition(s) => {
@@ -1543,9 +1554,7 @@ pub(super) fn solve(
                     continue;
                 }
                 m @ (MoverSpec::BodyGyro { .. } | MoverSpec::BodyAngularVelocity { .. }) => {
-                    let motor = body.legacy_motor(m, h);
-                    let impulse = motor.project(body, [0.; 3], 1., inverse_inertia(body));
-                    bodies[i].ang_vel = add3(body.ang_vel, body.spin(impulse));
+                    bodies[i].ang_vel = legacy_spin(body, m, h);
                     continue;
                 }
                 MoverSpec::AlignOrientation(d) => {

@@ -4103,6 +4103,44 @@ fn unrestricted_rails_carry_only_transverse_motion_through_frame_end() {
 }
 
 #[test]
+fn adaptive_stepping_previews_legacy_mover_limits() {
+    let (lua,ctx,_) = tests::setup_world(Vec::new());
+    world::set_engine_property(&ctx,"ws","PhysicsSteppingMethod",
+        serde_json::json!({"$enum":{"type":"PhysicsSteppingMethod","value":2}}),None).unwrap();
+    lua.load(r#"
+        workspace.Gravity = 144
+        for _,kind in {"BodyVelocity","BodyAngularVelocity","BodyPosition","BodyGyro"} do
+            for i,rate in {30,90,180} do
+                local p = Instance.new("Part",workspace)
+                p.Size,p.CanCollide = Vector3.one,false
+                p.Position = Vector3.new(0,50,0)
+                local drive = Instance.new(kind,p)
+                drive.P = 1e6
+                local cap = p:GetMass()*rate*60
+                if kind == "BodyVelocity" then
+                    drive.Velocity = Vector3.xAxis*500
+                    drive.MaxForce = Vector3.xAxis*cap
+                elseif kind == "BodyPosition" then
+                    drive.Position = p.Position + Vector3.xAxis*100
+                    drive.MaxForce = Vector3.xAxis*cap
+                elseif kind == "BodyAngularVelocity" then
+                    drive.AngularVelocity = Vector3.yAxis*500
+                    drive.MaxTorque = Vector3.yAxis*cap/6
+                else
+                    drive.CFrame = CFrame.Angles(0,3.1,0)
+                    drive.MaxTorque = Vector3.yAxis*cap/6
+                end
+                workspace:StepPhysics(1/60)
+                local steps = 2^(i-1)
+                local drop = 144/3600*(steps+1)/(2*steps)
+                assert(math.abs(p.Position.Y-(50-drop))<.0001,kind.." "..rate.." "..p.Position.Y)
+                p:Destroy()
+            end
+        end
+    "#).exec().unwrap();
+}
+
+#[test]
 fn adaptive_stepping_respects_velocity_motor_impulse_limits() {
     let (lua,ctx,_) = tests::setup_world(Vec::new());
     world::set_engine_property(&ctx,"ws","PhysicsSteppingMethod",
