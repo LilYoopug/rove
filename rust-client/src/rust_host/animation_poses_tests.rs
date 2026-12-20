@@ -620,7 +620,12 @@ fn layer_graph(kind: &str) -> (Lua,WorldRef) {
 }
 
 fn masked_layer_graph(kind: &str,base_weight:f64) -> (Lua,WorldRef) {
+    masked_layer_at_speed(kind,base_weight,1.)
+}
+
+fn masked_layer_at_speed(kind: &str,base_weight:f64,speed:f64) -> (Lua,WorldRef) {
     let (lua,ctx)=setup();
+    lua.globals().set("layerSpeed",speed).unwrap();
     lua.globals().set("baseWeight",base_weight).unwrap();
     lua.globals().set("layerKind",kind).unwrap();
     lua.load(r#"
@@ -640,6 +645,7 @@ fn masked_layer_graph(kind: &str,base_weight:f64) -> (Lua,WorldRef) {
         base:SetAttribute("AnimationId","Walk")
         top:SetAttribute("AnimationId","Wave")
         local mask=node("MaskNode")
+        mask:SetAttribute("Speed",layerSpeed)
         wire(mask,"Pose",top)
         local weights=wire(mask,"Mask",nil)
         weights:SetAttribute("Arm",.5)
@@ -681,6 +687,29 @@ fn masked_layer_graph(kind: &str,base_weight:f64) -> (Lua,WorldRef) {
         complete(&lua,name,data);
     }
     (lua,ctx)
+}
+
+#[test]
+fn masked_layer_velocity_does_not_include_the_child_loop_jump() {
+    for (kind,expected) in [("AddNode",5.),("SubtractNode",-1.),("OverNode",4.5)] {
+        let (lua,ctx)=masked_layer_at_speed(kind,1.,2.);
+        // Walk moves at 2; Wave moves at 12 with a combined gain of .25.
+        // The child wraps inside the velocity sample, but the parent does not.
+        step(&lua,&ctx,1.-1./4096.);
+        lua.globals().set("expected",expected).unwrap();
+        lua.load(r#"
+            joint.Enabled=false
+            animator:ApplyJointVelocities({joint})
+            assert(math.abs(arm.AssemblyLinearVelocity.X-expected)<.01,
+                layerKind.." "..tostring(arm.AssemblyLinearVelocity.X))
+            movement:AdjustSpeed(-1)
+            movement.TimePosition=1+1/4096
+            arm.AssemblyLinearVelocity=Vector3.zero
+            animator:ApplyJointVelocities({joint})
+            assert(math.abs(arm.AssemblyLinearVelocity.X+expected)<.01,
+                layerKind.." reverse "..tostring(arm.AssemblyLinearVelocity.X))
+        "#).exec().unwrap();
+    }
 }
 
 fn start_shot(player:bool) -> (Lua,WorldRef) {

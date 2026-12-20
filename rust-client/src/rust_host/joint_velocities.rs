@@ -193,15 +193,19 @@ fn sample(
             |b| b.samples(t.parameters.as_deref()),
         );
         let overlay = Overlay::new(&store,t.graph_source.as_deref(),sources[1],end);
+        let overlay_samples = overlay.as_ref().map(|o| {
+            let times = o.graph.child_velocity_times(o.window,t.position,end,o.window.duration(o.full),span)
+                .map(|time| o.window.time(time,o.full));
+            (o, times)
+        });
         let mut folded = if let Some(g) = t.graph_source.as_ref().filter(|_| blend.is_some_and(|b| b.layers.is_some())) {
             let mut sample = |k| composite::Fold::sample(&store,g,t.parameters.as_deref(),t.position,end,&mut work,Some((span,k)));
             Some([sample(0)?,sample(1)?])
         } else { None };
         let inputs = sources.into_iter().chain(blend.into_iter().flat_map(|b| b.composite_inputs()));
         for (layer,(source, influence, window)) in inputs.enumerate() {
-            let above = overlay.as_ref().filter(|_| layer==0);
+            let above = overlay_samples.filter(|_| layer==0);
             let base = overlay.as_ref().filter(|_| layer==1).and_then(|o| o.base);
-            let parent_times = times;
             if influence == 0. {
                 continue;
             }
@@ -211,16 +215,8 @@ fn sample(
             let full = clip["length"].as_f64().unwrap_or(end);
             let times = if let Some(g) = t.graph_source.as_ref().filter(|_| end > 0.) {
                 let duration = window.duration(full);
-                if window.once() {
-                    g.once_velocity_times(window, t.position, end, duration, span)
-                } else if g.independent() && duration > 0. {
-                    // Different inputs can reach a seam at different moments.
-                    // Estimate velocity on one side, never across the pose reset.
-                    let position = g.sample_time(window, t.position, end, duration);
-                    let span = span * g.child_rate(window);
-                    let a = (position + span.min(0.)).clamp(0., (duration - span.abs()).max(0.));
-                    let z = (a + span.abs()).min(duration);
-                    if span < 0. { [z, a] } else { [a, z] }
+                if window.once() || g.independent() {
+                    g.child_velocity_times(window, t.position, end, duration, span)
                 } else {
                     times.map(|time| g.sample_time(window, time, end, duration))
                 }
@@ -281,7 +277,7 @@ fn sample(
                                 let extra = std::mem::replace(&mut pose,identity());
                                 Overlay::delta(&mut pose,&extra,influence)?;
                             }
-                            let weight = above.map_or(Ok(weight),|o| o.joint(&channel.path,parent_times[k],&mut pose,weight))?;
+                            let weight = above.map_or(Ok(weight),|(o,times)| o.joint(&channel.path,times[k],&mut pose,weight))?;
                             if scale != 1. {
                                 pose = CFrameValue::new(
                                     pose.position.map(|v| v * scale),
