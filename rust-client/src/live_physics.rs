@@ -7665,6 +7665,28 @@ mod tests {
     }
 
     #[test]
+    fn relative_move_to_tracks_components_between_vm_samples() {
+        let mut world = received_world(7.);
+        let mut target = MoveToState { pending_rotation: true, climbed: false,
+            target: [0.,2.,0.], part: Some("1:7".into()), local: None, started_at: 1., sequence: 1 };
+        for (sequence, fields, expected) in [
+            (11, serde_json::json!({"CFrame":{"position":[1,2,3]}}), None),
+            (12, serde_json::json!({"Position":{"$vector3":[8,2,-3]}}), None),
+            (13, serde_json::json!({"Orientation":[90,0,0]}), Some([8.,4.,-3.])),
+            (14, serde_json::json!({"Rotation":[0,90,0]}), Some([6.,2.,-3.])),
+            (15, serde_json::json!({"Position":[4,2,1]}), Some([2.,2.,1.])),
+            (16, serde_json::json!({"ReplicationPV":{"position":[1,2,3],"rotation_id":2}}), Some([1.,2.,1.])),
+            (17, serde_json::json!({"Orientation":[0,0]}), None),
+        ] {
+            world.apply_delta(&serde_json::json!({"version":1,"delta":true,"sequence":sequence,"actions":[
+                {"kind":"set","sequence":sequence,"id":"1:7","fields":fields}
+            ]})).unwrap();
+            assert_eq!(target.resolve(&world.view(), &test_parents(), "1:4"), expected, "step {sequence}");
+            assert_eq!(target.pending_rotation, sequence < 13);
+        }
+    }
+
+    #[test]
     fn relative_move_to_center_works_before_rotation_arrives() {
         let mut world = received_world(7.);
         let mut target = MoveToState { pending_rotation: false, climbed: false, target: [0.;3], part: Some("1:7".into()),

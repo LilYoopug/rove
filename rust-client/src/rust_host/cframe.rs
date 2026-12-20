@@ -361,47 +361,7 @@ fn columns(x: [f64; 3], y: [f64; 3], z: [f64; 3]) -> [f64; 9] {
     [x[0], y[0], z[0], x[1], y[1], z[1], x[2], y[2], z[2]]
 }
 pub(super) fn euler(x: f64, y: f64, z: f64, yxz: bool) -> mlua::Result<CFrameValue> {
-    // Roblox takes NaN and infinite angles too; the result is NaN.
-    // G3D Matrix3::fromEulerAnglesXYZ / YXZ: X*Y*Z or Y*X*Z, with
-    // float32 angles, sines and cosines.
-    // Roblox takes sinf/cosf of the float angle (glibc's float functions);
-    // rounding the double results differs by an ulp on ~11% of angles.
-    let sc = |a: f64| {
-        let a = a as f32;
-        (a.sin() as f64, a.cos() as f64)
-    };
-    let (sx, cx) = sc(x);
-    let (sy, cy) = sc(y);
-    let (sz, cz) = sc(z);
-    // The expanded products in float32, in G3D's operand order; this also
-    // gives Roblox's signed zeros (Angles(0, 0.2, 0.3) has a -0).
-    let (sx, cx, sy, cy, sz, cz) = (sx as f32, cx as f32, sy as f32, cy as f32, sz as f32, cz as f32);
-    let rot: [f32; 9] = if yxz {
-        [
-            cy * cz + (sy * sx) * sz,
-            (sy * sx) * cz - cy * sz,
-            sy * cx,
-            cx * sz,
-            cx * cz,
-            -sx,
-            (cy * sx) * sz - sy * cz,
-            sy * sz + (cy * sx) * cz,
-            cy * cx,
-        ]
-    } else {
-        [
-            cy * cz,
-            -(cy * sz),
-            sy,
-            cx * sz + (sx * sy) * cz,
-            cx * cz - (sx * sy) * sz,
-            -(sx * cy),
-            sx * sz - (cx * sy) * cz,
-            sx * cz + (cx * sy) * sz,
-            cx * cy,
-        ]
-    };
-    Ok(CFrameValue::new([0.; 3], rot.map(|v| v as f64)))
+    Ok(CFrameValue::new([0.; 3], crate::movement_math::euler_rotation(x, y, z, yxz)))
 }
 pub(crate) fn quat_unit(mut q: [f64; 4]) -> mlua::Result<[f64; 4]> {
     if !q.iter().all(|v| v.is_finite()) {
