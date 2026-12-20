@@ -186,6 +186,23 @@ impl Cut {
         if (0..3).any(|i| hi[i] <= lo[i]) {
             return;
         }
+        // A cell wholly inside the ball has constant horizontal area.
+        // Integrate its box moments directly, including signed removals.
+        let far: V = std::array::from_fn(|i| hi[i].max(-lo[i]));
+        if far[0]*far[0] + far[1]*far[1] + far[2]*far[2] <= 1. {
+            let size = sub3(hi, lo);
+            let dv = sign * size[0] * size[1] * size[2];
+            let mid = scale3(add3(lo, hi), 0.5);
+            self.volume += dv;
+            self.moment = add3(self.moment, scale3(mid, dv));
+            if let Some(omega) = self.omega {
+                let [x,y,z] = mid;
+                let [xx,yy,zz] = size.map(|d| d*d/12.);
+                let load = super::disk_load(omega, [xx+x*x, yy+y*y, zz+z*z, x*y, x*z, y*z]);
+                self.load = add3(self.load, scale3(load, dv));
+            }
+            return;
+        }
         // When only one axis is clipped, integrate full disks along it.
         // Volume and both moments are polynomials of degree at most four,
         // so three Gauss points are exact even for a thin vertical bank.
@@ -305,6 +322,21 @@ impl Cut {
             submerged: false,
         }
     }
+}
+
+#[test]
+fn interior_cells_and_signed_drains_have_box_moments() {
+    let omega = [1.,-2.,3.];
+    let mut cut = Cut { omega: Some(omega), ..Default::default() };
+    let p = [50., 20., -12.];
+    cut.add(p, 8., [48.,19.,-15.], [52.,21.,-9.], 1.);
+    cut.add(p, 8., [48.,19.,-15.], [51.,21.,-9.], -1.);
+    let wet = cut.finish(p, 8.);
+    assert!((wet.fraction - 12.*0.75/(PI*512.)).abs()<1e-14);
+    assert_eq!(wet.center, [51.5,20.,-12.]);
+    assert_eq!(wet.gradient, 0.);
+    let expected = [40./12., -74./12., 15./12.];
+    assert!(length3(sub3(wet.spin_load.unwrap(),expected))<1e-12);
 }
 
 #[test]
