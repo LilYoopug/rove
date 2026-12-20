@@ -469,6 +469,48 @@ fn editable_pose_values_survive_playback_normalization() {
 }
 
 #[test]
+fn only_face_folders_drive_numeric_channels_and_only_pose_chains_drive_joints() {
+    let (lua,ctx,scheduler)=setup();
+    start(&lua,&scheduler,r#"
+        local provider=game:GetService("AnimationClipProvider")
+        local seq=Instance.new("KeyframeSequence")
+        local f=Instance.new("Keyframe",seq)
+        local head=Instance.new("Pose",f)
+        head.Name="Head"
+        for i,class in {"Folder","Pose"} do
+            local face=Instance.new(class,head)
+            face.Name="FaceControls"
+            local jaw=Instance.new("NumberPose",face)
+            jaw.Name="JawDrop"
+            jaw.Value=i/4
+            local tip=Instance.new("Pose",jaw)
+            tip.Name="Tip"
+            tip.CFrame=CFrame.new(i,0,0)
+            tip.Weight=0.5
+            tip:SetAttribute("Index",i)
+        end
+        collisionId=provider:RegisterAnimationClip(seq)
+        local copy=provider:GetAnimationClipAsync(collisionId)
+        for i,face in copy:GetKeyframes()[1].Head:GetChildren() do
+            local jaw=face.JawDrop
+            assert(jaw.Value==i/4 and jaw.Tip.CFrame.X==i and jaw.Tip.Weight==0.5)
+            assert(jaw.Tip:GetAttribute("Index")==i)
+        end
+        assert(provider:RegisterAnimationClip(copy)==collisionId)
+        completed=true
+    "#);
+    finish(&lua,&ctx,&scheduler);
+    assert!(lua.globals().get::<bool>("completed").unwrap());
+    let id=lua.globals().get::<String>("collisionId").unwrap();
+    let store=ensure_store(&lua);
+    let clip=&store.animation_clips[&id];
+    let poses=clip.poses();
+    assert_eq!(poses.numbers.len(),1);
+    assert_eq!(clip.sample_number(0,&poses.numbers[0],0.).unwrap().0,0.25);
+    assert_eq!(poses.channels.len(),2);
+}
+
+#[test]
 fn nested_number_poses_survive_local_clip_registration() {
     let (lua,ctx,scheduler)=setup();
     start(&lua,&scheduler,r#"
