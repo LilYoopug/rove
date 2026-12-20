@@ -144,6 +144,47 @@ fn setup() -> (mlua::Lua, super::world::WorldRef, mlua::Function, mlua::Function
 }
 
 #[test]
+fn reflection_metadata_hierarchy_clones_and_resets_inherited_defaults() {
+    let (lua, _world, _, _) = setup();
+    lua.load(r#"
+        assert(not pcall(Instance.new,"ReflectionMetadataItem"))
+        local root=Instance.new("ReflectionMetadata")
+        assert(root.Name=="Instance" and root.Archivable)
+        local function make(suffix,parent)
+            local class="ReflectionMetadata"..suffix
+            local child=Instance.new(class,parent)
+            assert(child.ClassName==class and child.Name=="Instance" and child.Parent==parent,class)
+            child.Name=suffix
+            return child
+        end
+        local class=make("Class",make("Classes",root))
+        local enum=make("Enum",make("Enums",root))
+        local item=make("EnumItem",enum)
+        for _,group in {"Properties","Callbacks","Events","Functions","YieldFunctions"} do
+            local member=make("Member",make(group,class))
+            assert(member:IsA("ReflectionMetadataItem") and member.PropertyOrder==5000)
+            member.PropertyOrder=11
+        end
+        assert(class.ExplorerOrder==2147483647 and class.Insertable and class.PreferredParent=="")
+        assert(enum.Browsable and item.Browsable and not item.Deprecated)
+        class.PreferredParent="Workspace"
+        item.Deprecated=true
+        local copy=root:Clone()
+        assert(copy.Classes.Class.PreferredParent=="Workspace")
+        assert(copy.Classes.Class.Callbacks.Member.PropertyOrder==11)
+        assert(copy.Enums.Enum.EnumItem.Deprecated)
+        copy.Enums.Enum.EnumItem:ResetPropertyToDefault("Parent")
+        assert(copy.Enums.Enum:FindFirstChild("EnumItem")==nil and item.Parent==enum)
+        class:ResetPropertyToDefault("PreferredParent")
+        item:ResetPropertyToDefault("Deprecated")
+        class.Callbacks.Member:ResetPropertyToDefault("PropertyOrder")
+        assert(class.PreferredParent=="" and not item.Deprecated)
+        assert(class.Callbacks.Member.PropertyOrder==5000 and class.Events.Member.PropertyOrder==11)
+        assert(copy.Classes.Class.Callbacks.Member.PropertyOrder==11)
+    "#).exec().unwrap();
+}
+
+#[test]
 fn plugin_data_preserves_defaults_readonly_fields_and_clone_isolation() {
     let (lua, _world, _, _) = setup();
     lua.load(r#"

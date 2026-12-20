@@ -8358,6 +8358,15 @@ fn constructor_class(class: &str) -> Option<&'static Json> {
     constructor_catalog::class(class)
 }
 
+fn constructor_creatable(class: &str, description: &Json) -> bool {
+    // The 745 catalog has measured names and defaults for the concrete
+    // metadata nodes but marks the entire family non-creatable. The 751
+    // schema distinguishes these from the abstract ReflectionMetadataItem.
+    description.get("creatable").and_then(Json::as_bool) == Some(true)
+        || (class.starts_with("ReflectionMetadata")
+            && super::reflection::class(class).is_some_and(|c| c.creatable() && !c.is_service()))
+}
+
 /// The Name a new instance of `class` gets on Roblox ("Blur" for BlurEffect,
 /// "Event" for BindableEvent, else the class name). The server leaves Name out
 /// of a replicated instance whose Name is that default, so received instances
@@ -8433,11 +8442,7 @@ pub(crate) fn constructor_default(class: &str, key: &str) -> mlua::Result<(Json,
         return Ok((json!(name), true));
     }
     if key == "Parent" {
-        let creatable = description
-            .and_then(|desc| desc.get("creatable"))
-            .and_then(Json::as_bool)
-            .unwrap_or(false);
-        if creatable {
+        if description.is_some_and(|desc| constructor_creatable(class, desc)) {
             return Ok((Json::Null, true));
         }
         return Err(mlua::Error::RuntimeError(
@@ -8570,7 +8575,7 @@ fn creatable_description(lua: &Lua, class: &str) -> mlua::Result<&'static Json> 
         }
     }
     description
-        .filter(|v| v.get("creatable").and_then(Json::as_bool) == Some(true))
+        .filter(|desc| constructor_creatable(class, desc))
         .ok_or_else(|| mlua::Error::RuntimeError(format!("Unable to create an Instance of type \"{class}\"")))
 }
 
@@ -9267,10 +9272,7 @@ pub(crate) fn apply_actor_create_for_replay(
                 "Actor create row class does not match its local node".into(),
             ));
         }
-        let creatable = constructor_class(class)
-            .and_then(|description| description.get("creatable"))
-            .and_then(Json::as_bool)
-            .unwrap_or(false);
+        let creatable = constructor_class(class).is_some_and(|desc| constructor_creatable(class, desc));
         if !creatable && !local_service_supported(class) {
             return Err(mlua::Error::RuntimeError(
                 "Actor create class is not a supported local constructor or service".into(),
