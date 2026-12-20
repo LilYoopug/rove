@@ -1386,7 +1386,7 @@ fn spans_center<'a>(part: &Solid, center:[f64;3], n: [f64;3],
 // A rigid surface split into tiles still has one friction footprint.
 // Compare velocities at a common point (not each tile's center) and
 // their in-plane rotation, which together determine the full slip field.
-fn shared_footprint(loads:&crate::owned_part_dynamics::Loads, foot:[f64;3], n:[f64;3],
+pub(crate) fn shared_footprint(loads:&crate::owned_part_dynamics::Loads, foot:[f64;3], n:[f64;3],
     mut tiles:impl Iterator<Item=usize>, impact:bool) -> bool {
     let Some(first) = tiles.next() else { return false };
     let material = |i| loads.contacts.get(i).copied().unwrap_or_default();
