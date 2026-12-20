@@ -26,6 +26,7 @@ mod part_velocity;
 pub(super) mod explosion;
 pub(crate) use part_velocity::{current_motion_or_zero, JoinMotion, ParentMotion, SplitMotion};
 pub(crate) use part_velocity::velocity_at_point;
+pub(super) use part_velocity::motion_vector;
 #[path = "part_grounded.rs"]
 mod part_grounded;
 #[path = "part_mass_properties.rs"]
