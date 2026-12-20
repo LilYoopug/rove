@@ -4688,6 +4688,28 @@ mod scene_cache_tests {
     }
 
     #[test]
+    fn owned_ball_rolls_to_match_a_moving_stack_without_losing_momentum() {
+        for shape in [0,5] {
+            for speed in [-6.,6.] {
+                stack_scene(true,0.5,0.,Default::default(),[speed,0.,0.],false,shape,|t,parts| {
+                    // Unit ball inertia 2/5; the two boxes move together.
+                    // Relative contact speed falls by (1 + 5/2 + 1/2) per impulse.
+                    let transfer = (60.*t).min(1.5)*speed.signum();
+                    let ball = &parts[0];
+                    assert!((ball.linear[0]-speed+transfer).abs()<1e-6,"{t}: {parts:?}");
+                    assert!((ball.angular[2]+2.5*transfer).abs()<1e-6,"{t}: {parts:?}");
+                    for p in &parts[1..] {
+                        assert!((p.linear[0]-transfer/2.).abs()<1e-6,"{t}: {p:?}");
+                    }
+                    if t>=0.025 {
+                        assert!((ball.linear[0]+ball.angular[2]-parts[1].linear[0]).abs()<1e-6);
+                    }
+                });
+            }
+        }
+    }
+
+    #[test]
     fn round_tops_load_the_floor_even_while_sliding_across_a_flat_support() {
         for shape in [0,2,5] {
             for tiled in [false,true] {
