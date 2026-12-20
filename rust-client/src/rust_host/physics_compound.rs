@@ -861,7 +861,7 @@ impl Shapes {
             }
             let (aid, touch_a) = a.contact_id(left.index);
             for right in self.pieces(j, b) {
-                let (x, y) = (left.bounds, right.bounds);
+                let (mut x, mut y) = (left.bounds, right.bounds);
                 let mut depth = f64::INFINITY;
                 for axis in 0..3 {
                     depth = depth.min(x.max[axis].min(y.max[axis]) - x.min[axis].max(y.min[axis]));
@@ -903,10 +903,40 @@ impl Shapes {
                     depth = d;
                     face
                 } else {
-                    if !precise::pair(ctx, a, left.index, b, right.index) {
-                        continue;
+                    let mesh = if a.walk.is_some() && b.humanoid_id.is_none() {
+                        b.local_geometry(ctx, bid).map(|(_, m)| (m, precise::piece(b, right.index), false))
+                    } else if b.walk.is_some() && a.humanoid_id.is_none() {
+                        a.local_geometry(ctx, aid).map(|(_, m)| (m, precise::piece(a, left.index), true))
+                    } else { None };
+                    if let Some((mesh, pose, flip)) = mesh {
+                        // A remote tower or panel can make the mesh bounds
+                        // enclose the whole character. Resolve against the
+                        // actual surface, in either assembly order.
+                        let (walker, obstacle) = if flip { (y, &mut x) } else { (x, &mut y) };
+                        let volume = geometry::PosedPrimitive {
+                            position: scale3(add3(walker.min, walker.max), 0.5),
+                            size: sub3(walker.max, walker.min),
+                            rotation: IDENTITY_ROT,
+                            shape: 1,
+                        };
+                        let Some((face, penetration)) = mesh_contact(&volume, &pose, mesh, flip) else { continue };
+                        let normal = if flip { scale3(face.normal, -1.) } else { face.normal };
+                        let axis = (0..3).max_by(|&i,&j| normal[i].abs().total_cmp(&normal[j].abs())).unwrap();
+                        // The character solver corrects along one world axis.
+                        let shift = penetration / normal[axis].abs();
+                        if normal[axis] > 0. {
+                            obstacle.max[axis] = walker.min[axis] + shift;
+                        } else {
+                            obstacle.min[axis] = walker.max[axis] - shift;
+                        }
+                        depth = (0..3).map(|k| x.max[k].min(y.max[k]) - x.min[k].max(y.min[k]))
+                            .fold(f64::INFINITY, f64::min);
+                        if depth <= 0. { continue; }
+                        face
+                    } else {
+                        if !precise::pair(ctx, a, left.index, b, right.index) { continue; }
+                        summaries::Face::nearest(x, y)
                     }
-                    summaries::Face::nearest(x, y)
                 };
                 if touch_a && touch_b {
                     insert_ordered_pair(contacts, aid, bid);
