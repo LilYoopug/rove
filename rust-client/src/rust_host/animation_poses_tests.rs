@@ -2315,6 +2315,19 @@ fn mask_graph_filters_joints_not_markers_and_snapshots_shared_weights() {
             assert(math.abs(joint.Transform.X-1)<.001,tostring(joint.Transform.X))
             assert(math.abs(bone.Transform.X-2)<.001,tostring(bone.Transform.X))
         "#).exec().unwrap();
+        complete(&lua,"test",clip(4.));
+        lua.load(r#"
+            track:Play(0);track.TimePosition=1
+            joint.Enabled=false
+            movement:SetParameter("Strength",0)
+            movement:AdjustWeight(0,1e-14)
+            root.AssemblyLinearVelocity=Vector3.zero
+            arm.AssemblyLinearVelocity=Vector3.zero
+            assert(track.WeightCurrent==1 and track.TimePosition==1)
+            -- No intervening animation step: use the live mask parameter.
+            animator:ApplyJointVelocities({joint})
+            assert(math.abs(arm.AssemblyLinearVelocity.X-2)<.001,tostring(arm.AssemblyLinearVelocity))
+        "#).exec().unwrap();
     }
 }
 
