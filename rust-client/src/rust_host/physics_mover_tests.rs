@@ -15977,6 +15977,36 @@ fn offset_spring_at_stop_cannot_spin_or_strike_a_post_from_preload() {
 }
 
 #[test]
+fn powered_spring_sweeps_only_to_the_reached_stop() {
+    for sign in [-1, 1] {
+        for post_distance in [0.75, 1.4] {
+            run(&format!(r#"
+                p.Anchored=true
+                local q,b=body(3)
+                q.Size=Vector3.one*.25
+                q.Shape=Enum.PartType.Ball
+                q.CanCollide=true
+                local post=body(3+{sign}*{post_distance})
+                post.Size=v(.25,4,.25)
+                post.CanCollide=true
+                local j=Instance.new("SpringConstraint",workspace)
+                j.Attachment0,j.Attachment1=a,b
+                j.LimitsEnabled,j.MaxLength,j.MinLength=true,4,2
+                j.Stiffness,j.Damping,j.FreeLength=1e5,0,3+{sign}*2
+                step()
+                if {post_distance}>1 then
+                    near(post.AssemblyLinearVelocity,Vector3.zero,"unreachable post")
+                    near(q.Position,p.Position+v(3+{sign},0,0),"spring limit")
+                    near(q.AssemblyLinearVelocity,Vector3.zero,"spring speed")
+                else
+                    assert(post.AssemblyLinearVelocity.X*{sign}>0,"missed reachable post")
+                end
+            "#));
+        }
+    }
+}
+
+#[test]
 fn spring_stops_prevent_impacts_beyond_either_limit() {
     run(r#"
         p.Anchored=true
