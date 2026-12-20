@@ -377,7 +377,7 @@ pub(in crate::rust_host) fn animation_frames(
         }
         for i in 0..len {
             let t = data.time(i);
-            if !(0. ..=86400.).contains(&t) {
+            if !t.is_finite() || t > 86400. {
                 return Err(err("invalid curve animation time"));
             }
             times.push(t);
@@ -467,14 +467,18 @@ pub(in crate::rust_host) fn animation_frames(
     if channels == 0 && markers.is_empty() {
         return Err(err("empty curve animation"));
     }
+    // Count all authored keys against the limits before excluding pre-roll
+    // from the timeline. Sampling still uses the full original curves.
+    if markers.len() > 20_000 {
+        return Err(err("curve animation exceeds preview limits"));
+    }
+    times.retain(|&t| t >= 0.);
+    markers.retain(|m| m.0 >= 0.);
     let budget = animation_codec::preview_budget(
         joints.iter().map(|j| j.0.as_slice()),
         numbers.iter().map(|n| n.0.as_slice()),
         markers.len() + rigs,
     ).map_err(|_| err("curve animation exceeds preview limits"))?;
-    if markers.len() > 20_000 {
-        return Err(err("curve animation exceeds preview limits"));
-    }
     if channels == 0 {
         times.sort_by(f64::total_cmp);
         times.dedup();
