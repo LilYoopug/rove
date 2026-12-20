@@ -791,6 +791,14 @@ pub(super) struct Travel {
 }
 
 impl Travel {
+    pub(super) fn extend(&mut self, i: usize, count: usize, dv: [f64;3], dt: f64) {
+        if dv == [0.; 3] { return; }
+        if self.forces.is_empty() {
+            self.forces.resize(count, Aabb3 { min: [0.;3], max: [0.;3] });
+        }
+        self.forces[i] = self.forces[i].swept(scale3(dv, dt));
+    }
+
     // Sweep each fluid impulse separately so an opposing current cannot
     // hide travel. Initial velocity and gravity are handled by moving_path.
     pub(super) fn include_fluids(&mut self, ctx: &world::WorldRef, air: Option<&air::Air>,
@@ -804,22 +812,15 @@ impl Travel {
                 if body.humanoid_id.is_none() { cursor += body.members.len().max(1); }
                 continue;
             }
-            let mut extend = |dv| {
-                if dv == [0.; 3] { return; }
-                if self.forces.is_empty() {
-                    self.forces.resize(count, Aabb3 { min: [0.;3], max: [0.;3] });
-                }
-                self.forces[i] = self.forces[i].swept(scale3(dv, dt));
-            };
             let mut load = AppliedLoad::external(body);
             if let Some(air) = air {
                 if let Some((dv, _)) = air.preview(ctx, body, gravity, dt, t, &mut load) {
-                    extend(dv);
+                    self.extend(i, count, dv, dt);
                 }
             }
             if let Some(water) = water.as_deref_mut() {
                 let (dv, _) = water.velocity_change(ctx, body, gravity, dt, &mut cursor, load);
-                extend(dv);
+                self.extend(i, count, dv, dt);
             }
         }
     }

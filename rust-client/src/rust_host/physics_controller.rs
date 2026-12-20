@@ -665,6 +665,23 @@ impl Drive {
         }
     }
 
+    // Save the pending arc as well as velocities. Collision detection uses
+    // the chord, but the next step may start at the faster exit tangent.
+    pub(super) fn preview(&mut self, b: &mut SimulatedAssembly, member: usize, h: f64,
+        gravity: f64) -> (usize, V) {
+        let saved = (b.lin_vel, b.ang_vel, self.arc.take());
+        let (linear, spin) = AppliedLoad::external(b).free_velocity(b, gravity, h);
+        b.lin_vel = linear;
+        b.ang_vel = spin;
+        self.apply(b, member, h, gravity);
+        let chord = b.lin_vel;
+        self.finish_arc(b);
+        let demand = dot3(b.ang_vel, b.ang_vel).max(
+            dot3(chord, chord).max(dot3(b.lin_vel, b.lin_vel)) / motion_width(b).powi(2));
+        (b.lin_vel, b.ang_vel, self.arc) = saved;
+        (demand_bucket(demand), sub3(chord, linear))
+    }
+
     pub(super) fn apply(&mut self, b: &mut SimulatedAssembly, member: usize, h: f64, gravity: f64) {
         let (pos, rot) = Self::frame(b, member);
         match self.mode {
@@ -1092,6 +1109,67 @@ mod checks {
             assert(p.Position.Y<5.7,tostring(p.Position))
             assert(p.AssemblyLinearVelocity.Y<0,tostring(p.AssemblyLinearVelocity))
         "#)
+    }
+
+    #[test]
+    fn air_controller_crossing_respects_rail_turnaround() {
+        run(r#"
+            workspace.Gravity=0
+            m.ActiveController=a
+            m.MovingDirection=-Vector3.zAxis
+            m.BaseMoveSpeed=120
+            a.MoveMaxForce=1e6
+            local base=Instance.new("Part",workspace)
+            base.Anchored,base.CanCollide=true,false
+            base.Position=v(0,50,0)
+            local q=Instance.new("Part",workspace)
+            p.Size,q.Size=Vector3.one*.25,Vector3.one*.25
+            local rail=Instance.new("PrismaticConstraint",workspace)
+            rail.Attachment0=Instance.new("Attachment",base)
+            rail.Attachment1=Instance.new("Attachment",q)
+            rail.LimitsEnabled,rail.Restitution=true,1
+            rail.LowerLimit,rail.UpperLimit=-1,1
+            q.CFrame=base.CFrame
+            q.AssemblyLinearVelocity=v(120,0,0)
+            p.Position=v(1.5,50,1.5)
+            workspace:StepPhysics(1/60)
+            assert((q.Position-base.Position).Magnitude<.001,tostring(q.Position))
+            assert((p.Position-v(1.5,50,-.5)).Magnitude<.001,tostring(p.Position))
+        "#)
+    }
+
+    #[test]
+    fn adaptive_stepping_previews_controller_force_and_turn_caps() {
+        let (lua,ctx,_) = tests::setup_world(vec![]);
+        world::set_engine_property(&ctx,"ws","PhysicsSteppingMethod",
+            json!({"$enum":{"type":"PhysicsSteppingMethod","value":2}}),None).unwrap();
+        let scenario = r#"
+            workspace.Gravity=144
+            p.Size=Vector3.one
+            p.CanCollide=false
+            m.ActiveController=a
+            m.BaseMoveSpeed=300
+            m.BaseTurnSpeed=300
+            for _,turn in {false,true} do
+                m.FacingDirection=turn and Vector3.zAxis or -Vector3.zAxis
+                m.MovingDirection=turn and Vector3.zero or Vector3.xAxis
+                for i,speed in {30,90,150} do
+                    p.CFrame=CFrame.new(0,50,0)
+                    p.AssemblyLinearVelocity=Vector3.zero
+                    p.AssemblyAngularVelocity=Vector3.zero
+                    a.MoveMaxForce=p:GetMass()*speed*60
+                    a.TurnMaxTorque=p:GetMass()*speed*60/6
+                    workspace:StepPhysics(1/60)
+                    local steps=2^(i-1)
+                    local drop=144/3600*(steps+1)/(2*steps)
+                    local label=tostring(turn).." "..speed.." "..tostring(p.Position)
+                    assert(math.abs(p.Position.Y-(50-drop))<.0001,label)
+                    local actual=turn and math.abs(p.AssemblyAngularVelocity.Y) or p.AssemblyLinearVelocity.X
+                    assert(math.abs(actual-speed)<.001,label.." "..actual)
+                end
+            end
+        "#;
+        lua.load(format!("{SETUP}\n{scenario}")).exec().unwrap();
     }
 
     #[test]
