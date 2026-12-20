@@ -1264,6 +1264,23 @@ fn actor_live_collections_follow_each_root_sync_without_a_frame() {
 }
 
 #[test]
+fn actor_attribute_collection_tracks_unobserved_parts() {
+    let (lua, root, alua, actor) = setup_worlds();
+    alua.load(r#"
+        events = ""
+        local c = game:GetService("CollectionService"):CreateCollection("Part[$Score>=3]", workspace)
+        function c.OnAdded(p) events ..= "+" .. p.Name end
+        function c.OnRemoved(p) events ..= "-" .. p.Name end
+    "#).exec().unwrap();
+    for (score, expected) in [(1,""), (3,"+Part"), (4,"+Part"), (2,"+Part-Part")] {
+        root.borrow_mut().effects.clear();
+        lua.load(format!("workspace.Part:SetAttribute('Score', {score})")).exec().unwrap();
+        world::sync_actor_fork_with_lua(&alua, &actor, &root, &actor_journal(&root)).unwrap();
+        assert_eq!(alua.globals().get::<String>("events").unwrap(), expected);
+    }
+}
+
+#[test]
 fn actor_attributes_follow_root_attribute_changes() {
     let (lua, root, alua, actor) = setup_worlds();
     lua.load(r#"workspace.Part:SetAttribute("Coins", 5)"#).exec().unwrap();
