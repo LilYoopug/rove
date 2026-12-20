@@ -169,6 +169,18 @@ fn local_chat_window_derives_independent_message_styles() {
         nextStyle.TextSize = 30
         assert(initial.TextSize == 14 and window.TextSize == 22)
         assert(nextStyle.PrefixTextProperties == initial)
+        local channel = Instance.new("TextChannel", chat)
+        local calls = 0
+        chat.OnChatWindowAdded = function(m)
+            calls += 1
+            return nextStyle
+        end
+        chat.OnBubbleAdded = function() calls += 100 end
+        local message = channel:DisplaySystemMessage("notice")
+        assert(message.ChatWindowMessageProperties == nextStyle and calls == 1)
+        window.Enabled = false
+        channel:DisplaySystemMessage("hidden")
+        assert(calls == 1)
     "#).exec().unwrap();
 }
 

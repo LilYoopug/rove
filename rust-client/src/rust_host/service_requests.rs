@@ -709,22 +709,6 @@ fn chat_property(
     super::values::from_json(lua, &value).map(Some)
 }
 
-/// `TextChatService:DisplayBubble(partOrCharacter, message)`: shows a chat
-/// bubble over a part. Nothing draws bubbles here, so it only checks its
-/// arguments the way Roblox does (checked on a server) and returns nothing.
-fn display_bubble(_lua: &Lua, _ctx: &WorldRef, _id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
-    let mut args = args.into_iter();
-    match args.next() {
-        None | Some(Value::Nil) => return Err(mlua::Error::RuntimeError("partOrCharacter must be non-nil".into())),
-        Some(_) => {}
-    }
-    match args.next() {
-        None | Some(Value::Nil) => return Err(mlua::Error::RuntimeError("Argument 2 missing or nil".into())),
-        Some(_) => {}
-    }
-    Ok(MultiValue::new())
-}
-
 fn chat_loaded(_lua: &Lua, ctx: &WorldRef, id: &str, _args: MultiValue) -> mlua::Result<MultiValue> {
     if ctx.borrow().nodes.get(id).map(|n| n.class_name.as_str()) != Some("TextChatService") {
         return Err(mlua::Error::RuntimeError(
@@ -749,7 +733,6 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         world::register_keyed_getter(ctx, key, chat_property);
     }
     world::register_method(ctx, "TextChatService", "ChatIsLoaded", chat_loaded);
-    world::register_method(ctx, "TextChatService", "DisplayBubble", display_bubble);
     let _ = state(lua)?;
     world::register_getter(ctx, "GetFamilyInfoAsync", text_family_getter);
     world::register_getter(ctx, "GetTextBoundsAsync", text_bounds_getter);

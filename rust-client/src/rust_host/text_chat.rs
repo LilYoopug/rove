@@ -658,6 +658,64 @@ fn run_incoming_callbacks(lua: &Lua, ctx: &WorldRef, channel: Option<&str>, mess
     Ok(())
 }
 
+fn display_style(
+    lua: &Lua, ctx: &WorldRef, service: &str, message: &Value,
+    adornee: Option<Value>, callback: Function,
+) -> mlua::Result<()> {
+    let (name, config, style) = if adornee.is_some() {
+        ("OnBubbleAdded", "BubbleChatConfiguration", "BubbleChatMessageProperties")
+    } else {
+        ("OnChatWindowAdded", "ChatWindowConfiguration", "ChatWindowMessageProperties")
+    };
+    let settings = ctx.borrow().first_child_of_class(service, config);
+    if let Some(settings) = settings {
+        if world::stored_property(ctx, &settings, "Enabled") == Some(Json::Bool(false)) {
+            return Ok(());
+        }
+    }
+    let result = match adornee {
+        Some(target) => callback.call::<Value>((message.clone(), target)),
+        None => callback.call::<Value>(message.clone()),
+    };
+    match result {
+        Ok(value) => {
+            if let Some(id) = world::instance_id_in(&value, ctx) {
+                if world::is_a(ctx, &id, style) {
+                    apply_message_properties(ctx, message, &value)?;
+                }
+            }
+        }
+        Err(e) => source_helpers::engine_warning(
+            lua, ctx, &format!("Error occurred while calling TextChatService.{name}: {e}"),
+        )?,
+    }
+    Ok(())
+}
+
+fn display_bubble(lua: &Lua, ctx: &WorldRef, service: &str, args: MultiValue) -> mlua::Result<MultiValue> {
+    let mut args = args.into_iter();
+    let target = args.next().unwrap_or(Value::Nil);
+    if world::instance_id_in(&target, ctx).is_none() {
+        return Err(error("partOrCharacter must be non-nil"));
+    }
+    let text = string_arg(lua, args.next(), 2, "DisplayBubble", true)?;
+    let callback = callback_members::assigned(lua, service, "OnBubbleAdded")?;
+    if callback.is_nil() && !signals::has_listeners(lua, ctx, service, "BubbleDisplayed")? {
+        return Ok(MultiValue::new());
+    }
+    let bubble = ChatMessage {
+        text, translation: String::new(), prefix_text: String::new(), metadata: String::new(),
+        message_id: new_guid()?, text_source: None, text_channel: None,
+        timestamp_ms: now_ms(), status: STATUS_SUCCESS,
+    };
+    let message = world::create_internal_node(lua, ctx, "TextChatMessage", None, bubble.properties())?;
+    if let Value::Function(callback) = callback {
+        display_style(lua, ctx, service, &message, Some(target.clone()), callback)?;
+    }
+    signals::fire(lua, ctx, service, "BubbleDisplayed", MultiValue::from_vec(vec![target, message]))?;
+    Ok(MultiValue::new())
+}
+
 fn deliver(lua: &Lua, ctx: &WorldRef, message: &ChatMessage) -> mlua::Result<()> {
     let instance = world::create_internal_node(lua, ctx, "TextChatMessage", None, message.properties())?;
     let channel = message
@@ -665,6 +723,16 @@ fn deliver(lua: &Lua, ctx: &WorldRef, message: &ChatMessage) -> mlua::Result<()>
         .as_deref()
         .filter(|c| class_of(ctx, c).as_deref() == Some("TextChannel"));
     run_incoming_callbacks(lua, ctx, channel, &instance)?;
+    if let Some(service) = service_id(ctx) {
+        if let Value::Function(callback) = callback_members::assigned(lua, &service, "OnChatWindowAdded")? {
+            display_style(lua, ctx, &service, &instance, None, callback)?;
+        }
+        if message.text_source.is_some() && message.status == STATUS_SUCCESS {
+            if let Value::Function(callback) = callback_members::assigned(lua, &service, "OnBubbleAdded")? {
+                display_style(lua, ctx, &service, &instance, Some(Value::Nil), callback)?;
+            }
+        }
+    }
     if let Some(channel) = channel {
         signals::fire(lua, ctx, channel, "MessageReceived", MultiValue::from_vec(vec![instance.clone()]))?;
     }
@@ -824,6 +892,11 @@ fn display_system_message(lua: &Lua, ctx: &WorldRef, channel: &str, args: MultiV
     };
     let instance = world::create_internal_node(lua, ctx, "TextChatMessage", None, message.properties())?;
     run_incoming_callbacks(lua, ctx, Some(channel), &instance)?;
+    if let Some(service) = service_id(ctx) {
+        if let Value::Function(callback) = callback_members::assigned(lua, &service, "OnChatWindowAdded")? {
+            display_style(lua, ctx, &service, &instance, None, callback)?;
+        }
+    }
     signals::fire(lua, ctx, channel, "MessageReceived", MultiValue::from_vec(vec![instance.clone()]))?;
     if let Some(service) = service_id(ctx) {
         signals::fire(lua, ctx, &service, "MessageReceived", MultiValue::from_vec(vec![instance.clone()]))?;
@@ -882,6 +955,7 @@ fn derive_message_properties(
 }
 
 pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
+    world::register_method(ctx, "TextChatService", "DisplayBubble", display_bubble);
     world::register_method(ctx, "ChatWindowConfiguration", "DeriveNewMessageProperties", derive_message_properties);
     world::register_getter(ctx, "SendAsync", send_getter);
     world::register_method(ctx, "TextChannel", "DisplaySystemMessage", display_system_message);
@@ -1122,6 +1196,32 @@ mod tests {
     }
 
     #[test]
+    fn explicit_bubbles_pass_the_target_and_stay_local() {
+        let (lua, ctx, sched) = runtime();
+        lua.load(r#"
+            local chat = game:GetService("TextChatService")
+            local part = Instance.new("Part")
+            chat.OnBubbleAdded = function(m, target)
+                assert(target == part and m.Text == "hello" and m.TextSource == nil)
+                local style = Instance.new("BubbleChatMessageProperties")
+                style.TextSize = 23
+                bubble = m
+                return style
+            end
+            chat.BubbleDisplayed:Connect(function(target, m)
+                observed = target == part and m == bubble and m.BubbleChatMessageProperties.TextSize == 23
+            end)
+            chat.MessageReceived:Connect(function() leaked = true end)
+            assert(not pcall(function() chat:DisplayBubble(nil, "hello") end))
+            assert(not pcall(function() chat:DisplayBubble(part) end))
+            assert(select('#', chat:DisplayBubble(part, "hello")) == 0)
+        "#).exec().unwrap();
+        step(&lua, &sched);
+        lua.load("assert(observed and not leaked)").exec().unwrap();
+        assert!(sent(&ctx).is_empty());
+    }
+
+    #[test]
     fn server_messages_fire_message_received_with_a_text_chat_message() {
         let (lua, ctx, sched) = runtime();
         lua.load(r#"
@@ -1129,6 +1229,13 @@ mod tests {
             got = {}
             tcs.OnIncomingMessage = function(m) table.insert(got, "service-cb:" .. m.Text) end
             tcs.TextChannels.RBXGeneral.OnIncomingMessage = function(m) error("boom") end
+            tcs.OnBubbleAdded = function(m, target)
+                assert(target == nil)
+                playerBubble = m.TextSource.UserId
+                return Instance.new("BubbleChatMessageProperties")
+            end
+            tcs.OnChatWindowAdded = function(m) windowText = m.Text end
+            tcs.BubbleDisplayed:Connect(function() explicitBubble = true end)
             tcs.TextChannels.RBXGeneral.MessageReceived:Connect(function(m)
                 table.insert(got, string.format("channel:%s:%s:%s:%d:%s", m.Text, m.Status.Name, m.TextSource.Name, m.TextSource.UserId, m.PrefixText))
             end)
@@ -1144,6 +1251,8 @@ mod tests {
         assert_eq!(report.rejected_payloads, 0);
         step(&lua, &sched);
         step(&lua, &sched);
+        assert_eq!(lua.globals().get::<i64>("playerBubble").unwrap(), OTHER);
+        lua.load("assert(windowText == 'hello' and not explicitBubble)").exec().unwrap();
         let got: Vec<String> = lua.load("return got").eval().unwrap();
         assert_eq!(got, vec![
             "service-cb:hello".to_string(),
