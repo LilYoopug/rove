@@ -2626,7 +2626,8 @@ fn ping_pong_clip_turns_once_at_each_boundary() {
 fn once_graph_velocity_follows_rewind_without_measuring_reset_jump() {
     for mode in ["OnceAndHold", "OnceAndReset"] {
         let (lua, ctx) = reverse_graph(false, mode);
-        step(&lua, &ctx, 1.25);
+        let epsilon = 1./8192.;
+        step(&lua, &ctx, 1.-epsilon);
         lua.load(r#"
             function checkSpeed(speed, expected)
                 m:AdjustSpeed(speed)
@@ -2638,12 +2639,18 @@ fn once_graph_velocity_follows_rewind_without_measuring_reset_jump() {
                 assert(math.abs(v - expected) < .01, tostring(v))
                 joint.Enabled = true
             end
+            checkSpeed(1, -4)
+        "#).exec().unwrap();
+        step(&lua, &ctx, epsilon);
+        lua.load(r#"
             assert(m.TimePosition == 1)
             checkSpeed(1, 0)
             checkSpeed(0, 0)
             checkSpeed(-1, 4)
         "#).exec().unwrap();
-        step(&lua, &ctx, 1.25);
+        step(&lua, &ctx, 1.-epsilon);
+        lua.load("checkSpeed(-1, 4)").exec().unwrap();
+        step(&lua, &ctx, epsilon);
         lua.load(r#"
             assert(m.TimePosition == 0)
             checkSpeed(-1, 0)
@@ -2745,7 +2752,20 @@ fn once_blend_finishes_while_other_inputs_continue() {
                 complete(&lua,name,clip(x));
             }
             lua.load("movement.Looped=true; movement:SetParameter('Travel',.75)").exec().unwrap();
-            step(&lua,&ctx,4.5);
+            let epsilon=1./8192.;
+            step(&lua,&ctx,2.-epsilon);
+            lua.load(r#"
+                function velocity(expected)
+                    joint.Enabled=false
+                    animator:ApplyJointVelocities({joint})
+                    local v=arm.AssemblyLinearVelocity.X-root.AssemblyLinearVelocity.X
+                    assert(math.abs(v-expected)<.01,tostring(v))
+                    joint.Enabled=true
+                end
+                velocity(4)
+            "#).exec().unwrap();
+            step(&lua,&ctx,2.5+epsilon);
+            lua.load("velocity(1)").exec().unwrap();
             lua.globals().set("expected",x).unwrap();
             lua.load("assert(math.abs(joint.Transform.X-expected)<.001,tostring(joint.Transform.X))").exec().unwrap();
         }
