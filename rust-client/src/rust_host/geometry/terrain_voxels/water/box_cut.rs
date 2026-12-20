@@ -946,11 +946,20 @@ impl MeshProbe {
         })
     }
 
-    pub(super) fn touches(&self, a: V, b: V, work: &mut usize) -> bool {
-        let cell = Bounds::cell(sub3(a, self.center), sub3(b, self.center));
+    pub(super) fn cell_index(&self, cost: u64, work: &mut usize) -> Option<part_queries::WaterCellIndex> {
+        if cost.saturating_mul(self.triangles.len() as u64) <= 16384 { return None; }
+        part_queries::WaterCellIndex::new(&self.triangles, cost, work)
+    }
+
+    pub(super) fn touches(&self, a: V, b: V, work: &mut usize,
+        index: Option<&part_queries::WaterCellIndex>) -> bool {
+        let low = sub3(a, self.center);
+        let high = sub3(b, self.center);
+        let cell = Bounds::cell(low, high);
         // Triangle-box separating axes include the face normals and all
         // edge cross products. Equality is contact, even at zero volume.
-        for tri in &self.triangles {
+        let intersects = |id: usize| {
+            let tri = &self.triangles[id];
             let points = tri.map(|p| sub3(p, cell.center));
             let separate = |axis: V| {
                 let radius = dot3(axis.map(f64::abs), cell.half) + 1e-9 * length3(axis);
@@ -958,20 +967,21 @@ impl MeshProbe {
                 d.iter().all(|&v| v > radius) || d.iter().all(|&v| v < -radius)
             };
             if WORLD.into_iter().any(separate) {
-                continue;
+                return false;
             }
             let [p, q, r] = points;
             let edges = [sub3(q, p), sub3(r, q), sub3(p, r)];
             if separate(cross(edges[0], edges[1])) {
-                continue;
+                return false;
             }
-            if !edges
+            !edges
                 .into_iter()
                 .any(|e| WORLD.into_iter().any(|axis| separate(cross(e, axis))))
-            {
-                return true;
-            }
+        };
+        if let Some(index) = index {
+            return index.touches(low, high, cell.center, work, intersects).unwrap_or(true);
         }
+        if (0..self.triangles.len()).any(intersects) { return true; }
         // A cell entirely inside a solid never intersects its surface.
         crate::rust_host::geometry::mesh_contains(&self.triangles, cell.center, work)
             .unwrap_or(true)
@@ -1577,6 +1587,16 @@ fn dense_mesh_headroom_keeps_dry_gaps_between_pieces() {
             p[2]=-1.+row/8.+if p[2]+1.-row/8.>0.05 {0.12} else {0.105};
         }
         let mut dry=MeshProbe {center:[0.;3],triangles:mesh.water_faces().unwrap().to_vec()};
+        let mut work = 0;
+        let index = dry.cell_index(512, &mut work).unwrap();
+        for i in 0..16 {
+            let z = i as f64/8.-1.;
+            let cell = |start, end, work: &mut usize| dry.touches(
+                [-2.1,-0.1,z+start], [-1.9,0.1,z+end], work, Some(&index));
+            assert!(!cell(0.105,0.12,&mut work));
+            assert!(cell(0.1,0.12,&mut work));
+            assert!(cell(0.01,0.09,&mut work));
+        }
         assert_eq!(dry.touches_shell(&strips),Some(true));
         assert_eq!(dry.touches_shell(&narrow),Some(false));
         dry.center[2]=0.005;

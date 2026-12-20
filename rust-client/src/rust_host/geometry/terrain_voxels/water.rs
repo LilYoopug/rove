@@ -2638,10 +2638,12 @@ pub(crate) fn sample_bounds(
                 }
                 if let Some((part, center, rotation, half)) = mesh.filter(|_| sensor) {
                     let probe = mesh_probe.get_or_init(|| {
-                        box_cut::MeshProbe::new(&w, part, center, rotation, half, cost)
+                        let probe = box_cut::MeshProbe::new(&w, part, center, rotation, half, 1)?;
+                        let index = probe.cell_index(cost, &mut probe_work);
+                        Some((probe, index))
                     });
-                    if let Some(probe) = probe {
-                        touches = probe.touches(a, b, &mut probe_work);
+                    if let Some((probe, index)) = probe {
+                        touches = probe.touches(a, b, &mut probe_work, index.as_ref());
                     }
                 }
                 if let Some(axis) = cylinder_axis.filter(|_| sensor) {
@@ -2799,7 +2801,7 @@ pub(crate) fn sample_bounds(
                         } else {
                             body.overhead(max[1], visit)
                         };
-                    } else if let Some(Some(probe)) = mesh_probe.get() {
+                    } else if let Some(Some((probe, None))) = mesh_probe.get() {
                         covered = probe.overhead(max[1], visit);
                     }
                 }

@@ -817,6 +817,34 @@ fn water_contact_body(tris: &[[V3; 3]], offset: V3, work: &mut usize) -> Option<
     })
 }
 
+// Reuse the same face spans for all water cells in a sensor read. Keep
+// the part in local coordinates for both the box tests and parity rays.
+pub(super) struct WaterCellIndex {
+    body: Body,
+    index: PieceIndex,
+}
+
+impl WaterCellIndex {
+    pub(super) fn new(tris: &[[V3; 3]], count: u64, work: &mut usize) -> Option<Self> {
+        let body = water_contact_body(tris, [0.; 3], work)?;
+        let index = PieceIndex::for_queries(count.min(65536) as usize, &body, work).ok()?;
+        Some(Self { body, index })
+    }
+
+    pub(super) fn touches(&self, low: V3, high: V3, center: V3, work: &mut usize,
+        intersects: impl Fn(usize) -> bool) -> Option<bool> {
+        let bounds = Bounds { low, high };
+        if !self.body.bounds.overlaps(bounds, CONTACT_EPS) { return Some(false); }
+        let idx = &self.index;
+        for id in PieceIndex::candidates(&idx.spans, idx.split, idx.axis, idx.secondary,
+            bounds, CONTACT_EPS, self.body.piece_count(), work).ok()? {
+            charge(work, 1).ok()?;
+            if intersects(id) { return Some(true); }
+        }
+        self.body.contains_indexed(center, work, idx).ok()
+    }
+}
+
 // Closed water shells use the same convex distance as part queries,
 // including the analytic sphere radius for exact edge tangencies.
 pub(super) fn shell_contact(shell:&[[V3;3]], probe:ShellProbe<'_>) -> Option<bool> {

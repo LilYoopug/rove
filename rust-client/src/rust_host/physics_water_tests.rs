@@ -116,8 +116,11 @@ fn sampled_water_in_a_received_hull_gap_produces_no_lift() {
     })]);
     lua.load(format!("{SETUP}\n{}",r#"
         local sensor=Instance.new("FluidForceSensor",workspace.Bars)
+        local probe=Instance.new("BuoyancySensor",workspace.Bars)
         near(sensor.BuoyancyForce.Y/workspace.Gravity,0)
+        assert(not probe.TouchingSurface,"fragmented water inside the gap")
         t:FillBlock(cf(48,64,0),v(32,128,128),Enum.Material.Water)
+        assert(probe.TouchingSurface,"water inside the right bar")
         near(sensor.BuoyancyForce.Y/workspace.Gravity,32*128*128,1)
         near(sensor.BuoyancyTorque.Z/workspace.Gravity,48*32*128*128,10)
     "#)).exec().unwrap();
