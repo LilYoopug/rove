@@ -14,7 +14,7 @@ run it with an asset you already have:
 
 it exports keyframes, poses, facial NumberPose channels, markers, timing,
 looping and priority. rig-data bytes are kept intact but are not interpreted.
-CurveAnimation imports support position, Euler rotation, facial float curves
+CurveAnimation imports support position, Euler and quaternion rotation, facial float curves
 and marker events. Supported source trees retain editable curve keys alongside
 the sampled keyframe timeline.
 

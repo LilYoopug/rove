@@ -266,8 +266,31 @@ fn marker_data(bytes: &[u8]) -> Option<Data> {
     Some(result)
 }
 
+const MAX_ROTATION_BYTES: usize = 16 + MAX_KEYS * 29;
+
+fn rotation_data(bytes: &[u8]) -> Option<Data> {
+    let keys = animation_codec::decode_rotation_keys(bytes)?;
+    let mut result = Vec::with_capacity(keys.len());
+    for k in keys {
+        let left = k.mode == 2 || result.last().is_some_and(|p: &RotationKey| p.interpolation == 2);
+        result.push(RotationKey {
+            time: k.time,
+            rotation: cframe::quat_matrix(k.quaternion),
+            interpolation: k.mode.into(),
+            left: left.then_some(k.left),
+            right: (k.mode == 2).then_some(k.right),
+        });
+    }
+    let data = Data::Rotation(result);
+    data.validate("RotationCurve", false).ok()?;
+    Some(data)
+}
+
 fn received_keys(ctx: &WorldRef, id: &str, class: &str) -> Option<Data> {
     let raw = world::get_property(ctx, id, "ValuesAndTimes").ok()?;
+    if class == "RotationCurve" {
+        return rotation_data(&values::decode_hex(raw.get("$bytes_hex")?.as_str()?, MAX_ROTATION_BYTES).ok()?);
+    }
     if class == "MarkerCurve" {
         return marker_data(&values::decode_hex(raw.get("$bytes_hex")?.as_str()?, MAX_MARKER_BYTES).ok()?);
     }
@@ -310,7 +333,7 @@ fn data(ctx: &WorldRef, id: &str) -> mlua::Result<Arc<Data>> {
     }
     let received = w.nodes.get(id).unwrap().server_owned;
     drop(w);
-    if received && matches!(class.as_str(), "FloatCurve" | "MarkerCurve") {
+    if received && matches!(class.as_str(), "FloatCurve" | "MarkerCurve" | "RotationCurve") {
         if let Some(keys) = received_keys(ctx, id, &class) {
             let data = Arc::new(keys);
             // A read is not a local edit: cache only against this revision,
