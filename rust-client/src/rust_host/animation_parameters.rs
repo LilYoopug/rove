@@ -576,10 +576,22 @@ impl GraphSource {
         &self, w: ClipWindow, position: f64, length: f64, duration: f64, span: f64,
     ) -> [f64; 2] {
         if w.once() { return self.once_velocity_times(w, position, length, duration, span); }
-        let time = self.sample_time(w, position, length, duration);
-        let delta = span * self.child_rate(w);
-        let a = (time + delta.min(0.)).clamp(0., (duration - delta.abs()).max(0.));
-        let z = (a + delta.abs()).min(duration);
+        let mut time = self.sample_time(w, position, length, duration);
+        let delta = if !self.independent() && length > 0. {
+            span * (duration / length)
+        } else { span * self.child_rate(w) };
+        // Straddling a reversal averages opposite velocities. At the turn
+        // itself use the outgoing leg, including a backward wrap at zero.
+        let (low, high) = if w.ping_pong() {
+            if time == 0. && delta < 0. { time = duration; }
+            else if time == duration && delta > 0. { time = 0.; }
+            let turn = duration * 0.5;
+            if time < turn || (time == turn && delta < 0.) {
+                (0., turn)
+            } else { (turn, duration) }
+        } else { (0., duration) };
+        let a = (time + delta.min(0.)).clamp(low, (high - delta.abs()).max(low));
+        let z = (a + delta.abs()).min(high);
         if delta < 0. { [z, a] } else { [a, z] }
     }
 

@@ -2513,6 +2513,47 @@ fn synced_blend_restarts_markers_on_the_loop_tick() {
 }
 
 #[test]
+fn ping_pong_velocity_stays_on_the_current_leg_near_a_turn() {
+    for independent in [false,true] {
+        let (lua,ctx)=setup();
+        lua.globals().set("bounceRun",true).unwrap();
+        lua.globals().set("unsynced",independent).unwrap();
+        start_blend(&lua);
+        for name in ["Idle","Walk","Run"] {
+            let mut data=clip(4.);
+            if name=="Run" {
+                data["length"]=json!(0.5);
+                data["keyframes"][1]["time"]=json!(0.5);
+            }
+            complete(&lua,name,data);
+        }
+        lua.load(r#"
+            movement.Looped=true
+            movement:SetParameter("Travel",1)
+            function velocity(expected)
+                joint.Enabled=false
+                arm.AssemblyLinearVelocity=Vector3.zero
+                animator:ApplyJointVelocities({joint})
+                local actual=arm.AssemblyLinearVelocity.X-root.AssemblyLinearVelocity.X
+                assert(math.abs(actual-expected)<.01,tostring(actual).." vs "..expected)
+                joint.Enabled=true
+            end
+        "#).exec().unwrap();
+        let epsilon=1./8192.;
+        step(&lua,&ctx,0.5-epsilon);
+        lua.load("velocity(8)").exec().unwrap();
+        step(&lua,&ctx,epsilon);
+        lua.load("velocity(-8)").exec().unwrap();
+        step(&lua,&ctx,epsilon);
+        lua.load("velocity(-8); movement:AdjustSpeed(-1); velocity(8)").exec().unwrap();
+        step(&lua,&ctx,epsilon);
+        lua.load("velocity(-8)").exec().unwrap();
+        step(&lua,&ctx,0.5);
+        lua.load("velocity(8)").exec().unwrap();
+    }
+}
+
+#[test]
 fn ping_pong_blend_crosses_multiple_turns_without_duplicate_events() {
     for independent in [false,true] {
         let (lua,ctx)=setup();
