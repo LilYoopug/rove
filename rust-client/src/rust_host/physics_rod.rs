@@ -251,7 +251,10 @@ pub(super) fn passive(mc: &MechanicalConstraintSpec, bodies: &[SimulatedAssembly
     [&mc.ep0, &mc.ep1].into_iter().all(|ep| match ep {
         ConstraintEndpoint::Static { velocity, angular, .. } =>
             (!non_zero_vec3(*velocity) && !non_zero_vec3(*angular))
+                // Uniform translation cancels out of the relative angular
+                // trajectory. The end-pin pass still advances the pivot.
                 || (*angular == [0.; 3] && matches!(mc.kind, ConstraintKind::Rope { .. }
+                    | ConstraintKind::Hinge(_) | ConstraintKind::Socket(_)
                     | ConstraintKind::Rod { limits: None, .. }
                     | ConstraintKind::Spring { limits_enabled: true, .. }
                     | ConstraintKind::Prismatic { limits_enabled: true, .. })),
@@ -263,8 +266,9 @@ pub(super) fn passive_load(mc: &MechanicalConstraintSpec, bodies: &[SimulatedAss
     // A fixed hinge or prismatic rail has a single degree of freedom
     // even when mounted at the edge. The hinge drive includes orbital
     // inertia; a prismatic rail locks rotation and translates as a unit.
-    let fixed_axis = matches!(mc.kind, ConstraintKind::Hinge(_)
+    let fixed_axis = (matches!(mc.kind, ConstraintKind::Hinge(_)
         | ConstraintKind::Prismatic { spin: None, .. })
+        || matches!(mc.kind, ConstraintKind::Socket(s) if s.twist_only()))
         && (mc.ep0.body().is_none() != mc.ep1.body().is_none());
     [&mc.ep0, &mc.ep1].into_iter().all(|ep| match ep {
         ConstraintEndpoint::Static { .. } => true,
