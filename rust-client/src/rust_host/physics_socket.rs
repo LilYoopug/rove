@@ -423,6 +423,11 @@ pub(crate) struct Socket {
 }
 
 impl Socket {
+    pub(crate) fn ik_ball_limits(ctx: &world::WorldRef, id: &str) -> (Option<f64>, Option<(f64, f64)>) {
+        let socket = Self::read(ctx, id, "BallSocketConstraint");
+        (socket.cone, socket.twist)
+    }
+
     // Kinematic pose projection uses the same swing and signed twist as
     // the dynamic solver, without impulses, friction or restitution.
     pub(crate) fn ik_rotation(ctx: &world::WorldRef, id: &str, hinge: bool,
@@ -430,8 +435,7 @@ impl Socket {
         let (cone, stops) = if hinge {
             (Some(0.), Self::ik_hinge_limits(ctx, id))
         } else {
-            let socket = Self::read(ctx, id, "BallSocketConstraint");
-            (socket.cone, socket.twist)
+            Self::ik_ball_limits(ctx, id)
         };
         let (axis, angle) = swing(a, b);
         let tilt = cone.map_or(angle, |max| angle.min(max));
