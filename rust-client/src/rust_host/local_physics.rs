@@ -6329,6 +6329,15 @@ fn run_simulation(
     }
     let mut rail_budget_full = false;
     let force_travel = std::cell::OnceCell::new();
+    let sweep_travel = |bodies: &mut [SimulatedAssembly], observe: bool| {
+        force_travel.get_or_init(|| {
+            let mut travel = rod::force_travel(bodies, &mech_constraints, dt, gravity);
+            if let Some(air) = &atmosphere {
+                travel.include_air(ctx, air, bodies, dt, start_time, observe);
+            }
+            travel
+        })
+    };
     if (!pendulums.is_empty() || !spring_stops.is_empty() || !bouncing_rails.is_empty())
         && (!colliders.is_empty() || assemblies.len() > 1 || !passive.is_empty()
             || (gravity != 0. && pendulums.iter().any(|&i| matches!(mech_constraints[i].kind,
@@ -6340,9 +6349,9 @@ fn run_simulation(
         let cap = (budget / count / count).min(regular_steps * 16);
         for &index in pendulums.iter().chain(&spring_stops) {
             if regular_steps + boundaries.len() >= cap { break; }
+            let travel = sweep_travel(&mut assemblies, sensors.is_some());
             let required = rod::sweep_steps(&mech_constraints[index], &assemblies, colliders,
-                sensors, dt, gravity, &mut boundaries,
-                force_travel.get_or_init(|| rod::force_travel(&assemblies,&mech_constraints,dt,gravity)),
+                sensors, dt, gravity, &mut boundaries, travel,
                 cap - regular_steps);
             regular_steps = regular_steps.max(required.min(cap - boundaries.len()));
         }
@@ -6356,9 +6365,9 @@ fn run_simulation(
         for &index in &bouncing_rails {
             let used = regular_steps + boundaries.len();
             if used >= rail_cap { break; }
+            let travel = sweep_travel(&mut assemblies, sensors.is_some());
             slider::crossings(&mech_constraints[index], &assemblies, dt, gravity, &mut boundaries,
-                rail_cap.min(cap.max(used+1)) - regular_steps, colliders, sensors,
-                force_travel.get_or_init(|| rod::force_travel(&assemblies,&mech_constraints,dt,gravity)));
+                rail_cap.min(cap.max(used+1)) - regular_steps, colliders, sensors, travel);
         }
         rail_budget_full = regular_steps + boundaries.len() >= cap;
     }
@@ -6442,9 +6451,11 @@ fn run_simulation(
                 let extent = len3(body.collision_half()) + len3(sub3(body.center(),body.pos));
                 let area = Aabb3::from_center_extents(body.center(),[extent;3])
                     .swept(scale3(body.lin_vel,dt)).swept(scale3(acceleration,dt*dt));
-                if check_contacts && rod::sweep_candidate(body,&assemblies,[Some(i),None],colliders,sensors,dt,gravity,
-                    force_travel.get_or_init(|| rod::force_travel(&assemblies,&mech_constraints,dt,gravity)),
-                    area, |bounds| area.overlaps(bounds,TOUCH_MARGIN)) { continue; }
+                if check_contacts {
+                    let travel = sweep_travel(&mut assemblies, sensors.is_some());
+                    if rod::sweep_candidate(&assemblies[i],&assemblies,[Some(i),None],colliders,sensors,dt,gravity,
+                        travel, area, |bounds| area.overlaps(bounds,TOUCH_MARGIN)) { continue; }
+                }
                 // Buoyancy needs every gravity kick, including for a
                 // noncolliding body entering the water mid-frame.
                 if water.as_ref().is_some_and(|w| w.may_wet(ctx,area)) { continue; }

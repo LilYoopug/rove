@@ -1739,6 +1739,47 @@ mod checks {
     }
 
     #[test]
+    fn wind_driven_crossings_split_rail_turnarounds() {
+        let (lua,ctx,_) = tests::setup_world(vec![]);
+        world::set_engine_property(&ctx,"ws","FluidForces",
+            json!({"$enum":{"type":"FluidForces","value":1}}),None).unwrap();
+        lua.load(r#"
+            workspace.Gravity=0
+            workspace.AirDensity=.01
+            workspace.GlobalWind=Vector3.new(0,-120,0)
+            local function part(x,y,wind)
+                local p=Instance.new("Part",workspace)
+                p.Position=Vector3.new(x,y,0)
+                p.Size=Vector3.one*.25
+                p.CustomPhysicalProperties=PhysicalProperties.new(.01,0,0)
+                p.EnableFluidForces=wind
+                return p
+            end
+            local base=part(0,50,false)
+            base.Anchored,base.CanCollide=true,false
+            local slider=part(0,50,false)
+            local sail=part(1.5,51.5,true)
+            local rail=Instance.new("PrismaticConstraint",workspace)
+            rail.Attachment0=Instance.new("Attachment",base)
+            rail.Attachment1=Instance.new("Attachment",slider)
+            rail.LimitsEnabled,rail.Restitution=true,1
+            rail.LowerLimit,rail.UpperLimit=-1,1
+            slider.AssemblyLinearVelocity=Vector3.xAxis*120
+            workspace:StepPhysics(1/60)
+            -- The sail crosses the extended path after the slider turns.
+            assert((slider.Position-base.Position).Magnitude<.001,tostring(slider.Position))
+            assert((sail.Position-Vector3.new(1.5,49.5,0)).Magnitude<.001,tostring(sail.Position))
+            slider.CFrame=base.CFrame
+            slider.AssemblyLinearVelocity=Vector3.xAxis*120
+            sail.CFrame=CFrame.new(1,51.2,0)
+            sail.AssemblyLinearVelocity=Vector3.zero
+            workspace:StepPhysics(1/60)
+            -- This time the sail intersects the slider at the stop.
+            assert(sail.Position.Y>49.21,tostring(sail.Position))
+        "#).exec().unwrap();
+    }
+
+    #[test]
     fn adaptive_stepping_resolves_air_loads_before_launch() {
         let (lua,ctx,_) = tests::setup_world(vec![]);
         for (key,value) in [("PhysicsSteppingMethod",2),("FluidForces",1)] {
