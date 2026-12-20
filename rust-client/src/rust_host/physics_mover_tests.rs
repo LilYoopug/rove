@@ -4103,6 +4103,33 @@ fn unrestricted_rails_carry_only_transverse_motion_through_frame_end() {
 }
 
 #[test]
+fn rounded_rope_and_spring_release_into_a_second_catch() {
+    run(r#"
+        p.Anchored = true
+        p.Position = v(16,50,0)
+        local q,b = body(0)
+        for _,kind in {"RopeConstraint","SpringConstraint"} do
+            local j = Instance.new(kind,workspace)
+            j.Attachment0,j.Attachment1 = a,b
+            if kind == "RopeConstraint" then
+                j.Length,j.Restitution = 1.1,0
+            else
+                j.Stiffness,j.Damping = 0,0
+                j.LimitsEnabled,j.MaxLength,j.MinLength = true,1.1,0
+            end
+            q.Position = p.Position + v(1.1,0,0)
+            q.AssemblyLinearVelocity = v(-132,0,132)
+            step()
+            -- Half a frame along the chord to +Z, then one radian of arc.
+            local s,c = math.sin(1),math.cos(1)
+            near(q.Position,p.Position + v(-s,0,c)*1.1,kind.." arc")
+            near(q.AssemblyLinearVelocity,v(-c,0,-s)*132,kind.." tangent")
+            j:Destroy()
+        end
+    "#);
+}
+
+#[test]
 fn rounded_rope_and_spring_stops_catch_initial_motion() {
     run(r#"
         p.Anchored = true

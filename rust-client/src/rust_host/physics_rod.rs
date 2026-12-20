@@ -404,6 +404,11 @@ fn accelerated_stop(delta: [f64;3], velocity: [f64;3], drop: f64, dt: f64,
 }
 
 #[test]
+fn stationary_rope_has_no_crossing_at_a_rounded_radius() {
+    assert!(crossing([1. + f64::EPSILON, 0., 0.], [0.; 3], 1., 1./60.).is_none());
+}
+
+#[test]
 fn diagonal_crossing_uses_first_of_multiple_hits() {
     // At t=1/4 the point is (3,4,0), moving outward through radius 5.
     // At t=1 it is back inside, so endpoint tests alone miss both hits.
@@ -732,8 +737,6 @@ pub(super) struct Impact {
     pub(super) shift: [f64; 3],
 }
 
-// Solve |delta + speed*t| = length for the outward crossing. The
-// rationalized root avoids cancellation when the rope is almost taut.
 // A Vector3 subtraction may leave a nominally taut link just outside
 // its legal range. Only admit errors compatible with the radial component
 // of world-coordinate rounding, capped relative to the link itself.
@@ -751,8 +754,13 @@ pub(super) fn impact(
     if length <= 0. { return None; }
     let (p, _, v, ..) = eval_endpoint(&mc.ep0, bodies);
     let (q, _, u, ..) = eval_endpoint(&mc.ep1, bodies);
+    endpoint_extension(p, q, sub3(u, v), length, restitution, h)
+}
+
+pub(super) fn endpoint_extension(
+    p: [f64; 3], q: [f64; 3], speed: [f64; 3], length: f64, restitution: f64, h: f64,
+) -> Option<Impact> {
     let delta = sub3(q, p);
-    let speed = sub3(u, v);
     let distance = len3(delta);
     if distance > length && rounded_stop(p, q, distance, length) {
         // Predict on the sphere, but validate against the actual free flight.
@@ -765,12 +773,15 @@ pub(super) fn impact(
     extension(delta, speed, length, restitution, h)
 }
 
+// Solve |delta + speed*t| = length for the outward crossing. The
+// rationalized root avoids cancellation when the rope is almost taut.
 fn crossing(delta: [f64; 3], speed: [f64; 3], length: f64, h: f64) -> Option<(f64, f64)> {
     let end = add3(delta, scale3(speed, h));
     let slack = length * length - dot3(delta, delta);
     if slack < -8. * f64::EPSILON * length * length || dot3(end, end) <= length * length { return None; }
     let slack = slack.max(0.);
     let a = dot3(speed, speed);
+    if a == 0. || length <= 0. { return None; }
     let b = dot3(delta, speed);
     let root = (b*b + a*slack).sqrt();
     let outward = root / length;
