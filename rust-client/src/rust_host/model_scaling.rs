@@ -431,7 +431,7 @@ fn force_fields(class: &str) -> Option<Vec<Field>> {
             Field::new("Radius", Scalar),
         ],
         "UniversalConstraint" => scalar(&["Radius"], 1.),
-        "Plane" | "PlaneConstraint" | "NoCollisionConstraint" | "RigidConstraint" | "WeldConstraint" => {
+        "Plane" | "PlaneConstraint" | "NoCollisionConstraint" | "RigidConstraint" => {
             vec![]
         }
         _ => return None,
@@ -468,6 +468,14 @@ fn fields(ctx: &WorldRef, id: &str, root: &str) -> mlua::Result<Vec<Field>> {
             f.push(Field::new("Transform", LocalFrame));
         }
         f
+    } else if class == "WeldConstraint" {
+        // Received hinge motion reconstructs Part1 from this captured
+        // offset. Local welds may only have the parts' current poses.
+        if world::stored_property(ctx, id, "CFrame0").is_some() {
+            vec![Field::new("CFrame0", LocalFrame).required()]
+        } else {
+            vec![]
+        }
     } else if world::is_a(ctx, id, "JointInstance") {
         let mut f = vec![
             Field::new("C0", LocalFrame).required(),

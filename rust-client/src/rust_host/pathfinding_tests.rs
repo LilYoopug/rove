@@ -3067,6 +3067,45 @@ fn received_weld_constraint_parts_read_back_and_join_the_assembly() -> mlua::Res
     .exec()
 }
 
+#[test]
+fn scaled_weld_spacing_survives_received_hinge_motion() -> mlua::Result<()> {
+    let part = |name: &str, x: f64, anchored: bool| json!({
+        "id":name,"name":name,"class_name":"Part","parent":"door","received_creation_complete":true,
+        "properties":{"Anchored":anchored,"Size":{"$vector3":[1,2,1]},
+            "CFrame":{"$cframe":{"position":[x,4,0],"rotation_id":2}}}
+    });
+    let snapshot = json!({"version":1,"sequence":1,"services":{"Workspace":"ws"},"nodes":[
+        {"id":"game","class_name":"DataModel","name":"game","parent":null},
+        {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game"},
+        {"id":"door","class_name":"Model","name":"Door","parent":"ws","received_creation_complete":true,
+            "properties":{"PrimaryPart":{"$ref":"Hinge"}}},
+        part("Hinge",0.,true), part("Leaf",2.5,false),
+        {"id":"link","class_name":"WeldConstraint","name":"Link","parent":"Leaf","received_creation_complete":true,
+            "properties":{"Part0Internal":{"$ref":"Hinge"},"Part1Internal":{"$ref":"Leaf"},"Enabled":true,
+                "CFrame0":{"$cframe":{"position":[2.5,0,0],"rotation_id":2}}}}
+    ]});
+    let world = Rc::new(RefCell::new(World::from_snapshot(&snapshot, None).unwrap()));
+    let lua = Lua::new();
+    let sched = Rc::new(RefCell::new(Scheduler::new()));
+    scheduler::install(&lua, &sched)?;
+    install_bindings(&lua, &world)?;
+    for (seq, scale, rotation) in [(2, 2., 32), (3, 0.5, 2), (4, 1., 32)] {
+        lua.load(format!("workspace.Door:ScaleTo({scale})")).exec()?;
+        super::world::apply_delta_with_lua(&lua, &world, &json!({
+            "version":1,"delta":true,"sequence":seq,"actions":[
+                {"kind":"set","sequence":seq,"id":"Hinge","fields":{
+                    "CFrame":{"$cframe":{"position":[seq,4,0],"rotation_id":rotation}}}}
+            ]
+        }), None)?;
+        lua.load(r#"
+            local d=workspace.Door
+            local expected=d.Hinge.CFrame*Vector3.new(2.5*d:GetScale(),0,0)
+            assert((d.Leaf.Position-expected).Magnitude<.001,tostring(d.Leaf.Position).." vs "..tostring(expected))
+        "#).exec()?;
+    }
+    Ok(())
+}
+
 /// The server opens weird strict dad's door by turning its anchored hinge and
 /// replicates only the hinge. As on Roblox (checked on a server: setting an
 /// anchored part's CFrame carries the parts welded to it, by a WeldConstraint
