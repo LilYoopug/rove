@@ -10162,6 +10162,41 @@ fn stub_property_always_answers(world: &World, class: &str, raw_key: &str, prope
 }
 
 #[inline]
+// Both first-time and cached Luau reads must reconcile received component
+// updates before taking a packed CFrame shortcut. Keep raw storage separate:
+// the geometry resolver itself reads that original frame.
+fn direct_member_value(
+    lua: &Lua,
+    world: &World,
+    id: &str,
+    entry: &world_nodes::NodeEntry,
+    key: &str,
+) -> Option<mlua::Result<Value>> {
+    if key == "CFrame" && entry.server_owned() && class_is_a(entry.class_name(), "BasePart") {
+        let data = entry_local_data(entry);
+        let projected = entry.projected();
+        if data.is_none() && projected.is_some_and(|p| {
+            let raw = p.raw();
+            !raw.has_property("Position") && !raw.has_property("Orientation") && !raw.has_property("Rotation")
+        }) {
+            return try_luau_property_from_stub(lua, world, entry, key);
+        }
+        let independent = |k| super::movement::independent_part_alias(data, projected, k);
+        let split = || {
+            let has = |k| data.is_some_and(|d| d.properties.contains_key(k))
+                || projected.is_some_and(|p| p.raw().has_property(k));
+            !has("CFrame") && has("Position") && (has("Orientation") || has("Rotation"))
+        };
+        if independent("Position") || independent("Orientation") || independent("Rotation") || split() {
+            if let Ok(frame) = super::geometry::current_part_frame(world, id, true) {
+                return Some(super::cframe::new_userdata(lua, frame.to_f32()).map(Value::UserData));
+            }
+        }
+    }
+    try_luau_property_from_stub(lua, world, entry, key)
+}
+
+#[inline]
 fn try_luau_property_from_stub(
     lua: &Lua,
     world: &World,
@@ -10638,7 +10673,7 @@ impl UserData for InstanceHandle {
                             } {
                                 unreachable!()
                             } else if let Some(direct) =
-                                try_luau_property_from_stub(lua, &world, entry, property_key)
+                                direct_member_value(lua, &world, &this.id, entry, property_key)
                             {
                                 return direct;
                             } else {
@@ -10849,7 +10884,7 @@ impl UserData for InstanceHandle {
                             } else if needs_scriptability_check(&world, &class, raw_key, lua) {
                                 PostHook::CheckScriptable
                             } else if let Some(direct) =
-                                try_luau_property_from_stub(lua, &world, entry, property_key)
+                                direct_member_value(lua, &world, &this.id, entry, property_key)
                             {
                                 return direct;
                             } else {
@@ -13073,7 +13108,7 @@ fn fast_member(lua: &Lua, this: &InstanceHandle, raw_key: &mlua::LuaString) -> O
         if !stub_safe && stub_cannot_have_property_entry(&world, entry, class, key, key) {
             return None;
         }
-        if let Some(direct) = try_luau_property_from_stub(lua, &world, entry, key) {
+        if let Some(direct) = direct_member_value(lua, &world, &this.id, entry, key) {
             return Some(direct);
         }
         // A canonical local pose is already decoded. Keep the same alias

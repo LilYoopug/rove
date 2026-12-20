@@ -539,7 +539,7 @@ fn set_part_transform(
     let mut frame = if key == "CFrame" {
         cframe_arg(&value)?
     } else {
-        cframe_from_json_lenient(&property(ctx, id, "CFrame")?)?
+        cframe_from_json_lenient(&pivots::pose_property(ctx, id, "CFrame")?)?
     };
     match key {
         "CFrame" => {}
@@ -1959,7 +1959,7 @@ fn basepart_resize(
     if !next_len.is_finite() || next_len < 0.05 - 1e-5 || next_len > 1.0e6 {
         return Ok(MultiValue::from_vec(vec![Value::Boolean(false)]));
     }
-    let mut cf = cframe_from_json_lenient(&property(ctx, id, "CFrame")?)?;
+    let mut cf = cframe_from_json_lenient(&pivots::pose_property(ctx, id, "CFrame")?)?;
     let world_axis = [
         cf.rotation[axis],
         cf.rotation[3 + axis],
