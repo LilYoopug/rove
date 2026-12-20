@@ -4103,6 +4103,36 @@ fn unrestricted_rails_carry_only_transverse_motion_through_frame_end() {
 }
 
 #[test]
+fn releasing_rope_and_spring_do_not_strike_posts_beyond_the_far_stop() {
+    for kind in ["RopeConstraint", "SpringConstraint"] {
+        for length in [1., 1.1] {
+            run(&format!(r#"
+                p.Anchored = true
+                p.Position = v(16,50,0)
+                local q,b = body(0)
+                local post = body(14.4)
+                q.Size,post.Size = Vector3.one*.2,Vector3.one*.2
+                q.CanCollide,post.CanCollide = true,true
+                local j = Instance.new("{kind}",workspace)
+                j.Attachment0,j.Attachment1 = a,b
+                if j:IsA("RopeConstraint") then
+                    j.Length,j.Restitution = {length},0
+                else
+                    j.Stiffness,j.Damping = 0,0
+                    j.LimitsEnabled,j.MaxLength,j.MinLength = true,{length},0
+                end
+                q.Position = p.Position + v({length},0,0)
+                q.AssemblyLinearVelocity = v(-180,0,0)
+                step()
+                near(post.AssemblyLinearVelocity,Vector3.zero,"{kind} {length} unreachable post")
+                near(q.Position,p.Position - v({length},0,0),"far stop")
+                near(q.AssemblyLinearVelocity,Vector3.zero,"caught")
+            "#));
+        }
+    }
+}
+
+#[test]
 fn rounded_rope_and_spring_release_into_a_second_catch() {
     run(r#"
         p.Anchored = true
