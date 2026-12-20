@@ -17,12 +17,15 @@ pub(super) fn angle(a: &[f64; 9], b: &[f64; 9]) -> f64 {
 
 pub(super) fn axis(a: &[f64; 9], b: &[f64; 9], relative: [f64; 3]) -> [f64; 3] {
     let u = col1(a);
-    let cross = cross3(u, col1(b));
+    let v = col1(b);
+    let cross = cross3(u, v);
     if len3(cross) > 1e-10 {
         return normalize3(cross);
     }
-    // At alignment, damp the swing but leave spin around the common axis free.
-    let swing = sub3(relative, scale3(u, dot3(relative, u)));
+    // At either pole, use the limiting direction of u × v as the
+    // attachments start moving: u × (relative × v). Opposing axes
+    // approach alignment under either swing, so the angle rate is negative.
+    let swing = cross3(u, cross3(relative, v));
     if len3(swing) > 1e-10 {
         normalize3(swing)
     } else {
