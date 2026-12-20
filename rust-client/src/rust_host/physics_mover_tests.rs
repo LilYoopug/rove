@@ -2060,6 +2060,38 @@ fn upright_cylinder_pivots_on_diagonal_conveyor() {
 }
 
 #[test]
+fn capsule_conveyor_preserves_axial_traction_across_seams() {
+    run(r#"
+        workspace.Gravity=120
+        local props=PhysicalProperties.new(1,.5,0)
+        for _,tiles in {1,2} do
+            local floors={}
+            for i=1,tiles do
+                local floor=body(0)
+                floor.Size=v(40/tiles,2,40)
+                floor.Position=v((i-.5)*40/tiles-20,48,0)
+                floor.Anchored,floor.CanCollide=true,true
+                floor.CustomPhysicalProperties=props
+                floor.AssemblyLinearVelocity=v(.12,0,.3)
+                table.insert(floors,floor)
+            end
+            local cap=body(0)
+            cap.Shape=Enum.PartType.Capsule
+            cap.Size=v(2,6,2)
+            cap.CFrame=CFrame.new(cap.Position)*CFrame.Angles(0,0,math.pi/2)
+            cap.CustomPhysicalProperties=props
+            cap.CanCollide=true
+            workspace:StepPhysics(1/240,{cap})
+            local roll=.3*38/118
+            near(cap.AssemblyLinearVelocity,v(.12,0,roll),"capsule traction "..tiles)
+            near(cap.AssemblyAngularVelocity,v(roll-.3,0,0),"capsule roll "..tiles)
+            cap:Destroy()
+            for _,floor in floors do floor:Destroy() end
+        end
+    "#)
+}
+
+#[test]
 fn cylinder_conveyor_balances_axial_force_and_rolls_across_the_axle() {
     run(r#"
         workspace.Gravity=120

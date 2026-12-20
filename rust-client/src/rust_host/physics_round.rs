@@ -42,7 +42,7 @@ pub(super) fn contact(
 // For a circular capsule parallel to a box face, clip the contact line
 // to the face itself. A convex sweep may return an arbitrary point along
 // the barrel, introducing a tiny closing velocity during pure axial spin.
-fn capsule_face(cap:&geometry::PosedPrimitive, block:&geometry::PosedPrimitive)
+pub(super) fn capsule_face(cap:&geometry::PosedPrimitive, block:&geometry::PosedPrimitive)
     -> Option<(summaries::Face,f64)> {
     let r = cap.size[0]*0.5;
     if cap.size[2]!=cap.size[0] || cap.size[1]<cap.size[0] {return None;}
@@ -54,7 +54,8 @@ fn capsule_face(cap:&geometry::PosedPrimitive, block:&geometry::PosedPrimitive)
     let half = scale3(block.size,0.5);
     for i in 0..3 {
         let gap = delta[i].abs()-half[i];
-        if gap<0. || gap>r+1e-7 || dir[i].abs()*span>1e-10 {continue;}
+        // A quarter turn stored as f32 leaves a small axial projection.
+        if gap<0. || gap>r+1e-7 || dir[i].abs()*span>1e-7 {continue;}
         let (mut lo,mut hi) = (-span,span);
         for k in [(i+1)%3,(i+2)%3] {
             if dir[k].abs()<1e-12 {
@@ -3237,22 +3238,32 @@ pub(super) fn rim_tip(n:[f64;3], slip:[f64;3], height:f64, radius:f64,
     Some((add3(scale3(dir,drag),scale3(n,radius*rate)),scale3(cross3(dir,n),rate)))
 }
 
-// A supported cylinder can shift normal pressure along its axle, or
+fn roller_axis(body: &SimulatedAssembly) -> Option<[f64; 3]> {
+    let [x, y, z] = body.half_size;
+    match body.shape {
+        2 => Some(col0(&body.rot)),
+        5 if x == z && y > x => Some(col1(&body.rot)),
+        _ => None,
+    }
+}
+
+// A supported roller can shift normal pressure along its axle, or
 // across its entire end cap. Only transverse slip rolls a drum. Return
 // the usual point response to the caller when pressure would leave the rim.
-fn cylinder_traction(
+fn roller_traction(
     body:&SimulatedAssembly, face:summaries::Face, local:&ContactArm,
     tangent:[f64;3], impulse:f64, budget:f64,
 ) -> Option<([f64;3],[f64;3])> {
-    if body.shape!=2 || body.compound() || body.local_mesh.is_some() || impulse<=0. {
+    if body.compound() || body.local_mesh.is_some() || impulse<=0. {
         return None;
     }
     let n = face.normal;
-    let axle = col0(&body.rot);
+    let axle = roller_axis(body)?;
     let height = -dot3(local.arm,n);
     if height<=0. || len3(cross3(local.arm,n))>1e-6 { return None; }
     let cap = face.area>0.;
     let (balanced,rolling,extent) = if cap {
+        if body.shape != 2 { return None; }
         let radius = body.half_size[1].min(body.half_size[2]);
         if len3(cross3(axle,n))>1e-7 || len3(cross3(body.ang_vel,n))>1e-7
             || face.area < std::f64::consts::PI*radius*radius*(1.-1e-6) { return None; }
@@ -3379,12 +3390,11 @@ pub(super) fn fixed_impulse(
         && (body.shape == 2 || colliders.get(first.1).shape & 7 == 2
             || body.members.iter().any(|m| m.can_collide && m.shape == 2)
             || ties.iter().any(|&(_, i, _)| colliders.get(i).shape & 7 == 2));
-    // A continuous cylinder contact split at tile boundaries has no
+    // A continuous roller contact split at tile boundaries has no
     // additional pressure points at the seams. Keep the rim solver for
     // gaps, overhangs, tipping, independent rollers and mixed materials.
-    let uniform_line = if body.shape==2 && !body.compound() && !ties.is_empty()
-        && first.2.length>1e-7 && first.2.area==0. {
-        let axis = col0(&body.rot);
+    let uniform_line = if let Some(axis) = roller_axis(body).filter(|_| !body.compound()
+        && !ties.is_empty() && first.2.length>1e-7 && first.2.area==0.) {
         let n = first.2.normal;
         let center = body.center();
         let mut spans = Vec::with_capacity(ties.len()+1);
@@ -3513,10 +3523,10 @@ pub(super) fn fixed_impulse(
         let tangent = sub3(slip, scale3(n, dot3(slip, n)));
         let speed = len3(tangent);
         let mut drag = 0.;
-        let cylinder = if share==1. && speed>1e-7 {
-            cylinder_traction(body,face,&local,tangent,impulse,budget)
+        let roller = if share==1. && speed>1e-7 {
+            roller_traction(body,face,&local,tangent,impulse,budget)
         } else { None };
-        if let Some((push,turn)) = cylinder {
+        if let Some((push,turn)) = roller {
             if dot3(push,n)>1e-8*body.mass {
                 body.grounded = false;
                 body.floor_index = None;
