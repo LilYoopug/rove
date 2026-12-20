@@ -12,6 +12,7 @@ const LINEAR_DRAG: f64 = 10.;
 fn extents(shape: u8, rot: &[f64; 9], half: [f64; 3]) -> [f64; 3] {
     match shape {
         0 => half,
+        5 => std::array::from_fn(|i| capsule_support(half, [rot[3*i],rot[3*i+1],rot[3*i+2]])),
         // Spin about the cylinder's local X axis cannot change its rim.
         2 => std::array::from_fn(|i| {
             let axis = rot[3 * i];
@@ -62,7 +63,7 @@ fn sample_part(
     // f32. Snap only cardinal frames, before computing either bounds or
     // clipping planes, so a voxel face coincides in both calculations.
     let cardinal;
-    let rot = if matches!(shape, 1 | 3 | 4)
+    let rot = if matches!(shape, 1 | 3 | 4 | 5)
         && rot.iter().all(|v| (v - v.round()).abs() < 1e-7)
         && rot.iter().any(|v| *v != v.round())
     {
@@ -76,7 +77,7 @@ fn sample_part(
         (0..3).find(|&i| (rot[3*i].abs() - 1.).abs() < 1e-12
             && (0..3).all(|j| j == i || rot[3*j].abs() < 1e-7))
     } else { None };
-    let oriented = ((shape == 2 && cylinder_axis.is_none()) || matches!(shape, 3 | 4) || (shape == 1
+    let oriented = ((shape == 2 && cylinder_axis.is_none()) || matches!(shape, 3 | 4 | 5) || (shape == 1
         && rot.iter().any(|v| v.abs() > 1e-7 && v.abs() < 1.-1e-7)
         && !geometry::assembly_inertia::is_mesh(ctx, id))).then_some((pos, *rot, half, shape));
     let mesh = (shape == 1 && oriented.is_none() && geometry::assembly_inertia::is_mesh(ctx, id))
@@ -85,7 +86,7 @@ fn sample_part(
     let mut wet = water::sample_bounds(ctx, terrain, bounds.min, bounds.max, sensor,
         sphere.then_some((pos, half[0])), cylinder_axis, oriented, mesh,
         spin.as_ref().map(|s| s.world),
-        (mesh.is_none() && matches!(shape,1..=4)).then_some(&cut));
+        (mesh.is_none() && matches!(shape,1..=5)).then_some(&cut));
     if sensor || wet.fraction <= 0. || sphere || wet.shape_clipped { return wet; }
     if wet.fraction >= 1. || flat_surface(&wet, pos, ext[1]) {
         plane_cut(ctx, id, shape, &mut wet, pos, rot, half, ext[1], spin);
@@ -128,6 +129,7 @@ fn support(shape: u8, rot: &[f64;9], half: [f64;3], dir: [f64;3]) -> f64 {
         2 => x.abs()+y.hypot(z),
         3 => x.abs()+(z.abs()-y).max(y+z),
         4 => (x.abs()+z.abs()-y).max(x+y-z),
+        5 => capsule_support(half,local),
         _ => x.abs()+y.abs()+z.abs(),
     }
 }
@@ -181,6 +183,7 @@ fn shore_cut(shape: u8, rot: &[f64;9], half: [f64;3], pos: [f64;3], top: f64,
         1 if !full => box_cap(&mut wet,[0.;3],&basis,half,extent),
         2 if !full => cylinder_cap(&mut wet,[0.;3],&basis,half,extent),
         3 | 4 => wedge::apply(&mut wet,shape,[0.;3],&basis,half,extent),
+        5 if !full => capsule_cap(&mut wet,[0.;3],&basis,half,height),
         _ => {}
     }
     wet.center = add3(pos,mul_mat_vec(&transpose_mat(&frame),wet.center));
@@ -204,6 +207,8 @@ fn plane_cut(
             box_cap(wet, pos, rot, half, extent);
         } else if shape == 2 {
             cylinder_cap(wet, pos, rot, half, extent);
+        } else if shape == 5 {
+            capsule_cap(wet, pos, rot, half, (2.*wet.fraction-1.)*extent);
         }
     }
 }
@@ -331,6 +336,15 @@ fn disk(t: f64) -> [f64; 3] {
     [area, first, (area + 3. * t * first) * 0.25]
 }
 
+const DISK_GAUSS: [(f64,f64);6] = [
+    (0.125233408511469, 0.249147045813403),
+    (0.367831498998180, 0.233492536538355),
+    (0.587317954286617, 0.203167426723066),
+    (0.769902674194305, 0.160078328543346),
+    (0.904117256370475, 0.106939325995318),
+    (0.981560634246719, 0.047175336386512),
+];
+
 // Normalized axial/radial first and second moments, volume and its
 // derivative with respect to water height. The fully wet strip is analytic.
 fn cylinder_strip(a: f64, b: f64, height: f64) -> [f64; 7] {
@@ -343,14 +357,7 @@ fn cylinder_strip(a: f64, b: f64, height: f64) -> [f64; 7] {
     // cancellation of large polynomial terms for near-horizontal axes.
     let mid = (low.asin() + high.asin()) * 0.5;
     let span = (high.asin() - low.asin()) * 0.5;
-    for (node, weight) in [
-        (0.125233408511469, 0.249147045813403),
-        (0.367831498998180, 0.233492536538355),
-        (0.587317954286617, 0.203167426723066),
-        (0.769902674194305, 0.160078328543346),
-        (0.904117256370475, 0.106939325995318),
-        (0.981560634246719, 0.047175336386512),
-    ] {
+    for (node, weight) in DISK_GAUSS {
         for angle in [mid - span * node, mid + span * node] {
             let (t, chord) = angle.sin_cos();
             let q = (0.5 + (height - b*t) / (2.*a)).clamp(0., 1.);
@@ -367,6 +374,121 @@ fn cylinder_strip(a: f64, b: f64, height: f64) -> [f64; 7] {
         }
     }
     sums
+}
+
+fn capsule_support(h:[f64;3], n:[f64;3]) -> f64 {
+    let (r,s) = geometry::part_mass_properties::capsule_dimensions(scale3(h,2.));
+    s*n[1].abs() + len3([h[0]*n[0],r*n[1],h[2]*n[2]])
+}
+
+fn capsule_cap(wet:&mut water::Immersion, pos:[f64;3], rot:&[f64;9], half:[f64;3], height:f64) {
+    let n = [rot[3],rot[4],rot[5]];
+    let cut = capsule_slice(half,n,height,None);
+    wet.fraction = cut.fraction;
+    wet.gradient = cut.gradient;
+    wet.center = add3(pos,mul_mat_vec(rot,cut.center));
+    wet.clip_plane = Some((n,height));
+}
+
+// Slice the elliptical barrel and both end caps perpendicular to local Y.
+// Work in unit disk coordinates; the common pi*half.x*half.z cancels.
+fn capsule_slice(h:[f64;3], n:[f64;3], height:f64, omega:Option<[f64;3]>) -> water::Immersion {
+    let (r,s) = geometry::part_mass_properties::capsule_dimensions(scale3(h,2.));
+    let total = 2.*s + 4.*r/3.;
+    let (a,b) = (n[1],(h[0]*n[0]).hypot(h[2]*n[2]));
+    let (u,v) = if b>0. { (h[0]*n[0]/b,h[2]*n[2]/b) } else { (1.,0.) };
+    let radial = [u*h[0],0.,v*h[2]];
+    let across = [-v*h[0],0.,u*h[2]];
+    let mut volume = 0.;
+    let mut slope = 0.;
+    let mut moment = [0.;3];
+    let mut load = [0.;3];
+    let radius2 = |y:f64| (1.-((y.abs()-s).max(0.)/r).powi(2)).max(0.);
+    // Split at every transition from dry to partially or completely wet.
+    // On each cap solve (height-a*y)^2 = b^2*(1-((y-end)/r)^2).
+    let mut cuts = [-h[1],-s,s,h[1],0.,0.,0.,0.,0.,0.];
+    let mut count = 4;
+    if a != 0. {
+        for y in [(height-b)/a,(height+b)/a] {
+            if y.abs()<s { cuts[count]=y; count+=1; }
+        }
+    }
+    let d = (a*r).powi(2)+b*b;
+    for sign in [-1.,1.] {
+        let k = height-sign*s*a;
+        if k*k>d { continue; }
+        let root = b*(d-k*k).sqrt();
+        for z in [(k*a*r-root)/d,(k*a*r+root)/d] {
+            if sign*z>0. && z.abs()<1. { cuts[count]=sign*s+r*z; count+=1; }
+        }
+    }
+    cuts[..count].sort_unstable_by(f64::total_cmp);
+    if b==0. { slope = radius2(height/a)/a.abs(); }
+    for pair in cuts[..count].windows(2) {
+        let half = (pair[1]-pair[0])*0.5;
+        let mid = pair[0]+half;
+        if half<=0. || height-a*mid <= -b*radius2(mid).sqrt() { continue; }
+        let full = height-a*mid >= b*radius2(mid).sqrt();
+        // Full sections are polynomial through degree four. For a clipped
+        // section use a cubic change of variable to smooth rim tangencies.
+        let nodes:&[(f64,f64)] = if full { &[(0.,4./9.),(0.7745966692414834,5./9.)] }
+            else { &DISK_GAUSS };
+        for &(node,weight) in nodes {
+            let delta = half*if full {node} else {node*(1.5-0.5*node*node)};
+            let w = half*weight*if full {1.} else {1.5*(1.-node*node)};
+            for y in [mid-delta,mid+delta] {
+                let rr = radius2(y);
+                let rho = rr.sqrt();
+                let t = if full {1.} else {((height-a*y)/(b*rho)).clamp(-1.,1.)};
+                let [area,first,second] = disk(t);
+                if !full { slope += w*2.*rho*(1.-t*t).sqrt()/(std::f64::consts::PI*b); }
+                let mass = w*rr*area;
+                let base = [0.,y,0.];
+                let offset = scale3(radial,w*rr*rho*first);
+                let m = add3(scale3(base,mass),offset);
+                volume += mass;
+                moment = add3(moment,m);
+                if let Some(spin) = omega {
+                    let inertia = |x,y| cross3(x,cross3(spin,y));
+                    let radial_load = add3(scale3(inertia(radial,radial),second),
+                        scale3(inertia(across,across),(area-second)/3.));
+                    load = add3(load,add3(scale3(radial_load,w*rr*rr),
+                        add3(inertia(base,m),inertia(offset,base))));
+                }
+            }
+        }
+    }
+    if volume<=0. { return Default::default(); }
+    let center = scale3(moment,volume.recip());
+    water::Immersion {
+        fraction:(volume/total).min(1.),center,gradient:slope/total,
+        spin_load:omega.map(|w|sub3(scale3(load,volume.recip()),cross3(center,cross3(w,center)))),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn capsule_waterline_volume_gradient_and_spin() {
+    let h = [1.,3.,1.];
+    let up = [0.,1.,0.];
+    let wet = owned_shore_cut(5,&IDENTITY_ROT,h,[0.;3],up,-2.,Some(up));
+    assert!((wet.fraction-0.125).abs()<1e-10);
+    assert!((wet.gradient-3./16.).abs()<1e-10);
+    assert!((wet.center[1]+2.375).abs()<1e-10);
+    assert!((wet.spin_load.unwrap()[1]-0.4).abs()<1e-10);
+    for h in [h,[2.,3.,1.],[2.,1.,3.]] {
+        let spin = [1.,-2.,0.5];
+        let full = wet_spin(5,h,&IDENTITY_ROT,[0.;3],&water::Immersion {fraction:1.,..Default::default()},spin);
+        for n in [up,[1.,0.,0.],normalize3([1.,-3.,2.])] {
+            let half = capsule_slice(h,n,0.,Some(spin));
+            assert!((half.fraction-0.5).abs()<1e-8);
+            let load = add3(half.spin_load.unwrap(),cross3(half.center,cross3(spin,half.center)));
+            assert!(len3(sub3(load,full))<1e-7,"{h:?} {n:?} {load:?} {full:?}");
+            let f = |y| capsule_slice(h,n,y,None).fraction;
+            let derivative = (f(0.0001)-f(-0.0001))/0.0002;
+            assert!((derivative-half.gradient).abs()<1e-6,"{derivative} vs {}",half.gradient);
+        }
+    }
 }
 
 fn cylinder_cap(
@@ -1035,6 +1157,9 @@ fn wet_spin(
         return scale3(omega, 0.4 * r2 * wet.fraction.cbrt().powi(2));
     }
     if let Some((normal, height)) = wet.clip_plane {
+        if shape == 5 {
+            return capsule_slice(half,normal,height,Some(omega)).spin_load.unwrap_or_default();
+        }
         if shape == 2 {
             return cylinder_spin(half, normal, height, wet.fraction, omega);
         }

@@ -4,6 +4,7 @@ use super::*;
 mod sphere;
 mod box_cut;
 mod tilted;
+mod capsule;
 mod large;
 mod union;
 
@@ -526,6 +527,7 @@ impl PoolMesh {
 
     fn body_extents(shape:u8,axes:[Vector;3],half:Vector)->Vector {
         match shape {
+            5=>capsule::extents(axes,half),
             0=>half,
             2=>std::array::from_fn(|i| half[0]*axes[0][i].abs()
                 +half[1]*axes[0][(i+1)%3].hypot(axes[0][(i+2)%3])),
@@ -1772,6 +1774,7 @@ pub(crate) fn received_with_limits(grid:&crate::save_game::terrain::Liquid, shap
     // The fallback grid must not rotate or grow with a sphere's spin
     // or a cylinder's roll. Project the disk perpendicular to its axis.
     let ext:[f64;3]=match shape {
+        5=>capsule::extents(axes,half),
         0=>half,
         2=>std::array::from_fn(|i| half[0]*axes[0][i].abs()
             + half[1]*axes[0][(i+1)%3].hypot(axes[0][(i+2)%3])),
@@ -1795,6 +1798,7 @@ pub(crate) fn received_with_limits(grid:&crate::save_game::terrain::Liquid, shap
     let add=|ball:&mut sphere::Cut,drum:&mut CylinderCut,poly:&mut box_cut::Cut,a,b| {
         match shape {
             0=>ball.add(center,half[0],a,b,1.),
+            5=>capsule::add(drum,body,a,b,1.),
             1 if aligned=>poly.add_aligned(center,ext,a,b,1.),
             2=>if let Some((axis,span))=disk {
                 drum.add(axis,center,span,a,b,1.);
@@ -1825,7 +1829,7 @@ pub(crate) fn received_with_limits(grid:&crate::save_game::terrain::Liquid, shap
         {
             return match shape {
                 0=>ball.finish(center,half[0]),
-                2=>drum.finish(center),
+                2|5=>drum.finish(center),
                 _=>poly.finish(body),
             };
         }
@@ -1890,7 +1894,7 @@ pub(crate) fn received_with_limits(grid:&crate::save_game::terrain::Liquid, shap
     }
     match shape {
         0=>ball.finish(center,half[0]),
-        2=>drum.finish(center),
+        2|5=>drum.finish(center),
         _=>poly.finish(body),
     }
 }
@@ -2121,7 +2125,7 @@ pub(crate) fn combined_sample(ctx:&WorldRef,pools:&[std::sync::Arc<str>],part:Op
             && (0..3).all(|j|i==j || frame[3*j].abs()<1e-7)) {
             for j in 0..3 {frame[3*j]=if i==j {frame[3*j].signum()} else {0.};}
         }
-    } else if matches!(shape,1|3|4) && frame.iter().all(|v|(v-v.round()).abs()<1e-7) {
+    } else if matches!(shape,1|3|4|5) && frame.iter().all(|v|(v-v.round()).abs()<1e-7) {
         frame=frame.map(f64::round);
     }
     let rot=&frame;
@@ -2909,6 +2913,11 @@ fn clip_oriented(
     omega: Option<Vector>,
     visit: impl FnOnce(&mut dyn FnMut(Vector, Vector, f64)),
 ) -> Immersion {
+    if body.shape == 5 {
+        let mut cut = CylinderCut { omega, ..Default::default() };
+        visit(&mut |a,b,sign| capsule::add(&mut cut,body,a,b,sign));
+        return cut.finish(body.center);
+    }
     if body.shape == 2 {
         let mut cut = CylinderCut { omega, ..Default::default() };
         // Axial sections have no side chord at a vertical waterline.
@@ -3233,7 +3242,7 @@ fn sampled_cylinder_clips_radial_corners_on_each_axis() {
 #[test]
 fn sampled_oriented_parts_ignore_empty_corners_and_track_wet_spin() {
     let c = std::f64::consts::FRAC_1_SQRT_2;
-    for shape in 1..=4 {
+    for shape in 1..=5 {
         let body = box_cut::Bounds {
             center: [0.; 3], half: [c, c, 1.],
             axes: [[c,c,0.],[-c,c,0.],[0.,0.,1.]], shape,

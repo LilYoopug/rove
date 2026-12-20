@@ -291,7 +291,7 @@ fn integrate_shell(pool:&PoolMesh, center:V, axis:V, h:f64, r:f64, omega:Option<
     Some(wet)
 }
 
-const GAUSS: [(f64,f64);5] = [
+pub(super) const GAUSS: [(f64,f64);5] = [
     (0.1488743389816312, 0.2955242247147529),
     (0.4333953941292472, 0.2692667193099963),
     (0.6794095682990244, 0.2190863625159820),
