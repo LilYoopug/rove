@@ -4103,6 +4103,46 @@ fn unrestricted_rails_carry_only_transverse_motion_through_frame_end() {
 }
 
 #[test]
+fn adaptive_stepping_tracks_velocity_reactions_on_lighter_bodies() {
+    let (lua,ctx,_) = tests::setup_world(Vec::new());
+    world::set_engine_property(&ctx,"ws","PhysicsSteppingMethod",
+        serde_json::json!({"$enum":{"type":"PhysicsSteppingMethod","value":2}}),None).unwrap();
+    lua.load(r#"
+        workspace.Gravity = 144
+        for _,kind in {"LinearVelocity","AngularVelocity"} do
+            for _,reaction in {false,true} do
+                local p,q = Instance.new("Part",workspace),Instance.new("Part",workspace)
+                p.Size,q.Size = Vector3.one*2,Vector3.one
+                p.CanCollide,q.CanCollide = false,false
+                p.Position,q.Position = Vector3.new(0,50,0),Vector3.new(100,50,0)
+                local d = Instance.new(kind,p)
+                d.Attachment0,d.Attachment1 = Instance.new("Attachment",p),Instance.new("Attachment",q)
+                d.RelativeTo = Enum.ActuatorRelativeTo.Attachment1
+                local cap = q:GetMass()*180*60
+                if kind == "LinearVelocity" then
+                    d.VelocityConstraintMode = Enum.VelocityConstraintMode.Line
+                    d.LineDirection,d.LineVelocity = Vector3.xAxis,500
+                    d.ForceLimitsEnabled,d.MaxForce = true,cap
+                    d.ReactionForceEnabled = reaction
+                else
+                    d.AngularVelocity,d.MaxTorque = Vector3.yAxis*500,cap/6
+                    d.ReactionTorqueEnabled = reaction
+                end
+                workspace:StepPhysics(1/60)
+                local height = if reaction then 49.975 else 49.96
+                for _,part in {p,q} do
+                    assert(math.abs(part.Position.Y-height)<.0001,kind.." "..tostring(reaction).." "..part.Position.Y)
+                end
+                local speed = if kind=="LinearVelocity" then q.AssemblyLinearVelocity.X else q.AssemblyAngularVelocity.Y
+                assert(math.abs(speed+(if reaction then 180 else 0))<.001,tostring(speed))
+                p:Destroy()
+                q:Destroy()
+            end
+        end
+    "#).exec().unwrap();
+}
+
+#[test]
 fn adaptive_stepping_keeps_light_alignment_reaction_on_the_drive_clock() {
     let (lua,ctx,_) = tests::setup_world(Vec::new());
     world::set_engine_property(&ctx,"ws","PhysicsSteppingMethod",

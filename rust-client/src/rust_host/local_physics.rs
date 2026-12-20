@@ -294,10 +294,20 @@ fn motion_bucket(bodies: &[SimulatedAssembly], i: usize, gravity: f64) -> usize 
                 MoverSpec::Torque { torque: t, frame } => {
                     torque = add3(torque, mul_mat_vec(&frame.basis(&body.rot), *t));
                 }
-                MoverSpec::LinearVelocity(_) | MoverSpec::BodyVelocity { .. } | MoverSpec::BodyPosition(_) => {
+                MoverSpec::LinearVelocity(drive) => {
+                    if let Some((other, impulse)) = drive.preview_impulse(bodies, i, 1. / DEFAULT_STEP_HZ, false) {
+                        let speed = add3(body.lin_vel, scale3(impulse, body.mass.recip()));
+                        demand = demand.max(dot3(speed, speed) / (width * width));
+                        if let Some(j) = other {
+                            let b = &bodies[j];
+                            let speed = sub3(b.lin_vel, scale3(impulse, b.mass.recip()));
+                            demand = demand.max(dot3(speed, speed) / motion_width(b).powi(2));
+                        }
+                    }
+                }
+                MoverSpec::BodyVelocity { .. } | MoverSpec::BodyPosition(_) => {
                     let h = 1. / DEFAULT_STEP_HZ;
                     let speed = match mover {
-                        MoverSpec::LinearVelocity(drive) => drive.preview_linear(body, h),
                         MoverSpec::BodyVelocity { velocity, max_force, p } =>
                             velocity::legacy_linear(body, *velocity, *max_force, *p, h),
                         MoverSpec::BodyPosition(servo) => {
@@ -309,13 +319,8 @@ fn motion_bucket(bodies: &[SimulatedAssembly], i: usize, gravity: f64) -> usize 
                     };
                     demand = demand.max(dot3(speed, speed) / (width * width));
                 }
-                MoverSpec::AngularVelocity(_) | MoverSpec::BodyAngularVelocity { .. } | MoverSpec::BodyGyro { .. } => {
-                    let h = 1. / DEFAULT_STEP_HZ;
-                    let spin = if let MoverSpec::AngularVelocity(drive) = mover {
-                        drive.preview_angular(body, h)
-                    } else {
-                        velocity::legacy_spin(body, mover, h)
-                    };
+                MoverSpec::BodyAngularVelocity { .. } | MoverSpec::BodyGyro { .. } => {
+                    let spin = velocity::legacy_spin(body, mover, 1. / DEFAULT_STEP_HZ);
                     demand = demand.max(dot3(spin, spin));
                 }
                 MoverSpec::AlignPosition(drive) => {
@@ -329,8 +334,14 @@ fn motion_bucket(bodies: &[SimulatedAssembly], i: usize, gravity: f64) -> usize 
                         });
                     }
                 }
-                MoverSpec::AlignOrientation(drive) => {
-                    if let Some((other, impulse)) = drive.impulse(bodies, i, 1. / DEFAULT_STEP_HZ) {
+                MoverSpec::AlignOrientation(_) | MoverSpec::AngularVelocity(_) => {
+                    let h = 1. / DEFAULT_STEP_HZ;
+                    let preview = match mover {
+                        MoverSpec::AlignOrientation(drive) => drive.impulse(bodies, i, h),
+                        MoverSpec::AngularVelocity(drive) => drive.preview_impulse(bodies, i, h, true),
+                        _ => unreachable!(),
+                    };
+                    if let Some((other, impulse)) = preview {
                         let spin = add3(body.ang_vel, body.spin(impulse));
                         demand = demand.max(dot3(spin, spin));
                         if let Some(j) = other {
