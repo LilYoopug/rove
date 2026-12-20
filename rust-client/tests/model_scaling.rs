@@ -321,6 +321,48 @@ fn linear_velocity_scales_but_angular_velocity_and_world_targets_do_not() {
 "#);
 }
 #[test]
+fn received_attachment_scaling_preserves_split_and_unknown_rotation() {
+    let mut runtime = Runtime::new(json!({"version":1,"sequence":1,"services":{"Workspace":"ws"},"nodes":[
+        {"id":"ws","class_name":"Workspace","name":"Workspace","parent":null,"properties":{}},
+        {"id":"m","class_name":"Model","name":"Received","parent":"ws","server_owned":true,
+         "properties":{"Scale":1,"PrimaryPart":null,"WorldPivot":{"$cframe":{"position":[0,0,0],"rotation_id":2}}}},
+        {"id":"p","class_name":"Part","name":"Part","parent":"m","server_owned":true,
+         "properties":{"Size":{"$vector3":[2,2,2]},"CFrame":{"$cframe":{"position":[4,0,0],"rotation_id":2}}}},
+        {"id":"a","class_name":"Attachment","name":"Split","parent":"p","server_owned":true,
+         "properties":{"Position":{"$vector3":[1,2,3]},"Orientation":{"$vector3":[0,90,0]}}},
+        {"id":"b","class_name":"Attachment","name":"Partial","parent":"p","server_owned":true,
+         "properties":{"Position":{"$vector3":[-1,2,0]}}}
+    ]}),32).unwrap();
+    execute(&mut runtime,r#"
+        local m=workspace.Received
+        local a,b=m.Part.Split,m.Part.Partial
+        local before=a.CFrame
+        assert(not pcall(function() return b.Orientation end))
+        for _,factor in {2,0.5,1} do
+            m:ScaleTo(factor)
+            assert(a.Position==Vector3.new(1,2,3)*factor)
+            assert(a.CFrame.Rotation==before.Rotation)
+            assert(b.Position==Vector3.new(-1,2,0)*factor)
+            assert(not pcall(function() return b.Orientation end))
+        end
+        assert(a.CFrame==before)
+    "#);
+    let receipt = runtime.call(json!({"op":"update","delta":{"version":1,"delta":true,"sequence":2,
+        "actions":[{"kind":"set","sequence":2,"id":"b","fields":{"Orientation":{"$vector3":[0,90,0]}}}]}})).unwrap();
+    assert_eq!(receipt["ok"],true,"{receipt}");
+    execute(&mut runtime,r#"
+        local m=workspace.Received
+        local b=m.Part.Partial
+        local rotation=m.Part.Split.CFrame.Rotation
+        for _,factor in {3,1} do
+            m:ScaleTo(factor)
+            assert(b.Position==Vector3.new(-1,2,0)*factor)
+            assert(b.CFrame.Rotation==rotation)
+        end
+    "#);
+}
+
+#[test]
 fn received_unknown_scale_or_missing_geometry_remains_unavailable() {
     for known in [false, true] {
         let mut properties = json!({"PrimaryPart":null,"Archivable":true,"WorldPivot":{"$cframe":{"position":[0,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}}});
