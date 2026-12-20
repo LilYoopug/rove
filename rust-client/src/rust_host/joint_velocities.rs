@@ -97,6 +97,7 @@ fn ancestry(ctx: &WorldRef, graph: &joint_graph::Graph, joints: &[Joint]) -> tar
         if depth >= 62 || !seen.insert(part.clone()) { continue; }
         if w.nodes.class_name(&part) == Some("Bone") {
             if let Some(parent) = w.nodes.live_parent(&part) {
+                let parent = bone_parent(ctx, parent, |_| {});
                 endpoints.push((Rc::from(part.as_str()), parent.clone(), part));
                 queue.push_back((parent, depth+1));
             }

@@ -3141,7 +3141,8 @@ fn detached_motor_velocity_resolves_bone_and_body_constraint_ancestors() {
         local function branch(name)
             local side=Instance.new("Part",rig)
             side.Name=name
-            local driver=Instance.new("Bone",side)
+            local mount=Instance.new("Attachment",side)
+            local driver=Instance.new("Bone",mount)
             driver.Name="Driver"
             local hand=Instance.new("Part",rig)
             hand.Name="Hand"
@@ -4174,6 +4175,58 @@ fn ik_constraint_follows_bone_and_reads_live_socket_offsets() {
     movement::flush_joint_poses(&lua, &ctx).unwrap();
     lua.load("assert((hand.Position-goal.Position).Magnitude<.001,tostring(hand.Position))")
         .exec().unwrap();
+}
+
+#[test]
+fn bone_chain_folds_static_attachment_offsets_and_refreshes_after_reparenting() {
+    let (lua,ctx)=setup();
+    lua.load(IK_RIG).exec().unwrap();
+    lua.load(r#"
+        mount=Instance.new("Attachment",bone)
+        mount.CFrame=CFrame.new(0,.5,0)
+        spacer=Instance.new("Attachment",mount)
+        spacer.CFrame=CFrame.new(0,.25,0)
+        finger=Instance.new("Bone",spacer)
+        finger.Name="Finger"
+        finger.CFrame=CFrame.new(0,1.25,0)
+        nail=Instance.new("Bone",finger)
+        nail.CFrame=CFrame.new(0,2,0)
+        ik.ChainRoot=bone
+        ik.EndEffector=nail
+        ik.Enabled=false
+        assert(ik:GetChainCount()==2 and ik:GetChainLength()==4,tostring(ik:GetChainCount()))
+    "#).exec().unwrap();
+    let mut data=clip(2.);
+    for frame in data["keyframes"].as_array_mut().unwrap() {
+        frame["poses"]=json!([pose(&["Bone","Finger"],1.)]);
+    }
+    complete(&lua,"test",data);
+    lua.load("track:Play(0)").exec().unwrap();
+    step(&lua,&ctx,0.1);
+    lua.load(r#"
+        assert(track:GetTargetInstance("Finger")==finger and finger.Transform.X==1)
+        mount.Parent=arm
+        assert(ik:GetChainCount()==0)
+    "#).exec().unwrap();
+    step(&lua,&ctx,0.1);
+    lua.load("assert(finger.Transform.X==0);mount.Parent=bone;mount.CFrame=CFrame.new(0,1.5,0)").exec().unwrap();
+    step(&lua,&ctx,0.1);
+    lua.load("assert(finger.Transform.X==1);track:Stop(0)").exec().unwrap();
+    step(&lua,&ctx,0.1);
+    lua.load(r#"
+        assert(ik:GetChainLength()==5,tostring(ik:GetChainLength()))
+        mount.CFrame=CFrame.new(0,.5,0)
+        assert(ik:GetChainLength()==4)
+        ik.Type=Enum.IKControlType.Transform
+        goal.CFrame=CFrame.new(6,4,0)
+        ik.Enabled=true
+    "#).exec().unwrap();
+    step(&lua,&ctx,0.02);
+    lua.load(r#"
+        local at=ik:GetNodeWorldCFrame(3)
+        assert((at.Position-goal.Position).Magnitude<.001,tostring(at))
+        assert((nail.TransformedWorldCFrame.Position-at.Position).Magnitude<.001)
+    "#).exec().unwrap();
 }
 
 #[test]
