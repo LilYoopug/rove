@@ -42,7 +42,7 @@ pub(super) fn contact(
 // For a circular capsule parallel to a box face, clip the contact line
 // to the face itself. A convex sweep may return an arbitrary point along
 // the barrel, introducing a tiny closing velocity during pure axial spin.
-pub(super) fn capsule_face(cap:&geometry::PosedPrimitive, block:&geometry::PosedPrimitive)
+fn capsule_face(cap:&geometry::PosedPrimitive, block:&geometry::PosedPrimitive)
     -> Option<(summaries::Face,f64)> {
     let r = cap.size[0]*0.5;
     if cap.size[2]!=cap.size[0] || cap.size[1]<cap.size[0] {return None;}
@@ -75,6 +75,19 @@ pub(super) fn capsule_face(cap:&geometry::PosedPrimitive, block:&geometry::Posed
     None
 }
 
+pub(super) fn barrel_contact(a: &geometry::PosedPrimitive, b: &geometry::PosedPrimitive)
+    -> Option<(summaries::Face, f64)> {
+    match (a.shape, b.shape) {
+        (5, 1) => capsule_face(a, b),
+        (1, 5) => {
+            let (mut face, depth) = capsule_face(b, a)?;
+            face.normal = scale3(face.normal, -1.);
+            Some((face, depth))
+        }
+        _ => None,
+    }
+}
+
 pub(super) fn member_contact(
     a: &geometry::PosedPrimitive,
     b: &geometry::PosedPrimitive,
@@ -82,14 +95,7 @@ pub(super) fn member_contact(
 ) -> Option<(summaries::Face, f64)> {
     if a.shape != 0 && b.shape != 0 {
         if a.shape == 5 || b.shape == 5 {
-            if a.shape==5 && b.shape==1 {
-                if let Some(hit) = capsule_face(a,b) {return Some(hit);}
-            } else if a.shape==1 && b.shape==5 {
-                if let Some((mut face,depth)) = capsule_face(b,a) {
-                    face.normal = scale3(face.normal,-1.);
-                    return Some((face,depth));
-                }
-            }
+            if let Some(hit) = barrel_contact(a,b) {return Some(hit);}
             return drum::convex_contact(a, b, v);
         }
         if a.shape == 2 {
@@ -3035,11 +3041,11 @@ fn support_patch_impulse(
     let seed = if cap || mixed {
         if n[0].abs() < 0.8 { [1.,0.,0.] } else { [0.,0.,1.] }
     } else {
-        let rotation = if piece.shape == 2 { piece.rotation } else {
+        let roller = if matches!(piece.shape, 2 | 5) { piece } else {
             let col = colliders.get(first.1);
-            precise::posed(ctx, &col.id, col.shape, col.bounds)?.rotation
+            precise::posed(ctx, &col.id, col.shape, col.bounds)?
         };
-        let axis = normalize3([rotation[0], rotation[3], rotation[6]]);
+        let axis = normalize3(if roller.shape == 5 { col1(&roller.rotation) } else { col0(&roller.rotation) });
         if dot3(axis, n).abs() > 2e-6 { return None; }
         axis
     };
@@ -3148,8 +3154,14 @@ fn support_patch_impulse(
                 _ => return None,
             }
         } else {
-            if part.shape != 2 { return None; }
-            let axis = normalize3([part.rotation[0], part.rotation[3], part.rotation[6]]);
+            let axis = normalize3(match part.shape {
+                2 => col0(&part.rotation),
+                5 => col1(&part.rotation),
+                1 if col.shape & 7 == 5 && col.shape & precise::MESH == 0 => {
+                    col1(&precise::posed(ctx, &col.id, col.shape, col.bounds)?.rotation)
+                }
+                _ => return None,
+            });
             if dot3(axis, n).abs() > 2e-6 { return None; }
             for sign in [-0.5, 0.5] {
                 add(add3(face.point, scale3(axis, sign * face.length)));
@@ -3386,10 +3398,11 @@ pub(super) fn fixed_impulse(
 ) -> f64 {
     let shared_points = !ties.is_empty() && !body.free_ball()
         && (point_contact(first.2) || ties.iter().any(|&(_, _, face)| point_contact(face)));
-    let cylinder = !point_contact(first.2)
-        && (body.shape == 2 || colliders.get(first.1).shape & 7 == 2
-            || body.members.iter().any(|m| m.can_collide && m.shape == 2)
-            || ties.iter().any(|&(_, i, _)| colliders.get(i).shape & 7 == 2));
+    let roller = |shape| shape == 2 || (shape == 5 && first.2.length > 1e-7);
+    let roller_patch = !point_contact(first.2)
+        && (roller(body.shape) || roller(colliders.get(first.1).shape & 7)
+            || body.members.iter().any(|m| m.can_collide && roller(m.shape))
+            || ties.iter().any(|&(_, i, _)| roller(colliders.get(i).shape & 7)));
     // A continuous roller contact split at tile boundaries has no
     // additional pressure points at the seams. Keep the rim solver for
     // gaps, overhangs, tipping, independent rollers and mixed materials.
@@ -3416,7 +3429,7 @@ pub(super) fn fixed_impulse(
             && uniform_support(ctx,colliders,surfaces,first.0,first.1,first.2.point,
                 ties.iter().map(|(member,index,face)|(*member,*index,face.length)))
     } else { false };
-    if (shared_points || cylinder) && !uniform_line
+    if (shared_points || roller_patch) && !uniform_line
         && !body.horizontal_drive && body.local_mesh.is_none() && body.humanoid_id.is_none()
     {
         if let Some(e) = support_patch_impulse(ctx, body, colliders, surfaces, first, ties) {

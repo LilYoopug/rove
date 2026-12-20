@@ -856,13 +856,11 @@ pub(super) fn fixed_cast(
                 solid.position = add3(body.position, scale3(dir, travel));
                 // A convex witness can lie anywhere along the barrel. Recover
                 // the clipped support line at impact before applying friction.
-                if solid.shape == 5 {
-                    if let Some(block) = target.as_ref().filter(|p| p.shape == 1) {
-                        if let Some((mut face, overlap)) = round::capsule_face(&solid, block) {
-                            if face.length > 1e-7 && dot3(n, face.normal) > 1. - 1e-6 {
-                                face.point = add3(face.point, scale3(face.normal, overlap * 0.5));
-                                return Some((travel.max(0.), face, depth));
-                            }
+                if let Some(other) = &target {
+                    if let Some((mut face, overlap)) = round::barrel_contact(&solid, other) {
+                        if face.length > 1e-7 && dot3(n, face.normal) > 1. - 1e-6 {
+                            face.point = add3(face.point, scale3(face.normal, overlap * 0.5));
+                            return Some((travel.max(0.), face, depth));
                         }
                     }
                 }
