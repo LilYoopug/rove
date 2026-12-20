@@ -336,6 +336,19 @@ impl Socket {
                 } else if max<std::f64::consts::PI && angle>=max-1e-7 {
                     Self::owned_stop(&mut a,&mut b,axis,(angle-max).max(0.),AngularStop::Upper,self.restitution);
                 }
+                if self.universal && angle > max {
+                    if let Some((n, error)) = universal_twist(&a.frame(), &b.frame()) {
+                        // Split the pose correction without damping free twist.
+                        let ia = dot3(n, a.response(n));
+                        let ib = dot3(n, b.response(n));
+                        if ia + ib > 0. {
+                            a.turn(n, error * ia / (ia + ib));
+                            b.turn(n, -error * ib / (ia + ib));
+                        }
+                    }
+                    let (n, error) = universal_bend(&a.frame(), &b.frame(), sub3(b.spin, a.spin));
+                    Self::owned_stop(&mut a, &mut b, n, error, AngularStop::Locked, 0.);
+                }
             }
             if let Some((lo,hi)) = self.twist {
                 let angle = twist(&a.frame(),&b.frame());
@@ -597,18 +610,9 @@ impl Socket {
                     Self::limit(mc, bodies, axis, (angle - max).max(0.), self.restitution);
                 }
                 if self.universal {
-                    // Restore perpendicularity by twisting around the second
-                    // primary axis. This leaves the corrected tilt unchanged.
                     let (_, a, ..) = eval_endpoint(&mc.ep0, bodies);
                     let (_, b, ..) = eval_endpoint(&mc.ep1, bodies);
-                    let x = col0(&b);
-                    let y = col1(&b);
-                    let u = col1(&a);
-                    let sine = dot3(u, y);
-                    let cosine = dot3(u, cross3(x, y));
-                    if sine.abs() > 1e-12 {
-                        let sign = 1f64.copysign(cosine);
-                        let twist = (sine * sign).atan2(cosine.abs());
+                    if let Some((x, twist)) = universal_twist(&a, &b) {
                         Self::rotate(mc, bodies, x, twist, 0.);
                     }
                     perpendicular(mc, bodies);
@@ -736,6 +740,17 @@ impl Socket {
     }
 }
 
+// Restore perpendicularity by twisting around the second primary axis.
+// This leaves the corrected tilt unchanged even when both bodies move.
+fn universal_twist(a: &[f64; 9], b: &[f64; 9]) -> Option<([f64; 3], f64)> {
+    let (x, y, u) = (col0(b), col1(b), col1(a));
+    let sine = dot3(u, y);
+    if sine.abs() <= 1e-12 { return None; }
+    let cosine = dot3(u, cross3(x, y));
+    let twist = (sine * 1f64.copysign(cosine)).atan2(cosine.abs());
+    Some((x, twist))
+}
+
 // A universal joint allows rotation about either secondary axis but not
 // about their cross product. At either pole, follow the same limiting
 // direction as a torsion spring acting on the two secondary axes.
@@ -756,6 +771,31 @@ fn perpendicular(mc: &MechanicalConstraintSpec, bodies: &mut [SimulatedAssembly]
     let (_, b, _, wb, ..) = eval_endpoint(&mc.ep1, bodies);
     let (axis, error) = universal_bend(&a, &b, sub3(wb, wa));
     Socket::correct(mc, bodies, axis, error, None);
+}
+
+#[test]
+fn universal_owned_oblique_cones_keep_secondary_axes_perpendicular() {
+    let s = std::f64::consts::FRAC_1_SQRT_2;
+    for degrees in [0_f64, 35., 75., 90., 110.] {
+        for reverse in [false, true] {
+            let mut body = PartFrame {
+                id: 1, position: [0.; 3], linear: [0.; 3], angular: [0.; 3],
+                rotation: [-0.5, s, 0.5, s, 0., s, 0.5, s, -0.5],
+            };
+            let inertia = JointInertia { diagonal: [1.; 3], wedge: None };
+            let fixed = End::fixed([0.; 3], IDENTITY_ROT, [0.; 3], [0.; 3]);
+            let moving = End::moving(&mut body, 1., inertia, [0.; 3], IDENTITY_ROT);
+            let (a, b) = if reverse { (moving, fixed) } else { (fixed, moving) };
+            let joint = Socket {
+                universal: true, cone: Some(degrees.to_radians()), ..Socket::pin_only()
+            };
+            joint.solve_owned(a, b, 1. / 60., None);
+            let tilt = swing(&IDENTITY_ROT, &body.rotation).1.to_degrees();
+            let residual = body.rotation[4];
+            assert!(tilt <= degrees + 1e-6 && residual.abs() < 1e-8,
+                "max={degrees} reversed={reverse} tilt={tilt} secondary dot={residual}");
+        }
+    }
 }
 
 #[test]
