@@ -4103,6 +4103,31 @@ fn unrestricted_rails_carry_only_transverse_motion_through_frame_end() {
 }
 
 #[test]
+fn elastic_rope_hits_reachable_posts_between_gravity_rebounds() {
+    for start in [0., 0.5] {
+        for vertical in [false, true] {
+            run(&format!(r#"
+                workspace.Gravity = 196.2
+                p.Anchored = true
+                local axis = if {vertical} then Vector3.yAxis else Vector3.xAxis
+                local q,b = body(0)
+                local post = body(0)
+                post.Position = p.Position - axis*.4
+                q.Size,post.Size = Vector3.one*.15,Vector3.one*.15
+                q.CanCollide,post.CanCollide = true,true
+                local j = Instance.new("RopeConstraint",workspace)
+                j.Attachment0,j.Attachment1,j.Length,j.Restitution = a,b,.5,1
+                q.Position = p.Position + axis*{start}
+                q.AssemblyLinearVelocity = axis*120
+                step()
+                assert(post.AssemblyLinearVelocity:Dot(axis) < -20,
+                    "missed post: "..tostring(post.AssemblyLinearVelocity))
+            "#));
+        }
+    }
+}
+
+#[test]
 fn repeated_rope_rebounds_do_not_sweep_beyond_the_second_catch() {
     run(r#"
         p.Anchored = true
