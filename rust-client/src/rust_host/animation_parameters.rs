@@ -771,11 +771,7 @@ impl LocalGraph {
     }
 
     fn formula(&self, wire: &PoseLink) -> Option<expression::Formula> {
-        let output = self.outputs.get(wire.source?.checked_sub(self.nodes.len())?)?;
-        let producer = self.nodes.get(output.parent)?;
-        let ty = producer.properties.get("NodeType")?["$enum"]["value"].as_i64()?;
-        if enums::catalog_name("AnimationValueNodeType", ty)? != "Expression" { return None; }
-        expression::Formula::parse(producer.attributes.get("Expression")?.as_str()?, &self.defaults)
+        expression::Formula::connected(self, wire)
     }
 
     // Compile leaves in playback order. A nested upper input starts a

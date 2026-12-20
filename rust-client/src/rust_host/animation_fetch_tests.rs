@@ -61,6 +61,60 @@ fn complete(lua: &Lua, clip: Json) {
 }
 
 #[test]
+fn connected_expression_inputs_drive_track_speed_and_reject_cycles() {
+    let (lua, ctx, scheduler) = setup();
+    start(&lua, &scheduler, r#"
+        local provider=game:GetService("AnimationClipProvider")
+        local g=Instance.new("AnimationGraphDefinition")
+        g:SetAttribute("Rate",2)
+        g:SetAttribute("Input",100)
+        local function expression(text)
+            local n=Instance.new("AnimationValueNodeDefinition",g)
+            n.NodeType=Enum.AnimationValueNodeType.Expression
+            n:SetAttribute("Expression",text)
+            return Instance.new("AnimationValueOutputDefinition",n)
+        end
+        local function wire(parent,key,value)
+            local w=Instance.new("ObjectValue",parent)
+            w.Name,w.Value=key,value
+            return w
+        end
+        local root=Instance.new("AnimationNodeDefinition",g)
+        root.NodeType=Enum.AnimationNodeType.GraphOutput
+        local clip=Instance.new("AnimationNodeDefinition",g)
+        clip.NodeType=Enum.AnimationNodeType.ClipNode
+        clip:SetAttribute("AnimationId","asset")
+        wire(root,"Pose",clip)
+        local result=expression("local x=Input.X; return if Enabled then x+x else 0")
+        local vector=expression("Vector3.new(Rate/4,0,0)")
+        local gate=expression("Rate>0")
+        wire(result.Parent,"Input",vector)
+        wire(result.Parent,"Enabled",gate)
+        wire(clip,"Speed",result)
+        local animator=Instance.new("Animator",Instance.new("AnimationController",workspace))
+        local function load()
+            local animation=Instance.new("Animation")
+            animation.AnimationId=provider:RegisterAnimationClip(g)
+            return animator:LoadAnimation(animation)
+        end
+        track=load()
+        track:Play(0)
+        wire(vector.Parent,"Rate",result)
+        assert(not pcall(load),"cycle accepted")
+        verified=true
+    "#);
+    finish(&lua,&ctx,&scheduler);
+    assert!(lua.globals().get::<bool>("verified").unwrap());
+    complete(&lua,fixture());
+    super::super::step(&lua,&ctx,0.125).unwrap();
+    lua.load("assert(track.TimePosition==.125); track:SetParameter('Rate',4)").exec().unwrap();
+    super::super::step(&lua,&ctx,0.125).unwrap();
+    lua.load("assert(track.TimePosition==.375); track:SetParameter('Rate',-1)").exec().unwrap();
+    super::super::step(&lua,&ctx,0.125).unwrap();
+    lua.load("assert(track.TimePosition==.375)").exec().unwrap();
+}
+
+#[test]
 fn speed_expression_follows_per_track_overrides_and_restores_defaults() {
     let (lua, ctx, scheduler) = setup();
     start(&lua, &scheduler, r#"
