@@ -1501,14 +1501,23 @@ impl Graph {
     pub(crate) fn parent_motion_parts(&self, ctx: &WorldRef, id: &str) -> std::collections::BTreeSet<String> {
         let w = ctx.borrow();
         let mut parts = std::collections::BTreeSet::new();
+        self.visit_parent_joints(ctx, id, |e| {
+            if w.nodes.server_owned(&e.id) == Some(false) {
+                parts.extend(e.a.iter().chain(&e.b).cloned());
+            }
+        });
+        parts
+    }
+
+    pub(crate) fn visit_parent_joints(&self, ctx: &WorldRef, id: &str, mut visit: impl FnMut(&Edge)) {
         let mut add = |e: &Edge| {
-            if !e.rigid || e.id.is_empty() || w.nodes.server_owned(&e.id) != Some(false) {
+            if !e.rigid || e.id.is_empty() {
                 return;
             }
             // The index can retain old dependencies after rewiring.
             let path = std::iter::once(&e.id).chain(&e.a).chain(&e.b);
             if path.into_iter().any(|p| p == id || world::is_inside(ctx, p, id)) {
-                parts.extend(e.a.iter().chain(&e.b).cloned());
+                visit(e);
             }
         };
         GRAPH_CACHE.with(|cache| {
@@ -1522,7 +1531,6 @@ impl Graph {
                 self.edges.iter().for_each(add);
             }
         });
-        parts
     }
 
     pub(crate) fn add_socket_targets(

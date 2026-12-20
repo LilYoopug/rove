@@ -3138,6 +3138,35 @@ fn received_free_assembly() -> mlua::Result<(Lua, WorldRef)> {
 }
 
 #[test]
+fn received_weld_container_moves_refresh_both_sides_of_the_split() -> mlua::Result<()> {
+    let (lua, world) = received_free_assembly()?;
+    super::world::apply_delta_with_lua(&lua, &world, &json!({
+        "version":1,"delta":true,"sequence":5,"actions":[
+            {"kind":"create","sequence":2,"node":{"id":"links","class_name":"Folder","parent":"ws"}},
+            {"kind":"set","sequence":3,"id":"w1","fields":{"Parent":{"$ref":"links"}}},
+            {"kind":"set","sequence":4,"id":"Panel","fields":{
+                "AssemblyLinearVelocity":{"$vector3":[9,0,0]},"AssemblyAngularVelocity":{"$vector3":[0,3,0]}}},
+            {"kind":"set","sequence":5,"id":"Base","fields":{
+                "AssemblyLinearVelocity":{"$vector3":[6,0,0]},"AssemblyAngularVelocity":{"$vector3":[0,2,0]}}}
+        ]
+    }), None)?;
+    lua.load("assert(workspace.Trim.AssemblyLinearVelocity.X==6)").exec()?;
+    for (edit, root, speed, spin) in [
+        (json!({"kind":"set","sequence":6,"id":"links","fields":{"Parent":null}}), "Panel",9,3),
+        (json!({"kind":"set","sequence":7,"id":"links","fields":{"Parent":{"$ref":"ws"}}}), "Base",6,2),
+        (json!({"kind":"destroy","sequence":8,"id":"links"}), "Panel",9,3),
+    ] {
+        super::world::apply_delta_with_lua(&lua,&world,&json!({
+            "version":1,"delta":true,"sequence":edit["sequence"],"actions":[edit]
+        }),None)?;
+        assert_eq!(lua.load("return workspace.Trim.AssemblyRootPart.Name").eval::<String>()?, root, "{edit}");
+        assert_eq!(lua.load("return workspace.Trim.AssemblyLinearVelocity.X").eval::<i32>()?,speed,"{edit}");
+        assert_eq!(lua.load("return workspace.Trim.AssemblyAngularVelocity.Y").eval::<i32>()?,spin,"{edit}");
+    }
+    Ok(())
+}
+
+#[test]
 fn received_split_refreshes_inferred_speed_on_the_detached_branch() -> mlua::Result<()> {
     for edit in [
         json!({"kind":"set","sequence":4,"id":"w1","fields":{"Enabled":false}}),
