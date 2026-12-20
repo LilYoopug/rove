@@ -804,6 +804,22 @@ pub(super) fn install(ctx: &WorldRef) {
 }
 
 // Public client metadata only. Reading BaseUrl never changes asset routing.
+// For signal comparisons only: null represents unavailable metadata, so
+// its first arrival and its removal both count as changes.
+pub(super) fn observed_client_setting(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> Option<Json> {
+    match client_setting(lua, ctx, id, key).ok()? {
+        Some(Value::Integer(v)) => Some(json!(v)),
+        Some(Value::Number(v)) => Some(json!(v)),
+        Some(Value::String(v)) => Some(json!(v.to_str().ok()?.as_ref())),
+        None => {
+            let class = ctx.borrow().nodes.class_name(id)?.to_owned();
+            Some(world::stored_property(ctx, id, key)
+                .or_else(|| client_default(&class, key)).unwrap_or(Json::Null))
+        }
+        _ => None,
+    }
+}
+
 fn client_setting(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Option<Value>> {
     if world::stored_property(ctx, id, key).is_some() {
         return Ok(None);
