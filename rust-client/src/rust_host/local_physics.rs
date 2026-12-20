@@ -16831,6 +16831,49 @@ mod tests {
     }
 
     #[test]
+    fn recreated_parts_start_without_old_contacts_or_pending_departures() {
+        for detached in [false,true] {
+            let (lua, ctx, _) = setup_world(Vec::new());
+            lua.load(r#"
+                local function box(x)
+                    local a=Instance.new("Part",workspace)
+                    a.Size=Vector3.new(2,2,2)
+                    a.CFrame=CFrame.new(x,2,0)
+                    return a
+                end
+                old,kept=box(0),box(6)
+                floor=workspace.Baseplate
+                floor.TouchEnded:Connect(function() end)
+                workspace:StepPhysics(.35)
+                assert(#floor:GetTouchingParts()==2)
+            "#).exec().unwrap();
+            let id = world::instance_id(&lua.globals().get::<Value>("old").unwrap()).unwrap();
+            if detached {
+                lua.load("old.Parent=nil").exec().unwrap();
+                assert!(!ensure_state(&lua).borrow().pending_departures.is_empty());
+            }
+            let seq = ctx.borrow().sequence;
+            world::apply_delta_with_lua(&lua,&ctx,&json!({
+                "version":1,"delta":true,"sequence":seq+2,"actions":[
+                    {"kind":"destroy","id":id,"sequence":seq+1},
+                    {"kind":"create","sequence":seq+2,"node":{
+                        "id":id,"name":"NewBox","parent":"ws","class_name":"Part",
+                        "properties":{"CanTouch":true,"CanCollide":true,"Anchored":false,
+                            "Size":{"$vector3":[2,2,2]},"Position":{"$vector3":[0,8,0]},
+                            "CFrame":{"$cframe":{"position":[0,8,0],"rotation":[1,0,0,0,1,0,0,0,1]}}}
+                    }}
+                ]
+            }),None).unwrap();
+            lua.load(r#"
+                assert(#workspace.NewBox:GetTouchingParts()==0,"inherited old contact")
+                local hits=floor:GetTouchingParts()
+                assert(#hits==1 and hits[1]==kept,"unrelated contact lost")
+            "#).exec().unwrap();
+            assert!(ensure_state(&lua).borrow().pending_departures.is_empty());
+        }
+    }
+
+    #[test]
     fn touching_parts_reads_current_pairs_in_both_directions() {
         let (lua, _ctx, _sched) = setup_world(Vec::new());
         lua.load(r#"
