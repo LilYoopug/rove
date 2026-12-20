@@ -586,16 +586,27 @@ impl Snapshot {
         }
         let mut changes = Vec::new();
         for (id,key,old) in self.0 {
-            let baseline = match last.get(&(id.as_ref(), key.as_str())) {
-                // Derived events without a payload already use the final read.
-                Some((_, None)) => continue,
-                Some((_, value)) => *value,
-                None => old.as_ref(),
+            let direct = last.get(&(id.as_ref(), key.as_str()));
+            // A journaled frame covers its own aliases (including silent
+            // bulk moves), but not a later move present only in the snapshot.
+            let frame = if matches!(key.as_str(), "Position" | "Orientation" | "Rotation") {
+                last.get(&(id.as_ref(), "CFrame"))
+                    .filter(|(index, _)| direct.is_none_or(|(i, _)| i <= index))
+            } else { None };
+            let derived;
+            let baseline = if let Some((_, value)) = frame {
+                let Some(value) = value else { continue };
+                let Ok(alias) = super::movement::part_alias_from_frame(value, &key) else { continue };
+                derived = alias;
+                Some(&derived)
+            } else {
+                match direct {
+                    // Derived events without a payload already use the final read.
+                    Some((_, None)) => continue,
+                    Some((_, value)) => *value,
+                    None => old.as_ref(),
+                }
             };
-            // Frame receipts own their derived pose events, including
-            // deliberately silent aliases in FireCFrameChanged mode.
-            if matches!(key.as_str(), "Position" | "Orientation" | "Rotation")
-                && last.contains_key(&(id.as_ref(), "CFrame")) { continue; }
             let Ok(new) = world::get_property_from_world(actor, &id, &key) else { continue };
             let Some(class) = actor.nodes.live_class_name(&id) else { continue };
             if baseline.is_some_and(|v| member_equal(class, &key, v, &new)) { continue; }
