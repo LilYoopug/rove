@@ -646,7 +646,8 @@ impl LocalGraph {
         let mut gain_driver = None;
         for link in self.links[first..].iter().take_while(|l| l.target == index) {
             match link.name.as_str() {
-                "Pose" => (),
+                // The enclosing clock traversal validates and consumes Speed.
+                "Pose" | "Speed" => (),
                 "Mask" if weights.is_none() => {
                     weights = Some(link.attributes.iter().filter_map(|(name,v)|
                         Some((name.clone(), v.as_f64()?.clamp(0.,1.)))).collect());
@@ -707,7 +708,7 @@ impl LocalGraph {
             if operation.gesture.is_some() && !matches!(ty,"SpeedNode"|"MaskNode"|"ClipNode") {
                 return None;
             }
-            if current != root && matches!(ty,"SpeedNode"|"AddNode"|"SubtractNode"|"OverNode"|"CompositeNode"|"OneShotNode") {
+            if current != root && matches!(ty,"SpeedNode"|"MaskNode"|"AddNode"|"SubtractNode"|"OverNode"|"CompositeNode"|"OneShotNode") {
                 let mut rates = inputs.clone().filter(|l| l.name == "Speed");
                 if let Some(wire) = rates.next() {
                     if rates.next().is_some() || speeds.len() >= 256 { return None; }
@@ -999,14 +1000,6 @@ impl LocalGraph {
                             let input = self.nodes.get(child)?;
                             let start = self.links.partition_point(|l| l.target < child);
                             let links = self.links[start..].iter().take_while(move |l| l.target == child);
-                            if kind(input)? == "MaskNode" {
-                                if !input.pins.as_ref()?.iter().any(|p| p == "Pose") { return None; }
-                                mask = Some(self.add_mask(child,&mut masks,mask)?);
-                                let mut poses = links.filter(|l| l.name == "Pose");
-                                child = poses.next()?.source?;
-                                if poses.next().is_some() { return None; }
-                                continue;
-                            }
                             let mut values = links.clone().filter(|l| l.name == "Speed");
                             if let Some(wire) = values.next() {
                                 if values.next().is_some() || drivers.len() >= 32 { return None; }
@@ -1018,6 +1011,13 @@ impl LocalGraph {
                             }
                             let mut links = links.filter(|l| l.name != "Speed");
                             match kind(input)? {
+                                "MaskNode" => {
+                                    if !input.pins.as_ref()?.iter().any(|p| p == "Pose") { return None; }
+                                    mask = Some(self.add_mask(child,&mut masks,mask)?);
+                                    let mut poses = links.filter(|l| l.name == "Pose");
+                                    child = poses.next()?.source?;
+                                    if poses.next().is_some() { return None; }
+                                }
                                 "SpeedNode" => {
                                     let pose = links.next()?;
                                     if pose.name != "Pose" || links.next().is_some()
