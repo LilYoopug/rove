@@ -883,12 +883,21 @@ impl<'a> Water<'a> {
     // remains valid. Do not publish resting supports from a preview.
     pub(super) fn preview(&mut self, ctx: &world::WorldRef, body: &mut SimulatedAssembly,
         gravity: f64, h: f64, cursor: &mut usize, load: &mut AppliedLoad) {
-        if body.humanoid_id.is_some() { return; }
+        let (dv, dw) = self.velocity_change(ctx, body, gravity, h, cursor, *load);
+        load.force = add3(load.force, scale3(dv, body.mass / h));
+        if dw != [0.;3] {
+            load.torque = add3(load.torque, body.momentum(scale3(dw, 1. / h)));
+        }
+    }
+
+    pub(super) fn velocity_change(&mut self, ctx: &world::WorldRef, body: &mut SimulatedAssembly,
+        gravity: f64, h: f64, cursor: &mut usize, load: AppliedLoad) -> ([f64;3], [f64;3]) {
+        if body.humanoid_id.is_some() { return ([0.;3], [0.;3]); }
         let (linear, angular) = (body.lin_vel, body.ang_vel);
         if gravity == 0. && linear == [0.;3] && angular == [0.;3]
             && load.force == [0.;3] && load.torque == [0.;3] {
             *cursor += body.members.len().max(1);
-            return;
+            return ([0.;3], [0.;3]);
         }
         let mut free = add3(linear, scale3(load.force, h / body.mass));
         if !body.humanoid_flying { free[1] -= gravity * h; }
@@ -902,10 +911,7 @@ impl<'a> Water<'a> {
         let dw = sub3(body.ang_vel, spin);
         body.lin_vel = linear;
         body.ang_vel = angular;
-        load.force = add3(load.force, scale3(dv, body.mass / h));
-        if dw != [0.;3] {
-            load.torque = add3(load.torque, body.momentum(scale3(dw, 1. / h)));
-        }
+        (dv, dw)
     }
 
     fn apply_body(&mut self, ctx: &world::WorldRef, body: &mut SimulatedAssembly,
