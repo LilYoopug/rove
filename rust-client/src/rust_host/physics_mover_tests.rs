@@ -11460,6 +11460,46 @@ fn universal_joint_keeps_offset_pivot_and_oblique_cone_together() {
 }
 
 #[test]
+fn orbiting_support_rebounds_even_when_initial_pin_velocity_cancels() {
+    run(r#"
+        p.Anchored=true
+        local q,b=body(0)
+        a.Position=v(0,2,0)
+        local spin=v(6,0,0)
+        local drift=-spin:Cross(a.Position)
+        p.AssemblyLinearVelocity,p.AssemblyAngularVelocity=drift,spin
+        for _,cls in {"HingeConstraint","BallSocketConstraint"} do
+            local j=Instance.new(cls,workspace)
+            j.LimitsEnabled,j.Restitution=true,.5
+            if cls=="HingeConstraint" then
+                j.LowerAngle,j.UpperAngle=-5,5
+            else
+                j.UpperAngle,j.TwistLimitsEnabled=0,true
+                j.TwistLowerAngle,j.TwistUpperAngle=-5,5
+            end
+            for _,reverse in {false,true} do
+                j.Attachment0,j.Attachment1=if reverse then b else a,if reverse then a else b
+                for _,offset in {0,10} do
+                    b.Position=v(0,0,offset)
+                    q.CFrame=a.WorldCFrame*CFrame.new(0,0,-offset)
+                    local rate=v(math.rad(10)*60,0,0)
+                    q.AssemblyAngularVelocity=spin+rate
+                    q.AssemblyLinearVelocity=(spin+rate):Cross(q.Position-a.WorldPosition)
+                    workspace:StepPhysics(1/60,{q})
+                    local arm=CFrame.Angles(spin.X/60,0,0)*a.Position
+                    local pose=CFrame.Angles(spin.X/60+math.rad(2.5),0,0)
+                    near(b.WorldSecondaryAxis,pose.UpVector,cls.." rebound angle")
+                    near(q.AssemblyAngularVelocity,spin-rate*.5,cls.." rebound rate")
+                    near(b.WorldPosition,p.Position+drift/60+arm,"orbiting pivot")
+                    near(q:GetVelocityAtPosition(b.WorldPosition),drift+spin:Cross(arm),"pivot speed")
+                end
+            end
+            j:Destroy()
+        end
+    "#);
+}
+
+#[test]
 fn translating_support_preserves_hinge_and_socket_twist_impact() {
     run(r#"
         p.Anchored=true
