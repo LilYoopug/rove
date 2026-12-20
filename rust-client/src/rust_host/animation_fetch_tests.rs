@@ -821,6 +821,37 @@ fn curve_preview_attributes_are_snapshotted_and_isolated() {
 }
 
 #[test]
+fn separate_motion_windows_skip_idle_frames_but_keep_early_and_gap_events() {
+    let (lua,ctx,scheduler)=setup();
+    start(&lua,&scheduler,r#"
+        local clip=Instance.new("CurveAnimation")
+        local root=Instance.new("Folder",clip)
+        root.Name="Root"
+        local pos=Instance.new("Vector3Curve",root)
+        pos.Name="Position"
+        local linear=Enum.KeyInterpolationMode.Linear
+        pos:X():SetKeys({FloatCurveKey.new(10,1,linear),FloatCurveKey.new(11,3)})
+        pos:Y():SetKeys({FloatCurveKey.new(60,4,linear),FloatCurveKey.new(61,6)})
+        pos:Z():InsertKey(FloatCurveKey.new(0,7))
+        local cue=Instance.new("MarkerCurve",clip)
+        cue.Name="Cue"
+        cue:InsertMarkerAtTime(2,"early")
+        cue:InsertMarkerAtTime(30,"gap")
+        local id=game:GetService("AnimationClipProvider"):RegisterAnimationClip(clip)
+        local seq=game:GetService("KeyframeSequenceProvider"):GetKeyframeSequenceAsync(id)
+        local frames=seq:GetKeyframes()
+        assert(#frames==65,tostring(#frames))
+        assert(frames[2].Cue.Value=="early" and frames[2].Root.CFrame.X==1)
+        assert(frames[18].Time==10.5 and frames[18].Root.CFrame.X==2)
+        assert(frames[34].Cue.Value=="gap" and frames[34].Root.CFrame.Position==Vector3.new(3,4,7))
+        assert(frames[50].Time==60.5 and frames[50].Root.CFrame.Y==5)
+        completed=true
+    "#);
+    finish(&lua,&ctx,&scheduler);
+    assert!(lua.globals().get::<bool>("completed").unwrap());
+}
+
+#[test]
 fn late_markers_keep_exact_times_without_padding_registered_animation() {
     let (lua,ctx,scheduler)=setup();
     start(&lua,&scheduler,r#"

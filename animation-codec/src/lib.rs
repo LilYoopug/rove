@@ -876,12 +876,13 @@ mod curves {
 
     #[cfg(test)]
     fn preview_times(times: Vec<f64>, length: f64, budget: usize) -> Result<Vec<f64>, &'static str> {
-        curve_preview_times(times, length, budget, Vec::new())
+        curve_preview_times(times, length, budget, Vec::new(), vec![(0.,length)])
     }
 
     /// Length here is the end of motion, not the clip. Required times may
     /// extend beyond it; keep those events without sampling the held pose.
-    pub fn curve_preview_times(mut times: Vec<f64>, length: f64, budget: usize, mut required: Vec<f64>) -> Result<Vec<f64>, &'static str> {
+    pub fn curve_preview_times(mut times: Vec<f64>, length: f64, budget: usize, mut required: Vec<f64>,
+        mut spans: Vec<(f64,f64)>) -> Result<Vec<f64>, &'static str> {
         times.push(0.);
         times.push(length);
         times.extend_from_slice(&required);
@@ -906,8 +907,32 @@ mod curves {
             times.extend(required);
             times.sort_unstable_by(f64::total_cmp);
         } else {
-            let steps = ((length * SAMPLE_RATE).ceil() as usize).min(budget - times.len() + 1);
-            times.extend((1..steps).map(|i| length * i as f64 / steps as f64));
+            // Curves hold their endpoint values outside the authored range.
+            // Merge overlapping channels so a dense rig gets just one grid.
+            spans.sort_unstable_by(|a,b| a.0.total_cmp(&b.0));
+            let mut used = 0;
+            for i in 0..spans.len() {
+                let (start,end) = spans[i];
+                let start = start.max(0.);
+                if end <= start { continue; }
+                if used > 0 && start <= spans[used-1].1 {
+                    spans[used-1].1 = spans[used-1].1.max(end);
+                } else {
+                    spans[used] = (start,end);
+                    used += 1;
+                }
+            }
+            spans.truncate(used);
+            let mut active: f64 = spans.iter().map(|(a,b)| b-a).sum();
+            for (start,end) in spans {
+                let duration = end-start;
+                let free = budget - times.len();
+                if free == 0 { break; }
+                let share = (free as f64 * duration / active).round() as usize;
+                let steps = ((duration * SAMPLE_RATE).ceil() as usize).min(share.min(free)+1);
+                times.extend((1..steps).map(|i| start + duration * i as f64 / steps as f64));
+                active -= duration;
+            }
             times.sort_unstable_by(f64::total_cmp);
             times.dedup();
         }
@@ -956,10 +981,14 @@ mod curves {
         markers.retain(|m| m.0 >= 0.);
         let budget = preview_budget(channels.iter().map(|c| c.path.as_slice()),
             numbers.iter().map(|n| n.path.as_slice()), rigs.len() + markers.len())?;
-        let times: Vec<f64> = channels
+        let floats = channels
             .iter()
             .flat_map(|c| c.position.iter().chain(c.rotation.iter()))
-            .chain(numbers.iter().map(|n| &n.keys))
+            .chain(numbers.iter().map(|n| &n.keys));
+        let spans = floats.clone().filter_map(|keys| Some((keys.first()?.time,keys.last()?.time)))
+            .chain(channels.iter().filter_map(|c| Some((c.quaternion.first()?.time,c.quaternion.last()?.time))))
+            .collect();
+        let times: Vec<f64> = floats
             .flat_map(|keys| keys.iter().map(|k| k.time))
             .chain(channels.iter().flat_map(|c| c.quaternion.iter().map(|k| k.time)))
             // Pre-roll keys affect the sample at zero, not the clip duration.
@@ -972,7 +1001,7 @@ mod curves {
         }
         let mut required: Vec<_> = markers.iter().map(|m| m.0).collect();
         required.push(length);
-        let times = curve_preview_times(times, sampled_end, budget, required)?;
+        let times = curve_preview_times(times, sampled_end, budget, required, spans)?;
         let mut markers = markers.into_iter().peekable();
         let frames: Vec<Value> = times
             .iter()
@@ -1241,6 +1270,28 @@ mod tests {
         assert_eq!(frames.len(),2);
         assert_eq!(frames[1]["time"],3.);
         assert_eq!(frames[1]["poses"],json!([]));
+    }
+
+    #[test]
+    fn delayed_float_motion_uses_preview_budget_for_the_active_second() {
+        let mut bytes=vec![2,0,0,0,2,0,0,0];
+        for value in [0f32,2.] {
+            bytes.extend([1,0]);
+            for n in [value,0.,0.] { bytes.extend(n.to_le_bytes()); }
+        }
+        for word in [1i32,2,144000,146400] { bytes.extend(word.to_le_bytes()); }
+        let axis=InstanceBuilder::new("FloatCurve").with_name("X")
+            .with_property("ValuesAndTimes",BinaryString::from(bytes));
+        let pos=InstanceBuilder::new("Vector3Curve").with_name("Position").with_child(axis);
+        let root=InstanceBuilder::new("Folder").with_name("Root").with_child(pos);
+        let out=decode_authored(InstanceBuilder::new("CurveAnimation").with_child(root)).unwrap();
+        let frames=out["keyframes"].as_array().unwrap();
+        assert_eq!(frames.len(),32);
+        assert_eq!(frames[0]["time"],0.);
+        assert_eq!(frames[1]["time"],60.);
+        assert_eq!(frames[16]["time"],60.5);
+        assert_eq!(frames[16]["poses"][0]["position"][0],1.);
+        assert_eq!(frames[31]["time"],61.);
     }
 
     #[test]
