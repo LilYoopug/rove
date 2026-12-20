@@ -459,7 +459,11 @@ pub(super) fn sweep_steps(
 ) -> usize {
     let ends = [mc.ep0.body(), mc.ep1.body()];
     let active = |b: &SimulatedAssembly| b.can_collide || (sensors.is_some() && b.can_touch);
-    if !ends.iter().flatten().any(|&i| active(&bodies[i])) { return 1; }
+    // A free-flight bounce needs the gravity kick at the instant of
+    // impact, even if no collider or touch sensor observes the route.
+    let ballistic = gravity != 0. && ends[0].is_some() != ends[1].is_some()
+        && matches!(mc.kind, ConstraintKind::Rope { restitution, winch: None, .. } if restitution > 0.);
+    if !ballistic && !ends.iter().flatten().any(|&i| active(&bodies[i])) { return 1; }
     let length = match mc.kind {
         ConstraintKind::Rod { length, .. } | ConstraintKind::Rope { length, .. } => length,
         ConstraintKind::Spring { max_length, .. } => max_length,
@@ -600,7 +604,7 @@ pub(super) fn sweep_steps(
             required = steps;
         }
     }
-    if let Some(mut time) = catch.filter(|_| required > 0) {
+    if let Some(mut time) = catch.filter(|_| required > 0 || ballistic) {
         if time > 0. { insert_boundary(catches,time); }
         if elastic > 0. && accel != 0. {
             let mut velocity = sub3(u, v);
@@ -845,6 +849,9 @@ fn crossing(delta: [f64; 3], speed: [f64; 3], length: f64, h: f64) -> Option<(f6
     let root = (b*b + a*slack).sqrt();
     let outward = root / length;
     let time = if b > 0. { slack / (root + b) } else { (root - b) / a };
+    // A scheduled end-of-step catch must see the second gravity half-kick
+    // before restitution. A few ulps of overshoot are not a mid-step hit.
+    if time >= h * (1. - 16. * f64::EPSILON) { return None; }
     Some((time, outward))
 }
 
