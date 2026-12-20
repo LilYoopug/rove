@@ -373,8 +373,10 @@ fn demand_bucket(demand: f64) -> usize {
 
 // These drives only write endpoint velocities. Probe one slow tick and
 // restore both endpoints before sampling another joint or integrating.
-fn drive_bucket(mc: &MechanicalConstraintSpec, bodies: &mut [SimulatedAssembly], gravity: f64) -> usize {
+fn drive_bucket(mc: &MechanicalConstraintSpec, bodies: &mut [SimulatedAssembly],
+    gravity: f64, short_tick: f64) -> usize {
     let powered = match &mc.kind {
+        ConstraintKind::Animation(_) | ConstraintKind::Rope { winch: Some(_), .. } => true,
         ConstraintKind::Hinge(spin) => spin.powered(),
         ConstraintKind::Prismatic { spin, actuator_type, motor_max_force, motor_max_accel,
             servo_max_force, limits_enabled, lower_limit, upper_limit, .. } => {
@@ -388,20 +390,27 @@ fn drive_bucket(mc: &MechanicalConstraintSpec, bodies: &mut [SimulatedAssembly],
         _ => false,
     };
     if !powered { return 0; }
-    let h = 1. / DEFAULT_STEP_HZ;
+    let spring = matches!(mc.kind, ConstraintKind::Animation(_));
+    let h = if spring { short_tick } else { 1. / DEFAULT_STEP_HZ };
     let ends = [mc.ep0.body(), mc.ep1.body()];
     let saved = ends.map(|idx| idx.map(|i| (i, bodies[i].lin_vel, bodies[i].ang_vel)));
     for i in ends.into_iter().flatten() {
         if !bodies[i].humanoid_flying { bodies[i].lin_vel[1] -= gravity * h; }
     }
-    if ends.contains(&None) && !matches!(mc.kind, ConstraintKind::Prismatic { spin: None, .. }) {
-        apply_fixed_drive(mc, bodies, h, gravity);
-    } else {
-        apply_constraint_actuators(mc, bodies, h, gravity);
+    match &mc.kind {
+        ConstraintKind::Animation(drive) => drive.apply(mc, bodies, h),
+        ConstraintKind::Rope { winch: Some(motor), .. } => motor.apply(mc, bodies, h),
+        ConstraintKind::Hinge(_) | ConstraintKind::Prismatic { spin: Some(_), .. }
+            if ends.contains(&None) => apply_fixed_drive(mc, bodies, h, gravity),
+        _ => apply_constraint_actuators(mc, bodies, h, gravity),
     }
     let mut demand = 0_f64;
     for (i, linear, angular) in saved.into_iter().flatten() {
         let b = &mut bodies[i];
+        if spring {
+            demand = demand.max(len3(sub3(b.lin_vel, linear)) / (h * motion_width(b)))
+                .max(len3(sub3(b.ang_vel, angular)) / h);
+        }
         demand = demand.max(dot3(b.lin_vel, b.lin_vel) / motion_width(b).powi(2))
             .max(dot3(b.ang_vel, b.ang_vel));
         b.lin_vel = linear;
@@ -6012,8 +6021,10 @@ fn run_simulation(
             // whole frame can hide the peak acceleration of a stiff spring.
             let h = dt / clocks[2] as f64;
             let sample = match mc.kind {
-                ConstraintKind::Hinge(_) | ConstraintKind::Prismatic { .. } if drive_rate < 2 => {
-                    drive_rate = drive_rate.max(drive_bucket(mc, &mut assemblies, gravity));
+                ConstraintKind::Hinge(_) | ConstraintKind::Prismatic { .. }
+                | ConstraintKind::Animation(_) | ConstraintKind::Rope { winch: Some(_), .. }
+                    if drive_rate < 2 => {
+                    drive_rate = drive_rate.max(drive_bucket(mc, &mut assemblies, gravity, h));
                     None
                 }
                 ConstraintKind::Line(line) => line.sample(mc, &assemblies, 1.),
