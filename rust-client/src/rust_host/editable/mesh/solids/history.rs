@@ -16,16 +16,13 @@ pub(in crate::rust_host::editable::mesh) struct History {
     sources: Vec<Source>,
     depth: usize,
     registry: Weak<Registry>,
-    charged: Cell<bool>,
     pub(in crate::rust_host::editable::mesh) bytes: usize,
 }
 
 impl Drop for History {
     fn drop(&mut self) {
-        if self.charged.get() {
-            if let Some(registry) = self.registry.upgrade() {
-                registry.used.set(registry.used.get() - self.bytes);
-            }
+        if let Some(registry) = self.registry.upgrade() {
+            registry.used.set(registry.used.get() - self.bytes);
         }
     }
 }
@@ -43,35 +40,20 @@ fn read(object: &Object) -> Option<Rc<History>> {
 }
 
 impl History {
-    // Reserve only once the first piece has actually baked. Each additional
-    // piece (or mesh copy) holds the same Rc, not a copy of the source data.
-    fn reserve(&self) -> bool {
-        if self.charged.get() {
-            return true;
-        }
-        let Some(registry) = self.registry.upgrade() else { return false };
-        let used = registry.used.get();
-        if self.bytes > LIMIT - used {
-            return false;
-        }
-        registry.used.set(used + self.bytes);
-        self.charged.set(true);
-        true
-    }
-
-    pub(super) fn capture(ctx: &WorldRef, inputs: &[Input]) -> Option<Rc<Self>> {
+    pub(super) fn capture(ctx: &WorldRef, inputs: &[Input]) -> Result<Rc<Self>> {
         let mut sources = Vec::with_capacity(inputs.len());
         let mut bytes = 0;
         let mut depth = 1;
         for input in inputs {
             let id = &input.id;
-            let class = ctx.borrow().nodes.class_name(id)?.to_owned();
-            let name = ctx.borrow().nodes.header_name(id)?.into_owned();
-            let tags = crate::rust_host::services::read_tags(ctx, id).ok()?;
+            let missing = || err("Solid history source unavailable");
+            let class = ctx.borrow().nodes.class_name(id).ok_or_else(missing)?.to_owned();
+            let name = ctx.borrow().nodes.header_name(id).ok_or_else(missing)?.into_owned();
+            let tags = crate::rust_host::services::read_tags(ctx, id)?;
             let attributes: serde_json::Map<String, Json> = ctx
                 .borrow()
                 .nodes
-                .get(id)?
+                .get(id).ok_or_else(missing)?
                 .attributes
                 .iter()
                 .map(|(k, v)| (k.clone(), v.clone()))
@@ -108,10 +90,10 @@ impl History {
             bytes += 512
                 + name.len()
                 + 4 * serde_json::to_vec(&(&properties, &attributes, &tags))
-                    .ok()?
+                    .map_err(mlua::Error::external)?
                     .len();
             if bytes > 4 * 1024 * 1024 || depth > 32 {
-                return None;
+                return Err(err("Solid operation history exceeds size or nesting limit"));
             }
             sources.push(Source {
                 class,
@@ -124,26 +106,55 @@ impl History {
                 _asset: object,
             });
         }
-        Some(Rc::new(Self {
+        // Reserve once per group before publishing any of its pieces.
+        let registry = &ctx.borrow().assets.registry;
+        let used = registry.used.get();
+        if bytes > LIMIT - used {
+            return Err(err("Solid history memory budget exceeded"));
+        }
+        registry.used.set(used + bytes);
+        Ok(Rc::new(Self {
             sources,
             depth,
-            registry: Rc::downgrade(&ctx.borrow().assets.registry),
-            charged: Cell::new(false),
+            registry: Rc::downgrade(registry),
             bytes,
         }))
     }
 }
 
-pub(super) fn attach(ctx: &WorldRef, result: &Value, history: &Rc<History>) {
-    let Some(object) = world::instance_id(result).and_then(|id| asset(ctx, &id)) else {
-        return;
-    };
-    let _ = Mesh(object).write(|g, _| {
-        if history.reserve() {
-            g.history = Some(history.clone());
-        }
-        Ok(())
-    });
+#[cfg(test)]
+#[test]
+fn insufficient_history_budget_rolls_back_the_entire_batch() -> Result<()> {
+    let (lua, ctx) = crate::rust_host::editable_tests::setup()?;
+    let registry = ctx.borrow().assets.registry.clone();
+    lua.load(r#"
+        local g=game:GetService("GeometryService")
+        local a=Instance.new("Part")
+        local b=a:Clone()
+        b:SetAttribute("Data",string.rep("x",8192))
+        function negatePair() return g:NegateAsync({a,b}) end
+        first=g:NegateAsync({a})[1]
+    "#).exec()?;
+    let first_cost = registry.used.get();
+    lua.load("first:Destroy()").exec()?;
+    let held = LIMIT - 2 * first_cost;
+    let reservation = Object::new(&ctx, "EditableMesh", held, || Payload::Mesh(Box::default())).unwrap();
+    lua.load(r#"
+        local ok,msg=pcall(negatePair)
+        assert(not ok,"returned a part without its separation history")
+        assert(string.find(tostring(msg),"memory budget"),tostring(msg))
+    "#).exec()?;
+    assert_eq!(registry.used.get(), held);
+    assert!(ctx.borrow().nodes.live_class_ids("NegateOperation").is_empty());
+    drop(reservation);
+    lua.load(r#"
+        local pieces=negatePair()
+        local restored=game:GetService("GeometryService"):SeparateAsync(pieces)
+        assert(#restored==2 and #restored[2]:GetAttribute("Data")==8192)
+        for _,piece in pieces do piece:Destroy() end
+    "#).exec()?;
+    assert_eq!(registry.used.get(), 0);
+    Ok(())
 }
 
 #[cfg(test)]

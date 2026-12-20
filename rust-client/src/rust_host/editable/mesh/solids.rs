@@ -197,11 +197,11 @@ fn bake_surface(
     opts: Option<&Table>,
     hull: bool,
 ) -> Result<Value> {
-    bake_as(lua,ctx,source,surface,opts,hull,"MeshPart")
+    bake_as(lua,ctx,source,surface,opts,hull,"MeshPart",None)
 }
 fn bake_as(
     lua:&Lua,ctx:&WorldRef,source:Option<&Input>,surface:Surface,opts:Option<&Table>,
-    hull:bool,class:&'static str,
+    hull:bool,class:&'static str,history:Option<Rc<History>>,
 )->Result<Value>{
     let mesh = Mesh(
         Object::new(ctx, "EditableMesh", HEADROOM, || {
@@ -214,6 +214,7 @@ fn bake_as(
     let (lo, hi) = boolean::bounds(&surface);
     let origin = mul(add(lo, hi), 0.5);
     let center = mesh.write(|g, core| {
+        g.history = history;
         let mut ids = HashMap::<Key, Id>::new();
         for poly in &surface {
             if poly.len() < 3 {
