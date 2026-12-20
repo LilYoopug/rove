@@ -855,9 +855,10 @@ impl ListenerIndex {
                     if let Some(fields) = action["fields"].as_object() {
                         self.changed |= fields.keys().any(|k| {
                             matches!(k.as_str(), "Parent" | "Anchored" | "CanTouch" | "Size" | "size"
-                                | "Shape" | "shape" | "PhysicalConfigData" | "Disabled")
+                                | "Shape" | "shape" | "PhysicalConfigData" | "CollisionFidelity" | "Disabled")
                         });
-                        if !self.changed && (fields.contains_key("CFrame") || fields.contains_key("ReplicationPV")) {
+                        if !self.changed && ["CFrame","ReplicationPV","Position","Orientation","Rotation"]
+                            .iter().any(|key| fields.contains_key(*key)) {
                             if let Ok(slot) = self.items.binary_search_by(|item| item.id.as_str().cmp(id)) {
                                 self.moved.insert(slot);
                             }
