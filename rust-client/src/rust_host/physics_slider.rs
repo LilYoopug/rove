@@ -495,15 +495,65 @@ pub(super) fn coupled_drive(
 
 // Response to a unit slide impulse. Eliminate axial translation first,
 // then solve common rotation and (for cylinders) independent twist.
-pub(super) fn drive_pair(
-    a: &mut SimulatedAssembly,
-    b: &mut SimulatedAssembly,
+// Both the sweep planner and the live step need the same relative
+// velocity change, including the motion induced by off-center pivots.
+pub(super) struct PairMotion {
+    pub(super) dv: [f64;3],
+    pub(super) common: [f64;3],
+    pub(super) twist: [f64;3],
+}
+
+impl PairMotion {
+    pub(super) fn apply(self, a: &mut SimulatedAssembly, b: &mut SimulatedAssembly) {
+        let total = a.mass + b.mass;
+        a.lin_vel = sub3(a.lin_vel, scale3(self.dv, b.mass / total));
+        b.lin_vel = add3(b.lin_vel, scale3(self.dv, a.mass / total));
+        a.ang_vel = add3(a.ang_vel, self.common);
+        b.ang_vel = add3(b.ang_vel, add3(self.common, self.twist));
+    }
+}
+
+pub(super) fn pair_motion(
+    mc: &MechanicalConstraintSpec, a: &SimulatedAssembly, b: &SimulatedAssembly,
+    r0: &[f64;9], r1: &[f64;9], p0: [f64;3], point: [f64;3],
+    h: f64, gravity: f64, preview: bool,
+) -> Option<PairMotion> {
+    let (spin, locked) = match &mc.kind {
+        ConstraintKind::Hinge(spin) => return spin.pair_motion(mc, a, b, h, r0, r1, point),
+        ConstraintKind::Prismatic { spin, limits_enabled, lower_limit, upper_limit, .. } =>
+            (spin.as_deref(), *limits_enabled && lower_limit == upper_limit),
+        _ => return None,
+    };
+    let mut axis = normalize3(col0(r0));
+    if axis == [0.;3] { axis = [1.,0.,0.]; }
+    let station = dot3(sub3(point, p0), axis);
+    let Some(drive) = drive_limits(&mc.kind, station, h).filter(|_| !locked) else {
+        return spin?.pair_motion(mc, a, b, h, r0, r1, point);
+    };
+    let pivot = spin.map(|spin| {
+        let axis = col0(r1);
+        let rate = dot3(axis, sub3(b.ang_vel, a.ang_vel));
+        let pivot = Pivot { point, axis, stop: spin.angular_stop(r0, r1) };
+        (pivot, spin.request(rate, h, r0, r1))
+    });
+    let kick = match (a.humanoid_flying, b.humanoid_flying) {
+        (true, false) => -gravity * h * axis[1],
+        (false, true) => gravity * h * axis[1],
+        _ => 0.,
+    };
+    drive_pair(a, b, axis, point, pivot, drive, kick, preview)
+}
+
+fn drive_pair(
+    a: &SimulatedAssembly,
+    b: &SimulatedAssembly,
     axis: [f64; 3],
     point: [f64; 3],
     pivot: Option<(Pivot, (f64, f64))>,
     drive: Drive,
     kick: f64,
-) {
+    preview: bool,
+) -> Option<PairMotion> {
     let total = a.mass + b.mass;
     let mu = a.mass * b.mass / total;
     let r = sub3(b.center(), a.center());
@@ -512,10 +562,10 @@ pub(super) fn drive_pair(
     let arm = sub3(b.center(), point);
     let relative = sub3(b.ang_vel, a.ang_vel);
     let drift = add3(cross3(a.ang_vel, r), cross3(relative, arm));
-    let speed = dot3(axis, sub3(sub3(b.lin_vel, a.lin_vel), drift));
+    let speed = dot3(axis, sub3(sub3(b.lin_vel, a.lin_vel), drift)) + if preview { kick } else { 0. };
     let change = drive.change_under_load(speed, kick);
     if change == 0. && pivot.as_ref().is_none_or(|(_, (dw, _))| *dw == 0.) {
-        return;
+        return None;
     }
     let inertia = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]].map(|n| {
         add3(
@@ -523,12 +573,10 @@ pub(super) fn drive_pair(
             scale3(cross3(r, project(cross3(n, r))), mu),
         )
     });
-    let Ok(mut omega) = geometry::assembly_inertia::solve(inertia, scale3(c, -1.)) else {
-        return;
-    };
+    let mut omega = geometry::assembly_inertia::solve(inertia, scale3(c, -1.)).ok()?;
     let inverse = 1. / mu - dot3(c, omega);
     if inverse <= 0. {
-        return;
+        return None;
     }
     let max_impulse = drive.max_impulse;
     let mut impulse = (change / inverse).clamp(-max_impulse, max_impulse);
@@ -562,10 +610,7 @@ pub(super) fn drive_pair(
     omega = sub3(scale3(omega, impulse), reaction);
     let motion = add3(cross3(omega, r), cross3(twist, arm));
     let dv = add3(scale3(axis, impulse / mu), project(motion));
-    a.lin_vel = sub3(a.lin_vel, scale3(dv, b.mass / total));
-    b.lin_vel = add3(b.lin_vel, scale3(dv, a.mass / total));
-    a.ang_vel = add3(a.ang_vel, omega);
-    b.ang_vel = add3(b.ang_vel, add3(omega, twist));
+    Some(PairMotion { dv, common: omega, twist })
 }
 
 #[derive(Clone, Copy)]

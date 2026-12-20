@@ -660,6 +660,17 @@ pub(super) fn force_travel(bodies: &[SimulatedAssembly], constraints: &[Mechanic
     let zero = Aabb3 { min: [0.;3], max: [0.;3] };
     for mc in constraints {
         let (first, reaction) = match mc.kind {
+            ConstraintKind::Hinge(_) | ConstraintKind::Prismatic { .. }
+                if mc.ep0.body().is_some() && mc.ep1.body().is_some() => {
+                let a = &bodies[mc.ep0.body().unwrap()];
+                let b = &bodies[mc.ep1.body().unwrap()];
+                let (p, r, ..) = eval_endpoint(&mc.ep0, bodies);
+                let (q, s, ..) = eval_endpoint(&mc.ep1, bodies);
+                let Some(motion) = slider::pair_motion(mc, a, b, &r, &s, p, q, dt, gravity, true)
+                    else { continue };
+                if motion.dv == [0.;3] { continue; }
+                (scale3(motion.dv, -a.mass * b.mass / (a.mass + b.mass)), true)
+            }
             ConstraintKind::Hinge(_) | ConstraintKind::Prismatic { spin: Some(_), .. }
                 if (mc.ep0.body().is_none() || mc.ep1.body().is_none())
                     && fixed_axis_drive(mc).is_some_and(|(spin, _)| spin.powered()) => {
