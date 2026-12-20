@@ -4,7 +4,7 @@ use super::world::class_is_a_pub as is_a;
 
 // Receipts can precede numeric enum conversion. A tagged value of a
 // different enum type must not compare equal just because its number matches.
-pub(super) fn received_part_type(value: &Value) -> Option<i64> {
+pub(crate) fn received_part_type(value: &Value) -> Option<i64> {
     if !value.is_i64() && !value.get("$enum").is_some_and(|e| e["type"] == "PartType") {
         return None;
     }

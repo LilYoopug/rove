@@ -329,7 +329,7 @@ pub(crate) fn moments(size: [f64;3], shape: i64) -> [f64;3] {
 }
 
 /// The solid a BasePart touches with, as Enum.PartType numbers (Ball 0,
-/// Block 1, Cylinder 2, Wedge 3, CornerWedge 4). MeshPart, UnionOperation and
+/// Block 1, Cylinder 2, Wedge 3, CornerWedge 4, Capsule 5). MeshPart, UnionOperation and
 /// every other class use the oriented box of Size; a listener narrows that to
 /// the hulls in its PhysicalConfigData when they decode (`touch_hulls`).
 /// A Part whose Shape was never received is a Block only when its creation
@@ -344,7 +344,14 @@ fn touch_shape_node(view: &WorldView, node: &ReadOnlyNode) -> Option<i64> {
         "WedgePart" => Some(3),
         "CornerWedgePart" => Some(4),
         class if crate::collision_world::ShapeKind::has_shape(class) => match node.property(received::latest_key(node,"Shape","shape")) {
-            Some(v) => crate::collision_world::ShapeKind::part_type(&v),
+            Some(v) => {
+                // Older snapshots omit the enum type, sometimes even the $enum wrapper.
+                let item = v.get("$enum").unwrap_or(&v);
+                if item.get("type").is_some_and(|ty| ty != "PartType") {
+                    return None;
+                }
+                crate::rust_host::world_aliases::received_part_type(item.get("value").unwrap_or(item))
+            }
             None => received::constructor_known(view, node.id()).then_some(1),
         },
         _ => Some(1),
@@ -2732,6 +2739,38 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn received_capsule_mass_and_rounded_contacts_follow_shape_updates() {
+        let mut store = WorldStore::from_snapshot(&json!({"version":1,"nodes":[
+            {"id":"p","class_name":"Part","received_creation_complete":true,
+                "properties":{"Size":[2,6,2],"Shape":1,"CustomPhysicalProperties":{"$physical_properties":[1,0,0,1,1]}}}
+        ]})).unwrap();
+        for (seq, fields, expected) in [
+            (1,json!({"shape":5}),Some(5)),
+            (2,json!({"Shape":{"$enum":{"type":"PartType","value":5}}}),Some(5)),
+            (3,json!({"shape":{"value":1}}),Some(1)),
+            (4,json!({"Shape":{"$enum":{"type":"Material","value":5}}}),None),
+            (5,json!({"shape":6}),None),
+        ] {
+            store.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":[
+                {"kind":"set","id":"p","sequence":seq,"fields":fields}
+            ]})).unwrap();
+            let view = store.view();
+            assert_eq!(touch_shape(&view,"p"),expected);
+            assert_eq!(moving_shape(&view,"p"),expected);
+            let Some(shape) = expected else { continue };
+            let size = size(&view,"p").unwrap();
+            let mass = Scene::default().body_mass(&view,"p",size).unwrap();
+            let want = if shape == 5 { 16.*std::f64::consts::PI/3. } else { 24. };
+            assert!((mass-want).abs()<1e-6,"{mass} vs {want}");
+            let rotation = [1.,0.,0.,0.,1.,0.,0.,0.,1.];
+            let body = PosedPrimitive { position:[0.;3],rotation,size,shape };
+            let probe = |x| PosedPrimitive { position:[x,2.9,0.],rotation,size:[0.1;3],shape:1 };
+            assert_eq!(primitives_overlap(&body,&probe(0.)),Some(true));
+            assert_eq!(primitives_overlap(&body,&probe(0.9)),Some(shape == 1));
+        }
+    }
+
     #[test]
     fn newer_geometry_aliases_drive_contacts_and_mass() {
         let mut store = WorldStore::from_snapshot(&json!({"version":1,"nodes":[
