@@ -410,7 +410,7 @@ fn object<const N: usize>(fields: [(&str, Value); N]) -> Value {
     Value::Object(fields.into_iter().map(|(key, value)| (key.to_owned(), value)).collect())
 }
 
-pub use curves::{decode_float_keys, preview_budget, curve_preview_times, Key as FloatKey};
+pub use curves::{decode_float_keys, decode_marker_keys, preview_budget, curve_preview_times, Key as FloatKey};
 pub const CURVE_TREE: &str = "curve_tree";
 
 mod curves {
@@ -455,7 +455,7 @@ mod curves {
             let payload = match node.class {
                 "Folder" | "Vector3Curve" => Value::Null,
                 "EulerRotationCurve" => enumeration(&node,"RotationOrder").ok()?,
-                "FloatCurve" => match node.props.get("ValuesAndTimes") {
+                "FloatCurve" | "MarkerCurve" => match node.props.get("ValuesAndTimes") {
                     PropRef::Bin(bytes) => {
                         remaining = remaining.checked_sub(bytes.len()*2)?;
                         let mut hex = String::with_capacity(bytes.len()*2);
@@ -489,6 +489,62 @@ mod curves {
             _ => return None,
         };
         decode_float_keys(bytes)
+    }
+
+    /// Version 2 marker strings are NUL-terminated and followed by a
+    /// version 1 array of signed 2400 Hz timestamps. Borrow text until use.
+    pub fn decode_marker_keys(bytes: &[u8]) -> Option<Vec<(f64, &str)>> {
+        let count = u32_at(bytes, 4)?;
+        if count > 16_384 || u32_at(bytes, 0)? != 2 || bytes.len() < 16 + count * 5 {
+            return None;
+        }
+        let at = bytes.len() - 8 - count * 4;
+        if u32_at(bytes, at)? != 1 || u32_at(bytes, at + 4)? != count {
+            return None;
+        }
+        let mut text = &bytes[8..at];
+        let mut keys = Vec::with_capacity(count);
+        for i in 0..count {
+            let end = text.iter().position(|&b| b == 0)?;
+            let value = std::str::from_utf8(&text[..end]).ok()?;
+            if value.chars().take(65).count() > 64 || value.chars().any(char::is_control) {
+                return None;
+            }
+            text = &text[end+1..];
+            let ticks = u32_at(bytes, at + 8 + i*4)? as i32;
+            let time = ticks as f64 / TICKS_PER_SECOND;
+            if keys.last().is_some_and(|&(prev, _)| prev >= time) {
+                return None;
+            }
+            keys.push((time, value));
+        }
+        text.is_empty().then_some(keys)
+    }
+
+    fn collect_markers<D: Dom>(dom: &D, clip: &Node<D::Id>) -> Result<Vec<(f64, Value)>, &'static str> {
+        let mut markers = Vec::new();
+        let mut pending: Vec<_> = clip.children.iter().rev().copied().collect();
+        while let Some(id) = pending.pop() {
+            let node = dom.get(id).ok_or("missing_curve_node")?;
+            if node.class == "Folder" {
+                pending.extend(node.children.iter().rev().copied());
+            } else if node.class == "MarkerCurve" {
+                let keys = match node.props.get("ValuesAndTimes") {
+                    PropRef::Missing => continue,
+                    PropRef::Bin(bytes) => decode_marker_keys(bytes).ok_or("invalid_marker_curve")?,
+                    _ => return Err("invalid_marker_curve"),
+                };
+                if node.name.len() > 256 || markers.len() + keys.len() > 20_000 {
+                    return Err("marker_limit");
+                }
+                for (time, value) in keys {
+                    if !(0.0..=86400.0).contains(&time) { return Err("keyframe_time_limit"); }
+                    markers.push((time, json!({"name":node.name,"value":value})));
+                }
+            }
+        }
+        markers.sort_by(|a,b| a.0.total_cmp(&b.0));
+        Ok(markers)
     }
 
     pub fn decode_float_keys(bytes: &[u8]) -> Option<Vec<Key>> {
@@ -623,7 +679,7 @@ mod curves {
                     walk(dom, &child, path, depth + 1, channels, numbers)?;
                     path.pop();
                 }
-                _ => {} // RotationCurve, MarkerCurve ...: not sampled.
+                _ => {} // Markers are collected separately, including at the root.
             }
         }
         if has && !channel.path.is_empty() {
@@ -708,6 +764,7 @@ mod curves {
         Ok((60_000 / channels.max(1)).min(20_000).min((MAX_NODES - 1).saturating_sub(extra_nodes) / nodes))
     }
 
+    #[cfg(test)]
     fn preview_times(times: Vec<f64>, length: f64, budget: usize) -> Result<Vec<f64>, &'static str> {
         curve_preview_times(times, length, budget, Vec::new())
     }
@@ -778,22 +835,33 @@ mod curves {
                 walk(dom, &root, &mut path, 0, &mut channels, &mut numbers)?;
             }
         }
-        if channels.is_empty() && numbers.is_empty() {
+        let markers = collect_markers(dom, clip)?;
+        let markers_only = channels.is_empty() && numbers.is_empty();
+        if markers_only && markers.is_empty() {
             return Err("empty_curve_animation");
         }
         let budget = preview_budget(channels.iter().map(|c| c.path.as_slice()),
-            numbers.iter().map(|n| n.path.as_slice()), rigs.len())?;
+            numbers.iter().map(|n| n.path.as_slice()), rigs.len() + markers.len())?;
         let times: Vec<f64> = channels
             .iter()
             .flat_map(|c| c.position.iter().chain(c.rotation.iter()))
             .chain(numbers.iter().map(|n| &n.keys))
             .flat_map(|keys| keys.iter().map(|k| k.time))
             .collect();
-        let length = times.iter().cloned().fold(0.0f64, f64::max);
+        let length = times.iter().copied().fold(markers.last().map_or(0., |m| m.0), f64::max);
         if !(0.0..=86400.0).contains(&length) {
             return Err("keyframe_time_limit");
         }
-        let times = preview_times(times, length, budget)?;
+        let mut required: Vec<_> = markers.iter().map(|m| m.0).collect();
+        let times = if markers_only {
+            required.insert(0, 0.);
+            required.dedup();
+            if required.len() > budget { return Err("marker_limit"); }
+            required
+        } else {
+            curve_preview_times(times, length, budget, required)?
+        };
+        let mut markers = markers.into_iter().peekable();
         let frames: Vec<Value> = times
             .iter()
             .map(|&t| {
@@ -810,12 +878,16 @@ mod curves {
                     .map(|n| json!({"path":n.path,"value":sample(&n.keys, t),"weight":1.0,
                         "easing_style":Value::Null,"easing_direction":Value::Null}))
                     .collect();
+                let mut events = Vec::new();
+                while markers.peek().is_some_and(|m| m.0 == t) {
+                    events.push(markers.next().unwrap().1);
+                }
                 object([
                     ("time", json!(t)),
                     ("name", json!("Keyframe")),
                     ("poses", rows(packer, poses, false)),
                     ("number_poses", rows(packer, number_poses, true)),
-                    ("markers", json!([])),
+                    ("markers", Value::Array(events)),
                 ])
             })
             .collect();
@@ -1039,6 +1111,31 @@ mod tests {
         assert_eq!(numbers.len(), 1);
         assert_eq!(numbers[0]["path"], json!(["Head", "FaceControls", "JawDrop"]));
         assert_eq!(numbers[0]["value"], 0.25);
+    }
+
+    #[test]
+    fn binary_markers_keep_shared_times_and_validate_sections() {
+        let mut bytes = vec![2,0,0,0, 2,0,0,0];
+        bytes.extend(b"step\0\0");
+        for word in [1u32,2,601,2400] { bytes.extend(word.to_le_bytes()); }
+        for end in 0..bytes.len() {
+            assert!(decode_marker_keys(&bytes[..end]).is_none());
+        }
+        let marker = |name: &str| InstanceBuilder::new("MarkerCurve").with_name(name)
+            .with_property("ValuesAndTimes", BinaryString::from(bytes.clone()));
+        let clip = InstanceBuilder::new("CurveAnimation").with_child(marker("Left"))
+            .with_child(InstanceBuilder::new("Folder").with_child(marker("Right")));
+        let out = decode_authored(clip).unwrap();
+        let frames = out["keyframes"].as_array().unwrap();
+        assert_eq!(frames.len(), 3);
+        assert_eq!(frames[1]["time"], 601./2400.);
+        assert_eq!(frames[1]["markers"], json!([
+            {"name":"Left","value":"step"},{"name":"Right","value":"step"}
+        ]));
+        assert_eq!(frames[2]["markers"][0]["value"], "");
+        assert_eq!(out["length"], 1.);
+        bytes[8] = 255;
+        assert!(decode_marker_keys(&bytes).is_none());
     }
 
     #[test]

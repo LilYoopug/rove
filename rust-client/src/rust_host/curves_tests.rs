@@ -590,6 +590,31 @@ fn invalid_input_and_budget_failures_are_atomic() {
 }
 
 #[test]
+fn received_marker_keys_refresh_and_clone_independently() {
+    let (lua,ctx,_)=setup();
+    let mut bytes=vec![2,0,0,0,1,0,0,0];
+    bytes.extend(b"beat\0");
+    for word in [1i32,1,-1200] { bytes.extend(word.to_le_bytes()); }
+    let payload=json!({"$bytes_hex":values::hex_encode(&bytes)});
+    world::apply_delta_with_lua(&lua,&ctx,&json!({"version":1,"delta":true,"sequence":1,"actions":[
+        {"kind":"create","sequence":1,"node":{"id":"received","class_name":"MarkerCurve","name":"Received",
+        "parent":"workspace","properties":{"Archivable":true,"ValuesAndTimes":payload},
+        "attributes":{},"attributes_known":true,"collection_tags":[],"collection_tags_known":true}}
+    ]}),None).unwrap();
+    lua.load(r#"
+        local c=workspace.Received
+        assert(c.Length==1 and c:GetMarkerAtIndex(1).Time==-.5)
+        copy=c:Clone()
+        copy:InsertMarkerAtTime(1,"new")
+        assert(c.Length==1 and copy.Length==2)
+    "#).exec().unwrap();
+    world::apply_delta_with_lua(&lua,&ctx,&json!({"version":1,"delta":true,"sequence":2,"actions":[
+        {"kind":"set","sequence":2,"id":"received","property":"ValuesAndTimes","value":{"$bytes_hex":"02"}}
+    ]}),None).unwrap();
+    lua.load("assert(not pcall(function() workspace.Received:GetMarkers() end) and copy:GetMarkers()[1].Value=='beat')").exec().unwrap();
+}
+
+#[test]
 fn received_float_keys_drive_sampling_cloning_and_clip_duration() {
     let (lua, ctx, _) = setup();
     let payload = |ticks:u32| {

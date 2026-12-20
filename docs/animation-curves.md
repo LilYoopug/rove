@@ -63,10 +63,11 @@ payload has a 192 KiB accounted limit and uses the existing value codec limits.
 Times and tangents must be finite and fit a float. Oversized or malformed
 changes fail before replacing stored keys.
 
-This implements editable local curves and their sampling APIs. It does not yet
-decode received ValuesAndTimes binary payloads or drive AnimationTracks from
-CurveAnimation assets. Missing received key data stays unavailable; SetKeys can
-explicitly replace it. Native Studio differential checks, including nonzero
+Received FloatCurve and MarkerCurve instances decode supported ValuesAndTimes
+payloads. Imported CurveAnimation clips can drive AnimationTracks, including
+marker signals from root and nested MarkerCurves. Marker times are preserved
+when reducing motion samples for the KeyframeSequence preview. Missing or
+malformed received key data stays unavailable. Native Studio checks, including nonzero
 rotation tangents and duplicate-key edge cases, remain to be measured.
 
 Run `examples/animation-curves-smoke.luau` with the normal offline snapshot to

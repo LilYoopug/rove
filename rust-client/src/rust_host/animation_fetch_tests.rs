@@ -341,6 +341,44 @@ fn locally_registered_graph_copies_are_editable_and_do_not_request_assets() {
 }
 
 #[test]
+fn imported_marker_curves_drive_track_events_and_editable_keys() {
+    use base64::Engine;
+    let mut bytes = vec![2,0,0,0, 2,0,0,0];
+    bytes.extend(b"left\0right\0");
+    for word in [1u32,2,600,2400] { bytes.extend(word.to_le_bytes()); }
+    let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+    let xml = format!(r#"<roblox version="4">
+        <Item class="CurveAnimation" referent="a"><Properties><string name="Name">Steps</string></Properties>
+        <Item class="Folder" referent="b"><Properties><string name="Name">Events</string></Properties>
+        <Item class="MarkerCurve" referent="c"><Properties><string name="Name">Foot</string>
+        <BinaryString name="ValuesAndTimes">{encoded}</BinaryString></Properties></Item></Item></Item></roblox>"#);
+    let (clip,_)=animation_codec::decode_packed(xml.as_bytes()).unwrap();
+    let (lua,ctx,scheduler)=setup();
+    start(&lua,&scheduler,r#"
+        local provider=game:GetService("AnimationClipProvider")
+        local copy=provider:GetAnimationClipAsync("asset")
+        local foot=copy.Events.Foot
+        assert(copy:IsA("CurveAnimation") and foot.Length==2 and copy.Length==1)
+        assert(foot:GetMarkerAtIndex(1).Time==.25 and foot:GetMarkerAtIndex(2).Value=="right")
+        foot:InsertMarkerAtTime(.25,"edited")
+        local seq=game:GetService("KeyframeSequenceProvider"):GetKeyframeSequenceAsync("asset")
+        assert(seq:GetKeyframes()[2].Foot.Value=="left")
+        local animator=Instance.new("Animator",Instance.new("AnimationController",workspace))
+        local a=Instance.new("Animation")
+        a.AnimationId="asset"
+        track=animator:LoadAnimation(a)
+        hits={}
+        track:GetMarkerReachedSignal("Foot"):Connect(function(v) table.insert(hits,v) end)
+        track:Play(0)
+    "#);
+    complete(&lua,clip);
+    finish(&lua,&ctx,&scheduler);
+    super::super::step(&lua,&ctx,0.25).unwrap();
+    run(&lua,&scheduler);
+    lua.load("assert(#hits==1 and hits[1]=='left')").exec().unwrap();
+}
+
+#[test]
 fn imported_curve_asset_preserves_authored_steps_and_editable_keys() {
     use base64::Engine;
     let mut bytes = Vec::new();
