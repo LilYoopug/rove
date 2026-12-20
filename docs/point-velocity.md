@@ -16,6 +16,8 @@ center of mass is zero. An offset center (for example, a wedge's) still needs
 rotation to locate it in world space unless a current assembly center is
 available. When CFrame is absent, mass, inertia and impulse calculations can
 combine Position with Orientation (YXZ) or Rotation (XYZ), in degrees.
+Newer position or angle observations update only that component of a
+previously received CFrame. A subsequent full frame supersedes both.
 Local spinning assemblies reuse the root-selection traversal for
 the center calculation, including when queried through a non-root part.
 

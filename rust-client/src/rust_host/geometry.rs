@@ -6385,15 +6385,35 @@ fn mass_local_center(ctx: &WorldRef, id: &str) -> mlua::Result<[f64; 3]> {
 }
 
 fn mass_frame(ctx: &WorldRef, id: &str, need_rotation: bool) -> mlua::Result<CFrameValue> {
-    let missing = match world::get_property(ctx, id, "CFrame") {
-        Ok(value) => return read_frame(&value),
-        Err(error) => error,
+    let base = world::get_property(ctx, id, "CFrame");
+    let mut frame = match &base {
+        Ok(value) => {
+            let mut frame = read_frame(value)?;
+            // Use the same component precedence as the part property reader.
+            // Keep a full matrix intact unless newer angles actually arrived.
+            let (position, angles) = {
+                let w = ctx.borrow();
+                let data = world::local_data(&w, id);
+                let projected = w.nodes.projected(id);
+                let newer = |key| super::movement::independent_part_alias(data, projected, key);
+                (newer("Position"), need_rotation && (newer("Orientation") || newer("Rotation")))
+            };
+            if position {
+                frame.position = part_velocity::motion_vector(
+                    &world::get_property(ctx, id, "Position")?, "Position")?;
+            }
+            if !angles { return Ok(frame); }
+            frame
+        }
+        Err(_) => {
+            let position = world::get_property(ctx, id, "Position")?;
+            let position = part_velocity::motion_vector(&position, "Position")?;
+            CFrameValue::new(position, [1.,0.,0.,0.,1.,0.,0.,0.,1.])
+        }
     };
-    let Ok(position) = world::get_property(ctx, id, "Position") else { return Err(missing) };
-    let position = part_velocity::motion_vector(&position, "Position")?;
     // A centroid at the origin is independent of the part's orientation.
     if !need_rotation {
-        return Ok(CFrameValue::new(position, [1.,0.,0.,0.,1.,0.,0.,0.,1.]));
+        return Ok(frame);
     }
     // Partial observations may carry Euler angles instead of a matrix.
     // Orientation uses YXZ, Rotation uses XYZ. Prefer the newest report.
@@ -6407,9 +6427,10 @@ fn mass_frame(ctx: &WorldRef, id: &str, need_rotation: bool) -> mlua::Result<CFr
         if value.is_null() { continue; }
         let [x,y,z] = part_velocity::motion_vector(&value, key)?.map(f64::to_radians);
         let rotation = super::cframe::euler(x, y, z, key == "Orientation")?.rotation;
-        return Ok(CFrameValue::new(position, orthonormal_rotation(rotation)));
+        frame.rotation = orthonormal_rotation(rotation);
+        return Ok(frame);
     }
-    Err(missing)
+    base.map(|_| frame)
 }
 
 fn mass_world_center(ctx: &WorldRef, id: &str) -> mlua::Result<[f64; 3]> {
