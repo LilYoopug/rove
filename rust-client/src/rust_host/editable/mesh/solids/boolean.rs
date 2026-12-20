@@ -360,31 +360,31 @@ fn append_groups(
     class: &'static str,
     list: &Table,
 ) -> Result<()> {
-    let history = if class == "MeshPart" || groups.is_empty() {
-        None
-    } else {
-        History::capture(ctx, inputs)
-    };
-    for s in groups {
-        let result = bake_as(lua, ctx, inputs.first(), s, opts, false, class);
-        match result {
-            Ok(v) => {
-                if let Some(history) = &history {
-                    history::attach(ctx, &v, history);
-                }
-                list.raw_push(v)?;
-            }
-            Err(e) => {
-                for item in list.sequence_values::<Value>().flatten() {
-                    if let Some(id) = world::instance_id(&item) {
-                        let _ = world::destroy_instance(lua, ctx, &id);
-                    }
+    let result = (|| {
+        let history = if class == "MeshPart" || groups.is_empty() {
+            None
+        } else {
+            Some(History::capture(ctx, inputs)?)
+        };
+        for s in groups {
+            let part = bake_as(lua, ctx, inputs.first(), s, opts, false, class, history.clone())?;
+            if let Err(e) = list.raw_push(part.clone()) {
+                if let Some(id) = world::instance_id(&part) {
+                    let _ = world::destroy_instance(lua, ctx, &id);
                 }
                 return Err(e);
             }
         }
+        Ok(())
+    })();
+    if result.is_err() {
+        for item in list.sequence_values::<Value>().flatten() {
+            if let Some(id) = world::instance_id(&item) {
+                let _ = world::destroy_instance(lua, ctx, &id);
+            }
+        }
     }
-    Ok(())
+    result
 }
 
 fn batch(lua: &Lua, ctx: &WorldRef, args: MultiValue, negate: bool) -> Result<Table> {
