@@ -35,7 +35,8 @@ impl Results {
 }
 struct Solved {
     topology: u64,
-    path: Rc<[Rc<str>]>,
+    // Child IDs index the immutable links in this solution's rig.
+    path: Rc<[Box<str>]>,
     mode: u64,
     rig: Rc<Rig>,
     root: String,
@@ -146,6 +147,7 @@ fn animator(ctx: &WorldRef, id: &str) -> Option<String> {
 
 struct Segment<'a> {
     link: &'a Link,
+    child: &'a str,
     c0: Pose,
     c1: Pose,
     base: Pose,
@@ -327,7 +329,7 @@ fn part_pose(ctx: &WorldRef, id: &str, rig: &Rig, store: &Store, desired: &Poses
             local = mul(&offset, &local);
             owner = driver;
         }
-        let Some(Some(link)) = index.get(&owner) else { break };
+        let Some((child, Some(link))) = index.get_key_value(&owner) else { break };
         if !link.bone && (truth(ctx, &owner, "Anchored")
             || !truth(ctx, &link.joint, "Enabled")
             || (link.socket && !truth(ctx, &link.joint, "IsKinematic"))) {
@@ -336,7 +338,7 @@ fn part_pose(ctx: &WorldRef, id: &str, rig: &Rig, store: &Store, desired: &Poses
         if seen.len() >= MAX_LINKS || !seen.insert(owner.clone()) {
             return None;
         }
-        let segment = Segment::new(ctx, link, store, desired)?;
+        let segment = Segment::new(ctx, child, link, store, desired)?;
         local = mul(&segment.relative(), &local);
         owner = link.parent.clone();
     }
@@ -344,7 +346,7 @@ fn part_pose(ctx: &WorldRef, id: &str, rig: &Rig, store: &Store, desired: &Poses
     Some(mul(&base, &local)).filter(valid)
 }
 impl<'a> Segment<'a> {
-    fn new(ctx: &WorldRef, link: &'a Link, store: &Store, desired: &Poses) -> Option<Self> {
+    fn new(ctx: &WorldRef, child: &'a str, link: &'a Link, store: &Store, desired: &Poses) -> Option<Self> {
         let id = &*link.joint;
         if !link.bone && !truth(ctx, id, "Enabled") {
             return None;
@@ -369,7 +371,7 @@ impl<'a> Segment<'a> {
             (read(ctx, id, "C0")?, read(ctx, id, "C1")?)
         };
         let base = pending_pose(ctx, id, store, desired).unwrap_or_else(identity);
-        Some(Self { link, c0, c1, base })
+        Some(Self { link, child, c0, c1, base })
     }
     fn relative(&self) -> Pose {
         mul(&mul(&self.c0, &self.base), &inv(&self.c1))
@@ -413,8 +415,9 @@ fn resolve<'a>(
         if joints.len() >= MAX_LINKS {
             return None;
         }
-        let link = index.get(&current)?.as_ref()?;
-        let mut segment = Segment::new(ctx, link, store, desired)?;
+        let (child, entry) = index.get_key_value(&current)?;
+        let link = entry.as_ref()?;
+        let mut segment = Segment::new(ctx, child, link, store, desired)?;
         current = link.parent.clone();
         // Part0 may be mounted on a rigid extension of the preceding
         // joint. Fold that extension into C0 for both solving and writeback.
@@ -426,9 +429,8 @@ fn resolve<'a>(
         joints.push(segment);
     }
     let root_joint = index
-        .get(&root)
-        .and_then(Option::as_ref)
-        .and_then(|link| Segment::new(ctx, link, store, desired));
+        .get_key_value(&root)
+        .and_then(|(child, entry)| Segment::new(ctx, child, entry.as_ref()?, store, desired));
     if joints.is_empty() && root_joint.is_none() {
         return None;
     }
@@ -955,8 +957,18 @@ fn two_hinge_reach(
 }
 
 impl Chain<'_> {
-    fn path(&self) -> impl Iterator<Item = &Rc<str>> {
-        self.root_joint.iter().chain(&self.joints).map(|segment| &segment.link.joint)
+    fn same_path(&self, rig: &Rc<Rig>, prev: &Solved) -> bool {
+        if self.nodes.len() != prev.nodes.len() || rig.model != prev.rig.model
+            || self.joints.len() + usize::from(self.root_joint.is_some()) != prev.path.len() {
+            return false;
+        }
+        let Some(old) = prev.rig.ik_links.get() else { return false };
+        let unchanged = Rc::ptr_eq(rig, &prev.rig);
+        self.root_joint.iter().chain(&self.joints).zip(prev.path.iter()).all(|(seg, child)| {
+            seg.child == child.as_ref() && (unchanged ||
+                old.0.get(seg.child).and_then(Option::as_ref).is_some_and(|link|
+                    link.joint == seg.link.joint && link.parent == seg.link.parent))
+        })
     }
 
     fn constrain(&self, ctx: &WorldRef, rig: &Rig, nodes: &mut [Pose], reach: Option<Point>, pole: Option<Point>) {
@@ -966,9 +978,7 @@ impl Chain<'_> {
         for (i, seg) in self.root_joint.iter().map(|s| (0, s))
             .chain(self.joints.iter().enumerate().map(|(i, s)| (i + 1, s))) {
             if !seg.link.bone && !seg.link.socket {
-                if let Some(child) = reference(ctx, &seg.link.joint, "Part1") {
-                    candidates.insert(child, (i, seg));
-                }
+                candidates.insert(seg.child, (i, seg));
             }
         }
         if candidates.is_empty() { return; }
@@ -979,7 +989,7 @@ impl Chain<'_> {
             if !truth(ctx, id, "Enabled") { continue; }
             let socket = |key| socket_offset(ctx, reference(ctx, id, key)?, None);
             let Some((child, b)) = socket("Attachment1") else { continue };
-            let Some(&(i, seg)) = candidates.get(&child) else { continue };
+            let Some(&(i, seg)) = candidates.get(child.as_str()) else { continue };
             let Some((parent, a)) = socket("Attachment0") else { continue };
             if parent != seg.link.parent || length(sub(b.position, seg.c1.position)) > 1e-4 {
                 continue;
@@ -1125,7 +1135,8 @@ impl Chain<'_> {
             .ik
             .controls
             .get(id)
-            .filter(|r| r.mode == mode && r.root == self.root && r.end == self.end && r.target == self.target);
+            .filter(|r| r.mode == mode && r.root == self.root && r.end == self.end
+                && r.target == self.target && self.same_path(&rig, r));
         let (smoothed, velocity) =
             smooth(prev, &raw, store.clock, number(ctx, id, "SmoothTime", 0.05))?;
         if !valid(&raw) || !valid(&smoothed) {
@@ -1227,8 +1238,8 @@ impl Chain<'_> {
             desired.insert(key.to_string(), frame);
         }
         // Keep the usual unchanged chain allocation-free across frames.
-        let path = prev.filter(|s| self.path().eq(s.path.iter()))
-            .map_or_else(|| self.path().cloned().collect(), |s| s.path.clone());
+        let path = prev.map_or_else(|| self.root_joint.iter().chain(&self.joints)
+            .map(|seg| Box::<str>::from(seg.child)).collect(), |s| s.path.clone());
         Some(Solved {
             topology: ctx.borrow().joint_topology_revision,
             path,
@@ -1387,8 +1398,7 @@ fn query(
             // A world topology change or a rig rebuild need not touch this
             // control. Resolution checks the live links and rigid mounts,
             // but its nodes use the pre-IK rest pose, not the last solution.
-            if let Some(s) = prior.filter(|s| s.nodes.len() == chain.nodes.len()
-                && s.rig.model == rig.model && chain.path().eq(s.path.iter())) {
+            if let Some(s) = prior.filter(|s| chain.same_path(&rig, s)) {
                 return answer(lua, &query, index, Some(s));
             }
             if !matches!(query, Query::Raw | Query::Smoothed) {
