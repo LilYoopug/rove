@@ -3,6 +3,38 @@ use super::*;
 use crate::rust_host::cframe::{self, CFrameValue};
 
 #[test]
+fn graph_rotation_orders_match_luau() {
+    let lua = Lua::new();
+    crate::rust_host::enums::install(&lua).unwrap();
+    cframe::install(&lua).unwrap();
+    crate::rust_host::numeric::install(&lua).unwrap();
+    let defaults = serde_json::Map::new();
+    for name in ["XYZ", "XZY", "YZX", "YXZ", "ZXY", "ZYX"] {
+        for body in [
+            "return CFrame.fromEulerAngles(.2,.7,-.4,o).RightVector.Y",
+            "local x,y,z=CFrame.Angles(.2,.7,-.4):ToEulerAngles(o) return x+2*y+3*z",
+            "local f=CFrame.fromEulerAngles(math.pi/2,math.pi/2,.3,o) local x,y,z=f:toEulerAngles(o) return x+y+z",
+            "return CFrame.fromEulerAngles(CFrame.Angles(.2,.7,.4):ToEulerAngles(o)).LookVector.X",
+            "return if o.Name=='XYZ' then 9 else o.Value",
+        ] {
+            let text = format!("local o=Enum.RotationOrder.{name} {body}");
+            let expected = lua.load(&text).eval::<f64>().unwrap();
+            let actual = Formula::parse(&text, &defaults).and_then(|f| f.evaluate(None));
+            assert_eq!(actual, Some(expected), "{text}");
+        }
+    }
+    for bad in [
+        "CFrame.fromEulerAngles(1,2,3,0).X",
+        "CFrame.fromEulerAngles(1,2,3,Enum.RotationOrder.BAD).X",
+        "CFrame.identity:ToEulerAngles(nil)",
+        "CFrame.identity:ToEulerAngles('XYZ')",
+        "CFrame.identity:ToEulerAngles(Enum.Axis.X)",
+    ] {
+        assert!(Formula::parse(bad, &defaults).and_then(|f| f.evaluate(None)).is_none(), "{bad}");
+    }
+}
+
+#[test]
 fn graph_cframe_math_matches_luau() {
     let lua = Lua::new();
     crate::rust_host::cframe::install(&lua).unwrap();
@@ -372,8 +404,9 @@ enum VectorMethod {
     Unary(fn(f32) -> f32),
     Min, Max, Angle, FuzzyEq, IsClose,
 }
-enum FrameParts { Euler(usize), AxisAngle, Matrix }
+enum FrameParts { Euler(usize), OrderedEuler, AxisAngle, Matrix }
 enum Op {
+    RotationOrder(usize),
     Unpack(FrameParts, usize),
     AngleBetween,
     Orthonormalize,
@@ -430,6 +463,8 @@ impl Parser<'_> {
             FrameCtor::Angles
         } else if self.keyword("fromOrientation") || self.keyword("fromEulerAnglesYXZ") {
             FrameCtor::Orientation
+        } else if self.keyword("fromEulerAngles") {
+            FrameCtor::OrderedEuler
         } else if self.keyword("lookAt") {
             FrameCtor::LookAt
         } else if self.keyword("lookAlong") {
@@ -447,6 +482,7 @@ impl Parser<'_> {
         match (ctor, n) {
             (FrameCtor::New, 0 | 1 | 2 | 3 | 7 | 12)
             | (FrameCtor::Angles | FrameCtor::Orientation, 3)
+            | (FrameCtor::OrderedEuler, 3 | 4)
             | (FrameCtor::LookAt | FrameCtor::LookAlong, 2 | 3)
             | (FrameCtor::Matrix, 3 | 4)
             | (FrameCtor::AxisAngle | FrameCtor::Between, 2) => self.code.push(Op::Frame(ctor, n)),
@@ -748,7 +784,7 @@ impl Parser<'_> {
         }
         let (width, natural) = match self.code.last_mut() {
             Some(Op::Unpack(parts, width)) => (width, match parts {
-                FrameParts::Euler(_) => 3,
+                FrameParts::Euler(_) | FrameParts::OrderedEuler => 3,
                 FrameParts::AxisAngle => 2,
                 FrameParts::Matrix => 12,
             }),
@@ -836,6 +872,10 @@ impl Parser<'_> {
             self.eat(")").then_some(())?;
         } else if self.eat("math.") {
             self.math(depth)?;
+        } else if self.eat("Enum.RotationOrder.") {
+            let (_, order) = crate::rust_host::enums::catalog_iter("RotationOrder")?
+                .find(|(name, _)| self.keyword(name))?;
+            self.code.push(Op::RotationOrder(order as usize));
         } else if self.eat("CFrame.") {
             self.frame(depth)?;
         } else if self.eat("Vector3.") {
@@ -903,16 +943,22 @@ impl Parser<'_> {
                 let parts = if self.keyword("ToOrientation") || self.keyword("toOrientation")
                     || self.keyword("ToEulerAnglesYXZ") || self.keyword("toEulerAnglesYXZ") {
                     Some(FrameParts::Euler(3))
-                } else if self.keyword("ToEulerAnglesXYZ") || self.keyword("toEulerAnglesXYZ")
-                    || self.keyword("ToEulerAngles") || self.keyword("toEulerAngles") {
+                } else if self.keyword("ToEulerAnglesXYZ") || self.keyword("toEulerAnglesXYZ") {
                     Some(FrameParts::Euler(0))
+                } else if self.keyword("ToEulerAngles") || self.keyword("toEulerAngles") {
+                    Some(FrameParts::OrderedEuler)
                 } else if self.keyword("ToAxisAngle") || self.keyword("toAxisAngle") {
                     Some(FrameParts::AxisAngle)
                 } else if self.keyword("GetComponents") || self.keyword("components") {
                     Some(FrameParts::Matrix)
                 } else { None };
                 if let Some(parts) = parts {
-                    if self.arguments(depth)? != 0 { return None; }
+                    let parts = match (parts, self.arguments(depth)?) {
+                        (FrameParts::OrderedEuler, 0) => FrameParts::Euler(0),
+                        (FrameParts::OrderedEuler, 1) => FrameParts::OrderedEuler,
+                        (parts, 0) => parts,
+                        _ => return None,
+                    };
                     self.expandable = Some((depth, self.code.len()));
                     self.code.push(Op::Unpack(parts, 1));
                     continue;
@@ -968,6 +1014,8 @@ impl Parser<'_> {
                 "XVector",
                 "YVector",
                 "ZVector",
+                "Name",
+                "Value",
             ]
             .into_iter()
             .find(|m| self.keyword(m))?;
@@ -1138,13 +1186,20 @@ impl Formula {
                     n += width;
                     continue;
                 }
+                Op::RotationOrder(order) => RotationOrder(*order),
                 Op::Unpack(parts, width) => {
+                    let parts = if matches!(parts, FrameParts::OrderedEuler) {
+                        n = n.checked_sub(1)?;
+                        let RotationOrder(order) = stack[n] else { return None };
+                        &FrameParts::Euler(order)
+                    } else { parts };
                     n = n.checked_sub(1)?;
                     let Frame(f) = &stack[n] else { return None };
                     let f = *f;
                     let output = stack.get_mut(n..n + width)?;
                     output.fill(Nil);
                     match parts {
+                        FrameParts::OrderedEuler => return None,
                         FrameParts::Euler(order) => {
                             let (x,y,z) = cframe::ordered_euler_xyz(f.1.map(f64::from), *order);
                             for (slot, v) in output.iter_mut().zip([x,y,z]) {
@@ -1260,6 +1315,11 @@ impl Formula {
                     match &stack[n] {
                         Components(v) => v.member(key)?,
                         Frame(f) => f.member(key)?,
+                        RotationOrder(order) => match *key {
+                            "Name" => Text(crate::rust_host::enums::catalog_name("RotationOrder", *order as i64)?.as_bytes()),
+                            "Value" => Num(*order as f64),
+                            _ => return None,
+                        },
                         _ => return None,
                     }
                 }
@@ -1601,6 +1661,7 @@ impl Tuple {
 #[derive(Clone, Copy)]
 enum FrameCtor {
     New,
+    OrderedEuler,
     Angles,
     Orientation,
     LookAt,
@@ -1634,6 +1695,14 @@ impl FrameData {
         }
         let pos = [numbers[0], numbers[1], numbers[2]].map(f64::from);
         let frame = match ctor {
+            FrameCtor::OrderedEuler => {
+                let order = match args.get(3) {
+                    None => 0,
+                    Some(Scalar::RotationOrder(order)) => *order,
+                    _ => return None,
+                };
+                cframe::ordered_euler(args[0].number()?, args[1].number()?, args[2].number()?, order).ok()?
+            }
             FrameCtor::New => match args {
                 [a] => CFrameValue::new(vector(a)?.map(f64::from), cframe::IDENTITY_ROT),
                 [a, b] => CFrameValue::new(
@@ -1734,6 +1803,7 @@ impl FrameData {
 
 #[derive(Clone)]
 enum Scalar<'a> {
+    RotationOrder(usize),
     Frame(FrameData),
     Components(Tuple),
     Nil,
@@ -1774,6 +1844,7 @@ impl Scalar<'_> {
         use Scalar::*;
         match (self, other) {
             (Nil, Nil) => true,
+            (RotationOrder(a), RotationOrder(b)) => a == b,
             (Frame(a), Frame(b)) => a == b,
             (Components(a), Components(b)) => a == b,
             (Bool(a), Bool(b)) => a == b,
