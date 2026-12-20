@@ -117,6 +117,24 @@ fn terrain_triangle_keeps_slopes_and_clips_outside_edges() {
     }
 }
 
+// Transform the query into the member's local frame. Only transform
+// candidate faces back; the same cached mesh serves all riders and poses.
+pub(super) fn moving_shapes(
+    pose: geometry::PosedPrimitive, mesh: Option<&geometry::FixedGeometry>,
+    area: Aabb3, mut emit: impl FnMut(Collider),
+) {
+    if let Some(mesh) = mesh {
+        let inverse = transpose_mat(&pose.rotation);
+        let center = mul_mat_vec(&inverse, sub3(scale3(add3(area.min, area.max), 0.5), pose.position));
+        let half = world_extents(&inverse, scale3(sub3(area.max, area.min), 0.5));
+        if mesh.walk_faces(sub3(center, half), add3(center, half), TOUCH_MARGIN, |face| {
+            triangle(face.map(|p| add3(pose.position, mul_mat_vec(&pose.rotation, p))), &mut emit);
+        }) { return; }
+    }
+    let kind = ShapeKind::of("Part", Some(pose.shape));
+    if let Some(c) = Collider::new(kind, pose.position, pose.rotation, pose.size, false) { emit(c); }
+}
+
 fn visit_shapes(ctx: &world::WorldRef, cols: Colliders<'_>, col: &StaticCollider,
     area: Aabb3, mut emit: impl FnMut(Collider)) {
     if col.shape & precise::MESH != 0 {

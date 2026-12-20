@@ -4903,6 +4903,68 @@ fn rotating_welded_seam_prefers_center_support_in_either_member_order() {
 }
 
 #[test]
+fn spinning_baked_roof_only_blocks_jumps_under_material() {
+    for x in [0, -6, 6] {
+        run_after(&format!(r#"
+            workspace.Gravity=0
+            local model=Instance.new("Model")
+            for _,offset in {{-6,6}} do
+                local panel=Instance.new("Part",model)
+                panel.Size=v(6,.5,8)
+                panel.Position=v(offset,0,0)
+            end
+            local roof=game:GetService("GeometryService"):BakeToMeshAsync(model)
+            roof.Anchored=false
+            roof.CFrame=CFrame.new(0,23,0)
+            roof.Parent=workspace
+            roof.AssemblyAngularVelocity=v(0,2,0)
+            roof.AssemblyLinearVelocity=v(0,-1,0)
+            root.CFrame=CFrame.new({x},20,0)
+            root.AssemblyLinearVelocity=v(0,120,0)
+            h:Move(Vector3.zero,false)
+            root:BindToCollisionSummaries(function(rows)
+                for _,p in rows do if p.Part1==roof then impact=impact or p end end
+            end)
+            steps(1)
+            speed=root.AssemblyLinearVelocity.Y
+            gap={x}==0
+        "#),r#"
+            if gap then
+                assert(not impact and math.abs(speed-120)<.01,tostring(speed))
+            else
+                assert(impact and impact.Normal.Y<-.99 and speed<100,tostring(speed))
+            end
+        "#);
+    }
+}
+
+#[test]
+fn loose_baked_deck_keeps_its_opening_for_walkers() {
+    for x in [0, -8, 8] {
+        run(&format!(r#"
+            local model=Instance.new("Model")
+            for _,offset in {{-8,8}} do
+                local panel=Instance.new("Part",model)
+                panel.Size=v(8,2,8)
+                panel.Position=v(offset,0,0)
+            end
+            local deck=game:GetService("GeometryService"):BakeToMeshAsync(model)
+            deck.Anchored=false
+            deck.CustomPhysicalProperties=PhysicalProperties.new(10,0,0,100,1)
+            deck.CFrame=CFrame.new(0,1,0)*CFrame.Angles(0,math.pi/2,0)
+            deck.Parent=workspace
+            deck.AssemblyLinearVelocity=v(2,0,0)
+            root.CFrame=CFrame.new(0,12,{x})
+            h:Move(Vector3.zero,false)
+            steps(32)
+            local expected=if {x}==0 then 3 else 5
+            assert(math.abs(root.Position.Y-expected)<.03,tostring(root.Position))
+            assert((table.find(root:GetTouchingParts(),deck)~=nil)==({x}~=0),"mesh touch")
+        "#));
+    }
+}
+
+#[test]
 fn loose_turntable_carries_the_supporting_corner_after_pair_solves() {
     for side in [-1, 1] {
         run(&format!(r#"

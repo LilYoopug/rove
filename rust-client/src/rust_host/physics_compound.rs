@@ -596,10 +596,9 @@ impl Shapes {
     // A deck can cross the entire hip clearance in a single substep.
     // Cast the same footprint as the floor probe in the deck's frame.
     pub(super) fn landing(
-        &self, rider: &SimulatedAssembly, deck: &SimulatedAssembly, index: usize,
+        &self, ctx: &world::WorldRef, rider: &SimulatedAssembly, deck: &SimulatedAssembly, index: usize,
         ignore: &CollisionFilter, substep: f64,
     ) -> Option<Landing> {
-        use crate::collision_world::{Collider, ShapeKind};
         let walk = rider.walk.as_ref()?;
         let shared_fall = walk.gravity_arc() && shared_fall(deck) && substep > 0.;
         let half = rider.collision_half();
@@ -632,71 +631,71 @@ impl Shapes {
             if !path.overlaps(&p.bounds, TOUCH_MARGIN)
                 || assembly_ignores_part(rider, deck.contact_id(p.index).0, ignore) { continue; }
             let pose = precise::piece(deck, p.index);
-            let kind = ShapeKind::of("Part", Some(pose.shape));
-            let Some(c) = Collider::new(kind, pose.position, pose.rotation, pose.size, false) else { continue };
-            for (ray, (x,z)) in std::iter::once((0.,0.)).chain(crate::humanoid_motion::floor_corners(half)).enumerate() {
-                let offset = [x,0.,z];
-                let (time, point, n) = if bend != 0. {
-                    let origin = add3(sub3(end, travel), offset);
-                    if let Some((time, hit)) = crate::collision_world::CollisionWorld::moving_foot(
-                        &c, origin, linear, bend, slope,
-                    ) {
-                        (time, hit.position, hit.normal)
+            let mesh = deck.local_geometry(ctx, deck.contact_id(p.index).0).map(|(_, mesh)| mesh);
+            physics_walk::moving_shapes(pose, mesh, path, |c| {
+                for (ray, (x,z)) in std::iter::once((0.,0.)).chain(crate::humanoid_motion::floor_corners(half)).enumerate() {
+                    let offset = [x,0.,z];
+                    let (time, point, n) = if bend != 0. {
+                        let origin = add3(sub3(end, travel), offset);
+                        if let Some((time, hit)) = crate::collision_world::CollisionWorld::moving_foot(
+                            &c, origin, linear, bend, slope,
+                        ) {
+                            (time, hit.position, hit.normal)
+                        } else {
+                            // Retain the initial overlap tolerance for resting feet.
+                            let Some((distance, n)) = c.raycast(add3(start, offset), dir, length) else { continue };
+                            if distance * -dir[1] > TOUCH_MARGIN { continue; }
+                            (0., add3(add3(start, offset), scale3(dir, distance)), n)
+                        }
                     } else {
-                        // Retain the initial overlap tolerance for resting feet.
                         let Some((distance, n)) = c.raycast(add3(start, offset), dir, length) else { continue };
-                        if distance * -dir[1] > TOUCH_MARGIN { continue; }
-                        (0., add3(add3(start, offset), scale3(dir, distance)), n)
+                        let time = ((distance / length * -delta[1] - TOUCH_MARGIN) / -dy).clamp(0., 1.);
+                        (time, add3(add3(start, offset), scale3(dir, distance)), n)
+                    };
+                    if n[1] < slope { continue; }
+                    // The contact must still be under the rider at the endpoint.
+                    let origin = [end[0]+x, start[1], end[2]+z];
+                    let probe = TOUCH_MARGIN - travel[1];
+                    let Some((t, normal)) = c.raycast(origin, [0.,-1.,0.], probe) else { continue };
+                    let depth = probe - t;
+                    if normal[1] < slope || depth <= 0. { continue; }
+                    // Equal-height panels of one welded deck can cover different
+                    // rays. Match the standing probe order across the whole deck,
+                    // not just within each member.
+                    let probe_index = ray as u8;
+                    if best.is_none_or(|old: Landing| {
+                        if (time - old.time).abs() <= 1e-8 && (depth - old.depth).abs() <= 1e-7 {
+                            probe_index < old.probe
+                        } else {
+                            time < old.time || (time == old.time && depth > old.depth)
+                        }
+                    }) {
+                        let mut bounds = p.bounds;
+                        bounds.max[1] = end[1] + depth;
+                        best = Some(Landing { bounds, member: p.index, depth, time, point, normal: n, shared_fall, probe: probe_index });
                     }
-                } else {
-                    let Some((distance, n)) = c.raycast(add3(start, offset), dir, length) else { continue };
-                    let time = ((distance / length * -delta[1] - TOUCH_MARGIN) / -dy).clamp(0., 1.);
-                    (time, add3(add3(start, offset), scale3(dir, distance)), n)
-                };
-                if n[1] < slope { continue; }
-                // The contact must still be under the rider at the endpoint.
-                let origin = [end[0]+x, start[1], end[2]+z];
-                let probe = TOUCH_MARGIN - travel[1];
-                let Some((t, normal)) = c.raycast(origin, [0.,-1.,0.], probe) else { continue };
-                let depth = probe - t;
-                if normal[1] < slope || depth <= 0. { continue; }
-                // Equal-height panels of one welded deck can cover different
-                // rays. Match the standing probe order across the whole deck,
-                // not just within each member.
-                let probe_index = ray as u8;
-                if best.is_none_or(|old: Landing| {
-                    if (time - old.time).abs() <= 1e-8 && (depth - old.depth).abs() <= 1e-7 {
-                        probe_index < old.probe
-                    } else {
-                        time < old.time || (time == old.time && depth > old.depth)
-                    }
-                }) {
-                    let mut bounds = p.bounds;
-                    bounds.max[1] = end[1] + depth;
-                    best = Some(Landing { bounds, member: p.index, depth, time, point, normal: n, shared_fall, probe: probe_index });
+                    // A valid center support takes precedence on this piece.
+                    // Otherwise the first corner in probe order may be downhill
+                    // from another one that the rider crossed earlier.
+                    if x == 0. && z == 0. { break; }
                 }
-                // A valid center support takes precedence on this piece.
-                // Otherwise the first corner in probe order may be downhill
-                // from another one that the rider crossed earlier.
-                if x == 0. && z == 0. { break; }
-            }
+            });
         }
         best
     }
 
     // Sweep the controller's capsule in the other body's frame.
     pub(super) fn moving_body_hit(
-        &self, rider: &SimulatedAssembly, object: &SimulatedAssembly,
+        &self, ctx: &world::WorldRef, rider: &SimulatedAssembly, object: &SimulatedAssembly,
         object_index: usize, ignore: &CollisionFilter, substep: f64,
     ) -> Option<BodyHit> {
-        self.body_hit_since(rider, object, object_index, ignore, 0., substep)
+        self.body_hit_since(ctx, rider, object, object_index, ignore, 0., substep)
     }
 
     pub(super) fn body_hit_since(
-        &self, rider: &SimulatedAssembly, object: &SimulatedAssembly,
+        &self, ctx: &world::WorldRef, rider: &SimulatedAssembly, object: &SimulatedAssembly,
         object_index: usize, ignore: &CollisionFilter, since: f64, substep: f64,
     ) -> Option<BodyHit> {
-        use crate::collision_world::{Collider, ShapeKind};
         let (center, radius) = physics_walk::head_sphere(rider);
         // Trace the head relative to the object's final frame. A thin panel
         // may have crossed the entire sphere before the endpoint check.
@@ -745,7 +744,8 @@ impl Shapes {
             for (index, m) in object.parts().enumerate() {
                 if !m.can_collide || assembly_ignores_part(rider, m.id, ignore)
                     || !spin::sensor_bounds(object, m).is_some_and(|a| a.overlaps(&path, 0.)) { continue; }
-                if let Some(hit) = spin::walker_impact(object, m, rider, radius, height, since) {
+                let mesh = object.local_geometry(ctx, m.id).map(|(_, mesh)| mesh);
+                if let Some(hit) = spin::walker_impact(object, m, rider, mesh, radius, height, since) {
                     if earliest.is_none_or(|old: BodyHit| hit.fraction < old.time) {
                         earliest = Some(BodyHit {
                             time: hit.fraction, normal: hit.normal, depth: hit.depth,
@@ -764,73 +764,74 @@ impl Shapes {
             let (id, _) = object.contact_id(piece.index);
             if assembly_ignores_part(rider, id, ignore) { continue; }
             let pose = precise::piece(object, piece.index);
-            let kind = ShapeKind::of("Part", Some(pose.shape));
-            let Some(c) = Collider::new(kind, pose.position, pose.rotation, pose.size, false) else { continue };
-            if sideways && curve != 0. && !spin::traced(object) {
-                let bottom = rider.pos[1] - rider.collision_half()[1] + radius;
-                let height = (center[1] - bottom).max(0.);
-                let mut origin = start;
-                origin[1] -= height;
-                if let Some((t, normal, y)) = c.arc_side(origin, height, linear, curve, radius) {
-                    let time = since + (1. - since) * t;
-                    if best.is_none_or(|old: BodyHit| time < old.time) {
-                        let sphere_y = y + relative[1] * (1. - t);
-                        let depth = -dot3(relative, normal) * (1. - t);
-                        best = Some(BodyHit { time, normal, depth, member: piece.index, sphere_y, arc_bend: 0., rotating: None });
-                    }
-                    // A supporting vertical plane separates the entire
-                    // capsule from this piece before the side impact.
-                    continue;
-                }
-            } else if sideways {
-                let dir = scale3(head_path, 1. / head_length);
-                let bottom = rider.pos[1] - rider.collision_half()[1] + radius;
-                let height = (center[1] - bottom).max(0.);
-                let mut start = sub3(head_end, head_path);
-                start[1] -= height;
-                if let Some((distance, normal, y)) = c.capsule_impact(start, height, dir, radius, head_length) {
-                    if normal[1].abs() <= 1e-6 {
-                        let time = since + (1. - since) * (distance / head_length);
-                        let depth = (head_length - distance).max(0.) * -dot3(dir, normal);
+            let mesh = object.local_geometry(ctx, id).map(|(_, mesh)| mesh);
+            physics_walk::moving_shapes(pose, mesh, area, |c| {
+                if sideways && curve != 0. && !spin::traced(object) {
+                    let bottom = rider.pos[1] - rider.collision_half()[1] + radius;
+                    let height = (center[1] - bottom).max(0.);
+                    let mut origin = start;
+                    origin[1] -= height;
+                    if let Some((t, normal, y)) = c.arc_side(origin, height, linear, curve, radius) {
+                        let time = since + (1. - since) * t;
                         if best.is_none_or(|old: BodyHit| time < old.time) {
-                            // swept_pair expects the endpoint frame, before it
-                            // rewinds both bodies to the contact fraction.
-                            let sphere_y = center[1] + (y - start[1]) - height;
+                            let sphere_y = y + relative[1] * (1. - t);
+                            let depth = -dot3(relative, normal) * (1. - t);
                             best = Some(BodyHit { time, normal, depth, member: piece.index, sphere_y, arc_bend: 0., rotating: None });
+                        }
+                        // A supporting vertical plane separates the entire
+                        // capsule from this piece before the side impact.
+                        return;
+                    }
+                } else if sideways {
+                    let dir = scale3(head_path, 1. / head_length);
+                    let bottom = rider.pos[1] - rider.collision_half()[1] + radius;
+                    let height = (center[1] - bottom).max(0.);
+                    let mut start = sub3(head_end, head_path);
+                    start[1] -= height;
+                    if let Some((distance, normal, y)) = c.capsule_impact(start, height, dir, radius, head_length) {
+                        if normal[1].abs() <= 1e-6 {
+                            let time = since + (1. - since) * (distance / head_length);
+                            let depth = (head_length - distance).max(0.) * -dot3(dir, normal);
+                            if best.is_none_or(|old: BodyHit| time < old.time) {
+                                // swept_pair expects the endpoint frame, before it
+                                // rewinds both bodies to the contact fraction.
+                                let sphere_y = center[1] + (y - start[1]) - height;
+                                best = Some(BodyHit { time, normal, depth, member: piece.index, sphere_y, arc_bend: 0., rotating: None });
+                            }
                         }
                     }
                 }
-            }
-            if curve != 0. && !spin::traced(object) {
-                if let Some((t, hit)) = crate::collision_world::CollisionWorld::moving_head(&c, start, linear, curve, radius) {
-                    let time = since + (1. - since) * t;
-                    if best.is_none_or(|old: BodyHit| time < old.time) {
-                        let sphere_y = center[1] - bend * time * (1. - time);
-                        best = Some(BodyHit { time, normal: hit.normal, depth: 0., member: piece.index, sphere_y, arc_bend: bend, rotating: None });
+                if curve != 0. && !spin::traced(object) {
+                    if let Some((t, hit)) = crate::collision_world::CollisionWorld::moving_head(&c, start, linear, curve, radius) {
+                        let time = since + (1. - since) * t;
+                        if best.is_none_or(|old: BodyHit| time < old.time) {
+                            let sphere_y = center[1] - bend * time * (1. - time);
+                            best = Some(BodyHit { time, normal: hit.normal, depth: 0., member: piece.index, sphere_y, arc_bend: bend, rotating: None });
+                        }
+                        return;
                     }
-                    continue;
                 }
-            }
-            // The rigid body advanced at its final velocity, the head at
-            // its average velocity. Only the start gap and closing speed
-            // determine impact; retain the integrated gap for separation.
-            let swept = if head_length > 1e-7 {
-                let dir = scale3(head_path, 1. / head_length);
-                c.head_impact(sub3(head_end, head_path), dir, radius, head_length)
-                    .map(|(distance, normal)| {
-                        let time = since + (1. - since) * (distance / head_length);
-                        let depth = (head_length - distance).max(0.) * -dot3(dir, normal)
-                            + (head_end[1] - center[1]) * normal[1];
-                        (time, normal, depth.max(0.))
-                    })
-            } else { None };
-            let Some((time, normal, depth)) = swept.or_else(||
-                c.sphere_contact(head_end, radius)
-                    .map(|(n,d)| (1.,n,d))) else { continue };
-            if normal[1] >= -1e-6 { continue; }
-            if best.is_none_or(|old: BodyHit| time < old.time || (time == old.time && depth > old.depth)) {
-                best = Some(BodyHit { time, normal, depth, member: piece.index, sphere_y: center[1], arc_bend: 0., rotating: None });
-            }
+                // The rigid body advanced at its final velocity, the head at
+                // its average velocity. Only the start gap and closing speed
+                // determine impact; retain the integrated gap for separation.
+                let swept = if head_length > 1e-7 {
+                    let dir = scale3(head_path, 1. / head_length);
+                    c.head_impact(sub3(head_end, head_path), dir, radius, head_length)
+                        .map(|(distance, normal)| {
+                            let time = since + (1. - since) * (distance / head_length);
+                            let depth = (head_length - distance).max(0.) * -dot3(dir, normal)
+                                + (head_end[1] - center[1]) * normal[1];
+                            (time, normal, depth.max(0.))
+                        })
+                } else { None };
+                let Some((time, normal, depth)) = swept.or_else(||
+                    c.sphere_contact(head_end, radius)
+                        .map(|(n,d)| (1.,n,d))) else { return };
+                if normal[1] >= -1e-6 { return; }
+                if best.is_none_or(|old: BodyHit| time < old.time || (time == old.time && depth > old.depth)) {
+                    best = Some(BodyHit { time, normal, depth, member: piece.index, sphere_y: center[1], arc_bend: 0., rotating: None });
+                }
+            });
         }
         best
     }
@@ -902,7 +903,7 @@ impl Shapes {
                     depth = d;
                     face
                 } else {
-                    if !precise::pair(a, left.index, b, right.index) {
+                    if !precise::pair(ctx, a, left.index, b, right.index) {
                         continue;
                     }
                     summaries::Face::nearest(x, y)
@@ -934,9 +935,9 @@ impl Shapes {
                 let probe = if exact || (depth < deepest && !coplanar) || depth != x.max[1].min(y.max[1]) - x.min[1].max(y.min[1]) {
                     None
                 } else if b.humanoid_id.is_none() && x.min[1] > y.min[1] {
-                    resting_probe(a, b, right.index)
+                    resting_probe(ctx, a, b, right.index)
                 } else if a.humanoid_id.is_none() && y.min[1] > x.min[1] {
-                    resting_probe(b, a, left.index)
+                    resting_probe(ctx, b, a, left.index)
                 } else { None };
                 let prefer = if coplanar && (probe.is_some() || best_probe.is_some()) {
                     probe.unwrap_or(u8::MAX) < best_probe.unwrap_or(u8::MAX)
@@ -964,18 +965,23 @@ impl Shapes {
     }
 }
 
-pub(super) fn resting_probe(rider: &SimulatedAssembly, deck: &SimulatedAssembly, member: usize) -> Option<u8> {
-    use crate::collision_world::{Collider, ShapeKind};
+pub(super) fn resting_probe(ctx: &world::WorldRef, rider: &SimulatedAssembly, deck: &SimulatedAssembly, member: usize) -> Option<u8> {
     let slope = rider.walk.as_ref()?.params.max_slope_cos;
     let pose = precise::piece(deck, member);
-    let kind = ShapeKind::of("Part", Some(pose.shape));
-    let c = Collider::new(kind, pose.position, pose.rotation, pose.size, false)?;
+    let mesh = deck.local_geometry(ctx, deck.contact_id(member).0).map(|(_, mesh)| mesh);
     let half = rider.collision_half();
     let reach = half[1] + rider.foot_clearance + TOUCH_MARGIN;
-    (0..=4).find(|&ray| {
-        let origin = crate::humanoid_motion::Floor::probe_point(ray, rider.pos, half, rider.pos[1]);
-        c.raycast(origin, [0.,-1.,0.], reach).is_some_and(|(_, n)| n[1] >= slope)
-    })
+    let mut best = None;
+    physics_walk::moving_shapes(pose, mesh, rider.contact_bounds(), |c| {
+        for ray in 0..best.unwrap_or(5) {
+            let origin = crate::humanoid_motion::Floor::probe_point(ray, rider.pos, half, rider.pos[1]);
+            if c.raycast(origin, [0.,-1.,0.], reach).is_some_and(|(_, n)| n[1] >= slope) {
+                best = Some(ray);
+                break;
+            }
+        }
+    });
+    best
 }
 
 pub(super) enum Contact {
