@@ -242,18 +242,33 @@ fn steps_at_rate(dt: f64, hz: f64) -> usize {
 
 // PhysicsSteppingMethod is a place setting, not a scriptable property.
 // WorldModels use the containing workspace's solver clock as well.
-fn solver_steps(ctx: &world::WorldRef, dt: f64) -> usize {
+fn stepping_method(ctx: &world::WorldRef) -> Option<i32> {
     let w = ctx.borrow();
     let key = "PhysicsSteppingMethod";
     let mode = w.services.get("Workspace")
         .and_then(|id| w.nodes.get(id))
         .and_then(|node| node.local_overrides.get(key).or_else(|| node.properties.get(key)))
         .or_else(|| w.snapshot.get("client_api")?.get("workspaceSettings")?.get(key));
-    if mode.and_then(|v| crate::rust_host::client_data::enum_code(key, v)) == Some(1) {
+    mode.and_then(|v| crate::rust_host::client_data::enum_code(key, v))
+}
+
+fn solver_steps(ctx: &world::WorldRef, dt: f64) -> usize {
+    if stepping_method(ctx) == Some(1) {
         steps_at_rate(dt, 240.)
     } else {
         substep_count(dt)
     }
+}
+
+// Adaptive heuristic: limit rotation to about one radian and translation
+// to one body width per sample, up to the fastest supported clock.
+fn motion_bucket(body: &SimulatedAssembly, gravity: f64) -> usize {
+    let [x,y,z] = body.half_size;
+    let width = (2. * x.min(y).min(z)).max(0.1);
+    let demand = dot3(body.ang_vel, body.ang_vel)
+        .max(dot3(body.lin_vel, body.lin_vel) / (width * width))
+        .max(gravity / width);
+    if demand > 120.*120. { 2 } else if demand > 60.*60. { 1 } else { 0 }
 }
 
 // Preserve the old worst-case 512-body, quarter-second pair budget.
@@ -4631,7 +4646,7 @@ struct SimulatedAssembly {
     walk: Option<Box<physics_walk::Walk>>,
     horizontal_drive: bool,
     split_gravity: bool,
-    regular_fall: bool,
+    fall_clock: Option<u8>,
     joint_count: u8,
     // Valid only for this solver pass; edits are visible on the next step.
     air_disabled: bool,
@@ -5575,7 +5590,7 @@ fn run_simulation(
             walk,
             horizontal_drive: false,
             split_gravity: false,
-            regular_fall: false,
+            fall_clock: None,
             joint_count: 0,
             air_disabled: false,
             movers: combined_movers,
@@ -5668,7 +5683,21 @@ fn run_simulation(
     let mut mech_constraints = Vec::<MechanicalConstraintSpec>::new();
     let mut oscillators = Vec::new();
     let mut moving_pins = Vec::new();
-    let may_substep = gravity_steps > 1 || !deadlines.is_empty()
+    let adaptive = stepping_method(ctx) == Some(2);
+    let clocks = [gravity_steps, steps_at_rate(dt, 120.), steps_at_rate(dt, 240.)];
+    let mut regular_steps = gravity_steps;
+    if adaptive {
+        let count = assemblies.len().max(1);
+        let work = if explicit_call { MAX_EXPLICIT_PAIR_WORK }
+            else { MAX_SIMULATED_ASSEMBLIES.pow(2) * substep_count(MAX_AUTO_DT) };
+        let cap = (work / count / count).min(MAX_EXPLICIT_BODY_STEPS / count);
+        for body in &assemblies {
+            let steps = clocks[motion_bucket(body, gravity)];
+            if steps <= cap { regular_steps = regular_steps.max(steps); }
+            if regular_steps == clocks[2] { break; }
+        }
+    }
+    let may_substep = regular_steps > 1 || !deadlines.is_empty()
         || joints.iter().any(|j| matches!(j.cls, "RodConstraint" | "RopeConstraint" | "SpringConstraint"
             | "PrismaticConstraint" | "CylindricalConstraint"));
     let mut member_lookup = MemberLookup::default();
@@ -5941,7 +5970,6 @@ fn run_simulation(
     let first_joint = readings.len() - mech_constraints.len();
     let (mut drives, mut spins) = velocity::Coupled::prepare(&assemblies, drive_count);
     // Sub-step kinematics, forces, constraints, and static + dynamic collisions.
-    let mut regular_steps = gravity_steps;
     let mut boundaries = Vec::new();
     // A rotating pin can exhaust the slack and return within one
     // sample. Split at contact so the ordinary impulse and collision
@@ -6155,7 +6183,8 @@ fn run_simulation(
     // Preserve the ordinary semi-implicit force clock for isolated
     // free bodies. Extra impact times subdivide their drift, not the
     // gravity kick. Bodies near a contact still need every force sample.
-    let gravity_h = dt / gravity_steps as f64;
+    let gravity_h = clocks.map(|steps| dt / steps as f64);
+    let mut used_clocks = [false; 3];
     let extra_steps = substeps > gravity_steps && (gravity != 0. || first_joint != 0
         || assemblies.iter().any(|body| !body.movers.is_empty()));
     if extra_steps {
@@ -6197,7 +6226,11 @@ fn run_simulation(
                 // noncolliding body entering the water mid-frame.
                 if water.as_ref().is_some_and(|w| w.may_wet(ctx,area)) { continue; }
             }
-            assemblies[i].regular_fall = true;
+            let bucket = if adaptive { motion_bucket(body, gravity) } else { 0 };
+            if clocks[bucket] < substeps {
+                used_clocks[bucket] = true;
+                assemblies[i].fall_clock = Some(bucket as u8);
+            }
         }
     }
     let mut sensor_scene = (substeps > 1 && bound_controllers.iter().any(|(_, _, d)| d.needs_probe()))
@@ -6226,7 +6259,7 @@ fn run_simulation(
     blocks.summaries = summaries::Frame::with_impacts(lua,ctx,world_root_id,
         observe_touches && assemblies.iter().any(|a|a.can_collide && a.can_touch));
     let mut previous_h = 0.;
-    let mut gravity_clock = 0.;
+    let mut gravity_clock = [0.; 3];
     let mut substep = 0;
     while substep < substeps {
         // A split for another joint changes the drive impulse and can move
@@ -6264,17 +6297,21 @@ fn run_simulation(
         // The part frames used for air loads still describe the start of
         // this substep. Sample gusts at that same instant, as sensors do.
         let air_time = start_time + elapsed;
-        let gravity_span = if extra_steps {
+        let mut gravity_span = [h; 3];
+        if extra_steps {
             // A refined arc segment may straddle one ordinary gravity
             // boundary. Use the time-weighted speed of the two drifts
             // without adding another collision step to the whole world.
-            let boundary = ((elapsed/gravity_h).floor()+1.)*gravity_h;
-            let clock = if substep+1 == substeps { dt }
-                else { boundary + gravity_h*((end-boundary)/h).max(0.) };
-            let span = clock-gravity_clock;
-            gravity_clock = clock;
-            span
-        } else { h };
+            for i in 0..3 {
+                if !used_clocks[i] { continue; }
+                let period = gravity_h[i];
+                let boundary = ((elapsed/period).floor()+1.)*period;
+                let clock = if substep+1 == substeps { dt }
+                    else { boundary + period*((end-boundary)/h).max(0.) };
+                gravity_span[i] = clock-gravity_clock[i];
+                gravity_clock[i] = clock;
+            }
+        }
         elapsed = end;
         // Velocity and position drives sample the end of each solver step.
         // Keep the authored base angle, not the previous sampled target.
@@ -6310,7 +6347,7 @@ fn run_simulation(
         }
         for asm in &mut assemblies {
             asm.step_start = asm.pos;
-            let force_span = if asm.regular_fall { gravity_span } else { h };
+            let force_span = asm.fall_clock.map_or(h, |i| gravity_span[i as usize]);
             asm.freefall_y = asm.lin_vel[1] - gravity * force_span;
             if !asm.movers.is_empty() {
                 if let Some(walk) = &mut asm.walk {
