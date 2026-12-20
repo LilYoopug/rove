@@ -478,6 +478,8 @@ enum Op {
     Return,
     Number(f64),
     Param(String, Json),
+    Wire(usize),
+    Input(Box<Formula>),
     Bool(bool),
     Nil,
     Text(String),
@@ -499,6 +501,7 @@ enum Op {
 
 struct Parser<'a> {
     rest: &'a str,
+    inputs: &'a [PoseLink],
     defaults: &'a serde_json::Map<String, Json>,
     code: Vec<Op>,
     locals: Vec<&'a str>,
@@ -1003,6 +1006,8 @@ impl Parser<'_> {
                 Op::Number(n.is_finite().then_some(n)?)
             } else if let Some(slot) = self.locals.iter().rposition(|name| *name == token) {
                 Op::Local(slot)
+            } else if let Some(i) = self.inputs.iter().position(|link| link.name == token) {
+                Op::Wire(i)
             } else {
                 if matches!(
                     token,
@@ -1186,12 +1191,49 @@ fn scale_exponent(mut x: f64, exponent: f64) -> f64 {
 }
 
 impl Formula {
+    pub(super) fn connected(graph: &LocalGraph, wire: &PoseLink) -> Option<Self> {
+        Self::resolve(graph, wire, &mut Vec::new(), &mut 128)
+    }
+
+    fn resolve(graph: &LocalGraph, wire: &PoseLink, path: &mut Vec<usize>, budget: &mut usize) -> Option<Self> {
+        let output = graph.outputs.get(wire.source?.checked_sub(graph.nodes.len())?)?;
+        let index = output.parent;
+        if path.len() >= 12 || path.contains(&index) { return None; }
+        let producer = graph.nodes.get(index)?;
+        let ty = producer.properties.get("NodeType")?["$enum"]["value"].as_i64()?;
+        if enums::catalog_name("AnimationValueNodeType", ty)? != "Expression" { return None; }
+        let start = graph.links.partition_point(|link| link.target < index);
+        let end = graph.links.partition_point(|link| link.target <= index);
+        let inputs = &graph.links[start..end];
+        let mut formula = Self::compile(producer.attributes.get("Expression")?.as_str()?, &graph.defaults, inputs)?;
+        // Charge every use, including repeated references to shared branches.
+        *budget = budget.checked_sub(formula.0.len())?;
+        if !inputs.is_empty() {
+            path.push(index);
+            for op in &mut formula.0 {
+                if let Op::Wire(i) = *op {
+                    let input = &inputs[i];
+                    if inputs[i+1..].iter().any(|other| other.name == input.name) { return None; }
+                    *op = Op::Input(Box::new(Self::resolve(graph, input, path, budget)?));
+                }
+            }
+            path.pop();
+        }
+        Some(formula)
+    }
+
+    #[cfg(test)]
     pub(super) fn parse(text: &str, defaults: &serde_json::Map<String, Json>) -> Option<Self> {
+        Self::compile(text, defaults, &[])
+    }
+
+    fn compile(text: &str, defaults: &serde_json::Map<String, Json>, inputs: &[PoseLink]) -> Option<Self> {
         if text.len() > 2048 {
             return None;
         }
         let mut parser = Parser {
             rest: text,
+            inputs,
             defaults,
             code: Vec::new(),
             locals: Vec::new(),
@@ -1235,14 +1277,19 @@ impl Formula {
     }
 
     fn run(&self, params: Option<&mlua::Table>) -> Option<Scalar<'_>> {
+        self.run_bounded(params, &mut 16_384)
+    }
+
+    fn run_bounded(&self, params: Option<&mlua::Table>, text_budget: &mut usize) -> Option<Scalar<'_>> {
         use Scalar::*;
         let mut stack = [const { Nil }; 64];
         let mut n: usize = 0;
         let mut pc = 0;
-        let mut text_budget = 16_384usize;
         while let Some(op) = self.0.get(pc) {
             pc += 1;
             let value = match op {
+                Op::Input(child) => child.run_bounded(params, text_budget)?,
+                Op::Wire(_) => return None,
                 Op::Local(slot) => stack[*slot].clone(),
                 Op::Drop(count) => {
                     n = n.checked_sub(*count)?;
@@ -1504,7 +1551,7 @@ impl Formula {
                     let a = &stack[n];
                     let b = &stack[n + 1];
                     let length = a.text_len()?.checked_add(b.text_len()?)?;
-                    text_budget = text_budget.checked_sub(length)?;
+                    *text_budget = text_budget.checked_sub(length)?;
                     let mut bytes = Vec::with_capacity(length);
                     a.append_to(&mut bytes);
                     b.append_to(&mut bytes);
