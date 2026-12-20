@@ -5306,6 +5306,11 @@ fn run_simulation(
     let mut goal_parts = Vec::new();
     let mut deadlines = Vec::new();
     let mut passive_positions = position::Observers::new();
+    let floor_edits = if humanoid_by_root.len() >= 4 {
+        FloorEdits::collect(ctx, root_set, humanoid_by_root.values()
+            .filter_map(|(id, _)| state_rc.borrow().active_humanoids.get(id)
+                .filter(|c| c.grounded && c.sampled_floor).map(|c| c.support_cursor)))
+    } else { None };
     let mut assemblies = if graph.incident.is_empty() {
         Vec::with_capacity(unanchored_candidates.len().min(assembly_limit))
     } else {
@@ -5563,7 +5568,8 @@ fn run_simulation(
                 // could now carry the rider; static walking handles the rest.
                 let refresh_deck = walking && !settings.jump
                     && st.active_humanoids.get(&hid).is_some_and(|c| c.grounded
-                        && (c.loose_support.is_some() || (scene.dynamic.len() > 1 && c.fixed_support.is_some())))
+                        && (c.loose_support.is_some() || (scene.dynamic.len() > 1 && c.fixed_support.is_some()))
+                        && !floor_edits.as_ref().is_some_and(|edits| edits.unchanged(ctx, root_set, c, root_part)))
                     && stale_floor_sample(&st, ctx, &hid, root_part);
                 let ctrl = st.active_humanoids.entry(hid.clone()).or_default();
                 if ctrl.floor_world.as_deref() != Some(world_root_id)
@@ -9756,6 +9762,47 @@ fn emit_humanoid_state_change(
     humanoid_state::emit(lua, ctx, hid, old, next)
 }
 
+// Negative filter for many walkers. Scan the union of their edit windows
+// once. Keep only scene indices; callbacks, structural changes and possible
+// hits fall back to the per-rider check with its exact cursor. The caller
+// independently checks position, clearance, slope and world membership.
+struct FloorEdits {
+    epoch: u64,
+    headers: u64,
+    start: (u64, u64),
+    changed: HashSet<usize, foldhash::fast::RandomState>,
+}
+
+impl FloorEdits {
+    fn collect(ctx: &world::WorldRef, parts: &RootSet, cursors: impl Iterator<Item = (u64, u64)>) -> Option<Self> {
+        let start = cursors.min()?;
+        let w = ctx.borrow();
+        let mut changed = HashSet::default();
+        let mut global = false;
+        let known = w.nodes.physics_changes_with_pose_since(start, |id, pose| {
+            if global { return; }
+            if let Some(&index) = parts.get(id) {
+                changed.insert(index);
+            } else if !pose && matches!(w.nodes.class_name(id),
+                Some("NoCollisionConstraint" | "Workspace" | "WorldModel") | None)
+            {
+                global = true;
+            }
+        });
+        if global || !known { return None; }
+        Some(Self { epoch: w.nodes.epoch(), headers: w.nodes.header_epoch(), start, changed })
+    }
+
+    fn unchanged(&self, ctx: &world::WorldRef, parts: &RootSet, ctrl: &HumanoidController, root: &str) -> bool {
+        ctrl.sampled_floor && ctrl.support_header_epoch == self.headers
+            && ctrl.support_cursor.0 == self.start.0 && ctrl.support_cursor.1 >= self.start.1
+            && ctx.borrow().nodes.epoch() == self.epoch
+            && parts.get(root).is_some_and(|i| !self.changed.contains(i))
+            && ctrl.loose_support.as_ref().or(ctrl.fixed_support.as_ref())
+                .and_then(|id| parts.get(id)).is_some_and(|i| !self.changed.contains(i))
+    }
+}
+
 // Check just the sampled contact. Airborne motion retains the takeoff
 // velocity even if a script changes or removes the old platform.
 fn stale_floor_sample(st: &LocalPhysicsState, ctx: &world::WorldRef, id: &str, root: &str) -> bool {
@@ -11987,6 +12034,34 @@ mod tests {
     use super::*;
     use crate::rust_host::{frame_phases, scheduler};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn floor_edit_batch_skips_clean_samples_but_not_later_writes() {
+        let (_, ctx, _sched) = setup_world(vec![
+            json!({"id":"rider","class_name":"Part","parent":"ws"}),
+            json!({"id":"other","class_name":"Part","parent":"ws"}),
+        ]);
+        let parts: RootSet = ["rider", "floor", "other"].into_iter().enumerate()
+            .map(|(i, id)| (Arc::from(id), i)).collect();
+        let ctrl = HumanoidController {
+            sampled_floor: true,
+            fixed_support: Some(Arc::from("floor")),
+            support_cursor: ctx.borrow().nodes.sync_cursor(),
+            support_header_epoch: ctx.borrow().nodes.header_epoch(),
+            ..Default::default()
+        };
+        let edit = |id: &str| {
+            ctx.borrow_mut().nodes.data_mut(id).unwrap().local_revision += 1;
+        };
+        edit("other");
+        let batch = FloorEdits::collect(&ctx, &parts, [ctrl.support_cursor].into_iter()).unwrap();
+        assert!(batch.unchanged(&ctx, &parts, &ctrl, "rider"));
+        assert!(!batch.unchanged(&ctx, &parts, &ctrl, "other"));
+        edit("floor");
+        assert!(!batch.unchanged(&ctx, &parts, &ctrl, "rider"));
+        let next = FloorEdits::collect(&ctx, &parts, [ctrl.support_cursor].into_iter()).unwrap();
+        assert!(!next.unchanged(&ctx, &parts, &ctrl, "rider"));
+    }
 
     #[test]
     fn repeated_pose_rows_wake_only_parts_with_current_local_motion() {

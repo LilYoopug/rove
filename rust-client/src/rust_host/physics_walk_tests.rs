@@ -4810,6 +4810,37 @@ fn moving_deck_carries_a_new_rider_on_the_first_step() {
 }
 
 #[test]
+fn shared_floor_check_keeps_each_riders_support_independent() {
+    run(r#"
+        local decks, riders = {}, {}
+        for i=1,8 do
+            local x=i*20
+            local deck=block(x,1,0,16,2,12)
+            deck.AssemblyLinearVelocity=v(6,0,0)
+            local model=Instance.new("Model",workspace)
+            local rider=block(x,5,0,2,2,1)
+            rider.Name="HumanoidRootPart"
+            rider.Anchored=false
+            rider.Parent=model
+            local walker=Instance.new("Humanoid",model)
+            walker.HipHeight=2
+            walker:Move(Vector3.zero,false)
+            decks[i],riders[i]=deck,rider
+        end
+        steps(3)
+        local deck=decks[5]
+        deck.CustomPhysicalProperties=PhysicalProperties.new(5,0,0)
+        deck.Anchored=false
+        deck.AssemblyLinearVelocity=v(-30,0,0)
+        steps(1)
+        for i,rider in ipairs(riders) do
+            local expected=i*20+(i==5 and -.2 or .4)
+            assert(math.abs(rider.Position.X-expected)<.002,i.." "..tostring(rider.Position))
+        end
+    "#);
+}
+
+#[test]
 fn walking_transfers_from_a_fixed_floor_to_a_live_deck_without_a_lost_step() {
     for mode in ["unanchor", "destroy", "move", "disable"] {
         run(&format!(r#"
