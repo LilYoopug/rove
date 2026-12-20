@@ -3826,6 +3826,23 @@ fn params(
     Ok(query_filter(config))
 }
 
+// Constraint preservation also runs on detached CSG results. Neither part
+// needs to be queryable or parented to the same WorldRoot.
+pub(in crate::rust_host) fn parts_within(
+    ctx: &WorldRef, a: &Value, b: &Value, tolerance: f64,
+) -> mlua::Result<bool> {
+    let mut work = 0;
+    let mut load = |value| {
+        let id = source_id(ctx, value)?;
+        let mut body = Body::load(ctx, &id, None, None, &mut work)?;
+        body.use_welded_volume();
+        Ok::<_, mlua::Error>(body)
+    };
+    let first = load(a)?;
+    let second = load(b)?;
+    overlap(&first, &second, tolerance, &mut work)
+}
+
 fn get_parts(lua: &Lua, ctx: &WorldRef, root: &str, args: MultiValue) -> mlua::Result<MultiValue> {
     let arg_len = args.len();
     if !(1..=2).contains(&arg_len) {

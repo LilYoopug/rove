@@ -1123,6 +1123,12 @@ fn library(lua: &Lua, ctx: &WorldRef, slot: &str, source: &str) -> Result<Table>
                     _ => (true, false),
                 })
             })?)
+        } else if slot == "Rove.Assembly" {
+            let weak = std::rc::Rc::downgrade(ctx);
+            Some(lua.create_function(move |_, (a, b, tolerance): (Value, Value, f64)| {
+                let ctx = weak.upgrade().ok_or_else(|| mlua::Error::runtime("world released"))?;
+                super::geometry::parts_within(&ctx, &a, &b, tolerance)
+            })?)
         } else if slot == "Rove.Media" {
             let weak = std::rc::Rc::downgrade(ctx);
             Some(lua.create_function(move |lua, obj: Value| {
