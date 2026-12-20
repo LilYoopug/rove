@@ -24,6 +24,7 @@ struct Watch {
     part: String,
     sequence: u64,
     received: bool,
+    origin_only: bool,
     binding: Cell<Binding>,
     last: RefCell<Sample>,
 }
@@ -44,6 +45,8 @@ pub(super) fn accepted(lua: &Lua, ctx: &WorldRef, intent: &Json, sequence: u64) 
         Some("MoveTo") => {
             *state.0.borrow_mut() = intent["part_id"].as_str().map(|part| Rc::new(Watch {
                 humanoid: id.into(), part: part.into(), sequence,
+                origin_only: intent["pending_rotation"] != true && intent["vector"].as_array()
+                    .is_some_and(|v| v.len() == 3 && v.iter().all(|x| x.as_f64() == Some(0.))),
                 binding: Cell::new(if intent["pending_rotation"] == true {
                     serde_json::from_value(intent["vector"].clone())
                         .map(Binding::Waiting).unwrap_or(Binding::Done)
@@ -93,7 +96,7 @@ pub(crate) fn flush(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
             || world::get_property(ctx, &watch.part, "Position").is_err());
     // Bind the offset and report the override from the same validated pose.
     let frame = if available && (!use_received || waiting) {
-        walk_target_pose(ctx, &watch.part)
+        sample_walk_pose(ctx, &watch.part, watch.origin_only)
             .filter(|(p,_)| p.iter().all(|x| x.is_finite() && x.abs()<1e9))
             .and_then(|(p,r)| Some((p,r?)))
     } else { None };

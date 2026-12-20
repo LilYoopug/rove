@@ -851,6 +851,10 @@ fn humanoid_move(
 // A position alone is enough to aim at the origin, but an off-center
 // walk must wait for a real basis before converting its displacement.
 pub(crate) fn walk_target_pose(ctx: &WorldRef, id: &str) -> Option<([f64;3], Option<[f64;9]>)> {
+    sample_walk_pose(ctx, id, false)
+}
+
+fn sample_walk_pose(ctx: &WorldRef, id: &str, origin_only: bool) -> Option<([f64;3], Option<[f64;9]>)> {
     let w = ctx.borrow();
     let (moved, turned) = super::geometry::pose_components(&w, id, true);
     let base = world::get_property_from_world(&w, id, "CFrame").ok();
@@ -860,7 +864,16 @@ pub(crate) fn walk_target_pose(ctx: &WorldRef, id: &str) -> Option<([f64;3], Opt
     } else {
         parsed?.1
     };
-    let rotation = if turned || base.is_none() {
+    // Prediction requires a complete frame. For a zero offset every basis
+    // gives the same goal. Never replace an explicitly invalid rotation.
+    let rotation = if origin_only && !turned && parsed.is_some_and(|(raw,_)|
+        ["rotation","rotation_id","packed_rotation"].iter().all(|k| !raw.contains_key(*k))) {
+        Some(IDENTITY_ROTATION)
+    } else if origin_only && base.is_none() && !turned
+        && ["Orientation","Rotation"].iter().all(|key|
+            world::get_property_from_world(&w,id,key).map_or(true, |v| v.is_null())) {
+        Some(IDENTITY_ROTATION)
+    } else if turned || base.is_none() {
         super::geometry::current_part_frame(&w, id, true).ok().map(|cf| cf.rotation)
     } else {
         parsed.and_then(|(raw,_)| frame_with_rotation(raw,position).ok()).map(|cf| cf.rotation)
