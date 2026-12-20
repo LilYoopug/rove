@@ -5360,7 +5360,13 @@ fn encode_instance_handle(data: &AnyUserData) -> mlua::Result<Option<Json>> {
 }
 
 pub fn get_property(ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Json> {
-    get_property_from_world(&ctx.borrow(), id, key)
+    let result = get_property_from_world(&ctx.borrow(), id, key);
+    if result.is_err() && matches!(key, "AssemblyLinearVelocity" | "AssemblyAngularVelocity") {
+        if let Some(value) = super::geometry::missing_member_speed(ctx, id, key) {
+            return Ok(value);
+        }
+    }
+    result
 }
 
 pub(super) fn face_channel(key: &str) -> bool {
@@ -6460,6 +6466,11 @@ pub(crate) fn instance_new_default(class: &str, key: &str) -> Option<Json> {
 fn default_for_unavailable(ctx: &WorldRef, id: &str, key: &str, error: &mlua::Error) -> Option<Json> {
     if !error.to_string().contains("unavailable in snapshot") {
         return None;
+    }
+    if matches!(key, "AssemblyLinearVelocity" | "AssemblyAngularVelocity") {
+        if let Some(value) = super::geometry::missing_member_speed(ctx, id, key) {
+            return Some(value);
+        }
     }
     // A server leaves a property out when it has the class default, so on an instance
     // received in full a missing property reads as that default, as on one made here.

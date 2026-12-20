@@ -3080,10 +3080,13 @@ fn received_free_assembly_follows_only_its_moving_root() -> mlua::Result<()> {
         "properties":{"Part0Internal":{"$ref":a},"Part1Internal":{"$ref":b},"Enabled":true,
             "CFrame0":{"$cframe":{"position":[x,0,0],"rotation_id":2}}}
     });
+    let mut base = part("Base",0.,100);
+    base["properties"]["AssemblyLinearVelocity"] = json!({"$vector3":[1,2,3]});
+    base["properties"]["AssemblyAngularVelocity"] = json!({"$vector3":[0,1,0]});
     let snapshot = json!({"version":1,"sequence":1,"services":{"Workspace":"ws"},"nodes":[
         {"id":"game","class_name":"DataModel","name":"game","parent":null},
         {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game"},
-        part("Panel",2.,0),part("Base",0.,100),part("Trim",3.,0),
+        part("Panel",2.,0),base,part("Trim",3.,0),
         weld("w1","Panel","Base",-2.),weld("w2","Panel","Trim",1.)
     ]});
     let world = Rc::new(RefCell::new(World::from_snapshot(&snapshot, None).unwrap()));
@@ -3098,6 +3101,19 @@ fn received_free_assembly_follows_only_its_moving_root() -> mlua::Result<()> {
                     "decoded_velocities":[[4,0,0],[0,2,0]]}}}}
         ]
     }), None);
+    lua.load(r#"
+        local v=Vector3.new
+        assert(workspace.Panel.AssemblyLinearVelocity==v(1,2,3))
+        assert(workspace.Trim.AssemblyAngularVelocity==v(0,1,0))
+        assert(workspace.Trim.RotVelocity==v(0,1,0))
+        assert((workspace.Panel:GetVelocityAtPosition(workspace.Trim.Position)-v(1,2,5/3)).Magnitude<1e-5)
+        local weld=workspace.Panel:FindFirstChildOfClass("WeldConstraint")
+        weld.Enabled=false
+        local ok, speed=pcall(function() return workspace.Trim.AssemblyLinearVelocity end)
+        assert(not ok or speed~=v(1,2,3))
+        weld.Enabled=true
+        assert(workspace.Trim.AssemblyLinearVelocity==v(1,2,3))
+    "#).exec()?;
     update(2,"Base",10)?;
     lua.load(r#"
         local v=Vector3.new
