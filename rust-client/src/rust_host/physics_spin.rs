@@ -3214,7 +3214,8 @@ fn cast_mesh_contact(
             if other.is_some() {
                 face.normal = scale3(mul_mat_vec(&pose.rotation, face.normal), -1.);
             }
-            let closing = (incoming && face.area > 0.) || dot3(velocity(face.point), face.normal) < -1e-9;
+            let closing = (incoming && (face.area > 0. || face.length > 1e-7))
+                || dot3(velocity(face.point), face.normal) < -1e-9;
             (face, closing)
         };
         let reach = bound * (limit - time) + 1e-7;
@@ -3258,9 +3259,12 @@ fn cast_mesh_contact(
                     None => owned_mesh_contact(&part, mesh),
                 };
                 if let Some((face, depth)) = patch {
-                    if depth.abs() <= 1e-7 && face.area > 0. {
+                    // A quarter turn stored as f32 can lower the outer
+                    // tip by a few ulps even when the axle is level.
+                    let flush_line = face.length > 1e-7 && depth.abs() <= 2e-7;
+                    if flush_line || (depth.abs() <= 1e-7 && face.area > 0.) {
                         let (face, closing) = contact(face.point, face.normal);
-                        if closing && dot3(velocity(face.point),face.normal) >= -1e-9 {
+                        if closing && (flush_line || dot3(velocity(face.point),face.normal) >= -1e-9) {
                             return Ok(Some((time, face)));
                         }
                     }

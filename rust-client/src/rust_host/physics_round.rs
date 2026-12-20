@@ -3129,6 +3129,12 @@ fn support_patch_impulse(
         // drum. Its angular velocity varies the target across that boundary.
         if point_contact(face) {
             add(face.point);
+        } else if face.length > 1e-7 && col.shape & precise::MESH != 0 {
+            // Mesh contact length excludes gaps. Its midpoint +/- half
+            // the length can miss both outer edges of a split support.
+            let mesh = colliders.scene.mesh(ctx, col)?;
+            let clipped = box_contact::mesh_patch(&part, &mesh, face.point, n, None, add);
+            if clipped.length <= 1e-7 { return None; }
         } else if offset_cap && col.shape & precise::MESH == 0 {
             let tile = precise::posed(ctx, &col.id, col.shape, col.bounds)?;
             let (drum, other) = if part.shape == 2 { (&part, &tile) }
