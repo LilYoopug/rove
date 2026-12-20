@@ -15,7 +15,19 @@ struct Source {
 pub(in crate::rust_host::editable::mesh) struct History {
     sources: Vec<Source>,
     depth: usize,
+    registry: Weak<Registry>,
+    charged: Cell<bool>,
     pub(in crate::rust_host::editable::mesh) bytes: usize,
+}
+
+impl Drop for History {
+    fn drop(&mut self) {
+        if self.charged.get() {
+            if let Some(registry) = self.registry.upgrade() {
+                registry.used.set(registry.used.get() - self.bytes);
+            }
+        }
+    }
 }
 
 fn asset(ctx: &WorldRef, id: &str) -> Option<Object> {
@@ -31,6 +43,22 @@ fn read(object: &Object) -> Option<Rc<History>> {
 }
 
 impl History {
+    // Reserve only once the first piece has actually baked. Each additional
+    // piece (or mesh copy) holds the same Rc, not a copy of the source data.
+    fn reserve(&self) -> bool {
+        if self.charged.get() {
+            return true;
+        }
+        let Some(registry) = self.registry.upgrade() else { return false };
+        let used = registry.used.get();
+        if self.bytes > LIMIT - used {
+            return false;
+        }
+        registry.used.set(used + self.bytes);
+        self.charged.set(true);
+        true
+    }
+
     pub(super) fn capture(ctx: &WorldRef, inputs: &[Input]) -> Option<Rc<Self>> {
         let mut sources = Vec::with_capacity(inputs.len());
         let mut bytes = 0;
@@ -99,6 +127,8 @@ impl History {
         Some(Rc::new(Self {
             sources,
             depth,
+            registry: Rc::downgrade(&ctx.borrow().assets.registry),
+            charged: Cell::new(false),
             bytes,
         }))
     }
@@ -108,12 +138,90 @@ pub(super) fn attach(ctx: &WorldRef, result: &Value, history: &Rc<History>) {
     let Some(object) = world::instance_id(result).and_then(|id| asset(ctx, &id)) else {
         return;
     };
-    let _ = Mesh(object).write(|g, core| {
-        if core.reserve(g.cost() + history.bytes) {
+    let _ = Mesh(object).write(|g, _| {
+        if history.reserve() {
             g.history = Some(history.clone());
         }
         Ok(())
     });
+}
+
+#[cfg(test)]
+#[test]
+fn failed_split_releases_partial_results_and_history_before_retry() -> Result<()> {
+    let (lua, ctx) = crate::rust_host::editable_tests::setup()?;
+    let registry = ctx.borrow().assets.registry.clone();
+    lua.load(r#"
+        local a=Instance.new("Part")
+        a.Size=p(2,2,2)
+        local b=a:Clone()
+        b.Position=p(8,0,0)
+        local service=game:GetService("GeometryService")
+        function splitPair() return service:UnionAsync(a,{b}) end
+        local pieces=splitPair()
+        pieces[2]:Destroy()
+        first=pieces[1]
+    "#).exec()?;
+    let one_piece = registry.used.get();
+    lua.load("first:Destroy()").exec()?;
+    assert_eq!(registry.used.get(), 0);
+    // Leave room for one complete result and only the next mesh header.
+    let held = LIMIT - one_piece - HEADROOM;
+    let reservation = Object::new(&ctx, "EditableMesh", held, || Payload::Mesh(Box::default())).unwrap();
+    for _ in 0..3 {
+        let serial = registry.next.get();
+        lua.load(r#"
+            local ok,msg=pcall(splitPair)
+            assert(not ok and string.find(tostring(msg),"memory budget"),tostring(msg))
+        "#).exec()?;
+        assert_eq!(registry.next.get(), serial + 2);
+        assert_eq!(registry.used.get(), held);
+        assert_eq!(registry.by_id.borrow().len(), 1);
+        assert!(ctx.borrow().nodes.live_class_ids("UnionOperation").is_empty());
+    }
+    drop(reservation);
+    lua.load("local pieces=splitPair(); assert(#pieces==2); for _,p in pieces do p:Destroy() end").exec()?;
+    assert_eq!(registry.used.get(), 0);
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn split_history_is_charged_once_and_released_with_last_piece() -> Result<()> {
+    let (lua, ctx) = crate::rust_host::editable_tests::setup()?;
+    let registry = ctx.borrow().assets.registry.clone();
+    let baseline = registry.used.get();
+    lua.load(r#"
+        local a=Instance.new("Part")
+        a.Size=p(2,2,2)
+        a:SetAttribute("Label",string.rep("x",2048))
+        local b=a:Clone()
+        b.Position=p(8,0,0)
+        pieces=game:GetService("GeometryService"):UnionAsync(a,{b})
+        assert(#pieces==2)
+    "#).exec()?;
+    let total = registry.used.get() - baseline;
+    let pieces = lua.globals().get::<Table>("pieces")?;
+    let history_bytes = {
+        let get = |i| {
+            let part = pieces.raw_get::<Value>(i).unwrap();
+            let id = world::instance_id(&part).unwrap();
+            read(&asset(&ctx, &id).unwrap()).unwrap()
+        };
+        let history = get(1);
+        assert!(Rc::ptr_eq(&history, &get(2)));
+        history.bytes
+    };
+    lua.load("pieces[1]:Destroy()").exec()?;
+    let remaining = registry.used.get() - baseline;
+    assert_eq!(total - remaining, remaining - history_bytes);
+    lua.load(r#"
+        local original=game:GetService("GeometryService"):SeparateAsync({pieces[2]})
+        assert(#original==2 and #original[1]:GetAttribute("Label")==2048)
+        pieces[2]:Destroy()
+    "#).exec()?;
+    assert_eq!(registry.used.get(), baseline);
+    Ok(())
 }
 
 pub(super) fn separate(lua: &Lua, ctx: &WorldRef, args: MultiValue) -> Result<Table> {
