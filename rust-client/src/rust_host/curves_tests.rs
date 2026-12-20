@@ -590,6 +590,38 @@ fn invalid_input_and_budget_failures_are_atomic() {
 }
 
 #[test]
+fn adjacent_received_ticks_survive_float_time_collisions() {
+    let (lua,ctx,_)=setup();
+    let mut bytes=vec![2,0,0,0,2,0,0,0];
+    for n in [1f64,2.] {
+        bytes.extend([0,0,9,0,0,0,6]);
+        bytes.extend(n.to_le_bytes());
+        bytes.extend([0;8]);
+    }
+    // At 8192 seconds ticks 2 and 3 round to the same float.
+    let tick=8192*2400;
+    for word in [1i32,2,tick+2,tick+3] { bytes.extend(word.to_le_bytes()); }
+    world::apply_delta_with_lua(&lua,&ctx,&json!({
+        "version":1,"delta":true,"sequence":1,"actions":[
+        {"kind":"create","sequence":1,"node":{"id":"long","class_name":"ValueCurve","name":"Long",
+        "parent":"workspace","properties":{"ValuesAndTimes":{"$bytes_hex":values::hex_encode(&bytes)}},
+        "attributes":{},"attributes_known":true,"collection_tags":[],"collection_tags_known":true}}
+    ]}),None).unwrap();
+    lua.load(r#"
+        local c=workspace.Long
+        local keys=c:GetKeys()
+        assert(keys[1].Time==keys[2].Time)
+        assert(c:SetKeys({keys[2],keys[1]})==2,"lost a tick")
+        keys[2].Value=9
+        local edit=c:InsertKey(keys[2])
+        assert(not edit[1] and edit[2]==2)
+        assert(c:GetKeyAtIndex(1).Value==1 and c:GetKeyAtIndex(2).Value==9)
+        local pair=c:GetKeyIndicesAtTime(keys[2].Time)
+        assert(pair[1]==pair[2] and c:GetValueAtTime(keys[2].Time)==c:GetKeyAtIndex(pair[1]).Value)
+    "#).exec().unwrap();
+}
+
+#[test]
 fn received_value_curve_decodes_typed_keys_and_rejects_corrupt_updates() {
     let (lua,ctx,_)=setup();
     let payload = |rows: &[Vec<u8>]| {
