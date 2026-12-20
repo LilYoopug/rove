@@ -4962,13 +4962,8 @@ fn low_step_of_moving_mesh_supports_walker_at_local_height() {
             for i=1,32 do
                 steps(1)
                 local p=root.Position
-                if {asymmetric} then
-                    -- A tilting deck changes world height. Test the feet
-                    -- against the moving step in deck-local coordinates.
-                    local foot=deck.CFrame:PointToObjectSpace(p-v(0,3,0))
-                    assert(math.abs(foot.Y+2)<.02 and math.abs(foot.Z)<.02,tostring(foot))
-                    if i==2 then return end
-                end
+                assert(deck.AssemblyAngularVelocity.Magnitude<.001,tostring(deck.AssemblyAngularVelocity))
+                assert(math.abs(deck.Position.Y-4)<.002,tostring(deck.Position))
                 assert(p.Y<=math.max(5,{initial})+.02 and math.abs(p.Z)<.02,tostring(p).." frame "..i)
             end
             assert(math.abs(root.Position.Y-5)<.03,tostring(root.Position))
