@@ -731,6 +731,13 @@ impl GraphSource {
 }
 
 impl LocalGraph {
+    // Removing a pose pin leaves its ObjectValue in the authored graph.
+    // Keep value outputs and metadata links, which have no pose pin.
+    fn removed_pose(&self, node: &GraphNode, link: &PoseLink) -> bool {
+        link.source.is_some_and(|i| i < self.nodes.len())
+            && node.pins.as_ref().is_some_and(|pins| !pins.contains(&link.name))
+    }
+
     fn add_mask(&self, index: usize, masks: &mut Vec<Mask>, parent: Option<u16>) -> Option<u16> {
         if masks.len() >= 256 { return None; }
         let node = &self.nodes[index];
@@ -739,6 +746,7 @@ impl LocalGraph {
         let mut invert_driver = None;
         let mut gain_driver = None;
         for link in self.links[first..].iter().take_while(|l| l.target == index) {
+            if self.removed_pose(node,link) { continue; }
             match link.name.as_str() {
                 // The enclosing clock traversal validates and consumes Speed.
                 "Pose" | "Speed" => (),
@@ -803,7 +811,7 @@ impl LocalGraph {
                 return None;
             }
             if current != root && matches!(ty,"SpeedNode"|"MaskNode"|"AddNode"|"SubtractNode"|"OverNode"|"CompositeNode"|"OneShotNode") {
-                let mut rates = inputs.clone().filter(|l| l.name == "Speed");
+                let mut rates = inputs.clone().filter(|l| l.name == "Speed" && !self.removed_pose(node,l));
                 if let Some(wire) = rates.next() {
                     if rates.next().is_some() || speeds.len() >= 256 { return None; }
                     let index = speeds.len() as u16;
@@ -915,7 +923,7 @@ impl LocalGraph {
                     continue;
                 }
                 "SpeedNode" => {
-                    let mut poses = inputs.filter(|l| l.name != "Speed");
+                    let mut poses = inputs.filter(|l| l.name != "Speed" && !self.removed_pose(node,l));
                     let pose = poses.next()?;
                     if poses.next().is_some() || pose.name != "Pose"
                         || !node.pins.as_ref()?.contains(&pose.name) { return None; }
@@ -936,6 +944,7 @@ impl LocalGraph {
             let mut upper = None;
             let mut driver = None;
             for link in inputs {
+                if self.removed_pose(node,link) { continue; }
                 match link.name.as_str() {
                     key if key == base && lower.is_none() => lower = Some(link),
                     key if key == top && upper.is_none() => upper = Some(link),
@@ -996,7 +1005,7 @@ impl LocalGraph {
             let node = self.nodes.get(source)?;
             let first = self.links.partition_point(|l| l.target < source);
             let mut speeds = self.links[first..].iter().take_while(|l| l.target == source)
-                .filter(|l| l.name == "Speed");
+                .filter(|l| l.name == "Speed" && !self.removed_pose(node,l));
             if let Some(wire) = speeds.next() {
                 if speeds.next().is_some() || factors.len() >= 32 { return None; }
                 factors.push(self.formula(wire)?);
@@ -1092,7 +1101,8 @@ impl LocalGraph {
                             if depth > self.nodes.len() { return None; }
                             let input = self.nodes.get(child)?;
                             let start = self.links.partition_point(|l| l.target < child);
-                            let links = self.links[start..].iter().take_while(move |l| l.target == child);
+                            let links = self.links[start..].iter().take_while(move |l| l.target == child)
+                                .filter(|l| !self.removed_pose(input,l));
                             let mut values = links.clone().filter(|l| l.name == "Speed");
                             if let Some(wire) = values.next() {
                                 if values.next().is_some() || drivers.len() >= 32 { return None; }

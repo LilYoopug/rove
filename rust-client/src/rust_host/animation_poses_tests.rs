@@ -499,6 +499,11 @@ fn start_blend_expression(lua: &Lua, player: bool, expression: &str) {
         wire(blend,"Speed",Instance.new("AnimationValueOutputDefinition",speed))
         local function speedWrapper(n)
             local wrapper=node(speedMask and types.MaskNode or types.SpeedNode)
+            if staleWrapper then
+                wrapper:AddInputPin("Old")
+                wire(wrapper,"Old",node(types.ClipNode))
+                wrapper:RemoveInputPin("Old")
+            end
             if speedMask then
                 local mask=wire(wrapper,"Mask",nil)
                 mask:SetAttribute("Arm",1)
@@ -3665,6 +3670,22 @@ fn trimmed_reverse_graph_maps_pose_duration_velocity_and_markers() {
                 assert(math.abs(arm.AssemblyLinearVelocity.X+4)<.01)
             "#).exec().unwrap();
         }
+    }
+}
+
+#[test]
+fn removed_wrapper_pin_does_not_break_nested_clip_playback() {
+    for mask in [false,true] {
+        let (lua,ctx)=setup();
+        lua.globals().set("speedMask",mask).unwrap();
+        lua.load("staleWrapper=true; childSpeed=1; wrapperSpeed=1; removedPin='Walk'").exec().unwrap();
+        start_blend(&lua);
+        for (name,x) in [("Idle",0.),("Run",12.)] {
+            complete(&lua,name,clip(x));
+        }
+        lua.load("movement:SetParameter('Travel',.5)").exec().unwrap();
+        step(&lua,&ctx,1.);
+        lua.load("assert(math.abs(joint.Transform.X-3)<.001,tostring(joint.Transform.X))").exec().unwrap();
     }
 }
 
