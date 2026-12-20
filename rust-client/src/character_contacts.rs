@@ -61,11 +61,12 @@ pub(crate) fn received_frame(view: &WorldView, id: &str) -> Option<Frame> {
     parse_frame(&crate::physics_properties::frame(view, id)?)
 }
 
-/// The newest receipt that set the part's pose.
-fn pose_revision(view: &WorldView, id: &str) -> Option<u64> {
+/// Only a translation can refresh a detached limb's stale world position.
+/// Turning either part changes its axes without moving its origin.
+fn position_revision(view: &WorldView, id: &str) -> Option<u64> {
     let node = view.read_only_node(id)?;
     let revision = |key| node.metadata_u64("property_revisions", key).unwrap_or(0);
-    Some(revision("CFrame").max(revision("ReplicationPV")))
+    Some(revision("CFrame").max(revision("ReplicationPV")).max(revision("Position")))
 }
 
 /// Farthest a limb posed from received poses may sit from the root.
@@ -199,7 +200,7 @@ fn structure(
     // for both, when the limb's pose is at least as new as the root's: a
     // later root-only move (a server teleport) would make it stale.
     if let (Some(root_frame), Some(root_revision)) =
-        (received_frame(view, root), pose_revision(view, root))
+        (received_frame(view, root), position_revision(view, root))
     {
         let to_root = inverse(&root_frame);
         let mut rest: Vec<_> = parts.iter().collect();
@@ -208,7 +209,7 @@ fn structure(
             if offsets.len() >= MAX_PARTS {
                 break;
             }
-            let (Some(frame), Some(revision)) = (received_frame(view, id), pose_revision(view, id))
+            let (Some(frame), Some(revision)) = (received_frame(view, id), position_revision(view, id))
             else {
                 continue;
             };
@@ -427,6 +428,10 @@ mod tests {
             (9,"root",json!({"ReplicationPV":{"position":[4,0,0],"rotation":1}}),2.,None),
             (10,"hand",json!({"CFrame":cf([8,0,0])}),4.,None),
             (11,"hat",json!({"ReplicationPV":{"position":[7,0,0],"rotation":1}}),4.,Some(3.)),
+            (12,"root",json!({"Position":[5,0,0]}),3.,None),
+            (13,"hat",json!({"Orientation":[0,90,0]}),3.,None),
+            (14,"hat",json!({"Position":{"$vector3":[6,0,0]}}),3.,Some(1.)),
+            (15,"root",json!({"Rotation":[90,0,0]}),3.,Some(1.)),
         ] {
             store.apply_delta(&json!({"version":1,"delta":true,"sequence":sequence,"actions":[
                 {"kind":"set","sequence":sequence,"id":id,"fields":fields}]})).unwrap();
@@ -435,7 +440,7 @@ mod tests {
             assert_eq!(x("hand"),Some(offset),"step {sequence}");
             assert_eq!(x("hat"),hat,"step {sequence}");
             let root = crate::physics_properties::frame(&view,"root").unwrap();
-            assert_eq!(root["position"][0],if sequence<9 {1} else {4});
+            assert_eq!(root["position"][0].as_f64(),Some(if sequence<9 {1.} else if sequence<12 {4.} else {5.}));
         }
     }
 

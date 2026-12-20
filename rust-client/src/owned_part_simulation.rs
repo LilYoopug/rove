@@ -6694,6 +6694,39 @@ mod scene_cache_tests {
     }
 
     #[test]
+    fn character_contacts_track_split_listener_edits_between_scans() {
+        let mut store = created(json!([
+            {"id":"1:1","class_name":"Workspace","received_creation_complete":true,"properties":{}},
+            {"id":"1:8","class_name":"Part","parent":"1:1","received_creation_complete":true,
+             "properties":{"Anchored":true,"CanTouch":true,"CanCollide":false,"Shape":1,
+                "Size":{"$vector3":[8,1,1]},"CFrame":{"position":[20,0,0],"rotation_id":2}}},
+            {"id":"1:9","class_name":"TouchTransmitter","parent":"1:8","properties":{}},
+            {"id":"2:5","class_name":"Part","parent":"1:1","properties":{}}
+        ]));
+        let parents = HashMap::from([("Part".into(),"BasePart".into())]);
+        let limbs = [CharacterPart { mesh:None,id:"2:5".into(),generation:4,
+            pose:PosedPrimitive { position:[3.,0.,0.], rotation:rove_client_core::physics::IDENTITY_ROTATION,
+                size:[1.;3],shape:1 } }];
+        let mut sim = Simulation::default();
+        assert!(sim.character_contacts(&store.view(),&parents,"1:1",&limbs,1.).is_empty());
+        for (seq,fields,active) in [
+            (5,json!({"Position":[0,0,0]}),true),
+            (6,json!({"Orientation":[0,90,0]}),false),
+            (7,json!({"Rotation":[0,0,0]}),true),
+            (8,json!({"Position":{"$vector3":[20,0,0]}}),false),
+        ] {
+            let rows = vec![json!({"kind":"set","sequence":seq,"id":"1:8","fields":fields})];
+            store.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":rows})).unwrap();
+            sim.observe_scene_actions(&rows);
+            // Contact state changes immediately even when reports are batched.
+            sim.character_contacts(&store.view(),&parents,"1:1",&limbs,1.+seq as f64/100.);
+            assert_eq!(sim.character.begins + sim.character.ends,seq-4,"sequence {seq}");
+            assert_eq!(sim.character.active.len(),usize::from(active),"sequence {seq}");
+            assert_eq!(sim.listeners.builds,1);
+        }
+    }
+
+    #[test]
     fn character_contacts_begin_end_and_forget_removed_listeners() {
         // A cylinder coin listener (anchored, CanCollide false) and a mesh limb.
         let mut store = created(json!([
