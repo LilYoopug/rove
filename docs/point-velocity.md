@@ -11,6 +11,12 @@ query reads current values each time, including shared received properties and
 new observations delivered to Actor scripts. It does not author a movement
 mutation or cache a second copy of the world.
 
+If a snapshot omits CFrame, Position alone locates a part whose known local
+center of mass is zero. An offset center (for example, a wedge's) still needs
+rotation to locate it in world space unless a current assembly center is
+available. Local spinning assemblies reuse the root-selection traversal for
+the center calculation, including when queried through a non-root part.
+
 Missing linear or angular velocity remains an error. The center of mass is only
 needed when angular velocity is nonzero. Input must be a finite Vector3, the
 receiver must be a live BasePart, and results outside finite Vector3 range are

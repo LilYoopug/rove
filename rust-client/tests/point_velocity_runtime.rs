@@ -67,6 +67,20 @@ fn isolated_rotation_uses_geometry_without_density_or_mass_observations() {
 }
 
 #[test]
+fn position_alone_locates_centered_shapes_but_not_offset_centroids() {
+    let mut p = props();
+    p.as_object_mut().unwrap().remove("AssemblyCenterOfMass");
+    p["Position"] = json!({"$vector3":[10,20,30]});
+    p["Shape"] = json!({"$enum":{"type":"PartType","value":1}});
+    let mut vm = fixture("Part", p.clone());
+    let sample = "local p=workspace.Part;local c=p.AssemblyCenterOfMass;local v=p:GetVelocityAtPosition(Vector3.new(13,20,34));return c.X,c.Y,c.Z,v.X,v.Y,v.Z";
+    assert_eq!(run(&mut vm, sample), json!([10.,20.,30.,9.,2.,-3.]));
+    p["Size"] = json!({"$vector3":[2,6,12]});
+    let mut vm = fixture("WedgePart", p);
+    assert_eq!(run(&mut vm, "return pcall(function() return workspace.Part:GetVelocityAtPosition(Vector3.zero) end)")[0], false);
+}
+
+#[test]
 fn pure_translation_needs_no_center_but_unknown_motion_is_not_zero() {
     let mut p = props();
     p.as_object_mut().unwrap().remove("AssemblyCenterOfMass");

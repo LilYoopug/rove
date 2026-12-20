@@ -6386,7 +6386,16 @@ fn mass_local_center(ctx: &WorldRef, id: &str) -> mlua::Result<[f64; 3]> {
 
 fn mass_world_center(ctx: &WorldRef, id: &str) -> mlua::Result<[f64; 3]> {
     let local = mass_local_center(ctx, id)?;
-    let frame = read_frame(&world::get_property(ctx, id, "CFrame")?)?;
+    let frame = match world::get_property(ctx, id, "CFrame") {
+        Ok(value) => read_frame(&value)?,
+        // Rotation cannot move a centroid at the local origin. Partial
+        // snapshots can carry Position without a full rigid transform.
+        Err(missing) if local == [0.; 3] => {
+            let position = world::get_property(ctx, id, "Position").map_err(|_| missing)?;
+            return part_velocity::motion_vector(&position, "Position");
+        }
+        Err(error) => return Err(error),
+    };
     Ok([
         frame.position[0]
             + frame.rotation[0] * local[0]
