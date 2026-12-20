@@ -697,6 +697,34 @@ struct Bubble {
     target: String,
     expires: Instant,
     label: Json,
+    corner: Option<Json>,
+    bounds: std::cell::OnceCell<[f64; 2]>,
+}
+
+// Shape only visible bubbles. Moving the camera changes their position,
+// not the line breaks or the size of their text.
+fn bubble_bounds(label: &Json) -> [f64; 2] {
+    let text = label["contentText"].as_str().or_else(|| label["text"].as_str()).unwrap_or("");
+    let size = label["textSize"].as_f64().unwrap_or(16.);
+    let mut request = json!({"request_id":1,"kind":"bounds","text":text,
+        "font":label["fontFace"],"size":size,"width":296,"line_height":1});
+    if let Some(runs) = label.get("richRuns") {
+        request["runs"] = runs.clone();
+    }
+    let bounds = serde_json::to_vec(&request).ok()
+        .and_then(|raw| crate::engine_text_measure::measure(&raw).ok());
+    let [width, height] = bounds.unwrap_or_else(|| {
+        // A runtime without local fonts still needs to respect hard breaks.
+        let mut width = 0_f64;
+        let mut lines = 0.;
+        for line in text.split('\n') {
+            let advance = line.chars().count() as f64 * size * 0.6;
+            width = width.max(advance);
+            lines += (advance / 296.).ceil().max(1.);
+        }
+        [width, lines * size * 1.25]
+    });
+    [(width.ceil() + 24.).clamp(36., 320.), height.ceil().max(size) + 12.]
 }
 
 fn bubble_config(ctx: &WorldRef, service: &str) -> Option<String> {
@@ -732,11 +760,27 @@ fn queue_bubble(lua: &Lua, ctx: &WorldRef, service: &str, target: &Value, text: 
         remove -= 1;
         false
     });
-    let label = json!({"class":"TextLabel","name":"ChatBubble","interactive":false,"pointerTarget":"",
-        "text":text,"textWrapped":true,"textSize":field("TextSize"),"textColor":field("TextColor3"),
+    let size = field("TextSize").and_then(|v| v.as_f64()).unwrap_or(16.).clamp(1., 96.);
+    let font = field("FontFace").unwrap_or(Json::Null);
+    let corner = style.iter().chain(config.iter()).find_map(|parent| {
+        let id = ctx.borrow().first_child_of_class(parent, "UICorner")?;
+        world::get_property(ctx, &id, "CornerRadius").ok()
+    });
+    let mut label = json!({"class":"TextLabel","name":"ChatBubble","interactive":false,"pointerTarget":"",
+        "text":text,"textWrapped":true,"textSize":size,"textColor":field("TextColor3"),
+        "fontFace":super::gui::measure_font(&font["$font"]),
         "background":field("BackgroundColor3"),"backgroundTransparency":field("BackgroundTransparency"),
         "textTransparency":0,"cornerRadius":10,"z":0});
-    bubbles.push_back(Bubble { target, label, expires: now + Duration::from_secs_f64(duration) });
+    if text.contains(['<', '&']) {
+        if let Some((plain, runs)) = super::gui::parse_rich_text(&text) {
+            label["contentText"] = json!(plain);
+            label["richRuns"] = runs;
+        }
+    }
+    bubbles.push_back(Bubble {
+        target, label, corner, bounds: Default::default(),
+        expires: now + Duration::from_secs_f64(duration),
+    });
 }
 
 pub(super) fn render_bubbles(lua: &Lua, ctx: &WorldRef, frame: &mut Json) {
@@ -776,15 +820,22 @@ pub(super) fn render_bubbles(lua: &Lua, ctx: &WorldRef, frame: &mut Json) {
         let Some(([cx, cy], distance)) = project([x, y + half + offset, z]) else { continue };
         if distance > max_distance { continue; }
         let height = stacks.entry(&b.target).or_insert(0.);
+        if distance > minimize && *height > 0. { continue; }
         let mut label = b.label.clone();
-        if distance > minimize {
-            if *height > 0. { continue; }
+        let [w, h] = if distance > minimize {
             label["text"] = json!("…");
+            if let Some(fields) = label.as_object_mut() {
+                fields.remove("richRuns");
+                fields.remove("contentText");
+            }
+            let size = label["textSize"].as_f64().unwrap_or(16.);
+            [size + 24., size + 12.]
+        } else {
+            *b.bounds.get_or_init(|| bubble_bounds(&label))
+        };
+        if let Some(radius) = b.corner.as_ref().and_then(|v| super::gui::udim(v, w.min(h), 1.)) {
+            label["cornerRadius"] = json!(radius.clamp(0., w.min(h) / 2.));
         }
-        let size = label["textSize"].as_f64().unwrap_or(16.).clamp(1., 96.);
-        let width = label["text"].as_str().unwrap_or("").chars().count() as f64 * size * 0.6;
-        let w = (width + 24.).clamp(36., 320.);
-        let h = (width / (w - 24.)).ceil().max(1.) * size * 1.25 + 12.;
         *height += h + spacing;
         label["box"] = json!([cx - w / 2., cy - *height, w, h, 0]);
         label["id"] = json!(format!("chat-bubble:{}", labels.len()));

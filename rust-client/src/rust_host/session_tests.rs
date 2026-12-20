@@ -1918,12 +1918,21 @@ fn rendered_chat_bubbles_track_parts_and_respect_limits() {
         chat.OnBubbleAdded = function()
             local props = Instance.new("BubbleChatMessageProperties")
             props.TextSize = 24
+            props.FontFace = Font.fromEnum(Enum.Font.Code)
+            Instance.new("UICorner", props).CornerRadius = UDim.new(0, 4)
             return props
         end
-        chat:DisplayBubble(avatar, "avatar")
+        chat:DisplayBubble(avatar, "<b>avatar</b>\nsecond line")
     "#);
-    assert_eq!(styled[0]["text"], "avatar");
+    assert_eq!(styled[0]["contentText"], "avatar\nsecond line");
+    assert!(styled[0]["richRuns"].is_array());
+    assert_eq!(styled[0]["cornerRadius"].as_f64(), Some(4.));
+    assert!(styled[0]["fontFace"]["family"].as_str().unwrap().contains("Inconsolata"));
+    assert!(styled[0]["box"][3].as_f64().unwrap() >= 60.);
     assert_eq!(styled[0]["textSize"].as_f64(), Some(24.));
+    let small = render("chat.BubbleChatConfiguration.MinimizeDistance = 5");
+    assert_eq!(small[0]["text"], "…");
+    assert!(small[0].get("richRuns").is_none() && small[0].get("contentText").is_none());
     assert_eq!(render("target:Destroy()"), json!([]));
 }
 
