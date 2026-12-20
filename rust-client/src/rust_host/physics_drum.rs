@@ -513,6 +513,68 @@ fn cap_lens_is_symmetric_and_stable_near_tangency() {
     }
 }
 
+// A capsule has a straight barrel but no planar end caps. Use the
+// common interval of the two straight sections, leaving rounded ends
+// and ambiguous deep penetrations to the convex solver.
+pub(super) fn parallel_barrels(
+    a: &geometry::PosedPrimitive, b: &geometry::PosedPrimitive,
+) -> Option<(summaries::Face, f64)> {
+    let barrel = |p: &geometry::PosedPrimitive| match p.shape {
+        2 => Some((normalize3(col0(&p.rotation)), posed_dimensions(p))),
+        5 if p.size[0] == p.size[2] && p.size[1] > p.size[0] => {
+            let radius = 0.5 * p.size[0];
+            Some((normalize3(col1(&p.rotation)), (0.5 * p.size[1] - radius, radius)))
+        }
+        _ => None,
+    };
+    let (first, (ha, ra)) = barrel(a)?;
+    let (other, (hb, rb)) = barrel(b)?;
+    if len3(cross3(first, other)) * ha.max(hb).max(1.) > 2e-7 { return None; }
+    // Average the aligned axes so f32 rotation error does not favor the
+    // first body, especially for oppositely oriented long rollers.
+    let axis = normalize3(add3(first, scale3(other, dot3(first, other).signum())));
+    let delta = sub3(a.position, b.position);
+    let x = dot3(delta, axis);
+    let radial = sub3(delta, scale3(axis, x));
+    let distance = len3(radial);
+    let depth = ra + rb - distance;
+    if depth < -1e-7 || distance < 1e-10 || ha + hb - x.abs() <= 1e-7 {
+        return None;
+    }
+    let normal = scale3(radial, distance.recip());
+    Some((side_face(a.position, axis, normal, x, ha, hb, ra - depth * 0.5), depth))
+}
+
+fn side_face(pos: V, axis: V, normal: V, x: f64, ha: f64, hb: f64, radius: f64) -> summaries::Face {
+    let lo = (-ha).max(-x - hb);
+    let hi = ha.min(-x + hb);
+    let point = add3(sub3(pos, scale3(normal, radius)), scale3(axis, (lo + hi) * 0.5));
+    summaries::Face { normal, point, length: (hi - lo).max(0.), area: 0. }
+}
+
+#[test]
+fn parallel_capsules_clip_offset_barrels_in_either_order() {
+    let a = geometry::PosedPrimitive {
+        position: [0.; 3], rotation: IDENTITY_ROT, size: [2., 6., 2.], shape: 5,
+    };
+    let mut b = geometry::PosedPrimitive {
+        position: [1.5, 2., 0.], rotation: [-1.,0.,0.,0.,-1.,0.,0.,0.,1.],
+        size: [1., 3., 1.], shape: 5,
+    };
+    for (p, q, sign) in [(&a, &b, -1.), (&b, &a, 1.)] {
+        let (face, depth) = parallel_barrels(p, q).unwrap();
+        assert_eq!(depth, 0.);
+        assert_eq!(face.normal, [sign, 0., 0.]);
+        assert_eq!(face.length, 1.);
+        assert_eq!(face.point, [1., 1.5, 0.]);
+    }
+    // Rounded ends still overlap, but no straight section is shared.
+    b.position = [1., 3.25, 0.];
+    assert!(parallel_barrels(&a, &b).is_none());
+    let (tip, depth) = round::member_contact(&a, &b, [0.;3]).unwrap();
+    assert!(depth > 0. && tip.length == 0. && tip.normal[1] < 0.);
+}
+
 fn parallel_contact(
     a: &geometry::PosedPrimitive,
     pos: V,
@@ -530,32 +592,20 @@ fn parallel_contact(
     if dx.min(dr) < -1e-7 {
         return None;
     }
-    let (normal, point, depth, area, length) = if dx < dr {
+    if dx < dr {
         let n = scale3(axis, x.signum());
         let base = sub3(pos, scale3(n, ha - dx * 0.5));
         let (fraction, area) = lens(ra, rb, len);
-        (n, sub3(base, scale3(radial, fraction)), dx, area, 0.)
+        let point = sub3(base, scale3(radial, fraction));
+        Some((summaries::Face { normal: n, point, area, length: 0. }, dx))
     } else {
         let n = if len > 1e-10 {
             scale3(radial, 1. / len)
         } else {
             col1(&a.rotation)
         };
-        let lo = (-ha).max(-x - hb);
-        let hi = ha.min(-x + hb);
-        let offset = (lo + hi) * 0.5;
-        let p = add3(sub3(pos, scale3(n, ra - dr * 0.5)), scale3(axis, offset));
-        (n, p, dr, 0., (hi - lo).max(0.))
-    };
-    Some((
-        summaries::Face {
-            length,
-            normal,
-            point,
-            area,
-        },
-        depth,
-    ))
+        Some((side_face(pos, axis, n, x, ha, hb, ra - dr * 0.5), dr))
+    }
 }
 
 // On a broad flat face, use the center of the supporting line or disc,

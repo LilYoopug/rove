@@ -543,6 +543,49 @@ fn welded_cylinder_pairs_resolve_closing_rims_on_each_member() {
 }
 
 #[test]
+fn parallel_capsules_share_only_the_overlapping_barrel_with_other_rollers() {
+    run(r#"
+        for _,cylinder in {false,true} do
+            for _,speed in {-2,15} do
+                local a,b=body(-2),body(0)
+                for _,part in {a,b} do
+                    part.Shape=Enum.PartType.Capsule
+                    part.Size=v(2,6,2)
+                    part.CanCollide=true
+                    part.CustomPhysicalProperties=PhysicalProperties.new(1,0,.5)
+                end
+                if cylinder then
+                    b.Shape=Enum.PartType.Cylinder
+                    b.Size=v(2,2,2)
+                    b.CFrame=b.CFrame*CFrame.Angles(0,0,math.pi/2)
+                else
+                    b.CFrame=b.CFrame*CFrame.Angles(math.pi,0,0)
+                end
+                local rate=if speed<0 then 12 else 2
+                a.AssemblyAngularVelocity=v(0,0,rate)
+                a.AssemblyLinearVelocity=v(speed,0,0)
+                local ma,mb=a.AssemblyMass,b.AssemblyMass
+                local ia,ib=ma*213/80,mb*(if cylinder then 7/12 else 213/80)
+                local arm=if cylinder then 1 else 2
+                local impulse=1.5*speed/(1/ma+1/mb)
+                local torque=1.5*rate/(1/ia+1/ib)
+                if speed<0 then
+                    impulse=1.5*(rate*arm+speed)/(1/ma+1/mb+arm^2*(1/ia+1/ib))
+                    torque=arm*impulse
+                end
+                workspace:StepPhysics(1/240,{a,b})
+                near(a.AssemblyLinearVelocity,v(speed-impulse/ma,0,0),"capsule rebound")
+                near(b.AssemblyLinearVelocity,v(impulse/mb,0,0),"roller rebound")
+                near(a.AssemblyAngularVelocity,v(0,0,rate-torque/ia),"capsule spin")
+                near(b.AssemblyAngularVelocity,v(0,0,torque/ib),"roller spin")
+                a:Destroy()
+                b:Destroy()
+            end
+        end
+    "#)
+}
+
+#[test]
 fn parallel_free_cylinders_exchange_pitch_at_caps_and_sides() {
     run(r#"
         for _,cap in {false,true} do

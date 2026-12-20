@@ -78,6 +78,7 @@ fn capsule_face(cap:&geometry::PosedPrimitive, block:&geometry::PosedPrimitive)
 pub(super) fn barrel_contact(a: &geometry::PosedPrimitive, b: &geometry::PosedPrimitive)
     -> Option<(summaries::Face, f64)> {
     match (a.shape, b.shape) {
+        (5, 2 | 5) | (2, 5) => drum::parallel_barrels(a, b),
         (5, 1) => capsule_face(a, b),
         (1, 5) => {
             let (mut face, depth) = capsule_face(b, a)?;
@@ -94,7 +95,7 @@ pub(super) fn barrel_ends(
 ) -> Option<[[f64; 3]; 2]> {
     if face.length <= 1e-7 { return None; }
     let axis = match (a.shape, b.shape) {
-        (5, 1) => col1(&a.rotation),
+        (5, 1 | 5) => col1(&a.rotation),
         (1, 5) => col1(&b.rotation),
         (2, _) => col0(&a.rotation),
         (_, 2) => col0(&b.rotation),
@@ -4017,7 +4018,7 @@ pub(super) fn resolve_material(
         face.area > 0. || face.length > 1e-7
     } else if a.compound() || b.compound() {
         false
-    } else if a.shape == 2 || b.shape == 2 || matches!((a.shape, b.shape), (1, 5) | (5, 1)) {
+    } else if a.shape == 2 || b.shape == 2 || matches!((a.shape, b.shape), (1, 5) | (5, 1 | 5)) {
         face.area > 0. || face.length > 1e-7
     } else {
         face.area > 0. && ((a.shape == 1 && b.shape == 1) || poly::pair(a, b))
