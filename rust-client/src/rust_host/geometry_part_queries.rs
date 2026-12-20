@@ -2135,6 +2135,20 @@ struct FluidSurface {
 /// Immutable world-space geometry for a single fixed part. The stepper
 /// loads these only after a broad-phase hit and drops them on part edits.
 pub(crate) struct FixedGeometry(Body, std::sync::OnceLock<Option<Box<FluidSurface>>>, Option<Box<PieceIndex>>);
+
+// One rotating sweep can probe many poses of the same pair. Keep the
+// target index and moving vertex storage only for the lifetime of the sweep.
+pub(in crate::rust_host) struct MeshGapSearch<'a> {
+    target: &'a Body,
+    source: &'a Body,
+    index: PieceIndex,
+    vertices: Vec<V3>,
+}
+
+fn pose_vertex(pose: &PosedPrimitive, p: V3) -> V3 {
+    let r = pose.rotation;
+    std::array::from_fn(|i| pose.position[i] + r[3*i]*p[0] + r[3*i+1]*p[1] + r[3*i+2]*p[2])
+}
 impl std::fmt::Debug for FixedGeometry {
     fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {
         f.debug_struct("FixedGeometry").field("pieces",&self.0.piece_count()).finish()
@@ -2813,10 +2827,7 @@ impl FixedGeometry {
     // Transform the moving geometry once per candidate pair. Keep the
     // target in its cached frame and reuse the bounded convex sweep.
     pub(in crate::rust_host) fn at_pose(&self, pose: &PosedPrimitive) -> Self {
-        let transform = |p: V3| {
-            let r = pose.rotation;
-            std::array::from_fn(|i| pose.position[i] + r[3*i]*p[0] + r[3*i+1]*p[1] + r[3*i+2]*p[2])
-        };
+        let transform = |p| pose_vertex(pose, p);
         let (geometry, bounds) = match &self.0.geometry {
             Geometry::Mesh(m) => {
                 let vertices: Vec<_> = m.vertices.iter().copied().map(transform).collect();
@@ -2841,20 +2852,48 @@ impl FixedGeometry {
         Self(Body { geometry, bounds, center: transform(self.0.center) }, Default::default(), None)
     }
 
-    pub(in crate::rust_host) fn mesh_gap(
-        &self, other: &Self, rotation: [f64;9], reach: f64, work: &mut usize,
+    pub(in crate::rust_host) fn mesh_gap_search<'a>(
+        &'a self, other: &'a Self, work: &mut usize,
+    ) -> mlua::Result<MeshGapSearch<'a>> {
+        Ok(MeshGapSearch {
+            target: &self.0,
+            source: &other.0,
+            index: PieceIndex::new(&other.0, &self.0, work)?,
+            vertices: Vec::new(),
+        })
+    }
+}
+
+impl MeshGapSearch<'_> {
+    pub(in crate::rust_host) fn probe(
+        &mut self, pose: &PosedPrimitive, reach: f64, work: &mut usize,
         travel: Option<&dyn Fn(f64,V3)->f64>,
     ) -> mlua::Result<Option<(f64, f64, V3, V3)>> {
         let mut best = None;
         let mut margin = reach;
-        let mut index = PieceIndex::new(&other.0, &self.0, work)?;
-        for i in 0..other.0.piece_count() {
-            let moving = other.0.piece(i);
+        let rotation = pose.rotation;
+        let transform = |p| pose_vertex(pose, p);
+        if let Geometry::Mesh(mesh) = &self.source.geometry {
+            // Transform shared vertices once, borrowing the original face list.
+            self.vertices.clear();
+            self.vertices.extend(mesh.vertices.iter().copied().map(transform));
+        }
+        for i in 0..self.source.piece_count() {
+            let moving = match &self.source.geometry {
+                Geometry::Mesh(mesh) => Piece::Triangle(mesh.faces[i].map(|j| self.vertices[j])),
+                Geometry::Hulls(hulls) => {
+                    // Hulls don't share vertices. Only the largest piece needs to fit.
+                    self.vertices.clear();
+                    self.vertices.extend(hulls[i].iter().copied().map(transform));
+                    Piece::Hull(&self.vertices)
+                }
+                Geometry::Primitive(_) => unreachable!("mesh geometry required"),
+            };
             let bounds = moving.bounds();
-            if !bounds.overlaps(self.0.bounds, margin) { continue; }
-            for j in index.query(bounds, margin, self.0.piece_count(), work)? {
+            if !bounds.overlaps(self.target.bounds, margin) { continue; }
+            for j in self.index.query(bounds, margin, self.target.piece_count(), work)? {
                 charge(work, 1)?;
-                let piece = self.0.piece(j);
+                let piece = self.target.piece(j);
                 let fixed = piece.bounds();
                 if !bounds.overlaps(fixed, margin) { continue; }
                 let support = |axis| {
@@ -2877,7 +2916,54 @@ impl FixedGeometry {
         }
         Ok(best)
     }
+}
 
+#[test]
+fn mesh_gap_search_reuses_index_and_vertices_across_poses() {
+    let triangles: Vec<_> = (0..160).map(|i| {
+        let x = 3. * i as f64;
+        [[x,0.,0.], [x+1.,0.,0.], [x,0.,1.]]
+    }).collect();
+    let target = FixedGeometry::test_triangles(
+        triangles.iter().flatten().copied().collect(),
+        (0..160).map(|i| [3*i,3*i+1,3*i+2]).collect(),
+    );
+    let compound = FixedGeometry::from_hulls(triangles.iter().map(|t| {
+        vec![t[0],t[1],t[2],add3(t[0],[0.,0.5,0.])]
+    }).collect());
+    for (source, count) in [(&target,480),(&compound,4)] {
+        let mut work = 0;
+        let mut search = target.mesh_gap_search(source,&mut work).unwrap();
+        assert_eq!(search.index.spans.len(),160);
+        let index = search.index.spans.as_ptr();
+        let mut buffer = None;
+        for (dx,dy,angle) in [(0.,0.25,0_f64),(0.,4.,0.1),(3.,0.1,-0.1),(0.,0.,0.)] {
+            let (s,c) = angle.sin_cos();
+            let pose = PosedPrimitive {
+                position: [dx,dy,0.], rotation: [c,0.,s,0.,1.,0.,-s,0.,c],
+                size: [1.;3], shape: 1,
+            };
+            let result = search.probe(&pose,1.,&mut work,None).unwrap();
+            let posed = source.at_pose(&pose);
+            let identity = PosedPrimitive {
+                position:[0.;3],rotation:[1.,0.,0.,0.,1.,0.,0.,0.,1.],..pose
+            };
+            let reference = target.mesh_gap_search(&posed,&mut 0).unwrap()
+                .probe(&identity,1.,&mut 0,None).unwrap();
+            assert_eq!(result,reference);
+            assert_eq!(result.is_some(),dy<=1.);
+            assert_eq!(search.index.spans.as_ptr(),index);
+            assert_eq!(search.vertices.len(),count);
+            assert_eq!(*buffer.get_or_insert(search.vertices.as_ptr()),search.vertices.as_ptr());
+        }
+        let mut exhausted = WORK_LIMIT;
+        assert!(search.probe(&PosedPrimitive {
+            position:[0.;3],rotation:[1.,0.,0.,0.,1.,0.,0.,0.,1.],size:[1.;3],shape:1,
+        },1.,&mut exhausted,None).is_err());
+    }
+}
+
+impl FixedGeometry {
     pub(in crate::rust_host) fn mesh_within(&self, other:&Self, margin:f64, work:&mut usize) -> Option<bool> {
         overlap_indexed(&self.0,&other.0,margin,work,other.2.as_deref()).ok()
     }
