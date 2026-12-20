@@ -144,6 +144,38 @@ fn setup() -> (mlua::Lua, super::world::WorldRef, mlua::Function, mlua::Function
 }
 
 #[test]
+fn restricted_constructors_keep_typed_defaults_and_independent_copies() {
+    let (lua, _world, _, _) = setup();
+    lua.load(r#"
+        local f=Instance.new("Folder")
+        local noise=Instance.new("Noise",f)
+        local tracker=Instance.new("RTAnimationTracker",f)
+        local gui=Instance.new("RelativeGui",f)
+        assert(noise.NoiseType==Enum.NoiseType.SimplexGabor and noise.Seed==1234)
+        assert(not tracker.Active and not tracker.EnableFallbackAudioInput and tracker.SessionName=="")
+        assert(tracker.TrackerType==Enum.TrackerType.Face and tracker.TrackerMode==Enum.TrackerMode.None)
+        assert(not pcall(function() tracker.TrackerMode=Enum.TrackerMode.Video end))
+        assert(gui:IsA("GuiObject") and not gui:IsA("Frame") and gui.Visible and gui.Archivable)
+        assert(gui.InputSink==Enum.InputSink.None)
+        gui.InputSink=Enum.InputSink.All
+        noise.Seed=99
+        tracker.SessionName="test"
+        tracker.Active=true
+        gui.Visible=false
+        local copy=f:Clone()
+        noise:ResetPropertyToDefault("Seed")
+        tracker:ResetPropertyToDefault("SessionName")
+        gui:ResetPropertyToDefault("Visible")
+        gui:ResetPropertyToDefault("InputSink")
+        assert(gui.InputSink==Enum.InputSink.None and copy.RelativeGui.InputSink==Enum.InputSink.All)
+        assert(noise.Seed==1234 and tracker.SessionName=="" and gui.Visible)
+        assert(copy.Noise.Seed==99 and copy.RTAnimationTracker.SessionName=="test")
+        assert(copy.RTAnimationTracker.Active and copy.RTAnimationTracker.TrackerMode==Enum.TrackerMode.None)
+        assert(not copy.RelativeGui.Visible)
+    "#).exec().unwrap();
+}
+
+#[test]
 fn video_input_configuration_does_not_imply_camera_readiness() {
     let (lua, _world, _, _) = setup();
     lua.load(r#"
@@ -258,7 +290,8 @@ fn animation_and_avatar_constructors_preserve_defaults_and_clone_state() {
     let script = lua.load(r#"
         -- Exercise the access checks as a normal game script.
         setthreadidentity(2)
-        for _,class in {"AvatarAbilityRules","StateMachineDefinition","TrackerStreamAnimation","VideoDeviceInput","CustomFaceControls"} do
+        for _,class in {"AvatarAbilityRules","StateMachineDefinition","TrackerStreamAnimation","VideoDeviceInput","CustomFaceControls",
+            "RelativeGui","RTAnimationTracker","Noise"} do
             local ok,why = pcall(Instance.new,class)
             assert(not ok and string.find(tostring(why),"lacking capability RobloxScript",1,true))
         end
