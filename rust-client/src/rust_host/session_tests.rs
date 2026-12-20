@@ -6,9 +6,48 @@ fn packed_lag_limit_counts_only_delayed_data() {
     let bytes = serde_json::to_vec(&delta).unwrap();
     delta["input_events"] = json!(["a".repeat(2048)]);
     delta["engine_poses"] = json!([0,1,2]);
+    delta["viewport"] = json!({"size":[1280,720]});
+    delta["display"] = json!({"size":[1920,1080]});
     let packed = pack_replication(&delta,bytes.len()).unwrap();
     assert_eq!(packed.as_ref(),bytes.as_slice());
     assert!(pack_replication(&delta,bytes.len()-1).is_err());
+}
+
+#[test]
+fn offline_lag_never_replays_old_screen_sizes_or_delays_local_input() {
+    let mut session = Session::new();
+    command(&mut session, json!({"op":"init","memory_mb":32,"snapshot":{
+        "version":1,"sequence":1,"offline_sandbox":true,"initial_replication_complete":true,
+        "input_capabilities":{"TouchEnabled":false},"display":{"size":[640,480]},
+        "services":{"Workspace":"ws"},"nodes":[
+            {"id":"game","class_name":"DataModel","name":"game"},
+            {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game"},
+            {"id":"part","class_name":"Part","name":"Before","parent":"ws"}
+        ]
+    }}));
+    let start = command(&mut session,json!({"op":"execute","source":"settings().Network.IncomingReplicationLag=60"}));
+    assert_eq!(start["ok"],true,"{start}");
+    let mixed = json!({"op":"update","delta":{"version":1,"delta":true,"sequence":2,
+        "viewport":{"size":[800,600]},"input_capabilities":{"TouchEnabled":true},
+        "actions":[{"kind":"set","id":"part","sequence":2,"fields":{"Name":"After"}}]}});
+    let reply = command(&mut session,mixed.clone());
+    assert_eq!(reply["ok"],true,"{reply}");
+    let render = json!({"op":"render","parts":false});
+    assert_eq!(command(&mut session,render.clone())["frame"]["viewport"],json!([800,600]));
+    let status = command(&mut session,json!({"op":"execute","source":r#"
+        return workspace:FindFirstChild("Before")~=nil,game:GetService("UserInputService").TouchEnabled
+    "#}));
+    assert_eq!(status["values"],json!([true,true]),"{status}");
+    let mut invalid = mixed;
+    invalid["delta"]["viewport"]["size"]=json!([-1,0]);
+    assert_eq!(command(&mut session,invalid)["ok"],false);
+    assert_eq!(session.vm.as_ref().unwrap().lagged.len(),1);
+    command(&mut session,json!({"op":"update","delta":{"version":1,"delta":true,
+        "actions":[],"display":{"size":[1024,768]}}}));
+    command(&mut session,json!({"op":"execute","source":"settings().Network.IncomingReplicationLag=0"}));
+    command(&mut session,json!({"op":"poll"}));
+    assert_eq!(command(&mut session,render)["frame"]["viewport"],json!([1024,768]));
+    assert_eq!(session.vm.as_ref().unwrap().world.borrow().sequence,2);
 }
 
 #[test]

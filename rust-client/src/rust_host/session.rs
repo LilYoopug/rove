@@ -297,7 +297,8 @@ fn pack_replication(delta: &Json, remaining: usize) -> Result<Box<[u8]>, String>
     let mut out = Limited(Vec::new(), remaining);
     let fields = delta.as_object().ok_or("expected a replication object")?;
     serde_json::Serializer::new(&mut out).collect_map(fields.iter().filter(|(key, _)| {
-        !matches!(key.as_str(), "input_events" | "input_capabilities" | "engine_poses" | "engine_owned_part_updates")
+        !matches!(key.as_str(), "display" | "viewport" | "input_events" | "input_capabilities"
+            | "engine_poses" | "engine_owned_part_updates")
     })).map_err(|e| e.to_string())?;
     Ok(out.0.into_boxed_slice())
 }
@@ -726,6 +727,19 @@ impl Vm {
                         return Err("offline replication lag queue is full".into());
                     }
                     let packed = pack_replication(delta, LAG_LIMIT - self.lagged_bytes)?;
+                    // Apply local screen changes at the current revision. A
+                    // delayed world receipt must never rewind the viewport.
+                    if delta.get("display").is_some() || delta.get("viewport").is_some() {
+                        let sequence = self.world.borrow().sequence;
+                        let mut local = json!({"version":1,"delta":true,"sequence":sequence,"actions":[]});
+                        for key in ["display", "viewport"] {
+                            if let Some(profile) = delta.get(key) {
+                                local[key] = profile.clone();
+                            }
+                        }
+                        world::apply_delta_with_lua(&self.lua, &self.world, &local, None)
+                            .map_err(|e| e.to_string())?;
+                    }
                     self.lagged_bytes += packed.len();
                     self.lagged.push_back((Instant::now(), packed));
                 } else {
