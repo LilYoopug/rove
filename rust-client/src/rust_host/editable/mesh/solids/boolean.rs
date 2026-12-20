@@ -714,16 +714,24 @@ fn substitute(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> Result<M
         return Err(err("SubstituteGeometry target is destroyed"));
     }
     let fields = substitution_fields(ctx, id, &source.id)?;
+    if fields.is_empty() {
+        return Ok(MultiValue::new());
+    }
+    let changes = substitution_changes(&fields);
     world::commit_mesh_from(ctx, id, fields, Some(world::MeshSource::Solid(&source.id)))?;
-    world::live_collections::refresh(lua, ctx)?;
-    world::refresh_derived_properties(lua)?;
+    geometry::apply_mesh::notify(lua, ctx, id, changes)?;
     Ok(MultiValue::new())
+}
+
+fn substitution_changes(fields: &serde_json::Map<String, Json>) -> Vec<&'static str> {
+    if fields.contains_key("TriangleCount") { vec!["TriangleCount"] } else { Vec::new() }
 }
 
 fn substitution_fields(
     ctx: &WorldRef, id: &str, source: &str,
 ) -> Result<serde_json::Map<String, Json>> {
     let mut fields = serde_json::Map::new();
+    let mut has_geometry = false;
     for name in [
         "CollisionGeometry",
         "MeshContent",
@@ -743,15 +751,24 @@ fn substitution_fields(
         "UnscaledVolInertiaDiags",
         "UnscaledVolInertiaOffDiags",
     ] {
-        let v = world::stored_property(ctx, source, name);
-        if v.is_some() || world::stored_property(ctx, id, name).is_some() {
-            fields.insert(name.into(), v.unwrap_or_default());
+        let mut value = world::stored_property(ctx, source, name).unwrap_or_default();
+        // A populated destination is not evidence of usable source geometry.
+        if matches!(name, "CollisionGeometry" | "MeshContent" | "PhysicsData")
+            && !value.is_null() && value != "" && value["$content"]["source_type"] != 0
+        {
+            has_geometry = true;
+        }
+        if name == "TriangleCount" && value.is_null() {
+            value = json!(0);
+        }
+        let same = world::local_part_data(&ctx.borrow(), id, true)
+            .and_then(|(data, _)| data.local_overrides.matches(name, &value))
+            .unwrap_or_else(|| world::stored_property(ctx, id, name).unwrap_or_default() == value);
+        if !same {
+            fields.insert(name.into(), value);
         }
     }
-    if !fields.contains_key("CollisionGeometry")
-        && !fields.contains_key("MeshContent")
-        && !fields.contains_key("PhysicsData")
-    {
+    if !has_geometry {
         return Err(err("No geometry available to substitute"));
     }
     Ok(fields)
@@ -759,19 +776,20 @@ fn substitution_fields(
 
 pub(in crate::rust_host) fn replay_substitution(
     ctx: &WorldRef, id: &str, source: &str, expected: &Json,
-) -> Result<bool> {
+) -> Result<Option<Vec<&'static str>>> {
     if id == source || !world::is_a(ctx, id, "PartOperation")
         || !world::is_a(ctx, source, "PartOperation") || Input::new(ctx, source).is_err()
     {
-        return Ok(false);
+        return Ok(None);
     }
     // Replication can change geometry without advancing local revisions.
-    let Ok(fields) = substitution_fields(ctx, id, source) else { return Ok(false) };
-    if Some(&fields) != expected.as_object() {
-        return Ok(false);
+    let Ok(fields) = substitution_fields(ctx, id, source) else { return Ok(None) };
+    if fields.is_empty() || Some(&fields) != expected.as_object() {
+        return Ok(None);
     }
+    let changes = substitution_changes(&fields);
     world::commit_mesh(ctx, id, fields)?;
-    Ok(true)
+    Ok(Some(changes))
 }
 
 pub(super) fn install(ctx: &WorldRef) {

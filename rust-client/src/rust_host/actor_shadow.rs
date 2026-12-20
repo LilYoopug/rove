@@ -439,7 +439,6 @@ pub(crate) fn merge_actor_journal_traced(
                 {
                     if kind == "substitute_geometry" {
                         super::editable::replay_substitution(root_world, id, source, &row["fields"])?
-                            .then(Vec::new)
                     } else {
                         super::geometry::apply_mesh::replay(root_world, id, source, &row["fields"])?
                     }
