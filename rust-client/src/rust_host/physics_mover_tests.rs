@@ -4103,6 +4103,32 @@ fn unrestricted_rails_carry_only_transverse_motion_through_frame_end() {
 }
 
 #[test]
+fn isolated_rope_rebounds_use_gravity_at_the_instant_of_impact() {
+    run(r#"
+        workspace.Gravity = 180
+        p.Anchored = true
+        local q,b = body(0)
+        local j = Instance.new("RopeConstraint",workspace)
+        j.Length,j.Restitution = 1,.5
+        for _,reverse in {false,true} do
+            j.Attachment0,j.Attachment1 = if reverse then b else a,if reverse then a else b
+            for _,sign in {-1,1} do
+                local t = 1/120
+                local g = v(0,-workspace.Gravity,0)
+                local hit = v(0,sign,0)
+                local launch = hit/t - g*t*.5
+                local outgoing = -(launch + g*t)*j.Restitution
+                q.Position = p.Position
+                q.AssemblyLinearVelocity = launch
+                step()
+                near(q.Position,p.Position + hit + outgoing*t + g*t*t*.5,"ballistic return")
+                near(q.AssemblyLinearVelocity,outgoing + g*t,"return speed")
+            end
+        end
+    "#);
+}
+
+#[test]
 fn elastic_rope_hits_reachable_posts_between_gravity_rebounds() {
     for start in [0., 0.5] {
         for vertical in [false, true] {

@@ -6030,7 +6030,9 @@ fn run_simulation(
     let mut rail_budget_full = false;
     let force_travel = std::cell::OnceCell::new();
     if (!pendulums.is_empty() || !spring_stops.is_empty() || !bouncing_rails.is_empty())
-        && (!colliders.is_empty() || assemblies.len() > 1 || !passive.is_empty()) {
+        && (!colliders.is_empty() || assemblies.len() > 1 || !passive.is_empty()
+            || (gravity != 0. && pendulums.iter().any(|&i| matches!(mech_constraints[i].kind,
+                ConstraintKind::Rope { restitution, winch: None, .. } if restitution > 0.)))) {
         let sensors = signals::may_observe_touches(lua).then_some(&passive);
         // Bound additional pair work by the same budget as automatic stepping.
         let count = assemblies.len().max(1);
