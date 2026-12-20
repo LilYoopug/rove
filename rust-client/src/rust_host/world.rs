@@ -4007,10 +4007,13 @@ pub fn sync_actor_fork_with_lua(
                 tag_snapshot = super::collection_events::Snapshot::capture(&actor, &root, cursors);
             }
         }
-        if journal.is_empty() && previous.is_none_or(|state| state.root_header_epoch != root.nodes.header_epoch()) {
-            hierarchy_events = super::hierarchy_events::prepare_snapshot(
+        // A round trip can leave the root header epoch unchanged even
+        // though the last journaled parent differs from the final one.
+        if hierarchy_events.parent_edits().next().is_some()
+            || previous.is_none_or(|state| state.root_header_epoch != root.nodes.header_epoch()) {
+            super::hierarchy_events::supplement_snapshot(
                 lua, actor_world, &actor, &root, previous.and_then(|state| state.root_header_mark),
-                &actor.local_namespace,
+                &actor.local_namespace, &mut hierarchy_events, journal.len(),
             )?;
         }
     }
@@ -4175,11 +4178,11 @@ pub fn sync_actor_fork_with_lua(
     collection_events.publish(lua, actor_world, journal.len())?;
     if journal.is_empty() {
         attribute_events.publish_all(lua, actor_world)?;
-        for id in hierarchy_events.publish(lua, actor_world, 0)? {
-            cleanup_received_destruction(lua, actor_world, &id);
-        }
     } else {
         attribute_events.publish(lua, actor_world, row_count)?;
+    }
+    for id in hierarchy_events.publish(lua, actor_world, journal.len())? {
+        cleanup_received_destruction(lua, actor_world, &id);
     }
     property_events.publish(lua, actor_world, journal.len())?;
     // Explicit removals already cleaned their listeners. Check the merged
