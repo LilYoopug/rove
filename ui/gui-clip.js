@@ -3,17 +3,19 @@
  * on the same polygon without inserting wrappers that change stacking order. */
 (function () {
     'use strict';
-    function clipping(box, clip) {
-        if (!Array.isArray(clip)) return {path:'', visible:true};
-        if (clip.length!==4 || clip.some(v=>!Number.isFinite(v)))
+    function clipping(box, clip, mask) {
+        if (mask==null && !Array.isArray(clip)) return {path:'', visible:true};
+        if ((mask!=null && (!Array.isArray(mask)||mask.length<3||
+            mask.some(p=>!Array.isArray(p)||p.length!==2||!p.every(Number.isFinite)))) ||
+            (Array.isArray(clip)&&(clip.length!==4||!clip.every(Number.isFinite))))
             return {path:'polygon(0px 0px, 0px 0px, 0px 0px)', visible:false};
-        const [x,y,w,h,angle]=box, [left,top,width,height]=clip;
+        const [x,y,w,h,angle]=box, [left,top,width,height]=clip??[0,0,1,1];
         const radians=-angle*Math.PI/180, c=Math.cos(radians), s=Math.sin(radians);
         const local=([px,py])=>{
             const dx=px-x-w/2,dy=py-y-h/2;
             return [dx*c-dy*s+w/2,dx*s+dy*c+h/2];
         };
-        const points=[[left,top],[left+width,top],[left+width,top+height],[left,top+height]].map(local);
+        const points=(mask??[[left,top],[left+width,top],[left+width,top+height],[left,top+height]]).map(local);
         // Intersect with the object's box only to decide visibility/focus. Keep
         // the original polygon for drawing so an in-bounds UIStroke survives.
         let visible=points;
@@ -38,7 +40,7 @@
             visible:width>0&&height>0&&Math.abs(area)>1e-8};
     }
     function apply(element,frame) {
-        const result=clipping(frame.box,frame.clip);
+        const result=clipping(frame.box,frame.clip,frame.clipPolygon);
         element.style.clipPath=result.path;
         element.style.visibility=result.visible?'':'hidden';
         element.inert=!result.visible;

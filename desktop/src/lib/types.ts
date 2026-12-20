@@ -239,6 +239,8 @@ export interface UiGuiObject {
   box: [number, number, number, number, number];
   z: number;
   displayOrder?: number;
+  paintOrder?: number;
+  buttonEnabled?: boolean;
   text: string;
   image: string;
   interactive: boolean;
@@ -271,7 +273,7 @@ export type UiRenderReply =
 
 /** ui_gui actions (validated like the local session UI's validate_gui). */
 export type UiGuiAction =
-  | { kind: "click" | "pointer_down" | "pointer_up" | "text_focus"; id: string }
+  | { kind: "click" | "pointer_down" | "pointer_up" | "pointer_cancel" | "text_focus"; id: string }
   | { kind: "text"; id: string; text: string }
   | { kind: "text_edit"; id: string; revision: number; text: string; editorRevision?: number; cursor?: number; anchor?: number }
   | { kind: "text_select"; id: string; revision: number; editorRevision: number; cursor: number; anchor: number }

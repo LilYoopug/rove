@@ -235,11 +235,12 @@ export async function mockUi(cmd: string, a: Rec): Promise<unknown> {
           c.pointer = id;
           c.pressed = id;
           return { ok: true, values: [] };
+        case "pointer_cancel":
         case "pointer_up":
           if (c.pointer !== id) return fail("GUI pointer must begin on this target");
           c.pointer = null;
           c.pressed = null;
-          activate(c, id);
+          if (action.kind === "pointer_up") activate(c, id);
           return { ok: true, values: [] };
         case "click":
           activate(c, id);
