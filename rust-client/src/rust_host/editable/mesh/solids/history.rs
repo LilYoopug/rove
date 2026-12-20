@@ -8,8 +8,10 @@ struct Source {
     properties: serde_json::Map<String, Json>,
     attributes: serde_json::Map<String, Json>,
     tags: Vec<String>,
-    // Keep nested geometry alive, not the source instance.
+    // Serialized Content stores weak registry IDs, not ownership. Hold
+    // the underlying assets until restored instances acquire bindings.
     _asset: Option<Object>,
+    _texture: Option<Object>,
 }
 
 pub(in crate::rust_host::editable::mesh) struct History {
@@ -63,6 +65,10 @@ impl History {
             // control inputs or assembly velocities). Constructor defaults
             // are supplied by create_with_tags when the part is restored.
             let extra: &[&str] = match class.as_str() {
+                "MeshPart" => &[
+                    "MeshId", "TextureID", "TextureContent", "DoubleSided",
+                    "HasJointOffset", "JointOffset", "HasSkinnedMesh",
+                ],
                 "Seat" => &["Disabled"],
                 "VehicleSeat" => &["Disabled", "HeadsUpDisplay", "MaxSpeed", "Torque", "TurnSpeed"],
                 "SpawnLocation" => &["AllowTeamChangeOnTouch", "Duration", "Enabled", "Neutral", "TeamColor"],
@@ -112,6 +118,8 @@ impl History {
                 }
             }
             let object = asset(ctx, id);
+            let texture = properties.get("TextureContent").and_then(object_id)
+                .and_then(|key| ctx.borrow().assets.find(key));
             if let Some(parent) = object.as_ref().and_then(read) {
                 depth = depth.max(parent.depth + 1);
             }
@@ -131,6 +139,7 @@ impl History {
                 pose: input.cf.clone(),
                 size: input.size,
                 _asset: object,
+                _texture: texture,
             });
         }
         // Reserve once per group before publishing any of its pieces.
@@ -147,6 +156,48 @@ impl History {
             bytes,
         }))
     }
+}
+
+#[cfg(test)]
+#[test]
+fn separation_restores_mesh_textures_after_source_collection() -> Result<()> {
+    let (lua, ctx) = crate::rust_host::editable_tests::setup()?;
+    lua.load(r#"
+        gs = game:GetService("GeometryService")
+        local part = Instance.new("Part")
+        local mesh = gs:BakeToMeshAsync(part)
+        local image = assets:CreateEditableImage({Size=v(8,4)})
+        mesh.TextureContent = Content.fromObject(image)
+        local uri = mesh:Clone()
+        uri.TextureID = "rbxassetid://123"
+        pieces = gs:NegateAsync({mesh,uri})
+        mesh:Destroy()
+        uri:Destroy()
+        part:Destroy()
+    "#).exec()?;
+    lua.gc_collect()?;
+    lua.gc_collect()?;
+    lua.load(r#"
+        restored = gs:SeparateAsync(pieces)
+        for _,piece in pieces do piece:Destroy() end
+        pieces = nil
+    "#).exec()?;
+    lua.gc_collect()?;
+    lua.gc_collect()?;
+    lua.load(r#"
+        local mesh, uri = restored[1], restored[2]
+        assert(mesh.TextureContent.Object.Size == v(8,4))
+        assert(mesh.TextureID == "" and #mesh.MeshContent.Object:GetFaces() > 0)
+        assert(uri.TextureID == "rbxassetid://123" and uri.TextureContent.Uri == uri.TextureID)
+        assert(uri.TextureContent.Object == nil)
+        mesh:Destroy()
+        uri:Destroy()
+        restored = nil
+    "#).exec()?;
+    lua.gc_collect()?;
+    lua.gc_collect()?;
+    assert_eq!(ctx.borrow().assets.texture_bytes(), 0);
+    Ok(())
 }
 
 #[cfg(test)]
