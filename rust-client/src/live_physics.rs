@@ -4709,8 +4709,10 @@ impl LocalPrediction {
                                 }
                             }
                             if ["ReplicationPV", "AssemblyLinearVelocity", "AssemblyAngularVelocity",
-                                "Velocity", "RotVelocity", "AssemblyCenterOfMass", "UnscaledCofm",
-                                "InitialSize", "UnscaledVolume"].iter().any(|key| fields.get(*key).is_some())
+                                "Velocity", "RotVelocity", "AssemblyCenterOfMass", "CenterOfMass",
+                                "UnscaledCofm", "InitialSize", "UnscaledVolume", "Size", "size",
+                                "Shape", "shape", "PhysicalConfigData", "CollisionFidelity"]
+                                .iter().any(|key| fields.get(*key).is_some())
                             {
                                 if let Some(id) = action["id"].as_str() { memo.queue_floor(id); }
                             }
@@ -7019,8 +7021,11 @@ mod tests {
                 "UnscaledCofm":{"$vector3":[1,0,0]}}),2.),
             (12,json!({"InitialSize":{"$vector3":[20,1,10]}}),1.),
             (13,json!({"UnscaledCofm":{"$vector3":[-1,0,0]}}),-1.),
-            (14,json!({"AssemblyCenterOfMass":{"$vector3":[5,-0.5,0]}}),5.),
-            (15,json!({"UnscaledCofm":{"$vector3":[3,0,0]}}),5.),
+            (14,json!({"CenterOfMass":{"$vector3":[2,0,0]}}),2.),
+            (15,json!({"UnscaledCofm":{"$vector3":[3,0,0]}}),3.),
+            (16,json!({"CenterOfMass":[0,0,0]}),0.),
+            (17,json!({"AssemblyCenterOfMass":{"$vector3":[5,-0.5,0]}}),5.),
+            (18,json!({"UnscaledCofm":{"$vector3":[3,0,0]}}),5.),
         ] {
             let delta = json!({"version":1,"delta":true,"sequence":seq,"actions":[
                 {"kind":"set","sequence":seq,"id":"1:7","fields":fields}
