@@ -2466,7 +2466,7 @@ struct SeatBase {
 
 impl SeatBase {
     fn rider_velocity(&self, view: &WorldView, position: [f64; 3]) -> [f64; 3] {
-        SurfaceMotion::read(view, &self.source, self.origin, None).at(position)
+        SurfaceMotion::read(view, &self.source, self.origin, None, None).at(position)
     }
 }
 
@@ -2498,12 +2498,17 @@ impl SurfaceMotion {
 
     pub(crate) fn received_with_center(view: &WorldView, node: &ReadOnlyNode, origin: [f64; 3],
         center: Option<[f64; 3]>) -> Option<Self> {
+        Self::placed(view, node, origin, center, None)
+    }
+
+    fn placed(view: &WorldView, node: &ReadOnlyNode, origin: [f64; 3],
+        center: Option<[f64; 3]>, axes: Option<[f64; 9]>) -> Option<Self> {
         // Unlike an anchored conveyor, Terrain defines the fixed world frame.
         if node.class_name() == "Terrain" { return None; }
         if !node.has_property("AssemblyLinearVelocity") && !node.has_property("AssemblyAngularVelocity")
             && !node.has_property("Velocity") && !node.has_property("RotVelocity")
             && !node.has_property("ReplicationPV") { return None; }
-        let motion = Self::read(view, node, origin, center);
+        let motion = Self::read(view, node, origin, center, axes);
         motion.spin.iter().chain(&motion.linear).all(|v| v.is_finite() && v.abs() <= 1e6)
             .then_some(motion)
     }
@@ -2515,7 +2520,8 @@ impl SurfaceMotion {
         }
     }
 
-    fn read(view: &WorldView, node: &ReadOnlyNode, origin: [f64; 3], center: Option<[f64; 3]>) -> Self {
+    fn read(view: &WorldView, node: &ReadOnlyNode, origin: [f64; 3], center: Option<[f64; 3]>,
+        axes: Option<[f64; 9]>) -> Self {
         let created = node.created_sequence().unwrap_or(0);
         let revision = |key: &str| node.metadata_u64("property_revisions", key).unwrap_or(created);
         let pv = node.property("ReplicationPV");
@@ -2542,7 +2548,7 @@ impl SurfaceMotion {
                 // Only spinning supports need a lever arm. The packet may
                 // omit the COM even when the shape has an off-center mass.
                 if spin == [0.;3] { origin } else {
-                    crate::owned_part_scene::shape_center(view,node,origin,None)
+                    crate::owned_part_scene::shape_center(view,node,origin,axes.map(|r| (origin,r)))
                 }
             })
         };
@@ -2767,6 +2773,14 @@ impl ColliderMemo {
             simulator.floor_motion = Arc::default();
         }
         let motions = Arc::make_mut(&mut self.floor_motion);
+        // Expanded hulls have their own axes. The mass offset belongs to
+        // the parent mesh at its resolved weld pose, not the first hull.
+        let placed_motion = |index, node: &ReadOnlyNode| {
+            let c = simulator.surfaces.collider(index);
+            let center = self.mesh_floors.get(&index).map_or(c.center, |m| m.center);
+            let axes = self.welded_rotations.get(&index).copied().unwrap_or(c.rotation);
+            SurfaceMotion::placed(view, node, center, None, Some(axes))
+        };
         let mut update = |index, motion| {
             let extra = self.mesh_floors.get(&index).map_or(0..0, |m| m.extra.clone());
             for i in std::iter::once(index).chain(extra) {
@@ -2777,13 +2791,11 @@ impl ColliderMemo {
         for id in self.changed_floors.drain() {
             let Some(entry) = self.parts.get(&id) else { continue };
             let motion = view.read_only_node(&id).and_then(|node| {
-                let origin = if entry.welded_floor && entry.floor_index != u32::MAX {
-                    self.mesh_floors.get(&entry.floor_index).map(|m| m.center)
-                        .unwrap_or_else(|| simulator.surfaces.collider(entry.floor_index).center)
-                } else {
-                    read_surface_pose(&node).map(|pose| pose.0)
-                        .or_else(|| received_vector_ref(read_node_frame(&node)?.get("position")))?
-                };
+                if entry.welded_floor && entry.floor_index != u32::MAX {
+                    return placed_motion(entry.floor_index, &node);
+                }
+                let origin = read_surface_pose(&node).map(|pose| pose.0)
+                    .or_else(|| received_vector_ref(read_node_frame(&node)?.get("position")))?;
                 SurfaceMotion::received(view, &node, origin)
             });
             if !entry.inherits_motion && entry.floor_index != u32::MAX {
@@ -2798,9 +2810,7 @@ impl ColliderMemo {
                 }
                 let motion = motion.or_else(|| {
                     let node = view.read_only_node(member)?;
-                    let center = self.mesh_floors.get(&index).map(|m| m.center)
-                        .unwrap_or_else(|| simulator.surfaces.collider(index).center);
-                    SurfaceMotion::received(view, &node, center)
+                    placed_motion(index, &node)
                 });
                 update(index,motion);
             }
@@ -3939,7 +3949,7 @@ fn received_surfaces_near(
                 record_material(materials, surfaces.len(), surface_material(&raw));
             }
             SurfaceMotion::collect(floor_motion, surfaces.len(), inherited.or_else(|| {
-                SurfaceMotion::received(view, &view.read_only_node(id)?, bounds.center)
+                SurfaceMotion::placed(view, &view.read_only_node(id)?, bounds.center, None, Some(bounds.rotation))
             }));
             surfaces.push(bounds);
         }
@@ -6950,6 +6960,44 @@ mod tests {
                 assert_eq!(frame.velocity[0], expected, "seq {seq}, welded={welded}, deck={deck}");
                 assert_eq!(p.collider_builds, 1);
             }
+        }
+    }
+
+    #[test]
+    fn welded_spinning_mesh_uses_placed_axes_for_mass_offset_and_refresh() {
+        use serde_json::json;
+        let mut source = received_world(7.).to_snapshot();
+        let nodes = source["nodes"].as_array_mut().unwrap();
+        let deck = nodes.iter_mut().find(|n| n["id"]=="1:7").unwrap();
+        deck["class_name"] = json!("MeshPart");
+        deck["properties"]["Anchored"] = json!(false);
+        deck["properties"]["AssemblyAngularVelocity"] = json!([0,2,0]);
+        deck["properties"]["InitialSize"] = json!([20,1,20]);
+        deck["properties"]["UnscaledVolume"] = json!(100.);
+        deck["properties"]["UnscaledCofm"] = json!([1,0,0]);
+        nodes.extend([
+            json!({"id":"1:8","class_name":"Part","parent":"1:4","properties":{
+                "CanCollide":false,"Anchored":true,"CFrame":{"position":[0,-0.5,0],
+                    "rotation":[0,0,1,0,1,0,-1,0,0]}}}),
+            json!({"id":"1:9","class_name":"WeldConstraint","parent":"1:8","properties":{
+                "Part0Internal":{"$ref":"1:8"},"Part1Internal":{"$ref":"1:7"},
+                "CFrame0":{"position":[0,0,0],"rotation_id":2}}}),
+        ]);
+        let mut world = rove_client_core::world::WorldStore::from_snapshot(&source).unwrap();
+        let mut parents = test_parents();
+        parents.insert("MeshPart".into(),"BasePart".into());
+        let mut p = LocalPrediction::default();
+        for seq in 10..=12 {
+            if seq > 10 {
+                let actions = json!([{"kind":"set","id":"1:7","sequence":seq,
+                    "fields":{"UnscaledCofm":[seq-9,0,0]}}]);
+                world.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":actions})).unwrap();
+                p.observe_replication(&make_session_record(131,seq,actions));
+            }
+            p.advance(&world.view(),&parents,"1:2",42,7,true,&[],1.+(seq-10) as f64*0.01).unwrap();
+            let motion = p.collider_memo.floor_motion.values().next().unwrap();
+            assert_eq!(motion.at([0.;3]),[2.*(seq-9) as f64,0.,0.],"sequence {seq}");
+            assert_eq!(p.collider_builds,1);
         }
     }
 

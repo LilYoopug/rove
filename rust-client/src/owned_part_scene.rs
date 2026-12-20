@@ -264,10 +264,13 @@ fn mesh_volume(view:&WorldView,id:&str,size:[f64;3])->Option<f64> {
 
 pub(crate) fn mesh_offset(view:&WorldView,id:&str,size:[f64;3])->[f64;3] {
     if !view.class_name(id).is_some_and(mesh_class) {return [0.;3];}
+    let initial = view.get_property(id,"InitialSize").map(|v|
+        if v.is_array() { json!({"$vector3":v}) } else { v });
     let Some((scale,_))=crate::rust_host::geometry::part_mass_properties::scaled_mesh_geometry(
-        size,view.get_property(id,"InitialSize").as_ref(),view.get_property(id,"UnscaledVolume").as_ref()
+        size,initial.as_ref(),view.get_property(id,"UnscaledVolume").as_ref()
     ) else {return [0.;3];};
-    let local=view.read_only_node(id).and_then(|n|n.property_vec3("UnscaledCofm")).unwrap_or([0.;3]);
+    let local=view.read_only_node(id).and_then(|n|n.property_vec3("UnscaledCofm")
+        .or_else(|| vec3_ref(&n.property("UnscaledCofm")?))).unwrap_or([0.;3]);
     std::array::from_fn(|i| {
         let c=local[i] as f32*scale[i];
         if c.is_finite() {f64::from(c)} else {0.}
