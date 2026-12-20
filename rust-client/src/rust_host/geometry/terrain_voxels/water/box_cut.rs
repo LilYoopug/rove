@@ -757,6 +757,12 @@ impl MeshProbe {
     }
 
     pub(super) fn in_shell(&self, shell:&PoolMesh, omega:Option<V>) -> Option<Immersion> {
+        if self.triangles.len().saturating_mul(shell.faces.len())>16384 {
+            // Anchor columns below every transformed vertex, including
+            // off-center hulls and small rotation rounding errors.
+            let half_y=self.triangles.iter().flatten().map(|p|p[1].abs()).fold(0.,f64::max);
+            return mesh_columns(self.center,half_y,self.triangles.iter().copied(),shell,omega);
+        }
         mesh_shell(self.center,self.triangles.iter().copied(),shell,omega)
     }
 
@@ -1567,6 +1573,11 @@ fn dense_mesh_headroom_keeps_dry_gaps_between_pieces() {
         let fraction=if exposed {1.-0.1/32.} else {1.};
         assert!((wet.fraction-fraction).abs()<1e-9,"{wet:?}");
         assert!((wet.center[0]+2.*(1.-fraction)/fraction).abs()<1e-9);
+        let probe=MeshProbe { center:[0.;3], triangles:mesh.water_faces().unwrap().to_vec() };
+        let local=probe.in_shell(&strips,Some([0.,0.,1.])).expect("local mesh lost displacement");
+        assert!((local.fraction-fraction).abs()<1e-9);
+        assert!(length3(sub3(local.center,wet.center))<1e-9);
+        assert!(length3(sub3(local.spin_load.unwrap(),wet.spin_load.unwrap()))<1e-9);
         if !exposed {
             assert!((wet.spin_load.unwrap()[2]-(4.+2./3.)).abs()<1e-9);
         }

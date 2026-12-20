@@ -2288,12 +2288,22 @@ pub(crate) fn sample_bounds(
             if cost == 0 || edited.is_some() {
                 if let Some(cut) = plane_cut(high,true) { return cut; }
                 if !sensor {
+                    // The indexed column solver budgets actual intersections.
+                    // Limit probe storage here, not the Cartesian face count.
+                    let probe=mesh.and_then(|(part,center,rotation,half)|
+                        box_cut::MeshProbe::new(&w,part,center,rotation,half,1));
+                    if let Some(wet)=probe.as_ref().and_then(|p|p.in_shell(shell,omega)) {
+                        return wet;
+                    }
                     // Spend the face budget on the nearby shore, not distant
                     // islands. Aligned boxes already use indexed columns.
                     let local = if needs_shape && shell.faces.len() > 128 {
                         shell.local_shore(scale3(add3(min,max),0.5),scale3(size,0.5))
                             .filter(|shore| shore.faces.len() < shell.faces.len())
                     } else { None };
+                    if let (Some(probe),Some(shore))=(&probe,&local) {
+                        if let Some(wet)=probe.in_shell(shore,omega) { return wet; }
+                    }
                     let shell = local.as_ref().unwrap_or(shell);
                     if let Some((center,r))=sphere {
                         if let Some(wet)=sphere::shell(shell,center,r,omega) { return wet; }
@@ -2304,10 +2314,6 @@ pub(crate) fn sample_bounds(
                         if let Some(wet)=tilted::shell(shell,center,dir,size[axis]*0.5,size[(axis+1)%3]*0.5,omega) {
                             return wet;
                         }
-                    }
-                    if let Some((part,center,rotation,half))=mesh {
-                        if let Some(wet)=box_cut::MeshProbe::new(&w,part,center,rotation,half,shell.faces.len() as u64)
-                            .and_then(|probe|probe.in_shell(shell,omega)) { return wet; }
                     }
                     if let Some((center,rotation,half,shape))=oriented {
                         let body=box_cut::Bounds {center,axes:axes_rot(&rotation),half,shape};
