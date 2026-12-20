@@ -168,7 +168,7 @@ pub(super) fn passive(mc: &MechanicalConstraintSpec, bodies: &[SimulatedAssembly
     [&mc.ep0, &mc.ep1].into_iter().all(|ep| match ep {
         ConstraintEndpoint::Static { velocity, angular, .. } =>
             (!non_zero_vec3(*velocity) && !non_zero_vec3(*angular))
-                || (*angular == [0.; 3] && matches!(mc.kind, ConstraintKind::Rope { winch: None, .. }
+                || (*angular == [0.; 3] && matches!(mc.kind, ConstraintKind::Rope { .. }
                     | ConstraintKind::Rod { limits: None, .. }
                     | ConstraintKind::Spring { limits_enabled: true, .. }
                     | ConstraintKind::Prismatic { limits_enabled: true, .. })),
@@ -389,14 +389,25 @@ pub(super) fn sweep_steps(
             speed = add3(speed, scale3(impulse, ma + mb));
         }
     }
+    let accel = if ma == 0. { -gravity } else if mb == 0. { gravity } else { 0. };
+    let winch = matches!(mc.kind, ConstraintKind::Rope { winch: Some(_), .. });
+    if let ConstraintKind::Rope { winch: Some(motor), .. } = mc.kind {
+        let mut free = speed;
+        free[1] += accel * dt;
+        let distance = len3(delta);
+        let axis = separation_axis(delta, distance, free);
+        let (desired, cap) = motor.command(distance, dt);
+        let budget = cap * (ma + mb);
+        let change = (desired - dot3(free, axis)).clamp(-budget, budget);
+        speed = add3(speed, scale3(axis, change));
+    }
     let launch_speed = len3(speed);
     let mut catch = None;
-    let accel = if ma == 0. { -gravity } else if mb == 0. { gravity } else { 0. };
     let slack = gap > (length * 1e-5).min(1e-5);
     let releasing = gap == 0. && dot3(delta, speed) < -1e-6 * length;
     let fixed = fixed_radius(&mc.kind).is_some();
     let passive = passive_limits(&mc.kind).is_some();
-    let gravity_factor = if matches!(mc.kind, ConstraintKind::Spring { .. }) && !passive {
+    let gravity_factor = if winch || (matches!(mc.kind, ConstraintKind::Spring { .. }) && !passive) {
         1.
     } else {
         0.5
@@ -765,7 +776,7 @@ pub(super) fn drift(
     mc: &MechanicalConstraintSpec, bodies: &mut [SimulatedAssembly], h: f64, gravity: f64,
 ) -> Option<Impact> {
     let (length, rope) = match mc.kind {
-        ConstraintKind::Rope { length, winch: None, .. } => (length, true),
+        ConstraintKind::Rope { length, .. } => (length, true),
         ConstraintKind::Rod { length, limits: None } => (length, false),
         _ => {
             let (lo, hi) = passive_limits(&mc.kind)?;
@@ -790,7 +801,9 @@ pub(super) fn drift(
     let radial = dot3(relative, axis);
     // Leave an actual outward impact to the restitution solver. A resting
     // bob's first half-kick is not an impact, even at high gravity.
-    let relative_g = if ma == 0. { gravity } else if mb == 0. { -gravity } else { 0. };
+    let relative_g = if matches!(mc.kind, ConstraintKind::Rope { winch: Some(_), .. }) {
+        0. // Motor has already reacted to the full gravity impulse.
+    } else if ma == 0. { gravity } else if mb == 0. { -gravity } else { 0. };
     if matches!(mc.kind, ConstraintKind::Rope { restitution, .. } if restitution > 0.)
         && radial + axis[1] * relative_g * h * 0.5 > BOUNCE_VELOCITY_THRESHOLD {
         return None;

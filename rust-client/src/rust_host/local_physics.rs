@@ -5704,7 +5704,7 @@ fn run_simulation(
             }
         }
         if rod::fixed_radius(&mc.kind).is_some()
-            || matches!(mc.kind, ConstraintKind::Rope { winch: None, .. }) {
+            || matches!(mc.kind, ConstraintKind::Rope { .. }) {
             pendulums.push(index);
         } else if matches!(mc.kind, ConstraintKind::Prismatic {
             limits_enabled: true, ..
@@ -5777,6 +5777,9 @@ fn run_simulation(
         || spinning_pins.binary_search_by_key(&index, |&(i, _)| i).is_ok());
     for &index in pendulums.iter().chain(&spring_stops) {
         let mc = &mech_constraints[index];
+        // Winch force budgeting needs the whole gravity impulse before
+        // the motor runs. Only the subsequent flight uses the rope solver.
+        if matches!(mc.kind, ConstraintKind::Rope { winch: Some(_), .. }) { continue; }
         if matches!(mc.kind, ConstraintKind::Spring { .. }) && rod::passive_limits(&mc.kind).is_none() {
             continue;
         }
@@ -6165,7 +6168,13 @@ fn run_simulation(
             let mc = &mech_constraints[index];
             let orbit = loads::solve(joint_loads.get_mut(index).map(|r| &mut r.1), mc, &mut assemblies, h,
                 |b| rod::drift(mc, b, h, gravity));
-            if let Some(hit) = orbit.or_else(|| rod::impact(mc, &assemblies, h)) {
+            if let Some(mut hit) = orbit.or_else(|| rod::impact(mc, &assemblies, h)) {
+                if matches!(mc.kind, ConstraintKind::Rope { winch: Some(_), .. }) {
+                    // The force cap changes with substep duration. A catch
+                    // may precede the predicted split even after refinement.
+                    loads::solve(joint_loads.get_mut(index).map(|r| &mut r.1), mc, &mut assemblies, h,
+                        |b| hit.sweep_chord(mc, b, h));
+                }
                 limit_impacts.push((index, hit));
             }
         }
