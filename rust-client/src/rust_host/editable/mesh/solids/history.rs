@@ -59,7 +59,34 @@ impl History {
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
             let mut properties = fields(ctx, id);
+            // Save authored settings, not transient state (occupants, live
+            // control inputs or assembly velocities). Constructor defaults
+            // are supplied by create_with_tags when the part is restored.
+            let extra: &[&str] = match class.as_str() {
+                "Seat" => &["Disabled"],
+                "VehicleSeat" => &["Disabled", "HeadsUpDisplay", "MaxSpeed", "Torque", "TurnSpeed"],
+                "SpawnLocation" => &["AllowTeamChangeOnTouch", "Duration", "Enabled", "Neutral", "TeamColor"],
+                "FlagStand" => &["TeamColor"],
+                "SkateboardPlatform" => &["StickyWheels"],
+                "TrussPart" => &["Style"],
+                _ => &[],
+            };
+            for &key in extra {
+                if let Some(value) = world::stored_property(ctx, id, key) {
+                    properties.insert(key.into(), value);
+                }
+            }
             for key in [
+                "RootPriority",
+                "EnableFluidForces",
+                "AudioCanCollide",
+                "Locked",
+                "RightSurface", "RightSurfaceInput", "RightParamA", "RightParamB",
+                "LeftSurface", "LeftSurfaceInput", "LeftParamA", "LeftParamB",
+                "TopSurface", "TopSurfaceInput", "TopParamA", "TopParamB",
+                "BottomSurface", "BottomSurfaceInput", "BottomParamA", "BottomParamB",
+                "FrontSurface", "FrontSurfaceInput", "FrontParamA", "FrontParamB",
+                "BackSurface", "BackSurfaceInput", "BackParamA", "BackParamB",
                 "Shape",
                 "PivotOffset",
                 "CollisionFidelity",
