@@ -4261,6 +4261,42 @@ fn mesh_part(id: &str, name: &str, vertices: &[[f64; 3]], faces: &[[usize; 3]]) 
 }
 
 #[test]
+fn solid_operations_reject_bad_received_faces_before_publishing_parts() -> mlua::Result<()> {
+    let (vertices, faces) = mesh_box([0.; 3], 1., 0, false);
+    let good = mesh_part("good", "Good", &vertices, &faces);
+    let mut sources = vec![good];
+    for (id, face) in [
+        ("Repeated", json!([0,1,1])),
+        ("Collinear", json!([0,1,8])),
+        ("Outside", json!([0,1,4294967296u64])),
+        ("Empty", json!(null)),
+    ] {
+        let mut bad = mesh_part(id, id, &vertices, &faces);
+        let geometry = &mut bad["properties"]["CollisionGeometry"];
+        geometry["vertices"].as_array_mut().unwrap().push(json!([0,-1,-1]));
+        if face.is_null() {
+            geometry["triangles"] = json!([]);
+        } else {
+            geometry["triangles"].as_array_mut().unwrap().push(face);
+        }
+        sources.push(bad);
+    }
+    let (lua, ctx) = spatial_test_world(sources);
+    lua.load("gs = game:GetService('GeometryService')").exec()?;
+    let before = ctx.borrow().effects.get("mutations").cloned();
+    lua.load(r#"
+        for _, name in {"Repeated","Collinear","Outside","Empty"} do
+            local bad = workspace[name]
+            assert(not pcall(gs.BakeToMeshAsync, gs, bad), "bake " .. name)
+            assert(not pcall(gs.NegateAsync, gs, {workspace.Good, bad}), "negate " .. name)
+            assert(not pcall(gs.SplitApartAsync, gs, {workspace.Good, bad}), "split " .. name)
+        end
+    "#).exec()?;
+    assert_eq!(ctx.borrow().effects.get("mutations"), before.as_ref());
+    Ok(())
+}
+
+#[test]
 fn received_solid_substitution_rebases_collision_before_commit() -> mlua::Result<()> {
     let (vertices, faces) = mesh_box([20., 0., 0.], 1., 0, false);
     let mut src = mesh_part("solid", "SourceSolid", &vertices, &faces);

@@ -122,11 +122,11 @@ impl Input {
                 if c["kind"] == "triangle_mesh" {
                     let vertices = c["vertices"]
                         .as_array()
-                        .filter(|v| v.len() <= MAX_VERTICES)
+                        .filter(|v| !v.is_empty() && v.len() <= MAX_VERTICES)
                         .ok_or_else(|| err("Invalid triangle data"))?;
                     let triangles = c["triangles"]
                         .as_array()
-                        .filter(|v| v.len() <= MAX_TRIANGLES)
+                        .filter(|v| !v.is_empty() && v.len() <= MAX_TRIANGLES)
                         .ok_or_else(|| err("Invalid triangle data"))?;
                     // Snapshot vertices are in the original world frame.
                     // Convert once per vertex, not once per triangle corner.
@@ -138,17 +138,10 @@ impl Input {
                     }
                     let mut out = Vec::with_capacity(triangles.len());
                     for tri in triangles {
-                        let Some(ids) = tri.as_array().filter(|v| v.len() == 3) else {
-                            return Err(err("Invalid triangle"));
-                        };
-                        let mut poly = Vec::with_capacity(3);
-                        for idx in ids {
-                            let p = idx.as_u64()
-                                .and_then(|i| points.get(i as usize))
-                                .ok_or_else(|| err("Invalid vertex"))?;
-                            poly.push(*p);
-                        }
-                        out.push(poly);
+                        // The points already include the part scale. Reject a
+                        // collapsed face before baking can silently omit it.
+                        let ids = geometry::checked_triangle(&points, tri, [1.; 3])?;
+                        out.push(ids.map(|i| points[i]).to_vec());
                     }
                     return Ok(out);
                 }

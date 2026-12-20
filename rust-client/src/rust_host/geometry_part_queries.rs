@@ -17,7 +17,7 @@ const WORK_LIMIT: usize = 1_000_000;
 const MAX_SIDE: f64 = 512.0;
 const MAX_SWEEP: f64 = 1024.0;
 
-pub(super) fn checked_triangle(vertices: &[V3], face: &Json, scale: V3) -> mlua::Result<[usize; 3]> {
+pub(in crate::rust_host) fn checked_triangle(vertices: &[V3], face: &Json, scale: V3) -> mlua::Result<[usize; 3]> {
     let ids = face.as_array().filter(|v| v.len() == 3)
         .ok_or_else(|| err("collision triangle requires three indices"))?;
     let mut indices = [0; 3];
