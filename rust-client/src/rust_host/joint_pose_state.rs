@@ -88,6 +88,7 @@ pub(crate) fn remember_received_motor(
     node: &mut world::Node,
     fields: &serde_json::Map<String, Json>,
     sequence: u64,
+    keeps_local_pose: bool,
 ) {
     if matches!(node.class_name.as_str(), "Motor6D" | "AnimationConstraint") && fields.contains_key("Transform") {
         let applied = node
@@ -102,7 +103,11 @@ pub(crate) fn remember_received_motor(
             json!({"applied":applied,"pending":true,"source":sequence}),
         );
     }
-    if fields.contains_key("CFrame") {
+    // Both packed and standalone motion records derive a CFrame from
+    // a position-bearing PV. Velocity-only records leave the pose intact.
+    let received_frame = !keeps_local_pose && fields.get("ReplicationPV").is_some_and(|pv|
+        pv.get("position").is_some() || pv.get("$cframe").and_then(|cf| cf.get("position")).is_some());
+    if fields.contains_key("CFrame") || received_frame {
         node.properties.remove(RECEIVED);
     } else if fields.contains_key("Position") || fields.contains_key("Orientation") || fields.contains_key("Rotation") {
         // A solved part may be far from its original snapshot. Preserve
