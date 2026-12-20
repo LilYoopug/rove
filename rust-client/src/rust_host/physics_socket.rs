@@ -232,6 +232,14 @@ fn rail_impulse(mut m:[[f64;6];6],mut rhs:[f64;6],caps:[f64;6],
 }
 
 impl Socket {
+    pub(crate) fn ik_hinge_limits(ctx: &world::WorldRef, id: &str) -> Option<(f64, f64)> {
+        if read_bool(ctx, id, "LimitsEnabled") != Some(true) { return None; }
+        let angle = |name, fallback| read_number_allow_inf(ctx, id, name)
+            .unwrap_or(fallback).clamp(-180., 180.).to_radians();
+        let (lo, hi) = (angle("LowerAngle", -45.), angle("UpperAngle", 45.));
+        (lo <= hi).then_some((lo, hi))
+    }
+
     pub(super) fn swing_limits(self) -> Option<(f64, f64, f64)> {
         let max = self.cone?;
         (max > 0. && max < std::f64::consts::PI).then_some((-max, max, self.restitution))
@@ -420,13 +428,7 @@ impl Socket {
     pub(crate) fn ik_rotation(ctx: &world::WorldRef, id: &str, hinge: bool,
         a: &[f64; 9], b: &[f64; 9]) -> [f64; 9] {
         let (cone, stops) = if hinge {
-            let stops = if read_bool(ctx, id, "LimitsEnabled") == Some(true) {
-                let angle = |name, fallback| read_number_allow_inf(ctx, id, name)
-                    .unwrap_or(fallback).clamp(-180., 180.).to_radians();
-                let (lo, hi) = (angle("LowerAngle", -45.), angle("UpperAngle", 45.));
-                (lo <= hi).then_some((lo, hi))
-            } else { None };
-            (Some(0.), stops)
+            (Some(0.), Self::ik_hinge_limits(ctx, id))
         } else {
             let socket = Self::read(ctx, id, "BallSocketConstraint");
             (socket.cone, socket.twist)

@@ -4117,6 +4117,54 @@ fn sorted_ownership_follows_controls_and_discards_one_frame_releases() {
 }
 
 #[test]
+fn ik_free_shoulder_recovers_reach_with_a_one_sided_elbow() {
+    let (lua, ctx) = setup();
+    lua.load(IK_RIG).exec().unwrap();
+    lua.load(r#"
+        local torso=Instance.new("Part",rig)
+        torso.Anchored=true
+        shoulder=Instance.new("Motor6D",torso)
+        shoulder.Part0=torso; shoulder.Part1=root
+        local a=Instance.new("Attachment",root)
+        local b=Instance.new("Attachment",arm)
+        local axis=CFrame.Angles(0,-math.pi/2,0)
+        a.CFrame=joint.C0*axis
+        b.CFrame=joint.C1*axis
+        elbow=Instance.new("HingeConstraint",arm)
+        elbow.Attachment0=a; elbow.Attachment1=b
+        elbow.LimitsEnabled=true; elbow.LowerAngle=-120; elbow.UpperAngle=0
+        ik.Enabled=true
+        ik.Type=Enum.IKControlType.Transform
+        goal.CFrame=CFrame.new(4,3,0)*CFrame.Angles(.2,.3,.4)
+    "#).exec().unwrap();
+    for (edit, bend, reach) in [
+        ("", -90., 5.),
+        ("goal.Position=Vector3.new(0,3,4)", -90., 5.),
+        ("elbow.LowerAngle=-60", -60., 37_f64.sqrt()),
+        ("elbow.UpperAngle=120; elbow.LowerAngle=0", 90., 5.),
+        ("goal.Position=Vector3.new(4,3,0); pole.Position=Vector3.new(0,5,0)", 90., 5.),
+    ] {
+        lua.load(edit).exec().unwrap();
+        step(&lua, &ctx, 0.02);
+        movement::flush_joint_poses(&lua, &ctx).unwrap();
+        lua.load(format!(r#"
+            local expected=goal.Position.Unit*{reach}
+            assert(hand.Position:FuzzyEq(expected,.001),tostring(hand.Position))
+            assert(ik:GetNodeWorldCFrame(3).Position:FuzzyEq(expected,.001))
+            assert(hand.CFrame.LookVector:FuzzyEq(goal.CFrame.LookVector,.001))
+            assert(joint.Transform.RightVector:FuzzyEq(CFrame.Angles(0,0,math.rad({bend})).RightVector,.001))
+            assert(joint.Transform.Position.Magnitude<.001 and wrist.Transform.Position.Magnitude<.001)
+            assert(math.abs(arm.Position.Magnitude-4)<.001)
+            assert(math.abs((hand.Position-arm.Position).Magnitude-3)<.001)
+            local ray=goal.Position.Unit
+            local lateral=arm.Position-ray*arm.Position:Dot(ray)
+            local hint=pole.Position-ray*pole.Position:Dot(ray)
+            assert(lateral.Unit:FuzzyEq(hint.Unit,.001),tostring(arm.Position))
+        "#)).exec().unwrap();
+    }
+}
+
+#[test]
 fn ik_root_hinge_carries_the_forearm_and_respects_the_wrist_stop() {
     let (lua, ctx) = setup();
     lua.load(IK_RIG).exec().unwrap();

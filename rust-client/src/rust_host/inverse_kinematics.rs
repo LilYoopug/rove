@@ -704,8 +704,72 @@ fn positions(nodes: &[Pose], target: Point, pole: Option<Point>) -> Vec<Point> {
     points
 }
 
+// With a free shoulder the elbow angle determines reach. In the hinge
+// frame the wrist travels on a circle around X, so squared reach is
+// constant + cosine*cos(angle) + sine*sin(angle). Check both solutions
+// and the allowed endpoints before orienting the arm toward the target.
+fn hinged_reach(nodes: &mut [Pose], a: &Pose, b: &Pose, wrist: &Segment<'_>,
+    bounds: (f64, f64), goal: Point, pole: Option<Point>) {
+    let origin = nodes[0].position;
+    let target = sub(goal, origin);
+    let radius = length(target);
+    let u = inv(a).position.map(|v| -v);
+    let v = mul(&inv(b), &wrist.c0).position;
+    let cosine = 2. * (u[1]*v[1] + u[2]*v[2]);
+    let sine = 2. * (u[2]*v[1] - u[1]*v[2]);
+    let amplitude = cosine.hypot(sine);
+    if amplitude < EPS { return; }
+    let phase = sine.atan2(cosine);
+    let constant = dot(u,u) + dot(v,v) + 2. * u[0]*v[0];
+    let angle = ((radius*radius - constant) / amplitude).clamp(-1.,1.).acos();
+    let (lo, hi) = bounds;
+    let mut best = f64::INFINITY;
+    let hint = sub(pole.unwrap_or(nodes[1].position), origin);
+    let axis = unit(target, [1.,0.,0.]);
+    let mut best_turn = f64::INFINITY;
+    let initial = nodes[0].clone();
+    for t in [lo, hi, phase-angle, phase+angle] {
+        let t = if t.abs() > std::f64::consts::PI { t.sin().atan2(t.cos()) } else { t };
+        if t < lo - EPS || t > hi + EPS { continue; }
+        let t = t.clamp(lo, hi);
+        let (s,c) = t.sin_cos();
+        let rot = Pose::new([0.;3], [1.,0.,0., 0.,c,-s, 0.,s,c]);
+        let elbow = mul(&mul(a,&rot),&inv(b));
+        let end = mul(&elbow,&wrist.c0);
+        let error = (length(end.position)-radius).abs();
+        if error > best + 1e-6 { continue; }
+        let mut shoulder = initial.clone();
+        let ray = sub(mul(&shoulder,&end).position,origin);
+        turn(&mut shoulder,ray,target);
+        let arm = sub(mul(&shoulder,a).position,origin);
+        let lateral = step(arm,axis,-dot(arm,axis));
+        if length(lateral) > EPS && radius > EPS {
+            // An antipodal pole still needs a half-turn about the reach
+            // axis, not an arbitrary perpendicular to the elbow vector.
+            let from = unit(lateral, perpendicular(axis));
+            let to = direction(axis, hint);
+            let [x,y,z] = axis;
+            let tangent = [y*from[2]-z*from[1], z*from[0]-x*from[2], x*from[1]-y*from[0]];
+            let roll = dot(tangent,to).atan2(dot(from,to));
+            let (s,c) = (roll*0.5).sin_cos();
+            let rotation = Pose::new([0.;3], cframe::quat_matrix([x*s,y*s,z*s,c]));
+            shoulder.rotation = mul(&rotation,&shoulder).rotation;
+        }
+        let cost = shoulder.rotation.iter().zip(initial.rotation)
+            .map(|(x,y)| (x-y)*(x-y)).sum::<f64>();
+        if error >= best-1e-6 && cost >= best_turn { continue; }
+        best = error;
+        best_turn = cost;
+        nodes[0] = shoulder;
+        nodes[1] = mul(&nodes[0],&elbow);
+        let pin = mul(&nodes[1],&wrist.c0).position;
+        let offset = sub(mul(&nodes[2],&wrist.c1).position,nodes[2].position);
+        nodes[2].position = sub(pin,offset);
+    }
+}
+
 impl Chain<'_> {
-    fn constrain(&self, ctx: &WorldRef, rig: &Rig, nodes: &mut [Pose]) {
+    fn constrain(&self, ctx: &WorldRef, rig: &Rig, nodes: &mut [Pose], reach: Option<Point>, pole: Option<Point>) {
         use crate::rust_host::frame_phases::local_physics::Socket;
         if rig.ik_limits.is_empty() { return; }
         let mut candidates = HashMap::new();
@@ -735,6 +799,15 @@ impl Chain<'_> {
             // The segment may include a welded extension before the motor.
             let mounted = mul(&mul(&seg.c0, &inv(&c0)), &a);
             limits.insert(i, (id, *hinge, mounted, b));
+        }
+        if nodes.len() == 3 && self.root_joint.is_some() && !limits.contains_key(&0) {
+            if let (Some(goal), Some((id, true, a, b))) = (reach, limits.get(&1)) {
+                let wrist = &self.joints[1];
+                let offset = sub(mul(&nodes[2], &wrist.c1).position, nodes[2].position);
+                let bounds = Socket::ik_hinge_limits(ctx, id)
+                    .unwrap_or((-std::f64::consts::PI, std::f64::consts::PI));
+                hinged_reach(nodes, a, b, wrist, bounds, step(goal, offset, 1.), pole);
+            }
         }
         // Carry the cumulative correction down the chain once. Each
         // following joint starts in its corrected parent's frame.
@@ -867,7 +940,7 @@ impl Chain<'_> {
 
         let mut edits = Vec::new();
         if active {
-            self.constrain(ctx, &rig, &mut nodes);
+            self.constrain(ctx, &rig, &mut nodes, (mode < 2).then_some(smoothed.position), pole);
             edits.reserve(nodes.len());
             let root_frame = if let Some(s) = &self.root_joint {
                 let parent = mul(&self.nodes[0], &inv(&s.relative()));
