@@ -993,7 +993,15 @@ impl Chain<'_> {
                     .unwrap_or((-std::f64::consts::PI, std::f64::consts::PI));
                 let pin = step(goal, offset, 1.);
                 match limits.get(&0) {
-                    None => hinged_reach(nodes, a, b, wrist, bounds, pin, pole, None),
+                    None => {
+                        let moving = &self.root_joint.as_ref().unwrap().c1;
+                        let mut candidate = [mul(&nodes[0], moving), nodes[1].clone(), nodes[2].clone()];
+                        candidate[0].position = mul(&self.nodes[0], moving).position;
+                        let local = inv(moving);
+                        hinged_reach(&mut candidate, &mul(&local, a), b, wrist, bounds, pin, pole, None);
+                        nodes[0] = mul(&candidate[0], &local);
+                        nodes[1..].clone_from_slice(&candidate[1..]);
+                    }
                     Some((root_id, true, fixed, moving)) => {
                         let parent = mul(&self.nodes[0], &inv(&self.root_joint.as_ref().unwrap().relative()));
                         let shoulder = Socket::ik_hinge_limits(ctx, root_id)
@@ -1078,12 +1086,24 @@ impl Chain<'_> {
             _ => {}
         }
         let mut raw = blend_pose(tip, &target, weight)?;
+        let wrist = self.joints.last().or(self.root_joint.as_ref())?;
+        let mut pivot = tip.clone();
+        if mode >= 2 && wrist.c1.position != [0.; 3] {
+            pivot.position = mul(tip, &wrist.c1).position;
+        }
+        let rotate_tip = |rotation| {
+            let arm = mul(&Pose::new([0.; 3], rotation), &wrist.c1).position;
+            Pose::new(sub(pivot.position, arm), rotation)
+        };
+        if mode == 2 {
+            raw.position = rotate_tip(raw.rotation).position;
+        }
         // Blending positions from the joint origin shortens the aim ray
         // without turning it. Weight the rotation once, then carry a point
         // on the full aim ray back to the weighted grip for the spring.
         let weighted_aim = if mode == 3 && weight < 1. {
-            let full = aim_grip(tip, &mul(tip, &self.grip), target.position);
-            let weighted = blend_pose(tip, &full, weight)?;
+            let full = rotate_tip(aim_grip(&pivot, &mul(tip, &self.grip), target.position).rotation);
+            let weighted = rotate_tip(blend_pose(tip, &full, weight)?.rotation);
             let depth = length(sub(target.position, mul(&full, &self.grip).position));
             let grip = mul(&weighted, &self.grip);
             raw.position = step(
@@ -1122,26 +1142,52 @@ impl Chain<'_> {
                 .any(|(a, b)| (a - b).abs() > EPS));
         if active {
             if mode < 2 {
-                let points = positions(&nodes, smoothed.position, pole);
+                // A motor turns about C1, not the child part's center.
+                // Solve in pin space, then restore part origins for queries
+                // and writeback. Leave the fixed-root path unchanged.
+                let pin = |i: usize| {
+                    let root = self.root_joint.as_ref()?;
+                    let seg = if i == 0 { root } else { &self.joints[i-1] };
+                    (seg.c1.position != [0.;3]).then_some(&seg.c1)
+                };
+                for (i, node) in nodes.iter_mut().enumerate() {
+                    if let Some(offset) = pin(i) {
+                        node.position = mul(node, offset).position;
+                    }
+                }
+                let mut target = smoothed.position;
+                if let Some(offset) = pin(last) {
+                    let rotation = if mode == 0 { smoothed.rotation } else { tip.rotation };
+                    target = mul(&Pose::new(target, rotation), offset).position;
+                }
+                let points = positions(&nodes, target, pole);
                 for i in 0..last {
                     if i > 0 || self.root_joint.is_some() {
+                        let before = sub(nodes[i + 1].position, nodes[i].position);
                         turn(
                             &mut nodes[i],
-                            sub(self.nodes[i + 1].position, self.nodes[i].position),
+                            before,
                             sub(points[i + 1], points[i]),
                         );
                     }
                     nodes[i].position = points[i];
                 }
                 nodes[last].position = points[last];
+                if mode == 0 { nodes[last].rotation = smoothed.rotation; }
+                for (i, node) in nodes.iter_mut().enumerate() {
+                    if let Some(offset) = pin(i) {
+                        let arm = mul(&Pose::new([0.;3], node.rotation), offset);
+                        node.position = sub(node.position, arm.position);
+                    }
+                }
             }
-            if matches!(mode, 0 | 2) {
-                nodes[last].rotation = smoothed.rotation
+            if mode == 2 {
+                nodes[last] = rotate_tip(smoothed.rotation);
             }
             if mode == 3 {
                 nodes[last] = weighted_aim
                     .filter(|_| smoothed.position == raw.position)
-                    .unwrap_or_else(|| aim_grip(tip, &mul(tip, &self.grip), smoothed.position));
+                    .unwrap_or_else(|| rotate_tip(aim_grip(&pivot, &mul(tip, &self.grip), smoothed.position).rotation));
             }
         }
 

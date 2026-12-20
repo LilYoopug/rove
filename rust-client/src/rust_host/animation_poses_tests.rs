@@ -4241,6 +4241,83 @@ fn ik_ball_shoulder_rolls_inside_cone_and_twist_to_reach_with_hinged_elbow() {
 }
 
 #[test]
+fn ik_offset_wrist_stays_pinned_during_rotation_and_weighted_aim() {
+    let (lua, ctx) = setup();
+    lua.load(IK_RIG).exec().unwrap();
+    lua.load(r#"
+        wrist.C1=CFrame.new(-.75,.25,0)*CFrame.Angles(.2,0,0)
+        ik.Enabled=true
+        ik.Type=Enum.IKControlType.Rotation
+        ik.EndEffectorOffset=CFrame.new(.3,0,.1)*CFrame.Angles(0,.3,0)
+        goal.CFrame=CFrame.new(5,3,-4)*CFrame.Angles(.6,.4,.3)
+    "#).exec().unwrap();
+    for edit in ["", "ik.Type=Enum.IKControlType.LookAt", "ik.Weight=.35",
+                 "ik.SmoothTime=.2;goal.Position=Vector3.new(9,-3,-4)"] {
+        lua.load(edit).exec().unwrap();
+        step(&lua, &ctx, 0.02);
+        movement::flush_joint_poses(&lua, &ctx).unwrap();
+        lua.load(r#"
+            local grip=hand.CFrame*ik.EndEffectorOffset
+            assert(wrist.Transform.Position.Magnitude<.001,tostring(wrist.Transform))
+            assert((arm.CFrame*wrist.C0).Position:FuzzyEq((hand.CFrame*wrist.C1).Position,.001))
+            if ik.Type==Enum.IKControlType.Rotation then
+                assert(grip.LookVector:FuzzyEq(goal.CFrame.LookVector,.001))
+                assert(hand.Position:FuzzyEq(ik:GetRawFinalTarget().Position,.001))
+            else
+                local ray=ik:GetSmoothedFinalTarget().Position-grip.Position
+                assert(grip.LookVector:FuzzyEq(ray.Unit,.001))
+            end
+        "#).exec().unwrap();
+    }
+}
+
+#[test]
+fn ik_rotates_about_offset_motor_pins_with_and_without_an_elbow_limit() {
+    let (lua, ctx) = setup();
+    lua.load(IK_RIG).exec().unwrap();
+    lua.load(r#"
+        torso=Instance.new("Part",rig)
+        torso.Anchored=true
+        torso.CFrame=CFrame.new(-2,2,3)*CFrame.Angles(.3,.4,-.1)
+        shoulder=Instance.new("Motor6D",torso)
+        shoulder.Part0=torso; shoulder.Part1=root
+        shoulder.C0=CFrame.new(1,0,1)
+        shoulder.C1=CFrame.new(-1,0,0)*CFrame.Angles(0,.4,0)
+        joint.C1=CFrame.new(-.5,0,0)
+        wrist.C1=CFrame.new(-.75,.25,0)*CFrame.Angles(.2,0,0)
+        base=torso.CFrame*shoulder.C0
+        local a=Instance.new("Attachment",root)
+        local b=Instance.new("Attachment",arm)
+        local axis=CFrame.Angles(0,-math.pi/2,0)
+        a.CFrame=joint.C0*axis; b.CFrame=joint.C1*axis
+        elbow=Instance.new("HingeConstraint",arm)
+        elbow.Attachment0=a; elbow.Attachment1=b
+        elbow.Enabled=false
+        elbow.LimitsEnabled=true; elbow.LowerAngle=-120; elbow.UpperAngle=0
+        ik.Enabled=true; ik.Type=Enum.IKControlType.Transform
+        function aim(x,y,z)
+            goal.CFrame=base*CFrame.new(x,y,z)*CFrame.Angles(.4,.1,-.3)*wrist.C1:Inverse()
+        end
+    "#).exec().unwrap();
+    for edit in ["aim(5,3.5,0)", "elbow.Enabled=true", "aim(0,3.5,5)",
+                 "elbow.Enabled=false; aim(3.5,0,-5)"] {
+        lua.load(edit).exec().unwrap();
+        step(&lua, &ctx, 0.02);
+        movement::flush_joint_poses(&lua, &ctx).unwrap();
+        lua.load(r#"
+            for _,m in {shoulder,joint,wrist} do
+                assert(m.Transform.Position.Magnitude<.001,m.Name..": "..tostring(m.Transform.Position))
+                assert((m.Part0.CFrame*m.C0).Position:FuzzyEq((m.Part1.CFrame*m.C1).Position,.001))
+            end
+            assert(hand.Position:FuzzyEq(goal.Position,.001),tostring(hand.Position))
+            assert(hand.CFrame.UpVector:FuzzyEq(goal.CFrame.UpVector,.001))
+            assert(root.Position:FuzzyEq(ik:GetNodeWorldCFrame(1).Position,.001))
+            if elbow.Enabled then assert(joint.Transform.RightVector:FuzzyEq(-Vector3.yAxis,.001)) end
+        "#).exec().unwrap();
+    }
+}
+
+#[test]
 fn ik_free_shoulder_recovers_reach_with_a_one_sided_elbow() {
     let (lua, ctx) = setup();
     lua.load(IK_RIG).exec().unwrap();
