@@ -4187,6 +4187,37 @@ fn ik_queries_target_offsets_rotation_smoothing_and_priority() {
 }
 
 #[test]
+fn ik_weighted_look_at_reports_the_actual_aim_point_before_and_after_smoothing() {
+    let (lua, ctx) = setup();
+    lua.load(IK_RIG).exec().unwrap();
+    lua.load(r#"
+        ik.Enabled=true
+        ik.Type=Enum.IKControlType.LookAt
+        ik.Weight=.5
+        goal.Position=Vector3.new(11,0,0)
+        function checkAim()
+            local at=hand.CFrame*ik.EndEffectorOffset
+            local delta=ik:GetSmoothedFinalTarget().Position-at.Position
+            assert(at.LookVector:FuzzyEq(delta.Unit,.001),tostring(at.LookVector).." vs "..tostring(delta.Unit))
+            assert(hand.Position:FuzzyEq(Vector3.new(7,0,0),.001))
+        end
+    "#).exec().unwrap();
+    for (edit, check) in [
+        ("", "assert(hand.CFrame.LookVector:FuzzyEq(Vector3.new(1,0,-1).Unit,.001))"),
+        ("ik.EndEffectorOffset=CFrame.new(.5,.25,0)*CFrame.Angles(0,.2,0); ik.Weight=.25", ""),
+        ("ik.SmoothTime=.2; goal.Position=Vector3.new(7,4,-1)", "assert(ik:GetRawFinalTarget()~=ik:GetSmoothedFinalTarget())"),
+        ("ik.Weight=1; ik.SmoothTime=0", "assert(ik:GetRawFinalTarget().Position==goal.Position)"),
+        ("ik.Weight=0", "assert(hand.CFrame.LookVector:FuzzyEq(-Vector3.zAxis,.001))"),
+    ] {
+        lua.load(edit).exec().unwrap();
+        step(&lua, &ctx, 0.02);
+        movement::flush_joint_poses(&lua, &ctx).unwrap();
+        lua.load(check).exec().unwrap();
+        lua.load("checkAim()").exec().unwrap();
+    }
+}
+
+#[test]
 fn ik_look_at_aims_from_the_rotated_grip_not_its_rest_position() {
     let (lua, ctx) = setup();
     lua.load(IK_RIG).exec().unwrap();

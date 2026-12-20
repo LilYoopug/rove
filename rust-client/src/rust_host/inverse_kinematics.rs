@@ -743,7 +743,24 @@ impl Chain<'_> {
             3 => target = goal,
             _ => {}
         }
-        let raw = blend_pose(tip, &target, weight)?;
+        let mut raw = blend_pose(tip, &target, weight)?;
+        // Blending positions from the joint origin shortens the aim ray
+        // without turning it. Weight the rotation once, then carry a point
+        // on the full aim ray back to the weighted grip for the spring.
+        let weighted_aim = if mode == 3 && weight < 1. {
+            let full = aim_grip(tip, &mul(tip, &self.grip), target.position);
+            let weighted = blend_pose(tip, &full, weight)?;
+            let depth = length(sub(target.position, mul(&full, &self.grip).position));
+            let grip = mul(&weighted, &self.grip);
+            raw.position = step(
+                grip.position,
+                [grip.rotation[2], grip.rotation[5], grip.rotation[8]],
+                -depth,
+            );
+            Some(weighted)
+        } else {
+            None
+        };
         let prev = store
             .animation_poses
             .ik
@@ -779,9 +796,9 @@ impl Chain<'_> {
                 nodes[last].rotation = smoothed.rotation
             }
             if mode == 3 {
-                let grip = mul(tip, &self.grip);
-                let turned = aim_grip(tip, &grip, smoothed.position);
-                nodes[last] = blend_pose(tip, &turned, weight)?;
+                nodes[last] = weighted_aim
+                    .filter(|_| smoothed.position == raw.position)
+                    .unwrap_or_else(|| aim_grip(tip, &mul(tip, &self.grip), smoothed.position));
             }
         }
 
