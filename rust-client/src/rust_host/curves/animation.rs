@@ -78,6 +78,9 @@ impl CurvePreview {
                         cursor = node.parent;
                     }
                     path.reverse();
+                    let facial_folder = owner.class == "Folder" && owner.name == "FaceControls"
+                        && owner.parent.and_then(|i| nodes.get(i))
+                            .is_some_and(|p| p.class == "Folder" && p.name == "Head");
                     if class == "FloatCurve" {
                         let data = Arc::new(if row[3].is_null() {
                             Data::Float(Vec::new())
@@ -88,9 +91,7 @@ impl CurvePreview {
                         });
                         bytes += data.bytes();
                         keys = Some(data.clone());
-                        if owner.class == "Folder"
-                            && owner.name == "FaceControls"
-                            && !row[3].is_null()
+                        if facial_folder && !row[3].is_null()
                         {
                             path.push(name.into());
                             numbers.insert(path, data);
@@ -119,7 +120,7 @@ impl CurvePreview {
                             );
                         }
                         if owner.class == "Folder"
-                            && owner.name != "FaceControls"
+                            && !facial_folder
                             && name == if rotation { "Rotation" } else { "Position" }
                         {
                             let joint = joints.entry(path).or_default();
