@@ -52,7 +52,9 @@ fn read(ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Json> {
 // Received triangle vertices are in the source's original world space.
 // Store a dimensionless local copy so edits to either part, and clones
 // of the target, never require looking up the source again.
-pub(super) fn local_geometry(ctx: &WorldRef, source: &str, target: &str, data: &mut Json) -> mlua::Result<()> {
+pub(in crate::rust_host) fn local_geometry(
+    ctx: &WorldRef, source: &str, target: &str, data: &mut Json,
+) -> mlua::Result<()> {
     if data.is_null() {
         return Ok(());
     }
