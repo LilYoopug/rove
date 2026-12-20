@@ -458,13 +458,15 @@ impl VisitTrace {
     // Sampling the union can hide a gap when two different cells are
     // occupied at consecutive samples. Trace each cell on the same clock
     // and merge the time windows before changing the terrain touch state.
-    fn rotating_cells(&mut self, a:Flight, b:Flight, start:f64, dt:f64,
+    fn rotating_cells<const CULL: bool>(&mut self, a:Flight, b:Flight, start:f64, dt:f64,
         left:Option<&geometry::FixedGeometry>, cells:&[Solid]) -> Option<()> {
         let mut windows = Vec::new();
-        let area = a.sensor_area(dt,left);
+        let area = CULL.then(|| a.sensor_area(dt,left));
         for &cell in cells {
-            let ext = world_extents(&cell.rotation,scale3(cell.size,0.5));
-            if !area.overlaps(&Aabb3::from_center_extents(cell.position,ext),1e-6) { continue; }
+            if let Some(bounds) = &area {
+                let ext = world_extents(&cell.rotation,scale3(cell.size,0.5));
+                if !bounds.overlaps(&Aabb3::from_center_extents(cell.position,ext),1e-6) { continue; }
+            }
             let mut visit = VisitTrace { work:self.work, ..Default::default() };
             visit.segment(a,Flight {part:cell,center:cell.position,..b},0.,dt,left,None,
                 std::slice::from_ref(&cell))?;
@@ -495,7 +497,7 @@ impl VisitTrace {
     fn segment(&mut self, a:Flight, b:Flight, start:f64, dt:f64, left:Option<&geometry::FixedGeometry>,
         right:Option<&geometry::FixedGeometry>, cells:&[Solid]) -> Option<()> {
         if cells.len()>1 && a.angular!=[0.;3] {
-            return self.rotating_cells(a,b,start,dt,left,cells);
+            return self.rotating_cells::<true>(a,b,start,dt,left,cells);
         }
         // A straight sweep can cross several disconnected hulls inside
         // one sample interval. Work in the other body's translating frame,
@@ -530,7 +532,7 @@ impl VisitTrace {
             // Degenerate or over-budget casts retain the sampled fallback.
         }
         let rate = |f:Flight| f.tumble.as_ref().map_or_else(||len3(f.angular),|s|s.angular_bounds().0);
-        let speed = a.speed_bound()+b.speed_bound()+len3(sub3(a.linear,b.linear));
+        let speed = a.sensor_speed_bound(left)+b.sensor_speed_bound(right)+len3(sub3(a.linear,b.linear));
         let mut steps = ((rate(a)+rate(b))*dt/(std::f64::consts::PI/16.)).ceil();
         if left.is_some() || right.is_some() || !cells.is_empty() {
             let width=a.part.size.into_iter().chain(b.part.size).fold(f64::INFINITY,f64::min);
@@ -1114,14 +1116,40 @@ fn sensor_crosses(a: Flight, b: Flight, dt: f64) -> bool {
 }
 
 impl Flight {
-    // Bound the arc by both the distance a tip can travel and its maximum
-    // orbit. Fixed-axis rotation never enlarges the axial projection.
-    fn sensor_area(&self, dt:f64, mesh:Option<&geometry::FixedGeometry>) -> Aabb3 {
+    fn sensor_half(&self, mesh:Option<&geometry::FixedGeometry>) -> [f64;3] {
         let mut half = scale3(self.part.size,0.5);
         if let Some(mesh) = mesh {
             let (lo,hi) = mesh.translated_bounds([0.;3]);
             for i in 0..3 { half[i] = half[i].max(lo[i].abs()).max(hi[i].abs()); }
         }
+        half
+    }
+
+    fn orbit_radius(&self, half:[f64;3], axis:[f64;3]) -> f64 {
+        let offset = sub3(self.part.position,self.center);
+        let mut radius = len3(cross3(axis,offset));
+        for j in 0..3 {
+            let r = &self.part.rotation;
+            radius += half[j]*len3(cross3(axis,[r[j],r[j+3],r[j+6]]));
+        }
+        radius.min(len3(offset)+len3(half))
+    }
+
+    fn sensor_speed_bound(&self, mesh:Option<&geometry::FixedGeometry>) -> f64 {
+        let speed = len3(self.angular);
+        if speed<1e-8 { return 0.; }
+        let half = self.sensor_half(mesh);
+        if let Some(spin) = &self.tumble {
+            return spin.tip_bound(sub3(self.part.position,self.center),
+                &self.part.rotation,scale3(half,2.));
+        }
+        speed*self.orbit_radius(half,scale3(self.angular,speed.recip()))
+    }
+
+    // Bound the arc by both the distance a tip can travel and its maximum
+    // orbit. Fixed-axis rotation never enlarges the axial projection.
+    fn sensor_area(&self, dt:f64, mesh:Option<&geometry::FixedGeometry>) -> Aabb3 {
+        let half = self.sensor_half(mesh);
         let part = self.sample(0.,&mut SpinCursor::default()).0;
         let mut ext = world_extents(&part.rotation,half);
         let offset = sub3(part.position,self.pivot(0.));
@@ -1135,11 +1163,7 @@ impl Flight {
             for i in 0..3 { ext[i] = (ext[i]+travel).min(radius+offset[i].abs()); }
         } else if speed>=1e-8 {
             let axis = scale3(self.angular,speed.recip());
-            let mut radius = len3(cross3(axis,offset));
-            for j in 0..3 {
-                let edge = [part.rotation[j],part.rotation[j+3],part.rotation[j+6]];
-                radius += half[j]*len3(cross3(axis,edge));
-            }
+            let radius = self.orbit_radius(half,axis);
             let chord = radius*(speed*dt).min(2.);
             for i in 0..3 {
                 ext[i] += chord*axis[(i+1)%3].hypot(axis[(i+2)%3]);
@@ -2421,11 +2445,52 @@ pub(super) fn mesh_pair(
 }
 
 #[test]
+#[ignore = "manual timing comparison of identical terrain traces"]
+fn rotating_terrain_benchmark() {
+    use std::{hint::black_box,time::Instant};
+    let part = Solid {position:[0.;3],rotation:IDENTITY_ROT,size:[80.,1.,1.],shape:1};
+    let beam = Flight {part,center:[0.;3],linear:[0.;3],angular:[300.,0.,0.],
+        offset:0.,tumble:None};
+    let fixed = Flight {angular:[0.;3],..beam};
+    let dt = 1./240.;
+    for rows in [1,8] {
+        let cells:Vec<_> = (0..rows).flat_map(|row| (0..16).map(move |col|
+            Solid { position:[4.*col as f64-30.,2.6+4.*row as f64,0.],size:[4.;3],..part }
+        )).collect();
+        let run = |cull| {
+            let mut trace = VisitTrace::default();
+            let cells = black_box(cells.as_slice());
+            if cull { trace.rotating_cells::<true>(beam,fixed,0.,dt,None,cells) }
+            else { trace.rotating_cells::<false>(beam,fixed,0.,dt,None,cells) }.unwrap();
+            (trace.first,trace.last,trace.gaps,trace.starts,trace.held)
+        };
+        let expected = run(false);
+        assert!(expected.0.is_some());
+        assert_eq!(run(true),expected);
+        let mut times = [[0u128;7];2];
+        for i in 0..7 {
+            for j in [i%2,1-i%2] {
+                let start = Instant::now();
+                for _ in 0..3 { black_box(run(j==1)); }
+                times[j][i] = start.elapsed().as_nanos()/3;
+            }
+        }
+        for series in &mut times { series.sort_unstable(); }
+        eprintln!("{} cells, median ns/trace: unfiltered={} filtered={}",cells.len(),times[0][3],times[1][3]);
+    }
+}
+
+#[test]
 fn rotating_sensor_bounds_limit_axial_roll_and_keep_offset_orbits() {
     let part = Solid { position:[0.;3],rotation:IDENTITY_ROT,size:[80.,1.,1.],shape:1 };
     let flight = Flight {part,center:[0.;3],linear:[1.,0.,0.],angular:[300.,0.,0.],
         offset:0.,tumble:None};
     let area = flight.sensor_area(1.,None);
+    let cell = Solid {position:[0.,2.6,0.],size:[4.;3],..part};
+    let mut trace = VisitTrace::default();
+    trace.segment(flight,Flight {part:cell,center:cell.position,linear:[0.;3],angular:[0.;3],..flight},
+        0.,1./240.,None,None,&[cell]).expect("axial roll must fit the sensor search budget");
+    assert!(trace.first.is_some() && !trace.starts.unwrap());
     assert_eq!((area.min[0],area.max[0]),(-40.,41.));
     assert!(area.max[1]<3. && area.min[2]>-3.);
     for dt in [0.001,0.1,1.] {
