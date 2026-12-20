@@ -126,7 +126,11 @@ pub(crate) fn received(
                     // Component updates are authoritative too. Resolve the
                     // combined frame after the entire batch, so unrelated
                     // hinge movement cannot overwrite an explicit child pose.
-                    if matches!(key, "CFrame" | "Position" | "Orientation" | "Rotation")
+                    // Only a committed motion frame can drive a weld. The
+                    // world ignores stray PVs for locally simulated parts.
+                    let motion = key == "ReplicationPV"
+                        && world::property_revision_in(&ctx.borrow(), id, "CFrame") == action["sequence"].as_u64();
+                    if (motion || matches!(key, "CFrame" | "Position" | "Orientation" | "Rotation"))
                         && world::is_a(ctx, id, "BasePart")
                     {
                         authoritative.insert(id.into());

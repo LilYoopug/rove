@@ -2510,7 +2510,7 @@ impl World {
                         fields,
                         action_sequence,
                     )?;
-                    super::movement::remember_received_motor(node, fields, action_sequence);
+                    super::movement::remember_received_motor(node, fields, action_sequence, keeps_local_pose);
                     if node.class_name == "RocketPropulsion" && self.rocket_arrivals.contains(&id)
                         && fields.iter().any(|(key,value)| rocket_rearm_key(key)
                             && !node_property(node,key).map_or_else(

@@ -3293,6 +3293,27 @@ fn welded_parts_follow_a_received_anchored_hinge_and_open_the_doorway() -> mlua:
         assert(leaf.Position==v(8,5,2) and (leaf.CFrame.RightVector-v(0,1,0)).Magnitude<.001)
         assert(latch.CFrame==CFrame.new(1,2,3) and latch.Orientation==v(0,0,0))
     "#).exec()?;
+    // A physics frame supersedes a previously solved joint pose, including
+    // when another part of the chain moves in the same receipt.
+    let pv = |x| json!({"$cframe":{"position":[x,5,0],"rotation_id":2}});
+    super::world::apply_delta_with_lua(&lua, &world, &json!({
+        "version":1,"delta":true,"sequence":21,"actions":[
+            {"kind":"set","sequence":21,"id":"Leaf","fields":{"ReplicationPV":pv(40)}}
+        ]
+    }), None)?;
+    lua.load("assert(workspace.Leaf.Position==Vector3.new(40,5,0),tostring(workspace.Leaf.Position))").exec()?;
+    super::world::apply_delta_with_lua(&lua, &world, &json!({
+        "version":1,"delta":true,"sequence":23,"actions":[
+            {"kind":"set","sequence":22,"id":"Hinge","fields":{"ReplicationPV":pv(50)}},
+            {"kind":"set_property","sequence":23,"id":"Leaf","key":"ReplicationPV","value":pv(60)}
+        ]
+    }), None)?;
+    lua.load(r#"
+        local v=Vector3.new
+        assert(workspace.Leaf.Position==v(60,5,0),tostring(workspace.Leaf.Position))
+        assert(workspace.Handle.Position==v(62,5,.5),tostring(workspace.Handle.Position))
+        assert(workspace.Latch.Position==v(51,5,0),tostring(workspace.Latch.Position))
+    "#).exec()?;
     Ok(())
 }
 
