@@ -947,15 +947,22 @@ fn legacy_get(_: &Lua, ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Opti
         // PV normalization mirrors the center velocity into Velocity.
         // A spinning part moves at the speed of its own origin instead.
         // Preserve independent legacy reports and incomplete snapshots.
-        if key != "Velocity" || current_motion_or_zero(ctx, id, "AssemblyAngularVelocity")
-            .map_or(true, |omega| omega == [0.; 3])
-        {
+        let report = world::get_property(ctx, id, key).ok();
+        let angular = current_motion_or_zero(ctx, id, "AssemblyAngularVelocity")?;
+        if key == "RotVelocity" || angular == [0.; 3] {
+            if report.is_none() {
+                let field = if key == "RotVelocity" { "AssemblyAngularVelocity" } else { "AssemblyLinearVelocity" };
+                if let Ok(value) = world::get_property(ctx, id, field) {
+                    let [x,y,z] = motion_vector(&value, field)?;
+                    return Ok(Some(Value::Vector(Vector::new(x as f32, y as f32, z as f32))));
+                }
+            }
             return Ok(None);
         }
         let Ok(linear) = world::get_property(ctx, id, "AssemblyLinearVelocity") else {
             return Ok(None);
         };
-        if world::get_property(ctx, id, key).is_ok_and(|v| !world::attribute_value_eq(&v, &linear)) {
+        if report.is_some_and(|v| !world::attribute_value_eq(&v, &linear)) {
             return Ok(None);
         }
         let Ok(frame) = current_part_frame(&ctx.borrow(), id, false) else {

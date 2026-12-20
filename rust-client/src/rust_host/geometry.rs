@@ -6259,6 +6259,22 @@ pub(super) fn mass_assembly_members(ctx: &WorldRef, id: &str) -> mlua::Result<Ve
     super::joint_graph::Graph::build(ctx, super::joint_graph::Scope::Rigid)?.connected(id, true)
 }
 
+// Initial snapshots and newly streamed members may have no motion row
+// until the next physics packet. Resolve only missing fields, without
+// copying root data that could become stale after a weld is detached.
+pub(super) fn missing_member_speed(ctx: &WorldRef, id: &str, key: &str) -> Option<Json> {
+    if ctx.borrow().nodes.server_owned(id) != Some(true)
+        || !world::is_a(ctx, id, "BasePart") || ctx.borrow().simulates_locally(id)
+    {
+        return None;
+    }
+    let members = mass_assembly_members(ctx, id).ok()?;
+    if members.is_empty() { return None; }
+    let root = mass_assembly_root(ctx, &members, id).ok()?;
+    if root == id || part_mass_properties::anchored(ctx, &root).ok()? { return None; }
+    world::get_property_from_world(&ctx.borrow(), &root, key).ok()
+}
+
 pub(crate) type RootScore = (bool, bool, i64, f64);
 
 /// The ranking is local to one part. Membership and world-order tie
