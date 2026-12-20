@@ -4118,11 +4118,12 @@ fn ik_follows_another_controls_first_pose_and_release_without_tracks() {
 
 #[test]
 fn ik_reads_motor_driven_targets_before_joint_flush() {
-    check_motor_target(false);
-    check_motor_target(true);
+    check_motor_target(false, false);
+    check_motor_target(true, false);
+    check_motor_target(true, true);
 }
 
-fn check_motor_target(separate: bool) {
+fn check_motor_target(separate: bool, welded: bool) {
     let (lua, ctx) = setup();
     lua.load(IK_RIG).exec().unwrap();
     lua.load(r#"
@@ -4148,6 +4149,22 @@ fn check_motor_target(separate: bool) {
         "#).exec().unwrap();
     }
     movement::flush_joint_poses(&lua, &ctx).unwrap();
+    if welded {
+        lua.load(r#"
+            local handle=Instance.new("Part",guide.Parent)
+            handle.Massless=true
+            handle.CFrame=guide.CFrame*CFrame.new(.5,0,0)
+            local weld=Instance.new("Weld",handle)
+            weld.Part0=handle;weld.Part1=guide;weld.C1=CFrame.new(.5,0,0)
+            local cap=Instance.new("Part",guide.Parent)
+            cap.Massless=true
+            cap.CFrame=handle.CFrame*CFrame.new(.25,0,0)
+            local lock=Instance.new("WeldConstraint",cap)
+            lock.Part0=handle;lock.Part1=cap
+            tip.Parent=cap;tip.Position=-.5*Vector3.xAxis
+        "#).exec().unwrap();
+        movement::flush_joint_poses(&lua, &ctx).unwrap();
+    }
     let mut data = clip(4.);
     for (i, frame) in data["keyframes"].as_array_mut().unwrap().iter_mut().enumerate() {
         frame["poses"] = json!([
@@ -4157,14 +4174,17 @@ fn check_motor_target(separate: bool) {
     }
     complete(&lua, "test", data);
     lua.load("track:Play(0)").exec().unwrap();
-    for (action,y) in [("",2.625),("ik.Target=guide",2.5),("track:Stop(0);ik.Target=tip",2.25)] {
+    let first = if welded { 2.5 } else { 2.625 };
+    for (action,y) in [("",first),("ik.Target=guide",2.5),("track:Stop(0);ik.Target=tip",2.25)] {
         lua.load(action).exec().unwrap();
         step(&lua, &ctx, 0.5);
         movement::flush_joint_poses(&lua, &ctx).unwrap();
         lua.load(format!(r#"
             local expected=Vector3.new(4,{y},0)
             local actual=guide.Position
-            if ik.Target==tip then actual=(marker.TransformedWorldCFrame*tip.CFrame).Position end
+            if ik.Target==tip then
+                actual=if tip.Parent==marker then (marker.TransformedWorldCFrame*tip.CFrame).Position else tip.WorldPosition
+            end
             assert((actual-expected).Magnitude<.001,tostring(actual))
             local raw=ik:GetRawFinalTarget().Position
             assert((raw-actual).Magnitude<.001,tostring(raw))

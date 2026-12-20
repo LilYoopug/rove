@@ -174,6 +174,50 @@ fn socket_offset(ctx: &WorldRef, id: String, batch: Option<(&Store, &Poses)>) ->
     Some((owner, offset))
 }
 
+// A welded accessory is not an animation channel. Follow active rigid
+// connections in either direction to its driver, keeping the current
+// relative pose (including WeldConstraint's captured offset).
+fn welded_driver(
+    ctx: &WorldRef,
+    start: &str,
+    index: &HashMap<String, Option<Link>>,
+) -> Option<(String, Pose)> {
+    use crate::rust_host::joint_graph::{Graph, Scope};
+    if !world::is_a(ctx, start, "BasePart") || truth(ctx, start, "Anchored")
+        || ctx.borrow().nodes.class_count(&["Weld", "ManualWeld", "WeldConstraint", "Snap", "Glue", "ManualGlue"]) == 0
+    {
+        return None;
+    }
+    let graph = Graph::build(ctx, Scope::Rigid).ok()?;
+    let mut queue = std::collections::VecDeque::new();
+    let mut seen = HashSet::new();
+    let mut current = start;
+    let mut budget = MAX_LINKS * 4;
+    loop {
+        seen.insert(current);
+        let slots = graph.incident.get(current)?;
+        budget = budget.checked_sub(slots.len())?;
+        for &slot in slots {
+            let edge = &graph.edges[slot];
+            if !edge.active || !matches!(edge.class.as_str(),
+                "Weld" | "ManualWeld" | "WeldConstraint" | "Snap" | "Glue" | "ManualGlue") {
+                continue;
+            }
+            let next = if edge.a.as_deref() == Some(current) { edge.b.as_deref()? } else { edge.a.as_deref()? };
+            if !seen.insert(next) || truth(ctx, next, "Anchored") {
+                continue;
+            }
+            if index.get(next).is_some_and(Option::is_some) {
+                let base = movement::spatial_frame(ctx, next)?;
+                let frame = movement::spatial_frame(ctx, start)?;
+                return Some((next.to_owned(), mul(&inv(&base), &frame)));
+            }
+            queue.push_back(next);
+        }
+        current = queue.pop_front()?;
+    }
+}
+
 // A target, pole or chain parent can sit on a separate animated branch.
 // Resolve its entire bone path before the batch is written to the world.
 fn part_pose(ctx: &WorldRef, id: &str, rig: &Rig, store: &Store, desired: &Poses) -> Option<Pose> {
@@ -191,7 +235,13 @@ fn part_pose(ctx: &WorldRef, id: &str, rig: &Rig, store: &Store, desired: &Poses
     // Traverse the uncommitted motor batch as well as local bones. Stop at
     // a fixed body or a joint which doesn't drive its child kinematically.
     let mut seen = HashSet::new();
-    while let Some(Some(link)) = index.get(&owner) {
+    loop {
+        if !index.contains_key(&owner) {
+            let Some((driver, offset)) = welded_driver(ctx, &owner, index) else { break };
+            local = mul(&offset, &local);
+            owner = driver;
+        }
+        let Some(Some(link)) = index.get(&owner) else { break };
         if !link.bone && (truth(ctx, &owner, "Anchored")
             || !truth(ctx, &link.joint, "Enabled")
             || (link.socket && !truth(ctx, &link.joint, "IsKinematic"))) {
