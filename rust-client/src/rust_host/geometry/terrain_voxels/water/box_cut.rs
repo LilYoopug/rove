@@ -731,6 +731,26 @@ pub(super) struct MeshProbe {
 }
 
 impl MeshProbe {
+    // Every vertical line through a closed solid crosses a projected face.
+    // Keep face bounds inclusive for tangent sensors and retain both signs
+    // of edits. Limit the scan even if nearly every slab is in a gap.
+    pub(super) fn retain_footprint(&self, slabs: &mut Vec<Slab>) -> bool {
+        if self.triangles.len().saturating_mul(slabs.len()) > 262_144 { return false; }
+        let spans: Vec<_> = self.triangles.iter().map(|tri| {
+            [0,2].map(|i| {
+                let [a,b,c] = tri.map(|p| p[i]);
+                (a.min(b).min(c)-1e-7, a.max(b).max(c)+1e-7)
+            })
+        }).collect();
+        let before = slabs.len();
+        slabs.retain(|(a,b,_)| {
+            let x = (a[0]-self.center[0], b[0]-self.center[0]);
+            let z = (a[2]-self.center[2], b[2]-self.center[2]);
+            spans.iter().any(|&[(l,r),(n,f)]| l<=x.1 && r>=x.0 && n<=z.1 && f>=z.0)
+        });
+        before != slabs.len()
+    }
+
     pub(super) fn touches_shell(&self,shell:&PoolMesh) -> Option<bool> {
         part_queries::shell_contact(&shell.faces,part_queries::ShellProbe::Mesh(self.center,&self.triangles))
     }

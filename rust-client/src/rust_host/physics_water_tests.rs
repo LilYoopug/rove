@@ -127,6 +127,46 @@ fn sampled_water_in_a_received_hull_gap_produces_no_lift() {
 }
 
 #[test]
+fn fragmented_gap_does_not_hide_submerged_bars() {
+    let mut cells = Vec::new();
+    for x in 0..36 {
+        for y in 0..33 {
+            for z in 0..32 {
+                cells.push(x<12 || x>=24 || ((14..22).contains(&x) && (x+y+z)%2==0));
+            }
+        }
+    }
+    let (lua,_,_) = tests::setup_world(vec![json!({
+        "id":"lake","class_name":"Terrain","name":"Terrain","parent":"ws","server_owned":true,
+        "properties":{"CollisionGeometry":{
+            "kind":"voxel_grid","origin":[-72,0,-64],"cell_size":[4,4,4],
+            "dimensions":[36,33,32],"occupancy":cells,
+            "material":{"$enum":{"type":"Material","value":2048}}
+        }}
+    }), json!({
+        "id":"bars","class_name":"MeshPart","name":"Bars","parent":"ws",
+        "received_creation_complete":true,"properties":{
+            "Size":{"$vector3":[144,128,128]},"InitialSize":{"$vector3":[144,128,128]},
+            "UnscaledVolume":1572864,"Anchored":false,"Massless":false,
+            "CFrame":{"$cframe":{"position":[0,64,0],"rotation":[1,0,0,0,1,0,0,0,1]}},
+            "PhysicalConfigData":{"$bytes_hex":crate::physical_config::tests::platform_hex(1)}
+        }
+    })]);
+    lua.load(format!("{SETUP}\n{}",r#"
+        local probe=Instance.new("BuoyancySensor",workspace.Bars)
+        assert(probe.FullySubmerged,"wet bars with a fragmented gap")
+        t:FillBlock(cf(42,130,2),v(4,4,4),Enum.Material.Air)
+        assert(not probe.FullySubmerged,"hole above the bar")
+        t:FillBlock(cf(42,130,2),v(4,4,4),Enum.Material.Water)
+        assert(probe.FullySubmerged,"restored headroom")
+        t:FillBlock(cf(-42,62,2),v(4,4,4),Enum.Material.Air)
+        assert(not probe.FullySubmerged,"hole inside the bar")
+        local s=Instance.new("FluidForceSensor",workspace.Bars)
+        near(s.BuoyancyForce.Y/workspace.Gravity,1572864-64,1)
+    "#)).exec().unwrap();
+}
+
+#[test]
 fn received_hull_gaps_exclude_water_from_touch_lift_and_overhead() {
     let (lua,_,_)=tests::setup_world(vec![json!({
         "id":"bars","class_name":"MeshPart","name":"Bars","parent":"ws",
