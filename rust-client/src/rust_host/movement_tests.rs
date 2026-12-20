@@ -680,6 +680,36 @@ fn move_to_rejects_degenerate_bases_until_a_valid_rotation_arrives() {
 }
 
 #[test]
+fn move_to_center_tracks_split_positions_without_a_rotation() {
+    let (lua, world) = runtime();
+    let update = |sequence: u64, fields: serde_json::Value| {
+        world.borrow_mut().apply_delta(&json!({"version":1,"delta":true,"sequence":sequence,
+            "actions":[{"kind":"set","sequence":sequence,"id":"loose","fields":fields}]
+        }), None).unwrap();
+    };
+    update(12, json!({"CFrame":{"$cframe":{"position":[1,2,3]}}}));
+    update(13, json!({"Position":{"$vector3":[7,2,-3]}}));
+    lua.load("workspace.Character.Humanoid:MoveTo(workspace.Loose.Position, workspace.Loose)").exec().unwrap();
+    super::flush_move_to_target(&lua,&world).unwrap();
+    let queue = world.borrow_mut().effects.remove("movement_intents").unwrap();
+    assert_eq!(queue[0]["vector"],json!([0.,0.,0.]));
+    assert_eq!(queue[1]["use_received"],false);
+    assert_eq!(queue[1]["cframe"]["$cframe"]["position"],json!([7.,2.,-3.]));
+    update(14, json!({"Position":{"$vector3":[9,2,-3]}}));
+    super::flush_move_to_target(&lua,&world).unwrap();
+    super::flush_move_to_target(&lua,&world).unwrap();
+    let queue = world.borrow_mut().effects.remove("movement_intents").unwrap();
+    assert_eq!(queue.as_array().unwrap().len(),1);
+    assert_eq!(queue[0]["cframe"]["$cframe"]["position"],json!([9.,2.,-3.]));
+    update(15, json!({"CFrame":{"$cframe":{"position":[1,2,3],"rotation":[0,0,0,0,0,0,0,0,0]}}}));
+    update(16, json!({"Position":{"$vector3":[10,2,-3]}}));
+    super::flush_move_to_target(&lua,&world).unwrap();
+    let queue = world.borrow_mut().effects.remove("movement_intents").unwrap();
+    assert_eq!(queue[0]["use_received"],false);
+    assert!(queue[0]["cframe"].is_null());
+}
+
+#[test]
 fn move_to_binds_split_target_rotation_once() {
     let (lua, world) = runtime();
     let update = |sequence: u64, fields: serde_json::Value| {
@@ -694,6 +724,8 @@ fn move_to_binds_split_target_rotation_once() {
     let queue = world.borrow_mut().effects.remove("movement_intents").unwrap();
     assert_eq!(queue[0]["vector"],json!([0.,2.,0.]));
     assert_eq!(queue[0]["pending_rotation"],true);
+    assert_eq!(queue[1]["use_received"],false);
+    assert!(queue[1]["cframe"].is_null());
     update(14, json!({"Orientation":{"$vector3":[90,0,0]}}));
     super::flush_move_to_target(&lua,&world).unwrap();
     lua.load("assert(h.WalkToPoint == Vector3.new(0,0,-2))").exec().unwrap();
