@@ -667,6 +667,25 @@ fn animation_graph_vector_drivers_follow_runtime_and_default_values() {
 }
 
 #[test]
+fn graph_vector_methods_drive_live_movement_blends() {
+    for player in [false,true] {
+        let (lua,ctx)=setup();
+        start_blend_expression(&lua,player,
+            "local forward = Facing.LookVector:Cross(Vector3.yAxis)\nreturn Move:Lerp(forward, Travel):Dot(forward)");
+        step(&lua,&ctx,0.);
+        for (name,x) in [("Idle",0.),("Walk",4.),("Run",12.)] {
+            complete(&lua,name,clip(x));
+        }
+        step(&lua,&ctx,1.);
+        lua.load("assert(joint.Transform.X==1); movement:SetParameter('Move',Vector3.xAxis)").exec().unwrap();
+        step(&lua,&ctx,0.);
+        lua.load("assert(joint.Transform.X==6); movement:SetParameter('Move',nil)").exec().unwrap();
+        step(&lua,&ctx,0.);
+        lua.load("assert(joint.Transform.X==1)").exec().unwrap();
+    }
+}
+
+#[test]
 fn conditional_blend_tracks_live_parameters_and_resets() {
     for player in [false,true] {
         let (lua,ctx)=setup();
