@@ -8790,11 +8790,7 @@ pub fn create_internal_node(
             "class is not available to internal node creation".into(),
         ));
     }
-    if serde_json::to_vec(&properties)
-        .map_err(mlua::Error::external)?
-        .len()
-        > 64 * 1024
-    {
+    if !crate::json_bounds::exact_within(&properties, 64 * 1024) {
         return Err(mlua::Error::RuntimeError(
             "internal node properties exceed the 64 KiB limit".into(),
         ));
@@ -9305,10 +9301,7 @@ pub(crate) fn apply_actor_create_for_replay(
             "Actor create ID is outside its local namespace".into(),
         ));
     }
-    let serialized_size = serde_json::to_vec(record)
-        .map_err(mlua::Error::external)?
-        .len();
-    if serialized_size > 1024 * 1024 {
+    if !crate::json_bounds::encoded_within(record, 1024 * 1024) {
         return Err(mlua::Error::RuntimeError(
             "Actor create record exceeds the 1 MiB limit".into(),
         ));
