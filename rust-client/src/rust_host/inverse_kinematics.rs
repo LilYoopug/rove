@@ -292,11 +292,16 @@ fn rigid_driver(
 fn part_pose(ctx: &WorldRef, id: &str, rig: &Rig, store: &Store, desired: &Poses) -> Option<Pose> {
     let index = &rig.ik_links.get_or_init(|| links(ctx, rig)).0;
     let (mut owner, mut local) = if world::is_a(ctx, id, "Attachment") {
-        let Some(pair) = socket_offset(ctx, id.to_owned(), Some((store, desired))) else {
-            // Model-rooted bones don't have a physical owner.
+        let Some(pair) = attachment_offset(ctx, id.to_owned(), Some((store, desired)), true) else {
+            // Nonstandard ancestry can still have a readable world frame.
             return movement::animated_frame(ctx, id, |node| pending_pose(ctx, node, store, desired))
                 .filter(valid);
         };
+        // Workspace and WorldModel are identity frames for attachments,
+        // not ordinary models with a spatial pivot.
+        if world::is_a(ctx, &pair.0, "WorldRoot") {
+            return Some(pair.1);
+        }
         pair
     } else {
         (id.to_owned(), identity())
@@ -306,6 +311,17 @@ fn part_pose(ctx: &WorldRef, id: &str, rig: &Rig, store: &Store, desired: &Poses
     let mut seen = HashSet::new();
     loop {
         if !index.contains_key(&owner) {
+            // A model's published pivot still contains the last motor pose.
+            // Fold in PivotOffset before following the pending primary part.
+            if world::is_a(ctx, &owner, "Model") && !world::is_a(ctx, &owner, "WorldRoot") {
+                let Some(part) = reference(ctx, &owner, "PrimaryPart") else { break };
+                if !world::is_a(ctx, &part, "BasePart") {
+                    return None;
+                }
+                local = mul(&read(ctx, &part, "PivotOffset")?, &local);
+                owner = part;
+                continue;
+            }
             let Some((driver, offset)) = rigid_driver(ctx, &owner, index, None, (store, desired)) else { break };
             local = mul(&offset, &local);
             owner = driver;
