@@ -4939,6 +4939,45 @@ fn spinning_baked_roof_only_blocks_jumps_under_material() {
 }
 
 #[test]
+fn low_step_of_moving_mesh_supports_walker_at_local_height() {
+    for (initial, asymmetric) in [(4.99, true), (4.99, false), (5., false), (10., false)] {
+        run(&format!(r#"
+            local model=Instance.new("Model")
+            local offsets=if {asymmetric} then {{-8,8}} else {{-10,0,10}}
+            local low=if {asymmetric} then -8 else 0
+            for _,x in offsets do
+                local panel=Instance.new("Part",model)
+                local height=if x==low then 2 else 8
+                panel.Size=v(8,height,8)
+                panel.Position=v(x,height/2,0)
+            end
+            local deck=game:GetService("GeometryService"):BakeToMeshAsync(model)
+            deck.Anchored=false
+            deck.CustomPhysicalProperties=PhysicalProperties.new(10,0,0,100,1)
+            deck.CFrame=CFrame.new(0,4,0)
+            deck.Parent=workspace
+            deck.AssemblyLinearVelocity=v(2,0,0)
+            root.CFrame=CFrame.new(low,{initial},0)
+            h:Move(Vector3.zero,false)
+            for i=1,32 do
+                steps(1)
+                local p=root.Position
+                if {asymmetric} then
+                    -- A tilting deck changes world height. Test the feet
+                    -- against the moving step in deck-local coordinates.
+                    local foot=deck.CFrame:PointToObjectSpace(p-v(0,3,0))
+                    assert(math.abs(foot.Y+2)<.02 and math.abs(foot.Z)<.02,tostring(foot))
+                    if i==2 then return end
+                end
+                assert(p.Y<=math.max(5,{initial})+.02 and math.abs(p.Z)<.02,tostring(p).." frame "..i)
+            end
+            assert(math.abs(root.Position.Y-5)<.03,tostring(root.Position))
+            assert(h:GetRelativeVelocityAtFloor().Magnitude<.03,tostring(h:GetRelativeVelocityAtFloor()))
+        "#));
+    }
+}
+
+#[test]
 fn loose_baked_deck_keeps_its_opening_for_walkers() {
     for x in [0, -8, 8] {
         run(&format!(r#"
