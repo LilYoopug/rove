@@ -227,7 +227,7 @@ fn peer_sync_preserves_bulk_event_mode_and_joint_notifications() {
         Duration::from_millis(30),
     );
     peer_lua
-        .load("assert(cf==1 and pos==0 and active==1);assert(workspace.B.Position.X==54)")
+        .load("assert(cf==1 and pos==0 and active==1, ('cf=%d pos=%d active=%d'):format(cf,pos,active));assert(workspace.B.Position.X==54)")
         .exec()
         .unwrap();
 }
