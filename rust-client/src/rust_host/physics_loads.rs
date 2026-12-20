@@ -158,6 +158,16 @@ pub(super) fn solve<T>(
     result
 }
 
+// A rigid connection can be removed again before either a read or a step.
+// Check the joined topology while it still exists, before change callbacks.
+pub(crate) fn rigid_joined(lua: &Lua, ctx: &world::WorldRef) {
+    let Some(state) = lua.app_data_ref::<LocalPhysicsRef>() else { return };
+    let Ok(mut st) = state.0.try_borrow_mut() else { return };
+    if !st.loads.is_empty() && st.world_uid == ctx.borrow().uid {
+        retire_internal(ctx, &mut st);
+    }
+}
+
 // Welding endpoints can invalidate a sample without changing either
 // attachment or its parent. Remove it permanently, even on a filtered
 // step: breaking the weld later cannot restore the old reaction.

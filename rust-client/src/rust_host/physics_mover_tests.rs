@@ -7802,6 +7802,27 @@ fn internal_welds_retire_loads_without_erasing_direction_only_forces() {
         check(0)
         step()
         check(1)
+        -- Even without a solver step or getter, a transient weld made
+        -- both ends internal. Its old loads must not reappear on release.
+        link.Enabled=true
+        link.Enabled=false
+        check(0)
+        step()
+        check(1)
+        link.Part1=nil
+        link.Enabled=true
+        link.Part1=unrelated
+        check(1)
+        link.Part1=q
+        link.Part1=nil
+        check(0)
+        step()
+        check(1)
+        link.Parent=nil
+        link.Part1=q
+        link.Parent=workspace
+        link.Parent=nil
+        check(0)
     "#);
 }
 
