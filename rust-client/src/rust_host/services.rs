@@ -475,6 +475,10 @@ fn with_run_service_state<R>(
     f(state)
 }
 
+pub(super) fn set_dev_console_visible(lua: &Lua, ctx: &WorldRef, visible: bool) {
+    with_starter_gui_state(lua, ctx, |state| state.dev_console_visible = visible);
+}
+
 fn with_starter_gui_state<R>(
     lua: &Lua,
     ctx: &WorldRef,
@@ -3433,7 +3437,7 @@ fn starter_gui_method(
                             "SetCore DevConsoleVisible expects a boolean".into(),
                         ));
                     };
-                    with_starter_gui_state(lua, ctx, |state| state.dev_console_visible = *visible);
+                    set_dev_console_visible(lua, ctx, *visible);
                 }
                 "ChatActive" => {
                     let Value::Boolean(active) = value else {
