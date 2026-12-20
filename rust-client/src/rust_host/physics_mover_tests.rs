@@ -16776,6 +16776,58 @@ fn coincident_winch_extends_and_brakes_along_relative_motion() {
 }
 
 #[test]
+fn weak_winch_catches_outward_flight_before_unreachable_posts() {
+    run(r#"
+        p.Anchored=true
+        local q,b=body(3)
+        q.Shape=Enum.PartType.Ball
+        q.Size=Vector3.one*.25
+        q.CanCollide=true
+        local post=body(4.4)
+        post.Size=v(.25,4,.25)
+        post.CanCollide=true
+        local rope=Instance.new("RopeConstraint",workspace)
+        rope.Length,rope.Restitution=4,0
+        rope.WinchEnabled,rope.WinchTarget,rope.WinchSpeed=true,2,10
+        rope.WinchForce=q.AssemblyMass*60
+        for _,reverse in {false,true} do
+            rope.Attachment0,rope.Attachment1=if reverse then b else a,if reverse then a else b
+            for _,start in {3,4} do
+                q.Position=p.Position+v(start,0,0)
+                q.AssemblyLinearVelocity=v(240,0,0)
+                step()
+                near(post.AssemblyLinearVelocity,Vector3.zero,"unreachable post")
+                assert(rope.CurrentDistance<=4.0001 and rope.CurrentDistance>3.98,"rope limit")
+                assert(q.AssemblyLinearVelocity.X<=.001 and q.AssemblyLinearVelocity.X>=-1.001,"reel speed")
+            end
+        end
+        post.Position=p.Position+v(3.75,0,0)
+        q.Position=p.Position+v(3,0,0)
+        q.AssemblyLinearVelocity=v(240,0,0)
+        step()
+        assert(post.AssemblyLinearVelocity.X>0,"missed reachable post")
+    "#);
+}
+
+#[test]
+fn weak_winch_keeps_rope_rebound_and_remaining_travel() {
+    run(r#"
+        p.Anchored=true
+        local q,b=body(3)
+        local rope=Instance.new("RopeConstraint",workspace)
+        rope.Attachment0,rope.Attachment1=a,b
+        rope.Length,rope.Restitution=4,.5
+        rope.WinchEnabled,rope.WinchTarget,rope.WinchSpeed=true,2,10
+        rope.WinchForce=q.AssemblyMass*60
+        q.AssemblyLinearVelocity=v(241,0,0)
+        step()
+        -- Motor removes 1 stud/s. Hit at 1/240 s, then rebound for 3/240 s.
+        near(q.AssemblyLinearVelocity,v(-120,0,0),"rebound speed")
+        near(q.Position-p.Position,v(2.5,0,0),"remaining travel")
+    "#);
+}
+
+#[test]
 fn rope_winch_reels_both_ways_and_preserves_slack_when_off() {
     run(r#"
         local q,b = body(10)
