@@ -288,9 +288,8 @@ fn point_velocity(linear: [f64; 3], angular: [f64; 3], r: [f64; 3]) -> [f64; 3] 
 use assembly_inertia::MotionCenter;
 
 fn motion_center(ctx: &WorldRef, id: &str) -> Option<MotionCenter> {
-    let members = mass_assembly_members(ctx, id).ok()?;
     let origin = mass_frame(ctx, id, false).map(|f| f.position).unwrap_or_default();
-    let offset = assembly_relative_center(ctx, id, &members, origin).ok()?;
+    let offset = center_from_pivot(ctx, id, origin)?;
     Some(MotionCenter { origin, offset })
 }
 
