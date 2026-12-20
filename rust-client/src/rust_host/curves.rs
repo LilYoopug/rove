@@ -36,7 +36,9 @@ struct RotationKey {
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct Marker {
-    time: f32,
+    // Keep decoded 2400 Hz ticks aligned with motion keys internally.
+    // Luau still reads and replaces markers at float precision.
+    time: f64,
     value: Box<str>,
 }
 
@@ -77,7 +79,7 @@ impl Data {
         match self {
             Self::Float(keys) => keys[index].time,
             Self::Rotation(keys) => keys[index].time,
-            Self::Marker(keys) => keys[index].time as f64,
+            Self::Marker(keys) => keys[index].time,
             Self::Variant(keys) => keys[index].time as f64,
             Self::Unknown => unreachable!(),
         }
@@ -118,7 +120,7 @@ impl Data {
             Self::Variant(keys) if class == "ValueCurve" => variant::validate(keys)?,
             Self::Marker(keys) if class == "MarkerCurve" => {
                 for key in keys {
-                    finite(key.time as f64)?;
+                    finite(key.time)?;
                     validate_marker(&key.value)?;
                 }
             }
@@ -134,7 +136,7 @@ impl Data {
             Self::Marker(keys) => {
                 let key = &keys[index];
                 let row = lua.create_table_with_capacity(0, 2)?;
-                row.raw_set("Time", key.time)?;
+                row.raw_set("Time", key.time as f32)?;
                 row.raw_set("Value", key.value.as_ref())?;
                 return Ok(Value::Table(row));
             }
@@ -260,7 +262,7 @@ const MAX_MARKER_BYTES: usize = 16 + MAX_KEYS * (64 * 4 + 1 + 4);
 fn marker_data(bytes: &[u8]) -> Option<Data> {
     let keys = animation_codec::decode_marker_keys(bytes)?;
     let result = Data::Marker(keys.into_iter().map(|(time, value)| Marker {
-        time: time as f32, value: value.into(),
+        time, value: value.into(),
     }).collect());
     result.validate("MarkerCurve", false).ok()?;
     Some(result)
@@ -726,11 +728,13 @@ fn insert(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result
             };
             let value = value.to_str()?;
             validate_marker(&value)?;
+            let at = keys.partition_point(|k| (k.time as f32) < time);
+            let existing = keys.get(at).filter(|k| k.time as f32 == time);
             let marker = Marker {
-                time,
+                time: existing.map_or(time as f64, |k| k.time),
                 value: value.as_ref().into(),
             };
-            insert_sorted(keys, marker, |k| k.time as f64, Data::Marker)?
+            insert_sorted(keys, marker, |k| k.time, Data::Marker)?
         }
         Data::Float(keys) => {
             let key = float_key(&args[0])?;
