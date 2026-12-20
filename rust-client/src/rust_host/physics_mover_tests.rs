@@ -4103,6 +4103,31 @@ fn unrestricted_rails_carry_only_transverse_motion_through_frame_end() {
 }
 
 #[test]
+fn adaptive_stepping_separates_fast_spin_from_quiet_free_fall() {
+    let (lua,ctx,_) = tests::setup_world(Vec::new());
+    world::set_engine_property(&ctx,"ws","PhysicsSteppingMethod",
+        serde_json::json!({"$enum":{"type":"PhysicsSteppingMethod","value":2}}),None).unwrap();
+    lua.load(r#"
+        workspace.Gravity = 144
+        local parts = {}
+        for i,rate in {0,90,180} do
+            local p = Instance.new("Part",workspace)
+            p.Size,p.CanCollide = Vector3.one,false
+            p.Position = Vector3.new(i*20,50,0)
+            p.AssemblyAngularVelocity = Vector3.yAxis*rate
+            parts[i] = p
+        end
+        workspace:StepPhysics(1/60)
+        for i,steps in {1,2,4} do
+            local p = parts[i]
+            local drop = 144/3600*(steps+1)/(2*steps)
+            assert(math.abs(p.Position.Y-(50-drop))<.0001, i.." drop "..tostring(50-p.Position.Y))
+            assert(math.abs(p.AssemblyLinearVelocity.Y+2.4)<.0001)
+        end
+    "#).exec().unwrap();
+}
+
+#[test]
 fn fixed_stepping_preserves_float_frame_cadence() {
     let (_,ctx,_) = tests::setup_world(Vec::new());
     let frame = (1.0_f32 / 60.) as f64;

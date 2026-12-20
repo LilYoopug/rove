@@ -179,7 +179,7 @@ mod tests {
             walk: None,
             horizontal_drive: false,
             split_gravity: false,
-            regular_fall: false,
+            fall_clock: None,
             joint_count: 0,
             air_disabled: false,
             movers: vec![],
