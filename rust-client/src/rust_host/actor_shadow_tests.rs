@@ -1264,6 +1264,36 @@ fn actor_live_collections_follow_each_root_sync_without_a_frame() {
 }
 
 #[test]
+fn actor_attribute_journal_preserves_other_snapshot_notifications() {
+    let (lua, root, alua, actor) = setup_worlds();
+    world::sync_actor_fork_with_lua(&alua, &actor, &root, &[]).unwrap();
+    alua.load(r#"
+        events = {}
+        local p = workspace.Part
+        local function note(s) table.insert(events, s) end
+        p.AttributeChanged:Connect(note)
+        p:GetPropertyChangedSignal("Anchored"):Connect(function() note("anchored") end)
+        p.AncestryChanged:Connect(function() note("parent") end)
+        game:GetService("CollectionService"):GetInstanceAddedSignal("watch"):Connect(function() note("tag") end)
+    "#).exec().unwrap();
+    root.borrow_mut().apply_delta(&json!({"version":1,"delta":true,"sequence":2,"actions":[
+        {"sequence":1,"kind":"set","id":"part","fields":{"Anchored":true,"Parent":{"$ref":"worker"}}},
+        {"sequence":2,"kind":"set_tags","id":"part","tags":["watch"]}
+    ]}), None).unwrap();
+    root.borrow_mut().effects.clear();
+    lua.load("local p=workspace.worker.Part; p:SetAttribute('A',1); p:SetAttribute('A',nil)").exec().unwrap();
+    let rows = actor_journal(&root);
+    assert_eq!(rows.len(), 2);
+    world::sync_actor_fork_with_lua(&alua, &actor, &root, &rows).unwrap();
+    world::sync_actor_fork_with_lua(&alua, &actor, &root, &[]).unwrap();
+    let queue = alua.app_data_ref::<scheduler::SchedulerRef>().unwrap().clone();
+    let step = scheduler::step(&alua, &queue, Instant::now(), Duration::from_secs(1));
+    assert!(step.errors.is_empty(), "{:?}", step.errors);
+    let events: String = alua.load("table.sort(events); return table.concat(events, ',')").eval().unwrap();
+    assert_eq!(events, "A,A,anchored,parent,tag");
+}
+
+#[test]
 fn actor_attribute_batch_keeps_intermediate_changes_in_write_order() {
     let (lua, root, alua, actor) = setup_worlds();
     root.borrow_mut().effects.clear();
