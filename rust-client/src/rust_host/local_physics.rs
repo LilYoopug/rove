@@ -5868,6 +5868,7 @@ fn run_simulation(
     let mut orbital_gravity = false;
     let mut initial_orbital_stops = Vec::new();
     let mut driven_pins = Vec::new();
+    let mut spinning_loads = Vec::new();
     let mut split_budget = 0;
     // A rotating load can cross a stop and return to slack before the
     // next sample, even when the anchor is stationary.
@@ -5878,8 +5879,10 @@ fn run_simulation(
         for (index, mc) in mech_constraints.iter().enumerate() {
             if boundaries.len() >= cap { break; }
             let linear = end_pins.binary_search_by_key(&index, |p| p.0).ok().map(|i| end_pins[i].2);
-            if let Some(time) = rod::spinning_load_catch(mc, &assemblies, gravity, dt, linear) {
+            if let Some(time) = rod::spinning_load_catch(mc, &assemblies, gravity, dt, linear, false) {
                 insert_boundary(&mut boundaries, time);
+                spinning_loads.push((index, linear));
+                split_budget = (cap + regular_steps).min(MAX_EXPLICIT_BODY_STEPS / count);
                 if gravity != 0. {
                     for i in mc.recipients() { assemblies[i].split_gravity = true; }
                     orbital_gravity = true;
@@ -6097,6 +6100,15 @@ fn run_simulation(
         if substep > 0 && substeps < split_budget && !boundaries.is_empty() {
             let span = boundaries[substep] - elapsed;
             let mut first = span;
+            // Point impulses change both center velocity and spin. Predict
+            // subsequent contacts from the solved pose, not the old orbit.
+            for &(index,linear) in &spinning_loads {
+                if let Some(time) = rod::spinning_load_catch(&mech_constraints[index],
+                    &assemblies, gravity, span, linear, true)
+                {
+                    if time > PIN_CATCH_EPS { first = first.min(time); }
+                }
+            }
             for &(index,side,linear,lo,hi) in &driven_pins {
                 if let Some((time,_)) = driven_catch(&mech_constraints[index], &assemblies,
                     side, linear, gravity, span, lo, hi)

@@ -13475,6 +13475,46 @@ fn orbiting_spring_compresses_and_releases_between_samples() {
 }
 
 #[test]
+fn spinning_spring_rechecks_compression_after_extension_changes_spin() {
+    run(r#"
+        p.Anchored=true
+        local q,b=body(4)
+        b.Position=v(-.25,0,0)
+        local j=Instance.new("SpringConstraint",workspace)
+        j.Attachment0,j.Attachment1=a,b
+        j.LimitsEnabled,j.MinLength,j.MaxLength=true,3.65,4.24
+        j.Stiffness,j.Damping=0,0
+        q.AssemblyAngularVelocity=v(0,0,120*math.pi)
+        step()
+        -- Independent two-impact solution. Compute the second crossing
+        -- from the first impulse's new center velocity AND angular speed.
+        local pos,vel,theta,w,left=v(4,0,0),Vector3.zero,0,120*math.pi,1/60
+        local function arm(t)
+            local angle=theta+t*w
+            return v(-.25*math.cos(angle),-.25*math.sin(angle),0)
+        end
+        local function impact(t)
+            local r=arm(t)
+            pos,theta,left=pos+vel*t,theta+w*t,left-t
+            local n=(pos+r).Unit
+            local lever=r:Cross(n).Z
+            local dv=-(vel:Dot(n)+w*lever)/(1+1.5*lever^2)
+            vel,w=vel+n*dv,w+1.5*lever*dv
+        end
+        impact(math.acos((16.0625-j.MaxLength^2)/2)/w)
+        local lo,hi=0,left
+        for i=1,30 do
+            local t=(lo+hi)/2
+            if (pos+vel*t+arm(t)).Magnitude>j.MinLength then lo=t else hi=t end
+        end
+        impact(hi)
+        near(q.AssemblyLinearVelocity,vel,"second impulse")
+        near(q.AssemblyAngularVelocity,v(0,0,w),"second spin")
+        near(q.Position-p.Position,pos+vel*left,"post-compression flight")
+    "#);
+}
+
+#[test]
 fn counter_rotating_attachments_share_distance_stop_impulses() {
     run(r#"
         for _,fixed in {false,true} do
