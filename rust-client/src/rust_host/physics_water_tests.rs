@@ -1177,6 +1177,33 @@ fn distant_water_islands_preserve_rotated_shore_moments() {
 }
 
 #[test]
+fn dense_water_banks_reject_empty_sphere_corners() {
+    // All 520 faces lie inside the padded crop, even for the dry probe.
+    // The closest point on the first wedge is (3/8, 1/2, 0).
+    let mut vertices = Vec::new();
+    let mut triangles = Vec::new();
+    for i in 0..65 {
+        let base = vertices.len();
+        for [x,y,z] in [[3,4,0],[5,4,0],[5,5,0],[3,4,1],[5,4,1],[5,5,1]] {
+            vertices.push([x as f64/8., y as f64/8., (i*2+z) as f64/256.]);
+        }
+        for face in [[0,2,1],[3,4,5],[0,1,4],[0,4,3],[1,2,5],[1,5,4],[2,0,3],[2,3,5]] {
+            triangles.push(face.map(|j| base+j));
+        }
+    }
+    let (_lua,ctx,_) = tests::setup_world(vec![json!({
+        "id":"pond","class_name":"Terrain","name":"Terrain","parent":"ws","server_owned":true,
+        "properties":{"CollisionGeometry":{"kind":"triangle_mesh","material":2048,
+            "vertices":vertices,"triangles":triangles}}
+    })]);
+    let ball = |radius:f64| geometry::terrain_voxels::water::sample_bounds(
+        &ctx,"pond",[-radius;3],[radius;3],true,Some(([0.;3],radius)),None,None,None,None,None);
+    assert!(!ball(0.62).touches);
+    assert!(ball(0.625).touches);
+    assert!(ball(0.63).touches);
+}
+
+#[test]
 fn sloping_water_shell_local_buoyancy_and_sensor() {
     let (lua,ctx,_) = tests::setup_world(vec![json!({
         "id":"pond","class_name":"Terrain","name":"Terrain","parent":"ws","server_owned":true,
