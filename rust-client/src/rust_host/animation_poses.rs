@@ -156,14 +156,27 @@ fn cached_rig(
 // bone owns a separate pose; driven bones contribute to the offset.
 pub(super) fn socket_endpoint(
     ctx: &WorldRef,
+    cursor: String,
+    driving: bool,
+    visit: impl FnMut(&str, bool) -> Option<()>,
+) -> Option<String> {
+    attachment_owner(ctx, cursor, driving, false, visit)
+}
+
+fn attachment_owner(
+    ctx: &WorldRef,
     mut cursor: String,
     driving: bool,
+    allow_model: bool,
     mut visit: impl FnMut(&str, bool) -> Option<()>,
 ) -> Option<String> {
     let w = ctx.borrow();
     for _ in 0..256 {
         let class = w.nodes.class_name(&cursor)?;
-        if (driving && class == "Bone") || world::class_is_a_pub(class, "BasePart") {
+        if (driving && class == "Bone")
+            || (allow_model && world::class_is_a_pub(class, "Model"))
+            || world::class_is_a_pub(class, "BasePart")
+        {
             return Some(cursor);
         }
         if !world::class_is_a_pub(class, "Attachment") {
@@ -176,9 +189,9 @@ pub(super) fn socket_endpoint(
 }
 
 // Static mounts affect the bind frame, but aren't animated links.
-// Keep the immediate parent for model-rooted or nonstandard rigs.
+// Bones may also start at the model pivot, unlike constraint sockets.
 fn bone_parent(ctx: &WorldRef, parent: String, mut watch: impl FnMut(&str)) -> String {
-    socket_endpoint(ctx, parent.clone(), true, |node, _| {
+    attachment_owner(ctx, parent.clone(), true, true, |node, _| {
         watch(node);
         Some(())
     }).unwrap_or(parent)
