@@ -4055,6 +4055,42 @@ fn ik_look_at_aims_from_the_rotated_grip_not_its_rest_position() {
 }
 
 #[test]
+fn ik_rigid_mount_uses_current_socket_offsets_in_both_directions() {
+    let (lua, ctx) = setup();
+    lua.load(IK_RIG).exec().unwrap();
+    lua.load(r#"
+        bracket=Instance.new("Part",rig)
+        bracket.Massless=true
+        inner=Instance.new("Attachment",bracket)
+        inner.CFrame=CFrame.new(.25,0,0)
+        outer=Instance.new("Attachment",arm)
+        outer.CFrame=CFrame.new(.75,0,0)
+        mount=Instance.new("RigidConstraint",bracket)
+        mount.Attachment0=inner;mount.Attachment1=outer
+        wrist.Part0=bracket
+        wrist.C0=CFrame.new(2.5,0,0)
+        ik.Enabled=true
+    "#).exec().unwrap();
+    movement::flush_joint_poses(&lua, &ctx).unwrap();
+    for (action,len) in [
+        ("",7),
+        ("outer.CFrame=CFrame.new(1.75,0,0)",8),
+        ("mount.Attachment0=outer;mount.Attachment1=inner;inner.Position=Vector3.new(1.25,0,0)",7),
+    ] {
+        lua.load(action).exec().unwrap();
+        step(&lua, &ctx, 0.02);
+        movement::flush_joint_poses(&lua, &ctx).unwrap();
+        lua.load(format!(r#"
+            assert(ik:GetChainCount()==2,tostring(ik:GetChainCount()))
+            assert(math.abs(ik:GetChainLength()-{len})<.001,tostring(ik:GetChainLength()))
+            assert((hand.Position-goal.Position).Magnitude<.001,tostring(hand.Position))
+            assert((inner.WorldPosition-outer.WorldPosition).Magnitude<.001)
+        "#)).exec().unwrap();
+    }
+    lua.load("mount.Enabled=false;assert(ik:GetChainCount()==0)").exec().unwrap();
+}
+
+#[test]
 fn ik_folds_rotated_welds_between_motors_and_at_chain_root() {
     let (lua, ctx) = setup();
     lua.load(IK_RIG).exec().unwrap();
