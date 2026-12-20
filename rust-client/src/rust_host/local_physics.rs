@@ -121,10 +121,10 @@ pub(crate) fn owned_support_patch(a:&geometry::PosedPrimitive,b:&geometry::Posed
     (depth<=0.05 && face.area>0.).then_some((face.normal,face.area,face.point))
 }
 
-pub(crate) fn owned_overlap(a:&geometry::PosedPrimitive,b:&geometry::PosedPrimitive)
-    -> Option<([f64;3],f64)> {
+pub(crate) fn owned_primitive_contact(a:&geometry::PosedPrimitive,b:&geometry::PosedPrimitive)
+    -> Option<([f64;3],f64,f64)> {
     let (face,depth) = round::member_contact(a,b,[0.;3])?;
-    Some((face.normal,depth))
+    Some((face.normal,depth,face.area))
 }
 
 pub(crate) use geometry::assembly_inertia::{primitive_center,unit_primitive,unit_tensor};
