@@ -312,6 +312,12 @@ struct State {
 
 type StateRef = Rc<RefCell<State>>;
 
+pub(super) fn cache_bytes(lua: &Lua) -> usize {
+    // Reading Stats must not initialize the HTTP agent.
+    let Some(state) = lua.app_data_ref::<StateRef>() else { return 0 };
+    state.try_borrow().map_or(0, |s| s.cache.storage_bytes())
+}
+
 /// A closed task will never poll its token again. Keep only a numeric
 /// thread key so the lookup cannot keep a suspended Luau stack alive.
 pub(super) fn cancel_waiter(lua: &Lua, owner: usize) {
@@ -629,6 +635,28 @@ mod deadline_tests {
             assert_eq!(poll(&lua, token, (0,0))?[1], Value::Boolean(true));
         }
         assert!(state.borrow().cache.get(&request).is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn http_cache_stats_track_shared_replies_and_invalidation() -> mlua::Result<()> {
+        let (lua, _ctx) = crate::rust_host::editable_tests::setup()?;
+        let bytes = || lua.load("return stats():GetMemoryUsageMbForTag('HttpCache')*1048576").eval::<usize>();
+        let initialized = lua.app_data_ref::<StateRef>().is_some();
+        assert_eq!(bytes()?, 0);
+        assert_eq!(lua.app_data_ref::<StateRef>().is_some(), initialized);
+        let state = state(&lua);
+        let reply = Arc::new(serde_json::json!({"data":["x".repeat(16384)]}));
+        let insert = |id| state.borrow_mut().cache.insert(Request::Thumbnail(id, "head".into()), reply.clone());
+        insert(71);
+        let first = bytes()?;
+        assert!(first >= 16384);
+        insert(72);
+        assert!(bytes()? < first + 16384);
+        clear_appearance(&lua, 71);
+        assert!(bytes()? >= 16384);
+        clear_appearance(&lua, 72);
+        assert!(bytes()? < 16384);
         Ok(())
     }
 

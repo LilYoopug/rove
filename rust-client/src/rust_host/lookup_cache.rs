@@ -33,6 +33,26 @@ fn estimate(row: &Json) -> usize {
     std::mem::size_of::<Json>() + extra
 }
 impl Cache {
+    // Measure retained buffers, not the conservative admission estimate.
+    // Multiple request variants can refer to the same reply.
+    pub(super) fn storage_bytes(&self) -> usize {
+        let mut seen = std::collections::HashSet::new();
+        let mut bytes = self.rows.capacity() * std::mem::size_of::<(Request, Entry)>();
+        for (key, entry) in &self.rows {
+            bytes += match key {
+                Request::Get(url) | Request::Thumbnail(_, url) | Request::Avatar(_, url)
+                | Request::Outfit(_, url) => url.capacity(),
+                Request::PostJson(url, body) => url.capacity() + body.capacity(),
+                Request::Users(ids) => ids.capacity() * std::mem::size_of::<i64>(),
+                _ => 0,
+            };
+            if seen.insert(Arc::as_ptr(&entry.value)) {
+                bytes += std::mem::size_of::<Json>() + crate::json_bounds::nested_storage(&entry.value);
+            }
+        }
+        bytes
+    }
+
     pub(super) fn get(&self, q: &Request) -> Option<Arc<Json>> {
         self.rows.get(q).map(|r| r.value.clone())
     }

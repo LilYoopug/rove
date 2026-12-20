@@ -730,6 +730,8 @@ fn stats_memory_for_tag(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) ->
         Some("Sounds") => super::playback::sound_bytes(lua),
         Some("GraphicsTexture") => ctx.borrow().assets.texture_bytes(),
         Some("GraphicsMeshParts") => ctx.borrow().assets.mesh_bytes(),
+        Some("GeometryCSG") => ctx.borrow().assets.csg_bytes(),
+        Some("HttpCache") => super::web_lookup::cache_bytes(lua),
         Some("BaseParts") => super::frame_phases::local_physics::storage_bytes(lua, ctx).0,
         Some("PhysicsCollision") => super::frame_phases::local_physics::storage_bytes(lua, ctx).1,
         _ => 0,
