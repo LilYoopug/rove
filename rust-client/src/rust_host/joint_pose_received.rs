@@ -127,7 +127,7 @@ pub(crate) fn received(
     let mut speeds = HashMap::<String, [Option<&'static str>; 2]>::new();
     let mut rewired = HashSet::new();
     let mut reranked = previous.old_endpoints;
-    let mut reparented = HashSet::new();
+    let mut changed_paths = HashSet::new();
     let mut sockets = HashSet::new();
     let mut created = Vec::new();
     let mut topology = false;
@@ -141,9 +141,6 @@ pub(crate) fn received(
             .unwrap_or("");
         match action["kind"].as_str().unwrap_or("") {
             "create" => {
-                if ctx.borrow().nodes.class_name(id).is_some_and(crate::rust_host::joint_graph::rigid_class) {
-                    rewired.insert(id.to_owned());
-                }
                 // Orphans received earlier, or children created in this batch, may hang
                 // under it: the whole subtree must be leaves.
                 if !(action
@@ -152,6 +149,9 @@ pub(crate) fn received(
                     .is_some_and(crate::rust_host::joint_graph::leaf_class)
                     && crate::rust_host::joint_graph::leaf_instance(&ctx.borrow(), id))
                 {
+                    // A late endpoint, attachment or ancestor can activate a
+                    // previously received joint without a write to that joint.
+                    changed_paths.insert(id.to_owned());
                     topology = true;
                 }
                 created.push(id.to_owned());
@@ -215,7 +215,7 @@ pub(crate) fn received(
                             && (ctx.borrow().nodes.class_name(id).is_none()
                                 || crate::rust_host::joint_graph::leaf_instance(&ctx.borrow(), id)))
                     {
-                        if key == "Parent" { reparented.insert(id.to_owned()); }
+                        if key == "Parent" { changed_paths.insert(id.to_owned()); }
                         topology = true;
                     }
                 }
@@ -223,10 +223,10 @@ pub(crate) fn received(
             _ => {}
         }
     }
-    if !reparented.is_empty() {
+    if !changed_paths.is_empty() {
         let graph = Graph::build(ctx, Scope::Rigid)?;
-        graph.add_socket_targets(ctx, &reparented, &mut rewired);
-        for id in &reparented {
+        graph.add_socket_targets(ctx, &changed_paths, &mut rewired);
+        for id in &changed_paths {
             graph.visit_parent_joints(ctx, id, |edge| {
                 if edge.active { rewired.insert(edge.id.clone()); }
             });

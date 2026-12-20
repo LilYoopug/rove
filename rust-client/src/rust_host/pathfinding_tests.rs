@@ -3138,6 +3138,33 @@ fn received_free_assembly() -> mlua::Result<(Lua, WorldRef)> {
 }
 
 #[test]
+fn received_late_weld_endpoint_refreshes_existing_branch() -> mlua::Result<()> {
+    let (lua, world) = received_free_assembly()?;
+    super::world::apply_delta_with_lua(&lua, &world, &json!({
+        "version":1,"delta":true,"sequence":3,"actions":[
+            {"kind":"set","sequence":2,"id":"w1","fields":{"Part1Internal":{"$ref":"late"}}},
+            {"kind":"set","sequence":3,"id":"Panel","fields":{
+                "AssemblyLinearVelocity":{"$vector3":[9,0,0]},"AssemblyAngularVelocity":{"$vector3":[0,3,0]}}}
+        ]
+    }), None)?;
+    lua.load("assert(workspace.Trim.AssemblyLinearVelocity.X == 9)").exec()?;
+    super::world::apply_delta_with_lua(&lua, &world, &json!({
+        "version":1,"delta":true,"sequence":4,"actions":[
+            {"kind":"create","sequence":4,"node":{"id":"late","name":"Late","class_name":"Part",
+                "parent":"ws","received_creation_complete":true,"properties":{
+                    "Anchored":false,"Massless":false,"RootPriority":100,"Mass":1,"Shape":1,"Material":256,
+                    "Size":{"$vector3":[2,2,2]},"CFrame":{"$cframe":{"position":[0,4,0],"rotation_id":2}},
+                    "AssemblyLinearVelocity":{"$vector3":[7,0,0]},"AssemblyAngularVelocity":{"$vector3":[0,2,0]}}}}
+        ]
+    }), None)?;
+    lua.load(r#"
+        assert(workspace.Trim.AssemblyRootPart == workspace.Late)
+        assert(workspace.Trim.AssemblyLinearVelocity.X == 7)
+        assert(workspace.Trim.AssemblyAngularVelocity.Y == 2)
+    "#).exec()
+}
+
+#[test]
 fn received_socket_moves_refresh_inherited_motion() -> mlua::Result<()> {
     let (lua, world) = received_free_assembly()?;
     let socket = |id: &str, parent: &str| json!({
@@ -3162,6 +3189,8 @@ fn received_socket_moves_refresh_inherited_motion() -> mlua::Result<()> {
     for (edit, root, motion) in [
         (json!({"kind":"set","sequence":8,"id":"a","fields":{"Parent":{"$ref":"Other"}}}), "Other", (0,5,0,3)),
         (json!({"kind":"destroy","sequence":9,"id":"a"}), "Panel", (9,0,3,0)),
+        (json!({"kind":"set","sequence":10,"id":"link","fields":{"Attachment0":{"$ref":"late"}}}), "Panel", (9,0,3,0)),
+        (json!({"kind":"create","sequence":11,"node":socket("late","Base")}), "Base", (6,0,2,0)),
     ] {
         super::world::apply_delta_with_lua(&lua, &world, &json!({
             "version":1,"delta":true,"sequence":edit["sequence"],"actions":[edit]
