@@ -5569,8 +5569,8 @@ fn run_simulation(
                 let refresh_deck = walking && !settings.jump
                     && st.active_humanoids.get(&hid).is_some_and(|c| c.grounded
                         && (c.loose_support.is_some() || (scene.dynamic.len() > 1 && c.fixed_support.is_some()))
-                        && !floor_edits.as_ref().is_some_and(|edits| edits.unchanged(ctx, root_set, c, root_part)))
-                    && stale_floor_sample(&st, ctx, &hid, root_part);
+                        && floor_edits.as_ref().and_then(|edits| edits.stale(ctx, root_set, c, root_part))
+                            .unwrap_or_else(|| stale_floor_sample(&st, ctx, &hid, root_part)));
                 let ctrl = st.active_humanoids.entry(hid.clone()).or_default();
                 if ctrl.floor_world.as_deref() != Some(world_root_id)
                     || (ctrl.sampled_floor && ctrl.sample_position != root_pos.map(|x| x as f32))
@@ -9762,27 +9762,27 @@ fn emit_humanoid_state_change(
     humanoid_state::emit(lua, ctx, hid, old, next)
 }
 
-// Negative filter for many walkers. Scan the union of their edit windows
-// once. Keep only scene indices; callbacks, structural changes and possible
-// hits fall back to the per-rider check with its exact cursor. The caller
+// Scan the union of walkers' edit windows once. Compare the last support
+// write against each rider's own cursor. Callbacks, structural changes
+// and root edits fall back to the per-rider check. The caller
 // independently checks position, clearance, slope and world membership.
 struct FloorEdits {
     epoch: u64,
     headers: u64,
     start: (u64, u64),
-    changed: HashSet<usize, foldhash::fast::RandomState>,
+    changed: HashMap<usize, u64, foldhash::fast::RandomState>,
 }
 
 impl FloorEdits {
     fn collect(ctx: &world::WorldRef, parts: &RootSet, cursors: impl Iterator<Item = (u64, u64)>) -> Option<Self> {
         let start = cursors.min()?;
         let w = ctx.borrow();
-        let mut changed = HashSet::default();
+        let mut changed = HashMap::default();
         let mut global = false;
-        let known = w.nodes.physics_changes_with_pose_since(start, |id, pose| {
+        let known = w.nodes.physics_changes_with_position_since(start, |id, pose, position| {
             if global { return; }
             if let Some(&index) = parts.get(id) {
-                changed.insert(index);
+                changed.insert(index, position);
             } else if !pose && matches!(w.nodes.class_name(id),
                 Some("NoCollisionConstraint" | "Workspace" | "WorldModel") | None)
             {
@@ -9793,13 +9793,17 @@ impl FloorEdits {
         Some(Self { epoch: w.nodes.epoch(), headers: w.nodes.header_epoch(), start, changed })
     }
 
-    fn unchanged(&self, ctx: &world::WorldRef, parts: &RootSet, ctrl: &HumanoidController, root: &str) -> bool {
-        ctrl.sampled_floor && ctrl.support_header_epoch == self.headers
-            && ctrl.support_cursor.0 == self.start.0 && ctrl.support_cursor.1 >= self.start.1
-            && ctx.borrow().nodes.epoch() == self.epoch
-            && parts.get(root).is_some_and(|i| !self.changed.contains(i))
-            && ctrl.loose_support.as_ref().or(ctrl.fixed_support.as_ref())
-                .and_then(|id| parts.get(id)).is_some_and(|i| !self.changed.contains(i))
+    fn stale(&self, ctx: &world::WorldRef, parts: &RootSet, ctrl: &HumanoidController, root: &str) -> Option<bool> {
+        let (journal, cursor) = ctrl.support_cursor;
+        if !ctrl.sampled_floor || ctrl.support_header_epoch != self.headers
+            || journal != self.start.0 || cursor < self.start.1 || ctx.borrow().nodes.epoch() != self.epoch
+        {
+            return None;
+        }
+        let edited = |i| self.changed.get(i).is_some_and(|&position| position >= cursor);
+        if edited(parts.get(root)?) { return None; }
+        let support = ctrl.loose_support.as_ref().or(ctrl.fixed_support.as_ref())?;
+        Some(edited(parts.get(support)?))
     }
 }
 
@@ -12036,6 +12040,64 @@ mod tests {
     use std::time::{Duration, Instant};
 
     #[test]
+    #[ignore = "manual floor edit timing comparison"]
+    fn profile_floor_edit_checks() {
+        let ids: Vec<_> = (0..320).map(|i| format!("part{i}")).collect();
+        let nodes = ids.iter().map(|id| json!({
+            "id":id,"class_name":"Part","parent":"ws",
+            "properties":{"CFrame":{"$cframe":{"position":[0,3,0],"rotation":IDENTITY_ROT}}}
+        })).collect();
+        let (_lua, ctx, _sched) = setup_world(nodes);
+        let parts: RootSet = ids.iter().map(String::as_str).chain(["floor"]).enumerate()
+            .map(|(i, id)| (Arc::from(id), i)).collect();
+        let mut st = LocalPhysicsState::default();
+        let walkers: Vec<_> = (0..64).map(|i| (format!("h{i}"), &ids[i])).collect();
+        for (id, _) in &walkers {
+            st.active_humanoids.insert(id.clone(), HumanoidController {
+                sampled_floor: true, grounded: true, sample_position: [0.,3.,0.],
+                floor_world: Some(Arc::from("ws")), fixed_support: Some(Arc::from("floor")),
+                support_cursor: ctx.borrow().nodes.sync_cursor(),
+                support_header_epoch: ctx.borrow().nodes.header_epoch(),
+                ..Default::default()
+            });
+        }
+        for (edits, floor_changed) in [(0,false), (256,false), (256,true)] {
+            let cursor = ctx.borrow().nodes.sync_cursor();
+            for ctrl in st.active_humanoids.values_mut() { ctrl.support_cursor = cursor; }
+            for id in &ids[64..64+edits] {
+                ctx.borrow_mut().nodes.pose_data_mut(id).unwrap().local_revision += 1;
+            }
+            if floor_changed {
+                ctx.borrow_mut().nodes.pose_data_mut("floor").unwrap().local_revision += 1;
+            }
+            for n in [4, 16, 64] {
+                let group = &walkers[..n];
+                let time = |batch: bool| {
+                    let mut samples = [0; 7];
+                    for sample in &mut samples {
+                        let start = Instant::now();
+                        for _ in 0..10 {
+                            let index = batch.then(|| FloorEdits::collect(&ctx, &parts,
+                                group.iter().map(|(id, _)| st.active_humanoids[id].support_cursor))).flatten();
+                            for (id, root) in group {
+                                let ctrl = &st.active_humanoids[id];
+                                let dirty = index.as_ref().and_then(|b| b.stale(&ctx, &parts, ctrl, root))
+                                    .unwrap_or_else(|| stale_floor_sample(&st, &ctx, id, root));
+                                assert_eq!(std::hint::black_box(dirty), floor_changed);
+                            }
+                        }
+                        *sample = start.elapsed().as_nanos()/10;
+                    }
+                    samples.sort_unstable();
+                    samples[3]
+                };
+                eprintln!("walkers={n} unrelated={edits} floor_changed={floor_changed} direct={}ns batch={}ns",
+                    time(false), time(true));
+            }
+        }
+    }
+
+    #[test]
     fn floor_edit_batch_skips_clean_samples_but_not_later_writes() {
         let (_, ctx, _sched) = setup_world(vec![
             json!({"id":"rider","class_name":"Part","parent":"ws"}),
@@ -12055,12 +12117,14 @@ mod tests {
         };
         edit("other");
         let batch = FloorEdits::collect(&ctx, &parts, [ctrl.support_cursor].into_iter()).unwrap();
-        assert!(batch.unchanged(&ctx, &parts, &ctrl, "rider"));
-        assert!(!batch.unchanged(&ctx, &parts, &ctrl, "other"));
+        assert_eq!(batch.stale(&ctx, &parts, &ctrl, "rider"), Some(false));
+        assert_eq!(batch.stale(&ctx, &parts, &ctrl, "other"), None);
         edit("floor");
-        assert!(!batch.unchanged(&ctx, &parts, &ctrl, "rider"));
-        let next = FloorEdits::collect(&ctx, &parts, [ctrl.support_cursor].into_iter()).unwrap();
-        assert!(!next.unchanged(&ctx, &parts, &ctrl, "rider"));
+        assert_eq!(batch.stale(&ctx, &parts, &ctrl, "rider"), None);
+        let later = HumanoidController { support_cursor: ctx.borrow().nodes.sync_cursor(), ..ctrl.clone() };
+        let next = FloorEdits::collect(&ctx, &parts, [later.support_cursor, ctrl.support_cursor].into_iter()).unwrap();
+        assert_eq!(next.stale(&ctx, &parts, &ctrl, "rider"), Some(true));
+        assert_eq!(next.stale(&ctx, &parts, &later, "rider"), Some(false));
     }
 
     #[test]
