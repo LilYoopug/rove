@@ -399,6 +399,47 @@ fn check_imported_rotation(end_y: f32, end_w: f32, angle: f64) {
 }
 
 #[test]
+fn imported_marker_edits_stay_on_the_matching_motion_tick() {
+    use base64::Engine;
+    let mut marker = vec![2,0,0,0,1,0,0,0];
+    marker.extend(b"beat\0");
+    for word in [1u32,1,601] { marker.extend(word.to_le_bytes()); }
+    let mut motion = vec![2,0,0,0,2,0,0,0];
+    for value in [0f32,1.] {
+        motion.extend([0,0]);
+        motion.extend(value.to_le_bytes());
+        motion.extend([0;8]);
+    }
+    for word in [1u32,2,0,601] { motion.extend(word.to_le_bytes()); }
+    let encode = base64::engine::general_purpose::STANDARD;
+    let xml = format!(r#"<roblox version="4"><Item class="CurveAnimation" referent="a">
+        <Item class="MarkerCurve" referent="b"><Properties><string name="Name">Cue</string>
+        <BinaryString name="ValuesAndTimes">{}</BinaryString></Properties></Item>
+        <Item class="Folder" referent="c"><Properties><string name="Name">Root</string></Properties>
+        <Item class="Vector3Curve" referent="d"><Properties><string name="Name">Position</string></Properties>
+        <Item class="FloatCurve" referent="e"><Properties><string name="Name">X</string>
+        <BinaryString name="ValuesAndTimes">{}</BinaryString></Properties></Item></Item></Item>
+        </Item></roblox>"#, encode.encode(marker), encode.encode(motion));
+    let (clip,_)=animation_codec::decode_packed(xml.as_bytes()).unwrap();
+    let (lua,ctx,scheduler)=setup();
+    start(&lua,&scheduler,r#"
+        local provider=game:GetService("AnimationClipProvider")
+        local copy=provider:GetAnimationClipAsync("asset")
+        local cue=copy.Cue
+        local result=cue:InsertMarkerAtTime(cue:GetMarkerAtIndex(1).Time,"edited")
+        assert(not result[1] and cue.Length==1)
+        local id=provider:RegisterAnimationClip(copy)
+        local frames=game:GetService("KeyframeSequenceProvider"):GetKeyframeSequenceAsync(id):GetKeyframes()
+        assert(#frames==2,tostring(#frames))
+        assert(frames[2].Root.CFrame.X==1 and frames[2].Cue.Value=="edited")
+        completed=true
+    "#);
+    complete(&lua,clip);
+    finish(&lua,&ctx,&scheduler);
+    assert!(lua.globals().get::<bool>("completed").unwrap());
+}
+
+#[test]
 fn imported_marker_curves_drive_track_events_and_editable_keys() {
     use base64::Engine;
     let mut bytes = vec![2,0,0,0, 2,0,0,0];

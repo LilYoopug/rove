@@ -513,7 +513,7 @@ pub(in crate::rust_host) fn animation_frames(
                     return Err(err("curve animation exceeds preview limits"));
                 }
                 for event in events.iter().filter(|e| e.time >= 0.) {
-                    markers.push((event.time as f64, json!({"name":node.name,"value":event.value})));
+                    markers.push((event.time, json!({"name":node.name,"value":event.value})));
                 }
             }
         }
