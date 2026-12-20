@@ -683,7 +683,7 @@ fn universe_send_getter(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Opt
     yielding_getter(lua, ctx, id, "SendUniverseChatMessageAsync", false)
 }
 /// Defaults for missing configuration. Never override settings from the place.
-fn chat_property(
+pub(super) fn chat_property(
     lua: &Lua,
     ctx: &WorldRef,
     id: &str,
