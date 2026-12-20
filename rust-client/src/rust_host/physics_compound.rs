@@ -139,6 +139,9 @@ pub(super) struct Shapes {
 #[derive(Clone, Copy)]
 pub(super) struct Landing {
     pub shared_fall: bool,
+    // Zero for center, then the four floor corners. Keep the winning
+    // endpoint probe distinct from the earlier swept impact point.
+    pub probe: u8,
     pub bounds: Aabb3,
     pub member: usize,
     pub depth: f64,
@@ -631,7 +634,7 @@ impl Shapes {
             let pose = precise::piece(deck, p.index);
             let kind = ShapeKind::of("Part", Some(pose.shape));
             let Some(c) = Collider::new(kind, pose.position, pose.rotation, pose.size, false) else { continue };
-            for (x,z) in std::iter::once((0.,0.)).chain(crate::humanoid_motion::floor_corners(half)) {
+            for (ray, (x,z)) in std::iter::once((0.,0.)).chain(crate::humanoid_motion::floor_corners(half)).enumerate() {
                 let offset = [x,0.,z];
                 let (time, point, n) = if bend != 0. {
                     let origin = add3(sub3(end, travel), offset);
@@ -661,7 +664,7 @@ impl Shapes {
                     time < old.time || (time == old.time && depth > old.depth)) {
                     let mut bounds = p.bounds;
                     bounds.max[1] = end[1] + depth;
-                    best = Some(Landing { bounds, member: p.index, depth, time, point, normal: n, shared_fall });
+                    best = Some(Landing { bounds, member: p.index, depth, time, point, normal: n, shared_fall, probe: ray as u8 });
                 }
                 // A valid center support takes precedence on this piece.
                 // Otherwise the first corner in probe order may be downhill

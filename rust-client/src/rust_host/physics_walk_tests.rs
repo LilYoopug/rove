@@ -4867,6 +4867,36 @@ fn fast_belt_stops_at_a_thin_wall_without_reporting_idle() {
 }
 
 #[test]
+fn loose_turntable_carries_the_supporting_corner_after_pair_solves() {
+    for side in [-1, 1] {
+        run(&format!(r#"
+            local offset=v({side}*.9,0,.45)
+            local deck=block(offset.X,1,offset.Z,.55,2,.55)
+            deck.CustomPhysicalProperties=PhysicalProperties.new(100,0,0,100,1)
+            deck.Anchored=false
+            deck.AssemblyAngularVelocity=v(0,3,0)
+            root.CFrame=CFrame.new(0,5,0)
+            h:Move(Vector3.zero,false)
+            local horizontal=v(1,0,1)
+            for i=1,4 do
+                steps(1)
+                assert(h.FloorMaterial~=Enum.Material.Air,"lost support")
+                local point=root.Position+offset-v(0,3,0)
+                local base=deck:GetVelocityAtPosition(point)
+                local sampled=root.AssemblyLinearVelocity-h:GetRelativeVelocityAtFloor()
+                assert(((sampled-base)*horizontal).Magnitude<.02,tostring(sampled).." vs "..tostring(base))
+            end
+            assert(math.abs(deck.AssemblyAngularVelocity.Y)>2)
+            local expected=deck:GetVelocityAtPosition(root.Position+offset-v(0,3,0))
+            h.Jump=true
+            steps(1)
+            assert(root.AssemblyLinearVelocity.Y>30)
+            assert(((root.AssemblyLinearVelocity-expected)*horizontal).Magnitude<.05,tostring(root.AssemblyLinearVelocity))
+        "#));
+    }
+}
+
+#[test]
 fn rotating_ledge_uses_the_supporting_corner_for_relative_speed_and_jump() {
     for anchored in [true, false] {
         run(&format!(r#"
