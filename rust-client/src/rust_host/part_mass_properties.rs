@@ -468,9 +468,9 @@ pub(crate) fn scaled_mesh_geometry(
     let volume = unscaled * (scale[0] * scale[1] * scale[2]);
     (volume.is_finite() && volume > 0.).then_some((scale, volume))
 }
-/// A Vector3 value as is (no clamping; NaN components stay NaN as None).
+/// Compact snapshots can omit the Vector3 tag on mesh geometry fields.
 fn vector3(value: &Json) -> Option<[f64; 3]> {
-    let a = value.get("$vector3")?.as_array().filter(|a| a.len() == 3)?;
+    let a = value.get("$vector3").unwrap_or(value).as_array().filter(|a| a.len() == 3)?;
     let mut out = [0.; 3];
     for (o, v) in out.iter_mut().zip(a) {
         *o = v.as_f64()?;
