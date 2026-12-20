@@ -958,6 +958,53 @@ fn firesignal_from_root_runs_actor_vm_connections() {
     assert_eq!((once.as_str(), wait.as_str()), ("OK", "OK"));
 }
 
+/// Run with --ignored --nocapture under /usr/bin/time for CPU and peak RSS.
+#[test]
+#[ignore]
+fn bench_actor_peer_writes() {
+    let (lua, world, pool) = setup();
+    lua.load(r#"
+        for i = 1, 16 do
+            local actor = Instance.new("Actor")
+            actor.Name = "Writer" .. i
+            actor.Parent = workspace
+            local target = Instance.new("Folder")
+            target.Name = "Output" .. i
+            target.Parent = workspace
+            run_on_actor(actor, [[
+                local target = ...
+                local n = 0
+                local payload = string.rep("a", 1024)
+                game:GetService("RunService").Heartbeat:Connect(function()
+                    n += 1
+                    for k = 1, 32 do target:SetAttribute("K"..k, payload..n) end
+                end)
+            ]], target)
+        end
+    "#).exec().unwrap();
+    let pump = || {
+        world.borrow_mut().effects.clear();
+        step(&lua, &world, &pool, Duration::from_secs(2)).unwrap();
+        assert_eq!(root_mutation_count(&world), 16 * 32);
+    };
+    pump();
+    let started = Instant::now();
+    for _ in 0..12 { pump(); }
+    eprintln!("16 writers x 32 attributes: {:.2} ms/step", started.elapsed().as_secs_f64()*1000./12.);
+    let runtime = runtime_ref(&lua).unwrap();
+    let state = runtime.borrow();
+    assert_eq!(state.actors.len(), 16);
+    for vm in state.actors.values() {
+        vm.borrow().lua.load(r#"
+            local expected = string.rep("a", 1024) .. "13"
+            for i = 1, 16 do
+                local target = workspace["Output"..i]
+                for k = 1, 32 do assert(target:GetAttribute("K"..k) == expected) end
+            end
+        "#).exec().unwrap();
+    }
+}
+
 /// Run with `--ignored --nocapture`: heap per Actor VM and per-step cost of
 /// keeping Actor VMs in sync with a busy root world.
 #[test]
