@@ -395,6 +395,24 @@ fn graph_text_combines_defaults_and_runtime_strings_with_bounded_growth() {
 }
 
 #[test]
+fn graph_noise_matches_luau_at_cell_edges_and_runtime_coordinates() {
+    let lua = Lua::new();
+    let defaults = serde_json::Map::from_iter([("X".into(), json!(0.))]);
+    let params = lua.create_table().unwrap();
+    for expression in ["math.noise(X)", "math.noise(X,-2.75)", "math.noise(X,nil,.125)",
+        "math.noise(X,.2345,X/3)", "math.noise(math.modf(X))"] {
+        let expected = lua.load(format!("local X=...; return {expression}")).into_function().unwrap();
+        let formula = Formula::parse(expression, &defaults).unwrap();
+        for x in [-1234567.875, -256.25, -1.00001, -0.75, 0., 0.125, 0.99999, 1., 255.875, 1e8+0.25] {
+            params.set("X", x).unwrap();
+            assert_eq!(formula.evaluate(Some(&params)), Some(expected.call::<f64>(x).unwrap()), "{expression} at {x}");
+        }
+    }
+    assert!(Formula::parse("math.noise()", &defaults).is_none());
+    assert!(Formula::parse("math.noise(nil)", &defaults).unwrap().evaluate(None).is_none());
+}
+
+#[test]
 fn graph_math_matches_luau() {
     let lua = Lua::new();
     let defaults = serde_json::Map::new();
@@ -494,6 +512,7 @@ enum Op {
     SplitMath(fn(f64) -> [f64; 2], usize),
     UnaryMath(fn(f64) -> f64),
     BinaryMath(fn(f64, f64) -> f64),
+    Noise(usize),
     Lerp,
     Map,
     Clamp,
@@ -815,6 +834,7 @@ impl Parser<'_> {
             "rad" => (1, Op::UnaryMath(f64::to_radians)),
             "atan2" => (2, Op::BinaryMath(f64::atan2)),
             "pow" => (2, Op::BinaryMath(f64::powf)),
+            "noise" if count > 0 => (count.min(3), Op::Noise(count.min(3))),
             "clamp" => (3, Op::Clamp),
             "lerp" => (3, Op::Lerp),
             "map" => (5, Op::Map),
@@ -1163,6 +1183,44 @@ impl Parser<'_> {
         }
         Some(())
     }
+}
+
+// Improved Perlin noise uses the standard permutation and a 256-cell period.
+// Quantize before finding the cell to match the embedded Luau VM.
+fn noise(point: [f32; 3]) -> f64 {
+    const P: [u8; 256] = [
+        151, 160, 137, 91, 90, 15, 131, 13, 201, 95, 96, 53, 194, 233, 7, 225,
+        140, 36, 103, 30, 69, 142, 8, 99, 37, 240, 21, 10, 23, 190, 6, 148,
+        247, 120, 234, 75, 0, 26, 197, 62, 94, 252, 219, 203, 117, 35, 11, 32,
+        57, 177, 33, 88, 237, 149, 56, 87, 174, 20, 125, 136, 171, 168, 68, 175,
+        74, 165, 71, 134, 139, 48, 27, 166, 77, 146, 158, 231, 83, 111, 229, 122,
+        60, 211, 133, 230, 220, 105, 92, 41, 55, 46, 245, 40, 244, 102, 143, 54,
+        65, 25, 63, 161, 1, 216, 80, 73, 209, 76, 132, 187, 208, 89, 18, 169,
+        200, 196, 135, 130, 116, 188, 159, 86, 164, 100, 109, 198, 173, 186, 3, 64,
+        52, 217, 226, 250, 124, 123, 5, 202, 38, 147, 118, 126, 255, 82, 85, 212,
+        207, 206, 59, 227, 47, 16, 58, 17, 182, 189, 28, 42, 223, 183, 170, 213,
+        119, 248, 152, 2, 44, 154, 163, 70, 221, 153, 101, 155, 167, 43, 172, 9,
+        129, 22, 39, 253, 19, 98, 108, 110, 79, 113, 224, 232, 178, 185, 112, 104,
+        218, 246, 97, 228, 251, 34, 242, 193, 238, 210, 144, 12, 191, 179, 162, 241,
+        81, 51, 145, 235, 249, 14, 239, 107, 49, 192, 214, 31, 181, 199, 106, 157,
+        184, 84, 204, 176, 115, 121, 50, 45, 127, 4, 150, 254, 138, 236, 205, 93,
+        222, 114, 67, 29, 24, 72, 243, 141, 128, 195, 78, 66, 215, 61, 156, 180,
+    ];
+    let cell = point.map(|x| (x.floor() % 256.) as i32);
+    let [x,y,z] = point.map(|v| v-v.floor());
+    let [u,v,w] = [x,y,z].map(|t| t*t*t*(t*(t*6.-15.)+10.));
+    let hash = |i:i32| i32::from(P[(i & 255) as usize]);
+    let mix = |a:f32,b:f32,t:f32| a + (b-a)*t;
+    let corner = |i:i32,j:i32,k:i32| {
+        let h = hash(hash(hash(cell[0]+i)+cell[1]+j)+cell[2]+k) & 15;
+        let (dx,dy,dz) = (x-i as f32, y-j as f32, z-k as f32);
+        let a = if h < 8 { dx } else { dy };
+        let b = match h { 0..=3 => dy, 12 | 14 => dx, _ => dz };
+        (if h & 1 == 0 { a } else { -a }) + (if h & 2 == 0 { b } else { -b })
+    };
+    let row = |j,k| mix(corner(0,j,k),corner(1,j,k),u);
+    let plane = |k| mix(row(0,k),row(1,k),v);
+    f64::from(mix(plane(0),plane(1),w))
 }
 
 fn split_exponent(x: f64) -> [f64; 2] {
@@ -1641,6 +1699,15 @@ impl Formula {
                         Op::BinaryMath(f) => {
                             n -= 2;
                             f(stack[n].number()?, stack[n + 1].number()?)
+                        }
+                        Op::Noise(count) => {
+                            n = n.checked_sub(*count)?;
+                            let mut point = [0.;3];
+                            for i in 0..*count {
+                                if i != 0 && matches!(stack[n+i], Nil) { continue; }
+                                point[i] = stack[n+i].number()? as f32;
+                            }
+                            noise(point)
                         }
                         Op::Lerp => {
                             n -= 3;
