@@ -628,6 +628,12 @@ pub(super) fn method_capability(class_name: &str, key: &str) -> Option<(&'static
 }
 
 fn method_capability_uncached(class_name: &str, key: &str) -> Option<(&'static str, &'static str)> {
+    // The 751 dump lists Security=None but requires PluginOrOpenCloud
+    // separately. The game client has neither an authorization broker nor
+    // that capability. Check before argument conversion, including aliases.
+    if class_name == "HttpService" && matches!(key, "RequestAccessTokenScopesAsync" | "requestAccessTokenScopesAsync") {
+        return Some(("PluginOrOpenCloud", "RequestAccessTokenScopesAsync"));
+    }
     let table = super::method_security::METHOD_SECURITY;
     let mut upper = key.to_owned();
     if let Some(first) = upper.get_mut(0..1) {

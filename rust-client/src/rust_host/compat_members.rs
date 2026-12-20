@@ -874,6 +874,10 @@ pub(super) fn client_default(class: &str, key: &str) -> Option<Json> {
             json!({"$enum":{"type":"ReplicationMode","name":"Automatic","value":0}}),
         ("Player", "FrustumStreaming") =>
             json!({"$enum":{"type":"FrustumStreamingMode","name":"Default","value":0}}),
+        // No device assessment is available for a newly constructed player.
+        // Leave it pending; never infer a verdict from other player fields.
+        ("Player", "DeviceTrustLevel") =>
+            json!({"$enum":{"type":"PlayerDeviceTrustLevel","name":"Pending","value":0}}),
         (_, "Sandboxed") => json!(false),
         ("Workspace", "LevelOfDetail" | "ModelStreamingMode" | "PrimaryPart" | "Archivable" | "archivable") =>
             world::instance_new_default("Model", key)?,

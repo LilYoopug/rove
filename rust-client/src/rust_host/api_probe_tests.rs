@@ -144,6 +144,34 @@ fn setup() -> (mlua::Lua, super::world::WorldRef, mlua::Function, mlua::Function
 }
 
 #[test]
+fn game_client_rejects_scope_requests_before_argument_conversion() {
+    let (lua, _world, _, _) = setup();
+    lua.load(r#"
+        local http = game:GetService("HttpService")
+        for _, name in {"RequestAccessTokenScopesAsync", "requestAccessTokenScopesAsync"} do
+            local request = http[name]
+            for _, arg in {false, {}} do
+                local ok, message = pcall(request, http, arg)
+                assert(not ok and string.find(tostring(message),
+                    "cannot call 'RequestAccessTokenScopesAsync' (lacking capability PluginOrOpenCloud)", 1, true), tostring(message))
+            end
+        end
+    "#).exec().unwrap();
+}
+
+#[test]
+fn player_without_device_assessment_is_pending_and_read_only() {
+    let (lua, _world, _, _) = setup();
+    lua.load(r#"
+        for _, player in {Instance.new("Player"), game.Players.Tester} do
+            assert(player.DeviceTrustLevel == Enum.PlayerDeviceTrustLevel.Pending)
+            assert(not pcall(function() player.DeviceTrustLevel = Enum.PlayerDeviceTrustLevel.Unknown end))
+            assert(player.DeviceTrustLevel == Enum.PlayerDeviceTrustLevel.Pending)
+        end
+    "#).exec().unwrap();
+}
+
+#[test]
 fn default_chat_hierarchy_routes_system_messages_and_preserves_edits() {
     let (lua, _world, _, _) = setup();
     lua.load(r#"
