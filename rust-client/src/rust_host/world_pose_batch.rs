@@ -1,30 +1,11 @@
 //! Commit an authored transform as one local transaction, before any callback.
 use super::*;
-use std::io::{self, Write};
-
 pub(crate) const EXPLICIT_PIVOT: &str = "__RoveWorldPivotSet";
 
 #[derive(Clone)]
 pub(crate) struct PoseWrite {
     pub id: String,
     pub fields: JsonMap<String, Json>,
-}
-
-struct Counter {
-    bytes: usize,
-    limit: usize,
-}
-impl Write for Counter {
-    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        self.bytes = self.bytes.saturating_add(data.len());
-        if self.bytes > self.limit {
-            return Err(io::Error::other("pose mutation budget exceeded"));
-        }
-        Ok(data.len())
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
 }
 
 pub(super) fn preserve_pivot_mode(node: &Node, properties: &mut JsonMap<String, Json>) {
@@ -373,21 +354,8 @@ fn commit_pose(
         }
         super::super::scheduler::request_preemption();
     }
-    let mut size = Counter {
-        bytes: 0,
-        limit: max_bytes,
-    };
-    // Actor journals have an aggregate 1 MiB transfer limit. Root transforms
-    // bound each batch's bytes and the pending row count; re-serializing the
-    // entire root journal here made repeated animation updates quadratic.
-    if actor {
-        if let Some(existing) = existing {
-            serde_json::to_writer(&mut size, existing)
-                .map_err(|_| error("pose mutation byte limit exceeded"))?;
-        }
-    }
-    // A cheap bound settles the batch's own size unless it is near the limit.
-    let room = max_bytes.saturating_sub(size.bytes);
+    // Only Actors have an aggregate transfer limit. Root batches are
+    // independent to avoid quadratic frame updates.
     // Cheaper still for a plain pose batch: every value was validated above
     // (a CFrame is 12 finite numbers, at most 24 characters each), so a row
     // is at most its id and key plus 1 KiB. Only the Actor command row,
@@ -398,12 +366,11 @@ fn commit_pose(
             .flat_map(|w| w.fields.keys().map(move |k| w.id.len() + k.len() + 1024))
             .fold(2usize, usize::saturating_add)
     });
-    let bounded = if quick.is_some_and(|q| q <= room) { quick } else { rows.iter().try_fold(2usize, |used, row| {
-        crate::json_bounds::upper_bound(row, room.checked_sub(used + 1)?).map(|n| used + n + 1)
-    }) };
-    if bounded.is_none_or(|used| used > room) {
-        serde_json::to_writer(&mut size, &rows)
-            .map_err(|_| error("pose mutation byte limit exceeded"))?;
+    let prior = if actor { existing.map_or(&[][..], Vec::as_slice) } else { &[] };
+    if quick.is_none_or(|q| q > max_bytes)
+        && !crate::json_bounds::appended_within(prior, &rows, max_bytes)
+    {
+        return Err(error("pose mutation byte limit exceeded"));
     }
     // No fallible operation remains before every local field is committed.
     let mut revision = world.local_revision;
@@ -645,6 +612,32 @@ mod tests {
         assert!(apply_pose_batch(&w, [write("part")], true).is_ok());
         assert!(!w.borrow().nodes["part"].local_overrides.is_empty());
     }
+    #[test]
+    fn actor_pose_append_accepts_exact_transfer_limit_and_rejects_one_more_byte() {
+        let root = setup();
+        let fork = || Rc::new(RefCell::new(root.borrow().fork_for_actor("actor")));
+        let probe = fork();
+        apply_pose_batch(&probe, [write("part")], true).unwrap();
+        let size = crate::json_bounds::encoded_len(&probe.borrow().effects["mutations"]);
+        // Prepending a string adds its quotes and one comma.
+        let limit = 1024 * 1024;
+        for extra in [0, 1] {
+            let actor = fork();
+            let padding = "x".repeat(limit - size - 3 + extra);
+            actor.borrow_mut().effects.insert("mutations".into(), json!([padding]));
+            let result = apply_pose_batch(&actor, [write("part")], true);
+            let world = actor.borrow();
+            if extra == 0 {
+                result.unwrap();
+                assert_eq!(crate::json_bounds::encoded_len(&world.effects["mutations"]), limit);
+            } else {
+                assert!(result.unwrap_err().to_string().contains("byte limit"));
+                assert_eq!(world.effects["mutations"].as_array().unwrap().len(), 1);
+                assert!(world.nodes["part"].local_overrides.is_empty());
+            }
+        }
+    }
+
     #[test]
     fn actor_aggregate_byte_limit_rejects_before_writing() {
         let root = setup();

@@ -58,19 +58,29 @@ pub(super) fn check_actor_clone_journal(
     if existing.map_or(0, Vec::len) + nodes.len() > 4096 {
         return Err(error(()));
     }
+    // Count the enclosing brackets and all separators once. Stream new
+    // records individually so large clones need only one temporary row.
+    let existing = existing.map_or(&[][..], Vec::as_slice);
     let mut budget = Budget {
-        used: 2,
+        used: 2 + (existing.len() + nodes.len()).saturating_sub(1),
         limit: 1024 * 1024,
     };
-    if let Some(rows) = existing {
-        serde_json::to_writer(&mut budget, rows).map_err(|_| error(()))?;
+    for row in existing {
+        serde_json::to_writer(&mut budget, row).map_err(|_| error(()))?;
     }
     for node in nodes {
         let row = clone_row(node,state.baseline(&node.id),curves.record(&node.id));
         serde_json::to_writer(&mut budget, &row).map_err(|_| error(()))?;
-        budget.write_all(b",").map_err(|_| error(()))?;
     }
     Ok(())
+}
+
+fn batch_fits(actor: bool, existing: Option<&Vec<Json>>, rows: &[Json]) -> bool {
+    if actor {
+        crate::json_bounds::appended_within(existing.map_or(&[], Vec::as_slice), rows, 1024 * 1024)
+    } else {
+        crate::json_bounds::array_within(rows, 8 * 1024 * 1024)
+    }
 }
 
 /// Commit all validated ApplyMesh fields together. In particular, no
@@ -91,15 +101,6 @@ pub(crate) fn commit_mesh(
     if existing.map_or(0, Vec::len) + fields.len() > if actor { 4096 } else { 16_384 } {
         return Err(error());
     }
-    let mut budget = Budget {
-        used: 0,
-        limit: if actor { 1024 * 1024 } else { 8 * 1024 * 1024 },
-    };
-    if actor {
-        if let Some(existing) = existing {
-            serde_json::to_writer(&mut budget, existing).map_err(|_| error())?;
-        }
-    }
     let mut revision = w.local_revision;
     let mut base = w.nodes.local_revision(id).unwrap_or_default();
     let mut rows = Vec::with_capacity(fields.len());
@@ -113,7 +114,9 @@ pub(crate) fn commit_mesh(
         }
         rows.push(row);
     }
-    serde_json::to_writer(&mut budget, &rows).map_err(|_| error())?;
+    if !batch_fits(actor, existing, &rows) {
+        return Err(error());
+    }
     let data = if fields.keys().all(|key| visual_part_property(key)) {
         w.nodes.visual_data_mut(id)
     } else {
@@ -176,18 +179,9 @@ pub(crate) fn apply_scale_batch(
     if rows.len() + existing.map_or(0, Vec::len) > if actor { 4096 } else { 16384 } {
         return Err(error("scale mutation row limit exceeded"));
     }
-    let mut budget = Budget {
-        used: 0,
-        limit: if actor { 1024 * 1024 } else { 8 * 1024 * 1024 },
-    };
-    if actor {
-        if let Some(existing) = existing {
-            serde_json::to_writer(&mut budget, existing)
-                .map_err(|_| error("scale mutation byte limit exceeded"))?;
-        }
+    if !batch_fits(actor, existing, &rows) {
+        return Err(error("scale mutation byte limit exceeded"));
     }
-    serde_json::to_writer(&mut budget, &rows)
-        .map_err(|_| error("scale mutation byte limit exceeded"))?;
     // No callbacks or fallible operations between the first and final write.
     let mut revision = w.local_revision;
     for write in writes {
