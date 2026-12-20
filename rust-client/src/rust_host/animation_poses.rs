@@ -724,16 +724,19 @@ pub(crate) fn prepare_pose_scale(
     lua: &Lua, ctx: &WorldRef, writes: &[world::PoseWrite],
 ) -> impl FnOnce(&Lua, &[String], f64) + use<> {
     let mut replacements = Vec::new();
+    let mut relinquished = HashSet::new();
     if let Some(store) = lua.app_data_ref::<Store>() {
         let owned = &store.animation_poses.owned;
         if !owned.is_empty() {
             for write in writes {
                 let Some(value) = write.fields.get("Transform") else { continue };
                 let Ok(i) = owned.binary_search_by(|(id, _)| id.cmp(&write.id)) else { continue };
-                if current_is(ctx, &write.id, &owned[i].1) {
-                    if let Ok(frame) = movement::cframe_from_json_lenient(value) {
-                        replacements.push((i, frame));
-                    }
+                // A script's scaled edit can coincide with our old pose.
+                // Decide ownership against the original, not the result.
+                if !current_is(ctx, &write.id, &owned[i].1) {
+                    relinquished.insert(i);
+                } else if let Ok(frame) = movement::cframe_from_json_lenient(value) {
+                    replacements.push((i, frame));
                 }
             }
         }
@@ -743,6 +746,14 @@ pub(crate) fn prepare_pose_scale(
             let state = &mut store.animation_poses;
             for (i, frame) in replacements {
                 state.owned[i].1 = frame;
+            }
+            if !relinquished.is_empty() {
+                let mut i = 0;
+                state.owned.retain(|_| {
+                    let keep = !relinquished.contains(&i);
+                    i += 1;
+                    keep
+                });
             }
             state.ik.scale(ids, ratio);
         }

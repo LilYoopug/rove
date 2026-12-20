@@ -5276,12 +5276,43 @@ fn scaling_ik_resizes_cached_rest_pose_and_refreshes_chain_length() {
     step(&lua, &ctx, 0.02);
     lua.load(r#"
         assert(math.abs(ik:GetChainLength()-7.5)<.001)
+        assert(not pcall(function() rig:ScaleTo(1e38) end))
+        assert(math.abs(ik:GetChainLength()-7.5)<.001)
+        for i=1,10 do
+            rig:ScaleTo(.7)
+            rig:ScaleTo(1.3)
+            rig:ScaleTo(1)
+        end
         rig:ScaleTo(2)
         assert(math.abs(ik:GetChainLength()-15)<.001,tostring(ik:GetChainLength()))
         ik.Enabled=false
     "#).exec().unwrap();
     step(&lua, &ctx, 0.02);
     lua.load("assert(wrist.Transform==CFrame.new(1,0,0),tostring(wrist.Transform))").exec().unwrap();
+}
+
+#[test]
+fn scaling_a_script_edit_to_the_previous_clip_value_does_not_reclaim_it() {
+    let (lua, ctx) = setup();
+    complete(&lua, "test", clip(4.));
+    lua.load("track:Play(0,1,0);track.TimePosition=1").exec().unwrap();
+    step(&lua, &ctx, 0.);
+    lua.load(r#"
+        assert(joint.Transform.X==2 and bone.Transform.X==1)
+        joint.Transform=CFrame.new(1,0,0)
+        assert(not pcall(function() rig:ScaleTo(1e38) end))
+        assert(rig:GetScale()==1 and joint.Transform.X==1 and bone.Transform.X==1)
+        rig:ScaleTo(2)
+        assert(joint.Transform.X==2)
+        rig:ScaleTo(.75)
+        rig:ScaleTo(2)
+        track:Stop(0)
+    "#).exec().unwrap();
+    step(&lua, &ctx, 0.);
+    lua.load(r#"
+        assert(joint.Transform.X==2,tostring(joint.Transform))
+        assert(bone.Transform==CFrame.identity,tostring(bone.Transform))
+    "#).exec().unwrap();
 }
 
 #[test]
