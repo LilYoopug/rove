@@ -7811,6 +7811,31 @@ fn received_weld_release_cannot_restore_loads_between_steps() {
 }
 
 #[test]
+fn transient_model_join_retires_external_constraint_readings() {
+    run(r#"
+        local q,b=body(10)
+        local line=Instance.new("LineForce",p)
+        line.Attachment0,line.Attachment1=a,b
+        line.ReactionForceEnabled=true
+        line.Magnitude=50
+        local group=Instance.new("Model")
+        local folder=Instance.new("Folder",group)
+        local weld=Instance.new("WeldConstraint",folder)
+        weld.Part0,weld.Part1=p,q
+        step()
+        near(line:GetDebugAppliedForce(0),v(50,0,0),"initial load")
+        group.Parent=workspace
+        assert(p.AssemblyRootPart==q.AssemblyRootPart,"model did not join")
+        group.Parent=nil
+        assert(p.AssemblyRootPart~=q.AssemblyRootPart,"model did not split")
+        near(line:GetDebugAppliedForce(0),Vector3.zero,"stale load")
+        near(line:GetDebugAppliedForce(1),Vector3.zero,"stale reaction")
+        step()
+        near(line:GetDebugAppliedForce(0),v(50,0,0),"fresh load")
+    "#);
+}
+
+#[test]
 fn internal_welds_retire_loads_without_erasing_direction_only_forces() {
     run(r#"
         local q,b=body(10)

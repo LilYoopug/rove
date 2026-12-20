@@ -168,6 +168,24 @@ pub(crate) fn rigid_joined(lua: &Lua, ctx: &world::WorldRef) {
     }
 }
 
+pub(crate) fn container_joined(lua: &Lua, ctx: &world::WorldRef, id: &str) {
+    let Some(state) = lua.app_data_ref::<LocalPhysicsRef>() else { return };
+    let Ok(mut st) = state.0.try_borrow_mut() else { return };
+    {
+        let w = ctx.borrow();
+        if st.loads.is_empty() || st.world_uid != w.uid || !w.has_live_children(id)
+            || w.nodes.static_class_count(joint_graph::RIGID_CLASSES) == 0
+            || joint_graph::leaf_instance(&w, id)
+        {
+            return;
+        }
+    }
+    // Capturing parent motion may have cached the detached graph. Refresh
+    // before ancestry callbacks can remove the entire subtree again.
+    joint_graph::invalidate_id(ctx, id);
+    retire_internal(ctx, &mut st);
+}
+
 // Welding endpoints can invalidate a sample without changing either
 // attachment or its parent. Remove it permanently, even on a filtered
 // step: breaking the weld later cannot restore the old reaction.
