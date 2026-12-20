@@ -48,6 +48,7 @@ pub(crate) fn before_received(
         .map(|e| (e.id.clone(), (e.a.clone().unwrap(), e.b.clone().unwrap())))
         .collect::<HashMap<_, _>>();
     let mut old_endpoints = HashSet::new();
+    let mut old_sockets = HashSet::new();
     for action in actions {
         let id = action["id"].as_str().unwrap_or("");
         let keys = keys(action);
@@ -61,6 +62,9 @@ pub(crate) fn before_received(
             {
                 if keys.contains(&"Parent") || matches!(action["kind"].as_str(), Some("destroy" | "remove")) {
                     // The row can name a folder above a joint or either part.
+                    if state::socket_change(ctx, joint, "Parent") {
+                        old_sockets.insert(joint.to_owned());
+                    }
                     graph.visit_parent_joints(ctx, joint, |edge| {
                         if edge.active {
                             old_endpoints.extend(edge.a.iter().chain(&edge.b).cloned());
@@ -98,6 +102,14 @@ pub(crate) fn before_received(
                         false
                     })
             });
+        }
+    }
+    // An attachment can disappear without moving either part or the constraint.
+    if !old_sockets.is_empty() {
+        let mut joints = HashSet::new();
+        graph.add_socket_targets(ctx, &old_sockets, &mut joints);
+        for edge in joints.iter().filter_map(|id| graph.edge(id)) {
+            old_endpoints.extend(edge.a.iter().chain(&edge.b).cloned());
         }
     }
     Ok(Registration { poses: previous, old_endpoints })
@@ -203,7 +215,7 @@ pub(crate) fn received(
                             && (ctx.borrow().nodes.class_name(id).is_none()
                                 || crate::rust_host::joint_graph::leaf_instance(&ctx.borrow(), id)))
                     {
-                        if key == "Parent" { reparented.insert(id); }
+                        if key == "Parent" { reparented.insert(id.to_owned()); }
                         topology = true;
                     }
                 }
@@ -213,7 +225,8 @@ pub(crate) fn received(
     }
     if !reparented.is_empty() {
         let graph = Graph::build(ctx, Scope::Rigid)?;
-        for id in reparented {
+        graph.add_socket_targets(ctx, &reparented, &mut rewired);
+        for id in &reparented {
             graph.visit_parent_joints(ctx, id, |edge| {
                 if edge.active { rewired.insert(edge.id.clone()); }
             });

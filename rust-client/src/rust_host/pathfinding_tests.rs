@@ -3138,6 +3138,42 @@ fn received_free_assembly() -> mlua::Result<(Lua, WorldRef)> {
 }
 
 #[test]
+fn received_socket_moves_refresh_inherited_motion() -> mlua::Result<()> {
+    let (lua, world) = received_free_assembly()?;
+    let socket = |id: &str, parent: &str| json!({
+        "id":id,"class_name":"Attachment","parent":parent,"received_creation_complete":true,
+        "properties":{"CFrame":{"$cframe":{"position":[0,0,0],"rotation_id":2}}}
+    });
+    super::world::apply_delta_with_lua(&lua, &world, &json!({
+        "version":1,"delta":true,"sequence":7,"actions":[
+            {"kind":"set","sequence":2,"id":"w1","fields":{"Enabled":false}},
+            {"kind":"create","sequence":3,"node":socket("a","Base")},
+            {"kind":"create","sequence":4,"node":socket("b","Panel")},
+            {"kind":"create","sequence":5,"node":{"id":"link","class_name":"RigidConstraint",
+                "parent":"ws","received_creation_complete":true,"properties":{
+                    "Attachment0":{"$ref":"a"},"Attachment1":{"$ref":"b"},"Enabled":true}}},
+            {"kind":"set","sequence":6,"id":"Panel","fields":{
+                "AssemblyLinearVelocity":{"$vector3":[9,0,0]},"AssemblyAngularVelocity":{"$vector3":[0,3,0]}}},
+            {"kind":"set","sequence":7,"id":"Base","fields":{
+                "AssemblyLinearVelocity":{"$vector3":[6,0,0]},"AssemblyAngularVelocity":{"$vector3":[0,2,0]}}}
+        ]
+    }), None)?;
+    lua.load("assert(workspace.Trim.AssemblyRootPart == workspace.Base and workspace.Trim.AssemblyLinearVelocity.X == 6)").exec()?;
+    for (edit, root, motion) in [
+        (json!({"kind":"set","sequence":8,"id":"a","fields":{"Parent":{"$ref":"Other"}}}), "Other", (0,5,0,3)),
+        (json!({"kind":"destroy","sequence":9,"id":"a"}), "Panel", (9,0,3,0)),
+    ] {
+        super::world::apply_delta_with_lua(&lua, &world, &json!({
+            "version":1,"delta":true,"sequence":edit["sequence"],"actions":[edit]
+        }), None)?;
+        assert_eq!(lua.load("return workspace.Trim.AssemblyRootPart.Name").eval::<String>()?, root);
+        assert_eq!(lua.load("local t = workspace.Trim; local v, w = t.AssemblyLinearVelocity, t.AssemblyAngularVelocity; return v.X, v.Y, w.Y, w.Z")
+            .eval::<(i32,i32,i32,i32)>()?, motion, "{edit}");
+    }
+    Ok(())
+}
+
+#[test]
 fn received_weld_container_moves_refresh_both_sides_of_the_split() -> mlua::Result<()> {
     let (lua, world) = received_free_assembly()?;
     super::world::apply_delta_with_lua(&lua, &world, &json!({
