@@ -5396,6 +5396,63 @@ fn sampled_floor_follows_support_folder_out_of_workspace_between_steps() {
 }
 
 #[test]
+fn floor_exclusion_follows_its_container_between_worlds() {
+    for (speed, frames) in [(9, 3), (0, 90)] {
+        run(&format!(r#"
+        local room=Instance.new("WorldModel",workspace)
+        local folder=Instance.new("Folder",room)
+        local belt=block(0,19.5,0,40,1,12)
+        belt.Material=Enum.Material.Slate
+        belt.AssemblyLinearVelocity=v({speed},0,0)
+        root.CFrame=CFrame.new(0,23,0)
+        h:Move(Vector3.zero,false)
+        local rule=Instance.new("NoCollisionConstraint",folder)
+        rule.Part0,rule.Part1=root,belt
+        steps({frames})
+        assert(h.FloorMaterial==Enum.Material.Slate)
+        folder.Parent=workspace
+        assert(h.FloorMaterial==Enum.Material.Air,"entered: "..tostring(h.FloorMaterial))
+        assert((h:GetRelativeVelocityAtFloor()-root.AssemblyLinearVelocity).Magnitude<.001)
+        folder.Parent=room
+        assert(h.FloorMaterial==Enum.Material.Slate,"left: "..tostring(h.FloorMaterial))
+        assert(h:GetRelativeVelocityAtFloor().Magnitude<.001)
+        "#));
+    }
+}
+
+#[test]
+fn floor_exclusion_follows_a_weld_between_remote_rig_members() {
+    run(r#"
+        local belt=block(0,19.5,0,40,1,12)
+        belt.Material=Enum.Material.Slate
+        root.CFrame=CFrame.new(0,23,0)
+        h:Move(Vector3.zero,false)
+        local function extra(x)
+            local p=block(x,25,0,1,1,1)
+            p.Anchored=false
+            p.CanCollide=false
+            p.Massless=true
+            return p
+        end
+        local a,b=extra(2),extra(4)
+        local first=Instance.new("WeldConstraint",workspace)
+        first.Part0,first.Part1=root,a
+        local link=Instance.new("WeldConstraint",workspace)
+        link.Enabled=false
+        link.Part0,link.Part1=a,b
+        local rule=Instance.new("NoCollisionConstraint",workspace)
+        rule.Part0,rule.Part1=b,belt
+        steps(3)
+        assert(h.FloorMaterial==Enum.Material.Slate)
+        link.Enabled=true
+        assert(b.AssemblyRootPart==root)
+        assert(h.FloorMaterial==Enum.Material.Air,"joined: "..tostring(h.FloorMaterial))
+        link.Enabled=false
+        assert(h.FloorMaterial==Enum.Material.Slate,"split: "..tostring(h.FloorMaterial))
+    "#);
+}
+
+#[test]
 fn sampled_floor_tracks_welded_collision_exclusions_between_steps() {
     run(r#"
         local belt=block(0,19.5,0,40,1,12)

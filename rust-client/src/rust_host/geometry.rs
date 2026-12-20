@@ -4080,7 +4080,7 @@ pub(crate) struct SensorFilter {
     groups: Rc<GroupTable>,
 }
 
-fn sensor_exclusions(ctx: &WorldRef, root: &str, part: &str) -> mlua::Result<Vec<String>> {
+pub(crate) fn sensor_exclusions(ctx: &WorldRef, root: &str, part: &str) -> mlua::Result<Vec<String>> {
     let mut exclude = super::joint_graph::Graph::build(ctx, super::joint_graph::Scope::Rigid)?
         .connected(part, true)?;
     exclude.push(part.to_owned());
