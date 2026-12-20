@@ -426,6 +426,7 @@ mod curves {
     #[derive(Clone, Copy)]
     pub struct Key {
         pub mode: u8,
+        pub tangent_flags: u8,
         pub value: f64,
         pub left: f64,
         pub right: f64,
@@ -483,7 +484,7 @@ mod curves {
 
     /// FloatCurve.ValuesAndTimes: u32 version (2), u32 n, n keys of 14 bytes
     /// (u8 mode, u8 tangent flags, f32 value, f32 left, f32 right), then u32
-    /// version (1), u32 n, n u32 times in 1/2400 s ticks.
+    /// version (1), u32 n, n signed i32 times in 1/2400 s ticks.
     fn float_keys<Id>(node: &Node<Id>) -> Option<Vec<Key>> {
         let bytes: &[u8] = match node.props.get("ValuesAndTimes") {
             PropRef::Bin(v) => v,
@@ -553,7 +554,7 @@ mod curves {
             return None;
         }
         let n = u32_at(bytes, 4)?;
-        if n > 100_000 || bytes.len() < 16 + n * 18 {
+        if n > 100_000 || bytes.len() != 16 + n * 18 {
             return None;
         }
         let times_at = 8 + n * 14;
@@ -565,12 +566,14 @@ mod curves {
             let at = 8 + i * 14;
             let key = Key {
                 mode: *bytes.get(at)?,
+                tangent_flags: bytes[at + 1],
                 value: f32_at(bytes, at + 2)?,
                 left: f32_at(bytes, at + 6)?,
                 right: f32_at(bytes, at + 10)?,
-                time: u32_at(bytes, times_at + 8 + i * 4)? as f64 / TICKS_PER_SECOND,
+                time: u32_at(bytes, times_at + 8 + i * 4)? as i32 as f64 / TICKS_PER_SECOND,
             };
-            if !(key.value.is_finite() && key.left.is_finite() && key.right.is_finite()) {
+            if key.mode > 2 || key.tangent_flags > 3
+                || !(key.value.is_finite() && key.left.is_finite() && key.right.is_finite()) {
                 return None;
             }
             keys.push(key);
@@ -924,6 +927,8 @@ mod curves {
             .flat_map(|c| c.position.iter().chain(c.rotation.iter()))
             .chain(numbers.iter().map(|n| &n.keys))
             .flat_map(|keys| keys.iter().map(|k| k.time))
+            // Pre-roll keys affect the sample at zero, not the clip duration.
+            .filter(|&time| time >= 0.)
             .chain(channels.iter().flat_map(|c| c.quaternion.iter().map(|k| k.time)))
             .collect();
         let length = times.iter().copied().fold(markers.last().map_or(0., |m| m.0), f64::max);
@@ -1192,6 +1197,27 @@ mod tests {
         assert_eq!(numbers.len(), 1);
         assert_eq!(numbers[0]["path"], json!(["Head", "FaceControls", "JawDrop"]));
         assert_eq!(numbers[0]["value"], 0.25);
+    }
+
+    #[test]
+    fn signed_float_ticks_keep_preroll_out_of_preview_times() {
+        let mut bytes=vec![2,0,0,0,2,0,0,0];
+        for value in [0f32,2.] {
+            bytes.extend([1,1]);
+            for n in [value,1.,1.] { bytes.extend(n.to_le_bytes()); }
+        }
+        for word in [1i32,2,-2400,2400] { bytes.extend(word.to_le_bytes()); }
+        let keys=decode_float_keys(&bytes).unwrap();
+        assert_eq!(keys[0].time,-1.);
+        assert_eq!(keys[0].tangent_flags,1);
+        let axis=InstanceBuilder::new("FloatCurve").with_name("X")
+            .with_property("ValuesAndTimes",BinaryString::from(bytes));
+        let pos=InstanceBuilder::new("Vector3Curve").with_name("Position").with_child(axis);
+        let root=InstanceBuilder::new("Folder").with_name("Root").with_child(pos);
+        let out=decode_authored(InstanceBuilder::new("CurveAnimation").with_child(root)).unwrap();
+        assert_eq!(out["length"],1.);
+        assert_eq!(out["keyframes"][0]["time"],0.);
+        assert_eq!(out["keyframes"][0]["poses"][0]["position"][0],1.);
     }
 
     #[test]

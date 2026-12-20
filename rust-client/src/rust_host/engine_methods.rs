@@ -1123,6 +1123,29 @@ fn library(lua: &Lua, ctx: &WorldRef, slot: &str, source: &str) -> Result<Table>
                     _ => (true, false),
                 })
             })?)
+        } else if slot == "Rove.Media" {
+            let weak = std::rc::Rc::downgrade(ctx);
+            Some(lua.create_function(move |lua, obj: Value| {
+                let ctx = weak.upgrade().ok_or_else(|| mlua::Error::runtime("world released"))?;
+                let id = world::instance_id_in(&obj, &ctx)
+                    .filter(|id| world::is_a(&ctx, id, "HapticEffect"))
+                    .ok_or_else(|| mlua::Error::runtime("Expected HapticEffect"))?;
+                let Some(raw) = world::stored_property(&ctx, &id, "WaveformData") else {
+                    return Ok(None);
+                };
+                let invalid = || mlua::Error::runtime("Invalid haptic waveform data");
+                let bytes = values::decode_hex(raw["$bytes_hex"].as_str().ok_or_else(invalid)?, 16 + 256*18)?;
+                let keys = animation_codec::decode_float_keys(&bytes).ok_or_else(invalid)?;
+                let out = lua.create_table_with_capacity(keys.len(), 0)?;
+                for k in keys {
+                    out.raw_push(lua.create_userdata(super::sequences::FloatCurveKey {
+                        time: k.time, value: k.value, interpolation: k.mode.into(),
+                        left: (k.tangent_flags & 1 != 0).then_some(k.left),
+                        right: (k.tangent_flags & 2 != 0 && k.mode == 2).then_some(k.right),
+                    })?)?;
+                }
+                Ok(Some(out))
+            })?)
         } else if slot == "Rove.InterfaceInput" {
             Some(interaction::touch_factory(lua, ctx)?)
         } else if slot == "Rove.AnimatedImages" {
