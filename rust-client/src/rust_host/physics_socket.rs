@@ -334,17 +334,23 @@ impl Socket {
                     let tangent = cross3(col0(&a.frame()),axis);
                     Self::owned_stop(&mut a,&mut b,tangent,0.,AngularStop::Locked,0.);
                 } else if max<std::f64::consts::PI && angle>=max-1e-7 {
-                    Self::owned_stop(&mut a,&mut b,axis,(angle-max).max(0.),AngularStop::Upper,self.restitution);
+                    let error = (angle-max).max(0.);
+                    if self.universal {
+                        let impulse = universal_rebound(&a.frame(), &b.frame(), axis,
+                            sub3(b.spin, a.spin), self.restitution,
+                            |n| add3(a.response(n), b.response(n)));
+                        if let Some(j) = impulse {
+                            a.spin = add3(a.spin, a.response(j));
+                            b.spin = sub3(b.spin, b.response(j));
+                        }
+                        owned_turn(&mut a, &mut b, axis, error);
+                    } else {
+                        Self::owned_stop(&mut a,&mut b,axis,error,AngularStop::Upper,self.restitution);
+                    }
                 }
                 if self.universal && angle > max {
                     if let Some((n, error)) = universal_twist(&a.frame(), &b.frame()) {
-                        // Split the pose correction without damping free twist.
-                        let ia = dot3(n, a.response(n));
-                        let ib = dot3(n, b.response(n));
-                        if ia + ib > 0. {
-                            a.turn(n, error * ia / (ia + ib));
-                            b.turn(n, -error * ib / (ia + ib));
-                        }
+                        owned_turn(&mut a, &mut b, n, error);
                     }
                     let (n, error) = universal_bend(&a.frame(), &b.frame(), sub3(b.spin, a.spin));
                     Self::owned_stop(&mut a, &mut b, n, error, AngularStop::Locked, 0.);
@@ -606,6 +612,20 @@ impl Socket {
             if max < std::f64::consts::PI && angle >= max - 1e-7 {
                 if max == 0. {
                     Self::lock_swing(mc, bodies, axis, angle, col0);
+                } else if self.universal {
+                    let ids = [mc.ep0.body(), mc.ep1.body()];
+                    let impulse = universal_rebound(&r0, &r1, axis, sub3(w1, w0), self.restitution,
+                        |n| ids.into_iter().flatten().fold([0.; 3], |sum, i| add3(sum, bodies[i].spin(n))));
+                    if let Some(j) = impulse {
+                        for (id, sign) in ids.into_iter().zip([1., -1.]) {
+                            if let Some(i) = id {
+                                bodies[i].ang_vel = add3(bodies[i].ang_vel, bodies[i].spin(scale3(j, sign)));
+                            }
+                        }
+                    }
+                    if angle > max {
+                        Self::rotate(mc, bodies, axis, angle - max, 0.);
+                    }
                 } else {
                     Self::limit(mc, bodies, axis, (angle - max).max(0.), self.restitution);
                 }
@@ -740,6 +760,34 @@ impl Socket {
     }
 }
 
+fn owned_turn(a: &mut End, b: &mut End, n: [f64; 3], error: f64) {
+    if error.abs() < 1e-12 { return; }
+    let ia = dot3(n, a.response(n));
+    let ib = dot3(n, b.response(n));
+    if ia + ib > 0. {
+        a.turn(n, error * ia / (ia + ib));
+        b.turn(n, -error * ib / (ia + ib));
+    }
+}
+
+// The bend row already removed locked spin. Cancel the component of the
+// cone impulse that would reintroduce it, using both bodies' inertia.
+fn universal_rebound(
+    a: &[f64; 9], b: &[f64; 9], normal: [f64; 3], relative: [f64; 3],
+    restitution: f64, response: impl Fn([f64; 3]) -> [f64; 3],
+) -> Option<[f64; 3]> {
+    let speed = dot3(normal, relative);
+    if speed <= 1e-12 { return None; }
+    let locked = cross3(col1(a), col1(b));
+    let lock_response = response(locked);
+    let weight = dot3(locked, lock_response);
+    if weight <= 0. { return None; }
+    let direction = sub3(normal, scale3(locked, dot3(normal, lock_response) / weight));
+    let inverse = dot3(direction, response(direction));
+    if inverse <= weight * 1e-12 { return None; }
+    Some(scale3(direction, (1. + restitution) * speed / inverse))
+}
+
 // Restore perpendicularity by twisting around the second primary axis.
 // This leaves the corrected tilt unchanged even when both bodies move.
 fn universal_twist(a: &[f64; 9], b: &[f64; 9]) -> Option<([f64; 3], f64)> {
@@ -771,6 +819,34 @@ fn perpendicular(mc: &MechanicalConstraintSpec, bodies: &mut [SimulatedAssembly]
     let (_, b, _, wb, ..) = eval_endpoint(&mc.ep1, bodies);
     let (axis, error) = universal_bend(&a, &b, sub3(wb, wa));
     Socket::correct(mc, bodies, axis, error, None);
+}
+
+#[test]
+fn universal_owned_oblique_rebound_preserves_locked_axis() {
+    let s = std::f64::consts::FRAC_1_SQRT_2;
+    let rotation = [-0.5, s, 0.5, s, 0., s, 0.5, s, -0.5];
+    let (normal, angle) = swing(&IDENTITY_ROT, &rotation);
+    let locked = cross3(col1(&IDENTITY_ROT), col1(&rotation));
+    for reverse in [false, true] {
+        for bounce in [0., 0.5, 1.] {
+            let incoming = [0., -2., 0.];
+            let mut body = PartFrame {
+                id: 1, position: [0.; 3], linear: [0.; 3], angular: incoming, rotation,
+            };
+            let inertia = JointInertia { diagonal: [1., 2., 3.], wedge: None };
+            let fixed = End::fixed([0.; 3], IDENTITY_ROT, [0.; 3], [0.; 3]);
+            let moving = End::moving(&mut body, 1., inertia, [0.; 3], IDENTITY_ROT);
+            let (a, b) = if reverse { (moving, fixed) } else { (fixed, moving) };
+            let joint = Socket {
+                universal: true, cone: Some(angle), restitution: bounce, ..Socket::pin_only()
+            };
+            joint.solve_owned(a, b, 1. / 60., None);
+            let residual = dot3(locked, body.angular);
+            let rate_error = dot3(normal, body.angular) + bounce * dot3(normal, incoming);
+            assert!(residual.abs() < 1e-8 && rate_error.abs() < 1e-8,
+                "reverse={reverse} bounce={bounce} locked={residual} error={rate_error}");
+        }
+    }
 }
 
 #[test]
