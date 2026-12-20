@@ -6446,19 +6446,19 @@ pub(super) fn part_angle_rotation(value: &Json, key: &str) -> mlua::Result<[f64;
     Ok(orthonormal_rotation(rotation))
 }
 
-fn mass_world_center(ctx: &WorldRef, id: &str) -> mlua::Result<[f64; 3]> {
+fn mass_relative_center(ctx: &WorldRef, id: &str, origin:[f64;3]) -> mlua::Result<[f64; 3]> {
     let local = mass_local_center(ctx, id)?;
     let frame = mass_frame(ctx, id, local != [0.; 3])?;
     Ok([
-        frame.position[0]
+        (frame.position[0]-origin[0])
             + frame.rotation[0] * local[0]
             + frame.rotation[1] * local[1]
             + frame.rotation[2] * local[2],
-        frame.position[1]
+        (frame.position[1]-origin[1])
             + frame.rotation[3] * local[0]
             + frame.rotation[4] * local[1]
             + frame.rotation[5] * local[2],
-        frame.position[2]
+        (frame.position[2]-origin[2])
             + frame.rotation[6] * local[0]
             + frame.rotation[7] * local[1]
             + frame.rotation[8] * local[2],
@@ -6638,55 +6638,84 @@ pub(super) fn query_mass(
 pub(super) fn mass_value_for_members(
     ctx: &WorldRef, id: &str, key: &str, members: &[String],
 ) -> mlua::Result<Json> {
-    let is_center = key == "AssemblyCenterOfMass";
-    if let Ok(value) = world::get_property(ctx, id, key) {
-        if !value.is_null() && !mass_assembly_authored(ctx, id, members, is_center)
-            && mass_assembly_report_current(ctx, id, members, key)? {
-            return validate_assembly_report(value, is_center);
-        }
+    if key=="AssemblyCenterOfMass" {
+        return Ok(json!({"$vector3":assembly_relative_center(ctx,id,members,[0.;3])?}));
     }
-    // No mass weighting or root choice is needed for a single rigid part.
-    if is_center && members.is_empty() {
-        return Ok(json!({"$vector3":mass_world_center(ctx, id)?}));
+    if let Some(value) = current_mass_report(ctx,id,key,members,false)? {
+        return Ok(value);
     }
     for part in members.iter().map(String::as_str).chain(std::iter::once(id)) {
         if part_mass_properties::anchored(ctx, part)? {
-            if is_center {
-                return Ok(json!({"$vector3":mass_world_center(ctx, part)?}));
-            }
             return Ok(json!({"$number":"inf"}));
         }
     }
     let mut total = 0.;
     let mut total32 = 0f32;
-    let mut weighted = [0.; 3];
-    for_each_mass_contributor(ctx, id, members, None, |part| {
-        let mass = part_mass_properties::read(ctx, part)?;
+    for_each_mass_contributor(ctx,id,members,None,|part| {
+        let mass = part_mass_properties::read(ctx,part)?;
         total += mass;
-        if is_center {
-            let center = mass_world_center(ctx, part)?;
-            for axis in 0..3 {
-                weighted[axis] += mass * center[axis];
-            }
-        } else {
-            // Roblox sums the float32 part masses at float32 precision.
-            total32 += mass as f32;
-        }
+        total32 += mass as f32;
         Ok(())
     })?;
     if !total.is_finite() || total <= 0. || total > f32::MAX as f64 || !total32.is_finite() {
         return Err(err("assembly mass exceeds finite range"));
     }
-    if !is_center {
-        return Ok(json!(total32 as f64));
+    Ok(json!(total32 as f64))
+}
+
+// Compute point minus center without rounding a small local centroid into
+// a large world coordinate. Keep the usual report and root precedence.
+fn assembly_lever_arm(ctx:&WorldRef, id:&str, members:&[String], point:[f64;3]) -> mlua::Result<[f64;3]> {
+    Ok(assembly_relative_center(ctx,id,members,point)?.map(|v| -v))
+}
+
+fn current_mass_report(
+    ctx: &WorldRef, id: &str, key: &str, members: &[String], is_center:bool,
+) -> mlua::Result<Option<Json>> {
+    if let Ok(value) = world::get_property(ctx, id, key) {
+        if !value.is_null() && !mass_assembly_authored(ctx, id, members, is_center)
+            && mass_assembly_report_current(ctx, id, members, key)? {
+            return validate_assembly_report(value, is_center).map(Some);
+        }
     }
-    for value in &mut weighted {
+    Ok(None)
+}
+
+fn assembly_relative_center(ctx:&WorldRef,id:&str,members:&[String],origin:[f64;3]) -> mlua::Result<[f64;3]> {
+    let key = "AssemblyCenterOfMass";
+    if let Some(value) = current_mass_report(ctx,id,key,members,true)? {
+        return Ok(sub3(part_velocity::motion_vector(&value,key)?,origin));
+    }
+    // No mass weighting or root choice is needed for a single rigid part.
+    if members.is_empty() {
+        return mass_relative_center(ctx,id,origin);
+    }
+    for part in members.iter().map(String::as_str).chain(std::iter::once(id)) {
+        if part_mass_properties::anchored(ctx, part)? {
+            return mass_relative_center(ctx,part,origin);
+        }
+    }
+    let mut total = 0.;
+    let mut weighted = [0.; 3];
+    for_each_mass_contributor(ctx, id, members, None, |part| {
+        let mass = part_mass_properties::read(ctx, part)?;
+        total += mass;
+        let center = mass_relative_center(ctx, part, origin)?;
+        for axis in 0..3 {
+            weighted[axis] += mass * center[axis];
+        }
+        Ok(())
+    })?;
+    if !total.is_finite() || total <= 0. || total > f32::MAX as f64 {
+        return Err(err("assembly mass exceeds finite range"));
+    }
+    for (value,offset) in weighted.iter_mut().zip(origin) {
         *value /= total;
-        if !value.is_finite() || value.abs() > f32::MAX as f64 {
+        if !value.is_finite() || (*value+offset).abs() > f32::MAX as f64 {
             return Err(err("assembly center exceeds finite range"));
         }
     }
-    Ok(json!({"$vector3":weighted}))
+    Ok(weighted)
 }
 fn mass_getter(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Option<Value>> {
     if !world::is_a(ctx, id, "BasePart") {

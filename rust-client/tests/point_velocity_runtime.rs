@@ -41,6 +41,16 @@ fn props() -> Value {
     json!({"AssemblyLinearVelocity":{"$vector3":[1,2,3]},"AssemblyAngularVelocity":{"$vector3":[0,2,0]},"AssemblyCenterOfMass":{"$vector3":[10,20,30]}})
 }
 #[test]
+fn wide_lever_arm_can_still_produce_a_finite_velocity() {
+    let mut vm = fixture("Part",json!({
+        "AssemblyCenterOfMass":{"$vector3":[-3e38,0,0]},
+        "AssemblyLinearVelocity":{"$vector3":[0,0,0]},
+        "AssemblyAngularVelocity":{"$vector3":[0,0,0.25]}
+    }));
+    assert_eq!(run(&mut vm,"return math.round(workspace.Part:GetVelocityAtPosition(Vector3.new(3e38,0,0)).Y/1e37)"),json!([15.]));
+}
+
+#[test]
 fn received_point_velocity_uses_world_offset_from_center_and_cross_product() {
     for class in ["Part", "MeshPart", "WedgePart"] {
         let mut vm = fixture(class, props());
