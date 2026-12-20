@@ -1,5 +1,5 @@
 import { AnimatePresence, motion } from "motion/react";
-import { useEffect } from "react";
+import { lazy, Suspense, useEffect } from "react";
 import { Cursor } from "./components/Cursor";
 import { Palette } from "./components/Palette";
 import { inApp, inWeb } from "./lib/ipc";
@@ -15,12 +15,12 @@ import { Monitor } from "./pages/Monitor";
 import { Play } from "./pages/Play";
 import { Servers } from "./pages/Servers";
 import { Settings } from "./pages/Settings";
-import { UiPreview } from "./pages/UiPreview";
 import { Tour } from "./tour/Tour";
 import { registerAccounts } from "./wizard-ai/agent";
 import { WizardPanel } from "./wizard-ai/WizardPanel";
 import { modKey } from "./lib/platform";
 
+const UiPreview = lazy(() => import("./pages/UiPreview").then(({ UiPreview }) => ({ default: UiPreview })));
 const PAGES = { home: Home, accounts: Accounts, play: Play, servers: Servers, execute: Execute, files: Files, monitor: Monitor, uipreview: UiPreview, settings: Settings };
 
 export function App() {
@@ -76,7 +76,7 @@ export function App() {
             exit={reduced ? { opacity: 0 } : { opacity: 0, y: -6 }}
             transition={{ duration: 0.26, ease: [0.16, 1, 0.3, 1] }}
           >
-            {settings ? <Page /> : <Boot />}
+            {settings ? <Suspense fallback={<Boot />}><Page /></Suspense> : <Boot />}
           </motion.div>
         </AnimatePresence>
       </main>

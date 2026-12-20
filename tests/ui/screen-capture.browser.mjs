@@ -22,11 +22,13 @@ try {
     const { compositeScreenCapture } = await import("./screen-capture.js");
     const world = document.createElement("canvas");
     world.width = world.height = 64;
+    world.style.cssText = "width:32px;height:32px";
+    document.body.append(world);
     const worldContext = world.getContext("2d");
     worldContext.fillStyle = "#ff0000";
     worldContext.fillRect(0, 0, 64, 64);
     const gui = document.createElement("div");
-    gui.style.cssText = "position:absolute;left:0;top:0;width:20px;height:20px;color:white";
+    gui.style.cssText = "position:absolute;left:0;top:0;width:32px;height:32px;color:white;transform:scale(.5)";
     const child = document.createElement("div");
     child.style.cssText = "width:20px;height:20px;background:#00ff00";
     gui.append(child);
@@ -40,10 +42,12 @@ try {
     context.drawImage(image, 0, 0);
     return {
       inside: [...context.getImageData(5, 5, 1, 1).data],
-      outside: [...context.getImageData(30, 30, 1, 1).data],
+      scaled: [...context.getImageData(30, 30, 1, 1).data],
+      outside: [...context.getImageData(50, 50, 1, 1).data],
     };
   });
   assert.deepEqual(pixels.inside, [0, 255, 0, 255]);
+  assert.deepEqual(pixels.scaled, [0, 255, 0, 255]);
   assert.deepEqual(pixels.outside, [255, 0, 0, 255]);
   console.log("Browser screen capture: world and GUI pixels passed.");
 } finally {

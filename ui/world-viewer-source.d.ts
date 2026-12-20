@@ -21,6 +21,7 @@ export function mount(
   container: HTMLElement,
   options?: {
     forceSoftware?: boolean;
+    immutableFrames?: boolean;
     onBackendChange?: (backend: string) => void;
     loadAsset?: ((kind: string, reference: string) => Promise<unknown>) | null;
   },
