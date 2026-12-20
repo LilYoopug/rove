@@ -331,11 +331,7 @@ pub(crate) fn merge_actor_journal_traced(
     if journal.len() > MAX_ROWS {
         return Err(error("Actor shadow journal exceeds the 4096 row limit"));
     }
-    if serde_json::to_vec(journal)
-        .map_err(mlua::Error::external)?
-        .len()
-        > MAX_JOURNAL_BYTES
-    {
+    if !crate::json_bounds::array_within(journal, MAX_JOURNAL_BYTES) {
         return Err(error("Actor shadow journal exceeds the 1 MiB limit"));
     }
     let mut report = MergeReport::default();

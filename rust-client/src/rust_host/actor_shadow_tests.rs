@@ -54,6 +54,33 @@ fn actor_journal(actor_world: &WorldRef) -> Vec<Json> {
         .unwrap_or_default()
 }
 
+#[test]
+fn actor_journal_limit_counts_escaped_bytes_before_applying_any_row() {
+    let (lua, root, actor_lua, actor) = setup_worlds();
+    let before = mutation_rows(&root);
+    actor_lua
+        .load("workspace.Part.Anchored = true; workspace.Part.Transparency = 0.5")
+        .exec()
+        .unwrap();
+    let mut rows = actor_journal(&actor);
+    assert_eq!(rows.len(), 2);
+    rows[1]["padding"] = json!("🙂\n\"\\");
+    let extra = MAX_JOURNAL_BYTES - serde_json::to_vec(&rows).unwrap().len();
+    rows[1]["padding"] = json!(format!("🙂\n\"\\{}", "x".repeat(extra + 1)));
+    let err = merge_actor_journal(&lua, &root, &actor, "worker", &rows).unwrap_err();
+    assert!(err.to_string().contains("1 MiB limit"));
+    assert_eq!(mutation_rows(&root), before);
+    lua.load("assert(not workspace.Part.Anchored)").exec().unwrap();
+    if let Json::String(padding) = &mut rows[1]["padding"] {
+        padding.pop();
+    }
+    let report = merge_actor_journal(&lua, &root, &actor, "worker", &rows).unwrap();
+    assert_eq!(report.applied, 2);
+    lua.load("assert(workspace.Part.Transparency == 0.5 and workspace.Part.Anchored)")
+        .exec()
+        .unwrap();
+}
+
 fn actor_instance(lua: &Lua, world: &WorldRef, id: &str) -> AnyUserData {
     match world::instance(lua, world, id).unwrap() {
         Value::UserData(value) => value,

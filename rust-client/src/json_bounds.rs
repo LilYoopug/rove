@@ -40,7 +40,14 @@ pub(crate) fn serialized_len(value: &impl serde::Serialize) -> serde_json::Resul
     Ok(count.0)
 }
 
-fn exact_within(value: &Value, limit: usize) -> bool {
+/// Count brackets and separators without constructing an owned JSON array.
+pub(crate) fn array_within(values: &[Value], limit: usize) -> bool {
+    let mut used = values.len().saturating_sub(1) + 2;
+    (used <= limit && values.iter().all(|v| bound(v, &mut used, limit)))
+        || exact_within(values, limit)
+}
+
+pub(crate) fn exact_within<T: serde::Serialize + ?Sized>(value: &T, limit: usize) -> bool {
     struct Counter {
         used: usize,
         limit: usize,
