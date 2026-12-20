@@ -2008,6 +2008,51 @@ fn split_apart_yields_and_returns_independent_meshes() -> Result<()> {
 }
 
 #[test]
+fn workspace_joint_selection_is_atomic_scoped_and_plugin_only() -> Result<()> {
+    let (lua, _world) = setup()?;
+    let sched = scheduler_for(&lua)?;
+    let scenario = lua.load(r#"
+        setthreadidentity(5)
+        local function pair(parent, x)
+            local a,b=Instance.new("Part",parent),Instance.new("Part",parent)
+            a.Size,b.Size=p(2,2,2),p(2,2,2)
+            a.Position,b.Position=p(x,0,0),p(x+2,0,0)
+            a.RightSurface=Enum.SurfaceType.Weld
+            return a,b
+        end
+        local model=Instance.new("Model",workspace)
+        local folder=Instance.new("Folder",model)
+        local a,b=pair(folder,0)
+        local c,d=pair(workspace,10)
+        local e,f=pair(Instance.new("WorldModel",model),20)
+        workspace:MakeJoints({})
+        assert(#a:GetJoints()==0)
+        assert(not pcall(function() workspace:MakeJoints({model,42}) end))
+        assert(#a:GetJoints()==0)
+        workspace:MakeJoints({model,a,folder,model,e})
+        assert(#a:GetJoints()==1 and #b:GetJoints()==1)
+        assert(#c:GetJoints()==0 and #e:GetJoints()==0)
+        workspace:MakeJoints({c})
+        assert(#d:GetJoints()==1)
+        assert(not pcall(function() workspace:BreakJoints({b,false}) end))
+        assert(#a:GetJoints()==1)
+        workspace:BreakJoints({model})
+        assert(#a:GetJoints()==0 and #d:GetJoints()==1)
+        local target=c
+        setthreadidentity(2)
+        for _,name in {"MakeJoints","BreakJoints"} do
+            local ok,msg=pcall(function() workspace[name](workspace,{target}) end)
+            assert(not ok and string.find(tostring(msg),"Plugin"),tostring(msg))
+        end
+        assert(#target:GetJoints()==1)
+        checkedSelection=true
+    "#).into_function()?;
+    scheduler::enqueue(&lua, scenario, mlua::MultiValue::new())?;
+    tick(&lua, &sched);
+    lua.load("assert(checkedSelection)").exec()
+}
+
+#[test]
 fn outsider_welds_and_preservation_check_occupied_shapes() -> Result<()> {
     let (lua, _world) = setup()?;
     lua.load(r#"
