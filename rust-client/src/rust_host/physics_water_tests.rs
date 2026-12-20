@@ -1553,6 +1553,7 @@ fn mixed_pool_projected_headroom_excludes_dry_corners() {
                 "cell_size":[4,height,8],"dimensions":[1,1,1],"occupancy":[true],"materials":[2048]}}})
         ]);
         // The bank z=x+3 clears the disk and yawed square but cuts their bounds.
+        lua.globals().set("full_column",height==10.).unwrap();
         lua.load(r#"
             local assets=game:GetService("AssetService")
             local m=assets:CreateEditableMesh()
@@ -1567,6 +1568,16 @@ fn mixed_pool_projected_headroom_excludes_dry_corners() {
             local weight=mesh.Mass*workspace.Gravity
             assert(math.abs(f.BuoyancyForce.Y-weight)<.01,tostring(f.BuoyancyForce.Y/weight))
             assert(f.BuoyancyTorque.Magnitude<.01,tostring(f.BuoyancyTorque))
+            local sensor=Instance.new("BuoyancySensor",mesh)
+            assert(sensor.TouchingSurface and sensor.FullySubmerged==full_column,"initial")
+            mesh.CFrame=CFrame.new(0,12,0)
+            assert(sensor.TouchingSurface and not sensor.FullySubmerged,"exposed tip")
+            assert(f.BuoyancyForce.Y<weight-.01)
+            -- Same bounding box, but the dry corner is outside the rotated hull.
+            mesh.CFrame=CFrame.new(0,12,0,0,0,-1,0,1,0,1,0,0)
+            assert(sensor.TouchingSurface and sensor.FullySubmerged==full_column,"rotated")
+            assert(math.abs(f.BuoyancyForce.Y-weight)<.01)
+            assert(f.BuoyancyTorque.Magnitude<.01)
         "#).exec().unwrap();
         let upright=[0.,-1.,0.,1.,0.,0.,0.,0.,1.];
         let c=std::f64::consts::FRAC_1_SQRT_2;
