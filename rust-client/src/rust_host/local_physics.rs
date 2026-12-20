@@ -4008,6 +4008,11 @@ fn spring_tolerance(length: f64) -> f64 {
 impl MechanicalConstraintSpec {
     fn advance_pin(&mut self, side: usize, linear: [f64; 3], h: f64,
                    bodies: &mut [SimulatedAssembly], sample: Option<&mut loads::Sample>) {
+        let carry_twist = match self.kind {
+            ConstraintKind::Hinge(_) => true,
+            ConstraintKind::Socket(socket) => socket.fixed_bearing(self, bodies).is_some(),
+            _ => false,
+        };
         let (ep, other) = if side == 0 { (&mut self.ep0, &self.ep1) } else { (&mut self.ep1, &self.ep0) };
         if let ConstraintEndpoint::Static { world_pos, world_rot, velocity, angular } = ep {
             let old_axis = col0(world_rot);
@@ -4015,8 +4020,8 @@ impl MechanicalConstraintSpec {
             *world_pos = add3(*world_pos, travel);
             // fixed_drive solved the free speed about the old axis. Carry
             // it to the new axis before projection, otherwise each turn
-            // attenuates even a constant motor speed by cos(turn).
-            if matches!(self.kind, ConstraintKind::Hinge(_)) && old_axis != col0(world_rot) {
+            // attenuates the hinge or zero-tilt socket speed by cos(turn).
+            if carry_twist && old_axis != col0(world_rot) {
                 if let Some(i) = other.body() {
                     let speed = dot3(old_axis, sub3(bodies[i].ang_vel, *angular));
                     let delta = scale3(sub3(col0(world_rot), old_axis), speed);
