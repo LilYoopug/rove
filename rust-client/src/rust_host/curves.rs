@@ -451,14 +451,15 @@ fn commit(lua: &Lua, ctx: &WorldRef, id: &str, next: Data) -> mlua::Result<()> {
     world::expand_frame_poses(ctx);
     {
         let w = ctx.borrow();
-        let rows = w.effects.get("mutations");
-        if rows.and_then(Json::as_array).map_or(0, Vec::len) >= 4096 {
+        let rows = match w.effects.get("mutations") {
+            None => &[][..],
+            Some(Json::Array(rows)) => rows.as_slice(),
+            _ => return Err(err("invalid curve mutation journal")),
+        };
+        if rows.len() >= 4096 {
             return Err(err("curve mutation journal row limit exceeded"));
         }
-        let available = (JOURNAL_BYTES - 2).checked_sub(crate::json_bounds::encoded_len(&row));
-        if available
-            .is_none_or(|limit| rows.is_some_and(|r| !crate::json_bounds::encoded_within(r, limit)))
-        {
+        if !crate::json_bounds::appended_within(rows, std::slice::from_ref(&row), JOURNAL_BYTES) {
             return Err(err("curve mutation journal byte limit exceeded"));
         }
     }
