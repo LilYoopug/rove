@@ -18,6 +18,16 @@ struct Member {
     solved: Solved,
 }
 
+impl Member {
+    fn ball_radius(&self) -> Option<f64> {
+        match self.solved.loads.primitive {
+            Some(0) => Some(0.5*self.size[0].min(self.size[1]).min(self.size[2])),
+            Some(5) if self.size[0]==self.size[1] && self.size[1]==self.size[2] => Some(self.size[0]*0.5),
+            _ => None,
+        }
+    }
+}
+
 // Without applied forces, gravity and initial velocity bound every center
 // path exactly. If even one pair could meet, retain the full solver:
 // a chain of impacts can reach outside the initial free-flight bounds.
@@ -222,7 +232,7 @@ pub(super) fn prepare(
 fn pose(m:&Member) -> PosedPrimitive {
     PosedPrimitive {
         position:m.solved.frame.position, rotation:m.solved.frame.rotation,
-        shape:m.solved.loads.primitive.unwrap_or(1), size:m.size,
+        shape:if m.ball_radius().is_some() {0} else {m.solved.loads.primitive.unwrap_or(1)}, size:m.size,
     }
 }
 
@@ -290,7 +300,8 @@ fn resting_support(members:&[Member], pairs:&[(usize,usize,(f64,f64))],
             // A weightless middle box still transmits a load from above.
             if start.linear[1].abs()>1e-9 || predicted[top].1.linear[1]>0.
                 || start.position[1]<=b.solved.frame.position[1]
-                || [start,&b.solved.frame].iter().any(|p| p.angular[0].hypot(p.angular[2])>1e-9) { continue; }
+                || [a,b].iter().any(|m| m.ball_radius().is_none() &&
+                    m.solved.frame.angular[0].hypot(m.solved.frame.angular[2])>1e-9) { continue; }
             let Some((n,_)) = pair_overlap(a,b)
                 else { continue };
             if n[1]<1.-1e-9 { continue; }
@@ -305,8 +316,9 @@ fn resting_support(members:&[Member], pairs:&[(usize,usize,(f64,f64))],
 // Accumulate the load from above before projecting each contact impulse
 // onto its friction disk. The shared impulse keeps horizontal momentum.
 fn stack_drag(members:&[Member], pairs:&[(usize,usize,(f64,f64))], predicted:&[(usize,PartFrame)],
-    supported:&[bool], dt:f64, drag:&mut [[f64;3]], pressure:&mut [f64]) {
+    supported:&[bool], dt:f64, drag:&mut [[f64;3]], pressure:&mut [f64], spin:&mut Vec<[f64;3]>) {
     drag.fill([0.;3]);
+    spin.clear();
     pressure.fill(0.);
     // A free stack needs contact forces only when the predicted motion
     // compresses it. Use relative speed so gravity and common drift cancel.
@@ -336,7 +348,14 @@ fn stack_drag(members:&[Member], pairs:&[(usize,usize,(f64,f64))], predicted:&[(
             let Some(patch) = pressure_patch(&members[i],&members[j]) else {continue};
             patch
         };
-        if n[1]>1.-1e-9 { rows.push((i,j,if area>0. {mu} else {0.},[0.;3],area)); }
+        if n[1]<=1.-1e-9 {continue;}
+        let rolling = area==0. && mu>0. && supported[i] && supported[j]
+            && [i,j].iter().any(|&k| members[k].ball_radius().is_some())
+            && [i,j].iter().all(|&k| members[k].ball_radius().is_some()
+                || (members[k].solved.loads.primitive.unwrap_or(1)==1
+                    && members[k].solved.loads.moving_mesh.is_none()));
+        if rolling && spin.is_empty() {spin.resize(members.len(),[0.;3]);}
+        rows.push((i,j,if area>0. || rolling {mu} else {0.},[0.;3],area));
     }
     if rows.is_empty() { return; }
     rows.sort_unstable_by(|a,b| members[b.0].solved.frame.position[1].total_cmp(&members[a.0].solved.frame.position[1]));
@@ -489,15 +508,37 @@ fn stack_drag(members:&[Member], pairs:&[(usize,usize,(f64,f64))], predicted:&[(
             }
             *impulse = next;
         }
-        for &mut (i,j,limit,ref mut impulse,_) in &mut rows {
-            let inv = members[i].mass.recip()+members[j].mass.recip();
+        for &mut (i,j,limit,ref mut impulse,area) in &mut rows {
+            if limit<=0. {continue;}
+            let mut inv = members[i].mass.recip()+members[j].mass.recip();
+            let mut surface = [0.;3];
+            // Both spheres receive the same sign of torque: the contact
+            // arms and the applied impulses both reverse at the lower body.
+            if area==0. {
+                for k in [i,j] {
+                    if let Some(r) = members[k].ball_radius() {
+                        inv += r*r*members[k].inverse[0];
+                        surface[0] += r*(predicted[k].1.angular[2]+spin[k][2]);
+                        surface[2] -= r*(predicted[k].1.angular[0]+spin[k][0]);
+                    }
+                }
+            }
             let mut next = *impulse;
             for k in [0,2] {
-                let slip = predicted[i].1.linear[k]+drag[i][k]-predicted[j].1.linear[k]-drag[j][k];
+                let slip = predicted[i].1.linear[k]+drag[i][k]-predicted[j].1.linear[k]-drag[j][k]+surface[k];
                 next[k] -= slip/inv;
             }
             let length = next[0].hypot(next[2]);
             if length>limit { next = next.map(|x| x*limit/length); }
+            if area==0. {
+                for k in [i,j] {
+                    if let Some(r) = members[k].ball_radius() {
+                        let gain = r*members[k].inverse[0];
+                        spin[k][0] -= gain*(next[2]-impulse[2]);
+                        spin[k][2] += gain*(next[0]-impulse[0]);
+                    }
+                }
+            }
             for k in [0,2] {
                 let delta = next[k]-impulse[k];
                 drag[i][k] += delta/members[i].mass;
@@ -513,6 +554,12 @@ fn stack_drag(members:&[Member], pairs:&[(usize,usize,(f64,f64))], predicted:&[(
         for k in [0,2] { drag[i][k] -= undo[k]+impulse[k]; }
     }
     for d in drag { for x in d { *x /= dt; } }
+    // Replay in the same local acceleration coordinates as actuator torque.
+    for (delta,m) in spin.iter_mut().zip(members) {
+        let world = *delta;
+        *delta = std::array::from_fn(|i| (0..3).map(|j|
+            m.solved.frame.rotation[j*3+i]*world[j]).sum::<f64>()/dt);
+    }
 }
 
 // Co-moving side faces have no impact speed, but unequal acceleration
@@ -751,6 +798,7 @@ fn solve(
     let mut hits = Vec::new();
     let mut supported = vec![false;members.len()];
     let mut drag = vec![[0.;3];members.len()];
+    let mut rolling = Vec::new();
     let mut pressure = vec![0.;members.len()];
     // External impulses must be visible to the joint solve before
     // enforcing relative velocities. Remove them from per-body flights
@@ -1082,7 +1130,7 @@ fn solve(
                     remaining,m.gravity,loads,path,!loads.peers.is_empty() || !scene.listeners.is_empty(),start_time)?));
             }
             resting_support(members,&pairs,&predicted,&mut supported);
-            stack_drag(members,&pairs,&predicted,&supported,remaining,&mut drag,&mut pressure);
+            stack_drag(members,&pairs,&predicted,&supported,remaining,&mut drag,&mut pressure,&mut rolling);
             side_pressure(members,&pairs,&predicted,remaining,&mut drag,&pressure);
             // Reintegrate with the weight balanced by the support force,
             // preserving lateral contacts, drives and the actual traced path.
@@ -1092,22 +1140,26 @@ fn solve(
                 if supported[i] && drag[i][1]==0. && predicted[i].1.linear[1] < -1e-9 {
                     drag[i][1] = -predicted[i].1.linear[1]/remaining;
                 }
-                if drag[i]==[0.;3] && pressure[i]==0. { continue; }
+                let turn = rolling.get(i).copied().unwrap_or_default();
+                if drag[i]==[0.;3] && pressure[i]==0. && turn==[0.;3] { continue; }
                 *failed = i;
                 let (checkpoint,end) = &mut predicted[i];
                 let Solved { frame,path,loads } = &mut m.solved;
                 path.truncate(*checkpoint);
                 let gravity = m.gravity;
                 loads.stack_pressure = pressure[i];
+                let angular = loads.local_angular;
+                loads.local_angular = std::array::from_fn(|k|angular[k]+turn[k]);
                 let acceleration = loads.acceleration;
                 loads.acceleration = std::array::from_fn(|k| acceleration[k]+drag[i][k]);
                 *end = step_in_scene(scene,view,&m.id,&m.root,frame,m.size,remaining,gravity,loads,path,true,start_time)?;
                 loads.stack_pressure = 0.;
+                loads.local_angular = angular;
                 loads.acceleration = acceleration;
             }
             let sweep = |i:usize| {
                 let m = &members[i];
-                (&m.solved.path[predicted[i].0..],m.size,m.solved.loads.primitive.unwrap_or(1),
+                (&m.solved.path[predicted[i].0..],m.size,pose(m).shape,
                     (m.solved.loads.center_offset(),m.solved.loads.mesh_tensor.as_deref()),m.solved.loads.moving_mesh.as_deref())
             };
             hits.clear();
@@ -1130,11 +1182,16 @@ fn solve(
                     if elapsed>1e-12 {
                         let gravity = m.gravity;
                         loads.stack_pressure = pressure[index];
+                        let angular = loads.local_angular;
+                        if let Some(turn) = rolling.get(index) {
+                            loads.local_angular = std::array::from_fn(|k|angular[k]+turn[k]);
+                        }
                         let acceleration = loads.acceleration;
                         loads.acceleration = std::array::from_fn(|k| acceleration[k]+drag[index][k]);
                         *frame = step_in_scene(scene,view,&m.id,&m.root,frame,m.size,elapsed,
                             gravity,loads,path,!scene.listeners.is_empty(),start_time)?;
                         loads.stack_pressure = 0.;
+                        loads.local_angular = angular;
                         loads.acceleration = acceleration;
                     }
                 }
