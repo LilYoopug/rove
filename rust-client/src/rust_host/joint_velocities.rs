@@ -288,12 +288,7 @@ fn sample(
                 let score = |index: usize| -> Option<usize> {
                     if explicit.is_some() || channel.path.len() <= 2 { return Some(0); }
                     let paths = ancestors.get_or_init(|| ancestry(ctx, graph, joints));
-                    let mut depth = 0;
-                    for (actual, requested) in paths[index].iter().zip(channel.path.iter().rev().skip(2)) {
-                        if actual != requested { return None; }
-                        depth += 1;
-                    }
-                    Some(depth)
+                    targets::branch_depth(&paths[index], &channel.path[..channel.path.len()-2])
                 };
                 let Some(best) = targets.iter().filter_map(|&i| score(i)).max() else { continue };
                 for &index in targets {

@@ -84,6 +84,23 @@ fn repeated_joint_names_follow_the_authored_branch() {
     "#).exec().unwrap();
     step(&lua,&ctx,0.1);
     lua.load("assert(a.Transform.X==0 and b.Transform.X==3)").exec().unwrap();
+    // The nearest ancestor (Hand) matches both, but neither side is
+    // Center. A partial suffix must not broadcast the channel to both.
+    let mut missing=clip(4.);
+    for frame in missing["keyframes"].as_array_mut().unwrap() {
+        frame["poses"]=json!([pose(&["Center","Hand","Finger","Tip"], 5.)]);
+    }
+    lua.load("single:Stop(0); missing=load('missing')").exec().unwrap();
+    complete(&lua,"missing",missing);
+    lua.load("missing:Play(0)").exec().unwrap();
+    step(&lua,&ctx,0.1);
+    lua.load(r#"
+        assert(a.Transform.X==0 and b.Transform.X==0,tostring(a.Transform.X)..":"..b.Transform.X)
+        assert(missing:GetTargetInstance("Tip")==nil)
+        missing:SetTargetInstance("Tip",a)
+    "#).exec().unwrap();
+    step(&lua,&ctx,0.1);
+    lua.load("assert(a.Transform.X==5 and b.Transform.X==0);missing:Stop(0)").exec().unwrap();
     let mut short=clip(4.);
     for frame in short["keyframes"].as_array_mut().unwrap() {
         frame["poses"]=json!([pose(&["Finger","Tip"], 2.)]);
@@ -3548,7 +3565,8 @@ fn facial_channels_resolve_each_authored_head_branch() {
         frame["number_poses"] = json!([
             {"path":["Left","Head","FaceControls","JawDrop"],"value":0.75,"weight":1.},
             {"path":["Right","Head","FaceControls","JawDrop"],"value":0.25,"weight":1.},
-            {"path":["Left","Head","FaceControls","JawLeft"],"value":0.5,"weight":1.}
+            {"path":["Left","Head","FaceControls","JawLeft"],"value":0.5,"weight":1.},
+            {"path":["Center","Head","FaceControls","JawRight"],"value":0.5,"weight":1.}
         ]);
     }
     complete(&lua,"test",data);
@@ -3570,6 +3588,7 @@ fn facial_channels_resolve_each_authored_head_branch() {
     lua.load(r#"
         assert(a.JawDrop==.75 and b.JawDrop==.25,tostring(a.JawDrop)..":"..b.JawDrop)
         assert(a.JawLeft==.5 and b.JawLeft==0)
+        assert(a.JawRight==0 and b.JawRight==0)
         assert(track:GetTargetInstance("FaceControls")==nil)
         left.Name,right.Name="Right","Left"
     "#).exec().unwrap();
@@ -3580,7 +3599,7 @@ fn facial_channels_resolve_each_authored_head_branch() {
         track:SetTargetInstance("FaceControls",a)
     "#).exec().unwrap();
     step(&lua,&ctx,0.);
-    lua.load("assert(a.JawDrop==.5 and b.JawDrop==0 and b.JawLeft==0)").exec().unwrap();
+    lua.load("assert(a.JawDrop==.5 and b.JawDrop==0 and b.JawLeft==0 and a.JawRight==.5)").exec().unwrap();
     let mut single = clip(2.);
     for frame in single["keyframes"].as_array_mut().unwrap() {
         frame["number_poses"] = json!([
