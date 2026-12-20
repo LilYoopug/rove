@@ -469,7 +469,8 @@ pub(super) fn sweep_steps(
     let (q, _, u, _, mb, _) = eval_endpoint(&mc.ep1, bodies);
     if ma + mb <= 0. { return 1; }
     let delta = sub3(q, p);
-    let gap = length - len3(delta);
+    let distance = len3(delta);
+    let gap = length - distance;
     let mut speed = sub3(u, v);
     // A spring can reach a stop from rest. Predict the same implicit
     // drive as the substep, including gravity in the damper velocity.
@@ -497,8 +498,12 @@ pub(super) fn sweep_steps(
     let launch_speed = len3(speed);
     let mut catch = None;
     let slack = gap > (length * 1e-5).min(1e-5);
-    let releasing = gap == 0. && dot3(delta, speed) < -1e-6 * length;
     let fixed = fixed_radius(&mc.kind).is_some();
+    // A closing launch can cross the entire diameter in one step. Split
+    // at the far stop even for a straight path with no angular travel.
+    let releasing = !fixed && !slack && dot3(delta, speed) < -1e-6 * length
+        && (gap >= 0. || rounded_stop(p, q, distance, length));
+    let delta = if releasing && gap < 0. { scale3(delta, length / distance) } else { delta };
     let passive = passive_limits(&mc.kind).is_some();
     let gravity_factor = if winch || (matches!(mc.kind, ConstraintKind::Spring { .. }) && !passive) {
         1.
@@ -524,8 +529,8 @@ pub(super) fn sweep_steps(
             let Some((time, _)) = crossing(delta, speed, length, dt) else { return 1 };
             catch = Some(time);
         }
-    } else if gap.abs() > (length * 1e-5).min(1e-5) {
-        if gap < 0. || !matches!(mc.kind, ConstraintKind::Rope { .. }) { return 1; }
+    } else if releasing || gap.abs() > (length * 1e-5).min(1e-5) {
+        if (gap < 0. && !releasing) || !matches!(mc.kind, ConstraintKind::Rope { .. }) { return 1; }
         let Some((time, _)) = crossing(delta, speed, length, dt) else { return 1 };
         catch = Some(time);
     }
