@@ -36,9 +36,47 @@ fn resolve<'a>(ctx: &WorldRef, rig: &'a Rig, id: &str, kind: Kind) -> Option<&'a
     None
 }
 
+// Shared parent links avoid materializing exponentially many paths when
+// several constraints can each be addressed by bone or by owning part.
+type Parents = [Option<usize>; 2];
+
 pub(super) struct Branches {
-    skeleton: HashMap<Rc<str>, Vec<Rc<str>>>,
-    body: HashMap<Rc<str>, Vec<Rc<str>>>,
+    roots: HashMap<Rc<str>, Parents>,
+    nodes: Vec<(String, Parents)>,
+}
+
+impl Branches {
+    fn depth<S: AsRef<str>>(&self, id: &Rc<str>, prefix: &[S]) -> Option<usize> {
+        let mut current = *self.roots.get(id)?;
+        let mut pending = Vec::<usize>::new();
+        let mut next = Vec::new();
+        let mut best = None;
+        for (depth, requested) in prefix.iter().rev().enumerate() {
+            let mut single = None;
+            for index in current.into_iter().flatten().chain(pending.drain(..)) {
+                let (name, parents) = &self.nodes[index];
+                if name != requested.as_ref() { continue; }
+                if parents == &[None, None] {
+                    best = Some(depth+1);
+                } else if single.is_none() {
+                    single = Some(*parents);
+                } else if Some(*parents) != single {
+                    next.extend(parents.iter().flatten().copied());
+                }
+            }
+            let Some(parents) = single else { return best };
+            current = parents;
+            if !next.is_empty() {
+                // Only same-named alternatives need scratch storage. Merge
+                // converging routes before following the next authored name.
+                next.sort_unstable();
+                next.dedup();
+                next.retain(|i| !current.contains(&Some(*i)));
+                std::mem::swap(&mut pending, &mut next);
+            }
+        }
+        Some(prefix.len())
+    }
 }
 
 pub(super) fn branches(
@@ -50,61 +88,38 @@ pub(super) fn branches(
 ) -> Option<Box<Branches>> {
     let repeated: HashSet<&str> = bindings.values().flat_map(|m| m.values())
         .filter(|ids| ids.len() > 1).flatten().map(|id| id.as_ref()).collect();
-    let repeated_faces = faces.values().filter(|ids| ids.len() > 1).flatten();
     if repeated.is_empty() && faces.values().all(|ids| ids.len() <= 1) { return None; }
-    // Follow actual joint endpoints, not Instance parents: motors may be
-    // stored anywhere in the model. Stop at ambiguous incoming links.
-    let incoming = |body: bool| {
-        let mut incoming = HashMap::new();
-        for (id, a, b) in &endpoints {
-            let a = if body { body_parents.get(id.as_ref()).unwrap_or(a) } else { a };
-            incoming.entry(b.as_str()).and_modify(|prev| {
-                if *prev != Some(a.as_str()) { *prev = None; }
-            }).or_insert(Some(a.as_str()));
-        }
-        incoming
-    };
-    let skeleton = incoming(false);
-    let body = (!body_parents.is_empty()).then(|| incoming(true));
     let w = ctx.borrow();
-    let mut names = HashMap::<String,Rc<str>>::new();
-    let mut branches = Branches { skeleton: HashMap::new(), body: HashMap::new() };
-    let joints = endpoints.iter().filter(|(id,_,_)| repeated.contains(id.as_ref()))
-        .map(|(id,a,_)| (id, a.as_str()));
-    let heads = repeated_faces.filter_map(|id| {
-        let node = w.nodes.get(id)?;
-        Some((id, node.parent.as_deref()?.to_owned()))
-    }).collect::<Vec<_>>();
-    // Include the immediate parent so a body alias cannot be mistaken for
-    // a bone path. Only retain a second path where the two actually differ.
-    let mut path = |a: &str, incoming: &HashMap<&str, Option<&str>>| {
-        let mut parents = Vec::new();
-        let mut current = a;
-        let mut seen = HashSet::new();
-        while parents.len() < 63 && seen.insert(current) {
-            if let Some(name) = names.get(current) {
-                parents.push(name.clone());
-            } else {
-                let Some(name) = w.nodes.header_name(current) else { break };
-                let name: Rc<str> = name.as_ref().into();
-                names.insert(current.to_owned(),name.clone());
-                parents.push(name);
-            }
-            let Some(&Some(parent)) = incoming.get(current) else { break };
-            current = parent;
-        }
-        parents
+    let mut roots = HashMap::new();
+    let mut nodes = Vec::new();
+    let mut indices = HashMap::new();
+    let mut intern = |part: &str| -> Option<usize> {
+        if let Some(&index) = indices.get(part) { return Some(index); }
+        let index = nodes.len();
+        nodes.push((w.nodes.header_name(part)?.into_owned(), [None,None]));
+        indices.insert(part.to_owned(),index);
+        Some(index)
     };
-    for (id, a) in joints.chain(heads.iter().map(|(id,head)| (*id,head.as_str()))) {
-        let parents = path(a, &skeleton);
-        if let Some(body) = &body {
-            let owner = body_parents.get(id.as_ref()).map_or(a,String::as_str);
-            let alternate = path(owner,body);
-            if alternate != parents { branches.body.insert(id.clone(),alternate); }
+    let mut incoming = HashMap::new();
+    for (id,a,b) in &endpoints {
+        let parents = [intern(a), body_parents.get(id.as_ref()).and_then(|owner| intern(owner))];
+        if repeated.contains(id.as_ref()) { roots.insert(id.clone(),parents); }
+        if let Some(child) = intern(b) {
+            incoming.entry(child).and_modify(|prev: &mut Parents| {
+                // Stop each route independently at ambiguous incoming links.
+                for i in 0..2 {
+                    if prev[i] != parents[i] { prev[i] = None; }
+                }
+            }).or_insert(parents);
         }
-        branches.skeleton.insert(id.clone(), parents);
     }
-    Some(Box::new(branches))
+    for id in faces.values().filter(|ids| ids.len()>1).flatten() {
+        if let Some(parent) = w.nodes.get(id).and_then(|n| n.parent.as_deref()) {
+            roots.insert(id.clone(),[intern(parent),None]);
+        }
+    }
+    for (child, parents) in incoming { nodes[child].1 = parents; }
+    Some(Box::new(Branches { roots, nodes }))
 }
 
 pub(super) fn joints<'a>(
@@ -137,9 +152,7 @@ pub(super) fn matching<'a, S: AsRef<str>>(
     rig: &'a Rig, candidates: &'a [Rc<str>], prefix: &'a [S],
 ) -> impl Iterator<Item=&'a Rc<str>> {
     let score = move |id: &Rc<str>| {
-        let branches = rig.branches.as_ref()?;
-        let primary = branch_depth(branches.skeleton.get(id)?, prefix);
-        primary.max(branches.body.get(id).and_then(|p| branch_depth(p,prefix)))
+        rig.branches.as_ref()?.depth(id, prefix)
     };
     // Explicit overrides are already resolved to a single target.
     let disambiguate = candidates.len() > 1 && prefix.len() > 1;
