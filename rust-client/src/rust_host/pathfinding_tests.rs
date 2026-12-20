@@ -3138,6 +3138,27 @@ fn received_free_assembly() -> mlua::Result<(Lua, WorldRef)> {
 }
 
 #[test]
+fn received_mixed_speed_fields_keep_point_motion_on_the_reporting_part() -> mlua::Result<()> {
+    let (lua, world) = received_free_assembly()?;
+    super::world::apply_delta_with_lua(&lua, &world, &json!({
+        "version":1,"delta":true,"sequence":2,"actions":[
+            {"kind":"set","sequence":2,"id":"Base","fields":{
+                "AssemblyLinearVelocity":{"$vector3":[7,0,0]},"Velocity":{"$vector3":[8,0,0]},
+                "AssemblyAngularVelocity":{"$vector3":[0,2,0]},"RotVelocity":{"$vector3":[0,4,0]}}}
+        ]
+    }), None)?;
+    lua.load(r#"
+        local root = workspace.Base
+        assert(root.Velocity.X == 8 and root.RotVelocity.Y == 4)
+        assert(root.AssemblyLinearVelocity.X == 7 and root.AssemblyAngularVelocity.Y == 2)
+        for _, part in ipairs({workspace.Panel, workspace.Trim}) do
+            assert(part.AssemblyLinearVelocity == root.AssemblyLinearVelocity, tostring(part.AssemblyLinearVelocity))
+            assert(part.AssemblyAngularVelocity == root.AssemblyAngularVelocity, tostring(part.AssemblyAngularVelocity))
+        end
+    "#).exec()
+}
+
+#[test]
 fn received_legacy_root_speed_survives_weld_refresh() -> mlua::Result<()> {
     let (lua, world) = received_free_assembly()?;
     super::world::apply_delta_with_lua(&lua, &world, &json!({
