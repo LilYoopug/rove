@@ -1264,6 +1264,38 @@ fn actor_live_collections_follow_each_root_sync_without_a_frame() {
 }
 
 #[test]
+fn actor_partial_hierarchy_journal_finishes_from_last_reported_parent() {
+    let (_, root, alua, actor) = setup_worlds();
+    world::sync_actor_fork_with_lua(&alua, &actor, &root, &[]).unwrap();
+    alua.load(r#"
+        local p = workspace.Part
+        events, parents = "", 0
+        p.AncestryChanged:Connect(function(child, parent)
+            assert(child == p)
+            events ..= parent and parent.Name or "-"
+        end)
+        p:GetPropertyChangedSignal("Parent"):Connect(function() parents += 1 end)
+    "#).exec().unwrap();
+    let queue = alua.app_data_ref::<scheduler::SchedulerRef>().unwrap().clone();
+    let move_to = |seq, id| json!({"kind":"set","sequence":seq,"id":"part","fields":{"Parent":{"$ref":id}}});
+    for (rows, count, expected, parents) in [
+        (vec![move_to(1,"worker"), move_to(2,"workspace")], 1, "workerWorkspace", 2),
+        (vec![move_to(3,"worker")], 1, "workerWorkspaceworker", 3),
+        (vec![json!({"kind":"set","sequence":4,"id":"part","fields":{"Anchored":true}}),
+            move_to(5,"workspace")], 1, "workerWorkspaceworkerWorkspace", 4),
+    ] {
+        root.borrow_mut().apply_delta(&json!({"version":1,"delta":true,
+            "sequence":rows.last().unwrap()["sequence"],"actions":rows}),None).unwrap();
+        world::sync_actor_fork_with_lua(&alua, &actor, &root, &rows[..count]).unwrap();
+        world::sync_actor_fork_with_lua(&alua, &actor, &root, &[]).unwrap();
+        let step = scheduler::step(&alua, &queue, Instant::now(), Duration::from_secs(1));
+        assert!(step.errors.is_empty(), "{:?}", step.errors);
+        assert_eq!(alua.globals().get::<String>("events").unwrap(), expected);
+        assert_eq!(alua.globals().get::<i32>("parents").unwrap(), parents);
+    }
+}
+
+#[test]
 fn actor_partial_tag_journal_reconciles_final_membership_in_order() {
     let (_, root, alua, actor) = setup_worlds();
     world::sync_actor_fork_with_lua(&alua, &actor, &root, &[]).unwrap();

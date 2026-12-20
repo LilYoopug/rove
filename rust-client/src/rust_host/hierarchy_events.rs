@@ -434,15 +434,15 @@ pub(super) fn prepare(
 /// A snapshot carries final parents, not the intermediate edits. Reuse the
 /// normal hierarchy planner, restricting the comparison to changed headers
 /// unless this is the first sync or the bounded header log has expired.
-pub(super) fn prepare_snapshot(
+pub(super) fn supplement_snapshot(
     lua: &Lua, ctx: &WorldRef, actor: &World, root: &World,
-    mark: Option<world::HeaderMark>, namespace: &str,
-) -> mlua::Result<Receipt> {
+    mark: Option<world::HeaderMark>, namespace: &str, receipt: &mut Receipt, after_rows: usize,
+) -> mlua::Result<()> {
     let observed = signals::observed_ids(lua, ctx, NAMES);
     if observed.is_empty() && !["Changed", "property:Parent"].iter().any(|key|
         !signals::observed_ids(lua, ctx, &[*key]).is_empty())
     {
-        return Ok(Receipt::default());
+        return Ok(());
     }
     let mut ids = Vec::new();
     let mut seen = HashSet::new();
@@ -463,17 +463,40 @@ pub(super) fn prepare_snapshot(
         }
     }
     let mut graph = Graph::new(actor);
+    // Start at the last reported parent, not the Actor's initial parent.
+    // Include journal IDs even if a round trip left the final headers equal.
+    let mut indices: Vec<_> = receipt.0.keys().copied().collect();
+    indices.sort_unstable();
+    for index in indices {
+        for change in &receipt.0[&index] {
+            // finish_service_move publishes a single move to the adopted
+            // root. Don't also synthesize it as a snapshot correction.
+            if change.fallback {
+                graph.set_parent(&change.id, root.nodes.live_parent(&change.id));
+                continue;
+            }
+            note(&change.id);
+            graph.set_parent(&change.id, change.new.clone());
+            if change.destroy {
+                graph.dead.insert(change.id.clone());
+            } else if !graph.live(&change.id) {
+                graph.dead.remove(&change.id);
+                graph.created.insert(change.id.clone());
+            }
+        }
+    }
     let mut changes = Vec::new();
     let mut removed = Vec::new();
     for id in ids {
         let Some(class) = root.nodes.live_class_name(&id) else {
-            if actor.nodes.is_live(&id) && !id.strip_prefix(namespace).is_some_and(|s| s.starts_with(':')) {
+            if graph.live(&id) && !id.strip_prefix(namespace).is_some_and(|s| s.starts_with(':')) {
                 removed.push(id);
             }
             continue;
         };
-        if !actor.nodes.is_live(&id) {
+        if !graph.live(&id) {
             graph.set_parent(&id, None);
+            graph.dead.remove(&id);
             graph.created.insert(id.clone());
         } else if actor.nodes.peek(&id).is_some_and(|node|
             node.class_name == class && node.local_overrides.contains_key("Parent")
@@ -498,9 +521,8 @@ pub(super) fn prepare_snapshot(
             graph.dead.insert(child);
         }
     }
-    let mut receipt = Receipt::default();
-    if !changes.is_empty() { receipt.0.insert(0, changes); }
-    Ok(receipt)
+    if !changes.is_empty() { receipt.0.insert(after_rows, changes); }
+    Ok(())
 }
 
 pub(super) fn prepare_received(
