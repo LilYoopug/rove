@@ -331,16 +331,15 @@ fn transfer(lua: &Lua, ctx: &WorldRef, mut j: Joint, dt: f64) -> mlua::Result<()
         return Ok(());
     }
     let parent = frame(ctx, &j.parent, "CFrame")?;
-    let base = movement::compose(&parent, &frame(ctx, &j.id, "C0")?);
+    let mut base = movement::compose(&parent, &frame(ctx, &j.id, "C0")?);
+    // The parent and C0 translation are common to both samples. Cancel
+    // them before adding small pose deltas, not after rounding to world
+    // coordinates. Keep C1: the rotating child offset contributes motion.
+    base.position = [0.; 3];
     let offset = movement::inverse(&frame(ctx, &j.id, "C1")?);
-    let local = |s: &mut [Contribution]| -> mlua::Result<_> {
-        Ok(movement::compose(
-            &movement::compose(&base, &blend(s)?),
-            &offset,
-        ))
-    };
-    let a = local(&mut j.samples[0])?;
-    let b = local(&mut j.samples[1])?;
+    let a = movement::compose(&base, &blend(&mut j.samples[0])?);
+    let b = movement::compose(&base, &blend(&mut j.samples[1])?);
+    // The fixed C1 rotation cancels in the relative orientation.
     let delta = movement::compose(&b, &movement::inverse(&a));
     let [x, y, z, w] = cframe::matrix_quat(delta.rotation)?;
     let sine = (x * x + y * y + z * z).sqrt();
@@ -358,7 +357,14 @@ fn transfer(lua: &Lua, ctx: &WorldRef, mut j: Joint, dt: f64) -> mlua::Result<()
         geometry::assembly_center_for_motion(ctx, &j.source).unwrap_or(parent.position);
     let inherited = cross(angular, sub(child_center, parent_center));
     let spin = cross(relative, sub(child_center, position));
-    let dv = sub(b.position, a.position);
+    // Difference the rotations before applying the socket arm. Subtracting
+    // two already-offset positions can erase a small translation entirely.
+    let mut dv = sub(b.position, a.position);
+    for (i, value) in dv.iter_mut().enumerate() {
+        for (k, arm) in offset.position.iter().enumerate() {
+            *value += (b.rotation[3*i+k] - a.rotation[3*i+k]) * arm;
+        }
+    }
     let velocity: V = std::array::from_fn(|i| linear[i] + inherited[i] + dv[i] / dt + spin[i]);
     let omega: V = std::array::from_fn(|i| angular[i] + relative[i]);
     if velocity
