@@ -261,8 +261,8 @@ impl Geometry {
     }
 
     fn cost(&self) -> usize {
+        // Shared CSG history owns its reservation independently of the mesh.
         HEADROOM
-            + self.history.as_ref().map_or(0, |h| h.bytes)
             + self.rig.cost()
             + self.vertices.len() * VERT_COST
             + self.faces.len() * FACE_COST
