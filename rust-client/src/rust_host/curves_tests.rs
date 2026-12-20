@@ -590,6 +590,51 @@ fn invalid_input_and_budget_failures_are_atomic() {
 }
 
 #[test]
+fn received_value_curve_decodes_typed_keys_and_rejects_corrupt_updates() {
+    let (lua,ctx,_)=setup();
+    let payload = |rows: &[Vec<u8>]| {
+        let mut bytes=vec![2,0,0,0,2,0,0,0];
+        for row in rows {
+            bytes.extend([1,0]);
+            bytes.extend((row.len() as u32).to_le_bytes());
+            bytes.extend(row);
+            bytes.extend([0;8]);
+        }
+        for word in [1i32,2,-2400,2400] { bytes.extend(word.to_le_bytes()); }
+        bytes
+    };
+    let vector = |x:f32| {
+        let mut row=vec![17];
+        for n in [x,2.,3.] { row.extend(n.to_le_bytes()); }
+        row
+    };
+    let bytes=payload(&[vector(0.),vector(4.)]);
+    for end in 0..bytes.len() { assert!(variant::decode_binary(&bytes[..end]).is_none()); }
+    assert!(variant::decode_binary(&payload(&[vector(1.),vec![3,1]])).is_none());
+    let wire=|bytes:&[u8]| json!({"$bytes_hex":values::hex_encode(bytes)});
+    world::apply_delta_with_lua(&lua,&ctx,&json!({"version":1,"delta":true,"sequence":1,"actions":[
+        {"kind":"create","sequence":1,"node":{"id":"v","class_name":"ValueCurve","name":"Motion",
+        "parent":"workspace","properties":{"Archivable":true,"ValuesAndTimes":wire(&bytes)},
+        "attributes":{},"attributes_known":true,"collection_tags":[],"collection_tags_known":true}}
+    ]}),None).unwrap();
+    lua.load(r#"
+        local c=workspace.Motion
+        assert(c.Length==2 and c.ValueType=="Vector3")
+        assert(c:GetValueAtTime(0)==Vector3.new(2,2,3))
+        copy=c:Clone()
+        assert(copy:GetKeys()[1].Time==-1)
+    "#).exec().unwrap();
+    let update=|seq,bytes:&[u8]| world::apply_delta_with_lua(&lua,&ctx,&json!({
+        "version":1,"delta":true,"sequence":seq,"actions":[
+        {"kind":"set","sequence":seq,"id":"v","property":"ValuesAndTimes","value":wire(bytes)}
+    ]}),None).unwrap();
+    update(2,&payload(&[vec![3,1],vec![3,0]]));
+    lua.load("assert(workspace.Motion:GetValueAtTime(0)==true and workspace.Motion:GetValueAtTime(1)==false)").exec().unwrap();
+    update(3,&bytes[..12]);
+    lua.load("assert(not pcall(function() workspace.Motion:GetKeys() end) and copy.ValueType=='Vector3')").exec().unwrap();
+}
+
+#[test]
 fn received_rotation_curve_retains_tangents_and_step_keys() {
     let (lua,ctx,_)=setup();
     let mut bytes=vec![1,0,0,0,3,0,0,0];

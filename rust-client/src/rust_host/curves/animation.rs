@@ -64,6 +64,15 @@ impl CurvePreview {
             let mut axis_kind = None;
             match class {
                 "Folder" => {}
+                "ValueCurve" => {
+                    let data = if row[3].is_null() {
+                        Data::Variant(Vec::new())
+                    } else {
+                        variant::decode_binary(&values::decode_hex(row[3].as_str()?, MAX_BYTES).ok()?)?
+                    };
+                    bytes += data.bytes();
+                    keys = Some(Arc::new(data));
+                }
                 "MarkerCurve" => {
                     let data = if row[3].is_null() {
                         Data::Marker(Vec::new())
