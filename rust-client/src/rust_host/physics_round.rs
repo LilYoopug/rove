@@ -2142,7 +2142,7 @@ pub(super) fn box_support(
     ctx: &world::WorldRef, body: &mut SimulatedAssembly, colliders: Colliders<'_>,
     surfaces: &[SurfaceProps], load: f64, patches: impl Iterator<Item = (usize, usize, f64)>,
 ) -> Option<Support> {
-    if body.horizontal_drive || body.local_mesh.is_some() || body.humanoid_id.is_some()
+    if body.local_mesh.is_some() || body.humanoid_id.is_some()
         || (body.compound() && body.inertia.is_none())
     { return None; }
     let mut points = Vec::new();
@@ -2172,6 +2172,8 @@ pub(super) fn box_support(
             body.surface
         };
         let (mu, bounce) = combine_surface_props(props, floor.surface(surfaces));
+        // A horizontal drive replaces friction, not the normal reaction.
+        let mu = if body.horizontal_drive { 0. } else { mu };
         // Restitution prescribes the separating speed at the contact,
         // not at the center. Give each patch its own normal target.
         // Compute separation relative to this belt, then return to
@@ -2219,6 +2221,15 @@ pub(super) fn box_support(
         contacts.iter().any(|c| c.2[1] != first.2[1]));
     // Equal targets can still require unequal impulses to arrest tilt.
     // Pure yaw on a uniform patch uses the shared spin braking budget.
+    if body.horizontal_drive {
+        // With the center over the footprint, normal pressure can balance
+        // an offset load without adding roll or damping steering and yaw.
+        if !balanced || tilting || contacts.iter().any(|c| c.2[1] != 0.) {
+            return None;
+        }
+        body.lin_vel[1] = 0.;
+        return Some(Support::Pivot);
+    }
     if spinning && !tilting && !split_rebound { return None; }
     if !tilting && !split_rebound && balanced {
         if travel != [0.; 3] || contacts.iter().any(|c| c.2 != [0.; 3]) { return None; }
