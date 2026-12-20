@@ -278,7 +278,56 @@ impl Socket {
             restitution:drive.limits.map_or(0.,|l|l.2),friction:0.}
     }
 
+    // An anchored hinge has just one velocity coordinate. Solving the pin
+    // and motor separately converges very slowly on long lever arms.
+    fn fixed_hinge(self, moving: &mut End, support: &End, sign: f64,
+        h: f64, motor: Option<&HingeSpin>) -> bool {
+        let arm = moving.arm();
+        if arm == [0.; 3] || moving.inv_mass <= 0. { return false; }
+        let axis = col0(&support.axes);
+        let frame = moving.frame();
+        if len3(sub3(col0(&frame), axis)) > 1e-8 { return false; }
+        let unit = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
+        let matrix = unit.map(|n| moving.response(n));
+        let Ok(moment) = geometry::assembly_inertia::solve(matrix, axis) else { return false };
+        let tangent = cross3(arm, axis);
+        let carried = add3(support.linear, cross3(arm, support.spin));
+        let inertia = dot3(axis, moment) + dot3(tangent, tangent) / moving.inv_mass;
+        let momentum = dot3(moment, sub3(moving.spin, support.spin))
+            + dot3(tangent, sub3(moving.linear, carried)) / moving.inv_mass;
+        let mut speed = sign * momentum / inertia;
+        let (a, b) = if sign > 0. { (&support.axes, &frame) } else { (&frame, &support.axes) };
+        if let Some(drive) = motor {
+            let (change, cap) = drive.request(speed, h, a, b);
+            speed += change.clamp(-cap / inertia, cap / inertia);
+        }
+        if let Some((lo, hi)) = self.twist {
+            let angle = twist(a, b);
+            if let Some(stop) = AngularStop::at(angle, lo, hi) {
+                moving.turn(axis, sign * (angle.clamp(lo, hi) - angle));
+                if stop.blocks(speed) {
+                    speed = if matches!(stop, AngularStop::Locked) { 0. } else { -self.restitution * speed };
+                }
+            }
+        }
+        moving.spin = add3(support.spin, scale3(axis, sign * speed));
+        moving.linear = add3(support.linear, cross3(moving.arm(), moving.spin));
+        true
+    }
+
     pub(super) fn solve_owned(self,mut a:End,mut b:End,h:f64,motor:Option<&HingeSpin>) {
+        if self.cone == Some(0.) && !self.universal && self.friction == 0. {
+            if a.body.is_none() && self.fixed_hinge(&mut b, &a, 1., h, motor) {
+                let shift = scale3(sub3(a.point(), b.point()), b.inv_mass.recip());
+                b.finish(shift);
+                return;
+            }
+            if b.body.is_none() && self.fixed_hinge(&mut a, &b, -1., h, motor) {
+                let shift = scale3(sub3(b.point(), a.point()), a.inv_mass.recip());
+                a.finish(shift);
+                return;
+            }
+        }
         let mut applied = 0_f64;
         let mut request = motor.map(|drive| {
             let (ra,rb) = (a.frame(),b.frame());
@@ -878,6 +927,37 @@ fn perpendicular(mc: &MechanicalConstraintSpec, bodies: &mut [SimulatedAssembly]
     let (_, b, _, wb, ..) = eval_endpoint(&mc.ep1, bodies);
     let (axis, error) = universal_bend(&a, &b, sub3(wb, wa));
     Socket::correct(mc, bodies, axis, error, None);
+}
+
+#[test]
+fn owned_offset_hinge_motor_and_rebound_share_pivot_inertia() {
+    for reverse in [false, true] {
+        let sign = if reverse { -1. } else { 1. };
+        // Unit mass and inertia with a ten-unit lever: pivot inertia is 101.
+        for (torque, incoming, expected) in [(60600., 0., 4.), (6060., 0., 1.), (0., 2., -1.)] {
+            let mut body = PartFrame {
+                id: 1, position: [0., -10., 0.], rotation: IDENTITY_ROT,
+                linear: [0., 0., -10. * sign * incoming], angular: [sign * incoming, 0., 0.],
+            };
+            let inertia = JointInertia { diagonal: [1.; 3], wedge: None };
+            let fixed = End::fixed([0.; 3], IDENTITY_ROT, [0.; 3], [0.; 3]);
+            let moving = End::moving(&mut body, 1., inertia, [0., 10., 0.], IDENTITY_ROT);
+            let (a, b) = if reverse { (moving, fixed) } else { (fixed, moving) };
+            let drive = HingeSpin::received(true, 1, |key| match key {
+                "MotorMaxTorque" => Some(json!(torque)),
+                "AngularVelocity" => Some(json!(4.)),
+                "LimitsEnabled" => Some(json!(incoming > 0.)),
+                "UpperAngle" => Some(json!(0.)),
+                "Restitution" => Some(json!(0.5)),
+                _ => None,
+            });
+            Socket::hinge(&drive).solve_owned(a, b, 1. / 60., Some(&drive));
+            let speed = sign * expected;
+            assert!(len3(sub3(body.angular, [speed, 0., 0.])) < 1e-8,
+                "reverse={reverse} torque={torque} spin={:?}", body.angular);
+            assert!(len3(sub3(body.linear, [0., 0., -10. * speed])) < 1e-8);
+        }
+    }
 }
 
 #[test]
