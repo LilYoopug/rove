@@ -3068,6 +3068,42 @@ fn received_weld_constraint_parts_read_back_and_join_the_assembly() -> mlua::Res
 }
 
 #[test]
+fn received_conveyor_member_reads_anchored_root_motion_before_first_step() -> mlua::Result<()> {
+    let part = |name: &str, x: i32, anchored: bool| json!({
+        "id":name,"name":name,"class_name":"Part","parent":"ws","received_creation_complete":true,
+        "properties":{"Anchored":anchored,"Massless":false,"RootPriority":0,
+            "Size":{"$vector3":[2,2,2]},"CFrame":{"$cframe":{"position":[x,4,0],"rotation_id":2}}}
+    });
+    let mut pin = part("Pin",0,true);
+    pin["properties"]["AssemblyLinearVelocity"] = json!({"$vector3":[5,0,0]});
+    pin["properties"]["AssemblyAngularVelocity"] = json!({"$vector3":[0,2,0]});
+    let snapshot = json!({"version":1,"sequence":1,"services":{"Workspace":"ws"},"nodes":[
+        {"id":"game","class_name":"DataModel","name":"game","parent":null},
+        {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game"},
+        pin,part("Pad",3,false),
+        {"id":"link","name":"Link","class_name":"WeldConstraint","parent":"Pin","received_creation_complete":true,
+            "properties":{"Part0Internal":{"$ref":"Pin"},"Part1Internal":{"$ref":"Pad"},"Enabled":true,
+                "CFrame0":{"$cframe":{"position":[3,0,0],"rotation_id":2}}}}
+    ]});
+    let world = Rc::new(RefCell::new(World::from_snapshot(&snapshot, None).unwrap()));
+    let lua = Lua::new();
+    let sched = Rc::new(RefCell::new(Scheduler::new()));
+    scheduler::install(&lua, &sched)?;
+    install_bindings(&lua, &world)?;
+    lua.load(r#"
+        local pin, pad = workspace.Pin, workspace.Pad
+        assert(pad.AssemblyRootPart == pin)
+        assert(pad.AssemblyLinearVelocity == Vector3.new(5,0,0))
+        assert(pad.AssemblyAngularVelocity == Vector3.new(0,2,0))
+        assert(pad:GetVelocityAtPosition(pad.Position) == Vector3.new(5,0,-6))
+        assert(pad.Velocity == pin:GetVelocityAtPosition(pad.Position))
+        pin.Link.Enabled = false
+        local ok, speed = pcall(function() return pad.AssemblyLinearVelocity end)
+        assert(not ok or speed ~= Vector3.new(5,0,0))
+    "#).exec()
+}
+
+#[test]
 fn received_free_assembly_follows_only_its_moving_root() -> mlua::Result<()> {
     let part = |name: &str, x: f64, priority: i32| json!({
         "id":name,"name":name,"class_name":"Part","parent":"ws","received_creation_complete":true,

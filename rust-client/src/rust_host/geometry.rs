@@ -6272,7 +6272,9 @@ pub(super) fn missing_member_speed(ctx: &WorldRef, id: &str, key: &str) -> Optio
     let members = mass_assembly_members(ctx, id).ok()?;
     if members.is_empty() { return None; }
     let root = mass_assembly_root(ctx, &members, id).ok()?;
-    if root == id || part_mass_properties::anchored(ctx, &root).ok()? { return None; }
+    // An anchored root can still prescribe conveyor motion. Read its
+    // reported speed without moving the geometry or caching it on the pad.
+    if root == id { return None; }
     world::get_property_from_world(&ctx.borrow(), &root, key).ok()
 }
 
