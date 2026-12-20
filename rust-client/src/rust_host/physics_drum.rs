@@ -278,6 +278,14 @@ pub(super) fn posed_contact(
             return Some((face, depth));
         }
     }
+    convex_contact(a, b, v)
+}
+
+pub(super) fn convex_contact(
+    a: &geometry::PosedPrimitive,
+    b: &geometry::PosedPrimitive,
+    v: V,
+) -> Option<(summaries::Face, f64)> {
     // Recover the contact plane for rim contacts by casting from a
     // separated pose. The target stays in its current world frame.
     let mut moving = *a;
@@ -327,7 +335,9 @@ pub(super) fn mixed_impact(
         return None;
     }
     let dir = scale3(v, 1. / speed);
-    let face = if a.shape == 2 && b.shape != 2 {
+    let face = if a.shape == 5 || b.shape == 5 {
+        None
+    } else if a.shape == 2 && b.shape != 2 {
         fixed_face(
             &precise::piece(a, 0),
             &precise::piece(b, 0),
@@ -353,7 +363,7 @@ pub(super) fn mixed_impact(
             .0
     };
     if distance <= 1e-8 {
-        let (face, _) = mixed_contact(a, b)?;
+        let (face, _) = round::contact(a, b)?;
         let at = |body: &SimulatedAssembly| {
             add3(
                 body.lin_vel,

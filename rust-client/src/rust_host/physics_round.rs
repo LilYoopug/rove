@@ -13,7 +13,7 @@ fn radius(body: &SimulatedAssembly) -> f64 {
 }
 
 pub(super) fn supported(a: &SimulatedAssembly, b: &SimulatedAssembly) -> bool {
-    a.shape <= 4 && b.shape <= 4
+    a.shape <= 5 && b.shape <= 5
 }
 
 pub(super) fn contact(
@@ -29,7 +29,7 @@ pub(super) fn contact(
     if drum::parallel(a, b) {
         return drum::contact(a, b);
     }
-    if a.shape != 0 && b.shape != 0 {
+    if a.shape != 0 && b.shape != 0 && a.shape != 5 && b.shape != 5 {
         return drum::mixed_contact(a, b);
     }
     member_contact(
@@ -45,6 +45,9 @@ pub(super) fn member_contact(
     v: [f64; 3],
 ) -> Option<(summaries::Face, f64)> {
     if a.shape != 0 && b.shape != 0 {
+        if a.shape == 5 || b.shape == 5 {
+            return drum::convex_contact(a, b, v);
+        }
         if a.shape == 2 {
             return drum::posed_contact(a, b, v, b.position);
         }
@@ -105,6 +108,27 @@ pub(super) fn surface_distance(delta: [f64; 3], rot: &[f64; 9], h: [f64; 3], sha
         return drum::distance(delta, rot, h);
     }
     let p = mul_mat_vec(&transpose_mat(rot), delta);
+    if shape == 5 {
+        let (cap, span) = geometry::part_mass_properties::capsule_dimensions(scale3(h, 2.));
+        let offset = [p[0], p[1] - p[1].clamp(-span, span), p[2]];
+        let mut radial = offset;
+        if h[0] != cap || h[2] != cap {
+            let closest = geometry::closest_primitive(offset, [h[0], cap, h[2]], 0).unwrap_or(offset);
+            if closest != offset {
+                let gap = sub3(offset, closest);
+                return (mul_mat_vec(rot, normalize3(gap)), len3(gap));
+            }
+            radial = [offset[0]/h[0], offset[1]/cap, offset[2]/h[2]];
+            let dist = len3(radial);
+            if dist > 1e-10 {
+                let grad = [radial[0]/h[0], radial[1]/cap, radial[2]/h[2]];
+                return (mul_mat_vec(rot, normalize3(grad)), (dist-1.)*dist/len3(grad));
+            }
+        }
+        let dist = len3(radial);
+        let n = if dist > 1e-10 { scale3(radial, 1./dist) } else { [1.,0.,0.] };
+        return (mul_mat_vec(rot, n), dist - cap);
+    }
     if matches!(shape, 3 | 4) {
         let (normal, gap) = geometry::wedge_distance(p, h, shape as i64);
         return (normalize3(mul_mat_vec(rot, normal)), gap);
@@ -318,7 +342,7 @@ impl Sweep {
     pub(super) fn defer_spin(&mut self, index: usize, b: &SimulatedAssembly) -> bool {
         if !b.can_collide
             || b.humanoid_id.is_some()
-            || (!b.compound() && !(1..=4).contains(&b.shape))
+            || (!b.compound() && !(1..=5).contains(&b.shape))
             || dot3(b.ang_vel, b.ang_vel) <= 1e-16
         {
             return false;
@@ -338,7 +362,7 @@ impl Sweep {
     }
 
     fn track_spin(spinning: &mut Vec<usize>, i: usize, body: &SimulatedAssembly) {
-        if (body.compound() || (1..=4).contains(&body.shape))
+        if (body.compound() || (1..=5).contains(&body.shape))
             && dot3(body.ang_vel, body.ang_vel) > 1e-16
         {
             if let Err(slot) = spinning.binary_search(&i) {
@@ -367,7 +391,7 @@ impl Sweep {
         let mut high = [f64::NEG_INFINITY; 3];
         order.iter().any(|&i| {
             let body = &bodies[i];
-            if body.humanoid_id.is_some() || (body.shape > 4 && !body.compound()) {
+            if body.humanoid_id.is_some() || (body.shape > 5 && !body.compound()) {
                 return false;
             }
             for k in 0..3 {
@@ -387,12 +411,12 @@ impl Sweep {
                             .any(|s| travel2 >= 0.25 * s.max(0.05).powi(2))
                 });
             }
-            body.shape <= 4 && travel2 >= 0.25 * radius(body).powi(2)
+            body.shape <= 5 && travel2 >= 0.25 * radius(body).powi(2)
         })
     }
 
     pub(super) fn collect(&mut self, index: usize, body: &mut SimulatedAssembly) -> bool {
-        if (body.shape > 4 && !body.compound()) || !body.can_collide || body.humanoid_id.is_some() {
+        if (body.shape > 5 && !body.compound()) || !body.can_collide || body.humanoid_id.is_some() {
             return false;
         }
         body.step_extents = if body.shape == 0 {
@@ -1623,7 +1647,7 @@ pub(super) fn swept_fixed(
                             || precise::oriented(m.shape, &mul_mat(&body.rot, &m.rel_rot)) != 1)
                 })
         } else {
-            matches!(body.shape, 0 | 2 | 3 | 4) || swept_box(body, h)
+            matches!(body.shape, 0 | 2..=5) || swept_box(body, h)
         };
     if timed {
         return true;
@@ -1714,7 +1738,7 @@ pub(super) fn advance(
         }
         if initially_straight
             && remaining > 1e-12
-            && (body.compound() || (1..=4).contains(&body.shape))
+            && (body.compound() || (1..=5).contains(&body.shape))
             && dot3(body.ang_vel, body.ang_vel) > 1e-16
         {
             // An off-center impact changed a straight cast into a rotating

@@ -1492,7 +1492,7 @@ pub(super) fn ray_primitive(
         Some((t, [n[0] / l, n[1] / l, n[2] / l]))
     }
 }
-fn closest_primitive(point: [f64; 3], half: [f64; 3], shape: i64) -> mlua::Result<[f64; 3]> {
+pub(super) fn closest_primitive(point: [f64; 3], half: [f64; 3], shape: i64) -> mlua::Result<[f64; 3]> {
     if shape == 5 {
         let (cap, span) = part_mass_properties::capsule_dimensions(scale3(half, 2.));
         let center = [0., point[1].clamp(-span, span), 0.];
@@ -5126,7 +5126,9 @@ fn primitive_support(half: [f64; 3], shape: i64, axis: [f64; 3]) -> [f64; 3] {
     if shape == 5 {
         let (cap, span) = part_mass_properties::capsule_dimensions(scale3(half, 2.));
         let mut support = primitive_support([half[0], cap, half[2]], 0, axis);
-        support[1] += span.copysign(axis[1]);
+        // A perpendicular direction supports the entire barrel. Its midpoint
+        // avoids a spurious angular impulse in a centered side impact.
+        if axis[1] != 0. { support[1] += span.copysign(axis[1]); }
         return support;
     }
     if shape == 1 {
@@ -5570,7 +5572,7 @@ impl PosedPrimitive {
         collision_half(self.size.map(|v| v / 2.), self.shape)
     }
 
-    fn world_support(&self, half: [f64; 3], axis: [f64; 3]) -> [f64; 3] {
+    pub(super) fn world_support(&self, half: [f64; 3], axis: [f64; 3]) -> [f64; 3] {
         let r = &self.rotation;
         let local = primitive_support(half, self.shape, mul_t(*r, axis));
         add3(

@@ -15287,6 +15287,58 @@ mod tests {
     }
 
     #[test]
+    fn fast_capsules_hit_floors_and_clear_rounded_corners() {
+        let (lua, _world, _sched) = setup_world(vec![]);
+        lua.load(r#"
+            local v = Vector3.new
+            workspace.Gravity = 0
+            local function make(shape,size,pos)
+                local p = Instance.new("Part",workspace)
+                p.Shape = shape
+                p.Size = size
+                p.Position = pos
+                p.CustomPhysicalProperties = PhysicalProperties.new(1,0,1)
+                return p
+            end
+            local floor = make(Enum.PartType.Block,v(20,1,20),v(0,20,0))
+            floor.Anchored = true
+            local cap = make(Enum.PartType.Capsule,v(2,6,2),v(0,26.5,0))
+            cap.AssemblyLinearVelocity = v(0,-360,0)
+            workspace:StepPhysics(1/60,{cap})
+            assert(math.abs(cap.Position.Y-26.5)<.01,tostring(cap.Position))
+            assert((cap.AssemblyLinearVelocity-v(0,360,0)).Magnitude<.1,tostring(cap.AssemblyLinearVelocity))
+            assert(cap.AssemblyAngularVelocity.Magnitude<.05,tostring(cap.AssemblyAngularVelocity))
+            cap.Anchored = true
+            cap.AssemblyLinearVelocity = Vector3.zero
+            cap.AssemblyAngularVelocity = Vector3.zero
+            cap.CFrame = CFrame.new(0,40,0)
+            local ball = make(Enum.PartType.Ball,v(.2,.2,.2),v(.9,42.9,-3))
+            ball.AssemblyLinearVelocity = v(0,0,360)
+            workspace:StepPhysics(1/60,{ball})
+            assert(math.abs(ball.Position.Z-3)<.001,tostring(ball.Position))
+            local n = v(0,.6,-.8)
+            local center = cap.Position + v(0,2,0)
+            ball.Position = center + n*4.1
+            ball.AssemblyLinearVelocity = -n*360
+            workspace:StepPhysics(1/60,{ball})
+            assert((ball.AssemblyLinearVelocity-n*360).Magnitude<.1,tostring(ball.AssemblyLinearVelocity))
+            ball:Destroy()
+            local second = cap:Clone()
+            second.Anchored = false
+            second.Position = v(-4,40,0)
+            second.Parent = workspace
+            cap.Anchored = false
+            cap.Position = v(4,40,0)
+            cap.AssemblyLinearVelocity = v(-360,0,0)
+            second.AssemblyLinearVelocity = v(360,0,0)
+            workspace:StepPhysics(1/60,{cap,second})
+            assert(math.abs(cap.AssemblyLinearVelocity.X-360)<.1,tostring(cap.AssemblyLinearVelocity))
+            assert(math.abs(second.AssemblyLinearVelocity.X+360)<.1,tostring(second.AssemblyLinearVelocity))
+            assert(math.abs(cap.Position.X-4)<.001,tostring(cap.Position))
+        "#).exec().unwrap();
+    }
+
+    #[test]
     fn fast_ball_rebounds_on_cylinder_cap_side_and_rim() {
         let (lua,_world,_sched)=setup_world(vec![]);
         lua.load(r#"
