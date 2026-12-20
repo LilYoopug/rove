@@ -185,6 +185,38 @@ fn reflection_metadata_hierarchy_clones_and_resets_inherited_defaults() {
 }
 
 #[test]
+fn studio_records_clone_and_reset_without_live_editor_state() {
+    let (lua, _world, _, _) = setup();
+    lua.load(r#"
+        local group=Instance.new("Folder")
+        local pin=Instance.new("StudioAttachment",group)
+        local callout=Instance.new("StudioCallout",group)
+        local point=Instance.new("Breakpoint",group)
+        local watch=Instance.new("DebuggerWatch",group)
+        assert(not pin.AutoHideParent and not pin.IsArrowVisible)
+        assert(pin.Offset==Vector2.zero and pin.SourceAnchorPoint==Vector2.zero and pin.TargetAnchorPoint==Vector2.zero)
+        assert(callout.AnchorPoint==Vector2.new(0.5,0) and callout.IsArrowVisible and not callout.IsNextVisible)
+        assert(point.Enabled and point.Valid and not point.Verified and point.Line==0)
+        assert(not pcall(function() point.Line=7 end))
+        assert(watch.Expression=="" and point.Condition=="")
+        pin.Offset=Vector2.new(2,3)
+        callout.Text="Preview"
+        point.Condition="x > 0"
+        watch.Expression="x"
+        local copy=group:Clone()
+        for _,case in {{pin,"Offset"},{callout,"Text"},{point,"Condition"},{watch,"Expression"}} do
+            local obj,key=table.unpack(case)
+            assert(obj:IsPropertyModified(key),key)
+            obj:ResetPropertyToDefault(key)
+            assert(not obj:IsPropertyModified(key),key)
+        end
+        assert(copy.StudioAttachment.Offset==Vector2.new(2,3) and copy.StudioCallout.Text=="Preview")
+        assert(copy.Breakpoint.Condition=="x > 0" and copy.DebuggerWatch.Expression=="x")
+        assert(not pcall(Instance.new,"DebuggerBreakpoint"))
+    "#).exec().unwrap();
+}
+
+#[test]
 fn plugin_data_preserves_defaults_readonly_fields_and_clone_isolation() {
     let (lua, _world, _, _) = setup();
     lua.load(r#"
@@ -357,6 +389,8 @@ fn animation_and_avatar_constructors_preserve_defaults_and_clone_state() {
     let script = lua.load(r#"
         -- Exercise the access checks as a normal game script.
         setthreadidentity(2)
+        local allowed,reason=pcall(Instance.new,"DebuggerWatch")
+        assert(not allowed and string.find(tostring(reason),"lacking capability LocalUser",1,true))
         for _,class in {"PluginAction","StandalonePluginScripts","PluginCapabilities"} do
             local ok,why=pcall(Instance.new,class)
             assert(not ok and string.find(tostring(why),"lacking capability Plugin",1,true),class)
