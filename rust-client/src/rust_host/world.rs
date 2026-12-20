@@ -7842,6 +7842,9 @@ fn set_property_value_watched(
     let changed = !old_value
         .as_ref()
         .is_some_and(|old| super::property_events::member_equal(class.as_deref().unwrap_or(""), key, old, &value));
+    if changed && (rigid_edit || socket_move) && !value.is_null() && value != Json::Bool(false) {
+        super::frame_phases::local_physics::rigid_joined(lua, ctx);
+    }
     if key == "CurrentCamera" {
         super::camera::refresh(lua, ctx)?;
     }
