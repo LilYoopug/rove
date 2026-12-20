@@ -5898,8 +5898,10 @@ fn ensure_user_settings(lua: &Lua, ctx: &WorldRef) -> mlua::Result<String> {
     if let Some(id) = ctx.borrow().services.get("UserSettings").cloned() {
         return Ok(id);
     }
-    let settings =
-        world::create_internal_node(lua, ctx, "UserSettings", None, serde_json::Map::new())?;
+    let settings = world::create_internal_node(
+        lua, ctx, "UserSettings", None,
+        serde_json::Map::from_iter([("Archivable".to_owned(), json!(true))]),
+    )?;
     let settings_id = world::instance_id(&settings).ok_or_else(|| {
         mlua::Error::RuntimeError("could not create local UserSettings model".into())
     })?;
@@ -5907,6 +5909,7 @@ fn ensure_user_settings(lua: &Lua, ctx: &WorldRef) -> mlua::Result<String> {
         userdata.set("Name", "GlobalBasicSettings")?;
     }
     let mut defaults = json!({
+        "Archivable":true,
         "MouseSensitivity":1.0,"GamepadCameraSensitivity":1.0,
         "CameraYInverted":false,"IsUsingCameraYInverted":false,
         "IsUsingGamepadCameraSensitivity":false,"VignetteEnabled":true,

@@ -4341,6 +4341,9 @@ fn user_settings_service_provider_returns_user_game_settings() {
         local first=settings:GetService("UserGameSettings")
         local second=settings:FindService("UserGameSettings")
         assert(first==second and first.ClassName=="UserGameSettings")
+        assert(settings.Archivable==true and first.Archivable==true)
+        first.Archivable=false
+        assert(second.Archivable==false and settings.Archivable==true)
         assert(settings:FindService("MissingSettingsService")==nil)
         assert(not pcall(function() settings:GetService("MissingSettingsService") end))
         return true

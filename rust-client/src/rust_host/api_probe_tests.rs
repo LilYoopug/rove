@@ -89,6 +89,7 @@ fn plan(dump: &Json) -> Vec<(String, bool, Vec<(String, String)>)> {
 const PROBE: &str = r#"
 local className, isService, members, isStandIn = ...
 local ok, obj = pcall(function()
+    if className == "UserGameSettings" then return UserSettings():GetService(className) end
     if isService then return game:GetService(className) end
     return Instance.new(className)
 end)
@@ -325,6 +326,7 @@ fn api_probe() {
     let dump = dump();
     let mut report = serde_json::Map::new();
     let (mut classes, mut uncreatable, mut members, mut broken) = (0, 0, 0, 0);
+    let mut untested = 0usize;
     let mut by_kind: BTreeMap<String, usize> = BTreeMap::new();
     let mut stand_ins = 0usize;
     let mut probe_errors = 0usize;
@@ -342,7 +344,7 @@ fn api_probe() {
             Ok(t) => t,
             Err(e) => {
                 probe_errors += 1;
-                broken += list.len();
+                untested += list.len();
                 report.insert(class.clone(), json!({"__probe": e.to_string()}));
                 continue;
             }
@@ -352,7 +354,7 @@ fn api_probe() {
             let (k, v) = pair.unwrap();
             if k == "__create" {
                 uncreatable += 1;
-                broken += list.len();
+                untested += list.len();
             } else {
                 broken += 1;
                 if v.contains("reflection stand-in") { stand_ins += 1; }
@@ -366,7 +368,9 @@ fn api_probe() {
         // Keep each class's leftovers from piling up.
         let _ = lua.gc_collect();
     }
-    let summary = json!({"classes":classes,"uncreatable":uncreatable,"members":members,"broken":broken,"broken_by_kind":by_kind,
+    let summary = json!({"classes":classes,"uncreatable":uncreatable,"members":members,
+        "tested":members-untested,"untested":untested,"broken":broken+untested,
+        "failed_member_checks":broken,"broken_by_kind":by_kind,
         "method_stand_ins":stand_ins,"probe_errors":probe_errors,"check":"surface only; behavior not exercised"});
     let out = std::env::var("ROVE_PROBE_OUT").unwrap_or_else(|_| format!("{}/artifacts/api-probe.json", std::env::var("HOME").unwrap()));
     std::fs::write(&out, serde_json::to_string_pretty(&json!({"summary":summary,"failures":report})).unwrap()).unwrap();
