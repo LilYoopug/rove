@@ -879,6 +879,9 @@ pub(super) fn client_default(class: &str, key: &str) -> Option<Json> {
         ("DataModel", "PrivateServerOwnerId" | "VIPServerOwnerId") => json!(0),
         ("DataModel", "MatchmakingType") => json!({"$enum":{"type":"MatchmakingType","name":"Default","value":0}}),
         ("DataModel", "GearGenreSetting") => json!({"$enum":{"type":"GearGenreSetting","name":"AllGenres","value":0}}),
+        ("PlayerListConfiguration", "Open") => json!(true),
+        ("CapturesViewConfiguration" | "SelfViewConfiguration", "Open") => json!(false),
+        ("CapturesViewConfiguration" | "SelfViewConfiguration" | "PlayerListConfiguration", "Enabled") => json!(true),
         ("Workspace", "FilteringEnabled") => json!(true),
         // Serialized class defaults from the Roblox 741 reflection database.
         // These are read fallbacks, not evidence of received streaming state.
