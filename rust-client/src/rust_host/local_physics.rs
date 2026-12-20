@@ -3341,7 +3341,7 @@ fn moving_support_load(
                 read_vec3_prop(ctx, part, "AssemblyLinearVelocity").unwrap_or_default()
             } else { velocity };
             if matches!(class, "RopeConstraint" | "SpringConstraint") && hi.is_finite()
-                && !driven && angular != [0.;3]
+                && (!driven || class == "RopeConstraint") && angular != [0.;3]
                 && rod::ballistic_catch(delta, sub3(velocity,linear), angular,
                     scale3(linear,-1.), 0., (lo,hi), dt).is_some() {
                 return true;
@@ -5818,7 +5818,7 @@ fn run_simulation(
         for &(index,side,linear) in &end_pins {
             let mc = &mech_constraints[index];
             let (lo, hi, restitution) = match mc.kind {
-                ConstraintKind::Rope { length, winch: None, restitution } => (0., length, restitution),
+                ConstraintKind::Rope { length, restitution, .. } => (0., length, restitution),
                 _ => match rod::passive_limits(&mc.kind) {
                     Some((lo, hi)) => (lo, hi, 0.),
                     None => continue,
@@ -5827,7 +5827,7 @@ fn run_simulation(
             let (pin,load) = if side == 0 { (&mc.ep0,&mc.ep1) } else { (&mc.ep1,&mc.ep0) };
             let ConstraintEndpoint::Static { world_pos, angular, velocity, .. } = pin else { continue };
             if *angular == [0.;3] || !rod::passive_load(mc,&assemblies) { continue; }
-            let (position,_,speed,..) = eval_endpoint(load,&assemblies);
+            let (position,_,speed,_,inverse,_) = eval_endpoint(load,&assemblies);
             let delta = sub3(position,*world_pos);
             let tangent = sub3(*velocity,linear);
             let drift = sub3(speed,linear);
@@ -5836,6 +5836,22 @@ fn run_simulation(
             // speed here is the incoming speed at the attachment.
             let distance = len3(delta);
             let radial = dot3(delta,sub3(drift,tangent));
+            let motor = match mc.kind {
+                ConstraintKind::Rope { winch, .. } => winch,
+                _ => None,
+            };
+            // Predict the motor impulse over the actual flight to the
+            // catch. The attachment is centered, so its inverse mass is
+            // the full radial response. Gravity is split around the drift.
+            let launch = |h: f64| {
+                let Some(motor) = motor else { return drift };
+                let mut relative = sub3(drift, tangent);
+                relative[1] -= 0.5 * gravity * h;
+                let axis = separation_axis(delta, distance, relative);
+                let (desired, cap) = motor.command(distance, h);
+                let change = (desired - dot3(relative, axis)).clamp(-cap * inverse, cap * inverse);
+                add3(drift, scale3(axis, change))
+            };
             let initial = (distance == hi && radial > 0.) || (distance == lo && radial < 0.);
             let impact = if initial {
                 initial_orbital_stops.push((index,distance,restitution,radial > 0.));
@@ -5845,11 +5861,23 @@ fn run_simulation(
                 // contacts at t=0 don't require any extra steps.
                 continue;
             } else {
-                rod::ballistic_catch(delta,tangent,*angular,drift,gravity,(lo,hi),dt)
+                let catch = |h| rod::ballistic_catch(delta,tangent,*angular,launch(h),gravity,(lo,hi),dt);
+                let mut hit = catch(dt);
+                if motor.is_some() {
+                    for _ in 0..6 {
+                        let Some(h) = hit else { break };
+                        if h <= TIME_EPS { break; }
+                        let Some(next) = catch(h) else { break };
+                        hit = Some(next);
+                        if (next - h).abs() < 1e-12 { break; }
+                    }
+                }
+                hit
             };
             if let Some(time) = impact {
                 if !initial { insert_boundary(&mut boundaries,time); }
-                rod::rebound_boundaries(delta,tangent,*angular,drift,gravity,(lo,hi),restitution,
+                let incoming = if initial { drift } else { launch(time) };
+                rod::rebound_boundaries(delta,tangent,*angular,incoming,gravity,(lo,hi),restitution,
                     dt,time,&mut boundaries,cap);
                 if gravity != 0. {
                     if let Some(i) = load.body() {
