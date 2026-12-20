@@ -312,7 +312,10 @@ pub(super) fn sensor_mesh(
     let mut budget = 256;
     for step in b.arcs.iter().flat_map(|steps| steps.iter()) {
         let flight = step.flight(member);
-        let speed = flight.speed_bound() + len3(flight.linear);
+        // With a fixed primitive the supplied mesh belongs to the moving
+        // member. Otherwise it is the stationary world geometry.
+        let speed = flight.sensor_speed_bound(if fixed.is_some() {Some(mesh)} else {source})
+            + len3(flight.linear);
         if flight.angular == [0.; 3] {
             let delta = scale3(flight.linear, step.duration);
             let hit = match (fixed, source) {
@@ -532,7 +535,7 @@ impl VisitTrace {
             // Degenerate or over-budget casts retain the sampled fallback.
         }
         let rate = |f:Flight| f.tumble.as_ref().map_or_else(||len3(f.angular),|s|s.angular_bounds().0);
-        let speed = a.sensor_speed_bound(left)+b.sensor_speed_bound(right)+len3(sub3(a.linear,b.linear));
+        let speed = sensor_closing_speed(a,left,b,right);
         let mut steps = ((rate(a)+rate(b))*dt/(std::f64::consts::PI/16.)).ceil();
         if left.is_some() || right.is_some() || !cells.is_empty() {
             let width=a.part.size.into_iter().chain(b.part.size).fold(f64::INFINITY,f64::min);
@@ -729,7 +732,7 @@ pub(super) fn sensor_pair(
                         scale3(relative, dt),
                     )
                 } else {
-                    let speed = moving.speed_bound() + other.speed_bound() + len3(relative);
+                    let speed = sensor_closing_speed(moving,Some(mesh),other,source);
                     mesh_interval(mesh, source, dt, speed, &mut work, &mut budget, |t| {
                         precise::relative_to(&sample(moving, t), &sample(other, t))
                     })
@@ -935,8 +938,8 @@ fn arc_flips(flight:Flight, dt:f64, target:&crate::owned_part_scene::Item,
     let (Some(bounds),Some(shape))=(target.bounds,target.shape) else {return usize::from(inside!=next)};
     let post=Solid {position:bounds.center,rotation:bounds.rotation,
         size:scale3(bounds.half_size,2.),shape};
-    let speed=flight.speed_bound()+len3(flight.linear);
-    let reach=(len3(flight.part.size)+len3(post.size))*0.5+1e-6;
+    let speed=flight.sensor_speed_bound(source)+len3(flight.linear);
+    let reach=len3(flight.sensor_half(source))+len3(post.size)*0.5+1e-6;
     if len3(sub3(flight.part.position,post.position)) > reach + speed*dt {
         return usize::from(inside!=next);
     }
@@ -1014,14 +1017,12 @@ fn flight_crosses(moving: Flight, post: Solid, target: &crate::owned_part_scene:
     source:Option<&geometry::FixedGeometry>) -> bool {
     if let Some(mesh)=source {
         let other=target.hulls.as_ref().map(|h|geometry::FixedGeometry::from_hulls(h.scaled_to(post.size)));
-        let radius=len3(sub3(post.position,moving.pivot(0.)))+len3(post.size)*0.5+dt*len3(moving.linear);
-        let rate=moving.tumble.as_ref().map_or_else(||len3(moving.angular),|s|s.angular_bounds().0);
-        return mesh_interval(mesh,other.as_ref(),dt,len3(moving.linear)+rate*radius,
+        return mesh_interval(mesh,other.as_ref(),dt,len3(moving.linear)+moving.sensor_speed_bound(source),
             &mut 0,&mut 256,|t|precise::relative_to(&moving.sample(t,&mut SpinCursor::default()).0,&post));
     }
     if let Some(hulls) = &target.hulls {
         let mesh = geometry::FixedGeometry::from_hulls(hulls.scaled_to(post.size));
-        return mesh_interval(&mesh, None, dt, moving.speed_bound() + len3(moving.linear),
+        return mesh_interval(&mesh, None, dt, moving.sensor_speed_bound(None) + len3(moving.linear),
             &mut 0, &mut 256, |time| {
                 precise::relative_to(&post, &moving.sample(time, &mut SpinCursor::default()).0)
             });
@@ -1113,6 +1114,14 @@ fn sensor_crosses(a: Flight, b: Flight, dt: f64) -> bool {
             .unwrap_or(false);
     }
     matches!(cast(a, b, dt, false), Ok(Some(_)))
+}
+
+// Separation is invariant under a common rigid transform. Bound its
+// change in world space even when the overlap query runs in mesh space;
+// an off-axis stationary target does not spin around the moving pivot.
+fn sensor_closing_speed(a:Flight, left:Option<&geometry::FixedGeometry>,
+    b:Flight, right:Option<&geometry::FixedGeometry>) -> f64 {
+    a.sensor_speed_bound(left)+b.sensor_speed_bound(right)+len3(sub3(a.linear,b.linear))
 }
 
 impl Flight {
@@ -2442,6 +2451,34 @@ pub(super) fn mesh_pair(
     cast_mesh(left, mesh, limit, Some(right), source)
         .ok()
         .flatten()
+}
+
+#[test]
+fn sensor_mesh_axial_roll_reaches_late_contacts_in_both_frames() {
+    let hull = |half:[f64;3]| geometry::FixedGeometry::from_hulls(vec![
+        (0..8).map(|i| std::array::from_fn(|k| if i&(1<<k)==0 {-half[k]} else {half[k]})).collect()
+    ]);
+    let beam_mesh = hull([40.,0.5,0.5]);
+    let tile_mesh = hull([2.;3]);
+    let beam = Flight { part:Solid {position:[0.;3],rotation:IDENTITY_ROT,size:[80.,1.,1.],shape:1},
+        center:[0.;3],linear:[400.,0.,0.],angular:[240.,0.,0.],offset:0.,tumble:None };
+    for (height,expected) in [(2.705,true),(2.72,false)] {
+        let center=[36.,height,0.];
+        let tile = Flight {part:Solid {position:center,size:[4.;3],rotation:IDENTITY_ROT,shape:1},
+            center,angular:[0.;3],..beam};
+        for (a,b,mesh,source) in [(beam,tile,&beam_mesh,None),(tile,beam,&tile_mesh,None),
+            (beam,tile,&beam_mesh,Some(&tile_mesh)),(tile,beam,&tile_mesh,Some(&beam_mesh))] {
+            let speed = sensor_closing_speed(a,Some(mesh),b,source);
+            assert!((speed-240.).abs()<1e-8);
+            let mut budget = 256;
+            let hit = mesh_interval(mesh,source,1./240.,speed,&mut 0,&mut budget,|t| {
+                precise::relative_to(&a.sample(t,&mut SpinCursor::default()).0,
+                    &b.sample(t,&mut SpinCursor::default()).0)
+            });
+            assert_eq!(hit,expected,"height {height}, budget {budget}");
+            assert!(budget>0);
+        }
+    }
 }
 
 #[test]
