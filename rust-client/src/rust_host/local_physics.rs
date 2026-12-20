@@ -4034,7 +4034,7 @@ impl MechanicalConstraintSpec {
                     }
                     let speed = dot3(old_axis, relative);
                     let new_frame = *world_rot;
-                    let delta = scale3(sub3(col0(&new_frame), old_axis), speed);
+                    let mut outgoing = speed;
                     // Free flight integrated the sum of support and relative
                     // spin about one world axis. Undo that step only if it
                     // reconstructs an aligned bearing, then compose the
@@ -4048,10 +4048,23 @@ impl MechanicalConstraintSpec {
                         let (_, frame, ..) = eval_endpoint(other, bodies);
                         if len3(sub3(mul_mat_vec(&undo, col0(&frame)), old_axis)) < 1e-6 {
                             let local = mul_mat(&transpose_mat(&old_frame), &mul_mat(&undo, &bodies[i].rot));
-                            let turn = axis_angle_matrix([1., 0., 0.], speed * h);
+                            let mut travel = speed * h;
+                            if let Some(limits) = cylinder::AngularImpact::limits(&self.kind) {
+                                // Limits are measured from attachment 0 to 1,
+                                // but the local pose is always support to load.
+                                let sign = if side == 0 { 1. } else { -1. };
+                                let initial = mul_mat(&undo, &frame);
+                                let start = sign * hinge_angle_rad(&old_frame, &initial);
+                                if let Some((target, rate)) = slider::rebound(start, sign * speed, h, limits, 0.) {
+                                    travel = sign * (target - start);
+                                    outgoing = sign * rate;
+                                }
+                            }
+                            let turn = axis_angle_matrix([1., 0., 0.], travel);
                             corrected = Some(orthonormalize(mul_mat(&new_frame, &mul_mat(&turn, &local))));
                         }
                     }
+                    let delta = sub3(scale3(col0(&new_frame), outgoing), scale3(old_axis, speed));
                     loads::solve(sample, self, bodies, h, |b| {
                         if let Some(rotation) = corrected {
                             let body = &mut b[i];
