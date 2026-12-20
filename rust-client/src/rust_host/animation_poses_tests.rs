@@ -4144,9 +4144,16 @@ fn ik_two_hinges_choose_the_reachable_branch_and_nearest_stop() {
         ik.Type=Enum.IKControlType.Transform
         ik.Pole=nil
         base=torso.CFrame*shoulder.C0
+        function tilt(t)
+            local axis=CFrame.Angles(0,-math.pi/2,0)
+            tiltFrame=CFrame.Angles(math.rad(t),0,0)
+            e.Attachment0.CFrame=joint.C0*tiltFrame*axis
+            e.Attachment1.CFrame=joint.C1*tiltFrame*axis
+        end
+        tiltFrame=CFrame.identity
         function at(a,b)
             return base*CFrame.Angles(0,0,math.rad(a))*CFrame.new(5,0,0)
-                *CFrame.Angles(0,0,math.rad(b))*CFrame.new(3,0,0)
+                *tiltFrame*CFrame.Angles(0,0,math.rad(b))*tiltFrame:Inverse()*CFrame.new(3,0,0)
         end
         goal.CFrame=at(50,-90)
         s.LowerAngle=20
@@ -4157,6 +4164,13 @@ fn ik_two_hinges_choose_the_reachable_branch_and_nearest_stop() {
         ("s.UpperAngle=40; goal.CFrame=base*CFrame.Angles(0,0,math.rad(40))*CFrame.new(5,6,0)",40.,90.),
         ("e.UpperAngle=45",40.,45.),
         ("goal.CFrame=at(25,35)*CFrame.new(0,0,3)",25.,35.),
+        ("tilt(90); goal.CFrame=at(31,29)",31.,29.),
+        ("goal.CFrame=at(35,60)",35.,45.),
+        ("goal.CFrame=at(35,44.8)*CFrame.new(2,0,0)",35.,44.8),
+        ("e.UpperAngle=120; tilt(38); goal.CFrame=at(24,101)",24.,101.),
+        ("e.LowerAngle=-120; tilt(-66); goal.CFrame=at(38,-75)",38.,-75.),
+        ("s.UpperAngle=20; tilt(90); goal.CFrame=at(20,27)",20.,27.),
+        ("s.UpperAngle=120; tilt(180); goal.CFrame=at(53,80); e.LowerAngle=0",53.,80.),
     ] {
         lua.load(edit).exec().unwrap();
         step(&lua, &ctx, 0.02);

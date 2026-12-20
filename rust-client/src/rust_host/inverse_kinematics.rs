@@ -773,27 +773,25 @@ fn hinge_frame(angle: f64) -> Pose {
     Pose::new([0.; 3], [1., 0., 0., 0., c, -s, 0., s, c])
 }
 
-// Parallel hinge axes reduce the reach problem to two arcs in the
-// shoulder's YZ plane. The axial component is fixed for every pose.
-fn planar_reach(
+// In shoulder coordinates the wrist traces a circle as the elbow turns.
+// The shoulder can rotate that circle's points around X, but never change X.
+fn two_hinge_reach(
     nodes: &mut [Pose], base: &Pose, shoulder: &Pose, a: &Pose, b: &Pose,
     wrist: &Segment<'_>, bounds: [(f64, f64); 2], goal: Point, pole: Option<Point>,
 ) {
     use std::f64::consts::{PI, TAU};
     let bridge = mul(&inv(shoulder), a);
-    if bridge.rotation[3].hypot(bridge.rotation[6]) > 1e-5 { return; }
+    let parallel = bridge.rotation[3].hypot(bridge.rotation[6]) <= 1e-6;
     let sign = bridge.rotation[0].signum();
     let u = bridge.position;
-    let rest = mul(&bridge, &mul(&inv(b), &wrist.c0)).position;
+    let forearm = mul(&inv(b), &wrist.c0);
+    let rest = mul(&bridge, &forearm).position;
     let v = sub(rest, u);
     let target = mul(&inv(base), &Pose::new(goal, cframe::IDENTITY_ROT)).position;
     let arg = |p: Point| p[2].atan2(p[1]);
     let radius = |p: Point| p[1].hypot(p[2]);
     let (l, r, d) = (radius(u), radius(v), radius(target));
-    if l < EPS || r < EPS { return; }
     let wrap = |t: f64| (t + PI).rem_euclid(TAU) - PI;
-    let phase = arg(v) - arg(u);
-    let bend = ((d*d - l*l - r*r) / (2.*l*r)).clamp(-1., 1.).acos();
     let [(s0, s1), (e0, e1)] = bounds;
     let hint = pole.unwrap_or(nodes[1].position);
     let mut best = (f64::INFINITY, f64::INFINITY);
@@ -804,29 +802,87 @@ fn planar_reach(
         let pin = mul(&arm, &wrist.c0).position;
         let miss = length(sub(pin, goal));
         let cost = length(sub(joint.position, hint));
-        if miss > best.0 + 1e-6 || (miss >= best.0 - 1e-6 && cost >= best.1) { return; }
+        if miss > best.0 + 1e-6 || (miss >= best.0 - 1e-6 && cost >= best.1) { return best.0; }
         best = (miss, cost);
         nodes[0] = root;
         nodes[1] = arm;
         let offset = sub(mul(&nodes[2], &wrist.c1).position, nodes[2].position);
         nodes[2].position = sub(pin, offset);
+        best.0
     };
-    // Interior solutions, folded/straight singularities and elbow stops.
+    // At each shoulder stop the wrist rotates about the elbow's own X.
+    let inverse_bridge = inv(&bridge);
+    for s in [s0, s1] {
+        let local = mul(&hinge_frame(-s), &Pose::new(target, cframe::IDENTITY_ROT));
+        let e = wrap(arg(mul(&inverse_bridge, &local).position) - arg(forearm.position));
+        if (e0..=e1).contains(&e) { consider(s, e); }
+        consider(s, e0);
+        consider(s, e1);
+    }
+    if !parallel || l < EPS || r < EPS {
+        let [x,y,z] = forearm.position;
+        let column = |i| [bridge.rotation[i], bridge.rotation[i+3], bridge.rotation[i+6]];
+        let center = step(u, column(0), x);
+        let cosine = step(column(1).map(|n| n*y), column(2), z);
+        let sine = step(column(2).map(|n| n*y), column(1), -z);
+        let point = |e: f64| {
+            let (sin, cos) = e.sin_cos();
+            step(step(center, cosine, cos), sine, sin)
+        };
+        let mut candidate = |e: f64| {
+            if !(e0..=e1).contains(&e) { return f64::INFINITY; }
+            let s = wrap(arg(target) - arg(point(e)));
+            if (s0..=s1).contains(&s) { consider(s, e) } else { f64::INFINITY }
+        };
+        candidate(e0);
+        candidate(e1);
+        // Exact intersections on the axial coordinate. The radial
+        // coordinate distinguishes the two branches for skew hinges.
+        let amplitude = cosine[0].hypot(sine[0]);
+        if amplitude > EPS {
+            let phase = sine[0].atan2(cosine[0]);
+            let bend = ((target[0]-center[0])/amplitude).clamp(-1., 1.).acos();
+            let first = candidate(wrap(phase+bend));
+            let second = candidate(wrap(phase-bend));
+            if first.min(second) < 1e-5 { return; }
+        }
+        // For unreachable targets minimize the remaining axial/radial
+        // miss. Bound work per frame and keep the parallel path analytic.
+        let error = |e| {
+            let p = point(e);
+            (p[0]-target[0]).powi(2) + (radius(p)-d).powi(2)
+        };
+        if e1-e0 < EPS { return; }
+        let width = (e1-e0)/24.;
+        // Include the end intervals: a minimum just inside a stop can
+        // be closer than the stop even if the next grid sample is worse.
+        let mut left = f64::INFINITY;
+        let mut mid = error(e0);
+        for i in 0..=24 {
+            let e = e0 + i as f64 * width;
+            let right = if i == 24 { f64::INFINITY } else { error(e+width) };
+            if mid <= left && mid <= right && (mid < left || mid < right) {
+                let (mut lo, mut hi) = ((e-width).max(e0), (e+width).min(e1));
+                for _ in 0..30 {
+                    let third = (hi-lo)/3.;
+                    if error(lo+third) < error(hi-third) { hi -= third; }
+                    else { lo += third; }
+                }
+                candidate((lo+hi)*0.5);
+            }
+            (left, mid) = (mid, right);
+        }
+        return;
+    }
+    // Parallel axes leave X constant. Solve the planar triangle directly.
+    let phase = arg(v) - arg(u);
+    let bend = ((d*d - l*l - r*r) / (2.*l*r)).clamp(-1., 1.).acos();
     for e in [e0, e1, wrap(sign*(bend-phase)), wrap(sign*(-bend-phase)),
               wrap(-sign*phase), wrap(sign*(PI-phase))] {
         if e < e0 || e > e1 { continue; }
         let theta = phase + sign*e;
         let s = wrap(arg(target) - arg(u) - (r*theta.sin()).atan2(l+r*theta.cos()));
         if (s0..=s1).contains(&s) { consider(s, e); }
-    }
-    // On either shoulder stop the wrist describes a circle about the
-    // elbow. Check its nearest point and both corners of the angle box.
-    for s in [s0, s1] {
-        let local = mul(&hinge_frame(-s), &Pose::new(target, cframe::IDENTITY_ROT));
-        let e = wrap(sign*(arg(sub(local.position, u)) - arg(v)));
-        if (e0..=e1).contains(&e) { consider(s, e); }
-        consider(s, e0);
-        consider(s, e1);
     }
 }
 
@@ -875,7 +931,7 @@ impl Chain<'_> {
                         let parent = mul(&self.nodes[0], &inv(&self.root_joint.as_ref().unwrap().relative()));
                         let shoulder = Socket::ik_hinge_limits(ctx, root_id)
                             .unwrap_or((-std::f64::consts::PI, std::f64::consts::PI));
-                        planar_reach(nodes, &mul(&parent, fixed), moving, a, b, wrist,
+                        two_hinge_reach(nodes, &mul(&parent, fixed), moving, a, b, wrist,
                             [shoulder, bounds], pin, pole);
                     }
                     _ => {}
