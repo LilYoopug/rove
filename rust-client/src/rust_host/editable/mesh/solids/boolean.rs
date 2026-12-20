@@ -600,12 +600,38 @@ fn hull(points: &[V], budget: &mut Budget) -> Result<Surface> {
     }
     Ok(out)
 }
+// With fixed orientation each segment is the convex input swept along a
+// line. Joining consecutive forward segments on that line gives exactly
+// the endpoint hull. Never collapse a bend, a reversal or a rotation.
+fn push_sweep_pose(path: &mut Vec<CFrameValue>, next: CFrameValue) {
+    if let [.., last] = path.as_slice() {
+        if last == &next {
+            return;
+        }
+    }
+    if let [.., a, b] = path.as_slice() {
+        if a.rotation == b.rotation && b.rotation == next.rotation {
+            let ab = sub(b.position, a.position);
+            let bc = sub(next.position, b.position);
+            if dot(ab, bc) > 0. && cross(ab, bc) == [0.; 3] {
+                path.pop();
+            }
+        }
+    }
+    path.push(next);
+}
+
 fn sweep(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> Result<MultiValue> {
     let mut part = Input::from_arg(ctx, &args)?;
     let frames = table(args.get(1))?;
     let opts = options(args.get(2))?;
     if !(1..=256).contains(&frames.raw_len()) {
         return Err(err("Expected 1..256 CFrames"));
+    }
+    let mut path = Vec::new();
+    for i in 1..=frames.raw_len() {
+        let raw = values::to_json(lua, &frames.raw_get::<Value>(i)?)?;
+        push_sweep_pose(&mut path, movement::cframe_from_json(&raw)?);
     }
     let mut vertices = BTreeMap::new();
     for p in part.surface(ctx)?.into_iter().flatten() {
@@ -615,18 +641,18 @@ fn sweep(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> Result<MultiVa
         return Err(err("Too many vertices for a convex sweep"));
     }
     let mut budget = Budget(6_000_000);
-    let pose = |i| movement::cframe_from_json(&values::to_json(lua, &frames.raw_get::<Value>(i)?)?);
-    part.cf = pose(1)?;
+    let mut poses = path.into_iter();
+    part.cf = poses.next().unwrap();
     let inverse = movement::inverse(&part.cf);
     let mut points = vertices.into_values().collect::<Vec<_>>();
     let n = points.len();
     let mut out = Surface::new();
-    if frames.raw_len() == 1 {
+    if poses.len() == 0 {
         out = hull(&points, &mut budget)?;
     }
     let source = points.clone();
-    for i in 2..=frames.raw_len() {
-        let relative = movement::compose(&inverse, &pose(i)?);
+    for pose in poses {
+        let relative = movement::compose(&inverse, &pose);
         points.extend(source.iter().map(|&p| transform(&relative, p)));
         let segment = hull(&points, &mut budget)?;
         out = combine(out, segment, Op::Union, &mut budget)?;
@@ -1073,6 +1099,32 @@ mod tests {
         "#,
         )
         .exec()
+    }
+
+    #[test]
+    fn dense_sweeps_keep_bends_and_reversals_without_rebuilding_straight_runs() -> Result<()> {
+        let (lua, _world) = crate::rust_host::editable_tests::setup()?;
+        lua.load(r#"
+            local gs=game:GetService("GeometryService")
+            local a=Instance.new("Part")
+            a.Size=p(2,2,2)
+            a.CustomPhysicalProperties=PhysicalProperties.new(1,0,0)
+            local origin=CFrame.new(10,5,-2)
+            local elbow=gs:SweepPartAsync(a,{origin,origin*CFrame.new(6,0,0),origin*CFrame.new(6,0,6)})
+            assert(math.abs(elbow.Mass-56)<.001,tostring(elbow.Mass))
+            elbow.Parent=workspace
+            assert(not workspace:Raycast(p(13,9,1),p(0,-8,0)),"filled inside corner")
+            assert(workspace:Raycast(p(16,9,1),p(0,-8,0)),"missing leg")
+            local reverse=gs:SweepPartAsync(a,{origin,origin*CFrame.new(6,0,0),origin*CFrame.new(2,0,0)})
+            assert(reverse.Size==p(8,2,2),"lost turnaround")
+            a.Shape=Enum.PartType.Ball
+            local frames={}
+            for i=0,255 do frames[i+1]=origin*CFrame.new(math.floor(i/2)/8,0,0) end
+            local dense=gs:SweepPartAsync(a,frames)
+            local short=gs:SweepPartAsync(a,{frames[1],frames[256]})
+            assert(dense.Size==short.Size and dense.Position==short.Position)
+            assert(math.abs(dense.Mass-short.Mass)<.001)
+        "#).exec()
     }
 
     #[test]
