@@ -4319,6 +4319,12 @@ mod scene_cache_tests {
 
     fn stack_scene(grounded:bool, friction:f64, floor_mu:f64, belt:([f64;3],[f64;3]), speeds:[f64;3],
         tiled:bool, top_shape:i64, mut check:impl FnMut(f64,&[PartFrame])) {
+        oriented_stack(grounded,friction,floor_mu,belt,speeds,tiled,top_shape,
+            [1.,0.,0.,0.,1.,0.,0.,0.,1.],[2.;3],&mut check);
+    }
+
+    fn oriented_stack(grounded:bool, friction:f64, floor_mu:f64, belt:([f64;3],[f64;3]), speeds:[f64;3],
+        tiled:bool, top_shape:i64, top_rot:[f64;9],top_size:[f64;3],mut check:impl FnMut(f64,&[PartFrame])) {
         let parents = HashMap::from([("Part".into(),"BasePart".into())]);
             let mut nodes = vec![json!({"id":"ws","class_name":"Workspace","received_creation_complete":true,
                 "properties":{"Gravity":120.}})];
@@ -4342,17 +4348,19 @@ mod scene_cache_tests {
             let parts = [("1:1",5.),("1:2",3.),("1:3",1.)];
             for (id,_) in parts {
                 let shape = if id=="1:1" { top_shape } else { 1 };
+                let size = if id=="1:1" {top_size} else {[2.;3]};
                 nodes.push(json!({"id":id,"class_name":"Part","parent":"ws","received_creation_complete":true,
-                    "properties":{"Mass":1.,"Shape":shape,"Size":{"$vector3":[2,2,2]},"NetworkOwnerV3":9,
+                    "properties":{"Mass":1.,"Shape":shape,"Size":{"$vector3":size},"NetworkOwnerV3":9,
                         "CanCollide":true,"CustomPhysicalProperties":{"$physical_properties":[1,friction,0,if id=="1:3" {0} else {1},1]}}}));
             }
             let store = created(json!(nodes));
             let view = store.view();
             let mut owner = OwnedPartPoses::default();
             for (id,y) in parts {
+                let rot = if id=="1:1" {top_rot} else {[1.,0.,0.,0.,1.,0.,0.,0.,1.]};
                 owner.observe(&[json!({"kind":"OwnedPartCFrame","instance_id":id,"received_sequence":3,
                     "created_sequence":view.read_only_node(id).unwrap().created_sequence(),"received_owner":9,
-                    "cframe":{"$cframe":{"position":[0,y,0],"rotation":[1,0,0,0,1,0,0,0,1]}}})]);
+                    "cframe":{"$cframe":{"position":[0,y,0],"rotation":rot}}})]);
             }
             owner.advance(&view,&parents,9,true,0.);
             for ((id,_),speed) in parts.into_iter().zip(speeds) {
@@ -4361,7 +4369,7 @@ mod scene_cache_tests {
             for frame in 1..=6 {
                 let t = frame as f64/60.;
                 let step = owner.advance(&view,&parents,9,true,t);
-                assert_eq!(step.parts.len(),3,"{grounded} {:?}",owner.simulation.skipped);
+                assert_eq!(step.parts.len(),3,"{grounded} {top_shape} {top_rot:?} {frame} {:?}",owner.simulation.skipped);
                 check(t,&step.parts);
                 let fall = if grounded {0.} else {t};
                 for (p,(_,y)) in step.parts.iter().zip(parts) {
@@ -4684,6 +4692,30 @@ mod scene_cache_tests {
                     assert!((p.linear[0]-v).abs()<1e-6,"{grounded} {t} {p:?}");
                 }
             });
+        }
+    }
+
+    #[test]
+    fn owned_rollers_transfer_transverse_spin_but_slide_along_the_axle() {
+        for (shape,size,index) in [(2,[2.;3],0),(5,[2.,4.,2.],1)] {
+            let inverse = scene::moments(size,shape)[index].recip();
+            for (x,z) in [(1.,0.),(0.,1.),(0.6,0.8)] {
+                let rot = if shape==2 {[x,0.,-z,0.,1.,0.,z,0.,x]}
+                    else {[-z,x,0.,0.,0.,1.,x,z,0.]};
+                oriented_stack(true,1.,0.,Default::default(),[1.,0.,0.],false,shape,rot,size,|t,parts| {
+                    let p = &parts[0];
+                    let turn = -inverse*z/(1.5+inverse);
+                    assert!((p.angular[0]-x*turn).abs()<1e-5 && (p.angular[2]-z*turn).abs()<1e-5,
+                        "{shape} {x} {z} {t} {parts:?}");
+                    let base = &parts[1];
+                    assert!((p.linear[0]+p.angular[2]-base.linear[0]).abs()<1e-5);
+                    assert!((p.linear[2]-p.angular[0]-base.linear[2]).abs()<1e-5);
+                    for k in [0,2] {
+                        let total = parts.iter().map(|q|q.linear[k]).sum::<f64>();
+                        assert!((total-if k==0 {1.} else {0.}).abs()<1e-6);
+                    }
+                });
+            }
         }
     }
 
