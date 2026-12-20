@@ -6122,6 +6122,13 @@ fn run_simulation(
         let work = if explicit_call { MAX_EXPLICIT_PAIR_WORK }
             else { MAX_SIMULATED_ASSEMBLIES.pow(2) * substep_count(MAX_AUTO_DT) };
         let cap = (work / count / count).min(MAX_EXPLICIT_BODY_STEPS / count);
+        for (i, member, drive) in &mut bound_controllers {
+            if drive_rate == 2 { break; }
+            if drive.active() {
+                let (rate, _) = drive.preview(&mut assemblies[*i], *member, 1. / DEFAULT_STEP_HZ, gravity);
+                drive_rate = drive_rate.max(rate);
+            }
+        }
         if clocks[drive_rate] <= cap { regular_steps = regular_steps.max(clocks[drive_rate]); }
         let mut water_cursor = 0;
         let preview_h = dt / clocks[2] as f64;
@@ -6362,9 +6369,16 @@ fn run_simulation(
     }
     let mut rail_budget_full = false;
     let force_travel = std::cell::OnceCell::new();
-    let sweep_travel = |bodies: &mut [SimulatedAssembly], observe: bool, water: Option<&mut physics_water::Water<'_>>| {
+    let mut sweep_travel = |bodies: &mut [SimulatedAssembly], observe: bool, water: Option<&mut physics_water::Water<'_>>| {
         force_travel.get_or_init(|| {
             let mut travel = rod::force_travel(bodies, &mech_constraints, dt, gravity);
+            for (i, member, drive) in &mut bound_controllers {
+                let body = &mut bodies[*i];
+                if drive.active() && (body.can_collide || (observe && body.can_touch)) {
+                    let (_, change) = drive.preview(body, *member, dt, gravity);
+                    travel.extend(*i, bodies.len(), change, dt);
+                }
+            }
             if atmosphere.is_some() || water.is_some() {
                 travel.include_fluids(ctx, atmosphere.as_ref(), water, bodies, dt, start_time, gravity, observe);
             }
