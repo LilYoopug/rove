@@ -5849,13 +5849,14 @@ fn run_simulation(
     moving_pins.retain(|&(index, side, linear)| {
         let mc = &mech_constraints[index];
         let pin = if side == 0 { &mc.ep0 } else { &mc.ep1 };
-        // An isolated bearing can rotate its reference frame without
-        // moving the pivot. Reject orbital motion, including a momentary
-        // cancellation between translation and rotation.
+        // Constant drift does not affect relative spin. Reject orbiting
+        // pivots by comparing point velocity with support translation,
+        // even when the two motions momentarily cancel.
         // Only axial twist and planar swing have a fixed reference axis.
         // Keep compound rotations on the coupled projection path.
-        if linear == [0.; 3] && cylinder::AngularImpact::enabled(&mc.kind)
-            && matches!(pin, ConstraintEndpoint::Static { velocity, .. } if *velocity == [0.; 3])
+        if cylinder::AngularImpact::enabled(&mc.kind)
+            && matches!(pin, ConstraintEndpoint::Static { velocity, angular, .. }
+                if *angular != [0.; 3] && *velocity == linear)
             && rod::passive_load(mc, &assemblies)
         {
             let (_,a,_,w,..) = eval_endpoint(&mc.ep0, &assemblies);
@@ -6483,7 +6484,8 @@ fn run_simulation(
         for &(index, side) in &spinning_pins {
             let mc = &mut mech_constraints[index];
             let ep = if side == 0 { &mut mc.ep0 } else { &mut mc.ep1 };
-            if let ConstraintEndpoint::Static { world_rot, angular, .. } = ep {
+            if let ConstraintEndpoint::Static { world_pos, world_rot, velocity, angular } = ep {
+                *world_pos = add3(*world_pos, scale3(*velocity, h));
                 advance_support(world_rot, *angular, None, h);
             }
         }
@@ -6535,7 +6537,8 @@ fn run_simulation(
         pivots.solve(&mech_constraints, &mut assemblies, joint_loads, h, gravity);
         physics_socket::settle(&mech_constraints, &linked_stops, &mut assemblies, joint_loads, h);
         for (index, ((binding, sample), joint)) in joint_loads.iter_mut().zip(&mech_constraints).enumerate() {
-            let at_end = end_pins.binary_search_by_key(&index, |&(i, _, _)| i).is_ok();
+            let at_end = end_pins.binary_search_by_key(&index, |&(i, _, _)| i).is_ok()
+                || spinning_pins.binary_search_by_key(&index, |&(i, _)| i).is_ok();
             sample.finish_support(ctx, joint, binding, &scan.parts, if at_end { elapsed } else { elapsed - h });
         }
         for (index, _, drive) in &mut bound_controllers {
