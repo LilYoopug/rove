@@ -1528,6 +1528,23 @@ fn dense_mesh_headroom_keeps_dry_gaps_between_pieces() {
         let slabs=[([x,1.,-2.],[4.,y,2.],1.)];
         assert_eq!(body.shell_overhead(Some(&mesh),1.,&shore,&slabs,body.half),Some(expected));
     }
+    // The left bank covers sixteen hulls. Disjoint voxel strips fill the
+    // right side, with no water required in the gaps between hulls.
+    for height in [0.,1.25] {
+        let slabs:Vec<_>=(0..16).map(|i| {
+            let z=i as f64/8.-1.;
+            ([0.5,-2.,z-0.01],[4.,height,z+0.11],1.)
+        }).collect();
+        let wet=shore.owned_with_slabs(&Default::default(),1,[0.;3],&IDENTITY_ROT,
+            [6.,2.,2.],Some(&mesh),Some([0.,0.,1.]),&slabs).unwrap();
+        let full=height>1.;
+        let fraction=if full {1.} else {0.75};
+        let center=if full {[0.,0.,-0.0125]} else {[-2./3.,-1./6.,-0.0125]};
+        assert!((wet.fraction-fraction).abs()<1e-9,"{wet:?}");
+        assert!(length3(sub3(wet.center,center))<1e-9,"{wet:?}");
+        assert!((wet.gradient-if full {0.} else {0.25}).abs()<1e-9);
+        assert!(wet.spin_load.unwrap()[2]>0.);
+    }
     // Each narrow strip has its own pool. Most face pairs are disjoint.
     for exposed in [false,true] {
         let mut strips=PoolMesh {low,high:[4.,6.,2.],winding:1.,faces:vec![],index:vec![],drained:vec![]};
