@@ -575,20 +575,30 @@ impl Snapshot {
 
     pub(super) fn supplement(self, actor: &world::World, receipt: &mut Receipt<'_>, after_rows: usize) {
         if self.0.is_empty() { return; }
-        // Ordered writes already include aliases; don't replay their final
-        // values as extra changes when the journal covers only part of a sync.
-        let covered: HashSet<_> = receipt.0.values().flatten()
-            .map(|change| (change.id.as_str(), change.key.as_str())).collect();
+        // The last explicit write may differ from the committed value even
+        // when the property returned to its original value. Rows are unordered.
+        let mut last = HashMap::<(&str, &str), (usize, Option<&Json>)>::new();
+        for (&index, changes) in &receipt.0 {
+            for change in changes {
+                let entry = last.entry((&change.id, &change.key)).or_insert((index, None));
+                if index >= entry.0 { *entry = (index, change.value.as_deref()); }
+            }
+        }
         let mut changes = Vec::new();
         for (id,key,old) in self.0 {
-            if covered.contains(&(id.as_ref(), key.as_str())) { continue; }
+            let baseline = match last.get(&(id.as_ref(), key.as_str())) {
+                // Derived events without a payload already use the final read.
+                Some((_, None)) => continue,
+                Some((_, value)) => *value,
+                None => old.as_ref(),
+            };
             // Frame receipts own their derived pose events, including
             // deliberately silent aliases in FireCFrameChanged mode.
             if matches!(key.as_str(), "Position" | "Orientation" | "Rotation")
-                && covered.contains(&(id.as_ref(), "CFrame")) { continue; }
+                && last.contains_key(&(id.as_ref(), "CFrame")) { continue; }
             let Ok(new) = world::get_property_from_world(actor, &id, &key) else { continue };
             let Some(class) = actor.nodes.live_class_name(&id) else { continue };
-            if old.as_ref().is_some_and(|v| member_equal(class, &key, v, &new)) { continue; }
+            if baseline.is_some_and(|v| member_equal(class, &key, v, &new)) { continue; }
             changes.push(Change { id: id.to_string(), key, value: Some(Cow::Owned(new)) });
         }
         if !changes.is_empty() {

@@ -1471,6 +1471,39 @@ fn actor_snapshot_enum_notifications_match_journal_updates() -> mlua::Result<()>
 }
 
 #[test]
+fn actor_partial_property_journal_reports_final_value_and_touch_toggle() -> mlua::Result<()> {
+    let root = fixture();
+    root.borrow_mut().apply_delta(&json!({"version":1,"delta":true,"sequence":5,"actions":[
+        {"sequence":4,"kind":"create","node":{"id":"score","class_name":"IntValue",
+            "name":"Score","parent":"ws","properties":{"Value":1}}},
+        {"sequence":5,"kind":"set","id":"p","fields":{"CanTouch":true}}
+    ]}), None).unwrap();
+    let actor = Rc::new(RefCell::new(root.borrow().fork_for_actor("worker")));
+    let lua = Lua::new();
+    let queue = Rc::new(RefCell::new(super::scheduler::Scheduler::new()));
+    super::scheduler::install(&lua,&queue)?;
+    super::install_bindings(&lua,&actor)?;
+    lua.load(r#"
+        events, toggles = {}, 0
+        workspace.Score.Changed:Connect(function(value) table.insert(events, value) end)
+        workspace.Part:GetPropertyChangedSignal("CanTouch"):Connect(function() toggles += 1 end)
+    "#).exec()?;
+    let rows = [
+        json!({"sequence":6,"kind":"set","id":"score","fields":{"Value":2}}),
+        json!({"sequence":7,"kind":"set","id":"p","fields":{"CanTouch":false}}),
+        json!({"sequence":8,"kind":"set","id":"score","fields":{"Value":3}}),
+        json!({"sequence":9,"kind":"set","id":"score","fields":{"Value":1}}),
+        json!({"sequence":10,"kind":"set","id":"p","fields":{"CanTouch":true}}),
+    ];
+    root.borrow_mut().apply_delta(&json!({"version":1,"delta":true,"sequence":10,"actions":rows}),None).unwrap();
+    super::world::sync_actor_fork_with_lua(&lua,&actor,&root,&rows[..3])?;
+    super::world::sync_actor_fork_with_lua(&lua,&actor,&root,&[])?;
+    let step = super::scheduler::step(&lua,&queue,std::time::Instant::now(),std::time::Duration::from_secs(1));
+    assert!(step.errors.is_empty(),"{:?}",step.errors);
+    lua.load("assert(table.concat(events,',')=='2,3,1' and toggles==2,table.concat(events,',')..':'..toggles)").exec()
+}
+
+#[test]
 fn actor_snapshot_properties_publish_final_values_and_skip_unchanged_keys() -> mlua::Result<()> {
     let root = fixture();
     root.borrow_mut().apply_delta(&json!({"version":1,"delta":true,"sequence":4,"actions":[
