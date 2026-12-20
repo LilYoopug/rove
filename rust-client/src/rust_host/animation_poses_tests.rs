@@ -4117,6 +4117,71 @@ fn sorted_ownership_follows_controls_and_discards_one_frame_releases() {
 }
 
 #[test]
+fn zero_weight_ik_keeps_smoothing_until_settled_or_disabled() {
+    for mode in ["Position", "Transform", "Rotation", "LookAt"] {
+        let (lua, ctx) = setup();
+        lua.load(IK_RIG).exec().unwrap();
+        lua.load(format!(r#"
+            ik.Type=Enum.IKControlType.{mode}
+            ik.Pole=nil
+            ik.SmoothTime=.2
+            ik.Enabled=true
+            goal.CFrame=CFrame.new(4,3,-1)*CFrame.Angles(0,1,0)
+        "#)).exec().unwrap();
+        for edit in ["", "ik.Weight=0"] {
+            lua.load(edit).exec().unwrap();
+            step(&lua, &ctx, 0.02);
+            movement::flush_joint_poses(&lua, &ctx).unwrap();
+        }
+        lua.load(r#"
+            local at=ik:GetSmoothedFinalTarget()
+            assert(at~=ik:GetRawFinalTarget())
+            if ik.Type==Enum.IKControlType.LookAt then
+                assert(hand.CFrame.LookVector:FuzzyEq((at.Position-hand.Position).Unit,.001))
+            else
+                assert(hand.Position:FuzzyEq(at.Position,.001),tostring(hand.Position))
+                assert(hand.CFrame.LookVector:FuzzyEq(at.LookVector,.001))
+            end
+        "#).exec().unwrap();
+        for edit in ["", "ik.Weight=1", "ik.Weight=0; ik.Enabled=false"] {
+            lua.load(edit).exec().unwrap();
+            step(&lua, &ctx, if edit.is_empty() { 6. } else { 0.02 });
+            movement::flush_joint_poses(&lua, &ctx).unwrap();
+            if edit != "ik.Weight=1" {
+                lua.load("assert(joint.Transform==CFrame.identity and wrist.Transform==CFrame.identity)").exec().unwrap();
+                assert!(ensure_store(&lua).animation_poses.owned.is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+fn zero_weight_pole_can_bend_an_elbow_without_moving_the_hand() {
+    let (lua, ctx) = setup();
+    lua.load(IK_RIG).exec().unwrap();
+    lua.load(r#"
+        wrist.C0=CFrame.new(0,3,0)
+        goal.Position=Vector3.new(-2,0,0)
+        pole.Position=Vector3.new(0,4,0)
+        ik.Weight=0
+        ik.Enabled=true
+    "#).exec().unwrap();
+    for edit in ["", "ik.Pole=nil"] {
+        lua.load(edit).exec().unwrap();
+        step(&lua, &ctx, 0.02);
+        movement::flush_joint_poses(&lua, &ctx).unwrap();
+        lua.load(r#"
+            assert(hand.Position:FuzzyEq(Vector3.new(4,3,0),.001),tostring(hand.Position))
+            if ik.Pole then
+                assert(arm.Position.Y>3,tostring(arm.Position))
+            else
+                assert(arm.Position:FuzzyEq(Vector3.new(4,0,0),.001))
+            end
+        "#).exec().unwrap();
+    }
+}
+
+#[test]
 fn ik_queries_target_offsets_rotation_smoothing_and_priority() {
     let (lua, ctx) = setup();
     lua.load(IK_RIG).exec().unwrap();
