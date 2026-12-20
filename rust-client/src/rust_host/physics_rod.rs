@@ -146,6 +146,19 @@ pub(super) fn rebound_boundaries(mut delta: [f64;3], mut tangent: [f64;3], angul
     }
 }
 
+// With both stops at the same radius there is no free flight between
+// impacts. Integrate the bilateral constraint along the arc instead.
+pub(super) fn fixed_radius(kind: &ConstraintKind) -> Option<f64> {
+    match *kind {
+        ConstraintKind::Rod { length, limits: None } => Some(length),
+        ConstraintKind::Spring {
+            limits_enabled: true, min_length, max_length, stiffness, damping, max_force, ..
+        } if min_length == max_length && max_length >= 1e-6
+            && (max_force == 0. || (stiffness == 0. && damping == 0.)) => Some(max_length),
+        _ => None,
+    }
+}
+
 pub(super) fn passive(mc: &MechanicalConstraintSpec, bodies: &[SimulatedAssembly]) -> bool {
     [&mc.ep0, &mc.ep1].into_iter().all(|ep| match ep {
         ConstraintEndpoint::Static { velocity, angular, .. } =>
@@ -365,7 +378,12 @@ pub(super) fn sweep_steps(
     let accel = if ma == 0. { -gravity } else if mb == 0. { gravity } else { 0. };
     let slack = gap > (length * 1e-5).min(1e-5);
     let releasing = gap == 0. && dot3(delta, speed) < -1e-6 * length;
-    if accel != 0. && (matches!(mc.kind, ConstraintKind::Spring { .. })
+    let fixed = fixed_radius(&mc.kind).is_some();
+    let spring_min = match mc.kind {
+        ConstraintKind::Spring { min_length, .. } if !fixed => Some(min_length),
+        _ => None,
+    };
+    if accel != 0. && (spring_min.is_some()
         || (matches!(mc.kind, ConstraintKind::Rope { .. }) && (slack || releasing))) {
         let (min, factor) = match mc.kind {
             ConstraintKind::Spring { min_length, .. } => (min_length, 1.),
@@ -375,7 +393,7 @@ pub(super) fn sweep_steps(
         catch = accelerated_stop(delta, speed, kick * dt, dt, min, length);
         if catch.is_none() { return 1; }
         speed[1] += kick;
-    } else if let ConstraintKind::Spring { min_length, .. } = mc.kind {
+    } else if let Some(min_length) = spring_min {
         if min_length > 0. {
             catch = springs::compression(delta, speed, min_length, dt).map(|(time, _)| time);
         }
@@ -396,7 +414,7 @@ pub(super) fn sweep_steps(
     let free_pair = ma > 0. && mb > 0.;
     let mut translation = Aabb3::from_center_extents([0.; 3], [0.; 3]).swept(drift);
     if free_pair {
-        let factor = if matches!(mc.kind, ConstraintKind::Spring { .. }) { 1. } else { 0.5 };
+        let factor = if spring_min.is_some() { 1. } else { 0.5 };
         translation = translation.swept([0., -gravity * dt * dt * factor, 0.]);
     }
     let mut required = 0;
@@ -422,7 +440,7 @@ pub(super) fn sweep_steps(
         // A small anchor inside the orbit should not subdivide the whole
         // world. Keep candidates on the chord: those need subdivision too
         // to avoid reporting a collision through the empty interior.
-        let inner = if matches!(mc.kind, ConstraintKind::Rod { .. }) {
+        let inner = if fixed {
             let turn = if free_pair { angle } else { angle + gravity.abs() * dt * dt / length };
             radius * (1. - turn * turn / 8.) - extent - TOUCH_MARGIN
         } else { 0. };
@@ -729,9 +747,8 @@ pub(super) fn drift(
     mc: &MechanicalConstraintSpec, bodies: &mut [SimulatedAssembly], h: f64, gravity: f64,
 ) -> Option<Impact> {
     let (length, rope) = match mc.kind {
-        ConstraintKind::Rod { length, limits: None } => (length, false),
         ConstraintKind::Rope { length, winch: None, .. } => (length, true),
-        _ => return None,
+        _ => (fixed_radius(&mc.kind)?, false),
     };
     let state = |ep: &ConstraintEndpoint| match *ep {
         ConstraintEndpoint::Static { world_pos, velocity, .. } => (world_pos, velocity, 0.),
