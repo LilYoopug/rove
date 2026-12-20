@@ -2095,6 +2095,47 @@ fn outsider_operations_stay_in_workspace_and_keep_attachment_constraints() -> Re
 }
 
 #[test]
+fn split_constraint_recommendations_agree_across_both_attachments() -> Result<()> {
+    let (lua, _world) = setup()?;
+    lua.load(r#"
+        local geo=game:GetService("GeometryService")
+        local src,left,right=Instance.new("Part"),Instance.new("Part"),Instance.new("Part")
+        src.Size=p(8,2,2)
+        left.Size,right.Size=p(4,2,2),p(4,2,2)
+        src.CFrame=CFrame.new(12,3,0)*CFrame.Angles(0,0,math.pi/2)
+        left.CFrame,right.CFrame=src.CFrame*CFrame.new(-2,0,0),src.CFrame*CFrame.new(2,0,0)
+        local a,b=Instance.new("Attachment",src),Instance.new("Attachment",src)
+        a.Position,b.Position=p(-3,1,0),p(3,1,0)
+        local rope=Instance.new("RopeConstraint",src)
+        rope.Attachment0,rope.Attachment1=b,a
+        local force=Instance.new("VectorForce",src)
+        force.Attachment0=a
+        local function check(parts,expectedRight,expectedParent)
+            local rows=geo:CalculateConstraintsToPreserve(src,parts)
+            assert(#rows==3)
+            local seen={}
+            for _,row in rows do
+                local expected=if row.Attachment==a then left else expectedRight
+                assert(row.AttachmentParent==expected)
+                if row.Constraint==rope then
+                    assert(row.ConstraintParent==expectedParent,"conflicting rope parents")
+                    seen[row.Attachment]=true
+                else
+                    assert(row.Constraint==force and row.ConstraintParent==left)
+                end
+            end
+            assert(seen[a] and seen[b])
+            assert(rope.Parent==src and a.Parent==src and b.Parent==src)
+        end
+        check({left,right},right,right)
+        check({left},nil,nil)
+        rope.Attachment0,rope.Attachment1=a,b
+        check({right,left},right,left)
+        check({left},nil,nil)
+    "#).exec()
+}
+
+#[test]
 fn preservation_tracks_detached_endpoints_without_activating_them() -> Result<()> {
     let (lua, _world) = setup()?;
     lua.load(r#"
