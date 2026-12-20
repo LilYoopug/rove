@@ -273,6 +273,22 @@ pub(in crate::rust_host) fn received_bindings(lua: &Lua, ctx: &world::WorldRef, 
             !(st.loads.is_empty() && st.positions.is_empty() && st.active_touches.is_empty()));
     let character = character_touch::has_contacts(lua, w.uid);
     if local.is_none() && !character { return; }
+    // The committed hierarchy may already contain replacements with the
+    // same IDs and parents. Samples belong to the destroyed instances.
+    if let Some(st) = local.as_deref_mut().filter(|st| !st.loads.is_empty() || !st.positions.is_empty()) {
+        let removed: HashSet<_> = hierarchy.destroyed_ids().collect();
+        if !removed.is_empty() {
+            let gone = |id: &Arc<str>| removed.contains(id.as_ref());
+            st.loads.retain(|id, r| {
+                !gone(id) && !gone(&r.root) && !gone(&r.first)
+                    && !r.second.as_ref().is_some_and(gone)
+                    && !r.sockets.iter().flatten().any(gone)
+            });
+            st.positions.retain(|id, r| !removed.contains(id.as_str()) && !gone(&r.root) && !gone(&r.part));
+            trim_samples(&mut st.positions);
+            trim_samples(&mut st.loads);
+        }
+    }
     {
         let mut edits = HashMap::<_, Vec<_>>::new();
         for (index, id, old) in hierarchy.parent_edits() {
