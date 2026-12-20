@@ -2575,16 +2575,20 @@ pub(crate) fn sample_bounds(
             // If the overhead region exhausts the geometry budget, still
             // try the smaller body region for exact tangent contacts.
             let shared = if check_surface && cost>0 { edited_surface(shell) } else { None };
-            let edited = if check_surface && cost>0 && shared.is_none_or(|s| s.faces.len()>512) {
+            let limit = part_queries::MAX_CONTACT_FACES;
+            let edited = if check_surface && cost>0 && shared.is_none_or(|s| s.faces.len()>limit) {
                 let top = max.map(|v| v+pad);
                 let end = aabb_cell_bounds(low,top).map_or(hi,|(_,end)|end);
                 shell.edited_shore(grid,low,top,lo,end)
             } else { None };
-            let local = if check_surface && cost==0 && shell.faces.len()>512 {
+            // Cropping is an optimization, not a contact limit. Skip rebuilding
+            // the surface when the probe already encloses the entire lake.
+            let local = if check_surface && cost==0 && shell.faces.len()>512
+                && (0..3).any(|i| shell.low[i]<min[i] || shell.high[i]>max[i]) {
                 shell.local_shore(p,scale3(size,0.5))
             } else { None };
             let shell = edited.as_ref().or(shared).or(local.as_ref()).unwrap_or(shell);
-            if check_surface && shell.faces.len()<=512
+            if check_surface && shell.faces.len()<=limit
                 && (edited.is_some() || shared.is_some() || (cost==0 && contact[0]>0.)) {
                 if shell.faces.is_empty() { return Immersion::default(); }
                 shell_touch = if let Some((part,center,rotation,half))=mesh {

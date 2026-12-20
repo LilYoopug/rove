@@ -787,6 +787,8 @@ fn sphere_core(piece: Piece<'_>) -> Option<(V3, f64)> {
     }
 }
 
+pub(super) const MAX_CONTACT_FACES: usize = 16_384;
+
 pub(super) enum ShellProbe<'a> {
     Part(&'a PosedPrimitive),
     Mesh(V3, &'a [[V3;3]]),
@@ -795,7 +797,7 @@ pub(super) enum ShellProbe<'a> {
 // Both inputs are already closed surfaces. Recover shared vertices so the
 // indexed overlap query can check containment once per connected island.
 fn water_contact_body(tris: &[[V3; 3]], offset: V3, work: &mut usize) -> Option<Body> {
-    if tris.len() > 16384 { return None; }
+    if tris.len() > MAX_CONTACT_FACES { return None; }
     charge(work, tris.len() * 3).ok()?;
     let mut ids = HashMap::new();
     let mut vertices = Vec::new();
@@ -845,8 +847,14 @@ pub(super) fn shell_contact(shell:&[[V3;3]], probe:ShellProbe<'_>) -> Option<boo
         }
     } else if let ShellProbe::Part(part) = probe {
         let body = FixedGeometry::source(part);
+        let piece = body.piece(0);
+        let bounds = piece.bounds();
         for &bank in shell {
-            if touches(body.piece(0),Piece::Triangle(bank))? {return Some(true);}
+            let face = Piece::Triangle(bank);
+            if bounds.overlaps(face.bounds(), 1e-7)
+                && piece_distance(piece, face, &mut work).ok()? <= 1e-7 {
+                return Some(true);
+            }
         }
         return mesh_contains(shell,part.position,&mut work).ok();
     }
