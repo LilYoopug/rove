@@ -378,6 +378,17 @@ pub(super) fn sweep_steps(
     let delta = sub3(q, p);
     let gap = length - len3(delta);
     let mut speed = sub3(u, v);
+    // A spring can reach a stop from rest. Predict the same implicit
+    // drive as the substep, including gravity in the damper velocity.
+    // Centered endpoints share the impulse according to inverse mass.
+    if matches!(mc.kind, ConstraintKind::Spring { .. }) && passive_limits(&mc.kind).is_none() {
+        let fall = [0., gravity * dt, 0.];
+        let va = if ma > 0. { sub3(v, fall) } else { v };
+        let vb = if mb > 0. { sub3(u, fall) } else { u };
+        if let Some(impulse) = spring_impulse(mc, bodies, dt, p, q, va, vb) {
+            speed = add3(speed, scale3(impulse, ma + mb));
+        }
+    }
     let launch_speed = len3(speed);
     let mut catch = None;
     let accel = if ma == 0. { -gravity } else if mb == 0. { gravity } else { 0. };

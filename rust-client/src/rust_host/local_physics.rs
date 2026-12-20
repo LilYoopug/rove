@@ -6193,7 +6193,14 @@ fn run_simulation(
                 loads::solve(joint_loads.get_mut(index).map(|r| &mut r.1), mc, &mut assemblies, h,
                     |b| project_distance_constraint(&mc.ep0, &mc.ep1, b, length, 0., upper, !upper));
             }
-            if let Some(hit) = springs::impact(mc, &assemblies, h) {
+            if let Some(mut hit) = springs::impact(mc, &assemblies, h) {
+                // The implicit spring force depends on substep duration.
+                // A predicted split can still leave part of a flight past
+                // the stop. Sweep to the legal endpoint before contacts.
+                if rod::passive_limits(&mc.kind).is_none() || rail_budget_full {
+                    loads::solve(joint_loads.get_mut(index).map(|r| &mut r.1), mc, &mut assemblies, h,
+                        |b| hit.sweep_chord(mc, b, h));
+                }
                 limit_impacts.push((index, hit));
             }
         }
