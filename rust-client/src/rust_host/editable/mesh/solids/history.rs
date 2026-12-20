@@ -96,6 +96,7 @@ impl History {
                 "MeshSize",
                 "InitialSize",
                 "VertexCount",
+                "TriangleCount",
                 "CollisionGeometry",
                 "__MeshCovariance",
                 "__AeroGeometry",
@@ -116,9 +117,8 @@ impl History {
             }
             bytes += 512
                 + name.len()
-                + 4 * serde_json::to_vec(&(&properties, &attributes, &tags))
-                    .map_err(mlua::Error::external)?
-                    .len();
+                + 4 * crate::json_bounds::serialized_len(&(&properties, &attributes, &tags))
+                    .map_err(mlua::Error::external)?;
             if bytes > 4 * 1024 * 1024 || depth > 32 {
                 return Err(err("Solid operation history exceeds size or nesting limit"));
             }
