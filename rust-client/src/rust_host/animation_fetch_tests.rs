@@ -270,6 +270,49 @@ fn priority_select_nested_condition_round_trips_with_local_references() {
 }
 
 #[test]
+fn graph_rig_roundtrip_keeps_joint_data_and_wire_indices() {
+    let (lua, ctx, scheduler) = setup();
+    start(&lua, &scheduler, r#"
+        local provider=game:GetService("AnimationClipProvider")
+        local g=Instance.new("AnimationGraphDefinition")
+        local output=Instance.new("AnimationNodeDefinition",g)
+        output.NodeType=Enum.AnimationNodeType.GraphOutput
+        local rig=Instance.new("AnimationRigData",g)
+        rig.Name="Skeleton"
+        rig:SetAttribute("Version",3)
+        local model=Instance.new("Model")
+        local root=Instance.new("Bone",model)
+        root.Name="Root"
+        local tip=Instance.new("Bone",root)
+        tip.Name="Tip"
+        tip.Transform=CFrame.new(1,2,3)
+        assert(rig:LoadFromModel(model))
+        local clip=Instance.new("AnimationNodeDefinition",g)
+        clip.NodeType=Enum.AnimationNodeType.ClipNode
+        clip:SetAttribute("AnimationId","Run")
+        local wire=Instance.new("ObjectValue",output)
+        wire.Name,wire.Value="Pose",clip
+        local id=provider:RegisterAnimationClip(g)
+        tip.Name="Edited"
+        assert(rig:LoadFromModel(model) and provider:RegisterAnimationClip(g)~=id)
+        g:Destroy()
+        local copy=provider:GetAnimationClipAsync(id)
+        local out,data,source=unpack(copy:GetChildren())
+        assert(out.Pose.Value==source and source:GetAttribute("AnimationId")=="Run")
+        assert(data.Name=="Skeleton" and data:GetAttribute("Version")==3)
+        assert(table.concat(data:GetNames(),",")=="Root,Tip" and data:GetParents()[2]==1)
+        assert(data:GetTransforms()[2]==tip.Transform)
+        assert(provider:RegisterAnimationClip(copy)==id)
+        assert(data:LoadFromModel(model))
+        local again=provider:GetAnimationClipAsync(id)
+        assert(again.Skeleton:GetNames()[2]=="Tip")
+        completed=true
+    "#);
+    finish(&lua,&ctx,&scheduler);
+    assert!(lua.globals().get::<bool>("completed").unwrap());
+}
+
+#[test]
 fn graph_nodes_preserve_order_attributes_and_independent_pin_lists() {
     let (lua, ctx, scheduler) = setup();
     start(&lua, &scheduler, r#"

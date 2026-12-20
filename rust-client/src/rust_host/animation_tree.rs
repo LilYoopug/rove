@@ -341,7 +341,7 @@ impl Builder {
     }
 }
 
-fn rig_properties(rig: &Json) -> mlua::Result<serde_json::Map<String, Json>> {
+pub(super) fn rig_properties(rig: &Json) -> mlua::Result<serde_json::Map<String, Json>> {
     if !rig
         .get("name")
         .is_none_or(|v| v.as_str().is_some_and(|s| s.len() <= 1024))

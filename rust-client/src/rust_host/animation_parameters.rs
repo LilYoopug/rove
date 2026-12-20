@@ -1252,7 +1252,9 @@ pub(super) struct GraphNode {
     pub name: String,
     pub properties: serde_json::Map<String, Json>,
     pub attributes: serde_json::Map<String, Json>,
-    // Value nodes have no ordered pose inputs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rig: Option<Box<Json>>,
+    // Value nodes and skeletons have no ordered pose inputs.
     pub pins: Option<Vec<String>>,
 }
 
