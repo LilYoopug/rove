@@ -390,6 +390,9 @@ impl Bounds {
     // The upward faces of a convex solid tile its horizontal silhouette.
     // Flatten them about the part origin to measure projected area.
     pub(super) fn overhead(self, top: f64, visit: impl FnOnce(&mut dyn FnMut(V, V, f64))) -> bool {
+        if self.shape == 5 {
+            return super::capsule::overhead(self, top, visit);
+        }
         let points = Self {
             center: [0.; 3],
             ..self
@@ -417,7 +420,7 @@ impl Bounds {
     }
 }
 
-fn covered_projection(
+pub(super) fn covered_projection(
     center: V,
     top: f64,
     visit: impl FnOnce(&mut dyn FnMut(V, V, f64)),

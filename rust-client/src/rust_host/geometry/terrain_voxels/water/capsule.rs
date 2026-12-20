@@ -13,6 +13,72 @@ pub(super) fn extents(axes: [Vector; 3], h: Vector) -> Vector {
     })
 }
 
+// The silhouette is the projection of an ellipsoid swept along a segment.
+// Factor its 2D covariance into a disk-to-world basis, then align the first
+// basis vector with the projected segment. The Jacobian is constant and
+// cancels in the coverage ratio, even for stretched or tilted parts.
+pub(super) fn overhead(
+    body: box_cut::Bounds,
+    top: f64,
+    visit: impl FnOnce(&mut dyn FnMut(Vector, Vector, f64)),
+) -> bool {
+    let (r, s) = capsule_dimensions(scale3(body.half, 2.));
+    let radii = [body.half[0], r, body.half[2]];
+    let row = |i: usize| std::array::from_fn(|j| body.axes[j][i] * radii[j]);
+    let x = row(0);
+    let z = row(2);
+    let xx = length3(x);
+    let zx = dot3(x, z) / xx;
+    let zz = length3(box_cut::cross(x, z)) / xx;
+    if !(xx > 0. && zz > 0.) {
+        return false;
+    }
+    let dx = s * body.axes[1][0] / xx;
+    let dz = (s * body.axes[1][2] - zx * dx) / zz;
+    let span = dx.hypot(dz);
+    let (u, v) = if span > 0. {
+        (dx / span, dz / span)
+    } else {
+        (1., 0.)
+    };
+    let along = [xx * u, 0., zx * u + zz * v];
+    let across = [-xx * v, 0., -zx * v + zz * u];
+    box_cut::covered_projection(body.center, top, visit, |limits| {
+        let mut planes = [([0.; 3], 0.); 4];
+        for (out, &(n, level)) in planes.iter_mut().zip(limits) {
+            *out = ([dot3(n, along), 0., dot3(n, across)], level);
+        }
+        let mut area = 0.;
+        for (left, right, end) in [
+            (-span, span, None),
+            (-span - 1., -span, Some(-span)),
+            (span, span + 1., Some(span)),
+        ] {
+            if right <= left {
+                continue;
+            }
+            let mut poly = [[0.; 3]; 10];
+            poly[..4].copy_from_slice(&[
+                [left, 0., -1.],
+                [right, 0., -1.],
+                [right, 0., 1.],
+                [left, 0., 1.],
+            ]);
+            let n = box_cut::Cut::clip(&mut poly, 4, &planes[..limits.len()]);
+            if n < 3 {
+                continue;
+            }
+            area += if let Some(center) = end {
+                disc_integral([center, 0., 0.], 1., [0., 1., 0.], &poly[..n], None)
+                    .map_or(0., |d| d.1)
+            } else {
+                box_cut::projected_area(&poly[..n])
+            };
+        }
+        area
+    })
+}
+
 // Return the length of the horizontal waterline inside the clipped unit disk,
 // divided by the projection factor for the derivative with respect to height.
 fn chord(poly: &[Vector], n: Vector, level: f64, rr: f64) -> f64 {
@@ -190,6 +256,34 @@ fn square() -> [Vector; 10] {
     let mut poly = [[0.; 3]; 10];
     poly[..4].copy_from_slice(&[[-1., -1., 0.], [1., -1., 0.], [1., 1., 0.], [-1., 1., 0.]]);
     poly
+}
+
+#[test]
+fn capsule_overhead_distinguishes_dry_corners_from_gaps_along_the_barrel() {
+    for rotation in [
+        IDENTITY_ROT,
+        [0., -1., 0., 1., 0., 0., 0., 0., 1.],
+        [0.8, -0.6, 0., 0.6, 0.8, 0., 0., 0., 1.],
+        [0.8, 0., 0.6, 0., 1., 0., -0.6, 0., 0.8],
+    ] {
+        let body = box_cut::Bounds {
+            shape: 5,
+            half: [2., 5., 1.],
+            center: [0.; 3],
+            axes: axes_rot(&rotation),
+        };
+        let [x, y, z] = extents(body.axes, body.half);
+        let covered = |a, b| {
+            overhead(body, y, |add| {
+                add([-x, y, -z], [x, y + CELL_SIZE, z], 1.);
+                add([a, y, b], [x, y + CELL_SIZE, z], -1.);
+            })
+        };
+        assert!(covered(x - 0.01, z - 0.01), "{rotation:?}");
+        assert!(!covered(x - 0.01, -z), "{rotation:?}");
+        assert!(!covered(-x, z - 0.01), "{rotation:?}");
+        assert!(!covered(0., 0.), "{rotation:?}");
+    }
 }
 
 #[test]
