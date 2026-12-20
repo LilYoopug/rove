@@ -566,6 +566,21 @@ impl Drive {
         if let Some(j) = reaction { extend(j,-other/(inv+other)); }
     }
 
+    // Preview one base tick before reference bodies are bound. The frame
+    // already contains the reference's initial velocity and orientation.
+    pub(super) fn preview_linear(&self, body: &SimulatedAssembly, h: f64) -> [f64; 3] {
+        let relative = sub3(body.lin_vel, self.frame.support_velocity());
+        let (change, _) = self.correction(&self.frame.basis(&body.rot), relative, h / body.mass);
+        add3(body.lin_vel, change)
+    }
+
+    pub(super) fn preview_angular(&self, body: &SimulatedAssembly, h: f64) -> [f64; 3] {
+        let Limit::Magnitude(cap) = self.limit else { return body.ang_vel };
+        let target = add3(self.frame.support_velocity(), mul_mat_vec(&self.frame.basis(&body.rot), self.target));
+        let impulse = body.momentum(sub3(target, body.ang_vel));
+        add3(body.ang_vel, body.spin(align::cap(impulse, cap * h)))
+    }
+
     fn correction(
         &self,
         basis: &[f64; 9],

@@ -4103,6 +4103,44 @@ fn unrestricted_rails_carry_only_transverse_motion_through_frame_end() {
 }
 
 #[test]
+fn adaptive_stepping_respects_velocity_motor_impulse_limits() {
+    let (lua,ctx,_) = tests::setup_world(Vec::new());
+    world::set_engine_property(&ctx,"ws","PhysicsSteppingMethod",
+        serde_json::json!({"$enum":{"type":"PhysicsSteppingMethod","value":2}}),None).unwrap();
+    lua.load(r#"
+        workspace.Gravity = 144
+        for _,kind in {"LinearVelocity","AngularVelocity"} do
+            for i,rate in {30,90,180} do
+                local p = Instance.new("Part",workspace)
+                p.Size,p.CanCollide = Vector3.one,false
+                p.Position = Vector3.new(0,50,0)
+                local drive = Instance.new(kind,p)
+                drive.Attachment0 = Instance.new("Attachment",p)
+                drive.RelativeTo = Enum.ActuatorRelativeTo.World
+                local cap = p:GetMass()*rate*60
+                if kind == "LinearVelocity" then
+                    drive.VelocityConstraintMode = Enum.VelocityConstraintMode.Line
+                    drive.LineDirection = Vector3.xAxis
+                    drive.LineVelocity = 500
+                    drive.ForceLimitsEnabled = true
+                    drive.MaxForce = cap
+                else
+                    drive.AngularVelocity = Vector3.yAxis*500
+                    drive.MaxTorque = cap/6
+                end
+                workspace:StepPhysics(1/60)
+                local steps = 2^(i-1)
+                local drop = 144/3600*(steps+1)/(2*steps)
+                assert(math.abs(p.Position.Y-(50-drop))<.0001,kind.." "..rate.." "..p.Position.Y)
+                local speed = if kind == "LinearVelocity" then p.AssemblyLinearVelocity.X else p.AssemblyAngularVelocity.Y
+                assert(math.abs(speed-rate)<.001,kind.." speed "..speed)
+                p:Destroy()
+            end
+        end
+    "#).exec().unwrap();
+}
+
+#[test]
 fn adaptive_stepping_uses_net_force_and_torque_before_launch() {
     let (lua,ctx,_) = tests::setup_world(Vec::new());
     world::set_engine_property(&ctx,"ws","PhysicsSteppingMethod",
