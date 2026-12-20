@@ -1022,7 +1022,7 @@ pub(crate) fn replay_scale(
             && root.borrow().nodes.is_live(id)
             && root.borrow().nodes.local_revision(id) == Some(revision);
         // Physics feedback can change geometry without a script-local revision.
-        matched &= read["fingerprint"].as_str().is_some_and(|expected| {
+        matched = matched && read["fingerprint"].as_str().is_some_and(|expected| {
             read_fingerprint(root, id, row["id"].as_str().unwrap())
                 .is_ok_and(|actual| actual == expected)
         });
@@ -1032,8 +1032,10 @@ pub(crate) fn replay_scale(
         let mut actor = actor.borrow_mut();
         for read in reads {
             if let Some(id) = read["id"].as_str() {
-                if let Some(node) = root.nodes.get(id) {
-                    actor.nodes.insert(id.into(), node.clone());
+                // Share the authoritative record, including compact overlays.
+                // Preserve Actor-only instances for the normal fork refresh.
+                if root.nodes.contains_key(id) && !actor.nodes.same_entry(id, &root.nodes) {
+                    actor.nodes.adopt_entry(id, &root.nodes);
                 }
             }
         }

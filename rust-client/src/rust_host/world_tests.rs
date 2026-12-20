@@ -5209,6 +5209,24 @@ fn projected_scale_keeps_untouched_descendants_cold_and_parts_in_overlays() -> m
             assert_eq!(lua.load("return workspace.Rig.P63.Position.X").eval::<i32>()?, 63 * scale);
         }
     }
+    // Root and worker have independently edited the rig. Reject the worker's
+    // stale command without expanding the shared records on either side.
+    actor.borrow_mut().effects.clear();
+    actor_lua.load("workspace.Rig:ScaleTo(3)").exec()?;
+    lua.load("workspace.Rig.P1.Size = Vector3.new(9, 8, 7)").exec()?;
+    let journal = actor.borrow().effects["mutations"].as_array().unwrap().clone();
+    let report = super::actor_shadow::merge_actor_journal(&lua, &world, &actor, "worker", &journal)?;
+    assert_eq!(report.conflicts, ["model_scale:stale_target"]);
+    let root = world.borrow();
+    let worker = actor.borrow();
+    assert_eq!(worker.scale_state.baseline("rig"), root.scale_state.baseline("rig"));
+    for i in 0..64 {
+        assert!(!root.nodes.is_materialized(&format!("f{i}")));
+        assert!(worker.nodes.same_entry(&format!("p{i}"), &root.nodes));
+    }
+    drop(worker);
+    drop(root);
+    actor_lua.load("assert(workspace.Rig:GetScale() == 1 and workspace.Rig.P1.Size.X == 9)").exec()?;
     Ok(())
 }
 
