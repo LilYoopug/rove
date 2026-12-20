@@ -23,6 +23,15 @@ fn graph_cframe_math_matches_luau() {
         "Vector2.new(1,2):lerp(Vector2.new(3,7),.25):Dot(Vector2.yAxis)",
         "Color3.fromRGB(15,200,30):Lerp(Color3.new(1,0,0),.3).G",
         "CFrame.Angles(0,.5,0):Lerp(CFrame.new(1,2,3),.5).LookVector.X",
+        "CFrame.new(3,4,5):Inverse().Y",
+        "CFrame.Angles(.4,.7,.8):ToObjectSpace(CFrame.new(3,4,5)).X",
+        "CFrame.Angles(.4,.7,.8):ToWorldSpace(CFrame.new(3,4,5)).Z",
+        "CFrame.new(1,2,3):toObjectSpace():inverse().Y",
+        "CFrame.new(3,4,5):PointToWorldSpace().Y",
+        "CFrame.new(3,4,5):VectorToWorldSpace(Vector3.one).X",
+        "CFrame.Angles(.2,.7,.1):VectorToObjectSpace(Vector3.yAxis):Dot(Vector3.zAxis)",
+        "(CFrame.new(90000,50000,-40000)*CFrame.Angles(.4,.3,.2)):PointToObjectSpace(Vector3.new(90001,50003,-40002)).Y",
+        "CFrame.new(2,3,4):pointToWorldSpace(Vector3.one,Vector3.zero).Z",
     ] {
         let expected = lua
             .load(format!("return {expression}"))
@@ -77,6 +86,11 @@ fn vector_graph_inputs_support_components_and_arithmetic() {
         "Move:Dot(Move,1)",
         "Move:Destroy()",
         "Move:Lerp(Move,true).X",
+        "Move:Inverse().X",
+        "CFrame.identity:VectorToWorldSpace(Stick).X",
+        "CFrame.identity:ToObjectSpace(Move).X",
+        "CFrame.identity:PointToObjectSpace(Move,Stick).X",
+        "CFrame.identity:Inverse(Move).X",
     ] {
         assert!(
             Formula::parse(bad, &defaults)
@@ -284,7 +298,9 @@ fn graph_math_matches_luau() {
 }
 
 pub(super) struct Formula(Vec<Op>);
+enum Space { Frame, Point, Vector }
 enum Op {
+    Space(Space, bool, usize),
     Frame(FrameCtor, usize),
     Tuple(Tuple),
     Construct(Kind, bool),
@@ -598,6 +614,36 @@ impl Parser<'_> {
         Some(())
     }
 
+    fn space(&mut self, depth: usize) -> Option<()> {
+        let inverse = self.keyword("Inverse") || self.keyword("inverse");
+        let (kind, invert) = if inverse {
+            (Space::Frame, true)
+        } else {
+            let (_, _, kind, invert) = [
+                ("ToWorldSpace", "toWorldSpace", Space::Frame, false),
+                ("ToObjectSpace", "toObjectSpace", Space::Frame, true),
+                ("PointToWorldSpace", "pointToWorldSpace", Space::Point, false),
+                ("PointToObjectSpace", "pointToObjectSpace", Space::Point, true),
+                ("VectorToWorldSpace", "vectorToWorldSpace", Space::Vector, false),
+                ("VectorToObjectSpace", "vectorToObjectSpace", Space::Vector, true),
+            ].into_iter().find(|(a,b,_,_)| self.keyword(a) || self.keyword(b))?;
+            (kind, invert)
+        };
+        self.eat("(").then_some(())?;
+        let mut count = 0;
+        if !self.eat(")") {
+            if inverse { return None; }
+            loop {
+                self.expr(0, depth + 1)?;
+                count += 1;
+                if self.eat(")") { break; }
+                self.eat(",").then_some(())?;
+            }
+        }
+        self.code.push(Op::Space(kind, invert, count));
+        Some(())
+    }
+
     fn expr(&mut self, min: u8, depth: usize) -> Option<()> {
         if depth >= 32 || self.code.len() >= 128 {
             return None;
@@ -716,7 +762,8 @@ impl Parser<'_> {
                 } else if self.keyword("Lerp") || self.keyword("lerp") {
                     Op::Interpolate
                 } else {
-                    return None;
+                    self.space(depth)?;
+                    continue;
                 };
                 self.eat("(").then_some(())?;
                 self.expr(0, depth + 1)?;
@@ -880,6 +927,35 @@ impl Formula {
             let value = match op {
                 Op::Local(slot) => stack[*slot].clone(),
                 Op::Tuple(v) => Components(*v),
+                Op::Space(kind, invert, count) => {
+                    n = n.checked_sub(*count + 1)?;
+                    let Frame(source) = &stack[n] else { return None };
+                    let base = source.value();
+                    // Scalar expressions take the first result, but all arguments must be valid.
+                    let args = &stack[n + 1..n + 1 + count];
+                    match kind {
+                        Space::Frame => {
+                            if !args.iter().all(|a| matches!(a, Frame(_))) { return None; }
+                            let base = if *invert { cframe::inverse(&base).ok()? } else { base };
+                            let result = match args.first() {
+                                Some(Frame(f)) => cframe::compose_roblox(&base, &f.value()),
+                                _ => base,
+                            };
+                            Frame(FrameData::from_frame(result)?)
+                        }
+                        Space::Point | Space::Vector => {
+                            if !args.iter().all(|a| matches!(a, Components(Tuple(Kind::V3, _)))) {
+                                return None;
+                            }
+                            let v = match args.first() {
+                                Some(Components(Tuple(_, v))) => v.map(f64::from),
+                                _ => [0.; 3],
+                            };
+                            let mapped = cframe::map_space(&base, v, *invert, matches!(kind, Space::Point));
+                            Components(Tuple(Kind::V3, mapped.map(|x| x as f32)))
+                        }
+                    }
+                }
                 Op::Dot | Op::Cross => {
                     n = n.checked_sub(2)?;
                     let (Components(Tuple(kind, a)), Components(Tuple(other, b))) =

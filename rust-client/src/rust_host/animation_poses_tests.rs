@@ -667,6 +667,27 @@ fn animation_graph_vector_drivers_follow_runtime_and_default_values() {
 }
 
 #[test]
+fn graph_space_conversions_update_locomotion_when_facing_changes() {
+    for player in [false,true] {
+        let (lua,ctx)=setup();
+        start_blend_expression(&lua,player,
+            "local v=Facing:VectorToObjectSpace(Move)\nreturn math.abs(v.X)");
+        step(&lua,&ctx,0.);
+        for (name,x) in [("Idle",0.),("Walk",4.),("Run",12.)] {
+            complete(&lua,name,clip(x));
+        }
+        step(&lua,&ctx,1.);
+        lua.load("assert(joint.Transform.X==0); movement:SetParameter('Move',Vector3.xAxis)").exec().unwrap();
+        step(&lua,&ctx,0.);
+        lua.load("assert(joint.Transform.X==6); movement:SetParameter('Facing',CFrame.new(100,0,10)*CFrame.Angles(0,math.pi/2,0))").exec().unwrap();
+        step(&lua,&ctx,0.);
+        lua.load("assert(math.abs(joint.Transform.X)<.001); movement:SetParameter('Facing',nil)").exec().unwrap();
+        step(&lua,&ctx,0.);
+        lua.load("assert(joint.Transform.X==6)").exec().unwrap();
+    }
+}
+
+#[test]
 fn graph_vector_methods_drive_live_movement_blends() {
     for player in [false,true] {
         let (lua,ctx)=setup();
