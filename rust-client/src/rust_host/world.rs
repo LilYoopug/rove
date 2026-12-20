@@ -3978,7 +3978,7 @@ pub fn sync_actor_fork_with_lua(
     } else {
         Default::default()
     };
-    let mut attribute_events = super::attribute_events::prepare(actor_world, journal, None);
+    let mut attribute_events = super::attribute_events::prepare_for_actor(lua, actor_world, journal, &listened);
     let mut hierarchy_events = super::hierarchy_events::prepare(lua, actor_world, journal, None)?;
     if journal.is_empty() && !listened.is_empty() {
         let actor = actor_world.borrow();

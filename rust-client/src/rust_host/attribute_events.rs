@@ -74,8 +74,22 @@ pub(super) fn relevant(action: &Json) -> bool {
 
 /// Prepare before validation; publish only after the transaction commits.
 /// Actor journals use top-level name/value, received updates attribute_update.
-pub(super) fn prepare(ctx: &WorldRef, actions: &[Json], previous: Option<u64>) -> Receipt {
+#[cfg(test)]
+fn prepare(ctx: &WorldRef, actions: &[Json], previous: Option<u64>) -> Receipt {
     prepare_received(ctx, actions, previous, &Default::default())
+}
+
+pub(super) fn prepare_for_actor(
+    lua: &Lua, ctx: &WorldRef, actions: &[Json],
+    listened: &std::collections::HashSet<std::sync::Arc<str>>,
+) -> Receipt {
+    // An attribute edit can change live collection membership and install
+    // new listeners during refresh, even on an initially unobserved part.
+    if world::live_collections::has_active(lua, ctx) {
+        return prepare_received(ctx, actions, None, &Default::default());
+    }
+    if listened.is_empty() { return Receipt::default(); }
+    prepare_where(ctx, actions, None, &Default::default(), |id| listened.contains(id))
 }
 
 /// Compare final snapshot values only for surviving listeners. A single-key
@@ -121,17 +135,19 @@ pub(super) fn prepare_snapshot(
 
 pub(super) fn prepare_received(ctx: &WorldRef, actions: &[Json], previous: Option<u64>,
     hierarchy: &super::hierarchy_events::Receipt) -> Receipt {
+    prepare_where(ctx, actions, previous, hierarchy, |_| true)
+}
+
+fn prepare_where(ctx: &WorldRef, actions: &[Json], previous: Option<u64>,
+    hierarchy: &super::hierarchy_events::Receipt, observe: impl Fn(&str) -> bool) -> Receipt {
     let fresh = |a: &Json| previous.is_none_or(|seq| a["sequence"].as_u64().unwrap_or(0) > seq);
     let mut receipt = Receipt::default();
-    if !actions.iter().any(|a| fresh(a) && relevant(a)) {
-        return receipt;
-    }
-    let world = ctx.borrow();
     // A replacement snapshot must also compare keys absent from the new
     // map. For ordinary deltas only the named keys can generate events.
     let mut touched = HashMap::<&str, Option<BTreeSet<&str>>>::new();
     for action in actions.iter().filter(|a| fresh(a) && relevant(a)) {
         let Some(id) = action["id"].as_str() else { continue };
+        if !observe(id) { continue; }
         let keys = touched.entry(id).or_insert_with(|| Some(BTreeSet::new()));
         if action["kind"] != "attribute" {
             *keys = None;
@@ -141,6 +157,8 @@ pub(super) fn prepare_received(ctx: &WorldRef, actions: &[Json], previous: Optio
             }
         }
     }
+    if touched.is_empty() { return receipt; }
+    let world = ctx.borrow();
     let mut states = HashMap::<&str, State>::new();
     let queue_early = previous.is_some() && world.tolerate_unknown_sets;
     let mut pending = HashMap::<&str, HashMap<&str, &Json>>::new();
@@ -239,6 +257,7 @@ pub(super) fn prepare_received(ctx: &WorldRef, actions: &[Json], previous: Optio
         let Some(id) = action["id"].as_str() else {
             continue;
         };
+        if !touched.contains_key(id) { continue; }
         if !states.contains_key(id) {
             let Some(known) = world.nodes.attributes_known(id).filter(|_| !queue_early ||
                 (!consumed.contains(id) && world.nodes.is_live(id))) else {
