@@ -163,6 +163,20 @@ fn multiline_graphs_resolve_locals_and_early_returns() {
         "local a,b=(CFrame.identity:PointToObjectSpace(Vector3.one,Vector3.zero)) return if b==nil then a.X else 0",
         "local a,b=CFrame.new(Speed,2,3):PointToWorldSpace() return if b==nil then a.X else 0",
         "local a,b=Speed,Speed+1 local a,b=b,a return a-b",
+        "local f=CFrame.new(Speed,2,3)*CFrame.Angles(.2,.3,.4) return CFrame.new(f:GetComponents()).RightVector.X",
+        "local f=CFrame.Angles(.2,Speed,.4) return CFrame.fromOrientation(f:ToOrientation()).LookVector.X",
+        "local f=CFrame.Angles(.2,Speed,.4) return CFrame.fromAxisAngle(f:ToAxisAngle()).UpVector.Z",
+        "local f=CFrame.Angles(.2,Speed,.4) return Vector3.new(f:ToOrientation()).Y",
+        "local f=CFrame.new(Speed,2,3) local a,b=f:PointToObjectSpace(f:PointToWorldSpace(Vector3.one,Vector3.yAxis)) return b.X+a.Y",
+        "local f=CFrame.new(Speed,2,3) local a,b=f:PointToObjectSpace((f:PointToWorldSpace(Vector3.one,Vector3.yAxis))) return if b==nil then a.Y else 9",
+        "local f=CFrame.new(Speed,2,3) local a,b=f:PointToObjectSpace(f:PointToWorldSpace(Vector3.one,Vector3.yAxis),Vector3.zero) return b.X",
+        "local i,f=math.modf(-Speed-.75) return i+2*f",
+        "local m,e=math.frexp(-Speed) return m+e",
+        "return math.ldexp(math.frexp(Speed+1e-310))",
+        "return math.max(CFrame.new(Speed,2,3):GetComponents())",
+        "return math.abs(math.modf(-Speed-.75))",
+        "return math.pow(2,math.modf(Speed+.5))",
+        "return math.min(10,math.modf(-Speed-.75))",
         "local x = Speed > 2\nif x then return 1 elseif Speed==2 then return .5 else return 0 end",
         "if Speed == 0 then return 8 end\nlocal v=16/Speed\nreturn v",
         "local state=if Speed>2 then 'fast' else 'slow'\nreturn if state=='slow' then 0 else Speed",
@@ -388,6 +402,7 @@ enum Op {
     Short(bool, usize),
     Neg,
     Binary(u8),
+    SplitMath(fn(f64) -> [f64; 2], usize),
     UnaryMath(fn(f64) -> f64),
     BinaryMath(fn(f64, f64) -> f64),
     Lerp,
@@ -400,7 +415,7 @@ struct Parser<'a> {
     defaults: &'a serde_json::Map<String, Json>,
     code: Vec<Op>,
     locals: Vec<&'a str>,
-    expandable: Option<usize>,
+    expandable: Option<(usize, usize)>,
 }
 
 impl Parser<'_> {
@@ -428,21 +443,7 @@ impl Parser<'_> {
         } else {
             return None;
         };
-        self.eat("(").then_some(())?;
-        let mut n = 0;
-        if !self.eat(")") {
-            loop {
-                if n == 12 {
-                    return None;
-                }
-                self.expr(0, depth + 1)?;
-                n += 1;
-                if !self.eat(",") {
-                    break;
-                }
-            }
-            self.eat(")").then_some(())?;
-        }
+        let n = self.arguments(depth)?;
         match (ctor, n) {
             (FrameCtor::New, 0 | 1 | 2 | 3 | 7 | 12)
             | (FrameCtor::Angles | FrameCtor::Orientation, 3)
@@ -457,18 +458,12 @@ impl Parser<'_> {
     fn constructor(&mut self, kind: Kind, depth: usize) -> Option<()> {
         let rgb = kind == Kind::Color && self.keyword("fromRGB");
         if rgb || self.keyword("new") {
-            self.eat("(").then_some(())?;
-            if !rgb && self.eat(")") {
+            let count = self.arguments(depth)?;
+            if !rgb && count == 0 {
                 self.code.push(Op::Tuple(Tuple(kind, [0.; 3])));
                 return Some(());
             }
-            for i in 0..kind.len() {
-                if i > 0 {
-                    self.eat(",").then_some(())?;
-                }
-                self.expr(0, depth + 1)?;
-            }
-            self.eat(")").then_some(())?;
+            if count != kind.len() { return None; }
             self.code.push(Op::Construct(kind, rgb));
         } else {
             if kind == Kind::Color {
@@ -549,12 +544,7 @@ impl Parser<'_> {
                     self.code.push(Op::Drop(count - names.len()));
                 } else if count < names.len() {
                     let extra = names.len() - count;
-                    if self.expandable == self.code.len().checked_sub(1) {
-                        match self.code.last_mut()? {
-                            Op::Unpack(_, width) | Op::Space { width, .. } => *width += extra,
-                            _ => return None,
-                        }
-                    } else {
+                    if self.expand(0, Some(1 + extra)) == 1 {
                         self.code.extend((0..extra).map(|_| Op::Nil));
                     }
                 }
@@ -655,25 +645,26 @@ impl Parser<'_> {
             self.code.push(Op::Number(std::f64::consts::PI));
             return Some(());
         }
-        self.eat("(").then_some(())?;
-        self.expr(0, depth + 1)?;
         if matches!(name, "min" | "max") {
-            // Fold as we go: argument count doesn't increase the evaluation stack.
-            while self.eat(",") {
+            self.eat("(").then_some(())?;
+            let mut first = true;
+            loop {
                 self.expr(0, depth + 1)?;
-                self.code.push(Op::BinaryMath(if name == "min" {
-                    f64::min
-                } else {
-                    f64::max
-                }));
+                let last = self.eat(")");
+                let width = if last { self.expand(depth + 1, None) } else { 1 };
+                for _ in usize::from(first)..width {
+                    self.code.push(Op::BinaryMath(if name == "min" { f64::min } else { f64::max }));
+                }
+                if last { return Some(()); }
+                self.eat(",").then_some(())?;
+                first = false;
             }
-            return self.eat(")").then_some(());
         }
+        let count = self.arguments(depth)?;
         let (arity, op) = match name {
-            "log" if self.eat(",") => {
-                self.expr(0, depth + 1)?;
+            "log" if count == 2 => {
                 (
-                    1,
+                    2,
                     Op::BinaryMath(|x, base| match base {
                         2. => x.log2(),
                         10. => x.log10(),
@@ -687,7 +678,8 @@ impl Parser<'_> {
             "sinh" => (1, Op::UnaryMath(f64::sinh)),
             "cosh" => (1, Op::UnaryMath(f64::cosh)),
             "tanh" => (1, Op::UnaryMath(f64::tanh)),
-            "modf" => (1, Op::UnaryMath(f64::trunc)),
+            "modf" => (1, Op::SplitMath(|x| [x.trunc(), x.fract().copysign(x)], 1)),
+            "frexp" => (1, Op::SplitMath(split_exponent, 1)),
             "fmod" => (2, Op::BinaryMath(|a, b| a % b)),
             "ldexp" => (2, Op::BinaryMath(scale_exponent)),
             "abs" => (1, Op::UnaryMath(f64::abs)),
@@ -711,11 +703,17 @@ impl Parser<'_> {
             "map" => (5, Op::Map),
             _ => return None,
         };
-        for _ in 1..arity {
-            self.eat(",").then_some(())?;
-            self.expr(0, depth + 1)?;
+        if count != arity {
+            // Fixed-arity math ignores surplus returns from a trailing call.
+            // Keep rejecting explicitly supplied extra arguments.
+            if count < arity { return None; }
+            let width = self.expand(depth + 1, None);
+            if count - arity >= width { return None; }
+            self.expand(depth + 1, Some(width - (count - arity)));
         }
-        self.eat(")").then_some(())?;
+        if matches!(op, Op::SplitMath(..)) {
+            self.expandable = Some((depth, self.code.len()));
+        }
         self.code.push(op);
         Some(())
     }
@@ -737,9 +735,29 @@ impl Parser<'_> {
         };
         let count = self.arguments(depth)?;
         if inverse && count != 0 { return None; }
-        if depth == 0 { self.expandable = Some(self.code.len()); }
+        self.expandable = Some((depth, self.code.len()));
         self.code.push(Op::Space { kind, invert, count, width: 1 });
         Some(())
+    }
+
+    // Only a bare call at the end of a list expands. Parentheses and
+    // operators change the depth or leave a different instruction last.
+    fn expand(&mut self, depth: usize, requested: Option<usize>) -> usize {
+        if self.expandable != Some((depth, self.code.len().saturating_sub(1))) {
+            return 1;
+        }
+        let (width, natural) = match self.code.last_mut() {
+            Some(Op::Unpack(parts, width)) => (width, match parts {
+                FrameParts::Euler(_) => 3,
+                FrameParts::AxisAngle => 2,
+                FrameParts::Matrix => 12,
+            }),
+            Some(Op::Space { count, width, .. }) => (width, (*count).max(1)),
+            Some(Op::SplitMath(_, width)) => (width, 2),
+            _ => return 1,
+        };
+        *width = requested.unwrap_or(natural);
+        *width
     }
 
     fn arguments(&mut self, depth: usize) -> Option<usize> {
@@ -749,7 +767,10 @@ impl Parser<'_> {
             loop {
                 self.expr(0, depth + 1)?;
                 count += 1;
-                if self.eat(")") { break; }
+                if self.eat(")") {
+                    count += self.expand(depth + 1, None) - 1;
+                    break;
+                }
                 self.eat(",").then_some(())?;
             }
         }
@@ -892,7 +913,7 @@ impl Parser<'_> {
                 } else { None };
                 if let Some(parts) = parts {
                     if self.arguments(depth)? != 0 { return None; }
-                    if depth == 0 { self.expandable = Some(self.code.len()); }
+                    self.expandable = Some((depth, self.code.len()));
                     self.code.push(Op::Unpack(parts, 1));
                     continue;
                 }
@@ -1005,6 +1026,16 @@ impl Parser<'_> {
     }
 }
 
+fn split_exponent(x: f64) -> [f64; 2] {
+    if x == 0. { return [x, 0.]; }
+    // Normalize subnormals exactly before extracting the biased exponent.
+    let (value, offset) = if x.is_subnormal() { (x * (1u64 << 52) as f64, 52) } else { (x, 0) };
+    let bits = value.to_bits();
+    let exponent = ((bits >> 52) & 0x7ff) as i32 - 1022 - offset;
+    let mantissa = f64::from_bits((bits & !(0x7ff << 52)) | (1022 << 52));
+    [mantissa, exponent as f64]
+}
+
 // Split large powers into normal factors so a tiny input can still be
 // scaled up, or a large input down, without overflowing the factor itself.
 fn scale_exponent(mut x: f64, exponent: f64) -> f64 {
@@ -1095,6 +1126,17 @@ impl Formula {
                     Frame(FrameData::from_frame(CFrameValue::new(
                         f.0.map(f64::from), cframe::orthonormalize(f.1.map(f64::from)),
                     ))?)
+                }
+                Op::SplitMath(split, width) => {
+                    n = n.checked_sub(1)?;
+                    let pair = split(stack[n].number()?);
+                    let output = stack.get_mut(n..n + width)?;
+                    output.fill(Nil);
+                    for (slot, value) in output.iter_mut().zip(pair) {
+                        *slot = Num(value);
+                    }
+                    n += width;
+                    continue;
                 }
                 Op::Unpack(parts, width) => {
                     n = n.checked_sub(1)?;
