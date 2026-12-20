@@ -17,6 +17,12 @@ fn graph_cframe_math_matches_luau() {
         "(CFrame.Angles(.2,.4,.6)*CFrame.new(1,2,3)).X",
         "(CFrame.new(2,3,4)-Vector3.one).Y",
         "(CFrame.new()+Vector3.one).Rotation.RightVector.X",
+        "Vector3.new(1,2,3):Dot(Vector3.new(4,-1,2))",
+        "Vector3.xAxis:Cross(Vector3.yAxis):Dot(Vector3.zAxis)",
+        "Vector2.new(-2,3):Cross(Vector2.new(1,5))",
+        "Vector2.new(1,2):lerp(Vector2.new(3,7),.25):Dot(Vector2.yAxis)",
+        "Color3.fromRGB(15,200,30):Lerp(Color3.new(1,0,0),.3).G",
+        "CFrame.Angles(0,.5,0):Lerp(CFrame.new(1,2,3),.5).LookVector.X",
     ] {
         let expected = lua
             .load(format!("return {expression}"))
@@ -64,6 +70,13 @@ fn vector_graph_inputs_support_components_and_arithmetic() {
         "(Move + Stick).X",
         "Vector3.zero.Unit.X",
         "Tint.X",
+        "Tint:Dot(Tint)",
+        "Move:Cross(Stick).X",
+        "Move:Lerp(Stick,.25).Y",
+        "Stick:Dot()",
+        "Move:Dot(Move,1)",
+        "Move:Destroy()",
+        "Move:Lerp(Move,true).X",
     ] {
         assert!(
             Formula::parse(bad, &defaults)
@@ -276,6 +289,9 @@ enum Op {
     Tuple(Tuple),
     Construct(Kind, bool),
     Member(&'static str),
+    Dot,
+    Cross,
+    Interpolate,
     Local(usize),
     Return,
     Number(f64),
@@ -691,7 +707,30 @@ impl Parser<'_> {
                 Op::Param(token.to_owned(), default.clone())
             });
         }
-        while !self.rest.trim_start().starts_with("..") && self.eat(".") {
+        loop {
+            if self.eat(":") {
+                let method = if self.keyword("Dot") {
+                    Op::Dot
+                } else if self.keyword("Cross") {
+                    Op::Cross
+                } else if self.keyword("Lerp") || self.keyword("lerp") {
+                    Op::Interpolate
+                } else {
+                    return None;
+                };
+                self.eat("(").then_some(())?;
+                self.expr(0, depth + 1)?;
+                if matches!(method, Op::Interpolate) {
+                    self.eat(",").then_some(())?;
+                    self.expr(0, depth + 1)?;
+                }
+                self.eat(")").then_some(())?;
+                self.code.push(method);
+                continue;
+            }
+            if self.rest.trim_start().starts_with("..") || !self.eat(".") {
+                break;
+            }
             let member = [
                 "X",
                 "Y",
@@ -841,6 +880,39 @@ impl Formula {
             let value = match op {
                 Op::Local(slot) => stack[*slot].clone(),
                 Op::Tuple(v) => Components(*v),
+                Op::Dot | Op::Cross => {
+                    n = n.checked_sub(2)?;
+                    let (Components(Tuple(kind, a)), Components(Tuple(other, b))) =
+                        (&stack[n], &stack[n+1]) else { return None };
+                    if kind != other || *kind == Kind::Color { return None; }
+                    if matches!(op, Op::Dot) {
+                        let dot = a[0]*b[0] + a[1]*b[1] + a[2]*b[2];
+                        Num(dot.is_finite().then_some(dot as f64)?)
+                    } else if *kind == Kind::V2 {
+                        let cross = a[0]*b[1] - a[1]*b[0];
+                        Num(cross.is_finite().then_some(cross as f64)?)
+                    } else {
+                        Components(Tuple(Kind::V3, [
+                            a[1]*b[2] - a[2]*b[1],
+                            a[2]*b[0] - a[0]*b[2],
+                            a[0]*b[1] - a[1]*b[0],
+                        ]))
+                    }
+                }
+                Op::Interpolate => {
+                    n = n.checked_sub(3)?;
+                    let t = stack[n+2].number()? as f32;
+                    if !t.is_finite() { return None; }
+                    match (&stack[n], &stack[n+1]) {
+                        (Frame(a), Frame(b)) => Frame(FrameData::from_frame(
+                            cframe::lerp_frame(&a.value(), &b.value(), t)
+                        )?),
+                        (Components(Tuple(kind,a)), Components(Tuple(other,b))) if kind == other => {
+                            Components(Tuple(*kind, std::array::from_fn(|i| a[i]+(b[i]-a[i])*t)))
+                        }
+                        _ => return None,
+                    }
+                }
                 Op::Construct(kind, rgb) => {
                     n -= kind.len();
                     let mut v = [0.; 3];
