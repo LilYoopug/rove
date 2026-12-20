@@ -228,6 +228,27 @@ fn sample(
             by_id.entry(id).or_default().push(index);
         }
     }
+    // Clock grouping and pose sampling must agree on the most specific
+    // compatible suffix, including ties and explicit target overrides.
+    let ancestors = std::cell::OnceCell::new();
+    let mut matched = Vec::new();
+    let select = |targets: &[usize], path: &[String], explicit: bool, out: &mut Vec<usize>| {
+        out.clear();
+        if explicit || path.len() <= 2 {
+            out.extend_from_slice(targets);
+            return;
+        }
+        let paths = ancestors.get_or_init(|| ancestry(ctx, graph, joints));
+        let mut best = 0;
+        for &index in targets {
+            let Some(depth) = paths.depth(&joints[index].id, &path[..path.len()-1]) else { continue };
+            if depth > best {
+                best = depth;
+                out.clear();
+            }
+            if depth == best { out.push(index); }
+        }
+    };
     let mut joint_dt = vec![intervals[0]; joints.len()];
     if intervals.iter().any(|&dt| dt != intervals[0]) {
         let mut parents: Vec<_> = (0..intervals.len()).collect();
@@ -246,14 +267,16 @@ fn sample(
                 for channel in &clip.poses().channels {
                     budget = budget.checked_sub(1).ok_or_else(|| err("ApplyJointVelocities exceeds channel limit"))?;
                     let [.., a, b] = channel.path.as_slice() else { continue };
-                    let targets = if let Some(id) = t.targets.as_ref().and_then(|m| m.get(b)) {
+                    let explicit = t.targets.as_ref().and_then(|m| m.get(b));
+                    let targets = if let Some(id) = explicit {
                         by_id.get(id.as_ref())
                     } else {
                         by_path.get(a).and_then(|v| v.get(b))
                     };
                     let Some(targets) = targets else { continue };
                     budget = budget.checked_sub(targets.len()).ok_or_else(|| err("ApplyJointVelocities exceeds channel limit"))?;
-                    for &j in targets {
+                    select(targets, &channel.path, explicit.is_some(), &mut matched);
+                    for &j in &matched {
                         let other = *first[j].get_or_insert(i);
                         let left = clock_root(&mut parents, other);
                         let right = clock_root(&mut parents, i);
@@ -271,7 +294,6 @@ fn sample(
         }
     }
     let mut work = 0usize;
-    let ancestors = std::cell::OnceCell::new();
     let mut samples: Vec<[Vec<Contribution>; 2]> =
         (0..joints.len()).map(|_| Default::default()).collect();
     for (track, dt) in active.into_iter().zip(intervals) {
@@ -356,17 +378,8 @@ fn sample(
                         Some((CFrameValue::new(frame.position.map(|x| x*scale),frame.rotation),weight))
                     });
                 }
-                // Detached motors may have only a suffix of the authored
-                // path. Prefer the longest compatible suffix, preserving ties
-                // and rejecting known conflicts even for a single motor.
-                let score = |index: usize| -> Option<usize> {
-                    if explicit.is_some() || channel.path.len() <= 2 { return Some(0); }
-                    let paths = ancestors.get_or_init(|| ancestry(ctx, graph, joints));
-                    paths.depth(&joints[index].id, &channel.path[..channel.path.len()-1])
-                };
-                let Some(best) = targets.iter().filter_map(|&i| score(i)).max() else { continue };
-                for &index in targets {
-                    if targets.len() > 1 && score(index) != Some(best) { continue; }
+                select(targets, &channel.path, explicit.is_some(), &mut matched);
+                for &index in &matched {
                     for (k, time) in times.into_iter().enumerate() {
                         if poses[k].is_none() {
                             let (mut pose, weight) = clip.sample_joint(channel_index,channel,time)?;
