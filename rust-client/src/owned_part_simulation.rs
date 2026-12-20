@@ -6100,11 +6100,14 @@ mod scene_cache_tests {
     }
 
     #[test]
-    fn owned_cylinder_balances_across_a_mesh_opening_on_cap_and_side() {
+    fn owned_roller_balances_across_a_mesh_opening_on_cap_and_side() {
         let parents=HashMap::from([("Part".into(),"BasePart".into()),
             ("MeshPart".into(),"TriangleMeshPart".into()),("TriangleMeshPart".into(),"BasePart".into())]);
-        for (kind,side) in [(1,false),(5,false),(1,true),(5,true)] {
-        let (size,rotation) = if side {
+        for kind in [1,5] {
+        for (shape,side) in [(2,false),(2,true),(5,true)] {
+        let (size,rotation) = if shape == 5 {
+            ([2,14,2],[0,-1,0,1,0,0,0,0,1])
+        } else if side {
             ([12,2,2],[1,0,0,0,1,0,0,0,1])
         } else {
             ([2,12,12],[0,-1,0,1,0,0,0,0,1])
@@ -6117,7 +6120,7 @@ mod scene_cache_tests {
                     "CustomPhysicalProperties":{"$physical_properties":[1,0,0,1,1]},
                     "CFrame":{"position":[0,-1,0],"rotation_id":2}}},
             {"id":"1:1","class_name":"Part","parent":"ws","received_creation_complete":true,
-                "properties":{"Anchored":false,"CanCollide":true,"Shape":2,"Size":{"$vector3":size},
+                "properties":{"Anchored":false,"CanCollide":true,"Shape":shape,"Size":{"$vector3":size},
                     "NetworkOwnerV3":9,"CustomPhysicalProperties":{"$physical_properties":[1,0,0,1,1]}}}
         ]));
         let view=store.view();
@@ -6129,7 +6132,7 @@ mod scene_cache_tests {
                     "cframe":{"$cframe":{"position":[x,height,0],"rotation":rotation}}})]);
                 owner.advance(&view,&parents,9,true,0.);
                 let step=owner.advance(&view,&parents,9,true,0.2);
-                assert_eq!(step.parts.len(),1,"{kind} {side} {x} {height} {:?}",owner.simulation.skipped);
+                assert_eq!(step.parts.len(),1,"{kind} {shape} {side} {x} {height} {:?}",owner.simulation.skipped);
                 let p=&step.parts[0];
                 if x.abs()<2. {
                     assert!((p.position[1]-1.).abs()<1e-5 && p.angular.iter().all(|v|v.abs()<1e-5),
@@ -6138,6 +6141,7 @@ mod scene_cache_tests {
                     assert!(x*p.angular[2]>0.1 && p.position[1]<0.99,"{x} {height} {p:?}");
                 }
             }
+        }
         }
         }
     }

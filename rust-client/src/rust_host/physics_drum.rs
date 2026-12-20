@@ -15,10 +15,10 @@ pub(super) fn mesh_side(
 ) -> Option<summaries::Face> {
     #[cfg(test)]
     SIDE_SCANS.with(|count| count.set(count.get()+1));
-    let axis = normalize3(col0(&part.rotation));
+    let (axis, (half, r)) = barrel(part)?;
     let axial = dot3(normal, axis);
+    if axial.abs() >= 4e-6 { return None; }
     let n = normalize3(sub3(normal, scale3(axis, axial)));
-    let (half, r) = posed_dimensions(part);
     let origin = sub3(part.position, scale3(n, r));
     poly::mesh_line(origin, axis, half, normal, triangles, emit)
 }
@@ -513,20 +513,23 @@ fn cap_lens_is_symmetric_and_stable_near_tangency() {
     }
 }
 
-// A capsule has a straight barrel but no planar end caps. Use the
-// common interval of the two straight sections, leaving rounded ends
-// and ambiguous deep penetrations to the convex solver.
-pub(super) fn parallel_barrels(
-    a: &geometry::PosedPrimitive, b: &geometry::PosedPrimitive,
-) -> Option<(summaries::Face, f64)> {
-    let barrel = |p: &geometry::PosedPrimitive| match p.shape {
+// Axis, straight half-length and radius, excluding rounded ends.
+pub(super) fn barrel(p: &geometry::PosedPrimitive) -> Option<(V, (f64, f64))> {
+    match p.shape {
         2 => Some((normalize3(col0(&p.rotation)), posed_dimensions(p))),
         5 if p.size[0] == p.size[2] && p.size[1] > p.size[0] => {
             let radius = 0.5 * p.size[0];
             Some((normalize3(col1(&p.rotation)), (0.5 * p.size[1] - radius, radius)))
         }
         _ => None,
-    };
+    }
+}
+
+// Use the common interval of the two straight sections, leaving
+// rounded ends and ambiguous deep penetrations to the convex solver.
+pub(super) fn parallel_barrels(
+    a: &geometry::PosedPrimitive, b: &geometry::PosedPrimitive,
+) -> Option<(summaries::Face, f64)> {
     let (first, (ha, ra)) = barrel(a)?;
     let (other, (hb, rb)) = barrel(b)?;
     if len3(cross3(first, other)) * ha.max(hb).max(1.) > 2e-7 { return None; }
