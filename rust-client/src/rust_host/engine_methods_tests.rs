@@ -2008,6 +2008,50 @@ fn split_apart_yields_and_returns_independent_meshes() -> Result<()> {
 }
 
 #[test]
+fn outsider_welds_and_preservation_check_occupied_shapes() -> Result<()> {
+    let (lua, _world) = setup()?;
+    lua.load(r#"
+        local function ball(pos, parent)
+            local part=Instance.new("Part",parent)
+            part.Anchored=true
+            part.Shape=Enum.PartType.Ball
+            part.Size=p(2,2,2)
+            part.Position=pos
+            return part
+        end
+        local a=ball(p(0,0,0),workspace)
+        local miss=ball(p(1.6,1.6,0),workspace)
+        local b=ball(p(2,0,0),workspace)
+        workspace:JoinToOutsiders({a},Enum.JointCreationMode.All)
+        assert(#a:GetJoints()==1 and #miss:GetJoints()==0)
+        workspace:UnjoinFromOutsiders({a})
+        local weld=Instance.new("WeldConstraint",a)
+        weld.Part0,weld.Part1=b,a
+        local geo=game:GetService("GeometryService")
+        local opts={weldConstraintPreserve=Enum.WeldConstraintPreserve.Touching,tolerance=.005}
+        local function choose(parts)
+            local row=geo:CalculateConstraintsToPreserve(b,parts,opts)[1]
+            assert(row.WeldConstraint==weld and row.WeldConstraintPart1==a)
+            assert(weld.Part0==b and weld.Part1==a)
+            return row.WeldConstraintPart0
+        end
+        assert(choose({miss})==nil)
+        local far=ball(p(2.004,0,0))
+        assert(choose({far})==far)
+        opts.tolerance=.001
+        assert(choose({far})==nil)
+        -- A closer point to the center need not touch a long part.
+        a.Shape=Enum.PartType.Block
+        a.Size=p(12,1,1)
+        far.Position=p(6.5,0,0)
+        miss.Position=p(0,2,0)
+        assert(choose({miss,far})==far)
+        opts.weldConstraintPreserve=Enum.WeldConstraintPreserve.None
+        assert(choose({far})==nil)
+    "#).exec()
+}
+
+#[test]
 fn drag_constraints_and_fluid_are_spatial() -> Result<()> {
     let (lua, _world) = setup()?;
     lua.load(r#"

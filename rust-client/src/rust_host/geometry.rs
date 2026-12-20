@@ -14,6 +14,7 @@ mod part_queries;
 #[path = "surface_joints.rs"]
 pub(super) mod surface_joints;
 pub(crate) use part_queries::FixedGeometry;
+pub(super) use part_queries::parts_within;
 #[path = "apply_mesh.rs"]
 mod apply_mesh;
 #[path = "terrain_materials.rs"]

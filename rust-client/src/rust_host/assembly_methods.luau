@@ -1,4 +1,5 @@
 local fire, set, owned, state = ...
+local partsWithin = select(12, ...)
 local M = {}
 local function base(p)
     return typeof(p)=="Instance" and p:IsA("BasePart")
@@ -20,9 +21,6 @@ local function selected(items)
     end
     return list,seen
 end
-local function near(part)
-    return workspace:GetPartBoundsInBox(part.CFrame,part.Size+Vector3.one*0.002)
-end
 local function linked(a,b)
     for _,joint in a:GetJoints() do
         if not joint:IsA("NoCollisionConstraint") and (joint.Part0==b or joint.Part1==b) then return true end
@@ -42,9 +40,11 @@ end
 function M.JoinToOutsiders(ws,objects,mode)
     if mode==Enum.JointCreationMode.None then return end
     local parts,inside=selected(objects)
+    local params=OverlapParams.new()
+    params.Tolerance=0.001
     for _,a in parts do
-        if not owned(a) or not a:IsDescendantOf(ws) then continue end
-        for _,b in near(a) do
+        if not owned(a) or not a:IsDescendantOf(ws) or a:IsA("Terrain") then continue end
+        for _,b in ws:GetPartsInPart(a,params) do
             if inside[b] or not owned(b) or linked(a,b) then continue end
             if mode==Enum.JointCreationMode.Surface and not (connectable(a,b) or connectable(b,a)) then continue end
             local joint=Instance.new("Weld")
@@ -69,15 +69,16 @@ function M.CalculateConstraintsToPreserve(_,src,dest,options)
     assert(base(src),"Expected a source BasePart")
     options=options or {}
     local tolerance=options.tolerance or 0.01
-    assert(type(tolerance)=="number" and tolerance>=0,"Invalid tolerance")
+    assert(type(tolerance)=="number" and tolerance>=0 and tolerance<math.huge,"Invalid tolerance")
     local mode=options.weldConstraintPreserve or Enum.WeldConstraintPreserve.All
     local out={}
     for _,b in ipairs(dest) do assert(base(b),"Expected destination BaseParts") end
-    local function closest(point)
+    local function closest(point,touching)
         local best,dist=nil,math.huge
         for _,b in ipairs(dest) do
+            if b==touching then continue end
             local d=(b:GetClosestPointOnSurface(point)-point).Magnitude
-            if d<dist then best,dist=b,d end
+            if d<dist and (not touching or partsWithin(b,touching,tolerance)) then best,dist=b,d end
         end
         return best,dist
     end
@@ -100,10 +101,12 @@ function M.CalculateConstraintsToPreserve(_,src,dest,options)
         if name~="WeldConstraint" and name~="NoCollisionConstraint" then continue end
         local first=joint.Part0==src
         local other=first and joint.Part1 or joint.Part0
-        local candidate=closest(other and other.Position or src.Position)
-        if name=="WeldConstraint" and (mode==Enum.WeldConstraintPreserve.None
-            or (mode==Enum.WeldConstraintPreserve.Touching and candidate and not table.find(near(candidate),other))) then
-            candidate=nil
+        local candidate
+        if name~="WeldConstraint" or mode~=Enum.WeldConstraintPreserve.None then
+            local touching=name=="WeldConstraint" and mode==Enum.WeldConstraintPreserve.Touching
+            if not touching or other then
+                candidate=closest(other and other.Position or src.Position,touching and other)
+            end
         end
         local row={[name]=joint,[name.."Parent"]=candidate}
         if first then row[name.."Part0"]=candidate; row[name.."Part1"]=other
