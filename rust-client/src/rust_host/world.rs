@@ -3999,7 +3999,7 @@ pub fn sync_actor_fork_with_lua(
             property_snapshot = Some(super::property_events::Snapshot::capture(
                 lua, actor_world, &actor, &root, &listened,
             ));
-            if journal.is_empty() && watches_tags {
+            if watches_tags {
                 let cursors = previous.filter(|state|
                     state.root_header_epoch == root.nodes.header_epoch()
                         && state.own_header_epoch == actor.nodes.header_epoch())
@@ -4095,7 +4095,7 @@ pub fn sync_actor_fork_with_lua(
             snapshot.supplement(&actor, &mut property_events, journal.len());
         }
         if let Some(snapshot) = tag_snapshot {
-            collection_events = snapshot.finish(&actor);
+            snapshot.supplement(&actor, &mut collection_events, journal.len());
         }
     }
     for id in lifecycle.replaced {
@@ -4172,8 +4172,8 @@ pub fn sync_actor_fork_with_lua(
             super::curves::replay_events(lua, actor_world, row)?;
         }
     }
+    collection_events.publish(lua, actor_world, journal.len())?;
     if journal.is_empty() {
-        collection_events.publish(lua, actor_world, 0)?;
         attribute_events.publish_all(lua, actor_world)?;
         for id in hierarchy_events.publish(lua, actor_world, 0)? {
             cleanup_received_destruction(lua, actor_world, &id);
