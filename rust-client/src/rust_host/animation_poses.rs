@@ -718,6 +718,37 @@ fn blend_numbers(contributions: &mut [NumberContribution]) -> f64 {
     value.clamp(0., 1.)
 }
 
+// ScaleTo changes engine-owned transforms without transferring ownership
+// to a script. Stage exact replacements before the atomic geometry write.
+pub(crate) fn prepare_pose_scale(
+    lua: &Lua, ctx: &WorldRef, writes: &[world::PoseWrite],
+) -> impl FnOnce(&Lua, &[String], f64) + use<> {
+    let mut replacements = Vec::new();
+    if let Some(store) = lua.app_data_ref::<Store>() {
+        let owned = &store.animation_poses.owned;
+        if !owned.is_empty() {
+            for write in writes {
+                let Some(value) = write.fields.get("Transform") else { continue };
+                let Ok(i) = owned.binary_search_by(|(id, _)| id.cmp(&write.id)) else { continue };
+                if current_is(ctx, &write.id, &owned[i].1) {
+                    if let Ok(frame) = movement::cframe_from_json_lenient(value) {
+                        replacements.push((i, frame));
+                    }
+                }
+            }
+        }
+    }
+    move |lua, ids, ratio| {
+        if let Some(mut store) = lua.app_data_mut::<Store>() {
+            let state = &mut store.animation_poses;
+            for (i, frame) in replacements {
+                state.owned[i].1 = frame;
+            }
+            state.ik.scale(ids, ratio);
+        }
+    }
+}
+
 fn current_is(ctx: &WorldRef, id: &str, frame: &CFrameValue) -> bool {
     world::get_property(ctx, id, "Transform").is_ok_and(|v| {
         let p = v.get("$cframe").and_then(|v| v.get("position")).and_then(Json::as_array);
