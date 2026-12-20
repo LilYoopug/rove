@@ -3068,6 +3068,51 @@ fn received_weld_constraint_parts_read_back_and_join_the_assembly() -> mlua::Res
 }
 
 #[test]
+fn received_free_assembly_follows_only_its_moving_root() -> mlua::Result<()> {
+    let part = |name: &str, x: f64, priority: i32| json!({
+        "id":name,"name":name,"class_name":"Part","parent":"ws","received_creation_complete":true,
+        "properties":{"Anchored":false,"Massless":false,"RootPriority":priority,
+            "Size":{"$vector3":[2,2,2]},"CFrame":{"$cframe":{"position":[x,4,0],"rotation_id":2}}}
+    });
+    let weld = |id: &str, a: &str, b: &str, x: f64| json!({
+        "id":id,"class_name":"WeldConstraint","parent":a,"received_creation_complete":true,
+        "properties":{"Part0Internal":{"$ref":a},"Part1Internal":{"$ref":b},"Enabled":true,
+            "CFrame0":{"$cframe":{"position":[x,0,0],"rotation_id":2}}}
+    });
+    let snapshot = json!({"version":1,"sequence":1,"services":{"Workspace":"ws"},"nodes":[
+        {"id":"game","class_name":"DataModel","name":"game","parent":null},
+        {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game"},
+        part("Panel",2.,0),part("Base",0.,100),part("Trim",3.,0),
+        weld("w1","Panel","Base",-2.),weld("w2","Panel","Trim",1.)
+    ]});
+    let world = Rc::new(RefCell::new(World::from_snapshot(&snapshot, None).unwrap()));
+    let lua = Lua::new();
+    let sched = Rc::new(RefCell::new(Scheduler::new()));
+    scheduler::install(&lua, &sched)?;
+    install_bindings(&lua, &world)?;
+    let update = |seq, id: &str, x| super::world::apply_delta_with_lua(&lua, &world, &json!({
+        "version":1,"delta":true,"sequence":seq,"actions":[
+            {"kind":"set","sequence":seq,"id":id,"fields":{
+                "ReplicationPV":{"$cframe":{"position":[x,4,0],"rotation_id":32}}}}
+        ]
+    }), None);
+    update(2,"Base",10)?;
+    lua.load(r#"
+        local v=Vector3.new
+        assert(workspace.Panel.AssemblyRootPart==workspace.Base)
+        assert(workspace.Panel.Position==v(10,4,-2), tostring(workspace.Panel.Position))
+        assert(workspace.Trim.Position==v(10,4,-3), tostring(workspace.Trim.Position))
+    "#).exec()?;
+    update(3,"Trim",20)?;
+    lua.load(r#"
+        local v=Vector3.new
+        assert(workspace.Base.Position==v(10,4,0))
+        assert(workspace.Panel.Position==v(10,4,-2))
+        assert(workspace.Trim.Position==v(20,4,0))
+    "#).exec()
+}
+
+#[test]
 fn scaled_weld_spacing_survives_received_hinge_motion() -> mlua::Result<()> {
     let part = |name: &str, x: f64, anchored: bool| json!({
         "id":name,"name":name,"class_name":"Part","parent":"door","received_creation_complete":true,
