@@ -1493,17 +1493,16 @@ pub(super) fn extend_span<'a>(span: &mut SupportSpan, part: &Solid, center:[f64;
     let seed = if n[0].abs()<0.8 { [1.,0.,0.] } else { [0.,0.,1.] };
     let z = normalize3(cross3(seed,n));
     let x = cross3(n,z);
-    let mut posed = None;
     for (tile,target,point) in tiles {
         if span.balanced() { break; }
-        support_points(part, center, n, source, &tile, target, point, &mut posed,
+        support_points(part, center, n, source, &tile, target, point,
             |r| span.add([dot3(r,x),dot3(r,z)]));
     }
 }
 
 pub(super) fn support_points(part: &Solid, center: [f64;3], n: [f64;3],
     source: Option<&geometry::FixedGeometry>, tile: &Solid, target: Option<&geometry::FixedGeometry>,
-    point: [f64;3], posed: &mut Option<geometry::FixedGeometry>, mut emit: impl FnMut([f64;3])) {
+    point: [f64;3], mut emit: impl FnMut([f64;3])) {
     match (source,target) {
         (None,None) if part.shape==2 || tile.shape==2 => {
             if let Some((face,_)) = round::member_contact(part,tile,[0.;3]) {
@@ -1525,9 +1524,9 @@ pub(super) fn support_points(part: &Solid, center: [f64;3], n: [f64;3],
             box_contact::mesh_patch(part,mesh,point,n,Some(center),|p| emit(sub3(p,center)));
         }
         (Some(mesh),Some(fixed)) => {
-            let moving = posed.get_or_insert_with(|| mesh.at_pose(part));
             let offset = sub3(point,center);
-            box_contact::mesh_pair_patch(moving,fixed,point,n,[0.;3],|p| emit(add3(offset,p)));
+            box_contact::oriented_mesh_patch(mesh,fixed,point,n,part.position,part.rotation,
+                |p| emit(add3(offset,p)));
         }
     }
 }
@@ -2899,7 +2898,7 @@ fn cast_mesh_contact(
                 }
             };
             let mut face = if let Some(source)=source {
-                box_contact::mesh_pair_patch(&source.at_pose(&part),mesh,point,normal,[0.;3],
+                box_contact::oriented_mesh_patch(source,mesh,point,normal,part.position,part.rotation,
                     |offset| check(add3(point,offset)))
             } else {
                 box_contact::mesh_patch(&part, mesh, point, normal, None, check)

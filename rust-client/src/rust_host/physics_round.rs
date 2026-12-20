@@ -2472,19 +2472,13 @@ fn mesh_rebound(
     let local = [x[0],x[1],x[2],n[0],n[1],n[2],z[0],z[1],z[2]];
     let linear = mul_mat_vec(&local,body.lin_vel);
     let mut contacts = Vec::new();
-    let mut cached_id = None;
-    let mut posed = None;
     for (id,pose,col,point,mu,bounce,motion) in patches {
-        if cached_id != Some(id) {
-            cached_id = Some(id);
-            posed = None;
-        }
         let source = body.local_geometry(ctx,id).map(|(_,m)| m);
         let tile = precise::posed(ctx,&col.id,col.shape,col.bounds)?;
         let target = colliders.scene.mesh(ctx,col);
         if col.shape & precise::MESH != 0 && target.is_none() { return None; }
         let start = contacts.len();
-        spin::support_points(&pose,center,n,source,&tile,target.as_deref(),point,&mut posed,|arm| {
+        spin::support_points(&pose,center,n,source,&tile,target.as_deref(),point,|arm| {
             let mut speed = mul_mat_vec(&local,motion.at(add3(center,arm)));
             let approach = (speed[1]-linear[1]-dot3(n,cross3(body.ang_vel,arm))).max(0.);
             speed[1] = (speed[1]+approach*contact_restitution(approach,bounce)).max(0.);
@@ -3642,13 +3636,22 @@ fn mesh_pair_points(
     let mut q = precise::piece(b,j);
     p.position = add3(p.position, half);
     q.position = sub3(q.position, half);
-    let target = right.map(|m| m.at_pose(&q));
     let mut found = false;
-    spin::support_points(&p, face.point, face.normal, left, &q, target.as_ref(),
-        face.point, &mut None, |arm| {
+    if let Some(target) = right {
+        let inv = transpose_mat(&q.rotation);
+        let origin = mul_mat_vec(&inv, sub3(face.point,q.position));
+        let n = mul_mat_vec(&inv,face.normal);
+        spin::support_points(&precise::relative_to(&q,&p), origin, n, left, &q, Some(target),
+            origin, |arm| {
+                found = true;
+                emit(add3(face.point,mul_mat_vec(&q.rotation,arm)));
+            });
+    } else {
+        spin::support_points(&p, face.point, face.normal, left, &q, None, face.point, |arm| {
             found = true;
             emit(add3(face.point, arm));
         });
+    }
     Some(found)
 }
 

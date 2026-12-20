@@ -260,27 +260,47 @@ pub(super) fn translated_mesh_pair_face(
 
 pub(super) fn mesh_pair_patch(
     source: &geometry::FixedGeometry, target: &geometry::FixedGeometry,
-    point: V, normal: V, translation: V, mut emit: impl FnMut(V),
+    point: V, normal: V, translation: V, emit: impl FnMut(V),
+) -> summaries::Face {
+    oriented_mesh_patch(source,target,point,normal,translation,IDENTITY_ROT,emit)
+}
+
+// Source pose in the target frame. Query each mesh's own index, then
+// transform only the triangles on the contact plane into a common frame.
+pub(super) fn oriented_mesh_patch(
+    source: &geometry::FixedGeometry, target: &geometry::FixedGeometry,
+    point: V, normal: V, translation: V, rotation: [f64;9], mut emit: impl FnMut(V),
 ) -> summaries::Face {
     let fallback=summaries::Face{point,normal,area:0.,length:0.};
     let mut fixed=Vec::new();
-    let footprint = source.translated_bounds(translation);
-    let start_point = sub3(point,translation);
-    let start_region = target.translated_bounds(scale3(translation,-1.));
+    let inverse = transpose_mat(&rotation);
+    let region = |mesh: &geometry::FixedGeometry, rot: &[f64;9], shift: V| {
+        if *rot == IDENTITY_ROT { return mesh.translated_bounds(shift); }
+        let (lo,hi) = mesh.translated_bounds([0.;3]);
+        let center = add3(shift, mul_mat_vec(rot,scale3(add3(lo,hi),0.5)));
+        let extent = world_extents(rot,scale3(sub3(hi,lo),0.5));
+        (sub3(center,extent),add3(center,extent))
+    };
+    let footprint = region(source,&rotation,translation);
+    let start_point = mul_mat_vec(&inverse, sub3(point,translation));
+    let start_region = region(target,&inverse,mul_mat_vec(&inverse,scale3(translation,-1.)));
     // Both sides are measured from the same impact point in their
     // respective poses. Swap only the clipping roles, never the output
     // normal or origin. Stream the larger mesh instead of buffering it.
-    let a = (source,start_point,scale3(normal,-1.),start_region);
-    let b = (target,point,normal,footprint);
+    let a = (source,start_point,mul_mat_vec(&inverse,scale3(normal,-1.)),start_region,rotation);
+    let b = (target,point,normal,footprint,IDENTITY_ROT);
     let (mut indexed,mut streamed) = if target.contact_piece_count() > source.contact_piece_count() {
         (a,b)
     } else { (b,a) };
     let mut budget=65536usize;
     let mut area=0.;
     let mut moment=[0.;3];
-    let coplanar = |(mesh,origin,axis,region)| {
+    let coplanar = |(mesh,origin,axis,region,rot)| {
         support_triangles(mesh,origin,axis,region).filter_map(move |tri| {
-            let local = tri.map(|p|sub3(p,origin));
+            let local = tri.map(|p| {
+                let offset = sub3(p,origin);
+                if rot == IDENTITY_ROT { offset } else { mul_mat_vec(&rot,offset) }
+            });
             local.iter().all(|&p|dot3(p,normal).abs()<=2e-6).then_some(local)
         })
     };
@@ -567,6 +587,12 @@ fn dense_floor_contact_streams_larger_side_in_either_order() {
             col1(&pose.rotation),offset);
         assert!((rotated.area-patch.area).abs()<1e-7,"tilted area {}",rotated.area);
         assert!(len3(sub3(rotated.point,add3(pose.position,scale3(offset,0.5))))<1e-7);
+        // The local-index path must clip the same patch without materializing
+        // the 5,000-triangle moving mesh in the target frame.
+        let local = oriented_mesh_patch(&floor,&reverse,pose.position,col1(&pose.rotation),
+            add3(pose.position,offset),pose.rotation, |_| {});
+        assert!((local.area-rotated.area).abs()<1e-7,"local area {}",local.area);
+        assert!(len3(sub3(local.point,rotated.point))<1e-7);
     }
     // More triangles than the floor overall, but only two within the
     // footprint. The first estimate chooses the floor and must retry.
