@@ -182,6 +182,7 @@ fn welded_driver(
     ctx: &WorldRef,
     start: &str,
     index: &HashMap<String, Option<Link>>,
+    chain_root: Option<&str>,
 ) -> Option<(String, Pose)> {
     use crate::rust_host::joint_graph::{Graph, Scope};
     if !world::is_a(ctx, start, "BasePart") || truth(ctx, start, "Anchored")
@@ -205,10 +206,11 @@ fn welded_driver(
                 continue;
             }
             let next = if edge.a.as_deref() == Some(current) { edge.b.as_deref()? } else { edge.a.as_deref()? };
-            if !seen.insert(next) || truth(ctx, next, "Anchored") {
+            let at_root = chain_root == Some(next);
+            if !seen.insert(next) || (!at_root && truth(ctx, next, "Anchored")) {
                 continue;
             }
-            if index.get(next).is_some_and(Option::is_some) {
+            if at_root || index.get(next).is_some_and(Option::is_some) {
                 let base = movement::spatial_frame(ctx, next)?;
                 let frame = movement::spatial_frame(ctx, start)?;
                 return Some((next.to_owned(), mul(&inv(&base), &frame)));
@@ -238,7 +240,7 @@ fn part_pose(ctx: &WorldRef, id: &str, rig: &Rig, store: &Store, desired: &Poses
     let mut seen = HashSet::new();
     loop {
         if !index.contains_key(&owner) {
-            let Some((driver, offset)) = welded_driver(ctx, &owner, index) else { break };
+            let Some((driver, offset)) = welded_driver(ctx, &owner, index, None) else { break };
             local = mul(&offset, &local);
             owner = driver;
         }
@@ -318,7 +320,7 @@ fn resolve<'a>(
     // A rigid accessory contributes a grip offset, not another movable
     // joint. Compose it outside the local attachment and user offsets.
     if current != root && !index.contains_key(&current) {
-        let (driver, mount) = welded_driver(ctx, &current, index)?;
+        let (driver, mount) = welded_driver(ctx, &current, index, Some(&root))?;
         current = driver;
         grip = mul(&mount, &grip);
     }
@@ -328,8 +330,16 @@ fn resolve<'a>(
             return None;
         }
         let link = index.get(&current)?.as_ref()?;
-        joints.push(Segment::new(ctx, link, store, desired)?);
+        let mut segment = Segment::new(ctx, link, store, desired)?;
         current = link.parent.clone();
+        // Part0 may be mounted on a rigid extension of the preceding
+        // joint. Fold that extension into C0 for both solving and writeback.
+        if current != root && !index.contains_key(&current) {
+            let (driver, mount) = welded_driver(ctx, &current, index, Some(&root))?;
+            segment.c0 = mul(&mount, &segment.c0);
+            current = driver;
+        }
+        joints.push(segment);
     }
     let root_joint = index
         .get(&root)

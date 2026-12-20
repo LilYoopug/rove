@@ -4055,6 +4055,41 @@ fn ik_look_at_aims_from_the_rotated_grip_not_its_rest_position() {
 }
 
 #[test]
+fn ik_folds_rotated_welds_between_motors_and_at_chain_root() {
+    let (lua, ctx) = setup();
+    lua.load(IK_RIG).exec().unwrap();
+    lua.load(r#"
+        root.Anchored=true
+        function bracket(parent, motor, length)
+            local part=Instance.new("Part",rig)
+            part.Massless=true
+            local offset=CFrame.new(.5,0,0)*CFrame.Angles(0,0,math.pi/2)
+            part.CFrame=parent.CFrame*offset
+            local weld=Instance.new("Weld",part)
+            weld.Part0=part;weld.Part1=parent;weld.C1=offset
+            motor.Part0=part
+            motor.C0=offset:Inverse()*CFrame.new(length,0,0)
+            return weld
+        end
+        mount=bracket(arm,wrist,3)
+        ik.Enabled=true
+    "#).exec().unwrap();
+    for action in ["", "bracket(root,joint,4);goal.Position=Vector3.new(3,4,0)"] {
+        lua.load(action).exec().unwrap();
+        movement::flush_joint_poses(&lua, &ctx).unwrap();
+        lua.load("assert(ik:GetChainCount()==2,tostring(ik:GetChainCount()))").exec().unwrap();
+        step(&lua, &ctx, 0.02);
+        movement::flush_joint_poses(&lua, &ctx).unwrap();
+        lua.load(r#"
+            assert(math.abs(ik:GetChainLength()-7)<.001,tostring(ik:GetChainLength()))
+            assert((hand.Position-goal.Position).Magnitude<.001,tostring(hand.Position))
+            assert((ik:GetNodeWorldCFrame(2).Position-arm.Position).Magnitude<.001)
+        "#).exec().unwrap();
+    }
+    lua.load("mount.Enabled=false;assert(ik:GetChainCount()==0)").exec().unwrap();
+}
+
+#[test]
 fn ik_welded_end_effector_preserves_the_mount_and_releases_on_disconnect() {
     let (lua, ctx) = setup();
     lua.load(IK_RIG).exec().unwrap();
