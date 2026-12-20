@@ -791,19 +791,36 @@ pub(super) struct Travel {
 }
 
 impl Travel {
-    // Add only the wind impulse: initial velocity and gravity are already
-    // swept by moving_path. Use the same work cap as the live air pass.
-    pub(super) fn include_air(&mut self, ctx: &world::WorldRef, air: &air::Air,
-        bodies: &mut [SimulatedAssembly], dt: f64, t: f64, observe: bool) {
+    // Sweep each fluid impulse separately so an opposing current cannot
+    // hide travel. Initial velocity and gravity are handled by moving_path.
+    pub(super) fn include_fluids(&mut self, ctx: &world::WorldRef, air: Option<&air::Air>,
+        mut water: Option<&mut physics_water::Water<'_>>, bodies: &mut [SimulatedAssembly],
+        dt: f64, t: f64, gravity: f64, observe: bool) {
         let count = bodies.len();
+        let mut cursor = 0;
         for (i, body) in bodies.iter_mut().enumerate() {
-            if !body.can_collide && !(observe && body.can_touch) { continue; }
-            let Some((dv, _)) = air.velocity_change(ctx, body, dt, t, None) else { continue };
-            if dv == [0.; 3] { continue; }
-            if self.forces.is_empty() {
-                self.forces.resize(count, Aabb3 { min: [0.;3], max: [0.;3] });
+            if !body.can_collide && !(observe && body.can_touch) {
+                // Water volumes are indexed by non-character member, not body.
+                if body.humanoid_id.is_none() { cursor += body.members.len().max(1); }
+                continue;
             }
-            self.forces[i] = self.forces[i].swept(scale3(dv, dt));
+            let mut extend = |dv| {
+                if dv == [0.; 3] { return; }
+                if self.forces.is_empty() {
+                    self.forces.resize(count, Aabb3 { min: [0.;3], max: [0.;3] });
+                }
+                self.forces[i] = self.forces[i].swept(scale3(dv, dt));
+            };
+            let mut load = AppliedLoad::default();
+            if let Some(air) = air {
+                if let Some((dv, _)) = air.velocity_change(ctx, body, dt, t, Some(&mut load)) {
+                    extend(dv);
+                }
+            }
+            if let Some(water) = water.as_deref_mut() {
+                let (dv, _) = water.velocity_change(ctx, body, gravity, dt, &mut cursor, load);
+                extend(dv);
+            }
         }
     }
 }

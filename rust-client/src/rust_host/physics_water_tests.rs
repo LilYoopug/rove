@@ -26,6 +26,50 @@ fn run(scenario: &str) {
 }
 
 #[test]
+fn buoyant_crossing_splits_a_dry_rail_at_its_turnaround() {
+    run(r#"
+        fill()
+        workspace.Gravity=3000
+        local base=part(0,40.25,1)
+        base.Anchored,base.CanCollide=true,false
+        local slider=part(0,40.25,1)
+        slider.Size=Vector3.one*.25
+        local rail=Instance.new("PrismaticConstraint",workspace)
+        rail.Attachment0=Instance.new("Attachment",base)
+        rail.Attachment1=Instance.new("Attachment",slider)
+        rail.LimitsEnabled,rail.Restitution=true,1
+        rail.LowerLimit,rail.UpperLimit=-1,1
+        -- This noncolliding member still needs its own cached volume.
+        local neutral=part(-8,24,1)
+        neutral.CanCollide,neutral.CanTouch=false,false
+        local buoy=part(1.5,38.85,.01)
+        buoy.Size=Vector3.one*.25
+        slider.AssemblyLinearVelocity=v(120,0,0)
+        workspace:StepPhysics(1/60)
+        -- The buoy rises through the extended path after the rail turns.
+        -- Its first two kicks are both fully submerged.
+        near(slider.Position.X,0)
+        near(slider.AssemblyLinearVelocity.X,-120)
+        local speed,y=0,38.85
+        for n=1,2 do
+            speed=(speed+3000*99/120)/(1+100*28/120)
+            y+=speed/120
+        end
+        near(buoy.Position.Y,y)
+        near(buoy.AssemblyLinearVelocity.Y,speed)
+        near(neutral.Position.Y,24)
+        near(neutral.AssemblyLinearVelocity.Y,0)
+        -- Move the buoy inside the stop. Its rise must now be interrupted.
+        slider.CFrame=base.CFrame
+        slider.AssemblyLinearVelocity=v(120,0,0)
+        buoy.CFrame=cf(1,39.25,0)
+        buoy.AssemblyLinearVelocity=Vector3.zero
+        workspace:StepPhysics(1/60)
+        assert(buoy.Position.Y<39.25+y-38.85-.01,tostring(buoy.Position))
+    "#)
+}
+
+#[test]
 fn adaptive_stepping_samples_buoyancy_after_implicit_drag() {
     let (lua,ctx,_) = tests::setup_world(Vec::new());
     world::set_engine_property(&ctx,"ws","PhysicsSteppingMethod",
