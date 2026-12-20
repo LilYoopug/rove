@@ -175,6 +175,15 @@ pub(super) fn socket_endpoint(
     None
 }
 
+// Static mounts affect the bind frame, but aren't animated links.
+// Keep the immediate parent for model-rooted or nonstandard rigs.
+fn bone_parent(ctx: &WorldRef, parent: String, mut watch: impl FnMut(&str)) -> String {
+    socket_endpoint(ctx, parent.clone(), true, |node, _| {
+        watch(node);
+        Some(())
+    }).unwrap_or(parent)
+}
+
 fn rig(
     ctx: &WorldRef,
     animator: &str,
@@ -339,7 +348,10 @@ fn rig(
             let Some(parent) = parent else {
                 continue;
             };
-            (parent, id.clone(), name)
+            let owner = bone_parent(ctx, parent, |node| {
+                guards.insert(node.to_owned());
+            });
+            (owner, id.clone(), name)
         } else {
             continue;
         };

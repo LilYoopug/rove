@@ -79,7 +79,7 @@ fn links(ctx: &WorldRef, rig: &Rig) -> Links {
         let bone = world::is_a(ctx, id, "Bone");
         let socket = world::is_a(ctx, id, "AnimationConstraint");
         let (a, b) = if bone {
-            (parent(ctx, id), Some(id.to_string()))
+            (parent(ctx, id).map(|p| bone_parent(ctx, p, |_| {})), Some(id.to_string()))
         } else if socket {
             let endpoint = |key, driving| {
                 socket_endpoint(ctx, reference(ctx, id, key)?, driving, |_, _| Some(()))
@@ -189,7 +189,16 @@ impl<'a> Segment<'a> {
             return None;
         }
         let (c0, c1) = if link.bone {
-            (read(ctx, id, "CFrame")?, identity())
+            let mut frame = read(ctx, id, "CFrame")?;
+            let immediate = parent(ctx, id)?;
+            if immediate != link.parent {
+                let (owner, offset) = socket_offset(ctx, immediate, None)?;
+                if owner != link.parent {
+                    return None;
+                }
+                frame = mul(&offset, &frame);
+            }
+            (frame, identity())
         } else if link.socket {
             let (_, c0) = socket_offset(ctx, reference(ctx, id, "Attachment0")?, None)?;
             let (_, c1) = socket_offset(ctx, reference(ctx, id, "Attachment1")?, Some((store, desired)))?;
