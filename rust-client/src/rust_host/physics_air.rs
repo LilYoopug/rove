@@ -428,7 +428,10 @@ impl Air {
         let dv = scale3(load.force,h/mass);
         let dw = inertia.response(&body.rotation,scale3(load.torque,h));
         let power = dot3(flow,load.force)+dot3(body.angular,load.torque);
-        Self::impulse(&mut body.linear,&mut body.angular,&load,dv,dw,power);
+        if let Some(factor) = Self::factor(&load,dv,dw,power) {
+            body.linear = add3(body.linear, scale3(dv, factor));
+            body.angular = add3(body.angular, scale3(dw, factor));
+        }
     }
 
     pub(super) fn apply(
@@ -438,7 +441,15 @@ impl Air {
         h: f64,
         t: f64,
     ) {
-        if body.air_disabled { return; }
+        if let Some((dv, dw)) = self.velocity_change(ctx, body, h, t, None) {
+            body.lin_vel = add3(body.lin_vel, dv);
+            body.ang_vel = add3(body.ang_vel, dw);
+        }
+    }
+
+    pub(super) fn velocity_change(&self, ctx: &world::WorldRef, body: &mut SimulatedAssembly,
+        h: f64, t: f64, preview: Option<&mut AppliedLoad>) -> Option<(V, V)> {
+        if body.air_disabled { return None; }
         // A translating wedge or mesh can reach the air pass before any other
         // rotation code has initialized its offset center of mass.
         if body.inertia.is_none()
@@ -451,7 +462,7 @@ impl Air {
             && !non_zero_vec3(sub3(body.lin_vel, self.wind))
             && !non_zero_vec3(body.ang_vel)
         {
-            return;
+            return None;
         }
         let mut load = Load::default();
         let mut wind_power = 0.;
@@ -482,7 +493,7 @@ impl Air {
         // be between gusts. Only skip later substeps if every part opted out.
         body.air_disabled = !enabled;
         if !(load.weight > 0. && load.weight.is_finite()) {
-            return;
+            return None;
         }
         let dv = scale3(load.force, h / body.mass);
         let dw = if !non_zero_vec3(load.torque) {
@@ -494,15 +505,21 @@ impl Air {
         // Bound the combined impulse by the work relative to each member's
         // local air. A gust can drive rotation even when the net force is zero.
         let power = dot3(body.lin_vel, load.force) + dot3(body.ang_vel, load.torque) - wind_power;
-        Self::impulse(&mut body.lin_vel,&mut body.ang_vel,&load,dv,dw,power);
+        let factor = Self::factor(&load,dv,dw,power)?;
+        // The adaptive clock needs the work-limited loads, not raw pressure.
+        if let Some(total) = preview {
+            total.force = add3(total.force, scale3(load.force, factor));
+            total.torque = add3(total.torque, scale3(load.torque, factor));
+        }
+        Some((scale3(dv, factor), scale3(dw, factor)))
     }
 
-    fn impulse(linear:&mut V,angular:&mut V,load:&Load,dv:V,dw:V,power:f64) {
+    fn factor(load:&Load,dv:V,dw:V,power:f64) -> Option<f64> {
         let response = dot3(dv, load.force) + dot3(dw, load.torque);
         if power < 0. && response > 0. && response.is_finite() {
-            let factor = (-power / response).min(1.);
-            *linear = add3(*linear, scale3(dv, factor));
-            *angular = add3(*angular, scale3(dw, factor));
+            Some((-power / response).min(1.))
+        } else {
+            None
         }
     }
 }
@@ -1718,6 +1735,42 @@ mod checks {
         lua.load(r#"
             assert(hub.AssemblyLinearVelocity.X>0, "weld missed wind")
             assert(hub.AssemblyAngularVelocity.Z<0, "missing sail torque")
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn adaptive_stepping_resolves_air_loads_before_launch() {
+        let (lua,ctx,_) = tests::setup_world(vec![]);
+        for (key,value) in [("PhysicsSteppingMethod",2),("FluidForces",1)] {
+            world::set_engine_property(&ctx,"ws",key,json!({"$enum":{"type":key,"value":value}}),None).unwrap();
+        }
+        lua.load(r#"
+            workspace.Gravity=0
+            workspace.AirDensity=.01
+            local p=Instance.new("Part",workspace)
+            p.Size,p.CanCollide=Vector3.one,false
+            p.CustomPhysicalProperties=PhysicalProperties.new(.01,0,0)
+            p.EnableFluidForces=true
+            for i,wind in {50,100,200} do
+                workspace.GlobalWind=Vector3.xAxis*wind
+                p.CFrame=CFrame.new()
+                p.AssemblyLinearVelocity=Vector3.zero
+                workspace:StepPhysics(1/60)
+                local steps=2^(i-1)
+                local h=1/(60*steps)
+                local x,v=0,0
+                for n=1,steps do
+                    v=math.min(wind,v+.5*workspace.AirDensity*(wind-v)^2*h/p:GetMass())
+                    x+=v*h
+                end
+                assert(math.abs(p.Position.X-x)<.0001,wind.." "..p.Position.X.." expected "..x)
+                assert(math.abs(p.AssemblyLinearVelocity.X-v)<.001)
+            end
+            p.EnableFluidForces=false
+            p.AssemblyLinearVelocity=Vector3.zero
+            p.CFrame=CFrame.new()
+            workspace:StepPhysics(1/60)
+            assert(p.Position==Vector3.zero)
         "#).exec().unwrap();
     }
 
