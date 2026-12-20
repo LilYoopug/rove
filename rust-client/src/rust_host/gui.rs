@@ -94,7 +94,7 @@ fn number(v: &Json, d: f64) -> f64 {
 fn flag(v: &Json, d: bool) -> bool {
     v.as_bool().unwrap_or(d)
 }
-fn udim(v: &Json, extent: f64, scale: f64) -> Option<f64> {
+pub(super) fn udim(v: &Json, extent: f64, scale: f64) -> Option<f64> {
     let a = v.get("$udim")?.as_array()?;
     if a.len() != 2 {
         return None;
