@@ -1,6 +1,51 @@
 use super::*;
 
 #[test]
+fn scaling_nested_models_only_notifies_changed_dimensions() {
+    let (lua, root, _, actor) = setup_worlds();
+    prepare_pivot_model(&lua, &root, &actor);
+    let queue = lua.app_data_ref::<scheduler::SchedulerRef>().unwrap().clone();
+    let step = || scheduler::step(&lua, &queue, Instant::now(), Duration::from_secs(1));
+    lua.load(r#"
+        local m = workspace.Mover
+        child = Instance.new("Model", m)
+        p = Instance.new("Part", child)
+        socket = Instance.new("Attachment", p)
+        mesh = Instance.new("BlockMesh", p)
+        changed = {}
+        local function watch(obj, key)
+            obj:GetPropertyChangedSignal(key):Connect(function()
+                changed[key] = (changed[key] or 0) + 1
+            end)
+        end
+        watch(socket, "Position")
+        watch(mesh, "Offset")
+        watch(p, "AssemblyLinearVelocity")
+        watch(p, "Size")
+        size = p.Size
+        m:ScaleTo(2)
+    "#).exec().unwrap();
+    step();
+    lua.load(r#"
+        assert(child:GetScale() == 2 and p.Size == size * 2)
+        assert(changed.Size == 1, tostring(changed.Size))
+        assert(not changed.Position, "stationary socket moved")
+        assert(not changed.Offset, "centered mesh moved")
+        assert(not changed.AssemblyLinearVelocity, "stationary part accelerated")
+        socket.Position = Vector3.xAxis
+        mesh.Offset = Vector3.yAxis
+    "#).exec().unwrap();
+    step();
+    lua.load("table.clear(changed); workspace.Mover:ScaleTo(1)").exec().unwrap();
+    step();
+    lua.load(r#"
+        assert(child:GetScale() == 1 and p.Size == size)
+        assert(socket.Position == Vector3.xAxis * .5 and mesh.Offset == Vector3.yAxis * .5)
+        assert(changed.Position == 1 and changed.Offset == 1 and changed.Size == 1)
+    "#).exec().unwrap();
+}
+
+#[test]
 fn rotation_only_rig_frames_need_no_scale_rows_until_translated() {
     let (lua, root, _, actor) = setup_worlds();
     prepare_pivot_model(&lua, &root, &actor);

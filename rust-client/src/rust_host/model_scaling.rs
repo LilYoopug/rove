@@ -835,7 +835,7 @@ fn apply(
                 }));
             }
             if field.shape == Shape::AttachmentFrame {
-                if next["$cframe"]["position"] != value["$cframe"]["position"] {
+                if !world::attribute_value_eq(&next["$cframe"]["position"], &value["$cframe"]["position"]) {
                     after.insert("Position".into(), json!({"$vector3":next["$cframe"]["position"]}));
                 }
             } else if field.name == "CFrame" {
@@ -859,9 +859,10 @@ fn apply(
                 _ => false,
             };
             if invariant {
-                // Preserve canonicalization writes (e.g. integer zeros
-                // becoming floating-point zeros) without retaining a row.
-                if next != value {
+                // A numeric encoding change (0 -> 0.0) is not a property
+                // edit. Keep structural frame conversions, but don't journal
+                // unchanged offsets or wake listeners on stationary parts.
+                if !world::attribute_value_eq(&next, &value) {
                     after.insert(field.name.into(), next);
                 }
                 continue;
