@@ -824,6 +824,49 @@ pub(super) fn install(ctx: &WorldRef) {
             ("GeneratedFolder", &["SetPrimaryPart"]),
         ],
     );
+    world::register_method(ctx, "AnimationRigData", "Inspect", inspect_rig);
+}
+
+fn inspect_rig(lua: &Lua, ctx: &WorldRef, id: &str, _: MultiValue) -> Result<MultiValue> {
+    if ctx.borrow().snapshot["client_api"]["pluginTest"].as_bool() != Some(true)
+        || !super::scheduler::has_capability(lua, "Plugin")
+    {
+        return Err(mlua::Error::runtime("Inspect requires PluginOrOpenCloud"));
+    }
+    let state = state_objects(lua)?.raw_get::<Option<Table>>(id)?;
+    let rig = state.map(|s| s.raw_get::<Option<Table>>("rig")).transpose()?.flatten();
+    let Some(rig) = rig else {
+        // Imported binary rig payloads are not decoded into authored joints.
+        // Don't report a populated but unreadable rig as an empty one.
+        for key in ["Generic", "name", "parent", "label", "preTransform", "postTransform", "transform"] {
+            if world::stored_property(ctx, id, key).is_some_and(|v| {
+                v["$bytes_hex"].as_str().or_else(|| v.as_str()).is_some_and(|s| !s.is_empty())
+            }) {
+                return Err(mlua::Error::runtime("Cannot inspect undecoded animation rig data"));
+            }
+        }
+        return Ok(MultiValue::from_vec(vec![Value::Table(lua.create_table()?)]));
+    };
+    // The 751 dump specifies Array. Return independent records using the
+    // names of the six joint fields, with zero denoting a root parent.
+    let columns = [
+        ("Name", rig.raw_get::<Table>("GetNames")?),
+        ("Parent", rig.raw_get::<Table>("GetParents")?),
+        ("Label", rig.raw_get::<Table>("GetLabels")?),
+        ("PreTransform", rig.raw_get::<Table>("GetPreTransforms")?),
+        ("PostTransform", rig.raw_get::<Table>("GetPostTransforms")?),
+        ("Transform", rig.raw_get::<Table>("GetTransforms")?),
+    ];
+    let count = columns[0].1.raw_len();
+    let rows = lua.create_table_with_capacity(count, 0)?;
+    for i in 1..=count {
+        let row = lua.create_table_with_capacity(0, columns.len())?;
+        for (key, column) in &columns {
+            row.raw_set(*key, column.raw_get::<Value>(i)?)?;
+        }
+        rows.raw_set(i, row)?;
+    }
+    Ok(MultiValue::from_vec(vec![Value::Table(rows)]))
 }
 
 fn local_methods(ctx: &WorldRef, slot: &'static str, source: &'static str, groups: Methods) {
