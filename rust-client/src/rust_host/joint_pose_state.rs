@@ -102,15 +102,40 @@ pub(crate) fn remember_received_motor(
             json!({"applied":applied,"pending":true,"source":sequence}),
         );
     }
-    if fields.keys().any(|k| {
-        matches!(
-            k.as_str(),
-            "CFrame" | "Position" | "Orientation" | "Rotation"
-        )
-    }) {
+    if fields.contains_key("CFrame") {
         node.properties.remove(RECEIVED);
+    } else if fields.contains_key("Position") || fields.contains_key("Orientation") || fields.contains_key("Rotation") {
+        // A solved part may be far from its original snapshot. Preserve
+        // the other component, and publish all aliases at the new revision.
+        if let Some(previous) = received_property_ref(node, "CFrame") {
+            let merged = merge_pose_components(previous, fields);
+            if let Ok(pose) = merged {
+                let values: serde_json::Map<_, _> = part_fields(&pose).into_iter()
+                    .map(|(key, value)| (key.to_owned(), value)).collect();
+                node.properties.insert(RECEIVED.into(), json!({"sequence":sequence,"fields":values}));
+            } else {
+                // Do not hide invalid received components behind the old frame.
+                node.properties.remove(RECEIVED);
+            }
+        }
     }
 }
+
+fn merge_pose_components(previous: &Json, fields: &serde_json::Map<String, Json>) -> mlua::Result<CFrameValue> {
+    use crate::rust_host::geometry;
+    let mut pose = cframe_from_json(previous)?;
+    if let Some(position) = fields.get("Position") {
+        pose.position = geometry::motion_vector(position, "Position")?;
+    }
+    for key in ["Orientation", "Rotation"] {
+        if let Some(value) = fields.get(key) {
+            pose.rotation = geometry::part_angle_rotation(value, key)?;
+            break;
+        }
+    }
+    Ok(pose)
+}
+
 pub(crate) fn received_property(node: &world::Node, key: &str) -> Option<Json> {
     received_property_ref(node, key).cloned()
 }

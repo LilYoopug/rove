@@ -1,7 +1,7 @@
 //! World-space point velocity and BasePart impulse methods.
 use super::*;
 
-pub(super) fn motion_vector(value: &Json, label: &str) -> mlua::Result<[f64; 3]> {
+pub(in crate::rust_host) fn motion_vector(value: &Json, label: &str) -> mlua::Result<[f64; 3]> {
     let raw = value
         .get("$vector3")
         .and_then(Json::as_array)

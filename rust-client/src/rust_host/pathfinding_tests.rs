@@ -3258,6 +3258,41 @@ fn welded_parts_follow_a_received_anchored_hinge_and_open_the_doorway() -> mlua:
         ]
     }), None)?;
     lua.load("assert(workspace.Latch.Position==Vector3.new(31,4,0),tostring(workspace.Latch.Position))").exec()?;
+    // A partial update must start from the last solved pose, not the
+    // original position and orientation the part streamed in with.
+    super::world::apply_delta_with_lua(&lua, &world, &json!({
+        "version":1,"delta":true,"sequence":16,"actions":[
+            {"kind":"set","sequence":16,"id":"Hinge","fields":{
+                "CFrame":{"$cframe":{"position":[30,4,0],"rotation_id":32}}}}
+        ]
+    }), None)?;
+    super::world::apply_delta_with_lua(&lua, &world, &json!({
+        "version":1,"delta":true,"sequence":18,"actions":[
+            {"kind":"set","sequence":17,"id":"Leaf","fields":{"Position":{"$vector3":[8,5,2]}}},
+            {"kind":"set","sequence":18,"id":"Latch","fields":{"Orientation":{"$vector3":[0,0,45]}}}
+        ]
+    }), None)?;
+    lua.load(r#"
+        local v=Vector3.new
+        local leaf,latch=workspace.Leaf,workspace.Latch
+        assert((leaf.CFrame.RightVector-v(0,0,-1)).Magnitude<.001,tostring(leaf.CFrame))
+        assert(leaf.CFrame.Position==v(8,5,2) and leaf.Position==leaf.CFrame.Position)
+        assert((latch.Position-v(30,4,-1)).Magnitude<.001,tostring(latch.Position))
+        assert((latch.CFrame.UpVector-v(-1,1,0).Unit).Magnitude<.001,tostring(latch.CFrame))
+    "#).exec()?;
+    super::world::apply_delta_with_lua(&lua, &world, &json!({
+        "version":1,"delta":true,"sequence":20,"actions":[
+            {"kind":"set","sequence":19,"id":"Leaf","fields":{"Rotation":{"$vector3":[0,0,90]}}},
+            {"kind":"set","sequence":20,"id":"Latch","fields":{
+                "CFrame":{"$cframe":{"position":[1,2,3],"rotation_id":2}}}}
+        ]
+    }), None)?;
+    lua.load(r#"
+        local v=Vector3.new
+        local leaf,latch=workspace.Leaf,workspace.Latch
+        assert(leaf.Position==v(8,5,2) and (leaf.CFrame.RightVector-v(0,1,0)).Magnitude<.001)
+        assert(latch.CFrame==CFrame.new(1,2,3) and latch.Orientation==v(0,0,0))
+    "#).exec()?;
     Ok(())
 }
 
