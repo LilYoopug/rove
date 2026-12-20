@@ -270,14 +270,30 @@ pub(in crate::rust_host) fn received_bindings(lua: &Lua, ctx: &world::WorldRef, 
     let state = lua.app_data_ref::<LocalPhysicsRef>();
     let mut local = state.as_ref().and_then(|state| state.0.try_borrow_mut().ok())
         .filter(|st| st.world_uid == w.uid &&
-            !(st.loads.is_empty() && st.positions.is_empty() && st.active_touches.is_empty()));
+            !(st.loads.is_empty() && st.positions.is_empty() && st.active_touches.is_empty()
+                && st.pending_departures.is_empty() && st.manual_samples.is_empty()));
     let character = character_touch::has_contacts(lua, w.uid);
     if local.is_none() && !character { return; }
     // The committed hierarchy may already contain replacements with the
     // same IDs and parents. Samples belong to the destroyed instances.
-    if let Some(st) = local.as_deref_mut().filter(|st| !st.loads.is_empty() || !st.positions.is_empty()) {
-        let removed: HashSet<_> = hierarchy.destroyed_ids().collect();
-        if !removed.is_empty() {
+    let removed: HashSet<_> = hierarchy.destroyed_ids().collect();
+    if !removed.is_empty() {
+        if character {
+            character_touch::forget_destroyed(lua, w.uid, |id| removed.contains(id));
+        }
+        if let Some(st) = local.as_deref_mut() {
+            // Never send a departure for an old contact to a new instance.
+            st.pending_departures.retain(|(a,b)| !removed.contains(a.as_str()) && !removed.contains(b.as_str()));
+            st.active_touches.retain(|root, sample| {
+                if removed.contains(root.as_str()) { return false; }
+                sample.pairs.retain(|(a,b)| !removed.contains(a.as_ref()) && !removed.contains(b.as_ref()));
+                sample.boundary_hits.retain(|pair| sample.pairs.contains(pair));
+                sample.controller_contacts.retain(|c| !removed.contains(c.root.as_ref()) && !removed.contains(c.surface.as_ref()));
+                !sample.pairs.is_empty()
+            });
+            st.manual_samples.retain(|id, r| !removed.contains(id.as_str())
+                && !removed.contains(r.scene.as_str()) && !removed.contains(r.support.as_str()));
+            trim_samples(&mut st.manual_samples);
             let gone = |id: &Arc<str>| removed.contains(id.as_ref());
             st.loads.retain(|id, r| {
                 !gone(id) && !gone(&r.root) && !gone(&r.first)

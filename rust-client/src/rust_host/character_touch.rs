@@ -244,7 +244,17 @@ pub(crate) fn disable_touches(lua: &Lua, ctx: &world::WorldRef, id: &str) {
 }
 
 pub(super) fn has_contacts(lua: &Lua, uid: u64) -> bool {
-    lua.app_data_ref::<ActiveContacts>().is_some_and(|active| active.world == uid && !active.pairs.is_empty())
+    lua.app_data_ref::<ActiveContacts>().is_some_and(|active| active.world == uid
+        && (!active.pairs.is_empty() || !active.departed.is_empty()))
+}
+
+pub(super) fn forget_destroyed(lua: &Lua, uid: u64, gone: impl Fn(&str) -> bool) {
+    let Some(mut active) = lua.app_data_mut::<ActiveContacts>() else { return };
+    if active.world != uid { return; }
+    let keep = |(a,b): &(Arc<str>,Arc<str>)| !gone(a) && !gone(b);
+    active.pairs.retain(keep);
+    active.departed.retain(keep);
+    active.limbs.retain(|id| !gone(id));
 }
 
 #[derive(Default)]
