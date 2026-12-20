@@ -4103,6 +4103,48 @@ fn unrestricted_rails_carry_only_transverse_motion_through_frame_end() {
 }
 
 #[test]
+fn fixed_stepping_preserves_float_frame_cadence() {
+    let (_,ctx,_) = tests::setup_world(Vec::new());
+    let frame = (1.0_f32 / 60.) as f64;
+    assert_eq!(solver_steps(&ctx, frame), 1);
+    assert_eq!(solver_steps(&ctx, frame + 1e-7), 2);
+    world::set_engine_property(&ctx,"ws","PhysicsSteppingMethod",
+        serde_json::json!({"$enum":{"type":"PhysicsSteppingMethod","value":1}}),None).unwrap();
+    for hz in [30, 60, 120, 240] {
+        let dt = (1.0_f32 / hz as f32) as f64;
+        assert_eq!(solver_steps(&ctx, dt), 240 / hz);
+        assert_eq!(solver_steps(&ctx, dt + 1e-7), 240 / hz + 1);
+    }
+    assert_eq!(solver_steps(&ctx, 1./90.), 3);
+}
+
+#[test]
+fn fixed_stepping_rechecks_idle_line_force_without_a_frame_duration_change() {
+    let (lua,ctx,_) = tests::setup_world(Vec::new());
+    lua.load(r#"
+        workspace.Gravity = 0
+        loadPart = Instance.new("Part",workspace)
+        loadPart.CanCollide = false
+        loadPart.Position = Vector3.new(0,50,0)
+        local base = Instance.new("Part",workspace)
+        base.Anchored,base.CanCollide = true,false
+        base.Position = loadPart.Position
+        base.AssemblyLinearVelocity = Vector3.xAxis*12
+        local line = Instance.new("LineForce",workspace)
+        line.Attachment0 = Instance.new("Attachment",loadPart)
+        line.Attachment1 = Instance.new("Attachment",base)
+        line.Magnitude = loadPart:GetMass()*240
+    "#).exec().unwrap();
+    for _ in 0..8 { step_auto(&lua,&ctx,1./60.).unwrap(); }
+    lua.load("assert(loadPart.AssemblyLinearVelocity == Vector3.zero)").exec().unwrap();
+    world::set_engine_property(&ctx,"ws","PhysicsSteppingMethod",
+        serde_json::json!({"$enum":{"type":"PhysicsSteppingMethod","value":1}}),None).unwrap();
+    step_auto(&lua,&ctx,1./60.).unwrap();
+    lua.load("assert(math.abs(loadPart.AssemblyLinearVelocity.X-3)<.001,tostring(loadPart.AssemblyLinearVelocity))")
+        .exec().unwrap();
+}
+
+#[test]
 fn fixed_stepping_matches_four_automatic_quarter_frames() {
     let (lua,ctx,_) = tests::setup_world(Vec::new());
     world::set_engine_property(&ctx,"ws","PhysicsSteppingMethod",
@@ -4113,7 +4155,7 @@ fn fixed_stepping_matches_four_automatic_quarter_frames() {
         ball.Position = Vector3.new(0,50,0)
         ball.AssemblyLinearVelocity = Vector3.xAxis*12
     "#).exec().unwrap();
-    step_auto(&lua,&ctx,1./60.).unwrap();
+    step_auto(&lua,&ctx,(1.0_f32/60.) as f64).unwrap();
     lua.load(r#"
         after = ball.Position
         assert(math.abs(after.Y-49.975)<.0001,tostring(after))

@@ -201,7 +201,7 @@ fn walk_goal_pending(height: f64, feet: f64, climbing: bool, grounded: bool) -> 
 }
 const MOVE_TO_TIMEOUT_SECONDS: f64 = 8.0;
 const MAX_AUTO_DT: f64 = 0.25;
-const MAX_SUBSTEP_DT: f64 = 1.0 / 60.0;
+const DEFAULT_STEP_HZ: f64 = 60.;
 const TIME_EPS: f64 = 1e-9;
 // A fast moving pin can cover more than the distance solver's contact
 // tolerance during TIME_EPS. Keep these short corrections distinct.
@@ -224,7 +224,20 @@ const MAX_EXPLICIT_BODY_STEPS: usize = MAX_SIMULATED_ASSEMBLIES * 120;
 const MAX_EXPLICIT_PAIR_WORK: usize = MAX_EXPLICIT_BODY_STEPS * MAX_SIMULATED_ASSEMBLIES;
 
 fn substep_count(dt: f64) -> usize {
-    ((dt / MAX_SUBSTEP_DT).ceil() as usize).max(1)
+    steps_at_rate(dt, DEFAULT_STEP_HZ)
+}
+
+fn steps_at_rate(dt: f64, hz: f64) -> usize {
+    // A host frame of 1/60 stored as f32 rounds upward. Recognize that
+    // exact representation without truncating actual longer frames or
+    // changing the elapsed time used to integrate each step.
+    let ticks = dt * hz;
+    let whole = ticks.floor();
+    if ticks > whole && dt == (whole / hz) as f32 as f64 {
+        (whole as usize).max(1)
+    } else {
+        (ticks.ceil() as usize).max(1)
+    }
 }
 
 // PhysicsSteppingMethod is a place setting, not a scriptable property.
@@ -237,7 +250,7 @@ fn solver_steps(ctx: &world::WorldRef, dt: f64) -> usize {
         .and_then(|node| node.local_overrides.get(key).or_else(|| node.properties.get(key)))
         .or_else(|| w.snapshot.get("client_api")?.get("workspaceSettings")?.get(key));
     if mode.and_then(|v| crate::rust_host::client_data::enum_code(key, v)) == Some(1) {
-        ((dt * 240.).ceil() as usize).max(1)
+        steps_at_rate(dt, 240.)
     } else {
         substep_count(dt)
     }
