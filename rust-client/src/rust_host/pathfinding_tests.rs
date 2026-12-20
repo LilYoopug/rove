@@ -3496,6 +3496,40 @@ fn received_free_assembly_follows_only_its_moving_root() -> mlua::Result<()> {
 }
 
 #[test]
+fn scaled_received_mesh_defaults_match_local_meshes() -> mlua::Result<()> {
+    let (lua, world) = received_free_assembly()?;
+    super::world::apply_delta_with_lua(&lua, &world, &json!({
+        "version":1,"delta":true,"sequence":5,"actions":[
+            {"kind":"create","sequence":2,"node":{"id":"model","name":"Rig","class_name":"Model",
+                "parent":"ws","received_creation_complete":true,"properties":{"PrimaryPart":{"$ref":"Other"}}}},
+            {"kind":"set","sequence":3,"id":"Other","fields":{"Parent":{"$ref":"model"}}},
+            {"kind":"create","sequence":4,"node":{"id":"head","name":"Head","class_name":"SpecialMesh",
+                "parent":"Other","received_creation_complete":true,"properties":{"Offset":{"$vector3":[1,0,0]}}}},
+            {"kind":"create","sequence":5,"node":{"id":"file","name":"File","class_name":"SpecialMesh",
+                "parent":"Other","received_creation_complete":true,"properties":{"MeshType":5}}}
+        ]
+    }), None)?;
+    lua.load(r#"
+        local m = workspace.Rig
+        local head, file = m.Other.Head, m.Other.File
+        assert(head.MeshType == Enum.MeshType.Head and file.Scale == Vector3.one)
+        for _, scale in {2, .5, 1} do
+            m:ScaleTo(scale)
+            assert(head.Scale == Vector3.one and head.Offset == Vector3.xAxis * scale)
+            assert(file.Scale == Vector3.one * scale, tostring(file.Scale))
+        end
+        file.MeshType = Enum.MeshType.Sphere
+        file.Scale = Vector3.new(2, 3, 4)
+        m:ScaleTo(2)
+        assert(file.Scale == Vector3.new(2, 3, 4))
+        file.MeshType = Enum.MeshType.FileMesh
+        m:ScaleTo(1)
+        assert(file.Scale == Vector3.new(1, 1.5, 2))
+        assert(head.Offset == Vector3.xAxis)
+    "#).exec()
+}
+
+#[test]
 fn scaled_weld_spacing_survives_received_hinge_motion() -> mlua::Result<()> {
     let part = |name: &str, x: f64, anchored: bool| json!({
         "id":name,"name":name,"class_name":"Part","parent":"door","received_creation_complete":true,

@@ -715,7 +715,11 @@ fn read_fingerprint(ctx: &WorldRef, id: &str, root: &str) -> mlua::Result<String
         );
         inputs.insert("automatic_pivot", Some(json!(automatic(ctx, id))));
     }
-    inputs.insert("MeshType", world::get_property(ctx, id, "MeshType").ok());
+    // Only SpecialMesh chooses its scaling fields by MeshType. Avoid a
+    // missing-property lookup on every other descendant during Actor replay.
+    if ctx.borrow().nodes.class_name(id) == Some("SpecialMesh") {
+        inputs.insert("MeshType", world::get_property(ctx, id, "MeshType").ok());
+    }
     let world = ctx.borrow();
     let node = world
         .nodes
