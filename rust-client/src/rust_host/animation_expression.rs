@@ -156,6 +156,12 @@ fn multiline_graphs_resolve_locals_and_early_returns() {
         "local a,b,c,d,e,f,g,h,i,j,k,l=CFrame.Angles(0,Speed,0):GetComponents() return d+f+j+l",
         "local s,x,y,z=Speed,CFrame.Angles(.2,.4,.6):ToEulerAngles() return s+x+y+z",
         "local a,b=(CFrame.identity:ToOrientation()) return if b==nil then a else 1",
+        "local a,b=CFrame.new(Speed,2,3):PointToWorldSpace(Vector3.zero,Vector3.one) return a.X+b.Y",
+        "local a,b,c=CFrame.Angles(0,Speed,0):VectorToObjectSpace(Vector3.one,Vector3.xAxis,Vector3.zAxis) return a.X+b.Z+c.X",
+        "local a,b=CFrame.Angles(0,Speed,0):ToObjectSpace(CFrame.identity,CFrame.new(1,2,3)) return a.X+b.Z",
+        "local a,b,c=CFrame.new(Speed,2,3):toWorldSpace(CFrame.identity,CFrame.new(1,2,3)) return if c==nil then b.X else 0",
+        "local a,b=(CFrame.identity:PointToObjectSpace(Vector3.one,Vector3.zero)) return if b==nil then a.X else 0",
+        "local a,b=CFrame.new(Speed,2,3):PointToWorldSpace() return if b==nil then a.X else 0",
         "local a,b=Speed,Speed+1 local a,b=b,a return a-b",
         "local x = Speed > 2\nif x then return 1 elseif Speed==2 then return .5 else return 0 end",
         "if Speed == 0 then return 8 end\nlocal v=16/Speed\nreturn v",
@@ -359,7 +365,7 @@ enum Op {
     Orthonormalize,
     Drop(usize),
     VectorCall(VectorMethod, usize),
-    Space(Space, bool, usize),
+    Space { kind: Space, invert: bool, count: usize, width: usize },
     Frame(FrameCtor, usize),
     Tuple(Tuple),
     Construct(Kind, bool),
@@ -544,8 +550,10 @@ impl Parser<'_> {
                 } else if count < names.len() {
                     let extra = names.len() - count;
                     if self.expandable == self.code.len().checked_sub(1) {
-                        let Op::Unpack(_, width) = self.code.last_mut()? else { return None };
-                        *width += extra;
+                        match self.code.last_mut()? {
+                            Op::Unpack(_, width) | Op::Space { width, .. } => *width += extra,
+                            _ => return None,
+                        }
                     } else {
                         self.code.extend((0..extra).map(|_| Op::Nil));
                     }
@@ -729,7 +737,8 @@ impl Parser<'_> {
         };
         let count = self.arguments(depth)?;
         if inverse && count != 0 { return None; }
-        self.code.push(Op::Space(kind, invert, count));
+        if depth == 0 { self.expandable = Some(self.code.len()); }
+        self.code.push(Op::Space { kind, invert, count, width: 1 });
         Some(())
     }
 
@@ -1122,34 +1131,45 @@ impl Formula {
                     let Components(receiver) = &stack[n] else { return None };
                     receiver.call(method, &stack[n + 1..n + 1 + count])?
                 }
-                Op::Space(kind, invert, count) => {
+                Op::Space { kind, invert, count, width } => {
                     n = n.checked_sub(*count + 1)?;
                     let Frame(source) = &stack[n] else { return None };
-                    let base = source.value();
-                    // Scalar expressions take the first result, but all arguments must be valid.
-                    let args = &stack[n + 1..n + 1 + count];
-                    match kind {
-                        Space::Frame => {
-                            if !args.iter().all(|a| matches!(a, Frame(_))) { return None; }
-                            let base = if *invert { cframe::inverse(&base).ok()? } else { base };
-                            let result = match args.first() {
-                                Some(Frame(f)) => cframe::compose_roblox(&base, &f.value()),
-                                _ => base,
-                            };
-                            Frame(FrameData::from_frame(result)?)
-                        }
-                        Space::Point | Space::Vector => {
-                            if !args.iter().all(|a| matches!(a, Components(Tuple(Kind::V3, _)))) {
-                                return None;
-                            }
-                            let v = match args.first() {
-                                Some(Components(Tuple(_, v))) => v.map(f64::from),
-                                _ => [0.; 3],
-                            };
-                            let mapped = cframe::map_space(&base, v, *invert, matches!(kind, Space::Point));
-                            Components(Tuple(Kind::V3, mapped.map(|x| x as f32)))
-                        }
+                    let mut base = source.value();
+                    if matches!(kind, Space::Frame) && *invert {
+                        base = cframe::inverse(&base).ok()?;
                     }
+                    let end = n + width;
+                    if end > stack.len() { return None; }
+                    // Write over the receiver, always one slot behind unread inputs.
+                    // Validate even discarded arguments, but skip their transforms.
+                    let results = (*count).max(1);
+                    for i in 0..results {
+                        let arg = (i < *count).then(|| &stack[n + 1 + i]);
+                        stack[n + i] = match kind {
+                            Space::Frame => {
+                                let result = match arg {
+                                    Some(Frame(_)) if i >= *width => continue,
+                                    Some(Frame(f)) => cframe::compose_roblox(&base, &f.value()),
+                                    None => base.clone(),
+                                    _ => return None,
+                                };
+                                Frame(FrameData::from_frame(result)?)
+                            }
+                            Space::Point | Space::Vector => {
+                                let v = match arg {
+                                    Some(Components(Tuple(Kind::V3, v))) => v.map(f64::from),
+                                    None => [0.; 3],
+                                    _ => return None,
+                                };
+                                if i >= *width { continue; }
+                                let mapped = cframe::map_space(&base, v, *invert, matches!(kind, Space::Point));
+                                Components(Tuple(Kind::V3, mapped.map(|x| x as f32)))
+                            }
+                        };
+                    }
+                    if results < *width { stack[n + results..end].fill(Nil); }
+                    n = end;
+                    continue;
                 }
                 Op::Dot | Op::Cross => {
                     n = n.checked_sub(2)?;
