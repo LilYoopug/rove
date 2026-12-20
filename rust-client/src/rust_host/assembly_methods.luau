@@ -1,5 +1,5 @@
 local fire, set, owned, state = ...
-local partsWithin, joinSurfaces = select(12, ...)
+local partsWithin, joinSurfaces, preservationJoints = select(12, ...)
 local M = {}
 local function base(p)
     return typeof(p)=="Instance" and p:IsA("BasePart")
@@ -79,12 +79,12 @@ function M.CalculateConstraintsToPreserve(_,src,dest,options)
     local mode=options.weldConstraintPreserve or Enum.WeldConstraintPreserve.All
     local out={}
     for _,b in ipairs(dest) do assert(base(b),"Expected destination BaseParts") end
-    local function closest(point,touching)
+    local function closest(point,peer,touching)
         local best,dist=nil,math.huge
         for _,b in ipairs(dest) do
-            if b==touching then continue end
+            if b==peer then continue end
             local d=(b:GetClosestPointOnSurface(point)-point).Magnitude
-            if d<dist and (not touching or partsWithin(b,touching,tolerance)) then best,dist=b,d end
+            if d<dist and (not touching or partsWithin(b,peer,tolerance)) then best,dist=b,d end
         end
         return best,dist
     end
@@ -102,17 +102,14 @@ function M.CalculateConstraintsToPreserve(_,src,dest,options)
             end
         end
     end
-    for _,joint in src:GetJoints() do
+    for _,joint in preservationJoints(src) do
         local name=joint.ClassName
-        if name~="WeldConstraint" and name~="NoCollisionConstraint" then continue end
         local first=joint.Part0==src
-        local other=first and joint.Part1 or joint.Part0
+        local other=if first then joint.Part1 else joint.Part0
         local candidate
         if name~="WeldConstraint" or mode~=Enum.WeldConstraintPreserve.None then
             local touching=name=="WeldConstraint" and mode==Enum.WeldConstraintPreserve.Touching
-            if not touching or other then
-                candidate=closest(other and other.Position or src.Position,touching and other)
-            end
+            candidate=closest(other.Position,other,touching)
         end
         local row={[name]=joint,[name.."Parent"]=candidate}
         if first then row[name.."Part0"]=candidate; row[name.."Part1"]=other

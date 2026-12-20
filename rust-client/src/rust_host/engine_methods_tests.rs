@@ -2095,6 +2095,43 @@ fn outsider_operations_stay_in_workspace_and_keep_attachment_constraints() -> Re
 }
 
 #[test]
+fn preservation_tracks_detached_endpoints_without_activating_them() -> Result<()> {
+    let (lua, _world) = setup()?;
+    lua.load(r#"
+        local geo=game:GetService("GeometryService")
+        local src,peer,left,right=Instance.new("Part"),Instance.new("Part"),Instance.new("Part"),Instance.new("Part")
+        for _,part in {src,peer,left,right} do part.Size=p(2,2,2) end
+        peer.Position,left.Position,right.Position=p(4,0,0),p(-2,0,0),p(2,0,0)
+        local weld=Instance.new("WeldConstraint",src)
+        weld.Part0,weld.Part1,weld.Enabled=peer,src,false
+        local mask=Instance.new("NoCollisionConstraint",src)
+        mask.Part0,mask.Part1=src,peer
+        local opts={weldConstraintPreserve=Enum.WeldConstraintPreserve.Touching}
+        local function check(expected)
+            local rows=geo:CalculateConstraintsToPreserve(src,{peer,left,right},opts)
+            assert(#rows==2,#rows)
+            local w,n=rows[1],rows[2]
+            if n.WeldConstraint then w,n=n,w end
+            assert(w.WeldConstraint==weld and w.WeldConstraintPart0==peer)
+            assert(w.WeldConstraintPart1==expected and w.WeldConstraintParent==expected)
+            assert(n.NoCollisionConstraint==mask and n.NoCollisionConstraintPart0==expected)
+            assert(n.NoCollisionConstraintPart1==peer and n.NoCollisionConstraintParent==expected)
+            assert(not weld.Enabled and weld.Part1==src and mask.Part0==src)
+        end
+        check(right)
+        peer.Position=p(-4,0,0)
+        check(left)
+        src.Parent,peer.Parent=workspace,workspace
+        check(left)
+        weld.Part1=nil
+        local rows=geo:CalculateConstraintsToPreserve(src,{left},opts)
+        assert(#rows==1 and rows[1].NoCollisionConstraint==mask)
+        mask:Destroy()
+        assert(#geo:CalculateConstraintsToPreserve(src,{left},opts)==0)
+    "#).exec()
+}
+
+#[test]
 fn outsider_welds_and_preservation_check_occupied_shapes() -> Result<()> {
     let (lua, _world) = setup()?;
     lua.load(r#"

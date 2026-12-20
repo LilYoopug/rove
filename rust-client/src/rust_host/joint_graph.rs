@@ -2021,6 +2021,25 @@ fn workspace_break(lua: &Lua, ctx: &WorldRef, root: &str, args: MultiValue) -> m
     break_selected(lua, ctx, root, &targets, true, None, true)
 }
 
+// CSG replacement is an edit, not a solver query. Keep authored endpoints
+// even for disabled constraints and parts outside a simulation root.
+pub(super) fn preservation_joints(lua: &Lua, ctx: &WorldRef, src: Value) -> mlua::Result<mlua::Table> {
+    let id = world::instance_id_in(&src, ctx)
+        .filter(|id| world::is_a(ctx, id, "BasePart"))
+        .ok_or_else(|| err("Expected source BasePart"))?;
+    let graph = Graph::build(ctx, Scope::All)?;
+    let out = lua.create_table()?;
+    for &slot in graph.incident.get(&id).into_iter().flatten() {
+        let edge = &graph.edges[slot];
+        if matches!(edge.class.as_str(), "WeldConstraint" | "NoCollisionConstraint")
+            && edge.a.is_some() && edge.b.is_some() && edge.a != edge.b
+            && graph.by_id.get(&edge.id) == Some(&slot) {
+            out.raw_push(world::instance(lua, ctx, &edge.id)?)?;
+        }
+    }
+    Ok(out)
+}
+
 pub(super) fn join_outside_surfaces(
     lua: &Lua, ctx: &WorldRef, ws: Value, parts: mlua::Table,
 ) -> mlua::Result<()> {
