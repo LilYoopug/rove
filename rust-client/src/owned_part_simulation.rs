@@ -58,7 +58,7 @@ fn step_in_scene(scene: &Scene, view: &WorldView, id: &str, root: &str,
         loads.ceiling_patches.clear();
         loads.wall_patches.clear();
         let shape = loads.primitive.unwrap_or(1);
-        if !loads.peers.is_empty() && matches!(shape,1|2) {
+        if !loads.peers.is_empty() && matches!(shape,1..=4) {
             let body = PosedPrimitive { position:frame.position,rotation:frame.rotation,size,shape };
             for (i,surface) in geometry.iter().enumerate() {
                 let b = surface.bounds;
@@ -4273,11 +4273,11 @@ mod scene_cache_tests {
     }
 
     fn check_stack(grounded:bool, friction:f64, floor_mu:f64, belt:([f64;3],[f64;3]), speeds:[f64;3], check:impl Fn(f64,&[PartFrame])) {
-        stack_scene(grounded,friction,floor_mu,belt,speeds,false,check);
+        stack_scene(grounded,friction,floor_mu,belt,speeds,false,1,check);
     }
 
     fn stack_scene(grounded:bool, friction:f64, floor_mu:f64, belt:([f64;3],[f64;3]), speeds:[f64;3],
-        tiled:bool, check:impl Fn(f64,&[PartFrame])) {
+        tiled:bool, top_shape:i64, check:impl Fn(f64,&[PartFrame])) {
         let parents = HashMap::from([("Part".into(),"BasePart".into())]);
             let mut nodes = vec![json!({"id":"ws","class_name":"Workspace","received_creation_complete":true,
                 "properties":{"Gravity":120.}})];
@@ -4298,8 +4298,9 @@ mod scene_cache_tests {
             }
             let parts = [("1:1",5.),("1:2",3.),("1:3",1.)];
             for (id,_) in parts {
+                let shape = if id=="1:1" { top_shape } else { 1 };
                 nodes.push(json!({"id":id,"class_name":"Part","parent":"ws","received_creation_complete":true,
-                    "properties":{"Mass":1.,"Shape":1,"Size":{"$vector3":[2,2,2]},"NetworkOwnerV3":9,
+                    "properties":{"Mass":1.,"Shape":shape,"Size":{"$vector3":[2,2,2]},"NetworkOwnerV3":9,
                         "CanCollide":true,"CustomPhysicalProperties":{"$physical_properties":[1,friction,0,if id=="1:3" {0} else {1},1]}}}));
             }
             let store = created(json!(nodes));
@@ -4607,8 +4608,22 @@ mod scene_cache_tests {
     }
 
     #[test]
+    fn owned_moving_pairs_wedge_bases_transfer_stack_weight() {
+        for shape in [3,4] {
+            stack_scene(true,0.,0.25,Default::default(),[2.;3],false,shape,|t,parts| {
+                // Only the bottom box has floor friction, but it carries three masses.
+                let speed = (2.-3.*120.*0.25*t).max(0.);
+                assert!((parts[2].linear[0]-speed).abs()<1e-6,"{shape} {t} {parts:?}");
+                for upper in &parts[..2] {
+                    assert!((upper.linear[0]-2.).abs()<1e-6,"{shape} {t} {upper:?}");
+                }
+            });
+        }
+    }
+
+    #[test]
     fn owned_moving_pairs_tiled_conveyor_ignores_nearby_wall() {
-        stack_scene(true,0.8,0.25,([2.,0.,0.],[0.;3]),[0.;3],true,|t,parts| {
+        stack_scene(true,0.8,0.25,([2.,0.,0.],[0.;3]),[0.;3],true,1,|t,parts| {
             for p in parts {
                 assert!((p.linear[0]-(30.*t).min(2.)).abs()<1e-6,"{t} {p:?}");
             }
