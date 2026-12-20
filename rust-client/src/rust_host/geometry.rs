@@ -6454,12 +6454,16 @@ pub(super) fn current_part_frame(w: &world::World, id: &str, need_rotation: bool
     for key in keys {
         let Ok(value) = world::get_property_from_world(w, id, key) else { continue };
         if value.is_null() { continue; }
-        let [x,y,z] = part_velocity::motion_vector(&value, key)?.map(f64::to_radians);
-        let rotation = super::cframe::euler(x, y, z, key == "Orientation")?.rotation;
-        frame.rotation = orthonormal_rotation(rotation);
+        frame.rotation = part_angle_rotation(&value, key)?;
         return Ok(frame);
     }
     base.map(|_| frame)
+}
+
+pub(super) fn part_angle_rotation(value: &Json, key: &str) -> mlua::Result<[f64; 9]> {
+    let [x,y,z] = part_velocity::motion_vector(value, key)?.map(f64::to_radians);
+    let rotation = super::cframe::euler(x, y, z, key == "Orientation")?.rotation;
+    Ok(orthonormal_rotation(rotation))
 }
 
 fn mass_world_center(ctx: &WorldRef, id: &str) -> mlua::Result<[f64; 3]> {

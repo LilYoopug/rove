@@ -10172,7 +10172,9 @@ fn direct_member_value(
     entry: &world_nodes::NodeEntry,
     key: &str,
 ) -> Option<mlua::Result<Value>> {
-    if key == "CFrame" && entry.server_owned() && class_is_a(entry.class_name(), "BasePart") {
+    if matches!(key, "CFrame" | "Orientation" | "Rotation")
+        && entry.server_owned() && class_is_a(entry.class_name(), "BasePart")
+    {
         let data = entry_local_data(entry);
         let projected = entry.projected();
         if data.is_none() && projected.is_some_and(|p| {
@@ -10182,12 +10184,25 @@ fn direct_member_value(
             return try_luau_property_from_stub(lua, world, entry, key);
         }
         let independent = |k| super::movement::independent_part_alias(data, projected, k);
-        let split = || {
-            let has = |k| data.is_some_and(|d| d.properties.contains_key(k))
-                || projected.is_some_and(|p| p.raw().has_property(k));
-            !has("CFrame") && has("Position") && (has("Orientation") || has("Rotation"))
-        };
-        if independent("Position") || independent("Orientation") || independent("Rotation") || split() {
+        let has = |k| data.is_some_and(|d| d.properties.contains_key(k) || d.local_overrides.contains_key(k))
+            || projected.is_some_and(|p| p.raw().has_property(k));
+        if key != "CFrame" {
+            // The opposite Euler order can supply this angle even without
+            // translation. Never round-trip a newer explicit value.
+            let other = if key == "Orientation" { "Rotation" } else { "Orientation" };
+            let revision = |k| property_revision_in(world, id, k).unwrap_or(0);
+            let newer = independent(other) && revision(other) > revision(key);
+            if newer || (!has("CFrame") && !has(key) && has(other)) {
+                if let Ok(rotation) = get_property_from_world(world, id, other)
+                    .and_then(|value| super::geometry::part_angle_rotation(&value, other))
+                {
+                    let [x,y,z] = super::movement::part_euler_angles(rotation, key == "Orientation");
+                    return Some(Ok(Value::Vector(mlua::Vector::new(x as f32, y as f32, z as f32))));
+                }
+            }
+        } else if independent("Position") || independent("Orientation") || independent("Rotation")
+            || (!has("CFrame") && has("Position") && (has("Orientation") || has("Rotation")))
+        {
             if let Ok(frame) = super::geometry::current_part_frame(world, id, true) {
                 return Some(super::cframe::new_userdata(lua, frame.to_f32()).map(Value::UserData));
             }
