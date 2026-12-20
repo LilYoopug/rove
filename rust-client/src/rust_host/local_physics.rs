@@ -267,20 +267,25 @@ fn motion_width(body: &SimulatedAssembly) -> f64 {
     (2. * x.min(y).min(z)).max(0.1)
 }
 
-fn motion_bucket(bodies: &[SimulatedAssembly], i: usize, gravity: f64) -> usize {
+#[derive(Default, Clone, Copy)]
+struct AppliedLoad {
+    force: [f64; 3],
+    torque: [f64; 3],
+}
+
+fn motion_bucket(bodies: &[SimulatedAssembly], i: usize, gravity: f64, load: AppliedLoad) -> usize {
     let body = &bodies[i];
     let width = motion_width(body);
     let mut demand = dot3(body.ang_vel, body.ang_vel)
         .max(dot3(body.lin_vel, body.lin_vel) / (width * width));
     if demand > 120.*120. { return 2; }
     let gravity = if body.humanoid_flying { 0. } else { gravity };
-    if body.movers.is_empty() {
+    if body.movers.is_empty() && load.force == [0.; 3] && load.torque == [0.; 3] {
         demand = demand.max(gravity / width);
     } else {
         // Sum loads in world space before estimating acceleration. Opposing
         // forces can cancel translation but still produce an angular couple.
-        let mut force = [0.; 3];
-        let mut torque = [0.; 3];
+        let AppliedLoad { mut force, mut torque } = load;
         for mover in &body.movers {
             match mover {
                 MoverSpec::Force { force: f, frame, location } => {
@@ -5866,20 +5871,6 @@ fn run_simulation(
             }
         }
     }
-    // Bind reference assemblies first: the reaction endpoint can be
-    // lighter and move faster than the one carrying the alignment drive.
-    let mut regular_steps = gravity_steps;
-    if adaptive && clocks[2] > gravity_steps {
-        let count = assemblies.len().max(1);
-        let work = if explicit_call { MAX_EXPLICIT_PAIR_WORK }
-            else { MAX_SIMULATED_ASSEMBLIES.pow(2) * substep_count(MAX_AUTO_DT) };
-        let cap = (work / count / count).min(MAX_EXPLICIT_BODY_STEPS / count);
-        for i in 0..assemblies.len() {
-            let steps = clocks[motion_bucket(&assemblies, i, gravity)];
-            if steps <= cap { regular_steps = regular_steps.max(steps); }
-            if regular_steps == clocks[2] { break; }
-        }
-    }
     let mut rockets = if has_rockets {
         rocket::bind(&mut assemblies, &member_lookup)
     } else {
@@ -5946,6 +5937,7 @@ fn run_simulation(
     let mut bouncing_rails = Vec::new();
     let mut spring_stops = Vec::new();
     let mut angular_limits = Vec::new();
+    let mut line_loads = HashMap::<usize, AppliedLoad>::default();
     for (index, mc) in mech_constraints.iter().enumerate() {
         // Constraint impulses must not be overwritten by walking input.
         for i in mc.recipients() {
@@ -5953,6 +5945,24 @@ fn run_simulation(
             assemblies[i].joint_count = assemblies[i].joint_count.saturating_add(1);
             if !matches!(mc.kind, ConstraintKind::Line(line) if line.centered) {
                 assemblies[i].ensure_inertia(ctx);
+            }
+        }
+        if adaptive && clocks[2] > gravity_steps {
+            if let ConstraintKind::Line(line) = mc.kind {
+                // Sampling one second gives force, including inverse-square
+                // attenuation and its cap, without applying an impulse.
+                if let Some((p, q, force)) = line.sample(mc, &assemblies, 1.) {
+                    let mut add = |ep: &ConstraintEndpoint, point, f| {
+                        if let Some(i) = ep.body() {
+                            let load = line_loads.entry(i).or_default();
+                            load.force = add3(load.force, f);
+                            let arm = sub3(point, assemblies[i].center());
+                            load.torque = add3(load.torque, cross3(arm, f));
+                        }
+                    };
+                    add(&mc.ep0, p, force);
+                    if line.reaction { add(&mc.ep1, q, scale3(force, -1.)); }
+                }
             }
         }
         if gravity != 0. && matches!(mc.kind, ConstraintKind::Plane) {
@@ -5979,6 +5989,23 @@ fn run_simulation(
             angular_limits.push(index);
         }
     }
+
+    // Both the reference bindings and the inertia of offset loads must
+    // be available before predicting the fastest assembly.
+    let mut regular_steps = gravity_steps;
+    if adaptive && clocks[2] > gravity_steps {
+        let count = assemblies.len().max(1);
+        let work = if explicit_call { MAX_EXPLICIT_PAIR_WORK }
+            else { MAX_SIMULATED_ASSEMBLIES.pow(2) * substep_count(MAX_AUTO_DT) };
+        let cap = (work / count / count).min(MAX_EXPLICIT_BODY_STEPS / count);
+        for i in 0..assemblies.len() {
+            let load = line_loads.get(&i).copied().unwrap_or_default();
+            let steps = clocks[motion_bucket(&assemblies, i, gravity, load)];
+            if steps <= cap { regular_steps = regular_steps.max(steps); }
+            if regular_steps == clocks[2] { break; }
+        }
+    }
+    drop(line_loads);
 
     // Split gravity only on passive bodies. Motors and other joint
     // solvers need the full gravitational impulse when budgeting forces.
@@ -6319,7 +6346,7 @@ fn run_simulation(
                 // noncolliding body entering the water mid-frame.
                 if water.as_ref().is_some_and(|w| w.may_wet(ctx,area)) { continue; }
             }
-            let bucket = if adaptive { motion_bucket(&assemblies, i, gravity) } else { 0 };
+            let bucket = if adaptive { motion_bucket(&assemblies, i, gravity, AppliedLoad::default()) } else { 0 };
             if clocks[bucket] < substeps {
                 used_clocks[bucket] = true;
                 assemblies[i].fall_clock = Some(bucket as u8);
