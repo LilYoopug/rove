@@ -1692,6 +1692,64 @@ fn shot_before_finished_aligns_with_fast_clip_end() {
 }
 
 #[test]
+fn one_shot_reverse_start_and_turnaround_preserve_pose_and_markers() {
+    for player in [false, true] {
+        for reverse_start in [false, true] {
+            for split in [false, true] {
+                let (lua,ctx) = start_shot(player);
+                complete(&lua,"Walk",clip(4.));
+                let mut data = clip(12.);
+                for time in [1.75, 1.25, 0.75, 0.25] {
+                    data["keyframes"].as_array_mut().unwrap().insert(1,json!({
+                        "time":time, "name":"Wave", "poses":[],
+                        "markers":[{"name":"Step","value":time.to_string()}]
+                    }));
+                }
+                complete(&lua,"Wave",data);
+                let advance = |ticks| {
+                    if split { for _ in 0..ticks { step(&lua,&ctx,0.125); } }
+                    else { step(&lua,&ctx,ticks as f64 * 0.125); }
+                };
+                let check = |want:f64| {
+                    let x = lua.load("return joint.Transform.X").eval::<f64>().unwrap();
+                    assert!((x-want).abs()<0.001,"player={player} reverse={reverse_start} split={split}: {x} vs {want}");
+                };
+                if reverse_start { lua.load("m:SetParameter('Rate',-1)").exec().unwrap(); }
+                lua.load("m:SetParameter('Fire',true)").exec().unwrap();
+                advance(4);
+                check(if reverse_start { 9. } else { 3. });
+                if !reverse_start { lua.load("m:SetParameter('Rate',-1)").exec().unwrap(); }
+                advance(2);
+                check(if reverse_start { 7.5 } else { 1.5 });
+                if reverse_start {
+                    advance(8);
+                    check(1.5);
+                    advance(2);
+                    check(0.);
+                    advance(2);
+                    check(0.25);
+                    advance(2);
+                    check(1.);
+                } else {
+                    advance(4);
+                    // Rewound through zero at 1s. At 1.25s half of the
+                    // moving walk pose has returned.
+                    check(1.25);
+                    advance(2);
+                    check(3.);
+                }
+                if !player {
+                    let sched=lua.app_data_ref::<scheduler::SchedulerRef>().unwrap().clone();
+                    scheduler::step(&lua,&sched,std::time::Instant::now(),std::time::Duration::from_secs(1));
+                    let marks=lua.load("return table.concat(marks,',')").eval::<String>().unwrap();
+                    assert_eq!(marks, if reverse_start { "1.75,1.25,0.75,0.25" } else { "0.25,0.25" });
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn one_shot_marker_order_and_cancel_cutoff_are_frame_independent() {
     for (rate,expected) in [
         (0.5,"Walk,Wave,Walk,Walk"),

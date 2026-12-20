@@ -138,12 +138,15 @@ impl Shot {
         };
         let high = flag(0, self.trigger);
         let mut s = self.state.get();
+        // The parent timeline and the child speed can each reverse playback.
+        // A zero-time trigger still carries the parent's sign in its delta.
+        let backward = delta.is_sign_negative() != rate.is_sign_negative();
         s.started = high && !s.high && (!s.active || flag(2, self.interrupt));
         if s.started {
             s = State {
                 active: true,
                 started: true,
-                origin: start,
+                origin: if backward { start - duration } else { start },
                 times: [time(0), 0.],
                 ..State::default()
             };
@@ -163,13 +166,14 @@ impl Shot {
             s.age += delta.abs() * s.segment_rate;
             // Fade durations use the node clock. Only the distance to the
             // clip end depends on the child clock and its current speed.
-            let elapsed = (start - s.origin).abs();
-            let remaining = if elapsed >= duration {
+            let phase = start - s.origin;
+            let distance = if backward { phase } else { duration - phase };
+            let remaining = if distance <= 0. {
                 0.
             } else if rate == 0. || s.segment_rate == 0. {
                 f64::INFINITY
             } else {
-                (duration - elapsed) * s.segment_rate / rate.abs()
+                distance * s.segment_rate / rate.abs()
             };
             let lead = if self.before { s.times[1] } else { 0. };
             let out = old + (remaining - lead).max(0.);
@@ -180,7 +184,7 @@ impl Shot {
                 Some((at, gain)) => gain * (1. - self.curve(1, s.age - at, s.times[1])),
                 None => self.curve(0, s.age, s.times[0]),
             };
-            s.emit = elapsed < duration
+            s.emit = distance > 0.
                 && (s.weight > 0.
                     || s.fade
                         .is_some_and(|(at, gain)| gain > 0. && (at > old || s.times[1] > 0.)));
