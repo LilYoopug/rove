@@ -325,9 +325,17 @@ fn stack_drag(members:&[Member], pairs:&[(usize,usize,(f64,f64))], predicted:&[(
                 [a,b].iter().any(|p|p.angular[0].hypot(p.angular[2])>1e-9) { continue; }
         }
         let (i,j) = if members[i].solved.frame.position[1]>members[j].solved.frame.position[1] {(i,j)} else {(j,i)};
-        let Some((n,area)) = pressure_patch(&members[i],&members[j]) else {continue};
-        // Zero-area contacts cannot share a grounded load by surface area.
-        if area==0. && supported[i] && supported[j] {continue;}
+        // Resting support already balanced gravity. A vertical point or line
+        // contact still carries weight as it slides away from the center of
+        // the supporting face; it need not be a centered free-flight push.
+        let (n,area) = if supported[i] && supported[j] {
+            let Some((n,depth,area)) = pair_contact(&members[i],&members[j]) else {continue};
+            if depth>0.05 {continue;}
+            (n,area)
+        } else {
+            let Some(patch) = pressure_patch(&members[i],&members[j]) else {continue};
+            patch
+        };
         if n[1]>1.-1e-9 { rows.push((i,j,if area>0. {mu} else {0.},[0.;3],area)); }
     }
     if rows.is_empty() { return; }
@@ -362,8 +370,11 @@ fn stack_drag(members:&[Member], pairs:&[(usize,usize,(f64,f64))], predicted:&[(
     }
     let mut load:Vec<_> = members.iter().enumerate().map(|(i,m)|
         m.mass*(-predicted[i].1.linear[1]).max(0.)).collect();
-    let mut support_area = vec![0.;members.len()];
-    for &(i,_,_,_,area) in &rows { support_area[i]+=area; }
+    let mut supports = vec![(0.,0usize);members.len()];
+    for &(i,_,_,_,area) in &rows {
+        supports[i].0 += area;
+        supports[i].1 += 1;
+    }
     let mut ceilings = Vec::new();
     let (moving,grounded) = rows.split_at_mut(dynamic_count);
     if !moving.is_empty() {
@@ -412,9 +423,11 @@ fn stack_drag(members:&[Member], pairs:&[(usize,usize,(f64,f64))], predicted:&[(
             }
         }
     }
-    // Use the same uniform-pressure model as tiled fixed floors.
+    // Distribute by clipped area when possible. If all supports are points
+    // or lines, split the load equally without inventing a friction patch.
     for &mut (i,j,ref mut limit,_,area) in grounded {
-        let share = load[i]*(area/support_area[i]);
+        let (total,count) = supports[i];
+        let share = load[i]*if total>0. {area/total} else {1./count as f64};
         load[j] += share;
         *limit *= share;
     }
@@ -423,7 +436,7 @@ fn stack_drag(members:&[Member], pairs:&[(usize,usize,(f64,f64))], predicted:&[(
     // constraint so the stack can come to rest together without overshoot.
     let mut floors = Vec::new();
     for (i,m) in members.iter().enumerate() {
-        if support_area[i]>0. || load[i]<=0. { continue; }
+        if supports[i].1!=0 || load[i]<=0. { continue; }
         let loads = &m.solved.loads;
         if !supported[i] && loads.floor_patches.is_empty() { continue; }
         // Only the part of the downward impulse not already spent

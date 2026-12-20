@@ -4688,6 +4688,20 @@ mod scene_cache_tests {
     }
 
     #[test]
+    fn round_tops_load_the_floor_even_while_sliding_across_a_flat_support() {
+        for shape in [0,2,5] {
+            for tiled in [false,true] {
+                stack_scene(true,0.,0.25,Default::default(),[3.,2.,2.],tiled,shape,|t,parts| {
+                    for (p,v) in parts.iter().zip([3.,2.,(2.-90.*t).max(0.)]) {
+                        assert!((p.linear[0]-v).abs()<1e-6,
+                            "shape {shape}, tiled {tiled}, t={t}, expected {v}: {p:?}");
+                    }
+                });
+            }
+        }
+    }
+
+    #[test]
     fn owned_moving_pairs_floor_drag_includes_stack_weight() {
         for friction in [0.,0.8] {
             check_stack(true,friction,0.25,Default::default(),[2.;3],|t,parts| {
@@ -4703,9 +4717,10 @@ mod scene_cache_tests {
     #[test]
     fn owned_bridge_shares_weight_by_clipped_support_area() {
         let parents = HashMap::from([("Part".into(),"BasePart".into()),("BodyForce".into(),"BodyMover".into())]);
-        for (sign,lifting) in [(-1.,false),(1.,false),(-1.,true),(1.,true)] {
+        for (sign,lifting) in [(-1.,false),(1.,false),(-1.,true),(1.,true),(0.,false),(0.,true)] {
             // Equal-sized supports meet at z=0. A four-stud bridge covers
             // three studs on one and one on the other. Slide along the seam.
+            // At zero offset use a ball touching both edges at one point.
             let mut parts = vec![("1:1",3.,sign),("1:2",1.,-2.),("1:3",1.,2.)];
             let mut nodes = vec![
                 json!({"id":"ws","class_name":"Workspace","properties":{"Gravity":120.}}),
@@ -4722,8 +4737,9 @@ mod scene_cache_tests {
                     "received_creation_complete":true,"properties":{"Force":{"$vector3":[0,300,0]}}}));
             }
             for &(id,_,_) in &parts {
+                let shape = if sign==0. && id=="1:1" {0} else {1};
                 nodes.push(json!({"id":id,"class_name":"Part","parent":"ws","received_creation_complete":true,
-                    "properties":{"Mass":1.,"Size":{"$vector3":[2,2,4]},"NetworkOwnerV3":9,
+                    "properties":{"Mass":1.,"Shape":shape,"Size":{"$vector3":[2,2,4]},"NetworkOwnerV3":9,
                         "CustomPhysicalProperties":{"$physical_properties":[1,0,0,if id=="1:1" {1} else {0},1]}}}));
             }
             let store = created(json!(nodes));
@@ -4744,7 +4760,7 @@ mod scene_cache_tests {
                     assert!((p.linear[1]-30.*dt).abs()<1e-7,"{p:?}");
                     continue;
                 }
-                let weight=if y>1. {0.} else if z*sign>0. {1.75} else {1.25};
+                let weight=if y>1. {0.} else if sign==0. {1.5} else if z*sign>0. {1.75} else {1.25};
                 assert!((p.linear[0]-(2.-30.*weight*dt)).abs()<1e-7,"{sign} {p:?}");
                 assert!((p.position[1]-y).abs()<1e-8);
             }
