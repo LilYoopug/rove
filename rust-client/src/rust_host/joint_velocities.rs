@@ -215,11 +215,7 @@ fn sample(
             let full = clip["length"].as_f64().unwrap_or(end);
             let times = if let Some(g) = t.graph_source.as_ref().filter(|_| end > 0.) {
                 let duration = window.duration(full);
-                if window.once() || g.independent() {
-                    g.child_velocity_times(window, t.position, end, duration, span)
-                } else {
-                    times.map(|time| g.sample_time(window, time, end, duration))
-                }
+                g.child_velocity_times(window, t.position, end, duration, span)
             } else {
                 times
             };
