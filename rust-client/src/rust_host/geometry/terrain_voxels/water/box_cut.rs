@@ -148,6 +148,57 @@ impl Bounds {
         }
     }
 
+    // Between tile heights the solid water half-space covers the least
+    // area at one end. At that height every dry projected patch must be
+    // covered by disjoint tiles. This avoids extruding eight faces per
+    // triangle and intersecting each with the entire shoreline.
+    fn mesh_plane_overhead(self, mesh: &FixedGeometry, center: V, normal: V,
+        level: f64, tiles: &[Slab]) -> Option<bool> {
+        let faces = mesh.water_faces()?;
+        let mut heights = vec![-CELL_SIZE*0.5, CELL_SIZE*0.5];
+        for &(a,b,_) in tiles {
+            for y in [a[1]-center[1], b[1]-center[1]] {
+                if y.abs() < CELL_SIZE*0.5 { heights.push(y); }
+            }
+        }
+        heights.sort_unstable_by(f64::total_cmp);
+        heights.dedup();
+        if faces.len().checked_mul((heights.len()-1)*(1+tiles.len()))? > 16384 {
+            return None;
+        }
+        let mut total = 0.;
+        for tri in faces {
+            let points = tri.map(|v| std::array::from_fn(|i|
+                (0..3).map(|k|self.axes[k][i]*v[k]).sum()));
+            let area = projected_area(&points);
+            if area == 0. { continue; }
+            total += area;
+            for band in heights.windows(2) {
+                let y = if normal[1] > 0. { band[1] } else { band[0] };
+                let mut dry = [[0.;3];10];
+                dry[..3].copy_from_slice(&points);
+                let limit = normal[1]*y-level;
+                if normal[0]==0. && normal[2]==0. && limit<=0. { continue; }
+                let n = Cut::clip(&mut dry,3,&[([-normal[0],0.,-normal[2]],limit)]);
+                if n==0 { continue; }
+                let mut missing = projected_area(&dry[..n]);
+                for &(a,b,sign) in tiles {
+                    let lo = sub3(a,center);
+                    let hi = sub3(b,center);
+                    if lo[1]>=band[1] || hi[1]<=band[0] { continue; }
+                    let mut patch = dry;
+                    let count = Cut::clip(&mut patch,n,&[
+                        (WORLD[0],hi[0]), ([-1.,0.,0.],-lo[0]),
+                        (WORLD[2],hi[2]), ([0.,0.,-1.],-lo[2]),
+                    ]);
+                    missing -= sign*projected_area(&patch[..count]);
+                }
+                if missing > area*1e-9 { return Some(false); }
+            }
+        }
+        Some(total>0.)
+    }
+
     // Extrude projected triangles into closed prisms. Layers may overlap:
     // each must be covered, and all prisms have the same winding.
     pub(super) fn shell_overhead(self, mesh:Option<&FixedGeometry>, top:f64, shore:&PoolMesh,
@@ -167,10 +218,20 @@ impl Bounds {
             Boundary::Uniform(true) => return Some(true),
             Boundary::Uniform(false) if tiles.is_empty() => return Some(false),
             Boundary::Plane(n,d) => {
+                if let Some(mesh)=mesh {
+                    if let Some(covered)=self.mesh_plane_overhead(mesh,center,n,d,&tiles) {
+                        return Some(covered);
+                    }
+                }
                 combined = PoolMesh::with_tiles(center,ext,n,d,&tiles)?;
                 &combined
             }
             Boundary::Uniform(false) => {
+                if let Some(mesh)=mesh {
+                    if let Some(covered)=self.mesh_plane_overhead(mesh,center,WORLD[1],-CELL_SIZE,&tiles) {
+                        return Some(covered);
+                    }
+                }
                 // Put the plane outside the padded box so only tiles remain.
                 combined = PoolMesh::with_tiles(center,ext,WORLD[1],-2.*ext[1],&tiles)?;
                 &combined
@@ -1225,6 +1286,28 @@ fn shoreline_corners_match_box_intersections_in_both_windings() {
         }
         for tri in &mut shell.faces { tri.swap(1,2); }
         shell.winding *= -1.;
+    }
+}
+
+#[test]
+fn dense_mesh_headroom_keeps_dry_gaps_between_pieces() {
+    let body=Bounds::cell([-3.,-1.,-1.],[3.,1.,1.]);
+    let mesh=FixedGeometry::from_hulls((0..32).map(|i| {
+        let x=if i<16 {-2.} else {2.};
+        let z=(i%16) as f64/8.-1.;
+        Bounds::cell([x-1.,-1.,z],[x+1.,1.,z+0.1]).corners().to_vec()
+    }).collect());
+    let low=[-4.,-2.,-2.];
+    let high=[-0.5,6.,2.];
+    let points=Bounds::cell(low,high).corners();
+    let mut shore=PoolMesh {low,high,winding:1.,faces:vec![],index:vec![],drained:vec![]};
+    for face in Bounds::BOX_FACES {
+        let [a,b,c,d]=face.map(|i|points[i]);
+        shore.faces.extend([[a,b,c],[a,c,d]]);
+    }
+    for (x,y,expected) in [(0.5,5.,true),(1.1,5.,false),(0.5,4.99,false)] {
+        let slabs=[([x,1.,-2.],[4.,y,2.],1.)];
+        assert_eq!(body.shell_overhead(Some(&mesh),1.,&shore,&slabs,body.half),Some(expected));
     }
 }
 
