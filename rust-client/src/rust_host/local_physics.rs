@@ -227,11 +227,27 @@ fn substep_count(dt: f64) -> usize {
     ((dt / MAX_SUBSTEP_DT).ceil() as usize).max(1)
 }
 
+// PhysicsSteppingMethod is a place setting, not a scriptable property.
+// WorldModels use the containing workspace's solver clock as well.
+fn solver_steps(ctx: &world::WorldRef, dt: f64) -> usize {
+    let w = ctx.borrow();
+    let key = "PhysicsSteppingMethod";
+    let mode = w.services.get("Workspace")
+        .and_then(|id| w.nodes.get(id))
+        .and_then(|node| node.local_overrides.get(key).or_else(|| node.properties.get(key)))
+        .or_else(|| w.snapshot.get("client_api")?.get("workspaceSettings")?.get(key));
+    if mode.and_then(|v| crate::rust_host::client_data::enum_code(key, v)) == Some(1) {
+        ((dt * 240.).ceil() as usize).max(1)
+    } else {
+        substep_count(dt)
+    }
+}
+
 // Preserve the old worst-case 512-body, quarter-second pair budget.
 // Ordinary frames need fewer passes and can fit more bodies.
-fn automatic_capacity(dt: f64) -> usize {
+fn automatic_capacity(steps: usize) -> usize {
     let work = MAX_SIMULATED_ASSEMBLIES.pow(2) * substep_count(MAX_AUTO_DT);
-    (work / substep_count(dt)).isqrt()
+    (work / steps).isqrt()
 }
 // Sparse terrain generates additional geometry. Existing map parts must never
 // consume that budget or lose collisions because of their creation order.
@@ -1434,10 +1450,10 @@ fn step_physics_method(
     if dt == 0.0 {
         return Ok(MultiValue::new());
     }
-    let steps = substep_count(dt);
-    if steps > MAX_EXPLICIT_SUBSTEPS {
+    if substep_count(dt) > MAX_EXPLICIT_SUBSTEPS {
         return Err(err("StepPhysics exceeds the 60 second simulation limit"));
     }
+    let steps = solver_steps(ctx, dt);
     // Trade the unused substeps of a short request for more bodies, while
     // bounding both integration work and worst-case pair comparisons.
     let limit = MAX_EXPLICIT_PARTS.min(MAX_EXPLICIT_BODY_STEPS / steps)
@@ -2800,7 +2816,7 @@ impl WakePins {
         // A new slack or angled link transmits no static vertical support.
         // Start its free end under gravity even if the upper chain is idle.
         let supported: HashSet<_, foldhash::fast::RandomState> = self.held.values().collect();
-        let steps = substep_count(dt) as f64;
+        let steps = solver_steps(ctx, dt) as f64;
         let drop = read_gravity(ctx, workspace) * dt * dt * (steps + 1.) / (2. * steps);
         for rope in &self.loose {
             let [a, b] = &rope.ends;
@@ -3045,7 +3061,7 @@ fn active_mechanical_constraint_parts(
             // Keep the gravity path: waking the receiver can itself move it.
             if read_gravity(ctx, world_root_id) > 0. { return true; }
             *idle_support_dt = Some(dt);
-            substep_count(dt) > 1
+            solver_steps(ctx, dt) > 1
         }) {
             return None;
         }
@@ -3103,7 +3119,7 @@ fn support_point_moves(
     // Virtual supports start at the source pose each frame. A single
     // sample never advances to the point where cancellation breaks.
     *idle_support_dt = Some(dt);
-    substep_count(dt) > 1
+    solver_steps(ctx, dt) > 1
 }
 
 // A translating support can cancel orbital velocity at one instant.
@@ -3156,7 +3172,7 @@ fn moving_support_load(
         let mut sweep = |limited: bool, test: &dyn Fn(&[f64; 9], &[f64; 9], bool) -> bool| {
             let steps = if limited {
                 *idle_support_dt = Some(dt);
-                substep_count(dt)
+                solver_steps(ctx, dt)
             } else {
                 1
             };
@@ -3228,7 +3244,7 @@ fn moving_support_load(
             // sample. Check subsequent virtual support poses before sleeping.
             if class == "CylindricalConstraint" && non_zero_vec3(angular) {
                 *idle_support_dt = Some(dt);
-                let steps = substep_count(dt);
+                let steps = solver_steps(ctx, dt);
                 {
                     let linear = read_vec3_prop(ctx, part, "AssemblyLinearVelocity").unwrap_or_default();
                     let mut basis = frame;
@@ -3330,7 +3346,7 @@ fn moving_support_load(
             // Hard stops project at frame end. Drives apply at the
             // start of each substep, so don't wake for a later drive alone.
             *idle_support_dt = Some(dt);
-            let steps = substep_count(dt);
+            let steps = solver_steps(ctx, dt);
             let h = dt / steps as f64;
             // A moving pin can already be receding when sampled inside a
             // stop. Match the stationary wake thresholds for that pose.
@@ -4872,13 +4888,14 @@ fn run_simulation(
             &mut unanchored_candidates, &mut passive_parts);
     }
 
+    let gravity_steps = solver_steps(ctx, dt);
     let assembly_limit = if explicit_call {
         MAX_EXPLICIT_PARTS
     } else if unanchored_candidates.len() <= MAX_SIMULATED_ASSEMBLIES
-        && state_rc.borrow().sleeping.is_empty() {
+        && gravity_steps <= substep_count(MAX_AUTO_DT) && state_rc.borrow().sleeping.is_empty() {
         MAX_SIMULATED_ASSEMBLIES
     } else {
-        automatic_capacity(dt)
+        automatic_capacity(gravity_steps)
     };
     // Resume at the first deferred candidate. Preserve normal world order
     // when all bodies fit, and never let a filtered manual step consume a turn.
@@ -5638,7 +5655,7 @@ fn run_simulation(
     let mut mech_constraints = Vec::<MechanicalConstraintSpec>::new();
     let mut oscillators = Vec::new();
     let mut moving_pins = Vec::new();
-    let may_substep = dt > MAX_SUBSTEP_DT || !deadlines.is_empty()
+    let may_substep = gravity_steps > 1 || !deadlines.is_empty()
         || joints.iter().any(|j| matches!(j.cls, "RodConstraint" | "RopeConstraint" | "SpringConstraint"
             | "PrismaticConstraint" | "CylindricalConstraint"));
     let mut member_lookup = MemberLookup::default();
@@ -5911,7 +5928,6 @@ fn run_simulation(
     let first_joint = readings.len() - mech_constraints.len();
     let (mut drives, mut spins) = velocity::Coupled::prepare(&assemblies, drive_count);
     // Sub-step kinematics, forces, constraints, and static + dynamic collisions.
-    let gravity_steps = substep_count(dt);
     let mut regular_steps = gravity_steps;
     let mut boundaries = Vec::new();
     // A rotating pin can exhaust the slack and return within one

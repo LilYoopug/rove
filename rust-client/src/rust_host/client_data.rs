@@ -265,6 +265,42 @@ fn streaming_patch_signals_compare_typed_values_and_defaults() {
 
 #[cfg(test)]
 #[test]
+fn workspace_fixed_stepping_uses_four_gravity_steps_and_tracks_host_changes() {
+    use serde_json::json;
+    let mut vm = Runtime::new(json!({
+        "version":1,"sequence":0,"offline_sandbox":true,"initial_replication_complete":true,
+        "services":{"Workspace":"ws"},
+        "client_api":{"workspaceSettings":{"Gravity":144,"PhysicsSteppingMethod":"Fixed"}},
+        "nodes":[
+            {"id":"game","class_name":"DataModel","name":"game"},
+            {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game"}
+        ]
+    }),32).unwrap();
+    let setup = vm.execute_control(r#"
+        function drop()
+            local p = Instance.new("Part",workspace)
+            p.Position = Vector3.new(0,50,0)
+            workspace:StepPhysics(1/60)
+            local distance = 50 - p.Position.Y
+            p:Destroy()
+            return math.round(distance*10000)
+        end
+        return drop(),pcall(function() return workspace.PhysicsSteppingMethod end) == false
+    "#.into(),500).unwrap();
+    assert_eq!(setup["values"],json!([250.,true]),"{setup}");
+    for _ in 0..2 {
+        vm.patch_client_data(json!({"workspaceSettings":{
+            "Gravity":144,"PhysicsSteppingMethod":2
+        }})).unwrap();
+        vm.step_frame().unwrap();
+    }
+    let report = vm.execute_control(
+        "return drop()".into(),500
+    ).unwrap();
+    assert_eq!(report["values"],json!([400.]),"{report}");
+}
+
+#[test]
 fn workspace_physics_patches_notify_effective_values_once() {
     use serde_json::json;
     let mut vm = Runtime::new(json!({
