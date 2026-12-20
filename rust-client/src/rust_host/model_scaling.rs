@@ -646,8 +646,14 @@ fn scaled(
             if cf.p == original_position {
                 return Ok(base.clone());
             }
-            Frame::from_cf(&cf.value())?;
-            Ok(cf.json())
+            if cf.p.iter().any(|v| !v.is_finite() || v.abs() > f32::MAX as f64) {
+                return Err(err("pivot requires a finite, complete CFrame"));
+            }
+            // Keep compact rotations compact and avoid rounding the authored
+            // matrix through an unrelated translation.
+            let mut next = base.clone();
+            next["$cframe"]["position"] = json!(cf.p);
+            Ok(next)
         }
         Vector3 | Vector2 | Range => {
             let (key, count) = match field.shape {
@@ -840,19 +846,12 @@ fn apply(
                     v.as_f64().is_some_and(|n| n.abs() > f32::MAX as f64 / 64.)
                 }));
             }
-            if field.shape == Shape::AttachmentFrame {
+            // Scaling translates parts and attachments without changing their
+            // angles. Do not expand both Euler representations or overwrite
+            // independently received angle fields.
+            if field.name == "CFrame" {
                 if !world::attribute_value_eq(&next["$cframe"]["position"], &value["$cframe"]["position"]) {
                     after.insert("Position".into(), json!({"$vector3":next["$cframe"]["position"]}));
-                }
-            } else if field.name == "CFrame" && next != value {
-                let frame = Frame::decode(&next)?;
-                for (key, alias) in part_fields(&frame.value()) {
-                    // The canonical frame is staged below with its baseline.
-                    if key != "CFrame" && !world::get_property(ctx, id, key)
-                        .is_ok_and(|old| world::attribute_value_eq(&old, &alias))
-                    {
-                        after.insert(key.into(), alias);
-                    }
                 }
             }
             // Omit only exact invariant baselines, not values rounded to

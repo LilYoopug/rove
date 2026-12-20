@@ -27,6 +27,8 @@ fn scaling_nested_models_only_notifies_changed_dimensions() {
         watch(p, "Rotation")
         watch(p, "Position")
         moves = 0
+        m.A.CFrame = CFrame.new(-2,0,0) * CFrame.Angles(.314, -.729, .118)
+        initialRotation = m.A.CFrame.Rotation
         m.A:GetPropertyChangedSignal("Position"):Connect(function() moves += 1 end)
         watch(m.A, "Orientation")
         watch(m.A, "Rotation")
@@ -39,7 +41,8 @@ fn scaling_nested_models_only_notifies_changed_dimensions() {
         assert(moves == 1 and workspace.Mover.A.Position.X == -4)
         assert(changed.Size == 1, tostring(changed.Size))
         assert(not changed.CFrame, "pivot part changed frame")
-        assert(not changed.Orientation and not changed.Rotation, "pivot part rotated")
+        assert(workspace.Mover.A.CFrame.Rotation == initialRotation, "scale altered the rotation matrix")
+        assert(not changed.Orientation and not changed.Rotation, "scale reported a rotation")
         assert(not changed.Position, "stationary part or socket moved")
         assert(not changed.Offset, "centered mesh moved")
         assert(not changed.AssemblyLinearVelocity, "stationary part accelerated")
@@ -52,6 +55,7 @@ fn scaling_nested_models_only_notifies_changed_dimensions() {
     lua.load(r#"
         assert(child:GetScale() == 1 and p.Size == size)
         assert(moves == 2 and workspace.Mover.A.Position.X == -2)
+        assert(workspace.Mover.A.CFrame.Rotation == initialRotation)
         assert(socket.Position == Vector3.xAxis * .5 and mesh.Offset == Vector3.yAxis * .5)
         assert(changed.Position == 1 and changed.Offset == 1 and changed.Size == 1)
         assert(not changed.CFrame and not changed.Orientation and not changed.Rotation)

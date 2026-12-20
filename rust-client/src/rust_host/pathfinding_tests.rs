@@ -3553,6 +3553,11 @@ fn scaled_weld_spacing_survives_received_hinge_motion() -> mlua::Result<()> {
     install_bindings(&lua, &world)?;
     for (seq, scale, rotation) in [(2, 2., 32), (3, 0.5, 2), (4, 1., 32)] {
         lua.load(format!("workspace.Door:ScaleTo({scale})")).exec()?;
+        if seq == 2 {
+            let frame = super::world::get_property(&world, "Leaf", "CFrame")?;
+            assert_eq!(frame["$cframe"]["rotation_id"], 2);
+            assert_eq!(frame["$cframe"]["position"][0], 5.);
+        }
         super::world::apply_delta_with_lua(&lua, &world, &json!({
             "version":1,"delta":true,"sequence":seq,"actions":[
                 {"kind":"set","sequence":seq,"id":"Hinge","fields":{
