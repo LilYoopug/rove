@@ -1149,6 +1149,22 @@ fn sequence_with_mode(player:bool,gated:bool,seed:Option<i32>,layered:bool,varia
 }
 
 #[test]
+fn reverse_reset_keeps_origin_while_waiting_for_trigger() {
+    for player in [false,true] {
+        for layered in [false,true] {
+            let (lua,ctx)=sequence_with_mode(player,true,None,layered,true,Some("OnceAndReset"));
+            lua.load("m:SetParameter('Rate',-1)").exec().unwrap();
+            step(&lua,&ctx,0.75);
+            let x=|| lua.load("return joint.Transform.X").eval::<f64>().unwrap();
+            assert_eq!(x(),if layered {2.75} else {2.});
+            lua.load("m:SetParameter('Rate',0)").exec().unwrap();
+            step(&lua,&ctx,0.25);
+            assert_eq!(x(),if layered {3.} else {2.});
+        }
+    }
+}
+
+#[test]
 fn reverse_once_sequence_can_pause_and_turn_before_finishing() {
     for player in [false,true] {
         for layered in [false,true] {
@@ -2840,6 +2856,38 @@ fn blend_scales_child_clips_and_speed_nodes() {
                     assert(math.abs(arm.AssemblyLinearVelocity.X-v)<.01)
                 end
             "#).exec().unwrap();
+        }
+    }
+}
+
+#[test]
+fn reversed_once_blends_match_authored_speed_at_and_after_completion() {
+    for player in [false,true] {
+        for nested in [false,true] {
+            for mode in ["OnceAndHold","OnceAndReset"] {
+                let run = |live:bool| {
+                    let (lua,ctx)=setup();
+                    lua.globals().set("onceRun",mode).unwrap();
+                    lua.globals().set("nestedBlend",nested).unwrap();
+                    lua.globals().set("unsynced",true).unwrap();
+                    if live { lua.globals().set("liveStride",true).unwrap(); }
+                    else { lua.globals().set("childSpeed",-2).unwrap(); }
+                    start_blend_for(&lua,player);
+                    step(&lua,&ctx,0.);
+                    for (name,x) in [("Idle",0.),("Walk",4.),("Run",12.)] {
+                        complete(&lua,name,clip(x));
+                    }
+                    lua.load("movement:SetParameter('Travel',1); movement:SetParameter('Stride',-2)").exec().unwrap();
+                    [0.,0.75,0.25,0.25].map(|dt| {
+                        step(&lua,&ctx,dt);
+                        lua.load("return joint.Transform.X").eval::<f64>().unwrap()
+                    })
+                };
+                let end = if mode=="OnceAndReset" {12.} else {0.};
+                let authored=run(false);
+                assert_eq!(authored,[12.,3.,end,end]);
+                assert_eq!(run(true),authored,"{mode} player={player} nested={nested}");
+            }
         }
     }
 }

@@ -18,6 +18,8 @@ fn distance_to_boundary(phase: f64, rate: f64, duration: f64, once: bool) -> f64
 struct State {
     current: Option<usize>,
     previous: Option<usize>,
+    current_reversed: bool,
+    previous_reversed: bool,
     age: f64,
     before: f64,
     started: bool,
@@ -286,6 +288,11 @@ impl Selector {
     pub fn origin(&self, i: u16) -> f64 {
         self.origins[i as usize].get()
     }
+    pub fn reverse_start(&self, i: usize) -> bool {
+        let s = self.state.get();
+        (s.current == Some(i) && s.current_reversed)
+            || (s.previous == Some(i) && s.previous_reversed)
+    }
     pub fn timed(&self) -> bool {
         self.sequence.is_some() || self.gates.is_some()
     }
@@ -502,6 +509,7 @@ impl Selector {
         s.started = restart || next != s.current;
         if s.started {
             s.previous = s.current;
+            s.previous_reversed = s.current_reversed;
             if s.previous == next {
                 s.previous = None;
             }
@@ -511,6 +519,7 @@ impl Selector {
                 let (_, id, w) = &b.stops[i];
                 let (rate, bias) = g.clock(*w);
                 let backwards = delta.is_sign_negative() != rate.is_sign_negative();
+                s.current_reversed = backwards;
                 let initial = if w.once() && backwards {
                     clips.get(id).and_then(|c| c["length"].as_f64())
                         .map_or(0., |full| w.duration(full))

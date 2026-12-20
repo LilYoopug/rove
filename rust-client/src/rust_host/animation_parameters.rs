@@ -100,10 +100,6 @@ impl ClipWindow {
     pub fn ping_pong(self) -> bool { self.mode == PlayMode::PingPong }
     pub fn once(self) -> bool { matches!(self.mode, PlayMode::Hold | PlayMode::Reset) }
 
-    pub fn terminal(self, duration: f64) -> f64 {
-        if self.mode == PlayMode::Reset { 0. } else { duration }
-    }
-
     pub fn duration(self, full: f64) -> f64 {
         let span = (full.min(self.end) - self.start).max(0.);
         let cycle = if self.ping_pong() { 2. * span } else { span };
@@ -498,7 +494,9 @@ impl GraphSource {
                         let end = nested.time.get()*factor+bias-selector.origin(i as u16);
                         let shift = end-(t+delta)*next;
                         if shift.is_finite() {
-                            b.speeds[b.stops[start+i].2.driver.unwrap() as usize].clock.set((next,shift));
+                            let speed = &b.speeds[b.stops[start+i].2.driver.unwrap() as usize];
+                            speed.reverse_start.set(Some(selector.reverse_start(i)));
+                            speed.clock.set((next,shift));
                         }
                         continue;
                     }
@@ -589,6 +587,22 @@ impl GraphSource {
         else { t / length * duration }
     }
 
+    // Reset returns to the endpoint where this input started, even after
+    // a pause or a rate change. Authored reversal is applied by ClipWindow::time.
+    fn once_pose(&self, w: ClipWindow, at: f64, duration: f64) -> f64 {
+        if w.mode == PlayMode::Reset && (at <= 0. || at >= duration) {
+            let reversed = self.blend.as_ref().filter(|b| b.independent).is_some_and(|b| {
+                if let (Some(selector), Some(i)) = (&b.selector, w.selection) {
+                    selector.reverse_start(i as usize)
+                } else {
+                    w.driver.is_some_and(|i| b.speeds[i as usize].reverse_start.get() == Some(true))
+                }
+            });
+            return if reversed { duration } else { 0. };
+        }
+        at.clamp(0., duration)
+    }
+
     // Independent inputs wrap at different times. Shift both samples into
     // the current cycle so a loop reset never becomes a velocity impulse.
     pub fn child_velocity_times(
@@ -602,9 +616,9 @@ impl GraphSource {
             // At an endpoint moving inward, use the authored endpoint, not
             // the reset pose. Shift the full sample interval inside below.
             let at = self.elapsed(w, position, length, duration);
-            if at < 0. || (at == 0. && delta <= 0.) { return [0.; 2]; }
-            if at > duration || (at == duration && delta >= 0.) {
-                return [w.terminal(duration); 2];
+            if at < 0. || (at == 0. && delta <= 0.)
+                || at > duration || (at == duration && delta >= 0.) {
+                return [self.once_pose(w, at, duration); 2];
             }
             at
         } else { self.sample_time(w, position, length, duration) };
@@ -626,10 +640,7 @@ impl GraphSource {
     pub fn sample_time(&self, w: ClipWindow, position: f64, length: f64, duration: f64) -> f64 {
         if w.once() {
             let t = self.elapsed(w, position, length, duration);
-            if self.independent() && t == duration && self.child_rate(w) < 0. {
-                return duration;
-            }
-            if t >= duration { w.terminal(duration) } else { t.max(0.) }
+            self.once_pose(w, t, duration)
         } else if self.independent() && duration > 0. {
             self.elapsed(w, position, length, duration).rem_euclid(duration)
         } else if length > 0. && duration != length {
