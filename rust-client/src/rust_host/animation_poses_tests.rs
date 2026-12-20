@@ -4910,6 +4910,50 @@ fn repeated_constraint_branches_resolve_body_and_bone_paths() {
 }
 
 #[test]
+fn nested_model_bone_keeps_pivot_and_mount_during_ik() {
+    let (lua, ctx) = setup();
+    lua.load(IK_RIG).exec().unwrap();
+    lua.load(r#"
+        sub=Instance.new("Model",rig)
+        sub.Name="Secondary"
+        sub.WorldPivot=CFrame.new(10,2,0)*CFrame.Angles(0,math.pi/2,0)
+        mount=Instance.new("Attachment",sub)
+        mount.CFrame=CFrame.new(1,0,0)*CFrame.Angles(0,0,math.pi/2)
+        pivot=Instance.new("Bone",mount)
+        pivot.Name="Swivel"
+        pivot.CFrame=CFrame.new(0,2,0)
+        tip=Instance.new("Bone",pivot)
+        tip.Name="Tip"
+        tip.CFrame=CFrame.new(0,1,0)
+        ik.ChainRoot=pivot
+        ik.EndEffector=pivot
+        ik.Type=Enum.IKControlType.Rotation
+        ik.Enabled=true
+        goal.CFrame=CFrame.Angles(0.25,0.5,0.75)
+    "#).exec().unwrap();
+    for edit in ["", "mount.CFrame=CFrame.Angles(1,0,0)", "mount.Parent=rig"] {
+        lua.load(edit).exec().unwrap();
+        step(&lua, &ctx, 0.02);
+        lua.load(r#"
+            local at=pivot.TransformedWorldCFrame
+            assert(at.LookVector:FuzzyEq(goal.CFrame.LookVector,.001),tostring(at))
+            assert(at.UpVector:FuzzyEq(goal.CFrame.UpVector,.001))
+            assert(at.Position:FuzzyEq((mount.WorldCFrame*pivot.CFrame).Position,.001))
+        "#).exec().unwrap();
+    }
+    lua.load(r#"
+        mount.Parent=sub
+        local data=Instance.new("AnimationRigData")
+        assert(data:LoadFromModel(rig))
+        local i=assert(table.find(data:GetNames(),"Swivel"),"nested root omitted")
+        local j=assert(table.find(data:GetNames(),"Tip"))
+        assert(data:GetParents()[i]==0 and data:GetParents()[j]==i)
+        assert(data:GetPreTransforms()[i]==mount.CFrame*pivot.CFrame)
+        assert(data:GetTransforms()[i]==pivot.Transform)
+    "#).exec().unwrap();
+}
+
+#[test]
 fn model_rooted_bone_folds_static_mounts_in_authoring_and_playback() {
     let (lua, ctx) = setup();
     lua.load(r#"
