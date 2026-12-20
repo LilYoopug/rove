@@ -6145,7 +6145,13 @@ fn run_simulation(
                 load.force = add3(load.force, joint.force);
                 load.torque = add3(load.torque, joint.torque);
             }
-            let steps = clocks[motion_bucket(&assemblies, i, gravity, load)];
+            let body = &assemblies[i];
+            let mut bucket = motion_bucket(&assemblies, i, gravity, load);
+            if let Some(walk) = &body.walk {
+                let velocity = walk.launch_velocity(ctx, body, water.as_ref());
+                bucket = bucket.max(demand_bucket(dot3(velocity, velocity) / motion_width(body).powi(2)));
+            }
+            let steps = clocks[bucket];
             if steps <= cap { regular_steps = regular_steps.max(steps); }
         }
     }
@@ -6372,6 +6378,12 @@ fn run_simulation(
     let mut sweep_travel = |bodies: &mut [SimulatedAssembly], observe: bool, water: Option<&mut physics_water::Water<'_>>| {
         force_travel.get_or_init(|| {
             let mut travel = rod::force_travel(bodies, &mech_constraints, dt, gravity);
+            for (i, body) in bodies.iter().enumerate() {
+                let Some(walk) = &body.walk else { continue };
+                if !body.can_collide && !(observe && body.can_touch) { continue; }
+                let velocity = walk.launch_velocity(ctx, body, water.as_deref());
+                travel.extend(i, bodies.len(), sub3(velocity, body.lin_vel), dt);
+            }
             for (i, member, drive) in &mut bound_controllers {
                 let body = &mut bodies[*i];
                 if drive.active() && (body.can_collide || (observe && body.can_touch)) {
@@ -12520,6 +12532,53 @@ mod tests {
             }),
         ]);
         setup_world(map)
+    }
+
+    #[test]
+    fn adaptive_stepping_tracks_humanoid_launch_input() {
+        for (mode, speed, input, steps) in [
+            ("walk",180,0.,1), ("walk",180,0.5,2), ("walk",180,1.,4),
+            ("goal",300,1.75,2), ("swim",128,1.,2),
+        ] {
+            let (lua,ctx,_) = hero_world();
+            world::set_engine_property(&ctx,"ws","PhysicsSteppingMethod",
+                json!({"$enum":{"type":"PhysicsSteppingMethod","value":2}}),None).unwrap();
+            lua.globals().set("mode", mode).unwrap();
+            lua.globals().set("speed", speed).unwrap();
+            lua.globals().set("input", input).unwrap();
+            lua.globals().set("steps", steps).unwrap();
+            lua.load(r#"
+                workspace.Gravity=144
+                local hero=workspace.Hero
+                hero.Humanoid.WalkSpeed=speed
+                if mode=="goal" then
+                    hero.Humanoid:MoveTo(Vector3.new(input,3,0))
+                elseif mode=="swim" then
+                    workspace.Terrain:FillBlock(CFrame.new(),Vector3.one*32,Enum.Material.Water)
+                    hero.Humanoid:Move(Vector3.yAxis)
+                else
+                    hero.Humanoid:Move(Vector3.xAxis*input)
+                end
+                -- A coupled pair shares the outer collision clock, unlike
+                -- the capsule's internal strides or isolated free fall.
+                local a,b=Instance.new("Part",workspace),Instance.new("Part",workspace)
+                a.Position,b.Position=Vector3.new(0,50,0),Vector3.new(10,50,0)
+                local rail=Instance.new("PrismaticConstraint",workspace)
+                rail.Attachment0=Instance.new("Attachment",a)
+                rail.Attachment1=Instance.new("Attachment",b)
+                workspace:StepPhysics(1/60)
+                local drop=144/3600*(steps+1)/(2*steps)
+                assert(math.abs(a.Position.Y-(50-drop))<.0001,mode.." "..input.." "..a.Position.Y)
+                local pos=hero.HumanoidRootPart.Position
+                if mode=="walk" then
+                    assert(math.abs(pos.X-speed*input/60)<.001,tostring(pos))
+                elseif mode=="swim" then
+                    assert(math.abs(pos.Y-3-speed*.875/60)<.001,tostring(pos))
+                else
+                    assert(pos.X>0 and pos.X<=input+.001,tostring(pos))
+                end
+            "#).exec().unwrap();
+        }
     }
 
     #[test]

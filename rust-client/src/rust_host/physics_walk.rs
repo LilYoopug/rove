@@ -602,6 +602,28 @@ impl Settings {
 }
 
 impl Walk {
+    // The capsule subdivides its own stride, but other moving bodies
+    // only see it on the outer solver clock. Use the sampled input
+    // (including short MoveTo strides), not the maximum WalkSpeed.
+    pub(super) fn launch_velocity(&self, ctx: &world::WorldRef, body: &SimulatedAssembly,
+        water: Option<&physics_water::Water<'_>>) -> [f64;3] {
+        let [x, _, z] = self.input.move_dir;
+        let speed = self.params.walk_speed;
+        if self.can_swim && water.is_some_and(|w| physics_water::deep_enough(
+            self.motion.water_state(), w.depth(ctx, body.pos, body.half_size))) {
+            return self.stroke();
+        }
+        [x * speed + self.base[0], body.lin_vel[1], z * speed + self.base[2]]
+            .map(|v| v.clamp(-motion::AXIS_SPEED_LIMIT, motion::AXIS_SPEED_LIMIT))
+    }
+
+    fn stroke(&self) -> [f64;3] {
+        let [x, _, z] = self.input.move_dir;
+        let stroke = [x, self.swim_y, z];
+        let speed = self.params.walk_speed * physics_water::SWIM_SPEED / len3(stroke).max(1.);
+        scale3(stroke, speed)
+    }
+
     // A braking motor curves the path downward too, but its acceleration
     // does not cancel against gravity on a freely falling obstacle.
     pub(super) fn gravity_arc(&self) -> bool {
@@ -676,10 +698,7 @@ impl Walk {
             self.input.mover_velocity = None;
             return;
         }
-        let [x, _, z] = self.input.move_dir;
-        let stroke = [x, self.swim_y, z];
-        let speed = self.params.walk_speed * physics_water::SWIM_SPEED / len3(stroke).max(1.);
-        self.input.mover_velocity = Some(scale3(stroke, speed));
+        self.input.mover_velocity = Some(self.stroke());
         self.motion.sliding = false;
         self.grip = None;
         self.loose = false;
