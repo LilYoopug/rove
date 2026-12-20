@@ -733,6 +733,15 @@ pub(crate) fn catalog_name(kind: &str, value: i64) -> Option<&'static str> {
     catalog_iter(kind)?.find(|(_, v)| i64::from(*v) == value).map(|(name, _)| name)
 }
 
+pub(super) fn catalog_type(kind: &str) -> Option<&'static str> {
+    catalog().get_key_value(kind).map(|(&name, _)| name)
+}
+
+pub(super) fn item_parts(item: &AnyUserData) -> Option<(&'static str, &'static str, i32)> {
+    let item = item.borrow::<EnumItem>().ok()?;
+    Some((item.enum_name, item.name, item.value))
+}
+
 /// Owned pairs for callers building their own tables.
 pub(crate) fn catalog_items(name: &str) -> Option<Vec<(String, i32)>> {
     Some(catalog_iter(name)?.map(|(n, v)| (n.to_owned(), v)).collect())
