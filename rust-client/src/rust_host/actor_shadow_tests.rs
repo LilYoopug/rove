@@ -152,7 +152,21 @@ fn actor_substitute_geometry_replays_a_solid_and_rejects_changed_input() {
     let src = world::instance_id(&lua.globals().get::<Value>("source").unwrap()).unwrap();
     let dst = world::instance_id(&lua.globals().get::<Value>("target").unwrap()).unwrap();
     actor.borrow_mut().sync_actor_fork(&root.borrow());
+    let observe = r#"
+        local solid = workspace.TargetSolid
+        counts = {}
+        changed = 0
+        solid:GetPropertyChangedSignal("TriangleCount"):Connect(function()
+            table.insert(counts, solid.TriangleCount)
+        end)
+        solid.Changed:Connect(function(key)
+            if key == "TriangleCount" then changed += 1 end
+        end)
+    "#;
+    lua.load(observe).exec().unwrap();
+    worker.load(observe).exec().unwrap();
     let edit = r#"
+        workspace.TargetSolid:SubstituteGeometry(workspace.SourceSolid)
         workspace.TargetSolid:SubstituteGeometry(workspace.SourceSolid)
         workspace.TargetSolid.Anchored = true
     "#;
@@ -166,11 +180,24 @@ fn actor_substitute_geometry_replays_a_solid_and_rejects_changed_input() {
         .iter().all(|row| row["kind"] == "set" && row["actor_origin"] == "worker"));
     let geometry = world::stored_property(&root, &src, "CollisionGeometry").unwrap();
     assert_eq!(world::stored_property(&root, &dst, "CollisionGeometry"), Some(geometry));
+    for vm in [&lua, &worker] {
+        let sched = vm.app_data_ref::<scheduler::SchedulerRef>().unwrap().clone();
+        scheduler::step(vm, &sched, Instant::now(), Duration::from_millis(30));
+        vm.load("assert(#counts == 1 and counts[1] == workspace.SourceSolid.TriangleCount and changed == 1)")
+            .exec().unwrap();
+    }
+    let before = mutation_rows(&root);
+    lua.load("target:SubstituteGeometry(source)").exec().unwrap();
+    assert_eq!(mutation_rows(&root), before);
     lua.load(r#"
         assert(target.Anchored and target.Position == Vector3.new(12,0,0))
         assert(target.TriangleCount > 0 and target.TriangleCount == source.TriangleCount)
         assert(gs:BakeToMeshAsync(target).Size == Vector3.new(4,5,6))
-        target.Anchored = false
+        assert(not pcall(target.SubstituteGeometry, target, Instance.new("UnionOperation")))
+        assert(target.TriangleCount == source.TriangleCount)
+        target:Destroy()
+        target = Instance.new("UnionOperation", workspace)
+        target.Name = "TargetSolid"
     "#).exec().unwrap();
     actor.borrow_mut().effects.remove("mutations");
     actor.borrow_mut().sync_actor_fork(&root.borrow());
