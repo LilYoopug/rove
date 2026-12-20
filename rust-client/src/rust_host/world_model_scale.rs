@@ -191,17 +191,18 @@ pub(crate) fn apply_scale_batch(
     serde_json::to_writer(&mut budget, &rows)
         .map_err(|_| error("scale mutation byte limit exceeded"))?;
     // No callbacks or fallible operations between the first and final write.
+    let mut revision = w.local_revision;
     for write in writes {
+        // One invalidation per target, including shape changes for spatial
+        // queries. Actor replay still counts each property revision.
+        let data = w.nodes.data_mut(&write.id).unwrap();
         for (key, value) in &write.fields {
-            w.local_revision = w.local_revision.wrapping_add(1).max(1);
-            let revision = w.local_revision;
-            // Scale fields never change a header field: keep an untouched
-            // received part as its shared record plus this data.
-            let data = w.nodes.data_mut(&write.id).unwrap();
-            data.local_overrides.insert(key.clone(), value.clone());
-            data.local_revision = revision;
+            revision = revision.wrapping_add(1).max(1);
+            data.local_overrides.insert_ref(key, value);
         }
+        data.local_revision = revision;
     }
+    w.local_revision = revision;
     w.scale_state = state;
     w.effects
         .entry("mutations")
