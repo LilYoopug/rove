@@ -1419,7 +1419,7 @@ fn supports_foot(fixed: &Solid, foot: [f64;3], tolerance: f64) -> bool {
 // an open half-plane. Keep the two extreme rays around a fixed anchor
 // instead of storing and sorting every clipped triangle vertex.
 #[derive(Default)]
-struct SupportSpan {
+pub(super) struct SupportSpan {
     anchor: Option<[f64;2]>,
     left: [f64;2],
     right: [f64;2],
@@ -1452,7 +1452,7 @@ impl SupportSpan {
         if cross(self.right,self.left) <= 0. { self.contains = true; }
     }
 
-    fn balanced(&self) -> bool { self.contains && self.area }
+    pub(super) fn balanced(&self) -> bool { self.contains && self.area }
 }
 
 #[test]
@@ -1482,12 +1482,20 @@ fn streaming_support_span_matches_polygon_for_permuted_contacts() {
 pub(super) fn spans_center<'a>(part: &Solid, center:[f64;3], n: [f64;3],
     source: Option<&geometry::FixedGeometry>,
     tiles: impl Iterator<Item=(Solid,Option<&'a geometry::FixedGeometry>,[f64;3])>) -> bool {
+    let mut span = SupportSpan::default();
+    extend_span(&mut span, part, center, n, source, tiles);
+    span.balanced()
+}
+
+pub(super) fn extend_span<'a>(span: &mut SupportSpan, part: &Solid, center:[f64;3], n: [f64;3],
+    source: Option<&geometry::FixedGeometry>,
+    tiles: impl Iterator<Item=(Solid,Option<&'a geometry::FixedGeometry>,[f64;3])>) {
     let seed = if n[0].abs()<0.8 { [1.,0.,0.] } else { [0.,0.,1.] };
     let z = normalize3(cross3(seed,n));
     let x = cross3(n,z);
-    let mut span = SupportSpan::default();
     let mut posed = None;
     for (tile,target,point) in tiles {
+        if span.balanced() { break; }
         let mut emit = |r| span.add([dot3(r,x),dot3(r,z)]);
         match (source,target) {
             (None,None) if part.shape==2 || tile.shape==2 => {
@@ -1516,7 +1524,6 @@ pub(super) fn spans_center<'a>(part: &Solid, center:[f64;3], n: [f64;3],
             }
         }
     }
-    span.balanced()
 }
 
 // A rigid surface split into tiles still has one friction footprint.

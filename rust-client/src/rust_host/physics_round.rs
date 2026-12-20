@@ -3087,6 +3087,29 @@ fn cylinder_traction(
     Some((scale3(request,scale),cross3(local.arm,scale3(rolling,scale))))
 }
 
+// Different members may have different densities but still transmit
+// identical friction and restitution to the same moving surface.
+fn uniform_mesh_feet(ctx: &world::WorldRef, body: &SimulatedAssembly,
+    colliders: Colliders<'_>, surfaces: &[SurfaceProps], first: Patch, ties: &[Patch],
+) -> bool {
+    if !body.compound() || body.local_mesh.is_none() || first.2.area <= 0.
+        || !ties.iter().any(|p| p.0 != first.0) { return false; }
+    let surface = |member, index| {
+        let (id, _, _, _) = solids(body).nth(member)?;
+        Some(combine_surface_props(read_surface_props(ctx, id), colliders.get(index).surface(surfaces)))
+    };
+    let Some(props) = surface(first.0, first.1) else { return false };
+    let motion = summaries::Motion::fixed(ctx, colliders.get(first.1));
+    let speed = motion.at(first.2.point);
+    ties.iter().all(|&(member, index, face)| {
+        if face.area <= 0. || dot3(face.normal, first.2.normal) < 1. - 1e-8
+            || dot3(sub3(face.point, first.2.point), first.2.normal).abs() > 1e-6
+            || surface(member, index) != Some(props) { return false; }
+        let next = summaries::Motion::fixed(ctx, colliders.get(index));
+        next.angular == motion.angular && len3(sub3(next.at(first.2.point), speed)) <= 1e-7
+    })
+}
+
 // A mesh's contact centroid need not be below its mass center. Coplanar
 // patches can share normal load across a gap, but not past the outer rim.
 fn mesh_pressure_center(
@@ -3095,8 +3118,6 @@ fn mesh_pressure_center(
 ) -> Option<[f64; 3]> {
     let n = face.normal;
     if face.area <= 0. || len3(cross3(body.ang_vel, n)) > 1e-8 { return None; }
-    let (id, _, pose, _) = solids(body).nth(first.0)?;
-    let (_, mesh) = body.local_geometry(ctx, id)?;
     let motion = summaries::Motion::fixed(ctx, colliders.get(first.1));
     if len3(cross3(motion.angular, n)) > 1e-8 { return None; }
     let tile_at = |index, point| {
@@ -3106,6 +3127,20 @@ fn mesh_pressure_center(
         if tile.shape & precise::MESH != 0 && target.is_none() { return None; }
         Some((solid, target, point))
     };
+    if ties.iter().any(|p| p.0 != first.0) {
+        let mut span = spin::SupportSpan::default();
+        for &(member, index, patch) in std::iter::once(&first).chain(ties) {
+            let (id, _, pose, _) = solids(body).nth(member)?;
+            let source = body.local_geometry(ctx, id).map(|(_, mesh)| mesh);
+            let (tile, target, point) = tile_at(index, patch.point)?;
+            spin::extend_span(&mut span, &pose, center, n, source,
+                std::iter::once((tile, target.as_deref(), point)));
+            if span.balanced() { break; }
+        }
+        return span.balanced().then(|| add3(center, scale3(n, dot3(sub3(face.point, center), n))));
+    }
+    let (id, _, pose, _) = solids(body).nth(first.0)?;
+    let (_, mesh) = body.local_geometry(ctx, id)?;
     // Keep the common single-floor case on the stack.
     let primary = tile_at(first.1, first.2.point)?;
     let mut extra = Vec::with_capacity(ties.len());
@@ -3180,7 +3215,8 @@ pub(super) fn fixed_impulse(
     if body.shape != 0 || body.compound() {
         body.ensure_inertia(ctx);
     }
-    let uniform = uniform_line || !ties.is_empty() && first.2.area > 0. && uniform_support(
+    let uniform = uniform_line || uniform_mesh_feet(ctx, body, colliders, surfaces, first, ties)
+        || !ties.is_empty() && first.2.area > 0. && uniform_support(
         ctx, colliders, surfaces, first.0, first.1, combined.point,
         ties.iter().map(|(member, index, face)| (*member, *index, face.area)),
     );
