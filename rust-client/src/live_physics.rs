@@ -2462,7 +2462,7 @@ struct WeldMemo {
 
 // A world-space mass center belongs to the pose at which it was observed.
 // Keep the offset in the source body's axes, not the passenger's axes.
-struct AttachedCenter {
+pub(crate) struct AttachedCenter {
     id: Arc<str>,
     created: Option<u64>,
     revision: u64,
@@ -2470,7 +2470,7 @@ struct AttachedCenter {
 }
 
 impl AttachedCenter {
-    fn resolve(cache: &mut Option<Self>, node: &ReadOnlyNode,
+    pub(crate) fn resolve(cache: &mut Option<Self>, node: &ReadOnlyNode,
         (origin, axes): crate::character_contacts::Frame) -> Option<[f64; 3]> {
         if !node.has_property("AssemblyCenterOfMass") {
             *cache = None;

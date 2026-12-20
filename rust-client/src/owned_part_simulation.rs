@@ -308,7 +308,7 @@ impl Simulation {
         if self.pose_changes.iter().any(|id|view.class_name(id)==Some("Terrain")) { self.dirty=true; }
         if self.dirty {
             let water=self.scene.water.take();
-            self.scene = Scene::build(view, parents);
+            self.scene.rebuild(view, parents);
             self.scene.water=water;
             self.scene_builds += 1;
             self.dirty = false;
@@ -354,7 +354,7 @@ impl Simulation {
             if let Some(fields) = action["fields"].as_object() {
                 for key in fields.keys() {
                     match key.as_str() {
-                        "CFrame" | "ReplicationPV" => {
+                        "CFrame" | "ReplicationPV" | "Position" | "Orientation" | "Rotation" => {
                             if let Some(id) = action["id"].as_str() {
                                 if self.pose_changes.len() < 4096 {
                                     self.pose_changes.insert(id.to_owned());
@@ -2502,6 +2502,16 @@ mod scene_cache_tests {
                 {"kind":"set","sequence":7,"id":"base","fields":{"AssemblyCenterOfMass":{"$vector3":[9,8,7]}}}
             ]})).unwrap();
             check(&store,[9.,8.,7.]);
+            for (seq,fields,point) in [
+                (8,json!({"Position":[6,0,0]}),[11.,8.,7.]),
+                (9,json!({"Orientation":[0,0,0]}),[14.,-5.,7.]),
+                (10,json!({"AssemblyCenterOfMass":[2,3,4]}),[2.,3.,4.]),
+            ] {
+                store.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":[
+                    {"kind":"set","sequence":seq,"id":"base","fields":fields}
+                ]})).unwrap();
+                check(&store,point);
+            }
         }
     }
 
@@ -3142,6 +3152,12 @@ mod scene_cache_tests {
         let mut loads = dynamics::Loads::default();
         scene.contacts(&store.view(),"box",&surfaces,&mut loads);
         assert_eq!(loads.belt(0,[0.;3],[0.,1.,0.]),[1.,0.,6.]);
+        let mut scene = scene;
+        scene.rebuild(&store.view(),&HashMap::new());
+        let moved = [OrientedSurface { node_id:"floor".into(),
+            bounds:OrientedBox::new([4.,-1.,0.],[20.,1.,20.],[0.,0.,1.,0.,1.,0.,-1.,0.,0.]).unwrap() }];
+        scene.contacts(&store.view(),"box",&moved,&mut loads);
+        assert_eq!(loads.belt(0,[4.,0.,0.],[0.,1.,0.]),[7.,0.,0.]);
     }
 
     #[test]
@@ -6285,9 +6301,14 @@ mod scene_cache_tests {
         simulation.refresh_scene(&store.view(), &parents);
         assert_eq!(simulation.scene_builds, 1);
         assert_eq!(simulation.scene.listeners.len(), 1);
-        for (sequence, frame) in [(2, json!({"$cframe":{"position":[10,2,3],"rotation":[1,0,0,0,1,0,0,0,1]}})),
-                                  (3, json!({"$cframe":{"position":[12,2,3],"rotation":[0,0,1,0,1,0,-1,0,0]}}))] {
-            let rows = vec![json!({"kind":"set","sequence":sequence,"id":"1:8","fields":{"CFrame":frame}})];
+        for (sequence, fields) in [
+            (2,json!({"CFrame":{"$cframe":{"position":[10,2,3],"rotation":[1,0,0,0,1,0,0,0,1]}}})),
+            (3,json!({"CFrame":{"$cframe":{"position":[12,2,3],"rotation":[0,0,1,0,1,0,-1,0,0]}}})),
+            (4,json!({"Position":[14,3,2]})),
+            (5,json!({"Orientation":[90,0,0]})),
+            (6,json!({"Rotation":[0,0,0]})),
+        ] {
+            let rows = vec![json!({"kind":"set","sequence":sequence,"id":"1:8","fields":fields})];
             store.apply_delta(&json!({"version":1,"delta":true,"sequence":sequence,"actions":rows})).unwrap();
             simulation.observe_scene_actions(&rows);
             simulation.refresh_scene(&store.view(), &parents);
@@ -6300,9 +6321,9 @@ mod scene_cache_tests {
                 assert_eq!(cached.bounds.unwrap().rotation, fresh.bounds.unwrap().rotation);
             }
         }
-        assert_eq!(simulation.scene_pose_refreshes, 2);
-        let rows = vec![json!({"kind":"set","sequence":4,"id":"1:8","fields":{"CanCollide":false,"CanTouch":false}})];
-        store.apply_delta(&json!({"version":1,"delta":true,"sequence":4,"actions":rows})).unwrap();
+        assert_eq!(simulation.scene_pose_refreshes, 5);
+        let rows = vec![json!({"kind":"set","sequence":7,"id":"1:8","fields":{"CanCollide":false,"CanTouch":false}})];
+        store.apply_delta(&json!({"version":1,"delta":true,"sequence":7,"actions":rows})).unwrap();
         simulation.observe_scene_actions(&rows);
         simulation.refresh_scene(&store.view(), &parents);
         assert_eq!(simulation.scene_builds, 2);

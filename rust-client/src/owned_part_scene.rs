@@ -1025,14 +1025,6 @@ fn fixed_support(view: &WorldView, id: &str) -> bool {
     view.class_name(id) == Some("Terrain") || field(view,id,"Anchored") == Some(json!(true))
 }
 
-fn support_center(view: &WorldView, node: &ReadOnlyNode, base: crate::character_contacts::Frame) -> [f64;3] {
-    if node.class_name() == "Terrain" { return base.0; }
-    if let Some(center) = node.property("AssemblyCenterOfMass").as_ref().and_then(vec3_ref) {
-        return center;
-    }
-    shape_center(view,node,base.0,Some(base))
-}
-
 pub(crate) fn shape_center(view: &WorldView, node: &ReadOnlyNode, origin: [f64;3],
     frame: Option<crate::character_contacts::Frame>) -> [f64;3] {
     let offset = if mesh_class(node.class_name()) {
@@ -1287,6 +1279,7 @@ struct SolidMoments {
 
 #[derive(Default)]
 pub(crate) struct Scene {
+    support_centers: std::sync::Mutex<HashMap<Arc<str>, Option<crate::live_physics::AttachedCenter>>>,
     pub water: Option<Arc<crate::save_game::terrain::Liquid>>,
     pub(crate) pools: HashMap<Arc<str>, Arc<crate::rust_host::geometry::terrain_voxels::water::OwnedPool>>,
     pub disjoint_flight: bool,
@@ -1324,6 +1317,24 @@ impl TouchFilter {
 }
 
 impl Scene {
+    pub fn rebuild(&mut self, view: &WorldView, parents: &HashMap<String,String>) {
+        let mut next = Self::build(view,parents);
+        let centers = self.support_centers.get_mut().unwrap();
+        centers.retain(|id, value| value.is_some() && view.read_only_node(id)
+            .is_some_and(|n| n.has_property("AssemblyCenterOfMass")));
+        *next.support_centers.get_mut().unwrap() = std::mem::take(centers);
+        *self = next;
+    }
+
+    fn support_center(&self, node: &ReadOnlyNode, pose: crate::character_contacts::Frame) -> Option<[f64;3]> {
+        if !node.has_property("AssemblyCenterOfMass") || node.class_name() == "Terrain" {
+            return None;
+        }
+        let mut centers = self.support_centers.lock().unwrap();
+        let entry = centers.entry(node.shared_id()).or_default();
+        crate::live_physics::AttachedCenter::resolve(entry,node,pose)
+    }
+
     pub fn discard_colliders(&mut self) {
         self.terrain_runs = Vec::new();
         self.terrain_meshes = HashMap::new();
@@ -1933,8 +1944,9 @@ impl Scene {
                     let goal = crate::character_contacts::mul(&base,&b.1);
                     let drives = joint_drives(view,force,a.1,goal,reversed,settings,start).ok_or(missing)?;
                     let node = view.read_only_node(&b.0).ok_or(missing)?;
-                    let center = drives.iter().flatten().any(|d| d.centered)
-                        .then(|| support_center(view,&node,base));
+                    let center = self.support_center(&node,base).or_else(||
+                        drives.iter().flatten().any(|d| d.centered)
+                            .then(|| shape_center(view,&node,base.0,Some(base))));
                     let motion = crate::live_physics::SurfaceMotion::received_with_center(view,&node,base.0,center);
                     for mut d in drives.into_iter().flatten() {
                         if let Some(center) = center.filter(|_| d.centered) {
@@ -2010,8 +2022,9 @@ impl Scene {
                                         else { "linear_reaction_requires_coupled_body" });
                                 }
                                 let node = view.read_only_node(part).ok_or(missing)?;
-                                let origin = frame.ok_or(missing)?.0;
-                                let motion = crate::live_physics::SurfaceMotion::received(view,&node,origin);
+                                let base = frame.ok_or(missing)?;
+                                let motion = crate::live_physics::SurfaceMotion::received_with_center(
+                                    view,&node,base.0,self.support_center(&node,base));
                                 if !anchored {
                                     let has_linear = node.has_property("AssemblyLinearVelocity") || node.has_property("Velocity");
                                     let has_spin = node.has_property("AssemblyAngularVelocity") || node.has_property("RotVelocity");
@@ -2028,7 +2041,9 @@ impl Scene {
                             }
                             if !spin && !linear && part != id {
                                 let node = view.read_only_node(part).ok_or(missing)?;
-                                if let Some(m) = crate::live_physics::SurfaceMotion::received(view,&node,[0.;3]) {
+                                let base = frame.ok_or(missing)?;
+                                if let Some(m) = crate::live_physics::SurfaceMotion::received_with_center(
+                                    view,&node,base.0,self.support_center(&node,base)) {
                                     if m.spin != [0.;3] { pivot = Some((m.center,m.spin)); }
                                 }
                             }
@@ -2459,10 +2474,11 @@ impl Scene {
             }
             let other = read(&surface.node_id);
             let moving = view.read_only_node(&surface.node_id).and_then(|node| {
-                let origin=if self.mesh_pieces.contains_key(surface.node_id.as_str()) {
-                    node_bounds(view,&node)?.center
-                } else {surface.bounds.center};
-                let motion = crate::live_physics::SurfaceMotion::received(view,&node,origin)?;
+                let bounds = if self.mesh_pieces.contains_key(surface.node_id.as_str()) {
+                    node_bounds(view,&node)?
+                } else {surface.bounds};
+                let center = self.support_center(&node,(bounds.center,bounds.rotation));
+                let motion = crate::live_physics::SurfaceMotion::received_with_center(view,&node,bounds.center,center)?;
                 (motion.linear != [0.;3] || motion.spin != [0.;3]).then_some(super::owned_part_dynamics::Belt {
                     index, center:motion.center, linear:motion.linear, angular:motion.spin,
                 })
