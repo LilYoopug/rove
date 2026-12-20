@@ -14006,8 +14006,9 @@ fn passive_pendulums_preserve_swing_energy_and_report_tension() {
             workspace.Gravity=60
             local worst = 0
             for _,spec in {{"RodConstraint"},{"RopeConstraint"},{"SpringConstraint",5},
-                           {"SpringConstraint",0},{"SpringConstraint",2}} do
-                local cls,minimum=unpack(spec)
+                           {"SpringConstraint",0},{"SpringConstraint",2},
+                           {"SpringConstraint",5,1},{"SpringConstraint",5,10}} do
+                local cls,minimum,preload=unpack(spec)
                 for _,reverse in {false,true} do
                     local p = Instance.new("Part",workspace)
                     p.Anchored,p.CanCollide = true,false
@@ -14020,6 +14021,7 @@ fn passive_pendulums_preserve_swing_energy_and_report_tension() {
                     if cls=="SpringConstraint" then
                         j.Stiffness,j.Damping=0,0
                         j.LimitsEnabled,j.MinLength,j.MaxLength=true,minimum,5
+                        if preload then j.Stiffness,j.Damping,j.FreeLength=1e6,500,preload end
                     else
                         j.Length = 5
                     end
@@ -15439,6 +15441,35 @@ fn gravity_wakes_preloaded_stops_only_when_weight_exceeds_support() {
             lua.load("assert(q.AssemblyLinearVelocity.Y<0)").exec().unwrap();
         }
     }
+}
+
+#[test]
+fn locked_spring_preload_cannot_drive_a_neighbor_until_unlocked() {
+    run(r#"
+        p.Anchored=true
+        local q,b=body(2)
+        local r,c=body(4)
+        local lock=Instance.new("SpringConstraint",workspace)
+        lock.Attachment0,lock.Attachment1=a,b
+        lock.LimitsEnabled,lock.MinLength,lock.MaxLength=true,2,2
+        lock.Stiffness,lock.Damping=1e6,500
+        local neighbor=Instance.new("SpringConstraint",workspace)
+        neighbor.Attachment0,neighbor.Attachment1=b,c
+        neighbor.Stiffness,neighbor.Damping,neighbor.FreeLength=1000,100,2
+        for _,rest in {1,6} do
+            lock.FreeLength=rest
+            step()
+            near(q.Position-p.Position,v(2,0,0),"locked position")
+            near(r.AssemblyLinearVelocity,Vector3.zero,"preload leaked into neighbor")
+            near(neighbor:GetDebugAppliedForce(1),Vector3.zero,"neighbor reaction")
+        end
+        lock.MaxLength=5
+        step()
+        -- The stiff spring reaches the new stop within this step.
+        near(q.Position-p.Position,v(5,0,0),"new extension limit")
+        near(q.AssemblyLinearVelocity,Vector3.zero,"stopped at limit")
+        assert(r.AssemblyLinearVelocity.X>0,"unlock did not drive neighbor")
+    "#);
 }
 
 #[test]

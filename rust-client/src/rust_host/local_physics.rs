@@ -3284,7 +3284,8 @@ fn moving_support_load(
                     let hi = read_number(ctx, id, "MaxLength").unwrap_or(5.).max(lo);
                     (lo, hi)
                 } else { (0., f64::INFINITY) };
-                let driven = read_number_allow_inf(ctx, id, "MaxForce").unwrap_or(f64::INFINITY) > 0.
+                let driven = lo != hi
+                    && read_number_allow_inf(ctx, id, "MaxForce").unwrap_or(f64::INFINITY) > 0.
                     && (read_number(ctx, id, "Damping").unwrap_or(0.) > 0.
                         || read_number(ctx, id, "Stiffness").unwrap_or(0.) > 0.);
                 (lo, hi, driven, None)
@@ -7970,6 +7971,14 @@ fn build_mechanical_constraint_spec(
             let max_length = read_number(ctx, id, "MaxLength")
                 .unwrap_or(5.0)
                 .max(min_length);
+            // At equal stops the reaction cancels the entire axial drive.
+            // Eliminate it before the coupled solve so preload cannot move
+            // neighbors. Rebuilding the spec restores the drive on unlock.
+            let max_force = if limits_enabled && min_length == max_length {
+                0.
+            } else {
+                max_force
+            };
             ConstraintKind::Spring {
                 stiffness,
                 damping,
