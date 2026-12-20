@@ -13475,6 +13475,45 @@ fn orbiting_spring_compresses_and_releases_between_samples() {
 }
 
 #[test]
+fn spinning_load_hits_distance_stops_between_slack_samples() {
+    run(r#"
+        p.Anchored=true
+        for _,kind in {"rope","extension","compression"} do
+            for _,reverse in {false,true} do
+                local q,b=body(4)
+                local sign=if kind=="compression" then 1 else -1
+                b.Position=v(sign*.25,0,0)
+                local j=Instance.new(if kind=="rope" then "RopeConstraint" else "SpringConstraint",workspace)
+                j.Attachment0,j.Attachment1=if reverse then b else a,if reverse then a else b
+                local limit=if sign>0 then 3.76 else 4.24
+                if kind=="rope" then
+                    j.Length,j.Restitution=limit,.5
+                else
+                    j.LimitsEnabled=true
+                    j.MinLength,j.MaxLength=if sign>0 then limit else 0,if sign<0 then limit else 10
+                    j.Stiffness,j.Damping=0,0
+                end
+                local w=120*math.pi
+                q.AssemblyAngularVelocity=v(0,0,w)
+                step()
+                -- Both sampled poses are slack. At the first crossing,
+                -- I/m = 2/3 for a uniform two-stud cube.
+                local theta=math.acos((limit^2-16-.25^2)/(2*sign))
+                local arm=CFrame.Angles(0,0,theta).RightVector*(sign*.25)
+                local n=(v(4,0,0)+arm).Unit
+                local lever=arm:Cross(n).Z
+                local change=-(if kind=="rope" then 1.5 else 1)*w*lever/(1+1.5*lever^2)
+                near(q.AssemblyLinearVelocity,n*change,kind.." impulse")
+                near(q.AssemblyAngularVelocity,v(0,0,w+1.5*lever*change),kind.." spin")
+                near(q.Position-p.Position,v(4,0,0)+n*change*(1/60-theta/w),kind.." drift")
+                j:Destroy()
+                q:Destroy()
+            end
+        end
+    "#);
+}
+
+#[test]
 fn driven_spring_catches_both_stops_during_a_full_anchor_turn() {
     for automatic in [true, false] {
         let (lua,ctx,sched)=tests::setup_world(Vec::new());

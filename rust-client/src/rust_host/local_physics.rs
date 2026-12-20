@@ -5869,6 +5869,23 @@ fn run_simulation(
     let mut initial_orbital_stops = Vec::new();
     let mut driven_pins = Vec::new();
     let mut split_budget = 0;
+    // A rotating load can cross a stop and return to slack before the
+    // next sample, even when the anchor is stationary.
+    if assemblies.iter().any(|b| b.joint_count == 1 && b.ang_vel != [0.; 3]) {
+        let count = assemblies.len().max(1);
+        let budget = MAX_SIMULATED_ASSEMBLIES.pow(2) * substep_count(MAX_AUTO_DT);
+        let cap = (budget / count / count).min(regular_steps * 16).saturating_sub(regular_steps);
+        for mc in &mech_constraints {
+            if boundaries.len() >= cap { break; }
+            if let Some(time) = rod::spinning_load_catch(mc, &assemblies, gravity, dt) {
+                insert_boundary(&mut boundaries, time);
+                if gravity != 0. {
+                    for i in mc.recipients() { assemblies[i].split_gravity = true; }
+                    orbital_gravity = true;
+                }
+            }
+        }
+    }
     if !end_pins.is_empty() {
         let count = assemblies.len().max(1);
         let budget = MAX_SIMULATED_ASSEMBLIES.pow(2) * substep_count(MAX_AUTO_DT);

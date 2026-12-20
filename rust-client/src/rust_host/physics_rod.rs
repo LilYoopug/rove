@@ -164,6 +164,41 @@ pub(super) fn fixed_radius(kind: &ConstraintKind) -> Option<f64> {
     }
 }
 
+// Reverse the orbital frame when the spinning attachment belongs to the
+// load. Only predict contact time: the regular point impulse solver must
+// use the rotated lever arm, not the center-of-mass rebound formula.
+pub(super) fn spinning_load_catch(
+    mc: &MechanicalConstraintSpec, bodies: &[SimulatedAssembly], gravity: f64, dt: f64,
+) -> Option<f64> {
+    let (lo, hi) = match mc.kind {
+        ConstraintKind::Rope { length, winch: None, .. } => (0., length),
+        _ => passive_limits(&mc.kind)?,
+    };
+    if lo >= hi { return None; }
+    for (load, other) in [(&mc.ep0, &mc.ep1), (&mc.ep1, &mc.ep0)] {
+        let Some(i) = load.body() else { continue };
+        let body = &bodies[i];
+        if body.ang_vel == [0.; 3] || body.joint_count != 1 || !body.movers.is_empty()
+            || body.controller_driven || body.humanoid_id.is_some() { continue; }
+        let (point, ..) = eval_endpoint(load, bodies);
+        let tangent = cross3(body.ang_vel, sub3(point, body.center()));
+        if tangent == [0.; 3] { continue; }
+        let (target, _, speed, spin, ..) = eval_endpoint(other, bodies);
+        let relative_g = if let Some(j) = other.body() {
+            let peer = &bodies[j];
+            if peer.joint_count != 1 || !peer.movers.is_empty() || peer.controller_driven
+                || peer.humanoid_id.is_some() || speed != peer.lin_vel { continue; }
+            0.
+        } else {
+            if spin != [0.; 3] { continue; }
+            -gravity
+        };
+        return ballistic_catch(sub3(target, point), tangent, body.ang_vel,
+            sub3(speed, body.lin_vel), relative_g, (lo, hi), dt);
+    }
+    None
+}
+
 pub(super) fn passive(mc: &MechanicalConstraintSpec, bodies: &[SimulatedAssembly]) -> bool {
     [&mc.ep0, &mc.ep1].into_iter().all(|ep| match ep {
         ConstraintEndpoint::Static { velocity, angular, .. } =>
