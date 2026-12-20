@@ -1053,7 +1053,7 @@ impl NodeMap {
     /// Make `id` what `source` holds for it (sharing its record), or remove it
     /// when `source` has none. Keeps this map's caches, invalidating only what
     /// one changed record can affect, like `insert`/`get_mut` and `remove`.
-    pub(super) fn adopt_entry(&mut self, id: &str, source: &NodeMap) {
+    pub(in crate::rust_host) fn adopt_entry(&mut self, id: &str, source: &NodeMap) {
         let entry = source
             .records
             .find(source.hashes.hash_one(id), |entry| entry.id() == id)
