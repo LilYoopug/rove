@@ -1763,7 +1763,10 @@ pub(crate) fn owned_box_flight(
     surfaces: &[rove_client_core::physics::OrientedSurface],
     loads: &crate::owned_part_dynamics::Loads,
 ) -> Result<f64, &'static str> {
-    let shape = loads.primitive.unwrap_or(1);
+    let shape = match loads.primitive.unwrap_or(1) {
+        5 if size[0]==size[1] && size[1]==size[2] => 0,
+        shape => shape,
+    };
     let part = Solid { position: frame.position, rotation: frame.rotation, size, shape };
     let (center,tensor) = owned_inertia(&part,(loads.center_offset(),loads.mesh_tensor.as_deref()));
     let moments:[f64;3] = std::array::from_fn(|i|tensor[i][i]);
@@ -1829,11 +1832,19 @@ pub(crate) fn owned_box_flight(
     let mut patches = Vec::new();
     let mut round_contacts = Vec::new();
     let mut traction = [0.;3];
-    let axle = [part.rotation[0],part.rotation[3],part.rotation[6]];
+    // Cylinder axles run along local X, circular capsule barrels along Y.
+    // Only the straight section can sustain a line of pressure.
+    let capsule = shape==5 && size[0]==size[2] && size[1]>size[0];
+    let barrel = shape==2 || capsule;
+    let axle_of = |p:&Solid| if capsule {col1(&p.rotation)} else {col0(&p.rotation)};
+    let roller_moments = if capsule {[moments[1],moments[0],moments[2]]} else {moments};
+    let radius = if shape==0 {size[0].min(size[1]).min(size[2])*0.5}
+        else if capsule {size[0]*0.5} else {size[1].min(size[2])*0.5};
+    let axle = axle_of(&part);
     for index in 0..surfaces.len() {
         let Some((face, depth, limits)) = support_contact(index,&part,frame.linear,axle) else { continue };
         let n = face.normal;
-        let rolling = shape==2 && dot3(axle,n).abs()<1e-7 && face.length>1e-7
+        let rolling = barrel && dot3(axle,n).abs()<1e-7 && face.length>1e-7
             && dot3(cross3(mid,axle),n).abs()<1e-8;
         if (shape==0 || rolling) && depth <= 0.05 && dot3(frame.linear,n).abs() <= 1e-8 {
             round_contacts.push((index,face,limits));
@@ -1857,7 +1868,8 @@ pub(crate) fn owned_box_flight(
     for &(index,face,_) in &round_contacts {
         if resting.contains(&index) { continue; }
         let n = face.normal;
-        let rolling = shape==2;
+        let rolling = barrel;
+        let moments = roller_moments;
         let plane = || round_contacts.iter().filter(|(_,p,_)| dot3(n,p.normal)>1.-1e-8
             && dot3(n,sub3(p.point,face.point)).abs()<1e-6);
         let mut total = 0.;
@@ -1873,7 +1885,7 @@ pub(crate) fn owned_box_flight(
         acceleration = add3(acceleration,scale3(n,load));
         let free_spin = add3(frame.angular,scale3(add3(kick,traction),dt));
         let free = add3(frame.linear,scale3(acceleration,dt));
-        let foot = sub3(part.position,scale3(n,size[1].min(size[2])*0.5));
+        let foot = sub3(part.position,scale3(n,radius));
         let shared = rolling && (total==face.length ||
             shared_footprint(loads,foot,n,plane().map(|p|p.0),false));
         let mut twist = OwnedTwist::default();
@@ -1882,8 +1894,6 @@ pub(crate) fn owned_box_flight(
             if load<=0. { continue; }
             let share = if rolling { face.length/total } else { 1./total };
             let offset = if rolling && !shared { dot3(sub3(face.point,part.position),axle) } else { 0. };
-            let radius = if rolling { size[1].min(size[2])*0.5 }
-                else { size.into_iter().fold(f64::INFINITY,f64::min)*0.5 };
             let arm = add3(scale3(n,-radius),scale3(axle,offset));
             // Along the cylinder axle the pressure center can shift to
             // balance pitch. Only transverse slip drives axial rotation.
@@ -2055,13 +2065,13 @@ pub(crate) fn owned_box_flight(
         // other half into the floor, producing repeated zero-time casts.
         // Rebuild the entire footprint at the common time of impact.
         let speed = -dot3(frame.linear,n);
-        if surfaces.len()>1 && speed>0. && (shape==0 || shape==2) {
-            let axle = [pose.rotation[0],pose.rotation[3],pose.rotation[6]];
+        if surfaces.len()>1 && speed>0. && (shape==0 || barrel) {
+            let moments = roller_moments;
+            let axle = axle_of(&pose);
             let cap = shape==2 && face.area>0. && len3(cross3(axle,n))<1e-8 && len3(cross3(spin,n))<1e-8;
-            let side = shape==2 && face.length>1e-7 && dot3(axle,n).abs()<1e-8
+            let side = barrel && face.length>1e-7 && dot3(axle,n).abs()<1e-8
                 && dot3(cross3(spin,axle),n).abs()<1e-8;
             if shape==0 || cap || side {
-                let radius = if shape==0 { size[0].min(size[1]).min(size[2])*0.5 } else { size[1].min(size[2])*0.5 };
                 let height = if cap { size[0]*0.5 } else { radius };
                 let foot = sub3(frame.position,scale3(n,height));
                 let mut hits = Vec::new();
@@ -2141,13 +2151,13 @@ pub(crate) fn owned_box_flight(
                 }
             }
         }
-        if shape==2 && speed>0. {
-            let axle = [pose.rotation[0],pose.rotation[3],pose.rotation[6]];
-            let cap = face.area>0. && len3(cross3(axle,n))<1e-8 && len3(cross3(spin,n))<1e-8;
+        if barrel && speed>0. {
+            let moments = roller_moments;
+            let axle = axle_of(&pose);
+            let cap = shape==2 && face.area>0. && len3(cross3(axle,n))<1e-8 && len3(cross3(spin,n))<1e-8;
             let side = face.length>1e-7 && dot3(axle,n).abs()<1e-8
                 && dot3(cross3(spin,axle),n).abs()<1e-8;
             if cap || side {
-                let radius = size[1].min(size[2])*0.5;
                 let height = if cap { size[0]*0.5 } else { radius };
                 let foot = sub3(frame.position,scale3(n,height));
                 let (mu,e) = loads.contacts.get(index).copied().unwrap_or_default();

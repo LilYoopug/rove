@@ -1523,13 +1523,17 @@ mod tests {
     }
 
     #[test]
-    fn rolling_cylinder_matches_single_and_tiled_conveyors_and_turntables() {
+    fn rolling_cylinder_and_capsule_match_single_and_tiled_conveyors_and_turntables() {
         let rotation = rove_client_core::physics::IDENTITY_ROTATION;
+        for (shape,size,pose,axial,transverse) in [
+            (2,[4.,2.,2.],rotation,0.5,19./12.),
+            (5,[2.,6.,2.],[0.,1.,0.,-1.,0.,0.,0.,0.,1.],38./80.,213./80.),
+        ] {
         for falling in [false,true] {
             for (speed,yaw) in [(0.3,0.),(0.,0.05),(0.,10.),(0.3,-0.05)] {
                 for tiles in [&[0.][..],&[-10.,10.],&[10.,-10.]] {
                     let mut floors = Vec::new();
-                    let mut loads = Loads {primitive:Some(2),..Default::default()};
+                    let mut loads = Loads {primitive:Some(shape),..Default::default()};
                     for &x in tiles {
                         let center = [x,-1.,0.];
                         loads.belts.push(Belt {index:floors.len(),center,
@@ -1539,18 +1543,19 @@ mod tests {
                             bounds:OrientedBox::new(center,[10.,1.,10.],rotation).unwrap()});
                     }
                     let mut p = PartFrame {id:1,position:[0.5,if falling {1.05} else {1.},0.],
-                        rotation,linear:[0.,if falling {-24.} else {0.},0.],angular:[0.;3]};
+                        rotation:pose,linear:[0.,if falling {-24.} else {0.},0.],angular:[0.;3]};
                     let accel = if falling {0.} else {-120.};
                     crate::rust_host::frame_phases::local_physics::owned_box_flight(
-                        &mut p,[4.,2.,2.],[0.,accel,0.],[0.;3],None,1./240.,&floors,&loads).unwrap();
-                    let drag = speed/3.;
+                        &mut p,size,[0.,accel,0.],[0.;3],None,1./240.,&floors,&loads).unwrap();
+                    let drag = speed/(1.+1./axial);
                     let budget:f64 = if falling {18.} else {0.25};
-                    let cap = (budget*budget-drag*drag).sqrt()/(19./12.);
-                    assert!((p.linear[2]-drag).abs()<1e-6 && (p.angular[0]+2.*drag).abs()<1e-6,
-                        "{tiles:?} {falling} {p:?}");
+                    let cap = (budget*budget-drag*drag).sqrt()/transverse;
+                    assert!((p.linear[2]-drag).abs()<1e-6 && (p.angular[0]+drag/axial).abs()<1e-6,
+                        "{shape} {tiles:?} {falling} {p:?}");
                     assert!((p.angular[1]-yaw.clamp(-cap,cap)).abs()<1e-6,"{tiles:?} {falling} {p:?}");
                 }
             }
+        }
         }
     }
 
