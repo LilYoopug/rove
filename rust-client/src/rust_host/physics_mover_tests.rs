@@ -11460,6 +11460,35 @@ fn universal_joint_keeps_offset_pivot_and_oblique_cone_together() {
 }
 
 #[test]
+fn offset_socket_step_transports_free_twist_with_turning_support() {
+    run(r#"
+        p.Anchored=true
+        local drift,w=v(1,2,3),v(0,0,6)
+        p.AssemblyLinearVelocity,p.AssemblyAngularVelocity=drift,w
+        a.Position=v(3,0,0)
+        local q,b=body(0)
+        b.Position=v(0,0,10)
+        local j=Instance.new("BallSocketConstraint",workspace)
+        j.LimitsEnabled,j.UpperAngle=true,0
+        for _,reverse in {false,true} do
+            j.Attachment0,j.Attachment1=if reverse then b else a,if reverse then a else b
+            for _,rate in {2,-2} do
+                q.CFrame=a.WorldCFrame*CFrame.new(0,0,-10)
+                q.AssemblyAngularVelocity=w+v(rate,0,0)
+                local velocity=drift+w:Cross(a.Position)
+                q.AssemblyLinearVelocity=velocity+q.AssemblyAngularVelocity:Cross(q.Position-a.WorldPosition)
+                workspace:StepPhysics(1/60,{q})
+                local axis=CFrame.Angles(0,0,6/60).RightVector
+                near(b.WorldAxis,axis,"turning axis")
+                near(q.AssemblyAngularVelocity,w+axis*rate,"transported twist")
+                near(b.WorldPosition,p.Position+drift/60+axis*3,"orbiting pin")
+                near(q:GetVelocityAtPosition(b.WorldPosition),drift+w:Cross(axis*3),"pin velocity")
+            end
+        end
+    "#);
+}
+
+#[test]
 fn offset_socket_step_keeps_free_twist_speed_and_phase() {
     run(r#"
         p.Anchored=true
