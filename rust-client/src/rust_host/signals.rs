@@ -698,6 +698,9 @@ pub(super) fn property_interest(
     if let Some(names) = state.keyed_instances.get(&ClosedKeyRef(uid, id)) {
         names.visit(|name| {
             all |= name.as_ref() == "Changed";
+            // Snapshot-only Actor sync must run CanTouch teardown even
+            // when neither Changed nor a property signal is connected.
+            if matches!(name.as_ref(), "Touched" | "TouchEnded") { visit("CanTouch"); }
             if let Some(key) = name.strip_prefix("property:") { visit(key); }
         });
     }

@@ -1373,6 +1373,38 @@ fn actor_snapshot_solver_motion_stays_silent_but_script_motion_notifies() -> mlu
 }
 
 #[test]
+fn actor_touch_only_listeners_follow_can_touch_without_property_watchers() -> mlua::Result<()> {
+    for journal in [false, true] {
+        let root = fixture();
+        root.borrow_mut().apply_delta(&json!({"version":1,"delta":true,"sequence":4,"actions":[
+            {"sequence":4,"kind":"set","id":"p","fields":{"CanTouch":true}}
+        ]}), None).unwrap();
+        let actor = Rc::new(RefCell::new(root.borrow().fork_for_actor("worker")));
+        let lua = Lua::new();
+        let queue = Rc::new(RefCell::new(super::scheduler::Scheduler::new()));
+        super::scheduler::install(&lua,&queue)?;
+        super::install_bindings(&lua,&actor)?;
+        for (sequence, name) in [(5,"Touched"), (7,"TouchEnded")] {
+            lua.globals().set("event",name)?;
+            lua.load(r#"
+                local p=workspace.Part
+                connection=p[event]:Connect(function() end)
+                assert(connection.Connected and p:FindFirstChildOfClass("TouchTransmitter"))
+            "#).exec()?;
+            for (seq, enabled) in [(sequence,false),(sequence+1,true)] {
+                let rows=[json!({"sequence":seq,"kind":"set","id":"p","fields":{"CanTouch":enabled}})];
+                root.borrow_mut().apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":rows}),None).unwrap();
+                super::world::sync_actor_fork_with_lua(&lua,&actor,&root,if journal { &rows } else { &[] })?;
+                assert_eq!(lua.load("return workspace.Part.CanTouch").eval::<bool>()?,enabled);
+                assert!(!lua.load("return connection.Connected").eval::<bool>()?, "{name} journal={journal}");
+                lua.load("assert(not workspace.Part:FindFirstChildOfClass('TouchTransmitter'))").exec()?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn actor_snapshot_enum_notifications_match_journal_updates() -> mlua::Result<()> {
     for journal in [false, true] {
         let root = fixture();
