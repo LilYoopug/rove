@@ -2152,7 +2152,6 @@ impl NodeMap {
             .count()
     }
     /// Entries holding only a write overlay over their shared record.
-    #[cfg(test)]
     pub(crate) fn has_overlay(&self, id: &str) -> bool {
         self.entry(id).is_some_and(NodeEntry::has_overlay)
     }
@@ -2192,6 +2191,14 @@ impl NodeMap {
     }
     pub fn materialized_values(&self) -> impl Iterator<Item = &Node> {
         self.records.iter().filter_map(|entry| entry.peek_node())
+    }
+    pub(super) fn unshared_values<'a>(&'a self, root: &'a NodeMap) -> impl Iterator<Item = &'a Node> {
+        self.records.iter().filter_map(move |entry| {
+            if !entry.is_materialized() { return None; }
+            let shared = root.records.find(root.hashes.hash_one(entry.id()), |e| e.id() == entry.id())
+                .is_some_and(|other| Rc::ptr_eq(entry, other));
+            if shared { None } else { entry.peek_node() }
+        })
     }
     pub fn child_ids(&self, parent: &str) -> Vec<String> {
         self.records

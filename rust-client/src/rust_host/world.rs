@@ -1039,7 +1039,7 @@ impl World {
         // then revalidates only its own overlay edits and local instances.
         root.nodes.orphan_ids();
         let mut merged = root.nodes.clone();
-        for actor_node in self.nodes.materialized_values() {
+        for actor_node in self.nodes.unshared_values(&root.nodes) {
             let id = &actor_node.id;
             if actor_node.local_overrides.is_empty()
                 || root.nodes.live_class_name(id) != Some(actor_node.class_name.as_str())
@@ -1049,8 +1049,7 @@ impl World {
             // Root's own record (shared, or an older copy of root's overrides)
             // needs no overlay: copying it would give every Actor a private copy
             // of every instance root's scripts made or changed.
-            if self.nodes.same_entry(id, &root.nodes)
-                || root.nodes.peek(id).is_some_and(|root_node| actor_overlay_is_noop(root_node, actor_node))
+            if root.nodes.peek(id).is_some_and(|root_node| actor_overlay_is_noop(root_node, actor_node))
             {
                 continue;
             }
