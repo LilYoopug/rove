@@ -20477,6 +20477,51 @@ mod tests {
     }
 
     #[test]
+    fn pitching_roller_hits_outer_edges_across_a_mesh_gap() {
+        let (lua, _, _) = setup_world(vec![]);
+        lua.load(r#"
+            workspace.Gravity=0
+            local model=Instance.new("Model")
+            for _,x in {-3,3} do
+                local rail=Instance.new("Part",model)
+                rail.Size=Vector3.new(2,2,8)
+                rail.Position=Vector3.new(x,48,0)
+            end
+            local mesh=game:GetService("GeometryService"):BakeToMeshAsync(model)
+            mesh.Anchored=true
+            mesh.Parent=workspace
+            mesh.CustomPhysicalProperties=PhysicalProperties.new(1,0,.5)
+            for _,capsule in {false,true} do
+                for _,rate in {-3,3} do
+                    for _,speed in {2,-20} do
+                        local roller=Instance.new("Part",workspace)
+                        roller.Shape=if capsule then Enum.PartType.Capsule else Enum.PartType.Cylinder
+                        roller.Size=if capsule then Vector3.new(2,12,2) else Vector3.new(10,2,2)
+                        roller.CFrame=CFrame.new(0,50,0)*(if capsule then CFrame.Angles(0,0,math.pi/2) else CFrame.identity)
+                        roller.CustomPhysicalProperties=mesh.CustomPhysicalProperties
+                        roller.AssemblyLinearVelocity=Vector3.yAxis*speed
+                        roller.AssemblyAngularVelocity=Vector3.zAxis*rate
+                        workspace:StepPhysics(1/240,{roller})
+                        local v,w=roller.AssemblyLinearVelocity,roller.AssemblyAngularVelocity
+                        local detail=tostring(capsule).." "..rate.." "..speed.." "..tostring(v).." "..tostring(w)
+                        if speed<0 then
+                            assert((v-Vector3.yAxis*10).Magnitude<.001,detail)
+                            assert((w+Vector3.zAxis*rate*.5).Magnitude<.001,detail)
+                        else
+                            -- Only the descending outer edge at x=+/-4 can push.
+                            local inertia=if capsule then (10*(100/12+.25)+(4/3)*(.4+25+10*3/8))/(10+4/3) else 103/12
+                            local kick=15/(1+16/inertia)
+                            assert((v-Vector3.yAxis*(speed+kick)).Magnitude<.001,detail)
+                            assert((w-Vector3.zAxis*(rate-math.sign(rate)*4*kick/inertia)).Magnitude<.001,detail)
+                        end
+                        roller:Destroy()
+                    end
+                end
+            end
+        "#).exec().unwrap();
+    }
+
+    #[test]
     fn roller_side_rebounds_across_disconnected_mesh_strips() {
         let (lua, _world, _sched) = setup_world(vec![]);
         lua.load(r#"
