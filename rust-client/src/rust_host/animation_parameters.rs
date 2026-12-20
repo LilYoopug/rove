@@ -12,6 +12,9 @@ pub(super) struct LocalGraph {
     pub nodes: Vec<GraphNode>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub outputs: Vec<ValueOutput>,
+    // Number of wires preceding each output; omitted for output-first graphs.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub output_offsets: Vec<usize>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub links: Vec<PoseLink>,
 }

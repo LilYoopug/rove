@@ -21,21 +21,28 @@ struct Pending {
 }
 enum Builder {
     Timeline(animation_tree::Builder),
-    Graph(Rc<animation_parameters::LocalGraph>, Vec<String>),
+    Graph(Rc<animation_parameters::LocalGraph>, Vec<String>, GraphProgress),
+}
+
+#[derive(Default)]
+struct GraphProgress {
+    outputs: usize,
+    wires: usize,
+    forward: Vec<usize>,
 }
 
 impl Builder {
     fn root(&self) -> &str {
         match self {
             Self::Timeline(tree) => tree.root.as_deref().unwrap(),
-            Self::Graph(_, ids) => &ids[0],
+            Self::Graph(_, ids, _) => &ids[0],
         }
     }
 
     fn cleanup_one(&mut self, lua: &Lua, ctx: &WorldRef) -> mlua::Result<bool> {
         match self {
             Self::Timeline(tree) => tree.cleanup_one(lua, ctx),
-            Self::Graph(_, ids) => {
+            Self::Graph(_, ids, _) => {
                 if let Some(id) = ids.pop() { world::destroy_instance(lua, ctx, &id)?; }
                 Ok(ids.is_empty())
             }
@@ -44,10 +51,20 @@ impl Builder {
 
     fn advance(&mut self, lua: &Lua, ctx: &WorldRef) -> mlua::Result<bool> {
         use mlua::ObjectLike as _;
-        let (graph, ids) = match self {
+        let (graph, ids, progress) = match self {
             Self::Timeline(tree) => return tree.advance(lua, ctx),
-            Self::Graph(graph, ids) => (graph, ids),
+            Self::Graph(graph, ids, progress) => (graph, ids, progress),
         };
+        let start = graph.nodes.len()+1;
+        // Graph indices group outputs before wires. Instance IDs instead
+        // follow authored sibling order, including interleaved outputs.
+        let output_slot = |i:usize| start+i+graph.output_offsets.get(i).copied().unwrap_or(0);
+        let wire_slot = |i:usize| start+i+if graph.output_offsets.is_empty() {
+            graph.outputs.len()
+        } else {
+            graph.output_offsets.partition_point(|&offset| offset <= i)
+        };
+        let source_slot = |i:usize| if i < graph.nodes.len() { i+1 } else { output_slot(i-graph.nodes.len()) };
         if ids.is_empty() {
             let root = world::create_animation_graph(lua, ctx, &graph.name,
                 graph.properties.clone(), &graph.defaults)?;
@@ -70,21 +87,34 @@ impl Builder {
             if let (Some(pins), Value::UserData(ud)) = (&node.pins, value) {
                 ud.call_method::<()>("SetOrderedInputPinNames", lua.create_sequence_from(pins.iter().cloned())?)?;
             }
-        } else if ids.len() <= graph.nodes.len()+graph.outputs.len() {
-            let output = &graph.outputs[ids.len()-graph.nodes.len()-1];
+        } else if progress.outputs < graph.outputs.len() && output_slot(progress.outputs)==ids.len() {
+            let output = &graph.outputs[progress.outputs];
             let value = world::create_initialized_instance(lua, ctx, "AnimationValueOutputDefinition",
-                Some(&ids[output.parent+1]), Some((&output.name, serde_json::Map::new())), Some(&output.attributes))?;
+                Some(&ids[output.parent+1]),
+                Some((&output.name, serde_json::Map::new())), Some(&output.attributes))?;
             ids.push(world::instance_id(&value).ok_or_else(|| err("invalid value output"))?);
-        } else {
-            // All nodes exist before the first wire, including forward references.
-            let link = &graph.links[ids.len() - graph.nodes.len() - graph.outputs.len() - 1];
-            let source = link.source.map_or(Json::Null, |i| json!({"$ref":ids[i+1]}));
+            progress.outputs += 1;
+        } else if let Some(link) = graph.links.get(progress.wires) {
+            let source = match link.source.map(source_slot) {
+                Some(i) if i < ids.len() => json!({"$ref":ids[i]}),
+                Some(_) => {
+                    progress.forward.push(progress.wires);
+                    Json::Null
+                }
+                None => Json::Null,
+            };
+            let target = if link.target < graph.nodes.len() { link.target+1 }
+                else { wire_slot(link.target-graph.nodes.len()-graph.outputs.len()) };
             let props = serde_json::Map::from_iter([("Value".into(), source)]);
             let value = world::create_initialized_instance(lua, ctx, "ObjectValue",
-                Some(&ids[link.target+1]), Some((&link.name, props)), Some(&link.attributes))?;
+                Some(&ids[target]), Some((&link.name, props)), Some(&link.attributes))?;
             ids.push(world::instance_id(&value).ok_or_else(|| err("invalid pose connection"))?);
+            progress.wires += 1;
+        } else if let Some(i) = progress.forward.pop() {
+            let source = source_slot(graph.links[i].source.unwrap());
+            world::set_property(lua,ctx,&ids[wire_slot(i)],"Value",json!({"$ref":ids[source]}))?;
         }
-        Ok(ids.len() > graph.nodes.len() + graph.outputs.len() + graph.links.len())
+        Ok(ids.len() == start + graph.outputs.len() + graph.links.len() && progress.forward.is_empty())
     }
 }
 #[derive(Default)]
@@ -250,7 +280,7 @@ pub(super) fn step(lua: &Lua) -> mlua::Result<()> {
                     )
                 };
                 if let Some(graph) = graph {
-                    pending.builder = Some(Builder::Graph(graph, Vec::new()));
+                    pending.builder = Some(Builder::Graph(graph, Vec::new(), GraphProgress::default()));
                 } else if let Some(failure) = failure {
                     fail(lua, &mut pending, &failure)?;
                 } else if let Some(clip) = clip {

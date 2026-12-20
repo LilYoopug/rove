@@ -247,6 +247,7 @@ fn register_graph(lua: &Lua, ctx: &WorldRef, id: &str, active: bool) -> mlua::Re
     let children = world::children(ctx, id);
     let mut indices = HashMap::new();
     let mut outputs = Vec::new();
+    let mut output_offsets = Vec::new();
     let mut wires = Vec::new();
     for (parent, child) in children.iter().enumerate() {
         // Keep the original child slot for reconstruction, but a skeleton
@@ -258,6 +259,7 @@ fn register_graph(lua: &Lua, ctx: &WorldRef, id: &str, active: bool) -> mlua::Re
             continue;
         }
         indices.insert(child.clone(),parent);
+        let first_wire = wires.len();
         for input in world::children(ctx, child) {
             if world::is_a(ctx, &input, "AnimationValueOutputDefinition") {
                 if !world::is_a(ctx, child, "AnimationValueNodeDefinition") || !world::children(ctx,&input).is_empty() {
@@ -269,6 +271,10 @@ fn register_graph(lua: &Lua, ctx: &WorldRef, id: &str, active: bool) -> mlua::Re
                 remaining = remaining.checked_sub(serde_json::to_vec(&output).map_err(mlua::Error::external)?.len())
                     .ok_or_else(|| err("animation graph exceeds local preview limits"))?;
                 indices.insert(input, children.len()+outputs.len());
+                if wires.len() > first_wire || !output_offsets.is_empty() {
+                    output_offsets.resize(outputs.len(),0);
+                    output_offsets.push(wires.len());
+                }
                 outputs.push(output);
             } else {
                 wires.push((parent,input));
@@ -373,6 +379,7 @@ fn register_graph(lua: &Lua, ctx: &WorldRef, id: &str, active: bool) -> mlua::Re
         defaults,
         nodes,
         outputs,
+        output_offsets,
         links,
     };
     let bytes = serde_json::to_vec(&graph).map_err(mlua::Error::external)?;
