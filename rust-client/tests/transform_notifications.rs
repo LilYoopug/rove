@@ -37,10 +37,13 @@ fn frame(x: f64, turned: bool) -> Value {
     json!({"$cframe":{"position":[x,0,0],"rotation":rotation}})
 }
 fn fixture() -> Runtime {
+    fixture_with_pose(json!({"CFrame":frame(0.,false)}))
+}
+fn fixture_with_pose(properties: Value) -> Runtime {
     let snapshot = json!({"version":1,"sequence":0,"services":{"Workspace":"ws"},"nodes":[
         {"id":"game","class_name":"DataModel","name":"game"},
         {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game"},
-        {"id":"p","class_name":"Part","name":"Part","parent":"ws","properties":{"CFrame":frame(0.,false)}},
+        {"id":"p","class_name":"Part","name":"Part","parent":"ws","properties":properties},
         {"id":"actor","class_name":"Actor","name":"Worker","parent":"ws"},
         {"id":"reader","class_name":"LocalScript","name":"Reader","parent":"actor","properties":{"Enabled":true,"Disabled":false},"attributes_known":true,"attributes":{}}
     ],"script_sources":{"reader":{"source":r#"
@@ -98,6 +101,48 @@ fn intermediate_transforms_notify_root_and_actor_even_when_final_pose_is_unchang
     settle(&mut vm);
     assert_eq!(counts(&mut vm), json!([3., 3., 2., 2., 3., 3., 2., 2.]));
 }
+#[test]
+fn split_pose_becomes_available_only_after_both_components_arrive() {
+    for angles_first in [false,true] {
+        for separate in [false,true] {
+            let mut vm = fixture_with_pose(json!({}));
+            let mut edits = [
+                json!({"Position":{"$vector3":[4,0,0]}}),
+                json!({"Rotation":{"$vector3":[0,90,0]}}),
+            ];
+            if angles_first { edits.reverse(); }
+            let mut rows = Vec::new();
+            for (i, fields) in edits.into_iter().enumerate() {
+                rows.push(json!({"kind":"set","id":"p","sequence":i+1,"fields":fields}));
+                if separate || i==1 {
+                    call(&mut vm,json!({"op":"update","timeout_ms":100,"delta":{
+                        "version":1,"delta":true,"sequence":i+1,"actions":rows}}));
+                    rows.clear();
+                    settle(&mut vm);
+                    if i==0 {
+                        let expected = if angles_first { json!([0.,0.,1.,1.,null,null,1.,1.]) }
+                            else { json!([0.,1.,0.,0.,null,1.,null,null]) };
+                        assert_eq!(counts(&mut vm),expected);
+                    }
+                }
+            }
+            assert_eq!(counts(&mut vm),json!([1.,1.,1.,1.,1.,1.,1.,1.]));
+            assert_eq!(execute(&mut vm,"local f=workspace.Part.CFrame; return f.X,f.RightVector.Z"),json!([4.,-1.]));
+        }
+    }
+}
+
+#[test]
+fn completing_an_angle_only_snapshot_does_not_repeat_angle_signals() {
+    let mut vm = fixture_with_pose(json!({"Rotation":{"$vector3":[0,90,0]}}));
+    call(&mut vm, json!({"op":"update","timeout_ms":100,"delta":{
+        "version":1,"delta":true,"sequence":1,"actions":[
+            {"kind":"set","id":"p","sequence":1,"fields":{"CFrame":frame(4.,true)}}
+        ]}}));
+    settle(&mut vm);
+    assert_eq!(counts(&mut vm), json!([1.,1.,0.,0.,1.,1.,null,null]));
+}
+
 #[test]
 fn component_updates_notify_derived_frames_once_in_root_and_actor() {
     let mut vm = fixture();
