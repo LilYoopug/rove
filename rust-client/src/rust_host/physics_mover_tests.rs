@@ -4103,6 +4103,28 @@ fn unrestricted_rails_carry_only_transverse_motion_through_frame_end() {
 }
 
 #[test]
+fn fixed_stepping_matches_four_automatic_quarter_frames() {
+    let (lua,ctx,_) = tests::setup_world(Vec::new());
+    world::set_engine_property(&ctx,"ws","PhysicsSteppingMethod",
+        serde_json::json!({"$enum":{"type":"PhysicsSteppingMethod","value":1}}),None).unwrap();
+    lua.load(r#"
+        workspace.Gravity = 144
+        ball = Instance.new("Part",workspace)
+        ball.Position = Vector3.new(0,50,0)
+        ball.AssemblyLinearVelocity = Vector3.xAxis*12
+    "#).exec().unwrap();
+    step_auto(&lua,&ctx,1./60.).unwrap();
+    lua.load(r#"
+        after = ball.Position
+        assert(math.abs(after.Y-49.975)<.0001,tostring(after))
+        ball.Position = Vector3.new(0,50,0)
+        ball.AssemblyLinearVelocity = Vector3.xAxis*12
+    "#).exec().unwrap();
+    for _ in 0..4 { step_auto(&lua,&ctx,1./240.).unwrap(); }
+    lua.load("assert((after-ball.Position).Magnitude < .0001)").exec().unwrap();
+}
+
+#[test]
 fn taut_rope_rebounds_before_the_first_gravity_kick() {
     run(r#"
         workspace.Gravity = 180
