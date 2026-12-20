@@ -1275,6 +1275,45 @@ fn audio_batch_orders_disconnects_before_connections_without_retarget_toggles() 
 }
 
 #[test]
+fn actor_mixed_motion_reports_explicit_frames_and_their_pose_aliases() -> mlua::Result<()> {
+    let root = fixture();
+    let actor = Rc::new(RefCell::new(root.borrow().fork_for_actor("worker")));
+    let lua = Lua::new();
+    let queue = Rc::new(RefCell::new(super::scheduler::Scheduler::new()));
+    super::scheduler::install(&lua,&queue)?;
+    super::install_bindings(&lua,&actor)?;
+    let frame = |x| json!({"$cframe":{"position":[x,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}});
+    root.borrow_mut().apply_delta(&json!({"version":1,"delta":true,"sequence":4,"actions":[
+        {"sequence":4,"kind":"set","id":"p","fields":{"CFrame":frame(0)}}
+    ]}),None).unwrap();
+    super::world::sync_actor_fork_with_lua(&lua,&actor,&root,&[])?;
+    lua.load(r#"
+        events = {}
+        workspace.Part.Changed:Connect(function(key) table.insert(events,key) end)
+    "#).exec()?;
+    for (seq, silent, count, expected) in [
+        (5,true,2,"CFrame,Position"),
+        (7,true,1,"CFrame,Position"),
+        (9,false,2,"CFrame,Position,CFrame,Position"),
+        (11,false,1,"CFrame,Position,CFrame,Position"),
+    ] {
+        let mut rows = [
+            json!({"sequence":seq,"kind":"set","id":"p","fields":{"CFrame":frame(seq)}}),
+            json!({"sequence":seq+1,"kind":"set","id":"p","fields":{"CFrame":frame(seq+1)}}),
+        ];
+        if silent { rows[1]["_physics_fields"] = json!(["CFrame"]); }
+        root.borrow_mut().apply_delta(&json!({"version":1,"delta":true,"sequence":seq+1,"actions":rows}),None).unwrap();
+        super::world::sync_actor_fork_with_lua(&lua,&actor,&root,&rows[..count])?;
+        let step = super::scheduler::step(&lua,&queue,std::time::Instant::now(),std::time::Duration::from_secs(1));
+        assert!(step.errors.is_empty(),"{:?}",step.errors);
+        assert_eq!(lua.load("return workspace.Part.Position.X").eval::<i32>()?, seq+1);
+        let actual: String = lua.load("local s=table.concat(events,',') events={} return s").eval()?;
+        assert_eq!(actual,expected,"seq={seq}");
+    }
+    Ok(())
+}
+
+#[test]
 fn actor_snapshot_received_physics_is_silent_until_explicit_motion() -> mlua::Result<()> {
     let root = fixture();
     let actor = Rc::new(RefCell::new(root.borrow().fork_for_actor("worker")));
