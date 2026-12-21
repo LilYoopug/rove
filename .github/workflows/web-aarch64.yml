@@ -65,7 +65,8 @@ jobs:
           path: desktop/web-server/target/aarch64-unknown-linux-gnu/release/rove-web
 
   worker:
-    runs-on: ubuntu-latest
+    # Ubuntu 24.04 keeps the cross-built worker within the target's older glibc.
+    runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
