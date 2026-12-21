@@ -5597,6 +5597,41 @@ fn get_service_creates_common_client_services_on_demand() {
     "#).exec().unwrap();
 }
 
+// A real running client holds a NetworkClient (its own connection peer) under
+// the DataModel, with a ClientReplicator child; the server never replicates it
+// (NotReplicated), so detection scripts use its presence as a fingerprint. Rove
+// must expose it the same way: found by a child walk with no prior GetService,
+// by GetService/FindService, and carrying the ClientReplicator child.
+#[test]
+fn network_client_and_client_replicator_match_a_real_client() {
+    let world = fixture();
+    let lua = Lua::new();
+    let sched = Rc::new(RefCell::new(super::scheduler::Scheduler::new()));
+    super::scheduler::install(&lua, &sched).unwrap();
+    super::signals::install(&lua, &world).unwrap();
+    super::world::install(&lua, &world).unwrap();
+    lua.load(r#"
+        -- Present from a bare child walk, with no GetService call first.
+        local nc = game:FindFirstChildOfClass("NetworkClient")
+        assert(nc ~= nil, "NetworkClient missing from DataModel children")
+        assert(nc.ClassName == "NetworkClient", "NetworkClient class")
+        assert(nc.Parent == game, "NetworkClient parent is the DataModel")
+        assert(nc:IsA("NetworkPeer") and nc:IsA("Instance"), "NetworkClient inheritance")
+
+        -- GetService / FindService resolve to that same single instance.
+        assert(game:GetService("NetworkClient") == nc, "GetService is the same NetworkClient")
+        assert(game:FindService("NetworkClient") == nc, "FindService is the same NetworkClient")
+        assert(game:GetService("NetworkClient") == nc, "NetworkClient is one stable service")
+
+        -- The ClientReplicator child (a NetworkReplicator) is reachable.
+        local rep = nc:FindFirstChildOfClass("ClientReplicator")
+        assert(rep ~= nil, "ClientReplicator missing under NetworkClient")
+        assert(rep.ClassName == "ClientReplicator", "ClientReplicator class")
+        assert(rep.Parent == nc, "ClientReplicator parent is the NetworkClient")
+        assert(rep:IsA("NetworkReplicator") and rep:IsA("Instance"), "ClientReplicator inheritance")
+    "#).exec().unwrap();
+}
+
 // Objects a script creates with Instance.new start with Roblox's defaults
 // (measured on a Roblox server, see docs/property-defaults.md) instead of
 // "property unavailable" errors.

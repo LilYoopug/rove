@@ -115,7 +115,12 @@ fn enumeration_preserves_world_order_and_filters_nil_scripts_and_dead_nodes() {
             "UserInputService",
             // Roblox's Name for RunService (checked).
             "Run Service",
-            "CorePackages"
+            "CorePackages",
+            // A real client bootstraps a NetworkClient (its own connection peer)
+            // with a ClientReplicator child; both are eager-created like the
+            // other client-local services above.
+            "NetworkClient",
+            "ClientReplicator"
         ]
     );
     assert_eq!(result.1, ["game", "NilScript", "NilFolder"]);
