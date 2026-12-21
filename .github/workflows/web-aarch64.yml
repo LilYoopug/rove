@@ -109,7 +109,7 @@ jobs:
           CC: aarch64-linux-gnu-gcc
           CMAKE_C_COMPILER: aarch64-linux-gnu-gcc
           CMAKE_CXX_COMPILER: aarch64-linux-gnu-g++
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-B/usr/bin/ -C link-arg=-fuse-ld=lld"
         run: |
           cargo build --locked --release --features embedded-worker \
             --target aarch64-unknown-linux-gnu --manifest-path terminal/Cargo.toml
