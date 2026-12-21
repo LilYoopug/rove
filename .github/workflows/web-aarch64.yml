@@ -75,6 +75,28 @@ jobs:
           sudo apt-get install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu cmake
           rustup toolchain install 1.92.0 --profile minimal --target aarch64-unknown-linux-gnu
           rustup default 1.92.0
+      - name: OpenSSL 3.5 static (aarch64)
+        run: |
+          set -euo pipefail
+          VER=3.5.0
+          export RBX_OPENSSL_DIR="${RUNNER_TEMP}/openssl-${VER}"
+          {
+            echo "RBX_OPENSSL_DIR=$RBX_OPENSSL_DIR"
+            echo "OPENSSL_DIR=$RBX_OPENSSL_DIR"
+            echo "OPENSSL_LIB_DIR=$RBX_OPENSSL_DIR/lib"
+            echo "OPENSSL_INCLUDE_DIR=$RBX_OPENSSL_DIR/include"
+            echo "OPENSSL_STATIC=1"
+          } >> "$GITHUB_ENV"
+          if [ ! -f "$RBX_OPENSSL_DIR/lib/libssl.a" ]; then
+            curl -fsSL "https://github.com/openssl/openssl/releases/download/openssl-${VER}/openssl-${VER}.tar.gz" -o "${RUNNER_TEMP}/openssl.tar.gz"
+            mkdir -p "${RUNNER_TEMP}/osslsrc"
+            tar -xzf "${RUNNER_TEMP}/openssl.tar.gz" -C "${RUNNER_TEMP}/osslsrc" --strip-components=1
+            cd "${RUNNER_TEMP}/osslsrc"
+            ./Configure linux-aarch64 no-shared no-tests no-docs no-legacy no-module no-apps \
+              --prefix="$RBX_OPENSSL_DIR" CC=aarch64-linux-gnu-gcc
+            make -j"$(nproc)"
+            make install_sw
+          fi
       - name: Build session worker (aarch64-linux-gnu)
         env:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
