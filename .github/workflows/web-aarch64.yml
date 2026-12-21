@@ -111,6 +111,14 @@ jobs:
         run: |
           cargo build --locked --release --features embedded-worker \
             --target aarch64-unknown-linux-gnu --manifest-path terminal/Cargo.toml
+      - name: Inspect Luau static libs
+        if: always()
+        run: |
+          echo "=== libLuau files ==="
+          find terminal/target -name "libLuau*" -exec ls -la {} \; 2>/dev/null
+          echo "=== runtime-sys out dirs ==="
+          find terminal/target -type d -name "rove-runtime-sys-*" | head
+          find terminal/target -path "*rove-runtime-sys*" -name "*.a" -exec sh -c 'echo "--- $1"; aarch64-linux-gnu-nm "$1" 2>/dev/null | grep -c "T luaopen\|T luau_compile\|T luaL_newstate" || true' _ {} \; 2>/dev/null | head -40
       - uses: actions/upload-artifact@v4
         with:
           name: rove-session-worker-aarch64
