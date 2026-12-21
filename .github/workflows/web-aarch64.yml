@@ -113,7 +113,14 @@ jobs:
         run: |
           cargo build --locked --release --features embedded-worker \
             --target aarch64-unknown-linux-gnu --manifest-path terminal/Cargo.toml
+      - name: Bundle runtime data beside the worker
+        run: |
+          mkdir -p terminal/target/aarch64-unknown-linux-gnu/release/data/vendor
+          cp -r vendor/roblox-player-scripts-751 \
+            terminal/target/aarch64-unknown-linux-gnu/release/data/vendor/
       - uses: actions/upload-artifact@v4
         with:
           name: rove-session-worker-aarch64
-          path: terminal/target/aarch64-unknown-linux-gnu/release/rove-terminal
+          path: |
+            terminal/target/aarch64-unknown-linux-gnu/release/rove-terminal
+            terminal/target/aarch64-unknown-linux-gnu/release/data
