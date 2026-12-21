@@ -146,6 +146,16 @@ export function Execute() {
       </div>
 
       <div className="exec">
+        <div className="exec-tabs" role="tablist" aria-label="Panels">
+          <input type="radio" name="exec-view" id="exec-view-scripts" className="exec-tab-input" />
+          <input type="radio" name="exec-view" id="exec-view-editor" className="exec-tab-input" defaultChecked />
+          <input type="radio" name="exec-view" id="exec-view-targets" className="exec-tab-input" />
+          <input type="radio" name="exec-view" id="exec-view-console" className="exec-tab-input" />
+          <label htmlFor="exec-view-scripts" className="exec-tab" role="tab"><Icon name="file" size={13} /> scripts</label>
+          <label htmlFor="exec-view-editor" className="exec-tab" role="tab"><Icon name="code" size={13} /> code</label>
+          <label htmlFor="exec-view-targets" className="exec-tab" role="tab"><Icon name="users" size={13} /> clients</label>
+          <label htmlFor="exec-view-console" className="exec-tab" role="tab"><Icon name="terminal" size={13} /> output</label>
+        </div>
         <Window className="w-scripts" title={<><b>scripts</b> · {scripts.length}</>}
           actions={<button className="iconbtn" title="New script (⌘N)" onClick={() => newScript()}><Icon name="plus" size={15} /></button>}>
           <div className="scripts">
