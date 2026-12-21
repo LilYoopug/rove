@@ -19,6 +19,11 @@ jobs:
           node-version: 22
           cache: npm
           cache-dependency-path: desktop/package-lock.json
+      - name: Build UI viewer bundles (three.js deps for ../ui imports)
+        working-directory: ui
+        run: |
+          npm install
+          npm run build
       - name: Build web UI
         working-directory: desktop
         env:
