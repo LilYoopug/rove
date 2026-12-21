@@ -1,0 +1,41 @@
+name: Linux arm64 build
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang cmake curl perl pkg-config libssl-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Provision OpenSSL 3.5 static
+        uses: ./.github/actions/openssl
+
+      - name: Build rove
+        env:
+          CMAKE: /usr/bin/cmake
+          CC: clang
+          CXX: clang++
+        run: cargo build --release --locked --manifest-path rust-client/Cargo.toml --bin rove
+
+      - name: Smoke test
+        run: rust-client/target/release/rove run --snapshot tests/fixtures/world_snapshot.json --script examples/hello.luau --json
+
+      - name: Package
+        run: |
+          mkdir -p dist
+          cp rust-client/target/release/rove dist/rove-linux-arm64
+          file dist/rove-linux-arm64
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rove-linux-arm64
+          path: dist/rove-linux-arm64
