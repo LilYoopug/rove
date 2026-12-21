@@ -114,6 +114,10 @@ jobs:
       - name: Inspect Luau static libs
         if: always()
         run: |
+          cargo rustc --locked --release --features embedded-worker \
+            --target aarch64-unknown-linux-gnu --manifest-path terminal/Cargo.toml \
+            --bin rove-terminal -- -C link-args=-Wl,-t 2>&1 | \
+            grep -iE "luau|luaopen|libLuau|cannot find|undefined" | head -60 || true
           echo "=== libLuau files ==="
           find terminal/target -name "libLuau*" -exec ls -la {} \; 2>/dev/null
           echo "=== runtime-sys out dirs ==="
