@@ -72,7 +72,7 @@ jobs:
       - name: Cross toolchain
         run: |
           sudo apt-get update
-          sudo apt-get install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu cmake
+          sudo apt-get install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu cmake lld
           rustup toolchain install 1.92.0 --profile minimal --target aarch64-unknown-linux-gnu
           rustup default 1.92.0
       - name: OpenSSL 3.5 static (aarch64)
@@ -108,21 +108,10 @@ jobs:
           CC: aarch64-linux-gnu-gcc
           CMAKE_C_COMPILER: aarch64-linux-gnu-gcc
           CMAKE_CXX_COMPILER: aarch64-linux-gnu-g++
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
         run: |
           cargo build --locked --release --features embedded-worker \
             --target aarch64-unknown-linux-gnu --manifest-path terminal/Cargo.toml
-      - name: Inspect Luau static libs
-        if: always()
-        run: |
-          cargo rustc --locked --release --features embedded-worker \
-            --target aarch64-unknown-linux-gnu --manifest-path terminal/Cargo.toml \
-            --bin rove-terminal -- -C link-args=-Wl,-t 2>&1 | \
-            grep -iE "luau|luaopen|libLuau|cannot find|undefined" | head -60 || true
-          echo "=== libLuau files ==="
-          find terminal/target -name "libLuau*" -exec ls -la {} \; 2>/dev/null
-          echo "=== runtime-sys out dirs ==="
-          find terminal/target -type d -name "rove-runtime-sys-*" | head
-          find terminal/target -path "*rove-runtime-sys*" -name "*.a" -exec sh -c 'echo "--- $1"; aarch64-linux-gnu-nm "$1" 2>/dev/null | grep -c "T luaopen\|T luau_compile\|T luaL_newstate" || true' _ {} \; 2>/dev/null | head -40
       - uses: actions/upload-artifact@v4
         with:
           name: rove-session-worker-aarch64
