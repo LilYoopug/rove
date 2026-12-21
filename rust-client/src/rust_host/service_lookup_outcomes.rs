@@ -216,7 +216,6 @@ pub(super) const SERVICES_NOT_VALID: &[&str] = &[
 /// Services `GetService` refuses with their own message.
 pub(super) const SERVICES_REFUSED: &[(&str, &str)] = &[
     ("LuaSettings", "Invalid parent for Service. LuaSettings cannot be parented to Game ."),
-    ("NetworkClient", "The current thread cannot create 'NetworkClient' (lacking capability Plugin)"),
     ("NetworkSettings", "Invalid parent for Service. NetworkSettings cannot be parented to Game ."),
     ("TaskScheduler", "Invalid parent for Service. TaskScheduler cannot be parented to Game ."),
     ("UserGameSettings", "Invalid parent for Service. UserGameSettings cannot be parented to Game ."),

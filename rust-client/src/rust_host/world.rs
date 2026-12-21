@@ -8785,6 +8785,7 @@ pub fn create_internal_node(
             | "GlobalSettings"
             | "PluginManager"
             | "Translator"
+            | "ClientReplicator"
     ) {
         return Err(mlua::Error::RuntimeError(
             "class is not available to internal node creation".into(),
@@ -9038,6 +9039,12 @@ fn local_service_supported(class: &str) -> bool {
             | "UIDragDetectorService"
             | "TimerService"
             | "PlayerViewService"
+            // A real client creates a NetworkClient (its own connection peer)
+            // locally in a running game, with a ClientReplicator child. The
+            // server never replicates it (NotReplicated), so Rove builds it the
+            // same way: scripts that GetService it, walk game:GetChildren(), or
+            // FindFirstChildOfClass("NetworkClient") must see it as on Roblox.
+            | "NetworkClient"
     )
 }
 
@@ -9261,6 +9268,13 @@ pub fn ensure_client_service(lua: &Lua, ctx: &WorldRef, class: &str) -> mlua::Re
     hierarchy_changed(lua, ctx, &id, None, Some(game_id))?;
     if class == "ControllerService" {
         super::input::ensure_humanoid_controller(lua, ctx, &id)?;
+    }
+    if class == "NetworkClient" {
+        // Real clients parent a ClientReplicator (a NetworkReplicator) under the
+        // NetworkClient. Detection walks reach it with
+        // NetworkClient:FindFirstChildOfClass("ClientReplicator"); its
+        // RobloxScript-gated members stay refused, as on Roblox.
+        create_internal_node(lua, ctx, "ClientReplicator", Some(&id), serde_json::Map::new())?;
     }
     instance(lua, ctx, &id)
 }
@@ -12287,7 +12301,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     )?;
     let globals = lua.globals();
     refresh_globals(lua, ctx)?;
-    for service in ["UserInputService", "RunService", "CoreGui", "CorePackages"] {
+    for service in ["UserInputService", "RunService", "CoreGui", "CorePackages", "NetworkClient"] {
         if !ctx.borrow().services.contains_key(service) {
             ensure_client_service(lua, ctx, service)?;
         }
