@@ -6519,6 +6519,26 @@ fn default_for_unavailable(ctx: &WorldRef, id: &str, key: &str, error: &mlua::Er
             return Some(value);
         }
     }
+    // Motion reaches a client through physics replication, not as properties: a
+    // received part the server never sent motion for (anchored, or at rest since it
+    // streamed in, which is most of a map) is still, and Roblox reads zero. Live
+    // places sent ~97% of their parts this way, and every velocity read errored.
+    if matches!(key, "AssemblyLinearVelocity" | "AssemblyAngularVelocity" | "Velocity" | "RotVelocity")
+        && is_a(ctx, id, "BasePart")
+        && ctx.borrow().nodes.server_owned(id) == Some(true)
+    {
+        let alias = match key {
+            "AssemblyLinearVelocity" => "Velocity",
+            "AssemblyAngularVelocity" => "RotVelocity",
+            "Velocity" => "AssemblyLinearVelocity",
+            _ => "AssemblyAngularVelocity",
+        };
+        let world = ctx.borrow();
+        return Some(
+            get_property_from_world(&world, id, alias)
+                .unwrap_or_else(|_| json!({"$vector3":[0, 0, 0]})),
+        );
+    }
     // A server leaves a property out when it has the class default, so on an instance
     // received in full a missing property reads as that default, as on one made here.
     if !holds_all_it_received(ctx, id) {
@@ -11062,9 +11082,11 @@ impl UserData for InstanceHandle {
                         PostHook::Signal(key) => super::signals::signal(lua, &ctx, &this.id, key),
                         PostHook::Child(id) => instance(lua, &ctx, &id),
                         PostHook::PropertyJson(json) => value_from_json(lua, &ctx, &json),
-                        PostHook::PropertyErr(error) => {
-                            super::reflection::member_fallback(lua, &ctx, &this.id, raw_key, error)
-                        }
+                        // Same last resort as the unhooked read path above.
+                        PostHook::PropertyErr(error) => match default_for_unavailable(&ctx, &this.id, raw_key, &error) {
+                            Some(json) => value_from_json(lua, &ctx, &json),
+                            None => super::reflection::member_fallback(lua, &ctx, &this.id, raw_key, error),
+                        },
                         PostHook::CheckScriptable => {
                             super::instance_helpers::ensure_property_scriptable(
                                 lua, &ctx, &this.id, raw_key,

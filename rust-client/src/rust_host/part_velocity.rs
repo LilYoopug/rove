@@ -119,6 +119,20 @@ fn impulse_inertia(
     Ok(combined.finish().ok())
 }
 
+/// A received part's assembly motion. The server sends motion through physics
+/// replication, so a part it never sent any for is at rest (or, welded, moves
+/// with its assembly's root), as a script read of the property reports.
+fn received_motion(ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<serde_json::Value> {
+    match world::get_property(ctx, id, key) {
+        Ok(value) => Ok(value),
+        Err(error) if error.to_string().contains("unavailable in snapshot") => Ok(
+            super::missing_member_speed(ctx, id, key)
+                .unwrap_or_else(|| serde_json::json!({"$vector3":[0, 0, 0]})),
+        ),
+        Err(error) => Err(error),
+    }
+}
+
 pub(crate) fn current_motion_or_zero(ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<[f64; 3]> {
     match world::get_property(ctx, id, key) {
         Ok(val) => motion_vector(&val, key),
@@ -914,14 +928,13 @@ pub(crate) fn velocity_at_point(ctx: &WorldRef, id: &str, position: [f64; 3]) ->
         // without counting the root twice or dropping the caller.
         &root
     };
-    let mut linear = motion_vector(
-        &world::get_property(ctx, source, "AssemblyLinearVelocity")?,
-        "AssemblyLinearVelocity",
-    )?;
-    let angular = motion_vector(
-        &world::get_property(ctx, source, "AssemblyAngularVelocity")?,
-        "AssemblyAngularVelocity",
-    )?;
+    let read = |key: &str| if received {
+        received_motion(ctx, source, key)
+    } else {
+        world::get_property(ctx, source, key)
+    };
+    let mut linear = motion_vector(&read("AssemblyLinearVelocity")?, "AssemblyLinearVelocity")?;
+    let angular = motion_vector(&read("AssemblyAngularVelocity")?, "AssemblyAngularVelocity")?;
     if angular.iter().any(|v| *v != 0.) {
         if received {
             members = mass_assembly_members(ctx, source)?;

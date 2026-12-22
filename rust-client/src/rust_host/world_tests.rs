@@ -6848,3 +6848,36 @@ fn base_part_size_clamps_each_axis_to_the_minimum() -> mlua::Result<()> {
         assert(s.Size == Vector3.zero, "sensor " .. tostring(s.Size))
     "#).exec()
 }
+
+#[test]
+fn received_parts_answer_assembly_velocity_without_an_explicit_value() -> mlua::Result<()> {
+    // Live servers send BaseParts without AssemblyLinearVelocity/AssemblyAngularVelocity
+    // (they carry the legacy Velocity/RotVelocity, or nothing for a resting part).
+    let snapshot = json!({"version":1,"sequence":3,"services":{"Workspace":"ws"},"nodes":[
+        {"id":"game","class_name":"DataModel","name":"game","parent":null,"properties":{},"server_owned":true},
+        {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game","properties":{"Gravity":196.2},"server_owned":true},
+        {"id":"a","class_name":"Part","name":"Anchored","parent":"ws","properties":{"Anchored":true},"server_owned":true},
+        {"id":"m","class_name":"Part","name":"Moving","parent":"ws","properties":{"Anchored":false,"Velocity":{"$vector3":[1,2,3]},"RotVelocity":{"$vector3":[0,4,0]}},"server_owned":true},
+        {"id":"s","class_name":"SpawnLocation","name":"Spawn","parent":"ws","properties":{"Anchored":true},"server_owned":true}
+    ]});
+    let world: WorldRef = Rc::new(RefCell::new(World::from_snapshot(&snapshot, None).unwrap()));
+    let lua = Lua::new();
+    let queue = Rc::new(RefCell::new(super::scheduler::Scheduler::new()));
+    super::scheduler::install(&lua, &queue)?;
+    super::install_bindings(&lua, &world)?;
+    lua.load(r#"
+        local zero = Vector3.zero
+        for _, name in {"Anchored", "Spawn"} do
+            local p = workspace[name]
+            for _, k in {"AssemblyLinearVelocity", "AssemblyAngularVelocity", "Velocity", "RotVelocity"} do
+                local ok, v = pcall(function() return p[k] end)
+                assert(ok and v == zero, name .. "." .. k .. " " .. tostring(v))
+            end
+        end
+        local m = workspace.Moving
+        assert(m.AssemblyLinearVelocity == Vector3.new(1, 2, 3), "linear " .. tostring(m.AssemblyLinearVelocity))
+        assert(m.AssemblyAngularVelocity == Vector3.new(0, 4, 0), "angular")
+        assert(m.Velocity == Vector3.new(1, 2, 3) and m.RotVelocity == Vector3.new(0, 4, 0), "legacy")
+        assert(typeof(workspace.Anchored:GetVelocityAtPosition(Vector3.zero)) == "Vector3", "velocity at position")
+    "#).exec()
+}
