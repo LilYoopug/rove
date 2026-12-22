@@ -47,6 +47,20 @@ impl IdleDeadline {
 const MAX_PENDING: usize = 16_384;
 const MIN_RETAINED_CAPACITY: usize = 32;
 const MAX_WAIT_SECONDS: f64 = 86_400.0;
+
+/// Whether `t` stays finite as a float, the precision Roblox checks task
+/// times in (sub_102BD4AE0: |bits| <= FLT_MAX).
+fn float_finite(t: f64) -> bool {
+    (t as f32).is_finite()
+}
+
+/// 0.751's warning for a NaN or infinite task time, which then counts as 0.
+fn warn_nonfinite_task_time(lua: &Lua, call: &str) -> mlua::Result<()> {
+    super::source_helpers::engine_warning_with_stack(
+        lua,
+        &format!("Calling {call} where t is either NaN or infinite will cause t to default to 0."),
+    )
+}
 /// Shortest wait of the legacy globals wait/spawn/delay (Roblox, checked
 /// with oc-luau: wait(), wait(0.01), spawn and delay(0) all take 0.033 s).
 const LEGACY_MIN_WAIT: f64 = 0.029;
@@ -1769,7 +1783,11 @@ fn install_mode(lua: &Lua, scheduler: &SchedulerRef, actor: bool) -> Result<()> 
             // is clamped rather than rejected; the target is checked first.
             let seconds = match seconds {
                 None => 0.0,
-                Some(s) if s.is_nan() || s < 0.0 => 0.0,
+                Some(s) if s < 0.0 => 0.0,
+                Some(s) if !float_finite(s) => {
+                    warn_nonfinite_task_time(lua, "task.delay(t, f)")?;
+                    0.0
+                }
                 Some(s) => s.min(MAX_WAIT_SECONDS),
             };
             let (thread, fresh) = match target {
@@ -1833,6 +1851,10 @@ fn install_mode(lua: &Lua, scheduler: &SchedulerRef, actor: bool) -> Result<()> 
         },
     )?;
     task.set("delay", delay)?;
+    lua.set_named_registry_value(
+        "Rove.NonFiniteTaskTime",
+        lua.create_function(|lua, call: String| warn_nonfinite_task_time(lua, &call))?,
+    )?;
 
     // task.wait yields (marker, seconds); the scheduler resumes the thread
     // with the elapsed time (native, see rust-runtime-sys vm_closures.cpp).
@@ -1842,7 +1864,8 @@ fn install_mode(lua: &Lua, scheduler: &SchedulerRef, actor: bool) -> Result<()> 
     lua.set_named_registry_value("Rove.TaskWaitMarker", marker.clone())?;
     let adopt_wait = lua.create_function(|lua, (thread, seconds): (Thread, Value)| {
         let seconds = lua_number(&seconds)
-            .filter(|seconds| seconds.is_finite() && (0.0..=MAX_WAIT_SECONDS).contains(seconds))
+            .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
+            .map(|seconds| seconds.min(MAX_WAIT_SECONDS))
             .ok_or_else(|| mlua::Error::RuntimeError("invalid task.wait duration".into()))?;
         let scheduler = lua
             .app_data_ref::<SchedulerRef>()
@@ -2880,7 +2903,8 @@ fn step_with_limits_for(
             continue;
         }
         if let Some(seconds) = wait_seconds {
-            if seconds.is_finite() && (0.0..=MAX_WAIT_SECONDS).contains(&seconds) {
+            if seconds.is_finite() && seconds >= 0.0 {
+                let seconds = seconds.min(MAX_WAIT_SECONDS);
                 let started = Instant::now();
                 item.args = MultiValue::new();
                 item.due = Some(started + Duration::from_secs_f64(seconds));

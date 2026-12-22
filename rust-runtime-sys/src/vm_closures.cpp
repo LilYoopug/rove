@@ -1259,6 +1259,21 @@ extern "C" int rove_vm_index_by_namecall(lua_State* L, const char* key, size_t k
 }
 
 namespace {
+// Doubles from here up round to infinity as a float (FLT_MAX plus half its ulp).
+constexpr double kFloatOverflow = 3.4028234663852886e38 + 10141204801825835211973625643008.0;
+
+// Logs Roblox's warning through the host's warning hook (the script's stack
+// is the caller's, this C frame is skipped).
+void warn_nonfinite_task_time(lua_State* L, const char* call) {
+    lua_rawgetfield(L, LUA_REGISTRYINDEX, "Rove.NonFiniteTaskTime");
+    if (lua_isfunction(L, -1)) {
+        lua_pushstring(L, call);
+        lua_call(L, 1, 0);
+    } else {
+        lua_pop(L, 1);
+    }
+}
+
 // task.wait([seconds]): yields (marker, seconds) to the host scheduler, which
 // resumes the thread with the elapsed time. A C function like Roblox's, so a
 // bad argument reads "invalid argument #1 to 'wait' (number expected, got
@@ -1272,7 +1287,14 @@ int rove_task_wait(lua_State* L) {
         seconds = lua_tonumberx(L, 1, &isnum);
         if (!isnum) luaL_typeerrorL(L, 1, "number");
     }
-    if (!(seconds >= 0)) seconds = 0;  // negative or NaN: next resumption
+    // 0.751 (sub_1014835A4): a negative t is 0; a t that is NaN or infinite
+    // as a float warns and is 0 (task.wait(math.huge) resumes next frame).
+    if (seconds < 0) {
+        seconds = 0;
+    } else if (!(std::fabs(seconds) < kFloatOverflow)) {
+        warn_nonfinite_task_time(L, "task.wait(t)");
+        seconds = 0;
+    }
     if (seconds > 1e7) seconds = 1e7;  // about 115 days
     // Roblox checks first, so a wait inside a metamethod or other C call
     // reads "thread is not yieldable" (Luau's own yield would say "attempt

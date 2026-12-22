@@ -1354,3 +1354,41 @@ fn executor_web_and_signal_functions_are_native_like_a_real_executor() {
         assert(not ok2 and tostring(err2):find("HttpGet URL must be text", 1, true), tostring(err2))
     "#);
 }
+
+#[test]
+fn task_times_that_are_nan_or_infinite_warn_and_count_as_zero() {
+    // 0.751 (sub_1014835A4, called by task.wait and task.delay): a negative t
+    // is 0; NaN or a t that overflows a float warns and is 0. Rove raised
+    // "invalid task.wait duration" for math.huge and delayed math.huge by a day.
+    let (lua, _ctx, sched) = setup();
+    run(
+        &lua,
+        &sched,
+        r#"
+        shared.messages = {}
+        game:GetService("LogService").MessageOut:Connect(function(text, kind)
+            if kind == Enum.MessageType.MessageWarning then
+                table.insert(shared.messages, (text:match("^[^\n]*")))
+            end
+        end)
+        assert(type(task.wait(math.huge)) == "number")
+        assert(type(task.wait(0/0)) == "number")
+        assert(type(task.wait(1e39)) == "number")
+        task.wait(-5)
+        local fired = false
+        task.delay(math.huge, function() fired = true end)
+        task.wait()
+        task.wait()
+        assert(fired, "task.delay(math.huge) runs next frame")
+        local slept = false
+        task.delay(100000, function() slept = true end)
+        task.spawn(function() task.wait(100000) slept = true end)
+        task.wait()
+        assert(not slept, "a long finite time still sleeps")
+        "#,
+    );
+    let messages: Vec<String> = lua.load("return shared.messages").eval().unwrap();
+    let wait = "Calling task.wait(t) where t is either NaN or infinite will cause t to default to 0.";
+    let delay = "Calling task.delay(t, f) where t is either NaN or infinite will cause t to default to 0.";
+    assert_eq!(messages, vec![wait, wait, wait, delay]);
+}
