@@ -3054,6 +3054,10 @@ fn marketplace_public_ids_are_scoped_by_kind_and_experience() -> Result<()> {
                     json!({"ProductId":43,"Name":"Wrong game","UniverseId":302}),
                 "https://apis.roblox.com/developer-products/v1/developer-products/44/details" =>
                     json!({"ProductId":43,"TargetId":44,"Name":"Wrong product","UniverseId":301}),
+                // Live shape of a place's details: TargetId and ProductId 0.
+                "https://economy.roblox.com/v2/assets/55/details" =>
+                    json!({"TargetId":0,"ProductType":null,"AssetId":55,"ProductId":0,
+                        "Name":"My Place","AssetTypeId":9,"IsForSale":false}),
                 // Live shape: a developer product's TargetId is its internal id.
                 "https://apis.roblox.com/developer-products/v1/developer-products/1648407160/details" =>
                     json!({"TargetId":31354432,"ProductType":"Developer Product","AssetId":0,
@@ -3076,6 +3080,8 @@ fn marketplace_public_ids_are_scoped_by_kind_and_experience() -> Result<()> {
             local item=m:GetProductInfoAsync(42,t.Product)
             assert(item.Name=="Paint" and item.ProductId==42 and item.UniverseId==301)
             assert(not pcall(m.GetProductInfo,m,43,t.GamePass))
+            local place=m:GetProductInfo(55)
+            assert(place.Name=="My Place" and place.AssetId==55, place.Name)
             -- 0.751 answers another universe's product as the record says.
             local other=m:GetProductInfo(43,t.Product)
             assert(other.Name=="Wrong game" and other.ProductId==43 and other.UniverseId==302)

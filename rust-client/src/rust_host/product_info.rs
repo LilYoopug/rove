@@ -87,8 +87,9 @@ pub(in crate::rust_host) fn validate_target(row: &Json, kind: &str, id: i64) -> 
         || id > 9_007_199_254_740_991
         || page_field(row, "InfoType", "infoType").is_some_and(|v| v != kind)
         || checked.iter().any(|&field| {
-            row.get(field)
-                .is_some_and(|_| positive(row, field) != Some(id))
+            // TargetId 0 means none (a place's own details), not another id.
+            let unset = matches!(field, "TargetId" | "targetId") && row[field].as_i64() == Some(0);
+            !unset && row.get(field).is_some_and(|_| positive(row, field) != Some(id))
         })
     {
         return Err(invalid());
@@ -276,9 +277,11 @@ pub(in crate::rust_host) fn catalog_fields_match(row: &Json, kind: &str, id: i64
         ("BundleId", "bundleId")
     };
     let item_type = if kind == "Asset" { 1 } else { 2 };
+    // A place's details carry TargetId 0 (no product behind it).
+    let unset_target = |key: &str| key.eq_ignore_ascii_case("targetid") && row.get(key).and_then(Json::as_i64) == Some(0);
     ["Id", "id", "TargetId", "targetId", target, alias]
         .iter()
-        .all(|key| row.get(*key).is_none_or(|v| v.as_i64() == Some(id)))
+        .all(|key| unset_target(key) || row.get(*key).is_none_or(|v| v.as_i64() == Some(id)))
         && ["ItemType", "itemType"].iter().all(|key| {
             row.get(*key).is_none_or(|v| v == kind || v.as_i64() == Some(item_type))
         })
