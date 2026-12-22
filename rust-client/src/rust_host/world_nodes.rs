@@ -2123,11 +2123,17 @@ impl NodeMap {
                 return id;
             }
         }
-        let id = self
-            .records
-            .iter()
-            .find(|entry| entry.class_name() == class && !entry.destroyed())
-            .map(|entry| entry.id().to_owned());
+        // A class with no record at all is answered by the class index: a
+        // miss walked every record each time a mutation dropped the cache
+        // (Brookhaven has no BodyGyro, asked about on every delta).
+        let id = if self.class_count(&[class]) == 0 {
+            None
+        } else {
+            self.records
+                .iter()
+                .find(|entry| entry.class_name() == class && !entry.destroyed())
+                .map(|entry| entry.id().to_owned())
+        };
         if class.len() <= MAX_CACHED_ID_BYTES
             && id.as_ref().is_none_or(|found| found.len() <= MAX_CACHED_ID_BYTES)
         {
