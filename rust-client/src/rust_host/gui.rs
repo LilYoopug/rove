@@ -1025,6 +1025,9 @@ fn parse_markup(source: &str, styled: bool) -> Option<(String, Json)> {
                     | "uc"
                     | "smallcaps"
                     | "sc"
+                    | "lowercase"
+                    | "lc"
+                    | "a"
             ) {
                 return None;
             }
@@ -1050,6 +1053,9 @@ fn parse_markup(source: &str, styled: bool) -> Option<(String, Json)> {
                 }
                 "uppercase" | "uc" => casing = 1,
                 "smallcaps" | "sc" => casing = 2,
+                "lowercase" | "lc" => casing = 3,
+                // 0.751 (sub_1025FEDDC) parses <a href=...> links; the text
+                // inside keeps the surrounding style.
                 _ => {}
             }
             if matches!(tag, "font" | "stroke" | "mark")
@@ -1124,6 +1130,14 @@ fn append_cased(
     casing: u8,
     previous: Option<bool>,
 ) {
+    if casing == 3 {
+        let lower: String = source.chars().flat_map(char::to_lowercase).collect();
+        plain.push_str(&lower);
+        if let Some(runs) = runs {
+            append_run(runs, &lower, style.clone());
+        }
+        return;
+    }
     let Some(runs) = runs else {
         if casing == 0 {
             plain.push_str(source);

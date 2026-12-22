@@ -204,6 +204,21 @@ fn rich_text_decodes_entities_and_keeps_nested_unicode_runs() {
 }
 
 #[test]
+fn rich_text_links_and_lowercase_parse_like_0751() {
+    // Adopt Me's play screen: a link inside a styled font span.
+    let (text, runs) = rich_text(
+        r##"agree to <font color="#6ca2f2"><b><u><a href="terms_of_service">Terms</a></u></b></font>"##,
+    )
+    .unwrap();
+    assert_eq!(text, "agree to Terms");
+    assert_eq!(runs[1]["text"], "Terms");
+    assert_eq!(runs[1]["style"]["weight"], 700);
+    assert_eq!(runs[1]["style"]["underline"], true);
+    let (text, _) = rich_text("<lowercase>ABC</lowercase> <lc>Dé</lc>").unwrap();
+    assert_eq!(text, "abc dé");
+}
+
+#[test]
 fn malformed_rich_text_is_not_interpreted_as_markup() {
     assert!(rich_text("<b>open").is_none());
     assert!(rich_text("<font color=red>x</font>").is_none());

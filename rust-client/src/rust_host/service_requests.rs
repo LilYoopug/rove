@@ -27,7 +27,11 @@ struct State {
     chats: HashMap<(usize, u64), Pending>,
     cache: HashMap<(usize, String), Json>,
     cache_bytes: usize,
+    /// Text requests past MAX_TEXT in flight: parked in order until a slot
+    /// frees (0.751 has no pending limit on TextService measurement).
+    text_backlog: std::collections::VecDeque<(usize, u64, Json, Pending)>,
 }
+const MAX_TEXT_BACKLOG: usize = 4096;
 struct Pending {
     thread: mlua::Thread,
     deadline: Instant,
@@ -173,7 +177,9 @@ fn request_text(
     }
     let st = state(lua)?;
     let mut s = st.borrow_mut();
-    if s.texts.keys().filter(|(w, _)| *w == wk(ctx)).count() >= MAX_TEXT {
+    let full = s.texts.keys().filter(|(w, _)| *w == wk(ctx)).count() >= MAX_TEXT
+        || s.text_backlog.iter().any(|(w, ..)| *w == wk(ctx));
+    if full && s.text_backlog.len() >= MAX_TEXT_BACKLOG {
         return Err(mlua::Error::RuntimeError(
             "TextService pending request limit exceeded".into(),
         ));
@@ -182,6 +188,17 @@ fn request_text(
     let request_id = s.next;
     let mut request = req;
     request["request_id"] = json!(request_id);
+    if full {
+        let thread = lua.current_thread();
+        scheduler::park(lua, &thread)?;
+        let pending = Pending { thread, deadline: Instant::now() + TIMEOUT, key, kind: kind.into(), target: None };
+        s.text_backlog.push_back((wk(ctx), request_id, request, pending));
+        drop(s);
+        return Ok(MultiValue::from_vec(vec![
+            Value::Boolean(true),
+            Value::Integer(request_id as i64),
+        ]));
+    }
     push_effect(ctx, "text_service_requests", request)?;
     let thread = lua.current_thread();
     scheduler::park(lua, &thread)?;
@@ -436,6 +453,7 @@ pub fn complete_text(lua: &Lua, ctx: &WorldRef, rows: &[Json]) -> mlua::Result<u
         }
         count += 1;
     }
+    promote_text_backlog(lua, ctx)?;
     Ok(count)
 }
 
@@ -570,8 +588,27 @@ pub fn complete_chat(lua: &Lua, ctx: &WorldRef, rows: &[Json]) -> mlua::Result<u
     Ok(count)
 }
 
+/// Send parked text requests as in-flight slots free, oldest first; each
+/// one's timeout starts when it is sent.
+fn promote_text_backlog(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
+    let st = state(lua)?;
+    let mut s = st.borrow_mut();
+    let world = wk(ctx);
+    let mut in_flight = s.texts.keys().filter(|(w, _)| *w == world).count();
+    while in_flight < MAX_TEXT {
+        let Some(index) = s.text_backlog.iter().position(|(w, ..)| *w == world) else { break };
+        let Some((_, request_id, request, mut pending)) = s.text_backlog.remove(index) else { break };
+        push_effect(ctx, "text_service_requests", request)?;
+        pending.deadline = Instant::now() + TIMEOUT;
+        s.texts.insert((world, request_id), pending);
+        in_flight += 1;
+    }
+    Ok(())
+}
+
 /// Expire pending calls with truthful timeout errors and discard their queued effects.
 pub fn tick(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
+    promote_text_backlog(lua, ctx)?;
     let st = state(lua)?;
     let now = Instant::now();
     let (texts, chats) = {
@@ -827,6 +864,29 @@ mod integration_tests {
         let name: String = lua.load("return _result[2].Name").eval().unwrap();
         assert!(ok);
         assert_eq!(name, "Test");
+    }
+    #[test]
+    fn text_requests_past_the_in_flight_limit_wait_for_a_slot_instead_of_failing() {
+        // A menu measuring dozens of labels at once (Adopt Me) must not
+        // see an error: 0.751 has no pending limit here.
+        let (lua, world, sched) = fixture();
+        lua.load("_done = 0; for i = 1, 40 do task.spawn(function() local ok = pcall(function() return game:GetService('TextService'):GetFamilyInfoAsync('rbxasset://fonts/families/F'..i..'.json') end); if ok then _done += 1 end end) end").exec().unwrap();
+        step(&lua, &sched);
+        let take = |world: &WorldRef| -> Vec<u64> {
+            let rows = world.borrow_mut().effects.remove("text_service_requests").unwrap_or(json!([]));
+            rows.as_array().unwrap().iter().map(|r| r["request_id"].as_u64().unwrap()).collect()
+        };
+        let family = json!({"Name":"Test","Faces":[{"Name":"Regular","Weight":400,"Style":0}]});
+        let first = take(&world);
+        assert_eq!(first.len(), MAX_TEXT);
+        let rows: Vec<Json> = first.iter().map(|id| json!({"request_id":id,"result":family})).collect();
+        assert_eq!(complete_text(&lua, &world, &rows).unwrap(), MAX_TEXT);
+        let rest = take(&world);
+        assert_eq!(rest.len(), 40 - MAX_TEXT);
+        let rows: Vec<Json> = rest.iter().map(|id| json!({"request_id":id,"result":family})).collect();
+        complete_text(&lua, &world, &rows).unwrap();
+        step(&lua, &sched);
+        assert_eq!(lua.load("return _done").eval::<i64>().unwrap(), 40);
     }
     #[test]
     fn chat_error_outcome_resumes_universe_send_through_the_yield_wrapper() {

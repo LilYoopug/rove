@@ -3076,7 +3076,9 @@ fn marketplace_public_ids_are_scoped_by_kind_and_experience() -> Result<()> {
             local item=m:GetProductInfoAsync(42,t.Product)
             assert(item.Name=="Paint" and item.ProductId==42 and item.UniverseId==301)
             assert(not pcall(m.GetProductInfo,m,43,t.GamePass))
-            assert(not pcall(m.GetProductInfo,m,43,t.Product))
+            -- 0.751 answers another universe's product as the record says.
+            local other=m:GetProductInfo(43,t.Product)
+            assert(other.Name=="Wrong game" and other.ProductId==43 and other.UniverseId==302)
             assert(not pcall(m.GetProductInfo,m,44,t.Product))
             local pack=m:GetProductInfo(1648407160,t.Product)
             assert(pack.Name=="Starter Pack!" and pack.ProductId==1648407160, "dev product")

@@ -26,7 +26,6 @@ pub(in crate::rust_host) fn start(
             enums::catalog_name("InfoType", enums::enum_item_value(ud)?.into()).ok_or_else(invalid)?,
         _ => return Err(mlua::Error::runtime(format!("{method} infoType must be an Enum.InfoType item"))),
     };
-    let weak = std::rc::Rc::downgrade(ctx);
     Start::session_first(
         lua, ctx,
         move |lua, ctx| Ok(lookup(lua, ctx, kind, id)?
@@ -49,9 +48,10 @@ pub(in crate::rust_host) fn start(
                 "GamePass" if identifier("TargetId", "targetId")
                     .or_else(|| identifier("GamePassId", "gamePassId")) == Some(id)
                     && identifier("ProductId", "productId").is_some() => public_info(lua, row, kind, id)?,
+                // 0.751 (sub_1001CC644) returns the details record as is: a
+                // product of another universe (Adopt Me prices items from its
+                // staging universe's products) is still answered.
                 "Product" if identifier("ProductId", "productId") == Some(id) => {
-                    let ctx = weak.upgrade().ok_or_else(invalid)?;
-                    if !matches_universe(row, scoped_user::experience(&ctx)) { return Err(invalid()); }
                     public_info(lua, row, kind, id)?
                 }
                 _ => return Err(invalid()),
@@ -419,12 +419,7 @@ pub(super) fn lookup(
     kind: &str,
     id: i64,
 ) -> mlua::Result<Option<Table>> {
-    if let Some(result) = metadata(lua, ctx, kind, id, |row| {
-        if kind == "Product" && !matches_universe(row, scoped_user::experience(ctx)) {
-            return Err(invalid());
-        }
-        public_info(lua, row, kind, id)
-    }) {
+    if let Some(result) = metadata(lua, ctx, kind, id, |row| public_info(lua, row, kind, id)) {
         return result.map(Some);
     }
     if matches!(kind, "Asset" | "Bundle") {
