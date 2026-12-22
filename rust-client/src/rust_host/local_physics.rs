@@ -633,6 +633,24 @@ struct LocalPhysicsState {
     material_stamp: (u64, bool, bool),
     /// Keep just one copy of each material and custom surface setting.
     surfaces: SurfaceTable,
+    /// The scene a hierarchy change retired, with the cursor and material
+    /// stamp it was sampled at: the next build reuses its colliders for
+    /// parts the journal shows unchanged.
+    stale_scene: Option<(Rc<Scene>, Option<(u64, u64)>, (u64, bool, bool))>,
+}
+
+/// Fixed colliders a rebuild may take over unchanged (see `stale_scene`).
+struct SceneReuse {
+    fixed: HashMap<Arc<str>, usize, foldhash::fast::RandomState>,
+    old: Rc<Scene>,
+    changed: HashSet<Box<str>, foldhash::fast::RandomState>,
+}
+
+impl SceneReuse {
+    fn collider(&self, id: &str) -> Option<StaticCollider> {
+        if self.changed.contains(id) { return None; }
+        self.old.fixed.get(*self.fixed.get(id)?).cloned()
+    }
 }
 
 struct SleepingBody {
@@ -951,8 +969,9 @@ fn pinned_members(ctx: &world::WorldRef, scan: &WorkspaceScan) -> Vec<usize> {
 }
 
 fn build_scene(ctx: &world::WorldRef, scan: &WorkspaceScan, surfaces: &mut SurfaceTable,
-    pinned: Vec<usize>, topology: (u64, usize)) -> Scene {
-    surfaces.clear();
+    pinned: Vec<usize>, topology: (u64, usize), reuse: Option<&SceneReuse>) -> Scene {
+    // Reused colliders point into the surface rows they were interned in.
+    if reuse.is_none() { surfaces.clear(); }
     let mut scene = Scene::default();
     scene.topology.set(topology);
     let mut held = pinned.iter().copied().peekable();
@@ -1009,7 +1028,11 @@ fn build_scene(ctx: &world::WorldRef, scan: &WorkspaceScan, surfaces: &mut Surfa
                     scene.dynamic.push(DynamicPart { index, ..Default::default() });
                     slot
                 }
-                Some(true) => if let Some(part) = fixed_part(ctx, scan, id, surfaces) {
+                Some(true) => if let Some(part) = match reuse.and_then(|reuse| reuse.collider(id)) {
+                    // Character ids are local to a scan.
+                    Some(mut kept) => { kept.character_ancestor = scan.character_ancestor(ctx, id); Some(kept) }
+                    None => fixed_part(ctx, scan, id, surfaces),
+                } {
                     let slot = u32::try_from(scene.fixed.len())
                         .map(PartSlot::Fixed).unwrap_or(PartSlot::Resample);
                     if !part.can_collide {
@@ -1052,7 +1075,7 @@ fn sample_scene(ctx: &world::WorldRef, scan: &WorkspaceScan, st: &mut LocalPhysi
     if !rebuild {
         let scene = st.scene.as_mut().unwrap();
         let mut material_changed = stamp != st.material_stamp;
-        let known = st.parts_cursor.is_some_and(|cursor| w.nodes.physics_changes_with_pose_since(cursor, |id, _| {
+        let known = st.parts_cursor.is_some_and(|cursor| w.nodes.physics_changes_with_pose_since(cursor, |id, pose_only| {
             if rebuild { return; }
             let Some(&index) = scan.set.get(id) else {
                 rebuild |= w.nodes.class_name(id) == Some("Terrain");
@@ -1062,6 +1085,34 @@ fn sample_scene(ctx: &world::WorldRef, scan: &WorkspaceScan, st: &mut LocalPhysi
                 return;
             };
             let Some(&slot) = scene.slots.get(index) else { return };
+            // A pose-only write (an anchored part a game tweens or animates:
+            // Brookhaven moves thousands) cannot change Anchored, collision
+            // flags, surface or character ownership: move the collider only.
+            // Re-reading every surface property here was a quarter of
+            // Brookhaven's VM time.
+            if pose_only {
+                if let PartSlot::Fixed(i) = slot.unpack() {
+                    let i = i as usize;
+                    let moved = read_part_frame(ctx, id).zip(read_part_size(ctx, id));
+                    if let (Some(((pos, rot), size)), Some(old)) = (moved, scene.fixed.get(i)) {
+                        let bounds = Aabb3::from_center_extents(pos, world_extents(&rot, scale3(size, 0.5)));
+                        let shape = precise::kind(ctx, id, &rot);
+                        if old.bounds.min != bounds.min || old.bounds.max != bounds.max || old.shape != shape {
+                            scene.meshes.borrow_mut().forget(id);
+                            let scene = Rc::make_mut(scene);
+                            scene.fixed[i].bounds = bounds;
+                            scene.fixed[i].shape = shape;
+                            if !scene.blocks.is_empty() {
+                                let block = i / FIXED_BLOCK;
+                                let start = block * FIXED_BLOCK;
+                                let end = (start + FIXED_BLOCK).min(scene.fixed.len());
+                                scene.blocks[block] = Scene::block_bounds(&scene.fixed[start..end]);
+                            }
+                        }
+                        return;
+                    }
+                }
+            }
             let anchored = if scene.pinned.binary_search(&index).is_ok() { Some(true) }
                 else { read_bool(ctx, id, "Anchored") };
             match (slot.unpack(), anchored) {
@@ -1112,8 +1163,20 @@ fn sample_scene(ctx: &world::WorldRef, scan: &WorkspaceScan, st: &mut LocalPhysi
     }
     if rebuild {
         let pinned = pinned.unwrap_or_else(|| pinned_members(ctx, scan));
-        st.scene = Some(Rc::new(build_scene(ctx, scan, &mut st.surfaces, pinned, topology)));
+        let bounded = st.surfaces.rows.len() <= 1024 + scan.parts.len();
+        let reuse = st.stale_scene.take().filter(|_| bounded && st.scene.is_none()).and_then(|(old, cursor, old_stamp)| {
+            // The epoch in the stamp moves with every hierarchy change; it
+            // matters only when a MaterialVariant subtree could have moved.
+            if old_stamp.1 != stamp.1 || old_stamp.2 || stamp.2 { return None; }
+            let mut changed = HashSet::default();
+            let covered = w.nodes.physics_changes_with_pose_since(cursor?, |id, _| { changed.insert(Box::<str>::from(id)); });
+            if !covered { return None; }
+            let fixed = old.fixed.iter().enumerate().map(|(i, part)| (part.id.clone(), i)).collect();
+            Some(SceneReuse { fixed, old, changed })
+        });
+        st.scene = Some(Rc::new(build_scene(ctx, scan, &mut st.surfaces, pinned, topology, reuse.as_ref())));
     }
+    st.stale_scene = None;
     st.parts_cursor = Some(w.nodes.sync_cursor());
     st.material_stamp = stamp;
     st.scene.as_ref().unwrap().clone()
@@ -2260,8 +2323,14 @@ pub(crate) fn step_auto(lua: &Lua, ctx: &world::WorldRef, elapsed: f64) -> mlua:
             st.local_owned_humanoids.retain(|id| w.nodes.is_live(id));
             if st.scan.as_ref().is_some_and(|scan| !scan.current(&w)) {
                 st.scan = None;
-                st.scene = None;
-                st.surfaces.clear();
+                // Busy games add and remove parts every few frames; keep the
+                // scene (and the surface rows it points into) so the rebuild
+                // does not re-read every anchored part (Brookhaven: ~0.5 s each).
+                if let Some(scene) = st.scene.take() {
+                    st.stale_scene = Some((scene, st.parts_cursor, st.material_stamp));
+                } else {
+                    st.surfaces.clear();
+                }
             }
         }
         let run = st.full_gravity_enabled
@@ -18289,6 +18358,47 @@ mod tests {
         lua.load("bottom:Destroy()").exec().unwrap();
         pump_frames(&lua, &ctx, &sched, 30, 1./60.);
         lua.load("assert(math.abs(top.Position.Y-1)<0.01)").exec().unwrap();
+    }
+
+    #[test]
+    fn a_rescan_keeps_unchanged_floors_and_resamples_edited_ones() {
+        let (lua, ctx, sched) = setup_world(Vec::new());
+        lua.load(r#"
+            function plate(x, y)
+                local p = Instance.new("Part", workspace)
+                p.Anchored = true
+                p.Size = Vector3.new(4, 1, 4)
+                p.CFrame = CFrame.new(x, y, 0)
+                return p
+            end
+            function box(x, y)
+                local b = Instance.new("Part", workspace)
+                b.CanTouch = false
+                b.Size = Vector3.new(2, 2, 2)
+                b.CFrame = CFrame.new(x, y, 0)
+                b.AssemblyLinearVelocity = Vector3.new(0, -1, 0)
+                return b
+            end
+            kept, lowered, dropped = plate(20, 10), plate(40, 10), plate(60, 10)
+            a, b, c = box(20, 14), box(40, 14), box(60, 14)
+        "#).exec().unwrap();
+        pump_frames(&lua, &ctx, &sched, 60, 1./60.);
+        lua.load(r#"
+            for _, x in {a, b, c} do assert(math.abs(x.Position.Y - 11.5) < 0.01, "rests: " .. x.Position.Y) end
+            -- Edits and an unrelated new part in the same frame: the new part
+            -- retires the scan, and the edited floors must not be reused.
+            lowered.CFrame = CFrame.new(40, 8, 0)
+            dropped.CanCollide = false
+            Instance.new("Part", workspace).Anchored = true
+            b.AssemblyLinearVelocity = Vector3.new(0, -1, 0)
+            c.AssemblyLinearVelocity = Vector3.new(0, -1, 0)
+        "#).exec().unwrap();
+        pump_frames(&lua, &ctx, &sched, 60, 1./60.);
+        lua.load(r#"
+            assert(math.abs(a.Position.Y - 11.5) < 0.01, "unchanged floor still holds: " .. a.Position.Y)
+            assert(math.abs(b.Position.Y - 9.5) < 0.05, "a moved floor carries its box down: " .. b.Position.Y)
+            assert(c.Position.Y < 9, "a floor that stopped colliding drops its box: " .. c.Position.Y)
+        "#).exec().unwrap();
     }
 
     #[test]
