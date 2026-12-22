@@ -96,16 +96,71 @@ impl Fetch for Offline {
 
 struct Https(ureq::Agent);
 
+/// Hosts that answered 429, and until when every worker holds off them.
+fn rate_limited_hosts() -> &'static std::sync::Mutex<HashMap<String, Instant>> {
+    static HOSTS: OnceLock<std::sync::Mutex<HashMap<String, Instant>>> = OnceLock::new();
+    HOSTS.get_or_init(Default::default)
+}
+
+/// How long to hold off a host after a 429: its Retry-After (capped), or a
+/// doubling pause from one second.
+fn rate_limit_pause(retry_after: Option<&str>, attempt: u32) -> Duration {
+    retry_after
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|secs| Duration::from_secs(secs.clamp(1, 8)))
+        .unwrap_or_else(|| Duration::from_secs(1 << attempt.min(3)))
+}
+
 impl Fetch for Https {
     fn fetch(&self, request: &Request) -> Result<Json, String> {
         let host = request.url().strip_prefix("https://").and_then(|rest| rest.split('/').next()).unwrap_or("");
         if !host.ends_with(".roblox.com") {
             return Err("refusing a request outside roblox.com".into());
         }
+        // A burst (Adopt Me prices ~170 developer products at once) meets
+        // Roblox's rate limit: wait it out and retry, within the caller's
+        // deadline, so the script's call just takes longer.
+        let started = Instant::now();
+        let mut attempt = 0;
+        loop {
+            let hold = rate_limited_hosts().lock().ok().and_then(|hosts| hosts.get(host).copied());
+            if let Some(until) = hold.filter(|until| *until > Instant::now()) {
+                if until.duration_since(started) > REQUEST_DEADLINE - Duration::from_secs(3) {
+                    return Err("Roblox is rate limiting requests; try again later".into());
+                }
+                std::thread::sleep(until - Instant::now());
+            }
+            match self.fetch_once(request) {
+                Err(FetchFailure::RateLimited(retry_after)) => {
+                    let pause = rate_limit_pause(retry_after.as_deref(), attempt);
+                    if let Ok(mut hosts) = rate_limited_hosts().lock() {
+                        let until = Instant::now() + pause;
+                        let entry = hosts.entry(host.to_owned()).or_insert(until);
+                        *entry = (*entry).max(until);
+                    }
+                    attempt += 1;
+                    if attempt > 4 {
+                        return Err("Roblox is rate limiting requests; try again later".into());
+                    }
+                }
+                Err(FetchFailure::Other(message)) => return Err(message),
+                Ok(row) => return Ok(row),
+            }
+        }
+    }
+}
+
+enum FetchFailure {
+    RateLimited(Option<String>),
+    Other(String),
+}
+
+impl Https {
+    fn fetch_once(&self, request: &Request) -> Result<Json, FetchFailure> {
         let result = match request {
-            Request::GamePass(..) | Request::ItemOwnership(..) => return Err("unexpanded lookup".into()),
+            Request::GamePass(..) | Request::ItemOwnership(..) => return Err(FetchFailure::Other("unexpanded lookup".into())),
             Request::Outfit(..) | Request::Avatar(..) | Request::FriendIds(_) | Request::Friends(_) | Request::Users(_) | Request::GroupRoles(_) | Request::GroupInfo(_) | Request::BadgeInfo(_) | Request::BadgeAwards(..) | Request::PlayerPolicy(..) | Request::SessionGet(..) | Request::Thumbnail(..) =>
-                return Err("unexpanded lookup".into()),
+                return Err(FetchFailure::Other("unexpanded lookup".into())),
             Request::Get(url) => self.0.get(url).set("Accept", "application/json").call(),
             Request::PostJson(url, body) => self
                 .0
@@ -121,13 +176,15 @@ impl Fetch for Https {
                     .into_reader()
                     .take(MAX_BODY)
                     .read_to_string(&mut body)
-                    .map_err(|_| "Roblox's reply was interrupted".to_string())?;
-                serde_json::from_str(&body).map_err(|_| "Roblox sent an unreadable reply".to_string())
+                    .map_err(|_| FetchFailure::Other("Roblox's reply was interrupted".to_string()))?;
+                serde_json::from_str(&body).map_err(|_| FetchFailure::Other("Roblox sent an unreadable reply".to_string()))
             }
-            Err(ureq::Error::Status(429, _)) => Err("Roblox is rate limiting requests; try again later".into()),
-            Err(ureq::Error::Status(404, _)) => Err("HTTP 404 (Not Found)".into()),
-            Err(ureq::Error::Status(code, _)) => Err(format!("HTTP {code}")),
-            Err(_) => Err("could not reach Roblox".into()),
+            Err(ureq::Error::Status(429, response)) => {
+                Err(FetchFailure::RateLimited(response.header("Retry-After").map(str::to_owned)))
+            }
+            Err(ureq::Error::Status(404, _)) => Err(FetchFailure::Other("HTTP 404 (Not Found)".into())),
+            Err(ureq::Error::Status(code, _)) => Err(FetchFailure::Other(format!("HTTP {code}"))),
+            Err(_) => Err(FetchFailure::Other("could not reach Roblox".into())),
         }
     }
 }
@@ -571,6 +628,16 @@ struct AwaitingReply;
 #[cfg(test)]
 mod deadline_tests {
     use super::*;
+
+    #[test]
+    fn rate_limit_pause_follows_retry_after_within_the_lookup_deadline() {
+        assert_eq!(rate_limit_pause(Some("3"), 0), Duration::from_secs(3));
+        assert_eq!(rate_limit_pause(Some("600"), 0), Duration::from_secs(8));
+        assert_eq!(rate_limit_pause(Some("0"), 0), Duration::from_secs(1));
+        assert_eq!(rate_limit_pause(None, 0), Duration::from_secs(1));
+        assert_eq!(rate_limit_pause(Some("soon"), 2), Duration::from_secs(4));
+        assert_eq!(rate_limit_pause(None, 9), Duration::from_secs(8));
+    }
 
     #[test]
     fn phase_reclaims_lookup_capacity_from_closed_sleepers() -> mlua::Result<()> {
