@@ -604,6 +604,9 @@ pub struct World {
     node_order: Vec<Arc<str>>,
     /// Bumped whenever `node_order` is replaced rather than appended to.
     pub(crate) order_epoch: u64,
+    /// First position of each id in `node_order`, built on first use and
+    /// extended as the order grows (see `first_ordered_id_in`).
+    order_positions: std::cell::RefCell<OrderPositions>,
     /// Unique per World value (forks get their own), for caches keyed by world.
     pub(crate) uid: u64,
     local_revision: u64,
@@ -933,6 +936,7 @@ impl World {
             next_local_id: self.next_local_id,
             node_order: self.node_order.clone(),
             order_epoch: self.order_epoch,
+            order_positions: Default::default(),
             uid: next_world_uid(),
             local_revision: self.local_revision,
         }
@@ -1439,6 +1443,7 @@ impl World {
             next_local_id: 1,
             node_order: Vec::with_capacity(node_count),
             order_epoch: 0,
+            order_positions: Default::default(),
             uid: next_world_uid(),
             local_revision: 0,
         };
@@ -2469,7 +2474,12 @@ impl World {
                                             }
                                             if headers_match {
                                                 remember_node(&self.nodes, before_nodes, &id);
-                                                self.nodes.update_stub_projected(&id, proj.clone(), visual_only);
+                                                let motion_only = !visual_only
+                                                    && (single_key.is_some() || set_fields.is_some_and(|m| !m.is_empty()))
+                                                    && single_key.is_none_or(motion_part_property)
+                                                    && set_fields.is_none_or(|m| m.keys().all(|key| motion_part_property(key)))
+                                                    && class_is_a(class_name, "BasePart");
+                                                self.nodes.update_stub_projected(&id, proj.clone(), visual_only, motion_only);
                                                 continue;
                                             }
                                         }
@@ -2655,7 +2665,7 @@ impl World {
                                 proj.raw().metadata_field("attributes", &key).as_ref() == Some(value)
                             })
                         {
-                            self.nodes.update_stub_projected(&id, proj.clone(), false);
+                            self.nodes.update_stub_projected(&id, proj.clone(), false, false);
                             continue;
                         }
                     }
@@ -7549,6 +7559,13 @@ fn constrained_limit(ctx: &WorldRef, id: &str, value: &Json) -> Option<Json> {
     }
 }
 
+/// Received part properties that only move it: a static collider takes
+/// its new bounds and nothing else (see `SyncLog::motion`).
+fn motion_part_property(key: &str) -> bool {
+    matches!(key, "CFrame" | "ReplicationPV" | "Velocity" | "RotVelocity"
+        | "AssemblyLinearVelocity" | "AssemblyAngularVelocity" | "NetworkIsSleeping")
+}
+
 fn visual_part_property(key: &str) -> bool {
     matches!(key, "TextureID" | "TextureId" | "TextureContent" | "Transparency"
         | "LocalTransparencyModifier" | "Reflectance" | "CastShadow" | "Color"
@@ -8205,12 +8222,35 @@ pub(crate) fn indexed_subtree(world: &World, root: &str, limit: usize) -> Option
 }
 
 /// The first id in world order that is in `ids`, without copying the order.
+/// `node_order` positions, valid for one `order_epoch` (the order only grows
+/// in between, so a first position never moves).
+#[derive(Default)]
+pub(crate) struct OrderPositions {
+    epoch: Option<u64>,
+    len: usize,
+    first: std::collections::HashMap<Arc<str>, u32, foldhash::fast::RandomState>,
+}
+
+/// The member of `ids` that comes first in world order. Assembly root ties
+/// asked this for every posed joint, and each answer walked the whole order
+/// (Brookhaven: a fifth of the VM thread).
 pub(crate) fn first_ordered_id_in(ctx: &WorldRef, ids: &std::collections::HashSet<&str>) -> Option<String> {
-    ctx.borrow()
-        .node_order
-        .iter()
-        .find(|id| ids.contains(id.as_ref()))
-        .map(|id| id.to_string())
+    let world = ctx.borrow();
+    let mut cache = world.order_positions.borrow_mut();
+    if cache.epoch != Some(world.order_epoch) || cache.len > world.node_order.len() {
+        cache.first.clear();
+        cache.len = 0;
+        cache.epoch = Some(world.order_epoch);
+    }
+    let start = cache.len;
+    for (offset, id) in world.node_order[start..].iter().enumerate() {
+        cache.first.entry(id.clone()).or_insert((start + offset) as u32);
+    }
+    cache.len = world.node_order.len();
+    ids.iter()
+        .filter_map(|id| cache.first.get(*id).map(|&position| (position, *id)))
+        .min()
+        .map(|(_, id)| id.to_owned())
 }
 
 pub(crate) fn ordered_matching_ids(ctx: &WorldRef, matches: impl Fn(&str) -> bool) -> Vec<String> {
@@ -13918,3 +13958,4 @@ mod assignment_api_info_tests {
         assert!(assignment_api_info("Part", "Anchored", "Anchored").property_type.is_some());
     }
 }
+

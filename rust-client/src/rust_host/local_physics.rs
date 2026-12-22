@@ -630,13 +630,15 @@ struct LocalPhysicsState {
     /// Geometry sampled once per step, shared across unchanged frames.
     scene: Option<Rc<Scene>>,
     parts_cursor: Option<(u64, u64)>,
-    material_stamp: (u64, bool, bool),
+    material_stamp: (u64, bool, usize),
+    /// Rebuilds that took over the previous scene's unchanged colliders.
+    scene_reuses: u64,
     /// Keep just one copy of each material and custom surface setting.
     surfaces: SurfaceTable,
     /// The scene a hierarchy change retired, with the cursor and material
     /// stamp it was sampled at: the next build reuses its colliders for
     /// parts the journal shows unchanged.
-    stale_scene: Option<(Rc<Scene>, Option<(u64, u64)>, (u64, bool, bool))>,
+    stale_scene: Option<(Rc<Scene>, Option<(u64, u64)>, (u64, bool, usize))>,
 }
 
 /// Fixed colliders a rebuild may take over unchanged (see `stale_scene`).
@@ -1055,12 +1057,31 @@ fn build_scene(ctx: &world::WorldRef, scan: &WorkspaceScan, surfaces: &mut Surfa
     scene
 }
 
+/// Whether a change set names a MaterialVariant, MaterialService or an
+/// ancestor of a variant (a moved folder carries its variants along).
+fn material_variants_touched(w: &world::World, changed: &HashSet<Box<str>, foldhash::fast::RandomState>) -> bool {
+    if changed.is_empty() {
+        return false;
+    }
+    for variant in w.nodes.class_ids("MaterialVariant") {
+        let mut cursor = Some(variant);
+        for _ in 0..256 {
+            let Some(id) = cursor else { break };
+            if changed.contains(id.as_str()) {
+                return true;
+            }
+            cursor = w.nodes.live_parent_str(&id).map(|parent| parent.to_string());
+        }
+    }
+    changed.iter().any(|id| matches!(w.nodes.class_name(id), Some("MaterialVariant" | "MaterialService")))
+}
+
 fn sample_scene(ctx: &world::WorldRef, scan: &WorkspaceScan, st: &mut LocalPhysicsState) -> Rc<Scene> {
     let w = ctx.borrow();
     // A whole MaterialVariant subtree can be reparented without any edits
     // to its members. Initial replication can also enable material defaults.
     let stamp = (w.nodes.header_epoch(), w.snapshot["initial_replication_complete"] == true,
-        w.nodes.class_count(&["MaterialVariant"]) != 0);
+        w.nodes.class_count(&["MaterialVariant"]));
     let mut rebuild = st.scene.is_none() || st.surfaces.rows.len() > 1024 + scan.parts.len();
     let topology = joint_graph::Graph::topology_mark(ctx);
     let mut pinned = None;
@@ -1075,7 +1096,7 @@ fn sample_scene(ctx: &world::WorldRef, scan: &WorkspaceScan, st: &mut LocalPhysi
     if !rebuild {
         let scene = st.scene.as_mut().unwrap();
         let mut material_changed = stamp != st.material_stamp;
-        let known = st.parts_cursor.is_some_and(|cursor| w.nodes.physics_changes_with_pose_since(cursor, |id, pose_only| {
+        let known = st.parts_cursor.is_some_and(|cursor| w.nodes.physics_changes_with_motion_since(cursor, |id, pose_only, motion_only| {
             if rebuild { return; }
             let Some(&index) = scan.set.get(id) else {
                 rebuild |= w.nodes.class_name(id) == Some("Terrain");
@@ -1089,8 +1110,10 @@ fn sample_scene(ctx: &world::WorldRef, scan: &WorkspaceScan, st: &mut LocalPhysi
             // Brookhaven moves thousands) cannot change Anchored, collision
             // flags, surface or character ownership: move the collider only.
             // Re-reading every surface property here was a quarter of
-            // Brookhaven's VM time.
-            if pose_only {
+            // Brookhaven's VM time. A static collider keeps no velocity, so
+            // a received move (CFrame with velocities, hundreds a second in
+            // Brookhaven) is the same as a pose for it.
+            if pose_only || motion_only {
                 if let PartSlot::Fixed(i) = slot.unpack() {
                     let i = i as usize;
                     let moved = read_part_frame(ctx, id).zip(read_part_size(ctx, id));
@@ -1158,7 +1181,7 @@ fn sample_scene(ctx: &world::WorldRef, scan: &WorkspaceScan, st: &mut LocalPhysi
             }
             // A catalog edit can change an anchored surface without
             // changing the part itself.
-            rebuild = stamp.2 || st.material_stamp.2;
+            rebuild = stamp.2 != 0 || st.material_stamp.2 != 0;
         }
     }
     if rebuild {
@@ -1167,13 +1190,18 @@ fn sample_scene(ctx: &world::WorldRef, scan: &WorkspaceScan, st: &mut LocalPhysi
         let reuse = st.stale_scene.take().filter(|_| bounded && st.scene.is_none()).and_then(|(old, cursor, old_stamp)| {
             // The epoch in the stamp moves with every hierarchy change; it
             // matters only when a MaterialVariant subtree could have moved.
-            if old_stamp.1 != stamp.1 || old_stamp.2 || stamp.2 { return None; }
+            if old_stamp.1 != stamp.1 || old_stamp.2 != stamp.2 { return None; }
             let mut changed = HashSet::default();
             let covered = w.nodes.physics_changes_with_pose_since(cursor?, |id, _| { changed.insert(Box::<str>::from(id)); });
             if !covered { return None; }
+            // With MaterialVariants, an unchanged scene also needs every variant,
+            // and every instance above one, untouched (Brookhaven keeps two in
+            // MaterialService, and each rescan re-read 38k parts' surfaces).
+            if stamp.2 != 0 && material_variants_touched(&w, &changed) { return None; }
             let fixed = old.fixed.iter().enumerate().map(|(i, part)| (part.id.clone(), i)).collect();
             Some(SceneReuse { fixed, old, changed })
         });
+        st.scene_reuses += u64::from(reuse.is_some());
         st.scene = Some(Rc::new(build_scene(ctx, scan, &mut st.surfaces, pinned, topology, reuse.as_ref())));
     }
     st.stale_scene = None;
@@ -18399,6 +18427,44 @@ mod tests {
             assert(math.abs(b.Position.Y - 9.5) < 0.05, "a moved floor carries its box down: " .. b.Position.Y)
             assert(c.Position.Y < 9, "a floor that stopped colliding drops its box: " .. c.Position.Y)
         "#).exec().unwrap();
+    }
+
+    #[test]
+    fn a_rescan_reuses_the_scene_with_material_variants_unless_one_moves() {
+        let (lua, ctx, sched) = setup_world(Vec::new());
+        lua.load(r#"
+            local variant = Instance.new("MaterialVariant")
+            variant.BaseMaterial = Enum.Material.Plastic
+            variant.Parent = game:GetService("MaterialService")
+            shared.variant = variant
+            for i = 1, 4 do
+                local p = Instance.new("Part", workspace)
+                p.Anchored = true
+                p.Size = Vector3.new(4, 1, 4)
+                p.CFrame = CFrame.new(i * 10, 10, 0)
+            end
+            local b = Instance.new("Part", workspace)
+            b.Size = Vector3.new(2, 2, 2)
+            b.CFrame = CFrame.new(10, 14, 0)
+            b.AssemblyLinearVelocity = Vector3.new(0, -1, 0)
+        "#).exec().unwrap();
+        pump_frames(&lua, &ctx, &sched, 30, 1./60.);
+        let state = ensure_state(&lua);
+        let before = state.borrow().scene_reuses;
+        // An unrelated new part retires the scan: the variant is untouched.
+        lua.load(r#"Instance.new("Part", workspace).Anchored = true"#).exec().unwrap();
+        pump_frames(&lua, &ctx, &sched, 5, 1./60.);
+        let after_unrelated = state.borrow().scene_reuses;
+        assert!(after_unrelated > before, "an untouched variant keeps reuse");
+        // Moving the variant (in the same frame as a rescan) rebuilds in full.
+        lua.load(r#"
+            local folder = Instance.new("Folder")
+            folder.Parent = game:GetService("MaterialService")
+            shared.variant.Parent = folder
+            Instance.new("Part", workspace).Anchored = true
+        "#).exec().unwrap();
+        pump_frames(&lua, &ctx, &sched, 5, 1./60.);
+        assert_eq!(state.borrow().scene_reuses, after_unrelated, "a moved variant rebuilds every surface");
     }
 
     #[test]

@@ -209,6 +209,10 @@ struct SyncLog {
     // Lazily allocated: visual-only part writes still synchronize to actors
     // but cannot change a sleeping body's contacts.
     visual: Vec<u64>,
+    // Lazily allocated: received writes of only motion (CFrame and
+    // velocities). Unlike a pose they may change velocity, so only readers
+    // that keep no velocity (static colliders) may treat them as moves.
+    motion: Vec<u64>,
     /// Last position handed out: an id logged before it is not repeated after it.
     handed_out: u64,
     // Sparse writes only. Missing or evicted bounds mean a general edit.
@@ -253,6 +257,9 @@ impl SyncLog {
             if let Some(word) = self.visual.get_mut(i / 64) {
                 *word &= !(1 << (i % 64));
             }
+            if let Some(word) = self.motion.get_mut(i / 64) {
+                *word &= !(1 << (i % 64));
+            }
             if !pose {
                 self.poses[i / 64] &= !(1 << (i % 64));
             }
@@ -273,6 +280,7 @@ impl SyncLog {
             self.ids.discard_prefix(dropped);
             self.poses.drain(..dropped / 64);
             self.visual.drain(..self.visual.len().min(dropped / 64));
+            self.motion.drain(..self.motion.len().min(dropped / 64));
             self.start += dropped as u64;
         }
         let i = self.ids.len();
@@ -288,6 +296,7 @@ impl SyncLog {
         self.physics_start = self.start;
         self.terrain.clear();
         self.visual.clear();
+        self.motion.clear();
         self.ids = LoggedIds::default();
         self.poses = Vec::new();
     }
@@ -723,6 +732,7 @@ impl NodeMap {
             ids: LoggedIds::default(),
             poses: Vec::new(),
             visual: Vec::new(),
+            motion: Vec::new(),
             handed_out: 0,
             terrain: Default::default(),
         });
@@ -743,6 +753,18 @@ impl NodeMap {
             log.visit_physics(start, |i| {
                 let bounds = regions.next_if(|(pos, _)| *pos == log.start + i as u64);
                 visit(log.ids.get(i), bounds.map(|(_, region)| *region));
+            });
+        })
+    }
+    /// Like physics_changes_with_pose_since, also telling received
+    /// motion-only writes (see `SyncLog::motion`).
+    pub(crate) fn physics_changes_with_motion_since(
+        &self, cursor: SyncCursor, mut visit: impl FnMut(&str, bool, bool),
+    ) -> bool {
+        self.visit_physics_changes(cursor, |log, start| {
+            log.visit_physics(start, |i| {
+                let bit = |words: &Vec<u64>| words.get(i / 64).is_some_and(|w| w & (1 << (i % 64)) != 0);
+                visit(log.ids.get(i), bit(&log.poses), bit(&log.motion));
             });
         })
     }
@@ -1201,9 +1223,12 @@ impl NodeMap {
         id: &str,
         projected: crate::engine_world_projection::ProjectedNode,
         visual_only: bool,
+        motion_only: bool,
     ) {
         if visual_only {
             self.note_visual_write(id);
+        } else if motion_only {
+            self.note_motion_write(id);
         } else {
             self.note_header_write(id);
             self.note_mutation(id);
@@ -1309,6 +1334,25 @@ impl NodeMap {
                 true
             }
             None => false,
+        }
+    }
+    /// A received write of only motion: a general mutation whose journal
+    /// entry is marked motion-only, unless it merged into a general edit.
+    fn note_motion_write(&mut self, id: &str) {
+        let before = self.sync_log.get_mut().as_ref().map(|log| {
+            let i = log.ids.len().wrapping_sub(1);
+            let merged_motion = log.end() > log.handed_out && log.ids.last() == Some(id)
+                && log.motion.get(i / 64).is_some_and(|w| w & (1 << (i % 64)) != 0);
+            (log.end(), merged_motion)
+        });
+        self.note_header_write(id);
+        self.note_mutation(id);
+        if let (Some((end, merged_motion)), Some(log)) = (before, self.sync_log.get_mut()) {
+            if (log.end() == end + 1 || merged_motion) && log.ids.last() == Some(id) {
+                let i = log.ids.len() - 1;
+                log.motion.resize(log.motion.len().max(i / 64 + 1), 0);
+                log.motion[i / 64] |= 1 << (i % 64);
+            }
         }
     }
     /// Visual part edits synchronize normally but leave spatial caches intact.
@@ -2752,6 +2796,25 @@ mod tests {
         assert_ne!(restored, updated);
         map.remove("lake");
         assert_ne!(map.terrain_epoch(), restored);
+    }
+
+    #[test]
+    fn received_motion_marks_its_own_entries_only() {
+        let mut map = NodeMap::default();
+        let start = map.sync_cursor();
+        map.note_motion_write("moving");
+        map.note_motion_write("moving");
+        map.record_write("edited", false);
+        map.note_motion_write("edited");
+        map.note_motion_write("other");
+        map.record_write("other", false);
+        let mut seen = Vec::new();
+        assert!(map.physics_changes_with_motion_since(start, |id, pose, motion| seen.push((id.to_owned(), pose, motion))));
+        assert_eq!(seen, [
+            ("moving".to_owned(), false, true),
+            ("edited".to_owned(), false, false),
+            ("other".to_owned(), false, false),
+        ]);
     }
 
     #[test]
