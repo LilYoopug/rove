@@ -88,6 +88,13 @@ fn state(lua: &Lua, store: &Store, ctx: &WorldRef, reference: &str) -> Status {
         { return Status::Loading; }
         return cached;
     }
+    if let Some(check) = store.delivery_checks.get(reference) {
+        return match check.get() {
+            None => Status::Loading,
+            Some(true) => Status::Success,
+            Some(false) => Status::Failure,
+        };
+    }
     store.preloaded.get(reference)
         .filter(|entry| revision(ctx, entry.kind, reference) == entry.revision)
         .map_or(Status::None, |entry| entry.status)

@@ -1004,6 +1004,58 @@ fn preload_cache_rollover_preserves_batch_results_and_recent_statuses() -> mlua:
 }
 
 #[test]
+fn preloaded_images_and_meshes_take_asset_deliverys_answer_without_a_warning() -> mlua::Result<()> {
+    struct Delivery;
+    impl crate::animation_assets::AnimationBackend for Delivery {
+        fn load(&self, _: &str) -> Result<serde_json::Value, crate::animation_assets::AssetError> {
+            Err(crate::animation_assets::AssetError::LocalUnavailable)
+        }
+        fn checks_delivery(&self) -> bool {
+            true
+        }
+        fn deliverable(&self, references: &[String]) -> Vec<Option<bool>> {
+            references.iter().map(|r| Some(!r.ends_with("404"))).collect()
+        }
+    }
+    let (lua, _ctx) = animation_content_test_world("", "");
+    let backend: std::sync::Arc<dyn crate::animation_assets::AnimationBackend> = std::sync::Arc::new(Delivery);
+    lua.set_app_data(backend);
+    let scheduler = Rc::new(RefCell::new(super::super::scheduler::Scheduler::new()));
+    super::super::scheduler::install(&lua, &scheduler)?;
+    lua.load(r#"
+        local provider = game:GetService("ContentProvider")
+        local image = Instance.new("Decal")
+        image.Texture = "rbxassetid://5152571106"
+        local mesh = Instance.new("SpecialMesh")
+        mesh.MeshId = "rbxassetid://404"
+        results, done, warned = {}, false, 0
+        game:GetService("LogService").MessageOut:Connect(function(text)
+            if string.find(text, "preload", 1, true) then warned += 1 end
+        end)
+        task.spawn(function()
+            provider:PreloadAsync({image, mesh}, function(uri, status) results[uri] = status end)
+            done = true
+        end)
+    "#).exec()?;
+    for _ in 0..200 {
+        let report = super::super::scheduler::step(&lua, &scheduler, Instant::now(), Duration::from_millis(50));
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        if lua.load("return done").eval::<bool>()? {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    lua.load(r#"
+        local states = Enum.AssetFetchStatus
+        assert(done)
+        assert(results["rbxassetid://5152571106"] == states.Success, tostring(results["rbxassetid://5152571106"]))
+        assert(results["rbxassetid://404"] == states.Failure)
+        assert(game:GetService("ContentProvider"):GetAssetFetchStatus("rbxassetid://5152571106") == states.Success)
+        assert(warned == 0)
+    "#).exec()
+}
+
+#[test]
 fn idle_preloads_skip_status_scans_and_wake_independent_batches() -> mlua::Result<()> {
     let (lua, _ctx) = animation_content_test_world("", "");
     let scheduler = Rc::new(RefCell::new(super::super::scheduler::Scheduler::new()));

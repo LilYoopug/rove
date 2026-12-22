@@ -234,6 +234,9 @@ struct Store {
     deferred_animations: std::collections::VecDeque<String>,
     preloaded: HashMap<Rc<str>, content_status::Cached>,
     preload_order: std::collections::VecDeque<Rc<str>>,
+    /// Images and meshes asked of Roblox's asset delivery by a preload:
+    /// unset while the answer is outstanding.
+    delivery_checks: HashMap<Rc<str>, std::sync::Arc<std::sync::OnceLock<bool>>>,
     animation_errors: HashMap<String, String>,
     animation_clips: HashMap<String, Rc<animation_clip::Clip>>,
     local_curves: HashMap<String, Rc<crate::rust_host::curves::CurvePreview>>,

@@ -145,13 +145,19 @@ impl Batch {
     }
 }
 
-fn start(lua: &Lua, ctx: &WorldRef, uri: &str, source: Source) -> mlua::Result<()> {
+/// Start loading `uri`. True when nothing local can tell and Roblox's asset
+/// delivery should be asked (an image or mesh a real client downloads).
+fn start(lua: &Lua, ctx: &WorldRef, uri: &str, source: Source) -> mlua::Result<bool> {
     if matches!(
         status::get(lua, ctx, uri),
         Status::Loading | Status::Success
     ) {
-        return Ok(());
+        return Ok(false);
     }
+    if lua.app_data_ref::<Store>().is_some_and(|store| store.delivery_checks.contains_key(uri)) {
+        return Ok(false);
+    }
+    let deliverable = matches!(source, Source::Image | Source::Mesh | Source::Unknown);
     use world::world_snapshot_meta::AssetKind;
     let kind = match source {
         Source::Image => AssetKind::Image,
@@ -168,7 +174,7 @@ fn start(lua: &Lua, ctx: &WorldRef, uri: &str, source: Source) -> mlua::Result<(
         Source::Animation | Source::Player => {
             if request_animation(&mut ensure_store(lua), ctx, uri) {
                 status::publish(lua, ctx, uri, Status::Loading)?;
-                return Ok(());
+                return Ok(false);
             }
             false
         }
@@ -194,7 +200,13 @@ fn start(lua: &Lua, ctx: &WorldRef, uri: &str, source: Source) -> mlua::Result<(
         status::get(lua, ctx, uri),
         Status::Loading | Status::Success | Status::TimedOut
     ) {
-        return Ok(());
+        return Ok(false);
+    }
+    if !ok && deliverable && !uri.starts_with("rbxasset://workspace/")
+        && lua.app_data_ref::<std::sync::Arc<dyn crate::animation_assets::AnimationBackend>>()
+            .is_some_and(|backend| backend.checks_delivery())
+    {
+        return Ok(true);
     }
     let result = if ok { Status::Success } else { Status::Failure };
     let mut store = ensure_store(lua);
@@ -203,7 +215,45 @@ fn start(lua: &Lua, ctx: &WorldRef, uri: &str, source: Source) -> mlua::Result<(
         status: result, kind, revision, sound_decode_failed: false,
     });
     drop(store);
-    status::publish(lua, ctx, uri, result)
+    status::publish(lua, ctx, uri, result)?;
+    Ok(false)
+}
+
+/// Ask Roblox's asset delivery about `uris` on a worker (one batch request
+/// per 100, the real client's endpoint); each reads as Loading until then.
+fn check_delivery(lua: &Lua, ctx: &WorldRef, uris: Vec<String>) -> mlua::Result<()> {
+    let Some(backend) = lua
+        .app_data_ref::<std::sync::Arc<dyn crate::animation_assets::AnimationBackend>>()
+        .map(|b| b.clone())
+    else {
+        return Ok(());
+    };
+    let slots: Vec<std::sync::Arc<std::sync::OnceLock<bool>>> = {
+        let mut store = ensure_store(lua);
+        if store.delivery_checks.len() + uris.len() > 16_384 {
+            store.delivery_checks.retain(|_, slot| slot.get().is_none());
+        }
+        uris.iter()
+            .map(|uri| {
+                let slot = std::sync::Arc::new(std::sync::OnceLock::new());
+                store.delivery_checks.insert(uri.as_str().into(), slot.clone());
+                slot
+            })
+            .collect()
+    };
+    for uri in &uris {
+        status::publish(lua, ctx, uri, Status::Loading)?;
+    }
+    std::thread::Builder::new()
+        .name("rove-preload-check".into())
+        .spawn(move || {
+            let answers = backend.deliverable(&uris);
+            for (slot, answer) in slots.iter().zip(answers) {
+                let _ = slot.set(answer.unwrap_or(false));
+            }
+        })
+        .map_err(|_| err("could not start a content request"))?;
+    Ok(())
 }
 
 pub(super) fn cache_result(preloaded: &mut HashMap<Rc<str>, status::Cached>,
@@ -247,8 +297,15 @@ pub(crate) fn getter(lua: &Lua, ctx: &WorldRef, _: &str, key: &str) -> mlua::Res
             // Keep terminal statuses with this batch until its first pass.
             let completed = lua.create_table()?;
             let mut only_animations = true;
+            let mut ask: Vec<String> = Vec::new();
             for (i, (uri, source)) in batch.rows.into_iter().enumerate() {
-                start(lua, &ctx, &uri, source)?;
+                if start(lua, &ctx, &uri, source)? {
+                    // Asked of asset delivery below: Loading until it answers.
+                    ask.push(uri.clone());
+                    only_animations = false;
+                    list.raw_set(i + 1, uri)?;
+                    continue;
+                }
                 let result = status::get(lua, &ctx, &uri);
                 if result != Status::Loading {
                     completed.raw_set(i + 1, result.value(lua)?)?;
@@ -259,6 +316,9 @@ pub(crate) fn getter(lua: &Lua, ctx: &WorldRef, _: &str, key: &str) -> mlua::Res
                         .is_some_and(|s| s.animation_requested.contains(&uri));
                 }
                 list.raw_set(i + 1, uri)?;
+            }
+            if !ask.is_empty() {
+                check_delivery(lua, &ctx, ask)?;
             }
             Ok((list, completed, only_animations))
         })?;
@@ -284,7 +344,6 @@ pub(crate) fn getter(lua: &Lua, ctx: &WorldRef, _: &str, key: &str) -> mlua::Res
                             else
                                 if status == states.Loading then status = states.TimedOut end
                                 if status == states.None then status = states.Failure end
-                                if status ~= states.Success and warn then warn("Could not preload asset: "..status.Name) end
                                 if callback then
                                     local ok, reason = pcall(callback,uri,status)
                                     if not ok and warn then warn(reason) end
