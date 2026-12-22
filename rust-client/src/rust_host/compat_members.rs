@@ -944,7 +944,7 @@ pub(super) fn client_default(class: &str, key: &str) -> Option<Json> {
 fn applied_description(lua: &Lua, ctx: &WorldRef, id: &str, _args: MultiValue) -> mlua::Result<MultiValue> {
     let humanoid = world::instance(lua, ctx, id)?;
     let copy: Value = lua
-        .load("local h = ... local d = h:FindFirstChildOfClass('HumanoidDescription') return d and d:Clone() or Instance.new('HumanoidDescription')")
+        .load("local h = ... local d = h:FindFirstChildOfClass('HumanoidDescription') return d and d:Clone() or Instance.new('HumanoidDescription')").set_name("=[C]")
         .call(humanoid)?;
     Ok(MultiValue::from_vec(vec![copy]))
 }

@@ -480,7 +480,7 @@ fn async_method(lua: &Lua, ctx: &WorldRef, _: &str, name: &str) -> Result<Option
             return parts
         end
     end"#,
-        )
+        ).set_name("=[C]")
         .eval::<mlua::Function>()?;
     let f = factory.call::<mlua::Function>(run)?;
     lua.set_named_registry_value(&key, &f)?;

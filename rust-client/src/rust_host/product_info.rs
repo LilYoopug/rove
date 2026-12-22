@@ -76,10 +76,17 @@ pub(in crate::rust_host) fn validate_target(row: &Json, kind: &str, id: i64) -> 
         "Subscription" => ("SubscriptionId", "subscriptionId"),
         _ => return Err(invalid()),
     };
+    // A developer product's TargetId is Roblox's internal developer-product id
+    // (1648407160 has TargetId 31354432), not the ProductId a script asks for.
+    let checked: &[&str] = if kind == "Product" {
+        &[target, alias]
+    } else {
+        &[target, alias, "TargetId", "targetId"]
+    };
     if id <= 0
         || id > 9_007_199_254_740_991
         || page_field(row, "InfoType", "infoType").is_some_and(|v| v != kind)
-        || [target, alias, "TargetId", "targetId"].iter().any(|&field| {
+        || checked.iter().any(|&field| {
             row.get(field)
                 .is_some_and(|_| positive(row, field) != Some(id))
         })
@@ -113,7 +120,10 @@ fn public_info(lua: &Lua, row: &Json, kind: &str, id: i64) -> mlua::Result<Table
     let out = lua.create_table()?;
     out.raw_set("Name", product_name(row).and_then(Json::as_str).ok_or_else(invalid)?)?;
     out.raw_set(target, id)?;
-    out.raw_set("TargetId", id)?;
+    let reported_target = (kind == "Product")
+        .then(|| positive(row, "TargetId").or_else(|| positive(row, "targetId")))
+        .flatten();
+    out.raw_set("TargetId", reported_target.unwrap_or(id))?;
     if let Some(description) = page_field(row, "Description", "description").and_then(Json::as_str) {
         out.raw_set("Description", description)?;
     }

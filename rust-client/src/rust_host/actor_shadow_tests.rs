@@ -1534,7 +1534,7 @@ fn actor_property_journal_keeps_unrelated_snapshot_changes_and_touch_teardown() 
     let rows = actor_journal(&root);
     assert_eq!(rows.len(), 2);
     world::sync_actor_fork_with_lua(&alua, &actor, &root, &rows).unwrap();
-    alua.load("assert(not workspace.Part.CanTouch and not touch.Connected, 'stale listener')").exec().unwrap();
+    alua.load("assert(not workspace.Part.CanTouch and touch.Connected, 'listener dropped')").exec().unwrap();
     world::sync_actor_fork_with_lua(&alua, &actor, &root, &[]).unwrap();
     let queue = alua.app_data_ref::<scheduler::SchedulerRef>().unwrap().clone();
     let step = scheduler::step(&alua, &queue, Instant::now(), Duration::from_secs(1));

@@ -16118,22 +16118,22 @@ mod tests {
             assert(#p:GetChildren() == 2)
             ending:Disconnect()
             assert(first.Parent == p)
+            -- Roblox: CanTouch only gates touches; listeners and their
+            -- TouchInterest stay, and new listeners share it.
             p.CanTouch = false
-            assert(first.Parent == nil and not begin.Connected and decoy.Parent == p)
-            assert(not pcall(function() saved:Connect(function() end) end))
-            assert(#p:GetChildren() == 1)
+            assert(first.Parent == p and begin.Connected and decoy.Parent == p)
+            assert(pcall(function() saved:Connect(function() end) end))
+            assert(#p:GetChildren() == 2)
             p.CanTouch = true
-            assert(#p:GetChildren() == 1)
             p.Touched:Connect(function() end)
-            local second = p:FindFirstChildOfClass("TouchTransmitter")
-            assert(second and second ~= first and #p:GetChildren() == 2)
+            assert(p:FindFirstChildOfClass("TouchTransmitter") == first and #p:GetChildren() == 2)
         "#).exec().unwrap();
         pump_frames(&lua, &ctx, &sched, 2, 0.01);
-        lua.load("assert(added == 2 and removed == 1)").exec().unwrap();
+        lua.load("assert(added == 1 and removed == 0, added .. ' ' .. removed)").exec().unwrap();
     }
 
     #[test]
-    fn disabling_touch_disconnects_only_that_part_and_resets_overlap() {
+    fn disabling_touch_keeps_listeners_and_resets_overlap() {
         let (lua, ctx, sched) = setup_world(Vec::new());
         lua.load(r#"
             workspace.Gravity = 0
@@ -16146,19 +16146,18 @@ mod tests {
             other = probe.Touched:Connect(function() hits += 1 end)
             saved = sensor.Touched
             a = saved:Connect(function() end)
-            b = sensor.TouchEnded:Once(function() error("stale callback") end)
+            ended = 0
+            b = sensor.TouchEnded:Once(function() ended += 1 end)
             changes = sensor:GetPropertyChangedSignal("CanTouch"):Connect(function() end)
             workspace:StepPhysics(.01)
             assert(#probe:GetTouchingParts() == 1)
             sensor.CanTouch = false
-            assert(not a.Connected and not b.Connected, "listeners survived")
-            assert(changes.Connected and other.Connected)
-            assert(not pcall(function() saved:Connect(function() end) end))
-            assert(not pcall(function() sensor.TouchEnded:Once(function() end) end))
-            assert(not coroutine.resume(coroutine.create(function() saved:Wait() end)))
+            -- Roblox (0.751 has no "cannot connect" for CanTouch): listeners stay
+            -- connected and new ones are allowed; the overlap ends.
+            assert(a.Connected and changes.Connected and other.Connected, "listeners dropped")
+            assert(pcall(function() sensor.TouchEnded:Once(function() end) end))
             assert(#probe:GetTouchingParts() == 0)
             sensor.CanTouch = true
-            a = saved:Connect(function() end)
             workspace:StepPhysics(.01)
             assert(a.Connected and #probe:GetTouchingParts() == 1)
         "#).exec().unwrap();
@@ -16171,7 +16170,7 @@ mod tests {
             ]
         }), None).unwrap();
         lua.load(r#"
-            assert(sensor.CanTouch and not a.Connected and changes.Connected)
+            assert(sensor.CanTouch and a.Connected and changes.Connected)
             assert(#probe:GetTouchingParts() == 0)
             workspace:StepPhysics(.01)
         "#).exec().unwrap();

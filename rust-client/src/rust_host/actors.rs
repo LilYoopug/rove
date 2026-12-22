@@ -1361,7 +1361,7 @@ impl ActorVm {
         )?;
         super::lifecycle::set_actor_id(&lua, Some(actor_id.to_owned()))?;
         let has_connections_fn: Function = lua
-            .load("return function(signal) return #signal:GetConnections() > 0 end")
+            .load("return function(signal) return #signal:GetConnections() > 0 end").set_name("=[C]")
             .eval()?;
         let started = Instant::now();
         Ok(Self {

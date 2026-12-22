@@ -4397,7 +4397,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
             if result == Enum.ContextActionResult.Sink then return end
         end
     end"#,
-        )
+        ).set_name("=[C]")
         .eval()?;
     lua.set_app_data(ContextDispatcher(dispatcher));
     for (key, func) in [

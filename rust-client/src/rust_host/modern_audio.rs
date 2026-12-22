@@ -764,7 +764,7 @@ fn waveform(lua: &Lua, ctx: &WorldRef, _: &str) -> mlua::Result<Option<Value>> {
             end
         end
     end"#,
-        )
+        ).set_name("=[C]")
         .eval::<Function>()?;
     let f = factory.call::<Function>(begin)?;
     lua.set_named_registry_value(KEY, &f)?;

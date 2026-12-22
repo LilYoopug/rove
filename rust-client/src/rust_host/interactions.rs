@@ -573,7 +573,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> Result<()> {
             end
         end
     "#,
-        )
+        ).set_name("=[C]")
         .eval()?;
     let fire_prompt = wrapper.call::<mlua::Function>((begin, finish))?;
     super::closures::mark_executor_closure(lua, &fire_prompt)?;

@@ -4993,7 +4993,7 @@ impl UserData for InstanceRefValue {
                          if not coroutine.isyieldable() then error('waiting for an unresolved InstanceHandle requires a scheduled yieldable thread', 2) end\n\
                          return coroutine.yield()\n\
                          end end",
-                    ).eval()?;
+                    ).set_name("=[C]").eval()?;
                     Ok(Value::Function(wrapper.call::<mlua::Function>(register)?))
                 }
                 _ => Err(mlua::Error::RuntimeError("unknown InstanceHandle member".into())),
@@ -5139,7 +5139,7 @@ fn begin_instance_wait(
             timeout_instance_handle_waiter(lua, token)?;
             Ok(())
         })?;
-        let runner: mlua::Function = lua.load("return function(seconds, callback) local remaining=seconds; while remaining>86400 do task.wait(86400); remaining=remaining-86400 end; if remaining>0 then task.wait(remaining) end; callback() end").eval()?;
+        let runner: mlua::Function = lua.load("return function(seconds, callback) local remaining=seconds; while remaining>86400 do task.wait(86400); remaining=remaining-86400 end; if remaining>0 then task.wait(remaining) end; callback() end").set_name("=[C]").eval()?;
         let args = MultiValue::from_vec(vec![Value::Number(seconds), Value::Function(callback)]);
         Some(super::scheduler::enqueue(lua, runner, args)?)
     } else {
@@ -5332,7 +5332,7 @@ fn child_wait_function(lua: &Lua) -> mlua::Result<mlua::Function> {
             end
         end
     "#,
-        )
+        ).set_name("=[C]")
         .eval()?;
     let function = wrapper.call::<mlua::Function>(register)?;
     // Native and named, like Roblox's (debug.info is "[C]", setfenv fails),
@@ -7292,14 +7292,8 @@ pub(crate) fn emit_property_changed_value(
     {
         super::frame_phases::local_physics::disable_touches(lua, ctx, id);
         super::frame_phases::character_touch::disable_touches(lua, ctx, id);
-        super::signals::disable_touches(lua, ctx, id)?;
-        let transmitter = ctx.borrow().first_child_of_class(id, "TouchTransmitter");
-        if let Some(child) = transmitter {
-            // A received transmitter belongs to the server's hierarchy.
-            if ctx.borrow().nodes.server_owned(&child) == Some(false) {
-                destroy_instance(lua, ctx, &child)?;
-            }
-        }
+        // Script connections and their TouchInterest stay: touches resume
+        // once CanTouch is back on.
     }
     if matches!(key, "Playing" | "Video" | "VideoContent")
         && ctx.borrow().nodes.class_name(id) == Some("VideoFrame")
@@ -8222,9 +8216,9 @@ pub(crate) fn watch_property_signal(
     key: &str,
 ) -> mlua::Result<()> {
     if matches!(key, "Touched" | "TouchEnded") && is_a(ctx, id, "BasePart") {
-        if get_property(ctx, id, "CanTouch").is_ok_and(|v| v.as_bool() == Some(false)) {
-            return Err(mlua::Error::RuntimeError(format!("Cannot connect {key} when CanTouch is false")));
-        }
+        // Roblox lets a script connect Touched on a CanTouch=false part (Brookhaven
+        // and Jailbreak do on every join); the events just don't fire while it is
+        // off. Throwing here broke those games' scripts.
         // Both events share one child. Give it its public name before
         // publishing ChildAdded, without exposing an Instance.new constructor.
         if ctx.borrow().nodes.is_live(id)
@@ -12157,7 +12151,7 @@ fn empty_string(lua: &Lua, _: &WorldRef, _: &str, _: MultiValue) -> mlua::Result
 fn uis_string_for_keycode(lua: &Lua, _: &WorldRef, _: &str, args: MultiValue) -> mlua::Result<MultiValue> {
     let key = args.into_iter().next().unwrap_or(Value::Nil);
     let name: String = lua
-        .load("local k = ... return typeof(k) == 'EnumItem' and k.EnumType == Enum.KeyCode and k.Name or ''")
+        .load("local k = ... return typeof(k) == 'EnumItem' and k.EnumType == Enum.KeyCode and k.Name or ''").set_name("=[C]")
         .call(key)?;
     const DIGITS: [&str; 10] = ["Zero", "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine"];
     let text = if name.len() == 1 && name.chars().all(|c| c.is_ascii_uppercase()) {

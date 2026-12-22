@@ -891,7 +891,7 @@ fn normalize_lua_errors(lua: &Lua, function: Function) -> Result<Function> {
             if not result[1] then error(tostring(result[2]), 2) end\n\
             return table.unpack(result, 2, result.n)\n\
         end end",
-        )
+        ).set_name("=[C]")
         .eval()?;
     factory.call(function)
 }
@@ -905,7 +905,7 @@ fn normalize_executor_lua_errors(lua: &Lua, function: Function) -> Result<Functi
             if not result[1] then error(tostring(result[2]), 2) end\n\
             return table.unpack(result, 2, result.n)\n\
         end end",
-        )
+        ).set_name("=[C]")
         .into_function()?;
     super::closures::mark_executor_closure(lua, &chunk)?;
     let factory: Function = chunk.call(())?;
@@ -1225,26 +1225,6 @@ pub fn cleanup_owner(lua: &Lua, owner: &str) -> Result<usize> {
         hub.maybe_shrink_signals();
     }
     Ok(removed)
-}
-
-pub(super) fn disable_touches(lua: &Lua, ctx: &WorldRef, id: &str) -> Result<()> {
-    let Some(hub) = lua.app_data_ref::<SignalHubRef>() else { return Ok(()) };
-    let mut waiters = Vec::new();
-    {
-        let mut state = hub.borrow_mut();
-        for name in ["Touched", "TouchEnded"] {
-            let key = SignalKeyRef(world_key(ctx), id, name);
-            if let Some(records) = state.signals.get(&key) {
-                for record in records {
-                    if let Some(gate) = &record.gate { gate.set(false); }
-                    if let Some(thread) = &record.waiter { waiters.push(thread.clone()); }
-                }
-                state.remove_signal(key);
-            }
-        }
-    }
-    drop(hub);
-    release_waiters(lua, waiters).map(|_| ())
 }
 
 /// Drop an instance's callbacks and wake parked Wait coroutines with an empty

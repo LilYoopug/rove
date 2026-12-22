@@ -1528,7 +1528,7 @@ fn sync_tool_equip_parent(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<(
     }
     if let Some(new_c) = &new_char {
         let mouse = if is_local_player_character(ctx, new_c) {
-            lua.load("local p = game:GetService('Players').LocalPlayer return p and p:GetMouse()")
+            lua.load("local p = game:GetService('Players').LocalPlayer return p and p:GetMouse()").set_name("=[C]")
                 .eval::<Value>()
                 .unwrap_or(Value::Nil)
         } else {

@@ -822,7 +822,7 @@ fn evaluator(lua: &Lua, ctx: &world::WorldRef, _: &str, _: &str) -> mlua::Result
                     return force, torque, center
                 end
             end"#,
-        )
+        ).set_name("=[C]")
         .eval::<mlua::Function>()?;
     let f = factory.call::<mlua::Function>(sample)?;
     lua.set_named_registry_value(KEY, &f)?;

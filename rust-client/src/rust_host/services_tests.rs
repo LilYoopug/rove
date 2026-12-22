@@ -1882,7 +1882,7 @@ fn local_policy_accepts_wire_fields_and_rejects_conflicting_decisions() {
         "isContentSharingAllowed":false, "isPhotoToAvatarAllowed":true,
         "isEligibleToPurchaseCommerceProduct":false, "isEligibleToPurchaseSubscription":false,
         "isEndlessContentLoadAllowed":true, "isEndlessContentAutoplayAllowed":false,
-        "AllowedExternalLinkReferences":["ignored"], "internal":"not for scripts"
+        "AllowedExternalLinkReferences":["Discord"], "internal":"not for scripts"
     });
     world.borrow_mut().snapshot["client_api"]["playerPolicy"]["42"] = policy.clone();
     lua.load(r#"
@@ -1893,7 +1893,7 @@ fn local_policy_accepts_wire_fields_and_rejects_conflicting_decisions() {
         assert(info.ArePaidRandomItemsRestricted and info.AreAdsAllowed==false)
         assert(info.IsEndlessContentLoadAllowed and not info.IsEndlessContentAutoplayAllowed)
         assert(info.internal==nil and info.userId==nil and info.areAdsAllowed==nil)
-        assert(#info.AllowedExternalLinkReferences==0)
+        assert(#info.AllowedExternalLinkReferences==1 and info.AllowedExternalLinkReferences[1]=="Discord")
     "#).exec().unwrap();
     for (key,value) in [
         ("ArePaidRandomItemsRestricted",json!(false)), ("AreAdsAllowed",json!(true)),

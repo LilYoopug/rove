@@ -210,7 +210,7 @@ fn getter(lua: &Lua, ctx: &WorldRef, id: &str, class: &str, evaluator: bool) -> 
                 return result
             end
         end
-    "#).eval()?;
+    "#).set_name("=[C]").eval()?;
     Ok(Some(Value::Function(
         factory.call::<mlua::Function>(begin)?,
     )))

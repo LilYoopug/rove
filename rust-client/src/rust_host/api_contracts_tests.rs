@@ -2998,7 +2998,7 @@ fn marketplace_pages_use_display_names_without_overriding_explicit_masks() -> Re
         "developerProducts":{"301":[10,11,12,{"ProductId":13,"DisplayName":"Fresh"}]},
         "productInfo":{"Product":{
             "10":{"displayName":"Coins","priceInRobux":0},
-            "11":{"DisplayName":"Wrong","targetId":12},
+            "11":{"DisplayName":"Wrong","productId":12},
             "12":{"DisplayName":"Foreign","universeId":302},
             "13":{"Name":"Old","priceInRobux":7}
         }}
@@ -3054,6 +3054,10 @@ fn marketplace_public_ids_are_scoped_by_kind_and_experience() -> Result<()> {
                     json!({"ProductId":43,"Name":"Wrong game","UniverseId":302}),
                 "https://apis.roblox.com/developer-products/v1/developer-products/44/details" =>
                     json!({"ProductId":43,"TargetId":44,"Name":"Wrong product","UniverseId":301}),
+                // Live shape: a developer product's TargetId is its internal id.
+                "https://apis.roblox.com/developer-products/v1/developer-products/1648407160/details" =>
+                    json!({"TargetId":31354432,"ProductType":"Developer Product","AssetId":0,
+                        "ProductId":1648407160,"Name":"Starter Pack!","UniverseId":301,"PriceInRobux":79}),
                 _ => return Err("unexpected request".into()),
             })
         }
@@ -3074,6 +3078,9 @@ fn marketplace_public_ids_are_scoped_by_kind_and_experience() -> Result<()> {
             assert(not pcall(m.GetProductInfo,m,43,t.GamePass))
             assert(not pcall(m.GetProductInfo,m,43,t.Product))
             assert(not pcall(m.GetProductInfo,m,44,t.Product))
+            local pack=m:GetProductInfo(1648407160,t.Product)
+            assert(pack.Name=="Starter Pack!" and pack.ProductId==1648407160, "dev product")
+            assert(pack.TargetId==31354432 and pack.PriceInRobux==79 and pack.AssetId==0, tostring(pack.TargetId))
             done=true
         end)
     "#).exec()?;
@@ -3745,4 +3752,50 @@ fn wireframe_preview_retains_draw_style_and_follows_its_adornee() -> Result<()> 
         w:Clear()
         assert(shot()(520,300)~=red)
     "#).exec()
+}
+
+#[test]
+fn policy_service_asks_the_session_for_the_local_players_policy() -> Result<()> {
+    use crate::rust_host::client_data::{set_award_reader, BadgeAwardReader};
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+    struct Session(AtomicUsize);
+    impl BadgeAwardReader for Session {
+        fn read(&self, _: i64, _: &[i64]) -> std::result::Result<serde_json::Value, ()> { Err(()) }
+        fn player_policy(&self, user: i64) -> std::result::Result<serde_json::Value, ()> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            if user != 19 { return Err(()); }
+            // The 0.751 client's player-policy-client reply, verbatim shape.
+            Ok(json!({"isSubjectToChinaPolicies":false,"arePaidRandomItemsRestricted":false,
+                "isPaidItemTradingAllowed":true,"areAdsAllowed":true,"allowedExternalLinkReferences":["Discord"],
+                "isEligibleToPurchaseSubscription":true,"isEligibleToPurchaseCommerceProduct":false,
+                "isContentSharingAllowed":true,"isPhotoToAvatarAllowed":false,"isEndlessContentLoadAllowed":true,
+                "isEndlessContentAutoplayAllowed":true,"isThirdPartyAccountLinkingAllowed":true}))
+        }
+    }
+    let (lua,w) = setup()?;
+    world::set_engine_property(&w, "player", "UserId", json!(19), None)?;
+    let s = scheduler_for(&lua)?;
+    let session = Arc::new(Session(AtomicUsize::new(0)));
+    set_award_reader(&lua,Some(session.clone()));
+    lua.load(r#"
+        task.spawn(function()
+            local policy=game:GetService("PolicyService")
+            info=policy:GetPolicyInfoForPlayerAsync(game.Players.LocalPlayer)
+            again=policy:GetPolicyInfoForPlayerAsync(game.Players.LocalPlayer)
+        end)
+    "#).exec()?;
+    for _ in 0..200 {
+        tick(&lua,&s);
+        if lua.load("return again~=nil").eval::<bool>()? { break; }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    lua.load(r#"
+        assert(info.AreAdsAllowed==true and info.IsPaidItemTradingAllowed==true)
+        assert(info.IsEligibleToPurchaseCommerceProduct==false and info.IsSubjectToChinaPolicies==false)
+        assert(info.AllowedExternalLinkReferences[1]=="Discord")
+        assert(info.isThirdPartyAccountLinkingAllowed==nil and info.areAdsAllowed==nil)
+        assert(again~=info and again.AreAdsAllowed==true)
+    "#).exec()?;
+    assert_eq!(session.0.load(Ordering::Relaxed),1, "the reply is cached for the session");
+    Ok(())
 }

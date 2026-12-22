@@ -120,7 +120,6 @@ struct Lifecycle {
     bootstrap_errors: Vec<String>,
     lifecycle_revision: u64,
     reconcile_stamp: Option<ReconcileStamp>,
-    has_deferred_starts: bool,
     cached_status: Option<Json>,
     #[cfg(test)]
     reconcile_scan_count: usize,
@@ -1698,7 +1697,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> Result<()> {
                     }
                     Ok(())
                 })?;
-                let runner: Function = lua.load("return function(run, done) local result=table.pack(pcall(run)); done(table.unpack(result,1,result.n)) end").eval()?;
+                let runner: Function = lua.load("return function(run, done) local result=table.pack(pcall(run)); done(table.unpack(result,1,result.n)) end").set_name("=[C]").eval()?;
                 let mut args = MultiValue::new();
                 args.push_back(Value::Function(function));
                 args.push_back(Value::Function(done));
@@ -2415,7 +2414,6 @@ fn reconcile_scripts(lua: &Lua, ctx: &WorldRef) -> Result<Rc<RefCell<Lifecycle>>
             && guard.actor_id.is_none()
             && player_str.is_some();
         let fast = !needs_templates
-            && !guard.has_deferred_starts
             && guard.reconcile_stamp.as_ref().is_some_and(|stamp| {
                 stamp.world_ptr == Rc::as_ptr(ctx) as usize
                     && (guard.actor_id.is_none()
@@ -2488,14 +2486,12 @@ fn reconcile_scripts(lua: &Lua, ctx: &WorldRef) -> Result<Rc<RefCell<Lifecycle>>
             || world.nodes.first_live_id_of_class("LocalScript").is_some()
             || world.nodes.first_live_id_of_class("Script").is_some()
     };
-    let mut deferred_starts = false;
     if has_any_scripts {
         // Same table-ordered IDs as a matching_class scan, cached between pumps.
         // The node map keeps each class's ids current, so no world scan per pump (the
         // ordered list was rebuilt whenever a script was created). Sorted for a stable order.
         let mut script_ids: Vec<String> = ctx.borrow().nodes.class_ids_unordered(&["Script", "LocalScript"]);
         script_ids.sort_unstable();
-        let mut starts = 0usize;
         let mut ancestors = AncestorMemo::default();
         // Scripts destroyed or disabled in this pass.
         let mut ended_scripts: Vec<String> = Vec::new();
@@ -2603,10 +2599,6 @@ fn reconcile_scripts(lua: &Lua, ctx: &WorldRef) -> Result<Rc<RefCell<Lifecycle>>
             }
             let already_active = state.borrow().scripts.get(&id).is_some_and(|e| e.active);
             if should_run && !disabled && !already_active {
-                if starts >= 8 {
-                    deferred_starts = true;
-                    continue;
-                }
                 let instance = world::instance(lua, ctx, &id)?;
                 match compile_for_instance(lua, ctx, &id, instance, &state) {
                     Ok((function, environment)) => {
@@ -2641,7 +2633,6 @@ fn reconcile_scripts(lua: &Lua, ctx: &WorldRef) -> Result<Rc<RefCell<Lifecycle>>
                             },
                         );
                         guard.invalidate_status();
-                        starts += 1;
                     }
                     Err(error) => {
                         let mut text = error.to_string();
@@ -2690,9 +2681,6 @@ fn reconcile_scripts(lua: &Lua, ctx: &WorldRef) -> Result<Rc<RefCell<Lifecycle>>
                         if let Some(message) = load_failure {
                             super::source_helpers::log_load_error(lua, &message)?;
                         }
-                        if !unavailable {
-                            starts += 1;
-                        }
                     }
                 }
             }
@@ -2713,7 +2701,6 @@ fn reconcile_scripts(lua: &Lua, ctx: &WorldRef) -> Result<Rc<RefCell<Lifecycle>>
         let final_character = current_character_for_player(&world, final_player.as_deref());
         let mut guard = state.borrow_mut();
         refresh_running_script_statuses(&mut guard);
-        guard.has_deferred_starts = deferred_starts;
         guard.reconcile_stamp = Some(ReconcileStamp {
             world_ptr: Rc::as_ptr(ctx) as usize,
             sequence: world.sequence,

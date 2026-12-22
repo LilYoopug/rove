@@ -121,12 +121,14 @@ impl Reference {
                 || url.password().is_some()
                 || url.port().is_some()
                 || url.fragment().is_some()
-                || !matches!(url.path(), "/asset" | "/asset/")
+                // Old places spell it http://www.roblox.com/Asset?ID=...
+                // (Jailbreak still does); Roblox matches both case-blind.
+                || !matches!(url.path().to_ascii_lowercase().as_str(), "/asset" | "/asset/")
             {
                 return Err(AssetError::InvalidReference);
             }
             let query = url.query_pairs().collect::<Vec<_>>();
-            if query.len() != 1 || query[0].0 != "id" {
+            if query.len() != 1 || !query[0].0.eq_ignore_ascii_case("id") {
                 return Err(AssetError::InvalidReference);
             }
             query[0].1.to_string()
@@ -234,6 +236,17 @@ impl AnimationAssetBackend {
             .send_request("badges.roblox.com", &path, "GET", None, false, &[]).map_err(|_| ())?;
         if reply.challenge_present || reply.http_status != 200 { return Err(()); }
         reply.data.ok_or(())
+    }
+
+    /// GET apis.roblox.com/player-policy-service/v1/player-policy-client with
+    /// the session's account, the request the 0.751 client makes for
+    /// PolicyService.
+    pub(crate) fn player_policy(&self) -> Result<serde_json::Value, ()> {
+        let reply = self.account.as_ref().ok_or(())?
+            .send_request("apis.roblox.com", "/player-policy-service/v1/player-policy-client", "GET", None, false, &[])
+            .map_err(|_| ())?;
+        if reply.challenge_present || reply.http_status != 200 { return Err(()); }
+        reply.data.filter(serde_json::Value::is_object).ok_or(())
     }
 
     pub fn local(content_root: Option<PathBuf>) -> Self {

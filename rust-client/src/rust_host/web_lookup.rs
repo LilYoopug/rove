@@ -54,6 +54,7 @@ pub(crate) enum Request {
     GamePass(i64, i64),
     ItemOwnership(i64, &'static str, i64),
     BadgeAwards(u64, i64, Vec<i64>),
+    PlayerPolicy(u64, i64),
     Friends(i64),
     FriendIds(i64),
     Thumbnail(i64, String),
@@ -76,6 +77,7 @@ impl Request {
             Request::BadgeInfo(_) => "https://badges.roblox.com/v1/badges",
             Request::GamePass(..) | Request::ItemOwnership(..) => "https://inventory.roblox.com/v1/users",
             Request::BadgeAwards(..) => "host:badge-awards",
+            Request::PlayerPolicy(..) => "host:player-policy",
             Request::Friends(_) | Request::FriendIds(_) => "host:friends",
         }
     }
@@ -100,7 +102,7 @@ impl Fetch for Https {
         }
         let result = match request {
             Request::GamePass(..) | Request::ItemOwnership(..) => return Err("unexpanded lookup".into()),
-            Request::Outfit(..) | Request::Avatar(..) | Request::FriendIds(_) | Request::Friends(_) | Request::Users(_) | Request::GroupRoles(_) | Request::GroupInfo(_) | Request::BadgeInfo(_) | Request::BadgeAwards(..) | Request::Thumbnail(..) =>
+            Request::Outfit(..) | Request::Avatar(..) | Request::FriendIds(_) | Request::Friends(_) | Request::Users(_) | Request::GroupRoles(_) | Request::GroupInfo(_) | Request::BadgeInfo(_) | Request::BadgeAwards(..) | Request::PlayerPolicy(..) | Request::Thumbnail(..) =>
                 return Err("unexpanded lookup".into()),
             Request::Get(url) => self.0.get(url).set("Accept", "application/json").call(),
             Request::PostJson(url, body) => self
@@ -463,7 +465,11 @@ fn begin(lua: &Lua, start: Start, can_wait: bool, revision: LookupRevision) -> m
         s.in_flight.remove(&request);
         s.detached.retain(|slot| slot.upgrade().is_some_and(|reply| reply.get().is_none()));
         if s.in_flight.len() + s.detached.len() >= MAX_IN_FLIGHT {
-            return Err(err("too many Roblox web requests at once; try again shortly"));
+            // Busy: the caller waits its turn (no token), as a Roblox client's
+            // queued web call just takes longer. Throwing here broke product,
+            // game pass and avatar lookups in big games (Pet Simulator 99 sent
+            // ~20 at once) with an error Roblox never raises.
+            return Ok(MultiValue::from_vec(vec![Value::Boolean(false), Value::Nil]));
         }
         let slot: Slot = Arc::new(OnceLock::new());
         let fetch = s.fetch.clone();
@@ -472,7 +478,7 @@ fn begin(lua: &Lua, start: Start, can_wait: bool, revision: LookupRevision) -> m
         let friends = if matches!(request, Request::Friends(_) | Request::FriendIds(_)) {
             lua.app_data_ref::<SessionFriends>().map(|s| s.clone())
         } else { None };
-        let reader = if matches!(request, Request::BadgeAwards(..)) {
+        let reader = if matches!(request, Request::BadgeAwards(..) | Request::PlayerPolicy(..)) {
             super::client_data::award_reader(lua)
         } else { None };
         std::thread::Builder::new()
@@ -484,6 +490,11 @@ fn begin(lua: &Lua, start: Start, can_wait: bool, revision: LookupRevision) -> m
                     Request::BadgeAwards(generation, user, ids) => match reader {
                         Some((current, reader)) if current == *generation => fetch_awards(reader.as_ref(), *user, ids),
                         _ => Err("Badge reader disconnected".into()),
+                    },
+                    Request::PlayerPolicy(generation, user) => match reader {
+                        Some((current, reader)) if current == *generation => reader.player_policy(*user)
+                            .map_err(|_| "Player policy unavailable".to_string()),
+                        _ => Err("Player policy unavailable".into()),
                     },
                     _ => fetch_request(fetch.as_ref(), &thread_request),
                 };
@@ -607,7 +618,9 @@ mod deadline_tests {
             poll(&lua, token, (0,0))?;
         }
         let retry = avatar_request(1);
-        assert!(begin(&lua, start(&retry), true, (0,0)).is_err());
+        // Over the cap the caller gets no token and waits its turn.
+        let busy = begin(&lua, start(&retry), true, (0,0))?;
+        assert!(matches!(busy.get(0), Some(Value::Boolean(false))) && matches!(busy.get(1), Some(Value::Nil)));
         workers[0].set(Ok(Arc::new(Json::Null))).unwrap();
         begin(&lua, start(&retry), true, (0,0))?;
         assert_eq!(state.borrow().detached.len(), MAX_IN_FLIGHT - 1);
@@ -736,6 +749,15 @@ const DRIVER: &str = r#"
             local results = table.pack(start(coroutine.isyieldable() and task ~= nil, ...))
             if results[1] then return table.unpack(results, 2, results.n) end
             local token = results[2]
+            local waited = 0
+            while token == nil do
+                -- Every request slot is busy: wait a frame and ask again.
+                waited += task.wait()
+                if waited > 15 then error(name .. ": Roblox did not answer in time", 2) end
+                results = table.pack(start(true, ...))
+                if results[1] then return table.unpack(results, 2, results.n) end
+                token = results[2]
+            end
             while true do
                 local step = table.pack(poll(token))
                 if step[1] == "ok" then return table.unpack(step, 2, step.n) end
@@ -801,7 +823,7 @@ fn driver(lua: &Lua, ctx: &WorldRef, class: &'static str, name: &'static str, st
         let revision = lookup_revision(&ctx, name);
         poll(lua, token as u64, revision)
     })?;
-    let factory: Function = lua.load(DRIVER).eval()?;
+    let factory: Function = lua.load(DRIVER).set_name("=[C]").eval()?;
     let function: Function = factory.call((name, start, poll_fn))?;
     let reader = match name {
         "GetBatchItemDetails" => "GetBatchItemDetailsAsync",
@@ -1549,6 +1571,7 @@ const METHODS: &[(&str, &str, Starter)] = &[
     ("MarketplaceService", "GetPassOwnershipAsync", |l,c,s,a| super::services::pass_ownership(l,c,s,a,true)),
     ("MarketplaceService", "GetProductInfo", |l,c,_,a| super::services::product_info::start(l,c,"GetProductInfo",a)),
     ("MarketplaceService", "GetProductInfoAsync", |l,c,_,a| super::services::product_info::start(l,c,"GetProductInfoAsync",a)),
+    ("PolicyService", "GetPolicyInfoForPlayerAsync", super::services::policy_start),
     ("UserService", "GetUserInfosByUserIdsAsync", user_infos),
     ("Players", "GetFriendsAsync", super::services::friend_pages),
     ("Player", "IsFriendsWithAsync", super::services::friend_check),

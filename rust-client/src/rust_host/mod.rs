@@ -189,7 +189,7 @@ pub fn install_bindings(lua: &mlua::Lua, ctx: &world::WorldRef) -> mlua::Result<
     // Roblox locks the string metatable: getmetatable("") is
     // "The metatable is locked" (indexing strings still works).
     if let Ok(Some(mt)) = lua
-        .load("return getmetatable('')")
+        .load("return getmetatable('')").set_name("=[C]")
         .eval::<Option<mlua::Table>>()
     {
         let readonly = mt.is_readonly();

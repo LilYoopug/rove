@@ -338,8 +338,9 @@ fn parts_outside_workspace_and_no_touch_parts_never_touch() {
         end)
         local connection = sensor.Touched:Connect(function() hits += 1 end)
         sensor.CanTouch = false
-        assert(not connection.Connected)
-        assert(not pcall(function() sensor.Touched:Connect(function() end) end))
+        -- Roblox keeps the connection and allows new ones; touches just stop.
+        assert(connection.Connected)
+        assert(pcall(function() sensor.Touched:Connect(function() hits += 1 end) end))
         sensor.CFrame = root.CFrame
     "#,
     )

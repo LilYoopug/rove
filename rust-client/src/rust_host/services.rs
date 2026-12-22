@@ -4045,13 +4045,12 @@ fn log_service_method(
     Ok(out)
 }
 
-fn policy_service_method(
-    lua: &Lua,
+fn policy_target(
     ctx: &WorldRef,
     id: &str,
     method: &str,
     args: MultiValue,
-) -> mlua::Result<MultiValue> {
+) -> mlua::Result<i64> {
     {
         let world = ctx.borrow();
         if world.nodes.class_name(id) != Some("PolicyService") || !world.nodes.is_live(id) {
@@ -4083,12 +4082,14 @@ fn policy_service_method(
         return Err(mlua::Error::runtime("This method cannot be called on the client for a non-local player"));
     }
     let user = player_user_id(ctx, &player_id);
-    let unavailable = || mlua::Error::runtime("Player policy unavailable");
     if user <= 0 {
-        return Err(unavailable());
+        return Err(mlua::Error::runtime("Player policy unavailable"));
     }
-    let record = super::client_data::keyed_record(lua, ctx, "playerPolicy", &user.to_string())
-        .ok_or_else(unavailable)?;
+    Ok(user)
+}
+
+fn policy_table(lua: &Lua, record: &Json, user: i64) -> mlua::Result<MultiValue> {
+    let unavailable = || mlua::Error::runtime("Player policy unavailable");
     if ["UserId", "userId"].iter().any(|key| {
         record.get(*key).is_some_and(|value| value.as_i64() != Some(user))
     }) {
@@ -4117,8 +4118,54 @@ fn policy_service_method(
         }
         info.raw_set(flag, value)?;
     }
-    info.raw_set("AllowedExternalLinkReferences", lua.create_table()?)?;
+    let links = lua.create_table()?;
+    if let Some(list) = record.get("AllowedExternalLinkReferences")
+        .or_else(|| record.get("allowedExternalLinkReferences")).and_then(Json::as_array)
+    {
+        for (index, link) in list.iter().filter_map(Json::as_str).take(64).enumerate() {
+            links.raw_set(index + 1, link)?;
+        }
+    }
+    info.raw_set("AllowedExternalLinkReferences", links)?;
     Ok(MultiValue::from_vec(vec![Value::Table(info)]))
+}
+
+
+fn policy_service_method(
+    lua: &Lua,
+    ctx: &WorldRef,
+    id: &str,
+    method: &str,
+    args: MultiValue,
+) -> mlua::Result<MultiValue> {
+    let user = policy_target(ctx, id, method, args)?;
+    let record = super::client_data::keyed_record(lua, ctx, "playerPolicy", &user.to_string())
+        .ok_or_else(|| mlua::Error::runtime("Player policy unavailable"))?;
+    policy_table(lua, &record, user)
+}
+
+/// GetPolicyInfoForPlayerAsync for the local player: the session's record when
+/// it has one, otherwise what Roblox tells the real client
+/// (apis.roblox.com/player-policy-service/v1/player-policy-client, the 0.751
+/// client's own request). Without it every policy lookup failed and game shops
+/// that wait for it (Tower of Hell's Store, Jailbreak) never loaded.
+pub(super) fn policy_start(
+    lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue,
+) -> mlua::Result<super::web_lookup::Start> {
+    let user = policy_target(ctx, id, "GetPolicyInfoForPlayerAsync", args)?;
+    super::web_lookup::Start::session_first(
+        lua, ctx,
+        move |lua, ctx| match super::client_data::keyed_record(lua, ctx, "playerPolicy", &user.to_string()) {
+            Some(record) => policy_table(lua, &record, user).map(Some),
+            None => Ok(None),
+        },
+        || {
+            let (generation, _) = super::client_data::award_reader(lua)
+                .ok_or_else(|| mlua::Error::runtime("Player policy unavailable"))?;
+            Ok(super::web_lookup::Request::PlayerPolicy(generation, user))
+        },
+        std::rc::Rc::new(move |lua, reply| policy_table(lua, reply, user)),
+    )
 }
 
 fn player_display_name(lua: &Lua, ctx: &WorldRef, id: &str, _: &str) -> mlua::Result<Option<Value>> {
@@ -6232,8 +6279,8 @@ method_wrapper!(player_distance, player_method, "DistanceFromCharacter");
 /// with that message; any other player is Roblox's LocalScript error.
 fn player_kick(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
     let this = world::instance(lua, ctx, id)?;
-    let local: Value = lua.load("return game:GetService('Players').LocalPlayer").eval()?;
-    if !lua.load("local a, b = ... return a ~= nil and a == b").call::<bool>((this, local))? {
+    let local: Value = lua.load("return game:GetService('Players').LocalPlayer").set_name("=[C]").eval()?;
+    if !lua.load("local a, b = ... return a ~= nil and a == b").set_name("=[C]").call::<bool>((this, local))? {
         return Err(mlua::Error::RuntimeError("Cannot kick a non-local Player from a LocalScript".into()));
     }
     let message = match args.into_iter().next() {
@@ -7879,7 +7926,7 @@ fn legacy_pass_method(lua: &Lua, ctx: &WorldRef, _: &str, key: &str) -> mlua::Re
                 if wait and canYield() then wait() end
                 return lookup(player, asset)
             end }
-        "#).call::<mlua::Table>(lookup)?;
+        "#).set_name("=[C]").call::<mlua::Table>(lookup)?;
         lua.set_named_registry_value(&slot, &t)?;
         t
     };

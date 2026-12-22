@@ -227,7 +227,7 @@ pub(super) fn getter(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Option
             end
         end
     "#,
-        )
+        ).set_name("=[C]")
         .eval()?;
     let f = factory.call::<mlua::Function>(start)?;
     lua.set_named_registry_value(KEY, &f)?;

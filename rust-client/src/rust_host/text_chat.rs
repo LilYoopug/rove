@@ -1373,7 +1373,7 @@ fn send_getter(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Option<Value
     // library and coroutine functions are the engine's own, taken here, so a
     // script replacing its globals changes nothing.
     let factory: Function = lua
-        .load("local defer, running, yield, yieldable = task.defer, coroutine.running, coroutine.yield, coroutine.isyieldable; return function(begin) return function(self, ...) local message = begin(...); if not yieldable() then return message end; defer(running()); yield(); return message end end")
+        .load("local defer, running, yield, yieldable = task.defer, coroutine.running, coroutine.yield, coroutine.isyieldable; return function(begin) return function(self, ...) local message = begin(...); if not yieldable() then return message end; defer(running()); yield(); return message end end").set_name("=[C]")
         .eval()?;
     Ok(Some(Value::Function(factory.call::<Function>(begin)?)))
 }

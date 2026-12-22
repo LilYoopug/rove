@@ -1277,7 +1277,7 @@ fn invoke_server_getter(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Opt
                 return table.unpack(result, 2, result.n)\n\
             end\n\
         end",
-    ).eval()?;
+    ).set_name("=[C]").eval()?;
     let method = super::closures::wrap_builtin(lua, factory.call::<Function>(begin)?, "InvokeServer")?;
     lua.set_named_registry_value(KEY, method.clone())?;
     Ok(Some(Value::Function(method)))
@@ -1293,7 +1293,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
             .load(
                 "local invoke = pcall\n\
                  return function(callback, ...) return invoke(callback, ...) end",
-            )
+            ).set_name("=[C]")
             .eval::<Function>()?;
         state.borrow_mut().callback_runner = Some(runner);
     }

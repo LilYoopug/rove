@@ -24,6 +24,8 @@ fn references_normalize_only_roblox_asset_ids() {
         "rbxassetid://00123",
         "http://www.roblox.com/asset/?id=123",
         "https://roblox.com/asset?id=123",
+        "http://www.roblox.com/Asset?ID=123",
+        "http://www.roblox.com/ASSET/?Id=123",
     ] {
         assert_eq!(
             Reference::parse(reference).unwrap().canonical(),

@@ -13,6 +13,9 @@ use std::sync::Arc;
 /// Omit unowned badges. Return Err(()) if the source is unavailable.
 pub trait BadgeAwardReader: Send + Sync + 'static {
     fn read(&self, local_user: i64, badge_ids: &[i64]) -> Result<Value, ()>;
+    /// The local player's policy as Roblox gives it to the real client
+    /// (player-policy-service/v1/player-policy-client), camelCase fields.
+    fn player_policy(&self, _local_user: i64) -> Result<Value, ()> { Err(()) }
 }
 
 #[derive(Default)]

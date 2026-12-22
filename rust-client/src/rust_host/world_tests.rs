@@ -1412,7 +1412,7 @@ fn actor_snapshot_solver_motion_stays_silent_but_script_motion_notifies() -> mlu
 }
 
 #[test]
-fn actor_touch_disconnects_once_for_a_batched_disable_and_reenable() -> mlua::Result<()> {
+fn actor_touch_listeners_survive_a_batched_disable_and_reenable() -> mlua::Result<()> {
     let root = fixture();
     root.borrow_mut().apply_delta(&json!({"version":1,"delta":true,"sequence":4,"actions":[
         {"sequence":4,"kind":"set","id":"p","fields":{"CanTouch":true}}
@@ -1430,14 +1430,15 @@ fn actor_touch_disconnects_once_for_a_batched_disable_and_reenable() -> mlua::Re
     ];
     root.borrow_mut().apply_delta(&json!({"version":1,"delta":true,"sequence":6,"actions":rows}),None).unwrap();
     super::world::sync_actor_fork_with_lua(&lua,&actor,&root,&rows)?;
-    lua.load("assert(workspace.Part.CanTouch and not connection.Connected, 'missed disable')").exec()?;
+    // CanTouch only gates touches on Roblox; connections survive the toggle.
+    lua.load("assert(workspace.Part.CanTouch and connection.Connected, 'listener dropped')").exec()?;
     lua.load(connect).exec()?;
     super::world::sync_actor_fork_with_lua(&lua,&actor,&root,&rows)?;
-    lua.load("assert(connection.Connected, 'stale disable replayed')").exec()
+    lua.load("assert(connection.Connected, 'replay dropped listener')").exec()
 }
 
 #[test]
-fn actor_touch_only_listeners_follow_can_touch_without_property_watchers() -> mlua::Result<()> {
+fn actor_touch_only_listeners_survive_can_touch_without_property_watchers() -> mlua::Result<()> {
     for journal in [false, true] {
         let root = fixture();
         root.borrow_mut().apply_delta(&json!({"version":1,"delta":true,"sequence":4,"actions":[
@@ -1460,8 +1461,8 @@ fn actor_touch_only_listeners_follow_can_touch_without_property_watchers() -> ml
                 root.borrow_mut().apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":rows}),None).unwrap();
                 super::world::sync_actor_fork_with_lua(&lua,&actor,&root,if journal { &rows } else { &[] })?;
                 assert_eq!(lua.load("return workspace.Part.CanTouch").eval::<bool>()?,enabled);
-                assert!(!lua.load("return connection.Connected").eval::<bool>()?, "{name} journal={journal}");
-                lua.load("assert(not workspace.Part:FindFirstChildOfClass('TouchTransmitter'))").exec()?;
+                assert!(lua.load("return connection.Connected").eval::<bool>()?, "{name} journal={journal}");
+                lua.load("assert(workspace.Part:FindFirstChildOfClass('TouchTransmitter'))").exec()?;
             }
         }
     }

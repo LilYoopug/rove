@@ -670,7 +670,7 @@ fn yielding_getter(
     } else {
         "return function(begin) return function(self, ...) if not coroutine.isyieldable() then error('TextService request requires a yieldable coroutine', 2) end; local first=table.pack(begin(...)); if first[1] == false then return table.unpack(first,2,first.n) end; local result=table.pack(coroutine.yield(first[2])); if result[1] ~= true then error(tostring(result[2] or 'TextService request failed'), 2) end; return table.unpack(result,2,result.n) end end"
     };
-    let factory: Function = lua.load(source).eval()?;
+    let factory: Function = lua.load(source).set_name("=[C]").eval()?;
     Ok(Some(Value::Function(factory.call::<Function>(begin)?)))
 }
 fn text_family_getter(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Option<Value>> {
