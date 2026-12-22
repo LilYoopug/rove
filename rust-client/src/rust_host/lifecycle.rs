@@ -658,11 +658,13 @@ fn source_item(lifecycle: &Lifecycle, ctx: &WorldRef, id: &str) -> Result<Json> 
             return Ok(item);
         }
     }
+    let world_origin = |id: &str| ctx.borrow().clone_origins.get(id).cloned();
     let mut origin = lifecycle
         .origins
         .get(id)
         .cloned()
-        .or_else(|| origin_through_ancestor(ctx, lifecycle, id));
+        .or_else(|| origin_through_ancestor(ctx, lifecycle, id))
+        .or_else(|| world_origin(id));
     for _ in 0..64 {
         let Some(current) = origin else {
             break;
@@ -697,7 +699,7 @@ fn source_item(lifecycle: &Lifecycle, ctx: &WorldRef, id: &str) -> Result<Json> 
         {
             return Ok(item);
         }
-        origin = lifecycle.origins.get(&current).cloned();
+        origin = lifecycle.origins.get(&current).cloned().or_else(|| world_origin(&current));
     }
     Err(err("code_unavailable"))
 }
@@ -936,6 +938,22 @@ pub(super) fn record_clone(lua: &Lua, source_id: &str, clone_id: &str) -> Result
     let mut guard = state.borrow_mut();
     guard.origins.insert(clone_id.to_owned(), source_id.to_owned());
     guard.bump_revision();
+    if let Some(ctx) = lua.app_data_ref::<WorldRef>().map(|ctx| ctx.clone()) {
+        if let Ok(mut world) = ctx.try_borrow_mut() {
+            // Bounded like the catalog: a game cloning scripts forever keeps
+            // only the lineage this VM already holds past the cap.
+            if world.clone_origins.len() < 1 << 16 {
+                // A received script's code is catalogued under its network id,
+                // and an Actor VM's world may not hold the source node to
+                // translate one: record the catalog key while it is at hand.
+                let key = world.nodes.get(source_id)
+                    .and_then(|node| node.projected.as_ref().map(|p| p.id().to_owned()))
+                    .filter(|key| world.script_catalog.contains_key(key))
+                    .unwrap_or_else(|| source_id.to_owned());
+                Arc::make_mut(&mut world.clone_origins).insert(clone_id.to_owned(), key);
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1569,6 +1587,18 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> Result<()> {
                 .is_none_or(|n| n.class_name != "ModuleScript")
             {
                 return Err(err(INVALID));
+            }
+            // 0.751 (sub_10152B14C): a ParentLocked module with no Parent
+            // (destroyed) warns on every require and is then required as usual.
+            let destroyed = {
+                let world = ctx.borrow();
+                world.nodes.parent_locked(&id) && world.nodes.parent(&id).flatten().is_none()
+            };
+            if destroyed {
+                super::source_helpers::engine_warning_with_stack(
+                    lua,
+                    "require() should not be called on a destroyed ModuleScript, this will become an error in the future",
+                )?;
             }
             let caller = lua.current_thread();
             let caller_key = caller.to_pointer() as usize;

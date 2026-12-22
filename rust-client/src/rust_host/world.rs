@@ -555,6 +555,11 @@ pub struct World {
     /// Admitted script code by network id. Shared (not copied) with VM and
     /// Actor forks; replaced copy-on-write when scripts change.
     pub(crate) script_catalog: ScriptCatalog,
+    /// Script copies made by Instance:Clone(), to the script they copy, so
+    /// a copy finds its code wherever it runs: an Actor VM, and the check
+    /// that decides whether an Actor has anything to run (PS99 clones its
+    /// pet Actors from a template and enables their LocalScript).
+    pub(crate) clone_origins: Arc<HashMap<String, String>>,
     /// Last `Player.Character` fallback lookup by name. Hierarchy events in one delta read
     /// Character thousands of times; this keeps that from being a world scan
     /// each time.
@@ -897,6 +902,7 @@ impl World {
             actor_last_root_topology_revision: self.actor_last_root_topology_revision,
             script_catalog_generation: self.script_catalog_generation.clone(),
             script_catalog: self.script_catalog.clone(),
+            clone_origins: self.clone_origins.clone(),
             character_lookup: std::cell::RefCell::new(CharacterLookups::default()),
             ray_cache: Default::default(),
             received_removal_topology: false,
@@ -1309,6 +1315,7 @@ impl World {
         self.snapshot.sync_from(&root.snapshot);
         self.script_catalog_generation = root.script_catalog_generation.clone();
         self.script_catalog = root.script_catalog.clone();
+        self.clone_origins = root.clone_origins.clone();
         self.camera_state
             .sync_from_root(&root.camera_state, &self.local_namespace);
         self.scale_state
@@ -1398,6 +1405,7 @@ impl World {
             actor_last_root_topology_revision: None,
             script_catalog_generation: Arc::new(()),
             script_catalog: Arc::new(HashMap::new()),
+            clone_origins: Arc::new(HashMap::new()),
             character_lookup: std::cell::RefCell::new(CharacterLookups::default()),
             ray_cache: Default::default(),
             received_removal_topology: false,
@@ -7830,6 +7838,17 @@ fn set_property_value_watched(
             data.local_overrides.remove(other);
         }
         data.local_overrides.insert_ref(key, &value);
+        // Disabled is BaseScript.Enabled's deprecated inverse spelling, one
+        // property on Roblox: PS99 clones pet Actors whose received script
+        // says Disabled=true and turns the copy on with Enabled=true.
+        if matches!(key, "Enabled" | "Disabled")
+            && matches!(class.as_deref(), Some("Script" | "LocalScript"))
+        {
+            if let Some(flag) = value.as_bool() {
+                let other = if key == "Enabled" { "Disabled" } else { "Enabled" };
+                data.local_overrides.insert_ref(other, &json!(!flag));
+            }
+        }
     }
     // Capturing split/join motion can cache the pre-write graph again.
     // Observers, including live mass selectors, need the new components.

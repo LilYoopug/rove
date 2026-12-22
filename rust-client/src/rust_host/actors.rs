@@ -1203,6 +1203,22 @@ fn cached_runnable_actor_ids<'a>(
     &runtime.runnable_source_cache.as_ref().unwrap().actor_ids
 }
 
+/// Whether a script copy made by Clone() copies a script with catalogued code.
+fn cloned_from_code(world: &world::World, id: &str) -> bool {
+    let mut current = world.clone_origins.get(id);
+    for _ in 0..64 {
+        let Some(origin) = current else { return false };
+        let network = world.nodes.with_node(origin, |node| node.projected.as_ref().map(|p| p.id().to_owned())).flatten();
+        if world.script_catalog.get(origin.as_str()).is_some_and(|entry| entry.has_code())
+            || network.and_then(|key| world.script_catalog.get(&key)).is_some_and(|entry| entry.has_code())
+        {
+            return true;
+        }
+        current = world.clone_origins.get(origin);
+    }
+    false
+}
+
 fn runnable_actor_ids_in(world: &world::World) -> HashSet<String> {
     let loading = world
         .snapshot
@@ -1272,7 +1288,8 @@ fn runnable_actor_ids_in(world: &world::World) -> HashSet<String> {
                             .as_ref()
                             .and_then(|p| entries.get(p.id()))
                             .is_some_and(|entry| entry.has_code())
-                });
+                })
+                || cloned_from_code(world, &node.id);
             if !has_source {
                 return None;
             }

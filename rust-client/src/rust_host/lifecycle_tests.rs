@@ -1484,3 +1484,43 @@ fn module_errors_reach_the_output_and_requirers_get_roblox_messages() {
         assert(shared.loop_ok == 1)
     "#).exec().unwrap();
 }
+
+#[test]
+fn requiring_a_destroyed_module_warns_and_still_requires_it() {
+    // 0.751 (sub_10152B14C): a ParentLocked module with no Parent warns on
+    // every require, then loads as usual.
+    let snapshot = json!({
+        "nodes": [
+            {"id":"root","class_name":"DataModel","name":"game","server_owned":true},
+            {"id":"log","class_name":"LogService","name":"LogService","parent":"root","server_owned":true},
+            {"id":"m","class_name":"ModuleScript","name":"M","parent":"root","server_owned":true}
+        ],
+        "script_sources": {"m":{"source":"return 7"}}
+    });
+    let mut snapshot = snapshot;
+    snapshot["version"] = json!(1);
+    snapshot["sequence"] = json!(0);
+    let world = Rc::new(RefCell::new(World::from_snapshot(&snapshot, None).unwrap()));
+    let lua = Lua::new();
+    scheduler::install(&lua, &Rc::new(RefCell::new(scheduler::Scheduler::new()))).unwrap();
+    crate::rust_host::install_bindings(&lua, &world).unwrap();
+    lua.globals().set("m", world::instance(&lua, &world, "m").unwrap()).unwrap();
+    let task: Function = lua.load(r#"return function()
+        m:Destroy()
+        shared.a = require(m)
+        shared.b = require(m)
+    end"#).eval().unwrap();
+    scheduler::enqueue(&lua, task, MultiValue::new()).unwrap();
+    run_scheduler(&lua);
+    let (a, b, warnings): (i64, i64, i64) = lua.load(r#"
+        local n = 0
+        for _, entry in game:GetService("LogService"):GetLogHistory() do
+            if entry.messageType == Enum.MessageType.MessageWarning
+                and entry.message:find("require() should not be called on a destroyed ModuleScript, this will become an error in the future", 1, true) == 1 then
+                n += 1
+            end
+        end
+        return shared.a, shared.b, n
+    "#).eval().unwrap();
+    assert_eq!((a, b, warnings), (7, 7, 2));
+}
