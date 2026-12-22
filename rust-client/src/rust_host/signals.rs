@@ -1306,6 +1306,20 @@ pub(super) fn has_receivers(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> R
     Ok(has)
 }
 
+/// Whether any script connection or waiter is attached to `key`, enabled or
+/// not (a RemoteEvent queues a server event only when there is none).
+pub(super) fn has_connections(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> Result<bool> {
+    let hub = app_hub(lua)?;
+    let key_ref = SignalKeyRef(world_key(ctx), id, key);
+    let state = hub.borrow();
+    Ok(state.signals.get(&key_ref).is_some_and(|records| records.iter().any(|record| {
+        record.connected
+            && !record.native
+            && record.is_live(lua)
+            && (record.callback.is_some() || record.waiter.is_some())
+    })))
+}
+
 /// Instances with any script connection or waiter (connected or not) on any of
 /// their signals in this VM: the only ones a property receipt can fire for.
 pub(super) fn ids_with_receivers(lua: &Lua, ctx: &WorldRef) -> HashSet<Arc<str>> {
@@ -1731,7 +1745,13 @@ impl UserData for SignalHandle {
                 if let Some(world) = world.upgrade() {
                     world::watch_property_signal(lua, &world, &signal_key.1, &signal_key.2)?;
                 }
-                lua.create_userdata(connect_to(lua, &hub, &signal_key, callback, once, name == "ConnectParallel")?)
+                let connection = lua.create_userdata(connect_to(lua, &hub, &signal_key, callback, once, name == "ConnectParallel")?)?;
+                if &*signal_key.2 == "OnClientEvent" {
+                    if let Some(world) = world.upgrade() {
+                        super::remotes::flush_queued_client_events(lua, &world, &signal_key.1)?;
+                    }
+                }
+                Ok(connection)
             });
         }
         methods.add_meta_method(MetaMethod::Index, |lua, this, key: String| {
@@ -1765,7 +1785,21 @@ impl UserData for SignalHandle {
                         if completed {
                             return Err(mlua::Error::RuntimeError("Operation already completed".into()));
                         }
-                        register_waiter(lua, key.clone(), weak.clone())
+                        let registered = register_waiter(lua, key.clone(), weak.clone())?;
+                        // A waiter counts once its thread has yielded: hand it
+                        // the backlog from the next scheduler step.
+                        if &*key.2 == "OnClientEvent" && super::remotes::has_queued_client_events(lua, &key.1) {
+                            let world = world.clone();
+                            let id = key.1.clone();
+                            let flush = lua.create_function(move |lua, ()| {
+                                if let Some(world) = world.upgrade() {
+                                    super::remotes::flush_queued_client_events(lua, &world, &id)?;
+                                }
+                                Ok(())
+                            })?;
+                            scheduler::enqueue(lua, flush, MultiValue::new())?;
+                        }
+                        Ok(registered)
                     })?;
                     Ok(Value::Function(super::closures::register_then_yield(lua, register, &method)?))
                 }

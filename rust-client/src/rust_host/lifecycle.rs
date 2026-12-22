@@ -88,6 +88,8 @@ struct ModuleEntry {
     owner_thread: Option<usize>,
     waiters: Vec<Thread>,
     waiting_for: Option<String>,
+    /// Full name when the load began, for the status report.
+    label: Box<str>,
 }
 
 struct ScriptEntry {
@@ -1477,9 +1479,23 @@ fn status_json(state: &Lifecycle) -> Json {
             if let Some(details) = result["details"].as_array_mut() {
                 if details.len() < 128 {
                     details
-                        .push(json!({"module":id,"state":"failed","error":entry.error.as_deref()}));
+                        .push(json!({"module":id,"name":&*entry.label,"state":"failed","error":entry.error.as_deref()}));
                 }
             }
+        }
+    }
+    // A module still loading names what it requires in turn (a stalled
+    // start shows its chain), and how many threads wait on it.
+    let mut loading: Vec<_> = state.modules.iter()
+        .filter(|(_, entry)| matches!(entry.state, ModuleState::Loading))
+        .collect();
+    loading.sort_by(|a, b| a.1.label.cmp(&b.1.label));
+    if let Some(details) = result["details"].as_array_mut() {
+        for (id, entry) in loading.into_iter().take(64) {
+            let waiting_for = entry.waiting_for.as_ref()
+                .map(|other| state.modules.get(other).map_or_else(|| other.clone(), |m| m.label.to_string()));
+            details.push(json!({"module":id,"name":&*entry.label,"state":"loading",
+                "waiting_for":waiting_for,"waiters":entry.waiters.len()}));
         }
     }
     result
@@ -1649,6 +1665,9 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> Result<()> {
                         }
                     }
                 } else {
+                    let label = world::instance_full_name(&ctx.borrow(), &id)
+                        .map(String::into_boxed_str)
+                        .unwrap_or_else(|_| id.clone().into_boxed_str());
                     state.modules.insert(id.clone(), ModuleEntry {
                         state: ModuleState::Loading,
                         value: None,
@@ -1660,6 +1679,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> Result<()> {
                         // result just like later concurrent callers.
                         waiters: vec![caller.clone()],
                         waiting_for: None,
+                        label,
                     });
                     state.invalidate_status();
                     if let Some(owner_id) = owner_module {

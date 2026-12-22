@@ -60,7 +60,16 @@ pub struct RemoteState {
     callbacks: HashMap<String, BoundCallback>,
     callback_runner: Option<Function>,
     invocations: Vec<IncomingCall>,
+    /// Server events that reached a RemoteEvent before anything listened,
+    /// in arrival order, with the count dropped past the limit.
+    queued_events: HashMap<String, (std::collections::VecDeque<Json>, u32)>,
+    /// The RemoteEvent whose backlog is being handed out: what nobody takes
+    /// then is gone, never queued again.
+    flushing: Option<String>,
 }
+
+/// 0.751's FInt RemoteEventDelayedQueueLimit (sub_1040F2E98).
+const DELAYED_QUEUE_LIMIT: usize = 256;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct DeltaEventReport {
@@ -1361,6 +1370,64 @@ pub fn get_on_client_invoke(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result
     Ok(callback)
 }
 
+fn queue_client_event(lua: &Lua, ctx: &WorldRef, id: &str, arguments: &Json) -> mlua::Result<()> {
+    let Ok(state) = app_state(lua) else { return Ok(()) };
+    let dropped = {
+        let mut state = state.borrow_mut();
+        if state.flushing.as_deref() == Some(id) {
+            return Ok(());
+        }
+        let (events, dropped) = state.queued_events.entry(id.to_owned()).or_default();
+        if events.len() < DELAYED_QUEUE_LIMIT {
+            events.push_back(arguments.clone());
+            return Ok(());
+        }
+        *dropped = dropped.saturating_add(1);
+        *dropped
+    };
+    // sub_1040F318C: logged as an error at each power of two dropped.
+    if dropped.is_power_of_two() {
+        let name = world::instance_full_name(&ctx.borrow(), id).unwrap_or_else(|_| "unknown instance".into());
+        super::source_helpers::engine_log(
+            lua,
+            ctx,
+            format!("Remote event invocation queue exhausted for {name}; did you forget to implement OnClientEvent? ({dropped} events dropped)").as_bytes(),
+            "MessageError",
+        )?;
+    }
+    Ok(())
+}
+
+pub(super) fn has_queued_client_events(lua: &Lua, id: &str) -> bool {
+    app_state(lua).is_ok_and(|state| state.borrow().queued_events.contains_key(id))
+}
+
+/// A listener arrived on `id`'s OnClientEvent: hand it the events that came
+/// before, in order (each one a normal delivery).
+pub(super) fn flush_queued_client_events(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<()> {
+    let Ok(state) = app_state(lua) else { return Ok(()) };
+    let Some((events, _)) = state.borrow_mut().queued_events.remove(id) else { return Ok(()) };
+    let outer = state.borrow_mut().flushing.replace(id.to_owned());
+    let mut result = Ok(());
+    for arguments in events {
+        match fire_client_event_inner(lua, ctx, id, &arguments) {
+            Ok(()) => {}
+            Err(EventDeliveryError::Runtime(error)) => {
+                result = Err(error);
+                break;
+            }
+            Err(EventDeliveryError::Payload { index, failure }) => {
+                let message = remote_argument_diagnostic(
+                    "server-to-client", "RemoteEvent.OnClientEvent", index, &failure,
+                );
+                record_remote_diagnostic(lua, &message);
+            }
+        }
+    }
+    state.borrow_mut().flushing = outer;
+    result
+}
+
 /// Fire an event that came from the already authenticated session transport.
 pub fn fire_client_event(
     lua: &Lua,
@@ -1387,12 +1454,18 @@ fn fire_client_event_inner(
     let values = arguments
         .as_array()
         .ok_or_else(|| EventDeliveryError::Runtime(error("invalid RemoteEvent argument tuple")))?;
-    // Match ordinary signal delivery: events with no live consumer expire here.
-    // In particular, unavailable datatypes must not terminate world ingestion
-    // before a LocalScript has even connected to this RemoteEvent.
+    // 0.751 holds an event that arrives before anything listens (up to
+    // RemoteEventDelayedQueueLimit) and gives the backlog to the first
+    // Connect or Wait (Adopt Me's ClientData waits for ReplicateInitData,
+    // which the server sends before that Wait starts). Decoding waits for
+    // delivery, so a payload Rove cannot read stops nothing here.
     if !signals::has_receivers(lua, ctx, id, "OnClientEvent")
         .map_err(EventDeliveryError::Runtime)?
     {
+        // A disabled connection still counts as a listener: no queue then.
+        if !signals::has_connections(lua, ctx, id, "OnClientEvent").map_err(EventDeliveryError::Runtime)? {
+            queue_client_event(lua, ctx, id, arguments).map_err(EventDeliveryError::Runtime)?;
+        }
         return Ok(());
     }
     let normalized_values = normalize_received_remote_arguments(values)

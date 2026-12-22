@@ -486,7 +486,50 @@ fn typed_remote_event_variants_are_normalized_at_the_callback_boundary() {
 }
 
 #[test]
-fn unobserved_server_events_do_not_decode_arguments_or_replay_to_late_listeners() {
+fn early_server_events_wait_for_the_first_listener_in_order() {
+    // 0.751 (sub_1040F2E98): an event with no connection is held, up to 256,
+    // and the first Connect or Wait receives the backlog.
+    let (lua, ctx, scheduler_ref) = runtime();
+    for i in 1..=3 {
+        super::fire_client_event(&lua, &ctx, "event", &json!([i])).unwrap();
+    }
+    lua.load("got = {}; task.spawn(function() got.first = workspace.Event.OnClientEvent:Wait() end)")
+        .exec()
+        .unwrap();
+    scheduler::step(&lua, &scheduler_ref, Instant::now(), Duration::from_millis(50));
+    scheduler::step(&lua, &scheduler_ref, Instant::now(), Duration::from_millis(50));
+    assert_eq!(lua.load("return got.first").eval::<i64>().unwrap(), 1);
+    // A Wait takes one; the rest went to it and are gone, so a later
+    // listener starts with new events only.
+    super::fire_client_event(&lua, &ctx, "event", &json!([4])).unwrap();
+    super::fire_client_event(&lua, &ctx, "event", &json!([5])).unwrap();
+    lua.load("seen = {}; workspace.Event.OnClientEvent:Connect(function(v) table.insert(seen, v) end)")
+        .exec()
+        .unwrap();
+    scheduler::step(&lua, &scheduler_ref, Instant::now(), Duration::from_millis(50));
+    assert_eq!(lua.load("return table.concat(seen, ',')").eval::<String>().unwrap(), "4,5");
+}
+
+#[test]
+fn early_server_events_past_the_queue_limit_are_dropped_with_roblox_error() {
+    let (lua, ctx, _scheduler_ref) = runtime();
+    super::super::source_helpers::install(&lua, &ctx).unwrap();
+    for i in 0..(256 + 4) {
+        super::fire_client_event(&lua, &ctx, "event", &json!([i])).unwrap();
+    }
+    let errors: Vec<String> = super::super::source_helpers::drain_console(&lua)
+        .into_iter()
+        .map(|(_, line)| line)
+        .filter(|line| line.starts_with("Remote event invocation"))
+        .collect();
+    let name: String = lua.load("return workspace.Event:GetFullName()").eval().unwrap();
+    let line = |n: u32| format!(
+        "Remote event invocation queue exhausted for {name}; did you forget to implement OnClientEvent? ({n} events dropped)");
+    assert_eq!(errors, vec![line(1), line(2), line(4)]);
+}
+
+#[test]
+fn unobserved_server_events_decode_arguments_only_on_delivery() {
     let (lua, ctx, scheduler_ref) = runtime();
     let unknown = json!([{"$unsupported_remote_type":7}]);
     super::fire_client_event(&lua, &ctx, "event", &unknown).unwrap();
