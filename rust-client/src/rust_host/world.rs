@@ -13690,6 +13690,19 @@ fn assign_declared_type(
             | "PhysicalProperties" | "Content",
         ) => {
             if luau_typeof(lua, &value) == expected {
+                // Roblox: a BasePart's Size is at least 0.001 on each axis (zero and
+                // negative components read back 0.001), so physics, raycasts and
+                // GetExtentsSize never see a degenerate box.
+                if key == "Size" && expected == "Vector3" && class_is_a(class, "BasePart") {
+                    if let Value::Vector(v) = value {
+                        const MIN: f32 = 0.001;
+                        let clamp = |c: f32| if c < MIN { MIN } else { c };
+                        let (x, y, z) = (clamp(v.x()), clamp(v.y()), clamp(v.z()));
+                        if (x, y, z) != (v.x(), v.y(), v.z()) {
+                            return Ok(Value::Vector(mlua::Vector::new(x, y, z)));
+                        }
+                    }
+                }
                 return Ok(value);
             }
             let named = match expected {

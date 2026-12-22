@@ -6823,3 +6823,28 @@ fn live_client_datamodel_is_named_ugc_and_offline_snapshots_keep_game() {
         .unwrap_or_else(|e| panic!("shared={shared}: {e}"));
     }
 }
+
+#[test]
+fn base_part_size_clamps_each_axis_to_the_minimum() -> mlua::Result<()> {
+    let lua = Lua::new();
+    let world = fixture();
+    let queue = Rc::new(RefCell::new(super::scheduler::Scheduler::new()));
+    super::scheduler::install(&lua, &queue)?;
+    super::install_bindings(&lua, &world)?;
+    lua.load(r#"
+        for _, class in {"Part", "WedgePart", "MeshPart", "TrussPart"} do
+            local p = Instance.new(class)
+            p.Size = Vector3.zero
+            assert(p.Size == Vector3.one * 0.001, class .. " zero " .. tostring(p.Size))
+            p.Size = Vector3.new(-5, 2, 0.0001)
+            assert(p.Size == Vector3.new(0.001, 2, 0.001), class .. " negative " .. tostring(p.Size))
+        end
+        local p = Instance.new("Part")
+        p.Size = Vector3.new(3, 4, 5)
+        assert(p.Size == Vector3.new(3, 4, 5), "unchanged")
+        -- Only parts clamp: other Vector3 Size properties keep the value.
+        local s = Instance.new("PhysicsActivitySensor")
+        s.Size = Vector3.zero
+        assert(s.Size == Vector3.zero, "sensor " .. tostring(s.Size))
+    "#).exec()
+}
