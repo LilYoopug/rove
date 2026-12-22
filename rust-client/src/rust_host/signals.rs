@@ -1392,6 +1392,20 @@ pub(super) fn observed_ids(lua: &Lua, ctx: &WorldRef, names: &[&str]) -> HashMap
     observed
 }
 
+thread_local! {
+    static DELIVER_NOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `f` with handlers that `fire` reaches started at once (up to their
+/// first yield), as 0.751 delivers a RemoteEvent's queued events inside the
+/// Connect that receives them: Adopt Me checks right after Connect returns.
+pub(super) fn delivering_now<R>(f: impl FnOnce() -> R) -> R {
+    let outer = DELIVER_NOW.with(|now| now.replace(true));
+    let result = f();
+    DELIVER_NOW.with(|now| now.set(outer));
+    result
+}
+
 /// Fire a synthetic local event, preserving the full Luau argument tuple.
 /// Callbacks are queued on the local scheduler; waiters resume with that tuple.
 pub fn fire(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, args: MultiValue) -> Result<()> {
@@ -1463,6 +1477,8 @@ pub fn fire(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, args: MultiValue) ->
                 )?;
                 if parallel {
                     scheduler::start_parallel(lua, &thread)?;
+                } else if DELIVER_NOW.with(std::cell::Cell::get) {
+                    scheduler::run_now(lua, &thread);
                 }
             }
             Delivery::Waiter(thread) => {

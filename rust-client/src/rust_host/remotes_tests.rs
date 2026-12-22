@@ -503,9 +503,12 @@ fn early_server_events_wait_for_the_first_listener_in_order() {
     // listener starts with new events only.
     super::fire_client_event(&lua, &ctx, "event", &json!([4])).unwrap();
     super::fire_client_event(&lua, &ctx, "event", &json!([5])).unwrap();
-    lua.load("seen = {}; workspace.Event.OnClientEvent:Connect(function(v) table.insert(seen, v) end)")
+    // Delivered inside Connect: the game reads the result right after it
+    // returns (Adopt Me's LocalizationDownloader).
+    lua.load("seen = {}; workspace.Event.OnClientEvent:Connect(function(v) table.insert(seen, v) end); during = table.concat(seen, ',')")
         .exec()
         .unwrap();
+    assert_eq!(lua.load("return during").eval::<String>().unwrap(), "4,5");
     scheduler::step(&lua, &scheduler_ref, Instant::now(), Duration::from_millis(50));
     assert_eq!(lua.load("return table.concat(seen, ',')").eval::<String>().unwrap(), "4,5");
 }
