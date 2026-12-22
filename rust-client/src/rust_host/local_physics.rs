@@ -633,6 +633,8 @@ struct LocalPhysicsState {
     material_stamp: (u64, bool, usize),
     /// Rebuilds that took over the previous scene's unchanged colliders.
     scene_reuses: u64,
+    /// Scene builds of any kind.
+    scene_builds: u64,
     /// Keep just one copy of each material and custom surface setting.
     surfaces: SurfaceTable,
     /// The scene a hierarchy change retired, with the cursor and material
@@ -646,12 +648,21 @@ struct SceneReuse {
     fixed: HashMap<Arc<str>, usize, foldhash::fast::RandomState>,
     old: Rc<Scene>,
     changed: HashSet<Box<str>, foldhash::fast::RandomState>,
+    /// Parts only moved since (a pose, or a received CFrame and velocities):
+    /// their colliders stand with new bounds.
+    moved: HashSet<Box<str>, foldhash::fast::RandomState>,
 }
 
 impl SceneReuse {
-    fn collider(&self, id: &str) -> Option<StaticCollider> {
+    fn collider(&self, ctx: &world::WorldRef, id: &str) -> Option<StaticCollider> {
         if self.changed.contains(id) { return None; }
-        self.old.fixed.get(*self.fixed.get(id)?).cloned()
+        let mut kept = self.old.fixed.get(*self.fixed.get(id)?).cloned()?;
+        if self.moved.contains(id) {
+            let ((pos, rot), size) = read_part_frame(ctx, id).zip(read_part_size(ctx, id))?;
+            kept.bounds = Aabb3::from_center_extents(pos, world_extents(&rot, scale3(size, 0.5)));
+            kept.shape = precise::kind(ctx, id, &rot);
+        }
+        Some(kept)
     }
 }
 
@@ -1030,7 +1041,7 @@ fn build_scene(ctx: &world::WorldRef, scan: &WorkspaceScan, surfaces: &mut Surfa
                     scene.dynamic.push(DynamicPart { index, ..Default::default() });
                     slot
                 }
-                Some(true) => if let Some(part) = match reuse.and_then(|reuse| reuse.collider(id)) {
+                Some(true) => if let Some(part) = match reuse.and_then(|reuse| reuse.collider(ctx, id)) {
                     // Character ids are local to a scan.
                     Some(mut kept) => { kept.character_ancestor = scan.character_ancestor(ctx, id); Some(kept) }
                     None => fixed_part(ctx, scan, id, surfaces),
@@ -1095,14 +1106,28 @@ fn sample_scene(ctx: &world::WorldRef, scan: &WorkspaceScan, st: &mut LocalPhysi
     }
     if !rebuild {
         let scene = st.scene.as_mut().unwrap();
-        let mut material_changed = stamp != st.material_stamp;
+        // With MaterialVariants, every anchored surface is re-read on a
+        // material change. The header epoch moves with any hierarchy edit and
+        // a removed id has no class: neither says a variant changed (the
+        // count does, and a moved ancestor is checked below). Brookhaven
+        // rebuilt 38k colliders for each.
+        let variants = stamp.2 != 0 || st.material_stamp.2 != 0;
+        let mut material_changed = if variants {
+            stamp.1 != st.material_stamp.1 || stamp.2 != st.material_stamp.2
+        } else {
+            stamp != st.material_stamp
+        };
+        let mut outside = HashSet::<Box<str>, foldhash::fast::RandomState>::default();
         let known = st.parts_cursor.is_some_and(|cursor| w.nodes.physics_changes_with_motion_since(cursor, |id, pose_only, motion_only| {
             if rebuild { return; }
             let Some(&index) = scan.set.get(id) else {
-                rebuild |= w.nodes.class_name(id) == Some("Terrain");
-                material_changed |= matches!(
-                    w.nodes.class_name(id), Some("MaterialService" | "MaterialVariant") | None
-                );
+                let class = w.nodes.class_name(id);
+                rebuild |= class == Some("Terrain");
+                material_changed |= matches!(class, Some("MaterialService" | "MaterialVariant"))
+                    || (class.is_none() && !variants);
+                if variants && class.is_some() && !material_changed && outside.len() < 4096 {
+                    outside.insert(id.into());
+                }
                 return;
             };
             let Some(&slot) = scene.slots.get(index) else { return };
@@ -1174,6 +1199,9 @@ fn sample_scene(ctx: &world::WorldRef, scan: &WorkspaceScan, st: &mut LocalPhysi
             }
         }));
         rebuild |= !known;
+        if variants && !material_changed && stamp.0 != st.material_stamp.0 {
+            material_changed = outside.len() >= 4096 || material_variants_touched(&w, &outside);
+        }
         if !rebuild && material_changed {
             for part in &scene.dynamic {
                 part.mass.set(0.);
@@ -1192,16 +1220,20 @@ fn sample_scene(ctx: &world::WorldRef, scan: &WorkspaceScan, st: &mut LocalPhysi
             // matters only when a MaterialVariant subtree could have moved.
             if old_stamp.1 != stamp.1 || old_stamp.2 != stamp.2 { return None; }
             let mut changed = HashSet::default();
-            let covered = w.nodes.physics_changes_with_pose_since(cursor?, |id, _| { changed.insert(Box::<str>::from(id)); });
+            let mut moved = HashSet::default();
+            let covered = w.nodes.physics_changes_with_motion_since(cursor?, |id, pose, motion| {
+                if pose || motion { moved.insert(Box::<str>::from(id)); } else { changed.insert(Box::<str>::from(id)); }
+            });
             if !covered { return None; }
             // With MaterialVariants, an unchanged scene also needs every variant,
             // and every instance above one, untouched (Brookhaven keeps two in
             // MaterialService, and each rescan re-read 38k parts' surfaces).
             if stamp.2 != 0 && material_variants_touched(&w, &changed) { return None; }
             let fixed = old.fixed.iter().enumerate().map(|(i, part)| (part.id.clone(), i)).collect();
-            Some(SceneReuse { fixed, old, changed })
+            Some(SceneReuse { fixed, old, changed, moved })
         });
         st.scene_reuses += u64::from(reuse.is_some());
+        st.scene_builds += 1;
         st.scene = Some(Rc::new(build_scene(ctx, scan, &mut st.surfaces, pinned, topology, reuse.as_ref())));
     }
     st.stale_scene = None;
@@ -18538,6 +18570,45 @@ mod tests {
         "#).exec().unwrap();
         pump_frames(&lua, &ctx, &sched, 5, 1./60.);
         assert_eq!(state.borrow().scene_reuses, after_unrelated, "a moved variant rebuilds every surface");
+    }
+
+    #[test]
+    fn hierarchy_edits_keep_the_scene_unless_a_material_variant_moves() {
+        let (lua, ctx, sched) = setup_world(Vec::new());
+        lua.load(r#"
+            local folder = Instance.new("Folder")
+            folder.Parent = game:GetService("MaterialService")
+            local variant = Instance.new("MaterialVariant")
+            variant.BaseMaterial = Enum.Material.Plastic
+            variant.Parent = folder
+            shared.folder = folder
+            for i = 1, 4 do
+                local p = Instance.new("Part", workspace)
+                p.Anchored = true
+                p.Size = Vector3.new(4, 1, 4)
+                p.CFrame = CFrame.new(i * 10, 10, 0)
+            end
+            local b = Instance.new("Part", workspace)
+            b.Size = Vector3.new(2, 2, 2)
+            b.CFrame = CFrame.new(10, 14, 0)
+            b.AssemblyLinearVelocity = Vector3.new(0, -1, 0)
+        "#).exec().unwrap();
+        pump_frames(&lua, &ctx, &sched, 30, 1./60.);
+        let state = ensure_state(&lua);
+        let before = state.borrow().scene_builds;
+        // Hierarchy edits elsewhere, including a removal, are not material changes.
+        lua.load(r#"
+            local f = Instance.new("Folder", workspace)
+            Instance.new("Configuration", f)
+            f:Destroy()
+            Instance.new("Folder", game:GetService("MaterialService"))
+        "#).exec().unwrap();
+        pump_frames(&lua, &ctx, &sched, 5, 1./60.);
+        assert_eq!(state.borrow().scene_builds, before, "unrelated hierarchy edits keep the scene");
+        // Moving the variant's folder out of MaterialService does change surfaces.
+        lua.load("shared.folder.Parent = workspace").exec().unwrap();
+        pump_frames(&lua, &ctx, &sched, 5, 1./60.);
+        assert!(state.borrow().scene_builds > before, "a moved variant folder rebuilds");
     }
 
     #[test]

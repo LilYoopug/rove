@@ -440,8 +440,8 @@ fn active_character_mover_velocity(
         let w = ctx.borrow();
         // Usually there are none: the per-class "first live" cache survives
         // unrelated world changes, unlike the member lists.
-        if w.nodes.first_live_id_of_class("BodyVelocity").is_none()
-            && w.nodes.first_live_id_of_class("LinearVelocity").is_none()
+        if w.nodes.class_count(&["BodyVelocity"]) == 0
+            && w.nodes.class_count(&["LinearVelocity"]) == 0
         {
             return None;
         }
@@ -543,7 +543,7 @@ fn vertical_accel(ctx: &WorldRef, assembly: &CharacterAssembly<'_>) -> f64 {
     for class in ["BodyForce", "VectorForce", "BodyThrust", "Torque"] {
         let ids = {
             let w = ctx.borrow();
-            if w.nodes.first_live_id_of_class(class).is_none() { continue; }
+            if w.nodes.class_count(&[class]) == 0 { continue; }
             w.nodes.class_ids_unordered(&[class])
         };
         for id in ids {
@@ -568,7 +568,7 @@ fn spin_command(ctx: &WorldRef, assembly: &CharacterAssembly<'_>) -> Option<Spin
     for class in ANGULAR_CLASSES {
         let ids = {
             let w = ctx.borrow();
-            if w.nodes.first_live_id_of_class(class).is_none() { continue; }
+            if w.nodes.class_count(&[class]) == 0 { continue; }
             w.nodes.class_ids_unordered(&[class])
         };
         for id in ids {
@@ -624,12 +624,12 @@ pub(super) fn sync_movers(lua: &Lua, ctx: &WorldRef, strict_queue: bool) -> mlua
     // character's root alone was a quarter of a property write).
     if !state.borrow().contains_key(&world_key) {
         let world = ctx.borrow();
-        if world.nodes.first_live_id_of_class("BodyVelocity").is_none()
-            && world.nodes.first_live_id_of_class("LinearVelocity").is_none()
-            && world.nodes.first_live_id_of_class("BodyForce").is_none()
-            && world.nodes.first_live_id_of_class("BodyThrust").is_none()
-            && world.nodes.first_live_id_of_class("VectorForce").is_none()
-            && ANGULAR_CLASSES.iter().all(|class| world.nodes.first_live_id_of_class(class).is_none())
+        if world.nodes.class_count(&["BodyVelocity"]) == 0
+            && world.nodes.class_count(&["LinearVelocity"]) == 0
+            && world.nodes.class_count(&["BodyForce"]) == 0
+            && world.nodes.class_count(&["BodyThrust"]) == 0
+            && world.nodes.class_count(&["VectorForce"]) == 0
+            && ANGULAR_CLASSES.iter().all(|class| world.nodes.class_count(&[class]) == 0)
         {
             return Ok(());
         }
