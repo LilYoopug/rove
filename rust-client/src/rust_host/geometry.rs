@@ -7171,6 +7171,10 @@ pub(super) fn decode_group_table(raw: &Json, legacy: bool) -> mlua::Result<Group
 pub(super) struct PhysicsGroups {
     ctx: WorldRef,
     table: Rc<GroupTable>,
+    /// Each part's group row, read once per step: contact filtering asks
+    /// for the same parts many times (a tenth of Brookhaven's VM time
+    /// went to re-reading CollisionGroup strings).
+    rows: RefCell<std::collections::HashMap<Box<str>, u8, foldhash::fast::RandomState>>,
 }
 
 // Retain only immutable rows in the sleep tracker, never the world itself.
@@ -7188,14 +7192,25 @@ impl PhysicsGroups {
         if table.rows.iter().all(|r| r.mask & used == used) {
             return None;
         }
-        Some(Self { ctx: ctx.clone(), table })
+        Some(Self { ctx: ctx.clone(), table, rows: RefCell::default() })
+    }
+
+    fn row(&self, w: &world::World, id: &str) -> &GroupRow {
+        let cached = self.rows.borrow().get(id).copied();
+        let index = cached.unwrap_or_else(|| {
+            let name = read_collision_group_cow(w, id, w.nodes.class_name(id).unwrap_or("Part"), &self.table);
+            // Unknown names use Default, the first row (see collidable).
+            let index = self.table.rows.iter().position(|r| r.name == name.as_ref()).unwrap_or(0) as u8;
+            self.rows.borrow_mut().insert(id.into(), index);
+            index
+        });
+        &self.table.rows[index as usize]
     }
 
     pub(super) fn excludes(&self, a: &str, b: &str) -> bool {
         let w = self.ctx.borrow();
-        let first = read_collision_group_cow(&w, a, w.nodes.class_name(a).unwrap_or("Part"), &self.table);
-        let second = read_collision_group_cow(&w, b, w.nodes.class_name(b).unwrap_or("Part"), &self.table);
-        !self.table.collidable(&first, &second)
+        let (a, b) = (self.row(&w, a), self.row(&w, b));
+        !(a.mask & (1 << b.id) != 0 && b.mask & (1 << a.id) != 0)
     }
 }
 
