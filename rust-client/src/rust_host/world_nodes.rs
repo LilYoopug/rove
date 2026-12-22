@@ -1345,8 +1345,23 @@ impl NodeMap {
                 && log.motion.get(i / 64).is_some_and(|w| w & (1 << (i % 64)) != 0);
             (log.end(), merged_motion)
         });
+        // For the change log (the ray cache), a received motion-only write
+        // moves the part like a pose does: re-pose it instead of rebuilding
+        // its row, unless a general edit to it is still pending there.
+        let pending_general = {
+            let log = self.changes.get_mut();
+            !log.overflow && log.ids.last() == Some(id) && log.poses.last() == Some(&false)
+        };
         self.note_header_write(id);
         self.note_mutation(id);
+        if !pending_general {
+            let log = self.changes.get_mut();
+            if !log.overflow && log.ids.last() == Some(id) {
+                if let Some(pose) = log.poses.last_mut() {
+                    *pose = true;
+                }
+            }
+        }
         if let (Some((end, merged_motion)), Some(log)) = (before, self.sync_log.get_mut()) {
             if (log.end() == end + 1 || merged_motion) && log.ids.last() == Some(id) {
                 let i = log.ids.len() - 1;
@@ -1370,6 +1385,13 @@ impl NodeMap {
                 log.poses[i / 64] &= !(1 << (i % 64));
             }
         }
+    }
+
+    /// A received write of only a part's motion (CFrame, PV, velocities).
+    pub(super) fn motion_node_mut(&mut self, id: &str) -> Option<&mut Node> {
+        self.note_motion_write(id);
+        let entry = self.records.find_mut(self.hashes.hash_one(id), |entry| entry.id() == id)?;
+        Some(Rc::make_mut(entry).node_mut())
     }
 
     pub(super) fn visual_node_mut(&mut self, id: &str) -> Option<&mut Node> {
@@ -2807,6 +2829,7 @@ mod tests {
     #[test]
     fn received_motion_marks_its_own_entries_only() {
         let mut map = NodeMap::default();
+        map.take_changes();
         let start = map.sync_cursor();
         map.note_motion_write("moving");
         map.note_motion_write("moving");
@@ -2821,6 +2844,10 @@ mod tests {
             ("edited".to_owned(), false, false),
             ("other".to_owned(), false, false),
         ]);
+        // The ray cache re-poses a received motion write; a pending general
+        // edit to the same part stays a full rebuild.
+        assert_eq!(map.take_changes().unwrap().iter().collect::<Vec<_>>(),
+            [("moving", true), ("edited", false), ("other", false)]);
     }
 
     #[test]

@@ -2109,6 +2109,36 @@ impl CachedPart {
         self.store_pose(pos, rot, is_identity, ext);
         true
     }
+
+    /// A pose write (a received motion or joint pose) cannot change a part's
+    /// size, shape, group or collision geometry either: re-read only its
+    /// pose. Anything unexpected takes the full path.
+    fn move_to_received_pose(&mut self, w: &world::World) -> bool {
+        let local = w.nodes.is_materialized(&self.id);
+        if self.flags & PREP_POSE == 0 || (self.flags & PREP_LOCAL != 0) != local {
+            return false;
+        }
+        let Some(class_name) = w.nodes.live_class_name(&self.id) else { return false };
+        // The same readers as prepare_bounds, without the shape, group and
+        // collision reads a pose cannot change.
+        let parsed = if !local {
+            w.nodes.projected(&self.id).and_then(|proj| {
+                let server_owned = w.nodes.server_owned(&self.id).unwrap_or(true);
+                read_projected_size_and_frame(w, proj, class_name, server_owned)
+            })
+        } else if w.nodes.projected(&self.id).is_none() {
+            w.nodes.peek(&self.id).and_then(|node| read_node_size_and_frame(w, node, class_name))
+        } else {
+            w.nodes.with_node(&self.id, |node| read_node_size_and_frame(w, node, class_name)).flatten()
+        };
+        let Some((size, pos, rot, is_identity)) = spatial_pose(w, &self.id, parsed) else { return false };
+        if size.map(f64::to_bits) != self.size.map(f64::to_bits) {
+            return false;
+        }
+        let ext = obb_world_extents(&rot, size.map(|s| s * 0.5), is_identity);
+        self.store_pose(pos, rot, is_identity, ext);
+        true
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -2313,7 +2343,8 @@ impl RayCache {
                         // with fallback geometry. Pose-only changes cannot
                         // turn a joint or attachment into a part.
                         let Some(i) = cache.find(id) else { continue };
-                        if cache.parts[i].move_to_local_pose(world) {
+                        let row = &mut cache.parts[i];
+                        if row.move_to_local_pose(world) || row.move_to_received_pose(world) {
                             cache.update_window(i);
                             continue;
                         }

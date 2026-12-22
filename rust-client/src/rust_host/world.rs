@@ -2517,8 +2517,16 @@ impl World {
                     let keeps_local_pose =
                         fields.contains_key("ReplicationPV") && self.simulates_locally(&id);
                     remember_node(&self.nodes, before_nodes, &id);
+                    // As for a stub: a received move of a part the client
+                    // holds data for re-poses it in the caches.
+                    let motion_only = !visual_only
+                        && !fields.is_empty()
+                        && fields.keys().all(|key| motion_part_property(key))
+                        && self.nodes.class_name(&id).is_some_and(|class| class_is_a(class, "BasePart"));
                     let node = if visual_only {
                         self.nodes.visual_node_mut(&id)
+                    } else if motion_only {
+                        self.nodes.motion_node_mut(&id)
                     } else {
                         self.nodes.get_mut(&id)
                     }.unwrap();
@@ -4388,7 +4396,7 @@ pub(crate) fn class_chain(class: &str) -> ClassChain {
 }
 
 #[inline]
-fn class_is_a(node_class: &str, class: &str) -> bool {
+pub(crate) fn class_is_a(node_class: &str, class: &str) -> bool {
     node_class == class
         || class == "Instance"
         || class == "Object"

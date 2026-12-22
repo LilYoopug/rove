@@ -278,14 +278,7 @@ pub(crate) fn received(
             let sequence = w.sequence;
             // prepare validated all frames and nodes; nothing fallible remains.
             for write in prepared.writes {
-                let node = w.nodes.get_mut(&write.id).unwrap();
-                for key in write.fields.keys() {
-                    node.local_overrides.remove(key);
-                }
-                node.properties.insert(
-                    state::RECEIVED.into(),
-                    json!({"sequence":sequence,"fields":write.fields}),
-                );
+                store_received(&mut w, write, sequence);
             }
         }
         finish(ctx, &state, &consumed, true);
@@ -395,7 +388,9 @@ fn follow_moved_roots(
                             .and_then(|data| data.properties.local(slot)).is_none()) {
                             continue;
                         }
-                        if let Some(node) = w.nodes.get_mut(member) {
+                        // An inferred speed moves nothing a cache keeps:
+                        // record it like a pose, not a general edit.
+                        if let Some(node) = w.nodes.pose_data_mut(member) {
                             if let Some(value) = value {
                                 node.properties.insert(slot.into(), json!([sequence, value]));
                             } else {
@@ -476,17 +471,31 @@ fn follow_moved_roots(
         let mut w = ctx.borrow_mut();
         let sequence = w.sequence;
         for write in writes {
-            let Some(node) = w.nodes.get_mut(&write.id) else {
-                continue;
-            };
-            for key in write.fields.keys() {
-                node.local_overrides.remove(key);
-            }
-            node.properties.insert(
-                state::RECEIVED.into(),
-                json!({"sequence":sequence,"fields":write.fields}),
-            );
+            store_received(&mut w, write, sequence);
         }
     }
     world::pose_events(lua, ctx, changes)
+}
+
+/// Record a received pose on its node. A part's frame alone (CFrame and its
+/// Position/Orientation/Rotation aliases) is a pose write, like an animated
+/// part's: it leaves the hierarchy, class and shape caches valid, and raycasts
+/// re-pose the part instead of rebuilding it for every character every frame.
+fn store_received(w: &mut world::World, write: world::PoseWrite, sequence: u64) {
+    let frame_only = !write.fields.is_empty()
+        && write.fields.keys().all(|key| matches!(key.as_str(), "CFrame" | "Position" | "Orientation" | "Rotation"))
+        && w.nodes.class_name(&write.id).is_some_and(|class| world::class_is_a(class, "BasePart"));
+    let data = if frame_only {
+        w.nodes.pose_data_mut(&write.id)
+    } else {
+        w.nodes.get_mut(&write.id).map(|node| &mut **node)
+    };
+    let Some(data) = data else { return };
+    for key in write.fields.keys() {
+        data.local_overrides.remove(key);
+    }
+    data.properties.insert(
+        state::RECEIVED.into(),
+        json!({"sequence":sequence,"fields":write.fields}),
+    );
 }

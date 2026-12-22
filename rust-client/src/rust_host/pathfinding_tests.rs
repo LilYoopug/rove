@@ -3625,6 +3625,11 @@ fn welded_parts_follow_a_received_anchored_hinge_and_open_the_doorway() -> mlua:
         local w = p:GetWaypoints()
         local len = 0 for i = 2, #w do len += (w[i].Position - w[i - 1].Position).Magnitude end
         assert(p.Status ~= Enum.PathStatus.Success or len > 30, "the closed door must not be walked through: " .. len)
+        -- Warm the ray cache with the closed leaf: received poses re-pose it.
+        local params = RaycastParams.new()
+        params.FilterType = Enum.RaycastFilterType.Include
+        params.FilterDescendantsInstances = { workspace.Leaf }
+        assert(workspace:Raycast(Vector3.new(2.5, 4, -3), Vector3.new(0, 0, 6), params), "the closed leaf blocks the ray")
         "#,
     )
     .exec()?;
@@ -3672,6 +3677,12 @@ fn welded_parts_follow_a_received_anchored_hinge_and_open_the_doorway() -> mlua:
         assert((workspace.Leaf.Position-v(10,4,-2.5)).Magnitude<.001,tostring(workspace.Leaf.Position))
         assert((workspace.Handle.Position-v(10.5,4,-4.5)).Magnitude<.001,tostring(workspace.Handle.Position))
         assert(workspace.Pinned.Position==v(6,7,8),tostring(workspace.Pinned.Position))
+        local params = RaycastParams.new()
+        params.FilterType = Enum.RaycastFilterType.Include
+        params.FilterDescendantsInstances = { workspace.Leaf }
+        local hit = workspace:Raycast(v(10, 20, -2.5), v(0, -30, 0), params)
+        assert(hit and math.abs(hit.Position.Y - 8) < 1e-3, "the moved leaf is hit where it is now")
+        assert(workspace:Raycast(v(0, 20, -2.5), v(0, -30, 0), params) == nil, "nothing left where the leaf was")
     "#).exec()?;
     super::world::apply_delta_with_lua(&lua, &world, &json!({
         "version":1,"delta":true,"sequence":7,"actions":[
@@ -3876,4 +3887,41 @@ fn a_ledge_over_a_stud_needs_a_jump_like_roblox() -> mlua::Result<()> {
         "#,
     )
     .exec()
+}
+
+/// A received move of a part the client has written to (so it keeps local
+/// data) re-poses it in the ray cache: the ray meets it where it is now.
+#[test]
+fn rays_follow_a_received_move_of_a_part_the_client_edited() -> mlua::Result<()> {
+    let snapshot = json!({"version": 1, "sequence": 1, "services": {"Workspace": "ws"}, "nodes": [
+        {"id": "game", "class_name": "DataModel", "name": "game", "parent": null},
+        {"id": "ws", "class_name": "Workspace", "name": "Workspace", "parent": "game", "properties": {}},
+        {"id": "Box", "class_name": "Part", "name": "Box", "parent": "ws", "received_creation_complete": true,
+            "properties": {"Size": {"$vector3": [2.0, 2.0, 2.0]}, "Anchored": true,
+                "CFrame": {"$cframe": {"position": [0.0, 4.0, 0.0], "rotation_id": 2}}}}
+    ]});
+    let world = Rc::new(RefCell::new(World::from_snapshot(&snapshot, None).unwrap()));
+    let lua = Lua::new();
+    let sched = Rc::new(RefCell::new(Scheduler::new()));
+    scheduler::install(&lua, &sched)?;
+    install_bindings(&lua, &world)?;
+    lua.load(r#"
+        workspace.Box.CanQuery = true
+        local hit = workspace:Raycast(Vector3.new(0, 20, 0), Vector3.new(0, -30, 0))
+        assert(hit and hit.Instance == workspace.Box and math.abs(hit.Position.Y - 5) < 1e-4)
+    "#).exec()?;
+    for (sequence, x) in [(2, 10.0), (3, 20.0)] {
+        super::world::apply_delta_with_lua(&lua, &world, &json!({
+            "version": 1, "delta": true, "sequence": sequence, "actions": [
+                {"kind": "set", "sequence": sequence, "id": "Box", "fields": {
+                    "CFrame": {"$cframe": {"position": [x, 4.0, 0.0], "rotation_id": 2}},
+                    "AssemblyLinearVelocity": {"$vector3": [1.0, 0.0, 0.0]}}}
+            ]}), None)?;
+        lua.load(format!(r#"
+            local hit = workspace:Raycast(Vector3.new({x}, 20, 0), Vector3.new(0, -30, 0))
+            assert(hit and hit.Instance == workspace.Box, "moved box at {x}")
+            assert(workspace:Raycast(Vector3.new({x} - 10, 20, 0), Vector3.new(0, -30, 0)) == nil, "stale box before {x}")
+        "#)).exec()?;
+    }
+    Ok(())
 }
