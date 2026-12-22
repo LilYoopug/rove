@@ -2978,6 +2978,17 @@ fn wake_mutated_parts(
     });
 }
 
+/// A live server's part that this client neither owns nor edited: its
+/// owner simulates it and replication moves it here, as on a real client
+/// (Brookhaven's parked cars and NPCs woke into seconds-long mesh casts).
+fn replicated_elsewhere(ctx: &world::WorldRef, id: &str) -> bool {
+    let w = ctx.borrow();
+    w.nodes.projected(id).is_some()
+        && w.nodes.server_owned(id) == Some(true)
+        && w.nodes.local_revision(id).unwrap_or(0) == 0
+        && !w.simulates_locally(id)
+}
+
 fn has_velocity(data: &world::NodeData, server_owned: bool) -> bool {
     ["AssemblyLinearVelocity", "AssemblyAngularVelocity"].iter().any(|key| {
         let velocity = match data.local_overrides.vector_or_raw(key) {
@@ -5201,7 +5212,9 @@ fn run_simulation(
                 || mech_woken_parts.contains(id)
                 || humanoid_by_root.contains_key(id)
                 || part.moving(ctx, id));
-        if wants_step {
+        if wants_step && !explicit_call && !full_gravity && replicated_elsewhere(ctx, id) {
+            passive_parts.push(part);
+        } else if wants_step {
             unanchored_candidates.push(id);
         } else {
             passive_parts.push(part);
@@ -12551,6 +12564,66 @@ mod tests {
                     .unwrap();
             assert!(report.errors.is_empty(), "frame errors: {:?}", report.errors);
         }
+    }
+
+    #[test]
+    fn a_live_servers_moving_part_is_left_to_replication_until_edited_here() {
+        use crate::{
+            engine_world_projection::ProjectionContext,
+            engine_world_view::{SharedProjectedWorldView, SharedWorldView},
+        };
+        use rove_client_core::{schema::Schema, world::WorldStore};
+        let part = |id: &str, x: f64| json!({
+            "id":id,"class_name":"Part","name":id,"parent":"ws",
+            "properties":{
+                "Anchored":false,"CanCollide":true,"Size":{"$vector3":[2.0,2.0,2.0]},
+                "CFrame":{"$cframe":{"position":[x,30.0,0.0],"rotation":[1,0,0,0,1,0,0,0,1]}},
+                "AssemblyLinearVelocity":{"$vector3":[0.0,-5.0,0.0]}
+            }
+        });
+        let snapshot = json!({
+            "version": 1, "sequence": 1,
+            "services": {"Workspace": "ws", "RunService": "run", "Players": "players"},
+            "nodes": [
+                {"id":"game","class_name":"DataModel","name":"game","parent":null,"properties":{}},
+                {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game","properties":{"Gravity":196.2}},
+                {"id":"run","class_name":"RunService","name":"RunService","parent":"game","properties":{}},
+                {"id":"players","class_name":"Players","name":"Players","parent":"game","properties":{}},
+                part("remote", 0.), part("edited", 10.)
+            ]
+        });
+        let store = WorldStore::from_snapshot(&snapshot).unwrap();
+        let schema = Schema {
+            version: 3, flags: 0, enums: vec![], classes: vec![], properties: vec![], events: vec![],
+            strings: vec![], names: vec![], lr_types: vec![], parent_property_id: 0, decoded_bytes: 0,
+        };
+        let view: SharedProjectedWorldView = SharedWorldView::projected(
+            store.view(), ProjectionContext::new(&schema, HashMap::new()).unwrap());
+        let lua = Lua::new();
+        let sched = Rc::new(RefCell::new(scheduler::Scheduler::new()));
+        scheduler::install(&lua, &sched).unwrap();
+        let ctx = Rc::new(RefCell::new(world::World::from_snapshot(&json!({
+            "version": 1, "sequence": 1,
+            "services": {"Workspace": "ws", "RunService": "run", "Players": "players"},
+            "nodes": []
+        }), Some(&view)).unwrap()));
+        crate::rust_host::install_bindings(&lua, &ctx).unwrap();
+        frame_phases::install_world(&ctx);
+        {
+            let w = ctx.borrow();
+            assert!(w.nodes.projected("remote").is_some() && w.nodes.server_owned("remote") == Some(true));
+        }
+        lua.load(r#"
+            workspace.edited.AssemblyLinearVelocity = Vector3.new(0, -5, 0)
+        "#).exec().unwrap();
+        // Any wake (a contact, a sleeping stack, a rewired joint) stands in here.
+        pump_frames(&lua, &ctx, &sched, 1, 1./60.);
+        super::wake_released(&lua, &ctx, "remote");
+        pump_frames(&lua, &ctx, &sched, 30, 1./60.);
+        lua.load(r#"
+            assert(workspace.remote.Position.Y == 30, "replication moves a part this client does not own: " .. workspace.remote.Position.Y)
+            assert(workspace.edited.Position.Y < 29, "a local edit still simulates it: " .. workspace.edited.Position.Y)
+        "#).exec().unwrap();
     }
 
     #[test]
