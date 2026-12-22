@@ -126,7 +126,7 @@ fn cancelled_require_callers_do_not_resume_and_shared_module_cache_still_complet
         assert!(run_scheduler(&lua).is_empty());
         lua.load("assert(shared.module_runs == 1 and active_result[1] == cached_result[1])").exec().unwrap();
         if fail {
-            lua.load("assert(active_result[1] == false and string.find(active_result[2], 'expected module failure') and string.find(cached_result[2], 'expected module failure'))").exec().unwrap();
+            lua.load("assert(active_result[1] == false and active_result[2] == 'Requested module experienced an error while loading' and cached_result[2] == active_result[2])").exec().unwrap();
         } else {
             lua.load("assert(active_result[1] == true and active_result[2].answer == 42 and active_result[2] == cached_result[2])").exec().unwrap();
         }
@@ -633,7 +633,7 @@ fn require_reports_nested_circular_module_dependencies() {
     lua.globals().set("module_a_value", a).unwrap();
     lua.globals().set("module_b_value", b).unwrap();
     lua.load("shared.module_a_value=module_a_value; shared.module_b_value=module_b_value").exec().unwrap();
-    let task: Function = lua.load("return function() local ok, message=pcall(require, module_a_value); getgenv().cycle_message=tostring(message); getgenv().cycle_result=not ok and string.find(tostring(message), 'circular ModuleScript require') ~= nil end").eval().unwrap();
+    let task: Function = lua.load("return function() local ok, message=pcall(require, module_a_value); getgenv().cycle_message=tostring(message); getgenv().cycle_result=not ok and tostring(message) == 'Requested module experienced an error while loading' end").eval().unwrap();
     scheduler::enqueue(&lua, task, MultiValue::new()).unwrap();
     let scheduler_errors = run_scheduler(&lua);
     let cycle_result = lua
@@ -1452,4 +1452,35 @@ fn script_sent_without_code_logs_its_name_once_and_is_not_retried() {
     let guard = guard.borrow();
     assert_eq!(guard.scripts["empty"].state, "failed");
     assert_eq!(guard.scripts["held"].state, "blocked");
+}
+
+#[test]
+fn module_errors_reach_the_output_and_requirers_get_roblox_messages() {
+    let snapshot = json!({
+        "nodes": [
+            {"id":"root","class_name":"DataModel","name":"game","server_owned":true},
+            {"id":"bad","class_name":"ModuleScript","name":"Bad","parent":"root","server_owned":true},
+            {"id":"loop","class_name":"ModuleScript","name":"Loop","parent":"root","server_owned":true}
+        ],
+        "script_sources": {
+            "bad":{"source":"local function inner() error('boom from module') end\ninner()\nreturn 1"},
+            "loop":{"source":"shared.loop_inner = select(2, pcall(require, script)); return 1"}
+        }
+    });
+    let (lua, world) = session(&snapshot);
+    lua.globals().set("bad", world::instance(&lua, &world, "bad").unwrap()).unwrap();
+    lua.globals().set("loop", world::instance(&lua, &world, "loop").unwrap()).unwrap();
+    let task: Function = lua.load(r#"return function()
+        shared.first = table.pack(pcall(require, bad))
+        shared.second = table.pack(pcall(require, bad))
+        shared.loop_ok = require(loop)
+    end"#).eval().unwrap();
+    scheduler::enqueue(&lua, task, MultiValue::new()).unwrap();
+    run_scheduler(&lua);
+    lua.load(r#"
+        assert(shared.first[1] == false and shared.first[2] == "Requested module experienced an error while loading", tostring(shared.first[2]))
+        assert(shared.second[1] == false and shared.second[2] == shared.first[2])
+        assert(shared.loop_inner == "Requested module was required recursively", tostring(shared.loop_inner))
+        assert(shared.loop_ok == 1)
+    "#).exec().unwrap();
 }

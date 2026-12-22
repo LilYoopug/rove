@@ -302,7 +302,33 @@ const CHANGE_LOG_LIMIT: usize = 4096;
 #[derive(Default)]
 struct TagIndex {
     tagged: std::collections::HashSet<Box<str>, foldhash::fast::RandomState>,
+    /// Tag to the ids that carried it when last indexed, so GetTagged reads one
+    /// tag's members instead of every tagged record (Brookhaven calls it in
+    /// loops over tens of thousands of tagged parts).
+    by_tag: std::collections::HashMap<Box<str>, std::collections::HashSet<Box<str>, foldhash::fast::RandomState>, foldhash::fast::RandomState>,
+    /// The tags each id was indexed under, to retract them when it changes.
+    indexed: std::collections::HashMap<Box<str>, Box<[Box<str>]>, foldhash::fast::RandomState>,
     dirty: std::collections::HashSet<Box<str>, foldhash::fast::RandomState>,
+}
+
+impl TagIndex {
+    fn retract(&mut self, id: &str) {
+        if let Some(tags) = self.indexed.remove(id) {
+            for tag in tags.iter() {
+                if let Some(members) = self.by_tag.get_mut(tag) {
+                    members.remove(id);
+                    if members.is_empty() { self.by_tag.remove(tag); }
+                }
+            }
+        }
+    }
+    fn index(&mut self, id: &str, tags: &[String]) {
+        let tags: Box<[Box<str>]> = tags.iter().map(|tag| Box::<str>::from(tag.as_str())).collect();
+        for tag in tags.iter() {
+            self.by_tag.entry(tag.clone()).or_default().insert(id.into());
+        }
+        self.indexed.insert(id.into(), tags);
+    }
 }
 /// Mutated ids an index holds before it is dropped (and rebuilt by the next query).
 const TAG_INDEX_MAX_DIRTY: usize = 65_536;
@@ -1822,8 +1848,10 @@ impl NodeMap {
         let mut slot = self.tag_index.borrow_mut();
         let index = self.refreshed_tag_index(&mut slot);
         let ids = index
-            .tagged
-            .iter()
+            .by_tag
+            .get(tag)
+            .into_iter()
+            .flatten()
             .filter_map(|id| find(id))
             .filter(|entry| !entry.destroyed() && entry.collection_tags_known() && entry.has_tag(tag))
             .map(|entry| entry.id())
@@ -1834,20 +1862,27 @@ impl NodeMap {
     /// records mutated since its last use checked again.
     fn refreshed_tag_index<'s>(&self, slot: &'s mut Option<TagIndex>) -> &'s mut TagIndex {
         let find = |id: &str| self.records.find(self.hashes.hash_one(id), |entry| entry.id() == id);
-        let index = slot.get_or_insert_with(|| TagIndex {
-            tagged: self
-                .records
-                .iter()
-                .filter(|entry| !entry.destroyed() && entry.has_any_tag())
-                .map(|entry| entry.id().into())
-                .collect(),
-            dirty: Default::default(),
+        let index = slot.get_or_insert_with(|| {
+            let mut index = TagIndex {
+                tagged: Default::default(),
+                by_tag: Default::default(),
+                indexed: Default::default(),
+                dirty: Default::default(),
+            };
+            for entry in self.records.iter().filter(|entry| !entry.destroyed() && entry.has_any_tag()) {
+                index.tagged.insert(entry.id().into());
+                index.index(entry.id(), &entry.tags());
+            }
+            index
         });
         for id in std::mem::take(&mut index.dirty) {
-            if find(&id).is_some_and(|entry| !entry.destroyed() && entry.has_any_tag()) {
-                index.tagged.insert(id);
-            } else {
-                index.tagged.remove(&id);
+            index.retract(&id);
+            match find(&id).filter(|entry| !entry.destroyed() && entry.has_any_tag()) {
+                Some(entry) => {
+                    index.index(&id, &entry.tags());
+                    index.tagged.insert(id);
+                }
+                None => { index.tagged.remove(&id); }
             }
         }
         index

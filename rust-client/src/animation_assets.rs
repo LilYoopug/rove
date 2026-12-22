@@ -249,6 +249,18 @@ impl AnimationAssetBackend {
         reply.data.filter(serde_json::Value::is_object).ok_or(())
     }
 
+    /// An apis.roblox.com GET with the session's account, for the subscription
+    /// reads the 0.751 client makes (/v1/subscriptions/{id}/product-info and
+    /// /v1/subscriptions/{id}/status?userId=).
+    pub(crate) fn session_get(&self, path: &str) -> Result<serde_json::Value, ()> {
+        if !path.starts_with("/v1/subscriptions/") || path.contains("..") { return Err(()); }
+        let reply = self.account.as_ref().ok_or(())?
+            .send_request("apis.roblox.com", path, "GET", None, false, &[])
+            .map_err(|_| ())?;
+        if reply.challenge_present || reply.http_status != 200 { return Err(()); }
+        reply.data.filter(serde_json::Value::is_object).ok_or(())
+    }
+
     pub fn local(content_root: Option<PathBuf>) -> Self {
         Self::new(content_root, None)
     }

@@ -55,6 +55,7 @@ pub(crate) enum Request {
     ItemOwnership(i64, &'static str, i64),
     BadgeAwards(u64, i64, Vec<i64>),
     PlayerPolicy(u64, i64),
+    SessionGet(u64, String),
     Friends(i64),
     FriendIds(i64),
     Thumbnail(i64, String),
@@ -78,6 +79,7 @@ impl Request {
             Request::GamePass(..) | Request::ItemOwnership(..) => "https://inventory.roblox.com/v1/users",
             Request::BadgeAwards(..) => "host:badge-awards",
             Request::PlayerPolicy(..) => "host:player-policy",
+            Request::SessionGet(..) => "host:session-get",
             Request::Friends(_) | Request::FriendIds(_) => "host:friends",
         }
     }
@@ -102,7 +104,7 @@ impl Fetch for Https {
         }
         let result = match request {
             Request::GamePass(..) | Request::ItemOwnership(..) => return Err("unexpanded lookup".into()),
-            Request::Outfit(..) | Request::Avatar(..) | Request::FriendIds(_) | Request::Friends(_) | Request::Users(_) | Request::GroupRoles(_) | Request::GroupInfo(_) | Request::BadgeInfo(_) | Request::BadgeAwards(..) | Request::PlayerPolicy(..) | Request::Thumbnail(..) =>
+            Request::Outfit(..) | Request::Avatar(..) | Request::FriendIds(_) | Request::Friends(_) | Request::Users(_) | Request::GroupRoles(_) | Request::GroupInfo(_) | Request::BadgeInfo(_) | Request::BadgeAwards(..) | Request::PlayerPolicy(..) | Request::SessionGet(..) | Request::Thumbnail(..) =>
                 return Err("unexpanded lookup".into()),
             Request::Get(url) => self.0.get(url).set("Accept", "application/json").call(),
             Request::PostJson(url, body) => self
@@ -478,7 +480,7 @@ fn begin(lua: &Lua, start: Start, can_wait: bool, revision: LookupRevision) -> m
         let friends = if matches!(request, Request::Friends(_) | Request::FriendIds(_)) {
             lua.app_data_ref::<SessionFriends>().map(|s| s.clone())
         } else { None };
-        let reader = if matches!(request, Request::BadgeAwards(..) | Request::PlayerPolicy(..)) {
+        let reader = if matches!(request, Request::BadgeAwards(..) | Request::PlayerPolicy(..) | Request::SessionGet(..)) {
             super::client_data::award_reader(lua)
         } else { None };
         std::thread::Builder::new()
@@ -490,6 +492,11 @@ fn begin(lua: &Lua, start: Start, can_wait: bool, revision: LookupRevision) -> m
                     Request::BadgeAwards(generation, user, ids) => match reader {
                         Some((current, reader)) if current == *generation => fetch_awards(reader.as_ref(), *user, ids),
                         _ => Err("Badge reader disconnected".into()),
+                    },
+                    Request::SessionGet(generation, path) => match reader {
+                        Some((current, reader)) if current == *generation => reader.session_get(path)
+                            .map_err(|_| "Roblox did not answer".to_string()),
+                        _ => Err("Roblox did not answer".into()),
                     },
                     Request::PlayerPolicy(generation, user) => match reader {
                         Some((current, reader)) if current == *generation => reader.player_policy(*user)
@@ -769,6 +776,41 @@ const DRIVER: &str = r#"
 "#;
 
 type Starter = fn(&Lua, &WorldRef, &str, MultiValue) -> mlua::Result<Start>;
+
+/// Yielding reads for the Luau subscription methods when the session has no
+/// record: (marketplace, subscriptionId) -> camelCase product row, and
+/// (marketplace, subscriptionId) -> the local player's {isSubscribed, isRenewing}.
+pub(super) fn subscription_readers(lua: &Lua, ctx: &WorldRef) -> mlua::Result<(Function, Function)> {
+    Ok((
+        driver(lua, ctx, "MarketplaceService", "GetSubscriptionProductInfoAsync", |l, c, _, a| subscription_read(l, c, a, false))?,
+        driver(lua, ctx, "MarketplaceService", "GetUserSubscriptionStatusAsync", |l, c, _, a| subscription_read(l, c, a, true))?,
+    ))
+}
+
+fn subscription_read(lua: &Lua, ctx: &WorldRef, args: MultiValue, status: bool) -> mlua::Result<Start> {
+    let unavailable = || err("Subscription record unavailable");
+    let id = match args.front() {
+        Some(Value::String(s)) => s.to_str()?.to_string(),
+        _ => return Err(unavailable()),
+    };
+    // Experience subscription ids look like EXP-4337914776394662151.
+    if id.is_empty() || id.len() > 64 || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        return Err(unavailable());
+    }
+    let user = super::services::player_user_id_of_local(ctx).filter(|user| *user > 0).ok_or_else(unavailable)?;
+    let (generation, _) = super::client_data::award_reader(lua).ok_or_else(unavailable)?;
+    let path = if status {
+        format!("/v1/subscriptions/{id}/status?userId={user}")
+    } else {
+        format!("/v1/subscriptions/{id}/product-info")
+    };
+    Ok(Start::Fetch(Request::SessionGet(generation, path), Rc::new(move |lua, reply| {
+        let reply = reply.map_err(|_| unavailable())?;
+        let row = if status { reply } else { reply.get("subscriptionProductInfo").ok_or_else(unavailable)? };
+        if !row.is_object() { return Err(unavailable()); }
+        Ok(values(vec![super::values::from_json(lua, row)?]))
+    })))
+}
 
 pub(super) fn server_friends(lua: &Lua, ctx: &WorldRef) -> mlua::Result<Function> {
     driver(lua, ctx, "Player", "GetFriendsInServerAsync", super::services::server_friends)

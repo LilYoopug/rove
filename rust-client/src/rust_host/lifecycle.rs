@@ -23,6 +23,43 @@ const MAX_CATALOG_ENTRIES: usize = 16384;
 /// Luau's message for a yield where the caller cannot yield (a metamethod or
 /// a native callback): what a require that must wait for a module raises there.
 const YIELD_ACROSS_BOUNDARY: &str = "attempt to yield across metamethod/C-call boundary";
+// 0.751's require errors, verbatim. The longer recursion text (mentioning
+// `export` and a "Require cycle:" list) is behind LuauExportValueSyntax,
+// which production does not turn on.
+const REQUIRED_RECURSIVELY: &str = "Requested module was required recursively";
+const MODULE_LOAD_ERROR: &str = "Requested module experienced an error while loading";
+
+/// xpcall handler for a ModuleScript's body: while the failing frames are
+/// still on the stack, report the error as the module's own uncaught error
+/// (MessageError and ScriptContext.Error with the ModuleScript), as Roblox
+/// does, then hand the value back for the requirers' generic message.
+fn module_error_report(lua: &Lua, value: Value) -> Result<Value> {
+    let message = match &value {
+        Value::String(text) => text.as_bytes().to_vec(),
+        Value::Integer(n) => n.to_string().into_bytes(),
+        Value::Number(_) => lua.coerce_string(value.clone()).ok().flatten()
+            .map(|text| text.as_bytes().to_vec()).unwrap_or_default(),
+        _ => b"Error occurred, no output from Luau.".to_vec(),
+    };
+    let mut frames = Vec::new();
+    for level in 0..256 {
+        let Some(frame) = lua.inspect_stack(level, |debug| {
+            let source = debug.source();
+            if source.what == "C" { return None; }
+            let short = source.short_src.as_deref().unwrap_or("").to_owned();
+            if short.starts_with("__mlua_") || short == "[C]" { return None; }
+            let line = debug.current_line().map_or(-1, |line| line as i64);
+            let name = debug.names().name.as_deref().unwrap_or("").to_owned();
+            Some((short, line, name))
+        }) else { break };
+        if let Some(frame) = frame {
+            frames.push(frame);
+            if frames.len() >= 64 { break; }
+        }
+    }
+    super::scheduler::queue_error_report(lua, lua.current_thread(), super::scheduler::ScriptError { message, frames });
+    Ok(value)
+}
 const MAX_CATALOG_BYTES: usize = 16 * 1024 * 1024;
 /// Largest script Source or bytecode handled (see `bytecode_format::MAX_BYTES`).
 const MAX_SOURCE: usize = crate::bytecode_format::MAX_BYTES;
@@ -152,13 +189,6 @@ impl Lifecycle {
 
 fn err(message: impl Into<String>) -> mlua::Error {
     mlua::Error::RuntimeError(message.into())
-}
-
-fn value_error_text(value: &Value) -> String {
-    match value {
-        Value::String(value) => value.to_string_lossy(),
-        other => format!("module failed: {other:?}"),
-    }
 }
 
 fn hex_decode(value: &str) -> Result<Vec<u8>> {
@@ -1560,14 +1590,14 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> Result<()> {
                         }
                         ModuleState::Loading => {
                             if state.modules.get(&id).and_then(|entry| entry.owner_thread) == Some(caller_key) {
-                                return Err(err("circular ModuleScript require"));
+                                return Err(err(REQUIRED_RECURSIVELY));
                             }
                             if let Some(owner_id) = owner_module.as_ref() {
                                 let mut cursor = Some(id.as_str());
                                 let mut seen = HashSet::new();
                                 while let Some(current) = cursor {
                                     if current == owner_id {
-                                        return Err(err("circular ModuleScript require"));
+                                        return Err(err(REQUIRED_RECURSIVELY));
                                     }
                                     if !seen.insert(current.to_owned()) {
                                         break;
@@ -1664,11 +1694,14 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> Result<()> {
                                 response.push_back(Value::Boolean(true));
                                 response.push_back(value);
                             } else {
+                                // 0.751 gives every requirer one of these two
+                                // (sub_10152B14C, module state 2); the module's
+                                // own error went to the output when it was raised.
                                 let message = if succeeded {
-                                    "Module code did not return exactly one value".to_owned()
+                                    "Module code did not return exactly one value"
                                 } else {
-                                    returned.first().map(value_error_text).unwrap_or_else(|| "module failed".into())
-                                };
+                                    MODULE_LOAD_ERROR
+                                }.to_owned();
                                 entry.state = ModuleState::Failed;
                                 entry.error = Some(message.clone());
                                 response.push_back(Value::Boolean(false));
@@ -1697,10 +1730,11 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> Result<()> {
                     }
                     Ok(())
                 })?;
-                let runner: Function = lua.load("return function(run, done) local result=table.pack(pcall(run)); done(table.unpack(result,1,result.n)) end").set_name("=[C]").eval()?;
+                let runner: Function = lua.load("return function(run, done, fail) local result=table.pack(xpcall(run, fail)); done(table.unpack(result,1,result.n)) end").set_name("=[C]").eval()?;
                 let mut args = MultiValue::new();
                 args.push_back(Value::Function(function));
                 args.push_back(Value::Function(done));
+                args.push_back(Value::Function(lua.create_function(module_error_report)?));
                 match scheduler::enqueue_module(lua, runner, args, &id, module.clone()) {
                     Ok(thread) => {
                         if let Some(entry) = require_state.borrow_mut().modules.get_mut(&id) {

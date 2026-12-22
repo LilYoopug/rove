@@ -560,8 +560,6 @@ pub(super) fn install(ctx: &WorldRef) {
                 &[
                     "CanUsersTransferRobuxAsync",
                     "GetRobloxSubscriptionDetailsAsync",
-                    "GetSubscriptionProductInfoAsync",
-                    "GetUserSubscriptionStatusAsync",
                     "OpenShop",
                     "PromptBulkPurchase",
                     "PromptCancelSubscription",
@@ -608,6 +606,14 @@ pub(super) fn install(ctx: &WorldRef) {
             ),
         ],
     );
+    // When the session has no record these ask Roblox, as the 0.751 client
+    // does, and wait for the reply on the caller's thread.
+    for name in ["GetSubscriptionProductInfoAsync", "GetUserSubscriptionStatusAsync"] {
+        world::register_class_keyed_getter(ctx, "MarketplaceService", name, |lua, ctx, _, key| {
+            yielding(lua, ctx, "MarketplaceService", key,
+                library(lua, ctx, "Rove.Interactions", include_str!("service_interactions.luau"))?)
+        });
+    }
     world::register_class_keyed_getter(ctx, "SocialService", "PromptRateExperienceAsync", |lua, ctx, _, key| {
         yielding(lua, ctx, "SocialService", key,
             library(lua, ctx, "Rove.Interactions", include_str!("service_interactions.luau"))?)
@@ -1220,6 +1226,8 @@ fn library(lua: &Lua, ctx: &WorldRef, slot: &str, source: &str) -> Result<Table>
         },
         if slot == "Rove.Captures" {
             Some(capture_index(lua, ctx)?)
+        } else if slot == "Rove.Interactions" {
+            Some(super::web_lookup::subscription_readers(lua, ctx)?.0)
         } else if slot == "Rove.Assembly" {
             let weak = std::rc::Rc::downgrade(ctx);
             Some(lua.create_function(move |lua, (ws, parts): (Value, Table)| {
@@ -1227,7 +1235,9 @@ fn library(lua: &Lua, ctx: &WorldRef, slot: &str, source: &str) -> Result<Table>
                 super::joint_graph::join_outside_surfaces(lua, &ctx, ws, parts)
             })?)
         } else { None },
-        if slot == "Rove.Assembly" {
+        if slot == "Rove.Interactions" {
+            Some(super::web_lookup::subscription_readers(lua, ctx)?.1)
+        } else if slot == "Rove.Assembly" {
             let weak = std::rc::Rc::downgrade(ctx);
             Some(lua.create_function(move |lua, src: Value| {
                 let ctx = weak.upgrade().ok_or_else(|| mlua::Error::runtime("world released"))?;

@@ -10824,6 +10824,21 @@ pub(crate) enum SpinRow {
 
 pub(crate) fn character_spin_drive(ctx: &world::WorldRef, id: &str, class: &str, root: &str,
     belongs: impl Fn(&str) -> bool) -> Option<(bool, Option<SpinRow>)> {
+    // The part a mover drives is its parent (Body*) or Attachment0's body
+    // (constraints), as build_mover_spec finds it. Most movers in a world
+    // are not on the local character; skip them before the ancestry walks
+    // and spec reads (this ran for every mover on every property write:
+    // a fifth of Brookhaven's VM time).
+    let driven = {
+        let w = ctx.borrow();
+        if class.starts_with("Body") {
+            w.nodes.live_parent(id)
+        } else {
+            read_ref(ctx, id, "Attachment0")
+                .and_then(|attachment| attachment_owner(&w, &attachment, |_| {}).map(|owner| owner.into_owned()))
+        }
+    };
+    if !driven.as_deref().is_some_and(&belongs) { return None; }
     let workspace = ctx.borrow().services.get("Workspace")?.clone();
     let in_scope = |p: &str| in_world_root(&ctx.borrow(), p, &workspace);
     if !in_scope(id) { return None; }

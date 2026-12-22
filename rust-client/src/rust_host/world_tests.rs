@@ -6882,3 +6882,41 @@ fn received_parts_answer_assembly_velocity_without_an_explicit_value() -> mlua::
         assert(typeof(workspace.Anchored:GetVelocityAtPosition(Vector3.zero)) == "Vector3", "velocity at position")
     "#).exec()
 }
+
+#[test]
+fn received_ancestor_removal_reports_tagged_descendants_removed() -> mlua::Result<()> {
+    let lua = Lua::new();
+    let world = fixture();
+    world.borrow_mut().apply_delta(&json!({"version":1,"delta":true,"sequence":6,
+        "services":{"CollectionService":"cs"},"actions":[
+            {"kind":"create","sequence":4,"node":{"id":"cs","class_name":"CollectionService","parent":"game"}},
+            {"kind":"create","sequence":5,"node":{"id":"owner","class_name":"Folder","name":"Owner","parent":"ws"}},
+            {"kind":"create","sequence":6,"node":{"id":"bag","class_name":"Folder","name":"Bag","parent":"owner"}}
+        ]}), None).unwrap();
+    let queue = Rc::new(RefCell::new(super::scheduler::Scheduler::new()));
+    super::scheduler::install(&lua, &queue)?;
+    super::install_bindings(&lua, &world)?;
+    super::world::apply_delta_with_lua(&lua, &world, &json!({"version":1,"delta":true,"sequence":8,"actions":[
+        {"kind":"create","sequence":7,"node":{"id":"gun","class_name":"Folder","name":"Pistol","parent":"bag"}},
+        {"kind":"set_tags","sequence":8,"id":"gun","tags":["Inv"]}
+    ]}), None).unwrap();
+    lua.load(r#"
+        local cs = game:GetService("CollectionService")
+        removed = 0
+        cs:GetInstanceRemovedSignal("Inv"):Connect(function() removed += 1 end)
+        assert(#cs:GetTagged("Inv") == 1)
+    "#).exec()?;
+    for (sequence, action) in [
+        (9, json!({"kind":"set","sequence":9,"id":"owner","fields":{"Parent":null}})),
+        (10, json!({"kind":"remove","sequence":10,"ids":["owner"]})),
+    ] {
+        super::world::apply_delta_with_lua(&lua, &world, &json!({"version":1,"delta":true,"sequence":sequence,
+            "actions":[action]}), None).unwrap();
+        super::scheduler::step(&lua, &queue, std::time::Instant::now(), std::time::Duration::from_secs(1));
+        let (removed, tagged): (i64, i64) = lua.load(
+            "return removed, #game:GetService('CollectionService'):GetTagged('Inv')").eval()?;
+        eprintln!("after seq {sequence}: removed={removed} tagged={tagged}");
+        assert_eq!((removed, tagged), (1, 0), "seq {sequence}");
+    }
+    Ok(())
+}

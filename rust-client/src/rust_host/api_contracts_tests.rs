@@ -3799,3 +3799,56 @@ fn policy_service_asks_the_session_for_the_local_players_policy() -> Result<()> 
     assert_eq!(session.0.load(Ordering::Relaxed),1, "the reply is cached for the session");
     Ok(())
 }
+
+#[test]
+fn subscription_reads_fall_back_to_the_sessions_authenticated_endpoints() -> Result<()> {
+    use crate::rust_host::client_data::{set_award_reader, BadgeAwardReader};
+    use std::sync::{Arc, Mutex};
+    struct Session(Mutex<Vec<String>>);
+    impl BadgeAwardReader for Session {
+        fn read(&self, _: i64, _: &[i64]) -> std::result::Result<serde_json::Value, ()> { Err(()) }
+        fn session_get(&self, path: &str) -> std::result::Result<serde_json::Value, ()> {
+            self.0.lock().unwrap().push(path.to_string());
+            // apis.roblox.com replies as captured for Adopt Me's Pets Plus.
+            match path {
+                "/v1/subscriptions/EXP-4337914776394662151/product-info" => Ok(json!({"subscriptionProductInfo":{
+                    "name":"Pets Plus","description":"More pets","iconImageAssetId":18744228962_i64,
+                    "subscriptionPeriod":"Month","priceTier":null,"displayPrice":"299",
+                    "subscriptionProviderName":"Adopt Me!","subscriptionProviderId":"383310974","isForSale":true,
+                    "subscriptionTargetKey":"EXP-4337914776394662151","priceInRobux":299}})),
+                "/v1/subscriptions/EXP-4337914776394662151/status?userId=19" =>
+                    Ok(json!({"isSubscribed":false,"isRenewing":false})),
+                _ => Err(()),
+            }
+        }
+    }
+    let (lua,w) = setup()?;
+    world::set_engine_property(&w, "player", "UserId", json!(19), None)?;
+    let s = scheduler_for(&lua)?;
+    let session = Arc::new(Session(Mutex::new(Vec::new())));
+    set_award_reader(&lua,Some(session.clone()));
+    lua.load(r#"
+        task.spawn(function()
+            local m=game:GetService("MarketplaceService")
+            local ok,e=pcall(function() info=m:GetSubscriptionProductInfoAsync("EXP-4337914776394662151") end) err1=e
+            status=m:GetUserSubscriptionStatusAsync(game.Players.LocalPlayer,"EXP-4337914776394662151")
+            missing=select(2,pcall(m.GetSubscriptionProductInfoAsync,m,"EXP-1"))
+            done=true
+        end)
+    "#).exec()?;
+    for _ in 0..300 {
+        tick(&lua,&s);
+        if lua.load("return done==true").eval::<bool>()? { break; }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    lua.load(r#"
+        assert(done, "reads finished "..tostring(err1))
+        assert(info.Name=="Pets Plus" and info.PriceInRobux==299 and info.IsForSale==true, info.Name)
+        assert(info.SubscriptionPeriod==Enum.SubscriptionPeriod.Month and info.DisplayPrice=="299")
+        assert(info.SubscriptionProviderId==nil and info.PriceTier==nil)
+        assert(status.IsSubscribed==false and status.IsRenewing==false)
+        assert(tostring(missing):find("unavailable"), tostring(missing))
+    "#).exec()?;
+    assert_eq!(session.0.lock().unwrap().len(), 3);
+    Ok(())
+}

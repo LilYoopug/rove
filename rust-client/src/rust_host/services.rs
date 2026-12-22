@@ -9335,6 +9335,11 @@ fn register_method_if_absent(
     world::register_method(ctx, class, name, method);
 }
 
+/// The local player's UserId, if there is one.
+pub(super) fn player_user_id_of_local(ctx: &WorldRef) -> Option<i64> {
+    local_player_id(ctx).map(|id| player_user_id(ctx, &id))
+}
+
 fn local_player_id(ctx: &WorldRef) -> Option<String> {
     live_local_player(&ctx.borrow()).map(str::to_owned)
 }

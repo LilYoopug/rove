@@ -54,6 +54,9 @@ impl crate::rust_host::client_data::BadgeAwardReader for SessionAwards {
         if u64::try_from(local_user) != Ok(self.user) { return Err(()); }
         self.assets.badge_awards(self.user, ids)
     }
+    fn session_get(&self, path: &str) -> Result<Value, ()> {
+        self.assets.session_get(path)
+    }
     fn player_policy(&self, local_user: i64) -> Result<Value, ()> {
         if u64::try_from(local_user) != Ok(self.user) { return Err(()); }
         self.assets.player_policy()

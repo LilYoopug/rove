@@ -16,6 +16,9 @@ pub trait BadgeAwardReader: Send + Sync + 'static {
     /// The local player's policy as Roblox gives it to the real client
     /// (player-policy-service/v1/player-policy-client), camelCase fields.
     fn player_policy(&self, _local_user: i64) -> Result<Value, ()> { Err(()) }
+    /// An authenticated GET the real client makes for the local player
+    /// (apis.roblox.com subscription reads). `path` is already validated.
+    fn session_get(&self, _path: &str) -> Result<Value, ()> { Err(()) }
 }
 
 #[derive(Default)]

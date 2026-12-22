@@ -1,6 +1,6 @@
 -- Headless service interactions. Only the local host can present UI. Never
 -- treat recording a request as consent, an ad view, or a successful purchase.
-local fire,_,_,state,_,read,emit,_,_,_,_,requestRating=...
+local fire,_,_,state,_,read,emit,_,_,_,_,requestRating,fetchProduct,fetchStatus=...
 local M={}
 local function requireClass(o,c)
     assert(typeof(o)=="Instance" and o:IsA(c),"Expected "..c)
@@ -162,8 +162,23 @@ local function subscriptionRecord(row,user,id)
         and (row.subscriptionId==nil or row.subscriptionId==id),"Unexpected subscription record")
     return row
 end
-function M.GetSubscriptionProductInfoAsync(_,id)
-    local row=subscriptionRecord(read("subscriptionProduct",text(id)),nil,id)
+-- The session's record, else what Roblox tells the real client
+-- (apis.roblox.com/v1/subscriptions/{id}/product-info, camelCase fields).
+local function fromWire(row)
+    if type(row)~="table" then return row end
+    local out={}
+    for k,v in row do
+        if type(k)=="string" then
+            local pascal=k:sub(1,1):upper()..k:sub(2)
+            if out[pascal]==nil then out[pascal]=v end
+        end
+    end
+    return out
+end
+function M.GetSubscriptionProductInfoAsync(o,id)
+    local record=read("subscriptionProduct",text(id))
+    if record==nil and fetchProduct then record=fromWire(fetchProduct(o,id)) end
+    local row=subscriptionRecord(record,nil,id)
     local out={}
     for _,key in {"Name","Description","DisplayPrice","DisplaySubscriptionPeriod","SubscriptionProviderName"} do
         if type(row[key])=="string" then out[key]=row[key] end
@@ -197,9 +212,13 @@ function M.GetRobloxSubscriptionDetailsAsync(_,p)
     end
     return out
 end
-function M.GetUserSubscriptionStatusAsync(_,p,id)
+function M.GetUserSubscriptionStatusAsync(o,p,id)
     local user=requireClass(p,"Player").UserId
-    local data=subscriptionRecord(read("subscription",user,text(id)),user,id)
+    local record=read("subscription",user,text(id))
+    if record==nil and fetchStatus and p==game:GetService("Players").LocalPlayer then
+        record=fromWire(fetchStatus(o,id))
+    end
+    local data=subscriptionRecord(record,user,id)
     assert(type(data.IsSubscribed)=="boolean" and type(data.IsRenewing)=="boolean",
         "Subscription status unavailable")
     return {IsSubscribed=data.IsSubscribed,IsRenewing=data.IsRenewing}

@@ -266,8 +266,10 @@ fn subscription_details(lua: &Lua, ctx: &WorldRef, topic: &str, key: &str) -> Re
     let invalid = || mlua::Error::runtime("Subscription record unavailable");
     if key.is_empty() || key.len() > 512 { return Err(invalid()); }
     let row = crate::rust_host::client_data::keyed_record(lua, ctx, source, key)
-        .or_else(|| (topic == "localRobloxSubscription").then(|| local_subscription(ctx, key)).flatten())
-        .ok_or_else(invalid)?;
+        .or_else(|| (topic == "localRobloxSubscription").then(|| local_subscription(ctx, key)).flatten());
+    // No record is nil: the Luau method may still ask Roblox, and reports
+    // "Subscription record unavailable" itself when nothing answers.
+    let Some(row) = row else { return Ok(Value::Nil) };
     if !row.is_object() || ["UserId", "userId"].iter().any(|k| {
         row.get(*k).is_some_and(|v| product || v.as_u64().is_none_or(|id| id.to_string() != key))
     }) || ["SubscriptionId", "subscriptionId"].iter().any(|k| {
