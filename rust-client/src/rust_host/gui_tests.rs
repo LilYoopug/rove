@@ -1585,6 +1585,66 @@ fn remembered_text_sizes_follow_every_write_to_the_label() {
 }
 
 #[test]
+fn nested_automatic_sizes_settle_to_their_contents_at_every_depth() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("tests/fixtures");
+    let text_ctx = crate::engine_text_measure::Context::new(Some(std::sync::Arc::new(
+        crate::engine_services::local_text::LocalTextBackend::new(root),
+    )));
+    let _scope = crate::engine_text_measure::enter(&text_ctx);
+    let (lua, _ctx, _sched) = setup_lua_gui_world();
+    lua.load(
+        r#"
+        local sg = Instance.new("ScreenGui", game:GetService("Players").tester.PlayerGui)
+        local parent, frames = sg, {}
+        for depth = 1, 6 do
+            local frame = Instance.new("Frame", parent)
+            frame.Size = UDim2.fromOffset(0, 0)
+            frame.AutomaticSize = Enum.AutomaticSize.XY
+            local pad = Instance.new("UIPadding", frame)
+            pad.PaddingLeft, pad.PaddingRight = UDim.new(0, 2), UDim.new(0, 2)
+            pad.PaddingTop, pad.PaddingBottom = UDim.new(0, 3), UDim.new(0, 3)
+            Instance.new("UIListLayout", frame)
+            frames[depth] = frame
+            parent = frame
+        end
+        local labels = {}
+        for i = 1, 3 do
+            local label = Instance.new("TextLabel", parent)
+            label.FontFace = Font.new("rbxasset://fonts/families/NotoSans.json")
+            label.Text = "Row " .. i
+            label.TextSize = 18
+            label.Size = UDim2.fromOffset(0, 0)
+            label.AutomaticSize = Enum.AutomaticSize.XY
+            labels[i] = label
+        end
+        local function check()
+            local widest, total = 0, 0
+            for _, label in labels do
+                widest = math.max(widest, label.AbsoluteSize.X)
+                total += label.AbsoluteSize.Y
+            end
+            for depth = 6, 1, -1 do
+                local inner = 6 - depth
+                local size = frames[depth].AbsoluteSize
+                assert(size.X == widest + 4 * (inner + 1), depth .. " " .. tostring(size))
+                assert(size.Y == total + 6 * (inner + 1), depth .. " " .. tostring(size))
+            end
+        end
+        check()
+        local before = frames[1].AbsoluteSize
+        labels[2].Text = "A much longer second row"
+        check()
+        assert(frames[1].AbsoluteSize.X > before.X)
+        "#,
+    )
+    .exec()
+    .unwrap();
+}
+
+#[test]
 fn ui_scale_multiplies_element_size_and_descendant_offsets_across_hierarchy() {
     let (lua, _ctx, _sched) = setup_lua_gui_world();
     lua.load(

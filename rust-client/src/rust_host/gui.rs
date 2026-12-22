@@ -427,6 +427,12 @@ struct LayoutScratch {
     /// A box this pass came from a provisional AutomaticSize guess, so the
     /// pass's other boxes may rest on it and must not outlive the pass.
     used_provisional: bool,
+    /// Provisional guesses read so far this pass.
+    provisional_reads: u64,
+    /// AutomaticSize results this pass, by every input that varies: nested
+    /// AutomaticSize frames (5-6 deep in Adopt Me's menus) re-measure their
+    /// subtree on each of the parent's fixed-point rounds.
+    auto_memo: HashMap<(Arc<str>, [u64; 16]), Box2>,
     // Per-parent sibling slots in draw order. Do not reorder the layout
     // arena: list, grid and page layouts depend on its original order.
     paint_slots: Vec<(i64, u32)>,
@@ -488,6 +494,11 @@ impl LayoutScratch {
         self.hits.clear();
         self.skipped_gui = 0;
         self.used_provisional = false;
+        self.provisional_reads = 0;
+        self.auto_memo.clear();
+        if self.auto_memo.capacity() > CAP * 4 {
+            self.auto_memo.shrink_to(CAP);
+        }
         if self.hits.capacity() > CAP * 2 {
             self.hits.shrink_to(CAP);
         }
@@ -1834,6 +1845,7 @@ fn box_for_scratch(
     if depth <= MAX_DEPTH && scratch.visiting.iter().any(|v| v.as_ref() == id) {
         if let Some(b) = scratch.provisional.get(id) {
             scratch.used_provisional = true;
+            scratch.provisional_reads += 1;
             return Ok(*b);
         }
     }
@@ -2174,6 +2186,26 @@ fn automatic_size(
         (mods.padding.clone(), mods.size_constraint, mods.gui_children_range)
     };
     let size_bounds = own_size_constraint.map(|sc| sc.bounds_at_scale(base.scale));
+    let memo_key = {
+        let [p0, p1, p2, p3, p4] = area_key_bits(parent);
+        let [b0, b1, b2, b3, b4] = area_key_bits(base);
+        (
+            Arc::clone(shared_id),
+            [
+                p0, p1, p2, p3, p4, b0, b1, b2, b3, b4,
+                position.0[0].to_bits() ^ position.0[1].to_bits().rotate_left(17),
+                position.1[0].to_bits() ^ position.1[1].to_bits().rotate_left(17),
+                anchor[0].to_bits(),
+                anchor[1].to_bits(),
+                own_scale.to_bits(),
+                automatic as u64,
+            ],
+        )
+    };
+    if let Some(b) = scratch.auto_memo.get(&memo_key) {
+        return Ok(*b);
+    }
+    let reads_before = scratch.provisional_reads;
     let mut local = scratch.auto_boxes_pool.pop().unwrap_or_default();
     let result = (|| -> Result<Box2, String> {
         let mut candidate = base;
@@ -2271,6 +2303,11 @@ fn automatic_size(
     local.clear();
     scratch.auto_boxes_pool.push(local);
     scratch.provisional.remove(shared_id.as_ref());
+    if let Ok(b) = &result {
+        if scratch.provisional_reads == reads_before && scratch.auto_memo.len() < 65_536 {
+            scratch.auto_memo.insert(memo_key, *b);
+        }
+    }
     result
 }
 
