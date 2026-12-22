@@ -148,9 +148,11 @@ unsafe extern "C-unwind" fn interrupt(state: *mut ffi::lua_State, gc: i32) {
             // protected error boundary instead of letting it hang the owner.
             budget.aborted.set(true);
             unsafe {
+                // 0.751's text: a script's pcall around the callback sees
+                // what it would see on a Roblox client.
                 ffi::lua_pushliteral(
                     state,
-                    c"local Luau task exceeded its execution budget in a non-yieldable callback",
+                    c"Script timeout: exhausted allowed execution time",
                 );
                 ffi::lua_error(state);
             }
@@ -315,7 +317,7 @@ mod tests {
             "non-yieldable hard abort is not a soft preemption"
         );
         assert!(
-            error.to_string().contains("non-yieldable callback"),
+            error.to_string().contains("Script timeout: exhausted allowed execution time"),
             "{error}"
         );
         drop(hook);

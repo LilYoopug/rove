@@ -2731,9 +2731,20 @@ fn step_with_limits_for(
         if was_aborted {
             // Even if the script caught the native callback's timeout, this
             // resume exhausted its budget and cannot be safely replayed.
-            let message =
-                "local Luau task exceeded its execution budget in a non-yieldable callback"
-                    .to_owned();
+            // Roblox's timeout text, naming the script like the other path.
+            let message = match state
+                .tasks
+                .get(&key)
+                .and_then(|task| task.owner.strip_prefix("script:").map(str::to_owned))
+                .and_then(|id| {
+                    let weak = lua.app_data_ref::<std::rc::Weak<std::cell::RefCell<super::world::World>>>()?;
+                    let ctx = weak.upgrade()?;
+                    let world = ctx.try_borrow().ok()?;
+                    super::world::instance_full_name(&world, &id).ok()
+                }) {
+                Some(script) => format!("{SCRIPT_TIMEOUT} ({script})"),
+                None => SCRIPT_TIMEOUT.to_owned(),
+            };
             state.record_error(message.clone());
             let diagnostic = state.diagnostics.entry(key).or_default();
             diagnostic.execution_ms += elapsed.as_secs_f64() * 1000.0;

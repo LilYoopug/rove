@@ -111,12 +111,72 @@ fn rate_limit_pause(retry_after: Option<&str>, attempt: u32) -> Duration {
         .unwrap_or_else(|| Duration::from_secs(1 << attempt.min(3)))
 }
 
+/// Public product details (no credentials) are the same for every session.
+/// Many sessions on one address (a runner) joining the same game each priced
+/// its ~170 products and met Roblox's rate limit; they now share answers for
+/// a few minutes through a disk cache, as one client caches its own.
+const SHARED_TTL: Duration = Duration::from_secs(600);
+
+fn shared_path(url: &str) -> Option<std::path::PathBuf> {
+    let public = [
+        "https://apis.roblox.com/developer-products/v1/developer-products/",
+        "https://apis.roblox.com/game-passes/v1/game-passes/",
+        "https://economy.roblox.com/v2/assets/",
+        "https://catalog.roblox.com/v1/bundles/",
+    ];
+    if !public.iter().any(|prefix| url.starts_with(prefix)) {
+        return None;
+    }
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(url.as_bytes());
+    let name: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(".cache")))?;
+    Some(base.join("rove").join("web").join(format!("{name}.json")))
+}
+
+fn shared_read(url: &str) -> Option<Json> {
+    let path = shared_path(url)?;
+    let meta = std::fs::metadata(&path).ok()?;
+    if meta.len() > MAX_BODY || meta.modified().ok()?.elapsed().ok()? > SHARED_TTL {
+        return None;
+    }
+    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+}
+
+fn shared_write(url: &str, row: &Json) {
+    let Some(path) = shared_path(url) else { return };
+    let Some(dir) = path.parent() else { return };
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let temp = path.with_extension(format!("{}.tmp", std::process::id()));
+    if serde_json::to_vec(row).is_ok_and(|bytes| std::fs::write(&temp, bytes).is_ok()) {
+        let _ = std::fs::rename(&temp, &path);
+    }
+}
+
 impl Fetch for Https {
     fn fetch(&self, request: &Request) -> Result<Json, String> {
         let host = request.url().strip_prefix("https://").and_then(|rest| rest.split('/').next()).unwrap_or("");
         if !host.ends_with(".roblox.com") {
             return Err("refusing a request outside roblox.com".into());
         }
+        if let Request::Get(url) = request {
+            if let Some(row) = shared_read(url) {
+                return Ok(row);
+            }
+            let row = self.fetch_retrying(request, host)?;
+            shared_write(url, &row);
+            return Ok(row);
+        }
+        self.fetch_retrying(request, host)
+    }
+}
+
+impl Https {
+    fn fetch_retrying(&self, request: &Request, host: &str) -> Result<Json, String> {
         // A burst (Adopt Me prices ~170 developer products at once) meets
         // Roblox's rate limit: wait it out and retry, within the caller's
         // deadline, so the script's call just takes longer.
@@ -628,6 +688,20 @@ struct AwaitingReply;
 #[cfg(test)]
 mod deadline_tests {
     use super::*;
+
+    #[test]
+    fn only_public_product_details_are_shared_between_sessions() {
+        let product = "https://apis.roblox.com/developer-products/v1/developer-products/42/details";
+        let path = shared_path(product).expect("product details are shared");
+        assert!(path.ends_with(path.file_name().unwrap()) && path.to_string_lossy().contains("rove/web"));
+        assert_eq!(shared_path(product), Some(path));
+        assert!(shared_path("https://inventory.roblox.com/v1/users/1/items/0/2").is_none());
+        assert!(shared_path("https://groups.roblox.com/v2/users/1/groups/roles").is_none());
+        assert_ne!(
+            shared_path("https://economy.roblox.com/v2/assets/1/details"),
+            shared_path("https://economy.roblox.com/v2/assets/2/details"),
+        );
+    }
 
     #[test]
     fn rate_limit_pause_follows_retry_after_within_the_lookup_deadline() {

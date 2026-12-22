@@ -198,7 +198,7 @@ fn caught_non_yieldable_callback_timeout_is_terminal_and_does_not_poison_next_jo
     scheduler::step(&lua, &scheduler, Instant::now(), Duration::from_millis(50));
     assert!(matches!(
         scheduler::take_outcome(&scheduler, &thread),
-        Some(scheduler::TaskOutcome::TimedOut(message)) if message.contains("non-yieldable callback")
+        Some(scheduler::TaskOutcome::TimedOut(message)) if message.starts_with("Script timeout: exhausted allowed execution time")
     ));
     assert_eq!(scheduler::snapshot(&scheduler).pending_tasks, 0);
 
