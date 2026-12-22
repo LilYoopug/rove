@@ -5956,6 +5956,11 @@ fn read_entry_property(
         }
         return constructor_default(class_name, key).map(|(value, _)| value);
     }
+    // Humanoid.Torso is the deprecated name of RootPart (the root part, not
+    // an R6 "Torso"): legacy camera and control scripts still read it.
+    if key == "Torso" && class_name == "Humanoid" {
+        return get_property_from_entry(world, id, "RootPart", entry);
+    }
     // Humanoid.RootPart is not replicated: Roblox derives it from the
     // character's HumanoidRootPart.
     if key == "RootPart" && class_name == "Humanoid" {
@@ -8244,6 +8249,14 @@ pub(crate) struct OrderPositions {
 /// (Brookhaven: a fifth of the VM thread).
 pub(crate) fn first_ordered_id_in(ctx: &WorldRef, ids: &std::collections::HashSet<&str>) -> Option<String> {
     let world = ctx.borrow();
+    let cache = order_positions(&world);
+    ids.iter()
+        .filter_map(|id| cache.first.get(*id).map(|&position| (position, *id)))
+        .min()
+        .map(|(_, id)| id.to_owned())
+}
+
+fn order_positions(world: &World) -> std::cell::RefMut<'_, OrderPositions> {
     let mut cache = world.order_positions.borrow_mut();
     if cache.epoch != Some(world.order_epoch) || cache.len > world.node_order.len() {
         cache.first.clear();
@@ -8255,10 +8268,19 @@ pub(crate) fn first_ordered_id_in(ctx: &WorldRef, ids: &std::collections::HashSe
         cache.first.entry(id.clone()).or_insert((start + offset) as u32);
     }
     cache.len = world.node_order.len();
-    ids.iter()
-        .filter_map(|id| cache.first.get(*id).map(|&position| (position, *id)))
-        .min()
-        .map(|(_, id)| id.to_owned())
+    cache
+}
+
+/// Sort ids into world order (the order instances joined the world, which
+/// for a cloned or replicated tree is its document order). Unknown ids go
+/// last, by id.
+pub(crate) fn sort_in_world_order(ctx: &WorldRef, ids: &mut [String]) {
+    let world = ctx.borrow();
+    let cache = order_positions(&world);
+    ids.sort_by(|a, b| {
+        let position = |id: &str| cache.first.get(id).copied().unwrap_or(u32::MAX);
+        position(a).cmp(&position(b)).then_with(|| a.cmp(b))
+    });
 }
 
 pub(crate) fn ordered_matching_ids(ctx: &WorldRef, matches: impl Fn(&str) -> bool) -> Vec<String> {

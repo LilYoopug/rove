@@ -545,6 +545,8 @@ fn humanoid_rig_binds_named_joint_once_and_replaces_a_root() -> mlua::Result<()>
         n.CFrame = CFrame.identity
         assert(h:ReplaceBodyPartR15(Enum.BodyPartR15.RootPart,n))
         assert(h.RootPart == n and n.Position == Vector3.new(3,4,5))
+        -- The deprecated Torso is RootPart (legacy camera scripts read it).
+        assert(h.Torso == n, tostring(h.Torso))
         assert(j.Part0 == n and #p:GetChildren() == 3)
         assert(p:FindFirstChildOfClass("Folder").Name == "Root")
     "#).exec()

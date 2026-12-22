@@ -1524,3 +1524,34 @@ fn requiring_a_destroyed_module_warns_and_still_requires_it() {
     "#).eval().unwrap();
     assert_eq!((a, b, warnings), (7, 7, 2));
 }
+
+/// Client scripts that become ready together start in world order, not by
+/// id: Bee Swarm's ControlScript (an earlier child of PlayerScripts) sets
+/// MasterControl.ControlState before ClientSessionInit disables it.
+#[test]
+fn scripts_ready_together_start_in_world_order() {
+    let snapshot = json!({
+        "version": 1, "sequence": 1, "initial_replication_complete": true, "local_player": "player",
+        "nodes": [
+            {"id":"root","class_name":"DataModel","name":"game","server_owned":true},
+            {"id":"players","class_name":"Players","name":"Players","parent":"root","server_owned":true},
+            {"id":"player","class_name":"Player","name":"Tester","parent":"players"},
+            {"id":"ps","class_name":"PlayerScripts","name":"PlayerScripts","parent":"player"},
+            {"id":"zz-control","class_name":"LocalScript","name":"ControlScript","parent":"ps","server_owned":true},
+            {"id":"mm-camera","class_name":"LocalScript","name":"CameraScript","parent":"ps","server_owned":true},
+            {"id":"aa-session","class_name":"LocalScript","name":"ClientSessionInit","parent":"ps","server_owned":true}
+        ],
+        "script_sources": {
+            "zz-control": {"source": "shared.order = (shared.order or '') .. 'control,'"},
+            "mm-camera": {"source": "shared.order = (shared.order or '') .. 'camera,'"},
+            "aa-session": {"source": "shared.order = (shared.order or '') .. 'session'"}
+        }
+    });
+    let (lua, world) = session(&snapshot);
+    reconcile(&lua, &world).unwrap();
+    let errors = run_scheduler(&lua);
+    let status = reconcile(&lua, &world).unwrap();
+    let order: String = lua.load("return shared.order").eval()
+        .unwrap_or_else(|_| panic!("{status} {errors:?}"));
+    assert_eq!(order, "control,camera,session");
+}

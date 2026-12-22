@@ -2573,9 +2573,12 @@ fn reconcile_scripts(lua: &Lua, ctx: &WorldRef) -> Result<Rc<RefCell<Lifecycle>>
     if has_any_scripts {
         // Same table-ordered IDs as a matching_class scan, cached between pumps.
         // The node map keeps each class's ids current, so no world scan per pump (the
-        // ordered list was rebuilt whenever a script was created). Sorted for a stable order.
+        // ordered list was rebuilt whenever a script was created). Scripts that
+        // become ready together start in world order, as on Roblox: Bee Swarm's
+        // ControlScript must set MasterControl.ControlState before the later
+        // ClientSessionInit disables it.
         let mut script_ids: Vec<String> = ctx.borrow().nodes.class_ids_unordered(&["Script", "LocalScript"]);
-        script_ids.sort_unstable();
+        world::sort_in_world_order(ctx, &mut script_ids);
         let mut ancestors = AncestorMemo::default();
         // Scripts destroyed or disabled in this pass.
         let mut ended_scripts: Vec<String> = Vec::new();
