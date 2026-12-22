@@ -1408,17 +1408,6 @@ pub(super) fn flush_queued_client_events(lua: &Lua, ctx: &WorldRef, id: &str) ->
     let Ok(state) = app_state(lua) else { return Ok(()) };
     let Some((events, _)) = state.borrow_mut().queued_events.remove(id) else { return Ok(()) };
     let outer = state.borrow_mut().flushing.replace(id.to_owned());
-    let result = signals::delivering_now(|| flush_events(lua, ctx, id, events));
-    state.borrow_mut().flushing = outer;
-    result
-}
-
-fn flush_events(
-    lua: &Lua,
-    ctx: &WorldRef,
-    id: &str,
-    events: std::collections::VecDeque<Json>,
-) -> mlua::Result<()> {
     let mut result = Ok(());
     for arguments in events {
         match fire_client_event_inner(lua, ctx, id, &arguments) {
@@ -1435,6 +1424,7 @@ fn flush_events(
             }
         }
     }
+    state.borrow_mut().flushing = outer;
     result
 }
 
