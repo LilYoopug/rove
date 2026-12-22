@@ -241,6 +241,27 @@ fn ui_list_layout_places_children_in_stable_name_order() {
 }
 
 #[test]
+fn absolute_boxes_are_reused_until_something_changes() {
+    let ctx = snapshot();
+    let lua = mlua::Lua::new();
+    size_frame_for_layout(&ctx, &lua);
+    let make_size = json!({"$udim2":[{"$udim":[0,20]},{"$udim":[0,10]}]});
+    let delta = json!({"version":1,"delta":true,"sequence":10,"actions":[
+        {"kind":"create","sequence":8,"node":{"id":"list","class_name":"UIListLayout","name":"List","parent":"frame","properties":{"FillDirection":{"$enum":{"type":"FillDirection","value":1}},"SortOrder":{"$enum":{"type":"SortOrder","value":0}},"HorizontalAlignment":{"$enum":{"type":"HorizontalAlignment","value":1}},"VerticalAlignment":{"$enum":{"type":"VerticalAlignment","value":1}},"Padding":{"$udim":[0,0]},"Wraps":false}}},
+        {"kind":"create","sequence":9,"node":{"id":"a","class_name":"Frame","name":"A","parent":"frame","properties":{"Size":make_size,"Position":{"$udim2":[{"$udim":[0,0]},{"$udim":[0,0]}]},"AnchorPoint":{"$vector2":[0,0]},"Visible":true}}},
+        {"kind":"create","sequence":10,"node":{"id":"b","class_name":"Frame","name":"B","parent":"frame","properties":{"Size":make_size,"Position":{"$udim2":[{"$udim":[0,0]},{"$udim":[0,0]}]},"AnchorPoint":{"$vector2":[0,0]},"Visible":true}}}
+    ]});
+    ctx.borrow_mut().apply_delta(&delta, None).unwrap();
+    assert_eq!(super::absolute_box(&ctx, "a").y, 238.);
+    assert_eq!(super::absolute_box(&ctx, "b").y, 248.);
+    // A taller A moves B down on the very next read.
+    let taller = json!({"$udim2":[{"$udim":[0,20]},{"$udim":[0,30]}]});
+    world::set_engine_property(&ctx, "a", "Size", taller, None).unwrap();
+    assert_eq!(super::absolute_box(&ctx, "b").y, 268.);
+    assert_eq!(super::absolute_box(&ctx, "a").h, 30.);
+}
+
+#[test]
 fn ui_grid_layout_uses_cell_stride_and_alignment() {
     let ctx = snapshot();
     let lua = mlua::Lua::new();
@@ -1511,6 +1532,52 @@ fn ui_size_and_text_size_constraints_clamp_layout_flex_and_text_fitting() {
         local label_sc = Instance.new("UISizeConstraint", label)
         label_sc.MinSize = Vector2.new(150, 30)
         assert(label.AbsoluteSize.X == 150 and label.AbsoluteSize.Y == 30, tostring(label.AbsoluteSize))
+        "#,
+    )
+    .exec()
+    .unwrap();
+}
+
+#[test]
+fn remembered_text_sizes_follow_every_write_to_the_label() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("tests/fixtures");
+    let text_ctx = crate::engine_text_measure::Context::new(Some(std::sync::Arc::new(
+        crate::engine_services::local_text::LocalTextBackend::new(root),
+    )));
+    let _scope = crate::engine_text_measure::enter(&text_ctx);
+    let (lua, _ctx, _sched) = setup_lua_gui_world();
+    lua.load(
+        r#"
+        local sg = Instance.new("ScreenGui", game:GetService("Players").tester.PlayerGui)
+        local list = Instance.new("Frame", sg)
+        list.Size = UDim2.fromOffset(400, 400)
+        Instance.new("UIListLayout", list)
+        local labels = {}
+        for i = 1, 3 do
+            local label = Instance.new("TextLabel", list)
+            label.FontFace = Font.new("rbxasset://fonts/families/NotoSans.json")
+            label.Text = "Hi"
+            label.TextSize = 20
+            label.Size = UDim2.fromOffset(0, 0)
+            label.AutomaticSize = Enum.AutomaticSize.XY
+            labels[i] = label
+        end
+        local short = labels[1].AbsoluteSize
+        assert(labels[2].AbsoluteSize == short and labels[3].AbsoluteSize == short)
+        labels[2].Text = "Hi there, a longer line"
+        assert(labels[2].AbsoluteSize.X > short.X, tostring(labels[2].AbsoluteSize))
+        assert(labels[1].AbsoluteSize == short)
+        labels[2].TextSize = 40
+        assert(labels[2].AbsoluteSize.Y > short.Y, tostring(labels[2].AbsoluteSize))
+        labels[3].FontFace = Font.new("rbxasset://fonts/families/NotoSans.json", Enum.FontWeight.Bold)
+        labels[3].Text = "Hi"
+        assert(labels[3].AbsolutePosition.Y > labels[2].AbsolutePosition.Y)
+        labels[2].Text = "Hi"
+        labels[2].TextSize = 20
+        assert(labels[2].AbsoluteSize == short, tostring(labels[2].AbsoluteSize))
         "#,
     )
     .exec()

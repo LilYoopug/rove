@@ -64,14 +64,15 @@ fn warn_nonfinite_task_time(lua: &Lua, call: &str) -> mlua::Result<()> {
 /// Shortest wait of the legacy globals wait/spawn/delay (Roblox, checked
 /// with oc-luau: wait(), wait(0.01), spawn and delay(0) all take 0.033 s).
 const LEGACY_MIN_WAIT: f64 = 0.029;
-// Roblox lets a script run about 10 s without yielding before "Script
-// timeout: exhausted allowed execution time". Long work is still split into
-// 5 ms slices across frames, so the client stays responsive meanwhile.
-const NONYIELDING_LIMIT: Duration = Duration::from_secs(10);
+// A Roblox client lets a script run DFIntClientScriptTimeoutValueMsec
+// (20000 in the live 0.751 flags) without yielding before "Script timeout:
+// exhausted allowed execution time". Long work is still split into 5 ms
+// slices across frames, so the client stays responsive meanwhile.
+const NONYIELDING_LIMIT: Duration = Duration::from_secs(20);
 /// Roblox's message for a script stopped at that limit.
 pub(crate) const SCRIPT_TIMEOUT: &str = "Script timeout: exhausted allowed execution time";
 /// CPU a task may use between yields (game scripts, callbacks, spawns).
-pub(super) const DEFAULT_TASK_TOTAL: Duration = Duration::from_secs(10);
+pub(super) const DEFAULT_TASK_TOTAL: Duration = Duration::from_secs(20);
 
 #[inline]
 fn empty_owner() -> Arc<str> {

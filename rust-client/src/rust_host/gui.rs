@@ -424,6 +424,9 @@ struct LayoutScratch {
     grid_occupancy: Vec<bool>,
     hits: Vec<GuiHit>,
     skipped_gui: usize,
+    /// A box this pass came from a provisional AutomaticSize guess, so the
+    /// pass's other boxes may rest on it and must not outlive the pass.
+    used_provisional: bool,
     // Per-parent sibling slots in draw order. Do not reorder the layout
     // arena: list, grid and page layouts depend on its original order.
     paint_slots: Vec<(i64, u32)>,
@@ -484,6 +487,7 @@ impl LayoutScratch {
         }
         self.hits.clear();
         self.skipped_gui = 0;
+        self.used_provisional = false;
         if self.hits.capacity() > CAP * 2 {
             self.hits.shrink_to(CAP);
         }
@@ -1563,7 +1567,85 @@ fn text_measure(ctx: &WorldRef, id: &str, width: f64) -> Result<[f64; 2], String
     text_measure_at_size(ctx, id, width, Some(size))
 }
 
+/// Measured text per object across layout passes. Each AbsoluteSize read
+/// lays the tree out again, and an AutomaticSize list measures every label
+/// in it each time (about 5 ms a read in Adopt Me's settings menu). An entry
+/// lives until its object is written, as the world's sync log reports.
+struct TextMemo {
+    world: usize,
+    cursor: (u64, u64),
+    entries: HashMap<Arc<str>, Vec<(u64, u64, [f64; 2])>>,
+}
+
+thread_local! {
+    static TEXT_MEMO: RefCell<Option<TextMemo>> = const { RefCell::new(None) };
+}
+
 fn text_measure_at_size(
+    ctx: &WorldRef,
+    id: &str,
+    width: f64,
+    size: Option<f64>,
+) -> Result<[f64; 2], String> {
+    let key = (width.to_bits(), size.map_or(u64::MAX, f64::to_bits));
+    let world_key = Rc::as_ptr(ctx) as usize;
+    // Style rules can restyle an object without writing it: no memo then.
+    let memo_ok = {
+        let world = ctx.borrow();
+        world.nodes.class_count(&["StyleRule", "StyleSheet"]) == 0
+    };
+    if memo_ok {
+        let hit = TEXT_MEMO.with(|cell| {
+            let world = ctx.borrow();
+            let mut slot = cell.borrow_mut();
+            let now = world.nodes.sync_cursor();
+            match slot.as_mut().filter(|memo| memo.world == world_key) {
+                Some(memo) => {
+                    if memo.cursor != now {
+                        let entries = &mut memo.entries;
+                        if !world.nodes.changes_since(memo.cursor, |changed| {
+                            entries.remove(changed);
+                        }) {
+                            entries.clear();
+                        }
+                        memo.cursor = now;
+                    }
+                }
+                None => {
+                    *slot = Some(TextMemo { world: world_key, cursor: now, entries: HashMap::new() })
+                }
+            }
+            slot.as_ref()?
+                .entries
+                .get(id)?
+                .iter()
+                .find(|(w, s, _)| (*w, *s) == key)
+                .map(|(_, _, value)| *value)
+        });
+        if let Some(value) = hit {
+            return Ok(value);
+        }
+    }
+    let value = text_measure_uncached(ctx, id, width, size)?;
+    if memo_ok {
+        TEXT_MEMO.with(|cell| {
+            if let Some(memo) = cell.borrow_mut().as_mut().filter(|memo| memo.world == world_key) {
+                if memo.entries.len() >= 16_384 {
+                    memo.entries.clear();
+                }
+                let shared = shared_id_for(ctx, id);
+                let list = memo.entries.entry(shared).or_default();
+                if list.len() >= 8 {
+                    list.remove(0);
+                }
+                list.push((key.0, key.1, value));
+            }
+        });
+    }
+    Ok(value)
+}
+
+fn text_measure_uncached(
     ctx: &WorldRef,
     id: &str,
     width: f64,
@@ -1751,6 +1833,7 @@ fn box_for_scratch(
     }
     if depth <= MAX_DEPTH && scratch.visiting.iter().any(|v| v.as_ref() == id) {
         if let Some(b) = scratch.provisional.get(id) {
+            scratch.used_provisional = true;
             return Ok(*b);
         }
     }
@@ -5845,12 +5928,59 @@ fn display(ctx: &WorldRef) -> Json {
         }),
     }
 }
+/// Boxes of the last layout passes, valid while nothing in the world has
+/// changed (same world, mutation epoch and display). Scripts read
+/// AbsoluteSize of many siblings in a row; each read used to lay out the
+/// shared parent's list again (Adopt Me's loader spent a third of its time
+/// there).
+struct AbsoluteBoxes {
+    world: usize,
+    epoch: u64,
+    display: Json,
+    boxes: HashMap<Arc<str>, Box2>,
+}
+
+thread_local! {
+    static ABSOLUTE_BOXES: RefCell<Option<AbsoluteBoxes>> = const { RefCell::new(None) };
+}
+
 fn absolute_box(ctx: &WorldRef, id: &str) -> Box2 {
     // Layout can be unresolvable before a ScreenGui is parented (the engine
     // reports zero rather than throwing), so fall back to an empty box.
-    let disp = DisplayInfo::from_world(&ctx.borrow());
+    let (disp, epoch, display) = {
+        let world = ctx.borrow();
+        let display = world.snapshot.get("display").cloned().unwrap_or(Json::Null);
+        (DisplayInfo::from_world(&world), world.nodes.epoch(), display)
+    };
+    let world_key = Rc::as_ptr(ctx) as usize;
+    let cached = ABSOLUTE_BOXES.with(|cell| {
+        let cache = cell.borrow();
+        cache
+            .as_ref()
+            .filter(|c| c.world == world_key && c.epoch == epoch && c.display == display)
+            .and_then(|c| c.boxes.get(id).copied())
+    });
     let size = disp.size;
-    with_layout_scratch(|scratch| box_for_scratch(ctx, id, disp, scratch, None, 0))
+    let computed = match cached {
+        Some(b) => Ok(b),
+        None => with_layout_scratch(|scratch| {
+            let result = box_for_scratch(ctx, id, disp, scratch, None, 0);
+            if result.is_ok() && !scratch.used_provisional {
+                let boxes = std::mem::take(&mut scratch.boxes);
+                ABSOLUTE_BOXES.with(|cell| {
+                    let mut cache = cell.borrow_mut();
+                    match cache.as_mut().filter(|c| {
+                        c.world == world_key && c.epoch == epoch && c.display == display
+                    }) {
+                        Some(c) if c.boxes.len() + boxes.len() <= 16_384 => c.boxes.extend(boxes),
+                        _ => *cache = Some(AbsoluteBoxes { world: world_key, epoch, display, boxes }),
+                    }
+                });
+            }
+            result
+        }),
+    };
+    computed
         .ok()
         .filter(|b| b.attached || b.w != 0. || b.h != 0.)
         .unwrap_or_else(|| detached_box(ctx, id, size.unwrap_or([0., 0.]), 0))
