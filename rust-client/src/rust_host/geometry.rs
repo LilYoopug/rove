@@ -7355,6 +7355,30 @@ fn collision_api(
         .nodes
         .get(receiver)
         .is_some_and(|n| n.class_name == "PhysicsService");
+    // 0.751 (sub_100785544 and its siblings): each deprecated PhysicsService
+    // method logs its warning the first time it is called (a flag per method
+    // on the service), before doing anything else.
+    if is_service {
+        let deprecated = match method {
+            "GetCollisionGroups" => Some("GetCollisionGroups is deprecated, please use GetRegisteredCollisionGroups instead."),
+            "CollisionGroupContainsPart" => Some("CollisionGroupContainsPart is deprecated, please use BasePart.CollisionGroup instead."),
+            "SetPartCollisionGroup" => Some("SetPartCollisionGroup is deprecated, please use BasePart.CollisionGroup instead."),
+            "GetCollisionGroupId" => Some("GetCollisionGroupId is deprecated."),
+            "GetCollisionGroupName" => Some("GetCollisionGroupName is deprecated."),
+            _ => None,
+        };
+        if let Some(text) = deprecated {
+            let key = format!("Rove.DeprecatedCollisionWarned.{method}");
+            if !lua.named_registry_value::<bool>(&key).unwrap_or(false) {
+                lua.set_named_registry_value(&key, true)?;
+                super::source_helpers::engine_warning(
+                    lua,
+                    ctx,
+                    &format!("{text} More info: https://devforum.roblox.com/t/updates-to-collision-groups/1990215"),
+                )?;
+            }
+        }
+    }
     let root = if is_service {
         ctx.borrow()
             .services

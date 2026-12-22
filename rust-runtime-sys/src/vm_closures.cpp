@@ -441,6 +441,11 @@ void unhook_method_at_top(lua_State* L) {
     lua_pop(L, 1);
 }
 
+// Set by instance_namecall around its method lookup, read (and cleared) by
+// instance_index: a method name is not a field, so the NUL rule (below)
+// does not apply to it.
+thread_local bool g_namecall_lookup = false;
+
 int instance_namecall(lua_State* L) {
     const int argc = lua_gettop(L);
     if (argc < 1) {
@@ -458,7 +463,9 @@ int instance_namecall(lua_State* L) {
     const int method_slot = lua_gettop(L);
     lua_pushvalue(L, method_slot);
     begin_nonyieldable(L);
+    g_namecall_lookup = true;
     lua_gettable(L, 1);
+    g_namecall_lookup = false;
     end_nonyieldable(L);
     if (!lua_isfunction(L, -1)) {
         lua_pushliteral(L, "attempt to call missing method '");
@@ -579,6 +586,8 @@ int hookmetamethod(lua_State* L) {
 // this frame: scripts find Roblox's __index as the C function at level 2 of
 // the error's stack.
 int instance_index(lua_State* L) {
+    const bool namecall_lookup = g_namecall_lookup;
+    g_namecall_lookup = false;
     lua_settop(L, 2);
     const int type = lua_type(L, 2);
     if (type == LUA_TNUMBER) {
@@ -586,6 +595,25 @@ int instance_index(lua_State* L) {
     } else if (type != LUA_TSTRING) {
         const char* name = type == LUA_TVECTOR ? "Vector3" : luaT_objtypename(L, luaA_toobject(L, 2));
         luaL_error(L, "invalid argument #2 (string expected, got %s)", name);
+    } else if (!namecall_lookup) {
+        // 0.751 (sub_1014F8DD8) reads a member name up to its first NUL and
+        // warns about the bytes after it: workspace["Name\0x"] is Name.
+        size_t len = 0;
+        const char* key = lua_tolstring(L, 2, &len);
+        const size_t head = std::strlen(key);
+        if (head != len) {
+            lua_rawgetfield(L, LUA_REGISTRYINDEX, "Rove.InvalidStringAtom");
+            if (lua_isfunction(L, -1)) {
+                lua_pushvalue(L, 1);
+                lua_pushlstring(L, key, head);
+                lua_pushnumber(L, double(len - head));
+                lua_call(L, 3, 0);
+            } else {
+                lua_pop(L, 1);
+            }
+            lua_pushlstring(L, key, head);
+            lua_replace(L, 2);
+        }
     }
     lua_pushvalue(L, lua_upvalueindex(1));
     lua_insert(L, 1);

@@ -11160,6 +11160,15 @@ impl UserData for InstanceHandle {
             |lua, this, (raw_key, value): (mlua::LuaString, Value)| {
                 let raw_key = raw_key.to_str()?;
                 let raw_key: &str = &raw_key;
+                // As __index: the name ends at its first NUL, with a warning.
+                let raw_key: &str = match raw_key.split_once('\0') {
+                    Some((head, tail)) => {
+                        let class = this.ctx()?.borrow().nodes.class_name(&this.id).unwrap_or_default().to_owned();
+                        invalid_string_atom_warning(lua, &class, head, tail.len() + 1)?;
+                        head
+                    }
+                    None => raw_key,
+                };
                 // A desynchronized Actor may read instances, but must resume
                 // in serial context before writing their properties.
                 if uses_actor_namespace(&this.ctx()?) && super::scheduler::is_parallel(lua) {
@@ -12304,6 +12313,7 @@ fn register_effect_methods(ctx: &WorldRef) {
 use super::web_lookup;
 
 pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
+    install_invalid_string_atom_hook(lua)?;
     lua.set_app_data(Rc::downgrade(ctx));
     register_effect_methods(ctx);
     live_collections::install(ctx);
@@ -13251,6 +13261,44 @@ type FastMap<K, V> = hashbrown::HashMap<K, V, foldhash::fast::RandomState>;
 struct MemberPlans {
     generation: std::cell::Cell<u64>,
     by_class: RefCell<FastMap<Box<str>, FastMap<Box<[u8]>, MemberPlan>>>,
+}
+
+/// 0.751's warning for a member name with bytes after a NUL (the first
+/// InvalidStringAtomWarningLimit, 100, per VM; then silent).
+pub(super) fn invalid_string_atom_warning(lua: &Lua, class: &str, name: &str, extra: usize) -> mlua::Result<()> {
+    const KEY: &str = "Rove.InvalidStringAtomWarnings";
+    let count: i64 = lua.named_registry_value(KEY).unwrap_or(0);
+    if count >= 100 {
+        return Ok(());
+    }
+    lua.set_named_registry_value(KEY, count + 1)?;
+    super::source_helpers::engine_warning_with_stack(
+        lua,
+        &format!(
+            "Field of {class} is accessed with a string that contains {extra} extra byte(s) after the property name {name}, this will error in the future"
+        ),
+    )
+}
+
+pub(super) fn install_invalid_string_atom_hook(lua: &Lua) -> mlua::Result<()> {
+    lua.set_named_registry_value(
+        "Rove.InvalidStringAtom",
+        lua.create_function(|lua, (instance, name, extra): (Value, String, f64)| {
+            let class = match &instance {
+                Value::UserData(ud) => ud
+                    .borrow::<InstanceHandle>()
+                    .ok()
+                    .and_then(|handle| {
+                        let ctx = handle.ctx().ok()?;
+                        let class = ctx.borrow().nodes.class_name(&handle.id).map(str::to_owned);
+                        class
+                    })
+                    .unwrap_or_default(),
+                _ => String::new(),
+            };
+            invalid_string_atom_warning(lua, &class, &name, extra as usize)
+        })?,
+    )
 }
 
 fn fast_member(lua: &Lua, this: &InstanceHandle, raw_key: &mlua::LuaString) -> Option<mlua::Result<Value>> {

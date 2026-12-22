@@ -343,6 +343,10 @@ impl Color3 {
         };
         crate::engine_color3::to_hex(input).unwrap_or(*b"000000")
     }
+    /// A component above 1 or below 0, compared as floats (NaN is neither).
+    fn out_of_unit_range(&self) -> bool {
+        [self.r, self.g, self.b].iter().any(|&v| { let v = v as f32; v > 1.0 || v < 0.0 })
+    }
     fn hsv(self) -> (f64, f64, f64) {
         let input = crate::engine_color3::Color3Value {
             r: self.r,
@@ -407,7 +411,15 @@ impl UserData for Color3 {
         m.add_function("ToHSV", |lua, args: mlua::MultiValue| {
             let c = super::arg_cast::check_userdata::<Self>(lua, &args, 0, "ToHSV", "Color3")?;
             let clamp = |v: f64| if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v };
-            Ok(Self { r: clamp(c.r), g: clamp(c.g), b: clamp(c.b) }.hsv())
+            let hsv = Self { r: clamp(c.r), g: clamp(c.g), b: clamp(c.b) }.hsv();
+            // 0.751 (sub_101416580): the warning, after the conversion.
+            if c.out_of_unit_range() {
+                super::source_helpers::engine_warning_with_stack(
+                    lua,
+                    "When converting to HSV, color values must be within the range of [0, 1]. Out-of-range values have been clamped.",
+                )?;
+            }
+            Ok(hsv)
         });
         m.add_function("ToHex", |lua, args: mlua::MultiValue| {
             let c = super::arg_cast::check_userdata::<Self>(lua, &args, 0, "ToHex", "Color3")?;
@@ -418,7 +430,15 @@ impl UserData for Color3 {
                 ));
             }
             let clamp = |v: f64| v.clamp(0.0, 1.0);
-            lua.create_string(Self { r: clamp(c.r), g: clamp(c.g), b: clamp(c.b) }.hex_bytes())
+            let hex = lua.create_string(Self { r: clamp(c.r), g: clamp(c.g), b: clamp(c.b) }.hex_bytes())?;
+            // 0.751 (sub_101416760).
+            if c.out_of_unit_range() {
+                super::source_helpers::engine_warning_with_stack(
+                    lua,
+                    "When converting to Hex, color values must be within the range of [0, 1]. Out-of-range values have been clamped.",
+                )?;
+            }
+            Ok(hex)
         });
         m.add_function("GetLuminance", |lua, args: mlua::MultiValue| {
             let c = super::arg_cast::check_userdata::<Self>(lua, &args, 0, "GetLuminance", "Color3")?;

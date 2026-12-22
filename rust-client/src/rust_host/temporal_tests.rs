@@ -221,7 +221,8 @@ fn random_clone_forks_independent_midstream_state_and_next_unit_vector_is_spheri
             -- Roblox ignores a second seed argument.
             assert(typeof(Random.new(1, 2)) == "Random")
             assert(not pcall(function() Random.new("bad") end))
-            assert(not pcall(function() Random.new(math.huge) end))
+            -- 0.751 clamps an out-of-range seed to 0 with a warning.
+            assert(pcall(function() Random.new(math.huge) end))
             -- Roblox (checked): Clone and NextUnitVector ignore arguments.
             assert(typeof(base:Clone(1)) == "Random")
             assert(typeof(base:NextUnitVector(1)) == "Vector3")

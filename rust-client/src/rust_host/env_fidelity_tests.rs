@@ -1392,3 +1392,102 @@ fn task_times_that_are_nan_or_infinite_warn_and_count_as_zero() {
     let delay = "Calling task.delay(t, f) where t is either NaN or infinite will cause t to default to 0.";
     assert_eq!(messages, vec![wait, wait, wait, delay]);
 }
+
+#[test]
+fn member_names_end_at_a_nul_with_roblox_warning() {
+    // 0.751 (sub_1014F8DD8, from Instance __index and __newindex): the name
+    // is read up to its first NUL and a warning names the extra bytes. Rove
+    // returned nil for workspace["Name\0x"] and failed the write.
+    let (lua, _ctx, sched) = setup();
+    run(
+        &lua,
+        &sched,
+        r#"
+        shared.messages = {}
+        game:GetService("LogService").MessageOut:Connect(function(text, kind)
+            if kind == Enum.MessageType.MessageWarning then
+                table.insert(shared.messages, (text:match("^[^\n]*")))
+            end
+        end)
+        local part = Instance.new("Part")
+        part.Name = "Thing"
+        assert(part["Name\0abc"] == "Thing")
+        assert(part["ClassName\0"] == "Part")
+        part["Name\0zz"] = "Renamed"
+        assert(part.Name == "Renamed")
+        "#,
+    );
+    let messages: Vec<String> = lua.load("return shared.messages").eval().unwrap();
+    assert_eq!(messages, vec![
+        "Field of Part is accessed with a string that contains 4 extra byte(s) after the property name Name, this will error in the future",
+        "Field of Part is accessed with a string that contains 1 extra byte(s) after the property name ClassName, this will error in the future",
+        "Field of Part is accessed with a string that contains 3 extra byte(s) after the property name Name, this will error in the future",
+    ]);
+}
+
+#[test]
+fn color_conversions_and_random_seeds_warn_like_roblox() {
+    // 0.751: Color3:ToHSV/ToHex clamp and warn (sub_101416580/760; the
+    // static Color3.toHSV neither clamps nor warns); Random.new clamps a seed
+    // beyond +/-(2^53 - 1) to 0 with a warning and takes NaN as 0
+    // (sub_101424A20). Rove raised for both seeds.
+    let (lua, _ctx, sched) = setup();
+    run(
+        &lua,
+        &sched,
+        r#"
+        shared.messages = {}
+        game:GetService("LogService").MessageOut:Connect(function(text, kind)
+            if kind == Enum.MessageType.MessageWarning then
+                table.insert(shared.messages, (text:match("^[^\n]*")))
+            end
+        end)
+        assert(Color3.new(2, -1, 0.5):ToHex() == "ff0080")
+        local h, s, v = Color3.new(1.5, 0.2, 0.1):ToHSV()
+        assert(v == 1)
+        local _, _, sv = Color3.toHSV(Color3.new(1.5, 0.2, 0.1))
+        assert(sv == 1.5)
+        Color3.new(0.5, 0.5, 0.5):ToHex()
+        local zero = Random.new(0):NextInteger(1, 1000000)
+        assert(Random.new(1e300):NextInteger(1, 1000000) == zero)
+        assert(Random.new(0/0):NextInteger(1, 1000000) == zero)
+        assert(Random.new(-math.huge):NextInteger(1, 1000000) == zero)
+        assert(Random.new(2^53 - 1):NextInteger(1, 1000000) ~= nil)
+        "#,
+    );
+    let messages: Vec<String> = lua.load("return shared.messages").eval().unwrap();
+    assert_eq!(messages, vec![
+        "When converting to Hex, color values must be within the range of [0, 1]. Out-of-range values have been clamped.",
+        "When converting to HSV, color values must be within the range of [0, 1]. Out-of-range values have been clamped.",
+        "Seed '1e+300', passed to Random.new(), clamped to 0. For consistent cross-platform behavior seed should be within the range of [-9007199254740991, 9007199254740991]",
+        "Seed '-inf', passed to Random.new(), clamped to 0. For consistent cross-platform behavior seed should be within the range of [-9007199254740991, 9007199254740991]",
+    ]);
+}
+
+#[test]
+fn deprecated_collision_group_methods_warn_once_each() {
+    // 0.751: the first call of each deprecated PhysicsService method logs
+    // its deprecation line with the devforum link; later calls are quiet.
+    let (lua, _ctx, sched) = setup();
+    run(
+        &lua,
+        &sched,
+        r#"
+        shared.messages = {}
+        game:GetService("LogService").MessageOut:Connect(function(text, kind)
+            if kind == Enum.MessageType.MessageWarning then
+                table.insert(shared.messages, text)
+            end
+        end)
+        local physics = game:GetService("PhysicsService")
+        pcall(physics.GetCollisionGroups, physics)
+        pcall(physics.GetCollisionGroups, physics)
+        pcall(physics.GetCollisionGroupName, physics, 0)
+        "#,
+    );
+    let messages: Vec<String> = lua.load("return shared.messages").eval().unwrap();
+    assert_eq!(messages, vec![
+        "GetCollisionGroups is deprecated, please use GetRegisteredCollisionGroups instead. More info: https://devforum.roblox.com/t/updates-to-collision-groups/1990215",
+        "GetCollisionGroupName is deprecated. More info: https://devforum.roblox.com/t/updates-to-collision-groups/1990215",
+    ]);
+}

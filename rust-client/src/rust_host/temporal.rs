@@ -1122,6 +1122,42 @@ fn next_fraction(v: &mut RandomValue) -> f64 {
     let hi = next_u32(v) as u64;
     ((lo | (hi << 32)) as f64) * 2f64.powi(-64)
 }
+/// A double as {fmt}'s `{}` writes it: shortest round-trip digits, in
+/// exponent form below 1e-4 or from 1e16 (`1e+300`, `-9007199254740991`).
+fn fmt_double(x: f64) -> String {
+    if !x.is_finite() {
+        return if x.is_nan() { "nan".into() } else if x < 0.0 { "-inf".into() } else { "inf".into() };
+    }
+    if x == 0.0 {
+        return if x.is_sign_negative() { "-0".into() } else { "0".into() };
+    }
+    let sci = format!("{x:e}");
+    let (mantissa, exp) = sci.split_once('e').unwrap_or((&sci, "0"));
+    let exp: i32 = exp.parse().unwrap_or(0);
+    if !(-4..16).contains(&exp) {
+        let sign = if exp < 0 { '-' } else { '+' };
+        format!("{mantissa}e{sign}{:02}", exp.abs())
+    } else {
+        format!("{x}")
+    }
+}
+/// 0.751 (sub_101424A20): a seed beyond +/-(2^53 - 1) warns and is 0, NaN is
+/// 0, and the rest truncate toward zero.
+fn seed_checked(lua: &Lua, n: f64) -> Result<u64> {
+    if n.abs() > MAX_SEED {
+        super::source_helpers::engine_warning_with_stack(
+            lua,
+            &format!(
+                "Seed '{}', passed to Random.new(), clamped to 0. For consistent cross-platform behavior seed should be within the range of [{}, {}]",
+                fmt_double(n),
+                fmt_double(-MAX_SEED),
+                fmt_double(MAX_SEED)
+            ),
+        )?;
+        return seed(0.0);
+    }
+    seed(if n.is_nan() { 0.0 } else { n })
+}
 fn seed(n: f64) -> Result<u64> {
     finite(n)?;
     if n < -MAX_SEED || n > MAX_SEED {
@@ -1141,10 +1177,10 @@ fn random_new(lua: &Lua, args: mlua::Variadic<Value>) -> Result<AnyUserData> {
                 .map_err(|_| error("Random.new could not read host entropy"))?;
             seed((u64::from_ne_bytes(b) & MAX_SEED as u64) as f64)?
         }
-        Some(Value::Integer(i)) => seed(*i as f64)?,
-        Some(Value::Number(n)) => seed(*n)?,
+        Some(Value::Integer(i)) => seed_checked(lua, *i as f64)?,
+        Some(Value::Number(n)) => seed_checked(lua, *n)?,
         Some(v @ Value::String(_)) => match lua.coerce_number(v.clone())? {
-            Some(n) => seed(n)?,
+            Some(n) => seed_checked(lua, n)?,
             None => return Err(error("invalid argument #1 to 'new' (number expected, got string)")),
         },
         Some(other) => {
