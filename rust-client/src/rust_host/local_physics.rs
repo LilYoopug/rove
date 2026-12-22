@@ -17484,6 +17484,7 @@ mod tests {
 
     #[test]
     fn received_group_format_switch_replaces_local_service_edits() {
+    crate::rust_host::services::allow_collision_group_definitions();
         for binary_first in [true, false] {
             let (lua, ctx, _) = setup_world(Vec::new());
             let binary = ("CollisionGroupData", json!({"$bytes_hex":"01020004010000000744656661756c740104020000000547686f7374"}));
@@ -17515,6 +17516,7 @@ mod tests {
 
     #[test]
     fn binary_collision_group_service_edits_reach_rays_and_saved_data() {
+    crate::rust_host::services::allow_collision_group_definitions();
         let (lua, ctx, _) = setup_world(Vec::new());
         let data = json!({"$bytes_hex":"01020004010000000744656661756c740104020000000547686f7374"});
         world::set_engine_property(&ctx, "ws", "CollisionGroupData", data, None).unwrap();

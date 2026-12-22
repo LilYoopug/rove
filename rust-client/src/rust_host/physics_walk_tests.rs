@@ -5481,6 +5481,7 @@ fn sampled_floor_tracks_welded_collision_exclusions_between_steps() {
 
 #[test]
 fn sampled_floor_tracks_collision_rules_between_steps() {
+    crate::rust_host::services::allow_collision_group_definitions();
     run(r#"
         local physics=game:GetService("PhysicsService")
         physics:RegisterCollisionGroup("Deck")

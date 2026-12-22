@@ -1491,3 +1491,53 @@ fn deprecated_collision_group_methods_warn_once_each() {
         "GetCollisionGroupName is deprecated. More info: https://devforum.roblox.com/t/updates-to-collision-groups/1990215",
     ]);
 }
+
+#[test]
+fn collision_group_definitions_refuse_a_client_like_roblox() {
+    // 0.751: Register/Unregister/Rename/SetCollidable refuse a client
+    // outright; the deprecated Create/Remove warn once and check the name
+    // first (sub_100785544, sub_100785414, sub_1007850DC).
+    let (lua, _ctx, sched) = setup();
+    run(
+        &lua,
+        &sched,
+        r#"
+        shared.messages = {}
+        game:GetService("LogService").MessageOut:Connect(function(text, kind)
+            if kind == Enum.MessageType.MessageWarning then
+                table.insert(shared.messages, text)
+            end
+        end)
+        local physics = game:GetService("PhysicsService")
+        local function e(f, ...)
+            local ok, message = pcall(f, physics, ...)
+            assert(not ok)
+            return message
+        end
+        shared.errors = {
+            e(physics.RegisterCollisionGroup, "Default"),
+            e(physics.CreateCollisionGroup, "Default"),
+            e(physics.CreateCollisionGroup, ""),
+            e(physics.CreateCollisionGroup, string.rep("x", 101)),
+            e(physics.CreateCollisionGroup, string.rep("x", 100)),
+            e(physics.RemoveCollisionGroup, "Gone"),
+            e(physics.RenameCollisionGroup, "A", "B"),
+        }
+        "#,
+    );
+    let errors: Vec<String> = lua.load("return shared.errors").eval().unwrap();
+    assert_eq!(errors, vec![
+        "This API can only be used on the server!",
+        "Can not use/change the Default collision group.",
+        "Collision group requires a valid name.",
+        "Collision group name length cannot exceed 100 chars",
+        "This API can only be used on the server!",
+        "This API can only be used on the server!",
+        "This API can only be used on the server!",
+    ]);
+    let messages: Vec<String> = lua.load("return shared.messages").eval().unwrap();
+    assert_eq!(messages, vec![
+        "CreateCollisionGroup is deprecated, please use RegisterCollisionGroup instead. More info: https://devforum.roblox.com/t/updates-to-collision-groups/1990215",
+        "RemoveCollisionGroup is deprecated, please use UnregisterCollisionGroup instead. More info: https://devforum.roblox.com/t/updates-to-collision-groups/1990215",
+    ]);
+}

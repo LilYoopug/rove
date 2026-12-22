@@ -202,11 +202,29 @@ fn chain(ctx: &WorldRef, parents: &HashMap<String, Option<String>>, id: &str) ->
 /// tagged instance whose ancestry passes through `x`. Extra entries are harmless, since
 /// each candidate's membership is checked again.
 #[derive(Default)]
-struct Index(HashMap<String, Vec<String>>);
+struct Index(HashMap<String, Vec<std::rc::Rc<str>>>);
 impl Index {
+    // Walks the ancestry borrowed, and shares one id per tagged instance:
+    // a full index of a large game (Brookhaven) allocated a key and a copy
+    // of the id at every level for every tagged instance, on each batch.
     fn add(&mut self, ctx: &WorldRef, parents: &HashMap<String, Option<String>>, tagged: &str) {
-        for ancestor in chain(ctx, parents, tagged) {
-            self.0.entry(ancestor).or_default().push(tagged.to_owned());
+        let shared: std::rc::Rc<str> = tagged.into();
+        let world = ctx.borrow();
+        let mut remaining = world.nodes.len().saturating_add(parents.len()).saturating_add(1);
+        let mut current = Some(std::borrow::Cow::Borrowed(tagged));
+        while let Some(id) = current {
+            if remaining == 0 {
+                break;
+            }
+            remaining -= 1;
+            match self.0.get_mut(id.as_ref()) {
+                Some(below) => below.push(shared.clone()),
+                None => { self.0.insert(id.to_string(), vec![shared.clone()]); }
+            }
+            current = match parents.get(id.as_ref()) {
+                Some(parent) => parent.as_deref().map(std::borrow::Cow::Borrowed),
+                None => world.nodes.live_parent_str(&id),
+            };
         }
     }
     /// `id` moved: everything indexed under it is now also under its new ancestry.
@@ -220,7 +238,7 @@ impl Index {
         }
     }
     fn under(&self, id: &str) -> HashSet<String> {
-        let mut out: HashSet<String> = self.0.get(id).into_iter().flatten().cloned().collect();
+        let mut out: HashSet<String> = self.0.get(id).into_iter().flatten().map(|id| id.to_string()).collect();
         out.insert(id.to_owned());
         out
     }

@@ -3849,6 +3849,7 @@ fn lighting_syncs_clock_time_time_of_day_minutes_and_computes_unit_solar_lunar_v
 
 #[test]
 fn chat_social_avatar_editor_and_physics_services_work_without_geometry_collisions() {
+    crate::rust_host::services::allow_collision_group_definitions();
     use super::scheduler;
     use std::time::{Duration, Instant};
 

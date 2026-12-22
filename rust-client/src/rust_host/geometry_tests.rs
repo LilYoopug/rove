@@ -2086,6 +2086,7 @@ fn are_parts_touching_others_handles_flush_contacts_tolerance_and_part_list() ->
 
 #[test]
 fn unknown_group_queries_do_not_use_the_default_mask_or_register_names() -> mlua::Result<()> {
+    crate::rust_host::services::allow_collision_group_definitions();
     let (lua, ctx) = spatial_test_world(vec![]);
     lua.load(r#"
         local phys = game:GetService("PhysicsService")

@@ -9022,6 +9022,23 @@ fn validate_collision_group_name(value: Option<&Value>, method: &str) -> mlua::R
     Ok(raw.to_str()?.to_string())
 }
 
+#[cfg(test)]
+thread_local! {
+    static GROUP_DEFINITIONS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+/// Tests of collision behaviour define their groups through the API, as a
+/// server's replicated groups would arrive; a real client cannot.
+#[cfg(test)]
+pub(crate) fn allow_collision_group_definitions() {
+    GROUP_DEFINITIONS.with(|allowed| allowed.set(true));
+}
+pub(crate) fn collision_group_definitions_allowed() -> bool {
+    #[cfg(test)]
+    { GROUP_DEFINITIONS.with(|allowed| allowed.get()) }
+    #[cfg(not(test))]
+    { false }
+}
+
 fn physics_service_method(
     lua: &Lua,
     ctx: &WorldRef,
@@ -9042,6 +9059,20 @@ fn physics_service_method(
         return Ok(MultiValue::from_vec(vec![Value::Integer(
             MAX_COLLISION_GROUPS as i64,
         )]));
+    }
+    // 0.751 (sub_1007850DC): a running client refuses every definition
+    // change, once the reflection layer has its arguments.
+    let arity = match method {
+        "RegisterCollisionGroup" | "UnregisterCollisionGroup" => 1,
+        "RenameCollisionGroup" => 2,
+        "CollisionGroupSetCollidable" => 3,
+        _ => 0,
+    };
+    if arity != 0 && !collision_group_definitions_allowed() {
+        if let Some(missing) = (0..arity).find(|&i| matches!(values.get(i), None | Some(Value::Nil))) {
+            return Err(mlua::Error::RuntimeError(format!("Argument {} missing or nil", missing + 1)));
+        }
+        return Err(mlua::Error::RuntimeError("This API can only be used on the server!".into()));
     }
     if let Some(table) = load_workspace_collision_groups(ctx)? {
         with_physics_service_state(lua, ctx, |state| {

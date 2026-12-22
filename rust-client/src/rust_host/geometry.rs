@@ -7365,6 +7365,8 @@ fn collision_api(
             "SetPartCollisionGroup" => Some("SetPartCollisionGroup is deprecated, please use BasePart.CollisionGroup instead."),
             "GetCollisionGroupId" => Some("GetCollisionGroupId is deprecated."),
             "GetCollisionGroupName" => Some("GetCollisionGroupName is deprecated."),
+            "CreateCollisionGroup" => Some("CreateCollisionGroup is deprecated, please use RegisterCollisionGroup instead."),
+            "RemoveCollisionGroup" => Some("RemoveCollisionGroup is deprecated, please use UnregisterCollisionGroup instead."),
             _ => None,
         };
         if let Some(text) = deprecated {
@@ -7402,9 +7404,28 @@ fn collision_api(
             | "RenameCollisionGroup"
             | "CollisionGroupSetCollidable"
     ) {
-        return Err(err(
-            "collision group definitions can only be changed by the server",
-        ));
+        // 0.751: a running client refuses every definition change, on
+        // PhysicsService (sub_1007850DC) and on a WorldRoot (sub_1007CA9E4).
+        // The two deprecated forms check the name first (sub_100785414).
+        if is_service && matches!(method, "CreateCollisionGroup" | "RemoveCollisionGroup") {
+            let name = match vals.first() {
+                Some(value @ (Value::String(_) | Value::Integer(_) | Value::Number(_))) => lua
+                    .coerce_string(value.clone())?
+                    .and_then(|s| s.to_str().ok().map(|s| s.to_string()))
+                    .unwrap_or_default(),
+                _ => return Err(err("Argument 1 missing or nil")),
+            };
+            if name.is_empty() {
+                return Err(err("Collision group requires a valid name."));
+            }
+            if name == "Default" {
+                return Err(err("Can not use/change the Default collision group."));
+            }
+            if name.len() > 100 {
+                return Err(err("Collision group name length cannot exceed 100 chars"));
+            }
+        }
+        return Err(err("This API can only be used on the server!"));
     }
     if method == "GetMaxCollisionGroups" {
         return Ok(MultiValue::from_vec(vec![Value::Integer(32)]));

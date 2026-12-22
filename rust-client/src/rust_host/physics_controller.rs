@@ -2130,6 +2130,7 @@ mod checks {
 
     #[test]
     fn sensor_filter_tracks_weld_and_collision_group_edits_between_steps() {
+    crate::rust_host::services::allow_collision_group_definitions();
         run(r#"
             workspace.Gravity=0
             local physics=game:GetService("PhysicsService")
