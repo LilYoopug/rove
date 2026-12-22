@@ -2232,8 +2232,8 @@ fn sound_session_playback_advances_time_and_fires_all_lifecycle_signals() {
         assert(not pcall(function() s.IsPaused = false end))
         assert(not pcall(function() s.TimeLength = 5 end))
         assert(not pcall(function() s.IsLoaded = true end))
-        assert(not pcall(function() s.Volume = -0.1 end))
-        assert(not pcall(function() s.Volume = 10.1 end))
+        s.Volume = -0.1; assert(s.Volume == 0, "Volume clamps at 0")
+        s.Volume = 10.1; assert(s.Volume == 10, "Volume clamps at 10")
         assert(not pcall(function() s.PlaybackSpeed = -1 end))
         assert(not pcall(function() s.TimePosition = -1 end))
 
@@ -3074,7 +3074,7 @@ fn destroyed_sound_accepts_property_writes_and_stays_silent() {
         assert(s.SoundId == "rbxassetid://777", "SoundId kept")
         assert(s.IsPlaying == false, "a destroyed sound never plays")
         assert(not pcall(function() s.Parent = workspace end), "Parent stays locked")
-        assert(not pcall(function() s.Volume = 11 end), "bounds still apply")
+        s.Volume = 11; assert(s.Volume == 10, "bounds still apply")
     "#,
     )
     .exec()
@@ -3519,4 +3519,37 @@ fn tracks_of_a_forgotten_animator_are_pruned() {
     assert!(ctx.borrow_mut().forget_destroyed(&destroyed) >= 3);
     step(&lua, &ctx, 0.1).unwrap();
     assert_eq!(ensure_store(&lua).tracks.len(), 0);
+}
+
+#[test]
+fn tweens_accept_non_finite_goals_and_end_on_them() {
+    let snapshot = serde_json::json!({
+        "version": 1,
+        "sequence": 0,
+        "services": {"Workspace": "workspace"},
+        "nodes": [
+            {"id": "game", "class_name": "DataModel", "name": "game"},
+            {"id": "workspace", "class_name": "Workspace", "name": "Workspace", "parent": "game"}
+        ]
+    });
+    let ctx = Rc::new(RefCell::new(world::World::from_snapshot(&snapshot, None).unwrap()));
+    let lua = Lua::new();
+    let sched = Rc::new(RefCell::new(super::super::scheduler::Scheduler::new()));
+    super::super::scheduler::install(&lua, &sched).unwrap();
+    super::super::install_bindings(&lua, &ctx).unwrap();
+    lua.load(r#"
+        local p = Instance.new("Part", workspace)
+        local nan = 0/0
+        local t = game:GetService("TweenService"):Create(p, TweenInfo.new(0), {CFrame = CFrame.new(nan, nan, nan), Transparency = nan})
+        assert(typeof(t) == "Instance")
+        t:Play()
+        target = p
+    "#).exec().unwrap();
+    step(&lua, &ctx, 0.1).unwrap();
+    let _ = &sched;
+    lua.load(r#"
+        local x = target.CFrame.X
+        assert(x ~= x, "the part ends on the NaN goal: " .. tostring(x))
+        assert(target.Transparency ~= target.Transparency)
+    "#).exec().unwrap();
 }

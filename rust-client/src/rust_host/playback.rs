@@ -1095,7 +1095,36 @@ fn numeric_tree_match(a: &Json, b: &Json) -> bool {
         _ => false,
     }
 }
+/// A NaN or infinite number, as values::to_json writes one ({"$number":"nan"}).
+fn is_nonfinite_tag(v: &Json) -> bool {
+    v.as_object().is_some_and(|o| o.len() == 1 && o.contains_key("$number"))
+}
+fn has_nonfinite(v: &Json) -> bool {
+    match v {
+        Json::Array(items) => items.iter().any(has_nonfinite),
+        Json::Object(o) => is_nonfinite_tag(v) || o.values().any(has_nonfinite),
+        _ => false,
+    }
+}
+/// Same type and layout, counting a non-finite number as a number.
+fn same_shape(a: &Json, b: &Json) -> bool {
+    let number = |v: &Json| v.is_number() || is_nonfinite_tag(v);
+    match (a, b) {
+        _ if number(a) || number(b) => number(a) && number(b),
+        (Json::Array(x), Json::Array(y)) => x.len() == y.len() && x.iter().zip(y).all(|(p, q)| same_shape(p, q)),
+        (Json::Object(x), Json::Object(y)) => x.len() == y.len()
+            && x.iter().all(|(k, v)| y.get(k).is_some_and(|w| same_shape(v, w))),
+        (Json::Bool(_), Json::Bool(_)) | (Json::String(_), Json::String(_)) => true,
+        _ => false,
+    }
+}
+
 pub(super) fn compatible(a: &Json, b: &Json) -> bool {
+    // Roblox does no finite check on goals: a NaN CFrame (Arsenal computes
+    // one) tweens like any other and the property ends NaN.
+    if has_nonfinite(a) || has_nonfinite(b) {
+        return same_shape(a, b);
+    }
     match (a, b) {
         (Json::Number(x), Json::Number(y)) => {
             x.as_f64().is_some_and(f64::is_finite) && y.as_f64().is_some_and(f64::is_finite)
@@ -1155,6 +1184,12 @@ fn lerp_enum(a: &Json, b: &Json, t: f64) -> Option<Json> {
         passed.filter(|(_, v)| *v as f64 >= at).min_by_key(|(_, v)| *v)?
     };
     Some(json!({"type": kind, "name": name, "value": value}))
+}
+/// Sound.Volume keeps 0..10 and never raises: games lerp it with frame time
+/// and overshoot below 0 on a long frame (Arsenal's menu music does).
+fn clamp_volume(n: f64) -> f64 {
+    let n = n as f32 as f64;
+    if n.is_nan() { 0.0 } else { n.clamp(0.0, 10.0) }
 }
 fn lerp_f64(a: f64, b: f64, t: f64) -> f64 {
     if t == 0.0 {
@@ -1229,6 +1264,10 @@ pub(super) fn tween_value(_lua: &Lua, a: &Json, b: &Json, t: f64) -> mlua::Resul
 pub(super) fn sample_value(a: &Json, b: &Json, t: f64) -> mlua::Result<Json> {
     if !t.is_finite() {
         return Err(err("Tween alpha must be finite"));
+    }
+    // a + (b - a) * t with a non-finite part is non-finite for every t > 0.
+    if has_nonfinite(a) || has_nonfinite(b) {
+        return Ok(if t > 0.0 { b.clone() } else { a.clone() });
     }
     if let (Json::Object(x), Json::Object(y)) = (a, b) {
         if x.len() == 1 && y.len() == 1 {
@@ -2716,11 +2755,7 @@ fn sound_setter(
                 s.speed = n;
             }
             "Volume" => {
-                let n = number_value(&value)? as f32 as f64;
-                if !n.is_finite() || !(0.0..=10.0).contains(&n) {
-                    return Err(err("Volume must be finite and between 0 and 10"));
-                }
-                s.volume = n;
+                s.volume = clamp_volume(number_value(&value)?);
             }
             "Playing" => {
                 let Value::Boolean(v) = &value else {
@@ -2785,13 +2820,7 @@ fn checked_sound_value(key: &str, value: &Value) -> mlua::Result<Json> {
             }
             json!(n)
         }
-        "Volume" => {
-            let n = number_value(value)? as f32 as f64;
-            if !n.is_finite() || !(0.0..=10.0).contains(&n) {
-                return Err(err("Volume must be finite and between 0 and 10"));
-            }
-            json!(n)
-        }
+        "Volume" => json!(clamp_volume(number_value(value)?)),
         "Playing" | "Looped" => {
             let Value::Boolean(v) = value else {
                 return Err(err(if key == "Playing" { "Playing must be boolean" } else { "Looped must be boolean" }));
