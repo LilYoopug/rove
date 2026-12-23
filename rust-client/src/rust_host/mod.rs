@@ -356,6 +356,8 @@ mod derived_reads_tests;
 #[cfg(test)]
 mod received_values_tests;
 #[cfg(test)]
+mod physics_props_tests;
+#[cfg(test)]
 #[path = "instance_new_creatable_tests.rs"]
 mod instance_new_creatable_tests;
 #[cfg(test)]

@@ -115,7 +115,11 @@ fn received_sound_pitch_is_its_playback_speed() -> mlua::Result<()> {
 }
 
 /// A received model's WorldPivot is the WorldPivotData the server sent,
-/// rotation included; with none it follows the bounds of its parts.
+/// rotation included; with none it is the centre of its parts' bounds, turned
+/// like its part with the widest footprint. A Tool pivots on its Handle (read
+/// on a real 0.751 client in Work at a Pizza Place, 23 Dec 2026: the Delete
+/// tool's GetPivot is its Handle's CFrame, its WorldPivot the turned
+/// WorldPivotData).
 #[test]
 fn received_world_pivot_data_is_the_model_pivot() -> mlua::Result<()> {
     for world in worlds(&received()) {
@@ -126,10 +130,10 @@ fn received_world_pivot_data_is_the_model_pivot() -> mlua::Result<()> {
             local function near(a, b) return (a.Position - b.Position).Magnitude < 1e-4
                 and a.LookVector:Dot(b.LookVector) > 0.9999 end
             assert(near(tool.WorldPivot, want), tostring(tool.WorldPivot))
-            assert(near(tool:GetPivot(), want), tostring(tool:GetPivot()))
-            -- No pivot data: the bounds centre, unrotated.
+            assert(near(tool:GetPivot(), CFrame.new(10, 2, 3)), tostring(tool:GetPivot()))
+            -- No pivot data: the bounds centre, turned like its only part.
             local loose = rs.Loose
-            assert(near(loose.WorldPivot, CFrame.new(4, 0, 0)), tostring(loose.WorldPivot))
+            assert(near(loose.WorldPivot, CFrame.new(4, 0, 0) * CFrame.Angles(0, math.pi / 2, 0)), tostring(loose.WorldPivot))
             -- A pivot set here wins over the received one.
             tool.WorldPivot = CFrame.new(1, 2, 3)
             assert(near(tool.WorldPivot, CFrame.new(1, 2, 3)), tostring(tool.WorldPivot))
@@ -206,11 +210,13 @@ fn screenshot_hud_hides_guis_for_captures() -> mlua::Result<()> {
     Ok(())
 }
 
-/// A model with a PrimaryPart pivots on that part, whatever WorldPivotData the
-/// server once sent (the stored pivot only stands in for a missing PrimaryPart),
-/// and PivotTo on a received model moves the pivot it reads afterwards.
+/// A model with a PrimaryPart pivots on that part, while its WorldPivot keeps
+/// whatever WorldPivotData the server sent (read on a real 0.751 client in Work
+/// at a Pizza Place, 23 Dec 2026: the character's WorldPivot is its spawn
+/// pivot 16 studs from the HumanoidRootPart it pivots on), and PivotTo on a
+/// received model moves the pivot it reads afterwards.
 #[test]
-fn received_world_pivot_data_yields_to_primary_part_and_pivot_to() -> mlua::Result<()> {
+fn received_world_pivot_data_stays_beside_a_primary_part_and_follows_pivot_to() -> mlua::Result<()> {
     let mut snapshot = received();
     let cf = |p: [f64; 3]| json!({"$cframe":{"position":p,"rotation":[1,0,0,0,1,0,0,0,1]}});
     let nodes = snapshot["nodes"].as_array_mut().unwrap();
@@ -224,7 +230,7 @@ fn received_world_pivot_data_yields_to_primary_part_and_pivot_to() -> mlua::Resu
         run(&world, r#"
             local rs = game:GetService("ReplicatedStorage")
             local car = rs.Car
-            assert((car.WorldPivot.Position - Vector3.new(50, 1, -20)).Magnitude < 1e-4, tostring(car.WorldPivot))
+            assert(car.WorldPivot.Position.Magnitude < 1e-4, tostring(car.WorldPivot))
             assert((car:GetPivot().Position - Vector3.new(50, 1, -20)).Magnitude < 1e-4, tostring(car:GetPivot()))
             local tool = rs.Delete
             tool:PivotTo(CFrame.new(-7, 8, 9))

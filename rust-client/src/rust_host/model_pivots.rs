@@ -216,10 +216,7 @@ fn readable(ctx: &WorldRef, id: &str) -> mlua::Result<()> {
 }
 /// The pivot a server sent for a model, as WorldPivotData: WorldPivot is
 /// NotReplicated and replicates under that OptionalCFrame name, nil while the
-/// model has no pivot of its own. Read on a real 0.751 client, 23 Dec 2026:
-/// Work at a Pizza Place's ReplicatedStorage.Delete tool, with no
-/// PrimaryPart, reads a WorldPivot rotated (-0.0166, -0.9764, 0) from the
-/// origin, where the bounds of its parts would have no rotation.
+/// model has no pivot of its own (then it is derived from its parts).
 fn received_pivot(ctx: &WorldRef, id: &str) -> Option<Frame> {
     let value = {
         let w = ctx.borrow();
@@ -431,6 +428,131 @@ fn automatic(ctx: &WorldRef, id: &str) -> bool {
         .get("WorldPivot")
         .is_none_or(|v| Frame::decode_shorthand(v).is_ok_and(|f| f == Frame::identity()))
 }
+/// The first child of a Tool named Handle, when that is a BasePart. A Tool
+/// with no PrimaryPart pivots on it (GetPivot, PivotTo and the bounding box
+/// orientation follow it), though its WorldPivot does not. Read on a real
+/// 0.751 client in Work at a Pizza Place, 23 Dec 2026: a Tool holding a 1x1x1
+/// Handle and a larger part reads GetPivot as the Handle's CFrame times its
+/// PivotOffset, a PrimaryPart wins over the Handle, and a Handle that is a
+/// Model, or a part named Handle inside a Folder, is not used.
+fn tool_handle(ctx: &WorldRef, id: &str) -> Option<String> {
+    if !world::is_a(ctx, id, "Tool") || !ctx.borrow().nodes.is_live(id) {
+        return None;
+    }
+    let handle = ctx.borrow().first_child_named(id, "Handle")?;
+    world::is_a(ctx, &handle, "BasePart").then_some(handle)
+}
+
+/// The descendants of `root` in depth-first child order.
+fn depth_first(ctx: &WorldRef, root: &str, limit: usize) -> Vec<String> {
+    let w = ctx.borrow();
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut stack: Vec<String> = w.children_of(root).into_iter().rev().collect();
+    while let Some(id) = stack.pop() {
+        if out.len() >= limit {
+            break;
+        }
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        stack.extend(w.children_of(&id).into_iter().rev());
+        out.push(id);
+    }
+    out
+}
+
+/// The ground a part's world bounding box covers: its extent along X times
+/// its extent along Z, in float32.
+fn footprint(part: &Frame, size: [f64; 3]) -> f32 {
+    let extent = |row: usize| (0..3).map(|col| part.r[row * 3 + col].abs() as f32 * size[col] as f32).sum::<f32>();
+    extent(0) * extent(2)
+}
+
+fn part_size(value: &Json) -> Option<[f64; 3]> {
+    let size = value.get("$vector3")?.as_array().filter(|v| v.len() == 3)?;
+    let mut out = [0.; 3];
+    for (slot, v) in out.iter_mut().zip(size) {
+        *slot = v.as_f64().filter(|v| v.is_finite() && *v >= 0.)?;
+    }
+    Some(out)
+}
+
+/// The axes a model's derived pivot takes while it has none of its own (no
+/// WorldPivotData, none set here): its PrimaryPart's orientation, else that of
+/// the BasePart below it (at any depth) whose world bounding box covers the
+/// most ground, the first of equals in depth-first child order; the world
+/// axes for a model with no parts. Read on a real 0.751 client in Work at a
+/// Pizza Place, 23 Dec 2026, from models of two or three parts in different
+/// orientations (a WorldModel too): the part with the larger X-by-Z extent
+/// wins whatever its volume, face area, mass,
+/// name (HumanoidRootPart), class (VehicleSeat) or shape, and whether or not
+/// it is the assembly root; a part's PivotOffset does not turn the axes.
+fn derived_axes(ctx: &WorldRef, id: &str, ids: &[String]) -> mlua::Result<Frame> {
+    if let Some(part) = primary(ctx, id)? {
+        return Ok(Frame { p: [0.; 3], ..frame(ctx, &part, "CFrame")? });
+    }
+    let mut best: Option<(f32, Frame)> = None;
+    let mut tied = false;
+    for part in ids {
+        if part == id || !world::is_a(ctx, part, "BasePart") {
+            continue;
+        }
+        let (Ok(cf), Ok(size)) = (pose_property(ctx, part, "CFrame"), pose_property(ctx, part, "Size")) else {
+            continue;
+        };
+        let (Ok(cf), Some(size)) = (Frame::decode_shorthand(&cf), part_size(&size)) else {
+            continue;
+        };
+        let area = footprint(&cf, size);
+        if area.is_nan() {
+            continue;
+        }
+        match best {
+            Some((top, top_frame)) if area == top => tied |= top_frame.r != cf.r,
+            Some((top, _)) if area < top => {}
+            _ => {
+                best = Some((area, cf));
+                tied = false;
+            }
+        }
+    }
+    let Some((top, mut chosen)) = best else {
+        return Ok(Frame::identity());
+    };
+    if tied {
+        // Equal ground in different orientations: the first in depth-first
+        // child order (GetDescendants order) wins.
+        let listed: HashSet<&str> = ids.iter().map(String::as_str).collect();
+        for part in depth_first(ctx, id, MAX_NODES) {
+            if !listed.contains(part.as_str()) || !world::is_a(ctx, &part, "BasePart") {
+                continue;
+            }
+            let (Ok(cf), Ok(size)) = (pose_property(ctx, &part, "CFrame"), pose_property(ctx, &part, "Size")) else {
+                continue;
+            };
+            if let (Ok(cf), Some(size)) = (Frame::decode_shorthand(&cf), part_size(&size)) {
+                if footprint(&cf, size) == top {
+                    chosen = cf;
+                    break;
+                }
+            }
+        }
+    }
+    Ok(Frame { p: [0.; 3], ..chosen })
+}
+
+/// A model's derived pivot: the center of its parts' bounds in its derived
+/// axes. Read on a real 0.751 client in Work at a Pizza Place, 23 Dec 2026:
+/// WorldPivot, GetPivot and GetBoundingBox agree on it for a model with no
+/// PrimaryPart and no pivot of its own, it follows its parts as they move,
+/// and with a PrimaryPart WorldPivot keeps it (in that part's axes) while
+/// GetPivot is the part's own pivot.
+fn derived_pivot(ctx: &WorldRef, id: &str, ids: &[String], tolerate_missing_size: bool) -> mlua::Result<Frame> {
+    let axes = derived_axes(ctx, id, ids)?;
+    Ok(bounds_impl(ctx, ids, axes, tolerate_missing_size)?.0)
+}
+
 fn bounds(ctx: &WorldRef, ids: &[String], axes: Frame) -> mlua::Result<(Frame, [f64; 3])> {
     bounds_impl(ctx, ids, axes, false)
 }
@@ -541,13 +663,12 @@ fn world_pivot(ctx: &WorldRef, id: &str, ids: Option<&[String]>) -> mlua::Result
     }
     if !automatic(ctx, id) {
         if !pivot_set_here(ctx, id) {
+            // The WorldPivotData the server sent is the WorldPivot, even where
+            // a PrimaryPart (which GetPivot follows) has moved on: a real 0.751
+            // client's own character, PrimaryPart HumanoidRootPart, reads the
+            // pivot it spawned at, 16 studs from where it walked to (Work at a
+            // Pizza Place, 23 Dec 2026).
             if let Some(pivot) = received_pivot(ctx, id) {
-                // The stored pivot stands in only for a missing PrimaryPart: a
-                // model with one pivots on that part, which moves while the
-                // WorldPivotData the server sent stays where it was.
-                if let Some(part) = primary(ctx, id)? {
-                    return frame(ctx, &part, "CFrame")?.mul(frame(ctx, &part, "PivotOffset")?);
-                }
                 return Ok(pivot);
             }
         }
@@ -559,15 +680,16 @@ fn world_pivot(ctx: &WorldRef, id: &str, ids: Option<&[String]>) -> mlua::Result
                 .as_ref()
                 .is_some_and(|p| p.property("WorldPivot").ok().flatten().is_some());
         if !known {
-            // Streaming models often omit WorldPivot and PrimaryPart. Use
-            // the PrimaryPart when present, otherwise character root parts
-            // (HumanoidRootPart / Torso / UpperTorso) or geometric bounds.
+            // Streaming models often omit WorldPivot and PrimaryPart. With a
+            // PrimaryPart the pivot is derived in its axes; otherwise use the
+            // character root parts (HumanoidRootPart / Torso / UpperTorso) or
+            // the derived pivot of the parts.
             drop(w);
-            if let Some(part) = primary(ctx, id)? {
-                return frame(ctx, &part, "CFrame");
-            }
-            if let Some(char_root) = character_velocity::character_root_of_model(ctx, id) {
-                return frame(ctx, &char_root, "CFrame");
+            let has_primary = primary(ctx, id)?.is_some();
+            if !has_primary {
+                if let Some(char_root) = character_velocity::character_root_of_model(ctx, id) {
+                    return frame(ctx, &char_root, "CFrame");
+                }
             }
             let owned;
             let ids = match ids {
@@ -577,6 +699,9 @@ fn world_pivot(ctx: &WorldRef, id: &str, ids: Option<&[String]>) -> mlua::Result
                     &owned
                 }
             };
+            if has_primary {
+                return derived_pivot(ctx, id, ids, true);
+            }
             for root_name in ["HumanoidRootPart", "Torso", "UpperTorso"] {
                 if let Some(root) = ids.iter().find(|d| {
                     d.as_str() != id
@@ -594,7 +719,7 @@ fn world_pivot(ctx: &WorldRef, id: &str, ids: Option<&[String]>) -> mlua::Result
                 d.as_str() != id
                     && (world::is_a(ctx, d, "BasePart") || world::is_a(ctx, d, "Terrain"))
             }) {
-                return Ok(bounds_impl(ctx, ids, Frame::identity(), true)?.0);
+                return derived_pivot(ctx, id, ids, true);
             }
             // A model with no parts and no pivot data (every character's Humanoid.Status)
             // answers its default WorldPivot, the origin, as on Roblox (checked: an empty
@@ -618,7 +743,7 @@ fn world_pivot(ctx: &WorldRef, id: &str, ids: Option<&[String]>) -> mlua::Result
         &owned
     };
     let has_humanoid = ids.iter().any(|d| world::is_a(ctx, d, "Humanoid"));
-    Ok(bounds_impl(ctx, ids, Frame::identity(), has_humanoid)?.0)
+    derived_pivot(ctx, id, ids, has_humanoid)
 }
 fn pivot(ctx: &WorldRef, id: &str, ids: Option<&[String]>) -> mlua::Result<Frame> {
     readable(ctx, id)?;
@@ -626,7 +751,7 @@ fn pivot(ctx: &WorldRef, id: &str, ids: Option<&[String]>) -> mlua::Result<Frame
         return world_pivot(ctx, id, None);
     }
     if model(ctx, id) {
-        if let Some(part) = primary(ctx, id)? {
+        if let Some(part) = primary(ctx, id)?.or_else(|| tool_handle(ctx, id)) {
             return frame(ctx, &part, "CFrame")?.mul(frame(ctx, &part, "PivotOffset")?);
         }
         return world_pivot(ctx, id, ids);
@@ -662,47 +787,31 @@ fn automatic_frames(ctx: &WorldRef, ids: &[String]) -> mlua::Result<HashMap<Stri
     if auto.is_empty() {
         return Ok(HashMap::new());
     }
-    let w = ctx.borrow();
-    let mut boxes: HashMap<&str, ([f64; 3], [f64; 3])> = HashMap::new();
-    let mut result = HashMap::new();
-    // Breadth-first input reversed visits children before their parents. Fold
-    // world-axis bounds once, including folders and nested parts/models.
-    for id in ids.iter().rev() {
-        let mut bound = boxes.remove(id.as_str());
-        let merge = |a: &mut Option<([f64; 3], [f64; 3])>, b: ([f64; 3], [f64; 3])| {
-            if let Some(a) = a {
-                for i in 0..3 {
-                    a.0[i] = a.0[i].min(b.0[i]);
-                    a.1[i] = a.1[i].max(b.1[i]);
+    // Each automatic model's parts at any depth (through folders and nested
+    // parts and models), found by walking every listed part's ancestors.
+    let mut members: HashMap<&str, Vec<String>> = auto.iter().map(|id| (*id, Vec::new())).collect();
+    {
+        let listed: HashSet<&str> = ids.iter().map(String::as_str).collect();
+        let w = ctx.borrow();
+        for id in ids {
+            if !world::is_a(ctx, id, "BasePart") {
+                continue;
+            }
+            let mut cursor = w.nodes.parent(id).flatten();
+            while let Some(parent) = cursor.filter(|parent| listed.contains(parent.as_str()) && parent != id) {
+                if let Some(parts) = members.get_mut(parent.as_str()) {
+                    parts.push(id.clone());
                 }
-            } else {
-                *a = Some(b);
+                if parent == ids[0] {
+                    break;
+                }
+                cursor = w.nodes.parent(&parent).flatten();
             }
-        };
-        if world::is_a(ctx, id, "BasePart") {
-            let (cf, size) = bounds_impl(ctx, std::slice::from_ref(id), Frame::identity(), true)?;
-            merge(
-                &mut bound,
-                (
-                    std::array::from_fn(|i| cf.p[i] - size[i] / 2.),
-                    std::array::from_fn(|i| cf.p[i] + size[i] / 2.),
-                ),
-            );
         }
-        if auto.contains(id.as_str()) {
-            let mut frame = Frame::identity();
-            if let Some((low, high)) = bound {
-                frame.p = std::array::from_fn(|i| low[i] / 2. + high[i] / 2.);
-            }
-            result.insert(id.clone(), Frame::from_cf(&frame.value())?);
-        }
-        if let (Some(bound), Some(parent)) =
-            (bound, w.nodes.get(id).and_then(|n| n.parent.as_deref()))
-        {
-            let mut combined = boxes.remove(parent);
-            merge(&mut combined, bound);
-            boxes.insert(parent, combined.unwrap());
-        }
+    }
+    let mut result = HashMap::new();
+    for (model_id, parts) in members {
+        result.insert(model_id.to_owned(), derived_pivot(ctx, model_id, &parts, true)?);
     }
     Ok(result)
 }
@@ -1092,12 +1201,13 @@ fn get_bounds(
         }));
     }
     let ids = descendants(ctx, id)?;
-    // Local automatic pivots are the center of these same world-aligned
-    // bounds. Avoid measuring the whole subtree twice to find that center.
+    // The box takes the axes of the model's pivot. A local automatic pivot is
+    // the center of these same bounds in its derived axes: avoid measuring
+    // the whole subtree twice to find that center.
     let axes = if ctx.borrow().nodes.server_owned(id) == Some(false)
-        && automatic(ctx, id) && primary(ctx, id)?.is_none()
+        && automatic(ctx, id) && primary(ctx, id)?.is_none() && tool_handle(ctx, id).is_none()
     {
-        Frame::identity()
+        derived_axes(ctx, id, &ids)?
     } else {
         pivot(ctx, id, Some(&ids))?
     };
@@ -1157,8 +1267,10 @@ fn pivot_to(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Resu
             record.frame = relocate(*original)?;
         }
     }
-    // Preserve the requested pivot exactly for an unprimaried model.
-    if model(ctx, id) && primary.is_none() {
+    // Preserve the requested pivot exactly for a model that pivots on its
+    // WorldPivot. A Tool that pivots on its Handle carries its WorldPivot
+    // along with its parts.
+    if model(ctx, id) && primary.is_none() && tool_handle(ctx, id).is_none() {
         if let Some(r) = next.iter_mut().find(|r| r.id == id) {
             r.frame = target;
         }

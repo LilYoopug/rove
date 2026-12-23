@@ -380,7 +380,12 @@ fn moving_character_keeps_point_velocity_when_equipping_accessories() {
         end
         local center=root.AssemblyCenterOfMass
         h:AddAccessory(hat)
-        assert((root.AssemblyCenterOfMass-center).Magnitude>0.01)
+        -- A worn accessory adds no mass (read on a real 0.751 client, 23 Dec
+        -- 2026: a worn Handle reads Massless false and Mass 0, and the
+        -- character's AssemblyMass is its body parts' alone), so the centre
+        -- of mass stays where it was.
+        assert(handle.Mass==0,tostring(handle.Mass))
+        assert((root.AssemblyCenterOfMass-center).Magnitude<1e-4,tostring(root.AssemblyCenterOfMass-center))
         check(root,"equip")
         check(handle,"handle")
         h:RemoveAccessories()

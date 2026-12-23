@@ -6339,8 +6339,65 @@ fn nearest_part_point(ctx:&WorldRef,id:&str,p:[f64;3])->mlua::Result<[f64;3]> {
 }
 
 fn get_mass(_lua: &Lua, ctx: &WorldRef, id: &str, _args: MultiValue) -> mlua::Result<MultiValue> {
-    // Roblox (checked) reports masses as float32.
-    Ok(MultiValue::from_vec(vec![Value::Number(part_mass_properties::read(ctx, id)? as f32 as f64)]))
+    Ok(MultiValue::from_vec(vec![Value::Number(script_mass(ctx, id)?)]))
+}
+
+/// The Mass a script reads (BasePart.Mass and GetMass), as float32 like
+/// Roblox (checked) reports masses. A part whose mass its assembly sheds (see
+/// `sheds_mass`) reads 0 while another part is the root of its assembly in a
+/// WorldRoot; it keeps its own mass as its assembly's root (a lone part, or
+/// every part massless) and outside a WorldRoot. Read on a real 0.751 client,
+/// 23 Dec 2026: a massless 1x1x1 Part or VehicleSeat welded to a free or an
+/// anchored 2x2x2 part reads Mass and GetMass 0 at once, a lone or unwelded
+/// one (or one whose weld is disabled or gone) 0.7, the root of an
+/// all-massless pair 5.6, and the same pair in ReplicatedStorage or parented
+/// to nil 0.7.
+pub(crate) fn script_mass(ctx: &WorldRef, id: &str) -> mlua::Result<f64> {
+    if shed_off_root(ctx, id) {
+        return Ok(0.);
+    }
+    Ok(part_mass_properties::read(ctx, id)? as f32 as f64)
+}
+
+fn shed_off_root(ctx: &WorldRef, id: &str) -> bool {
+    if ctx.borrow().nodes.class_name(id) == Some("Terrain") || !sheds_mass(ctx, id).unwrap_or(false) {
+        return false;
+    }
+    super::joint_graph::Graph::build(ctx, super::joint_graph::Scope::Rigid)
+        .and_then(|graph| graph.root(ctx, id))
+        .is_ok_and(|root| root.is_some_and(|root| root != id))
+}
+
+/// Whether a part's assembly leaves its mass out: a Massless part, or any part
+/// of an Accoutrement (an Accessory or a Hat), whose Massless still reads
+/// false. Read on a real 0.751 client in Work at a Pizza Place, 23 Dec 2026:
+/// the hair Handle a character wears reads Massless false, Mass 0, and the
+/// character's AssemblyMass is the sum of its body parts alone (8.911); so do
+/// a script's Accessory or Hat welded to the head, in the character, in
+/// Workspace or in a plain Model, a second part inside that Accessory, and an
+/// Accessory welded to a free part with no Humanoid about, while a plain part
+/// welded to the character adds its 0.7 and a lone Accessory keeps its mass.
+pub(crate) fn sheds_mass(ctx: &WorldRef, id: &str) -> mlua::Result<bool> {
+    let massless = world::get_property(ctx, id, "Massless")?
+        .as_bool()
+        .ok_or_else(|| err("assembly Massless state is unavailable"))?;
+    Ok(massless || in_accoutrement(ctx, id))
+}
+
+fn in_accoutrement(ctx: &WorldRef, id: &str) -> bool {
+    let w = ctx.borrow();
+    let mut cursor = w.nodes.parent(id).flatten();
+    for _ in 0..256 {
+        let Some(parent) = cursor else { return false };
+        match w.nodes.class_name(&parent) {
+            Some(class) if world::class_is_a(class, "Accoutrement") => return true,
+            Some(class) if world::class_is_a(class, "WorldRoot") || class == "DataModel" => return false,
+            None => return false,
+            _ => {}
+        }
+        cursor = w.nodes.parent(&parent).flatten();
+    }
+    false
 }
 // Centroid-only changes affect point velocity, but must not expire Mass.
 fn mesh_center_inputs_current(ctx: &WorldRef, id: &str, revision: u64) -> bool {
@@ -6766,9 +6823,7 @@ fn for_each_mass_contributor(
     }
     let mut contributed = false;
     for part in members.iter().map(String::as_str).chain(std::iter::once(id)) {
-        if Some(part) != known_root && world::get_property(ctx, part, "Massless")?
-            .as_bool().ok_or_else(|| err("assembly Massless state is unavailable"))?
-        {
+        if Some(part) != known_root && sheds_mass(ctx, part)? {
             continue;
         }
         visit(part)?;
@@ -6789,7 +6844,7 @@ pub(super) fn query_mass(
     ctx: &WorldRef, id: &str, key: &str, work: &mut usize,
 ) -> mlua::Result<Json> {
     if key == "Mass" {
-        return Ok(json!(part_mass_properties::read(ctx, id)? as f32 as f64));
+        return Ok(json!(script_mass(ctx, id)?));
     }
     let members = mass_assembly_members(ctx, id)?;
     *work = work.saturating_add(members.len());
@@ -6901,7 +6956,7 @@ fn mass_getter(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<O
         return Ok(Some(values::from_json(lua,&part_mass_properties::effective(ctx,id)?)?));
     }
     if key == "Mass" {
-        return Ok(Some(Value::Number(part_mass_properties::read(ctx, id)? as f32 as f64)));
+        return Ok(Some(Value::Number(script_mass(ctx, id)?)));
     }
     Ok(None)
 }

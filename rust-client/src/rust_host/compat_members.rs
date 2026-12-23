@@ -964,6 +964,12 @@ pub(super) fn client_default(class: &str, key: &str) -> Option<Json> {
         ("Terrain", "Elasticity") => json!(0.3_f32 as f64),
         ("Terrain", "Friction") => json!(0.5_f32 as f64),
         ("Terrain", "CanCollide" | "Locked") => json!(true),
+        // Terrain is always anchored (the full read says so whatever was
+        // sent). This also answers a received Terrain that never got the
+        // property: Work at a Pizza Place's server sends none, and Rove read
+        // the BasePart default false there while a real 0.751 client reads
+        // true (23 Dec 2026).
+        ("Terrain", "Anchored") => json!(true),
         ("Terrain", "BottomSurface") => json!({"$enum":{"type":"SurfaceType","name":"Inlet","value":4}}),
         // Like a new Part's, Terrain's top surface is Studs until a place saves
         // another: Brookhaven's server sends none and reads Studs on a real

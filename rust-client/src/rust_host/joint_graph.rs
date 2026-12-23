@@ -1611,16 +1611,30 @@ impl Graph {
     }
 
     /// The Active a script reads. A registered rigid joint is active when its
-    /// assembly resolution keeps it. A mechanical constraint (hinge, spring,
-    /// mover...) is active only while it has something to simulate: read on a
-    /// real 0.751 client, 23 Dec 2026, enabled constraints in Workspace with
-    /// both attachments read Active false when they join two parts of one rigid
-    /// assembly (Brookhaven NeckBallSocket beside a kinematic Neck
-    /// AnimationConstraint) or when the parts they act on are anchored (props
-    /// such as Brookhaven's doors, dentist shaft and helicopter, Pizza Place's
-    /// Rotate swing hinges), while the welds and rigid constraints beside them
-    /// read true.
-    pub fn active_in(&self, ctx: &world::World, id: &str) -> mlua::Result<bool> {
+    /// assembly resolution keeps it. A mechanical constraint or a mover is
+    /// active only while this client steps what it acts on: one of those
+    /// assemblies is free, and this client simulates its whole mechanism (the
+    /// free assemblies that enabled two-body constraints join it to; an
+    /// anchored part joins nothing). A mover that pushes only Attachment0's
+    /// assembly joins nothing either: it reads true when this client
+    /// simulates either side's mechanism.
+    ///
+    /// Read on a real 0.751 client in Work at a Pizza Place, 23 Dec 2026:
+    /// constraints a script makes between its own free parts, from one of
+    /// them or the character to an anchored part, or on the character alone
+    /// read true; with both parts anchored, with both attachments on one
+    /// assembly (the character's BallSocketConstraints beside its kinematic
+    /// AnimationConstraints), on the parked Supply Truck the server
+    /// simulates, or anywhere in a mechanism that also takes in a free server
+    /// part they read false. A rope from a part of the script's own to a
+    /// free server part, from it to a second part with a rope to one, or a
+    /// LinearVelocity or AngularVelocity relative to Attachment1 on one,
+    /// turn the constraint and an AlignOrientation alone on that part false;
+    /// a VectorForce, a Torque or a two-attachment AlignPosition (no
+    /// reaction force) to the same server part, a disabled rope or a
+    /// NoCollisionConstraint leave both true. Welds and rigid constraints
+    /// read true wherever one of their parts is free, whoever simulates it.
+    pub fn active_in(&self, ctx: &WorldRef, id: &str) -> mlua::Result<bool> {
         if !self.active(id)? {
             return Ok(false);
         }
@@ -1629,24 +1643,91 @@ impl Graph {
             return Ok(true);
         }
         let Some(a) = edge.a.as_deref() else { return Ok(false) };
-        let b = edge.b.as_deref().filter(|b| *b != a);
-        // A mover's second attachment is only the frame it measures in.
-        let reference_only =
-            matches!(edge.class.as_str(), "VectorForce" | "Torque" | "LinearVelocity" | "AngularVelocity");
-        if let Some(b) = b {
-            if !reference_only && self.same_body(a, b) {
+        let (second, joins) = {
+            let w = ctx.borrow();
+            (acted_on(&w, edge), joins_mechanisms(&w, edge))
+        };
+        if let Some(b) = second.as_deref() {
+            if self.same_body(a, b) {
                 return Ok(false);
             }
         }
-        // An assembly is anchored when any of its parts is. A part whose
-        // joints are not all known yet counts as free.
-        let anchored = |part: &str| {
-            let rooted = |id: &str| {
-                property_in_world(ctx, id, "Anchored").ok().and_then(|v| v.as_bool()) == Some(true)
-            };
-            rooted(part) || self.connected(part, true).unwrap_or_default().iter().any(|p| rooted(p))
-        };
-        Ok(!anchored(a) || b.filter(|_| !reference_only).is_some_and(|b| !anchored(b)))
+        let free: Vec<Vec<String>> = std::iter::once(a)
+            .chain(second.as_deref())
+            .map(|part| self.assembly_parts(part))
+            .filter(|parts| !assembly_anchored(ctx, parts))
+            .collect();
+        if free.is_empty() {
+            return Ok(false);
+        }
+        let simulation = super::instance_helpers::LocalSimulation::capture(ctx);
+        if joins {
+            return Ok(self.mechanism_simulated(ctx, &simulation, free));
+        }
+        Ok(free.into_iter().any(|parts| self.mechanism_simulated(ctx, &simulation, vec![parts])))
+    }
+
+    /// `part` and every part rigidly joined to it.
+    fn assembly_parts(&self, part: &str) -> Vec<String> {
+        let mut parts = self.connected(part, true).unwrap_or_default();
+        parts.push(part.to_owned());
+        parts
+    }
+
+    /// Whether this client simulates every free assembly in the mechanism of
+    /// the `pending` free assemblies: those enabled two-body constraints join
+    /// to them, through any number of free assemblies.
+    fn mechanism_simulated(
+        &self,
+        ctx: &WorldRef,
+        simulation: &super::instance_helpers::LocalSimulation,
+        mut pending: Vec<Vec<String>>,
+    ) -> bool {
+        let mut seen = HashSet::<String, foldhash::fast::RandomState>::default();
+        let mut visited = 0usize;
+        while let Some(parts) = pending.pop() {
+            if seen.contains(&parts[0]) {
+                continue;
+            }
+            seen.extend(parts.iter().cloned());
+            if !simulation.simulates(ctx, &parts[0], Some(self)) {
+                return false;
+            }
+            // Large server mechanisms read false at their first foreign body;
+            // past this many of this client's own, stop looking further.
+            visited += 1;
+            if visited > MAX_MECHANISM_ASSEMBLIES {
+                break;
+            }
+            for part in &parts {
+                for &slot in self.incident.get(part.as_str()).into_iter().flatten() {
+                    let link = &self.edges[slot];
+                    if link.rigid || !link.active || link.error.is_some() {
+                        continue;
+                    }
+                    let (x, y, joins) = {
+                        let w = ctx.borrow();
+                        (link.a.clone(), acted_on(&w, link), joins_mechanisms(&w, link))
+                    };
+                    let (Some(x), Some(y), true) = (x, y, joins) else { continue };
+                    let other = if x == *part {
+                        y
+                    } else if y == *part {
+                        x
+                    } else {
+                        continue;
+                    };
+                    if seen.contains(&other) {
+                        continue;
+                    }
+                    let parts = self.assembly_parts(&other);
+                    if !assembly_anchored(ctx, &parts) {
+                        pending.push(parts);
+                    }
+                }
+            }
+        }
+        true
     }
     fn joints(&self, id: &str) -> mlua::Result<Vec<String>> {
         let mut result = Vec::new();
@@ -1704,8 +1785,67 @@ impl Graph {
     }
 }
 
+/// The body whose assembly a non-rigid constraint's Active also depends on,
+/// besides Attachment0's part: Attachment1's part. Read on a real 0.751
+/// client, 23 Dec 2026: a LinearVelocity or AngularVelocity measured in the
+/// world or Attachment0's frame reads true with both attachments on one
+/// assembly and false from an anchored Attachment0 part to a free one, so
+/// only Attachment0's assembly counts; relative to Attachment1 its part is
+/// the edge's second endpoint. A VectorForce or Torque reads false on one
+/// assembly and true from an anchored part to a free one whenever
+/// Attachment1 is in a part, whatever frame it measures in.
+fn acted_on(w: &world::World, edge: &Edge) -> Option<String> {
+    let a = edge.a.as_deref()?;
+    match edge.class.as_str() {
+        "VectorForce" | "Torque" if edge.b.is_none() => second_attachment_part(w, &edge.id, a),
+        _ => edge.b.clone(),
+    }
+}
+
+/// Whether an enabled non-rigid constraint makes one mechanism of the
+/// assemblies at its two attachments, so that one client simulates both.
+/// Read on a real 0.751 client, 23 Dec 2026: ropes (and the other two-body
+/// constraints) and a LinearVelocity or AngularVelocity relative to
+/// Attachment1 do; a VectorForce, a Torque, a two-attachment AlignPosition
+/// without reaction force and a NoCollisionConstraint do not. Those push only
+/// Attachment0's assembly, like an AlignOrientation or a LineForce without a
+/// reaction force; with one they push both.
+fn joins_mechanisms(w: &world::World, edge: &Edge) -> bool {
+    let reaction = |key: &str| {
+        property_in_world(w, &edge.id, key).ok().and_then(|v| v.as_bool()) == Some(true)
+    };
+    edge.b.is_some()
+        && match edge.class.as_str() {
+            "NoCollisionConstraint" | "VectorForce" | "Torque" => false,
+            "AlignPosition" | "LineForce" => reaction("ReactionForceEnabled"),
+            "AlignOrientation" => reaction("ReactionTorqueEnabled"),
+            _ => true,
+        }
+}
+
+/// An assembly is anchored when any of its parts is. A part whose joints are
+/// not all known yet counts as free.
+fn assembly_anchored(ctx: &WorldRef, parts: &[String]) -> bool {
+    let w = ctx.borrow();
+    parts.iter().any(|id| property_in_world(&w, id, "Anchored").ok().and_then(|v| v.as_bool()) == Some(true))
+}
+
+/// The part a mover's Attachment1 is in, when it is a live part in the same
+/// WorldRoot as Attachment0's part `first`.
+fn second_attachment_part(w: &world::World, id: &str, first: &str) -> Option<String> {
+    let part = endpoint(w, id, "Attachment1", true, &mut Vec::new()).ok()??;
+    let root = container_in(w, first, false).ok()??;
+    (container_in(w, &part, false).ok()?? == root).then_some(part)
+}
+
+/// Free assemblies one Active read walks through a mechanism.
+const MAX_MECHANISM_ASSEMBLIES: usize = 4096;
+
 pub(crate) fn derived_property(ctx: &WorldRef, id: &str, key: &str) -> bool {
-    key == "Active" && is_joint(ctx, id)
+    // NoCollisionConstraint is no Constraint and has no Active member: a real
+    // 0.751 client reads "Active is not a valid member of NoCollisionConstraint"
+    // (23 Dec 2026, the R15 character's HandNoCollision constraints).
+    key == "Active" && is_joint(ctx, id) && ctx.borrow().nodes.class_name(id) != Some("NoCollisionConstraint")
         || key == "AssemblyRootPart" && world::is_a(ctx, id, "BasePart")
         || key == "AreHingesDetected" && ctx.borrow().nodes.class_name(id) == Some("VehicleSeat")
 }
@@ -1722,7 +1862,7 @@ fn observed_with_work(
         return Ok(json!(graph.vehicle_hinges(id, work)?));
     }
     if key == "Active" {
-        return Ok(json!(graph.active_in(&ctx.borrow(), id)?));
+        return Ok(json!(graph.active_in(ctx, id)?));
     }
     Ok(graph
         .root_with_work(ctx, id, work)?

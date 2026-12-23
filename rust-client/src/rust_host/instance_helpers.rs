@@ -1014,6 +1014,86 @@ fn world_has_replicated_owner_metadata(
     has_any
 }
 
+/// Who the network ids in this world belong to: the server's (Terrain's
+/// NetworkOwnerV3), this client's snapshot scope, and the players whose
+/// characters carry theirs.
+struct Owners {
+    terrain_peer: Option<u64>,
+    snapshot_scope: Option<u64>,
+    local_player: Option<String>,
+    all_players: Vec<String>,
+}
+impl Owners {
+    fn capture(ctx: &WorldRef) -> Self {
+        let (terrain_peer, snapshot_scope, players_service, all_players) = {
+            let world = ctx.borrow();
+            let terrain_peer = world
+                .nodes
+                .class_ids("Terrain")
+                .iter()
+                .filter_map(|tid| {
+                    world.nodes.with_node(tid, |n| {
+                        (!n.destroyed)
+                            .then(|| world::node_property(n, "NetworkOwnerV3"))
+                            .flatten()
+                            .and_then(|v| parse_owner_peer(&v))
+                    })
+                })
+                .flatten()
+                .next();
+            let snapshot_scope = world
+                .snapshot
+                .get("client_scope")
+                .and_then(parse_owner_peer)
+                .filter(|scope| *scope >= 4);
+            let players_service = world.services.get("Players").cloned();
+            let mut all_players = world.nodes.class_ids("Player");
+            all_players.retain(|pid| world.nodes.is_live(pid));
+            (terrain_peer, snapshot_scope, players_service, all_players)
+        };
+        let local_player = players_service
+            .and_then(|players| world::get_property(ctx, &players, "LocalPlayer").ok())
+            .and_then(|v| v.get("$ref").and_then(Json::as_str).map(str::to_owned))
+            .or_else(|| {
+                ctx.borrow()
+                    .snapshot
+                    .get("local_player")
+                    .and_then(Json::as_str)
+                    .map(str::to_owned)
+            });
+        Self { terrain_peer, snapshot_scope, local_player, all_players }
+    }
+
+    fn has_metadata(&self, ctx: &WorldRef) -> bool {
+        world_has_replicated_owner_metadata(
+            ctx,
+            self.terrain_peer,
+            self.snapshot_scope,
+            self.local_player.as_deref(),
+            &self.all_players,
+        )
+    }
+
+    /// Whether `peer` is this client's network id (as far as the world tells).
+    fn is_local(&self, ctx: &WorldRef, peer: u64) -> bool {
+        if peer < 4 || Some(peer) == self.terrain_peer {
+            return false;
+        }
+        if let Some(scope) = self.snapshot_scope {
+            return peer == scope;
+        }
+        if let Some(local_id) = &self.local_player {
+            if let Some(local_peer) = character_peer_for_player(ctx, local_id, self.terrain_peer) {
+                return peer == local_peer;
+            }
+        }
+        !self.all_players.iter().any(|player_id| {
+            self.local_player.as_deref() != Some(player_id.as_str())
+                && character_peer_for_player(ctx, player_id, self.terrain_peer) == Some(peer)
+        })
+    }
+}
+
 fn network_owner(ctx: &WorldRef, name: &str, args: MultiValue) -> mlua::Result<bool> {
     let args: Vec<Value> = args.into_iter().collect();
     if args.len() != 1 {
@@ -1027,85 +1107,38 @@ fn network_owner(ctx: &WorldRef, name: &str, args: MultiValue) -> mlua::Result<b
     }
     let rigid_graph =
         super::joint_graph::Graph::build(ctx, super::joint_graph::Scope::Rigid).ok();
-    let (terrain_peer, snapshot_scope, local_player, all_players) = {
-        let world = ctx.borrow();
-        let terrain_peer = world
-            .nodes
-            .class_ids("Terrain")
-            .iter()
-            .filter_map(|tid| {
-                world.nodes.with_node(tid, |n| {
-                    (!n.destroyed)
-                        .then(|| world::node_property(n, "NetworkOwnerV3"))
-                        .flatten()
-                        .and_then(|v| parse_owner_peer(&v))
-                })
-            })
-            .flatten()
-            .next();
-        let snapshot_scope = world
-            .snapshot
-            .get("client_scope")
-            .and_then(parse_owner_peer)
-            .filter(|scope| *scope >= 4);
-        let players_service = world.services.get("Players").cloned();
-        let all_players = {
-            let mut ids = world.nodes.class_ids("Player");
-            ids.retain(|pid| world.nodes.is_live(pid));
-            ids
-        };
-        drop(world);
-        let local_player = players_service
-            .and_then(|players| world::get_property(ctx, &players, "LocalPlayer").ok())
-            .and_then(|v| v.get("$ref").and_then(Json::as_str).map(str::to_owned))
-            .or_else(|| {
-                ctx.borrow()
-                    .snapshot
-                    .get("local_player")
-                    .and_then(Json::as_str)
-                    .map(str::to_owned)
-            });
-        (terrain_peer, snapshot_scope, local_player, all_players)
-    };
+    let owners = Owners::capture(ctx);
     let Some(peer) = resolve_part_owner_peer(ctx, &id, rigid_graph.as_deref()) else {
         let is_local_part = ctx.borrow().nodes.server_owned(&id) == Some(false);
-        if is_local_part
+        return Ok(is_local_part
             && !is_assembly_grounded(ctx, &id, rigid_graph.as_deref())
-            && !world_has_replicated_owner_metadata(
-                ctx,
-                terrain_peer,
-                snapshot_scope,
-                local_player.as_deref(),
-                &all_players,
-            )
-        {
-            return Ok(true);
-        }
-        return Ok(false);
+            && !owners.has_metadata(ctx));
     };
-    if peer < 4 {
-        return Ok(false);
+    Ok(owners.is_local(ctx, peer))
+}
+
+/// Which free assemblies this client simulates: those whose replicated owner
+/// is this client's network id, and those no part of which carries an owner
+/// that were created here (or every one, in a world that holds no ownership
+/// data at all, like an offline snapshot).
+pub(crate) struct LocalSimulation(Owners);
+impl LocalSimulation {
+    pub(crate) fn capture(ctx: &WorldRef) -> Self {
+        Self(Owners::capture(ctx))
     }
-    if Some(peer) == terrain_peer {
-        return Ok(false);
-    }
-    if let Some(scope) = snapshot_scope {
-        return Ok(peer == scope);
-    }
-    if let Some(local_id) = &local_player {
-        if let Some(local_peer) = character_peer_for_player(ctx, local_id, terrain_peer) {
-            return Ok(peer == local_peer);
+
+    /// Whether this client steps the assembly of the unanchored part `id`.
+    pub(crate) fn simulates(
+        &self,
+        ctx: &WorldRef,
+        id: &str,
+        rigid_graph: Option<&super::joint_graph::Graph>,
+    ) -> bool {
+        match resolve_part_owner_peer(ctx, id, rigid_graph) {
+            Some(peer) => self.0.is_local(ctx, peer),
+            None => ctx.borrow().nodes.server_owned(id) == Some(false) || !self.0.has_metadata(ctx),
         }
     }
-    for player_id in all_players {
-        if local_player.as_deref() == Some(player_id.as_str()) {
-            continue;
-        }
-        if character_peer_for_player(ctx, &player_id, terrain_peer) == Some(peer) {
-            return Ok(false);
-        }
-    }
-    Ok(true)
 }
 
 fn local_player_id(ctx: &WorldRef) -> mlua::Result<String> {
