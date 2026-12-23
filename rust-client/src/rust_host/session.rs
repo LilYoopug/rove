@@ -311,36 +311,104 @@ fn pack_replication(delta: &Json, remaining: usize) -> Result<Box<[u8]>, String>
 /// holds only actions; the last keeps the packet's other fields. None when
 /// there is nothing to cut, or for a packet that binds the session or its
 /// services (those are read before any action is applied).
-fn split_after_events(delta: &Json) -> Option<Vec<Json>> {
+///
+/// A projected view reflects the end of the whole packet, and applying a
+/// batch reads it for what the batch touches, guarding only against later
+/// writes inside that same batch (collection tags, Player fields). So a cut
+/// is skipped where an instance the view still holds is written on both sides
+/// of it: the earlier part would otherwise take the later write's value from
+/// the view and the later write would no longer be announced. A script source
+/// catalog's additions travel with the first part (a handler there may
+/// `require` a module the packet created); its removals stay with the last.
+fn split_after_events(delta: &Json, shared: Option<&SharedProjectedWorldView>) -> Option<Vec<Json>> {
     let root = delta.as_object()?;
     if root.contains_key("local_player") || root.contains_key("services") {
         return None;
     }
     let actions = root.get("actions")?.as_array()?;
-    let is_event = |action: &Json| action.get("kind").and_then(Json::as_str) == Some("event");
-    let cuts: Vec<usize> = (1..actions.len())
+    fn kind(action: &Json) -> Option<&str> {
+        action.get("kind").and_then(Json::as_str)
+    }
+    let is_event = |action: &Json| kind(action) == Some("event");
+    let mut cuts: Vec<usize> = (1..actions.len())
         .filter(|&i| is_event(&actions[i - 1]) && !is_event(&actions[i]))
         .collect();
     if cuts.is_empty() {
         return None;
     }
-    let mut parts = Vec::with_capacity(cuts.len() + 1);
-    let mut start = 0;
-    for &cut in &cuts {
-        let slice = &actions[start..cut];
-        // Cut only where the sequence is known and ordered; otherwise apply
-        // the packet whole, as before.
-        let sequence = slice.last()?.get("sequence")?.as_u64()?;
-        if parts.last().and_then(|p: &Json| p["sequence"].as_u64()).is_some_and(|last| sequence < last) {
+    if let Some(view) = shared {
+        // Writes to one projected instance on both sides of a cut forbid it.
+        let mut span = std::collections::HashMap::<&str, (usize, usize)>::new();
+        for (index, action) in actions.iter().enumerate() {
+            if matches!(kind(action), Some("event" | "remove" | "destroy") | None) {
+                continue;
+            }
+            let Some(id) = action["id"].as_str().or_else(|| action["node"]["id"].as_str()) else {
+                return None;
+            };
+            span.entry(id).and_modify(|(_, last)| *last = index).or_insert((index, index));
+        }
+        let mut blocked = vec![0i32; actions.len() + 1];
+        for (id, (first, last)) in span {
+            if first < last && view.lookup_node(id).is_some() {
+                blocked[first + 1] += 1;
+                blocked[last + 1] -= 1;
+            }
+        }
+        let mut open = 0;
+        let mut forbidden = vec![false; actions.len()];
+        for (index, slot) in forbidden.iter_mut().enumerate() {
+            open += blocked[index];
+            *slot = open > 0;
+        }
+        cuts.retain(|&cut| !forbidden[cut]);
+        if cuts.is_empty() {
             return None;
         }
-        parts.push(json!({"version":root.get("version")?,"delta":true,"sequence":sequence,"actions":slice}));
-        start = cut;
+    }
+    let sequence_of = |action: &Json| action.get("sequence").and_then(Json::as_u64);
+    let mut parts = Vec::with_capacity(cuts.len() + 1);
+    let mut start = 0;
+    let mut last_sequence = None;
+    for &cut in cuts.iter().chain(std::iter::once(&actions.len())) {
+        // Cut only where every sequence is known and each part follows the
+        // one before; otherwise apply the packet whole, as before.
+        let slice = &actions[start..cut];
+        let mut low = u64::MAX;
+        let mut high = 0;
+        for action in slice {
+            let sequence = sequence_of(action)?;
+            low = low.min(sequence);
+            high = high.max(sequence);
+        }
+        if last_sequence.is_some_and(|previous| low <= previous) {
+            return None;
+        }
+        last_sequence = Some(high);
+        if cut < actions.len() {
+            parts.push(json!({"version":root.get("version")?,"delta":true,"sequence":high,"actions":slice}));
+            start = cut;
+        }
     }
     let mut last = delta.clone();
-    last["actions"] = Json::Array(actions[start..].to_vec());
-    if last["sequence"].as_u64().is_none_or(|end| parts.last().is_some_and(|p| p["sequence"].as_u64() > Some(end))) {
+    if last["sequence"].as_u64().is_none_or(|end| last_sequence.is_some_and(|high| high > end)) {
         return None;
+    }
+    last["actions"] = Json::Array(actions[start..].to_vec());
+    if let Some(catalog) = root.get("script_sources") {
+        let marker = crate::script_catalog::DELTA_MARKER;
+        if catalog.get(marker).and_then(Json::as_bool) == Some(true) {
+            let upsert = catalog.get("upsert")?.as_object()?;
+            let remove: Vec<Json> = catalog.get("remove")?.as_array()?.iter()
+                .filter(|id| id.as_str().is_none_or(|id| !upsert.contains_key(id)))
+                .cloned()
+                .collect();
+            parts[0]["script_sources"] = json!({marker: true, "upsert": upsert, "remove": []});
+            last["script_sources"] = json!({marker: true, "upsert": {}, "remove": remove});
+        } else {
+            parts[0]["script_sources"] = catalog.clone();
+            last.as_object_mut()?.remove("script_sources");
+        }
     }
     parts.push(last);
     Some(parts)
@@ -629,7 +697,7 @@ impl Vm {
         // In an Immediate place the handlers a packet fires run before the
         // rest of it is applied, as the real client runs them while reading it.
         let lua = self.lua.clone();
-        let Some(parts) = split_after_events(delta) else {
+        let Some(parts) = split_after_events(delta, shared) else {
             return super::immediate_signals::received_packet(&lua, || self.receive_part(delta, shared));
         };
         let previous_sequence = self.world.borrow().sequence;

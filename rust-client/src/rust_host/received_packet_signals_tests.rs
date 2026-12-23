@@ -94,11 +94,11 @@ fn a_remote_argument_removed_later_in_the_same_packet_still_arrives() {
 fn a_packet_is_cut_only_after_a_run_of_events_followed_by_changes() {
     let action = |kind: &str, sequence: u64| json!({"kind":kind,"sequence":sequence,"id":"x"});
     let packet = |actions: Vec<Json>| json!({"version":1,"delta":true,"sequence":9,"actions":actions,"display":{"size":[1,1]}});
-    assert!(split_after_events(&packet(vec![action("set", 1), action("event", 2), action("event", 3)])).is_none());
-    assert!(split_after_events(&packet(vec![action("set", 1), action("set", 2)])).is_none());
+    assert!(split_after_events(&packet(vec![action("set", 1), action("event", 2), action("event", 3)]), None).is_none());
+    assert!(split_after_events(&packet(vec![action("set", 1), action("set", 2)]), None).is_none());
     let parts = split_after_events(&packet(vec![
         action("set", 1), action("event", 2), action("event", 3), action("remove", 4), action("event", 5), action("set", 6),
-    ])).unwrap();
+    ]), None).unwrap();
     let shape: Vec<(u64, usize, bool)> = parts.iter()
         .map(|p| (p["sequence"].as_u64().unwrap(), p["actions"].as_array().unwrap().len(), p.get("display").is_some()))
         .collect();
@@ -106,7 +106,70 @@ fn a_packet_is_cut_only_after_a_run_of_events_followed_by_changes() {
     // A packet that binds the session is applied whole.
     let mut bound = packet(vec![action("event", 1), action("set", 2)]);
     bound["local_player"] = json!("p");
-    assert!(split_after_events(&bound).is_none());
+    assert!(split_after_events(&bound, None).is_none());
+    // Out-of-order sequences across a cut: applied whole.
+    assert!(split_after_events(&packet(vec![action("set", 4), action("event", 2), action("set", 3)]), None).is_none());
+}
+
+#[test]
+fn a_packet_cut_sends_new_script_sources_with_its_first_part() {
+    let packet = json!({"version":1,"delta":true,"sequence":3,"actions":[
+        {"kind":"create","sequence":1,"node":{"id":"m","class_name":"ModuleScript","name":"M","parent":"ws","properties":{}}},
+        {"kind":"event","sequence":2,"id":"remote","name":"OnClientEvent","arguments":[{"$ref":"m"}]},
+        {"kind":"remove","sequence":3,"id":"old"}
+    ],"script_sources":{"$catalog_delta":true,"upsert":{"m":{"source":"return 1"}},"remove":["old","m"]}});
+    let parts = split_after_events(&packet, None).unwrap();
+    assert_eq!(parts.len(), 2);
+    assert_eq!(parts[0]["script_sources"], json!({"$catalog_delta":true,"upsert":{"m":{"source":"return 1"}},"remove":[]}));
+    // "m" is replaced, not removed: only "old" goes, after the actions.
+    assert_eq!(parts[1]["script_sources"], json!({"$catalog_delta":true,"upsert":{},"remove":["old"]}));
+}
+
+/// A projected view holds the end of the packet. An instance it still has
+/// that is written on both sides of a cut keeps that cut from happening; one
+/// the packet removes (the Arsenal rocket) does not.
+#[test]
+fn a_projected_instance_written_on_both_sides_of_an_event_keeps_the_packet_whole() {
+    use crate::{
+        engine_world_projection::ProjectionContext,
+        engine_world_view::{SharedProjectedWorldView, SharedWorldView},
+    };
+    use rove_client_core::{schema::Schema, world::WorldStore};
+    let store = WorldStore::from_snapshot(&json!({
+        "version": 1, "sequence": 1, "services": {"Workspace": "ws"},
+        "nodes": [
+            {"id":"game","class_name":"DataModel","name":"game","parent":null,"properties":{}},
+            {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game","properties":{}},
+            {"id":"kept","class_name":"Part","name":"Kept","parent":"ws","properties":{}}
+        ]
+    })).unwrap();
+    let schema = Schema {
+        version: 3, flags: 0, enums: vec![], classes: vec![], properties: vec![], events: vec![],
+        strings: vec![], names: vec![], lr_types: vec![], parent_property_id: 0, decoded_bytes: 0,
+    };
+    let view: SharedProjectedWorldView = SharedWorldView::projected(
+        store.view(),
+        ProjectionContext::new(&schema, std::collections::HashMap::new()).unwrap(),
+    );
+    let create = |id: &str, sequence: u64| json!({"kind":"create","sequence":sequence,
+        "node":{"id":id,"class_name":"Part","name":id,"parent":"ws","properties":{}}});
+    let set = |id: &str, sequence: u64| json!({"kind":"set","sequence":sequence,"id":id,"fields":{"Name":"x"}});
+    let event = |sequence: u64| json!({"kind":"event","sequence":sequence,"id":"remote","name":"OnClientEvent","arguments":[]});
+    let remove = |id: &str, sequence: u64| json!({"kind":"remove","sequence":sequence,"id":id});
+    let packet = |actions: Vec<Json>| json!({"version":1,"delta":true,"sequence":9,"actions":actions});
+    // Kept is still in the view and written before and after the event.
+    assert!(split_after_events(&packet(vec![create("kept", 2), event(3), set("kept", 4)]), Some(&view)).is_none());
+    // The rocket is gone from the view by the end of the packet.
+    let parts = split_after_events(&packet(vec![create("rocket", 2), event(3), set("rocket", 4), remove("rocket", 5)]),
+        Some(&view)).unwrap();
+    assert_eq!(parts.len(), 2);
+    // Kept written only after the event: still cut.
+    assert!(split_after_events(&packet(vec![create("rocket", 2), event(3), set("kept", 4)]), Some(&view)).is_some());
+    // Only the guarded cut is dropped; a later safe one stays.
+    let parts = split_after_events(&packet(vec![
+        set("kept", 2), event(3), set("kept", 4), event(5), remove("rocket", 6),
+    ]), Some(&view)).unwrap();
+    assert_eq!(parts.iter().map(|p| p["actions"].as_array().unwrap().len()).collect::<Vec<_>>(), [4, 1]);
 }
 
 #[test]
