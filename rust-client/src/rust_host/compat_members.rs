@@ -883,7 +883,7 @@ pub(super) fn client_default(class: &str, key: &str) -> Option<Json> {
             world::instance_new_default("Model", key)?,
         ("DataModel", "PrivateServerId" | "VIPServerId") => json!(""),
         ("DataModel", "PrivateServerOwnerId" | "VIPServerOwnerId") => json!(0),
-        ("DataModel", "MatchmakingType") => json!({"$enum":{"type":"MatchmakingType","name":"Default","value":0}}),
+        ("DataModel", "MatchmakingType") => json!({"$enum":{"type":"MatchmakingType","name":"Default","value":1}}),
         ("DataModel", "GearGenreSetting") => json!({"$enum":{"type":"GearGenreSetting","name":"AllGenres","value":0}}),
         ("PlayerListConfiguration", "Open") => json!(true),
         ("CapturesViewConfiguration" | "SelfViewConfiguration", "Open") => json!(false),
@@ -932,6 +932,23 @@ pub(super) fn client_default(class: &str, key: &str) -> Option<Json> {
         ("Tool", "TextureId") => json!(""),
         ("Script" | "LocalScript", "RunContext") => json!({"$enum":{"type":"RunContext","name":"Legacy","value":0}}),
         ("LocalizationService", "ForcePlayModeGameLocaleId" | "ForcePlayModeRobloxLocaleId") => json!(""),
+        // Terrain is Plastic (rbx_reflection_database 741) and Medium stone
+        // grey; it holds no local transparency or rotation of its own.
+        ("Terrain", "Color") => json!({"$color3":[0.6392157077789307, 0.6352941393852234, 0.6470588445663452]}),
+        ("Terrain", "BrickColor" | "brickColor") => json!({"$brickcolor":194}),
+        ("Terrain", "Elasticity") => json!(0.5_f32 as f64),
+        ("Terrain", "Friction") => json!(0.3_f32 as f64),
+        ("Terrain", "SpecificGravity") => json!(0.7_f32 as f64),
+        ("Terrain", "MaterialVariant") => json!(""),
+        ("Terrain", "LocalTransparencyModifier" | "ReceiveAge") => json!(0),
+        ("Terrain", "Orientation" | "Rotation") => json!({"$vector3":[0, 0, 0]}),
+        ("Workspace", "InterpolationThrottling") =>
+            json!({"$enum":{"type":"InterpolationThrottlingMode","name":"Default","value":0}}),
+        ("TeleportService", "CustomizedTeleportUI") => json!(false),
+        ("Player", "DataReady") => json!(false),
+        ("Player", "DataComplexity") => json!(0),
+        ("ChatInputBarConfiguration", "IsFocused") => json!(false),
+        ("ChatInputBarConfiguration", "TextBox") => Json::Null,
         ("Lighting", "ShadowColor") => json!({"$color3":[178.0 / 255.0, 178.0 / 255.0, 184.0 / 255.0]}),
         _ => return None,
     })

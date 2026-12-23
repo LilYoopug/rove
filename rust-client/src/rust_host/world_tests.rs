@@ -6948,3 +6948,31 @@ fn received_services_and_parts_without_archivable_read_true() -> mlua::Result<()
         assert(workspace.Part.Archivable == false)
     "#).exec()
 }
+
+/// Members every client answers that servers never send: Terrain's
+/// inherited BasePart values, DataModel's deprecated accessors and enums.
+#[test]
+fn terrain_and_datamodel_answer_their_unsent_members() -> mlua::Result<()> {
+    let snapshot = json!({"version":1,"sequence":3,"services":{"Workspace":"ws","Lighting":"light"},"nodes":[
+        {"id":"game","class_name":"DataModel","name":"game","parent":null,"properties":{},"server_owned":true},
+        {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game","properties":{},"server_owned":true},
+        {"id":"light","class_name":"Lighting","name":"Lighting","parent":"game","properties":{},"server_owned":true},
+        {"id":"t","class_name":"Terrain","name":"Terrain","parent":"ws","properties":{},"server_owned":true,
+            "received_creation_complete":true}
+    ]});
+    let world = Rc::new(RefCell::new(World::from_snapshot(&snapshot, None).unwrap()));
+    let lua = Lua::new();
+    let queue = Rc::new(RefCell::new(super::scheduler::Scheduler::new()));
+    super::scheduler::install(&lua, &queue)?;
+    super::install_bindings(&lua, &world)?;
+    lua.load(r#"
+        local t = workspace.Terrain
+        assert(t.BrickColor == BrickColor.new("Medium stone grey") and t.Color == t.BrickColor.Color)
+        assert(t.Friction > 0.29 and t.Friction < 0.31 and t.Elasticity == 0.5)
+        assert(t.LocalTransparencyModifier == 0 and t.Orientation == Vector3.zero and t.MaterialVariant == "")
+        assert(game.lighting == game:GetService("Lighting"))
+        assert(game.Genre == Enum.Genre.All, tostring(game.Genre))
+        assert(game.MatchmakingType == Enum.MatchmakingType.Default, tostring(game.MatchmakingType))
+        assert(workspace.InterpolationThrottling == Enum.InterpolationThrottlingMode.Default)
+    "#).exec()
+}

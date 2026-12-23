@@ -5961,6 +5961,12 @@ fn read_entry_property(
     if key == "Torso" && class_name == "Humanoid" {
         return get_property_from_entry(world, id, "RootPart", entry);
     }
+    // DataModel.lighting is the deprecated accessor of the Lighting service.
+    if key == "lighting" && class_name == "DataModel" {
+        if let Some(lighting) = world.services.get("Lighting") {
+            return Ok(json!({"$ref": lighting.to_string()}));
+        }
+    }
     // Humanoid.RootPart is not replicated: Roblox derives it from the
     // character's HumanoidRootPart.
     if key == "RootPart" && class_name == "Humanoid" {
@@ -6845,7 +6851,7 @@ fn client_omitted_default(class: &str, key: &str, complete: bool, local: bool) -
             "PlaceId" | "GameId" => Some(json!(0)),
             "PlaceVersion" => Some(json!(0)),
             "ServerRegion" => Some(json!("")),
-            "Genre" => Some(json!({"$enum":{"type":"Genre","name":"All","value":1}})),
+            "Genre" => Some(json!({"$enum":{"type":"Genre","name":"All","value":0}})),
             _ => None,
         };
     }

@@ -1594,6 +1594,11 @@ impl Graph {
         };
         let edge = &self.edges[*index];
         if let Some(error) = &edge.error {
+            // An endpoint that hasn't replicated reads nil on a real client:
+            // the joint is inactive (Brookhaven reads RigidConstraint.Active).
+            if error.contains("joint endpoint is unresolved") {
+                return Ok(false);
+            }
             return Err(err(format!("joint state unavailable: {error}")));
         }
         Ok(edge.active)
@@ -1603,6 +1608,10 @@ impl Graph {
         for index in self.incident.get(id).into_iter().flatten() {
             let edge = &self.edges[*index];
             if let Some(error) = &edge.error {
+                // Its other part hasn't replicated: it connects nothing yet.
+                if error.contains("joint endpoint is unresolved") {
+                    continue;
+                }
                 return Err(err(format!("joint state unavailable: {error}")));
             }
             // GetJoints lists every joint attached to the part, redundant
@@ -2762,11 +2771,8 @@ mod graph_cache_tests {
         )
         .unwrap();
         let bad_graph = Graph::build_in_world(&bad, Scope::All).unwrap();
-        assert!(bad_graph
-            .active("j_missing")
-            .unwrap_err()
-            .to_string()
-            .contains("joint endpoint is unresolved"));
+        // An endpoint that never replicated reads nil: an inactive joint.
+        assert!(!bad_graph.active("j_missing").unwrap());
         assert!(bad_graph
             .active("j_class")
             .unwrap_err()
