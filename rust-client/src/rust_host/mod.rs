@@ -346,6 +346,7 @@ mod received_values_tests;
 #[cfg(test)]
 #[path = "instance_new_creatable_tests.rs"]
 mod instance_new_creatable_tests;
+#[cfg(test)]
 mod instance_new_fidelity_tests;
 
 /// Executor functions that Rove writes in Luau (request, http_request,
