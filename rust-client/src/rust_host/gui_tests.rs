@@ -2576,3 +2576,41 @@ fn haptic_service_takes_motor_calls_without_a_device() {
     "#).eval().unwrap();
     assert_eq!(out, (false, false, 0.0));
 }
+
+/// AutomaticSize on a ScrollingFrame sizes the frame to its contents, as on
+/// any GuiObject; Rove used to raise an invented error from AbsoluteSize
+/// (Brookhaven's GuiManager.ListView reads it while filling a list).
+#[test]
+fn scrolling_frames_take_automatic_size_like_any_frame() {
+    let (lua, _ctx, _sched) = setup_lua_gui_world();
+    lua.load(
+        r#"
+        local sg = Instance.new("ScreenGui", game:GetService("Players").tester.PlayerGui)
+        local list = Instance.new("ScrollingFrame", sg)
+        list.Size = UDim2.fromOffset(100, 0)
+        list.AutomaticSize = Enum.AutomaticSize.Y
+        local row = Instance.new("Frame", list)
+        row.Size = UDim2.fromOffset(80, 150)
+        local size = list.AbsoluteSize
+        assert(size.X == 100 and size.Y >= 150, tostring(size))
+        "#,
+    )
+    .exec()
+    .unwrap();
+}
+
+/// A client's GuiService holds a ScreenshotHud from the start.
+#[test]
+fn gui_service_holds_a_screenshot_hud() {
+    let (lua, _ctx, _sched) = setup_lua_gui_world();
+    lua.load(
+        r#"
+        local hud = game:GetService("GuiService"):FindFirstChild("ScreenshotHud")
+        assert(hud and hud.ClassName == "ScreenshotHud", tostring(hud))
+        assert(game:GetService("GuiService"):FindFirstChildOfClass("ScreenshotHud") == hud)
+        assert(hud.Archivable == true and hud.Visible == false)
+        "#,
+    )
+    .exec()
+    .unwrap();
+}

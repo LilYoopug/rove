@@ -6340,6 +6340,16 @@ fn get_property_from_node(world: &World, id: &str, key: &str, node: &Node) -> ml
             return Ok(value);
         }
     }
+    // Every Instance is Archivable unless set otherwise. Servers do not send
+    // it for services, players or engine-made children (Lighting, PlayerGui,
+    // TouchTransmitter, PackageLink...), which read true on a real client.
+    // A record still arriving keeps its unknown answer.
+    if key == "Archivable"
+        && (node.received_creation_complete || !node.server_owned || node.class_name == "DataModel"
+            || world.services.get(node.class_name.as_str()).is_some_and(|sid| **sid == *node.id))
+    {
+        return Ok(Json::Bool(true));
+    }
     Err(mlua::Error::RuntimeError(format!(
         "property '{key}' unavailable in snapshot for {} ({})",
         node.class_name, node.class_name
@@ -6754,6 +6764,14 @@ fn get_property_from_projected(
     }
     if let Some(value) = super::compat_members::client_default(class_name, key) {
         return Ok(value);
+    }
+    // As for a held node: Archivable reads true on whatever the server sent
+    // whole (services, players, TouchTransmitter, PackageLink...).
+    if key == "Archivable"
+        && (projected_complete || !server_owned || class_name == "DataModel"
+            || world.services.contains_key(class_name))
+    {
+        return Ok(Json::Bool(true));
     }
     Err(mlua::Error::RuntimeError(format!(
         "property '{key}' unavailable in snapshot for {class_name} ({class_name})"
@@ -8799,6 +8817,12 @@ fn create_described(
             Some(defaults) => super::property_map::PropertyMap::with_defaults(defaults),
             None => super::property_map::PropertyMap::new(),
         };
+        // Every Instance is Archivable unless set otherwise, including the
+        // engine-made ones a script cannot construct (ScreenshotHud,
+        // CoreGuiConfiguration's views), which have no constructor record.
+        if !properties.contains_key("Archivable") {
+            properties.insert("Archivable".into(), json!(true));
+        }
         if let Some((initial_name, initial_properties)) = &initial {
             name = (*initial_name).to_owned();
             for (key, value) in initial_properties {
@@ -9361,6 +9385,11 @@ pub fn ensure_client_service(lua: &Lua, ctx: &WorldRef, class: &str) -> mlua::Re
     );
     if class == "TextChatService" {
         super::text_chat::initialize_local_service(lua, ctx, &id)?;
+    }
+    if class == "GuiService" {
+        // A real client's GuiService holds the ScreenshotHud that games
+        // configure (Work at a Pizza Place: GuiService:WaitForChild("ScreenshotHud")).
+        create_internal_instance(lua, ctx, "ScreenshotHud", Some(&id))?;
     }
     if class == "CoreGuiConfiguration" {
         for kind in ["CapturesViewConfiguration", "PlayerListConfiguration", "SelfViewConfiguration"] {

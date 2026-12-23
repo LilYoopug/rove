@@ -2050,10 +2050,9 @@ fn compute_box_uncached(
         }
         let automatic = own_props.automatic_size;
         let in_grid = p_has_grid.is_some();
+        // A ScrollingFrame's AutomaticSize sizes the frame itself, as for any
+        // GuiObject (AutomaticCanvasSize is the separate canvas setting).
         if automatic != 0 && !in_grid {
-            if class_is(ctx, id, "ScrollingFrame") {
-                return Err("ScrollingFrame automatic sizing uses AutomaticCanvasSize".into());
-            }
             b = automatic_size(
                 ctx,
                 id,
@@ -3152,9 +3151,6 @@ fn resolve_gui_child_size_for_layout(
         b.h = b.h.clamp(min[1], max[1]);
     }
     if child_props.automatic_size != 0 {
-        if class_is(ctx, child, "ScrollingFrame") {
-            return Err("ScrollingFrame automatic sizing uses AutomaticCanvasSize".into());
-        }
         b = automatic_size(
             ctx,
             child,

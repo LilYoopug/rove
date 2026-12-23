@@ -6922,3 +6922,29 @@ fn received_ancestor_removal_reports_tagged_descendants_removed() -> mlua::Resul
     }
     Ok(())
 }
+
+/// Servers don't send Archivable for services or engine-made instances;
+/// every Instance reads true unless set otherwise (game.Lighting.Archivable
+/// raised "unavailable in snapshot", which any script could notice).
+#[test]
+fn received_services_and_parts_without_archivable_read_true() -> mlua::Result<()> {
+    let snapshot = json!({"version":1,"sequence":3,"services":{"Workspace":"ws","Lighting":"light"},"nodes":[
+        {"id":"game","class_name":"DataModel","name":"game","parent":null,"properties":{},"server_owned":true},
+        {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game","properties":{},"server_owned":true},
+        {"id":"light","class_name":"Lighting","name":"Lighting","parent":"game","properties":{},"server_owned":true},
+        {"id":"p","class_name":"Part","name":"Part","parent":"ws","properties":{"Anchored":true},"server_owned":true,
+            "received_creation_complete":true}
+    ]});
+    let world = Rc::new(RefCell::new(World::from_snapshot(&snapshot, None).unwrap()));
+    let lua = Lua::new();
+    let queue = Rc::new(RefCell::new(super::scheduler::Scheduler::new()));
+    super::scheduler::install(&lua, &queue)?;
+    super::install_bindings(&lua, &world)?;
+    lua.load(r#"
+        assert(game.Archivable == true and workspace.Archivable == true)
+        assert(game:GetService("Lighting").Archivable == true)
+        assert(workspace.Part.Archivable == true)
+        workspace.Part.Archivable = false
+        assert(workspace.Part.Archivable == false)
+    "#).exec()
+}

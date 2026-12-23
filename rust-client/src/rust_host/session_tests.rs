@@ -1589,7 +1589,8 @@ fn received_archivable_alias_tracks_server_changes_in_shared_and_eager_worlds() 
             {"id":"game","class_name":"DataModel","name":"game"},
             {"id":"p","class_name":"Part","name":"Display","parent":"game","received_creation_complete":true,
              "properties":if omitted {json!({})} else {json!({"archivable":true,"Transparency":0.4})}},
-            {"id":"q","class_name":"Part","name":"Unknown","parent":"game","properties":{}}
+            {"id":"q","class_name":"Part","name":"Unknown","parent":"game","properties":{}},
+            {"id":"t","class_name":"TouchTransmitter","name":"TouchInterest","parent":"p","received_creation_complete":true,"properties":{}}
         ]})).unwrap();
         let schema=Schema {version:3,flags:0,enums:vec![],classes:vec![],properties:vec![],events:vec![],strings:vec![],names:vec![],lr_types:vec![],parent_property_id:0,decoded_bytes:0};
         let context=ProjectionContext::new(&schema,HashMap::new()).unwrap();
@@ -1597,7 +1598,7 @@ fn received_archivable_alias_tracks_server_changes_in_shared_and_eager_worlds() 
         let mut session=Session::new();
         session.request_value_with_world(&json!({"op":"init","memory_mb":32,"snapshot":store.to_snapshot()}),shared.then_some(&view)).unwrap();
         let initial=command(&mut session,json!({"op":"execute","source":
-            format!("p=game.Display;assert(p.Archivable and p.archivable);assert(p.Transparency=={});assert(not pcall(function() return game.Unknown.Archivable end));assert(not pcall(function() return game.Unknown.Transparency end)); changes=0;p:GetPropertyChangedSignal('Archivable'):Connect(function() changes+=1 end)", if omitted {0.0} else {0.4})}));
+            format!("p=game.Display;assert(p.Archivable and p.archivable);assert(p.TouchInterest.Archivable == true);assert(p.Transparency=={});assert(not pcall(function() return game.Unknown.Archivable end));assert(not pcall(function() return game.Unknown.Transparency end)); changes=0;p:GetPropertyChangedSignal('Archivable'):Connect(function() changes+=1 end)", if omitted {0.0} else {0.4})}));
         assert_eq!(initial["ok"],true,"{initial}");
         for sequence in 2..=5 {
             if sequence==3 {
