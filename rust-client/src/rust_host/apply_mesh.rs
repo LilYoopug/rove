@@ -35,6 +35,8 @@ fn read(ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Json> {
             .or_else(|| world::stored_property(ctx, id, "InitialSize")),
         "FluidFidelity" => world::stored_property(ctx, id, "FluidFidelity")
             .or_else(|| world::stored_property(ctx, id, "FluidFidelityInternal")),
+        "RenderFidelity" => world::stored_property(ctx, id, "RenderFidelity")
+            .or_else(|| world::stored_property(ctx, id, "RenderFidelityReplicate")),
         _ => world::get_property(ctx, id, key).ok(),
     };
     let value = value
@@ -154,6 +156,7 @@ fn plan(
         }
         let alias = match key {
             "FluidFidelity" => "FluidFidelityInternal",
+            "RenderFidelity" => "RenderFidelityReplicate",
             "MeshSize" => "InitialSize",
             _ => continue,
         };

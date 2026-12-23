@@ -7164,6 +7164,83 @@ fn terrain_and_datamodel_answer_their_unsent_members() -> mlua::Result<()> {
     "#).exec()
 }
 
+/// Received parts answer their derived physical members like a real client
+/// (read on a real 0.751 client, 23 Dec 2026, Work at a Pizza Place): anchored
+/// parts outside Workspace report their own AssemblyMass, Extents are the part's
+/// own CFrame and Size, SpecificGravity follows the effective density, a long
+/// TrussPart only resizes along its axis, formFactor mirrors FormFactor, a
+/// replicated mesh's (NotReplicated) CollisionFidelity is Default while its
+/// RenderFidelity arrives as RenderFidelityReplicate, constraints outside a
+/// WorldRoot read 0, and a wrap's world origins follow its part.
+#[test]
+fn received_parts_answer_their_derived_physical_members() -> mlua::Result<()> {
+    let material = |v: i64| json!({"$enum":{"type":"Material","value":v}});
+    let cf = |p: [f64; 3]| json!({"$cframe":{"position":p,"rotation":[1,0,0,0,1,0,0,0,1]}});
+    let part = |id: &str, class: &str, parent: &str, size: [f64; 3], mat: i64, custom: Json, anchored: bool, extra: Json| {
+        let mut props = json!({"Size":{"$vector3":size},"Material":material(mat),"CustomPhysicalProperties":custom,
+            "Anchored":anchored,"Massless":false,"CFrame":cf([10.,2.,-5.]),
+            "Shape":{"$enum":{"type":"PartType","value":1}},"formFactorRaw":2});
+        for (k, v) in extra.as_object().unwrap() { props[k] = v.clone(); }
+        json!({"id":id,"class_name":class,"name":id,"parent":parent,"properties":props,"server_owned":true,
+            "received_creation_complete":true})
+    };
+    let snapshot = json!({"version":1,"sequence":3,"initial_replication_complete":true,
+        "services":{"Workspace":"ws","ReplicatedStorage":"rs","MaterialService":"mats"},"nodes":[
+        {"id":"game","class_name":"DataModel","name":"game","parent":null,"properties":{},"server_owned":true},
+        {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game","properties":{},"server_owned":true},
+        {"id":"mats","class_name":"MaterialService","name":"MaterialService","parent":"game","properties":{},"server_owned":true,
+            "received_creation_complete":true},
+        {"id":"rs","class_name":"ReplicatedStorage","name":"ReplicatedStorage","parent":"game","properties":{},"server_owned":true},
+        part("p","Part","rs",[1.,1.,1.],256,Json::Null,true,json!({})),
+        part("spawn","SpawnLocation","ws",[6.,0.4,6.],256,Json::Null,true,json!({})),
+        part("truss","TrussPart","rs",[2.,10.1,2.],1040,Json::Null,true,json!({})),
+        part("seat","VehicleSeat","rs",[3.6,1.,2.],1312,json!({"$physical_properties":[0.35,0.35,0.05,1,1]}),false,json!({})),
+        part("mesh","MeshPart","rs",[0.5,1.,0.5],256,Json::Null,false,json!({"RenderFidelityReplicate":1,
+            "InitialSize":{"$vector3":[1,2,1]},"UnscaledVolume":2})),
+        {"id":"a0","class_name":"Attachment","name":"A0","parent":"p","properties":{},"server_owned":true},
+        {"id":"a1","class_name":"Attachment","name":"A1","parent":"truss","properties":{},"server_owned":true},
+        {"id":"slide","class_name":"PrismaticConstraint","name":"Slide","parent":"rs","properties":{
+            "Attachment0":{"$ref":"a0"},"Attachment1":{"$ref":"a1"}},"server_owned":true},
+        {"id":"wrap","class_name":"WrapTarget","name":"Wrap","parent":"mesh","properties":{
+            "CageOrigin":cf([0.,0.5,0.]),"ImportOrigin":cf([0.,-2.,0.])},"server_owned":true}
+    ]});
+    let world = Rc::new(RefCell::new(World::from_snapshot(&snapshot, None).unwrap()));
+    let lua = Lua::new();
+    let queue = Rc::new(RefCell::new(super::scheduler::Scheduler::new()));
+    super::scheduler::install(&lua, &queue)?;
+    super::install_bindings(&lua, &world)?;
+    lua.load(r#"
+        local rs = game:GetService("ReplicatedStorage")
+        local p, truss, seat, mesh = rs.p, rs.truss, rs.seat, rs.mesh
+        local spawn = workspace.spawn
+        local function near(a, b) return math.abs(a - b) < 1e-4 end
+        assert(near(p.AssemblyMass, 0.7) and p.AssemblyMass == p.Mass, tostring(p.AssemblyMass))
+        assert(near(truss.AssemblyMass, 317.14), tostring(truss.AssemblyMass))
+        assert(spawn.AssemblyMass == math.huge, tostring(spawn.AssemblyMass))
+        for _, part in {p, truss, seat, mesh, spawn} do
+            assert(part.ExtentsCFrame == part.CFrame, part.Name .. " " .. tostring(part.ExtentsCFrame))
+            assert(part.ExtentsSize == part.Size, part.Name .. " " .. tostring(part.ExtentsSize))
+        end
+        assert(near(p.SpecificGravity, 0.7) and near(truss.SpecificGravity, 7.85), tostring(truss.SpecificGravity))
+        assert(near(seat.SpecificGravity, 0.35), tostring(seat.SpecificGravity))
+        assert(truss.ResizeableFaces.Top and truss.ResizeableFaces.Bottom and not truss.ResizeableFaces.Left
+            and not truss.ResizeableFaces.Front, tostring(truss.ResizeableFaces))
+        assert(p.ResizeableFaces.Left and p.ResizeableFaces.Front)
+        local fresh = Instance.new("TrussPart")
+        assert(fresh.ResizeableFaces.Left and fresh.ResizeableFaces.Top and fresh.ResizeableFaces.Front)
+        assert(spawn.formFactor == Enum.FormFactor.Plate and spawn.formFactor == spawn.FormFactor, tostring(spawn.formFactor))
+        assert(mesh.CollisionFidelity == Enum.CollisionFidelity.Default, tostring(mesh.CollisionFidelity))
+        assert(Instance.new("MeshPart").CollisionFidelity == Enum.CollisionFidelity.Box)
+        mesh.CollisionFidelity = Enum.CollisionFidelity.Hull
+        assert(mesh.CollisionFidelity == Enum.CollisionFidelity.Hull, tostring(mesh.CollisionFidelity))
+        assert(mesh.RenderFidelity == Enum.RenderFidelity.Precise, tostring(mesh.RenderFidelity))
+        assert(rs.Slide.CurrentPosition == 0, tostring(rs.Slide.CurrentPosition))
+        local wrap = mesh.Wrap
+        assert(wrap.CageOriginWorld == mesh.CFrame * wrap.CageOrigin, tostring(wrap.CageOriginWorld))
+        assert(wrap.ImportOriginWorld.Position == Vector3.new(10, 0, -5), tostring(wrap.ImportOriginWorld))
+    "#).exec()
+}
+
 /// Humanoid.LeftLeg/RightLeg name the rig's legs: the upper legs of an R15
 /// character (read on a real 0.751 client, 23 Dec 2026) and "Left Leg"/
 /// "Right Leg" of an R6 one. A client camera's near plane sits 0.1 studs

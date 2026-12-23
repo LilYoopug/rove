@@ -9401,6 +9401,13 @@ fn project_mechanical_constraint(
 fn constraint_reading(
     _: &Lua, ctx: &world::WorldRef, id: &str, key: &str,
 ) -> mlua::Result<Option<Value>> {
+    // Only the solver measures a constraint: one outside any WorldRoot (in
+    // ReplicatedStorage) reads 0 whatever its attachments' poses (Prismatic
+    // CurrentPosition, Rope CurrentDistance, Hinge and TorsionSpring CurrentAngle,
+    // read on a real 0.751 client, 23 Dec 2026).
+    if joint_graph::world_root(ctx, id).is_none() {
+        return Ok(Some(Value::Number(0.)));
+    }
     let endpoint = |name| {
         let att = read_ref(ctx, id, name)?;
         read_attachment_world_frame(ctx, &att)

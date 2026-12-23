@@ -34,6 +34,8 @@ mod part_grounded;
 pub(crate) mod part_mass_properties;
 #[path = "part_mass_events.rs"]
 pub(crate) mod mass_events;
+#[path = "part_derived_members.rs"]
+mod part_derived_members;
 #[cfg(test)]
 #[path = "geometry_tests.rs"]
 mod tests;
@@ -6776,8 +6778,13 @@ pub(super) fn mass_value_for_members(
     if let Some(value) = current_mass_report(ctx,id,key,members,false)? {
         return Ok(value);
     }
+    // Anchoring only grounds a part inside a WorldRoot: an anchored part in
+    // ReplicatedStorage reads its own mass (Part 0.7, TrussPart 317.14, read on
+    // a real 0.751 client, 23 Dec 2026), while an anchored Workspace part reads inf.
+    let simulated = ctx.borrow().nodes.class_name(id) == Some("Terrain")
+        || super::joint_graph::world_root(ctx, id).is_some();
     for part in members.iter().map(String::as_str).chain(std::iter::once(id)) {
-        if part_mass_properties::anchored(ctx, part)? {
+        if simulated && part_mass_properties::anchored(ctx, part)? {
             return Ok(json!({"$number":"inf"}));
         }
     }
@@ -9919,6 +9926,7 @@ pub fn install(_lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     part_velocity::install(ctx);
     assembly_inertia::install(ctx);
     part_grounded::install(ctx);
+    part_derived_members::install(ctx);
     terrain_voxels::install(ctx);
     for root in ["WorldRoot", "Workspace", "WorldModel"] {
         world::register_method(ctx, root, "Raycast", raycast);

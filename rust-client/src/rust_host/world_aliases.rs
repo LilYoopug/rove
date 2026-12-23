@@ -104,6 +104,7 @@ pub(crate) fn from_wire(class: &str, key: &str, value: &Value) -> Result<Option<
         (_, "formFactorRaw") if is_a(class, "FormFactorPart") => stored_enum(value, "FormFactor"),
         ("TrussPart", "style") => stored_enum(value, "Style"),
         (_, "FluidFidelityInternal") if is_a(class, "TriangleMeshPart") => stored_enum(value, "FluidFidelity"),
+        ("MeshPart", "RenderFidelityReplicate") => stored_enum(value, "RenderFidelity"),
         ("StarterPlayer", "AvatarJointUpgrade_SerializedRollout") => stored_enum(value, "RolloutState"),
         ("Terrain", "AcquisitionMethod") => stored_enum(value, "TerrainAcquisitionMethod"),
         ("MaterialService", "Use2022MaterialsXml") => value.as_bool()
@@ -252,6 +253,10 @@ pub(crate) fn canonical_key(class: &str, wire_key: &str) -> Option<&'static str>
         "formFactorRaw" if is_a(class, "FormFactorPart") => return Some("FormFactor"),
         "style" if class == "TrussPart" => return Some("Style"),
         "FluidFidelityInternal" if is_a(class, "TriangleMeshPart") => return Some("FluidFidelity"),
+        // MeshPart.RenderFidelity is NotReplicated; the server sends it under
+        // this hidden name (a received Precise mesh reads Precise on a real
+        // 0.751 client, 23 Dec 2026).
+        "RenderFidelityReplicate" if class == "MeshPart" => return Some("RenderFidelity"),
         "InitialSize" if has_mesh_size(class) => return Some("MeshSize"),
         "AvatarJointUpgrade_SerializedRollout" if class == "StarterPlayer" => return Some("AvatarJointUpgrade"),
         "AcquisitionMethod" if class == "Terrain" => return Some("LastUsedModificationMethod"),
@@ -302,6 +307,7 @@ pub(crate) fn wire_key(class: &str, public_key: &str) -> Option<&'static str> {
         "FormFactor" if is_a(class, "FormFactorPart") => return Some("formFactorRaw"),
         "Style" if class == "TrussPart" => return Some("style"),
         "FluidFidelity" if is_a(class, "TriangleMeshPart") => return Some("FluidFidelityInternal"),
+        "RenderFidelity" if class == "MeshPart" => return Some("RenderFidelityReplicate"),
         "MeshSize" if has_mesh_size(class) => return Some("InitialSize"),
         "AvatarJointUpgrade" if class == "StarterPlayer" => return Some("AvatarJointUpgrade_SerializedRollout"),
         "LastUsedModificationMethod" if class == "Terrain" => return Some("AcquisitionMethod"),
