@@ -2647,7 +2647,10 @@ fn off_screen_gui_is_measured_like_the_real_client() {
         label.Size = UDim2.fromScale(1, 1)
         label.TextSize = 14
         label.Text = "Hello"
-        assert(label.TextBounds.X > 0 and label.TextBounds.Y == 14, tostring(label.TextBounds))
+        -- The default face is Legacy, whose lines are 1.5 x TextSize tall
+        -- (GetTextSize reads 136x21 for "Hello World 123" at 14 on a real
+        -- 0.751 client, 23 Dec 2026).
+        assert(label.TextBounds.X > 0 and label.TextBounds.Y == 21, tostring(label.TextBounds))
         -- An empty button still has one line: 0, TextSize (real: V2(0,14)).
         local button = Instance.new("TextButton", panel)
         button.Size = UDim2.fromScale(1, 1)
@@ -2658,7 +2661,7 @@ fn off_screen_gui_is_measured_like_the_real_client() {
         box.Size = UDim2.fromScale(1, 1)
         box.TextSize = 14
         box.Text = "x"
-        assert(box.TextBounds.X > 0 and box.TextBounds.Y == 14, tostring(box.TextBounds))
+        assert(box.TextBounds.X > 0 and box.TextBounds.Y == 21, tostring(box.TextBounds))
 
         local list_frame = Instance.new("Frame", sg)
         list_frame.Size = UDim2.fromOffset(300, 300)

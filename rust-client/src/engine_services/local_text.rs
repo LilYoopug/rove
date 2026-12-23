@@ -1,9 +1,11 @@
-//! Offline font lookup and portable Rust text shaping.
+//! Offline font lookup and text measurement.
 //!
-//! Only requested faces under the local content root are opened. Font bytes
-//! and the number of retained faces are bounded; family metadata lookups still
-//! require local assets, while bounds measurement falls back to a bundled font
-//! when no installed face is available.
+//! Bounds of the families a real client ships are measured with the committed
+//! metrics table (font_metrics.rs), exactly like a real client and without any
+//! font file. Only a family the table lacks that the local content root has is
+//! shaped from its files (portable Rust shaping); faces are opened only under
+//! that root, and font bytes and retained faces are bounded. Family metadata
+//! lookups still require local assets.
 
 use crate::engine_services::{
     decode_font_family, select_font_face, validate_font_bytes, FontFace, TextRequest,
@@ -576,7 +578,15 @@ impl LocalTextBackend {
         {
             return Err("Invalid displayed font descriptor".into());
         }
-        let (mut text, runs) = self.make_runs(
+        let max_height = match request.get("max_height") {
+            None => None,
+            value => Some(
+                finite_number(value)
+                    .filter(|n| *n >= 0.0)
+                    .ok_or("Invalid text measurement parameters")?,
+            ),
+        };
+        let (text, parsed) = Self::parse_runs(
             source,
             base_size,
             family,
@@ -585,6 +595,25 @@ impl LocalTextBackend {
             layout_scale,
             request.get("runs"),
         )?;
+        // Faces in the committed table measure exactly like a real client
+        // (font_metrics.rs); only a family the table lacks and the content root
+        // has is shaped from its files.
+        let shaped = parsed.iter().any(|r| self.shaped_locally(&r.family, r.weight, r.italic))
+            || (parsed.is_empty() && self.shaped_locally(family, weight, style));
+        if !shaped {
+            let runs: Vec<_> = parsed
+                .iter()
+                .map(|r| super::font_metrics::MetricRun {
+                    text: &text[r.start..r.end],
+                    family: &r.family,
+                    weight: r.weight,
+                    size: r.size,
+                })
+                .collect();
+            let bounds = super::font_metrics::layout(&runs, (family, weight, size), width, max_height, line_spacing);
+            return Ok(json!(bounds));
+        }
+        let (mut text, runs) = self.make_runs(text, parsed)?;
         if text.is_empty() {
             return Ok(json!([0, 0]));
         }
@@ -744,8 +773,10 @@ impl LocalTextBackend {
         Ok(json!([widest.ceil() as u64, total_height.ceil() as u64]))
     }
 
-    fn make_runs(
-        &self,
+    /// The request's text with its line breaks normalised, and its styled runs
+    /// (byte ranges of that text). Tabs are kept.
+    #[allow(clippy::too_many_arguments)]
+    fn parse_runs(
         source: &str,
         base_size: f64,
         base_family: &str,
@@ -753,7 +784,7 @@ impl LocalTextBackend {
         base_italic: bool,
         layout_scale: f64,
         input: Option<&Value>,
-    ) -> Result<(String, Vec<Run>), String> {
+    ) -> Result<(String, Vec<ParsedRun>), String> {
         let default = [json!({"text":source,"style":{}})];
         let values = match input {
             None => &default,
@@ -765,11 +796,7 @@ impl LocalTextBackend {
         }
         let mut raw = String::new();
         let mut text = String::new();
-        let mut runs: Vec<Run> = Vec::new();
-        let mut families = HashMap::new();
-        let mut loaded_fonts: HashMap<PathBuf, Option<LoadedFont>> = HashMap::new();
-        let mut font_bytes = 0usize;
-        let mut bundled_counted = false;
+        let mut runs: Vec<ParsedRun> = Vec::new();
         let mut variants = std::collections::HashSet::new();
         let mut previous_cr = false;
         for value in values {
@@ -798,8 +825,7 @@ impl LocalTextBackend {
                 .replace(
                     ['\u{0085}', '\u{2028}', '\u{2029}', '\u{000b}', '\u{000c}'],
                     "\n",
-                )
-                .replace('\t', " ");
+                );
             if content.is_empty() {
                 continue;
             }
@@ -845,39 +871,27 @@ impl LocalTextBackend {
             if variants.len() > MAX_VARIANTS {
                 return Err("Text measurement font variant limit exceeded".into());
             }
-            let loaded = self.resolve_run_font(
-                family,
-                weight,
-                italic,
-                &mut families,
-                &mut loaded_fonts,
-                &mut font_bytes,
-                &mut bundled_counted,
-            )?;
             let start = text.len();
             text.push_str(&content);
             let end = text.len();
             if let Some(last) = runs.last_mut() {
                 if last.end == start
-                    && last.spec.family == family
-                    && last.spec.weight == weight
-                    && last.spec.italic == italic
-                    && last.spec.size == effective_size
+                    && last.family == family
+                    && last.weight == weight
+                    && last.italic == italic
+                    && last.size == effective_size
                 {
                     last.end = end;
                     continue;
                 }
             }
-            runs.push(Run {
+            runs.push(ParsedRun {
                 start,
                 end,
-                spec: FontSpec {
-                    family: family.to_owned(),
-                    weight,
-                    italic,
-                    size: effective_size,
-                    loaded,
-                },
+                family: family.to_owned(),
+                weight,
+                italic,
+                size: effective_size,
             });
         }
         if raw != source {
@@ -885,6 +899,57 @@ impl LocalTextBackend {
         }
         Ok((text, runs))
     }
+
+    /// Whether a family has to be shaped from its installed files: it is not in
+    /// the committed metrics table but the content root has it.
+    fn shaped_locally(&self, family: &str, weight: u16, italic: bool) -> bool {
+        !super::font_metrics::has_family(family)
+            && self
+                .family_data(family)
+                .is_ok_and(|(name, faces, _)| self.installed_face_path(&name, &faces, weight, italic).is_ok())
+    }
+
+    fn make_runs(&self, text: String, parsed: Vec<ParsedRun>) -> Result<(String, Vec<Run>), String> {
+        let mut families = HashMap::new();
+        let mut loaded_fonts: HashMap<PathBuf, Option<LoadedFont>> = HashMap::new();
+        let mut font_bytes = 0usize;
+        let mut bundled_counted = false;
+        let mut runs = Vec::with_capacity(parsed.len());
+        for run in parsed {
+            let loaded = self.resolve_run_font(
+                &run.family,
+                run.weight,
+                run.italic,
+                &mut families,
+                &mut loaded_fonts,
+                &mut font_bytes,
+                &mut bundled_counted,
+            )?;
+            runs.push(Run {
+                start: run.start,
+                end: run.end,
+                spec: FontSpec {
+                    family: run.family,
+                    weight: run.weight,
+                    italic: run.italic,
+                    size: run.size,
+                    loaded,
+                },
+            });
+        }
+        // The shaper measures a tab as a space.
+        Ok((text.replace('\t', " "), runs))
+    }
+}
+
+/// One styled run of a bounds request, before any font is loaded.
+struct ParsedRun {
+    start: usize,
+    end: usize,
+    family: String,
+    weight: u16,
+    italic: bool,
+    size: f64,
 }
 
 impl TextServiceBackend for LocalTextBackend {

@@ -1824,7 +1824,7 @@ fn measured_text_box(ctx: &WorldRef, id: &str) -> Result<([f64; 2], [f64; 2]), S
         let mut bounds = text_measure_at_size(ctx, id, width, Some(size))?;
         // An empty label or button still holds one line: TextBounds 0, 14 at
         // TextSize 14 (read on a real 0.751 client, 23 Dec 2026).
-        if bounds == [0., 0.] && prop(ctx, id, "Text", Json::Null).as_str() == Some("") {
+        if prop(ctx, id, "Text", Json::Null).as_str() == Some("") {
             let spacing = number(&prop(ctx, id, "LineHeight", json!(1)), 1.);
             bounds[1] = (size * spacing).ceil();
         }

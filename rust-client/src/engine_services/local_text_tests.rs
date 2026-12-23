@@ -171,8 +171,8 @@ fn a_family_that_is_not_installed_measures_in_the_default_family() {
     let mut req = request("Hello", 0.0);
     req["font"]["family"] = json!("rbxasset://fonts/families/NotInstalled.json");
     let missing = backend.bounds(&req).unwrap();
-    let default = backend.bounds(&request("Hello", 0.0)).unwrap();
-    assert_eq!(missing, default);
+    req["font"]["family"] = json!(DEFAULT_FAMILY);
+    assert_eq!(missing, backend.bounds(&req).unwrap());
 }
 
 /// Faces are mapped rather than read, with the same size checks, and the
@@ -197,26 +197,32 @@ fn font_bytes_map_the_whole_file_and_keep_the_size_checks() {
 }
 
 #[test]
-fn headless_backend_without_content_root_measures_bounds_with_bundled_font() {
+fn headless_backend_without_content_root_measures_with_the_metrics_table() {
     let fixture = backend();
     let headless = LocalTextBackend::new("");
+    let mut source_sans = request("Hello world", 55.0);
+    source_sans["font"]["family"] = json!(DEFAULT_FAMILY);
+    // Families in the committed table never depend on installed files.
+    assert_eq!(
+        headless.bounds(&source_sans).unwrap(),
+        fixture.bounds(&source_sans).unwrap()
+    );
+    // A family neither installed nor in the table measures as the default one.
     assert_eq!(
         headless.bounds(&request("Hello world", 55.0)).unwrap(),
-        fixture.bounds(&request("Hello world", 55.0)).unwrap()
+        headless.bounds(&source_sans).unwrap()
     );
-    let mut custom = request("Hello", 0.0);
-    custom["font"]["family"] = json!("rbxasset://fonts/families/GothamSSm.json");
-    assert_eq!(
-        headless.bounds(&custom).unwrap(),
-        fixture.bounds(&request("Hello", 0.0)).unwrap()
-    );
-    assert_eq!(headless.bounds(&request("", 0.0)).unwrap(), json!([0, 0]));
+    let mut gotham = request("Hello", 0.0);
+    gotham["font"]["family"] = json!("rbxasset://fonts/families/GothamSSm.json");
+    assert_eq!(headless.bounds(&gotham).unwrap(), fixture.bounds(&gotham).unwrap());
+    // An empty text is one line tall (0x14 at 14 on a real 0.751 client).
+    assert_eq!(headless.bounds(&request("", 0.0)).unwrap(), json!([0, 20]));
 
     let empty_dir = Temp::new();
     let missing_assets = LocalTextBackend::new(&empty_dir.0);
     assert_eq!(
         missing_assets.bounds(&request("Hello", 0.0)).unwrap(),
-        fixture.bounds(&request("Hello", 0.0)).unwrap()
+        headless.bounds(&request("Hello", 0.0)).unwrap()
     );
     // Family metadata lookups still fail when local assets are absent.
     assert!(headless
@@ -226,7 +232,7 @@ fn headless_backend_without_content_root_measures_bounds_with_bundled_font() {
         })
         .is_err());
 
-    // Corrupt default face file falls back symmetrically to the bundled font.
+    // A corrupt installed default face does not matter either.
     let corrupt_dir = Temp::new();
     fs::create_dir_all(corrupt_dir.0.join("fonts/families")).unwrap();
     fs::write(
@@ -236,8 +242,10 @@ fn headless_backend_without_content_root_measures_bounds_with_bundled_font() {
     .unwrap();
     fs::write(corrupt_dir.0.join("fonts/SourceSansPro-Regular.ttf"), b"not-a-ttf").unwrap();
     let corrupt_backend = LocalTextBackend::new(&corrupt_dir.0);
+    let mut hello = request("Hello", 0.0);
+    hello["font"]["family"] = json!(DEFAULT_FAMILY);
     assert_eq!(
-        corrupt_backend.bounds(&request("Hello", 0.0)).unwrap(),
-        fixture.bounds(&request("Hello", 0.0)).unwrap()
+        corrupt_backend.bounds(&hello).unwrap(),
+        fixture.bounds(&hello).unwrap()
     );
 }

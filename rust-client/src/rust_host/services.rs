@@ -1530,10 +1530,16 @@ fn text_service_get_text_size(
     let from_enum: mlua::Function = font_table.get("fromEnum")?;
     let font_value: Value = from_enum.call(args[2].clone())?;
     let font = values::to_json(lua, &font_value)?;
-    let request = json!({
+    let mut request = json!({
         "request_id":1,"kind":"bounds","text":text.as_ref(),"size":size,
         "width":wrap_width,"font":font.get("$font").cloned().ok_or_else(|| mlua::Error::RuntimeError("invalid font descriptor".into()))?
     });
+    // The frame's height keeps the lines that fit in it, at least one: "a b c
+    // d e f g h" in SourceSans 20 at width 30 reads 28x20 in a frame 25 tall
+    // and 28x40 in one 45 tall (read on a real 0.751 client, 23 Dec 2026).
+    if frame.y.is_finite() && frame.y > 0.0 {
+        request["max_height"] = json!(f64::from(frame.y));
+    }
     let raw = serde_json::to_vec(&request).map_err(mlua::Error::external)?;
     let bounds = crate::engine_text_measure::measure(&raw).map_err(mlua::Error::RuntimeError)?;
     let vector = super::numeric::push_vector2(lua, bounds[0], bounds[1])?;
