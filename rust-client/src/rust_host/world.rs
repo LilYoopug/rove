@@ -6425,10 +6425,6 @@ fn font_enum_from_face(face: &Json) -> Option<Json> {
     enum_item_json("Font", value as i64)
 }
 
-/// A property Roblox does not store but computes from another one (checked on a
-/// server): a BrickColor twin of a Color3 (`BackgroundColor`, `TextColor`, `HeadColor`)
-/// is the closest brick colour, `Font` is the legacy font of `FontFace`, and `FontSize`
-/// is the smallest legacy size that holds `TextSize`.
 /// Camera.NearPlaneZ on a client (see get_property_from_entry), as the
 /// float32 the engine stores.
 pub(super) const CLIENT_NEAR_PLANE_Z: f64 = -0.1_f32 as f64;
@@ -6454,6 +6450,10 @@ fn humanoid_leg(world: &World, id: &str, key: &str, entry: &world_nodes::NodeEnt
     })
 }
 
+/// A property Roblox does not store but computes from another one (checked on a
+/// server): a BrickColor twin of a Color3 (`BackgroundColor`, `TextColor`, `HeadColor`)
+/// is the closest brick colour, `Font` is the legacy font of `FontFace`, and `FontSize`
+/// is the smallest legacy size that holds `TextSize`.
 fn derived_view(
     world: &World,
     id: &str,
