@@ -584,6 +584,7 @@ impl Vm {
 
     fn receive(&mut self, delta: &Json, shared: Option<&SharedProjectedWorldView>) -> Result<u64, String> {
         let previous_sequence = self.world.borrow().sequence;
+        let mark = scheduler::enqueue_mark(&self.lua);
         let stage = Instant::now();
         world::apply_delta_with_lua(&self.lua, &self.world, delta, shared)
             .map_err(|e| e.to_string())?;
@@ -603,6 +604,7 @@ impl Vm {
             previous_sequence,
         )
         .map_err(|e| e.to_string())?;
+        super::frame_phases::receipt_before_unstarted_frame_callbacks(&self.lua, &self.scheduler, mark);
         Ok(previous_sequence)
     }
 

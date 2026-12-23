@@ -2398,6 +2398,45 @@ pub(crate) fn first_run_pending(lua: &Lua, threads: &[(Thread, u64)]) -> bool {
     })
 }
 
+/// Move the queued first runs of `threads` that have not started yet behind
+/// everything queued since `mark`, keeping their own order. Returns how many
+/// moved. Nothing moves when nothing was queued since `mark`.
+pub(crate) fn requeue_unstarted_after(scheduler: &SchedulerRef, threads: &[(Thread, u64)], mark: u64) -> usize {
+    let Ok(mut state) = scheduler.try_borrow_mut() else { return 0 };
+    if state.next_sequence == mark || threads.is_empty() {
+        return 0;
+    }
+    let unstarted: HashSet<usize> = threads
+        .iter()
+        .map(|(thread, _)| thread_key(thread))
+        .filter(|key| state.diagnostics.get(key).is_none_or(|d| d.resumes == 0))
+        .collect();
+    if unstarted.is_empty() {
+        return 0;
+    }
+    // Only entries queued before the mark move: what the receipt queued stays.
+    if !state.ready.iter().any(|item| item.sequence < mark && unstarted.contains(&thread_key(&item.thread))) {
+        return 0;
+    }
+    let mut kept = VecDeque::with_capacity(state.ready.len());
+    let mut moved = Vec::new();
+    for item in std::mem::take(&mut state.ready) {
+        if item.sequence < mark && unstarted.contains(&thread_key(&item.thread)) {
+            moved.push(item);
+        } else {
+            kept.push_back(item);
+        }
+    }
+    let count = moved.len();
+    for mut item in moved {
+        item.sequence = state.next_sequence;
+        state.next_sequence = state.next_sequence.wrapping_add(1);
+        kept.push_back(item);
+    }
+    state.ready = kept;
+    count
+}
+
 /// Run newly fired frame callbacks without waking ordinary task.wait sleepers.
 /// The task registry stays intact, including limits, ownership and CPU budgets.
 pub(crate) fn step_phase(

@@ -341,6 +341,8 @@ mod immediate_signals_tests;
 #[cfg(test)]
 mod removal_view_tests;
 #[cfg(test)]
+mod receipt_frame_order_tests;
+#[cfg(test)]
 #[path = "size_probe_tests.rs"]
 mod size_probe_tests;
 #[cfg(test)]

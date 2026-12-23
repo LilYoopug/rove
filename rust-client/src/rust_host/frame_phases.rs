@@ -194,6 +194,9 @@ struct FrameAdmission {
     /// of them at 120 FPS), so frames may come up to `cap_tolerance` early and the
     /// difference is paid back, keeping the average at the cap.
     credit: f64,
+    /// Receipts whose handlers this frame's unstarted callbacks were moved
+    /// behind (bounded: see `receipt_before_unstarted_frame_callbacks`).
+    receipts_ahead: u32,
 }
 
 /// How early a capped frame may run: 15% of the interval, at most 2.5 ms.
@@ -216,6 +219,37 @@ pub(crate) fn writing_before_physics(lua: &Lua) -> bool {
     lua.app_data_ref::<PrePhysicsThreads>()
         .is_some_and(|set| set.0.contains_key(&(lua.current_thread().to_pointer() as usize)))
 }
+
+/// A packet was received while the admitted frame's callbacks (Heartbeat,
+/// RenderStepped, ...) are still queued from an earlier poll (the step ran out
+/// of time before they started). A real client reads its network data before
+/// the frame's Heartbeat and runs that data's handlers there, so a Heartbeat
+/// callback never sees a received removal whose handlers have not run yet
+/// (Jailbreak's Std.Interval, on Heartbeat, walks InventoryItem objects its
+/// binder drops from CollectionService's removed signal: `item.Parent.Parent`
+/// of an item in a leaving Player). The callbacks that have not started move
+/// behind what the receipt queued since `mark`; ones already running stay.
+pub(crate) fn receipt_before_unstarted_frame_callbacks(
+    lua: &Lua,
+    scheduler: &scheduler::SchedulerRef,
+    mark: Option<u64>,
+) -> usize {
+    let Some(mark) = mark else { return 0 };
+    let Some(mut admission) = lua.app_data_mut::<FrameAdmission>() else { return 0 };
+    // A client that receives faster than its scripts drain must still reach
+    // its Heartbeat: past this many receipts the frame keeps its place.
+    if admission.callbacks.is_empty() || admission.receipts_ahead >= MAX_RECEIPTS_AHEAD {
+        return 0;
+    }
+    let moved = scheduler::requeue_unstarted_after(scheduler, &admission.callbacks, mark);
+    if moved != 0 {
+        admission.receipts_ahead += 1;
+    }
+    moved
+}
+
+/// How many receipts one admitted frame's callbacks may wait behind.
+const MAX_RECEIPTS_AHEAD: u32 = 16;
 
 pub(crate) fn step(
     lua: &Lua,
@@ -434,6 +468,7 @@ pub(crate) fn step(
         callbacks: callbacks.into_inner(),
         elapsed: 0.0,
         credit,
+        receipts_ahead: 0,
     });
     Ok(result)
 }
