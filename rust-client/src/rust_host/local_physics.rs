@@ -7428,7 +7428,9 @@ fn run_simulation(
             finalize_humanoid_step(lua, ctx, state_rc, asm, hid, loose_support, fixed_support)?;
         } else {
             let passive = passive_rigs.get(asm.root_id.as_ref()).copied();
-            if let Some(hid) = passive {
+            // A dead rig stands on nothing. One whose state machine is off
+            // keeps the floor it last read (Roblox, real 0.751).
+            if let Some(hid) = passive.filter(|hid| humanoid_state::evaluates(ctx, hid)) {
                 physics_walk::publish_material(lua, ctx, hid, geometry::terrain_voxels::MATERIAL_AIR)?;
             }
             let mut st = state_rc.borrow_mut();
@@ -11652,6 +11654,25 @@ fn floor_probe(
 }
 
 // A scripted move can precede the next step's state and material updates.
+/// A script moved this Humanoid's state (EvaluateStateMachine, or ChangeState
+/// with the state machine off). Like a ChangeState this simulation applies,
+/// that is local feedback: a character the session feeds stays the session's.
+pub(crate) fn set_scripted_state(lua: &Lua, ctx: &world::WorldRef, hid: &str, state: i32) -> mlua::Result<()> {
+    let fed = ctx.borrow().nodes.peek(hid).is_some_and(|n| {
+        n.local_overrides.contains_key("__HumanoidStateFeedback")
+            || n.local_overrides.contains_key("__HumanoidRunningFeedback")
+    });
+    if !fed {
+        if let Some(physics) = lua.app_data_ref::<LocalPhysicsRef>() {
+            if let Ok(mut st) = physics.0.try_borrow_mut() {
+                st.ensure_world(ctx);
+                st.local_owned_humanoids.insert(hid.to_owned());
+            }
+        }
+    }
+    world::set_engine_property(ctx, hid, "__HumanoidStateFeedback", json!(state), None)
+}
+
 pub(crate) fn relocated_floor_material(lua: &Lua, ctx: &world::WorldRef, hid: &str) -> Option<i32> {
     let state = lua.app_data_ref::<LocalPhysicsRef>()?;
     let st = state.0.try_borrow().ok()?;

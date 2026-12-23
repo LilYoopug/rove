@@ -58,10 +58,16 @@ pub(super) fn observed(ctx: &WorldRef, id: &str) -> mlua::Result<Option<i32>> {
         // Keep an absent state absent instead of walking every default and
         // allocating an unavailable-property error each simulation step.
         if node.class_name == "Humanoid" && !node.server_owned && node.projected.is_none() {
-            return node.local_overrides.get("HumanoidStateType")
+            let state = node.local_overrides.get("HumanoidStateType")
                 .or_else(|| node.properties.get("HumanoidStateType"))
                 .map(decode)
-                .transpose();
+                .transpose()?;
+            // Roblox (real 0.751): one made with its state machine off, a
+            // copy of one included, is in state 0 (FallingDown).
+            let off = node.local_overrides.get("EvaluateStateMachine")
+                .or_else(|| node.properties.get("EvaluateStateMachine"))
+                == Some(&Json::Bool(false));
+            return Ok(state.or(off.then_some(0)));
         }
     }
     world::get_property(ctx, id, "HumanoidStateType")

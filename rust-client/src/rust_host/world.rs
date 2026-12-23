@@ -10419,6 +10419,8 @@ fn clone_selected(
             }
         }
         properties.extend(original.local_overrides.snapshots());
+        // A copy reads its own floor once it is placed (Roblox, real 0.751).
+        properties.remove(super::movement::FROZEN_FLOOR);
         if newer_wire(&original, "Archivable", "archivable") {
             properties.insert("Archivable".into(), get_property(ctx, source_id, "Archivable")?);
         }

@@ -1018,6 +1018,15 @@ fn humanoid_change_state(
     {
         return Ok(MultiValue::from_vec(vec![Value::Nil]));
     }
+    // Roblox (real 0.751, 23 Dec 2026): with the state machine off, GetState
+    // reads what ChangeState set at once, and nothing evaluates it away.
+    if !super::humanoid_state::evaluates(ctx, id)
+        && (!node.server_owned || super::client_replication::controls_humanoid(ctx, id))
+    {
+        let old = super::humanoid_state::visible(ctx, id)?;
+        super::frame_phases::local_physics::set_scripted_state(_lua, ctx, id, state.value)?;
+        super::humanoid_state::emit(_lua, ctx, id, old, state.value)?;
+    }
     queue_intent(
         _lua,
         ctx,
@@ -1310,13 +1319,86 @@ fn get_humanoid_floor_material(
         return Ok(None);
     }
     // Roblox (checked): a Humanoid in no model stands on nothing.
-    if ctx.borrow().nodes.parent(id) == Some(None) || !super::humanoid_state::evaluates(ctx, id) {
+    if ctx.borrow().nodes.parent(id) == Some(None) {
         return Ok(Some(Value::UserData(super::enums::enum_item(lua, "Material", "Air")?)));
     }
-    if let Some(code) = super::frame_phases::local_physics::relocated_floor_material(lua, ctx, id) {
-        if let Some(item) = super::enums::enum_item_by_value(lua, "Material", code)? {
-            return Ok(Some(Value::UserData(item)));
+    let reading = if super::humanoid_state::evaluates(ctx, id) {
+        live_floor_reading(lua, ctx, id)?
+    } else {
+        frozen_floor_reading(lua, ctx, id)?
+    };
+    match reading {
+        FloorReading::Code(code) => {
+            if let Some(item) = super::enums::enum_item_by_value(lua, "Material", code)? {
+                return Ok(Some(Value::UserData(item)));
+            }
+            Ok(Some(Value::UserData(super::enums::enum_item(lua, "Material", "Plastic")?)))
         }
+        FloorReading::Raw(value) => Ok(Some(values::from_json(lua, &value)?)),
+    }
+}
+
+/// The floor a Humanoid last read while its state machine ran.
+pub(super) const FROZEN_FLOOR: &str = "__HumanoidFrozenFloorMaterial";
+
+enum FloorReading {
+    Code(i32),
+    /// A received FloorMaterial that is no material code.
+    Raw(Json),
+}
+
+impl FloorReading {
+    fn to_json(&self) -> Json {
+        match self {
+            Self::Code(code) => json!(code),
+            Self::Raw(value) => value.clone(),
+        }
+    }
+    fn from_json(value: &Json) -> Self {
+        value.get("$enum").and_then(|e| e.get("value")).unwrap_or(value).as_i64()
+            .and_then(|n| i32::try_from(n).ok())
+            .map_or_else(|| Self::Raw(value.clone()), Self::Code)
+    }
+}
+
+/// Roblox (real 0.751, 23 Dec 2026): with EvaluateStateMachine off,
+/// FloorMaterial keeps what it read when evaluation stopped, through floor
+/// edits and moves; a Humanoid that enters the Workspace with evaluation
+/// already off reads its floor once, then keeps that.
+fn frozen_floor_reading(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<FloorReading> {
+    let frozen = ctx.borrow().nodes.peek(id).and_then(|n| n.local_overrides.get(FROZEN_FLOOR).cloned());
+    if let Some(frozen) = frozen {
+        return Ok(FloorReading::from_json(&frozen));
+    }
+    let reading = live_floor_reading(lua, ctx, id)?;
+    if humanoid_root(ctx, id).is_some() && in_workspace(ctx, id) {
+        world::set_engine_property(ctx, id, FROZEN_FLOOR, reading.to_json(), None)?;
+    }
+    Ok(reading)
+}
+
+fn humanoid_root(ctx: &WorldRef, id: &str) -> Option<String> {
+    world::ref_id(&world::get_property(ctx, id, "RootPart").ok()?)
+        .filter(|root| ctx.borrow().nodes.is_live(root))
+}
+
+fn in_workspace(ctx: &WorldRef, id: &str) -> bool {
+    let w = ctx.borrow();
+    let Some(workspace) = w.services.get("Workspace") else { return false };
+    let mut current = w.nodes.live_parent(id);
+    for _ in 0..4096 {
+        match current {
+            Some(parent) if &parent == workspace => return true,
+            Some(parent) => current = w.nodes.live_parent(&parent),
+            None => return false,
+        }
+    }
+    false
+}
+
+fn live_floor_reading(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<FloorReading> {
+    if let Some(code) = super::frame_phases::local_physics::relocated_floor_material(lua, ctx, id) {
+        return Ok(FloorReading::Code(code));
     }
     let observed_state = super::humanoid_state::observed(ctx, id)?.or_else(|| {
         ctx.borrow()
@@ -1333,9 +1415,7 @@ fn get_humanoid_floor_material(
             })
     });
     if matches!(observed_state, Some(3 | 5 | 6)) {
-        return Ok(Some(Value::UserData(super::enums::enum_item(
-            lua, "Material", "Air",
-        )?)));
+        return Ok(FloorReading::Code(MATERIAL_AIR));
     }
     let explicit = {
         let w = ctx.borrow();
@@ -1345,20 +1425,48 @@ fn get_humanoid_floor_material(
     };
     if let Some(prop) = explicit {
         if let Some(code) = prop.as_i64().and_then(|n| i32::try_from(n).ok()) {
-            if let Some(item) = super::enums::enum_item_by_value(lua, "Material", code)? {
-                return Ok(Some(Value::UserData(item)));
-            }
+            return Ok(FloorReading::Code(code));
         }
         if !prop.is_null() {
-            return Ok(Some(values::from_json(lua, &prop)?));
+            return Ok(FloorReading::Raw(prop));
         }
     }
     if let Some(code) = super::frame_phases::local_physics::unsampled_floor_material(ctx, id) {
-        if let Some(item) = super::enums::enum_item_by_value(lua, "Material", code)? {
-            return Ok(Some(Value::UserData(item)));
-        }
+        return Ok(FloorReading::Code(code));
     }
-    Ok(Some(Value::UserData(super::enums::enum_item(lua, "Material", "Plastic")?)))
+    // Roblox (real 0.751): a Humanoid whose model has no root part reads Air.
+    Ok(FloorReading::Code(if humanoid_root(ctx, id).is_none() { MATERIAL_AIR } else { MATERIAL_PLASTIC }))
+}
+
+const MATERIAL_AIR: i32 = 1792;
+const MATERIAL_PLASTIC: i32 = 256;
+
+/// Roblox (real 0.751, 23 Dec 2026, a client-made rig): turning
+/// EvaluateStateMachine off leaves the Humanoid in state 0 (FallingDown) at
+/// once and FloorMaterial at its last reading; turning it on starts the
+/// machine again at Running. GetState reads either before a frame runs.
+fn set_evaluate_state_machine(lua: &Lua, ctx: &WorldRef, id: &str, value: Value) -> mlua::Result<bool> {
+    let Value::Boolean(on) = value else { return Ok(false) };
+    if class(ctx, id)? != "Humanoid" || super::humanoid_state::evaluates(ctx, id) == on {
+        return Ok(false);
+    }
+    if on {
+        let mut w = ctx.borrow_mut();
+        if let Some(data) = w.nodes.data_mut(id) {
+            data.local_overrides.remove(FROZEN_FLOOR);
+        }
+    } else if humanoid_root(ctx, id).is_some() && in_workspace(ctx, id) {
+        let reading = live_floor_reading(lua, ctx, id)?;
+        world::set_engine_property(ctx, id, FROZEN_FLOOR, reading.to_json(), None)?;
+    }
+    // The state moves with the write, so a Changed listener reads it.
+    let local = ctx.borrow().nodes.server_owned(id) == Some(false)
+        || super::client_replication::controls_humanoid(ctx, id);
+    if local && super::humanoid_state::observed(ctx, id)? != Some(15) {
+        super::frame_phases::local_physics::set_scripted_state(lua, ctx, id, if on { 8 } else { 0 })?;
+    }
+    world::set_property(lua, ctx, id, "EvaluateStateMachine", json!(on))?;
+    Ok(true)
 }
 
 #[derive(Clone, Default)]
@@ -2092,6 +2200,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     world::register_keyed_getter(ctx, "Sit", get_humanoid_pose_bool);
     world::register_keyed_getter(ctx, "PlatformStand", get_humanoid_pose_bool);
     world::register_class_keyed_getter(ctx, "Humanoid", "FloorMaterial", get_humanoid_floor_material);
+    world::register_setter(ctx, "EvaluateStateMachine", set_evaluate_state_machine);
     for key in ["StateChanged","Jumping","FreeFalling","Running","FallingDown","GettingUp","Ragdoll","PlatformStanding","Strafing","StateEnabledChanged","MoveToFinished"] {
         world::register_keyed_getter(ctx,key,get_humanoid_state_signal);
     }

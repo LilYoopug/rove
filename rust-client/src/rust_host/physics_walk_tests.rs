@@ -290,8 +290,18 @@ fn floor_material_before_first_step_tracks_local_support_and_air() {
         check(Enum.Material.Air)
         root.CFrame = CFrame.new(0,3,0)
         check(Enum.Material.Grass)
+        -- Roblox (real 0.751): with the state machine off the reading stays
+        -- what it was, through floor edits and moves.
         h.EvaluateStateMachine = false
+        check(Enum.Material.Grass)
+        belt.Material = Enum.Material.Slate
+        check(Enum.Material.Grass)
+        root.CFrame = CFrame.new(0,30,0)
+        check(Enum.Material.Grass)
+        h.EvaluateStateMachine = true
         check(Enum.Material.Air)
+        root.CFrame = CFrame.new(0,3,0)
+        check(Enum.Material.Slate)
     "#);
 }
 
@@ -500,17 +510,19 @@ fn toggling_evaluation_wakes_and_resettles_a_sleeping_rig() {
     let runs = state.borrow().runs;
     step(10);
     assert_eq!(state.borrow().runs, runs, "disabled controller kept stepping");
+    // Roblox (real 0.751): FloorMaterial keeps its last reading while the
+    // state machine is off.
     lua.load(r#"
-        assert(table.concat(materials,",")=="Brick,Air",table.concat(materials,","))
+        assert(table.concat(materials,",")=="Brick",table.concat(materials,","))
         workspace.Baseplate.Material=Enum.Material.Slate
     "#).exec().unwrap();
     step(5);
     lua.load(r#"
-        assert(h.FloorMaterial==Enum.Material.Air and #materials==2)
+        assert(h.FloorMaterial==Enum.Material.Brick and #materials==1,tostring(h.FloorMaterial))
         h.EvaluateStateMachine=true
     "#).exec().unwrap();
     step(5);
-    lua.load("assert(table.concat(materials,',')=='Brick,Air,Slate',table.concat(materials,','))").exec().unwrap();
+    lua.load("assert(table.concat(materials,',')=='Brick,Slate',table.concat(materials,','))").exec().unwrap();
     lua.load("assert(math.abs(root.Position.Y-3)<.01,tostring(root.Position))").exec().unwrap();
 }
 
@@ -1476,7 +1488,7 @@ fn fast_walking_does_not_skip_thin_walls() {
 }
 
 #[test]
-fn passive_rig_releases_floor_material_and_conveyor_velocity() {
+fn passive_rig_keeps_its_floor_material_and_releases_conveyor_velocity() {
     run(r#"
         local belt=block(0,1,0,60,2,12)
         belt.Material=Enum.Material.Slate
@@ -1495,7 +1507,9 @@ fn passive_rig_releases_floor_material_and_conveyor_velocity() {
         assert((relative-root.AssemblyLinearVelocity).Magnitude<.01,tostring(relative))
         belt:Destroy()
         steps(15)
-        assert(h.FloorMaterial==Enum.Material.Air,tostring(h.FloorMaterial))
+        -- Roblox (real 0.751): the reading stays what it was when the state
+        -- machine stopped, through floor edits and moves.
+        assert(h.FloorMaterial==Enum.Material.Slate,tostring(h.FloorMaterial))
         local replacement=block(0,1,0,60,2,12)
         replacement.Material=Enum.Material.Brick
         h.EvaluateStateMachine=true
@@ -5795,4 +5809,140 @@ fn sleeping_character_senses_floor_changes_once_and_can_jump() {
     )
     .exec()
     .unwrap();
+}
+
+/// Roblox (real 0.751, 23 Dec 2026, Work at a Pizza Place): root-part-only
+/// R15 rigs (HipHeight 2) standing on a Slate floor that was already there.
+#[test]
+fn turning_the_state_machine_off_and_on_moves_the_state_at_once() {
+    run(r#"
+        local scene = Instance.new("WorldModel", workspace)
+        rig.Parent = scene
+        local floor = block(0,-1,0,60,2,60)
+        floor.Material = Enum.Material.Slate
+        floor.Parent = scene
+        local function st()
+            return tostring(h:GetState()) .. " " .. tostring(h.FloorMaterial)
+        end
+        local function check(name, want)
+            local got = st()
+            assert(got == want, name .. ": got " .. got .. ", want " .. want)
+        end
+        check("new", "Enum.HumanoidStateType.Running Enum.Material.Slate")
+        h.EvaluateStateMachine = false
+        check("off", "Enum.HumanoidStateType.FallingDown Enum.Material.Slate")
+        floor.Material = Enum.Material.Grass
+        check("off, floor edited", "Enum.HumanoidStateType.FallingDown Enum.Material.Slate")
+        floor.Material = Enum.Material.Slate
+        h.EvaluateStateMachine = true
+        check("on", "Enum.HumanoidStateType.Running Enum.Material.Slate")
+        h.EvaluateStateMachine = false
+        h:ChangeState(Enum.HumanoidStateType.Running)
+        check("off, then ChangeState", "Enum.HumanoidStateType.Running Enum.Material.Slate")
+        steps(10)
+        check("a moment later", "Enum.HumanoidStateType.Running Enum.Material.Slate")
+    "#);
+}
+
+#[test]
+fn a_rig_made_with_the_state_machine_off_reads_its_first_floor_and_keeps_it() {
+    run(r#"
+        local scene = Instance.new("WorldModel", workspace)
+        local floor = block(0,-1,0,60,2,60)
+        floor.Material = Enum.Material.Grass
+        floor.Parent = scene
+        local m = Instance.new("Model")
+        local r = Instance.new("Part", m)
+        r.Name = "HumanoidRootPart"
+        r.Size = v(2,2,1)
+        r.Anchored = true
+        r.CFrame = CFrame.new(10,3,0)
+        local hb = Instance.new("Humanoid")
+        hb.RigType = Enum.HumanoidRigType.R15
+        hb.HipHeight = 2
+        hb.EvaluateStateMachine = false
+        hb.Parent = m
+        m.PrimaryPart = r
+        m.Parent = scene
+        assert(hb:GetState() == Enum.HumanoidStateType.FallingDown, tostring(hb:GetState()))
+        assert(hb.FloorMaterial == Enum.Material.Grass, tostring(hb.FloorMaterial))
+        floor.Material = Enum.Material.Slate
+        assert(hb.FloorMaterial == Enum.Material.Grass, tostring(hb.FloorMaterial))
+        -- A copy reads its own floor once it is placed.
+        local copy = m:Clone()
+        copy.Parent = scene
+        assert(copy.Humanoid.FloorMaterial == Enum.Material.Slate, tostring(copy.Humanoid.FloorMaterial))
+        assert(copy.Humanoid:GetState() == Enum.HumanoidStateType.FallingDown, tostring(copy.Humanoid:GetState()))
+        floor.Material = Enum.Material.Grass
+        assert(copy.Humanoid.FloorMaterial == Enum.Material.Slate, tostring(copy.Humanoid.FloorMaterial))
+        floor.Material = Enum.Material.Slate
+        hb.EvaluateStateMachine = true
+        assert(hb:GetState() == Enum.HumanoidStateType.Running, tostring(hb:GetState()))
+        assert(hb.FloorMaterial == Enum.Material.Slate, tostring(hb.FloorMaterial))
+    "#);
+}
+
+#[test]
+fn a_humanoid_with_no_root_part_stands_on_nothing() {
+    run(r#"
+        local m = Instance.new("Model")
+        local lone = Instance.new("Humanoid")
+        lone.Parent = m
+        m.Parent = workspace
+        assert(lone:GetState() == Enum.HumanoidStateType.Running, tostring(lone:GetState()))
+        assert(lone.FloorMaterial == Enum.Material.Air, tostring(lone.FloorMaterial))
+        steps(5)
+        assert(lone.FloorMaterial == Enum.Material.Air, tostring(lone.FloorMaterial))
+        lone.EvaluateStateMachine = false
+        assert(lone:GetState() == Enum.HumanoidStateType.FallingDown, tostring(lone:GetState()))
+    "#);
+}
+
+/// Roblox (real 0.751, 23 Dec 2026, Work at a Pizza Place): the local
+/// player's R15 character.
+#[test]
+fn the_local_character_follows_its_state_machine_switch_at_once() {
+    let (lua, ctx, sched) = tests::hero_world();
+    ctx.borrow_mut().apply_delta(&json!({"version":1,"delta":true,"sequence":1,"actions":[
+        {"kind":"create","sequence":1,"node":{"id":"pl","class_name":"Player","name":"HeroPlayer",
+            "parent":"players","properties":{"Character":{"$ref":"char"}}}}
+    ]}), None).unwrap();
+    ctx.borrow_mut().snapshot["local_player"] = json!("pl");
+    let step = |n| tests::pump_frames(&lua, &ctx, &sched, n, 1./60.);
+    lua.load(r#"
+        h=workspace.Hero.Humanoid
+        root=workspace.Hero.HumanoidRootPart
+        workspace.Baseplate.Material=Enum.Material.Pebble
+        h:Move(Vector3.zero)
+    "#).exec().unwrap();
+    step(10);
+    lua.load(r#"
+        local function check(name, state, floor)
+            assert(h:GetState()==state and h.FloorMaterial==floor,
+                name..": "..tostring(h:GetState()).." "..tostring(h.FloorMaterial))
+        end
+        check("start", Enum.HumanoidStateType.Running, Enum.Material.Pebble)
+        h.EvaluateStateMachine=false
+        check("off", Enum.HumanoidStateType.FallingDown, Enum.Material.Pebble)
+        workspace.Baseplate.Material=Enum.Material.Grass
+        check("off, floor edited", Enum.HumanoidStateType.FallingDown, Enum.Material.Pebble)
+        workspace.Baseplate.Material=Enum.Material.Pebble
+        h.EvaluateStateMachine=true
+        check("on", Enum.HumanoidStateType.Running, Enum.Material.Pebble)
+        h.EvaluateStateMachine=false
+        h:ChangeState(Enum.HumanoidStateType.Physics)
+        check("off, Physics", Enum.HumanoidStateType.Physics, Enum.Material.Pebble)
+        workspace.Baseplate.Material=Enum.Material.Grass
+    "#).exec().unwrap();
+    step(30);
+    lua.load(r#"
+        assert(h:GetState()==Enum.HumanoidStateType.Physics, tostring(h:GetState()))
+        h.EvaluateStateMachine=true
+        root.Anchored=true
+    "#).exec().unwrap();
+    step(30);
+    lua.load(r#"
+        -- An anchored root does not stop a full character's state machine.
+        assert(h:GetState()==Enum.HumanoidStateType.Running, "anchored: "..tostring(h:GetState()))
+    "#).exec().unwrap();
 }
