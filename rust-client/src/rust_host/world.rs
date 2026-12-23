@@ -12810,17 +12810,20 @@ fn uis_string_for_keycode(lua: &Lua, _: &WorldRef, _: &str, args: MultiValue) ->
 /// `UserInputService:GetImageForKeyCode`: with no gamepad connected a real
 /// 0.751 client answers with the default controller's art, e.g.
 /// "rbxasset://textures/ui/Controls/DefaultController/ButtonA@2x.png" for
-/// ButtonA (read on a real 0.751 client, 23 Dec 2026). Only ButtonA was read;
-/// the other face, shoulder, trigger and D-pad buttons follow the same
-/// file naming, and keys with no controller art (keyboard keys) read "".
+/// ButtonA (read on a real 0.751 client, 23 Dec 2026). Only ButtonA was read
+/// live; the 0.751 client's content/textures/ui/Controls/DefaultController
+/// ships <KeyCode name>@2x.png for every button below (L3/R3, Select/Start
+/// and both thumbsticks included), so those follow the same naming. Keys
+/// with no controller art (keyboard keys) read "".
 fn uis_image_for_keycode(lua: &Lua, _: &WorldRef, _: &str, args: MultiValue) -> mlua::Result<MultiValue> {
     let key = args.into_iter().next().unwrap_or(Value::Nil);
     let name: String = lua
         .load("local k = ... return typeof(k) == 'EnumItem' and k.EnumType == Enum.KeyCode and k.Name or ''").set_name("=[C]")
         .call(key)?;
     const ART: &[&str] = &[
-        "ButtonA", "ButtonB", "ButtonX", "ButtonY", "ButtonL1", "ButtonL2", "ButtonR1", "ButtonR2",
-        "DPadUp", "DPadDown", "DPadLeft", "DPadRight",
+        "ButtonA", "ButtonB", "ButtonX", "ButtonY", "ButtonL1", "ButtonL2", "ButtonL3", "ButtonR1",
+        "ButtonR2", "ButtonR3", "ButtonSelect", "ButtonStart", "DPadUp", "DPadDown", "DPadLeft",
+        "DPadRight", "Thumbstick1", "Thumbstick2",
     ];
     let text = if ART.contains(&name.as_str()) {
         format!("rbxasset://textures/ui/Controls/DefaultController/{name}@2x.png")
@@ -13539,10 +13542,6 @@ fn distinct_alias(lua: &Lua, value: Value, key: &str) -> mlua::Result<Value> {
     Ok(Value::Function(alias))
 }
 
-/// Roblox's message for a name that is no member of the class:
-/// `Nope is not a valid member of DataModel "Ugc"` (a live client names its
-/// DataModel "Ugc"; a Roblox server says "Game"). Detection scripts compare
-/// it; a property Rove merely lacks a value for keeps Rove's own message.
 /// A real 0.751 client reads settings().Rendering and settings().Physics as
 /// nil ("attempt to index nil with 'QualityLevel'"): GlobalSettings looks a
 /// missing name up as a settings group the client did not create, not as an
@@ -13556,6 +13555,10 @@ fn global_settings_absent_member(this: &InstanceHandle, error: &mlua::Error) -> 
     text.contains("is not a valid member of") || text.contains("unavailable in snapshot")
 }
 
+/// Roblox's message for a name that is no member of the class:
+/// `Nope is not a valid member of DataModel "Ugc"` (a live client names its
+/// DataModel "Ugc"; a Roblox server says "Game"). Detection scripts compare
+/// it; a property Rove merely lacks a value for keeps Rove's own message.
 fn roblox_member_error(this: &InstanceHandle, key: &str, error: mlua::Error) -> mlua::Error {
     let text = error.to_string();
     if !text.contains("unavailable in snapshot") {

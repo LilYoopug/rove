@@ -241,6 +241,7 @@ fn user_input_service_at_rest() {
         e("navpads", function() local t = {} for _, g in UIS:GetNavigationGamepads() do table.insert(t, tostring(g)) end return table.concat(t, ",") end)
         e("uis.GetImageForKeyCode", function() return UIS:GetImageForKeyCode(Enum.KeyCode.ButtonA) end)
         e("image_q", function() return UIS:GetImageForKeyCode(Enum.KeyCode.Q) end)
+        e("image_start", function() return UIS:GetImageForKeyCode(Enum.KeyCode.ButtonStart) end)
         e("nav_off", function() UIS:SetNavigationGamepad(Enum.UserInputType.Gamepad3, false) return #UIS:GetNavigationGamepads() .. "|" .. tostring(UIS:IsNavigationGamepad(Enum.UserInputType.Gamepad3)) .. "|" .. tostring(UIS:IsNavigationGamepad(Enum.UserInputType.Gamepad1)) end)
         e("connected", function() return #UIS:GetConnectedGamepads() end)
         "#,
@@ -250,6 +251,8 @@ fn user_input_service_at_rest() {
     }
     assert_eq!(get(&report, "navpads"), real("navpads"));
     assert_eq!(get(&report, "image_q"), "OK:");
+    // The 0.751 client ships DefaultController/ButtonStart@2x.png.
+    assert_eq!(get(&report, "image_start"), "OK:rbxasset://textures/ui/Controls/DefaultController/ButtonStart@2x.png");
     assert_eq!(get(&report, "nav_off"), "OK:7|false|true");
     assert_eq!(get(&report, "connected"), "OK:0");
 }
