@@ -903,7 +903,9 @@ fn gamepad_navigation_permissions_are_local_and_do_not_connect_devices() -> mlua
         lua.globals().set("uis", world::instance(&lua, &ctx, "uis")?)?;
         lua.load(r#"
             local p1, p8 = Enum.UserInputType.Gamepad1, Enum.UserInputType.Gamepad8
-            assert(not uis:IsNavigationGamepad(p8))
+            -- Every slot starts as a navigation gamepad (GetNavigationGamepads is
+            -- Gamepad1..Gamepad8 with none connected; read on a real 0.751 client, 23 Dec 2026).
+            assert(uis:IsNavigationGamepad(p8) and #uis:GetNavigationGamepads() == 8)
             for i = 1, 8 do
                 local pad = Enum.UserInputType["Gamepad" .. i]
                 assert(select('#', uis:SetNavigationGamepad(pad, true)) == 0)
@@ -916,7 +918,7 @@ fn gamepad_navigation_permissions_are_local_and_do_not_connect_devices() -> mlua
             uis:SetNavigationGamepad(p1, false)
             assert(not uis:IsNavigationGamepad(p1) and uis:IsNavigationGamepad(p8))
             assert(not uis.GamepadEnabled and not uis:GetGamepadConnected(p8))
-            assert(#uis:GetNavigationGamepads() == 0 and #uis:GetConnectedGamepads() == 0)
+            assert(#uis:GetNavigationGamepads() == 7 and #uis:GetConnectedGamepads() == 0)
             assert(not pcall(function() uis:SetNavigationGamepad(p8, nil) end))
             assert(not pcall(function() uis:GetSupportedGamepadKeyCodes() end))
             assert(not pcall(function() uis:IsNavigationGamepad(Enum.KeyCode.A) end))
@@ -958,7 +960,7 @@ fn gamepad_state_is_per_device_and_disconnect_cancels_held_buttons() -> mlua::Re
     lua.load(r#"
         local all = uis:GetConnectedGamepads()
         assert(#all==2 and all[1]==p1 and all[2]==p2)
-        assert(#uis:GetNavigationGamepads()==1 and uis:GetNavigationGamepads()[1]==p1)
+        assert(#uis:GetNavigationGamepads()==7 and uis:GetNavigationGamepads()[1]==p1 and not uis:IsNavigationGamepad(p2))
         assert(uis:IsGamepadButtonDown(p1,a) and uis:IsGamepadButtonDown(p1,x))
         assert(not uis:IsGamepadButtonDown(p2,a) and uis:GamepadSupports(p2,a))
         assert(not uis:GamepadSupports(p2,x) and not uis:IsKeyDown(a))

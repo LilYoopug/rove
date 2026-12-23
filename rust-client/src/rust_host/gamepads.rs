@@ -308,14 +308,18 @@ pub(super) fn query(
     let ret = |v| Ok(MultiValue::from_vec(vec![v]));
     if matches!(method, "GetConnectedGamepads" | "GetNavigationGamepads") {
         let list = lua.create_table()?;
-        for &p in state.gamepads.keys() {
-            if method == "GetConnectedGamepads" || state.navigation_gamepads & (1 << p) != 0 {
-                list.raw_push(enums::enum_item(
-                    lua,
-                    "UserInputType",
-                    &format!("Gamepad{}", p + 1),
-                )?)?;
-            }
+        // Navigation gamepads are listed whether or not they are connected.
+        let slots: Vec<u8> = if method == "GetConnectedGamepads" {
+            state.gamepads.keys().copied().collect()
+        } else {
+            (0..8).filter(|p| state.non_navigation_gamepads & (1 << p) == 0).collect()
+        };
+        for p in slots {
+            list.raw_push(enums::enum_item(
+                lua,
+                "UserInputType",
+                &format!("Gamepad{}", p + 1),
+            )?)?;
         }
         return ret(Value::Table(list));
     }
@@ -329,12 +333,12 @@ pub(super) fn query(
     let pad = state.gamepads.get_mut(&slot);
     match method {
         "GetGamepadConnected" => ret(Value::Boolean(pad.is_some())),
-        "IsNavigationGamepad" => ret(Value::Boolean(state.navigation_gamepads & bit != 0)),
+        "IsNavigationGamepad" => ret(Value::Boolean(bit != 0 && state.non_navigation_gamepads & bit == 0)),
         "SetNavigationGamepad" => {
             if arg_cast::check_boolean(lua, args, 1, method)? {
-                state.navigation_gamepads |= bit;
+                state.non_navigation_gamepads &= !bit;
             } else {
-                state.navigation_gamepads &= !bit;
+                state.non_navigation_gamepads |= bit;
             }
             Ok(MultiValue::new())
         }

@@ -936,6 +936,36 @@ pub(crate) fn property_is_enum(class: &str, key: &str) -> bool {
     property_enum_ref(class, key).is_some()
 }
 
+/// Enums in the pinned catalog that a real 0.751 client does not have: they
+/// are missing from its Enum:GetEnums() (619 enums, read on a real 0.751
+/// client, 23 Dec 2026) and Enum.<Name> errors for them like any unknown
+/// name. Rust code can still read their items through the catalog. Sorted.
+const STUDIO_ONLY_ENUMS: &[&str] = &[
+    "ActionOnAutoResumeSync", "ActionOnStopSync", "AnnotationChannelContentPreference",
+    "AnnotationEditingMode", "AnnotationPlaceContentPreference", "AnnotationRequestStatus",
+    "AnnotationRequestType", "AutoIndentRule", "BranchStatus", "BreakpointRemoveReason",
+    "CameraNavigationModel", "CameraRotateCursorLock", "CameraSpeedAdjustBinding",
+    "CanCollaborateError", "CollaboratorStatus", "CompileTarget",
+    "CompletionAcceptanceBehavior", "CompletionItemKind", "CompletionItemTag",
+    "CompletionTriggerKind", "DebuggerEndReason", "DebuggerExceptionBreakMode",
+    "DebuggerFrameType", "DebuggerPauseReason", "DebuggerStatus", "DefaultScriptSyncFileType",
+    "DraftStatusCode", "DraggerCoordinateSpace", "DraggerMovementMode", "ExternalEditorMode",
+    "FilterErrorType", "HoverAnimateSpeed", "LexemeType", "ListDisplayMode",
+    "LiveEditingAtomicUpdateResponse", "LiveEditingBroadcastMessageType", "MarkupKind",
+    "MergeConflictType", "MergeResolution", "MergeStatus", "MeshScaleUnit", "OutputLayoutMode",
+    "PermissionLevelShown", "PhysicalConstraintType", "PlaceContentPreference",
+    "PlacePublishType", "PluginConnectionTargetType", "RestPose", "RestPoseModel", "RigScale",
+    "RigType", "ScriptScannerUpdateType", "ServerLiveEditingMode", "ServiceVisibility",
+    "Severity", "StudioCameraMode", "StudioCaptureBufferStatus",
+    "StudioScriptEditorColorCategories", "StudioScriptEditorColorPresets",
+    "StudioStyleGuideColor", "StudioStyleGuideModifier", "TeamCreateErrorState", "UITheme",
+];
+
+/// Whether scripts can see the enum `name` (through `Enum` and GetEnums).
+fn script_visible(name: &str) -> bool {
+    STUDIO_ONLY_ENUMS.binary_search(&name).is_err()
+}
+
 fn catalog() -> &'static BTreeMap<&'static str, Vec<Item>> {
     static CATALOG: OnceLock<BTreeMap<&'static str, Vec<Item>>> = OnceLock::new();
     CATALOG.get_or_init(|| {
@@ -998,6 +1028,9 @@ fn enum_type_opt(lua: &Lua, name: &str) -> Result<Option<AnyUserData>> {
     let Some((&canonical_name, _)) = catalog().get_key_value(name) else {
         return Ok(None);
     };
+    if !script_visible(canonical_name) {
+        return Ok(None);
+    }
     get_or_create_enum_type(lua, canonical_name).map(Some)
 }
 
@@ -1048,8 +1081,8 @@ fn cached_enum_item_opt(
 fn all_enum_types(lua: &Lua) -> Result<Table> {
     let defs = catalog();
     let cache = types_cache(lua)?;
-    let list = lua.create_table_with_capacity(defs.len(), 0)?;
-    for (i, &name) in defs.keys().enumerate() {
+    let list = lua.create_table_with_capacity(defs.len() - STUDIO_ONLY_ENUMS.len(), 0)?;
+    for (i, &name) in defs.keys().filter(|name| script_visible(name)).enumerate() {
         let ud = match cache.raw_get_existing_str::<Value>(name.as_bytes())? {
             Value::UserData(ud) => ud,
             _ => {

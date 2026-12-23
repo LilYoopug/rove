@@ -352,6 +352,8 @@ mod instance_new_fidelity_tests;
 mod value_text_fidelity_tests;
 #[cfg(test)]
 mod text_metrics_fidelity_tests;
+#[cfg(test)]
+mod engine_surface_fidelity_tests;
 
 /// Executor functions that Rove writes in Luau (request, http_request,
 /// http.request, HttpGet, HttpPost and game:HttpGet's function,

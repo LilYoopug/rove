@@ -2736,7 +2736,9 @@ fn http_method(
             })?;
             bytes[6] = (bytes[6] & 0x0f) | 0x40;
             bytes[8] = (bytes[8] & 0x3f) | 0x80;
-            const HEX: &[u8; 16] = b"0123456789ABCDEF";
+            // Lower-case hex, braces by default (read on a real 0.751 client,
+            // 23 Dec 2026).
+            const HEX: &[u8; 16] = b"0123456789abcdef";
             let mut output = Vec::with_capacity(if wrap { 38 } else { 36 });
             if wrap {
                 output.push(b'{');
@@ -2950,7 +2952,10 @@ fn roblox_json_encode(lua: &Lua, value: &Value, out: &mut String, seen: &mut Vec
                 if entries.is_empty() {
                     out.push_str("[]");
                 } else {
-                    entries.sort_by(|a, b| a.0.cmp(&b.0));
+                    // Keys come out in the table's own next() order, not
+                    // sorted: {a=1.5,b=...,h=1/3} encodes as
+                    // {"a":1.5,"h":...,"c":true,"b":[1,2,3],...} on a real
+                    // 0.751 client (read on a real 0.751 client, 23 Dec 2026).
                     out.push('{');
                     for (i, (k, v)) in entries.iter().enumerate() {
                         if i > 0 {
@@ -6015,7 +6020,14 @@ fn ensure_user_settings(lua: &Lua, ctx: &WorldRef) -> mlua::Result<String> {
         "CameraYInverted":false,"IsUsingCameraYInverted":false,
         "IsUsingGamepadCameraSensitivity":false,"VignetteEnabled":true,
         "VRSmoothRotationEnabled":false,"VRThirdPersonFollowCamEnabled":false,
-        "Fullscreen":false,"MasterVolume":1.0
+        "Fullscreen":false,"MasterVolume":1.0,
+        // Read on a real 0.751 client, 23 Dec 2026: chat shown, no
+        // onboarding recorded, voice volume and
+        // the RCC profiler settings 1. PlayerHeight is the float just above
+        // 5.7 (0x40B66667), not the nearest float to 5.7.
+        "ChatVisible":true,"OnboardingsCompleted":"",
+        "PlayerHeight":5.700000286102295,"PartyVoiceVolume":1.0,
+        "RCCProfilerRecordFrameRate":1,"RCCProfilerRecordTimeFrame":1
     });
     if matches!(lua.globals().get::<Value>("Enum")?, Value::Nil) {
         super::enums::install(lua)?;
@@ -6167,7 +6179,8 @@ fn onboarding(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue, update: Opt
             .unwrap_or(0)
     };
     let local = world::stored_property(ctx, id, "OnboardingsCompleted");
-    let known = local.as_ref().and_then(Json::as_str).map(|s| s=="DynamicThumbstick");
+    // "" is the fresh value: the saved preference still decides.
+    let known = local.as_ref().and_then(Json::as_str).filter(|s| !s.is_empty()).map(|s| s=="DynamicThumbstick");
     if let Some(done) = update {
         if known != Some(done) {
             let value = if done { "DynamicThumbstick" } else { "" };

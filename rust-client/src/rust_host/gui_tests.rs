@@ -2164,7 +2164,7 @@ fn gamepad_selection_groups_limit_real_navigation_and_release_on_remove() -> mlu
         assert(gs.SelectedObject == c, "skip outside")
         assert(ui.PreferredInput == Enum.PreferredInput.Gamepad)
         assert(ui:GetLastInputType() == pad)
-        assert(ui:GetGamepadConnected(pad) and #ui:GetNavigationGamepads() == 1)
+        assert(ui:GetGamepadConnected(pad) and #ui:GetNavigationGamepads() == 8)
         assert(ui:GamepadSupports(pad, Enum.KeyCode.DPadRight))
         assert(not ui:IsGamepadButtonDown(pad,Enum.KeyCode.DPadRight))
     "#).exec()?;
@@ -2184,7 +2184,7 @@ fn gamepad_selection_groups_limit_real_navigation_and_release_on_remove() -> mlu
     lua.load("assert(gs.SelectedObject == d); ui:SetNavigationGamepad(pad,false)").exec()?;
     press("DPadLeft")?;
     lua.load(r#"
-        assert(gs.SelectedObject == d and #ui:GetNavigationGamepads() == 0)
+        assert(gs.SelectedObject == d and #ui:GetNavigationGamepads() == 7)
         ui:SetNavigationGamepad(pad,true)
         gs.SelectedObject = c
         menu.SelectionGroup = true

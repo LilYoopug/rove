@@ -9344,7 +9344,10 @@ pub(super) fn settings_defaults(class: &str) -> Option<&'static JsonMap<String, 
 pub fn ensure_engine_global_node(lua: &Lua, ctx: &WorldRef, class: &str) -> mlua::Result<Value> {
     let global = engine_singleton(lua, ctx, class, None)?;
     if class == "GlobalSettings" {
-        for service in ["NetworkSettings", "TaskScheduler"] {
+        // A real 0.751 client's settings() has LuaSettings "Lua",
+        // NetworkSettings "Network" and TaskScheduler "Task Scheduler", in
+        // that order (read on a real 0.751 client, 23 Dec 2026).
+        for service in ["LuaSettings", "NetworkSettings", "TaskScheduler"] {
             engine_singleton(lua, ctx, service, Some("local:engine:GlobalSettings"))?;
         }
     }
@@ -9355,6 +9358,7 @@ fn engine_singleton(lua: &Lua, ctx: &WorldRef, class: &str, parent: Option<&str>
     let id = match class {
         "GlobalSettings" => "local:engine:GlobalSettings",
         "PluginManager" | "PluginManagerInterface" => "local:engine:PluginManager",
+        "LuaSettings" if parent.is_some() => "local:engine:LuaSettings",
         "NetworkSettings" if parent.is_some() => "local:engine:NetworkSettings",
         "TaskScheduler" if parent.is_some() => "local:engine:TaskScheduler",
         _ => {
@@ -9385,7 +9389,13 @@ fn engine_singleton(lua: &Lua, ctx: &WorldRef, class: &str, parent: Option<&str>
                 Node {
                     id: id.to_owned(),
                     class_name: class.to_owned(),
-                    name: if class == "NetworkSettings" { "Network" } else { service_default_name(class) }.to_owned(),
+                    name: match class {
+                        "LuaSettings" => "Lua",
+                        "NetworkSettings" => "Network",
+                        "TaskScheduler" => "Task Scheduler",
+                        _ => service_default_name(class),
+                    }
+                    .to_owned(),
                     parent: parent.map(str::to_owned),
                     destroyed: false,
                     parent_locked: parent.is_some(),
@@ -11738,6 +11748,10 @@ impl UserData for InstanceHandle {
                     "{key_text} is not a valid member of {class} \"{name}\""
                 )));
             }
+            let result = match result {
+                Err(error) if global_settings_absent_member(this, &error) => Ok(Value::Nil),
+                other => other,
+            };
             let value = result.map_err(|error| roblox_member_error(this, &key_text_of(), error))?;
             // Roblox (checked): obj:Key() only finds methods. A property,
             // child or event called that way is "Name is not a valid member
@@ -12793,6 +12807,29 @@ fn uis_string_for_keycode(lua: &Lua, _: &WorldRef, _: &str, args: MultiValue) ->
     Ok(MultiValue::from_vec(vec![Value::String(lua.create_string(&text)?)]))
 }
 
+/// `UserInputService:GetImageForKeyCode`: with no gamepad connected a real
+/// 0.751 client answers with the default controller's art, e.g.
+/// "rbxasset://textures/ui/Controls/DefaultController/ButtonA@2x.png" for
+/// ButtonA (read on a real 0.751 client, 23 Dec 2026). Only ButtonA was read;
+/// the other face, shoulder, trigger and D-pad buttons follow the same
+/// file naming, and keys with no controller art (keyboard keys) read "".
+fn uis_image_for_keycode(lua: &Lua, _: &WorldRef, _: &str, args: MultiValue) -> mlua::Result<MultiValue> {
+    let key = args.into_iter().next().unwrap_or(Value::Nil);
+    let name: String = lua
+        .load("local k = ... return typeof(k) == 'EnumItem' and k.EnumType == Enum.KeyCode and k.Name or ''").set_name("=[C]")
+        .call(key)?;
+    const ART: &[&str] = &[
+        "ButtonA", "ButtonB", "ButtonX", "ButtonY", "ButtonL1", "ButtonL2", "ButtonR1", "ButtonR2",
+        "DPadUp", "DPadDown", "DPadLeft", "DPadRight",
+    ];
+    let text = if ART.contains(&name.as_str()) {
+        format!("rbxasset://textures/ui/Controls/DefaultController/{name}@2x.png")
+    } else {
+        String::new()
+    };
+    Ok(MultiValue::from_vec(vec![Value::String(lua.create_string(&text)?)]))
+}
+
 /// Server-only methods, with the exact error the Roblox client raises when a
 /// LocalScript calls them (strings from RobloxPlayer 0.747). Scripts that
 /// pcall these and read the message see what they would on Roblox.
@@ -12907,7 +12944,7 @@ fn register_effect_methods(ctx: &WorldRef) {
     register_method_if_missing(ctx, "HapticService", "IsMotorSupported", always_false);
     register_method_if_missing(ctx, "HapticService", "IsVibrationSupported", always_false);
     register_method_if_missing(ctx, "GuiService", "GetEmotesMenuOpen", always_false);
-    register_method_if_missing(ctx, "UserInputService", "GetImageForKeyCode", empty_string);
+    register_method_if_missing(ctx, "UserInputService", "GetImageForKeyCode", uis_image_for_keycode);
     register_method_if_missing(ctx, "UserInputService", "GetStringForKeyCode", uis_string_for_keycode);
     register_method_if_missing(ctx, "Humanoid", "GetLimb", humanoid_get_limb);
     register_method_if_missing(ctx, "Humanoid", "GetBodyPartR15", humanoid_get_body_part_r15);
@@ -13506,6 +13543,19 @@ fn distinct_alias(lua: &Lua, value: Value, key: &str) -> mlua::Result<Value> {
 /// `Nope is not a valid member of DataModel "Ugc"` (a live client names its
 /// DataModel "Ugc"; a Roblox server says "Game"). Detection scripts compare
 /// it; a property Rove merely lacks a value for keeps Rove's own message.
+/// A real 0.751 client reads settings().Rendering and settings().Physics as
+/// nil ("attempt to index nil with 'QualityLevel'"): GlobalSettings looks a
+/// missing name up as a settings group the client did not create, not as an
+/// unknown member (read on a real 0.751 client, 23 Dec 2026).
+fn global_settings_absent_member(this: &InstanceHandle, error: &mlua::Error) -> bool {
+    let Ok(ctx) = this.ctx() else { return false };
+    if ctx.borrow().nodes.class_name(&this.id) != Some("GlobalSettings") {
+        return false;
+    }
+    let text = error.to_string();
+    text.contains("is not a valid member of") || text.contains("unavailable in snapshot")
+}
+
 fn roblox_member_error(this: &InstanceHandle, key: &str, error: mlua::Error) -> mlua::Error {
     let text = error.to_string();
     if !text.contains("unavailable in snapshot") {
@@ -13671,7 +13721,7 @@ fn get_service_member(lua: &Lua, this: &InstanceHandle, name: String) -> mlua::R
     };
     if receiver_class == "GlobalSettings" {
         return match name.as_str() {
-            "NetworkSettings" | "TaskScheduler" => engine_singleton(lua, &ctx, &name, Some(&this.id)),
+            "LuaSettings" | "NetworkSettings" | "TaskScheduler" => engine_singleton(lua, &ctx, &name, Some(&this.id)),
             _ => Err(mlua::Error::runtime("unknown global settings service")),
         };
     }

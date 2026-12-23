@@ -694,7 +694,7 @@ fn engine_settings_reset_uses_the_same_defaults_as_initial_creation() {
     super::enums::install(&lua).unwrap();
     lua.load(r#"
         local s=settings()
-        local n,t=s.Network,s.TaskScheduler
+        local n,t=s.Network,s:GetService("TaskScheduler")
         assert(not pcall(function() t.ThreadPoolSize=32 end))
         assert(not pcall(function() t.SchedulerDutyCycle=1 end))
         n.IncomingReplicationLag={}
@@ -1097,7 +1097,7 @@ fn localization_service_returns_a_translator_and_passes_text_through() {
     assert_eq!(out.1, "hello");
 }
 
-fn is_valid_uppercase_uuid_v4(uuid: &str, wrapped: bool) -> bool {
+fn is_valid_lowercase_uuid_v4(uuid: &str, wrapped: bool) -> bool {
     let bare = if wrapped {
         if uuid.len() != 38 || !uuid.starts_with('{') || !uuid.ends_with('}') {
             return false;
@@ -1115,11 +1115,11 @@ fn is_valid_uppercase_uuid_v4(uuid: &str, wrapped: bool) -> bool {
             if byte != b'-' {
                 return false;
             }
-        } else if !matches!(byte, b'0'..=b'9' | b'A'..=b'F') {
+        } else if !matches!(byte, b'0'..=b'9' | b'a'..=b'f') {
             return false;
         }
     }
-    bytes[14] == b'4' && matches!(bytes[19], b'8' | b'9' | b'A' | b'B')
+    bytes[14] == b'4' && matches!(bytes[19], b'8' | b'9' | b'a' | b'b')
 }
 
 #[test]
@@ -1146,14 +1146,14 @@ fn http_service_generate_guid_formats_rfc4122_v4_entropy_and_rejects_bad_args() 
         .unwrap();
 
     assert!(
-        is_valid_uppercase_uuid_v4(&default_guid, true),
+        is_valid_lowercase_uuid_v4(&default_guid, true),
         "{default_guid}"
     );
-    assert!(is_valid_uppercase_uuid_v4(&nil_guid, true), "{nil_guid}");
-    assert!(is_valid_uppercase_uuid_v4(&true_guid, true), "{true_guid}");
-    assert!(is_valid_uppercase_uuid_v4(&bare_guid, false), "{bare_guid}");
+    assert!(is_valid_lowercase_uuid_v4(&nil_guid, true), "{nil_guid}");
+    assert!(is_valid_lowercase_uuid_v4(&true_guid, true), "{true_guid}");
+    assert!(is_valid_lowercase_uuid_v4(&bare_guid, false), "{bare_guid}");
     assert!(
-        is_valid_uppercase_uuid_v4(&second_bare, false),
+        is_valid_lowercase_uuid_v4(&second_bare, false),
         "{second_bare}"
     );
     assert_ne!(default_guid, nil_guid);

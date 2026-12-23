@@ -706,13 +706,13 @@ fn physics_rate_and_jobs_follow_completed_frames_not_scheduler_polls() {
     lua.load("assert(workspace:GetRealPhysicsFPS() == 40)").exec().unwrap();
     step(0.004);
     lua.load("assert(workspace:GetRealPhysicsFPS() == 40, 'poll counted as frame')").exec().unwrap();
-    lua.load("assert(settings().TaskScheduler.SchedulerRate==40)").exec().unwrap();
+    lua.load(r#"assert(settings():GetService("TaskScheduler").SchedulerRate==40)"#).exec().unwrap();
     step(0.016);
     lua.load(r#"
         local stats = game:GetService("Stats")
         setfpscap(144)
         assert(workspace:GetRealPhysicsFPS() == 50)
-        local tasks=settings().TaskScheduler
+        local tasks=settings():GetService("TaskScheduler")
         assert(tasks.SchedulerRate==50)
         -- The duty cycle is the whole step; HeartbeatTime is the Heartbeat job within it.
         assert(tasks.SchedulerDutyCycle >= stats.HeartbeatTime/stats.FrameTime)

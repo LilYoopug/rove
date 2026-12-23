@@ -75,12 +75,21 @@ impl Contact {
     }
 }
 
+/// A real 0.751 client that has had no input yet reads LastInputType as
+/// Focus (the window gaining focus counts as input; read on a real 0.751
+/// client, 23 Dec 2026).
+const LAST_INPUT_AT_REST: &str = "Focus";
+
 #[derive(Default)]
 struct InputState {
     vehicle: Option<Box<VehicleInput>>,
     controller_buttons: BTreeMap<String, BTreeMap<i32, Box<[u8]>>>,
     capabilities: BTreeMap<String, bool>,
-    navigation_gamepads: u8,
+    /// Gamepad slots that are NOT navigation gamepads. A real 0.751 client
+    /// starts with all eight as navigation gamepads (GetNavigationGamepads
+    /// lists Gamepad1..Gamepad8 with none connected; read on a real 0.751
+    /// client, 23 Dec 2026).
+    non_navigation_gamepads: u8,
     gamepads: BTreeMap<u8, gamepads::Pad>,
     contacts: BTreeMap<String, Contact>,
     // A device can report its physical release after focus cancellation.
@@ -215,7 +224,7 @@ fn getter(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Option
             lua,
             "UserInputType",
             if s.last_type.is_empty() {
-                "None"
+                LAST_INPUT_AT_REST
             } else {
                 &s.last_type
             },
@@ -294,7 +303,7 @@ fn input_method(
             &enum_json_lua(
                 lua,
                 "UserInputType",
-                &state(lua)?.borrow().last_type.clone().if_empty("None"),
+                &state(lua)?.borrow().last_type.clone().if_empty(LAST_INPUT_AT_REST),
             )?,
         )?),
         "GetFocusedTextBox" => out.push_back(
@@ -1023,7 +1032,11 @@ fn dispatch_batch(lua:&Lua,ctx:&WorldRef,action:&Json,synthetic:bool,record:bool
             button_before = controller_button(&input_type, &key)
                 .filter(|_| !s.controller_buttons.is_empty())
                 .map(|button| (button, button_down(&s, button)));
-            old_type = s.last_type.clone();
+            old_type = if s.last_type.is_empty() {
+                LAST_INPUT_AT_REST.to_owned()
+            } else {
+                s.last_type.clone()
+            };
             old_preferred = s.preferred.clone();
             let identity = if input_type == "Keyboard" {
                 format!("key:{key}")
@@ -1354,7 +1367,7 @@ fn dispatch_batch(lua:&Lua,ctx:&WorldRef,action:&Json,synthetic:bool,record:bool
             super::engine_methods::activate(lua,ctx,&input_type,&key,&state_name,ready)?;
         }
         if let Some((slot, _)) = controller {
-            if ready && state(lua)?.borrow().navigation_gamepads & (1 << slot) != 0 {
+            if ready && state(lua)?.borrow().non_navigation_gamepads & (1 << slot) == 0 {
                 if let Some(direction) = stick_direction {
                     gui::navigate_gamepad(lua, ctx, slot, direction, "Begin", &id)?;
                 } else if !matches!(key.as_str(), "Thumbstick1" | "Thumbstick2") {

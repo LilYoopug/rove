@@ -197,6 +197,73 @@ static int buffer_writefp(lua_State* L)
     return 0;
 }
 
+// Rove: buffer.readvectorf32x2/x3 and writevectorf32x2/x3, as in upstream
+// Luau's buffervectorlib (LuauBufferVectorLibrary). A real 0.751 client's
+// buffer library has these four (read on a real 0.751 client, 23 Dec 2026).
+// Components are little-endian f32; x2 reads give a zero z.
+template<int N>
+static int buffer_readvector(lua_State* L)
+{
+    size_t len = 0;
+    void* buf = luaL_checkbuffer(L, 1, &len);
+    int offset = luaL_checkinteger(L, 2);
+
+    if (isoutofbounds(offset, len, N * sizeof(float)))
+        luaL_error(L, "buffer access out of bounds");
+
+    float components[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+#if defined(LUAU_BIG_ENDIAN)
+    for (int i = 0; i < N; i++)
+    {
+        uint32_t raw;
+        memcpy(&raw, (char*)buf + offset + i * sizeof(float), sizeof(raw));
+        raw = buffer_swapbe(raw);
+        memcpy(&components[i], &raw, sizeof(raw));
+    }
+#else
+    memcpy(components, (char*)buf + offset, N * sizeof(float));
+#endif
+
+#if LUA_VECTOR_SIZE == 4
+    lua_pushvector(L, components[0], components[1], components[2], components[3]);
+#else
+    lua_pushvector(L, components[0], components[1], components[2]);
+#endif
+
+    return 1;
+}
+
+template<int N>
+static int buffer_writevector(lua_State* L)
+{
+    size_t len = 0;
+    void* buf = luaL_checkbuffer(L, 1, &len);
+    int offset = luaL_checkinteger(L, 2);
+    const LUA_VECTOR_TYPE* vec = luaL_checkvector(L, 3);
+
+    if (isoutofbounds(offset, len, N * sizeof(float)))
+        luaL_error(L, "buffer access out of bounds");
+
+    float components[4];
+    for (int i = 0; i < N; i++)
+        components[i] = float(vec[i]);
+
+#if defined(LUAU_BIG_ENDIAN)
+    for (int i = 0; i < N; i++)
+    {
+        uint32_t raw;
+        memcpy(&raw, &components[i], sizeof(raw));
+        raw = buffer_swapbe(raw);
+        memcpy((char*)buf + offset + i * sizeof(float), &raw, sizeof(raw));
+    }
+#else
+    memcpy((char*)buf + offset, components, N * sizeof(float));
+#endif
+
+    return 0;
+}
+
 static int buffer_readstring(lua_State* L)
 {
     size_t len = 0;
@@ -400,6 +467,14 @@ static const luaL_Reg bufferlib[] = {
     {NULL, NULL},
 };
 
+static const luaL_Reg buffervectorlib[] = {
+    {"readvectorf32x2", buffer_readvector<2>},
+    {"readvectorf32x3", buffer_readvector<3>},
+    {"writevectorf32x2", buffer_writevector<2>},
+    {"writevectorf32x3", buffer_writevector<3>},
+    {NULL, NULL},
+};
+
 static const luaL_Reg bufferlib_NOINTEGER[] = {
     {"create", buffer_create},
     {"fromstring", buffer_fromstring},
@@ -436,6 +511,9 @@ int luaopen_buffer(lua_State* L)
         luaL_register(L, LUA_BUFFERLIBNAME, bufferlib);
     else
         luaL_register(L, LUA_BUFFERLIBNAME, bufferlib_NOINTEGER);
+
+    // register into the buffer table left on the stack by the call above
+    luaL_register(L, NULL, buffervectorlib);
 
     return 1;
 }

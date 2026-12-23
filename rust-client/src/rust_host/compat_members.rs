@@ -771,6 +771,15 @@ pub(super) fn install(ctx: &WorldRef) {
     world::register_method(ctx, "Humanoid", "GetAppliedDescription", applied_description);
     world::register_method(ctx, "TextChannel", "DisplaySystemMessage", display_system_message);
     world::register_method(ctx, "UserSettings", "IsUserFeatureEnabled", user_feature_enabled);
+    // RobloxScript-secured (method_security): a game script still gets
+    // "lacking capability RobloxScript"; at identity 8 a real 0.751 macOS
+    // client answers Enum.Platform.OSX (read on a real 0.751 client, 23 Dec 2026).
+    world::register_method(ctx, "UserInputService", "GetPlatform", uis_platform);
+    // Read security 3 (RobloxScript) in the 751 API dump; the generic read
+    // check refuses a game script. A real 0.751 client answers these at
+    // identity 8 (read on a real 0.751 client, 23 Dec 2026).
+    world::register_class_keyed_getter(ctx, "RunService", "ClientGitHash", client_identity_string);
+    world::register_class_keyed_getter(ctx, "Player", "PlatformName", client_identity_string);
     // Older analytics calls only send telemetry; a headless client has none
     // to send, so they do nothing instead of erroring in game scripts.
     for name in ["FireLogEvent", "FireCustomEvent", "FireEvent", "FireInGameEconomyEvent", "FirePlayerProgressionEvent"] {
@@ -1036,13 +1045,76 @@ fn display_system_message(lua: &Lua, _ctx: &WorldRef, _id: &str, args: MultiValu
     Ok(MultiValue::new())
 }
 
-/// `UserSettings():IsUserFeatureEnabled(name)`: Roblox's per-user feature
-/// flags. A client that hasn't been enrolled in any reads false for each.
+/// The user feature flags a real 0.751 client answers, with its values
+/// (read on a real 0.751 client, 23 Dec 2026: every flag the 751
+/// PlayerScripts read, plus a few others probed). Sorted by name.
+const USER_FEATURES: &[(&str, bool)] = &[
+    ("UserAllowAbilityControls", true),
+    ("UserAllowAbilityControlsBonus", true),
+    ("UserCameraToggleDontSetMouseBehaviorOrRotationTypeEveryFrame", true),
+    ("UserClickToMoveSupportAgentCanClimb2", true),
+    ("UserCurrentCameraUpdate2", true),
+    ("UserDynamicThumbstickSafeAreaUpdate", true),
+    ("UserExcludeNonCollidableForPathfinding", true),
+    ("UserFixCameraFPError", true),
+    ("UserFixLoadAnimationError", true),
+    ("UserFixOrbitalCameraAzimuth", true),
+    ("UserFixStuckShiftLock", true),
+    ("UserFixVRCameraGamepadReset", true),
+    ("UserFixVRImmersionAutoRotate", false),
+    ("UserFlagEnableNewVRSystem", true),
+    ("UserNoCameraClickToMove", true),
+    ("UserPSFixCameraControllerReset", true),
+    ("UserPSSinkUnknownTouchEvents", false),
+    ("UserPSTextboxResetCameraInput", true),
+    ("UserPlayerConnectionMemoryLeak", true),
+    ("UserPlayerScriptsSupportMicroGamepad", true),
+    ("UserPlayerScriptsSupportTVRemoteKeycodes", true),
+    ("UserPointerActionsInPlayerScripts", true),
+    ("UserRaycastUpdateAPI2", true),
+    ("UserResetTouchStateOnMenuOpen", true),
+    ("UserVRAvatarGestures", true),
+    ("UserVRRecenterOnExternalTeleport", true),
+];
+
+pub(crate) fn user_feature(name: &str) -> Option<bool> {
+    USER_FEATURES
+        .binary_search_by(|(flag, _)| flag.cmp(&name))
+        .ok()
+        .map(|index| USER_FEATURES[index].1)
+}
+
+/// `UserSettings():IsUserFeatureEnabled(name)`: the flag's value, and for a
+/// name the client has no flag for "Flag <name> does not exist" (read on a
+/// real 0.751 client, 23 Dec 2026).
 fn user_feature_enabled(_lua: &Lua, _ctx: &WorldRef, _id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
     match args.into_iter().next() {
-        Some(Value::String(_)) => Ok(MultiValue::from_vec(vec![Value::Boolean(false)])),
+        Some(Value::String(name)) => {
+            let name = name.to_string_lossy();
+            match user_feature(&name) {
+                Some(value) => Ok(MultiValue::from_vec(vec![Value::Boolean(value)])),
+                None => Err(mlua::Error::RuntimeError(format!("Flag {name} does not exist"))),
+            }
+        }
         _ => Err(mlua::Error::RuntimeError("Argument 1 missing or nil".into())),
     }
+}
+
+/// The git hash of the real 0.751.0.7511587 client build.
+pub(crate) const CLIENT_GIT_HASH: &str = "b255d6d43711c7d38147611b1b20f03862d82c28";
+
+fn client_identity_string(lua: &Lua, _ctx: &WorldRef, _id: &str, key: &str) -> mlua::Result<Option<Value>> {
+    let text = match key {
+        "ClientGitHash" => CLIENT_GIT_HASH,
+        // Player.PlatformName reads "" on a real 0.751 desktop client.
+        _ => "",
+    };
+    Ok(Some(Value::String(lua.create_string(text)?)))
+}
+
+fn uis_platform(lua: &Lua, _ctx: &WorldRef, _id: &str, _args: MultiValue) -> mlua::Result<MultiValue> {
+    let item = super::enums::enum_item(lua, "Platform", "OSX")?;
+    Ok(MultiValue::from_vec(vec![Value::UserData(item)]))
 }
 
 fn analytics_noop(_lua: &Lua, _ctx: &WorldRef, _id: &str, _args: MultiValue) -> mlua::Result<MultiValue> {
