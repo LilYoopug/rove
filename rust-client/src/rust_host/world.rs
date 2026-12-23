@@ -794,6 +794,14 @@ impl World {
     pub(crate) fn first_child_of_class(&self, parent: &str, class: &str) -> Option<String> {
         self.nodes.first_matching_child(parent, &self.node_order, |entry| entry.class_name() == class)
     }
+    /// The first child of `parent`, in child order, that `matches` accepts.
+    pub(crate) fn first_child_where(
+        &self,
+        parent: &str,
+        matches: impl Fn(&world_nodes::NodeEntry) -> bool,
+    ) -> Option<String> {
+        self.nodes.first_matching_child(parent, &self.node_order, matches)
+    }
     pub(crate) fn has_live_children(&self, parent: &str) -> bool {
         self.nodes.first_matching_child(parent, &self.node_order, |_| true).is_some()
     }

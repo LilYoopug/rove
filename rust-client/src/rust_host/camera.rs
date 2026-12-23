@@ -68,6 +68,10 @@ pub(crate) struct CameraState {
     surfaces: HashMap<String, Surface>,
     motions: HashMap<String, Box<CameraMotion>>,
     projection: std::cell::RefCell<Option<Box<Projection>>>,
+    /// The Camera this client made for itself because none had arrived from
+    /// the server yet. Until initial replication completes, the place's own
+    /// Workspace Camera replaces it when it arrives (see `adopt_received_camera`).
+    made: Option<String>,
 }
 
 // One numeric entry per world, only after a successful camera query.
@@ -263,6 +267,7 @@ pub(crate) fn refresh_after_delta(
     before: CameraObservation,
 ) -> mlua::Result<()> {
     initialize_client_camera(lua, ctx)?;
+    adopt_received_camera(lua, ctx)?;
     let actions = delta
         .get("actions")
         .and_then(Json::as_array)
@@ -331,20 +336,109 @@ fn create_client_camera(lua: &Lua, ctx: &WorldRef, replace_lost: bool) -> mlua::
     if !world::is_a(ctx, &workspace, "Workspace") {
         return Ok(());
     }
+    // A real 0.751 client renders with the Camera the place saved in its
+    // Workspace, which the server replicates: workspace has exactly one
+    // Camera, "Workspace.Camera", the first descendant of workspace, and it
+    // is CurrentCamera (read on a real 0.751 client, 23 Dec 2026, Work at a
+    // Pizza Place). Only a place without one gets a camera of the client's
+    // own. Replacing a lost camera still makes a new one (see above).
+    if !replace_lost {
+        if let Some(received) = workspace_camera(ctx, &workspace, None) {
+            pin_client_camera_type(ctx, &received, None)?;
+            let reference = json!({"$ref": received});
+            return world::set_property(lua, ctx, &workspace, "CurrentCamera", reference);
+        }
+    }
     let camera = world::create_instance(lua, ctx, "Camera", Some(&workspace))?;
     let camera_id = world::instance_id(&camera).ok_or_else(|| error("camera id missing"))?;
-    // CameraType is a client-only enum that never appears in replication; the
-    // engine starts in Custom and scripts switch it. Pin the default so reads
-    // and writes both work without a snapshot value.
-    world::set_engine_property(
-        ctx,
-        &camera_id,
-        "CameraType",
-        json!({"$enum":{"type":"CameraType","name":"Custom","value":5}}),
-        None,
-    )?;
+    pin_client_camera_type(ctx, &camera_id, None)?;
+    if !replace_lost && !world::uses_actor_namespace(ctx) {
+        ctx.borrow_mut().camera_state.made = Some(camera_id.clone());
+    }
     let reference = values::to_json(lua, &camera)?;
     world::set_property(lua, ctx, &workspace, "CurrentCamera", reference)
+}
+
+/// CameraType is a client-only enum that never appears in replication; the
+/// engine starts in Custom and scripts switch it. Pin it (or the value the
+/// client's previous camera held) so reads and writes both work without a
+/// snapshot value. A value the world already holds for this camera stays.
+fn pin_client_camera_type(ctx: &WorldRef, id: &str, carried: Option<Json>) -> mlua::Result<()> {
+    if carried.is_none() && world::stored_property(ctx, id, "CameraType").is_some() {
+        return Ok(());
+    }
+    let value = carried.unwrap_or_else(|| json!({"$enum":{"type":"CameraType","name":"Custom","value":5}}));
+    world::set_engine_property(ctx, id, "CameraType", value, None)
+}
+
+/// The first live Camera child of the Workspace, other than `except`.
+fn workspace_camera(ctx: &WorldRef, workspace: &str, except: Option<&str>) -> Option<String> {
+    let w = ctx.borrow();
+    w.first_child_where(workspace, |entry| {
+        entry.class_name() == "Camera" && !entry.destroyed() && Some(entry.id()) != except
+    })
+}
+
+/// Client state Rove's own camera carries over to the place's camera when
+/// that one arrives later: what the client's camera scripts set (a real
+/// client's camera scripts overwrite the received server values the same way
+/// once they run).
+const CARRIED_CAMERA_STATE: &[&str] = &[
+    "CameraType", "CameraSubject", "CFrame", "Focus", "FieldOfView", "FieldOfViewMode",
+    "HeadLocked", "HeadScale", "VRTiltAndRollEnabled",
+];
+
+/// During the join the client may bootstrap a camera of its own before the
+/// place's Workspace Camera arrives. When it does arrive (before initial
+/// replication completes, and while Rove's camera is still current and in
+/// the Workspace), retarget CurrentCamera to it and destroy the client's own,
+/// so scripts see the single Camera a real client has. CurrentCamera fires
+/// Changed like any reassignment; the old camera's own Destroying,
+/// ChildRemoved and DescendantRemoving fire as for any Destroy.
+fn adopt_received_camera(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
+    let Some(made) = ctx.borrow().camera_state.made.clone() else { return Ok(()) };
+    if world::uses_actor_namespace(ctx) {
+        return Ok(());
+    }
+    let (workspace, still_current, complete) = {
+        let w = ctx.borrow();
+        let Some(workspace) = w.services.get("Workspace").cloned() else { return Ok(()) };
+        let complete = w.snapshot.get("initial_replication_complete").and_then(Json::as_bool) == Some(true);
+        let current = world::is_current_camera(&w, &made)
+            && w.nodes.is_live(&made)
+            && w.nodes.parent(&made).flatten().as_deref() == Some(workspace.as_str());
+        (workspace, current, complete)
+    };
+    // Once a script picks another camera, moves this one or the join
+    // completes, the client's camera is simply the current camera.
+    if !still_current || complete {
+        ctx.borrow_mut().camera_state.made = None;
+        return Ok(());
+    }
+    let received = {
+        let w = ctx.borrow();
+        w.first_child_where(&workspace, |entry| {
+            entry.class_name() == "Camera" && !entry.destroyed() && entry.server_owned() && entry.id() != made
+        })
+    };
+    let Some(received) = received else { return Ok(()) };
+    ctx.borrow_mut().camera_state.made = None;
+    for &key in CARRIED_CAMERA_STATE {
+        let Some(value) = world::stored_parts(&ctx.borrow(), &made, key).0 else { continue };
+        if key == "CameraType" {
+            pin_client_camera_type(ctx, &received, Some(value))?;
+        } else {
+            world::set_engine_property(ctx, &received, key, value, None)?;
+        }
+    }
+    pin_client_camera_type(ctx, &received, None)?;
+    {
+        let mut w = ctx.borrow_mut();
+        w.camera_state.motions.remove(&made);
+        w.camera_state.surfaces.remove(&made);
+    }
+    world::set_property(lua, ctx, &workspace, "CurrentCamera", json!({"$ref": received}))?;
+    world::destroy_instance(lua, ctx, &made)
 }
 
 /// Called once a frame (outside Actor VMs): a CurrentCamera set to nil or destroyed is

@@ -878,3 +878,145 @@ fn camera_takes_a_received_parts_cframe_in_its_wire_form() {
         "#,
     );
 }
+
+/// The Workspace and the place's saved Camera as a server replicates them,
+/// with the Camera received first and a part after it.
+fn received_place_nodes(with_camera: bool) -> Json {
+    let mut nodes = vec![
+        json!({"id":"game","class_name":"DataModel","name":"game","parent":null,"properties":{},"server_owned":true}),
+        json!({"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game","properties":{},"server_owned":true}),
+    ];
+    if with_camera {
+        nodes.push(json!({"id":"srvcam","class_name":"Camera","name":"Camera","parent":"ws","server_owned":true,
+            "received_creation_complete":true,"properties":{"FieldOfView":70,
+            "CFrame":{"$cframe":{"position":[0,20,20],"rotation":[1,0,0,0,1,0,0,0,1]}}}}));
+    }
+    nodes.push(json!({"id":"floor","class_name":"Part","name":"Floor","parent":"ws","server_owned":true,
+        "received_creation_complete":true,"properties":{"Anchored":true}}));
+    Json::Array(nodes)
+}
+
+const ONE_CAMERA_LIKE_A_REAL_CLIENT: &str = r#"
+    local cams, first = {}, nil
+    for i, d in workspace:GetDescendants() do
+        if i == 1 then first = d end
+        if d:IsA("Camera") then table.insert(cams, d) end
+    end
+    local cc = workspace.CurrentCamera
+    assert(#cams == 1, "cameras in workspace: " .. #cams)
+    assert(cams[1] == cc, "the Workspace camera is not CurrentCamera")
+    assert(workspace:FindFirstChild("Camera") == cc and workspace:FindFirstChildOfClass("Camera") == cc)
+    assert(first == cc, "CurrentCamera is not the first descendant of workspace")
+    assert(cc:GetFullName() == "Workspace.Camera")
+    assert(cc.NearPlaneZ == -0.10000000149011612, tostring(cc.NearPlaneZ))
+    assert(cc.CameraType == Enum.CameraType.Custom or cc.CameraType == Enum.CameraType.Scriptable, tostring(cc.CameraType))
+"#;
+
+/// A real 0.751 client renders with the Camera the place saved in its
+/// Workspace: workspace has one Camera, "Workspace.Camera", the first
+/// descendant of workspace and CurrentCamera, with NearPlaneZ -0.1 (read on
+/// a real 0.751 client, 23 Dec 2026, Work at a Pizza Place). Rove used to keep
+/// the received one and make a second camera of its own.
+#[test]
+fn received_workspace_camera_is_the_current_camera() {
+    let root = Vm::new(world::World::from_snapshot(&json!({"version":1,"sequence":3,
+        "services":{"Workspace":"ws"},"nodes":received_place_nodes(true)}), None).unwrap());
+    root.run(ONE_CAMERA_LIKE_A_REAL_CLIENT);
+    root.run(r#"
+        local cc = workspace.CurrentCamera
+        assert(cc.CameraType == Enum.CameraType.Custom)
+        assert(cc.ViewportSize.X > 1, tostring(cc.ViewportSize))
+    "#);
+    assert_eq!(current(&root.world).as_deref(), Some("srvcam"));
+    // The per-frame check keeps it, and an Actor sees the same camera.
+    ensure_current_camera(&root.lua, &root.world).unwrap();
+    root.run(ONE_CAMERA_LIKE_A_REAL_CLIENT);
+    let actor = Vm::new(root.world.borrow().fork_for_actor("camera-reader"));
+    assert_eq!(current(&actor.world).as_deref(), Some("srvcam"));
+    actor.run("assert(workspace.CurrentCamera == workspace.Camera)");
+}
+
+/// The client may make its own camera before the place's Camera arrives in a
+/// later receipt. It then adopts the received one, as a real client ends up
+/// with only that camera (read on a real 0.751 client, 23 Dec 2026), keeping
+/// what scripts set on the camera they had; CurrentCamera fires Changed and
+/// the client's own camera is destroyed.
+#[test]
+fn client_camera_merges_into_a_workspace_camera_received_later() {
+    let nodes = received_place_nodes(true);
+    let early = Json::Array(nodes.as_array().unwrap().iter().filter(|n| n["id"] != "srvcam").cloned().collect());
+    let root = Vm::new(world::World::from_snapshot(&json!({"version":1,"sequence":3,
+        "services":{"Workspace":"ws"},"nodes":early}), None).unwrap());
+    root.run(r#"
+        own = workspace.CurrentCamera
+        assert(own and own.Parent == workspace)
+        own.CameraType = Enum.CameraType.Scriptable
+        own.CFrame = CFrame.new(1, 2, 3)
+        changes, removed = 0, 0
+        workspace:GetPropertyChangedSignal("CurrentCamera"):Connect(function() changes += 1 end)
+        own.Destroying:Connect(function() removed += 1 end)
+    "#);
+    let mut camera = nodes[2].clone();
+    camera["parent"] = json!("ws");
+    world::apply_delta_with_lua(&root.lua, &root.world, &json!({"version":1,"delta":true,"sequence":4,
+        "actions":[{"kind":"create","sequence":4,"node":camera}]}), None).unwrap();
+    root.drain();
+    root.run(r#"
+        local cc = workspace.CurrentCamera
+        assert(cc ~= own and cc == workspace.Camera, "did not adopt the received camera")
+        assert(own.Parent == nil and removed == 1, "client camera not destroyed")
+        assert(changes == 1, "CurrentCamera Changed fired " .. changes)
+        assert(cc.CameraType == Enum.CameraType.Scriptable, tostring(cc.CameraType))
+        assert((cc.CFrame.Position - Vector3.new(1, 2, 3)).Magnitude < 1e-4, tostring(cc.CFrame))
+    "#);
+    root.run(r#"
+        local cams = 0
+        for _, d in workspace:GetDescendants() do if d:IsA("Camera") then cams += 1 end end
+        assert(cams == 1, cams)
+    "#);
+}
+
+/// Without a Workspace Camera from the server the client keeps its own; one
+/// arriving after the join is just another Camera, and a script that
+/// destroys the adopted camera gets a fresh one a frame later (see
+/// current_camera_is_replaced_a_frame_after_nil_or_destroy).
+#[test]
+fn client_camera_stays_without_a_received_camera_and_after_the_join() {
+    let root = Vm::new(world::World::from_snapshot(&json!({"version":1,"sequence":3,
+        "services":{"Workspace":"ws"},"nodes":received_place_nodes(false)}), None).unwrap());
+    root.run("own = workspace.CurrentCamera; assert(own.Parent == workspace and own.CameraType == Enum.CameraType.Custom)");
+    let camera = received_place_nodes(true)[2].clone();
+    root.world.borrow_mut().snapshot["initial_replication_complete"] = json!(true);
+    world::apply_delta_with_lua(&root.lua, &root.world, &json!({"version":1,"delta":true,"sequence":5,
+        "actions":[{"kind":"create","sequence":5,"node":camera}]}), None).unwrap();
+    root.drain();
+    root.run("assert(workspace.CurrentCamera == own and own.Parent == workspace)");
+
+    let adopted = Vm::new(world::World::from_snapshot(&json!({"version":1,"sequence":3,
+        "services":{"Workspace":"ws"},"nodes":received_place_nodes(true)}), None).unwrap());
+    adopted.run("first = workspace.CurrentCamera; first:Destroy()");
+    ensure_current_camera(&adopted.lua, &adopted.world).unwrap();
+    adopted.run(r#"
+        local cc = workspace.CurrentCamera
+        assert(cc ~= first and cc.Parent == workspace and cc.CameraType == Enum.CameraType.Custom)
+    "#);
+}
+
+/// The same with the received world behind a projected view, as a live
+/// session holds it.
+#[test]
+fn projected_workspace_camera_is_the_current_camera() {
+    use crate::{engine_world_projection::ProjectionContext, engine_world_view::SharedWorldView};
+    use rove_client_core::{schema::Schema, world::WorldStore};
+    let store = WorldStore::from_snapshot(&json!({"version":1,"sequence":1,"nodes":received_place_nodes(true)})).unwrap();
+    let schema = Schema { version: 3, flags: 0, enums: vec![], classes: vec![], properties: vec![],
+        events: vec![], strings: vec![], names: vec![], lr_types: vec![], parent_property_id: 0,
+        decoded_bytes: 0 };
+    let view = SharedWorldView::projected(store.view(), ProjectionContext::new(&schema, Default::default()).unwrap());
+    let root = Vm::new(world::World::from_snapshot(&json!({"version":1,"sequence":1,
+        "services":{"Workspace":"ws"},"nodes":[]}), Some(&view)).unwrap());
+    root.run(ONE_CAMERA_LIKE_A_REAL_CLIENT);
+    ensure_current_camera(&root.lua, &root.world).unwrap();
+    root.run(ONE_CAMERA_LIKE_A_REAL_CLIENT);
+    assert_eq!(current(&root.world).as_deref(), Some("srvcam"));
+}

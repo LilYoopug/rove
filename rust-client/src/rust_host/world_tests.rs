@@ -7928,3 +7928,69 @@ fn engine_made_children_have_real_client_names_and_classes() {
         assert(game:GetService("ReplicatedStorage").Handle.TouchInterest == touch)
     "#).exec().unwrap();
 }
+
+/// The whole-instance dump (~/rove-gt/wd.luau) reads every script-readable
+/// Terrain member in API order; Rove's dump of Work at a Pizza Place read
+/// Anchored false there although a real 0.751 client reads true (23 Dec
+/// 2026) and a lone read already did. Every read of the dump must agree.
+#[test]
+fn terrain_anchored_stays_true_through_a_whole_member_dump() -> mlua::Result<()> {
+    use crate::{engine_world_projection::ProjectionContext, engine_world_view::SharedWorldView};
+    use rove_client_core::{schema::Schema, world::WorldStore};
+    for projected in [false, true] {
+        let props = json!({"Anchored":false,"Decoration":true,"TopSurface":{"$enum":{"type":"SurfaceType","value":0}},
+            "WaterColor":{"$color3":[0.004,0.008,0.05]},"WaterReflectance":0.85,"WaterTransparency":0.01,"WaterWaveSize":0.15,
+            "Locked":true,"CFrame":{"$cframe":{"position":[0,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}}});
+        let nodes = json!([
+            {"id":"game","class_name":"DataModel","name":"game","parent":null,"properties":{},"server_owned":true},
+            {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game","properties":{},"server_owned":true},
+            {"id":"t","class_name":"Terrain","name":"Terrain","parent":"ws","properties":props,"server_owned":true,
+                "received_creation_complete":true},
+            {"id":"p","class_name":"Part","name":"Part","parent":"ws","properties":{"Anchored":false},"server_owned":true,
+                "received_creation_complete":true},
+            {"id":"w","class_name":"Weld","name":"Weld","parent":"p","properties":{"Part0":{"$ref":"t"},"Part1":{"$ref":"p"}},
+                "server_owned":true,"received_creation_complete":true}
+        ]);
+        let world = if projected {
+            let store = WorldStore::from_snapshot(&json!({"version":1,"sequence":1,"nodes":nodes})).unwrap();
+            let schema = Schema { version: 3, flags: 0, enums: vec![], classes: vec![], properties: vec![],
+                events: vec![], strings: vec![], names: vec![], lr_types: vec![], parent_property_id: 0,
+                decoded_bytes: 0 };
+            let view = SharedWorldView::projected(store.view(), ProjectionContext::new(&schema, Default::default()).unwrap());
+            World::from_snapshot(&json!({"version":1,"sequence":1,"services":{"Workspace":"ws"},"nodes":[]}), Some(&view)).unwrap()
+        } else {
+            World::from_snapshot(&json!({"version":1,"sequence":3,"services":{"Workspace":"ws"},"nodes":nodes}), None).unwrap()
+        };
+        let world = Rc::new(RefCell::new(world));
+        let lua = Lua::new();
+        let queue = Rc::new(RefCell::new(super::scheduler::Scheduler::new()));
+        super::scheduler::install(&lua, &queue)?;
+        super::install_bindings(&lua, &world)?;
+        lua.load(r#"
+            local API = {"Anchored","Archivable","AssemblyAngularVelocity","AssemblyCenterOfMass","AssemblyLinearVelocity","AssemblyMass","AssemblyRootPart","AudioCanCollide","BackParamA","BackParamB","BackSurface","BackSurfaceInput","BottomParamA","BottomParamB","BottomSurface","BottomSurfaceInput","BrickColor","CFrame","CanCollide","CanQuery","CanTouch","Capabilities","CastShadow","CenterOfMass","ClassName","CollisionGroup","CollisionGroupId","Color","CurrentPhysicalProperties","CustomPhysicalProperties","Decoration","Elasticity","EnableFluidForces","ExtentsCFrame","ExtentsSize","Friction","FrontParamA","FrontParamB","FrontSurface","FrontSurfaceInput","GrassLength","IsSmooth","LeftParamA","LeftParamB","LeftSurface","LeftSurfaceInput","LocalTransparencyModifier","Locked","Mass","Massless","Material","MaterialVariant","MaxExtents","Name","Orientation","Parent","PivotOffset","Position","ReceiveAge","Reflectance","ResizeIncrement","ResizeableFaces","RightParamA","RightParamB","RightSurface","RightSurfaceInput","RootPriority","RotVelocity","Rotation","Sandboxed","Size","SpecificGravity","TopParamA","TopParamB","TopSurface","TopSurfaceInput","Transparency","Velocity","WaterColor","WaterReflectance","WaterTransparency","WaterWaveSize","WaterWaveSpeed","archivable","brickColor","className"}
+            local function dump(inst, props)
+                local seen = {}
+                for _, p in props do
+                    local ok, v = pcall(function() return inst[p] end)
+                    seen[p] = ok and tostring(v) or "ERR"
+                end
+                return seen
+            end
+            local t
+            for _, d in game:GetDescendants() do if d.ClassName == "Terrain" then t = d break end end
+            assert(t == workspace.Terrain)
+            -- Parts and joints first, as the dump reads Part and Weld before Terrain.
+            dump(workspace.Part, {"Anchored","AssemblyRootPart","AssemblyMass","Massless","CFrame"})
+            dump(workspace.Part.Weld, {"Active","Enabled","Part0","Part1"})
+            for round = 1, 3 do
+                local seen = dump(t, API)
+                assert(seen.Anchored == "true", "round " .. round .. " Anchored " .. seen.Anchored)
+                assert(t.Anchored == true, "round " .. round .. " direct Anchored")
+            end
+            t.Anchored = false
+            assert(t.Anchored == true, "a script write")
+            assert(dump(t, API).Anchored == "true")
+        "#).exec().map_err(|e| mlua::Error::RuntimeError(format!("projected={projected}: {e}")))?;
+    }
+    Ok(())
+}
