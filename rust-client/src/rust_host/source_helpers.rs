@@ -1123,12 +1123,13 @@ fn game_get_objects_getter(
     if key != "GetObjects" || !super::world::is_a(ctx, id, "DataModel") {
         return Ok(None);
     }
-    // A real client's DataModel has no GetObjects for its scripts (0.751:
-    // "GetObjects is not a valid member of DataModel \"Ugc\""). It is the
-    // executor's: Jailbreak's anticheat reports a client whose LocalScript
-    // can index it.
+    // A real client's DataModel has no GetObjects (reflection's
+    // STUDIO_ONLY_METHODS): it is the executor's, for its own threads. A game
+    // script reads the engine's answer, "GetObjects is not a valid member of
+    // DataModel \"Ugc\"" (Jailbreak's anticheat reports a client whose
+    // LocalScript can index it).
     if super::scheduler::caller_is_game_script(lua) {
-        return Err(super::world::not_a_member_error(ctx, id, key));
+        return Ok(None);
     }
     let Some(state) = lua
         .app_data_ref::<Rc<RefCell<LocalState>>>()

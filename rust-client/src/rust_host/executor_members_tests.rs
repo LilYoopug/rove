@@ -4,7 +4,7 @@
 //! "Ugc"`, and Jailbreak's anticheat reports a client whose scripts can index
 //! it (`pcall(function() local _ = game.GetObjects end)` succeeding). The same
 //! holds in the callbacks a game script sets (OnClientInvoke runs as the
-//! script).
+//! script), and for the DataModel methods only Studio has.
 use super::{
     scheduler::{self, Scheduler, SchedulerRef, TaskPolicy},
     world::{World, WorldRef},
@@ -264,4 +264,42 @@ fn an_executors_on_client_invoke_still_runs_as_the_executor() {
         replies,
         vec![json!({"node":"function","request_id":7,"ok":true,"values":[true, true, 8.0]})]
     );
+}
+
+/// Reads of the DataModel methods only Studio has (reflection's
+/// STUDIO_ONLY_METHODS), by any caller.
+const STUDIO_ONLY_CHECKS: &str = r#"
+    local listed = {}
+    for _, m in game:GetService("ReflectionService"):GetMethodsOfClass("DataModel") do
+        listed[m.Name] = true
+    end
+    for _, name in {"GetObjectsAllOrNone", "GetObjectsAsync", "GetObjectsList",
+        "InsertObjectsAndJoinIfLegacyAsync", "SetFastFlagForTesting", "SetFastIntForTesting",
+        "SetFastStringForTesting", "SetPlaceId", "SetUniverseId"} do
+        local ok, e = pcall(function() return game[name] end)
+        assert(not ok and tostring(e) == name .. ' is not a valid member of DataModel "Ugc"', name .. ": " .. tostring(e))
+        assert(not listed[name], name .. " is listed")
+    end
+    local ok, e = pcall(function() return game:GetObjectsAsync("rbxassetid://1") end)
+    assert(not ok and tostring(e) == 'GetObjectsAsync is not a valid member of DataModel "Ugc"', tostring(e))
+    ok, e = pcall(function() return game:SetPlaceId(1) end)
+    assert(not ok and tostring(e) == 'SetPlaceId is not a valid member of DataModel "Ugc"', tostring(e))
+    -- Lower-case spellings are no members either.
+    ok, e = pcall(function() return game.getObjectsAsync end)
+    assert(not ok and tostring(e) == 'getObjectsAsync is not a valid member of DataModel "Ugc"', tostring(e))
+    -- What the client does have stays: listed and readable.
+    assert(not listed.GetObjects and listed.HttpGetAsync and listed.HttpPostAsync and listed.GetJobsInfo and listed.SavePlace)
+    assert(type(game.GetJobsInfo) == "function" and type(game.SavePlace) == "function")
+"#;
+
+#[test]
+fn the_client_has_no_studio_only_data_model_methods() {
+    // A real 0.751 client (23 Dec 2026, at identity 8 and 2): each of these
+    // is "not a valid member", and its ReflectionService lists 77 DataModel
+    // methods without them. Rove handed every caller a stand-in function, so
+    // a check like Jailbreak's game.GetObjects one found Rove through any of
+    // them; unlike GetObjects, no executor adds these.
+    let (lua, _ctx, sched) = setup();
+    run_executor(&lua, &sched, STUDIO_ONLY_CHECKS);
+    run_game_script(&lua, &sched, STUDIO_ONLY_CHECKS);
 }

@@ -13696,8 +13696,8 @@ fn roblox_member_error(this: &InstanceHandle, key: &str, error: mlua::Error) -> 
     mlua::Error::RuntimeError(format!("{key} is not a valid member of {class} \"{name}\""))
 }
 
-/// `key is not a valid member of DataModel "Ugc"`, for a member Rove adds
-/// that the instance's class does not have for the caller.
+/// `key is not a valid member of DataModel "Ugc"`, for a member Studio's API
+/// declares that the client's class does not have.
 pub(super) fn not_a_member_error(ctx: &WorldRef, id: &str, key: &str) -> mlua::Error {
     let world = ctx.borrow();
     let class = world.nodes.class_name(id).unwrap_or_default().to_owned();

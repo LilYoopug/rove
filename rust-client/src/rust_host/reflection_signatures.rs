@@ -76,7 +76,9 @@ pub(super) fn list(
     for owner in lineage(&name) {
         for s in enums::signatures(owner.name, events) {
             let ephemeral = s.flags & 32 != 0;
-            if (skip && ephemeral) || !seen.insert(s.name) {
+            // The client's own list leaves out what only Studio has.
+            let studio_only = !events && studio_only_method(owner.name, s.name);
+            if (skip && ephemeral) || studio_only || !seen.insert(s.name) {
                 continue;
             }
             let item = lua.create_table()?;

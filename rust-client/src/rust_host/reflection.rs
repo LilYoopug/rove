@@ -1159,6 +1159,30 @@ pub(super) fn shadows_child(class_name: &str, key: &str) -> bool {
             .is_some_and(|(_, property)| property.scriptable() && property.category != Category::Class)
 }
 
+/// Methods in Studio's API dump that a real 0.751 client does not have: its
+/// ReflectionService:GetMethodsOfClass("DataModel") lists 77 methods without
+/// them, and reading one fails like any unknown name, at identity 8 and 2
+/// (`GetObjectsAsync is not a valid member of DataModel "Ugc"`; read on a real
+/// 0.751 client, 23 Dec 2026). game.GetObjects is still the executor's own
+/// (source_helpers). (class, method), sorted.
+const STUDIO_ONLY_METHODS: &[(&str, &str)] = &[
+    ("DataModel", "GetObjects"),
+    ("DataModel", "GetObjectsAllOrNone"),
+    ("DataModel", "GetObjectsAsync"),
+    ("DataModel", "GetObjectsList"),
+    ("DataModel", "InsertObjectsAndJoinIfLegacyAsync"),
+    ("DataModel", "SetFastFlagForTesting"),
+    ("DataModel", "SetFastIntForTesting"),
+    ("DataModel", "SetFastStringForTesting"),
+    ("DataModel", "SetPlaceId"),
+    ("DataModel", "SetUniverseId"),
+];
+
+/// Whether `owner`'s method `key` exists only in Studio (see STUDIO_ONLY_METHODS).
+fn studio_only_method(owner: &str, key: &str) -> bool {
+    STUDIO_ONLY_METHODS.binary_search(&(owner, key)).is_ok()
+}
+
 /// What indexing `instance[key]` gives after the world had nothing for it. Returns the
 /// original error when Roblox's API has no such member either.
 pub(super) fn member_fallback(
@@ -1175,6 +1199,14 @@ pub(super) fn member_fallback(
     let Some(class_name) = ctx.borrow().nodes.class_name(id).map(str::to_owned) else {
         return Err(original);
     };
+    // Nor their lower-case spellings, which would name them below.
+    let mut upper = key.to_owned();
+    if let Some(first) = upper.get_mut(0..1) {
+        first.make_ascii_uppercase();
+    }
+    if lineage(&class_name).any(|class| studio_only_method(class.name, &upper)) {
+        return Err(world::not_a_member_error(ctx, id, key));
+    }
     // Roblox (checked) also answers a secured method's lower-case alias
     // (`getDebugId`), naming the real method in its error.
     if has_method(&class_name, key) || method_capability(&class_name, key).is_some() {
@@ -1670,6 +1702,17 @@ mod tests {
         assert!(has_method("Part", "GetMass") && has_method("Part", "Destroy"));
         assert!(has_method("AssetService", "GetGamePlacesAsync"));
         assert!(!has_method("Part", "GetGamePlacesAsync") && !has_method("NotAClass", "Destroy"));
+    }
+
+    #[test]
+    fn studio_only_methods_are_sorted_api_methods() {
+        // studio_only_method binary-searches the list.
+        assert!(STUDIO_ONLY_METHODS.windows(2).all(|pair| pair[0] < pair[1]));
+        for (class, method) in STUDIO_ONLY_METHODS {
+            assert!(has_method(class, method), "{class}.{method}");
+            assert!(studio_only_method(class, method));
+        }
+        assert!(!studio_only_method("DataModel", "GetJobsInfo"));
     }
 
     #[test]
