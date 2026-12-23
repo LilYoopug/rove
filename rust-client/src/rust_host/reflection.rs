@@ -1340,6 +1340,26 @@ pub(super) fn empty_capabilities(lua: &Lua) -> mlua::Result<Value> {
     lua.create_userdata(SecurityCapabilities::default()).map(Value::UserData)
 }
 
+/// A received `Capabilities` value as scripts see it. Servers send the set as its
+/// bare bit mask (an empty set is the number 0); a real client still reads a
+/// `SecurityCapabilities` value (`typeof` "SecurityCapabilities", read on a real
+/// 0.751 client, 23 Dec 2026, for Workspace, StarterGui, TeleportService...).
+/// `None` when the stored value is not a bit mask.
+pub(super) fn capabilities_from_mask(lua: &Lua, stored: &Json) -> Option<mlua::Result<Value>> {
+    let mask = stored.as_u64().or_else(|| {
+        stored.as_f64().filter(|n| n.fract() == 0.0 && *n >= 0.0 && *n <= u64::MAX as f64).map(|n| n as u64)
+    })?;
+    Some(lua.create_userdata(SecurityCapabilities(mask)).map(Value::UserData))
+}
+
+/// `Instance.Capabilities` on an instance that holds a received bit mask.
+fn capabilities_getter(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Option<Value>> {
+    match world::stored_property(ctx, id, "Capabilities") {
+        Some(stored) => capabilities_from_mask(lua, &stored).transpose(),
+        None => Ok(None),
+    }
+}
+
 // ---------------------------------------------------------------------------------------
 // ReflectionService
 
@@ -1552,6 +1572,7 @@ pub(super) fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     world::register_method(ctx, "ReflectionService", "GetClass", get_class);
     world::register_method(ctx, "ReflectionService", "GetClasses", get_classes);
     world::register_method(ctx, "ReflectionService", "GetPropertiesOfClass", get_properties);
+    world::register_getter(ctx, "Capabilities", capabilities_getter);
 
     let constructors = lua.create_table()?;
     constructors.set(

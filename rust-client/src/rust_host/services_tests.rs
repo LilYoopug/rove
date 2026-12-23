@@ -358,7 +358,8 @@ fn render_stats_report_observations_only_when_available() {
     let (cpu, gpu, calls, triangles) = lua.load(read).eval::<(f64, f64, i64, i64)>().unwrap();
     assert_eq!((cpu, gpu, calls, triangles), (0., 0., 0, 0));
     world.borrow_mut().snapshot["session_stats"] = json!({"render_observed":{"backend":"webgl","cpuFrameMs":3.75,"gpuFrameMs":1.25,"drawCalls":23,"triangles":4567}});
-    assert_eq!(lua.load(read).eval::<(f64, f64, i64, i64)>().unwrap(), (3.75, 1.25, 23, 4567));
+    // Milliseconds from the renderer, seconds in Stats.
+    assert_eq!(lua.load(read).eval::<(f64, f64, i64, i64)>().unwrap(), (0.00375, 0.00125, 23, 4567));
 }
 
 #[test]

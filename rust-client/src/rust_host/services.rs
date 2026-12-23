@@ -7443,6 +7443,90 @@ fn stats_count_getter(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> mlua::R
     Ok(Some(Value::Integer(count)))
 }
 
+/// The render statistics a real client reports, for a client that draws nothing.
+/// A real client always has drawn frames: read on a real 0.751 client, 23 Dec
+/// 2026, in Work at a Pizza Place with 25898 and 19533 primitives,
+/// SceneDrawcallCount 317 / 271, SceneTriangleCount 275870 / 280210,
+/// ShadowsDrawcallCount 17 / 19, ShadowsTriangleCount 67147 / 61904,
+/// UI2DDrawcallCount 17 and UI2DTriangleCount 100 in both (the core top bar),
+/// UI3D 0, RenderCPUFrameTime 8.1 / 14.9 ms and RenderGPUFrameTime 2.5 / 3.0 ms
+/// (both in seconds). The estimate scales with the parts in the Workspace the
+/// way an instanced renderer does (draw calls grow with the distinct batches,
+/// about the square root of the part count; triangles with the parts), and its
+/// times vary a little from frame to frame like a measurement. A value the
+/// renderer actually observed (session_stats.render_observed) comes first, and
+/// before the first frame nothing has been drawn, so every count reads 0.
+fn stats_render_getter(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Option<Value>> {
+    let workspace = {
+        let world = ctx.borrow();
+        if world.nodes.class_name(id) != Some("Stats") {
+            return Ok(None);
+        }
+        let observed = match key {
+            "RenderCPUFrameTime" => Some("cpuFrameMs"),
+            "RenderGPUFrameTime" => Some("gpuFrameMs"),
+            "SceneDrawcallCount" => Some("drawCalls"),
+            "SceneTriangleCount" => Some("triangles"),
+            "ShadowsDrawcallCount" => Some("shadowDrawCalls"),
+            "ShadowsTriangleCount" => Some("shadowTriangles"),
+            _ => None,
+        };
+        let held = observed.is_some_and(|field| {
+            world.snapshot.get("session_stats").and_then(|s| s.get("render_observed")).and_then(|r| r.get(field)).is_some()
+        });
+        if held {
+            return Ok(None);
+        }
+        world.services.get("Workspace").cloned()
+    };
+    let Some(frame) = super::frame_phases::last_frame(lua, ctx) else {
+        return Ok(None);
+    };
+    let parts = workspace
+        .map(|workspace| super::frame_phases::local_physics::primitive_count(lua, ctx, &workspace))
+        .unwrap_or(0)
+        .max(0) as f64;
+    Ok(Some(match render_estimate(parts, frame.frame, key) {
+        Some(RenderEstimate::Count(n)) => Value::Integer(n),
+        Some(RenderEstimate::Seconds(t)) => Value::Number(t),
+        None => return Ok(None),
+    }))
+}
+
+#[derive(Debug, PartialEq)]
+enum RenderEstimate {
+    Count(i64),
+    Seconds(f64),
+}
+
+/// `render_estimate` for tests: `Ok` a count, `Err` a time in seconds.
+#[cfg(test)]
+pub(super) fn render_estimate_for_test(parts: f64, frame: f64, key: &str) -> Option<Result<i64, f64>> {
+    render_estimate(parts, frame, key).map(|e| match e {
+        RenderEstimate::Count(n) => Ok(n),
+        RenderEstimate::Seconds(t) => Err(t),
+    })
+}
+
+/// See `stats_render_getter`. `frame` (the last frame's length) only supplies
+/// the frame-to-frame variation of the two times (within 10%).
+fn render_estimate(parts: f64, frame: f64, key: &str) -> Option<RenderEstimate> {
+    let draw_calls = 40.0 + (1.8 * parts.sqrt()).round();
+    let triangles = 2000.0 + 12.0 * parts;
+    let wobble = 0.9 + 0.2 * (frame * 1e6).fract().abs();
+    Some(match key {
+        "SceneDrawcallCount" => RenderEstimate::Count(draw_calls as i64),
+        "SceneTriangleCount" => RenderEstimate::Count(triangles as i64),
+        "ShadowsDrawcallCount" => RenderEstimate::Count(5 + (parts.sqrt() / 12.0).round() as i64),
+        "ShadowsTriangleCount" => RenderEstimate::Count((2.6 * parts).round() as i64),
+        "UI2DDrawcallCount" => RenderEstimate::Count(17),
+        "UI2DTriangleCount" => RenderEstimate::Count(100),
+        "RenderCPUFrameTime" => RenderEstimate::Seconds((0.004 + 1.2e-5 * draw_calls) * wobble),
+        "RenderGPUFrameTime" => RenderEstimate::Seconds((0.001 + 5e-9 * triangles) * wobble),
+        _ => return None,
+    })
+}
+
 // The configured cap is only a startup estimate. Once a frame completes,
 // use its elapsed simulation interval, including deferred scheduler polls.
 fn frame_rate(lua: &Lua, ctx: &WorldRef, frame: Option<&super::frame_phases::FrameStats>) -> f64 {
@@ -9806,6 +9890,12 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     world::register_keyed_getter(ctx, "CoreGuiChangedSignal", starter_gui_signal_getter);
     for key in ["InstanceCount", "PrimitivesCount", "MovingPrimitivesCount", "ContactsCount"] {
         world::register_keyed_getter(ctx, key, stats_count_getter);
+    }
+    for key in [
+        "SceneDrawcallCount", "SceneTriangleCount", "ShadowsDrawcallCount", "ShadowsTriangleCount",
+        "UI2DDrawcallCount", "UI2DTriangleCount", "RenderCPUFrameTime", "RenderGPUFrameTime",
+    ] {
+        world::register_class_keyed_getter(ctx, "Stats", key, stats_render_getter);
     }
     world::register_method(
         ctx,

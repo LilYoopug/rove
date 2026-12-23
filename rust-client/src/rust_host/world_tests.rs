@@ -7241,6 +7241,63 @@ fn received_parts_answer_their_derived_physical_members() -> mlua::Result<()> {
     "#).exec()
 }
 
+/// Received services and objects read Capabilities as a SecurityCapabilities
+/// value whether the server sent the bare mask 0 or nothing, and JointsService
+/// reads Archivable false although the server replicates it true (read on a
+/// real 0.751 client, 23 Dec 2026).
+#[test]
+fn received_capabilities_and_joints_service_read_like_a_real_client() -> mlua::Result<()> {
+    let snapshot = json!({"version":1,"sequence":3,
+        "services":{"Workspace":"ws","StarterGui":"sg","AssetService":"as","JointsService":"js","Teams":"teams"},
+        "nodes":[
+        {"id":"game","class_name":"DataModel","name":"game","parent":null,"properties":{},"server_owned":true},
+        {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game","properties":{"Capabilities":0},
+            "server_owned":true,"received_creation_complete":true},
+        {"id":"sg","class_name":"StarterGui","name":"StarterGui","parent":"game","properties":{"Capabilities":0},
+            "server_owned":true,"received_creation_complete":true},
+        {"id":"as","class_name":"AssetService","name":"AssetService","parent":"game","properties":{},
+            "server_owned":true,"received_creation_complete":true},
+        {"id":"teams","class_name":"Teams","name":"Teams","parent":"game","properties":{"Capabilities":2},
+            "server_owned":true,"received_creation_complete":true},
+        {"id":"js","class_name":"JointsService","name":"JointsService","parent":"game",
+            "properties":{"Archivable":true,"Capabilities":0},"server_owned":true,"received_creation_complete":true},
+        {"id":"p","class_name":"Part","name":"P","parent":"ws","properties":{"Capabilities":0},
+            "server_owned":true,"received_creation_complete":true},
+        {"id":"f","class_name":"Folder","name":"F","parent":"ws","properties":{},
+            "server_owned":true,"received_creation_complete":true}
+    ]});
+    let world = Rc::new(RefCell::new(World::from_snapshot(&snapshot, None).unwrap()));
+    let lua = Lua::new();
+    let queue = Rc::new(RefCell::new(super::scheduler::Scheduler::new()));
+    super::scheduler::install(&lua, &queue)?;
+    super::install_bindings(&lua, &world)?;
+    lua.load(r#"
+        local empty = SecurityCapabilities.new()
+        local list = {workspace, game:GetService("StarterGui"), game:GetService("AssetService"),
+            game:GetService("JointsService"), workspace.P, workspace.F}
+        for _ = 1, 2 do -- the second pass takes the cached member path
+            for _, inst in list do
+                local caps = inst.Capabilities
+                assert(typeof(caps) == "SecurityCapabilities", inst.Name .. " " .. typeof(caps))
+                assert(caps == empty, inst.Name)
+                assert(tostring(caps) == tostring(empty))
+            end
+        end
+        -- A non-empty mask keeps its bits: bit 1 is the item whose Value is 1.
+        local one
+        for _, item in Enum.SecurityCapability:GetEnumItems() do
+            if item.Value == 1 then one = item end
+        end
+        local teams = game:GetService("Teams").Capabilities
+        assert(typeof(teams) == "SecurityCapabilities" and teams == SecurityCapabilities.new(one))
+        local js = game:GetService("JointsService")
+        assert(js.Archivable == false and js.archivable == false)
+        assert(js.Archivable == false)
+        js.Archivable = true
+        assert(js.Archivable == true)
+    "#).exec()
+}
+
 /// Humanoid.LeftLeg/RightLeg name the rig's legs: the upper legs of an R15
 /// character (read on a real 0.751 client, 23 Dec 2026) and "Left Leg"/
 /// "Right Leg" of an R6 one. A client camera's near plane sits 0.1 studs

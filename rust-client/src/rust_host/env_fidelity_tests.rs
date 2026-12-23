@@ -710,7 +710,8 @@ fn physics_rate_and_jobs_follow_completed_frames_not_scheduler_polls() {
         assert(workspace:GetRealPhysicsFPS() == 50)
         local tasks=settings().TaskScheduler
         assert(tasks.SchedulerRate==50)
-        assert(math.abs(tasks.SchedulerDutyCycle-stats.HeartbeatTime/stats.FrameTime)<1e-9)
+        -- The duty cycle is the whole step; HeartbeatTime is the Heartbeat job within it.
+        assert(tasks.SchedulerDutyCycle >= stats.HeartbeatTime/stats.FrameTime)
         local seen = {}
         for _, job in game:GetJobsInfo() do
             assert(job.StepsPerSecond == 50, job.Name)
@@ -751,6 +752,57 @@ fn stats_frame_times_are_measured_each_frame() {
         assert(stats.HeartbeatTimeMs ~= 16.6)
     "#,
     );
+}
+
+/// A real client always reports drawn frames (read on a real 0.751 client,
+/// 23 Dec 2026: 317 scene draw calls, 2.76e5 triangles, 8 ms CPU / 2.5 ms GPU
+/// render time, 17 UI draw calls). Once a frame ran, Rove reports an estimate
+/// from the parts it holds instead of zeros; HeartbeatTime is the Heartbeat job,
+/// a small part of the frame.
+#[test]
+fn stats_render_members_estimate_a_drawn_frame() {
+    let (lua, ctx, sched) = setup();
+    super::frame_phases::step(&lua, &ctx, &sched, Instant::now(), 0.016, Duration::from_millis(20)).unwrap();
+    run(
+        &lua,
+        &sched,
+        r#"
+        local stats = game:GetService("Stats")
+        local parts = stats.PrimitivesCount
+        assert(parts > 0)
+        local calls, tris = stats.SceneDrawcallCount, stats.SceneTriangleCount
+        assert(calls > 40 and calls < 1000, calls)
+        assert(tris > 2000, tris)
+        assert(stats.ShadowsDrawcallCount > 0 and stats.ShadowsTriangleCount > 0)
+        assert(stats.UI2DDrawcallCount == 17 and stats.UI2DTriangleCount == 100)
+        assert(stats.UI3DDrawcallCount == 0 and stats.UI3DTriangleCount == 0)
+        local cpu, gpu = stats.RenderCPUFrameTime, stats.RenderGPUFrameTime
+        assert(cpu > 0.003 and cpu < 0.05, cpu)
+        assert(gpu > 0.0005 and gpu < 0.05, gpu)
+        -- More parts, more drawing.
+        for i = 1, 400 do Instance.new("Part", workspace) end
+        assert(stats.PrimitivesCount == parts + 400)
+        assert(stats.SceneDrawcallCount > calls and stats.SceneTriangleCount > tris)
+        assert(stats.HeartbeatTime < stats.FrameTime)
+    "#,
+    );
+}
+
+#[test]
+fn render_estimate_matches_a_real_client_scene() {
+    use super::services::render_estimate_for_test as estimate;
+    // 25898 primitives on a real 0.751 client (23 Dec 2026): 317 draw calls,
+    // 275870 triangles, 17 shadow draw calls, 67147 shadow triangles, 8.1 ms
+    // CPU and 2.5 ms GPU.
+    let count = |key| match estimate(25898.0, 0.016, key) { Some(Ok(n)) => n, other => panic!("{other:?}") };
+    let time = |key| match estimate(25898.0, 0.016, key) { Some(Err(t)) => t, other => panic!("{other:?}") };
+    assert!((280..=360).contains(&count("SceneDrawcallCount")));
+    assert!((220_000..=340_000).contains(&count("SceneTriangleCount")));
+    assert!((14..=22).contains(&count("ShadowsDrawcallCount")));
+    assert!((55_000..=80_000).contains(&count("ShadowsTriangleCount")));
+    assert!((0.006..0.010).contains(&time("RenderCPUFrameTime")));
+    assert!((0.002..0.003).contains(&time("RenderGPUFrameTime")));
+    assert!(estimate(25898.0, 0.016, "InstanceCount").is_none());
 }
 
 #[test]

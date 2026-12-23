@@ -5717,6 +5717,14 @@ fn get_property_from_entry(
     if let Some(value) = super::derived_reads::read(world, id, entry.class_name(), key) {
         return Ok(value);
     }
+    // JointsService and SpawnerService read Archivable false on a real 0.751
+    // client (23 Dec 2026) even though the server replicates them with
+    // Archivable true. Only a script's own write changes that.
+    if key == "Archivable" && !service_default_archivable(entry.class_name())
+        && stored_parts(world, id, key).0.is_none()
+    {
+        return Ok(Json::Bool(false));
+    }
     if key == "Presence" && entry.class_name() == "Player"
         && matches!(stored_parts(world, id, key), (None, None))
     {
@@ -6246,10 +6254,12 @@ fn session_property(world: &World, class_name: &str, key: &str) -> Option<Json> 
             };
             if let Some(field) = render_field {
                 let observed = world.snapshot.get("session_stats")?.get("render_observed")?.get(field)?;
+                // The renderer reports milliseconds; Stats reads seconds (a real
+                // 0.751 client read RenderCPUFrameTime 0.0081, 23 Dec 2026).
                 return if matches!(field, "drawCalls" | "triangles" | "shadowDrawCalls" | "shadowTriangles") {
                     observed.as_u64().map(Json::from)
                 } else {
-                    observed.as_f64().filter(|x| x.is_finite() && *x >= 0.).map(Json::from)
+                    observed.as_f64().filter(|x| x.is_finite() && *x >= 0.).map(|ms| Json::from(ms / 1000.0))
                 };
             }
             let field = match key {
