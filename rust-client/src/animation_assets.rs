@@ -158,6 +158,14 @@ pub trait AnimationBackend: Send + Sync {
     fn content_bytes(&self, _reference: &str) -> Result<Vec<u8>, AssetError> {
         Err(AssetError::LocalUnavailable)
     }
+    /// `content_bytes` for several references, handed to `each` one at a
+    /// time (index, bytes). Hosts that can ask asset delivery for a batch at
+    /// once do, as Roblox's client fetches the Sounds of a place.
+    fn content_bytes_each(&self, references: &[String], each: &mut dyn FnMut(usize, Result<Vec<u8>, AssetError>)) {
+        for (index, reference) in references.iter().enumerate() {
+            each(index, self.content_bytes(reference));
+        }
+    }
     fn platform_content_session(&self) -> Option<std::sync::Arc<Mutex<RobloxSession>>> {
         None
     }
@@ -338,6 +346,15 @@ impl AnimationAssetBackend {
     /// Roblox's batch delivery answer for each id, without fetching bytes:
     /// a location means it delivers, an error entry means it does not.
     fn delivery_answers(&self, ids: &[u64]) -> Result<Vec<Option<bool>>, AssetError> {
+        Ok(self
+            .delivery_locations(ids)?
+            .into_iter()
+            .map(|answer| answer.map(|location| location.is_ok()))
+            .collect())
+    }
+    /// One batch delivery request for `ids`: each id's CDN location, an
+    /// error when its entry carries errors, or None when it has no answer.
+    fn delivery_locations(&self, ids: &[u64]) -> Result<Vec<Option<Result<String, AssetError>>>, AssetError> {
         let account = self.account.as_ref().ok_or(AssetError::AuthenticationRequired)?;
         let body: Vec<Value> = ids
             .iter()
@@ -368,7 +385,7 @@ impl AnimationAssetBackend {
             return Err(AssetError::Http(response.http_status));
         }
         let rows = response.data.as_ref().and_then(Value::as_array).ok_or(AssetError::InvalidDelivery)?;
-        let mut out = vec![None; ids.len()];
+        let mut out: Vec<Option<Result<String, AssetError>>> = vec![None; ids.len()];
         for row in rows {
             let Some(index) = row
                 .get("requestId")
@@ -378,12 +395,12 @@ impl AnimationAssetBackend {
             else {
                 continue;
             };
-            out[index] = if delivery_location(row).is_ok() {
-                Some(true)
-            } else if row.get("errors").and_then(Value::as_array).is_some_and(|e| !e.is_empty()) {
-                Some(false)
-            } else {
-                None
+            out[index] = match delivery_location(row) {
+                Ok(location) => Some(Ok(location)),
+                Err(_) if row.get("errors").and_then(Value::as_array).is_some_and(|e| !e.is_empty()) => {
+                    Some(Err(AssetError::InvalidDelivery))
+                }
+                Err(_) => None,
             };
         }
         Ok(out)
@@ -435,7 +452,11 @@ impl AnimationAssetBackend {
             .and_then(|data| data.get(0))
             .ok_or(AssetError::InvalidDelivery)?;
         let location = delivery_location(answer)?;
-        let mut current = cdn_url(&location)?;
+        self.cdn_bytes(id, &location)
+    }
+    /// The bytes at a delivery `location` for asset `id`, decrypted when its key is registered.
+    fn cdn_bytes(&self, id: u64, location: &str) -> Result<Vec<u8>, AssetError> {
+        let mut current = cdn_url(location)?;
         let deadline = std::time::Instant::now() + Duration::from_secs(12);
         for attempt in 0..=3 {
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
@@ -598,6 +619,37 @@ fn cdn_url(raw: &str) -> Result<url::Url, AssetError> {
 impl AnimationBackend for AnimationAssetBackend {
     fn content_bytes(&self, reference: &str) -> Result<Vec<u8>, AssetError> {
         self.platform_audio_bytes(reference)
+    }
+
+    fn content_bytes_each(&self, references: &[String], each: &mut dyn FnMut(usize, Result<Vec<u8>, AssetError>)) {
+        let mut remote: Vec<(usize, u64)> = Vec::new();
+        for (index, reference) in references.iter().enumerate() {
+            match Reference::parse(reference) {
+                Ok(Reference::Local(path)) => each(index, self.local_bytes(&path)),
+                Ok(Reference::Roblox(id)) => remote.push((index, id)),
+                Err(error) => each(index, Err(error)),
+            }
+        }
+        for chunk in remote.chunks(100) {
+            let ids: Vec<u64> = chunk.iter().map(|(_, id)| *id).collect();
+            match self.delivery_locations(&ids) {
+                Ok(locations) => {
+                    for ((index, id), location) in chunk.iter().zip(locations) {
+                        let bytes = match location {
+                            Some(Ok(location)) => self.cdn_bytes(*id, &location),
+                            Some(Err(error)) => Err(error),
+                            None => Err(AssetError::InvalidDelivery),
+                        };
+                        each(*index, bytes);
+                    }
+                }
+                Err(error) => {
+                    for (index, _) in chunk {
+                        each(*index, Err(error.clone()));
+                    }
+                }
+            }
+        }
     }
 
     fn platform_content_session(&self) -> Option<std::sync::Arc<Mutex<RobloxSession>>> {

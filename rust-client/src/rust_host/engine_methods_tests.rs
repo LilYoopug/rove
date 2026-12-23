@@ -3665,6 +3665,55 @@ fn video_frame_uses_host_media_and_tracks_playback_events() -> Result<()> {
     advance(0.5)
 }
 
+/// Roblox's client (0.751, Brookhaven): a VideoFrame loads only in the
+/// DataModel and signals IsLoaded, Resolution, TimeLength; clearing Video
+/// unloads at once (TimePosition, IsLoaded, Resolution, then Video), and
+/// leaving the DataModel or Destroy keeps it loaded.
+#[test]
+fn video_frame_loads_in_the_data_model_with_the_client_signal_order() -> Result<()> {
+    let (lua, w) = setup()?;
+    let s = scheduler_for(&lua)?;
+    w.borrow_mut().snapshot["client_api"] = serde_json::json!({
+        "video":{"rbxassetid://33":{"Width":1280,"Height":720,"TimeLength":165.633}}
+    });
+    lua.load(r#"
+        f=Instance.new("VideoFrame")
+        f.Video="rbxassetid://33"
+        order={}
+        f.Changed:Connect(function(p) table.insert(order,p) end)
+        f.Loaded:Connect(function() table.insert(order,"Loaded") end)
+        assert(not f.IsLoaded and f.TimeLength==0 and f.Resolution==Vector2.zero)
+        f.Parent=workspace
+        assert(f.IsLoaded and f.TimeLength==165.633 and f.Resolution==Vector2.new(1280,720))
+    "#).exec()?;
+    tick(&lua, &s);
+    lua.load(r#"
+        assert(table.concat(order,",")=="Parent,IsLoaded,Resolution,TimeLength,Loaded",table.concat(order,","))
+        table.clear(order)
+        f.Parent=nil
+        assert(f.IsLoaded and f.TimeLength==165.633)
+        f.Parent=workspace
+        f.TimePosition=5
+    "#).exec()?;
+    tick(&lua, &s);
+    lua.load(r#"
+        table.clear(order)
+        f.Video=""
+        assert(not f.IsLoaded and f.TimeLength==0 and f.Resolution==Vector2.zero and f.TimePosition==0)
+    "#).exec()?;
+    tick(&lua, &s);
+    lua.load(r#"
+        local text=table.concat(order,",")
+        assert(text:sub(1,33)=="TimePosition,IsLoaded,Resolution,",text)
+        assert(not text:find("TimeLength"),text)
+        f.Video="rbxassetid://33"
+        assert(f.IsLoaded)
+        f:Destroy()
+        assert(f.IsLoaded and f.TimeLength==165.633)
+    "#).exec()?;
+    Ok(())
+}
+
 #[test]
 fn video_sampler_supports_full_editable_image_size_and_rejects_bad_pixels() -> Result<()> {
     let (lua, w) = setup()?;

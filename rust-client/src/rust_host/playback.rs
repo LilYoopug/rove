@@ -42,6 +42,8 @@ mod animation_registration;
 pub(super) mod content_status;
 #[path = "content_preload.rs"]
 pub(super) mod content_preload;
+#[path = "sound_loading.rs"]
+pub(super) mod sound_loading;
 #[path = "animation_parameters.rs"]
 mod animation_parameters;
 mod animation_player;
@@ -256,7 +258,8 @@ struct Store {
 
 pub(super) fn sound_bytes(lua: &Lua) -> usize {
     let store = lua.app_data_ref::<Store>();
-    let mut bytes = modern_audio::storage_bytes(lua, store.as_ref().and_then(|s| s.mixer.as_deref()));
+    let mut bytes = modern_audio::storage_bytes(lua, store.as_ref().and_then(|s| s.mixer.as_deref()))
+        + sound_loading::storage_bytes(lua);
     if let Some(store) = store {
         bytes += store.sounds.capacity() * std::mem::size_of::<SoundState>();
         for sound in &store.sounds {
@@ -2314,6 +2317,28 @@ fn sound_load(lua: &Lua, ctx: &WorldRef, id: &str, index: usize) -> mlua::Result
             }
         }
         let s = &mut store.sounds[index];
+        if s.attempted && sound_loading::peek(lua, ctx, id, &uri).is_none() {
+            return Ok(s.loaded);
+        }
+    }
+    // A Sound in the DataModel loads on its own (sound_loading); a script
+    // waiting on it only moves its fetch ahead.
+    if sound_loading::peek(lua, ctx, id, &uri).is_some() {
+        if sound_loading::peek(lua, ctx, id, &uri).flatten().is_none() {
+            sound_loading::demand(lua, ctx, id, false)?;
+        }
+        let length = sound_loading::peek(lua, ctx, id, &uri).flatten();
+        let mut store = ensure_store(lua);
+        let s = &mut store.sounds[index];
+        s.attempted = true;
+        s.decode_failed = false;
+        s.loaded = length.is_some();
+        s.duration = length;
+        return Ok(length.is_some());
+    }
+    {
+        let mut store = ensure_store(lua);
+        let s = &mut store.sounds[index];
         if s.attempted {
             return Ok(s.loaded);
         }
@@ -2452,7 +2477,11 @@ fn sound_action(
         (signal, sound.asset.clone(), playing_update, pos_update)
     };
     sync_sound_feedback(lua, ctx, id, playing_update, pos_update)?;
-    if let Some(signal) = fire_signal {
+    // Roblox's client plays a Sound outside the DataModel without Played.
+    let unheard = action == "Play"
+        && sound_loading::enabled(lua, ctx)
+        && !world::in_data_model(&ctx.borrow(), id);
+    if let Some(signal) = fire_signal.filter(|_| !unheard) {
         playback_event(
             lua,
             ctx,
@@ -2472,6 +2501,14 @@ fn sound_getter(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<
         "Loaded" | "Played" | "Paused" | "Resumed" | "Stopped" | "Ended" | "DidLoop"
     ) {
         return Ok(Some(super::signals::signal(lua, ctx, id, key)?));
+    }
+    if matches!(key, "IsLoaded" | "TimeLength") {
+        if let Some(length) = sound_loading::loaded(lua, ctx, id)? {
+            return Ok(Some(match key {
+                "IsLoaded" => Value::Boolean(length.is_some()),
+                _ => Value::Number(length.unwrap_or(0.)),
+            }));
+        }
     }
     let wk = world_key(ctx);
     let existing = lua
@@ -2664,6 +2701,8 @@ fn set_sound_asset(
     let mut moved = false;
     let mut loaded = false;
     let mut timed = false;
+    // Assets sound_loading tracks unload from the SoundId write itself.
+    let tracked = |asset: &str| sound_loading::enabled(lua, ctx) && !asset.starts_with("rbxasset://workspace/");
     if let Some(index) = index {
         let mut store = ensure_store(lua);
         let s = &mut store.sounds[index];
@@ -2672,8 +2711,8 @@ fn set_sound_asset(
         }
         playing = s.playing;
         moved = s.position != 0.;
-        loaded = s.loaded;
-        timed = s.duration.is_some();
+        loaded = s.loaded && !tracked(&s.asset);
+        timed = s.duration.is_some() && !tracked(&s.asset);
         let pending = s.mixer_pending || s.meter.is_some();
         s.replace_asset(uri.to_owned());
         if pending {
@@ -4421,6 +4460,9 @@ pub(super) fn forget_player(lua: &Lua, id: &str) {
 fn ensure_store(lua: &Lua) -> mlua::AppDataRefMut<'_, Store> {
     if lua.app_data_ref::<Store>().is_none() {
         lua.set_app_data(Store::default());
+        if lua.app_data_ref::<sound_loading::Loads>().is_none() {
+            lua.set_app_data(sound_loading::Loads::default());
+        }
     }
     lua.app_data_mut::<Store>()
         .expect("playback store installed")
@@ -4565,6 +4607,7 @@ pub fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> {
         ));
     }
     sync_replicated_tracks(lua, ctx, elapsed)?;
+    sound_loading::step(lua, ctx)?;
     discover_playing_sounds(lua, ctx)?;
     animation_player::step(lua, ctx, elapsed)?;
     let audio_status = modern_audio::prepare(lua, elapsed);
@@ -4696,6 +4739,10 @@ pub fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> {
             set_tween_state(lua, &mut s, 4)?;
         }
     }
+    // A Sound that sound_loading tracks plays from 0 once it is loaded: a
+    // playing Sound whose asset is still loading (or failed) keeps
+    // TimePosition 0, as on Roblox's client.
+    let gated = sound_loading::enabled(lua, ctx);
     let mut store = ensure_store(lua);
     let wk = world_key(ctx);
     let mut sound_events: Vec<(String, &'static str, Vec<Value>, Option<bool>, Option<f64>, Option<f64>)> =
@@ -4789,6 +4836,12 @@ pub fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> {
                 waiting_decode = true;
             }
             None => {}
+        }
+        if gated && !sound.asset.starts_with("rbxasset://workspace/") {
+            let length = sound_loading::peek(lua, ctx, &sound.id, &sound.asset).flatten();
+            sound.loaded = length.is_some();
+            sound.duration = length;
+            waiting_decode |= length.is_none();
         }
         if waiting_decode || !sound.playing {
             continue;

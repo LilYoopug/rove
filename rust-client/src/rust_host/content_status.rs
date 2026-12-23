@@ -97,7 +97,9 @@ fn state(lua: &Lua, store: &Store, ctx: &WorldRef, reference: &str) -> Status {
     }
     store.preloaded.get(reference)
         .filter(|entry| revision(ctx, entry.kind, reference) == entry.revision)
-        .map_or(Status::None, |entry| entry.status)
+        .map(|entry| entry.status)
+        .or_else(|| super::sound_loading::status(lua, reference))
+        .unwrap_or(Status::None)
 }
 
 pub(super) fn get(lua: &Lua, ctx: &WorldRef, reference: &str) -> Status {
@@ -137,7 +139,12 @@ pub(crate) fn queue_size(
         }
     }
     let audio_only = pending.iter().filter(|uri| !store.animation_requested.contains(**uri)).count();
-    Ok(Some(Value::Integer((store.animation_requested.len() + audio_only) as _)))
+    // Sound loads count while a script waits on them (Play, PreloadAsync).
+    let sounds = super::sound_loading::demanded(lua)
+        .into_iter()
+        .filter(|uri| !pending.contains(uri.as_str()) && !store.animation_requested.contains(uri.as_str()))
+        .count();
+    Ok(Some(Value::Integer((store.animation_requested.len() + audio_only + sounds) as _)))
 }
 
 pub(crate) fn query(

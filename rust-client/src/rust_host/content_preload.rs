@@ -178,9 +178,13 @@ fn start(lua: &Lua, ctx: &WorldRef, uri: &str, source: Source) -> mlua::Result<b
             }
             false
         }
-        Source::Sound(id) => sound_state(lua, ctx, &id)
-            .and_then(|i| sound_load(lua, ctx, &id, i))
-            .unwrap_or(false),
+        Source::Sound(id) => {
+            // Preloading fetches a Sound's asset even where the Sound itself cannot load.
+            super::sound_loading::demand(lua, ctx, &id, true)?;
+            sound_state(lua, ctx, &id)
+                .and_then(|i| sound_load(lua, ctx, &id, i))
+                .unwrap_or(false)
+        }
         Source::Audio(id) => {
             let _ = modern_audio::ensure(lua, ctx, &id, true, false);
             false

@@ -42,7 +42,9 @@ fn settle(lua: &Lua, ctx: &WorldRef, s: &scheduler::SchedulerRef) {
     for _ in 0..500 {
         super::step(lua, ctx, 0.).unwrap();
         pump(lua, s);
-        if !ensure_store(lua).sounds.iter().any(|s| s.mixer_pending || s.pending.is_some() || s.pending_action.is_some()) {
+        if !ensure_store(lua).sounds.iter().any(|s| s.mixer_pending || s.pending.is_some() || s.pending_action.is_some())
+            && sound_loading::idle(lua)
+        {
             return;
         }
         std::thread::sleep(Duration::from_millis(2));

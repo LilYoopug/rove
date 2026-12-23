@@ -266,21 +266,30 @@ fn legacy_sound_failed_loads_release_voice_slots() {
     for _ in 0..300 {
         super::super::step(&lua, &ctx, 0.).unwrap();
         pump(&lua, &scheduler);
-        if !ensure_store(&lua).sounds.iter().any(|s| s.mixer_pending) { break; }
+        if super::super::sound_loading::idle(&lua) { break; }
         thread::sleep(Duration::from_millis(2));
     }
     super::super::step(&lua, &ctx, 0.).unwrap();
+    // Roblox's client keeps a Sound that failed to load playing at 0.
     lua.load(r#"
         assert(provider:GetAssetFetchStatus(bad)==Enum.AssetFetchStatus.Failure)
         good=Instance.new("Sound",audio)
         good.SoundId="rbxassetid://1500"
         good:Play()
         first:Resume()
-        assert(not first.IsLoaded and not first.IsPlaying)
+        assert(not first.IsLoaded and first.IsPlaying and first.TimePosition==0)
         assert(provider:GetAssetFetchStatus(bad)==Enum.AssetFetchStatus.Failure)
     "#).exec().unwrap();
-    super::super::step(&lua, &ctx, 0.).unwrap();
+    for _ in 0..300 {
+        super::super::step(&lua, &ctx, 0.).unwrap();
+        pump(&lua, &scheduler);
+        if lua.load("return good.IsLoaded").eval::<bool>().unwrap() { break; }
+        thread::sleep(Duration::from_millis(2));
+    }
     lua.load("assert(good.IsLoaded and good.IsPlaying)").exec().unwrap();
+    // Stopped, the failed Sounds hold no transport state; the bad asset was fetched once.
+    lua.load("for _, s in audio:GetChildren() do if s:IsA(\"Sound\") and s.SoundId == bad then s:Stop() end end").exec().unwrap();
+    super::super::step(&lua, &ctx, 0.).unwrap();
     assert_eq!(ensure_store(&lua).sounds.len(), 1);
 }
 
@@ -329,7 +338,7 @@ fn legacy_asset_duration_drives_loaded_played_and_ended() {
         s.Played:Connect(function() seen..="P" end)
         s.Ended:Connect(function() seen..="E" end)
         s:Play()
-        assert(not s.IsPlaying and not s.IsLoaded)
+        assert(s.IsPlaying and not s.IsLoaded)
         cancelled=Instance.new("Sound",audio)
         cancelled.SoundId=s.SoundId
         cancelled:Play()
@@ -349,13 +358,13 @@ fn legacy_asset_duration_drives_loaded_played_and_ended() {
         assert(s.IsLoaded and s.IsPlaying and s.TimeLength==1)
         assert(cancelled.IsLoaded and not cancelled.IsPlaying)
         assert(not replaced.IsLoaded and not replaced.IsPlaying and replaced.TimeLength==0)
-        assert(seen=="LP",seen)
+        assert(seen=="PL",seen)
     "#).exec().unwrap();
     super::super::step(&lua, &ctx, 1.1).unwrap();
     pump(&lua, &scheduler);
     lua.load(r#"
         assert(not s.IsPlaying and s.TimePosition==0 and s.TimeLength==1)
-        assert(seen=="LPE",seen)
+        assert(seen=="PLE",seen)
         assert(game:GetService("ContentProvider"):GetAssetFetchStatus(s.SoundId)==Enum.AssetFetchStatus.Success)
     "#).exec().unwrap();
 }
@@ -402,7 +411,11 @@ fn legacy_sound_loudness_tracks_real_audio_and_releases_samples() {
         sound:Play()
         sound.TimePosition=.25
     "#).exec().unwrap();
-    super::super::step(&lua, &ctx, 0.).unwrap();
+    for _ in 0..300 {
+        super::super::step(&lua, &ctx, 0.).unwrap();
+        if super::super::sound_loading::idle(&lua) { break; }
+        thread::sleep(Duration::from_millis(2));
+    }
     let baseline = super::super::sound_bytes(&lua);
     let mut level = 0.;
     for _ in 0..300 {

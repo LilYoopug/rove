@@ -27,6 +27,9 @@ function M.videoAvailable(uri)
 end
 function M.syncFrame(o)
     local cache=state(o)
+    -- Roblox's client loads a VideoFrame only in the DataModel; a loaded one
+    -- stays loaded when it leaves or is destroyed.
+    if not cache.length and not o:IsDescendantOf(game) then return false end
     local uri=o.Video
     local revision=read("video.revision",uri)
     local recording=state(game).videos
@@ -42,9 +45,11 @@ function M.syncFrame(o)
             cache.active=false
             if replaced then set(o,"TimePosition",0) end
         end
-        set(o,"Resolution",size or Vector2.zero)
-        set(o,"TimeLength",length or 0)
+        -- The client signals IsLoaded, Resolution, TimeLength; unloading
+        -- zeroes TimeLength without a signal.
         set(o,"IsLoaded",length~=nil)
+        set(o,"Resolution",size or Vector2.zero)
+        set(o,"TimeLength",length or 0,length==nil)
         if loaded then fire(o,"Loaded",uri) end
     end
     if not cache.length then return false end

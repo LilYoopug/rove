@@ -3465,6 +3465,7 @@ pub fn apply_delta_with_lua(
     )?;
     super::seats::after_delta(lua, ctx, actions, starting_sequence, seats)?;
     super::audio_wiring::publish(lua, ctx, wiring)?;
+    super::playback::sound_loading::received(lua, ctx, actions, starting_sequence)?;
     let result = refresh_derived_properties(lua);
     super::gc_pacing::note_removed(lua, destroyed_nodes.len());
     for id in &destroyed_nodes {
@@ -7632,6 +7633,7 @@ pub(crate) fn emit_property_changed_value(
     }
     if matches!(key, "Playing" | "Video" | "VideoContent")
         && ctx.borrow().nodes.class_name(id) == Some("VideoFrame")
+        && ctx.borrow().nodes.is_live(id)
     {
         super::engine_methods::sync_video_frame(lua, ctx, id)?;
     }
@@ -7705,6 +7707,8 @@ fn hierarchy_changed(
     super::collection_events::parent_changed(lua, ctx, id, old.clone(), new.clone())?;
     super::styling::parent_changed(lua, ctx, id, old.as_deref(), new.as_deref())?;
     super::seats::local_edit(lua, ctx, id, old.as_deref())?;
+    // Sounds entering or leaving the DataModel load or unload before Parent signals.
+    super::playback::sound_loading::moved(lua, ctx, id, old.as_deref())?;
     super::hierarchy_events::local_parent(lua, ctx, id, old, new)
 }
 
@@ -7717,6 +7721,9 @@ fn cleanup_received_destruction(lua: &Lua, ctx: &WorldRef, id: &str) {
 fn cleanup_destroyed_bindings(lua: &Lua, ctx: &WorldRef, id: &str, replaced: bool) {
     ctx.borrow().debris.forget(id);
     super::engine_methods::forget(lua,id);
+    if !replaced && ctx.borrow().nodes.class_name(id) == Some("Sound") {
+        super::playback::sound_loading::forget(lua, ctx, id);
+    }
     super::player_lifecycle::forget(lua, ctx, id);
     super::gui::forget_selection(lua, ctx, id);
     ctx.borrow_mut().pointer.forget(id);
@@ -8326,6 +8333,10 @@ fn set_property_value_watched(
         }
         if class.as_deref() == Some("Weld") && matches!(key, "Part0" | "Part1" | "Name") {
             super::seats::local_edit(lua, ctx, id, None)?;
+        }
+        if class.as_deref() == Some("Sound") && matches!(key, "SoundId" | "AudioContent") {
+            // The old asset unloads (and a held one loads) before SoundId signals.
+            super::playback::sound_loading::asset_written(lua, ctx, id, &value)?;
         }
         emit_property_changed(lua, ctx, id, key)?;
         derived_changed(lua, false)?;
@@ -10677,6 +10688,7 @@ pub(super) fn destroy_with_journal(lua: &Lua, ctx: &WorldRef, root_id: &str, jou
         };
         super::player_lifecycle::local_parent(lua, ctx, id, old_parent, None)?;
     }
+    super::playback::sound_loading::destroying(lua, ctx, &selected)?;
     hierarchy_events.publish(lua, ctx, 0)?;
     // Only script containers own threads ("script:<id>"); a subtree without one has
     // nothing to stop, and looking cost a pass over every live thread per Destroy.

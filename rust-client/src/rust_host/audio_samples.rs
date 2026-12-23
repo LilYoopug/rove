@@ -331,9 +331,49 @@ fn decode(bytes: Vec<u8>, demand: bool) -> Option<Loaded> {
     })
 }
 
-pub(super) enum LoadError {
+pub(in crate::rust_host::playback) enum LoadError {
     Busy,
     Unavailable,
+}
+
+/// The lengths of the sounds `uris` name, decoded on a worker that keeps no
+/// samples (a Sound loads its asset whether or not it plays): one message
+/// (index, length) per sound as it finishes. Two run at once at most, apart
+/// from the decoders playback waits on.
+pub(in crate::rust_host::playback) fn load_lengths(
+    lua: &Lua,
+    uris: Vec<String>,
+) -> Result<Receiver<(usize, Option<f64>)>, LoadError> {
+    static WORKERS: AtomicUsize = AtomicUsize::new(0);
+    struct Permit;
+    impl Drop for Permit {
+        fn drop(&mut self) {
+            WORKERS.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+    let backend = lua
+        .app_data_ref::<Arc<dyn AnimationBackend>>()
+        .map(|b| b.clone())
+        .ok_or(LoadError::Unavailable)?;
+    if uris.is_empty() || uris.iter().any(|uri| uri.is_empty() || uri.len() > 1024) {
+        return Err(LoadError::Unavailable);
+    }
+    WORKERS
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < 2).then_some(n + 1))
+        .map_err(|_| LoadError::Busy)?;
+    let permit = Permit;
+    let (tx, rx) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("rove-sound-length".into())
+        .spawn(move || {
+            let _permit = permit;
+            backend.content_bytes_each(&uris, &mut |index, bytes| {
+                let length = bytes.ok().and_then(|bytes| decode(bytes, false)).map(|loaded| loaded.duration);
+                let _ = tx.send((index, length));
+            });
+        })
+        .map_err(|_| LoadError::Unavailable)?;
+    Ok(rx)
 }
 pub(super) fn load(
     lua: &Lua,

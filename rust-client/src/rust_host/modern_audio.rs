@@ -17,7 +17,7 @@ mod filter;
 #[path = "audio_echo.rs"]
 mod echo;
 #[path = "audio_samples.rs"]
-mod audio_samples;
+pub(super) mod audio_samples;
 #[path = "speech_samples.rs"]
 mod speech;
 pub(in crate::rust_host) use speech::speech_clip;

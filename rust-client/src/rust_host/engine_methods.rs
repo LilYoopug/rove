@@ -280,7 +280,10 @@ pub(super) fn watch_generator(lua: &Lua, ctx: &WorldRef, id: &str) -> Result<()>
 pub(super) fn install(ctx: &WorldRef) {
     for key in ["IsLoaded", "TimeLength", "Resolution"] {
         world::register_class_keyed_getter(ctx, "VideoFrame", key, |lua, ctx, id, _| {
-            sync_video_frame(lua, ctx, id)?;
+            // A destroyed VideoFrame keeps the values it had (Roblox's client).
+            if ctx.borrow().nodes.is_live(id) {
+                sync_video_frame(lua, ctx, id)?;
+            }
             Ok(None)
         });
     }
@@ -1098,12 +1101,14 @@ fn library(lua: &Lua, ctx: &WorldRef, slot: &str, source: &str) -> Result<Table>
         signals::fire(lua, &ctx, &id, &key, args)
     })?;
     let owner = current.clone();
-    let set = lua.create_function(move |lua, (obj, key, value): (Value, String, Value)| {
+    let set = lua.create_function(move |lua, (obj, key, value, quiet): (Value, String, Value, Option<bool>)| {
         let (ctx, id) = owner(&obj)?;
         let value = values::to_json(lua, &value)?;
         if world::get_property(&ctx, &id, &key).ok().as_ref() != Some(&value) {
             world::set_engine_property(&ctx, &id, &key, value, None)?;
-            world::emit_property_changed(lua, &ctx, &id, &key)?;
+            if quiet != Some(true) {
+                world::emit_property_changed(lua, &ctx, &id, &key)?;
+            }
         }
         Ok(())
     })?;
