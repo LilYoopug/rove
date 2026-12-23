@@ -117,6 +117,29 @@ fn terrain_triangle_keeps_slopes_and_clips_outside_edges() {
     }
 }
 
+#[test]
+fn an_infinite_walk_speed_walks_at_the_simulation_limit() {
+    // `Humanoid.WalkSpeed = math.huge` is stored as written (real 0.751 client); the
+    // local walk then runs at its 10000 cap, as the live simulation does, not at 16.
+    let snapshot = serde_json::json!({
+        "version": 1,
+        "sequence": 0,
+        "services": {"Workspace": "ws"},
+        "nodes": [
+            {"id":"game","class_name":"DataModel","name":"game"},
+            {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game"},
+            {"id":"hum","class_name":"Humanoid","name":"Humanoid","parent":"ws",
+             "properties":{"WalkSpeed":{"$number":"inf"}}},
+            {"id":"slow","class_name":"Humanoid","name":"Humanoid","parent":"ws",
+             "properties":{"WalkSpeed":24.0}}
+        ]
+    });
+    let world = world::World::from_snapshot(&snapshot, None).unwrap();
+    let ctx = std::rc::Rc::new(std::cell::RefCell::new(world));
+    assert_eq!(Settings::read(&ctx, "hum", 8, 196.2).params.walk_speed, 10_000.);
+    assert_eq!(Settings::read(&ctx, "slow", 8, 196.2).params.walk_speed, 24.);
+}
+
 // Transform the query into the member's local frame. Only transform
 // candidate faces back; the same cached mesh serves all riders and poses.
 pub(super) fn moving_shapes(
@@ -577,7 +600,12 @@ impl Settings {
                 .filter(|n| n.is_finite())
                 .or_else(|| read_number(ctx, hid, key))
         };
-        let speed = number("WalkSpeed")
+        // A script may store math.huge (real 0.751 client); the walk runs at most 10000,
+        // as the live simulation does.
+        let speed = prop("WalkSpeed")
+            .and_then(parse_number_json)
+            .or_else(|| read_number_allow_inf(ctx, hid, "WalkSpeed"))
+            .filter(|n| !n.is_nan())
             .unwrap_or(DEFAULT_WALK_SPEED)
             .clamp(0., 10_000.);
         let angle = number("MaxSlopeAngle").unwrap_or(motion::DEFAULT_MAX_SLOPE_ANGLE);

@@ -57,7 +57,8 @@ pub(crate) enum Rule {
     /// (NaN, which no bound catches, becomes 0). `SmoothingAngle = 7.5` reads 7.
     WholeClamped { lo: f64, hi: f64 },
     /// A float property that stores an int32, then clamps it: GUI TextSize (NaN gives
-    /// 0 and so 1, 1e300 gives 2147483647 and so 100).
+    /// 0 and so 1, 1e300 gives 2147483647 and so 100). The number is a float32 first:
+    /// 99.99999999 reads 100 (real 0.751 client, 23 Dec 2026).
     IntClamped { lo: i64, hi: i64 },
     /// An int property whose negative values fail with this message (%C is the class,
     /// %P the property).
@@ -69,6 +70,9 @@ pub(crate) enum Rule {
     /// A float held to lo..=the current value of another property (Health under
     /// MaxHealth, the minimum zoom under the maximum); NaN is stored.
     UpTo { lo: f64, hi: &'static str },
+    /// A float held to lo..=hi and then to at least the current value of another
+    /// property (the maximum zoom over the minimum); NaN is stored.
+    AtLeast { lo: f64, hi: f64, floor: &'static str },
     /// TextBox CursorPosition and SelectionStart: -1, or 1..=the text's length + 1.
     Cursor,
 }
@@ -103,6 +107,18 @@ static SPECIAL: &[(&str, &str, Rule)] = &[
     ("Humanoid", "Health", Rule::UpTo { lo: 0.0, hi: "MaxHealth" }),
     ("Player", "CameraMinZoomDistance", Rule::UpTo { lo: 0.5, hi: "CameraMaxZoomDistance" }),
     ("StarterPlayer", "CameraMinZoomDistance", Rule::UpTo { lo: 0.5, hi: "CameraMaxZoomDistance" }),
+    // Real 0.751 client (23 Dec 2026): with the minimum at 10, a maximum of 5 reads 10;
+    // with it at 2, a maximum of 1 reads 2.
+    (
+        "Player",
+        "CameraMaxZoomDistance",
+        Rule::AtLeast { lo: 0.5, hi: 100000.0, floor: "CameraMinZoomDistance" },
+    ),
+    (
+        "StarterPlayer",
+        "CameraMaxZoomDistance",
+        Rule::AtLeast { lo: 0.5, hi: 100000.0, floor: "CameraMinZoomDistance" },
+    ),
     ("TextBox", "CursorPosition", Rule::Cursor),
     ("TextBox", "SelectionStart", Rule::Cursor),
     // The real client stores a first NaN and keeps the value on a second one; only
@@ -404,7 +420,6 @@ static MEASURED: &[(&str, &str, Rule)] = &[
     ("Path2D", "Thickness", f(0.0, 100.0, Out::Clamp, Out::Clamp, Inf::Bounds, Nan::Store)),
     ("PathfindingService", "EmptyCutoff", Rule::Ignore),
     ("PitchShiftSoundEffect", "Octave", f(f64::NEG_INFINITY, f64::INFINITY, Out::Clamp, Out::Clamp, Inf::Bounds, Nan::Keep)),
-    ("Player", "CameraMaxZoomDistance", f(0.5, 100000.0, Out::Clamp, Out::Clamp, Inf::Bounds, Nan::Store)),
     ("Player", "HealthDisplayDistance", f(0.0, f64::INFINITY, Out::Clamp, Out::Clamp, Inf::Bounds, Nan::Lo)),
     ("Player", "NameDisplayDistance", f(0.0, f64::INFINITY, Out::Clamp, Out::Clamp, Inf::Bounds, Nan::Lo)),
     ("PointLight", "Range", f(0.0, 120.0, Out::Clamp, Out::Clamp, Inf::Bounds, Nan::Store)),
@@ -469,7 +484,6 @@ static MEASURED: &[(&str, &str, Rule)] = &[
     ("SpringConstraint", "Radius", f(0.0, f64::INFINITY, Out::Clamp, Out::Clamp, Inf::Bounds, Nan::Lo)),
     ("SpringConstraint", "Stiffness", f(0.0, f64::INFINITY, Out::Clamp, Out::Clamp, Inf::Bounds, Nan::Lo)),
     ("SpringConstraint", "Thickness", f(0.0, f64::INFINITY, Out::Clamp, Out::Clamp, Inf::Bounds, Nan::Lo)),
-    ("StarterPlayer", "CameraMaxZoomDistance", f(0.5, 100000.0, Out::Clamp, Out::Clamp, Inf::Bounds, Nan::Store)),
     ("StarterPlayer", "HealthDisplayDistance", f(0.0, f64::INFINITY, Out::Clamp, Out::Clamp, Inf::Bounds, Nan::Lo)),
     ("StarterPlayer", "NameDisplayDistance", f(0.0, f64::INFINITY, Out::Clamp, Out::Clamp, Inf::Bounds, Nan::Lo)),
     ("SurfaceAppearance", "EmissiveStrength", f(0.0, f64::INFINITY, Out::Clamp, Out::Clamp, Inf::Bounds, Nan::Store)),
@@ -570,6 +584,22 @@ pub(crate) fn rule(class: &str, key: &str) -> Option<Rule> {
     super::world::class_chain(class)
         .iter()
         .find_map(|ancestor| rules.get(&(ancestor.as_str(), key)).copied())
+}
+
+/// `Lighting.ClockTime = hours` as the real 0.751 client stores it (23 Dec 2026): the
+/// hours become a float32, outside 0..24 they are 0, and the time keeps the whole
+/// seconds of that float32 times 3600 (multiplied as a float32). It reads back as a
+/// float32 of those seconds. 23.99999 reads 23.999721527099609, 0.0024999999441206455
+/// (9 s) reads itself, 23.9999999 (24 as a float32) reads 0, and of every 13th second
+/// of the day, read and written back, 268 come back one second earlier (117 s reads
+/// 116 s), as there.
+pub(crate) fn clock_time(number: f64) -> f64 {
+    let hours = number as f32;
+    if !(0.0..24.0).contains(&hours) {
+        return 0.0;
+    }
+    let seconds = (hours * 3600.0).floor();
+    (seconds / 3600.0) as f64
 }
 
 /// A number's conversion to the property's declared type.
@@ -688,7 +718,7 @@ pub(crate) fn apply_rule(
             };
             Outcome::Store(bounded as i32 as f64)
         }
-        Rule::IntClamped { lo, hi } => Outcome::Store(((number as i32) as i64).clamp(lo, hi) as f64),
+        Rule::IntClamped { lo, hi } => Outcome::Store(((number as f32 as i32) as i64).clamp(lo, hi) as f64),
         Rule::NonNegative(text) => {
             if converted < 0.0 {
                 Outcome::Fail(message(text, class, key))
@@ -703,13 +733,7 @@ pub(crate) fn apply_rule(
                 Outcome::Store(converted)
             }
         }
-        Rule::ClockTime => {
-            // 23.99999 reads 23.999721527099609: whole seconds, as float32 hours.
-            if !(0.0..24.0).contains(&number) {
-                return Outcome::Store(0.0);
-            }
-            Outcome::Store(((number * 3600.0).floor() / 3600.0) as f32 as f64)
-        }
+        Rule::ClockTime => Outcome::Store(clock_time(number)),
         Rule::UpTo { lo, hi } => {
             if number.is_nan() {
                 return Outcome::Store(f64::NAN);
@@ -722,6 +746,15 @@ pub(crate) fn apply_rule(
             } else {
                 converted
             })
+        }
+        Rule::AtLeast { lo, hi, floor } => {
+            if number.is_nan() {
+                return Outcome::Store(f64::NAN);
+            }
+            let bounded = converted.clamp(lo, hi);
+            // A NaN or unreadable floor bounds nothing (`f64::max` keeps the number).
+            let floor = read(floor).and_then(|v| v.as_f64()).unwrap_or(f64::NEG_INFINITY);
+            Outcome::Store(bounded.max(floor))
         }
         Rule::Cursor => {
             let value = converted as i64;
@@ -1116,20 +1149,17 @@ pub(crate) fn string(class: &str, key: &str, text: &str) -> Option<Option<String
     if key == "CollisionGroup" && text.is_empty() && is_a(class, "BasePart") {
         return Some(None);
     }
-    // A HumanoidDescription's accessory list keeps only its ids, as numbers: "12, 34"
-    // reads "12,34", "12,abc" "12", "1,,2" "1,2", "+4" "4", "007" "7", "-3" and
-    // "RoveWR" "" (real 0.751 client, 23 Dec 2026).
+    // A HumanoidDescription's accessory list keeps only its positive ids, each read as
+    // `strtoll` reads it (the leading whole number, saturating): "12, 34" reads
+    // "12,34", "12,abc" "12", "1,,2" "1,2", "+4" "4", "007" "7", "1.5" "1", "12 34"
+    // "12", "99999999999999999999" "9223372036854775807", and "-3", "0x10" and "RoveWR"
+    // "" (real 0.751 client, 23 Dec 2026).
     if ACCESSORY_LISTS.contains(&key) && is_a(class, "HumanoidDescription") {
         let ids: Vec<String> = text
             .split(',')
-            .filter_map(|id| {
-                let id = id.trim();
-                let digits = id.strip_prefix('+').unwrap_or(id);
-                if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-                    return None;
-                }
-                digits.parse::<u64>().ok().map(|n| n.to_string())
-            })
+            .map(leading_int64)
+            .filter(|&id| id > 0)
+            .map(|id| id.to_string())
             .collect();
         let ids = ids.join(",");
         return (ids != text).then_some(Some(ids));
@@ -1139,19 +1169,51 @@ pub(crate) fn string(class: &str, key: &str, text: &str) -> Option<Option<String
         let lower = text.to_ascii_lowercase();
         return (lower != text).then_some(Some(lower));
     }
-    // A Decal's or Texture's maps take the asset URL as rbxassetid, whatever follows
-    // "id=" ("http://www.roblox.com/asset/?id=54321" reads "rbxassetid://54321",
-    // "...asset?id=12x" "rbxassetid://12x"; with nothing after it, the URL stays).
+    // A Decal's or Texture's maps take a roblox.com asset URL as rbxassetid.
     if matches!(key, "ColorMap" | "MetalnessMap" | "NormalMap" | "RoughnessMap" | "Texture")
         && is_a(class, "FaceInstance")
     {
-        let id = ["http://", "https://"]
-            .iter()
-            .filter_map(|scheme| text.strip_prefix(scheme))
-            .filter_map(|rest| rest.strip_prefix("www.roblox.com/asset"))
-            .find_map(|rest| rest.strip_prefix("/?id=").or_else(|| rest.strip_prefix("?id=")))
-            .filter(|id| !id.is_empty())?;
+        let id = asset_url_id(text)?;
         return Some(Some(format!("rbxassetid://{id}")));
     }
     None
+}
+
+/// The asset id a real 0.751 client finds in a URL written to a Decal's texture (23 Dec
+/// 2026): only for an "http://" or "https://" URL (that case), whatever its host and
+/// path, the text after its first "id=" (any case, also inside "assetversionid=") up to
+/// the next '&'. "http://www.roblox.com/asset/?id=54321", "...asset?id=7",
+/// "https://assetdelivery.roblox.com/v1/asset/?id=5", "...asset/?ID=5",
+/// "...?version=1&id=5", "...asset/?assetversionid=5", "http://evilroblox.com/asset/?id=5",
+/// "http://www.roblox.com/library/?id=5" and "...?id=123&x=1" give 54321, 7, 5, 5, 5, 5,
+/// 5, 5 and 123, "...?id=12x" 12x and "...?id=5#x" 5#x; "...?id=" and "...?id=&id=6"
+/// (an empty first id), "HTTP://WWW.ROBLOX.COM/asset/?id=5", "Http://..." and
+/// "www.roblox.com/asset/?id=5" none.
+fn asset_url_id(text: &str) -> Option<&str> {
+    if !text.starts_with("http://") && !text.starts_with("https://") {
+        return None;
+    }
+    let at = text.to_ascii_lowercase().find("id=")? + "id=".len();
+    let id = text[at..].split('&').next().unwrap_or_default();
+    (!id.is_empty()).then_some(id)
+}
+
+/// `strtoll(text, NULL, 10)`: leading C whitespace, a sign, then the digits up to the
+/// first other character; no digits is 0 and out-of-range values saturate.
+fn leading_int64(text: &str) -> i64 {
+    let text = text.trim_start_matches([' ', '\t', '\n', '\x0b', '\x0c', '\r']);
+    let (negative, digits) = match text.as_bytes().first() {
+        Some(b'-') => (true, &text[1..]),
+        Some(b'+') => (false, &text[1..]),
+        _ => (false, text),
+    };
+    let mut value: i64 = 0;
+    for digit in digits.bytes().take_while(u8::is_ascii_digit).map(|b| i64::from(b - b'0')) {
+        let next = value.checked_mul(10).and_then(|v| if negative { v.checked_sub(digit) } else { v.checked_add(digit) });
+        match next {
+            Some(next) => value = next,
+            None => return if negative { i64::MIN } else { i64::MAX },
+        }
+    }
+    value
 }

@@ -6,6 +6,11 @@ use serde_json::json;
 use std::{cell::RefCell, rc::Rc};
 
 fn setup() -> (Lua, world::WorldRef) {
+    let (lua, ctx, _sched) = setup_with_scheduler();
+    (lua, ctx)
+}
+
+fn setup_with_scheduler() -> (Lua, world::WorldRef, scheduler::SchedulerRef) {
     let snapshot = json!({
         "version": 1,
         "sequence": 0,
@@ -24,7 +29,7 @@ fn setup() -> (Lua, world::WorldRef) {
     let ctx = Rc::new(RefCell::new(world::World::from_snapshot(&snapshot, None).unwrap()));
     crate::rust_host::install_bindings(&lua, &ctx).unwrap();
     frame_phases::install_world(&ctx);
-    (lua, ctx)
+    (lua, ctx, sched)
 }
 
 /// Runs `body` (which returns one string) and gives that string. `fmt(v)` prints a
@@ -330,4 +335,193 @@ fn rules_checked_in_the_last_real_client_probe() {
     "#,
     );
     assert_eq!(out, "9 10 5 5 -5 5");
+}
+
+#[test]
+fn clock_time_is_a_float32_of_whole_seconds_counted_in_float32() {
+    // Real 0.751 client, 23 Dec 2026 (place 192800).
+    let seconds = |hours: f64| (write_rules::clock_time(hours) * 3600.0).round() as i64;
+    assert_eq!(write_rules::clock_time(0.0024999999441206455), 0.0024999999441206455);
+    assert_eq!(seconds(6.1), 21960);
+    assert_eq!(seconds(12.0 + 1.0 / 3600.0), 43201);
+    assert_eq!(seconds(13.999999), 50399);
+    assert_eq!(write_rules::clock_time(23.99999), 23.999721527099609);
+    assert_eq!(write_rules::clock_time(23.9999999), 0.0, "24 as a float32");
+    assert_eq!(write_rules::clock_time(-0.5), 0.0);
+    assert_eq!(write_rules::clock_time(f64::NAN), 0.0);
+    // Every 13th second of the day, read (a float32) and written back: 268 come back a
+    // second earlier there, the first 117 s, 234 s and 247 s.
+    let drifted: Vec<i64> = (0..86_400i64)
+        .step_by(13)
+        .filter(|&k| seconds((k as f64 / 3600.0) as f32 as f64) != k)
+        .collect();
+    assert_eq!(drifted.len(), 268);
+    assert_eq!(&drifted[..3], &[117, 234, 247]);
+
+    let out = eval(
+        r#"
+        local L = game:GetService("Lighting")
+        local r = {}
+        L.TimeOfDay = "11:59:00"; table.insert(r, string.format("%.17g", L.ClockTime))
+        L.TimeOfDay = "00:00:09"
+        local c = L.ClockTime
+        L.ClockTime = c; table.insert(r, string.format("%.17g", L.ClockTime) .. " " .. L.TimeOfDay)
+        L.ClockTime = 0.0024999999441206455; table.insert(r, L.TimeOfDay)
+        L.ClockTime = 23.9999999; table.insert(r, L.TimeOfDay)
+        L:SetMinutesAfterMidnight(719.5)
+        table.insert(r, string.format("%.17g", L.ClockTime) .. " " .. L.TimeOfDay)
+        local fails = 0
+        for k = 0, 86399, 13 do
+            L.TimeOfDay = string.format("%02d:%02d:%02d", k // 3600, (k // 60) % 60, k % 60)
+            local before = L.TimeOfDay
+            L.ClockTime = L.ClockTime
+            if L.TimeOfDay ~= before then fails += 1 end
+        end
+        table.insert(r, tostring(fails))
+        return table.concat(r, "|")
+    "#,
+    );
+    assert_eq!(
+        out,
+        "11.983333587646484|0.0024999999441206455 00:00:09|00:00:09|00:00:00\
+         |11.991666793823242 11:59:30|268"
+    );
+}
+
+#[test]
+fn maximum_zoom_stays_at_or_above_the_minimum() {
+    // Real 0.751 client, 23 Dec 2026: "10/10 10/10 2/2" for StarterPlayer and the player.
+    let out = eval(
+        r#"
+        local r = {}
+        for _, sp in {game:GetService("StarterPlayer"), Instance.new("Player")} do
+            sp.CameraMaxZoomDistance = 10
+            sp.CameraMinZoomDistance = 20
+            table.insert(r, sp.CameraMinZoomDistance .. "/" .. sp.CameraMaxZoomDistance)
+            sp.CameraMaxZoomDistance = 5
+            table.insert(r, sp.CameraMinZoomDistance .. "/" .. sp.CameraMaxZoomDistance)
+            sp.CameraMinZoomDistance = 2
+            sp.CameraMaxZoomDistance = 1
+            table.insert(r, sp.CameraMinZoomDistance .. "/" .. sp.CameraMaxZoomDistance)
+            sp.CameraMaxZoomDistance = 1e6
+            table.insert(r, tostring(sp.CameraMaxZoomDistance))
+            sp.CameraMaxZoomDistance = 0/0
+            table.insert(r, tostring(sp.CameraMaxZoomDistance ~= sp.CameraMaxZoomDistance))
+        end
+        return table.concat(r, " ")
+    "#,
+    );
+    assert_eq!(out, "10/10 10/10 2/2 100000 true 10/10 10/10 2/2 100000 true");
+}
+
+#[test]
+fn text_size_is_a_float32_before_it_is_an_int() {
+    // Real 0.751 client, 23 Dec 2026: "100 1 100 2 8 50 7".
+    let out = eval(
+        r#"
+        local t = Instance.new("TextLabel")
+        local r = {}
+        for _, v in {99.99999999, 0.99999999, 100.5, 1.9999999999, 7.99999999, 50.5, 7.9} do
+            t.TextSize = v
+            table.insert(r, tostring(t.TextSize))
+        end
+        return table.concat(r, " ")
+    "#,
+    );
+    assert_eq!(out, "100 1 100 2 8 50 7");
+}
+
+#[test]
+fn accessory_ids_and_decal_urls_follow_the_review_probes() {
+    // Real 0.751 client, 23 Dec 2026 (place 192800).
+    let accessory = |text: &str| write_rules::string("HumanoidDescription", "HatAccessory", text);
+    let ids = |text: &str| Some(Some(text.to_owned()));
+    let max = ids("9223372036854775807");
+    assert_eq!(accessory("99999999999999999999"), max);
+    assert_eq!(accessory("18446744073709551615"), max);
+    assert_eq!(accessory("9223372036854775808"), max);
+    assert_eq!(accessory("9223372036854775807"), None);
+    assert_eq!(accessory("1.5"), ids("1"));
+    assert_eq!(accessory("1e5"), ids("1"));
+    assert_eq!(accessory("12 34"), ids("12"));
+    assert_eq!(accessory("12abc,34"), ids("12,34"));
+    assert_eq!(accessory(" 7"), ids("7"));
+    assert_eq!(accessory("7 "), ids("7"));
+    assert_eq!(accessory("\t8"), ids("8"));
+    assert_eq!(accessory(" +9"), ids("9"));
+    assert_eq!(accessory("5,0,6"), ids("5,6"));
+    for dropped in ["0", "00", "-0", "+-5", "0x10", "RoveWR"] {
+        assert_eq!(accessory(dropped), ids(""), "{dropped}");
+    }
+    assert_eq!(accessory(""), None);
+    let texture = |text: &str| write_rules::string("Decal", "Texture", text);
+    let id = |n: &str| Some(Some(format!("rbxassetid://{n}")));
+    assert_eq!(texture("http://www.roblox.com/asset/?id=123&x=1"), id("123"));
+    assert_eq!(texture("http://roblox.com/asset/?id=5"), id("5"));
+    assert_eq!(texture("https://assetdelivery.roblox.com/v1/asset/?id=5"), id("5"));
+    assert_eq!(texture("http://www.roblox.com/asset/?ID=5"), id("5"));
+    assert_eq!(texture("http://www.roblox.com/asset/?version=1&id=5"), id("5"));
+    assert_eq!(texture("http://www.roblox.com/asset/?assetversionid=5"), id("5"));
+    assert_eq!(texture("http://evilroblox.com/asset/?id=5"), id("5"));
+    assert_eq!(texture("http://roblox.com.evil.net/asset/?id=5"), id("5"));
+    assert_eq!(texture("http://www.roblox.com/library/?id=5"), id("5"));
+    assert_eq!(texture("http://WWW.ROBLOX.COM/asset/?id=5"), id("5"));
+    assert_eq!(texture("http://www.roblox.com/Asset/?id=5"), id("5"));
+    assert_eq!(texture("http://www.roblox.com/asset/?id=5#x"), id("5#x"));
+    assert_eq!(texture("http://www.roblox.com/asset/?id=&id=6"), None);
+    assert_eq!(texture("HTTP://WWW.ROBLOX.COM/asset/?id=5"), None);
+    assert_eq!(texture("Http://www.roblox.com/asset/?id=5"), None);
+    assert_eq!(texture("www.roblox.com/asset/?id=5"), None);
+    assert_eq!(texture("rbxasset://textures/x.png"), None);
+    // Other content properties keep the URL (in the write sweep only Decal and Texture
+    // maps took it as rbxassetid).
+    assert_eq!(write_rules::string("ImageLabel", "Image", "http://roblox.com/asset/?id=5"), None);
+}
+
+#[test]
+fn take_damage_works_on_infinite_and_nan_health() {
+    // Real 0.751 client, 23 Dec 2026, a new Humanoid: "60 | inf 60 | inf | nan | nan".
+    let out = eval(
+        r#"
+        local h = Instance.new("Humanoid")
+        local r = {}
+        h.Health = 50; h:TakeDamage(-10); table.insert(r, tostring(h.Health))
+        h.MaxHealth = math.huge; h.Health = 50; h:TakeDamage(-10)
+        table.insert(r, tostring(h.MaxHealth) .. " " .. tostring(h.Health))
+        h.Health = math.huge; h:TakeDamage(10); table.insert(r, tostring(h.Health))
+        local function f(n) return if n ~= n then "nan" else tostring(n) end
+        h.Health = 0/0; h:TakeDamage(10); table.insert(r, f(h.Health))
+        h:TakeDamage(-10); table.insert(r, f(h.Health))
+        -- Float32 arithmetic (real: TakeDamage(0.1) at 100 reads 99.900001525878906);
+        -- a heal is the same subtraction.
+        h.MaxHealth = 100; h.Health = 100; h:TakeDamage(0.1)
+        table.insert(r, string.format("%.17g", h.Health))
+        h.Health = 50; h:TakeDamage(-0.3); table.insert(r, string.format("%.17g", h.Health))
+        return table.concat(r, " | ")
+    "#,
+    );
+    assert_eq!(out, "60 | inf 60 | inf | nan | nan | 99.900001525878906 | 50.299999237060547");
+}
+
+#[test]
+fn respawn_time_fires_changed_only_when_the_stored_number_changes() {
+    // An infinity written again is no change; NaN over a number is one.
+    let (lua, _ctx, sched) = setup_with_scheduler();
+    lua.load(
+        r#"
+        local players = game:GetService("Players")
+        fired = 0
+        players:GetPropertyChangedSignal("RespawnTime"):Connect(function() fired += 1 end)
+        players.RespawnTime = math.huge
+        players.RespawnTime = math.huge
+        players.RespawnTime = math.huge
+        players.RespawnTime = 3
+        players.RespawnTime = 0/0
+    "#,
+    )
+    .exec()
+    .unwrap();
+    let report = scheduler::step(&lua, &sched, std::time::Instant::now(), std::time::Duration::from_millis(100));
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(lua.load("return fired").eval::<i64>().unwrap(), 3);
 }

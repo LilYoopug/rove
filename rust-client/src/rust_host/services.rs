@@ -2222,13 +2222,20 @@ fn players_property_setter(
                     ))
                 }
             };
+            // A stored infinity or NaN is tagged: read it back as one, so writing it
+            // again does not fire Changed and writing NaN over a number does.
             let prev = world::get_property(ctx, id, "RespawnTime")
                 .ok()
-                .and_then(|v| v.as_f64())
+                .and_then(|v| values::json_number(&v).ok())
                 .unwrap_or(5.0);
             let stored = values::to_json(lua, &Value::Number(secs))?;
             world::set_engine_property(ctx, id, "RespawnTime", stored, None)?;
-            if (prev - secs).abs() > f64::EPSILON
+            let changed = if prev.is_finite() && secs.is_finite() {
+                (prev - secs).abs() > f64::EPSILON
+            } else {
+                !(prev == secs || (prev.is_nan() && secs.is_nan()))
+            };
+            if changed
                 && lua.app_data_ref::<super::signals::SignalHubRef>().is_some()
             {
                 world::emit_property_changed_direct(lua, ctx, id, "RespawnTime")?;
@@ -8827,9 +8834,12 @@ fn lighting_property_getter(
         return Ok(None);
     }
     match key {
+        // A float32, as for any float property (real 0.751 client, 23 Dec 2026:
+        // TimeOfDay "11:59:00" reads ClockTime 11.983333587646484), so a script that
+        // writes back what it read keeps the time (`write_rules::clock_time`).
         "ClockTime" => {
             let mins = lighting_effective_minutes(ctx, id);
-            Ok(Some(Value::Number(mins / 60.0)))
+            Ok(Some(Value::Number((mins / 60.0) as f32 as f64)))
         }
         "TimeOfDay" => {
             let mins = lighting_effective_minutes(ctx, id);

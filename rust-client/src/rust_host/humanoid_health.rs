@@ -262,8 +262,9 @@ fn neck_owner(ctx: &WorldRef, joint: &str) -> Option<String> {
     {
         return None;
     }
-    (known(ctx, &h, "Health").ok()? > 0.
-        && world::get_property(ctx, &h, "RequiresNeck").ok() != Some(Json::Bool(false)))
+    // A script's Health = math.huge (with MaxHealth math.huge) still dies here.
+    let health = world::get_property(ctx, &h, "Health").ok().and_then(|v| values::json_number(&v).ok())?;
+    (health > 0. && world::get_property(ctx, &h, "RequiresNeck").ok() != Some(Json::Bool(false)))
     .then_some(h)
 }
 
@@ -528,19 +529,30 @@ fn take_damage(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::R
     if protected(ctx, id) {
         return Ok(MultiValue::new());
     }
-    let health = known(ctx, id, "Health")?;
+    // A script may have stored an infinite or NaN Health or MaxHealth, and damage
+    // keeps working on them (real 0.751 client, 23 Dec 2026: with MaxHealth
+    // math.huge, TakeDamage(-10) takes 50 to 60; an infinite Health stays infinite
+    // and a NaN one NaN).
+    let stored = |key: &str, nan: bool| {
+        world::get_property(ctx, id, key)
+            .ok()
+            .and_then(|value| values::json_number(&value).ok())
+            .filter(|value| nan || !value.is_nan())
+            .ok_or_else(|| err(format!("{key} is not a known health value")))
+    };
+    let health = stored("Health", true)?;
     if health <= 0. {
         return Ok(MultiValue::new());
     }
-    let next = if amount >= 0. {
-        (health - amount).max(0.)
+    // Health is a float32, and so are the damage and the difference (real 0.751 client,
+    // 23 Dec 2026: TakeDamage(0.1) at 100 reads 99.900001525878906).
+    let next = (health as f32 - amount as f32) as f64;
+    let next = if next.is_nan() {
+        next
+    } else if amount >= 0. {
+        next.max(0.)
     } else {
-        let max = known(ctx, id, "MaxHealth")?.max(0.);
-        if -amount >= max - health {
-            max
-        } else {
-            health - amount
-        }
+        next.min(stored("MaxHealth", false)?.max(0.))
     };
     set_humanoid_health(lua, ctx, id, "Health", Value::Number(next))?;
     Ok(MultiValue::new())
