@@ -2687,7 +2687,7 @@ fn http_method(
             }
             let mut out = String::new();
             let mut seen = Vec::new();
-            roblox_json_encode(&values[0], &mut out, &mut seen)?;
+            roblox_json_encode(lua, &values[0], &mut out, &mut seen)?;
             result.push_back(Value::String(lua.create_string(out)?));
         }
         "JSONDecode" => {
@@ -2874,7 +2874,7 @@ fn test_service(
 /// HttpService:JSONEncode as Roblox writes it: JavaScript number text (no
 /// "+" in exponents), NaN/inf and buffers as tagged objects, other userdata
 /// as null, arrays when [1] is present, integer-truncated number keys.
-fn roblox_json_encode(value: &Value, out: &mut String, seen: &mut Vec<*const std::ffi::c_void>) -> mlua::Result<()> {
+fn roblox_json_encode(lua: &Lua, value: &Value, out: &mut String, seen: &mut Vec<*const std::ffi::c_void>) -> mlua::Result<()> {
     use std::fmt::Write as _;
     match value {
         Value::Nil => out.push_str("null"),
@@ -2908,7 +2908,7 @@ fn roblox_json_encode(value: &Value, out: &mut String, seen: &mut Vec<*const std
                     if i > 1 {
                         out.push(',');
                     }
-                    roblox_json_encode(&t.raw_get::<Value>(i)?, out, seen)?;
+                    roblox_json_encode(lua, &t.raw_get::<Value>(i)?, out, seen)?;
                 }
                 out.push(']');
             } else {
@@ -2921,6 +2921,21 @@ fn roblox_json_encode(value: &Value, out: &mut String, seen: &mut Vec<*const std
                         Value::Number(n) => format!("{}", n.trunc() as i64),
                         Value::Boolean(_) => {
                             return Err(mlua::Error::RuntimeError("Invalid table key type used".into()))
+                        }
+                        // A real 0.751 client names a table key "<Table> (" ..
+                        // tostring(key) .. ")": {[{}] = 1} encodes as
+                        // {"<Table> (table: 0x...)":1} (read on a real 0.751
+                        // client, 23 Dec 2026).
+                        Value::Table(table) => {
+                            // Luau's own luaL_tolstring ("table: 0x..." with
+                            // the VM's encoded pointer), not a script's tostring.
+                            let text = unsafe {
+                                lua.exec_raw::<mlua::LuaString>(table.clone(), |state| {
+                                    mlua::ffi::luaL_tolstring_(state, -1, std::ptr::null_mut());
+                                    mlua::ffi::lua_remove(state, -2);
+                                })?
+                            };
+                            format!("<Table> ({})", text.to_string_lossy())
                         }
                         _ => continue,
                     };
@@ -2937,7 +2952,7 @@ fn roblox_json_encode(value: &Value, out: &mut String, seen: &mut Vec<*const std
                         }
                         out.push_str(&serde_json::to_string(k).map_err(mlua::Error::external)?);
                         out.push(':');
-                        roblox_json_encode(v, out, seen)?;
+                        roblox_json_encode(lua, v, out, seen)?;
                     }
                     out.push('}');
                 }
@@ -6366,6 +6381,31 @@ method_wrapper!(
     "GetInstanceRemovedSignal"
 );
 method_wrapper!(instance_add_tag, instance_tag_method, "AddTag");
+
+fn instance_get_debug_id(lua: &Lua, ctx: &WorldRef, id: &str, _args: MultiValue) -> mlua::Result<MultiValue> {
+    const KEY: &str = "Rove.DebugIds";
+    let ids: mlua::Table = match lua.named_registry_value::<Option<mlua::Table>>(KEY)? {
+        Some(table) => table,
+        None => {
+            let table = lua.create_table()?;
+            lua.set_named_registry_value(KEY, &table)?;
+            table
+        }
+    };
+    let number = match ids.raw_get::<Option<i64>>(id)? {
+        Some(number) => number,
+        None => {
+            let seen = ctx.borrow().node_order_len() as i64;
+            let next = ids.raw_get::<Option<i64>>("\0next")?.unwrap_or(0).max(seen + 1);
+            ids.raw_set("\0next", next + 1)?;
+            ids.raw_set(id, next)?;
+            next
+        }
+    };
+    let mut out = MultiValue::new();
+    out.push_back(Value::String(lua.create_string(format!("0_{number}"))?));
+    Ok(out)
+}
 method_wrapper!(instance_remove_tag, instance_tag_method, "RemoveTag");
 method_wrapper!(instance_has_tag, instance_tag_method, "HasTag");
 method_wrapper!(instance_get_tags, instance_tag_method, "GetTags");
@@ -10047,6 +10087,14 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     ] {
         world::register_method(ctx, "Instance", name, method);
     }
+    // GetDebugId (plugin security, checked by the method dispatch) answers
+    // "<scope>_<number>" on a real 0.751 client: "0_160472" at identity 8
+    // (read on a real 0.751 client, 23 Dec 2026). The number is the
+    // instance's own, fixed for the session; here it is handed out on first
+    // ask, increasing and never below the instances the world has seen.
+    for name in ["GetDebugId", "getDebugId"] {
+        world::register_method(ctx, "Instance", name, instance_get_debug_id);
+    }
     world::register_method(ctx, "Debris", "AddItem", debris_add_item);
     world::register_method(ctx, "Debris", "addItem", debris_add_item);
     world::register_method(ctx, "StatsItem", "GetValue", stats_get_value);
@@ -10134,7 +10182,10 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     )?;
     for (name, class) in [
         ("settings", "GlobalSettings"),
-        ("PluginManager", "PluginManager"),
+        // A real 0.751 client's PluginManager() is a PluginManagerInterface
+        // (tostring reads "PluginManagerInterface"; read on a real 0.751
+        // client, 23 Dec 2026).
+        ("PluginManager", "PluginManagerInterface"),
     ] {
         let weak = Rc::downgrade(ctx);
         lua.globals().set(
@@ -10178,12 +10229,14 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
             Err(mlua::Error::RuntimeError(unavailable.into()))
         });
     }
-    for name in ["CreatePlugin", "ExportPlace", "ExportSelection"] {
-        world::register_method_closure(ctx, "PluginManager", name, |_, _, _, _| {
-            Err(mlua::Error::RuntimeError(
-                "PluginSecurity is unavailable in this local runtime".into(),
-            ))
-        });
+    for class in ["PluginManager", "PluginManagerInterface"] {
+        for name in ["CreatePlugin", "ExportPlace", "ExportSelection"] {
+            world::register_method_closure(ctx, class, name, |_, _, _, _| {
+                Err(mlua::Error::RuntimeError(
+                    "PluginSecurity is unavailable in this local runtime".into(),
+                ))
+            });
+        }
     }
     Ok(())
 }

@@ -7,6 +7,7 @@
 #include <ctype.h>
 #include <string.h>
 #include <stdio.h>
+#include <math.h>
 
 LUAU_DYNAMIC_FASTFLAGVARIABLE(LuauOptimizeStringSplit, false)
 LUAU_DYNAMIC_FASTFLAGVARIABLE(LuauOptimizeStringGsub, false)
@@ -1137,7 +1138,14 @@ static int str_format(lua_State* L)
             case 'g':
             case 'G':
             {
-                snprintf(buff, sizeof(buff), form, (double)luaL_checknumber(L, arg));
+                double n = (double)luaL_checknumber(L, arg);
+                // Rove: the real Roblox client is arm64 macOS, whose printf
+                // writes every NaN as "nan" (no sign); glibc writes "-nan" for
+                // the negative NaN that 0/0 makes on x86-64. Clear the sign of
+                // a NaN for the text only.
+                if (n != n)
+                    n = fabs(n);
+                snprintf(buff, sizeof(buff), form, n);
                 break;
             }
             case 'q':

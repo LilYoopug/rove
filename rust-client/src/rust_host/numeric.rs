@@ -45,6 +45,14 @@ fn vector2_text(x: f64, y: f64) -> String {
     };
     format!("{}, {}", one(x), one(y))
 }
+/// A NaN with its sign bit cleared, for text only: the real client is arm64
+/// macOS, where Apple's printf writes any NaN as "nan" and Luau's own number
+/// printer never writes a sign for one; glibc's printf on x86-64 would write
+/// "-nan" for the negative NaN 0/0 makes there. Other values pass unchanged.
+#[inline]
+pub(crate) fn unsigned_nan(v: f64) -> f64 {
+    if v.is_nan() { f64::from_bits(v.to_bits() & !(1u64 << 63)) } else { v }
+}
 fn format_c_numbers<'a>(buf: &'a mut [u8], values: &[f64], precision: i32) -> &'a str {
     let mut offset = 0usize;
     for (idx, &value) in values.iter().enumerate() {
@@ -64,7 +72,7 @@ fn format_c_numbers<'a>(buf: &'a mut [u8], values: &[f64], precision: i32) -> &'
                 rem,
                 b"%.*g\0".as_ptr().cast(),
                 precision,
-                value,
+                unsigned_nan(value),
             )
         };
         if written > 0 {
@@ -1051,17 +1059,25 @@ fn install_vector3(lua: &Lua) -> Result<()> {
             Err::<(), _>(mlua::Error::RuntimeError(format!("{key} cannot be assigned to")))
         })?,
     )?;
-    // Roblox prints each component with %.9g of the f32 value ("1.20000005",
-    // not the VM's default 17-digit "1.2000000476837158"); match CFrame.
+    // A real 0.751 client prints each component as the float widened to a
+    // double, the way tostring(number) prints it (Luau's shortest round-trip
+    // text): Vector3.new(1/3, 2, 3) is "0.3333333432674408, 2, 3",
+    // -Vector3.new(1, 0, 0) is "-1, -0, -0" and Vector3.new(1, 0, 0) / 0 is
+    // "inf, nan, nan" (read on a real 0.751 client, 23 Dec 2026). The VM's
+    // own number-to-text conversion is that printer.
     mt.set(
         "__tostring",
         lua.create_function(|lua, v: Vector| {
-            lua.create_string(format!(
-                "{}, {}, {}",
-                super::cframe::roblox_float_text(v.x() as f64),
-                super::cframe::roblox_float_text(v.y() as f64),
-                super::cframe::roblox_float_text(v.z() as f64),
-            ))
+            let mut text = Vec::with_capacity(64);
+            for (i, c) in [v.x(), v.y(), v.z()].into_iter().enumerate() {
+                if i != 0 {
+                    text.extend_from_slice(b", ");
+                }
+                if let Some(s) = lua.coerce_string(Value::Number(c as f64))? {
+                    text.extend_from_slice(&s.as_bytes());
+                }
+            }
+            lua.create_string(text)
         })?,
     )?;
     mt.set_readonly(true);

@@ -149,7 +149,7 @@ pub(crate) fn fmt_g(value: f64) -> String {
     let mut buf = [0u8; 64];
     // SAFETY: the buffer is writable for its full length and the format
     // string is NUL-terminated; snprintf never writes past `buf.len()`.
-    let n = unsafe { libc::snprintf(buf.as_mut_ptr().cast(), buf.len(), b"%g\0".as_ptr().cast(), value) };
+    let n = unsafe { libc::snprintf(buf.as_mut_ptr().cast(), buf.len(), b"%g\0".as_ptr().cast(), super::numeric::unsigned_nan(value)) };
     let n = (n.max(0) as usize).min(buf.len() - 1);
     String::from_utf8_lossy(&buf[..n]).into_owned()
 }

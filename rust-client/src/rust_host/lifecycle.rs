@@ -1589,6 +1589,20 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> Result<()> {
                 {
                     return Err(err(INVALID));
                 }
+                // A real 0.751 client refuses asset-id requires outright
+                // (read on a real 0.751 client, 23 Dec 2026: require(5) is
+                // "require(assetId) cannot be called from a client.  assetId = 5",
+                // two spaces). The id is the number as an integer asset id.
+                let asset = match &module {
+                    Value::Integer(n) => Some(*n),
+                    Value::Number(n) if n.is_finite() => Some(n.trunc() as i64),
+                    _ => None,
+                };
+                if let Some(asset) = asset {
+                    return Err(err(format!(
+                        "require(assetId) cannot be called from a client.  assetId = {asset}"
+                    )));
+                }
                 return Err(err("require expects a ModuleScript Instance from this VM"));
             }
             let id = world::instance_id(&module)

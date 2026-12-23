@@ -373,11 +373,11 @@ pub(super) fn map_space(
 
 pub(super) fn inverse(c: &CFrameValue) -> mlua::Result<CFrameValue> {
     require_rotation(c)?;
-    // Roblox's server computes 0 - R^T p here: a zero position stays +0
-    // (ToObjectSpace's own subtraction keeps inverse_pose's signs).
-    let r = transpose(c.rotation);
-    let p = rotate(r, c.position);
-    Ok(CFrameValue::new([0. - p[0], 0. - p[1], 0. - p[2]], r))
+    // A real 0.751 client negates R^T p, so a zero position becomes -0
+    // (CFrame.new():Inverse() prints "-0, -0, -0, ..."; read on a real 0.751
+    // client, 23 Dec 2026).
+    let (p, r) = inverse_pose(c.position, c.rotation);
+    Ok(CFrameValue::new(p, r))
 }
 #[inline]
 fn columns(x: [f64; 3], y: [f64; 3], z: [f64; 3]) -> [f64; 9] {
@@ -987,7 +987,7 @@ impl UserData for CFrameUd {
                 p[0], p[1], p[2],
                 r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8],
             ];
-            Ok(parts.iter().map(|v| roblox_float_text(*v)).collect::<Vec<_>>().join(", "))
+            Ok(parts.iter().map(|v| cframe_component_text(*v)).collect::<Vec<_>>().join(", "))
         });
         m.add_meta_method(MetaMethod::Eq, |_, a, b: AnyUserData| {
             Ok(b.borrow::<CFrameUd>().map(|b| a == &*b).unwrap_or(false))
@@ -1784,7 +1784,19 @@ pub(crate) fn roblox_float_text_caps(value: f64) -> String {
 }
 pub(crate) fn roblox_float_text(value: f64) -> String {
     let v = value as f32 as f64;
-    let v = if v == 0.0 { 0.0 } else { v };
+    float_text_g9(if v == 0.0 { 0.0 } else { v })
+}
+/// A CFrame component as a real 0.751 client prints it: "%.9g" of the
+/// float, keeping a negative zero (CFrame.new():Inverse() reads "-0, -0, -0,
+/// 1, 0, 0, 0, 1, 0, 0, 0, 1"; read on a real 0.751 client, 23 Dec 2026).
+pub(crate) fn cframe_component_text(value: f64) -> String {
+    float_text_g9(value as f32 as f64)
+}
+/// "%.9g" as Apple's printf writes it on the real (arm64 macOS) client: a NaN
+/// is "nan" whatever its sign bit (glibc would write "-nan" for the negative
+/// NaN that 0/0 makes on x86-64).
+fn float_text_g9(v: f64) -> String {
+    let v = super::numeric::unsigned_nan(v);
     let mut buf = [0u8; 64];
     let written = unsafe {
         libc::snprintf(buf.as_mut_ptr().cast(), buf.len(), b"%.9g\0".as_ptr().cast(), v)

@@ -866,6 +866,11 @@ impl World {
         self.forget_destroyed(ids);
     }
 
+    /// How many instances the world has listed, in order, so far.
+    pub(crate) fn node_order_len(&self) -> usize {
+        self.node_order.len()
+    }
+
     pub(super) fn record_order(&mut self, id: &str) {
         self.node_order
             .push(self.nodes.shared_id(id).unwrap_or_else(|| Arc::from(id)));
@@ -8675,6 +8680,9 @@ fn class_parents() -> &'static HashMap<String, Vec<String>> {
             .entry("PluginManager".into())
             .or_insert_with(|| vec!["Instance".into()]);
         parents
+            .entry("PluginManagerInterface".into())
+            .or_insert_with(|| vec!["Instance".into()]);
+        parents
     })
 }
 pub fn emit(ctx: &WorldRef, key: &str, mut value: Json) {
@@ -9240,6 +9248,7 @@ pub(crate) fn create_named_internal_node(
             | "UserGameSettings"
             | "GlobalSettings"
             | "PluginManager"
+            | "PluginManagerInterface"
             | "Translator"
             | "ClientReplicator"
     ) {
@@ -9345,7 +9354,7 @@ pub fn ensure_engine_global_node(lua: &Lua, ctx: &WorldRef, class: &str) -> mlua
 fn engine_singleton(lua: &Lua, ctx: &WorldRef, class: &str, parent: Option<&str>) -> mlua::Result<Value> {
     let id = match class {
         "GlobalSettings" => "local:engine:GlobalSettings",
-        "PluginManager" => "local:engine:PluginManager",
+        "PluginManager" | "PluginManagerInterface" => "local:engine:PluginManager",
         "NetworkSettings" if parent.is_some() => "local:engine:NetworkSettings",
         "TaskScheduler" if parent.is_some() => "local:engine:TaskScheduler",
         _ => {
@@ -12817,7 +12826,6 @@ const SERVER_ONLY_METHODS: &[(&str, &[&str], &str)] = &[
     ("MarketplaceService", &["GetUserSubscriptionDetailsAsync"], "MarketplaceService:GetUserSubscriptionDetailsAsync() can only be called on the server"),
     ("MarketplaceService", &["GetUserSubscriptionPaymentHistoryAsync"], "MarketplaceService:GetUserSubscriptionPaymentHistoryAsync() can only be called on the server"),
     ("RemoteEvent", &["FireAllClients"], "FireAllClients can only be called from the server"),
-    ("RemoteEvent", &["FireClient"], "FireClient can only be called from the server"),
     ("UnreliableRemoteEvent", &["FireAllClients"], "FireAllClients can only be called from the server"),
     ("UnreliableRemoteEvent", &["FireClient"], "FireClient can only be called from the server"),
     ("RemoteFunction", &["InvokeClient"], "InvokeClient can only be called from the server"),
@@ -12851,6 +12859,16 @@ fn register_server_only_methods(ctx: &WorldRef) {
             Err(mlua::Error::runtime("ConfigService can only be accessed by the game server"))
         });
     }
+    // A real 0.751 client's FireClient on a RemoteEvent outside the DataModel
+    // returns nothing and raises nothing (read on a real 0.751 client, 23 Dec
+    // 2026: Instance.new("RemoteEvent"):FireClient(LocalPlayer)). Nothing is
+    // sent either way; one in the DataModel keeps the server-only error.
+    register_method_if_missing(ctx, "RemoteEvent", "FireClient", |_, ctx, id, _| {
+        if in_data_model(&ctx.borrow(), id) {
+            return Err(mlua::Error::RuntimeError("FireClient can only be called from the server".into()));
+        }
+        Ok(MultiValue::new())
+    });
     for (class, methods, message) in SERVER_ONLY_METHODS {
         for name in *methods {
             let message: &'static str = message;

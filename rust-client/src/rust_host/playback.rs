@@ -3903,11 +3903,18 @@ fn animator_load(
             break;
         }
     }
+    let reference = animation_content_reference(ctx, &animation)?;
     if !in_game {
+        // A real 0.751 client checks the asset id first: an unparented
+        // Animator loading an Animation without one reports the empty id,
+        // not the DataModel check (read on a real 0.751 client, 23 Dec 2026).
+        // An Animator in the DataModel keeps loading empty tracks (above).
+        if reference.is_empty() {
+            return Err(err("LoadAnimation requires the asset id to not be empty"));
+        }
         return Err(err("LoadAnimation requires the Animator object to be a descendant of the game object"));
     }
     let animator = animator_for(lua, ctx, id, true)?;
-    let reference = animation_content_reference(ctx, &animation)?;
     let mut store = ensure_store(lua);
     prune_tracks(&mut store);
     // Roblox puts no limit on loading tracks (300 on one Animator load without a

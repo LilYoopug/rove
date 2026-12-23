@@ -77,6 +77,8 @@ pub(crate) struct Spec {
     /// writers count the service itself as argument 1 (checked:
     /// LogService:Info() is "Argument 2 missing or nil").
     offset: u8,
+    /// Unchecked parameters (bit i: parameter i) that must still be given.
+    present: u8,
 }
 
 fn parse_kind(text: &'static str) -> Kind {
@@ -145,7 +147,17 @@ pub(crate) fn spec(class: &str, name: &str) -> Option<Spec> {
     if let Some(end) = variadic {
         params = &params[..end];
     }
-    Some(Spec { params, objects, variadic: variadic.is_some(), presence_first, offset })
+    // BindAction's callback is cast in its place: a real 0.751 client says
+    // BindAction(5) is "Argument 2 missing or nil" (read on a real 0.751
+    // client, 23 Dec 2026), before the touch flag (argument 3) is looked at.
+    let present = if class == "ContextActionService"
+        && matches!(name, "BindAction" | "BindActionAtPriority" | "BindActionToInputTypes")
+    {
+        1 << 1
+    } else {
+        0
+    };
+    Some(Spec { params, objects, variadic: variadic.is_some(), presence_first, offset, present })
 }
 
 fn err(message: String) -> mlua::Error {
@@ -215,6 +227,9 @@ impl Spec {
                 return Err(missing());
             }
             match param.kind {
+                Kind::Unchecked if index < 8 && self.present & (1 << index) != 0 && value.is_nil() => {
+                    return Err(missing())
+                }
                 Kind::Unchecked | Kind::Tuple => {}
                 Kind::Text => match value {
                     Value::Nil if !param.optional => return Err(missing()),

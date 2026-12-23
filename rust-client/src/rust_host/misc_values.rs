@@ -1430,7 +1430,7 @@ fn strict_bool(value: Value, _name: &str) -> Result<bool> {
 /// C "%g" text, as Roblox prints these datatypes' numbers.
 pub(crate) fn format_g(n: f64) -> String {
     let mut buffer = [0u8; 64];
-    let len = unsafe { libc::snprintf(buffer.as_mut_ptr().cast(), buffer.len(), c"%g".as_ptr(), n) };
+    let len = unsafe { libc::snprintf(buffer.as_mut_ptr().cast(), buffer.len(), c"%g".as_ptr(), super::numeric::unsigned_nan(n)) };
     String::from_utf8_lossy(&buffer[..(len.max(0) as usize).min(buffer.len() - 1)]).into_owned()
 }
 

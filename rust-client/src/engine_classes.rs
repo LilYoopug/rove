@@ -861,6 +861,7 @@ impl StaticClassTable {
             ("GenericSettings", "ServiceProvider"),
             ("ServiceProvider", "Instance"),
             ("PluginManager", "Instance"),
+            ("PluginManagerInterface", "Instance"),
         ] {
             all_names.insert(extra_class);
             all_names.insert(extra_parent);

@@ -733,7 +733,7 @@ fn engine_globals_are_local_singletons_with_explicit_unavailable_operations() {
         assert(global == settings() and plugins == PluginManager())
         assert(global.Name == 'GlobalSettings' and global.ClassName == 'GlobalSettings')
         assert(global:IsA('GenericSettings') and global:IsA('ServiceProvider'))
-        assert(plugins.Name == 'PluginManager' and plugins:IsA('Instance'))
+        assert(plugins.Name == 'PluginManagerInterface' and plugins.ClassName == 'PluginManagerInterface' and plugins:IsA('Instance'))
         assert(global.Parent == nil and plugins.Parent == nil)
         assert(game:FindService('PluginManager') == nil)
         local ok, message = pcall(function() global:GetFFlag('missing') end)
