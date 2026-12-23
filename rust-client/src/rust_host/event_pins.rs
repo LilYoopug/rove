@@ -512,6 +512,11 @@ fn replay(lua: &Lua, ctx: &WorldRef, removals: Vec<Removal>) -> mlua::Result<()>
         .map(|(sequence, (action_kind, ids))| json!({"kind":action_kind,"sequence":sequence,"ids":ids}))
         .collect();
     let delta = json!({"version":1,"delta":true,"sequence":saved,"actions":actions});
+    // Released after a scheduler step (not inside a received batch): the
+    // removals' handlers go ahead of unstarted work no receipt queued, as a
+    // batch's do (`frame_phases::receipt_before_unstarted_work`).
+    let receipt = super::scheduler::receipt_scope(lua);
+    let mark = super::scheduler::enqueue_mark(lua);
     ctx.borrow_mut().sequence = first - 1;
     let result = world::apply_delta_with_lua(lua, ctx, &delta, None);
     {
@@ -524,6 +529,13 @@ fn replay(lua: &Lua, ctx: &WorldRef, removals: Vec<Removal>) -> mlua::Result<()>
         }
     }
     result?;
+    if receipt.outermost() {
+        if let Some(scheduler) = lua.app_data_ref::<super::scheduler::SchedulerRef>().map(|s| s.clone()) {
+            let immediate = super::immediate_signals::signal_behavior(ctx).immediate();
+            super::frame_phases::receipt_before_unstarted_work(lua, &scheduler, mark, immediate);
+        }
+    }
+    drop(receipt);
     super::remotes::cleanup_destroyed_instances(lua, ctx).map(|_| ())
 }
 

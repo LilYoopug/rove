@@ -292,6 +292,13 @@ pub struct Scheduler {
     active_policy: Option<TaskPolicy>,
     /// Re-entrancy depth of the resumption running now (0 outside one).
     current_depth: u8,
+    /// Open receipt scopes (`receipt_scope`): what is queued now is received.
+    receiving: u32,
+    /// The resumptions running now, outermost first: each one's run stamp
+    /// (`Pending::stamp`) and whether a receipt queued its entry.
+    runs: Vec<(u64, bool)>,
+    /// The stamp the newest run that started took (`next_sequence` then).
+    started_at: Option<u64>,
     contexts: Option<Table>,
     #[cfg(test)]
     wake_scans: u64,
@@ -312,6 +319,19 @@ struct Pending {
     /// This entry continues a run that VM preemption cut (`requeue_preempted`):
     /// the run has started, and nothing may run inside it.
     preempted: bool,
+    /// A received receipt queued this entry (a handler, a resumed waiter), or
+    /// a run such an entry started did (a thread it spawned or deferred): on a
+    /// real client it ran while the receipt was read, so a later receipt's
+    /// handlers never go ahead of it (`requeue_behind_receipt`).
+    received: bool,
+    /// Where the run this entry starts or continues stands among received
+    /// removals (`run_stamp`, `removal_view`): a received entry's is its own
+    /// sequence, or the stamp of the received run that queued it; any other
+    /// entry takes one when its run starts, and keeps it while VM preemption
+    /// cuts the run.
+    stamp: Option<u64>,
+    /// How many receipts' handlers this unstarted entry was moved behind.
+    moves: u8,
 }
 
 enum Wake {
@@ -623,6 +643,14 @@ impl Scheduler {
                 TaskStateKind::Ready
             },
         );
+        let (received, stamp) = if self.receiving > 0 {
+            (true, Some(self.next_sequence))
+        } else {
+            match self.runs.first() {
+                Some(&(stamp, true)) => (true, Some(stamp)),
+                _ => (false, None),
+            }
+        };
         let item = Pending {
             thread,
             args,
@@ -632,6 +660,9 @@ impl Scheduler {
             gate: None,
             depth,
             preempted: false,
+            received,
+            stamp,
+            moves: 0,
         };
         self.next_sequence = self.next_sequence.wrapping_add(1);
         if let Some(due) = item.due {
@@ -2363,35 +2394,82 @@ pub(crate) fn frame_callback_unfinished(scheduler: &SchedulerRef, thread: &Threa
         && state.diagnostics.get(&key).is_none_or(|d| d.yields <= yields)
 }
 
-/// The sequence the next queued resumption gets, to collect what a batch of
-/// engine fires queues (`first_runs_since`). None while the scheduler is busy.
+/// The sequence the next queued resumption gets: what a batch of engine fires
+/// queues from here on numbers at least this. None while the scheduler is busy.
 pub(crate) fn enqueue_mark(lua: &Lua) -> Option<u64> {
     let scheduler = lua.app_data_ref::<SchedulerRef>()?;
     let state = scheduler.try_borrow().ok()?;
     Some(state.next_sequence)
 }
 
-/// Every resumption queued since `mark`, with its thread's yield count then.
-pub(crate) fn first_runs_since(lua: &Lua, mark: u64) -> Vec<(Thread, u64)> {
-    let Some(scheduler) = lua.app_data_ref::<SchedulerRef>() else { return Vec::new() };
-    let Ok(state) = scheduler.try_borrow() else { return Vec::new() };
-    if state.next_sequence == mark {
-        return Vec::new();
-    }
-    state.ready.iter().filter(|item| item.sequence >= mark).map(|item| {
-        let yields = state.diagnostics.get(&thread_key(&item.thread)).map_or(0, |d| d.yields);
-        (item.thread.clone(), yields)
-    }).collect()
+/// The stamp (`Pending::stamp`) of the outermost resumption running now: where,
+/// among received removals, the run the running code belongs to (its own, or
+/// the one that called it, resumed its coroutine or spawned its thread)
+/// started on a real client's timeline. A removal whose events were published
+/// at enqueue sequences past it came after the run. None outside a scheduler
+/// resumption (engine code) and while the scheduler is busy.
+pub(crate) fn run_stamp(lua: &Lua) -> Option<u64> {
+    let scheduler = lua.app_data_ref::<SchedulerRef>()?;
+    let state = scheduler.try_borrow().ok()?;
+    state.runs.first().map(|run| run.0)
 }
 
-/// The resumptions queued in `[mark, end)`, as `first_runs_since` gives them.
-pub(crate) fn first_runs_between(lua: &Lua, mark: u64, end: u64) -> Vec<(Thread, u64)> {
-    let Some(scheduler) = lua.app_data_ref::<SchedulerRef>() else { return Vec::new() };
-    let Ok(state) = scheduler.try_borrow() else { return Vec::new() };
-    state.ready.iter().filter(|item| item.sequence >= mark && item.sequence < end).map(|item| {
-        let yields = state.diagnostics.get(&thread_key(&item.thread)).map_or(0, |d| d.yields);
-        (item.thread.clone(), yields)
-    }).collect()
+/// The oldest stamp a run can still have: the running resumptions' and the
+/// ready entries' that have one (a received entry, a run VM preemption cut).
+/// Every other entry starts its run later, past every removal published by
+/// then. None when there is none. Unknown while the scheduler is busy: 0.
+pub(crate) fn oldest_stamp(lua: &Lua) -> Option<u64> {
+    let scheduler = lua.app_data_ref::<SchedulerRef>()?;
+    let Ok(state) = scheduler.try_borrow() else { return Some(0) };
+    let suspended = state.suspended.iter().flat_map(|saved| &saved.ready);
+    state
+        .runs
+        .iter()
+        .map(|run| run.0)
+        .chain(state.ready.iter().chain(suspended).filter_map(|item| item.stamp))
+        .min()
+}
+
+/// While the returned scope lives, what is queued is a received receipt's
+/// work (`Pending::received`): its handlers, resumed waiters, and what they
+/// start.
+pub(crate) fn receipt_scope(lua: &Lua) -> ReceiptScope {
+    let Some(scheduler) = lua.app_data_ref::<SchedulerRef>().map(|scheduler| scheduler.clone()) else {
+        return ReceiptScope { scheduler: None, outermost: false };
+    };
+    let outermost = match scheduler.try_borrow_mut() {
+        Ok(mut state) => {
+            state.receiving += 1;
+            // What the receipt publishes comes after every run that started
+            // before it, the newest included.
+            if state.started_at == Some(state.next_sequence) {
+                state.next_sequence = state.next_sequence.wrapping_add(1);
+            }
+            state.receiving == 1
+        }
+        Err(_) => return ReceiptScope { scheduler: None, outermost: false },
+    };
+    ReceiptScope { scheduler: Some(scheduler), outermost }
+}
+
+pub(crate) struct ReceiptScope {
+    scheduler: Option<SchedulerRef>,
+    outermost: bool,
+}
+
+impl ReceiptScope {
+    /// No other receipt scope encloses this one.
+    pub(crate) fn outermost(&self) -> bool {
+        self.outermost
+    }
+}
+
+impl Drop for ReceiptScope {
+    fn drop(&mut self) {
+        if let Some(Ok(mut state)) = self.scheduler.as_ref().map(|scheduler| scheduler.try_borrow_mut()) {
+            state.receiving = state.receiving.saturating_sub(1);
+        }
+    }
 }
 
 /// For each disjoint `[mark, end)` range, whether a resumption queued in it
@@ -2420,46 +2498,41 @@ pub(crate) fn queued_in_ranges(lua: &Lua, ranges: &[(u64, u64)]) -> Vec<bool> {
     queued
 }
 
-/// Whether one of `threads` is being resumed by the scheduler right now and
-/// has not yielded since it was collected (code it calls, coroutines it
-/// resumes included). Unknown while the scheduler is borrowed: false.
-pub(crate) fn first_run_in_progress(lua: &Lua, threads: &[(Thread, u64)]) -> bool {
-    let Some(scheduler) = lua.app_data_ref::<SchedulerRef>() else { return false };
-    let Ok(state) = scheduler.try_borrow() else { return false };
-    threads.iter().any(|(thread, yields)| {
-        let key = thread_key(thread);
-        state.running.contains(&key)
-            && state.diagnostics.get(&key).is_none_or(|d| d.yields <= *yields)
-    })
-}
+/// How many receipts' handlers an unstarted entry no receipt queued is moved
+/// behind at most: a client that receives faster than its scripts drain still
+/// gets to its other work.
+const MAX_RECEIPT_MOVES: u8 = 16;
 
-/// Whether any of `threads` can still start or continue its first run.
-pub(crate) fn first_run_pending(lua: &Lua, threads: &[(Thread, u64)]) -> bool {
-    let Some(scheduler) = lua.app_data_ref::<SchedulerRef>() else { return false };
-    let Ok(state) = scheduler.try_borrow() else { return true };
-    threads.iter().any(|(thread, yields)| {
-        let key = thread_key(thread);
-        state.tasks.get(&key).is_some_and(|task| !task.cancelled)
-            && state.diagnostics.get(&key).is_none_or(|d| d.yields <= *yields)
-    })
-}
-
-/// Move the queued runs of the frame callbacks `threads` (with the yield
-/// counts `frame_callback_batch` gave) that have not started yet behind the
-/// ready entries queued since `mark`, keeping their own order. A callback
-/// counts while it has not yielded since the frame queued it: a handler's
-/// thread, or a `:Wait()` caller the frame resumed. An entry that continues a
-/// run VM preemption cut has started and keeps its place. Returns how many
-/// moved: none when nothing went into the ready queue since `mark` (a
-/// WaitForChild resume waits in `late` behind these callbacks anyway).
-pub(crate) fn requeue_unstarted_after(scheduler: &SchedulerRef, threads: &[(Thread, u64)], mark: u64) -> usize {
-    let Ok(mut state) = scheduler.try_borrow_mut() else { return 0 };
-    if state.next_sequence == mark || threads.is_empty()
-        || !state.ready.iter().rev().any(|item| item.sequence >= mark)
+/// After a received receipt: move the ready entries queued before `mark` that
+/// have not started yet behind the entries queued since (the receipt's
+/// handlers), keeping their own order. The frame callbacks `frame` (with the
+/// yield counts `frame_callback_batch` gave; one counts while it has not
+/// yielded since the frame queued it: a handler's thread, or a `:Wait()`
+/// caller the frame resumed) move when `frame_moves`; when `others`, so does
+/// every other entry no receipt queued (a timer's resumption, a thread a
+/// script deferred or resumed), each at most `MAX_RECEIPT_MOVES` times. An
+/// earlier receipt's entries keep their place: they ran while that receipt
+/// was read, before this one was. An entry that continues a run VM
+/// preemption cut has started and keeps its place. Returns how many frame
+/// callbacks and other entries moved: none when nothing went into the ready
+/// queue since `mark` (a WaitForChild resume waits in `late` behind these
+/// anyway).
+pub(crate) fn requeue_behind_receipt(
+    scheduler: &SchedulerRef,
+    frame: &[(Thread, u64)],
+    frame_moves: bool,
+    others: bool,
+    mark: u64,
+) -> (usize, usize) {
+    let Ok(mut state) = scheduler.try_borrow_mut() else { return (0, 0) };
+    // The ready queue is in sequence order.
+    if (!others && !frame_moves)
+        || !state.ready.back().is_some_and(|item| item.sequence >= mark)
+        || !state.ready.front().is_some_and(|item| item.sequence < mark)
     {
-        return 0;
+        return (0, 0);
     }
-    let frame: HashSet<usize> = threads
+    let frame: HashSet<usize> = frame
         .iter()
         .filter(|(thread, yields)| {
             let key = thread_key(thread);
@@ -2468,33 +2541,43 @@ pub(crate) fn requeue_unstarted_after(scheduler: &SchedulerRef, threads: &[(Thre
         })
         .map(|(thread, _)| thread_key(thread))
         .collect();
-    if frame.is_empty() {
-        return 0;
-    }
-    // Only entries queued before the mark move: what the receipt queued stays.
-    let unstarted = |item: &Pending| {
-        item.sequence < mark && !item.preempted && frame.contains(&thread_key(&item.thread))
+    // Some(true): a frame callback; Some(false): other unreceived work.
+    let movable = |item: &Pending| -> Option<bool> {
+        if item.sequence >= mark || item.preempted {
+            return None;
+        }
+        if frame.contains(&thread_key(&item.thread)) {
+            return frame_moves.then_some(true);
+        }
+        (others && !item.received && item.moves < MAX_RECEIPT_MOVES).then_some(false)
     };
-    if !state.ready.iter().any(|item| unstarted(item)) {
-        return 0;
+    if !state.ready.iter().any(|item| movable(item).is_some()) {
+        return (0, 0);
     }
     let mut kept = VecDeque::with_capacity(state.ready.len());
     let mut moved = Vec::new();
+    let (mut frame_moved, mut others_moved) = (0, 0);
     for item in std::mem::take(&mut state.ready) {
-        if unstarted(&item) {
-            moved.push(item);
-        } else {
-            kept.push_back(item);
+        match movable(&item) {
+            Some(true) => {
+                frame_moved += 1;
+                moved.push(item);
+            }
+            Some(false) => {
+                others_moved += 1;
+                moved.push(item);
+            }
+            None => kept.push_back(item),
         }
     }
-    let count = moved.len();
     for mut item in moved {
         item.sequence = state.next_sequence;
         state.next_sequence = state.next_sequence.wrapping_add(1);
+        item.moves = item.moves.saturating_add(1);
         kept.push_back(item);
     }
     state.ready = kept;
-    count
+    (frame_moved, others_moved)
 }
 
 /// Run newly fired frame callbacks without waking ordinary task.wait sleepers.
@@ -2643,9 +2726,13 @@ fn step_with_limits_for(
                     }
                 }
                 state.set_diagnostic_state(thread_key(&item.thread), TaskStateKind::Ready);
-                // A sleeper becomes ready now, after tasks already in the queue.
+                // A sleeper becomes ready now, after tasks already in the queue:
+                // a timer's resumption, whoever queued the sleep.
                 item.sequence = state.next_sequence;
                 state.next_sequence = state.next_sequence.wrapping_add(1);
+                item.received = false;
+                item.stamp = None;
+                item.moves = 0;
                 state.ready.push_back(item);
             }
         }
@@ -2715,8 +2802,12 @@ fn step_with_limits_for(
                     Some(item) => Some(item),
                     None => {
                         // The queue ran dry: late resumes go now, and anything
-                        // they queue runs after them.
+                        // they queue runs after them. Their runs start now,
+                        // after the receipts read so far (`removal_view`).
                         let mut late = std::mem::take(&mut state.late);
+                        for item in &mut late {
+                            item.stamp = None;
+                        }
                         state.ready.append(&mut late);
                         state.late = late;
                         state.ready.pop_front()
@@ -2840,6 +2931,16 @@ fn step_with_limits_for(
         {
             let mut state = scheduler.borrow_mut();
             state.running.insert(key);
+            // A run that starts now stands after everything queued so far.
+            let stamp = match item.stamp {
+                Some(stamp) => stamp,
+                None => {
+                    let stamp = state.next_sequence;
+                    state.started_at = Some(stamp);
+                    *item.stamp.insert(stamp)
+                }
+            };
+            state.runs.push((stamp, item.received));
             state.active_policy = Some(policy);
             state.current_depth = item.depth;
             state.set_diagnostic_state(key, TaskStateKind::Running);
@@ -2856,6 +2957,7 @@ fn step_with_limits_for(
         {
             let mut state = scheduler.borrow_mut();
             state.running.remove(&key);
+            state.runs.pop();
             state.active_policy = previous_policy;
             state.current_depth = previous_depth;
         }

@@ -3299,6 +3299,8 @@ pub fn apply_delta_with_lua(
         .get("actions")
         .and_then(Json::as_array)
         .ok_or_else(|| mlua::Error::RuntimeError("world delta actions must be an array".into()))?;
+    // What the receipt's events queue is received work (`scheduler::receipt_scope`).
+    let _receipt = super::scheduler::receipt_scope(lua);
     super::removal_view::prune(lua);
     let starting_sequence = ctx.borrow().sequence;
     let camera_before = super::camera::observe_delta(ctx, delta);
@@ -11221,11 +11223,11 @@ fn find_ancestor_matching(
     None
 }
 
-/// The ancestors of `id`, nearest first, as a handler of a received removal
-/// sees them (`removal_view`): None when the running thread sees no old
-/// parents, so the committed walk applies.
+/// The ancestors of `id`, nearest first, as the running script sees them
+/// when it still sees received removals undone (`removal_view`): None when it
+/// sees no old parents, so the committed walk applies.
 fn viewed_ancestors(lua: &Lua, world: &World, id: &str) -> Option<Vec<String>> {
-    let old_parents = super::removal_view::visible(lua)?;
+    let old_parents = super::removal_view::viewer(lua)?;
     let mut chain: Vec<String> = Vec::new();
     let mut seen = std::collections::HashSet::new();
     seen.insert(id.to_owned());
@@ -11233,8 +11235,8 @@ fn viewed_ancestors(lua: &Lua, world: &World, id: &str) -> Option<Vec<String>> {
     while chain.len() < 400_000 {
         let parent = match world.nodes.parent_str(&current).flatten() {
             Some(parent) => parent.into_owned(),
-            None => match old_parents.get(&current) {
-                Some(parent) => parent.clone(),
+            None => match old_parents.parent(&current) {
+                Some(parent) => parent,
                 None => break,
             },
         };
@@ -11406,7 +11408,8 @@ impl UserData for InstanceHandle {
             let world = ctx.borrow();
             match world.nodes.parent_str(&this.id).flatten() {
                 Some(parent_id) => instance_with_world(lua, &ctx, &world, parent_id.as_ref()),
-                // A received removal's handler still sees its subtree whole.
+                // A run that started before a received removal (its handlers
+                // included) still sees the removed subtree whole.
                 None => match super::removal_view::parent_of(lua, &this.id) {
                     Some(parent_id) => instance_with_world(lua, &ctx, &world, &parent_id),
                     None => Ok(Value::Nil),

@@ -586,6 +586,9 @@ impl Vm {
     /// applied when `event_pins` held some of its removals back: those reach
     /// Actors from the root world once they apply, not as receipts now.
     fn receive(&mut self, delta: &Json, shared: Option<&SharedProjectedWorldView>) -> Result<(u64, Option<Json>), String> {
+        // What the batch queues (handlers, resumed waiters, what they start)
+        // is received work: a later batch's handlers never pass it.
+        let _receipt = scheduler::receipt_scope(&self.lua);
         // A removal of an Instance a server event hands a handler that has
         // not started yet waits for that handler (see `event_pins`).
         let (held, ticket) = super::event_pins::before_receive(&self.lua, &self.world, delta)
@@ -604,8 +607,10 @@ impl Vm {
         super::event_pins::after_events(&self.lua, &self.world, ticket, mark)
             .map_err(|e| e.to_string())?;
         // After the pins recorded their handlers' range: requeued frame
-        // callbacks take sequence numbers past it.
-        super::frame_phases::receipt_before_unstarted_frame_callbacks(&self.lua, &self.scheduler, receipt_mark);
+        // callbacks (and, in an Immediate place, the other unstarted work no
+        // receipt queued) take sequence numbers past it.
+        let immediate = super::immediate_signals::signal_behavior(&self.world).immediate();
+        super::frame_phases::receipt_before_unstarted_work(&self.lua, &self.scheduler, receipt_mark, immediate);
         events?;
         Ok((previous_sequence, held))
     }

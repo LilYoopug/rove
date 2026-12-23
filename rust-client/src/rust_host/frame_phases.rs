@@ -231,21 +231,43 @@ pub(crate) fn writing_before_physics(lua: &Lua) -> bool {
 /// handler, or a `Heartbeat:Wait()` the frame resumed) move behind what the
 /// receipt put in the ready queue since `mark`; one whose run VM preemption
 /// cut stays ahead, since nothing may run inside it.
+#[cfg(test)]
 pub(crate) fn receipt_before_unstarted_frame_callbacks(
     lua: &Lua,
     scheduler: &scheduler::SchedulerRef,
     mark: Option<u64>,
 ) -> usize {
-    let Some(mark) = mark else { return 0 };
-    let Some(mut admission) = lua.app_data_mut::<FrameAdmission>() else { return 0 };
+    receipt_before_unstarted_work(lua, scheduler, mark, false).0
+}
+
+/// `receipt_before_unstarted_frame_callbacks`, and in an Immediate place
+/// (`immediate`) the same for every other unstarted entry no receipt queued:
+/// the main thread of a script woken from `task.wait`, a deferred thread. A
+/// real client runs a received packet's Immediate handlers while it reads the
+/// packet, so no script that resumes afterwards finds what the packet removed
+/// still listed by a binder whose removed handler has not run (Jailbreak's
+/// main LocalScript, in HoldEService.init and TeamChooseUI.Show, walking
+/// InventoryItem objects: "InventoryItemUtils:109: attempt to index nil with
+/// 'Parent'"). Returns how many frame callbacks and other entries moved.
+pub(crate) fn receipt_before_unstarted_work(
+    lua: &Lua,
+    scheduler: &scheduler::SchedulerRef,
+    mark: Option<u64>,
+    immediate: bool,
+) -> (usize, usize) {
+    let Some(mark) = mark else { return (0, 0) };
+    let mut admission = lua.app_data_mut::<FrameAdmission>();
     // A client that receives faster than its scripts drain must still reach
     // its Heartbeat: past this many receipts the frame keeps its place.
-    if admission.callbacks.is_empty() || admission.receipts_ahead >= MAX_RECEIPTS_AHEAD {
-        return 0;
-    }
-    let moved = scheduler::requeue_unstarted_after(scheduler, &admission.callbacks, mark);
-    if moved != 0 {
-        admission.receipts_ahead += 1;
+    let (callbacks, frame_moves): (&[(Thread, u64)], bool) = match admission.as_deref() {
+        Some(admission) => (&admission.callbacks, !admission.callbacks.is_empty() && admission.receipts_ahead < MAX_RECEIPTS_AHEAD),
+        None => (&[], false),
+    };
+    let moved = scheduler::requeue_behind_receipt(scheduler, callbacks, frame_moves, immediate, mark);
+    if moved.0 != 0 {
+        if let Some(admission) = admission.as_deref_mut() {
+            admission.receipts_ahead += 1;
+        }
     }
     moved
 }
