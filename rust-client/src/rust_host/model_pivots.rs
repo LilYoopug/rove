@@ -542,6 +542,12 @@ fn world_pivot(ctx: &WorldRef, id: &str, ids: Option<&[String]>) -> mlua::Result
     if !automatic(ctx, id) {
         if !pivot_set_here(ctx, id) {
             if let Some(pivot) = received_pivot(ctx, id) {
+                // The stored pivot stands in only for a missing PrimaryPart: a
+                // model with one pivots on that part, which moves while the
+                // WorldPivotData the server sent stays where it was.
+                if let Some(part) = primary(ctx, id)? {
+                    return frame(ctx, &part, "CFrame")?.mul(frame(ctx, &part, "PivotOffset")?);
+                }
                 return Ok(pivot);
             }
         }

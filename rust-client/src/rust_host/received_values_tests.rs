@@ -205,3 +205,33 @@ fn screenshot_hud_hides_guis_for_captures() -> mlua::Result<()> {
     }
     Ok(())
 }
+
+/// A model with a PrimaryPart pivots on that part, whatever WorldPivotData the
+/// server once sent (the stored pivot only stands in for a missing PrimaryPart),
+/// and PivotTo on a received model moves the pivot it reads afterwards.
+#[test]
+fn received_world_pivot_data_yields_to_primary_part_and_pivot_to() -> mlua::Result<()> {
+    let mut snapshot = received();
+    let cf = |p: [f64; 3]| json!({"$cframe":{"position":p,"rotation":[1,0,0,0,1,0,0,0,1]}});
+    let nodes = snapshot["nodes"].as_array_mut().unwrap();
+    nodes.push(json!({"id":"Car","class_name":"Model","name":"Car","parent":"rs","server_owned":true,
+        "received_creation_complete":true,"properties":{"PrimaryPart":{"$ref":"Seat"},
+        "WorldPivotData":cf([0., 0., 0.])}}));
+    nodes.push(json!({"id":"Seat","class_name":"Part","name":"Seat","parent":"Car","server_owned":true,
+        "received_creation_complete":true,"properties":{"CFrame":cf([50., 1., -20.]),
+        "Size":{"$vector3":[1,1,1]}}}));
+    for world in worlds(&snapshot) {
+        run(&world, r#"
+            local rs = game:GetService("ReplicatedStorage")
+            local car = rs.Car
+            assert((car.WorldPivot.Position - Vector3.new(50, 1, -20)).Magnitude < 1e-4, tostring(car.WorldPivot))
+            assert((car:GetPivot().Position - Vector3.new(50, 1, -20)).Magnitude < 1e-4, tostring(car:GetPivot()))
+            local tool = rs.Delete
+            tool:PivotTo(CFrame.new(-7, 8, 9))
+            assert((tool:GetPivot().Position - Vector3.new(-7, 8, 9)).Magnitude < 1e-4, tostring(tool:GetPivot()))
+            assert((tool.WorldPivot.Position - Vector3.new(-7, 8, 9)).Magnitude < 1e-4, tostring(tool.WorldPivot))
+            assert((tool.Handle.Position - Vector3.new(-7, 8, 9)).Magnitude < 1e-4, tostring(tool.Handle.Position))
+        "#)?;
+    }
+    Ok(())
+}
