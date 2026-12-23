@@ -583,6 +583,13 @@ impl Vm {
     }
 
     fn receive(&mut self, delta: &Json, shared: Option<&SharedProjectedWorldView>) -> Result<u64, String> {
+        // In an Immediate place the handlers this packet fires run before the
+        // next packet is applied, as the real client runs them while reading it.
+        let lua = self.lua.clone();
+        super::immediate_signals::received_packet(&lua, || self.receive_packet(delta, shared))
+    }
+
+    fn receive_packet(&mut self, delta: &Json, shared: Option<&SharedProjectedWorldView>) -> Result<u64, String> {
         let previous_sequence = self.world.borrow().sequence;
         let stage = Instant::now();
         world::apply_delta_with_lua(&self.lua, &self.world, delta, shared)
@@ -1552,3 +1559,7 @@ mod tests;
 #[cfg(test)]
 #[path = "session_actor_fairness_tests.rs"]
 mod actor_fairness_tests;
+
+#[cfg(test)]
+#[path = "received_packet_signals_tests.rs"]
+mod received_packet_signals_tests;
