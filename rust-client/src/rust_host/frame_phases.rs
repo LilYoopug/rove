@@ -471,7 +471,7 @@ mod tests {
     }
 
     #[test]
-    fn frame_number_tracks_admission_not_packets_or_fixed_ticks() {
+    fn frame_clock_tracks_admission_not_packets_or_fixed_ticks() {
         let lua = Lua::new();
         let scheduler = Rc::new(RefCell::new(scheduler::Scheduler::new()));
         scheduler::install(&lua, &scheduler).unwrap();
@@ -483,32 +483,38 @@ mod tests {
             ]
         }), None).unwrap()));
         super::super::install_bindings(&lua, &ctx).unwrap();
+        // Scripts see FrameNumber 0 on a live client however many frames ran
+        // (read on a real 0.751 client, 23 Dec 2026); the engine's own clock
+        // still counts admitted frames.
         lua.load(r#"
             run = game:GetService("RunService")
-            assert(run.FrameNumber == 40)
-            ticks, frames = {}, {}
-            run:BindToSimulation(function() table.insert(ticks, run.FrameNumber) end)
-            run.Heartbeat:Connect(function() table.insert(frames, run.FrameNumber) end)
+            assert(run.FrameNumber == 0)
+            ticks, frames = 0, {}
+            run:BindToSimulation(function() ticks += 1 end)
+            run.Heartbeat:Connect(function()
+                assert(run.FrameNumber == 0)
+                table.insert(frames, ticks)
+            end)
             setfpscap(20)
         "#).exec().unwrap();
+        assert_eq!(ctx.borrow().frame_clock.number.get(), 40);
         let started = Instant::now();
         let pump = |dt| {
             let report = step(&lua, &ctx, &scheduler, started, dt, Duration::from_millis(100)).unwrap();
             assert!(report.errors.is_empty(), "{report:?}");
         };
         pump(0.02);
-        lua.load("assert(run.FrameNumber == 40)").exec().unwrap();
+        assert_eq!(ctx.borrow().frame_clock.number.get(), 40);
         let actor = ctx.borrow().fork_for_actor("worker");
         pump(0.03);
         assert_eq!(actor.frame_clock.number.get(), 41);
-        lua.load("assert(run.FrameNumber == 41, tostring(run.FrameNumber))").exec().unwrap();
         ctx.borrow_mut().sequence = 200;
         pump(0.05);
         assert_eq!(actor.frame_clock.number.get(), 42);
         lua.load(r#"
-            assert(table.concat(ticks, ",") == "41,41,41,42,42,42")
-            assert(table.concat(frames, ",") == "41,42")
-            assert(run.FrameNumber == 42)
+            assert(ticks == 6, tostring(ticks))
+            assert(table.concat(frames, ",") == "3,6")
+            assert(run.FrameNumber == 0)
         "#).exec().unwrap();
     }
 

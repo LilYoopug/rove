@@ -5938,6 +5938,20 @@ fn read_entry_property(
     if key == "Anchored" && class_name == "Terrain" {
         return Ok(json!(true));
     }
+    // A client's Camera.NearPlaneZ reports the renderer's near clipping
+    // plane, 0.1 studs ahead of the lens (read -0.1 on a real 0.751
+    // client, 23 Dec 2026). The -0.5 of the API dump and of Instance.new
+    // defaults was measured without a renderer (Studio dump, Roblox
+    // server). The member is read-only, never replicated and has no
+    // per-instance state, so every Camera on a client answers the same; only
+    // an imported world state (never a live server) can carry its own value.
+    if key == "NearPlaneZ" && class_is_a(class_name, "Camera") {
+        let (set, held) = stored_parts(world, id, key);
+        if let Some(value) = set.or(held).filter(|v| v.as_f64().is_some_and(f64::is_finite)) {
+            return Ok(value);
+        }
+        return Ok(json!(CLIENT_NEAR_PLANE_Z));
+    }
     // AnimationConstraint exposes the old Motor6D read API as live views,
     // never cached copies: attachments may move, change frame or disappear.
     if class_name == "AnimationConstraint" && matches!(key, "Part0" | "Part1" | "C0" | "C1") {
@@ -5966,6 +5980,19 @@ fn read_entry_property(
         if let Some(lighting) = world.services.get("Lighting") {
             return Ok(json!({"$ref": lighting.to_string()}));
         }
+    }
+    // Humanoid.LeftLeg/RightLeg are deprecated, unreplicated views of the
+    // rig's legs: the upper leg on R15 (LeftUpperLeg/RightUpperLeg, read on
+    // a real 0.751 client, 23 Dec 2026) and "Left Leg"/"Right Leg" on R6.
+    // A value a script wrote takes precedence.
+    if matches!(key, "LeftLeg" | "RightLeg") && class_name == "Humanoid" {
+        let stored = entry
+            .full_node()
+            .and_then(|node| node.local_overrides.get(key).cloned());
+        if let Some(value) = stored {
+            return Ok(value);
+        }
+        return Ok(humanoid_leg(world, id, key, entry).map_or(Json::Null, |part| json!({"$ref": part})));
     }
     // Humanoid.RootPart is not replicated: Roblox derives it from the
     // character's HumanoidRootPart.
@@ -6402,6 +6429,31 @@ fn font_enum_from_face(face: &Json) -> Option<Json> {
 /// server): a BrickColor twin of a Color3 (`BackgroundColor`, `TextColor`, `HeadColor`)
 /// is the closest brick colour, `Font` is the legacy font of `FontFace`, and `FontSize`
 /// is the smallest legacy size that holds `TextSize`.
+/// Camera.NearPlaneZ on a client (see get_property_from_entry), as the
+/// float32 the engine stores.
+pub(super) const CLIENT_NEAR_PLANE_Z: f64 = -0.1_f32 as f64;
+
+/// The leg part Humanoid.LeftLeg/RightLeg names: the upper leg on R15 and
+/// "Left Leg"/"Right Leg" on R6, a BasePart child of the humanoid's model.
+fn humanoid_leg(world: &World, id: &str, key: &str, entry: &world_nodes::NodeEntry) -> Option<String> {
+    let rig = get_property_from_entry(world, id, "RigType", entry).ok();
+    let r15 = rig.as_ref().is_some_and(|rig| {
+        rig.as_i64().or_else(|| rig["$enum"]["value"].as_i64()) == Some(1)
+            || rig["$enum"]["name"].as_str() == Some("R15")
+            || rig.as_str() == Some("R15")
+    });
+    let name = match (key, r15) {
+        ("LeftLeg", true) => "LeftUpperLeg",
+        ("RightLeg", true) => "RightUpperLeg",
+        ("LeftLeg", false) => "Left Leg",
+        _ => "Right Leg",
+    };
+    let model = world.nodes.parent(id).flatten()?;
+    world.nodes.child_named(&model, name, &world.node_order).filter(|part| {
+        world.nodes.is_live(part) && world.nodes.class_name(part).is_some_and(|c| class_is_a(c, "BasePart"))
+    })
+}
+
 fn derived_view(
     world: &World,
     id: &str,

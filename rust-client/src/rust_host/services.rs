@@ -3236,7 +3236,10 @@ fn run_service_getter(
         }
     }
     match key {
-        "FrameNumber" => Ok(Some(Value::Integer(ctx.borrow().frame_clock.number.get()))),
+        // A live client never advances the script-visible counter: it reads
+        // 0 long after joining (read on a real 0.751 client, 23 Dec 2026),
+        // whatever Rove's own frame clock has counted.
+        "FrameNumber" => Ok(Some(Value::Integer(0))),
         "RunState" => {
             if let Ok(val) = world::get_property(ctx, id, "RunState") {
                 return values::from_json(lua, &val).map(Some);

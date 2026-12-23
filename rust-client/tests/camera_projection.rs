@@ -98,7 +98,7 @@ fn perspective_math_uses_camera_rotation_and_translation() {
             near(q.X,400+300*p.X/-p.Z,.001);near(q.Y,300-300*p.Y/-p.Z,.001);near(q.Z,-p.Z,.001)
         end
         local ray=c:ViewportPointToRay(400,300)
-        vnear(ray.Direction,c.CFrame.LookVector);vnear(ray.Origin,c.CFrame.Position+c.CFrame.LookVector*.5)
+        vnear(ray.Direction,c.CFrame.LookVector);vnear(ray.Origin,c.CFrame.Position+c.CFrame.LookVector*.1)
     "#,
     );
 }
@@ -131,9 +131,9 @@ fn rays_start_on_the_near_plane_then_apply_depth_along_a_unit_direction() {
         &mut r,
         r#"
         local center=c:ViewportPointToRay(400,300,3)
-        assert(typeof(center)=='Ray');vnear(center.Direction,Vector3.new(0,0,-1));vnear(center.Origin,Vector3.new(0,0,-3.5))
+        assert(typeof(center)=='Ray');vnear(center.Direction,Vector3.new(0,0,-1));vnear(center.Origin,Vector3.new(0,0,-3.1))
         local edge=c:ViewportPointToRay(700,300)
-        near(edge.Direction.Magnitude,1);vnear(edge.Origin,Vector3.new(.5,0,-.5))
+        near(edge.Direction.Magnitude,1);vnear(edge.Origin,Vector3.new(.1,0,-.1))
         local further=c:ViewportPointToRay(700,300,2)
         vnear(further.Origin,edge.Origin+edge.Direction*2)
         local negative=c:ViewportPointToRay(700,300,-2)
@@ -168,7 +168,7 @@ fn ray_and_projection_follow_immediate_pose_and_lens_changes() {
             local ray = c:ViewportPointToRay(700, 300)
             local direction = Vector3.new(scale, 0, -1).Unit
             vnear(ray.Direction, direction)
-            vnear(ray.Origin, Vector3.new(x + .5 * scale, 0, -.5))
+            vnear(ray.Origin, Vector3.new(x + .1 * scale, 0, -.1))
             local point = c:WorldToViewportPoint(Vector3.new(x + 10 * scale, 0, -10))
             vnear(point, Vector3.new(700, 300, 10))
             assert(c:GetRenderCFrame() == c.CFrame)
@@ -207,7 +207,7 @@ fn headless_rays_follow_current_camera_switches_without_waiting_for_a_frame() {
             local other = camera == a and b or a
             local ray = camera:ScreenPointToRay(960, 540)
             assert(ray.Direction == Vector3.new(0, 0, -1))
-            assert(ray.Origin == camera.CFrame.Position + Vector3.new(0, 0, -.5))
+            assert(ray.Origin == camera.CFrame.Position + Vector3.new(0, 0, -.1))
             assert(other:ViewportPointToRay(.5, .5).Direction == ray.Direction)
         end
     "#,
@@ -228,7 +228,7 @@ fn alternating_queries_use_their_own_camera_and_current_display() {
             local p = camera:WorldToViewportPoint(origin + Vector3.new(0, 0, -10))
             vnear(p, Vector3.new(x, y, 10))
             local ray = camera:ViewportPointToRay(x, y)
-            vnear(ray.Origin, origin + Vector3.new(0, 0, -.5))
+            vnear(ray.Origin, origin + Vector3.new(0, 0, -.1))
             vnear(ray.Direction, Vector3.new(0, 0, -1))
         end
         for _, camera in {c, c, other, other, c} do center(camera, 400, 300) end

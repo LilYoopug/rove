@@ -7022,3 +7022,58 @@ fn terrain_and_datamodel_answer_their_unsent_members() -> mlua::Result<()> {
         assert(workspace.InterpolationThrottling == Enum.InterpolationThrottlingMode.Default)
     "#).exec()
 }
+
+/// Humanoid.LeftLeg/RightLeg name the rig's legs: the upper legs of an R15
+/// character (read on a real 0.751 client, 23 Dec 2026) and "Left Leg"/
+/// "Right Leg" of an R6 one. A client camera's near plane sits 0.1 studs
+/// ahead of the lens, and screen rays start on it.
+#[test]
+fn humanoid_legs_and_client_camera_near_plane_match_a_real_client() -> mlua::Result<()> {
+    let r15 = json!({"$enum":{"type":"HumanoidRigType","value":1}});
+    let r6 = json!({"$enum":{"type":"HumanoidRigType","value":0}});
+    let part = |id: &str, name: &str, parent: &str| json!({"id":id,"class_name":"MeshPart","name":name,
+        "parent":parent,"properties":{},"server_owned":true});
+    let snapshot = json!({"version":1,"sequence":3,"services":{"Workspace":"ws"},"nodes":[
+        {"id":"game","class_name":"DataModel","name":"game","parent":null,"properties":{},"server_owned":true},
+        {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game","properties":{},"server_owned":true},
+        {"id":"a","class_name":"Model","name":"A","parent":"ws","properties":{},"server_owned":true},
+        {"id":"ah","class_name":"Humanoid","name":"Humanoid","parent":"a","properties":{"RigType":r15},"server_owned":true},
+        {"id":"aroot","class_name":"Part","name":"HumanoidRootPart","parent":"a","properties":{},"server_owned":true},
+        part("all", "LeftUpperLeg", "a"), part("arl", "RightUpperLeg", "a"), part("allow", "LeftLowerLeg", "a"),
+        {"id":"b","class_name":"Model","name":"B","parent":"ws","properties":{},"server_owned":true},
+        {"id":"bh","class_name":"Humanoid","name":"Humanoid","parent":"b","properties":{"RigType":r6},"server_owned":true},
+        {"id":"bll","class_name":"Part","name":"Left Leg","parent":"b","properties":{},"server_owned":true},
+        {"id":"brl","class_name":"Part","name":"Right Leg","parent":"b","properties":{},"server_owned":true},
+        part("bfake", "LeftUpperLeg", "b"),
+        {"id":"cam","class_name":"Camera","name":"Camera","parent":"ws","properties":{
+            "CFrame":{"$cframe":{"position":[0,5,0],"rotation":[1,0,0,0,1,0,0,0,1]}}},"server_owned":true,
+            "received_creation_complete":true}
+    ]});
+    let world = Rc::new(RefCell::new(World::from_snapshot(&snapshot, None).unwrap()));
+    let lua = Lua::new();
+    let queue = Rc::new(RefCell::new(super::scheduler::Scheduler::new()));
+    super::scheduler::install(&lua, &queue)?;
+    super::install_bindings(&lua, &world)?;
+    lua.load(r#"
+        local a, b = workspace.A.Humanoid, workspace.B.Humanoid
+        assert(a.LeftLeg == workspace.A.LeftUpperLeg, tostring(a.LeftLeg))
+        assert(a.RightLeg == workspace.A.RightUpperLeg, tostring(a.RightLeg))
+        assert(a.Torso == workspace.A.HumanoidRootPart and a.RootPart == a.Torso)
+        assert(b.LeftLeg == workspace.B["Left Leg"] and b.RightLeg == workspace.B["Right Leg"])
+        assert(Instance.new("Humanoid").LeftLeg == nil)
+        workspace.A.RightUpperLeg:Destroy()
+        assert(a.RightLeg == nil)
+        a.RightLeg = workspace.A.LeftLowerLeg
+        assert(a.RightLeg == workspace.A.LeftLowerLeg)
+
+        local near = -0.10000000149011612
+        local cam = workspace.Camera
+        assert(cam.NearPlaneZ == near, tostring(cam.NearPlaneZ))
+        assert(Instance.new("Camera").NearPlaneZ == near)
+        assert(not pcall(function() cam.NearPlaneZ = -1 end))
+        local size = cam.ViewportSize
+        local ray = cam:ViewportPointToRay(size.X / 2, size.Y / 2)
+        assert((ray.Origin - Vector3.new(0, 5, -0.1)).Magnitude < 1e-5, tostring(ray.Origin))
+        assert((ray.Direction - Vector3.new(0, 0, -1)).Magnitude < 1e-5, tostring(ray.Direction))
+    "#).exec()
+}
