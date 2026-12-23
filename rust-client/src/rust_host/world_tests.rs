@@ -6212,11 +6212,16 @@ fn service_names_are_read_as_reflection_strings() {
             assert(game[m](game, "Plastic") == nil and game[m](game, "int") == nil)
             assert(game[m](game, workspace) == nil and game[m](game, print) == nil)
         end
-        -- Roblox (checked on a server): services a game does not hold give nil
-        -- (LoginService, read by Pet Simulator 99) or are refused by name.
+        -- A real 0.751 client (read at identity 8, 23 Dec 2026): services it
+        -- does not make give nil (LoginService, read by Pet Simulator 99;
+        -- AccountService and TaskScheduler, which a server refuses), Studio
+        -- services it does not know fail by name, and the settings classes
+        -- are refused under the DataModel.
         assert(game:GetService("LoginService") == nil)
-        assert(err(function() return game:GetService("AccountService") end) == "'AccountService' is not a valid Service name")
-        assert(err(function() return game:GetService("TaskScheduler") end) == "Invalid parent for Service. TaskScheduler cannot be parented to Game .")
+        assert(game:GetService("AccountService") == nil and game:GetService("TaskScheduler") == nil)
+        assert(err(function() return game:GetService("StudioService") end) == "'StudioService' is not a valid Service name")
+        assert(err(function() return game:FindService("StudioService") end) == "'StudioService' is not a valid Service name")
+        assert(err(function() return game:GetService("LuaSettings") end) == "Invalid parent for Service. LuaSettings cannot be parented to " .. game.Name .. " .")
     "#).exec().unwrap();
 }
 
@@ -7418,6 +7423,103 @@ fn engine_services_answer_their_members_like_a_real_client() {
         return table.concat(bad, "\n")
     "##).eval().unwrap();
     assert!(report.is_empty(), "engine service members differ from a real 0.751 client:\n{report}");
+}
+
+// game:FindService / game:GetService / game:FindService for every service
+// class (engine_classes.rs SERVICE_CLASSES) against a real 0.751 client in Work
+// at a Pizza Place (read with an executor at identity 8, 23 Dec 2026; fixture
+// service-lookup-0751.list). The executor hides the engine's locked services
+// the way the engine does for a game script, so the lookups run as a
+// LocalScript would (identity 2, no Plugin capability), in a world holding the
+// services a live session's server replicates, the hidden ones included
+// (RobloxReplicatedStorage, CSGDictionaryService, PlaceSettings...).
+#[test]
+fn service_lookups_answer_like_a_real_client() {
+    let mut nodes = vec![json!({"id":"game","class_name":"DataModel","name":"Game","parent":null,"properties":{},"server_owned":true})];
+    let mut services = serde_json::Map::new();
+    for class in [
+        "Workspace", "Players", "Lighting", "ReplicatedFirst", "ReplicatedStorage", "StarterGui",
+        "StarterPack", "StarterPlayer", "SoundService", "Chat", "LocalizationService", "Teams",
+        "TestService", "TextChatService", "MaterialService", "JointsService", "InsertService",
+        "ProximityPromptService", "VoiceChatService", "AdService", "AssetService",
+        "AvatarCreationService", "AvatarEditorService", "BadgeService", "CaptureService",
+        "CollectionService", "CommerceService", "ContentProvider", "ContextActionService", "Debris",
+        "FeatureRestrictionManager", "FriendService", "GamepadService", "GenerationService",
+        "GuiService", "HeapProfilerService", "HttpService", "MarketplaceService",
+        "ModerationService", "PathfindingService", "PhysicsService", "PointsService",
+        "RecommendationService", "ScriptProfilerService", "SocialService", "TextService",
+        "TweenService", "VRService", "VideoService",
+        // Replicated, but hidden from game scripts on a real client.
+        "AvatarChatService", "AvatarSettings", "CSGDictionaryService", "EditableService",
+        "ExperienceAuthService", "LodDataService", "PlaceSettings", "PlatformLibraries",
+        "PlayerHydrationService", "RobloxReplicatedStorage", "RobloxServerStorage",
+        "RuntimeContentService", "SafetyService", "SlimAnimationReplicationService",
+        "SlimReplicationService",
+    ] {
+        let id = format!("svc-{class}");
+        let name = super::world::service_default_name(class);
+        nodes.push(json!({"id":id,"class_name":class,"name":name,"parent":"game","properties":{},"server_owned":true}));
+        services.insert(class.to_owned(), json!(id));
+    }
+    let snapshot = json!({"version":1,"sequence":3,"services":services,"nodes":nodes});
+    let world = Rc::new(RefCell::new(World::from_snapshot(&snapshot, None).unwrap()));
+    let lua = Lua::new();
+    let sched = Rc::new(RefCell::new(super::scheduler::Scheduler::new()));
+    super::scheduler::install(&lua, &sched).unwrap();
+    super::install_bindings(&lua, &world).unwrap();
+    let expected = include_str!("../../../tests/fixtures/real-client/service-lookup-0751.list");
+    lua.globals().set("EXPECTED", expected).unwrap();
+    let names = lua.create_sequence_from(crate::engine_classes::service_classes().iter().copied()).unwrap();
+    lua.globals().set("NAMES", names).unwrap();
+    let scenario = lua.load(r##"
+        setthreadidentity(2)
+        -- The dump's own formatter (svc-real.luau). The real client's DataModel
+        -- is named "Ugc"; the table is compared with this world's name for it.
+        local dm = tostring(game)
+        local function outcome(n)
+            local okf0, f0 = pcall(function() return game:FindService(n) end) if not okf0 then f0 = "E:" .. tostring(f0) end
+            local ok, v = pcall(function() return game:GetService(n) end)
+            local r
+            if not ok then r = "E:" .. tostring(v)
+            elseif v == nil then r = "nil"
+            else r = "I:" .. v.ClassName .. ":" .. v.Name .. ":" .. tostring(v.Parent) end
+            local okf1, f1 = pcall(function() return game:FindService(n) end) if not okf1 then f1 = "E:" .. tostring(f1) end
+            return (type(f0) == "string" and f0 or (f0 and "pre" or "nopre")) .. "|" .. r .. "|"
+                .. (type(f1) == "string" and f1 or (f1 and "post" or "nopost"))
+        end
+        local want, bad = {}, {}
+        for line in EXPECTED:gmatch("[^\n]+") do
+            if line:sub(1, 1) ~= "#" then
+                local name, value = line:match("^([%w_]+)=(.*)$")
+                assert(name, "bad fixture line " .. line)
+                want[name] = (value:gsub(":Ugc|", ":" .. dm .. "|"):gsub(" Ugc %.", " " .. dm .. " ."))
+            end
+        end
+        for _, n in NAMES do
+            local got = outcome(n)
+            if want[n] == nil then
+                table.insert(bad, n .. " has no real-client line")
+            elseif got ~= want[n] then
+                table.insert(bad, n .. "  REAL=" .. want[n] .. "  ROVE=" .. got)
+            end
+            if got:find("unavailable in snapshot", 1, true) then
+                table.insert(bad, n .. " gave Rove's invented error")
+            end
+        end
+        -- game.<Name> on a service a game script may not see is nil, with the
+        -- engine's warning, as for game.CoreGui.
+        if game.CoreGui ~= nil or game.RobloxReplicatedStorage ~= nil then
+            table.insert(bad, "a hidden service is reachable by game.<Name>")
+        end
+        REPORT = table.concat(bad, "\n")
+    "##).into_function().unwrap();
+    super::scheduler::enqueue(&lua, scenario, mlua::MultiValue::new()).unwrap();
+    for _ in 0..3 {
+        let step = super::scheduler::step(&lua, &sched, std::time::Instant::now(), std::time::Duration::from_millis(60));
+        assert!(step.errors.is_empty(), "{:?}", step.errors);
+    }
+    let report: String = lua.globals().get("REPORT").expect("the lookups finished");
+    assert!(report.is_empty(), "service lookups differ from a real 0.751 client:\n{report}");
 }
 
 /// The nodes a server sent for the deprecated-alias checks below, as read on

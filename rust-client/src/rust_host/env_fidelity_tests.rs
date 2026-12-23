@@ -688,7 +688,9 @@ fn physics_rate_and_jobs_follow_completed_frames_not_scheduler_polls() {
         assert(net.IncomingReplicationLag==0)
         net.IncomingReplicationLag=0.125
         assert(settings().Network.IncomingReplicationLag==0.125)
-        assert(not pcall(function() game:GetService("NetworkSettings") end))
+        -- A real 0.751 client gives nil here (a server refuses it with "Invalid
+        -- parent for Service"); read on a real 0.751 client, 23 Dec 2026.
+        assert(game:GetService("NetworkSettings") == nil and game:FindService("NetworkSettings") == nil)
         assert(s:FindService("Workspace")==nil)
     "#).exec().unwrap();
     let step = |dt| {

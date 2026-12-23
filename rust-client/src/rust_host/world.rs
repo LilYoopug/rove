@@ -9422,6 +9422,27 @@ fn local_service_supported(class: &str) -> bool {
             | "UserService"
             | "CreatorStoreService"
             | "SpawnerService"
+            // Services a real 0.751 client makes on the first GetService
+            // (FindService gives nil before it, the service after; read on a
+            // real 0.751 client, 23 Dec 2026). See CLIENT_LAZY_SERVICES.
+            | "AnimationFromVideoCreatorService"
+            | "AssetDeliveryProxy"
+            | "HeightmapImporterService"
+            | "IncrementalPatchBuilder"
+            | "InstanceExtensionsService"
+            | "InstanceRegistryService"
+            | "LinkedInstanceService"
+            | "PackageService"
+            | "PlayerDataService"
+            | "PopLatencyService"
+            | "Preloaded"
+            | "PublishService"
+            | "SceneAnalysisService"
+            | "SerializationService"
+            | "StartupMessageService"
+            | "UGCValidationService"
+            | "VisibilityCheckDispatcher"
+            | "VisualizationModeService"
     )
 }
 
@@ -11211,7 +11232,14 @@ impl UserData for InstanceHandle {
                     .flatten()
                 {
                     IndexStep::Workspace(id)
-                } else if node_class == "DataModel" && local_service_supported(key) {
+                } else if node_class == "DataModel"
+                    && ((local_service_supported(key) && !client_lazy_service(key))
+                        || (locked_service_hidden(lua, key) && child_for_index(&world, &this.id, key).is_some()))
+                {
+                    // A service a game script may not see reads as nil with
+                    // the engine's warning (see the ClientService arm below);
+                    // one the client makes only on GetService is no child
+                    // until then, so the read looks for a child.
                     IndexStep::ClientService(key)
                 } else if super::reflection::not_scriptable(node_class, key)
                     && !super::instance_helpers::made_scriptable(lua, &ctx, &this.id, key)
@@ -13362,13 +13390,25 @@ fn next_world_uid() -> u64 {
 /// `Nope is not a valid member of Part "Part"`, and a declared property converts the
 /// value by its declared type (`assign_declared_type`). Detection scripts probe both.
 /// The Name Roblox gives a service whose Name is not its class (checked:
-/// game:GetService("RunService").Name is "Run Service").
+/// game:GetService("RunService").Name is "Run Service"). Several services a
+/// real 0.751 client makes are named "Instance" (read on a real 0.751 client,
+/// 23 Dec 2026).
 pub(crate) fn service_default_name(class: &str) -> &str {
     match class {
         "RunService" => "Run Service",
         "ScriptContext" => "Script Context",
         "TeleportService" => "Teleport Service",
-        "PathfindingService" => "Instance",
+        "PathfindingService"
+        | "AnimationFromVideoCreatorService"
+        | "AssetDeliveryProxy"
+        | "IncrementalPatchBuilder"
+        | "InstanceRegistryService"
+        | "LinkedInstanceService"
+        | "PackageService"
+        | "PublishService"
+        | "StartupMessageService"
+        | "VirtualUser"
+        | "VisibilityCheckDispatcher" => "Instance",
         other => other,
     }
 }
@@ -13504,6 +13544,19 @@ fn get_service_member(lua: &Lua, this: &InstanceHandle, name: String) -> mlua::R
     if !receiver_is_game {
         return Err(not_service_provider(lua, &ctx, &this.id, "GetService"));
     }
+    let lookup = client_service_lookup(&name);
+    match lookup {
+        ClientServiceLookup::Unknown => {
+            return Err(mlua::Error::RuntimeError(format!("'{name}' is not a valid Service name")));
+        }
+        ClientServiceLookup::Refused => {
+            let datamodel = ctx.borrow().nodes.header_name(&this.id).map(|name| name.into_owned()).unwrap_or_default();
+            return Err(mlua::Error::RuntimeError(format!(
+                "Invalid parent for Service. {name} cannot be parented to {datamodel} ."
+            )));
+        }
+        _ => {}
+    }
     if locked_service_hidden(lua, &name) {
         return Ok(Value::Nil);
     }
@@ -13521,40 +13574,69 @@ fn get_service_member(lua: &Lua, this: &InstanceHandle, name: String) -> mlua::R
     let _ = receiver_class;
     // Roblox's wording for a name that is no class; a class that is no
     // service gives nil (checked on a Roblox server).
-    if !super::enums::api_class_is_service(&name) {
-        if service_lookup_names_class(&name) {
-            return Ok(Value::Nil);
-        }
-        return Err(mlua::Error::RuntimeError(format!("'{name}' is not a valid Service name")));
-    }
-    // Services a Roblox game does not hold: GetService gives nil for most (LoginService,
-    // which Pet Simulator 99 asks for) and refuses the rest, as a real server does.
-    if service_lookup_outcomes::SERVICES_GIVING_NIL.binary_search(&name.as_str()).is_ok() {
-        return Ok(Value::Nil);
-    }
-    if service_lookup_outcomes::SERVICES_NOT_VALID.binary_search(&name.as_str()).is_ok() {
-        return Err(mlua::Error::RuntimeError(format!("'{name}' is not a valid Service name")));
-    }
-    if let Some((_, message)) = service_lookup_outcomes::SERVICES_REFUSED
-        .iter()
-        .find(|(service, _)| *service == name)
+    if lookup == ClientServiceLookup::Other
+        && !super::enums::api_class_is_service(&name)
+        && !service_lookup_names_class(&name)
     {
-        return Err(mlua::Error::RuntimeError((*message).into()));
+        return Err(mlua::Error::RuntimeError(format!("'{name}' is not a valid Service name")));
     }
-    Err(mlua::Error::RuntimeError(format!(
-        "service unavailable in snapshot: {name}"
-    )))
+    // A service the client does not make (CLIENT_ABSENT_SERVICES: LoginService,
+    // which Pet Simulator 99 asks for, DataStoreService, NetworkSettings...),
+    // or a class that is no service: nil, as on a real 0.751 client.
+    Ok(Value::Nil)
 }
 
 #[path = "service_lookup_outcomes.rs"]
 mod service_lookup_outcomes;
 
-/// Roblox (checked on a server): the engine's locked services are out of reach of a
-/// thread without the Plugin capability (game scripts, identity 0 and 2).
-/// `GetService`/`FindService` give nil, and `game.CoreGui` gives nil with the warning
-/// "Current thread doesn't have permissions to access child CoreGui of class DataModel".
+/// What a real 0.751 client's GetService/FindService does with a name
+/// (service_lookup_outcomes.rs, read on the real client, 23 Dec 2026).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClientServiceLookup {
+    /// Not a service name the client build knows: both fail.
+    Unknown,
+    /// Not given to a game script: nil.
+    Absent,
+    /// A settings class GetService refuses under the DataModel.
+    Refused,
+    /// Everything else: the service Rove holds or makes, or the API lookup.
+    Other,
+}
+
+fn client_service_lookup(name: &str) -> ClientServiceLookup {
+    let listed = |table: &[&str]| table.binary_search(&name).is_ok();
+    if listed(service_lookup_outcomes::CLIENT_UNKNOWN_SERVICES) {
+        ClientServiceLookup::Unknown
+    } else if listed(service_lookup_outcomes::CLIENT_ABSENT_SERVICES) {
+        ClientServiceLookup::Absent
+    } else if listed(service_lookup_outcomes::CLIENT_REFUSED_SERVICES) {
+        ClientServiceLookup::Refused
+    } else {
+        ClientServiceLookup::Other
+    }
+}
+
+/// Whether the real client makes `class` only on the first GetService, so it
+/// is no child of the DataModel before that (read on a real 0.751 client,
+/// 23 Dec 2026).
+fn client_lazy_service(class: &str) -> bool {
+    service_lookup_outcomes::CLIENT_LAZY_SERVICES.binary_search(&class).is_ok()
+}
+
+/// Roblox: the engine's locked services are out of reach of a thread without
+/// the Plugin capability (game scripts, identity 0 and 2). `GetService`/
+/// `FindService` give nil, and `game.CoreGui` gives nil with the warning
+/// "Current thread doesn't have permissions to access child CoreGui of class
+/// DataModel" (checked on a server). A real 0.751 client answers nil the same
+/// way for every service in CLIENT_ABSENT_SERVICES, the ones it holds
+/// (CoreGui, CorePackages, RobloxReplicatedStorage, CSGDictionaryService...)
+/// and the ones it never makes (DataStoreService, ServerStorage...); Rove,
+/// which holds some of those (the server replicates them, or Rove's own code
+/// needs them), hides them the same way. Rust code and executor functions
+/// (gethui, getinstances) still reach them.
 fn locked_service_hidden(lua: &Lua, name: &str) -> bool {
-    matches!(name, "CoreGui" | "CorePackages") && !super::scheduler::has_capability(lua, "Plugin")
+    client_service_lookup(name) == ClientServiceLookup::Absent
+        && !super::scheduler::has_capability(lua, "Plugin")
 }
 
 /// `FindService` on a service provider.
@@ -13609,12 +13691,25 @@ fn find_service_member(lua: &Lua, this: &InstanceHandle, name: String) -> mlua::
     if !receiver_is_game {
         return Err(not_service_provider(lua, &ctx, &this.id, "FindService"));
     }
+    let lookup = client_service_lookup(&name);
+    match lookup {
+        ClientServiceLookup::Unknown => {
+            return Err(mlua::Error::RuntimeError(format!("'{name}' is not a valid Service name")));
+        }
+        // UserGameSettings lives under UserSettings, not the DataModel.
+        ClientServiceLookup::Refused => return Ok(Value::Nil),
+        _ => {}
+    }
     if locked_service_hidden(lua, &name) {
         return Ok(Value::Nil);
     }
     let id = mapped.or(local_id);
     match id {
         Some(id) => instance(lua, &ctx, &id),
+        // A service class the real client knows (service_lookup_outcomes.rs).
+        None if lookup != ClientServiceLookup::Other || crate::engine_classes::is_service_class(&name) => {
+            Ok(Value::Nil)
+        }
         // Roblox looks the name up as a class first: an unknown one fails with
         // `'Bogus' is not a valid Service name`, while a class that is no service
         // (`Part`) or one of the legacy lowercase class names gives nil (checked on a
