@@ -436,10 +436,14 @@ struct LayoutScratch {
     // Per-parent sibling slots in draw order. Do not reorder the layout
     // arena: list, grid and page layouts depend on its original order.
     paint_slots: Vec<(i64, u32)>,
+    /// Lay out trees that are not on the local display the way the engine
+    /// measures them for script reads (see `with_measure_scratch`).
+    measure_detached: bool,
 }
 
 impl LayoutScratch {
     fn reset_for_pass(&mut self) {
+        self.measure_detached = false;
         const CAP: usize = 256;
         self.boxes.clear();
         if self.boxes.capacity() > CAP * 2 {
@@ -511,6 +515,65 @@ impl LayoutScratch {
 
 thread_local! {
     static LAYOUT_SCRATCH: RefCell<LayoutScratch> = RefCell::new(LayoutScratch::default());
+}
+
+/// A layout pass for what a script reads (AbsoluteSize, TextBounds,
+/// AbsoluteContentSize, ...). Read on a real 0.751 client, 23 Dec 2026, the
+/// engine lays out every GUI tree that hangs off the DataModel, shown or not:
+/// a ScreenGui in ReplicatedStorage or StarterGui is the screen less the
+/// topbar (1000x542 in a 1000x600 window) and its contents, TextBounds and
+/// layouts are measured inside it; a SurfaceGui reads its CanvasSize; a
+/// BillboardGui outside Workspace and the player's GUI reads 0, 0; a GuiObject
+/// whose parent is no layer at all (a Frame in a ModuleScript) is sized
+/// against 0, 0 (Size {1,0},{0,32} reads 0, 32). A GUI tree with no
+/// DataModel-side root (an unparented Frame) is not measured this way.
+fn with_measure_scratch<R>(f: impl FnOnce(&mut LayoutScratch) -> R) -> R {
+    with_layout_scratch(|scratch| {
+        scratch.measure_detached = true;
+        f(scratch)
+    })
+}
+
+/// The pass a script read of `id` uses: the measuring pass when its GUI
+/// tree hangs off the DataModel, else the display pass.
+fn read_pass<R>(ctx: &WorldRef, id: &str, f: impl FnOnce(&mut LayoutScratch) -> R) -> R {
+    if gui_tree_is_rooted(ctx, id) {
+        with_measure_scratch(f)
+    } else {
+        with_layout_scratch(f)
+    }
+}
+
+/// The GUI chain above `id` reaches some non-GUI instance (a service, a
+/// Folder, a ScreenGui's parent...) rather than ending at an unparented
+/// GuiObject.
+fn gui_tree_is_rooted(ctx: &WorldRef, id: &str) -> bool {
+    let mut current = id.to_owned();
+    for _ in 0..=MAX_DEPTH {
+        let Some(p) = parent(ctx, &current) else {
+            return false;
+        };
+        if !fast_is_gui_object(ctx, &p) {
+            return true;
+        }
+        current = p;
+    }
+    false
+}
+
+/// A BillboardGui the engine can draw: one in Workspace, a PlayerGui or
+/// CoreGui. One kept elsewhere (ReplicatedStorage, a ModuleScript) reads
+/// AbsoluteSize 0, 0 on a real 0.751 client (23 Dec 2026), whatever its Size.
+fn billboard_is_placed(world: &world::World, id: &str) -> bool {
+    let mut next = world.nodes.parent(id).flatten();
+    for _ in 0..=MAX_DEPTH {
+        let Some(p) = next else { return false };
+        if matches!(world.nodes.class_name(&p), Some("Workspace" | "PlayerGui" | "CoreGui")) {
+            return true;
+        }
+        next = world.nodes.parent(&p).flatten();
+    }
+    false
 }
 
 fn with_layout_scratch<R>(f: impl FnOnce(&mut LayoutScratch) -> R) -> R {
@@ -1719,7 +1782,7 @@ fn measured_text_box(ctx: &WorldRef, id: &str) -> Result<([f64; 2], [f64; 2]), S
         let world = ctx.borrow();
         DisplayInfo::from_world(&world)
     };
-    let area = with_layout_scratch(|scratch| box_for_scratch(ctx, id, disp, scratch, None, 0))?;
+    let area = read_pass(ctx, id, |scratch| box_for_scratch(ctx, id, disp, scratch, None, 0))?;
     let scale = area.scale.max(f64::MIN_POSITIVE);
     let mut available = [area.w.max(0.0), area.h.max(0.0)];
     if let Some(padding) = component(ctx, id, "UIPadding") {
@@ -1759,7 +1822,14 @@ fn measured_text_box(ctx: &WorldRef, id: &str) -> Result<([f64; 2], [f64; 2]), S
         best
     } else {
         let size = read_f64(ctx, id, "TextSize", 14.).clamp(minimum, maximum);
-        text_measure_at_size(ctx, id, width, Some(size))?
+        let mut bounds = text_measure_at_size(ctx, id, width, Some(size))?;
+        // An empty label or button still holds one line: TextBounds 0, 14 at
+        // TextSize 14 (read on a real 0.751 client, 23 Dec 2026).
+        if bounds == [0., 0.] && prop(ctx, id, "Text", Json::Null).as_str() == Some("") {
+            let spacing = number(&prop(ctx, id, "LineHeight", json!(1)), 1.);
+            bounds[1] = (size * spacing).ceil();
+        }
+        bounds
     };
     measured[0] *= area.scale;
     measured[1] *= area.scale;
@@ -1912,7 +1982,7 @@ fn compute_box_uncached(
     let mut b = Box2::default();
     if is_screen_gui {
         let attached = screen_is_attached(&ctx.borrow(), id);
-        if attached {
+        if attached || scratch.measure_detached {
             ensure_modifiers(ctx, id, shared_id, scratch);
             let screen_scale = scratch
                 .modifiers
@@ -1938,11 +2008,16 @@ fn compute_box_uncached(
                 b = Box2 {
                     x, y, w: width, h: height,
                     scale: screen_scale,
-                    attached: w > 0. && h > 0.,
+                    attached: attached && w > 0. && h > 0.,
                     ..Box2::default()
                 };
             }
         }
+    } else if scratch.measure_detached
+        && class_is(ctx, id, "BillboardGui")
+        && !billboard_is_placed(&ctx.borrow(), id)
+    {
+        b.scale = 1.;
     } else if matches!(ctx.borrow().nodes.class_name(id), Some("SurfaceGui" | "BillboardGui" | "AdGui")) {
         // A point supplied directly to a non-screen layer is in its own
         // canvas, not in the screen-space stack used for player input.
@@ -1965,7 +2040,7 @@ fn compute_box_uncached(
             override_boxes.as_deref_mut(),
             depth + 1,
         )?;
-        if !pb.attached {
+        if !pb.attached && !scratch.measure_detached {
             return Ok(b);
         }
         // Rotate about the actual parent, not its padded or scrolled content.
@@ -2042,7 +2117,7 @@ fn compute_box_uncached(
         b.h = (sy[0] * (if constraint == 1 { pb.w } else { pb.h }) + sy[1] * pb.scale).max(0.)
             * own_scale;
         b.scale = pb.scale * own_scale;
-        b.attached = true;
+        b.attached = pb.attached;
         if let Some(sc) = own_size_constraint {
             let (min, max) = sc.bounds_at_scale(b.scale);
             b.w = b.w.clamp(min[0], max[0]);
@@ -2108,7 +2183,7 @@ fn compute_box_uncached(
                         override_boxes.as_deref_mut(),
                         depth + 2,
                     )?;
-                    if gp_box.attached {
+                    if gp_box.attached || scratch.measure_detached {
                         let gp_area = padded_container_area(ctx, &gp, &gp_shared, gp_box, scratch);
                         apply_table_cell_layout(
                             ctx, &gp_shared, &table_id, id, gp_area, &mut b, scratch,
@@ -2118,6 +2193,18 @@ fn compute_box_uncached(
             }
         }
         b.inherit_rotation(parent_box);
+    } else if scratch.measure_detached {
+        // A Folder only organizes; anything else that is no layer measures
+        // its GUI children against 0, 0 (offsets still count).
+        if class_is(ctx, id, "Folder") {
+            if let Some(p) = parent(ctx, id) {
+                let mut pb =
+                    box_for_scratch(ctx, &p, display, scratch, override_boxes, depth + 1)?;
+                pb.attached = false;
+                return Ok(pb);
+            }
+        }
+        b.scale = 1.;
     }
     Ok(b)
 }
@@ -2878,8 +2965,11 @@ fn apply_grid_layout(
         }
     }
     .ok_or("invalid grid CellPadding")?;
-    let cw = (cell_x[0] * area.w + cell_x[1] * area.scale).max(0.);
-    let ch = (cell_y[0] * area.h + cell_y[1] * area.scale).max(0.);
+    // A cell is never under one pixel: a {0.22,0},{0.22,0} grid in a 0x0
+    // ScrollingFrame reads AbsoluteCellSize 1, 1 (and content 1, 1) on a real
+    // 0.751 client, 23 Dec 2026.
+    let cw = (cell_x[0] * area.w + cell_x[1] * area.scale).max(1.);
+    let ch = (cell_y[0] * area.h + cell_y[1] * area.scale).max(1.);
     let px = pad_x[0] * area.w + pad_x[1] * area.scale;
     let py = pad_y[0] * area.h + pad_y[1] * area.scale;
     if ![cw, ch, px, py].iter().all(|v| v.is_finite()) {
@@ -5129,8 +5219,8 @@ fn scroll_canvas_extent_scratch(
                 .unwrap_or(([0., 5.], [0., 5.]));
             (cs.0, cs.1, cp.0, cp.1)
         };
-        let cw = (x[0] * area.w + x[1] * area.scale).max(0.);
-        let ch = (y[0] * area.h + y[1] * area.scale).max(0.);
+        let cw = (x[0] * area.w + x[1] * area.scale).max(1.);
+        let ch = (y[0] * area.h + y[1] * area.scale).max(1.);
         let dx = px[0] * area.w + px[1] * area.scale;
         let dy = py[0] * area.h + py[1] * area.scale;
         let mut count = 0usize;
@@ -5998,9 +6088,10 @@ fn absolute_box(ctx: &WorldRef, id: &str) -> Box2 {
             .and_then(|c| c.boxes.get(id).copied())
     });
     let size = disp.size;
+    let rooted = gui_tree_is_rooted(ctx, id);
     let computed = match cached {
         Some(b) => Ok(b),
-        None => with_layout_scratch(|scratch| {
+        None => read_pass(ctx, id, |scratch| {
             let result = box_for_scratch(ctx, id, disp, scratch, None, 0);
             if result.is_ok() && !scratch.used_provisional {
                 let boxes = std::mem::take(&mut scratch.boxes);
@@ -6019,7 +6110,7 @@ fn absolute_box(ctx: &WorldRef, id: &str) -> Box2 {
     };
     computed
         .ok()
-        .filter(|b| b.attached || b.w != 0. || b.h != 0.)
+        .filter(|b| rooted || b.attached || b.w != 0. || b.h != 0.)
         .unwrap_or_else(|| detached_box(ctx, id, size.unwrap_or([0., 0.]), 0))
 }
 pub(super) fn query_size(ctx: &WorldRef, id: &str) -> Option<[f64; 2]> {
@@ -6082,13 +6173,14 @@ fn absolute_canvas_size(
         return display_vector(lua, 0., 0.).map(Some);
     }
     let disp = DisplayInfo::from_world(&ctx.borrow());
-    let canvas = with_layout_scratch(|scratch| -> Result<[f64; 2], String> {
+    let canvas = read_pass(ctx, id, |scratch| -> Result<[f64; 2], String> {
         // Roblox (checked): measured like AbsoluteSize even when the frame
         // isn't on screen (inside an unparented Frame, or a ScreenGui in
         // ReplicatedStorage), never an error.
+        let measured = scratch.measure_detached;
         let box_ = box_for_scratch(ctx, id, disp, scratch, None, 0)
             .ok()
-            .filter(|b| b.attached || b.w != 0. || b.h != 0.)
+            .filter(|b| measured || b.attached || b.w != 0. || b.h != 0.)
             .unwrap_or_else(|| detached_box(ctx, id, disp.size.unwrap_or([0., 0.]), 0));
         let shared = shared_id_for(ctx, id);
         Ok(scroll_canvas_extent_scratch(ctx, id, &shared, box_, scratch))
@@ -6108,13 +6200,14 @@ fn absolute_window_size(
         return display_vector(lua, 0., 0.).map(Some);
     }
     let disp = DisplayInfo::from_world(&ctx.borrow());
-    let (box_, canvas) = with_layout_scratch(|scratch| -> Result<(Box2, [f64; 2]), String> {
+    let (box_, canvas) = read_pass(ctx, id, |scratch| -> Result<(Box2, [f64; 2]), String> {
         // Roblox (checked): measured like AbsoluteSize even when the frame
         // isn't on screen (inside an unparented Frame, or a ScreenGui in
         // ReplicatedStorage), never an error.
+        let measured = scratch.measure_detached;
         let box_ = box_for_scratch(ctx, id, disp, scratch, None, 0)
             .ok()
-            .filter(|b| b.attached || b.w != 0. || b.h != 0.)
+            .filter(|b| measured || b.attached || b.w != 0. || b.h != 0.)
             .unwrap_or_else(|| detached_box(ctx, id, disp.size.unwrap_or([0., 0.]), 0));
         let shared = shared_id_for(ctx, id);
         let canvas = scroll_canvas_extent_scratch(ctx, id, &shared, box_, scratch);
@@ -6171,7 +6264,7 @@ fn absolute_content_size(
         return display_vector(lua, 0., 0.).map(Some);
     };
     let disp = DisplayInfo::from_world(&ctx.borrow());
-    let (width, height) = with_layout_scratch(|scratch| -> Result<(f64, f64), String> {
+    let (width, height) = read_pass(ctx, id, |scratch| -> Result<(f64, f64), String> {
         let area = box_for_scratch(ctx, &container, disp, scratch, None, 0)?;
         let container_shared = shared_id_for(ctx, &container);
         ensure_modifiers(ctx, &container, &container_shared, scratch);
@@ -6230,7 +6323,7 @@ fn absolute_cell_size(
     let disp = DisplayInfo::from_world(&ctx.borrow());
     // Roblox (checked): with no parent the cells are sized against an empty area.
     let area = match parent(ctx, id) {
-        Some(container) => with_layout_scratch(|scratch| box_for_scratch(ctx, &container, disp, scratch, None, 0))
+        Some(container) => read_pass(ctx, id, |scratch| box_for_scratch(ctx, &container, disp, scratch, None, 0))
             .map_err(err)?,
         None => Box2 { scale: 1.0, ..Box2::default() },
     };
@@ -6249,7 +6342,7 @@ fn absolute_cell_count(
         return display_vector(lua, 0., 0.).map(Some);
     };
     let disp = DisplayInfo::from_world(&ctx.borrow());
-    let (area, mut count) = with_layout_scratch(|scratch| -> Result<(Box2, usize), String> {
+    let (area, mut count) = read_pass(ctx, id, |scratch| -> Result<(Box2, usize), String> {
         let area = box_for_scratch(ctx, &container, disp, scratch, None, 0)?;
         let container_shared = shared_id_for(ctx, &container);
         ensure_modifiers(ctx, &container, &container_shared, scratch);
@@ -6303,9 +6396,10 @@ fn absolute_cell_size_json(ctx: &WorldRef, id: &str, area: Box2) -> (f64, f64) {
         let world = ctx.borrow();
         read_prop_parsed(&world, id, "CellSize", udim2).unwrap_or(([0., 100.], [0., 100.]))
     };
+    // Never under one pixel, as the grid itself lays cells out.
     (
-        (x[0] * area.w + x[1] * area.scale).max(0.),
-        (y[0] * area.h + y[1] * area.scale).max(0.),
+        (x[0] * area.w + x[1] * area.scale).max(1.),
+        (y[0] * area.h + y[1] * area.scale).max(1.),
     )
 }
 

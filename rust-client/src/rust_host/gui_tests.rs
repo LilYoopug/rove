@@ -2614,3 +2614,102 @@ fn gui_service_holds_a_screenshot_hud() {
     .exec()
     .unwrap();
 }
+
+// Read on a real 0.751 client, 23 Dec 2026 (Work at a Pizza Place and
+// Brookhaven): GUI kept off the screen (a ScreenGui in ReplicatedStorage or
+// StarterGui) is still laid out for script reads, so TextBounds,
+// AbsoluteContentSize and AbsoluteCellSize answer measured values rather than
+// 0, 0; a BillboardGui kept outside Workspace reads 0, 0 and its grid's cells
+// are one pixel; a Frame in a ModuleScript is sized against 0, 0.
+#[test]
+fn off_screen_gui_is_measured_like_the_real_client() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("tests/fixtures");
+    let text_ctx = crate::engine_text_measure::Context::new(Some(std::sync::Arc::new(
+        crate::engine_services::local_text::LocalTextBackend::new(root),
+    )));
+    let _scope = crate::engine_text_measure::enter(&text_ctx);
+
+    let (lua, _ctx, _sched) = setup_lua_gui_world();
+    lua.load(
+        r#"
+        local storage = game:GetService("StarterGui")
+        local sg = Instance.new("ScreenGui", storage)
+        -- The screen less nothing (this display has no insets).
+        assert(sg.AbsoluteSize == Vector2.new(800, 600), tostring(sg.AbsoluteSize))
+        local panel = Instance.new("Frame", sg)
+        panel.Size = UDim2.new(0.5, 0, 0, 40)
+        assert(panel.AbsoluteSize == Vector2.new(400, 40), tostring(panel.AbsoluteSize))
+
+        local label = Instance.new("TextLabel", panel)
+        label.Size = UDim2.fromScale(1, 1)
+        label.TextSize = 14
+        label.Text = "Hello"
+        assert(label.TextBounds.X > 0 and label.TextBounds.Y == 14, tostring(label.TextBounds))
+        -- An empty button still has one line: 0, TextSize (real: V2(0,14)).
+        local button = Instance.new("TextButton", panel)
+        button.Size = UDim2.fromScale(1, 1)
+        button.TextSize = 14
+        button.Text = ""
+        assert(button.TextBounds == Vector2.new(0, 14), tostring(button.TextBounds))
+        local box = Instance.new("TextBox", panel)
+        box.Size = UDim2.fromScale(1, 1)
+        box.TextSize = 14
+        box.Text = "x"
+        assert(box.TextBounds.X > 0 and box.TextBounds.Y == 14, tostring(box.TextBounds))
+
+        local list_frame = Instance.new("Frame", sg)
+        list_frame.Size = UDim2.fromOffset(300, 300)
+        local list = Instance.new("UIListLayout", list_frame)
+        list.Padding = UDim.new(0, 0)
+        for i = 1, 2 do
+            local item = Instance.new("Frame", list_frame)
+            item.Size = UDim2.fromOffset(50, 20)
+        end
+        assert(list.AbsoluteContentSize == Vector2.new(50, 40), tostring(list.AbsoluteContentSize))
+
+        local grid_frame = Instance.new("Frame", sg)
+        grid_frame.Size = UDim2.fromOffset(400, 300)
+        local grid = Instance.new("UIGridLayout", grid_frame)
+        grid.CellSize = UDim2.new(0.25, 0, 0, 30)
+        grid.CellPadding = UDim2.new()
+        Instance.new("Frame", grid_frame)
+        assert(grid.AbsoluteCellSize == Vector2.new(100, 30), tostring(grid.AbsoluteCellSize))
+        assert(grid.AbsoluteContentSize == Vector2.new(100, 30), tostring(grid.AbsoluteContentSize))
+
+        -- A BillboardGui kept in storage is drawn nowhere: 0, 0 whatever its Size.
+        local folder = Instance.new("Folder", storage)
+        local billboard = Instance.new("BillboardGui", folder)
+        billboard.Size = UDim2.fromOffset(400, 400)
+        assert(billboard.AbsoluteSize == Vector2.zero, tostring(billboard.AbsoluteSize))
+        local bb_list = Instance.new("UIListLayout", billboard)
+        local icon = Instance.new("ImageLabel", billboard)
+        icon.Size = UDim2.new(1, 0, 0.4, 0)
+        assert(bb_list.AbsoluteContentSize == Vector2.zero, tostring(bb_list.AbsoluteContentSize))
+        local billboard2 = Instance.new("BillboardGui", folder)
+        local container = Instance.new("ScrollingFrame", billboard2)
+        container.Size = UDim2.fromScale(1, 1)
+        local cells = Instance.new("UIGridLayout", container)
+        cells.CellSize = UDim2.fromScale(0.22, 0.22)
+        cells.CellPadding = UDim2.fromScale(0.02, 0.02)
+        Instance.new("Frame", container).Size = UDim2.fromScale(1, 1)
+        assert(cells.AbsoluteCellSize == Vector2.one, tostring(cells.AbsoluteCellSize))
+        assert(cells.AbsoluteContentSize == Vector2.one, tostring(cells.AbsoluteContentSize))
+
+        -- No layer at all: offsets count, scale is of 0, 0.
+        local module = Instance.new("ModuleScript", storage)
+        local header = Instance.new("Frame", module)
+        header.Size = UDim2.new(1, 0, 0, 32)
+        assert(header.AbsoluteSize == Vector2.new(0, 32), tostring(header.AbsoluteSize))
+
+        -- With no parent there is nothing to measure.
+        local loose = Instance.new("TextLabel")
+        loose.Text = "Hello"
+        assert(loose.TextBounds == Vector2.zero, tostring(loose.TextBounds))
+        "#,
+    )
+    .exec()
+    .unwrap();
+}
