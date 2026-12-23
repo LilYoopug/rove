@@ -40,7 +40,8 @@ check(vec(copy.A.WorldPosition,(copy.CFrame*a.CFrame).Position),"clone binds its
 copy:Destroy()
 local before=a.CFrame
 check(not pcall(function()a.WorldRotation=Vector3.zero end) and not pcall(function()c.TransformedCFrame=CFrame.new()end),"read-only poses")
-check(not pcall(function()a.Axis=Vector3.zero end) and frame(a.CFrame,before),"invalid axis rollback")
+-- A zero axis is ignored without an error (real 0.751 client, 23 Dec 2026).
+check(pcall(function()a.Axis=Vector3.zero end) and frame(a.CFrame,before),"zero axis keeps the frame")
 local localChanges,worldChanges=0,0
 local localConnection=a:GetPropertyChangedSignal("Position"):Connect(function()localChanges+=1 end)
 local worldConnection=a:GetPropertyChangedSignal("WorldPosition"):Connect(function()worldChanges+=1 end)

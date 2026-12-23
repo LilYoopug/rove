@@ -485,7 +485,9 @@ fn pivot_scale_and_reparent_refresh_attachment_observers() {
 fn bad_inputs_readonly_fields_and_deep_hierarchies_are_safe() {
     run(r#"
         local a=Instance.new("Bone");a.CFrame=CFrame.new(1,2,3)
-        for key,v in pairs({Axis=Vector3.zero,SecondaryAxis=Vector3.xAxis,Position=Vector3.new(0/0,0,0),WorldPosition={},WorldRotation=Vector3.zero,TransformedCFrame=CFrame.new(),TransformedWorldCFrame=CFrame.new(),Transform=Vector3.zero}) do
+        -- A zero axis is ignored without an error (real 0.751 client, 23 Dec 2026).
+        a.Axis=Vector3.zero;frame(a.CFrame,CFrame.new(1,2,3))
+        for key,v in pairs({SecondaryAxis=Vector3.xAxis,Position=Vector3.new(0/0,0,0),WorldPosition={},WorldRotation=Vector3.zero,TransformedCFrame=CFrame.new(),TransformedWorldCFrame=CFrame.new(),Transform=Vector3.zero}) do
             assert(not pcall(function()a[key]=v end),key);frame(a.CFrame,CFrame.new(1,2,3))
         end
         local p=Instance.new("Part",workspace);p.CFrame=CFrame.new(10,0,0)
@@ -549,7 +551,7 @@ frame(a.CFrame.Rotation,CFrame.fromMatrix(Vector3.zero,a.Axis,a.SecondaryAxis,a.
 vec(a.Position,Vector3.new(1,2,3))
 a.CFrame=CFrame.identity;assert(select('#',a:SetAxis(Vector3.yAxis))==0)
 vec(a.Axis,Vector3.yAxis);near(a.Axis:Dot(a.SecondaryAxis),0)
-assert(not pcall(function()a.Axis=Vector3.zero end))
+local axis=a.Axis;a.Axis=Vector3.zero;vec(a.Axis,axis)
 assert(not pcall(function()a.SecondaryAxis=a.Axis end))
 local get=a.GetAxis;assert(not pcall(get,Instance.new("Folder")))"###,
     );

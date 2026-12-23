@@ -187,7 +187,8 @@ fn invalid_damage_is_rejected_without_mutation() {
         end
         assert(not pcall(function() h:TakeDamage() end))
         assert(not pcall(function() h:TakeDamage(nil) end))
-        assert(not pcall(function() h.Health=math.huge end))
+        -- A real 0.751 client takes Health = math.huge as MaxHealth (23 Dec 2026).
+        h.Health=math.huge;assert(h.Health==100)
     "#,
     );
     settle(&mut vm);

@@ -44,6 +44,24 @@ fn setup() -> Runtime {
     execute(&mut r, SETUP);
     r
 }
+/// A received camera. A script's ViewStretch write is ignored (a real 0.751 client
+/// reads 1 after any, 23 Dec 2026), so a stretch arrives as received updates.
+fn received_setup() -> Runtime {
+    let mut r = Runtime::new(json!({"version":1,"sequence":1,"display":{"size":[800,600]},
+        "services":{"Workspace":"ws","GuiService":"gui"},"nodes":[
+        {"id":"ws","class_name":"Workspace","name":"Workspace","parent":null,"properties":{"CurrentCamera":{"$ref":"camera"}}},
+        {"id":"gui","class_name":"GuiService","name":"GuiService","parent":null,"properties":{}},
+        {"id":"camera","class_name":"Camera","name":"Camera","parent":"ws","properties":{"CFrame":{"$cframe":{"position":[0,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}},"FieldOfView":90,"FieldOfViewMode":{"$enum":{"type":"FieldOfViewMode","name":"Vertical","value":0}},"ViewStretch":1,"NearPlaneZ":-0.1}}
+    ]}),32).unwrap();
+    let local = "c=Instance.new('Camera');c.CFrame=CFrame.new();c.FieldOfView=90\nc.Parent=Instance.new('Folder',workspace);workspace.CurrentCamera=c";
+    assert!(SETUP.contains(local));
+    execute(&mut r, &SETUP.replacen(local, "c=workspace.CurrentCamera", 1));
+    r
+}
+fn stretch(r: &mut Runtime, sequence: u64, value: f64) {
+    let reply=r.call(json!({"op":"update","delta":{"version":1,"delta":true,"sequence":sequence,"actions":[{"sequence":sequence,"kind":"set","id":"camera","fields":{"ViewStretch":value}}]}})).unwrap();
+    assert_eq!(reply["ok"], true, "{reply}");
+}
 fn resize(r: &mut Runtime, sequence: u64, display: Value) {
     let reply=r.call(json!({"op":"update","delta":{"version":1,"delta":true,"sequence":sequence,"actions":[],"display":display}})).unwrap();
     assert_eq!(reply["ok"], true, "{reply}");
@@ -160,11 +178,11 @@ fn projecting_a_point_on_each_ray_round_trips_across_the_surface() {
 
 #[test]
 fn ray_and_projection_follow_immediate_pose_and_lens_changes() {
-    let mut r = setup();
+    let mut r = received_setup();
     execute(
         &mut r,
         r#"
-        local function check(x, scale)
+        function check(x, scale)
             local ray = c:ViewportPointToRay(700, 300)
             local direction = Vector3.new(scale, 0, -1).Unit
             vnear(ray.Direction, direction)
@@ -178,8 +196,16 @@ fn ray_and_projection_follow_immediate_pose_and_lens_changes() {
         c.FieldOfView = 60
         check(2.25, math.tan(math.rad(30)))
         c.ViewStretch = 2
-        check(2.25, math.tan(math.rad(30)) / 2)
-        c.ViewStretch = 1
+        assert(c.ViewStretch == 1)
+        check(2.25, math.tan(math.rad(30)))
+    "#,
+    );
+    stretch(&mut r, 2, 2.);
+    execute(&mut r, "check(2.25, math.tan(math.rad(30)) / 2)");
+    stretch(&mut r, 3, 1.);
+    execute(
+        &mut r,
+        r#"
         c.FieldOfView = 90
         c.CFrame = CFrame.new(-.125, 0, 0)
         check(-.125, 1)
@@ -315,7 +341,7 @@ fn lens_setters_keep_angles_coherent_clamp_vertical_and_reject_invalid_input() {
         c.MaxAxisFieldOfView=90;near(math.tan(math.rad(c.FieldOfView/2)),.75)
         c.FieldOfView=-5;assert(c.FieldOfView==1);c.FieldOfView=500;assert(c.FieldOfView==120)
         local before=c.FieldOfView
-        assert(not pcall(function() c.FieldOfView=0/0 end));assert(c.FieldOfView==before)
+        c.FieldOfView=0/0;assert(c.FieldOfView==before)
         assert(not pcall(function() c.FieldOfViewMode=Enum.CameraType.Custom end))
         assert(not pcall(function() c.ViewportSize=Vector2.new(10,10) end))
         c.FieldOfViewMode=Enum.FieldOfViewMode.Diagonal;c:ResetPropertyToDefault('FieldOfViewMode')
@@ -326,11 +352,11 @@ fn lens_setters_keep_angles_coherent_clamp_vertical_and_reject_invalid_input() {
 
 #[test]
 fn view_stretch_changes_horizontal_projection_and_ray_inversely() {
-    let mut r = setup();
+    let mut r = received_setup();
+    stretch(&mut r, 2, 2.);
     execute(
         &mut r,
         r#"
-        c.ViewStretch=2
         local p=c:WorldToViewportPoint(Vector3.new(1,0,-10));near(p.X,460)
         local ray=c:ViewportPointToRay(p.X,p.Y)
         near(ray.Direction.X/-ray.Direction.Z,.1)
@@ -340,17 +366,18 @@ fn view_stretch_changes_horizontal_projection_and_ray_inversely() {
 
 #[test]
 fn max_axis_stretch_preserves_the_longest_axis_in_landscape_and_portrait() {
-    let mut r = setup();
+    let mut r = received_setup();
+    execute(&mut r, "c.FieldOfViewMode=Enum.FieldOfViewMode.MaxAxis");
+    stretch(&mut r, 2, 2.);
     execute(
         &mut r,
         r#"
-        c.FieldOfViewMode=Enum.FieldOfViewMode.MaxAxis;c.ViewStretch=2
         local p=c:WorldToViewportPoint(Vector3.new(1,1,-10));near(p.X,430);near(p.Y,240)
         local ray=c:ViewportPointToRay(p.X,p.Y)
         near(ray.Direction.X/-ray.Direction.Z,.1);near(ray.Direction.Y/-ray.Direction.Z,.1)
     "#,
     );
-    resize(&mut r, 2, json!({"size":[600,800]}));
+    resize(&mut r, 3, json!({"size":[600,800]}));
     execute(
         &mut r,
         r#"
@@ -365,11 +392,12 @@ fn max_axis_stretch_preserves_the_longest_axis_in_landscape_and_portrait() {
 
 #[test]
 fn diagonal_stretch_preserves_corner_angle_and_inverts_off_axis_rays() {
-    let mut r = setup();
+    let mut r = received_setup();
+    execute(&mut r, "c.FieldOfViewMode=Enum.FieldOfViewMode.Diagonal");
+    stretch(&mut r, 2, 2.);
     execute(
         &mut r,
         r#"
-        c.FieldOfViewMode=Enum.FieldOfViewMode.Diagonal;c.ViewStretch=2
         local corner=c:ViewportPointToRay(800,0).Direction
         near(corner.Z,-3/math.sqrt(34))
         local point=Vector3.new(1,1,-5)
@@ -377,9 +405,10 @@ fn diagonal_stretch_preserves_corner_angle_and_inverts_off_axis_rays() {
         assert(visible)
         near(projected.X-400,2*(300-projected.Y))
         vnear(c:ViewportPointToRay(projected.X,projected.Y).Direction,point.Unit)
-        c.ViewStretch=1;local p,on=c:WorldToViewportPoint(Vector3.new(0,0,-5));assert(on)
     "#,
     );
+    stretch(&mut r, 3, 1.);
+    execute(&mut r, "local p,on=c:WorldToViewportPoint(Vector3.new(0,0,-5));assert(on)");
 }
 
 #[test]

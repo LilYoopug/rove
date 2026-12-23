@@ -358,9 +358,11 @@ fn local_color_survives_unrelated_refresh_until_received_color_replaces_it() {
     assert_eq!(
         harness.run(
             r#"
-            assert(math.abs(p.Color.R-0.1)<1e-6)
-            assert(math.abs(p.Color.G-0.2)<1e-6)
-            assert(math.abs(p.Color.B-0.3)<1e-6)
+            -- A part keeps its colour in 8-bit channels: 0.1, 0.2, 0.3 read
+            -- 25, 51, 76 (real 0.751 client, 23 Dec 2026).
+            assert(math.abs(p.Color.R-25/255)<1e-6)
+            assert(math.abs(p.Color.G-51/255)<1e-6)
+            assert(math.abs(p.Color.B-76/255)<1e-6)
             return true
         "#
         ),
