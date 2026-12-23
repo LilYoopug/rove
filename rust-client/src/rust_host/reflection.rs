@@ -438,6 +438,29 @@ pub(super) fn deprecated_alias_of(class_name: &str, key: &str) -> Option<&'stati
         .map(|(_, current)| current.name)
 }
 
+/// The property a deprecated alias is another name for, when the two are one value
+/// (read on a real 0.751 client, 23 Dec 2026): the lower-case spellings
+/// (`part1`, `formFactor`, `Fire.size`), `GuiObject.Transparency`
+/// (BackgroundTransparency), `GuiBase2d.Localize` (AutoLocalize) and
+/// `ConstrainedValue` (Value; hidden rather than deprecated). Both names are
+/// declared in `class_name`'s lineage.
+pub(super) fn script_alias_of(class_name: &str, key: &str) -> Option<&'static str> {
+    let (owner, current) = match key {
+        "Transparency" => ("GuiObject", "BackgroundTransparency"),
+        "Localize" => ("GuiBase2d", "AutoLocalize"),
+        "ConstrainedValue" => ("", "Value"),
+        _ if key.starts_with(|c: char| c.is_ascii_lowercase()) => {
+            return deprecated_alias_of(class_name, key);
+        }
+        _ => return None,
+    };
+    let (declarer, _) = property(class_name, key)?;
+    if !owner.is_empty() && declarer.name != owner {
+        return None;
+    }
+    property(class_name, current).filter(|(_, p)| p.scriptable()).map(|(_, p)| p.name)
+}
+
 /// The capability Roblox names when a thread may not read or write a property of this
 /// security level ("lacking capability RobloxScript"; checked on a server).
 fn level_capability(level: u8) -> Option<&'static str> {

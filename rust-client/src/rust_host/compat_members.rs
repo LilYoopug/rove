@@ -891,6 +891,9 @@ pub(super) fn client_default(class: &str, key: &str) -> Option<Json> {
         ("DataModel", "PrivateServerOwnerId" | "VIPServerOwnerId") => json!(0),
         ("DataModel", "MatchmakingType") => json!({"$enum":{"type":"MatchmakingType","name":"Default","value":1}}),
         ("DataModel", "GearGenreSetting") => json!({"$enum":{"type":"GearGenreSetting","name":"AllGenres","value":0}}),
+        // The overlay font of the screenshot HUD the client makes (read on a
+        // real 0.751 client, 23 Dec 2026); the class has no constructor record.
+        ("ScreenshotHud", "OverlayFont") => json!({"$enum":{"type":"Font","name":"SourceSans","value":3}}),
         ("PlayerListConfiguration", "Open") => json!(true),
         ("CapturesViewConfiguration" | "SelfViewConfiguration", "Open") => json!(false),
         ("CapturesViewConfiguration" | "SelfViewConfiguration" | "PlayerListConfiguration", "Enabled") => json!(true),

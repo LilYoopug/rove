@@ -4517,7 +4517,12 @@ fn canonical_member<'a>(class: &str, key: &'a str) -> &'a str {
         "GetModelSize" => "GetExtentsSize",
         "GetModelCFrame" => "GetBoundingBox",
         "TextWrap" if matches!(class, "TextLabel" | "TextButton" | "TextBox") => "TextWrapped",
-        _ => mover_property(class, key),
+        _ => match mover_property(class, key) {
+            // A deprecated alias reads and writes its current twin, so it
+            // follows a received value as well as a script's.
+            same if same == key => super::reflection::script_alias_of(class, key).unwrap_or(key),
+            mover => mover,
+        },
     }
 }
 
@@ -6544,6 +6549,28 @@ fn derived_view(
         }
         "GuiState" if class_is_a(class, "GuiObject") =>
             enum_item_json("GuiState", super::gui::interaction::state(world, id) as i64),
+        // Sparkles.Color is the tint relative to the texture's own colour (the
+        // default SparkleColor, 144/25/255): SparkleColor 9/137/207 reads Color
+        // 16/1397/207, components above 1 kept (read on a real 0.751 client,
+        // 23 Dec 2026).
+        "Color" if class == "Sparkles" => {
+            let sparkle = color3_parts(&get_property_from_entry(world, id, "SparkleColor", entry).ok()?)?;
+            let tint: Vec<f64> = sparkle.iter().zip(SPARKLE_BASE).map(|(c, base)| c / base).collect();
+            Some(json!({"$color3": tint}))
+        }
+        // ParticleEmitter.VelocitySpread is SpreadAngle.X (read on a real 0.751
+        // client, 23 Dec 2026: SpreadAngle 20, 20 reads 20).
+        "VelocitySpread" if class_is_a(class, "ParticleEmitter") => {
+            let spread = get_property_from_entry(world, id, "SpreadAngle", entry).ok()?;
+            Some(json!(spread.get("$vector2")?.get(0)?.as_f64()?))
+        }
+        // LocalizedText is the text after localization; Rove applies no
+        // translation, so it is Text (read on a real 0.751 client, 23 Dec 2026,
+        // on a label with AutoLocalize off: the label's Text).
+        "LocalizedText" if matches!(class, "TextLabel" | "TextButton" | "TextBox") => world
+            .styling
+            .applied_value(world, id, "Text")
+            .or_else(|| get_property_from_entry(world, id, "Text", entry).ok()),
         "ContentText" if matches!(class, "TextLabel" | "TextButton" | "TextBox") => {
             let read = |field: &str| world.styling.applied_value(world, id, field)
                 .or_else(|| get_property_from_entry(world, id, field, entry).ok());
@@ -6551,6 +6578,26 @@ fn derived_view(
         }
         _ => None,
     }
+}
+
+/// Sparkles' texture colour, the default SparkleColor (144, 25, 255) as stored.
+const SPARKLE_BASE: [f64; 3] = [0.5647059082984924, 0.09803922474384308, 1.0];
+
+fn color3_parts(value: &Json) -> Option<[f64; 3]> {
+    let parts = value.get("$color3")?.as_array()?;
+    match parts.as_slice() {
+        [r, g, b] => Some([r.as_f64()?, g.as_f64()?, b.as_f64()?]),
+        _ => None,
+    }
+}
+
+/// Whether `derived_view` computes `key` for this class, from another property.
+fn derived_from_other(class: &str, key: &str) -> bool {
+    super::reflection::brick_color_twin(class, key).is_some()
+        || (matches!(key, "Font" | "FontSize") && super::reflection::derives_font(class))
+        || (key == "Color" && class == "Sparkles")
+        || (key == "VelocitySpread" && class_is_a(class, "ParticleEmitter"))
+        || (key == "LocalizedText" && matches!(class, "TextLabel" | "TextButton" | "TextBox"))
 }
 
 /// Legacy `Enum.FontSize` values by size, smallest first; Size42 is never chosen.
@@ -6594,6 +6641,8 @@ fn derived_of(class: &str, key: &str) -> Option<(String, bool)> {
         "FontFace" if super::reflection::derives_font(class) => Some(("Font".into(), false)),
         "TextSize" if super::reflection::derives_font(class) => Some(("FontSize".into(), false)),
         "Interactable" if class_is_a(class, "GuiObject") => Some(("GuiState".into(), false)),
+        "SparkleColor" if class == "Sparkles" => Some(("Color".into(), false)),
+        "SpreadAngle" if class_is_a(class, "ParticleEmitter") => Some(("VelocitySpread".into(), false)),
         "Text" | "RichText" if matches!(class, "TextLabel" | "TextButton" | "TextBox") =>
             Some(("ContentText".into(), false)),
         _ => None,
@@ -6613,6 +6662,17 @@ fn derived_write(class: &str, key: &str, value: &Json) -> mlua::Result<Option<(&
     }
     if let Some(twin) = super::reflection::brick_color_twin(class, key) {
         return Ok(Some((twin, super::sequences::brick_color3_json(value)?)));
+    }
+    if class == "Sparkles" && key == "Color" {
+        if let Some(tint) = color3_parts(value) {
+            let sparkle: Vec<f64> = tint.iter().zip(SPARKLE_BASE).map(|(c, base)| c * base).collect();
+            return Ok(Some(("SparkleColor", json!({"$color3": sparkle}))));
+        }
+        return Ok(None);
+    }
+    // Setting the old single spread sets both axes of SpreadAngle.
+    if key == "VelocitySpread" && class_is_a(class, "ParticleEmitter") {
+        return Ok(value.as_f64().map(|spread| ("SpreadAngle", json!({"$vector2": [spread, spread]}))));
     }
     if !super::reflection::derives_font(class) {
         return Ok(None);
@@ -10599,6 +10659,8 @@ fn stub_property_always_answers(world: &World, class: &str, raw_key: &str, prope
     if super::compat_members::client_default(class, property_key).is_some()
         || (property_key == "Enabled" && matches!(class, "Script" | "LocalScript"))
         || super::derived_reads::derives(class, property_key)
+        // Computed from a property the stub does hold (or defaults).
+        || derived_from_other(class, property_key)
     {
         return true;
     }

@@ -7285,3 +7285,149 @@ fn engine_services_answer_their_members_like_a_real_client() {
     "##).eval().unwrap();
     assert!(report.is_empty(), "engine service members differ from a real 0.751 client:\n{report}");
 }
+
+/// The nodes a server sent for the deprecated-alias checks below, as read on
+/// a real 0.751 client in Work at a Pizza Place (23 Dec 2026).
+fn alias_nodes() -> Vec<Json> {
+    let c3 = |r: f64, g: f64, b: f64| json!({"$color3":[r / 255., g / 255., b / 255.]});
+    let node = |id: &str, class: &str, properties: Json| json!({"id":id,"class_name":class,"name":id,
+        "parent":"ws","properties":properties,"server_owned":true,"received_creation_complete":true});
+    vec![
+        json!({"id":"game","class_name":"DataModel","name":"game","parent":null,"properties":{},"server_owned":true}),
+        json!({"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game","properties":{},"server_owned":true}),
+        node("Label", "TextLabel", json!({"BackgroundColor3":c3(255.,255.,255.),"BackgroundTransparency":1,
+            "BorderColor3":c3(0.,0.,0.),"TextColor3":c3(85.,85.,85.),"TextSize":24,"Text":"Welcome to my house!",
+            "AutoLocalize":false,
+            "FontFace":{"$font":{"family":"rbxasset://fonts/families/ComicNeueAngular.json","weight":400,"style":0}}})),
+        node("Scroll", "ScrollingFrame", json!({"BackgroundTransparency":1,"BorderColor3":c3(0.,0.,0.)})),
+        node("Fire", "Fire", json!({"size_xml":12})),
+        node("Part", "Part", json!({})),
+        node("Weld", "Weld", json!({"Part0":{"$ref":"Part"},"Part1":{"$ref":"Part"}})),
+        node("Motor6D", "Motor6D", json!({"Part1":{"$ref":"Part"}})),
+        node("Spawn", "SpawnLocation", json!({"formFactorRaw":{"$enum":{"type":"FormFactor","value":2}}})),
+        node("Wedge", "WedgePart", json!({"formFactorRaw":{"$enum":{"type":"FormFactor","value":3}}})),
+        node("Box", "SelectionBox", json!({"Color3":c3(255.,255.,255.)})),
+        node("Emitter", "ParticleEmitter", json!({"SpreadAngle":{"$vector2":[20,20]}})),
+        node("Ranged", "DoubleConstrainedValue", json!({"value":0.5})),
+        node("Sparkles", "Sparkles", json!({"SparkleColor":c3(9.,137.,207.)})),
+    ]
+}
+
+const ALIAS_CHECKS: &str = r#"
+    local function c3(c) return string.format("%d,%d,%d", math.round(c.R*255), math.round(c.G*255), math.round(c.B*255)) end
+    local bad = {}
+    local function check(instance, key, want)
+        local ok, got = pcall(function() return instance[key] end)
+        if not ok or got ~= want then
+            table.insert(bad, `{instance.ClassName}.{key}: {tostring(got)} (want {tostring(want)})`)
+        end
+    end
+    local label, scroll = workspace.Label, workspace.Scroll
+    check(label, "Transparency", 1)
+    check(label, "BackgroundColor", BrickColor.new("Institutional white"))
+    check(label, "TextColor", BrickColor.new("Dark grey metallic"))
+    check(label, "Font", Enum.Font.Cartoon)
+    check(label, "FontSize", Enum.FontSize.Size24)
+    check(label, "Localize", false)
+    check(label, "LocalizedText", "Welcome to my house!")
+    check(scroll, "Transparency", 1)
+    check(scroll, "BorderColor", BrickColor.new("Really black"))
+    check(workspace.Fire, "size", 12)
+    check(workspace.Weld, "part1", workspace.Part)
+    check(workspace.Motor6D, "part1", workspace.Part)
+    check(workspace.Spawn, "formFactor", Enum.FormFactor.Plate)
+    check(workspace.Wedge, "formFactor", Enum.FormFactor.Custom)
+    check(workspace.Box, "Color", BrickColor.new("Institutional white"))
+    check(workspace.Emitter, "VelocitySpread", 20)
+    check(workspace.Ranged, "ConstrainedValue", 0.5)
+    local tint = c3(workspace.Sparkles.Color)
+    if tint ~= "16,1397,207" then table.insert(bad, "Sparkles.Color: " .. tint) end
+    return table.concat(bad, "\n")
+"#;
+
+/// A deprecated alias reads its current twin, or the value Roblox computes
+/// from it, on a received instance whether or not it has been materialized
+/// (read on a real 0.751 client, 23 Dec 2026). Before, the alias answered its
+/// Instance.new default (Transparency 0, part1 nil, formFactor Brick).
+#[test]
+fn deprecated_aliases_follow_their_received_twin() {
+    use crate::{engine_world_projection::ProjectionContext, engine_world_view::SharedWorldView};
+    use rove_client_core::{schema::Schema, world::WorldStore};
+    let snapshot = json!({"version":1,"sequence":3,"services":{"Workspace":"ws"},"nodes":alias_nodes()});
+    let held = Rc::new(RefCell::new(World::from_snapshot(&snapshot, None).unwrap()));
+    let store = WorldStore::from_snapshot(&json!({"version":1,"sequence":1,"nodes":alias_nodes()})).unwrap();
+    let schema = Schema {
+        version: 3, flags: 0, enums: vec![], classes: vec![], properties: vec![], events: vec![],
+        strings: vec![], names: vec![], lr_types: vec![], parent_property_id: 0, decoded_bytes: 0,
+    };
+    let projection = ProjectionContext::new(&schema, std::collections::HashMap::new()).unwrap();
+    let view = SharedWorldView::projected(store.view(), projection);
+    let stubs = Rc::new(RefCell::new(World::from_snapshot(
+        &json!({"version":1,"sequence":1,"nodes":[]}), Some(&view)).unwrap()));
+    for (label, world) in [("held", held), ("stub", stubs)] {
+        let lua = Lua::new();
+        let queue = Rc::new(RefCell::new(super::scheduler::Scheduler::new()));
+        super::scheduler::install(&lua, &queue).unwrap();
+        super::install_bindings(&lua, &world).unwrap();
+        let report: String = lua.load(ALIAS_CHECKS).eval().unwrap();
+        assert!(report.is_empty(), "{label}: aliases differ from a real 0.751 client:\n{report}");
+    }
+}
+
+/// On an instance a script makes, an alias follows what the script set on
+/// either name, as on a real client.
+#[test]
+fn deprecated_aliases_follow_their_twin_on_new_instances() -> mlua::Result<()> {
+    let snapshot = json!({"version":1,"sequence":3,"services":{"Workspace":"ws"},"nodes":[
+        {"id":"game","class_name":"DataModel","name":"game","parent":null,"properties":{},"server_owned":true},
+        {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game","properties":{},"server_owned":true}
+    ]});
+    let world = Rc::new(RefCell::new(World::from_snapshot(&snapshot, None).unwrap()));
+    let lua = Lua::new();
+    let queue = Rc::new(RefCell::new(super::scheduler::Scheduler::new()));
+    super::scheduler::install(&lua, &queue)?;
+    super::install_bindings(&lua, &world)?;
+    lua.load(r#"
+        local frame = Instance.new("Frame")
+        assert(frame.Transparency == 0 and frame.Localize == true)
+        frame.BackgroundTransparency = 0.5
+        assert(frame.Transparency == 0.5, tostring(frame.Transparency))
+        frame.Transparency = 1
+        assert(frame.BackgroundTransparency == 1)
+        frame.Localize = false
+        assert(frame.AutoLocalize == false)
+        local part = Instance.new("Part")
+        local weld = Instance.new("Weld")
+        assert(weld.part1 == nil)
+        weld.Part1 = part
+        assert(weld.part1 == part)
+        local fire = Instance.new("Fire")
+        fire.Size = 12
+        assert(fire.size == 12)
+        fire.size = 3
+        assert(fire.Size == 3)
+        local truss = Instance.new("Part")
+        truss.FormFactor = Enum.FormFactor.Plate
+        assert(truss.formFactor == Enum.FormFactor.Plate)
+        local ranged = Instance.new("DoubleConstrainedValue")
+        ranged.Value = 0.5
+        assert(ranged.ConstrainedValue == 0.5)
+        local emitter = Instance.new("ParticleEmitter")
+        assert(emitter.VelocitySpread == 0)
+        emitter.SpreadAngle = Vector2.new(20, 30)
+        assert(emitter.VelocitySpread == 20)
+        emitter.VelocitySpread = 7
+        assert(emitter.SpreadAngle == Vector2.new(7, 7))
+        local sparkles = Instance.new("Sparkles")
+        assert(math.abs(sparkles.Color.R - 1) < 1e-5 and math.abs(sparkles.Color.G - 1) < 1e-5)
+        sparkles.Color = Color3.new(1, 0.5, 1)
+        assert(math.abs(sparkles.SparkleColor.G - 0.049) < 1e-3, tostring(sparkles.SparkleColor))
+        local label = Instance.new("TextLabel")
+        label.Text = "hi"
+        assert(label.LocalizedText == "hi")
+        label.TextColor3 = Color3.fromRGB(85, 85, 85)
+        assert(label.TextColor == BrickColor.new("Dark grey metallic"))
+        local hud = game:GetService("GuiService"):FindFirstChild("ScreenshotHud")
+        assert(hud.OverlayFont == Enum.Font.SourceSans, tostring(hud.OverlayFont))
+    "#).exec()
+}

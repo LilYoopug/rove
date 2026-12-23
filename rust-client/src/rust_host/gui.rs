@@ -6472,7 +6472,8 @@ pub fn render_view(ctx: &WorldRef, parts: bool) -> mlua::Result<Json> {
                 }
             }
             if cls == "VideoFrame" {
-                gui["imageTransparency"] = prop(ctx, &id, "Transparency", json!(0));
+                // GuiObject.Transparency, which a client reads as BackgroundTransparency.
+                gui["imageTransparency"] = prop(ctx, &id, "BackgroundTransparency", json!(0));
             }
             if cls == "ImageLabel" && !ctx.borrow().animated_frames.is_empty() {
                 for child in world::children(ctx, &id) {
