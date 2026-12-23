@@ -13696,6 +13696,15 @@ fn roblox_member_error(this: &InstanceHandle, key: &str, error: mlua::Error) -> 
     mlua::Error::RuntimeError(format!("{key} is not a valid member of {class} \"{name}\""))
 }
 
+/// `key is not a valid member of DataModel "Ugc"`, for a member Rove adds
+/// that the instance's class does not have for the caller.
+pub(super) fn not_a_member_error(ctx: &WorldRef, id: &str, key: &str) -> mlua::Error {
+    let world = ctx.borrow();
+    let class = world.nodes.class_name(id).unwrap_or_default().to_owned();
+    let name = instance_full_name(&world, id).unwrap_or_else(|_| class.clone());
+    mlua::Error::RuntimeError(format!("{key} is not a valid member of {class} \"{name}\""))
+}
+
 fn next_world_uid() -> u64 {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)

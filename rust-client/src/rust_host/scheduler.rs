@@ -1200,6 +1200,31 @@ pub(crate) fn request_preemption() {
     deadline_interrupt::request_preemption();
 }
 
+/// Whether the running thread belongs to a game script: a script's task or one
+/// it started. `checkcaller()` is false exactly there. The origin does not
+/// change with the thread's identity number, which a script may set.
+pub(super) fn caller_is_game_script(lua: &Lua) -> bool {
+    let current = lua.current_thread();
+    let Some(scheduler) = lua.app_data_ref::<SchedulerRef>() else {
+        return false;
+    };
+    let state = scheduler.borrow();
+    if let Some(owned) = state
+        .tasks
+        .get(&thread_key(&current))
+        .filter(|task| task.context_cached)
+        .map(|task| task.owner.starts_with("script:"))
+    {
+        return owned;
+    }
+    state
+        .contexts
+        .as_ref()
+        .and_then(|contexts| contexts.get::<Option<Table>>(current).ok().flatten())
+        .and_then(|ctx| ctx.get::<Option<mlua::LuaString>>("owner").ok().flatten())
+        .is_some_and(|owner| owner.to_str().is_ok_and(|s| s.starts_with("script:")))
+}
+
 pub fn thread_identity(lua: &Lua) -> i64 {
     let current = lua.current_thread();
     if let Some(scheduler) = lua.app_data_ref::<SchedulerRef>() {
@@ -2044,30 +2069,7 @@ fn install_mode(lua: &Lua, scheduler: &SchedulerRef, actor: bool) -> Result<()> 
         lua.globals().set(delay_name, delay_fn)?;
     }
 
-    // Caller origin is independent of the editable identity number. Game
-    // script tasks and their descendants retain their source-owned context.
-    let check_caller = lua.create_function(|lua, ()| {
-        let current = lua.current_thread();
-        if let Some(scheduler) = lua.app_data_ref::<SchedulerRef>() {
-            let state = scheduler.borrow();
-            if let Some(is_caller) = state
-                .tasks
-                .get(&thread_key(&current))
-                .filter(|task| task.context_cached)
-                .map(|task| !task.owner.starts_with("script:"))
-            {
-                return Ok(is_caller);
-            }
-            let is_script_owned = state
-                .contexts
-                .as_ref()
-                .and_then(|contexts| contexts.get::<Option<Table>>(current).ok().flatten())
-                .and_then(|ctx| ctx.get::<Option<mlua::LuaString>>("owner").ok().flatten())
-                .is_some_and(|owner| owner.to_str().is_ok_and(|s| s.starts_with("script:")));
-            return Ok(!is_script_owned);
-        }
-        Ok(true)
-    })?;
+    let check_caller = lua.create_function(|lua, ()| Ok(!caller_is_game_script(lua)))?;
     super::closures::mark_executor_closure(lua, &check_caller)?;
     lua.globals().set("checkcaller", check_caller)?;
 

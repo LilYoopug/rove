@@ -316,6 +316,8 @@ mod env_fidelity_tests;
 #[cfg(test)]
 mod errors_tests;
 #[cfg(test)]
+mod executor_members_tests;
+#[cfg(test)]
 mod host_io_tests;
 #[cfg(test)]
 mod host_tests;

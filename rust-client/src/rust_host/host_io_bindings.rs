@@ -478,11 +478,15 @@ fn submit_input(lua: &Lua, state: &StateRef, id: u64, value: Value) -> mlua::Res
     scheduler::resume(lua, thread, MultiValue::from_vec(vec![value]))
 }
 
+// game:HttpGet and game:HttpPost are the executor's. A game script reads the
+// DataModel's own members instead: HttpGetAsync and HttpPostAsync, which its
+// thread lacks the capability to call, and no HttpGet or HttpPost (0.751:
+// "HttpPost is not a valid member of DataModel \"Ugc\"").
 fn http_get_getter(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Option<Value>> {
     if key != "HttpGet" && key != "HttpGetAsync" {
         return Ok(None);
     }
-    if !world::is_a(ctx, id, "DataModel") {
+    if !world::is_a(ctx, id, "DataModel") || scheduler::caller_is_game_script(lua) {
         return Ok(None);
     }
     Ok(Some(lua.globals().get("__game_http_get")?))
@@ -492,7 +496,7 @@ fn http_post_getter(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> mlua::Res
     if key != "HttpPost" && key != "HttpPostAsync" {
         return Ok(None);
     }
-    if !world::is_a(ctx, id, "DataModel") {
+    if !world::is_a(ctx, id, "DataModel") || scheduler::caller_is_game_script(lua) {
         return Ok(None);
     }
     Ok(Some(lua.globals().get("__game_http_post")?))
