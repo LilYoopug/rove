@@ -264,3 +264,147 @@ fn a_later_batch_removing_inside_a_held_instance_waits_with_it() {
     assert_eq!(event_pins::held_count(&lua), 0);
     assert_eq!(rocket_parent(&lua), "nil");
 }
+
+/// A handler handed a container (a character, a map, Workspace) that stays:
+/// what is removed inside it applies with its batch, as for any other script.
+#[test]
+fn a_removal_inside_a_pinned_instance_that_stays_applies_with_its_batch() {
+    let (lua, ctx, sched) = runtime(0);
+    lua.load(r#"
+        log = {}
+        game:GetService("ReplicatedStorage").Interpolate.OnClientEvent:Connect(function(model, space)
+            table.insert(log, "tool:" .. tostring(model:FindFirstChild("Tool") ~= nil))
+        end)
+    "#).exec().unwrap();
+    receive(&lua, &ctx, vec![
+        json!({"kind":"create","sequence":11,"node":{"id":"char","class_name":"Model","name":"Character","parent":"ws","properties":{}}}),
+        json!({"kind":"create","sequence":12,"node":{"id":"tool","class_name":"Tool","name":"Tool","parent":"char","properties":{}}}),
+        json!({"kind":"create","sequence":13,"node":{"id":"shell","class_name":"Part","name":"Shell","parent":"ignore","properties":{}}}),
+    ]);
+    receive(&lua, &ctx, vec![
+        json!({"kind":"event","sequence":14,"id":"interp","name":"OnClientEvent","arguments":[{"$ref":"char"},{"$ref":"ws"}]}),
+        json!({"kind":"remove","sequence":15,"id":"tool"}),
+        json!({"kind":"remove","sequence":16,"id":"shell"}),
+    ]);
+    assert_eq!(event_pins::held_count(&lua), 0);
+    let found = "return tostring(workspace.Character:FindFirstChild('Tool')), tostring(workspace.Ray_Ignore:FindFirstChild('Shell'))";
+    assert_eq!(lua.load(found).eval::<(String, String)>().unwrap(), ("nil".into(), "nil".into()));
+    frame(&lua, &ctx, &sched);
+    assert_eq!(log(&lua), "tool:false");
+}
+
+/// Only an event a script hears (a connection or a waiter) pins what it carries.
+#[test]
+fn an_event_no_script_hears_pins_nothing() {
+    let (lua, ctx, sched) = runtime(0);
+    lua.load(HANDLER).exec().unwrap();
+    let mut batch = vec![json!({"kind":"create","sequence":11,"node":{
+        "id":"other","class_name":"RemoteEvent","name":"Other","parent":"rs","properties":{}}})];
+    batch.extend(rocket(12));
+    batch.push(json!({"kind":"create","sequence":14,"node":{"id":"flare","class_name":"Part","name":"Flare","parent":"ignore","properties":{}}}));
+    batch.push(fire(15));
+    batch.push(json!({"kind":"event","sequence":16,"id":"other","name":"OnClientEvent","arguments":[{"$ref":"flare"}]}));
+    batch.push(json!({"kind":"remove","sequence":17,"id":"flare"}));
+    receive(&lua, &ctx, batch);
+    assert_eq!(event_pins::held_count(&lua), 0);
+    assert_eq!(lua.load("return tostring(workspace.Ray_Ignore:FindFirstChild('Flare'))").eval::<String>().unwrap(), "nil");
+    frame(&lua, &ctx, &sched);
+}
+
+/// Arsenal removes a rocket's children as well as the rocket, in either order.
+#[test]
+fn children_removed_with_their_pinned_parent_wait_with_it() {
+    for children_first in [false, true] {
+        let (lua, ctx, sched) = runtime(0);
+        lua.load(HANDLER).exec().unwrap();
+        let mut batch = rocket(11);
+        batch.push(fire(13));
+        if children_first {
+            batch.push(json!({"kind":"remove","sequence":14,"id":"speed"}));
+            batch.push(remove(15));
+        } else {
+            batch.push(remove(14));
+            batch.push(json!({"kind":"remove","sequence":15,"id":"speed"}));
+        }
+        receive(&lua, &ctx, batch);
+        assert_eq!(event_pins::held_count(&lua), 2, "children_first={children_first}");
+        frame(&lua, &ctx, &sched);
+        frame(&lua, &ctx, &sched);
+        assert_eq!(log(&lua), "speed:120,parent:Ray_Ignore,later:nil", "children_first={children_first}");
+        assert_eq!(rocket_parent(&lua), "nil");
+        assert!(!ctx.borrow().nodes.is_live("speed"));
+    }
+}
+
+/// A child removed before the event that hands its parent over is gone for the
+/// handler too: only what the event carried as it was then is kept.
+#[test]
+fn a_child_removed_before_the_event_is_not_held() {
+    let (lua, ctx, sched) = runtime(0);
+    lua.load(HANDLER).exec().unwrap();
+    let mut batch = rocket(11);
+    batch.push(json!({"kind":"remove","sequence":13,"id":"speed"}));
+    batch.push(fire(14));
+    batch.push(remove(15));
+    receive(&lua, &ctx, batch);
+    assert_eq!(event_pins::held_count(&lua), 1);
+    assert!(!ctx.borrow().nodes.is_live("speed"));
+    frame(&lua, &ctx, &sched);
+    frame(&lua, &ctx, &sched);
+    assert_eq!(log(&lua), "speed:nil,parent:Ray_Ignore,later:nil");
+}
+
+/// An event hands over a car, a later one its seat, then the car is removed.
+/// The car's hold running out (or its handler starting) must not take the
+/// seat away from the later handler, which has not started yet.
+#[test]
+fn an_earlier_hold_running_out_keeps_what_a_later_event_handed_over() {
+    let (lua, ctx, sched) = runtime(0);
+    lua.load(r#"
+        log = {}
+        game:GetService("ReplicatedStorage").Interpolate.OnClientEvent:Connect(function(inst)
+            table.insert(log, inst.Name .. ":" .. tostring(inst.Parent))
+        end)
+    "#).exec().unwrap();
+    receive(&lua, &ctx, vec![
+        json!({"kind":"create","sequence":11,"node":{"id":"car","class_name":"Model","name":"Car","parent":"ws","properties":{}}}),
+        json!({"kind":"create","sequence":12,"node":{"id":"seat","class_name":"Part","name":"Seat","parent":"car","properties":{}}}),
+        json!({"kind":"event","sequence":13,"id":"interp","name":"OnClientEvent","arguments":[{"$ref":"car"}]}),
+    ]);
+    receive(&lua, &ctx, vec![
+        json!({"kind":"event","sequence":14,"id":"interp","name":"OnClientEvent","arguments":[{"$ref":"seat"}]}),
+    ]);
+    receive(&lua, &ctx, vec![json!({"kind":"remove","sequence":15,"id":"car"})]);
+    assert_eq!(event_pins::held_count(&lua), 1);
+    event_pins::expire_oldest(&lua);
+    event_pins::release_due(&lua, &ctx).unwrap();
+    assert_eq!(event_pins::held_count(&lua), 1);
+    assert!(ctx.borrow().nodes.is_live("car"));
+    frame(&lua, &ctx, &sched);
+    assert_eq!(log(&lua), "Car:Workspace,Seat:Car");
+    assert!(!ctx.borrow().nodes.is_live("car"));
+    assert!(!ctx.borrow().nodes.is_live("seat"));
+}
+
+/// The ready-queue scan behind every release answers each range at once.
+#[test]
+fn queued_in_ranges_answers_every_range() {
+    let (lua, _ctx, sched) = runtime(0);
+    let noop = lua.load("return nil").into_function().unwrap();
+    let mut marks = Vec::new();
+    for _ in 0..4 {
+        let mark = scheduler::enqueue_mark(&lua).unwrap();
+        scheduler::enqueue(&lua, noop.clone(), mlua::MultiValue::new()).unwrap();
+        scheduler::enqueue(&lua, noop.clone(), mlua::MultiValue::new()).unwrap();
+        marks.push((mark, scheduler::enqueue_mark(&lua).unwrap()));
+    }
+    // Ranges in any order; an empty range never has anything queued.
+    let ranges = [marks[2], marks[0], (marks[3].1, marks[3].1 + 5), marks[3], marks[1]];
+    assert_eq!(scheduler::queued_in_ranges(&lua, &ranges), vec![true, true, false, true, true]);
+    let report = scheduler::step(&lua, &sched, Instant::now(), Duration::from_millis(100));
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(scheduler::queued_in_ranges(&lua, &ranges), vec![false; 5]);
+    let held = sched.borrow_mut();
+    assert_eq!(scheduler::queued_in_ranges(&lua, &ranges), vec![true; 5]);
+    drop(held);
+}

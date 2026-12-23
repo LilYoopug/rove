@@ -1,5 +1,6 @@
 //! Instances a received server event hands its handlers stay in the DataModel
-//! until those handlers have started.
+//! until those handlers have started, when the server destroys them right
+//! after firing.
 //!
 //! A real 0.751 client reads a replication packet in order and, in an
 //! Immediate place (`Workspace.SignalBehavior` Default or Immediate), runs an
@@ -7,25 +8,31 @@
 //! before it reads what follows. A handler therefore finds an Instance it was
 //! handed as it was at that point: alive, under its parent, with its children,
 //! even when the server destroys it right after firing (Arsenal fires
-//! `Interpolate` with a fresh rocket and removes the rocket two items, or a
-//! few packets, later; its handler reads `rocket.Speed.Value`).
+//! `Interpolate` with a fresh rocket and removes the rocket and each of its
+//! children two items, or a few packets, later; its handler reads
+//! `rocket.Speed.Value`).
 //!
 //! Rove applies a whole received batch before it fires the batch's events and
 //! runs the handlers at the next scheduler step. Running them earlier (between
 //! the items of a batch) gives them server models whose children the same
 //! batch has not applied yet (Jailbreak trains: "Base is not a valid member of
-//! Model"), so the handlers keep their place and the removal waits instead:
-//! a received removal of an Instance a fired event still holds for a handler
-//! that has not started yet (or of a descendant of one) is taken out of its
-//! batch and applied, with its usual signals, once the scheduler has run every
-//! handler that batch's events queued to its first yield or end (the
-//! scheduler step after the batch, normally). Everything else in the
-//! batch applies as before, and a later item that touches the held Instance
-//! again (the server re-parenting it back) applies the held removal first.
-//! Deferred places are unchanged.
+//! Model"), so the handlers keep their place and the removal waits instead. A
+//! received removal of an Instance that an event a script hears (a connection
+//! or a waiter) handed over before it, in the same batch or an earlier one
+//! whose handlers have not started yet, is taken out of its batch; so is the
+//! removal of anything inside such an Instance while the Instance's own
+//! removal waits. They apply, with their usual signals, once the scheduler has
+//! run every handler those events queued to its first yield or end (the
+//! scheduler step after the batch, normally; at most `MAX_HOLD`). Removals
+//! inside a handed Instance that itself stays (a character, a map, Workspace)
+//! apply with their batch, as do removals of Instances only listener-less
+//! events carried. A later item that touches a held Instance again (the
+//! server re-parenting it back) applies its held removal first. Deferred
+//! places are unchanged.
 use mlua::Lua;
 use serde_json::{json, Value as Json};
 use std::{
+    borrow::Cow,
     cell::RefCell,
     collections::{BTreeMap, HashMap, HashSet},
     rc::Rc,
@@ -45,13 +52,16 @@ const MAX_HOLDS: usize = 1024;
 /// Parent links walked to see whether a removed Instance is inside a pinned one.
 const MAX_DEPTH: usize = 256;
 
+/// A held removal: `(sequence, kind, id)`.
+type Removal = (u64, String, String);
+
 struct Hold {
-    /// Instances the batch's events handed their handlers.
+    /// Instances the batch's heard events handed their handlers.
     ids: HashSet<String>,
     /// The scheduler sequence range those handlers were queued in.
     queued: (u64, u64),
-    /// Removals waiting for those handlers: `(sequence, kind, id)`.
-    removals: Vec<(u64, String, String)>,
+    /// Removals waiting for those handlers.
+    removals: Vec<Removal>,
     since: Instant,
 }
 
@@ -76,10 +86,21 @@ fn pins(lua: &Lua) -> Option<PinsRef> {
 /// What `before_receive` kept from a batch for `after_events`.
 #[derive(Default)]
 pub(crate) struct Ticket {
-    /// Instances this batch's events hand their handlers.
+    /// Instances this batch's heard events hand their handlers.
     pinned: HashSet<String>,
     /// Removals this batch's own events hold.
-    removals: Vec<(u64, String, String)>,
+    removals: Vec<Removal>,
+    /// Removals that wait for an earlier hold (by index), added to it once
+    /// the batch is in the world.
+    earlier: Vec<(usize, Removal)>,
+}
+
+/// Where a held removal waits: an earlier hold, or this batch's. Later is
+/// greater: waiting for the later of two holds waits for both.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Slot {
+    Earlier(usize),
+    Batch,
 }
 
 /// Every `$ref` id in `value`.
@@ -94,6 +115,20 @@ fn collect_refs(value: &Json, out: &mut HashSet<String>) {
         Json::Object(map) => map.values().for_each(|item| collect_refs(item, out)),
         _ => {}
     }
+}
+
+/// The Instances an event action hands a script: none unless a script
+/// connection or waiter hears it (a listener-less RemoteEvent keeps its event
+/// for a later connection; nothing runs now).
+fn heard_refs(lua: &Lua, ctx: &WorldRef, action: &Json) -> Option<HashSet<String>> {
+    let mut refs = HashSet::new();
+    collect_refs(action.get("arguments")?, &mut refs);
+    if refs.is_empty() {
+        return None;
+    }
+    let id = action.get("id").and_then(Json::as_str)?;
+    let name = action.get("name").and_then(Json::as_str)?;
+    super::signals::has_receivers(lua, ctx, id, name).unwrap_or(true).then_some(refs)
 }
 
 fn kind(action: &Json) -> Option<&str> {
@@ -135,21 +170,50 @@ pub(crate) fn before_receive(lua: &Lua, ctx: &WorldRef, delta: &Json) -> mlua::R
     }
     let previous = ctx.borrow().sequence;
     let fresh = |action: &Json| action.get("sequence").and_then(Json::as_u64).is_some_and(|s| s > previous);
-    let pins = pins(lua);
-    // The Instances earlier events still hold, per hold.
-    let earlier: Vec<HashSet<String>> = pins.as_ref().map(|pins| {
-        pins.borrow().holds.iter().map(|hold| hold.ids.clone()).collect()
-    }).unwrap_or_default();
-    let has_events = actions.iter().any(|a| kind(a) == Some("event") && fresh(a));
-    if (!has_events && earlier.is_empty()) || !actions.iter().any(|a| is_removal(a) && fresh(a)) {
-        // Nothing to hold; only note what this batch's events pin.
-        for action in actions.iter().filter(|a| kind(a) == Some("event") && fresh(a)) {
-            if let Some(arguments) = action.get("arguments") {
-                collect_refs(arguments, &mut ticket.pinned);
+    // What each fresh event a script hears hands over, by action index.
+    let mut heard = HashMap::<usize, HashSet<String>>::new();
+    for (index, action) in actions.iter().enumerate() {
+        if kind(action) == Some("event") && fresh(action) {
+            if let Some(refs) = heard_refs(lua, ctx, action) {
+                heard.insert(index, refs);
             }
         }
-        return Ok((None, ticket));
     }
+    let mut changed = None;
+    if actions.iter().any(|a| is_removal(a) && fresh(a)) {
+        // Earlier holds: the latest one pinning each Instance, and the one
+        // each held removal waits in.
+        let mut pinned_by = HashMap::<String, usize>::new();
+        let mut held_by = HashMap::<String, usize>::new();
+        if let Some(pins) = pins(lua) {
+            for (index, hold) in pins.borrow().holds.iter().enumerate() {
+                pinned_by.extend(hold.ids.iter().map(|id| (id.clone(), index)));
+                held_by.extend(hold.removals.iter().map(|(_, _, id)| (id.clone(), index)));
+            }
+        }
+        if !heard.is_empty() || !pinned_by.is_empty() {
+            changed = hold_removals(ctx, actions, &fresh, &heard, &pinned_by, &held_by, &mut ticket);
+        }
+    }
+    ticket.pinned = heard.into_values().flatten().collect();
+    Ok((changed.map(|out| {
+        let mut stripped = delta.clone();
+        stripped["actions"] = Json::Array(out);
+        stripped
+    }), ticket))
+}
+
+/// The removals of `actions` that wait for handlers go to `ticket`; returns
+/// the actions to apply now when any did.
+fn hold_removals(
+    ctx: &WorldRef,
+    actions: &[Json],
+    fresh: &dyn Fn(&Json) -> bool,
+    heard: &HashMap<usize, HashSet<String>>,
+    pinned_by: &HashMap<String, usize>,
+    held_by: &HashMap<String, usize>,
+    ticket: &mut Ticket,
+) -> Option<Vec<Json>> {
     // Where each Instance this batch writes is last written, and the parents
     // its creates give (for removals inside a pinned Instance).
     let mut last_touch = HashMap::<&str, usize>::new();
@@ -169,122 +233,151 @@ pub(crate) fn before_receive(lua: &Lua, ctx: &WorldRef, delta: &Json) -> mlua::R
             }
         }
     }
-    let mut out = Vec::with_capacity(actions.len());
-    // Removals for an earlier hold: (its index, removal).
-    let mut for_earlier = Vec::new();
-    let mut changed = false;
-    {
-        let world = ctx.borrow();
-        // Whether `id` is one of `set` or inside one (by this batch's creates,
-        // else the world's parents).
-        let inside = |set: &HashSet<String>, id: &str| -> bool {
-            if set.is_empty() {
-                return false;
-            }
-            let mut current = id.to_owned();
-            for _ in 0..MAX_DEPTH {
-                if set.contains(&current) {
-                    return true;
-                }
-                current = match created_parent.get(current.as_str()) {
-                    Some(parent) => (*parent).to_owned(),
-                    None => match world.nodes.live_parent_str(&current) {
-                        Some(parent) => parent.into_owned(),
-                        None => return false,
-                    },
-                };
-            }
-            false
-        };
-        for (index, action) in actions.iter().enumerate() {
-            if !fresh(action) {
-                out.push(action.clone());
-                continue;
-            }
-            if kind(action) == Some("event") {
-                if let Some(arguments) = action.get("arguments") {
-                    collect_refs(arguments, &mut ticket.pinned);
-                }
-                out.push(action.clone());
-                continue;
-            }
-            if !is_removal(action) || (ticket.pinned.is_empty() && earlier.is_empty()) {
-                out.push(action.clone());
-                continue;
-            }
-            let sequence = action["sequence"].as_u64().unwrap_or(0);
-            let action_kind = kind(action).unwrap_or("remove");
-            let mut keep = Vec::new();
-            let mut held_any = false;
+    let world = ctx.borrow();
+    let parent = |id: &str| -> Option<String> {
+        match created_parent.get(id) {
+            Some(parent) => Some((*parent).to_owned()),
+            None => world.nodes.live_parent_str(id).map(Cow::into_owned),
+        }
+    };
+    // A removal the batch makes as sent: of an Instance there is, and not
+    // written again later in this batch (parented back).
+    let applies = |index: usize, id: &str| {
+        !last_touch.get(id).is_some_and(|&last| last > index)
+            && (world.nodes.is_live(id) || created_parent.contains_key(id))
+    };
+    // First the removals of pinned Instances themselves (pinned when the
+    // removal is read), with where each waits: a later removal inside one
+    // waits with it, and so does an earlier one (Arsenal removes a rocket's
+    // children after the rocket; children first is handled the same way).
+    let mut own = HashMap::<&str, Slot>::new();
+    let mut pinned_now = HashSet::<&str>::new();
+    for (index, action) in actions.iter().enumerate() {
+        if !fresh(action) {
+            continue;
+        }
+        if let Some(refs) = heard.get(&index) {
+            pinned_now.extend(refs.iter().map(String::as_str));
+        } else if is_removal(action) {
             for id in removal_roots(action) {
-                // Written again later in this batch (parented back): as sent.
-                let again = last_touch.get(id).is_some_and(|&last| last > index);
-                let known = world.nodes.is_live(id) || created_parent.contains_key(id);
-                if known && !again {
-                    let removal = (sequence, action_kind.to_owned(), id.to_owned());
-                    if inside(&ticket.pinned, id) {
-                        ticket.removals.push(removal);
-                        held_any = true;
-                        continue;
-                    }
-                    if let Some(hold) = earlier.iter().rposition(|ids| inside(ids, id)) {
-                        for_earlier.push((hold, removal));
-                        held_any = true;
-                        continue;
-                    }
+                if !applies(index, id) {
+                    continue;
                 }
-                keep.push(id);
-            }
-            if !held_any {
-                out.push(action.clone());
-                continue;
-            }
-            changed = true;
-            if !keep.is_empty() {
-                let mut rest = action.clone();
-                if let Some(map) = rest.as_object_mut() {
-                    map.remove("id");
-                    map.insert("ids".into(), json!(keep));
+                let slot = if pinned_now.contains(id) {
+                    Some(Slot::Batch)
+                } else {
+                    pinned_by.get(id).map(|&hold| Slot::Earlier(hold))
+                };
+                if let Some(slot) = slot {
+                    own.insert(id, slot);
                 }
-                out.push(rest);
             }
         }
     }
-    if !changed {
-        return Ok((None, ticket));
-    }
-    if let Some(pins) = pins {
-        let mut pins = pins.borrow_mut();
-        for (hold, removal) in for_earlier {
-            pins.holds[hold].removals.push(removal);
+    let mut out = Vec::with_capacity(actions.len());
+    let mut changed = false;
+    pinned_now.clear();
+    for (index, action) in actions.iter().enumerate() {
+        if !fresh(action) {
+            out.push(action.clone());
+            continue;
+        }
+        if let Some(refs) = heard.get(&index) {
+            pinned_now.extend(refs.iter().map(String::as_str));
+        }
+        if !is_removal(action) {
+            out.push(action.clone());
+            continue;
+        }
+        let sequence = action["sequence"].as_u64().unwrap_or(0);
+        let action_kind = kind(action).unwrap_or("remove");
+        let mut keep = Vec::new();
+        let mut held_any = false;
+        for id in removal_roots(action) {
+            let mut slot = None;
+            if applies(index, id) {
+                slot = own.get(id).copied();
+                // Inside a pinned Instance whose own removal waits.
+                let mut current = parent(id);
+                for _ in 0..MAX_DEPTH {
+                    let Some(ancestor) = current else { break };
+                    if pinned_now.contains(ancestor.as_str()) || pinned_by.contains_key(&ancestor) {
+                        let waits = own.get(ancestor.as_str()).copied()
+                            .or_else(|| held_by.get(&ancestor).map(|&hold| Slot::Earlier(hold)));
+                        slot = slot.max(waits);
+                    }
+                    current = parent(&ancestor);
+                }
+            }
+            let removal = (sequence, action_kind.to_owned(), id.to_owned());
+            match slot {
+                Some(Slot::Batch) => ticket.removals.push(removal),
+                Some(Slot::Earlier(hold)) => ticket.earlier.push((hold, removal)),
+                None => {
+                    keep.push(id);
+                    continue;
+                }
+            }
+            held_any = true;
+        }
+        if !held_any {
+            out.push(action.clone());
+            continue;
+        }
+        changed = true;
+        if !keep.is_empty() {
+            let mut rest = action.clone();
+            if let Some(map) = rest.as_object_mut() {
+                map.remove("id");
+                map.insert("ids".into(), json!(keep));
+            }
+            out.push(rest);
         }
     }
-    let mut stripped = delta.clone();
-    stripped["actions"] = Json::Array(out);
-    Ok((Some(stripped), ticket))
+    changed.then_some(out)
 }
 
 /// After this batch's events were fired (`mark` was the scheduler's enqueue
-/// mark right before): keep what they pin until the handlers they queued
-/// have started; with none queued, apply this batch's held removals now.
+/// mark right before; None when the receipt stopped before firing them):
+/// keep what they pin until the handlers they queued have started; with none
+/// queued, apply this batch's held removals now. Runs for every batch that
+/// went into the world, so nothing `before_receive` took out is lost.
 pub(crate) fn after_events(lua: &Lua, ctx: &WorldRef, ticket: Ticket, mark: Option<u64>) -> mlua::Result<()> {
-    if ticket.pinned.is_empty() && ticket.removals.is_empty() {
-        return Ok(());
+    let Ticket { pinned, removals, earlier } = ticket;
+    let pins = pins(lua);
+    let mut now = Vec::new();
+    // No hold was added or released since `before_receive` read their indexes.
+    match &pins {
+        Some(pins) => {
+            let mut pins = pins.borrow_mut();
+            for (index, removal) in earlier {
+                match pins.holds.get_mut(index) {
+                    Some(hold) => hold.removals.push(removal),
+                    None => now.push(removal),
+                }
+            }
+        }
+        None => now.extend(earlier.into_iter().map(|(_, removal)| removal)),
     }
-    let end = super::scheduler::enqueue_mark(lua);
-    let (Some(pins), Some(mark), Some(end)) = (pins(lua), mark, end) else {
-        return replay(lua, ctx, ticket.removals);
-    };
-    if !super::scheduler::queued_between(lua, mark, end) {
-        return replay(lua, ctx, ticket.removals);
+    if !pinned.is_empty() || !removals.is_empty() {
+        let end = super::scheduler::enqueue_mark(lua);
+        let queued = match (&pins, mark, end) {
+            (Some(_), Some(mark), Some(end)) if mark < end => {
+                super::scheduler::queued_in_ranges(lua, &[(mark, end)])[0].then_some((mark, end))
+            }
+            _ => None,
+        };
+        match (&pins, queued) {
+            (Some(pins), Some(queued)) => {
+                let mut pins = pins.borrow_mut();
+                pins.holds.push(Hold { ids: pinned, queued, removals, since: Instant::now() });
+                let extra = pins.holds.len().saturating_sub(MAX_HOLDS);
+                now.extend(pins.holds.drain(..extra).flat_map(|hold| hold.removals));
+            }
+            _ => now.extend(removals),
+        }
     }
-    let overflow = {
-        let mut pins = pins.borrow_mut();
-        pins.holds.push(Hold { ids: ticket.pinned, queued: (mark, end), removals: ticket.removals, since: Instant::now() });
-        let extra = pins.holds.len().saturating_sub(MAX_HOLDS);
-        pins.holds.drain(..extra).flat_map(|hold| hold.removals).collect::<Vec<_>>()
-    };
-    replay(lua, ctx, overflow)
+    replay(lua, ctx, now)
 }
 
 /// Apply the held removals whose handlers have all started (call after the
@@ -303,11 +396,12 @@ fn release(lua: &Lua, ctx: &WorldRef, incoming: Option<&[Json]>) -> mlua::Result
         .filter_map(touched)
         .collect();
     let holds = std::mem::take(&mut pins.borrow_mut().holds);
+    let ranges: Vec<(u64, u64)> = holds.iter().map(|hold| hold.queued).collect();
+    let waiting = super::scheduler::queued_in_ranges(lua, &ranges);
     let mut due = Vec::new();
     let mut kept = Vec::with_capacity(holds.len());
-    for mut hold in holds {
-        let (mark, end) = hold.queued;
-        if !super::scheduler::queued_between(lua, mark, end) || hold.since.elapsed() >= MAX_HOLD {
+    for (mut hold, waiting) in holds.into_iter().zip(waiting) {
+        if !waiting || hold.since.elapsed() >= MAX_HOLD {
             due.append(&mut hold.removals);
             continue;
         }
@@ -319,6 +413,9 @@ fn release(lua: &Lua, ctx: &WorldRef, incoming: Option<&[Json]>) -> mlua::Result
         }
         kept.push(hold);
     }
+    if !due.is_empty() && !kept.is_empty() {
+        due = wait_for_later_holds(ctx, due, &mut kept, &touched_ids);
+    }
     {
         let mut pins = pins.borrow_mut();
         kept.append(&mut pins.holds);
@@ -327,10 +424,50 @@ fn release(lua: &Lua, ctx: &WorldRef, incoming: Option<&[Json]>) -> mlua::Result
     replay(lua, ctx, due)
 }
 
+/// A due removal that would take away an Instance a still waiting hold pins
+/// (the removed Instance itself, or one inside it) waits for the latest such
+/// hold instead: an earlier event's handlers starting must not destroy what a
+/// later event handed its own. Not when the incoming batch writes it.
+fn wait_for_later_holds(ctx: &WorldRef, due: Vec<Removal>, kept: &mut [Hold], touched: &HashSet<&str>) -> Vec<Removal> {
+    let due_ids: HashSet<&str> = due.iter()
+        .map(|(_, _, id)| id.as_str())
+        .filter(|id| !touched.contains(id))
+        .collect();
+    if due_ids.is_empty() {
+        return due;
+    }
+    let mut wait = HashMap::<String, usize>::new();
+    {
+        let world = ctx.borrow();
+        for (index, hold) in kept.iter().enumerate() {
+            for pinned in &hold.ids {
+                let mut current = Some(pinned.clone());
+                for _ in 0..MAX_DEPTH {
+                    let Some(id) = current else { break };
+                    current = world.nodes.live_parent_str(&id).map(Cow::into_owned);
+                    if due_ids.contains(id.as_str()) {
+                        wait.insert(id, index);
+                    }
+                }
+            }
+        }
+    }
+    if wait.is_empty() {
+        return due;
+    }
+    due.into_iter().filter_map(|removal| match wait.get(&removal.2) {
+        Some(&index) => {
+            kept[index].removals.push(removal);
+            None
+        }
+        None => Some(removal),
+    }).collect()
+}
+
 /// Apply held removals as the received removals they were, in their order.
 /// The world has moved past their sequence numbers since, so it is read back
 /// to just before the oldest for the apply and then restored.
-fn replay(lua: &Lua, ctx: &WorldRef, removals: Vec<(u64, String, String)>) -> mlua::Result<()> {
+fn replay(lua: &Lua, ctx: &WorldRef, removals: Vec<Removal>) -> mlua::Result<()> {
     if removals.is_empty() {
         return Ok(());
     }
@@ -358,7 +495,15 @@ fn replay(lua: &Lua, ctx: &WorldRef, removals: Vec<(u64, String, String)>) -> ml
     let delta = json!({"version":1,"delta":true,"sequence":saved,"actions":actions});
     ctx.borrow_mut().sequence = first - 1;
     let result = world::apply_delta_with_lua(lua, ctx, &delta, None);
-    ctx.borrow_mut().sequence = saved;
+    {
+        let mut world = ctx.borrow_mut();
+        world.sequence = saved;
+        if result.is_err() {
+            // A rejected apply rolled the snapshot's sequence back to ours.
+            world.note_snapshot_write();
+            world.snapshot["sequence"] = json!(saved);
+        }
+    }
     result?;
     super::remotes::cleanup_destroyed_instances(lua, ctx).map(|_| ())
 }
@@ -366,4 +511,14 @@ fn replay(lua: &Lua, ctx: &WorldRef, removals: Vec<(u64, String, String)>) -> ml
 #[cfg(test)]
 pub(crate) fn held_count(lua: &Lua) -> usize {
     pins(lua).map_or(0, |pins| pins.borrow().holds.iter().map(|hold| hold.removals.len()).sum())
+}
+
+/// Ages the oldest hold past `MAX_HOLD`, as a stalled scheduler would.
+#[cfg(test)]
+pub(crate) fn expire_oldest(lua: &Lua) {
+    if let Some(pins) = pins(lua) {
+        if let Some(hold) = pins.borrow_mut().holds.first_mut() {
+            hold.since = Instant::now().checked_sub(MAX_HOLD + Duration::from_secs(1)).unwrap_or(hold.since);
+        }
+    }
 }

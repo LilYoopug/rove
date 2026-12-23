@@ -582,18 +582,35 @@ impl Vm {
         Duration::try_from_secs_f64(seconds).unwrap_or_default()
     }
 
-    fn receive(&mut self, delta: &Json, shared: Option<&SharedProjectedWorldView>) -> Result<u64, String> {
+    /// Apply a received batch and fire its events. Also returns the batch as
+    /// applied when `event_pins` held some of its removals back: those reach
+    /// Actors from the root world once they apply, not as receipts now.
+    fn receive(&mut self, delta: &Json, shared: Option<&SharedProjectedWorldView>) -> Result<(u64, Option<Json>), String> {
         // A removal of an Instance a server event hands a handler that has
         // not started yet waits for that handler (see `event_pins`).
         let (held, ticket) = super::event_pins::before_receive(&self.lua, &self.world, delta)
             .map_err(|e| e.to_string())?;
-        let delta = held.as_ref().unwrap_or(delta);
+        let applied = held.as_ref().unwrap_or(delta);
         let previous_sequence = self.world.borrow().sequence;
         let receipt_mark = scheduler::enqueue_mark(&self.lua);
         let stage = Instant::now();
-        world::apply_delta_with_lua(&self.lua, &self.world, delta, shared)
+        world::apply_delta_with_lua(&self.lua, &self.world, applied, shared)
             .map_err(|e| e.to_string())?;
         self.stage_timings.entry("apply_delta").or_default().observe(stage);
+        // The batch is in the world: what it held back goes on to wait for
+        // its handlers (or applies) even when a later step here fails.
+        let mut mark = None;
+        let events = self.receive_events(applied, previous_sequence, &mut mark);
+        super::event_pins::after_events(&self.lua, &self.world, ticket, mark)
+            .map_err(|e| e.to_string())?;
+        // After the pins recorded their handlers' range: requeued frame
+        // callbacks take sequence numbers past it.
+        super::frame_phases::receipt_before_unstarted_frame_callbacks(&self.lua, &self.scheduler, receipt_mark);
+        events?;
+        Ok((previous_sequence, held))
+    }
+
+    fn receive_events(&mut self, delta: &Json, previous_sequence: u64, mark: &mut Option<u64>) -> Result<(), String> {
         self.actor_io
             .queue_delta_events(delta, previous_sequence)
             .map_err(|e| e.to_string())?;
@@ -602,7 +619,7 @@ impl Vm {
             playback::complete_animation_requests(&self.lua, responses)
                 .map_err(|e| e.to_string())?;
         }
-        let mark = scheduler::enqueue_mark(&self.lua);
+        *mark = scheduler::enqueue_mark(&self.lua);
         super::remotes::process_delta_events(
             &self.lua,
             &self.world,
@@ -610,12 +627,18 @@ impl Vm {
             previous_sequence,
         )
         .map_err(|e| e.to_string())?;
-        super::event_pins::after_events(&self.lua, &self.world, ticket, mark)
-            .map_err(|e| e.to_string())?;
-        // After the pins recorded their handlers' range: requeued frame
-        // callbacks take sequence numbers past it.
-        super::frame_phases::receipt_before_unstarted_frame_callbacks(&self.lua, &self.scheduler, receipt_mark);
-        Ok(previous_sequence)
+        Ok(())
+    }
+
+    /// Keep a received batch's Actor receipts for the next Actor sync.
+    fn defer_receipts(&mut self, mut delta: Json, previous: u64) {
+        if let Some(actions) = delta["actions"].as_array_mut() {
+            for action in actions.drain(..).filter(|a| actor_receipt(a, previous)) {
+                self.deferred_receipt_bytes = self.deferred_receipt_bytes.saturating_add(
+                    crate::json_bounds::upper_bound(&action, LAG_LIMIT).unwrap_or(LAG_LIMIT + 1));
+                self.deferred_receipts.push(action);
+            }
+        }
     }
 
     fn request(
@@ -683,17 +706,11 @@ impl Vm {
             {
                 let (_, packed) = self.lagged.pop_front().unwrap();
                 self.lagged_bytes -= packed.len();
-                let mut delta: Json = serde_json::from_slice(&packed).map_err(|e| e.to_string())?;
-                let previous = self.receive(&delta, None)?;
+                let delta: Json = serde_json::from_slice(&packed).map_err(|e| e.to_string())?;
+                let (previous, applied) = self.receive(&delta, None)?;
                 // Move only the event-producing rows into the next Actor
                 // sync. A rejected later update cannot lose these receipts.
-                if let Some(actions) = delta["actions"].as_array_mut() {
-                    for action in actions.drain(..).filter(|a| actor_receipt(a, previous)) {
-                        self.deferred_receipt_bytes = self.deferred_receipt_bytes.saturating_add(
-                            crate::json_bounds::upper_bound(&action, LAG_LIMIT).unwrap_or(LAG_LIMIT + 1));
-                        self.deferred_receipts.push(action);
-                    }
-                }
+                self.defer_receipts(applied.unwrap_or(delta), previous);
             }
         }
         match op {
@@ -756,9 +773,12 @@ impl Vm {
                     self.lagged_bytes += packed.len();
                     self.lagged.push_back((Instant::now(), packed));
                 } else {
-                    let previous = self.receive(delta, shared)?;
-                    received_changes.extend(delta["actions"].as_array().unwrap().iter()
-                        .filter(|a| actor_receipt(a, previous)));
+                    match self.receive(delta, shared)? {
+                        (previous, None) => received_changes.extend(delta["actions"].as_array().unwrap().iter()
+                            .filter(|a| actor_receipt(a, previous))),
+                        // Without the removals it held back (see `receive`).
+                        (previous, Some(applied)) => self.defer_receipts(applied, previous),
+                    }
                 }
                 if let Some(capabilities) = delta.get("input_capabilities") {
                     input::update_capabilities(&self.lua, capabilities)

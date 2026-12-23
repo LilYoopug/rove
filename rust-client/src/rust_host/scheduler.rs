@@ -2394,13 +2394,30 @@ pub(crate) fn first_runs_between(lua: &Lua, mark: u64, end: u64) -> Vec<(Thread,
     }).collect()
 }
 
-/// Whether a resumption queued in `[mark, end)` is still waiting to start (a
-/// preempted one keeps its place). Unknown while the scheduler is borrowed:
-/// true.
-pub(crate) fn queued_between(lua: &Lua, mark: u64, end: u64) -> bool {
-    let Some(scheduler) = lua.app_data_ref::<SchedulerRef>() else { return false };
-    let Ok(state) = scheduler.try_borrow() else { return true };
-    state.ready.iter().any(|item| item.sequence >= mark && item.sequence < end)
+/// For each disjoint `[mark, end)` range, whether a resumption queued in it
+/// is still waiting to start (a preempted one keeps its place), in one pass
+/// over the ready queue however many ranges there are. Unknown while the
+/// scheduler is borrowed: true.
+pub(crate) fn queued_in_ranges(lua: &Lua, ranges: &[(u64, u64)]) -> Vec<bool> {
+    let Some(scheduler) = lua.app_data_ref::<SchedulerRef>() else { return vec![false; ranges.len()] };
+    let Ok(state) = scheduler.try_borrow() else { return vec![true; ranges.len()] };
+    let mut order: Vec<usize> = (0..ranges.len()).collect();
+    order.sort_unstable_by_key(|&index| ranges[index].0);
+    let mut queued = vec![false; ranges.len()];
+    let mut left = ranges.len();
+    for item in &state.ready {
+        if left == 0 {
+            break;
+        }
+        let at = order.partition_point(|&index| ranges[index].0 <= item.sequence);
+        if let Some(&index) = at.checked_sub(1).map(|at| &order[at]) {
+            if item.sequence < ranges[index].1 && !queued[index] {
+                queued[index] = true;
+                left -= 1;
+            }
+        }
+    }
+    queued
 }
 
 /// Whether one of `threads` is being resumed by the scheduler right now and
