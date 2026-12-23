@@ -1728,9 +1728,21 @@ mod tests {
 /// each (inherited ones included), for read sweeps in tests.
 #[cfg(test)]
 pub(super) fn scriptable_properties_by_class() -> Vec<(&'static str, Vec<&'static str>)> {
+    scriptable_properties_where(|class| class.creatable() && !class.is_service())
+}
+
+/// Services and every property a game script may read on each, for read sweeps
+/// in tests.
+#[cfg(test)]
+pub(super) fn scriptable_properties_by_service() -> Vec<(&'static str, Vec<&'static str>)> {
+    scriptable_properties_where(Class::is_service)
+}
+
+#[cfg(test)]
+fn scriptable_properties_where(keep: impl Fn(&Class) -> bool) -> Vec<(&'static str, Vec<&'static str>)> {
     classes()
         .iter()
-        .filter(|class| class.creatable() && !class.is_service())
+        .filter(|class| keep(class))
         .map(|class| {
             let mut names: Vec<&'static str> = lineage(class.name)
                 .flat_map(|c| c.properties().collect::<Vec<_>>())

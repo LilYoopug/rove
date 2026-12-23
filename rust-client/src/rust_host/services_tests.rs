@@ -387,7 +387,8 @@ fn stats_globals_use_the_same_service_and_only_actual_session_values() {
         r#"
         assert(Stats == stats and Stats() == game:GetService('Stats'))
         local ping = stats().Network.ServerStatsItem['Data Ping']
-        assert(not pcall(function() return ping:GetValue() end))
+        -- Nothing measured yet: 0, never an error (a real client always answers).
+        assert(ping:GetValue() == 0 and type(ping:GetValueString()) == "string")
     "#,
     )
     .exec()

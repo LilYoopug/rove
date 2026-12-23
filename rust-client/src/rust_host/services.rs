@@ -1410,10 +1410,13 @@ fn stats_item_method(
             if let Some(value) = measured_rtt {
                 out.push_back(Value::Number(value));
             } else {
-                out.push_back(values::from_json(
-                    lua,
-                    &world::get_property(ctx, id, "Value")?,
-                )?);
+                // An item that has reported nothing yet reads 0, as its value
+                // string reads empty: a real client never fails the call.
+                let value = match world::get_property(ctx, id, "Value") {
+                    Err(error) if world::unavailable_in_snapshot(&error) => json!(0.0),
+                    other => other?,
+                };
+                out.push_back(values::from_json(lua, &value)?);
             }
         }
         "GetValueString" => {
@@ -1438,8 +1441,8 @@ fn stats_item(lua: &Lua, ctx: &WorldRef, parent: &str, class: &str, name: &str) 
     if let Some(child) = ctx.borrow().first_child_named(parent, name) {
         return Ok(child);
     }
-    // Engine-owned StatsItems are not script-creatable. No default numeric
-    // value is supplied: GetValue still requires an actual measurement.
+    // Engine-owned StatsItems are not script-creatable. No value is stored:
+    // until a measurement arrives GetValue reads 0 and GetValueString "".
     let value = world::create_named_internal_node(lua, ctx, class, Some(name), Some(parent), Default::default())?;
     let reference = values::to_json(lua, &value)?;
     let id = reference["$ref"].as_str().ok_or_else(|| expected("StatsItem", "Network"))?;

@@ -171,3 +171,61 @@ fn no_read_of_a_clone_reports_unavailable_in_snapshot() {
 fn no_read_of_an_instance_still_arriving_reports_unavailable_in_snapshot() {
     assert_none(sweep(false, false));
 }
+
+/// Every service a script can get, and every property a game script may read
+/// on it (UserInputService.TouchEnabled, Lighting.ClockTime ...).
+#[test]
+fn no_read_of_a_service_reports_unavailable_in_snapshot() {
+    let (lua, _ctx) = runtime(vec![]);
+    let check = lua
+        .load(r#"
+            local class, names, bad = ...
+            local ok, service = pcall(function() return game:GetService(class) end)
+            if not ok or service == nil then return 0 end
+            for _, name in names do
+                local read, e = pcall(function() return service[name] end)
+                if not read and string.find(tostring(e), "unavailable in snapshot", 1, true) then
+                    table.insert(bad, class .. "." .. name .. ": " .. tostring(e))
+                end
+            end
+            return 1
+        "#)
+        .into_function()
+        .unwrap();
+    let bad = lua.create_table().unwrap();
+    let mut reached = 0;
+    for (class, names) in super::reflection::scriptable_properties_by_service() {
+        let names = lua.create_sequence_from(names.iter().copied()).unwrap();
+        reached += check.call::<i64>((class, names, bad.clone())).unwrap();
+    }
+    // Most services are gettable here: the sweep reads something.
+    assert!(reached > 50, "only {reached} services were reached");
+    assert_none(bad.sequence_values::<String>().map(Result::unwrap).collect());
+}
+
+/// The engine's stats items (Stats.Network.ServerStatsItem, ChangeHistory ...)
+/// before they have reported anything: GetValue reads 0 and GetValueString
+/// reads empty, never Rove's marker.
+#[test]
+fn stats_items_answer_before_any_report() {
+    let (lua, _ctx) = runtime(vec![]);
+    let out = eval(&lua, r#"
+        local stats = game:GetService("Stats")
+        local _ = stats.Network
+        local items, bad = 0, {}
+        for _, item in stats:GetDescendants() do
+            if item:IsA("StatsItem") then
+                items += 1
+                local ok, value = pcall(item.GetValue, item)
+                local ok2, text = pcall(item.GetValueString, item)
+                if not (ok and value == 0 and ok2 and text == "") then
+                    table.insert(bad, item:GetFullName() .. " " .. tostring(value) .. " " .. tostring(text))
+                end
+            end
+        end
+        return items .. "|" .. table.concat(bad, ";")
+    "#);
+    let (count, bad) = out.split_once('|').unwrap();
+    assert!(count.parse::<usize>().unwrap() >= 4, "{out}");
+    assert_eq!(bad, "");
+}

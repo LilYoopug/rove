@@ -6367,24 +6367,6 @@ pub(super) fn mass_assembly_members(ctx: &WorldRef, id: &str) -> mlua::Result<Ve
     super::joint_graph::Graph::build(ctx, super::joint_graph::Scope::Rigid)?.connected(id, true)
 }
 
-// Initial snapshots and newly streamed members may have no motion row
-// until the next physics packet. Resolve only missing fields, without
-// copying root data that could become stale after a weld is detached.
-pub(super) fn missing_member_speed(ctx: &WorldRef, id: &str, key: &str) -> Option<Json> {
-    if ctx.borrow().nodes.server_owned(id) != Some(true)
-        || !world::is_a(ctx, id, "BasePart") || ctx.borrow().simulates_locally(id)
-    {
-        return None;
-    }
-    let members = mass_assembly_members(ctx, id).ok()?;
-    if members.is_empty() { return None; }
-    let root = mass_assembly_root(ctx, &members, id).ok()?;
-    // An anchored root can still prescribe conveyor motion. Read its
-    // reported speed without moving the geometry or caching it on the pad.
-    if root == id { return None; }
-    world::get_property_from_world(&ctx.borrow(), &root, key).ok()
-}
-
 /// A part's assembly motion when nothing holds a value for it: a received
 /// part the server sent no motion for, a clone of one, a part made here and
 /// never moved. A real 0.751 client always answers: the part moves with its
@@ -6395,21 +6377,37 @@ pub(crate) fn unreported_motion(ctx: &WorldRef, id: &str, key: &str) -> Option<J
     {
         return None;
     }
-    if let Some(value) = missing_member_speed(ctx, id, key) {
-        return Some(value);
+    // The report of the assembly's root, when that is another part. Called at
+    // most once a read: ranking the root reads every member of the assembly.
+    // An anchored root can still prescribe conveyor motion. Read its reported
+    // speed without moving the geometry or caching it on the pad, so nothing
+    // goes stale once a weld is detached.
+    let root_motion = || {
+        let members = mass_assembly_members(ctx, id).ok().filter(|members| !members.is_empty())?;
+        let root = mass_assembly_root(ctx, &members, id).ok().filter(|root| root != id)?;
+        world::get_property_from_world(&ctx.borrow(), &root, key).ok()
+    };
+    // Initial snapshots and newly streamed members may have no motion row
+    // until the next physics packet: a received member the server moves reads
+    // its root's report first.
+    let received = {
+        let world = ctx.borrow();
+        world.nodes.server_owned(id) == Some(true) && !world.simulates_locally(id)
+    };
+    if received {
+        if let Some(value) = root_motion() {
+            return Some(value);
+        }
     }
     // A received legacy report (or a clone's copy of one) is the same motion.
     let legacy = if key == "AssemblyLinearVelocity" { "Velocity" } else { "RotVelocity" };
     if let Ok(value) = world::get_property_from_world(&ctx.borrow(), id, legacy) {
         return Some(value);
     }
-    let root = mass_assembly_members(ctx, id)
-        .ok()
-        .filter(|members| !members.is_empty())
-        .and_then(|members| mass_assembly_root(ctx, &members, id).ok())
-        .filter(|root| root != id);
-    if let Some(value) = root.and_then(|root| world::get_property_from_world(&ctx.borrow(), &root, key).ok()) {
-        return Some(value);
+    if !received {
+        if let Some(value) = root_motion() {
+            return Some(value);
+        }
     }
     Some(json!({"$vector3":[0.0, 0.0, 0.0]}))
 }

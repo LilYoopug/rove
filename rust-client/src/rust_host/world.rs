@@ -5518,10 +5518,14 @@ fn encode_instance_handle(data: &AnyUserData) -> mlua::Result<Option<Json>> {
 
 pub fn get_property(ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Json> {
     let result = get_property_from_world(&ctx.borrow(), id, key);
-    if let Err(error) = &result {
-        if unavailable_in_snapshot(error) {
-            if let Some(value) = super::geometry::unreported_motion(ctx, id, key) {
-                return Ok(value);
+    // The name first: engine code reads many properties that may be missing,
+    // and matching the marker formats the whole error.
+    if matches!(key, "AssemblyLinearVelocity" | "AssemblyAngularVelocity") {
+        if let Err(error) = &result {
+            if unavailable_in_snapshot(error) {
+                if let Some(value) = super::geometry::unreported_motion(ctx, id, key) {
+                    return Ok(value);
+                }
             }
         }
     }

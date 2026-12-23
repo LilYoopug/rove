@@ -3813,8 +3813,10 @@ mod tests {
             32,
         )
         .unwrap();
-        let initial = vm.execute_control("local s=stats(); ping=s.Network.ServerStatsItem['Data Ping']; assert(s.Network==s.Network); assert(ping:IsA('StatsItem')); assert(#s:GetChildren()==2); assert(ping.ClassName=='RunningAverageItemInt'); assert(not pcall(Instance.new,'StatsItem')); return pcall(function() return ping:GetValue() end)".into(),100).unwrap();
-        assert_eq!(initial["values"][0], false);
+        let initial = vm.execute_control("local s=stats(); ping=s.Network.ServerStatsItem['Data Ping']; assert(s.Network==s.Network); assert(ping:IsA('StatsItem')); assert(#s:GetChildren()==2); assert(ping.ClassName=='RunningAverageItemInt'); assert(not pcall(Instance.new,'StatsItem')); return ping:GetValue(),ping:GetValueString()".into(),100).unwrap();
+        // Nothing measured yet: the item reads 0 and an empty string (a real
+        // client never fails the call). Only the session's samples change it.
+        assert_eq!(initial["values"], json!([0., ""]));
         for millis in [28.375, 41.25] {
             sample.observe(millis);
             let delta = json!({"version":1,"delta":true,"sequence":0,"actions":[],"session_stats":sample.statistics().unwrap()});
