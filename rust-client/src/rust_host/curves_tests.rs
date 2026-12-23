@@ -1000,7 +1000,9 @@ fn root_marker_journal_records_changes_without_copying_all_previous_keys() {
     eprintln!("144 marker edits: {elapsed:?}, {bytes} journal bytes");
     assert_eq!(changes.last().unwrap()["length"], 144);
     assert_eq!(changes.last().unwrap()["old_length"], 143);
-    assert!(bytes < 24 * 1024);
+    // The journal also holds the create rows of the engine services a client
+    // starts with (world::REAL_CLIENT_SERVICES), about 2 KiB.
+    assert!(bytes < 28 * 1024);
 }
 
 #[test]

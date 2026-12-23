@@ -411,8 +411,11 @@ fn stats_globals_create_one_local_service_when_snapshot_has_none() {
     services::install(&lua, &world).unwrap();
     lua.load(
         r#"
-        assert(game:FindService('Stats') == nil)
+        -- A real client holds Stats from the start, so stats() gives that one.
+        local held = game:FindService('Stats')
+        assert(held ~= nil)
         local service = stats()
+        assert(service == held)
         assert(service == Stats() and service == game:GetService('Stats'))
         assert(service:IsA('Stats') and service.Parent == game)
     "#,

@@ -936,8 +936,21 @@ pub(super) fn client_default(class: &str, key: &str) -> Option<Json> {
         // grey; it holds no local transparency or rotation of its own.
         ("Terrain", "Color") => json!({"$color3":[0.6392157077789307, 0.6352941393852234, 0.6470588445663452]}),
         ("Terrain", "BrickColor" | "brickColor") => json!({"$brickcolor":194}),
-        ("Terrain", "Elasticity") => json!(0.5_f32 as f64),
-        ("Terrain", "Friction") => json!(0.3_f32 as f64),
+        // Read on a real 0.751 client (Work at a Pizza Place, 23 Dec 2026),
+        // where the reflection database's Elasticity and Friction are swapped.
+        ("Terrain", "Elasticity") => json!(0.3_f32 as f64),
+        ("Terrain", "Friction") => json!(0.5_f32 as f64),
+        ("Terrain", "CanCollide" | "Locked") => json!(true),
+        ("Terrain", "BottomSurface") => json!({"$enum":{"type":"SurfaceType","name":"Inlet","value":4}}),
+        ("Terrain", "ExtentsCFrame") => json!({"$cframe":{"position":[0,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}}),
+        ("Terrain", "ResizeIncrement") => json!(1),
+        ("Terrain", "ResizeableFaces") => json!({"$faces":0}),
+        // Also read on the real client.
+        ("Debris", "MaxItems") => json!(1000),
+        ("GuiService", "CoreGuiNavigationEnabled") => json!(true),
+        ("Humanoid", "UsesAvatarCollider") => json!(false),
+        ("PathfindingService", "EmptyCutoff") => json!(0),
+        ("TestService", "Is30FpsThrottleEnabled") => json!(true),
         ("Terrain", "SpecificGravity") => json!(0.7_f32 as f64),
         ("Terrain", "MaterialVariant") => json!(""),
         ("Terrain", "LocalTransparencyModifier" | "ReceiveAge") => json!(0),

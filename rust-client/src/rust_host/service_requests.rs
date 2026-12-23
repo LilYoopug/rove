@@ -730,14 +730,22 @@ pub(super) fn chat_property(
         return Ok(None);
     }
     if let Some(value) = world::stored_property(ctx, id, key) {
+        // Servers send ChatVersion as a bare number; a real client reads the
+        // Enum.ChatVersion item.
+        if key == "ChatVersion" {
+            if let Some(n) = value.as_i64() {
+                let name = if n == 0 { "LegacyChatService" } else { "TextChatService" };
+                return super::values::from_json(lua, &json!({"$enum":{"type":"ChatVersion","name":name,"value":n}})).map(Some);
+            }
+        }
         return world::value_from_json(lua, ctx, &value).map(Some);
     }
     let value = match key {
         "ChatVersion" => json!({"$enum":{"type":"ChatVersion","name":"TextChatService","value":1}}),
         "CreateDefaultCommands" | "CreateDefaultTextChannels" => json!(true),
-        "ChatTranslationEnabled" | "ChatTranslationFTUXShown" | "ChatTranslationToggleEnabled" => {
-            json!(false)
-        }
+        // On by default on a real 0.751 client (read 23 Dec 2026).
+        "ChatTranslationEnabled" => json!(true),
+        "ChatTranslationFTUXShown" | "ChatTranslationToggleEnabled" => json!(false),
         "HasSeenDeprecationDialog" | "IsLegacyChatDisabled" => json!(true),
         // An Enum.RolloutState in Roblox, not a flag.
         "PlatformIntegratedChat" => {

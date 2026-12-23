@@ -6350,6 +6350,10 @@ fn get_property_from_node(world: &World, id: &str, key: &str, node: &Node) -> ml
     // it for services, players or engine-made children (Lighting, PlayerGui,
     // TouchTransmitter, PackageLink...), which read true on a real client.
     // A record still arriving keeps its unknown answer.
+    // JointsService alone reads false (on a real 0.751 client).
+    if key == "Archivable" && node.class_name == "JointsService" {
+        return Ok(Json::Bool(false));
+    }
     if key == "Archivable"
         && (node.received_creation_complete || !node.server_owned || node.class_name == "DataModel"
             || world.services.get(node.class_name.as_str()).is_some_and(|sid| **sid == *node.id))
@@ -9178,8 +9182,53 @@ fn local_service_supported(class: &str) -> bool {
             // same way: scripts that GetService it, walk game:GetChildren(), or
             // FindFirstChildOfClass("NetworkClient") must see it as on Roblox.
             | "NetworkClient"
+            // The rest of the engine's own services a real 0.751 client holds
+            // under the DataModel in every game (listed on the real client,
+            // 23 Dec 2026); see REAL_CLIENT_SERVICES.
+            | "VideoCaptureService"
+            | "MicroProfilerService"
+            | "HttpRbxApiService"
+            | "CookiesService"
+            | "Selection"
+            | "ScriptService"
+            | "BrowserService"
+            | "SlimContentProvider"
+            | "Packages"
+            | "GuidRegistryService"
+            | "GenericChallengeService"
+            | "MemStorageService"
+            | "TextBoxService"
+            | "MeshContentProvider"
+            | "SolidModelContentProvider"
+            | "HSRDataContentProvider"
+            | "VideoScreenCaptureService"
+            | "Visit"
+            | "TraceRouteService"
+            | "UserService"
+            | "CreatorStoreService"
+            | "SpawnerService"
     )
 }
+
+/// Engine services a real 0.751 client already holds under the DataModel when
+/// a game's scripts run, though the server never replicates them, in the
+/// order its `game:GetChildren()` lists them (read on the real client in Work
+/// at a Pizza Place, 23 Dec 2026). Rove makes them at start as the client
+/// does, so `game:FindService("Stats")`, `#game:GetChildren()` and walks over
+/// the DataModel see them before any script asks for one by name.
+pub(crate) const REAL_CLIENT_SERVICES: &[&str] = &[
+    "Stats", "TimerService", "VideoCaptureService", "MicroProfilerService",
+    "KeyframeSequenceProvider", "AnimationClipProvider", "NotificationService",
+    "HttpRbxApiService", "SharedTableRegistry", "GamePassService", "CookiesService",
+    "Selection", "KeyboardService", "MouseService", "ScriptService", "TouchInputService",
+    "BrowserService", "AnalyticsService", "SlimContentProvider", "Packages",
+    "GuidRegistryService", "ScriptContext", "GenericChallengeService", "MemStorageService",
+    "ChangeHistoryService", "StylingService", "UIDragDetectorService", "TextBoxService",
+    "MeshContentProvider", "SolidModelContentProvider", "HSRDataContentProvider",
+    "VideoScreenCaptureService", "ControllerService", "HapticService", "Visit",
+    "TraceRouteService", "PermissionsService", "UserService", "GroupService",
+    "CreatorStoreService", "ExperienceNotificationService", "SpawnerService",
+];
 
 /// Services the server fills with content (StarterPlayer and friends, and
 /// Lighting's sky and post effects, SoundService's sound groups, Chat and
@@ -9365,7 +9414,7 @@ pub fn ensure_client_service(lua: &Lua, ctx: &WorldRef, class: &str) -> mlua::Re
             collection_tags_known: true,
             projected: None,
             data: crate::rust_host::world::NodeData {
-                properties: JsonMap::from_iter([("Archivable".into(), json!(true))]).into(),
+                properties: JsonMap::from_iter([("Archivable".into(), json!(class != "JointsService"))]).into(),
                 local_overrides: Default::default(),
                 attributes: JsonMap::new().into(),
                 revisions: Default::default(),
@@ -9384,7 +9433,7 @@ pub fn ensure_client_service(lua: &Lua, ctx: &WorldRef, class: &str) -> mlua::Re
         "mutations",
         json!({"kind":"create","node":{
             "id":id,"class_name":class,"name":service_default_name(class),"parent":game_id,
-            "properties":{"Archivable":true},"attributes":{},"attributes_known":true,
+            "properties":{"Archivable":class != "JointsService"},"attributes":{},"attributes_known":true,
             "collection_tags":[],"collection_tags_known":true,"destroyed":false,
             "server_owned":false,"property_revisions":{}
         }}),
@@ -9556,7 +9605,7 @@ pub(crate) fn apply_actor_create_for_replay(
                 || !collection_tags.is_empty()
                 || !collection_tags_known
                 || properties.len() != 1
-                || properties.get("Archivable") != Some(&json!(true))
+                || properties.get("Archivable") != Some(&json!(source.class_name != "JointsService"))
             {
                 return Err(mlua::Error::RuntimeError(
                     "Actor local service create record does not match its engine defaults".into(),
@@ -12453,6 +12502,11 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     refresh_globals(lua, ctx)?;
     for service in ["UserInputService", "RunService", "CoreGui", "CorePackages", "NetworkClient"] {
         if !ctx.borrow().services.contains_key(service) {
+            ensure_client_service(lua, ctx, service)?;
+        }
+    }
+    for service in REAL_CLIENT_SERVICES {
+        if !ctx.borrow().services.contains_key(*service) {
             ensure_client_service(lua, ctx, service)?;
         }
     }

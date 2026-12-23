@@ -4088,7 +4088,8 @@ fn gui_service_property(
         }
         "PreferredTransparency" => json!(0),
         "MenuIsOpen" | "IsModalDialog" | "IsWindows" => Json::Bool(false),
-        "TouchControlsEnabled" => Json::Bool(false),
+        // True on a real 0.751 desktop client too (read on a Mac, 23 Dec 2026).
+        "TouchControlsEnabled" => Json::Bool(true),
         "ReducedMotionEnabled" => Json::Bool(false),
         "SelectedCoreObject" => Json::Null,
         _ => return Ok(None),

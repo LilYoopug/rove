@@ -242,7 +242,9 @@ pub(super) fn read(
             None => Value::Integer(-1),
         })),
         // The capability set an instance restricts its scripts to: none unless set.
-        "Capabilities" if world::stored_property(ctx, id, key).is_none() => {
+        // Servers send an empty set as the bare number 0; a real client still
+        // reads a SecurityCapabilities value.
+        "Capabilities" if world::stored_property(ctx, id, key).is_none_or(|v| v.as_f64() == Some(0.0)) => {
             Ok(Some(super::reflection::empty_capabilities(lua)?))
         }
         "DefinesCapabilities" => Ok(Some(match world::stored_property(ctx, id, key) {

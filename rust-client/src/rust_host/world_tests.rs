@@ -5635,6 +5635,40 @@ fn network_client_and_client_replicator_match_a_real_client() {
     "#).exec().unwrap();
 }
 
+// A real 0.751 client holds these engine services under the DataModel before
+// a game's scripts ask for them (listed on the real client in Work at a Pizza
+// Place): FindService finds them and a child walk counts them, with no
+// GetService first. Each is the one service GetService later hands out.
+#[test]
+fn engine_services_exist_before_any_script_asks_for_them() {
+    let world = fixture();
+    let lua = Lua::new();
+    let sched = Rc::new(RefCell::new(super::scheduler::Scheduler::new()));
+    super::scheduler::install(&lua, &sched).unwrap();
+    super::signals::install(&lua, &world).unwrap();
+    super::world::install(&lua, &world).unwrap();
+    let names = lua.create_sequence_from(super::world::REAL_CLIENT_SERVICES.iter().copied()).unwrap();
+    lua.globals().set("NAMES", names).unwrap();
+    lua.load(r#"
+        local classes = {}
+        for _, c in game:GetChildren() do classes[c.ClassName] = (classes[c.ClassName] or 0) + 1 end
+        for _, n in NAMES do
+            local found = game:FindService(n)
+            assert(found ~= nil, n .. " is missing before GetService")
+            assert(found.ClassName == n and found.Parent == game, n)
+            assert(classes[n] == 1, n .. " is listed once among the DataModel's children")
+            assert(game:GetService(n) == found, n .. " GetService gives the same service")
+        end
+        assert(game:FindService("ScriptContext").Name == "Script Context")
+        local listed = {}
+        for _, c in game:GetChildren() do table.insert(listed, c.ClassName) end
+        local at = {}
+        for i, c in listed do at[c] = at[c] or i end
+        assert(at.Stats < at.Selection and at.Selection < at.ScriptContext and at.ScriptContext < at.Visit,
+            "listed in the real client's order")
+    "#).exec().unwrap();
+}
+
 // Objects a script creates with Instance.new start with Roblox's defaults
 // (measured on a Roblox server, see docs/property-defaults.md) instead of
 // "property unavailable" errors.
@@ -6968,7 +7002,19 @@ fn terrain_and_datamodel_answer_their_unsent_members() -> mlua::Result<()> {
     lua.load(r#"
         local t = workspace.Terrain
         assert(t.BrickColor == BrickColor.new("Medium stone grey") and t.Color == t.BrickColor.Color)
-        assert(t.Friction > 0.29 and t.Friction < 0.31 and t.Elasticity == 0.5)
+        assert(t.Elasticity > 0.29 and t.Elasticity < 0.31 and t.Friction == 0.5)
+        assert(t.CanCollide == true and t.Locked == true and t.BottomSurface == Enum.SurfaceType.Inlet)
+        assert(t.ExtentsCFrame == CFrame.identity and t.ResizeIncrement == 1)
+        assert(typeof(t.ResizeableFaces) == "Faces" and not t.ResizeableFaces.Top)
+        assert(game:GetService("Debris").MaxItems == 1000)
+        assert(game:GetService("PathfindingService").EmptyCutoff == 0)
+        assert(game:GetService("TestService").Is30FpsThrottleEnabled == true)
+        assert(game:GetService("GuiService").CoreGuiNavigationEnabled == true)
+        assert(game:GetService("GuiService").TouchControlsEnabled == true)
+        assert(game:GetService("JointsService").Archivable == false)
+        assert(typeof(workspace.Capabilities) == "SecurityCapabilities")
+        local tcs = game:GetService("TextChatService")
+        assert(tcs.ChatTranslationEnabled == true and tcs.ChatVersion == Enum.ChatVersion.TextChatService)
         assert(t.LocalTransparencyModifier == 0 and t.Orientation == Vector3.zero and t.MaterialVariant == "")
         assert(game.lighting == game:GetService("Lighting"))
         assert(game.Genre == Enum.Genre.All, tostring(game.Genre))

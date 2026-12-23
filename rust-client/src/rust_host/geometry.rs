@@ -10186,7 +10186,7 @@ mod spatial_broadphase_tests {
 
         let materialized_before = world.borrow().nodes.materialized_count();
         assert!(
-            materialized_before < 32,
+            materialized_before < 32 + crate::rust_host::world::REAL_CLIENT_SERVICES.len() + 1,
             "2,500+ shared projected parts must start unmaterialized (got {materialized_before})"
         );
 
