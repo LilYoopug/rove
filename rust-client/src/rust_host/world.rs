@@ -6377,8 +6377,8 @@ fn get_property_from_node(world: &World, id: &str, key: &str, node: &Node) -> ml
     // it for services, players or engine-made children (Lighting, PlayerGui,
     // TouchTransmitter, PackageLink...), which read true on a real client.
     // A record still arriving keeps its unknown answer.
-    // JointsService alone reads false (on a real 0.751 client).
-    if key == "Archivable" && node.class_name == "JointsService" {
+    // JointsService and SpawnerService read false (on a real 0.751 client).
+    if key == "Archivable" && !service_default_archivable(&node.class_name) {
         return Ok(Json::Bool(false));
     }
     if key == "Archivable"
@@ -6889,13 +6889,18 @@ fn client_omitted_default(class: &str, key: &str, complete: bool, local: bool) -
                 Some(json!(0.0))
             }
             "FrameTime" | "HeartbeatTime" | "PhysicsStepTime" => Some(json!(1.0 / 60.0)),
-            "HeartbeatTimeMs" | "PhysicsStepTimeMs" => Some(json!(16.6)),
+            // The same 1/60 s frame in milliseconds, as a real client reports
+            // HeartbeatTimeMs = HeartbeatTime * 1000 (read on a real 0.751
+            // client, 23 Dec 2026).
+            "HeartbeatTimeMs" | "PhysicsStepTimeMs" => Some(json!(1000.0 / 60.0)),
             "InstanceCount" | "PrimitivesCount" | "MovingPrimitivesCount" | "ContactsCount"
             | "SceneDrawcallCount" | "SceneTriangleCount" | "ShadowsDrawcallCount"
             | "ShadowsTriangleCount" | "UI2DDrawcallCount" | "UI2DTriangleCount"
             | "UI3DDrawcallCount" | "UI3DTriangleCount" => Some(json!(0)),
             "RenderCPUFrameTime" | "RenderGPUFrameTime" => Some(json!(0.0)),
-            "MemoryTrackingEnabled" => Some(json!(true)),
+            // A real client reports false unless memory tracking was turned on
+            // (read on a real 0.751 client, 23 Dec 2026).
+            "MemoryTrackingEnabled" => Some(json!(false)),
             _ => None,
         };
     }
@@ -9466,7 +9471,7 @@ pub fn ensure_client_service(lua: &Lua, ctx: &WorldRef, class: &str) -> mlua::Re
             collection_tags_known: true,
             projected: None,
             data: crate::rust_host::world::NodeData {
-                properties: JsonMap::from_iter([("Archivable".into(), json!(class != "JointsService"))]).into(),
+                properties: JsonMap::from_iter([("Archivable".into(), json!(service_default_archivable(class)))]).into(),
                 local_overrides: Default::default(),
                 attributes: JsonMap::new().into(),
                 revisions: Default::default(),
@@ -9485,7 +9490,7 @@ pub fn ensure_client_service(lua: &Lua, ctx: &WorldRef, class: &str) -> mlua::Re
         "mutations",
         json!({"kind":"create","node":{
             "id":id,"class_name":class,"name":service_default_name(class),"parent":game_id,
-            "properties":{"Archivable":class != "JointsService"},"attributes":{},"attributes_known":true,
+            "properties":{"Archivable":service_default_archivable(class)},"attributes":{},"attributes_known":true,
             "collection_tags":[],"collection_tags_known":true,"destroyed":false,
             "server_owned":false,"property_revisions":{}
         }}),
@@ -9651,13 +9656,13 @@ pub(crate) fn apply_actor_create_for_replay(
         if local_service_supported(&source.class_name) {
             let expected_parent = world_globals::preferred_game(&world);
             if parent.as_deref() != expected_parent.as_deref()
-                || name != source.class_name
+                || name != service_default_name(&source.class_name)
                 || !attributes.is_empty()
                 || !attributes_known
                 || !collection_tags.is_empty()
                 || !collection_tags_known
                 || properties.len() != 1
-                || properties.get("Archivable") != Some(&json!(source.class_name != "JointsService"))
+                || properties.get("Archivable") != Some(&json!(service_default_archivable(&source.class_name)))
             {
                 return Err(mlua::Error::RuntimeError(
                     "Actor local service create record does not match its engine defaults".into(),
@@ -13137,6 +13142,13 @@ pub(crate) fn service_default_name(class: &str) -> &str {
         "PathfindingService" => "Instance",
         other => other,
     }
+}
+
+/// Archivable on a service the engine makes: true, except JointsService and
+/// SpawnerService, which a real client reports as not Archivable (read on a
+/// real 0.751 client, 23 Dec 2026).
+pub(crate) fn service_default_archivable(class: &str) -> bool {
+    !matches!(class, "JointsService" | "SpawnerService")
 }
 
 /// What a script is doing to an instance whose Parent Roblox locks.

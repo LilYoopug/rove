@@ -7076,4 +7076,69 @@ fn humanoid_legs_and_client_camera_near_plane_match_a_real_client() -> mlua::Res
         assert((ray.Origin - Vector3.new(0, 5, -0.1)).Magnitude < 1e-5, tostring(ray.Origin))
         assert((ray.Direction - Vector3.new(0, 0, -1)).Magnitude < 1e-5, tostring(ray.Direction))
     "#).exec()
+// Every script-readable member of the engine services a real client holds
+// from the start (world::REAL_CLIENT_SERVICES), against what a real 0.751
+// client answered for each (read on a real 0.751 client, 23 Dec 2026; the
+// lines are tests/fixtures/real-client/engine-services-0751.list, in the
+// dump's encoding). Stats' numbers are live measurements on a real client
+// (frame and step times, kbps, primitive and draw-call counts), so only their
+// type and range are checked; every other value must match exactly.
+#[test]
+fn engine_services_answer_their_members_like_a_real_client() {
+    let world = fixture();
+    let lua = Lua::new();
+    let sched = Rc::new(RefCell::new(super::scheduler::Scheduler::new()));
+    super::scheduler::install(&lua, &sched).unwrap();
+    super::install_bindings(&lua, &world).unwrap();
+    let expected = include_str!("../../../tests/fixtures/real-client/engine-services-0751.list");
+    lua.globals().set("EXPECTED", expected).unwrap();
+    let names = lua.create_sequence_from(super::world::REAL_CLIENT_SERVICES.iter().copied()).unwrap();
+    lua.globals().set("NAMES", names).unwrap();
+    let report: String = lua.load(r##"
+        -- The dump's own formatter (pv.luau fmt()).
+        local function fmt(v)
+            local t = typeof(v)
+            if t == "number" then
+                if v ~= v then return "nan" end
+                return string.format("%.5g", v)
+            elseif t == "Instance" then return "I:" .. v.ClassName
+            elseif t == "string" then return "s:" .. (#v > 40 and (v:sub(1, 40) .. "~" .. #v) or v)
+            else return t .. ":" .. tostring(v):sub(1, 60) end
+        end
+        local covered, bad = {}, {}
+        for line in EXPECTED:gmatch("[^\n]+") do
+            if line:sub(1, 1) ~= "#" then
+                local class, prop, want = line:match("^([%w_]+)%.([%w_]+)=(.*)$")
+                assert(class, "bad fixture line " .. line)
+                covered[class] = true
+                local service = game:FindService(class)
+                if service == nil then
+                    table.insert(bad, class .. " missing")
+                else
+                    local ok, v = pcall(function() return service[prop] end)
+                    local got = ok and fmt(v) or "ERR"
+                    if class == "Stats" and tonumber(want) ~= nil then
+                        -- A live measurement: a finite, non-negative number.
+                        if not (ok and type(v) == "number" and v == v and v >= 0 and v < math.huge) then
+                            table.insert(bad, line .. "  ROVE=" .. got)
+                        end
+                    elseif got ~= want then
+                        table.insert(bad, line .. "  ROVE=" .. got)
+                    end
+                end
+            end
+        end
+        -- The millisecond readings are the second ones times 1000.
+        local stats = game:FindService("Stats")
+        for _, k in {"HeartbeatTime", "PhysicsStepTime"} do
+            if math.abs(stats[k .. "Ms"] - stats[k] * 1000) > 1e-3 then
+                table.insert(bad, "Stats." .. k .. "Ms is not Stats." .. k .. " * 1000")
+            end
+        end
+        for _, n in NAMES do
+            if not covered[n] then table.insert(bad, n .. " has no real-client lines") end
+        end
+        return table.concat(bad, "\n")
+    "##).eval().unwrap();
+    assert!(report.is_empty(), "engine service members differ from a real 0.751 client:\n{report}");
 }

@@ -1672,3 +1672,16 @@ fn actor_attributes_follow_root_attribute_changes() {
     .exec()
     .unwrap();
 }
+
+// A service an Actor's script makes first carries the engine's own Name
+// ("Teleport Service", "Script Context") and Archivable (false on
+// SpawnerService), and its create record merges into the root world as is.
+#[test]
+fn actor_made_service_with_an_engine_name_merges_into_the_root() {
+    let (lua, root, worker, actor) = setup_worlds();
+    lua.load("assert(game:FindService('TeleportService') == nil)").exec().unwrap();
+    worker.load("assert(game:GetService('TeleportService').Name == 'Teleport Service')").exec().unwrap();
+    let report = merge_actor_journal(&lua, &root, &actor, "worker", &actor_journal(&actor)).unwrap();
+    assert!(report.conflicts.is_empty(), "{:?}", report.conflicts);
+    lua.load("assert(game:FindService('TeleportService').Name == 'Teleport Service')").exec().unwrap();
+}
