@@ -91,6 +91,10 @@ pub(crate) struct State {
     deferred_only: Cell<u32>,
     /// Handlers started from the queue that have not yet yielded or ended.
     nesting: Cell<u32>,
+    /// When the outermost drain on the stack began, and how many handlers it
+    /// (with every drain nested in it) has started.
+    burst_started: Cell<Option<std::time::Instant>>,
+    burst_runs: Cell<u32>,
 }
 
 pub(crate) type StateRef = Rc<State>;
@@ -191,24 +195,59 @@ const MAX_NESTED_UNKNOWN_STACK: u32 = 16;
 /// Native stack kept free below a nested handler.
 const STACK_RESERVE: usize = 640 * 1024;
 
+/// One synchronous burst of Immediate deliveries (an outermost drain and all
+/// the drains nested in it) runs at most this long, or this many handlers.
+/// Past either, what is left keeps its place in the ready queue and runs from
+/// the next resumption on, as in a Deferred place. Without it a fan-out (two
+/// handlers that each re-fire their event) is a 2^64 tree walked inside one
+/// Lua call: no script timeout reaches the thread that fired it, and the
+/// deferred leaves pile up until mlua runs out of reference slots and panics
+/// ("out of auxiliary stack space").
+const BURST_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
+const BURST_RUNS: u32 = 100_000;
+
 fn drain_from(lua: &Lua, state: &State, mark: usize) {
+    // The common case (nothing fired, or a Deferred place): one borrow.
+    if state.pending.borrow().len() <= mark {
+        return;
+    }
+    let outermost = state.nesting.get() == 0;
+    if outermost {
+        state.burst_started.set(Some(std::time::Instant::now()));
+        state.burst_runs.set(0);
+    }
+    struct EndBurst<'a>(&'a State, bool);
+    impl Drop for EndBurst<'_> {
+        fn drop(&mut self) {
+            if self.1 {
+                self.0.burst_started.set(None);
+            }
+        }
+    }
+    let _end = EndBurst(state, outermost);
     loop {
         let next = {
             let mut pending = state.pending.borrow_mut();
             (pending.len() > mark).then(|| pending.remove(mark))
         };
         let Some(thread) = next else { break };
-        if !room_to_nest(state.nesting.get()) {
+        if !room_to_nest(state.nesting.get()) || burst_spent(state) {
             // Leave these to the scheduler: they are queued already.
             state.pending.borrow_mut().truncate(mark);
             break;
         }
         state.nesting.set(state.nesting.get() + 1);
+        state.burst_runs.set(state.burst_runs.get().saturating_add(1));
         // Already run by a scheduler step (or cancelled, or disconnected:
         // the scheduler checks its gate): nothing to do.
         super::scheduler::run_now(lua, &thread);
         state.nesting.set(state.nesting.get().saturating_sub(1));
     }
+}
+
+fn burst_spent(state: &State) -> bool {
+    state.burst_runs.get() >= BURST_RUNS
+        || state.burst_started.get().is_some_and(|started| started.elapsed() >= BURST_LIMIT)
 }
 
 fn room_to_nest(nesting: u32) -> bool {

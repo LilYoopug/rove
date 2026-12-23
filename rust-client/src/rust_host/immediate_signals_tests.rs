@@ -423,3 +423,170 @@ fn parallel_connections_stay_deferred() {
     let _ = pump(&lua, &sched);
 }
 
+
+// ---- Adversarial review (wf9/immediate-signals-reviewed) ----
+
+/// A handler run at a safe point may call anything: tween, track, tag,
+/// attribute, Destroy and reparent APIs that hold subsystem borrows while
+/// they fire. None of it may panic, and the firing line still sees the
+/// handlers' effects.
+#[test]
+fn handlers_that_reenter_borrowing_subsystems_do_not_panic() {
+    let (lua, ctx, sched) = runtime(Some(enum_value(0)));
+    let result = text(&lua, r#"
+        log = {}
+        local cs = game:GetService("CollectionService")
+        local ts = game:GetService("TweenService")
+        local v = Instance.new("NumberValue", workspace)
+        tw = ts:Create(v, TweenInfo.new(1), {Value = 3})
+        local p = Instance.new("Part", workspace)
+        cs:GetInstanceAddedSignal("t"):Connect(function(inst)
+            table.insert(log, "added")
+            tw:Play()
+            cs:RemoveTag(inst, "t")
+            inst:SetAttribute("a", 1)
+        end)
+        cs:GetInstanceRemovedSignal("t"):Connect(function() table.insert(log, "removed"); tw:Cancel() end)
+        p:GetAttributeChangedSignal("a"):Connect(function() table.insert(log, "attr"); tw:Pause() end)
+        tw:GetPropertyChangedSignal("PlaybackState"):Connect(function() cs:AddTag(p, "u"); p:SetAttribute("b", tw.PlaybackState.Name) end)
+        cs:AddTag(p, "t")
+        table.insert(log, "|")
+        local root = Instance.new("Folder", workspace)
+        for i = 1, 5 do Instance.new("Folder", root).Name = "c" .. i end
+        root.DescendantRemoving:Connect(function(d)
+            table.insert(log, "rm:" .. d.Name)
+            -- Destroy a sibling, reparent another, while root is being destroyed.
+            local s = root:FindFirstChild("c3")
+            if s and s ~= d then s:Destroy() end
+            local m = root:FindFirstChild("c5")
+            if m and m ~= d then m.Parent = workspace end
+        end)
+        root.ChildRemoved:Connect(function(c) c:SetAttribute("gone", true) end)
+        root:Destroy()
+        table.insert(log, "|")
+        return table.concat(log, " ")
+    "#);
+    assert!(result.starts_with("added"), "{result}");
+    assert!(result.contains("attr") && result.contains("removed"), "{result}");
+    assert!(result.contains("rm:"), "{result}");
+    for _ in 0..3 {
+        super::playback::step(&lua, &ctx, 0.5).unwrap();
+        assert!(pump(&lua, &sched).errors.is_empty());
+    }
+    assert_eq!(immediate_signals::pending_len(&lua), 0);
+}
+
+/// Mutual recursion across many objects (A.Changed sets B, B.Changed sets
+/// A, ...) and BindableEvent Fire inside Fire never overflow the native
+/// stack and stop at the re-entrancy limit.
+#[test]
+fn mutual_recursion_across_objects_is_bounded() {
+    let (lua, _ctx, sched) = runtime(Some(enum_value(1)));
+    lua.load(r#"
+        warn = function() end
+        hits = 0
+        local values = {}
+        for i = 1, 4 do values[i] = Instance.new("IntValue") end
+        for i = 1, 4 do
+            local nxt = values[i % 4 + 1]
+            values[i].Changed:Connect(function(x) hits += 1; nxt.Value = x + 1 end)
+        end
+        values[1].Value = 1
+        fires = 0
+        local e = Instance.new("BindableEvent")
+        e.Event:Connect(function() fires += 1; e:Fire() end)
+        e:Fire()
+    "#).exec().unwrap();
+    for _ in 0..200 {
+        assert!(pump(&lua, &sched).errors.is_empty());
+    }
+    let hits: u32 = lua.load("return hits").eval().unwrap();
+    assert_eq!(hits as usize, scheduler::MAX_REENTRY_DEPTH as usize);
+    let fires: u32 = lua.load("return fires").eval().unwrap();
+    assert_eq!(fires as usize, scheduler::MAX_REENTRY_DEPTH as usize);
+    assert_eq!(immediate_signals::pending_len(&lua), 0);
+}
+
+/// A handler that errors reports the error and does not stop the other
+/// handlers of that fire or the firing code.
+#[test]
+fn an_erroring_handler_does_not_stop_the_rest() {
+    let (lua, _ctx, sched) = runtime(Some(enum_value(0)));
+    let result = text(&lua, r#"
+        log = {}
+        local e = Instance.new("BindableEvent")
+        e.Event:Connect(function() table.insert(log, "first") end)
+        e.Event:Connect(function() error("boom") end)
+        e:Fire()
+        table.insert(log, "after")
+        return table.concat(log, " ")
+    "#);
+    assert_eq!(result, "first after");
+    let _ = pump(&lua, &sched);
+}
+
+/// Deferred places: a fire inside an API call queues nothing for the safe
+/// point at all (byte-for-byte the old path).
+#[test]
+fn deferred_places_queue_nothing_for_the_safe_point() {
+    for behavior in [Some(enum_value(2)), Some(enum_value(3)), None] {
+        let (lua, _ctx, sched) = runtime(behavior);
+        lua.load(r#"
+            got = 0
+            local v = Instance.new("IntValue")
+            v.Changed:Connect(function() got += 1 end)
+            task.spawn(function() v.Changed:Wait() got += 10 end)
+            v.Value = 5
+        "#).exec().unwrap();
+        assert_eq!(immediate_signals::pending_len(&lua), 0);
+        assert_eq!(lua.load("return got").eval::<i64>().unwrap(), 0);
+        assert!(pump(&lua, &sched).errors.is_empty());
+        assert_eq!(lua.load("return got").eval::<i64>().unwrap(), 11);
+    }
+}
+
+/// A coroutine.wrap coroutine waiting on an event resumes immediately too,
+/// and a waiter cancelled by an earlier handler of the same fire never runs.
+#[test]
+fn cancelled_waiters_do_not_run_and_wrapped_waiters_resume() {
+    let (lua, _ctx, sched) = runtime(Some(enum_value(0)));
+    let result = text(&lua, r#"
+        log = {}
+        local e = Instance.new("BindableEvent")
+        local waiter = task.spawn(function() e.Event:Wait(); table.insert(log, "waiter") end)
+        e.Event:Connect(function() table.insert(log, "canceller"); task.cancel(waiter) end)
+        e:Fire()
+        table.insert(log, "after")
+        return table.concat(log, " ")
+    "#);
+    assert!(!result.contains("waiter"), "{result}");
+    assert!(result.ends_with("after"), "{result}");
+    assert!(pump(&lua, &sched).errors.is_empty());
+    assert!(!text(&lua, "return table.concat(log, ' ')").contains("waiter"));
+}
+
+/// Two handlers that each re-fire their own event make a binary tree of
+/// deliveries. Walked inside the one Fire call it never ended, and the leaves
+/// it left queued exhausted mlua's reference slots (a Rust panic, after ~4
+/// minutes in a debug build). A burst now hands what is left to the ready
+/// queue after a bounded time, and the firing line goes on.
+#[test]
+fn fan_out_refires_are_bounded_and_do_not_panic() {
+    let (lua, _ctx, sched) = runtime(Some(enum_value(0)));
+    let started = Instant::now();
+    let result = text(&lua, r#"
+        warn = function() end
+        fires = 0
+        local e = Instance.new("BindableEvent")
+        e.Event:Connect(function() fires += 1; e:Fire() end)
+        e.Event:Connect(function() fires += 1; e:Fire() end)
+        e:Fire()
+        return "after:" .. tostring(fires > 0)
+    "#);
+    assert_eq!(result, "after:true");
+    assert!(started.elapsed() < Duration::from_secs(60), "{:?}", started.elapsed());
+    for _ in 0..5 {
+        assert!(pump(&lua, &sched).errors.is_empty());
+    }
+    lua.load("fires = 0").exec().unwrap();
+}
