@@ -1661,6 +1661,12 @@ impl Graph {
             return Ok(false);
         }
         let simulation = super::instance_helpers::LocalSimulation::capture(ctx);
+        // Another player's character steps here although this client does
+        // not own it, so a constraint acting on one is active even where its
+        // other end, in that character's mechanism, is not.
+        if free.iter().any(|parts| simulation.in_other_character(ctx, parts)) {
+            return Ok(true);
+        }
         if joins {
             return Ok(self.mechanism_simulated(ctx, &simulation, free));
         }

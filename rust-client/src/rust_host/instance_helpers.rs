@@ -12,7 +12,7 @@ use mlua::{Function, Lua, MultiValue, ObjectLike, Thread, Value};
 use serde_json::Value as Json;
 use std::{
     cell::RefCell,
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet},
     rc::Rc,
 };
 
@@ -1120,11 +1120,24 @@ fn network_owner(ctx: &WorldRef, name: &str, args: MultiValue) -> mlua::Result<b
 /// Which free assemblies this client simulates: those whose replicated owner
 /// is this client's network id, and those no part of which carries an owner
 /// that were created here (or every one, in a world that holds no ownership
-/// data at all, like an offline snapshot).
-pub(crate) struct LocalSimulation(Owners);
+/// data at all, like an offline snapshot). It also knows the characters of
+/// the other players, which a client keeps stepping although it does not own
+/// them.
+pub(crate) struct LocalSimulation {
+    owners: Owners,
+    other_characters: HashSet<String>,
+}
 impl LocalSimulation {
     pub(crate) fn capture(ctx: &WorldRef) -> Self {
-        Self(Owners::capture(ctx))
+        let owners = Owners::capture(ctx);
+        let other_characters = owners
+            .all_players
+            .iter()
+            .filter(|player| owners.local_player.as_deref() != Some(player.as_str()))
+            .filter_map(|player| world::get_property(ctx, player, "Character").ok())
+            .filter_map(|v| v.get("$ref").and_then(Json::as_str).map(str::to_owned))
+            .collect();
+        Self { owners, other_characters }
     }
 
     /// Whether this client steps the assembly of the unanchored part `id`.
@@ -1135,9 +1148,35 @@ impl LocalSimulation {
         rigid_graph: Option<&super::joint_graph::Graph>,
     ) -> bool {
         match resolve_part_owner_peer(ctx, id, rigid_graph) {
-            Some(peer) => self.0.is_local(ctx, peer),
-            None => ctx.borrow().nodes.server_owned(id) == Some(false) || !self.0.has_metadata(ctx),
+            Some(peer) => self.owners.is_local(ctx, peer),
+            None => ctx.borrow().nodes.server_owned(id) == Some(false) || !self.owners.has_metadata(ctx),
         }
+    }
+
+    /// Whether one of `parts` (an assembly) belongs to another player's
+    /// character. Read on a real 0.751 client in Work at a Pizza Place, 23 Dec
+    /// 2026: an AlignOrientation a script puts on any other player's
+    /// HumanoidRootPart reads Active true, moving or idle (four players), and a
+    /// rope from a part of the script's own to one reads true while an
+    /// AlignOrientation on that part reads false; on free assemblies that
+    /// other machines step and that no character holds (parked cars, a can,
+    /// an NPC customer) both read false.
+    pub(crate) fn in_other_character(&self, ctx: &WorldRef, parts: &[String]) -> bool {
+        if self.other_characters.is_empty() {
+            return false;
+        }
+        let w = ctx.borrow();
+        parts.iter().any(|part| {
+            let mut cursor = w.nodes.parent(part).flatten();
+            for _ in 0..256 {
+                let Some(id) = cursor else { return false };
+                if self.other_characters.contains(&id) {
+                    return true;
+                }
+                cursor = w.nodes.parent(&id).flatten();
+            }
+            false
+        })
     }
 }
 

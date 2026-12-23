@@ -1267,10 +1267,12 @@ fn pivot_to(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Resu
             record.frame = relocate(*original)?;
         }
     }
-    // Preserve the requested pivot exactly for a model that pivots on its
-    // WorldPivot. A Tool that pivots on its Handle carries its WorldPivot
-    // along with its parts.
-    if model(ctx, id) && primary.is_none() && tool_handle(ctx, id).is_none() {
+    // A model's WorldPivot is left exactly at the target, whatever it pivots
+    // on. Read on a real 0.751 client in Work at a Pizza Place, 23 Dec 2026:
+    // after PivotTo, a Tool that pivots on its Handle and a Model with a
+    // PrimaryPart, with or without a WorldPivot set beforehand, read their
+    // WorldPivot equal to the target, as a model with neither does.
+    if model(ctx, id) {
         if let Some(r) = next.iter_mut().find(|r| r.id == id) {
             r.frame = target;
         }

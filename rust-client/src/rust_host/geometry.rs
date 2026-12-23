@@ -6497,6 +6497,11 @@ pub(crate) fn root_score(ctx: &WorldRef, candidate: &str) -> mlua::Result<RootSc
     let mut area = (size[0] * size[1])
         .max(size[1] * size[2])
         .max(size[0] * size[2]);
+    // A part of an Accoutrement sheds its mass like a Massless one, and is
+    // passed over for root the same way: a real 0.751 client roots a 4-stud
+    // Accessory Handle welded to a 1-stud part on the small part, where the
+    // Handle reads Mass 0 (Work at a Pizza Place, 23 Dec 2026).
+    let massless = massless || in_accoutrement(ctx, candidate);
     let w = ctx.borrow();
     let name = w.nodes.header_name(candidate)
         .ok_or_else(|| err("assembly root part is unavailable"))?;
@@ -6524,8 +6529,7 @@ pub(crate) fn mass_assembly_root(ctx: &WorldRef, members: &[impl AsRef<str>], id
         let mut tied = false;
         for part in members.iter().map(AsRef::as_ref).chain(std::iter::once(id)) {
             let anchored = part_mass_properties::anchored(ctx, part)?;
-            let massive = !world::get_property(ctx, part, "Massless")?
-                .as_bool().ok_or_else(|| err("assembly Massless state is unavailable"))?;
+            let massive = !sheds_mass(ctx, part)?;
             let rank = (anchored, massive);
             match winner {
                 Some((best, _)) if rank < best => {}

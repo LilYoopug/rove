@@ -25,9 +25,21 @@ fn projected_view(snapshot: &Json) -> crate::engine_world_view::SharedProjectedW
 /// The same received nodes as a plain world and as a projected (live) one,
 /// whose received instances are stubs over the view.
 fn worlds(nodes: &[Json]) -> Vec<WorldRef> {
+    worlds_with(nodes, &[])
+}
+
+/// `worlds` with more services (name, id) and the local player's id.
+fn worlds_with(nodes: &[Json], services: &[(&str, &str)]) -> Vec<WorldRef> {
     let snapshot = |nodes: &[Json]| {
-        json!({"version":1,"sequence":1,"services":{"Workspace":"ws","ReplicatedStorage":"rs",
-            "MaterialService":"ms"},"client_scope":LOCAL_PEER,"initial_replication_complete":true,"nodes":nodes})
+        let mut s = json!({"version":1,"sequence":1,"services":{"Workspace":"ws","ReplicatedStorage":"rs",
+            "MaterialService":"ms"},"client_scope":LOCAL_PEER,"initial_replication_complete":true,"nodes":nodes});
+        for (name, id) in services {
+            s["services"][*name] = json!(id);
+        }
+        if !services.is_empty() {
+            s["local_player"] = json!("me");
+        }
+        s
     };
     let view = projected_view(&snapshot(nodes));
     vec![
@@ -249,6 +261,16 @@ fn worn_accessory_parts_shed_their_mass() -> mlua::Result<()> {
             local looseHandle = part(Vector3.new(1, 1, 1), O * CFrame.new(20, 0, 0), "Handle", loose)
             looseHandle.Anchored = false
             near(looseHandle.Mass, 0.7, "loose accessory")
+            -- a 4-stud Handle welded to a 1-stud part is passed over for root like a
+            -- Massless part (the review's bigHat row: Handle Mass 0, AssemblyMass
+            -- 0.7, AssemblyRootPart the small part)
+            local small = part(Vector3.new(1, 1, 1), O * CFrame.new(30, 0, 0), "Small", workspace)
+            local big = Instance.new("Accessory") big.Parent = workspace
+            local bigHandle = part(Vector3.new(4, 4, 4), O * CFrame.new(30, 2.5, 0), "Handle", big)
+            small.Anchored = false bigHandle.Anchored = false weld(small, bigHandle)
+            assert(bigHandle.AssemblyRootPart == small, "root " .. tostring(bigHandle.AssemblyRootPart))
+            near(bigHandle.Mass, 0, "big Handle") near(bigHandle:GetMass(), 0, "big Handle GetMass")
+            near(small.Mass, 0.7, "small part") near(bigHandle.AssemblyMass, 0.7, "AssemblyMass with a big Handle")
         "#)?;
     }
     Ok(())
@@ -510,6 +532,162 @@ fn received_character_world_pivot_stays_where_the_server_put_it() -> mlua::Resul
             assert((wp.Position - Vector3.new(47.5, 3.74, 168.77)).Magnitude < 1e-3, tostring(wp))
             assert(wp.LookVector:Dot(Vector3.new(0, 0, 1)) > 0.9999, tostring(wp))
             assert((rig:GetPivot().Position - Vector3.new(47.4376, 3.55, 185.0548)).Magnitude < 1e-3, tostring(rig:GetPivot()))
+            -- PivotTo its own pivot leaves the WorldPivot there (the review's PV row)
+            local gp = rig:GetPivot()
+            rig:PivotTo(gp)
+            local after = rig.WorldPivot
+            assert((after.Position - gp.Position).Magnitude < 1e-3, tostring(after))
+            assert(after.LookVector:Dot(gp.LookVector) > 0.9999, tostring(after))
+        "#)?;
+    }
+    Ok(())
+}
+
+/// PivotTo leaves a model's WorldPivot exactly at the target, whatever the
+/// model pivots on: a Tool on its Handle and a Model on its PrimaryPart, with
+/// or without a WorldPivot set beforehand, as well as a model with neither,
+/// whose WorldPivot then stays put while a part moves. A model's derived
+/// pivot also turns like the widest part inside a nested Model, whatever
+/// WorldPivot that inner model has. Every value was read on a real 0.751
+/// client in Work at a Pizza Place, 23 Dec 2026 (the review's PT rows).
+#[test]
+fn pivot_to_leaves_the_world_pivot_at_the_target() -> mlua::Result<()> {
+    for world in worlds(&base_nodes()) {
+        run(&world, r#"
+            local BASEY = 3000
+            local O = CFrame.new(20, BASEY + 20, 40)
+            local R1 = CFrame.Angles(0, math.rad(30), 0)
+            local R2 = CFrame.Angles(math.rad(45), 0, math.rad(10))
+            local R3 = CFrame.Angles(0, 0, math.rad(20))
+            local T = CFrame.new(-30, BASEY + 40, -30) * CFrame.Angles(0, math.rad(60), 0)
+            local t = {-30, 3040, -30, 0, 1.0472, 0}
+            local z = 0
+            local function at(dx) return O * CFrame.new(dx, 0, z) end
+            local function pair(cls)
+                local m = Instance.new(cls)
+                local s = part(Vector3.new(1, 1, 1), at(0) * R1, cls == "Tool" and "Handle" or "Small", m)
+                local l = part(Vector3.new(4, 4, 4), at(6) * R2, "Large", m)
+                return m, s, l
+            end
+            local function pv(m, wp, gp, bb, size, what)
+                cframe_is(m.WorldPivot, wp, what .. " WorldPivot")
+                cframe_is(m:GetPivot(), gp, what .. " GetPivot")
+                local bcf, bsz = m:GetBoundingBox()
+                cframe_is(bcf, bb, what .. " bounding box")
+                assert((bsz - size).Magnitude < 2e-3, what .. " size " .. tostring(bsz))
+            end
+            local box = Vector3.new(8.9833, 6.1050, 6.9547)
+            local moved = {-25.4257, 3040, -31.9682, 0, 1.0472, 0}
+            local tool, handle, large = pair("Tool") tool.Parent = workspace
+            pv(tool, {23.7028, 3019.7136, 39.7136, 0.7854, 0, 0.1745}, {20, 3020, 40, 0, 0.5236, 0},
+                {24.9456, 3020, 40.5826, 0, 0.5236, 0}, box, "tool.before")
+            tool:PivotTo(T)
+            pv(tool, t, t, moved, box, "tool.after")
+            cframe_is(handle.CFrame, t, "tool.after handle")
+            cframe_is(large.CFrame, {-24.8038, 3040, -33, 0.7854, 0.5236, 0.1745}, "tool.after large")
+            large.CFrame = large.CFrame * CFrame.new(5, 0, 0)
+            pv(tool, t, t, {-23.14, 3040.614, -32.9334, 0, 1.0472, 0}, Vector3.new(12.9407, 6.105, 9.9484),
+                "tool.afterPartMoved")
+            z = 10 local set = pair("Tool") set.Parent = workspace
+            set.WorldPivot = at(3) * R3
+            pv(set, {23, 3020, 50, 0, 0, 0.3491}, {20, 3020, 50, 0, 0.5236, 0},
+                {24.9456, 3020, 50.5826, 0, 0.5236, 0}, box, "toolSet.before")
+            set:PivotTo(T)
+            pv(set, t, t, moved, box, "toolSet.after")
+            z = 20 local m, small = pair("Model") m.PrimaryPart = small m.Parent = workspace
+            pv(m, {24.9456, 3020, 60.5826, 0, 0.5236, 0}, {20, 3020, 60, 0, 0.5236, 0},
+                {24.9456, 3020, 60.5826, 0, 0.5236, 0}, box, "pp.before")
+            m:PivotTo(T)
+            pv(m, t, t, moved, box, "pp.after")
+            z = 30 local m2, small2 = pair("Model") m2.PrimaryPart = small2 m2.Parent = workspace
+            m2.WorldPivot = at(3) * R3
+            pv(m2, {23, 3020, 70, 0, 0, 0.3491}, {20, 3020, 70, 0, 0.5236, 0},
+                {24.9456, 3020, 70.5826, 0, 0.5236, 0}, box, "ppSet.before")
+            m2:PivotTo(T)
+            pv(m2, t, t, moved, box, "ppSet.after")
+            z = 40 local m3, _, large3 = pair("Model") m3.Parent = workspace
+            local cube = Vector3.new(8.6653, 4, 4)
+            local derived = {23.7028, 3019.7136, 79.7136, 0.7854, 0, 0.1745}
+            pv(m3, derived, derived, derived, cube, "auto.before")
+            m3:PivotTo(T)
+            pv(m3, t, t, t, cube, "auto.after")
+            large3.CFrame = large3.CFrame * CFrame.new(5, 0, 0)
+            pv(m3, t, t, {-28.7498, 3040, -32.1649, 0, 1.0472, 0}, Vector3.new(13.6653, 4, 4), "auto.afterPartMoved")
+            -- the widest part inside a nested Model turns the outer pivot, whatever
+            -- WorldPivot the inner model holds
+            for i, inner_pivot in {false, true} do
+                z = 40 + 10 * i
+                local outer = Instance.new("Model")
+                part(Vector3.new(1, 1, 1), at(0) * R1, "Small", outer)
+                local inner = Instance.new("Model") inner.Parent = outer
+                part(Vector3.new(4, 4, 4), at(6) * R2, "Large", inner)
+                if inner_pivot then inner.WorldPivot = at(6) * R3 end
+                outer.Parent = workspace
+                local want = {23.7028, 3019.7136, 79.7136 + 10 * i, 0.7854, 0, 0.1745}
+                pv(outer, want, want, want, cube, "nested" .. i)
+            end
+        "#)?;
+    }
+    Ok(())
+}
+
+/// Another player's character steps on this client although this client does
+/// not own it. An AlignOrientation on any other player's HumanoidRootPart
+/// reads Active true, and a rope from a part of the script's own to one reads
+/// true while an AlignOrientation on that part reads false, since the part's
+/// mechanism takes in a body this client does not own. A free assembly that
+/// another client owns outside any character still reads false. Read on a
+/// real 0.751 client in Work at a Pizza Place, 23 Dec 2026, on four other
+/// players' characters (the review's otherAO, ropeToOther and R rows) and on
+/// parked cars that other clients simulate.
+#[test]
+fn constraints_on_other_players_characters_are_active() -> mlua::Result<()> {
+    let mut nodes = base_nodes();
+    let owned = |peer: u64, z: f64| json!({"Anchored":false,"NetworkOwnerV3":peer,
+        "CFrame":at(0., 20., z),"Size":{"$vector3":[2,2,2]}});
+    nodes.push(node("plrs", "Players", "game", json!({"LocalPlayer":{"$ref":"me"}})));
+    nodes.push(node("me", "Player", "plrs", json!({"Character":{"$ref":"myChar"}})));
+    nodes.push(node("them", "Player", "plrs", json!({"Character":{"$ref":"theirChar"}})));
+    nodes.push(node("myChar", "Model", "ws", json!({})));
+    nodes.push(node("myRoot", "Part", "myChar", owned(LOCAL_PEER, 0.)));
+    nodes.push(node("theirChar", "Model", "ws", json!({})));
+    nodes.push(node("theirRoot", "Part", "theirChar", owned(OTHER_PEER, 10.)));
+    nodes.push(node("theirCar", "Part", "ws", owned(OTHER_PEER, 20.)));
+    for node in nodes.iter_mut() {
+        if matches!(node["id"].as_str(), Some("myRoot" | "theirRoot")) {
+            node["name"] = json!("HumanoidRootPart");
+        }
+    }
+    for world in worlds_with(&nodes, &[("Players", "plrs")]) {
+        run(&world, r#"
+            local Players = game:GetService("Players")
+            assert(Players.LocalPlayer and Players.LocalPlayer.Name == "me", "local player")
+            local function att(p) local a = Instance.new("Attachment") a.Parent = p return a end
+            local function con(class, a0, a1, props)
+                local c = Instance.new(class) c.Attachment0 = a0 c.Attachment1 = a1
+                for k, v in props or {} do c[k] = v end
+                c.Parent = a0.Parent
+                return c
+            end
+            local function probe(p) return con("AlignOrientation", att(p), nil, {Mode = Enum.OrientationAlignmentMode.OneAttachment}) end
+            local function row(name, want, ...)
+                local got = ""
+                for _, c in {...} do got ..= (c.Active and "t" or "f") end
+                assert(got == want, name .. " " .. got .. " ~= " .. want)
+            end
+            local theirRoot = Players.them.Character.HumanoidRootPart
+            local myRoot = Players.me.Character.HumanoidRootPart
+            local n = 0
+            local function free() n += 1 local p = part(Vector3.new(1, 1, 1), CFrame.new(n * 3, 40, 0), "Q" .. n, workspace) p.Anchored = false return p end
+            row("otherAO", "t", probe(theirRoot))
+            row("mine", "t", probe(myRoot))
+            row("theirCar", "f", probe(workspace.theirCar))
+            local q1 = free()
+            row("ropeToOther", "tf", con("RopeConstraint", att(q1), att(theirRoot)), probe(q1))
+            local q2 = free()
+            row("ropeToMine", "tt", con("RopeConstraint", att(q2), att(myRoot)), probe(q2))
+            local q3 = free()
+            row("ropeToTheirCar", "ff", con("RopeConstraint", att(q3), att(workspace.theirCar)), probe(q3))
         "#)?;
     }
     Ok(())
