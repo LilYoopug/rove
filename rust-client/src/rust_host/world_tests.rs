@@ -7508,3 +7508,62 @@ fn deprecated_aliases_follow_their_twin_on_new_instances() -> mlua::Result<()> {
         assert(hud.OverlayFont == Enum.Font.SourceSans, tostring(hud.OverlayFont))
     "#).exec()
 }
+
+// The children a real client's engine makes under its own services and the
+// default Name of a server-made TouchTransmitter (read on a real 0.751 client
+// in Work at a Pizza Place, 23 Dec 2026): ControllerService.Instance is a
+// HumanoidController, MemStorageService.MemStorageConnection, and Stats holds
+// ChangeHistory and Network.ServerStatsItem with "Data Ping"
+// (RunningAverageItemInt), "Received Stream Data".AvgInstancesPerItem
+// (RunningAverageItemDouble) and InPhysicsDetails.CFrameOnly
+// (TotalCountTimeIntervalItem). The server leaves out a TouchTransmitter's
+// Name, which a real client reads as "TouchInterest".
+#[test]
+fn engine_made_children_have_real_client_names_and_classes() {
+    let snapshot = json!({"version":1,"sequence":0,"services":{"ReplicatedStorage":"rs"},
+        "nodes":[
+            {"id":"game","class_name":"DataModel","name":"game"},
+            {"id":"rs","class_name":"ReplicatedStorage","name":"ReplicatedStorage","parent":"game","properties":{}},
+            {"id":"handle","class_name":"Part","name":"Handle","parent":"rs","properties":{}},
+            {"id":"touch","class_name":"TouchTransmitter","parent":"handle","properties":{}}
+        ]});
+    let world = Rc::new(RefCell::new(World::from_snapshot(&snapshot, None).unwrap()));
+    let lua = Lua::new();
+    let sched = Rc::new(RefCell::new(super::scheduler::Scheduler::new()));
+    super::scheduler::install(&lua, &sched).unwrap();
+    super::install_bindings(&lua, &world).unwrap();
+    lua.load(r#"
+        local function child(parent, name, class)
+            local c = parent:FindFirstChild(name)
+            assert(c, parent:GetFullName() .. " has no " .. name)
+            assert(c.ClassName == class, c:GetFullName() .. " is " .. c.ClassName)
+            assert(c.Parent == parent and c.Archivable)
+            return c
+        end
+        local controller = game:GetService("ControllerService")
+        assert(#controller:GetChildren() == 1)
+        child(controller, "Instance", "HumanoidController")
+        local mem = game:GetService("MemStorageService")
+        assert(#mem:GetChildren() == 1)
+        assert(child(mem, "MemStorageConnection", "MemStorageConnection"):GetFullName()
+            == "MemStorageService.MemStorageConnection")
+        local stats = game:GetService("Stats")
+        assert(#stats:GetChildren() == 2)
+        child(stats, "ChangeHistory", "StatsItem")
+        local server = child(child(stats, "Network", "StatsItem"), "ServerStatsItem", "StatsItem")
+        local ping = child(server, "Data Ping", "RunningAverageItemInt")
+        assert(ping:IsA("StatsItem") and stats.Network.ServerStatsItem["Data Ping"] == ping)
+        child(child(server, "Received Stream Data", "StatsItem"), "AvgInstancesPerItem", "RunningAverageItemDouble")
+        local cframes = child(child(server, "InPhysicsDetails", "StatsItem"), "CFrameOnly", "TotalCountTimeIntervalItem")
+        assert(cframes:GetFullName() == "Stats.Network.ServerStatsItem.InPhysicsDetails.CFrameOnly")
+        -- Engine classes stay engine-made; a script's own instance keeps its class's default Name.
+        for _, class in {"StatsItem", "RunningAverageItemInt", "MemStorageConnection", "TouchTransmitter"} do
+            assert(not pcall(Instance.new, class), class)
+        end
+        assert(Instance.new("HumanoidController").Name == "Instance")
+        assert(game:GetService("Stats") == stats and game:GetService("ControllerService") == controller)
+        local touch = game:GetService("ReplicatedStorage").Handle:FindFirstChildOfClass("TouchTransmitter")
+        assert(touch.Name == "TouchInterest", touch.Name)
+        assert(game:GetService("ReplicatedStorage").Handle.TouchInterest == touch)
+    "#).exec().unwrap();
+}

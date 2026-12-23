@@ -356,7 +356,11 @@ mod tests {
         let original: Value = serde_json::from_str(source).unwrap();
         for (name, expected) in original["classes"].as_object().unwrap() {
             assert_eq!(catalog.get(name), Some(expected), "{name}");
-            let default = expected["name"].as_str().filter(|s| !s.is_empty()).unwrap_or(name);
+            // A TouchTransmitter cannot be constructed, so its record has no
+            // name; the server makes it as "TouchInterest" (read on a real
+            // 0.751 client, 23 Dec 2026).
+            let fallback = if name == "TouchTransmitter" { "TouchInterest" } else { name.as_str() };
+            let default = expected["name"].as_str().filter(|s| !s.is_empty()).unwrap_or(fallback);
             assert_eq!(rove_client_core::default_names::default_name(name), default, "{name}");
         }
         assert!(catalog.get("NotARealClass").is_none());

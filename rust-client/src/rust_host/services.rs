@@ -1381,7 +1381,7 @@ fn stats_item_method(
         let Some(class_name) = world.nodes.class_name(id) else {
             return Err(mlua::Error::RuntimeError("StatsItem is unavailable".into()));
         };
-        if class_name != "StatsItem" {
+        if !world::class_is_a(class_name, "StatsItem") {
             return Err(expected("StatsItem", method));
         }
         session_ping_ms(&world).filter(|_| {
@@ -1421,25 +1421,51 @@ fn stats_item_method(
     Ok(out)
 }
 
+/// `parent`'s child `name`, or a new engine-made stats item of `class` there.
+fn stats_item(lua: &Lua, ctx: &WorldRef, parent: &str, class: &str, name: &str) -> mlua::Result<String> {
+    if let Some(child) = ctx.borrow().first_child_named(parent, name) {
+        return Ok(child);
+    }
+    // Engine-owned StatsItems are not script-creatable. No default numeric
+    // value is supplied: GetValue still requires an actual measurement.
+    let value = world::create_named_internal_node(lua, ctx, class, Some(name), Some(parent), Default::default())?;
+    let reference = values::to_json(lua, &value)?;
+    let id = reference["$ref"].as_str().ok_or_else(|| expected("StatsItem", "Network"))?;
+    Ok(id.to_owned())
+}
+
+/// Stats.Network.ServerStatsItem["Data Ping"]: on a real client the ping item
+/// is a RunningAverageItemInt under two plain StatsItems (read on a real 0.751
+/// client, 23 Dec 2026). Returns the Network item.
+fn ensure_network_stats(lua: &Lua, ctx: &WorldRef, stats: &str) -> mlua::Result<(String, String)> {
+    let network = stats_item(lua, ctx, stats, "StatsItem", "Network")?;
+    let server = stats_item(lua, ctx, &network, "StatsItem", "ServerStatsItem")?;
+    stats_item(lua, ctx, &server, "RunningAverageItemInt", "Data Ping")?;
+    Ok((network, server))
+}
+
+/// The engine's stats items a real client's Stats holds from the start, as far
+/// as a real 0.751 client shows them (read on a real 0.751 client in Work at a
+/// Pizza Place, 23 Dec 2026): Stats.ChangeHistory (StatsItem),
+/// Stats.Network.ServerStatsItem with "Data Ping" (RunningAverageItemInt),
+/// "Received Stream Data".AvgInstancesPerItem (RunningAverageItemDouble) and
+/// InPhysicsDetails.CFrameOnly (TotalCountTimeIntervalItem). The real tree has
+/// more items; only these were seen, so only these are made.
+pub(super) fn ensure_stats_items(lua: &Lua, ctx: &WorldRef, stats: &str) -> mlua::Result<()> {
+    stats_item(lua, ctx, stats, "StatsItem", "ChangeHistory")?;
+    let (_, server) = ensure_network_stats(lua, ctx, stats)?;
+    let received = stats_item(lua, ctx, &server, "StatsItem", "Received Stream Data")?;
+    stats_item(lua, ctx, &received, "RunningAverageItemDouble", "AvgInstancesPerItem")?;
+    let physics = stats_item(lua, ctx, &server, "StatsItem", "InPhysicsDetails")?;
+    stats_item(lua, ctx, &physics, "TotalCountTimeIntervalItem", "CFrameOnly")?;
+    Ok(())
+}
+
 fn stats_network(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Option<Value>> {
     if ctx.borrow().nodes.class_name(id) != Some("Stats") {
         return Ok(None);
     }
-    fn item(lua: &Lua, ctx: &WorldRef, parent: &str, name: &str) -> mlua::Result<String> {
-        if let Some(child) = ctx.borrow().first_child_named(parent, name) {
-            return Ok(child);
-        }
-        // Engine-owned StatsItems are not script-creatable. No default numeric
-        // value is supplied: GetValue still requires an actual measurement.
-        let value = world::create_internal_node(lua, ctx, "StatsItem", Some(parent), Default::default())?;
-        let reference = values::to_json(lua, &value)?;
-        let id = reference["$ref"].as_str().ok_or_else(|| expected("StatsItem", "Network"))?;
-        world::set_property(lua, ctx, id, "Name", json!(name))?;
-        Ok(id.to_owned())
-    }
-    let network = item(lua, ctx, id, "Network")?;
-    let server = item(lua, ctx, &network, "ServerStatsItem")?;
-    item(lua, ctx, &server, "Data Ping")?;
+    let (network, _) = ensure_network_stats(lua, ctx, id)?;
     Ok(Some(world::instance(lua, ctx, &network)?))
 }
 
@@ -1837,7 +1863,7 @@ fn network_ping_item(world: &world::World) -> Option<String> {
     let network = world.first_child_named(&stats, "Network")?;
     let server = world.first_child_named(&network, "ServerStatsItem")?;
     world.first_child_named(&server, "Data Ping")
-        .filter(|id| world.nodes.class_name(id) == Some("StatsItem"))
+        .filter(|id| world.nodes.class_name(id).is_some_and(|class| world::class_is_a(class, "StatsItem")))
 }
 
 fn resolve_network_ping_seconds(ctx: &WorldRef) -> f64 {

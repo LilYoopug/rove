@@ -81,6 +81,11 @@ pub fn default_name(class: &str) -> &str {
         "SunRaysEffect" => "SunRays",
         "TeleportOptions" => "Instance",
         "TextChatMessageProperties" => "Instance",
+        // Not creatable, so not in the constructor list: the server makes it
+        // when a script connects Touched and leaves its default Name out, which
+        // a real client reads as "TouchInterest" (read on a real 0.751 client,
+        // 23 Dec 2026: ReplicatedStorage.DJ Headphones.Handle.TouchInterest).
+        "TouchTransmitter" => "TouchInterest",
         "TrussPart" => "Truss",
         "UnionOperation" => "Union",
         "ValueCurve" => "Instance",
@@ -104,5 +109,6 @@ mod tests {
         assert_eq!(super::default_name("StringValue"), "Value");
         assert_eq!(super::default_name("BindableEvent"), "Event");
         assert_eq!(super::default_name("Part"), "Part");
+        assert_eq!(super::default_name("TouchTransmitter"), "TouchInterest");
     }
 }

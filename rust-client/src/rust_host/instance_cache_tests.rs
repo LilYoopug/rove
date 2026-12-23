@@ -114,8 +114,8 @@ fn enumeration_preserves_world_order_and_filters_nil_scripts_and_dead_nodes() {
             // the engine services a real client holds from the start
             // (world::REAL_CLIENT_SERVICES) follow in its order. Other
             // instances keep their slots: CoreModule, the nil instances, and
-            // the children Rove makes with NetworkClient (ClientReplicator)
-            // and ControllerService (HumanoidController).
+            // the children Rove makes with NetworkClient (ClientReplicator),
+            // Stats, MemStorageService and ControllerService.
             "Run Service",
             "CoreModule",
             "NilScript",
@@ -126,6 +126,15 @@ fn enumeration_preserves_world_order_and_filters_nil_scripts_and_dead_nodes() {
             "MicroProfilerService",
             "ClientReplicator",
             "KeyframeSequenceProvider",
+            // The stats items a real client's Stats holds.
+            "ChangeHistory",
+            "Network",
+            "ServerStatsItem",
+            "Data Ping",
+            "Received Stream Data",
+            "AvgInstancesPerItem",
+            "InPhysicsDetails",
+            "CFrameOnly",
             "AnimationClipProvider",
             "NotificationService",
             "HttpRbxApiService",
@@ -149,6 +158,8 @@ fn enumeration_preserves_world_order_and_filters_nil_scripts_and_dead_nodes() {
             "ChangeHistoryService",
             "StylingService",
             "UIDragDetectorService",
+            // MemStorageService's MemStorageConnection.
+            "MemStorageConnection",
             "TextBoxService",
             "MeshContentProvider",
             "SolidModelContentProvider",
@@ -160,7 +171,9 @@ fn enumeration_preserves_world_order_and_filters_nil_scripts_and_dead_nodes() {
             // peer) with a ClientReplicator child.
             "NetworkClient",
             "Visit",
-            "HumanoidController",
+            // ControllerService's HumanoidController, named "Instance" as on a
+            // real client.
+            "Instance",
             "TraceRouteService",
             "PermissionsService",
             "UserService",

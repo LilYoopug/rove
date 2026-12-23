@@ -410,11 +410,14 @@ fn method_keydown(
     input_method(lua, ctx, id, args, "IsKeyDown")
 }
 
+/// A real client's ControllerService holds one engine-made HumanoidController
+/// named "Instance", the class's default Name (read on a real 0.751 client,
+/// 23 Dec 2026: ControllerService.Instance, ClassName HumanoidController).
 pub(super) fn ensure_humanoid_controller(lua: &Lua, ctx: &WorldRef, service: &str) -> mlua::Result<()> {
     if !world::children(ctx, service).iter().any(|id| world::is_a(ctx, id, "HumanoidController")) {
         world::create_initialized_instance(
             lua, ctx, "HumanoidController", Some(service),
-            Some(("HumanoidController", Default::default())), None,
+            Some((world::default_instance_name("HumanoidController"), Default::default())), None,
         )?;
     }
     Ok(())

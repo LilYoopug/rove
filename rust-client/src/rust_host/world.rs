@@ -9087,6 +9087,19 @@ pub fn create_internal_node(
     parent: Option<&str>,
     properties: serde_json::Map<String, Json>,
 ) -> mlua::Result<Value> {
+    create_named_internal_node(lua, ctx, class, None, parent, properties)
+}
+
+/// `create_internal_node` with the Name the engine gives the instance when it
+/// makes it (Stats' items), so no Name change follows its creation.
+pub(crate) fn create_named_internal_node(
+    lua: &Lua,
+    ctx: &WorldRef,
+    class: &str,
+    name: Option<&str>,
+    parent: Option<&str>,
+    properties: serde_json::Map<String, Json>,
+) -> mlua::Result<Value> {
     if !matches!(
         class,
         "PlayerMouse"
@@ -9095,6 +9108,10 @@ pub fn create_internal_node(
             | "ChatWindowMessageProperties"
             | "Status"
             | "StatsItem"
+            | "RunningAverageItemInt"
+            | "RunningAverageItemDouble"
+            | "TotalCountTimeIntervalItem"
+            | "MemStorageConnection"
             | "PlayerScripts"
             | "UserSettings"
             | "UserGameSettings"
@@ -9125,7 +9142,7 @@ pub fn create_internal_node(
         let node = Node {
             id: id.clone(),
             class_name: class.to_owned(),
-            name: service_default_name(class).to_owned(),
+            name: name.unwrap_or_else(|| service_default_name(class)).to_owned(),
             parent: parent.map(ToOwned::to_owned),
             destroyed: false,
             parent_locked: false,
@@ -9699,6 +9716,15 @@ fn ensure_client_service_ranked(lua: &Lua, ctx: &WorldRef, class: &str, rank: bo
     hierarchy_changed(lua, ctx, &id, None, Some(game_id))?;
     if class == "ControllerService" {
         super::input::ensure_humanoid_controller(lua, ctx, &id)?;
+    }
+    if class == "Stats" {
+        super::services::ensure_stats_items(lua, ctx, &id)?;
+    }
+    if class == "MemStorageService" {
+        // A real client's MemStorageService holds one MemStorageConnection
+        // named after its class (read on a real 0.751 client, 23 Dec 2026:
+        // MemStorageService.MemStorageConnection).
+        create_internal_node(lua, ctx, "MemStorageConnection", Some(&id), serde_json::Map::new())?;
     }
     if class == "NetworkClient" {
         // Real clients parent a ClientReplicator (a NetworkReplicator) under the

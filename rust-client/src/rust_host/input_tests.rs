@@ -489,7 +489,9 @@ fn controller_service_keeps_snapshot_controller_or_fills_empty_service() -> mlua
             assert(#s:GetChildren()==1)
             return s:FindFirstChildOfClass("HumanoidController").Name
         "#).eval()?;
-        assert_eq!(name,if supplied { "Existing" } else { "HumanoidController" });
+        // A real client names its own controller "Instance" (read on a real
+        // 0.751 client, 23 Dec 2026).
+        assert_eq!(name,if supplied { "Existing" } else { "Instance" });
     }
     Ok(())
 }

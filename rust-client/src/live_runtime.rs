@@ -3813,7 +3813,7 @@ mod tests {
             32,
         )
         .unwrap();
-        let initial = vm.execute_control("local s=stats(); ping=s.Network.ServerStatsItem['Data Ping']; assert(s.Network==s.Network); assert(ping:IsA('StatsItem')); assert(#s:GetChildren()==1); assert(not pcall(Instance.new,'StatsItem')); return pcall(function() return ping:GetValue() end)".into(),100).unwrap();
+        let initial = vm.execute_control("local s=stats(); ping=s.Network.ServerStatsItem['Data Ping']; assert(s.Network==s.Network); assert(ping:IsA('StatsItem')); assert(#s:GetChildren()==2); assert(ping.ClassName=='RunningAverageItemInt'); assert(not pcall(Instance.new,'StatsItem')); return pcall(function() return ping:GetValue() end)".into(),100).unwrap();
         assert_eq!(initial["values"][0], false);
         for millis in [28.375, 41.25] {
             sample.observe(millis);
@@ -3826,7 +3826,7 @@ mod tests {
             let result = vm.execute_control("return ping:GetValue(),ping:GetValueString(),#stats().Network.ServerStatsItem:GetChildren()".into(),100).unwrap();
             assert_eq!(
                 result["values"],
-                json!([millis, format!("{millis:.3} ms"), 1.])
+                json!([millis, format!("{millis:.3} ms"), 3.])
             );
         }
         assert!(other_session.statistics().is_none());
