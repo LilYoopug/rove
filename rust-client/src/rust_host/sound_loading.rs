@@ -10,7 +10,8 @@
 //!   SoundId text. Otherwise it completes on a later frame: the next one
 //!   when the asset was fetched before.
 //! - Loading signals IsLoaded, then TimeLength, and fires Loaded(SoundId).
-//!   TimeLength is the asset's sample frames over its sample rate.
+//!   TimeLength is the asset's sample frames over its sample rate; an MP3
+//!   counts every frame it holds, with no gapless trim.
 //! - A load that fails leaves the Sound unloaded, GetAssetFetchStatus reads
 //!   Failure, and the client logs "Failed to load sound <SoundId>: <why>"
 //!   (here only for the reasons that do not depend on the network).
@@ -847,20 +848,22 @@ pub(in crate::rust_host) fn forget(lua: &Lua, ctx: &WorldRef, id: &str) {
     }
 }
 
-/// Received changes (after they are applied, before their events): new
-/// Sounds and new SoundIds load; Sounds waiting for their ancestors are
-/// looked at again when instances arrive.
+/// Received changes (after they are applied, before their events): removed
+/// Sounds unload, new Sounds and new SoundIds load; Sounds waiting for their
+/// ancestors are looked at again when instances arrive.
 pub(in crate::rust_host) fn received(lua: &Lua, ctx: &WorldRef, actions: &[Json], after: u64) -> mlua::Result<()> {
     if !enabled(lua, ctx) {
         return Ok(());
     }
     let mut created = false;
+    let mut removed = false;
     let mut sounds = Vec::new();
     for action in actions {
         if action.get("sequence").and_then(Json::as_u64).unwrap_or(0) <= after {
             continue;
         }
         match action["kind"].as_str() {
+            Some("remove" | "destroy") => removed = true,
             Some("create") => {
                 created = true;
                 if action["node"]["class_name"] == "Sound" {
@@ -884,6 +887,29 @@ pub(in crate::rust_host) fn received(lua: &Lua, ctx: &WorldRef, actions: &[Json]
             }
             _ => {}
         }
+    }
+    if removed {
+        // A removal takes its subtree out of the DataModel: loaded Sounds in
+        // it unload, signalled, as when a script destroys them.
+        let effects = {
+            let mut state = loads(lua);
+            let mut effects = Vec::new();
+            if state.book_ref(ctx).is_some_and(|book| !book.sounds.is_empty()) {
+                let book = state.book(ctx);
+                let mut gone: Vec<Box<str>> = {
+                    let world = ctx.borrow();
+                    book.sounds.keys().filter(|id| !world.nodes.is_live(id)).cloned().collect()
+                };
+                gone.sort_unstable();
+                for id in gone {
+                    if book.release(&id).is_some_and(|entry| entry.loaded().is_some()) {
+                        effects.push(Effect::Unload(id));
+                    }
+                }
+            }
+            effects
+        };
+        apply(lua, ctx, effects)?;
     }
     if created {
         let mut state = loads(lua);

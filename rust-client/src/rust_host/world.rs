@@ -3425,6 +3425,9 @@ pub fn apply_delta_with_lua(
             fire_loaded(lua, ctx, &id)?;
         }
     }
+    // Sounds a removal or a new SoundId unloads signal before the packet's
+    // own events (IsLoaded before SoundId or Parent, as a script's write).
+    super::playback::sound_loading::received(lua, ctx, actions, starting_sequence)?;
 
     for (action_index, action) in actions.iter().enumerate() {
         let sequence = action.get("sequence").and_then(Json::as_u64).unwrap_or(0);
@@ -3465,7 +3468,6 @@ pub fn apply_delta_with_lua(
     )?;
     super::seats::after_delta(lua, ctx, actions, starting_sequence, seats)?;
     super::audio_wiring::publish(lua, ctx, wiring)?;
-    super::playback::sound_loading::received(lua, ctx, actions, starting_sequence)?;
     let result = refresh_derived_properties(lua);
     super::gc_pacing::note_removed(lua, destroyed_nodes.len());
     for id in &destroyed_nodes {

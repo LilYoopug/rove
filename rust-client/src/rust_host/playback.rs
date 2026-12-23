@@ -4499,6 +4499,12 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     ti.set("new", lua.create_function(tween_info_new)?)?;
     lua.globals().set("TweenInfo", ti)?;
     super::signals::install(lua, ctx)?;
+    // The loader's hooks run inside world edits (a Parent or SoundId write,
+    // Destroy, a received batch). Installing its state there would replace
+    // the app data container while a caller may hold a borrow of it.
+    if lua.app_data_ref::<sound_loading::Loads>().is_none() {
+        lua.set_app_data(sound_loading::Loads::default());
+    }
     animation_poses::ik::install(ctx);
     modern_audio::install(ctx);
     world::register_method(ctx, "Animator", "ApplyJointVelocities", animation_poses::velocities::apply);

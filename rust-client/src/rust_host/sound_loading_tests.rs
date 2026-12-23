@@ -457,3 +457,94 @@ fn many_sounds_are_fetched_in_delivery_batches_once_per_asset() {
     // Lengths only: no samples are kept for Sounds that do not play.
     assert!(ensure_store(&s.lua).mixer.is_none());
 }
+
+impl Session {
+    fn delta(&self, seq: u64, actions: Json) {
+        world::apply_delta_with_lua(
+            &self.lua,
+            &self.ctx,
+            &json!({"version":1,"delta":true,"sequence":seq,"actions":actions}),
+            None,
+        )
+        .unwrap();
+        self.pump();
+    }
+}
+
+/// Live sessions get their Sounds by replication: a received Sound loads
+/// unplayed, one that arrives before its parent loads once the parent does,
+/// and a received SoundId or removal unloads, signalled before the change's
+/// own events as for a script's write or Destroy.
+#[test]
+fn received_sounds_load_like_local_ones() {
+    let s = setup(Vec::new());
+    s.frame();
+    s.delta(1, json!([
+        {"sequence":1,"kind":"create","node":{"id":"owl","class_name":"Sound","name":"OwlSound","parent":"rs",
+            "properties":{"SoundId":"rbxassetid://76"}}}
+    ]));
+    s.until("game.ReplicatedStorage.OwlSound.IsLoaded");
+    assert_eq!(s.eval::<f64>("game.ReplicatedStorage.OwlSound.TimeLength"), 1.5);
+    s.delta(2, json!([
+        {"sequence":2,"kind":"create","node":{"id":"kid","class_name":"Sound","name":"Kid","parent":"box",
+            "properties":{"SoundId":"rbxassetid://72"}}}
+    ]));
+    for _ in 0..5 {
+        s.frame();
+    }
+    s.delta(3, json!([
+        {"sequence":3,"kind":"create","node":{"id":"box","class_name":"Folder","name":"Box","parent":"ws","properties":{}}}
+    ]));
+    s.until("workspace:FindFirstChild('Box') ~= nil and workspace.Box.Kid.IsLoaded");
+    s.run(r#"
+        kid = workspace.Box.Kid
+        owl = game.ReplicatedStorage.OwlSound
+        order = {}
+        kid.Changed:Connect(function(p) table.insert(order, p) end)
+        owl.Changed:Connect(function(p) table.insert(order, "owl " .. p) end)
+        function take() local text = table.concat(order, ",") table.clear(order) return text end
+    "#);
+    s.delta(4, json!([{"sequence":4,"kind":"set","id":"kid","property":"SoundId","value":"rbxassetid://74"}]));
+    assert_eq!(s.eval::<String>("tostring(kid.IsLoaded) .. ' ' .. kid.TimeLength"), "false 0");
+    s.frame();
+    assert_eq!(s.eval::<String>("take()"), "IsLoaded,SoundId");
+    s.until("kid.IsLoaded");
+    assert_eq!(s.eval::<f64>("kid.TimeLength"), 1.0);
+    s.frame();
+    assert_eq!(s.eval::<String>("take()"), "IsLoaded,TimeLength");
+    s.delta(5, json!([{"sequence":5,"kind":"destroy","id":"owl"}]));
+    s.frame();
+    assert_eq!(s.eval::<String>("tostring(owl.IsLoaded) .. ' ' .. owl.TimeLength"), "false 0");
+    assert_eq!(s.eval::<String>("take()"), "owl IsLoaded,owl Parent");
+    assert!(s.lua.app_data_ref::<Loads>().unwrap().book_ref(&s.ctx).unwrap().sounds.get("owl").is_none());
+}
+
+/// An MP3 asset: `frames` MPEG-1 Layer III frames at 44.1 kHz after an ID3 tag.
+fn mp3(frames: usize) -> Vec<u8> {
+    let mut bytes = b"ID3\x04\x00\x00\x00\x00\x00\x00".to_vec();
+    for _ in 0..frames {
+        bytes.extend([0xff, 0xfb, 0x90, 0x64]);
+        bytes.extend(std::iter::repeat_n(0u8, 413));
+    }
+    bytes
+}
+
+struct Mp3s;
+impl AnimationBackend for Mp3s {
+    fn load(&self, _: &str) -> Result<Json, AssetError> {
+        Err(AssetError::LocalUnavailable)
+    }
+    fn content_bytes(&self, _: &str) -> Result<Vec<u8>, AssetError> {
+        Ok(mp3(1859))
+    }
+}
+
+/// Roblox's client gives an MP3 every frame it holds (Info frame included,
+/// no gapless trim): a 1859-frame music asset reads 48.56163265 on 0.751.
+#[test]
+fn mp3_assets_read_the_client_length() {
+    let s = setup(vec![sound("music", "ss", "rbxassetid://9043359885")]);
+    s.lua.set_app_data(Arc::new(Mp3s) as Arc<dyn AnimationBackend>);
+    s.until("game:GetService('SoundService').Sound.IsLoaded");
+    assert_eq!(s.eval::<String>("string.format('%.10g', game:GetService('SoundService').Sound.TimeLength)"), "48.56163265");
+}

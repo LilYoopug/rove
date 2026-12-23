@@ -336,6 +336,103 @@ pub(in crate::rust_host::playback) enum LoadError {
     Unavailable,
 }
 
+/// A Sound's TimeLength as Roblox's client reports it. An MP3 counts every
+/// MPEG frame it holds at its full frame size: its Xing/Info frame too, and
+/// no encoder delay or padding taken off (0.751: a LAME-tagged Roblox music
+/// asset of 1859 frames reads 1859 * 1152 / 44100 = 48.56163265, where a
+/// gapless decode gives 48.50142857; the client's own MP3s, which have no
+/// Info frame, read their frame count too). Other formats read their decoded
+/// length (an Ogg Vorbis stream its last granule over its rate).
+pub(super) fn sound_length(bytes: Vec<u8>) -> Option<f64> {
+    if let Some(length) = mp3_length(&bytes) {
+        return Some(length);
+    }
+    decode(bytes, false).map(|loaded| loaded.duration)
+}
+
+/// One MPEG audio Layer III frame header at the start of `at`: (frame bytes,
+/// samples per frame, sample rate, MPEG version bits).
+fn mp3_frame(at: &[u8]) -> Option<(usize, u32, u32, u32)> {
+    let head = u32::from_be_bytes(at.get(..4)?.try_into().ok()?);
+    let version = (head >> 19) & 3;
+    let bitrate = ((head >> 12) & 15) as usize;
+    let rate = ((head >> 10) & 3) as usize;
+    if head >> 21 != 0x7ff || version == 1 || (head >> 17) & 3 != 1 || bitrate == 0 || bitrate == 15 || rate == 3 {
+        return None;
+    }
+    const MPEG1: [u32; 15] = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320];
+    const MPEG2: [u32; 15] = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160];
+    let (kbps, hz, samples) = match version {
+        3 => (MPEG1[bitrate], [44_100, 48_000, 32_000][rate], 1152),
+        2 => (MPEG2[bitrate], [22_050, 24_000, 16_000][rate], 576),
+        _ => (MPEG2[bitrate], [11_025, 12_000, 8_000][rate], 576),
+    };
+    let padding = (head >> 9) & 1;
+    let bytes = samples / 8 * kbps * 1000 / hz + padding;
+    Some((bytes as usize, samples, hz, version))
+}
+
+/// The length of an MP3 (an ID3v2 tag, then Layer III frames), counted
+/// frame by frame; None when `bytes` do not start like one.
+fn mp3_length(bytes: &[u8]) -> Option<f64> {
+    let mut at = 0usize;
+    while bytes.get(at..at + 3) == Some(b"ID3") {
+        let header = bytes.get(at..at + 10)?;
+        if header[6..10].iter().any(|b| b & 0x80 != 0) {
+            return None;
+        }
+        let size = header[6..10].iter().fold(0usize, |n, b| (n << 7) | *b as usize);
+        let footer = if header[5] & 0x10 != 0 { 10 } else { 0 };
+        at = at.checked_add(10 + size + footer)?;
+    }
+    let tagged = at > 0;
+    // A frame counts when the next one (or the end) follows it, so stray
+    // sync bits in a tag or junk are not taken for frames.
+    let confirmed = |at: usize, first: (usize, u32, u32, u32)| -> bool {
+        let next = at + first.0;
+        next == bytes.len()
+            || bytes.get(next..next + 3) == Some(b"TAG")
+            || mp3_frame(&bytes[next.min(bytes.len())..]).is_some_and(|f| f.2 == first.2 && f.3 == first.3)
+    };
+    let start = if tagged {
+        // The first frame: right after the tag, or a little later (some files pad).
+        let limit = bytes.len().min(at.saturating_add(64 * 1024));
+        (at..limit).find(|&i| mp3_frame(&bytes[i..]).is_some_and(|f| confirmed(i, f)))?
+    } else {
+        mp3_frame(bytes).filter(|f| confirmed(0, *f)).map(|_| 0)?
+    };
+    let (_, samples, rate, version) = mp3_frame(&bytes[start..])?;
+    let mut frames = 0u64;
+    let mut at = start;
+    while at < bytes.len() && frames < 1_000_000 {
+        match mp3_frame(&bytes[at..]).filter(|f| f.2 == rate && f.3 == version) {
+            Some(frame) if at + frame.0 <= bytes.len() => {
+                frames += 1;
+                at += frame.0;
+            }
+            // A last frame cut short still counts.
+            Some(_) => {
+                frames += 1;
+                break;
+            }
+            None => {
+                if matches!(bytes.get(at..at + 3), Some(b"TAG" | b"APE" | b"LYR")) {
+                    break;
+                }
+                // Lost sync: carry on at the next confirmed frame.
+                match (at + 1..bytes.len()).find(|&i| {
+                    mp3_frame(&bytes[i..]).is_some_and(|f| f.2 == rate && f.3 == version && confirmed(i, f))
+                }) {
+                    Some(next) => at = next,
+                    None => break,
+                }
+            }
+        }
+    }
+    let length = frames as f64 * samples as f64 / rate as f64;
+    (frames > 0 && length <= 86_400.).then_some(length)
+}
+
 /// The lengths of the sounds `uris` name, decoded on a worker that keeps no
 /// samples (a Sound loads its asset whether or not it plays): one message
 /// (index, length) per sound as it finishes. Two run at once at most, apart
@@ -368,8 +465,7 @@ pub(in crate::rust_host::playback) fn load_lengths(
         .spawn(move || {
             let _permit = permit;
             backend.content_bytes_each(&uris, &mut |index, bytes| {
-                let length = bytes.ok().and_then(|bytes| decode(bytes, false)).map(|loaded| loaded.duration);
-                let _ = tx.send((index, length));
+                let _ = tx.send((index, bytes.ok().and_then(sound_length)));
             });
         })
         .map_err(|_| LoadError::Unavailable)?;
@@ -422,3 +518,7 @@ pub(super) fn load(
         .map_err(|_| LoadError::Unavailable)?;
     Ok(rx)
 }
+
+#[cfg(test)]
+#[path = "audio_samples_tests.rs"]
+mod tests;
