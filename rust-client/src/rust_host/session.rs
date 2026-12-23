@@ -303,6 +303,49 @@ fn pack_replication(delta: &Json, remaining: usize) -> Result<Box<[u8]>, String>
     Ok(out.0.into_boxed_slice())
 }
 
+/// A packet whose server events are followed by more changes, cut after each
+/// run of events: the real client reads a packet in order, so an event's
+/// arguments are resolved, and its handlers run, before a later item in the
+/// same packet destroys what it was handed (Arsenal fires `Interpolate` with a
+/// rocket and removes the rocket two items later). Every part but the last
+/// holds only actions; the last keeps the packet's other fields. None when
+/// there is nothing to cut, or for a packet that binds the session or its
+/// services (those are read before any action is applied).
+fn split_after_events(delta: &Json) -> Option<Vec<Json>> {
+    let root = delta.as_object()?;
+    if root.contains_key("local_player") || root.contains_key("services") {
+        return None;
+    }
+    let actions = root.get("actions")?.as_array()?;
+    let is_event = |action: &Json| action.get("kind").and_then(Json::as_str) == Some("event");
+    let cuts: Vec<usize> = (1..actions.len())
+        .filter(|&i| is_event(&actions[i - 1]) && !is_event(&actions[i]))
+        .collect();
+    if cuts.is_empty() {
+        return None;
+    }
+    let mut parts = Vec::with_capacity(cuts.len() + 1);
+    let mut start = 0;
+    for &cut in &cuts {
+        let slice = &actions[start..cut];
+        // Cut only where the sequence is known and ordered; otherwise apply
+        // the packet whole, as before.
+        let sequence = slice.last()?.get("sequence")?.as_u64()?;
+        if parts.last().and_then(|p: &Json| p["sequence"].as_u64()).is_some_and(|last| sequence < last) {
+            return None;
+        }
+        parts.push(json!({"version":root.get("version")?,"delta":true,"sequence":sequence,"actions":slice}));
+        start = cut;
+    }
+    let mut last = delta.clone();
+    last["actions"] = Json::Array(actions[start..].to_vec());
+    if last["sequence"].as_u64().is_none_or(|end| parts.last().is_some_and(|p| p["sequence"].as_u64() > Some(end))) {
+        return None;
+    }
+    parts.push(last);
+    Some(parts)
+}
+
 fn actor_receipt(action: &Json, previous: u64) -> bool {
     action["sequence"].as_u64().unwrap_or(0) > previous
         && (super::collection_events::relevant(action) || super::attribute_events::relevant(action)
@@ -583,13 +626,20 @@ impl Vm {
     }
 
     fn receive(&mut self, delta: &Json, shared: Option<&SharedProjectedWorldView>) -> Result<u64, String> {
-        // In an Immediate place the handlers this packet fires run before the
-        // next packet is applied, as the real client runs them while reading it.
+        // In an Immediate place the handlers a packet fires run before the
+        // rest of it is applied, as the real client runs them while reading it.
         let lua = self.lua.clone();
-        super::immediate_signals::received_packet(&lua, || self.receive_packet(delta, shared))
+        let Some(parts) = split_after_events(delta) else {
+            return super::immediate_signals::received_packet(&lua, || self.receive_part(delta, shared));
+        };
+        let previous_sequence = self.world.borrow().sequence;
+        for part in &parts {
+            super::immediate_signals::received_packet(&lua, || self.receive_part(part, shared))?;
+        }
+        Ok(previous_sequence)
     }
 
-    fn receive_packet(&mut self, delta: &Json, shared: Option<&SharedProjectedWorldView>) -> Result<u64, String> {
+    fn receive_part(&mut self, delta: &Json, shared: Option<&SharedProjectedWorldView>) -> Result<u64, String> {
         let previous_sequence = self.world.borrow().sequence;
         let stage = Instant::now();
         world::apply_delta_with_lua(&self.lua, &self.world, delta, shared)

@@ -24,9 +24,12 @@
 //! the next handler of the outer fire (Roblox's nested order).
 //!
 //! A received replication packet counts as one such call (`received_packet`):
-//! the real client fires its signals (OnClientEvent, ChildAdded, Changed ...)
-//! while it reads the packet, so their handlers run before the next packet is
-//! applied and see the world as that packet left it. Rove may apply several
+//! the real client fires a packet's signals while it reads the packet, so the
+//! handlers of what Rove fires while applying it (server events such as
+//! OnClientEvent; notification receipts kept for the frame are not covered
+//! here) run before the next packet (or
+//! the rest of this one: `session::split_after_events`) is applied and see the
+//! world as the packet had left it at that point. Rove may apply several
 //! packets before a frame runs; without this an OnClientEvent handler ran
 //! after a later packet had already destroyed the Instance it was handed
 //! (Arsenal's `Interpolate` rocket lost its `Speed` child, or became nil).
