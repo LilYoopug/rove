@@ -2502,7 +2502,7 @@ fn gui_inset_areas_are_relative_to_the_core_origin_and_follow_the_display() {
     ctx.borrow_mut().snapshot["display"] = json!({"size":[900,650],"core_insets":[0,58,0,0]});
     lua.load(r#"
         local area = gs:GetInsetArea(mode.TopbarSafeInsets)
-        assert(area.Min == Vector2.new(104,-58) and area.Max == Vector2.new(900,0))
+        assert(area.Min == Vector2.new(164,-58) and area.Max == Vector2.new(900,0))
         assert(gs:GetInsetArea(mode.CoreUISafeInsets).Max == Vector2.new(900,592))
     "#).exec().unwrap();
 }

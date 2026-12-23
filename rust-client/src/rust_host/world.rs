@@ -510,6 +510,8 @@ pub struct World {
     /// Snapshot metadata; large catalogs are shared with Actor forks.
     pub snapshot: SnapshotMeta,
     pub(super) loading_screen: super::services::LoadingScreen,
+    /// False while the topbar hides its chat icon (the Chat CoreGui is off).
+    pub(super) topbar_chat_icon: bool,
     pub(super) debris: super::services::Debris,
     pub(crate) camera_state: super::camera::CameraState,
     pub(crate) scale_state: super::movement::ScaleState,
@@ -935,6 +937,7 @@ impl World {
             services: self.services.clone(),
             snapshot: self.snapshot.clone(),
             loading_screen: self.loading_screen.fork(),
+            topbar_chat_icon: self.topbar_chat_icon,
             debris: Default::default(),
             camera_state: self.camera_state.fork_for_vm(),
             scale_state: self.scale_state.clone(),
@@ -1440,6 +1443,7 @@ impl World {
             services: HashMap::new(),
             snapshot: SnapshotMeta::default(),
             loading_screen: Default::default(),
+            topbar_chat_icon: true,
             debris: Default::default(),
             camera_state: super::camera::CameraState::default(),
             scale_state: super::movement::ScaleState::default(),

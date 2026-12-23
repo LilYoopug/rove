@@ -3454,6 +3454,9 @@ fn starter_gui_method(
             if changed_items.iter().any(|item| item == "Backpack") {
                 set_core_tool_buttons(lua, ctx, enabled)?;
             }
+            if changed_items.iter().any(|item| item == "Chat") {
+                super::gui::set_topbar_chat_icon(lua, ctx, enabled)?;
+            }
             if !changed_items.is_empty()
                 && lua.app_data_ref::<super::signals::SignalHubRef>().is_some()
             {

@@ -175,6 +175,8 @@ struct DisplayInfo {
     device_insets: [f64; 4],
     core_insets: [f64; 4],
     topbar_insets: Option<[f64; 4]>,
+    /// Where GuiService.TopbarInset starts: right of the topbar's buttons.
+    topbar_left: f64,
 }
 
 impl DisplayInfo {
@@ -201,6 +203,7 @@ impl DisplayInfo {
                 .or_else(|| Self::parse_insets(display.get("device_insets")))
                 .unwrap_or([0.; 4]),
             topbar_insets: Self::parse_insets(display.get("topbar_insets")),
+            topbar_left: TOPBAR_MENU_WIDTH + TOPBAR_CHAT_ICON_WIDTH,
         }
     }
 
@@ -210,7 +213,7 @@ impl DisplayInfo {
     fn topbar_area_insets(&self) -> [f64; 4] {
         let [width, height] = self.size.unwrap_or([0., 0.]);
         let bar = self.core_insets[1];
-        let left = if bar > 0. { TOPBAR_MENU_WIDTH.min(width) } else { 0. };
+        let left = if bar > 0. { self.topbar_left.min(width) } else { 0. };
         [left, 0., 0., (height - bar).max(0.)]
     }
 
@@ -234,7 +237,7 @@ impl DisplayInfo {
     }
 
     fn from_world(world: &world::World) -> Self {
-        match world.snapshot.get("display") {
+        let mut display = match world.snapshot.get("display") {
             Some(value) => Self::from_json(value),
             // No display configured: Roblox's desktop client, whose topbar
             // takes the top 58 px (GetGuiInset() is 0, 58).
@@ -243,8 +246,11 @@ impl DisplayInfo {
                 device_insets: [0.; 4],
                 core_insets: HEADLESS_CORE_INSETS,
                 topbar_insets: None,
+                topbar_left: 0.,
             },
-        }
+        };
+        display.topbar_left = topbar_left(world);
+        display
     }
 }
 
@@ -1972,7 +1978,8 @@ fn box_for(
     if let Some(b) = cache.get(id) {
         return Ok(*b);
     }
-    let disp = DisplayInfo::from_json(display);
+    let mut disp = DisplayInfo::from_json(display);
+    disp.topbar_left = topbar_left(&ctx.borrow());
     let b = with_layout_scratch(|scratch| {
         for (k, v) in cache.iter() {
             scratch.boxes.insert(shared_id_for(ctx, k), *v);
@@ -4326,7 +4333,7 @@ fn gui_service_property(
             let display = DisplayInfo::from_world(&ctx.borrow());
             let width = display.size.map_or(0., |s| s[0]);
             let height = display.core_insets[1];
-            let left = if height > 0. { TOPBAR_MENU_WIDTH.min(width) } else { 0. };
+            let left = if height > 0. { display.topbar_left.min(width) } else { 0. };
             json!({"$rect":[{"$vector2":[left,0]},{"$vector2":[width,height]}]})
         }
         "ViewportSizeInMM" => json!({"$vector2":[0,0]}),
@@ -4776,9 +4783,38 @@ fn is_ten_foot_interface(
     Ok(mlua::MultiValue::from_vec(vec![mlua::Value::Boolean(false)]))
 }
 
-/// Roblox's current topbar: 58 px tall, the menu buttons take the left 104 px.
+/// Roblox's current topbar, as a real 0.751 desktop client lays it out (read
+/// 23 Dec 2026): 58 px tall. GuiService.TopbarInset starts right of the menu
+/// button, 120 px in, and 44 px further while the Chat CoreGui is enabled
+/// (the chat icon): Work at a Pizza Place, which turns Chat off, reads 120;
+/// Brookhaven, and Pizza with Chat turned back on, read 164. No other
+/// CoreGuiType moves it, and SetCore("TopbarEnabled", false) changes neither
+/// it nor GetGuiInset.
 const HEADLESS_CORE_INSETS: [f64; 4] = [0., 58., 0., 0.];
-const TOPBAR_MENU_WIDTH: f64 = 104.;
+const TOPBAR_MENU_WIDTH: f64 = 120.;
+const TOPBAR_CHAT_ICON_WIDTH: f64 = 44.;
+fn topbar_left(world: &world::World) -> f64 {
+    TOPBAR_MENU_WIDTH + if world.topbar_chat_icon { TOPBAR_CHAT_ICON_WIDTH } else { 0. }
+}
+
+/// The topbar shows its chat icon while the Chat CoreGui is enabled
+/// (StarterGui:SetCoreGuiEnabled): GuiService.TopbarInset moves with it, and
+/// so do layouts under TopbarSafeInsets.
+pub(super) fn set_topbar_chat_icon(lua: &mlua::Lua, ctx: &WorldRef, shown: bool) -> mlua::Result<()> {
+    let gui_service = {
+        let mut world = ctx.borrow_mut();
+        if world.topbar_chat_icon == shown {
+            return Ok(());
+        }
+        world.topbar_chat_icon = shown;
+        world.services.get("GuiService").cloned()
+    };
+    ABSOLUTE_BOXES.with(|cell| *cell.borrow_mut() = None);
+    if let Some(id) = gui_service {
+        world::emit_property_changed_direct(lua, ctx, &id, "TopbarInset")?;
+    }
+    Ok(())
+}
 
 fn get_inset_area(
     lua: &mlua::Lua,
