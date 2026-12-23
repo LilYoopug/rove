@@ -878,6 +878,9 @@ fn tween_create(
                 "TweenService:Create no property named '{key}' for object '{class_name}'"
             )));
         }
+        // A deprecated alias (a Frame's Transparency) moves its current twin,
+        // the value both names read.
+        let key = super::reflection::script_alias_of(&class_name, &key).map_or(key, str::to_owned);
         // Received CFrames (properties and attributes) can carry a compact
         // rotation id or packed quaternion; tween between full matrices.
         let goal = full_cframe(values::to_json(lua, &value)?);

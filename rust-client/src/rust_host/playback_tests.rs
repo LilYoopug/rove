@@ -183,6 +183,28 @@ fn tween_decimal_frames_finish_on_time_and_replay_from_current_value() -> mlua::
     lua.load("assert(v.Value == 7)").exec()
 }
 
+/// A tween goal named by a deprecated alias moves the alias's twin, which is
+/// the value both names read (a Frame's Transparency is its
+/// BackgroundTransparency, read on a real 0.751 client, 23 Dec 2026).
+#[test]
+fn tween_goal_on_a_deprecated_alias_moves_its_twin() -> mlua::Result<()> {
+    let (lua, ctx) = animation_content_test_world("", "");
+    lua.load(r#"
+        f = Instance.new("Frame", workspace)
+        tw = game:GetService("TweenService"):Create(f, TweenInfo.new(1, Enum.EasingStyle.Linear), {Transparency=1})
+        tw:Play()
+    "#).exec()?;
+    step(&lua, &ctx, 0.5)?;
+    lua.load(r#"
+        assert(math.abs(f.BackgroundTransparency - 0.5) < 1e-6, tostring(f.BackgroundTransparency))
+        assert(f.Transparency == f.BackgroundTransparency)
+    "#).exec()?;
+    for _ in 0..6 {
+        step(&lua, &ctx, 0.1)?;
+    }
+    lua.load("assert(f.BackgroundTransparency == 1 and f.Transparency == 1)").exec()
+}
+
 #[test]
 fn tween_subframe_boundaries_and_pause_preserve_elapsed_time() -> mlua::Result<()> {
     let (lua, ctx) = animation_content_test_world("", "");
