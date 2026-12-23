@@ -37,6 +37,8 @@ fn received() -> Json {
             "properties":{"Source":{"$bytes_hex":"0603010000000102"}}},
         {"id":"video","class_name":"VideoFrame","name":"VideoFrame","parent":"rs","server_owned":true,"received_creation_complete":true,
             "properties":{"PlayingReplicating":true,"Looped":true}},
+        {"id":"box","class_name":"TextBox","name":"TextBox","parent":"rs","server_owned":true,"received_creation_complete":true,
+            "properties":{"Text":"#ffffff"}},
         {"id":"hum","class_name":"Humanoid","name":"Humanoid","parent":"ws","properties":{},"server_owned":true},
         {"id":"hd","class_name":"HumanoidDescription","name":"HumanoidDescription","parent":"hum","server_owned":true,
             "received_creation_complete":true,"properties":{}},
@@ -116,6 +118,12 @@ fn scripts_read_received_views_and_never_received_source() -> mlua::Result<()> {
             assert(made.Source == "return 1" and made:Clone().Source == "return 1")
             rs.LocalScript.Source = "print(1)"
             assert(rs.LocalScript.Source == "print(1)")
+
+            -- A received TextBox nobody is editing reads its stored cursor.
+            assert(rs.TextBox.CursorPosition == 1 and rs.TextBox.SelectionStart == -1, tostring(rs.TextBox.CursorPosition))
+            -- A received Decal whose Texture a script changes reads it under ColorMap.
+            decal.Texture = "rbxassetid://9"
+            assert(decal.ColorMap == "rbxassetid://9", decal.ColorMap)
 
             -- A local Decal's two names stay one field.
             local d = Instance.new("Decal")
