@@ -863,6 +863,45 @@ impl World {
             .push(self.nodes.shared_id(id).unwrap_or_else(|| Arc::from(id)));
     }
 
+    /// Put the DataModel's children in the order a real client lists them
+    /// (`REAL_CLIENT_DATAMODEL_ORDER`): Rove receives the server's services
+    /// before it makes its own, a real client binds the replicated ones into
+    /// services it made at start, so `game:GetChildren()[1]` is Workspace.
+    /// Every child listing (GetChildren, FindFirstChild*, GetDescendants,
+    /// getinstances) reads positions in `node_order`, so the children swap the
+    /// slots they already hold there: nothing else moves, and the order stays
+    /// the one source all of those agree on. The common case, already in
+    /// order, costs one (cached) child listing and changes nothing. Returns
+    /// whether anything moved.
+    pub(crate) fn rank_datamodel_children(&mut self) -> bool {
+        let Some(game) = world_globals::preferred_game(self) else {
+            return false;
+        };
+        let nodes = &self.nodes;
+        let rank = |id: &str| datamodel_child_rank(nodes.class_name(id));
+        let children = nodes.children(&game, &self.node_order);
+        if children.windows(2).all(|pair| rank(&pair[0]) <= rank(&pair[1])) {
+            return false;
+        }
+        let slots: Vec<usize> = self
+            .node_order
+            .iter()
+            .enumerate()
+            .filter(|(_, id)| nodes.entry(id).is_some_and(|entry| entry.is_child(&game)))
+            .map(|(slot, _)| slot)
+            .collect();
+        let mut ranked: Vec<(usize, Arc<str>)> =
+            slots.iter().map(|&slot| (rank(&self.node_order[slot]), self.node_order[slot].clone())).collect();
+        // Stable: children of one rank (unlisted classes) keep their order.
+        ranked.sort_by_key(|(rank, _)| *rank);
+        for (&slot, (_, id)) in slots.iter().zip(ranked) {
+            self.node_order[slot] = id;
+        }
+        self.order_epoch = self.order_epoch.wrapping_add(1);
+        self.nodes.order_permuted();
+        true
+    }
+
     /// Fork the current instance graph for a separate Luau state. Projected
     /// nodes keep only their individual shared record handles; VM registries,
     /// hook tables, effects, and the parent WorldView owner are not shared.
@@ -1766,6 +1805,7 @@ impl World {
                 .and_then(|v| v.as_i64()).unwrap_or(0);
             world.frame_clock.number.set(initial);
         }
+        world.rank_datamodel_children();
         Ok(world)
     }
 
@@ -1799,6 +1839,7 @@ impl World {
         let mut before_services: Option<HashMap<String, String>> = None;
         let before_sequence = self.sequence;
         let before_order_len = self.node_order.len();
+        let adopted_before = adopted.len();
         let removals = |action: &Json| {
             action["sequence"].as_u64().unwrap_or(0) > before_sequence
                 && matches!(action["kind"].as_str(), Some("remove" | "destroy"))
@@ -1974,6 +2015,20 @@ impl World {
         }
         self.scale_state.remove_destroyed(&gone);
         self.curve_state.remove_destroyed(&gone);
+        // A service that arrives (or the real root itself, which the services
+        // received and made before it now hang under) takes its real-client
+        // place among the DataModel's children. Only after the batch
+        // committed: a rejected one truncates the order to `before_order_len`.
+        if adopted.len() > adopted_before
+            || (self.node_order.len() > before_order_len
+                && world_globals::preferred_game(self).is_some_and(|game| {
+                    self.node_order[before_order_len..].iter().any(|id| {
+                        **id == *game || self.nodes.entry(id).is_some_and(|entry| entry.is_child(&game))
+                    })
+                }))
+        {
+            self.rank_datamodel_children();
+        }
         Ok(())
     }
 
@@ -9299,6 +9354,50 @@ pub(crate) const REAL_CLIENT_SERVICES: &[&str] = &[
     "CreatorStoreService", "ExperienceNotificationService", "SpawnerService",
 ];
 
+/// The order a real 0.751 client's `game:GetChildren()` lists the DataModel's
+/// services in (read on a real 0.751 client in Work at a Pizza Place, 23 Dec
+/// 2026). The client makes its services when it starts, Workspace first, and
+/// the server's replicated services (Workspace, Lighting, ReplicatedStorage...)
+/// are bound into those instances, so they keep the engine's places instead of
+/// the order they arrived in. Rove receives them before it makes its own, so
+/// `World::rank_datamodel_children` sorts the DataModel's children by this
+/// table. Classes it does not name (the real list's FilteredSelections, which
+/// Rove does not have, and anything made later) follow in their own order,
+/// as a real client appends a child it makes late.
+pub(crate) const REAL_CLIENT_DATAMODEL_ORDER: &[&str] = &[
+    "Workspace", "RunService", "GuiService", "Stats", "TimerService", "SoundService",
+    "VideoCaptureService", "LogService", "MicroProfilerService", "ContentProvider",
+    "KeyframeSequenceProvider", "AnimationClipProvider", "Chat", "MarketplaceService",
+    "Players", "PointsService", "NotificationService", "ReplicatedFirst", "HttpRbxApiService",
+    "TweenService", "MaterialService", "TextChatService", "TextService", "SharedTableRegistry",
+    "StarterPlayer", "StarterPack", "StarterGui", "LocalizationService", "PolicyService",
+    "TeleportService", "JointsService", "CollectionService", "PhysicsService", "BadgeService",
+    "FriendService", "InsertService", "GamePassService", "Debris", "CookiesService",
+    "Selection", "UserInputService", "KeyboardService", "MouseService", "VRService",
+    "ContextActionService", "ScriptService", "AssetService", "TouchInputService",
+    "BrowserService", "CaptureService", "AnalyticsService", "SlimContentProvider", "Packages",
+    "GuidRegistryService", "ScriptContext", "HttpService", "Lighting", "VideoService",
+    "GenericChallengeService", "MemStorageService", "ChangeHistoryService", "GamepadService",
+    "StylingService", "UIDragDetectorService", "TextBoxService", "MeshContentProvider",
+    "SolidModelContentProvider", "HSRDataContentProvider", "VideoScreenCaptureService",
+    "ControllerService", "HapticService", "NetworkClient", "VoiceChatService", "Visit",
+    "TraceRouteService", "PermissionsService", "AdService", "Teams",
+    "FeatureRestrictionManager", "CommerceService", "RecommendationService",
+    "ReplicatedStorage", "TestService", "SocialService", "ProximityPromptService",
+    "AvatarCreationService", "AvatarEditorService", "GenerationService",
+    "ScriptProfilerService", "HeapProfilerService", "ModerationService", "UserService",
+    "GroupService", "CreatorStoreService", "ExperienceNotificationService", "SpawnerService",
+    "PathfindingService",
+];
+
+/// Where a DataModel child of `class` goes among its siblings: its place in
+/// `REAL_CLIENT_DATAMODEL_ORDER`, or after every class listed there.
+fn datamodel_child_rank(class: Option<&str>) -> usize {
+    class
+        .and_then(|class| REAL_CLIENT_DATAMODEL_ORDER.iter().position(|known| *known == class))
+        .unwrap_or(REAL_CLIENT_DATAMODEL_ORDER.len())
+}
+
 /// Services the server fills with content (StarterPlayer and friends, and
 /// Lighting's sky and post effects, SoundService's sound groups, Chat and
 /// LocalizationService tables): a real client only has the server's instance,
@@ -9403,6 +9502,13 @@ pub fn ensure_hidden_ui_container(lua: &Lua, ctx: &WorldRef) -> mlua::Result<Val
 /// Return the stable client-owned local service Instance, creating it only for
 /// the pinned list of services that the legacy runtime supplies locally.
 pub fn ensure_client_service(lua: &Lua, ctx: &WorldRef, class: &str) -> mlua::Result<Value> {
+    ensure_client_service_ranked(lua, ctx, class, true)
+}
+
+/// `ensure_client_service`; with `rank` false a service it makes is left at
+/// the end of the DataModel's children, for a caller that makes many and
+/// ranks them once (`install`; each ranking is a pass over the world order).
+fn ensure_client_service_ranked(lua: &Lua, ctx: &WorldRef, class: &str, rank: bool) -> mlua::Result<Value> {
     if !local_service_supported(class) {
         return Err(mlua::Error::RuntimeError(format!(
             "local service {class} is unsupported"
@@ -9495,6 +9601,11 @@ pub fn ensure_client_service(lua: &Lua, ctx: &WorldRef, class: &str) -> mlua::Re
         world.record_order(&id);
         world.nodes.insert(id.clone(), node);
         world.services.insert(class.to_owned(), id.clone());
+        if rank {
+            // A real client made this service at start: it takes that place
+            // among the DataModel's children, not the end.
+            world.rank_datamodel_children();
+        }
         (id, game_id)
     };
     emit(
@@ -12571,14 +12682,17 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     refresh_globals(lua, ctx)?;
     for service in ["UserInputService", "RunService", "CoreGui", "CorePackages", "NetworkClient"] {
         if !ctx.borrow().services.contains_key(service) {
-            ensure_client_service(lua, ctx, service)?;
+            ensure_client_service_ranked(lua, ctx, service, false)?;
         }
     }
     for service in REAL_CLIENT_SERVICES {
         if !ctx.borrow().services.contains_key(*service) {
-            ensure_client_service(lua, ctx, service)?;
+            ensure_client_service_ranked(lua, ctx, service, false)?;
         }
     }
+    // The services made just now sit after the received ones; a real client
+    // made them at start, in its own order (see REAL_CLIENT_DATAMODEL_ORDER).
+    ctx.borrow_mut().rank_datamodel_children();
     let instance_table = lua.create_table()?;
     let weak = Rc::downgrade(ctx);
     instance_table.set(

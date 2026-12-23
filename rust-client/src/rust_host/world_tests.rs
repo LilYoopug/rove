@@ -5669,6 +5669,104 @@ fn engine_services_exist_before_any_script_asks_for_them() {
     "#).exec().unwrap();
 }
 
+// A real 0.751 client lists the DataModel's children in its engine's order,
+// Workspace first, Run Service second (read on a real 0.751 client in Work at
+// a Pizza Place, 23 Dec 2026): it makes its services at start and binds the
+// replicated ones into them. Rove receives the server's services first and
+// makes its own after, so without ranking, ReplicatedFirst or Lighting came
+// first and Workspace tenth. Every listing must agree: GetChildren, the first
+// level of GetDescendants, FindFirstChildOfClass/FindFirstChild first matches
+// and getinstances, also for services that arrive or are made later.
+#[test]
+fn datamodel_children_come_in_the_real_client_order() {
+    let snapshot = json!({"version":1,"sequence":3,"services":{"Workspace":"ws"},"nodes":[
+        {"id":"game","class_name":"DataModel","name":"game","parent":null,"properties":{},"server_owned":true},
+        // Received in the order a live session gets them, Workspace well after
+        // services the real client lists later.
+        {"id":"rf","class_name":"ReplicatedFirst","name":"ReplicatedFirst","parent":"game","properties":{},"server_owned":true},
+        {"id":"light","class_name":"Lighting","name":"Lighting","parent":"game","properties":{},"server_owned":true},
+        {"id":"snd","class_name":"SoundService","name":"SoundService","parent":"game","properties":{},"server_owned":true},
+        {"id":"tp","class_name":"TeleportService","name":"Teleport Service","parent":"game","properties":{},"server_owned":true},
+        {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game","properties":{},"server_owned":true},
+        {"id":"p","class_name":"Part","name":"Part","parent":"ws","properties":{},"server_owned":true}
+    ]});
+    let world: WorldRef = Rc::new(RefCell::new(World::from_snapshot(&snapshot, None).unwrap()));
+    let lua = Lua::new();
+    let sched = Rc::new(RefCell::new(super::scheduler::Scheduler::new()));
+    super::scheduler::install(&lua, &sched).unwrap();
+    super::install_bindings(&lua, &world).unwrap();
+    let order = lua.create_sequence_from(super::world::REAL_CLIENT_DATAMODEL_ORDER.iter().copied()).unwrap();
+    lua.globals().set("ORDER", order).unwrap();
+    let check = r#"
+        local rank = {}
+        for i, c in ORDER do rank[c] = i end
+        local kids = game:GetChildren()
+        assert(kids[1] == workspace, "first child is " .. kids[1].ClassName)
+        assert(kids[2].ClassName == "RunService", "second child is " .. kids[2].ClassName)
+        local last, unranked = 0, false
+        for i, c in kids do
+            local r = rank[c.ClassName]
+            if r then
+                assert(not unranked, c.ClassName .. " after a child the real client does not list")
+                assert(r > last, c.ClassName .. " out of the real client's order at " .. i)
+                last = r
+            else
+                unranked = true
+            end
+        end
+        -- GetDescendants walks the same first level.
+        local d, at = game:GetDescendants(), 1
+        for _, c in kids do
+            while d[at] ~= c do at += 1; assert(d[at] ~= nil, c.ClassName .. " missing from GetDescendants") end
+        end
+        assert(d[1] == workspace, "GetDescendants starts with Workspace")
+        -- First matches and getinstances agree with that order.
+        assert(game:FindFirstChildOfClass("Workspace") == workspace)
+        assert(game:FindFirstChildWhichIsA("Instance") == workspace)
+        local seen = {}
+        for _, x in getinstances() do if x.Parent == game then table.insert(seen, x) end end
+        assert(#seen == #kids, "getinstances lists each DataModel child once")
+        for i, c in kids do assert(seen[i] == c, "getinstances order at " .. i) end
+        return kids
+    "#;
+    lua.load(check).exec().unwrap();
+    lua.load(r#"
+        local kids = game:GetChildren()
+        local function index(class)
+            for i, c in kids do if c.ClassName == class then return i end end
+        end
+        assert(index("Stats") < index("SoundService") and index("SoundService") < index("ReplicatedFirst")
+            and index("ReplicatedFirst") < index("TeleportService") and index("TeleportService") < index("Lighting")
+            and index("Lighting") < index("Visit"), "received services sit among the engine's own")
+    "#).exec().unwrap();
+
+    // A service made on demand later takes its place, not the end.
+    lua.load(r#"
+        local ad = game:GetService("AdService")
+        local kids = game:GetChildren()
+        local at = table.find(kids, ad)
+        assert(kids[at - 1].ClassName == "PermissionsService", "AdService follows " .. kids[at - 1].ClassName)
+    "#).exec().unwrap();
+    lua.load(check).exec().unwrap();
+
+    // So does one the server sends later; a child the table does not name
+    // stays after every ranked one.
+    super::world::apply_delta_with_lua(&lua, &world, &json!({"version":1,"delta":true,"sequence":5,"actions":[
+        {"sequence":4,"kind":"create","node":{"id":"rs","name":"ReplicatedStorage","class_name":"ReplicatedStorage","parent":"game","properties":{}}},
+        {"sequence":5,"kind":"create","node":{"id":"odd","name":"Odd","class_name":"Folder","parent":"game","properties":{}}}
+    ]}), None).unwrap();
+    lua.load(check).exec().unwrap();
+    lua.load(r#"
+        local kids = game:GetChildren()
+        local rs = game:FindFirstChild("ReplicatedStorage")
+        local at = table.find(kids, rs)
+        -- AdService is the nearest service before it that this world holds.
+        assert(kids[at - 1].ClassName == "AdService", "ReplicatedStorage follows " .. kids[at - 1].ClassName)
+        assert(kids[#kids].Name == "Odd", "an unlisted child goes last")
+        assert(workspace.Part.Parent == workspace, "other parents keep their children")
+    "#).exec().unwrap();
+}
+
 // Objects a script creates with Instance.new start with Roblox's defaults
 // (measured on a Roblox server, see docs/property-defaults.md) instead of
 // "property unavailable" errors.

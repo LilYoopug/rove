@@ -904,6 +904,17 @@ impl NodeMap {
         *self.child_index.get_mut() = None;
         self.scans_since_mutation.set(0);
     }
+    /// The caller's order slice kept its length and ids but some of them
+    /// swapped slots (`World::rank_datamodel_children`): every answer read
+    /// from positions in it (child index, child lists, first-child-named and
+    /// descendant answers) is stale, and whoever stamped this map's epoch
+    /// (Actor forks) must look again.
+    pub(crate) fn order_permuted(&mut self) {
+        self.invalidate_child_index();
+        *self.children_cache.get_mut() = std::collections::VecDeque::new();
+        self.bump_header();
+        self.bump_epoch();
+    }
     /// A single record may change (or disappear) without moving in the order:
     /// journal it instead of discarding the whole index.
     fn mark_child_index_dirty(&mut self, id: &str) {

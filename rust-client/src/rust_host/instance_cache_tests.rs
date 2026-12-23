@@ -108,26 +108,23 @@ fn enumeration_preserves_world_order_and_filters_nil_scripts_and_dead_nodes() {
             "Workspace",
             "Part",
             "LocalScript",
-            "CoreGui",
+            // The DataModel's children take the slots they hold in world order
+            // in the real client's order (world::REAL_CLIENT_DATAMODEL_ORDER):
+            // Run Service moves into the slot CoreGui was received in, and
+            // the engine services a real client holds from the start
+            // (world::REAL_CLIENT_SERVICES) follow in its order. Other
+            // instances keep their slots: CoreModule, the nil instances, and
+            // the children Rove makes with NetworkClient (ClientReplicator)
+            // and ControllerService (HumanoidController).
+            "Run Service",
             "CoreModule",
             "NilScript",
             "NilFolder",
-            "UserInputService",
-            // Roblox's Name for RunService (checked).
-            "Run Service",
-            "CorePackages",
-            // A real client bootstraps a NetworkClient (its own connection peer)
-            // with a ClientReplicator child; both are eager-created like the
-            // other client-local services above.
-            "NetworkClient",
-            "ClientReplicator",
-            // The engine services a real client holds from the start
-            // (world::REAL_CLIENT_SERVICES), ControllerService with its
-            // HumanoidController.
             "Stats",
             "TimerService",
             "VideoCaptureService",
             "MicroProfilerService",
+            "ClientReplicator",
             "KeyframeSequenceProvider",
             "AnimationClipProvider",
             "NotificationService",
@@ -136,6 +133,7 @@ fn enumeration_preserves_world_order_and_filters_nil_scripts_and_dead_nodes() {
             "GamePassService",
             "CookiesService",
             "Selection",
+            "UserInputService",
             "KeyboardService",
             "MouseService",
             "ScriptService",
@@ -157,9 +155,12 @@ fn enumeration_preserves_world_order_and_filters_nil_scripts_and_dead_nodes() {
             "HSRDataContentProvider",
             "VideoScreenCaptureService",
             "ControllerService",
-            "HumanoidController",
             "HapticService",
+            // A real client bootstraps a NetworkClient (its own connection
+            // peer) with a ClientReplicator child.
+            "NetworkClient",
             "Visit",
+            "HumanoidController",
             "TraceRouteService",
             "PermissionsService",
             "UserService",
@@ -167,6 +168,9 @@ fn enumeration_preserves_world_order_and_filters_nil_scripts_and_dead_nodes() {
             "CreatorStoreService",
             "ExperienceNotificationService",
             "SpawnerService",
+            // Services the real client's list does not show come last.
+            "CoreGui",
+            "CorePackages",
         ]
     );
     assert_eq!(result.1, ["game", "NilScript", "NilFolder"]);
