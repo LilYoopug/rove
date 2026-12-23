@@ -847,6 +847,20 @@ pub(super) fn enqueue_owned_shared(
     )
 }
 
+/// `enqueue_with_policy` for a callback the engine runs for its creator: the
+/// new thread takes `creator`'s identity, script and globals, as an event
+/// handler's thread takes the connecting thread's, not those of whatever
+/// delivers the call.
+pub(crate) fn enqueue_with_policy_from(
+    lua: &Lua,
+    function: Function,
+    args: MultiValue,
+    policy: TaskPolicy,
+    creator: &Thread,
+) -> Result<Thread> {
+    enqueue_inner(lua, function, args, policy, true, None, Some(creator), None)
+}
+
 /// Enqueue a callback while inheriting its creator coroutine's local metadata.
 pub fn enqueue_from(
     lua: &Lua,

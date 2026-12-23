@@ -2,7 +2,9 @@
 //! game:HttpGet, game:HttpPost) are not there for game scripts. A real 0.751
 //! client answers a LocalScript `GetObjects is not a valid member of DataModel
 //! "Ugc"`, and Jailbreak's anticheat reports a client whose scripts can index
-//! it (`pcall(function() local _ = game.GetObjects end)` succeeding).
+//! it (`pcall(function() local _ = game.GetObjects end)` succeeding). The same
+//! holds in the callbacks a game script sets (OnClientInvoke runs as the
+//! script).
 use super::{
     scheduler::{self, Scheduler, SchedulerRef, TaskPolicy},
     world::{World, WorldRef},
@@ -142,4 +144,124 @@ fn executor_and_game_script_reads_do_not_share_an_answer() {
         run_executor(&lua, &sched, "assert(isexecutorclosure(game.GetObjects))");
         run_game_script(&lua, &sched, "assert(not pcall(function() return game.GetObjects end))");
     }
+}
+
+fn setup_with_remotes() -> (Lua, WorldRef, SchedulerRef) {
+    let snapshot = json!({"version":1,"sequence":1,
+        "services":{"Workspace":"ws","Players":"players"},
+        "nodes":[
+        {"id":"game","class_name":"DataModel","name":"Ugc","parent":null,"properties":{},"server_owned":true},
+        {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game","properties":{},"server_owned":true},
+        {"id":"players","class_name":"Players","name":"Players","parent":"game","properties":{},"server_owned":true},
+        {"id":"function","class_name":"RemoteFunction","name":"Function","parent":"ws","properties":{},"server_owned":true},
+        {"id":"event","class_name":"RemoteEvent","name":"Event","parent":"ws","properties":{},"server_owned":true}
+    ]});
+    let lua = Lua::new();
+    let ctx = Rc::new(RefCell::new(World::from_snapshot(&snapshot, None).unwrap()));
+    let sched = Rc::new(RefCell::new(Scheduler::new()));
+    scheduler::install(&lua, &sched).unwrap();
+    super::install_bindings(&lua, &ctx).unwrap();
+    (lua, ctx, sched)
+}
+
+/// Starts `source` the way the lifecycle starts a LocalScript: owned by the
+/// script, with its own environment (over the game's) as the thread's
+/// globals. The script's first argument is `report(name, ...)`, which stores
+/// what a check saw in `__seen[name]`.
+fn start_game_script(lua: &Lua, sched: &SchedulerRef, source: &str) {
+    lua.globals().set("__done", false).unwrap();
+    lua.globals().set("__seen", lua.create_table().unwrap()).unwrap();
+    let env: Table = lua
+        .load("return setmetatable({}, {__index = getrenv()})")
+        .eval()
+        .unwrap();
+    let report = lua
+        .create_function(|lua, (name, seen): (String, Value)| {
+            lua.globals().get::<Table>("__seen")?.set(name, seen)
+        })
+        .unwrap();
+    let done = lua.create_function(|lua, ()| lua.globals().set("__done", true)).unwrap();
+    let f = lua
+        .load(format!("local report, done = ...\n{source}\ndone()"))
+        .set_name("=Players.LocalPlayer.PlayerScripts.LocalScript")
+        .set_environment(env.clone())
+        .into_function()
+        .unwrap();
+    let args = MultiValue::from_vec(vec![Value::Function(report), Value::Function(done)]);
+    let thread = scheduler::enqueue_owned(lua, f, args, "script:local-test".into()).unwrap();
+    super::source_helpers::set_thread_environment(lua, &thread, env).unwrap();
+    finish(lua, sched);
+}
+
+fn deliver_server_traffic(lua: &Lua, ctx: &WorldRef, sched: &SchedulerRef) -> Vec<serde_json::Value> {
+    super::remotes::fire_client_event(lua, ctx, "event", &json!([])).unwrap();
+    super::remotes::queue_client_invocation(lua, ctx, "function", 7, json!([])).unwrap();
+    super::remotes::dispatch_client_invocations(lua, ctx).unwrap();
+    for _ in 0..5 {
+        let report = scheduler::step(lua, sched, Instant::now(), Duration::from_millis(50));
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+    }
+    super::remotes::collect_client_invocations(lua, ctx, sched).unwrap()
+}
+
+/// What a check in a game script's callback saw: whether game.GetObjects was
+/// readable, and whether the thread's globals were the script's own.
+const CALLBACK_CHECK: &str = r#"
+    local env = getfenv(0)
+    local function seen()
+        return (pcall(function() return game.GetObjects end)) and "GetObjects"
+            or getfenv(0) ~= env and "other globals"
+            or "engine"
+    end
+"#;
+
+#[test]
+fn a_game_scripts_callbacks_run_as_the_game_script() {
+    // A game's checks often run in callbacks: Jailbreak's CheatCheck runs on
+    // Heartbeat, and a server can ask a client to answer through its
+    // OnClientInvoke. Each runs in a thread made from the one that connected
+    // or set it, whoever delivers the call: the executor, or the session pump
+    // for the server's requests. OnClientInvoke ran as the session pump
+    // (identity 8, checkcaller() true, the executor's globals).
+    let (lua, ctx, sched) = setup_with_remotes();
+    start_game_script(&lua, &sched, &format!("{CALLBACK_CHECK}{}", r#"
+        report("main", seen())
+        local bindable = Instance.new("BindableEvent")
+        bindable.Event:Connect(function() report("Event handler, fired by the executor", seen()) end)
+        _G.fire = function() bindable:Fire() end
+        workspace.Event.OnClientEvent:Connect(function() report("OnClientEvent", seen()) end)
+        workspace.Function.OnClientInvoke = function()
+            report("OnClientInvoke", seen())
+            return seen()
+        end
+        task.defer(function() report("task.defer", seen()) end)
+        task.delay(0, function() report("task.delay", seen()) end)
+    "#));
+    run_executor(&lua, &sched, "getrenv()._G.fire()");
+    let replies = deliver_server_traffic(&lua, &ctx, &sched);
+    assert_eq!(
+        replies,
+        vec![json!({"node":"function","request_id":7,"ok":true,"values":["engine"]})]
+    );
+    let seen: Table = lua.globals().get("__seen").unwrap();
+    for name in ["main", "Event handler, fired by the executor", "OnClientEvent", "OnClientInvoke", "task.defer", "task.delay"] {
+        assert_eq!(seen.get::<Option<String>>(name).unwrap().as_deref(), Some("engine"), "{name}");
+    }
+}
+
+#[test]
+fn an_executors_on_client_invoke_still_runs_as_the_executor() {
+    let (lua, ctx, sched) = setup_with_remotes();
+    run_executor(
+        &lua,
+        &sched,
+        r#"workspace.Function.OnClientInvoke = function()
+            return checkcaller(), isexecutorclosure(game.GetObjects), getthreadidentity()
+        end"#,
+    );
+    let replies = deliver_server_traffic(&lua, &ctx, &sched);
+    assert_eq!(
+        replies,
+        vec![json!({"node":"function","request_id":7,"ok":true,"values":[true, true, 8.0]})]
+    );
 }

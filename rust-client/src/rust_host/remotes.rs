@@ -360,6 +360,12 @@ struct PendingCall {
 struct BoundCallback {
     function: Function,
     policy: scheduler::TaskPolicy,
+    /// The thread that set the callback. A server's request runs it in a
+    /// thread made from this one, as Roblox does: a LocalScript's
+    /// OnClientInvoke runs as that script, at its identity, and not as the
+    /// session pump that delivered the request (identity 8, `checkcaller()`
+    /// true, the executor's globals).
+    creator: mlua::Thread,
 }
 
 struct IncomingCall {
@@ -1391,7 +1397,11 @@ fn set_on_client_invoke(lua: &Lua, ctx: &WorldRef, id: &str, value: Value) -> ml
     let state = app_state(lua)?;
     let callback = match value {
         Value::Nil => None,
-        Value::Function(function) => Some(BoundCallback { function, policy: scheduler::current_policy(lua) }),
+        Value::Function(function) => Some(BoundCallback {
+            function,
+            policy: scheduler::current_policy(lua),
+            creator: lua.current_thread(),
+        }),
         _ => return Err(error("OnClientInvoke must be a function or nil")),
     };
     let mut state = state.borrow_mut();
@@ -1860,11 +1870,12 @@ pub fn dispatch_client_invocations(lua: &Lua, _ctx: &WorldRef) -> mlua::Result<(
         for value in array {
             args.push_back(values::from_json(lua, value)?);
         }
-        let thread = scheduler::enqueue_with_policy(
+        let thread = scheduler::enqueue_with_policy_from(
             lua,
             runner.clone(),
             args,
             callback.policy,
+            &callback.creator,
         )?;
         if let Some(call) = state.borrow_mut().invocations.get_mut(index) {
             if call.thread.is_none() {
