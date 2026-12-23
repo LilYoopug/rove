@@ -355,6 +355,8 @@ mod receipt_frame_order_tests;
 #[cfg(test)]
 mod receipt_order_tests;
 #[cfg(test)]
+mod removal_view_index_tests;
+#[cfg(test)]
 mod event_pins_tests;
 #[cfg(test)]
 mod topbar_inset_tests;

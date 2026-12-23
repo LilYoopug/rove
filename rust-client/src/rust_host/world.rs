@@ -11228,6 +11228,19 @@ fn find_ancestor_matching(
 /// sees no old parents, so the committed walk applies.
 fn viewed_ancestors(lua: &Lua, world: &World, id: &str) -> Option<Vec<String>> {
     let old_parents = super::removal_view::viewer(lua)?;
+    // Almost always the instance is in place: its committed ancestry ends at
+    // a node the view keeps no old parent for (the DataModel), and the
+    // committed walk is the viewed one. A run that keeps an old view (one VM
+    // preemption cut, a handler queued before later receipts) walks often.
+    let mut path = ParentPath::new(world, id);
+    let mut top = id;
+    while let Some(current) = path.current {
+        top = current;
+        path.advance();
+    }
+    if !path.cycle && old_parents.parent(top).is_none() {
+        return None;
+    }
     let mut chain: Vec<String> = Vec::new();
     let mut seen = std::collections::HashSet::new();
     seen.insert(id.to_owned());

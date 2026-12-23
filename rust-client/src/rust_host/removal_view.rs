@@ -39,13 +39,15 @@
 //! (`scheduler::requeue_behind_receipt`), so that work finds the removal done
 //! and its handlers run.
 use mlua::Lua;
-use std::{cell::RefCell, collections::HashMap, rc::Rc};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, VecDeque},
+    rc::Rc,
+};
 
 struct Scope {
-    /// Descendants of the removed roots, with the parent each had.
-    parents: HashMap<String, String>,
-    /// The removed roots, with the parent each had.
-    roots: HashMap<String, String>,
+    /// The instances the removal took out, as `View::index` keys them.
+    ids: Vec<Rc<str>>,
     /// A run whose stamp is before this enqueue sequence sees the roots
     /// under their parents (the root was unparented here).
     detach: u64,
@@ -54,16 +56,33 @@ struct Scope {
     end: u64,
 }
 
+/// What one removal kept of an instance it took out.
+struct Kept {
+    /// The removal's scope, numbered as `View::first` numbers `scopes[0]`.
+    scope: u64,
+    /// The parent the instance had.
+    parent: String,
+    /// A removed root, not a descendant of one.
+    root: bool,
+}
+
 struct Current {
-    parents: HashMap<String, String>,
-    roots: HashMap<String, String>,
+    removed: Vec<(String, String, bool)>,
     detach: Option<u64>,
 }
 
 #[derive(Default)]
 pub(crate) struct View {
     /// Oldest first: `end` grows.
-    scopes: Vec<Scope>,
+    scopes: VecDeque<Scope>,
+    /// The number of `scopes[0]`; scopes are numbered in the order they came.
+    first: u64,
+    /// Each removed instance's kept removals, oldest first. A run cut by VM
+    /// preemption keeps every removal since it started (thousands in a busy
+    /// game), and an old run reads `Parent` of an instance without one at
+    /// the top of every ancestor walk: a lookup must not cost a pass over
+    /// them all.
+    index: HashMap<Rc<str>, Vec<Kept>>,
     current: Option<Current>,
     /// Instances the scopes hold.
     entries: usize,
@@ -72,6 +91,42 @@ pub(crate) struct View {
     /// ...and the oldest run stamp then, once asked (`scheduler::oldest_stamp`;
     /// nothing runs while a receipt is applied).
     receipt_oldest: Option<Option<u64>>,
+}
+
+impl View {
+    /// Forget the oldest removal.
+    fn forget_oldest(&mut self) {
+        let Some(scope) = self.scopes.pop_front() else { return };
+        let number = self.first;
+        self.first += 1;
+        self.entries -= scope.ids.len();
+        for id in &scope.ids {
+            if let Some(kept) = self.index.get_mut(&**id) {
+                let done = kept.partition_point(|kept| kept.scope <= number);
+                kept.drain(..done);
+                if kept.is_empty() {
+                    self.index.remove(&**id);
+                }
+            }
+        }
+        if self.scopes.is_empty() {
+            // Nothing is kept: give a busy stretch's memory back.
+            self.index = HashMap::new();
+            self.scopes = VecDeque::new();
+        }
+    }
+
+    /// The parent `id` has for a run that started at `stamp`: the first
+    /// removal of `id` after that decides (as its handlers saw it, for a run
+    /// queued while it was published), None when there is none or it was
+    /// unparented by then.
+    fn parent(&self, stamp: u64, id: &str) -> Option<String> {
+        let (kept, scope) = self.index.get(id)?.iter().find_map(|kept| {
+            let scope = self.scopes.get(usize::try_from(kept.scope.checked_sub(self.first)?).ok()?)?;
+            (stamp < scope.end).then_some((kept, scope))
+        })?;
+        (!kept.root || stamp < scope.detach).then(|| kept.parent.clone())
+    }
 }
 
 type ViewRef = Rc<RefCell<View>>;
@@ -98,12 +153,8 @@ pub(crate) fn begin(lua: &Lua, removed: Vec<(String, String, bool)>) {
     if super::scheduler::enqueue_mark(lua).is_none() {
         return;
     }
-    let (mut parents, mut roots) = (HashMap::new(), HashMap::new());
-    for (id, parent, root) in removed {
-        if root { roots.insert(id, parent); } else { parents.insert(id, parent); }
-    }
     let Some(view) = view(lua) else { return };
-    view.borrow_mut().current = Some(Current { parents, roots, detach: None });
+    view.borrow_mut().current = Some(Current { removed, detach: None });
 }
 
 /// The removal's root is being unparented now: handlers queued after this
@@ -130,16 +181,21 @@ pub(crate) fn finish(lua: &Lua) {
             return;
         }
     }
-    view.entries += current.parents.len() + current.roots.len();
-    view.scopes.push(Scope {
-        parents: current.parents,
-        roots: current.roots,
-        detach: current.detach.unwrap_or(end).min(end),
-        end,
-    });
+    let view = &mut *view;
+    let scope = view.first + view.scopes.len() as u64;
+    let mut ids = Vec::with_capacity(current.removed.len());
+    for (id, parent, root) in current.removed {
+        let id = match view.index.get_key_value(id.as_str()) {
+            Some((key, _)) => key.clone(),
+            None => Rc::from(id),
+        };
+        view.index.entry(id.clone()).or_default().push(Kept { scope, parent, root });
+        ids.push(id);
+    }
+    view.entries += ids.len();
+    view.scopes.push_back(Scope { ids, detach: current.detach.unwrap_or(end).min(end), end });
     while view.entries > MAX_ENTRIES && view.scopes.len() > 1 {
-        let oldest = view.scopes.remove(0);
-        view.entries -= oldest.parents.len() + oldest.roots.len();
+        view.forget_oldest();
     }
 }
 
@@ -157,26 +213,9 @@ pub(crate) fn prune(lua: &Lua) {
     }
     let oldest = super::scheduler::oldest_stamp(lua);
     view.receipt_oldest = Some(oldest);
-    let keep = view.scopes.iter().position(|scope| oldest.is_some_and(|oldest| oldest < scope.end));
-    let gone = keep.unwrap_or(view.scopes.len());
-    if gone == 0 {
-        return;
+    while view.scopes.front().is_some_and(|scope| oldest.is_none_or(|oldest| oldest >= scope.end)) {
+        view.forget_oldest();
     }
-    let dropped: usize = view.scopes.drain(..gone).map(|scope| scope.parents.len() + scope.roots.len()).sum();
-    view.entries -= dropped;
-}
-
-/// The parent `id` has for a run that started at `stamp`: the first removal
-/// of `id` after that decides (as its handlers saw it, for a run queued while
-/// it was published), None when there is none or it was unparented by then.
-fn lookup(scopes: &[Scope], stamp: u64, id: &str) -> Option<Option<String>> {
-    scopes.iter().filter(|scope| stamp < scope.end).find_map(|scope| {
-        if let Some(parent) = scope.parents.get(id) {
-            return Some(Some(parent.clone()));
-        }
-        let parent = scope.roots.get(id)?;
-        Some((stamp < scope.detach).then(|| parent.clone()))
-    })
 }
 
 /// The parent `id` had when a received removal took it out, if the running
@@ -193,15 +232,14 @@ pub(crate) struct Viewer {
 
 impl Viewer {
     pub(crate) fn parent(&self, id: &str) -> Option<String> {
-        let view = self.view.try_borrow().ok()?;
-        lookup(&view.scopes, self.stamp, id).flatten()
+        self.view.try_borrow().ok()?.parent(self.stamp, id)
     }
 }
 
 /// None when the running script sees no old parents, which is almost always.
 pub(crate) fn viewer(lua: &Lua) -> Option<Viewer> {
     let view = view(lua)?;
-    let newest = view.try_borrow().ok()?.scopes.last()?.end;
+    let newest = view.try_borrow().ok()?.scopes.back()?.end;
     let stamp = super::scheduler::run_stamp(lua)?;
     (stamp < newest).then_some(Viewer { view, stamp })
 }
@@ -209,4 +247,14 @@ pub(crate) fn viewer(lua: &Lua) -> Option<Viewer> {
 #[cfg(test)]
 pub(crate) fn scope_count(lua: &Lua) -> usize {
     lua.app_data_ref::<ViewRef>().map_or(0, |view| view.borrow().scopes.len())
+}
+
+/// The kept removals of instances, as the index holds them, and as the scopes
+/// count them: the two always agree.
+#[cfg(test)]
+pub(crate) fn kept_count(lua: &Lua) -> (usize, usize) {
+    lua.app_data_ref::<ViewRef>().map_or((0, 0), |view| {
+        let view = view.borrow();
+        (view.index.values().map(Vec::len).sum(), view.entries)
+    })
 }
