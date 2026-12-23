@@ -93,6 +93,7 @@ pub mod signals;
 pub mod source_helpers;
 mod runtime_identity;
 mod script_bytes;
+mod derived_reads;
 mod reflected_signals;
 mod reflection;
 mod saved_properties;
@@ -174,6 +175,7 @@ pub fn install_bindings(lua: &mlua::Lua, ctx: &world::WorldRef) -> mlua::Result<
     shared_tables::install(lua, ctx, shared_tables::SharedTableRegistry::default())?;
     lifecycle::install(lua, ctx)?;
     script_bytes::install(lua, ctx)?;
+    derived_reads::install(ctx);
     script_threads::install(lua)?;
     utf8_ext::install(lua)?;
     // Roblox's deprecated global spellings, still present there: Game,
@@ -337,6 +339,8 @@ mod signals_tests;
 mod size_probe_tests;
 #[cfg(test)]
 mod world_tests;
+#[cfg(test)]
+mod derived_reads_tests;
 
 /// Executor functions that Rove writes in Luau (request, http_request,
 /// http.request, HttpGet, HttpPost and game:HttpGet's function,

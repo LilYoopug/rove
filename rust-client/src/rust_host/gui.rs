@@ -5814,7 +5814,10 @@ fn textbox_value(ctx: &WorldRef, id: &str, key: &str) -> Option<i32> {
         return None;
     }
     if ctx.borrow().focused_textbox.as_deref() != Some(id) || !textbox_is_focusable(ctx, id) {
-        return Some(-1);
+        // Only the selection anchor reads -1 on a box nobody is editing: read
+        // on a real 0.751 client, 23 Dec 2026, an unfocused TextBox reads
+        // CursorPosition 1 (its stored value) and SelectionStart -1.
+        return (key != "CursorPosition").then_some(-1);
     }
     let world = ctx.borrow();
     Some(if key == "CursorPosition" {

@@ -132,7 +132,37 @@ pub(super) fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     })?;
     super::closures::mark_executor_closure(lua, &dump)?;
     lua.globals().set("dumpstring", dump)?;
+    super::world::register_getter(ctx, "Source", received_source);
     Ok(())
+}
+
+/// What a script reads for `Source`. A client never holds script text: the
+/// server sends compiled bytecode, which the real client runs but never shows.
+/// Read on a real 0.751 client, 23 Dec 2026: every received LocalScript,
+/// ModuleScript and Script reads Source "". Text a script set here (on any
+/// script) or made one with reads back; received bytes stay reachable for
+/// running, decompile and getscriptbytecode, which do not read through here.
+fn received_source(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Option<Value>> {
+    let hidden = {
+        let world = ctx.borrow();
+        let Some(class) = world.nodes.class_name(id) else { return Ok(None) };
+        if !super::world::class_is_a(class, "LuaSourceContainer") {
+            return Ok(None);
+        }
+        let (set, held) = super::world::stored_parts(&world, id, "Source");
+        if set.is_some() {
+            return Ok(None);
+        }
+        match held {
+            None => false,
+            // Received with the instance, or copied from received bytes by Clone.
+            Some(value) => {
+                world.nodes.server_owned(id) == Some(true)
+                    || value.as_str().is_none_or(|text| super::lifecycle::looks_like_bytecode(text.as_bytes()))
+            }
+        }
+    };
+    Ok(hidden.then(|| lua.create_string("")).transpose()?.map(Value::String))
 }
 
 #[cfg(test)]

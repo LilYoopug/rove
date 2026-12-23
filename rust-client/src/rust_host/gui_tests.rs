@@ -1372,7 +1372,7 @@ fn textbox_capture_focus_release_focus_and_is_focused_fire_signals_coherently() 
 
             assert(not tb1:IsFocused() and not tb2:IsFocused())
             assert(uis:GetFocusedTextBox() == nil)
-            assert(tb1.CursorPosition == -1 and tb1.SelectionStart == -1)
+            assert(tb1.CursorPosition == 1 and tb1.SelectionStart == -1)
 
             -- CaptureFocus on tb1 clears text (ClearTextOnFocus=true) and fires Focused
             tb1:CaptureFocus()
@@ -1392,7 +1392,7 @@ fn textbox_capture_focus_release_focus_and_is_focused_fire_signals_coherently() 
             assert(uis:GetFocusedTextBox() == tb2)
             assert(tb2.Text == "keep")
             assert(tb2.CursorPosition == 5)
-            assert(tb1.CursorPosition == -1)
+            assert(tb1.CursorPosition == 1 and tb1.SelectionStart == -1)
 
             -- ReleaseFocus(true) passes enterPressed=true, input=nil
             tb2:ReleaseFocus(true)

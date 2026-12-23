@@ -109,6 +109,9 @@ pub(crate) fn from_wire(class: &str, key: &str, value: &Value) -> Result<Option<
         ("MaterialService", "Use2022MaterialsXml") => value.as_bool()
             .map(|v| Some(json!(v)))
             .ok_or_else(|| "received Use2022MaterialsXml must be a boolean".into()),
+        (_, "PlayingReplicating") if is_video(class) => value.as_bool()
+            .map(|v| Some(json!(v)))
+            .ok_or_else(|| "received PlayingReplicating must be a boolean".into()),
         ("PackageLink", "VersionIdSerialize") => value.as_i64()
             .map(|v| Some(json!(v)))
             .ok_or_else(|| "received VersionIdSerialize must be an int64".into()),
@@ -222,6 +225,10 @@ fn collision_group(value: &Value) -> Result<Value, String> {
     })
 }
 
+fn is_video(class: &str) -> bool {
+    matches!(class, "VideoFrame" | "VideoPlayer")
+}
+
 fn is_part(class: &str) -> bool {
     matches!(
         class,
@@ -250,6 +257,7 @@ pub(crate) fn canonical_key(class: &str, wire_key: &str) -> Option<&'static str>
         "AcquisitionMethod" if class == "Terrain" => return Some("LastUsedModificationMethod"),
         "Use2022MaterialsXml" if class == "MaterialService" => return Some("Use2022Materials"),
         "VersionIdSerialize" if class == "PackageLink" => return Some("VersionNumber"),
+        "PlayingReplicating" if is_video(class) => return Some("Playing"),
         _ => {}
     }
     if class == "Players" {
@@ -299,6 +307,10 @@ pub(crate) fn wire_key(class: &str, public_key: &str) -> Option<&'static str> {
         "LastUsedModificationMethod" if class == "Terrain" => return Some("AcquisitionMethod"),
         "Use2022Materials" if class == "MaterialService" => return Some("Use2022MaterialsXml"),
         "VersionNumber" if class == "PackageLink" => return Some("VersionIdSerialize"),
+        // VideoFrame/VideoPlayer.Playing is NotReplicated; the server sends the
+        // play state as PlayingReplicating. Read on a real 0.751 client, 23 Dec
+        // 2026: a received VideoFrame that the server started reads Playing true.
+        "Playing" if is_video(class) => return Some("PlayingReplicating"),
         _ => {}
     }
     if class == "Players" {

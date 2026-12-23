@@ -5708,6 +5708,10 @@ fn get_property_from_entry(
     key: &str,
     entry: &world_nodes::NodeEntry,
 ) -> mlua::Result<Json> {
+    // A NotReplicated view of a replicated field reads that field.
+    if let Some(value) = super::derived_reads::read(world, id, entry.class_name(), key) {
+        return Ok(value);
+    }
     if key == "Presence" && entry.class_name() == "Player"
         && matches!(stored_parts(world, id, key), (None, None))
     {
@@ -10594,6 +10598,7 @@ fn stub_property_always_answers(world: &World, class: &str, raw_key: &str, prope
     // the server never sends.
     if super::compat_members::client_default(class, property_key).is_some()
         || (property_key == "Enabled" && matches!(class, "Script" | "LocalScript"))
+        || super::derived_reads::derives(class, property_key)
     {
         return true;
     }
