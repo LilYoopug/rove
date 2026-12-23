@@ -2294,7 +2294,13 @@ impl Scene {
         let mut kind = enum_field(view,force,"AlignType",5).ok_or(missing)?;
         if kind == 5 && flag("PrimaryAxisOnly")? { kind = 2; }
         let look = if relative == 2 && kind == 4 {
-            Some(field(view,force,"LookAtPosition").as_ref().and_then(vec3_ref).ok_or(missing)?)
+            // LookAtPosition never replicates: the real client keeps it as
+            // the position of the goal CFrame (read on a real 0.751 client,
+            // 23 Dec 2026), so a received constraint looks at CFrame.Position.
+            Some(field(view,force,"LookAtPosition").as_ref().and_then(vec3_ref).or_else(|| {
+                let value = field(view,force,"CFrame")?;
+                vec3_ref(value.get("$cframe").unwrap_or(&value).get("position")?)
+            }).ok_or(missing)?)
         } else { None };
         let goal = if relative == 1 || look.is_some() { basis } else {
             let value = field(view,force,"CFrame").ok_or(missing)?;

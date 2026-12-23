@@ -1603,6 +1603,45 @@ impl Graph {
         }
         Ok(edge.active)
     }
+
+    /// The Active a script reads. A registered rigid joint is active when its
+    /// assembly resolution keeps it. A mechanical constraint (hinge, spring,
+    /// mover...) is active only while it has something to simulate: read on a
+    /// real 0.751 client, 23 Dec 2026, enabled constraints in Workspace with
+    /// both attachments read Active false when they join two parts of one rigid
+    /// assembly (Brookhaven NeckBallSocket beside a kinematic Neck
+    /// AnimationConstraint) or when the parts they act on are anchored (props
+    /// such as Brookhaven's doors, dentist shaft and helicopter, Pizza Place's
+    /// Rotate swing hinges), while the welds and rigid constraints beside them
+    /// read true.
+    pub fn active_in(&self, ctx: &world::World, id: &str) -> mlua::Result<bool> {
+        if !self.active(id)? {
+            return Ok(false);
+        }
+        let edge = &self.edges[self.by_id[id]];
+        if edge.rigid || edge.class == "NoCollisionConstraint" {
+            return Ok(true);
+        }
+        let Some(a) = edge.a.as_deref() else { return Ok(false) };
+        let b = edge.b.as_deref().filter(|b| *b != a);
+        // A mover's second attachment is only the frame it measures in.
+        let reference_only =
+            matches!(edge.class.as_str(), "VectorForce" | "Torque" | "LinearVelocity" | "AngularVelocity");
+        if let Some(b) = b {
+            if !reference_only && self.same_body(a, b) {
+                return Ok(false);
+            }
+        }
+        // An assembly is anchored when any of its parts is. A part whose
+        // joints are not all known yet counts as free.
+        let anchored = |part: &str| {
+            let rooted = |id: &str| {
+                property_in_world(ctx, id, "Anchored").ok().and_then(|v| v.as_bool()) == Some(true)
+            };
+            rooted(part) || self.connected(part, true).unwrap_or_default().iter().any(|p| rooted(p))
+        };
+        Ok(!anchored(a) || b.filter(|_| !reference_only).is_some_and(|b| !anchored(b)))
+    }
     fn joints(&self, id: &str) -> mlua::Result<Vec<String>> {
         let mut result = Vec::new();
         for index in self.incident.get(id).into_iter().flatten() {
@@ -1677,7 +1716,7 @@ fn observed_with_work(
         return Ok(json!(graph.vehicle_hinges(id, work)?));
     }
     if key == "Active" {
-        return Ok(json!(graph.active(id)?));
+        return Ok(json!(graph.active_in(&ctx.borrow(), id)?));
     }
     Ok(graph
         .root_with_work(ctx, id, work)?

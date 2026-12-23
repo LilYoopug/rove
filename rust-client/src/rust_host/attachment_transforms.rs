@@ -160,14 +160,27 @@ pub(in crate::rust_host::movement) fn local_fields(raw: &Json) -> mlua::Result<M
     }
     Ok(fields)
 }
+/// A member an AlignOrientation stores inside its goal CFrame: PrimaryAxis and
+/// SecondaryAxis are its X and Y columns and LookAtPosition is its position
+/// (read on a real 0.751 client, 23 Dec 2026: Brookhaven's ChinookRescue
+/// AlignOrientation reads LookAtPosition equal to CFrame.Position; neither
+/// member replicates, only CFrame does).
 pub(crate) fn goal_axis(raw: &Json, key: &str) -> mlua::Result<Json> {
-    local_value(raw, if key == "PrimaryAxis" { "Axis" } else { "SecondaryAxis" })
+    match key {
+        "LookAtPosition" => local_value(raw, "Position"),
+        "PrimaryAxis" => local_value(raw, "Axis"),
+        _ => local_value(raw, "SecondaryAxis"),
+    }
 }
 
 // Preserve the requested direction, projecting the other axis onto its
 // normal plane. The previous Z axis resolves parallel inputs deterministically.
 pub(crate) fn with_goal_axis(raw: &Json, key: &str, value: &Json) -> mlua::Result<Json> {
     let mut frame = Frame::decode(raw)?;
+    if key == "LookAtPosition" {
+        frame.p = vector_json(value)?;
+        return Ok(frame.json());
+    }
     let axis = unit(vector_json(value)?)?;
     let primary = key == "PrimaryAxis";
     let keep = usize::from(primary);

@@ -7462,6 +7462,168 @@ fn engine_services_answer_their_members_like_a_real_client() {
     assert!(report.is_empty(), "engine service members differ from a real 0.751 client:\n{report}");
 }
 
+/// Brookhaven's server sends Terrain.Anchored false and leaves Decoration and
+/// TopSurface out (they hold their defaults); a real 0.751 client reads
+/// Anchored true, Decoration false and TopSurface Studs there, and the values
+/// Work at a Pizza Place sends (Decoration true, TopSurface Smooth) as sent
+/// (read on a real 0.751 client, 23 Dec 2026).
+#[test]
+fn terrain_reads_anchored_and_its_unsent_surface_defaults_like_a_real_client() -> mlua::Result<()> {
+    use crate::{engine_world_projection::ProjectionContext, engine_world_view::SharedWorldView};
+    use rove_client_core::{schema::Schema, world::WorldStore};
+    let smooth = json!({"$enum":{"type":"SurfaceType","value":0}});
+    for (projected, sent) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut props = json!({"Anchored":false});
+        if sent {
+            props["Decoration"] = json!(true);
+            props["TopSurface"] = smooth.clone();
+        }
+        let nodes = json!([
+            {"id":"game","class_name":"DataModel","name":"game","parent":null,"properties":{},"server_owned":true},
+            {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game","properties":{},"server_owned":true},
+            {"id":"t","class_name":"Terrain","name":"Terrain","parent":"ws","properties":props,"server_owned":true,
+                "received_creation_complete":true}
+        ]);
+        let world = if projected {
+            let store = WorldStore::from_snapshot(&json!({"version":1,"sequence":1,"nodes":nodes})).unwrap();
+            let schema = Schema { version: 3, flags: 0, enums: vec![], classes: vec![], properties: vec![],
+                events: vec![], strings: vec![], names: vec![], lr_types: vec![], parent_property_id: 0,
+                decoded_bytes: 0 };
+            let view = SharedWorldView::projected(store.view(), ProjectionContext::new(&schema, Default::default()).unwrap());
+            World::from_snapshot(&json!({"version":1,"sequence":1,"services":{"Workspace":"ws"},"nodes":[]}), Some(&view)).unwrap()
+        } else {
+            World::from_snapshot(&json!({"version":1,"sequence":3,"services":{"Workspace":"ws"},"nodes":nodes}), None).unwrap()
+        };
+        let world = Rc::new(RefCell::new(world));
+        let lua = Lua::new();
+        let queue = Rc::new(RefCell::new(super::scheduler::Scheduler::new()));
+        super::scheduler::install(&lua, &queue)?;
+        super::install_bindings(&lua, &world)?;
+        lua.globals().set("sent", sent)?;
+        lua.load(r#"
+            local t = workspace.Terrain
+            for _ = 1, 2 do
+                assert(t.Anchored == true, "Anchored")
+                assert(t.Decoration == sent, "Decoration")
+                assert(t.TopSurface == (sent and Enum.SurfaceType.Smooth or Enum.SurfaceType.Studs), tostring(t.TopSurface))
+                assert(t.BottomSurface == Enum.SurfaceType.Inlet)
+            end
+        "#).exec().map_err(|e| mlua::Error::RuntimeError(format!("projected={projected} sent={sent}: {e}")))?;
+    }
+    Ok(())
+}
+
+/// An AlignOrientation keeps LookAtPosition, like PrimaryAxis and
+/// SecondaryAxis, in its goal CFrame: it is CFrame.Position. Neither member
+/// replicates (read on a real 0.751 client, 23 Dec 2026: Brookhaven's
+/// ChinookRescue AlignOrientation reads LookAtPosition -315.4, 61.63, 58.64,
+/// its CFrame's position).
+#[test]
+fn align_orientation_look_at_position_is_its_goal_cframe_position() -> mlua::Result<()> {
+    let snapshot = json!({"version":1,"sequence":3,"services":{"Workspace":"ws"},"nodes":[
+        {"id":"game","class_name":"DataModel","name":"game","parent":null,"properties":{},"server_owned":true},
+        {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game","properties":{},"server_owned":true},
+        {"id":"ao","class_name":"AlignOrientation","name":"AlignOrientation","parent":"ws","properties":{
+            "CFrame":{"$cframe":{"position":[-315.4,61.63,58.64],"rotation":[0,0,-1,0,1,0,1,0,0]}}},
+            "server_owned":true,"received_creation_complete":true}
+    ]});
+    let world = Rc::new(RefCell::new(World::from_snapshot(&snapshot, None).unwrap()));
+    let lua = Lua::new();
+    let queue = Rc::new(RefCell::new(super::scheduler::Scheduler::new()));
+    super::scheduler::install(&lua, &queue)?;
+    super::install_bindings(&lua, &world)?;
+    lua.load(r#"
+        local ao = workspace.AlignOrientation
+        assert((ao.LookAtPosition - Vector3.new(-315.4, 61.63, 58.64)).Magnitude < 1e-4, tostring(ao.LookAtPosition))
+        assert((ao.PrimaryAxis - Vector3.new(0, 0, 1)).Magnitude < 1e-6, tostring(ao.PrimaryAxis))
+        local changed = {}
+        ao.Changed:Connect(function(name) changed[name] = true end)
+        ao.LookAtPosition = Vector3.new(1, 2, 3)
+        assert(ao.CFrame.Position == Vector3.new(1, 2, 3), tostring(ao.CFrame))
+        assert((ao.PrimaryAxis - Vector3.new(0, 0, 1)).Magnitude < 1e-6, "rotation kept")
+        _G.changed = changed
+        local fresh = Instance.new("AlignOrientation")
+        assert(fresh.LookAtPosition == Vector3.zero and fresh.CFrame == CFrame.identity)
+    "#).exec()?;
+    super::scheduler::step(&lua, &queue, std::time::Instant::now(), std::time::Duration::from_secs(1));
+    lua.load(r#"
+        local ao, changed = workspace.AlignOrientation, _G.changed
+        assert(changed.CFrame and changed.LookAtPosition and not changed.PrimaryAxis)
+        ao.CFrame = CFrame.new(4, 5, 6)
+        assert(ao.LookAtPosition == Vector3.new(4, 5, 6))
+    "#).exec()
+}
+
+/// A mechanical constraint is Active only while it has something to simulate
+/// (read on a real 0.751 client, 23 Dec 2026): Brookhaven's enabled hinges,
+/// prismatics, springs, cylindricals, AlignOrientation and LinearVelocity on
+/// anchored props and the NeckBallSocket across a kinematic Neck
+/// AnimationConstraint read false, while the welds and rigid constraints
+/// beside them read true.
+#[test]
+fn constraints_on_anchored_or_rigidly_joined_parts_are_inactive() -> mlua::Result<()> {
+    let lua = Lua::new();
+    let world = fixture();
+    let queue = Rc::new(RefCell::new(super::scheduler::Scheduler::new()));
+    super::scheduler::install(&lua, &queue)?;
+    super::install_bindings(&lua, &world)?;
+    lua.load(r#"
+        local function part(anchored)
+            local p = Instance.new("Part")
+            p.Anchored = anchored
+            p.Parent = workspace
+            return p, Instance.new("Attachment", p)
+        end
+        local a, a0 = part(true)
+        local b, b1 = part(true)
+        local hinge = Instance.new("HingeConstraint")
+        hinge.Attachment0, hinge.Attachment1 = a0, b1
+        hinge.Parent = a
+        assert(hinge.Enabled and not hinge.Active, "both parts anchored")
+        local seen = 0
+        hinge:GetPropertyChangedSignal("Active"):Connect(function() seen += 1 end)
+        b.Anchored = false
+        assert(hinge.Active, "one part moves")
+        _G.seen = function() return seen end
+
+        -- A weld makes the two parts one assembly: a constraint between them
+        -- has nothing to do. The weld itself stays active.
+        local weld = Instance.new("WeldConstraint")
+        weld.Part0, weld.Part1 = a, b
+        weld.Parent = a
+        assert(weld.Active and not hinge.Active, "same assembly")
+        weld:Destroy()
+        assert(hinge.Active)
+
+        -- Single-attachment movers act on their own part only.
+        local c, c0 = part(true)
+        local align = Instance.new("AlignOrientation")
+        align.Mode = Enum.OrientationAlignmentMode.OneAttachment
+        align.Attachment0 = c0
+        align.Parent = c
+        local velocity = Instance.new("LinearVelocity")
+        velocity.Attachment0 = c0
+        velocity.Parent = c
+        assert(not align.Active and not velocity.Active, "anchored mover")
+        c.Anchored = false
+        assert(align.Active and velocity.Active, "free mover")
+
+        -- Welded to an anchored part, a part is anchored too.
+        local d, d0 = part(false)
+        local root = part(true)
+        local spring = Instance.new("SpringConstraint")
+        spring.Attachment0, spring.Attachment1 = d0, a0
+        spring.Parent = d
+        assert(spring.Active)
+        local w = Instance.new("Weld")
+        w.Part0, w.Part1 = root, d
+        w.Parent = root
+        assert(w.Active and not spring.Active, "both assemblies anchored")
+    "#).exec()?;
+    super::scheduler::step(&lua, &queue, std::time::Instant::now(), std::time::Duration::from_secs(1));
+    lua.load(r#"assert(_G.seen() >= 1, "Active changed " .. _G.seen())"#).exec()
+}
+
 // game:FindService / game:GetService / game:FindService for every service
 // class (engine_classes.rs SERVICE_CLASSES) against a real 0.751 client in Work
 // at a Pizza Place (read with an executor at identity 8, 23 Dec 2026; fixture

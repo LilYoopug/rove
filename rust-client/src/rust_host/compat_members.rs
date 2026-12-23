@@ -951,6 +951,10 @@ pub(super) fn client_default(class: &str, key: &str) -> Option<Json> {
         ("Terrain", "Friction") => json!(0.5_f32 as f64),
         ("Terrain", "CanCollide" | "Locked") => json!(true),
         ("Terrain", "BottomSurface") => json!({"$enum":{"type":"SurfaceType","name":"Inlet","value":4}}),
+        // Like a new Part's, Terrain's top surface is Studs until a place saves
+        // another: Brookhaven's server sends none and reads Studs on a real
+        // 0.751 client (23 Dec 2026); Work at a Pizza Place sends Smooth.
+        ("Terrain", "TopSurface") => json!({"$enum":{"type":"SurfaceType","name":"Studs","value":3}}),
         ("Terrain", "ExtentsCFrame") => json!({"$cframe":{"position":[0,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}}),
         ("Terrain", "ResizeIncrement") => json!(1),
         ("Terrain", "ResizeableFaces") => json!({"$faces":0}),

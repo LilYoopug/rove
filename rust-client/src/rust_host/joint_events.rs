@@ -27,7 +27,7 @@ fn observe(
 ) -> mlua::Result<Observation> {
     let id = key.1.as_ref();
     match key.2 {
-        "Active" => return graph.active(id).map(Observation::Active),
+        "Active" => return graph.active_in(&ctx.borrow(), id).map(Observation::Active),
         "AreHingesDetected" => return graph.vehicle_hinges(id, &mut 0).map(Observation::Hinges),
         _ => {}
     }

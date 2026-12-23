@@ -6577,7 +6577,7 @@ fn derived_view(
             let input = get_property_from_entry(world, id, source, entry).ok()?.as_f64()?;
             Some(Json::from(input.clamp(-1., 1.).round() as i64))
         }
-        "PrimaryAxis" | "SecondaryAxis" if class == "AlignOrientation" => {
+        "PrimaryAxis" | "SecondaryAxis" | "LookAtPosition" if class == "AlignOrientation" => {
             let goal = get_property_from_entry(world, id, "CFrame", entry).ok()?;
             super::movement::goal_axis(&goal, key).ok()
         }
@@ -7106,7 +7106,10 @@ fn client_omitted_default(class: &str, key: &str, complete: bool, local: bool) -
             "WaterWaveSpeed" => Some(json!(10.0)),
             "WaterTransparency" => Some(json!(0.3_f32 as f64)),
             "WaterReflectance" => Some(json!(1.0)),
-            "Decoration" => Some(json!(true)),
+            // The server leaves Decoration out while it holds its default,
+            // false: Brookhaven sends none and reads false on a real 0.751
+            // client (23 Dec 2026); Work at a Pizza Place sends true.
+            "Decoration" => Some(json!(false)),
             "MaxExtents" => Some(json!({"$region3int16":[[-32000,-32000,-32000],[32000,32000,32000]]})),
             _ => None,
         };
@@ -7894,7 +7897,7 @@ fn set_property_value_watched(
             "SurfaceAppearance.{key} cannot be reassigned; create a new SurfaceAppearance"
         )));
     }
-    if class.as_deref() == Some("AlignOrientation") && matches!(key, "PrimaryAxis" | "SecondaryAxis") {
+    if class.as_deref() == Some("AlignOrientation") && matches!(key, "PrimaryAxis" | "SecondaryAxis" | "LookAtPosition") {
         let current = get_property(ctx, id, "CFrame")?;
         let goal = super::movement::with_goal_axis(&current, key, &value)?;
         return set_property(lua, ctx, id, "CFrame", goal);
@@ -8282,7 +8285,7 @@ fn set_property_value_watched(
         }
         if key == "CFrame" && class.as_deref() == Some("AlignOrientation") {
             let changed_listener = super::signals::has_receivers(lua, ctx, id, "Changed")?;
-            for axis in ["PrimaryAxis", "SecondaryAxis"] {
+            for axis in ["PrimaryAxis", "SecondaryAxis", "LookAtPosition"] {
                 if !changed_listener && !super::signals::has_receivers(lua, ctx, id, &format!("property:{axis}"))? {
                     continue;
                 }
@@ -10872,6 +10875,12 @@ fn try_luau_property_from_stub(
     }
     let projected = entry.projected()?;
     let class_name = projected.class_name();
+    // Terrain reads Anchored true whatever the server sends (Brookhaven's
+    // server sends false; read true on a real 0.751 client, 23 Dec 2026):
+    // the full read answers it.
+    if key == "Anchored" && class_name == "Terrain" {
+        return None;
+    }
 
     if key == "Position" && class_is_a(class_name, "BasePart") {
         if let Some(pos) = projected.projected_position_vec3() {
