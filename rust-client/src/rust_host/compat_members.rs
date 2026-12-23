@@ -851,6 +851,12 @@ fn client_setting(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> mlua::Resul
     })
 }
 
+/// A Color3 of 0-255 components as Roblox stores it: each one the float n/255.
+fn rgb255(r: u8, g: u8, b: u8) -> Json {
+    let c = |n: u8| (n as f32 / 255.0) as f64;
+    json!({"$color3":[c(r), c(g), c(b)]})
+}
+
 /// Client-side defaults used when a property has not been supplied.
 pub(super) fn client_default(class: &str, key: &str) -> Option<Json> {
     Some(match (class, key) {
@@ -962,6 +968,30 @@ pub(super) fn client_default(class: &str, key: &str) -> Option<Json> {
         ("Player", "DataComplexity") => json!(0),
         ("ChatInputBarConfiguration", "IsFocused") => json!(false),
         ("ChatInputBarConfiguration", "TextBox") => Json::Null,
+        // TextChatService's configurations: the server leaves out what still
+        // holds the class default, and the API dump has no default for a
+        // Color3 or Font, so these read black and SourceSans without a table.
+        // Colors and font families read on a real 0.751 client (Work at a
+        // Pizza Place, 23 Dec 2026); the weights (Medium for GothamSSm, Bold
+        // for BuilderSans) are the class defaults Studio saves
+        // (rbx_reflection_database, roblox-670), which the read cut off.
+        ("ChatWindowConfiguration" | "ChatInputBarConfiguration" | "ChannelTabsConfiguration",
+            "BackgroundColor3") => rgb255(25, 27, 29),
+        ("ChatWindowConfiguration" | "ChatInputBarConfiguration", "TextColor3")
+        | ("ChannelTabsConfiguration", "SelectedTabTextColor3") => rgb255(255, 255, 255),
+        ("ChatWindowConfiguration" | "ChatInputBarConfiguration" | "BubbleChatConfiguration", "FontFace") =>
+            json!({"$font":{"family":"rbxasset://fonts/families/GothamSSm.json","weight":500,"style":0}}),
+        ("ChatInputBarConfiguration", "PlaceholderColor3") => rgb255(178, 178, 178),
+        ("ChannelTabsConfiguration", "TextColor3") => rgb255(175, 175, 175),
+        ("ChannelTabsConfiguration", "HoverBackgroundColor3") => rgb255(125, 125, 125),
+        ("ChannelTabsConfiguration", "FontFace") =>
+            json!({"$font":{"family":"rbxasset://fonts/families/BuilderSans.json","weight":700,"style":0}}),
+        ("BubbleChatConfiguration", "BackgroundColor3") => rgb255(250, 250, 250),
+        ("BubbleChatConfiguration", "TextColor3") => rgb255(57, 59, 61),
+        // Written by the chat UI as it lays out (AbsoluteSizeWrite); Rove draws
+        // no chat window, so they hold the zero they start with.
+        ("ChatWindowConfiguration" | "ChatInputBarConfiguration" | "ChannelTabsConfiguration",
+            "AbsoluteSize" | "AbsolutePosition") => json!({"$vector2":[0, 0]}),
         ("Lighting", "ShadowColor") => json!({"$color3":[178.0 / 255.0, 178.0 / 255.0, 184.0 / 255.0]}),
         _ => return None,
     })

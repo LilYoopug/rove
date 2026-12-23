@@ -1421,6 +1421,28 @@ pub(super) fn initialize_local_service(lua: &Lua, ctx: &WorldRef, service: &str)
     Ok(())
 }
 
+/// The input bar's channel before anything sets it. A real client's chat
+/// (the ExperienceChat CoreScript) points it at TextChannels.RBXGeneral once
+/// that channel exists (read on a real 0.751 client, 23 Dec 2026: Work at a
+/// Pizza Place's bar reads RBXGeneral though the server never sends it). A
+/// value the place or a script set, nil included, is kept.
+fn target_channel_getter(lua: &Lua, ctx: &WorldRef, id: &str, _key: &str) -> mlua::Result<Option<Value>> {
+    if class_of(ctx, id).as_deref() != Some("ChatInputBarConfiguration")
+        || world::stored_property(ctx, id, "TargetTextChannel").is_some()
+    {
+        return Ok(None);
+    }
+    let general = {
+        let world = ctx.borrow();
+        world.nodes.live_parent(id)
+            .filter(|parent| world.nodes.class_name(parent) == Some("TextChatService"))
+            .and_then(|service| world.first_child_named(&service, "TextChannels"))
+            .and_then(|folder| world.first_child_named(&folder, "RBXGeneral"))
+            .filter(|channel| world.nodes.class_name(channel) == Some("TextChannel"))
+    };
+    general.map(|channel| world::instance(lua, ctx, &channel)).transpose()
+}
+
 fn user_id_getter(_lua: &Lua, ctx: &WorldRef, id: &str, _key: &str) -> mlua::Result<Option<Value>> {
     if class_of(ctx, id).as_deref() != Some("TextSource") {
         return Ok(None);
@@ -1456,6 +1478,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     world::register_getter(ctx, "SendAsync", send_getter);
     world::register_method(ctx, "TextChannel", "DisplaySystemMessage", display_system_message);
     world::register_keyed_getter(ctx, "UserId", user_id_getter);
+    world::register_class_keyed_getter(ctx, "ChatInputBarConfiguration", "TargetTextChannel", target_channel_getter);
     let weak = Rc::downgrade(ctx);
     // getchatlog([limit]): the chat this client saw, oldest first, as tables
     // {kind, time, channel, from, display_name, user_id, text, prefix, status,
@@ -2181,5 +2204,60 @@ mod tests {
         TEST_PLACE.with(|c| c.set(None));
         std::env::remove_var("ROVE_CHAT_HISTORY_DIR");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // What a real 0.751 client reads on TextChatService's configurations
+    // (Work at a Pizza Place, 23 Dec 2026). The server sends only what differs
+    // from the class default (here BubbleChat's Enabled), so the rest must come
+    // from the engine's defaults rather than black and SourceSans.
+    #[test]
+    fn chat_configurations_answer_the_real_clients_defaults() {
+        let mut nodes = vec![
+            json!({"id":"game","class_name":"DataModel","name":"game","server_owned":true,"properties":{}}),
+            json!({"id":"tcs","class_name":"TextChatService","name":"TextChatService","parent":"game","server_owned":true,"properties":{},"received_creation_complete":true}),
+            json!({"id":"folder","class_name":"Folder","name":"TextChannels","parent":"tcs","server_owned":true,"properties":{},"received_creation_complete":true}),
+            json!({"id":"general","class_name":"TextChannel","name":"RBXGeneral","parent":"folder","server_owned":true,"properties":{},"received_creation_complete":true}),
+        ];
+        for class in ["ChatWindowConfiguration", "ChatInputBarConfiguration", "ChannelTabsConfiguration", "BubbleChatConfiguration"] {
+            let properties = if class == "BubbleChatConfiguration" { json!({"Enabled": false}) } else { json!({}) };
+            nodes.push(json!({"id":class,"class_name":class,"name":class,"parent":"tcs","server_owned":true,
+                "properties":properties,"received_creation_complete":true}));
+        }
+        let snapshot = json!({"version":1,"sequence":3,"services":{"TextChatService":"tcs"},"nodes":nodes});
+        let ctx = Rc::new(RefCell::new(World::from_snapshot(&snapshot, None).unwrap()));
+        let lua = Lua::new();
+        let sched = Rc::new(RefCell::new(Scheduler::new()));
+        scheduler::install(&lua, &sched).unwrap();
+        crate::rust_host::install_bindings(&lua, &ctx).unwrap();
+        lua.load(r#"
+            local tcs = game:GetService("TextChatService")
+            local window, bar = tcs.ChatWindowConfiguration, tcs.ChatInputBarConfiguration
+            local tabs, bubble = tcs.ChannelTabsConfiguration, tcs.BubbleChatConfiguration
+            local dark = Color3.fromRGB(25, 27, 29)
+            for _, config in {window, bar, tabs} do
+                assert(config.BackgroundColor3 == dark, config.ClassName)
+                assert(config.AbsoluteSize == Vector2.zero and config.AbsolutePosition == Vector2.zero, config.ClassName)
+            end
+            assert(window.TextColor3 == Color3.new(1, 1, 1) and bar.TextColor3 == Color3.new(1, 1, 1))
+            assert(bar.PlaceholderColor3 == Color3.fromRGB(178, 178, 178))
+            assert(tabs.TextColor3 == Color3.fromRGB(175, 175, 175))
+            assert(tabs.HoverBackgroundColor3 == Color3.fromRGB(125, 125, 125))
+            assert(tabs.SelectedTabTextColor3 == Color3.new(1, 1, 1))
+            assert(bubble.BackgroundColor3 == Color3.fromRGB(250, 250, 250))
+            assert(bubble.TextColor3 == Color3.fromRGB(57, 59, 61))
+            assert(bubble.Enabled == false and bubble.Font == Enum.Font.GothamMedium)
+            local gotham = Font.new("rbxasset://fonts/families/GothamSSm.json", Enum.FontWeight.Medium)
+            for _, config in {window, bar, bubble} do
+                assert(config.FontFace == gotham, config.ClassName .. " " .. tostring(config.FontFace))
+            end
+            assert(tabs.FontFace == Font.new("rbxasset://fonts/families/BuilderSans.json", Enum.FontWeight.Bold))
+            -- The chat points the bar at RBXGeneral; a channel a script sets, nil too, stays.
+            local general = tcs.TextChannels.RBXGeneral
+            assert(bar.TargetTextChannel == general, tostring(bar.TargetTextChannel))
+            bar.TargetTextChannel = nil
+            assert(bar.TargetTextChannel == nil)
+            bar.TargetTextChannel = general
+            assert(bar.TargetTextChannel == general)
+        "#).exec().unwrap();
     }
 }

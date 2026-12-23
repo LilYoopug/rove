@@ -6032,6 +6032,11 @@ fn absolute_value(
     id: &str,
     key: &str,
 ) -> mlua::Result<Option<mlua::Value>> {
+    // TextChatService's configurations are not GUI objects: what the chat UI
+    // wrote is the property itself, not a box laid out on the screen.
+    if world::is_a(ctx, id, "TextChatConfigurations") {
+        return Ok(None);
+    }
     let b = absolute_box(ctx, id);
     let value = match key {
         "AbsoluteSize" => json!({"$vector2":[b.w,b.h]}),
