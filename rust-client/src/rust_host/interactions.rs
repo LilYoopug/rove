@@ -142,10 +142,13 @@ fn ensure_proximity_prompt_service(ctx: &WorldRef) -> Option<String> {
             return Some(id);
         }
     }
+    // The service is the one under the DataModel; Instance.new of the class
+    // makes a plain unparented instance on a real 0.751 client.
+    let game = world::preferred_game(&world);
     let existing = world
         .nodes
         .of_class("ProximityPromptService")
-        .find(|node| !node.destroyed)
+        .find(|node| !node.destroyed && game.is_some() && node.parent == game)
         .map(|node| node.id.clone());
     if let Some(id) = existing {
         world.services.insert("ProximityPromptService".into(), id.clone());

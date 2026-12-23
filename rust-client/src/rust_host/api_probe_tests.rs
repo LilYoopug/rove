@@ -258,76 +258,28 @@ fn core_gui_configurations_are_local_and_reused() {
     "#).exec().unwrap();
 }
 
+// A real 0.751 client refuses every ReflectionMetadata class and the Studio
+// callout, attachment and breakpoint records to Instance.new, even at identity
+// 8 (read on a real 0.751 client, 23 Dec 2026); DebuggerWatch it makes.
 #[test]
-fn reflection_metadata_hierarchy_clones_and_resets_inherited_defaults() {
+fn studio_records_are_refused_and_debugger_watch_clones_and_resets() {
     let (lua, _world, _, _) = setup();
     lua.load(r#"
-        assert(not pcall(Instance.new,"ReflectionMetadataItem"))
-        local root=Instance.new("ReflectionMetadata")
-        assert(root.Name=="Instance" and root.Archivable)
-        local function make(suffix,parent)
-            local class="ReflectionMetadata"..suffix
-            local child=Instance.new(class,parent)
-            assert(child.ClassName==class and child.Name=="Instance" and child.Parent==parent,class)
-            child.Name=suffix
-            return child
+        for _,class in {"ReflectionMetadataItem","ReflectionMetadata","ReflectionMetadataClass",
+            "ReflectionMetadataEnumItem","ReflectionMetadataMember","StudioAttachment","StudioCallout",
+            "Breakpoint","DebuggerBreakpoint","Annotation","WorkspaceAnnotation"} do
+            local ok,err=pcall(Instance.new,class)
+            assert(not ok and err:find('Unable to create an Instance of type "'..class..'"',1,true),class)
         end
-        local class=make("Class",make("Classes",root))
-        local enum=make("Enum",make("Enums",root))
-        local item=make("EnumItem",enum)
-        for _,group in {"Properties","Callbacks","Events","Functions","YieldFunctions"} do
-            local member=make("Member",make(group,class))
-            assert(member:IsA("ReflectionMetadataItem") and member.PropertyOrder==5000)
-            member.PropertyOrder=11
-        end
-        assert(class.ExplorerOrder==2147483647 and class.Insertable and class.PreferredParent=="")
-        assert(enum.Browsable and item.Browsable and not item.Deprecated)
-        class.PreferredParent="Workspace"
-        item.Deprecated=true
-        local copy=root:Clone()
-        assert(copy.Classes.Class.PreferredParent=="Workspace")
-        assert(copy.Classes.Class.Callbacks.Member.PropertyOrder==11)
-        assert(copy.Enums.Enum.EnumItem.Deprecated)
-        copy.Enums.Enum.EnumItem:ResetPropertyToDefault("Parent")
-        assert(copy.Enums.Enum:FindFirstChild("EnumItem")==nil and item.Parent==enum)
-        class:ResetPropertyToDefault("PreferredParent")
-        item:ResetPropertyToDefault("Deprecated")
-        class.Callbacks.Member:ResetPropertyToDefault("PropertyOrder")
-        assert(class.PreferredParent=="" and not item.Deprecated)
-        assert(class.Callbacks.Member.PropertyOrder==5000 and class.Events.Member.PropertyOrder==11)
-        assert(copy.Classes.Class.Callbacks.Member.PropertyOrder==11)
-    "#).exec().unwrap();
-}
-
-#[test]
-fn studio_records_clone_and_reset_without_live_editor_state() {
-    let (lua, _world, _, _) = setup();
-    lua.load(r#"
         local group=Instance.new("Folder")
-        local pin=Instance.new("StudioAttachment",group)
-        local callout=Instance.new("StudioCallout",group)
-        local point=Instance.new("Breakpoint",group)
         local watch=Instance.new("DebuggerWatch",group)
-        assert(not pin.AutoHideParent and not pin.IsArrowVisible)
-        assert(pin.Offset==Vector2.zero and pin.SourceAnchorPoint==Vector2.zero and pin.TargetAnchorPoint==Vector2.zero)
-        assert(callout.AnchorPoint==Vector2.new(0.5,0) and callout.IsArrowVisible and not callout.IsNextVisible)
-        assert(point.Enabled and point.Valid and not point.Verified and point.Line==0)
-        assert(not pcall(function() point.Line=7 end))
-        assert(watch.Expression=="" and point.Condition=="")
-        pin.Offset=Vector2.new(2,3)
-        callout.Text="Preview"
-        point.Condition="x > 0"
+        assert(watch.Expression=="")
         watch.Expression="x"
         local copy=group:Clone()
-        for _,case in {{pin,"Offset"},{callout,"Text"},{point,"Condition"},{watch,"Expression"}} do
-            local obj,key=table.unpack(case)
-            assert(obj:IsPropertyModified(key),key)
-            obj:ResetPropertyToDefault(key)
-            assert(not obj:IsPropertyModified(key),key)
-        end
-        assert(copy.StudioAttachment.Offset==Vector2.new(2,3) and copy.StudioCallout.Text=="Preview")
-        assert(copy.Breakpoint.Condition=="x > 0" and copy.DebuggerWatch.Expression=="x")
-        assert(not pcall(Instance.new,"DebuggerBreakpoint"))
+        assert(watch:IsPropertyModified("Expression"))
+        watch:ResetPropertyToDefault("Expression")
+        assert(not watch:IsPropertyModified("Expression") and watch.Expression=="")
+        assert(copy.DebuggerWatch.Expression=="x")
     "#).exec().unwrap();
 }
 

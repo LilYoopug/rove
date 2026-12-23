@@ -44,6 +44,77 @@ impl Catalog {
     }
 }
 static CATALOG: OnceLock<Catalog> = OnceLock::new();
+
+/// Classes a real 0.751 client's Instance.new makes for an executor thread
+/// (identity 8) although the pinned 745 catalog, measured from a game script
+/// on a server, refuses them (read on a real 0.751 client, 23 Dec 2026).
+/// Sorted for binary search.
+pub(super) const ENGINE_THREAD_CREATABLE: &[&str] = &[
+    "CSGDictionaryService",
+    "CustomLog",
+    "FlyweightService",
+    "HeightmapImporterService",
+    "MemoryStoreService",
+    "NonReplicatedCSGDictionaryService",
+    "ProximityPromptService",
+    "RealtimeMedia",
+    "TestService",
+    "VirtualInputManager",
+];
+
+/// The fresh, unparented instance Instance.new makes of an
+/// ENGINE_THREAD_CREATABLE class: Name is the class name (CustomLog's is
+/// empty) and the properties read what a real 0.751 client's fresh instance
+/// read (23 Dec 2026). A service made this way is a plain instance, not the
+/// DataModel's service.
+pub(super) fn engine_thread_record(name: &str) -> Option<&'static Value> {
+    static RECORDS: OnceLock<HashMap<&'static str, Value>> = OnceLock::new();
+    RECORDS
+        .get_or_init(|| {
+            ENGINE_THREAD_CREATABLE
+                .iter()
+                .map(|&class| {
+                    let mut record = serde_json::json!({
+                        "name": if class == "CustomLog" { "" } else { class },
+                        "creatable": true,
+                        "properties": {"archivable":{"value":true,"writable":true}}
+                    });
+                    if let Some(reflected) = super::super::reflection::class(class) {
+                        for property in reflected.properties() {
+                            if let Some(value) = property.default_value() {
+                                record["properties"][property.name] = serde_json::json!({
+                                    "value":value,"writable":!property.read_only()
+                                });
+                            }
+                        }
+                    }
+                    // Members the compact schema has no default for.
+                    let extra: &[(&str, Value, bool)] = match class {
+                        "TestService" => &[
+                            ("Enabled", Value::Bool(false), false),
+                            ("ErrorCount", Value::from(0), false),
+                            ("Is30FpsThrottleEnabled", Value::Bool(true), false),
+                            ("TestCount", Value::from(0), false),
+                            ("WarnCount", Value::from(0), false),
+                        ],
+                        "RealtimeMedia" => &[
+                            ("AudioInputActive", Value::Bool(false), false),
+                            ("IsConnected", Value::Bool(false), false),
+                            ("IsConnectionWeak", Value::Bool(false), false),
+                        ],
+                        _ => &[],
+                    };
+                    for (key, value, writable) in extra {
+                        record["properties"][*key] =
+                            serde_json::json!({"value":value,"writable":writable});
+                    }
+                    (class, record)
+                })
+                .collect()
+        })
+        .get(name)
+}
+
 pub(super) fn class(name: &str) -> Option<&'static Value> {
     // The old catalog measured these from an ordinary script and only
     // recorded the required capability. Keep that gate and populate the

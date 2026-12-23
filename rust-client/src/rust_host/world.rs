@@ -8773,13 +8773,11 @@ fn constructor_class(class: &str) -> Option<&'static Json> {
     constructor_catalog::class(class)
 }
 
-fn constructor_creatable(class: &str, description: &Json) -> bool {
-    // The 745 catalog has measured names and defaults for the concrete
-    // metadata nodes but marks the entire family non-creatable. The 751
-    // schema distinguishes these from the abstract ReflectionMetadataItem.
+fn constructor_creatable(_class: &str, description: &Json) -> bool {
+    // The 745 catalog marks the whole ReflectionMetadata family
+    // non-creatable, and a real 0.751 client refuses each of them too (read
+    // on a real 0.751 client, 23 Dec 2026).
     description.get("creatable").and_then(Json::as_bool) == Some(true)
-        || (class.starts_with("ReflectionMetadata")
-            && super::reflection::class(class).is_some_and(|c| c.creatable() && !c.is_service()))
 }
 
 /// The Name a new instance of `class` gets on Roblox ("Blur" for BlurEffect,
@@ -8965,6 +8963,46 @@ pub(crate) fn create_animation_graph(
 /// The constructor description for `class`, or Instance.new's error for a
 /// class this thread cannot create (Roblox's wording; scripts compare it).
 fn creatable_description(lua: &Lua, class: &str) -> mlua::Result<&'static Json> {
+    // A real 0.751 client refuses these even to an executor thread at
+    // identity 8 (read on a real 0.751 client, 23 Dec 2026), so no game script
+    // makes them either: the Studio-only reflection metadata, annotation and
+    // debugger records. Sorted for binary search.
+    const CLIENT_REFUSED: &[&str] = &[
+        "Annotation",
+        "Breakpoint",
+        "ReflectionMetadata",
+        "ReflectionMetadataCallbacks",
+        "ReflectionMetadataClass",
+        "ReflectionMetadataClasses",
+        "ReflectionMetadataEnum",
+        "ReflectionMetadataEnumItem",
+        "ReflectionMetadataEnums",
+        "ReflectionMetadataEvents",
+        "ReflectionMetadataFunctions",
+        "ReflectionMetadataMember",
+        "ReflectionMetadataProperties",
+        "ReflectionMetadataYieldFunctions",
+        "StudioAttachment",
+        "StudioCallout",
+        "WorkspaceAnnotation",
+    ];
+    if CLIENT_REFUSED.binary_search(&class).is_ok() {
+        return Err(mlua::Error::RuntimeError(format!("Unable to create an Instance of type \"{class}\"")));
+    }
+    // A real 0.751 client makes these for an executor thread (identity 8; read
+    // 23 Dec 2026), while a server refused them to a game script (the 745
+    // catalog: "Unable to create" for the services, "lacking capability
+    // InternalTest" for CustomLog and RealtimeMedia). Which capability the
+    // engine checks is unmeasured, so only the threads that hold every
+    // capability (7 and 8, as InternalTest) get them; others keep the
+    // server-measured refusal below.
+    if constructor_catalog::ENGINE_THREAD_CREATABLE.binary_search(&class).is_ok()
+        && super::scheduler::has_capability(lua, "InternalTest")
+    {
+        if let Some(record) = constructor_catalog::engine_thread_record(class) {
+            return Ok(record);
+        }
+    }
     if class == "Player" && !super::scheduler::has_capability(lua, "WritePlayer") {
         return Err(mlua::Error::RuntimeError(
             "The current thread cannot create 'Player' (lacking capability WritePlayer)".into(),
@@ -9703,7 +9741,15 @@ fn ensure_client_service_ranked(lua: &Lua, ctx: &WorldRef, class: &str, rank: bo
         // the local node the engine fires events on. Plain containers that
         // the server replicates (StarterPlayer and friends) are the server's
         // instance on a real client, so prefer that over a local copy.
-        let local = candidates.iter().find(|id| world.nodes.server_owned(id) == Some(false));
+        // Only a local node under the DataModel is the service: Instance.new
+        // of a service class (TestService, ProximityPromptService...) makes a
+        // plain unparented instance on a real 0.751 client, which GetService
+        // does not hand out.
+        let local = candidates.iter().find(|id| {
+            world.nodes.server_owned(id) == Some(false)
+                && game_id.is_some()
+                && world.nodes.parent(id).flatten() == game_id
+        });
         let replicated = candidates.iter().find(|id| {
             world.nodes.server_owned(id) == Some(true)
                 && game_id.is_some()
@@ -13715,7 +13761,10 @@ fn find_service_member(lua: &Lua, this: &InstanceHandle, name: String) -> mlua::
                 let id_str: &str = id.as_ref();
                 (world.nodes.class_name(id_str) == Some(name.as_str())
                     && world.nodes.server_owned(id_str) == Some(false)
-                    && world.nodes.is_live(id_str))
+                    && world.nodes.is_live(id_str)
+                    // An Instance.new'd service class is no service.
+                    && game_id.is_some()
+                    && world.nodes.parent(id_str).flatten() == game_id)
                 .then(|| id_str.to_owned())
             })
         } else {
