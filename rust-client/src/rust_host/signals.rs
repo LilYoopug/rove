@@ -1438,6 +1438,9 @@ pub fn fire(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, args: MultiValue) ->
     // counts too) and warns once.
     let depth = scheduler::current_depth(lua) + 1;
     let mut warned = false;
+    // Immediate places run these at the safe point after the API call that
+    // fired them returns (see immediate_signals); fire itself never runs Lua.
+    let immediate = super::immediate_signals::wants_immediate(lua, ctx, key);
     for delivery in deliveries {
         match delivery {
             Delivery::Callback(callback, creator_thread, gate, parallel) => {
@@ -1463,11 +1466,16 @@ pub fn fire(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, args: MultiValue) ->
                 )?;
                 if parallel {
                     scheduler::start_parallel(lua, &thread)?;
+                } else if immediate {
+                    super::immediate_signals::push(lua, thread);
                 }
             }
             Delivery::Waiter(thread) => {
                 if scheduler::is_waiting(lua, &thread) {
-                    scheduler::resume(lua, thread, args.clone())?;
+                    scheduler::resume(lua, thread.clone(), args.clone())?;
+                    if immediate {
+                        super::immediate_signals::push(lua, thread);
+                    }
                 }
             }
         }
@@ -2288,6 +2296,7 @@ pub fn install(lua: &Lua, _ctx: &WorldRef) -> Result<()> {
         lua.exec_raw_lua(|raw| raw.prepare_userdata::<ConnectionHandle>())?;
         lua.set_app_data(Rc::new(RefCell::new(SignalHub::new())));
     }
+    super::immediate_signals::install(lua);
     let globals = lua.globals();
     let fire = lua.create_function(|lua, args: MultiValue| firesignal(lua, args))?;
     globals.set("firesignal", normalize_executor_lua_errors(lua, fire)?)?;

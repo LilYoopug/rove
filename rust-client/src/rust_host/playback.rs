@@ -611,7 +611,7 @@ impl UserData for TweenHandle {
             let s = this.state.borrow();
             super::signals::signal(lua, &s.world, &s.id, &format!("property:{key}"))
         });
-        m.add_method("Play", |lua, this, ()| {
+        m.add_method("Play", |lua, this, ()| super::immediate_signals::api_call(lua, || {
             if this.state.borrow().cancel_on_play {
                 let mut s = this.state.borrow_mut();
                 if s.state != 5 {
@@ -674,7 +674,7 @@ impl UserData for TweenHandle {
             drain_retired_signals(lua);
             let state = if s.elapsed < s.info.delay { 1 } else { 2 };
             set_tween_state(lua, &mut s, state)
-        });
+        }));
         // Roblox (checked): Destroy on a tween doesn't stop it; a later Play
         // still runs. Retire listeners independently of the playback clock.
         m.add_meta_method(MetaMethod::ToString, |_, this, ()| Ok(this.name()));
@@ -686,7 +686,7 @@ impl UserData for TweenHandle {
         m.add_method("IsDescendantOf", |_, _, _: Value| Ok(false));
         m.add_method("FindFirstChild", |_, _, _: MultiValue| Ok(Value::Nil));
         m.add_method("GetChildren", |lua, _, ()| lua.create_table());
-        m.add_method("Pause", |lua, this, ()| {
+        m.add_method("Pause", |lua, this, ()| super::immediate_signals::api_call(lua, || {
             let mut s = this.state.borrow_mut();
             if s.state == 2 {
                 set_tween_state(lua, &mut s, 3)?;
@@ -696,8 +696,8 @@ impl UserData for TweenHandle {
                 }
             }
             Ok(())
-        });
-        m.add_method("Cancel", |lua, this, ()| {
+        }));
+        m.add_method("Cancel", |lua, this, ()| super::immediate_signals::api_call(lua, || {
             let cancelled = {
                 let mut s = this.state.borrow_mut();
                 if s.state != 0 && s.state != 5 {
@@ -717,7 +717,7 @@ impl UserData for TweenHandle {
                 drain_retired_signals(lua);
             }
             Ok(())
-        });
+        }));
     }
 }
 fn set_tween_state(lua: &Lua, s: &mut TweenState, state: i32) -> mlua::Result<()> {
@@ -3520,7 +3520,7 @@ impl UserData for TrackHandle {
         });
         m.add_method(
             "Play",
-            |lua, s, (fade, weight, speed): (Option<f64>, Option<f64>, Option<f64>)| {
+            |lua, s, (fade, weight, speed): (Option<f64>, Option<f64>, Option<f64>)| super::immediate_signals::api_call(lua, || {
                 let mut t = s.state.borrow_mut();
                 if t.destroyed || !t.world.borrow().nodes.is_live(&t.animator) {
                     return Ok(());
@@ -3617,12 +3617,12 @@ impl UserData for TrackHandle {
                     )?;
                 }
                 Ok(())
-            },
+            }),
         );
         // AnimationTrack is an Instance: Animate destroys the tracks it
         // replaces. Destroying stops the track at once.
         m.add_method("Destroy", destroy_track);
-        m.add_method("Stop", |lua, s, fade: Option<f64>| stop_track(lua, s, fade));
+        m.add_method("Stop", |lua, s, fade: Option<f64>| super::immediate_signals::api_call(lua, || stop_track(lua, s, fade)));
         // The Instance side of AnimationTrack. A track has no parent and no
         // children; attributes survive replacement of its weakly cached handle.
         m.add_meta_method(MetaMethod::ToString, |_, s, ()| Ok(s.state.borrow().name.clone()));
@@ -3647,7 +3647,7 @@ impl UserData for TrackHandle {
         m.add_method("IsAncestorOf", |_, _, _: MultiValue| Ok(false));
         m.add_method("ClearAllChildren", |_, _, ()| Ok(()));
         playback_attribute_methods!(m);
-        m.add_method("AdjustSpeed", |lua, s, speed: Option<f64>| {
+        m.add_method("AdjustSpeed", |lua, s, speed: Option<f64>| super::immediate_signals::api_call(lua, || {
             let speed = speed.unwrap_or(1.);
             if !speed.is_finite() || speed.abs() > 1e6 {
                 return Err(err("animation speed is out of range"));
@@ -3663,10 +3663,10 @@ impl UserData for TrackHandle {
                 animation_replication::send(&snapshot, CombinedUpdate::speed(&snapshot, speed))?;
             }
             Ok(())
-        });
+        }));
         m.add_method(
             "AdjustWeight",
-            |lua, s, (weight, fade): (Option<f64>, Option<f64>)| {
+            |lua, s, (weight, fade): (Option<f64>, Option<f64>)| super::immediate_signals::api_call(lua, || {
                 let weight = weight.unwrap_or(1.);
                 if !weight.is_finite() || weight < 0. || weight > 1e6 {
                     return Err(err("animation weight must be finite and nonnegative"));
@@ -3704,7 +3704,7 @@ impl UserData for TrackHandle {
                     )?;
                 }
                 Ok(())
-            },
+            }),
         );
         m.add_method("GetMarkerReachedSignal", |lua, s, name: String| {
             if name.len() > 1024 {

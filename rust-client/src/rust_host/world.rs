@@ -11552,9 +11552,13 @@ impl UserData for InstanceHandle {
                         };
                         #[cfg(test)]
                         note_dispatch(&ctx2, &id, &method_name);
-                        let result = method(lua, &ctx2, &id, args);
-                        compact_node_if_needed(&ctx2, &id);
-                        result
+                        // A safe point: Immediate handlers this call fired
+                        // run once it has returned, before Lua continues.
+                        super::immediate_signals::api_call(lua, || {
+                            let result = method(lua, &ctx2, &id, args);
+                            compact_node_if_needed(&ctx2, &id);
+                            result
+                        })
                     })?;
                     // Named like Roblox's own member functions.
                     super::closures::set_cname(lua, &f, raw_key)?;
@@ -11772,7 +11776,7 @@ impl UserData for InstanceHandle {
         // Collection callbacks can inspect or update this very instance.
         methods.add_meta_method(
             MetaMethod::NewIndex,
-            |lua, this, (raw_key, value): (mlua::LuaString, Value)| {
+            |lua, this, (raw_key, value): (mlua::LuaString, Value)| super::immediate_signals::api_call(lua, || {
                 let raw_key = raw_key.to_str()?;
                 let raw_key: &str = &raw_key;
                 // As __index: the name ends at its first NUL, with a warning.
@@ -11874,7 +11878,7 @@ impl UserData for InstanceHandle {
                 }
                 let json = super::values::to_json(lua, &value)?;
                 set_property(lua, &ctx, &this.id, key, json)
-            },
+            }),
         );
         methods.add_meta_method(MetaMethod::ToString, |lua, this, ()| {
             let ctx = this.ctx()?;
@@ -12159,15 +12163,15 @@ impl UserData for InstanceHandle {
                 .clone();
             Ok(is_inside(&ctx, &descendant, &this.id))
         });
-        methods.add_method("Destroy", |lua, this, ()| {
+        methods.add_method("Destroy", |lua, this, ()| super::immediate_signals::api_call(lua, || {
             let ctx = this.ctx()?;
             require_serial(lua, &ctx, "Destroy")?;
             if let Some(message) = locked_instance_error(&ctx, &this.id, LockedAction::Destroy) {
                 return Err(mlua::Error::RuntimeError(message));
             }
             destroy_instance(lua, &ctx, &this.id)
-        });
-        methods.add_method("ClearAllChildren", |lua, this, ()| {
+        }));
+        methods.add_method("ClearAllChildren", |lua, this, ()| super::immediate_signals::api_call(lua, || {
             let ctx = this.ctx()?;
             require_serial(lua, &ctx, "ClearAllChildren")?;
             // Roblox (checked): last child first, stopping at the first one
@@ -12180,7 +12184,7 @@ impl UserData for InstanceHandle {
                 destroy_instance(lua, &ctx, &child)?;
             }
             Ok(())
-        });
+        }));
         methods.add_method("Clone", |lua, this, ()| {
             let ctx = this.ctx()?;
             require_serial(lua, &ctx, "Clone")?;
@@ -12193,7 +12197,7 @@ impl UserData for InstanceHandle {
             }
             clone_instance(lua, &ctx, &this.id)
         });
-        methods.add_method("Remove", |lua, this, args: MultiValue| {
+        methods.add_method("Remove", |lua, this, args: MultiValue| super::immediate_signals::api_call(lua, || {
             let ctx = this.ctx()?;
             require_serial(lua, &ctx, "Remove")?;
             // A class's own Remove (Selection:Remove(list)) is that method.
@@ -12212,7 +12216,7 @@ impl UserData for InstanceHandle {
             }
             set_property(lua, &ctx, &this.id, "Parent", Json::Null)?;
             Ok(MultiValue::new())
-        });
+        }));
         methods.add_method("IsA", |lua, this, class: RString| {
             let class = class.text(lua, 1)?;
             Ok(is_a(&this.ctx()?, &this.id, &class))
@@ -12345,7 +12349,7 @@ impl UserData for InstanceHandle {
         });
         methods.add_method(
             "SetAttribute",
-            |lua, this, (name, value): (RString, Value)| {
+            |lua, this, (name, value): (RString, Value)| super::immediate_signals::api_call(lua, || {
                 require_serial(lua, &this.ctx()?, "SetAttribute")?;
                 let name = name.text(lua, 1)?;
                 let Some((value, json)) = checked_attribute(lua, &name, value)? else {
@@ -12399,7 +12403,7 @@ impl UserData for InstanceHandle {
                     fire_attribute_changed(lua, &ctx, &this.id, &name)?;
                 }
                 Ok(())
-            },
+            }),
         );
     }
 }
@@ -13047,7 +13051,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
                 None
             };
             require_serial(lua, &ctx, "Instance.new")?;
-            create_instance(lua, &ctx, &class, parent_id.as_deref())
+            super::immediate_signals::api_call(lua, || create_instance(lua, &ctx, &class, parent_id.as_deref()))
         })?,
     )?;
     // Instance.fromExisting(instance): a copy of the instance's properties,

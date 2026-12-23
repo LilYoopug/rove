@@ -1409,21 +1409,26 @@ pub(super) fn flush_queued_client_events(lua: &Lua, ctx: &WorldRef, id: &str) ->
     let Some((events, _)) = state.borrow_mut().queued_events.remove(id) else { return Ok(()) };
     let outer = state.borrow_mut().flushing.replace(id.to_owned());
     let mut result = Ok(());
-    for arguments in events {
-        match fire_client_event_inner(lua, ctx, id, &arguments) {
-            Ok(()) => {}
-            Err(EventDeliveryError::Runtime(error)) => {
-                result = Err(error);
-                break;
-            }
-            Err(EventDeliveryError::Payload { index, failure }) => {
-                let message = remote_argument_diagnostic(
-                    "server-to-client", "RemoteEvent.OnClientEvent", index, &failure,
-                );
-                record_remote_diagnostic(lua, &message);
+    // Held events reach the new connection from the next resumption, never
+    // inside Connect, even in an Immediate place: Jailbreak's Postie kicks a
+    // client that answers before the game sets its callback (539f1715).
+    super::immediate_signals::deferred_scope(lua, || {
+        for arguments in events {
+            match fire_client_event_inner(lua, ctx, id, &arguments) {
+                Ok(()) => {}
+                Err(EventDeliveryError::Runtime(error)) => {
+                    result = Err(error);
+                    break;
+                }
+                Err(EventDeliveryError::Payload { index, failure }) => {
+                    let message = remote_argument_diagnostic(
+                        "server-to-client", "RemoteEvent.OnClientEvent", index, &failure,
+                    );
+                    record_remote_diagnostic(lua, &message);
+                }
             }
         }
-    }
+    });
     state.borrow_mut().flushing = outer;
     result
 }
