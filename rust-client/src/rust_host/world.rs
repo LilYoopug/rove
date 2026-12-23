@@ -6010,19 +6010,21 @@ fn read_entry_property(
     if key == "Anchored" && class_name == "Terrain" {
         return Ok(json!(true));
     }
-    // A client's Camera.NearPlaneZ reports the renderer's near clipping
-    // plane, 0.1 studs ahead of the lens (read -0.1 on a real 0.751
-    // client, 23 Dec 2026). The -0.5 of the API dump and of Instance.new
-    // defaults was measured without a renderer (Studio dump, Roblox
-    // server). The member is read-only, never replicated and has no
-    // per-instance state, so every Camera on a client answers the same; only
-    // an imported world state (never a live server) can carry its own value.
+    // Camera.NearPlaneZ reports the renderer's near clipping plane for the
+    // camera the client renders the world with: workspace.CurrentCamera
+    // reads -0.1, 0.1 studs ahead of the lens, while every other camera
+    // (a ViewportFrame's camera, a spare Instance.new("Camera")) keeps the
+    // engine's -0.5 (read on a real 0.751 client, 23 Dec 2026: CurrentCamera
+    // -0.1, a ViewportFrame's ViewportCamera -0.5; Instance.new on a server
+    // -0.5). The member is read-only and never replicated; only an imported
+    // world state (never a live server) can carry its own value.
     if key == "NearPlaneZ" && class_is_a(class_name, "Camera") {
         let (set, held) = stored_parts(world, id, key);
         if let Some(value) = set.or(held).filter(|v| v.as_f64().is_some_and(f64::is_finite)) {
             return Ok(value);
         }
-        return Ok(json!(CLIENT_NEAR_PLANE_Z));
+        let current = is_current_camera(world, id);
+        return Ok(json!(if current { CLIENT_NEAR_PLANE_Z } else { CAMERA_NEAR_PLANE_Z }));
     }
     // AnimationConstraint exposes the old Motor6D read API as live views,
     // never cached copies: attachments may move, change frame or disappear.
@@ -6067,22 +6069,14 @@ fn read_entry_property(
         return Ok(humanoid_leg(world, id, key, entry).map_or(Json::Null, |part| json!({"$ref": part})));
     }
     // Humanoid.RootPart is not replicated: Roblox derives it from the
-    // character's HumanoidRootPart.
+    // humanoid's model (see humanoid_root_part).
     if key == "RootPart" && class_name == "Humanoid" {
         let stored = entry
             .full_node()
             .and_then(|node| node.local_overrides.get(key).cloned().or_else(|| node.properties.get(key).cloned()))
             .or_else(|| entry.projected().and_then(|p| p.property(key).ok().flatten()));
         if stored.as_ref().is_none_or(|v| v.is_null()) {
-            let root = world
-                .nodes
-                .parent(id)
-                .flatten()
-                .and_then(|model| world.nodes.child_named(&model, "HumanoidRootPart", &world.node_order))
-                .filter(|part| {
-                    world.nodes.is_live(part)
-                        && world.nodes.class_name(part).is_some_and(|c| class_is_a(c, "BasePart"))
-                });
+            let root = humanoid_root_part(world, id, entry);
             return Ok(root.map_or(Json::Null, |part| json!({"$ref": part})));
         }
     }
@@ -6502,25 +6496,63 @@ fn font_enum_from_face(face: &Json) -> Option<Json> {
 /// Camera.NearPlaneZ on a client (see get_property_from_entry), as the
 /// float32 the engine stores.
 pub(super) const CLIENT_NEAR_PLANE_Z: f64 = -0.1_f32 as f64;
+/// Camera.NearPlaneZ of a camera the client does not render with.
+pub(super) const CAMERA_NEAR_PLANE_Z: f64 = -0.5;
+
+/// Whether `id` is workspace.CurrentCamera, the camera the client renders
+/// the world with. The client's camera is normally a local override even
+/// on a received Workspace, so the local value is read first.
+pub(crate) fn is_current_camera(world: &World, id: &str) -> bool {
+    let Some(workspace) = world.services.get("Workspace") else { return false };
+    if let Some(value) = local_fields(world, workspace).and_then(|d| d.get("CurrentCamera")) {
+        return value.get("$ref").and_then(Json::as_str) == Some(id);
+    }
+    get_property_from_world(world, workspace, "CurrentCamera")
+        .is_ok_and(|v| v.get("$ref").and_then(Json::as_str) == Some(id))
+}
+
+fn humanoid_is_r15(world: &World, id: &str, entry: &world_nodes::NodeEntry) -> bool {
+    let rig = get_property_from_entry(world, id, "RigType", entry).ok();
+    rig.as_ref().is_some_and(|rig| {
+        rig.as_i64().or_else(|| rig["$enum"]["value"].as_i64()) == Some(1)
+            || rig["$enum"]["name"].as_str() == Some("R15")
+            || rig.as_str() == Some("R15")
+    })
+}
+
+/// The live BasePart child of the humanoid's model with the given name.
+fn humanoid_model_part(world: &World, id: &str, name: &str) -> Option<String> {
+    let model = world.nodes.parent(id).flatten()?;
+    world.nodes.child_named(&model, name, &world.node_order).filter(|part| {
+        world.nodes.is_live(part) && world.nodes.class_name(part).is_some_and(|c| class_is_a(c, "BasePart"))
+    })
+}
 
 /// The leg part Humanoid.LeftLeg/RightLeg names: the upper leg on R15 and
 /// "Left Leg"/"Right Leg" on R6, a BasePart child of the humanoid's model.
 fn humanoid_leg(world: &World, id: &str, key: &str, entry: &world_nodes::NodeEntry) -> Option<String> {
-    let rig = get_property_from_entry(world, id, "RigType", entry).ok();
-    let r15 = rig.as_ref().is_some_and(|rig| {
-        rig.as_i64().or_else(|| rig["$enum"]["value"].as_i64()) == Some(1)
-            || rig["$enum"]["name"].as_str() == Some("R15")
-            || rig.as_str() == Some("R15")
-    });
-    let name = match (key, r15) {
+    let name = match (key, humanoid_is_r15(world, id, entry)) {
         ("LeftLeg", true) => "LeftUpperLeg",
         ("RightLeg", true) => "RightUpperLeg",
         ("LeftLeg", false) => "Left Leg",
         _ => "Right Leg",
     };
-    let model = world.nodes.parent(id).flatten()?;
-    world.nodes.child_named(&model, name, &world.node_order).filter(|part| {
-        world.nodes.is_live(part) && world.nodes.class_name(part).is_some_and(|c| class_is_a(c, "BasePart"))
+    humanoid_model_part(world, id, name)
+}
+
+/// Humanoid.RootPart (and its deprecated name Torso): the model's
+/// HumanoidRootPart, else the rig's torso, UpperTorso on R15 and Torso on
+/// R6. The 0.751 getter (sub_10311AD08) returns the cached root slot
+/// (BodyPartR15.RootPart) and falls back to the cached UpperTorso slot on
+/// R15, or the R6 root and Torso slots. A real 0.751 client read UpperTorso
+/// for an R15 display mannequin without a HumanoidRootPart (Brookhaven,
+/// 23 Dec 2026). The slots are taken here to be the model's children of
+/// those names, as Roblox's older Humanoid did (HumanoidRootPart, else
+/// Torso); the slot writers were not traced.
+fn humanoid_root_part(world: &World, id: &str, entry: &world_nodes::NodeEntry) -> Option<String> {
+    humanoid_model_part(world, id, "HumanoidRootPart").or_else(|| {
+        let torso = if humanoid_is_r15(world, id, entry) { "UpperTorso" } else { "Torso" };
+        humanoid_model_part(world, id, torso)
     })
 }
 

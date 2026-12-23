@@ -3201,7 +3201,15 @@ mod wave9_teleport_mover_tests {
             local char = lp.Character
             local hum = char.Humanoid
 
-            assert(hum.FloorMaterial == Enum.Material.Plastic)
+            -- RootPart is the Torso (no HumanoidRootPart), and the floor is
+            -- probed under it: stand it on a plastic floor at its bottom face.
+            assert(hum.RootPart == char.Torso)
+            local floor = Instance.new("Part")
+            floor.Anchored = true
+            floor.Size = Vector3.new(50, 1, 50)
+            floor.CFrame = CFrame.new(char.Torso.Position - Vector3.new(0, 1.5, 0))
+            floor.Parent = workspace
+            assert(hum.FloorMaterial == Enum.Material.Plastic, tostring(hum.FloorMaterial))
             hum:ChangeState(Enum.HumanoidStateType.Flying)
             assert(hum.FloorMaterial == Enum.Material.Air)
             hum:ChangeState(Enum.HumanoidStateType.Running)

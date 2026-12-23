@@ -990,7 +990,8 @@ fn set_lens(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, value: Value) -> mlu
 }
 
 /// An explicit subject can belong to another player. Automatic selection
-/// only follows the current local character, including during streaming.
+/// only follows the current local character, including during streaming,
+/// and only on workspace.CurrentCamera.
 fn camera_subject(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Option<Value>> {
     if !world::is_a(ctx, id, "Camera") {
         return Ok(None);
@@ -1002,6 +1003,12 @@ fn camera_subject(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Option<Va
                 return world::instance(lua, ctx, target).map(Some);
             }
         }
+    }
+    // Only the client's own camera (workspace.CurrentCamera) follows the
+    // local character; any other camera, such as a ViewportFrame's, reads
+    // nil until a script sets it (read on a real 0.751 client, 23 Dec 2026).
+    if !world::is_current_camera(&w, id) {
+        return Ok(Some(Value::Nil));
     }
     // Player.Character already resolves a missing reference by name, but
     // respects an explicit nil. A second name lookup would undo a despawn.

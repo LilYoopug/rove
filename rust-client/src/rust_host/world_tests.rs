@@ -7305,8 +7305,9 @@ fn received_capabilities_and_joints_service_read_like_a_real_client() -> mlua::R
 
 /// Humanoid.LeftLeg/RightLeg name the rig's legs: the upper legs of an R15
 /// character (read on a real 0.751 client, 23 Dec 2026) and "Left Leg"/
-/// "Right Leg" of an R6 one. A client camera's near plane sits 0.1 studs
-/// ahead of the lens, and screen rays start on it.
+/// "Right Leg" of an R6 one. RootPart falls back to the rig's torso without
+/// a HumanoidRootPart. The client's CurrentCamera near plane sits 0.1 studs
+/// ahead of the lens, other cameras' 0.5, and screen rays start on it.
 #[test]
 fn humanoid_legs_and_client_camera_near_plane_match_a_real_client() -> mlua::Result<()> {
     let r15 = json!({"$enum":{"type":"HumanoidRigType","value":1}});
@@ -7325,6 +7326,12 @@ fn humanoid_legs_and_client_camera_near_plane_match_a_real_client() -> mlua::Res
         {"id":"bll","class_name":"Part","name":"Left Leg","parent":"b","properties":{},"server_owned":true},
         {"id":"brl","class_name":"Part","name":"Right Leg","parent":"b","properties":{},"server_owned":true},
         part("bfake", "LeftUpperLeg", "b"),
+        {"id":"m","class_name":"Model","name":"Mannequin","parent":"ws","properties":{},"server_owned":true},
+        {"id":"mh","class_name":"Humanoid","name":"Humanoid","parent":"m","properties":{"RigType":r15},"server_owned":true},
+        part("mlt", "LowerTorso", "m"), part("mut", "UpperTorso", "m"), part("mtorso", "Torso", "m"),
+        {"id":"r6","class_name":"Model","name":"R6","parent":"ws","properties":{},"server_owned":true},
+        {"id":"r6h","class_name":"Humanoid","name":"Humanoid","parent":"r6","properties":{"RigType":r6},"server_owned":true},
+        part("r6t", "Torso", "r6"), part("r6ut", "UpperTorso", "r6"),
         {"id":"cam","class_name":"Camera","name":"Camera","parent":"ws","properties":{
             "CFrame":{"$cframe":{"position":[0,5,0],"rotation":[1,0,0,0,1,0,0,0,1]}}},"server_owned":true,
             "received_creation_complete":true}
@@ -7340,6 +7347,20 @@ fn humanoid_legs_and_client_camera_near_plane_match_a_real_client() -> mlua::Res
         assert(a.RightLeg == workspace.A.RightUpperLeg, tostring(a.RightLeg))
         assert(a.Torso == workspace.A.HumanoidRootPart and a.RootPart == a.Torso)
         assert(b.LeftLeg == workspace.B["Left Leg"] and b.RightLeg == workspace.B["Right Leg"])
+        -- Without a HumanoidRootPart the root is the rig's torso: UpperTorso
+        -- on R15 (a real client's Brookhaven mannequin), Torso on R6.
+        local m, r6 = workspace.Mannequin, workspace.R6
+        assert(m.Humanoid.RootPart == m.UpperTorso, tostring(m.Humanoid.RootPart))
+        assert(m.Humanoid.Torso == m.UpperTorso)
+        assert(r6.Humanoid.RootPart == r6.Torso and r6.Humanoid.Torso == r6.Torso)
+        local hrp = Instance.new("Part")
+        hrp.Name = "HumanoidRootPart"
+        hrp.Parent = m
+        assert(m.Humanoid.RootPart == hrp)
+        hrp:Destroy()
+        m.UpperTorso:Destroy()
+        assert(m.Humanoid.RootPart == nil, tostring(m.Humanoid.RootPart))
+        assert(Instance.new("Humanoid").RootPart == nil)
         assert(Instance.new("Humanoid").LeftLeg == nil)
         workspace.A.RightUpperLeg:Destroy()
         assert(a.RightLeg == nil)
@@ -7348,13 +7369,29 @@ fn humanoid_legs_and_client_camera_near_plane_match_a_real_client() -> mlua::Res
 
         local near = -0.10000000149011612
         local cam = workspace.Camera
+        workspace.CurrentCamera = cam
         assert(cam.NearPlaneZ == near, tostring(cam.NearPlaneZ))
-        assert(Instance.new("Camera").NearPlaneZ == near)
         assert(not pcall(function() cam.NearPlaneZ = -1 end))
         local size = cam.ViewportSize
         local ray = cam:ViewportPointToRay(size.X / 2, size.Y / 2)
         assert((ray.Origin - Vector3.new(0, 5, -0.1)).Magnitude < 1e-5, tostring(ray.Origin))
         assert((ray.Direction - Vector3.new(0, 0, -1)).Magnitude < 1e-5, tostring(ray.Direction))
+
+        -- Only the camera the client renders with has the renderer's near
+        -- plane: a spare camera and a ViewportFrame's camera keep -0.5.
+        local spare = Instance.new("Camera")
+        assert(spare.NearPlaneZ == -0.5, tostring(spare.NearPlaneZ))
+        local frame = Instance.new("ViewportFrame")
+        local thumb = Instance.new("Camera", frame)
+        frame.CurrentCamera = thumb
+        assert(thumb.NearPlaneZ == -0.5, tostring(thumb.NearPlaneZ))
+        assert(thumb.CameraSubject == nil and spare.CameraSubject == nil)
+        spare.Parent = workspace
+        spare.CFrame = CFrame.new(0, 5, 0)
+        local far = spare:ViewportPointToRay(spare.ViewportSize.X / 2, spare.ViewportSize.Y / 2)
+        assert((far.Origin - Vector3.new(0, 5, -0.5)).Magnitude < 1e-5, tostring(far.Origin))
+        workspace.CurrentCamera = spare
+        assert(spare.NearPlaneZ == near and cam.NearPlaneZ == -0.5)
     "#).exec()
 }
 
