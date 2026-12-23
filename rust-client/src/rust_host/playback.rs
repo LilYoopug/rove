@@ -222,6 +222,10 @@ struct Store {
     mixer: Option<Box<modern_audio::Mixer>>,
     tweens: Vec<Rc<RefCell<TweenState>>>,
     sounds: Vec<SoundState>,
+    /// Sound id -> its entry in `sounds`, so a lookup is not a scan over
+    /// every tracked Sound. Every entry's id is present; when two worlds
+    /// share an id the slot names one of them and `find_sound` falls back.
+    sound_index: HashMap<String, usize>,
     decode_tick: u64,
     sound_scan: Option<(usize, u64)>,
     tracks: Vec<Rc<RefCell<TrackState>>>,
@@ -1738,26 +1742,10 @@ fn discover_playing_sounds(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         }).collect::<Vec<_>>()
     };
     // Every playing Sound gets transport state, however many there are: a
-    // real client never refuses a Sound for count. Index existing entries
-    // once so a large streamed snapshot is not quadratic.
+    // real client never refuses a Sound for count.
     ids.sort_unstable();
-    let wk = world_key(ctx);
-    let mut known: HashMap<String, usize> = {
-        let store = ensure_store(lua);
-        store.sounds.iter().enumerate()
-            .filter(|(_, s)| s.world_key == wk)
-            .map(|(i, s)| (s.id.clone(), i))
-            .collect()
-    };
     for id in ids {
-        let index = match known.get(&id) {
-            Some(&index) => index,
-            None => {
-                let index = new_sound_state(lua, ctx, &id);
-                known.insert(id.clone(), index);
-                index
-            }
-        };
+        let index = sound_state(lua, ctx, &id)?;
         if !ensure_store(lua).sounds[index].attempted {
             sound_load(lua, ctx, &id, index)?;
         }
@@ -1765,17 +1753,35 @@ fn discover_playing_sounds(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     Ok(())
 }
 
+impl Store {
+    /// The entry for Sound `id` in world `wk`, if it has one.
+    fn find_sound(&self, wk: usize, id: &str) -> Option<usize> {
+        let index = *self.sound_index.get(id)?;
+        if self.sounds.get(index).is_some_and(|s| s.world_key == wk && s.id == id) {
+            return Some(index);
+        }
+        // Another world's Sound holds the slot, or the entry was released
+        // this step: scan.
+        self.sounds.iter().position(|s| s.world_key == wk && s.id == id)
+    }
+    fn prune_sounds(&mut self) {
+        let before = self.sounds.len();
+        prune_sounds(&mut self.sounds);
+        if self.sounds.len() != before {
+            let mut index = HashMap::with_capacity(self.sounds.len());
+            for (i, s) in self.sounds.iter().enumerate() {
+                index.entry(s.id.clone()).or_insert(i);
+            }
+            self.sound_index = index;
+        }
+    }
+}
+
 fn sound_state(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<usize> {
     let wk = world_key(ctx);
-    let store = ensure_store(lua);
-    if let Some(index) = store
-        .sounds
-        .iter()
-        .position(|s| s.world_key == wk && s.id == id)
-    {
+    if let Some(index) = ensure_store(lua).find_sound(wk, id) {
         return Ok(index);
     }
-    drop(store);
     Ok(new_sound_state(lua, ctx, id))
 }
 
@@ -1852,7 +1858,14 @@ fn new_sound_state(lua: &Lua, ctx: &WorldRef, id: &str) -> usize {
         pending: None,
         pending_action: None,
     });
-    store.sounds.len() - 1
+    let index = store.sounds.len() - 1;
+    // Keep a slot that names another world's live entry for this id.
+    let held = store.sound_index.get(id)
+        .is_some_and(|&i| i != index && store.sounds.get(i).is_some_and(|s| s.id == id));
+    if !held {
+        store.sound_index.insert(id.to_owned(), index);
+    }
+    index
 }
 fn audio_duration(bytes: &[u8]) -> Option<f64> {
     if bytes.len() < 12 || bytes.len() > 100 * 1024 * 1024 {
@@ -2463,7 +2476,7 @@ fn sound_getter(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<
     let wk = world_key(ctx);
     let existing = lua
         .app_data_ref::<Store>()
-        .and_then(|store| store.sounds.iter().position(|s| s.world_key == wk && s.id == id));
+        .and_then(|store| store.find_sound(wk, id));
     if existing.is_none() {
         let is_workspace_asset = world::get_property(ctx, id, "SoundId")
             .ok()
@@ -2645,7 +2658,7 @@ fn set_sound_asset(
         Some(sound_state(lua, ctx, id)?)
     } else {
         let wk = world_key(ctx);
-        ensure_store(lua).sounds.iter().position(|s| s.world_key == wk && s.id == id)
+        ensure_store(lua).find_sound(wk, id)
     };
     let mut playing = false;
     let mut moved = false;
@@ -2733,7 +2746,7 @@ fn sound_setter(
         let wk = world_key(ctx);
         {
             let mut store = ensure_store(lua);
-            if let Some(s) = store.sounds.iter_mut().find(|s| s.world_key == wk && s.id == id) {
+            if let Some(s) = store.find_sound(wk, id).map(|i| &mut store.sounds[i]) {
                 // Keep what the getters read in step with the write, but
                 // never (re)start playback.
                 match key {
@@ -2872,7 +2885,7 @@ fn set_sound_region(
     let wk = world_key(ctx);
     {
         let mut store = ensure_store(lua);
-        let sound = store.sounds.iter_mut().find(|s| s.world_key == wk && s.id == id);
+        let sound = store.find_sound(wk, id).map(|i| &mut store.sounds[i]);
         if key == "PlaybackRegionsEnabled" {
             let enabled = raw.as_bool().ok_or_else(|| err("expected boolean"))?;
             if let Some(s) = sound {
@@ -4870,7 +4883,7 @@ pub fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> {
     // keyframe/marker timelines and audio advances only when duration is known.
     prune_tweens(&mut store.tweens);
     let audio_notices = content_status::cache_decoded(lua, &mut store, ctx, decoded_assets);
-    prune_sounds(&mut store.sounds);
+    store.prune_sounds();
     prune_tracks(&mut store);
     sweep_clips(&mut store);
     drop(store);

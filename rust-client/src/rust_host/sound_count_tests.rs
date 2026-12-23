@@ -168,3 +168,60 @@ fn sound_time_and_speed_writes_clamp_instead_of_throwing() {
         s.PlaybackSpeed = math.huge
     "#).exec().unwrap();
 }
+
+/// Every tracked entry is reachable through the id index.
+fn assert_index_consistent(lua: &Lua) {
+    let store = ensure_store(lua);
+    for (i, s) in store.sounds.iter().enumerate() {
+        if !s.id.is_empty() {
+            assert_eq!(store.find_sound(s.world_key, &s.id), Some(i), "{}", s.id);
+        }
+    }
+}
+
+#[test]
+fn sound_index_survives_pruning_a_crowd() {
+    let sounds = (0..800)
+        .map(|i| json!({"id":format!("snd{i:04}"),"name":"Sound","class_name":"Sound","parent":"ws",
+            "properties":{"Playing":true,"Looped":true,"SoundId":"rbxassetid://9100"}}))
+        .collect();
+    let (lua, ctx, scheduler) = setup(sounds);
+    settle(&lua, &ctx, &scheduler);
+    assert_index_consistent(&lua);
+    // Free every other entry, then make sure the survivors keep their state.
+    lua.load(r#"
+        local kids = {}
+        for _, s in workspace:GetChildren() do if s:IsA("Sound") then table.insert(kids, s) end end
+        table.sort(kids, function(a, b) return a:GetDebugId() < b:GetDebugId() end)
+        for i, s in kids do if i % 2 == 0 then s:Destroy() end end
+    "#).exec().unwrap();
+    super::step(&lua, &ctx, 0.25).unwrap();
+    assert_eq!(ensure_store(&lua).sounds.len(), 400);
+    assert_index_consistent(&lua);
+    lua.load(r#"
+        for _, s in workspace:GetChildren() do
+            if not s:IsA("Sound") then continue end
+            assert(s.IsPlaying and s.TimePosition > 0, s.TimePosition)
+        end
+        Instance.new("Sound", workspace):Play()
+    "#).exec().unwrap();
+    assert_eq!(ensure_store(&lua).sounds.len(), 401);
+    assert_index_consistent(&lua);
+}
+
+#[test]
+fn sound_state_keeps_worlds_apart_when_ids_match() {
+    let node = json!({"id":"same","name":"Sound","class_name":"Sound","parent":"ws","properties":{}});
+    let (lua, ctx, _scheduler) = setup(vec![node.clone()]);
+    let snapshot = json!({"version":1,"sequence":0,"services":{"Workspace":"ws"},"nodes":[
+        {"id":"game","name":"game","class_name":"DataModel","parent":null,"properties":{}},
+        {"id":"ws","name":"Workspace","class_name":"Workspace","parent":"game","properties":{}},
+        node]});
+    let other = Rc::new(RefCell::new(world::World::from_snapshot(&snapshot, None).unwrap()));
+    let a = sound_state(&lua, &ctx, "same").unwrap();
+    let b = sound_state(&lua, &other, "same").unwrap();
+    assert_ne!(a, b);
+    assert_eq!(sound_state(&lua, &ctx, "same").unwrap(), a);
+    assert_eq!(sound_state(&lua, &other, "same").unwrap(), b);
+    assert_eq!(ensure_store(&lua).sounds.len(), 2);
+}
