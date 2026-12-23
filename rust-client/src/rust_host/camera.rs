@@ -234,9 +234,14 @@ fn fov_fields(fov: f64, surface: Surface) -> Map<String, Json> {
     let tangent = (fov.to_radians() / 2.).tan();
     [
         ("FieldOfView", fov),
+        // A real client squares the diagonal's tangent instead of taking it:
+        // tan(D/2) = tan(V/2)^2 + tan(H/2)^2. FieldOfView 70 reads 88.877 on
+        // a 1x1 viewport and 123.27 on a 1000x600 one (read on a real 0.751
+        // client, 23 Dec 2026), where the true diagonal is 89.438 and 107.38.
         (
             "DiagonalFieldOfView",
             (tangent * surface.axis(1) / surface.size[1])
+                .powi(2)
                 .atan()
                 .to_degrees()
                 * 2.,
@@ -1058,10 +1063,14 @@ fn set_lens(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, value: Value) -> mlu
             n.clamp(1., 120.)
         } else {
             let axis = if key == "DiagonalFieldOfView" { 1 } else { 2 };
-            ((n.clamp(1., 179.).to_radians() / 2.).tan() * vp.size[1] / vp.axis(axis))
-                .atan()
-                .to_degrees()
-                * 2.
+            let mut tangent = (n.clamp(1., 179.).to_radians() / 2.).tan();
+            // The inverse of the diagonal read above (its tangent squared),
+            // so a written DiagonalFieldOfView reads back. The real client's
+            // setter itself was not measured.
+            if key == "DiagonalFieldOfView" {
+                tangent = tangent.sqrt();
+            }
+            (tangent * vp.size[1] / vp.axis(axis)).atan().to_degrees() * 2.
         };
         fov_fields(fov.clamp(1., 120.), vp)
     };

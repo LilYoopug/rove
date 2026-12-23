@@ -6616,11 +6616,20 @@ fn derived_view(
         }
         // LocalizedText is the text after localization; Rove applies no
         // translation, so it is Text (read on a real 0.751 client, 23 Dec 2026,
-        // on a label with AutoLocalize off: the label's Text).
-        "LocalizedText" if matches!(class, "TextLabel" | "TextButton" | "TextBox") => world
-            .styling
-            .applied_value(world, id, "Text")
-            .or_else(|| get_property_from_entry(world, id, "Text", entry).ok()),
+        // on received labels in ReplicatedStorage, AutoLocalize on and off: the
+        // label's Text). The engine writes it when Text is written, not at
+        // construction: a fresh TextLabel reads "" while its Text is the
+        // default "Label" (read on a real 0.751 client, 23 Dec 2026). Since it
+        // happens with AutoLocalize off too, it is not the localization pass.
+        "LocalizedText" if matches!(class, "TextLabel" | "TextButton" | "TextBox") => {
+            if let Some(styled) = world.styling.applied_value(world, id, "Text") {
+                return Some(styled);
+            }
+            if matches!(stored_parts(world, id, "Text"), (None, None)) {
+                return Some(json!(""));
+            }
+            get_property_from_entry(world, id, "Text", entry).ok()
+        }
         "ContentText" if matches!(class, "TextLabel" | "TextButton" | "TextBox") => {
             let read = |field: &str| world.styling.applied_value(world, id, field)
                 .or_else(|| get_property_from_entry(world, id, field, entry).ok());
@@ -8802,6 +8811,21 @@ fn local_player_constructor() -> &'static Json {
     })
 }
 
+/// What a fresh Instance.new("Player") reads (read on a real 0.751 client,
+/// 23 Dec 2026, at identity 8): no display name or locale of its own,
+/// Connected, on the White team colour, with the engine's camera zoom limits.
+fn script_player_values() -> [(&'static str, Json); 7] {
+    [
+        ("CameraMaxZoomDistance", json!(400.0)),
+        ("CameraMinZoomDistance", json!(0.5)),
+        ("DevEnableMouseLock", json!(true)),
+        ("DisplayName", json!("")),
+        ("LocaleId", json!("")),
+        ("TeamColor", json!({"$brickcolor":1})),
+        ("Presence", json!({"$enum":{"type":"PlayerPresence","name":"Connected","value":1}})),
+    ]
+}
+
 fn local_part_enum_type(class: &str, key: &str) -> Option<&'static str> {
     let ancestry = class_chain(class);
     match key {
@@ -9102,6 +9126,14 @@ fn create_described(
         // CoreGuiConfiguration's views), which have no constructor record.
         if !properties.contains_key("Archivable") {
             properties.insert("Archivable".into(), json!(true));
+        }
+        // A script-made Player holds these as its own values, so the
+        // session's locale, display name and presence (which the local and
+        // received players read) do not reach it.
+        if class == "Player" {
+            for (key, value) in script_player_values() {
+                properties.insert(key.into(), value);
+            }
         }
         if let Some((initial_name, initial_properties)) = &initial {
             name = (*initial_name).to_owned();

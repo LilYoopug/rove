@@ -301,11 +301,13 @@ fn plugin_data_preserves_defaults_readonly_fields_and_clone_isolation() {
         assert(string.find(original,"TargetDataModels",1,true))
         caps.Manifest="{}"
         action.Text="Preview"
+        -- A PluginAction is named "Instance" (read on a real 0.751 client, 23 Dec 2026).
+        assert(action.Name=="Instance")
         local copy=folder:Clone().StandalonePluginScripts
         caps:ResetPropertyToDefault("Manifest")
         action:ResetPropertyToDefault("Text")
         assert(caps.Manifest==original and copy.PluginCapabilities.Manifest=="{}")
-        assert(action.Text=="" and copy.PluginAction.Text=="Preview")
+        assert(action.Text=="" and copy:FindFirstChildOfClass("PluginAction").Text=="Preview")
     "#).exec().unwrap();
 }
 
@@ -335,8 +337,12 @@ fn restricted_constructors_keep_typed_defaults_and_independent_copies() {
         gui:ResetPropertyToDefault("InputSink")
         assert(gui.InputSink==Enum.InputSink.None and copy.RelativeGui.InputSink==Enum.InputSink.All)
         assert(noise.Seed==1234 and tracker.SessionName=="" and gui.Visible)
-        assert(copy.Noise.Seed==99 and copy.RTAnimationTracker.SessionName=="test")
-        assert(copy.RTAnimationTracker.Active and copy.RTAnimationTracker.TrackerMode==Enum.TrackerMode.None)
+        -- Named "Instance" and "kRTAnimationTrackerName" (read on a real 0.751
+        -- client, 23 Dec 2026).
+        assert(noise.Name=="Instance" and tracker.Name=="kRTAnimationTrackerName")
+        local copyTracker=copy:FindFirstChildOfClass("RTAnimationTracker")
+        assert(copy:FindFirstChildOfClass("Noise").Seed==99 and copyTracker.SessionName=="test")
+        assert(copyTracker.Active and copyTracker.TrackerMode==Enum.TrackerMode.None)
         assert(not copy.RelativeGui.Visible)
     "#).exec().unwrap();
 }
@@ -373,11 +379,12 @@ fn custom_face_controls_inherit_facial_defaults_and_clone_independently() {
     lua.load(r#"
         local head = Instance.new("MeshPart")
         local face = Instance.new("CustomFaceControls", head)
-        assert(face.Name == "CustomFaceControls" and face:IsA("FaceControls"))
+        -- Named like its base class (read on a real 0.751 client, 23 Dec 2026).
+        assert(face.Name == "FaceControls" and face:IsA("FaceControls"))
         assert(face.Parent == head and face.ClassName == "CustomFaceControls")
         assert(face.JawDrop == 0 and face.EyesLookLeft == 0)
         face.JawDrop = 0.75
-        local copy = head:Clone().CustomFaceControls
+        local copy = head:Clone():FindFirstChildOfClass("CustomFaceControls")
         assert(copy.ClassName == face.ClassName and copy.JawDrop == 0.75)
         face:ResetPropertyToDefault("JawDrop")
         assert(face.JawDrop == 0 and not face:IsPropertyModified("JawDrop"))
@@ -406,7 +413,8 @@ fn restricted_animation_data_uses_pinned_defaults_and_resets() {
         rules.CharacterControllerMode = Enum.AvatarSettingsCharacterControllerMode.LuaCharacterController
         local copy = folder:Clone()
         assert(copy.TrackerStreamAnimation:IsA("TrackerStreamAnimation"))
-        assert(copy.StateMachineDefinition.NodeId == "walking")
+        assert(state.Name == "Instance")
+        assert(copy:FindFirstChildOfClass("StateMachineDefinition").NodeId == "walking")
         assert(copy.AvatarAbilityRules.EnableSwimming == false)
         rules:ResetPropertyToDefault("EnableSwimming")
         rules:ResetPropertyToDefault("CharacterControllerMode")

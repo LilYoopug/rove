@@ -142,6 +142,14 @@ pub(super) fn class(name: &str) -> Option<&'static Value> {
             record["properties"]["InputSink"] = serde_json::json!({
                 "value":{"$enum":{"type":"InputSink","name":"None","value":0}},"writable":true
             });
+            // A fresh RelativeGui is coloured like a fresh Frame, 163/162/165
+            // on a 27/42/53 border (read on a real 0.751 client, 23 Dec 2026);
+            // the GuiObject defaults in the schema are white on black.
+            for key in ["BackgroundColor3", "BorderColor3"] {
+                if let Some(value) = super::instance_new_default("Frame", key) {
+                    record["properties"][key] = serde_json::json!({"value":value,"writable":true});
+                }
+            }
             record
         }));
     }
@@ -164,8 +172,10 @@ pub(super) fn class(name: &str) -> Option<&'static Value> {
                 "PluginAction" | "PluginCapabilities" | "StandalonePluginScripts" => "Plugin",
                 _ => "RobloxScript",
             };
+            // Their default Names are not the class name ("Instance",
+            // "kRTAnimationTrackerName"; read on a real 0.751 client, 23 Dec 2026).
             let mut record = serde_json::json!({
-                "name":name,"creatable":true,"create_capability":capability,
+                "name":rove_client_core::default_names::default_name(name),"creatable":true,"create_capability":capability,
                 "properties":{"archivable":{"value":true,"writable":true}}
             });
             for property in class.properties() {
@@ -291,12 +301,41 @@ pub(super) fn class(name: &str) -> Option<&'static Value> {
             }
         })));
     }
+    if matches!(name, "ParticleEmitter" | "ParticleEmitter2D" | "PhysicsActivitySensor") {
+        static EMITTER: OnceLock<Value> = OnceLock::new();
+        static EMITTER_2D: OnceLock<Value> = OnceLock::new();
+        static ACTIVITY: OnceLock<Value> = OnceLock::new();
+        let slot = match name {
+            "ParticleEmitter" => &EMITTER,
+            "ParticleEmitter2D" => &EMITTER_2D,
+            _ => &ACTIVITY,
+        };
+        return Some(slot.get_or_init(|| {
+            let mut record = pinned(name).expect("pinned constructor entry").clone();
+            let content = |uri: &str| {
+                let hex: String = uri.bytes().map(|b| format!("{b:02x}")).collect();
+                serde_json::json!({"value":{"$content":{"source_type":1,"uri_hex":hex}},"writable":true})
+            };
+            if name == "PhysicsActivitySensor" {
+                // A sensor that has sensed nothing yet reads Active true
+                // (read on a real 0.751 client, 23 Dec 2026, and on a server).
+                record["properties"]["Active"] = serde_json::json!({"value":true,"writable":false});
+            } else {
+                // The engine's own detail and warp textures, which 0.751 added
+                // after the 745 table (read on a real 0.751 client, 23 Dec 2026).
+                record["properties"]["DetailContent"] = content("rbxassetid://114817445425875");
+                record["properties"]["WarpContent"] = content("rbxassetid://136564188360271");
+            }
+            record
+        }));
+    }
     if name == "CustomFaceControls" {
         static CUSTOM_FACE: OnceLock<Value> = OnceLock::new();
         return Some(CUSTOM_FACE.get_or_init(|| {
             // Share one inherited channel catalog across local instances.
             let mut record = class("FaceControls").expect("FaceControls catalog").clone();
-            record["name"] = name.into();
+            // Named like its base class (read on a real 0.751 client, 23 Dec 2026).
+            record["name"] = rove_client_core::default_names::default_name(name).into();
             record["parent"] = "FaceControls".into();
             record["create_capability"] = "RobloxScript".into();
             record["properties"]["CustomControlNames"] =
@@ -399,6 +438,11 @@ pub(super) fn class(name: &str) -> Option<&'static Value> {
             }
         })));
     }
+    pinned(name)
+}
+
+/// The class's record in the measured 745 table, as pinned.
+fn pinned(name: &str) -> Option<&'static Value> {
     CATALOG
         .get_or_init(|| Catalog::new(include_str!("../../../runtime/class-constructors-745.json")))
         .get(name)
@@ -430,7 +474,14 @@ mod tests {
             // A TouchTransmitter cannot be constructed, so its record has no
             // name; the server makes it as "TouchInterest" (read on a real
             // 0.751 client, 23 Dec 2026).
-            let fallback = if name == "TouchTransmitter" { "TouchInterest" } else { name.as_str() };
+            // Noise, PluginAction, RTAnimationTracker and StateMachineDefinition
+            // are not creatable by a game script, so the 745 record has no
+            // name; a real 0.751 client names them as default_names does.
+            let fallback = match name.as_str() {
+                "TouchTransmitter" | "Noise" | "PluginAction" | "RTAnimationTracker"
+                | "StateMachineDefinition" => rove_client_core::default_names::default_name(name),
+                other => other,
+            };
             let default = expected["name"].as_str().filter(|s| !s.is_empty()).unwrap_or(fallback);
             assert_eq!(rove_client_core::default_names::default_name(name), default, "{name}");
         }

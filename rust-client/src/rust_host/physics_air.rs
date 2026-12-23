@@ -972,10 +972,12 @@ fn update(lua: &Lua, ctx: &world::WorldRef, id: &str) -> mlua::Result<()> {
         .to_owned();
     let mut next = Vec::new();
     if class == "PhysicsActivitySensor" {
-        next.push((
-            "Active",
-            json!(root.is_some_and(|root| activity(lua, ctx, id, &root))),
-        ));
+        // A sensor outside any world senses nothing and keeps what it read
+        // last: a fresh one reads Active true (read on a real 0.751 client,
+        // 23 Dec 2026).
+        if let Some(root) = root.as_deref() {
+            next.push(("Active", json!(activity(lua, ctx, id, root))));
+        }
     } else {
         let part = ctx.borrow().nodes.live_parent(id);
         let mut load = Load::default();

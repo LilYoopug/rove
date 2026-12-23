@@ -6107,11 +6107,40 @@ fn absolute_box(ctx: &WorldRef, id: &str) -> Box2 {
             result
         }),
     };
+    if !rooted {
+        if let Some([w, h]) = unrooted_layer_size(ctx, id) {
+            return Box2 { w, h, scale: 1., ..Box2::default() };
+        }
+    }
     computed
         .ok()
         .filter(|b| rooted || b.attached || b.w != 0. || b.h != 0.)
         .unwrap_or_else(|| detached_box(ctx, id, size.unwrap_or([0., 0.]), 0))
 }
+
+/// The size of a LayerCollector outside the DataModel, which no layout pass
+/// reaches: a fresh, unparented ScreenGui, GuiMain or AdGui reads 800x600 in
+/// a 1000x600 window (the engine's own layer size, not the screen), a
+/// SurfaceGui its CanvasSize (800x600 by default) and a BillboardGui 0, 0
+/// (read on a real 0.751 client, 23 Dec 2026). `None` for any other class.
+fn unrooted_layer_size(ctx: &WorldRef, id: &str) -> Option<[f64; 2]> {
+    if !world::is_a(ctx, id, "LayerCollector") {
+        return None;
+    }
+    if world::is_a(ctx, id, "BillboardGui") {
+        return Some([0., 0.]);
+    }
+    if world::is_a(ctx, id, "SurfaceGui") {
+        if let Some(size) = world::get_property(ctx, id, "CanvasSize").ok().as_ref().and_then(vector2) {
+            return Some(size);
+        }
+    }
+    Some(UNROOTED_LAYER_SIZE)
+}
+
+/// A LayerCollector's size before any layout pass sizes it (see
+/// `unrooted_layer_size`).
+const UNROOTED_LAYER_SIZE: [f64; 2] = [800., 600.];
 pub(super) fn query_size(ctx: &WorldRef, id: &str) -> Option<[f64; 2]> {
     if !world::is_a(ctx, id, "GuiBase2d") {
         return None;
@@ -6868,7 +6897,12 @@ fn detached_box(ctx: &WorldRef, id: &str, display: [f64; 2], depth: usize) -> Bo
     let parent = ctx.borrow().nodes.get(id).and_then(|n| n.parent.clone());
     let p = match parent {
         Some(parent) if world::is_a(ctx, &parent, "GuiObject") => detached_box(ctx, &parent, display, depth + 1),
-        _ => root,
+        // Inside a layer outside the DataModel, sized against that layer.
+        Some(parent) => match unrooted_layer_size(ctx, &parent) {
+            Some([w, h]) => Box2 { w, h, scale: 1., ..Box2::default() },
+            None => root,
+        },
+        None => root,
     };
     let udim2 = |key: &str| -> [f64; 4] {
         world::get_property(ctx, id, key)
