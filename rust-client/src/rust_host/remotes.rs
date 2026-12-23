@@ -62,10 +62,22 @@ pub struct RemoteState {
     invocations: Vec<IncomingCall>,
     /// Server events that reached a RemoteEvent before anything listened,
     /// in arrival order, with the count dropped past the limit.
-    queued_events: HashMap<String, (std::collections::VecDeque<Json>, u32)>,
+    queued_events: HashMap<String, (std::collections::VecDeque<HeldEvent>, u32)>,
     /// The RemoteEvent whose backlog is being handed out: what nobody takes
     /// then is gone, never queued again.
     flushing: Option<String>,
+}
+
+/// A server event held until something listens. 0.751 reads the packet when
+/// it arrives and holds the argument tuple, whose Instance values are strong
+/// references: an Instance the client had then still reaches the listener if
+/// it was destroyed in between, and one it did not have is already nil.
+struct HeldEvent {
+    arguments: Json,
+    /// Instances the client had when the event arrived.
+    held: HashSet<String>,
+    /// Their handles, so a destroyed one is not forgotten while held.
+    _pins: Vec<Value>,
 }
 
 /// 0.751's FInt RemoteEventDelayedQueueLimit (sub_1040F2E98).
@@ -160,6 +172,14 @@ fn validate_remote_arguments(
     ctx: &WorldRef,
     values: &[Json],
 ) -> Result<(), (usize, RemoteJsonFailure)> {
+    validate_remote_arguments_held(ctx, values, &HashSet::new())
+}
+
+fn validate_remote_arguments_held(
+    ctx: &WorldRef,
+    values: &[Json],
+    held: &HashSet<String>,
+) -> Result<(), (usize, RemoteJsonFailure)> {
     if values.len() > MAX_ARGUMENTS {
         return Err((
             MAX_ARGUMENTS + 1,
@@ -176,7 +196,7 @@ fn validate_remote_arguments(
         if let Err(failure) = validate_remote_json_detailed(value, 0, &mut remaining, "$".to_owned(), true) {
             return Err((index + 1, failure));
         }
-        if validate_received_refs(ctx, value).is_err() {
+        if validate_received_refs_held(ctx, value, held).is_err() {
             return Err((index + 1, RemoteJsonFailure {
                 path: "$".to_owned(),
                 shape: top_level_json_shape(value),
@@ -833,53 +853,84 @@ fn validate_remote_json_detailed(
 /// The rest of the call arrives as sent: an argument becomes nil, a dictionary loses that
 /// key and an array gets a hole. Returns the rewritten tuple, or None when every reference
 /// names an instance this client received.
+/// Whether the client has `id` as a received Instance, or held it when the
+/// event carrying it arrived (`held`) and still has its record.
+fn ref_received(world: &world::World, id: &str, held: &HashSet<String>) -> bool {
+    if world.nodes.is_live(id) {
+        return world.nodes.server_owned(id) == Some(true);
+    }
+    held.contains(id) && world.nodes.server_owned(id) == Some(true)
+}
+
 fn nil_unreceived_refs(ctx: &WorldRef, values: &[Json]) -> Option<Vec<Json>> {
-    fn unreceived(world: &world::World, value: &Json) -> bool {
+    nil_unreceived_refs_held(ctx, values, &HashSet::new())
+}
+
+fn nil_unreceived_refs_held(ctx: &WorldRef, values: &[Json], held: &HashSet<String>) -> Option<Vec<Json>> {
+    fn unreceived(world: &world::World, value: &Json, held: &HashSet<String>) -> bool {
         match value {
             Json::Object(map) if map.len() == 1 && map.contains_key("$ref") => {
-                map.get("$ref").and_then(Json::as_str).is_some_and(|id| {
-                    !world.nodes.is_live(id) || world.nodes.server_owned(id) != Some(true)
-                })
+                map.get("$ref").and_then(Json::as_str).is_some_and(|id| !ref_received(world, id, held))
             }
-            Json::Array(items) => items.iter().any(|item| unreceived(world, item)),
-            Json::Object(map) => map.values().any(|item| unreceived(world, item)),
+            Json::Array(items) => items.iter().any(|item| unreceived(world, item, held)),
+            Json::Object(map) => map.values().any(|item| unreceived(world, item, held)),
             _ => false,
         }
     }
-    fn rewrite(world: &world::World, value: &Json) -> Json {
+    fn rewrite(world: &world::World, value: &Json, held: &HashSet<String>) -> Json {
         match value {
             Json::Object(map) if map.len() == 1 && map.contains_key("$ref") => {
-                if unreceived(world, value) { Json::Null } else { value.clone() }
+                if unreceived(world, value, held) { Json::Null } else { value.clone() }
             }
-            Json::Array(items) => Json::Array(items.iter().map(|item| rewrite(world, item)).collect()),
+            Json::Array(items) => Json::Array(items.iter().map(|item| rewrite(world, item, held)).collect()),
             Json::Object(map) => Json::Object(
-                map.iter().map(|(key, item)| (key.clone(), rewrite(world, item))).collect(),
+                map.iter().map(|(key, item)| (key.clone(), rewrite(world, item, held))).collect(),
             ),
             _ => value.clone(),
         }
     }
     let world = ctx.borrow();
-    if !values.iter().any(|value| unreceived(&world, value)) {
+    if !values.iter().any(|value| unreceived(&world, value, held)) {
         return None;
     }
-    Some(values.iter().map(|value| rewrite(&world, value)).collect())
+    Some(values.iter().map(|value| rewrite(&world, value, held)).collect())
 }
 
-fn validate_received_refs(ctx: &WorldRef, value: &Json) -> mlua::Result<()> {
+/// Every `$ref` id in `value`, in order.
+fn collect_refs(value: &Json, out: &mut Vec<String>) {
     match value {
         Json::Object(map) if map.len() == 1 && map.contains_key("$ref") => {
             if let Some(id) = map.get("$ref").and_then(Json::as_str) {
-                received_instance(ctx, id)?;
+                out.push(id.to_owned());
+            }
+        }
+        Json::Array(items) => items.iter().for_each(|item| collect_refs(item, out)),
+        Json::Object(map) => map.values().for_each(|item| collect_refs(item, out)),
+        _ => {}
+    }
+}
+
+fn validate_received_refs(ctx: &WorldRef, value: &Json) -> mlua::Result<()> {
+    validate_received_refs_held(ctx, value, &HashSet::new())
+}
+
+fn validate_received_refs_held(ctx: &WorldRef, value: &Json, held: &HashSet<String>) -> mlua::Result<()> {
+    match value {
+        Json::Object(map) if map.len() == 1 && map.contains_key("$ref") => {
+            if let Some(id) = map.get("$ref").and_then(Json::as_str) {
+                if !ref_received(&ctx.borrow(), id, held) {
+                    return Err(error("Remote argument Instance was not received"));
+                }
             }
         }
         Json::Array(items) => {
             for item in items {
-                validate_received_refs(ctx, item)?;
+                validate_received_refs_held(ctx, item, held)?;
             }
         }
         Json::Object(map) => {
             for item in map.values() {
-                validate_received_refs(ctx, item)?;
+                validate_received_refs_held(ctx, item, held)?;
             }
         }
         _ => {}
@@ -1370,6 +1421,35 @@ pub fn get_on_client_invoke(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result
     Ok(callback)
 }
 
+/// Resolve a held event's Instance references the way 0.751 does on arrival:
+/// one the client does not have becomes nil now, one it has is pinned.
+fn hold_event(lua: &Lua, ctx: &WorldRef, arguments: &Json) -> mlua::Result<HeldEvent> {
+    let unread = || HeldEvent { arguments: arguments.clone(), held: HashSet::new(), _pins: Vec::new() };
+    let Some(values) = arguments.as_array() else { return Ok(unread()) };
+    // A payload Rove cannot read is held as it came; delivery reports it.
+    let normalized = match normalize_received_remote_arguments(values) {
+        Ok(normalized) => normalized,
+        Err(_) => return Ok(unread()),
+    };
+    let values = normalized.as_deref().unwrap_or(values);
+    let mut refs = Vec::new();
+    values.iter().for_each(|value| collect_refs(value, &mut refs));
+    if refs.is_empty() {
+        return Ok(unread());
+    }
+    let values = nil_unreceived_refs(ctx, values).unwrap_or_else(|| values.to_vec());
+    let mut held = HashSet::new();
+    let mut pins = Vec::new();
+    for id in refs {
+        let received = ref_received(&ctx.borrow(), &id, &HashSet::new());
+        if received && !held.contains(&id) {
+            pins.push(world::instance(lua, ctx, &id)?);
+            held.insert(id);
+        }
+    }
+    Ok(HeldEvent { arguments: Json::Array(values), held, _pins: pins })
+}
+
 fn queue_client_event(lua: &Lua, ctx: &WorldRef, id: &str, arguments: &Json) -> mlua::Result<()> {
     let Ok(state) = app_state(lua) else { return Ok(()) };
     let dropped = {
@@ -1379,7 +1459,11 @@ fn queue_client_event(lua: &Lua, ctx: &WorldRef, id: &str, arguments: &Json) -> 
         }
         let (events, dropped) = state.queued_events.entry(id.to_owned()).or_default();
         if events.len() < DELAYED_QUEUE_LIMIT {
-            events.push_back(arguments.clone());
+            drop(state);
+            let event = hold_event(lua, ctx, arguments)?;
+            let state = app_state(lua)?;
+            let mut state = state.borrow_mut();
+            state.queued_events.entry(id.to_owned()).or_default().0.push_back(event);
             return Ok(());
         }
         *dropped = dropped.saturating_add(1);
@@ -1413,8 +1497,8 @@ pub(super) fn flush_queued_client_events(lua: &Lua, ctx: &WorldRef, id: &str) ->
     // inside Connect, even in an Immediate place: Jailbreak's Postie kicks a
     // client that answers before the game sets its callback (539f1715).
     super::immediate_signals::deferred_scope(lua, || {
-        for arguments in events {
-            match fire_client_event_inner(lua, ctx, id, &arguments) {
+        for event in events {
+            match fire_client_event_held(lua, ctx, id, &event.arguments, &event.held) {
                 Ok(()) => {}
                 Err(EventDeliveryError::Runtime(error)) => {
                     result = Err(error);
@@ -1454,6 +1538,17 @@ fn fire_client_event_inner(
     id: &str,
     arguments: &Json,
 ) -> Result<(), EventDeliveryError> {
+    fire_client_event_held(lua, ctx, id, arguments, &HashSet::new())
+}
+
+/// Deliver an event; `held` names the Instances it held from its arrival.
+fn fire_client_event_held(
+    lua: &Lua,
+    ctx: &WorldRef,
+    id: &str,
+    arguments: &Json,
+    held: &HashSet<String>,
+) -> Result<(), EventDeliveryError> {
     received_node(ctx, id, &["RemoteEvent", "UnreliableRemoteEvent"])
         .map_err(EventDeliveryError::Runtime)?;
     let values = arguments
@@ -1476,9 +1571,9 @@ fn fire_client_event_inner(
     let normalized_values = normalize_received_remote_arguments(values)
         .map_err(|(index, failure)| EventDeliveryError::Payload { index, failure })?;
     let values = normalized_values.as_deref().unwrap_or(values);
-    let delivered = nil_unreceived_refs(ctx, values);
+    let delivered = nil_unreceived_refs_held(ctx, values, held);
     let values = delivered.as_deref().unwrap_or(values);
-    if let Err((index, failure)) = validate_remote_arguments(ctx, values) {
+    if let Err((index, failure)) = validate_remote_arguments_held(ctx, values, held) {
         return Err(EventDeliveryError::Payload { index, failure });
     }
     let mut args = MultiValue::new();
@@ -2112,3 +2207,7 @@ pub fn cleanup_instance(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<usi
 #[cfg(test)]
 #[path = "remotes_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "remotes_held_tests.rs"]
+mod held_tests;
