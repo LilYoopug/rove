@@ -544,19 +544,18 @@ fn read_pass<R>(ctx: &WorldRef, id: &str, f: impl FnOnce(&mut LayoutScratch) -> 
     }
 }
 
-/// The GUI chain above `id` reaches some non-GUI instance (a service, a
-/// Folder, a ScreenGui's parent...) rather than ending at an unparented
-/// GuiObject.
+/// `id` hangs off the DataModel: its ancestors end at `game`, not at an
+/// unparented instance. A tree built outside the DataModel (an unparented
+/// ScreenGui, Folder or Frame) keeps the old display-pass fallback, so it
+/// still agrees with the ScreenGui's own AbsoluteSize.
 fn gui_tree_is_rooted(ctx: &WorldRef, id: &str) -> bool {
+    let world = ctx.borrow();
     let mut current = id.to_owned();
-    for _ in 0..=MAX_DEPTH {
-        let Some(p) = parent(ctx, &current) else {
-            return false;
-        };
-        if !fast_is_gui_object(ctx, &p) {
-            return true;
+    for _ in 0..=MAX_DEPTH * 8 {
+        match world.nodes.parent(&current).flatten() {
+            Some(p) => current = p,
+            None => return current != id && world.nodes.class_name(&current) == Some("DataModel"),
         }
-        current = p;
     }
     false
 }
