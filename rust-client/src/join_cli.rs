@@ -34,6 +34,9 @@ enum Command {
         physics: bool,
         lightweight: bool,
         afk: bool,
+        /// The window the session lays its GUI out in and projects its
+        /// camera to (default 1920x1080).
+        display: Option<[u32; 2]>,
     },
 }
 
@@ -54,6 +57,7 @@ fn parse(args: &[String]) -> Result<Command, String> {
     let mut no_physics = false;
     let mut lightweight = false;
     let mut afk = false;
+    let mut display = None;
     let mut seen = std::collections::HashSet::new();
     let mut options = args[1..].iter();
     while let Some(flag) = options.next() {
@@ -137,6 +141,15 @@ fn parse(args: &[String]) -> Result<Command, String> {
                 }
                 script = Some(value.into());
             }
+            ("join", "--display") => {
+                let size = value.split_once('x').and_then(|(w, h)| {
+                    Some([w.parse::<u32>().ok()?, h.parse::<u32>().ok()?])
+                });
+                display = Some(
+                    size.filter(|[w, h]| (64..=7680).contains(w) && (64..=4320).contains(h))
+                        .ok_or("display must be WIDTHxHEIGHT, 64x64..7680x4320")?,
+                );
+            }
             ("join", "--lua-memory-mib") => {
                 lua_memory_mib = Some(
                     value
@@ -172,6 +185,9 @@ fn parse(args: &[String]) -> Result<Command, String> {
             if afk && session_seconds.is_none() {
                 return Err("--afk requires --session-seconds".into());
             }
+            if display.is_some() && session_seconds.is_none() {
+                return Err("--display requires --session-seconds".into());
+            }
             if lua_memory_mib.is_some() && script.is_none() {
                 return Err("--lua-memory-mib requires --script".into());
             }
@@ -200,6 +216,7 @@ fn parse(args: &[String]) -> Result<Command, String> {
                 physics,
                 lightweight,
                 afk,
+                display,
             })
         }
         _ => Err(usage()),
@@ -233,9 +250,13 @@ pub fn run(args: &[String]) -> Result<Value, String> {
             physics,
             lightweight,
             afk,
+            display,
         } => {
             // This CLI owns a fresh process and configures storage before any
             // world or VM worker is constructed.
+            if let Some([width, height]) = display {
+                std::env::set_var(crate::live_runtime::DISPLAY_ENV, format!("{width}x{height}"));
+            }
             if afk {
                 std::env::set_var("ROVE_AFK", "1");
             }
@@ -570,7 +591,7 @@ fn transport_probe_succeeded(probe: &Value) -> bool {
 }
 
 fn usage() -> String {
-    "usage: rove auth [--credential-file FILE] | rove join (--place-id ID [--job-id UUID] | --private-link-file FILE | --owned-private-server-file FILE) [--credential-file FILE] [--transport-seconds 1..30 | --session-seconds 1..3600 [--physics | --no-physics] [--lightweight] [--afk] [--script FILE [--lua-memory-mib 1536]]]".into()
+    "usage: rove auth [--credential-file FILE] | rove join (--place-id ID [--job-id UUID] | --private-link-file FILE | --owned-private-server-file FILE) [--credential-file FILE] [--transport-seconds 1..30 | --session-seconds 1..3600 [--physics | --no-physics] [--lightweight] [--afk] [--display WIDTHxHEIGHT] [--script FILE [--lua-memory-mib 1536]]]".into()
 }
 
 #[cfg(test)]
@@ -826,6 +847,21 @@ mod tests {
         ] {
             assert!(parse(&args).is_err());
         }
+    }
+
+    #[test]
+    fn display_is_a_live_window_size() {
+        let Command::Join { display, .. } = parse(&argv(&[
+            "join", "--place-id", "4", "--session-seconds", "30", "--display", "1000x600",
+        ]))
+        .unwrap() else {
+            panic!("wrong command")
+        };
+        assert_eq!(display, Some([1000, 600]));
+        for bad in ["1000", "1000x", "x600", "10x600", "1000x60000", "-1x600", "1000x600x2"] {
+            assert!(parse(&argv(&["join", "--place-id", "4", "--session-seconds", "30", "--display", bad])).is_err(), "{bad}");
+        }
+        assert!(parse(&argv(&["join", "--place-id", "4", "--display", "1000x600"])).is_err());
     }
 
     #[test]

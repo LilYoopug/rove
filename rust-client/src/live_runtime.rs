@@ -1511,8 +1511,22 @@ impl DataRateMeter {
     }
 }
 
+/// `WIDTHxHEIGHT`: the window a live session lays out in (`rove join --display`).
+pub(crate) const DISPLAY_ENV: &str = "ROVE_DISPLAY";
+
+/// A desktop window of that size: Roblox's 58 px topbar on top, no device insets.
+fn display_from_env() -> Option<Value> {
+    let value = std::env::var(DISPLAY_ENV).ok()?;
+    let (width, height) = value.split_once('x')?;
+    let size = [width.parse::<u32>().ok()?, height.parse::<u32>().ok()?];
+    Some(json!({"size": size, "device_insets": [0, 0, 0, 0], "core_insets": [0, 58, 0, 0]}))
+}
+
 pub struct LiveRuntime {
     stage_timings: std::collections::BTreeMap<&'static str, crate::stage_timing::StageTiming>,
+    /// A window size for the session (`rove join --display`), handed to the
+    /// world with the first receipt.
+    display: Option<Value>,
     mailbox: Arc<Mailbox>,
     owner: Option<JoinHandle<Value>>,
     normalizer: Option<RuntimeDeltaNormalizer>,
@@ -1658,6 +1672,7 @@ impl LiveRuntime {
             .map_err(|_| "VM owner thread unavailable")?;
         Ok(Self {
             stage_timings: Default::default(),
+            display: display_from_env(),
             mailbox,
             owner: Some(owner),
             normalizer: None,
@@ -1905,6 +1920,9 @@ impl LiveRuntime {
             if self.local_player != local_player {
                 delta["local_player"] = json!(local_player);
             }
+            if let Some(display) = self.display.take() {
+                delta["display"] = display;
+            }
             if ready == self.initial_ready {
                 delta
                     .as_object_mut()
@@ -1914,6 +1932,7 @@ impl LiveRuntime {
             if delta["actions"].as_array().is_some_and(Vec::is_empty)
                 && ready == self.initial_ready
                 && delta.get("replicated_first_complete").is_none()
+                && delta.get("display").is_none()
                 && self.local_player == local_player
                 && !stats_changed
             {
