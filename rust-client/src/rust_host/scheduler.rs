@@ -287,9 +287,6 @@ pub struct Scheduler {
     errors: VecDeque<String>,
     /// Uncaught errors from this step, reported once the step is over.
     error_reports: Vec<(Thread, ScriptError)>,
-    /// Errors of threads `run_now` started outside a step (Immediate signal
-    /// handlers), for the next step's report.
-    run_now_errors: Vec<String>,
     total_resumes: u64,
     total_preemptions: u64,
     active_policy: Option<TaskPolicy>,
@@ -948,16 +945,8 @@ pub(super) fn run_now(lua: &Lua, thread: &Thread) {
     let Some(scheduler) = lua.app_data_ref::<SchedulerRef>().map(|value| value.clone()) else {
         return;
     };
-    let report = step_specific_thread(lua, &scheduler, Instant::now(), Duration::from_millis(100), thread);
-    if !report.errors.is_empty() {
-        let mut state = scheduler.borrow_mut();
-        let room = MAX_RUN_NOW_ERRORS.saturating_sub(state.run_now_errors.len());
-        state.run_now_errors.extend(report.errors.into_iter().take(room));
-    }
+    let _ = step_specific_thread(lua, &scheduler, Instant::now(), Duration::from_millis(100), thread);
 }
-
-/// Bound on `run_now` errors held for the next step's report.
-const MAX_RUN_NOW_ERRORS: usize = 256;
 
 /// Start a required ModuleScript in its own source context while preserving
 /// the caller's scheduler identity. Module code has a real `script` Instance,
@@ -2507,9 +2496,6 @@ fn step_with_limits_for(
 ) -> StepReport {
     let budget = budget.min(NONYIELDING_LIMIT);
     let mut report = StepReport::default();
-    if only_thread.is_none() {
-        report.errors = std::mem::take(&mut scheduler.borrow_mut().run_now_errors);
-    }
     let mut resumed_keys = Vec::new();
 
     // A targeted resume (interactive job or immediate callback) deliberately

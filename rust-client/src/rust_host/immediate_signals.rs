@@ -23,17 +23,7 @@
 //! queue starts a fresh outermost level, so what it fires runs inside it, before
 //! the next handler of the outer fire (Roblox's nested order).
 //!
-//! A received replication packet counts as one such call (`received_packet`):
-//! the real client fires a packet's signals while it reads the packet, so the
-//! handlers of what Rove fires while applying it (server events such as
-//! OnClientEvent; notification receipts kept for the frame are not covered
-//! here) run before the next packet (or
-//! the rest of this one: `session::split_after_events`) is applied and see the
-//! world as the packet had left it at that point. Rove may apply several
-//! packets before a frame runs; without this an OnClientEvent handler ran
-//! after a later packet had already destroyed the Instance it was handed
-//! (Arsenal's `Interpolate` rocket lost its `Speed` child, or became nil).
-//! Other engine-originated fires (physics, input, frame phases) happen
+//! Engine-originated fires (replication, physics, input, frame phases) happen
 //! outside any API call and stay where they were: queued, and run by the
 //! scheduler step that follows that engine step. Fires in a desynchronized
 //! (parallel) context, ConnectParallel handlers, and a RemoteEvent's held
@@ -175,19 +165,6 @@ pub(crate) fn deferred_scope<R>(lua: &Lua, f: impl FnOnce() -> R) -> R {
 /// only from a binding that Lua calls directly, with `f` holding every borrow
 /// the call makes, so none is alive when handlers run.
 pub(crate) fn api_call<R>(lua: &Lua, f: impl FnOnce() -> mlua::Result<R>) -> mlua::Result<R> {
-    drain_after(lua, f)
-}
-
-/// Apply one received replication packet with `f`, then (outside any API
-/// call) start the handlers it fired, each up to its first yield, before the
-/// next packet. `f` must release every borrow before it returns. Nothing runs
-/// early in a Deferred place: no fire there asks for it.
-pub(crate) fn received_packet<R>(lua: &Lua, f: impl FnOnce() -> R) -> R {
-    drain_after(lua, f)
-}
-
-/// Run `f` one level deeper; the outermost level then starts what it fired.
-fn drain_after<R>(lua: &Lua, f: impl FnOnce() -> R) -> R {
     let Some(state) = state(lua) else { return f() };
     let outer = state.depth.get();
     let mark = state.pending.borrow().len();
