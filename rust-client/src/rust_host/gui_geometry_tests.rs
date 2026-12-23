@@ -653,8 +653,11 @@ fn text_chat_configurations_report_where_the_chat_lays_them_out() {
         cw.WidthScale = 1.5
         check("capped width", cw.AbsoluteSize, V(475, 135.5))
         cw.WidthScale = 1
+        -- HeightScale stores 0.5..2 (real 0.751 reads 3 back as 2), so in
+        -- this window the window stays under its 275 cap: 0.25 x 2 x 542.
         cw.HeightScale = 3
-        check("capped height", cw.AbsoluteSize, V(400, 275))
+        check("clamped scale", cw.HeightScale, 2)
+        check("tallest height", cw.AbsoluteSize, V(400, 271))
         cw.HeightScale = 1
         -- A window that is off takes its tabs with it and leaves the bar
         -- under the border.
