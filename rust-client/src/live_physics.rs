@@ -2143,11 +2143,14 @@ fn resolve_snapshot_parts(
     let workspace = received_workspace_id(view, &root)?.to_owned();
     let gravity =
         received::property(view, &workspace, "Gravity").and_then(|value| value.as_f64())?;
+    // A script may set any speed from 0 up, math.huge included (stored as a tagged
+    // number, which is no f64 here); the simulation runs at most MAX_WALK_SPEED.
     let walk_speed = if humanoid_node.has_property("WalkSpeed") {
-        humanoid_node.property_f64("WalkSpeed")?
+        humanoid_node.property_f64("WalkSpeed").unwrap_or(MAX_WALK_SPEED)
     } else {
         received::property(view, &humanoid, "WalkSpeed").and_then(|value| value.as_f64())?
-    };
+    }
+    .clamp(0.0, MAX_WALK_SPEED);
     let walk_speed_revision = humanoid_node
         .metadata_u64("property_revisions", "WalkSpeed")
         .unwrap_or(0);

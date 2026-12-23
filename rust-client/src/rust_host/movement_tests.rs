@@ -1158,11 +1158,17 @@ fn owned_part_feedback_rejects_stale_property_revisions() {
 #[test]
 fn gravity_validation_and_queue_limit_do_not_partially_write_workspace() {
     let (lua, world) = runtime();
+    let original = world::get_property(&world, "ws", "Gravity").unwrap();
+    // Real 0.751 client: NaN leaves Gravity, other numbers are clamped to 0..1000.
+    lua.load("workspace.Gravity=0/0").exec().unwrap();
+    assert_eq!(world::get_property(&world, "ws", "Gravity").unwrap(), original);
+    let clamped: Vec<f64> = lua
+        .load("local r={} for _,v in {math.huge,-1,1000001} do workspace.Gravity=v table.insert(r,workspace.Gravity) end return r")
+        .eval()
+        .unwrap();
+    assert_eq!(clamped, vec![1000.0, 0.0, 1000.0]);
+    world.borrow_mut().effects.remove("movement_intents");
     let before = world::get_property(&world, "ws", "Gravity").unwrap();
-    // Roblox (checked with oc-luau): a non-numeric string writes 0 with a warning rather
-    // than failing, so only out-of-range numbers are checked here.
-    lua.load("for _,v in {math.huge,0/0,-1,1000001} do assert(not pcall(function() workspace.Gravity=v end)) end").exec().unwrap();
-    assert_eq!(world::get_property(&world, "ws", "Gravity").unwrap(), before);
     super::limit_actor_intents(&lua, 0);
     assert!(!lua.load("return pcall(function() workspace.Gravity=0 end)").eval::<bool>().unwrap());
     assert_eq!(world::get_property(&world, "ws", "Gravity").unwrap(), before);
@@ -1176,11 +1182,15 @@ fn gravity_validation_and_queue_limit_do_not_partially_write_workspace() {
 #[test]
 fn walk_speed_validation_and_queue_capacity_precede_property_mutation() {
     let (lua, world) = runtime();
+    // Real 0.751 client: any speed from 0 up is stored, math.huge included; NaN and
+    // negative speeds are 0.
+    let speeds: Vec<f64> = lua
+        .load("h=game:GetService('Players'):FindFirstChild('LocalPlayer').Character.Humanoid; local r={} for _,v in {math.huge,0/0,-1,10001} do h.WalkSpeed=v table.insert(r,h.WalkSpeed) end return r")
+        .eval()
+        .unwrap();
+    assert_eq!(speeds, vec![f64::INFINITY, 0.0, 0.0, 10001.0]);
+    world.borrow_mut().effects.remove("movement_intents");
     let before = world::get_property(&world, "hum", "WalkSpeed").ok();
-    // Roblox (checked with oc-luau): a non-numeric string writes 0 with a warning rather
-    // than failing, so only out-of-range numbers are checked here.
-    lua.load("h=game:GetService('Players'):FindFirstChild('LocalPlayer').Character.Humanoid; for _,v in {math.huge,0/0,-1,10001} do assert(not pcall(function() h.WalkSpeed=v end)) end").exec().unwrap();
-    assert_eq!(world::get_property(&world, "hum", "WalkSpeed").ok(), before);
     super::limit_actor_intents(&lua, 0);
     assert!(!lua.load("return pcall(function() h.WalkSpeed=24 end)").eval::<bool>().unwrap());
     assert_eq!(world::get_property(&world, "hum", "WalkSpeed").ok(), before);

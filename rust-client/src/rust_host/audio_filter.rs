@@ -38,14 +38,14 @@ pub(super) fn set_dynamics(
     value: Value,
 ) -> mlua::Result<bool> {
     let raw = match (ctx.borrow().nodes.class_name(id), key) {
-        (Some("AudioCompressor"), "Threshold") => json!(number_value(&value)?.clamp(-60., 0.)),
-        (Some("AudioCompressor"), "Ratio") => json!(number_value(&value)?.clamp(1., 50.)),
-        (Some("AudioCompressor"), "MakeupGain") => json!(number_value(&value)?.clamp(-30., 30.)),
-        (Some("AudioCompressor"), "Attack") => json!(number_value(&value)?.clamp(0.0001, 0.5)),
-        (Some("AudioCompressor"), "Release") => json!(number_value(&value)?.clamp(0.01, 5.)),
-        (Some("AudioLimiter"), "MaxLevel") => json!(number_value(&value)?.clamp(-12., 0.)),
-        (Some("AudioLimiter"), "Release") => json!(number_value(&value)?.clamp(0.001, 1.)),
-        (Some("AudioGate"), "Release" | "Attack") => json!(number_value(&value)?.clamp(0.001, 5.)),
+        (Some("AudioCompressor"), "Threshold") => json!(f32_bounded(number_value(&value)?, -60., 0.)),
+        (Some("AudioCompressor"), "Ratio") => json!(f32_bounded(number_value(&value)?, 1., 50.)),
+        (Some("AudioCompressor"), "MakeupGain") => json!(f32_bounded(number_value(&value)?, -30., 30.)),
+        (Some("AudioCompressor"), "Attack") => json!(f32_bounded(number_value(&value)?, 0.0001, 0.5)),
+        (Some("AudioCompressor"), "Release") => json!(f32_bounded(number_value(&value)?, 0.01, 5.)),
+        (Some("AudioLimiter"), "MaxLevel") => json!(f32_bounded(number_value(&value)?, -12., 0.)),
+        (Some("AudioLimiter"), "Release") => json!(f32_bounded(number_value(&value)?, 0.001, 1.)),
+        (Some("AudioGate"), "Release" | "Attack") => json!(f32_bounded(number_value(&value)?, 0.001, 5.)),
         (Some("AudioGate"), "Threshold") => {
             let range = values::to_json(lua, &value)?;
             let bounds = parse_number_range_payload(&range["$number_range"])
@@ -107,14 +107,15 @@ pub(super) fn set_distortion(
         ctx,
         id,
         key,
-        json!(number_value(&value)?.clamp(0., 1.)),
+        json!(f32_bounded(number_value(&value)?, 0., 1.)),
     )?;
     Ok(true)
 }
 
 fn bounds(key: &str) -> (f64, f64) {
     match key {
-        "Frequency" => (0.1, 20.),
+        // Real 0.751 client: Frequency = 0 and below read 0.
+        "Frequency" => (0., 20.),
         "Skew" => (-1., 1.),
         _ => (0., 1.),
     }
@@ -131,7 +132,7 @@ pub(super) fn set_tremolo(
         return Ok(false);
     }
     let (min, max) = bounds(key);
-    let value = number_value(&value)?.clamp(min, max);
+    let value = f32_bounded(number_value(&value)?, min, max);
     world::set_property(lua, ctx, id, key, json!(value))?;
     Ok(true)
 }
@@ -219,7 +220,7 @@ pub(super) fn set_equalizer(
             .ok_or_else(|| err("AudioEqualizer.MidRange requires a NumberRange"))?;
         json!({"$number_range": bounds.map(|hz| hz.clamp(200., 20000.))})
     } else {
-        json!(number_value(&value)?.clamp(-80., 10.))
+        json!(f32_bounded(number_value(&value)?, -80., 10.))
     };
     world::set_property(lua, ctx, id, key, raw)?;
     Ok(true)

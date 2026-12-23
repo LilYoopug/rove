@@ -12662,6 +12662,7 @@ mod tests {
         ));
         crate::rust_host::install_bindings(&lua, &ctx).unwrap();
         frame_phases::install_world(&ctx);
+        crate::rust_host::write_rules::off_for_tests();
         (lua, ctx, sched)
     }
 

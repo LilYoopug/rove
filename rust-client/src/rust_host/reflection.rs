@@ -1650,6 +1650,19 @@ pub(super) fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     world::register_method(ctx, "ReflectionService", "GetClasses", get_classes);
     world::register_method(ctx, "ReflectionService", "GetPropertiesOfClass", get_properties);
     world::register_getter(ctx, "Capabilities", capabilities_getter);
+    // `inst.Capabilities = SecurityCapabilities.new(...)` is stored as its bit mask, as
+    // a server sends it (real 0.751 client: the write is taken and reads back; nil
+    // fails as "SecurityCapabilities expected, got nil").
+    world::register_setter(ctx, "Capabilities", |lua, ctx, id, value| {
+        let Value::UserData(set) = &value else {
+            return Ok(false);
+        };
+        let Ok(mask) = set.borrow::<SecurityCapabilities>().map(|set| set.0) else {
+            return Ok(false);
+        };
+        world::set_property(lua, ctx, id, "Capabilities", serde_json::json!(mask))?;
+        Ok(true)
+    });
 
     let constructors = lua.create_table()?;
     constructors.set(

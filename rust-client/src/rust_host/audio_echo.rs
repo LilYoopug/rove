@@ -28,7 +28,7 @@ pub(super) fn set_modulation(
         ctx,
         id,
         key,
-        json!(number_value(&value)?.clamp(min, max)),
+        json!(f32_bounded(number_value(&value)?, min, max)),
     )?;
     Ok(true)
 }
@@ -87,7 +87,7 @@ pub(super) fn setter(
         ctx,
         id,
         key,
-        json!(number_value(&value)?.clamp(min, max)),
+        json!(f32_bounded(number_value(&value)?, min, max)),
     )?;
     Ok(true)
 }

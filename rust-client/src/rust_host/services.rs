@@ -2211,25 +2211,23 @@ fn players_property_setter(
             "property '{key}' is read-only"
         ))),
         "RespawnTime" => {
+            // Roblox (real 0.751 client): any number is stored and read back as
+            // written, negative, infinite or NaN included.
             let secs = match value {
                 Value::Integer(n) => n as f64,
                 Value::Number(n) => n,
                 _ => {
                     return Err(mlua::Error::RuntimeError(
-                        "Players.RespawnTime must be a non-negative finite number".into(),
+                        "Players.RespawnTime must be a number".into(),
                     ))
                 }
             };
-            if !secs.is_finite() || secs < 0.0 {
-                return Err(mlua::Error::RuntimeError(
-                    "Players.RespawnTime must be a non-negative finite number".into(),
-                ));
-            }
             let prev = world::get_property(ctx, id, "RespawnTime")
                 .ok()
                 .and_then(|v| v.as_f64())
                 .unwrap_or(5.0);
-            world::set_engine_property(ctx, id, "RespawnTime", json!(secs), None)?;
+            let stored = values::to_json(lua, &Value::Number(secs))?;
+            world::set_engine_property(ctx, id, "RespawnTime", stored, None)?;
             if (prev - secs).abs() > f64::EPSILON
                 && lua.app_data_ref::<super::signals::SignalHubRef>().is_some()
             {
@@ -5917,10 +5915,9 @@ fn sound_service_setter(
                     ))
                 }
             };
-            if !num.is_finite() || num <= 0.0 {
-                return Err(mlua::Error::RuntimeError(
-                    "SoundService.DistanceFactor must be greater than 0".into(),
-                ));
+            // Bounded by `write_rules` as the real client bounds it (0 is allowed).
+            if !num.is_finite() {
+                return Ok(true);
             }
             let prev =
                 sound_service_effective_f64(lua, ctx, id, "DistanceFactor", 3.33, false);
@@ -5939,10 +5936,9 @@ fn sound_service_setter(
                     )))
                 }
             };
-            if !num.is_finite() || num < 0.0 {
-                return Err(mlua::Error::RuntimeError(format!(
-                    "SoundService.{key} must be greater than or equal to 0"
-                )));
+            // Bounded by `write_rules` (0.001..FLT_MAX), as the real client bounds it.
+            if !num.is_finite() {
+                return Ok(true);
             }
             let prev = sound_service_effective_f64(lua, ctx, id, key, 1.0, true);
             with_sound_service_state(lua, ctx, |state| {
@@ -7923,9 +7919,10 @@ fn workspace_property_getter(
     }
     match key {
         "DistributedGameTime" => Ok(Some(Value::Number(workspace_time(lua, ctx, id)))),
+        // A script's NaN reads back NaN (real 0.751 client).
         "FallenPartsDestroyHeight" => {
             if let Ok(val) = world::get_property(ctx, id, "FallenPartsDestroyHeight") {
-                if let Some(num) = val.as_f64().filter(|n| n.is_finite()) {
+                if let Ok(num) = values::json_number(&val) {
                     return Ok(Some(Value::Number(num)));
                 }
             }
@@ -7956,23 +7953,18 @@ fn workspace_property_setter(
                     )))
                 }
             };
-            if !num.is_finite() {
-                return Err(mlua::Error::RuntimeError(format!(
-                    "Workspace.{key} must be a finite number"
-                )));
-            }
+            // Roblox (real 0.751 client): NaN and infinities are stored as written
+            // (`write_rules` holds FallenPartsDestroyHeight to -50000..50000).
+            let stored = world::get_property(ctx, id, key).ok();
+            let prev = stored.as_ref().and_then(|v| values::json_number(v).ok());
             let prev = match key {
-                "FallenPartsDestroyHeight" => world::get_property(ctx, id, key)
-                    .ok()
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(-500.0),
-                _ => world::get_property(ctx, id, key)
-                    .ok()
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(f64::NAN),
+                "FallenPartsDestroyHeight" => prev.unwrap_or(-500.0),
+                _ => prev.unwrap_or(f64::NAN),
             };
-            world::set_engine_property(ctx, id, key, json!(num), None)?;
-            if (prev.is_nan() || (prev - num).abs() > f64::EPSILON)
+            world::set_engine_property(ctx, id, key, values::to_json(lua, &Value::Number(num))?, None)?;
+            // NaN to NaN is no change; any other move is (NaN included).
+            let same = (prev - num).abs() <= f64::EPSILON || (prev.is_nan() && num.is_nan());
+            if !same
                 && lua.app_data_ref::<super::signals::SignalHubRef>().is_some()
             {
                 world::emit_property_changed_direct(lua, ctx, id, key)?;
@@ -8700,43 +8692,34 @@ fn marketplace_service_readonly_setter(
 pub(super) mod social_records;
 
 
-fn parse_time_of_day(raw: &str) -> mlua::Result<f64> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > 32 {
-        return Err(mlua::Error::RuntimeError(
-            "Lighting.TimeOfDay expects 'HH:MM:SS' or 'HH:MM'".into(),
-        ));
+/// `Lighting.TimeOfDay = text` as the real 0.751 client reads it (23 Dec 2026): up to
+/// three ':'-separated whole numbers, each read strictly (no spaces), hours then minutes
+/// then seconds, anything after the third ignored; the total wraps into one day.
+/// "25:00:00" is 01:00:00, "-1:00:00" 23:00:00, "12:61:07" 13:01:07, "7" 07:00:00,
+/// "42" 18:00:00 and "1:2:3:4" 01:02:03; " 3:00:00" and "abc" fail with boost's "bad
+/// lexical cast" message and "" with "basic_string".
+pub(crate) fn parse_time_of_day(raw: &str) -> mlua::Result<f64> {
+    if raw.is_empty() {
+        return Err(mlua::Error::RuntimeError("basic_string".into()));
     }
-    let parts: Vec<&str> = trimmed.split(':').collect();
-    if !matches!(parts.len(), 2 | 3) {
-        return Err(mlua::Error::RuntimeError(
-            "Lighting.TimeOfDay expects 'HH:MM:SS' or 'HH:MM'".into(),
-        ));
-    }
-    let parse_part = |part: &str| -> mlua::Result<u32> {
-        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+    let field = |part: &str| -> mlua::Result<i64> {
+        let digits = part.strip_prefix(['-', '+']).unwrap_or(part);
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
             return Err(mlua::Error::RuntimeError(
-                "Lighting.TimeOfDay expects non-negative integer fields".into(),
+                "bad lexical cast: source type value could not be interpreted as target".into(),
             ));
         }
-        part.parse::<u32>().map_err(|_| {
-            mlua::Error::RuntimeError("Lighting.TimeOfDay component overflow".into())
+        part.parse::<i32>().map(i64::from).map_err(|_| {
+            mlua::Error::RuntimeError(
+                "bad lexical cast: source type value could not be interpreted as target".into(),
+            )
         })
     };
-    let hh = parse_part(parts[0])?;
-    let mm = parse_part(parts[1])?;
-    let ss = if parts.len() == 3 {
-        parse_part(parts[2])?
-    } else {
-        0
-    };
-    if mm >= 60 || ss >= 60 || hh > 24 || (hh == 24 && (mm != 0 || ss != 0)) {
-        return Err(mlua::Error::RuntimeError(
-            "Lighting.TimeOfDay is out of 24-hour range".into(),
-        ));
+    let mut seconds = 0i64;
+    for (part, scale) in raw.split(':').zip([3600, 60, 1]) {
+        seconds += field(part)? * scale;
     }
-    let total_secs = ((hh % 24) * 3600 + mm * 60 + ss) as f64;
-    Ok(total_secs / 60.0)
+    Ok(seconds.rem_euclid(86_400) as f64 / 60.0)
 }
 
 fn format_time_of_day(minutes: f64) -> String {
@@ -8853,7 +8836,14 @@ fn lighting_property_getter(
             let formatted = format_time_of_day(mins);
             Ok(Some(Value::String(lua.create_string(&formatted)?)))
         }
-        "GeographicLatitude" => Ok(Some(Value::Number(lighting_effective_latitude(ctx, id)))),
+        // As stored, infinities and NaN included (real 0.751 client); the sun and moon
+        // use `lighting_effective_latitude`, which keeps the default for those.
+        "GeographicLatitude" => Ok(Some(Value::Number(
+            world::get_property(ctx, id, "GeographicLatitude")
+                .ok()
+                .and_then(|v| values::json_number(&v).ok())
+                .unwrap_or_else(|| lighting_effective_latitude(ctx, id)),
+        ))),
         "LightingChanged" => super::signals::signal(lua, ctx, id, "LightingChanged").map(Some),
         _ => Ok(None),
     }
@@ -8871,12 +8861,14 @@ fn lighting_property_setter(
     }
     match key {
         "ClockTime" => {
+            // `write_rules` has made it whole seconds within 0..24 (out of range is 0).
             let hours = match value {
                 Value::Integer(n) => n as f64,
                 Value::Number(n) if n.is_finite() => n,
+                Value::Number(_) => 0.0,
                 _ => {
                     return Err(mlua::Error::RuntimeError(
-                        "Lighting.ClockTime must be a finite number".into(),
+                        "Lighting.ClockTime must be a number".into(),
                     ))
                 }
             };
@@ -8894,17 +8886,19 @@ fn lighting_property_setter(
             Ok(true)
         }
         "GeographicLatitude" => {
+            // Roblox (real 0.751 client): stored as written, infinities included.
             let lat = match value {
                 Value::Integer(n) => n as f64,
-                Value::Number(n) if n.is_finite() => n,
+                Value::Number(n) => n,
                 _ => {
                     return Err(mlua::Error::RuntimeError(
-                        "Lighting.GeographicLatitude must be a finite number".into(),
+                        "Lighting.GeographicLatitude must be a number".into(),
                     ))
                 }
             };
             let prev = lighting_effective_latitude(ctx, id);
-            world::set_engine_property(ctx, id, "GeographicLatitude", json!(lat), None)?;
+            let stored = values::to_json(lua, &Value::Number(lat))?;
+            world::set_engine_property(ctx, id, "GeographicLatitude", stored, None)?;
             if (prev - lat).abs() > 1e-12
                 && lua.app_data_ref::<super::signals::SignalHubRef>().is_some()
             {

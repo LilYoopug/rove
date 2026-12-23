@@ -52,6 +52,8 @@ fn setup_with(live_driven: bool, extra: Vec<Json>) -> (Lua, world::WorldRef, sch
     scheduler::install(&lua, &sched).unwrap();
     let ctx = Rc::new(RefCell::new(world::World::from_snapshot(&snapshot, None).unwrap()));
     crate::rust_host::install_bindings(&lua, &ctx).unwrap();
+    // Touch scenes use sizes no script can set (a 3200-stud deck).
+    crate::rust_host::write_rules::off_for_tests();
     frame_phases::install_world(&ctx);
     if live_driven {
         world::set_engine_property(&ctx, "hum", "__HumanoidStateFeedback", json!(8), None).unwrap();

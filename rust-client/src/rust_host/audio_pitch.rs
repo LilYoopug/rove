@@ -18,7 +18,7 @@ pub(super) fn setter(
         ctx,
         id,
         key,
-        json!(number_value(&value)?.clamp(0.5, 2.)),
+        json!(f32_bounded(number_value(&value)?, 0.5, 2.)),
     )?;
     Ok(true)
 }

@@ -355,13 +355,14 @@ fn video_input_configuration_does_not_imply_camera_readiness() {
         local input = Instance.new("VideoDeviceInput", folder)
         assert(input.Active == false and input.CameraId == "" and input.IsReady == false)
         assert(input.CaptureQuality == Enum.VideoDeviceCaptureQuality.Default)
+        -- A real 0.751 client drops script writes of CameraId and Active.
         input.CameraId = "offline-test"
         input.CaptureQuality = Enum.VideoDeviceCaptureQuality.High
         input.Active = true
-        assert(input.Active and input.IsReady == false)
+        assert(input.CameraId == "" and not input.Active and input.IsReady == false)
         assert(not pcall(function() input.IsReady = true end))
         local copy = folder:Clone().VideoDeviceInput
-        assert(copy.CameraId == "offline-test" and copy.Active and copy.IsReady == false)
+        assert(copy.CameraId == "" and not copy.Active and copy.IsReady == false)
         assert(copy.CaptureQuality == Enum.VideoDeviceCaptureQuality.High)
         for _,key in {"CameraId","CaptureQuality","Active"} do
             input:ResetPropertyToDefault(key)
@@ -369,7 +370,7 @@ fn video_input_configuration_does_not_imply_camera_readiness() {
         end
         assert(input.CameraId == "" and not input.Active)
         assert(input.CaptureQuality == Enum.VideoDeviceCaptureQuality.Default)
-        assert(copy.CameraId == "offline-test" and copy.Active)
+        assert(copy.CameraId == "" and not copy.Active)
     "#).exec().unwrap();
 }
 

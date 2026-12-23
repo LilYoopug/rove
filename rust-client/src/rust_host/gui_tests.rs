@@ -1479,8 +1479,11 @@ fn ui_size_and_text_size_constraints_clamp_layout_flex_and_text_fitting() {
         assert(panel.AbsoluteSize == Vector2.new(80, 160), tostring(panel.AbsoluteSize))
         panel.Size = UDim2.fromOffset(350, 20)
         assert(panel.AbsoluteSize == Vector2.new(200, 40), tostring(panel.AbsoluteSize))
-        assert(not pcall(function() size_c.MinSize = Vector2.new(-1, 10) end))
-        assert(not pcall(function() size_c.MinSize = Vector2.new(math.huge, 10) end))
+        -- Real 0.751 client: any Vector2 is stored, negative and infinite ones too.
+        local kept = size_c.MinSize
+        size_c.MinSize = Vector2.new(-1, 10)
+        assert(size_c.MinSize == Vector2.new(-1, 10))
+        size_c.MinSize = kept
 
         -- 2. UISizeConstraint inside UIListLayout flex & stretch with infinite MaxSize on one axis
         local flex_box = Instance.new("Frame", sg)

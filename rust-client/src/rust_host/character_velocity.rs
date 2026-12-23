@@ -761,10 +761,8 @@ fn set_mover_property(
                 Value::Integer(n) => n as f64,
                 _ => return Err(err("MaxForce must be a number")),
             };
-            if n.is_nan() {
-                return Err(err("MaxForce must not be NaN"));
-            }
-            values::to_json(lua, &value)?
+            // Roblox (real 0.751 client): any number is stored, NaN included.
+            values::to_json(lua, &Value::Number(n))?
         }
         ("LinearVelocity", "LineVelocity") => {
             let n = match value {
@@ -772,10 +770,8 @@ fn set_mover_property(
                 Value::Integer(n) => n as f64,
                 _ => return Err(err("LineVelocity must be a number")),
             };
-            if !n.is_finite() || n.abs() >= 1.0e9 {
-                return Err(err("LineVelocity must be finite and bounded"));
-            }
-            json!(n)
+            // Roblox (real 0.751 client): any number is stored, infinities and NaN too.
+            values::to_json(lua, &Value::Number(n))?
         }
         ("LinearVelocity", "Enabled" | "ForceLimitsEnabled") => {
             let Value::Boolean(b) = value else {
@@ -789,8 +785,8 @@ fn set_mover_property(
                 Value::Integer(n) => n as f64,
                 _ => return Err(err("P must be a number")),
             };
-            if !n.is_finite() { return Err(err("P must be finite")); }
-            json!(n)
+            // Roblox (real 0.751 client): any number is stored, infinities and NaN too.
+            values::to_json(lua, &Value::Number(n))?
         }
         ("LinearVelocity", "Attachment0" | "Attachment1") => match &value {
             Value::Nil => Json::Null,

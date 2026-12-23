@@ -112,7 +112,7 @@ pub(super) fn active_walk(ctx: &WorldRef, id: &str) -> Option<u64> {
         .and_then(Json::as_u64)
 }
 
-fn velocity(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
+fn velocity(_lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
     if !args.is_empty() { return Err(err("GetMoveVelocity expects no arguments")); }
     let input = match property(ctx, id, "__HumanoidMoveInput") {
         Ok(value) => decode(&value)?,
@@ -126,12 +126,14 @@ fn velocity(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Resu
         }
     };
     let velocity = if input == [0.; 3] { input } else {
-        let speed = property(ctx, id, "WalkSpeed")?.as_f64()
-            .filter(|v| v.is_finite() && (0.0..=crate::live_physics::MAX_WALK_SPEED).contains(v))
-            .ok_or_else(|| err("WalkSpeed is unavailable or outside the supported range"))?;
-        input.map(|v| v * speed)
+        let speed = super::values::json_number(&property(ctx, id, "WalkSpeed")?)
+            .ok()
+            .filter(|v| !v.is_nan())
+            .ok_or_else(|| err("WalkSpeed is unavailable"))?;
+        input.map(|v| if v == 0. { 0. } else { v * speed })
     };
-    Ok(MultiValue::from_vec(vec![world::value_from_json(lua, ctx, &json!({"$vector3":velocity}))?]))
+    let [x, y, z] = velocity.map(|v| v as f32);
+    Ok(MultiValue::from_vec(vec![Value::Vector(mlua::Vector::new(x, y, z))]))
 }
 
 pub(super) fn install(ctx: &WorldRef) {

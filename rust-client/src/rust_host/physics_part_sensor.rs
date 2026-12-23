@@ -514,6 +514,8 @@ mod checks {
     #[test]
     fn ladder_dimensions_clamp_before_readback_and_change_notifications() {
         let (lua, ctx, sched) = tests::setup_world(vec![]);
+        // This checks the script-write clamps the test world turns off.
+        crate::rust_host::write_rules::on_for_tests();
         lua.load(r#"
             local p=Instance.new("Part",workspace)
             p.Anchored=true

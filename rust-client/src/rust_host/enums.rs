@@ -1546,8 +1546,8 @@ pub(crate) fn enum_item_type_name(item: &AnyUserData) -> Option<&'static str> {
 
 /// Roblox's conversion for `instance.Prop = value` on an enum property, checked on a
 /// Roblox server: an item of that enum; a number (or numeric string), truncated to an
-/// int32 with out-of-range and NaN values becoming -2147483648; or an item name (case
-/// sensitive). `None` when the catalog lacks the enum, leaving the value untouched.
+/// int32 (`roblox_int32`); or an item name (case sensitive). `None` when the catalog
+/// lacks the enum, leaving the value untouched.
 pub(crate) fn assign_enum_property(
     lua: &Lua,
     enum_name: &str,
@@ -1600,15 +1600,13 @@ pub(crate) fn assign_enum_property(
     }
 }
 
-/// The engine's double to int32 cast: truncation, with NaN and values outside the
-/// range becoming -2147483648 (Roblox stores `ZIndex = 1e15` that way).
+/// The engine's double to int32 cast as the Mac client (arm64, which Rove presents as)
+/// does it: truncation, saturating at the int32 range, with NaN becoming 0. Read on a
+/// real 0.751 Mac client, 23 Dec 2026: `Frame.ZIndex = 3e9` and `= 1e15` read
+/// 2147483647, `= -3e9` reads -2147483648, `= 0/0` reads 0, `= -2.9` reads -2. (An x86
+/// build's cvttsd2si gives -2147483648 for every out-of-range value instead.)
 pub(crate) fn roblox_int32(number: f64) -> i32 {
-    let truncated = number.trunc();
-    if truncated >= i32::MIN as f64 && truncated <= i32::MAX as f64 {
-        truncated as i32
-    } else {
-        i32::MIN
-    }
+    number as i32
 }
 
 /// The EnumItem already made for `Enum.<enum_name>.<name>`, when it is

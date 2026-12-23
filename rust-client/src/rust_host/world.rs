@@ -6662,7 +6662,8 @@ fn derived_view(
         // client, 23 Dec 2026: SpreadAngle 20, 20 reads 20).
         "VelocitySpread" if class_is_a(class, "ParticleEmitter") => {
             let spread = get_property_from_entry(world, id, "SpreadAngle", entry).ok()?;
-            Some(json!(spread.get("$vector2")?.get(0)?.as_f64()?))
+            let x = spread.get("$vector2")?.get(0)?;
+            super::values::json_number(x).ok().map(|_| x.clone())
         }
         // LocalizedText is the text after localization; Rove applies no
         // translation, so it is Text (read on a real 0.751 client, 23 Dec 2026,
@@ -6781,7 +6782,10 @@ fn derived_write(class: &str, key: &str, value: &Json) -> mlua::Result<Option<(&
     }
     // Setting the old single spread sets both axes of SpreadAngle.
     if key == "VelocitySpread" && class_is_a(class, "ParticleEmitter") {
-        return Ok(value.as_f64().map(|spread| ("SpreadAngle", json!({"$vector2": [spread, spread]}))));
+        // Infinite and NaN spreads stay so (real 0.751 client: VelocitySpread = -1e300
+        // reads -inf, 0/0 reads nan); they arrive as tagged numbers.
+        let spread = super::values::json_number(value).ok().map(|_| value.clone());
+        return Ok(spread.map(|spread| ("SpreadAngle", json!({"$vector2": [spread.clone(), spread]}))));
     }
     if !super::reflection::derives_font(class) {
         return Ok(None);
@@ -11307,7 +11311,9 @@ impl InstanceHandle {
     fn set_name(&self, lua: &Lua, name: Value) -> mlua::Result<()> {
         let ctx = self.ctx()?;
         // Same conversion as any string property: numbers become their text.
-        let name = match assign_declared_type(lua, &ctx, "", "Name", "Primitive", "string", name)? {
+        let name = match assign_declared_type(lua, &ctx, &self.id, "", "Name", "Name", "Primitive", "string", name)?
+            .unwrap_or(Value::Nil)
+        {
             // Roblox (checked): 200000 bytes or more fail, more than 100
             // are cut to 100.
             Value::String(name) if name.as_bytes().len() >= 200_000 => {
@@ -11981,8 +11987,12 @@ impl UserData for InstanceHandle {
                         key,
                     )
                 };
-                let value =
-                    check_roblox_assignment(lua, &ctx, &this.id, &class, raw_key, key, value)?;
+                // None: the write is ignored, as the real client ignores it.
+                let Some(value) =
+                    check_roblox_assignment(lua, &ctx, &this.id, &class, raw_key, key, value)?
+                else {
+                    return Ok(());
+                };
                 if need_scriptable {
                     super::instance_helpers::ensure_property_scriptable(
                         lua, &ctx, &this.id, raw_key,
@@ -14487,13 +14497,13 @@ fn check_roblox_assignment(
     raw_key: &str,
     key: &str,
     value: Value,
-) -> mlua::Result<Value> {
+) -> mlua::Result<Option<Value>> {
     // Script writes only: a name starting with "__" is no more a member than any
     // other undeclared name (Roblox, checked: `frame.__window = 1` fails with
     // "__window is not a valid member of Frame"). Rove's own "__" properties are
     // set from Rust, not through here.
     if !super::enums::api_known() {
-        return Ok(value);
+        return Ok(Some(value));
     }
     let info = assignment_api_info(class, raw_key, key);
     // Roblox (checked): a property its API marks not scriptable is no member for a
@@ -14529,7 +14539,7 @@ fn check_roblox_assignment(
         // Rove-registered members (compat setters) count as known.
         let world = ctx.borrow();
         if world.setters.contains_key(key) || world.keyed_setters.contains_key(key) {
-            return Ok(value);
+            return Ok(Some(value));
         }
         let name = instance_full_name(&world, id).unwrap_or_else(|_| class.to_owned());
         return Err(mlua::Error::RuntimeError(format!(
@@ -14537,9 +14547,24 @@ fn check_roblox_assignment(
         )));
     }
     let Some((category, expected)) = info.property_type else {
-        return Ok(value);
+        return Ok(Some(value));
     };
-    assign_declared_type(lua, ctx, class, key, category, expected, value)
+    let Some(stored) = assign_declared_type(lua, ctx, id, class, raw_key, key, category, expected, value)?
+    else {
+        return Ok(None);
+    };
+    // Roblox (real 0.751 client): some properties check and convert a write, then
+    // drop or rewrite it (Terrain's CFrame and Size, a part's FormFactor, a part's
+    // CollisionGroup = "", a Decal's asset URL).
+    super::write_rules::finish(lua, class, raw_key, key, stored)
+}
+
+/// Another member of an instance, as a script reads it (for write rules bounded by one).
+fn current_member(lua: &Lua, ctx: &WorldRef, id: &str, name: &str) -> Option<Value> {
+    let Value::UserData(object) = instance(lua, ctx, id).ok()? else {
+        return None;
+    };
+    object.get::<Value>(name).ok()
 }
 
 /// Converts an assigned value to a property's declared type the way Roblox does, so every
@@ -14547,9 +14572,9 @@ fn check_roblox_assignment(
 /// - bool: truthiness (`nil` and `false` give false, anything else true).
 /// - float, double, int, int64: numbers and numeric strings (`"0x10"`, `" 3 "`) convert;
 ///   anything else becomes 0 with the warning `value of type nil cannot be converted to
-///   a number`. float stores as float32 (2.7 reads 2.700000047683716), int truncates and
-///   int64 rounds half away from zero; NaN and out-of-range values become the type's
-///   minimum. GUI `TextSize` stores as an int clamped to 1..100.
+///   a number`. Each property then stores the number as `write_rules` measured on a
+///   real 0.751 client: float32 rounding, saturating int conversions, per-property
+///   bounds, and writes the real client ignores (`None`).
 /// - string: a number becomes its text; anything else fails with
 ///   `Unable to assign property Name. string expected, got nil`.
 /// - ContentId takes strings and numbers only, Content only a Content value.
@@ -14559,24 +14584,32 @@ fn check_roblox_assignment(
 ///   `Unable to assign property Part0. BasePart expected, got number` (`Parent` instead
 ///   reports `invalid argument #3 (Instance expected, got number)`).
 /// - other data types: that exact type (`CFrame` is named `CoordinateFrame` and `Rect`
-///   `Rect2D` in the message); PhysicalProperties also takes nil.
+///   `Rect2D` in the message); PhysicalProperties also takes nil. `write_rules::data_type`
+///   then applies the real client's per-property limits (a part's Color is stored as
+///   8-bit channels, its Size within 0.001..2048).
+/// Messages name the property as the script wrote it (`raw_key`).
 fn assign_declared_type(
     lua: &Lua,
     ctx: &WorldRef,
+    id: &str,
     class: &str,
+    raw_key: &str,
     key: &str,
     category: &str,
     expected: &str,
     value: Value,
-) -> mlua::Result<Value> {
+) -> mlua::Result<Option<Value>> {
+    // Roblox (checked on a real 0.751 client): messages name the property as the
+    // script wrote it (`part.brickColor = nil` fails with "Unable to assign property
+    // brickColor. BrickColor expected, got nil").
     let mismatch = |expected: &str, value: &Value| {
         mlua::Error::RuntimeError(format!(
-            "Unable to assign property {key}. {expected} expected, got {}",
+            "Unable to assign property {raw_key}. {expected} expected, got {}",
             luau_typeof(lua, value)
         ))
     };
     match (category, expected) {
-        ("Primitive", "bool") => Ok(Value::Boolean(!matches!(value, Value::Nil | Value::Boolean(false)))),
+        ("Primitive", "bool") => Ok(Some(Value::Boolean(!matches!(value, Value::Nil | Value::Boolean(false))))),
         ("Primitive", "float" | "double" | "int" | "int64") => {
             let number = match &value {
                 Value::Integer(i) => Some(*i as f64),
@@ -14595,43 +14628,32 @@ fn assign_declared_type(
                     0.0
                 }
             };
-            let gui_text_size = key == "TextSize" && class_is_a(class, "GuiObject");
-            // Roblox (checked): text LineHeight stores clamped to 0..3
-            // (4 reads back 3, -1 reads back 0).
-            let gui_line_height = key == "LineHeight" && class_is_a(class, "GuiObject");
-            Ok(Value::Number(match expected {
-                _ if key == "WinchSpeed" && class == "RopeConstraint" && number < 0.0 => 0.0,
-                _ if class == "ControllerPartSensor" && number < 0.0
-                    && matches!(key, "LadderSearchHeight" | "LadderSearchOffset") => 0.0,
-                _ if gui_text_size => super::enums::roblox_int32(number).clamp(1, 100) as f64,
-                _ if gui_line_height => (number as f32 as f64).clamp(0.0, 3.0),
-                "float" => number as f32 as f64,
-                "int" => super::enums::roblox_int32(number) as f64,
-                "int64" => {
-                    let rounded = number.round();
-                    if rounded >= -9_223_372_036_854_775_808.0 && rounded < 9_223_372_036_854_775_808.0 {
-                        rounded
-                    } else {
-                        i64::MIN as f64
-                    }
-                }
-                _ => number,
-            }))
+            let mut read = |name: &str| -> Option<Json> {
+                super::values::to_json(lua, &current_member(lua, ctx, id, name)?).ok()
+            };
+            match super::write_rules::apply(class, key, expected, number, &mut read) {
+                super::write_rules::Outcome::Store(number) => Ok(Some(Value::Number(number))),
+                super::write_rules::Outcome::Keep => Ok(None),
+                super::write_rules::Outcome::Fail(message) => Err(mlua::Error::RuntimeError(message)),
+            }
         }
         ("Primitive", "string") | ("DataType", "ContentId" | "ProtectedString") => match &value {
-            Value::String(_) => Ok(value),
-            Value::Integer(_) | Value::Number(_) => Ok(lua
-                .coerce_string(value.clone())?
-                .map(Value::String)
-                .unwrap_or(value)),
+            Value::String(_) => Ok(Some(value)),
+            Value::Integer(_) | Value::Number(_) => Ok(Some(
+                lua.coerce_string(value.clone())?
+                    .map(Value::String)
+                    .unwrap_or(value),
+            )),
             _ => Err(mismatch(expected, &value)),
         },
-        ("Enum", enum_name) => Ok(super::enums::assign_enum_property(lua, enum_name, key, &value)?
-            .map(Value::UserData)
-            .unwrap_or(value)),
+        ("Enum", enum_name) => Ok(Some(
+            super::enums::assign_enum_property(lua, enum_name, raw_key, &value)?
+                .map(Value::UserData)
+                .unwrap_or(value),
+        )),
         ("Class", expected_class) => {
             if value.is_nil() {
-                return Ok(value);
+                return Ok(Some(value));
             }
             if luau_typeof(lua, &value) != "Instance" {
                 if key == "Parent" {
@@ -14648,33 +14670,21 @@ fn assign_declared_type(
             });
             match given {
                 Some(given) if !class_is_a(&given, expected_class) => Err(mlua::Error::RuntimeError(format!(
-                    "Expected {expected_class} got {given} for {class}.{key}."
+                    "Expected {expected_class} got {given} for {class}.{raw_key}."
                 ))),
-                _ => Ok(value),
+                _ => Ok(Some(value)),
             }
         }
-        ("DataType", "PhysicalProperties") if value.is_nil() => Ok(value),
+        ("DataType", "PhysicalProperties") if value.is_nil() => Ok(Some(value)),
         (
             "DataType",
             "Vector3" | "Vector2" | "CFrame" | "UDim" | "UDim2" | "Color3" | "BrickColor" | "Rect"
             | "NumberRange" | "NumberSequence" | "ColorSequence" | "Ray" | "Faces" | "Axes" | "Font"
-            | "PhysicalProperties" | "Content",
+            | "PhysicalProperties" | "Content" | "SecurityCapabilities",
         ) => {
             if luau_typeof(lua, &value) == expected {
-                // Roblox: a BasePart's Size is at least 0.001 on each axis (zero and
-                // negative components read back 0.001), so physics, raycasts and
-                // GetExtentsSize never see a degenerate box.
-                if key == "Size" && expected == "Vector3" && class_is_a(class, "BasePart") {
-                    if let Value::Vector(v) = value {
-                        const MIN: f32 = 0.001;
-                        let clamp = |c: f32| if c < MIN { MIN } else { c };
-                        let (x, y, z) = (clamp(v.x()), clamp(v.y()), clamp(v.z()));
-                        if (x, y, z) != (v.x(), v.y(), v.z()) {
-                            return Ok(Value::Vector(mlua::Vector::new(x, y, z)));
-                        }
-                    }
-                }
-                return Ok(value);
+                let mut read = |name: &str| current_member(lua, ctx, id, name);
+                return super::write_rules::data_type(lua, class, key, value, &mut read);
             }
             let named = match expected {
                 "CFrame" => "CoordinateFrame",
@@ -14683,7 +14693,7 @@ fn assign_declared_type(
             };
             Err(mismatch(named, &value))
         }
-        _ => Ok(value),
+        _ => Ok(Some(value)),
     }
 }
 

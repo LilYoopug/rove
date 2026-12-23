@@ -4339,8 +4339,12 @@ fn gui_service_property(
         }
         "PreferredTransparency" => json!(0),
         "MenuIsOpen" | "IsModalDialog" | "IsWindows" => Json::Bool(false),
-        // True on a real 0.751 desktop client too (read on a Mac, 23 Dec 2026).
-        "TouchControlsEnabled" => Json::Bool(true),
+        // True on a real 0.751 desktop client too (read on a Mac, 23 Dec 2026), until a
+        // script sets it: `GuiService.TouchControlsEnabled = false` reads false there.
+        "TouchControlsEnabled" => super::world::get_property(ctx, id, key)
+            .ok()
+            .filter(Json::is_boolean)
+            .unwrap_or(Json::Bool(true)),
         "ReducedMotionEnabled" => Json::Bool(false),
         "SelectedCoreObject" => Json::Null,
         _ => return Ok(None),
@@ -5851,20 +5855,10 @@ fn set_size_constraint_property(
         return Ok(false);
     }
     let encoded = super::values::to_json(lua, &value)?;
-    let Some(components) = vector2_or_inf(&encoded) else {
+    // Roblox (real 0.751 client): any Vector2 is stored as written, negative
+    // components included (`MinSize = Vector2.new(1.5, -2.25)` reads back so).
+    if vector2_or_inf(&encoded).is_none() {
         return Err(err(format!("{key} requires Vector2")));
-    };
-    let allow_inf = key == "MaxSize";
-    for component in components {
-        if component.is_nan()
-            || component < 0.0
-            || (component.is_infinite() && !allow_inf)
-        {
-            return Err(err(format!(
-                "{key} components must be nonnegative{}",
-                if allow_inf { "" } else { " and finite" }
-            )));
-        }
     }
     world::set_property(lua, ctx, id, key, encoded)?;
     Ok(true)
@@ -6068,8 +6062,13 @@ fn textbox_value(ctx: &WorldRef, id: &str, key: &str) -> Option<i32> {
     if ctx.borrow().focused_textbox.as_deref() != Some(id) || !textbox_is_focusable(ctx, id) {
         // Only the selection anchor reads -1 on a box nobody is editing: read
         // on a real 0.751 client, 23 Dec 2026, an unfocused TextBox reads
-        // CursorPosition 1 (its stored value) and SelectionStart -1.
-        return (key != "CursorPosition").then_some(-1);
+        // CursorPosition 1 (its stored value) and SelectionStart -1, until a
+        // script sets it (`box.SelectionStart = 7` then reads 7 there).
+        let stored = || {
+            let n = super::world::get_property(ctx, id, key).ok()?.as_f64()?;
+            Some(n as i32)
+        };
+        return (key != "CursorPosition").then(|| stored().unwrap_or(-1));
     }
     let world = ctx.borrow();
     Some(if key == "CursorPosition" {

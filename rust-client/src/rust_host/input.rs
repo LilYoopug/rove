@@ -269,11 +269,16 @@ fn setter(lua: &Lua, ctx: &WorldRef, id: &str, value: Value, key: &str) -> mlua:
         return Ok(true);
     }
     if key == "MouseDeltaSensitivity" {
-        let number = v.as_f64().ok_or_else(|| {
-            mlua::Error::RuntimeError("MouseDeltaSensitivity must be numeric".into())
-        })?;
-        s.properties
-            .insert(key.into(), json!((number as f32).clamp(-10.0, 10.0)));
+        // Real 0.751 client: clamped to -10..10 (`write_rules`), NaN stored.
+        let number = match &v {
+            Json::Object(_) => super::values::json_number(&v)?,
+            _ => v.as_f64().ok_or_else(|| {
+                mlua::Error::RuntimeError("MouseDeltaSensitivity must be numeric".into())
+            })?,
+        };
+        let number = (number as f32).clamp(-10.0, 10.0) as f64;
+        let stored = if number.is_finite() { json!(number) } else { json!({"$number": "nan"}) };
+        s.properties.insert(key.into(), stored);
         return Ok(true);
     }
     Ok(false)

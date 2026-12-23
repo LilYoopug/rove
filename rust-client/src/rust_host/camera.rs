@@ -2631,18 +2631,24 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
             return Ok(None);
         }
         camera(ctx, id)?;
-        Ok(Some(Value::Number(head_scale_val(ctx, id))))
+        // A script's value reads back as written (see the setter); 1 until then.
+        let stored = world::get_property(ctx, id, "HeadScale").ok();
+        let scale = stored.and_then(|v| values::json_number(&v).ok()).unwrap_or(1.0);
+        Ok(Some(Value::Number(scale)))
     });
     world::register_setter(ctx, "HeadScale", |lua, ctx, id, value| {
         if !world::is_a(ctx, id, "Camera") {
             return Ok(false);
         }
         camera(ctx, id)?;
-        let n = finite_number_arg(Some(&value), "Camera.HeadScale")?;
-        if n <= 0. {
-            return Err(error("Camera.HeadScale must be positive"));
-        }
-        world::set_property(lua, ctx, id, "HeadScale", json!(n))?;
+        // Roblox (real 0.751 client): any float is stored and read back, zero,
+        // negative, infinite and NaN scales included (the VR scale ignores them).
+        let n = match value {
+            Value::Integer(n) => n as f64,
+            Value::Number(n) => n,
+            _ => return Err(error("Camera.HeadScale expects a number")),
+        };
+        world::set_property(lua, ctx, id, "HeadScale", values::to_json(lua, &Value::Number(n))?)?;
         Ok(true)
     });
     for key in ["HeadLocked", "VRTiltAndRollEnabled"] {

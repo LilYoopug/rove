@@ -1410,7 +1410,8 @@ fn providers_return_independent_editable_trees_and_register_edits() {
         local copy=game:GetService("KeyframeSequenceProvider"):GetKeyframeSequenceAsync(hash)
         assert(copy.Name=="Edited" and copy.AuthoredHipHeight==2.5 and copy.Length==3)
         local pose=copy:GetKeyframes()[2]:GetPoses()[1]:GetSubPoses()[1]
-        assert(pose.CFrame.X==9 and pose.MaskWeight==0.25 and pose.EasingStyle==Enum.PoseEasingStyle.Cubic)
+        -- A real 0.751 client drops a script's Pose.MaskWeight write: it stays 0.
+        assert(pose.CFrame.X==9 and pose.MaskWeight==0 and pose.EasingStyle==Enum.PoseEasingStyle.Cubic)
         copy:Destroy()
         local again=provider:GetAnimationClipAsync("asset")
         assert(again~=original and again:GetKeyframes()[2].Root.Arm.CFrame.X==4)

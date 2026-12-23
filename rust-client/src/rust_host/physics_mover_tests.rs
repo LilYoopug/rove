@@ -2,7 +2,19 @@
 use super::*;
 
 fn run(scenario: &str) {
+    run_in(scenario, false)
+}
+
+/// `run`, with the script-write rules the test world turns off back on.
+fn run_with_rules(scenario: &str) {
+    run_in(scenario, true)
+}
+
+fn run_in(scenario: &str, rules: bool) {
     let (lua, _ctx, _sched) = tests::setup_world(Vec::new());
+    if rules {
+        crate::rust_host::write_rules::on_for_tests();
+    }
     let setup = r#"
         workspace.Gravity = 0
         local function body(x)
@@ -18770,7 +18782,8 @@ fn weak_winch_keeps_rope_rebound_and_remaining_travel() {
 
 #[test]
 fn rope_winch_reels_both_ways_and_preserves_slack_when_off() {
-    run(r#"
+    // The winch write clamps are checked too.
+    run_with_rules(r#"
         local q,b = body(10)
         q.Anchored = true
         local rope=Instance.new("RopeConstraint",p)

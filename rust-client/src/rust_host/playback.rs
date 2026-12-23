@@ -2967,6 +2967,12 @@ fn number_value(value: &Value) -> mlua::Result<f64> {
     Ok(n)
 }
 
+/// `n` within `min..=max` as the real client bounds an audio property: by the
+/// float32 bounds (AudioCompressor.Attack's 0.0001 is 9.99999975e-05 there).
+pub(super) fn f32_bounded(n: f64, min: f64, max: f64) -> f64 {
+    n.clamp(min as f32 as f64, max as f32 as f64)
+}
+
 /// A number written to a Sound property. Unlike `number_value`, infinities
 /// and NaN are accepted: each Sound property clamps them, as Roblox does.
 fn sound_number(value: &Value) -> mlua::Result<f64> {

@@ -153,16 +153,17 @@ fn sound_time_and_speed_writes_clamp_instead_of_throwing() {
         assert(s.TimePosition == 86400, s.TimePosition)
         s.PlaybackSpeed = -1
         assert(s.PlaybackSpeed == 0, s.PlaybackSpeed)
+        -- Real 0.751 client: PlaybackSpeed is held to 0..20 and NaN leaves a value.
         s.PlaybackSpeed = 1e9
-        assert(s.PlaybackSpeed == 1000, s.PlaybackSpeed)
+        assert(s.PlaybackSpeed == 20, s.PlaybackSpeed)
         s.TimePosition = 0/0
-        assert(s.TimePosition == 0, s.TimePosition)
+        assert(s.TimePosition == 86400, s.TimePosition)
         s.TimePosition = math.huge
         assert(s.TimePosition == 86400, s.TimePosition)
         s.Volume = math.huge
         assert(s.Volume == 10, s.Volume)
         s.Volume = 0/0
-        assert(s.Volume == 0, s.Volume)
+        assert(s.Volume == 10, s.Volume)
         local ok, e = pcall(function() s.IsPlaying = true end)
         assert(not ok and e:find("Unable to assign property IsPlaying. Property is read only", 1, true), e)
         s:Destroy()

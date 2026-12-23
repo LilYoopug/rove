@@ -98,6 +98,9 @@ mod script_bytes;
 mod derived_reads;
 mod reflected_signals;
 mod reflection;
+pub(crate) mod write_rules;
+#[cfg(test)]
+mod write_rules_tests;
 mod saved_properties;
 mod emotes;
 mod audio_wiring;

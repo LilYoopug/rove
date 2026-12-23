@@ -2707,7 +2707,8 @@ fn sound_service_exposes_client_local_properties_and_plays_local_sound_cleanly()
 
         assert(ss.AmbientReverb == Enum.ReverbType.ConcertHall)
         assert(ss.DistanceFactor == 10.5)
-        assert(ss.DopplerScale == 0.0)
+        -- Real 0.751 client: the scales are at least the float 0.001.
+        assert(ss.DopplerScale == 0.0010000000474974513)
         assert(ss.RolloffScale == 2.25)
         assert(ss.RespectFilteringEnabled == false)
 
@@ -2716,14 +2717,16 @@ fn sound_service_exposes_client_local_properties_and_plays_local_sound_cleanly()
         -- Roblox (checked with oc-luau): enum properties also take the item's name.
         ss.AmbientReverb = "ConcertHall"
         assert(ss.AmbientReverb == Enum.ReverbType.ConcertHall)
-        assert(not pcall(function() ss.DistanceFactor = 0 end))
-        assert(not pcall(function() ss.DistanceFactor = -1 end))
-        assert(not pcall(function() ss.DistanceFactor = 0/0 end))
-        assert(not pcall(function() ss.DistanceFactor = math.huge end))
-        assert(not pcall(function() ss.DopplerScale = -0.01 end))
-        assert(not pcall(function() ss.DopplerScale = math.huge end))
-        assert(not pcall(function() ss.RolloffScale = -1 end))
-        assert(not pcall(function() ss.RolloffScale = 0/0 end))
+        -- Real 0.751 client: numbers are clamped to the property's range and NaN leaves
+        -- the value, none of them fail.
+        for _, v in {0, -1, 0/0, math.huge} do
+            assert(pcall(function() ss.DistanceFactor = v end))
+        end
+        ss.DopplerScale = -0.01
+        assert(ss.DopplerScale == 0.0010000000474974513)
+        ss.RolloffScale = 0/0
+        assert(ss.RolloffScale == 2.25)
+        ss.DistanceFactor = 10.5
         -- Roblox (checked with oc-luau): bool properties take any value by truthiness.
         ss.RespectFilteringEnabled = nil
         assert(ss.RespectFilteringEnabled == false)
@@ -2752,9 +2755,12 @@ fn sound_service_exposes_client_local_properties_and_plays_local_sound_cleanly()
         .load("return table.concat(ss_changed, ','), table.concat(played_ids, ',')")
         .eval()
         .unwrap();
+    // The clamped writes change DistanceFactor three more times (to 0, the float
+    // maximum and back to 10.5); NaN and an already-clamped value change nothing.
     assert_eq!(
         changed_str,
-        "AmbientReverb,DistanceFactor,DopplerScale,RolloffScale,RespectFilteringEnabled"
+        "AmbientReverb,DistanceFactor,DopplerScale,RolloffScale,RespectFilteringEnabled,\
+         DistanceFactor,DistanceFactor,DistanceFactor"
     );
     assert_eq!(played_str, "rbxassetid://1848354536");
 
@@ -3379,7 +3385,9 @@ fn player_and_players_expose_ping_social_group_appearance_and_fallback_propertie
         assert(players.CharacterAutoLoads == false)
         assert(not pcall(function() players.MaxPlayers = 100 end))
         assert(not pcall(function() players.PreferredPlayers = 20 end))
-        assert(not pcall(function() players.RespawnTime = -1 end))
+        -- Real 0.751 client: any number is stored.
+        players.RespawnTime = -1
+        assert(players.RespawnTime == -1)
         -- Roblox (checked with oc-luau): bool properties take any value by truthiness.
         players.CharacterAutoLoads = "no"
         assert(players.CharacterAutoLoads == true)
@@ -3491,8 +3499,12 @@ fn workspace_exposes_monotonic_server_time_physics_fps_awake_parts_uptime_and_de
             assert(workspace.FallenPartsDestroyHeight == -500.0)
             workspace.FallenPartsDestroyHeight = -1250.5
             assert(workspace.FallenPartsDestroyHeight == -1250.5)
-            assert(not pcall(function() workspace.FallenPartsDestroyHeight = 0/0 end))
-            assert(not pcall(function() workspace.FallenPartsDestroyHeight = math.huge end))
+            -- Real 0.751 client: held to -50000..50000; NaN is stored.
+            workspace.FallenPartsDestroyHeight = math.huge
+            assert(workspace.FallenPartsDestroyHeight == 50000)
+            workspace.FallenPartsDestroyHeight = 0/0
+            assert(workspace.FallenPartsDestroyHeight ~= workspace.FallenPartsDestroyHeight)
+            workspace.FallenPartsDestroyHeight = -1250.5
             -- Roblox (checked with oc-luau): a non-numeric string writes 0 with a warning,
             -- so no failing write is checked here.
 
@@ -3535,7 +3547,11 @@ fn workspace_exposes_monotonic_server_time_physics_fps_awake_parts_uptime_and_de
         .load("return table.concat(ws_changed, ',')")
         .eval()
         .unwrap();
-    assert_eq!(changed, "FallenPartsDestroyHeight");
+    // -1250.5, then the clamped 50000, NaN and -1250.5 again.
+    assert_eq!(
+        changed,
+        "FallenPartsDestroyHeight,FallenPartsDestroyHeight,FallenPartsDestroyHeight,FallenPartsDestroyHeight"
+    );
 }
 
 #[test]
@@ -3820,12 +3836,19 @@ fn lighting_syncs_clock_time_time_of_day_minutes_and_computes_unit_solar_lunar_v
         assert(midnight_sun.Y < -0.5 and midnight_moon.Y > 0.5)
 
         -- Validation
-        assert(not pcall(function() lighting.ClockTime = 0/0 end))
-        assert(not pcall(function() lighting.ClockTime = math.huge end))
+        -- Real 0.751 client: a clock time outside 0..24 (or NaN) is 0, time strings
+        -- wrap, and GeographicLatitude stores any number.
+        lighting.ClockTime = 0/0
+        assert(lighting.ClockTime == 0)
+        lighting.ClockTime = math.huge
+        assert(lighting.ClockTime == 0)
         assert(not pcall(function() lighting.TimeOfDay = "not_a_time" end))
-        assert(not pcall(function() lighting.TimeOfDay = "25:00:00" end))
-        assert(not pcall(function() lighting.TimeOfDay = "12:60:00" end))
-        assert(not pcall(function() lighting.GeographicLatitude = 0/0 end))
+        lighting.TimeOfDay = "25:00:00"
+        assert(lighting.TimeOfDay == "01:00:00")
+        lighting.TimeOfDay = "12:60:00"
+        assert(lighting.TimeOfDay == "13:00:00")
+        lighting.GeographicLatitude = 0/0
+        assert(lighting.GeographicLatitude ~= lighting.GeographicLatitude)
         assert(not pcall(function() lighting:SetMinutesAfterMidnight(math.huge) end))
         assert(not pcall(function() lighting.LightingChanged = false end))
     "#,

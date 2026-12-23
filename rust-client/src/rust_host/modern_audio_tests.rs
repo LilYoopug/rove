@@ -1368,7 +1368,10 @@ fn tremolo_uses_one_clock_for_recording_and_analysis() {
         t.Skew=-5
         t.Square=2
         assert(t.Frequency==20 and t.Skew==-1 and t.Square==1)
-        assert(not pcall(function() t.Duty=0/0 end))
+        -- Real 0.751 client: NaN leaves the duty cycle.
+        local duty = t.Duty
+        t.Duty = 0/0
+        assert(t.Duty == duty)
         t.Skew=0
         t.Frequency=5
         rec:RecordAsync()
@@ -1445,7 +1448,10 @@ fn equalizer_routes_tone_between_bands_and_records_relative_gain() {
         eq.HighGain=11
         assert(eq.LowGain==-80 and eq.HighGain==10)
         assert(not pcall(function() eq.MidRange=500 end))
-        assert(not pcall(function() eq.MidGain=0/0 end))
+        -- Real 0.751 client: NaN leaves the gain.
+        local gain = eq.MidGain
+        eq.MidGain = 0/0
+        assert(eq.MidGain == gain)
         eq.LowGain,eq.HighGain=0,0
         eq.MidRange=NumberRange.new(200,12000)
         eq.MidGain=-6

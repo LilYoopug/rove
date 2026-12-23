@@ -144,6 +144,8 @@ fn scale_values_resize_existing_r15_without_explicit_rebuild() {
         local headSize=head.Size
         local color=Color3.new(0.25,0.5,0.75)
         head.Color=color
+        -- A part's Color is stored as 8-bit channels (real 0.751 client).
+        color=head.Color
         local standing=h.HipHeight
         assert(standing>0)
         h.BodyHeightScale.Value=2

@@ -18,6 +18,9 @@ impl Vm {
         scheduler::install(&lua, &scheduler).unwrap();
         let world = Rc::new(RefCell::new(world));
         crate::rust_host::install_bindings(&lua, &world).unwrap();
+        // These lenses use modes a script cannot set on a real 0.751 client
+        // (ProjectionType, ViewStretch and OrthographicSize writes are dropped there).
+        crate::rust_host::write_rules::off_for_tests();
         Self {
             lua,
             world,
@@ -389,9 +392,12 @@ fn camera_properties_provide_non_intrusive_fallbacks_and_validate_writes() {
         assert(c.HeadLocked == false)
         assert(c.VRTiltAndRollEnabled == true)
 
-        assert(not pcall(function() c.HeadScale = 0 end))
-        assert(not pcall(function() c.HeadScale = -1 end))
-        assert(not pcall(function() c.HeadScale = 0/0 end))
+        -- Real 0.751 client: any number is stored and reads back.
+        c.HeadScale = -1
+        assert(c.HeadScale == -1)
+        c.HeadScale = 0/0
+        assert(c.HeadScale ~= c.HeadScale)
+        c.HeadScale = 2.25
         assert(c.HeadScale == 2.25)
         assert(not pcall(function() c.CameraType = Enum.FieldOfViewMode.Vertical end))
         assert(not pcall(function() c.CameraType = 99 end))

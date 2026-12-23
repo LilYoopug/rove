@@ -607,8 +607,8 @@ fn setter(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, value: Value) -> mlua:
             }
             raw
         }
-        "PlaybackSpeed" => json!(number_value(&value)?.clamp(0., 20.)),
-        "Volume" => json!(number_value(&value)?.clamp(0., 10.)),
+        "PlaybackSpeed" => json!(f32_bounded(number_value(&value)?, 0., 20.)),
+        "Volume" => json!(f32_bounded(number_value(&value)?, 0., 10.)),
         "TimePosition" => json!(number_value(&value)?.max(0.)),
         "Looping" | "AutoLoad" | "AutoPlay" => {
             let Value::Boolean(v) = value else {

@@ -7018,7 +7018,8 @@ fn base_part_size_clamps_each_axis_to_the_minimum() -> mlua::Result<()> {
     super::scheduler::install(&lua, &queue)?;
     super::install_bindings(&lua, &world)?;
     lua.load(r#"
-        for _, class in {"Part", "WedgePart", "MeshPart", "TrussPart"} do
+        -- (A TrussPart's size has its own rule: see write_rules_tests.)
+        for _, class in {"Part", "WedgePart", "MeshPart"} do
             local p = Instance.new(class)
             p.Size = Vector3.zero
             assert(p.Size == Vector3.one * 0.001, class .. " zero " .. tostring(p.Size))
@@ -7239,8 +7240,9 @@ fn received_parts_answer_their_derived_physical_members() -> mlua::Result<()> {
         assert(spawn.formFactor == Enum.FormFactor.Plate and spawn.formFactor == spawn.FormFactor, tostring(spawn.formFactor))
         assert(mesh.CollisionFidelity == Enum.CollisionFidelity.Default, tostring(mesh.CollisionFidelity))
         assert(Instance.new("MeshPart").CollisionFidelity == Enum.CollisionFidelity.Box)
+        -- Real 0.751 client: a script's CollisionFidelity write is dropped.
         mesh.CollisionFidelity = Enum.CollisionFidelity.Hull
-        assert(mesh.CollisionFidelity == Enum.CollisionFidelity.Hull, tostring(mesh.CollisionFidelity))
+        assert(mesh.CollisionFidelity == Enum.CollisionFidelity.Default, tostring(mesh.CollisionFidelity))
         assert(mesh.RenderFidelity == Enum.RenderFidelity.Precise, tostring(mesh.RenderFidelity))
         assert(rs.Slide.CurrentPosition == 0, tostring(rs.Slide.CurrentPosition))
         local wrap = mesh.Wrap
@@ -7848,9 +7850,11 @@ fn deprecated_aliases_follow_their_twin_on_new_instances() -> mlua::Result<()> {
         assert(fire.size == 12)
         fire.size = 3
         assert(fire.Size == 3)
+        -- Real 0.751 client: a part's FormFactor write is dropped; its twin agrees.
         local truss = Instance.new("Part")
+        local form = truss.FormFactor
         truss.FormFactor = Enum.FormFactor.Plate
-        assert(truss.formFactor == Enum.FormFactor.Plate)
+        assert(truss.formFactor == form)
         local ranged = Instance.new("DoubleConstrainedValue")
         ranged.Value = 0.5
         assert(ranged.ConstrainedValue == 0.5)

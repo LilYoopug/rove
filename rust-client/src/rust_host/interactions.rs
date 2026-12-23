@@ -290,20 +290,17 @@ fn prompt_service_setter(
             Ok(true)
         }
         "MaxPromptsVisible" | "MaxIndicatorsVisible" => {
+            // Already an int32 bounded as the real client bounds it (`write_rules`:
+            // MaxIndicatorsVisible 0..64, MaxPromptsVisible unbounded).
             let count = match value {
                 Value::Integer(n) => n,
-                Value::Number(n) if n.is_finite() && n.fract() == 0.0 => n as i64,
+                Value::Number(n) => n as i32 as i64,
                 _ => {
                     return Err(error(
                         "ProximityPromptService prompt limit must be an integer",
                     ))
                 }
             };
-            if !(0..=4096).contains(&count) {
-                return Err(error(
-                    "ProximityPromptService prompt limit must be between 0 and 4096",
-                ));
-            }
             world::set_engine_property(ctx, id, key, json!(count), None)?;
             if lua.app_data_ref::<signals::SignalHubRef>().is_some() {
                 world::emit_property_changed(lua, ctx, id, key)?;
@@ -889,7 +886,9 @@ mod tests {
             -- and int properties truncate.
             pps.Enabled = "yes"
             assert(pps.Enabled == true)
-            assert(not pcall(function() pps.MaxPromptsVisible = -1 end))
+            -- Real 0.751 client: any int32 is stored, negative ones too.
+            pps.MaxPromptsVisible = -1
+            assert(pps.MaxPromptsVisible == -1)
             pps.MaxPromptsVisible = 8.9
             assert(pps.MaxPromptsVisible == 8)
 

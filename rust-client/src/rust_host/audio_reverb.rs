@@ -35,7 +35,7 @@ fn setter(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, value: Value) -> mlua:
         ctx,
         id,
         key,
-        json!(number_value(&value)?.clamp(min, max)),
+        json!(f32_bounded(number_value(&value)?, min, max)),
     )?;
     Ok(true)
 }

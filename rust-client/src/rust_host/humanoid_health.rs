@@ -1,6 +1,6 @@
 //! Health changes preserve their values across deferred root and Actor delivery.
 use super::{
-    property_events, signals,
+    property_events, signals, values,
     world::{self, WorldRef},
 };
 use mlua::{Lua, MultiValue, Value};
@@ -11,6 +11,16 @@ fn err(message: impl Into<String>) -> mlua::Error {
 }
 fn number(value: &Json) -> Option<f64> {
     value.as_f64().filter(|v| v.is_finite())
+}
+/// Whether `id` is a Humanoid directly in the local player's character.
+fn local_character(ctx: &WorldRef, id: &str) -> bool {
+    let player = ctx.borrow().snapshot["local_player"].as_str().map(str::to_owned);
+    let character = player.and_then(|player| {
+        world::get_property(ctx, &player, "Character").ok()?["$ref"].as_str().map(str::to_owned)
+    });
+    character.is_some_and(|character| {
+        ctx.borrow().nodes.parent(id).flatten().as_deref() == Some(character.as_str())
+    })
 }
 fn known(ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<f64> {
     world::get_property(ctx, id, key)
@@ -395,17 +405,12 @@ fn set_humanoid_health(
         Value::Integer(v) => v as f64,
         _ => return Err(err("health must be a number")),
     };
-    if !requested.is_finite() {
-        return Err(err("health must be finite"));
-    }
-    let old = world::get_property(ctx, id, "Health")?
-        .as_f64()
-        .filter(|v| v.is_finite())
-        .ok_or_else(|| err("Health is not a known finite health value"))?;
-    let old_max = world::get_property(ctx, id, "MaxHealth")
-        .ok()
-        .and_then(|v| v.as_f64())
-        .filter(|v| v.is_finite());
+    // Roblox (real 0.751 client): a script's Health = 0/0 reads back NaN and
+    // MaxHealth = math.huge reads back inf (`write_rules` bounds both first).
+    let number = |value: Json| values::json_number(&value).ok();
+    let old = number(world::get_property(ctx, id, "Health")?)
+        .ok_or_else(|| err("Health is not a known health value"))?;
+    let old_max = world::get_property(ctx, id, "MaxHealth").ok().and_then(number).filter(|v| !v.is_nan());
     let max = if key == "MaxHealth" {
         requested.max(0.)
     } else {
@@ -415,16 +420,23 @@ fn set_humanoid_health(
             None => return Err(err("healing requires a known MaxHealth")),
         }
     };
-    let next = if old <= 0. {
+    // The local character's Humanoid, whose state machine runs here, stays dead at 0;
+    // any other one takes a raised Health (real 0.751 client: a new or a replicated
+    // NPC Humanoid set to -3.5 and then 7.5 reads 0 and then 7.5).
+    let stays_dead = old <= 0. && super::humanoid_state::evaluates(ctx, id) && local_character(ctx, id);
+    let next = if stays_dead {
         0.
     } else if key == "Health" {
-        requested.clamp(0., max)
+        if requested.is_nan() { requested } else { requested.clamp(0., max) }
+    } else if old.is_nan() {
+        old
     } else {
         old.min(max)
     };
-    let max_changed = key == "MaxHealth" && old_max != Some(max);
+    let same = |a: f64, b: f64| a == b || (a.is_nan() && b.is_nan());
+    let max_changed = key == "MaxHealth" && !old_max.is_some_and(|old| same(old, max));
     if max_changed {
-        world::set_property(lua, ctx, id, "MaxHealth", json!(max))?;
+        world::set_property(lua, ctx, id, "MaxHealth", values::to_json(lua, &Value::Number(max))?)?;
         if next != old {
             // The following Health mutation carries the single resulting event
             // to peer VMs; do not report the pre-clamp health first.
@@ -439,10 +451,11 @@ fn set_humanoid_health(
             }
         }
     }
-    if next != old {
-        world::set_property(lua, ctx, id, "Health", json!(next))?;
+    let changed = !same(next, old);
+    if changed {
+        world::set_property(lua, ctx, id, "Health", values::to_json(lua, &Value::Number(next))?)?;
     }
-    if next != old || max_changed {
+    if changed || max_changed {
         let dying = old > 0. && next <= 0.;
         let died = dying && death_allowed(ctx, id, &HashMap::new(), &HashMap::new());
         if dying {
