@@ -7509,6 +7509,9 @@ fn terrain_reads_anchored_and_its_unsent_surface_defaults_like_a_real_client() -
                 assert(t.BottomSurface == Enum.SurfaceType.Inlet)
             end
         "#).exec().map_err(|e| mlua::Error::RuntimeError(format!("projected={projected} sent={sent}: {e}")))?;
+        // Joints and Constraint.Active read Anchored the same way.
+        assert_eq!(super::joint_graph::property_in_world(&world.borrow(), "t", "Anchored")?, json!(true),
+            "joint graph Anchored, projected={projected} sent={sent}");
     }
     Ok(())
 }

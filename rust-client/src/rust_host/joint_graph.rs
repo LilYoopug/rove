@@ -84,6 +84,12 @@ pub(crate) fn property_in_world(ctx: &world::World, id: &str, key: &str) -> mlua
         // Select by revision before decoding: a newer null disconnects.
         return world::get_property_from_world(ctx, id, key);
     }
+    // Terrain is always anchored, whatever the server sends (Brookhaven's
+    // sends false; read true on a real 0.751 client, 23 Dec 2026). The full
+    // read knows; the received value must not reach joints and Active.
+    if class == "Terrain" && key == "Anchored" {
+        return world::get_property_from_world(ctx, id, key);
+    }
     if let Some(value) = projected.property(key).map_err(mlua::Error::RuntimeError)? {
         return Ok(value);
     }
