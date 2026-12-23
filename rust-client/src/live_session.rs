@@ -2540,7 +2540,19 @@ impl ReceivedWorld {
                         net::note_blocked(1);
                         continue;
                     }
-                    rpc.queue_server_event(scope, server_event_from_value(&event, &view)?)
+                    let server_event = match server_event_from_value(&event, &view) {
+                        Ok(server_event) => server_event,
+                        // The server removed the RemoteEvent after the script
+                        // fired it. A real client had already sent it, and the
+                        // server drops an event for a removed receiver: drop
+                        // it here and keep the session.
+                        Err("remote-event-class-invalid") => {
+                            rpc.note_dropped();
+                            continue;
+                        }
+                        Err(error) => return Err(error),
+                    };
+                    rpc.queue_server_event(scope, server_event)
                         .map_err(|_| "remote-event-rejected")?;
                     queued_requests += 1;
                     queued_chat += usize::from(category == Category::Chat);
@@ -2618,6 +2630,14 @@ impl ReceivedWorld {
             eprintln!("remote outbound encode failed: {error}");
             "remote-reply-encode-failed"
         })?;
+        let dropped = rpc.take_dropped_results();
+        if !dropped.is_empty() {
+            if let Some(engine) = self.engine.as_mut() {
+                engine
+                    .queue_remote_server_results(dropped.into_iter().map(remote_result_to_value).collect())
+                    .map_err(|_| "remote-result-queue-rejected")?;
+            }
+        }
         // Requests and replies drained together: all chat if only chat was queued.
         if queued_requests > 0 && queued_chat == queued_requests {
             for packet in &mut transport.payloads {
@@ -3044,6 +3064,7 @@ impl ReceivedWorld {
         report["client_property_changes_sent"] = json!(self.client_properties_sent);
         report["client_instances_sent"] = json!(self.client_instances_sent);
         report["client_instance_failures"] = json!(self.client_instance_failures);
+        report["remote_messages_dropped"] = json!(self.rpc.as_ref().map_or(0, RpcSession::dropped_messages));
         report["last_client_instance_failure"] = json!(self.last_client_instance_failure);
         report["physics_warnings"] = json!(self.physics_warnings);
         report["remote_client_callback_successes"] = json!(self.remote_client_callback_successes);

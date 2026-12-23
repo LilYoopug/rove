@@ -602,6 +602,17 @@ pub struct RpcSession {
     client_reply_queued: HashSet<(String, i32)>,
     event_cursor: u64,
     drain_cursor: usize,
+    /// InvokeServer calls whose RemoteFunction left the session after the
+    /// script made the call and before it was sent: failed, for the VM.
+    dropped_results: Vec<RemoteResult>,
+    /// Requests and replies dropped because their receiver was removed
+    /// between the script's call and the send.
+    dropped_messages: u64,
+}
+
+/// A receiver the server still has in this session, of one of `classes`.
+fn receiver_present(view: &WorldView, node: &str, classes: &[&str]) -> bool {
+    view.contains(node) && view.class_name(node).is_some_and(|class| classes.contains(&class))
 }
 
 impl RpcSession {
@@ -631,6 +642,8 @@ impl RpcSession {
             client_reply_queued: HashSet::new(),
             event_cursor: 0,
             drain_cursor: 0,
+            dropped_results: Vec::new(),
+            dropped_messages: 0,
         })
     }
 
@@ -907,6 +920,23 @@ impl RpcSession {
         Ok(())
     }
 
+    /// InvokeServer calls failed because their receiver was removed before
+    /// the send (see `drain_outbound`), for the VM to finish.
+    pub fn take_dropped_results(&mut self) -> Vec<RemoteResult> {
+        std::mem::take(&mut self.dropped_results)
+    }
+
+    /// Note a request dropped before it reached this session's queues.
+    pub fn note_dropped(&mut self) {
+        self.dropped_messages += 1;
+    }
+
+    /// Requests and replies dropped because their receiver was removed
+    /// between the script's call and the send.
+    pub fn dropped_messages(&self) -> u64 {
+        self.dropped_messages
+    }
+
     /// Flush up to `limit` requests and replies. Successful transport enqueue
     /// increments sent counts returned by the caller, but does not imply the
     /// peer accepted or executed the operation.
@@ -937,6 +967,20 @@ impl RpcSession {
             match kind {
                 0 => {
                     if let Some(call) = self.server_calls.pop_front() {
+                        // The server removed the RemoteFunction after the call
+                        // was made: it can no longer answer. Fail this call, as
+                        // for a pending one whose receiver goes, and go on.
+                        if !receiver_present(view, &call.node, &["RemoteFunction"]) {
+                            self.dropped_messages += 1;
+                            self.dropped_results.push(RemoteResult {
+                                node: call.node,
+                                request_id: call.request_id,
+                                ok: false,
+                                values: None,
+                                error: Some("RemoteFunction receiver was removed".into()),
+                            });
+                            continue;
+                        }
                         match self.encode_server_call(schema, view, record_sequence, &call) {
                             Ok((payload, key, pending)) => {
                                 // Keep pending and reserve counter before send so an
@@ -957,6 +1001,16 @@ impl RpcSession {
                 }
                 1 => {
                     if let Some(reply) = self.client_replies.front().cloned() {
+                        // The RemoteFunction left while its OnClientInvoke ran:
+                        // the server has nothing to deliver the answer to.
+                        if !receiver_present(view, &reply.node, &["RemoteFunction"]) {
+                            self.client_replies.pop_front();
+                            let key = (reply.node, reply.request_id);
+                            self.client_pending.remove(&key);
+                            self.client_reply_queued.remove(&key);
+                            self.dropped_messages += 1;
+                            continue;
+                        }
                         let payload = encode_client_reply(schema, view, &reply)?;
                         transport
                             .send_with_kind(1, &payload, RpcOutboundKind::ClientReply)
@@ -970,6 +1024,13 @@ impl RpcSession {
                 }
                 _ => {
                     if let Some(event) = self.server_events.front().cloned() {
+                        // Fired, then removed by the server before the send:
+                        // the server would drop it for a gone receiver anyway.
+                        if !receiver_present(view, &event.node, &["RemoteEvent", "UnreliableRemoteEvent"]) {
+                            self.server_events.pop_front();
+                            self.dropped_messages += 1;
+                            continue;
+                        }
                         let (channel, payload) = encode_server_event(schema, view, &event)?;
                         transport
                             .send_with_kind(channel, &payload, RpcOutboundKind::ServerEvent)
@@ -3153,6 +3214,60 @@ mod tests {
         );
         assert_eq!(&tx.0[0].1[..2], &[0x83, 0x07]);
         assert_eq!(rpc.pending_len(), 0);
+    }
+
+    #[test]
+    fn receivers_removed_before_the_send_drop_their_messages_not_the_session() {
+        let schema = test_schema();
+        let world = |with_receivers: bool| {
+            let mut nodes = vec![
+                json!({"id":"1:1","class_name":"Players","name":"Players","parent":null,"properties":{}}),
+                json!({"id":"1:2","class_name":"Player","name":"Local","parent":"1:1","properties":{"UserId":7}}),
+            ];
+            if with_receivers {
+                nodes.push(json!({"id":"1:3","class_name":"RemoteFunction","name":"RF","parent":null,"properties":{}}));
+                nodes.push(json!({"id":"1:4","class_name":"RemoteEvent","name":"RE","parent":null,"properties":{}}));
+            }
+            crate::world::WorldStore::from_snapshot(&json!({"version":1,"sequence":1,"nodes":nodes}))
+                .unwrap()
+                .view()
+        };
+        let before = world(true);
+        let after = world(false);
+        let mut rpc = RpcSession::new(9, 7, (1, 2), 0x100000).unwrap();
+        // The server invokes the client; the script calls and fires; then the
+        // server removes both receivers before anything is sent.
+        rpc.observe_record(
+            9,
+            &schema,
+            &before,
+            &record(2, vec![json!({"key":"1:3","event":0,"arguments":[-3,["arg"]]})]),
+            &HashSet::new(),
+        )
+        .unwrap();
+        rpc.queue_client_reply(
+            9,
+            ClientReply { node: "1:3".into(), request_id: -3, ok: true, values: vec![json!(1)], error: None },
+        )
+        .unwrap();
+        rpc.queue_server_call(9, ServerCall { node: "1:3".into(), request_id: 5, arguments: vec![] })
+            .unwrap();
+        rpc.queue_server_event(9, ServerEvent { node: "1:4".into(), arguments: vec![json!("x")], unreliable: false })
+            .unwrap();
+        let mut tx = MockTransport::default();
+        assert_eq!(rpc.drain_outbound(9, &schema, &after, 3, &mut tx, 16).unwrap(), 0);
+        assert!(tx.0.is_empty());
+        assert_eq!(rpc.dropped_messages(), 3);
+        assert_eq!(rpc.pending_len(), 0);
+        let failed = rpc.take_dropped_results();
+        assert_eq!(failed.len(), 1);
+        assert_eq!((failed[0].node.as_str(), failed[0].request_id, failed[0].ok), ("1:3", 5, false));
+        assert_eq!(failed[0].error.as_deref(), Some("RemoteFunction receiver was removed"));
+        assert!(rpc.take_dropped_results().is_empty());
+        // Still usable: a new event to a present receiver is sent.
+        rpc.queue_server_event(9, ServerEvent { node: "1:4".into(), arguments: vec![], unreliable: false })
+            .unwrap();
+        assert_eq!(rpc.drain_outbound(9, &schema, &before, 4, &mut tx, 16).unwrap(), 1);
     }
 
     #[test]
