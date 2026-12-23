@@ -309,6 +309,9 @@ struct Pending {
     gate: Option<Rc<Cell<bool>>>,
     /// Re-entrancy depth this resumption runs at (see `MAX_REENTRY_DEPTH`).
     depth: u8,
+    /// This entry continues a run that VM preemption cut (`requeue_preempted`):
+    /// the run has started, and nothing may run inside it.
+    preempted: bool,
 }
 
 enum Wake {
@@ -628,6 +631,7 @@ impl Scheduler {
             sequence: self.next_sequence,
             gate: None,
             depth,
+            preempted: false,
         };
         self.next_sequence = self.next_sequence.wrapping_add(1);
         if let Some(due) = item.due {
@@ -2398,30 +2402,44 @@ pub(crate) fn first_run_pending(lua: &Lua, threads: &[(Thread, u64)]) -> bool {
     })
 }
 
-/// Move the queued first runs of `threads` that have not started yet behind
-/// everything queued since `mark`, keeping their own order. Returns how many
-/// moved. Nothing moves when nothing was queued since `mark`.
+/// Move the queued runs of the frame callbacks `threads` (with the yield
+/// counts `frame_callback_batch` gave) that have not started yet behind the
+/// ready entries queued since `mark`, keeping their own order. A callback
+/// counts while it has not yielded since the frame queued it: a handler's
+/// thread, or a `:Wait()` caller the frame resumed. An entry that continues a
+/// run VM preemption cut has started and keeps its place. Returns how many
+/// moved: none when nothing went into the ready queue since `mark` (a
+/// WaitForChild resume waits in `late` behind these callbacks anyway).
 pub(crate) fn requeue_unstarted_after(scheduler: &SchedulerRef, threads: &[(Thread, u64)], mark: u64) -> usize {
     let Ok(mut state) = scheduler.try_borrow_mut() else { return 0 };
-    if state.next_sequence == mark || threads.is_empty() {
+    if state.next_sequence == mark || threads.is_empty()
+        || !state.ready.iter().rev().any(|item| item.sequence >= mark)
+    {
         return 0;
     }
-    let unstarted: HashSet<usize> = threads
+    let frame: HashSet<usize> = threads
         .iter()
+        .filter(|(thread, yields)| {
+            let key = thread_key(thread);
+            state.tasks.get(&key).is_some_and(|task| !task.cancelled)
+                && state.diagnostics.get(&key).is_none_or(|d| d.yields <= *yields)
+        })
         .map(|(thread, _)| thread_key(thread))
-        .filter(|key| state.diagnostics.get(key).is_none_or(|d| d.resumes == 0))
         .collect();
-    if unstarted.is_empty() {
+    if frame.is_empty() {
         return 0;
     }
     // Only entries queued before the mark move: what the receipt queued stays.
-    if !state.ready.iter().any(|item| item.sequence < mark && unstarted.contains(&thread_key(&item.thread))) {
+    let unstarted = |item: &Pending| {
+        item.sequence < mark && !item.preempted && frame.contains(&thread_key(&item.thread))
+    };
+    if !state.ready.iter().any(|item| unstarted(item)) {
         return 0;
     }
     let mut kept = VecDeque::with_capacity(state.ready.len());
     let mut moved = Vec::new();
     for item in std::mem::take(&mut state.ready) {
-        if item.sequence < mark && unstarted.contains(&thread_key(&item.thread)) {
+        if unstarted(&item) {
             moved.push(item);
         } else {
             kept.push_back(item);
@@ -2515,7 +2533,8 @@ fn step_specific_thread(
 /// Reinsert a preempted continuation ahead of tasks queued after it. VM
 /// preemption is invisible to the script; only an authored yield should give
 /// later callbacks a turn before this continuation resumes.
-fn requeue_preempted(state: &mut Scheduler, item: Pending) {
+fn requeue_preempted(state: &mut Scheduler, mut item: Pending) {
+    item.preempted = true;
     let sequence = item.sequence;
     let index = state
         .ready
@@ -2785,6 +2804,9 @@ fn step_with_limits_for(
             let diagnostic = state.diagnostics.entry(key).or_default();
             diagnostic.resumes = diagnostic.resumes.saturating_add(1);
         }
+        // What queues this entry again says how its next run starts: after a
+        // preemption it continues this one, after a yield it is a new one.
+        item.preempted = false;
         let result = item.thread.resume::<MultiValue>(item.args);
         let was_preempted = interrupt.preempted();
         let was_aborted = interrupt.aborted();

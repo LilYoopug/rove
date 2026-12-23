@@ -227,8 +227,10 @@ pub(crate) fn writing_before_physics(lua: &Lua) -> bool {
 /// callback never sees a received removal whose handlers have not run yet
 /// (Jailbreak's Std.Interval, on Heartbeat, walks InventoryItem objects its
 /// binder drops from CollectionService's removed signal: `item.Parent.Parent`
-/// of an item in a leaving Player). The callbacks that have not started move
-/// behind what the receipt queued since `mark`; ones already running stay.
+/// of an item in a leaving Player). The callbacks that have not started (a
+/// handler, or a `Heartbeat:Wait()` the frame resumed) move behind what the
+/// receipt put in the ready queue since `mark`; one whose run VM preemption
+/// cut stays ahead, since nothing may run inside it.
 pub(crate) fn receipt_before_unstarted_frame_callbacks(
     lua: &Lua,
     scheduler: &scheduler::SchedulerRef,

@@ -19,7 +19,33 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// A binder of tagged items, as Jailbreak's InventoryItem binder has, and a
+/// walk over it that reads each item's owner (`item.Parent.Parent`).
+const BINDER: &str = r#"
+    local cs = game:GetService("CollectionService")
+    run = game:GetService("RunService")
+    items, log = {}, {}
+    for _, item in cs:GetTagged("InventoryItem") do items[item] = true end
+    cs:GetInstanceRemovedSignal("InventoryItem"):Connect(function(item)
+        items[item] = nil
+        table.insert(log, "removed")
+    end)
+    function walk()
+        for item in items do
+            local ok = pcall(function() return item.Parent.Parent end)
+            table.insert(log, ok and "heartbeat" or "stale")
+        end
+        if next(items) == nil then table.insert(log, "heartbeat") end
+    end
+"#;
+
+/// The binder walked from a Heartbeat connection.
 fn runtime() -> (Lua, WorldRef, SchedulerRef) {
+    runtime_with("run.Heartbeat:Connect(walk)")
+}
+
+/// The binder, with `walker` (Luau) deciding when the walk runs.
+fn runtime_with(walker: &str) -> (Lua, WorldRef, SchedulerRef) {
     let snapshot = json!({"version":1,"sequence":3,
         "services":{"Players":"players","CollectionService":"cs","Workspace":"ws","RunService":"run"},"nodes":[
         {"id":"game","class_name":"DataModel","name":"game","parent":null,"properties":{},"server_owned":true},
@@ -40,23 +66,8 @@ fn runtime() -> (Lua, WorldRef, SchedulerRef) {
     world::apply_delta_with_lua(&lua, &ctx, &json!({"version":1,"delta":true,"sequence":4,"actions":[
         {"kind":"set_tags","sequence":4,"id":"gun","tags":["InventoryItem"]}
     ]}), None).unwrap();
-    // A binder of tagged items and a Heartbeat walk over it, as Jailbreak has.
-    lua.load(r#"
-        local cs = game:GetService("CollectionService")
-        items, log = {}, {}
-        for _, item in cs:GetTagged("InventoryItem") do items[item] = true end
-        cs:GetInstanceRemovedSignal("InventoryItem"):Connect(function(item)
-            items[item] = nil
-            table.insert(log, "removed")
-        end)
-        game:GetService("RunService").Heartbeat:Connect(function()
-            for item in items do
-                local ok = pcall(function() return item.Parent.Parent end)
-                table.insert(log, ok and "heartbeat" or "stale")
-            end
-            if next(items) == nil then table.insert(log, "heartbeat") end
-        end)
-    "#).exec().unwrap();
+    lua.load(BINDER).exec().unwrap();
+    lua.load(walker).exec().unwrap();
     (lua, ctx, sched)
 }
 
@@ -149,4 +160,82 @@ fn a_frame_waits_behind_a_bounded_number_of_receipts() {
     let log = log(&lua);
     let heartbeat = log.split(',').position(|entry| entry == "heartbeat").unwrap();
     assert_eq!(heartbeat, 16, "{log}");
+}
+
+#[test]
+fn a_heartbeat_wait_the_frame_resumed_runs_after_the_receipt_too() {
+    // A thread in `Heartbeat:Wait()` is a callback of the frame as much as a
+    // connection is: the frame queued its resume, which has not started.
+    let waiter = "task.spawn(function() while true do run.Heartbeat:Wait() walk() end end)";
+    let (lua, ctx, sched) = runtime_with(waiter);
+    removal_during_unstarted_frame(&lua, &ctx, &sched, true);
+    assert_eq!(log(&lua), "removed,heartbeat");
+    let (lua, ctx, sched) = runtime_with(waiter);
+    removal_during_unstarted_frame(&lua, &ctx, &sched, false);
+    assert_eq!(log(&lua), "stale,removed");
+}
+
+#[test]
+fn a_callback_preemption_cut_finishes_before_the_receipt_handlers() {
+    // The newest connection runs first: it starts, outlasts the step and is
+    // preempted; the walk has not started. VM preemption is invisible to the
+    // script, so the receipt's handlers go after the cut run, not inside it.
+    let (lua, ctx, sched) = runtime_with(r#"
+        run.Heartbeat:Connect(walk)
+        local first = true
+        run.Heartbeat:Connect(function()
+            if not first then return end
+            first = false
+            table.insert(log, "slow")
+            for _ = 1, 12 do slow_tick() end
+            table.insert(log, "slow done")
+        end)
+    "#);
+    let tick = lua.create_function(|_, ()| {
+        std::thread::sleep(Duration::from_millis(1));
+        Ok(())
+    }).unwrap();
+    lua.globals().set("slow_tick", tick).unwrap();
+    frame(&lua, &ctx, &sched, Duration::from_millis(2));
+    assert_eq!(log(&lua), "slow", "the slow handler must be cut mid-run");
+    let mark = scheduler::enqueue_mark(&lua);
+    world::apply_delta_with_lua(&lua, &ctx, &json!({"version":1,"delta":true,"sequence":5,"actions":[
+        {"kind":"remove","sequence":5,"id":"other"}
+    ]}), None).unwrap();
+    assert_eq!(frame_phases::receipt_before_unstarted_frame_callbacks(&lua, &sched, mark), 1);
+    // The frame is not admitted again until the walk has run (a slow machine
+    // may need more than one step to finish the cut run).
+    for _ in 0..20 {
+        frame(&lua, &ctx, &sched, Duration::from_millis(100));
+        if log(&lua).ends_with("heartbeat") {
+            break;
+        }
+    }
+    assert_eq!(log(&lua), "slow,slow done,removed,heartbeat");
+}
+
+#[test]
+fn a_receipt_that_only_resumes_wait_for_child_leaves_the_frame_in_place() {
+    // WaitForChild resumes once the ready queue has run dry, behind the
+    // frame's callbacks either way: the Heartbeat keeps its place ahead of a
+    // task woken after it.
+    let (lua, ctx, sched) = runtime_with(r#"
+        run.Heartbeat:Connect(walk)
+        task.delay(0, function() table.insert(log, "woken") end)
+        task.spawn(function()
+            workspace:WaitForChild("Arrived")
+            table.insert(log, "arrived")
+        end)
+    "#);
+    frame(&lua, &ctx, &sched, Duration::ZERO);
+    assert_eq!(log(&lua), "");
+    let mark = scheduler::enqueue_mark(&lua);
+    world::apply_delta_with_lua(&lua, &ctx, &json!({"version":1,"delta":true,"sequence":5,"actions":[
+        {"kind":"create","sequence":5,"node":{"id":"arrived","class_name":"Folder","name":"Arrived",
+         "parent":"ws","properties":{},"server_owned":true}}
+    ]}), None).unwrap();
+    assert_ne!(scheduler::enqueue_mark(&lua), mark, "the receipt resumes the WaitForChild");
+    assert_eq!(frame_phases::receipt_before_unstarted_frame_callbacks(&lua, &sched, mark), 0);
+    frame(&lua, &ctx, &sched, Duration::from_millis(100));
+    assert_eq!(log(&lua), "heartbeat,woken,arrived");
 }
