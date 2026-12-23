@@ -16,11 +16,17 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// A server with `Workspace.SignalBehavior` Default (Immediate on 0.751).
 fn runtime() -> (Lua, WorldRef, SchedulerRef) {
+    runtime_with(0)
+}
+
+fn runtime_with(signal_behavior: i64) -> (Lua, WorldRef, SchedulerRef) {
     let snapshot = json!({"version":1,"sequence":3,
         "services":{"Players":"players","CollectionService":"cs","Workspace":"ws"},"nodes":[
         {"id":"game","class_name":"DataModel","name":"game","parent":null,"properties":{},"server_owned":true},
-        {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game","properties":{},"server_owned":true},
+        {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game","server_owned":true,
+         "properties":{"SignalBehavior":{"$enum":{"type":"SignalBehavior","value":signal_behavior}}}},
         {"id":"players","class_name":"Players","name":"Players","parent":"game","properties":{},"server_owned":true},
         {"id":"cs","class_name":"CollectionService","name":"CollectionService","parent":"game","properties":{},"server_owned":true},
         {"id":"other","class_name":"Player","name":"Other","parent":"players","properties":{},"server_owned":true},
@@ -148,4 +154,51 @@ fn removed_root_keeps_its_parent_only_before_it_is_unparented() {
     assert!(log.contains("childremoved:nil/nil"), "{log}");
     assert!(!log.contains("ancestry:Folder"), "{log}");
     assert_eq!(text(&lua, "return tostring(game:GetService('Players').Other.Folder:FindFirstChild('Pistol'))"), "nil");
+}
+
+#[test]
+fn ancestor_queries_agree_with_parent_inside_the_handler() {
+    let (lua, ctx, sched) = runtime();
+    lua.load(r#"
+        log = {}
+        game:GetService("CollectionService"):GetInstanceRemovedSignal("InventoryItem"):Connect(function(item)
+            local players = game:GetService("Players")
+            table.insert(log, "player:" .. tostring(item:FindFirstAncestorOfClass("Player")))
+            table.insert(log, "named:" .. tostring(item:FindFirstAncestor("Folder")))
+            table.insert(log, "isa:" .. tostring(item:FindFirstAncestorWhichIsA("Player")))
+            table.insert(log, "desc:" .. tostring(item:IsDescendantOf(players)))
+            table.insert(log, "anc:" .. tostring(players:IsAncestorOf(item)))
+            table.insert(log, "full:" .. item:GetFullName())
+            task.wait()
+            table.insert(log, "later:" .. item:GetFullName() .. "/" .. tostring(item:IsDescendantOf(game))
+                .. "/" .. tostring(item:FindFirstAncestorOfClass("Player")))
+        end)
+    "#).exec().unwrap();
+    remove_player(&lua, &ctx);
+    // Outside the handler nothing changes.
+    assert_eq!(text(&lua, "return tostring(game:GetService('Players'):FindFirstChild('Other'))"), "nil");
+    pump(&lua, &sched);
+    pump(&lua, &sched);
+    let log = text(&lua, "return table.concat(log, ',')");
+    for expected in ["player:Other", "named:Folder", "isa:Other", "desc:true", "anc:true",
+                     "full:Players.Other.Folder.Pistol", "later:Pistol/false/nil"] {
+        assert!(log.contains(expected), "{expected} missing from {log}");
+    }
+}
+
+#[test]
+fn deferred_signal_behavior_shows_the_committed_world() {
+    // A Deferred server runs the handlers after Destroy took the subtree
+    // apart, on a real client as well.
+    let (lua, ctx, sched) = runtime_with(2);
+    lua.load(r#"
+        seen = "unset"
+        game:GetService("CollectionService"):GetInstanceRemovedSignal("InventoryItem"):Connect(function(item)
+            seen = tostring(item.Parent) .. "/" .. item:GetFullName()
+        end)
+    "#).exec().unwrap();
+    remove_player(&lua, &ctx);
+    assert_eq!(removal_view::scope_count(&lua), 0);
+    pump(&lua, &sched);
+    assert_eq!(text(&lua, "return seen"), "nil/Pistol");
 }

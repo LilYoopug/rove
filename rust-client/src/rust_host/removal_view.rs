@@ -136,6 +136,28 @@ pub(crate) fn parent_of(lua: &Lua, id: &str) -> Option<String> {
     })
 }
 
+/// Every old parent the running thread should still see (as `parent_of`
+/// gives them), for walks up the hierarchy; None when there is none, which is
+/// almost always.
+pub(crate) fn visible(lua: &Lua) -> Option<HashMap<String, String>> {
+    let view = view(lua)?;
+    let view = view.try_borrow().ok()?;
+    if view.scopes.is_empty() {
+        return None;
+    }
+    let mut seen = HashMap::new();
+    // Oldest first, so a later scope's entry wins, as in `parent_of`.
+    for scope in &view.scopes {
+        if super::scheduler::first_run_in_progress(lua, &scope.threads) {
+            seen.extend(scope.parents.iter().map(|(id, parent)| (id.clone(), parent.clone())));
+        }
+        if super::scheduler::first_run_in_progress(lua, &scope.before_detach) {
+            seen.extend(scope.roots.iter().map(|(id, parent)| (id.clone(), parent.clone())));
+        }
+    }
+    (!seen.is_empty()).then_some(seen)
+}
+
 #[cfg(test)]
 pub(crate) fn scope_count(lua: &Lua) -> usize {
     lua.app_data_ref::<ViewRef>().map_or(0, |view| view.borrow().scopes.len())

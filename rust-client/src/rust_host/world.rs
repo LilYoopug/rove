@@ -3352,8 +3352,14 @@ pub fn apply_delta_with_lua(
         .apply_delta_collecting_services(delta, shared, &mut adopted)
         .map_err(mlua::Error::RuntimeError)?;
     let mut removal_parents: HashMap<u64, Vec<(String, String, bool)>> = HashMap::new();
-    for (sequence, id, parent, root) in std::mem::take(&mut ctx.borrow_mut().received_removal_parents) {
-        removal_parents.entry(sequence).or_default().push((id, parent, root));
+    let removed = std::mem::take(&mut ctx.borrow_mut().received_removal_parents);
+    // Only Immediate delivery runs a removal's handlers inside the
+    // unparenting; Deferred (and AncestryDeferred, kept fully deferred) runs
+    // them after Destroy has taken the subtree apart, as Rove does.
+    if !removed.is_empty() && super::immediate_signals::signal_behavior(ctx).immediate() {
+        for (sequence, id, parent, root) in removed {
+            removal_parents.entry(sequence).or_default().push((id, parent, root));
+        }
     }
     for id in replaced {
         super::signals::detach_replaced(lua, ctx, id)?;
@@ -11189,6 +11195,87 @@ fn find_ancestor_matching(
     None
 }
 
+/// The ancestors of `id`, nearest first, as a handler of a received removal
+/// sees them (`removal_view`): None when the running thread sees no old
+/// parents, so the committed walk applies.
+fn viewed_ancestors(lua: &Lua, world: &World, id: &str) -> Option<Vec<String>> {
+    let old_parents = super::removal_view::visible(lua)?;
+    let mut chain: Vec<String> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    seen.insert(id.to_owned());
+    let mut current = id.to_owned();
+    while chain.len() < 400_000 {
+        let parent = match world.nodes.parent_str(&current).flatten() {
+            Some(parent) => parent.into_owned(),
+            None => match old_parents.get(&current) {
+                Some(parent) => parent.clone(),
+                None => break,
+            },
+        };
+        if !seen.insert(parent.clone()) {
+            break;
+        }
+        chain.push(parent.clone());
+        current = parent;
+    }
+    Some(chain)
+}
+
+/// `find_ancestor_matching` (without self) as the running thread sees the
+/// hierarchy.
+fn find_viewed_ancestor(
+    lua: &Lua,
+    world: &World,
+    start_id: &str,
+    pred: impl Fn(&str, &world_nodes::NodeEntry) -> Option<bool>,
+) -> Option<String> {
+    let Some(chain) = viewed_ancestors(lua, world, start_id) else {
+        return find_ancestor_matching(world, start_id, false, pred);
+    };
+    for id in chain {
+        let entry = world.nodes.entry(&id)?;
+        match pred(&id, entry) {
+            Some(true) => return Some(id),
+            Some(false) => break,
+            None => {}
+        }
+    }
+    None
+}
+
+/// `is_inside` as the running thread sees the hierarchy.
+fn is_viewed_inside(lua: &Lua, ctx: &WorldRef, id: &str, ancestor: &str) -> bool {
+    if id == ancestor {
+        return false;
+    }
+    let chain = viewed_ancestors(lua, &ctx.borrow(), id);
+    match chain {
+        Some(chain) => chain.iter().any(|parent| parent == ancestor),
+        None => is_inside(ctx, id, ancestor),
+    }
+}
+
+/// `instance_full_name` as the running thread sees the hierarchy.
+fn viewed_full_name(lua: &Lua, world: &World, id: &str) -> mlua::Result<String> {
+    let Some(chain) = viewed_ancestors(lua, world, id) else {
+        return instance_full_name(world, id);
+    };
+    let mut names: Vec<String> = Vec::with_capacity(chain.len() + 1);
+    for (index, node) in std::iter::once(id).chain(chain.iter().map(String::as_str)).enumerate() {
+        let Some(entry) = world.nodes.entry(node) else { break };
+        let class_name = entry.class_name();
+        if class_name == "DataModel" && index > 0 {
+            break;
+        }
+        names.push(entry.header_name().into_owned());
+        if class_name == "DataModel" {
+            break;
+        }
+    }
+    names.reverse();
+    Ok(names.join("."))
+}
+
 struct InstanceHandle {
     /// Shares the received record's ID allocation when there is one.
     id: Arc<str>,
@@ -12139,7 +12226,7 @@ impl UserData for InstanceHandle {
         methods.add_method("GetFullName", |lua, this, ()| {
             let ctx = this.ctx()?;
             let world = ctx.borrow();
-            let path = instance_full_name(&world, &this.id)?;
+            let path = viewed_full_name(lua, &world, &this.id)?;
             lua.create_string(name_bytes(&path))
         });
         methods.add_method("IsDescendantOf", |lua, this, args: MultiValue| {
@@ -12164,7 +12251,7 @@ impl UserData for InstanceHandle {
                 .map_err(|_| mlua::Error::RuntimeError("expected Instance".into()))?
                 .id
                 .clone();
-            Ok(is_inside(&ctx, &this.id, &parent))
+            Ok(is_viewed_inside(lua, &ctx, &this.id, &parent))
         });
         methods.add_method("IsAncestorOf", |lua, this, args: MultiValue| {
             // Roblox (checked): no argument is "Argument 1 missing or nil",
@@ -12188,7 +12275,7 @@ impl UserData for InstanceHandle {
                 .map_err(|_| mlua::Error::RuntimeError("expected Instance".into()))?
                 .id
                 .clone();
-            Ok(is_inside(&ctx, &descendant, &this.id))
+            Ok(is_viewed_inside(lua, &ctx, &descendant, &this.id))
         });
         methods.add_method("Destroy", |lua, this, ()| super::immediate_signals::api_call(lua, || {
             let ctx = this.ctx()?;
@@ -12253,7 +12340,7 @@ impl UserData for InstanceHandle {
             let ctx = this.ctx()?;
             let found = {
                 let world = ctx.borrow();
-                find_ancestor_matching(&world, &this.id, false, |_, entry| {
+                find_viewed_ancestor(lua, &world, &this.id, |_, entry| {
                     entry.name_matches(&name).then_some(true)
                 })
             };
@@ -12267,7 +12354,7 @@ impl UserData for InstanceHandle {
             let ctx = this.ctx()?;
             let found = {
                 let world = ctx.borrow();
-                find_ancestor_matching(&world, &this.id, false, |_, entry| {
+                find_viewed_ancestor(lua, &world, &this.id, |_, entry| {
                     (entry.class_name() == class).then_some(true)
                 })
             };
@@ -12281,7 +12368,7 @@ impl UserData for InstanceHandle {
             let ctx = this.ctx()?;
             let found = {
                 let world = ctx.borrow();
-                find_ancestor_matching(&world, &this.id, false, |_, entry| {
+                find_viewed_ancestor(lua, &world, &this.id, |_, entry| {
                     class_is_a(entry.class_name(), &class).then_some(true)
                 })
             };

@@ -76,7 +76,7 @@ impl SignalBehavior {
         }
     }
 
-    fn immediate(self) -> bool {
+    pub(crate) fn immediate(self) -> bool {
         matches!(self, Self::Default | Self::Immediate)
     }
 }
