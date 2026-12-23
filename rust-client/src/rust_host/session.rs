@@ -583,8 +583,13 @@ impl Vm {
     }
 
     fn receive(&mut self, delta: &Json, shared: Option<&SharedProjectedWorldView>) -> Result<u64, String> {
+        // A removal of an Instance a server event hands a handler that has
+        // not started yet waits for that handler (see `event_pins`).
+        let (held, ticket) = super::event_pins::before_receive(&self.lua, &self.world, delta)
+            .map_err(|e| e.to_string())?;
+        let delta = held.as_ref().unwrap_or(delta);
         let previous_sequence = self.world.borrow().sequence;
-        let mark = scheduler::enqueue_mark(&self.lua);
+        let receipt_mark = scheduler::enqueue_mark(&self.lua);
         let stage = Instant::now();
         world::apply_delta_with_lua(&self.lua, &self.world, delta, shared)
             .map_err(|e| e.to_string())?;
@@ -597,6 +602,7 @@ impl Vm {
             playback::complete_animation_requests(&self.lua, responses)
                 .map_err(|e| e.to_string())?;
         }
+        let mark = scheduler::enqueue_mark(&self.lua);
         super::remotes::process_delta_events(
             &self.lua,
             &self.world,
@@ -604,7 +610,11 @@ impl Vm {
             previous_sequence,
         )
         .map_err(|e| e.to_string())?;
-        super::frame_phases::receipt_before_unstarted_frame_callbacks(&self.lua, &self.scheduler, mark);
+        super::event_pins::after_events(&self.lua, &self.world, ticket, mark)
+            .map_err(|e| e.to_string())?;
+        // After the pins recorded their handlers' range: requeued frame
+        // callbacks take sequence numbers past it.
+        super::frame_phases::receipt_before_unstarted_frame_callbacks(&self.lua, &self.scheduler, receipt_mark);
         Ok(previous_sequence)
     }
 
@@ -1140,6 +1150,7 @@ impl Vm {
         report.completed += interactive.completed;
         report.preempted += interactive.preempted;
         report.errors.extend(interactive.errors);
+        super::event_pins::release_due(&self.lua, &self.world).map_err(|e| e.to_string())?;
         self.stage_timings.entry("frame").or_default().observe(stage);
         let stage = Instant::now();
         let pool = self

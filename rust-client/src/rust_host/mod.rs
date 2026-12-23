@@ -92,6 +92,7 @@ pub mod shared_tables;
 pub mod signals;
 pub(crate) mod immediate_signals;
 pub(crate) mod removal_view;
+pub(crate) mod event_pins;
 pub mod source_helpers;
 mod runtime_identity;
 mod script_bytes;
@@ -349,6 +350,8 @@ mod snapshot_reads_tests;
 mod removal_view_tests;
 #[cfg(test)]
 mod receipt_frame_order_tests;
+#[cfg(test)]
+mod event_pins_tests;
 #[cfg(test)]
 #[path = "size_probe_tests.rs"]
 mod size_probe_tests;

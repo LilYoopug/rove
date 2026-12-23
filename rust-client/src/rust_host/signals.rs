@@ -2298,6 +2298,7 @@ pub fn install(lua: &Lua, _ctx: &WorldRef) -> Result<()> {
     }
     super::immediate_signals::install(lua);
     super::removal_view::install(lua);
+    super::event_pins::install(lua);
     let globals = lua.globals();
     let fire = lua.create_function(|lua, args: MultiValue| firesignal(lua, args))?;
     globals.set("firesignal", normalize_executor_lua_errors(lua, fire)?)?;

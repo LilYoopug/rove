@@ -2394,6 +2394,15 @@ pub(crate) fn first_runs_between(lua: &Lua, mark: u64, end: u64) -> Vec<(Thread,
     }).collect()
 }
 
+/// Whether a resumption queued in `[mark, end)` is still waiting to start (a
+/// preempted one keeps its place). Unknown while the scheduler is borrowed:
+/// true.
+pub(crate) fn queued_between(lua: &Lua, mark: u64, end: u64) -> bool {
+    let Some(scheduler) = lua.app_data_ref::<SchedulerRef>() else { return false };
+    let Ok(state) = scheduler.try_borrow() else { return true };
+    state.ready.iter().any(|item| item.sequence >= mark && item.sequence < end)
+}
+
 /// Whether one of `threads` is being resumed by the scheduler right now and
 /// has not yielded since it was collected (code it calls, coroutines it
 /// resumes included). Unknown while the scheduler is borrowed: false.
