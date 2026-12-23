@@ -126,6 +126,29 @@ fn tool_button_hotkeys_equip_and_unequip_hotbar_slots() {
     run(&lua, &sched, r#"assert(pizza.Parent ~= rig and sword.Parent ~= rig) press(Enum.KeyCode.Three)"#);
     run(&lua, &sched, r#"assert(#rig:GetChildren() == 1) press(Enum.KeyCode.One)"#);
     run(&lua, &sched, r#"assert(sword.Parent == rig)"#);
+    // A tool that leaves frees its slot without moving the others, and the
+    // next new tool fills that slot.
+    run(
+        &lua,
+        &sched,
+        r#"
+        rig.Humanoid:UnequipTools()
+        sword:Destroy()
+        press(Enum.KeyCode.One)
+        "#,
+    );
+    run(&lua, &sched, r#"assert(pizza.Parent ~= rig) press(Enum.KeyCode.Two)"#);
+    run(
+        &lua,
+        &sched,
+        r#"
+        assert(pizza.Parent == rig)
+        rig.Humanoid:UnequipTools()
+        axe = Instance.new("Tool") axe.Name = "Axe" axe.Parent = game.Players.LocalPlayer.Backpack
+        press(Enum.KeyCode.One)
+        "#,
+    );
+    run(&lua, &sched, r#"assert(axe.Parent == rig and pizza.Parent ~= rig)"#);
 }
 
 #[test]

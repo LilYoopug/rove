@@ -318,8 +318,9 @@ struct ContextActionServiceState {
     core_actions: HashMap<String, ContextActionEntry>,
     core_installed: bool,
     /// The Backpack CoreScript's hotbar: tools in slot order (slot N is
-    /// index N-1), kept across equips so an equipped tool keeps its slot.
-    hotbar: Vec<String>,
+    /// index N-1), kept across equips so an equipped tool keeps its slot. A
+    /// slot whose tool left stays empty (None) until a new tool fills it.
+    hotbar: Vec<Option<String>>,
     next_sequence: u64,
     attached_uis_id: Option<String>,
 }
@@ -4904,9 +4905,12 @@ fn core_tool_button_callback(lua: &Lua, ctx: &WorldRef, slot: usize) -> mlua::Re
 }
 
 /// The tools in the local player's Backpack (child order) and then those its
-/// character holds; the hotbar keeps the slots it gave earlier tools and
-/// appends new ones, as the Backpack CoreScript fills its slots.
-fn refresh_core_hotbar(lua: &Lua, ctx: &WorldRef, backpack: &str, character: Option<&str>) -> Vec<String> {
+/// character holds. The hotbar keeps the slots it gave earlier tools; a tool
+/// that left frees its slot without moving the others, and a new tool takes
+/// the first free slot, as the Backpack CoreScript fills its slots (Slot:Clear
+/// keeps the slot index; assumption, the CoreScript source is not in this
+/// repo).
+fn refresh_core_hotbar(lua: &Lua, ctx: &WorldRef, backpack: &str, character: Option<&str>) -> Vec<Option<String>> {
     let mut current = Vec::new();
     for parent in std::iter::once(backpack).chain(character) {
         for child in world::children(ctx, parent) {
@@ -4916,11 +4920,22 @@ fn refresh_core_hotbar(lua: &Lua, ctx: &WorldRef, backpack: &str, character: Opt
         }
     }
     with_context_action_state(lua, ctx, |state| {
-        state.hotbar.retain(|tool| current.contains(tool));
-        for tool in current {
-            if !state.hotbar.contains(&tool) {
-                state.hotbar.push(tool);
+        for slot in state.hotbar.iter_mut() {
+            if slot.as_ref().is_some_and(|tool| !current.contains(tool)) {
+                *slot = None;
             }
+        }
+        for tool in current {
+            if state.hotbar.iter().any(|slot| slot.as_deref() == Some(tool.as_str())) {
+                continue;
+            }
+            match state.hotbar.iter_mut().find(|slot| slot.is_none()) {
+                Some(free) => *free = Some(tool),
+                None => state.hotbar.push(Some(tool)),
+            }
+        }
+        while state.hotbar.last().is_some_and(Option::is_none) {
+            state.hotbar.pop();
         }
         state.hotbar.clone()
     })
@@ -4941,7 +4956,7 @@ fn core_tool_button_press(lua: &Lua, ctx: &WorldRef, slot: usize) -> mlua::Resul
         return Ok(());
     };
     let hotbar = refresh_core_hotbar(lua, ctx, &backpack, character.as_deref());
-    let (Some(character), Some(tool)) = (character, hotbar.get(slot - 1).cloned()) else {
+    let (Some(character), Some(tool)) = (character, hotbar.get(slot - 1).cloned().flatten()) else {
         return Ok(());
     };
     let Some(humanoid) = ctx.borrow().first_child_of_class(&character, "Humanoid") else {
