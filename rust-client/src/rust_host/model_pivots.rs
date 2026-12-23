@@ -214,8 +214,34 @@ fn readable(ctx: &WorldRef, id: &str) -> mlua::Result<()> {
     }
     Ok(())
 }
+/// The pivot a server sent for a model, as WorldPivotData: WorldPivot is
+/// NotReplicated and replicates under that OptionalCFrame name, nil while the
+/// model has no pivot of its own. Read on a real 0.751 client, 23 Dec 2026:
+/// Work at a Pizza Place's ReplicatedStorage.Delete tool, with no
+/// PrimaryPart, reads a WorldPivot rotated (-0.0166, -0.9764, 0) from the
+/// origin, where the bounds of its parts would have no rotation.
+fn received_pivot(ctx: &WorldRef, id: &str) -> Option<Frame> {
+    let value = {
+        let w = ctx.borrow();
+        let (set, held) = world::stored_parts(&w, id, "WorldPivotData");
+        set.or(held)?
+    };
+    if value.is_null() {
+        return None;
+    }
+    Frame::decode_shorthand(&value).ok()
+}
+/// Whether a script (or this client) set the model's WorldPivot here.
+fn pivot_set_here(ctx: &WorldRef, id: &str) -> bool {
+    ctx.borrow().nodes.peek(id).is_some_and(|n| n.local_overrides.contains_key("WorldPivot"))
+}
 /// The pivot stored on the model itself (set by a script or received), if any.
 fn stored_pivot(ctx: &WorldRef, id: &str) -> Option<Frame> {
+    if !pivot_set_here(ctx, id) {
+        if let Some(pivot) = received_pivot(ctx, id) {
+            return Some(pivot);
+        }
+    }
     let known = {
         let w = ctx.borrow();
         let n = w.nodes.get(id)?;
@@ -373,6 +399,9 @@ fn primary(ctx: &WorldRef, id: &str) -> mlua::Result<Option<String>> {
     Ok(Some(id.into()))
 }
 fn automatic(ctx: &WorldRef, id: &str) -> bool {
+    if received_pivot(ctx, id).is_some() {
+        return false;
+    }
     let w = ctx.borrow();
     let Some(n) = w.nodes.get(id) else {
         return false;
@@ -511,6 +540,11 @@ fn world_pivot(ctx: &WorldRef, id: &str, ids: Option<&[String]>) -> mlua::Result
         return Ok(stored_pivot(ctx, id).unwrap_or_else(Frame::identity));
     }
     if !automatic(ctx, id) {
+        if !pivot_set_here(ctx, id) {
+            if let Some(pivot) = received_pivot(ctx, id) {
+                return Ok(pivot);
+            }
+        }
         let w = ctx.borrow();
         let n = w.nodes.get(id).ok_or_else(|| err("model is unavailable"))?;
         let known = n.local_overrides.contains_key("WorldPivot")

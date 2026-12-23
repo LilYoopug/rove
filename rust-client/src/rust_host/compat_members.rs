@@ -894,6 +894,11 @@ pub(super) fn client_default(class: &str, key: &str) -> Option<Json> {
         // The overlay font of the screenshot HUD the client makes (read on a
         // real 0.751 client, 23 Dec 2026); the class has no constructor record.
         ("ScreenshotHud", "OverlayFont") => json!({"$enum":{"type":"Font","name":"SourceSans","value":3}}),
+        // The same HUD closes after a capture and hides both GUIs while it
+        // takes one (read on a real 0.751 client, 23 Dec 2026, in Work at a
+        // Pizza Place and Brookhaven alike).
+        ("ScreenshotHud", "CloseWhenScreenshotTaken" | "HideCoreGuiForCaptures" | "HidePlayerGuiForCaptures") =>
+            json!(true),
         ("PlayerListConfiguration", "Open") => json!(true),
         ("CapturesViewConfiguration" | "SelfViewConfiguration", "Open") => json!(false),
         ("CapturesViewConfiguration" | "SelfViewConfiguration" | "PlayerListConfiguration", "Enabled") => json!(true),
@@ -958,10 +963,6 @@ pub(super) fn client_default(class: &str, key: &str) -> Option<Json> {
         ("Terrain", "ExtentsCFrame") => json!({"$cframe":{"position":[0,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}}),
         ("Terrain", "ResizeIncrement") => json!(1),
         ("Terrain", "ResizeableFaces") => json!({"$faces":0}),
-        // A real 0.751 client reads Terrain's own physical properties here
-        // rather than nil, though the server sends none (23 Dec 2026).
-        ("Terrain", "CustomPhysicalProperties") => json!({"$physical_properties":
-            super::geometry::part_mass_properties::TERRAIN_PHYSICAL.map(|v| v as f64)}),
         // Also read on the real client.
         ("Debris", "MaxItems") => json!(1000),
         ("GuiService", "CoreGuiNavigationEnabled") => json!(true),

@@ -138,7 +138,8 @@ fn legacy_physical_properties_decode_to_canonical_six_component_values() {
     let value = values::from_json(&lua, &legacy).unwrap();
     assert_eq!(
         values::to_json(&lua, &value).unwrap(),
-        json!({"$physical_properties":[2.,0.5,0.25,4.,6.,0.]})
+        // Five components read AcousticAbsorption 1, like PhysicalProperties.new(d, f, e, fw, ew).
+        json!({"$physical_properties":[2.,0.5,0.25,4.,6.,1.]})
     );
     assert!(values::from_json(&lua, &json!({"$physical_properties":[2,0.5,0.25,4]})).is_err());
     assert!(

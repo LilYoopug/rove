@@ -883,10 +883,21 @@ pub(super) fn bytes_address(value: &Json) -> Option<&str> {
 }
 
 /// What the world holds under one name of an asset address. A null there (some servers send
-/// an unset `Content` as null) holds no address at all, so it never outranks the other name.
+/// an unset `Content` as null) holds no address at all, so it never outranks the other name;
+/// on a received instance it is still an empty value that beats the class default.
 fn address_parts(world: &world::World, id: &str, key: &str) -> (Option<Json>, Option<Json>) {
     let (set, held) = world::stored_parts(world, id, key);
-    (set.filter(|value| !value.is_null()), held.filter(|value| !value.is_null()))
+    // A server sends an empty Content as its "none" form, which decodes to null. That is
+    // a value the server chose, not an absent one: read on a real 0.751 client, 23 Dec
+    // 2026, Brookhaven's RainSky receives an empty MoonTextureContent and reads
+    // MoonTextureId "" rather than the class default rbxasset://sky/moon.jpg.
+    let received = world.nodes.server_owned(id) == Some(true);
+    let held = held.and_then(|value| match value {
+        Json::Null if received => Some(json!({"$content":{"source_type":0}})),
+        Json::Null => None,
+        value => Some(value),
+    });
+    (set.filter(|value| !value.is_null()), held)
 }
 
 fn no_address(value: &Json) -> bool {

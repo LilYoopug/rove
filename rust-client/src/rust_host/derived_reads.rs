@@ -33,6 +33,10 @@ fn same_field(class: &str, key: &str) -> Option<&'static str> {
         // rbxassetid://4999905445 and the matching PackageContent.
         ("PackageLink", "PackageId") => Some("PackageIdSerialize"),
         ("PackageLink", "PackageContent") => Some("PackageContentSerialize"),
+        // Sound.PlaybackSpeed is NotReplicated; the server sends the field
+        // under its deprecated name Pitch. Read on a real 0.751 client, 23 Dec
+        // 2026 (Brookhaven ZipLineHandle sound): Pitch 12 and PlaybackSpeed 12.
+        ("Sound", "PlaybackSpeed") => Some("Pitch"),
         _ => None,
     }
 }
@@ -120,9 +124,8 @@ fn body_part(world: &World, id: &str, key: &str) -> Option<Json> {
 /// default instead of the field they are a view of.
 pub(super) fn derives(class: &str, key: &str) -> bool {
     match key {
-        "ColorMap" | "ColorMapContent" | "CornerRadius" | "PackageId" | "PackageContent" => {
-            same_field(class, key).is_some()
-        }
+        "ColorMap" | "ColorMapContent" | "CornerRadius" | "PackageId" | "PackageContent"
+        | "PlaybackSpeed" => same_field(class, key).is_some(),
         "Playing" => matches!(class, "VideoFrame" | "VideoPlayer"),
         _ => class == "HumanoidDescription" && BODY_PARTS.iter().any(|(name, ..)| *name == key),
     }
@@ -135,6 +138,7 @@ pub(super) fn read(world: &World, id: &str, class: &str, key: &str) -> Option<Js
     if !matches!(
         key,
         "ColorMap" | "ColorMapContent" | "CornerRadius" | "PackageId" | "PackageContent"
+            | "PlaybackSpeed"
     ) && class != "HumanoidDescription"
     {
         return None;

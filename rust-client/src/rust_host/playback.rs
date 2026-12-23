@@ -4448,6 +4448,8 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         ("TimeLength", get_sound_time_length),
         ("TimePosition", get_sound_time_position),
         ("PlaybackSpeed", get_sound_speed),
+        // Pitch is PlaybackSpeed's deprecated name, one field on Roblox.
+        ("Pitch", get_sound_speed),
         ("Volume", get_sound_volume),
         ("PlaybackLoudness", get_sound_loudness),
         ("Looped", get_sound_looped),
@@ -4468,6 +4470,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         ("AudioContent", set_sound_content),
         ("TimePosition", set_sound_time_position),
         ("PlaybackSpeed", set_sound_speed),
+        ("Pitch", set_sound_speed),
         ("Volume", set_sound_volume),
         ("Playing", set_sound_playing),
         ("Looped", set_sound_looped),

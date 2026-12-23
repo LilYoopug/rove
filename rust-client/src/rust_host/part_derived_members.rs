@@ -78,20 +78,35 @@ fn collision_fidelity(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> mlua::R
     Ok(Some(values::from_json(lua, &json!({"$enum":{"type":"CollisionFidelity","name":"Default","value":0}}))?))
 }
 
-/// BaseWrap.CageOriginWorld / ImportOriginWorld are the parent part's CFrame
-/// times CageOrigin / ImportOrigin (read on a real 0.751 client, 23 Dec 2026).
+/// BaseWrap.CageOriginWorld is the parent part's CFrame times CageOrigin;
+/// ImportOriginWorld is CageOriginWorld times ImportOrigin, and
+/// WrapLayer.ReferenceOriginWorld the part's CFrame times ReferenceOrigin.
+/// Read on a real 0.751 client, 23 Dec 2026: a Brookhaven shoe's
+/// HandleWrapLayer (CageOrigin y 3.16, ImportOrigin y 0.2415, ReferenceOrigin
+/// y 3.177 on a Handle at y 68.68) reads CageOriginWorld y 71.84,
+/// ImportOriginWorld y 72.08 and ReferenceOriginWorld y 71.85; a Pizza Place
+/// HeadWrapTarget's ImportOriginWorld is its CageOriginWorld (y 5.184) plus
+/// ImportOrigin (y -2.546), not the head's y plus ImportOrigin.
 fn wrap_origin_world(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Option<Value>> {
     let Some(parent) = ctx.borrow().nodes.live_parent_str(id).map(|p| p.into_owned()) else { return Ok(None) };
     if !world::is_a(ctx, &parent, "BasePart") {
         return Ok(None);
     }
-    let origin_key = if key == "CageOriginWorld" { "CageOrigin" } else { "ImportOrigin" };
-    let (Value::UserData(frame), Value::UserData(origin)) =
-        (member(lua, ctx, &parent, "CFrame")?, member(lua, ctx, id, origin_key)?)
-    else {
+    let chain: &[&str] = match key {
+        "CageOriginWorld" => &["CageOrigin"],
+        "ImportOriginWorld" => &["CageOrigin", "ImportOrigin"],
+        _ => &["ReferenceOrigin"],
+    };
+    let Value::UserData(frame) = member(lua, ctx, &parent, "CFrame")? else {
         return Ok(None);
     };
-    let world_frame = cframe::compose_roblox(&cframe::userdata_value(&frame)?, &cframe::userdata_value(&origin)?);
+    let mut world_frame = cframe::userdata_value(&frame)?;
+    for origin_key in chain {
+        let Value::UserData(origin) = member(lua, ctx, id, origin_key)? else {
+            return Ok(None);
+        };
+        world_frame = cframe::compose_roblox(&world_frame, &cframe::userdata_value(&origin)?);
+    }
     Ok(Some(Value::UserData(cframe::new_userdata(lua, world_frame.to_f32())?)))
 }
 
@@ -104,4 +119,5 @@ pub(super) fn install(ctx: &WorldRef) {
     world::register_class_keyed_getter(ctx, "TriangleMeshPart", "CollisionFidelity", collision_fidelity);
     world::register_class_keyed_getter(ctx, "BaseWrap", "CageOriginWorld", wrap_origin_world);
     world::register_class_keyed_getter(ctx, "BaseWrap", "ImportOriginWorld", wrap_origin_world);
+    world::register_class_keyed_getter(ctx, "WrapLayer", "ReferenceOriginWorld", wrap_origin_world);
 }

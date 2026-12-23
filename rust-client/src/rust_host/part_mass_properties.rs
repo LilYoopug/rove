@@ -261,7 +261,7 @@ impl Observation {
     }
     pub(crate) fn physical(&self) -> mlua::Result<[f64; 6]> {
         if self.class == "Terrain" {
-            // The server sends Terrain none of these; Roblox's is Plastic (checked).
+            // Terrain is Plastic unless the server sent custom properties.
             if let Some(custom) = self.values[5].as_ref().filter(|v| !v.is_null()) {
                 return canonical_physical(custom);
             }
@@ -407,10 +407,12 @@ fn read_shape(class: &str, value: Option<&Json>) -> mlua::Result<i64> {
 /// cleared), so its Mass is always 2044 x 252 x 2044 x 0.7 = 736987904. It is always
 /// anchored: its AssemblyMass is inf.
 pub(crate) const TERRAIN_SIZE: [f64; 3] = [2044., 252., 2044.];
-/// Terrain's Custom- and CurrentPhysicalProperties: Plastic's density, friction
-/// and elasticity with full weights and an AcousticAbsorption of 1 (read on a
-/// real 0.751 client, 23 Dec 2026: PhysicalProperties 0.7, 0.3, 0.5, 1, 1, 1).
-pub(crate) const TERRAIN_PHYSICAL: [f32; 6] = [0.7, 0.3, 0.5, 1., 1., 1.];
+/// Terrain's CurrentPhysicalProperties when the server sends no custom ones:
+/// Plastic's, AcousticAbsorption 0.3 included (read on a real 0.751 client,
+/// 23 Dec 2026: Brookhaven's Terrain reads CustomPhysicalProperties nil and
+/// CurrentPhysicalProperties 0.7, 0.3, 0.5, 1, 1, 0.3). Work at a Pizza Place
+/// sends custom ones, and both read 0.7, 0.3, 0.5, 1, 1, 1 there.
+pub(crate) const TERRAIN_PHYSICAL: [f32; 6] = [0.7, 0.3, 0.5, 1., 1., 0.3];
 pub(super) fn anchored(ctx: &WorldRef, id: &str) -> mlua::Result<bool> {
     if ctx.borrow().nodes.class_name(id) == Some("Terrain") {
         return Ok(true);
@@ -556,7 +558,9 @@ pub(crate) fn canonical_physical(value: &Json) -> mlua::Result<[f64; 6]> {
         .ok_or_else(|| err("physical properties require five or six components"))?;
     let low = [0.0001f32 as f64, 0., 0., 0., 0., 0.];
     let high = [100., 2., 1., 100., 100., 1.];
-    let mut numbers = [0.; 6];
+    // A five-component value predates AcousticAbsorption, whose default is 1
+    // (PhysicalProperties.new(d, f, e, fw, ew) reads AcousticAbsorption 1).
+    let mut numbers = [0., 0., 0., 0., 0., 1.];
     for (i, value) in values.iter().enumerate() {
         numbers[i] = value
             .as_f64()

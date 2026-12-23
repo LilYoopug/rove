@@ -341,6 +341,8 @@ mod size_probe_tests;
 mod world_tests;
 #[cfg(test)]
 mod derived_reads_tests;
+#[cfg(test)]
+mod received_values_tests;
 
 /// Executor functions that Rove writes in Luau (request, http_request,
 /// http.request, HttpGet, HttpPost and game:HttpGet's function,

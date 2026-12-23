@@ -2417,7 +2417,8 @@ fn dec_physical_fallback(lua: &Lua, value: &Json) -> Result<Value> {
         .as_array()
         .filter(|a| matches!(a.len(), 5 | 6))
         .ok_or_else(|| err("invalid $physical_properties payload"))?;
-    let mut n = [0.0f64; 6];
+    // Five components predate AcousticAbsorption, which then reads its default 1.
+    let mut n = [0., 0., 0., 0., 0., 1.0f64];
     for i in 0..a.len() {
         n[i] = a[i]
             .as_f64()

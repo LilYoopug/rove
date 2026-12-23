@@ -5813,8 +5813,8 @@ fn instance_new_objects_answer_roblox_defaults() {
 
 // Read on a real 0.751 client in Work at a Pizza Place (23 Dec 2026): Terrain's
 // Size and ExtentsSize are its fixed 2044 x 252 x 2044 box, its physical
-// properties read as Plastic's with an AcousticAbsorption of 1 (and
-// CustomPhysicalProperties is that value, not nil), and GetService hands out
+// properties read as the custom Plastic ones the place sends in the legacy
+// five-component form (AcousticAbsorption 1), and GetService hands out
 // the engine services the client holds that Rove did not know.
 #[test]
 fn terrain_extents_and_engine_services_answer_like_a_real_client() -> mlua::Result<()> {
@@ -5823,7 +5823,8 @@ fn terrain_extents_and_engine_services_answer_like_a_real_client() -> mlua::Resu
         {"id":"game","class_name":"DataModel","name":"game","parent":null,"properties":{},"server_owned":true},
         {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game","properties":{},"server_owned":true,
             "received_creation_complete":true},
-        {"id":"t","class_name":"Terrain","name":"Terrain","parent":"ws","properties":{},"server_owned":true,
+        {"id":"t","class_name":"Terrain","name":"Terrain","parent":"ws","properties":{
+            "CustomPhysicalProperties":{"$physical_properties":[0.7,0.3,0.5,1,1]}},"server_owned":true,
             "received_creation_complete":true}
     ]});
     let world = Rc::new(RefCell::new(World::from_snapshot(&snapshot, None).unwrap()));
@@ -7242,7 +7243,8 @@ fn received_parts_answer_their_derived_physical_members() -> mlua::Result<()> {
         assert(rs.Slide.CurrentPosition == 0, tostring(rs.Slide.CurrentPosition))
         local wrap = mesh.Wrap
         assert(wrap.CageOriginWorld == mesh.CFrame * wrap.CageOrigin, tostring(wrap.CageOriginWorld))
-        assert(wrap.ImportOriginWorld.Position == Vector3.new(10, 0, -5), tostring(wrap.ImportOriginWorld))
+        -- ImportOrigin is relative to the cage origin, not the part.
+        assert(wrap.ImportOriginWorld.Position == Vector3.new(10, 0.5, -5), tostring(wrap.ImportOriginWorld))
     "#).exec()
 }
 
