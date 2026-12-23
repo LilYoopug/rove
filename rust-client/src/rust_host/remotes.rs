@@ -846,13 +846,6 @@ fn validate_remote_json_detailed(
         }
     }
 }
-/// Roblox hands a remote's receiver nil for an Instance it does not have: one that is
-/// streamed out, parented to nil or kept in a server-only container such as
-/// ServerStorage (create.roblox.com/docs/scripting/events/remote, "Argument limitations":
-/// "If you pass an Instance ... that doesn't exist on the receiving end, it is nil").
-/// The rest of the call arrives as sent: an argument becomes nil, a dictionary loses that
-/// key and an array gets a hole. Returns the rewritten tuple, or None when every reference
-/// names an instance this client received.
 /// Whether the client has `id` as a received Instance, or held it when the
 /// event carrying it arrived (`held`) and still has its record.
 fn ref_received(world: &world::World, id: &str, held: &HashSet<String>) -> bool {
@@ -862,6 +855,13 @@ fn ref_received(world: &world::World, id: &str, held: &HashSet<String>) -> bool 
     held.contains(id) && world.nodes.server_owned(id) == Some(true)
 }
 
+/// Roblox hands a remote's receiver nil for an Instance it does not have: one that is
+/// streamed out, parented to nil or kept in a server-only container such as
+/// ServerStorage (create.roblox.com/docs/scripting/events/remote, "Argument limitations":
+/// "If you pass an Instance ... that doesn't exist on the receiving end, it is nil").
+/// The rest of the call arrives as sent: an argument becomes nil, a dictionary loses that
+/// key and an array gets a hole. Returns the rewritten tuple, or None when every reference
+/// names an instance this client received.
 fn nil_unreceived_refs(ctx: &WorldRef, values: &[Json]) -> Option<Vec<Json>> {
     nil_unreceived_refs_held(ctx, values, &HashSet::new())
 }

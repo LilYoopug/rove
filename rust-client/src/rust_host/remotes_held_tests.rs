@@ -113,3 +113,33 @@ fn delivered_event_still_nils_an_instance_destroyed_before_arrival() {
     step(&lua, &scheduler);
     lua.load("assert(got and got.gun == nil)").exec().unwrap();
 }
+
+#[test]
+fn held_event_keeps_instances_nested_in_tables_and_repeated() {
+    // The tuple is held whole: a destroyed Instance inside a dictionary or an
+    // array, or carried twice, reaches the listener every time it was sent.
+    let (lua, ctx, scheduler) = runtime();
+    super::fire_client_event(
+        &lua,
+        &ctx,
+        "event",
+        &json!([{"gun": {"$ref":"gun"}}, [{"$ref":"gun"}, {"$ref":"missing"}], {"$ref":"gun"}]),
+    )
+    .unwrap();
+    apply(&ctx, json!([{"kind":"remove","id":"gun"}]));
+    lua.gc_collect().unwrap();
+    lua.load(r#"
+        workspace.Event.OnClientEvent:Connect(function(map, list, gun)
+            got = {map = map, list = list, gun = gun}
+        end)
+    "#).exec().unwrap();
+    step(&lua, &scheduler);
+    step(&lua, &scheduler);
+    lua.load(r#"
+        assert(got, "listener did not run")
+        assert(typeof(got.gun) == "Instance" and got.gun.Name == "Gun")
+        assert(got.map.gun == got.gun, "dictionary lost the held Instance")
+        assert(got.list[1] == got.gun, "array lost the held Instance")
+        assert(got.list[2] == nil, "an Instance never received resolved")
+    "#).exec().unwrap();
+}
