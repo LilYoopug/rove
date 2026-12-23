@@ -7217,6 +7217,8 @@ fn humanoid_legs_and_client_camera_near_plane_match_a_real_client() -> mlua::Res
         assert((ray.Origin - Vector3.new(0, 5, -0.1)).Magnitude < 1e-5, tostring(ray.Origin))
         assert((ray.Direction - Vector3.new(0, 0, -1)).Magnitude < 1e-5, tostring(ray.Direction))
     "#).exec()
+}
+
 // Every script-readable member of the engine services a real client holds
 // from the start (world::REAL_CLIENT_SERVICES), against what a real 0.751
 // client answered for each (read on a real 0.751 client, 23 Dec 2026; the
