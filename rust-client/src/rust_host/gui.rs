@@ -6088,6 +6088,11 @@ fn absolute_box(ctx: &WorldRef, id: &str) -> Box2 {
     });
     let size = disp.size;
     let rooted = gui_tree_is_rooted(ctx, id);
+    if !rooted {
+        if let Some([w, h]) = unrooted_layer_size(ctx, id) {
+            return Box2 { w, h, scale: 1., ..Box2::default() };
+        }
+    }
     let computed = match cached {
         Some(b) => Ok(b),
         None => read_pass(ctx, id, |scratch| {
@@ -6107,11 +6112,6 @@ fn absolute_box(ctx: &WorldRef, id: &str) -> Box2 {
             result
         }),
     };
-    if !rooted {
-        if let Some([w, h]) = unrooted_layer_size(ctx, id) {
-            return Box2 { w, h, scale: 1., ..Box2::default() };
-        }
-    }
     computed
         .ok()
         .filter(|b| rooted || b.attached || b.w != 0. || b.h != 0.)
@@ -6897,11 +6897,13 @@ fn detached_box(ctx: &WorldRef, id: &str, display: [f64; 2], depth: usize) -> Bo
     let parent = ctx.borrow().nodes.get(id).and_then(|n| n.parent.clone());
     let p = match parent {
         Some(parent) if world::is_a(ctx, &parent, "GuiObject") => detached_box(ctx, &parent, display, depth + 1),
-        // Inside a layer outside the DataModel, sized against that layer.
-        Some(parent) => match unrooted_layer_size(ctx, &parent) {
+        // Inside a layer outside the DataModel, sized against that layer. A
+        // layer in the DataModel keeps the display, as before.
+        Some(parent) if !gui_tree_is_rooted(ctx, &parent) => match unrooted_layer_size(ctx, &parent) {
             Some([w, h]) => Box2 { w, h, scale: 1., ..Box2::default() },
             None => root,
         },
+        Some(_) => root,
         None => root,
     };
     let udim2 = |key: &str| -> [f64; 4] {
