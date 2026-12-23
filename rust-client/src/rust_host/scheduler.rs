@@ -2343,6 +2343,61 @@ pub(crate) fn frame_callback_unfinished(scheduler: &SchedulerRef, thread: &Threa
         && state.diagnostics.get(&key).is_none_or(|d| d.yields <= yields)
 }
 
+/// The sequence the next queued resumption gets, to collect what a batch of
+/// engine fires queues (`first_runs_since`). None while the scheduler is busy.
+pub(crate) fn enqueue_mark(lua: &Lua) -> Option<u64> {
+    let scheduler = lua.app_data_ref::<SchedulerRef>()?;
+    let state = scheduler.try_borrow().ok()?;
+    Some(state.next_sequence)
+}
+
+/// Every resumption queued since `mark`, with its thread's yield count then.
+pub(crate) fn first_runs_since(lua: &Lua, mark: u64) -> Vec<(Thread, u64)> {
+    let Some(scheduler) = lua.app_data_ref::<SchedulerRef>() else { return Vec::new() };
+    let Ok(state) = scheduler.try_borrow() else { return Vec::new() };
+    if state.next_sequence == mark {
+        return Vec::new();
+    }
+    state.ready.iter().filter(|item| item.sequence >= mark).map(|item| {
+        let yields = state.diagnostics.get(&thread_key(&item.thread)).map_or(0, |d| d.yields);
+        (item.thread.clone(), yields)
+    }).collect()
+}
+
+/// The resumptions queued in `[mark, end)`, as `first_runs_since` gives them.
+pub(crate) fn first_runs_between(lua: &Lua, mark: u64, end: u64) -> Vec<(Thread, u64)> {
+    let Some(scheduler) = lua.app_data_ref::<SchedulerRef>() else { return Vec::new() };
+    let Ok(state) = scheduler.try_borrow() else { return Vec::new() };
+    state.ready.iter().filter(|item| item.sequence >= mark && item.sequence < end).map(|item| {
+        let yields = state.diagnostics.get(&thread_key(&item.thread)).map_or(0, |d| d.yields);
+        (item.thread.clone(), yields)
+    }).collect()
+}
+
+/// Whether one of `threads` is being resumed by the scheduler right now and
+/// has not yielded since it was collected (code it calls, coroutines it
+/// resumes included). Unknown while the scheduler is borrowed: false.
+pub(crate) fn first_run_in_progress(lua: &Lua, threads: &[(Thread, u64)]) -> bool {
+    let Some(scheduler) = lua.app_data_ref::<SchedulerRef>() else { return false };
+    let Ok(state) = scheduler.try_borrow() else { return false };
+    threads.iter().any(|(thread, yields)| {
+        let key = thread_key(thread);
+        state.running.contains(&key)
+            && state.diagnostics.get(&key).is_none_or(|d| d.yields <= *yields)
+    })
+}
+
+/// Whether any of `threads` can still start or continue its first run.
+pub(crate) fn first_run_pending(lua: &Lua, threads: &[(Thread, u64)]) -> bool {
+    let Some(scheduler) = lua.app_data_ref::<SchedulerRef>() else { return false };
+    let Ok(state) = scheduler.try_borrow() else { return true };
+    threads.iter().any(|(thread, yields)| {
+        let key = thread_key(thread);
+        state.tasks.get(&key).is_some_and(|task| !task.cancelled)
+            && state.diagnostics.get(&key).is_none_or(|d| d.yields <= *yields)
+    })
+}
+
 /// Run newly fired frame callbacks without waking ordinary task.wait sleepers.
 /// The task registry stays intact, including limits, ownership and CPU budgets.
 pub(crate) fn step_phase(

@@ -116,6 +116,8 @@ impl Change {
                 fire(lua, ctx, ancestor, "DescendantRemoving", &[Some(id)])?;
             }
         }
+        // What runs from here on sees the moved instance at its new parent.
+        super::removal_view::detached(lua);
         if self.child_removed {
             fire(
                 lua,

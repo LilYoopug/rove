@@ -547,6 +547,11 @@ pub struct World {
     /// Set by `apply_delta` before applying: the batch removes something that can change
     /// which scripts run (see `removal_changes_runnable`).
     pub(crate) received_removal_runnable: bool,
+    /// Filled by `apply_delta`: every instance a received removal took out,
+    /// with the parent it had, as `(action sequence, id, parent, is a root)`.
+    /// `apply_delta_with_lua` hands them to `removal_view` for that action's
+    /// handlers; any other caller's are dropped by the next receipt.
+    pub(crate) received_removal_parents: Vec<(u64, String, String, bool)>,
     /// Changes only when Actor runnable-source admission inputs change.
     pub(crate) actor_runnable_revision: u64,
     /// Root topology revision last merged into this Actor fork.
@@ -962,6 +967,7 @@ impl World {
             ray_cache: Default::default(),
             received_removal_topology: false,
             received_removal_runnable: false,
+            received_removal_parents: Vec::new(),
             variant_order: Default::default(),
             actor_sync_stamp: None,
             actor_sync: None,
@@ -1466,6 +1472,7 @@ impl World {
             ray_cache: Default::default(),
             received_removal_topology: false,
             received_removal_runnable: false,
+            received_removal_parents: Vec::new(),
             variant_order: Default::default(),
             actor_sync_stamp: None,
             actor_sync: None,
@@ -1857,6 +1864,7 @@ impl World {
             action["sequence"].as_u64().unwrap_or(0) > before_sequence
                 && matches!(action["kind"].as_str(), Some("remove" | "destroy"))
         };
+        self.received_removal_parents.clear();
         self.received_removal_runnable = delta["actions"].as_array().is_some_and(|actions| {
             actions.iter().any(|action| removals(action) && self.removal_changes_runnable(action))
         });
@@ -2842,6 +2850,8 @@ impl World {
                             }
                         }
                     }
+                    let removal_roots: std::collections::HashSet<String> =
+                        roots.iter().cloned().collect();
                     let mut pending = roots;
                     for id in &pending {
                         staged.remove(id.as_str());
@@ -2884,6 +2894,10 @@ impl World {
                     }
                     for id in selected {
                         remember_node(&self.nodes, before_nodes, &id);
+                        if let Some(parent) = self.nodes.parent(&id).flatten() {
+                            let root = removal_roots.contains(&id);
+                            self.received_removal_parents.push((action_sequence, id.clone(), parent, root));
+                        }
                         if self
                             .nodes
                             .class_name(&id)
@@ -3281,6 +3295,7 @@ pub fn apply_delta_with_lua(
         .get("actions")
         .and_then(Json::as_array)
         .ok_or_else(|| mlua::Error::RuntimeError("world delta actions must be an array".into()))?;
+    super::removal_view::prune(lua);
     let starting_sequence = ctx.borrow().sequence;
     let camera_before = super::camera::observe_delta(ctx, delta);
     let (previous_player, previously_loaded, first_ready) = {
@@ -3336,6 +3351,10 @@ pub fn apply_delta_with_lua(
     ctx.borrow_mut()
         .apply_delta_collecting_services(delta, shared, &mut adopted)
         .map_err(mlua::Error::RuntimeError)?;
+    let mut removal_parents: HashMap<u64, Vec<(String, String, bool)>> = HashMap::new();
+    for (sequence, id, parent, root) in std::mem::take(&mut ctx.borrow_mut().received_removal_parents) {
+        removal_parents.entry(sequence).or_default().push((id, parent, root));
+    }
     for id in replaced {
         super::signals::detach_replaced(lua, ctx, id)?;
     }
@@ -3411,6 +3430,7 @@ pub fn apply_delta_with_lua(
                 super::geometry::explosion::received(lua,ctx,id);
             }
         }
+        let removal = removal_parents.remove(&sequence).map(|removed| super::removal_view::begin(lua, removed));
         player_events.publish(lua, ctx, action_index)?;
         collection_events.publish(lua, ctx, action_index)?;
         attribute_events.publish(lua, ctx, action_index)?;
@@ -3421,6 +3441,9 @@ pub fn apply_delta_with_lua(
         property_events.publish(lua, ctx, action_index)?;
         health_events.publish(lua, ctx, action_index)?;
         state_events.publish(lua, ctx, action_index)?;
+        if removal.is_some() {
+            super::removal_view::finish(lua);
+        }
         for id in &destroyed {
             cleanup_received_destruction(lua, ctx, id);
         }
@@ -11268,7 +11291,11 @@ impl UserData for InstanceHandle {
             let world = ctx.borrow();
             match world.nodes.parent_str(&this.id).flatten() {
                 Some(parent_id) => instance_with_world(lua, &ctx, &world, parent_id.as_ref()),
-                None => Ok(Value::Nil),
+                // A received removal's handler still sees its subtree whole.
+                None => match super::removal_view::parent_of(lua, &this.id) {
+                    Some(parent_id) => instance_with_world(lua, &ctx, &world, &parent_id),
+                    None => Ok(Value::Nil),
+                },
             }
         });
     }

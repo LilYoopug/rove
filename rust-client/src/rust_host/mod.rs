@@ -91,6 +91,7 @@ pub(crate) mod gc_pacing;
 pub mod shared_tables;
 pub mod signals;
 pub(crate) mod immediate_signals;
+pub(crate) mod removal_view;
 pub mod source_helpers;
 mod runtime_identity;
 mod script_bytes;
@@ -337,6 +338,8 @@ mod visual_effects_tests;
 mod signals_tests;
 #[cfg(test)]
 mod immediate_signals_tests;
+#[cfg(test)]
+mod removal_view_tests;
 #[cfg(test)]
 #[path = "size_probe_tests.rs"]
 mod size_probe_tests;
