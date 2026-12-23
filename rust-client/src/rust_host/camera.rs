@@ -469,13 +469,7 @@ fn current(ctx: &WorldRef) -> Option<String> {
 /// received Workspace. Re-read the reference on every headless projection
 /// without cloning its JSON object, workspace id or camera id.
 fn is_current(ctx: &WorldRef, id: &str) -> bool {
-    let w = ctx.borrow();
-    let Some(workspace) = w.services.get("Workspace") else { return false };
-    if let Some(value) = world::local_fields(&w, workspace).and_then(|d| d.get("CurrentCamera")) {
-        return value.get("$ref").and_then(Json::as_str) == Some(id);
-    }
-    world::get_property_from_world(&w, workspace, "CurrentCamera")
-        .is_ok_and(|v| v.get("$ref").and_then(Json::as_str) == Some(id))
+    world::is_current_camera(&ctx.borrow(), id)
 }
 fn observe(ctx: &WorldRef, extra: impl IntoIterator<Item = String>) -> CameraObservation {
     observe_where(ctx, extra, |_| true)
