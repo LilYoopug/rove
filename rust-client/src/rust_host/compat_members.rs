@@ -951,6 +951,10 @@ pub(super) fn client_default(class: &str, key: &str) -> Option<Json> {
         ("Terrain", "ExtentsCFrame") => json!({"$cframe":{"position":[0,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}}),
         ("Terrain", "ResizeIncrement") => json!(1),
         ("Terrain", "ResizeableFaces") => json!({"$faces":0}),
+        // A real 0.751 client reads Terrain's own physical properties here
+        // rather than nil, though the server sends none (23 Dec 2026).
+        ("Terrain", "CustomPhysicalProperties") => json!({"$physical_properties":
+            super::geometry::part_mass_properties::TERRAIN_PHYSICAL.map(|v| v as f64)}),
         // Also read on the real client.
         ("Debris", "MaxItems") => json!(1000),
         ("GuiService", "CoreGuiNavigationEnabled") => json!(true),

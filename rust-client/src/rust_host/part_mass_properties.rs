@@ -265,9 +265,7 @@ impl Observation {
             if let Some(custom) = self.values[5].as_ref().filter(|v| !v.is_null()) {
                 return canonical_physical(custom);
             }
-            return crate::engine_physical_properties::PhysicalPropertiesValue::from_material(256)
-                .map(|p| p.components().map(f64::from))
-                .ok_or_else(|| err("material physical properties are unavailable"));
+            return Ok(TERRAIN_PHYSICAL.map(|v| v as f64));
         }
         if let Some(value) = self.observed_physical()? {
             return Ok(value);
@@ -408,7 +406,11 @@ fn read_shape(class: &str, value: Option<&Json>) -> mlua::Result<i64> {
 /// Roblox's Terrain is always this Size (checked: empty, filled near and far away,
 /// cleared), so its Mass is always 2044 x 252 x 2044 x 0.7 = 736987904. It is always
 /// anchored: its AssemblyMass is inf.
-const TERRAIN_SIZE: [f64; 3] = [2044., 252., 2044.];
+pub(crate) const TERRAIN_SIZE: [f64; 3] = [2044., 252., 2044.];
+/// Terrain's Custom- and CurrentPhysicalProperties: Plastic's density, friction
+/// and elasticity with full weights and an AcousticAbsorption of 1 (read on a
+/// real 0.751 client, 23 Dec 2026: PhysicalProperties 0.7, 0.3, 0.5, 1, 1, 1).
+pub(crate) const TERRAIN_PHYSICAL: [f32; 6] = [0.7, 0.3, 0.5, 1., 1., 1.];
 pub(super) fn anchored(ctx: &WorldRef, id: &str) -> mlua::Result<bool> {
     if ctx.borrow().nodes.class_name(id) == Some("Terrain") {
         return Ok(true);

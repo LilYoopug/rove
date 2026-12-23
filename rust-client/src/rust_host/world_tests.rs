@@ -5713,6 +5713,49 @@ fn instance_new_objects_answer_roblox_defaults() {
     "#).exec().unwrap();
 }
 
+// Read on a real 0.751 client in Work at a Pizza Place (23 Dec 2026): Terrain's
+// Size and ExtentsSize are its fixed 2044 x 252 x 2044 box, its physical
+// properties read as Plastic's with an AcousticAbsorption of 1 (and
+// CustomPhysicalProperties is that value, not nil), and GetService hands out
+// the engine services the client holds that Rove did not know.
+#[test]
+fn terrain_extents_and_engine_services_answer_like_a_real_client() -> mlua::Result<()> {
+    let snapshot = json!({"version":1,"sequence":3,"services":{"Workspace":"ws"},"job_id":"job",
+        "initial_replication_complete":true,"nodes":[
+        {"id":"game","class_name":"DataModel","name":"game","parent":null,"properties":{},"server_owned":true},
+        {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game","properties":{},"server_owned":true,
+            "received_creation_complete":true},
+        {"id":"t","class_name":"Terrain","name":"Terrain","parent":"ws","properties":{},"server_owned":true,
+            "received_creation_complete":true}
+    ]});
+    let world = Rc::new(RefCell::new(World::from_snapshot(&snapshot, None).unwrap()));
+    let lua = Lua::new();
+    let queue = Rc::new(RefCell::new(super::scheduler::Scheduler::new()));
+    super::scheduler::install(&lua, &queue)?;
+    super::install_bindings(&lua, &world)?;
+    lua.load(r#"
+        local t = workspace.Terrain
+        assert(t.Size == Vector3.new(2044, 252, 2044), tostring(t.Size))
+        assert(t.ExtentsSize == Vector3.new(2044, 252, 2044), tostring(t.ExtentsSize))
+        assert(t.ExtentsCFrame == CFrame.identity)
+        local expected = "0.699999988, 0.300000012, 0.5, 1, 1, 1"
+        assert(typeof(t.CustomPhysicalProperties) == "PhysicalProperties", typeof(t.CustomPhysicalProperties))
+        assert(tostring(t.CustomPhysicalProperties) == expected, tostring(t.CustomPhysicalProperties))
+        assert(tostring(t.CurrentPhysicalProperties) == expected, tostring(t.CurrentPhysicalProperties))
+        assert(t.Elasticity > 0.29 and t.Elasticity < 0.31 and t.Friction == 0.5)
+        -- Terrain's mass is still its 2044 x 252 x 2044 box of density 0.7.
+        assert(math.abs(t:GetMass() - 736987904) < 64, tostring(t:GetMass()))
+        for _, name in {"AvatarCreationService", "FeatureRestrictionManager", "GenerationService",
+                "ScriptProfilerService", "HeapProfilerService", "ModerationService"} do
+            local service = game:GetService(name)
+            assert(service ~= nil and service.ClassName == name and service.Name == name, name)
+            assert(service.Parent == game and game:FindService(name) == service, name)
+            assert(game:GetService(name) == service, name .. " is one service")
+            assert(service.Archivable == true and typeof(service.Capabilities) == "SecurityCapabilities", name)
+        end
+    "#).exec()
+}
+
 // Effect scripts call these constantly; a headless client draws nothing, but
 // the calls must succeed (and reject bad arguments as Roblox does).
 #[test]

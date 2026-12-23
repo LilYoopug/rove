@@ -6920,7 +6920,7 @@ fn client_omitted_default(class: &str, key: &str, complete: bool, local: bool) -
     // defaults when omitted; incomplete partial captures keep missing
     // transforms/sizes unknown.
     let ancestry = class_chain(class);
-    if (complete || local) && ancestry.iter().any(|c| c == "BasePart") {
+    if (complete || local) && class != "Terrain" && ancestry.iter().any(|c| c == "BasePart") {
         match key {
             "Size" => return Some(json!({"$vector3":[4, 1, 2]})),
             "Position" => return Some(json!({"$vector3":[0, 0, 0]})),
@@ -6932,7 +6932,10 @@ fn client_omitted_default(class: &str, key: &str, complete: bool, local: bool) -
     }
     if class == "Terrain" {
         return match key {
-            "Size" => Some(json!({"$vector3":[2048, 512, 2048]})),
+            // Terrain's Size and ExtentsSize are always 2044 x 252 x 2044,
+            // whatever voxels it holds (checked empty, filled near and far,
+            // cleared; read again on a real 0.751 client, 23 Dec 2026).
+            "Size" | "ExtentsSize" => Some(json!({"$vector3":super::geometry::part_mass_properties::TERRAIN_SIZE})),
             "Position" => Some(json!({"$vector3":[0, 0, 0]})),
             "CFrame" => Some(json!({"$cframe":{"position":[0,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}})),
             "PivotOffset" => Some(json!({"$cframe":{"position":[0,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}})),
@@ -9219,6 +9222,15 @@ fn local_service_supported(class: &str) -> bool {
             // server; ControllerService is the client's gamepad service).
             | "ControllerService"
             | "AdService"
+            // A real 0.751 client holds these under the DataModel too and
+            // GetService hands each out (listed on a real 0.751 client in Work
+            // at a Pizza Place, 23 Dec 2026).
+            | "AvatarCreationService"
+            | "FeatureRestrictionManager"
+            | "GenerationService"
+            | "ScriptProfilerService"
+            | "HeapProfilerService"
+            | "ModerationService"
             | "ChangeHistoryService"
             | "KeyboardService"
             | "MouseService"
