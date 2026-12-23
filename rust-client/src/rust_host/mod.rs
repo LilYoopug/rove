@@ -350,6 +350,8 @@ mod size_probe_tests;
 #[cfg(test)]
 mod world_tests;
 #[cfg(test)]
+mod wrapper_compaction_tests;
+#[cfg(test)]
 mod derived_reads_tests;
 #[cfg(test)]
 mod received_values_tests;

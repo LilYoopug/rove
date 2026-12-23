@@ -202,6 +202,54 @@ fn walk_goal_pending(height: f64, feet: f64, climbing: bool, grounded: bool) -> 
 }
 const MOVE_TO_TIMEOUT_SECONDS: f64 = 8.0;
 const MAX_AUTO_DT: f64 = 0.25;
+
+/// Wall time the automatic simulation may spend stepping in one frame. A
+/// client throttles physics when it cannot keep up (`GetPhysicsThrottling`
+/// reports the share of real time simulated): it simulates less of the
+/// elapsed time, it does not stop the frame. Without a bound a busy scene
+/// fed itself: a slow frame was followed by a longer step (up to
+/// `MAX_AUTO_DT`, 15 solver steps), which made the next frame slower again
+/// (Jailbreak's client-side trains: 1-3 s frames, during which the world
+/// owner could not hand the VM received data). Installed by live sessions;
+/// unset, every frame simulates its elapsed time up to `MAX_AUTO_DT`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PhysicsFrameBudget(pub(crate) std::time::Duration);
+
+pub(crate) const LIVE_PHYSICS_FRAME_BUDGET: std::time::Duration = std::time::Duration::from_millis(50);
+
+pub(crate) fn set_frame_budget(lua: &Lua, budget: Option<std::time::Duration>) {
+    match budget {
+        Some(budget) => { lua.set_app_data(PhysicsFrameBudget(budget)); }
+        None => { lua.remove_app_data::<PhysicsFrameBudget>(); }
+    }
+}
+
+/// The time an automatic frame simulates: its elapsed time up to
+/// `MAX_AUTO_DT`, and with a budget no more whole solver steps than the last
+/// run's cost per simulated second fits in it (at least one step).
+fn automatic_dt(elapsed: f64, budget: Option<f64>, cost: Option<f64>) -> f64 {
+    let dt = elapsed.min(MAX_AUTO_DT);
+    let (Some(budget), Some(cost)) = (budget, cost) else { return dt };
+    if !(cost > 0.) || !cost.is_finite() || !(budget > 0.) {
+        return dt;
+    }
+    let steps = (budget / cost * DEFAULT_STEP_HZ).floor().max(1.);
+    dt.min(steps / DEFAULT_STEP_HZ)
+}
+
+/// Blend a run's measured cost into the estimate. A cheaper run lowers it
+/// at once (the throttle releases when the scene calms down); a costlier
+/// one counts fully too, so the next frame is bounded immediately.
+fn next_auto_cost(previous: Option<f64>, wall: f64, dt: f64) -> Option<f64> {
+    if !(dt > 0.) || !wall.is_finite() || wall < 0. {
+        return previous;
+    }
+    let sample = wall / dt;
+    Some(match previous {
+        Some(old) if sample < old => 0.5 * (old + sample),
+        _ => sample,
+    })
+}
 const DEFAULT_STEP_HZ: f64 = 60.;
 const TIME_EPS: f64 = 1e-9;
 // A fast moving pin can cover more than the distance solver's contact
@@ -596,6 +644,9 @@ struct LocalPhysicsState {
     active_roots: ActiveRoots,
     auto_cursor: usize,
     auto_throttle: Option<f64>,
+    /// Wall seconds the last automatic run's solver steps took per simulated
+    /// second (`PhysicsFrameBudget`).
+    auto_cost: Option<f64>,
     // The last support of a sleeping body. CanTouch is independent of
     // collision, so this cannot be inferred from active_touches.
     sleeping: HashMap<String, SleepingBody>,
@@ -2425,13 +2476,15 @@ pub(crate) fn step_auto(lua: &Lua, ctx: &world::WorldRef, elapsed: f64) -> mlua:
 
     // Fraction of elapsed time advanced per active candidate. Manual steps
     // are independent of wall time and must not replace this measurement.
-    state_rc.borrow_mut().auto_throttle = Some(elapsed.min(MAX_AUTO_DT) / elapsed);
+    let budget = lua.app_data_ref::<PhysicsFrameBudget>().map(|b| b.0.as_secs_f64());
+    let dt = automatic_dt(elapsed, budget, state_rc.borrow().auto_cost);
+    state_rc.borrow_mut().auto_throttle = Some(dt / elapsed);
     run_simulation(
         lua,
         ctx,
         &state_rc,
         &workspace_id,
-        elapsed.min(MAX_AUTO_DT),
+        dt,
         false,
         None,
         boards,
@@ -6721,6 +6774,7 @@ fn run_simulation(
     let mut previous_h = 0.;
     let mut gravity_clock = [0.; 3];
     let mut substep = 0;
+    let solver_started = std::time::Instant::now();
     while substep < substeps {
         // A split for another joint changes the drive impulse and can move
         // a later catch just past its planned boundary. Recheck the actual
@@ -7143,6 +7197,10 @@ fn run_simulation(
             visits.frame_end=(substep+1) as f64;
         }
         substep += 1;
+    }
+    if !explicit_call && filter_parts.is_none() && substeps > 0 {
+        let mut state = state_rc.borrow_mut();
+        state.auto_cost = next_auto_cost(state.auto_cost, solver_started.elapsed().as_secs_f64(), dt);
     }
 
     if !explicit_call && !full_gravity && mech_constraints.is_empty() {
@@ -12228,6 +12286,10 @@ mod walk_tests;
 #[cfg(test)]
 #[path = "physics_water_tests.rs"]
 mod water_tests;
+
+#[cfg(test)]
+#[path = "physics_frame_budget_tests.rs"]
+mod frame_budget_tests;
 
 #[cfg(test)]
 mod tests {

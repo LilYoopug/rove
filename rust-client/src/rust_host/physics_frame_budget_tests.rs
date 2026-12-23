@@ -1,0 +1,106 @@
+use super::tests::{pump_frames, setup_world};
+use super::*;
+use crate::rust_host::scheduler;
+
+const STEP: f64 = 1. / DEFAULT_STEP_HZ;
+
+#[test]
+fn automatic_dt_without_a_budget_or_a_measured_cost_is_the_capped_frame() {
+    assert_eq!(automatic_dt(0.1, None, None), 0.1);
+    assert_eq!(automatic_dt(2.0, None, Some(50.)), MAX_AUTO_DT);
+    assert_eq!(automatic_dt(2.0, Some(0.05), None), MAX_AUTO_DT);
+    // A cost that cannot be measured leaves the frame alone.
+    for cost in [0., -1., f64::NAN, f64::INFINITY] {
+        assert_eq!(automatic_dt(0.2, Some(0.05), Some(cost)), 0.2);
+    }
+}
+
+#[test]
+fn automatic_dt_fits_whole_solver_steps_in_the_budget_and_always_keeps_one() {
+    // 0.1 s of wall time per simulated second: 50 ms fits 30 steps, more
+    // than a quarter second needs (15), so the cap still applies.
+    assert_eq!(automatic_dt(1.0, Some(0.05), Some(0.1)), MAX_AUTO_DT);
+    // 2 s per simulated second: 50 ms fits 1.5 steps, so one step.
+    assert_eq!(automatic_dt(1.0, Some(0.05), Some(2.0)), STEP);
+    // 0.6 s per simulated second: 5 whole steps.
+    assert!((automatic_dt(1.0, Some(0.05), Some(0.6)) - 5. * STEP).abs() < 1e-12);
+    // However slow, the simulation still advances one step per frame.
+    assert_eq!(automatic_dt(1.0, Some(0.05), Some(1e6)), STEP);
+    // A short frame is never lengthened.
+    assert_eq!(automatic_dt(0.004, Some(0.05), Some(1e6)), 0.004);
+    assert_eq!(automatic_dt(0.03, Some(0.05), Some(0.01)), 0.03);
+}
+
+#[test]
+fn measured_cost_rises_at_once_and_falls_by_halves() {
+    assert_eq!(next_auto_cost(None, 0.2, 0.1), Some(2.0));
+    assert_eq!(next_auto_cost(Some(1.0), 0.4, 0.1), Some(4.0));
+    assert_eq!(next_auto_cost(Some(4.0), 0.0, 0.1), Some(2.0));
+    // Nothing simulated or an unusable reading keeps the estimate.
+    assert_eq!(next_auto_cost(Some(3.0), 0.2, 0.0), Some(3.0));
+    assert_eq!(next_auto_cost(Some(3.0), f64::NAN, 0.1), Some(3.0));
+    assert_eq!(next_auto_cost(None, -1.0, 0.1), None);
+}
+
+fn falling_world() -> (Lua, world::WorldRef, scheduler::SchedulerRef) {
+    let (lua, ctx, sched) = setup_world(vec![json!({
+        "id":"box","class_name":"Part","name":"Box","parent":"ws",
+        "properties":{
+            "Anchored":false,"CanCollide":true,"Size":{"$vector3":[2.0,2.0,2.0]},
+            "Position":{"$vector3":[0.0,200.0,0.0]},
+            "CFrame":{"$cframe":{"position":[0.0,200.0,0.0],"rotation":[1,0,0,0,1,0,0,0,1]}},
+            "AssemblyLinearVelocity":{"$vector3":[0.0,0.0,0.0]},
+            "AssemblyAngularVelocity":{"$vector3":[0.0,0.0,0.0]}
+        }
+    })]);
+    lua.load("setphysicsenabled(true)").exec().unwrap();
+    pump_frames(&lua, &ctx, &sched, 1, STEP);
+    (lua, ctx, sched)
+}
+
+fn simulated_time(lua: &Lua) -> f64 {
+    lua.app_data_ref::<LocalPhysicsRef>().unwrap().0.borrow().workspace_time
+}
+
+fn force_cost(lua: &Lua, cost: f64) {
+    lua.app_data_ref::<LocalPhysicsRef>().unwrap().0.borrow_mut().auto_cost = Some(cost);
+}
+
+#[test]
+fn an_unbudgeted_long_frame_simulates_up_to_the_cap() {
+    let (lua, ctx, sched) = falling_world();
+    force_cost(&lua, 1e3);
+    let before = simulated_time(&lua);
+    pump_frames(&lua, &ctx, &sched, 1, 1.0);
+    assert!((simulated_time(&lua) - before - MAX_AUTO_DT).abs() < 1e-9);
+    let throttle: i64 = lua.load("return workspace:GetPhysicsThrottling()").eval().unwrap();
+    assert_eq!(throttle, 25);
+}
+
+#[test]
+fn a_budgeted_long_frame_simulates_what_fits_and_reports_the_throttle() {
+    let (lua, ctx, sched) = falling_world();
+    set_frame_budget(&lua, Some(std::time::Duration::from_millis(50)));
+    // Each simulated second took far longer than the budget: one step.
+    force_cost(&lua, 1e3);
+    let (before, y0) = (simulated_time(&lua), lua.load("return workspace.Box.Position.Y").eval::<f64>().unwrap());
+    pump_frames(&lua, &ctx, &sched, 1, 0.25);
+    assert!((simulated_time(&lua) - before - STEP).abs() < 1e-9);
+    let throttle: i64 = lua.load("return workspace:GetPhysicsThrottling()").eval().unwrap();
+    assert_eq!(throttle, 7, "1/60 s of a 0.25 s frame");
+    // The part still moved: the simulation slows down, it does not stop.
+    let y1: f64 = lua.load("return workspace.Box.Position.Y").eval().unwrap();
+    assert!(y1 < y0, "{y1} vs {y0}");
+    // The run measured its own cost again; a cheap scene simulates the
+    // whole frame once the estimate allows it.
+    force_cost(&lua, 1e-3);
+    let before = simulated_time(&lua);
+    pump_frames(&lua, &ctx, &sched, 1, 0.25);
+    assert!((simulated_time(&lua) - before - 0.25).abs() < 1e-9);
+    // Removing the budget restores unthrottled frames.
+    set_frame_budget(&lua, None);
+    force_cost(&lua, 1e3);
+    let before = simulated_time(&lua);
+    pump_frames(&lua, &ctx, &sched, 1, 0.25);
+    assert!((simulated_time(&lua) - before - 0.25).abs() < 1e-9);
+}

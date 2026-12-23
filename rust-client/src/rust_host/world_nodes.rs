@@ -1809,6 +1809,13 @@ impl NodeMap {
     ///
     /// Only entries this map alone holds: an entry shared with a fork (an
     /// Actor's world) or a saved copy would be copied, not freed.
+    ///
+    /// Every read answers the same afterwards, so this is not a change: it
+    /// leaves the epoch and the change logs alone. Logging it as a write made
+    /// each pass (up to 4096 records a second) look like edits to every
+    /// reader of those logs: the raycast cache re-read those parts, and
+    /// physics rebuilt its whole scene each time a compacted record was a
+    /// MaterialVariant (Jailbreak: ~0.2-0.7 s per rebuild, every few frames).
     pub fn compact_wrappers(&mut self, budget: usize) -> usize {
         let candidates: Vec<String> = self
             .records
@@ -1832,7 +1839,6 @@ impl NodeMap {
             };
             if entry.compact_wrapper() {
                 compacted += 1;
-                self.bump_epoch_for(&id);
             }
         }
         compacted

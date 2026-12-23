@@ -2952,6 +2952,10 @@ fn vm_loop(
                 if let Some(vm) = vm.as_mut() {
                     vm.with_host_world(|lua, _| {
                         lua.set_app_data(queue.streams.clone());
+                        crate::rust_host::frame_phases::local_physics::set_frame_budget(
+                            lua,
+                            Some(crate::rust_host::frame_phases::local_physics::LIVE_PHYSICS_FRAME_BUDGET),
+                        );
                         Ok(())
                     })?;
                 }
