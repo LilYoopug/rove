@@ -1510,6 +1510,8 @@ fn ui_size_and_text_size_constraints_clamp_layout_flex_and_text_fitting() {
         label.FontFace = Font.new("rbxasset://fonts/families/NotoSans.json")
         label.Text = "Hello"
         label.Size = UDim2.fromOffset(400, 120)
+        -- TextScaled sizes wrapped text; one-line text measures at TextSize.
+        label.TextWrapped = true
         label.TextScaled = true
 
         local text_c = Instance.new("UITextSizeConstraint", label)
@@ -1520,6 +1522,7 @@ fn ui_size_and_text_size_constraints_clamp_layout_flex_and_text_fitting() {
 
         -- Unscaled TextSize larger than MaxTextSize clamps down to MaxTextSize; smaller than MinTextSize clamps up
         label.TextScaled = false
+        label.TextWrapped = false
         label.TextSize = 60
         assert(label.TextBounds.Y == 24, tostring(label.TextBounds))
         label.TextSize = 6

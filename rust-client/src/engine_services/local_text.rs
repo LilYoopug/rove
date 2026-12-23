@@ -610,7 +610,16 @@ impl LocalTextBackend {
                     size: r.size,
                 })
                 .collect();
-            let bounds = super::font_metrics::layout(&runs, (family, weight, size), width, max_height, line_spacing);
+            // TextScaled asks whether a size fits without breaking a word.
+            let break_words = request.get("break_words").and_then(Value::as_bool) != Some(false);
+            let bounds = super::font_metrics::layout(
+                &runs,
+                (family, weight, size),
+                width,
+                max_height,
+                line_spacing,
+                break_words,
+            );
             return Ok(json!(bounds));
         }
         let (mut text, runs) = self.make_runs(text, parsed)?;

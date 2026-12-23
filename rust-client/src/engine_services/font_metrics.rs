@@ -280,13 +280,16 @@ fn px(v: i64) -> i64 {
 /// Bounds of `runs` laid out like a real client: `width` wraps when it is
 /// positive, `max_height` keeps the lines that fit in it (at least one),
 /// `spacing` is LineHeight; `base` (family, weight, size) sizes an empty
-/// text's one line.
+/// text's one line. A word wider than `width` breaks between characters
+/// unless `break_words` is false, when it keeps its own line (and its width):
+/// TextScaled only takes a size at which no word breaks.
 pub(crate) fn layout(
     runs: &[MetricRun<'_>],
     base: (&str, u16, f64),
     width: f64,
     max_height: Option<f64>,
     spacing: f64,
+    break_words: bool,
 ) -> [u64; 2] {
     let base = Scaled::new(base.0, base.1, base.2);
     let mut chars: Vec<char> = Vec::new();
@@ -364,11 +367,16 @@ pub(crate) fn layout(
                 continue;
             }
             let mut k = a + 1;
-            while k < end && chars[k] != ' ' && fits(a, k + 1) {
+            while k < end && chars[k] != ' ' && (!break_words || fits(a, k + 1)) {
                 k += 1;
             }
             lines.push((a, k));
             a = k;
+            if !break_words {
+                while a < end && chars[a] == ' ' {
+                    a += 1;
+                }
+            }
         }
         if end == chars.len() {
             break;

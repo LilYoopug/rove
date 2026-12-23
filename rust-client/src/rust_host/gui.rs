@@ -16,6 +16,9 @@ use std::{
 #[cfg(test)]
 #[path = "gui_tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "gui_geometry_tests.rs"]
+mod geometry_tests;
 #[path = "part_order.rs"]
 mod part_order;
 pub(super) use part_order::PartOrder;
@@ -42,6 +45,11 @@ struct Box2 {
     // displayed center moves when an ancestor rotates.
     screen_offset: [f64; 2],
     attached: bool,
+    /// The parent size this box's Size scale was taken of. A ScrollingFrame
+    /// takes CanvasSize's scale of it too: {2,0},{0,0} in a 100x50 frame in a
+    /// 1000x542 ScreenGui reads AbsoluteCanvasSize 2000, 50 on a real 0.751
+    /// client (23 Dec 2026).
+    basis: [f64; 2],
 }
 
 impl Box2 {
@@ -72,6 +80,23 @@ impl Box2 {
         self.x += self.screen_offset[0];
         self.y += self.screen_offset[1];
         self.screen_offset = [0.; 2];
+        self
+    }
+
+    /// The rectangle a box covers, with a negative width or height flipped
+    /// to start at its other edge. A GuiObject keeps a negative AbsoluteSize
+    /// (Size {0,-20},{0,24} reads -20, 24 on a real 0.751 client, 23 Dec
+    /// 2026), but its children, clipping and input see this rectangle: a
+    /// {1,0},{1,0} child of that frame at x 110 reads 20 wide at x 90.
+    fn normalized(mut self) -> Self {
+        if self.w < 0. {
+            self.x += self.w;
+            self.w = -self.w;
+        }
+        if self.h < 0. {
+            self.y += self.h;
+            self.h = -self.h;
+        }
         self
     }
 }
@@ -1637,7 +1662,7 @@ fn component(ctx: &WorldRef, id: &str, wanted: &str) -> Option<String> {
 fn text_measure(ctx: &WorldRef, id: &str, width: f64) -> Result<[f64; 2], String> {
     let (minimum, maximum) = text_size_constraint_bounds(ctx, id, false);
     let size = number(&prop(ctx, id, "TextSize", json!(14)), 14.).clamp(minimum, maximum);
-    text_measure_at_size(ctx, id, width, Some(size))
+    text_measure_at_size(ctx, id, width, Some(size), None, false)
 }
 
 /// Measured text per object across layout passes. Each AbsoluteSize read
@@ -1647,20 +1672,31 @@ fn text_measure(ctx: &WorldRef, id: &str, width: f64) -> Result<[f64; 2], String
 struct TextMemo {
     world: usize,
     cursor: (u64, u64),
-    entries: HashMap<Arc<str>, Vec<(u64, u64, [f64; 2])>>,
+    entries: HashMap<Arc<str>, Vec<([u64; 4], [f64; 2])>>,
 }
 
 thread_local! {
     static TEXT_MEMO: RefCell<Option<TextMemo>> = const { RefCell::new(None) };
 }
 
+/// `max_height` keeps the lines that fit in it (at least one), as a label's
+/// TextBounds does; `None` measures every line. `whole_words` keeps a word
+/// wider than `width` on one line instead of breaking it, so the bounds come
+/// out wider than `width` (how TextScaled tells that a size is too big).
 fn text_measure_at_size(
     ctx: &WorldRef,
     id: &str,
     width: f64,
     size: Option<f64>,
+    max_height: Option<f64>,
+    whole_words: bool,
 ) -> Result<[f64; 2], String> {
-    let key = (width.to_bits(), size.map_or(u64::MAX, f64::to_bits));
+    let key = [
+        width.to_bits(),
+        size.map_or(u64::MAX, f64::to_bits),
+        max_height.map_or(u64::MAX, f64::to_bits),
+        u64::from(whole_words),
+    ];
     let world_key = Rc::as_ptr(ctx) as usize;
     // Style rules can restyle an object without writing it: no memo then.
     let memo_ok = {
@@ -1692,14 +1728,14 @@ fn text_measure_at_size(
                 .entries
                 .get(id)?
                 .iter()
-                .find(|(w, s, _)| (*w, *s) == key)
-                .map(|(_, _, value)| *value)
+                .find(|(k, _)| *k == key)
+                .map(|(_, value)| *value)
         });
         if let Some(value) = hit {
             return Ok(value);
         }
     }
-    let value = text_measure_uncached(ctx, id, width, size)?;
+    let value = text_measure_uncached(ctx, id, width, size, max_height, whole_words)?;
     if memo_ok {
         TEXT_MEMO.with(|cell| {
             if let Some(memo) = cell.borrow_mut().as_mut().filter(|memo| memo.world == world_key) {
@@ -1711,7 +1747,7 @@ fn text_measure_at_size(
                 if list.len() >= 8 {
                     list.remove(0);
                 }
-                list.push((key.0, key.1, value));
+                list.push((key, value));
             }
         });
     }
@@ -1723,6 +1759,8 @@ fn text_measure_uncached(
     id: &str,
     width: f64,
     size: Option<f64>,
+    max_height: Option<f64>,
+    whole_words: bool,
 ) -> Result<[f64; 2], String> {
     let text = prop(ctx, id, "Text", Json::Null)
         .as_str()
@@ -1744,6 +1782,12 @@ fn text_measure_uncached(
         "line_height":number(&prop(ctx,id,"LineHeight",json!(1)),1.)});
     if rich {
         request["runs"] = runs;
+    }
+    if let Some(max_height) = max_height.filter(|h| h.is_finite()) {
+        request["max_height"] = json!(max_height.max(0.));
+    }
+    if whole_words {
+        request["break_words"] = json!(false);
     }
     let raw = serde_json::to_vec(&request).map_err(|_| "invalid text measure request")?;
     crate::engine_text_measure::measure(&raw)
@@ -1776,14 +1820,32 @@ fn is_text_object(ctx: &WorldRef, id: &str) -> bool {
         .is_some_and(|cls| matches!(cls, "TextLabel" | "TextButton" | "TextBox"))
 }
 
-fn measured_text_box(ctx: &WorldRef, id: &str) -> Result<([f64; 2], [f64; 2]), String> {
+/// A text object's measured text and the room it has (both in screen
+/// pixels). Text lays out in the rectangle the object covers, so a negative
+/// Size measures like the positive one (a -20x24 TextScaled label reads the
+/// same TextBounds as a 20x24 one on a real 0.751 client, 23 Dec 2026).
+/// `capped` keeps only the lines that fit that height, at least one, as
+/// TextBounds does ("Welcome to my house!" at 14 wrapped in 20x24 reads 20,
+/// 14); TextFits still measures every line.
+///
+/// TextScaled with TextWrapped takes the biggest whole size at which every
+/// word fits the width and the lines fit the height ("Welcome to my house!"
+/// in 25x24 reads 24, 18: size 6, three lines, as "Welcome" at 7 is wider than
+/// 25). When no size fits, it lays out at the smallest size, breaking words.
+/// TextScaled without TextWrapped measures at TextSize, one line: 216, 24 for
+/// that text at 24 in 20x24, 300x10 and 216x24 alike (real 0.751, 23 Dec 2026).
+fn measured_text_box(
+    ctx: &WorldRef,
+    id: &str,
+    capped: bool,
+) -> Result<([f64; 2], [f64; 2]), String> {
     let disp = {
         let world = ctx.borrow();
         DisplayInfo::from_world(&world)
     };
     let area = read_pass(ctx, id, |scratch| box_for_scratch(ctx, id, disp, scratch, None, 0))?;
     let scale = area.scale.max(f64::MIN_POSITIVE);
-    let mut available = [area.w.max(0.0), area.h.max(0.0)];
+    let mut available = [area.w.abs(), area.h.abs()];
     if let Some(padding) = component(ctx, id, "UIPadding") {
         for (axis, names) in [
             (0, ["PaddingLeft", "PaddingRight"]),
@@ -1796,32 +1858,47 @@ fn measured_text_box(ctx: &WorldRef, id: &str) -> Result<([f64; 2], [f64; 2]), S
             available[axis] = available[axis].max(0.0);
         }
     }
-    let scaled = read_bool(ctx, id, "TextScaled", false);
-    let wrapped = scaled || read_bool(ctx, id, "TextWrapped", false);
+    let wrapped = read_bool(ctx, id, "TextWrapped", false);
+    let scaled = wrapped && read_bool(ctx, id, "TextScaled", false);
     let width = if wrapped {
         (available[0] / scale).clamp(1.0, 32768.0)
     } else {
         0.0
     };
-    let (minimum, maximum) = text_size_constraint_bounds(ctx, id, scaled);
+    let max_height = capped.then(|| available[1] / scale);
     let mut measured = if scaled {
+        let (minimum, maximum) = text_size_constraint_bounds(ctx, id, true);
         let mut low = minimum.ceil() as u32;
         let mut high = maximum.floor().max(f64::from(low)) as u32;
-        let mut best = text_measure_at_size(ctx, id, width, Some(f64::from(low)))?;
+        let mut best = None;
         while low <= high {
             let middle = low + (high - low) / 2;
-            let bounds = text_measure_at_size(ctx, id, width, Some(f64::from(middle)))?;
+            let bounds =
+                text_measure_at_size(ctx, id, width, Some(f64::from(middle)), None, true)?;
             if bounds[0] * scale <= available[0] && bounds[1] * scale <= available[1] {
-                best = bounds;
+                best = Some(bounds);
                 low = middle + 1;
+            } else if middle == 0 {
+                break;
             } else {
-                high = middle.saturating_sub(1);
+                high = middle - 1;
             }
         }
-        best
+        match best {
+            Some(bounds) => bounds,
+            None => text_measure_at_size(
+                ctx,
+                id,
+                width,
+                Some(minimum.ceil().max(1.0)),
+                max_height,
+                false,
+            )?,
+        }
     } else {
+        let (minimum, maximum) = text_size_constraint_bounds(ctx, id, false);
         let size = read_f64(ctx, id, "TextSize", 14.).clamp(minimum, maximum);
-        let mut bounds = text_measure_at_size(ctx, id, width, Some(size))?;
+        let mut bounds = text_measure_at_size(ctx, id, width, Some(size), max_height, false)?;
         // An empty label or button still holds one line: TextBounds 0, 14 at
         // TextSize 14 (read on a real 0.751 client, 23 Dec 2026).
         if prop(ctx, id, "Text", Json::Null).as_str() == Some("") {
@@ -1844,7 +1921,7 @@ fn text_bounds(lua: &mlua::Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Option
     if parent(ctx, id).is_none() {
         return display_vector(lua, 0., 0.).map(Some);
     }
-    let (bounds, _) = measured_text_box(ctx, id).map_err(err)?;
+    let (bounds, _) = measured_text_box(ctx, id, true).map_err(err)?;
     super::values::from_json(lua, &json!({"$vector2":bounds})).map(Some)
 }
 
@@ -1855,9 +1932,13 @@ fn text_fits(_: &mlua::Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Option<mlu
     if parent(ctx, id).is_none() {
         return Ok(Some(mlua::Value::Boolean(false)));
     }
-    let (bounds, available) = measured_text_box(ctx, id).map_err(err)?;
+    let (bounds, available) = measured_text_box(ctx, id, false).map_err(err)?;
+    // TextScaled one-line text only has to fit across: 216, 24 bounds in a
+    // 300x10 label fit on a real 0.751 client (23 Dec 2026).
+    let across_only =
+        read_bool(ctx, id, "TextScaled", false) && !read_bool(ctx, id, "TextWrapped", false);
     Ok(Some(mlua::Value::Boolean(
-        bounds[0] <= available[0] && bounds[1] <= available[1],
+        bounds[0] <= available[0] && (across_only || bounds[1] <= available[1]),
     )))
 }
 
@@ -2017,13 +2098,15 @@ fn compute_box_uncached(
         && !billboard_is_placed(&ctx.borrow(), id)
     {
         b.scale = 1.;
-    } else if matches!(ctx.borrow().nodes.class_name(id), Some("SurfaceGui" | "BillboardGui" | "AdGui")) {
+    } else if matches!(ctx.borrow().nodes.class_name(id), Some("SurfaceGui" | "AdGui")) {
         // A point supplied directly to a non-screen layer is in its own
         // canvas, not in the screen-space stack used for player input.
-        let [w,h] = read_vec2(ctx, id, "CanvasSize").or_else(|| {
-            let (x, y) = udim2(&world::get_property(ctx, id, "Size").ok()?)?;
+        let [w, h] = surface_canvas_size(ctx, id);
+        b = Box2 { w, h, scale: 1., attached: w > 0. && h > 0., ..Box2::default() };
+    } else if class_is(ctx, id, "BillboardGui") {
+        let [w,h] = udim2(&world::get_property(ctx, id, "Size").unwrap_or(Json::Null)).map(|(x, y)| {
             let [w,h] = display.size.unwrap_or_default();
-            Some([x[0]*w+x[1], y[0]*h+y[1]])
+            [x[0]*w+x[1], y[0]*h+y[1]]
         }).unwrap_or_else(|| display.size.unwrap_or_default());
         b = Box2 { w, h, scale: 1., attached: w > 0. && h > 0., ..Box2::default() };
     } else if fast_is_gui_object(ctx, id) {
@@ -2041,6 +2124,20 @@ fn compute_box_uncached(
         )?;
         if !pb.attached && !scratch.measure_detached {
             return Ok(b);
+        }
+        // A parent with a negative size lays its children out in the
+        // rectangle it covers (the center, which rotation uses, is the same).
+        pb = pb.normalized();
+        // A GuiObject whose parent is no GUI (a ModuleScript, a Model, a
+        // Configuration; a Folder hands on its own parent) is not laid out:
+        // real 0.751 reads its AbsolutePosition 0, 0 whatever its Position
+        // and AnchorPoint, or the screen's corner (0, -58) when a ScreenGui
+        // holds that parent, and sizes it against nothing (Size {0.5,100},
+        // {0.5,40} reads 100, 40). Its children lay out in it as usual.
+        let unplaced = scratch.measure_detached && !lays_out_in_gui(ctx, &p);
+        if unplaced {
+            let [x, y] = unplaced_origin(ctx, &p, display);
+            pb = Box2 { x, y, scale: 1., ..Box2::default() };
         }
         // Rotate about the actual parent, not its padded or scrolled content.
         let parent_box = pb;
@@ -2074,13 +2171,20 @@ fn compute_box_uncached(
             {
                 return Err(format!("unsupported GUI size constraint {unsupported}"));
             }
-            if class_is(ctx, &p, "ScrollingFrame") && read_bool(ctx, &p, "ScrollingEnabled", true) {
+            if class_is(ctx, &p, "ScrollingFrame") {
                 let scale = pb.scale;
                 let extent = scroll_canvas_extent_scratch(ctx, &p, &p_shared, pb, scratch);
-                if let Some(offset) = read_vec2(ctx, &p, "CanvasPosition") {
-                    pb.x -= (offset[0] * scale).clamp(0., (extent[0] - pb.w).max(0.));
-                    pb.y -= (offset[1] * scale).clamp(0., (extent[1] - pb.h).max(0.));
+                if read_bool(ctx, &p, "ScrollingEnabled", true) {
+                    if let Some(offset) = read_vec2(ctx, &p, "CanvasPosition") {
+                        pb.x -= (offset[0] * scale).clamp(0., (extent[0] - pb.w).max(0.));
+                        pb.y -= (offset[1] * scale).clamp(0., (extent[1] - pb.h).max(0.));
+                    }
                 }
+                // Children lay out on the canvas, AbsoluteCanvasSize: a {1,0},
+                // {1,0} child of a 100x50 frame whose canvas is 100x1084 reads
+                // 100, 1084 on a real 0.751 client (23 Dec 2026).
+                pb.w = pb.w.max(extent[0]);
+                pb.h = pb.h.max(extent[1]);
             }
             if let Some(ref layout) = p_padding {
                 let l = read_udim(ctx, layout, "PaddingLeft", pb.w, pb.scale).unwrap_or(0.);
@@ -2111,12 +2215,14 @@ fn compute_box_uncached(
             return Err("invalid UIScale".into());
         }
         let constraint = own_props.size_constraint;
-        b.w = (sx[0] * (if constraint == 2 { pb.h } else { pb.w }) + sx[1] * pb.scale).max(0.)
-            * own_scale;
-        b.h = (sy[0] * (if constraint == 1 { pb.w } else { pb.h }) + sy[1] * pb.scale).max(0.)
-            * own_scale;
+        // Not clamped at 0: Size {0,-20},{0,24} reads AbsoluteSize -20, 24,
+        // and AnchorPoint offsets by that signed size (x 100, anchor 0.5
+        // reads 110) on a real 0.751 client (23 Dec 2026).
+        b.w = (sx[0] * (if constraint == 2 { pb.h } else { pb.w }) + sx[1] * pb.scale) * own_scale;
+        b.h = (sy[0] * (if constraint == 1 { pb.w } else { pb.h }) + sy[1] * pb.scale) * own_scale;
         b.scale = pb.scale * own_scale;
         b.attached = pb.attached;
+        b.basis = [pb.w, pb.h];
         if let Some(sc) = own_size_constraint {
             let (min, max) = sc.bounds_at_scale(b.scale);
             b.w = b.w.clamp(min[0], max[0]);
@@ -2191,6 +2297,11 @@ fn compute_box_uncached(
                 }
             }
         }
+        if unplaced {
+            b.x = pb.x;
+            b.y = pb.y;
+        }
+        b.basis = [pb.w, pb.h];
         b.inherit_rotation(parent_box);
     } else if scratch.measure_detached {
         // A Folder only organizes; anything else that is no layer measures
@@ -2208,6 +2319,47 @@ fn compute_box_uncached(
     Ok(b)
 }
 
+/// `parent`, or the first ancestor past the Folders it sits in, is a GUI
+/// object or layer, so a GuiObject in it is laid out (see `unplaced`).
+fn lays_out_in_gui(ctx: &WorldRef, parent: &str) -> bool {
+    let mut current = parent.to_owned();
+    for _ in 0..=MAX_DEPTH {
+        if world::is_a(ctx, &current, "GuiBase2d") {
+            return true;
+        }
+        if !class_is(ctx, &current, "Folder") {
+            return false;
+        }
+        match self::parent(ctx, &current) {
+            Some(next) => current = next,
+            None => return false,
+        }
+    }
+    false
+}
+
+/// Where a GuiObject that is not laid out sits: the screen's top-left
+/// corner, in the inset space a ScreenGui's AbsolutePosition uses, when the
+/// nearest layer above it is a ScreenGui, whatever its ScreenInsets and
+/// wherever it is (a Configuration in a Frame in a ScreenGui, or in an
+/// IgnoreGuiInset one, or in one in ReplicatedStorage, reads 0, -58 on a real
+/// 0.751 client, 23 Dec 2026); else 0, 0 (in a SurfaceGui too).
+fn unplaced_origin(ctx: &WorldRef, parent: &str, display: DisplayInfo) -> [f64; 2] {
+    let mut next = Some(parent.to_owned());
+    for _ in 0..=MAX_DEPTH {
+        let Some(current) = next else { break };
+        if world::is_a(ctx, &current, "LayerCollector") {
+            if class_is(ctx, &current, "ScreenGui") {
+                // 0 - inset, not -inset: no inset reads 0, never -0.
+                return [0. - display.core_insets[0], 0. - display.core_insets[1]];
+            }
+            break;
+        }
+        next = self::parent(ctx, &current);
+    }
+    [0., 0.]
+}
+
 fn padded_container_area(
     ctx: &WorldRef,
     container_id: &str,
@@ -2223,16 +2375,19 @@ fn padded_container_area(
         .modifiers
         .get(container_shared.as_ref())
         .and_then(|m| m.padding.clone());
-    if class_is(ctx, container_id, "ScrollingFrame")
-        && read_bool(ctx, container_id, "ScrollingEnabled", true)
-    {
+    if class_is(ctx, container_id, "ScrollingFrame") {
         let scale = area.scale;
         let extent =
             scroll_canvas_extent_scratch(ctx, container_id, container_shared, area, scratch);
-        if let Some(offset) = read_vec2(ctx, container_id, "CanvasPosition") {
-            area.x -= (offset[0] * scale).clamp(0., (extent[0] - area.w).max(0.));
-            area.y -= (offset[1] * scale).clamp(0., (extent[1] - area.h).max(0.));
+        if read_bool(ctx, container_id, "ScrollingEnabled", true) {
+            if let Some(offset) = read_vec2(ctx, container_id, "CanvasPosition") {
+                area.x -= (offset[0] * scale).clamp(0., (extent[0] - area.w).max(0.));
+                area.y -= (offset[1] * scale).clamp(0., (extent[1] - area.h).max(0.));
+            }
         }
+        // Children lay out on the canvas (see `compute_box_uncached`).
+        area.w = area.w.max(extent[0]);
+        area.h = area.h.max(extent[1]);
     }
     if let Some(ref layout) = pad_id {
         let l = read_udim(ctx, layout, "PaddingLeft", area.w, area.scale).unwrap_or(0.);
@@ -2516,11 +2671,12 @@ fn apply_list_layout(
         }
         let scale = area.scale * own_scale;
         let constraint = child_props.size_constraint;
+        // Signed, as for any GuiObject: a list steps back over an item with
+        // a negative size (heights -20 then 30 from y 100 put the second at
+        // y 80, AbsoluteContentSize 50, 10 on a real 0.751 client).
         let mut w = (sx[0] * (if constraint == 2 { area.h } else { area.w }) + sx[1] * area.scale)
-            .max(0.)
             * own_scale;
         let mut h = (sy[0] * (if constraint == 1 { area.w } else { area.h }) + sy[1] * area.scale)
-            .max(0.)
             * own_scale;
         let mut min = [0., 0.];
         let mut max = [f64::INFINITY; 2];
@@ -5107,8 +5263,8 @@ fn scroll_canvas_extent_scratch(
         read_prop_parsed(&world, id, "CanvasSize", udim2).unwrap_or(([0., 0.], [0., 2.]))
     };
     let mut extent = [
-        (sx[0] * outer.w + sx[1] * outer.scale).max(0.),
-        (sy[0] * outer.h + sy[1] * outer.scale).max(0.),
+        (sx[0] * outer.basis[0] + sx[1] * outer.scale).max(0.),
+        (sy[0] * outer.basis[1] + sy[1] * outer.scale).max(0.),
     ];
     let automatic = read_enum(ctx, id, "AutomaticCanvasSize", 0);
     if automatic == 0 {
@@ -5572,6 +5728,7 @@ pub fn install(lua: &mlua::Lua, ctx: &WorldRef) -> mlua::Result<()> {
     world::register_method(ctx, "TextBox", "IsFocused", textbox_is_focused);
     world::register_getter(ctx, "ZIndexBehavior", get_zindex_behavior);
     world::register_setter(ctx, "ZIndexBehavior", set_zindex_behavior);
+    world::register_setter(ctx, "PixelsPerStud", set_pixels_per_stud);
     for key in ["MinSize", "MaxSize"] {
         world::register_keyed_getter(ctx, key, get_size_constraint_property);
         world::register_keyed_setter(ctx, key, set_size_constraint_property);
@@ -6141,6 +6298,88 @@ fn unrooted_layer_size(ctx: &WorldRef, id: &str) -> Option<[f64; 2]> {
 /// A LayerCollector's size before any layout pass sizes it (see
 /// `unrooted_layer_size`).
 const UNROOTED_LAYER_SIZE: [f64; 2] = [800., 600.];
+
+/// The canvas a SurfaceGui or AdGui in the DataModel lays out on (read on a
+/// real 0.751 client, 23 Dec 2026). In PixelsPerStud mode it is the face of
+/// its part, the Adornee else the BasePart it sits in (wherever that part
+/// is, ReplicatedStorage or nowhere too), times PixelsPerStud: Front and Back
+/// are X by Y, Left and Right Z by Y, Top and Bottom Z by X (a 10x6x2 part at
+/// 50 reads 500x300, 100x300 and 100x500), each side at least 0.05 studs (a
+/// 0.001 stud part reads 2.5x2.5); PixelsPerStud is at least 1 (see
+/// `set_pixels_per_stud`). With no part (or an Adornee that is not a BasePart) it is
+/// 800x600 whatever the CanvasSize. An AdGui is always 50 pixels a stud
+/// (800x450 on a 16x9 part). FixedSize is the CanvasSize (800x600 unless set).
+fn surface_canvas_size(ctx: &WorldRef, id: &str) -> [f64; 2] {
+    let pixels_per_stud = if class_is(ctx, id, "AdGui") {
+        Some(AD_GUI_PIXELS_PER_STUD)
+    } else if read_enum(ctx, id, "SizingMode", 0) == 1 {
+        Some(read_f64(ctx, id, "PixelsPerStud", 50.)).filter(|pps| pps.is_finite())
+    } else {
+        None
+    };
+    if let Some(pps) = pixels_per_stud {
+        let pps = pps.max(MIN_PIXELS_PER_STUD);
+        let Some([x, y, z]) = surface_part_size(ctx, id) else {
+            return UNROOTED_LAYER_SIZE;
+        };
+        // Enum.NormalId: Right 0, Top 1, Back 2, Left 3, Bottom 4, Front 5.
+        let [w, h] = match read_enum(ctx, id, "Face", 5) {
+            0 | 3 => [z, y],
+            1 | 4 => [z, x],
+            _ => [x, y],
+        };
+        return [w.max(MIN_SURFACE_STUDS) * pps, h.max(MIN_SURFACE_STUDS) * pps];
+    }
+    world::get_property(ctx, id, "CanvasSize")
+        .ok()
+        .as_ref()
+        .and_then(vector2)
+        .filter(|[w, h]| w.is_finite() && h.is_finite())
+        .unwrap_or(UNROOTED_LAYER_SIZE)
+}
+
+const AD_GUI_PIXELS_PER_STUD: f64 = 50.;
+const MIN_SURFACE_STUDS: f64 = 0.05;
+const MIN_PIXELS_PER_STUD: f64 = 1.;
+
+/// SurfaceGui.PixelsPerStud keeps at least 1: 0, -10, 0.5 and 0.01 all read
+/// back 1 (and lay a 10x6 face out 10x6), 1.5 stays 1.5 (real 0.751 client,
+/// 23 Dec 2026).
+fn set_pixels_per_stud(
+    lua: &mlua::Lua,
+    ctx: &WorldRef,
+    id: &str,
+    value: mlua::Value,
+) -> mlua::Result<bool> {
+    if !class_is(ctx, id, "SurfaceGui") {
+        return Ok(false);
+    }
+    let requested = match value {
+        mlua::Value::Integer(n) => n as f64,
+        mlua::Value::Number(n) => n,
+        _ => return Ok(false),
+    };
+    let pps = if requested >= MIN_PIXELS_PER_STUD { requested } else { MIN_PIXELS_PER_STUD };
+    world::set_property(lua, ctx, id, "PixelsPerStud", json!(pps))?;
+    Ok(true)
+}
+
+/// The size of the part a SurfaceGui or AdGui draws on: its Adornee when one
+/// is set (none when that is not a BasePart: a Model Adornee on a part reads
+/// 800x600), else its parent when that is a BasePart.
+fn surface_part_size(ctx: &WorldRef, id: &str) -> Option<[f64; 3]> {
+    let adornee = world::get_property(ctx, id, "Adornee")
+        .ok()
+        .and_then(|v| v.get("$ref").and_then(Json::as_str).map(str::to_owned));
+    let part = match adornee {
+        Some(part) => Some(part).filter(|part| world::is_a(ctx, part, "BasePart")),
+        None => parent(ctx, id).filter(|p| world::is_a(ctx, p, "BasePart")),
+    }?;
+    let size = world::get_property(ctx, &part, "Size").ok()?;
+    let a = size.get("$vector3")?.as_array()?;
+    let [x, y, z] = [a.first()?.as_f64()?, a.get(1)?.as_f64()?, a.get(2)?.as_f64()?];
+    [x, y, z].iter().all(|v| v.is_finite()).then_some([x, y, z])
+}
 pub(super) fn query_size(ctx: &WorldRef, id: &str) -> Option<[f64; 2]> {
     if !world::is_a(ctx, id, "GuiBase2d") {
         return None;
@@ -6154,12 +6393,17 @@ fn absolute_value(
     id: &str,
     key: &str,
 ) -> mlua::Result<Option<mlua::Value>> {
-    // TextChatService's configurations are not GUI objects: what the chat UI
-    // wrote is the property itself, not a box laid out on the screen.
-    if world::is_a(ctx, id, "TextChatConfigurations") {
-        return Ok(None);
-    }
-    let b = absolute_box(ctx, id);
+    // TextChatService's configurations are not GUI objects: they hold what
+    // the chat UI wrote as it laid out (see `chat_config_box`).
+    let b = if world::is_a(ctx, id, "TextChatConfigurations") {
+        if !matches!(key, "AbsoluteSize" | "AbsolutePosition") || class_is(ctx, id, "BubbleChatConfiguration") {
+            return Ok(None);
+        }
+        let display = DisplayInfo::from_world(&ctx.borrow());
+        chat_config_box(ctx, id, display)
+    } else {
+        absolute_box(ctx, id)
+    };
     let value = match key {
         "AbsoluteSize" => json!({"$vector2":[b.w,b.h]}),
         "AbsolutePosition" => json!({"$vector2":[b.x,b.y]}),
@@ -6167,6 +6411,100 @@ fn absolute_value(
         _ => return Ok(None),
     };
     super::values::from_json(lua, &value).map(Some)
+}
+/// The rectangle the in-experience chat (ExpChat, a CoreScript) lays a
+/// TextChatService configuration's part out in, as it writes the config's
+/// AbsoluteSize and AbsolutePosition. Its frame takes {0.4 x WidthScale} of
+/// the CoreGui's width (at most 475) and {0.25 x HeightScale} of its height,
+/// 8 px in from the left and 4 down when aligned Top Left; in it stack the
+/// channel tabs (40 tall) when shown, an 8 px border, the window (at most
+/// 475x275) when enabled, then the input bar (37 tall, 8 px in on each side).
+/// In a 1000x600 window (CoreGui 1000x542) real 0.751 reads the window 400 by
+/// 135.5 at 8, 12 and the bar 384x37 at 16, 147.5 (Work at a Pizza Place),
+/// and with the tabs at 8, 4 the window at 8, 52 and the bar at y 187.5
+/// (place 192800); Center alignment drops the frame 36 px above the middle
+/// (23 Dec 2026). A config that is not shown reads 0, 0, as on a real client.
+fn chat_config_box(ctx: &WorldRef, id: &str, display: DisplayInfo) -> Box2 {
+    const MARGIN_X: f64 = 8.;
+    const MARGIN_Y: f64 = 4.;
+    const BORDER: f64 = 8.;
+    const TABS_HEIGHT: f64 = 40.;
+    const BAR_HEIGHT: f64 = 37.;
+    const BAR_INSET: f64 = 8.;
+    const MAX_WIDTH: f64 = 475.;
+    const MAX_WINDOW_HEIGHT: f64 = 275.;
+    // ExpChat reads GuiService:GetGuiInset() when it loads, before the
+    // topbar is sized: the 36 px of the old topbar.
+    const LOAD_TIME_INSET: f64 = 36.;
+    let none = Box2::default();
+    let Some(service) = parent(ctx, id).filter(|p| class_is(ctx, p, "TextChatService")) else {
+        return none;
+    };
+    // Only TextChatService chat draws this UI (LegacyChatService draws the
+    // old Lua chat, which writes nothing here).
+    let legacy = match world::stored_property(ctx, &service, "ChatVersion") {
+        Some(value) => {
+            let n = value.as_i64().or_else(|| value.pointer("/$enum/value").and_then(Json::as_i64));
+            n == Some(0)
+        }
+        None => false,
+    };
+    if legacy {
+        return none;
+    }
+    let config = |class: &str| {
+        world::children(ctx, &service).into_iter().find(|child| class_is(ctx, child, class))
+    };
+    let window = config("ChatWindowConfiguration");
+    let (width_scale, height_scale, horizontal, vertical, window_on) = match &window {
+        Some(w) => (
+            read_f64(ctx, w, "WidthScale", 1.).max(0.),
+            read_f64(ctx, w, "HeightScale", 1.).max(0.),
+            read_enum(ctx, w, "HorizontalAlignment", 1),
+            read_enum(ctx, w, "VerticalAlignment", 1),
+            read_bool(ctx, w, "Enabled", true),
+        ),
+        None => (1., 1., 1, 1, true),
+    };
+    let bar_on = config("ChatInputBarConfiguration").is_none_or(|b| read_bool(ctx, &b, "Enabled", true));
+    let tabs_on = config("ChannelTabsConfiguration").is_some_and(|t| read_bool(ctx, &t, "Enabled", false));
+    let [w, h] = display.size.unwrap_or([0., 0.]);
+    let insets = display.core_insets;
+    let area = [(w - insets[0] - insets[2]).max(0.), (h - insets[1] - insets[3]).max(0.)];
+    let frame_w = (0.4 * width_scale * area[0]).min(MAX_WIDTH);
+    let frame_h = 0.25 * height_scale * area[1];
+    // Enum.HorizontalAlignment: Center 0, Left 1, Right 2; VerticalAlignment:
+    // Center 0, Top 1, Bottom 2.
+    let x = match horizontal {
+        0 => (area[0] - frame_w) * 0.5,
+        2 => area[0] - MARGIN_X - frame_w,
+        _ => MARGIN_X,
+    };
+    let mut y = match vertical {
+        0 => (area[1] - frame_h) * 0.5 - LOAD_TIME_INSET,
+        2 => area[1] - MARGIN_Y - frame_h,
+        _ => MARGIN_Y,
+    };
+    let rect = |x: f64, y: f64, w: f64, h: f64| Box2 { x, y, w, h, scale: 1., ..Box2::default() };
+    let tabs = tabs_on.then(|| rect(x, y, frame_w, TABS_HEIGHT));
+    if tabs_on {
+        y += TABS_HEIGHT;
+    }
+    if tabs_on || window_on || bar_on {
+        y += BORDER;
+    }
+    let window_box = window_on.then(|| rect(x, y, frame_w, frame_h.min(MAX_WINDOW_HEIGHT)));
+    if let Some(b) = window_box {
+        y += b.h;
+    }
+    let bar = bar_on.then(|| rect(x + BAR_INSET, y, (frame_w - 2. * BAR_INSET).max(0.), BAR_HEIGHT));
+    match ctx.borrow().nodes.class_name(id) {
+        Some("ChatWindowConfiguration") => window_box,
+        Some("ChatInputBarConfiguration") => bar,
+        Some("ChannelTabsConfiguration") => tabs,
+        _ => None,
+    }
+    .unwrap_or(none)
 }
 fn absolute_size(lua: &mlua::Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Option<mlua::Value>> {
     absolute_value(lua, ctx, id, "AbsoluteSize")
@@ -6211,7 +6549,12 @@ fn absolute_canvas_size(
             .filter(|b| measured || b.attached || b.w != 0. || b.h != 0.)
             .unwrap_or_else(|| detached_box(ctx, id, disp.size.unwrap_or([0., 0.]), 0));
         let shared = shared_id_for(ctx, id);
-        Ok(scroll_canvas_extent_scratch(ctx, id, &shared, box_, scratch))
+        let frame = box_.normalized();
+        let raw = scroll_canvas_extent_scratch(ctx, id, &shared, frame, scratch);
+        // The canvas is never smaller than the frame: CanvasSize 0, 0 in a
+        // 100x50 frame reads 100, 50, and 200x30 reads 200, 50 (real 0.751
+        // client, 23 Dec 2026).
+        Ok([raw[0].max(frame.w), raw[1].max(frame.h)])
     })
     .map_err(err)?;
     display_vector(lua, canvas[0], canvas[1]).map(Some)
@@ -6238,6 +6581,7 @@ fn absolute_window_size(
             .filter(|b| measured || b.attached || b.w != 0. || b.h != 0.)
             .unwrap_or_else(|| detached_box(ctx, id, disp.size.unwrap_or([0., 0.]), 0));
         let shared = shared_id_for(ctx, id);
+        let box_ = box_.normalized();
         let canvas = scroll_canvas_extent_scratch(ctx, id, &shared, box_, scratch);
         Ok((box_, canvas))
     })
@@ -6252,14 +6596,28 @@ fn absolute_window_size(
     // both bars reads 87x37; bar 0 still reads 99x49).
     let bar = read_f64(ctx, id, "ScrollBarThickness", 12.).max(0.)
         + read_f64(ctx, id, "BorderSizePixel", 1.).max(0.);
-    let can_x = axes.0 && canvas[0] > box_.w;
-    let can_y = axes.1 && canvas[1] > box_.h;
+    let [can_x, can_y] = scroll_bars_shown(axes, canvas, [box_.w, box_.h], bar);
+    // What is left can go below zero; it reads as its size (a 0x0 frame
+    // with CanvasSize 0, 1 and bar 5 shows both bars and reads 5, 5).
     display_vector(
         lua,
-        (box_.w - if can_y { bar } else { 0. }).max(0.),
-        (box_.h - if can_x { bar } else { 0. }).max(0.),
+        (box_.w - if can_y { bar } else { 0. }).abs(),
+        (box_.h - if can_x { bar } else { 0. }).abs(),
     )
     .map(Some)
+}
+
+/// Which scroll bars a ScrollingFrame of `size` shows for its canvas: the
+/// vertical one when the canvas is taller, then the horizontal one when the
+/// canvas is wider than what the vertical bar leaves, and the vertical one
+/// again if that horizontal bar now leaves the canvas taller than the rest.
+fn scroll_bars_shown(axes: (bool, bool), canvas: [f64; 2], size: [f64; 2], bar: f64) -> [bool; 2] {
+    let mut y = axes.1 && canvas[1] > size[1];
+    let x = axes.0 && canvas[0] > size[0] - if y { bar } else { 0. };
+    if x && !y {
+        y = axes.1 && canvas[1] > size[1] - bar;
+    }
+    [x, y]
 }
 fn canvas_position(lua: &mlua::Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Option<mlua::Value>> {
     if !class_is(ctx, id, "ScrollingFrame") {
@@ -6293,7 +6651,7 @@ fn absolute_content_size(
     };
     let disp = DisplayInfo::from_world(&ctx.borrow());
     let (width, height) = read_pass(ctx, id, |scratch| -> Result<(f64, f64), String> {
-        let area = box_for_scratch(ctx, &container, disp, scratch, None, 0)?;
+        let area = box_for_scratch(ctx, &container, disp, scratch, None, 0)?.normalized();
         let container_shared = shared_id_for(ctx, &container);
         ensure_modifiers(ctx, &container, &container_shared, scratch);
         let range = scratch
@@ -6905,7 +7263,8 @@ fn detached_box(ctx: &WorldRef, id: &str, display: [f64; 2], depth: usize) -> Bo
         },
         Some(_) => root,
         None => root,
-    };
+    }
+    .normalized();
     let udim2 = |key: &str| -> [f64; 4] {
         world::get_property(ctx, id, key)
             .ok()
@@ -6931,5 +7290,6 @@ fn detached_box(ctx: &WorldRef, id: &str, display: [f64; 2], depth: usize) -> Bo
         rotation: 0.,
         screen_offset: [0.; 2],
         attached: false,
+        basis: [p.w, p.h],
     }
 }

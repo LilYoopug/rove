@@ -1015,8 +1015,9 @@ pub(super) fn client_default(class: &str, key: &str) -> Option<Json> {
             json!({"$font":{"family":"rbxasset://fonts/families/BuilderSans.json","weight":700,"style":0}}),
         ("BubbleChatConfiguration", "BackgroundColor3") => rgb255(250, 250, 250),
         ("BubbleChatConfiguration", "TextColor3") => rgb255(57, 59, 61),
-        // Written by the chat UI as it lays out (AbsoluteSizeWrite); Rove draws
-        // no chat window, so they hold the zero they start with.
+        // Written by the chat UI as it lays out (AbsoluteSizeWrite). Script
+        // reads go to `gui::chat_config_box`, which lays that UI out; this is
+        // the zero a config starts with, before any layout.
         ("ChatWindowConfiguration" | "ChatInputBarConfiguration" | "ChannelTabsConfiguration",
             "AbsoluteSize" | "AbsolutePosition") => json!({"$vector2":[0, 0]}),
         ("Lighting", "ShadowColor") => json!({"$color3":[178.0 / 255.0, 178.0 / 255.0, 184.0 / 255.0]}),
