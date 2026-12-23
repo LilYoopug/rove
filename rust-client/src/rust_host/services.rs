@@ -301,11 +301,25 @@ struct ContextActionEntry {
     position: Option<Json>,
     button_id: Option<String>,
     sequence: u64,
+    /// Bound by a CoreScript (BindCoreAction): a real 0.751 client leaves
+    /// createTouchButton out of such an action's info table (read on a real
+    /// 0.751 client, 23 Dec 2026).
+    core: bool,
 }
 
 #[derive(Default)]
 struct ContextActionServiceState {
     actions: HashMap<String, ContextActionEntry>,
+    /// Actions the real client's CoreScripts bind at start (see
+    /// `install_core_actions`). They share the stack (and its stackOrder
+    /// counter) with game binds but not the name space: a game's UnbindAction
+    /// or UnbindAllActions leaves them bound, as UnbindCoreAction is the only
+    /// way to drop them on Roblox.
+    core_actions: HashMap<String, ContextActionEntry>,
+    core_installed: bool,
+    /// The Backpack CoreScript's hotbar: tools in slot order (slot N is
+    /// index N-1), kept across equips so an equipped tool keeps its slot.
+    hotbar: Vec<String>,
     next_sequence: u64,
     attached_uis_id: Option<String>,
 }
@@ -3431,6 +3445,9 @@ fn starter_gui_method(
                 }
                 changed
             });
+            if changed_items.iter().any(|item| item == "Backpack") {
+                set_core_tool_buttons(lua, ctx, enabled)?;
+            }
             if !changed_items.is_empty()
                 && lua.app_data_ref::<super::signals::SignalHubRef>().is_some()
             {
@@ -4748,6 +4765,7 @@ fn ensure_cas_input_listener(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
                     state
                         .actions
                         .iter()
+                        .chain(state.core_actions.iter())
                         .filter(|(_, entry)| {
                             entry
                                 .input_types
@@ -4774,12 +4792,17 @@ fn ensure_cas_input_listener(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
                     state_val.clone(),
                     input_obj.clone(),
                 ))?;
-                if let Value::UserData(ref ud) = res {
-                    if super::enums::enum_item_matches(ud, "ContextActionResult").unwrap_or(false)
-                        && super::enums::enum_item_name(ud).ok().as_deref() == Some("Sink")
-                    {
-                        break;
+                // Roblox: only Enum.ContextActionResult.Pass hands the input
+                // on to the next action; anything else, nil included, sinks it.
+                let passes = match res {
+                    Value::UserData(ref ud) => {
+                        super::enums::enum_item_matches(ud, "ContextActionResult").unwrap_or(false)
+                            && super::enums::enum_item_name(ud).ok().as_deref() == Some("Pass")
                     }
+                    _ => false,
+                };
+                if !passes {
+                    break;
                 }
             }
             Ok(())
@@ -4805,8 +4828,14 @@ fn build_bound_action_info_table(
     entry: &ContextActionEntry,
 ) -> mlua::Result<mlua::Table> {
     ensure_enums(lua)?;
-    let info = lua.create_table_with_capacity(0, 7)?;
-    info.raw_set("createTouchButton", entry.create_touch_button)?;
+    let info = lua.create_table_with_capacity(0, 8)?;
+    if !entry.core {
+        info.raw_set("createTouchButton", entry.create_touch_button)?;
+    }
+    // stackOrder counts every bind on the client, CoreScript binds first:
+    // at rest a real 0.751 client holds stackOrder 1..14 for its CoreScript
+    // actions (read on a real 0.751 client, 23 Dec 2026).
+    info.raw_set("stackOrder", entry.sequence.saturating_add(1) as i64)?;
     let inputs = lua.create_table_with_capacity(entry.input_types.len(), 0)?;
     for (idx, item) in entry.input_types.iter().enumerate() {
         if item.enum_type == "string" {
@@ -4834,6 +4863,208 @@ fn build_bound_action_info_table(
         info.raw_set("position", values::from_json(lua, pos)?)?;
     }
     Ok(info)
+}
+
+/// The digit keys the Backpack CoreScript binds to hotbar slots 1..10
+/// (ToolButton10 is Zero), read on a real 0.751 client, 23 Dec 2026.
+const CORE_TOOL_BUTTON_KEYS: [&str; 10] =
+    ["One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine", "Zero"];
+
+/// A CoreScript action handler that leaves the input to the next action.
+fn core_pass_callback(lua: &Lua) -> mlua::Result<mlua::Function> {
+    lua.create_function(|lua, _: MultiValue| {
+        ensure_enums(lua)?;
+        Ok(Value::UserData(super::enums::enum_item(lua, "ContextActionResult", "Pass")?))
+    })
+}
+
+/// ToolButton<slot>: the Backpack CoreScript's hotkey. On key down it equips
+/// the tool in that hotbar slot, or unequips it when it is the one held.
+fn core_tool_button_callback(lua: &Lua, ctx: &WorldRef, slot: usize) -> mlua::Result<mlua::Function> {
+    let weak = Rc::downgrade(ctx);
+    lua.create_function(move |lua, (_name, input_state, _input): (Value, Value, Value)| {
+        ensure_enums(lua)?;
+        let pass = Value::UserData(super::enums::enum_item(lua, "ContextActionResult", "Pass")?);
+        let Some(ctx) = weak.upgrade() else {
+            return Ok(pass);
+        };
+        let begin = match input_state {
+            Value::UserData(ref ud) => {
+                super::enums::enum_item_matches(ud, "UserInputState").unwrap_or(false)
+                    && super::enums::enum_item_name(ud).ok().as_deref() == Some("Begin")
+            }
+            _ => false,
+        };
+        if begin {
+            // A CoreScript's failure never reaches the game's scripts.
+            let _ = core_tool_button_press(lua, &ctx, slot);
+        }
+        Ok(pass)
+    })
+}
+
+/// The tools in the local player's Backpack (child order) and then those its
+/// character holds; the hotbar keeps the slots it gave earlier tools and
+/// appends new ones, as the Backpack CoreScript fills its slots.
+fn refresh_core_hotbar(lua: &Lua, ctx: &WorldRef, backpack: &str, character: Option<&str>) -> Vec<String> {
+    let mut current = Vec::new();
+    for parent in std::iter::once(backpack).chain(character) {
+        for child in world::children(ctx, parent) {
+            if world::is_a(ctx, &child, "Tool") && !current.contains(&child) {
+                current.push(child);
+            }
+        }
+    }
+    with_context_action_state(lua, ctx, |state| {
+        state.hotbar.retain(|tool| current.contains(tool));
+        for tool in current {
+            if !state.hotbar.contains(&tool) {
+                state.hotbar.push(tool);
+            }
+        }
+        state.hotbar.clone()
+    })
+}
+
+fn core_tool_button_press(lua: &Lua, ctx: &WorldRef, slot: usize) -> mlua::Result<()> {
+    let Some(player) = local_player_id(ctx) else {
+        return Ok(());
+    };
+    let Value::UserData(player_ud) = world::instance(lua, ctx, &player)? else {
+        return Ok(());
+    };
+    let character = match player_ud.get::<Value>("Character")? {
+        value @ Value::UserData(_) => world::instance_id(&value),
+        _ => None,
+    };
+    let Some(backpack) = ctx.borrow().first_child_of_class(&player, "Backpack") else {
+        return Ok(());
+    };
+    let hotbar = refresh_core_hotbar(lua, ctx, &backpack, character.as_deref());
+    let (Some(character), Some(tool)) = (character, hotbar.get(slot - 1).cloned()) else {
+        return Ok(());
+    };
+    let Some(humanoid) = ctx.borrow().first_child_of_class(&character, "Humanoid") else {
+        return Ok(());
+    };
+    let Value::UserData(humanoid_ud) = world::instance(lua, ctx, &humanoid)? else {
+        return Ok(());
+    };
+    let held = ctx.borrow().nodes.live_parent(&tool).as_deref() == Some(character.as_str());
+    if held {
+        let unequip: mlua::Function = humanoid_ud.get("UnequipTools")?;
+        unequip.call::<()>(humanoid_ud.clone())?;
+    } else {
+        let equip: mlua::Function = humanoid_ud.get("EquipTool")?;
+        equip.call::<()>((humanoid_ud.clone(), world::instance(lua, ctx, &tool)?))?;
+    }
+    Ok(())
+}
+
+fn core_action_entry(
+    state: &mut ContextActionServiceState,
+    callback: mlua::Function,
+    priority_level: i32,
+    keys: &[&str],
+) -> ContextActionEntry {
+    let sequence = state.next_sequence;
+    state.next_sequence = sequence.wrapping_add(1);
+    ContextActionEntry {
+        callback,
+        create_touch_button: false,
+        priority_level,
+        input_types: keys
+            .iter()
+            .map(|key| ContextInputItem { enum_type: "KeyCode", item_name: (*key).to_owned() })
+            .collect(),
+        title: None,
+        description: None,
+        image: None,
+        position: None,
+        button_id: None,
+        sequence,
+        core: true,
+    }
+}
+
+/// Bind the ContextActionService actions a real 0.751 client's CoreScripts
+/// hold at rest, in their bind order (read on a real 0.751 client, 23 Dec
+/// 2026, GetAllBoundActionInfo):
+///   EnableKeyboardUINavigation [2000|1|BackSlash]
+///   ScrollSelectedElement      [2000|2|PageUp+PageDown+Home+End]
+///   EditMode                   [2000|3|ButtonY+Q]
+///   ToolButton1..ToolButton9   [2000|4..12|One..Nine], ToolButton10 [2000|13|Zero]
+///   ConsoleChat                [3000|14|DPadUp]
+/// so a game's first bind gets stackOrder 15. Only the Backpack hotkeys do
+/// something here; the rest pass the input on so games still see it.
+pub(super) fn install_core_actions(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
+    if with_context_action_state(lua, ctx, |state| std::mem::replace(&mut state.core_installed, true)) {
+        return Ok(());
+    }
+    let mut binds: Vec<(&str, mlua::Function, i32, Vec<&str>)> = vec![
+        ("EnableKeyboardUINavigation", core_pass_callback(lua)?, 2000, vec!["BackSlash"]),
+        (
+            "ScrollSelectedElement",
+            core_pass_callback(lua)?,
+            2000,
+            vec!["PageUp", "PageDown", "Home", "End"],
+        ),
+        ("EditMode", core_pass_callback(lua)?, 2000, vec!["ButtonY", "Q"]),
+    ];
+    let tool_names: Vec<String> = (1..=10).map(|slot| format!("ToolButton{slot}")).collect();
+    for (index, key) in CORE_TOOL_BUTTON_KEYS.iter().enumerate() {
+        binds.push((
+            tool_names[index].as_str(),
+            core_tool_button_callback(lua, ctx, index + 1)?,
+            2000,
+            vec![key],
+        ));
+    }
+    binds.push(("ConsoleChat", core_pass_callback(lua)?, 3000, vec!["DPadUp"]));
+    with_context_action_state(lua, ctx, |state| {
+        for (name, callback, priority, keys) in binds {
+            let entry = core_action_entry(state, callback, priority, &keys);
+            state.core_actions.insert(name.to_owned(), entry);
+        }
+    });
+    ensure_cas_input_listener(lua, ctx)
+}
+
+/// StarterGui:SetCoreGuiEnabled(Backpack or All, enabled): the Backpack
+/// CoreScript drops its ToolButton hotkeys while the backpack is hidden and
+/// binds them again (on top of the stack) when it comes back. Assumption: the
+/// CoreScript source is not in this repo; disabling the Backpack CoreGui is
+/// what stops number keys equipping tools on Roblox, done here by unbinding.
+fn set_core_tool_buttons(lua: &Lua, ctx: &WorldRef, enabled: bool) -> mlua::Result<()> {
+    if !with_context_action_state(lua, ctx, |state| state.core_installed) {
+        return Ok(());
+    }
+    let names: Vec<String> = (1..=10).map(|slot| format!("ToolButton{slot}")).collect();
+    if !enabled {
+        let now_empty = with_context_action_state(lua, ctx, |state| {
+            for name in &names {
+                state.core_actions.remove(name);
+            }
+            state.actions.is_empty() && state.core_actions.is_empty()
+        });
+        if now_empty {
+            disconnect_cas_input_listener(lua, ctx);
+        }
+        return Ok(());
+    }
+    let mut callbacks = Vec::with_capacity(names.len());
+    for slot in 1..=names.len() {
+        callbacks.push(core_tool_button_callback(lua, ctx, slot)?);
+    }
+    with_context_action_state(lua, ctx, |state| {
+        for ((name, callback), key) in names.iter().zip(callbacks).zip(CORE_TOOL_BUTTON_KEYS) {
+            if !state.core_actions.contains_key(name) {
+                let entry = core_action_entry(state, callback, 2000, &[key]);
+                state.core_actions.insert(name.clone(), entry);
+            }
+        }
+    });
+    ensure_cas_input_listener(lua, ctx)
 }
 
 fn destroy_touch_button_if_live(lua: &Lua, ctx: &WorldRef, button_id: Option<String>) -> mlua::Result<()> {
@@ -4920,6 +5151,7 @@ fn context_action_service_method(
                         position: None,
                         button_id: None,
                         sequence: seq,
+                        core: false,
                     },
                 );
                 Ok(old_button)
@@ -4935,7 +5167,7 @@ fn context_action_service_method(
                     .remove(&action_name)
                     .and_then(|prev| prev.button_id);
                 shrink_context_actions(&mut state.actions);
-                (old_btn, state.actions.is_empty())
+                (old_btn, state.actions.is_empty() && state.core_actions.is_empty())
             });
             if now_empty {
                 disconnect_cas_input_listener(lua, ctx);
@@ -4952,23 +5184,32 @@ fn context_action_service_method(
                 shrink_context_actions(&mut state.actions);
                 buttons
             });
-            disconnect_cas_input_listener(lua, ctx);
+            if with_context_action_state(lua, ctx, |state| state.core_actions.is_empty()) {
+                disconnect_cas_input_listener(lua, ctx);
+            }
             for btn_id in old_buttons {
                 destroy_touch_button_if_live(lua, ctx, Some(btn_id))?;
             }
         }
         "GetBoundActionInfo" => {
             let action_name = cas_string_arg(lua, &values, 1)?;
-            let table = with_context_action_state(lua, ctx, |state| match state.actions.get(&action_name) {
-                Some(entry) => build_bound_action_info_table(lua, entry),
-                None => lua.create_table(),
+            let table = with_context_action_state(lua, ctx, |state| {
+                match state.actions.get(&action_name).or_else(|| state.core_actions.get(&action_name)) {
+                    Some(entry) => build_bound_action_info_table(lua, entry),
+                    None => lua.create_table(),
+                }
             })?;
             out.push_back(Value::Table(table));
         }
         "GetAllBoundActionInfo" => {
             let table = with_context_action_state(lua, ctx, |state| -> mlua::Result<mlua::Table> {
-                let all = lua.create_table_with_capacity(0, state.actions.len())?;
-                for (name, entry) in &state.actions {
+                let all = lua.create_table_with_capacity(
+                    0,
+                    state.actions.len() + state.core_actions.len(),
+                )?;
+                // A game action of the same name as a CoreScript one shows
+                // over it.
+                for (name, entry) in state.core_actions.iter().chain(state.actions.iter()) {
                     all.raw_set(name.as_str(), build_bound_action_info_table(lua, entry)?)?;
                 }
                 Ok(all)
@@ -9734,6 +9975,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     ] {
         world::register_method(ctx, "ContextActionService", name, method);
     }
+    install_core_actions(lua, ctx)?;
     for key in ["LocalToolEquipped", "LocalToolUnequipped"] {
         world::register_keyed_getter(ctx, key, cas_signal_getter);
         world::register_keyed_setter(ctx, key, cas_readonly_setter);

@@ -2336,7 +2336,10 @@ fn context_action_service_binds_prioritizes_manages_buttons_and_enforces_bounds(
         crouch_btn.Parent = parent_gui
         cas:UnbindAllActions()
         assert(crouch_btn.Parent == nil)
-        assert(next(cas:GetAllBoundActionInfo()) == nil)
+        -- Only the CoreScript actions (stackOrder 1..14) stay bound.
+        for name, info in cas:GetAllBoundActionInfo() do
+            assert(info.stackOrder <= 14 and info.createTouchButton == nil, name)
+        end
 
         -- 256 action bound limit & 64 inputType bound limit
         for i = 1, 256 do
@@ -2412,7 +2415,9 @@ fn context_action_service_binds_prioritizes_manages_buttons_and_enforces_bounds(
         assert(next(cas:GetBoundActionInfo({})) == nil)
         assert(cas:GetButton({}) == nil)
         cas:UnbindAllActions(1, 2)
-        assert(next(cas:GetAllBoundActionInfo(1)) == nil)
+        for name, info in cas:GetAllBoundActionInfo(1) do
+            assert(info.stackOrder <= 14 and info.createTouchButton == nil, name)
+        end
     "#,
     )
     .exec()
