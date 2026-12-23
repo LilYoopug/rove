@@ -225,26 +225,36 @@ pub(crate) fn set_frame_budget(lua: &Lua, budget: Option<std::time::Duration>) {
 }
 
 /// The time an automatic frame simulates: its elapsed time up to
-/// `MAX_AUTO_DT`, and with a budget no more whole solver steps than the last
-/// run's cost per simulated second fits in it (at least one step).
-fn automatic_dt(elapsed: f64, budget: Option<f64>, cost: Option<f64>) -> f64 {
+/// `MAX_AUTO_DT`, and with a budget no more whole solver steps (at `hz`)
+/// than the last run's cost per simulated second fits in it (at least one).
+fn automatic_dt(elapsed: f64, budget: Option<f64>, cost: Option<f64>, hz: f64) -> f64 {
     let dt = elapsed.min(MAX_AUTO_DT);
     let (Some(budget), Some(cost)) = (budget, cost) else { return dt };
-    if !(cost > 0.) || !cost.is_finite() || !(budget > 0.) {
+    if !(cost > 0.) || !cost.is_finite() || !(budget > 0.) || !(hz > 0.) {
         return dt;
     }
-    let steps = (budget / cost * DEFAULT_STEP_HZ).floor().max(1.);
-    dt.min(steps / DEFAULT_STEP_HZ)
+    let steps = (budget / cost * hz).floor().max(1.);
+    dt.min(steps / hz)
+}
+
+/// The simulated time of the whole solver steps a run of `dt` takes at
+/// `hz`, which its cost is charged to. A frame a little over 1/60 s runs
+/// two steps and a shorter one still runs a whole step: charged to the
+/// elapsed time instead, their cost reads up to several times its real rate
+/// per simulated second, and the next long frame is throttled that much
+/// harder than the budget needs.
+fn stepped_span(dt: f64, hz: f64) -> f64 {
+    steps_at_rate(dt, hz) as f64 / hz
 }
 
 /// Blend a run's measured cost into the estimate. A cheaper run lowers it
 /// at once (the throttle releases when the scene calms down); a costlier
 /// one counts fully too, so the next frame is bounded immediately.
-fn next_auto_cost(previous: Option<f64>, wall: f64, dt: f64) -> Option<f64> {
-    if !(dt > 0.) || !wall.is_finite() || wall < 0. {
+fn next_auto_cost(previous: Option<f64>, wall: f64, span: f64) -> Option<f64> {
+    if !(span > 0.) || !wall.is_finite() || wall < 0. {
         return previous;
     }
-    let sample = wall / dt;
+    let sample = wall / span;
     Some(match previous {
         Some(old) if sample < old => 0.5 * (old + sample),
         _ => sample,
@@ -301,12 +311,14 @@ fn stepping_method(ctx: &world::WorldRef) -> Option<i32> {
     mode.and_then(|v| crate::rust_host::client_data::enum_code(key, v))
 }
 
+/// The rate of the solver's regular steps: 240 Hz under the Fixed stepping
+/// method, 60 Hz otherwise (Adaptive subdivides those on its own clocks).
+fn solver_hz(ctx: &world::WorldRef) -> f64 {
+    if stepping_method(ctx) == Some(1) { 240. } else { DEFAULT_STEP_HZ }
+}
+
 fn solver_steps(ctx: &world::WorldRef, dt: f64) -> usize {
-    if stepping_method(ctx) == Some(1) {
-        steps_at_rate(dt, 240.)
-    } else {
-        substep_count(dt)
-    }
+    steps_at_rate(dt, solver_hz(ctx))
 }
 
 // Adaptive heuristic: limit rotation to about one radian and translation
@@ -2477,7 +2489,7 @@ pub(crate) fn step_auto(lua: &Lua, ctx: &world::WorldRef, elapsed: f64) -> mlua:
     // Fraction of elapsed time advanced per active candidate. Manual steps
     // are independent of wall time and must not replace this measurement.
     let budget = lua.app_data_ref::<PhysicsFrameBudget>().map(|b| b.0.as_secs_f64());
-    let dt = automatic_dt(elapsed, budget, state_rc.borrow().auto_cost);
+    let dt = automatic_dt(elapsed, budget, state_rc.borrow().auto_cost, solver_hz(ctx));
     state_rc.borrow_mut().auto_throttle = Some(dt / elapsed);
     run_simulation(
         lua,
@@ -5311,7 +5323,8 @@ fn run_simulation(
             &mut unanchored_candidates, &mut passive_parts);
     }
 
-    let gravity_steps = solver_steps(ctx, dt);
+    let step_hz = solver_hz(ctx);
+    let gravity_steps = steps_at_rate(dt, step_hz);
     let assembly_limit = if explicit_call {
         MAX_EXPLICIT_PARTS
     } else if unanchored_candidates.len() <= MAX_SIMULATED_ASSEMBLIES
@@ -7199,8 +7212,9 @@ fn run_simulation(
         substep += 1;
     }
     if !explicit_call && filter_parts.is_none() && substeps > 0 {
+        let wall = solver_started.elapsed().as_secs_f64();
         let mut state = state_rc.borrow_mut();
-        state.auto_cost = next_auto_cost(state.auto_cost, solver_started.elapsed().as_secs_f64(), dt);
+        state.auto_cost = next_auto_cost(state.auto_cost, wall, stepped_span(dt, step_hz));
     }
 
     if !explicit_call && !full_gravity && mech_constraints.is_empty() {

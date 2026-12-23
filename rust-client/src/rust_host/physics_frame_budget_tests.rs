@@ -2,16 +2,17 @@ use super::tests::{pump_frames, setup_world};
 use super::*;
 use crate::rust_host::scheduler;
 
-const STEP: f64 = 1. / DEFAULT_STEP_HZ;
+const HZ: f64 = DEFAULT_STEP_HZ;
+const STEP: f64 = 1. / HZ;
 
 #[test]
 fn automatic_dt_without_a_budget_or_a_measured_cost_is_the_capped_frame() {
-    assert_eq!(automatic_dt(0.1, None, None), 0.1);
-    assert_eq!(automatic_dt(2.0, None, Some(50.)), MAX_AUTO_DT);
-    assert_eq!(automatic_dt(2.0, Some(0.05), None), MAX_AUTO_DT);
+    assert_eq!(automatic_dt(0.1, None, None, HZ), 0.1);
+    assert_eq!(automatic_dt(2.0, None, Some(50.), HZ), MAX_AUTO_DT);
+    assert_eq!(automatic_dt(2.0, Some(0.05), None, HZ), MAX_AUTO_DT);
     // A cost that cannot be measured leaves the frame alone.
     for cost in [0., -1., f64::NAN, f64::INFINITY] {
-        assert_eq!(automatic_dt(0.2, Some(0.05), Some(cost)), 0.2);
+        assert_eq!(automatic_dt(0.2, Some(0.05), Some(cost), HZ), 0.2);
     }
 }
 
@@ -19,16 +20,19 @@ fn automatic_dt_without_a_budget_or_a_measured_cost_is_the_capped_frame() {
 fn automatic_dt_fits_whole_solver_steps_in_the_budget_and_always_keeps_one() {
     // 0.1 s of wall time per simulated second: 50 ms fits 30 steps, more
     // than a quarter second needs (15), so the cap still applies.
-    assert_eq!(automatic_dt(1.0, Some(0.05), Some(0.1)), MAX_AUTO_DT);
+    assert_eq!(automatic_dt(1.0, Some(0.05), Some(0.1), HZ), MAX_AUTO_DT);
     // 2 s per simulated second: 50 ms fits 1.5 steps, so one step.
-    assert_eq!(automatic_dt(1.0, Some(0.05), Some(2.0)), STEP);
+    assert_eq!(automatic_dt(1.0, Some(0.05), Some(2.0), HZ), STEP);
     // 0.6 s per simulated second: 5 whole steps.
-    assert!((automatic_dt(1.0, Some(0.05), Some(0.6)) - 5. * STEP).abs() < 1e-12);
+    assert!((automatic_dt(1.0, Some(0.05), Some(0.6), HZ) - 5. * STEP).abs() < 1e-12);
     // However slow, the simulation still advances one step per frame.
-    assert_eq!(automatic_dt(1.0, Some(0.05), Some(1e6)), STEP);
+    assert_eq!(automatic_dt(1.0, Some(0.05), Some(1e6), HZ), STEP);
     // A short frame is never lengthened.
-    assert_eq!(automatic_dt(0.004, Some(0.05), Some(1e6)), 0.004);
-    assert_eq!(automatic_dt(0.03, Some(0.05), Some(0.01)), 0.03);
+    assert_eq!(automatic_dt(0.004, Some(0.05), Some(1e6), HZ), 0.004);
+    assert_eq!(automatic_dt(0.03, Some(0.05), Some(0.01), HZ), 0.03);
+    // Under the Fixed method the solver's step is 1/240 s, and so is the floor.
+    assert_eq!(automatic_dt(1.0, Some(0.05), Some(1e6), 240.), 1. / 240.);
+    assert!((automatic_dt(1.0, Some(0.05), Some(2.0), 240.) - 6. / 240.).abs() < 1e-12);
 }
 
 #[test]
@@ -40,6 +44,23 @@ fn measured_cost_rises_at_once_and_falls_by_halves() {
     assert_eq!(next_auto_cost(Some(3.0), 0.2, 0.0), Some(3.0));
     assert_eq!(next_auto_cost(Some(3.0), f64::NAN, 0.1), Some(3.0));
     assert_eq!(next_auto_cost(None, -1.0, 0.1), None);
+}
+
+#[test]
+fn a_run_is_charged_to_the_whole_solver_steps_it_took() {
+    // 17 ms is two 60 Hz steps, a short frame still one, a float 1/60 one.
+    assert_eq!(stepped_span(0.017, HZ), 2. * STEP);
+    assert_eq!(stepped_span(0.004, HZ), STEP);
+    assert_eq!(stepped_span(STEP, HZ), STEP);
+    assert_eq!(stepped_span((1.0_f32 / 60.) as f64, HZ), STEP);
+    assert_eq!(stepped_span(0.005, 240.), 2. / 240.);
+    // Two 9 ms steps for a 17 ms frame: 0.54 s per simulated second, so a
+    // following long frame gets the 5 steps that fit in 50 ms. Charged to
+    // the 17 ms instead (1.06 s per second), it would get only 2.
+    let cost = next_auto_cost(None, 0.018, stepped_span(0.017, HZ));
+    assert!((automatic_dt(1.0, Some(0.05), cost, HZ) - 5. * STEP).abs() < 1e-12, "{cost:?}");
+    let charged_to_elapsed = next_auto_cost(None, 0.018, 0.017);
+    assert!((automatic_dt(1.0, Some(0.05), charged_to_elapsed, HZ) - 2. * STEP).abs() < 1e-12);
 }
 
 fn falling_world() -> (Lua, world::WorldRef, scheduler::SchedulerRef) {
@@ -62,8 +83,24 @@ fn simulated_time(lua: &Lua) -> f64 {
     lua.app_data_ref::<LocalPhysicsRef>().unwrap().0.borrow().workspace_time
 }
 
+fn auto_cost(lua: &Lua) -> Option<f64> {
+    lua.app_data_ref::<LocalPhysicsRef>().unwrap().0.borrow().auto_cost
+}
+
 fn force_cost(lua: &Lua, cost: f64) {
     lua.app_data_ref::<LocalPhysicsRef>().unwrap().0.borrow_mut().auto_cost = Some(cost);
+}
+
+#[test]
+fn automatic_runs_measure_their_cost_and_manual_steps_leave_it() {
+    let (lua, ctx, sched) = falling_world();
+    pump_frames(&lua, &ctx, &sched, 1, STEP);
+    let cost = auto_cost(&lua);
+    assert!(cost.is_some_and(|c| c.is_finite() && c >= 0.), "{cost:?}");
+    // StepPhysics is a script's own clock, not the frame's.
+    force_cost(&lua, 123.);
+    lua.load("workspace:StepPhysics(1/60)").exec().unwrap();
+    assert_eq!(auto_cost(&lua), Some(123.));
 }
 
 #[test]
@@ -103,4 +140,16 @@ fn a_budgeted_long_frame_simulates_what_fits_and_reports_the_throttle() {
     let before = simulated_time(&lua);
     pump_frames(&lua, &ctx, &sched, 1, 0.25);
     assert!((simulated_time(&lua) - before - 0.25).abs() < 1e-9);
+}
+
+#[test]
+fn a_fixed_rate_place_is_throttled_to_one_of_its_own_solver_steps() {
+    let (lua, ctx, sched) = falling_world();
+    world::set_engine_property(&ctx, "ws", "PhysicsSteppingMethod",
+        json!({"$enum":{"type":"PhysicsSteppingMethod","value":1}}), None).unwrap();
+    set_frame_budget(&lua, Some(std::time::Duration::from_millis(50)));
+    force_cost(&lua, 1e3);
+    let before = simulated_time(&lua);
+    pump_frames(&lua, &ctx, &sched, 1, 0.25);
+    assert!((simulated_time(&lua) - before - 1. / 240.).abs() < 1e-9);
 }
