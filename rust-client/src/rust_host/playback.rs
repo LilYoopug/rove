@@ -224,7 +224,6 @@ struct Store {
     sounds: Vec<SoundState>,
     decode_tick: u64,
     sound_scan: Option<(usize, u64)>,
-    waiting_for_sound_slot: bool,
     tracks: Vec<Rc<RefCell<TrackState>>>,
     retired_signals: RetiredSignals,
     // Only outstanding requests. Completed keys live in exactly one result map.
@@ -1738,12 +1737,26 @@ fn discover_playing_sounds(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
                 && matches!(world::get_property_from_world(&world, id, "Playing"), Ok(Json::Bool(true)))
         }).collect::<Vec<_>>()
     };
-    // Deterministic admission when a snapshot exceeds the local voice limit.
+    // Every playing Sound gets transport state, however many there are: a
+    // real client never refuses a Sound for count. Index existing entries
+    // once so a large streamed snapshot is not quadratic.
     ids.sort_unstable();
+    let wk = world_key(ctx);
+    let mut known: HashMap<String, usize> = {
+        let store = ensure_store(lua);
+        store.sounds.iter().enumerate()
+            .filter(|(_, s)| s.world_key == wk)
+            .map(|(i, s)| (s.id.clone(), i))
+            .collect()
+    };
     for id in ids {
-        let Ok(index) = sound_state(lua, ctx, &id) else {
-            ensure_store(lua).waiting_for_sound_slot = true;
-            break;
+        let index = match known.get(&id) {
+            Some(&index) => index,
+            None => {
+                let index = new_sound_state(lua, ctx, &id);
+                known.insert(id.clone(), index);
+                index
+            }
         };
         if !ensure_store(lua).sounds[index].attempted {
             sound_load(lua, ctx, &id, index)?;
@@ -1754,7 +1767,7 @@ fn discover_playing_sounds(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
 
 fn sound_state(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<usize> {
     let wk = world_key(ctx);
-    let mut store = ensure_store(lua);
+    let store = ensure_store(lua);
     if let Some(index) = store
         .sounds
         .iter()
@@ -1762,12 +1775,16 @@ fn sound_state(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<usize> {
     {
         return Ok(index);
     }
-    if store.sounds.len() >= 512 {
-        prune_sounds(&mut store.sounds);
-    }
-    if store.sounds.len() >= 512 {
-        return Err(err("local sound limit exceeded"));
-    }
+    drop(store);
+    Ok(new_sound_state(lua, ctx, id))
+}
+
+/// Appends transport state for a Sound with no entry yet. There is no count
+/// limit: entries exist only for live Sounds with transport state (see
+/// `prune_sounds`), and decoded audio is cached per URI, not per Sound.
+fn new_sound_state(lua: &Lua, ctx: &WorldRef, id: &str) -> usize {
+    let wk = world_key(ctx);
+    let mut store = ensure_store(lua);
     let asset = world::get_property(ctx, id, "SoundId")
         .ok()
         .and_then(|v| v.as_str().map(str::to_owned))
@@ -1835,8 +1852,7 @@ fn sound_state(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<usize> {
         pending: None,
         pending_action: None,
     });
-    let index = store.sounds.len() - 1;
-    Ok(index)
+    store.sounds.len() - 1
 }
 fn audio_duration(bytes: &[u8]) -> Option<f64> {
     if bytes.len() < 12 || bytes.len() > 100 * 1024 * 1024 {
@@ -2350,9 +2366,8 @@ fn sound_action(
     if !world::is_a(ctx, id, "Sound") {
         return Err(err("live Sound required"));
     }
-    if !args.is_empty() {
-        return Err(err(format!("{action} takes no arguments")));
-    }
+    // Extra arguments are ignored, as for any Roblox method.
+    let _ = args;
     // Play/Pause/Resume/Stop on a destroyed Sound do nothing in Roblox.
     if !ctx.borrow().nodes.is_live(id) {
         return Ok(MultiValue::new());
@@ -2696,7 +2711,7 @@ fn sound_setter(
             "IsLoaded" | "TimeLength" | "IsPlaying" | "isPlaying" | "IsPaused" | "PlaybackLoudness"
         )
     {
-        return Err(err("Sound playback property is read-only"));
+        return Err(err(format!("Unable to assign property {key}. Property is read only")));
     }
     if !world::is_a(ctx, id, "Sound")
         || !matches!(
@@ -2746,22 +2761,15 @@ fn sound_setter(
         was_playing = s.playing || (key == "Playing" && s.pending_action.is_some());
         match key {
             "TimePosition" => {
-                let n = number_value(&value)?;
-                if !(0.0..=86400.0).contains(&n) {
-                    return Err(err("TimePosition must be between 0 and 86400 seconds"));
-                }
+                let n = clamp_time_position(sound_number(&value)?);
                 s.position = n;
                 s.requested_position = n;
             }
             "PlaybackSpeed" => {
-                let n = number_value(&value)? as f32 as f64;
-                if !n.is_finite() || !(0.0..=1000.0).contains(&n) {
-                    return Err(err("PlaybackSpeed must be finite and between 0 and 1000"));
-                }
-                s.speed = n;
+                s.speed = clamp_playback_speed(sound_number(&value)?);
             }
             "Volume" => {
-                s.volume = clamp_volume(number_value(&value)?);
+                s.volume = clamp_volume(sound_number(&value)?);
             }
             "Playing" => {
                 let Value::Boolean(v) = &value else {
@@ -2793,9 +2801,21 @@ fn sound_setter(
         // Storing the request here would notify listeners before decoding.
         return Ok(true);
     }
-    let j = values::to_json(lua, &value)?;
+    // Store the clamped number the getters read, not the raw write.
+    let j = checked_sound_value(key, &value)?;
     world::set_property(lua, ctx, id, key, j)?;
     Ok(true)
+}
+/// A Sound takes any number for TimePosition: the engine clamps it rather
+/// than failing the write (NaN reads back 0).
+fn clamp_time_position(n: f64) -> f64 {
+    if n.is_nan() { 0. } else { n.clamp(0., 86400.) }
+}
+/// PlaybackSpeed stores as a float and is clamped into the playable range,
+/// never rejected (NaN reads back 0).
+fn clamp_playback_speed(n: f64) -> f64 {
+    let n = n as f32 as f64;
+    if n.is_nan() { 0. } else { n.clamp(0., 1000.) }
 }
 /// The same type and range rules a live Sound applies to a write.
 fn checked_sound_value(key: &str, value: &Value) -> mlua::Result<Json> {
@@ -2812,21 +2832,9 @@ fn checked_sound_value(key: &str, value: &Value) -> mlua::Result<Json> {
             }
             json!(v.to_str()?.to_string())
         }
-        "TimePosition" => {
-            let n = number_value(value)?;
-            if !(0.0..=86400.0).contains(&n) {
-                return Err(err("TimePosition must be between 0 and 86400 seconds"));
-            }
-            json!(n)
-        }
-        "PlaybackSpeed" => {
-            let n = number_value(value)? as f32 as f64;
-            if !n.is_finite() || !(0.0..=1000.0).contains(&n) {
-                return Err(err("PlaybackSpeed must be finite and between 0 and 1000"));
-            }
-            json!(n)
-        }
-        "Volume" => json!(clamp_volume(number_value(value)?)),
+        "TimePosition" => json!(clamp_time_position(sound_number(value)?)),
+        "PlaybackSpeed" => json!(clamp_playback_speed(sound_number(value)?)),
+        "Volume" => json!(clamp_volume(sound_number(value)?)),
         "Playing" | "Looped" => {
             let Value::Boolean(v) = value else {
                 return Err(err(if key == "Playing" { "Playing must be boolean" } else { "Looped must be boolean" }));
@@ -2905,6 +2913,16 @@ fn number_value(value: &Value) -> mlua::Result<f64> {
         return Err(err("finite number expected"));
     }
     Ok(n)
+}
+
+/// A number written to a Sound property. Unlike `number_value`, infinities
+/// and NaN are accepted: each Sound property clamps them, as Roblox does.
+fn sound_number(value: &Value) -> mlua::Result<f64> {
+    match value {
+        Value::Number(n) => Ok(*n),
+        Value::Integer(n) => Ok(*n as f64),
+        _ => Err(err("number expected")),
+    }
 }
 
 fn animator_is_local_character(ctx: &WorldRef, animator: &str) -> bool {
@@ -4853,10 +4871,6 @@ pub fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> {
     prune_tweens(&mut store.tweens);
     let audio_notices = content_status::cache_decoded(lua, &mut store, ctx, decoded_assets);
     prune_sounds(&mut store.sounds);
-    if store.waiting_for_sound_slot && store.sounds.len() < 512 {
-        store.waiting_for_sound_slot = false;
-        store.sound_scan = None;
-    }
     prune_tracks(&mut store);
     sweep_clips(&mut store);
     drop(store);
@@ -5126,6 +5140,9 @@ fn advance_tracks(
 #[cfg(test)]
 #[path = "playback_tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "sound_count_tests.rs"]
+mod sound_count_tests;
 
 
 // ---------------------------------------------------------------------------

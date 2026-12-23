@@ -2120,7 +2120,7 @@ fn tween_service_get_value_evaluates_real_curves_and_validates_inputs() {
 }
 
 #[test]
-fn snapshot_sound_waiting_for_a_slot_starts_after_short_clips_end() -> mlua::Result<()> {
+fn snapshot_sounds_beyond_512_all_play_together() -> mlua::Result<()> {
     let mut nodes = vec![
         json!({"id":"game","class_name":"DataModel","name":"game"}),
         json!({"id":"workspace","class_name":"Workspace","name":"Workspace","parent":"game"}),
@@ -2134,9 +2134,12 @@ fn snapshot_sound_waiting_for_a_slot_starts_after_short_clips_end() -> mlua::Res
     let ctx = Rc::new(RefCell::new(world::World::from_snapshot(&snapshot, None).unwrap()));
     let lua = Lua::new();
     super::super::install_bindings(&lua, &ctx)?;
-    step(&lua, &ctx, 0.5)?;
+    // No local voice cap: the 513th replicated Sound starts with the rest
+    // instead of waiting for an earlier clip to end.
     step(&lua, &ctx, 0.25)?;
-    lua.load("assert(not workspace.clip000.Playing and workspace.clip512.TimePosition == .25)").exec()
+    lua.load("assert(workspace.clip000.TimePosition == .25 and workspace.clip512.TimePosition == .25)").exec()?;
+    step(&lua, &ctx, 0.25)?;
+    lua.load("assert(not workspace.clip000.Playing and not workspace.clip512.Playing)").exec()
 }
 
 #[test]
@@ -2308,8 +2311,8 @@ fn sound_session_playback_advances_time_and_fires_all_lifecycle_signals() {
         assert(not pcall(function() s.IsLoaded = true end))
         s.Volume = -0.1; assert(s.Volume == 0, "Volume clamps at 0")
         s.Volume = 10.1; assert(s.Volume == 10, "Volume clamps at 10")
-        assert(not pcall(function() s.PlaybackSpeed = -1 end))
-        assert(not pcall(function() s.TimePosition = -1 end))
+        s.PlaybackSpeed = -1; assert(s.PlaybackSpeed == 0, "PlaybackSpeed clamps at 0")
+        s.TimePosition = -1; assert(s.TimePosition == 0, "TimePosition clamps at 0")
 
         s.Volume = 0.75
         s.PlaybackSpeed = 2.0
