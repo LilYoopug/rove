@@ -2238,12 +2238,14 @@ mod tests {
                 assert(config.BackgroundColor3 == dark, config.ClassName)
             end
             -- Where the chat UI lays them out on the 1920x1080 display (CoreGui
-            -- 1920x1022): a 475 wide frame 8, 4 in, no tabs, an 8 px border.
-            assert(window.AbsolutePosition == Vector2.new(8, 12), tostring(window.AbsolutePosition))
+            -- 1920x1022): a 475 wide frame 8, 4 in, the channel tabs, an 8 px
+            -- border, the window, then the bar.
+            assert(tabs.AbsolutePosition == Vector2.new(8, 4), tostring(tabs.AbsolutePosition))
+            assert(tabs.AbsoluteSize == Vector2.new(475, 40), tostring(tabs.AbsoluteSize))
+            assert(window.AbsolutePosition == Vector2.new(8, 52), tostring(window.AbsolutePosition))
             assert(window.AbsoluteSize == Vector2.new(475, 255.5), tostring(window.AbsoluteSize))
-            assert(bar.AbsolutePosition == Vector2.new(16, 267.5), tostring(bar.AbsolutePosition))
+            assert(bar.AbsolutePosition == Vector2.new(16, 307.5), tostring(bar.AbsolutePosition))
             assert(bar.AbsoluteSize == Vector2.new(459, 37), tostring(bar.AbsoluteSize))
-            assert(tabs.AbsoluteSize == Vector2.zero and tabs.AbsolutePosition == Vector2.zero)
             assert(window.TextColor3 == Color3.new(1, 1, 1) and bar.TextColor3 == Color3.new(1, 1, 1))
             assert(bar.PlaceholderColor3 == Color3.fromRGB(178, 178, 178))
             assert(tabs.TextColor3 == Color3.fromRGB(175, 175, 175))

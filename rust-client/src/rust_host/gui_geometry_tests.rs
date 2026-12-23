@@ -1,7 +1,7 @@
 //! GUI geometry read back against a real 0.751 client (23 Dec 2026, place
 //! 192800 and Work at a Pizza Place, a 1000x600 window whose topbar takes
 //! 58 px). Every number asserted here is what the real client returned for
-//! the same script.
+//! the same script, unless a comment says it is a model's.
 use super::*;
 use serde_json::json;
 use std::{cell::RefCell, rc::Rc};
@@ -259,6 +259,17 @@ fn surface_and_ad_guis_size_their_canvas_from_the_part_face() {
         local s15 = surf(pa, {pps = 1.5})
         check("pps 1.5 reads", s15.PixelsPerStud, 1.5)
         geo("pps 1.5", s15, V(15, 9))
+        -- At most 10000; NaN is kept.
+        local big = surf(pa, {pps = math.huge})
+        check("pps huge reads", big.PixelsPerStud, 10000)
+        for _, c in {{20000, 10000}, {10000.5, 10000}, {1e9, 10000}, {9999.5, 9999.5}, {0.999, 1}} do
+            big.PixelsPerStud = c[1]
+            check("pps " .. c[1] .. " reads", big.PixelsPerStud, c[2])
+        end
+        big.PixelsPerStud = -math.huge
+        check("pps -huge reads", big.PixelsPerStud, 1)
+        big.PixelsPerStud = 0 / 0
+        assert(big.PixelsPerStud ~= big.PixelsPerStud, "pps nan reads " .. tostring(big.PixelsPerStud))
         -- A negative CanvasSize is kept, and so is the size it gives.
         local neg = surf(pa, {pps = false, canvas = V(-50, 0)})
         check("negative canvas reads", neg.CanvasSize, V(-50, 0))
@@ -384,6 +395,46 @@ fn scrolling_frames_size_the_canvas_from_their_parent_and_lay_children_on_it() {
     );
 }
 
+#[test]
+fn canvas_position_moves_the_canvas_of_frames_that_do_not_scroll_or_show() {
+    let (lua, _ctx, _sched) = real_window_world();
+    run(
+        &lua,
+        r#"
+        local V, O = Vector2.new, UDim2.fromOffset
+        local function sf(parent, enabled)
+            local s = Instance.new("ScrollingFrame")
+            s.Size = O(100, 50)
+            s.Position = O(10, 10)
+            s.CanvasSize = O(0, 500)
+            s.ScrollingEnabled = enabled
+            s.Parent = parent
+            local k = frame(s, O(20, 20), O(5, 150))
+            s.CanvasPosition = V(0, 100)
+            return s, k
+        end
+        local off, offKid = sf(sg, false)
+        check("disabled CanvasPosition", off.CanvasPosition, V(0, 100))
+        check("disabled kid", offKid.AbsolutePosition, V(15, 60))
+        local holder = Instance.new("ScreenGui")
+        holder.Parent = RS
+        local stored, storedKid = sf(holder, true)
+        check("in ReplicatedStorage CanvasPosition", stored.CanvasPosition, V(0, 100))
+        check("in ReplicatedStorage kid", storedKid.AbsolutePosition, V(15, 60))
+        local loose = sf(nil, true)
+        check("unparented CanvasPosition", loose.CanvasPosition, V(0, 100))
+        local on, onKid = sf(sg, true)
+        check("enabled CanvasPosition", on.CanvasPosition, V(0, 100))
+        check("enabled kid", onKid.AbsolutePosition, V(15, 60))
+        on.CanvasPosition = V(0, 1000)
+        check("past the end", on.CanvasPosition, V(0, 450))
+        off.ScrollingEnabled = true
+        check("enabled later CanvasPosition", off.CanvasPosition, V(0, 100))
+        check("enabled later kid", offKid.AbsolutePosition, V(15, 60))
+        "#,
+    );
+}
+
 fn with_text<R>(f: impl FnOnce() -> R) -> R {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("tests/fixtures");
     let text_ctx = crate::engine_text_measure::Context::new(Some(std::sync::Arc::new(
@@ -436,6 +487,63 @@ fn text_bounds_keep_the_lines_that_fit_and_ignore_the_size_sign() {
             text("nowrap -20x24", label(O(-20, 24), false, false, nil, 14), V(130, 14), false)
             text("nowrap 20x-24", label(O(20, -24), false, false, nil, 14), V(130, 14), false)
             text("nowrap 200x-24", label(O(200, -24), false, false, nil, 14), V(130, 14), true)
+            "#
+            ),
+        );
+    });
+}
+
+#[test]
+fn text_that_does_not_wrap_keeps_every_line_and_only_has_to_fit_across() {
+    with_text(|| {
+        let (lua, _ctx, _sched) = real_window_world();
+        run(
+            &lua,
+            &format!(
+                "{LABEL}{}",
+                r#"
+            local V, O = Vector2.new, UDim2.fromOffset
+            -- Three lines at 14 in SourceSans: a label that does not wrap
+            -- reads all of them however short it is, and fits when they fit
+            -- across; one that wraps keeps the lines that fit its height.
+            local function lines(name, size, wrapped, scaled, cls, body, rich)
+                local l = Instance.new(cls or "TextLabel")
+                l.Size = size
+                l.TextWrapped = wrapped
+                l.TextScaled = scaled
+                l.Font = Enum.Font.SourceSans
+                l.TextSize = 14
+                l.RichText = rich or false
+                l.Text = body or "Line one\nLine two\nLine three"
+                if l:IsA("TextBox") then
+                    l.MultiLine = true
+                    l.ClearTextOnFocus = false
+                end
+                l.Parent = sg
+                return l
+            end
+            text("200x20", lines("200x20", O(200, 20), false, false), V(50, 42), true)
+            text("200x40", lines("200x40", O(200, 40), false, false), V(50, 42), true)
+            text("200x0", lines("200x0", O(200, 0), false, false), V(50, 42), true)
+            text("40x20", lines("40x20", O(40, 20), false, false), V(50, 42), false)
+            text("-200x20", lines("-200x20", O(-200, 20), false, false), V(50, 42), true)
+            text("-40x20", lines("-40x20", O(-40, 20), false, false), V(50, 42), false)
+            text("wrapped 200x20", lines("wrapped", O(200, 20), true, false), V(50, 14), false)
+            text("TextBox 200x20", lines("box", O(200, 20), false, false, "TextBox"), V(50, 42), true)
+            text("TextButton 200x20", lines("button", O(200, 20), false, false, "TextButton"), V(50, 42), true)
+            text("TextScaled 200x20", lines("scaled", O(200, 20), false, true), V(50, 42), true)
+            text("wrapped TextBox 200x20", lines("wbox", O(200, 20), true, false, "TextBox"), V(50, 14), false)
+            text("wrapped TextBox 200x30", lines("wbox30", O(200, 30), true, false, "TextBox"), V(50, 28), false)
+            text("wrapped TextButton 200x20", lines("wbutton", O(200, 20), true, false, "TextButton"), V(50, 14), false)
+            -- One line: only the width decides, unless it wraps.
+            text("Hello 200x5", lines("h1", O(200, 5), false, false, nil, "Hello"), V(26, 14), true)
+            text("Hello 200x0", lines("h2", O(200, 0), false, false, nil, "Hello"), V(26, 14), true)
+            text("Hello 20x5", lines("h3", O(20, 5), false, false, nil, "Hello"), V(26, 14), false)
+            text("Hello wrapped 200x5", lines("h4", O(200, 5), true, false, nil, "Hello"), V(26, 14), false)
+            -- RichText keeps every line, wrapped or not, and fits both ways.
+            local bold = "<b>Line one</b>\nLine two\nLine three"
+            text("rich 200x20", lines("r1", O(200, 20), false, false, nil, bold, true), V(50, 42), false)
+            text("rich wrapped 200x20", lines("r2", O(200, 20), true, false, nil, bold, true), V(50, 42), false)
             "#
             ),
         );
@@ -519,9 +627,11 @@ fn text_chat_configurations_report_where_the_chat_lays_them_out() {
             geo(name .. " bar", cb, bar, barAt)
             geo(name .. " tabs", ct, tabs, tabsAt)
         end
-        -- Work at a Pizza Place: no channel tabs.
-        chat("pizza", V(400, 135.5), V(8, 12), V(384, 37), V(16, 147.5), V(0, 0), V(0, 0))
-        -- With the tabs (place 192800).
+        -- Work at a Pizza Place: the channel tabs show although
+        -- ChannelTabsConfiguration.Enabled is false (the universe has a chat
+        -- context), as in Brookhaven.
+        ct.Enabled = false
+        chat("pizza", V(400, 135.5), V(8, 52), V(384, 37), V(16, 187.5), V(400, 40), V(8, 4))
         ct.Enabled = true
         chat("tabs", V(400, 135.5), V(8, 52), V(384, 37), V(16, 187.5), V(400, 40), V(8, 4))
         cw.HorizontalAlignment = Enum.HorizontalAlignment.Right
@@ -535,16 +645,19 @@ fn text_chat_configurations_report_where_the_chat_lays_them_out() {
         check("vcenter", cb.AbsolutePosition, V(16, 350.75))
         cw.VerticalAlignment = Enum.VerticalAlignment.Top
         ct.Enabled = false
-        -- The frame is 0.4 x WidthScale of the CoreGui wide, at most 475.
+        -- The model's, below: after such changes a real client keeps the
+        -- window where it first laid it out. The frame is 0.4 x WidthScale of
+        -- the CoreGui wide, at most 475.
         cw.WidthScale = 0.5
-        chat("half width", V(200, 135.5), V(8, 12), V(184, 37), V(16, 147.5), V(0, 0), V(0, 0))
+        chat("half width", V(200, 135.5), V(8, 52), V(184, 37), V(16, 187.5), V(200, 40), V(8, 4))
         cw.WidthScale = 1.5
         check("capped width", cw.AbsoluteSize, V(475, 135.5))
         cw.WidthScale = 1
         cw.HeightScale = 3
         check("capped height", cw.AbsoluteSize, V(400, 275))
         cw.HeightScale = 1
-        -- A window that is off leaves the bar under the border.
+        -- A window that is off takes its tabs with it and leaves the bar
+        -- under the border.
         cw.Enabled = false
         chat("no window", V(0, 0), V(0, 0), V(384, 37), V(16, 12), V(0, 0), V(0, 0))
         cw.Enabled = true

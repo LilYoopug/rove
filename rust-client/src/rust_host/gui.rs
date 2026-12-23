@@ -1824,9 +1824,12 @@ fn is_text_object(ctx: &WorldRef, id: &str) -> bool {
 /// pixels). Text lays out in the rectangle the object covers, so a negative
 /// Size measures like the positive one (a -20x24 TextScaled label reads the
 /// same TextBounds as a 20x24 one on a real 0.751 client, 23 Dec 2026).
-/// `capped` keeps only the lines that fit that height, at least one, as
-/// TextBounds does ("Welcome to my house!" at 14 wrapped in 20x24 reads 20,
-/// 14); TextFits still measures every line.
+/// `capped` keeps only the lines of wrapped text that fit that height, at
+/// least one, as TextBounds does ("Welcome to my house!" at 14 wrapped in
+/// 20x24 reads 20, 14); TextFits still measures every line. Text that does
+/// not wrap, and RichText wrapped or not, keeps all its lines: "Line one\n
+/// Line two\nLine three" at 14 reads 50, 42 in a 200x20 label, a 200x0 one,
+/// a TextBox or a TextButton alike (real 0.751, 23 Dec 2026).
 ///
 /// TextScaled with TextWrapped takes the biggest whole size at which every
 /// word fits the width and the lines fit the height ("Welcome to my house!"
@@ -1865,7 +1868,8 @@ fn measured_text_box(
     } else {
         0.0
     };
-    let max_height = capped.then(|| available[1] / scale);
+    let rich = read_bool(ctx, id, "RichText", false);
+    let max_height = (capped && wrapped && !rich).then(|| available[1] / scale);
     let mut measured = if scaled {
         let (minimum, maximum) = text_size_constraint_bounds(ctx, id, true);
         let mut low = minimum.ceil() as u32;
@@ -1933,10 +1937,12 @@ fn text_fits(_: &mlua::Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Option<mlu
         return Ok(Some(mlua::Value::Boolean(false)));
     }
     let (bounds, available) = measured_text_box(ctx, id, false).map_err(err)?;
-    // TextScaled one-line text only has to fit across: 216, 24 bounds in a
-    // 300x10 label fit on a real 0.751 client (23 Dec 2026).
+    // Text that does not wrap only has to fit across: TextScaled text measured
+    // 216, 24 fits a 300x10 label, and three 14 px lines (50, 42) fit a 200x20
+    // or a 200x0 one on a real 0.751 client (23 Dec 2026). RichText has to fit
+    // both ways (those three lines in bold do not fit 200x20).
     let across_only =
-        read_bool(ctx, id, "TextScaled", false) && !read_bool(ctx, id, "TextWrapped", false);
+        !read_bool(ctx, id, "TextWrapped", false) && !read_bool(ctx, id, "RichText", false);
     Ok(Some(mlua::Value::Boolean(
         bounds[0] <= available[0] && (across_only || bounds[1] <= available[1]),
     )))
@@ -2174,11 +2180,13 @@ fn compute_box_uncached(
             if class_is(ctx, &p, "ScrollingFrame") {
                 let scale = pb.scale;
                 let extent = scroll_canvas_extent_scratch(ctx, &p, &p_shared, pb, scratch);
-                if read_bool(ctx, &p, "ScrollingEnabled", true) {
-                    if let Some(offset) = read_vec2(ctx, &p, "CanvasPosition") {
-                        pb.x -= (offset[0] * scale).clamp(0., (extent[0] - pb.w).max(0.));
-                        pb.y -= (offset[1] * scale).clamp(0., (extent[1] - pb.h).max(0.));
-                    }
+                // CanvasPosition moves the canvas whether or not the frame
+                // scrolls: CanvasPosition 0, 100 puts a child at y 150 at y 60
+                // in a frame at y 10 with ScrollingEnabled false too (real
+                // 0.751, 23 Dec 2026).
+                if let Some(offset) = read_vec2(ctx, &p, "CanvasPosition") {
+                    pb.x -= (offset[0] * scale).clamp(0., (extent[0] - pb.w).max(0.));
+                    pb.y -= (offset[1] * scale).clamp(0., (extent[1] - pb.h).max(0.));
                 }
                 // Children lay out on the canvas, AbsoluteCanvasSize: a {1,0},
                 // {1,0} child of a 100x50 frame whose canvas is 100x1084 reads
@@ -2379,11 +2387,9 @@ fn padded_container_area(
         let scale = area.scale;
         let extent =
             scroll_canvas_extent_scratch(ctx, container_id, container_shared, area, scratch);
-        if read_bool(ctx, container_id, "ScrollingEnabled", true) {
-            if let Some(offset) = read_vec2(ctx, container_id, "CanvasPosition") {
-                area.x -= (offset[0] * scale).clamp(0., (extent[0] - area.w).max(0.));
-                area.y -= (offset[1] * scale).clamp(0., (extent[1] - area.h).max(0.));
-            }
+        if let Some(offset) = read_vec2(ctx, container_id, "CanvasPosition") {
+            area.x -= (offset[0] * scale).clamp(0., (extent[0] - area.w).max(0.));
+            area.y -= (offset[1] * scale).clamp(0., (extent[1] - area.h).max(0.));
         }
         // Children lay out on the canvas (see `compute_box_uncached`).
         area.w = area.w.max(extent[0]);
@@ -6145,7 +6151,9 @@ fn set_canvas_position(
         return Err(err("CanvasPosition must be finite"));
     }
     let disp = DisplayInfo::from_world(&ctx.borrow());
-    let (b, canvas) = with_layout_scratch(|scratch| -> Result<(Box2, [f64; 2]), String> {
+    // Measured like AbsoluteCanvasSize: a frame in a ScreenGui kept in
+    // ReplicatedStorage clamps against its canvas too.
+    let (b, canvas) = read_pass(ctx, id, |scratch| -> Result<(Box2, [f64; 2]), String> {
         let b = box_for_scratch(ctx, id, disp, scratch, None, 0)?;
         if b.scale <= 0. {
             return Ok((b, [0., 0.]));
@@ -6155,7 +6163,16 @@ fn set_canvas_position(
         Ok((b, canvas))
     })
     .map_err(err)?;
-    if !read_bool(ctx, id, "ScrollingEnabled", true) || b.scale <= 0. {
+    // Roblox (checked, real 0.751, 23 Dec 2026): the write is kept on a frame
+    // that does not scroll (ScrollingEnabled false) and, as asked, on one that
+    // is not laid out at all (unparented): both read back 0, 100.
+    if b.scale <= 0. {
+        ctx.borrow_mut()
+            .nodes
+            .data_mut(id)
+            .ok_or_else(|| err("scroll target disappeared"))?
+            .local_overrides
+            .insert("CanvasPosition".into(), json!({"$vector2":requested}));
         return Ok(true);
     }
     let axes = {
@@ -6305,7 +6322,7 @@ const UNROOTED_LAYER_SIZE: [f64; 2] = [800., 600.];
 /// is, ReplicatedStorage or nowhere too), times PixelsPerStud: Front and Back
 /// are X by Y, Left and Right Z by Y, Top and Bottom Z by X (a 10x6x2 part at
 /// 50 reads 500x300, 100x300 and 100x500), each side at least 0.05 studs (a
-/// 0.001 stud part reads 2.5x2.5); PixelsPerStud is at least 1 (see
+/// 0.001 stud part reads 2.5x2.5); PixelsPerStud is 1 to 10000 (see
 /// `set_pixels_per_stud`). With no part (or an Adornee that is not a BasePart) it is
 /// 800x600 whatever the CanvasSize. An AdGui is always 50 pixels a stud
 /// (800x450 on a 16x9 part). FixedSize is the CanvasSize (800x600 unless set).
@@ -6318,7 +6335,7 @@ fn surface_canvas_size(ctx: &WorldRef, id: &str) -> [f64; 2] {
         None
     };
     if let Some(pps) = pixels_per_stud {
-        let pps = pps.max(MIN_PIXELS_PER_STUD);
+        let pps = pps.clamp(MIN_PIXELS_PER_STUD, MAX_PIXELS_PER_STUD);
         let Some([x, y, z]) = surface_part_size(ctx, id) else {
             return UNROOTED_LAYER_SIZE;
         };
@@ -6341,10 +6358,11 @@ fn surface_canvas_size(ctx: &WorldRef, id: &str) -> [f64; 2] {
 const AD_GUI_PIXELS_PER_STUD: f64 = 50.;
 const MIN_SURFACE_STUDS: f64 = 0.05;
 const MIN_PIXELS_PER_STUD: f64 = 1.;
+const MAX_PIXELS_PER_STUD: f64 = 10_000.;
 
-/// SurfaceGui.PixelsPerStud keeps at least 1: 0, -10, 0.5 and 0.01 all read
-/// back 1 (and lay a 10x6 face out 10x6), 1.5 stays 1.5 (real 0.751 client,
-/// 23 Dec 2026).
+/// SurfaceGui.PixelsPerStud keeps to 1..=10000: 0, -10, 0.5, 0.01 and
+/// -math.huge all read back 1 (and lay a 10x6 face out 10x6), 1.5 stays 1.5,
+/// math.huge reads 10000 and NaN stays NaN (real 0.751 client, 23 Dec 2026).
 fn set_pixels_per_stud(
     lua: &mlua::Lua,
     ctx: &WorldRef,
@@ -6359,8 +6377,17 @@ fn set_pixels_per_stud(
         mlua::Value::Number(n) => n,
         _ => return Ok(false),
     };
-    let pps = if requested >= MIN_PIXELS_PER_STUD { requested } else { MIN_PIXELS_PER_STUD };
-    world::set_property(lua, ctx, id, "PixelsPerStud", json!(pps))?;
+    // Comparisons, not `clamp`: NaN passes through as it does on Roblox.
+    let pps = if requested < MIN_PIXELS_PER_STUD {
+        MIN_PIXELS_PER_STUD
+    } else if requested > MAX_PIXELS_PER_STUD {
+        MAX_PIXELS_PER_STUD
+    } else {
+        requested
+    };
+    // Through the value encoder: a bare `json!` turns NaN into null.
+    let value = super::values::to_json(lua, &mlua::Value::Number(pps))?;
+    world::set_property(lua, ctx, id, "PixelsPerStud", value)?;
     Ok(true)
 }
 
@@ -6417,12 +6444,13 @@ fn absolute_value(
 /// AbsoluteSize and AbsolutePosition. Its frame takes {0.4 x WidthScale} of
 /// the CoreGui's width (at most 475) and {0.25 x HeightScale} of its height,
 /// 8 px in from the left and 4 down when aligned Top Left; in it stack the
-/// channel tabs (40 tall) when shown, an 8 px border, the window (at most
-/// 475x275) when enabled, then the input bar (37 tall, 8 px in on each side).
-/// In a 1000x600 window (CoreGui 1000x542) real 0.751 reads the window 400 by
-/// 135.5 at 8, 12 and the bar 384x37 at 16, 147.5 (Work at a Pizza Place),
-/// and with the tabs at 8, 4 the window at 8, 52 and the bar at y 187.5
-/// (place 192800); Center alignment drops the frame 36 px above the middle
+/// channel tabs (40 tall) and the window (at most 475x275) when it is
+/// enabled, with an 8 px border between, then the input bar (37 tall, 8 px
+/// in on each side).
+/// In a 1000x600 window (CoreGui 1000x542) real 0.751 reads the tabs 400x40
+/// at 8, 4, the window 400 by 135.5 at 8, 52 and the bar 384x37 at 16, 187.5
+/// (Work at a Pizza Place), or without the tabs the window at 8, 12 and the
+/// bar at 16, 147.5; Center alignment drops the frame 36 px above the middle
 /// (23 Dec 2026). A config that is not shown reads 0, 0, as on a real client.
 fn chat_config_box(ctx: &WorldRef, id: &str, display: DisplayInfo) -> Box2 {
     const MARGIN_X: f64 = 8.;
@@ -6467,7 +6495,6 @@ fn chat_config_box(ctx: &WorldRef, id: &str, display: DisplayInfo) -> Box2 {
         None => (1., 1., 1, 1, true),
     };
     let bar_on = config("ChatInputBarConfiguration").is_none_or(|b| read_bool(ctx, &b, "Enabled", true));
-    let tabs_on = config("ChannelTabsConfiguration").is_some_and(|t| read_bool(ctx, &t, "Enabled", false));
     let [w, h] = display.size.unwrap_or([0., 0.]);
     let insets = display.core_insets;
     let area = [(w - insets[0] - insets[2]).max(0.), (h - insets[1] - insets[3]).max(0.)];
@@ -6486,13 +6513,18 @@ fn chat_config_box(ctx: &WorldRef, id: &str, display: DisplayInfo) -> Box2 {
         _ => MARGIN_Y,
     };
     let rect = |x: f64, y: f64, w: f64, h: f64| Box2 { x, y, w, h, scale: 1., ..Box2::default() };
-    let tabs = tabs_on.then(|| rect(x, y, frame_w, TABS_HEIGHT));
-    if tabs_on {
+    // The channel tabs top the window. They show when ChannelTabsConfiguration
+    // is enabled or the universe has a chat context: on 23 Dec 2026 real 0.751
+    // showed them with Enabled false in Brookhaven and in four of five
+    // sessions of Work at a Pizza Place (HasAllocatedUniverseChatContext
+    // ("global") true); one early Pizza session had none. Rove reports
+    // PlatformIntegratedChat Enabled, so it lays them out as most real
+    // sessions do.
+    let tabs = window_on.then(|| rect(x, y, frame_w, TABS_HEIGHT));
+    if tabs.is_some() {
         y += TABS_HEIGHT;
     }
-    if tabs_on || window_on || bar_on {
-        y += BORDER;
-    }
+    y += BORDER;
     let window_box = window_on.then(|| rect(x, y, frame_w, frame_h.min(MAX_WINDOW_HEIGHT)));
     if let Some(b) = window_box {
         y += b.h;
