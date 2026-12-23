@@ -408,3 +408,25 @@ fn queued_in_ranges_answers_every_range() {
     assert_eq!(scheduler::queued_in_ranges(&lua, &ranges), vec![true; 5]);
     drop(held);
 }
+
+/// A later batch that re-sends an already applied prefix (the rocket's
+/// create among it) writes nothing: the hold stays.
+#[test]
+fn a_resent_stale_prefix_keeps_the_hold() {
+    let (lua, ctx, sched) = runtime(0);
+    lua.load(HANDLER).exec().unwrap();
+    let mut batch = rocket(11);
+    batch.push(fire(13));
+    batch.push(remove(14));
+    receive(&lua, &ctx, batch.clone());
+    assert_eq!(event_pins::held_count(&lua), 1);
+    batch.push(json!({"kind":"create","sequence":15,"node":{
+        "id":"other","class_name":"Part","name":"Other","parent":"ignore","properties":{}}}));
+    receive(&lua, &ctx, batch);
+    assert_eq!(event_pins::held_count(&lua), 1);
+    assert_eq!(rocket_parent(&lua), "Ray_Ignore");
+    frame(&lua, &ctx, &sched);
+    frame(&lua, &ctx, &sched);
+    assert_eq!(log(&lua), "speed:120,parent:Ray_Ignore,later:nil");
+    assert_eq!(rocket_parent(&lua), "nil");
+}

@@ -277,6 +277,11 @@ fn hold_removals(
     let mut out = Vec::with_capacity(actions.len());
     let mut changed = false;
     pinned_now.clear();
+    // For an Instance: the latest slot that it, or one of its ancestors, makes
+    // a removal inside it wait for (pinned now, its own removal waiting).
+    // Shared by the many removals of one torn-down model; reset when an event
+    // pins more.
+    let mut inside = HashMap::<String, Option<Slot>>::new();
     for (index, action) in actions.iter().enumerate() {
         if !fresh(action) {
             out.push(action.clone());
@@ -284,6 +289,7 @@ fn hold_removals(
         }
         if let Some(refs) = heard.get(&index) {
             pinned_now.extend(refs.iter().map(String::as_str));
+            inside.clear();
         }
         if !is_removal(action) {
             out.push(action.clone());
@@ -296,18 +302,28 @@ fn hold_removals(
         for id in removal_roots(action) {
             let mut slot = None;
             if applies(index, id) {
-                slot = own.get(id).copied();
-                // Inside a pinned Instance whose own removal waits.
+                // Up to the first ancestor already known, then back down.
+                let mut chain = Vec::new();
+                let mut above = None;
                 let mut current = parent(id);
                 for _ in 0..MAX_DEPTH {
                     let Some(ancestor) = current else { break };
+                    if let Some(&known) = inside.get(&ancestor) {
+                        above = known;
+                        break;
+                    }
+                    current = parent(&ancestor);
+                    chain.push(ancestor);
+                }
+                for ancestor in chain.into_iter().rev() {
                     if pinned_now.contains(ancestor.as_str()) || pinned_by.contains_key(&ancestor) {
                         let waits = own.get(ancestor.as_str()).copied()
                             .or_else(|| held_by.get(&ancestor).map(|&hold| Slot::Earlier(hold)));
-                        slot = slot.max(waits);
+                        above = above.max(waits);
                     }
-                    current = parent(&ancestor);
+                    inside.insert(ancestor, above);
                 }
+                slot = own.get(id).copied().max(above);
             }
             let removal = (sequence, action_kind.to_owned(), id.to_owned());
             match slot {
@@ -391,7 +407,10 @@ fn release(lua: &Lua, ctx: &WorldRef, incoming: Option<&[Json]>) -> mlua::Result
     if pins.borrow().holds.is_empty() {
         return Ok(());
     }
+    // What the incoming batch writes; a re-sent stale prefix writes nothing.
+    let previous = ctx.borrow().sequence;
     let touched_ids: HashSet<&str> = incoming.into_iter().flatten()
+        .filter(|a| a.get("sequence").and_then(Json::as_u64).is_some_and(|s| s > previous))
         .filter(|a| kind(a) != Some("event") && !is_removal(a))
         .filter_map(touched)
         .collect();
