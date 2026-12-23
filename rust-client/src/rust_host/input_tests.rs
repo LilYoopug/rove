@@ -1026,17 +1026,9 @@ fn vr_service_uses_local_capability_without_filling_unknown_properties() -> mlua
     input::update_capabilities(&lua, &json!({"VREnabled":true}))?;
     assert!(lua.load("return vr.VREnabled").eval::<bool>()?);
 
-    // Only the local VREnabled capability is modeled. An omitted hidden
-    // property remains unknown in this partial snapshot.
-    let error = lua
-        .load("return vr.VRDeviceAvailable")
-        .eval::<Value>()
-        .unwrap_err()
-        .to_string();
-    assert!(
-        error.contains("property 'VRDeviceAvailable' unavailable in snapshot"),
-        "{error}"
-    );
+    // Only the local VREnabled capability is modeled. An omitted property
+    // reads its default, as on a real client (which never fails the read).
+    assert!(!lua.load("return vr.VRDeviceAvailable").eval::<bool>()?);
     Ok(())
 }
 

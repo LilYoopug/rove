@@ -1456,7 +1456,7 @@ fn derive_message_properties(
     let mut properties = Map::new();
     for key in ["FontFace", "TextColor3", "TextSize", "TextStrokeColor3", "TextStrokeTransparency"] {
         let value = world::get_property(ctx, window, key).or_else(|err| {
-            if err.to_string().contains("unavailable in snapshot") {
+            if world::unavailable_in_snapshot(&err) {
                 super::reflection::missing_property_value(ctx, window, key).ok_or(err)
             } else {
                 Err(err)

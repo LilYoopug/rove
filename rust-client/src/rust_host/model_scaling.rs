@@ -263,9 +263,9 @@ fn scale(ctx: &WorldRef, id: &str) -> mlua::Result<f64> {
             .as_f64()
             .filter(|v| v.is_finite() && *v > 0.)
             .ok_or_else(|| err("Model canonical scale is unavailable or invalid")),
-        Err(_) if world::received_creation_complete(ctx, id) => Ok(1.),
-        Err(_) if ctx.borrow().nodes.server_owned(id) == Some(false) => Ok(1.),
-        Err(_) => Err(err("Model canonical scale is unavailable in snapshot")),
+        // Every Model has a scale: 1 until one is set. A record still arriving
+        // has not reported another one, and a real client answers 1 for it too.
+        Err(_) => Ok(1.),
     }
 }
 

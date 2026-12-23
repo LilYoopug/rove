@@ -6385,6 +6385,35 @@ pub(super) fn missing_member_speed(ctx: &WorldRef, id: &str, key: &str) -> Optio
     world::get_property_from_world(&ctx.borrow(), &root, key).ok()
 }
 
+/// A part's assembly motion when nothing holds a value for it: a received
+/// part the server sent no motion for, a clone of one, a part made here and
+/// never moved. A real 0.751 client always answers: the part moves with its
+/// assembly's root, and a part nothing has moved is at rest (0, 0, 0).
+pub(crate) fn unreported_motion(ctx: &WorldRef, id: &str, key: &str) -> Option<Json> {
+    if !matches!(key, "AssemblyLinearVelocity" | "AssemblyAngularVelocity")
+        || !world::is_a(ctx, id, "BasePart")
+    {
+        return None;
+    }
+    if let Some(value) = missing_member_speed(ctx, id, key) {
+        return Some(value);
+    }
+    // A received legacy report (or a clone's copy of one) is the same motion.
+    let legacy = if key == "AssemblyLinearVelocity" { "Velocity" } else { "RotVelocity" };
+    if let Ok(value) = world::get_property_from_world(&ctx.borrow(), id, legacy) {
+        return Some(value);
+    }
+    let root = mass_assembly_members(ctx, id)
+        .ok()
+        .filter(|members| !members.is_empty())
+        .and_then(|members| mass_assembly_root(ctx, &members, id).ok())
+        .filter(|root| root != id);
+    if let Some(value) = root.and_then(|root| world::get_property_from_world(&ctx.borrow(), &root, key).ok()) {
+        return Some(value);
+    }
+    Some(json!({"$vector3":[0.0, 0.0, 0.0]}))
+}
+
 pub(crate) type RootScore = (bool, bool, i64, f64);
 
 /// The ranking is local to one part. Membership and world-order tie

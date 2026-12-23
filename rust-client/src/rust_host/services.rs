@@ -1420,14 +1420,11 @@ fn stats_item_method(
             let value = if let Some(value) = measured_rtt {
                 format!("{value:.3} ms")
             } else {
-                world::get_property(ctx, id, "ValueString")?
-                    .as_str()
-                    .map(ToOwned::to_owned)
-                    .ok_or_else(|| {
-                        mlua::Error::RuntimeError(
-                            "StatsItem value string is unavailable in snapshot".into(),
-                        )
-                    })?
+                // An item that has reported nothing yet reads empty.
+                world::get_property(ctx, id, "ValueString")
+                    .ok()
+                    .and_then(|value| value.as_str().map(ToOwned::to_owned))
+                    .unwrap_or_default()
             };
             out.push_back(Value::String(lua.create_string(value)?));
         }

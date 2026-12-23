@@ -339,6 +339,8 @@ mod signals_tests;
 #[cfg(test)]
 mod immediate_signals_tests;
 #[cfg(test)]
+mod snapshot_reads_tests;
+#[cfg(test)]
 mod removal_view_tests;
 #[cfg(test)]
 mod receipt_frame_order_tests;

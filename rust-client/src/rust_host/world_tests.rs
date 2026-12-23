@@ -2895,7 +2895,8 @@ fn completed_received_models_get_private_initial_scale_one() -> mlua::Result<()>
             assert(workspace.Explicit:GetScale() == 2.5)
             assert(not pcall(function() return workspace.Model.Scale end))
             assert(not pcall(function() workspace.Model.Scale = 2 end))
-            assert(not pcall(function() return workspace.Partial:GetScale() end))
+            -- A model still arriving has reported no other scale (a real client never fails it).
+            assert(workspace.Partial:GetScale() == 1)
         "#).exec()?;
         assert_eq!(get_property(&world, "part", "Size").unwrap(), before_size);
         assert_eq!(
@@ -3102,7 +3103,8 @@ fn early_attributes_are_visible_to_child_added_without_claiming_a_complete_map()
     lua.load(r#"
         workspace.Part.ChildAdded:Connect(function(item)
             observed = item:GetAttribute("Score")
-            assert(not pcall(function() return item:GetAttributes() end))
+            -- What has arrived, never an error (a real client always answers).
+            assert(item:GetAttributes().Score == observed)
         end)
     "#).exec()?;
     let apply = |sequence, actions| super::world::apply_delta_with_lua(&lua, &ctx,

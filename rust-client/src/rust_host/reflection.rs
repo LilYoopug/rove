@@ -760,6 +760,8 @@ fn neutral_value(property: &Property) -> Option<Json> {
         "Vector3" => json!({"$vector3":[0.0, 0.0, 0.0]}),
         "Vector2" => json!({"$vector2":[0.0, 0.0]}),
         "Color3" => json!({"$color3":[0.0, 0.0, 0.0]}),
+        // BrickColor.new()'s colour, Medium stone grey.
+        "BrickColor" => json!({"$brickcolor":194}),
         "NumberRange" => json!({"$number_range":[0.0, 0.0]}),
         "UDim" => json!({"$udim":[0.0, 0]}),
         "UDim2" => json!({"$udim2":[{"$udim":[0.0, 0]}, {"$udim":[0.0, 0]}]}),
@@ -1167,7 +1169,7 @@ pub(super) fn member_fallback(
     original: mlua::Error,
 ) -> mlua::Result<Value> {
     // Only "the world has no value" is answered here; a refused read stays refused.
-    if !original.to_string().contains("unavailable in snapshot") {
+    if !world::unavailable_in_snapshot(&original) {
         return Err(original);
     }
     let Some(class_name) = ctx.borrow().nodes.class_name(id).map(str::to_owned) else {
@@ -1211,10 +1213,42 @@ pub(super) fn member_fallback(
     if declared.type_name == "SecurityCapabilities" {
         return empty_capabilities(lua);
     }
-    match missing_property_value(ctx, id, key) {
+    match unheld_property_value(ctx, id, key) {
         Some(value) => world::value_from_json(lua, ctx, &value),
         None => Err(original),
     }
+}
+
+/// What a script reads for a scriptable property of a live instance Rove holds no
+/// value for. A real 0.751 client never fails such a read (every property of a live
+/// instance has a value): the default of an instance that holds all it was sent,
+/// else the class default as the best answer there is (for one still arriving, a
+/// value that exists only while a session runs, state the client works out itself),
+/// else the empty value of its type. A BrickColor view reads as its colour.
+pub(super) fn unheld_property_value(ctx: &WorldRef, id: &str, key: &str) -> Option<Json> {
+    let class_name = ctx.borrow().nodes.class_name(id)?.to_owned();
+    let (_, declared) = property(&class_name, key)?;
+    if !declared.scriptable() {
+        return None;
+    }
+    if let Some(twin) = brick_color_twin(&class_name, key) {
+        let color = world::get_property(ctx, id, twin)
+            .ok()
+            .or_else(|| unheld_property_value(ctx, id, twin))?;
+        return super::sequences::closest_brick_json(&color).ok();
+    }
+    missing_property_value(ctx, id, key)
+        .or_else(|| world::constructor_default(&class_name, key).ok().map(|(value, _)| value))
+        .or_else(|| unknown_value(&class_name, key, &declared))
+}
+
+/// The class default of a property, else the empty value of its type.
+fn unknown_value(class_name: &str, key: &str, property: &Property) -> Option<Json> {
+    property
+        .default_value()
+        .or_else(|| inherited_default(owner_of(class_name, key)?, key))
+        .or_else(|| empty_value(property))
+        .or_else(|| neutral_value(property))
 }
 
 /// Stand-ins by "class\0member", so repeated lookups return the same function.
@@ -1688,4 +1722,25 @@ mod tests {
             assert_eq!(empty(class, key), None, "{class}.{key}");
         }
     }
+}
+
+/// Creatable, non-service classes and every property a game script may read on
+/// each (inherited ones included), for read sweeps in tests.
+#[cfg(test)]
+pub(super) fn scriptable_properties_by_class() -> Vec<(&'static str, Vec<&'static str>)> {
+    classes()
+        .iter()
+        .filter(|class| class.creatable() && !class.is_service())
+        .map(|class| {
+            let mut names: Vec<&'static str> = lineage(class.name)
+                .flat_map(|c| c.properties().collect::<Vec<_>>())
+                // What a game script may read: no capability needed.
+                .filter(|p| p.scriptable() && !p.write_only() && level_capability(p.read).is_none())
+                .map(|p| p.name)
+                .collect();
+            names.sort_unstable();
+            names.dedup();
+            (class.name, names)
+        })
+        .collect()
 }

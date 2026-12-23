@@ -125,8 +125,8 @@ fn impulse_inertia(
 fn received_motion(ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<serde_json::Value> {
     match world::get_property(ctx, id, key) {
         Ok(value) => Ok(value),
-        Err(error) if error.to_string().contains("unavailable in snapshot") => Ok(
-            super::missing_member_speed(ctx, id, key)
+        Err(error) if world::unavailable_in_snapshot(&error) => Ok(
+            super::unreported_motion(ctx, id, key)
                 .unwrap_or_else(|| serde_json::json!({"$vector3":[0, 0, 0]})),
         ),
         Err(error) => Err(error),

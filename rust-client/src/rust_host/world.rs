@@ -5518,12 +5518,21 @@ fn encode_instance_handle(data: &AnyUserData) -> mlua::Result<Option<Json>> {
 
 pub fn get_property(ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Json> {
     let result = get_property_from_world(&ctx.borrow(), id, key);
-    if result.is_err() && matches!(key, "AssemblyLinearVelocity" | "AssemblyAngularVelocity") {
-        if let Some(value) = super::geometry::missing_member_speed(ctx, id, key) {
-            return Ok(value);
+    if let Err(error) = &result {
+        if unavailable_in_snapshot(error) {
+            if let Some(value) = super::geometry::unreported_motion(ctx, id, key) {
+                return Ok(value);
+            }
         }
     }
     result
+}
+
+/// Rove's marker for "this world holds no value for the name" (as opposed to a
+/// refused read or a bad argument). Never what a script should finally see: a
+/// declared property answers its default, an unknown name Roblox's own message.
+pub(crate) fn unavailable_in_snapshot(error: &mlua::Error) -> bool {
+    error.to_string().contains("unavailable in snapshot")
 }
 
 pub(super) fn face_channel(key: &str) -> bool {
@@ -6823,36 +6832,24 @@ pub(crate) fn instance_new_default(class: &str, key: &str) -> Option<Json> {
 
 /// Last resort when a script reads a property Rove has no value for: an
 /// object the script created itself answers Roblox's default instead of an
-/// error. Rove's own default logic has already run by this point; a missing
-/// value on a server object still errors, since the server didn't send it.
+/// error. Rove's own default logic has already run by this point. A server
+/// object still arriving is left to `reflection::member_fallback`, which answers
+/// the class default for a declared property (a real client never fails it).
 fn default_for_unavailable(ctx: &WorldRef, id: &str, key: &str, error: &mlua::Error) -> Option<Json> {
-    if !error.to_string().contains("unavailable in snapshot") {
+    if !unavailable_in_snapshot(error) {
         return None;
     }
-    if matches!(key, "AssemblyLinearVelocity" | "AssemblyAngularVelocity") {
-        if let Some(value) = super::geometry::missing_member_speed(ctx, id, key) {
-            return Some(value);
-        }
+    if let Some(value) = super::geometry::unreported_motion(ctx, id, key) {
+        return Some(value);
     }
     // Motion reaches a client through physics replication, not as properties: a
     // received part the server never sent motion for (anchored, or at rest since it
     // streamed in, which is most of a map) is still, and Roblox reads zero. Live
     // places sent ~97% of their parts this way, and every velocity read errored.
-    if matches!(key, "AssemblyLinearVelocity" | "AssemblyAngularVelocity" | "Velocity" | "RotVelocity")
-        && is_a(ctx, id, "BasePart")
-        && ctx.borrow().nodes.server_owned(id) == Some(true)
-    {
-        let alias = match key {
-            "AssemblyLinearVelocity" => "Velocity",
-            "AssemblyAngularVelocity" => "RotVelocity",
-            "Velocity" => "AssemblyLinearVelocity",
-            _ => "AssemblyAngularVelocity",
-        };
-        let world = ctx.borrow();
-        return Some(
-            get_property_from_world(&world, id, alias)
-                .unwrap_or_else(|_| json!({"$vector3":[0, 0, 0]})),
-        );
+    // The legacy names read the assembly motion `unreported_motion` resolves.
+    if matches!(key, "Velocity" | "RotVelocity") && is_a(ctx, id, "BasePart") {
+        let assembly = if key == "Velocity" { "AssemblyLinearVelocity" } else { "AssemblyAngularVelocity" };
+        return Some(get_property(ctx, id, assembly).unwrap_or_else(|_| json!({"$vector3":[0, 0, 0]})));
     }
     // A server leaves a property out when it has the class default, so on an instance
     // received in full a missing property reads as that default, as on one made here.
@@ -11731,9 +11728,20 @@ impl UserData for InstanceHandle {
                     getters,
                     keyed_getters,
                 } => {
+                    // A getter that works a value out from properties the world does
+                    // not hold yet answers what a missing property would.
+                    let held = |result: mlua::Result<Option<Value>>| match result {
+                        Err(error) if unavailable_in_snapshot(&error) => {
+                            match super::reflection::unheld_property_value(&ctx, &this.id, key) {
+                                Some(json) => value_from_json(lua, &ctx, &json).map(Some),
+                                None => Err(error),
+                            }
+                        }
+                        other => other,
+                    };
                     if let Some(getters) = getters {
                         for &getter in getters.as_slice() {
-                            if let Some(v) = getter(lua, &ctx, &this.id)? {
+                            if let Some(v) = held(getter(lua, &ctx, &this.id))? {
                                 return Ok(v);
                             }
                         }
@@ -11745,7 +11753,7 @@ impl UserData for InstanceHandle {
                             }) {
                                 continue;
                             }
-                            if let Some(v) = (hook.getter)(lua, &ctx, &this.id, key)? {
+                            if let Some(v) = held((hook.getter)(lua, &ctx, &this.id, key))? {
                                 return Ok(v);
                             }
                         }
@@ -12380,29 +12388,20 @@ impl UserData for InstanceHandle {
         methods.add_method("GetAttribute", |lua, this, name: RString| {
             let name = name.text(lua, 1)?;
             let ctx = this.ctx()?;
-            let (value, known, class_name, tolerate_unknown_sets) = {
+            let value = {
                 let world = ctx.borrow();
                 let entry = world.nodes.entry(&this.id).ok_or_else(|| {
                     mlua::Error::RuntimeError("instance is not in this world".into())
                 })?;
-                (
-                    entry.attribute(&name),
-                    entry.attributes_known(),
-                    interned_or_owned_class(entry.class_name()),
-                    world.tolerate_unknown_sets,
-                )
+                entry.attribute(&name)
             };
             if let Some(value) = value {
                 return value_from_json(lua, &ctx, &value);
             }
             // Roblox (checked): a `$Attribute<name>` value object a game made
-            // is just a child; GetAttribute never reads it.
-            if !known && !tolerate_unknown_sets {
-                return Err(mlua::Error::RuntimeError(format!(
-                    "attributes unavailable in snapshot for {}",
-                    class_name
-                )));
-            }
+            // is just a child; GetAttribute never reads it. An instance whose
+            // attributes have not arrived has none yet: a real client never
+            // fails the read, it answers nil.
             Ok(Value::Nil)
         });
         methods.add_method("GetPropertyChangedSignal", |lua, this, property: RString| {
@@ -12441,12 +12440,8 @@ impl UserData for InstanceHandle {
                 let entry = world.nodes.entry(&this.id).ok_or_else(|| {
                     mlua::Error::RuntimeError("instance is not in this world".into())
                 })?;
-                if !entry.attributes_known() {
-                    let class_name = interned_or_owned_class(entry.class_name());
-                    return Err(mlua::Error::RuntimeError(format!(
-                        "attributes unavailable in snapshot for {class_name}"
-                    )));
-                }
+                // A map still arriving answers what has arrived, as GetAttribute does:
+                // a real client never fails the call.
                 if let Some(node) = entry.full_node() {
                     node.attributes.clone()
                 } else if let Some(data) = entry.overlay_data() {

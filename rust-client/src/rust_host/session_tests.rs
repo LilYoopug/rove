@@ -1598,7 +1598,7 @@ fn received_archivable_alias_tracks_server_changes_in_shared_and_eager_worlds() 
         let mut session=Session::new();
         session.request_value_with_world(&json!({"op":"init","memory_mb":32,"snapshot":store.to_snapshot()}),shared.then_some(&view)).unwrap();
         let initial=command(&mut session,json!({"op":"execute","source":
-            format!("p=game.Display;assert(p.Archivable and p.archivable);assert(p.TouchInterest.Archivable == true);assert(p.Transparency=={});assert(not pcall(function() return game.Unknown.Archivable end));assert(not pcall(function() return game.Unknown.Transparency end)); changes=0;p:GetPropertyChangedSignal('Archivable'):Connect(function() changes+=1 end)", if omitted {0.0} else {0.4})}));
+            format!("p=game.Display;assert(p.Archivable and p.archivable);assert(p.TouchInterest.Archivable == true);assert(p.Transparency=={});assert(game.Unknown.Archivable == true);assert(game.Unknown.Transparency == 0); changes=0;p:GetPropertyChangedSignal('Archivable'):Connect(function() changes+=1 end)", if omitted {0.0} else {0.4})}));
         assert_eq!(initial["ok"],true,"{initial}");
         for sequence in 2..=5 {
             if sequence==3 {

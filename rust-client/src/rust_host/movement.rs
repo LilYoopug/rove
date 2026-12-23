@@ -1167,10 +1167,7 @@ fn set_anchored(lua: &Lua, ctx: &WorldRef, id: &str, value: Value) -> mlua::Resu
     if !matches!(value, Value::Boolean(_)) {
         return Err(err("Anchored must be a boolean"));
     }
-    let previous = property(ctx, id, "Anchored")?;
-    if previous.as_bool().is_none() {
-        return Err(err("Anchored state is unavailable in snapshot"));
-    }
+    // A part still arriving may hold no Anchored yet; the write still sets it.
     world::set_property(lua, ctx, id, "Anchored", values::to_json(lua, &value)?)?;
     Ok(true)
 }
