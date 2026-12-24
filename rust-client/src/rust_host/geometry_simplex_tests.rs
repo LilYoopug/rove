@@ -123,7 +123,7 @@ fn simplices(rng: &mut Rng) -> CastSimplex {
     let scale = match rng.next() % 9 {
         0 => 1e-9,
         1 => 1e-3,
-        2 | 3 | 4 => 1.,
+        2..=4 => 1.,
         5 => 1e3,
         6 => 1e9,
         7 => 1e-150,
@@ -177,8 +177,8 @@ fn simplices(rng: &mut Rng) -> CastSimplex {
                 v.delta = v.delta.map(|x| (x / scale * 8.).round() * scale / 8.);
             }
         }
-        9 if rng.next() % 50 == 0 => vertices[0].delta[1] = f64::INFINITY,
-        10 if rng.next() % 50 == 0 => vertices[count - 1].delta[2] = f64::NAN,
+        9 if rng.next().is_multiple_of(50) => vertices[0].delta[1] = f64::INFINITY,
+        10 if rng.next().is_multiple_of(50) => vertices[count - 1].delta[2] = f64::NAN,
         _ => {}
     }
     CastSimplex { vertices, count }
