@@ -2339,15 +2339,27 @@ pub(super) use locale_data::{host_locale, locale_property};
 /// Context, Example, Values}): what SetEntries stored, else the server's
 /// `Contents` JSON (lower-case keys).
 fn localization_entries(ctx: &WorldRef, id: &str) -> Vec<Json> {
-    localization_rows(ctx, id).to_vec()
+    // The stored list is already this caller's copy: no second one.
+    script_entries(ctx, id).unwrap_or_else(|| contents_rows(ctx, id).to_vec())
 }
 
 /// `localization_entries` for a reader: the decoded rows of a table's
 /// Contents are shared, not built again for every lookup.
 fn localization_rows(ctx: &WorldRef, id: &str) -> Rc<[Json]> {
-    if let Some(Json::Array(list)) = world::stored_property(ctx, id, "__LocalizationEntries") {
-        return list.into();
+    script_entries(ctx, id).map_or_else(|| contents_rows(ctx, id), Rc::from)
+}
+
+/// What SetEntries or an entry edit stored on the table, which comes before
+/// the received `Contents`.
+fn script_entries(ctx: &WorldRef, id: &str) -> Option<Vec<Json>> {
+    match world::stored_property(ctx, id, "__LocalizationEntries") {
+        Some(Json::Array(list)) => Some(list),
+        _ => None,
     }
+}
+
+/// The rows of a table's `Contents` text.
+fn contents_rows(ctx: &WorldRef, id: &str) -> Rc<[Json]> {
     if let Some(rows) = unchanged_contents_rows(ctx, id) {
         // Every test that reads a table checks the remembered rows against
         // its current Contents (not counted in the read and decode hooks).
