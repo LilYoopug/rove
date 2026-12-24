@@ -355,7 +355,7 @@ fn a_receipt_that_queues_nothing_moves_nothing() {
 fn receive_with_pins(lua: &Lua, ctx: &WorldRef, actions: Vec<Json>) {
     let sequence = actions.iter().filter_map(|a| a["sequence"].as_u64()).max().unwrap();
     let delta = json!({"version":1,"delta":true,"sequence":sequence,"actions":actions});
-    let (held, ticket) = event_pins::before_receive(lua, ctx, &delta).unwrap();
+    let (held, ticket) = event_pins::before_receive(lua, ctx, &delta, None).unwrap();
     let delta = held.as_ref().unwrap_or(&delta);
     let previous = ctx.borrow().sequence;
     world::apply_delta_with_lua(lua, ctx, delta, None).unwrap();
