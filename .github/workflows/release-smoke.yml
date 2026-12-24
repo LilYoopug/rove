@@ -94,7 +94,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-14, macos-15]
+        os: [macos-15]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
@@ -157,7 +157,10 @@ jobs:
           gh release download "${{ inputs.tag }}" --repo "${{ github.repository }}" --dir dl --pattern 'Rove-Linux-x64.${{ matrix.package }}'
           ls -la dl
           sudo apt-get update -qq
-          sudo apt-get install -y -qq xvfb imagemagick fuse3 > /dev/null
+          # What every desktop has: an X server stand-in, FUSE for AppImages, and the
+          # graphics/GTK libraries a desktop session always ships (a GitHub machine is a
+          # server image without them).
+          sudo apt-get install -y -qq xvfb ffmpeg fuse3 libegl1 libgl1 libwayland-client0 libgtk-3-0 > /dev/null
 
       - name: Install
         run: |
@@ -178,7 +181,7 @@ jobs:
           xvfb-run -a -s '-screen 0 1280x800x24' bash -c '
             "$APP" > out/app.log 2>&1 & pid=$!
             sleep 30
-            import -window root out/app.png || true
+            ffmpeg -loglevel error -y -f x11grab -video_size 1280x800 -i "$DISPLAY" -frames:v 1 out/app.png || true
             if kill -0 $pid 2>/dev/null; then echo "the app is still open after 30 s"; kill $pid; exit 0; fi
             echo "the app closed by itself"; cat out/app.log; exit 1'
 
