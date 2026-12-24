@@ -524,6 +524,8 @@ pub struct World {
     pub(super) recorded_frames: HashMap<String, Vec<(f64, String)>>,
     pub(super) visuals: super::visual_effects::Preview,
     pub(super) scrolling: super::gui::momentum::State,
+    /// What GUI objects keep from earlier layouts (see `gui_layout_memory`).
+    pub(super) gui_memory: super::gui::layout_memory::State,
     pub(super) pointer: super::gui::interaction::Pointer,
     pub(super) fingers: super::playback::finger_controls::State,
     pub(super) animated_frames: HashMap<String, String>,
@@ -856,6 +858,7 @@ impl World {
         if gone.is_empty() {
             return 0;
         }
+        self.gui_memory.forget(gone.iter().copied());
         super::clone_cache::note_forgotten(gone.len());
         let gone: std::collections::HashSet<&str, foldhash::fast::RandomState> =
             gone.into_iter().collect();
@@ -948,6 +951,7 @@ impl World {
             recorded_frames: Default::default(),
             visuals: self.visuals.clone(),
             scrolling: Default::default(),
+            gui_memory: self.gui_memory.clone(),
             pointer: Default::default(),
             fingers: self.fingers.clone(),
             animated_frames: self.animated_frames.clone(),
@@ -1454,6 +1458,7 @@ impl World {
             recorded_frames: Default::default(),
             visuals: Default::default(),
             scrolling: Default::default(),
+            gui_memory: Default::default(),
             pointer: Default::default(),
             fingers: Default::default(),
             animated_frames: Default::default(),
@@ -2896,6 +2901,10 @@ impl World {
                             return Err("destroy subtree limit exceeded".into());
                         }
                     }
+                    super::gui::layout_memory::before_removal(
+                        self,
+                        selected.iter().map(String::as_str),
+                    );
                     for id in selected {
                         remember_node(&self.nodes, before_nodes, &id);
                         if let Some(parent) = self.nodes.parent(&id).flatten() {
@@ -7794,7 +7803,16 @@ pub fn set_property(
             super::humanoid_health::neck_before(lua, ctx, id, key == "Parent"),
         _ => None,
     };
+    let gui_leaving = if key == "Parent" {
+        super::gui::layout_memory::before_parent_change(ctx, id, ref_id(&value).as_deref())
+    } else {
+        super::gui::layout_memory::before_write(ctx, id, key, &value);
+        None
+    };
     set_property_value(lua, ctx, id, key, value)?;
+    if let Some(leaving) = gui_leaving {
+        super::gui::layout_memory::after_parent_change(ctx, id, leaving);
+    }
     if key == "Enabled" && matches!(ctx.borrow().nodes.class_name(id), Some("InputAction" | "InputContext")) {
         super::input_actions::reset_disabled(lua,ctx,id)?;
     }
@@ -8582,6 +8600,11 @@ pub(crate) fn last_ordered_id_in(ctx: &WorldRef, ids: &std::collections::HashSet
         .filter_map(|id| cache.first.get(*id).map(|&position| (position, *id)))
         .max()
         .map(|(_, id)| id.to_owned())
+}
+
+/// Where `id` stands in world order (the order instances joined the world).
+pub(crate) fn order_position(world: &World, id: &str) -> Option<u32> {
+    order_positions(world).first.get(id).copied()
 }
 
 fn order_positions(world: &World) -> std::cell::RefMut<'_, OrderPositions> {
@@ -10662,6 +10685,10 @@ pub(super) fn destroy_with_journal(lua: &Lua, ctx: &WorldRef, root_id: &str, jou
         }
     }
     super::custom_events::destroying(lua, ctx, &seen)?;
+    super::gui::layout_memory::before_removal(
+        &mut ctx.borrow_mut(),
+        selected.iter().map(String::as_str),
+    );
     let wiring = super::audio_wiring::before_destroy(lua, ctx, &selected);
     let seats = super::seats::before_destroy(lua, ctx, &selected);
     let actor_internal_revision = journal && uses_actor_namespace(ctx);

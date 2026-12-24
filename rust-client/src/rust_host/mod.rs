@@ -371,6 +371,10 @@ mod bindable_lifecycle_tests;
 #[cfg(test)]
 mod non_finite_writes_tests;
 #[cfg(test)]
+mod gui_layout_memory_tests;
+#[cfg(test)]
+mod gui_layout_rules_tests;
+#[cfg(test)]
 mod event_pins_session_tests;
 #[cfg(test)]
 mod event_pins_tag_tests;

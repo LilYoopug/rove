@@ -12407,6 +12407,10 @@ mod frame_budget_tests;
 mod root_count_tests;
 
 #[cfg(test)]
+#[path = "physics_touch_removed_tests.rs"]
+mod touch_removed_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::rust_host::{frame_phases, scheduler};

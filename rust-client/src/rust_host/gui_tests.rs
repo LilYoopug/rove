@@ -2723,11 +2723,12 @@ fn off_screen_gui_is_measured_like_the_real_client() {
     .unwrap();
 }
 
-// Only GUI that hangs off the DataModel goes through the measuring pass: a
-// tree built outside it (an unparented ScreenGui or Folder) keeps the display
-// fallback, so a full-size child still matches its ScreenGui.
+// GUI built outside the DataModel is laid out too: a full-size child matches
+// its unparented ScreenGui (800x600), and a frame in a loose Folder has no
+// layer to take a scale of (real 0.751 client, 24 Dec 2026, probes gui1 and
+// gui2; see `gui_layout_memory_tests`).
 #[test]
-fn gui_built_outside_the_data_model_keeps_the_display_fallback() {
+fn gui_built_outside_the_data_model_is_laid_out_against_what_holds_it() {
     let (lua, _ctx, _sched) = setup_lua_gui_world();
     lua.load(
         r#"
@@ -2736,10 +2737,12 @@ fn gui_built_outside_the_data_model_keeps_the_display_fallback() {
         fill.Size = UDim2.fromScale(1, 1)
         assert(fill.AbsoluteSize == sg.AbsoluteSize, tostring(fill.AbsoluteSize) .. " vs " .. tostring(sg.AbsoluteSize))
 
+        assert(sg.AbsoluteSize == Vector2.new(800, 600), tostring(sg.AbsoluteSize))
+
         local folder = Instance.new("Folder")
         local header = Instance.new("Frame", folder)
         header.Size = UDim2.new(1, 0, 0, 32)
-        assert(header.AbsoluteSize == Vector2.new(800, 32), tostring(header.AbsoluteSize))
+        assert(header.AbsoluteSize == Vector2.new(0, 32), tostring(header.AbsoluteSize))
 
         -- Once in the DataModel the same Folder is no layer: 0, 32.
         folder.Parent = game:GetService("StarterGui")

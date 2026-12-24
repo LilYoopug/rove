@@ -130,9 +130,14 @@ fn gui_bounds_wrapping_padding_scaling_and_automatic_size_use_real_measurements(
         text.Size = UDim2.fromOffset(300, 80)
         local scale = Instance.new("UIScale", screen)
         scale.Scale = 2
-        -- Scale on the text object changes both its box and its text metrics.
+        -- Scale on the text object changes both its box and its text: the text
+        -- is measured at the scaled size, which is not twice the unscaled
+        -- measure (real 0.751 client, 24 Dec 2026: "Hello" at 14 is 26 wide,
+        -- 51 under a UIScale of 2).
         scale.Parent = text
-        assert(text.TextBounds == expected * 2)
+        local scaled = service:GetTextSize(text.Text, 40, Enum.Font.SourceSans, Vector2.new(0, 0))
+        assert(text.TextBounds == scaled, tostring(text.TextBounds).." ~= "..tostring(scaled))
+        assert(text.AbsoluteSize == Vector2.new(600, 160), tostring(text.AbsoluteSize))
         scale:Destroy()
         text.TextScaled = true
         local constraint = Instance.new("UITextSizeConstraint", text)

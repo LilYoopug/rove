@@ -348,6 +348,7 @@ pub(crate) fn step(
     super::visual_effects::tick(ctx, elapsed);
     super::styling::tick(ctx, elapsed);
     super::gui::momentum::tick(lua, ctx, elapsed)?;
+    super::gui::layout_memory::pass(ctx, true);
     let credit = enforced_interval(lua).map_or(0.0, |min_dt| {
         (admission.credit - min_dt).clamp(-cap_tolerance(min_dt), min_dt)
     });

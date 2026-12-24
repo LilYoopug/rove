@@ -26,6 +26,8 @@ pub(super) use part_order::PartOrder;
 pub(super) mod momentum;
 #[path = "gui_interaction.rs"]
 pub(super) mod interaction;
+#[path = "gui_layout_memory.rs"]
+pub(super) mod layout_memory;
 
 const MAX_DEPTH: usize = 128;
 const MAX_GUI: usize = 600;
@@ -50,6 +52,12 @@ struct Box2 {
     /// 1000x542 ScreenGui reads AbsoluteCanvasSize 2000, 50 on a real 0.751
     /// client (23 Dec 2026).
     basis: [f64; 2],
+    /// Layout could not place this object (its position came out NaN): `x`
+    /// and `y` are what it read before, and nothing below it is placed either
+    /// (see `settle_bad_numbers`).
+    no_place: bool,
+    /// Its size came out NaN or infinite: nothing below it is measured.
+    no_measure: bool,
 }
 
 impl Box2 {
@@ -152,6 +160,51 @@ fn vector2(v: &Json) -> Option<[f64; 2]> {
     let a = v.get("$vector2")?.as_array()?;
     (a.len() == 2).then(|| [number(&a[0], f64::NAN), number(&a[1], f64::NAN)])
 }
+/// A stored number as it is, NaN and the infinities included (those are
+/// stored tagged).
+fn number_any(v: &Json) -> Option<f64> {
+    if let Some(n) = v.as_f64() {
+        return Some(n);
+    }
+    match v.get("$number").and_then(Json::as_str) {
+        Some("nan") => Some(f64::NAN),
+        Some("inf") => Some(f64::INFINITY),
+        Some("-inf") => Some(f64::NEG_INFINITY),
+        _ => None,
+    }
+}
+/// A UDim2 with whatever its scales hold: layout takes NaN and infinite
+/// scales as numbers (see `settle_bad_numbers`). Offsets are 32-bit integers.
+fn udim2_any(v: &Json) -> Option<([f64; 2], [f64; 2])> {
+    let a = v.get("$udim2")?.as_array()?;
+    if a.len() != 2 {
+        return None;
+    }
+    let x = a[0].get("$udim")?.as_array()?;
+    let y = a[1].get("$udim")?.as_array()?;
+    if x.len() != 2 || y.len() != 2 {
+        return None;
+    }
+    Some((
+        [number_any(&x[0])?, number_any(&x[1])?],
+        [number_any(&y[0])?, number_any(&y[1])?],
+    ))
+}
+fn vector2_any(v: &Json) -> Option<[f64; 2]> {
+    let a = v.get("$vector2")?.as_array()?;
+    if a.len() != 2 {
+        return None;
+    }
+    Some([number_any(&a[0])?, number_any(&a[1])?])
+}
+/// A UDim against `extent`, NaN and infinities carried through.
+fn udim_any(v: &Json, extent: f64, scale: f64) -> Option<f64> {
+    let a = v.get("$udim")?.as_array()?;
+    if a.len() != 2 {
+        return None;
+    }
+    Some(number_any(&a[0])? * extent + number_any(&a[1])? * scale)
+}
 fn number_or_inf(v: &Json) -> Option<f64> {
     if let Some(n) = v.as_f64().filter(|n| n.is_finite()) {
         return Some(n);
@@ -161,13 +214,6 @@ fn number_or_inf(v: &Json) -> Option<f64> {
         Some("-inf") => Some(f64::NEG_INFINITY),
         _ => None,
     }
-}
-fn vector2_or_inf(v: &Json) -> Option<[f64; 2]> {
-    let a = v.get("$vector2")?.as_array()?;
-    if a.len() != 2 {
-        return None;
-    }
-    Some([number_or_inf(&a[0])?, number_or_inf(&a[1])?])
 }
 #[derive(Clone, Copy)]
 struct DisplayInfo {
@@ -276,7 +322,8 @@ struct UiSizeConstraintMod {
 
 impl UiSizeConstraintMod {
     fn bounds_at_scale(self, scale: f64) -> ([f64; 2], [f64; 2]) {
-        let scale = scale.max(0.0);
+        // A NaN scale makes the size itself NaN; the bounds stay numbers.
+        let scale = if scale.is_nan() { 1.0 } else { scale.max(0.0) };
         let scale_min = |v: f64| -> f64 {
             if v.is_finite() {
                 v.max(0.0) * scale
@@ -287,8 +334,11 @@ impl UiSizeConstraintMod {
             }
         };
         let min = [scale_min(self.raw_min[0]), scale_min(self.raw_min[1])];
+        // A NaN bound bounds nothing: MaxSize (nan, inf) leaves a 100x50
+        // frame 100x50, (30, nan) makes it 30x50 and MinSize (nan, 80) then
+        // 30x80 on a real 0.751 client (24 Dec 2026, probe gui2).
         let scale_max = |v: f64, lo: f64| -> f64 {
-            let scaled = if v.is_infinite() && v > 0.0 {
+            let scaled = if v.is_nan() || (v.is_infinite() && v > 0.0) {
                 f64::INFINITY
             } else if v.is_finite() {
                 v.max(0.0) * scale
@@ -315,7 +365,16 @@ fn apply_aspect_ratio_mod(
     h: &mut f64,
     allow_scale_with_parent: bool,
 ) -> Result<(), String> {
-    if !aspect.ratio.is_finite() || aspect.ratio <= 0. {
+    // A NaN ratio leaves no size (the frame reads what it read before, 0, 0
+    // if it was never laid out) and an infinite one flattens it: a 100x50
+    // frame reads 100, 0 at AspectRatio inf on a real 0.751 client (24 Dec
+    // 2026, probe gui2).
+    if aspect.ratio.is_nan() {
+        *w = f64::NAN;
+        *h = f64::NAN;
+        return Ok(());
+    }
+    if aspect.ratio <= 0. {
         return Err("AspectRatio must be greater than zero".into());
     }
     if allow_scale_with_parent && aspect.aspect_type == 1 {
@@ -348,6 +407,8 @@ fn apply_aspect_ratio_mod(
 struct NodeModifiers {
     gui_children_range: (u32, u32),
     ui_scale: f64,
+    /// A UIScale child was already read: only the first one counts.
+    has_ui_scale: bool,
     size_constraint: Option<UiSizeConstraintMod>,
     aspect_constraint: Option<UiAspectRatioMod>,
     text_size_constraint: Option<Arc<str>>,
@@ -360,11 +421,38 @@ struct NodeModifiers {
     unsupported_constraint: Option<Box<str>>,
 }
 
+impl NodeModifiers {
+    /// A layout arranges this container's children already. Only the first
+    /// UIListLayout, UIGridLayout, UIPageLayout or UITableLayout child does:
+    /// one added after it arranges nothing and reads AbsoluteContentSize 0,
+    /// 0 (a UIPageLayout 0 along its pages and the container's extent
+    /// across), until the first goes and it takes over. In a 200x200 frame
+    /// with a UIListLayout, then a UIGridLayout, and two 10x30 frames, the
+    /// list reads 10, 60 and the grid 0, 0; with the two made in the other
+    /// order the grid reads 105, 20 and the list 0, 0 (real 0.751 client, 24
+    /// Dec 2026, probe gui6). The first UIPadding, UISizeConstraint and
+    /// UIAspectRatioConstraint win the same way.
+    fn arranges(&self) -> bool {
+        self.list_layout.is_some()
+            || self.grid_layout.is_some()
+            || self.page_layout.is_some()
+            || self.table_layout.is_some()
+    }
+
+    /// `layout` is the one that arranges this container's children.
+    fn arranged_by(&self, layout: &str) -> bool {
+        [&self.list_layout, &self.grid_layout, &self.page_layout, &self.table_layout]
+            .into_iter()
+            .any(|own| own.as_deref() == Some(layout))
+    }
+}
+
 impl Default for NodeModifiers {
     fn default() -> Self {
         Self {
             gui_children_range: (0, 0),
             ui_scale: 1.0,
+            has_ui_scale: false,
             size_constraint: None,
             aspect_constraint: None,
             text_size_constraint: None,
@@ -383,12 +471,17 @@ struct SolvedListEntry {
     parent_id: Arc<str>,
     area_bits: [u64; 5],
     items: Vec<(Arc<str>, [f64; 4])>,
+    /// AbsoluteContentSize: what the items and the gaps between them take,
+    /// wherever the alignment puts them.
+    content: [f64; 2],
 }
 
 struct SolvedPageEntry {
     parent_id: Arc<str>,
     area_bits: [u64; 5],
     items: Vec<(Arc<str>, [f64; 4])>,
+    /// AbsoluteContentSize: one container's extent for each page.
+    content: [f64; 2],
 }
 
 struct SolvedTableEntry {
@@ -398,20 +491,25 @@ struct SolvedTableEntry {
     cell_items: Vec<(Arc<str>, [f64; 4])>,
 }
 
+/// A UIGridLayout laid out in one container (see `solve_grid_layout`). Pairs
+/// are [across, down].
 struct SolvedGridEntry {
     parent_id: Arc<str>,
     area_bits: [u64; 5],
-    cw: f64,
-    ch: f64,
-    px: f64,
-    py: f64,
-    start_x: f64,
-    start_y: f64,
-    columns: usize,
-    rows: usize,
-    direction: i64,
+    cell: [f64; 2],
+    pad: [f64; 2],
+    /// Where the alignment puts the cells in the container.
+    offset: [f64; 2],
+    /// Columns and rows in use.
+    used: [usize; 2],
     corner: i64,
-    items: Vec<(Arc<str>, usize, usize, usize, usize)>,
+    /// Each item's first cell and the cells it spans.
+    items: Vec<(Arc<str>, [usize; 2], [usize; 2])>,
+    /// AbsoluteContentSize: the cells and the gaps between them.
+    content: [f64; 2],
+    /// Cell and padding come to nothing along the lines: the grid counts
+    /// nothing.
+    collapsed: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -470,11 +568,15 @@ struct LayoutScratch {
     /// Lay out trees that are not on the local display the way the engine
     /// measures them for script reads (see `with_measure_scratch`).
     measure_detached: bool,
+    /// The tree being read is outside the DataModel (see
+    /// `with_unrooted_scratch`).
+    unrooted: bool,
 }
 
 impl LayoutScratch {
     fn reset_for_pass(&mut self) {
         self.measure_detached = false;
+        self.unrooted = false;
         const CAP: usize = 256;
         self.boxes.clear();
         if self.boxes.capacity() > CAP * 2 {
@@ -565,22 +667,57 @@ fn with_measure_scratch<R>(f: impl FnOnce(&mut LayoutScratch) -> R) -> R {
     })
 }
 
+/// A layout pass for a script read in a GUI tree outside the DataModel. The
+/// engine lays those out too, at once (real 0.751 client, 24 Dec 2026, probes
+/// gui1 and gui2, in a 1000x600 window):
+///
+/// - A ScreenGui that was never in the DataModel is 800x600 at 0, 0, whatever
+///   its insets, and its contents lay out in it as usual: UIScale on the
+///   layer or a frame, lists, grids, padding, constraints, AutomaticSize and
+///   a ScrollingFrame's canvas all read as they do on screen.
+/// - A ScreenGui that left the DataModel (`Parent = nil`, or destroyed) keeps
+///   the box it had, 0, -58 1000x600 with IgnoreGuiInset and 0, 0 1000x542
+///   without, and its contents lay out in that box. Their AbsolutePosition
+///   then counts from the screen's corner, not from the topbar's foot: a
+///   frame at 10, 20 reads 10, 20 in the first and 10, 78 in the second.
+/// - A GuiObject with no parent is sized from its offsets alone (Size
+///   {0.5,10},{0.5,20} reads 10, 20), times its own UIScale, and sits at 0, 0
+///   whatever its Position while it never had a parent, at its Position's
+///   offset once it lost one. What it holds lays out in it.
+/// - Text is not measured: TextBounds reads 0, 0 and TextFits false, and an
+///   AutomaticSize label stays 0, 0.
+fn with_unrooted_scratch<R>(f: impl FnOnce(&mut LayoutScratch) -> R) -> R {
+    with_layout_scratch(|scratch| {
+        scratch.measure_detached = true;
+        scratch.unrooted = true;
+        f(scratch)
+    })
+}
+
 /// The pass a script read of `id` uses: the measuring pass when its GUI
-/// tree hangs off the DataModel, else the display pass.
+/// tree hangs off the DataModel, else the pass for trees outside it.
 fn read_pass<R>(ctx: &WorldRef, id: &str, f: impl FnOnce(&mut LayoutScratch) -> R) -> R {
+    // A read makes the engine finish its pending layout first.
+    layout_memory::pass(ctx, false);
+    quiet_read_pass(ctx, id, f)
+}
+
+/// `read_pass` without counting as a layout of the engine's.
+fn quiet_read_pass<R>(ctx: &WorldRef, id: &str, f: impl FnOnce(&mut LayoutScratch) -> R) -> R {
     if gui_tree_is_rooted(ctx, id) {
         with_measure_scratch(f)
     } else {
-        with_layout_scratch(f)
+        with_unrooted_scratch(f)
     }
 }
 
 /// `id` hangs off the DataModel: its ancestors end at `game`, not at an
-/// unparented instance. A tree built outside the DataModel (an unparented
-/// ScreenGui, Folder or Frame) keeps the old display-pass fallback, so it
-/// still agrees with the ScreenGui's own AbsoluteSize.
+/// unparented instance.
 fn gui_tree_is_rooted(ctx: &WorldRef, id: &str) -> bool {
-    let world = ctx.borrow();
+    rooted_in_world(&ctx.borrow(), id)
+}
+
+fn rooted_in_world(world: &world::World, id: &str) -> bool {
     let mut current = id.to_owned();
     for _ in 0..=MAX_DEPTH * 8 {
         match world.nodes.parent(&current).flatten() {
@@ -693,6 +830,63 @@ fn read_udim(ctx: &WorldRef, id: &str, key: &str, extent: f64, scale: f64) -> Op
     read_prop_parsed(&world, id, key, |v| udim(v, extent, scale))
 }
 
+/// `read_udim` with NaN and infinities carried through.
+fn read_udim_any(ctx: &WorldRef, id: &str, key: &str, extent: f64, scale: f64) -> Option<f64> {
+    let world = ctx.borrow();
+    read_prop_parsed(&world, id, key, |v| udim_any(v, extent, scale))
+}
+
+/// A UIPadding's sides against a `w` by `h` container, `[left, right, top,
+/// bottom]`. A NaN on the near side takes the whole extent and one on the
+/// far side leaves the content no size: in a 200x100 frame at 10, -38 a
+/// {1,0},{1,0} child reads 210, -38 0, 100 with PaddingLeft nan, 10, 62 200,
+/// 0 with PaddingTop nan, and is not laid out at all (0, -58 0, 0) with
+/// PaddingRight or PaddingBottom nan (real 0.751 client, 24 Dec 2026, probe
+/// gui2).
+fn padding_sides(ctx: &WorldRef, padding: &str, w: f64, h: f64, scale: f64) -> [f64; 4] {
+    // Each side is a 32-bit float before it is taken off: PaddingLeft and
+    // PaddingRight {0.6,0} in a 200 wide frame leave 40.0000153, not 40.
+    let side = |name: &str, extent: f64| {
+        f64::from(read_udim_any(ctx, padding, name, extent, scale).unwrap_or(0.) as f32)
+    };
+    let mut sides = [
+        side("PaddingLeft", w),
+        side("PaddingRight", w),
+        side("PaddingTop", h),
+        side("PaddingBottom", h),
+    ];
+    if sides[0].is_nan() {
+        sides[0] = w;
+    }
+    if sides[2].is_nan() {
+        sides[2] = h;
+    }
+    sides
+}
+
+/// What a UIPadding (`[left, right, top, bottom]`, see `padding_sides`)
+/// leaves of `area`. Padding larger than the container does not empty it:
+/// the content is the stretch between the two padded edges, whichever comes
+/// first. In a 200x100 frame at 10, -38 a {1,0},{1,0} child reads 210, -38
+/// 100, 100 with PaddingLeft 300, 10, 62 200, 50 with PaddingTop 150, 10, -88
+/// 200, 50 with PaddingBottom 150 and -50, -38 60, 100 with PaddingRight 260;
+/// a list in such a frame aligns inside that stretch (real 0.751 client, 24
+/// Dec 2026, probes gui3 and gui4). A NaN far side leaves a NaN extent.
+fn pad_area(area: &mut Box2, [left, right, top, bottom]: [f64; 4]) {
+    let along = |start: &mut f64, extent: &mut f64, near: f64, far: f64| {
+        let rest = *extent - near - far;
+        *start += near;
+        if rest < 0. {
+            *start += rest;
+            *extent = -rest;
+        } else {
+            *extent = rest;
+        }
+    };
+    along(&mut area.x, &mut area.w, left, right);
+    along(&mut area.y, &mut area.h, top, bottom);
+}
+
 fn read_vec2(ctx: &WorldRef, id: &str, key: &str) -> Option<[f64; 2]> {
     let world = ctx.borrow();
     read_prop_parsed(&world, id, key, vector2)
@@ -702,13 +896,13 @@ fn read_gui_object_props(world: &world::World, id: &str) -> GuiObjectLayoutProps
     let mut props = read_unstyled_gui_object_props(world, id);
     // Styles (StyleRule) apply to properties still at their defaults.
     let styled = |key: &str| world.styling.applied_value(world, id, key);
-    if let Some(v) = styled("Size").as_ref().and_then(udim2) {
+    if let Some(v) = styled("Size").as_ref().and_then(udim2_any) {
         props.size = Some(v);
     }
-    if let Some(v) = styled("Position").as_ref().and_then(udim2) {
+    if let Some(v) = styled("Position").as_ref().and_then(udim2_any) {
         props.position = Some(v);
     }
-    if let Some(v) = styled("AnchorPoint").as_ref().and_then(vector2) {
+    if let Some(v) = styled("AnchorPoint").as_ref().and_then(vector2_any) {
         props.anchor = v;
     }
     let number = |key: &str| styled(key).and_then(|v| v.as_f64().filter(|n| n.is_finite()));
@@ -744,7 +938,7 @@ fn read_unstyled_gui_object_props(world: &world::World, id: &str) -> GuiObjectLa
             let complete = raw.record_field("received_creation_complete") == Some(Json::Bool(true));
             let get_udim2_gui = |key: &str| -> Option<([f64; 2], [f64; 2])> {
                 if raw.has_property(key) {
-                    return projected.property(key).ok().flatten().and_then(|v| udim2(&v));
+                    return projected.property(key).ok().flatten().and_then(|v| udim2_any(&v));
                 }
                 Some(([0., 0.], [0., 0.]))
             };
@@ -813,23 +1007,23 @@ fn read_unstyled_gui_object_props(world: &world::World, id: &str) -> GuiObjectLa
         .with_node(id, |node| {
             let get_udim2_gui = |key: &str| -> Option<([f64; 2], [f64; 2])> {
                 if let Some(v) = node.local_overrides.get(key) {
-                    return udim2(v);
+                    return udim2_any(v);
                 }
                 if let Some(projected) = &node.projected {
                     if projected.raw().has_property(key) {
-                        return projected.property(key).ok().flatten().and_then(|v| udim2(&v));
+                        return projected.property(key).ok().flatten().and_then(|v| udim2_any(&v));
                     }
                     return Some(([0., 0.], [0., 0.]));
                 }
                 match node.properties.get(key) {
-                    Some(v) => udim2(v),
+                    Some(v) => udim2_any(v),
                     None => Some(([0., 0.], [0., 0.])),
                 }
             };
             GuiObjectLayoutProps {
                 size: get_udim2_gui("Size"),
                 position: get_udim2_gui("Position"),
-                anchor: node_prop_in_node(world, id, node, "AnchorPoint", vector2)
+                anchor: node_prop_in_node(world, id, node, "AnchorPoint", vector2_any)
                     .unwrap_or([0.; 2]),
                 rotation: node_prop_in_node(world, id, node, "Rotation", |v| {
                     v.as_f64().filter(|n| n.is_finite())
@@ -922,14 +1116,14 @@ fn read_ui_size_constraint_mod(world: &world::World, id: &str) -> UiSizeConstrai
                                 .property(key)
                                 .ok()
                                 .flatten()
-                                .and_then(|v| vector2_or_inf(&v))
+                                .and_then(|v| vector2_any(&v))
                         })
                         .unwrap_or(default);
                 }
                 if complete {
                     return world::get_property_from_world(world, id, key)
                         .ok()
-                        .and_then(|v| vector2_or_inf(&v))
+                        .and_then(|v| vector2_any(&v))
                         .unwrap_or(default);
                 }
                 default
@@ -943,9 +1137,9 @@ fn read_ui_size_constraint_mod(world: &world::World, id: &str) -> UiSizeConstrai
     world
         .nodes
         .with_node(id, |node| UiSizeConstraintMod {
-            raw_min: node_prop_in_node(world, id, node, "MinSize", vector2_or_inf)
+            raw_min: node_prop_in_node(world, id, node, "MinSize", vector2_any)
                 .unwrap_or([0.0, 0.0]),
-            raw_max: node_prop_in_node(world, id, node, "MaxSize", vector2_or_inf)
+            raw_max: node_prop_in_node(world, id, node, "MaxSize", vector2_any)
                 .unwrap_or([f64::INFINITY, f64::INFINITY]),
         })
         .unwrap_or(UiSizeConstraintMod {
@@ -1489,12 +1683,16 @@ fn ensure_gui_props(
     scratch.props.insert(Arc::clone(shared_id), p);
     p
 }
-fn apply_scale_factor(acc: &mut f64, factor: f64) {
-    if !factor.is_finite() || factor < 0.0 || !acc.is_finite() || *acc < 0.0 {
-        *acc = f64::NAN;
-    } else {
-        *acc *= factor;
+/// An object takes the Scale of its first UIScale child and no other: with
+/// Scale 2 then 3 under a 100x50 frame real 0.751 reads 200, 100; with 3 then
+/// 2 it reads 300, 150, and 200, 100 once the first is destroyed; the same
+/// holds under a ScreenGui (24 Dec 2026, probes gui1 and gui2).
+fn apply_scale_factor(mods: &mut NodeModifiers, factor: f64) {
+    if mods.has_ui_scale {
+        return;
     }
+    mods.has_ui_scale = true;
+    mods.ui_scale = if factor.is_finite() && factor >= 0.0 { factor } else { f64::NAN };
 }
 fn ensure_modifiers(ctx: &WorldRef, id: &str, shared_id: &Arc<str>, scratch: &mut LayoutScratch) {
     if scratch.modifiers.contains_key(shared_id.as_ref()) {
@@ -1534,7 +1732,7 @@ fn ensure_modifiers(ctx: &WorldRef, id: &str, shared_id: &Arc<str>, scratch: &mu
                     let world = ctx.borrow();
                     read_ui_scale_value(&world, &child)
                 };
-                apply_scale_factor(&mut mods.ui_scale, s);
+                apply_scale_factor(&mut mods, s);
             }
             Some(2) => {
                 if mods.size_constraint.is_none() {
@@ -1565,12 +1763,12 @@ fn ensure_modifiers(ctx: &WorldRef, id: &str, shared_id: &Arc<str>, scratch: &mu
                 }
             }
             Some(6) => {
-                if mods.list_layout.is_none() {
+                if !mods.arranges() {
                     mods.list_layout = Some(child_shared);
                 }
             }
             Some(7) => {
-                if mods.grid_layout.is_none() {
+                if !mods.arranges() {
                     mods.grid_layout = Some(child_shared);
                 }
             }
@@ -1584,12 +1782,12 @@ fn ensure_modifiers(ctx: &WorldRef, id: &str, shared_id: &Arc<str>, scratch: &mu
             }
             Some(10) => {}
             Some(11) => {
-                if mods.page_layout.is_none() {
+                if !mods.arranges() {
                     mods.page_layout = Some(child_shared);
                 }
             }
             Some(12) => {
-                if mods.table_layout.is_none() {
+                if !mods.arranges() {
                     mods.table_layout = Some(child_shared);
                 }
             }
@@ -1602,7 +1800,7 @@ fn ensure_modifiers(ctx: &WorldRef, id: &str, shared_id: &Arc<str>, scratch: &mu
                         let world = ctx.borrow();
                         read_ui_scale_value(&world, &child)
                     };
-                    apply_scale_factor(&mut mods.ui_scale, s);
+                    apply_scale_factor(&mut mods, s);
                 }
                 if mods.size_constraint.is_none() && world::is_a(ctx, &child, "UISizeConstraint") {
                     let sc = {
@@ -1628,17 +1826,16 @@ fn ensure_modifiers(ctx: &WorldRef, id: &str, shared_id: &Arc<str>, scratch: &mu
                 if mods.padding.is_none() && world::is_a(ctx, &child, "UIPadding") {
                     mods.padding = Some(child_shared.clone());
                 }
-                if mods.grid_layout.is_none() && world::is_a(ctx, &child, "UIGridLayout") {
-                    mods.grid_layout = Some(child_shared.clone());
-                }
-                if mods.list_layout.is_none() && world::is_a(ctx, &child, "UIListLayout") {
-                    mods.list_layout = Some(child_shared.clone());
-                }
-                if mods.page_layout.is_none() && world::is_a(ctx, &child, "UIPageLayout") {
-                    mods.page_layout = Some(child_shared.clone());
-                }
-                if mods.table_layout.is_none() && world::is_a(ctx, &child, "UITableLayout") {
-                    mods.table_layout = Some(child_shared.clone());
+                if !mods.arranges() {
+                    if world::is_a(ctx, &child, "UIGridLayout") {
+                        mods.grid_layout = Some(child_shared.clone());
+                    } else if world::is_a(ctx, &child, "UIListLayout") {
+                        mods.list_layout = Some(child_shared.clone());
+                    } else if world::is_a(ctx, &child, "UIPageLayout") {
+                        mods.page_layout = Some(child_shared.clone());
+                    } else if world::is_a(ctx, &child, "UITableLayout") {
+                        mods.table_layout = Some(child_shared.clone());
+                    }
                 }
                 if mods.flex_item.is_none() && world::is_a(ctx, &child, "UIFlexItem") {
                     mods.flex_item = Some(child_shared.clone());
@@ -1665,10 +1862,24 @@ fn component(ctx: &WorldRef, id: &str, wanted: &str) -> Option<String> {
         .into_iter()
         .find(|child| world::is_a(ctx, child, wanted))
 }
-fn text_measure(ctx: &WorldRef, id: &str, width: f64) -> Result<[f64; 2], String> {
+/// Text under a UIScale is laid out at TextSize times the scale, in screen
+/// pixels: "Hello" at 14 in SourceSans reads TextBounds 26, 14, and 39, 21 at
+/// Scale 1.5, 51, 28 at 2, 75, 42 at 3 and 14, 7 at 0.5, exactly what TextSize
+/// 21, 28, 42 and 7 read (real 0.751 client, 24 Dec 2026, probe gui2). `width`
+/// is in screen pixels too.
+fn text_measure(ctx: &WorldRef, id: &str, width: f64, scale: f64) -> Result<[f64; 2], String> {
     let (minimum, maximum) = text_size_constraint_bounds(ctx, id, false);
     let size = number(&prop(ctx, id, "TextSize", json!(14)), 14.).clamp(minimum, maximum);
-    text_measure_at_size(ctx, id, width, Some(size), None, false)
+    text_measure_at_size(ctx, id, width, Some(size * text_scale(scale)), None, false)
+}
+
+/// The factor text is laid out at for a box's accumulated UIScale.
+fn text_scale(scale: f64) -> f64 {
+    if scale.is_finite() && scale > 0. {
+        scale
+    } else {
+        1.
+    }
 }
 
 /// Measured text per object across layout passes. Each AbsoluteSize read
@@ -1854,6 +2065,9 @@ fn measured_text_box(
     };
     let area = read_pass(ctx, id, |scratch| box_for_scratch(ctx, id, disp, scratch, None, 0))?;
     let scale = area.scale.max(f64::MIN_POSITIVE);
+    // Text is laid out in screen pixels at TextSize times the scale (see
+    // `text_measure`).
+    let zoom = text_scale(area.scale);
     let mut available = [area.w.abs(), area.h.abs()];
     if let Some(padding) = component(ctx, id, "UIPadding") {
         for (axis, names) in [
@@ -1870,22 +2084,28 @@ fn measured_text_box(
     let wrapped = read_bool(ctx, id, "TextWrapped", false);
     let scaled = wrapped && read_bool(ctx, id, "TextScaled", false);
     let width = if wrapped {
-        (available[0] / scale).clamp(1.0, 32768.0)
+        available[0].clamp(1.0, 32768.0)
     } else {
         0.0
     };
     let rich = read_bool(ctx, id, "RichText", false);
-    let max_height = (capped && wrapped && !rich).then(|| available[1] / scale);
-    let mut measured = if scaled {
+    let max_height = (capped && wrapped && !rich).then(|| available[1]);
+    let measured = if scaled {
         let (minimum, maximum) = text_size_constraint_bounds(ctx, id, true);
         let mut low = minimum.ceil() as u32;
         let mut high = maximum.floor().max(f64::from(low)) as u32;
         let mut best = None;
         while low <= high {
             let middle = low + (high - low) / 2;
-            let bounds =
-                text_measure_at_size(ctx, id, width, Some(f64::from(middle)), None, true)?;
-            if bounds[0] * scale <= available[0] && bounds[1] * scale <= available[1] {
+            let bounds = text_measure_at_size(
+                ctx,
+                id,
+                width,
+                Some(f64::from(middle) * zoom),
+                None,
+                true,
+            )?;
+            if bounds[0] <= available[0] && bounds[1] <= available[1] {
                 best = Some(bounds);
                 low = middle + 1;
             } else if middle == 0 {
@@ -1900,14 +2120,14 @@ fn measured_text_box(
                 ctx,
                 id,
                 width,
-                Some(minimum.ceil().max(1.0)),
+                Some(minimum.ceil().max(1.0) * zoom),
                 max_height,
                 false,
             )?,
         }
     } else {
         let (minimum, maximum) = text_size_constraint_bounds(ctx, id, false);
-        let size = read_f64(ctx, id, "TextSize", 14.).clamp(minimum, maximum);
+        let size = read_f64(ctx, id, "TextSize", 14.).clamp(minimum, maximum) * zoom;
         let mut bounds = text_measure_at_size(ctx, id, width, Some(size), max_height, false)?;
         // An empty label or button still holds one line: TextBounds 0, 14 at
         // TextSize 14 (read on a real 0.751 client, 23 Dec 2026).
@@ -1917,8 +2137,6 @@ fn measured_text_box(
         }
         bounds
     };
-    measured[0] *= area.scale;
-    measured[1] *= area.scale;
     Ok((measured, available))
 }
 
@@ -1926,32 +2144,88 @@ fn text_bounds(lua: &mlua::Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Option
     if !is_text_object(ctx, id) {
         return Ok(None);
     }
-    // Roblox (checked): text with no parent is laid out nowhere (TextBounds 0, 0,
-    // TextFits false).
-    if parent(ctx, id).is_none() {
+    // Roblox (checked): text outside the DataModel is laid out nowhere
+    // (TextBounds 0, 0, TextFits false), with a parent or without: a label in
+    // a ScreenGui that was never parented, or in another label (real 0.751
+    // client, 24 Dec 2026, probe gui2).
+    if !gui_tree_is_rooted(ctx, id) {
         return display_vector(lua, 0., 0.).map(Some);
     }
     let (bounds, _) = measured_text_box(ctx, id, true).map_err(err)?;
-    super::values::from_json(lua, &json!({"$vector2":bounds})).map(Some)
+    display_vector(lua, bounds[0], bounds[1]).map(Some)
 }
 
 fn text_fits(_: &mlua::Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Option<mlua::Value>> {
     if !is_text_object(ctx, id) {
         return Ok(None);
     }
-    if parent(ctx, id).is_none() {
-        return Ok(Some(mlua::Value::Boolean(false)));
+    // Outside the DataModel text is not measured and TextFits stays what it
+    // last was: true for a label that fitted, after its ScreenGui or the
+    // label itself is unparented and after a Size of 5x5 out there; false for
+    // one never laid out in the DataModel (real 0.751 client, 24 Dec 2026,
+    // probes gui3 and gui4).
+    if !gui_tree_is_rooted(ctx, id) {
+        return Ok(Some(mlua::Value::Boolean(last_text_fits(ctx, id))));
     }
-    let (bounds, available) = measured_text_box(ctx, id, false).map_err(err)?;
+    let fits = text_fits_now(ctx, id).map_err(err)?;
+    {
+        let world = ctx.borrow();
+        let shared = world.nodes.shared_id(id).unwrap_or_else(|| Arc::from(id));
+        world.gui_memory.note_text_fits(shared, fits);
+    }
+    Ok(Some(mlua::Value::Boolean(fits)))
+}
+
+/// TextFits of a text object outside the DataModel: what it last read
+/// inside. One that was laid out there and never read is measured once as it
+/// stands (the engine measured it every frame), and that answer stays.
+fn last_text_fits(ctx: &WorldRef, id: &str) -> bool {
+    let (seen, laid_out) = {
+        let world = ctx.borrow();
+        let memory = &world.gui_memory;
+        let laid_out = || {
+            if let Some(placed) = memory.placed(id) {
+                return placed.laid_out;
+            }
+            if !world.nodes.is_live(id) {
+                return true;
+            }
+            // In a ScreenGui that left the DataModel: laid out there if it
+            // was made before the engine's last layout then.
+            let mut root = id.to_owned();
+            for _ in 0..=MAX_DEPTH * 8 {
+                match world.nodes.parent(&root).flatten() {
+                    Some(above) => root = above,
+                    None => break,
+                }
+            }
+            memory.shown_with(&world, &root, id)
+        };
+        let seen = memory.text_fits(id);
+        (seen, seen.is_none() && laid_out())
+    };
+    if let Some(fits) = seen {
+        return fits;
+    }
+    if !laid_out {
+        return false;
+    }
+    let fits = text_fits_now(ctx, id).unwrap_or(false);
+    let world = ctx.borrow();
+    let shared = world.nodes.shared_id(id).unwrap_or_else(|| Arc::from(id));
+    world.gui_memory.note_text_fits(shared, fits);
+    fits
+}
+
+fn text_fits_now(ctx: &WorldRef, id: &str) -> Result<bool, String> {
+    let (bounds, available) = measured_text_box(ctx, id, false)?;
     // Text that does not wrap only has to fit across: TextScaled text measured
     // 216, 24 fits a 300x10 label, and three 14 px lines (50, 42) fit a 200x20
     // or a 200x0 one on a real 0.751 client (23 Dec 2026). RichText has to fit
     // both ways (those three lines in bold do not fit 200x20).
     let across_only =
         !read_bool(ctx, id, "TextWrapped", false) && !read_bool(ctx, id, "RichText", false);
-    Ok(Some(mlua::Value::Boolean(
-        bounds[0] <= available[0] && (across_only || bounds[1] <= available[1]),
-    )))
+    Ok(bounds[0] <= available[0] && (across_only || bounds[1] <= available[1]))
 }
 
 fn readonly_text_metric(
@@ -2081,10 +2355,15 @@ fn compute_box_uncached(
                 .modifiers
                 .get(shared_id.as_ref())
                 .map_or(1.0, |m| m.ui_scale);
-            if screen_scale < 0. || !screen_scale.is_finite() {
+            // A NaN Scale leaves the layer its box; what it holds then has
+            // no size (see `settle_bad_numbers`).
+            if screen_scale < 0. {
                 return Err("invalid UIScale".into());
             }
-            if let Some([w, h]) = display.size {
+            if scratch.unrooted {
+                let [x, y, w, h] = unrooted_layer_box(ctx, id, display);
+                b = Box2 { x, y, w, h, scale: screen_scale, ..Box2::default() };
+            } else if let Some([w, h]) = display.size {
                 let mode = {
                     let world = ctx.borrow();
                     read_prop_parsed(&world, id, "ScreenInsets", enum_value).unwrap_or_else(|| {
@@ -2123,9 +2402,13 @@ fn compute_box_uncached(
         }).unwrap_or_else(|| display.size.unwrap_or_default());
         b = Box2 { w, h, scale: 1., attached: w > 0. && h > 0., ..Box2::default() };
     } else if fast_is_gui_object(ctx, id) {
-        // Roblox (checked): an unparented GUI object measures nothing (TextBounds 0, 0).
+        // Roblox (checked): an unparented GUI object measures no text
+        // (TextBounds 0, 0); its box is laid out all the same.
         let Some(p) = parent(ctx, id) else {
-            return Ok(b);
+            if !scratch.measure_detached {
+                return Ok(b);
+            }
+            return root_object_box(ctx, id, shared_id, display, scratch);
         };
         let mut pb = box_for_scratch(
             ctx,
@@ -2168,14 +2451,7 @@ fn compute_box_uncached(
                 p_mods.padding.clone(),
             )
         };
-        let layout_count = u8::from(p_has_grid.is_some())
-            + u8::from(p_has_list.is_some())
-            + u8::from(p_has_page.is_some())
-            + u8::from(p_has_table.is_some());
         if parent_is_gui {
-            if layout_count > 1 {
-                return Err("multiple content layouts are unsupported".into());
-            }
             if let Some(ref unsupported) = scratch
                 .modifiers
                 .get(shared_id.as_ref())
@@ -2201,18 +2477,17 @@ fn compute_box_uncached(
                 pb.w = pb.w.max(extent[0]);
                 pb.h = pb.h.max(extent[1]);
             }
+        }
+        // A layer's UIPadding insets what it holds like a GuiObject's: in an
+        // IgnoreGuiInset ScreenGui with PaddingLeft 10 and PaddingTop 7 on a
+        // 1000x600 screen, a {1,0},{1,0} frame reads 990, 593, and a list's
+        // first item sits at 10, -51 (real 0.751 client, 24 Dec 2026, probe
+        // gui9).
+        if parent_is_gui || world::is_a(ctx, &p, "LayerCollector") {
             if let Some(ref layout) = p_padding {
-                let l = read_udim(ctx, layout, "PaddingLeft", pb.w, pb.scale).unwrap_or(0.);
-                let r = read_udim(ctx, layout, "PaddingRight", pb.w, pb.scale).unwrap_or(0.);
-                let t = read_udim(ctx, layout, "PaddingTop", pb.h, pb.scale).unwrap_or(0.);
-                let bot = read_udim(ctx, layout, "PaddingBottom", pb.h, pb.scale).unwrap_or(0.);
-                pb.x += l;
-                pb.y += t;
-                pb.w = (pb.w - l - r).max(0.);
-                pb.h = (pb.h - t - bot).max(0.);
+                let sides = padding_sides(ctx, layout, pb.w, pb.h, pb.scale);
+                pad_area(&mut pb, sides);
             }
-        } else if layout_count > 1 {
-            return Err("multiple content layouts are unsupported".into());
         }
         let own_props = ensure_gui_props(ctx, id, shared_id, scratch);
         let (sx, sy) = own_props
@@ -2221,12 +2496,12 @@ fn compute_box_uncached(
         let (px, py) = own_props
             .position
             .ok_or_else(|| format!("GUI Position unavailable for {}", class(ctx, id)))?;
-        let anchor = own_props.anchor;
+        let anchor = layout_anchor(own_props.anchor);
         let (own_scale, own_size_constraint, own_aspect) = {
             let mods = scratch.modifiers.get(shared_id.as_ref()).unwrap();
             (mods.ui_scale, mods.size_constraint, mods.aspect_constraint)
         };
-        if own_scale < 0. || !own_scale.is_finite() {
+        if own_scale < 0. {
             return Err("invalid UIScale".into());
         }
         let constraint = own_props.size_constraint;
@@ -2269,6 +2544,7 @@ fn compute_box_uncached(
         b.y = pb.y + py[0] * pb.h + py[1] * pb.scale - anchor[1] * b.h;
         b.rotation = own_props.rotation;
         if let Some(ref grid_id) = p_has_grid {
+            let unrooted = scratch.unrooted;
             apply_grid_layout(
                 ctx,
                 &p_shared,
@@ -2277,16 +2553,32 @@ fn compute_box_uncached(
                 own_size_constraint,
                 own_aspect,
                 pb,
+                || if unrooted { [0., 0.] } else { unplaced_origin(ctx, &p, display) },
                 &mut b,
                 scratch,
-            )?
+            )?;
+            // A way the grid could not place the cell reads the screen's
+            // corner (a NaN CellPadding, see `apply_grid_layout`).
+            if (b.x.is_nan() || b.y.is_nan()) && !parent_box.no_place {
+                let origin = if scratch.unrooted {
+                    [0., 0.]
+                } else {
+                    unplaced_origin(ctx, &p, display)
+                };
+                if b.x.is_nan() {
+                    b.x = origin[0];
+                }
+                if b.y.is_nan() {
+                    b.y = origin[1];
+                }
+            }
         } else if let Some(ref list_id) = p_has_list {
             apply_list_layout(ctx, &p_shared, list_id, id, pb, &mut b, scratch)?
         } else if let Some(ref page_id) = p_has_page {
             apply_page_layout(ctx, &p_shared, page_id, id, display, pb, &mut b, scratch)?
         } else if let Some(ref table_id) = p_has_table {
             apply_table_layout(ctx, &p_shared, table_id, id, pb, &mut b, scratch)?
-        } else if parent_is_gui && layout_count == 0 {
+        } else if parent_is_gui {
             if let Some(gp) = parent(ctx, &p) {
                 let gp_shared = shared_id_for(ctx, &gp);
                 ensure_modifiers(ctx, &gp, &gp_shared, scratch);
@@ -2313,10 +2605,38 @@ fn compute_box_uncached(
             }
         }
         if unplaced {
-            b.x = pb.x;
-            b.y = pb.y;
+            let [x, y] = unparented_position(ctx, id, (px, py), anchor, b.w, b.h);
+            b.x = pb.x + x;
+            b.y = pb.y + y;
         }
         b.basis = [pb.w, pb.h];
+        if parent_box.no_place
+            || parent_box.no_measure
+            || !(b.x.is_finite() && b.y.is_finite() && b.w.is_finite() && b.h.is_finite())
+        {
+            let origin = if scratch.unrooted {
+                [0., 0.]
+            } else {
+                unplaced_origin(ctx, &p, display)
+            };
+            settle_bad_numbers(ctx, id, origin, parent_box, &mut b);
+        } else {
+            let unrooted = scratch.unrooted;
+            round_huge_box(&mut b, || {
+                if unrooted {
+                    [0., 0.]
+                } else {
+                    unplaced_origin(ctx, &p, display)
+                }
+            });
+        }
+        // What draws and takes input works in numbers: an object with an
+        // infinite side or place is left out there, as one with no Size was.
+        if !scratch.measure_detached
+            && !(b.x.is_finite() && b.y.is_finite() && b.w.is_finite() && b.h.is_finite())
+        {
+            return Err(format!("GUI layout of {} is not finite", class(ctx, id)));
+        }
         b.inherit_rotation(parent_box);
     } else if scratch.measure_detached {
         // A Folder only organizes; anything else that is no layer measures
@@ -2330,6 +2650,203 @@ fn compute_box_uncached(
             }
         }
         b.scale = 1.;
+    }
+    Ok(b)
+}
+
+/// What a GuiObject reads when its layout holds a number that is no number.
+/// The engine writes an object's AbsoluteSize unless it came out NaN, and
+/// its AbsolutePosition unless that did; what it does not write keeps its
+/// last value, 0, 0 (the screen's corner) for an object never laid out.
+/// Read on a real 0.751 client, 24 Dec 2026 (probes gui1 and gui2), for a
+/// 100x50 frame at 10, 20 in an IgnoreGuiInset ScreenGui:
+///
+/// - Size {nan,0},{0,50}, Position {0,10},{nan,0} or AnchorPoint nan, 0 set
+///   after a layout: the frame and a {0.5,0},{0.5,0} child keep 10, -38
+///   100x50 and 15, -33 50x25; a finite write lays them out again. Set
+///   before the first layout the frame reads 0, -58 0, 0 (the anchor case
+///   0, -58 100, 50: only the position has the NaN).
+/// - A NaN position leaves sizes alone: with Position {nan,0},{0,20}, Size
+///   60x30 reads 60, 30 and the child 30, 15, both where they were, and a
+///   frame added then reads 0, -58 8, 8.
+/// - An infinite size is written and has no position (the middle of an
+///   infinite box is nowhere): Size {inf,0},{0,50} reads 0, -58 INF, 50, and
+///   its {0.5,0},{0,5} child is not laid out at all (0, -58 0, 0).
+/// - An infinite position is a position: Position {0,0},{inf,0} reads 0, INF.
+/// - A NaN UIScale on the frame is the same as a NaN size, for it and for
+///   what it holds (a child's new Size changes nothing while it lasts).
+///
+/// So a NaN reaches down: under an object with no position nothing is
+/// placed, and under one with no finite size nothing is measured either.
+fn settle_bad_numbers(ctx: &WorldRef, id: &str, origin: [f64; 2], parent: Box2, b: &mut Box2) {
+    let size_nan = parent.no_measure || b.w.is_nan() || b.h.is_nan();
+    let size_infinite = !size_nan && (b.w.is_infinite() || b.h.is_infinite());
+    let position_nan =
+        parent.no_place || size_nan || size_infinite || b.x.is_nan() || b.y.is_nan();
+    if !size_nan && !position_nan {
+        return;
+    }
+    let [x, y, w, h] = ctx.borrow().gui_memory.kept(id).unwrap_or([0.; 4]);
+    if size_nan {
+        b.w = w;
+        b.h = h;
+    }
+    if position_nan {
+        b.x = x + origin[0];
+        b.y = y + origin[1];
+    }
+    b.no_measure = size_nan || size_infinite;
+    b.no_place = position_nan;
+}
+
+/// The engine holds a box as 32-bit floats about its middle, counted from
+/// the screen's corner, which shows once a side is too long for them: a
+/// frame {0,2147483647},{0,50} at 10, 20 reads AbsolutePosition 0, -38 and a
+/// {0.5,0} wide child of it at {0.5,0} reads 1.07374182e+09 for both (real
+/// 0.751 client, 24 Dec 2026, probe gui2). Boxes of ordinary size are left
+/// as computed. `origin` is where the screen's corner is in layout space.
+fn round_huge_box(b: &mut Box2, origin: impl FnOnce() -> [f64; 2]) {
+    const HUGE: f64 = 16_777_216.;
+    if b.x.abs() < HUGE && b.y.abs() < HUGE && b.w.abs() < HUGE && b.h.abs() < HUGE {
+        return;
+    }
+    let origin = origin();
+    let through_middle = |start: &mut f64, length: &mut f64, origin: f64| {
+        if length.abs() < HUGE && start.abs() < HUGE {
+            return;
+        }
+        let size = *length as f32;
+        let half = size * 0.5;
+        let middle = (*start - origin) as f32 + half;
+        *length = f64::from(size);
+        *start = f64::from(middle - half) + origin;
+    };
+    through_middle(&mut b.x, &mut b.w, origin[0]);
+    through_middle(&mut b.y, &mut b.h, origin[1]);
+}
+
+/// AnchorPoint as layout takes it: an infinite one acts as 1 (a 100 wide
+/// frame at x 10 with AnchorPoint inf, 0 reads x -90 on a real 0.751 client,
+/// 24 Dec 2026, probe gui2); NaN stays and leaves the object no position.
+fn layout_anchor(anchor: [f64; 2]) -> [f64; 2] {
+    anchor.map(|a| if a == f64::INFINITY { 1. } else { a })
+}
+
+/// The box of a ScreenGui outside the DataModel, as its contents lay out in
+/// it (see `with_unrooted_scratch`): the one it has on screen once it has
+/// been in the DataModel, counted from the screen's corner, else 800x600 at
+/// 0, 0.
+fn unrooted_layer_box(ctx: &WorldRef, id: &str, display: DisplayInfo) -> [f64; 4] {
+    match left_layer_box(ctx, id) {
+        Some([x, y, w, h]) => [x + display.core_insets[0], y + display.core_insets[1], w, h],
+        None => [0., 0., UNROOTED_LAYER_SIZE[0], UNROOTED_LAYER_SIZE[1]],
+    }
+}
+
+/// What a ScreenGui that left the DataModel reads: the screen's box still,
+/// by its insets as they are now. An IgnoreGuiInset layer reads 0, -58
+/// 1000x600 after `Parent = nil`, and 0, 0 1000x542 once IgnoreGuiInset is
+/// set false out there (real 0.751 client, 24 Dec 2026, probe gui4). `None`
+/// for one that was never in the DataModel.
+fn left_layer_box(ctx: &WorldRef, id: &str) -> Option<[f64; 4]> {
+    let world = ctx.borrow();
+    if !world.gui_memory.shown(id) {
+        return None;
+    }
+    layout_memory::layer_box(&world, id)
+}
+
+/// Where a GuiObject with no layout parent sits, from the corner it counts
+/// from: where its last layout under a parent left it (see
+/// `layout_memory::Placement`), 0, 0 if it never had one. `position` and
+/// `anchor` are its own, `w` and `h` its size now.
+fn unparented_position(
+    ctx: &WorldRef,
+    id: &str,
+    position: ([f64; 2], [f64; 2]),
+    anchor: [f64; 2],
+    w: f64,
+    h: f64,
+) -> [f64; 2] {
+    let world = ctx.borrow();
+    if let Some(placed) = world.gui_memory.placed(id) {
+        return [placed.point[0] - placed.anchor[0] * w, placed.point[1] - placed.anchor[1] * h];
+    }
+    if world.nodes.is_live(id) {
+        return [0., 0.];
+    }
+    // Destroyed with its tree, which had laid it out: a frame at {0,10},
+    // {0,20} with AnchorPoint 0.5, 0.5 reads -40, -5 after its ScreenGui is
+    // destroyed.
+    let (x, y) = position;
+    [x[1] - anchor[0] * w, y[1] - anchor[1] * h]
+}
+
+/// A GuiObject with no parent (see `with_unrooted_scratch`): sized from its
+/// offsets and its own UIScale, constraints and AutomaticSize, against no
+/// parent at all.
+fn root_object_box(
+    ctx: &WorldRef,
+    id: &str,
+    shared_id: &Arc<str>,
+    display: DisplayInfo,
+    scratch: &mut LayoutScratch,
+) -> Result<Box2, String> {
+    ensure_modifiers(ctx, id, shared_id, scratch);
+    let props = ensure_gui_props(ctx, id, shared_id, scratch);
+    let (sx, sy) = props
+        .size
+        .ok_or_else(|| format!("GUI Size unavailable for {}", class(ctx, id)))?;
+    let (px, py) = props
+        .position
+        .ok_or_else(|| format!("GUI Position unavailable for {}", class(ctx, id)))?;
+    let anchor = layout_anchor(props.anchor);
+    let (own_scale, size_constraint, aspect) = {
+        let mods = scratch.modifiers.get(shared_id.as_ref()).unwrap();
+        if let Some(ref unsupported) = mods.unsupported_constraint {
+            return Err(format!("unsupported GUI size constraint {unsupported}"));
+        }
+        (mods.ui_scale, mods.size_constraint, mods.aspect_constraint)
+    };
+    if own_scale < 0. {
+        return Err("invalid UIScale".into());
+    }
+    let nowhere = Box2 { scale: 1., ..Box2::default() };
+    let mut b = Box2 {
+        w: (sx[0] * 0. + sx[1]) * own_scale,
+        h: (sy[0] * 0. + sy[1]) * own_scale,
+        scale: own_scale,
+        ..Box2::default()
+    };
+    if let Some(sc) = size_constraint {
+        let (min, max) = sc.bounds_at_scale(b.scale);
+        b.w = b.w.clamp(min[0], max[0]);
+        b.h = b.h.clamp(min[1], max[1]);
+    }
+    if props.automatic_size != 0 {
+        b = automatic_size(
+            ctx,
+            id,
+            shared_id,
+            display,
+            nowhere,
+            (px, py),
+            anchor,
+            own_scale,
+            props.automatic_size,
+            b,
+            scratch,
+        )?;
+    }
+    if let Some(aspect) = aspect {
+        apply_aspect_ratio_mod(aspect, &mut b.w, &mut b.h, true)?;
+    }
+    [b.x, b.y] = unparented_position(ctx, id, (px, py), anchor, b.w, b.h);
+    b.rotation = props.rotation;
+    if !(b.x.is_finite() && b.y.is_finite() && b.w.is_finite() && b.h.is_finite()) {
+        settle_bad_numbers(ctx, id, [0., 0.], nowhere, &mut b);
+    } else {
+        round_huge_box(&mut b, || [0., 0.]);
     }
     Ok(b)
 }
@@ -2382,7 +2899,7 @@ fn padded_container_area(
     mut area: Box2,
     scratch: &mut LayoutScratch,
 ) -> Box2 {
-    if !fast_is_gui_object(ctx, container_id) {
+    if !fast_is_gui_object(ctx, container_id) && !world::is_a(ctx, container_id, "LayerCollector") {
         return area;
     }
     ensure_modifiers(ctx, container_id, container_shared, scratch);
@@ -2403,14 +2920,8 @@ fn padded_container_area(
         area.h = area.h.max(extent[1]);
     }
     if let Some(ref layout) = pad_id {
-        let l = read_udim(ctx, layout, "PaddingLeft", area.w, area.scale).unwrap_or(0.);
-        let r = read_udim(ctx, layout, "PaddingRight", area.w, area.scale).unwrap_or(0.);
-        let t = read_udim(ctx, layout, "PaddingTop", area.h, area.scale).unwrap_or(0.);
-        let bot = read_udim(ctx, layout, "PaddingBottom", area.h, area.scale).unwrap_or(0.);
-        area.x += l;
-        area.y += t;
-        area.w = (area.w - l - r).max(0.);
-        area.h = (area.h - t - bot).max(0.);
+        let sides = padding_sides(ctx, layout, area.w, area.h, area.scale);
+        pad_area(&mut area, sides);
     }
     area
 }
@@ -2429,7 +2940,8 @@ fn automatic_size(
     base: Box2,
     scratch: &mut LayoutScratch,
 ) -> Result<Box2, String> {
-    let text_node = is_text_object(ctx, id);
+    // Text outside the DataModel is not measured (see `with_unrooted_scratch`).
+    let text_node = is_text_object(ctx, id) && !scratch.unrooted;
     if text_node && read_bool(ctx, id, "TextScaled", false) {
         return Err("TextScaled with AutomaticSize is unsupported".into());
     }
@@ -2513,10 +3025,8 @@ fn automatic_size(
             }
             if text_node {
                 if automatic & 1 != 0 {
-                    let measured = text_measure(ctx, id, 0.)?;
-                    next.w = next
-                        .w
-                        .max(measured[0] * base.scale + padding[0] + padding[1]);
+                    let measured = text_measure(ctx, id, 0., base.scale)?;
+                    next.w = next.w.max(measured[0] + padding[0] + padding[1]);
                 }
                 if let Some((min, max)) = size_bounds {
                     next.w = next.w.clamp(min[0], max[0]);
@@ -2525,14 +3035,11 @@ fn automatic_size(
                 if automatic & 2 != 0 {
                     let width = if read_bool(ctx, id, "TextWrapped", false) {
                         (next.w - padding[0] - padding[1]).max(0.)
-                            / base.scale.max(f64::MIN_POSITIVE)
                     } else {
                         0.
                     };
-                    let measured = text_measure(ctx, id, width)?;
-                    next.h = next
-                        .h
-                        .max(measured[1] * base.scale + padding[2] + padding[3]);
+                    let measured = text_measure(ctx, id, width, base.scale)?;
+                    next.h = next.h.max(measured[1] + padding[2] + padding[3]);
                 }
             }
             if let Some((min, max)) = size_bounds {
@@ -2562,6 +3069,14 @@ fn automatic_size(
         }
     }
     result
+}
+
+/// Puts `items`, which come in the order they joined their container, in
+/// the order the layout `layout` keeps under SortOrder Custom (see
+/// `layout_memory::sort_order_changes`).
+fn custom_sort<T, I: AsRef<str>>(ctx: &WorldRef, layout: &str, items: &mut [T], id: impl Fn(&T) -> &I) {
+    let Some(places) = ctx.borrow().gui_memory.custom_places(layout) else { return };
+    items.sort_by_key(|item| places.get(id(item).as_ref()).copied().unwrap_or(usize::MAX));
 }
 
 fn area_key_bits(area: Box2) -> [u64; 5] {
@@ -2602,13 +3117,10 @@ fn apply_list_layout(
         return Err("invalid UIListLayout.FillDirection".into());
     }
     let sort = read_enum(ctx, layout, "SortOrder", 0);
-    if sort == 1 {
-        return Err("UIListLayout custom sorting is unavailable".into());
-    }
     let wraps = read_bool(ctx, layout, "Wraps", false);
     let horizontal = read_enum(ctx, layout, "HorizontalAlignment", 1);
     let vertical = read_enum(ctx, layout, "VerticalAlignment", 1);
-    let pad = read_udim(
+    let pad = read_udim_any(
         ctx,
         layout,
         "Padding",
@@ -2646,7 +3158,6 @@ fn apply_list_layout(
         h: f64,
         name: String,
         order: f64,
-        anchor: [f64; 2],
         min: [f64; 2],
         max: [f64; 2],
         grow: f64,
@@ -2679,7 +3190,7 @@ fn apply_list_layout(
                 m.aspect_constraint,
             )
         };
-        if own_scale < 0. || !own_scale.is_finite() {
+        if own_scale < 0. {
             return Err("invalid UIScale".into());
         }
         let scale = area.scale * own_scale;
@@ -2762,7 +3273,6 @@ fn apply_list_layout(
             min = [w, h];
             max = [w, h];
         }
-        let anchor = child_props.anchor;
         let name = if sort == 0 {
             header_name_string(ctx, &child)
         } else {
@@ -2775,7 +3285,6 @@ fn apply_list_layout(
             h,
             name,
             order,
-            anchor,
             min,
             max,
             grow,
@@ -2791,6 +3300,38 @@ fn apply_list_layout(
             .unwrap_or(std::cmp::Ordering::Equal),
         _ => std::cmp::Ordering::Equal,
     });
+    if sort == 1 {
+        custom_sort(ctx, layout, &mut items, |item| &item.id);
+    }
+    // A list with a number in it that is no number places nothing: each
+    // item keeps the position it had (0, 0, the screen's corner, if it never
+    // had one) and takes its own size unless that is the NaN. Read on a real
+    // 0.751 client, 24 Dec 2026 (probes gui1 and gui2), for 10x20 and 10x30
+    // items in a 200x200 list: with a {0,10},{inf,0} first item they read 0,
+    // -58 10, INF and 0, -58 10, 30; with {0,10},{nan,0}, 0, -58 0, 0 and 0,
+    // -58 10, 30; the same with an {inf,0} wide item or a NaN Padding. See
+    // `list_content_size` for what AbsoluteContentSize reads then.
+    if !pad.is_finite() || items.iter().any(|item| !(item.w.is_finite() && item.h.is_finite())) {
+        let mut solved_items = Vec::with_capacity(items.len());
+        for item in &items {
+            if item.id.as_ref() == id {
+                b.w = item.w;
+                b.h = item.h;
+                b.x = f64::NAN;
+                b.y = f64::NAN;
+            }
+            solved_items.push((Arc::clone(&item.id), [f64::NAN, f64::NAN, item.w, item.h]));
+        }
+        if scratch.solved_lists.len() < 32 {
+            scratch.solved_lists.push(SolvedListEntry {
+                parent_id: Arc::clone(parent_shared),
+                area_bits,
+                items: solved_items,
+                content: [f64::NAN; 2],
+            });
+        }
+        return Ok(());
+    }
     let main = if direction == 0 { area.w } else { area.h };
     let cross = if direction == 0 { area.h } else { area.w };
     let mut lines: Vec<Vec<usize>> = Vec::new();
@@ -2947,6 +3488,9 @@ fn apply_list_layout(
     } + cross_edge;
     let mut cross_offset = group_cross;
     let mut solved_items = Vec::with_capacity(items.len());
+    let mut content_main = 0f64;
+    let content_cross =
+        line_cross.iter().sum::<f64>() + cross_gap * line_cross.len().saturating_sub(1) as f64;
     for (line_idx, line) in lines.iter().enumerate() {
         let item_sum = line
             .iter()
@@ -2971,6 +3515,11 @@ fn apply_list_layout(
             _ => (pad, 0.),
         };
         let sum = item_sum + flow_gap * line.len().saturating_sub(1) as f64 + edge * 2.;
+        // The room a flex mode spreads between items is no content: 10 and
+        // 40 wide items with Padding 4 read 54 across with SpaceEvenly in a
+        // 200 wide list, and 200 once Fill has grown them (real 0.751
+        // client, 24 Dec 2026, probe gui5).
+        content_main = content_main.max(item_sum + pad * line.len().saturating_sub(1) as f64);
         let main_align = if direction == 0 { horizontal } else { vertical };
         let main_offset = if main_flex >= 2 && !(main_flex == 3 && line.len() == 1) {
             edge
@@ -3011,16 +3560,14 @@ fn apply_list_layout(
                 4 => 0.,
                 _ => 0.,
             };
+            // AnchorPoint does nothing in a list: 10x20 and 10x30 items
+            // with AnchorPoint 0.5, 0.5 and 1, 1 read 10, -38 and 10, -18 in
+            // a frame at 10, -38 (real 0.751 client, 24 Dec 2026, probe
+            // gui3). The same holds in a grid (probe gui4).
             let (ix, iy) = if direction == 0 {
-                (
-                    area.x + cursor - item.anchor[0] * item_w,
-                    area.y + cross_offset + cross_item - item.anchor[1] * item_h,
-                )
+                (area.x + cursor, area.y + cross_offset + cross_item)
             } else {
-                (
-                    area.x + cross_offset + cross_item - item.anchor[0] * item_w,
-                    area.y + cursor - item.anchor[1] * item_h,
-                )
+                (area.x + cross_offset + cross_item, area.y + cursor)
             };
             if item.id.as_ref() == id {
                 b.w = item_w;
@@ -3038,11 +3585,255 @@ fn apply_list_layout(
             parent_id: Arc::clone(parent_shared),
             area_bits,
             items: solved_items,
+            content: if direction == 0 {
+                [content_main, content_cross]
+            } else {
+                [content_cross, content_main]
+            },
         });
     }
     Ok(())
 }
 
+/// One side of a grid cell, in pixels. A cell is never under one pixel: a
+/// {0.22,0},{0.22,0} grid in a 0x0 ScrollingFrame reads AbsoluteCellSize 1, 1
+/// (and content 1, 1) on a real 0.751 client, 23 Dec 2026. A NaN or an
+/// infinite side is one pixel too: CellSize {nan,0},{0,20} and {inf,0},{0,20}
+/// read AbsoluteCellSize 1, 20 (24 Dec 2026, probes gui2 and gui8). The
+/// engine keeps it as a 32-bit float: {0.6,0} of 200 is 120.000008.
+fn grid_cell_side(udim: [f64; 2], extent: f64, scale: f64) -> f64 {
+    let side = f64::from((udim[0] * extent + udim[1] * scale) as f32);
+    if side.is_finite() {
+        side.max(1.)
+    } else {
+        1.
+    }
+}
+
+/// CellSize and CellPadding of the grid `layout`, in pixels in `area`.
+fn grid_cell_and_padding(ctx: &WorldRef, layout: &str, area: Box2) -> Result<([f64; 2], [f64; 2]), String> {
+    let world = ctx.borrow();
+    let udim2 = |key: &str, default: f64| -> Option<([f64; 2], [f64; 2])> {
+        match read_prop_parsed(&world, layout, key, udim2_any) {
+            Some(v) => Some(v),
+            None if read_prop_parsed(&world, layout, key, |_| Some(())).is_some() => None,
+            None => Some(([0., default], [0., default])),
+        }
+    };
+    let (cell_x, cell_y) = if world.nodes.contains_key(layout) { udim2("CellSize", 100.) } else { None }
+        .ok_or("invalid grid CellSize")?;
+    let (pad_x, pad_y) = udim2("CellPadding", 5.).ok_or("invalid grid CellPadding")?;
+    // A NaN CellPadding puts one cell in each line and leaves the cells no
+    // place along it: two 50x20 cells in a frame at 10, -38 read 0, -38 and
+    // 0, -13 (real 0.751 client, 24 Dec 2026, probes gui1 and gui2). An
+    // infinite one is taken the same way.
+    let gap = |udim: [f64; 2], extent: f64| {
+        let gap = f64::from((udim[0] * extent + udim[1] * area.scale) as f32);
+        if gap.is_finite() {
+            gap
+        } else {
+            f64::NAN
+        }
+    };
+    Ok((
+        [grid_cell_side(cell_x, area.w, area.scale), grid_cell_side(cell_y, area.h, area.scale)],
+        [gap(pad_x, area.w), gap(pad_y, area.h)],
+    ))
+}
+
+/// Lays the grid `layout` of `parent_shared` out in `area` (its padded
+/// content area) and returns where the answer is in `scratch.solved_grids`.
+///
+/// Read on a real 0.751 client, 24 Dec 2026 (probes gui6 and gui8), for
+/// 50x20 cells 5 apart in a 200x200 frame at 10, -38:
+///
+/// - A cell whose UISizeConstraint asks for more than a cell spans as many
+///   cells as hold its MinSize, each way, and is then exactly its MinSize:
+///   MinSize 60, 30 takes 2x2 cells and reads 60, 30; MinSize 0, 30 takes 1x2
+///   and reads 0, 30; 105 wide takes two columns and 106 three. One that
+///   spans nothing is the cell, held to MinSize and MaxSize (MaxSize 30, 10
+///   reads 30, 10). With a UIAspectRatioConstraint it spans nothing and the
+///   UISizeConstraint does nothing (MinSize 120, 0 and AspectRatio 1: 20, 20).
+/// - Cells are handed out in order along the line and never go back: a cell
+///   that does not fit what is left of its line starts the next one, and the
+///   cells it left free stay free. After a 3-column cell in line 2, the next
+///   plain cell starts line 3. Cells a taller one covers in later lines are
+///   skipped.
+/// - A span wider than the line still gets its cells: MinSize 500, 0 makes
+///   the grid 10 columns (AbsoluteCellCount 10, 2 and content 545, 45), in a
+///   container that fits one column and with FillDirectionMaxCells 2 alike.
+/// - AbsoluteCellCount is the columns and rows in use, spans included.
+/// - A line holds one cell when cell and padding come to nothing or less
+///   along it (CellPadding {0,-60}: three rows). When they come to exactly
+///   nothing, AbsoluteContentSize, AbsoluteCellCount and AbsoluteCellSize all
+///   read 0, 0 and every cell sits at the start.
+fn solve_grid_layout(
+    ctx: &WorldRef,
+    parent_shared: &Arc<str>,
+    layout: &str,
+    area: Box2,
+    scratch: &mut LayoutScratch,
+) -> Result<usize, String> {
+    let area_bits = area_key_bits(area);
+    if let Some(found) = scratch
+        .solved_grids
+        .iter()
+        .position(|entry| entry.parent_id.as_ref() == parent_shared.as_ref() && entry.area_bits == area_bits)
+    {
+        return Ok(found);
+    }
+    let (cell, pad) = grid_cell_and_padding(ctx, layout, area)?;
+    let vertical = read_enum(ctx, layout, "FillDirection", 0) == 1;
+    let corner = read_enum(ctx, layout, "StartCorner", 0);
+    // A new UIGridLayout sorts by Name, as the other layouts do.
+    let sort = read_enum(ctx, layout, "SortOrder", 0);
+    let limit = read_f64(ctx, layout, "FillDirectionMaxCells", 0.);
+    struct Item {
+        id: Arc<str>,
+        name: String,
+        order: f64,
+        /// Cells spanned, as [columns, rows].
+        span: [usize; 2],
+    }
+    ensure_modifiers(ctx, parent_shared, parent_shared, scratch);
+    let children_range = scratch.modifiers.get(parent_shared.as_ref()).unwrap().gui_children_range;
+    let mut items = Vec::with_capacity((children_range.1 - children_range.0) as usize);
+    // The most cells one item spans each way.
+    const MAX_SPAN: f64 = 4_096.;
+    for idx in children_range.0..children_range.1 {
+        let child = Arc::clone(&scratch.gui_children_arena[idx as usize]);
+        let child_props = ensure_gui_props(ctx, &child, &child, scratch);
+        if !child_props.visible {
+            continue;
+        }
+        ensure_modifiers(ctx, &child, &child, scratch);
+        let (own_scale, child_sc, child_aspect) = {
+            let m = scratch.modifiers.get(child.as_ref()).unwrap();
+            (m.ui_scale, m.size_constraint, m.aspect_constraint)
+        };
+        let mut span = [1usize; 2];
+        if let (Some(sc), None) = (child_sc, child_aspect) {
+            let (min, _) = sc.bounds_at_scale(area.scale * own_scale);
+            for axis in 0..2 {
+                let stride = cell[axis] + pad[axis];
+                if min[axis] > cell[axis] && stride > 0. {
+                    let cells = ((min[axis] + pad[axis]) / stride).ceil();
+                    if cells.is_finite() {
+                        span[axis] = cells.clamp(1., MAX_SPAN) as usize;
+                    }
+                }
+            }
+        }
+        let name = if sort == 0 { header_name_string(ctx, &child) } else { String::new() };
+        items.push(Item { id: child, name, order: child_props.layout_order, span });
+    }
+    match sort {
+        0 => items.sort_by(|a, b| a.name.cmp(&b.name)),
+        2 => items.sort_by(|a, b| a.order.partial_cmp(&b.order).unwrap_or(std::cmp::Ordering::Equal)),
+        _ => custom_sort(ctx, layout, &mut items, |item| &item.id),
+    }
+    let (main, cross) = if vertical { (1, 0) } else { (0, 1) };
+    let extent = if vertical { area.h } else { area.w };
+    let stride = cell[main] + pad[main];
+    let mut capacity = if stride > 0. {
+        // `max` drops a NaN extent.
+        ((extent + pad[main]) / stride).floor().max(1.).min(1e9) as usize
+    } else {
+        1
+    };
+    if limit >= 1. {
+        capacity = capacity.min(limit.min(1e9) as usize);
+    }
+    // Cells of later lines that a taller item covers, as [main start, main
+    // end, cross start, cross end].
+    let mut tall: Vec<[usize; 4]> = Vec::new();
+    let mut used = [0usize; 2];
+    let (mut at, mut line) = (0usize, 0usize);
+    let mut placed = Vec::with_capacity(items.len());
+    let mut work = 0usize;
+    for item in items {
+        let (along, across) = (item.span[main], item.span[cross]);
+        loop {
+            work += 1;
+            if at > 0 && at + along > capacity {
+                at = 0;
+                line += 1;
+                continue;
+            }
+            let blocker = tall
+                .iter()
+                .find(|r| r[0] < at + along && at < r[1] && r[2] < line + across && line < r[3])
+                .map(|r| r[1]);
+            match blocker {
+                // Laid out anyway rather than searched for without end.
+                Some(end) if work < 1_000_000 => {
+                    at = end;
+                    if at >= capacity {
+                        at = 0;
+                        line += 1;
+                    }
+                }
+                _ => break,
+            }
+        }
+        if across > 1 && tall.len() < 4_096 {
+            tall.retain(|r| r[3] > line);
+            tall.push([at, at + along, line, line + across]);
+        }
+        let mut first = [0usize; 2];
+        first[main] = at;
+        first[cross] = line;
+        used[main] = used[main].max(at + along);
+        used[cross] = used[cross].max(line + across);
+        placed.push((item.id, first, item.span));
+        at += along;
+    }
+    let length = |axis: usize| {
+        if used[axis] == 0 {
+            0.
+        } else {
+            (used[axis] as f64 - 1.) * (cell[axis] + pad[axis]) + cell[axis]
+        }
+    };
+    let content = [length(0), length(1)];
+    let h_align = read_enum(ctx, layout, "HorizontalAlignment", 1);
+    let v_align = read_enum(ctx, layout, "VerticalAlignment", 1);
+    let align = |mode: i64, free: f64| match mode {
+        0 => free * 0.5,
+        2 => free,
+        _ => 0.,
+    };
+    let entry = SolvedGridEntry {
+        parent_id: Arc::clone(parent_shared),
+        area_bits,
+        cell,
+        pad,
+        offset: [align(h_align, area.w - content[0]), align(v_align, area.h - content[1])],
+        used,
+        corner,
+        items: placed,
+        content,
+        collapsed: stride == 0.,
+    };
+    if scratch.solved_grids.len() >= 32 {
+        scratch.solved_grids.remove(0);
+    }
+    scratch.solved_grids.push(entry);
+    Ok(scratch.solved_grids.len() - 1)
+}
+
+/// The box of the grid item `id`. A cell sits in the middle of the cells it
+/// takes, whatever its size came out as and whatever its AnchorPoint: with a
+/// UIScale of 2 a 50x20 cell at 10, -38 reads -15, -48 100, 40, and MinSize
+/// 120, 0 over three columns (160 wide) reads 30, -28 120, 0. StartCorner
+/// turns the cell an item starts in around, and its span still runs right
+/// and down from there: that three-column item reads 140, -3 from
+/// BottomRight (real 0.751 client, 24 Dec 2026, probes gui6 and gui8).
+///
+/// The engine works the middle out in 32-bit floats from the container's
+/// corner, counted from the screen's (`raw` is where that is): 120.000008
+/// wide cells in a frame at 10 read 9.99999619, and the second row of them
+/// 87.0000153.
 #[allow(clippy::too_many_arguments)]
 fn apply_grid_layout(
     ctx: &WorldRef,
@@ -3052,320 +3843,57 @@ fn apply_grid_layout(
     own_sc: Option<UiSizeConstraintMod>,
     own_aspect: Option<UiAspectRatioMod>,
     area: Box2,
+    raw: impl Fn() -> [f64; 2],
     b: &mut Box2,
     scratch: &mut LayoutScratch,
 ) -> Result<(), String> {
-    let area_bits = area_key_bits(area);
-    let apply_to_item = |entry: &SolvedGridEntry, b: &mut Box2| -> Result<(), String> {
-        if let Some((_, main, cross, span_x, span_y)) = entry
-            .items
-            .iter()
-            .find(|(item_id, ..)| item_id.as_ref() == id)
-        {
-            let (mut x, mut y) = (
-                if entry.direction == 0 { *main } else { *cross },
-                if entry.direction == 0 { *cross } else { *main },
-            );
-            let (sx_cells, sy_cells) = if entry.direction == 0 {
-                (*span_x, *span_y)
-            } else {
-                (*span_y, *span_x)
-            };
-            if entry.corner & 1 != 0 {
-                x = entry.columns.saturating_sub(x + sx_cells)
-            }
-            if entry.corner & 2 != 0 {
-                y = entry.rows.saturating_sub(y + sy_cells)
-            }
-            let own = b.scale / area.scale.max(f64::MIN_POSITIVE);
-            b.w = entry.cw * own;
-            b.h = entry.ch * own;
-            if let Some(sc) = own_sc {
-                let (min, max) = sc.bounds_at_scale(b.scale);
-                b.w = b.w.clamp(min[0], max[0]);
-                b.h = b.h.clamp(min[1], max[1]);
-            }
-            if let Some(aspect) = own_aspect {
-                apply_aspect_ratio_mod(aspect, &mut b.w, &mut b.h, false)?;
-            }
-            b.x = entry.start_x + x as f64 * (entry.cw + entry.px);
-            b.y = entry.start_y + y as f64 * (entry.ch + entry.py);
-            b.rotation = 0.;
-        }
-        Ok(())
+    let solved = solve_grid_layout(ctx, parent_shared, layout, area, scratch)?;
+    let entry = &scratch.solved_grids[solved];
+    let Some((_, first, span)) = entry.items.iter().find(|(item_id, ..)| item_id.as_ref() == id) else {
+        return Ok(());
     };
-    if let Some(existing) = scratch
-        .solved_grids
-        .iter()
-        .find(|entry| entry.parent_id.as_ref() == parent_shared.as_ref() && entry.area_bits == area_bits)
-    {
-        return apply_to_item(existing, b);
-    }
-    let (cell_x, cell_y) = {
-        let world = ctx.borrow();
-        if world.nodes.contains_key(layout) {
-            match read_prop_parsed(&world, layout, "CellSize", udim2) {
-                Some(v) => Some(v),
-                None => {
-                    if read_prop_parsed(&world, layout, "CellSize", |_| Some(())).is_some() {
-                        None
-                    } else {
-                        Some(([0., 100.], [0., 100.]))
-                    }
-                }
-            }
+    let own = b.scale / area.scale.max(f64::MIN_POSITIVE);
+    let mut size = [entry.cell[0] * own, entry.cell[1] * own];
+    if let Some(aspect) = own_aspect {
+        let [w, h] = &mut size;
+        apply_aspect_ratio_mod(aspect, w, h, false)?;
+    } else if let Some(sc) = own_sc {
+        let (min, max) = sc.bounds_at_scale(b.scale);
+        size = if *span == [1, 1] {
+            [size[0].clamp(min[0], max[0]), size[1].clamp(min[1], max[1])]
         } else {
-            None
-        }
-    }
-    .ok_or("invalid grid CellSize")?;
-    let (pad_x, pad_y) = {
-        let world = ctx.borrow();
-        match read_prop_parsed(&world, layout, "CellPadding", udim2) {
-            Some(v) => Some(v),
-            None => {
-                if read_prop_parsed(&world, layout, "CellPadding", |_| Some(())).is_some() {
-                    None
-                } else {
-                    Some(([0., 5.], [0., 5.]))
-                }
-            }
-        }
-    }
-    .ok_or("invalid grid CellPadding")?;
-    // A cell is never under one pixel: a {0.22,0},{0.22,0} grid in a 0x0
-    // ScrollingFrame reads AbsoluteCellSize 1, 1 (and content 1, 1) on a real
-    // 0.751 client, 23 Dec 2026.
-    let cw = (cell_x[0] * area.w + cell_x[1] * area.scale).max(1.);
-    let ch = (cell_y[0] * area.h + cell_y[1] * area.scale).max(1.);
-    let px = pad_x[0] * area.w + pad_x[1] * area.scale;
-    let py = pad_y[0] * area.h + pad_y[1] * area.scale;
-    if ![cw, ch, px, py].iter().all(|v| v.is_finite()) {
-        return Err("nonfinite grid geometry".into());
-    }
-    let direction = read_enum(ctx, layout, "FillDirection", 0);
-    if direction != 0 && direction != 1 {
-        return Err("invalid grid FillDirection".into());
-    }
-    let corner = read_enum(ctx, layout, "StartCorner", 0);
-    let sort = read_enum(ctx, layout, "SortOrder", 2);
-    if sort == 1 {
-        return Err("UIGridLayout custom sorting is unavailable".into());
-    }
-    let limit = read_f64(ctx, layout, "FillDirectionMaxCells", 0.);
-    if !limit.is_finite() || limit < 0. || limit.fract() != 0. || limit > 1_000_000. {
-        return Err("invalid FillDirectionMaxCells".into());
-    }
-    struct Item {
-        id: Arc<str>,
-        name: String,
-        order: f64,
-        span_x: usize,
-        span_y: usize,
-        coord: (usize, usize),
-    }
-    ensure_modifiers(ctx, parent_shared, parent_shared, scratch);
-    let children_range = scratch
-        .modifiers
-        .get(parent_shared.as_ref())
-        .unwrap()
-        .gui_children_range;
-    let mut items = Vec::with_capacity((children_range.1 - children_range.0) as usize);
-    for idx in children_range.0..children_range.1 {
-        let child = Arc::clone(&scratch.gui_children_arena[idx as usize]);
-        let child_props = ensure_gui_props(ctx, &child, &child, scratch);
-        if !child_props.visible {
-            continue;
-        }
-        ensure_modifiers(ctx, &child, &child, scratch);
-        let (own_scale, child_sc) = {
-            let m = scratch.modifiers.get(child.as_ref()).unwrap();
-            (m.ui_scale, m.size_constraint)
+            min
         };
-        if own_scale < 0. || !own_scale.is_finite() {
-            return Err("invalid UIScale".into());
-        }
-        let (mut sx, mut sy) = (1usize, 1usize);
-        let child_scale = area.scale * own_scale;
-        if let Some(sc) = child_sc {
-            let (min, _) = sc.bounds_at_scale(child_scale);
-            let span = |required: f64, size: f64, gap: f64| -> Result<usize, String> {
-                if required <= size {
-                    return Ok(1);
-                }
-                if size + gap <= 0. {
-                    return Err("grid span requires positive cell stride".into());
-                }
-                let cells = ((required + gap) / (size + gap)).ceil();
-                if !cells.is_finite() || cells > 1_000_000. {
-                    return Err("grid span exceeds limit".into());
-                }
-                Ok(cells.max(1.) as usize)
-            };
-            sx = span(min[0], cw, px)?;
-            sy = span(min[1], ch, py)?;
-        }
-        let name = if sort == 0 {
-            header_name_string(ctx, &child)
+    }
+    let start = [area.x, area.y];
+    // Halves and whole pixels come out the same in 32 and 64 bits.
+    let even = |v: f64| (v * 2.).fract() == 0. && v.abs() < 4_194_304.;
+    let mut origin = None;
+    let mut place = [0f64; 2];
+    for axis in 0..2 {
+        let stride = entry.cell[axis] + entry.pad[axis];
+        let turned = entry.corner & (1 << axis) != 0;
+        let index = if entry.collapsed {
+            0
+        } else if turned {
+            entry.used[axis].saturating_sub(first[axis] + 1)
         } else {
-            String::new()
+            first[axis]
         };
-        let order = child_props.layout_order;
-        items.push(Item {
-            id: child,
-            name,
-            order,
-            span_x: sx,
-            span_y: sy,
-            coord: (0, 0),
-        });
-    }
-    items.sort_by(|a, b| match sort {
-        0 => a.name.cmp(&b.name),
-        2 => a
-            .order
-            .partial_cmp(&b.order)
-            .unwrap_or(std::cmp::Ordering::Equal),
-        _ => std::cmp::Ordering::Equal,
-    });
-    let main_size = if direction == 0 { area.w } else { area.h };
-    let cell_main = if direction == 0 { cw } else { ch };
-    let gap_main = if direction == 0 { px } else { py };
-    let total_main = items
-        .iter()
-        .map(|i| if direction == 0 { i.span_x } else { i.span_y })
-        .sum::<usize>()
-        .max(1);
-    let fit = if cell_main + gap_main > 0. {
-        ((main_size + gap_main) / (cell_main + gap_main))
-            .floor()
-            .max(1.) as usize
-    } else {
-        total_main
-    };
-    let mut capacity = fit.min(total_main).max(1);
-    if limit > 0. {
-        capacity = capacity.min(limit as usize)
-    }
-    scratch.grid_occupancy.clear();
-    let mut grid_rows = 0usize;
-    let mut count = 0usize;
-    let mut used_main = 0usize;
-    let mut used_cross = 0usize;
-    for item in &mut items {
-        let (sm, sc) = if direction == 0 {
-            (item.span_x, item.span_y)
+        let taken = span[axis] as f64 * entry.cell[axis] + (span[axis] as f64 - 1.) * entry.pad[axis];
+        let (offset, half, half_taken) = (entry.offset[axis], size[axis] * 0.5, taken * 0.5);
+        place[axis] = if [start[axis], offset, stride, half, half_taken].into_iter().all(even) {
+            start[axis] + offset + index as f64 * stride + half_taken - half
         } else {
-            (item.span_y, item.span_x)
+            let raw = *origin.get_or_insert_with(&raw);
+            let from = (start[axis] - raw[axis]) as f32;
+            let middle = from + ((offset as f32 + index as f32 * stride as f32) + half_taken as f32);
+            f64::from(middle - half as f32) + raw[axis]
         };
-        if sm > capacity {
-            return Err("grid cell span exceeds fill capacity".into());
-        }
-        let mut found = None;
-        let mut attempts = 0usize;
-        'search: for cross in 0..1_000_000usize {
-            for main in 0..=capacity - sm {
-                attempts += 1;
-                if attempts > 2_000_000 {
-                    return Err("grid packing work limit exceeded".into());
-                }
-                let mut free = true;
-                for y in cross..cross + sc {
-                    if y >= grid_rows {
-                        break;
-                    }
-                    let row_base = y * capacity;
-                    for x in main..main + sm {
-                        if scratch.grid_occupancy[row_base + x] {
-                            free = false;
-                            break;
-                        }
-                    }
-                    if !free {
-                        break;
-                    }
-                }
-                if free {
-                    found = Some((main, cross));
-                    break 'search;
-                }
-            }
-        }
-        let (main, cross) = found.ok_or("grid cell count exceeds layout limit")?;
-        let needed_rows = cross + sc;
-        count = count.max(needed_rows.saturating_mul(capacity));
-        if count > 2_000_000 {
-            return Err("grid cell budget exceeded".into());
-        }
-        if needed_rows > grid_rows {
-            scratch.grid_occupancy.resize(needed_rows * capacity, false);
-            grid_rows = needed_rows;
-        }
-        for y in cross..cross + sc {
-            let row_base = y * capacity;
-            for x in main..main + sm {
-                scratch.grid_occupancy[row_base + x] = true;
-            }
-        }
-        item.coord = (main, cross);
-        used_main = used_main.max(main + sm);
-        used_cross = used_cross.max(cross + sc);
     }
-    let columns = if direction == 0 {
-        used_main
-    } else {
-        used_cross
-    };
-    let rows = if direction == 0 {
-        used_cross
-    } else {
-        used_main
-    };
-    let width = if columns == 0 {
-        0.
-    } else {
-        (columns as f64 - 1.) * (cw + px) + cw
-    };
-    let height = if rows == 0 {
-        0.
-    } else {
-        (rows as f64 - 1.) * (ch + py) + ch
-    };
-    let h_align = read_enum(ctx, layout, "HorizontalAlignment", 1);
-    let v_align = read_enum(ctx, layout, "VerticalAlignment", 1);
-    let align = |mode: i64, free: f64| {
-        if mode == 0 {
-            free * 0.5
-        } else if mode == 2 {
-            free
-        } else {
-            0.
-        }
-    };
-    let start_x = area.x + align(h_align, area.w - width);
-    let start_y = area.y + align(v_align, area.h - height);
-    let entry = SolvedGridEntry {
-        parent_id: Arc::clone(parent_shared),
-        area_bits,
-        cw,
-        ch,
-        px,
-        py,
-        start_x,
-        start_y,
-        columns,
-        rows,
-        direction,
-        corner,
-        items: items
-            .into_iter()
-            .map(|item| (item.id, item.coord.0, item.coord.1, item.span_x, item.span_y))
-            .collect(),
-    };
-    apply_to_item(&entry, b)?;
-    if scratch.solved_grids.len() < 32 {
-        scratch.solved_grids.push(entry);
-    }
+    [b.x, b.y] = place;
+    [b.w, b.h] = size;
+    b.rotation = 0.;
     Ok(())
 }
 
@@ -3460,9 +3988,6 @@ fn apply_page_layout(
         return Err("invalid UIPageLayout.FillDirection".into());
     }
     let sort = read_enum(ctx, layout, "SortOrder", 0);
-    if sort == 1 {
-        return Err("UIPageLayout custom sorting is unavailable".into());
-    }
     let h_align = read_enum(ctx, layout, "HorizontalAlignment", 1);
     let v_align = read_enum(ctx, layout, "VerticalAlignment", 1);
     let pad = read_udim(
@@ -3517,8 +4042,12 @@ fn apply_page_layout(
             .unwrap_or(std::cmp::Ordering::Equal),
         _ => std::cmp::Ordering::Equal,
     });
+    if sort == 1 {
+        custom_sort(ctx, layout, &mut items, |item| &item.id);
+    }
 
     let mut solved_items = Vec::with_capacity(items.len());
+    let mut content = [0f64; 2];
     if !items.is_empty() {
         let active_idx = {
             let world = ctx.borrow();
@@ -3547,20 +4076,11 @@ fn apply_page_layout(
             }
         };
 
-        let mut rel = Vec::with_capacity(items.len());
-        let mut cursor = 0.0;
-        for i in 0..items.len() {
-            if i > 0 {
-                let prev_main = if direction == 0 {
-                    items[i - 1].w
-                } else {
-                    items[i - 1].h
-                };
-                cursor += prev_main + pad;
-            }
-            rel.push(cursor);
-        }
-
+        // Each page has the container's whole extent to itself, whatever its
+        // own size, and is aligned inside that: 50x20 and 60x30 pages in a
+        // 200x200 frame with PaddingLeft 10 and PaddingTop 7 sit 190 apart,
+        // at 20, -31 and 210, -31, and AbsoluteContentSize reads 380, 193
+        // (real 0.751 client, 24 Dec 2026, probe gui5).
         let align_offset = |mode: i64, free: f64| match mode {
             0 => free * 0.5,
             2 => free,
@@ -3570,16 +4090,19 @@ fn apply_page_layout(
         let cross_align = if direction == 0 { v_align } else { h_align };
         let area_main = if direction == 0 { area.w } else { area.h };
         let area_cross = if direction == 0 { area.h } else { area.w };
-        let active_main = if direction == 0 {
-            items[active_idx].w
+        let stride = area_main + pad;
+        let pages = items.len() as f64;
+        let content_main = pages * area_main + (pages - 1.) * pad;
+        content = if direction == 0 {
+            [content_main, area_cross]
         } else {
-            items[active_idx].h
+            [area_cross, content_main]
         };
-        let active_origin = align_offset(main_align, area_main - active_main);
-        let active_rel = rel[active_idx];
 
         for (i, item) in items.iter().enumerate() {
-            let main_pos = active_origin + (rel[i] - active_rel);
+            let main_size = if direction == 0 { item.w } else { item.h };
+            let main_pos = (i as f64 - active_idx as f64) * stride
+                + align_offset(main_align, area_main - main_size);
             let cross_size = if direction == 0 { item.h } else { item.w };
             let cross_pos = align_offset(cross_align, area_cross - cross_size);
             let (ix, iy) = if direction == 0 {
@@ -3603,6 +4126,7 @@ fn apply_page_layout(
             parent_id: Arc::clone(parent_shared),
             area_bits,
             items: solved_items,
+            content,
         });
     }
     Ok(())
@@ -3632,9 +4156,6 @@ fn solve_table_entry<'a>(
         return Err("invalid UITableLayout.FillDirection".into());
     }
     let sort = read_enum(ctx, layout, "SortOrder", 0);
-    if sort == 1 {
-        return Err("UITableLayout custom sorting is unavailable".into());
-    }
     let fill_cols = read_bool(ctx, layout, "FillEmptySpaceColumns", false);
     let fill_rows = read_bool(ctx, layout, "FillEmptySpaceRows", false);
     let h_align = read_enum(ctx, layout, "HorizontalAlignment", 1);
@@ -3783,6 +4304,9 @@ fn solve_table_entry<'a>(
             .unwrap_or(std::cmp::Ordering::Equal),
         _ => std::cmp::Ordering::Equal,
     });
+    if sort == 1 {
+        custom_sort(ctx, layout, &mut majors, |major| &major.id);
+    }
 
     let (num_rows, num_cols) = if major_axis == 0 {
         (
@@ -4883,9 +5407,6 @@ fn resolve_page_layout_pages(ctx: &WorldRef, layout_id: &str) -> Result<(Vec<Str
         return Ok((Vec::new(), None));
     };
     let sort = read_enum(ctx, layout_id, "SortOrder", 0);
-    if sort == 1 {
-        return Err("UIPageLayout custom sorting is unavailable".into());
-    }
     let raw_children = ctx.borrow().live_children(&container);
     let mut pages: Vec<(String, String, f64)> = Vec::new();
     for child in raw_children {
@@ -4912,6 +5433,9 @@ fn resolve_page_layout_pages(ctx: &WorldRef, layout_id: &str) -> Result<(Vec<Str
         2 => a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal),
         _ => std::cmp::Ordering::Equal,
     });
+    if sort == 1 {
+        custom_sort(ctx, layout_id, &mut pages, |page| &page.0);
+    }
     let page_ids: Vec<String> = pages.into_iter().map(|(id, _, _)| id).collect();
     if page_ids.is_empty() {
         return Ok((page_ids, None));
@@ -5892,8 +6416,9 @@ fn set_size_constraint_property(
     }
     let encoded = super::values::to_json(lua, &value)?;
     // Roblox (real 0.751 client): any Vector2 is stored as written, negative
-    // components included (`MinSize = Vector2.new(1.5, -2.25)` reads back so).
-    if vector2_or_inf(&encoded).is_none() {
+    // components included (`MinSize = Vector2.new(1.5, -2.25)` reads back so)
+    // and NaN too (`MaxSize = Vector2.new(0/0, math.huge)` reads NAN, INF).
+    if vector2_any(&encoded).is_none() {
         return Err(err(format!("{key} requires Vector2")));
     }
     world::set_property(lua, ctx, id, key, encoded)?;
@@ -6305,6 +6830,10 @@ fn absolute_box(ctx: &WorldRef, id: &str) -> Box2 {
     let size = disp.size;
     let rooted = gui_tree_is_rooted(ctx, id);
     if !rooted {
+        // A ScreenGui that left the DataModel reads its box on screen still.
+        if let Some([x, y, w, h]) = left_layer_box(ctx, id) {
+            return Box2 { x, y, w, h, scale: 1., ..Box2::default() };
+        }
         if let Some([w, h]) = unrooted_layer_size(ctx, id) {
             return Box2 { w, h, scale: 1., ..Box2::default() };
         }
@@ -6330,7 +6859,6 @@ fn absolute_box(ctx: &WorldRef, id: &str) -> Box2 {
     };
     computed
         .ok()
-        .filter(|b| rooted || b.attached || b.w != 0. || b.h != 0.)
         .unwrap_or_else(|| detached_box(ctx, id, size.unwrap_or([0., 0.]), 0))
 }
 
@@ -6473,13 +7001,12 @@ fn absolute_value(
     } else {
         absolute_box(ctx, id)
     };
-    let value = match key {
-        "AbsoluteSize" => json!({"$vector2":[b.w,b.h]}),
-        "AbsolutePosition" => json!({"$vector2":[b.x,b.y]}),
-        "AbsoluteRotation" => json!(b.rotation),
-        _ => return Ok(None),
-    };
-    super::values::from_json(lua, &value).map(Some)
+    match key {
+        "AbsoluteSize" => display_vector(lua, b.w, b.h).map(Some),
+        "AbsolutePosition" => display_vector(lua, b.x, b.y).map(Some),
+        "AbsoluteRotation" => super::values::from_json(lua, &json!(b.rotation)).map(Some),
+        _ => Ok(None),
+    }
 }
 /// The rectangle the in-experience chat (ExpChat, a CoreScript) lays a
 /// TextChatService configuration's part out in, as it writes the config's
@@ -6597,8 +7124,11 @@ fn absolute_rotation(
 ) -> mlua::Result<Option<mlua::Value>> {
     absolute_value(lua, ctx, id, "AbsoluteRotation")
 }
+/// A Vector2 for a script. Through tagged numbers: a bare `json!` turns an
+/// infinite size or a NaN content size into null.
 fn display_vector(lua: &mlua::Lua, x: f64, y: f64) -> mlua::Result<mlua::Value> {
-    super::values::from_json(lua, &json!({"$vector2":[x,y]}))
+    let number = super::values::json_number_tagged;
+    super::values::from_json(lua, &json!({"$vector2":[number(x), number(y)]}))
 }
 fn absolute_canvas_size(
     lua: &mlua::Lua,
@@ -6668,8 +7198,12 @@ fn absolute_window_size(
     // Roblox (checked): each scrolling axis gives up the bar's thickness plus
     // the frame's border (BorderSizePixel 1, bar 12: a 100x50 frame showing
     // both bars reads 87x37; bar 0 still reads 99x49).
-    let bar = read_f64(ctx, id, "ScrollBarThickness", 12.).max(0.)
-        + read_f64(ctx, id, "BorderSizePixel", 1.).max(0.);
+    // Under a UIScale the bar and border scale with the frame: a 100x100
+    // frame with bar 20 at Scale 3 reads 237, 237 (300 less 21 x 3) on a real
+    // 0.751 client (24 Dec 2026, probe gui2).
+    let bar = (read_f64(ctx, id, "ScrollBarThickness", 12.).max(0.)
+        + read_f64(ctx, id, "BorderSizePixel", 1.).max(0.))
+        * if box_.scale.is_finite() && box_.scale > 0. { box_.scale } else { 1. };
     let [can_x, can_y] = scroll_bars_shown(axes, canvas, [box_.w, box_.h], bar);
     // What is left can go below zero; it reads as its size (a 0x0 frame
     // with CanvasSize 0, 1 and bar 5 shows both bars and reads 5, 5).
@@ -6728,11 +7262,22 @@ fn absolute_content_size(
         let area = box_for_scratch(ctx, &container, disp, scratch, None, 0)?.normalized();
         let container_shared = shared_id_for(ctx, &container);
         ensure_modifiers(ctx, &container, &container_shared, scratch);
-        let range = scratch
-            .modifiers
-            .get(container_shared.as_ref())
-            .unwrap()
-            .gui_children_range;
+        let (range, arranges) = {
+            let mods = scratch.modifiers.get(container_shared.as_ref()).unwrap();
+            (mods.gui_children_range, mods.arranged_by(id))
+        };
+        if !arranges {
+            // Another layout came first (see `NodeModifiers::arranges`).
+            if !is_page {
+                return Ok((0., 0.));
+            }
+            let content = padded_container_area(ctx, &container, &container_shared, area, scratch);
+            return Ok(if read_enum(ctx, id, "FillDirection", 0) == 0 {
+                (0., content.h)
+            } else {
+                (content.w, 0.)
+            });
+        }
         if is_page {
             let mut min_x = f64::INFINITY;
             let mut max_x = f64::NEG_INFINITY;
@@ -6751,27 +7296,132 @@ fn absolute_content_size(
                 max_y = max_y.max(b.y - area.y + b.h);
                 any = true;
             }
+            let content = padded_container_area(ctx, &container, &container_shared, area, scratch);
             if !any {
-                return Ok((0., 0.));
+                // No pages: nothing along them and the container's content
+                // extent across. In a 200x120 frame that reads 0, 120
+                // (200, 0 when the pages run down), and 0, 113 under a
+                // PaddingTop of 7 (real 0.751 client, 24 Dec 2026, probe
+                // gui9).
+                return Ok(if read_enum(ctx, id, "FillDirection", 0) == 0 {
+                    (0., content.h)
+                } else {
+                    (content.w, 0.)
+                });
+            }
+            let content_bits = area_key_bits(content);
+            if let Some(entry) = scratch.solved_pages.iter().find(|entry| {
+                entry.parent_id.as_ref() == container_shared.as_ref() && entry.area_bits == content_bits
+            }) {
+                return Ok((entry.content[0].max(0.), entry.content[1].max(0.)));
             }
             return Ok(((max_x - min_x).max(0.), (max_y - min_y).max(0.)));
         }
+        // The content is what the items and the gaps between them take: it
+        // leaves out the container's UIPadding and where the alignment puts
+        // the items. 10x20 and 10x30 items in a list with PaddingLeft 10 and
+        // PaddingTop 7 read 10, 50, and two 50x20 cells in such a grid 105,
+        // 20 (real 0.751 client, 24 Dec 2026, probes gui3 and gui4).
+        let content = padded_container_area(ctx, &container, &container_shared, area, scratch);
         let mut width = 0f64;
         let mut height = 0f64;
+        let mut items = Vec::new();
         for idx in range.0..range.1 {
             let child = Arc::clone(&scratch.gui_children_arena[idx as usize]);
             if !ensure_gui_props(ctx, &child, &child, scratch).visible {
                 continue;
             }
             let b = box_for_scratch(ctx, &child, disp, scratch, None, 0)?;
-            width = width.max(b.x - area.x + b.w);
-            height = height.max(b.y - area.y + b.h);
+            width = width.max(b.x - content.x + b.w);
+            height = height.max(b.y - content.y + b.h);
+            items.push(b);
+        }
+        let content_bits = area_key_bits(content);
+        let solved = |parent: &Arc<str>, bits: &[u64; 5]| {
+            parent.as_ref() == container_shared.as_ref() && *bits == content_bits
+        };
+        if cls == "UIListLayout" {
+            if let Some(entry) =
+                scratch.solved_lists.iter().find(|entry| solved(&entry.parent_id, &entry.area_bits))
+            {
+                [width, height] = entry.content;
+            }
+        } else if cls == "UIGridLayout" {
+            if let Some(entry) =
+                scratch.solved_grids.iter().find(|entry| solved(&entry.parent_id, &entry.area_bits))
+            {
+                [width, height] = if entry.collapsed { [0.; 2] } else { entry.content };
+            }
+        }
+        if !area.no_place && !area.no_measure {
+            if cls == "UIListLayout" {
+                if let Some(bad) = list_content_size(ctx, id, &items) {
+                    return Ok(bad);
+                }
+            } else if cls == "UIGridLayout" {
+                // A NaN CellPadding leaves that way no content size: 0, 45
+                // for two 50x20 cells one under the other (real 0.751
+                // client, 24 Dec 2026, probe gui2).
+                let world = ctx.borrow();
+                if let Some((px, py)) = read_prop_parsed(&world, id, "CellPadding", udim2_any) {
+                    if px.iter().any(|v| v.is_nan()) {
+                        width = 0.;
+                    }
+                    if py.iter().any(|v| v.is_nan()) {
+                        height = 0.;
+                    }
+                }
+            }
         }
         Ok((width, height))
     })
     .map_err(err)?;
-    display_vector(lua, width.max(0.), height.max(0.)).map(Some)
+    let floor = |v: f64| if v.is_nan() { v } else { v.max(0.) };
+    display_vector(lua, floor(width), floor(height)).map(Some)
 }
+
+/// AbsoluteContentSize of a UIListLayout that placed nothing (see
+/// `apply_list_layout`), `None` for a list in order. Read on a real 0.751
+/// client, 24 Dec 2026 (probes gui1 and gui2), for a vertical list: NAN, INF
+/// when an item is infinitely tall, and NAN, NAN when an item's height is NaN,
+/// an item is infinitely wide or the Padding is NaN.
+fn list_content_size(ctx: &WorldRef, layout: &str, items: &[Box2]) -> Option<(f64, f64)> {
+    if !items.iter().any(|b| b.no_place) {
+        return None;
+    }
+    let horizontal = read_enum(ctx, layout, "FillDirection", 1) == 0;
+    let along = |b: &Box2| if horizontal { b.w } else { b.h };
+    let across = |b: &Box2| if horizontal { b.h } else { b.w };
+    // An item whose size came out NaN shows the size it had, marked unmeasured.
+    let nan_item = items.iter().any(|b| b.no_measure && b.w.is_finite() && b.h.is_finite());
+    let endless = items.iter().any(|b| along(b) == f64::INFINITY);
+    let tidy_across = items.iter().all(|b| across(b).is_finite());
+    let main = if endless && !nan_item && tidy_across { f64::INFINITY } else { f64::NAN };
+    Some(if horizontal { (main, f64::NAN) } else { (f64::NAN, main) })
+}
+/// The UIGridLayout `id` as it is laid out in its container (see
+/// `solve_grid_layout`); `None` when it has no container, or another layout
+/// came first there (see `NodeModifiers::arranges`).
+fn read_solved_grid<R>(
+    ctx: &WorldRef,
+    id: &str,
+    read: impl FnOnce(&SolvedGridEntry) -> R,
+) -> Result<Option<R>, String> {
+    let Some(container) = parent(ctx, id) else { return Ok(None) };
+    let disp = DisplayInfo::from_world(&ctx.borrow());
+    read_pass(ctx, id, |scratch| {
+        let area = box_for_scratch(ctx, &container, disp, scratch, None, 0)?.normalized();
+        let shared = shared_id_for(ctx, &container);
+        ensure_modifiers(ctx, &container, &shared, scratch);
+        if !scratch.modifiers.get(shared.as_ref()).unwrap().arranged_by(id) {
+            return Ok(None);
+        }
+        let content = padded_container_area(ctx, &container, &shared, area, scratch);
+        let solved = solve_grid_layout(ctx, &shared, id, content, scratch)?;
+        Ok(Some(read(&scratch.solved_grids[solved])))
+    })
+}
+
 fn absolute_cell_size(
     lua: &mlua::Lua,
     ctx: &WorldRef,
@@ -6780,16 +7430,29 @@ fn absolute_cell_size(
     if !class_is(ctx, id, "UIGridLayout") {
         return Ok(None);
     }
-    let disp = DisplayInfo::from_world(&ctx.borrow());
-    // Roblox (checked): with no parent the cells are sized against an empty area.
-    let area = match parent(ctx, id) {
-        Some(container) => read_pass(ctx, id, |scratch| box_for_scratch(ctx, &container, disp, scratch, None, 0))
-            .map_err(err)?,
-        None => Box2 { scale: 1.0, ..Box2::default() },
+    let cell = read_solved_grid(ctx, id, |grid| if grid.collapsed { [0.; 2] } else { grid.cell })
+        .map_err(err)?;
+    let cell = match cell {
+        Some(cell) => cell,
+        // Roblox (checked): with no parent the cells are sized against an
+        // empty area.
+        None => {
+            let disp = DisplayInfo::from_world(&ctx.borrow());
+            let area = match parent(ctx, id) {
+                Some(container) => {
+                    read_pass(ctx, id, |scratch| box_for_scratch(ctx, &container, disp, scratch, None, 0))
+                        .map_err(err)?
+                        .normalized()
+                }
+                None => Box2 { scale: 1.0, ..Box2::default() },
+            };
+            grid_cell_and_padding(ctx, id, area).map_err(err)?.0
+        }
     };
-    let (cw, ch) = absolute_cell_size_json(ctx, id, area);
-    display_vector(lua, cw, ch).map(Some)
+    display_vector(lua, cell[0], cell[1]).map(Some)
 }
+
+/// The columns and rows a grid has in use (see `solve_grid_layout`).
 fn absolute_cell_count(
     lua: &mlua::Lua,
     ctx: &WorldRef,
@@ -6798,69 +7461,10 @@ fn absolute_cell_count(
     if !class_is(ctx, id, "UIGridLayout") {
         return Ok(None);
     }
-    let Some(container) = parent(ctx, id) else {
-        return display_vector(lua, 0., 0.).map(Some);
-    };
-    let disp = DisplayInfo::from_world(&ctx.borrow());
-    let (area, mut count) = read_pass(ctx, id, |scratch| -> Result<(Box2, usize), String> {
-        let area = box_for_scratch(ctx, &container, disp, scratch, None, 0)?;
-        let container_shared = shared_id_for(ctx, &container);
-        ensure_modifiers(ctx, &container, &container_shared, scratch);
-        let range = scratch
-            .modifiers
-            .get(container_shared.as_ref())
-            .unwrap()
-            .gui_children_range;
-        let mut count = 0usize;
-        for idx in range.0..range.1 {
-            let child = Arc::clone(&scratch.gui_children_arena[idx as usize]);
-            if ensure_gui_props(ctx, &child, &child, scratch).visible {
-                count += 1;
-            }
-        }
-        Ok((area, count))
-    })
-    .map_err(err)?;
-    let _ = &mut count;
-    let (cw, ch) = absolute_cell_size_json(ctx, id, area);
-    let direction = read_enum(ctx, id, "FillDirection", 0);
-    let (px, py) = {
-        let world = ctx.borrow();
-        read_prop_parsed(&world, id, "CellPadding", udim2).unwrap_or(([0., 5.], [0., 5.]))
-    };
-    let dx = px[0] * area.w + px[1] * area.scale;
-    let dy = py[0] * area.h + py[1] * area.scale;
-    let limit = read_f64(ctx, id, "FillDirectionMaxCells", 0.);
-    let main = if direction == 0 { area.w } else { area.h };
-    let size = if direction == 0 { cw } else { ch };
-    let gap = if direction == 0 { dx } else { dy };
-    let mut columns = if size + gap > 0. {
-        ((main + gap) / (size + gap)).floor().max(1.) as usize
-    } else {
-        count.max(1)
-    };
-    if limit > 0. {
-        columns = columns.min(limit as usize)
-    }
-    columns = columns.min(count.max(1));
-    let rows = count.div_ceil(columns.max(1));
-    let (x, y) = if direction == 0 {
-        (columns, rows)
-    } else {
-        (rows, columns)
-    };
-    display_vector(lua, x as f64, y as f64).map(Some)
-}
-fn absolute_cell_size_json(ctx: &WorldRef, id: &str, area: Box2) -> (f64, f64) {
-    let (x, y) = {
-        let world = ctx.borrow();
-        read_prop_parsed(&world, id, "CellSize", udim2).unwrap_or(([0., 100.], [0., 100.]))
-    };
-    // Never under one pixel, as the grid itself lays cells out.
-    (
-        (x[0] * area.w + x[1] * area.scale).max(1.),
-        (y[0] * area.h + y[1] * area.scale).max(1.),
-    )
+    let used = read_solved_grid(ctx, id, |grid| if grid.collapsed { [0; 2] } else { grid.used })
+        .map_err(err)?
+        .unwrap_or([0; 2]);
+    display_vector(lua, used[0] as f64, used[1] as f64).map(Some)
 }
 
 fn project_players_and_terrain(ctx: &WorldRef, frame: &mut Json) {
@@ -7361,9 +7965,7 @@ fn detached_box(ctx: &WorldRef, id: &str, display: [f64; 2], depth: usize) -> Bo
         w,
         h,
         scale: 1.,
-        rotation: 0.,
-        screen_offset: [0.; 2],
-        attached: false,
         basis: [p.w, p.h],
+        ..Box2::default()
     }
 }
