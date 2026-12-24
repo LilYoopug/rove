@@ -1,0 +1,194 @@
+name: Release smoke test
+
+# Installs a release's packages on clean GitHub machines the way a first-time
+# user would, opens the app, takes a screenshot and runs the bundled worker.
+# Start it from the Actions tab with a release tag. A draft release works too,
+# so a release can be checked before anyone can download it.
+#
+# Every job uploads its screenshots and logs; a job fails when the installer
+# fails, the app does not stay open, or the worker does not start.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to test (for example rove-2026.12.24)"
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: Windows (${{ matrix.os }}, ${{ matrix.installer }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+        installer: [setup, msi]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - name: Download the release like a user would
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "${{ inputs.tag }}" --repo "${{ github.repository }}" --dir dl `
+            --pattern 'Rove-Windows-x64-setup.exe' --pattern 'Rove-Windows-x64.msi' --pattern 'rove-session-worker-windows-x64.exe'
+          if ($LASTEXITCODE -ne 0) { throw 'download failed' }
+          Get-ChildItem dl
+
+      - name: Install
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force out | Out-Null
+          if ('${{ matrix.installer }}' -eq 'msi') {
+            $p = Start-Process msiexec -ArgumentList '/i', "$PWD\dl\Rove-Windows-x64.msi", '/qn', '/l*v', "$PWD\out\install.log" -Wait -PassThru
+          } else {
+            $p = Start-Process "$PWD\dl\Rove-Windows-x64-setup.exe" -ArgumentList '/S' -Wait -PassThru
+          }
+          "installer exit code: $($p.ExitCode)"
+          if ($p.ExitCode -ne 0) { throw "installer failed with $($p.ExitCode)" }
+          $exe = Get-ChildItem 'C:\Program Files\Rove', "$env:LOCALAPPDATA\Rove", "$env:LOCALAPPDATA\Programs\Rove" -Recurse -Filter *.exe -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -notmatch 'session-worker|uninstall' } | Select-Object -First 1
+          if (-not $exe) { throw 'the app was not found after installing' }
+          "app: $($exe.FullName)"
+          "APP=$($exe.FullName)" | Out-File -Append $env:GITHUB_ENV
+          $worker = Get-ChildItem $exe.DirectoryName -Filter 'rove-session-worker*.exe' | Select-Object -First 1
+          if (-not $worker) { throw 'the bundled worker is missing next to the app' }
+          "WORKER=$($worker.FullName)" | Out-File -Append $env:GITHUB_ENV
+
+      - name: Open the app and look at it
+        shell: pwsh
+        run: |
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          $app = Start-Process $env:APP -PassThru
+          Start-Sleep -Seconds 30
+          $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+          $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+          [System.Drawing.Graphics]::FromImage($bmp).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+          $bmp.Save("$PWD\out\app.png")
+          $app.Refresh()
+          if ($app.HasExited) { throw "the app closed by itself (exit code $($app.ExitCode))" }
+          "the app is still open after 30 s"
+          Stop-Process -Id $app.Id -Force
+
+      - name: Run the worker
+        shell: pwsh
+        run: |
+          foreach ($w in @($env:WORKER, "$PWD\dl\rove-session-worker-windows-x64.exe")) {
+            $out = & $w --help 2>&1 | Out-String
+            $out.Substring(0, [Math]::Min(300, $out.Length))
+            if ($out -notmatch 'rove terminal') { throw "$w did not start" }
+          }
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-${{ matrix.os }}-${{ matrix.installer }}
+          path: out/
+
+  macos:
+    name: macOS (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-14, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - name: Download the release like a user would
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "${{ inputs.tag }}" --repo "${{ github.repository }}" --dir dl --pattern 'Rove-macOS-arm64.dmg'
+          ls -la dl
+          # A browser marks downloads as quarantined; Gatekeeper then checks the app on first open.
+          xattr -w com.apple.quarantine "0081;$(printf %x "$(date +%s)");Safari;" dl/Rove-macOS-arm64.dmg
+
+      - name: Install (drag Rove to Applications)
+        run: |
+          mkdir -p out
+          hdiutil attach -nobrowse -mountpoint /Volumes/RoveDMG dl/Rove-macOS-arm64.dmg
+          ls -la /Volumes/RoveDMG
+          ditto /Volumes/RoveDMG/Rove.app /Applications/Rove.app
+          hdiutil detach /Volumes/RoveDMG
+          codesign --verify --deep --strict --verbose=2 /Applications/Rove.app 2>&1 | tee out/codesign.txt
+          spctl --assess --type execute --verbose=4 /Applications/Rove.app 2>&1 | tee out/gatekeeper.txt
+          xcrun stapler validate /Applications/Rove.app 2>&1 | tee out/stapler.txt || true
+          grep -q 'accepted' out/gatekeeper.txt
+
+      - name: Open the app and look at it
+        run: |
+          open /Applications/Rove.app
+          sleep 30
+          screencapture -x out/app.png || true
+          pgrep -fl 'Rove.app/Contents/MacOS' | tee out/processes.txt
+          test -s out/processes.txt
+          pkill -f 'Rove.app/Contents/MacOS' || true
+
+      - name: Run the worker
+        run: |
+          w=$(ls /Applications/Rove.app/Contents/MacOS/rove-session-worker* | head -1)
+          "$w" --help 2>&1 | head -5 | tee out/worker.txt
+          grep -q 'rove terminal' out/worker.txt
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: macos-${{ matrix.os }}
+          path: out/
+
+  linux:
+    name: Linux (${{ matrix.os }}, ${{ matrix.package }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04]
+        package: [deb, AppImage]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - name: Download the release like a user would
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "${{ inputs.tag }}" --repo "${{ github.repository }}" --dir dl --pattern 'Rove-Linux-x64.${{ matrix.package }}'
+          ls -la dl
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xvfb imagemagick fuse3 > /dev/null
+
+      - name: Install
+        run: |
+          mkdir -p out
+          if [ '${{ matrix.package }}' = deb ]; then
+            sudo apt-get install -y ./dl/Rove-Linux-x64.deb 2>&1 | tail -5
+            echo "APP=rove-desktop" >> "$GITHUB_ENV"
+            echo "WORKER=rove-session-worker" >> "$GITHUB_ENV"
+          else
+            chmod +x dl/Rove-Linux-x64.AppImage
+            echo "APP=$PWD/dl/Rove-Linux-x64.AppImage" >> "$GITHUB_ENV"
+            (cd dl && ./Rove-Linux-x64.AppImage --appimage-extract > /dev/null)
+            echo "WORKER=$PWD/dl/squashfs-root/usr/bin/rove-session-worker" >> "$GITHUB_ENV"
+          fi
+
+      - name: Open the app and look at it
+        run: |
+          xvfb-run -a -s '-screen 0 1280x800x24' bash -c '
+            "$APP" > out/app.log 2>&1 & pid=$!
+            sleep 30
+            import -window root out/app.png || true
+            if kill -0 $pid 2>/dev/null; then echo "the app is still open after 30 s"; kill $pid; exit 0; fi
+            echo "the app closed by itself"; cat out/app.log; exit 1'
+
+      - name: Run the worker
+        run: |
+          "$WORKER" --help 2>&1 | head -5 | tee out/worker.txt
+          grep -q 'rove terminal' out/worker.txt
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: linux-${{ matrix.os }}-${{ matrix.package }}
+          path: out/
