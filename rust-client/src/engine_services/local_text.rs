@@ -538,8 +538,11 @@ impl LocalTextBackend {
         // rich-text sizes. Keep original run sizes intact until shaping.
         let layout_scale = match request.get("layout_scale") {
             None => 1.0,
+            // RichText under TextScaled has no largest size: "Hi" at TextSize
+            // 8 in a 20000x20000 label reads 14277, 19983 (real 0.751 client,
+            // 24 Dec 2026, probe gui15), a scale of about 2500.
             value => finite_number(value)
-                .filter(|n| (0.001..=1000.0).contains(n))
+                .filter(|n| (1e-6..=1e6).contains(n))
                 .ok_or("Invalid text layout scale")?,
         };
         // A UITextSizeConstraint bounds every run's size on its own, after

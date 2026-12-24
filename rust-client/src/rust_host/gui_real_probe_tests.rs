@@ -233,10 +233,6 @@ fn gui11_scale_finds_and_custom_sort() {
             // Descendants come parent first and in the order children
             // joined; Rove lists them level by level in the order made.
             "F3.descendantsAfterMoves",
-            // Where flexed items start is off in the last digit or two of a
-            // 32-bit float (their sizes are exact).
-            "G1.flexThree",
-            "G2.flexFill",
             // A label 0 wide (see gui7).
             "H1.narrow",
             "H3.narrowOther",
@@ -281,14 +277,226 @@ fn gui12_custom_sort_and_small_text() {
         source,
         real,
         &[
-            // Where flexed items start (see gui11).
-            "G2.shrinkThree",
-            "G4.shrinkFour",
-            "G5.fillThree",
+            // Where flexed items start is off in the last digit or two of a
+            // 32-bit float (their sizes are exact).
             "G6.fillThreeNoPad",
             "G8.growThree",
             "G9.growSeven",
             "G11.fillNarrowFour",
         ],
     );
+}
+
+/// A ScrollingFrame whose canvas sizes itself: what the Scale of its
+/// children is of, the canvas, the window and the bars, how far it scrolls.
+#[test]
+fn gui14_automatic_canvas() {
+    let (source, real) = probe!("gui14");
+    holds(source, real, &[]);
+}
+
+/// AutomaticSize frames that hold children sized by Scale, with and without
+/// a list; scroll bars that take room from the canvas; TextScaled in boxes
+/// far larger than the text.
+#[test]
+fn gui15_automatic_size_and_scaled_children() {
+    let (source, real) = probe!("gui15");
+    holds(
+        source,
+        real,
+        &[
+            // A frame keeps the size it grew to when its own Size changes
+            // and what it holds does not (base 100 to 40: still 156.25);
+            // Rove measures it again (62.5).
+            "N3.history",
+            // RichText scaled into a very large box stops a little short of
+            // the largest size that fits ("Hi" reads 2143, 2999 in 3000x3000
+            // and 14277, 19983 in 20000x20000); Rove takes the largest.
+            "T1.bigBoxes",
+        ],
+    );
+}
+
+/// What an AutomaticSize frame measures of children that hold others, that
+/// size themselves, or both; lists in lists; what a ScrollingFrame's
+/// children take their Scale of.
+#[test]
+fn gui16_automatic_size_chains() {
+    let (source, real) = probe!("gui16");
+    holds(source, real, &[]);
+}
+
+/// AutomaticSize with a UISizeConstraint, with UIPadding, through mixed
+/// chains of plain and automatic frames, and with a Size given by Scale.
+#[test]
+fn gui17_automatic_size_limits_and_padding() {
+    let (source, real) = probe!("gui17");
+    holds(source, real, &[]);
+}
+
+/// Every probe again with each read laid out twice: from what the reads
+/// before it left (see `gui::AbsoluteBoxes`) and from nothing. The two have
+/// to read the same everywhere.
+#[test]
+fn reads_that_go_on_from_earlier_ones_read_as_from_nothing() {
+    let probes = [
+        ("gui6", probe!("gui6").0),
+        ("gui7", probe!("gui7").0),
+        ("gui8", probe!("gui8").0),
+        ("gui9", probe!("gui9").0),
+        ("gui10", probe!("gui10").0),
+        ("gui11", probe!("gui11").0),
+        ("gui12", probe!("gui12").0),
+        ("gui13", probe!("gui13").0),
+        ("gui14", probe!("gui14").0),
+        ("gui15", probe!("gui15").0),
+        ("gui16", probe!("gui16").0),
+        ("gui17", probe!("gui17").0),
+    ];
+    for (name, source) in probes {
+        let (_, differences) = super::gui::checking_layout_cache(|| replay(source));
+        assert!(differences.is_empty(), "{name}: {} reads differ\n{}", differences.len(), differences.join("\n"));
+    }
+}
+
+/// Trees of the shapes games build (self-sizing rows in self-sizing scroll
+/// lists, hidden rows, nested menus, a layer that is on no screen), swept
+/// in several orders with writes between: each read goes on from the ones
+/// before it and reads what a layout from nothing reads.
+#[test]
+fn sweeps_over_self_sizing_lists_read_the_same_in_any_order() {
+    let source = r#"
+local core = game:GetService("CoreGui")
+local out = {}
+local function emit(case, text)
+    out[#out + 1] = case .. "=" .. text
+    writefile("sweep.txt", table.concat(out, "\n") .. "\n")
+end
+local A = Enum.AutomaticSize
+local sg = Instance.new("ScreenGui"); sg.IgnoreGuiInset = true; sg.Parent = core
+local all, layouts = {}, {}
+local function keep(g) all[#all + 1] = g; return g end
+for i = 1, 2 do
+    local sf = keep(Instance.new("ScrollingFrame")); sf.Size = UDim2.new(0, 300, 0, 400); sf.Position = UDim2.new(0, 10 + i * 5, 0, 20)
+    sf.CanvasSize = UDim2.new(0, 0, 0, 0); sf.AutomaticCanvasSize = A.Y; sf.Parent = sg
+    local l = Instance.new("UIListLayout"); l.Padding = UDim.new(0, 3); l.Parent = sf; layouts[#layouts + 1] = l
+    for r = 1, 6 do
+        local row = keep(Instance.new("Frame")); row.Size = UDim2.new(1, 0, 0, 20); row.AutomaticSize = A.Y; row.Visible = r ~= 4; row.Parent = sf
+        local p = Instance.new("UIPadding"); p.PaddingTop = UDim.new(0, 4); p.PaddingLeft = UDim.new(0, 6); p.Parent = row
+        local body = keep(Instance.new("Frame")); body.Size = UDim2.new(1, -30, 0, 0); body.Position = UDim2.new(0, 30, 0, 0); body.AutomaticSize = A.Y; body.Parent = row
+        local bl = Instance.new("UIListLayout"); bl.Padding = UDim.new(0, 2); bl.Parent = body; layouts[#layouts + 1] = bl
+        local t = keep(Instance.new("TextLabel")); t.Size = UDim2.new(1, 0, 0, 0); t.AutomaticSize = A.Y; t.TextWrapped = true; t.TextSize = 14
+        t.Text = "Row " .. r .. " " .. string.rep("some words here ", (r % 3) + 1); t.Parent = body
+        local bar = keep(Instance.new("Frame")); bar.Size = UDim2.new(0.5, 0, 0, 6); bar.Parent = body
+        local fill = keep(Instance.new("Frame")); fill.Size = UDim2.new(0.3 + r / 10, 0, 1, 0); fill.Parent = bar
+    end
+end
+task.wait()
+local parent = sg
+for d = 1, 4 do
+    local f = keep(Instance.new("Frame")); f.Size = UDim2.new(0, 200, 0, 30); f.Position = UDim2.new(0, 400, 0, 10 + d); f.AutomaticSize = A.XY; f.Parent = parent
+    local l = Instance.new("UIListLayout"); l.Padding = UDim.new(0, 2); l.Parent = f; layouts[#layouts + 1] = l
+    for k = 1, 3 do
+        local c = keep(Instance.new("TextLabel")); c.Size = UDim2.new(0, 60, 0, 14); c.AutomaticSize = A.X; c.Text = "Item " .. k .. " of " .. d; c.TextSize = 14; c.Parent = f
+    end
+    local holder = keep(Instance.new("Frame")); holder.Size = UDim2.new(1, 0, 0.5, 0); holder.Parent = f
+    parent = (d % 2 == 0) and holder or f
+end
+local grid = keep(Instance.new("Frame")); grid.Size = UDim2.new(0, 260, 0, 0); grid.Position = UDim2.new(0, 700, 0, 20); grid.AutomaticSize = A.Y; grid.Parent = sg
+local gl = Instance.new("UIGridLayout"); gl.CellSize = UDim2.new(0.3, 0, 0, 40); gl.Parent = grid; layouts[#layouts + 1] = gl
+for k = 1, 7 do local c = keep(Instance.new("TextLabel")); c.Text = "Cell " .. k; c.TextScaled = true; c.Parent = grid end
+local function read(g)
+    local s, p = g.AbsoluteSize, g.AbsolutePosition
+    local acc = s.X + s.Y + p.X + p.Y
+    if g:IsA("TextLabel") then local b = g.TextBounds; acc += b.X + b.Y + (g.TextFits and 1 or 0) end
+    if g:IsA("ScrollingFrame") then acc += g.AbsoluteCanvasSize.Y + g.AbsoluteWindowSize.X + g.CanvasPosition.Y end
+    return acc
+end
+local function contents() local acc = 0; for _, l in ipairs(layouts) do acc += l.AbsoluteContentSize.Y + l.AbsoluteContentSize.X end; return acc end
+-- Each sweep yields as it goes (a stretch without a yield has to fit the
+-- scheduler's slice); nothing else runs here, so the tree stays as it is.
+local function forward()
+    local acc = 0
+    for i = 1, #all do acc += read(all[i]); if i % 16 == 0 then task.wait() end end
+    return acc + contents()
+end
+local function backward()
+    local acc = contents()
+    for i = #all, 1, -1 do acc += read(all[i]); if i % 16 == 0 then task.wait() end end
+    return acc
+end
+local first = forward()
+task.wait()
+local second = backward()
+task.wait()
+emit("orders", tostring(first == second) .. " " .. tostring(first == forward()))
+for round = 1, 4 do
+    task.wait()
+    local g = all[(round * 11) % #all + 1]
+    if round % 2 == 0 then
+        g.Size = UDim2.new(g.Size.X.Scale, g.Size.X.Offset + 7, g.Size.Y.Scale, g.Size.Y.Offset + 3)
+    else
+        g.Visible = not g.Visible
+    end
+    local a = backward()
+    task.wait()
+    emit("round" .. round, tostring(a == forward()))
+end
+task.wait()
+
+-- A list that shows nothing: its hidden row is read first.
+local function hiddenList(readRowFirst, padded)
+    local holder = Instance.new("Frame"); holder.Size = UDim2.new(0, 50, 0, 10); holder.AutomaticSize = A.XY; holder.Parent = sg
+    if padded then local p = Instance.new("UIPadding"); p.PaddingLeft = UDim.new(0, 20); p.PaddingTop = UDim.new(0, 20); p.Parent = holder end
+    local l = Instance.new("UIListLayout"); l.Padding = UDim.new(0, 5); l.FillDirection = Enum.FillDirection.Horizontal; l.Parent = holder
+    local row = Instance.new("Frame"); row.Size = UDim2.new(0, 40, 0, 40); row.Visible = false; row.Parent = holder
+    local seen = readRowFirst and row.AbsoluteSize or nil
+    local c, s = l.AbsoluteContentSize, holder.AbsoluteSize
+    return string.format("%s %s %s %s %s %s", tostring(c.X), tostring(c.Y), tostring(1 / c.X), tostring(1 / c.Y), tostring(s.X), tostring(s.Y)), seen
+end
+emit("hidden", (hiddenList(false, false)))
+emit("hiddenRowFirst", (hiddenList(true, false)))
+emit("hiddenPadded", (hiddenList(false, true)))
+emit("hiddenPaddedRowFirst", (hiddenList(true, true)))
+task.wait()
+
+-- A layer on no screen: its rows are measured all the same.
+local off = Instance.new("ScreenGui"); off.Parent = game:GetService("ReplicatedStorage")
+local menu = Instance.new("Frame"); menu.Size = UDim2.new(0, 200, 0, 0); menu.AutomaticSize = A.Y; menu.Parent = off
+local ml = Instance.new("UIListLayout"); ml.Parent = menu
+local rows = {}
+for k = 1, 4 do
+    local t = Instance.new("TextLabel"); t.Size = UDim2.new(1, 0, 0, 0); t.AutomaticSize = A.Y; t.TextSize = 14; t.TextWrapped = true
+    t.Text = string.rep("word ", k * 9); t.Parent = menu; rows[k] = t
+end
+local sizes = {}
+for k = 4, 1, -1 do sizes[#sizes + 1] = tostring(rows[k].AbsoluteSize) end
+for k = 1, 4 do sizes[#sizes + 1] = tostring(rows[k].AbsolutePosition) end
+emit("offScreen", tostring(menu.AbsoluteSize) .. " " .. tostring(ml.AbsoluteContentSize))
+task.wait()
+-- The same rows in a frame of a set size: nothing measures them before they are read.
+local plain = Instance.new("Frame"); plain.Size = UDim2.new(0, 200, 0, 300); plain.Parent = off
+local pl = Instance.new("UIListLayout"); pl.Parent = plain
+local plainRows = {}
+for k = 1, 4 do
+    local t = Instance.new("TextLabel"); t.Size = UDim2.new(1, 0, 0, 0); t.AutomaticSize = A.Y; t.TextSize = 14; t.TextWrapped = true
+    t.Text = string.rep("word ", k * 9); t.Parent = plain; plainRows[k] = t
+end
+local read = {}
+for k = 4, 1, -1 do read[#read + 1] = tostring(plainRows[k].AbsoluteSize.X) end
+emit("offScreenPlain", table.concat(read, " ") .. " " .. tostring(pl.AbsoluteContentSize.X))
+writefile("sweep.txt", table.concat(out, "\n") .. "\nDONE")
+"#;
+    let (read, differences) = super::gui::checking_layout_cache(|| replay(source));
+    assert!(differences.is_empty(), "{} reads differ\n{}", differences.len(), differences.join("\n"));
+    assert_eq!(read["orders"], "true true");
+    for round in 1..=4 {
+        assert_eq!(read[&format!("round{round}")], "true", "round {round}");
+    }
+    // Nothing shown is no content, and none below nothing: the frame keeps
+    // its Size, with or without the hidden row read first.
+    assert_eq!(read["hidden"], "0 0 inf inf 50 10");
+    assert_eq!(read["hiddenRowFirst"], read["hidden"]);
+    assert_eq!(read["hiddenPaddedRowFirst"], read["hiddenPadded"]);
+    assert_eq!(read["offScreenPlain"], "200 200 200 200 200");
 }

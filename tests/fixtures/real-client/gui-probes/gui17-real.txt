@@ -1,0 +1,6 @@
+screen=1000, 600
+Q1.maxSize=true pxChild 300 300 || pxList 303 150 || pxChildMoved 250 100 || fiveItems 512 || scrollFive 512 win=200, 512 canvas=200, 512 || scrollFiveNoLimit 512 win=200, 512 canvas=200, 512 || scrollNine 924 win=200, 924 canvas=200, 924 || minPx 300 50 || textMax60 200, 56 b=186, 56
+Q2.padding=true px 130 100, 52 200, 100 || pxMoved 180 100, 102 200, 100 || pxList 233 100, 155 200, 100 || pxAndHalf 130 100 50 || pxAndOneAndHalf 150 100 150
+Q3.mixedChains=true plainPx300 450 450 300 || halfPx300 300 150 300 || leafAndHolder 3375 3375 6750 3375 1687.5 || autoThenPlain 3375 3375 3375 6750 || plainThenAuto 1125 1125 1500 1500 || twoChains 3375 3375 6750 1125 3375 || hiddenLeaf 150 150 || hiddenHolder 100 150 || labelHolder 3375 3375 6750
+Q4.scaleBases=true half 562.5 562.5 || halfHalf 300 150 || halfList 300 150 || halfAt300 450 450 || halfPlus60 697.5 697.5 || inParent 303.75 303.75 || chainInParent 540 540 540
+DONE

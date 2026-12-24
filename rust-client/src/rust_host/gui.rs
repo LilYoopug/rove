@@ -7,7 +7,7 @@
 use super::world::{self, WorldRef};
 use serde_json::{json, Value as Json};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
     rc::{Rc, Weak},
     sync::Arc,
@@ -30,12 +30,14 @@ pub(super) mod interaction;
 pub(super) mod layout_memory;
 
 const MAX_DEPTH: usize = 128;
+/// Layouts of each kind a pass remembers the answer of; the oldest go first.
+const MAX_SOLVED: usize = 96;
 const MAX_GUI: usize = 600;
 const MAX_PARTS: usize = 1800;
 const MAX_PLAYERS: usize = 256;
 const MAX_BYTES: usize = 720_000;
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 struct Box2 {
     x: f64,
     y: f64,
@@ -58,6 +60,15 @@ struct Box2 {
     no_place: bool,
     /// Its size came out NaN or infinite: nothing below it is measured.
     no_measure: bool,
+    /// How much of `w` and `h` AutomaticSize added once what the object
+    /// holds was laid out. That is laid out in the size before it (see
+    /// `automatic_size_in_room`).
+    grown: [f64; 2],
+    /// The axes the object sizes itself on (AutomaticSize's bits, where a
+    /// measurement ran) and what it leaves what it holds along them (see
+    /// `Offered`).
+    offer_axes: u8,
+    offer: [f64; 2],
 }
 
 impl Box2 {
@@ -481,6 +492,14 @@ impl Default for NodeModifiers {
 struct SolvedListEntry {
     parent_id: Arc<str>,
     area_bits: [u64; 5],
+    /// Solved for a measurement's first stage (see `LayoutScratch::
+    /// measuring`): its items have the sizes that stage gives them.
+    measured: bool,
+    /// What a Scale Padding was taken of while the list's holder was
+    /// measured (see `gap_key`).
+    gap_bits: Option<[u64; 2]>,
+    /// The last pass that solved or used this (see `LayoutScratch::pass`).
+    pass: u64,
     items: Vec<(Arc<str>, [f64; 4])>,
     /// AbsoluteContentSize: what the items and the gaps between them take,
     /// wherever the alignment puts them.
@@ -490,6 +509,8 @@ struct SolvedListEntry {
 struct SolvedPageEntry {
     parent_id: Arc<str>,
     area_bits: [u64; 5],
+    /// The last pass that solved or used this (see `LayoutScratch::pass`).
+    pass: u64,
     items: Vec<(Arc<str>, [f64; 4])>,
     /// AbsoluteContentSize: one container's extent for each page.
     content: [f64; 2],
@@ -507,6 +528,8 @@ struct SolvedTableEntry {
 struct SolvedGridEntry {
     parent_id: Arc<str>,
     area_bits: [u64; 5],
+    /// The last pass that solved or used this (see `LayoutScratch::pass`).
+    pass: u64,
     cell: [f64; 2],
     pad: [f64; 2],
     /// Where the alignment puts the cells in the container.
@@ -584,7 +607,7 @@ struct LayoutScratch {
     /// AutomaticSize results this pass, by every input that varies: nested
     /// AutomaticSize frames (5-6 deep in Adopt Me's menus) re-measure their
     /// subtree on each of the parent's fixed-point rounds.
-    auto_memo: HashMap<(Arc<str>, [u64; 18]), Box2>,
+    auto_memo: HashMap<(Arc<str>, [u64; 21]), Box2>,
     /// What each AutomaticSize object measured this pass leaves its children
     /// (see `automatic_room`), as its latest measurement found it.
     offered: HashMap<Arc<str>, Offered>,
@@ -597,6 +620,26 @@ struct LayoutScratch {
     /// The tree being read is outside the DataModel (see
     /// `with_unrooted_scratch`).
     unrooted: bool,
+    /// First stages of AutomaticSize measurements running (see
+    /// `automatic_size_in_room`): an object that sizes itself answers them
+    /// with the size its own first stage gives it.
+    measuring: u32,
+    /// The object whose list is being measured, and the extents its Scale
+    /// Padding is taken of meanwhile (see `automatic_size_in_room`).
+    gap_basis: Option<(Arc<str>, [f64; 2])>,
+    /// The canvas of each ScrollingFrame box this pass (see
+    /// `scroll_canvas_parts`).
+    canvas_memo: HashMap<(Arc<str>, [u64; 7]), [f64; 4]>,
+    /// The world and mutation epoch whose kept boxes this pass may start
+    /// from (see `AbsoluteBoxes`).
+    seed: Option<(usize, u64)>,
+    /// This pass among those that share solved layouts (see
+    /// `AbsoluteBoxes`); 0 for a pass that starts from nothing. A solved
+    /// list, grid or page layout counts as this pass's own once the pass
+    /// has solved or looked it up: what reads "the layout as solved here"
+    /// (`lay_out_held`, `absolute_content_size`) goes by that, so it finds
+    /// what a pass from nothing would have and no more.
+    pass: u64,
 }
 
 impl LayoutScratch {
@@ -635,21 +678,23 @@ impl LayoutScratch {
             self.gui_children_arena.shrink_to(CAP);
         }
         self.solved_lists.clear();
-        if self.solved_lists.capacity() > 32 {
+        if self.solved_lists.capacity() > MAX_SOLVED {
             self.solved_lists.shrink_to(8);
         }
         self.solved_grids.clear();
-        if self.solved_grids.capacity() > 32 {
+        if self.solved_grids.capacity() > MAX_SOLVED {
             self.solved_grids.shrink_to(8);
         }
         self.solved_pages.clear();
-        if self.solved_pages.capacity() > 32 {
+        if self.solved_pages.capacity() > MAX_SOLVED {
             self.solved_pages.shrink_to(8);
         }
         self.solved_tables.clear();
-        if self.solved_tables.capacity() > 32 {
+        if self.solved_tables.capacity() > MAX_SOLVED {
             self.solved_tables.shrink_to(8);
         }
+        self.seed = None;
+        self.pass = 0;
         self.grid_occupancy.clear();
         if self.grid_occupancy.capacity() > 4096 {
             self.grid_occupancy.shrink_to(512);
@@ -665,6 +710,12 @@ impl LayoutScratch {
         self.offered.clear();
         if self.offered.capacity() > CAP * 4 {
             self.offered.shrink_to(CAP);
+        }
+        self.measuring = 0;
+        self.gap_basis = None;
+        self.canvas_memo.clear();
+        if self.canvas_memo.capacity() > CAP {
+            self.canvas_memo.shrink_to(64);
         }
         if self.hits.capacity() > CAP * 2 {
             self.hits.shrink_to(CAP);
@@ -726,19 +777,215 @@ fn with_unrooted_scratch<R>(f: impl FnOnce(&mut LayoutScratch) -> R) -> R {
 
 /// The pass a script read of `id` uses: the measuring pass when its GUI
 /// tree hangs off the DataModel, else the pass for trees outside it.
-fn read_pass<R>(ctx: &WorldRef, id: &str, f: impl FnOnce(&mut LayoutScratch) -> R) -> R {
+fn read_pass<R: std::fmt::Debug>(ctx: &WorldRef, id: &str, f: impl Fn(&mut LayoutScratch) -> R) -> R {
     // A read makes the engine finish its pending layout first.
     layout_memory::pass(ctx, false);
     quiet_read_pass(ctx, id, f)
 }
 
-/// `read_pass` without counting as a layout of the engine's.
-fn quiet_read_pass<R>(ctx: &WorldRef, id: &str, f: impl FnOnce(&mut LayoutScratch) -> R) -> R {
-    if gui_tree_is_rooted(ctx, id) {
-        with_measure_scratch(f)
-    } else {
-        with_unrooted_scratch(f)
+/// `read_pass` without counting as a layout of the engine's. The pass goes
+/// on from what the passes before it found in this same world (see
+/// `AbsoluteBoxes`) and leaves what it finds for the next.
+fn quiet_read_pass<R: std::fmt::Debug>(
+    ctx: &WorldRef,
+    id: &str,
+    f: impl Fn(&mut LayoutScratch) -> R,
+) -> R {
+    let rooted = gui_tree_is_rooted(ctx, id);
+    let mode = layout_cache_mode();
+    let run = |kept: bool| {
+        let pass = |scratch: &mut LayoutScratch| {
+            let state = kept.then(|| WorldState::of(ctx));
+            if let Some(state) = &state {
+                resume_kept(scratch, state, rooted);
+            }
+            let out = f(scratch);
+            scratch.seed = None;
+            if let Some(state) = state {
+                keep_pass(scratch, state, rooted);
+            }
+            out
+        };
+        if rooted {
+            with_measure_scratch(pass)
+        } else {
+            with_unrooted_scratch(pass)
+        }
+    };
+    let out = run(mode != LayoutCache::Off);
+    if mode == LayoutCache::Check {
+        // The same pass from nothing has to find the same.
+        let fresh = run(false);
+        // Maps print in no order of their own: compare the lines sorted.
+        let lines = |value: &R| {
+            let mut lines: Vec<String> = format!("{value:#?}").lines().map(str::to_owned).collect();
+            lines.sort_unstable();
+            lines
+        };
+        if lines(&out) != lines(&fresh) {
+            cache_differs(ctx, id, &format!("{out:?}"), &format!("{fresh:?}"));
+        }
     }
+    out
+}
+
+/// `LayoutCache::Check` found a read of `id` that goes on from earlier ones
+/// (`kept`) different from the same read from nothing (`fresh`).
+fn cache_differs(ctx: &WorldRef, id: &str, kept: &str, fresh: &str) {
+    let class = ctx.borrow().nodes.class_name(id).unwrap_or("?").to_owned();
+    let message = format!("GUI layout cache differs for {class} {id}:\n  kept  {kept}\n  fresh {fresh}");
+    #[cfg(test)]
+    CACHE_DIFFERENCES.with(|all| all.borrow_mut().push(message.clone()));
+    eprintln!("{message}");
+}
+
+/// How script reads use what earlier layout passes found (see
+/// `AbsoluteBoxes`): `ROVE_GUI_LAYOUT_CACHE=0` lays every read out from
+/// nothing, and `=check` does both and reports any difference on stderr.
+#[derive(Clone, Copy, PartialEq)]
+enum LayoutCache {
+    On,
+    Off,
+    Check,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice of `LayoutCache`, over the environment's.
+    static CACHE_MODE_IN_TEST: Cell<Option<LayoutCache>> = const { Cell::new(None) };
+    /// What `LayoutCache::Check` found different on this thread.
+    static CACHE_DIFFERENCES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Runs `f` with every script read laid out twice, from what the reads
+/// before it kept and from nothing (`LayoutCache::Check`), and returns with
+/// its result each read where the two differed.
+#[cfg(test)]
+pub(super) fn checking_layout_cache<R>(f: impl FnOnce() -> R) -> (R, Vec<String>) {
+    let before = CACHE_MODE_IN_TEST.with(|mode| mode.replace(Some(LayoutCache::Check)));
+    CACHE_DIFFERENCES.with(|all| all.borrow_mut().clear());
+    let out = f();
+    CACHE_MODE_IN_TEST.with(|mode| mode.set(before));
+    (out, CACHE_DIFFERENCES.with(|all| std::mem::take(&mut *all.borrow_mut())))
+}
+
+fn layout_cache_mode() -> LayoutCache {
+    #[cfg(test)]
+    if let Some(mode) = CACHE_MODE_IN_TEST.with(Cell::get) {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<LayoutCache> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("ROVE_GUI_LAYOUT_CACHE").as_deref() {
+        Ok("0") => LayoutCache::Off,
+        Ok("check") => LayoutCache::Check,
+        _ => LayoutCache::On,
+    })
+}
+
+/// What a layout result depends on that is not in the pass itself.
+struct WorldState {
+    world: usize,
+    epoch: u64,
+    display: Json,
+}
+
+impl WorldState {
+    fn of(ctx: &WorldRef) -> Self {
+        let world = ctx.borrow();
+        WorldState {
+            world: Rc::as_ptr(ctx) as usize,
+            epoch: world.nodes.epoch(),
+            display: world.snapshot.get("display").cloned().unwrap_or(Json::Null),
+        }
+    }
+}
+
+/// The box an earlier pass in the world and epoch `seed` found for `id`.
+fn kept_box(seed: (usize, u64), id: &str) -> Option<Box2> {
+    ABSOLUTE_BOXES.with(|cell| {
+        let cache = cell.try_borrow().ok()?;
+        let kept = cache.as_ref().filter(|kept| (kept.world, kept.epoch) == seed)?;
+        kept.boxes.get(id).copied()
+    })
+}
+
+thread_local! {
+    static LAST_PASS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Drops what layout passes left for later ones (see `AbsoluteBoxes`):
+/// something layout reads changed that is no change to an instance.
+pub(super) fn forget_kept_layout() {
+    ABSOLUTE_BOXES.with(|cell| {
+        if let Ok(mut cache) = cell.try_borrow_mut() {
+            *cache = None;
+        }
+    });
+}
+
+/// Hands `scratch` what the passes before it worked out in this world.
+fn resume_kept(scratch: &mut LayoutScratch, state: &WorldState, rooted: bool) {
+    scratch.pass = LAST_PASS.with(|last| {
+        last.set(last.get() + 1);
+        last.get()
+    });
+    ABSOLUTE_BOXES.with(|cell| {
+        let Ok(mut cache) = cell.try_borrow_mut() else { return };
+        let Some(kept) = cache.as_mut().filter(|kept| kept.is(state)) else { return };
+        let memo = std::mem::take(&mut kept.memo[usize::from(!rooted)]);
+        scratch.auto_memo = memo.auto_memo;
+        scratch.canvas_memo = memo.canvas_memo;
+        scratch.solved_lists = memo.solved_lists;
+        scratch.solved_grids = memo.solved_grids;
+        scratch.solved_pages = memo.solved_pages;
+        scratch.solved_tables = memo.solved_tables;
+        scratch.seed = Some((state.world, state.epoch));
+    });
+}
+
+/// Keeps what the pass in `scratch` found for the passes after it, unless
+/// it rests on a guess (see `LayoutScratch::used_provisional`).
+fn keep_pass(scratch: &mut LayoutScratch, state: WorldState, rooted: bool) {
+    if scratch.used_provisional {
+        return;
+    }
+    let boxes = std::mem::take(&mut scratch.boxes);
+    let mut memo = PassMemo::default();
+    if scratch.auto_memo.len() <= 16_384 && scratch.canvas_memo.len() <= 4096 {
+        memo = PassMemo {
+            auto_memo: std::mem::take(&mut scratch.auto_memo),
+            canvas_memo: std::mem::take(&mut scratch.canvas_memo),
+            solved_lists: std::mem::take(&mut scratch.solved_lists),
+            solved_grids: std::mem::take(&mut scratch.solved_grids),
+            solved_pages: std::mem::take(&mut scratch.solved_pages),
+            solved_tables: std::mem::take(&mut scratch.solved_tables),
+        };
+    }
+    ABSOLUTE_BOXES.with(|cell| {
+        let Ok(mut cache) = cell.try_borrow_mut() else { return };
+        let slot = usize::from(!rooted);
+        match cache.as_mut().filter(|kept| kept.is(&state)) {
+            Some(kept) => {
+                if kept.boxes.len() + boxes.len() <= 16_384 {
+                    kept.boxes.extend(boxes);
+                } else {
+                    kept.boxes = boxes;
+                }
+                kept.memo[slot] = memo;
+            }
+            None => {
+                let mut kept = AbsoluteBoxes {
+                    world: state.world,
+                    epoch: state.epoch,
+                    display: state.display,
+                    boxes,
+                    memo: Default::default(),
+                };
+                kept.memo[slot] = memo;
+                *cache = Some(kept);
+            }
+        }
+    });
 }
 
 /// `id` hangs off the DataModel: its ancestors end at `game`, not at an
@@ -2102,7 +2349,8 @@ fn text_measure_uncached(
         .ok_or("text font unavailable")?;
     let base_size = number(&prop(ctx, id, "TextSize", json!(14)), 14.);
     let mut request = json!({"request_id":1,"kind":"bounds","text":text,"font":font,
-        "size":base_size,"width":width,"layout_scale":size.unwrap_or(base_size) / base_size,
+        "size":base_size,"width":width,
+        "layout_scale":(size.unwrap_or(base_size) / base_size).clamp(1e-6, 1e6),
         "line_height":number(&prop(ctx,id,"LineHeight",json!(1)),1.)});
     if rich {
         request["runs"] = runs;
@@ -2172,11 +2420,15 @@ fn measured_text_box(
         // Sizing the object left its room here; in a grid, where
         // AutomaticSize does nothing, there is none.
         let mut automatic = 0;
-        if let Some(offered) = scratch.offered.get(shared.as_ref()).copied() {
-            automatic = offered.axes;
+        let offered = match scratch.offered.get(shared.as_ref()) {
+            Some(offered) => Some((offered.axes, offered.extent)),
+            None => (area.offer_axes != 0).then_some((i64::from(area.offer_axes), area.offer)),
+        };
+        if let Some((axes, extent)) = offered {
+            automatic = axes;
             for axis in 0..2 {
                 if automatic & (1 << axis) != 0 {
-                    room[axis] = offered.extent[axis];
+                    room[axis] = extent[axis];
                 }
             }
         }
@@ -2283,14 +2535,20 @@ fn offered_extent(
     }
     let shared = shared_id_for(ctx, container);
     let props = ensure_gui_props(ctx, container, &shared, scratch);
-    let (Some(position), true) = (props.position, props.automatic_size & (1 << axis) != 0) else {
-        return Ok(own);
-    };
+    let Some(position) = props.position else { return Ok(own) };
+    if props.automatic_size & (1 << axis) == 0 {
+        let handed = handed_on(ctx, container, &shared, container_box.scale, axis, display, scratch, depth)?;
+        return Ok(handed.unwrap_or(own));
+    }
     // Its own measurement, running or done, worked this out already.
     if let Some(offered) = scratch.offered.get(shared.as_ref()) {
         if offered.axes & (1 << axis) != 0 {
             return Ok(offered.extent[axis]);
         }
+    }
+    // So did the one an earlier pass ran, whose box this is.
+    if container_box.offer_axes & (1 << axis) != 0 {
+        return Ok(container_box.offer[axis]);
     }
     let Some(above) = parent(ctx, container) else { return Ok(own) };
     let above_shared = shared_id_for(ctx, &above);
@@ -2322,6 +2580,84 @@ fn offered_extent(
         room -= if axis == 0 { sides[0] + sides[1] } else { sides[2] + sides[3] };
     }
     Ok(finite_room(room))
+}
+
+/// What `id`, a container that does not size itself along `axis`, offers
+/// what it holds there when a container above it does size itself; `None`
+/// when none does (it then offers its content extent, see `offered_extent`).
+/// `scale` is its box's.
+///
+/// Such a container offers its Size taken of the room it is itself offered,
+/// not of the size its parent came to. In a 200x100 AutomaticSize Y frame
+/// with 500 pixels of room, a {1,0},{1.5,0} frame holding a {1,0},{0.5,0}
+/// AutomaticSize Y frame that holds a {1,0},{2,0} one: the outer frame reads
+/// 1125 tall and so does the middle one, but the inner frame has 750 of
+/// room (1.5 x 500), measures its child against half of that and reads 1500,
+/// as the child does (real 0.751 client, 24 Dec 2026, probe gui17).
+#[allow(clippy::too_many_arguments)]
+fn handed_on(
+    ctx: &WorldRef,
+    id: &str,
+    shared: &Arc<str>,
+    scale: f64,
+    axis: usize,
+    display: DisplayInfo,
+    scratch: &mut LayoutScratch,
+    depth: usize,
+) -> Result<Option<f64>, String> {
+    if depth > MAX_DEPTH || class_is(ctx, id, "ScrollingFrame") {
+        return Ok(None);
+    }
+    let Some(above) = parent(ctx, id).filter(|above| fast_is_gui_object(ctx, above)) else { return Ok(None) };
+    let above_shared = shared_id_for(ctx, &above);
+    ensure_modifiers(ctx, &above, &above_shared, scratch);
+    if scratch.modifiers.get(above_shared.as_ref()).unwrap().grid_layout.is_some() {
+        return Ok(None);
+    }
+    ensure_modifiers(ctx, id, shared, scratch);
+    let (own_scale, constraint, padding) = {
+        let mods = scratch.modifiers.get(shared.as_ref()).unwrap();
+        (
+            if mods.ui_scale.is_finite() && mods.ui_scale > 0. { mods.ui_scale } else { 1. },
+            mods.size_constraint,
+            mods.padding.clone(),
+        )
+    };
+    let above_scale = scale / own_scale;
+    let above_props = ensure_gui_props(ctx, &above, &above_shared, scratch);
+    let bit = 1 << axis;
+    let offered = if above_props.automatic_size & bit == 0 {
+        handed_on(ctx, &above, &above_shared, above_scale, axis, display, scratch, depth + 1)?
+    } else if let Some(offered) = scratch.offered.get(above_shared.as_ref()).filter(|offered| offered.axes & bit != 0) {
+        Some(offered.extent[axis])
+    } else {
+        // Laid out in an earlier pass: worked out again from its own box.
+        let above_box = box_for_scratch(ctx, &above, display, scratch, None, depth + 1)?.normalized();
+        if !above_box.attached && !scratch.measure_detached {
+            return Ok(None);
+        }
+        let above_content = padded_container_area(ctx, &above, &above_shared, above_box, scratch);
+        Some(offered_extent(ctx, &above, above_box, above_content, axis, display, scratch, depth + 1)?)
+    };
+    let Some(offered) = offered else { return Ok(None) };
+    let props = ensure_gui_props(ctx, id, shared, scratch);
+    let (Some(size), Some(position)) = (props.size, props.position) else { return Ok(None) };
+    let [at_scale, at_offset] = if axis == 0 { position.0 } else { position.1 };
+    let at = at_scale * offered + at_offset * above_scale;
+    let room = finite_room(room_from(offered, at, layout_anchor(props.anchor)[axis]));
+    let [size_scale, size_offset] = if axis == 0 { size.0 } else { size.1 };
+    let mut extent = ((size_scale * room + size_offset * above_scale) * own_scale).abs();
+    if let Some(constraint) = constraint {
+        let (min, max) = constraint.bounds_at_scale(scale);
+        extent = extent.clamp(min[axis], max[axis]);
+    }
+    if let Some(padding) = padding {
+        let whole = extent;
+        for name in if axis == 0 { ["PaddingLeft", "PaddingRight"] } else { ["PaddingTop", "PaddingBottom"] } {
+            extent -= read_udim(ctx, &padding, name, whole, scale.max(f64::MIN_POSITIVE)).unwrap_or(0.);
+        }
+    }
+    Ok(Some(finite_room(extent)))
 }
 
 /// `room` less the object's own UIPadding.
@@ -2423,8 +2759,15 @@ fn text_in_room(
         // reads 1, 1, and 3, 3 in 200x3 (real 0.751 client, 24 Dec 2026,
         // probe gui12).
         let run_bounds = bounds;
+        // RichText with no UITextSizeConstraint grows past where a word
+        // still fits its line: six lines of "- New world! Canyons, Crown
+        // City, Volcano Base!" in a 359x16217 label read 355, 16195, 79
+        // lines of three or four letters each, where plain text stops at 100
+        // (309, 4300) (real 0.751 client, 24 Dec 2026, probe gui15).
+        let whole_words = !(rich && !constrained);
         let fits = |size: u32| -> Result<Option<[f64; 2]>, String> {
-            let bounds = text_measure_at_size(ctx, id, width, Some(f64::from(size) / ratio), None, true, run_bounds)?;
+            let bounds =
+                text_measure_at_size(ctx, id, width, Some(f64::from(size) / ratio), None, whole_words, run_bounds)?;
             Ok((bounds[0] <= available[0] && bounds[1] <= available[1]).then_some(bounds))
         };
         let mut best = None;
@@ -2625,6 +2968,14 @@ fn box_for_scratch(
         }
     } else if let Some(b) = scratch.boxes.get(id) {
         return Ok(*b);
+    } else if depth > 0 {
+        // A container an earlier pass laid out in this same world: the box
+        // it found then (see `AbsoluteBoxes`). The object a pass is for
+        // (depth 0) is laid out again, for what else that works out.
+        if let Some(b) = scratch.seed.and_then(|seed| kept_box(seed, id)) {
+            scratch.boxes.insert(shared_id_for(ctx, id), b);
+            return Ok(b);
+        }
     }
     if depth <= MAX_DEPTH && scratch.visiting.iter().any(|v| v.as_ref() == id) {
         if let Some(b) = scratch.provisional.get(id) {
@@ -2807,23 +3158,6 @@ fn compute_box_uncached(
             {
                 return Err(format!("unsupported GUI size constraint {unsupported}"));
             }
-            if class_is(ctx, &p, "ScrollingFrame") {
-                let scale = pb.scale;
-                let extent = scroll_canvas_extent_scratch(ctx, &p, &p_shared, pb, scratch);
-                // CanvasPosition moves the canvas whether or not the frame
-                // scrolls: CanvasPosition 0, 100 puts a child at y 150 at y 60
-                // in a frame at y 10 with ScrollingEnabled false too (real
-                // 0.751, 23 Dec 2026).
-                if let Some(offset) = read_vec2(ctx, &p, "CanvasPosition") {
-                    pb.x -= (offset[0] * scale).clamp(0., (extent[0] - pb.w).max(0.));
-                    pb.y -= (offset[1] * scale).clamp(0., (extent[1] - pb.h).max(0.));
-                }
-                // Children lay out on the canvas, AbsoluteCanvasSize: a {1,0},
-                // {1,0} child of a 100x50 frame whose canvas is 100x1084 reads
-                // 100, 1084 on a real 0.751 client (23 Dec 2026).
-                pb.w = pb.w.max(extent[0]);
-                pb.h = pb.h.max(extent[1]);
-            }
         }
         // A layer's UIPadding insets what it holds like a GuiObject's: in an
         // IgnoreGuiInset ScreenGui with PaddingLeft 10 and PaddingTop 7 on a
@@ -2831,10 +3165,7 @@ fn compute_box_uncached(
         // first item sits at 10, -51 (real 0.751 client, 24 Dec 2026, probe
         // gui9).
         if parent_is_gui || world::is_a(ctx, &p, "LayerCollector") {
-            if let Some(ref layout) = p_padding {
-                let sides = padding_sides(ctx, layout, pb.w, pb.h, pb.scale);
-                pad_area(&mut pb, sides);
-            }
+            held_area(ctx, &p, &p_shared, &mut pb, p_padding.as_ref(), scratch);
         }
         let own_props = ensure_gui_props(ctx, id, shared_id, scratch);
         let (sx, sy) = own_props
@@ -3239,6 +3570,111 @@ fn unplaced_origin(ctx: &WorldRef, parent: &str, display: DisplayInfo) -> [f64; 
     [0., 0.]
 }
 
+/// Turns `area`, the box of the container `id`, into the area its children
+/// are laid out in: a ScrollingFrame's canvas, moved by CanvasPosition, and
+/// what the container's UIPadding leaves of it.
+///
+/// A ScrollingFrame's children lay out on its canvas, AbsoluteCanvasSize: a
+/// {1,0},{1,0} child of a 100x50 frame whose canvas is 100x1084 reads 100,
+/// 1084 (real 0.751 client, 23 Dec 2026), and with VerticalScrollBarInset
+/// Always in a 378x166 frame with CanvasSize {0,0},{3,0} a {1,0},{0.5,0}
+/// child reads 367, 900, the canvas being 367 wide (24 Dec 2026, probe
+/// gui15).
+///
+/// Not so while the canvas sizes itself (AutomaticCanvasSize, along either
+/// axis): a child's Scale is then of the frame, on both axes. In a 378x166
+/// frame with AutomaticCanvasSize Y, a list of {0.9,0},{0.21,0} and {0.95,0},
+/// {0.68,0} labels reads them 34.86 and 112.88 tall however many there are
+/// (canvas 256.04 with six), a {0.5,0},{2,0} child reads 189, 332 in a canvas
+/// of 332, and with CanvasSize {2,0},{0,0} as well (a canvas 2000 wide) a
+/// {1,0},{0.5,0} child reads 378, 83. The UIPadding still moves the children
+/// (its Scale is of the canvas: PaddingTop {0.1,0} in a canvas of 498 puts a
+/// child 49.8 down) but takes nothing off what their Scale is of: with
+/// PaddingLeft 20, PaddingTop 30 and PaddingBottom 10 a {1,0},{1,0} child
+/// reads 378, 166 at 20, 30. Under a list the padding does come off across
+/// the axes the canvas does not size itself on: with PaddingLeft 5 a {1,0},
+/// {0.5,0} item reads 373, 83 (probes gui14 and gui16).
+fn held_area(
+    ctx: &WorldRef,
+    id: &str,
+    shared_id: &Arc<str>,
+    area: &mut Box2,
+    padding: Option<&Arc<str>>,
+    scratch: &mut LayoutScratch,
+) {
+    let whole = *area;
+    area.w -= area.grown[0];
+    area.h -= area.grown[1];
+    area.grown = [0.; 2];
+    if class_is(ctx, id, "ScrollingFrame") {
+        let scale = area.scale;
+        let canvas = scroll_canvas_scratch(ctx, id, shared_id, whole, scratch);
+        // A frame that sizes itself too (AutomaticSize) lays out what it
+        // holds on the canvas of the size it had before that grew it: with
+        // {1,0},{0.5,0} and {1,0},{0.75,0} items in a list, the frame reads
+        // 788 tall, as its canvas does, and the items 314 and 471, of 628
+        // (real 0.751 client, 24 Dec 2026, probe gui15).
+        let extent = if whole.grown == [0.; 2] {
+            canvas
+        } else {
+            scroll_canvas_scratch(ctx, id, shared_id, *area, scratch)
+        };
+        // CanvasPosition moves the canvas whether or not the frame scrolls:
+        // CanvasPosition 0, 100 puts a child at y 150 at y 60 in a frame at
+        // y 10 with ScrollingEnabled false too (real 0.751, 23 Dec 2026).
+        // What it holds moves by whole pixels: scrolled to CanvasPosition
+        // 0, 90.04, an item at y 42 reads -48 and one at 297.04 reads 207.04
+        // (24 Dec 2026, probe gui14).
+        if let Some(offset) = read_vec2(ctx, id, "CanvasPosition") {
+            area.x -= (offset[0] * scale).clamp(0., (canvas[0] - whole.w).max(0.)).round();
+            area.y -= (offset[1] * scale).clamp(0., (canvas[1] - whole.h).max(0.)).round();
+        }
+        if read_enum(ctx, id, "AutomaticCanvasSize", 0) != 0 {
+            held_on_canvas(ctx, id, shared_id, area, extent, scratch);
+            return;
+        }
+        area.w = extent[0];
+        area.h = extent[1];
+    }
+    if let Some(layout) = padding {
+        let sides = padding_sides(ctx, layout, area.w, area.h, area.scale);
+        pad_area(area, sides);
+    }
+}
+
+/// `held_area` for a ScrollingFrame whose canvas, `extent`, sizes itself.
+fn held_on_canvas(
+    ctx: &WorldRef,
+    id: &str,
+    shared_id: &Arc<str>,
+    area: &mut Box2,
+    extent: [f64; 2],
+    scratch: &mut LayoutScratch,
+) {
+    ensure_modifiers(ctx, id, shared_id, scratch);
+    let (padding, arranged) = {
+        let mods = scratch.modifiers.get(shared_id.as_ref()).unwrap();
+        (mods.padding.clone(), mods.list_layout.is_some() || mods.grid_layout.is_some())
+    };
+    let Some(padding) = padding else { return };
+    let automatic = read_enum(ctx, id, "AutomaticCanvasSize", 0);
+    let sides = padding_sides(ctx, &padding, extent[0], extent[1], area.scale);
+    let mut padded = *area;
+    pad_area(&mut padded, sides);
+    if arranged && automatic & 1 == 0 {
+        area.x = padded.x;
+        area.w = padded.w;
+    } else {
+        area.x += sides[0];
+    }
+    if arranged && automatic & 2 == 0 {
+        area.y = padded.y;
+        area.h = padded.h;
+    } else {
+        area.y += sides[2];
+    }
+}
+
 fn padded_container_area(
     ctx: &WorldRef,
     container_id: &str,
@@ -3254,22 +3690,7 @@ fn padded_container_area(
         .modifiers
         .get(container_shared.as_ref())
         .and_then(|m| m.padding.clone());
-    if class_is(ctx, container_id, "ScrollingFrame") {
-        let scale = area.scale;
-        let extent =
-            scroll_canvas_extent_scratch(ctx, container_id, container_shared, area, scratch);
-        if let Some(offset) = read_vec2(ctx, container_id, "CanvasPosition") {
-            area.x -= (offset[0] * scale).clamp(0., (extent[0] - area.w).max(0.));
-            area.y -= (offset[1] * scale).clamp(0., (extent[1] - area.h).max(0.));
-        }
-        // Children lay out on the canvas (see `compute_box_uncached`).
-        area.w = area.w.max(extent[0]);
-        area.h = area.h.max(extent[1]);
-    }
-    if let Some(ref layout) = pad_id {
-        let sides = padding_sides(ctx, layout, area.w, area.h, area.scale);
-        pad_area(&mut area, sides);
-    }
+    held_area(ctx, container_id, container_shared, &mut area, pad_id.as_ref(), scratch);
     area
 }
 
@@ -3284,7 +3705,7 @@ fn automatic_size(
     anchor: [f64; 2],
     own_scale: f64,
     automatic: i64,
-    base: Box2,
+    mut base: Box2,
     scratch: &mut LayoutScratch,
 ) -> Result<Box2, String> {
     // Text outside the DataModel is not measured (see `with_unrooted_scratch`).
@@ -3298,7 +3719,7 @@ fn automatic_size(
     // The room the object has, and with it what it leaves what it holds.
     // Children read that while this measurement runs and after it, so it is
     // noted before anything else (a remembered result returns early).
-    let room = automatic_room(
+    let whole_room = automatic_room(
         ctx,
         id,
         shared_id,
@@ -3310,13 +3731,16 @@ fn automatic_size(
         automatic,
         base,
     )?;
-    let room = room_less_padding(ctx, id, shared_id, room, base, scratch);
+    let room = room_less_padding(ctx, id, shared_id, whole_room, base, scratch);
+    // Its box says so too, for the passes that find the box already made.
+    base.offer_axes = (automatic & 3) as u8;
+    base.offer = room;
     let outer = scratch
         .offered
         .insert(Arc::clone(shared_id), Offered { extent: room, axes: automatic, measuring: true });
     let result = automatic_size_in_room(
-        ctx, id, shared_id, display, parent, position, anchor, own_scale, automatic, base, room,
-        text_node, own_padding_id, size_bounds, children_range, scratch,
+        ctx, id, shared_id, display, parent, position, anchor, own_scale, automatic, base,
+        (room, whole_room), text_node, own_padding_id, size_bounds, children_range, scratch,
     );
     // An outer measurement of this same object (see `box_for_scratch`) goes
     // on with what it had.
@@ -3333,6 +3757,174 @@ fn automatic_size(
     result
 }
 
+/// `own`, a container's box, resized along `axes` (AutomaticSize's bits) so
+/// that what its UIPadding leaves is `extent` there.
+fn box_with_content(
+    ctx: &WorldRef,
+    padding: Option<&Arc<str>>,
+    mut own: Box2,
+    axes: i64,
+    extent: [f64; 2],
+) -> Box2 {
+    for (axis, names) in [(0, ["PaddingLeft", "PaddingRight"]), (1, ["PaddingTop", "PaddingBottom"])] {
+        if axes & (1 << axis) == 0 {
+            continue;
+        }
+        let (mut offsets, mut scales) = (0., 0.);
+        if let Some(padding) = padding {
+            for name in names {
+                offsets += read_udim(ctx, padding, name, 0., own.scale).unwrap_or(0.);
+                scales += read_udim(ctx, padding, name, 1., 0.).unwrap_or(0.);
+            }
+        }
+        let whole = if scales.is_finite() && scales < 1. {
+            (extent[axis] + offsets) / (1. - scales)
+        } else {
+            extent[axis] + offsets
+        };
+        let whole = if whole.is_finite() { whole.max(0.) } else { extent[axis].max(0.) };
+        if axis == 0 {
+            own.w = whole
+        } else {
+            own.h = whole
+        }
+    }
+    own
+}
+
+/// Whether `id` holds no GuiObject at all, shown or hidden.
+fn holds_no_gui_object(ctx: &WorldRef, id: &Arc<str>, scratch: &mut LayoutScratch) -> bool {
+    ensure_modifiers(ctx, id, id, scratch);
+    let range = scratch.modifiers.get(id.as_ref()).unwrap().gui_children_range;
+    range.0 == range.1
+}
+
+/// What `child`, a GuiObject that holds others and does not size itself,
+/// asks of the first stage of a measurement above it (see
+/// `automatic_size_in_room`), along `axes`; its own size along the others.
+/// `holder` is its parent and `holder_box` that parent's box as the stage
+/// has it. The child is as large as the room it is offered makes it, and
+/// what it holds is measured in that: a child with nothing in it against the
+/// holder's Size taken once more of that size, a holder of others the same
+/// way, one that sizes itself by its own first stage.
+#[allow(clippy::too_many_arguments)]
+fn held_measure(
+    ctx: &WorldRef,
+    display: DisplayInfo,
+    scratch: &mut LayoutScratch,
+    holder: &Arc<str>,
+    holder_box: Box2,
+    child: &Arc<str>,
+    axes: i64,
+    depth: usize,
+) -> Result<[f64; 2], String> {
+    let holder_padding = {
+        ensure_modifiers(ctx, holder, holder, scratch);
+        scratch.modifiers.get(holder.as_ref()).unwrap().padding.clone()
+    };
+    let props = ensure_gui_props(ctx, child, child, scratch);
+    let content = padded_container_area(ctx, holder, holder, holder_box, scratch);
+    // The room the holder leaves the child, as for an object that sizes
+    // itself (see `automatic_room`).
+    let mut offered = [content.w, content.h];
+    if let Some((px, py)) = props.position {
+        let anchor = layout_anchor(props.anchor);
+        for axis in 0..2 {
+            if axes & (1 << axis) == 0 {
+                continue;
+            }
+            let [scale, offset] = if axis == 0 { px } else { py };
+            let at = scale * offered[axis] + offset * content.scale;
+            offered[axis] = finite_room(room_from(offered[axis], at, anchor[axis]));
+        }
+    }
+    let mut local = scratch.auto_boxes_pool.pop().unwrap_or_default();
+    let result = (|| -> Result<[f64; 2], String> {
+        local.clear();
+        local.insert(
+            Arc::clone(holder),
+            box_with_content(ctx, holder_padding.as_ref(), holder_box, axes, offered),
+        );
+        let own = box_for_scratch(ctx, child, display, scratch, Some(&mut local), 0)?;
+        let mut asked = [0.0f64; 2];
+        ensure_modifiers(ctx, child, child, scratch);
+        let range = scratch.modifiers.get(child.as_ref()).unwrap().gui_children_range;
+        let mut again: Option<HashMap<Arc<str>, Box2>> = None;
+        for idx in range.0..range.1 {
+            let held = Arc::clone(&scratch.gui_children_arena[idx as usize]);
+            let held_props = ensure_gui_props(ctx, &held, &held, scratch);
+            if !held_props.visible {
+                continue;
+            }
+            let size = if holds_no_gui_object(ctx, &held, scratch) {
+                if again.is_none() {
+                    let mut map = scratch.auto_boxes_pool.pop().unwrap_or_default();
+                    map.clear();
+                    map.insert(
+                        Arc::clone(holder),
+                        box_with_content(ctx, holder_padding.as_ref(), holder_box, axes, [own.w.abs(), own.h.abs()]),
+                    );
+                    again = Some(map);
+                }
+                let b = box_for_scratch(ctx, &held, display, scratch, again.as_mut(), 0)?;
+                [b.w, b.h]
+            } else if held_props.automatic_size != 0 || depth >= MAX_DEPTH {
+                let b = box_for_scratch(ctx, &held, display, scratch, Some(&mut local), 0)?;
+                [b.w, b.h]
+            } else {
+                held_measure(ctx, display, scratch, child, own, &held, axes, depth + 1)?
+            };
+            asked[0] = asked[0].max(size[0]);
+            asked[1] = asked[1].max(size[1]);
+        }
+        if let Some(mut map) = again {
+            map.clear();
+            scratch.auto_boxes_pool.push(map);
+        }
+        Ok([
+            if axes & 1 != 0 { asked[0] } else { own.w },
+            if axes & 2 != 0 { asked[1] } else { own.h },
+        ])
+    })();
+    local.clear();
+    scratch.auto_boxes_pool.push(local);
+    result
+}
+
+/// The size of an object that sizes itself (AutomaticSize), in two stages.
+/// Read on a real 0.751 client, 24 Dec 2026 (probes gui14 to gui17), in a
+/// 1000x600 IgnoreGuiInset ScreenGui, for a 200x100 frame at 100, 100 with
+/// AutomaticSize Y (so 500 pixels of room below it):
+///
+/// 1. What it holds is measured, and the frame takes that or its own Size,
+///    whichever is larger, within its UISizeConstraint.
+/// 2. What it holds is laid out in that size, and the frame grows to what
+///    that covers. It does not shrink back, and a UISizeConstraint no longer
+///    counts: with MaxSize 180 a 300 tall child makes the frame 300 tall.
+///
+/// A child sized by Scale reads the two stages apart. With no layout object
+/// the first stage measures each child against the frame's own Size: a
+/// {1,0},{1.5,0} child is 150 there, so the frame takes 150, the child is
+/// laid out as 225, and the frame reads 225 (a {1,0},{4,0} child: 1600; a
+/// {1,0},{0.5,0} one: 50 in a frame of 100). Only sizes and Offset positions
+/// count in the first stage: a {0.5,0},{0.5,0} child at {0.75,0},{0.75,0}
+/// stays 100x50 at 150, 75 and the frame reads 250x125, and a 100 tall child
+/// at {0,0},{0,50} under PaddingTop 10 and PaddingBottom 20 makes it 180.
+/// The frame's Size is taken of its room there, not of its parent: with
+/// Size {0,200},{0.5,0} (300 tall) the {1,0},{1.5,0} child is measured
+/// against 250, the frame takes 375 and reads 562.5.
+///
+/// Under a UIListLayout or a UIGridLayout the first stage measures the
+/// children against the room instead: {1,0},{0.5,0} and {0.5,0},{0.75,0}
+/// items and a 30 tall one with Padding 3 measure 661 (1.25 x 500 + 36), are
+/// laid out in that (330.5 and 495.75 tall) and the frame reads 862.25,
+/// whatever its own Size up to 661; two {1,0},{0.25,0} items measure 253,
+/// are laid out 63.25 tall and leave the frame at 253. A Scale Padding of
+/// the list is taken of the frame's own Size meanwhile ({0.1,0}: 10).
+///
+/// A child that sizes itself answers the first stage with its own first
+/// stage; one that only holds others answers with what it holds, measured
+/// in the room it has (see `held_measure`).
 #[allow(clippy::too_many_arguments)]
 fn automatic_size_in_room(
     ctx: &WorldRef,
@@ -3345,13 +3937,15 @@ fn automatic_size_in_room(
     own_scale: f64,
     automatic: i64,
     base: Box2,
-    room: [f64; 2],
+    (room, whole_room): ([f64; 2], [f64; 2]),
     text_node: bool,
     own_padding_id: Option<Arc<str>>,
     size_bounds: Option<([f64; 2], [f64; 2])>,
     children_range: (u32, u32),
     scratch: &mut LayoutScratch,
 ) -> Result<Box2, String> {
+    // Asked by a measurement above: the first stage is the answer.
+    let first_stage_only = scratch.measuring > 0;
     let memo_key = {
         let [p0, p1, p2, p3, p4] = area_key_bits(parent);
         let [b0, b1, b2, b3, b4] = area_key_bits(base);
@@ -3367,11 +3961,17 @@ fn automatic_size_in_room(
                 automatic as u64,
                 room[0].to_bits(),
                 room[1].to_bits(),
+                whole_room[0].to_bits(),
+                whole_room[1].to_bits(),
+                u64::from(first_stage_only),
             ],
         )
     };
     if let Some(b) = scratch.auto_memo.get(&memo_key) {
-        return Ok(*b);
+        // What the asker's box carries along is no part of the answer: a
+        // list measures its items in boxes of its own (see
+        // `apply_list_layout`).
+        return Ok(Box2 { attached: base.attached, basis: base.basis, ..*b });
     }
     let reads_before = scratch.provisional_reads;
     // The text, laid out in the room the object has (see `automatic_room`
@@ -3381,83 +3981,148 @@ fn automatic_size_in_room(
     } else {
         None
     };
+    let (arranged, own_props) = {
+        let mods = scratch.modifiers.get(shared_id.as_ref()).unwrap();
+        let arranged = mods.list_layout.is_some() || mods.grid_layout.is_some();
+        (arranged, ensure_gui_props(ctx, id, shared_id, scratch))
+    };
+    let place = |b: &mut Box2| {
+        b.x = parent.x + position.0[0] * parent.w + position.0[1] * parent.scale - anchor[0] * b.w;
+        b.y = parent.y + position.1[0] * parent.h + position.1[1] * parent.scale - anchor[1] * b.h;
+    };
+    let grow_scale = if own_scale.is_finite() && own_scale > 0. { own_scale } else { 1. };
+    // The padding's Offsets, [left, right, top, bottom]: all of it that a
+    // measurement counts (PaddingTop {0.1,0} and PaddingBottom {0.2,0}
+    // around a {1,0},{1.5,0} child leave the 100 tall frame taking 150).
+    let mut edge = [0.; 4];
+    if let Some(ref padding) = own_padding_id {
+        for (side, name) in ["PaddingLeft", "PaddingRight", "PaddingTop", "PaddingBottom"].into_iter().enumerate() {
+            edge[side] = read_udim(ctx, padding, name, 0., base.scale).unwrap_or(0.);
+        }
+    }
     let mut local = scratch.auto_boxes_pool.pop().unwrap_or_default();
     let result = (|| -> Result<Box2, String> {
-        let mut candidate = base;
-        let mut work = 0usize;
-        let children_len = (children_range.1 - children_range.0) as usize;
-        for _ in 0..64 {
-            candidate.x = parent.x + position.0[0] * parent.w + position.0[1] * parent.scale
-                - anchor[0] * candidate.w;
-            candidate.y = parent.y + position.1[0] * parent.h + position.1[1] * parent.scale
-                - anchor[1] * candidate.h;
+        // First stage.
+        let mut asked = [0.0f64; 2];
+        scratch.measuring += 1;
+        let measured = (|| -> Result<(), String> {
+            if arranged {
+                let mut candidate = base;
+                if automatic & 1 != 0 {
+                    candidate.w = whole_room[0] * grow_scale;
+                }
+                if automatic & 2 != 0 {
+                    candidate.h = whole_room[1] * grow_scale;
+                }
+                place(&mut candidate);
+                local.clear();
+                local.insert(Arc::clone(shared_id), candidate);
+                scratch.provisional.insert(Arc::clone(shared_id), candidate);
+                let area = padded_container_area(ctx, id, shared_id, candidate, scratch);
+                let held_gap = scratch.gap_basis.replace((Arc::clone(shared_id), [base.w, base.h]));
+                let extent = lay_out_held(ctx, shared_id, display, children_range, area, &mut local, scratch);
+                scratch.gap_basis = held_gap;
+                asked = extent?;
+                return Ok(());
+            }
+            // The object as large as its Size is of its room.
+            let mut at_most = base;
+            if let Some((sx, sy)) = own_props.size {
+                let constraint = own_props.size_constraint;
+                let across = if automatic & 1 != 0 { whole_room[0] } else { parent.w };
+                let down = if automatic & 2 != 0 { whole_room[1] } else { parent.h };
+                if automatic & 1 != 0 {
+                    at_most.w = (sx[0] * (if constraint == 2 { down } else { across }) + sx[1] * parent.scale) * grow_scale;
+                }
+                if automatic & 2 != 0 {
+                    at_most.h = (sy[0] * (if constraint == 1 { across } else { down }) + sy[1] * parent.scale) * grow_scale;
+                }
+            }
+            let extent = [at_most.w.abs(), at_most.h.abs()];
+            let mut candidate = box_with_content(ctx, own_padding_id.as_ref(), base, automatic, extent);
+            place(&mut candidate);
             local.clear();
             local.insert(Arc::clone(shared_id), candidate);
             scratch.provisional.insert(Arc::clone(shared_id), candidate);
-            let mut area = candidate;
-            let mut padding = [0.; 4];
-            if let Some(ref component) = own_padding_id {
-                padding[0] = read_udim(ctx, component, "PaddingLeft", area.w, area.scale)
-                    .unwrap_or(0.);
-                padding[1] = read_udim(ctx, component, "PaddingRight", area.w, area.scale)
-                    .unwrap_or(0.);
-                padding[2] =
-                    read_udim(ctx, component, "PaddingTop", area.h, area.scale).unwrap_or(0.);
-                padding[3] = read_udim(ctx, component, "PaddingBottom", area.h, area.scale)
-                    .unwrap_or(0.);
-                area.x += padding[0];
-                area.y += padding[2];
-                area.w = (area.w - padding[0] - padding[1]).max(0.);
-                area.h = (area.h - padding[2] - padding[3]).max(0.);
+            // What it offers a child that holds others: its room.
+            let mut offering = base;
+            if automatic & 1 != 0 {
+                offering.w = whole_room[0] * grow_scale;
             }
-            let mut extent = [0.0f64; 2];
-            work = work.saturating_add(children_len.max(1));
-            if work > 1_000_000 {
-                return Err("automatic GUI measurement work limit exceeded".into());
+            if automatic & 2 != 0 {
+                offering.h = whole_room[1] * grow_scale;
             }
+            place(&mut offering);
             for idx in children_range.0..children_range.1 {
                 let child = Arc::clone(&scratch.gui_children_arena[idx as usize]);
                 let child_props = ensure_gui_props(ctx, &child, &child, scratch);
                 if !child_props.visible {
                     continue;
                 }
-                let b = box_for_scratch(ctx, &child, display, scratch, Some(&mut local), 0)?;
-                // Measure authored layout, not the rotated screen projection.
-                extent[0] = extent[0].max(b.x - area.x + b.w);
-                extent[1] = extent[1].max(b.y - area.y + b.h);
+                let size = if child_props.automatic_size != 0 || holds_no_gui_object(ctx, &child, scratch) {
+                    let b = box_for_scratch(ctx, &child, display, scratch, Some(&mut local), 0)?;
+                    [b.w, b.h]
+                } else {
+                    held_measure(ctx, display, scratch, shared_id, offering, &child, automatic, 0)?
+                };
+                // Where its Offset puts it counts, its Scale does not.
+                let start = match child_props.position {
+                    Some((px, py)) => {
+                        let anchor = layout_anchor(child_props.anchor);
+                        [px[1] * base.scale - anchor[0] * size[0], py[1] * base.scale - anchor[1] * size[1]]
+                    }
+                    None => [0.; 2],
+                };
+                for axis in 0..2 {
+                    let reach = start[axis] + size[axis];
+                    if reach.is_finite() {
+                        asked[axis] = asked[axis].max(reach);
+                    }
+                }
             }
-            let mut next = base;
+            Ok(())
+        })();
+        scratch.measuring -= 1;
+        measured?;
+        let mut taken = base;
+        if automatic & 1 != 0 {
+            taken.w = taken.w.max(asked[0] + edge[0] + edge[1]);
+        }
+        if automatic & 2 != 0 {
+            taken.h = taken.h.max(asked[1] + edge[2] + edge[3]);
+        }
+        if let Some(text) = text {
             if automatic & 1 != 0 {
-                next.w = next.w.max(extent[0] + padding[0] + padding[1]);
+                taken.w = taken.w.max(text[0] + edge[0] + edge[1]);
             }
             if automatic & 2 != 0 {
-                next.h = next.h.max(extent[1] + padding[2] + padding[3]);
+                taken.h = taken.h.max(text[1] + edge[2] + edge[3]);
             }
-            if let Some(text) = text {
-                if automatic & 1 != 0 {
-                    next.w = next.w.max(text[0] + padding[0] + padding[1]);
-                }
-                if automatic & 2 != 0 {
-                    next.h = next.h.max(text[1] + padding[2] + padding[3]);
-                }
-            }
-            if let Some((min, max)) = size_bounds {
-                next.w = next.w.clamp(min[0], max[0]);
-                next.h = next.h.clamp(min[1], max[1]);
-            }
-            if (next.w - candidate.w).abs() <= 1e-5 && (next.h - candidate.h).abs() <= 1e-5 {
-                next.x = parent.x + position.0[0] * parent.w + position.0[1] * parent.scale
-                    - anchor[0] * next.w;
-                next.y = parent.y + position.1[0] * parent.h + position.1[1] * parent.scale
-                    - anchor[1] * next.h;
-                return Ok(next);
-            }
-            candidate = next;
         }
-        let _ = own_scale;
-        // Content that keeps growing with its container (Scale children)
-        // has no fixed point; Roblox settles on a size rather than failing.
-        Ok(candidate)
+        if let Some((min, max)) = size_bounds {
+            taken.w = taken.w.clamp(min[0], max[0]);
+            taken.h = taken.h.clamp(min[1], max[1]);
+        }
+        place(&mut taken);
+        if first_stage_only {
+            return Ok(taken);
+        }
+        // Second stage.
+        local.clear();
+        local.insert(Arc::clone(shared_id), taken);
+        scratch.provisional.insert(Arc::clone(shared_id), taken);
+        let area = padded_container_area(ctx, id, shared_id, taken, scratch);
+        let covered = lay_out_held(ctx, shared_id, display, children_range, area, &mut local, scratch)?;
+        let mut grown = taken;
+        if automatic & 1 != 0 && covered[0].is_finite() {
+            grown.w = grown.w.max(covered[0]);
+        }
+        if automatic & 2 != 0 && covered[1].is_finite() {
+            grown.h = grown.h.max(covered[1]);
+        }
+        grown.grown = [grown.w - taken.w, grown.h - taken.h];
+        place(&mut grown);
+        Ok(grown)
     })();
     local.clear();
     scratch.auto_boxes_pool.push(local);
@@ -3468,6 +4133,67 @@ fn automatic_size_in_room(
         }
     }
     result
+}
+
+/// Lays out what `shared_id` holds in `area`, its content area with its box
+/// in `local`, and returns what that covers from the area's corner: a list's
+/// or a grid's content size, else the furthest edge of a child.
+fn lay_out_held(
+    ctx: &WorldRef,
+    shared_id: &Arc<str>,
+    display: DisplayInfo,
+    children_range: (u32, u32),
+    area: Box2,
+    local: &mut HashMap<Arc<str>, Box2>,
+    scratch: &mut LayoutScratch,
+) -> Result<[f64; 2], String> {
+    let mut extent = [0.0f64; 2];
+    let mut work = 0usize;
+    for idx in children_range.0..children_range.1 {
+        let child = Arc::clone(&scratch.gui_children_arena[idx as usize]);
+        let child_props = ensure_gui_props(ctx, &child, &child, scratch);
+        if !child_props.visible {
+            continue;
+        }
+        work += 1;
+        if work > 1_000_000 {
+            return Err("automatic GUI measurement work limit exceeded".into());
+        }
+        let b = box_for_scratch(ctx, &child, display, scratch, Some(&mut *local), 0)?;
+        // Measure authored layout, not the rotated screen projection.
+        extent[0] = extent[0].max(b.x - area.x + b.w);
+        extent[1] = extent[1].max(b.y - area.y + b.h);
+    }
+    let bits = area_key_bits(area);
+    let measured = scratch.measuring > 0;
+    let (list, grid) = {
+        let mods = scratch.modifiers.get(shared_id.as_ref()).unwrap();
+        (mods.list_layout.is_some(), mods.grid_layout.is_some())
+    };
+    let pass = scratch.pass;
+    if list {
+        let gap_bits = gap_key(scratch, shared_id);
+        if let Some(entry) = scratch.solved_lists.iter().find(|entry| {
+            entry.pass == pass
+                && entry.parent_id.as_ref() == shared_id.as_ref()
+                && entry.area_bits == bits
+                && entry.measured == measured
+                && entry.gap_bits == gap_bits
+        }) {
+            if entry.content.iter().all(|side| side.is_finite()) {
+                extent = entry.content;
+            }
+        }
+    } else if grid {
+        if let Some(entry) = scratch.solved_grids.iter().find(|entry| {
+            entry.pass == pass && entry.parent_id.as_ref() == shared_id.as_ref() && entry.area_bits == bits
+        }) {
+            if !entry.collapsed && entry.content.iter().all(|side| side.is_finite()) {
+                extent = entry.content;
+            }
+        }
+    }
+    Ok(extent)
 }
 
 /// Puts `items`, which come in the order they joined their container, in
@@ -3488,6 +4214,18 @@ fn area_key_bits(area: Box2) -> [u64; 5] {
     ]
 }
 
+/// What a Scale Padding of the list in `holder` is taken of while `holder`
+/// is measured for its AutomaticSize (see `LayoutScratch::gap_basis`), as
+/// part of what a solved list is remembered by; `None` outside that.
+fn gap_key(scratch: &LayoutScratch, holder: &Arc<str>) -> Option<[u64; 2]> {
+    match &scratch.gap_basis {
+        Some((measured, basis)) if measured.as_ref() == holder.as_ref() => {
+            Some([basis[0].to_bits(), basis[1].to_bits()])
+        }
+        _ => None,
+    }
+}
+
 fn apply_list_layout(
     ctx: &WorldRef,
     parent_shared: &Arc<str>,
@@ -3498,11 +4236,16 @@ fn apply_list_layout(
     scratch: &mut LayoutScratch,
 ) -> Result<(), String> {
     let area_bits = area_key_bits(area);
-    if let Some(solved) = scratch
-        .solved_lists
-        .iter()
-        .find(|entry| entry.parent_id.as_ref() == parent_shared.as_ref() && entry.area_bits == area_bits)
-    {
+    let measured = scratch.measuring > 0;
+    let gap_bits = gap_key(scratch, parent_shared);
+    let pass = scratch.pass;
+    if let Some(solved) = scratch.solved_lists.iter_mut().find(|entry| {
+        entry.parent_id.as_ref() == parent_shared.as_ref()
+            && entry.area_bits == area_bits
+            && entry.measured == measured
+            && entry.gap_bits == gap_bits
+    }) {
+        solved.pass = pass;
         if let Some((_, rect)) = solved.items.iter().find(|(item_id, _)| item_id.as_ref() == id) {
             b.x = rect[0];
             b.y = rect[1];
@@ -3519,14 +4262,17 @@ fn apply_list_layout(
     let wraps = read_bool(ctx, layout, "Wraps", false);
     let horizontal = read_enum(ctx, layout, "HorizontalAlignment", 1);
     let vertical = read_enum(ctx, layout, "VerticalAlignment", 1);
-    let pad = read_udim_any(
-        ctx,
-        layout,
-        "Padding",
-        if direction == 0 { area.w } else { area.h },
-        area.scale,
-    )
-    .unwrap_or(0.);
+    // While the object holding the list is measured for its AutomaticSize,
+    // a Scale Padding is of the size the object has without it (see
+    // `automatic_size_in_room`).
+    let gap_extent = match &scratch.gap_basis {
+        Some((holder, basis)) if holder.as_ref() == parent_shared.as_ref() => {
+            basis[if direction == 0 { 0 } else { 1 }]
+        }
+        _ if direction == 0 => area.w,
+        _ => area.h,
+    };
+    let pad = read_udim_any(ctx, layout, "Padding", gap_extent, area.scale).unwrap_or(0.);
     let main_flex = read_enum(
         ctx,
         layout,
@@ -3734,14 +4480,20 @@ fn apply_list_layout(
             }
             solved_items.push((Arc::clone(&item.id), [f64::NAN, f64::NAN, item.w, item.h]));
         }
-        if scratch.solved_lists.len() < 32 {
-            scratch.solved_lists.push(SolvedListEntry {
-                parent_id: Arc::clone(parent_shared),
-                area_bits,
-                items: solved_items,
-                content: [f64::NAN; 2],
-            });
+        if scratch.solved_lists.len() >= MAX_SOLVED {
+            scratch.solved_lists.remove(0);
         }
+        // Nothing to place is no content, whatever the Padding.
+        let content = if solved_items.is_empty() { [0.; 2] } else { [f64::NAN; 2] };
+        scratch.solved_lists.push(SolvedListEntry {
+            parent_id: Arc::clone(parent_shared),
+            area_bits,
+            measured,
+            gap_bits,
+            pass,
+            items: solved_items,
+            content,
+        });
         return Ok(());
     }
     let main = if direction == 0 { area.w } else { area.h };
@@ -4030,18 +4782,27 @@ fn apply_list_layout(
         }
         cross_offset += line_cross[line_idx] + cross_gap;
     }
-    if scratch.solved_lists.len() < 32 {
-        scratch.solved_lists.push(SolvedListEntry {
-            parent_id: Arc::clone(parent_shared),
-            area_bits,
-            items: solved_items,
-            content: if direction == 0 {
-                [content_main, content_cross]
-            } else {
-                [content_cross, content_main]
-            },
-        });
+    if scratch.solved_lists.len() >= MAX_SOLVED {
+        scratch.solved_lists.remove(0);
     }
+    // Nothing to place is no content (the sums above come to -0.0 or to
+    // less than nothing by the Padding).
+    let content = if solved_items.is_empty() {
+        [0.; 2]
+    } else if direction == 0 {
+        [content_main, content_cross]
+    } else {
+        [content_cross, content_main]
+    };
+    scratch.solved_lists.push(SolvedListEntry {
+        parent_id: Arc::clone(parent_shared),
+        area_bits,
+        measured,
+        gap_bits,
+        pass,
+        items: solved_items,
+        content,
+    });
     Ok(())
 }
 
@@ -4130,6 +4891,7 @@ fn solve_grid_layout(
         .iter()
         .position(|entry| entry.parent_id.as_ref() == parent_shared.as_ref() && entry.area_bits == area_bits)
     {
+        scratch.solved_grids[found].pass = scratch.pass;
         return Ok(found);
     }
     let (cell, pad) = grid_cell_and_padding(ctx, layout, area)?;
@@ -4256,6 +5018,7 @@ fn solve_grid_layout(
     let entry = SolvedGridEntry {
         parent_id: Arc::clone(parent_shared),
         area_bits,
+        pass: scratch.pass,
         cell,
         pad,
         offset: [align(h_align, area.w - content[0]), align(v_align, area.h - content[1])],
@@ -4265,7 +5028,7 @@ fn solve_grid_layout(
         content,
         collapsed: stride == 0.,
     };
-    if scratch.solved_grids.len() >= 32 {
+    if scratch.solved_grids.len() >= MAX_SOLVED {
         scratch.solved_grids.remove(0);
     }
     scratch.solved_grids.push(entry);
@@ -4420,11 +5183,13 @@ fn apply_page_layout(
     scratch: &mut LayoutScratch,
 ) -> Result<(), String> {
     let area_bits = area_key_bits(area);
+    let pass = scratch.pass;
     if let Some(solved) = scratch
         .solved_pages
-        .iter()
+        .iter_mut()
         .find(|entry| entry.parent_id.as_ref() == parent_shared.as_ref() && entry.area_bits == area_bits)
     {
+        solved.pass = pass;
         if let Some((_, rect)) = solved.items.iter().find(|(item_id, _)| item_id.as_ref() == id) {
             b.x = rect[0];
             b.y = rect[1];
@@ -4573,14 +5338,16 @@ fn apply_page_layout(
         }
     }
 
-    if scratch.solved_pages.len() < 32 {
-        scratch.solved_pages.push(SolvedPageEntry {
-            parent_id: Arc::clone(parent_shared),
-            area_bits,
-            items: solved_items,
-            content,
-        });
+    if scratch.solved_pages.len() >= MAX_SOLVED {
+        scratch.solved_pages.remove(0);
     }
+    scratch.solved_pages.push(SolvedPageEntry {
+        parent_id: Arc::clone(parent_shared),
+        area_bits,
+        pass,
+        items: solved_items,
+        content,
+    });
     Ok(())
 }
 
@@ -4882,7 +5649,7 @@ fn solve_table_entry<'a>(
         }
     }
 
-    if scratch.solved_tables.len() >= 32 {
+    if scratch.solved_tables.len() >= MAX_SOLVED {
         scratch.solved_tables.remove(0);
     }
     scratch.solved_tables.push(SolvedTableEntry {
@@ -5038,6 +5805,18 @@ pub(super) fn layout_bounds_scaled(ctx: &WorldRef, id: &str) -> Result<([f64; 5]
 pub fn scroll_by(ctx: &WorldRef, id: &str, delta: [f64; 2]) -> Result<[f64; 2], String> {
     scroll_delta(ctx, id, delta, true)
 }
+/// The furthest a ScrollingFrame scrolls along an axis: its canvas less its
+/// window, both as a client keeps them, in single precision. A canvas of
+/// 256.04 in a 166 tall frame stops at 90.0400085 (real 0.751 client, 24 Dec
+/// 2026, probe gui14).
+fn furthest_scroll(canvas: f64, window: f64, scale: f64) -> f64 {
+    let left = f64::from(canvas as f32) - f64::from(window as f32);
+    if !left.is_finite() {
+        return (canvas - window).max(0.) / scale;
+    }
+    (f64::from(left as f32) / scale).max(0.)
+}
+
 fn scroll_delta(ctx: &WorldRef, id: &str, delta: [f64; 2], apply: bool) -> Result<[f64; 2], String> {
     if !class_is(ctx, id, "ScrollingFrame") {
         return Err("scroll target must be a ScrollingFrame".into());
@@ -5087,14 +5866,12 @@ fn scroll_delta(ctx: &WorldRef, id: &str, delta: [f64; 2], apply: bool) -> Resul
     let before = read_vec2(ctx, id, "CanvasPosition").unwrap_or([0.; 2]);
     let after = [
         if can_x {
-            (before[0] + delta[0] / outer.scale)
-                .clamp(0., ((canvas[0] - window[0]) / outer.scale).max(0.))
+            (before[0] + delta[0] / outer.scale).clamp(0., furthest_scroll(canvas[0], window[0], outer.scale))
         } else {
             0.
         },
         if can_y {
-            (before[1] + delta[1] / outer.scale)
-                .clamp(0., ((canvas[1] - window[1]) / outer.scale).max(0.))
+            (before[1] + delta[1] / outer.scale).clamp(0., furthest_scroll(canvas[1], window[1], outer.scale))
         } else {
             0.
         },
@@ -6433,6 +7210,46 @@ fn part_position(ctx: &WorldRef, id: &str) -> Option<Json> {
 fn part_frame(ctx: &WorldRef, id: &str) -> Json {
     prop(ctx, id, "CFrame", Json::Null)
 }
+/// AbsoluteCanvasSize of the ScrollingFrame `id` whose box is `outer`.
+/// Read on a real 0.751 client, 24 Dec 2026 (probes gui14 to gui16), for a
+/// 378x166 frame with ScrollBarThickness 10 and a border of 1:
+///
+/// - The canvas is CanvasSize (its Scale is of the frame's parent) and never
+///   under the frame itself: CanvasSize 0, 0 reads 378, 166.
+/// - AutomaticCanvasSize adds what the children ask along its axes, each
+///   measured against the frame (see `held_area`): a list of 34.86,
+///   112.88 and 1 tall items with Padding 3 reads 378, 166, six such 378,
+///   256.04, and five 100 tall ones under PaddingTop 7 and PaddingBottom 11
+///   378, 530. A child that sizes itself asks for the first stage of its own
+///   measurement (see `automatic_size_in_room`): a {1,0},{0.5,0} AutomaticSize
+///   frame holding a {1,0},{3,0} child reads 747 tall in a canvas of 249.
+///   Only Offset positions and Offset padding count: a {0.5,0},{0.5,0} child
+///   at {0,0},{3,0} sits at 498 in a canvas of 332, and PaddingTop {0.1,0}
+///   with PaddingBottom {0.2,0} around a 498 tall child leaves 378, 498.
+/// - A scroll bar that takes room from the canvas (VerticalScrollBarInset
+///   Always, or ScrollBar while the bar shows) narrows it by the bar and the
+///   border, 378 to 367, and adds the bar to what the children ask across: a
+///   300 wide child reads 367, 378 wide 388 and 500 wide 510. The same holds
+///   down the canvas for HorizontalScrollBarInset (a 500 tall child: 510).
+fn scroll_canvas_scratch(
+    ctx: &WorldRef,
+    id: &str,
+    id_shared: &Arc<str>,
+    outer: Box2,
+    scratch: &mut LayoutScratch,
+) -> [f64; 2] {
+    let [_, _, w, h] = scroll_canvas_parts(ctx, id, id_shared, outer, scratch);
+    [w, h]
+}
+
+/// What a ScrollingFrame's canvas would be were it not at least the frame:
+/// CanvasSize and, with AutomaticCanvasSize, what the children ask (see
+/// `scroll_canvas_scratch`). The scroll bars go by this: a 378x166 frame
+/// whose canvas reads 378, 256.04 (CanvasSize 0, 0 and children 256.04 tall)
+/// shows the vertical bar alone, AbsoluteWindowSize 367, 166, though the
+/// canvas is wider than that window, and CanvasPosition 50, 5000 in a canvas
+/// reading 378, 1000 becomes 0, 834 (real 0.751 client, 24 Dec 2026, probe
+/// gui14).
 fn scroll_canvas_extent_scratch(
     ctx: &WorldRef,
     id: &str,
@@ -6440,6 +7257,26 @@ fn scroll_canvas_extent_scratch(
     outer: Box2,
     scratch: &mut LayoutScratch,
 ) -> [f64; 2] {
+    let [w, h, _, _] = scroll_canvas_parts(ctx, id, id_shared, outer, scratch);
+    [w, h]
+}
+
+/// `scroll_canvas_extent_scratch` and then `scroll_canvas_scratch`.
+fn scroll_canvas_parts(
+    ctx: &WorldRef,
+    id: &str,
+    id_shared: &Arc<str>,
+    outer: Box2,
+    scratch: &mut LayoutScratch,
+) -> [f64; 4] {
+    let key = {
+        let [x, y, w, h, scale] = area_key_bits(outer);
+        (Arc::clone(id_shared), [x, y, w, h, scale, outer.grown[0].to_bits(), outer.grown[1].to_bits()])
+    };
+    if let Some(parts) = scratch.canvas_memo.get(&key) {
+        return *parts;
+    }
+    let reads_before = scratch.provisional_reads;
     let (sx, sy) = {
         let world = ctx.borrow();
         read_prop_parsed(&world, id, "CanvasSize", udim2).unwrap_or(([0., 0.], [0., 2.]))
@@ -6449,9 +7286,63 @@ fn scroll_canvas_extent_scratch(
         (sy[0] * outer.basis[1] + sy[1] * outer.scale).max(0.),
     ];
     let automatic = read_enum(ctx, id, "AutomaticCanvasSize", 0);
-    if automatic == 0 {
-        return extent;
+    let content = if automatic == 0 {
+        [0.; 2]
+    } else {
+        let known = [extent[0].max(outer.w), extent[1].max(outer.h)];
+        canvas_content(ctx, id, id_shared, outer, known, scratch)
+    };
+    let bar_scale = if outer.scale.is_finite() && outer.scale > 0. { outer.scale } else { 1. };
+    let thickness = read_f64(ctx, id, "ScrollBarThickness", 12.).max(0.) * bar_scale;
+    let bar = thickness + read_f64(ctx, id, "BorderSizePixel", 1.).max(0.) * bar_scale;
+    let inset_down = read_enum(ctx, id, "VerticalScrollBarInset", 0);
+    let inset_across = read_enum(ctx, id, "HorizontalScrollBarInset", 0);
+    let mut takes = [inset_down == 2, inset_across == 2];
+    if inset_down == 1 || inset_across == 1 {
+        let axes = {
+            let world = ctx.borrow();
+            read_prop_parsed(&world, id, "ScrollingDirection", |v| Some(scrolling_axes(v))).unwrap_or((true, true))
+        };
+        let mut asked = extent;
+        if automatic & 1 != 0 {
+            asked[0] = asked[0].max(content[0]);
+        }
+        if automatic & 2 != 0 {
+            asked[1] = asked[1].max(content[1]);
+        }
+        let [across, down] = scroll_bars_shown(axes, asked, [outer.w, outer.h], bar);
+        takes[0] |= inset_down == 1 && down;
+        takes[1] |= inset_across == 1 && across;
     }
+    if automatic & 1 != 0 {
+        extent[0] = extent[0].max(content[0] + if takes[0] { thickness } else { 0. });
+    }
+    if automatic & 2 != 0 {
+        extent[1] = extent[1].max(content[1] + if takes[1] { thickness } else { 0. });
+    }
+    let parts = [
+        extent[0],
+        extent[1],
+        extent[0].max(outer.w - if takes[0] { bar } else { 0. }),
+        extent[1].max(outer.h - if takes[1] { bar } else { 0. }),
+    ];
+    if scratch.provisional_reads == reads_before && scratch.canvas_memo.len() < 4096 {
+        scratch.canvas_memo.insert(key, parts);
+    }
+    parts
+}
+
+/// What the children of the ScrollingFrame `id` ask its canvas for (see
+/// `scroll_canvas_extent_scratch`). `known` is the canvas as far as
+/// CanvasSize and the frame give it.
+fn canvas_content(
+    ctx: &WorldRef,
+    id: &str,
+    id_shared: &Arc<str>,
+    outer: Box2,
+    known: [f64; 2],
+    scratch: &mut LayoutScratch,
+) -> [f64; 2] {
     ensure_modifiers(ctx, id, id_shared, scratch);
     let (padding_id, list_id, grid_id, children_range) = {
         let m = scratch.modifiers.get(id_shared.as_ref()).unwrap();
@@ -6462,91 +7353,117 @@ fn scroll_canvas_extent_scratch(
             m.gui_children_range,
         )
     };
-    let mut area = outer;
+    // Offsets alone, [left, right, top, bottom].
     let mut pad = [0.; 4];
     if let Some(ref padding) = padding_id {
-        pad[0] = read_udim(ctx, padding, "PaddingLeft", outer.w, outer.scale).unwrap_or(0.);
-        pad[1] = read_udim(ctx, padding, "PaddingRight", outer.w, outer.scale).unwrap_or(0.);
-        pad[2] = read_udim(ctx, padding, "PaddingTop", outer.h, outer.scale).unwrap_or(0.);
-        pad[3] = read_udim(ctx, padding, "PaddingBottom", outer.h, outer.scale).unwrap_or(0.);
-        area.x += pad[0];
-        area.y += pad[2];
-        area.w = (area.w - pad[0] - pad[1]).max(0.);
-        area.h = (area.h - pad[2] - pad[3]).max(0.);
+        for (side, name) in ["PaddingLeft", "PaddingRight", "PaddingTop", "PaddingBottom"].into_iter().enumerate() {
+            pad[side] = read_udim(ctx, padding, name, 0., outer.scale).unwrap_or(0.);
+        }
     }
-    let mut content = [pad[0], pad[2]];
+    // What a child's Scale is of here: the frame, as it was before its own
+    // AutomaticSize grew it; under a list or a grid, less the padding. Five
+    // 100 tall items and a {1,0},{0.5,0} one in a list with Padding 3 under
+    // PaddingTop 7 and PaddingBottom 11 read a canvas of 607 in a 166 tall
+    // frame: the last counts as 74, half of 148, though it is laid out 83
+    // tall (real 0.751 client, 24 Dec 2026, probe gui14).
+    let mut area = outer;
+    area.w -= outer.grown[0];
+    area.h -= outer.grown[1];
+    area.grown = [0.; 2];
+    if list_id.is_some() || grid_id.is_some() {
+        if let Some(ref padding) = padding_id {
+            let sides = padding_sides(ctx, padding, known[0], known[1], area.scale);
+            pad_area(&mut area, sides);
+        }
+    }
+    let display = DisplayInfo::from_world(&ctx.borrow());
+    // Each child that is shown, with the size it asks for.
+    let mut asked: Vec<(GuiObjectLayoutProps, [f64; 2])> = Vec::new();
+    scratch.measuring += 1;
+    for idx in children_range.0..children_range.1 {
+        let child = Arc::clone(&scratch.gui_children_arena[idx as usize]);
+        let props = ensure_gui_props(ctx, &child, &child, scratch);
+        if !props.visible {
+            continue;
+        }
+        let Some((size_x, size_y)) = props.size else { continue };
+        ensure_modifiers(ctx, &child, &child, scratch);
+        let (own_scale, child_sc, child_aspect) = {
+            let m = scratch.modifiers.get(child.as_ref()).unwrap();
+            (
+                if m.ui_scale.is_finite() && m.ui_scale >= 0. { m.ui_scale } else { 1. },
+                m.size_constraint,
+                m.aspect_constraint,
+            )
+        };
+        let constraint = props.size_constraint;
+        let mut w = (size_x[0] * (if constraint == 2 { area.h } else { area.w }) + size_x[1] * area.scale).max(0.)
+            * own_scale;
+        let mut h = (size_y[0] * (if constraint == 1 { area.w } else { area.h }) + size_y[1] * area.scale).max(0.)
+            * own_scale;
+        if let Some(sc) = child_sc {
+            let (min, max) = sc.bounds_at_scale(area.scale * own_scale);
+            w = w.clamp(min[0], max[0]);
+            h = h.clamp(min[1], max[1]);
+        }
+        if props.automatic_size != 0 && grid_id.is_none() {
+            if let Some(position) = props.position {
+                let base = Box2 { w, h, scale: area.scale * own_scale, attached: true, ..Box2::default() };
+                if let Ok(grown) = automatic_size(
+                    ctx,
+                    &child,
+                    &child,
+                    display,
+                    (id, outer, area),
+                    position,
+                    layout_anchor(props.anchor),
+                    own_scale,
+                    props.automatic_size,
+                    base,
+                    scratch,
+                ) {
+                    w = grown.w;
+                    h = grown.h;
+                }
+            }
+        }
+        if let Some(aspect) = child_aspect {
+            let _ = apply_aspect_ratio_mod(aspect, &mut w, &mut h, true);
+        }
+        if w.is_finite() && h.is_finite() {
+            asked.push((props, [w, h]));
+        }
+    }
+    scratch.measuring -= 1;
+    let mut content = [0.0f64; 2];
     if let Some(ref layout) = list_id {
         let direction = read_enum(ctx, layout, "FillDirection", 1);
-        let gap = read_udim(
-            ctx,
-            layout,
-            "Padding",
-            if direction == 0 { area.w } else { area.h },
-            area.scale,
-        )
-        .unwrap_or(0.);
+        let room = if direction == 0 { area.w } else { area.h };
+        let gap = read_udim(ctx, layout, "Padding", room, area.scale).unwrap_or(0.);
         let wraps = read_bool(ctx, layout, "Wraps", false);
         let mut lines: Vec<(f64, f64)> = Vec::new();
         let mut main = 0.;
         let mut cross = 0.;
-        for idx in children_range.0..children_range.1 {
-            let child = Arc::clone(&scratch.gui_children_arena[idx as usize]);
-            let child_props = ensure_gui_props(ctx, &child, &child, scratch);
-            if !child_props.visible {
-                continue;
-            }
-            let Some((sx, sy)) = child_props.size else {
-                continue;
-            };
-            ensure_modifiers(ctx, &child, &child, scratch);
-            let (scale, child_sc, child_aspect) = {
-                let m = scratch.modifiers.get(child.as_ref()).unwrap();
-                (
-                    if m.ui_scale.is_finite() && m.ui_scale >= 0. {
-                        m.ui_scale
-                    } else {
-                        1.
-                    },
-                    m.size_constraint,
-                    m.aspect_constraint,
-                )
-            };
-            let mut w = (sx[0] * area.w + sx[1] * area.scale).max(0.) * scale;
-            let mut h = (sy[0] * area.h + sy[1] * area.scale).max(0.) * scale;
-            if let Some(sc) = child_sc {
-                let (min, max) = sc.bounds_at_scale(area.scale * scale);
-                w = w.clamp(min[0], max[0]);
-                h = h.clamp(min[1], max[1]);
-            }
-            if let Some(aspect) = child_aspect {
-                let _ = apply_aspect_ratio_mod(aspect, &mut w, &mut h, true);
-            }
-            let m = if direction == 0 { w } else { h };
-            let c = if direction == 0 { h } else { w };
-            if wraps
-                && !lines.is_empty()
-                && main + gap + m > (if direction == 0 { area.w } else { area.h })
-            {
+        let mut any = false;
+        for (_, [w, h]) in &asked {
+            let (m, c) = if direction == 0 { (*w, *h) } else { (*h, *w) };
+            if wraps && any && main + gap + m > room {
                 lines.push((main, cross));
                 main = 0.;
                 cross = 0.;
+                any = false;
             }
-            main += if main == 0. { m } else { gap + m };
+            main += if any { gap + m } else { m };
+            any = true;
             cross = cross.max(c);
         }
-        if main > 0. {
+        if any {
             lines.push((main, cross))
         }
         let main_extent = lines.iter().map(|line| line.0).fold(0., f64::max);
-        let cross_extent = lines.iter().map(|line| line.1).sum::<f64>()
-            + gap * lines.len().saturating_sub(1) as f64;
-        let (w, h) = if direction == 0 {
-            (main_extent, cross_extent)
-        } else {
-            (cross_extent, main_extent)
-        };
-        content[0] = w + pad[0];
-        content[1] = h + pad[2];
+        let cross_extent =
+            lines.iter().map(|line| line.1).sum::<f64>() + gap * lines.len().saturating_sub(1) as f64;
+        content = if direction == 0 { [main_extent, cross_extent] } else { [cross_extent, main_extent] };
     } else if let Some(ref layout) = grid_id {
         let (x, y, px, py) = {
             let world = ctx.borrow();
@@ -6560,13 +7477,7 @@ fn scroll_canvas_extent_scratch(
         let ch = (y[0] * area.h + y[1] * area.scale).max(1.);
         let dx = px[0] * area.w + px[1] * area.scale;
         let dy = py[0] * area.h + py[1] * area.scale;
-        let mut count = 0usize;
-        for idx in children_range.0..children_range.1 {
-            let child = Arc::clone(&scratch.gui_children_arena[idx as usize]);
-            if ensure_gui_props(ctx, &child, &child, scratch).visible {
-                count += 1;
-            }
-        }
+        let count = asked.len();
         let direction = read_enum(ctx, layout, "FillDirection", 0);
         let (main_size, cell, gap) = if direction == 0 {
             (area.w, cw, dx)
@@ -6591,75 +7502,19 @@ fn scroll_canvas_extent_scratch(
         } else {
             (cross_count, main_count)
         };
-        content[0] = (if columns == 0 {
-            0.
-        } else {
-            columns as f64 * cw + (columns - 1) as f64 * dx
-        }) + pad[0];
-        content[1] = (if rows == 0 {
-            0.
-        } else {
-            rows as f64 * ch + (rows - 1) as f64 * dy
-        }) + pad[2];
+        content[0] = if columns == 0 { 0. } else { columns as f64 * cw + (columns - 1) as f64 * dx };
+        content[1] = if rows == 0 { 0. } else { rows as f64 * ch + (rows - 1) as f64 * dy };
     } else {
-        for idx in children_range.0..children_range.1 {
-            let child = Arc::clone(&scratch.gui_children_arena[idx as usize]);
-            let child_props = ensure_gui_props(ctx, &child, &child, scratch);
-            if !child_props.visible {
-                continue;
-            }
-            let (Some((size_x, size_y)), Some((pos_x, pos_y))) =
-                (child_props.size, child_props.position)
-            else {
-                continue;
-            };
-            ensure_modifiers(ctx, &child, &child, scratch);
-            let (own_scale, child_sc, child_aspect) = {
-                let m = scratch.modifiers.get(child.as_ref()).unwrap();
-                (
-                    if m.ui_scale.is_finite() && m.ui_scale >= 0. {
-                        m.ui_scale
-                    } else {
-                        1.
-                    },
-                    m.size_constraint,
-                    m.aspect_constraint,
-                )
-            };
-            let constraint = child_props.size_constraint;
-            let mut w = (size_x[0] * (if constraint == 2 { area.h } else { area.w })
-                + size_x[1] * area.scale)
-                .max(0.)
-                * own_scale;
-            let mut h = (size_y[0] * (if constraint == 1 { area.w } else { area.h })
-                + size_y[1] * area.scale)
-                .max(0.)
-                * own_scale;
-            if let Some(sc) = child_sc {
-                let (min, max) = sc.bounds_at_scale(area.scale * own_scale);
-                w = w.clamp(min[0], max[0]);
-                h = h.clamp(min[1], max[1]);
-            }
-            if let Some(aspect) = child_aspect {
-                let _ = apply_aspect_ratio_mod(aspect, &mut w, &mut h, true);
-            }
-            let anchor = child_props.anchor;
-            let x = pos_x[0] * area.w + pos_x[1] * area.scale - anchor[0] * w;
-            let y = pos_y[0] * area.h + pos_y[1] * area.scale - anchor[1] * h;
-            content[0] = content[0].max(pad[0] + x + w);
-            content[1] = content[1].max(pad[2] + y + h);
+        for (props, [w, h]) in &asked {
+            let Some((pos_x, pos_y)) = props.position else { continue };
+            let anchor = layout_anchor(props.anchor);
+            content[0] = content[0].max(pos_x[1] * area.scale - anchor[0] * w + w);
+            content[1] = content[1].max(pos_y[1] * area.scale - anchor[1] * h + h);
         }
     }
-    content[0] += pad[1];
-    content[1] += pad[3];
-    if automatic & 1 != 0 {
-        extent[0] = extent[0].max(content[0])
-    }
-    if automatic & 2 != 0 {
-        extent[1] = extent[1].max(content[1])
-    }
-    extent
+    [content[0] + pad[0] + pad[1], content[1] + pad[2] + pad[3]]
 }
+
 fn project_parts(ctx: &WorldRef, frame: &mut Json) {
     let w = ctx.borrow();
     let Some(workspace) = w.services.get("Workspace") else {
@@ -7378,16 +8233,8 @@ fn set_canvas_position(
         horizontal = h;
         vertical = v;
     }
-    let x = if horizontal {
-        requested[0].clamp(0., ((canvas[0] - window[0]) / b.scale).max(0.))
-    } else {
-        0.
-    };
-    let y = if vertical {
-        requested[1].clamp(0., ((canvas[1] - window[1]) / b.scale).max(0.))
-    } else {
-        0.
-    };
+    let x = if horizontal { requested[0].clamp(0., furthest_scroll(canvas[0], window[0], b.scale)) } else { 0. };
+    let y = if vertical { requested[1].clamp(0., furthest_scroll(canvas[1], window[1], b.scale)) } else { 0. };
     ctx.borrow_mut()
         .nodes
         .data_mut(id)
@@ -7415,11 +8262,36 @@ fn display(ctx: &WorldRef) -> Json {
 /// AbsoluteSize of many siblings in a row; each read used to lay out the
 /// shared parent's list again (Adopt Me's loader spent a third of its time
 /// there).
+///
+/// With the boxes go the answers the passes worked out on the way (each
+/// AutomaticSize measurement, each solved list, grid, page and table, each
+/// canvas), for trees in the DataModel and for those outside it: without
+/// them every read of a list item measured all its siblings again, and a
+/// sweep over 1700 objects in self-sizing rows took over ten seconds.
 struct AbsoluteBoxes {
     world: usize,
     epoch: u64,
     display: Json,
     boxes: HashMap<Arc<str>, Box2>,
+    memo: [PassMemo; 2],
+}
+
+impl AbsoluteBoxes {
+    fn is(&self, state: &WorldState) -> bool {
+        self.world == state.world && self.epoch == state.epoch && self.display == state.display
+    }
+}
+
+/// What layout passes work out on the way to their boxes (the fields of
+/// `LayoutScratch` by these names).
+#[derive(Default)]
+struct PassMemo {
+    auto_memo: HashMap<(Arc<str>, [u64; 21]), Box2>,
+    canvas_memo: HashMap<(Arc<str>, [u64; 7]), [f64; 4]>,
+    solved_lists: Vec<SolvedListEntry>,
+    solved_grids: Vec<SolvedGridEntry>,
+    solved_pages: Vec<SolvedPageEntry>,
+    solved_tables: Vec<SolvedTableEntry>,
 }
 
 thread_local! {
@@ -7435,13 +8307,20 @@ fn absolute_box(ctx: &WorldRef, id: &str) -> Box2 {
         (DisplayInfo::from_world(&world), world.nodes.epoch(), display)
     };
     let world_key = Rc::as_ptr(ctx) as usize;
-    let cached = ABSOLUTE_BOXES.with(|cell| {
-        let cache = cell.borrow();
-        cache
-            .as_ref()
-            .filter(|c| c.world == world_key && c.epoch == epoch && c.display == display)
-            .and_then(|c| c.boxes.get(id).copied())
-    });
+    let mode = layout_cache_mode();
+    // The box an earlier pass left for this object, whichever object that
+    // pass was for.
+    let cached = (mode != LayoutCache::Off)
+        .then(|| {
+            ABSOLUTE_BOXES.with(|cell| {
+                let cache = cell.borrow();
+                cache
+                    .as_ref()
+                    .filter(|c| c.world == world_key && c.epoch == epoch && c.display == display)
+                    .and_then(|c| c.boxes.get(id).copied())
+            })
+        })
+        .flatten();
     let size = disp.size;
     let rooted = gui_tree_is_rooted(ctx, id);
     if !rooted {
@@ -7454,23 +8333,19 @@ fn absolute_box(ctx: &WorldRef, id: &str) -> Box2 {
         }
     }
     let computed = match cached {
-        Some(b) => Ok(b),
-        None => read_pass(ctx, id, |scratch| {
-            let result = box_for_scratch(ctx, id, disp, scratch, None, 0);
-            if result.is_ok() && !scratch.used_provisional {
-                let boxes = std::mem::take(&mut scratch.boxes);
-                ABSOLUTE_BOXES.with(|cell| {
-                    let mut cache = cell.borrow_mut();
-                    match cache.as_mut().filter(|c| {
-                        c.world == world_key && c.epoch == epoch && c.display == display
-                    }) {
-                        Some(c) if c.boxes.len() + boxes.len() <= 16_384 => c.boxes.extend(boxes),
-                        _ => *cache = Some(AbsoluteBoxes { world: world_key, epoch, display, boxes }),
-                    }
-                });
+        Some(b) if mode == LayoutCache::On => Ok(b),
+        _ => {
+            let computed = read_pass(ctx, id, |scratch| box_for_scratch(ctx, id, disp, scratch, None, 0));
+            // `LayoutCache::Check`: the box left for it is the one a pass
+            // for it finds.
+            if let (Some(left), Ok(found)) = (cached, &computed) {
+                let (left, found) = (format!("{left:?}"), format!("{found:?}"));
+                if left != found {
+                    cache_differs(ctx, id, &left, &found);
+                }
             }
-            result
-        }),
+            computed
+        }
     };
     computed
         .ok()
@@ -7618,11 +8493,50 @@ fn absolute_value(
     };
     match key {
         "AbsoluteSize" => display_vector(lua, b.w, b.h).map(Some),
-        "AbsolutePosition" => display_vector(lua, b.x, b.y).map(Some),
+        "AbsolutePosition" => {
+            let origin = screen_corner(ctx, id);
+            display_vector(
+                lua,
+                corner_from_centre(b.x, b.w, origin[0]),
+                corner_from_centre(b.y, b.h, origin[1]),
+            )
+            .map(Some)
+        }
         "AbsoluteRotation" => super::values::from_json(lua, &json!(b.rotation)).map(Some),
         _ => Ok(None),
     }
 }
+/// Where the screen's corner is in the coordinates `id` is laid out in: 0,
+/// -58 under a ScreenGui in a window with a 58 pixel topbar, 0, 0 on any
+/// other layer and outside the DataModel.
+fn screen_corner(ctx: &WorldRef, id: &str) -> [f64; 2] {
+    if !gui_tree_is_rooted(ctx, id) {
+        return [0., 0.];
+    }
+    let display = DisplayInfo::from_world(&ctx.borrow());
+    unplaced_origin(ctx, id, display)
+}
+
+/// Where a box that starts `at` and is `extent` long reads its corner. A
+/// client keeps a box by its middle, in single precision and counted from
+/// the screen's corner (`origin` in the coordinates of `at`), and takes half
+/// the size off again (see `round_huge_box`). On a screen with a 58 pixel
+/// topbar a 340.2 wide item at x 100 reads 99.9999847, a 498 tall one at y
+/// 91.8 reads 91.7999878 and a 34.86 tall one at y 199.74 reads 199.73999,
+/// being 257.74 down the screen, where single precision is coarser (real
+/// 0.751 client, 24 Dec 2026, probes gui14 and gui15).
+fn corner_from_centre(at: f64, extent: f64, origin: f64) -> f64 {
+    if !at.is_finite() || !extent.is_finite() {
+        return at;
+    }
+    let half = extent as f32 * 0.5;
+    let middle = (at - origin) as f32 + half;
+    if !middle.is_finite() {
+        return at;
+    }
+    f64::from(middle - half) + origin
+}
+
 /// The rectangle the in-experience chat (ExpChat, a CoreScript) lays a
 /// TextChatService configuration's part out in, as it writes the config's
 /// AbsoluteSize and AbsolutePosition. Its frame takes {0.4 x WidthScale} of
@@ -7769,11 +8683,27 @@ fn absolute_canvas_size(
             .unwrap_or_else(|| detached_box(ctx, id, disp.size.unwrap_or([0., 0.]), 0));
         let shared = shared_id_for(ctx, id);
         let frame = box_.normalized();
-        let raw = scroll_canvas_extent_scratch(ctx, id, &shared, frame, scratch);
         // The canvas is never smaller than the frame: CanvasSize 0, 0 in a
         // 100x50 frame reads 100, 50, and 200x30 reads 200, 50 (real 0.751
         // client, 23 Dec 2026).
-        Ok([raw[0].max(frame.w), raw[1].max(frame.h)])
+        let mut canvas = scroll_canvas_scratch(ctx, id, &shared, frame, scratch);
+        // A canvas that sizes itself ends where what it holds does, which a
+        // client keeps in single precision and counts from the screen's
+        // corner: in a frame 100 down the screen, items that end 240.74
+        // below its top read a canvas of 240.73999 (real 0.751 client, 24
+        // Dec 2026, probe gui14).
+        let automatic = read_enum(ctx, id, "AutomaticCanvasSize", 0);
+        if automatic != 0 {
+            let origin = screen_corner(ctx, id);
+            for axis in 0..2 {
+                let start = if axis == 0 { frame.x } else { frame.y } - origin[axis];
+                let end = (start + canvas[axis]) as f32;
+                if automatic & (1 << axis) != 0 && start.is_finite() && end.is_finite() {
+                    canvas[axis] = f64::from(end) - f64::from(start as f32);
+                }
+            }
+        }
+        Ok(canvas)
     })
     .map_err(err)?;
     display_vector(lua, canvas[0], canvas[1]).map(Some)
@@ -7925,8 +8855,11 @@ fn absolute_content_size(
                 });
             }
             let content_bits = area_key_bits(content);
+            let pass = scratch.pass;
             if let Some(entry) = scratch.solved_pages.iter().find(|entry| {
-                entry.parent_id.as_ref() == container_shared.as_ref() && entry.area_bits == content_bits
+                entry.pass == pass
+                    && entry.parent_id.as_ref() == container_shared.as_ref()
+                    && entry.area_bits == content_bits
             }) {
                 return Ok((entry.content[0].max(0.), entry.content[1].max(0.)));
             }
@@ -7955,15 +8888,18 @@ fn absolute_content_size(
         let solved = |parent: &Arc<str>, bits: &[u64; 5]| {
             parent.as_ref() == container_shared.as_ref() && *bits == content_bits
         };
+        let pass = scratch.pass;
         if cls == "UIListLayout" {
-            if let Some(entry) =
-                scratch.solved_lists.iter().find(|entry| solved(&entry.parent_id, &entry.area_bits))
-            {
+            if let Some(entry) = scratch.solved_lists.iter().find(|entry| {
+                entry.pass == pass && !entry.measured && solved(&entry.parent_id, &entry.area_bits)
+            }) {
                 [width, height] = entry.content;
             }
         } else if cls == "UIGridLayout" {
-            if let Some(entry) =
-                scratch.solved_grids.iter().find(|entry| solved(&entry.parent_id, &entry.area_bits))
+            if let Some(entry) = scratch
+                .solved_grids
+                .iter()
+                .find(|entry| entry.pass == pass && solved(&entry.parent_id, &entry.area_bits))
             {
                 [width, height] = if entry.collapsed { [0.; 2] } else { entry.content };
             }
@@ -8017,10 +8953,10 @@ fn list_content_size(ctx: &WorldRef, layout: &str, items: &[Box2]) -> Option<(f6
 /// The UIGridLayout `id` as it is laid out in its container (see
 /// `solve_grid_layout`); `None` when it has no container, or another layout
 /// came first there (see `NodeModifiers::arranges`).
-fn read_solved_grid<R>(
+fn read_solved_grid<R: std::fmt::Debug>(
     ctx: &WorldRef,
     id: &str,
-    read: impl FnOnce(&SolvedGridEntry) -> R,
+    read: impl Fn(&SolvedGridEntry) -> R,
 ) -> Result<Option<R>, String> {
     let Some(container) = parent(ctx, id) else { return Ok(None) };
     let disp = DisplayInfo::from_world(&ctx.borrow());

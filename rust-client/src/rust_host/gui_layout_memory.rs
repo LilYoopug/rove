@@ -274,6 +274,8 @@ pub(in crate::rust_host) fn pass(ctx: &WorldRef, frame: bool) {
         memory.unwritten.borrow_mut().extend(unwritten);
     }
     memory.in_pass.set(false);
+    // What was kept just now is read by every layout after this one.
+    forget_kept_layout();
 }
 
 /// A property whose number layout reads.
