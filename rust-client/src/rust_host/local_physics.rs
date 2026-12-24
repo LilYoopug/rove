@@ -2430,6 +2430,27 @@ pub(crate) fn step_auto(lua: &Lua, ctx: &world::WorldRef, elapsed: f64) -> mlua:
         elapsed.min(MAX_AUTO_DT),
     );
 
+    // An awake part another machine owns is never stepped here (see
+    // `replicated_elsewhere`): a run for such parts alone would sample the
+    // whole scene and step nothing. In Brookhaven, where a client script
+    // unanchors a server part, that was a fifth of every frame.
+    let elsewhere: HashSet<String, foldhash::fast::RandomState> = {
+        let awake: Vec<String> = state_rc.borrow().active_roots.iter().cloned().collect();
+        if awake.is_empty() {
+            HashSet::default()
+        } else {
+            let mut built = None;
+            let mut graph = || built.get_or_insert_with(|| {
+                joint_graph::Graph::build(ctx, joint_graph::Scope::Rigid).ok()
+            }).clone();
+            let simulation = ctx.borrow().local_simulation();
+            let mut owned_here = HashMap::default();
+            awake.iter()
+                .filter(|id| replicated_elsewhere(ctx, &mut graph, &simulation, &mut owned_here, id))
+                .cloned()
+                .collect()
+        }
+    };
     let departed;
     let should_run = {
         let mut st = state_rc.borrow_mut();
@@ -2463,6 +2484,7 @@ pub(crate) fn step_auto(lua: &Lua, ctx: &world::WorldRef, elapsed: f64) -> mlua:
             || boards.iter().any(|id| pins.free(ctx, id))
             || st.active_roots.iter().any(|id| {
                 live_excluded_char.as_ref().and_then(|c| c.root_id.as_ref()) != Some(id)
+                    && !elsewhere.contains(id)
                     && in_world_root(&w, id, &workspace_id)
                     && pins.free(ctx, id)
             })
@@ -3089,36 +3111,44 @@ fn wake_mutated_parts(
 /// the owner's id). Without this client's own network id (no character
 /// root yet, or a world that carries no owner ids) an edit here still makes
 /// a part local, as before.
-fn replicated_elsewhere<'a>(
+///
+/// `graph` gives the rigid joint graph, built only when an assembly decides.
+fn replicated_elsewhere(
     ctx: &world::WorldRef,
-    graph: &'a joint_graph::Graph,
+    graph: &mut dyn FnMut() -> Option<Rc<joint_graph::Graph>>,
     simulation: &world::LocalSimulation,
-    owned_here: &mut HashMap<&'a str, bool, foldhash::fast::RandomState>,
-    id: &'a str,
+    owned_here: &mut HashMap<String, bool, foldhash::fast::RandomState>,
+    id: &str,
 ) -> bool {
-    let w = ctx.borrow();
-    if w.nodes.projected(id).is_none()
-        || w.nodes.server_owned(id) != Some(true)
-        || simulation.simulates(&w, id)
     {
-        return false;
+        let w = ctx.borrow();
+        if w.nodes.projected(id).is_none()
+            || w.nodes.server_owned(id) != Some(true)
+            || simulation.simulates(&w, id)
+        {
+            return false;
+        }
+        if w.nodes.local_revision(id).unwrap_or(0) == 0 {
+            return true;
+        }
+        if simulation.own_peer().is_none() {
+            return false;
+        }
+        if let Some(&local) = owned_here.get(id) {
+            return !local;
+        }
     }
-    if w.nodes.local_revision(id).unwrap_or(0) == 0 {
-        return true;
-    }
-    if simulation.own_peer().is_none() {
-        return false;
-    }
-    if let Some(&local) = owned_here.get(id) {
-        return !local;
-    }
+    let graph = graph();
+    let w = ctx.borrow();
     let mut seen = HashSet::default();
     let mut members = Vec::new();
     // An incomplete joint leaves the members empty: the part alone decides.
-    let _ = graph.connected_into(id, &mut seen, &mut members);
+    if let Some(graph) = &graph {
+        let _ = graph.connected_into(id, &mut seen, &mut members);
+    }
     let local = members.iter().any(|member| simulation.simulates(&w, member));
-    owned_here.insert(id, local);
-    owned_here.extend(members.into_iter().map(|member| (member, local)));
+    owned_here.insert(id.to_owned(), local);
+    owned_here.extend(members.into_iter().map(|member| (member.to_owned(), local)));
     !local
 }
 
@@ -5370,7 +5400,7 @@ fn run_simulation(
                 || humanoid_by_root.contains_key(id)
                 || part.moving(ctx, id));
         if wants_step && !explicit_call && !full_gravity
-            && replicated_elsewhere(ctx, &graph, &simulation, &mut owned_here, id)
+            && replicated_elsewhere(ctx, &mut || Some(graph.clone()), &simulation, &mut owned_here, id)
         {
             passive_parts.push(part);
         } else if wants_step {
@@ -12970,16 +13000,11 @@ mod tests {
         "#).exec().unwrap();
     }
 
-    #[test]
-    fn a_script_write_does_not_make_another_machines_part_this_clients() {
-        use crate::{
-            engine_world_projection::ProjectionContext,
-            engine_world_view::{SharedProjectedWorldView, SharedWorldView},
-        };
-        use rove_client_core::{schema::Schema, world::WorldStore};
-        // The ids a live server gives: 2 the server, 3 another player, this
-        // client's root 129. Only the root of an assembly carries its owner.
-        let part = |id: &str, x: f64, owner: u64, anchored: bool| json!({
+    /// A part as a live server gives it, at height 30. The ids are a live
+    /// server's: 2 the server, 3 another player, this client's root 129.
+    /// Only the root of an assembly carries its owner.
+    fn owned_part(id: &str, x: f64, owner: u64, anchored: bool) -> Json {
+        json!({
             "id":id,"class_name":"Part","name":id,"parent":"ws",
             "properties":{
                 "Anchored":anchored,"CanCollide":true,"Size":{"$vector3":[2.0,2.0,2.0]},
@@ -12987,27 +13012,33 @@ mod tests {
                 "AssemblyLinearVelocity":{"$vector3":[0.0,0.0,0.0]},
                 "NetworkOwnerV3":owner
             }
-        });
-        let mut root = part("HumanoidRootPart", -40., 129, true);
+        })
+    }
+
+    /// A projected world whose local character root peer 129 owns, with
+    /// `nodes` beside it.
+    fn owned_world(nodes: Vec<Json>) -> (Lua, world::WorldRef, Rc<RefCell<scheduler::Scheduler>>) {
+        use crate::{
+            engine_world_projection::ProjectionContext,
+            engine_world_view::{SharedProjectedWorldView, SharedWorldView},
+        };
+        use rove_client_core::{schema::Schema, world::WorldStore};
+        let mut root = owned_part("HumanoidRootPart", -40., 129, true);
         root["parent"] = json!("char");
+        let mut all = vec![
+            json!({"id":"game","class_name":"DataModel","name":"game","parent":null,"properties":{}}),
+            json!({"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game","properties":{"Gravity":196.2}}),
+            json!({"id":"run","class_name":"RunService","name":"RunService","parent":"game","properties":{}}),
+            json!({"id":"players","class_name":"Players","name":"Players","parent":"game","properties":{}}),
+            json!({"id":"player","class_name":"Player","name":"Me","parent":"players","properties":{"Character":{"$ref":"char"}}}),
+            json!({"id":"char","class_name":"Model","name":"Me","parent":"ws","properties":{}}),
+            root,
+        ];
+        all.extend(nodes);
         let snapshot = json!({
             "version": 1, "sequence": 1, "local_player": "player",
             "services": {"Workspace": "ws", "RunService": "run", "Players": "players"},
-            "nodes": [
-                {"id":"game","class_name":"DataModel","name":"game","parent":null,"properties":{}},
-                {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game","properties":{"Gravity":196.2}},
-                {"id":"run","class_name":"RunService","name":"RunService","parent":"game","properties":{}},
-                {"id":"players","class_name":"Players","name":"Players","parent":"game","properties":{}},
-                {"id":"player","class_name":"Player","name":"Me","parent":"players","properties":{"Character":{"$ref":"char"}}},
-                {"id":"char","class_name":"Model","name":"Me","parent":"ws","properties":{}},
-                root,
-                part("server", 0., 2, false), part("theirs", 10., 3, false),
-                part("unanchored", 20., 2, true), part("untouched", 30., 2, false),
-                part("mine", 40., 129, false),
-                part("ownRoot", 50., 129, false), part("carried", 52., 2, false),
-                {"id":"weld","class_name":"WeldConstraint","name":"WeldConstraint","parent":"ws",
-                    "properties":{"Part0":{"$ref":"ownRoot"},"Part1":{"$ref":"carried"},"Enabled":true}}
-            ]
+            "nodes": all
         });
         let store = WorldStore::from_snapshot(&snapshot).unwrap();
         let schema = Schema {
@@ -13027,6 +13058,19 @@ mod tests {
         crate::rust_host::install_bindings(&lua, &ctx).unwrap();
         frame_phases::install_world(&ctx);
         assert_eq!(ctx.borrow().local_simulation().own_peer(), Some(129));
+        (lua, ctx, sched)
+    }
+
+    #[test]
+    fn a_script_write_does_not_make_another_machines_part_this_clients() {
+        let (lua, ctx, sched) = owned_world(vec![
+            owned_part("server", 0., 2, false), owned_part("theirs", 10., 3, false),
+            owned_part("unanchored", 20., 2, true), owned_part("untouched", 30., 2, false),
+            owned_part("mine", 40., 129, false),
+            owned_part("ownRoot", 50., 129, false), owned_part("carried", 52., 2, false),
+            json!({"id":"weld","class_name":"WeldConstraint","name":"WeldConstraint","parent":"ws",
+                "properties":{"Part0":{"$ref":"ownRoot"},"Part1":{"$ref":"carried"},"Enabled":true}}),
+        ]);
         lua.load(r#"
             workspace.server.AssemblyLinearVelocity = Vector3.new(0, 200, 0)
             workspace.theirs.CFrame = workspace.theirs.CFrame + Vector3.new(0, 25, 0)
@@ -13058,6 +13102,46 @@ mod tests {
             assert(math.abs(workspace.carried.Position.Y - workspace.ownRoot.Position.Y) < 1e-6,
                 "its welded part goes with it: " .. workspace.carried.Position.Y)
         "#).exec().unwrap();
+    }
+
+    #[test]
+    fn parts_another_machine_owns_do_not_keep_the_solver_running() {
+        // Brookhaven's hospital unanchors a server part from a client script.
+        // The part stays where the server has it, and it is no reason to
+        // sample the whole map again whenever anything in the world changes,
+        // which in a live game is every frame.
+        let (lua, ctx, sched) = owned_world(vec![
+            owned_part("server", 0., 2, true), owned_part("theirs", 10., 3, false),
+            owned_part("wall", 20., 2, true),
+        ]);
+        lua.load(r#"
+            workspace.server.Anchored = false
+            workspace.theirs.AssemblyLinearVelocity = Vector3.new(0, 50, 0)
+            game:GetService("RunService").Heartbeat:Connect(function()
+                workspace.wall.Transparency = (workspace.wall.Transparency + 0.01) % 1
+            end)
+        "#).exec().unwrap();
+        pump_frames(&lua, &ctx, &sched, 2, 1./60.);
+        for id in ["server", "theirs"] {
+            super::wake_released(&lua, &ctx, id);
+        }
+        pump_frames(&lua, &ctx, &sched, 2, 1./60.);
+        let before = simulation_runs(&lua);
+        pump_frames(&lua, &ctx, &sched, 30, 1./60.);
+        assert_eq!(simulation_runs(&lua), before, "the solver ran for parts it never steps");
+        // A part of this client's own still runs it, and falls.
+        lua.load(r#"
+            local p = Instance.new("Part")
+            p.Name = "local"; p.Size = Vector3.new(2, 2, 2); p.Position = Vector3.new(30, 30, 0)
+            p.Parent = workspace
+            p.AssemblyLinearVelocity = Vector3.new(0, -5, 0)
+        "#).exec().unwrap();
+        pump_frames(&lua, &ctx, &sched, 30, 1./60.);
+        lua.load(r#"
+            assert(workspace["local"].Position.Y < 29, "the client's part falls: " .. tostring(workspace["local"].Position))
+            assert(workspace.server.Position.Y == 30 and workspace.theirs.Position.Y == 30)
+        "#).exec().unwrap();
+        assert!(simulation_runs(&lua) > before + 20, "runs {} after {before}", simulation_runs(&lua));
     }
 
     #[test]
