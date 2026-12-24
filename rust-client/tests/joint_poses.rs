@@ -343,7 +343,8 @@ fn motor_edit_carries_unchanged_descendants_out_of_distant_coordinates() {
 #[test]
 fn rotating_a_distant_joint_preserves_both_local_socket_offsets() {
     run(&format!("{RIG}\n{}", r#"
-        b.CFrame=CFrame.new(900000,900000,900000)
+        a.CFrame=CFrame.new(899996,900000,900000)
+        vec(b.Position,Vector3.new(900000,900000,900000))
         local left,right=ab.C1,bc.C0
         b.Orientation=Vector3.new(23,37,51)
         local inv=b.CFrame.Rotation:Inverse()
@@ -353,6 +354,111 @@ fn rotating_a_distant_joint_preserves_both_local_socket_offsets() {
         frame(ab.C1,inv*CFrame.new(-8,0,0)*left)
         frame(bc.C0,inv*CFrame.new(-8,0,0)*right)
     "#));
+}
+
+/// Read on a real 0.751 client, 24 Dec 2026 (probes phys4, phys5): a CFrame
+/// written to a part its assembly does not root moves nothing, whatever the
+/// joint and whether the root is anchored, yet fires CFrame and Position
+/// changed; a Position write moves the part alone and rebases its joint;
+/// PivotTo moves the assembly; a part held only by a kinematic
+/// AnimationConstraint takes neither a CFrame nor a Position.
+#[test]
+fn a_cframe_written_to_a_part_its_assembly_does_not_root_moves_nothing() {
+    run(r###"
+local function rig(joint,anchored,x)
+ local a=Instance.new("Part");a.Name="A";a.Size=Vector3.new(4,1,4);a.Anchored=anchored;a.CFrame=CFrame.new(x,400,0)
+ local b=Instance.new("Part");b.Name="B";b.Size=Vector3.new(1,1,1);b.CFrame=CFrame.new(x,402,0)
+ local j
+ if joint=="WeldConstraint" then
+  j=Instance.new("WeldConstraint");j.Part0,j.Part1=a,b
+ elseif joint=="AnimationConstraint" then
+  local a0=Instance.new("Attachment");a0.Position=Vector3.new(0,1,0);a0.Parent=a
+  local a1=Instance.new("Attachment");a1.Position=Vector3.new(0,-1,0);a1.Parent=b
+  j=Instance.new("AnimationConstraint");j.Attachment0,j.Attachment1=a0,a1;j.IsKinematic=true
+ else
+  j=Instance.new(joint);j.Part0,j.Part1=a,b;j.C0=CFrame.new(0,2,0)
+ end
+ a.Parent=workspace;b.Parent=workspace;j.Parent=a
+ return a,b
+end
+local x=0
+for _,joint in {"WeldConstraint","Weld","Motor6D","Snap","ManualWeld","Motor","AnimationConstraint"} do
+ for _,anchored in {true,false} do
+  x+=12
+  local a,b=rig(joint,anchored,x)
+  local name=joint.." anchored="..tostring(anchored)
+  assert(b.AssemblyRootPart==a,name)
+  local fired={}
+  for _,key in {"CFrame","Position","Orientation","Rotation"} do
+   b:GetPropertyChangedSignal(key):Connect(function() fired[key]=(fired[key] or 0)+1 end)
+  end
+  local a0,b0=a.CFrame,b.CFrame
+  b.CFrame=b.CFrame+Vector3.new(0,25,0)
+  frame(a.CFrame,a0);frame(b.CFrame,b0)
+  task.wait()
+  assert(fired.CFrame==1 and fired.Position==1 and not fired.Orientation and not fired.Rotation,
+   name..": "..tostring(fired.CFrame)..","..tostring(fired.Position)..","..tostring(fired.Orientation))
+  if anchored then frame(b.CFrame,b0) end
+  -- Position: the part alone, its joint rebased; nothing for a socket joint.
+  a0,b0=a.CFrame,b.CFrame
+  b.Position=b.Position+Vector3.new(0,10,0)
+  frame(a.CFrame,a0)
+  vec(b.Position,b0.Position+(joint=="AnimationConstraint" and Vector3.zero or Vector3.new(0,10,0)))
+  if anchored then
+   task.wait()
+   vec(b.Position,b0.Position+(joint=="AnimationConstraint" and Vector3.zero or Vector3.new(0,10,0)))
+  end
+  -- PivotTo: the whole assembly.
+  if joint~="AnimationConstraint" then
+   a0,b0=a.CFrame,b.CFrame
+   b:PivotTo(b:GetPivot()+Vector3.new(0,25,0))
+   vec(a.Position,a0.Position+Vector3.new(0,25,0))
+   vec(b.Position,b0.Position+Vector3.new(0,25,0))
+  end
+  a:Destroy();b:Destroy()
+ end
+end
+-- BulkMoveTo passes over it in either mode; a tween of its CFrame moves
+-- nothing, a tween of its Position moves it alone (probe phys6).
+for _,mode in {Enum.BulkMoveMode.FireAllEvents,Enum.BulkMoveMode.FireCFrameChanged} do
+ local a,b=rig("Weld",true,300)
+ local a0,b0=a.Position,b.Position
+ workspace:BulkMoveTo({b},{b.CFrame+Vector3.new(0,25,0)},mode)
+ vec(a.Position,a0);vec(b.Position,b0)
+ workspace:BulkMoveTo({a},{a.CFrame+Vector3.new(0,25,0)},mode)
+ vec(a.Position,a0+Vector3.new(0,25,0));vec(b.Position,b0+Vector3.new(0,25,0))
+ a:Destroy();b:Destroy()
+end
+do
+ local a,b=rig("Weld",true,340)
+ local a0,b0=a.Position,b.Position
+ local tweens=game:GetService("TweenService")
+ local t=tweens:Create(b,TweenInfo.new(0.05,Enum.EasingStyle.Linear),{CFrame=b.CFrame+Vector3.new(0,25,0)})
+ t:Play();t.Completed:Wait()
+ vec(a.Position,a0);vec(b.Position,b0)
+ t=tweens:Create(b,TweenInfo.new(0.05,Enum.EasingStyle.Linear),{Position=b.Position+Vector3.new(0,10,0)})
+ t:Play();t.Completed:Wait()
+ vec(a.Position,a0);vec(b.Position,b0+Vector3.new(0,10,0))
+ a:Destroy();b:Destroy()
+end
+do
+ local a,b=rig("AnimationConstraint",true,380)
+ b.Orientation=Vector3.new(0,90,0);vec(b.Orientation,Vector3.zero)
+ b.Rotation=Vector3.new(45,0,0);vec(b.Rotation,Vector3.zero)
+ a:Destroy();b:Destroy()
+ a,b=rig("Weld",true,400)
+ b.Orientation=Vector3.new(0,90,0);vec(b.Orientation,Vector3.new(0,90,0))
+ a:Destroy();b:Destroy()
+end
+-- The root takes the write and carries the rest.
+local a,b=rig("Weld",true,500)
+a.CFrame=a.CFrame+Vector3.new(0,25,0)
+vec(b.Position,Vector3.new(500,427,0))
+-- A part on its own, or with its joint disabled, is its own root.
+local j=a:FindFirstChildOfClass("Weld");j.Enabled=false
+b.CFrame=CFrame.new(500,0,0)
+vec(b.Position,Vector3.new(500,0,0))
+"###);
 }
 
 #[test]

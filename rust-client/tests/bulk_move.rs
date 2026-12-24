@@ -36,7 +36,7 @@ fn packaged_bulk_move_smoke_runs_with_real_luau() {
     );
     assert_eq!(
         result["values"][0]["passed"].as_f64(),
-        Some(20.),
+        Some(21.),
         "{result}"
     );
 }

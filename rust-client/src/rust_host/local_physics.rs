@@ -13985,7 +13985,11 @@ mod tests {
             Instance.new("Part", preview)
             Instance.new("Part", Instance.new("Model", preview))
         "#).exec().unwrap();
-        let preview = ctx.borrow().nodes.class_ids("WorldModel").into_iter().next().unwrap();
+        // The steps' WorldModel is destroyed but may still be listed, in no order.
+        let preview = {
+            let w = ctx.borrow();
+            w.nodes.class_ids("WorldModel").into_iter().find(|id| w.nodes.is_live(id)).unwrap()
+        };
         assert_eq!(primitive_count(&lua, &ctx, &preview), 2);
         assert_eq!(primitive_count(&lua, &ctx, &preview), fresh(&preview));
         assert_eq!(primitive_count(&lua, &ctx, "ws"), expected);

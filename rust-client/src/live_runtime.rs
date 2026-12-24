@@ -4183,8 +4183,10 @@ mod tests {
     /// server: the body is one assembly rooted at the HumanoidRootPart; a script's
     /// HumanoidRootPart.CFrame moves all of it; HumanoidRootPart.Position moves the
     /// body (carried by the constraints) while the welded part stays (its Weld is
-    /// rebased); UpperTorso.Position moves only the UpperTorso; with IsKinematic
-    /// false the parts are separate assemblies. Only the root's pose goes out.
+    /// rebased); with IsKinematic false the parts are separate assemblies. Only
+    /// the root's pose goes out. On a real 0.751 client a Position or CFrame
+    /// written to a part only socket joints hold (the UpperTorso; a limb, the
+    /// head) moves nothing: the server moved the UpperTorso alone.
     #[test]
     fn a_script_moving_the_root_moves_an_avatar_joint_upgrade_body() {
         let part = |id: &str, name: &str, y: f64, size: [f64; 3]| json!({"id": id, "class_name": "Part", "name": name, "parent": "character",
@@ -4244,9 +4246,10 @@ mod tests {
         // Position: the body is carried, the welded part stays.
         assert_eq!(run(&mut vm, "r.Position = r.Position + Vector3.new(0, 0, 12) return p(r), p(lt), p(ut), p(h), p(cp)"),
             json!(["12.00,3.00,12.00", "12.00,2.00,12.00", "12.00,2.80,12.00", "12.00,4.20,12.00", "12.00,3.00,0.00"]));
-        // The Attachment1 side moves alone.
-        assert_eq!(run(&mut vm, "ut.Position = ut.Position + Vector3.new(5, 0, 0) return p(r), p(lt), p(ut), p(h)"),
-            json!(["12.00,3.00,12.00", "12.00,2.00,12.00", "17.00,2.80,12.00", "12.00,4.20,12.00"]));
+        // Held by socket joints alone, a part takes neither (real 0.751 client,
+        // 24 Dec 2026, probes phys3 and phys5).
+        assert_eq!(run(&mut vm, "ut.Position = ut.Position + Vector3.new(5, 0, 0) h.CFrame = h.CFrame + Vector3.new(0, 9, 0) return p(r), p(lt), p(ut), p(h)"),
+            json!(["12.00,3.00,12.00", "12.00,2.00,12.00", "12.00,2.80,12.00", "12.00,4.20,12.00"]));
         // Not kinematic: no longer one assembly.
         assert_eq!(run(&mut vm, "c.LowerTorso.rootj.IsKinematic = false return lt.AssemblyRootPart ~= r, #r:GetConnectedParts(true)"),
             json!([true, 2.0]));
