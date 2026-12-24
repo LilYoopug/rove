@@ -111,9 +111,11 @@ fn tagged(ctx: &WorldRef) -> HashMap<String, Vec<String>> {
     // Include shared records even before their first local edit.
     ctx.borrow().nodes.live_local_tags().into_iter().collect()
 }
-/// Batches that have moved or created at most this many instances answer subtree queries
-/// lazily; larger ones build the full tagged-ancestry index.
-const LAZY_MAX_TOUCHED: usize = 256;
+#[cfg(test)]
+thread_local! {
+    /// Answer subtree queries from the full index, the way the walk fails over.
+    static FULL_INDEX: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 fn world_tags_of(ctx: &WorldRef, id: &str) -> Vec<String> {
     let w = ctx.borrow();
@@ -146,42 +148,62 @@ fn build_full(
 }
 
 /// `id` and every instance that may be a tagged instance under it after this batch's
-/// earlier actions: its world subtree, the subtrees of instances the batch moved or created
-/// under it, and instances the batch tagged under it. A superset of the tagged instances
-/// under `id`; None when the child index cannot walk a subtree (use the full index).
+/// earlier actions: the instances the batch moved or created under it, and every
+/// instance tagged, or retagged by the batch, in the world subtrees of those and of
+/// `id`. A superset of the tagged instances under `id`; None would send the batch
+/// to the full index.
+///
+/// The walk follows the batch's edges by parent (`kids`) and the world's child
+/// index, pruned where the batch moved an instance away: a few lookups for a new
+/// instance, where checking every instance the batch had placed so far made a
+/// large streaming batch quadratic.
 fn lazy_under(
     ctx: &WorldRef,
     parents: &HashMap<String, Option<String>>,
+    kids: &HashMap<String, Vec<String>>,
     overrides: &HashMap<String, Vec<String>>,
     id: &str,
 ) -> Option<HashSet<String>> {
+    let world = ctx.borrow();
     let mut out = HashSet::new();
     out.insert(id.to_owned());
     let mut roots = vec![id.to_owned()];
-    for moved in parents.keys() {
-        if moved != id && under(ctx, parents, moved, id) {
-            out.insert(moved.clone());
-            roots.push(moved.clone());
-        }
-    }
-    for root in &roots {
-        // The root may not exist yet (created by this batch): orphans already in the
-        // world name it as their parent, and the child index lists them under it.
-        let below = super::world::descendants(ctx, root);
-        let world = ctx.borrow();
-        for candidate in below {
-            let tagged = world.nodes.tags_of(&candidate).is_some_and(|tags| !tags.is_empty());
-            if tagged {
-                out.insert(candidate);
+    let mut walked = HashSet::new();
+    walked.insert(id.to_owned());
+    while let Some(root) = roots.pop() {
+        // Instances the batch placed keep their place in the world index;
+        // they are reached through `kids` from wherever they are now.
+        let below = world::world_descendants_except(&world, &root, |child| parents.contains_key(child));
+        for node in std::iter::once(&root).chain(below.iter()) {
+            if node != &root && (overrides.contains_key(node)
+                || world.nodes.tags_of(node).is_some_and(|tags| !tags.is_empty()))
+            {
+                out.insert(node.clone());
+            }
+            for child in kids.get(node).into_iter().flatten() {
+                if parents.get(child).is_some_and(|parent| parent.as_ref() == Some(node))
+                    && walked.insert(child.clone())
+                {
+                    out.insert(child.clone());
+                    roots.push(child.clone());
+                }
             }
         }
     }
-    for touched in overrides.keys() {
-        if !out.contains(touched) && under(ctx, parents, touched, id) {
-            out.insert(touched.clone());
-        }
-    }
     Some(out)
+}
+
+/// Give `id` the parent `parent` for the rest of the batch, in both directions.
+fn place(
+    parents: &mut HashMap<String, Option<String>>,
+    kids: &mut HashMap<String, Vec<String>>,
+    id: String,
+    parent: Option<String>,
+) {
+    if let Some(parent) = &parent {
+        kids.entry(parent.clone()).or_default().push(id.clone());
+    }
+    parents.insert(id, parent);
 }
 
 fn root(ctx: &WorldRef) -> Option<String> {
@@ -382,6 +404,8 @@ pub(super) fn prepare_received(
         overrides.get(id).cloned().unwrap_or_else(|| world_tags(id))
     };
     let mut parents: HashMap<String, Option<String>> = HashMap::new();
+    // The same edges by parent, for walking the batch's subtrees down.
+    let mut kids: HashMap<String, Vec<String>> = HashMap::new();
     let mut index = Index::default();
     let mut full_index = false;
     // Answering subtree queries from the subtree itself (see `lazy_under`).
@@ -429,24 +453,20 @@ pub(super) fn prepare_received(
             || (kind == Some("create")
                 && (ctx.borrow().nodes.contains_key(&id) || orphan_parents.contains(&id)));
         if needs_full && !full_index && !lazy {
-            if parents.len() < LAZY_MAX_TOUCHED {
-                lazy = true;
-            } else {
+            #[cfg(test)]
+            if FULL_INDEX.with(std::cell::Cell::get) {
                 full_index = true;
                 build_full(ctx, &parents, &overrides, &mut index);
             }
-        }
-        if lazy && parents.len() >= LAZY_MAX_TOUCHED {
-            lazy = false;
-            full_index = true;
-            build_full(ctx, &parents, &overrides, &mut index);
+            lazy = !full_index;
         }
         // Tagged instances under `target` after the actions so far.
         let under_set = |index: &mut Index, lazy: &mut bool, full_index: &mut bool,
                              parents: &HashMap<String, Option<String>>,
+                             kids: &HashMap<String, Vec<String>>,
                              overrides: &HashMap<String, Vec<String>>, target: &str| -> HashSet<String> {
             if *lazy {
-                if let Some(set) = lazy_under(ctx, parents, overrides, target) {
+                if let Some(set) = lazy_under(ctx, parents, kids, overrides, target) {
                     return set;
                 }
                 *lazy = false;
@@ -481,7 +501,7 @@ pub(super) fn prepare_received(
                 if replaces_root {
                     // The old and new trees can both contain tagged descendants,
                     // including orphans waiting on this root from a prior batch.
-                    for candidate in under_set(&mut index, &mut lazy, &mut full_index, &parents, &overrides, root) {
+                    for candidate in under_set(&mut index, &mut lazy, &mut full_index, &parents, &kids, &overrides, root) {
                         note(&mut candidates, &mut befores, &mut prior, candidate);
                     }
                     root = action["node"]["id"].as_str().unwrap_or(root);
@@ -489,17 +509,18 @@ pub(super) fn prepare_received(
                     for service in w.services.values() {
                         if w.nodes.server_owned(service) == Some(false)
                             && w.nodes.live_parent_str(service).as_deref() == Some(world::SNAPSHOT_ROOT)
+                            && !parents.contains_key(service)
                         {
-                            parents.entry(service.clone()).or_insert_with(|| Some(root.to_owned()));
+                            place(&mut parents, &mut kids, service.clone(), Some(root.to_owned()));
                         }
                     }
                 }
-                for candidate in under_set(&mut index, &mut lazy, &mut full_index, &parents, &overrides, &id) {
+                for candidate in under_set(&mut index, &mut lazy, &mut full_index, &parents, &kids, &overrides, &id) {
                     note(&mut candidates, &mut befores, &mut prior, candidate);
                 }
                 let parent = reference(&action["node"]["parent"])
                     .or_else(|| early.get(&index_in_batch).cloned());
-                parents.insert(id.clone(), parent);
+                place(&mut parents, &mut kids, id.clone(), parent);
                 let record = &action["node"];
                 let earlier = if tolerate {
                     existence.insert(record["id"].as_str().unwrap_or_default(), true);
@@ -553,16 +574,16 @@ pub(super) fn prepare_received(
                     index.add(ctx, &parents, &id);
                 }
                 index.moved(ctx, &parents, &id);
-                for candidate in under_set(&mut index, &mut lazy, &mut full_index, &parents, &overrides, &id) {
+                for candidate in under_set(&mut index, &mut lazy, &mut full_index, &parents, &kids, &overrides, &id) {
                     note(&mut candidates, &mut befores, &mut prior, candidate);
                 }
             }
             Some("set" | "set_property") => {
                 if let Some(parent) = parent_field(action) {
-                    for candidate in under_set(&mut index, &mut lazy, &mut full_index, &parents, &overrides, &id) {
+                    for candidate in under_set(&mut index, &mut lazy, &mut full_index, &parents, &kids, &overrides, &id) {
                         note(&mut candidates, &mut befores, &mut prior, candidate);
                     }
-                    parents.insert(id.clone(), reference(parent));
+                    place(&mut parents, &mut kids, id.clone(), reference(parent));
                     index.moved(ctx, &parents, &id);
                 }
                 if let Some(snapshot) = action.get("tag_snapshot") {
@@ -606,7 +627,7 @@ pub(super) fn prepare_received(
                 {
                     root = world::SNAPSHOT_ROOT;
                     for target in [original_root.as_str(), root] {
-                        for candidate in under_set(&mut index, &mut lazy, &mut full_index, &parents, &overrides, target) {
+                        for candidate in under_set(&mut index, &mut lazy, &mut full_index, &parents, &kids, &overrides, target) {
                             note(&mut candidates, &mut befores, &mut prior, candidate);
                         }
                     }
@@ -616,12 +637,12 @@ pub(super) fn prepare_received(
                             && parents.get(id).cloned().unwrap_or_else(|| w.nodes.live_parent(id))
                                 .is_some_and(|parent| roots.contains(&parent))
                         {
-                            parents.insert(id.clone(), Some(root.to_owned()));
+                            place(&mut parents, &mut kids, id.clone(), Some(root.to_owned()));
                         }
                     }
                 }
                 for removed in &roots {
-                    for candidate in under_set(&mut index, &mut lazy, &mut full_index, &parents, &overrides, removed) {
+                    for candidate in under_set(&mut index, &mut lazy, &mut full_index, &parents, &kids, &overrides, removed) {
                         note(&mut candidates, &mut befores, &mut prior, candidate.clone());
                         if !tags_of(&overrides, &candidate).is_empty()
                             && under(ctx, &parents, &candidate, removed)
@@ -640,7 +661,7 @@ pub(super) fn prepare_received(
                     }
                 }
                 for removed in roots {
-                    parents.insert(removed, None);
+                    place(&mut parents, &mut kids, removed, None);
                 }
             }
             _ => {}
@@ -931,22 +952,36 @@ mod tests {
 
     /// The incremental planner fires exactly the events the reference does, for random
     /// worlds (with detached subtrees and orphans waiting for their parent) and random
-    /// batches of creates, reparents, removals and tag changes.
+    /// batches of creates, reparents, removals and tag changes, whether subtree queries
+    /// walk the batch or read the full index.
     #[test]
     fn incremental_planning_matches_the_full_recomputation() {
-        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        random_batches_match_the_reference(0x2545_f491_4f6c_dd1d, 300, (6, 30), (4, 14), 6);
+    }
+
+    /// The same for streaming-sized batches, mostly new instances under each other
+    /// and under the world, past the size at which the planner once switched to the
+    /// full index.
+    #[test]
+    fn large_batches_plan_the_same_events_as_the_reference() {
+        random_batches_match_the_reference(0xd1b5_4a32_d192_ed03, 10, (20, 60), (260, 400), 12);
+    }
+
+    fn random_batches_match_the_reference(
+        mut seed: u64, rounds: usize, world_size: (usize, usize), batch: (usize, usize), kinds: usize,
+    ) {
         let mut next = |bound: usize| -> usize {
             seed ^= seed << 13;
             seed ^= seed >> 7;
             seed ^= seed << 17;
             (seed % bound as u64) as usize
         };
-        for round in 0..300 {
+        for round in 0..rounds {
             let mut nodes = vec![
                 json!({"id":"game","class_name":"DataModel","name":"game"}),
                 json!({"id":"collection","class_name":"CollectionService","name":"CollectionService","parent":"game"}),
             ];
-            let count = 6 + next(30);
+            let count = world_size.0 + next(world_size.1);
             for index in 0..count {
                 let parent = match next(10) {
                     0 => json!(null),
@@ -982,7 +1017,7 @@ mod tests {
             ids.extend((0..3).map(|i| format!("ghost{i}")));
             let mut actions = Vec::new();
             let mut fresh_ids = 0;
-            for sequence in 1..=(4 + next(14)) as u64 {
+            for sequence in 1..=(batch.0 + next(batch.1)) as u64 {
                 let target = ids[next(ids.len())].clone();
                 let parent_choice = |next: &mut dyn FnMut(usize) -> usize, ids: &[String]| -> serde_json::Value {
                     match next(6) {
@@ -994,8 +1029,18 @@ mod tests {
                 let random_tags = |next: &mut dyn FnMut(usize) -> usize| -> Vec<String> {
                     (0..next(3)).map(|_| tag_names[next(3)].to_string()).collect()
                 };
-                let action = match next(6) {
-                    0 | 1 => {
+                // Kinds past the six below are creates.
+                let action = match next(kinds) {
+                    2 => json!({"kind":"set","sequence":sequence,"id":target,"fields":{"Parent":parent_choice(&mut next, &ids)}}),
+                    3 => if next(2) == 0 {
+                        json!({"kind":"destroy","sequence":sequence,"id":target})
+                    } else {
+                        json!({"kind":"remove","sequence":sequence,"ids":[target, ids[next(ids.len())].clone()]})
+                    },
+                    4 => json!({"kind":"set_tags","sequence":sequence,"id":target,"tags":random_tags(&mut next)}),
+                    5 => json!({"kind":"set","sequence":sequence,"id":target,"fields":{},
+                        "tag_snapshot":{"collection_tags_known": next(4) != 0, "collection_tags": random_tags(&mut next)}}),
+                    _ => {
                         let id = if next(4) == 0 { target.clone() } else {
                             fresh_ids += 1;
                             let id = format!("new{fresh_ids}");
@@ -1010,21 +1055,16 @@ mod tests {
                         json!({"kind":"create","sequence":sequence,"node":{"id":id,"class_name":"Folder","name":"n","parent":parent,
                             "collection_tags_known": next(5) != 0, "collection_tags": tags}})
                     }
-                    2 => json!({"kind":"set","sequence":sequence,"id":target,"fields":{"Parent":parent_choice(&mut next, &ids)}}),
-                    3 => if next(2) == 0 {
-                        json!({"kind":"destroy","sequence":sequence,"id":target})
-                    } else {
-                        json!({"kind":"remove","sequence":sequence,"ids":[target, ids[next(ids.len())].clone()]})
-                    },
-                    4 => json!({"kind":"set_tags","sequence":sequence,"id":target,"tags":random_tags(&mut next)}),
-                    _ => json!({"kind":"set","sequence":sequence,"id":target,"fields":{},
-                        "tag_snapshot":{"collection_tags_known": next(4) != 0, "collection_tags": random_tags(&mut next)}}),
                 };
                 actions.push(action);
             }
             let expected = reference_prepare(&ctx, &actions, Some(0)).0;
             let actual = prepare(&ctx, &actions, Some(0)).0;
             assert_eq!(actual, expected, "round {round}: {}", serde_json::to_string(&actions).unwrap());
+            FULL_INDEX.with(|full| full.set(true));
+            let full = prepare(&ctx, &actions, Some(0)).0;
+            FULL_INDEX.with(|full| full.set(false));
+            assert_eq!(full, expected, "round {round}, full index: {}", serde_json::to_string(&actions).unwrap());
         }
     }
 }
