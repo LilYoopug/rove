@@ -2074,7 +2074,13 @@ impl World {
     /// Whether this client simulates the part itself: part of its own
     /// character, or owned by the same network peer as its character's root.
     pub(super) fn simulates_locally(&self, id: &str) -> bool {
-        let Some(char_id) = self
+        self.local_simulation().simulates(self, id)
+    }
+
+    /// The local character and the network peer that owns its root, read
+    /// once to answer `simulates_locally` for many parts.
+    pub(super) fn local_simulation(&self) -> LocalSimulation {
+        let Some(character) = self
             .snapshot
             .get("local_player")
             .and_then(Json::as_str)
@@ -2082,29 +2088,15 @@ impl World {
             .and_then(|player| node_property(player, "Character"))
             .and_then(|v| v.get("$ref").and_then(Json::as_str).map(str::to_owned))
         else {
-            return false;
-        };
-        let mut current = Some(id.to_owned());
-        for _ in 0..64 {
-            match current {
-                Some(ref c) if *c == char_id => return true,
-                Some(c) => current = self.nodes.live_parent(&c),
-                None => break,
-            }
-        }
-        let peer = |id: &str| {
-            self.nodes
-                .get(id)
-                .and_then(|n| node_property(n, "NetworkOwnerV3"))
-                .and_then(|v| v.as_u64().or_else(|| v.as_f64().filter(|n| n.fract() == 0.0 && *n >= 0.0).map(|n| n as u64)))
+            return LocalSimulation { character: None, own: None };
         };
         // The child index's lookup: listing the character's children by
         // walking every record ran for each received ReplicationPV (a full
         // pass over the world per pose in MM2).
         let own = self
-            .first_child_named(&char_id, "HumanoidRootPart")
-            .and_then(|root| peer(&root));
-        own.is_some_and(|own| own >= 4 && peer(id) == Some(own))
+            .first_child_named(&character, "HumanoidRootPart")
+            .and_then(|root| network_peer(self, &root));
+        LocalSimulation { character: Some(character), own }
     }
 
     fn apply_delta_in_place(
@@ -7911,6 +7903,38 @@ fn constrained_limit(ctx: &WorldRef, id: &str, value: &Json) -> Option<Json> {
     } else {
         None
     }
+}
+
+/// See `World::local_simulation`.
+pub(super) struct LocalSimulation {
+    character: Option<String>,
+    own: Option<u64>,
+}
+
+impl LocalSimulation {
+    /// `World::simulates_locally` for `id`, with the character read before.
+    pub(super) fn simulates(&self, world: &World, id: &str) -> bool {
+        let Some(character) = self.character.as_deref() else {
+            return false;
+        };
+        let mut current = Some(std::borrow::Cow::Borrowed(id));
+        for _ in 0..64 {
+            match current {
+                Some(ref c) if *c == *character => return true,
+                Some(c) => current = world.nodes.live_parent_str(&c),
+                None => break,
+            }
+        }
+        self.own.is_some_and(|own| own >= 4 && network_peer(world, id) == Some(own))
+    }
+}
+
+fn network_peer(world: &World, id: &str) -> Option<u64> {
+    world
+        .nodes
+        .get(id)
+        .and_then(|n| node_property(n, "NetworkOwnerV3"))
+        .and_then(|v| v.as_u64().or_else(|| v.as_f64().filter(|n| n.fract() == 0.0 && *n >= 0.0).map(|n| n as u64)))
 }
 
 /// Received part properties that only move it: a static collider takes

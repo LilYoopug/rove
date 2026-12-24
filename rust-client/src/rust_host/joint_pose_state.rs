@@ -24,6 +24,8 @@ pub(super) struct State {
     pub topology: (u64, usize),
     pub dirty: bool,
     pub inputs: solver::Inputs,
+    /// Inputs that received batches keep between them (`Inputs::refresh_receipt`).
+    pub received: solver::Inputs,
     #[cfg(test)]
     pub activation_scans: usize,
 }
@@ -34,6 +36,13 @@ struct Entry {
 #[derive(Clone, Default)]
 struct Registry(Rc<RefCell<HashMap<usize, Entry>>>);
 
+/// The world's state if `state` has made it, without making it.
+pub(super) fn registered(lua: &Lua, ctx: &WorldRef) -> Option<Rc<RefCell<State>>> {
+    let registry = lua.app_data_ref::<Registry>()?.clone();
+    let entries = registry.0.borrow();
+    let entry = entries.get(&(Rc::as_ptr(ctx) as usize))?;
+    entry.world.upgrade().is_some_and(|w| Rc::ptr_eq(&w, ctx)).then(|| entry.state.clone())
+}
 pub(super) fn state(lua: &Lua, ctx: &WorldRef) -> mlua::Result<Rc<RefCell<State>>> {
     let registry = if let Some(r) = lua.app_data_ref::<Registry>() {
         r.clone()

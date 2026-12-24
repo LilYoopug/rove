@@ -8,8 +8,9 @@ type InputMap<T> = HashMap<Box<str>, T, foldhash::fast::RandomState>;
 const CACHE_PARTS: usize = 1024;
 const CACHE_ID_BYTES: usize = 128;
 
-/// Per VM and world. Only the simulation flush reuses inputs across frames:
-/// an offset edit or an in-progress server receipt always reads current data.
+/// Per VM and world. The simulation flush reuses inputs across frames, and
+/// received batches keep their own (`refresh_receipt`); an offset edit
+/// always reads current data.
 #[derive(Default)]
 pub(super) struct Inputs {
     cursor: Option<world::SyncCursor>,
@@ -18,9 +19,85 @@ pub(super) struct Inputs {
     endpoints: InputMap<[Option<Rc<str>>; 2]>,
     scores: InputMap<geometry::RootScore>,
     route: Option<Box<Route>>,
+    receipt: Option<Box<ReceiptInputs>>,
+    /// Reads of the world for an input these maps did not hold.
+    #[cfg(test)]
+    pub(super) reads: usize,
 }
 
+/// What received batches keep between them. A busy server poses every
+/// character and vehicle it moves from its joints in each batch, and reading
+/// the same root ranks, Anchored flags and attachment frames again for each
+/// was most of the cost of applying them (Jailbreak, Natural Disaster
+/// Survival). Each is read from the instance's own properties, so only a
+/// general write to that instance (any write but a pose or a recolor) drops
+/// it; a header change elsewhere keeps them all. What headers decide is read
+/// again for each use: whether a socket's attachment sits right on a part,
+/// and the name, class and Accoutrement a rank also counts
+/// (`geometry::root_score_with`).
+#[derive(Default)]
+struct ReceiptInputs {
+    ranks: InputMap<geometry::RankInputs>,
+    anchored: InputMap<bool>,
+}
+/// Bound per map for the receipt inputs: every rig and vehicle a full server
+/// moves, not one solve's parts.
+const RECEIPT_CACHE_PARTS: usize = 16_384;
+
 impl Inputs {
+    /// Inputs for received batches (see `ReceiptInputs`).
+    pub(super) fn for_receipts() -> Self {
+        Self { receipt: Some(Box::default()), ..Self::default() }
+    }
+
+    fn limit(&self) -> usize {
+        if self.receipt.is_some() { RECEIPT_CACHE_PARTS } else { CACHE_PARTS }
+    }
+
+    /// Bring receipt inputs up to date with the world: drop what a general
+    /// write touched since the last refresh, or everything when the log
+    /// cannot say.
+    pub(super) fn refresh_receipt(&mut self, ctx: &WorldRef) {
+        let w = ctx.borrow();
+        let nodes = &w.nodes;
+        let receipt = self.receipt.get_or_insert_with(Box::default);
+        let (sockets, endpoints) = (&mut self.sockets, &mut self.endpoints);
+        let known = self.cursor.is_some_and(|cursor| {
+            nodes.general_changes_since(cursor, |id| {
+                sockets.remove(id);
+                endpoints.remove(id);
+                receipt.ranks.remove(id);
+                receipt.anchored.remove(id);
+            })
+        });
+        if !known {
+            *self = Self::for_receipts();
+        }
+        self.route = None;
+        self.cursor = Some(nodes.sync_cursor());
+    }
+
+    /// Whether the part reads Anchored true (false when it cannot be read).
+    pub(super) fn anchored(&mut self, ctx: &WorldRef, id: &str) -> bool {
+        let read = |ctx: &WorldRef| {
+            world::get_property(ctx, id, "Anchored").ok().and_then(|v| v.as_bool()) == Some(true)
+        };
+        let cached = self.cursor.is_some();
+        let Some(receipt) = self.receipt.as_mut().filter(|_| cached) else {
+            return read(ctx);
+        };
+        if let Some(&anchored) = receipt.anchored.get(id) {
+            return anchored;
+        }
+        #[cfg(test)]
+        { self.reads += 1; }
+        let anchored = read(ctx);
+        if id.len() <= CACHE_ID_BYTES && receipt.anchored.len() < RECEIPT_CACHE_PARTS {
+            receipt.anchored.insert(id.into(), anchored);
+        }
+        anchored
+    }
+
     pub(super) fn refresh(&mut self, ctx: &WorldRef) {
         let w = ctx.borrow();
         let nodes = &w.nodes;
@@ -48,26 +125,44 @@ impl Inputs {
         self.cursor = Some(nodes.sync_cursor());
     }
 
-    fn score(&mut self, ctx: &WorldRef, id: &str) -> mlua::Result<geometry::RootScore> {
+    pub(super) fn score(&mut self, ctx: &WorldRef, id: &str) -> mlua::Result<geometry::RootScore> {
+        let cached = self.cursor.is_some() && id.len() <= CACHE_ID_BYTES;
+        if let Some(receipt) = self.receipt.as_mut() {
+            let inputs = match receipt.ranks.get(id) {
+                Some(&inputs) => inputs,
+                None => {
+                    #[cfg(test)]
+                    { self.reads += 1; }
+                    let inputs = geometry::rank_inputs(ctx, id)?;
+                    if cached && receipt.ranks.len() < RECEIPT_CACHE_PARTS {
+                        receipt.ranks.insert(id.into(), inputs);
+                    }
+                    inputs
+                }
+            };
+            return geometry::root_score_with(ctx, id, inputs);
+        }
         if let Some(score) = self.scores.get(id) {
             return Ok(*score);
         }
         let score = geometry::root_score(ctx, id)?;
-        if self.cursor.is_some() && id.len() <= CACHE_ID_BYTES && self.scores.len() < CACHE_PARTS {
+        if cached && self.scores.len() < CACHE_PARTS {
             self.scores.insert(id.into(), score);
         }
         Ok(score)
     }
 
     fn offset(&mut self, ctx: &WorldRef, id: &str) -> mlua::Result<(Frame, bool)> {
-        if let Some(offset) = self.sockets.get(id) {
-            return Ok(*offset);
-        }
-        let frame = frame(ctx, id, "CFrame")?;
-        let direct = ctx.borrow().nodes.live_parent_str(id)
+        let direct = || ctx.borrow().nodes.live_parent_str(id)
             .is_some_and(|parent| world::is_a(ctx, &parent, "BasePart"));
-        let offset = (frame, direct);
-        if self.cursor.is_some() && id.len() <= CACHE_ID_BYTES && self.sockets.len() < 2 * CACHE_PARTS {
+        if let Some(&(frame, held)) = self.sockets.get(id) {
+            // Receipt inputs outlive header changes: ask the headers again.
+            return Ok((frame, if self.receipt.is_some() { direct() } else { held }));
+        }
+        #[cfg(test)]
+        { self.reads += 1; }
+        let offset = (frame(ctx, id, "CFrame")?, direct());
+        if self.cursor.is_some() && id.len() <= CACHE_ID_BYTES && self.sockets.len() < 2 * self.limit() {
             self.sockets.insert(id.into(), offset);
         }
         Ok(offset)
@@ -77,6 +172,8 @@ impl Inputs {
         if let Some(attachment) = self.endpoints.get(id).and_then(|pair| pair[slot].as_ref()) {
             return Ok(attachment.clone());
         }
+        #[cfg(test)]
+        { self.reads += 1; }
         let key = ["Attachment0", "Attachment1"][slot];
         let value = world::get_property(ctx, id, key)?;
         let attachment: Rc<str> = value.as_str()
@@ -85,7 +182,7 @@ impl Inputs {
         if self.cursor.is_some() && id.len() <= CACHE_ID_BYTES && attachment.len() <= CACHE_ID_BYTES {
             if let Some(pair) = self.endpoints.get_mut(id) {
                 pair[slot] = Some(attachment.clone());
-            } else if self.endpoints.len() < CACHE_PARTS {
+            } else if self.endpoints.len() < self.limit() {
                 let mut pair = [None, None];
                 pair[slot] = Some(attachment.clone());
                 self.endpoints.insert(id.into(), pair);
@@ -199,17 +296,7 @@ fn socket_frame(ctx: &WorldRef, id: &str, slot: usize, inputs: &mut Inputs) -> m
     Err(err("joint attachment has no reachable parent part"))
 }
 
-pub(super) fn relative(
-    ctx: &WorldRef,
-    id: &str,
-    class: &str,
-    edits: &serde_json::Map<String, Json>,
-    mode: Transforms,
-) -> mlua::Result<Frame> {
-    relative_with_inputs(ctx, id, class, edits, mode, &mut Inputs::default())
-}
-
-fn relative_with_inputs(
+pub(super) fn relative_with_inputs(
     ctx: &WorldRef,
     id: &str,
     class: &str,
@@ -293,6 +380,43 @@ pub(super) fn part_write(ctx: &WorldRef, id: &str, next: Frame) -> Option<world:
     })
 }
 
+/// `part_write`, also calling `changed` with each field the write changes
+/// (its current value fails to read or differs), in field order. Reads each
+/// current value once for both answers.
+pub(super) fn part_write_noting(
+    ctx: &WorldRef, id: &str, next: Frame, mut changed: impl FnMut(&str),
+) -> Option<world::PoseWrite> {
+    let moved = world::local_fields(&ctx.borrow(), id)
+        .and_then(|fields| fields.packed_frame())
+        .is_some_and(|(p, r)| p != next.p || roblox_orthonormalize(r) != next.r);
+    let fields = part_fields(&next.value())
+        .into_iter()
+        .map(|(k, v)| (k.into(), v))
+        .collect::<serde_json::Map<_, _>>();
+    fn read<'a>(slot: &'a mut Option<mlua::Result<Json>>, ctx: &WorldRef, id: &str, key: &str) -> &'a mlua::Result<Json> {
+        slot.get_or_insert_with(|| world::get_property(ctx, id, key))
+    }
+    let mut current: [Option<mlua::Result<Json>>; 4] = Default::default();
+    let same = !moved && fields.iter().zip(&mut current).all(|((k, v), slot)| {
+        read(slot, ctx, id, k).as_ref().is_ok_and(|old| {
+            if k == "CFrame" {
+                Frame::decode(old).is_ok_and(|cf| cf == next)
+            } else {
+                world::attribute_value_eq(old, v)
+            }
+        })
+    });
+    if same {
+        return None;
+    }
+    for ((k, v), slot) in fields.iter().zip(&mut current) {
+        if !read(slot, ctx, id, k).as_ref().is_ok_and(|old| world::attribute_value_eq(old, v)) {
+            changed(k);
+        }
+    }
+    Some(world::PoseWrite { id: id.into(), fields })
+}
+
 /// Like part_write, but do not encode a matrix and three alias vectors
 /// unless a noncanonical old value needs the normal comparison.
 fn part_changed(ctx: &WorldRef, id: &str, next: Frame) -> bool {
@@ -324,12 +448,35 @@ pub(super) fn prepare(
     mode: Transforms,
     authoritative: &HashSet<String>,
 ) -> mlua::Result<Prepared> {
+    prepare_using(ctx, graph, edits, mode, authoritative, &mut Inputs::default())
+}
+
+/// `prepare` of a received batch, with the inputs received batches keep
+/// (`Inputs::refresh_receipt`).
+pub(super) fn prepare_received(
+    ctx: &WorldRef,
+    graph: &Graph,
+    edits: &Edits,
+    authoritative: &HashSet<String>,
+    inputs: &mut Inputs,
+) -> mlua::Result<Prepared> {
+    prepare_using(ctx, graph, edits, Transforms::Received, authoritative, inputs)
+}
+
+fn prepare_using(
+    ctx: &WorldRef,
+    graph: &Graph,
+    edits: &Edits,
+    mode: Transforms,
+    authoritative: &HashSet<String>,
+    inputs: &mut Inputs,
+) -> mlua::Result<Prepared> {
     if edits.len() > LIMIT {
         return Err(err("joint pose batch exceeds 4096 joints"));
     }
     let edges = edits.keys().filter_map(|id| graph.edge(id));
     prepare_with_inputs(ctx, graph, edges, |edge| edits.get(&edge.id), mode,
-        authoritative, &mut Inputs::default(), false, None)
+        authoritative, inputs, false, None)
 }
 
 /// Target flushes change no C0/C1 fields. Borrow the pending set itself

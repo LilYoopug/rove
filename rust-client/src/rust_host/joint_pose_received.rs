@@ -262,7 +262,9 @@ pub(crate) fn received(
         return Ok(());
     }
     let result = (|| {
-        let prepared = solver::prepare(ctx, &graph, &edits, Transforms::Received, &authoritative)?;
+        let prepared = with_receipt_inputs(Some(&state), ctx, |inputs| {
+            solver::prepare_received(ctx, &graph, &edits, &authoritative, inputs)
+        })?;
         let mut changes = Vec::new();
         for write in &prepared.writes {
             for (key, value) in &write.fields {
@@ -302,18 +304,16 @@ fn register_created_poses(ctx: &WorldRef, graph: &Graph, moved: &mut HashSet<Str
     }
 }
 
-fn anchored(ctx: &WorldRef, id: &str) -> bool {
-    world::get_property(ctx, id, "Anchored").ok().and_then(|v| v.as_bool()) == Some(true)
-}
-
 /// Where a joint holds Part1 relative to Part0 (`Part1 = Part0 * offset`): a
 /// WeldConstraint's CFrame0 (the offset taken when it was welded), or a
 /// Weld's C0 * C1:Inverse() (Motor6D with its Transform).
-fn joint_offset(ctx: &WorldRef, edge: &crate::rust_host::joint_graph::Edge) -> mlua::Result<Frame> {
+fn joint_offset(
+    ctx: &WorldRef, edge: &crate::rust_host::joint_graph::Edge, inputs: &mut solver::Inputs,
+) -> mlua::Result<Frame> {
     if edge.class == "WeldConstraint" {
         return frame(ctx, &edge.id, "CFrame0");
     }
-    solver::relative(ctx, &edge.id, &edge.class, &serde_json::Map::new(), Transforms::Received)
+    solver::relative_with_inputs(ctx, &edge.id, &edge.class, &serde_json::Map::new(), Transforms::Received, inputs)
 }
 
 /// The server moved anchored parts by setting their CFrame; on Roblox that
@@ -334,6 +334,51 @@ fn follow_moved_roots(
     if moved.is_empty() && speeds.is_empty() && rewired.is_empty() && reranked.is_empty() {
         return Ok(());
     }
+    let state = state::registered(lua, ctx);
+    let solved = with_receipt_inputs(state.as_ref(), ctx, |inputs| {
+        follow_poses(ctx, moved, created, speeds, rewired, reranked, inputs)
+    });
+    let Some((writes, changes)) = solved? else {
+        return Ok(());
+    };
+    {
+        let mut w = ctx.borrow_mut();
+        let sequence = w.sequence;
+        for write in writes {
+            store_received(&mut w, write, sequence);
+        }
+    }
+    world::pose_events(lua, ctx, changes)
+}
+
+/// Run `read` with the inputs received batches keep in the world's joint
+/// state (ranks, Anchored flags, sockets), brought up to date first; fresh
+/// inputs when there is no state. Held only while reading: pose events can
+/// run scripts.
+fn with_receipt_inputs<T>(
+    state: Option<&Rc<RefCell<state::State>>>, ctx: &WorldRef, read: impl FnOnce(&mut solver::Inputs) -> T,
+) -> T {
+    let Some(state) = state else {
+        return read(&mut solver::Inputs::default());
+    };
+    let mut inputs = std::mem::take(&mut state.borrow_mut().received);
+    inputs.refresh_receipt(ctx);
+    let result = read(&mut inputs);
+    state.borrow_mut().received = inputs;
+    result
+}
+
+type Changes = Vec<(String, String)>;
+
+/// The reading half of `follow_moved_roots`: refreshes inferred speeds and
+/// returns the frames to store with the changes they make.
+fn follow_poses(
+    ctx: &WorldRef, moved: &mut HashSet<String>, created: &mut Vec<String>,
+    speeds: &HashMap<String, [bool; 2]>,
+    rewired: &HashSet<String>,
+    reranked: &HashSet<String>,
+    inputs: &mut solver::Inputs,
+) -> mlua::Result<Option<(Vec<world::PoseWrite>, Changes)>> {
     let graph = Graph::build(ctx, Scope::Rigid)?;
     let mut roots = Vec::new();
     let mut covered = HashSet::default();
@@ -347,9 +392,12 @@ fn follow_moved_roots(
     });
     let reported = moved.iter().chain(speeds.keys().filter(|id| !moved.contains(*id)));
     let refreshes = joined.chain(reranked.iter().map(|id| (id, true)));
+    // Only inferred speeds are written below, which leave the character
+    // and the peers that own parts as they were.
+    let local = ctx.borrow().local_simulation();
     for (id, refresh) in refreshes.chain(reported.map(|id| (id, false))) {
         if !graph.incident.contains_key(id) { continue; }
-        if anchored(ctx, id) {
+        if inputs.anchored(ctx, id) {
             if !refresh && moved.contains(id) { roots.push(id.clone()); }
             // A pinned conveyor can drive velocity without moving its pose.
             // Keep the cheap pose-only path for anchored doors and platforms.
@@ -364,8 +412,10 @@ fn follow_moved_roots(
         {
             continue;
         }
-        if let Ok(root) = crate::rust_host::geometry::mass_assembly_root(ctx, &members, id) {
-            let pinned = anchored(ctx, &root);
+        let root = crate::rust_host::geometry::mass_assembly_root_ranked(
+            ctx, &members, id, |part| inputs.score(ctx, part));
+        if let Ok(root) = root {
+            let pinned = inputs.anchored(ctx, &root);
             if refresh || speeds.contains_key(&root) {
                 let reported = speeds.get(&root).copied().unwrap_or_default();
                 // connected_into omits the starting part. It can be a child
@@ -377,7 +427,7 @@ fn follow_moved_roots(
                 let mut w = ctx.borrow_mut();
                 let sequence = w.sequence;
                 for member in members.iter().copied().chain(std::iter::once(id.as_str())) {
-                    if member == root || w.simulates_locally(member) { continue; }
+                    if member == root || local.simulates(&w, member) { continue; }
                     let explicit = speeds.get(member);
                     for (i, value) in values.iter().enumerate() {
                         if explicit.is_some_and(|s| s[i]) { continue; }
@@ -392,7 +442,7 @@ fn follow_moved_roots(
                         // record it like a pose, not a general edit.
                         if let Some(node) = w.nodes.pose_data_mut(member) {
                             if let Some(value) = value {
-                                node.properties.insert(slot.into(), json!([sequence, value]));
+                                node.properties.insert(slot.into(), Json::Array(vec![sequence.into(), value.clone()]));
                             } else {
                                 node.properties.remove(slot);
                             }
@@ -405,7 +455,7 @@ fn follow_moved_roots(
             if !pinned && moved.contains(&root) { roots.push(root); }
         }
     }
-    if roots.is_empty() { return Ok(()); }
+    if roots.is_empty() { return Ok(None); }
     // Creation protects a supplied pose, but does not itself move an
     // existing assembly. Register only after selecting moving roots.
     register_created_poses(ctx, &graph, moved, created);
@@ -418,6 +468,7 @@ fn follow_moved_roots(
         }
     }
     let mut writes = Vec::new();
+    let mut changes = Vec::new();
     while let Some(parent) = queue.pop_front() {
         for index in graph.incident.get(&parent).into_iter().flatten() {
             let edge = &graph.edges[*index];
@@ -428,7 +479,7 @@ fn follow_moved_roots(
                 continue;
             };
             let child = if a == parent { b } else { a };
-            if posed.contains_key(child) || anchored(ctx, child) {
+            if posed.contains_key(child) || inputs.anchored(ctx, child) {
                 continue;
             }
             // A server pose overrides the incoming joint, not the rest of
@@ -441,7 +492,7 @@ fn follow_moved_roots(
                 }
                 continue;
             }
-            let Ok(offset) = joint_offset(ctx, edge) else {
+            let Ok(offset) = joint_offset(ctx, edge, inputs) else {
                 continue;
             };
             let offset = if a == parent { offset } else { offset.inv() };
@@ -449,32 +500,18 @@ fn follow_moved_roots(
             if writes.len() >= LIMIT {
                 break;
             }
-            if let Some(write) = solver::part_write(ctx, child, next) {
+            // Nothing is stored before every frame is solved, so the values
+            // part_write compares are the ones the events report against.
+            if let Some(write) = solver::part_write_noting(ctx, child, next, |key| {
+                changes.push((child.to_owned(), key.to_owned()));
+            }) {
                 writes.push(write);
             }
             posed.insert(child.to_owned(), next);
             queue.push_back(child.to_owned());
         }
     }
-    if writes.is_empty() {
-        return Ok(());
-    }
-    let mut changes = Vec::new();
-    for write in &writes {
-        for (key, value) in &write.fields {
-            if !world::get_property(ctx, &write.id, key).is_ok_and(|old| world::attribute_value_eq(&old, value)) {
-                changes.push((write.id.clone(), key.clone()));
-            }
-        }
-    }
-    {
-        let mut w = ctx.borrow_mut();
-        let sequence = w.sequence;
-        for write in writes {
-            store_received(&mut w, write, sequence);
-        }
-    }
-    world::pose_events(lua, ctx, changes)
+    Ok((!writes.is_empty()).then_some((writes, changes)))
 }
 
 /// Record a received pose on its node. A part's frame alone (CFrame and its
@@ -494,8 +531,9 @@ fn store_received(w: &mut world::World, write: world::PoseWrite, sequence: u64) 
     for key in write.fields.keys() {
         data.local_overrides.remove(key);
     }
-    data.properties.insert(
-        state::RECEIVED.into(),
-        json!({"sequence":sequence,"fields":write.fields}),
-    );
+    // {"sequence": .., "fields": ..}, taking the fields rather than a copy.
+    let mut record = serde_json::Map::new();
+    record.insert("sequence".into(), sequence.into());
+    record.insert("fields".into(), Json::Object(write.fields));
+    data.properties.insert(state::RECEIVED.into(), Json::Object(record));
 }

@@ -6473,9 +6473,26 @@ pub(crate) fn unreported_motion(ctx: &WorldRef, id: &str, key: &str) -> Option<J
 
 pub(crate) type RootScore = (bool, bool, i64, f64);
 
+/// What a part's own properties give its `root_score`: Anchored, Massless,
+/// RootPriority and the largest face of its Size, as read and checked there.
+/// Only a write to the part itself changes them; its name, class and the
+/// Accoutrement it may sit in are read again for each score
+/// (`root_score_with`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct RankInputs {
+    anchored: bool,
+    massless: bool,
+    priority: i64,
+    area: f64,
+}
+
 /// The ranking is local to one part. Membership and world-order tie
 /// breaking are deliberately evaluated against the current assembly.
 pub(crate) fn root_score(ctx: &WorldRef, candidate: &str) -> mlua::Result<RootScore> {
+    root_score_with(ctx, candidate, rank_inputs(ctx, candidate)?)
+}
+
+pub(crate) fn rank_inputs(ctx: &WorldRef, candidate: &str) -> mlua::Result<RankInputs> {
     let anchored = world::get_property(ctx, candidate, "Anchored")?
         .as_bool()
         .ok_or_else(|| err("assembly root Anchored is unavailable"))?;
@@ -6496,9 +6513,15 @@ pub(crate) fn root_score(ctx: &WorldRef, candidate: &str) -> mlua::Result<RootSc
     if size.iter().any(|value| *value <= 0.) {
         return Err(err("assembly root Size must be positive"));
     }
-    let mut area = (size[0] * size[1])
+    let area = (size[0] * size[1])
         .max(size[1] * size[2])
         .max(size[0] * size[2]);
+    Ok(RankInputs { anchored, massless, priority, area })
+}
+
+/// `root_score` from the part's `RankInputs`.
+pub(crate) fn root_score_with(ctx: &WorldRef, candidate: &str, inputs: RankInputs) -> mlua::Result<RootScore> {
+    let RankInputs { anchored, massless, priority, mut area } = inputs;
     // A part of an Accoutrement sheds its mass like a Massless one, and is
     // passed over for root the same way: a real 0.751 client roots a 4-stud
     // Accessory Handle welded to a 1-stud part on the small part, where the
@@ -6524,7 +6547,17 @@ pub(crate) fn root_score(ctx: &WorldRef, candidate: &str) -> mlua::Result<RootSc
 }
 
 pub(crate) fn mass_assembly_root(ctx: &WorldRef, members: &[impl AsRef<str>], id: &str) -> mlua::Result<String> {
-    choose_root(ctx, members, id, |part| root_score(ctx, part)).or_else(|error| {
+    mass_assembly_root_ranked(ctx, members, id, |part| root_score(ctx, part))
+}
+
+/// `mass_assembly_root` with each part's `root_score` from `rank`.
+pub(crate) fn mass_assembly_root_ranked(
+    ctx: &WorldRef,
+    members: &[impl AsRef<str>],
+    id: &str,
+    rank: impl FnMut(&str) -> mlua::Result<RootScore>,
+) -> mlua::Result<String> {
+    choose_root(ctx, members, id, rank).or_else(|error| {
         // Partial snapshots may lack tie-breakers such as priority or size.
         // Only resolve a winner if the higher-ranking fields prove it.
         let mut winner = None;

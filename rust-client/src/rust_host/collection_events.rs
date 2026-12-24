@@ -106,6 +106,7 @@ fn under(ctx: &WorldRef, parents: &HashMap<String, Option<String>>, id: &str, ro
     }
     false
 }
+#[cfg(test)]
 fn tagged(ctx: &WorldRef) -> HashMap<String, Vec<String>> {
     // Include shared records even before their first local edit.
     ctx.borrow().nodes.live_local_tags().into_iter().collect()
@@ -127,9 +128,17 @@ fn build_full(
     overrides: &HashMap<String, Vec<String>>,
     index: &mut Index,
 ) {
-    let world_tagged: Vec<String> = tagged(ctx).into_keys().collect();
-    for tagged_id in world_tagged.iter().chain(overrides.keys()) {
-        let tags = overrides.get(tagged_id).cloned().unwrap_or_else(|| world_tags_of(ctx, tagged_id));
+    // The live tagged instances, the ones `world_tags_of` gives tags. Read
+    // once: copying every one's tags into a map and reading them again was
+    // half of this index in a game with tens of thousands (Brookhaven).
+    let mut world_tagged = Vec::new();
+    ctx.borrow().nodes.visit_live_tags(|id, _| world_tagged.push(id.to_owned()));
+    for tagged_id in &world_tagged {
+        if overrides.get(tagged_id).is_none_or(|tags| !tags.is_empty()) {
+            index.add(ctx, parents, tagged_id);
+        }
+    }
+    for (tagged_id, tags) in overrides {
         if !tags.is_empty() {
             index.add(ctx, parents, tagged_id);
         }
@@ -202,7 +211,7 @@ fn chain(ctx: &WorldRef, parents: &HashMap<String, Option<String>>, id: &str) ->
 /// tagged instance whose ancestry passes through `x`. Extra entries are harmless, since
 /// each candidate's membership is checked again.
 #[derive(Default)]
-struct Index(HashMap<String, Vec<std::rc::Rc<str>>>);
+struct Index(HashMap<String, Vec<std::rc::Rc<str>>, foldhash::fast::RandomState>);
 impl Index {
     // Walks the ancestry borrowed, and shares one id per tagged instance:
     // a full index of a large game (Brookhaven) allocated a key and a copy
@@ -711,6 +720,10 @@ pub(super) fn parent_changed(
 }
 
 #[cfg(test)]
+#[path = "collection_full_index_tests.rs"]
+mod full_index_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{engine_world_projection::ProjectionContext, engine_world_view::SharedWorldView};
@@ -824,7 +837,7 @@ mod tests {
     /// Plan ordered notifications against the old world; publish only after the
     /// actual transaction validates. Stale receipts and property-only movement do
     /// not enumerate tags, and rejected transactions leave no retained state.
-    fn reference_prepare(ctx: &WorldRef, actions: &[Json], previous: Option<u64>) -> Receipt {
+    pub(super) fn reference_prepare(ctx: &WorldRef, actions: &[Json], previous: Option<u64>) -> Receipt {
         let fresh = |row: &Json| previous.is_none_or(|seq| row["sequence"].as_u64().unwrap_or(0) > seq);
         let mut receipt = Receipt::default();
         if !ctx.borrow().services.contains_key("CollectionService")
