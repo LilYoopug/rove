@@ -191,7 +191,14 @@ fn registered_read_only_files_are_released_only_while_registered() {
     assert!(!covered(&plan()), "an unregistered mapping was planned");
     register_read_only_file(base.cast(), len);
     assert!(covered(&plan()));
-    assert!(smaps_field(addr, "Rss").unwrap() > 0);
+    {
+        // A VM made by an earlier test starts the background pass, which may
+        // drop these pages at any time: hold the registry (a pass waits for
+        // it) while the pages are read in and found resident.
+        let _paused = cold_file_pages::files();
+        assert_eq!(view, &bytes[..]);
+        assert!(smaps_field(addr, "Rss").unwrap() > 0);
+    }
     cold_file_pages::release().unwrap();
     assert_eq!(smaps_field(addr, "Rss"), Some(0), "the registered pages stayed resident");
     assert_eq!(view, &bytes[..]);
