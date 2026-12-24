@@ -7741,9 +7741,7 @@ pub fn set_engine_property(
             node.parent = ref_id(&value);
         }
         std::ops::DerefMut::deref_mut(node)
-    } else if visual_part_property(key)
-        && world.nodes.class_name(id).is_some_and(|c| class_is_a(c, "BasePart"))
-    {
+    } else if visual_write(world.nodes.class_name(id), key) {
         world.nodes.visual_data_mut(id).ok_or_else(unknown)?
     } else {
         // Header fields are unchanged: keep an untouched record shared.
@@ -8121,6 +8119,26 @@ fn visual_part_property(key: &str) -> bool {
         | "Color3uint8" | "RenderFidelity")
 }
 
+/// A GuiObject's colours and transparencies. Nothing that lays out, hit
+/// tests, measures text, or follows tags, attributes and joints reads them,
+/// and a tween writes them at every frame: like a part's recolour, such a
+/// write is journalled as visual, so what is kept by tree for layout (see
+/// `gui_layout_kept.rs`) outlives a fade.
+fn cosmetic_gui_property(key: &str) -> bool {
+    matches!(key, "BackgroundColor3" | "BackgroundTransparency" | "BorderColor3"
+        | "ImageColor3" | "ImageTransparency" | "TextColor3" | "TextTransparency"
+        | "TextStrokeColor3" | "TextStrokeTransparency" | "GroupColor3"
+        | "GroupTransparency" | "PlaceholderColor3" | "ScrollBarImageColor3"
+        | "ScrollBarImageTransparency")
+}
+
+/// A write of `key` changes how an instance of `class` looks and nothing
+/// else.
+fn visual_write(class: Option<&str>, key: &str) -> bool {
+    (visual_part_property(key) && class.is_some_and(|c| class_is_a(c, "BasePart")))
+        || (cosmetic_gui_property(key) && class.is_some_and(|c| class_is_a(c, "GuiObject")))
+}
+
 fn socket_report_parts(ctx: &WorldRef, sockets: &std::collections::HashSet<String>) -> Vec<Arc<str>> {
     use super::joint_graph::{Graph, Scope};
     let Ok(graph) = Graph::build(ctx, Scope::Rigid) else { return Vec::new() };
@@ -8376,8 +8394,7 @@ fn set_property_value_watched(
     if key == "JobId" && world.nodes.class_name(id) == Some("DataModel") {
         return Err(mlua::Error::RuntimeError("JobId is read-only".into()));
     }
-    let visual = visual_part_property(key)
-        && class.as_deref().is_some_and(|c| class_is_a_pub(c, "BasePart"));
+    let visual = visual_write(class.as_deref(), key);
     if key == "Name" || key == "Parent" {
         let node = world.nodes.get_mut(id).unwrap();
         if key == "Name" {

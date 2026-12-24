@@ -274,8 +274,12 @@ pub(in crate::rust_host) fn pass(ctx: &WorldRef, frame: bool) {
         memory.unwritten.borrow_mut().extend(unwritten);
     }
     memory.in_pass.set(false);
-    // What was kept just now is read by every layout after this one.
-    forget_kept_layout();
+    drop(world);
+    // What was kept just now is read by every layout of those trees after
+    // this one.
+    for root in &roots {
+        forget_kept_tree(ctx, root);
+    }
 }
 
 /// A property whose number layout reads.
@@ -305,6 +309,30 @@ fn holds_bad_number(value: &Json) -> bool {
     }
 }
 
+/// `value` is one for `key` that leaves layout without a number. An
+/// infinite MaxSize is no such thing: it is what a UISizeConstraint is made
+/// with, and `Vector2.new(math.huge, 180)` is how a script limits one axis
+/// alone (so the real-client probe gui15 does). Counted as bad, every tree
+/// with such a constraint was laid out whole at every frame to keep what it
+/// "could still write".
+fn leaves_no_number(key: &str, value: &Json) -> bool {
+    fn other_than_infinity(value: &Json) -> bool {
+        match value {
+            Json::Object(map) => {
+                map.get("$number").is_some_and(|tag| tag.as_str() != Some("inf"))
+                    || map.iter().any(|(key, value)| key != "$number" && other_than_infinity(value))
+            }
+            Json::Array(items) => items.iter().any(other_than_infinity),
+            _ => false,
+        }
+    }
+    if key == "MaxSize" {
+        other_than_infinity(value)
+    } else {
+        holds_bad_number(value)
+    }
+}
+
 /// Before `key` of `id` is written. When the new value brings a NaN or an
 /// infinity into a tree whose numbers were fine, keep what every object of
 /// that tree reads now: later reads fall back on it for whatever the bad
@@ -327,14 +355,14 @@ pub(in crate::rust_host) fn before_write(ctx: &WorldRef, id: &str, key: &str, va
     if !LAYOUT_NUMBER_KEYS.contains(&key) {
         return;
     }
-    let brings = holds_bad_number(value);
+    let brings = leaves_no_number(key, value);
     if !brings && !tracked {
         return;
     }
     if !(world::is_a(ctx, id, "GuiObject") || world::is_a(ctx, id, "UIBase")) {
         return;
     }
-    let held = |key: &str| world::get_property(ctx, id, key).is_ok_and(|old| holds_bad_number(&old));
+    let held = |key: &str| world::get_property(ctx, id, key).is_ok_and(|old| leaves_no_number(key, &old));
     if brings {
         // Already bad: what that left without a value kept the older
         // rectangle, and everything else is still computed.
@@ -548,6 +576,8 @@ fn keep_tree(ctx: &WorldRef, id: &str) {
     let memory = &mut world.gui_memory;
     if memory.kept.len() + rectangles.len() > MAX_ENTRIES {
         memory.kept.clear();
+        // Other trees lost what they fell back on.
+        forget_kept_layout();
     }
     for object in &fresh {
         memory.kept.remove(object);
@@ -574,6 +604,8 @@ fn follow_tree(ctx: &WorldRef, root: &str, unwritten: &mut HashSet<Arc<str>>) ->
     let memory = &mut world.gui_memory;
     if memory.kept.len() + rectangles.len() > MAX_ENTRIES {
         memory.kept.clear();
+        // Other trees lost what they fell back on.
+        forget_kept_layout();
     }
     for (object, rectangle, partly) in rectangles {
         if partly {

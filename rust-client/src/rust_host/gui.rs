@@ -28,6 +28,8 @@ pub(super) mod momentum;
 pub(super) mod interaction;
 #[path = "gui_layout_memory.rs"]
 pub(super) mod layout_memory;
+#[path = "gui_layout_kept.rs"]
+mod kept;
 
 const MAX_DEPTH: usize = 128;
 /// Layouts of each kind a pass remembers the answer of; the oldest go first.
@@ -630,11 +632,19 @@ struct LayoutScratch {
     /// The canvas of each ScrollingFrame box this pass (see
     /// `scroll_canvas_parts`).
     canvas_memo: HashMap<(Arc<str>, [u64; 7]), [f64; 4]>,
-    /// The world and mutation epoch whose kept boxes this pass may start
-    /// from (see `AbsoluteBoxes`).
-    seed: Option<(usize, u64)>,
-    /// This pass among those that share solved layouts (see
-    /// `AbsoluteBoxes`); 0 for a pass that starts from nothing. A solved
+    /// The boxes the passes before this one found in its tree (see `kept`).
+    /// One for a container is used as it is; the object a pass is for is
+    /// laid out again, for what else that works out.
+    kept_boxes: HashMap<Arc<str>, Box2>,
+    /// This pass is one of those that keep what they find (see `kept`).
+    keeping: bool,
+    /// Instances this pass read while `keeping`: the tree's members.
+    seen: Vec<Arc<str>>,
+    /// Instances outside the tree it read while `keeping`: the parts
+    /// SurfaceGuis draw on.
+    outside: Vec<Arc<str>>,
+    /// This pass among those that share solved layouts (see `kept`); 0 for
+    /// a pass that starts from nothing. A solved
     /// list, grid or page layout counts as this pass's own once the pass
     /// has solved or looked it up: what reads "the layout as solved here"
     /// (`lay_out_held`, `absolute_content_size`) goes by that, so it finds
@@ -693,7 +703,13 @@ impl LayoutScratch {
         if self.solved_tables.capacity() > MAX_SOLVED {
             self.solved_tables.shrink_to(8);
         }
-        self.seed = None;
+        self.kept_boxes.clear();
+        if self.kept_boxes.capacity() > CAP * 2 {
+            self.kept_boxes.shrink_to(CAP);
+        }
+        self.keeping = false;
+        self.seen.clear();
+        self.outside.clear();
         self.pass = 0;
         self.grid_occupancy.clear();
         if self.grid_occupancy.capacity() > 4096 {
@@ -784,25 +800,33 @@ fn read_pass<R: std::fmt::Debug>(ctx: &WorldRef, id: &str, f: impl Fn(&mut Layou
 }
 
 /// `read_pass` without counting as a layout of the engine's. The pass goes
-/// on from what the passes before it found in this same world (see
-/// `AbsoluteBoxes`) and leaves what it finds for the next.
+/// on from what the passes before it found in the same tree and leaves
+/// what it finds for the next (see `kept`).
 fn quiet_read_pass<R: std::fmt::Debug>(
     ctx: &WorldRef,
     id: &str,
     f: impl Fn(&mut LayoutScratch) -> R,
 ) -> R {
-    let rooted = gui_tree_is_rooted(ctx, id);
     let mode = layout_cache_mode();
-    let run = |kept: bool| {
+    let tree = if mode == LayoutCache::Off { None } else { kept::tree_of(ctx, id) };
+    let rooted = match &tree {
+        Some(tree) => {
+            if mode == LayoutCache::Check && tree.rooted != gui_tree_is_rooted(ctx, id) {
+                let rooted = tree.rooted;
+                cache_differs(ctx, id, &format!("rooted {rooted}"), &format!("rooted {}", !rooted));
+            }
+            tree.rooted
+        }
+        None => gui_tree_is_rooted(ctx, id),
+    };
+    let run = |tree: Option<&kept::Tree>| {
         let pass = |scratch: &mut LayoutScratch| {
-            let state = kept.then(|| WorldState::of(ctx));
-            if let Some(state) = &state {
-                resume_kept(scratch, state, rooted);
+            if let Some(tree) = tree {
+                kept::resume(scratch, tree);
             }
             let out = f(scratch);
-            scratch.seed = None;
-            if let Some(state) = state {
-                keep_pass(scratch, state, rooted);
+            if let Some(tree) = tree {
+                kept::keep(scratch, tree);
             }
             out
         };
@@ -812,10 +836,10 @@ fn quiet_read_pass<R: std::fmt::Debug>(
             with_unrooted_scratch(pass)
         }
     };
-    let out = run(mode != LayoutCache::Off);
+    let out = run(tree.as_ref());
     if mode == LayoutCache::Check {
         // The same pass from nothing has to find the same.
-        let fresh = run(false);
+        let fresh = run(None);
         // Maps print in no order of their own: compare the lines sorted.
         let lines = |value: &R| {
             let mut lines: Vec<String> = format!("{value:#?}").lines().map(str::to_owned).collect();
@@ -839,9 +863,10 @@ fn cache_differs(ctx: &WorldRef, id: &str, kept: &str, fresh: &str) {
     eprintln!("{message}");
 }
 
-/// How script reads use what earlier layout passes found (see
-/// `AbsoluteBoxes`): `ROVE_GUI_LAYOUT_CACHE=0` lays every read out from
-/// nothing, and `=check` does both and reports any difference on stderr.
+/// How script reads use what earlier layout passes found (see `kept`):
+/// `ROVE_GUI_LAYOUT_CACHE=0` lays every read out from nothing, `=check`
+/// does both and reports any difference on stderr, and `=stats` reports
+/// every 300 frames what was kept and what was dropped.
 #[derive(Clone, Copy, PartialEq)]
 enum LayoutCache {
     On,
@@ -869,6 +894,12 @@ pub(super) fn checking_layout_cache<R>(f: impl FnOnce() -> R) -> (R, Vec<String>
     (out, CACHE_DIFFERENCES.with(|all| std::mem::take(&mut *all.borrow_mut())))
 }
 
+/// How many trees keep something of their layout, and how many boxes.
+#[cfg(test)]
+pub(super) fn kept_layout_counts() -> (usize, usize) {
+    kept::counts()
+}
+
 fn layout_cache_mode() -> LayoutCache {
     #[cfg(test)]
     if let Some(mode) = CACHE_MODE_IN_TEST.with(Cell::get) {
@@ -882,110 +913,20 @@ fn layout_cache_mode() -> LayoutCache {
     })
 }
 
-/// What a layout result depends on that is not in the pass itself.
-struct WorldState {
-    world: usize,
-    epoch: u64,
-    display: Json,
-}
-
-impl WorldState {
-    fn of(ctx: &WorldRef) -> Self {
-        let world = ctx.borrow();
-        WorldState {
-            world: Rc::as_ptr(ctx) as usize,
-            epoch: world.nodes.epoch(),
-            display: world.snapshot.get("display").cloned().unwrap_or(Json::Null),
-        }
-    }
-}
-
-/// The box an earlier pass in the world and epoch `seed` found for `id`.
-fn kept_box(seed: (usize, u64), id: &str) -> Option<Box2> {
-    ABSOLUTE_BOXES.with(|cell| {
-        let cache = cell.try_borrow().ok()?;
-        let kept = cache.as_ref().filter(|kept| (kept.world, kept.epoch) == seed)?;
-        kept.boxes.get(id).copied()
-    })
-}
-
-thread_local! {
-    static LAST_PASS: Cell<u64> = const { Cell::new(0) };
-}
-
-/// Drops what layout passes left for later ones (see `AbsoluteBoxes`):
-/// something layout reads changed that is no change to an instance.
+/// Drops what layout passes left for later ones (see `kept`): something
+/// layout reads changed that is no change to an instance.
 pub(super) fn forget_kept_layout() {
-    ABSOLUTE_BOXES.with(|cell| {
-        if let Ok(mut cache) = cell.try_borrow_mut() {
-            *cache = None;
-        }
-    });
+    kept::forget();
 }
 
-/// Hands `scratch` what the passes before it worked out in this world.
-fn resume_kept(scratch: &mut LayoutScratch, state: &WorldState, rooted: bool) {
-    scratch.pass = LAST_PASS.with(|last| {
-        last.set(last.get() + 1);
-        last.get()
-    });
-    ABSOLUTE_BOXES.with(|cell| {
-        let Ok(mut cache) = cell.try_borrow_mut() else { return };
-        let Some(kept) = cache.as_mut().filter(|kept| kept.is(state)) else { return };
-        let memo = std::mem::take(&mut kept.memo[usize::from(!rooted)]);
-        scratch.auto_memo = memo.auto_memo;
-        scratch.canvas_memo = memo.canvas_memo;
-        scratch.solved_lists = memo.solved_lists;
-        scratch.solved_grids = memo.solved_grids;
-        scratch.solved_pages = memo.solved_pages;
-        scratch.solved_tables = memo.solved_tables;
-        scratch.seed = Some((state.world, state.epoch));
-    });
+/// Drops what layout passes left for the tree `id` is in.
+pub(super) fn forget_kept_tree(ctx: &WorldRef, id: &str) {
+    kept::forget_tree(ctx, id);
 }
 
-/// Keeps what the pass in `scratch` found for the passes after it, unless
-/// it rests on a guess (see `LayoutScratch::used_provisional`).
-fn keep_pass(scratch: &mut LayoutScratch, state: WorldState, rooted: bool) {
-    if scratch.used_provisional {
-        return;
-    }
-    let boxes = std::mem::take(&mut scratch.boxes);
-    let mut memo = PassMemo::default();
-    if scratch.auto_memo.len() <= 16_384 && scratch.canvas_memo.len() <= 4096 {
-        memo = PassMemo {
-            auto_memo: std::mem::take(&mut scratch.auto_memo),
-            canvas_memo: std::mem::take(&mut scratch.canvas_memo),
-            solved_lists: std::mem::take(&mut scratch.solved_lists),
-            solved_grids: std::mem::take(&mut scratch.solved_grids),
-            solved_pages: std::mem::take(&mut scratch.solved_pages),
-            solved_tables: std::mem::take(&mut scratch.solved_tables),
-        };
-    }
-    ABSOLUTE_BOXES.with(|cell| {
-        let Ok(mut cache) = cell.try_borrow_mut() else { return };
-        let slot = usize::from(!rooted);
-        match cache.as_mut().filter(|kept| kept.is(&state)) {
-            Some(kept) => {
-                if kept.boxes.len() + boxes.len() <= 16_384 {
-                    kept.boxes.extend(boxes);
-                } else {
-                    kept.boxes = boxes;
-                }
-                kept.memo[slot] = memo;
-            }
-            None => {
-                let mut kept = AbsoluteBoxes {
-                    world: state.world,
-                    epoch: state.epoch,
-                    display: state.display,
-                    boxes,
-                    memo: Default::default(),
-                };
-                kept.memo[slot] = memo;
-                *cache = Some(kept);
-            }
-        }
-    });
+/// A frame went by (see `kept::frame`).
+pub(super) fn kept_layout_frame(ctx: &WorldRef) {
+    kept::frame(ctx);
 }
 
 /// `id` hangs off the DataModel: its ancestors end at `game`, not at an
@@ -1981,6 +1922,9 @@ fn ensure_gui_props(
         let world = ctx.borrow();
         read_gui_object_props(&world, id)
     };
+    if scratch.keeping {
+        scratch.seen.push(Arc::clone(shared_id));
+    }
     scratch.props.insert(Arc::clone(shared_id), p);
     p
 }
@@ -2005,8 +1949,14 @@ fn ensure_modifiers(ctx: &WorldRef, id: &str, shared_id: &Arc<str>, scratch: &mu
     };
     let mut mods = NodeModifiers::default();
     let start = scratch.gui_children_arena.len() as u32;
+    if scratch.keeping {
+        scratch.seen.push(Arc::clone(shared_id));
+    }
     for child in raw_children {
         let child_shared = shared_id_for(ctx, &child);
+        if scratch.keeping && kept::is_read_of(&ctx.borrow(), &child) {
+            scratch.seen.push(Arc::clone(&child_shared));
+        }
         let child_cls_opt = {
             let world = ctx.borrow();
             world.nodes.class_name(&child).map(|s| match s {
@@ -2969,11 +2919,12 @@ fn box_for_scratch(
     } else if let Some(b) = scratch.boxes.get(id) {
         return Ok(*b);
     } else if depth > 0 {
-        // A container an earlier pass laid out in this same world: the box
-        // it found then (see `AbsoluteBoxes`). The object a pass is for
-        // (depth 0) is laid out again, for what else that works out.
-        if let Some(b) = scratch.seed.and_then(|seed| kept_box(seed, id)) {
-            scratch.boxes.insert(shared_id_for(ctx, id), b);
+        // A container an earlier pass laid out in this tree: the box it
+        // found then (see `kept`). The object a pass is for (depth 0) is
+        // laid out again, for what else that works out.
+        if let Some((shared, b)) = scratch.kept_boxes.get_key_value(id) {
+            let (shared, b) = (Arc::clone(shared), *b);
+            scratch.boxes.insert(shared, b);
             return Ok(b);
         }
     }
@@ -3011,6 +2962,9 @@ fn box_for_scratch(
     if let Some(map) = override_boxes {
         map.insert(shared_id, b);
     } else {
+        if scratch.keeping {
+            scratch.seen.push(Arc::clone(&shared_id));
+        }
         scratch.boxes.insert(shared_id, b);
     }
     Ok(b)
@@ -3092,6 +3046,11 @@ fn compute_box_uncached(
         // A point supplied directly to a non-screen layer is in its own
         // canvas, not in the screen-space stack used for player input.
         let [w, h] = surface_canvas_size(ctx, id);
+        if scratch.keeping {
+            if let Some(part) = surface_part(ctx, id) {
+                scratch.outside.push(shared_id_for(ctx, &part));
+            }
+        }
         b = Box2 { w, h, scale: 1., attached: w > 0. && h > 0., ..Box2::default() };
     } else if class_is(ctx, id, "BillboardGui") {
         let [w,h] = udim2(&world::get_property(ctx, id, "Size").unwrap_or(Json::Null)).map(|(x, y)| {
@@ -6597,7 +6556,7 @@ pub(super) fn set_topbar_chat_icon(lua: &mlua::Lua, ctx: &WorldRef, shown: bool)
         world.topbar_chat_icon = shown;
         world.services.get("GuiService").cloned()
     };
-    ABSOLUTE_BOXES.with(|cell| *cell.borrow_mut() = None);
+    forget_kept_layout();
     if let Some(id) = gui_service {
         world::emit_property_changed_direct(lua, ctx, &id, "TopbarInset")?;
     }
@@ -7138,7 +7097,7 @@ fn run_custom_sort(lua: &mlua::Lua, ctx: &WorldRef, id: &str) -> mlua::Result<()
     }
     ctx.borrow().gui_memory.keep_custom_order(shared_id_for(ctx, id), order);
     // No property changed, so nothing else drops the boxes read before.
-    ABSOLUTE_BOXES.with(|cell| *cell.borrow_mut() = None);
+    forget_kept_tree(ctx, id);
     Ok(())
 }
 fn is_descendant(ctx: &WorldRef, id: &str, ancestor: &str) -> bool {
@@ -8257,72 +8216,30 @@ fn display(ctx: &WorldRef) -> Json {
         }),
     }
 }
-/// Boxes of the last layout passes, valid while nothing in the world has
-/// changed (same world, mutation epoch and display). Scripts read
-/// AbsoluteSize of many siblings in a row; each read used to lay out the
-/// shared parent's list again (Adopt Me's loader spent a third of its time
-/// there).
-///
-/// With the boxes go the answers the passes worked out on the way (each
-/// AutomaticSize measurement, each solved list, grid, page and table, each
-/// canvas), for trees in the DataModel and for those outside it: without
-/// them every read of a list item measured all its siblings again, and a
-/// sweep over 1700 objects in self-sizing rows took over ten seconds.
-struct AbsoluteBoxes {
-    world: usize,
-    epoch: u64,
-    display: Json,
-    boxes: HashMap<Arc<str>, Box2>,
-    memo: [PassMemo; 2],
-}
-
-impl AbsoluteBoxes {
-    fn is(&self, state: &WorldState) -> bool {
-        self.world == state.world && self.epoch == state.epoch && self.display == state.display
-    }
-}
-
-/// What layout passes work out on the way to their boxes (the fields of
-/// `LayoutScratch` by these names).
-#[derive(Default)]
-struct PassMemo {
-    auto_memo: HashMap<(Arc<str>, [u64; 21]), Box2>,
-    canvas_memo: HashMap<(Arc<str>, [u64; 7]), [f64; 4]>,
-    solved_lists: Vec<SolvedListEntry>,
-    solved_grids: Vec<SolvedGridEntry>,
-    solved_pages: Vec<SolvedPageEntry>,
-    solved_tables: Vec<SolvedTableEntry>,
-}
-
-thread_local! {
-    static ABSOLUTE_BOXES: RefCell<Option<AbsoluteBoxes>> = const { RefCell::new(None) };
-}
-
 fn absolute_box(ctx: &WorldRef, id: &str) -> Box2 {
     // Layout can be unresolvable before a ScreenGui is parented (the engine
     // reports zero rather than throwing), so fall back to an empty box.
-    let (disp, epoch, display) = {
-        let world = ctx.borrow();
-        let display = world.snapshot.get("display").cloned().unwrap_or(Json::Null);
-        (DisplayInfo::from_world(&world), world.nodes.epoch(), display)
-    };
-    let world_key = Rc::as_ptr(ctx) as usize;
+    let disp = DisplayInfo::from_world(&ctx.borrow());
     let mode = layout_cache_mode();
-    // The box an earlier pass left for this object, whichever object that
-    // pass was for.
-    let cached = (mode != LayoutCache::Off)
-        .then(|| {
-            ABSOLUTE_BOXES.with(|cell| {
-                let cache = cell.borrow();
-                cache
-                    .as_ref()
-                    .filter(|c| c.world == world_key && c.epoch == epoch && c.display == display)
-                    .and_then(|c| c.boxes.get(id).copied())
-            })
-        })
-        .flatten();
+    // A read makes the engine finish its pending layout first, whether or
+    // not the box asked for is already known here.
+    layout_memory::pass(ctx, false);
+    // What an earlier pass left for this object, whichever object that pass
+    // was for (see `kept`): scripts read AbsoluteSize of many siblings in a
+    // row, and each read used to lay out the shared parent's list again
+    // (Adopt Me's loader spent a third of its time there).
+    let left = if mode == LayoutCache::Off { None } else { kept::box_of(ctx, id) };
+    let cached = left.and_then(|(_, b)| b);
     let size = disp.size;
-    let rooted = gui_tree_is_rooted(ctx, id);
+    let rooted = match left {
+        Some((rooted, _)) => {
+            if mode == LayoutCache::Check && rooted != gui_tree_is_rooted(ctx, id) {
+                cache_differs(ctx, id, &format!("rooted {rooted}"), &format!("rooted {}", !rooted));
+            }
+            rooted
+        }
+        None => gui_tree_is_rooted(ctx, id),
+    };
     if !rooted {
         // A ScreenGui that left the DataModel reads its box on screen still.
         if let Some([x, y, w, h]) = left_layer_box(ctx, id) {
@@ -8335,7 +8252,8 @@ fn absolute_box(ctx: &WorldRef, id: &str) -> Box2 {
     let computed = match cached {
         Some(b) if mode == LayoutCache::On => Ok(b),
         _ => {
-            let computed = read_pass(ctx, id, |scratch| box_for_scratch(ctx, id, disp, scratch, None, 0));
+            let computed =
+                quiet_read_pass(ctx, id, |scratch| box_for_scratch(ctx, id, disp, scratch, None, 0));
             // `LayoutCache::Check`: the box left for it is the one a pass
             // for it finds.
             if let (Some(left), Ok(found)) = (cached, &computed) {
@@ -8455,17 +8373,19 @@ fn set_pixels_per_stud(
 /// is set (none when that is not a BasePart: a Model Adornee on a part reads
 /// 800x600), else its parent when that is a BasePart.
 fn surface_part_size(ctx: &WorldRef, id: &str) -> Option<[f64; 3]> {
-    let adornee = world::get_property(ctx, id, "Adornee")
-        .ok()
-        .and_then(|v| v.get("$ref").and_then(Json::as_str).map(str::to_owned));
-    let part = match adornee {
-        Some(part) => Some(part).filter(|part| world::is_a(ctx, part, "BasePart")),
-        None => parent(ctx, id).filter(|p| world::is_a(ctx, p, "BasePart")),
-    }?;
+    let part = surface_part(ctx, id).filter(|part| world::is_a(ctx, part, "BasePart"))?;
     let size = world::get_property(ctx, &part, "Size").ok()?;
     let a = size.get("$vector3")?.as_array()?;
     let [x, y, z] = [a.first()?.as_f64()?, a.get(1)?.as_f64()?, a.get(2)?.as_f64()?];
     [x, y, z].iter().all(|v| v.is_finite()).then_some([x, y, z])
+}
+/// Where a SurfaceGui or AdGui looks for its part: its Adornee when one is
+/// set, else its parent.
+fn surface_part(ctx: &WorldRef, id: &str) -> Option<String> {
+    world::get_property(ctx, id, "Adornee")
+        .ok()
+        .and_then(|v| v.get("$ref").and_then(Json::as_str).map(str::to_owned))
+        .or_else(|| parent(ctx, id))
 }
 pub(super) fn query_size(ctx: &WorldRef, id: &str) -> Option<[f64; 2]> {
     if !world::is_a(ctx, id, "GuiBase2d") {

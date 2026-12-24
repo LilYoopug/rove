@@ -17,8 +17,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-/// What the probe `source` writes here, by case.
-fn replay(source: &str) -> BTreeMap<String, String> {
+/// A world with the services a probe uses, a 1000x600 window whose topbar
+/// takes 58 px, and a Luau state bound to it.
+fn stage() -> (Rc<RefCell<World>>, Lua, Rc<RefCell<scheduler::Scheduler>>) {
     let snapshot = json!({
         "version": 1,
         "sequence": 1,
@@ -47,6 +48,17 @@ fn replay(source: &str) -> BTreeMap<String, String> {
     let sched = Rc::new(RefCell::new(scheduler::Scheduler::new()));
     scheduler::install(&lua, &sched).unwrap();
     crate::rust_host::install_bindings(&lua, &world).unwrap();
+    (world, lua, sched)
+}
+
+/// What the probe `source` writes here, by case.
+fn replay(source: &str) -> BTreeMap<String, String> {
+    replay_for(source, 200, Duration::from_millis(5))
+}
+
+/// `replay` through at most `frames` frames, `pause` apart.
+fn replay_for(source: &str, frames: usize, pause: Duration) -> BTreeMap<String, String> {
+    let (world, lua, sched) = stage();
     // The probe rewrites its whole output after each case.
     let written = Rc::new(RefCell::new(String::new()));
     let sink = Rc::clone(&written);
@@ -62,12 +74,13 @@ fn replay(source: &str) -> BTreeMap<String, String> {
     let spawn: mlua::Function = lua.load("return task.spawn").eval().unwrap();
     spawn.call::<()>(chunk).unwrap();
     // Frames go by while a probe waits: the engine lays out in each.
-    for _ in 0..200 {
+    for _ in 0..frames {
         if written.borrow().lines().last() == Some("DONE") {
             break;
         }
-        std::thread::sleep(Duration::from_millis(5));
+        std::thread::sleep(pause);
         layout_memory::pass(&world, true);
+        super::gui::kept_layout_frame(&world);
         let report = scheduler::step(&lua, &sched, Instant::now(), Duration::from_millis(100));
         assert!(report.errors.is_empty(), "{:?}", report.errors);
     }
@@ -335,7 +348,7 @@ fn gui17_automatic_size_limits_and_padding() {
 }
 
 /// Every probe again with each read laid out twice: from what the reads
-/// before it left (see `gui::AbsoluteBoxes`) and from nothing. The two have
+/// before it left (see `gui::kept`) and from nothing. The two have
 /// to read the same everywhere.
 #[test]
 fn reads_that_go_on_from_earlier_ones_read_as_from_nothing() {
@@ -499,4 +512,176 @@ writefile("sweep.txt", table.concat(out, "\n") .. "\nDONE")
     assert_eq!(read["hiddenRowFirst"], read["hidden"]);
     assert_eq!(read["hiddenPaddedRowFirst"], read["hiddenPadded"]);
     assert_eq!(read["offScreenPlain"], "200 200 200 200 200");
+}
+
+/// GUI trees of every kind (on screen, kept in storage in Folders, with no
+/// parent, in a Model, on parts) read whole after each of some 110 changes:
+/// to what layout reads of them, to where they are, to what is above them,
+/// and to things layout does not read at all. Each read goes on from what
+/// the reads before it kept for its tree (see `gui::kept`) and has to find
+/// what a layout from nothing finds.
+#[test]
+fn layout_kept_by_tree_reads_as_from_nothing_after_every_kind_of_change() {
+    let source = include_str!("../../../tests/fixtures/gui-layout/kept-stress.luau");
+    let run = || replay_for(source, 20_000, Duration::ZERO);
+    let (checked, differences) = super::gui::checking_layout_cache(run);
+    assert!(differences.is_empty(), "{} reads differ\n{}", differences.len(), differences.join("\n"));
+    assert!(checked.len() > 130, "{} steps", checked.len());
+    assert!(checked.keys().all(|case| !case.starts_with('e')), "a change failed: {checked:?}");
+    // Read straight from what is kept (a box an earlier pass left is
+    // handed out with no pass at all), against those checked reads.
+    let kept = run();
+    for (case, reading) in &checked {
+        assert_eq!(kept.get(case), Some(reading), "{case}");
+    }
+    assert_eq!(kept.len(), checked.len());
+}
+
+/// A UISizeConstraint is made with an infinite MaxSize, and a script limits
+/// one axis alone with `Vector2.new(math.huge, 180)`: that is a limit like
+/// any other, not a number layout cannot use. The tree is not followed frame
+/// by frame as one holding a NaN is, and keeps its layout.
+#[test]
+fn an_infinite_max_size_is_a_limit_and_no_bad_number() {
+    let (world, lua, _sched) = stage();
+    lua.load(
+        r#"
+        local sg = Instance.new("ScreenGui"); sg.Parent = game:GetService("CoreGui")
+        frame = Instance.new("Frame"); frame.Size = UDim2.new(0, 400, 0, 300); frame.Parent = sg
+        limit = Instance.new("UISizeConstraint"); limit.Parent = frame
+        child = Instance.new("Frame"); child.Size = UDim2.new(0.5, 0, 0.5, 0); child.Parent = frame
+        function sizes() return frame.AbsoluteSize.X * 1000 + frame.AbsoluteSize.Y + child.AbsoluteSize.Y / 1000 end
+        "#,
+    )
+    .exec()
+    .unwrap();
+    let read = || -> f64 { lua.load("return sizes()").eval().unwrap() };
+    let frames = || {
+        for _ in 0..3 {
+            layout_memory::pass(&world, true);
+            super::gui::kept_layout_frame(&world);
+        }
+    };
+    for (max_size, expected) in [
+        ("Vector2.new(math.huge, 180)", 400. * 1000. + 180. + 90. / 1000.),
+        ("Vector2.new(math.huge, math.huge)", 400. * 1000. + 300. + 150. / 1000.),
+        ("Vector2.new(250, math.huge)", 250. * 1000. + 300. + 150. / 1000.),
+    ] {
+        lua.load(format!("limit.MaxSize = {max_size}")).exec().unwrap();
+        assert_eq!(read(), expected, "{max_size}");
+        let kept = super::gui::kept_layout_counts();
+        assert_eq!(kept.0, 1, "{max_size}");
+        frames();
+        assert_eq!(super::gui::kept_layout_counts(), kept, "{max_size}: frames leave its layout kept");
+        assert_eq!(read(), expected, "{max_size}");
+    }
+    // A NaN there is a bad number still: the tree is followed at each frame.
+    lua.load("limit.MaxSize = Vector2.new(0/0, 180)").exec().unwrap();
+    let _ = read();
+    assert_eq!(super::gui::kept_layout_counts().0, 1);
+    frames();
+    assert_eq!(super::gui::kept_layout_counts().0, 0, "a tree with a NaN is laid out again at every frame");
+}
+
+/// What a tree keeps of its layout outlives what layout does not read:
+/// parts moving, resized and renamed, instances made elsewhere, writes to
+/// other trees. A write to one of its own drops that tree's and no other.
+#[test]
+fn a_tree_keeps_its_layout_while_others_and_the_world_change() {
+    let (world, lua, _sched) = stage();
+    lua.load(
+        r#"
+        local core = game:GetService("CoreGui")
+        local function screen(name)
+            local sg = Instance.new("ScreenGui"); sg.Name = name; sg.Parent = core
+            local list = Instance.new("Frame"); list.Size = UDim2.new(0, 200, 0, 0); list.AutomaticSize = Enum.AutomaticSize.Y; list.Parent = sg
+            Instance.new("UIListLayout").Parent = list
+            local rows = {}
+            for i = 1, 8 do
+                local row = Instance.new("TextLabel"); row.Size = UDim2.new(1, 0, 0, 20); row.Text = name .. i; row.Parent = list
+                rows[i] = row
+            end
+            return { gui = sg, list = list, rows = rows }
+        end
+        A, B = screen("A"), screen("B")
+        parts = {}
+        for i = 1, 10 do local p = Instance.new("Part"); p.Anchored = true; p.Parent = workspace; parts[i] = p end
+        function readAll(t)
+            local acc = t.list.AbsoluteSize.Y
+            for _, row in ipairs(t.rows) do acc += row.AbsolutePosition.Y + row.AbsoluteSize.X + row.TextBounds.X end
+            return acc
+        end
+        "#,
+    )
+    .exec()
+    .unwrap();
+    let read = |what: &str| -> f64 { lua.load(format!("return readAll({what})")).eval().unwrap() };
+    let exec = |code: &str| lua.load(code).exec().unwrap();
+    let (a, b) = (read("A"), read("B"));
+    let full = super::gui::kept_layout_counts();
+    assert_eq!(full.0, 2, "both trees kept: {full:?}");
+    assert!(full.1 >= 18, "{full:?}");
+
+    // What layout does not read, with frames going by.
+    exec(
+        r#"for i, p in ipairs(parts) do p.CFrame = CFrame.new(i, 5, 0); p.Size = Vector3.new(2, 3, 4); p.Name = "moved"; p.Color = Color3.new(1, 0, 0) end
+        for i = 1, 5 do Instance.new("Folder").Parent = game:GetService("ReplicatedStorage") end
+        workspace.Gravity = 50"#,
+    );
+    for _ in 0..3 {
+        layout_memory::pass(&world, true);
+        super::gui::kept_layout_frame(&world);
+    }
+    assert_eq!(read("A"), a);
+    assert_eq!(super::gui::kept_layout_counts(), full, "nothing layout reads changed");
+
+    // Its own colours and transparencies, as a fade writes them.
+    exec(
+        r#"for _, row in ipairs(A.rows) do
+            row.BackgroundColor3 = Color3.new(0, 1, 0); row.BackgroundTransparency = 0.5; row.BorderColor3 = Color3.new(1, 0, 1)
+            row.TextColor3 = Color3.new(1, 1, 0); row.TextTransparency = 0.25
+            row.TextStrokeColor3 = Color3.new(0, 0, 1); row.TextStrokeTransparency = 0.5
+        end
+        A.list.BackgroundTransparency = 1"#,
+    );
+    assert_eq!(read("A"), a);
+    assert_eq!(super::gui::kept_layout_counts(), full, "a colour is nothing layout reads");
+    let faded: f64 = lua
+        .load("return A.rows[2].BackgroundTransparency + A.rows[2].TextTransparency + A.rows[2].TextColor3.R")
+        .eval()
+        .unwrap();
+    assert_eq!(faded, 1.75);
+    // A colour and a size in one go is a size all the same, whichever came
+    // first.
+    exec("A.rows[1].BackgroundTransparency = 0.25; A.rows[1].Size = UDim2.new(1, 0, 0, 30)");
+    assert_eq!(read("A"), a + 10. * 8.);
+    exec("A.rows[1].Size = UDim2.new(1, 0, 0, 20); A.rows[1].BackgroundTransparency = 0.75");
+    assert_eq!(read("A"), a);
+
+    // A write in B: B's goes, A's stays.
+    exec("B.rows[3].Size = UDim2.new(1, 0, 0, 44)");
+    assert_eq!(read("A"), a);
+    let after = super::gui::kept_layout_counts();
+    assert_eq!(after.0, 1, "{after:?}");
+    assert_eq!(read("B"), b + 24. * 6.);
+    assert_eq!(super::gui::kept_layout_counts().0, 2);
+
+    // An instance arriving in A, one leaving it, and one of its own destroyed.
+    exec("extra = Instance.new('Frame'); extra.Size = UDim2.new(1, 0, 0, 10); extra.LayoutOrder = -1; extra.Parent = A.list");
+    assert_eq!(read("B"), b + 24. * 6.);
+    assert_eq!(super::gui::kept_layout_counts().0, 1, "A dropped for what came into it");
+    assert_eq!(read("A"), a + 10. * 9.);
+    exec("extra.Parent = nil");
+    assert_eq!(read("A"), a);
+    exec("A.rows[8]:Destroy(); A.rows[8] = nil");
+    assert_eq!(read("B"), b + 24. * 6.);
+    assert_eq!(super::gui::kept_layout_counts().0, 1, "A dropped for what was destroyed in it");
+
+    // A moves off the screen and back: what is above it changed.
+    let seven = read("A");
+    exec("A.gui.Parent = game:GetService('ReplicatedStorage')");
+    let stored = read("A");
+    exec("A.gui.Parent = game:GetService('CoreGui')");
+    assert_eq!(read("A"), seven);
+    assert_ne!(stored, 0.);
 }
