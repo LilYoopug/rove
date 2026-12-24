@@ -666,6 +666,10 @@ struct QuietMemo {
     local_player: Option<String>,
     /// `Player.Character` when read, and the root found in it.
     character: Option<String>,
+    /// The player holds no `Character` value, so it is the Workspace model
+    /// named like the player (see `world::character_named_for`): a model that
+    /// arrives with that name edits nothing watched, so read it again.
+    character_by_name: bool,
     root: Option<(String, String, String)>,
     /// The joint graph's mark and the root's assembly when read.
     assembly: Option<((u64, usize), Option<Vec<String>>)>,
@@ -709,6 +713,11 @@ fn still_quiet(lua: &Lua, ctx: &WorldRef) -> bool {
             return false;
         }
     }
+    if memo.character_by_name
+        && memo.local_player.as_deref().and_then(|player| reference(ctx, player, "Character")) != memo.character
+    {
+        return false;
+    }
     if let (Some((_, _, root)), Some((mark, members))) = (&memo.root, &mut memo.assembly) {
         let now = crate::rust_host::joint_graph::Graph::topology_mark(ctx);
         if now != *mark {
@@ -736,26 +745,34 @@ fn remember_quiet(
     mut watched: HashSet<String>,
 ) {
     let local_player = ctx.borrow().snapshot.get("local_player").and_then(Json::as_str).map(str::to_owned);
-    let reference = |id: &str, key: &str| {
-        property(ctx, id, key).ok().and_then(|v| v["$ref"].as_str().map(str::to_owned))
-    };
-    let character = local_player.as_deref().and_then(|player| reference(player, "Character"));
+    let character = local_player.as_deref().and_then(|player| reference(ctx, player, "Character"));
+    // Nothing held for it, set or received: the value may be derived.
+    let character_by_name = local_player.as_deref().is_some_and(|player| {
+        matches!(world::stored_parts(&ctx.borrow(), player, "Character"), (None, None))
+    });
     watched.extend(local_player.clone());
     if let Some(character) = &character {
         let children = world::children(ctx, character);
         for child in &children {
             if world::is_a(ctx, child, "Humanoid") {
-                watched.extend(reference(child, "RootPart"));
+                watched.extend(reference(ctx, child, "RootPart"));
             }
         }
-        watched.extend(reference(character, "PrimaryPart"));
+        watched.extend(reference(ctx, character, "PrimaryPart"));
         watched.extend(children);
         watched.insert(character.clone());
     }
     let world = ctx.borrow().uid;
     if let Some(quiet) = lua.app_data_ref::<QuietMovers>() {
-        *quiet.0.borrow_mut() = Some(QuietMemo { world, cursor, local_player, character, root, assembly, watched });
+        *quiet.0.borrow_mut() = Some(QuietMemo {
+            world, cursor, local_player, character, character_by_name, root, assembly, watched,
+        });
     }
+}
+
+/// The instance a reference property of `id` names.
+fn reference(ctx: &WorldRef, id: &str, key: &str) -> Option<String> {
+    property(ctx, id, key).ok().and_then(|v| v["$ref"].as_str().map(str::to_owned))
 }
 
 pub(super) fn sync_movers(lua: &Lua, ctx: &WorldRef, strict_queue: bool) -> mlua::Result<()> {
@@ -795,10 +812,12 @@ pub(super) fn sync_movers(lua: &Lua, ctx: &WorldRef, strict_queue: bool) -> mlua
     };
 
     let assembly = CharacterAssembly { ctx, root: &root, members: Default::default(), mass: Default::default() };
-    // No mover drives the assembly: each reader below would find none.
+    // No mover drives the assembly: each reader below would find none. While
+    // one was reported (a seated character's vehicle, say) the readers run as
+    // they are: searching first would only repeat their walk over the movers.
     let mut watched = HashSet::new();
     let topology = crate::rust_host::joint_graph::Graph::topology_mark(ctx);
-    let quiet = !any_mover_on(ctx, &assembly, &mut watched);
+    let quiet = !reported && !any_mover_on(ctx, &assembly, &mut watched);
     let (desired, lift, yaw) = if quiet {
         (None, 0., None)
     } else {

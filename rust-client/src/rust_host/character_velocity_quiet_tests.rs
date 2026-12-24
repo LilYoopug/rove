@@ -6,12 +6,16 @@ use crate::rust_host::world::World;
 use serde_json::json;
 
 fn runtime() -> (Lua, WorldRef) {
+    runtime_with(json!({"Character":{"$ref":"char"}}))
+}
+
+fn runtime_with(player: Json) -> (Lua, WorldRef) {
     let snapshot = json!({"version":1,"sequence":10,"local_player":"player",
     "services":{"Workspace":"ws","Players":"players"},"nodes":[
         {"id":"game","class_name":"DataModel","name":"game","parent":null,"properties":{}},
         {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game","properties":{"Gravity":196.2}},
         {"id":"players","class_name":"Players","name":"Players","parent":"game","properties":{}},
-        {"id":"player","class_name":"Player","name":"LocalPlayer","parent":"players","properties":{"Character":{"$ref":"char"}}},
+        {"id":"player","class_name":"Player","name":"LocalPlayer","parent":"players","properties":player},
         {"id":"char","class_name":"Model","name":"Character","parent":"ws","properties":{}},
         {"id":"hum","class_name":"Humanoid","name":"Humanoid","parent":"char","properties":{"Health":100,"MaxHealth":100}}
     ]});
@@ -148,4 +152,59 @@ fn kept_answer_follows_the_players_character() {
         game:GetService("Players").LocalPlayer.Character = other
     "#);
     assert!(reported > 0);
+}
+
+#[test]
+fn kept_answer_follows_a_character_found_by_name() {
+    // A capture that holds no Player.Character: the character is the
+    // Workspace model named like the player (world::character_named_for), so
+    // a model that arrives with that name brings its driven root along
+    // without any edit of the player or of a kept character.
+    let (lua, world) = runtime_with(json!({}));
+    assert_eq!(step(&lua, &world, r#"
+        far = Instance.new("Part", workspace)
+        Instance.new("BodyGyro", far)
+        Instance.new("Part", workspace).Name = "debris"
+    "#), 0);
+    let reported = step(&lua, &world, r#"
+        local model = Instance.new("Model")
+        model.Name = "LocalPlayer"
+        local hrp = Instance.new("Part")
+        hrp.Name = "HumanoidRootPart"
+        hrp.Parent = model
+        Instance.new("Humanoid", model)
+        local push = Instance.new("BodyVelocity", hrp)
+        push.Velocity = Vector3.new(0, 0, 9)
+        model.Parent = workspace
+    "#);
+    assert!(reported > 0);
+    // Gone again, then back: each arrival is seen from a kept answer.
+    step(&lua, &world, "workspace.LocalPlayer:Destroy()");
+    assert_eq!(step(&lua, &world, "workspace.debris.Name = 'rubble'"), 0);
+    assert!(step(&lua, &world, r#"
+        local again = Instance.new("Model")
+        again.Name = "LocalPlayer"
+        local hrp = Instance.new("Part")
+        hrp.Name = "HumanoidRootPart"
+        hrp.Parent = again
+        Instance.new("BodyVelocity", hrp).Velocity = Vector3.new(4, 0, 0)
+        again.Parent = workspace
+    "#) > 0);
+}
+
+#[test]
+fn a_reported_drive_is_read_without_searching_first() {
+    let (lua, world) = runtime();
+    assert_eq!(step(&lua, &world, SETUP), 0);
+    assert!(step(&lua, &world, "gyro.Parent = root") > 0);
+    // While the gyro drives the character every refresh reads the movers as
+    // before; a search for "any mover here" would only repeat that walk.
+    let before = searches();
+    assert_eq!(step(&lua, &world, "label.Text = 'driven'"), 0);
+    assert_eq!(searches(), before);
+    // Once it stops, the next refresh searches and keeps its answer again.
+    step(&lua, &world, "gyro.Parent = far");
+    let quiet = searches();
+    assert_eq!(step(&lua, &world, "label.Text = 'quiet'"), 0);
+    assert_eq!(searches(), quiet + 1, "only the fresh search ran");
 }
