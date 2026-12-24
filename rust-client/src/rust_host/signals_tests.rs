@@ -1105,6 +1105,7 @@ fn signals_take_tens_of_thousands_of_connections_and_waiters_like_roblox() {
     let signal = signals::signal(&lua, &world, "many", "event").unwrap();
     lua.globals().set("event", signal).unwrap();
     let started = Instant::now();
+    let cpu_started = thread_cpu_time();
     lua.load(
         "hits=0; resumed=0; for i=1,20000 do event:Connect(function() hits+=1 end) end \
          for i=1,20000 do task.spawn(function() event:Wait(); resumed+=1 end) end",
@@ -1117,17 +1118,35 @@ fn signals_take_tens_of_thousands_of_connections_and_waiters_like_roblox() {
     }
     assert_eq!(signals::diagnostics(&lua).unwrap().waiting_coroutines, 20000);
     signals::fire(&lua, &world, "many", "event", MultiValue::new()).unwrap();
-    for _ in 0..50 {
+    // A loaded machine needs more 100 ms ticks for the same work: step until
+    // it is done (the wall clock only stops a run that never finishes).
+    while lua.globals().get::<i64>("resumed").unwrap() < 20000
+        || lua.globals().get::<i64>("hits").unwrap() < 20000
+    {
+        assert!(started.elapsed() < Duration::from_secs(300), "{:?}", started.elapsed());
         let report = tick(&lua, &sched);
         assert!(report.errors.is_empty(), "{:?}", report.errors);
-        if lua.globals().get::<i64>("resumed").unwrap() == 20000
-            && lua.globals().get::<i64>("hits").unwrap() == 20000
-        {
-            break;
-        }
     }
     assert_eq!(lua.globals().get::<i64>("hits").unwrap(), 20000);
     assert_eq!(lua.globals().get::<i64>("resumed").unwrap(), 20000);
     // Quadratic pruning took minutes here; linear work is well under this.
-    assert!(started.elapsed() < Duration::from_secs(20), "{:?}", started.elapsed());
+    // Counted in this thread's CPU time, which other load doesn't inflate.
+    let cpu = thread_cpu_time().saturating_sub(cpu_started);
+    assert!(cpu < Duration::from_secs(20), "{cpu:?}");
+}
+
+/// CPU time the calling thread has used. Elsewhere than unix, the wall clock.
+fn thread_cpu_time() -> Duration {
+    #[cfg(unix)]
+    {
+        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: ts is a writable timespec for the whole call.
+        assert_eq!(unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) }, 0);
+        Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
+    }
+    #[cfg(not(unix))]
+    {
+        static ORIGIN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        ORIGIN.get_or_init(Instant::now).elapsed()
+    }
 }

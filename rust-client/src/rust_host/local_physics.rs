@@ -12698,10 +12698,19 @@ mod tests {
     ) {
         let started = Instant::now();
         for _ in 0..n {
-            let report =
+            let mut report =
                 frame_phases::step(lua, ctx, sched, started, dt, Duration::from_millis(20))
                     .unwrap();
             assert!(report.errors.is_empty(), "frame errors: {:?}", report.errors);
+            // The 20 ms budget is wall-clock time: on a loaded machine it can
+            // end before the frame's queued threads (deferred signal handlers)
+            // ran, which a Roblox frame always runs. Finish them before the
+            // next frame, without stepping physics.
+            while report.ready > 0 {
+                assert!(started.elapsed() < Duration::from_secs(120), "queued threads never finished");
+                report = scheduler::step(lua, sched, Instant::now(), Duration::from_millis(20));
+                assert!(report.errors.is_empty(), "frame errors: {:?}", report.errors);
+            }
         }
     }
 

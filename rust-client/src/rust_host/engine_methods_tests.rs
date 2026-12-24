@@ -19,6 +19,17 @@ fn tick(lua: &mlua::Lua, s: &scheduler::SchedulerRef) {
     assert!(report.errors.is_empty(), "{:?}", report.errors);
 }
 
+/// Steps until a scheduled scenario sets the global `flag`. On a loaded
+/// machine its 5 ms slices end sooner, so it can take more than one step.
+fn finish(lua: &mlua::Lua, s: &scheduler::SchedulerRef, flag: &str) -> Result<()> {
+    let started = Instant::now();
+    while !lua.globals().get::<bool>(flag)? {
+        assert!(started.elapsed() < Duration::from_secs(120), "{flag} was never set");
+        tick(lua, s);
+    }
+    Ok(())
+}
+
 #[test]
 fn vehicle_controls_stay_suspended_until_neutral_after_chat_or_focus_loss() -> Result<()> {
     use crate::rust_host::input;
@@ -1110,8 +1121,7 @@ fn inspect_rig_checks_plugin_context_and_returns_independent_joint_rows() -> Res
         inspected=true
     "#).into_function()?;
     scheduler::enqueue(&lua,scenario,mlua::MultiValue::new())?;
-    tick(&lua,&sched);
-    lua.load("assert(inspected)").exec()
+    finish(&lua, &sched, "inspected")
 }
 
 #[test]
@@ -2112,8 +2122,7 @@ fn workspace_joint_selection_is_atomic_scoped_and_plugin_only() -> Result<()> {
         checkedSelection=true
     "#).into_function()?;
     scheduler::enqueue(&lua, scenario, mlua::MultiValue::new())?;
-    tick(&lua, &sched);
-    lua.load("assert(checkedSelection)").exec()
+    finish(&lua, &sched, "checkedSelection")
 }
 
 #[test]

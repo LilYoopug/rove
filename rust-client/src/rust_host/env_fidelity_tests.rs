@@ -43,6 +43,18 @@ fn setup() -> (Lua, WorldRef, scheduler::SchedulerRef) {
     (lua, ctx, sched)
 }
 
+/// Steps the scheduler until the task sets `__done`. A loaded machine makes
+/// the 5 ms default slice end more often, so this counts no steps; the clock
+/// only guards against a task that never finishes.
+fn finish(lua: &Lua, sched: &scheduler::SchedulerRef) {
+    let started = Instant::now();
+    while !lua.globals().get::<bool>("__done").unwrap() {
+        assert!(started.elapsed() < Duration::from_secs(120), "task did not finish");
+        let report = scheduler::step(lua, sched, Instant::now(), Duration::from_millis(50));
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+    }
+}
+
 /// Runs `source` as a scheduled task (so thread identities apply) to completion.
 fn run(lua: &Lua, sched: &scheduler::SchedulerRef, source: &str) {
     lua.globals().set("__done", false).unwrap();
@@ -50,14 +62,7 @@ fn run(lua: &Lua, sched: &scheduler::SchedulerRef, source: &str) {
     let f = lua.load(&source).into_function().unwrap();
     scheduler::enqueue_with_policy(lua, f, MultiValue::new(), scheduler::TaskPolicy::default())
         .unwrap();
-    for _ in 0..20 {
-        let report = scheduler::step(lua, sched, Instant::now(), Duration::from_millis(50));
-        assert!(report.errors.is_empty(), "{:?}", report.errors);
-        if lua.globals().get::<bool>("__done").unwrap() {
-            return;
-        }
-    }
-    panic!("task did not finish");
+    finish(lua, sched);
 }
 
 #[test]
@@ -1154,14 +1159,7 @@ fn run_as_game_script(lua: &Lua, sched: &scheduler::SchedulerRef, source: &str) 
         .unwrap();
     scheduler::enqueue_with_policy(lua, f, MultiValue::new(), scheduler::TaskPolicy::default())
         .unwrap();
-    for _ in 0..20 {
-        let report = scheduler::step(lua, sched, Instant::now(), Duration::from_millis(50));
-        assert!(report.errors.is_empty(), "{:?}", report.errors);
-        if lua.globals().get::<bool>("__done").unwrap() {
-            return;
-        }
-    }
-    panic!("task did not finish");
+    finish(lua, sched);
 }
 
 #[test]

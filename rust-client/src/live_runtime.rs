@@ -5595,7 +5595,10 @@ mod tests {
         // Walking at 24 studs/s; a game script then turns off its collisions.
         pending.lock().unwrap().push_remote_poses(vec![pose(10.0, 24.0)]);
         assert_eq!(deliver_remote_physics_poses(&mut vm, &pending).unwrap(), 1);
-        successful(&vm.execute_control("workspace.Npc.HumanoidRootPart.CanCollide = false".into(), 100).unwrap()).unwrap();
+        // Each control script is one statement; its budget is wall-clock time,
+        // which a stalled test process (a loaded machine) ran out of at 100 ms.
+        const BUDGET_MS: u32 = 2000;
+        successful(&vm.execute_control("workspace.Npc.HumanoidRootPart.CanCollide = false".into(), BUDGET_MS).unwrap()).unwrap();
         // The next pose comes after a gap (0.3 s here) and must still apply.
         std::thread::sleep(std::time::Duration::from_millis(300));
         pending.lock().unwrap().push_remote_poses(vec![pose(17.2, 24.0)]);
@@ -5603,15 +5606,15 @@ mod tests {
         // The same for a part standing still when the write came.
         pending.lock().unwrap().push_remote_poses(vec![pose(17.2, 0.0)]);
         assert_eq!(deliver_remote_physics_poses(&mut vm, &pending).unwrap(), 1);
-        successful(&vm.execute_control("workspace.Npc.HumanoidRootPart.Transparency = 0.5".into(), 100).unwrap()).unwrap();
+        successful(&vm.execute_control("workspace.Npc.HumanoidRootPart.Transparency = 0.5".into(), BUDGET_MS).unwrap()).unwrap();
         pending.lock().unwrap().push_remote_poses(vec![pose(30.0, 24.0)]);
         assert_eq!(deliver_remote_physics_poses(&mut vm, &pending).unwrap(), 1);
         let res = vm
-            .execute_control("local p = workspace.Npc.HumanoidRootPart return p.Position.X, p.CanCollide, p.Transparency".into(), 100)
+            .execute_control("local p = workspace.Npc.HumanoidRootPart return p.Position.X, p.CanCollide, p.Transparency".into(), BUDGET_MS)
             .unwrap();
         assert_eq!(res["values"], json!([30.0, false, 0.5]));
         // A local move of the part itself still holds (the pin rule above is unchanged).
-        successful(&vm.execute_control("workspace.Npc.HumanoidRootPart.CFrame = CFrame.new(-50, 4, 0)".into(), 100).unwrap()).unwrap();
+        successful(&vm.execute_control("workspace.Npc.HumanoidRootPart.CFrame = CFrame.new(-50, 4, 0)".into(), BUDGET_MS).unwrap()).unwrap();
         pending.lock().unwrap().push_remote_poses(vec![pose(40.0, 0.0)]);
         assert_eq!(deliver_remote_physics_poses(&mut vm, &pending).unwrap(), 0);
     }
