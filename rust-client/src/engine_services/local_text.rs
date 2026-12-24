@@ -23,9 +23,9 @@ use std::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 
-const MAX_TEXT_BYTES: usize = 4096;
+const MAX_TEXT_BYTES: usize = super::MAX_MEASURED_TEXT_BYTES;
 const MAX_SHAPING_WORK: usize = 2_000_000;
-const MAX_RUNS: usize = 128;
+const MAX_RUNS: usize = super::MAX_MEASURED_TEXT_RUNS;
 const MAX_VARIANTS: usize = 16;
 const MAX_CACHED_FONT_BYTES: usize = 2 * 1024 * 1024;
 const MAX_CACHED_FONTS: usize = 8;
@@ -542,7 +542,24 @@ impl LocalTextBackend {
                 .filter(|n| (0.001..=1000.0).contains(n))
                 .ok_or("Invalid text layout scale")?,
         };
-        let size = base_size * layout_scale;
+        // A UITextSizeConstraint bounds every run's size on its own, after
+        // the scaling: "<font size=\"40\">Hi</font>" at TextSize 20 reads 8,
+        // 10 with MaxTextSize 10, 22, 30 with 30 and 36, 50 with MinTextSize
+        // 50 (real 0.751 client, 24 Dec 2026, probe gui13).
+        let size_bounds = match request.get("size_bounds") {
+            None => None,
+            Some(Value::Array(pair)) if pair.len() == 2 => {
+                let low = finite_number(pair.first()).filter(|n| *n > 0.0);
+                let high = finite_number(pair.get(1)).filter(|n| *n > 0.0);
+                match (low, high) {
+                    (Some(low), Some(high)) if low <= high => Some((low, high)),
+                    _ => return Err("Invalid text measurement parameters".into()),
+                }
+            }
+            Some(_) => return Err("Invalid text measurement parameters".into()),
+        };
+        let bounded = |size: f64| size_bounds.map_or(size, |(low, high)| size.clamp(low, high));
+        let size = bounded(base_size * layout_scale);
         let width = finite_number(request.get("width"))
             .filter(|n| (0.0..=32768.0).contains(n))
             .ok_or("Invalid text measurement parameters")?;
@@ -597,6 +614,7 @@ impl LocalTextBackend {
             weight,
             style,
             layout_scale,
+            size_bounds,
             request.get("runs"),
         )?;
         // Faces in the committed table measure exactly like a real client
@@ -624,8 +642,21 @@ impl LocalTextBackend {
                 line_spacing,
                 break_words,
             );
-            return Ok(json!(bounds));
+            // Whole numbers stay whole in the answer; only LineHeight makes
+            // a height that is not.
+            let number = |v: f64| if v.fract() == 0.0 { json!(v as u64) } else { json!(v) };
+            return Ok(json!([number(bounds[0]), number(bounds[1])]));
         }
+        // Faces shaped from their files are loaded one by one, so their
+        // number is bounded; the table measures any number of them.
+        let variants: std::collections::HashSet<(&str, u16, bool, u64)> = parsed
+            .iter()
+            .map(|r| (r.family.as_str(), r.weight, r.italic, r.size.to_bits()))
+            .collect();
+        if variants.len() > MAX_VARIANTS {
+            return Err("Text measurement font variant limit exceeded".into());
+        }
+        drop(variants);
         let (mut text, runs) = self.make_runs(text, parsed)?;
         if text.is_empty() {
             return Ok(json!([0, 0]));
@@ -796,6 +827,7 @@ impl LocalTextBackend {
         base_weight: u16,
         base_italic: bool,
         layout_scale: f64,
+        size_bounds: Option<(f64, f64)>,
         input: Option<&Value>,
     ) -> Result<(String, Vec<ParsedRun>), String> {
         let default = [json!({"text":source,"style":{}})];
@@ -810,7 +842,6 @@ impl LocalTextBackend {
         let mut raw = String::new();
         let mut text = String::new();
         let mut runs: Vec<ParsedRun> = Vec::new();
-        let mut variants = std::collections::HashSet::new();
         let mut previous_cr = false;
         for value in values {
             let part = value
@@ -879,11 +910,9 @@ impl LocalTextBackend {
             if !(run_size > 0.0 && run_size <= 100_000.0) || !(0.5..=1.0).contains(&scale) {
                 return Err("Invalid text run size".into());
             }
-            let effective_size = run_size * scale * layout_scale;
-            variants.insert((family.to_owned(), weight, italic, effective_size.to_bits()));
-            if variants.len() > MAX_VARIANTS {
-                return Err("Text measurement font variant limit exceeded".into());
-            }
+            let scaled_size = run_size * layout_scale;
+            let effective_size =
+                size_bounds.map_or(scaled_size, |(low, high)| scaled_size.clamp(low, high)) * scale;
             let start = text.len();
             text.push_str(&content);
             let end = text.len();

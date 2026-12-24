@@ -513,12 +513,18 @@ fn asset_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
 }
 
+/// The longest text a bounds request measures, in bytes: what a string
+/// property holds on a real client.
+pub(crate) const MAX_MEASURED_TEXT_BYTES: usize = 200_000;
+/// The most styled runs one RichText text is measured in.
+pub(crate) const MAX_MEASURED_TEXT_RUNS: usize = 8192;
+
 fn validate_bounds_request(value: &Value) -> Result<(), &'static str> {
     let text = value
         .get("text")
         .and_then(Value::as_str)
         .ok_or("Invalid text measurement parameters")?;
-    if text.len() > 4096 || text.contains('\0') {
+    if text.len() > MAX_MEASURED_TEXT_BYTES || text.contains('\0') {
         return Err("Invalid text measurement parameters");
     }
     let size = value
@@ -540,7 +546,7 @@ fn validate_bounds_request(value: &Value) -> Result<(), &'static str> {
         return Err("Rich text must be parsed by the native worker");
     }
     let runs = value.get("runs").and_then(Value::as_array);
-    if runs.is_some_and(|r| r.len() > 128) {
+    if runs.is_some_and(|r| r.len() > MAX_MEASURED_TEXT_RUNS) {
         return Err("Invalid text runs");
     }
     if let Some(runs) = runs {
@@ -553,7 +559,7 @@ fn validate_bounds_request(value: &Value) -> Result<(), &'static str> {
             if !run.get("style").is_some_and(Value::is_object) {
                 return Err("Invalid text run");
             }
-            if combined.len().saturating_add(part.len()) > 4096 {
+            if combined.len().saturating_add(part.len()) > MAX_MEASURED_TEXT_BYTES {
                 return Err("Invalid text runs");
             }
             combined.push_str(part);

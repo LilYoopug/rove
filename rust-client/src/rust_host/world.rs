@@ -7952,9 +7952,15 @@ pub fn set_property(
         super::gui::layout_memory::before_write(ctx, id, key, &value);
         None
     };
+    let text_twin = text_wrap_twin(ctx, id, key, &value);
     set_property_value(lua, ctx, id, key, value)?;
     if let Some(leaving) = gui_leaving {
         super::gui::layout_memory::after_parent_change(ctx, id, leaving);
+    }
+    if let Some((twin, on)) = text_twin {
+        if get_property(ctx, id, twin).ok() != Some(Json::Bool(on)) {
+            set_property(lua, ctx, id, twin, Json::Bool(on))?;
+        }
     }
     if key == "Enabled" && matches!(ctx.borrow().nodes.class_name(id), Some("InputAction" | "InputContext")) {
         super::input_actions::reset_disabled(lua,ctx,id)?;
@@ -7970,6 +7976,20 @@ pub fn set_property(
         emit_property_changed_direct(lua, ctx, id, "IsLoaded")?;
     }
     Ok(())
+}
+
+/// Scaled text always wraps: writing TextScaled true turns TextWrapped on, and
+/// writing TextWrapped (or TextWrap) false turns TextScaled off. Nothing else
+/// moves the other: TextScaled false leaves TextWrapped as it is. A TextLabel,
+/// a TextButton and a TextBox alike, parented or not; a clone takes the
+/// values as they stand (real 0.751 client, 24 Dec 2026, probe gui9).
+fn text_wrap_twin(ctx: &WorldRef, id: &str, key: &str, value: &Json) -> Option<(&'static str, bool)> {
+    let twin = match (key, value) {
+        ("TextScaled", Json::Bool(true)) => ("TextWrapped", true),
+        ("TextWrapped" | "TextWrap", Json::Bool(false)) => ("TextScaled", false),
+        _ => return None,
+    };
+    matches!(ctx.borrow().nodes.class_name(id), Some("TextLabel" | "TextButton" | "TextBox")).then_some(twin)
 }
 
 /// Roblox keeps the two names of an asset address equal: setting `Image` changes

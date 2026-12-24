@@ -148,19 +148,23 @@ fn gui_bounds_wrapping_padding_scaling_and_automatic_size_use_real_measurements(
         assert(text.TextBounds == scaled, tostring(text.TextBounds).." ~= "..tostring(scaled))
         assert(text.AbsoluteSize == Vector2.new(600, 160), tostring(text.AbsoluteSize))
         scale:Destroy()
+        -- These steps were read on a real 0.751 client (24 Dec 2026, probe
+        -- gui13, R1.steps). TextScaled turns TextWrapped on, and the text
+        -- takes the biggest size its UITextSizeConstraint allows.
         text.TextScaled = true
+        assert(text.TextWrapped)
         local constraint = Instance.new("UITextSizeConstraint", text)
         constraint.MinTextSize = 10
         constraint.MaxTextSize = 25
-        -- TextScaled without TextWrapped measures at TextSize, one line, and a
-        -- line is as tall as its text size (real 0.751 client, 23 Dec 2026).
-        assert(text.TextBounds == expected and text.TextFits, tostring(text.TextBounds))
+        assert(text.TextBounds == Vector2.new(100, 25) and text.TextFits, tostring(text.TextBounds))
+        -- A font size tag is bounded like any other run: 40 becomes 25.
         text.RichText = true
         text.Text = '<font size="40">Hi</font>'
-        assert(text.TextBounds.Y == 40 and text.TextFits, tostring(text.TextBounds))
+        assert(text.TextBounds == Vector2.new(19, 25) and text.TextFits, tostring(text.TextBounds))
         text.TextScaled = false
         constraint.MaxTextSize = 10
-        assert(text.TextBounds.Y == 20 and text.TextFits)
+        assert(text.TextWrapped and text.TextSize == 20)
+        assert(text.TextBounds == Vector2.new(8, 10) and text.TextFits, tostring(text.TextBounds))
         text.TextScaled = true
         text.Size = UDim2.fromOffset(1, 1)
         assert(not text.TextFits)

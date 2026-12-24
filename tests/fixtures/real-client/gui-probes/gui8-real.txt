@@ -1,0 +1,36 @@
+screen=1000, 600
+C1.listFromLayoutOrder=true name:abc order:cab custom:cab +0:cab0 +z:cab0z b>y:cay0z a.order99:cy0za
+C2.listCustomFirst=true custom:bac order:cab custom:cab name:abc
+C3.setCustomSortFunction=true false Custom sort callback generated an error: Rove:68: attempt to index nil with 'Name' -> cab apply=false Custom sort callback generated an error: Rove:68: attempt to index nil with 'Name' -> cab
+C4.gridAndTable=true grid name:abc order:cab custom:cab / page Enum.SortOrder.Name:abc order:cab custom:cab / table Enum.SortOrder.Name:bac order:bac custom:bac
+G1.min60x30=true 160, 45 3, 2 50, 20 / 32.5, -30.5 60, 30 / 120, -38 50, 20 / 120, -13 50, 20
+G2.min120x20=true 160, 45 3, 2 50, 20 / 30, -38 120, 20 / 10, -13 50, 20 / 65, -13 50, 20
+G3.min20x0=true 160, 20 3, 1 50, 20 / 10, -38 50, 20 / 65, -38 50, 20 / 120, -38 50, 20
+G4.min0x30=true 160, 45 3, 2 50, 20 / 35, -30.5 0, 30 / 65, -38 50, 20 / 120, -38 50, 20
+G5.min50x20=true 160, 20 3, 1 50, 20 / 10, -38 50, 20 / 65, -38 50, 20 / 120, -38 50, 20
+G6.min51x20=true 160, 45 3, 2 50, 20 / 37, -38 51, 20 / 120, -38 50, 20 / 10, -13 50, 20
+G7.min105x20=true 160, 45 3, 2 50, 20 / 10, -38 105, 20 / 120, -38 50, 20 / 10, -13 50, 20
+G8.min106x20=true 160, 45 3, 2 50, 20 / 37, -38 106, 20 / 10, -13 50, 20 / 65, -13 50, 20
+G9.min0x30max30=true 160, 45 3, 2 50, 20 / 35, -30.5 0, 30 / 65, -38 50, 20 / 120, -38 50, 20
+G10.max30x10=true 160, 20 3, 1 50, 20 / 20, -33 30, 10 / 65, -38 50, 20 / 120, -38 50, 20
+G11.max80x40=true 160, 20 3, 1 50, 20 / 10, -38 50, 20 / 65, -38 50, 20 / 120, -38 50, 20
+G12.min60x30vertical=true 105, 95 2, 4 50, 20 / 32.5, -30.5 60, 30 / 10, 12 50, 20 / 10, 37 50, 20
+G13.min120maxCells2=true 160, 45 3, 2 50, 20 / 30, -28 120, 0 / 10, -13 50, 20 / 65, -13 50, 20
+G14.min120bottomRight=true 160, 45 3, 2 50, 20 / 140, -3 120, 0 / 120, -38 50, 20 / 65, -38 50, 20
+G15.min120centered=true 160, 45 3, 2 50, 20 / 50, 49.5 120, 0 / 30, 64.5 50, 20 / 85, 64.5 50, 20
+G16.min500=true 545, 45 10, 2 50, 20 / 32.5, -28 500, 0 / 10, -13 50, 20 / 65, -13 50, 20
+G17.min120x50narrow=true 160, 120 3, 5 50, 20 / 30, -28 120, 50 / 10, 37 50, 20 / 10, 62 50, 20
+G18.spanAfterPlain=true 160, 120 3, 5 / 10, -38 50, 20 / 30, -3 120, 0 / 10, 12 50, 20 / 65, 12 50, 20 / 32.5, 44.5 60, 30 / 120, 37 50, 20
+G19.aspectAndScaleAndAnchor=true 160, 20 3, 1 / 25, -38 20, 20 / 65, -33 50, 10 / 132.5, -33 25, 10
+G20.listConstraints=true 150, 30 / 10, -38 120, 20 / 10, -18 150, 10
+G21.oddCells=true zero true 13, 1 3, 1 1, 1 / 10, -38 1, 1 / 16, -38 1, 1 / 22, -38 1, 1 | negW true 13, 20 3, 1 1, 20 / 10, -38 1, 20 / 16, -38 1, 20 / 22, -38 1, 20 | negPad true 50, 60 1, 3 50, 20 / 10, -38 50, 20 / 10, -18 50, 20 / 10, 2 50, 20 | padEq true 0, 0 0, 0 0, 0 / 10, -38 50, 20 / 10, -38 50, 20 / 10, -38 50, 20 | infW true 13, 20 3, 1 1, 20 / 10, -38 1, 20 / 16, -38 1, 20 / 22, -38 1, 20 | hugeW true 5000, 70 1, 3 5000, 20 / 10, -38 5000, 20 / 10, -13 5000, 20 / 10, 12 5000, 20 | scale true 100, 160 1, 3 100, 50 / 10, -38 100, 50 / 10, 17 100, 50 / 10, 72 100, 50 | scaleOver true 120.000008, 370.000031 1, 3 120.000008, 120.000008 / 9.99999619, -38.0000038 120.000008, 120.000008 / 9.99999619, 87.0000153 120.000008, 120.000008 / 9.99999619, 212.000031 120.000008, 120.000008
+G22.maxCells=true -1 false reads 0 160, 20 3, 1 / 10, -38 / 65, -38 / 120, -38 | 0 true reads 0 160, 20 3, 1 / 10, -38 / 65, -38 / 120, -38 | 1 true reads 1 50, 70 1, 3 / 10, -38 / 10, -13 / 10, 12 | 2 true reads 2 105, 45 2, 2 / 10, -38 / 65, -38 / 10, -13 | 1000000000 true reads 1000000000 160, 20 3, 1 / 10, -38 / 65, -38 / 120, -38
+V1.aspectRatio=true 0 false reads 1 -> false Rove:27: attempt to index nil with 'AbsolutePosition' | -1 false reads 1 -> false Rove:27: attempt to index nil with 'AbsolutePosition' | 0.001 true reads 0.0010000000474974513 -> false Rove:27: attempt to index nil with 'AbsolutePosition' | 1e-09 true reads 9.999999717180685e-10 -> false Rove:27: attempt to index nil with 'AbsolutePosition' | 1000000000 true reads 1000000000 -> false Rove:27: attempt to index nil with 'AbsolutePosition'
+V2.uiScale=true 0 true reads 1.0000000116860974e-07 -> false Rove:27: attempt to index nil with 'AbsolutePosition' | -1 true reads 1.0000000116860974e-07 -> false Rove:27: attempt to index nil with 'AbsolutePosition' | -0.5 true reads 1.0000000116860974e-07 -> false Rove:27: attempt to index nil with 'AbsolutePosition' | 1e-09 true reads 1.0000000116860974e-07 -> false Rove:27: attempt to index nil with 'AbsolutePosition' | 1000000000 true reads 1000 -> false Rove:27: attempt to index nil with 'AbsolutePosition'
+V3.screenScale=true 0 true reads 1.0000000116860974e-07 -> false Rove:27: attempt to index nil with 'AbsolutePosition' | -1 true reads 1.0000000116860974e-07 -> false Rove:27: attempt to index nil with 'AbsolutePosition' | 2 true reads 2 -> false Rove:27: attempt to index nil with 'AbsolutePosition'
+V4.flexRatios=true grow: -1 true reads -1 -> false Rove:27: attempt to index nil with 'AbsolutePosition' | 0 true reads 0 -> false Rove:27: attempt to index nil with 'AbsolutePosition' | 1 true reads 1 -> false Rove:27: attempt to index nil with 'AbsolutePosition' | nan true reads nan -> false Rove:27: attempt to index nil with 'AbsolutePosition' | inf true reads inf -> false Rove:27: attempt to index nil with 'AbsolutePosition' || shrink: -1 true reads -1 -> false Rove:27: attempt to index nil with 'AbsolutePosition' | nan true reads nan -> false Rove:27: attempt to index nil with 'AbsolutePosition' | inf true reads inf -> false Rove:27: attempt to index nil with 'AbsolutePosition'
+V5.textSizes=true TextSize: 0 true reads 1 -> true 4, 1 | -5 true reads 1 -> true 4, 1 | 0.5 true reads 1 -> true 4, 1 | 100 true reads 100 -> true 177, 100 | 101 true reads 100 -> true 177, 100 | 1000 true reads 100 -> true 177, 100 | nan true reads 1 -> true 4, 1 | inf true reads 100 -> true 177, 100 || Min: 0 true reads 1 -> true 100 | -5 true reads 1 -> true 100 | 200 true reads 100 -> true 100 || Max: 0 true reads 1 -> true 1 | -5 true reads 1 -> true 1 | 200 true reads 100 -> true 1 | 0.5 true reads 1 -> true 1
+V6.sizeConstraint=false Rove:27: attempt to index nil with 'AbsolutePosition'
+V7.scrolling=true thickness: -5 true reads 0 -> true 199, 100 | 0 true reads 0 -> true 199, 100 | 1000000 true reads 1000000 -> true 999801, 999901 | 0.5 true reads 0 -> true 199, 100 || canvasPosition: -50, -50 true reads 0, 0 -> true 200, 400 | 1000000, 1000000 true reads 0, 300 -> true 200, 400 | 0, 100.5 true reads 0, 100.5 -> true 200, 400
+V8.misc=true border: -5 true reads 0 | 1000000 true reads 100 | 2.7 true reads 2 || zindex: -5 true reads -5 | 2.7 true reads 2 | 1000000000000 true reads 2147483647 || rotation: 720 true reads 720 | -1000000000 true reads -1000000000 | nan true reads nan || transparency: -1 true reads -1 | 5 true reads 5 | nan true reads nan || layoutOrder: 2.7 true reads 2 | -2.7 true reads -2 | 1000000000000 true reads 2147483647
+DONE

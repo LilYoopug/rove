@@ -150,12 +150,15 @@ fn font_asset_symlinks_cannot_escape_the_content_root() {
 fn malformed_and_oversized_runs_do_not_reach_the_shaper() {
     let backend = backend();
     let mut req = request("x", 0.0);
-    req["runs"] = json!([{ "text":"x".repeat(4097), "style":{} }]);
+    // A text property holds 200,000 bytes on a real client, and all of it
+    // is laid out; more than that is refused.
+    req["runs"] = json!([{ "text":"x".repeat(MAX_TEXT_BYTES + 1), "style":{} }]);
     assert!(backend.bounds(&req).is_err());
     assert!(TextRequest::parse(&req).is_err());
     req["runs"] = json!([{ "text":"different", "style":{} }]);
     assert!(backend.bounds(&req).is_err());
-    assert!(backend.bounds(&request(&"x".repeat(4097), 0.0)).is_err());
+    assert!(backend.bounds(&request(&"x".repeat(MAX_TEXT_BYTES + 1), 0.0)).is_err());
+    assert!(backend.bounds(&request(&"x ".repeat(4097), 300.0)).is_ok());
     let mut req = request("x", 0.0);
     // Sizes above 1000 measure (GetTextSize on Roblox, checked); the shaper
     // still refuses absurd ones.

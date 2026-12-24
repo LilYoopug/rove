@@ -150,6 +150,16 @@ impl State {
         Some(order.iter().enumerate().map(|(place, id)| (Arc::clone(id), place)).collect())
     }
 
+    /// Makes `order` what the layout `layout` keeps under SortOrder Custom
+    /// (see `gui::set_custom_sort_function`).
+    pub(super) fn keep_custom_order(&self, layout: Arc<str>, order: Vec<Arc<str>>) {
+        let mut custom = self.custom.borrow_mut();
+        if custom.len() >= MAX_ARRANGED {
+            custom.clear();
+        }
+        custom.insert(layout, order);
+    }
+
     pub(super) fn text_fits(&self, id: &str) -> Option<bool> {
         self.text_fits.borrow().get(id).copied()
     }
@@ -345,7 +355,7 @@ pub(in crate::rust_host) fn before_write(ctx: &WorldRef, id: &str, key: &str, va
 }
 
 /// The GuiObjects in `container`, in the order they joined it.
-fn gui_objects(world: &world::World, container: &str) -> Vec<Arc<str>> {
+pub(super) fn gui_objects(world: &world::World, container: &str) -> Vec<Arc<str>> {
     world
         .live_children(container)
         .into_iter()

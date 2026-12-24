@@ -509,8 +509,10 @@ fn text_that_does_not_wrap_keeps_every_line_and_only_has_to_fit_across() {
             local function lines(name, size, wrapped, scaled, cls, body, rich)
                 local l = Instance.new(cls or "TextLabel")
                 l.Size = size
-                l.TextWrapped = wrapped
+                -- As the probe wrote them: TextWrapped false after
+                -- TextScaled true turns TextScaled off again.
                 l.TextScaled = scaled
+                l.TextWrapped = wrapped
                 l.Font = Enum.Font.SourceSans
                 l.TextSize = 14
                 l.RichText = rich or false

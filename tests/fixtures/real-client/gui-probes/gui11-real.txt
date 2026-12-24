@@ -1,0 +1,43 @@
+screen=1000, 600
+U1.scale2=true 600, 400 b=177, 100 f=true
+U1.scale2long=true 600, 400 b=580, 300 f=true
+U2.scale2max40=true 600, 400 b=72, 40 f=true
+U2.scale2max100=true 600, 400 b=177, 100 f=true
+U3.scaleHalf=true 500, 300 b=177, 100 f=true
+U3.scaleHalfMax40=true 500, 300 b=72, 40 f=true
+U4.scale2min30=true 40, 20 b=35, 30 f=false
+U4.noScaleMin30=true 40, 20 b=35, 30 f=false
+U5.ownScale2=true 600, 400 b=177, 100 f=true
+U6.plainMax10=true 1: max10 300, 200 b=19, 10 f=true min20 300, 200 b=37, 20 f=true | 2: max10 600, 400 b=19, 10 f=true min20 600, 400 b=37, 20 f=true | 0.5: max10 150, 100 b=14, 7 f=true min20 150, 100 b=37, 20 f=true
+U7.richScale2=true 600, 400 b=600, 324 f=true
+U8.scale3small=true 120, 60 b=107, 60 f=true
+L1.tableAxes=true Enum.FillDirection.Vertical Enum.TableMajorAxis.RowMajor / major column: Enum.FillDirection.Vertical Enum.TableMajorAxis.ColumnMajor / fill vertical: Enum.FillDirection.Vertical Enum.TableMajorAxis.ColumnMajor / fill horizontal: Enum.FillDirection.Horizontal Enum.TableMajorAxis.ColumnMajor / major row: Enum.FillDirection.Horizontal Enum.TableMajorAxis.RowMajor
+F1.findOrder=true deeper first child: t isA t / deep before shallow: a.a1.t isA a.a1.t ofClass nil / self named: x.t
+F2.findDescendant=true false FindFirstDescendant is not enabled
+F3.descendantsAfterMoves=true b b1 c c1 a a1
+C1.customUnread=true abc
+C2.customAfterRead=true abc -> abc
+C3.callbackTrue=true true nil calls 2 [nil,nil nil,nil] -> cab calls 2 apply=true nil -> cab calls 4 nil=false Empty sort function -> cab calls 4
+C4.callbackFalse=true true nil calls 3 [nil,nil nil,nil nil,nil] -> bac calls 3 apply=true nil -> bac calls 6 nil=false Empty sort function -> bac calls 6
+C5.callbackNil=true false Custom sort callback did not return bool calls 1 [nil,nil] -> abc calls 1 apply=false Custom sort callback did not return bool -> abc calls 2 nil=false Empty sort function -> abc calls 2
+C6.callbackError=true false Custom sort callback generated an error: Rove:183: no calls 1 [nil,nil] -> abc calls 1 apply=false Custom sort callback generated an error: Rove:183: no -> abc calls 2 nil=false Empty sort function -> abc calls 2
+C6.callbackErrorAfterRead=true abc false Custom sort callback generated an error: Rove:184: no calls 1 [nil,nil] -> abc calls 1 apply=false Custom sort callback generated an error: Rove:184: no -> abc calls 2 nil=false Empty sort function -> abc calls 2
+C7.callbackNumber=true false Custom sort callback did not return bool calls 1 [nil,nil] -> abc calls 1 apply=false Custom sort callback did not return bool -> abc calls 2 nil=false Empty sort function -> abc calls 2
+C8.callbackWhenByName=true true nil calls 0 -> abc custom -> abc calls 0
+C9.callbackBadArgument=true false Unable to cast double to Function | false Unable to cast string to Function | false Unable to cast Array to Function
+E1.twoAutomaticParents=true 177, 100 b=177, 100 f=true p2 80, -28 177, 100 p1 50, -38 207, 110 // long 218, 168 b=218, 168 f=true p2 80, -28 218, 168 p1 50, -38 248, 178
+E2.parentAutomaticAcross=true 89, 50 b=89, 50 f=true p 100, 2 89, 50 // down 79, 44 b=79, 44 f=true p 100, 2 80, 44
+E3.inTheLayer=true 177, 100 b=177, 100 f=true // centre 177, 100 b=177, 100 f=true // long 868, 200 b=868, 200 f=true
+E4.ownScale=true 119, 67 b=119, 67 f=true // half 119, 67 b=119, 67 f=true
+E5.classes=true button 119, 67 b=119, 67 f=true box 119, 67 b=119, 67 f=true
+E6.maxTextSize=true 37, 20 b=37, 20 f=true // long 117, 60 b=117, 60 f=true
+E7.parentConstraint=true 72, 40 b=72, 40 f=true p 100, -8 72, 40
+E8.listOfTexts=true a 0, -58 119, 67 b=119, 67 / b 0, 9 119, 67 b=119, 67 content 119, 134
+E9.automaticListParent=true 177, 100 b=177, 100 f=true at 20, -18 p 20, -48 177, 130
+G1.flexThree=true grow 0, -58 91.6666718, 20 / 91.6666718, -58 133.333344, 20 / 225, -58 175, 20 // shrink 0, -58 166.666656, 20 / 166.666656, -58 133.333328, 20 / 300, -58 100, 20 // shrink uneven 0, -58 90.4761887, 20 / 90.476181, -58 202.380951, 20 / 292.857178, -58 107.142853, 20
+G2.flexFill=true fill 0, -58 98.6666718, 20 / 105.666664, -58 128.666672, 20 / 241.333344, -58 158.666672, 20 // narrow 0, -58 14.333333, 20 / 21.3333321, -58 28.666666, 20 / 57, -58 43, 20
+H1.narrow=true 0: 1, 6 false | 1: 1, 4 true | 2: 2, 2 true | 3: 3, 2 true | 4: 4, 1 true | 5: 4, 1 true | 6: 4, 1 true | 8: 7, 3 true | 10: 9, 4 true | 12: 12, 6 true | 16: 16, 8 true | 20: 19, 10 true
+H2.short=true 0: 4, 1 false | 1: 4, 1 true | 2: 4, 1 true | 3: 7, 3 true | 5: 11, 5 true | 8: 16, 8 true
+H3.narrowOther=true 3 Hi: 3, 3 true | 5 Hi: 5, 6 true | 5 A B: 5, 20 true | 5 Welcome to my house!: 5, 3 true | 2 W: 1, 1 true | 5 W: 5, 7 true | 0 W: 1, 2 false | 0 Hi: 1, 3 false
+H4.plainNarrow=true 0: 8, 42 false | 1: 8, 42 false | 3: 8, 42 false | 5: 8, 42 false | 10: 9, 42 true
+DONE

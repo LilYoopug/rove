@@ -290,7 +290,7 @@ pub(crate) fn layout(
     max_height: Option<f64>,
     spacing: f64,
     break_words: bool,
-) -> [u64; 2] {
+) -> [f64; 2] {
     let base = Scaled::new(base.0, base.1, base.2);
     let mut chars: Vec<char> = Vec::new();
     let mut styles: Vec<Scaled> = Vec::new();
@@ -302,7 +302,7 @@ pub(crate) fn layout(
         }
     }
     if chars.is_empty() {
-        return [0, (base.line - 0.5).ceil().max(0.0) as u64];
+        return [0.0, (base.line - 0.5).ceil().max(0.0)];
     }
     // Pen position before each character, in 1/64 px.
     let mut pos = Vec::with_capacity(chars.len() + 1);
@@ -359,7 +359,15 @@ pub(crate) fn layout(
                 }
             }
             if let Some(k) = last_fit.filter(|&k| k > a) {
-                lines.push((a, k));
+                // The spaces a line ends on at a break are not counted,
+                // however many: "Hello      there" wrapped in 40 reads 26
+                // wide, and so does "Hello      " (real 0.751 client, 24 Dec
+                // 2026, probe gui13).
+                let mut ink = k;
+                while ink > a + 1 && chars[ink - 1] == ' ' {
+                    ink -= 1;
+                }
+                lines.push((a, ink));
                 a = k;
                 while a < end && chars[a] == ' ' {
                     a += 1;
@@ -393,17 +401,25 @@ pub(crate) fn layout(
         }
     };
     let mut total = 0.0;
-    let mut last = 0.0;
+    // Where the next line starts with a LineHeight other than 1, as the
+    // client adds it up, in 32-bit floats.
+    let mut top = 0.0f32;
+    let mut spaced = 0.0f32;
     for (index, line) in lines.iter().enumerate() {
         let h = line_height(line);
-        let next = total + h * spacing;
-        if index > 0 && max_height.is_some_and(|max| next - h * (spacing - 1.0) > max) {
+        if index > 0 && max_height.is_some_and(|max| f64::from(top) + h > max) {
             break;
         }
-        total = next;
-        last = h;
+        total += h;
+        spaced = top + h as f32;
+        top += h as f32 * spacing as f32;
     }
-    // LineHeight spaces lines apart; it adds nothing after the last one.
-    total -= last * (spacing - 1.0);
-    [widest.max(0.0) as u64, (total - 0.5).ceil().max(0.0) as u64]
+    if spacing == 1.0 {
+        return [widest.max(0.0), (total - 0.5).ceil().max(0.0)];
+    }
+    // LineHeight spaces lines apart; it adds nothing after the last one. What
+    // it adds is not rounded: three lines at 14 read 44.8000031 tall with
+    // LineHeight 1.1 (two steps of 15.4000006 and a line of 14), 35 with 1.5
+    // on two and 21 with 0.5 (real 0.751 client, 24 Dec 2026, probe gui13).
+    [widest.max(0.0), f64::from(spaced).max(0.0)]
 }

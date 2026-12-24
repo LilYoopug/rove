@@ -347,7 +347,18 @@ impl UiSizeConstraintMod {
             };
             scaled.max(lo)
         };
-        let max = [scale_max(self.raw_max[0], min[0]), scale_max(self.raw_max[1], min[1])];
+        let mut min = min;
+        let mut max = [scale_max(self.raw_max[0], min[0]), scale_max(self.raw_max[1], min[1])];
+        // A maximum under the minimum bounds nothing along that axis: a
+        // 150x150 frame stays 150x150 with MinSize 200, 200 and MaxSize 100,
+        // 100 (set in either order) and with MaxSize -5, -5, while MaxSize
+        // 0, 0 makes it 0x0 (real 0.751 client, 24 Dec 2026, probe gui10).
+        for axis in 0..2 {
+            if self.raw_max[axis] < self.raw_min[axis].max(0.) {
+                min[axis] = 0.;
+                max[axis] = f64::INFINITY;
+            }
+        }
         (min, max)
     }
 }
@@ -534,6 +545,18 @@ struct GuiHit {
     id: Arc<str>,
 }
 
+/// What an object that sizes itself (AutomaticSize) leaves what it holds
+/// along the axes it sizes itself on: its room less its padding (see
+/// `automatic_room`).
+#[derive(Clone, Copy)]
+struct Offered {
+    extent: [f64; 2],
+    /// The axes it sizes itself on (AutomaticSize's bits).
+    axes: i64,
+    /// Set while the measurement that found this is still running.
+    measuring: bool,
+}
+
 #[derive(Default)]
 struct LayoutScratch {
     boxes: HashMap<Arc<str>, Box2>,
@@ -561,7 +584,10 @@ struct LayoutScratch {
     /// AutomaticSize results this pass, by every input that varies: nested
     /// AutomaticSize frames (5-6 deep in Adopt Me's menus) re-measure their
     /// subtree on each of the parent's fixed-point rounds.
-    auto_memo: HashMap<(Arc<str>, [u64; 16]), Box2>,
+    auto_memo: HashMap<(Arc<str>, [u64; 18]), Box2>,
+    /// What each AutomaticSize object measured this pass leaves its children
+    /// (see `automatic_room`), as its latest measurement found it.
+    offered: HashMap<Arc<str>, Offered>,
     // Per-parent sibling slots in draw order. Do not reorder the layout
     // arena: list, grid and page layouts depend on its original order.
     paint_slots: Vec<(i64, u32)>,
@@ -635,6 +661,10 @@ impl LayoutScratch {
         self.auto_memo.clear();
         if self.auto_memo.capacity() > CAP * 4 {
             self.auto_memo.shrink_to(CAP);
+        }
+        self.offered.clear();
+        if self.offered.capacity() > CAP * 4 {
+            self.offered.shrink_to(CAP);
         }
         if self.hits.capacity() > CAP * 2 {
             self.hits.shrink_to(CAP);
@@ -1261,7 +1291,13 @@ fn decode_entities(input: &str) -> std::borrow::Cow<'_, str> {
     )
 }
 fn rich_text(source: &str) -> Option<(String, Json)> {
-    parse_markup(source, true)
+    parse_markup(source, true, false)
+}
+
+/// The runs a text object is laid out in. Unlike what is handed on to be
+/// drawn, these are bounded only by what a text property holds.
+fn layout_runs(source: &str) -> Option<(String, Json)> {
+    parse_markup(source, true, true)
 }
 
 /// ContentText is not limited by the preview frame's byte/run budgets.
@@ -1269,7 +1305,7 @@ fn rich_text(source: &str) -> Option<(String, Json)> {
 pub(super) fn content_text(text: Json, rich: bool) -> Json {
     if rich {
         if let Some(source) = text.as_str().filter(|s| s.contains(['<', '&'])) {
-            if let Some((plain, _)) = parse_markup(source, false) {
+            if let Some((plain, _)) = parse_markup(source, false, false) {
                 return Json::String(plain);
             }
         }
@@ -1277,8 +1313,10 @@ pub(super) fn content_text(text: Json, rich: bool) -> Json {
     text
 }
 
-fn parse_markup(source: &str, styled: bool) -> Option<(String, Json)> {
-    if styled && source.len() > 4096 {
+fn parse_markup(source: &str, styled: bool, whole: bool) -> Option<(String, Json)> {
+    use crate::engine_services::{MAX_MEASURED_TEXT_BYTES, MAX_MEASURED_TEXT_RUNS};
+    let (most_bytes, most_runs) = if whole { (MAX_MEASURED_TEXT_BYTES, MAX_MEASURED_TEXT_RUNS) } else { (4096, 128) };
+    if styled && source.len() > most_bytes {
         return None;
     }
     let mut text = String::with_capacity(source.len());
@@ -1331,7 +1369,20 @@ fn parse_markup(source: &str, styled: bool) -> Option<(String, Json)> {
                     | "lc"
                     | "a"
             ) {
-                return None;
+                // A tag with a name of its own styles nothing and takes
+                // nothing from the text: "<zz>Hi</zz>" reads ContentText "Hi"
+                // and 11, 14, as "Hi" does (real 0.751 client, 24 Dec 2026,
+                // probe gui13).
+                if tag.is_empty() || !tag.chars().all(|c| c.is_ascii_alphanumeric()) {
+                    return None;
+                }
+                let (_, style, casing) = styles.last()?.clone();
+                styles.push((tag.into(), style, casing));
+                if styles.len() > 33 {
+                    return None;
+                }
+                pos = end + 1;
+                continue;
             }
             let mut style = styles.last()?.1.clone();
             let mut casing = styles.last()?.2;
@@ -1380,12 +1431,15 @@ fn parse_markup(source: &str, styled: bool) -> Option<(String, Json)> {
             return None;
         }
         let decoded = decode_entities(&source[pos..end]);
+        // ContentText keeps the letters as they were written: "<uc>Hi</uc>"
+        // reads "Hi" (real 0.751 client, 24 Dec 2026, probe gui13).
+        let casing = if styled { styles.last()?.2 } else { 0 };
         append_cased(
             &mut text,
             styled.then_some(&mut runs),
             &decoded,
             &styles.last()?.1,
-            styles.last()?.2,
+            casing,
             None,
         );
         pos = end;
@@ -1396,11 +1450,11 @@ fn parse_markup(source: &str, styled: bool) -> Option<(String, Json)> {
     if !styled {
         return Some((text, Json::Null));
     }
-    if text.len() > 4096 || runs.len() > 128 {
+    if text.len() > most_bytes || runs.len() > most_runs {
         return None;
     }
     let runs = Json::Array(runs);
-    if crate::render_projection::bounded_json_byte_len(&runs, 12 * 1024).is_err() {
+    if !whole && crate::render_projection::bounded_json_byte_len(&runs, 12 * 1024).is_err() {
         return None;
     }
     Some((text, runs))
@@ -1862,18 +1916,11 @@ fn component(ctx: &WorldRef, id: &str, wanted: &str) -> Option<String> {
         .into_iter()
         .find(|child| world::is_a(ctx, child, wanted))
 }
-/// Text under a UIScale is laid out at TextSize times the scale, in screen
+/// The factor text is laid out at for a box's accumulated UIScale. Text
+/// under a UIScale is laid out at TextSize times the scale, in screen
 /// pixels: "Hello" at 14 in SourceSans reads TextBounds 26, 14, and 39, 21 at
 /// Scale 1.5, 51, 28 at 2, 75, 42 at 3 and 14, 7 at 0.5, exactly what TextSize
-/// 21, 28, 42 and 7 read (real 0.751 client, 24 Dec 2026, probe gui2). `width`
-/// is in screen pixels too.
-fn text_measure(ctx: &WorldRef, id: &str, width: f64, scale: f64) -> Result<[f64; 2], String> {
-    let (minimum, maximum) = text_size_constraint_bounds(ctx, id, false);
-    let size = number(&prop(ctx, id, "TextSize", json!(14)), 14.).clamp(minimum, maximum);
-    text_measure_at_size(ctx, id, width, Some(size * text_scale(scale)), None, false)
-}
-
-/// The factor text is laid out at for a box's accumulated UIScale.
+/// 21, 28, 42 and 7 read (real 0.751 client, 24 Dec 2026, probe gui2).
 fn text_scale(scale: f64) -> f64 {
     if scale.is_finite() && scale > 0. {
         scale
@@ -1889,7 +1936,7 @@ fn text_scale(scale: f64) -> f64 {
 struct TextMemo {
     world: usize,
     cursor: (u64, u64),
-    entries: HashMap<Arc<str>, Vec<([u64; 4], [f64; 2])>>,
+    entries: HashMap<Arc<str>, Vec<([u64; 6], [f64; 2])>>,
 }
 
 thread_local! {
@@ -1907,12 +1954,15 @@ fn text_measure_at_size(
     size: Option<f64>,
     max_height: Option<f64>,
     whole_words: bool,
+    run_bounds: Option<[f64; 2]>,
 ) -> Result<[f64; 2], String> {
     let key = [
         width.to_bits(),
         size.map_or(u64::MAX, f64::to_bits),
         max_height.map_or(u64::MAX, f64::to_bits),
         u64::from(whole_words),
+        run_bounds.map_or(u64::MAX, |bounds| bounds[0].to_bits()),
+        run_bounds.map_or(u64::MAX, |bounds| bounds[1].to_bits()),
     ];
     let world_key = Rc::as_ptr(ctx) as usize;
     // Style rules can restyle an object without writing it: no memo then.
@@ -1952,7 +2002,7 @@ fn text_measure_at_size(
             return Ok(value);
         }
     }
-    let value = text_measure_uncached(ctx, id, width, size, max_height, whole_words)?;
+    let value = text_measure_uncached(ctx, id, width, size, max_height, whole_words, run_bounds)?;
     if memo_ok {
         TEXT_MEMO.with(|cell| {
             if let Some(memo) = cell.borrow_mut().as_mut().filter(|memo| memo.world == world_key) {
@@ -1971,6 +2021,69 @@ fn text_measure_at_size(
     Ok(value)
 }
 
+/// The text a text object lays out: its Text up to the first NUL ("a\0b"
+/// reads 6, 14, as "a" does), and for a TextBox with no text its
+/// PlaceholderText (an empty 200x50 TextBox with the placeholder "Type
+/// something here" reads TextBounds 104, 14, and 195, 27 when TextScaled, and
+/// AutomaticSize makes it 104x14; real 0.751 client, 24 Dec 2026, probe
+/// gui13).
+fn laid_out_text(ctx: &WorldRef, id: &str) -> Option<String> {
+    let mut text = prop(ctx, id, "Text", Json::Null).as_str().map(ToOwned::to_owned)?;
+    if text.is_empty() && ctx.borrow().nodes.class_name(id) == Some("TextBox") {
+        if let Some(placeholder) = prop(ctx, id, "PlaceholderText", Json::Null).as_str() {
+            text = placeholder.to_owned();
+        }
+    }
+    if let Some(end) = text.find('\0') {
+        text.truncate(end);
+    }
+    // No more than a text property holds on a real client.
+    let most = crate::engine_services::MAX_MEASURED_TEXT_BYTES;
+    if text.len() > most {
+        let mut end = most;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+    }
+    Some(text)
+}
+
+/// A RichText object's text and runs. Markup that does not parse is laid
+/// out as the plain text it is: "<b>Hello" reads 45, 14 and ContentText
+/// "<b>Hello" (real 0.751 client, 24 Dec 2026, probe gui13).
+fn laid_out_runs(ctx: &WorldRef, id: &str) -> Option<(String, Option<Json>)> {
+    let text = laid_out_text(ctx, id)?;
+    if flag(&prop(ctx, id, "RichText", json!(false)), false) {
+        if let Some((plain, runs)) = layout_runs(&text) {
+            return Some((plain, Some(runs)));
+        }
+    }
+    Some((text, None))
+}
+
+/// The smallest size among a RichText object's runs over its TextSize: 1
+/// with no `<font size>` tag in it (see `text_in_room`).
+fn smallest_run_ratio(ctx: &WorldRef, id: &str) -> f64 {
+    let base = number(&prop(ctx, id, "TextSize", json!(14)), 14.);
+    let Some((_, Some(Json::Array(runs)))) = laid_out_runs(ctx, id) else {
+        return 1.;
+    };
+    let smallest = runs
+        .iter()
+        .filter(|run| run.get("text").and_then(Json::as_str).is_some_and(|text| !text.is_empty()))
+        .map(|run| run.get("style").and_then(|style| style.get("size")).and_then(Json::as_f64).unwrap_or(base))
+        .filter(|size| size.is_finite() && *size > 0.)
+        .fold(f64::INFINITY, f64::min);
+    if smallest.is_finite() && base > 0. {
+        smallest / base
+    } else {
+        1.
+    }
+}
+
+/// `run_bounds` keeps every run's size, scaled, between a UITextSizeConstraint's
+/// bounds (see `text_in_room`).
 fn text_measure_uncached(
     ctx: &WorldRef,
     id: &str,
@@ -1978,17 +2091,11 @@ fn text_measure_uncached(
     size: Option<f64>,
     max_height: Option<f64>,
     whole_words: bool,
+    run_bounds: Option<[f64; 2]>,
 ) -> Result<[f64; 2], String> {
-    let text = prop(ctx, id, "Text", Json::Null)
-        .as_str()
-        .map(ToOwned::to_owned)
-        .ok_or("text content unavailable")?;
-    let rich = flag(&prop(ctx, id, "RichText", json!(false)), false);
-    let (text, runs) = if rich {
-        rich_text(&text).ok_or("rich text is malformed or unsupported")?
-    } else {
-        (text, Json::Null)
-    };
+    let (text, runs) = laid_out_runs(ctx, id).ok_or("text content unavailable")?;
+    let rich = runs.is_some();
+    let runs = runs.unwrap_or(Json::Null);
     let font = prop(ctx, id, "FontFace", Json::Null)
         .get("$font")
         .map(measure_font)
@@ -1999,6 +2106,9 @@ fn text_measure_uncached(
         "line_height":number(&prop(ctx,id,"LineHeight",json!(1)),1.)});
     if rich {
         request["runs"] = runs;
+    }
+    if let Some([low, high]) = run_bounds {
+        request["size_bounds"] = json!([low, high]);
     }
     if let Some(max_height) = max_height.filter(|h| h.is_finite()) {
         request["max_height"] = json!(max_height.max(0.));
@@ -2037,50 +2147,238 @@ fn is_text_object(ctx: &WorldRef, id: &str) -> bool {
         .is_some_and(|cls| matches!(cls, "TextLabel" | "TextButton" | "TextBox"))
 }
 
-/// A text object's measured text and the room it has (both in screen
-/// pixels). Text lays out in the rectangle the object covers, so a negative
-/// Size measures like the positive one (a -20x24 TextScaled label reads the
-/// same TextBounds as a 20x24 one on a real 0.751 client, 23 Dec 2026).
-/// `capped` keeps only the lines of wrapped text that fit that height, at
-/// least one, as TextBounds does ("Welcome to my house!" at 14 wrapped in
-/// 20x24 reads 20, 14); TextFits still measures every line. Text that does
-/// not wrap, and RichText wrapped or not, keeps all its lines: "Line one\n
-/// Line two\nLine three" at 14 reads 50, 42 in a 200x20 label, a 200x0 one,
-/// a TextBox or a TextButton alike (real 0.751, 23 Dec 2026).
-///
-/// TextScaled with TextWrapped takes the biggest whole size at which every
-/// word fits the width and the lines fit the height ("Welcome to my house!"
-/// in 25x24 reads 24, 18: size 6, three lines, as "Welcome" at 7 is wider than
-/// 25). When no size fits, it lays out at the smallest size, breaking words.
-/// TextScaled without TextWrapped measures at TextSize, one line: 216, 24 for
-/// that text at 24 in 20x24, 300x10 and 216x24 alike (real 0.751, 23 Dec 2026).
+/// A text object's measured text, the room it has (both in screen pixels)
+/// and the axes it sizes itself on. Text lays out in the rectangle the
+/// object covers, so a negative Size measures like the positive one (a
+/// -20x24 TextScaled label reads the same TextBounds as a 20x24 one on a real
+/// 0.751 client, 23 Dec 2026). Along an axis the object sizes itself on
+/// (AutomaticSize) the room is what its parent leaves it (see `text_room`).
+/// `capped` keeps only the lines of wrapped text that fit that height (see
+/// `text_in_room`); TextFits measures every line.
 fn measured_text_box(
     ctx: &WorldRef,
     id: &str,
     capped: bool,
-) -> Result<([f64; 2], [f64; 2]), String> {
+) -> Result<([f64; 2], [f64; 2], i64), String> {
     let disp = {
         let world = ctx.borrow();
         DisplayInfo::from_world(&world)
     };
-    let area = read_pass(ctx, id, |scratch| box_for_scratch(ctx, id, disp, scratch, None, 0))?;
-    let scale = area.scale.max(f64::MIN_POSITIVE);
-    // Text is laid out in screen pixels at TextSize times the scale (see
-    // `text_measure`).
-    let zoom = text_scale(area.scale);
-    let mut available = [area.w.abs(), area.h.abs()];
-    if let Some(padding) = component(ctx, id, "UIPadding") {
-        for (axis, names) in [
-            (0, ["PaddingLeft", "PaddingRight"]),
-            (1, ["PaddingTop", "PaddingBottom"]),
-        ] {
-            let extent = available[axis];
-            for name in names {
-                available[axis] -= read_udim(ctx, &padding, name, extent, scale).unwrap_or(0.0);
+    read_pass(ctx, id, |scratch| {
+        let area = box_for_scratch(ctx, id, disp, scratch, None, 0)?;
+        let shared = shared_id_for(ctx, id);
+        let own = [area.w.abs(), area.h.abs()];
+        let mut room = room_less_padding(ctx, id, &shared, own, area, scratch);
+        // Sizing the object left its room here; in a grid, where
+        // AutomaticSize does nothing, there is none.
+        let mut automatic = 0;
+        if let Some(offered) = scratch.offered.get(shared.as_ref()).copied() {
+            automatic = offered.axes;
+            for axis in 0..2 {
+                if automatic & (1 << axis) != 0 {
+                    room[axis] = offered.extent[axis];
+                }
             }
-            available[axis] = available[axis].max(0.0);
+        }
+        let measured = text_in_room(ctx, id, room, text_scale(area.scale), capped)?;
+        Ok((measured, room, automatic))
+    })
+}
+
+/// What an object that sizes itself (AutomaticSize) may grow to along each
+/// axis, in screen pixels; `own` (its box as it stands) along an axis it
+/// does not size itself on. Read on a real 0.751 client, 24 Dec 2026
+/// (probes gui6, gui9 and gui10), from text objects, which take all the room
+/// they have when TextScaled:
+///
+/// - The room is what the parent's content area leaves from the object's
+///   position: all of it at AnchorPoint 0, what lies before the position at
+///   AnchorPoint 1, and in between `anchor * position + (1 - anchor) *
+///   (extent - position)`. In a 120x90 frame a 0x0 TextScaled "Hello" label
+///   reads 119, 67; at Position {0,40},{0,30} it reads 79, 44 (room 80x60);
+///   at {0,-30},{0,-20} 149, 84; at {1,0},{1,0} with AnchorPoint 1, 1 it
+///   reads 119, 67 again, and with AnchorPoint 0.5, 0.5 at 0, 0 or at
+///   {0.5,0},{0.5,0} 60, 33.
+/// - The object's own Size does not count: a 150x100 label there still fits
+///   its text to 120x90 (TextBounds 116, 88 for the long line).
+/// - The Position property counts in a list too, where it places nothing: a
+///   second list item with Position {0,40},{0,30} reads 79, 44.
+/// - A ScrollingFrame offers its canvas (a 200x100 frame with a 200x400
+///   canvas: 199, 348) and a layer its screen area.
+/// - A parent that sizes itself along the axis hands on what its own parent
+///   leaves it, less its padding: in a 300x200 frame, a 0x0 automatic frame
+///   at 100, 50 holding the label reads 192, 148 (room 200x150), and with
+///   PaddingLeft 30 and PaddingBottom 15 and the label at 20, 10 the label
+///   reads 147, 120 (room 150x125).
+/// - The object's UISizeConstraint MaxSize caps the room (150x60: 107, 60).
+#[allow(clippy::too_many_arguments)]
+fn automatic_room(
+    ctx: &WorldRef,
+    id: &str,
+    shared_id: &Arc<str>,
+    display: DisplayInfo,
+    scratch: &mut LayoutScratch,
+    (container, container_box, content): (&str, Box2, Box2),
+    position: ([f64; 2], [f64; 2]),
+    anchor: [f64; 2],
+    automatic: i64,
+    own: Box2,
+) -> Result<[f64; 2], String> {
+    let mut room = [own.w.abs(), own.h.abs()];
+    ensure_modifiers(ctx, id, shared_id, scratch);
+    let bounds = scratch
+        .modifiers
+        .get(shared_id.as_ref())
+        .and_then(|mods| mods.size_constraint)
+        .map(|constraint| constraint.bounds_at_scale(own.scale));
+    for axis in 0..2 {
+        if automatic & (1 << axis) == 0 {
+            continue;
+        }
+        let offered = offered_extent(ctx, container, container_box, content, axis, display, scratch, 0)?;
+        let extent = if axis == 0 { content.w } else { content.h };
+        let [scale, offset] = if axis == 0 { position.0 } else { position.1 };
+        let at = scale * extent + offset * content.scale;
+        room[axis] = room_from(offered, at, anchor[axis]);
+        if let Some((_, max)) = bounds {
+            room[axis] = room[axis].min(max[axis]);
+        }
+        room[axis] = finite_room(room[axis]);
+    }
+    Ok(room)
+}
+
+/// What an extent `offered` leaves an object whose anchor point sits at
+/// `position` in it (see `automatic_room`).
+fn room_from(offered: f64, position: f64, anchor: f64) -> f64 {
+    let anchor = if anchor.is_finite() { anchor.clamp(0., 1.) } else { 0. };
+    anchor * position + (1. - anchor) * (offered - position)
+}
+
+fn finite_room(room: f64) -> f64 {
+    if room.is_nan() {
+        0.
+    } else {
+        room.clamp(0., 1e9)
+    }
+}
+
+/// What `container` offers what it holds along `axis` (0 across, 1 down):
+/// its content extent, or, when it sizes itself along that axis, what its
+/// own parent leaves it, less its padding (see `automatic_room`).
+#[allow(clippy::too_many_arguments)]
+fn offered_extent(
+    ctx: &WorldRef,
+    container: &str,
+    container_box: Box2,
+    content: Box2,
+    axis: usize,
+    display: DisplayInfo,
+    scratch: &mut LayoutScratch,
+    depth: usize,
+) -> Result<f64, String> {
+    let own = if axis == 0 { content.w } else { content.h };
+    if depth > MAX_DEPTH || !fast_is_gui_object(ctx, container) {
+        return Ok(own);
+    }
+    let shared = shared_id_for(ctx, container);
+    let props = ensure_gui_props(ctx, container, &shared, scratch);
+    let (Some(position), true) = (props.position, props.automatic_size & (1 << axis) != 0) else {
+        return Ok(own);
+    };
+    // Its own measurement, running or done, worked this out already.
+    if let Some(offered) = scratch.offered.get(shared.as_ref()) {
+        if offered.axes & (1 << axis) != 0 {
+            return Ok(offered.extent[axis]);
         }
     }
+    let Some(above) = parent(ctx, container) else { return Ok(own) };
+    let above_shared = shared_id_for(ctx, &above);
+    ensure_modifiers(ctx, &above, &above_shared, scratch);
+    if scratch.modifiers.get(above_shared.as_ref()).unwrap().grid_layout.is_some() {
+        return Ok(own);
+    }
+    let above_box = box_for_scratch(ctx, &above, display, scratch, None, depth + 1)?.normalized();
+    if !above_box.attached && !scratch.measure_detached {
+        return Ok(own);
+    }
+    let above_content = padded_container_area(ctx, &above, &above_shared, above_box, scratch);
+    let offered =
+        offered_extent(ctx, &above, above_box, above_content, axis, display, scratch, depth + 1)?;
+    let extent = if axis == 0 { above_content.w } else { above_content.h };
+    let [scale, offset] = if axis == 0 { position.0 } else { position.1 };
+    let at = scale * extent + offset * above_content.scale;
+    let mut room = room_from(offered, at, layout_anchor(props.anchor)[axis]);
+    ensure_modifiers(ctx, container, &shared, scratch);
+    let (constraint, padding) = {
+        let mods = scratch.modifiers.get(shared.as_ref()).unwrap();
+        (mods.size_constraint, mods.padding.clone())
+    };
+    if let Some(constraint) = constraint {
+        room = room.min(constraint.bounds_at_scale(container_box.scale).1[axis]);
+    }
+    if let Some(padding) = padding {
+        let sides = padding_sides(ctx, &padding, container_box.w, container_box.h, container_box.scale);
+        room -= if axis == 0 { sides[0] + sides[1] } else { sides[2] + sides[3] };
+    }
+    Ok(finite_room(room))
+}
+
+/// `room` less the object's own UIPadding.
+fn room_less_padding(
+    ctx: &WorldRef,
+    id: &str,
+    shared_id: &Arc<str>,
+    mut room: [f64; 2],
+    own: Box2,
+    scratch: &mut LayoutScratch,
+) -> [f64; 2] {
+    ensure_modifiers(ctx, id, shared_id, scratch);
+    let padding = scratch.modifiers.get(shared_id.as_ref()).and_then(|mods| mods.padding.clone());
+    if let Some(padding) = padding {
+        let scale = own.scale.max(f64::MIN_POSITIVE);
+        for (axis, names) in [(0, ["PaddingLeft", "PaddingRight"]), (1, ["PaddingTop", "PaddingBottom"])] {
+            let extent = if axis == 0 { own.w.abs() } else { own.h.abs() };
+            for name in names {
+                room[axis] -= read_udim(ctx, &padding, name, extent, scale).unwrap_or(0.0);
+            }
+            room[axis] = room[axis].max(0.0);
+        }
+    }
+    room
+}
+
+/// A text object's text laid out in `room` (screen pixels), as TextBounds
+/// reads it. `capped` keeps only the lines of wrapped text that fit the
+/// room's height, at least one ("Welcome to my house!" at 14 wrapped in
+/// 20x24 reads 20, 14); an object that sizes itself takes that capped
+/// height (a wrapped line that needs five lines in a 60x45 room reads 55,
+/// 42, real 0.751, 24 Dec 2026, probe gui10). Text that does not wrap, and
+/// RichText wrapped or not, keeps all its lines: "Line one\nLine two\nLine
+/// three" at 14 reads 50, 42 in a 200x20 label, a 200x0 one, a TextBox or a
+/// TextButton alike (real 0.751, 23 Dec 2026).
+///
+/// TextScaled (which always comes with TextWrapped, see `world::
+/// text_wrap_twin`) takes the biggest whole size at which every word fits
+/// the width and the lines fit the height ("Welcome to my house!" in 25x24
+/// reads 24, 18: size 6, three lines, as "Welcome" at 7 is wider than 25).
+/// When no size fits, it lays out at the smallest size, breaking words. The
+/// size is in screen pixels whatever UIScale is above: under a Scale of 2,
+/// "Hello" in a 600x400 room reads 177, 100, as it does without one. It runs
+/// from 1 to 100, or between a UITextSizeConstraint's bounds; RichText
+/// without such a constraint has no upper bound: "<b>Hello</b>" reads 299,
+/// 161 in 300x200 and 1000, 541 in 1000x600, 186, 100 once a
+/// UITextSizeConstraint is there and 76, 40 with MaxTextSize 40. An empty
+/// text is as tall as the size it would get (0, 50 in 200x50, 0, 100 in
+/// 300x200), 0, TextSize when RichText (real 0.751, 24 Dec 2026, probes
+/// gui9 and gui10).
+fn text_in_room(
+    ctx: &WorldRef,
+    id: &str,
+    available: [f64; 2],
+    zoom: f64,
+    capped: bool,
+) -> Result<[f64; 2], String> {
     let wrapped = read_bool(ctx, id, "TextWrapped", false);
     let scaled = wrapped && read_bool(ctx, id, "TextScaled", false);
     let width = if wrapped {
@@ -2090,54 +2388,98 @@ fn measured_text_box(
     };
     let rich = read_bool(ctx, id, "RichText", false);
     let max_height = (capped && wrapped && !rich).then(|| available[1]);
-    let measured = if scaled {
-        let (minimum, maximum) = text_size_constraint_bounds(ctx, id, true);
-        let mut low = minimum.ceil() as u32;
+    let text = laid_out_text(ctx, id);
+    let empty = text.as_deref() == Some("");
+    let spacing = || number(&prop(ctx, id, "LineHeight", json!(1)), 1.);
+    let constrained = component(ctx, id, "UITextSizeConstraint").is_some();
+    // Runs under a `<font size>` tag keep their proportion to the others
+    // and a UITextSizeConstraint bounds each on its own (see below).
+    let run_bounds = |minimum: f64, maximum: f64| (rich && constrained).then_some([minimum, maximum.max(minimum)]);
+    if scaled && !(rich && empty) {
+        let (minimum, mut maximum) = text_size_constraint_bounds(ctx, id, true);
+        if rich && !constrained {
+            maximum = available[1].ceil().clamp(minimum, 32768.0);
+        }
+        // The sizes tried are those of the smallest run; the others follow
+        // in proportion: "A<font size=\"40\">B</font>C" at TextSize 20 in
+        // 300x80 reads 74, 80 (B at 80, A and C at 40), and "<font size=
+        // \"7\">Hi</font>" reads 58, 80 there, as "Hi" does. With a
+        // UITextSizeConstraint of 10 to 25 all three read as their text at
+        // 25 does (35, 25 and 19, 25): each run is kept in the bounds
+        // (real 0.751 client, 24 Dec 2026, probe gui13).
+        let ratio = if rich { smallest_run_ratio(ctx, id) } else { 1. };
+        let bounds = run_bounds(minimum, maximum);
+        let smallest = minimum.ceil() as u32;
+        let mut low = smallest;
         let mut high = maximum.floor().max(f64::from(low)) as u32;
+        if empty {
+            let spacing = spacing();
+            let fits = if spacing > 0. { (available[1] / spacing).floor() } else { f64::from(high) };
+            let size = fits.clamp(f64::from(low), f64::from(high));
+            return Ok([0., (size * spacing).ceil()]);
+        }
+        // The size one over the smallest is never taken: "W" reads 2, 2 at
+        // TextSize 2 and 3, 3 at 3, yet TextScaled in a 200x2 or a 2x50 label
+        // reads 1, 1, and 3, 3 in 200x3 (real 0.751 client, 24 Dec 2026,
+        // probe gui12).
+        let run_bounds = bounds;
+        let fits = |size: u32| -> Result<Option<[f64; 2]>, String> {
+            let bounds = text_measure_at_size(ctx, id, width, Some(f64::from(size) / ratio), None, true, run_bounds)?;
+            Ok((bounds[0] <= available[0] && bounds[1] <= available[1]).then_some(bounds))
+        };
         let mut best = None;
+        low = smallest.saturating_add(2);
         while low <= high {
             let middle = low + (high - low) / 2;
-            let bounds = text_measure_at_size(
-                ctx,
-                id,
-                width,
-                Some(f64::from(middle) * zoom),
-                None,
-                true,
-            )?;
-            if bounds[0] <= available[0] && bounds[1] <= available[1] {
+            if let Some(bounds) = fits(middle)? {
                 best = Some(bounds);
                 low = middle + 1;
-            } else if middle == 0 {
-                break;
             } else {
                 high = middle - 1;
             }
         }
-        match best {
-            Some(bounds) => bounds,
-            None => text_measure_at_size(
-                ctx,
-                id,
-                width,
-                Some(minimum.ceil().max(1.0) * zoom),
-                max_height,
-                false,
-            )?,
+        if best.is_none() {
+            best = fits(smallest.max(1))?;
         }
+        return match best {
+            Some(bounds) => Ok(bounds),
+            None => {
+                text_measure_at_size(ctx, id, width, Some(minimum.ceil().max(1.0) / ratio), max_height, false, run_bounds)
+            }
+        };
+    }
+    // A UITextSizeConstraint bounds the size in screen pixels, after any
+    // UIScale: under a Scale of 2, TextSize 14 with MaxTextSize 10 reads 19,
+    // 10 (as with no UIScale at all), and TextSize 5 with MinTextSize 20
+    // reads 37, 20; under 0.5, TextSize 14 with MaxTextSize 10 is 7 pixels
+    // (14, 7) (real 0.751 client, 24 Dec 2026, probe gui11).
+    //
+    // In RichText each run is bounded on its own: "<font size=\"40\">Hi
+    // </font>" at TextSize 20 reads 29, 40, 8, 10 with MaxTextSize 10, 22, 30
+    // with 30, 29, 40 with MinTextSize 30 and 36, 50 with 50; "A<font size=
+    // \"40\">B</font>C" reads 38, 40, 15, 10 with MaxTextSize 10 and 47, 40
+    // with MinTextSize 30 (probe gui13).
+    let (minimum, maximum) = text_size_constraint_bounds(ctx, id, false);
+    let size = read_f64(ctx, id, "TextSize", 14.);
+    let plain = if constrained {
+        (size * zoom).clamp(minimum, maximum)
     } else {
-        let (minimum, maximum) = text_size_constraint_bounds(ctx, id, false);
-        let size = read_f64(ctx, id, "TextSize", 14.).clamp(minimum, maximum) * zoom;
-        let mut bounds = text_measure_at_size(ctx, id, width, Some(size), max_height, false)?;
-        // An empty label or button still holds one line: TextBounds 0, 14 at
-        // TextSize 14 (read on a real 0.751 client, 23 Dec 2026).
-        if prop(ctx, id, "Text", Json::Null).as_str() == Some("") {
-            let spacing = number(&prop(ctx, id, "LineHeight", json!(1)), 1.);
-            bounds[1] = (size * spacing).ceil();
-        }
-        bounds
+        size.clamp(minimum, maximum) * zoom
     };
-    Ok((measured, available))
+    // Text of spaces and tabs alone takes no room at all: "   " and "\t" read
+    // 0, 0, where "" reads 0, 14 and "\n" 0, 28 (probe gui13).
+    if text.as_deref().is_some_and(|text| !text.is_empty() && text.chars().all(|c| c == ' ' || c == '\t')) {
+        return Ok([0., 0.]);
+    }
+    let bounds = run_bounds(minimum, maximum);
+    let laid_out = if bounds.is_some() { size * zoom } else { plain };
+    let mut bounds = text_measure_at_size(ctx, id, width, Some(laid_out), max_height, false, bounds)?;
+    // An empty label or button still holds one line: TextBounds 0, 14 at
+    // TextSize 14 (read on a real 0.751 client, 23 Dec 2026).
+    if empty {
+        bounds[1] = (plain * spacing()).ceil();
+    }
+    Ok(bounds)
 }
 
 fn text_bounds(lua: &mlua::Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Option<mlua::Value>> {
@@ -2151,7 +2493,7 @@ fn text_bounds(lua: &mlua::Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Option
     if !gui_tree_is_rooted(ctx, id) {
         return display_vector(lua, 0., 0.).map(Some);
     }
-    let (bounds, _) = measured_text_box(ctx, id, true).map_err(err)?;
+    let (bounds, _, _) = measured_text_box(ctx, id, true).map_err(err)?;
     display_vector(lua, bounds[0], bounds[1]).map(Some)
 }
 
@@ -2218,13 +2560,18 @@ fn last_text_fits(ctx: &WorldRef, id: &str) -> bool {
 }
 
 fn text_fits_now(ctx: &WorldRef, id: &str) -> Result<bool, String> {
-    let (bounds, available) = measured_text_box(ctx, id, false)?;
-    // Text that does not wrap only has to fit across: TextScaled text measured
-    // 216, 24 fits a 300x10 label, and three 14 px lines (50, 42) fit a 200x20
-    // or a 200x0 one on a real 0.751 client (23 Dec 2026). RichText has to fit
-    // both ways (those three lines in bold do not fit 200x20).
-    let across_only =
-        !read_bool(ctx, id, "TextWrapped", false) && !read_bool(ctx, id, "RichText", false);
+    let (bounds, available, automatic) = measured_text_box(ctx, id, false)?;
+    // Text that does not wrap only has to fit across: a line measured 216, 24
+    // fits a 300x10 label, and three 14 px lines (50, 42) fit a 200x20 or a
+    // 200x0 one on a real 0.751 client (23 Dec 2026). RichText has to fit
+    // both ways (those three lines in bold do not fit 200x20), and so does
+    // the text of an object that sizes itself, against the room it has (see
+    // `automatic_room`): "Hello world" (57, 14) in a label 5 high with
+    // AutomaticSize X does not fit, nor does a 245 wide line in a label that
+    // grew to 245 in a 120 wide frame (24 Dec 2026, probes gui7 and gui9).
+    let across_only = automatic == 0
+        && !read_bool(ctx, id, "TextWrapped", false)
+        && !read_bool(ctx, id, "RichText", false);
     Ok(bounds[0] <= available[0] && (across_only || bounds[1] <= available[1]))
 }
 
@@ -2528,7 +2875,7 @@ fn compute_box_uncached(
                 id,
                 shared_id,
                 display,
-                pb,
+                (&p, parent_box, pb),
                 (px, py),
                 anchor,
                 own_scale,
@@ -2829,7 +3176,7 @@ fn root_object_box(
             id,
             shared_id,
             display,
-            nowhere,
+            ("", nowhere, nowhere),
             (px, py),
             anchor,
             own_scale,
@@ -2932,7 +3279,7 @@ fn automatic_size(
     id: &str,
     shared_id: &Arc<str>,
     display: DisplayInfo,
-    parent: Box2,
+    (parent_id, parent_box, parent): (&str, Box2, Box2),
     position: ([f64; 2], [f64; 2]),
     anchor: [f64; 2],
     own_scale: f64,
@@ -2942,15 +3289,69 @@ fn automatic_size(
 ) -> Result<Box2, String> {
     // Text outside the DataModel is not measured (see `with_unrooted_scratch`).
     let text_node = is_text_object(ctx, id) && !scratch.unrooted;
-    if text_node && read_bool(ctx, id, "TextScaled", false) {
-        return Err("TextScaled with AutomaticSize is unsupported".into());
-    }
     ensure_modifiers(ctx, id, shared_id, scratch);
     let (own_padding_id, own_size_constraint, children_range) = {
         let mods = scratch.modifiers.get(shared_id.as_ref()).unwrap();
         (mods.padding.clone(), mods.size_constraint, mods.gui_children_range)
     };
     let size_bounds = own_size_constraint.map(|sc| sc.bounds_at_scale(base.scale));
+    // The room the object has, and with it what it leaves what it holds.
+    // Children read that while this measurement runs and after it, so it is
+    // noted before anything else (a remembered result returns early).
+    let room = automatic_room(
+        ctx,
+        id,
+        shared_id,
+        display,
+        scratch,
+        (parent_id, parent_box, parent),
+        position,
+        anchor,
+        automatic,
+        base,
+    )?;
+    let room = room_less_padding(ctx, id, shared_id, room, base, scratch);
+    let outer = scratch
+        .offered
+        .insert(Arc::clone(shared_id), Offered { extent: room, axes: automatic, measuring: true });
+    let result = automatic_size_in_room(
+        ctx, id, shared_id, display, parent, position, anchor, own_scale, automatic, base, room,
+        text_node, own_padding_id, size_bounds, children_range, scratch,
+    );
+    // An outer measurement of this same object (see `box_for_scratch`) goes
+    // on with what it had.
+    match outer {
+        Some(outer) if outer.measuring => {
+            scratch.offered.insert(Arc::clone(shared_id), outer);
+        }
+        _ => {
+            if let Some(offered) = scratch.offered.get_mut(shared_id.as_ref()) {
+                offered.measuring = false;
+            }
+        }
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn automatic_size_in_room(
+    ctx: &WorldRef,
+    id: &str,
+    shared_id: &Arc<str>,
+    display: DisplayInfo,
+    parent: Box2,
+    position: ([f64; 2], [f64; 2]),
+    anchor: [f64; 2],
+    own_scale: f64,
+    automatic: i64,
+    base: Box2,
+    room: [f64; 2],
+    text_node: bool,
+    own_padding_id: Option<Arc<str>>,
+    size_bounds: Option<([f64; 2], [f64; 2])>,
+    children_range: (u32, u32),
+    scratch: &mut LayoutScratch,
+) -> Result<Box2, String> {
     let memo_key = {
         let [p0, p1, p2, p3, p4] = area_key_bits(parent);
         let [b0, b1, b2, b3, b4] = area_key_bits(base);
@@ -2964,6 +3365,8 @@ fn automatic_size(
                 anchor[1].to_bits(),
                 own_scale.to_bits(),
                 automatic as u64,
+                room[0].to_bits(),
+                room[1].to_bits(),
             ],
         )
     };
@@ -2971,6 +3374,13 @@ fn automatic_size(
         return Ok(*b);
     }
     let reads_before = scratch.provisional_reads;
+    // The text, laid out in the room the object has (see `automatic_room`
+    // and `text_in_room`): what it takes is what the object grows to.
+    let text = if text_node {
+        Some(text_in_room(ctx, id, room, text_scale(base.scale), true)?)
+    } else {
+        None
+    };
     let mut local = scratch.auto_boxes_pool.pop().unwrap_or_default();
     let result = (|| -> Result<Box2, String> {
         let mut candidate = base;
@@ -3023,23 +3433,12 @@ fn automatic_size(
             if automatic & 2 != 0 {
                 next.h = next.h.max(extent[1] + padding[2] + padding[3]);
             }
-            if text_node {
+            if let Some(text) = text {
                 if automatic & 1 != 0 {
-                    let measured = text_measure(ctx, id, 0., base.scale)?;
-                    next.w = next.w.max(measured[0] + padding[0] + padding[1]);
-                }
-                if let Some((min, max)) = size_bounds {
-                    next.w = next.w.clamp(min[0], max[0]);
-                    next.h = next.h.clamp(min[1], max[1]);
+                    next.w = next.w.max(text[0] + padding[0] + padding[1]);
                 }
                 if automatic & 2 != 0 {
-                    let width = if read_bool(ctx, id, "TextWrapped", false) {
-                        (next.w - padding[0] - padding[1]).max(0.)
-                    } else {
-                        0.
-                    };
-                    let measured = text_measure(ctx, id, width, base.scale)?;
-                    next.h = next.h.max(measured[1] + padding[2] + padding[3]);
+                    next.h = next.h.max(text[1] + padding[2] + padding[3]);
                 }
             }
             if let Some((min, max)) = size_bounds {
@@ -3222,7 +3621,7 @@ fn apply_list_layout(
                     &child,
                     &child,
                     display,
-                    area,
+                    (parent_shared.as_ref(), area, area),
                     (px, py),
                     child_props.anchor,
                     own_scale,
@@ -3238,8 +3637,10 @@ fn apply_list_layout(
         if let Some(aspect) = child_aspect {
             apply_aspect_ratio_mod(aspect, &mut w, &mut h, true)?;
         }
+        // UIFlexAlignment Fill grows every item alike and shrinks each in
+        // proportion to its size (see the distribution below).
         let mut grow = if main_flex == 1 { 1. } else { 0. };
-        let mut shrink = 0.;
+        let mut shrink = grow;
         let mut alignment = line_alignment;
         if alignment == 0 && cross_flex_mode != 0 {
             alignment = 4
@@ -3256,8 +3657,9 @@ fn apply_list_layout(
                     shrink = 1.
                 }
                 4 => {
-                    grow = read_f64(ctx, flex, "GrowRatio", 0.);
-                    shrink = read_f64(ctx, flex, "ShrinkRatio", 0.)
+                    let world = ctx.borrow();
+                    grow = read_prop_parsed(&world, flex, "GrowRatio", number_any).unwrap_or(0.);
+                    shrink = read_prop_parsed(&world, flex, "ShrinkRatio", number_any).unwrap_or(0.);
                 }
                 _ => return Err("invalid UIFlexItem.FlexMode".into()),
             }
@@ -3265,9 +3667,6 @@ fn apply_list_layout(
             if own_alignment != 0 {
                 alignment = own_alignment;
             }
-        }
-        if grow < 0. || shrink < 0. || !grow.is_finite() || !shrink.is_finite() {
-            return Err("UIFlexItem ratios must be finite and nonnegative".into());
         }
         if child_aspect.is_some() {
             min = [w, h];
@@ -3302,6 +3701,19 @@ fn apply_list_layout(
     });
     if sort == 1 {
         custom_sort(ctx, layout, &mut items, |item| &item.id);
+    }
+    // A ratio that is negative, NaN or infinite stops the whole list from
+    // growing (or shrinking), the items with good ratios too. Two 50 wide
+    // items in a 200 wide list with GrowRatio 2 and 1 read 116.666672 and
+    // 83.3333359 wide; with -1, NaN or an infinity for the first, both stay
+    // 50, and two 150 wide ones stay 150 for such a ShrinkRatio (real 0.751
+    // client, 24 Dec 2026, probe gui10).
+    let bad = |ratio: f64| !(ratio.is_finite() && ratio >= 0.);
+    if items.iter().any(|item| bad(item.grow)) {
+        items.iter_mut().for_each(|item| item.grow = 0.);
+    }
+    if items.iter().any(|item| bad(item.shrink)) {
+        items.iter_mut().for_each(|item| item.shrink = 0.);
     }
     // A list with a number in it that is no number places nothing: each
     // item keeps the position it had (0, 0, the screen's corner, if it never
@@ -3354,12 +3766,21 @@ fn apply_list_layout(
     if !line.is_empty() {
         lines.push(line)
     }
+    // Room over is shared out by GrowRatio; room short is taken off by
+    // ShrinkRatio times the item's size. Each share is 32-bit arithmetic,
+    // `size + room * (weight / weights)`. Read on a real 0.751 client, 24 Dec
+    // 2026 (probes gui10 and gui11): three 50 wide items with GrowRatio 1, 2
+    // and 3 in 400 read 91.6666718, 133.333344 and 175; items 100, 250 and
+    // 150 wide with ShrinkRatio 1, 2 and 3 read 90.4761887, 202.380951 and
+    // 107.142853 (not 83.3, 216.7 and 100); under HorizontalFlex Fill items
+    // 30, 60 and 90 wide with Padding 7 read 98.6666718, 128.666672 and
+    // 158.666672 in 400 and 14.333333, 28.666666 and 43 in 100.
+    let mut line_shares: Vec<Option<(f32, Vec<f32>)>> = Vec::with_capacity(lines.len());
     for line in &lines {
         let axis = if direction == 0 { 0 } else { 1 };
-        let mut total = line
-            .iter()
-            .map(|i| if axis == 0 { items[*i].w } else { items[*i].h })
-            .sum::<f64>();
+        let size_of = |item: &Item| if axis == 0 { item.w } else { item.h };
+        let basis: Vec<f64> = line.iter().map(|i| size_of(&items[*i])).collect();
+        let total = basis.iter().sum::<f64>();
         let minimum_edges = if main_flex == 2 {
             pad
         } else if main_flex == 4 {
@@ -3368,49 +3789,45 @@ fn apply_list_layout(
             0.
         };
         let mut delta = main - total - pad * (line.len().saturating_sub(1) as f64) - minimum_edges;
-        for _ in 0..line.len() {
+        let mut shares = None;
+        for round in 0..line.len() {
             if delta.abs() < 1e-9 {
                 break;
             }
             let growing = delta > 0.;
-            let weight = line
+            let weights: Vec<f64> = line
                 .iter()
-                .map(|i| {
+                .zip(&basis)
+                .map(|(i, basis)| {
                     let item = &items[*i];
-                    let current = if axis == 0 { item.w } else { item.h };
-                    let (lo, hi) = if axis == 0 {
-                        (item.min[0], item.max[0])
-                    } else {
-                        (item.min[1], item.max[1])
-                    };
-                    if (growing && current < hi) || (!growing && current > lo) {
-                        if growing {
-                            item.grow
-                        } else {
-                            item.shrink
-                        }
+                    let current = size_of(item);
+                    let (lo, hi) = (item.min[axis], item.max[axis]);
+                    if growing && current < hi {
+                        item.grow
+                    } else if !growing && current > lo {
+                        item.shrink * basis.max(0.)
                     } else {
                         0.
                     }
                 })
-                .sum::<f64>();
+                .collect();
+            let weight = weights.iter().sum::<f64>();
             if weight <= 0. {
                 break;
             }
             let mut consumed = 0.;
-            for i in line {
-                let item = &mut items[*i];
-                let current = if axis == 0 { item.w } else { item.h };
-                let rate = if growing { item.grow } else { item.shrink };
-                let (lo, hi) = if axis == 0 {
-                    (item.min[0], item.max[0])
-                } else {
-                    (item.min[1], item.max[1])
-                };
-                if rate <= 0. || (growing && current >= hi) || (!growing && current <= lo) {
+            let mut clamped = false;
+            for (i, rate) in line.iter().zip(&weights) {
+                if *rate <= 0. {
                     continue;
                 }
-                let next = (current + delta * rate / weight).clamp(lo, hi);
+                let item = &mut items[*i];
+                let current = if axis == 0 { item.w } else { item.h };
+                let (lo, hi) = (item.min[axis], item.max[axis]);
+                let share = delta as f32 * (*rate as f32 / weight as f32);
+                let wanted = f64::from(current as f32 + share);
+                let next = wanted.clamp(lo, hi);
+                clamped |= next != wanted;
                 consumed += next - current;
                 if axis == 0 {
                     item.w = next
@@ -3418,13 +3835,38 @@ fn apply_list_layout(
                     item.h = next
                 }
             }
-            total += consumed;
+            // One round with nothing held at a bound: where each item
+            // starts follows from the weights before it (see below).
+            shares = (round == 0 && !clamped).then(|| {
+                let mut before = 0f32;
+                let fractions: Vec<f32> = weights
+                    .iter()
+                    .map(|rate| {
+                        let fraction = before / weight as f32;
+                        before += *rate as f32;
+                        fraction
+                    })
+                    .collect();
+                (delta as f32, fractions)
+            });
             delta -= consumed;
-            let _ = total;
-            if consumed.abs() < 1e-9 {
+            if consumed.abs() < 1e-9 || !clamped {
                 break;
             }
         }
+        line_shares.push(shares.map(|(room, fractions)| {
+            let mut start = 0f64;
+            let starts: Vec<f32> = fractions
+                .iter()
+                .zip(&basis)
+                .map(|(fraction, basis)| {
+                    let at = start as f32 + room * fraction;
+                    start += basis + pad;
+                    at
+                })
+                .collect();
+            (room, starts)
+        }));
     }
     let mut line_cross: Vec<f64> = lines
         .iter()
@@ -3531,7 +3973,15 @@ fn apply_list_layout(
             }
         };
         let mut cursor = main_offset;
-        for i in line {
+        // Flexed items start where the sizes before them and their share of
+        // the room put them, not at the sum of the flexed sizes: after 50
+        // wide items grown to 91.6666718 and 133.333344 the third reads 225,
+        // not 225.000015 (real 0.751 client, 24 Dec 2026, probe gui11).
+        let starts = line_shares[line_idx].as_ref().filter(|_| main_flex <= 1).map(|(_, starts)| starts);
+        for (place, i) in line.iter().enumerate() {
+            if let Some(starts) = starts {
+                cursor = main_offset + f64::from(starts[place]);
+            }
             let item = &items[*i];
             let mut item_w = item.w;
             let mut item_h = item.h;
@@ -3899,6 +4349,7 @@ fn apply_grid_layout(
 
 fn resolve_gui_child_size_for_layout(
     ctx: &WorldRef,
+    container: &str,
     child: &Arc<str>,
     display: DisplayInfo,
     area: Box2,
@@ -3942,7 +4393,7 @@ fn resolve_gui_child_size_for_layout(
             child,
             child,
             display,
-            area,
+            (container, area, area),
             (px, py),
             child_props.anchor,
             own_scale,
@@ -4020,7 +4471,8 @@ fn apply_page_layout(
         if !child_props.visible {
             continue;
         }
-        let (w, h) = resolve_gui_child_size_for_layout(ctx, &child, display, area, scratch)?;
+        let (w, h) =
+            resolve_gui_child_size_for_layout(ctx, parent_shared, &child, display, area, scratch)?;
         let name = if sort == 0 {
             header_name_string(ctx, &child)
         } else {
@@ -5796,10 +6248,121 @@ fn apply_layout(
             "ApplyLayout requires UIListLayout, UIGridLayout, UIPageLayout, or UITableLayout",
         ));
     }
+    run_custom_sort(lua, ctx, id)?;
     // Layout is derived lazily from the current world, so resolving content
     // size performs the same bounded layout pass used by all geometry reads.
     let _ = absolute_content_size(lua, ctx, id)?;
     Ok(mlua::MultiValue::new())
+}
+
+const CUSTOM_SORT_REGISTRY: &str = "Rove.CustomSortFunctions";
+
+/// SetCustomSortFunction is deprecated and still does something. With
+/// SortOrder Custom it sorts the layout's items at once, and ApplyLayout
+/// sorts them again; a layout pass on its own never calls the function, and
+/// under another SortOrder nothing is called. The function is called with
+/// two nils, so all it can do is answer true or false. The sort is a merge
+/// sort from the bottom up over the items in the order they joined the
+/// container (whatever order the layout had): neighbours are merged into
+/// pairs, pairs into fours and so on, and each call asks whether the next
+/// item of the right run goes before the next of the left one. For items
+/// made d, b, e, a, c, a function that always answers true is called five
+/// times and leaves them c, a, e, b, d; one that always answers false is
+/// called eight times and leaves them d, b, e, a, c; answers true, false,
+/// true, ... take seven calls and give e, c, b, a, d. An answer that is no
+/// boolean raises "Custom sort callback did not return bool", an error in
+/// the function "Custom sort callback generated an error: <message>", nil
+/// for the function "Empty sort function", and a value that is no function
+/// "Unable to cast double to Function"; the items stay as they were then
+/// (real 0.751 client, 24 Dec 2026, probes gui10, gui11 and gui12).
+fn set_custom_sort_function(
+    lua: &mlua::Lua,
+    ctx: &WorldRef,
+    id: &str,
+    args: mlua::MultiValue,
+) -> mlua::Result<mlua::MultiValue> {
+    let callback = match args.into_iter().next() {
+        None | Some(mlua::Value::Nil) => mlua::Value::Nil,
+        Some(function @ mlua::Value::Function(_)) => function,
+        Some(other) => {
+            return Err(err(format!(
+                "Unable to cast {} to Function",
+                super::arg_cast::cast_source_name(lua, &other)
+            )))
+        }
+    };
+    let table = match lua.named_registry_value::<Option<mlua::Table>>(CUSTOM_SORT_REGISTRY)? {
+        Some(table) => table,
+        None => {
+            let table = lua.create_table()?;
+            lua.set_named_registry_value(CUSTOM_SORT_REGISTRY, &table)?;
+            table
+        }
+    };
+    let empty = callback.is_nil();
+    table.raw_set(id, callback)?;
+    if empty && read_enum(ctx, id, "SortOrder", 0) == 1 {
+        return Err(err("Empty sort function"));
+    }
+    run_custom_sort(lua, ctx, id)?;
+    Ok(mlua::MultiValue::new())
+}
+
+fn run_custom_sort(lua: &mlua::Lua, ctx: &WorldRef, id: &str) -> mlua::Result<()> {
+    let Some(table) = lua.named_registry_value::<Option<mlua::Table>>(CUSTOM_SORT_REGISTRY)? else {
+        return Ok(());
+    };
+    let mlua::Value::Function(callback) = table.raw_get::<mlua::Value>(id)? else {
+        return Ok(());
+    };
+    if !ctx.borrow().nodes.is_live(id) {
+        table.raw_set(id, mlua::Value::Nil)?;
+        return Ok(());
+    }
+    if read_enum(ctx, id, "SortOrder", 0) != 1 {
+        return Ok(());
+    }
+    let Some(container) = parent(ctx, id) else { return Ok(()) };
+    let mut order = layout_memory::gui_objects(&ctx.borrow(), &container);
+    let right_first = || -> mlua::Result<bool> {
+        match callback.call::<mlua::Value>((mlua::Value::Nil, mlua::Value::Nil)) {
+            Ok(mlua::Value::Boolean(answer)) => Ok(answer),
+            Ok(_) => Err(err("Custom sort callback did not return bool")),
+            Err(error) => {
+                let message = match &error {
+                    mlua::Error::RuntimeError(message) => message.clone(),
+                    other => other.to_string(),
+                };
+                let message = message.split("\nstack traceback:").next().unwrap_or_default();
+                Err(err(format!("Custom sort callback generated an error: {message}")))
+            }
+        }
+    };
+    let mut width = 1;
+    while width < order.len() {
+        let mut merged = Vec::with_capacity(order.len());
+        for run in order.chunks(2 * width) {
+            let (left, right) = run.split_at(width.min(run.len()));
+            let (mut l, mut r) = (0, 0);
+            while l < left.len() && r < right.len() {
+                if right_first()? {
+                    merged.push(Arc::clone(&right[r]));
+                    r += 1;
+                } else {
+                    merged.push(Arc::clone(&left[l]));
+                    l += 1;
+                }
+            }
+            merged.extend(left[l..].iter().cloned());
+            merged.extend(right[r..].iter().cloned());
+        }
+        order = merged;
+        width *= 2;
+    }
+    ctx.borrow().gui_memory.keep_custom_order(shared_id_for(ctx, id), order);
+    // No property changed, so nothing else drops the boxes read before.
+    ABSOLUTE_BOXES.with(|cell| *cell.borrow_mut() = None);
+    Ok(())
 }
 fn is_descendant(ctx: &WorldRef, id: &str, ancestor: &str) -> bool {
     if id == ancestor {
@@ -6377,6 +6940,9 @@ pub fn install(lua: &mlua::Lua, ctx: &WorldRef) -> mlua::Result<()> {
     world::register_method(ctx, "UIGridLayout", "ApplyLayout", apply_layout);
     world::register_method(ctx, "UIPageLayout", "ApplyLayout", apply_layout);
     world::register_method(ctx, "UITableLayout", "ApplyLayout", apply_layout);
+    for class in ["UIListLayout", "UIGridLayout", "UIPageLayout", "UITableLayout"] {
+        world::register_method(ctx, class, "SetCustomSortFunction", set_custom_sort_function);
+    }
     world::register_method(ctx, "UIPageLayout", "Next", page_layout_next);
     world::register_method(ctx, "UIPageLayout", "Previous", page_layout_previous);
     world::register_method(ctx, "UIPageLayout", "JumpTo", page_layout_jump_to);

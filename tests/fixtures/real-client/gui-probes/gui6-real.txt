@@ -1,0 +1,25 @@
+screen=1000, 600
+T1.scaledPlain=true 0, -58 200, 50 b=89, 50 f=true ts=14
+T2.scaledAutoXY=true 0, -58 200, 100 b=177, 100 f=true ts=14
+T3.scaledAutoX=true 0, -58 200, 50 b=89, 50 f=true ts=14
+T4.scaledAutoY=true 0, -58 200, 100 b=177, 100 f=true ts=14
+T5.zeroAutoXY=true 0, -58 177, 100 b=177, 100 f=true ts=14
+T6.widthAutoY=true 0, -58 200, 100 b=177, 100 f=true ts=14 / 0, -58 200, 600 b=188, 600 f=true ts=14
+T7.maxTextSize=true 0, -58 200, 50 b=37, 20 f=true ts=14 / 0, -58 200, 50 b=33, 18 f=true ts=14
+T8.button=true 0, -58 200, 100 b=177, 100 f=true ts=14 / 0, -58 54, 30 b=54, 30 f=true ts=14
+T9.inList=true 200, 150 / 10, -18 200, 100 b=177, 100 f=true ts=14 / 10, 82 54, 30 b=54, 30 f=true ts=14 / 10, -38 10, 20
+T10.wrapped=true 0, -58 746, 100 b=746, 100 f=true ts=14 / 0, -58 60, 116 b=60, 116 f=true ts=14
+T11.notScaledAuto=true 0, -58 200, 50 b=26, 14 f=true ts=14 / 0, -58 200, 100 b=177, 100 f=true ts=14 / 0, -58 200, 50 b=89, 50 f=true ts=14
+T12.autoFrameWithScaledLabel=true 10, -38 177, 100 / 10, -38 177, 100 b=177, 100 f=true ts=14
+M1.listThenGrid=true 10, 60 0, 0 / 10, -38 10, 30 / 10, -8 10, 30 // 105, 20 / 10, -38 50, 20 / 65, -38 50, 20
+M2.gridThenList=true 0, 0 105, 20 / 10, -38 50, 20 / 65, -38 50, 20 // 10, 60 / 10, -38 10, 30 / 10, -8 10, 30
+M3.twoLists=true 10, 64 0, 0 / 10, -38 10, 30 / 10, -4 10, 30
+M4.listAndPage=true 10, 60 0, 200 / 10, -38 10, 30 / 10, -8 10, 30
+M5.twoPaddingsTwoScales=true 20, -38 10, 30 / 40, -31 10, 30 / 10, -38 150, 150 / 10, -38 150, 75
+C1.customSortList=true Enum.SortOrder.Name: 10, -18 10, 10 10, -38 10, 20 10, -8 10, 30 / true Enum.SortOrder.Custom: 10, -18 10, 10 10, -38 10, 20 10, -8 10, 30 / name: 10, -18 10, 10 10, -38 10, 20 10, -8 10, 30 / order: 10, 12 10, 10 10, -8 10, 20 10, -38 10, 30
+C2.customSortGrid=true Enum.SortOrder.Name: 65, -38 10, -38 120, -38 / Enum.SortOrder.Custom: 65, -38 10, -38 120, -38 / name: 65, -38 10, -38 120, -38
+G1.minSizeInGrid=true 160, 45 3, 2 / 30, -28 120, 0 / 10, -13 50, 20 / 65, -13 50, 20 // 20, -33 30, 10 / 65, -38 50, 20
+G2.wideMinInNarrowGrid=true 325, 45 6, 2 / 22.5, -28 300, 0 / 10, -13 50, 20
+G3.aspectInGridAndList=true 25, -38 20, 20 / 65, -38 50, 20 // 20, 50 / 10, -38 20, 20 / 10, -18 10, 30
+G4.scaleInList=true 20, 70 / 10, -38 20, 40 / 10, 2 10, 30 // 105, 20 / -15, -48 100, 40 / 65, -38 50, 20
+DONE

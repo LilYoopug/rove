@@ -1,0 +1,22 @@
+screen=1000, 600
+S1.boundsFirst=true 26, 14 then 200, 50 b=26, 14 f=true
+S2.helloNoWrap=true 200x50: b=26, 14 f=true | 200x20: b=26, 14 f=true | 200x10: b=26, 14 f=true | 200x5: b=26, 14 f=true | 200x0: b=26, 14 f=true | 40x50: b=26, 14 f=true | 20x50: b=26, 14 f=false | 5x50: b=26, 14 f=false | 0x50: b=26, 14 f=false | 200x150: b=26, 14 f=true | 1000x400: b=26, 14 f=true | 89x50: b=26, 14 f=true | 88x50: b=26, 14 f=true
+S3.helloWrap=true 200x50: b=89, 50 f=true | 200x20: b=37, 20 f=true | 200x10: b=19, 10 f=true | 200x5: b=11, 5 f=true | 200x0: b=4, 1 f=false | 40x50: b=40, 22 f=true | 20x50: b=19, 10 f=true | 5x50: b=4, 1 f=true | 0x50: b=1, 6 f=false | 200x150: b=177, 100 f=true | 1000x400: b=177, 100 f=true | 89x50: b=89, 50 f=true | 88x50: b=88, 49 f=true
+S4.threeNoWrap=true 200x20: b=50, 42 f=true | 200x27: b=50, 42 f=true | 200x42: b=50, 42 f=true | 200x45: b=50, 42 f=true | 200x60: b=50, 42 f=true | 200x300: b=50, 42 f=true | 30x300: b=50, 42 f=false | 1000x600: b=50, 42 f=true
+S5.threeWrap=true 200x20: b=23, 18 f=true | 200x27: b=33, 27 f=true | 200x42: b=50, 42 f=true | 200x45: b=53, 45 f=true | 200x60: b=70, 60 f=true | 200x300: b=199, 276 f=true | 30x300: b=30, 96 f=true | 1000x600: b=336, 300 f=true
+S6.longNoWrap=true 200x50: b=245, 14 f=false | 200x200: b=245, 14 f=false | 60x200: b=245, 14 f=false | 1000x50: b=245, 14 f=true | 1000x600: b=245, 14 f=true | 400x100: b=245, 14 f=true
+S7.longWrap=true 200x50: b=198, 44 f=true | 200x200: b=200, 164 f=true | 60x200: b=59, 184 f=true | 1000x50: b=834, 50 f=true | 1000x600: b=868, 200 f=true | 400x100: b=395, 90 f=true
+S8.afterFrame=true 200, 20 b=50, 42 f=true / 200, 50 b=26, 14 f=true / 200, 20 b=23, 18 f=true // 200, 20 b=50, 42 f=true / 200, 50 b=26, 14 f=true / 200, 20 b=23, 18 f=true
+S9.toggle=true 200, 50 b=26, 14 f=true / on 200, 50 b=89, 50 f=true / size30 200, 50 b=89, 50 f=true ts=30 / off 200, 50 b=54, 30 f=true / three 200, 20 b=23, 18 f=true / size8 200, 20 b=23, 18 f=true / size100 200, 20 b=23, 18 f=true
+S10.constraint=true min1 max20 200, 50 b=26, 14 f=true | min30 max100 200, 50 b=54, 30 f=true | min30 max100 200, 20 b=54, 30 f=true | min30 max100 200, 20 b=54, 30 f=false | min40 max20 200, 50 b=72, 40 f=true | min1 max100 200, 50 b=26, 14 f=true | min1 max100 1000, 400 b=26, 14 f=true | min1 max1 200, 50 b=4, 1 f=true
+S11.classes=true 200, 50 b=26, 14 f=true / 200, 50 b=26, 14 f=true / rich 200, 50 b=28, 14 f=true / empty 200, 50 b=0, 14 f=true
+S12.underScale=true 400, 100 b=51, 28 f=true / 400, 100 b=51, 28 f=true
+S13.autoInFrame=true Y 200, 14 b=245, 14 f=false / X 245, 50 b=245, 14 f=true / XY 245, 14 b=245, 14 f=true
+S14.autoInSmallFrame=true Y 100, 14 b=245, 14 f=false / helloY 100, 14 b=26, 14 f=true / X 26, 30 b=26, 14 f=true / XY 26, 14 b=26, 14 f=true
+S15.autoInScreen=true Y 200, 14 b=245, 14 f=false / X 245, 50 b=245, 14 f=true / XY 245, 14 b=245, 14 f=true / XYwrapped 868, 200 b=868, 200 f=true
+S16.autoWidths=true 20: 20, 14 b=245, 14 f=false | 60: 60, 14 b=245, 14 f=false | 100: 100, 14 b=245, 14 f=false | 200: 200, 14 b=245, 14 f=false | 400: 400, 14 b=245, 14 f=true | 900: 900, 14 b=245, 14 f=true
+S17.autoHeights=true 5: 57, 5 b=57, 14 f=false | 20: 57, 20 b=57, 14 f=true | 60: 57, 60 b=57, 14 f=true | 100: 57, 100 b=57, 14 f=true | 150: 57, 150 b=57, 14 f=true
+S18.autoPaddingAndMax=true padded 36, 21 b=26, 14 f=true / max150x60 26, 14 b=26, 14 f=true / maxText40 26, 14 b=26, 14 f=true / wrappedY 200, 100 b=177, 100 f=true / threeXY 200, 42 b=50, 42 f=true / threeY 200, 42 b=50, 42 f=true
+S19.plainAuto=true Y60 60, 28 b=57, 28 f=true / XY 245, 14 b=245, 14 f=true / X 245, 20 b=245, 14 f=true / Ynowrap 60, 14 b=111, 14 f=false
+S20.scaledInList=true 76, 30 / 26, 30 b=26, 14 f=true / 50, 14 b=26, 14 f=true
+DONE

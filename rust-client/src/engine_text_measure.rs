@@ -10,7 +10,11 @@ use std::{
     sync::Arc,
 };
 
-const MAX_REQUEST: usize = 64 * 1024;
+/// A request carries its text, and RichText its runs as well: a real client
+/// lays out any text a property holds (200,000 bytes at most), where this
+/// used to stop at 64 KiB and the layout at 4096 bytes, so a long label's
+/// TextBounds raised an error.
+const MAX_REQUEST: usize = 4 * 1024 * 1024;
 const MAX_CACHE_BYTES: usize = 512 * 1024;
 const MAX_CACHE_ENTRIES: usize = 128;
 
@@ -238,7 +242,7 @@ mod tests {
         assert_eq!(cache.get(b"1"), None);
         assert_eq!(cache.get(b"0"), Some([0.0, 10.0]));
         for i in 0..100 {
-            cache.insert(&vec![i; MAX_REQUEST], [1.0, 2.0]);
+            cache.insert(&vec![i; 64 * 1024], [1.0, 2.0]);
             assert!(cache.bytes <= MAX_CACHE_BYTES);
             assert!(cache.entries.len() <= MAX_CACHE_ENTRIES);
         }

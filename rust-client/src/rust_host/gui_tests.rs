@@ -597,9 +597,11 @@ fn content_text_follows_visible_text_without_mutating_source_or_signaling_style_
             value.Text = "<i>Rain &amp; snow</i><!-- <b>invisible</b> --><br />猫"
             task.wait()
             assert(count==1 and changes==1,cls..": only style changed: "..count.." / "..changes)
+            -- ContentText keeps the letters as written: "<uc>Hi</uc>" reads
+            -- "Hi" on a real 0.751 client (24 Dec 2026, probe gui13).
             value.Text="<uppercase>abc</uppercase>"
             task.wait()
-            assert(value.ContentText=="ABC" and count==2 and changes==2)
+            assert(value.ContentText=="abc" and count==2 and changes==2)
             local copy=value:Clone()
             assert(copy.ContentText==value.ContentText)
             value.Text="<b>broken"
@@ -608,7 +610,7 @@ fn content_text_follows_visible_text_without_mutating_source_or_signaling_style_
             assert(value.ContentText==string.rep("a",5000))
             value.Text="<b>fin<!-- hidden -->al</b>"
             assert(value.Text=="<b>fin<!-- hidden -->al</b>" and value.ContentText=="final")
-            assert(copy.ContentText=="ABC")
+            assert(copy.ContentText=="abc")
             value.Size=UDim2.fromOffset(150,60)
             value.Parent=screen
         end

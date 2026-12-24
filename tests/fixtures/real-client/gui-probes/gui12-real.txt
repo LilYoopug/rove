@@ -1,0 +1,44 @@
+screen=1000, 600
+C1.unreadGui8Orders=true abc b@-38,a@-58,c@-28
+C1.unreadNoOrders=true abc b@-38,a@-58,c@-28
+C1.unreadSameOrders=true abc b@-38,a@-58,c@-28
+C2.errorGui8Orders=true false Custom sort callback generated an error: Rove:76: no calls 1 -> abc b@-38,a@-58,c@-28 apply=false calls 2 -> abc
+C2.indexGui8Orders=true false Custom sort callback generated an error: Rove:77: attempt to index nil with 'Name' calls 1 -> abc b@-38,a@-58,c@-28 apply=false calls 2 -> abc
+C2.errorGui11Orders=true false Custom sort callback generated an error: Rove:76: no calls 1 -> abc b@-38,a@-58,c@-28 apply=false calls 2 -> abc
+C2.indexGui11Orders=true false Custom sort callback generated an error: Rove:77: attempt to index nil with 'Name' calls 1 -> abc b@-38,a@-58,c@-28 apply=false calls 2 -> abc
+C2.errorNoOrders=true false Custom sort callback generated an error: Rove:76: no calls 1 -> abc b@-38,a@-58,c@-28 apply=false calls 2 -> abc
+C2.errorFromLayoutOrder=true false Custom sort callback generated an error: Rove:76: no calls 1 -> cab b@-8,a@-28,c@-58 apply=false calls 2 -> cab
+C2.errorFromLayoutOrder11=true false Custom sort callback generated an error: Rove:76: no calls 1 -> acb b@-8,a@-58,c@-38 apply=false calls 2 -> acb
+C3.trueGui8Orders=true true nil calls 2 -> cab b@-8,a@-28,c@-58 apply=true calls 4 -> cab
+C3.falseGui8Orders=true true nil calls 3 -> bac b@-58,a@-48,c@-28 apply=true calls 6 -> bac
+C3.trueNoOrders=true true nil calls 2 -> cab b@-8,a@-28,c@-58 apply=true calls 4 -> cab
+C3.falseNoOrders=true true nil calls 3 -> bac b@-58,a@-48,c@-28 apply=true calls 6 -> bac
+C4.four.true=true true nil calls 4 -> cabd d@32,b@12,a@-18,c@-58 apply=true calls 8 -> cabd
+C4.four.false=true true nil calls 4 -> dbac d@-58,b@-48,a@-28,c@2 apply=true calls 8 -> dbac
+C4.five.true=true true nil calls 5 -> caebd d@82,b@62,e@32,a@-8,c@-58 apply=true calls 10 -> caebd
+C4.five.false=true true nil calls 8 -> dbeac d@-58,b@-48,e@-28,a@2,c@42 apply=true calls 16 -> dbeac
+C4.five.trueFalse=true true nil calls 7 -> ecbad d@82,b@22,e@-58,a@42,c@-28 apply=true calls 13 -> cdabe
+C4.five.falseTrue=true true nil calls 6 -> cdabe d@-8,b@42,e@62,a@2,c@-58 apply=true calls 12 -> cdabe
+C4.five.ttf=true true nil calls 7 -> bcaed d@82,b@-58,e@52,a@12,c@-38 apply=true calls 13 -> ecabd
+C4.five.fft=true true nil calls 6 -> cedba d@22,b@32,e@-8,a@52,c@-58 apply=true calls 12 -> cedba
+C4.two.true=true true nil calls 1 -> ab b@-38,a@-58 apply=true calls 2 -> ab
+C4.two.false=true true nil calls 1 -> ba b@-58,a@-48 apply=true calls 2 -> ba
+C4.one.true=true true nil calls 0 -> a a@-58 apply=true calls 0 -> a
+C5.five.trueAfterRead=true abcde true nil calls 5 -> caebd d@82,b@62,e@32,a@-8,c@-58 apply=true calls 10 -> caebd
+C5.five.fromLayoutOrder=true true nil calls 5 -> caebd d@82,b@62,e@32,a@-8,c@-58 apply=true calls 10 -> caebd
+C5.five.fromLayoutOrderFalse=true true nil calls 8 -> dbeac d@-58,b@-48,e@-28,a@2,c@42 apply=true calls 16 -> dbeac
+G1.shrinkTwo=true 0+93.75 | 93.75+306.25
+G2.shrinkThree=true 0+90.47618865966797 | 90.47618103027344+202.38095092773438 | 292.857177734375+107.14285278320312
+G3.shrinkThreeEven=true 0+80 | 80+200 | 280+120
+G4.shrinkFour=true 0+70.1754379272461 | 70.17544555664062+175.4385986328125 | 245.61402893066406+105.26315307617188 | 350.877197265625+49.122806549072266
+G5.fillThree=true 0+98.66667175292969 | 105.66666412353516+128.6666717529297 | 241.33334350585938+158.6666717529297
+G6.fillThreeNoPad=true 0+103.33333587646484 | 103.33332824707031+133.33334350585938 | 236.6667022705078+163.33334350585938
+G7.fillFour=true 0+80 | 80+110 | 190+140 | 330+70
+G8.growThree=true 0+103.33333587646484 | 103.33332824707031+133.33334350585938 | 236.6667022705078+163.33334350585938
+G9.growSeven=true 0+35.71428680419922 | 35.71428680419922+71.42857360839844 | 107.14286804199219+107.14286041259766 | 214.2857208251953+142.85714721679688 | 357.14288330078125+178.57142639160156 | 535.7142944335938+214.2857208251953 | 750+250
+G10.fillNarrowThree=true 0+16.66666603088379 | 16.66666603088379+33.33333206176758 | 50+50
+G11.fillNarrowFour=true 0+13.649999618530273 | 16.649999618530273+27.299999237060547 | 46.94999694824219+40.95000076293945 | 90.89999389648438+9.09999942779541
+H1.smallSizes=true 1 reads 1: 4, 1 W 1, 1 | 2 reads 2: 5, 2 W 2, 2 | 3 reads 3: 7, 3 W 3, 3 | 4 reads 4: 9, 4 W 3, 4 | 5 reads 5: 11, 5 W 4, 5 | 6 reads 6: 12, 6 W 4, 6 | 7 reads 7: 14, 7 W 5, 7 | 8 reads 8: 16, 8 W 6, 8 | 9 reads 9: 18, 9 W 6, 9 | 10 reads 10: 19, 10 W 7, 10 | 11 reads 11: 21, 11 W 8, 11 | 12 reads 12: 23, 12 W 8, 12
+H2.scaledHeights=true 1: 1, 1 | 2: 1, 1 | 3: 3, 3 | 4: 3, 4 | 5: 4, 5 | 6: 4, 6 | 7: 5, 7
+H3.scaledWidths=true 1: 1, 1 | 2: 1, 1 | 3: 3, 4 | 4: 4, 6 | 5: 5, 7 | 6: 6, 9 | 7: 7, 10 | 8: 8, 12 | 9: 9, 14
+DONE

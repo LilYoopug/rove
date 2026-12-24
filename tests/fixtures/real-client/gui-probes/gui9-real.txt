@@ -1,0 +1,18 @@
+screen=1000, 600
+W1.scaledSetsWrapped=true new scaled=false wrapped=false wrap=false / scaled=true scaled=true wrapped=true wrap=true / scaled=false scaled=false wrapped=true wrap=true / wrapped=false scaled=false wrapped=false wrap=false / scaled=true scaled=true wrapped=true wrap=true / wrapped=false scaled=false wrapped=false wrap=false / scaled=true again scaled=true wrapped=true wrap=true / off on scaled=true wrapped=true wrap=true / wrap=false scaled=false wrapped=false wrap=false
+W2.classesAndClone=true button scaled=true wrapped=true wrap=true / box scaled=true wrapped=true wrap=true / clone scaled=false wrapped=false wrap=false / parented scaled=true wrapped=true wrap=true
+X1.plainWrapped120x90=true XY 26, 14 b=26, 14 f=true / X 26, 30 b=26, 14 f=true / Y 100, 14 b=26, 14 f=true // XY 103, 42 b=103, 42 f=true / X 103, 30 b=103, 28 f=false / Y 100, 42 b=95, 42 f=true
+X2.scaledWrapped120x90=true XY 119, 67 b=119, 67 f=true / X 54, 30 b=54, 30 f=true / Y 100, 56 b=100, 56 f=true // XY 116, 88 b=116, 88 f=true / X 120, 30 b=120, 26 f=true / Y 100, 76 b=95, 76 f=true
+X3.scaledWrapped300x200=true XY 177, 100 b=177, 100 f=true / X 54, 30 b=54, 30 f=true / Y 100, 56 b=100, 56 f=true // XY 296, 156 b=296, 156 f=true / X 295, 30 b=295, 17 f=true / Y 100, 168 b=100, 168 f=true
+X4.scaledWrappedPadded=true XY 177, 100 b=177, 100 f=true / X 54, 30 b=54, 30 f=true / Y 100, 56 b=100, 56 f=true // XY 245, 129 b=245, 129 f=true / X 233, 30 b=233, 30 f=true / Y 100, 130 b=99, 130 f=true
+X5.scaledWrappedParentScale=true XY 177, 100 b=177, 100 f=true / X 107, 60 b=107, 60 f=true / Y 200, 100 b=177, 100 f=true // XY 580, 300 b=580, 300 f=true / X 589, 60 b=589, 35 f=true / Y 200, 348 b=199, 348 f=true
+X6.plainNoWrap120x90=true XY 26, 14 b=26, 14 f=true / X 26, 30 b=26, 14 f=true / Y 100, 14 b=26, 14 f=true // XY 245, 14 b=245, 14 f=false / X 245, 30 b=245, 14 f=false / Y 100, 14 b=245, 14 f=false
+X7.nested=true autoXY 0, -58 296, 156 296, 156 b=296, 156 f=true / autoX h40 0, -58 279, 40 279, 40 b=279, 40 f=true / autoY w150 0, -58 150, 200 150, 200 b=150, 200 f=true / fixed 150x40 0, -58 150, 40 146, 32 b=146, 32 f=true
+X8.ownLimits=true max150x60 107, 60 b=107, 60 f=true / min250x150 250, 150 b=177, 100 f=true / maxText40 72, 40 b=72, 40 f=true / padded 187, 107 b=177, 100 f=true / rich 299, 161 b=299, 161 f=true / empty 0, 100 b=0, 100 f=true / emptyPlain 0, 14 b=0, 14 f=true / anchored 75.5, 0 149, 84 / bigger than parent 400, 300 b=177, 100 f=true
+X9.inLists=true 200, 328 / 0, -58 200, 164 b=200, 164 / 0, 106 200, 164 b=200, 164 // 231, 100 / 0, -58 54, 30 / 54, -58 177, 100
+X10.fits=true X h5 wrapped 57, 5 b=57, 14 f=false / X h5 57, 5 b=57, 14 f=false / Y w20 20, 14 b=57, 14 f=false / Y w20 wrapped 20, 56 b=20, 56 f=true / none 200x5 200, 5 b=57, 14 f=true / XY max h5 57, 5 b=57, 14 f=false
+P1.empty=true page 0, 120 / pageVertical 200, 0 / pagePadded 0, 120 / list 0, 0 / grid 0, 0 / table 0, 0 / pageInPadded 0, 113
+P2.threeLayouts=true list 10, 60 grid 0, 0 cells 0, 0 50, 20 page 0, 200 table 0, 0 a 10, -38 10, 30 b 10, -8 10, 30 / list out: list 0, 0 grid 105, 20 cells 2, 1 50, 20 page 0, 200 table 0, 0 a 10, -38 50, 20 b 65, -38 50, 20 / list back: list 0, 0 grid 105, 20 cells 2, 1 50, 20 page 0, 200 table 0, 0 a 10, -38 50, 20 b 65, -38 50, 20 / grid gone: list 0, 0 grid 0, 0 cells 0, 0 50, 20 page 400, 200 table 0, 0 a 10, -38 10, 30 b 210, -38 10, 30 / page gone: list 0, 0 grid 0, 0 cells 0, 0 50, 20 page 0, 0 table 0, 0 a 10, -38 0, 0 b 10, -38 0, 0
+P3.layoutInScreenGui=true 990, 643 / 10, -51 10, 20 / 10, -31 10, 30 / 10, -1 990, 593
+P4.layoutInFolder=true in folder: 10, 50 / 10, -38 10, 20 / 10, -18 10, 30 // list in frame: 10, 40 / 13, -34 10, 20 / 13, -34 10, 30 / 10, -38 10, 40
+DONE
