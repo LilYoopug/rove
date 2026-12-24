@@ -682,10 +682,12 @@ fn received_assemblies_derive_mass_center_and_point_velocity() {
             h.run("return workspace.p.AssemblyMass,workspace.p.AssemblyCenterOfMass.X"),
             json!([8., 0.])
         );
+        // The anchored part is the root and keeps its mass though Massless
+        // (two cubes 4 studs apart read their midpoint on a real 0.751 client).
         h.update("q", json!({"Anchored":true}));
         assert_eq!(
             h.run("return workspace.p.AssemblyMass==math.huge,workspace.p.AssemblyCenterOfMass.X"),
-            json!([true, 4.])
+            json!([true, 2.])
         );
     }
 }
@@ -855,7 +857,7 @@ fn received_negative_center_is_valid_during_assembly_recalculation() {
     assert_eq!(h.run("local p=workspace.p;return p.CenterOfMass.X,p.AssemblyCenterOfMass.X,p.AssemblyCenterOfMass.Y,p.AssemblyMass"),json!([-2.,8.,0.,12.]));
 }
 #[test]
-fn invalid_inputs_and_destroyed_parts_do_not_produce_mass() {
+fn invalid_inputs_do_not_produce_mass_but_a_destroyed_part_keeps_its_own() {
     // Like geometry queries, mass uses a minimum dimension of 0.001 studs.
     for x in [0, -2] {
         let mut p = part("p", 0.);
@@ -886,8 +888,9 @@ fn invalid_inputs_and_destroyed_parts_do_not_produce_mass() {
             "{key}"
         );
     }
+    // A destroyed part keeps its mass on a real 0.751 client (23 Dec 2026).
     let mut h = Harness::new(false, vec![part("p", 0.)]);
-    assert_eq!(h.run("local p=workspace.p;local f=p.GetMass;local receiver=pcall(function() f(workspace) end);p:Destroy();local dead=pcall(function() f(p) end);return receiver,dead"),json!([false,false]));
+    assert_eq!(h.run("local p=workspace.p;local f=p.GetMass;local receiver=pcall(function() f(workspace) end);p:Destroy();local dead,mass=pcall(function() return f(p) end);return receiver,dead,mass"),json!([false,true,8.]));
 }
 
 #[test]
@@ -2027,10 +2030,11 @@ fn assembly_reports_follow_received_geometry_and_accept_newer_observations() {
             h.run("return workspace.p.AssemblyMass,workspace.p.AssemblyCenterOfMass.X"),
             json!([16., 0.])
         );
+        // The anchored part is the root and keeps its mass though Massless.
         h.update("q", json!({"Anchored":true}));
         assert_eq!(
             h.run("return workspace.p.AssemblyMass==math.huge,workspace.p.AssemblyCenterOfMass.X"),
-            json!([true, 12.])
+            json!([true, 6.])
         );
     }
 }

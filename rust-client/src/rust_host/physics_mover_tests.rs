@@ -6285,8 +6285,11 @@ fn anchor_changes_preserve_spin_and_restore_the_surviving_anchors_motion() {
         p.AssemblyLinearVelocity = v(1,8,0)
         p.AssemblyAngularVelocity = v(0,0,2)
         local left,right = p:GetVelocityAtPosition(p.Position),p:GetVelocityAtPosition(q.Position)
+        -- AssemblyLinearVelocity is the speed of the mass-weighted center, an
+        -- anchored assembly's too (real 0.751 client, 23 Dec 2026).
+        local center = p.AssemblyLinearVelocity
         p.Anchored = true
-        near(q.AssemblyLinearVelocity,left,"first anchor")
+        near(q.AssemblyLinearVelocity,center,"first anchor")
         near(q:GetVelocityAtPosition(q.Position),right,"tip after anchoring")
         q.Anchored = true
         assert(p.AssemblyRootPart ~= q.AssemblyRootPart)
@@ -6296,7 +6299,7 @@ fn anchor_changes_preserve_spin_and_restore_the_surviving_anchors_motion() {
         q.AssemblyAngularVelocity = Vector3.zero
         q.Anchored = false
         assert(q.AssemblyRootPart == p)
-        near(q.AssemblyLinearVelocity,left,"rejoined translation")
+        near(q.AssemblyLinearVelocity,center,"rejoined translation")
         near(q.AssemblyAngularVelocity,v(0,0,2),"rejoined spin")
     "#);
 }
@@ -6342,8 +6345,11 @@ fn released_fragment_inherits_preexisting_anchor_motion_at_its_center() {
                 a.AssemblyAngularVelocity = v(1,0,0)
             end
             local cut = weld(pin,a)
+            -- The pin keeps its rigid motion; the assembly's center (4 studs
+            -- out) moves with it (real 0.751 client, 23 Dec 2026).
+            local centered = base+v(0,4*spin,0)
             for _,part in {a,b} do
-                near(part.AssemblyLinearVelocity,base,"welded translation")
+                near(part.AssemblyLinearVelocity,centered,"welded translation")
                 near(part.AssemblyAngularVelocity,v(0,0,spin),"welded spin")
             end
             local expected = pin:GetVelocityAtPosition(a.Position:Lerp(b.Position,.5))
@@ -6359,7 +6365,7 @@ fn released_fragment_inherits_preexisting_anchor_motion_at_its_center() {
             near(pin.AssemblyLinearVelocity,base,"anchor unchanged")
             if i==3 then
                 pin.Parent = workspace
-                near(b.AssemblyLinearVelocity,base,"reparented anchor")
+                near(b.AssemblyLinearVelocity,centered,"reparented anchor")
                 near(b.AssemblyAngularVelocity,v(0,0,spin),"reparented spin")
             end
         end
@@ -16298,7 +16304,9 @@ fn stationary_rope_reacts_to_anchor_lever_changes_in_both_orders() {
         tests::pump_frames(&lua, &ctx, &sched, 3, 1./60.);
         lua.load("p.Position+=Vector3.xAxis*2").exec().unwrap();
         tests::pump_frames(&lua, &ctx, &sched, 2, 1./60.);
-        lua.load("check(960)").exec().unwrap();
+        // About the anchored pair's mass-weighted center, 1 stud from the
+        // rope (an anchored assembly's center is weighted on a real client).
+        lua.load("check(480)").exec().unwrap();
     }
 }
 

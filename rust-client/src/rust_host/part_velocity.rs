@@ -315,7 +315,9 @@ struct IncomingBody {
     spin: [f64; 3],
 }
 
-pub(crate) struct JoinMotion(Option<[IncomingBody; 2]>);
+/// The two free bodies a join merges, or, when one side is anchored, that
+/// side's center before the join (only while it spins: see `repinned`).
+pub(crate) struct JoinMotion(Option<[IncomingBody; 2]>, Option<MotionCenter>);
 
 // A pinned body takes its motion from the anchor, never from the incoming
 // body's momentum. Only copy into components controlled entirely by this host.
@@ -329,6 +331,20 @@ fn pinned_motion(ctx: &WorldRef, root: String, members: &[String]) -> Option<(St
     let linear = current_motion_or_zero(ctx, &root, "AssemblyLinearVelocity").ok()?;
     let angular = current_motion_or_zero(ctx, &root, "AssemblyAngularVelocity").ok()?;
     Some((root, linear, angular))
+}
+
+/// An anchored assembly keeps its rigid motion when a joint moves its center.
+/// AssemblyLinearVelocity is the speed of the center, so it is re-read there:
+/// a real 0.751 client spinning an anchored cube at 2 rad/s and moving it at
+/// (3, 4, 0), then welding a free cube 6 studs out, reads (3, 10, 0) at the
+/// new center and still (3, 4, 0) at the anchored cube.
+fn repinned(
+    ctx: &WorldRef, motion: Option<(String, [f64; 3], [f64; 3])>, old: Option<MotionCenter>,
+) -> Option<(String, [f64; 3], [f64; 3])> {
+    let (root, linear, angular) = motion?;
+    let Some(old) = old.filter(|_| angular != [0.; 3]) else { return Some((root, linear, angular)) };
+    let new = motion_center(ctx, &root)?;
+    Some((root, point_velocity(linear, angular, new.delta(old)), angular))
 }
 
 impl JoinMotion {
@@ -377,10 +393,11 @@ impl JoinMotion {
         };
         let left = component(&a, &b)?;
         let right = component(&b, &a)?;
-        if part_mass_properties::anchored(ctx, &left.1).ok()?
-            || part_mass_properties::anchored(ctx, &right.1).ok()?
-        {
-            return Some(Self(None));
+        for (_, root) in [&left, &right] {
+            if part_mass_properties::anchored(ctx, root).ok()? {
+                let spins = current_motion_or_zero(ctx, root, "AssemblyAngularVelocity").ok()? != [0.; 3];
+                return Some(Self(None, if spins { motion_center(ctx, root) } else { None }));
+            }
         }
         let body = |id: &str, (members, root): (Vec<String>, String)| {
             let (mass, inertia) = assembly_inertia::component(ctx, id, &members, &root).ok()?;
@@ -409,7 +426,7 @@ impl JoinMotion {
                 spin: assembly_inertia::multiply(inertia.tensor, angular),
             })
         };
-        Some(Self(Some([body(&a, left)?, body(&b, right)?])))
+        Some(Self(Some([body(&a, left)?, body(&b, right)?]), None))
     }
 
     fn resolve(self, ctx: &WorldRef, joint: &str) -> Option<(String, [f64; 3], [f64; 3])> {
@@ -424,7 +441,7 @@ impl JoinMotion {
         let root = mass_assembly_root(ctx, &members, id).ok()?;
         match self.0 {
             Some(bodies) => Self::combine(ctx, id, &members, root, bodies),
-            None => pinned_motion(ctx, root, &members),
+            None => repinned(ctx, pinned_motion(ctx, root, &members), self.1),
         }
     }
 
@@ -567,7 +584,15 @@ impl SplitMotion {
         let root = mass_assembly_root(ctx, &members, id)?;
         if part_mass_properties::anchored(ctx, &root)? {
             if root != id {
-                return JoinMotion::publish(lua, ctx, pinned_motion(ctx, root, &members));
+                // The anchored assembly this part joined keeps its rigid
+                // motion about its new center (see `repinned`): its center
+                // before was that of the parts that were already there.
+                let came = |p: &str| old.as_ref().map_or(p == id, |old| old.parts.contains(p));
+                let before: Vec<String> = members.iter().map(String::as_str).chain([id])
+                    .filter(|p| *p != root && !came(p)).map(str::to_owned).collect();
+                let center = assembly_center_for_members(ctx, &root, &before)
+                    .map(|origin| MotionCenter { origin, offset: [0.; 3] });
+                return JoinMotion::publish(lua, ctx, repinned(ctx, pinned_motion(ctx, root, &members), center));
             }
         } else {
             crate::rust_host::frame_phases::local_physics::wake_released(lua, ctx, &root);
@@ -576,7 +601,14 @@ impl SplitMotion {
         if members.iter().any(|p| !old.parts.contains(p)) {
             return Ok(());
         }
-        old.sync_motion(lua, ctx, &root, id, &members)
+        old.sync_motion(lua, ctx, &root, id, &members)?;
+        // Anchoring a second part of a spinning anchored assembly splits it
+        // (two anchored parts are two assemblies): the rest keeps its rigid
+        // motion about its own center too.
+        if old.was_anchored && old.angular != [0.; 3] && old.parts.len() > members.len() + 1 {
+            old.apply(lua, ctx)?;
+        }
+        Ok(())
     }
 
     fn sync_motion(
@@ -672,7 +704,24 @@ impl SplitMotion {
                 continue;
             }
             let Ok(root) = mass_assembly_root(ctx, &members, &id) else { continue };
-            if part_mass_properties::anchored(ctx, &root).ok() != Some(false) {
+            match part_mass_properties::anchored(ctx, &root).ok() {
+                Some(false) => {}
+                // The anchored part left behind keeps its rigid motion about
+                // its new center (see `repinned`).
+                Some(true) if self.was_anchored && self.angular != [0.; 3] => {
+                    self.sync_motion(lua, ctx, &root, &id, &members)?;
+                    continue;
+                }
+                _ => continue,
+            }
+            // Real 0.751: a part taken out of the world keeps none of the
+            // scripted motion of the anchored assembly it left (it reads 0).
+            if self.was_anchored && crate::rust_host::joint_graph::world_root(ctx, &id).is_none() {
+                for key in ["AssemblyLinearVelocity", "AssemblyAngularVelocity"] {
+                    if current_motion_or_zero(ctx, &root, key).ok() != Some([0.; 3]) {
+                        world::set_assembly_velocity(lua, ctx, &root, key, json!({"$vector3":[0, 0, 0]}))?;
+                    }
+                }
                 continue;
             }
             crate::rust_host::frame_phases::local_physics::wake_released(lua, ctx, &root);
@@ -718,6 +767,8 @@ pub(crate) struct ParentMotion {
     releases: Vec<SplitMotion>,
     bodies: Vec<(usize, SplitMotion)>,
     pending: std::collections::BTreeMap<String, usize>,
+    /// Spinning anchored bodies and their centers before the edit.
+    anchors: Vec<(std::collections::BTreeSet<String>, MotionCenter)>,
 }
 
 impl ParentMotion {
@@ -806,6 +857,7 @@ impl ParentMotion {
         let mut releases = Vec::new();
         let mut bodies = Vec::new();
         let mut pending = std::collections::BTreeMap::new();
+        let mut anchors = Vec::new();
         while let Some(p) = parts.pop_first() {
             if let Some(mut body) = SplitMotion::sample(ctx, &p, &[], transfer) {
                 for member in &body.parts {
@@ -814,6 +866,10 @@ impl ParentMotion {
                 // Parent edits can split stationary bodies without editing
                 // the weld. No momentum merge is needed in this case.
                 if !transfer || body.was_anchored {
+                    // A lone anchored part can still be joined by this edit.
+                    if body.was_anchored && body.angular != [0.; 3] {
+                        anchors.push((body.parts.clone(), body.center));
+                    }
                     if body.parts.len() > 1 {
                         releases.push(body);
                     }
@@ -825,7 +881,7 @@ impl ParentMotion {
                 bodies.push((len, body));
             }
         }
-        (!releases.is_empty() || !pending.is_empty()).then_some(Self { releases, bodies, pending })
+        (!releases.is_empty() || !pending.is_empty()).then_some(Self { releases, bodies, pending, anchors })
     }
 
     fn resolve(
@@ -848,7 +904,8 @@ impl ParentMotion {
         // Anchored sources are tracked separately from the free bodies.
         if !complete {
             let root = mass_assembly_root(ctx, members, id).ok()?;
-            return pinned_motion(ctx, root, members);
+            let old = self.anchors.iter().find(|(parts, _)| parts.contains(&root)).map(|(_, center)| *center);
+            return repinned(ctx, pinned_motion(ctx, root, members), old);
         }
         if groups.len() == 1 && self.bodies[source].0 == members.len() + 1 {
             return None;

@@ -49,12 +49,14 @@ impl Observation {
         value.clone()
     }
     pub(crate) fn capture(ctx: &WorldRef, id: &str) -> mlua::Result<Self> {
-        if !ctx.borrow().nodes.is_live(id) || !world::is_a(ctx, id, "BasePart") {
-            return Err(err("Mass requires a live BasePart"));
+        // Roblox (real 0.751): a destroyed part keeps its mass.
+        if !world::is_a(ctx, id, "BasePart") {
+            return Err(err("Mass requires a BasePart"));
         }
         let (class, received, local) = {
             let w = ctx.borrow();
-            let (class, data) = world::live_class_and_data(&w, id).unwrap();
+            let class = w.nodes.class_name(id).unwrap_or_default();
+            let data = world::local_data(&w, id);
             (
                 class.to_owned(),
                 w.nodes.server_owned(id) == Some(true),

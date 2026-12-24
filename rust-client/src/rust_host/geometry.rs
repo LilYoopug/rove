@@ -6421,6 +6421,10 @@ fn mass_center_report_current(ctx: &WorldRef, id: &str) -> bool {
 }
 
 pub(super) fn mass_assembly_members(ctx: &WorldRef, id: &str) -> mlua::Result<Vec<String>> {
+    // Roblox (real 0.751): a destroyed part is an assembly of its own.
+    if !ctx.borrow().nodes.is_live(id) {
+        return Ok(Vec::new());
+    }
     super::joint_graph::Graph::build(ctx, super::joint_graph::Scope::Rigid)?.connected(id, true)
 }
 
@@ -6915,14 +6919,33 @@ fn assembly_relative_center(ctx:&WorldRef,id:&str,members:&[String],origin:[f64;
     if members.is_empty() {
         return mass_relative_center(ctx,id,origin);
     }
+    // Roblox (real 0.751): an anchored assembly's center is mass-weighted
+    // too (an anchored 2x3x4 part welded to a 1x1x1 part 2 studs above it
+    // reads 0.08 studs above the anchored part's center). The anchored part
+    // is the root, and a root keeps its mass even when Massless: two welded
+    // 2-stud cubes 4 studs apart read their midpoint with the anchored one
+    // Massless, and the anchored one's center with the other Massless.
+    let mut anchored_root = None;
     for part in members.iter().map(String::as_str).chain(std::iter::once(id)) {
         if part_mass_properties::anchored(ctx, part)? {
-            return mass_relative_center(ctx,part,origin);
+            anchored_root = Some(part);
+            break;
         }
     }
+    match (weighted_center(ctx, id, members, anchored_root, origin), anchored_root) {
+        // A received member whose mass is not known yet (a partial snapshot)
+        // leaves an anchored assembly centered on its anchored root.
+        (Err(_), Some(root)) => mass_relative_center(ctx, root, origin),
+        (center, _) => center,
+    }
+}
+
+fn weighted_center(
+    ctx: &WorldRef, id: &str, members: &[String], root: Option<&str>, origin: [f64; 3],
+) -> mlua::Result<[f64; 3]> {
     let mut total = 0.;
     let mut weighted = [0.; 3];
-    for_each_mass_contributor(ctx, id, members, None, |part| {
+    for_each_mass_contributor(ctx, id, members, root, |part| {
         let mass = part_mass_properties::read(ctx, part)?;
         total += mass;
         let center = mass_relative_center(ctx, part, origin)?;

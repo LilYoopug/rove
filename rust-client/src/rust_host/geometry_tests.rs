@@ -676,8 +676,10 @@ fn assembly_query_reports_an_invalidated_joint_endpoint() {
     assert_eq!(mass, serde_json::json!(8.0));
 }
 
+// Roblox (real 0.751, 23 Dec 2026): anchoring a Massless member makes it the
+// root, and a root keeps its mass; the center stays mass-weighted.
 #[test]
-fn anchored_assembly_has_infinite_mass_and_anchored_member_center() {
+fn anchored_assembly_has_infinite_mass_and_a_weighted_center_with_its_root() {
     let snapshot = assembly_snapshot();
     let world = World::from_snapshot(&snapshot, None).unwrap();
     let world: WorldRef = Rc::new(RefCell::new(world));
@@ -694,7 +696,7 @@ fn anchored_assembly_has_infinite_mass_and_anchored_member_center() {
     );
     assert_eq!(
         super::mass_assembly_value(&world, "p1", "AssemblyCenterOfMass").unwrap(),
-        json!({"$vector3":[4.0, 0.0, 0.0]})
+        json!({"$vector3":[4.0 / 9.0, 0.0, 0.0]})
     );
 }
 
