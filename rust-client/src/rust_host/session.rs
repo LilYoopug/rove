@@ -589,9 +589,10 @@ impl Vm {
         // What the batch queues (handlers, resumed waiters, what they start)
         // is received work: a later batch's handlers never pass it.
         let _receipt = scheduler::receipt_scope(&self.lua);
-        // A removal of an Instance a server event hands a handler that has
-        // not started yet waits for that handler (see `event_pins`).
-        let (held, ticket) = super::event_pins::before_receive(&self.lua, &self.world, delta)
+        // A removal of an Instance a server event (or a CollectionService
+        // tag it joins) hands a handler that has not started yet waits for
+        // that handler (see `event_pins`).
+        let (held, ticket) = super::event_pins::before_receive(&self.lua, &self.world, delta, shared)
             .map_err(|e| e.to_string())?;
         let applied = held.as_ref().unwrap_or(delta);
         let previous_sequence = self.world.borrow().sequence;

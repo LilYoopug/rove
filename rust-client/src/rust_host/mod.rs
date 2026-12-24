@@ -371,6 +371,8 @@ mod bindable_lifecycle_tests;
 #[cfg(test)]
 mod event_pins_session_tests;
 #[cfg(test)]
+mod event_pins_tag_tests;
+#[cfg(test)]
 #[path = "size_probe_tests.rs"]
 mod size_probe_tests;
 #[cfg(test)]

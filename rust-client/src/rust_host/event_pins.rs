@@ -29,6 +29,15 @@
 //! events carried. A later item that touches a held Instance again (the
 //! server re-parenting it back) applies its held removal first. Deferred
 //! places are unchanged.
+//!
+//! A received Instance that joins a CollectionService tag is handed over the
+//! same way: the client runs `GetInstanceAddedSignal(tag)` handlers as it
+//! reads the item that added it, so they find it alive with its children
+//! even when the server unparents it later in the same packet (Jailbreak
+//! sends a new DuffelBag BoolValue with its 13 children and removes the bag
+//! a few items later; the binder's `DuffelBag.new` waits for its `Owner`
+//! child). A create or tag write that such a connection hears pins the
+//! Instance like a heard event's argument, from the start of its batch.
 use mlua::Lua;
 use serde_json::{json, Value as Json};
 use std::{
@@ -40,6 +49,7 @@ use std::{
 };
 
 use super::world::{self, WorldRef};
+use crate::engine_world_view::SharedProjectedWorldView;
 
 /// A removal is held at most this long, whether or not its handlers ran. A
 /// busy place can leave queued handlers waiting for seconds (Arsenal under
@@ -93,6 +103,10 @@ pub(crate) struct Ticket {
     /// Removals that wait for an earlier hold (by index), added to it once
     /// the batch is in the world.
     earlier: Vec<(usize, Removal)>,
+    /// The scheduler's enqueue mark before the batch was applied, when one of
+    /// its creates or tag writes pins an Instance: their tag handlers are
+    /// queued while the batch applies, before its server events fire.
+    applied_from: Option<u64>,
 }
 
 /// Where a held removal waits: an earlier hold, or this batch's. Later is
@@ -131,6 +145,59 @@ fn heard_refs(lua: &Lua, ctx: &WorldRef, action: &Json) -> Option<HashSet<String
     super::signals::has_receivers(lua, ctx, id, name).unwrap_or(true).then_some(refs)
 }
 
+/// Which CollectionService tags have an added-signal connection or waiter,
+/// asked once per tag and batch.
+struct TagListeners {
+    service: Option<String>,
+    known: HashMap<String, bool>,
+}
+
+impl TagListeners {
+    fn new(ctx: &WorldRef) -> Self {
+        Self { service: ctx.borrow().services.get("CollectionService").cloned(), known: HashMap::new() }
+    }
+
+    fn hears(&mut self, lua: &Lua, ctx: &WorldRef, tag: &str) -> bool {
+        let Some(service) = self.service.as_deref() else { return false };
+        if let Some(&known) = self.known.get(tag) {
+            return known;
+        }
+        let key = format!("tag-added:{tag}");
+        let heard = super::signals::has_receivers(lua, ctx, service, &key).unwrap_or(true);
+        self.known.insert(tag.to_owned(), heard);
+        heard
+    }
+
+    /// The Instance a create or tag write hands a tag's added handlers: the
+    /// one it writes, when a script listens for one of the tags it gives.
+    fn heard(
+        &mut self,
+        lua: &Lua,
+        ctx: &WorldRef,
+        action: &Json,
+        shared: Option<&SharedProjectedWorldView>,
+    ) -> Option<String> {
+        self.service.as_ref()?;
+        let (id, tags) = match kind(action)? {
+            "create" => {
+                let node = action.get("node")?;
+                let id = node.get("id").and_then(Json::as_str)?;
+                let projected = match node.get("collection_tags") {
+                    Some(_) => None,
+                    None => shared.and_then(|view| view.lookup_node(id)),
+                };
+                (id, world::create_tags(node, projected.as_ref()))
+            }
+            "set_tags" => {
+                let tags = action.get("tags").and_then(Json::as_array)?;
+                (action.get("id").and_then(Json::as_str)?, tags.iter().filter_map(Json::as_str).map(str::to_owned).collect())
+            }
+            _ => return None,
+        };
+        tags.iter().any(|tag| self.hears(lua, ctx, tag)).then(|| id.to_owned())
+    }
+}
+
 fn kind(action: &Json) -> Option<&str> {
     action.get("kind").and_then(Json::as_str)
 }
@@ -159,7 +226,12 @@ fn touched(action: &Json) -> Option<&str> {
 /// handlers have started, or `delta` writes what they hold), then hold this
 /// batch's removals of pinned Instances. Returns the batch to apply when it
 /// differs from `delta`, and what `after_events` needs.
-pub(crate) fn before_receive(lua: &Lua, ctx: &WorldRef, delta: &Json) -> mlua::Result<(Option<Json>, Ticket)> {
+pub(crate) fn before_receive(
+    lua: &Lua,
+    ctx: &WorldRef,
+    delta: &Json,
+    shared: Option<&SharedProjectedWorldView>,
+) -> mlua::Result<(Option<Json>, Ticket)> {
     let Some(actions) = delta.get("actions").and_then(Json::as_array) else {
         return Ok((None, Ticket::default()));
     };
@@ -170,14 +242,26 @@ pub(crate) fn before_receive(lua: &Lua, ctx: &WorldRef, delta: &Json) -> mlua::R
     }
     let previous = ctx.borrow().sequence;
     let fresh = |action: &Json| action.get("sequence").and_then(Json::as_u64).is_some_and(|s| s > previous);
-    // What each fresh event a script hears hands over, by action index.
+    // What each fresh event a script hears hands over, by action index; and
+    // the Instance each create or tag write gives to a tag's added handlers.
     let mut heard = HashMap::<usize, HashSet<String>>::new();
+    let mut tags = TagListeners::new(ctx);
+    let mut tagged = false;
     for (index, action) in actions.iter().enumerate() {
-        if kind(action) == Some("event") && fresh(action) {
+        if !fresh(action) {
+            continue;
+        }
+        if kind(action) == Some("event") {
             if let Some(refs) = heard_refs(lua, ctx, action) {
                 heard.insert(index, refs);
             }
+        } else if let Some(id) = tags.heard(lua, ctx, action, shared) {
+            heard.insert(index, HashSet::from([id]));
+            tagged = true;
         }
+    }
+    if tagged {
+        ticket.applied_from = super::scheduler::enqueue_mark(lua);
     }
     let mut changed = None;
     if actions.iter().any(|a| is_removal(a) && fresh(a)) {
@@ -359,7 +443,9 @@ fn hold_removals(
 /// queued, apply this batch's held removals now. Runs for every batch that
 /// went into the world, so nothing `before_receive` took out is lost.
 pub(crate) fn after_events(lua: &Lua, ctx: &WorldRef, ticket: Ticket, mark: Option<u64>) -> mlua::Result<()> {
-    let Ticket { pinned, removals, earlier } = ticket;
+    let Ticket { pinned, removals, earlier, applied_from } = ticket;
+    // Tag handlers were queued while the batch applied; server events after.
+    let mark = applied_from.or(mark);
     let pins = pins(lua);
     let mut now = Vec::new();
     // No hold was added or released since `before_receive` read their indexes.
