@@ -206,6 +206,25 @@ struct FrameAdmission {
     /// Receipts whose handlers this frame's unstarted callbacks were moved
     /// behind (bounded: see `receipt_before_unstarted_frame_callbacks`).
     receipts_ahead: u32,
+    /// The figures of a frame whose callbacks VM preemption cut: published
+    /// once they finish (see `publish_frame`).
+    unpublished: Option<FrameStats>,
+}
+
+/// Make `stats` the last frame's figures. A real client runs a frame's
+/// callbacks to the end before it finishes the frame, so a callback never
+/// sees the figures of its own frame; here preemption can carry a callback
+/// past the end of the frame step, and until it finishes the frame has not
+/// ended: the figures wait for it (a script that read SceneTriangleCount
+/// before and after a preempted stretch saw them change in one callback).
+fn publish_frame(lua: &Lua, admission: &mut FrameAdmission) {
+    if !admission.callbacks.is_empty() {
+        return;
+    }
+    if let Some(stats) = admission.unpublished.take() {
+        let sequence = lua.app_data_ref::<FrameStats>().map_or(0, |stats| stats.sequence) + 1;
+        lua.set_app_data(FrameStats { sequence, ..stats });
+    }
 }
 
 /// How early a capped frame may run: 15% of the interval, at most 2.5 ms.
@@ -296,9 +315,11 @@ pub(crate) fn step(
     let elapsed = if elapsed.is_finite() { elapsed.max(0.) } else { 0. };
     admission.elapsed += elapsed;
     admission.credit += elapsed;
-    admission.callbacks.retain(|(thread, yields)| {
+    let unfinished = |admission: &mut FrameAdmission| admission.callbacks.retain(|(thread, yields)| {
         scheduler::frame_callback_unfinished(scheduler, thread, *yields)
     });
+    unfinished(&mut admission);
+    publish_frame(lua, &mut admission);
     if !admission.callbacks.is_empty()
         || enforced_interval(lua)
             .is_some_and(|min_dt| admission.credit < min_dt - cap_tolerance(min_dt))
@@ -307,6 +328,8 @@ pub(crate) fn step(
         // frame (or wait for the configured FPS interval) before producing
         // another batch; ordinary jobs still advance.
         let report = scheduler::step(lua, scheduler, Instant::now(), budget);
+        unfinished(&mut admission);
+        publish_frame(lua, &mut admission);
         lua.set_app_data(admission);
         return Ok(report);
     }
@@ -485,9 +508,8 @@ pub(crate) fn step(
         result.preempted += phase.preempted;
         result.errors.extend(phase.errors);
     }
-    let sequence = lua.app_data_ref::<FrameStats>().map_or(0, |stats| stats.sequence) + 1;
-    lua.set_app_data(FrameStats {
-        sequence,
+    let stats = FrameStats {
+        sequence: 0,
         world_uid: ctx.borrow().uid,
         frame: elapsed,
         step: frame_started.elapsed().as_secs_f64(),
@@ -495,18 +517,25 @@ pub(crate) fn step(
         physics: physics_time,
         scripts: result.execution_time.as_secs_f64(),
         render,
-    });
+    };
     prune_finished();
-    lua.set_app_data(FrameAdmission {
+    let mut admission = FrameAdmission {
         tick_fraction,
         pending_ticks: admission.pending_ticks,
         callbacks: callbacks.into_inner(),
         elapsed: 0.0,
         credit,
         receipts_ahead: 0,
-    });
+        unpublished: Some(stats),
+    };
+    publish_frame(lua, &mut admission);
+    lua.set_app_data(admission);
     Ok(result)
 }
+
+#[cfg(test)]
+#[path = "frame_publish_tests.rs"]
+mod frame_publish_tests;
 
 #[cfg(test)]
 mod tests {
