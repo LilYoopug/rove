@@ -442,14 +442,15 @@ end
 M.CreateHumanoidModelFromDescriptionAsync=build
 M.CreateHumanoidModelFromDescription=build
 local function change(reset)
-    local method=if reset then "ApplyDescriptionReset" else "ApplyDescription"
     return function(h,d,verify)
         assertInstance(h,"Humanoid")
         -- The argument is read first; then outside the DataModel, destroyed
-        -- Humanoids included, Roblox refuses (real 0.751 client, 24 Dec 2026).
+        -- Humanoids included, Roblox refuses, naming ApplyDescription for
+        -- ApplyDescriptionReset and ApplyDescriptionAsync too (real 0.751
+        -- client, 24 Dec 2026).
         if d==nil then error("Argument 1 missing or nil",0) end
         if not h:IsDescendantOf(game) then
-            error("Humanoid::"..method.."() DataModel was not available",0)
+            error("Humanoid::ApplyDescription() DataModel was not available",0)
         end
         assertInstance(h.Parent,"Model")
         assertInstance(d,"HumanoidDescription")

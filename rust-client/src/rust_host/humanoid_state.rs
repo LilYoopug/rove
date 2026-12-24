@@ -99,9 +99,11 @@ fn active_event(value: i32) -> Option<&'static str> {
 }
 /// A Humanoid outside Workspace, destroyed ones included, is in state None
 /// and ChangeState leaves it there (real 0.751 client, 24 Dec 2026: one in
-/// ReplicatedStorage, one under a parentless Model and a destroyed one).
+/// ReplicatedStorage, one under a parentless Model and a destroyed one). So
+/// is one in a WorldModel, even a WorldModel in Workspace (a rig in one reads
+/// None, one under the camera Running).
 pub(super) fn in_workspace(ctx: &WorldRef, id: &str) -> bool {
-    super::instance_place::of(ctx, id) == super::instance_place::Place::Workspace
+    super::instance_place::root(ctx, id) == Some(super::instance_place::Root::Workspace)
 }
 
 pub(super) fn evaluates(ctx: &WorldRef, id: &str) -> bool {

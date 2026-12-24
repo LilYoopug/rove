@@ -39,9 +39,10 @@ fn resolve_impulse_assembly(
     }
     // Outside Workspace, destroyed parts included, an impulse moves nothing
     // and raises nothing (real 0.751 client, 24 Dec 2026: the assembly's
-    // velocity still reads zero afterwards).
-    use crate::rust_host::instance_place::{self, Place};
-    if instance_place::of(ctx, id) != Place::Workspace {
+    // velocity still reads zero afterwards). Nor does one in a WorldModel,
+    // which simulates nothing, even a WorldModel in Workspace.
+    use crate::rust_host::instance_place::{self, Root};
+    if instance_place::root(ctx, id) != Some(Root::Workspace) {
         return Ok((id.to_owned(), Vec::new(), true));
     }
     let mut members = mass_assembly_members(ctx, id).unwrap_or_default();

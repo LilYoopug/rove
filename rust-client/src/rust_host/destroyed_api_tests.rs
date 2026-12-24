@@ -703,3 +703,243 @@ fn camera_interpolate_and_zoom_to_extents_on_any_camera() {
     "#);
     s.assert_matches();
 }
+
+// The cases below were read on a real 0.751 client in place 192800 on 24 Dec
+// 2026 with rigs cloned from the player's character, every part anchored.
+
+#[test]
+fn only_an_animator_in_a_world_root_steps_its_tracks() {
+    let mut s = Session::new();
+    s.run(r#"
+        local a = Instance.new("Animation")
+        a.AnimationId = "rbxassetid://507766388"
+        local wm = Instance.new("WorldModel")
+        wm.Parent = workspace
+        cases = {}
+        for _, where in {"workspace", "worldModelInWorkspace", "replicatedStorage"} do
+            local parent = if where == "workspace" then workspace
+                elseif where == "worldModelInWorkspace" then wm
+                else game:GetService("ReplicatedStorage")
+            local m, h = rig(parent)
+            local animator = Instance.new("Animator", h)
+            cases[where] = {animator, animator:LoadAnimation(a)}
+        end
+    "#);
+    s.load_clip("rbxassetid://507766388");
+    s.run(r#"
+        for _, case in cases do
+            case[2]:Play(0, 1, 1)
+            case[2]:AdjustWeight(0.5, 0)
+        end
+    "#);
+    s.step(0.5);
+    s.run(r#"
+        for where, case in cases do
+            local t = case[2]
+            -- IsPlaying, TimePosition moved on, WeightCurrent
+            local stepped = where ~= "replicatedStorage"
+            check(where .. " after 0.5 s", fmt(t.IsPlaying) .. " " .. fmt(t.TimePosition > 0.05) .. " " .. fmt(t.WeightCurrent),
+                if stepped then "boolean:true boolean:true number:0.5" else "boolean:true boolean:false number:0")
+            t:Stop(0)
+        end
+    "#);
+    s.step(0.05);
+    s.step(0.05);
+    s.run(r#"
+        for where, case in cases do
+            check(where .. " listed after Stop(0)", fmt(case[1]:GetPlayingAnimationTracks()),
+                if where == "replicatedStorage" then "table#1" else "table#0")
+        end
+    "#);
+    s.assert_matches();
+}
+
+#[test]
+fn a_track_playing_when_its_animator_goes_freezes_and_never_ends() {
+    let mut s = Session::new();
+    s.run(r#"
+        local a = Instance.new("Animation")
+        a.AnimationId = "rbxassetid://507766388"
+        cases = {}
+        for _, kill in {"animatorDestroyed", "modelDestroyed", "humanoidDestroyed", "toReplicatedStorage"} do
+            local m, h = rig(workspace)
+            local animator = Instance.new("Animator", h)
+            local t = animator:LoadAnimation(a)
+            local case = {kill = kill, m = m, h = h, animator = animator, t = t, stopped = 0, ended = 0, destroying = 0}
+            t.Stopped:Connect(function() case.stopped += 1 end)
+            t.Ended:Connect(function() case.ended += 1 end)
+            t.Destroying:Connect(function() case.destroying += 1 end)
+            table.insert(cases, case)
+        end
+    "#);
+    s.load_clip("rbxassetid://507766388");
+    s.run("for _, case in cases do case.t:Play(0, 1, 1) end");
+    s.step(0.4);
+    s.run(r#"
+        for _, case in cases do
+            case.tp0 = case.t.TimePosition
+            assert(case.tp0 > 0.05, "the clip is not stepped at all")
+            if case.kill == "animatorDestroyed" then case.animator:Destroy()
+            elseif case.kill == "modelDestroyed" then case.m:Destroy()
+            elseif case.kill == "humanoidDestroyed" then case.h:Destroy()
+            else case.m.Parent = game:GetService("ReplicatedStorage") end
+        end
+    "#);
+    s.step(0.4);
+    s.run(r#"
+        for _, case in cases do
+            local t = case.t
+            -- IsPlaying, TimePosition moved on, WeightCurrent, WeightTarget,
+            -- Stopped, Ended, Destroying, still listed
+            check(case.kill .. " after 0.4 s", table.concat({fmt(t.IsPlaying), fmt(math.abs(t.TimePosition - case.tp0) > 0.05),
+                fmt(t.WeightCurrent), fmt(t.WeightTarget), case.stopped, case.ended, case.destroying,
+                fmt(case.animator:GetPlayingAnimationTracks())}, " "),
+                "boolean:true boolean:false number:1 number:1 0 0 0 table#1")
+            if case.kill == "toReplicatedStorage" then
+                case.m.Parent = workspace
+                case.tp1 = t.TimePosition
+            end
+        end
+    "#);
+    s.step(0.4);
+    s.run(r#"
+        for _, case in cases do
+            if case.tp1 then
+                check("back in Workspace, it goes on", fmt(math.abs(case.t.TimePosition - case.tp1) > 0.05), "boolean:true")
+            end
+            case.t:Stop(0)
+        end
+    "#);
+    s.step(0.05);
+    s.step(0.05);
+    s.run(r#"
+        for _, case in cases do
+            -- Stopped, Ended, still listed: Stop(0) on a track nothing steps
+            -- fires Stopped and leaves it listed, and it never ends.
+            local back = case.kill == "toReplicatedStorage"
+            check(case.kill .. " after Stop(0)", case.stopped .. " " .. case.ended .. " " .. fmt(case.animator:GetPlayingAnimationTracks()),
+                if back then "1 1 table#0" else "1 0 table#1")
+        end
+    "#);
+    s.assert_matches();
+}
+
+#[test]
+fn world_models_answer_state_grounding_and_impulses_by_their_root() {
+    let mut s = Session::new();
+    s.run(r#"
+        local storage = game:GetService("ReplicatedStorage")
+        local pg = game:GetService("Players").LocalPlayer:FindFirstChildOfClass("PlayerGui")
+        local inWorkspace = Instance.new("WorldModel", workspace)
+        local inStorage = Instance.new("WorldModel", storage)
+        local sg = Instance.new("ScreenGui", pg)
+        local vf = Instance.new("ViewportFrame", sg)
+        local inViewport = Instance.new("WorldModel", vf)
+        local _, h = rig(inWorkspace)
+        check("Humanoid in a WorldModel in Workspace", fmt(h:GetState()), "Enum.HumanoidStateType.None")
+        local camera = Instance.new("Camera", workspace)
+        local _, underCamera = rig(camera)
+        check("Humanoid under a camera", fmt(underCamera:GetState()), "Enum.HumanoidStateType.Running")
+        local _, shown = rig(inViewport)
+        check("Humanoid in a ViewportFrame's WorldModel", fmt(shown:GetState()), "Enum.HumanoidStateType.None")
+        shown:ChangeState(Enum.HumanoidStateType.Physics)
+        check("after ChangeState", fmt(shown:GetState()), "Enum.HumanoidStateType.None")
+
+        local away = "Can only call Network Ownership API on a part that is descendent of Workspace"
+        for name, wm in {replicatedStorage = inStorage, viewport = inViewport} do
+            local p = Instance.new("Part")
+            p.Anchored = true
+            p.Parent = wm
+            check(name .. " WorldModel anchored part IsGrounded", call(p.IsGrounded, p), "ok boolean:true")
+            check(name .. " WorldModel GetNetworkOwner", call(p.GetNetworkOwner, p), "error " .. away)
+            check(name .. " WorldModel CanSetNetworkOwnership", call(p.CanSetNetworkOwnership, p), "ok boolean:false, string:" .. away)
+        end
+        local loose = Instance.new("Part", storage)
+        loose.Anchored = true
+        check("anchored part in ReplicatedStorage IsGrounded", call(loose.IsGrounded, loose), "ok boolean:false")
+
+        -- A WorldModel simulates nothing: an impulse there moves nothing,
+        -- even in Workspace.
+        for name, wm in {workspace = inWorkspace, replicatedStorage = inStorage} do
+            local q = Instance.new("Part")
+            q.Anchored = false
+            q.Parent = wm
+            q:ApplyImpulse(Vector3.new(0, 1000, 0))
+            check(name .. " WorldModel impulse", fmt(q.AssemblyLinearVelocity), "V3(0.000,0.000,0.000)")
+        end
+    "#);
+    s.assert_matches();
+}
+
+#[test]
+fn jump_to_and_apply_description_reset_use_roblox_messages() {
+    let mut s = Session::new();
+    s.run(r#"
+        local pg = game:GetService("Players").LocalPlayer:FindFirstChildOfClass("PlayerGui")
+        local sg = Instance.new("ScreenGui", pg)
+        local holder = Instance.new("Frame", sg)
+        local layout = Instance.new("UIPageLayout", holder)
+        local page = Instance.new("Frame")
+        page.Name = "Page1"
+        page.Parent = holder
+        local page2 = Instance.new("Frame")
+        page2.Name = "Page2"
+        page2.Parent = holder
+        local folder = Instance.new("Folder")
+        folder.Name = "AFolder"
+        folder.Parent = holder
+        check("JumpTo(Folder child)", call(layout.JumpTo, layout, folder), "error AFolder passed to PageLayout JumpTo is not a GuiObject")
+        check("JumpTo(nil)", call(layout.JumpTo, layout, nil), "error nil Instance passed to PageLayout JumpTo")
+        check("JumpTo(Part)", call(layout.JumpTo, layout, Instance.new("Part")), "error Part passed to PageLayout JumpTo is not a GuiObject")
+        check("JumpTo(page)", call(function() layout:JumpTo(page2); return layout.CurrentPage end), "ok I:Frame:Page2")
+        -- Read with the layout and its children destroyed (the place removed
+        -- the ScreenGui): the type is checked first, then the pages.
+        sg:Destroy()
+        check("destroyed JumpTo(Folder)", call(layout.JumpTo, layout, folder), "error AFolder passed to PageLayout JumpTo is not a GuiObject")
+        check("destroyed JumpTo(page)", call(layout.JumpTo, layout, page), "error Page1 passed to PageLayout JumpTo is not part of the layout")
+
+        local m, h = rig(workspace)
+        m:Destroy()
+        for _, method in {"ApplyDescriptionReset", "ApplyDescriptionAsync"} do
+            check(method, call(h[method], h, Instance.new("HumanoidDescription")),
+                "error Humanoid::ApplyDescription() DataModel was not available")
+        end
+    "#);
+    s.assert_matches();
+}
+
+#[test]
+fn a_held_track_of_a_forgotten_animator_stays_unstepped() {
+    // The destroyed Animator's record goes once nothing holds it; a track a
+    // script still holds must stay as the real client left it (see
+    // a_track_playing_when_its_animator_goes_freezes_and_never_ends).
+    let mut s = Session::new();
+    s.run(r#"
+        local a = Instance.new("Animation")
+        a.AnimationId = "rbxassetid://507766388"
+        local m, h = rig(workspace)
+        local animator = Instance.new("Animator", h)
+        held = animator:LoadAnimation(a)
+        stopped, ended = 0, 0
+        held.Stopped:Connect(function() stopped += 1 end)
+        held.Ended:Connect(function() ended += 1 end)
+    "#);
+    s.load_clip("rbxassetid://507766388");
+    s.run("held:Play(0, 1, 1)");
+    s.step(0.4);
+    s.run("tp0 = held.TimePosition; workspace.Rig:Destroy()");
+    s.lua.gc_collect().unwrap();
+    s.lua.gc_collect().unwrap();
+    let destroyed = s.world.borrow().nodes.destroyed_ids();
+    assert!(s.world.borrow_mut().forget_destroyed(&destroyed) >= 3, "the rig was not forgotten");
+    s.step(0.4);
+    s.step(0.4);
+    s.run(r#"
+        check("after 0.8 s", fmt(held.IsPlaying) .. " " .. fmt(held.TimePosition == tp0) .. " " .. stopped .. " " .. ended,
+            "boolean:true boolean:true 0 0")
+        held:Stop(0)
+    "#);
+    s.step(0.05);
+    s.run(r#"check("after Stop(0)", stopped .. " " .. ended .. " " .. fmt(held.IsPlaying), "1 0 boolean:false")"#);
+    s.assert_matches();
+}

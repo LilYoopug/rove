@@ -5813,10 +5813,13 @@ fn sleeping_character_senses_floor_changes_once_and_can_jump() {
 
 /// Roblox (real 0.751, 23 Dec 2026, Work at a Pizza Place): root-part-only
 /// R15 rigs (HipHeight 2) standing on a Slate floor that was already there.
+/// The probe stood them in Workspace; in a WorldModel, even one in Workspace,
+/// a Humanoid stays in state None (real 0.751 client, 24 Dec 2026).
 #[test]
 fn turning_the_state_machine_off_and_on_moves_the_state_at_once() {
     run(r#"
-        local scene = Instance.new("WorldModel", workspace)
+        workspace.Baseplate:Destroy()
+        local scene = workspace
         rig.Parent = scene
         local floor = block(0,-1,0,60,2,60)
         floor.Material = Enum.Material.Slate
@@ -5847,7 +5850,8 @@ fn turning_the_state_machine_off_and_on_moves_the_state_at_once() {
 #[test]
 fn a_rig_made_with_the_state_machine_off_reads_its_first_floor_and_keeps_it() {
     run(r#"
-        local scene = Instance.new("WorldModel", workspace)
+        workspace.Baseplate:Destroy()
+        local scene = workspace
         local floor = block(0,-1,0,60,2,60)
         floor.Material = Enum.Material.Grass
         floor.Parent = scene

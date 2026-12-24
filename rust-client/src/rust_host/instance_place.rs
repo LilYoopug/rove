@@ -1,10 +1,14 @@
 //! Where an instance sits: under Workspace, elsewhere in the DataModel, or
-//! detached (destroyed, or under an instance with no parent). A real 0.751
-//! client answers several script calls by this (24 Dec 2026): a Humanoid
-//! away from Workspace is in state None, one outside the DataModel takes no
-//! move direction, and a part away from Workspace is never grounded, takes
-//! no impulse and refuses the network ownership API with its own message.
-use super::world::WorldRef;
+//! detached (destroyed, or under an instance with no parent), and which
+//! WorldRoot it belongs to. A real 0.751 client answers several script calls
+//! by this (24 Dec 2026). A part away from Workspace refuses the network
+//! ownership API with its own message, and a Humanoid outside the DataModel
+//! takes no move direction. A Humanoid whose WorldRoot is not Workspace (a
+//! WorldModel, even one in Workspace, or none) is in state None and a part
+//! there takes no impulse; a part in no WorldRoot is never grounded. Only an
+//! Animator in Workspace or in a WorldModel in the DataModel steps its tracks
+//! (one in ReplicatedStorage does not).
+use super::world::{World, WorldRef};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Place {
@@ -17,7 +21,10 @@ pub(super) enum Place {
 }
 
 pub(super) fn of(ctx: &WorldRef, id: &str) -> Place {
-    let world = ctx.borrow();
+    place_in(&ctx.borrow(), id)
+}
+
+fn place_in(world: &World, id: &str) -> Place {
     let mut cursor = id;
     for _ in 0..100_000 {
         let Some((class, live, parent)) = world.nodes.ancestry_ref(cursor) else {
@@ -39,4 +46,47 @@ pub(super) fn of(ctx: &WorldRef, id: &str) -> Place {
         }
     }
     Place::Workspace
+}
+
+/// The WorldRoot an instance belongs to: the nearest Workspace or WorldModel
+/// above it, itself included.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Root {
+    /// Workspace, or below an ancestor this world has not received.
+    Workspace,
+    /// A WorldModel anywhere: in Workspace, a ViewportFrame, ReplicatedStorage
+    /// or under no parent at all.
+    WorldModel {
+        /// Whether the WorldModel itself is in the DataModel.
+        in_data_model: bool,
+    },
+}
+
+/// None when the instance is destroyed (its record forgotten included), under
+/// a destroyed ancestor, or in no WorldRoot (ReplicatedStorage, or a tree with
+/// no parent).
+pub(super) fn root(ctx: &WorldRef, id: &str) -> Option<Root> {
+    let world = ctx.borrow();
+    // A track keeps its Animator's id after the world forgot that destroyed
+    // Animator; only an ancestor this world has not received may be anywhere.
+    world.nodes.ancestry_ref(id)?;
+    let mut cursor = id;
+    for _ in 0..100_000 {
+        let Some((class, live, parent)) = world.nodes.ancestry_ref(cursor) else {
+            return Some(Root::Workspace);
+        };
+        if !live {
+            return None;
+        }
+        match class {
+            "Workspace" => return Some(Root::Workspace),
+            "WorldModel" => {
+                return Some(Root::WorldModel {
+                    in_data_model: place_in(&world, cursor) != Place::Detached,
+                })
+            }
+            _ => cursor = parent?,
+        }
+    }
+    Some(Root::Workspace)
 }

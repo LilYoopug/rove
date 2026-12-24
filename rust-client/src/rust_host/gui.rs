@@ -5711,13 +5711,22 @@ fn page_layout_jump_to(
     let (Some(arg0), None) = (iter.next(), iter.next()) else {
         return Err(err("JumpTo expects a GuiObject Instance"));
     };
+    // Roblox's messages (real 0.751 client, 24 Dec 2026): nil, then anything
+    // that is no GuiObject (a Folder, a Part), by name.
+    if matches!(arg0, mlua::Value::Nil) {
+        return Err(err("nil Instance passed to PageLayout JumpTo"));
+    }
     let Some(page_id) = world::instance_id(&arg0) else {
         return Err(err("JumpTo expects a GuiObject Instance"));
     };
     if !world::instance_belongs_to(&arg0, ctx) || !ctx.borrow().nodes.contains_key(&page_id) {
         return Err(err("JumpTo expects a GuiObject Instance"));
     }
-    // Anything that is not one of the layout's pages is refused by name: a
+    if !world::is_a(ctx, &page_id, "GuiObject") {
+        let name = header_name_string(ctx, &page_id);
+        return Err(err(format!("{name} passed to PageLayout JumpTo is not a GuiObject")));
+    }
+    // A GuiObject that is not one of the layout's pages is refused by name: a
     // destroyed page, a hidden one, a frame elsewhere, a parentless label
     // (real 0.751 client, 24 Dec 2026).
     let (pages, cur) = resolve_page_layout_pages(ctx, id).map_err(err)?;

@@ -3380,9 +3380,11 @@ fn stop_track(lua: &Lua, s: &TrackHandle, fade: Option<f64>) -> mlua::Result<()>
     let was_playing = t.playing;
     let before = TrackProperties::read(&t);
     t.playing = false;
-    // Nothing steps a track whose Animator is out of the DataModel, so after
-    // Stop it is still among GetPlayingAnimationTracks (see stepped).
-    t.active = was_playing && (fade > 0. || !stepped(&t));
+    // Nothing steps a track whose Animator is in no WorldRoot, so after Stop
+    // it is still among GetPlayingAnimationTracks and it does not end: Stop(0)
+    // fires Stopped but not Ended (see stepped).
+    let steps = stepped(&t);
+    t.active = was_playing && (fade > 0. || !steps);
     t.fade_from = t.weight;
     t.target_weight = 0.;
     t.fade_duration = fade;
@@ -3398,7 +3400,7 @@ fn stop_track(lua: &Lua, s: &TrackHandle, fade: Option<f64>) -> mlua::Result<()>
         animation_replication::send(&snapshot, CombinedUpdate::stop(&snapshot, fade))?;
         playback_event(lua, &snapshot.world, &snapshot.id, "Stopped", vec![])?;
     }
-    if was_playing && fade == 0. {
+    if was_playing && fade == 0. && steps {
         playback_event(lua, &snapshot.world, &snapshot.id, "Ended", vec![])?;
     }
     Ok(())
@@ -3657,11 +3659,10 @@ impl UserData for TrackHandle {
                 t.fade_duration = fade;
                 t.fade_elapsed = 0.;
                 t.speed = speed;
-                // A track whose Animator is out of the DataModel plays
-                // without being stepped: IsPlaying and WeightTarget read what
-                // Play set, WeightCurrent and TimePosition stay put (see
-                // stepped). Nothing about one whose Animator is destroyed
-                // goes anywhere.
+                // A track whose Animator is in no WorldRoot plays without
+                // being stepped: IsPlaying and WeightTarget read what Play
+                // set, WeightCurrent and TimePosition stay put (see stepped).
+                // Nothing about one whose Animator is destroyed goes anywhere.
                 if t.fade_duration == 0. && stepped(&t) {
                     t.weight = t.target_weight;
                 }
@@ -5063,12 +5064,20 @@ fn advance_plain_clip(
     Ok(())
 }
 
-/// Only an Animator in the DataModel steps its tracks. On one that is
-/// destroyed, or under a model with no parent, Play, AdjustWeight and Stop
-/// set what they set and nothing advances: WeightCurrent and TimePosition
-/// stay put and a stopped track stays listed (real 0.751 client, 24 Dec 2026).
+/// Only an Animator in a WorldRoot steps its tracks: in Workspace (a
+/// WorldModel there included) or in a WorldModel in the DataModel, such as a
+/// ViewportFrame's. On one that is destroyed, under a model with no parent or
+/// in ReplicatedStorage, Play, AdjustWeight and Stop set what they set and
+/// nothing advances: WeightCurrent and TimePosition stay put, a stopped track
+/// stays listed and does not end (real 0.751 client, 24 Dec 2026; a track
+/// moved there while it plays freezes, and goes on once back in Workspace).
 fn stepped(t: &TrackState) -> bool {
-    world::in_data_model(&t.world.borrow(), &t.animator)
+    use super::instance_place::{self, Root};
+    match instance_place::root(&t.world, &t.animator) {
+        Some(Root::Workspace) => true,
+        Some(Root::WorldModel { in_data_model }) => in_data_model,
+        None => false,
+    }
 }
 
 fn advance_tracks(
@@ -5094,7 +5103,7 @@ fn advance_tracks(
                 continue
             };
         }
-        // The animator can leave the DataModel between frames, even while a
+        // The animator can leave its WorldRoot between frames, even while a
         // clip is loading or paused at speed zero. Do not advance its clock:
         // a script's track keeps what it was doing, unstepped (see stepped).
         // An engine emote ends with its Animator.
