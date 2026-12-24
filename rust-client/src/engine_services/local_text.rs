@@ -212,8 +212,9 @@ impl AsRef<[u8]> for MappedFont {
 #[cfg(unix)]
 impl Drop for MappedFont {
     fn drop(&mut self) {
-        // SAFETY: unmapping exactly the range `mmap` returned.
-        unsafe { libc::munmap(self.start.as_ptr().cast(), self.len) };
+        // SAFETY: unmapping exactly the range `mmap` returned, which
+        // `font_bytes` registered with the cold-page pass.
+        unsafe { crate::memory_maintenance::unmap_read_only_file(self.start.as_ptr(), self.len) };
     }
 }
 
@@ -245,6 +246,9 @@ fn font_bytes(path: &Path, max: usize) -> Result<harfrust::font::Blob, String> {
         };
         if start != libc::MAP_FAILED {
             if let Some(start) = std::ptr::NonNull::new(start.cast::<u8>()) {
+                // Resident pages of an idle face can be dropped (they stay
+                // in the page cache); `MappedFont::drop` unregisters it.
+                crate::memory_maintenance::register_read_only_file(start.as_ptr(), len);
                 let mapped: std::sync::Arc<dyn AsRef<[u8]> + Send + Sync> =
                     std::sync::Arc::new(MappedFont { start, len });
                 return Ok(mapped.into());
