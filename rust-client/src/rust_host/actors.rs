@@ -643,12 +643,13 @@ fn bindable_or_comm_fire(
     id: &str,
     args: MultiValue,
 ) -> Result<MultiValue> {
-    let is_live_be = world
+    // A destroyed BindableEvent still fires, as on a real client (see bindables.rs).
+    let is_be = world
         .borrow()
         .nodes
         .get(id)
-        .is_some_and(|node| node.class_name == "BindableEvent" && !node.destroyed);
-    if !is_live_be {
+        .is_some_and(|node| node.class_name == "BindableEvent");
+    if !is_be {
         return Err(error("Fire requires a live BindableEvent"));
     }
     if args.len() > 256 {

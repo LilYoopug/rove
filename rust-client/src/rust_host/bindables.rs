@@ -55,6 +55,12 @@ fn world_key(ctx: &WorldRef) -> usize {
     Rc::as_ptr(ctx) as usize
 }
 
+/// Real 0.751 client (24 Dec 2026): a destroyed BindableEvent still fires
+/// (Destroy disconnected its handlers) and still has its Event.
+fn class_is(ctx: &WorldRef, id: &str, class: &str) -> bool {
+    ctx.borrow().nodes.get(id).is_some_and(|node| node.class_name == class)
+}
+
 fn live_class(ctx: &WorldRef, id: &str, class: &str) -> bool {
     ctx.borrow()
         .nodes
@@ -63,7 +69,7 @@ fn live_class(ctx: &WorldRef, id: &str, class: &str) -> bool {
 }
 
 fn event_getter(lua: &Lua, ctx: &WorldRef, id: &str) -> Result<Option<Value>> {
-    if live_class(ctx, id, "BindableEvent") {
+    if class_is(ctx, id, "BindableEvent") {
         Ok(Some(signals::signal(lua, ctx, id, "Event")?))
     } else {
         Ok(None)
@@ -284,7 +290,7 @@ fn copy_bindable_table(lua: &Lua, table: &mlua::Table, path: &mut Vec<*const std
 }
 
 fn fire_event(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> Result<MultiValue> {
-    if !live_class(ctx, id, "BindableEvent") {
+    if !class_is(ctx, id, "BindableEvent") {
         return Err(mlua::Error::RuntimeError(
             "Fire requires a live BindableEvent".into(),
         ));

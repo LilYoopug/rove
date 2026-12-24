@@ -1186,6 +1186,15 @@ fn log_outgoing(ctx: &WorldRef, method: &str, id: &str, arguments: &Json) {
 
 
 fn fire_server(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
+    // Real 0.751 client (24 Dec 2026): FireServer on a RemoteEvent or
+    // UnreliableRemoteEvent the server never sent (made by a client script,
+    // parented anywhere or nowhere) or one that is destroyed returns nothing
+    // and raises nothing. No server instance can receive it, so nothing goes
+    // on the wire.
+    let (_, server_owned, destroyed) = node_info(ctx, id)?;
+    if !server_owned || destroyed {
+        return Ok(MultiValue::new());
+    }
     received_node(ctx, id, &["RemoteEvent", "UnreliableRemoteEvent"])?;
     let queued = effect_len(ctx, "remote_server_events");
     if queued >= MAX_EVENT_QUEUE_ROWS {
@@ -1307,7 +1316,7 @@ fn invoke_server(
 fn invoke_server_getter(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Option<Value>> {
     const KEY: &str = "rove.remote_function_invoke_server";
     // Reading the method never fails (Instance.new("RemoteFunction").InvokeServer
-    // is the same function); only calling it needs a received RemoteFunction.
+    // is the same function); only a received RemoteFunction gets an answer.
     let (class, _, _) = node_info(ctx, id)?;
     if class != "RemoteFunction" {
         return Ok(None);
@@ -1329,7 +1338,12 @@ fn invoke_server_getter(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Opt
             return Err(not_method());
         }
         if !owned || destroyed {
-            return Err(error("received RemoteFunction receiver required"));
+            // Real 0.751 client (24 Dec 2026): InvokeServer on a RemoteFunction
+            // the server never sent, or one that is destroyed, waits for an
+            // answer that never comes.
+            scheduler::park(lua, &lua.current_thread())
+                .map_err(|_| error("InvokeServer requires a scheduled persistent client thread"))?;
+            return Ok(MultiValue::new());
         }
         invoke_server(lua, &ctx, &id, args)
     })?;

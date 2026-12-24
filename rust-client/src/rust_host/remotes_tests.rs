@@ -39,7 +39,10 @@ fn local_remote_signals_connect_without_becoming_network_endpoints() {
             local signal = localRemote.OnClientEvent
             local connection = signal:Connect(function() error("unexpected network event") end)
             assert(connection.Connected)
-            assert(not pcall(function() localRemote:FireServer(42) end))
+            -- Real 0.751 client: FireServer on a remote the server never sent
+            -- returns nothing and raises nothing (it reaches no server).
+            local ok, result = pcall(function() return localRemote:FireServer(42) end)
+            assert(ok and result == nil)
             connection:Disconnect()
             assert(not connection.Connected)
             destroyConnection = localRemote.OnClientEvent:Connect(function() end)
@@ -47,6 +50,8 @@ fn local_remote_signals_connect_without_becoming_network_endpoints() {
         let id = world::instance_id(&lua.globals().get("localRemote").unwrap()).unwrap();
         assert!(super::fire_client_event(&lua, &ctx, &id, &json!([42])).is_err());
         lua.load("localRemote:Destroy(); assert(not destroyConnection.Connected)").exec().unwrap();
+        lua.load("assert(localRemote:FireServer(1) == nil)").exec().unwrap();
+        assert_eq!(super::effect_len(&ctx, "remote_server_events"), 0, "{class}: nothing goes on the wire");
     }
 }
 
@@ -1250,4 +1255,45 @@ fn a_method_call_never_reaches_a_hookfunction_on_the_method() {
         .map(|c| c["arguments"][0].as_str().unwrap().to_owned())
         .collect();
     assert_eq!(invoked, ["namecall", "direct"]);
+}
+
+/// Real 0.751 client (24 Dec 2026): a remote the server never sent, or one
+/// that is destroyed, raises nothing. FireServer returns nothing and
+/// InvokeServer waits for an answer that never comes; neither reaches the
+/// wire.
+#[test]
+fn remotes_the_server_cannot_receive_never_raise() {
+    let (lua, ctx, sched) = runtime();
+    lua.load(r#"
+        local made = Instance.new("RemoteEvent", workspace)
+        assert(made:FireServer(1) == nil)
+        made:Destroy()
+        assert(made:FireServer(2) == nil)
+        assert(Instance.new("UnreliableRemoteEvent"):FireServer(3) == nil)
+        workspace.Event:Destroy()
+        assert(workspace:FindFirstChild("Event") == nil)
+        waiting = {}
+        local function invoke(name, remote)
+            waiting[name] = task.spawn(function()
+                remote:InvokeServer(1)
+                error(name .. " got an answer")
+            end)
+        end
+        invoke("made", Instance.new("RemoteFunction", workspace))
+        local gone = Instance.new("RemoteFunction")
+        gone:Destroy()
+        invoke("destroyed", gone)
+        invoke("unparented", Instance.new("RemoteFunction"))
+    "#).exec().unwrap();
+    for _ in 0..3 {
+        let report = scheduler::step(&lua, &sched, Instant::now(), Duration::from_millis(100));
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+    }
+    lua.load(r#"
+        for name, thread in waiting do
+            assert(coroutine.status(thread) == "suspended", name)
+        end
+    "#).exec().unwrap();
+    assert_eq!(super::effect_len(&ctx, "remote_server_events"), 0);
+    assert_eq!(super::effect_len(&ctx, "remote_server_calls"), 0);
 }
