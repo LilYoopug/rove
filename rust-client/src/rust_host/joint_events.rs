@@ -320,7 +320,9 @@ fn observer_refresh_resolves_each_rigid_group_once() {
     check("links[7].Enabled=false", 2);
     check("parts[12].RootPriority=100", 2);
     crate::rust_host::scheduler::step(&lua, &queue, std::time::Instant::now(), std::time::Duration::from_secs(1));
-    lua.load("for i=7,12 do assert(seen[i]==parts[12]) end; assert(seen[1]==nil)").exec().unwrap();
+    // The newest part roots a tied group: the split hands 1..6 to parts[6],
+    // while 7..12 keep parts[12].
+    lua.load("for i=1,6 do assert(seen[i]==parts[6]) end; for i=7,12 do assert(seen[i]==nil) end").exec().unwrap();
     check("links[7].Enabled=true", 1);
     check("parts[12].RootPriority=0", 1);
     check("parts[4].Name='HumanoidRootPart'", 1);

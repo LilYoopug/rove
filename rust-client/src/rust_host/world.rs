@@ -612,7 +612,7 @@ pub struct World {
     /// Bumped whenever `node_order` is replaced rather than appended to.
     pub(crate) order_epoch: u64,
     /// First position of each id in `node_order`, built on first use and
-    /// extended as the order grows (see `first_ordered_id_in`).
+    /// extended as the order grows (see `last_ordered_id_in`).
     order_positions: std::cell::RefCell<OrderPositions>,
     /// Unique per World value (forks get their own), for caches keyed by world.
     pub(crate) uid: u64,
@@ -8572,12 +8572,13 @@ pub(crate) struct OrderPositions {
 /// The member of `ids` that comes first in world order. Assembly root ties
 /// asked this for every posed joint, and each answer walked the whole order
 /// (Brookhaven: a fifth of the VM thread).
-pub(crate) fn first_ordered_id_in(ctx: &WorldRef, ids: &std::collections::HashSet<&str>) -> Option<String> {
+/// The id that joined the world last (the newest instance).
+pub(crate) fn last_ordered_id_in(ctx: &WorldRef, ids: &std::collections::HashSet<&str>) -> Option<String> {
     let world = ctx.borrow();
     let cache = order_positions(&world);
     ids.iter()
         .filter_map(|id| cache.first.get(*id).map(|&position| (position, *id)))
-        .min()
+        .max()
         .map(|(_, id)| id.to_owned())
 }
 

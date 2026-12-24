@@ -3126,7 +3126,7 @@ fn received_free_assembly() -> mlua::Result<(Lua, WorldRef)> {
     let snapshot = json!({"version":1,"sequence":1,"services":{"Workspace":"ws"},"nodes":[
         {"id":"game","class_name":"DataModel","name":"game","parent":null},
         {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game"},
-        part("Panel",2.,0),base,part("Trim",3.,0),other,alternate,
+        part("Panel",2.,0),base,part("Trim",3.,-1),other,alternate,
         weld("w1","Panel","Base",-2.),weld("w2","Panel","Trim",1.)
     ]});
     let world = Rc::new(RefCell::new(World::from_snapshot(&snapshot, None).unwrap()));

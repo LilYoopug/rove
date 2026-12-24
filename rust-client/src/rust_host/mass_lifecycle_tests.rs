@@ -262,3 +262,104 @@ fn cutting_or_joining_a_spinning_anchored_assembly_keeps_its_rigid_motion() {
         check("taken out", snap(pin, q), "-4220.000,600.000,4300.000 3.000,-2.000,0.000 0.000,0.000,0.000 0.000,0.000,0.000 3.000,-2.000,0.000 0.000,0.000,0.000")
     "#));
 }
+
+/// Real 0.751 client (24 Dec 2026): when every rank ties, the part created
+/// last roots the assembly, whatever the names, places, parents, joints and
+/// the order the parts were parented in.
+#[test]
+fn a_tied_assembly_is_rooted_on_its_newest_part() {
+    run(&format!("{HELPERS}{}", r#"
+        local slot = 0
+        local function part(name, massless)
+            local p = Instance.new("Part")
+            p.Name = name
+            p.Size = Vector3.new(2, 2, 2)
+            p.Massless = massless or false
+            return p
+        end
+        local function at(p, x)
+            p.CFrame = CFrame.new(-4300 + slot * 40 + x, 900, 4300)
+        end
+        local function weld(a, b)
+            local w = Instance.new("WeldConstraint")
+            w.Part0, w.Part1 = a, b
+            w.Parent = a
+        end
+        local function case(name, want, build)
+            slot += 1
+            local parts = build()
+            local roots = {}
+            for _, p in parts do
+                table.insert(roots, p.AssemblyRootPart.Name)
+            end
+            check(name, table.concat(roots, ","), want)
+            for _, p in parts do p:Destroy() end
+        end
+        case("child", "Q,Q", function()
+            local P, Q = part("P"), part("Q")
+            at(P, 0) at(Q, 4)
+            weld(P, Q) Q.Parent = P P.Parent = workspace
+            return {P, Q}
+        end)
+        case("parented in reverse", "Q,Q", function()
+            local P, Q = part("P"), part("Q")
+            at(P, 0) at(Q, 4)
+            Q.Parent = workspace P.Parent = workspace
+            weld(Q, P)
+            return {P, Q}
+        end)
+        case("first on the right", "Q,Q", function()
+            local P, Q = part("P"), part("Q")
+            at(P, 4) at(Q, 0)
+            P.Parent = workspace Q.Parent = workspace
+            weld(P, Q)
+            return {P, Q}
+        end)
+        case("massless", "Q,Q", function()
+            local P, Q = part("P", true), part("Q", true)
+            at(P, 0) at(Q, 4)
+            P.Parent = workspace Q.Parent = workspace
+            weld(P, Q)
+            return {P, Q}
+        end)
+        case("renamed", "A,A", function()
+            local Z, A = part("Z"), part("A")
+            at(Z, 0) at(A, 4)
+            Z.Parent = workspace A.Parent = workspace
+            weld(Z, A)
+            return {Z, A}
+        end)
+        case("middle made last", "B,B,B", function()
+            local A, C = part("A"), part("C")
+            at(A, 0) at(C, 8)
+            local B = part("B")
+            at(B, 4)
+            A.Parent = workspace B.Parent = workspace C.Parent = workspace
+            weld(A, B) weld(B, C)
+            return {A, B, C}
+        end)
+        case("clones", "R,R,R", function()
+            local P = part("P")
+            at(P, 0)
+            local Q = P:Clone()
+            Q.Name = "Q"
+            at(Q, 4)
+            local R = P:Clone()
+            R.Name = "R"
+            at(R, 8)
+            P.Parent = workspace Q.Parent = workspace R.Parent = workspace
+            weld(R, Q) weld(Q, P)
+            return {P, Q, R}
+        end)
+        case("motor", "Q,Q", function()
+            local P, Q = part("P"), part("Q")
+            at(P, 0) at(Q, 4)
+            P.Parent = workspace Q.Parent = workspace
+            local m = Instance.new("Motor6D")
+            m.Part0, m.Part1 = P, Q
+            m.C0 = CFrame.new(2, 0, 0) m.C1 = CFrame.new(-2, 0, 0)
+            m.Parent = P
+            return {P, Q}
+        end)
+    "#));
+}

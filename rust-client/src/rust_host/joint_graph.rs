@@ -2506,16 +2506,16 @@ mod graph_cache_tests {
     }
 
     #[test]
-    fn borrowed_root_ties_follow_world_order_and_drop_lower_ranks() {
+    fn borrowed_root_ties_go_to_the_newest_and_drop_lower_ranks() {
         let ctx = Rc::new(RefCell::new(actor_topology_world()));
         let rank = |_: &str| Ok((false, true, 1, 1.0));
         for (members, start) in [(["c", "b"], "a"), (["a", "c"], "b"), (["b", "a"], "c")] {
-            assert_eq!(geometry::choose_root(&ctx, &members, start, rank).unwrap(), "a");
+            assert_eq!(geometry::choose_root(&ctx, &members, start, rank).unwrap(), "c");
         }
-        let winner = geometry::choose_root(&ctx, &["a", "b"], "c", |part| {
-            Ok((false, true, if part == "c" { 2 } else { 1 }, 1.0))
+        let winner = geometry::choose_root(&ctx, &["c", "b"], "a", |part| {
+            Ok((false, true, if part == "a" { 2 } else { 1 }, 1.0))
         });
-        assert_eq!(winner.unwrap(), "c");
+        assert_eq!(winner.unwrap(), "a");
     }
 
     /// The per-build container memo answers exactly as walking each start on its own, in any

@@ -6576,13 +6576,17 @@ pub(crate) fn choose_root(
             _ => {}
         }
     }
-    // A tie goes to the first in world order. One winner needs no order; several are
-    // looked up in the world order without copying it (a copy of every id per call was
-    // most of the cost of posing joints in a big place).
+    // A tie goes to the newest instance: on a real 0.751 client (24 Dec 2026)
+    // the part created last roots equal welded parts, whatever their names,
+    // places, parents, joint order or the order they were parented in (the
+    // middle part of a chain when it was made last; the last of two clones).
+    // One winner needs no order; several are looked up in the world order
+    // without copying it (a copy of every id per call was most of the cost of
+    // posing joints in a big place).
     if selected.is_empty() {
         return Ok(best.unwrap().1.to_owned());
     }
-    world::first_ordered_id_in(ctx, &selected).ok_or_else(|| err("assembly root is unavailable"))
+    world::last_ordered_id_in(ctx, &selected).ok_or_else(|| err("assembly root is unavailable"))
 }
 
 fn mass_local_center(ctx: &WorldRef, id: &str) -> mlua::Result<[f64; 3]> {
