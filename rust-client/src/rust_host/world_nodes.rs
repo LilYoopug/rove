@@ -2659,7 +2659,7 @@ impl NodeMap {
         map: impl Fn(&S) -> T,
     ) -> Option<Vec<T>> {
         let mut result = Vec::new();
-        self.visit_descendants(root, order, skip, limit, |key, _| {
+        self.visit_descendants(root, order, |id, _| skip(id), limit, |key, _| {
             result.push(map(key));
             result.len() > limit
         })?;
@@ -2701,7 +2701,7 @@ impl NodeMap {
     ) -> Option<Option<String>> {
         let mut result = None;
         let mut count = 0;
-        self.visit_descendants(root, order, |_| false, 16, |key, entry| {
+        self.visit_descendants(root, order, |_, _| false, 16, |key, entry| {
             if matches(entry) {
                 result = Some(key.as_ref().to_owned());
                 return true;
@@ -2712,9 +2712,48 @@ impl NodeMap {
         Some(result)
     }
 
+    /// How many descendants of `root` `counts` accepts, without looking into
+    /// those `skip` accepts. This walks the subtree alone; `None` when the
+    /// child index cannot be trusted (the caller then scans).
+    pub(crate) fn count_descendants<S: AsRef<str>>(
+        &self, root: &str, order: &[S], skip: impl Fn(&NodeEntry) -> bool,
+        counts: impl Fn(&NodeEntry) -> bool,
+    ) -> Option<usize> {
+        let mut count = 0;
+        self.visit_descendants(root, order, |_, entry| skip(entry), order.len(), |_, entry| {
+            count += usize::from(counts(entry));
+            false
+        })?;
+        Some(count)
+    }
+
+    /// Whether `root` has a descendant `matches` accepts, looking at no more
+    /// than `limit` of them (what it looks at is taken off `limit`). `None`
+    /// when the limit ran out first or the child index cannot be trusted.
+    pub(crate) fn any_descendant<S: AsRef<str>>(
+        &self, root: &str, order: &[S], limit: &mut usize,
+        matches: impl Fn(&NodeEntry) -> bool,
+    ) -> Option<bool> {
+        let mut found = false;
+        let mut ran_out = false;
+        self.visit_descendants(root, order, |_, _| false, 16, |_, entry| {
+            if matches(entry) {
+                found = true;
+                return true;
+            }
+            if *limit == 0 {
+                ran_out = true;
+                return true;
+            }
+            *limit -= 1;
+            false
+        })?;
+        (!ran_out).then_some(found)
+    }
+
     // A visitor may stop early without allocating a full list of IDs.
     fn visit_descendants<S: AsRef<str>>(
-        &self, root: &str, order: &[S], skip: impl Fn(&str) -> bool,
+        &self, root: &str, order: &[S], skip: impl Fn(&str, &NodeEntry) -> bool,
         reserve: usize, mut stop: impl FnMut(&S, &NodeEntry) -> bool,
     ) -> Option<()> {
         if !self.ensure_child_index(order, true) {
@@ -2760,7 +2799,7 @@ impl NodeMap {
                 self.drop_child_index();
                 return None;
             };
-            if skip(id) || !seen.insert(id) {
+            if skip(id, entry) || !seen.insert(id) {
                 continue;
             }
             if stop(key, entry) {

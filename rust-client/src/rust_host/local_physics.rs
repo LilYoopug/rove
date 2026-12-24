@@ -10192,10 +10192,80 @@ pub(crate) fn relative_velocity(lua: &Lua, ctx: &world::WorldRef, id: &str) -> O
     Some(sub3(read_vec3_prop(ctx, &root, "AssemblyLinearVelocity")?, base))
 }
 
+/// Where the world's hierarchy stood when a count was taken.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct HierarchyStamp {
+    world: u64,
+    order_epoch: u64,
+    order_len: usize,
+    header_epoch: u64,
+    mark: world::HeaderMark,
+}
+
+impl HierarchyStamp {
+    fn of(w: &world::World) -> Self {
+        Self {
+            world: w.uid,
+            order_epoch: w.order_epoch,
+            order_len: w.order_len(),
+            header_epoch: w.nodes.header_epoch(),
+            mark: w.nodes.header_mark(),
+        }
+    }
+}
+
 struct PrimitiveCount {
     root: Box<str>,
-    stamp: (u64, u64),
+    stamp: HierarchyStamp,
     count: i64,
+}
+
+/// Instances a hierarchy change may name before a count is simply taken
+/// again, counting what each one holds.
+const PRIMITIVE_COUNT_WATCH: usize = 8192;
+
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread counted a world root's parts from nothing.
+    static PRIMITIVE_RECOUNTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+impl PrimitiveCount {
+    /// The count still stands: the hierarchy has not changed, or no change
+    /// named a part or anything that holds one. Membership follows class and
+    /// ancestry alone, and a game makes and removes GUI objects, sounds and
+    /// values at every frame: Arsenal's kill feed and effects had every part
+    /// of the place counted again at each Heartbeat (a quarter of its VM
+    /// time), for a number that had not moved.
+    fn stands(&mut self, w: &world::World) -> bool {
+        let stamp = &mut self.stamp;
+        if stamp.world != w.uid || stamp.order_epoch != w.order_epoch {
+            return false;
+        }
+        let now = w.nodes.header_epoch();
+        if stamp.header_epoch == now {
+            return stamp.order_len == w.order_len();
+        }
+        if w.order_len() < stamp.order_len {
+            return false;
+        }
+        let mut limit = PRIMITIVE_COUNT_WATCH;
+        let changed = w.nodes.header_changes_since(stamp.mark, |id| {
+            if limit == 0 {
+                return true;
+            }
+            limit -= 1;
+            // An instance that is gone may have been a part or held one.
+            let Some(class) = w.nodes.class_name(id) else { return true };
+            crate::engine_classes::static_class_is_a(class, "BasePart")
+                || w.holds_part_within(id, &mut limit) != Some(false)
+        });
+        if changed != Some(false) {
+            return false;
+        }
+        *stamp = HierarchyStamp::of(w);
+        true
+    }
 }
 
 pub(crate) fn primitive_count(lua: &Lua, ctx: &world::WorldRef, workspace: &str) -> i64 {
@@ -10209,18 +10279,24 @@ pub(crate) fn primitive_count(lua: &Lua, ctx: &world::WorldRef, workspace: &str)
     }
     // Before the first step (or after a scene edit), membership depends
     // only on class and ancestry. Motion writes needn't repeat this walk.
-    let stamp = (w.uid, w.nodes.header_epoch());
     let mut cached = lua.app_data_mut::<PrimitiveCount>();
-    if let Some(previous) = cached.as_ref() {
-        if previous.stamp == stamp && previous.root.as_ref() == workspace {
+    if let Some(previous) = cached.as_mut() {
+        if previous.root.as_ref() == workspace && previous.stands(&w) {
             return previous.count;
         }
     }
-    let count = count_in_world_root(
-        &w,
-        w.nodes.matching_class_ids(|cls| crate::engine_classes::static_class_is_a(cls, "BasePart")),
-        workspace,
-    ) as i64;
+    let stamp = HierarchyStamp::of(&w);
+    #[cfg(test)]
+    PRIMITIVE_RECOUNTS.with(|n| n.set(n.get() + 1));
+    // The root's own subtree, when the child index has it: the place's other
+    // parts (every tool and map kept in storage) are not looked at.
+    let count = w.parts_in_world_root(workspace).unwrap_or_else(|| {
+        count_in_world_root(
+            &w,
+            w.nodes.matching_class_ids(|cls| crate::engine_classes::static_class_is_a(cls, "BasePart")),
+            workspace,
+        )
+    }) as i64;
     if let Some(previous) = cached.as_mut() {
         if previous.root.as_ref() != workspace { previous.root = workspace.into(); }
         previous.stamp = stamp;
@@ -13691,6 +13767,103 @@ mod tests {
             folder:Destroy()
             assert(stats.PrimitivesCount == 1)
         "#).exec().unwrap();
+    }
+
+    #[test]
+    fn a_part_count_stands_until_a_part_or_what_holds_one_changes_place() {
+        let (lua, ctx, _sched) = setup_world(vec![]);
+        let recounts = || PRIMITIVE_RECOUNTS.with(std::cell::Cell::get);
+        let fresh = |root: &str| {
+            let w = ctx.borrow();
+            count_in_world_root(
+                &w,
+                w.nodes.matching_class_ids(|c| crate::engine_classes::static_class_is_a(c, "BasePart")),
+                root,
+            ) as i64
+        };
+        lua.load(r#"
+            storage = Instance.new("Folder")
+            storage.Name = "Storage"
+        "#).exec().unwrap();
+        assert_eq!(primitive_count(&lua, &ctx, "ws"), fresh("ws"));
+        // What each step does to the count, and whether the parts of the
+        // world have to be counted again for it (None: either is right).
+        let steps: &[(&str, i64, Option<bool>)] = &[
+            // Nothing that is a part or holds one.
+            ("empty = Instance.new('Folder', workspace)", 0, Some(false)),
+            ("gui = Instance.new('ScreenGui'); frame = Instance.new('Frame', gui)", 0, Some(false)),
+            ("gui.Parent = workspace", 0, Some(false)),
+            ("for i = 1, 40 do Instance.new('TextLabel', frame) end", 0, Some(false)),
+            ("frame:ClearAllChildren()", 0, Some(false)),
+            ("gui:Destroy()", 0, Some(false)),
+            ("empty.Name = 'Renamed'", 0, Some(false)),
+            ("empty.Parent = storage", 0, Some(false)),
+            ("empty.Parent = workspace", 0, Some(false)),
+            ("sound = Instance.new('Sound', workspace.Baseplate)", 0, Some(false)),
+            ("sound:Destroy()", 0, Some(false)),
+            ("workspace.Baseplate.Transparency = 0.5; workspace.Baseplate.Anchored = true", 0, Some(false)),
+            // Parts, and what holds them.
+            ("p1 = Instance.new('Part', workspace)", 1, Some(true)),
+            ("p1.Name = 'Other'", 0, None),
+            ("model = Instance.new('Model'); a = Instance.new('Part', model); b = Instance.new('MeshPart', model)", 0, None),
+            ("model.Parent = workspace", 2, Some(true)),
+            ("model.Parent = empty", 0, None),
+            ("empty.Parent = storage", -2, Some(true)),
+            ("empty.Parent = workspace", 2, Some(true)),
+            ("empty.Name = 'Again'", 0, None),
+            ("inner = Instance.new('Part', a); deep = Instance.new('Folder', inner); Instance.new('WedgePart', deep)", 2, Some(true)),
+            ("deep.Parent = storage", -1, Some(true)),
+            ("deep.Parent = b", 1, Some(true)),
+            ("a:Destroy()", -2, Some(true)),
+            ("copy = model:Clone()", 0, None),
+            ("copy.Parent = workspace", 2, Some(true)),
+            ("copy.Parent = nil", -2, Some(true)),
+            ("copy.Parent = workspace", 2, Some(true)),
+            ("copy:Destroy()", -2, Some(true)),
+            // Another world root below this one takes what it holds.
+            ("preview = Instance.new('WorldModel', workspace)", 0, Some(false)),
+            ("model.Parent = preview", -2, Some(true)),
+            ("held = Instance.new('Part', preview)", 0, None),
+            ("preview.Parent = storage", 0, None),
+            ("preview.Parent = workspace", 0, None),
+            ("model.Parent = workspace", 2, Some(true)),
+            ("preview:Destroy()", 0, None),
+            // A change too large to follow is counted again.
+            ("for i = 1, 9000 do Instance.new('Folder') end", 0, Some(true)),
+            ("many = Instance.new('Folder', workspace); for i = 1, 300 do Instance.new('Part', many) end", 300, Some(true)),
+            ("many:ClearAllChildren()", -300, Some(true)),
+            ("many:Destroy()", 0, Some(false)),
+            ("model:Destroy(); p1:Destroy()", -3, Some(true)),
+        ];
+        let mut expected = fresh("ws");
+        for (step, change, recount) in steps {
+            let before = recounts();
+            lua.load(*step).exec().unwrap_or_else(|error| panic!("{step}: {error}"));
+            expected += change;
+            let count = primitive_count(&lua, &ctx, "ws");
+            assert_eq!(count, fresh("ws"), "{step}");
+            assert_eq!(count, expected, "{step}");
+            if let Some(recount) = recount {
+                assert_eq!(recounts() != before, *recount, "{step}");
+            }
+            // And a second read of an unchanged world counts nothing.
+            let before = recounts();
+            assert_eq!(primitive_count(&lua, &ctx, "ws"), count, "{step}");
+            assert_eq!(recounts(), before, "{step}");
+        }
+        // Each root has its own count.
+        lua.load(r#"
+            preview = Instance.new("WorldModel", workspace)
+            Instance.new("Part", preview)
+            Instance.new("Part", Instance.new("Model", preview))
+        "#).exec().unwrap();
+        let preview = ctx.borrow().nodes.class_ids("WorldModel").into_iter().next().unwrap();
+        assert_eq!(primitive_count(&lua, &ctx, &preview), 2);
+        assert_eq!(primitive_count(&lua, &ctx, &preview), fresh(&preview));
+        assert_eq!(primitive_count(&lua, &ctx, "ws"), expected);
+        lua.load("preview:Destroy()").exec().unwrap();
+        assert_eq!(primitive_count(&lua, &ctx, &preview), 0);
+        assert_eq!(primitive_count(&lua, &ctx, "ws"), expected);
     }
 
     #[test]

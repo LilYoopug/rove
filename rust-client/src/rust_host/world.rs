@@ -837,6 +837,38 @@ impl World {
     pub(crate) fn has_part_descendant(&self, id: &str) -> bool {
         self.first_descendant(id, world_nodes::DescendantQuery::IsA, "BasePart").is_some()
     }
+    /// The BaseParts in the world root `root`: its live descendants, less
+    /// what another WorldModel or Workspace below it holds. `None` when the
+    /// child index cannot say.
+    pub(crate) fn parts_in_world_root(&self, root: &str) -> Option<usize> {
+        if !self.nodes.is_live(root) {
+            return Some(0);
+        }
+        // Siblings share a few classes: one table lookup for each class, not
+        // for each instance.
+        let known = RefCell::new(HashMap::<Box<str>, bool, foldhash::fast::RandomState>::default());
+        self.nodes.count_descendants(
+            root,
+            &self.node_order,
+            |entry| matches!(entry.class_name(), "WorldModel" | "Workspace"),
+            |entry| {
+                let class = entry.class_name();
+                if let Some(&part) = known.borrow().get(class) {
+                    return part;
+                }
+                let part = crate::engine_classes::static_class_is_a(class, "BasePart");
+                known.borrow_mut().insert(class.into(), part);
+                part
+            },
+        )
+    }
+    /// Whether `id` holds a BasePart, looking at no more than `limit`
+    /// descendants; `None` when that is not known.
+    pub(crate) fn holds_part_within(&self, id: &str, limit: &mut usize) -> Option<bool> {
+        self.nodes.any_descendant(id, &self.node_order, limit, |entry| {
+            crate::engine_classes::static_class_is_a(entry.class_name(), "BasePart")
+        })
+    }
 
     fn first_descendant(&self, root: &str, kind: world_nodes::DescendantQuery, query: &str) -> Option<String> {
         self.nodes.cached_descendant(root, kind, query, (self.order_epoch, self.node_order.len()), || {
