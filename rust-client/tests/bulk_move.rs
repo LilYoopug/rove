@@ -619,12 +619,15 @@ fn graph_duplicate_cycles_and_anchored_islands_are_deterministic() {
         RIG,
         r###"
 local ca=join("WeldConstraint",c,a)
-assert(ab.Active and bc.Active and not ca.Active)
+-- Real 0.751 client (24 Dec 2026): welds join before motors, the newest
+-- first, so the loop's Motor6D is the inactive joint; GetConnectedParts
+-- crosses every connected joint, active or not.
+assert(ab.Active and not bc.Active and ca.Active)
 assert(#a:GetConnectedParts(true)==3)
 ab.Enabled=false;assert(bc.Active and ca.Active)
 a.Anchored=true;b.Anchored=true
-assert(bc.Active and not ca.Active and #a:GetConnectedParts(true)==1)
-b.Anchored=false;assert(ca.Active and #a:GetConnectedParts(true)==3)
+assert(ca.Active and not bc.Active and #a:GetConnectedParts(true)==3 and c.AssemblyRootPart==a)
+b.Anchored=false;assert(ca.Active and bc.Active and #a:GetConnectedParts(true)==3 and b.AssemblyRootPart==a)
 "###,
     ]
     .concat());

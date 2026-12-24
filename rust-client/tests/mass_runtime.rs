@@ -2120,7 +2120,9 @@ fn assembly_report_root_selection_tracks_received_and_authored_names() {
         let mut h = Harness::new(shared, nodes);
         h.update("p", json!({"Massless":true}));
         h.update("q", json!({"Massless":true}));
-        assert_eq!(h.run("return workspace.p.AssemblyMass"), json!([16.]));
+        // Equal ranks (density doesn't count): the newer part, q, is the
+        // root, so its mass is the assembly's (real 0.751 client, 24 Dec 2026).
+        assert_eq!(h.run("return workspace.p.AssemblyMass"), json!([8.]));
         h.update("q", json!({"Name":"HumanoidRootPart"}));
         assert_eq!(
             h.run("return workspace.p.AssemblyMass,workspace.p.AssemblyCenterOfMass.X"),

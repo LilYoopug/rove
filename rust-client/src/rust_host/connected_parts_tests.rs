@@ -301,3 +301,64 @@ fn the_newest_joints_hold_an_assembly_together() {
         step(name);
     }
 }
+
+/// Real 0.751 client (24 Dec 2026): joint classes take turns. Welds,
+/// ManualWelds, Snaps, Glues and ManualGlues join first, then
+/// RigidConstraints, WeldConstraints, Motors, Motor6Ds and kinematic
+/// AnimationConstraints; a loop's lowest joint is the inactive one whatever
+/// its age.
+#[test]
+fn joint_classes_take_turns_before_age() {
+    run(&format!("{HELPERS}{}", r#"
+        local function join(class, a, b)
+            local j = Instance.new(class)
+            if class == "RigidConstraint" or class == "AnimationConstraint" then
+                local mid = a.CFrame:Lerp(b.CFrame, 0.5)
+                local a0 = Instance.new("Attachment") a0.CFrame = a.CFrame:Inverse() * mid a0.Parent = a
+                local a1 = Instance.new("Attachment") a1.CFrame = b.CFrame:Inverse() * mid a1.Parent = b
+                j.Attachment0, j.Attachment1 = a0, a1
+                if class == "AnimationConstraint" then j.IsKinematic = true end
+            else
+                j.Part0, j.Part1 = a, b
+                if class ~= "WeldConstraint" then j.C0 = a.CFrame:Inverse() * b.CFrame end
+            end
+            j.Parent = a
+            return j
+        end
+        local function loop(classes, want)
+            slot += 1
+            local A, B, C = add(part("A", false), part("B", false), part("C", false))
+            local js = {join(classes[1], A, B), join(classes[2], B, C), join(classes[3], C, A)}
+            local s = {}
+            for _, j in js do table.insert(s, j.Active and "1" or "0") end
+            local got = table.concat(s)
+            assert(got == want, table.concat(classes, ">") .. ": got " .. got .. ", want " .. want)
+            A:Destroy() B:Destroy() C:Destroy()
+        end
+        local W = "WeldConstraint"
+        for _, higher in {"Weld", "ManualWeld", "Snap", "Glue", "ManualGlue", "RigidConstraint"} do
+            loop({higher, W, W}, "101")
+            loop({W, W, higher}, "011")
+        end
+        for _, lower in {"Motor", "Motor6D", "AnimationConstraint"} do
+            loop({lower, W, W}, "011")
+            loop({W, W, lower}, "110")
+        end
+        loop({"Motor", "Motor6D", "Motor6D"}, "101")
+        loop({"Motor6D", "Motor6D", "Motor"}, "011")
+        loop({"Motor6D", "Motor6D", "Motor6D"}, "011")
+        loop({"AnimationConstraint", "Motor6D", "Motor6D"}, "011")
+        loop({"Motor6D", "Motor6D", "AnimationConstraint"}, "110")
+        for _, same in {"ManualWeld", "Snap", "Glue", "ManualGlue"} do
+            loop({same, "Weld", "Weld"}, "011")
+            loop({"Weld", "Weld", same}, "011")
+        end
+        loop({"RigidConstraint", "Weld", "Weld"}, "011")
+        loop({"Weld", "Weld", "RigidConstraint"}, "110")
+        loop({"Snap", "RigidConstraint", "RigidConstraint"}, "101")
+        loop({"Motor", "AnimationConstraint", "AnimationConstraint"}, "101")
+        loop({"Weld", "Motor6D", W}, "101")
+        loop({W, "Weld", "Motor6D"}, "110")
+        loop({"Motor6D", W, "Weld"}, "011")
+    "#));
+}

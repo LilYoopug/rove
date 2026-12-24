@@ -756,7 +756,8 @@ mod tests {
         let animated = read(&data);
         assert!(animated.edges["animation"].state.active);
         assert_eq!(animated.groups.len(), 1);
-        // The newest of two joints between the same parts is the active one.
+        // A WeldConstraint joins before a kinematic AnimationConstraint between
+        // the same parts, whichever is newer (real 0.751 client, 24 Dec 2026).
         data["nodes"].as_array_mut().unwrap().push(weld);
         let late = read(&data);
         assert_eq!(late.edges.len(), 2);
@@ -765,8 +766,8 @@ mod tests {
         assert_eq!(late.groups.len(), 1);
         data["nodes"].as_array_mut().unwrap().swap(6, 7);
         let early = read(&data);
-        assert!(!early.edges["j"].state.active);
-        assert!(early.edges["animation"].state.active);
+        assert!(early.edges["j"].state.active);
+        assert!(!early.edges["animation"].state.active);
         assert_eq!(early.groups.len(), 1);
     }
     #[test]

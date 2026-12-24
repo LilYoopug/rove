@@ -251,8 +251,9 @@ local a=Instance.new("Part",workspace);a.Anchored=true
 local b=Instance.new("Part",workspace)
 local x=Instance.new("Weld",a);x.C0=CFrame.new(3,0,0);x.Part0=a;x.Part1=b
 local y=Instance.new("Weld",a);y.C0=CFrame.new(9,0,0);y.Part0=a;y.Part1=b
-task.wait(.001);assert(x.Active and not y.Active);vec(b.Position,Vector3.new(3,0,0))
-x:Destroy();task.wait(.001);assert(y.Active);vec(b.Position,Vector3.new(9,0,0))
+-- Real 0.751 client (24 Dec 2026): the newer weld is the active one.
+task.wait(.001);assert(y.Active and not x.Active);vec(b.Position,Vector3.new(9,0,0))
+y:Destroy();task.wait(.001);assert(x.Active);vec(b.Position,Vector3.new(3,0,0))
 "###);
 }
 
