@@ -220,7 +220,7 @@ fn exact_400_step_orbit_tracks_a_moving_player_and_emits_owned_root_frames() {
         world.view().get_property("1:6", "CFrame").unwrap(),
         cf([0., 2., 0.])
     );
-    let head=vm.execute_control("local c=game:GetService('Players').LocalPlayer.Character; return (c.Head.Position-c.HumanoidRootPart.Position).Magnitude".into(),50).unwrap();
+    let head=vm.execute_control("local c=game:GetService('Players').LocalPlayer.Character; return (c.Head.Position-c.HumanoidRootPart.Position).Magnitude".into(),2000).unwrap();
     assert!((head["values"][0].as_f64().unwrap() - 3.).abs() < 0.0001);
     eprintln!("400 orbit steps, moving target, preserved facing, 400 encoded root frames in {:.2}s; offline only",started.elapsed().as_secs_f64());
 }
@@ -268,7 +268,8 @@ fn pivot_offset_uses_received_values_and_keeps_incomplete_creations_unknown() {
             return ok,c.HumanoidRootPart.Position.X,tostring(why)
         "#
                 .into(),
-                50,
+                // A budget, not a check: 50 ms ran out on a busy machine.
+                2000,
             )
             .unwrap();
         successful(&result).unwrap();

@@ -122,17 +122,23 @@ fn split_pose_wedges_use_the_reported_euler_order_for_center_and_inertia() {
 }
 
 #[test]
-fn pure_translation_needs_no_center_but_unknown_motion_is_not_zero() {
+fn pure_translation_needs_no_center_and_unreported_motion_is_at_rest() {
     let mut p = props();
     p.as_object_mut().unwrap().remove("AssemblyCenterOfMass");
     p["AssemblyAngularVelocity"] = json!({"$vector3":[0,0,0]});
     let mut vm = fixture("Part", p.clone());
     assert_eq!(run(&mut vm,"local v=workspace.Part:GetVelocityAtPosition(Vector3.new(100,-20,30));return v.X,v.Y,v.Z"),json!([1.,2.,3.]));
-    for key in ["AssemblyLinearVelocity", "AssemblyAngularVelocity"] {
+    // Motion nothing reported resolves as on a real client: with no assembly
+    // root's motion either, the part is at rest (3047f73d).
+    for (key, expected) in [("AssemblyLinearVelocity", [0., 0., 0.]), ("AssemblyAngularVelocity", [1., 2., 3.])] {
         let mut missing = p.clone();
         missing.as_object_mut().unwrap().remove(key);
         let mut vm = fixture("Part", missing);
-        assert_eq!(run(&mut vm,"return pcall(function() return workspace.Part:GetVelocityAtPosition(Vector3.zero) end)" )[0],false);
+        assert_eq!(
+            run(&mut vm,"local v=workspace.Part:GetVelocityAtPosition(Vector3.zero);return v.X,v.Y,v.Z"),
+            json!(expected),
+            "{key}"
+        );
     }
     p["AssemblyAngularVelocity"] = json!({"$vector3":[0,1,0]});
     let mut vm = fixture("Part", p);

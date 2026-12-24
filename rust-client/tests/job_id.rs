@@ -116,13 +116,15 @@ fn session_metadata_wins_and_explicit_offline_properties_remain_supported() {
         false
     );
 
+    // With no session and no received JobId the read answers the class
+    // default (a real client never fails a property read, 3047f73d).
     value["nodes"][0]["properties"] = json!({});
     let mut runtime = Runtime::new(value, 32).unwrap();
     assert_eq!(
         run(
             &mut runtime,
             "return pcall(function() return game.JobId end)"
-        )[0],
-        false
+        ),
+        json!([true, ""])
     );
 }

@@ -38,7 +38,9 @@ target.CFrame = CFrame.new()
 local overlaps = OverlapParams.new()
 overlaps.ExcludeInstances = {target}
 check(#world:GetPartsInPart(source,overlaps) == 0, "exclusion")
-check(not pcall(function() workspace:GetPartsInPart(source) end), "world isolation")
+-- Roblox (checked on a server): the query part may be anywhere; only parts in
+-- the WorldRoot asked come back, so Workspace never sees the WorldModel's.
+check(table.find(workspace:GetPartsInPart(source), target) == nil, "world isolation")
 check(not pcall(function() world:Shapecast(source,Vector3.new(1025,0,0)) end), "bounded sweep")
 world:Destroy()
 return {passed=checks, backend="rust occupied-volume queries", live_game_session=false}

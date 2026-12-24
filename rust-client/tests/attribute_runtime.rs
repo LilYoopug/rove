@@ -181,12 +181,14 @@ fn unknown_and_known_nil_attributes_stay_distinct_without_duplicate_nil_events()
             {"kind":"attribute","sequence":1,"id":"p","attribute_update":{"name":"Score","known":false}}
         ]}}),
     );
+    // A map still arriving answers what has arrived; a real 0.751 client never
+    // fails an attribute read (3047f73d).
     assert_eq!(
         execute(
             &mut vm,
-            "return pcall(function() return workspace.Part:GetAttribute('Score') end)"
-        )[0],
-        json!(false)
+            "local ok,v=pcall(function() return workspace.Part:GetAttribute('Score') end) return ok,v==nil"
+        ),
+        json!([true, true])
     );
     call(
         &mut vm,
@@ -199,9 +201,9 @@ fn unknown_and_known_nil_attributes_stay_distinct_without_duplicate_nil_events()
     assert_eq!(
         execute(
             &mut vm,
-            "return pcall(function() return workspace.Part:GetAttributes() end)"
-        )[0],
-        json!(false)
+            "local ok,map=pcall(function() return workspace.Part:GetAttributes() end) return ok,map.Score==nil and map.Other==4"
+        ),
+        json!([true, true])
     );
     call(
         &mut vm,

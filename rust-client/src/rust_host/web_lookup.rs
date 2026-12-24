@@ -132,7 +132,9 @@ fn shared_path(url: &str) -> Option<std::path::PathBuf> {
     let name: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
     let base = std::env::var_os("XDG_CACHE_HOME")
         .map(std::path::PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(".cache")))?;
+        .or_else(|| std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(".cache")))
+        // Windows sets no HOME; its per-user cache folder is LOCALAPPDATA.
+        .or_else(|| if cfg!(windows) { std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from) } else { None })?;
     Some(base.join("rove").join("web").join(format!("{name}.json")))
 }
 
@@ -697,7 +699,8 @@ mod deadline_tests {
     fn only_public_product_details_are_shared_between_sessions() {
         let product = "https://apis.roblox.com/developer-products/v1/developer-products/42/details";
         let path = shared_path(product).expect("product details are shared");
-        assert!(path.ends_with(path.file_name().unwrap()) && path.to_string_lossy().contains("rove/web"));
+        let folder = std::path::Path::new("rove").join("web");
+        assert!(path.parent().is_some_and(|dir| dir.ends_with(&folder)), "{path:?}");
         assert_eq!(shared_path(product), Some(path));
         assert!(shared_path("https://inventory.roblox.com/v1/users/1/items/0/2").is_none());
         assert!(shared_path("https://groups.roblox.com/v2/users/1/groups/roles").is_none());

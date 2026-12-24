@@ -29,8 +29,10 @@ fn received_attribute_knowledge_reaches_luau_and_recovers_after_malformed_update
              "assert(workspace.Probe:GetAttribute('x')==nil); assert(next(workspace.Probe:GetAttributes())==nil)"),
             (json!({"sequence":2,"kind":"set","id":"p","fields":{"AttributesReplicate":{"$bytes_hex":"010000000100000078042a000000"}}}),
              "assert(workspace.Probe:GetAttribute('x')==42)"),
+            // A malformed map leaves nothing known, and reads answer what has
+            // arrived: nothing (a real client never fails the read, 3047f73d).
             (json!({"sequence":3,"kind":"set","id":"p","fields":{"AttributesReplicate":{"$bytes_hex":"ff"}}}),
-             "assert(not pcall(function() return workspace.Probe:GetAttribute('x') end))"),
+             "assert(workspace.Probe:GetAttribute('x')==nil); assert(next(workspace.Probe:GetAttributes())==nil)"),
             (json!({"sequence":4,"kind":"set","id":"p","fields":{"AttributesReplicate":{"$bytes_hex":""}}}),
              "assert(workspace.Probe:GetAttribute('x')==nil); assert(next(workspace.Probe:GetAttributes())==nil)"),
         ];

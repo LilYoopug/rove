@@ -249,12 +249,16 @@ fn alternating_queries_use_their_own_camera_and_current_display() {
         other.FieldOfView = 60
         workspace.CurrentCamera = other
         workspace.CurrentCamera = c
+        -- A real 0.751 client: only the camera it renders with has NearPlaneZ
+        -- -0.1; a spare camera keeps -0.5, and each camera's rays start at its
+        -- own near plane (read 23 Dec 2026).
+        assert(c.NearPlaneZ == -0.10000000149011612 and other.NearPlaneZ == -0.5)
         function center(camera, x, y)
             local origin = camera.CFrame.Position
             local p = camera:WorldToViewportPoint(origin + Vector3.new(0, 0, -10))
             vnear(p, Vector3.new(x, y, 10))
             local ray = camera:ViewportPointToRay(x, y)
-            vnear(ray.Origin, origin + Vector3.new(0, 0, -.1))
+            vnear(ray.Origin, origin + Vector3.new(0, 0, camera.NearPlaneZ))
             vnear(ray.Direction, Vector3.new(0, 0, -1))
         end
         for _, camera in {c, c, other, other, c} do center(camera, 400, 300) end

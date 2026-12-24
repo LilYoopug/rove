@@ -27,12 +27,17 @@ fn run_with_nodes(source: &str, mut nodes: Vec<serde_json::Value>) {
             for i=1,12 do assert(math.abs(av[i]-bv[i])<.0001,tostring(a)..' ~= '..tostring(b)) end
         end
     "#;
+    // Resumable: building a thousand-floor scene takes longer than one call's
+    // 2000 ms budget on a busy machine (MoveTo itself is a single host call,
+    // so preemption cannot split a placement, and every part is anchored).
     let reply = vm
-        .call(json!({"op":"execute","source":format!("{setup}\n{source}"),"timeout_ms":2000}))
+        .call(json!({"op":"execute","source":format!("{setup}\n{source}"),"timeout_ms":2000,
+            "resume_across_frames":true}))
         .unwrap();
     successful(&reply).unwrap();
     let job = reply["job_id"].as_u64().unwrap();
-    let until = Instant::now() + Duration::from_secs(10);
+    // A hang guard, not a budget.
+    let until = Instant::now() + Duration::from_secs(120);
     loop {
         let status = vm.status(job).unwrap();
         successful(&status).unwrap();

@@ -630,7 +630,9 @@ fn policy_uses_only_typed_host_fields_for_the_live_local_player() {
             assert(t.IsPhotoToAvatarAllowed==false and t.IsEligibleToPurchaseCommerceProduct==false)
             assert(t.IsEligibleToPurchaseSubscription and t.IsEndlessContentLoadAllowed)
             assert(t.IsEndlessContentAutoplayAllowed==false)
-            assert(not t.UserId and not t.Internal and #t.AllowedExternalLinkReferences==0)
+            -- The 0.751 client's policy answer carries its link list (9a54eaf6).
+            assert(not t.UserId and not t.Internal)
+            assert(#t.AllowedExternalLinkReferences==1 and t.AllowedExternalLinkReferences[1]=="hidden")
             t.IsContentSharingAllowed=false
             assert(s:GetPolicyInfoForPlayerAsync(p.LocalPlayer).IsContentSharingAllowed)
         "#);
@@ -1453,7 +1455,9 @@ fn experience_pages_fill_only_absent_fields_from_matching_metadata() {
                 "31":{"Name":"Old","PriceInRobux":15,"IconImageAssetId":3,"Description":"Details","Extra":true},
                 "32":{"Name":"Coins","PriceInRobux":8,"Description":"Old"},
                 "33":{"Name":"Foreign","UniverseId":99,"PriceInRobux":2},
-                "35":{"Name":"Wrong","targetId":36,"PriceInRobux":5}
+                // A developer product's TargetId is Roblox's internal id, not
+                // the ProductId (9a54eaf6): only another ProductId is foreign.
+                "35":{"Name":"Wrong","ProductId":36,"PriceInRobux":5}
             },
             "Asset":{"52":{"assetTypeId":9,"name":"Park","universeId":12}}
         }
@@ -3762,7 +3766,10 @@ fn client_metadata_and_wrap_content_preserve_supplied_values() {
     run(&mut vm,r#"
         assert(game:GetService("CoreGui").Version==43)
         assert(math.abs(game:GetService("Selection").SelectionThickness-.02)<1e-6)
-        assert(not pcall(function() return game:GetService("ContentProvider").BaseUrl end))
+        -- An invalid override is never used, and the read still answers: a real
+        -- 0.751 client answers every property read (3047f73d).
+        local ok,base=pcall(function() return game:GetService("ContentProvider").BaseUrl end)
+        assert(ok and base~="https://example.invalid/",tostring(base))
     "#);
 }
 

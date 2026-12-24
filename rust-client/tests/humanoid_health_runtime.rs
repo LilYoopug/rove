@@ -248,7 +248,9 @@ fn missing_received_health_stays_unknown_and_first_zero_does_not_invent_death() 
         &mut vm,
         r#"
         h=workspace.Humanoid;health={};deaths=0
-        assert(not pcall(function() return h.Health end))
+        -- The read answers the class default (a real client never fails a
+        -- property read, 3047f73d); damage still needs a received Health.
+        assert(h.Health==100)
         assert(not pcall(function() h:TakeDamage(1) end))
         h.HealthChanged:Connect(function(value) table.insert(health,value) end)
         h.Died:Connect(function() deaths+=1 end)

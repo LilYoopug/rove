@@ -385,7 +385,8 @@ fn embedded_balls_have_no_separating_plane_until_clear() {
                 let (d,n) = a.separating_plane(&b).unwrap();
                 assert!((d-gap.max(0.)).abs()<1e-9,"{shape} {gap}: {d}");
                 if gap>0. {
-                    assert!(sign*super::dot3(n,normal)>1.-1e-10);
+                    let along = sign*super::dot3(n,normal);
+                    assert!(along>1.-1e-10,"{shape} {gap} {sign}: normal {n:?} is {along} along {normal:?}");
                 } else {
                     assert_eq!(n,[0.;3]);
                 }

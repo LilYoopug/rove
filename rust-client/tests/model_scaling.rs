@@ -363,7 +363,7 @@ fn received_attachment_scaling_preserves_split_and_unknown_rotation() {
 }
 
 #[test]
-fn received_unknown_scale_or_missing_geometry_remains_unavailable() {
+fn received_unknown_scale_reads_one_and_missing_geometry_cannot_scale() {
     for known in [false, true] {
         let mut properties = json!({"PrimaryPart":null,"Archivable":true,"WorldPivot":{"$cframe":{"position":[0,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}}});
         if known {
@@ -383,8 +383,14 @@ fn received_unknown_scale_or_missing_geometry_remains_unavailable() {
         "#
             } else {
                 r#"
-            local m=workspace.Received;assert(not pcall(function()return m:GetScale()end))
-            local c=m:Clone();assert(not pcall(function()return c:GetScale()end));assert(not pcall(function()c:ScaleTo(2)end))
+            -- A model still arriving has reported no other scale: GetScale is 1
+            -- (a real client never fails it, 3047f73d), and so is its clone's.
+            -- Its received part has no geometry yet, so it cannot be scaled;
+            -- the clone is local and scales like any model.
+            local m=workspace.Received;assert(m:GetScale()==1)
+            local c=m:Clone();assert(c:GetScale()==1)
+            assert(not pcall(function()m:ScaleTo(2)end));assert(m:GetScale()==1)
+            c:ScaleTo(2);assert(c:GetScale()==2)
         "#
             },
         );

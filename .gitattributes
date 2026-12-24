@@ -1,6 +1,10 @@
 * text=auto
 *.rs text eol=lf
 *.md text eol=lf
+# Tests and smoke scripts compare these byte for byte (real-client captures,
+# GetTextSize strings with newlines): no CRLF in a Windows checkout.
+tests/fixtures/** eol=lf
+examples/** eol=lf
 *.luac -text
 *.bin -text
 *.rbxp -text

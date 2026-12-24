@@ -331,7 +331,12 @@ do
     uis:SetNavigationGamepad(p1, false)
     uis:SetNavigationGamepad(p8, true)
     check(not uis:IsNavigationGamepad(p1) and uis:IsNavigationGamepad(p8), "gamepad navigation settings")
-    check(#uis:GetNavigationGamepads() == 0 and #uis:GetSupportedGamepadKeyCodes(p8) == 0, "disconnected gamepads")
+    -- A real 0.751 client starts with all eight slots as navigation gamepads,
+    -- connected or not, so Gamepad2..Gamepad8 remain; a disconnected pad has
+    -- no key codes.
+    local navigation = uis:GetNavigationGamepads()
+    check(#navigation == 7 and table.find(navigation, p1) == nil and table.find(navigation, p8) ~= nil
+        and #uis:GetSupportedGamepadKeyCodes(p8) == 0, "disconnected gamepads")
     uis:SetNavigationGamepad(p8, false)
     check(not uis:IsNavigationGamepad(p8), "gamepad navigation disabled")
 end

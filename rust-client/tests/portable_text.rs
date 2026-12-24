@@ -68,7 +68,9 @@ fn sync_and_async_services_use_the_same_real_font_provider() {
         local info = service:GetFamilyInfoAsync(family)
         assert(info.Name == "Noto Sans" and #info.Faces == 1)
         local params = Instance.new("GetTextBoundsParams")
-        params.Font = Font.new(family)
+        -- Each face measures with its own metrics, as on a real 0.751 client,
+        -- so the synchronous call is compared in the same face.
+        params.Font = Font.fromEnum(Enum.Font.SourceSans)
         params.Text = "Hello world"
         params.Size = 20
         params.Width = 55
@@ -98,7 +100,8 @@ fn gui_bounds_wrapping_padding_scaling_and_automatic_size_use_real_measurements(
         local screen = Instance.new("ScreenGui", game:GetService("CoreGui"))
         local text = Instance.new("TextLabel", screen)
         text.Position = UDim2.new()
-        text.FontFace = Font.new("rbxasset://fonts/families/NotoSans.json")
+        -- The face GetTextSize measures below (each face has its own metrics).
+        text.FontFace = Font.fromEnum(Enum.Font.SourceSans)
         text.TextSize = 20
         text.Text = "Hello world"
         text.Size = UDim2.fromOffset(300, 80)
@@ -113,7 +116,9 @@ fn gui_bounds_wrapping_padding_scaling_and_automatic_size_use_real_measurements(
         local padding = Instance.new("UIPadding", text)
         padding.PaddingLeft = UDim.new(0, 5)
         padding.PaddingRight = UDim.new(0, 5)
-        assert(text.TextBounds.Y == 40 and not text.TextFits)
+        -- Wrapped text keeps the lines that fit the height (at least one) while
+        -- TextFits counts every line (real 0.751 client, 23 Dec 2026).
+        assert(text.TextBounds == Vector2.new(40, 20) and not text.TextFits, tostring(text.TextBounds))
         text.Size = UDim2.fromOffset(65, 50)
         assert(text.TextFits)
         padding:Destroy()
@@ -133,10 +138,12 @@ fn gui_bounds_wrapping_padding_scaling_and_automatic_size_use_real_measurements(
         local constraint = Instance.new("UITextSizeConstraint", text)
         constraint.MinTextSize = 10
         constraint.MaxTextSize = 25
-        assert(text.TextBounds.Y == 25 and text.TextFits)
+        -- TextScaled without TextWrapped measures at TextSize, one line, and a
+        -- line is as tall as its text size (real 0.751 client, 23 Dec 2026).
+        assert(text.TextBounds == expected and text.TextFits, tostring(text.TextBounds))
         text.RichText = true
         text.Text = '<font size="40">Hi</font>'
-        assert(text.TextBounds.Y == 50 and text.TextFits)
+        assert(text.TextBounds.Y == 40 and text.TextFits, tostring(text.TextBounds))
         text.TextScaled = false
         constraint.MaxTextSize = 10
         assert(text.TextBounds.Y == 20 and text.TextFits)
@@ -172,7 +179,9 @@ fn disabled_provider_is_isolated_and_missing_glyphs_use_the_fallback_box() {
         local missing = utf8.char(0x10ffff)
         local box = size(missing)
         assert(box.X > 0 and box.X < math.huge and box.Y == 20)
-        assert(size(missing..missing).X > box.X and size("Hello").X == 49)
+        -- "Hello" at 20 is 37 wide in SourceSans with a real 0.751 client's
+        -- metrics (font_metrics.rs; tests/fixtures/real-client/text-metrics-0751.txt).
+        assert(size(missing..missing).X > box.X and size("Hello").X == 37)
         return true
     "#,
     );
@@ -187,7 +196,7 @@ fn cold_synchronous_font_work_after_a_yield_keeps_the_authored_task_budget() {
             request: &headless_luau::engine_services::TextRequest,
         ) -> Result<Value, String> {
             // Reproduce a cold disk/font parse taking longer than a 5 ms host
-            // poll. The measurement still uses the real pinned font file.
+            // poll. The measurement is still the real backend's.
             std::thread::sleep(Duration::from_millis(15));
             self.0.handle(request)
         }
@@ -207,7 +216,8 @@ fn cold_synchronous_font_work_after_a_yield_keeps_the_authored_task_budget() {
         local bounds = game:GetService("TextService"):GetTextSize("Hello",20,Enum.Font.SourceSans,Vector2.zero)
         local after = 0
         for i = 1,100000 do after += i end
-        assert(bounds.X == 49 and bounds.Y == 20 and after == 5000050000)
+        -- SourceSans "Hello" at 20, as a real 0.751 client measures it.
+        assert(bounds.X == 37 and bounds.Y == 20 and after == 5000050000)
         return true
     "#,
     );

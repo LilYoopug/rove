@@ -136,6 +136,18 @@ impl Harness {
         )["values"]
             .clone()
     }
+    /// An execute job runs at most a quarter of its call's budget per poll;
+    /// past that it is preempted and a physics frame runs before it resumes,
+    /// which a real client never does inside one resumption. A check that
+    /// reads motion between edits of free parts gets the most a call takes
+    /// (2000 ms, so 500 ms before a preemption) rather than 25 ms.
+    fn run_unpreempted(&mut self, source: &str) -> Value {
+        call(
+            &mut self.vm,
+            json!({"op":"execute","source":source,"timeout_ms":2000}),
+        )["values"]
+            .clone()
+    }
     fn update(&mut self, id: &str, fields: Value) {
         self.updates(id, vec![fields]);
     }
@@ -293,14 +305,17 @@ fn partial_pose_updates_move_model_bounds_pivots_and_child_attachments() {
         h.update("p",json!({"Position":{"$vector3":[20,0,0]}}));
         assert_eq!(h.run(sample),json!([20.,6.,2.,21.,0.,22.,0.]));
         h.update("p",json!({"Orientation":{"$vector3":[0,90,0]}}));
-        assert_eq!(h.run(sample),json!([20.,2.,6.,20.,-1.,20.,-2.]));
+        // The box turns like the model's pivot, which turns like its widest
+        // part, so the size stays in the part's own axes (real 0.751 client,
+        // be54b032).
+        assert_eq!(h.run(sample),json!([20.,6.,2.,20.,-1.,20.,-2.]));
         h.update("p",json!({"CFrame":frame(30.)}));
         assert_eq!(h.run(sample),json!([30.,6.,2.,31.,0.,32.,0.]));
         h.update("p",json!({"Position":{"$vector3":[40,0,0]},"Rotation":{"$vector3":[0,90,0]}}));
         h.run("workspace.M:ScaleTo(2)");
-        assert_eq!(h.run(sample),json!([40.,4.,12.,40.,-2.,40.,-4.]));
+        assert_eq!(h.run(sample),json!([40.,12.,4.,40.,-2.,40.,-4.]));
         h.run("workspace.M:ScaleTo(1)");
-        assert_eq!(h.run(sample),json!([40.,2.,6.,40.,-1.,40.,-2.]));
+        assert_eq!(h.run(sample),json!([40.,6.,2.,40.,-1.,40.,-2.]));
     }
 }
 
@@ -519,7 +534,7 @@ fn late_mesh_centroid_updates_local_and_welded_point_velocity() {
 fn spinning_weld_preserves_off_pivot_motion() {
     for shared in [false, true] {
         let mut h = Harness::new(shared, vec![]);
-        assert_eq!(h.run(r#"
+        assert_eq!(h.run_unpreempted(r#"
             for _,origin in ipairs({0,2^60,-2^60}) do
                 local block,wedge=Instance.new("Part"),Instance.new("WedgePart")
                 for _,p in ipairs({block,wedge}) do
@@ -644,7 +659,10 @@ fn welded_mass_only_needs_root_ranking_when_every_part_is_massless() {
         assert_eq!(h.run(sample), json!([8., 0.]));
         assert_eq!(h.run(torque), json!([16.]));
         h.update("p", json!({"Massless":true}));
-        assert_eq!(h.run("local ok=pcall(function() return workspace.p.AssemblyMass end);return ok"), json!([false]));
+        // No received RootPriority, so no root is invented to carry the mass:
+        // the read answers (a real client never fails one, 3047f73d) with the
+        // class default, a default Part's mass.
+        assert_eq!(h.run("local ok,mass=pcall(function() return workspace.p.AssemblyMass end);return ok,mass==Instance.new('Part').AssemblyMass"), json!([true, true]));
         h.update("q", json!({"Anchored":true}));
         assert_eq!(h.run("return workspace.p.AssemblyMass==math.huge,workspace.p.AssemblyCenterOfMass.X"), json!([true, 6.]));
         h.update("q", json!({"Anchored":false,"RootPriority":10}));
@@ -1180,7 +1198,9 @@ fn current_physical_properties_decode_legacy_reports_and_follow_received_updates
             "p",
             json!({"CurrentPhysicalProperties":{"$physical_properties":[4,0.5,0.25,2,3]}}),
         );
-        assert_eq!(h.run("return workspace.p.CurrentPhysicalProperties.Density,workspace.p.CurrentPhysicalProperties.AcousticAbsorption,workspace.p.Mass"),json!([4.,0.,32.]));
+        // A five-component report predates AcousticAbsorption, which reads its
+        // default 1 (real 0.751 client, 9c5e790c).
+        assert_eq!(h.run("return workspace.p.CurrentPhysicalProperties.Density,workspace.p.CurrentPhysicalProperties.AcousticAbsorption,workspace.p.Mass"),json!([4.,1.,32.]));
     }
 }
 

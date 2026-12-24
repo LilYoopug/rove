@@ -108,20 +108,22 @@ fn unchanged_wire_value_still_notifies_when_it_clears_a_local_public_override() 
     assert_eq!(execute(&mut vm,"return colors,groups,workspace.Part.Color.R,workspace.Part.CollisionGroup,workspace.Worker.Reader:GetAttribute('Colors'),workspace.Worker.Reader:GetAttribute('Groups')"),json!([1.0,1.0,0.0,"Default",2.0,2.0]));
 }
 #[test]
-fn explicit_color_masks_wire_color_but_newer_collision_groups_reach_parts_and_actors() {
+fn newer_wire_colors_and_collision_groups_replace_explicit_values_in_parts_and_actors() {
     let mut vm = fixture(true, true);
     assert_eq!(execute(&mut vm, "return workspace.Part.Color.G,workspace.Part.CollisionGroup"), json!([1.0,"Explicit"]));
     call(&mut vm, batch());
     settle(&mut vm);
-    // Ghost with two different numeric IDs is one public name change.
-    // The final Default is a second change. Neither wire color is visible.
+    // A part has one colour, which the wire calls Color3uint8, so a newer wire
+    // colour replaces an explicit Color exactly as a newer wire collision group
+    // replaces an explicit CollisionGroup (ef8d3ac6). Ghost with two different
+    // numeric IDs is one public name change; the final Default is a second.
     assert_eq!(execute(&mut vm, r#"
         local p=workspace.Part
         local c=p:Clone()
         local reader=workspace.Worker.Reader
         return colors,groups,table.concat(names,','),p.Color.G,p.CollisionGroup,
             c.Color.G,c.CollisionGroup,reader:GetAttribute('Colors') or 0,reader:GetAttribute('Groups')
-    "#), json!([0.0,2.0,"CollisionGroup,CollisionGroup",1.0,"Default",1.0,"Default",0.0,2.0]));
+    "#), json!([2.0,2.0,"BrickColor,Color,BrickColor,Color,CollisionGroup,CollisionGroup",0.0,"Default",0.0,"Default",2.0,2.0]));
 }
 
 #[test]

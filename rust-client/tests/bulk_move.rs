@@ -286,7 +286,9 @@ fn received_missing_constraint_mode_and_rotation_are_not_defaulted() {
     execute(
         &mut r,
         r#"
-        assert(not pcall(function()return workspace.C.Force.Active end),"missing RelativeTo")
+        -- Reads answer (a real client never fails one, 3047f73d), but Active is
+        -- not worked out from a RelativeTo that never arrived: it reads false.
+        assert(workspace.C.Force.Active==false,"missing RelativeTo")
         assert(not pcall(function()return workspace.C:GetJoints()end),"unknown constraint mode")
         assert(workspace.C.Position.X==20)
         assert(not pcall(function()return workspace.C.Orientation end),"parallel basis axes")

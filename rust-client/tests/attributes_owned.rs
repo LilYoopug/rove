@@ -52,14 +52,17 @@ fn known_and_unknown_attribute_reads_keep_their_distinct_luau_results() {
     "#,
     );
 
+    // A map still arriving answers what has arrived, as a real 0.751 client
+    // answers every attribute read (3047f73d).
     let mut unknown = runtime_with_attributes(json!({"Present":false}), false);
     exec(
         &mut unknown,
         r#"
         local p=game:GetService("Players").LocalPlayer.Character.HumanoidRootPart
         assert(p:GetAttribute("Present")==false)
-        assert(not pcall(function() p:GetAttribute("Missing") end))
-        assert(not pcall(function() p:GetAttributes() end))
+        assert(p:GetAttribute("Missing")==nil)
+        local map=p:GetAttributes()
+        assert(map.Present==false and map.Missing==nil)
     "#,
     );
 }
@@ -85,13 +88,14 @@ fn received_null_and_unknown_updates_preserve_explicit_presence_and_signal_rules
         }]),
     );
     successful(&first).unwrap();
-    // Explicit null is present in an unknown map, so reads return nil while
-    // the map stays unavailable and a repeated null has no change event.
+    // Explicit null is present in an unknown map, so reads return nil, a
+    // name that has not arrived reads nil too (a real client never fails the
+    // read), and a repeated null has no change event.
     exec(
         &mut runtime,
         r#"
         assert(p:GetAttribute("RBX_probe")==nil)
-        assert(not pcall(function() p:GetAttribute("missing") end))
+        assert(p:GetAttribute("missing")==nil)
     "#,
     );
     let second = update(
@@ -116,7 +120,7 @@ fn received_null_and_unknown_updates_preserve_explicit_presence_and_signal_rules
         &mut runtime,
         r#"
         assert(changes==2)
-        assert(not pcall(function() return p:GetAttribute("RBX_probe") end))
+        assert(p:GetAttribute("RBX_probe")==nil)
     "#,
     );
 
@@ -315,9 +319,10 @@ fn actor_attribute_world() -> Value {
         script:SetAttribute("initialValue",root:GetAttribute("RootSeed"))
         local probe=workspace:FindFirstChild("AttributeUnknownProbe")
         local nullOk,nullValue=pcall(function() return probe:GetAttribute("NullMarker") end)
-        local missingOk=pcall(function() return probe:GetAttribute("Missing") end)
+        local missingOk,missingValue=pcall(function() return probe:GetAttribute("Missing") end)
         script:SetAttribute("nullRead",nullOk and nullValue==nil)
-        script:SetAttribute("unknownMissingRejected",not missingOk)
+        -- A map still arriving answers nil for a name that has not arrived.
+        script:SetAttribute("unknownMissingAnswered",missingOk and missingValue==nil)
         while script:GetAttribute("Advance")~=true do task.wait() end
         script:SetAttribute("afterReplay",root:GetAttribute("RootSeed"))
         task.wait(20)
@@ -336,7 +341,7 @@ fn actor_forks_root_attribute_stores_and_observes_later_root_mutations() {
     while Instant::now() < deadline {
         let response = exec(
             &mut runtime,
-            "return workspace.AttributeActor.AttributeReader:GetAttribute('initialValue'), workspace.AttributeActor.AttributeReader:GetAttribute('nullRead'), workspace.AttributeActor.AttributeReader:GetAttribute('unknownMissingRejected')",
+            "return workspace.AttributeActor.AttributeReader:GetAttribute('initialValue'), workspace.AttributeActor.AttributeReader:GetAttribute('nullRead'), workspace.AttributeActor.AttributeReader:GetAttribute('unknownMissingAnswered')",
         );
         initial = response["values"].clone();
         last_response = response;

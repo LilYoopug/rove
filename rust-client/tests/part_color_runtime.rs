@@ -111,13 +111,17 @@ fn actor_brickcolor_writes_update_root_color_and_preserve_one_notification_per_c
     assert_eq!(execute(&mut vm,"return workspace.Part.BrickColor.Number,colors,bricks,workspace.Worker.Reader:GetAttribute('Count')"),json!([1003.0,2.0,2.0,2.0]));
 }
 #[test]
-fn invalid_color_writes_are_atomic_and_missing_received_color_stays_unknown() {
+fn invalid_color_writes_are_atomic_and_missing_received_color_reads_the_default() {
     let mut vm = fixture(false);
     assert_eq!(
         execute(
             &mut vm,
             r#"
-        local ok=pcall(function() return workspace.Unknown.BrickColor end);assert(not ok)
+        -- No received colour reads the class default, as a new Part's (a real
+        -- client never fails a property read, 3047f73d).
+        local fresh=Instance.new("Part")
+        local unknown=workspace.Unknown
+        assert(unknown.BrickColor==fresh.BrickColor and unknown.Color==fresh.Color)
         local old=workspace.Part.Color
         assert(not pcall(function() workspace.Part.BrickColor='Really red' end))
         assert(not pcall(function() workspace.Part.Color='red' end))
