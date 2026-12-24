@@ -358,6 +358,10 @@ fn follow_moved_roots(
 fn with_receipt_inputs<T>(
     state: Option<&Rc<RefCell<state::State>>>, ctx: &WorldRef, read: impl FnOnce(&mut solver::Inputs) -> T,
 ) -> T {
+    #[cfg(test)]
+    if FRESH_INPUTS.with(std::cell::Cell::get) {
+        return read(&mut solver::Inputs::default());
+    }
     let Some(state) = state else {
         return read(&mut solver::Inputs::default());
     };
@@ -366,6 +370,13 @@ fn with_receipt_inputs<T>(
     let result = read(&mut inputs);
     state.borrow_mut().received = inputs;
     result
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: every batch reads its inputs afresh, as before received
+    /// batches kept them, so the two can be compared.
+    pub(super) static FRESH_INPUTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 type Changes = Vec<(String, String)>;

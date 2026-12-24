@@ -399,6 +399,10 @@ fn flush_batch(
 mod receipt_inputs_tests;
 
 #[cfg(test)]
+#[path = "joint_receipt_inputs_random_tests.rs"]
+mod receipt_inputs_random_tests;
+
+#[cfg(test)]
 fn pose_test_world() -> mlua::Result<(Lua, WorldRef)> {
     let lua = Lua::new();
     let snapshot = json!({"version":1,"sequence":1,"services":{"Workspace":"ws"},"nodes":[
