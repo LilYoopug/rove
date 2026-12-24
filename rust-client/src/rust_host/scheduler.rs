@@ -67,7 +67,9 @@ const LEGACY_MIN_WAIT: f64 = 0.029;
 // A Roblox client lets a script run DFIntClientScriptTimeoutValueMsec
 // (20000 in the live 0.751 flags) without yielding before "Script timeout:
 // exhausted allowed execution time". Long work is still split into 5 ms
-// slices across frames, so the client stays responsive meanwhile.
+// slices; an executor job's slices spread across frames, so the client stays
+// responsive meanwhile, but a game script's run ends in the step it started
+// (nothing may run inside it).
 const NONYIELDING_LIMIT: Duration = Duration::from_secs(20);
 /// Roblox's message for a script stopped at that limit.
 pub(crate) const SCRIPT_TIMEOUT: &str = "Script timeout: exhausted allowed execution time";
@@ -2765,40 +2767,57 @@ fn step_with_limits_for(
     let mut host_deadline = Instant::now() + budget;
     let mut extended = false;
     let mut drain_rounds = 0;
+    // Game script runs this step's VM preemption cut, until they run again.
+    let mut cut_runs: Vec<usize> = Vec::new();
     loop {
+        // A game script holds the client until it yields: Roblox never steps
+        // physics, fires frame events, applies replication or runs another
+        // script in the middle of a run (Jailbreak's train cars are unanchored
+        // between `WeldAllTo` and `base.Anchored = true` 13 studs above the
+        // fallen-parts height). A run this step cut goes on next, and past the
+        // budget to its next yield (or its non-yielding limit), before the
+        // step ends.
+        let finishing = !cut_runs.is_empty();
         // Roblox runs every deferred thread at the resumption point, however many
         // there are. Rove keeps steps short so the client stays responsive, but
         // when deferred callbacks pile up faster than steps drain them (a busy game
         // still loading) a step keeps going a while longer: that slows how fast
         // new replication (which fires more events) is taken in, as Roblox's frame
         // rate drops, instead of letting the queue grow without bound.
-        if Instant::now() >= host_deadline {
-            if extended
-                || only_thread.is_some()
-                || scheduler.borrow().ready.len() < BACKLOG_HIGH
-            {
+        if !finishing {
+            if Instant::now() >= host_deadline {
+                if extended
+                    || only_thread.is_some()
+                    || scheduler.borrow().ready.len() < BACKLOG_HIGH
+                {
+                    break;
+                }
+                extended = true;
+                host_deadline = Instant::now() + BACKLOG_EXTENSION;
+            } else if extended && scheduler.borrow().ready.len() < BACKLOG_HIGH / 2 {
                 break;
             }
-            extended = true;
-            host_deadline = Instant::now() + BACKLOG_EXTENSION;
-        } else if extended && scheduler.borrow().ready.len() < BACKLOG_HIGH / 2 {
-            break;
         }
         let next = {
             let mut state = scheduler.borrow_mut();
             // A targeted thread (task.spawn, an immediate callback) was
             // usually queued last: look from the back.
-            let popped = match only_thread {
+            let popped = match (finishing, only_thread) {
+                (true, _) => state
+                    .ready
+                    .iter()
+                    .position(|item| item.preempted && cut_runs.contains(&thread_key(&item.thread)))
+                    .and_then(|index| state.ready.remove(index)),
                 // Once it has run (and not been queued again by a preemption)
                 // there is nothing to look for: the scan would walk the whole
                 // backlog on every task.spawn.
-                Some(wanted) if !state.tasks.get(&wanted).is_some_and(|task| task.queued > 0) => None,
-                Some(wanted) => state
+                (false, Some(wanted)) if !state.tasks.get(&wanted).is_some_and(|task| task.queued > 0) => None,
+                (false, Some(wanted)) => state
                     .ready
                     .iter()
                     .rposition(|item| thread_key(&item.thread) == wanted)
                     .and_then(|index| state.ready.remove(index)),
-                None => match state.ready.pop_front() {
+                (false, None) => match state.ready.pop_front() {
                     Some(item) => Some(item),
                     None => {
                         // The queue ran dry: late resumes go now, and anything
@@ -2820,6 +2839,11 @@ fn step_with_limits_for(
             popped
         };
         let Some(mut item) = next else {
+            if finishing {
+                // They were cancelled or taken out of the queue meanwhile.
+                cut_runs.clear();
+                continue;
+            }
             // Then ScriptContext.Error and LogService delivery, whose
             // handlers may queue more work for this step.
             if only_thread.is_none() && drain_rounds < MAX_DRAIN_ROUNDS && drain_point(lua, scheduler) {
@@ -2829,6 +2853,7 @@ fn step_with_limits_for(
             break;
         };
         let key = thread_key(&item.thread);
+        cut_runs.retain(|cut| *cut != key);
         let disconnected = item.gate.take().is_some_and(|gate| !gate.get());
         let (policy, cpu_elapsed, uninterrupted, cancelled) = {
             let mut state = scheduler.borrow_mut();
@@ -2886,13 +2911,18 @@ fn step_with_limits_for(
             policy.slice.saturating_sub(uninterrupted).min(remaining)
         };
         let task_deadline = started + slice_remaining;
-        let resume_deadline = host_deadline.min(task_deadline);
         let hard_limit = if policy.resume_across_frames {
             remaining.min(policy.non_yielding_limit.saturating_sub(uninterrupted))
         } else {
             slice_remaining
         };
         let hard_deadline = started + hard_limit;
+        // Past the budget a cut run is not cut again.
+        let resume_deadline = if finishing && started >= host_deadline {
+            hard_deadline
+        } else {
+            host_deadline.min(task_deadline)
+        };
         let interrupt =
             match deadline_interrupt::DeadlineInterrupt::new(lua, resume_deadline, hard_deadline) {
                 Ok(interrupt) => interrupt,
@@ -2953,6 +2983,9 @@ fn step_with_limits_for(
         let result = item.thread.resume::<MultiValue>(item.args);
         let was_preempted = interrupt.preempted();
         let was_aborted = interrupt.aborted();
+        // A host that needs the frame to end (a full mutation journal) cuts
+        // the run until the next frame, as before.
+        let host_requested = interrupt.requested();
         drop(interrupt);
         {
             let mut state = scheduler.borrow_mut();
@@ -3126,6 +3159,11 @@ fn step_with_limits_for(
             state.set_diagnostic_state(key, TaskStateKind::Ready);
             item.args = MultiValue::new();
             item.due = None;
+            if !host_requested
+                && state.tasks.get(&key).is_some_and(|task| task.owner.starts_with("script:") && !task.parallel)
+            {
+                cut_runs.push(key);
+            }
             requeue_preempted(&mut state, item);
             continue;
         }

@@ -386,9 +386,11 @@ fn full_bindings_keep_nested_resume_preemptible_and_preserve_owner() {
         scheduler::enqueue_owned(&lua, function, MultiValue::new(), "script:script".into())
             .unwrap();
 
+    // A game script's run is not split across steps (script_run_tests): the
+    // 5 ms slices inside one step's budget still cut the nested resume.
     let mut preemptions = 0;
     for _ in 0..100 {
-        let report = scheduler::step(&lua, &scheduler, Instant::now(), Duration::from_millis(5));
+        let report = scheduler::step(&lua, &scheduler, Instant::now(), Duration::from_millis(50));
         assert!(report.errors.is_empty(), "{:?}", report.errors);
         preemptions += report.preempted;
         if parent.status() == mlua::thread::ThreadStatus::Finished {

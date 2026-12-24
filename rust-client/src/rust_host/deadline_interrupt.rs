@@ -76,6 +76,8 @@ struct Budget {
     hard_deadline: Instant,
     preempted: Cell<bool>,
     aborted: Cell<bool>,
+    /// The host asked for the slice to end (`request_preemption`).
+    requested: Cell<bool>,
     /// Current interval between clock reads, and when the clock was last read.
     stride: Cell<u32>,
     last_read: Cell<Instant>,
@@ -174,6 +176,7 @@ pub(super) fn request_preemption() {
         return;
     }
     let budget = unsafe { &*budget };
+    budget.requested.set(true);
     budget.deadline.set(Instant::now());
     unsafe { rove_vm_set_interrupt_countdown(budget.main_state, 1) };
 }
@@ -212,6 +215,7 @@ impl DeadlineInterrupt {
             hard_deadline: hard_deadline.max(deadline),
             preempted: Cell::new(false),
             aborted: Cell::new(false),
+            requested: Cell::new(false),
             stride: Cell::new(1),
             last_read: Cell::new(Instant::now()),
         });
@@ -234,6 +238,11 @@ impl DeadlineInterrupt {
 
     pub(super) fn aborted(&self) -> bool {
         self.budget.aborted.get()
+    }
+
+    /// Whether the host ended the slice early (the frame must end first).
+    pub(super) fn requested(&self) -> bool {
+        self.budget.requested.get()
     }
 }
 
