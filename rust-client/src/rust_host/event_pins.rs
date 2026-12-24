@@ -23,12 +23,12 @@
 //! removal of anything inside such an Instance while the Instance's own
 //! removal waits. They apply, with their usual signals, once the scheduler has
 //! run every handler those events queued to its first yield or end (the
-//! scheduler step after the batch, normally; at most `MAX_HOLD`). Removals
-//! inside a handed Instance that itself stays (a character, a map, Workspace)
-//! apply with their batch, as do removals of Instances only listener-less
-//! events carried. A later item that touches a held Instance again (the
-//! server re-parenting it back) applies its held removal first. Deferred
-//! places are unchanged.
+//! scheduler step after the batch, normally), or once `MAX_HOLD` has run out
+//! and `MIN_HOLD_STEPS` scheduler steps have ended. Removals inside a handed
+//! Instance that itself stays (a character, a map, Workspace) apply with their
+//! batch, as do removals of Instances only listener-less events carried. A
+//! later item that touches a held Instance again (the server re-parenting it
+//! back) applies its held removal first. Deferred places are unchanged.
 //!
 //! A received Instance that joins a CollectionService tag is handed over the
 //! same way: the client runs `GetInstanceAddedSignal(tag)` handlers as it
@@ -51,12 +51,18 @@ use std::{
 use super::world::{self, WorldRef};
 use crate::engine_world_view::SharedProjectedWorldView;
 
-/// A removal is held at most this long, whether or not its handlers ran. A
-/// busy place can leave queued handlers waiting for seconds (Arsenal under
-/// load: several), and a removal applied before they start is what this
-/// module prevents; the bound only keeps a stalled scheduler from holding
-/// removals for good.
+/// A removal is held at most this long (and `MIN_HOLD_STEPS`), whether or not
+/// its handlers ran. A busy place can leave queued handlers waiting for
+/// seconds (Arsenal under load: several), and a removal applied before they
+/// start is what this module prevents; the bound only keeps a stalled
+/// scheduler from holding removals for good.
 const MAX_HOLD: Duration = Duration::from_secs(10);
+/// Scheduler steps that end before a hold can run out. A game script's run
+/// between yields is never cut, so one step can outlast `MAX_HOLD` by itself
+/// (Rove runs some of Jailbreak's scripts for 10 to 20 s without a yield): the
+/// handlers queued behind such a run have not had their turn yet, and the step
+/// after it starts them.
+const MIN_HOLD_STEPS: u64 = 2;
 /// At most this many events wait on their handlers; past it the oldest goes.
 const MAX_HOLDS: usize = 1024;
 /// Parent links walked to see whether a removed Instance is inside a pinned one.
@@ -73,11 +79,15 @@ struct Hold {
     /// Removals waiting for those handlers.
     removals: Vec<Removal>,
     since: Instant,
+    /// `Pins::steps` when it began.
+    step: u64,
 }
 
 #[derive(Default)]
 pub(crate) struct Pins {
     holds: Vec<Hold>,
+    /// Scheduler steps ended so far (`release_due` calls).
+    steps: u64,
 }
 
 type PinsRef = Rc<RefCell<Pins>>;
@@ -472,7 +482,8 @@ pub(crate) fn after_events(lua: &Lua, ctx: &WorldRef, ticket: Ticket, mark: Opti
         match (&pins, queued) {
             (Some(pins), Some(queued)) => {
                 let mut pins = pins.borrow_mut();
-                pins.holds.push(Hold { ids: pinned, queued, removals, since: Instant::now() });
+                let step = pins.steps;
+                pins.holds.push(Hold { ids: pinned, queued, removals, since: Instant::now(), step });
                 let extra = pins.holds.len().saturating_sub(MAX_HOLDS);
                 now.extend(pins.holds.drain(..extra).flat_map(|hold| hold.removals));
             }
@@ -482,9 +493,13 @@ pub(crate) fn after_events(lua: &Lua, ctx: &WorldRef, ticket: Ticket, mark: Opti
     replay(lua, ctx, now)
 }
 
-/// Apply the held removals whose handlers have all started (call after the
-/// scheduler ran handlers).
+/// Apply the held removals whose handlers have all started (call after each
+/// scheduler step).
 pub(crate) fn release_due(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
+    if let Some(pins) = pins(lua) {
+        let mut pins = pins.borrow_mut();
+        pins.steps = pins.steps.wrapping_add(1);
+    }
     release(lua, ctx, None)
 }
 
@@ -500,13 +515,17 @@ fn release(lua: &Lua, ctx: &WorldRef, incoming: Option<&[Json]>) -> mlua::Result
         .filter(|a| kind(a) != Some("event") && !is_removal(a))
         .filter_map(touched)
         .collect();
-    let holds = std::mem::take(&mut pins.borrow_mut().holds);
+    let (holds, steps) = {
+        let mut pins = pins.borrow_mut();
+        (std::mem::take(&mut pins.holds), pins.steps)
+    };
     let ranges: Vec<(u64, u64)> = holds.iter().map(|hold| hold.queued).collect();
     let waiting = super::scheduler::queued_in_ranges(lua, &ranges);
     let mut due = Vec::new();
     let mut kept = Vec::with_capacity(holds.len());
     for (mut hold, waiting) in holds.into_iter().zip(waiting) {
-        if !waiting || hold.since.elapsed() >= MAX_HOLD {
+        let expired = hold.since.elapsed() >= MAX_HOLD && steps.wrapping_sub(hold.step) >= MIN_HOLD_STEPS;
+        if !waiting || expired {
             due.append(&mut hold.removals);
             continue;
         }
@@ -630,11 +649,26 @@ pub(crate) fn held_count(lua: &Lua) -> usize {
     pins(lua).map_or(0, |pins| pins.borrow().holds.iter().map(|hold| hold.removals.len()).sum())
 }
 
-/// Ages the oldest hold past `MAX_HOLD`, as a stalled scheduler would.
+/// Ages the oldest hold past `MAX_HOLD` and `MIN_HOLD_STEPS`, as a stalled
+/// scheduler would (steps end, its handlers never start).
 #[cfg(test)]
 pub(crate) fn expire_oldest(lua: &Lua) {
     if let Some(pins) = pins(lua) {
-        if let Some(hold) = pins.borrow_mut().holds.first_mut() {
+        let mut pins = pins.borrow_mut();
+        let steps = pins.steps;
+        if let Some(hold) = pins.holds.first_mut() {
+            hold.since = Instant::now().checked_sub(MAX_HOLD + Duration::from_secs(1)).unwrap_or(hold.since);
+            hold.step = steps.wrapping_sub(MIN_HOLD_STEPS);
+        }
+    }
+}
+
+/// Ages every hold past `MAX_HOLD` without a scheduler step ending, as one
+/// long step would.
+#[cfg(test)]
+pub(crate) fn outlast_max_hold(lua: &Lua) {
+    if let Some(pins) = pins(lua) {
+        for hold in &mut pins.borrow_mut().holds {
             hold.since = Instant::now().checked_sub(MAX_HOLD + Duration::from_secs(1)).unwrap_or(hold.since);
         }
     }

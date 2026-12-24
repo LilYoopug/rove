@@ -175,3 +175,48 @@ fn a_tag_written_to_a_held_instance_pins_it_like_a_create() {
     assert_eq!(log(&lua), "added:Bags:Owner,removed,later:nil");
     assert_eq!(bag_parent(&lua), "nil");
 }
+
+/// One long scheduler step (a game script's run between yields, which is never
+/// cut) can outlast `MAX_HOLD` before the added handler queued behind it has
+/// had a turn: the bag waits for the step after it. A scheduler whose steps
+/// keep ending without starting the handler still lets the removal go.
+#[test]
+fn a_hold_outlasting_its_time_in_one_long_step_still_waits_for_the_handler() {
+    let (lua, ctx, sched) = runtime(0);
+    lua.load(BINDER).exec().unwrap();
+    let mut batch = bag(11, "DuffelBag");
+    batch.push(remove(13, "bag"));
+    receive(&lua, &ctx, batch);
+    assert_eq!(event_pins::held_count(&lua), 1);
+    // The long step ends past `MAX_HOLD` without reaching the handler, and
+    // the next packet arrives before the next step.
+    event_pins::outlast_max_hold(&lua);
+    event_pins::release_due(&lua, &ctx).unwrap();
+    receive(&lua, &ctx, vec![
+        json!({"kind":"create","sequence":14,"node":{"id":"other","class_name":"Folder","name":"Other","parent":"rs","properties":{}}}),
+    ]);
+    assert_eq!(event_pins::held_count(&lua), 1);
+    assert_eq!(bag_parent(&lua), "Bags");
+    frame(&lua, &ctx, &sched);
+    assert_eq!(event_pins::held_count(&lua), 0);
+    assert_eq!(bag_parent(&lua), "nil");
+    frame(&lua, &ctx, &sched);
+    assert_eq!(log(&lua), "added:Bags:Owner,removed,later:nil");
+}
+
+#[test]
+fn a_hold_whose_handler_never_gets_a_turn_still_runs_out() {
+    let (lua, ctx, _sched) = runtime(0);
+    lua.load(BINDER).exec().unwrap();
+    let mut batch = bag(11, "DuffelBag");
+    batch.push(remove(13, "bag"));
+    receive(&lua, &ctx, batch);
+    assert_eq!(event_pins::held_count(&lua), 1);
+    // Steps keep ending (none reaches the handler) past `MAX_HOLD`.
+    event_pins::outlast_max_hold(&lua);
+    event_pins::release_due(&lua, &ctx).unwrap();
+    assert_eq!(event_pins::held_count(&lua), 1);
+    event_pins::release_due(&lua, &ctx).unwrap();
+    assert_eq!(event_pins::held_count(&lua), 0);
+    assert_eq!(bag_parent(&lua), "nil");
+}
