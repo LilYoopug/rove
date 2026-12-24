@@ -10562,8 +10562,11 @@ fn scan_active_parts(
     // WorldRoot's scene just to answer a read-only stats query.
     let scan = state.as_ref().and_then(|s| s.scan.as_ref())
         .filter(|s| s.root.as_ref() == workspace && s.current(&w));
+    // Without a current scan, decide each ancestor once: walking every
+    // part's chain was a third of a full read in Brookhaven.
+    let members = RootMembers::new(&w, workspace);
     let member = |id: &str| scan.map_or_else(
-        || in_world_root(&w, id, workspace),
+        || members.contains(id),
         |s| s.set.contains_key(id),
     );
     let mut covered = HashSet::<&str, foldhash::fast::RandomState>::default();
@@ -10629,7 +10632,7 @@ fn scan_active_parts(
         for (id, parent, local) in w.nodes.matching_live_locals(|cls| {
             cls != "Terrain" && crate::engine_classes::static_class_is_a(cls, "BasePart")
         }) {
-            if parent.is_some_and(|p| p == workspace || in_world_root(&w, p, workspace)) {
+            if parent.is_some_and(|p| p == workspace || members.below(p)) {
                 count(id, local);
             }
         }
@@ -11806,37 +11809,63 @@ fn valid_floor_parent(w: &world::World, support: &str, scene: &str, humanoid: &s
 pub(super) fn count_in_world_root<'a>(
     w: &'a world::World,
     ids: impl Iterator<Item = &'a str>,
-    root: &str,
+    root: &'a str,
 ) -> usize {
-    let mut known: HashMap<&'a str, bool> = HashMap::new();
-    let mut chain: Vec<&'a str> = Vec::new();
-    let mut count = 0;
-    for id in ids {
-        chain.clear();
-        let mut cur = id;
+    let members = RootMembers::new(w, root);
+    ids.filter(|id| members.contains(id)).count()
+}
+
+/// `in_world_root` of one root for many instances, each ancestor's answer
+/// kept: the instances of a scene share long chains of models and folders.
+struct RootMembers<'a> {
+    w: &'a world::World,
+    root: &'a str,
+    known: RefCell<HashMap<&'a str, bool, foldhash::fast::RandomState>>,
+}
+
+impl<'a> RootMembers<'a> {
+    fn new(w: &'a world::World, root: &'a str) -> Self {
+        Self { w, root, known: RefCell::default() }
+    }
+
+    /// `in_world_root(w, id, root)`.
+    fn contains(&self, id: &str) -> bool {
+        if id == self.root {
+            return self.w.nodes.is_live(id);
+        }
+        match self.w.nodes.ancestry_ref(id) {
+            Some((class, true, Some(parent))) if !matches!(class, "WorldModel" | "Workspace") => self.below(parent),
+            _ => false,
+        }
+    }
+
+    /// `in_world_root(w, start, root)` for an instance of the world itself.
+    fn below(&self, start: &'a str) -> bool {
+        let mut known = self.known.borrow_mut();
+        let mut chain: Vec<&'a str> = Vec::new();
+        let mut cur = start;
         // The same steps as in_world_root_except, each node's answer kept.
         let verdict = loop {
             if let Some(&known) = known.get(cur) {
                 break known;
             }
-            if cur == root {
-                break w.nodes.is_live(cur);
+            if cur == self.root {
+                break self.w.nodes.is_live(cur);
             }
-            if chain.len() > w.nodes.len() {
+            if chain.len() > self.w.nodes.len() {
                 break false;
             }
             chain.push(cur);
-            match w.nodes.ancestry_ref(cur) {
+            match self.w.nodes.ancestry_ref(cur) {
                 Some((class, true, Some(parent))) if !matches!(class, "WorldModel" | "Workspace") => cur = parent,
                 _ => break false,
             }
         };
-        for &node in &chain {
+        for node in chain {
             known.insert(node, verdict);
         }
-        count += usize::from(verdict);
+        verdict
     }
-    count
 }
 
 pub(super) fn in_world_root_except(w: &world::World, start: &str, ancestor: &str, exclude: Option<&str>) -> bool {
