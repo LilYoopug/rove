@@ -5,11 +5,12 @@ fn grounded(_lua: &Lua, ctx: &WorldRef, id: &str, _args: MultiValue) -> mlua::Re
     if !world::is_a(ctx, id, "BasePart") {
         return Err(err("IsGrounded requires a BasePart"));
     }
-    // A part in no WorldRoot, destroyed parts included, is never grounded,
-    // an anchored one neither; in any WorldRoot (Workspace, or a WorldModel
-    // even in ReplicatedStorage or a ViewportFrame) its assembly answers
-    // (real 0.751 client, 24 Dec 2026).
-    if crate::rust_host::instance_place::root(ctx, id).is_none() {
+    // A part in no running WorldRoot, destroyed parts and parts in a
+    // WorldModel with no parent included, is never grounded, an anchored one
+    // neither; in Workspace or a WorldModel in the DataModel (in
+    // ReplicatedStorage or a ViewportFrame too) its assembly answers (real
+    // 0.751 client, 24 Dec 2026).
+    if !crate::rust_host::instance_place::in_running_world(ctx, id) {
         return Ok(MultiValue::from_vec(vec![Value::Boolean(false)]));
     }
     let anchored = |part: &str| {

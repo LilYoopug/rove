@@ -713,16 +713,32 @@ fn only_an_animator_in_a_world_root_steps_its_tracks() {
     s.run(r#"
         local a = Instance.new("Animation")
         a.AnimationId = "rbxassetid://507766388"
-        local wm = Instance.new("WorldModel")
-        wm.Parent = workspace
+        local storage = game:GetService("ReplicatedStorage")
+        local function inside(class, parent)
+            local x = Instance.new(class)
+            x.Parent = parent
+            return x
+        end
+        local starter = inside("ScreenGui", game:GetService("StarterGui"))
+        local surface = inside("SurfaceGui", inside("Part", workspace))
+        -- Where the rig goes, and whether the real client steps its tracks.
+        local places = {
+            workspace = {workspace, true},
+            worldModelInWorkspace = {inside("WorldModel", workspace), true},
+            worldModelInReplicatedStorage = {inside("WorldModel", storage), true},
+            starterGuiViewportWorldModel = {inside("WorldModel", inside("ViewportFrame", starter)), true},
+            surfaceGuiViewportInWorkspace = {inside("ViewportFrame", surface), true},
+            replicatedStorage = {storage, false},
+            lighting = {game:GetService("Lighting"), false},
+            viewportWithoutWorldModelInReplicatedStorage = {inside("ViewportFrame", storage), false},
+            starterGuiViewportWithoutWorldModel = {inside("ViewportFrame", starter), false},
+            parentlessWorldModel = {Instance.new("WorldModel"), false},
+        }
         cases = {}
-        for _, where in {"workspace", "worldModelInWorkspace", "replicatedStorage"} do
-            local parent = if where == "workspace" then workspace
-                elseif where == "worldModelInWorkspace" then wm
-                else game:GetService("ReplicatedStorage")
-            local m, h = rig(parent)
+        for where, place in places do
+            local m, h = rig(place[1])
             local animator = Instance.new("Animator", h)
-            cases[where] = {animator, animator:LoadAnimation(a)}
+            cases[where] = {animator, animator:LoadAnimation(a), place[2]}
         end
     "#);
     s.load_clip("rbxassetid://507766388");
@@ -737,9 +753,8 @@ fn only_an_animator_in_a_world_root_steps_its_tracks() {
         for where, case in cases do
             local t = case[2]
             -- IsPlaying, TimePosition moved on, WeightCurrent
-            local stepped = where ~= "replicatedStorage"
             check(where .. " after 0.5 s", fmt(t.IsPlaying) .. " " .. fmt(t.TimePosition > 0.05) .. " " .. fmt(t.WeightCurrent),
-                if stepped then "boolean:true boolean:true number:0.5" else "boolean:true boolean:false number:0")
+                if case[3] then "boolean:true boolean:true number:0.5" else "boolean:true boolean:false number:0")
             t:Stop(0)
         end
     "#);
@@ -748,7 +763,7 @@ fn only_an_animator_in_a_world_root_steps_its_tracks() {
     s.run(r#"
         for where, case in cases do
             check(where .. " listed after Stop(0)", fmt(case[1]:GetPlayingAnimationTracks()),
-                if where == "replicatedStorage" then "table#1" else "table#0")
+                if case[3] then "table#0" else "table#1")
         end
     "#);
     s.assert_matches();
@@ -857,6 +872,29 @@ fn world_models_answer_state_grounding_and_impulses_by_their_root() {
         local loose = Instance.new("Part", storage)
         loose.Anchored = true
         check("anchored part in ReplicatedStorage IsGrounded", call(loose.IsGrounded, loose), "ok boolean:false")
+        -- A WorldModel with no parent runs nothing.
+        local orphanWorld = Instance.new("WorldModel")
+        local stray = Instance.new("Part")
+        stray.Anchored = true
+        stray.Parent = orphanWorld
+        check("anchored part in a parentless WorldModel IsGrounded", call(stray.IsGrounded, stray), "ok boolean:false")
+        local _, orphan = rig(orphanWorld)
+        check("Humanoid in a parentless WorldModel", fmt(orphan:GetState()), "Enum.HumanoidStateType.None")
+        -- A ViewportFrame is no WorldRoot: what it holds belongs to the one
+        -- above it, Workspace for a SurfaceGui's.
+        local vfStored = Instance.new("ViewportFrame", storage)
+        local storedPart = Instance.new("Part")
+        storedPart.Anchored = true
+        storedPart.Parent = vfStored
+        check("anchored part in a ViewportFrame in ReplicatedStorage IsGrounded", call(storedPart.IsGrounded, storedPart), "ok boolean:false")
+        local surface = Instance.new("SurfaceGui", Instance.new("Part", workspace))
+        local vfShown = Instance.new("ViewportFrame", surface)
+        local shownPart = Instance.new("Part")
+        shownPart.Anchored = true
+        shownPart.Parent = vfShown
+        check("anchored part in a SurfaceGui's ViewportFrame IsGrounded", call(shownPart.IsGrounded, shownPart), "ok boolean:true")
+        local _, surfaceRig = rig(vfShown)
+        check("Humanoid in a SurfaceGui's ViewportFrame", fmt(surfaceRig:GetState()), "Enum.HumanoidStateType.Running")
 
         -- A WorldModel simulates nothing: an impulse there moves nothing,
         -- even in Workspace.
@@ -888,9 +926,13 @@ fn jump_to_and_apply_description_reset_use_roblox_messages() {
         local folder = Instance.new("Folder")
         folder.Name = "AFolder"
         folder.Parent = holder
+        -- Read on a layout that stayed alive (in ReplicatedStorage), then on
+        -- one the place destroyed.
         check("JumpTo(Folder child)", call(layout.JumpTo, layout, folder), "error AFolder passed to PageLayout JumpTo is not a GuiObject")
         check("JumpTo(nil)", call(layout.JumpTo, layout, nil), "error nil Instance passed to PageLayout JumpTo")
         check("JumpTo(Part)", call(layout.JumpTo, layout, Instance.new("Part")), "error Part passed to PageLayout JumpTo is not a GuiObject")
+        check("JumpTo(another Frame)", call(layout.JumpTo, layout, Instance.new("Frame")), "error Frame passed to PageLayout JumpTo is not part of the layout")
+        check("JumpTo(string)", call(layout.JumpTo, layout, "x"), "error Unable to cast value to Object")
         check("JumpTo(page)", call(function() layout:JumpTo(page2); return layout.CurrentPage end), "ok I:Frame:Page2")
         -- Read with the layout and its children destroyed (the place removed
         -- the ScreenGui): the type is checked first, then the pages.

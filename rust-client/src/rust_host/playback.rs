@@ -5064,20 +5064,17 @@ fn advance_plain_clip(
     Ok(())
 }
 
-/// Only an Animator in a WorldRoot steps its tracks: in Workspace (a
-/// WorldModel there included) or in a WorldModel in the DataModel, such as a
-/// ViewportFrame's. On one that is destroyed, under a model with no parent or
-/// in ReplicatedStorage, Play, AdjustWeight and Stop set what they set and
-/// nothing advances: WeightCurrent and TimePosition stay put, a stopped track
-/// stays listed and does not end (real 0.751 client, 24 Dec 2026; a track
-/// moved there while it plays freezes, and goes on once back in Workspace).
+/// Only an Animator in a WorldRoot that runs steps its tracks: in Workspace
+/// (a WorldModel or a SurfaceGui's ViewportFrame there included) or in a
+/// WorldModel in the DataModel, as in ReplicatedStorage or a ViewportFrame.
+/// On one that is destroyed, under a model with no parent, in a WorldModel
+/// with no parent, in ReplicatedStorage, Lighting or a ViewportFrame without
+/// a WorldModel, Play, AdjustWeight and Stop set what they set and nothing
+/// advances: WeightCurrent and TimePosition stay put, a stopped track stays
+/// listed and does not end (real 0.751 client, 24 Dec 2026; a track moved
+/// there while it plays freezes, and goes on once back in Workspace).
 fn stepped(t: &TrackState) -> bool {
-    use super::instance_place::{self, Root};
-    match instance_place::root(&t.world, &t.animator) {
-        Some(Root::Workspace) => true,
-        Some(Root::WorldModel { in_data_model }) => in_data_model,
-        None => false,
-    }
+    super::instance_place::in_running_world(&t.world, &t.animator)
 }
 
 fn advance_tracks(
