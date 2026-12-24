@@ -686,6 +686,10 @@ fn poll(lua: &Lua, token: u64, revision: LookupRevision) -> mlua::Result<MultiVa
 struct AwaitingReply;
 
 #[cfg(test)]
+#[path = "web_lookup_yield_tests.rs"]
+mod yield_tests;
+
+#[cfg(test)]
 mod deadline_tests {
     use super::*;
 
@@ -907,10 +911,13 @@ const DRIVER: &str = r#"
                 token = results[2]
             end
             while true do
+                -- A Roblox client's web call answers in a later resumption,
+                -- never inside the call that sent it: threads deferred before
+                -- the call run first, however soon the reply comes.
+                task.wait()
                 local step = table.pack(poll(token))
                 if step[1] == "ok" then return table.unpack(step, 2, step.n) end
                 if step[1] == "err" then error(name .. ": " .. tostring(step[2]), 2) end
-                task.wait()
             end
         end
     end

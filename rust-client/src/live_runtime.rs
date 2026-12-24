@@ -3392,8 +3392,11 @@ mod tests {
         successful(&reply).unwrap();
         let job = reply["job_id"].as_u64().unwrap();
         let mut reply = vm.status(job).unwrap();
-        for _ in 0..100 {
-            if reply["completed"] == true { break; }
+        // Every lookup yields at least once and its reply comes from a worker
+        // thread: poll until the job is done, however loaded the machine is.
+        let started = Instant::now();
+        while reply["completed"] != true {
+            assert!(started.elapsed() < Duration::from_secs(60), "{reply}");
             thread::sleep(Duration::from_millis(2));
             vm.poll_with_budget(50).unwrap();
             reply = vm.status(job).unwrap();
