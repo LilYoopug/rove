@@ -1397,6 +1397,50 @@ impl Graph {
         Ok(parts.into_iter().map(str::to_owned).collect())
     }
 
+    /// GetConnectedParts, after the part itself. Real 0.751 client (24 Dec
+    /// 2026): every rigid joint that connects two parts in the world counts,
+    /// active or not, so the walk crosses joints between anchored parts and
+    /// the redundant joint of a loop. The flat list names the other part once
+    /// per joint (two welds to one part list it twice); the recursive one names
+    /// each part once.
+    pub fn linked(&self, id: &str, recursive: bool) -> mlua::Result<Vec<String>> {
+        let mut seen = HashSet::<&str>::default();
+        seen.insert(id);
+        let mut result: Vec<&str> = Vec::new();
+        let mut next = id;
+        let mut cursor = 0;
+        loop {
+            for index in self.incident.get(next).into_iter().flatten() {
+                let e = &self.edges[*index];
+                if !e.rigid {
+                    continue;
+                }
+                if let Some(error) = &e.error {
+                    if error.contains("joint endpoint is unresolved") {
+                        continue;
+                    }
+                    return Err(err(format!("connected parts unavailable: {error}")));
+                }
+                if !e.connected {
+                    continue;
+                }
+                let other = if e.a.as_deref() == Some(next) { e.b.as_deref() } else { e.a.as_deref() };
+                let Some(other) = other.filter(|other| *other != next) else { continue };
+                if !recursive {
+                    result.push(other);
+                } else if seen.insert(other) {
+                    result.push(other);
+                }
+            }
+            if !recursive || cursor == result.len() {
+                break;
+            }
+            next = result[cursor];
+            cursor += 1;
+        }
+        Ok(result.into_iter().map(str::to_owned).collect())
+    }
+
     /// Predict the fragment left by removing one joint, including redundant
     /// links that would become active when the spanning tree changes.
     pub(crate) fn without_joint(&self, id: &str, joint: &str) -> mlua::Result<Vec<String>> {
@@ -1911,7 +1955,7 @@ fn query(
         if recursive { Vec::new() } else { vec![id.to_owned()] }
     } else {
         let mut list = vec![id.to_owned()];
-        list.extend(Graph::build(ctx, Scope::Rigid)?.connected(id, recursive)?);
+        list.extend(Graph::build(ctx, Scope::Rigid)?.linked(id, recursive)?);
         list
     };
     let table = lua.create_table_with_capacity(list.len(), 0)?;

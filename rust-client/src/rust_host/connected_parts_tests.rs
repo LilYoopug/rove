@@ -1,0 +1,200 @@
+//! BasePart:GetConnectedParts as a real 0.751 client answers it (read 24 Dec
+//! 2026 in Work at a Pizza Place). Every enabled rigid joint whose parts and
+//! joint are in the world connects, active or not: joints between anchored
+//! parts, the redundant joint of a loop, a second weld to the same part. The
+//! flat list names the other part once per joint; the recursive one names
+//! each part once. Ropes and hinges connect nothing.
+
+use super::scheduler;
+use super::world::World;
+use mlua::Lua;
+use serde_json::json;
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+fn run(source: &str) {
+    let snapshot = json!({
+        "version": 1,
+        "sequence": 1,
+        "services": {"Workspace": "ws", "ReplicatedStorage": "rs"},
+        "nodes": [
+            {"id": "game", "class_name": "DataModel", "name": "game", "parent": null, "properties": {}, "server_owned": true},
+            {"id": "ws", "class_name": "Workspace", "name": "Workspace", "parent": "game", "properties": {}, "server_owned": true},
+            {"id": "rs", "class_name": "ReplicatedStorage", "name": "ReplicatedStorage", "parent": "game", "properties": {}, "server_owned": true}
+        ]
+    });
+    let world = Rc::new(RefCell::new(World::from_snapshot(&snapshot, None).unwrap()));
+    let lua = Lua::new();
+    let sched = Rc::new(RefCell::new(scheduler::Scheduler::new()));
+    scheduler::install(&lua, &sched).unwrap();
+    crate::rust_host::install_bindings(&lua, &world).unwrap();
+    lua.load(source).exec().unwrap();
+    let report = scheduler::step(&lua, &sched, Instant::now(), Duration::from_millis(100));
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+}
+
+const HELPERS: &str = r#"
+    local slot = 0
+    local function part(name, anchored)
+        local p = Instance.new("Part")
+        p.Name = name
+        p.Size = Vector3.new(2, 2, 2)
+        p.Anchored = anchored
+        p.CFrame = CFrame.new(-4300 + slot * 40 + string.byte(name) * 3, 900, 4300)
+        return p
+    end
+    local function names(list)
+        local s = {}
+        for _, p in list do table.insert(s, p.Name) end
+        table.sort(s)
+        return table.concat(s, ",")
+    end
+    local function case(name, want, build)
+        slot += 1
+        local parts, extra = build()
+        local s = {}
+        for _, p in parts do
+            table.insert(s, p.Name .. "[" .. names(p:GetConnectedParts(false)) .. "|"
+                .. names(p:GetConnectedParts(true)) .. "|j" .. #p:GetJoints() .. "]")
+        end
+        local got = table.concat(s, " ")
+        assert(got == want, name .. ": got " .. got .. ", want " .. want)
+        for _, p in parts do p:Destroy() end
+        for _, x in extra or {} do x:Destroy() end
+    end
+    local function wc(a, b, parent)
+        local w = Instance.new("WeldConstraint")
+        w.Part0, w.Part1 = a, b
+        w.Parent = parent or a
+        return w
+    end
+    local function attached(class, a, b)
+        local c = Instance.new(class)
+        c.Attachment0, c.Attachment1 = Instance.new("Attachment", a), Instance.new("Attachment", b)
+        c.Parent = a
+        return c
+    end
+    local function add(...)
+        local parts = {...}
+        for _, p in parts do p.Parent = workspace end
+        return table.unpack(parts)
+    end
+"#;
+
+#[test]
+fn rigid_joints_connect_anchored_parts_and_loops() {
+    run(&format!("{HELPERS}{}", r#"
+        case("anchored weld", "A[A,B|A,B|j1] B[A,B|A,B|j1]", function()
+            local A, B = add(part("A", true), part("B", true))
+            wc(A, B)
+            return {A, B}
+        end)
+        case("anchored Motor6D", "A[A,B|A,B|j1] B[A,B|A,B|j1]", function()
+            local A, B = add(part("A", true), part("B", true))
+            local m = Instance.new("Motor6D")
+            m.Part0, m.Part1 = A, B
+            m.Parent = A
+            return {A, B}
+        end)
+        case("anchored Weld", "A[A,B|A,B|j1] B[A,B|A,B|j1]", function()
+            local A, B = add(part("A", true), part("B", true))
+            local w = Instance.new("Weld")
+            w.Part0, w.Part1 = A, B
+            w.Parent = A
+            return {A, B}
+        end)
+        case("anchored RigidConstraint", "A[A,B|A,B|j1] B[A,B|A,B|j1]", function()
+            local A, B = add(part("A", true), part("B", true))
+            attached("RigidConstraint", A, B)
+            return {A, B}
+        end)
+        case("anchored after welding", "A[A,B|A,B|j1] B[A,B|A,B|j1]", function()
+            local A, B = add(part("A", false), part("B", false))
+            wc(A, B)
+            A.Anchored = true
+            B.Anchored = true
+            return {A, B}
+        end)
+        case("anchored ends", "A[A,B|A,B,C|j1] B[A,B,C|A,B,C|j2] C[B,C|A,B,C|j1]", function()
+            local A, B, C = add(part("A", true), part("B", false), part("C", true))
+            wc(A, B) wc(B, C)
+            return {A, B, C}
+        end)
+        case("anchored loop", "A[A,B,C|A,B,C|j2] B[A,B,C|A,B,C|j2] C[A,B,C|A,B,C|j2]", function()
+            local A, B, C = add(part("A", true), part("B", true), part("C", true))
+            wc(A, B) wc(B, C) wc(C, A)
+            return {A, B, C}
+        end)
+        case("free loop", "A[A,B,C|A,B,C|j2] B[A,B,C|A,B,C|j2] C[A,B,C|A,B,C|j2]", function()
+            local A, B, C = add(part("A", false), part("B", false), part("C", false))
+            wc(A, B) wc(B, C) wc(C, A)
+            return {A, B, C}
+        end)
+        case("loop with a spoke", "A[A,B,C|A,B,C,D|j2] B[A,B,C|A,B,C,D|j2] C[A,B,C,D|A,B,C,D|j3] D[C,D|A,B,C,D|j1]", function()
+            local A, B, C, D = add(part("A", false), part("B", false), part("C", false), part("D", true))
+            wc(A, B) wc(B, C) wc(C, A) wc(C, D)
+            return {A, B, C, D}
+        end)
+        case("two welds", "A[A,B,B|A,B|j2] B[A,A,B|A,B|j2]", function()
+            local A, B = add(part("A", false), part("B", false))
+            wc(A, B) wc(A, B)
+            return {A, B}
+        end)
+        case("world model", "A[A,B|A,B|j1] B[A,B|A,B|j1]", function()
+            local m = Instance.new("WorldModel")
+            m.Parent = workspace
+            local A, B = part("A", true), part("B", true)
+            A.Parent = m B.Parent = m
+            wc(A, B)
+            return {A, B}, {m}
+        end)
+    "#));
+}
+
+#[test]
+fn joints_that_do_not_act_connect_nothing() {
+    run(&format!("{HELPERS}{}", r#"
+        case("disabled", "A[A|A|j0] B[B|B|j0]", function()
+            local A, B = add(part("A", false), part("B", false))
+            wc(A, B).Enabled = false
+            return {A, B}
+        end)
+        case("rope", "A[A|A|j1] B[B|B|j1]", function()
+            local A, B = add(part("A", true), part("B", false))
+            attached("RopeConstraint", A, B)
+            return {A, B}
+        end)
+        case("hinge", "A[A|A|j1] B[B|B|j1]", function()
+            local A, B = add(part("A", true), part("B", false))
+            attached("HingeConstraint", A, B)
+            return {A, B}
+        end)
+        case("parts in storage", "A[A||j0] B[B||j0]", function()
+            local A, B = part("A", false), part("B", false)
+            A.Parent = game:GetService("ReplicatedStorage")
+            B.Parent = game:GetService("ReplicatedStorage")
+            wc(A, B)
+            return {A, B}
+        end)
+        case("one end in storage", "A[A|A|j0] B[B||j0]", function()
+            local A, B = part("A", false), part("B", false)
+            A.Parent = workspace
+            B.Parent = game:GetService("ReplicatedStorage")
+            wc(A, B)
+            return {A, B}
+        end)
+        case("joint in storage", "A[A|A|j0] B[B|B|j0]", function()
+            local A, B = add(part("A", false), part("B", false))
+            local f = Instance.new("Folder")
+            f.Parent = game:GetService("ReplicatedStorage")
+            wc(A, B, f)
+            return {A, B}, {f}
+        end)
+        case("self weld", "A[A|A|j0]", function()
+            local A = add(part("A", false))
+            wc(A, A)
+            return {A}
+        end)
+    "#));
+}
