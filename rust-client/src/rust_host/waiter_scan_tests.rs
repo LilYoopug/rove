@@ -206,3 +206,33 @@ fn a_header_log_that_cannot_answer_looks_every_wait_up() {
     step(&lua, &sched);
     assert_eq!(eval(&lua, "return tostring(got)"), "Workspace.Box.Spare");
 }
+
+#[test]
+fn a_record_listed_in_the_order_after_its_header_changed_resumes_its_wait() {
+    let (lua, world, sched) = runtime();
+    lua.load(r#"
+        got = nil
+        task.spawn(function() got = workspace.Box:WaitForChild("Late"):GetFullName() end)
+    "#).exec().unwrap();
+    step(&lua, &sched);
+    // The record arrives (its header is logged) before the world lists it in
+    // its order, and a scan in between finds nothing (child lookups walk the
+    // order).
+    world.borrow_mut().nodes.insert("late".into(), world::Node {
+        id: "late".into(), class_name: "Folder".into(), name: "Late".into(), parent: Some("box".into()),
+        destroyed: false, parent_locked: false, server_owned: false, received_creation_complete: true,
+        attributes_known: true, collection_tags_known: true, projected: None, data: None,
+    });
+    world::resolve_instance_handle_waiters(&lua, &world).unwrap();
+    step(&lua, &sched);
+    assert_eq!(eval(&lua, "return tostring(got)"), "nil");
+    // Listed later with no header change of its own, then a write elsewhere
+    // (child lookups answer from a cache until some header changes): only the
+    // order's growth shows that the wait may now find its child.
+    world.borrow_mut().record_order("late");
+    let before = lookups();
+    lua.load(r#"workspace.Shelf.Name = "Rack""#).exec().unwrap();
+    assert_eq!(lookups() - before, 1);
+    step(&lua, &sched);
+    assert_eq!(eval(&lua, "return tostring(got)"), "Workspace.Box.Late");
+}
