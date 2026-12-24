@@ -66,6 +66,8 @@ type InstanceHandleWaiters = Rc<RefCell<InstanceHandleWaitState>>;
 struct InstanceHandleWaitState {
     next_id: u64,
     pending: Vec<InstanceHandleWaiter>,
+    /// Per world, where its last waiter scan left it (see `WaiterScanMark`).
+    scans: Vec<WaiterScanMark>,
 }
 struct InstanceHandleWaiter {
     token: u64,
@@ -78,6 +80,24 @@ struct InstanceHandleWaiter {
     timer: Option<Thread>,
     /// Whether the five-second infinite-yield warning was already emitted.
     warned: bool,
+    /// Looked at by the last scan of its world, which found no target and a
+    /// live parent: its answer can only change once a header under its id
+    /// changes (see `waiter_scan_changes`).
+    checked: bool,
+}
+
+/// The state of one world's records when its waiters were last scanned. A
+/// pending waiter's answer (its child, or the id it waits for) depends only on
+/// the headers (name, parent, class, lifecycle) of the instances under its id
+/// and of the id itself, so the next scan looks up only the waiters whose id
+/// the header log shows touched since; every Name or Parent write scans, and
+/// looking up hundreds of parked `WaitForChild` calls each time was half of
+/// Jailbreak's startup run.
+struct WaiterScanMark {
+    world: Weak<RefCell<World>>,
+    headers: HeaderMark,
+    order_epoch: u64,
+    order_len: usize,
 }
 
 /// Roblox warns once when `WaitForChild` without a timeout is still parked
@@ -5301,6 +5321,7 @@ fn begin_instance_wait(
         timeout_seconds: timeout,
         timer,
         warned: false,
+        checked: false,
     });
     Ok((false, Value::Nil))
 }
@@ -5354,6 +5375,62 @@ pub(super) fn age_instance_waits(lua: &Lua, by: std::time::Duration) {
     }
 }
 
+// Test hook: how many pending waiters scans have looked up.
+#[cfg(test)]
+thread_local! {
+    pub(super) static WAITER_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn waiter_in_world(waiter: &InstanceHandleWaiter, ctx: &WorldRef) -> bool {
+    waiter.world.upgrade().is_some_and(|world| Rc::ptr_eq(&world, ctx))
+}
+
+type TouchedIds = hashbrown::HashSet<Box<str>, foldhash::fast::RandomState>;
+
+/// The ids under which a pending waiter's answer may have changed since the
+/// last scan of `ctx`: every id whose header changed, the parent it has now,
+/// and every id the order gained. None when that is unknown (no scan yet,
+/// the records were replaced, the log moved past the mark, or the order was
+/// rebuilt): every waiter is then looked up.
+fn waiter_scan_changes(scans: &[WaiterScanMark], ctx: &WorldRef) -> Option<TouchedIds> {
+    // A mark keeps its world's allocation, so no other world has its address.
+    let scan = scans.iter().find(|scan| std::ptr::eq(scan.world.as_ptr(), Rc::as_ptr(ctx)))?;
+    let world = ctx.try_borrow().ok()?;
+    if world.order_epoch != scan.order_epoch || world.node_order.len() < scan.order_len {
+        return None;
+    }
+    let mut touched = TouchedIds::default();
+    let mut note = |id: &str| {
+        if let Some(Some(parent)) = world.nodes.parent_str(id) {
+            if !touched.contains(parent.as_ref()) {
+                touched.insert(parent.as_ref().into());
+            }
+        }
+        if !touched.contains(id) {
+            touched.insert(id.into());
+        }
+    };
+    world.nodes.header_changes_since(scan.headers, |id| {
+        note(id);
+        false
+    })?;
+    for id in &world.node_order[scan.order_len..] {
+        note(id);
+    }
+    Some(touched)
+}
+
+fn record_waiter_scan(scans: &mut Vec<WaiterScanMark>, ctx: &WorldRef) {
+    scans.retain(|scan| scan.world.strong_count() > 0 && !std::ptr::eq(scan.world.as_ptr(), Rc::as_ptr(ctx)));
+    let Ok(world) = ctx.try_borrow() else { return };
+    scans.push(WaiterScanMark {
+        world: Rc::downgrade(ctx),
+        headers: world.nodes.header_mark(),
+        order_epoch: world.order_epoch,
+        order_len: world.node_order.len(),
+    });
+}
+
 pub(super) fn resolve_instance_handle_waiters(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     let Some(waiters) = lua
         .app_data_ref::<InstanceHandleWaiters>()
@@ -5364,24 +5441,38 @@ pub(super) fn resolve_instance_handle_waiters(lua: &Lua, ctx: &WorldRef) -> mlua
     let mut infinite_yields = Vec::new();
     let ready = {
         let mut state = waiters.borrow_mut();
+        let state = &mut *state;
         let mut ready = Vec::new();
+        if !state.pending.iter().any(|waiter| waiter_in_world(waiter, ctx)) {
+            return Ok(());
+        }
+        let changes = waiter_scan_changes(&state.scans, ctx);
+        let now = Instant::now();
         let mut i = 0;
         while i < state.pending.len() {
             let waiter = &state.pending[i];
-            let same_world = waiter
-                .world
-                .upgrade()
-                .is_some_and(|world| Rc::ptr_eq(&world, ctx));
-            if !same_world {
+            if !waiter_in_world(waiter, ctx) {
                 i += 1;
                 continue;
             }
-            let target = wait_target(ctx, &waiter.id, waiter.child_name.as_deref());
-            let destroyed_parent =
-                waiter.child_name.is_some() && !ctx.borrow().nodes.is_live(&waiter.id);
+            // A waiter the last scan found nothing for, under an id no header
+            // change touched since, still finds nothing and has a live parent.
+            let unchanged = waiter.checked
+                && changes.as_ref().is_some_and(|touched| !touched.contains(waiter.id.as_str()));
+            let (target, destroyed_parent) = if unchanged {
+                (None, false)
+            } else {
+                #[cfg(test)]
+                WAITER_LOOKUPS.with(|count| count.set(count.get() + 1));
+                (
+                    wait_target(ctx, &waiter.id, waiter.child_name.as_deref()),
+                    waiter.child_name.is_some() && !ctx.borrow().nodes.is_live(&waiter.id),
+                )
+            };
+            let waited = now.saturating_duration_since(waiter.started);
             let expired = waiter
                 .timeout_seconds
-                .is_some_and(|seconds| waiter.started.elapsed().as_secs_f64() >= seconds);
+                .is_some_and(|seconds| waited.as_secs_f64() >= seconds);
             if target.is_some()
                 || waiter.id.is_empty()
                 || destroyed_parent
@@ -5391,9 +5482,10 @@ pub(super) fn resolve_instance_handle_waiters(lua: &Lua, ctx: &WorldRef) -> mlua
                 ready.push((state.pending.remove(i), target));
             } else {
                 let waiter = &mut state.pending[i];
+                waiter.checked = true;
                 if !waiter.warned
                     && waiter.timeout_seconds.is_none()
-                    && waiter.started.elapsed() >= INFINITE_YIELD_WARNING
+                    && waited >= INFINITE_YIELD_WARNING
                 {
                     if let Some(name) = &waiter.child_name {
                         waiter.warned = true;
@@ -5403,6 +5495,9 @@ pub(super) fn resolve_instance_handle_waiters(lua: &Lua, ctx: &WorldRef) -> mlua
                 i += 1;
             }
         }
+        // Nothing ran since the lookups above: every waiter of this world
+        // left pending is as of this mark.
+        record_waiter_scan(&mut state.scans, ctx);
         ready
     };
     for (id, name) in infinite_yields {
@@ -6533,9 +6628,14 @@ include!("instance_new_defaults.rs");
 include!("not_replicated.rs");
 
 fn is_not_replicated(class: &str, key: &str) -> bool {
-    class_chain(class)
-        .iter()
-        .any(|c| NOT_REPLICATED.binary_search(&(c.as_str(), key)).is_ok())
+    thread_local! {
+        static KNOWN: PairMemo<bool> = RefCell::new(hashbrown::HashTable::new());
+    }
+    remembered_for_pair(&KNOWN, class, key, || {
+        class_chain(class)
+            .iter()
+            .any(|c| NOT_REPLICATED.binary_search(&(c.as_str(), key)).is_ok())
+    })
 }
 
 /// `Enum.Font` for a FontFace: the legacy font with the same family, weight
@@ -6829,6 +6929,43 @@ pub(crate) fn instance_new_default(class: &str, key: &str) -> Option<Json> {
     if computed_physics_property(key) {
         return None;
     }
+    // Decoded once per name pair: every read of a property an object holds
+    // no value for (most of a new object's) ends here.
+    thread_local! {
+        static KNOWN: PairMemo<Option<Json>> = RefCell::new(hashbrown::HashTable::new());
+    }
+    remembered_for_pair(&KNOWN, class, key, || measured_instance_new_default(class, key))
+}
+
+/// Test hook: the remembered default and replication answers are the ones
+/// computed fresh, for every name pair of the tables and a few others.
+#[cfg(test)]
+pub(super) fn check_pair_memos() -> Result<usize, String> {
+    let mut pairs: Vec<(String, String)> = INSTANCE_NEW_DEFAULTS
+        .iter()
+        .map(|(c, k, _)| (c.to_string(), k.to_string()))
+        .chain(NOT_REPLICATED.iter().map(|(c, k)| (c.to_string(), k.to_string())))
+        .collect();
+    for (class, key) in [("Part", "Anchored"), ("Part", "Velocity"), ("MeshPart", "Transparency"),
+        ("NotAClass", "Name"), ("Frame", "NotAProperty"), ("TextLabel", "Font"), ("", "")] {
+        pairs.push((class.into(), key.into()));
+    }
+    for round in 0..2 {
+        for (class, key) in &pairs {
+            let fresh = (!computed_physics_property(key)).then(|| measured_instance_new_default(class, key)).flatten();
+            if instance_new_default(class, key) != fresh {
+                return Err(format!("default of {class}.{key} (round {round})"));
+            }
+            let walked = class_chain(class).iter().any(|c| NOT_REPLICATED.binary_search(&(c.as_str(), key.as_str())).is_ok());
+            if is_not_replicated(class, key) != walked {
+                return Err(format!("replication of {class}.{key} (round {round})"));
+            }
+        }
+    }
+    Ok(pairs.len())
+}
+
+fn measured_instance_new_default(class: &str, key: &str) -> Option<Json> {
     let index = INSTANCE_NEW_DEFAULTS
         .binary_search_by(|(c, k, _)| (*c, *k).cmp(&(class, key)))
         .ok()?;
@@ -8271,7 +8408,16 @@ fn set_property_value_watched(
             data.local_revision = revision;
         }
     }
-    let mut mutation = json!({"kind":"set","id":id,"property":key,"value":value});
+    // The same row as json!({"kind","id","property","value"}), sized once:
+    // built key by key, its four exact growth steps were a tenth of a write.
+    let mut mutation = {
+        let mut row = JsonMap::with_capacity(4);
+        row.insert("kind".to_owned(), Json::String("set".to_owned()));
+        row.insert("id".to_owned(), Json::String(id.to_owned()));
+        row.insert("property".to_owned(), Json::String(key.to_owned()));
+        row.insert("value".to_owned(), value.clone());
+        Json::Object(row)
+    };
     if world.local_namespace.starts_with("local:actor:") {
         if key == "Parent" {
             mutation["_base_parent"] = json!(old_parent);
@@ -12698,12 +12844,63 @@ pub(super) fn checked_attribute(lua: &Lua, name: &str, value: Value) -> mlua::Re
     Ok(Some((value, json)))
 }
 
+/// A per-thread memo of an answer that depends on nothing but a (class,
+/// member) name pair: the API dump and Rove's static tables.
+type PairMemo<T> = RefCell<hashbrown::HashTable<(Box<str>, Box<str>, T)>>;
+
+/// `compute()` for `class.key`, remembered in `memo` (see `PairMemo`).
+/// Property reads ask several such questions per read, each a search of a
+/// sorted table (once per ancestor for some).
+fn remembered_for_pair<T: Clone>(
+    memo: &'static std::thread::LocalKey<PairMemo<T>>,
+    class: &str,
+    key: &str,
+    compute: impl FnOnce() -> T,
+) -> T {
+    const MAX_KNOWN: usize = 1 << 14;
+    const MAX_NAME_BYTES: usize = 128;
+    if class.len() > MAX_NAME_BYTES || key.len() > MAX_NAME_BYTES {
+        return compute();
+    }
+    let hashes = foldhash::fast::FixedState::default();
+    let hash = std::hash::BuildHasher::hash_one(&hashes, (class, key));
+    let known = memo.with(|known| {
+        known.borrow().find(hash, |(c, k, _)| &**c == class && &**k == key).map(|(_, _, found)| found.clone())
+    });
+    if let Some(found) = known {
+        return found;
+    }
+    let found = compute();
+    memo.with(|known| {
+        let mut known = known.borrow_mut();
+        if known.len() >= MAX_KNOWN {
+            known.clear();
+        }
+        known.insert_unique(hash, (class.into(), key.into(), found.clone()), |(c, k, _)| {
+            std::hash::BuildHasher::hash_one(&hashes, (&**c, &**k))
+        });
+    });
+    found
+}
+
+/// The enum the API dump gives `class.key` on the class or an ancestor
+/// (`property_enum_ref` down `class_chain`). Every read of a whole-number
+/// property asks.
+pub(super) fn chain_property_enum_ref(class: &str, key: &str) -> Option<&'static str> {
+    thread_local! {
+        static KNOWN: PairMemo<Option<&'static str>> = RefCell::new(hashbrown::HashTable::new());
+    }
+    remembered_for_pair(&KNOWN, class, key, || {
+        class_chain(class).iter().find_map(|current| super::enums::property_enum_ref(current, key))
+    })
+}
+
 /// True when the class declares this property as an Enum in the schema.
 #[inline]
 fn enum_property(world: &World, class: &str, key: &str) -> bool {
     // The server's schema can omit properties (Humanoid.RigType,
     // UIListLayout.SortOrder ...); the API dump still knows their enum type.
-    if class_chain(class).iter().any(|current| super::enums::property_is_enum(current, key)) {
+    if chain_property_enum_ref(class, key).is_some() {
         return true;
     }
     let Some(types) = world
@@ -12724,9 +12921,7 @@ fn enum_property(world: &World, class: &str, key: &str) -> bool {
 
 /// Resolve an enum item by the schema's enum name for `class.key`.
 pub(super) fn enum_item_for(class: &str, key: &str, value: i64) -> Option<Json> {
-    let enum_name = class_chain(class)
-        .iter()
-        .find_map(|current| super::enums::property_enum_ref(current, key));
+    let enum_name = chain_property_enum_ref(class, key);
     let Some(enum_name) = enum_name else {
         let coerced = super::reflection::coerce_number(class, key, json!(value));
         return coerced.get("$enum").is_some().then_some(coerced);
@@ -14026,16 +14221,55 @@ enum ClientServiceLookup {
 }
 
 fn client_service_lookup(name: &str) -> ClientServiceLookup {
-    let listed = |table: &[&str]| table.binary_search(&name).is_ok();
-    if listed(service_lookup_outcomes::CLIENT_UNKNOWN_SERVICES) {
-        ClientServiceLookup::Unknown
-    } else if listed(service_lookup_outcomes::CLIENT_ABSENT_SERVICES) {
-        ClientServiceLookup::Absent
-    } else if listed(service_lookup_outcomes::CLIENT_REFUSED_SERVICES) {
-        ClientServiceLookup::Refused
-    } else {
-        ClientServiceLookup::Other
+    // One hash lookup: GetService asks this twice per call, and modules call
+    // it for every service they use as they load.
+    type Outcomes = hashbrown::HashMap<&'static str, ClientServiceLookup, foldhash::fast::FixedState>;
+    static OUTCOMES: OnceLock<Outcomes> = OnceLock::new();
+    let outcomes = OUTCOMES.get_or_init(|| {
+        let mut outcomes = Outcomes::default();
+        // A name in several lists takes the first list's outcome, as when
+        // the lists were searched in this order.
+        for (table, outcome) in client_service_lists().into_iter().rev() {
+            for &listed in table {
+                outcomes.insert(listed, outcome);
+            }
+        }
+        outcomes
+    });
+    outcomes.get(name).copied().unwrap_or(ClientServiceLookup::Other)
+}
+
+fn client_service_lists() -> [(&'static [&'static str], ClientServiceLookup); 3] {
+    [
+        (service_lookup_outcomes::CLIENT_UNKNOWN_SERVICES, ClientServiceLookup::Unknown),
+        (service_lookup_outcomes::CLIENT_ABSENT_SERVICES, ClientServiceLookup::Absent),
+        (service_lookup_outcomes::CLIENT_REFUSED_SERVICES, ClientServiceLookup::Refused),
+    ]
+}
+
+/// Test hook: the outcome map answers every listed name (and others) as a
+/// search of the lists in order did.
+#[cfg(test)]
+pub(super) fn check_client_service_lookup() -> Result<usize, String> {
+    let searched = |name: &str| {
+        client_service_lists()
+            .into_iter()
+            .find(|(table, _)| table.binary_search(&name).is_ok())
+            .map_or(ClientServiceLookup::Other, |(_, outcome)| outcome)
+    };
+    let mut names: Vec<&str> = client_service_lists().iter().flat_map(|(table, _)| table.iter().copied()).collect();
+    for (table, _) in client_service_lists() {
+        if !table.windows(2).all(|pair| pair[0] < pair[1]) {
+            return Err("a service list is not sorted".into());
+        }
     }
+    names.extend(["Players", "Workspace", "RunService", "", "players", "NotAService", "CoreGui"]);
+    for name in &names {
+        if client_service_lookup(name) != searched(name) {
+            return Err(format!("{name:?} is answered differently"));
+        }
+    }
+    Ok(names.len())
 }
 
 /// Whether the real client makes `class` only on the first GetService, so it
@@ -14537,9 +14771,11 @@ fn assignment_api_info_uncached(class: &str, raw_key: &str, key: &str) -> Assign
 }
 
 fn assignment_api_info(class: &str, raw_key: &str, key: &str) -> AssignmentApiInfo {
-    type ByKey = HashMap<Box<str>, AssignmentApiInfo>;
+    // Asked on every script write: hashed with foldhash, not SipHash.
+    type Names<V> = HashMap<Box<str>, V, foldhash::fast::FixedState>;
+    type ByKey = Names<AssignmentApiInfo>;
     thread_local! {
-        static CACHE: RefCell<(usize, HashMap<Box<str>, HashMap<Box<str>, ByKey>>)> = RefCell::default();
+        static CACHE: RefCell<(usize, Names<Names<ByKey>>)> = RefCell::default();
     }
     CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();

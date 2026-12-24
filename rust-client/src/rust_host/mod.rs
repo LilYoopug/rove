@@ -355,6 +355,12 @@ mod receipt_frame_order_tests;
 #[cfg(test)]
 mod receipt_order_tests;
 #[cfg(test)]
+mod waiter_scan_tests;
+#[cfg(test)]
+mod localization_rows_tests;
+#[cfg(test)]
+mod api_lookup_tests;
+#[cfg(test)]
 mod removal_view_index_tests;
 #[cfg(test)]
 mod event_pins_tests;

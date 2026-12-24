@@ -768,11 +768,35 @@ mod api {
         (packed != NONE).then(|| text(packed))
     }
 
+    /// The dump's row for a class. Every member lookup starts here, several
+    /// times per property read (once per ancestor), so the sorted rows are
+    /// found through a hash index rather than a search of string compares.
     pub(super) fn class(name: &str) -> Option<&'static [u32; 4]> {
+        type Index = hashbrown::HashMap<&'static str, u32, foldhash::fast::FixedState>;
+        static INDEX: std::sync::OnceLock<Index> = std::sync::OnceLock::new();
+        let index = INDEX.get_or_init(|| {
+            let mut index = Index::with_capacity_and_hasher(CLASSES.len(), Default::default());
+            for (row, class) in CLASSES.iter().enumerate() {
+                // Sorted and unique, as the search below relies on.
+                index.entry(text(class[0])).or_insert(row as u32);
+            }
+            index
+        });
+        index.get(name).map(|&row| &CLASSES[row as usize])
+    }
+
+    /// `class` by the search over sorted rows it replaced (for tests).
+    #[cfg(test)]
+    pub(super) fn class_by_search(name: &str) -> Option<&'static [u32; 4]> {
         CLASSES
             .binary_search_by(|row| text(row[0]).cmp(name))
             .ok()
             .map(|index| &CLASSES[index])
+    }
+
+    #[cfg(test)]
+    pub(super) fn class_names() -> impl Iterator<Item = &'static str> {
+        CLASSES.iter().map(|row| text(row[0]))
     }
 
     /// `[name, kind + parallel flags, category, type, enum, event start, event count]`.
@@ -795,6 +819,27 @@ mod api {
     }
 
     pub(super) const KINDS: [&str; 5] = ["Property", "ReadOnly", "Function", "Event", "Callback"];
+}
+
+/// Test hook: the class index answers every name as the sorted search did.
+#[cfg(test)]
+pub(crate) fn check_class_index() -> std::result::Result<usize, String> {
+    let same = |name: &str| {
+        api::class(name).map(|row| row as *const _) == api::class_by_search(name).map(|row| row as *const _)
+    };
+    let mut count = 0;
+    for name in api::class_names() {
+        if api::class(name).is_none() || !same(name) {
+            return Err(format!("class {name:?} is found at another row"));
+        }
+        count += 1;
+    }
+    for name in ["", "part", "Parts", "NotAClass", "Instance ", "\0", "ZZZZ"] {
+        if !same(name) {
+            return Err(format!("name {name:?} is answered differently"));
+        }
+    }
+    Ok(count)
 }
 
 /// Kept for callers that prepared the tables before a script could run. The
@@ -929,11 +974,6 @@ pub(crate) fn api_class_is_service(class: &str) -> bool {
 /// server: "Part", "Position", "Plastic", "int" give nil, "Nope", "PLAYERS" fail).
 pub(crate) fn api_name_known(name: &str) -> bool {
     api::name_known(name)
-}
-
-/// Whether the API dump declares `class.key` an Enum property.
-pub(crate) fn property_is_enum(class: &str, key: &str) -> bool {
-    property_enum_ref(class, key).is_some()
 }
 
 /// Enums in the pinned catalog that a real 0.751 client does not have: they

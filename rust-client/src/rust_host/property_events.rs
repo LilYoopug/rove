@@ -401,9 +401,7 @@ pub(super) fn property_equal(key: &str, left: &Json, right: &Json) -> bool {
 pub(super) fn member_equal(class: &str, key: &str, left: &Json, right: &Json) -> bool {
     if property_equal(key, left, right) { return true; }
     if left.get("$enum").is_none() && right.get("$enum").is_none() { return false; }
-    let Some(kind) = world::class_chain(class).iter()
-        .find_map(|base| super::enums::property_enum_ref(base, key))
-    else { return false; };
+    let Some(kind) = world::chain_property_enum_ref(class, key) else { return false; };
     let code = |v: &Json| {
         if v.as_i64().is_none() && v.get("$enum").is_none() { return None; }
         super::client_data::enum_code(kind, v)

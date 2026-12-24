@@ -2339,15 +2339,133 @@ pub(super) use locale_data::{host_locale, locale_property};
 /// Context, Example, Values}): what SetEntries stored, else the server's
 /// `Contents` JSON (lower-case keys).
 fn localization_entries(ctx: &WorldRef, id: &str) -> Vec<Json> {
+    localization_rows(ctx, id).to_vec()
+}
+
+/// `localization_entries` for a reader: the decoded rows of a table's
+/// Contents are shared, not built again for every lookup.
+fn localization_rows(ctx: &WorldRef, id: &str) -> Rc<[Json]> {
     if let Some(Json::Array(list)) = world::stored_property(ctx, id, "__LocalizationEntries") {
-        return list;
+        return list.into();
     }
+    if let Some(rows) = unchanged_contents_rows(ctx, id) {
+        return rows;
+    }
+    // Taken before the read: a write after it makes the next read look again.
+    let cursor = ctx.try_borrow().ok().map(|world| world.nodes.sync_cursor());
+    #[cfg(test)]
+    CONTENTS_TEXT_READS.with(|count| count.set(count.get() + 1));
     let contents = world::get_property(ctx, id, "Contents").ok();
-    contents
-        .as_ref()
-        .and_then(Json::as_str)
-        .and_then(|text| localization_contents::decode(text.as_bytes()).ok())
-        .unwrap_or_default()
+    let rows = match contents.as_ref().and_then(Json::as_str) {
+        Some(text) => decoded_contents(text),
+        None => Rc::from([]),
+    };
+    if let Some(cursor) = cursor {
+        remember_contents_rows(ctx, id, cursor, rows.clone());
+    }
+    rows
+}
+
+/// The rows of a table whose Contents were last read at a sync cursor
+/// (see `unchanged_contents_rows`).
+struct ContentsRead {
+    world: Weak<RefCell<world::World>>,
+    id: Box<str>,
+    cursor: world::SyncCursor,
+    rows: Rc<[Json]>,
+}
+
+thread_local! {
+    static CONTENTS_READS: RefCell<VecDeque<ContentsRead>> = const { RefCell::new(VecDeque::new()) };
+}
+
+/// The rows last read from this table's Contents, when its node has had no
+/// write since that read. Received Contents sit compressed in the packed
+/// record: reading them decompresses and copies the whole text, which was a
+/// tenth of Jailbreak's startup run (one read per FormatByKey). Every write to
+/// a node is journaled in the world's sync log (actor worlds copy changed
+/// nodes from it); when the log cannot say, the table is read again.
+fn unchanged_contents_rows(ctx: &WorldRef, id: &str) -> Option<Rc<[Json]>> {
+    // A check that walked this many writes moves the read's cursor up, so the
+    // next one walks only the writes after it.
+    const WALK_BEFORE_ADVANCE: usize = 64;
+    CONTENTS_READS.with(|reads| {
+        let mut reads = reads.borrow_mut();
+        let read = reads
+            .iter_mut()
+            .find(|read| std::ptr::eq(read.world.as_ptr(), Rc::as_ptr(ctx)) && *read.id == *id)?;
+        let world = ctx.try_borrow().ok()?;
+        let (mut walked, mut written) = (0usize, false);
+        let known = world.nodes.changes_since(read.cursor, |changed| {
+            walked += 1;
+            written |= changed == id;
+        });
+        if !known || written {
+            return None;
+        }
+        #[cfg(test)]
+        CONTENTS_CHECK_WALKS.with(|most| most.set(most.get().max(walked)));
+        if walked >= WALK_BEFORE_ADVANCE {
+            read.cursor = world.nodes.sync_cursor();
+        }
+        Some(read.rows.clone())
+    })
+}
+
+fn remember_contents_rows(ctx: &WorldRef, id: &str, cursor: world::SyncCursor, rows: Rc<[Json]>) {
+    const MAX_TABLES: usize = 8;
+    CONTENTS_READS.with(|reads| {
+        let mut reads = reads.borrow_mut();
+        reads.retain(|read| {
+            read.world.strong_count() > 0 && !(std::ptr::eq(read.world.as_ptr(), Rc::as_ptr(ctx)) && *read.id == *id)
+        });
+        if reads.len() >= MAX_TABLES {
+            reads.pop_front();
+        }
+        reads.push_back(ContentsRead { world: Rc::downgrade(ctx), id: id.into(), cursor, rows });
+    });
+}
+
+// Test hooks: how many Contents texts were decoded, and read from a table, and
+// the most writes one check of an unchanged table walked.
+#[cfg(test)]
+thread_local! {
+    pub(super) static CONTENTS_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static CONTENTS_TEXT_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static CONTENTS_CHECK_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// What `localization_contents::decode` makes of a table's Contents text (no
+/// rows when it is invalid), remembered by the text itself. A translator looks
+/// a key up in every table on each call: decoding a large table every time was
+/// a seventh of Jailbreak's startup run.
+fn decoded_contents(text: &str) -> Rc<[Json]> {
+    const MAX_TABLES: usize = 8;
+    const MAX_TEXT_BYTES: usize = 8 << 20;
+    thread_local! {
+        static DECODED: RefCell<VecDeque<(Box<str>, Rc<[Json]>)>> = const { RefCell::new(VecDeque::new()) };
+    }
+    DECODED.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(position) = cache.iter().position(|(known, _)| **known == *text) {
+            let rows = cache[position].1.clone();
+            if position + 1 != cache.len() {
+                let hit = cache.remove(position).expect("cached table");
+                cache.push_back(hit);
+            }
+            return rows;
+        }
+        #[cfg(test)]
+        CONTENTS_DECODES.with(|count| count.set(count.get() + 1));
+        let rows: Rc<[Json]> = localization_contents::decode(text.as_bytes()).unwrap_or_default().into();
+        if text.len() <= MAX_TEXT_BYTES {
+            if cache.len() >= MAX_TABLES {
+                cache.pop_front();
+            }
+            cache.push_back((text.into(), rows.clone()));
+        }
+        rows
+    })
 }
 
 fn translator_locale(ctx: &WorldRef, id: &str) -> String {
@@ -2396,7 +2514,7 @@ fn translate_source(lua: &Lua, ctx: &WorldRef, id: &str, locale: &str, source: &
     for table in translator_tables(ctx, id) {
         let mut best = None;
         let mut result = None;
-        for entry in localization_entries(ctx, &table) {
+        for entry in localization_rows(ctx, &table).iter() {
             if entry["Source"].as_str() != Some(source) { continue; }
             let context = entry["Context"].as_str().unwrap_or_default();
             let Some(rank) = locale_data::context_rank(context, path) else { continue };
@@ -2477,11 +2595,11 @@ fn localization_method(lua: &Lua, ctx: &WorldRef, id: &str, kind: &str, args: Mu
             let locale = translator_locale(ctx, id);
             let mut template = None;
             for table in translator_tables(ctx, id) {
-                if let Some(entry) = localization_entries(ctx, &table)
-                    .into_iter()
+                if let Some(entry) = localization_rows(ctx, &table)
+                    .iter()
                     .find(|e| e.get("Key").and_then(Json::as_str) == Some(key.as_str()))
                 {
-                    template = localized_value(ctx, &table, &entry, &locale);
+                    template = localized_value(ctx, &table, entry, &locale);
                     if template.is_some() {
                         break;
                     }
@@ -2521,7 +2639,7 @@ fn localization_method(lua: &Lua, ctx: &WorldRef, id: &str, kind: &str, args: Mu
         ("LocalizationTable", "GetString") => {
             let locale = text_arg(&values, 0, "targetLocaleId")?;
             let key = text_arg(&values, 1, "key")?;
-            let value = localization_entries(ctx, id).iter()
+            let value = localization_rows(ctx, id).iter()
                 .find(|e| e["Key"].as_str() == Some(key.as_str()))
                 .and_then(|entry| localized_value(ctx, id, entry, &locale))
                 .ok_or_else(|| mlua::Error::RuntimeError(format!("Key {key} not found for locale {locale}")))?;

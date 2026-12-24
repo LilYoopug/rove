@@ -609,6 +609,27 @@ pub(super) fn brick_color_twin(class_name: &str, key: &str) -> Option<&'static s
 /// Whether the class has the legacy `Font` enum and `FontSize` beside `FontFace` and
 /// `TextSize` (TextLabel, TextButton, TextBox), which Roblox computes from those two.
 pub(super) fn derives_font(class_name: &str) -> bool {
+    // Asked on every property write; the answer depends on the class alone.
+    type Known = Fast<Box<str>, bool>;
+    thread_local! {
+        static KNOWN: std::cell::RefCell<Known> = std::cell::RefCell::new(Known::default());
+    }
+    if let Some(known) = KNOWN.with(|known| known.borrow().get(class_name).copied()) {
+        return known;
+    }
+    let derives = lineage_derives_font(class_name);
+    KNOWN.with(|known| {
+        let mut known = known.borrow_mut();
+        if known.len() >= 4096 {
+            known.clear();
+        }
+        known.insert(class_name.into(), derives);
+    });
+    derives
+}
+
+/// `derives_font` by a walk of the class lineage.
+pub(super) fn lineage_derives_font(class_name: &str) -> bool {
     static OWNERS: OnceLock<Vec<&'static str>> = OnceLock::new();
     let owners = OWNERS.get_or_init(|| {
         classes()
@@ -628,9 +649,9 @@ pub(super) fn derives_font(class_name: &str) -> bool {
 pub(super) fn method_capability(class_name: &str, key: &str) -> Option<(&'static str, &'static str)> {
     // Checked on every method call; a script calls few distinct methods.
     type Found = Option<(&'static str, &'static str)>;
-    type Memo = std::collections::HashMap<Box<str>, std::collections::HashMap<Box<str>, Found>>;
+    type Memo = Fast<Box<str>, Fast<Box<str>, Found>>;
     thread_local! {
-        static MEMO: std::cell::RefCell<(Memo, usize)> = std::cell::RefCell::new((Memo::new(), 0));
+        static MEMO: std::cell::RefCell<(Memo, usize)> = std::cell::RefCell::new((Memo::default(), 0));
     }
     if let Some(found) = MEMO.with(|memo| {
         memo.borrow().0.get(class_name).and_then(|keys| keys.get(key)).copied()
