@@ -8113,6 +8113,11 @@ pub(super) struct LocalSimulation {
 }
 
 impl LocalSimulation {
+    /// This client's network id, as its character's root carries it.
+    pub(super) fn own_peer(&self) -> Option<u64> {
+        self.own.filter(|own| *own >= 4)
+    }
+
     /// `World::simulates_locally` for `id`, with the character read before.
     pub(super) fn simulates(&self, world: &World, id: &str) -> bool {
         let Some(character) = self.character.as_deref() else {

@@ -3077,15 +3077,49 @@ fn wake_mutated_parts(
     });
 }
 
-/// A live server's part that this client neither owns nor edited: its
-/// owner simulates it and replication moves it here, as on a real client
+/// A live server's part that this client does not own: its owner
+/// simulates it and replication moves it here, as on a real client
 /// (Brookhaven's parked cars and NPCs woke into seconds-long mesh casts).
-fn replicated_elsewhere(ctx: &world::WorldRef, id: &str) -> bool {
+/// An edit here does not make it this client's: a real client keeps a
+/// velocity or CFrame a script writes on such a part (until the next update
+/// replaces it) but never integrates it. On 0.751 another player's root
+/// given 200 studs/s upward, and a server part unanchored here and pushed,
+/// both stayed where they were. Ownership is the assembly's, so a part
+/// welded to one this client owns is its own too (only the root carries
+/// the owner's id). Without this client's own network id (no character
+/// root yet, or a world that carries no owner ids) an edit here still makes
+/// a part local, as before.
+fn replicated_elsewhere<'a>(
+    ctx: &world::WorldRef,
+    graph: &'a joint_graph::Graph,
+    simulation: &world::LocalSimulation,
+    owned_here: &mut HashMap<&'a str, bool, foldhash::fast::RandomState>,
+    id: &'a str,
+) -> bool {
     let w = ctx.borrow();
-    w.nodes.projected(id).is_some()
-        && w.nodes.server_owned(id) == Some(true)
-        && w.nodes.local_revision(id).unwrap_or(0) == 0
-        && !w.simulates_locally(id)
+    if w.nodes.projected(id).is_none()
+        || w.nodes.server_owned(id) != Some(true)
+        || simulation.simulates(&w, id)
+    {
+        return false;
+    }
+    if w.nodes.local_revision(id).unwrap_or(0) == 0 {
+        return true;
+    }
+    if simulation.own_peer().is_none() {
+        return false;
+    }
+    if let Some(&local) = owned_here.get(id) {
+        return !local;
+    }
+    let mut seen = HashSet::default();
+    let mut members = Vec::new();
+    // An incomplete joint leaves the members empty: the part alone decides.
+    let _ = graph.connected_into(id, &mut seen, &mut members);
+    let local = members.iter().any(|member| simulation.simulates(&w, member));
+    owned_here.insert(id, local);
+    owned_here.extend(members.into_iter().map(|member| (member, local)));
+    !local
 }
 
 fn has_velocity(data: &world::NodeData, server_owned: bool) -> bool {
@@ -5318,6 +5352,8 @@ fn run_simulation(
     let mut passive_parts = Vec::<&DynamicPart>::new();
     let mut sparse_terrain_ids = scene.sparse.clone();
     let has_contacts = state_rc.borrow().active_touches.contains_key(world_root_id);
+    let simulation = ctx.borrow().local_simulation();
+    let mut owned_here = HashMap::default();
 
     for part in &scene.dynamic {
         let id = scan.parts[part.index].as_ref();
@@ -5333,7 +5369,9 @@ fn run_simulation(
                 || mech_woken_parts.contains(id)
                 || humanoid_by_root.contains_key(id)
                 || part.moving(ctx, id));
-        if wants_step && !explicit_call && !full_gravity && replicated_elsewhere(ctx, id) {
+        if wants_step && !explicit_call && !full_gravity
+            && replicated_elsewhere(ctx, &graph, &simulation, &mut owned_here, id)
+        {
             passive_parts.push(part);
         } else if wants_step {
             unanchored_candidates.push(id);
@@ -12929,6 +12967,96 @@ mod tests {
         lua.load(r#"
             assert(workspace.remote.Position.Y == 30, "replication moves a part this client does not own: " .. workspace.remote.Position.Y)
             assert(workspace.edited.Position.Y < 29, "a local edit still simulates it: " .. workspace.edited.Position.Y)
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn a_script_write_does_not_make_another_machines_part_this_clients() {
+        use crate::{
+            engine_world_projection::ProjectionContext,
+            engine_world_view::{SharedProjectedWorldView, SharedWorldView},
+        };
+        use rove_client_core::{schema::Schema, world::WorldStore};
+        // The ids a live server gives: 2 the server, 3 another player, this
+        // client's root 129. Only the root of an assembly carries its owner.
+        let part = |id: &str, x: f64, owner: u64, anchored: bool| json!({
+            "id":id,"class_name":"Part","name":id,"parent":"ws",
+            "properties":{
+                "Anchored":anchored,"CanCollide":true,"Size":{"$vector3":[2.0,2.0,2.0]},
+                "CFrame":{"$cframe":{"position":[x,30.0,0.0],"rotation":[1,0,0,0,1,0,0,0,1]}},
+                "AssemblyLinearVelocity":{"$vector3":[0.0,0.0,0.0]},
+                "NetworkOwnerV3":owner
+            }
+        });
+        let mut root = part("HumanoidRootPart", -40., 129, true);
+        root["parent"] = json!("char");
+        let snapshot = json!({
+            "version": 1, "sequence": 1, "local_player": "player",
+            "services": {"Workspace": "ws", "RunService": "run", "Players": "players"},
+            "nodes": [
+                {"id":"game","class_name":"DataModel","name":"game","parent":null,"properties":{}},
+                {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game","properties":{"Gravity":196.2}},
+                {"id":"run","class_name":"RunService","name":"RunService","parent":"game","properties":{}},
+                {"id":"players","class_name":"Players","name":"Players","parent":"game","properties":{}},
+                {"id":"player","class_name":"Player","name":"Me","parent":"players","properties":{"Character":{"$ref":"char"}}},
+                {"id":"char","class_name":"Model","name":"Me","parent":"ws","properties":{}},
+                root,
+                part("server", 0., 2, false), part("theirs", 10., 3, false),
+                part("unanchored", 20., 2, true), part("untouched", 30., 2, false),
+                part("mine", 40., 129, false),
+                part("ownRoot", 50., 129, false), part("carried", 52., 2, false),
+                {"id":"weld","class_name":"WeldConstraint","name":"WeldConstraint","parent":"ws",
+                    "properties":{"Part0":{"$ref":"ownRoot"},"Part1":{"$ref":"carried"},"Enabled":true}}
+            ]
+        });
+        let store = WorldStore::from_snapshot(&snapshot).unwrap();
+        let schema = Schema {
+            version: 3, flags: 0, enums: vec![], classes: vec![], properties: vec![], events: vec![],
+            strings: vec![], names: vec![], lr_types: vec![], parent_property_id: 0, decoded_bytes: 0,
+        };
+        let view: SharedProjectedWorldView = SharedWorldView::projected(
+            store.view(), ProjectionContext::new(&schema, HashMap::new()).unwrap());
+        let lua = Lua::new();
+        let sched = Rc::new(RefCell::new(scheduler::Scheduler::new()));
+        scheduler::install(&lua, &sched).unwrap();
+        let ctx = Rc::new(RefCell::new(world::World::from_snapshot(&json!({
+            "version": 1, "sequence": 1, "local_player": "player",
+            "services": {"Workspace": "ws", "RunService": "run", "Players": "players"},
+            "nodes": []
+        }), Some(&view)).unwrap()));
+        crate::rust_host::install_bindings(&lua, &ctx).unwrap();
+        frame_phases::install_world(&ctx);
+        assert_eq!(ctx.borrow().local_simulation().own_peer(), Some(129));
+        lua.load(r#"
+            workspace.server.AssemblyLinearVelocity = Vector3.new(0, 200, 0)
+            workspace.theirs.CFrame = workspace.theirs.CFrame + Vector3.new(0, 25, 0)
+            workspace.unanchored.Anchored = false
+            workspace.unanchored.AssemblyLinearVelocity = Vector3.new(0, 100, 0)
+            workspace.mine.AssemblyLinearVelocity = Vector3.new(0, -5, 0)
+            workspace.carried.AssemblyLinearVelocity = Vector3.new(0, -5, 0)
+        "#).exec().unwrap();
+        pump_frames(&lua, &ctx, &sched, 1, 1./60.);
+        // Any wake (a contact, a sleeping stack, a rewired joint) stands in here.
+        for id in ["server", "theirs", "unanchored", "untouched"] {
+            super::wake_released(&lua, &ctx, id);
+        }
+        pump_frames(&lua, &ctx, &sched, 30, 1./60.);
+        lua.load(r#"
+            local function at(name, y)
+                local p = workspace[name].Position
+                assert(p.Y == y, name .. " was integrated here: " .. tostring(p))
+            end
+            at("server", 30)
+            assert(workspace.server.AssemblyLinearVelocity == Vector3.new(0, 200, 0),
+                "the written velocity reads back: " .. tostring(workspace.server.AssemblyLinearVelocity))
+            at("theirs", 55)
+            at("unanchored", 30)
+            assert(not workspace.unanchored.Anchored)
+            at("untouched", 30)
+            assert(workspace.mine.Position.Y < 29, "this client's own part: " .. workspace.mine.Position.Y)
+            assert(workspace.ownRoot.Position.Y < 29, "the assembly this client owns: " .. workspace.ownRoot.Position.Y)
+            assert(math.abs(workspace.carried.Position.Y - workspace.ownRoot.Position.Y) < 1e-6,
+                "its welded part goes with it: " .. workspace.carried.Position.Y)
         "#).exec().unwrap();
     }
 
