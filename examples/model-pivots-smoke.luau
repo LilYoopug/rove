@@ -26,6 +26,8 @@ clone:Destroy()
 local empty=Instance.new("Model",m)
 empty:PivotTo(CFrame.new(1,2,3))
 check(empty:GetExtentsSize()==Vector3.zero and empty:GetPivot().Position==Vector3.new(1,2,3),"empty model")
-check(not pcall(function() m:PivotTo(CFrame.new(0/0,0,0)) end),"finite transforms")
+-- A NaN pivot raises nothing; the model's parts fall to (0, -1000000, 0).
+m:PivotTo(CFrame.new(0/0,0,0))
+check(a.Position==Vector3.new(0,-1e6,0) and b.Position==Vector3.new(0,-1e6,0),"bad transforms fall")
 m:Destroy()
 return {passed=passed,backend="rust model pivots",live_game_session=false}

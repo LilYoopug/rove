@@ -504,8 +504,6 @@ for i,bad in {
  function()workspace:BulkMoveTo({a,folder},{target,target})end,
  function()workspace:BulkMoveTo({a,dead},{target,target})end,
  function()workspace:BulkMoveTo({a,b},{target,Vector3.zero})end,
- function()workspace:BulkMoveTo({a,b},{target,CFrame.new(math.huge,0,0)})end,
- function()workspace:BulkMoveTo({a,b},{target,CFrame.new(0,0,0,0/0,0,0,0,1,0,0,0,1)})end,
  function()workspace:BulkMoveTo({a,b},{target})end,
  function()workspace:BulkMoveTo({a},{target,target})end,
  function()workspace:BulkMoveTo({[1]=a,[3]=b},{target,target,target})end,
@@ -518,6 +516,14 @@ for i,bad in {
  function()workspace.BulkMoveTo(a,{a},{target})end,
  function()workspace:BulkMoveTo({a})end,
 } do assert(not pcall(bad), "invalid batch "..i);frame(a.CFrame,oldA);frame(b.CFrame,oldB)end
+-- A bad frame is no error: the loose part it names falls to (0, -1000000, 0)
+-- and the rest of the batch moves (real 0.751 client, 24 Dec 2026, probes
+-- nan4-nan6).
+for _,bad in {CFrame.new(math.huge,0,0),CFrame.new(0,0,0,0/0,0,0,0,1,0,0,0,1)} do
+ workspace:BulkMoveTo({a,b},{target,bad});frame(a.CFrame,target)
+ assert(b.CFrame==CFrame.new(0,-1e6,0),tostring(b.CFrame))
+ a.CFrame,b.CFrame=oldA,oldB
+end
 -- Reflected methods cast enum values and names, and ignore extra arguments.
 workspace:BulkMoveTo({a},{target},0);frame(a.CFrame,target)
 workspace:BulkMoveTo({a},{oldA},"FireAllEvents");frame(a.CFrame,oldA)

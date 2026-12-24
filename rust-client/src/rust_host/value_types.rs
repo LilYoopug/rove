@@ -12,7 +12,6 @@ use serde_json::{json, Value as Json};
 use super::arg_cast::component;
 use super::values::{self, Codec};
 
-const MAX_COMPONENT: f64 = 1.0e9;
 
 #[cfg(test)]
 #[path = "value_types_tests.rs"]
@@ -102,20 +101,6 @@ fn number(value: &Value) -> Result<f64> {
     }
 }
 /// Roblox stores a UDim's scale as a 32-bit float.
-fn checked_udim(scale: impl Into<f64>, offset: f64) -> Result<UDim> {
-    let scale: f64 = scale.into();
-    if !scale.is_finite()
-        || scale.abs() > MAX_COMPONENT
-        || !offset.is_finite()
-        || offset.abs() > i32::MAX as f64
-    {
-        return Err(err("UDim components are out of range"));
-    }
-    Ok(UDim {
-        scale: scale as f32,
-        offset: offset.trunc() as i32,
-    })
-}
 /// A UDim from constructor components: a float scale and a 32-bit offset
 /// truncated the way Roblox does (NaN or out of range is -2147483648).
 fn udim_from(scale: f64, offset: f64) -> UDim {
@@ -134,6 +119,19 @@ fn checked_float(value: f64, label: &str) -> Result<f32> {
     }
     Ok(out)
 }
+/// A stored float32 component: NaN and infinities are kept (tagged in JSON),
+/// as a real 0.751 client keeps what a script or the server writes.
+fn stored_float(value: &Json, label: &str) -> Result<f32> {
+    values::json_number(value)
+        .map(|n| n as f32)
+        .map_err(|_| err(format!("invalid {label}")))
+}
+fn float_json(v: f32) -> Json {
+    values::json_number_tagged(v as f64)
+}
+fn floats_json<const N: usize>(v: [f32; N]) -> Json {
+    Json::Array(v.into_iter().map(float_json).collect())
+}
 // Decoders are separate from the public constructors and intentionally bypass
 // globals, protecting network snapshots from script monkey-patching.
 fn decode_udim_value(value: &Json) -> Result<UDim> {
@@ -141,10 +139,13 @@ fn decode_udim_value(value: &Json) -> Result<UDim> {
         .as_array()
         .filter(|a| a.len() == 2)
         .ok_or_else(|| err("invalid $udim payload"))?;
-    checked_udim(
-        a[0].as_f64().ok_or_else(|| err("invalid UDim scale"))?,
-        a[1].as_f64().ok_or_else(|| err("invalid UDim offset"))?,
-    )
+    // The scale is a float32 and keeps NaN, infinities and huge values, as
+    // a real 0.751 client keeps what a script or the server writes (24 Dec
+    // 2026, probe nan6: a Frame's Size of UDim2.new(0/0, 0, math.huge, 0)
+    // reads back {NAN, 0}, {INF, 0}). Non-finite scales are stored tagged.
+    let scale = super::values::json_number(&a[0]).map_err(|_| err("invalid UDim scale"))?;
+    let offset = a[1].as_f64().ok_or_else(|| err("invalid UDim offset"))?;
+    Ok(udim_from(scale, offset))
 }
 fn tagged_payload<'a>(value: &'a Json, key: &str) -> Result<&'a Json> {
     value
@@ -410,6 +411,9 @@ impl UserData for Rect {
     }
 }
 
+fn udim_scale_json(scale: f32) -> Json {
+    super::values::json_number_tagged(scale as f64)
+}
 fn decode_udim(lua: &Lua, value: &Json) -> Result<Value> {
     Ok(Value::UserData(lua.create_userdata(decode_udim_value(
         tagged_payload(value, "$udim")?,
@@ -419,7 +423,7 @@ fn encode_udim(ud: &AnyUserData) -> Result<Option<Json>> {
     let Ok(v) = ud.borrow::<UDim>() else {
         return Ok(None);
     };
-    Ok(Some(json!({"$udim":[v.scale,v.offset]})))
+    Ok(Some(json!({"$udim":[udim_scale_json(v.scale),v.offset]})))
 }
 fn decode_udim2(lua: &Lua, value: &Json) -> Result<Value> {
     let a = tagged_payload(value, "$udim2")?
@@ -440,7 +444,7 @@ fn encode_udim2(ud: &AnyUserData) -> Result<Option<Json>> {
         return Ok(None);
     };
     Ok(Some(
-        json!({"$udim2":[{"$udim":[v.x.scale,v.x.offset]},{"$udim":[v.y.scale,v.y.offset]}]}),
+        json!({"$udim2":[{"$udim":[udim_scale_json(v.x.scale),v.x.offset]},{"$udim":[udim_scale_json(v.y.scale),v.y.offset]}]}),
     ))
 }
 fn decode_range(lua: &Lua, value: &Json) -> Result<Value> {
@@ -448,16 +452,16 @@ fn decode_range(lua: &Lua, value: &Json) -> Result<Value> {
         .as_array()
         .filter(|a| a.len() == 2)
         .ok_or_else(|| err("invalid $number_range payload"))?;
-    let min = checked_float(
-        a[0].as_f64()
-            .ok_or_else(|| err("invalid NumberRange minimum"))?,
-        "NumberRange minimum",
-    )?;
-    let max = checked_float(
-        a[1].as_f64()
-            .ok_or_else(|| err("invalid NumberRange maximum"))?,
-        "NumberRange maximum",
-    )?;
+    // Float32 ends that keep NaN and infinities, as a real 0.751 client keeps
+    // them (24 Dec 2026, probe nan7: a ParticleEmitter's Speed of
+    // NumberRange.new(0, math.huge) reads back 0 inf). They are stored tagged.
+    let end = |v: &Json, label: &str| -> Result<f32> {
+        super::values::json_number(v)
+            .map(|n| n as f32)
+            .map_err(|_| err(format!("invalid NumberRange {label}")))
+    };
+    let min = end(&a[0], "minimum")?;
+    let max = end(&a[1], "maximum")?;
     if min > max {
         return Err(err("NumberRange minimum must not exceed maximum"));
     }
@@ -469,7 +473,10 @@ fn encode_range(ud: &AnyUserData) -> Result<Option<Json>> {
     let Ok(v) = ud.borrow::<NumberRange>() else {
         return Ok(None);
     };
-    Ok(Some(json!({"$number_range":[v.min,v.max]})))
+    Ok(Some(json!({"$number_range":[
+        super::values::json_number_tagged(v.min as f64),
+        super::values::json_number_tagged(v.max as f64)
+    ]})))
 }
 fn decode_rect(lua: &Lua, value: &Json) -> Result<Value> {
     let a = tagged_payload(value, "$rect")?
@@ -482,16 +489,7 @@ fn decode_rect(lua: &Lua, value: &Json) -> Result<Value> {
             .and_then(Json::as_array)
             .filter(|a| a.len() == 2)
             .ok_or_else(|| err("invalid Rect vector"))?;
-        Ok((
-            checked_float(
-                a[0].as_f64().ok_or_else(|| err("invalid Rect x"))?,
-                "Rect x",
-            )?,
-            checked_float(
-                a[1].as_f64().ok_or_else(|| err("invalid Rect y"))?,
-                "Rect y",
-            )?,
-        ))
+        Ok((stored_float(&a[0], "Rect x")?, stored_float(&a[1], "Rect y")?))
     };
     let (ax, ay) = xy(&a[0])?;
     let (bx, by) = xy(&a[1])?;
@@ -507,7 +505,7 @@ fn encode_rect(ud: &AnyUserData) -> Result<Option<Json>> {
         return Ok(None);
     };
     Ok(Some(
-        json!({"$rect":[{"$vector2":[v.min_x,v.min_y]},{"$vector2":[v.max_x,v.max_y]}]}),
+        json!({"$rect":[{"$vector2":floats_json([v.min_x,v.min_y])},{"$vector2":floats_json([v.max_x,v.max_y])}]}),
     ))
 }
 
@@ -522,18 +520,9 @@ fn decode_fallback_region3(lua: &Lua, value: &Json) -> Result<Value> {
             .filter(|x| x.len() == 3)
             .ok_or_else(|| err("invalid Region3 vector"))?;
         Ok([
-            checked_float(
-                v[0].as_f64().ok_or_else(|| err("number expected"))?,
-                "component",
-            )?,
-            checked_float(
-                v[1].as_f64().ok_or_else(|| err("number expected"))?,
-                "component",
-            )?,
-            checked_float(
-                v[2].as_f64().ok_or_else(|| err("number expected"))?,
-                "component",
-            )?,
+            stored_float(&v[0], "Region3 component")?,
+            stored_float(&v[1], "Region3 component")?,
+            stored_float(&v[2], "Region3 component")?,
         ])
     };
     Ok(Value::UserData(lua.create_userdata(FallbackRegion3 {
@@ -545,7 +534,7 @@ fn encode_fallback_region3(ud: &AnyUserData) -> Result<Option<Json>> {
     let Ok(v) = ud.borrow::<FallbackRegion3>() else {
         return Ok(None);
     };
-    Ok(Some(json!({"$region3":[v.min,v.max]})))
+    Ok(Some(json!({"$region3":[floats_json(v.min),floats_json(v.max)]})))
 }
 fn decode_fallback_ray(lua: &Lua, value: &Json) -> Result<Value> {
     let a = tagged_payload(value, "$ray")?
@@ -558,18 +547,9 @@ fn decode_fallback_ray(lua: &Lua, value: &Json) -> Result<Value> {
             .filter(|x| x.len() == 3)
             .ok_or_else(|| err("invalid Ray vector"))?;
         Ok([
-            checked_float(
-                v[0].as_f64().ok_or_else(|| err("number expected"))?,
-                "component",
-            )?,
-            checked_float(
-                v[1].as_f64().ok_or_else(|| err("number expected"))?,
-                "component",
-            )?,
-            checked_float(
-                v[2].as_f64().ok_or_else(|| err("number expected"))?,
-                "component",
-            )?,
+            stored_float(&v[0], "Ray component")?,
+            stored_float(&v[1], "Ray component")?,
+            stored_float(&v[2], "Ray component")?,
         ])
     };
     Ok(Value::UserData(lua.create_userdata(
@@ -583,7 +563,7 @@ fn encode_fallback_ray(ud: &AnyUserData) -> Result<Option<Json>> {
     let Ok(v) = ud.borrow::<super::misc_values::Ray>() else {
         return Ok(None);
     };
-    Ok(Some(json!({"$ray":[v.origin,v.direction]})))
+    Ok(Some(json!({"$ray":[floats_json(v.origin),floats_json(v.direction)]})))
 }
 
 fn make_ctor(

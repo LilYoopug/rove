@@ -1333,8 +1333,11 @@ fn debris_supports_local_creation_nil_noop_positive_lifetimes_and_bounds() {
         assert(not pcall(function() debris:AddItem(true) end))
         assert(not pcall(function() debris:AddItem(foreign_part, 1) end))
         assert(not pcall(function() debris:AddItem(nil, "bad") end))
-        assert(not pcall(function() debris:AddItem(nil, 0/0) end))
-        assert(not pcall(function() debris:AddItem(nil, math.huge) end))
+        -- A NaN or infinite lifetime is no error (real 0.751 client, 24 Dec
+        -- 2026, probe nan7: AddItem(folder, 0/0) raises nothing and the
+        -- folder stays).
+        assert(pcall(function() debris:AddItem(nil, 0/0) end))
+        assert(pcall(function() debris:AddItem(nil, math.huge) end))
         assert(pcall(function() debris:AddItem(nil, 1, 2) end)) -- checked: a no-op
 
         default_item = Instance.new("Part", game)

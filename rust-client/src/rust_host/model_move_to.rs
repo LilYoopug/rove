@@ -673,9 +673,15 @@ fn move_to(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Resul
     if args.len() != 1 || !model(ctx, id) {
         return Err(err("Model:MoveTo expects one Vector3"));
     }
-    let position = vector(&args[0], "Model:MoveTo")?;
+    // Any float32 point (3e6 is taken: real 0.751 client, 24 Dec 2026,
+    // probe nan4); a NaN or infinite one drops the model's assemblies.
+    let position = raw_vector(&args[0], "Model:MoveTo")?;
     // Roblox (checked): MoveTo on a destroyed model does nothing.
     if !ctx.borrow().nodes.is_live(id) && ctx.borrow().nodes.contains_key(id) {
+        return Ok(MultiValue::new());
+    }
+    if position.iter().any(|v| !v.is_finite()) {
+        fall_model(lua, ctx, id)?;
         return Ok(MultiValue::new());
     }
     let ids = descendants(ctx, id)?;

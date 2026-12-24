@@ -45,6 +45,17 @@ fn non_finite_cframe(key: &str, value: &Json) -> bool {
     })
 }
 
+/// A full CFrame whose numbers are all plain or tagged (`$number`), the
+/// form a deliberately stored NaN frame takes.
+fn raw_numbers(value: &Json) -> bool {
+    let Some(cf) = value.get("$cframe") else { return false };
+    [("position", 3), ("rotation", 9)].iter().all(|(name, count)| {
+        cf.get(*name).and_then(Json::as_array).is_some_and(|v| {
+            v.len() == *count && v.iter().all(|n| crate::rust_host::values::json_number(n).is_ok())
+        })
+    })
+}
+
 pub(super) fn pose_matches(node: &Node, key: &str, value: &Json) -> bool {
     node.local_overrides.pose_matches(key, value).unwrap_or_else(|| {
         node_property(node, key).is_some_and(|old| super::super::property_events::property_equal(key, &old, value))
@@ -103,15 +114,24 @@ fn commit_pose(
     // just goes nowhere useful; Arsenal's viewmodel does this every frame).
     // Such a field can't be represented here, so it's left out of the batch
     // and the rest of the batch still applies.
+    // An Attachment is the exception: it keeps a NaN frame as written, and
+    // attachment_transforms sends one with its numbers tagged.
+    let kept_raw = |id: &str, key: &str, value: &Json| {
+        key == "CFrame"
+            && raw_numbers(value)
+            && super::is_a(ctx, id, "Attachment")
+    };
     let mut filtered: Vec<PoseWrite>;
-    let writes = if writes.iter().any(|w| w.fields.iter().any(|(k, v)| non_finite_cframe(k, v))) {
+    let writes = if writes.iter().any(|w| {
+        w.fields.iter().any(|(k, v)| non_finite_cframe(k, v) && !kept_raw(&w.id, k, v))
+    }) {
         filtered = writes
             .iter()
             .filter_map(|w| {
                 let fields: JsonMap<String, Json> = w
                     .fields
                     .iter()
-                    .filter(|(k, v)| !non_finite_cframe(k, v))
+                    .filter(|(k, v)| !non_finite_cframe(k, v) || kept_raw(&w.id, k, v))
                     .map(|(k, v)| (k.clone(), v.clone()))
                     .collect();
                 (!fields.is_empty()).then(|| PoseWrite { id: w.id.clone(), fields })
@@ -264,9 +284,11 @@ fn commit_pose(
                     .and_then(Json::as_array)
                     .is_none_or(|v| {
                         v.len() != 3
-                            || v.iter().any(|n| {
-                                n.as_f64()
-                                    .is_none_or(|f| !f.is_finite() || f.abs() > f32::MAX as f64)
+                            || v.iter().any(|n| match n.as_f64() {
+                                Some(f) => !f.is_finite() || f.abs() > f32::MAX as f64,
+                                // An Attachment keeps NaN and infinities as
+                                // written, tagged (attachment_transforms).
+                                None => !(attachment && crate::rust_host::values::json_number(n).is_ok()),
                             })
                     })
                 {

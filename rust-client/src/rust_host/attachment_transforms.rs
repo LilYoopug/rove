@@ -406,10 +406,19 @@ fn compose_received(property: impl Fn(&str) -> Option<Json>, revision: impl Fn(&
 
 fn attachment_components(node: &world::Node) -> mlua::Result<Json> {
     if let Some(raw) = node.local_overrides.get("CFrame") {
-        validate_frame(raw)?;
+        if !raw_non_finite(raw) {
+            validate_frame(raw)?;
+        }
+        return Ok(raw.clone());
+    }
+    // A frame stored raw with NaN (store_non_finite) is the whole pose.
+    if let Some(raw) = node.properties.get("CFrame").filter(|raw| raw_non_finite(raw)) {
         return Ok(raw.clone());
     }
     received_frame(node)
+}
+fn raw_non_finite(raw: &Json) -> bool {
+    raw_cframe(raw).is_some_and(|cf| !finite_f32_frame(&cf))
 }
 
 pub(crate) fn attachment_frame(node: &world::Node) -> mlua::Result<Json> {
@@ -709,6 +718,11 @@ pub(super) fn value(ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Json> {
     if key == "Transform" && world::is_a(ctx, id, "Bone") {
         return world::get_property(ctx, id, key);
     }
+    if let Some(local) = stored_non_finite(ctx, id) {
+        if let Some(v) = non_finite_read(ctx, id, key, &local)? {
+            return Ok(v);
+        }
+    }
     let raw = if rotation_property(key) {
         let mut raw = components(ctx, id)?;
         rotation_workspace(&mut raw)?;
@@ -850,9 +864,175 @@ fn set_json(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, input: &Json) -> mlu
     )?;
     world::pose_events(lua, ctx, changes)
 }
+// An Attachment keeps what a script writes even when it holds NaN or an
+// infinity, which `Frame` refuses, and reads back the NaN it implies (real
+// 0.751 client, 24 Dec 2026, probes nan2-nan6): Position = (0/0, 1, 2) reads
+// nan, 1, 2 and WorldCFrame NAN, NAN, NAN; Orientation = (0/0, 0, 0) makes
+// every rotation entry NaN and reads -90, nan, 0; Axis = (0/0, 0, 0) keeps
+// that X column and makes the others NaN; WorldPosition = (0/0, 0, 0) reads
+// nan, nan, nan locally and in the world. Such a frame is kept raw.
+fn stored_non_finite(ctx: &WorldRef, id: &str) -> Option<CFrameValue> {
+    let cf = raw_cframe(&world::get_property(ctx, id, "CFrame").ok()?)?;
+    (!finite_f32_frame(&cf)).then_some(cf)
+}
+fn current_local(ctx: &WorldRef, id: &str) -> CFrameValue {
+    if let Some(cf) = stored_non_finite(ctx, id) {
+        return cf;
+    }
+    let raw = components(ctx, id).ok();
+    raw.as_ref()
+        .and_then(|raw| Frame::decode(raw).ok().map(Frame::value).or_else(|| {
+            position(raw).ok().map(|p| CFrameValue::new(p, IDENTITY_ROTATION))
+        }))
+        .unwrap_or_else(|| CFrameValue::new([0.; 3], IDENTITY_ROTATION))
+}
+fn column(r: [f64; 9], i: usize) -> [f64; 3] {
+    [r[i], r[i + 3], r[i + 6]]
+}
+fn rotate_raw(r: [f64; 9], v: [f64; 3]) -> [f64; 3] {
+    std::array::from_fn(|i| (0..3).map(|j| r[i * 3 + j] * v[j]).sum())
+}
+fn transpose(r: [f64; 9]) -> [f64; 9] {
+    [r[0], r[3], r[6], r[1], r[4], r[7], r[2], r[5], r[8]]
+}
+/// A unit vector, or the vector itself when it has no finite nonzero length.
+fn unit_or_raw(v: [f64; 3]) -> [f64; 3] {
+    let length = dot(v, v).sqrt();
+    if length.is_finite() && length > 0. { v.map(|x| x / length) } else { v }
+}
+/// A basis whose X (primary) or Y axis is `axis`, the other axis kept as far
+/// as it is perpendicular, without any finite check.
+fn raw_axis_basis(r: [f64; 9], axis: [f64; 3], primary: bool) -> [f64; 9] {
+    let a = unit_or_raw(axis);
+    let other = column(r, usize::from(primary));
+    let along = dot(a, other);
+    let other = unit_or_raw(std::array::from_fn(|i| other[i] - along * a[i]));
+    let (x, y) = if primary { (a, other) } else { (other, a) };
+    let z = unit_or_raw(cross(x, y));
+    [x[0], y[0], z[0], x[1], y[1], z[1], x[2], y[2], z[2]]
+}
+/// Orientation (YXZ) or Rotation (XYZ) in degrees; a NaN matrix goes through
+/// Roblox's branches (Orientation reads -90, nan, 0).
+fn raw_angles(r: [f64; 9], yxz: bool) -> [f64; 3] {
+    if r.iter().all(|v| v.is_finite()) {
+        return euler_angles(r, yxz).map(|v| v + 0.);
+    }
+    let (x, y, z) = crate::rust_host::cframe::ordered_euler_xyz(r, if yxz { 3 } else { 0 });
+    [x, y, z].map(|v| v.to_degrees() + 0.)
+}
+fn raw_euler_rotation(degrees: [f64; 3], yxz: bool) -> [f64; 9] {
+    let [x, y, z] = degrees.map(f64::to_radians);
+    let (sx, cx) = x.sin_cos();
+    let (sy, cy) = y.sin_cos();
+    let (sz, cz) = z.sin_cos();
+    let rx = CFrameValue::new([0.; 3], [1., 0., 0., 0., cx, -sx, 0., sx, cx]);
+    let ry = CFrameValue::new([0.; 3], [cy, 0., sy, 0., 1., 0., -sy, 0., cy]);
+    let rz = CFrameValue::new([0.; 3], [cz, -sz, 0., sz, cz, 0., 0., 0., 1.]);
+    if yxz {
+        raw_mul(&raw_mul(&ry, &rx), &rz).rotation
+    } else {
+        raw_mul(&raw_mul(&rx, &ry), &rz).rotation
+    }
+}
+/// The local frame a write with NaN or infinite numbers leaves, or None for
+/// a finite write (the ordinary path handles it).
+fn non_finite_write(ctx: &WorldRef, id: &str, key: &str, input: &Value) -> mlua::Result<Option<CFrameValue>> {
+    if generator(ctx, id) || !attachment(ctx, id) || TRANSFORMED.contains(&key)
+        || matches!(key, "Transform" | "WorldRotation")
+    {
+        return Ok(None);
+    }
+    if matches!(key, "CFrame" | "WorldCFrame") {
+        let Value::UserData(data) = input else { return Ok(None) };
+        let Ok(cf) = crate::rust_host::cframe::userdata_value(data) else { return Ok(None) };
+        if !cf.rotation_known || finite_f32_frame(&cf) {
+            return Ok(None);
+        }
+        require_attachment(ctx, id)?;
+        if key == "CFrame" {
+            return Ok(Some(cf));
+        }
+        let parent = property_parent(ctx, id, "CFrame")?;
+        return Ok(Some(raw_mul(&parent.inv().value(), &cf)));
+    }
+    let Value::Vector(v) = input else { return Ok(None) };
+    let v = [v.x() as f64, v.y() as f64, v.z() as f64];
+    // A finite write to an attachment already holding NaN is applied raw
+    // too: the ordinary path refuses the frame it starts from.
+    if v.iter().all(|x| (*x as f32).is_finite()) && stored_non_finite(ctx, id).is_none() {
+        return Ok(None);
+    }
+    require_attachment(ctx, id)?;
+    let mut local = current_local(ctx, id);
+    let world_rotation = |key: &str| -> mlua::Result<[f64; 9]> {
+        Ok(property_parent(ctx, id, key)?.value().rotation)
+    };
+    match key {
+        "Position" => local.position = v,
+        "WorldPosition" => {
+            let parent = property_parent(ctx, id, "Position")?.value();
+            let offset = std::array::from_fn(|i| v[i] - parent.position[i]);
+            local.position = rotate_raw(transpose(parent.rotation), offset);
+        }
+        "Orientation" | "Rotation" => local.rotation = raw_euler_rotation(v, key == "Orientation"),
+        "WorldOrientation" => {
+            let parent = transpose(world_rotation(key)?);
+            let world = CFrameValue::new([0.; 3], raw_euler_rotation(v, true));
+            local.rotation = raw_mul(&CFrameValue::new([0.; 3], parent), &world).rotation;
+        }
+        "Axis" | "SecondaryAxis" => local.rotation = raw_axis_basis(local.rotation, v, key == "Axis"),
+        "WorldAxis" | "WorldSecondaryAxis" => {
+            let axis = rotate_raw(transpose(world_rotation(key)?), v);
+            local.rotation = raw_axis_basis(local.rotation, axis, key == "WorldAxis");
+        }
+        _ => return Ok(None),
+    }
+    Ok(Some(local))
+}
+fn local_json(local: &CFrameValue, key: &str) -> Option<Json> {
+    let vector = |v: [f64; 3]| json!({"$vector3": v.map(values::json_number_tagged)});
+    let r = local.rotation;
+    Some(match key {
+        "CFrame" => raw_frame_json(local),
+        "Position" => vector(local.position),
+        "Axis" => vector(column(r, 0)),
+        "SecondaryAxis" => vector(column(r, 1)),
+        "Orientation" => vector(raw_angles(r, true)),
+        "Rotation" => vector(raw_angles(r, false)),
+        _ => return None,
+    })
+}
+fn non_finite_read(ctx: &WorldRef, id: &str, key: &str, local: &CFrameValue) -> mlua::Result<Option<Json>> {
+    if LOCAL.contains(&key) {
+        return Ok(local_json(local, key));
+    }
+    let Some(local_key) = key.strip_prefix("World").filter(|_| WORLD.contains(&key)) else {
+        return Ok(None);
+    };
+    let parent = property_parent(ctx, id, key)?.value();
+    Ok(local_json(&raw_mul(&parent, local), local_key))
+}
+fn store_non_finite(lua: &Lua, ctx: &WorldRef, id: &str, local: CFrameValue) -> mlua::Result<()> {
+    let fields = LOCAL
+        .iter()
+        .filter_map(|key| Some(((*key).to_owned(), local_json(&local, key)?)))
+        .collect::<Map<String, Json>>();
+    let changes = world::apply_pose_command(
+        ctx,
+        [world::PoseWrite { id: id.into(), fields }],
+        false,
+        None,
+    )?;
+    world::pose_events(lua, ctx, changes)
+}
+
 fn setter(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, input: Value) -> mlua::Result<bool> {
     if !transform_property(ctx, id, key) {
         return Ok(false);
+    }
+    if let Some(local) = non_finite_write(ctx, id, key, &input)? {
+        store_non_finite(lua, ctx, id, local)?;
+        return Ok(true);
     }
     if matches!(key, "CFrame" | "WorldCFrame" | "Transform") {
         Frame::from_cf(&cframe_arg(&input)?)?;

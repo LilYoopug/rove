@@ -258,7 +258,11 @@ fn parent_scale_checks_nested_bounds_and_composed_primary_pivots() {
 fn invalid_arguments_and_overflow_are_atomic() {
     run(r#"
  m.WorldPivot=CFrame.new();local a=part();local cf,sz=a.CFrame,a.Size
- for _,v in {0,-1,math.huge,0/0,"bad",{},false} do assert(not pcall(function() m:ScaleTo(v) end)) end
+ for _,v in {0,-1,"bad",{},false} do assert(not pcall(function() m:ScaleTo(v) end)) end
+ -- A NaN or infinite scale is ignored without error (real 0.751 client, 24
+ -- Dec 2026, probe nan6).
+ for _,v in {math.huge,0/0} do m:ScaleTo(v) end
+ assert(m:GetScale()==1 and a.Size==sz and a.CFrame==cf)
  assert(not pcall(function() m:ScaleTo() end))
  m:ScaleTo("2",3);assert(m:GetScale(2)==2 and a.Size==sz*2);m:ScaleTo(1)
  assert(not pcall(function() return m.Scale end));assert(not pcall(function() m.Scale=2 end))

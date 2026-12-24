@@ -432,12 +432,22 @@ fn invalid_transforms_receivers_and_external_primaries_do_not_mutate() {
     local p=part(nil,CFrame.new(10,0,0));local before=p.CFrame
     for _,call in {
         function() m:PivotTo(Vector3.zero) end,
-        function() m:PivotTo(CFrame.new(0/0,0,0)) end,
         function() m.WorldPivot=Vector3.zero end,
-        function() p.PivotOffset=CFrame.new(math.huge,0,0) end,
         function() m:GetPrimaryPartCFrame() end,
     } do assert(not pcall(call));same(p.CFrame,before) end
+    -- A NaN or infinite PivotOffset is kept as written (real 0.751 client, 24
+    -- Dec 2026, probe nan3: PivotOffset = CFrame.new(0/0, 0, 0) reads back
+    -- NAN, 0, 0 and GetPivot NAN, NAN, NAN) and moves nothing.
+    p.PivotOffset=CFrame.new(math.huge,0,0);same(p.CFrame,before);p.PivotOffset=CFrame.new()
     same(m:GetPivot(1),m:GetPivot());same(p.CFrame,before)
+    -- A NaN pivot is no error: the model's part falls to (0, -1000000, 0)
+    -- (real 0.751 client, 24 Dec 2026, probes nan2 and nan5).
+    -- The bad target is kept as the WorldPivot, and a PivotTo through that
+    -- drops the parts again (probe nan6, Q13), so the pivot is put back.
+    local pivot0=m.WorldPivot
+    m:PivotTo(CFrame.new(0/0,0,0));same(p.CFrame,CFrame.new(0,-1e6,0));p.CFrame=before
+    assert(tostring(m.WorldPivot)=="NAN, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1",tostring(m.WorldPivot))
+    m:PivotTo(before);same(p.CFrame,CFrame.new(0,-1e6,0));p.CFrame=before;m.WorldPivot=pivot0
     -- Roblox accepts a scaled rotation (checked on a live server, 2 Dec 2026).
     assert(pcall(function() m:PivotTo(CFrame.new(0,0,0,2,0,0,0,1,0,0,0,1)) end));m:PivotTo(before)
     local outside=part(workspace,CFrame.new(90,0,0));m.PrimaryPart=outside

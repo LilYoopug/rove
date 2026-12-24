@@ -712,6 +712,9 @@ pub(super) fn frame(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<CFrameV
     validate_frame(&cf)?;
     Ok(cf)
 }
+fn has_non_finite(cf: &CFrameValue) -> bool {
+    cf.position.iter().chain(&cf.rotation).any(|v| !(*v as f32).is_finite())
+}
 fn validate_frame(cf: &CFrameValue) -> mlua::Result<()> {
     if !cf.rotation_known
         || cf
@@ -1188,7 +1191,9 @@ fn focus_frame(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<CFrameValue>
                 return Err(error("Camera.Focus requires a CFrame"));
             };
             let cf = super::cframe::userdata_value(&ud)?;
-            validate_frame(&cf)?;
+            if !has_non_finite(&cf) {
+                validate_frame(&cf)?;
+            }
             Ok(cf)
         }
         _ => Ok(CFrameValue::new([0., 0., -20.], IDENTITY_ROT)),
@@ -2591,7 +2596,13 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
             let Value::UserData(data) = &value else {
                 return Err(error("Camera.Focus requires a CFrame"));
             };
-            validate_frame(&super::cframe::userdata_value(data)?)?;
+            // A NaN or infinite Focus is kept as written (real 0.751 client,
+            // 24 Dec 2026, probe nan4: Focus = CFrame.new(0/0, 0, 0) reads
+            // back NAN, 0, 0 and leaves the camera's CFrame alone).
+            let cf = super::cframe::userdata_value(data)?;
+            if !has_non_finite(&cf) {
+                validate_frame(&cf)?;
+            }
             let encoded = values::to_json(lua, &value)?;
             world::set_property(lua, ctx, id, "Focus", encoded)?;
             Ok(true)

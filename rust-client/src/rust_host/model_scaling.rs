@@ -750,8 +750,13 @@ fn apply(
     replay: Option<ScaleCache>,
     replay_revisions: Option<(&WorldRef, &Json, &mut HashMap<(String, u64), u64>)>,
 ) -> mlua::Result<()> {
-    // Roblox's message (checked: ScaleTo(0)).
-    if !target.is_finite() || target <= 0. {
+    // A NaN or infinite scale is ignored without error (real 0.751 client,
+    // 24 Dec 2026, probe nan6: GetScale stays 1, sizes stay); zero and
+    // negative ones get Roblox's message (checked: ScaleTo(0)).
+    if !target.is_finite() {
+        return Ok(());
+    }
+    if target <= 0. {
         return Err(err("Only positive non-zero scale values are allowed."));
     }
     let current = scale(ctx, root)?;

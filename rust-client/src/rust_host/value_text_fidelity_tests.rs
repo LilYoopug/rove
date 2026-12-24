@@ -115,7 +115,9 @@ fn nan_never_prints_a_sign_like_an_arm64_mac_client() {
         ("tostring", "OK:nan/nan"),
         ("format_f", "OK:nan nan nan nan"),
         ("format_s", "OK:nan nan"),
-        ("cframe", "OK:nan, nan, 1, 1, 0, 0, 0, 1, 0, 0, 0, 1"),
+        // CFrame text names a NaN "NAN" whatever its sign (real 0.751
+        // client, 24 Dec 2026, probes nan3-nan6).
+        ("cframe", "OK:NAN, NAN, 1, 1, 0, 0, 0, 1, 0, 0, 0, 1"),
         ("vector2", "OK:NAN, 1"),
     ];
     assert_eq!(lines(&report), want.to_vec(), "{report}");

@@ -1170,9 +1170,37 @@ fn drag_reference_frame(lua: &Lua, ctx: &WorldRef, id: &str, _: MultiValue) -> m
     )]))
 }
 
+/// WorldPivot and PivotOffset keep NaN and infinite parts as written, which
+/// `Frame` refuses (real 0.751 client, 24 Dec 2026, probes nan4-nan6):
+/// GetPivot then reads the NaN they imply, and PivotTo sends the parts where
+/// a bad frame sends them.
+fn stored_non_finite(ctx: &WorldRef, id: &str, key: &str) -> Option<CFrameValue> {
+    let cf = raw_cframe(&world::get_property(ctx, id, key).ok()?)?;
+    (!finite_f32_frame(&cf)).then_some(cf)
+}
+fn offset_pivot(ctx: &WorldRef, part: &str) -> Option<CFrameValue> {
+    let offset = stored_non_finite(ctx, part, "PivotOffset")?;
+    Some(raw_mul(&frame(ctx, part, "CFrame").ok()?.value(), &offset))
+}
+/// The pivot of `id` when a stored WorldPivot or PivotOffset makes it NaN.
+fn non_finite_pivot(ctx: &WorldRef, id: &str) -> Option<CFrameValue> {
+    if !model(ctx, id) {
+        return offset_pivot(ctx, id);
+    }
+    match primary(ctx, id).ok().flatten() {
+        Some(part) => offset_pivot(ctx, &part),
+        None => stored_non_finite(ctx, id, "WorldPivot"),
+    }
+}
+
 fn get_pivot(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
     if !args.is_empty() {
         return Err(err("GetPivot expects no arguments"));
+    }
+    if let Some(cf) = non_finite_pivot(ctx, id) {
+        return Ok(MultiValue::from_vec(vec![Value::UserData(
+            crate::rust_host::cframe::new_userdata(lua, cf.to_f32())?,
+        )]));
     }
     Ok(MultiValue::from_vec(vec![Value::UserData(
         crate::rust_host::cframe::new_userdata(lua, settled_read(ctx, id, pivot(ctx, id, None))?.value().to_f32())?,
@@ -1219,11 +1247,75 @@ fn get_bounds(
         vec![Value::UserData(crate::rust_host::cframe::new_userdata(lua, cf.value().to_f32())?), size]
     }))
 }
+/// A model moved to a bad frame (one with NaN, infinite or overflowing
+/// components) by PivotTo, MoveTo, TranslateBy or SetPrimaryPartCFrame. A
+/// real 0.751 client raises nothing and puts the root of each assembly among
+/// the model's parts at `fallen_frame()`, the rest of each assembly following
+/// (24 Dec 2026, probes nan2-nan6 in Work at a Pizza Place: a Weld's other
+/// part ends 4 studs along at (4, -1000000, 0); two loose parts both land at
+/// (0, -1000000, 0)).
+fn fall_model(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<()> {
+    use crate::rust_host::joint_graph::{Graph, Scope};
+    let parts: Vec<String> = descendants(ctx, id)?
+        .into_iter()
+        .filter(|part| world::is_a(ctx, part, "BasePart"))
+        .collect();
+    let graph = Graph::build(ctx, Scope::Rigid)?;
+    let mut roots: Vec<String> = Vec::new();
+    for part in &parts {
+        let root = graph.root(ctx, part)?.unwrap_or_else(|| part.clone());
+        if parts.contains(&root) && !roots.contains(&root) {
+            roots.push(root);
+        }
+    }
+    for root in roots {
+        apply_part_transform(lua, ctx, &root, "CFrame", fallen_frame())?;
+    }
+    Ok(())
+}
+
+/// PivotTo with a bad frame. A model's assemblies fall (`fall_model`); a
+/// part that roots its assembly, or has none, goes to `fallen_frame()` with
+/// its assembly following, as a CFrame write sends it; another part of an
+/// assembly sends the root to (0, -3.40282347e+38, 0) instead, read on a
+/// real 0.751 client on 24 Dec 2026 (probe nan5, P2; its partner followed 4
+/// studs along).
+fn fall_pivot(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<MultiValue> {
+    if !ctx.borrow().nodes.is_live(id) {
+        return Ok(MultiValue::new());
+    }
+    if model(ctx, id) {
+        fall_model(lua, ctx, id)?;
+    } else if world::is_a(ctx, id, "BasePart") {
+        if roots_own_assembly(ctx, id)? {
+            apply_part_transform(lua, ctx, id, "CFrame", fallen_frame())?;
+        } else {
+            use crate::rust_host::joint_graph::{Graph, Scope};
+            if let Some(root) = Graph::build(ctx, Scope::Rigid)?.root(ctx, id)? {
+                let lowest = CFrameValue::new([0., -(f32::MAX as f64), 0.], IDENTITY_ROTATION);
+                apply_part_transform(lua, ctx, &root, "CFrame", lowest)?;
+            }
+        }
+    }
+    Ok(MultiValue::new())
+}
+
 fn pivot_to(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
     if args.len() != 1 || !movable(ctx, id) {
         return Err(err("PivotTo expects a PVInstance and one CFrame"));
     }
-    let target = Frame::from_cf(&cframe_arg(&args[0])?)?;
+    let target = cframe_arg(&args[0])?;
+    // A model keeps the target as its WorldPivot either way, a bad one too
+    // (probe nan4, A9: WorldPivot reads NAN, 0, 0 after PivotTo of one).
+    let bad_target = target.rotation_known && !finite_f32_frame(&target);
+    if bad_target || non_finite_pivot(ctx, id).is_some() {
+        fall_pivot(lua, ctx, id)?;
+        if model(ctx, id) && ctx.borrow().nodes.is_live(id) {
+            world::set_property(lua, ctx, id, "WorldPivot", raw_frame_json(&target))?;
+        }
+        return Ok(MultiValue::new());
+    }
+    let target = Frame::from_cf(&target)?;
     if store_detached_pivot(ctx, id, target)? {
         return Ok(MultiValue::new());
     }
@@ -1323,11 +1415,22 @@ fn legacy_move(
         if !ids.contains(&primary) {
             return Err(err("PrimaryPart must be inside the model"));
         }
-        target = Frame::from_cf(&cframe_arg(&args[0])?)?;
+        let cf = cframe_arg(&args[0])?;
+        if cf.rotation_known && !finite_f32_frame(&cf) {
+            fall_model(lua, ctx, id)?;
+            return Ok(MultiValue::new());
+        }
+        target = Frame::from_cf(&cf)?;
         source = frame(ctx, &primary, "CFrame")?;
         exact = Some(primary);
     } else {
-        target.p = vector(&args[0], "TranslateBy")?;
+        // Any float32 offset; a NaN or infinite one drops the model's
+        // assemblies (real 0.751 client, 24 Dec 2026, probes nan4 and nan6).
+        target.p = raw_vector(&args[0], "TranslateBy")?;
+        if target.p.iter().any(|v| !v.is_finite()) {
+            fall_model(lua, ctx, id)?;
+            return Ok(MultiValue::new());
+        }
     }
     let relocate = target.move_from(source)?;
     let mut next = records(ctx, &ids, true)?;
@@ -1357,6 +1460,9 @@ fn get_world_pivot(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Option<V
         return Ok(None);
     }
     readable(ctx, id)?;
+    if let Some(cf) = stored_non_finite(ctx, id, "WorldPivot") {
+        return Ok(Some(Value::UserData(crate::rust_host::cframe::new_userdata(lua, cf.to_f32())?)));
+    }
     Ok(Some(Value::UserData(
         crate::rust_host::cframe::new_userdata(lua, settled_read(ctx, id, world_pivot(ctx, id, None))?.value().to_f32())?,
     )))
@@ -1373,7 +1479,12 @@ fn set_world_pivot(lua: &Lua, ctx: &WorldRef, id: &str, value: Value) -> mlua::R
     if !model(ctx, id) {
         return Ok(false);
     }
-    let value = Frame::from_cf(&cframe_arg(&value)?)?;
+    let cf = cframe_arg(&value)?;
+    if cf.rotation_known && !finite_f32_frame(&cf) {
+        world::set_property(lua, ctx, id, "WorldPivot", raw_frame_json(&cf))?;
+        return Ok(true);
+    }
+    let value = Frame::from_cf(&cf)?;
     if store_detached_pivot(ctx, id, value)? {
         return Ok(true);
     }
@@ -1398,7 +1509,12 @@ fn set_offset(lua: &Lua, ctx: &WorldRef, id: &str, value: Value) -> mlua::Result
     if !world::is_a(ctx, id, "BasePart") {
         return Ok(false);
     }
-    let value = Frame::from_cf(&cframe_arg(&value)?)?;
+    let cf = cframe_arg(&value)?;
+    if cf.rotation_known && !finite_f32_frame(&cf) {
+        world::set_property(lua, ctx, id, "PivotOffset", raw_frame_json(&cf))?;
+        return Ok(true);
+    }
+    let value = Frame::from_cf(&cf)?;
     world::set_property(lua, ctx, id, "PivotOffset", value.json())?;
     Ok(true)
 }

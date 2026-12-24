@@ -277,7 +277,7 @@ fn raycast_and_overlap_params_support_add_to_filter_fields_eq_tostring_and_bound
         assert(not pcall(function() return o1.IgnoreWater end))
         assert(not pcall(function() o1.Margin = 1 end))
 
-        -- Strict validation & 4096 filter cap
+        -- Strict validation; long filter lists are read whole
         assert(not pcall(function() RaycastParams.new(1) end))
         assert(not pcall(function() OverlapParams.new(1) end))
         -- Roblox (checked): the flags take any value by truthiness, a number
@@ -321,7 +321,11 @@ fn raycast_and_overlap_params_support_add_to_filter_fields_eq_tostring_and_bound
             local cycle = {}
             cycle[1] = cycle
             assert(not pcall(function() params:AddToFilter(cycle) end))
-            assert(not pcall(function() params.FilterDescendantsInstances = {batch, batch} end))
+            -- A real 0.751 client takes 10000 instances and a list nested 80
+            -- tables deep (24 Dec 2026, probe nan6).
+            params.FilterDescendantsInstances = {batch, batch}
+            assert(#params.FilterDescendantsInstances == 8192)
+            params.FilterDescendantsInstances = {shared, p3, shared}
             assert(#params.FilterDescendantsInstances == 5)
             local empty = {}
             for i=1,40 do empty = {empty, empty} end
@@ -329,11 +333,12 @@ fn raycast_and_overlap_params_support_add_to_filter_fields_eq_tostring_and_bound
             assert(#params.IncludeInstances == 1 and params.IncludeInstances[1] == p3)
             local deeper = empty
             for i=1,24 do deeper = {deeper} end
-            assert(not pcall(function() params.ExcludeInstances = {empty, deeper} end))
+            params.ExcludeInstances = {empty, deeper, p2}
+            assert(#params.ExcludeInstances == 1 and params.ExcludeInstances[1] == p2)
         end
         capped:AddToFilter(batch)
-        assert(#capped.FilterDescendantsInstances == 4096)
-        assert(not pcall(function() capped:AddToFilter(p2) end))
+        capped:AddToFilter(p2)
+        assert(#capped.FilterDescendantsInstances == 4097)
         indexed = RaycastParams.new()
         indexed.FilterDescendantsInstances = table.create(128, p1)
         indexed.IncludeInstances = {}

@@ -17,15 +17,16 @@ pub(in crate::rust_host) fn motion_vector(value: &Json, label: &str) -> mlua::Re
     Ok(out)
 }
 
-fn finite_vector_arg(value: Option<&Value>, label: &str) -> mlua::Result<[f64; 3]> {
+/// A Vector3 argument, or None when a component is NaN or infinite: a real
+/// 0.751 client takes such an impulse or velocity without error and changes
+/// nothing (24 Dec 2026, probe nan4: ApplyImpulse, ApplyAngularImpulse,
+/// ApplyImpulseAtPosition with a bad position, Velocity, RotVelocity).
+fn finite_vector_arg(value: Option<&Value>, label: &str) -> mlua::Result<Option<[f64; 3]>> {
     let Some(Value::Vector(v)) = value else {
         return Err(err(format!("{label} requires a finite Vector3")));
     };
     let out = [v.x() as f64, v.y() as f64, v.z() as f64];
-    if out.iter().any(|c| !c.is_finite()) {
-        return Err(err(format!("{label} requires a finite Vector3")));
-    }
-    Ok(out)
+    Ok(out.iter().all(|c| c.is_finite()).then_some(out))
 }
 
 fn resolve_impulse_assembly(
@@ -156,7 +157,9 @@ fn linear_impulse(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue, specifi
     if args.len() != 1 {
         return Err(err(format!("{method} expects one Vector3")));
     }
-    let impulse = finite_vector_arg(args.front(), method)?;
+    let Some(impulse) = finite_vector_arg(args.front(), method)? else {
+        return Ok(MultiValue::new());
+    };
     let (source, members, anchored) = resolve_impulse_assembly(ctx, id, method)?;
     if anchored {
         return Ok(MultiValue::new());
@@ -191,7 +194,9 @@ fn apply_angular_impulse(
     if args.len() != 1 {
         return Err(err("ApplyAngularImpulse expects one Vector3"));
     }
-    let impulse = finite_vector_arg(args.front(), "ApplyAngularImpulse")?;
+    let Some(impulse) = finite_vector_arg(args.front(), "ApplyAngularImpulse")? else {
+        return Ok(MultiValue::new());
+    };
     let (source, members, anchored) = resolve_impulse_assembly(ctx, id, "ApplyAngularImpulse")?;
     if anchored {
         return Ok(MultiValue::new());
@@ -232,6 +237,9 @@ fn apply_impulse_at_position(
     }
     let impulse = finite_vector_arg(args.get(0), "ApplyImpulseAtPosition")?;
     let position = finite_vector_arg(args.get(1), "ApplyImpulseAtPosition")?;
+    let (Some(impulse), Some(position)) = (impulse, position) else {
+        return Ok(MultiValue::new());
+    };
     impulse_at(lua,ctx,id,impulse,position)
 }
 
@@ -959,8 +967,10 @@ fn at_position(_lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::
         position.y() as f64,
         position.z() as f64,
     ];
+    // A real 0.751 client answers NaN, NaN, NaN for a NaN or infinite point
+    // (24 Dec 2026, probe nan4): the spin's cross product with it is NaN.
     if position.iter().any(|v| !v.is_finite()) {
-        return Err(err("GetVelocityAtPosition requires a finite Vector3"));
+        return Ok(MultiValue::from_vec(vec![Value::Vector(Vector::new(f32::NAN, f32::NAN, f32::NAN))]));
     }
     Ok(MultiValue::from_vec(vec![velocity_at(ctx, id, position)?]))
 }
@@ -1059,7 +1069,9 @@ fn legacy_set(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, value: Value) -> m
     if ctx.borrow().nodes.server_owned(id) != Some(false) || !world::is_a(ctx, id, "BasePart") {
         return Ok(false);
     }
-    let velocity = finite_vector_arg(Some(&value), key)?;
+    let Some(velocity) = finite_vector_arg(Some(&value), key)? else {
+        return Ok(true);
+    };
     let field = if key == "RotVelocity" {
         "AssemblyAngularVelocity"
     } else {

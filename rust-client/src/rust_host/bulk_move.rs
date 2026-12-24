@@ -326,7 +326,18 @@ fn call(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<M
             .filter(|_| world::instance_belongs_to(&value, ctx))
             .ok_or_else(|| err("BulkMoveTo partList requires BaseParts from this world"))?;
         part(ctx, &id)?;
-        let target = Frame::from_cf(&cframe_arg(&frames.raw_get(i)?)?)?;
+        let cf = cframe_arg(&frames.raw_get(i)?)?;
+        // A bad frame (NaN, infinite or overflowing) puts a part that roots
+        // its assembly at the fallen point, the assembly following, and is
+        // ignored for any other part (real 0.751 client, 24 Dec 2026, probes
+        // nan4-nan6).
+        let target = if !cf.rotation_known || finite_f32_frame(&cf) {
+            Frame::from_cf(&cf)?
+        } else if roots_own_assembly(ctx, &id)? {
+            Frame::from_cf(&fallen_frame())?
+        } else {
+            continue;
+        };
         requests.push(Request { id, target });
     }
     if !requests.is_empty() {

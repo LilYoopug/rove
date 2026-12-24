@@ -6272,7 +6272,11 @@ fn legacy_part_velocity_tracks_spin_impulses_and_steps() {
         for _,part in {p,q} do
             near(part.Velocity,part:GetVelocityAtPosition(part.Position),"stepped velocity")
         end
-        assert(not pcall(function() p.RotVelocity = v(0,math.huge,0) end))
+        -- A real 0.751 client ignores a NaN or infinite velocity without
+        -- error (24 Dec 2026, probe nan4).
+        local spin = p.RotVelocity
+        p.RotVelocity = v(0,math.huge,0)
+        near(p.RotVelocity,spin,"bad spin ignored")
     "#);
 }
 
@@ -13510,8 +13514,11 @@ fn skateboard_specific_impulse_adds_world_velocity_without_mass_scaling() {
         near(board.Velocity,before+v(3,1,-1))
         near(p.AssemblyLinearVelocity,v(5,4,3))
         near(p.AssemblyAngularVelocity,v(0,2,0))
-        for _,bad in {"bad",v(math.huge,0,0),v(0,0/0,0)} do
-            assert(not pcall(board.ApplySpecificImpulse,board,bad))
+        assert(not pcall(board.ApplySpecificImpulse,board,"bad"))
+        -- A NaN or infinite impulse changes nothing and raises nothing, as
+        -- ApplyImpulse's on a real 0.751 client (24 Dec 2026, probe nan4).
+        for _,bad in {v(math.huge,0,0),v(0,0/0,0)} do
+            board:ApplySpecificImpulse(bad)
         end
         assert(not pcall(board.ApplySpecificImpulse,p,Vector3.one))
         near(p.AssemblyLinearVelocity,v(5,4,3))

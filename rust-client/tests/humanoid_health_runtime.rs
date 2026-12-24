@@ -177,14 +177,26 @@ fn damage_uses_method_number_conversion_and_ignores_extra_arguments() {
 }
 
 #[test]
+fn nan_and_infinite_damage_raise_nothing() {
+    // Real 0.751 client, 24 Dec 2026, probe nan7: TakeDamage(0/0) raises
+    // nothing and leaves Health NaN; a heal by math.huge stops at MaxHealth.
+    let mut vm = fixture(false);
+    execute(
+        &mut vm,
+        r#"
+        h:TakeDamage(0/0);assert(h.Health~=h.Health)
+        h.Health=50;h:TakeDamage(-math.huge);assert(h.Health==100,tostring(h.Health))
+        assert(pcall(function() h:TakeDamage(math.huge) end))
+    "#,
+    );
+}
+#[test]
 fn invalid_damage_is_rejected_without_mutation() {
     let mut vm = fixture(false);
     execute(
         &mut vm,
         r#"
-        for _, value in ipairs({{},math.huge,-math.huge,0/0}) do
-            assert(not pcall(function() h:TakeDamage(value) end))
-        end
+        assert(not pcall(function() h:TakeDamage({}) end))
         assert(not pcall(function() h:TakeDamage() end))
         assert(not pcall(function() h:TakeDamage(nil) end))
         -- A real 0.751 client takes Health = math.huge as MaxHealth (23 Dec 2026).

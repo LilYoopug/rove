@@ -657,6 +657,9 @@ fn root_transform_aliases_preserve_joint_offsets_through_prediction_feedback() {
         workspace.Gravity=0;c=game:GetService('Players').LocalPlayer.Character;r=c.HumanoidRootPart
         joint=Instance.new('Motor6D',c);joint.C0=CFrame.new(0,3,0);joint.Part0=r;joint.Part1=c.Head
         headBefore=c.Head.CFrame
+        -- Jointed parts are recomputed in float32 when feedback lands, so the
+        -- Head may move by float32 noise but no more.
+        unmoved=function(a,b) return (a.Position-b.Position).Magnitude<1e-5 and (a.LookVector-b.LookVector).Magnitude<1e-5 and (a.UpVector-b.UpVector).Magnitude<1e-5 end
     "#);
     let mut prediction = LocalPrediction::default();
     advance(&mut prediction, &world, &vm.take_movement_intents(), 1.);
@@ -669,7 +672,7 @@ fn root_transform_aliases_preserve_joint_offsets_through_prediction_feedback() {
             r.{key}={value};expected={expected}
             assert((r.Position-expected.Position).Magnitude<1e-4)
             assert((r.CFrame.LookVector-expected.LookVector).Magnitude<1e-4)
-            assert(c.Head.CFrame==headBefore)
+            assert(unmoved(c.Head.CFrame,headBefore))
             assert(((r.CFrame*joint.C0).Position-(c.Head.CFrame*joint.C1).Position).Magnitude<1e-4)
         "#));
         let commands = vm.take_movement_intents();
@@ -682,7 +685,7 @@ fn root_transform_aliases_preserve_joint_offsets_through_prediction_feedback() {
         }
         let feedback = prediction.feedback().unwrap();
         successful(&vm.call(json!({"op":"physics_feedback","engine_poses":feedback["engine_poses"],"feedback":feedback})).unwrap()).unwrap();
-        run(&mut vm, "assert((r.CFrame.LookVector-expected.LookVector).Magnitude<1e-4);assert(c.Head.CFrame==headBefore);assert(((r.CFrame*joint.C0).Position-(c.Head.CFrame*joint.C1).Position).Magnitude<1e-4)");
+        run(&mut vm, "assert((r.CFrame.LookVector-expected.LookVector).Magnitude<1e-4);assert(unmoved(c.Head.CFrame,headBefore));assert(((r.CFrame*joint.C0).Position-(c.Head.CFrame*joint.C1).Position).Magnitude<1e-4)");
     }
     assert_eq!(prediction.report()["accepted_pivots"], 3);
     assert_eq!(world.view().get_property("1:6", "CFrame").unwrap(), cf([0.,2.,0.]));
@@ -1221,7 +1224,9 @@ fn disabled_physics_state_and_invalid_vectors_do_not_create_motion() {
         local b=pcall(function() c.HumanoidRootPart.AssemblyLinearVelocity={} end)
         return a,b,c.HumanoidRootPart.AssemblyLinearVelocity.X"#,
     );
-    assert_eq!(values, json!([false, false, 0.]));
+    // An infinite velocity is ignored without error (real 0.751 client, 24
+    // Dec 2026, probe nan4); a table is no Vector3.
+    assert_eq!(values, json!([true, false, 0.]));
     let intents = vm.take_movement_intents();
     assert_eq!(intents.len(), 1);
     advance(&mut prediction, &world, &intents, 1.);

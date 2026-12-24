@@ -818,7 +818,7 @@ fn exact_number_json(n: f64) -> mlua::Result<Json> {
         .ok_or_else(|| error("invalid number"))
 }
 
-fn json_number_tagged(n: f64) -> Json {
+pub(super) fn json_number_tagged(n: f64) -> Json {
     if n.is_finite() {
         Number::from_f64(n).map(Json::Number).unwrap_or(Json::Null)
     } else {

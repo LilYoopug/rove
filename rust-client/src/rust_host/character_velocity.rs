@@ -161,8 +161,10 @@ pub(super) fn set_angular(lua: &Lua, ctx: &WorldRef, id: &str, value: Value) -> 
         return Err(err("AssemblyAngularVelocity expects a Vector3"));
     };
     let velocity = [v.x(), v.y(), v.z()];
+    // A real 0.751 client ignores a NaN or infinite velocity without error
+    // (24 Dec 2026, probe nan4).
     if !velocity.iter().all(|n| n.is_finite()) {
-        return Err(err("AssemblyAngularVelocity expects a finite Vector3"));
+        return Ok(true);
     }
     world::set_assembly_velocity(lua, ctx, id, "AssemblyAngularVelocity", json!({"$vector3":velocity}))?;
     Ok(true)
@@ -172,7 +174,12 @@ pub(super) fn set(lua: &Lua, ctx: &WorldRef, id: &str, value: Value) -> mlua::Re
     if !is_basepart(ctx, id) {
         return Ok(false);
     }
-    let velocity = vector(&value, "AssemblyLinearVelocity")?;
+    // Any finite float32 velocity (1e7 included); a NaN or infinite one is
+    // ignored without error (real 0.751 client, 24 Dec 2026, probe nan4).
+    let velocity = raw_vector(&value, "AssemblyLinearVelocity")?;
+    if !velocity.iter().all(|n| n.is_finite()) {
+        return Ok(true);
+    }
     set_vec(lua, ctx, id, velocity)?;
     Ok(true)
 }
@@ -928,19 +935,22 @@ fn set_mover_property(
 
     // Validate value shapes cleanly (allowing math.huge / 9e9 on MaxForce & MaxAxesForce!).
     let json_val = match (node_class, key) {
+        // Stored as written, NaN and infinite components included (a real
+        // 0.751 client reads BodyVelocity.Velocity and VectorVelocity back as
+        // nan, 0, 0; 24 Dec 2026, probe nan6). The movers read a bad target
+        // as none.
         ("BodyVelocity", "Velocity") | ("LinearVelocity", "VectorVelocity" | "LineDirection"
             | "PrimaryTangentAxis" | "SecondaryTangentAxis") => {
-            let v = vector(&value, key)?;
-            json!({"$vector3": v})
+            raw_vector(&value, key)?;
+            values::to_json(lua, &value)?
         }
         ("BodyVelocity", "MaxForce") | ("LinearVelocity", "MaxAxesForce") => {
             let Value::Vector(v) = &value else {
                 return Err(err(format!("{key} expects a Vector3")));
             };
-            let comps = [v.x() as f64, v.y() as f64, v.z() as f64];
-            if comps.iter().any(|c| c.is_nan()) {
-                return Err(err(format!("{key} components must not be NaN")));
-            }
+            // Any components, NaN included (real 0.751 client, 24 Dec 2026,
+            // probe nan6: MaxForce inf, inf, inf reads back as written).
+            let _ = v;
             values::to_json(lua, &value)?
         }
         ("LinearVelocity", "MaxForce") => {

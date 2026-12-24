@@ -215,9 +215,10 @@ fn finite(n: f64, name: &str) -> Result<f64> {
     }
 }
 fn valid_number_point(p: NumberSequenceKeypoint) -> Result<()> {
+    // The value and envelope may be NaN or infinite (real 0.751 client, 24
+    // Dec 2026, probe nan7: NumberSequenceKeypoint.new(0, 0/0, math.huge)
+    // reads 0 nan inf); the time may not.
     finite(p.time, "time")?;
-    finite(p.value, "value")?;
-    finite(p.envelope, "envelope")?;
     if !(0.0..=1.0).contains(&p.time) {
         return Err(err("NumberSequenceKeypoint time must be between 0 and 1"));
     }

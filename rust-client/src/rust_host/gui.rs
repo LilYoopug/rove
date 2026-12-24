@@ -6181,10 +6181,17 @@ fn set_canvas_position(
         return Ok(false);
     }
     let json = super::values::to_json(lua, &value)?;
-    let requested = vector2(&json).ok_or_else(|| err("CanvasPosition requires Vector2"))?;
-    if requested.iter().any(|v| !v.is_finite()) {
-        return Err(err("CanvasPosition must be finite"));
-    }
+    vector2(&json).ok_or_else(|| err("CanvasPosition requires Vector2"))?;
+    // A NaN component scrolls to 0 and an infinite one to the edge it points
+    // at, without error (real 0.751 client, 24 Dec 2026, probe nan7:
+    // CanvasPosition = Vector2.new(0/0, 0) reads back 0, 0).
+    let axis = |i: usize| {
+        json["$vector2"]
+            .get(i)
+            .and_then(number_or_inf)
+            .unwrap_or(0.)
+    };
+    let requested = [axis(0), axis(1)];
     let disp = DisplayInfo::from_world(&ctx.borrow());
     // Measured like AbsoluteCanvasSize: a frame in a ScreenGui kept in
     // ReplicatedStorage clamps against its canvas too.
@@ -6207,7 +6214,7 @@ fn set_canvas_position(
             .data_mut(id)
             .ok_or_else(|| err("scroll target disappeared"))?
             .local_overrides
-            .insert("CanvasPosition".into(), json!({"$vector2":requested}));
+            .insert("CanvasPosition".into(), json!({"$vector2":requested.map(super::values::json_number_tagged)}));
         return Ok(true);
     }
     let axes = {

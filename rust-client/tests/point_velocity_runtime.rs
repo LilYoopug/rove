@@ -177,7 +177,9 @@ fn point_queries_validate_arguments_liveness_and_finite_result() {
         return bad1,bad2,bad3,dead
     "#
         ),
-        json!([false, false, false, false])
+        // A point that isn't finite answers NaN, NaN, NaN without error
+        // (real 0.751 client, 24 Dec 2026, probe nan4).
+        json!([false, true, false, false])
     );
     let mut p = props();
     p["AssemblyAngularVelocity"] = json!({"$vector3":[0,3e38,0]});

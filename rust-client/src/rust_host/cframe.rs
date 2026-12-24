@@ -520,14 +520,17 @@ fn euler_g3d(m: [f32; 9], order: usize) -> (f32, f32, f32) {
     let at = |y: f32, x: f32| y.atan2(x);
     let (g, hp) = (EULER_GIMBAL, EULER_HALF_PI);
     // (key element, its sign in the middle angle) per order, then the
-    // regular and the two gimbal-lock formulas.
+    // regular and the two gimbal-lock formulas. The tests are G3D's
+    // (`v < 1`, then `v > -1`), so a NaN element takes the first gimbal
+    // branch: a real 0.751 client reads an all-NaN Attachment frame's
+    // Orientation as -90, nan, 0 (24 Dec 2026, probe nan3).
     match order {
         // XYZ -> (x, y, z)
         0 => {
             let v = m[2];
-            if v >= g {
+            if !(v < g) {
                 (at(m[3], m[4]), hp, 0.0)
-            } else if v <= -g {
+            } else if !(v > -g) {
                 (-at(m[3], m[4]), -hp, 0.0)
             } else {
                 (at(-m[5], m[8]), v.asin(), at(-m[1], m[0]))
@@ -536,9 +539,9 @@ fn euler_g3d(m: [f32; 9], order: usize) -> (f32, f32, f32) {
         // XZY -> (x, z, y)
         1 => {
             let v = m[1];
-            if v >= g {
+            if !(v < g) {
                 (at(-m[6], m[8]), -hp, 0.0)
-            } else if v <= -g {
+            } else if !(v > -g) {
                 (at(m[6], m[8]), hp, 0.0)
             } else {
                 (at(m[7], m[4]), (-v).asin(), at(m[2], m[0]))
@@ -547,9 +550,9 @@ fn euler_g3d(m: [f32; 9], order: usize) -> (f32, f32, f32) {
         // YZX -> (y, z, x)
         2 => {
             let v = m[3];
-            if v >= g {
+            if !(v < g) {
                 (at(m[7], m[8]), hp, 0.0)
-            } else if v <= -g {
+            } else if !(v > -g) {
                 (-at(m[7], m[8]), -hp, 0.0)
             } else {
                 (at(-m[6], m[0]), v.asin(), at(-m[5], m[4]))
@@ -558,9 +561,9 @@ fn euler_g3d(m: [f32; 9], order: usize) -> (f32, f32, f32) {
         // YXZ -> (y, x, z)
         3 => {
             let v = m[5];
-            if v >= g {
+            if !(v < g) {
                 (at(-m[1], m[0]), -hp, 0.0)
-            } else if v <= -g {
+            } else if !(v > -g) {
                 (at(m[1], m[0]), hp, 0.0)
             } else {
                 (at(m[2], m[8]), (-v).asin(), at(m[3], m[4]))
@@ -569,9 +572,9 @@ fn euler_g3d(m: [f32; 9], order: usize) -> (f32, f32, f32) {
         // ZXY -> (z, x, y)
         4 => {
             let v = m[7];
-            if v >= g {
+            if !(v < g) {
                 (at(m[2], m[0]), hp, 0.0)
-            } else if v <= -g {
+            } else if !(v > -g) {
                 (-at(m[2], m[0]), -hp, 0.0)
             } else {
                 (at(-m[1], m[4]), v.asin(), at(-m[6], m[8]))
@@ -580,9 +583,9 @@ fn euler_g3d(m: [f32; 9], order: usize) -> (f32, f32, f32) {
         // ZYX -> (z, y, x)
         _ => {
             let v = m[6];
-            if v >= g {
+            if !(v < g) {
                 (at(-m[1], -m[2]), -hp, 0.0)
-            } else if v <= -g {
+            } else if !(v > -g) {
                 (-at(m[1], m[2]), hp, 0.0)
             } else {
                 (at(m[3], m[0]), (-v).asin(), at(m[7], m[8]))
@@ -1788,9 +1791,18 @@ pub(crate) fn roblox_float_text(value: f64) -> String {
 }
 /// A CFrame component as a real 0.751 client prints it: "%.9g" of the
 /// float, keeping a negative zero (CFrame.new():Inverse() reads "-0, -0, -0,
-/// 1, 0, 0, 0, 1, 0, 0, 0, 1"; read on a real 0.751 client, 23 Dec 2026).
+/// 1, 0, 0, 0, 1, 0, 0, 0, 1"; read on a real 0.751 client, 23 Dec 2026),
+/// and "NAN", "INF" or "-INF" for a component that isn't finite as a float
+/// (whatever a NaN's sign; 1e300 is "INF"; read 24 Dec 2026).
 pub(crate) fn cframe_component_text(value: f64) -> String {
-    float_text_g9(value as f32 as f64)
+    let v = value as f32 as f64;
+    if v.is_nan() {
+        "NAN".into()
+    } else if v.is_infinite() {
+        if v > 0.0 { "INF".into() } else { "-INF".into() }
+    } else {
+        float_text_g9(v)
+    }
 }
 /// "%.9g" as Apple's printf writes it on the real (arm64 macOS) client: a NaN
 /// is "nan" whatever its sign bit (glibc would write "-nan" for the negative

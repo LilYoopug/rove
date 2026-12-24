@@ -473,8 +473,12 @@ fn failed_arguments_or_foreign_primary_do_not_move_any_part() {
         local root=part(nil,CFrame.new(3,4,5));m.PrimaryPart=root
         local original=root.CFrame
         assert(not pcall(function() m:MoveTo(CFrame.new()) end))
-        assert(not pcall(function() m:MoveTo(Vector3.new(0/0,0,0)) end))
         same(root.CFrame,original)
+        -- A NaN point is no error: the model's part falls to (0, -1000000,
+        -- 0) (real 0.751 client, 24 Dec 2026, probes nan2 and nan6).
+        m:MoveTo(Vector3.new(0/0,0,0))
+        same(root.CFrame,CFrame.new(0,-1e6,0))
+        root.CFrame=original
         -- Reflection ignores surplus parameters. The first point is the destination.
         m:MoveTo(Vector3.new(2,4,5),Vector3.new(100,200,300))
         same(root.CFrame,CFrame.new(2,4,5));m:MoveTo(original.Position)

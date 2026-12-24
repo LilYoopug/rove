@@ -850,10 +850,15 @@ enum Shape {
     UnitRange,
     /// A NumberSequence whose envelopes become 0.
     NoEnvelope,
+    /// A Vector3 whose NaN or infinite components become 0 (a mesh's Scale:
+    /// (inf, -inf, 2) reads (0, 0, 2) and (nan, 1, 1) reads (0, 1, 1) on a real
+    /// 0.751 client, 24 Dec 2026, probes nan4 and nan6).
+    FiniteOrZero3,
 }
 
 static SHAPES: &[(&str, &str, Shape)] = &[
     ("BasePart", "Size", Shape::PartSize),
+    ("DataModelMesh", "Scale", Shape::FiniteOrZero3),
     ("TrussPart", "Size", Shape::TrussSize),
     ("BasePart", "Color", Shape::PartColor),
     ("CanvasGroup", "GroupColor3", Shape::UnitColor),
@@ -948,6 +953,14 @@ pub(crate) fn data_type(
     let Some(shape) = shape(class, key) else {
         return Ok(Some(value));
     };
+    // A part keeps its size when one axis of the new one is NaN or infinite
+    // (real 0.751 client, 24 Dec 2026, probe nan4: (nan, 1, 1) and
+    // (1, -inf, 1) leave 3, 4, 5 as it was).
+    if matches!(shape, Shape::PartSize | Shape::TrussSize)
+        && vector3(&value).is_some_and(|v| v.iter().any(|c| !c.is_finite()))
+    {
+        return Ok(None);
+    }
     if unbounded() {
         let floor = |c: f32| if c < 0.001 { 0.001 } else { c };
         return Ok(Some(match (shape, vector3(&value)) {
@@ -993,6 +1006,10 @@ pub(crate) fn data_type(
         Shape::NonNegative3 => {
             let Some(v) = vector3(&value) else { return Ok(Some(value)) };
             make_vector3(v.map(|c| if c < 0.0 { 0.0 } else { c }))
+        }
+        Shape::FiniteOrZero3 => {
+            let Some(v) = vector3(&value) else { return Ok(Some(value)) };
+            make_vector3(v.map(|c| if c.is_finite() { c } else { 0.0 }))
         }
         Shape::NonZero3(fallback) => {
             let Some(v) = vector3(&value) else { return Ok(Some(value)) };

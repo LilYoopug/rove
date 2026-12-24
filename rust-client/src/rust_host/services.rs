@@ -1313,9 +1313,10 @@ fn debris_add_item(
             ))
         }
     };
-    if !seconds.is_finite() {
-        return Err(mlua::Error::RuntimeError("lifetime must be finite".into()));
-    }
+    // A NaN lifetime never runs out (real 0.751 client, 24 Dec 2026, probe
+    // nan7: AddItem(folder, 0/0) raises nothing and the folder stays); an
+    // infinite one is bounded below like any very large lifetime.
+    let seconds = if seconds.is_nan() { f64::INFINITY } else { seconds };
     if matches!(item, Value::Nil) {
         return Ok(MultiValue::new());
     }

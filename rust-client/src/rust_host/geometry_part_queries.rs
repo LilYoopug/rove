@@ -590,13 +590,18 @@ impl Body {
     /// fails a query because of a nearby part, so a MeshPart whose collision
     /// mesh Rove has not decoded (or an unknown part class) answers as its
     /// oriented bounding box instead of failing the whole query.
+    /// None for a part whose frame can't be read or isn't finite, which
+    /// nothing meets (see `query_frame`).
     fn load_candidate(
         ctx: &WorldRef,
         id: &str,
         pose: Option<CFrameValue>,
         size: Option<V3>,
         work: &mut usize,
-    ) -> mlua::Result<Self> {
+    ) -> mlua::Result<Option<Self>> {
+        if pose.is_none() && super::query_frame(&ctx.borrow(), id).is_none() {
+            return Ok(None);
+        }
         match Self::load(ctx, id, pose.clone(), size, work) {
             Err(e) if e.to_string().contains("collision geometry is unavailable") => {
                 let frame = finite_position(current_part_frame(&ctx.borrow(), id, true)?)?;
@@ -605,9 +610,9 @@ impl Body {
                     Some(s) => s,
                     None => point(&world::get_property(ctx, id, "Size")?)?,
                 };
-                Ok(Self::primitive(actual_frame, scale3(actual_size, 0.5), 1))
+                Ok(Some(Self::primitive(actual_frame, scale3(actual_size, 0.5), 1)))
             }
-            other => other,
+            other => other.map(Some),
         }
     }
     fn terrain_mesh(ctx: &WorldRef, id: &str, data: &Json, work: &mut usize) -> mlua::Result<Self> {
@@ -3922,7 +3927,7 @@ fn get_parts(lua: &Lua, ctx: &WorldRef, root: &str, args: MultiValue) -> mlua::R
                         {
                             continue;
                         }
-                        let mut target = Body::load_candidate(ctx, candidate, None, None, &mut work)?;
+                        let Some(mut target) = Body::load_candidate(ctx, candidate, None, None, &mut work)? else { continue };
                         target.use_welded_volume();
                         if overlap(&source, &target, tolerance, &mut work)? {
                             matched.push(candidate);
@@ -4098,7 +4103,7 @@ fn are_parts_touching_others(
                     continue;
                 }
                 let s = point(&world::get_property_from_world(&world, candidate, "Size")?)?;
-                let mut b = Body::load_candidate(ctx, candidate, None, None, &mut work)?;
+                let Some(mut b) = Body::load_candidate(ctx, candidate, None, None, &mut work)? else { continue };
                 b.use_welded_volume();
                 (s, b)
             }
@@ -4134,7 +4139,7 @@ fn are_parts_touching_others(
                 if cand_size.iter().all(|s| *s > overlap_ignored) {
                     if cand_default_shrunk.is_none() {
                         let shrunk = cand_size.map(|s| (s - overlap_ignored).max(0.));
-                        let mut body = Body::load_candidate(ctx, candidate, None, Some(shrunk), &mut work)?;
+                        let Some(mut body) = Body::load_candidate(ctx, candidate, None, Some(shrunk), &mut work)? else { continue };
                         body.use_welded_volume();
                         cand_default_shrunk = Some(body);
                     }
@@ -4167,7 +4172,7 @@ fn are_parts_touching_others(
                 size_b[i] = (size_b[i] - take_b).max(0.);
             }
             let mut body_a = Body::load(ctx, src_id, None, Some(size_a), &mut work)?;
-            let mut body_b = Body::load_candidate(ctx, candidate, None, Some(size_b), &mut work)?;
+            let Some(mut body_b) = Body::load_candidate(ctx, candidate, None, Some(size_b), &mut work)? else { continue };
             body_a.use_welded_volume();
             body_b.use_welded_volume();
             if overlap_beyond(
@@ -4577,7 +4582,7 @@ fn sweep_world(
                                 }
                             }
                         } else {
-                            let mut target = Body::load_candidate(ctx, candidate, None, None, &mut work)?;
+                            let Some(mut target) = Body::load_candidate(ctx, candidate, None, None, &mut work)? else { continue };
                             target.use_welded_volume();
                             if let Some(hit) = sweep(source, &target, motion, cur_limit, &mut work)?
                             {

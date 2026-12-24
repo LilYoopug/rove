@@ -487,9 +487,13 @@ fn bad_inputs_readonly_fields_and_deep_hierarchies_are_safe() {
         local a=Instance.new("Bone");a.CFrame=CFrame.new(1,2,3)
         -- A zero axis is ignored without an error (real 0.751 client, 23 Dec 2026).
         a.Axis=Vector3.zero;frame(a.CFrame,CFrame.new(1,2,3))
-        for key,v in pairs({SecondaryAxis=Vector3.xAxis,Position=Vector3.new(0/0,0,0),WorldPosition={},WorldRotation=Vector3.zero,TransformedCFrame=CFrame.new(),TransformedWorldCFrame=CFrame.new(),Transform=Vector3.zero}) do
+        for key,v in pairs({SecondaryAxis=Vector3.xAxis,WorldPosition={},WorldRotation=Vector3.zero,TransformedCFrame=CFrame.new(),TransformedWorldCFrame=CFrame.new(),Transform=Vector3.zero}) do
             assert(not pcall(function()a[key]=v end),key);frame(a.CFrame,CFrame.new(1,2,3))
         end
+        -- A NaN position is kept as written (real 0.751 client, 24 Dec 2026,
+        -- probe nan2: an Attachment's Position = (0/0, 1, 2) reads nan, 1, 2).
+        a.Position=Vector3.new(0/0,0,0);assert(tostring(a.Position)=="nan, 0, 0",tostring(a.Position))
+        a.CFrame=CFrame.new(1,2,3);frame(a.CFrame,CFrame.new(1,2,3))
         local p=Instance.new("Part",workspace);p.CFrame=CFrame.new(10,0,0)
         local parent=p
         for i=1,256 do parent=Instance.new("Folder",parent) end

@@ -3918,7 +3918,7 @@ fn cast_ray_rows<'a>(
                 }
 
                 let size = point(&world::get_property_from_world(world, id, "Size")?)?;
-                let frame = current_part_frame(world, id, true)?;
+                let Some(frame) = query_frame(world, id) else { continue };
                 let half = [size[0] * 0.5, size[1] * 0.5, size[2] * 0.5];
                 if part_class == PartClass::TriangleMesh {
                     let fidelity = FixedGeometry::ray_fidelity(ctx, id);
@@ -4357,7 +4357,7 @@ pub(crate) fn ladder_cuts(
             let (pos,rot) = if displaced || row.flags & PREP_POSE != 0 {
                 (pos,rot)
             } else {
-                let frame = current_part_frame(&world, &row.id, true)?;
+                let Some(frame) = query_frame(&world, &row.id) else { return Ok(true) };
                 let half = scale3(point(&world::get_property_from_world(&world,&row.id,"Size")?)?,0.5);
                 if !bounds.overlaps_center_extents(frame.position, obb_world_extents(&frame.rotation,half,false)) {
                     return Ok(true);
@@ -4491,7 +4491,7 @@ pub(crate) fn sensor_rays<'a>(
                 let (old_pos, old_rot) = if row.flags & PREP_POSE != 0 {
                     (row.pos, row.rotation())
                 } else {
-                    let frame = current_part_frame(&world, pose.id, true)?;
+                    let Some(frame) = query_frame(&world, pose.id) else { continue };
                     (frame.position, frame.rotation)
                 };
                 let into_old = |v| rotate(old_rot, mul_t(pose.rot, v));
@@ -5911,8 +5911,7 @@ fn overlap_query(
                                 continue;
                             }
                             let s = point(&world::get_property_from_world(&world, id, "Size")?)?;
-                            let part_cf =
-                                current_part_frame(&world, id, true)?;
+                            let Some(part_cf) = query_frame(&world, id) else { continue };
                             if sphere_box(
                                 center,
                                 eff_r,
@@ -6007,8 +6006,7 @@ fn overlap_query(
                                 continue;
                             }
                             let s = point(&world::get_property_from_world(&world, id, "Size")?)?;
-                            let part_cf =
-                                current_part_frame(&world, id, true)?;
+                            let Some(part_cf) = query_frame(&world, id) else { continue };
                             if boxes_overlap(
                                 &shape,
                                 ah,
@@ -6197,7 +6195,7 @@ fn region_query(
                             continue;
                         }
                         let s = point(&world::get_property_from_world(&world, id, "Size")?)?;
-                        let cf = current_part_frame(&world, id, true)?;
+                        let Some(cf) = query_frame(&world, id) else { continue };
                         let ext = obb_world_extents(
                             &cf.rotation,
                             [s[0] * 0.5, s[1] * 0.5, s[2] * 0.5],
@@ -6609,6 +6607,17 @@ fn mass_local_center(ctx: &WorldRef, id: &str) -> mlua::Result<[f64; 3]> {
         4 => Ok([size[0] / 8., -size[1] / 4., -size[2] / 8.]),
         _ => Err(err("unknown primitive shape")),
     }
+}
+
+/// A candidate part's frame for an exact query test, or None when it can't
+/// be read or isn't finite. A real client's queries never fail because of a
+/// part's state; a part whose joint gave it a NaN frame (a NaN
+/// Motor6D.Transform does: real 0.751 client, 24 Dec 2026, probe nan3) is
+/// simply not where anything can meet it.
+pub(super) fn query_frame(w: &world::World, id: &str) -> Option<CFrameValue> {
+    current_part_frame(w, id, true)
+        .ok()
+        .filter(|f| f.position.iter().chain(f.rotation.iter()).all(|v| v.is_finite()))
 }
 
 fn mass_frame(ctx: &WorldRef, id: &str, need_rotation: bool) -> mlua::Result<CFrameValue> {

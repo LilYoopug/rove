@@ -303,7 +303,6 @@ fn number_and_color_sequence_overloads_wire_roundtrip_and_edge_cases() {
         "NumberSequenceKeypoint.new(-0.1, 1)",
         "NumberSequenceKeypoint.new(1.1, 1)",
         "NumberSequenceKeypoint.new(0.5, 1, -0.1)",
-        "NumberSequenceKeypoint.new(0.5, 0/0)",
         "NumberSequenceKeypoint.new(0.5)",
         "NumberSequenceKeypoint.new(0.5, 1, 0, 2)",
         "NumberSequence.new()",
@@ -317,4 +316,10 @@ fn number_and_color_sequence_overloads_wire_roundtrip_and_edge_cases() {
     ] {
         assert!(lua.load(bad).exec().is_err(), "must reject {bad}");
     }
+    // A NaN or infinite value or envelope is kept (real 0.751 client, 24 Dec
+    // 2026, probe nan7: NumberSequenceKeypoint.new(0, 0/0, math.huge) reads
+    // 0 nan inf).
+    lua.load("local k = NumberSequenceKeypoint.new(0.5, 0/0, math.huge); assert(k.Value ~= k.Value and k.Envelope == math.huge)")
+        .exec()
+        .unwrap();
 }

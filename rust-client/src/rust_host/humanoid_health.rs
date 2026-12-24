@@ -522,10 +522,11 @@ fn take_damage(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::R
         Value::Number(v) => Some(*v),
         _ => None,
     });
+    // A NaN or infinite amount is no error (real 0.751 client, 24 Dec 2026,
+    // probe nan7: TakeDamage(0/0) leaves Health NaN).
     let amount = amount
-        .filter(|v| v.is_finite())
         .filter(|_| args.len() == 1)
-        .ok_or_else(|| err("TakeDamage expects one finite number"))?;
+        .ok_or_else(|| err("TakeDamage expects one number"))?;
     if protected(ctx, id) {
         return Ok(MultiValue::new());
     }

@@ -127,6 +127,13 @@ pub(crate) use pivots::scaling::{
 fn err(message: impl Into<String>) -> mlua::Error {
     mlua::Error::RuntimeError(message.into())
 }
+/// A Vector3 argument as it is, whatever its components.
+fn raw_vector(value: &Value, label: &str) -> mlua::Result<[f64; 3]> {
+    match value {
+        Value::Vector(v) => Ok([v.x() as f64, v.y() as f64, v.z() as f64]),
+        _ => Err(err(format!("{label} expects a Vector3"))),
+    }
+}
 fn vector(value: &Value, label: &str) -> mlua::Result<[f64; 3]> {
     match value {
         Value::Vector(v) => {
@@ -543,42 +550,140 @@ fn set_part_transform(
     };
     match key {
         "CFrame" => {}
-        "Position" => frame.position = vector(&value, "Position")?,
+        // Any float32 vector: a real 0.751 client takes (5e6, -3e6, 2e7) as
+        // it is (24 Dec 2026, probe nan4).
+        "Position" => frame.position = raw_vector(&value, "Position")?,
         "Orientation" | "Rotation" => {
-            let mut a = vector(&value, key)?;
-            for value in &mut a {
-                *value = value.to_radians();
-            }
-            let (sx, cx) = (a[0].sin(), a[0].cos());
-            let (sy, cy) = (a[1].sin(), a[1].cos());
-            let (sz, cz) = (a[2].sin(), a[2].cos());
-            let rx = [1., 0., 0., 0., cx, -sx, 0., sx, cx];
-            let ry = [cy, 0., sy, 0., 1., 0., -sy, 0., cy];
-            let rz = [cz, -sz, 0., sz, cz, 0., 0., 0., 1.];
-            let product = |l: [f64; 9], r: [f64; 9]| {
-                let mut out = [0.; 9];
-                for i in 0..3 {
-                    for j in 0..3 {
-                        for k in 0..3 {
-                            out[i * 3 + j] += l[i * 3 + k] * r[k * 3 + j];
-                        }
-                    }
-                }
-                out
-            };
-            frame.rotation = if key == "Orientation" {
-                product(product(ry, rx), rz)
-            } else {
-                product(product(rx, ry), rz)
-            };
+            let [x, y, z] = raw_vector(&value, key)?.map(degrees_to_radians_f32);
+            frame.rotation =
+                crate::movement_math::euler_rotation(x, y, z, key == "Orientation");
         }
         _ => unreachable!(),
     }
-    // Roblox (checked): a NaN or infinite CFrame write is taken without
-    // error; the part stays where it was here.
-    if frame.position.iter().chain(frame.rotation.iter()).any(|v| !v.is_finite() || v.abs() > f32::MAX as f64) {
+    if !finite_f32_frame(&frame) {
+        return set_non_finite_transform(lua, ctx, id, key);
+    }
+    apply_part_transform(lua, ctx, id, key, frame)
+}
+
+/// Degrees to radians as a real 0.751 client turns an Orientation or
+/// Rotation write into a matrix: in float32, the angle times pi, then over
+/// 180. Matched bit for bit on Orientation (1e7, 0, 0), (0, 123456.7, 0) and
+/// Rotation (0, 0, 98765.4), whose float64 conversion is off by up to a
+/// degree (24 Dec 2026, probe nan5); the matrix is CFrame.fromOrientation's
+/// (YXZ) or CFrame.Angles' (XYZ) of those angles.
+fn degrees_to_radians_f32(degrees: f64) -> f64 {
+    ((degrees as f32 * std::f32::consts::PI) / 180.) as f64
+}
+
+/// Whether every component of a frame fits a float32: NaN, infinite and
+/// overflowing components are what a real client treats as a bad frame
+/// (CFrame.new(1e39, 0, 0) is one: probe nan4, B3).
+pub(super) fn finite_f32_frame(cf: &CFrameValue) -> bool {
+    cf.position.iter().chain(cf.rotation.iter()).all(|v| v.is_finite() && v.abs() <= f32::MAX as f64)
+}
+
+/// Where a real 0.751 client puts a part a bad frame reaches: (0, -1000000,
+/// 0), unrotated, where Workspace.FallenPartsDestroyHeight takes a free part
+/// on the next step (24 Dec 2026, probes nanpart and nan2-nan6 in Work at a
+/// Pizza Place).
+/// A CFrame as JSON with NaN and infinite numbers tagged, for the values a
+/// real client stores as written (Attachment frames, pivots, Grip).
+pub(super) fn raw_frame_json(cf: &CFrameValue) -> Json {
+    let numbers = |v: &[f64]| Json::Array(v.iter().map(|n| values::json_number_tagged(*n)).collect());
+    json!({"$cframe": {"position": numbers(&cf.position), "rotation": numbers(&cf.rotation)}})
+}
+/// A full CFrame read back from JSON whatever its numbers, NaN included.
+pub(super) fn raw_cframe(v: &Json) -> Option<CFrameValue> {
+    let cf = v.get("$cframe")?;
+    let numbers = |key: &str, n: usize| -> Option<Vec<f64>> {
+        let a = cf.get(key)?.as_array().filter(|a| a.len() == n)?;
+        a.iter().map(|x| values::json_number(x).ok()).collect()
+    };
+    let p = numbers("position", 3)?;
+    let r = numbers("rotation", 9)?;
+    Some(CFrameValue::new([p[0], p[1], p[2]], r.try_into().ok()?))
+}
+/// `a * b` without checks, so NaN spreads as it does on Roblox.
+pub(super) fn raw_mul(a: &CFrameValue, b: &CFrameValue) -> CFrameValue {
+    let (r, q) = (a.rotation, b.rotation);
+    let position = std::array::from_fn(|i| {
+        a.position[i] + (0..3).map(|k| r[i * 3 + k] * b.position[k]).sum::<f64>()
+    });
+    let rotation = std::array::from_fn(|n| {
+        let (i, j) = (n / 3, n % 3);
+        (0..3).map(|k| r[i * 3 + k] * q[k * 3 + j]).sum::<f64>()
+    });
+    CFrameValue::new(position, rotation)
+}
+pub(super) fn fallen_frame() -> CFrameValue {
+    CFrameValue::new([0., -1.0e6, 0.], IDENTITY_ROTATION)
+}
+
+/// Whether a part roots its assembly, or has none (it is outside a world).
+/// A part whose assembly can't be worked out (a received one missing the
+/// properties the root choice reads) counts as its own root: a bad frame
+/// written to it must still never raise.
+pub(super) fn roots_own_assembly(ctx: &WorldRef, id: &str) -> mlua::Result<bool> {
+    use crate::rust_host::joint_graph::{Graph, Scope};
+    let root = Graph::build(ctx, Scope::Rigid).and_then(|graph| graph.root(ctx, id));
+    Ok(root.map_or(true, |root| root.is_none_or(|root| root == id)))
+}
+
+/// A CFrame, Position, Orientation or Rotation write whose frame is bad.
+/// Read on a real 0.751 client, 24 Dec 2026 (probes nan2-nan6): it never
+/// raises. Written to any part of an assembly but its root, it is ignored.
+/// Written to the root (or a part on its own, in the world or not), it puts
+/// the part at `fallen_frame()`; a CFrame write carries the rest of the
+/// assembly along, while a Position, Orientation or Rotation write, which
+/// rebases the part's joints instead, leaves each part welded to it at that
+/// same point (a Weld's other part reads (0, -1000000, 0) too).
+fn set_non_finite_transform(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<bool> {
+    // Roblox (checked): Terrain stays at the origin; moving it is no error.
+    if world::is_a(ctx, id, "Terrain") {
         return Ok(true);
     }
+    let fallen = fallen_frame();
+    if !ctx.borrow().nodes.is_live(id) {
+        world::set_property(lua, ctx, id, "CFrame", encode_frame(&fallen))?;
+        return Ok(true);
+    }
+    if !roots_own_assembly(ctx, id)? {
+        return Ok(true);
+    }
+    if key == "CFrame" {
+        return apply_part_transform(lua, ctx, id, key, fallen);
+    }
+    let members = {
+        use crate::rust_host::joint_graph::{Graph, Scope};
+        Graph::build(ctx, Scope::Rigid).and_then(|graph| graph.connected(id, true)).unwrap_or_default()
+    };
+    let before: Vec<(String, Option<Json>)> = members
+        .into_iter()
+        .filter(|member| member != id)
+        .map(|member| {
+            let pose = pivots::pose_property(ctx, &member, "CFrame").ok();
+            (member, pose)
+        })
+        .collect();
+    apply_part_transform(lua, ctx, id, key, fallen.clone())?;
+    // A part held by a rigid socket constraint was carried along; one whose
+    // joint was rebased stayed put, and takes the bad frame's place too.
+    for (member, pose) in before {
+        if pose.is_some() && pivots::pose_property(ctx, &member, "CFrame").ok() == pose {
+            apply_part_transform(lua, ctx, &member, key, fallen.clone())?;
+        }
+    }
+    Ok(true)
+}
+
+fn apply_part_transform(
+    lua: &Lua,
+    ctx: &WorldRef,
+    id: &str,
+    key: &str,
+    mut frame: CFrameValue,
+) -> mlua::Result<bool> {
     // Roblox (checked): Terrain stays at the origin; moving it is no error.
     if world::is_a(ctx, id, "Terrain") {
         return Ok(true);
@@ -801,7 +906,12 @@ fn humanoid_move(
             "Move expects a direction and optional camera-relative flag",
         ));
     }
-    let direction = vector(&args[0], "Move")?;
+    // A real 0.751 client takes a NaN or infinite direction without error
+    // and the Humanoid's MoveDirection stays as it was (24 Dec 2026, probe nan6).
+    let direction = raw_vector(&args[0], "Move")?;
+    if direction.iter().any(|v| !v.is_finite()) {
+        return Ok(MultiValue::new());
+    }
     let relative = match args.get(1) {
         None | Some(Value::Boolean(false)) => false,
         Some(Value::Boolean(true)) => true,
@@ -891,7 +1001,17 @@ fn humanoid_move_to(
     if args.is_empty() || args.len() > 2 {
         return Err(err("MoveTo expects a target Vector3 and an optional BasePart"));
     }
-    let mut target = vector(&args[0], "MoveTo")?;
+    let mut target = raw_vector(&args[0], "MoveTo")?;
+    // A real 0.751 client takes a NaN or infinite point without error and
+    // stores it in WalkToPoint (nan, 0, 0 reads back; 24 Dec 2026, probe
+    // nan6); there is no point to walk to.
+    if target.iter().any(|v| !v.is_finite()) {
+        let part = humanoid_walk_target::part(ctx, args.get(1).unwrap_or(&Value::Nil))?;
+        world::set_property(_lua, ctx, id, "WalkToPoint", values::to_json(_lua, &args[0])?)?;
+        world::set_property(_lua, ctx, id, "WalkToPart",
+            part.as_ref().map_or(Json::Null, |part| json!({"$ref":part})))?;
+        return Ok(MultiValue::new());
+    }
     let mut pending_rotation = false;
     let part = humanoid_walk_target::part(ctx, args.get(1).unwrap_or(&Value::Nil))?;
     // As in Roblox, MoveTo(location, part) takes a world location and keeps
@@ -1768,6 +1888,20 @@ fn vec3_unit(v: [f64; 3], label: &str) -> mlua::Result<[f64; 3]> {
     Ok([v[0] / n, v[1] / n, v[2] / n])
 }
 
+/// A Grip with NaN or infinite parts is kept as written, and so are the
+/// GripPos and axes it implies (real 0.751 client, 24 Dec 2026, probe nan6:
+/// Grip = CFrame.new(0/0, 0, 0) reads back NAN, 0, 0 with GripPos nan, 0, 0).
+fn store_non_finite_grip(lua: &Lua, ctx: &WorldRef, id: &str, cf: &CFrameValue) -> mlua::Result<bool> {
+    let numbers = |v: &[f64]| Json::Array(v.iter().map(|n| values::json_number_tagged(*n)).collect());
+    let r = cf.rotation;
+    world::set_property(lua, ctx, id, "Grip", raw_frame_json(cf))?;
+    world::set_property(lua, ctx, id, "GripPos", json!({"$vector3": numbers(&cf.position)}))?;
+    world::set_property(lua, ctx, id, "GripRight", json!({"$vector3": numbers(&[r[0], r[3], r[6]])}))?;
+    world::set_property(lua, ctx, id, "GripUp", json!({"$vector3": numbers(&[r[1], r[4], r[7]])}))?;
+    world::set_property(lua, ctx, id, "GripForward", json!({"$vector3": numbers(&[-r[2], -r[5], -r[8]])}))?;
+    Ok(true)
+}
+
 fn sync_tool_grip_fields(lua: &Lua, ctx: &WorldRef, id: &str, cf: &CFrameValue) -> mlua::Result<()> {
     let right = [cf.rotation[0], cf.rotation[3], cf.rotation[6]];
     let up = [cf.rotation[1], cf.rotation[4], cf.rotation[7]];
@@ -1792,7 +1926,10 @@ fn get_tool_property(
     if let Ok(raw) = world::get_property(ctx, id, key) {
         if !raw.is_null() {
             if key == "Grip" {
-                let cf = cframe_from_json_lenient(&raw)?;
+                // A Grip stored with NaN parts reads back through the codec.
+                let Ok(cf) = cframe_from_json_lenient(&raw) else {
+                    return world::value_from_json(lua, ctx, &raw).map(Some);
+                };
                 return Ok(Some(Value::UserData(super::cframe::new_userdata(lua, cf.to_f32())?)));
             }
             return world::value_from_json(lua, ctx, &raw).map(Some);
@@ -1842,6 +1979,9 @@ fn set_tool_property(
     match key {
         "Grip" => {
             let mut cf = cframe_arg(&value)?;
+            if cf.rotation_known && !finite_f32_frame(&cf) {
+                return store_non_finite_grip(lua, ctx, id, &cf);
+            }
             if !cf.rotation_known
                 || cf.position.iter().any(|x| !x.is_finite() || x.abs() > 1.0e6)
             {
@@ -1853,6 +1993,14 @@ fn set_tool_property(
             Ok(true)
         }
         "GripPos" => {
+            if let Value::Vector(v) = &value {
+                let raw = [v.x() as f64, v.y() as f64, v.z() as f64];
+                if raw.iter().any(|x| !x.is_finite()) {
+                    let mut cf = read_tool_grip(ctx, id);
+                    cf.position = raw;
+                    return store_non_finite_grip(lua, ctx, id, &cf);
+                }
+            }
             let pos = vector(&value, "GripPos")?;
             let mut cf = read_tool_grip(ctx, id);
             cf.position = pos;

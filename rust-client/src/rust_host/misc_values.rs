@@ -1246,7 +1246,7 @@ pub(super) struct QueryIds(Option<Rc<QueryRows>>);
 #[derive(Clone, Debug, Default)]
 struct QueryRows {
     ids: Vec<String>,
-    order: std::cell::OnceCell<Box<[u16]>>,
+    order: std::cell::OnceCell<Box<[u32]>>,
 }
 
 impl From<Vec<String>> for QueryIds {
@@ -1277,13 +1277,12 @@ impl QueryIds {
     pub(super) fn contains_id(&self, id: &str) -> bool {
         let Some(rows) = self.0.as_ref() else { return false };
         let ids = &rows.ids;
-        // Authored lists are limited to 4096. Decoded or internal lists
-        // need not fit in u16; never truncate a candidate.
-        if ids.len() <= 8 || ids.len() > u16::MAX as usize {
+        // Lists of any length: never truncate a candidate.
+        if ids.len() <= 8 || ids.len() > u32::MAX as usize {
             return ids.iter().any(|entry| entry == id);
         }
         let order = rows.order.get_or_init(|| {
-            let mut order: Box<[_]> = (0..ids.len() as u16).collect();
+            let mut order: Box<[_]> = (0..ids.len() as u32).collect();
             order.sort_unstable_by_key(|&i| ids[i as usize].as_str());
             order
         });
@@ -1584,7 +1583,7 @@ macro_rules! add_common_query_methods {
                 return Err(err("Expected a table or Instance"));
             }
             let ids = parse_ids_single_or_table(first, &v.world)?;
-            if v.legacy.len() + ids.len() > 4096 {
+            if v.legacy.len() + ids.len() > MAX_FILTER_IDS {
                 return Err(err("spatial query filter limit exceeded"));
             }
             if !ids.is_empty() {
@@ -1690,6 +1689,12 @@ fn parse_ids(v: Value, w: &Weak<RefCell<World>>) -> Result<Vec<String>> {
     validate_world_ids(&ids, w)?;
     Ok(ids)
 }
+/// How long and how deeply nested a filter list may be. A real 0.751 client
+/// takes 10000 instances (and AddToFilter of 10000 more) and a list nested 80
+/// tables deep (24 Dec 2026, probe nan6); these bounds only keep a runaway
+/// list from exhausting memory or the stack.
+const MAX_FILTER_IDS: usize = 1 << 20;
+const MAX_FILTER_DEPTH: usize = 1024;
 /// Roblox's reading of a filter list (checked): the array items 1..#t in
 /// order, nils skipped, nested tables flattened, keyed entries ignored;
 /// anything else in the array is refused.
@@ -1700,7 +1705,7 @@ fn collect_filter_ids(
     depth: usize,
     seen: &mut std::collections::HashMap<usize, Option<(std::ops::Range<usize>, usize)>>,
 ) -> Result<usize> {
-    if depth > 64 {
+    if depth > MAX_FILTER_DEPTH {
         return Err(err("spatial query filter limit exceeded"));
     }
     // Only nested tables need memoization. None marks a table on the
@@ -1712,7 +1717,7 @@ fn collect_filter_ids(
             let Some((range, height)) = entry else {
                 return Err(err("spatial query filter limit exceeded"));
             };
-            if depth + height > 64 || start + range.len() > 4096 {
+            if depth + height > MAX_FILTER_DEPTH || start + range.len() > MAX_FILTER_IDS {
                 return Err(err("spatial query filter limit exceeded"));
             }
             ids.extend_from_within(range.clone());
@@ -1731,7 +1736,7 @@ fn collect_filter_ids(
             x => {
                 let id = world::instance_id_in(&x, owner)
                     .ok_or_else(|| err("Invalid value type; table must only contain Instances and other tables"))?;
-                if ids.len() >= 4096 {
+                if ids.len() >= MAX_FILTER_IDS {
                     return Err(err("spatial query filter limit exceeded"));
                 }
                 ids.push(id);

@@ -896,22 +896,27 @@ fn root_cframe_and_part_pivot_preflight_before_local_pose_changes() {
     assert!(world.borrow().effects.get("movement_intents").is_none_or(|v| v.as_array().unwrap().is_empty()));
     super::limit_actor_intents(&lua, 256);
     lua.load(r#"
-        -- Roblox (checked) takes a NaN/infinite CFrame without error; the
-        -- root stays put here.
+        -- A real 0.751 client takes a NaN or infinite CFrame without error
+        -- and puts the root at (0, -1000000, 0), its welded part following
+        -- (24 Dec 2026, probes nan2-nan6).
         assert(pcall(function() r.CFrame=CFrame.new(math.huge,0,0) end))
+        assert(r.Position==Vector3.new(0,-1e6,0), tostring(r.Position))
+        assert(c.OtherPart.Position-r.Position==other.Position-old.Position)
         assert(not pcall(function() r.CFrame=CFrame.new(1e10,0,0) end))
         -- Roblox accepts a zero or mirrored rotation (checked on a live server);
         -- they're covered in model_pivots and the teleport tests.
-        assert(r.CFrame==old and c.OtherPart.CFrame==other)
         r.CFrame=CFrame.new(10,3,0)
         assert(c.OtherPart.Position==Vector3.new(12,3,0))
     "#).exec().unwrap();
     let w = world.borrow();
     let commands = w.effects["movement_intents"].as_array().unwrap();
-    assert_eq!(commands.len(), 1);
-    assert_eq!(commands[0]["kind"], "PivotTo");
-    assert_eq!(commands[0]["instance_id"], "char");
-    assert_eq!(commands[0]["root_id"], "root");
+    // The fallen root moved the character too, then the last write did.
+    assert_eq!(commands.len(), 2);
+    for command in commands {
+        assert_eq!(command["kind"], "PivotTo");
+        assert_eq!(command["instance_id"], "char");
+        assert_eq!(command["root_id"], "root");
+    }
 }
 
 #[test]
