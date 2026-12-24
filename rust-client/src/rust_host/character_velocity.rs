@@ -1,7 +1,7 @@
 //! Forward current local-character root velocity and body-mover edits to the prediction owner.
 use super::*;
 use crate::rust_host::frame_phases::local_physics::SpinRow;
-use std::{cell::RefCell, collections::HashMap};
+use std::{cell::RefCell, collections::{HashMap, HashSet}};
 
 /// Whether `id` is, or sits inside, a model directly under Workspace that is named like
 /// the local player (their character), without resolving `Player.Character`.
@@ -611,6 +611,153 @@ fn spin_command(ctx: &WorldRef, assembly: &CharacterAssembly<'_>) -> Option<Spin
     Some(SpinCommand { locks_yaw, target, cost, group })
 }
 
+/// Every class whose instances the readers above look through for a drive of
+/// the local character's assembly.
+const MOVER_CLASSES: [&str; 10] = [
+    "BodyVelocity", "LinearVelocity", "BodyForce", "BodyThrust", "VectorForce", "Torque",
+    "AngularVelocity", "BodyAngularVelocity", "AlignOrientation", "BodyGyro",
+];
+
+/// Whether a mover drives the assembly: its part, found as each reader finds
+/// it, is a member. When none does, every reader finds nothing. `watched`
+/// collects the records (other than movers, attachments and the parts) that
+/// decided where each constraint acts.
+fn any_mover_on(ctx: &WorldRef, assembly: &CharacterAssembly<'_>, watched: &mut HashSet<String>) -> bool {
+    #[cfg(test)]
+    SEARCHES.with(|count| count.set(count.get() + 1));
+    for class in MOVER_CLASSES {
+        let ids = {
+            let w = ctx.borrow();
+            if w.nodes.class_count(&[class]) == 0 { continue; }
+            w.nodes.class_ids_unordered(&[class])
+        };
+        for id in ids {
+            let driven = crate::rust_host::frame_phases::local_physics::mover_driven_part_watching(
+                ctx, &id, class, |link| { watched.insert(link.to_owned()); },
+            );
+            if driven.is_some_and(|part| assembly.contains(&part)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+thread_local! {
+    static SEARCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+#[path = "character_velocity_quiet_tests.rs"]
+mod quiet_tests;
+
+/// The last answer of `sync_movers` when no mover drove the local character
+/// (and none was reported), with what it read. It runs after every property
+/// write and pose batch; Jailbreak and Arsenal keep hundreds of movers on
+/// other assemblies and write GUI and poses many times a frame, so finding
+/// again that none acts on the character was a seventh of Jailbreak's VM time.
+#[derive(Default)]
+struct QuietMovers(RefCell<Option<QuietMemo>>);
+
+struct QuietMemo {
+    world: u64,
+    cursor: world::SyncCursor,
+    local_player: Option<String>,
+    /// `Player.Character` when read, and the root found in it.
+    character: Option<String>,
+    root: Option<(String, String, String)>,
+    /// The joint graph's mark and the root's assembly when read.
+    assembly: Option<((u64, usize), Option<Vec<String>>)>,
+    /// Records whose general edits can change the answer: the player, the
+    /// character, its children, the parts its references name, and the
+    /// links between each constraint's attachment and its part.
+    watched: HashSet<String>,
+}
+
+/// Whether the last quiet answer stands: the same world, player, character,
+/// root and assembly, and no general edit since to a watched record, a child
+/// of the character, a mover or an attachment (an edit to one of those also
+/// names a new one). Pose and motion writes cannot reparent, retarget,
+/// rename or create anything, so they never change the answer.
+fn still_quiet(lua: &Lua, ctx: &WorldRef) -> bool {
+    let Some(mut memo) = lua.app_data_ref::<QuietMovers>().and_then(|q| q.0.borrow_mut().take()) else {
+        return false;
+    };
+    {
+        let w = ctx.borrow();
+        if memo.world != w.uid
+            || memo.local_player.as_deref() != w.snapshot.get("local_player").and_then(Json::as_str)
+        {
+            return false;
+        }
+        let watch_movers = memo.root.is_some();
+        let character = memo.character.as_deref();
+        let mut relevant = false;
+        let readable = w.nodes.physics_changes_with_motion_since(memo.cursor, |id, pose, motion| {
+            if relevant || pose || motion {
+                return;
+            }
+            relevant = memo.watched.contains(id)
+                || w.nodes.ancestry_ref(id).is_some_and(|(class, _, parent)| {
+                    (character.is_some() && parent == character)
+                        || (watch_movers
+                            && (MOVER_CLASSES.contains(&class) || world::class_is_a_pub(class, "Attachment")))
+                });
+        });
+        if !readable || relevant {
+            return false;
+        }
+    }
+    if let (Some((_, _, root)), Some((mark, members))) = (&memo.root, &mut memo.assembly) {
+        let now = crate::rust_host::joint_graph::Graph::topology_mark(ctx);
+        if now != *mark {
+            if crate::rust_host::geometry::mass_assembly_members(ctx, root).ok() != *members {
+                return false;
+            }
+            *mark = now;
+        }
+    }
+    memo.cursor = ctx.borrow().nodes.sync_cursor();
+    if let Some(quiet) = lua.app_data_ref::<QuietMovers>() {
+        *quiet.0.borrow_mut() = Some(memo);
+    }
+    true
+}
+
+/// Keep a quiet answer read from `cursor` on. `watched` holds what the mover
+/// search read; this adds what finding the character and its root read.
+fn remember_quiet(
+    lua: &Lua,
+    ctx: &WorldRef,
+    cursor: world::SyncCursor,
+    root: Option<(String, String, String)>,
+    assembly: Option<((u64, usize), Option<Vec<String>>)>,
+    mut watched: HashSet<String>,
+) {
+    let local_player = ctx.borrow().snapshot.get("local_player").and_then(Json::as_str).map(str::to_owned);
+    let reference = |id: &str, key: &str| {
+        property(ctx, id, key).ok().and_then(|v| v["$ref"].as_str().map(str::to_owned))
+    };
+    let character = local_player.as_deref().and_then(|player| reference(player, "Character"));
+    watched.extend(local_player.clone());
+    if let Some(character) = &character {
+        let children = world::children(ctx, character);
+        for child in &children {
+            if world::is_a(ctx, child, "Humanoid") {
+                watched.extend(reference(child, "RootPart"));
+            }
+        }
+        watched.extend(reference(character, "PrimaryPart"));
+        watched.extend(children);
+        watched.insert(character.clone());
+    }
+    let world = ctx.borrow().uid;
+    if let Some(quiet) = lua.app_data_ref::<QuietMovers>() {
+        *quiet.0.borrow_mut() = Some(QuietMemo { world, cursor, local_player, character, root, assembly, watched });
+    }
+}
+
 pub(super) fn sync_movers(lua: &Lua, ctx: &WorldRef, strict_queue: bool) -> mlua::Result<()> {
     if replaying_intents(lua) || world::uses_actor_namespace(ctx) {
         return Ok(());
@@ -622,7 +769,8 @@ pub(super) fn sync_movers(lua: &Lua, ctx: &WorldRef, strict_queue: bool) -> mlua
     // This runs after every property change. With no mover in the world and
     // none reported before, there is nothing to work out (finding the local
     // character's root alone was a quarter of a property write).
-    if !state.borrow().contains_key(&world_key) {
+    let reported = state.borrow().contains_key(&world_key);
+    if !reported {
         let world = ctx.borrow();
         if world.nodes.class_count(&["BodyVelocity"]) == 0
             && world.nodes.class_count(&["LinearVelocity"]) == 0
@@ -633,16 +781,30 @@ pub(super) fn sync_movers(lua: &Lua, ctx: &WorldRef, strict_queue: bool) -> mlua
         {
             return Ok(());
         }
+        drop(world);
+        if still_quiet(lua, ctx) {
+            return Ok(());
+        }
     }
+    // Taken before anything is read, so every later edit is seen.
+    let cursor = ctx.borrow().nodes.sync_cursor();
     let Some((player, character, root)) = local_root(ctx) else {
         state.borrow_mut().remove(&world_key);
+        remember_quiet(lua, ctx, cursor, None, None, HashSet::new());
         return Ok(());
     };
 
     let assembly = CharacterAssembly { ctx, root: &root, members: Default::default(), mass: Default::default() };
-    let desired = active_character_mover_velocity(lua, ctx, &assembly);
-    let lift = vertical_accel(ctx, &assembly);
-    let yaw = spin_command(ctx, &assembly);
+    // No mover drives the assembly: each reader below would find none.
+    let mut watched = HashSet::new();
+    let topology = crate::rust_host::joint_graph::Graph::topology_mark(ctx);
+    let quiet = !any_mover_on(ctx, &assembly, &mut watched);
+    let (desired, lift, yaw) = if quiet {
+        (None, 0., None)
+    } else {
+        (active_character_mover_velocity(lua, ctx, &assembly), vertical_accel(ctx, &assembly), spin_command(ctx, &assembly))
+    };
+    let members = quiet.then(|| assembly.parts().map(<[String]>::to_vec));
     let unchanged = {
         let guard = state.borrow();
         match guard.get(&world_key) {
@@ -652,6 +814,9 @@ pub(super) fn sync_movers(lua: &Lua, ctx: &WorldRef, strict_queue: bool) -> mlua
         }
     };
     if unchanged {
+        if let Some(members) = members.filter(|_| !reported) {
+            remember_quiet(lua, ctx, cursor, Some((player, character, root)), Some((topology, members)), watched);
+        }
         return Ok(());
     }
 
@@ -683,6 +848,10 @@ pub(super) fn sync_movers(lua: &Lua, ctx: &WorldRef, strict_queue: bool) -> mlua
         guard.insert(world_key, (root, desired, lift, yaw));
     } else {
         guard.remove(&world_key);
+        drop(guard);
+        if let Some(members) = members {
+            remember_quiet(lua, ctx, cursor, Some((player, character, root)), Some((topology, members)), watched);
+        }
     }
     Ok(())
 }
@@ -825,6 +994,7 @@ pub(super) fn install(lua: &Lua, ctx: &WorldRef) {
     if lua.app_data_ref::<MoverState>().is_none() {
         lua.set_app_data(MoverState::default());
         lua.set_app_data(MoverOrder::default());
+        lua.set_app_data(QuietMovers::default());
     }
     for key in [
         "P",

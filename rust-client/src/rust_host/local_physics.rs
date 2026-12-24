@@ -4129,7 +4129,27 @@ fn mechanical_constraint_wants_wake(
 fn attachment_owner<'a>(
     w: &'a world::World,
     att_id: &str,
+    visit_parent: impl FnMut(&str),
+) -> Option<std::borrow::Cow<'a, str>> {
+    attachment_owner_tracing(w, att_id, visit_parent, |_| {})
+}
+
+/// The part an attachment acts on, also naming every record the walk read on
+/// the way except the attachment and that part: an edit to one of those (or
+/// to an attachment, or its arrival when missing) can change the answer.
+pub(crate) fn attachment_owner_watching(
+    w: &world::World,
+    att_id: &str,
+    watch: impl FnMut(&str),
+) -> Option<String> {
+    attachment_owner_tracing(w, att_id, |_| {}, watch).map(std::borrow::Cow::into_owned)
+}
+
+fn attachment_owner_tracing<'a>(
+    w: &'a world::World,
+    att_id: &str,
     mut visit_parent: impl FnMut(&str),
+    mut watch: impl FnMut(&str),
 ) -> Option<std::borrow::Cow<'a, str>> {
     let (class, true, Some(mut id)) = w.nodes.ancestry_header(att_id)? else {
         return None;
@@ -4138,7 +4158,8 @@ fn attachment_owner<'a>(
         return None;
     }
     for _ in 0..w.nodes.len().min(100_000) {
-        let (class, true, parent) = w.nodes.ancestry_header(&id)? else {
+        let Some((class, true, parent)) = w.nodes.ancestry_header(&id) else {
+            watch(&id);
             return None;
         };
         if world::class_is_a_pub(class, "BasePart") {
@@ -4146,6 +4167,7 @@ fn attachment_owner<'a>(
             // for joint resolution but never creates a dynamic body for it.
             return Some(id);
         }
+        watch(&id);
         if world::class_is_a_pub(class, "Attachment") {
             visit_parent(&id);
         } else if crate::rust_host::joint_graph::attachment_boundary(class) {
@@ -10194,8 +10216,11 @@ pub(crate) fn primitive_count(lua: &Lua, ctx: &world::WorldRef, workspace: &str)
             return previous.count;
         }
     }
-    let count = w.nodes.matching_class_ids(|cls| crate::engine_classes::static_class_is_a(cls, "BasePart"))
-        .filter(|id| in_world_root(&w, id, workspace)).count() as i64;
+    let count = count_in_world_root(
+        &w,
+        w.nodes.matching_class_ids(|cls| crate::engine_classes::static_class_is_a(cls, "BasePart")),
+        workspace,
+    ) as i64;
     if let Some(previous) = cached.as_mut() {
         if previous.root.as_ref() != workspace { previous.root = workspace.into(); }
         previous.stamp = stamp;
@@ -11047,23 +11072,28 @@ pub(crate) enum SpinRow {
     Gyro { rotation: [f64; 9], gain: f64, damping: f64, limits: [Option<f64>; 3] },
 }
 
+/// The part a mover drives, as build_mover_spec finds it: its parent (Body*)
+/// or the part its Attachment0 is on (constraints). `watch` is told the other
+/// records that decided it (see `attachment_owner_watching`).
+pub(crate) fn mover_driven_part_watching(ctx: &world::WorldRef, id: &str, class: &str,
+    watch: impl FnMut(&str)) -> Option<String> {
+    if class.starts_with("Body") {
+        return ctx.borrow().nodes.live_parent(id);
+    }
+    let attachment = read_ref(ctx, id, "Attachment0")?;
+    attachment_owner_watching(&ctx.borrow(), &attachment, watch)
+}
+
+fn mover_driven_part(ctx: &world::WorldRef, id: &str, class: &str) -> Option<String> {
+    mover_driven_part_watching(ctx, id, class, |_| {})
+}
+
 pub(crate) fn character_spin_drive(ctx: &world::WorldRef, id: &str, class: &str, root: &str,
     belongs: impl Fn(&str) -> bool) -> Option<(bool, Option<SpinRow>)> {
-    // The part a mover drives is its parent (Body*) or Attachment0's body
-    // (constraints), as build_mover_spec finds it. Most movers in a world
-    // are not on the local character; skip them before the ancestry walks
-    // and spec reads (this ran for every mover on every property write:
-    // a fifth of Brookhaven's VM time).
-    let driven = {
-        let w = ctx.borrow();
-        if class.starts_with("Body") {
-            w.nodes.live_parent(id)
-        } else {
-            read_ref(ctx, id, "Attachment0")
-                .and_then(|attachment| attachment_owner(&w, &attachment, |_| {}).map(|owner| owner.into_owned()))
-        }
-    };
-    if !driven.as_deref().is_some_and(&belongs) { return None; }
+    // Most movers in a world are not on the local character; skip them
+    // before the ancestry walks and spec reads (this ran for every mover on
+    // every property write: a fifth of Brookhaven's VM time).
+    if !mover_driven_part(ctx, id, class).as_deref().is_some_and(&belongs) { return None; }
     let workspace = ctx.borrow().services.get("Workspace")?.clone();
     let in_scope = |p: &str| in_world_root(&ctx.borrow(), p, &workspace);
     if !in_scope(id) { return None; }
@@ -11166,7 +11196,11 @@ impl VerticalLift {
 }
 
 pub(crate) fn accumulate_character_load(lift: &mut VerticalLift, ctx: &world::WorldRef, id: &str, class: &str,
-    belongs: impl FnOnce(&str) -> bool, center: impl FnOnce() -> Option<[f64; 3]>) -> Option<()> {
+    belongs: impl Fn(&str) -> bool, center: impl FnOnce() -> Option<[f64; 3]>) -> Option<()> {
+    // The part a force drives, as build_mover_spec finds it: skip the forces
+    // on other assemblies before the ancestry walk and the spec reads (every
+    // VectorForce of every car in Jailbreak, on every property write).
+    if !mover_driven_part(ctx, id, class).as_deref().is_some_and(&belongs) { return None; }
     let workspace = ctx.borrow().services.get("Workspace")?.clone();
     let in_scope = |p: &str| in_world_root(&ctx.borrow(), p, &workspace);
     if !in_scope(id) { return None; }
@@ -11513,6 +11547,46 @@ fn in_world_root(w: &world::World, start: &str, ancestor: &str) -> bool {
 fn valid_floor_parent(w: &world::World, support: &str, scene: &str, humanoid: &str) -> bool {
     let Some(character) = w.nodes.live_parent_str(humanoid) else { return false };
     in_world_root_except(w, support, scene, Some(character.as_ref()))
+}
+
+/// How many of `ids` are `in_world_root` of `root`, deciding each shared
+/// ancestor once. Parts of a scene share long chains of models and folders:
+/// walking every part's ancestry to the root took most of a Stats read in
+/// Arsenal (thousands of parts, counted again whenever the scene changes).
+pub(super) fn count_in_world_root<'a>(
+    w: &'a world::World,
+    ids: impl Iterator<Item = &'a str>,
+    root: &str,
+) -> usize {
+    let mut known: HashMap<&'a str, bool> = HashMap::new();
+    let mut chain: Vec<&'a str> = Vec::new();
+    let mut count = 0;
+    for id in ids {
+        chain.clear();
+        let mut cur = id;
+        // The same steps as in_world_root_except, each node's answer kept.
+        let verdict = loop {
+            if let Some(&known) = known.get(cur) {
+                break known;
+            }
+            if cur == root {
+                break w.nodes.is_live(cur);
+            }
+            if chain.len() > w.nodes.len() {
+                break false;
+            }
+            chain.push(cur);
+            match w.nodes.ancestry_ref(cur) {
+                Some((class, true, Some(parent))) if !matches!(class, "WorldModel" | "Workspace") => cur = parent,
+                _ => break false,
+            }
+        };
+        for &node in &chain {
+            known.insert(node, verdict);
+        }
+        count += usize::from(verdict);
+    }
+    count
 }
 
 pub(super) fn in_world_root_except(w: &world::World, start: &str, ancestor: &str, exclude: Option<&str>) -> bool {
@@ -12327,6 +12401,10 @@ mod water_tests;
 #[cfg(test)]
 #[path = "physics_frame_budget_tests.rs"]
 mod frame_budget_tests;
+
+#[cfg(test)]
+#[path = "local_physics_root_count_tests.rs"]
+mod root_count_tests;
 
 #[cfg(test)]
 mod tests {

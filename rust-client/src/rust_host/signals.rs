@@ -98,7 +98,7 @@ struct ClosedEntry {
 }
 
 pub struct SignalHub {
-    signals: RawHashMap<SignalKey, Vec<ConnectionRecord>, RandomState>,
+    signals: RawHashMap<SignalKey, Vec<ConnectionRecord>, foldhash::fast::RandomState>,
     /// Share signal names with the primary index. The common single-signal
     /// instance needs no secondary allocation or scan at destruction.
     keyed_instances: RawHashMap<ClosedKey, InstanceSignals, foldhash::fast::RandomState>,
@@ -120,7 +120,7 @@ pub struct SignalHub {
 impl Default for SignalHub {
     fn default() -> Self {
         Self {
-            signals: RawHashMap::with_hasher(RandomState::new()),
+            signals: RawHashMap::with_hasher(Default::default()),
             keyed_instances: RawHashMap::with_hasher(Default::default()),
             keys_by_name: RawHashMap::with_hasher(RandomState::new()),
             closed_instances: RawHashMap::with_hasher(RandomState::new()),
@@ -1343,9 +1343,12 @@ pub(super) fn ids_with_receivers(lua: &Lua, ctx: &WorldRef) -> HashSet<Arc<str>>
 /// A receipt needs only IDs of subscribed hierarchy signals, never cloned Lua
 /// callbacks or a persistent index of every instance in the world.
 pub(super) fn observed_ids(lua: &Lua, ctx: &WorldRef, names: &[&str]) -> HashMap<String, HashSet<String>> {
+    observed_ids_in(lua, world_key(ctx), names)
+}
+
+fn observed_ids_in(lua: &Lua, expected_world: usize, names: &[&str]) -> HashMap<String, HashSet<String>> {
     let Some(hub) = lua.app_data_ref::<SignalHubRef>().map(|hub| hub.clone()) else { return HashMap::new() };
     let mut observed = HashMap::<String, HashSet<String>>::new();
-    let expected_world = world_key(ctx);
     let hub = hub.borrow();
     if names.iter().all(|name| !hub.keys_by_name.contains_key(*name)) {
         return observed;
@@ -1376,10 +1379,7 @@ pub(super) fn observed_ids(lua: &Lua, ctx: &WorldRef, names: &[&str]) -> HashMap
         let Some(records) = records else {
             continue;
         };
-        if *owner == expected_world && records.iter().any(|record| {
-            record.connected && record.enabled && !record.native && record.is_live(lua)
-                && (record.callback.is_some() || record.waiter.is_some())
-        }) {
+        if *owner == expected_world && records.iter().any(|record| live_listener(lua, record)) {
             if let Some(ids) = observed.get_mut(name.as_ref()) {
                 ids.insert(id.as_ref().to_owned());
             } else {
@@ -1390,6 +1390,71 @@ pub(super) fn observed_ids(lua: &Lua, ctx: &WorldRef, names: &[&str]) -> HashMap
         }
     }
     observed
+}
+
+/// What `observed_ids` answers, asked one instance at a time: a reparent or a
+/// receipt asks about a few ancestors and the moved subtree, while listing
+/// every live hierarchy connection in the game first (games connect
+/// AncestryChanged and Destroying on thousands of instances) was a seventh of
+/// Jailbreak's VM time. Reads the hub on each question; nothing may change
+/// the hub between the questions of one plan.
+pub(super) struct Listeners<'a> {
+    lua: &'a Lua,
+    hub: Option<SignalHubRef>,
+    world: usize,
+    every: RefCell<HashMap<String, Rc<HashSet<String>>>>,
+}
+
+fn live_listener(lua: &Lua, record: &ConnectionRecord) -> bool {
+    record.connected && record.enabled && !record.native && record.is_live(lua)
+        && (record.callback.is_some() || record.waiter.is_some())
+}
+
+pub(super) fn listeners<'a>(lua: &'a Lua, ctx: &WorldRef) -> Listeners<'a> {
+    Listeners {
+        lua,
+        hub: lua.app_data_ref::<SignalHubRef>().map(|hub| hub.clone()),
+        world: world_key(ctx),
+        every: RefCell::default(),
+    }
+}
+
+impl Listeners<'_> {
+    /// Whether `id` has a live connection on `name`, as `observed_ids` would list it.
+    pub(super) fn listens(&self, name: &str, id: &str) -> bool {
+        let Some(hub) = &self.hub else { return false };
+        hub.borrow().signals.get(&SignalKeyRef(self.world, id, name))
+            .is_some_and(|records| records.iter().any(|record| live_listener(self.lua, record)))
+    }
+
+    /// At least the number of instances `every(name)` holds: those that ever had
+    /// a connection on `name` and still have its key.
+    pub(super) fn bound(&self, name: &str) -> usize {
+        let Some(hub) = &self.hub else { return 0 };
+        hub.borrow().keys_by_name.get(name).map_or(0, |keyed| keyed.len())
+    }
+
+    /// Every instance of this world with a live connection on `name`.
+    pub(super) fn every(&self, name: &str) -> Rc<HashSet<String>> {
+        if let Some(set) = self.every.borrow().get(name) {
+            return set.clone();
+        }
+        let set = Rc::new(observed_ids_in(self.lua, self.world, &[name]).remove(name).unwrap_or_default());
+        self.every.borrow_mut().insert(name.to_owned(), set.clone());
+        set
+    }
+
+    /// Whether no instance of this world has a live connection on any of `names`.
+    pub(super) fn none(&self, names: &[&str]) -> bool {
+        let Some(hub) = &self.hub else { return true };
+        let hub = hub.borrow();
+        names.iter().all(|&name| hub.keys_by_name.get(name).is_none_or(|keyed| {
+            keyed.keys().filter(|(owner, _)| *owner == self.world).all(|(owner, id)| {
+                hub.signals.get(&SignalKeyRef(*owner, id.as_ref(), name))
+                    .is_none_or(|records| !records.iter().any(|record| live_listener(self.lua, record)))
+            })
+        }))
+    }
 }
 
 /// Fire a synthetic local event, preserving the full Luau argument tuple.
@@ -2314,14 +2379,20 @@ pub fn install(lua: &Lua, _ctx: &WorldRef) -> Result<()> {
 }
 
 #[cfg(test)]
+#[path = "signals_listeners_tests.rs"]
+mod listeners_tests;
+
+#[cfg(test)]
 pub(crate) fn borrowed_key_hashes_match(world_id: usize, id: &str, name: &str) -> bool {
     use std::hash::BuildHasher;
     let state = RandomState::new();
+    let fast = foldhash::fast::RandomState::default();
     let owned: SignalKey = (world_id, Arc::from(id), Arc::from(name));
     let borrowed = SignalKeyRef(world_id, id, name);
     let closed_owned: ClosedKey = (world_id, Arc::from(id));
     let closed_borrowed = ClosedKeyRef(world_id, id);
     state.hash_one(&owned) == state.hash_one(&borrowed)
+        && fast.hash_one(&owned) == fast.hash_one(&borrowed)
         && borrowed.equivalent(&owned)
         && state.hash_one(&closed_owned) == state.hash_one(&closed_borrowed)
         && closed_borrowed.equivalent(&closed_owned)

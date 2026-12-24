@@ -3206,6 +3206,10 @@ mod graph_cache_tests {
 }
 
 #[cfg(test)]
+#[path = "joint_graph_world_root_tests.rs"]
+mod world_root_tests;
+
+#[cfg(test)]
 mod incremental_tests {
     use super::*;
     use crate::rust_host::world::World;

@@ -2213,12 +2213,7 @@ impl NodeMap {
                 return ids;
             }
         }
-        let ids: Vec<String> = self
-            .records
-            .iter()
-            .filter(|entry| classes.contains(&entry.class_name()))
-            .map(|entry| entry.id().to_owned())
-            .collect();
+        let ids = self.class_ids_in_table_order(classes);
         if key.len() <= MAX_CACHED_ID_BYTES && ids.len() <= MAX_CACHED_CHILDREN {
             let mut cache = self.class_members_cache.borrow_mut();
             if cache.len() >= MAX_CLASS_CACHE_ENTRIES {
@@ -2228,6 +2223,38 @@ impl NodeMap {
             cache.push((key.into(), compact));
         }
         ids
+    }
+    /// Every entry of any of `classes`, in table iteration order, read from the
+    /// class index: each member's table slot is looked up and the members are
+    /// sorted by it, which is the order a walk over the whole table meets them.
+    /// The member lists above are dropped whenever the table resizes or such
+    /// a node changes, and Arsenal and Jailbreak dropped them every frame (they
+    /// create and forget instances all the time); every rebuild then walked a
+    /// hundred thousand records to find a few Players or none of the Actors.
+    fn class_ids_in_table_order(&self, classes: &[&str]) -> Vec<String> {
+        let mut tracked = self.tracked_classes.borrow_mut();
+        self.track_classes(&mut tracked, classes);
+        let mut slots: Vec<(usize, &str)> = Vec::new();
+        for (index, class) in classes.iter().enumerate() {
+            // A class named twice is listed once, as the walk lists it.
+            if classes[..index].contains(class) {
+                continue;
+            }
+            let Some(ids) = tracked.get(*class) else { continue };
+            slots.reserve(ids.len());
+            for id in ids {
+                let id: &str = id;
+                let hash = self.hashes.hash_one(id);
+                let Some(slot) = self.records.find_bucket_index(hash, |entry| entry.id() == id) else {
+                    continue;
+                };
+                if self.records.get_bucket(slot).is_some_and(|entry| entry.class_name() == *class) {
+                    slots.push((slot, id));
+                }
+            }
+        }
+        slots.sort_unstable_by_key(|&(slot, _)| slot);
+        slots.into_iter().map(|(_, id)| id.to_owned()).collect()
     }
     pub fn first_live_of_class(&self, class: &str) -> Option<&Node> {
         self.first_live_id_of_class(class)
@@ -2746,6 +2773,10 @@ impl NodeMap {
         Some(())
     }
 }
+
+#[cfg(test)]
+#[path = "world_nodes_class_order_tests.rs"]
+mod class_order_tests;
 
 #[cfg(test)]
 mod tests {

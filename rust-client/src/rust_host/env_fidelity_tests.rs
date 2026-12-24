@@ -788,11 +788,21 @@ fn stats_render_members_estimate_a_drawn_frame() {
         local cpu, gpu = stats.RenderCPUFrameTime, stats.RenderGPUFrameTime
         assert(cpu > 0.003 and cpu < 0.05, cpu)
         assert(gpu > 0.0005 and gpu < 0.05, gpu)
-        -- More parts, more drawing.
+        -- More parts, more drawing, from the next drawn frame on: these
+        -- describe the frame last drawn.
         for i = 1, 400 do Instance.new("Part", workspace) end
         assert(stats.PrimitivesCount == parts + 400)
-        assert(stats.SceneDrawcallCount > calls and stats.SceneTriangleCount > tris)
+        assert(stats.SceneDrawcallCount == calls and stats.SceneTriangleCount == tris)
         assert(stats.HeartbeatTime < stats.FrameTime)
+    "#,
+    );
+    super::frame_phases::step(&lua, &ctx, &sched, Instant::now(), 0.016, Duration::from_millis(20)).unwrap();
+    run(
+        &lua,
+        &sched,
+        r#"
+        local stats = game:GetService("Stats")
+        assert(stats.SceneDrawcallCount > 40 and stats.SceneTriangleCount > 2000 + 12 * 400)
     "#,
     );
 }

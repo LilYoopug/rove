@@ -15,9 +15,9 @@ const NAMES: &[&str] = &[
     "AncestryChanged",
     "Destroying",
 ];
-type Observed = HashMap<String, HashSet<String>>;
-fn listens(observed: &Observed, event: &str, id: &str) -> bool {
-    observed.get(event).is_some_and(|ids| ids.contains(id))
+type Observed<'a> = signals::Listeners<'a>;
+fn listens(observed: &Observed<'_>, event: &str, id: &str) -> bool {
+    observed.listens(event, id)
 }
 #[derive(Default)]
 pub(super) struct Receipt(HashMap<usize, Vec<Change>>);
@@ -317,7 +317,7 @@ impl<'a> Graph<'a> {
     }
     fn move_node(
         &mut self,
-        observed: &Observed,
+        observed: &Observed<'_>,
         id: &str,
         new: Option<String>,
         destroy: bool,
@@ -346,24 +346,25 @@ impl<'a> Graph<'a> {
         } else {
             self.subtree(id)?
         };
-        let listeners = observed.get("AncestryChanged");
         // The listeners in the moved subtree. Games connect AncestryChanged on thousands
         // of instances, and checking each one's ancestry on every reparent dominated
         // scripted Parent writes; when the subtree is smaller than the listener set, walk
         // it instead (same instances: live ones under `id`; sorted below either way).
-        let walked = match listeners {
-            Some(set) if set.len() > 64 => self
-                .walk_within(id, false, set.len())?
-                .map(|nodes| nodes.into_iter().filter(|node| set.contains(node)).collect::<Vec<_>>()),
-            _ => None,
+        let bound = observed.bound("AncestryChanged");
+        let walked = if bound > 64 {
+            self.walk_within(id, false, bound)?.map(|nodes| {
+                nodes.into_iter().filter(|node| listens(observed, "AncestryChanged", node)).collect::<Vec<_>>()
+            })
+        } else {
+            None
         };
         let mut ancestry = match walked {
             Some(ancestry) => ancestry,
             None => {
                 let mut memo = HashMap::new();
-                listeners
-                    .into_iter()
-                    .flatten()
+                observed
+                    .every("AncestryChanged")
+                    .iter()
                     .filter(|candidate| self.live(candidate) && self.under_memo(candidate, id, &mut memo))
                     .cloned()
                     .collect::<Vec<_>>()
@@ -440,10 +441,8 @@ pub(super) fn supplement_snapshot(
     lua: &Lua, ctx: &WorldRef, actor: &World, root: &World,
     mark: Option<world::HeaderMark>, namespace: &str, receipt: &mut Receipt, after_rows: usize,
 ) -> mlua::Result<()> {
-    let observed = signals::observed_ids(lua, ctx, NAMES);
-    if observed.is_empty() && !["Changed", "property:Parent"].iter().any(|key|
-        !signals::observed_ids(lua, ctx, &[*key]).is_empty())
-    {
+    let observed = signals::listeners(lua, ctx);
+    if observed.none(NAMES) && observed.none(&["Changed", "property:Parent"]) {
         return Ok(());
     }
     let mut ids = Vec::new();
@@ -539,7 +538,7 @@ pub(super) fn prepare_received(
     if !actions.iter().any(|a| fresh(a) && relevant(a)) {
         return Ok(receipt);
     }
-    let observed = signals::observed_ids(lua, ctx, NAMES);
+    let observed = signals::listeners(lua, ctx);
     let world = ctx.borrow();
     let mut graph = Graph::new(&world);
     let mut planner = world::EarlyPlanner::default();
@@ -641,7 +640,7 @@ pub(super) fn local_parent(
     if old == new {
         return Ok(());
     }
-    let observed = signals::observed_ids(lua, ctx, NAMES);
+    let observed = signals::listeners(lua, ctx);
     let change = {
         let world = ctx.borrow();
         let mut graph = Graph::new(&world);

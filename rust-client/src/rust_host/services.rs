@@ -7803,16 +7803,46 @@ fn stats_render_getter(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> mlua::
     let Some(frame) = super::frame_phases::last_frame(lua, ctx) else {
         return Ok(None);
     };
-    let parts = workspace
-        .map(|workspace| super::frame_phases::local_physics::primitive_count(lua, ctx, &workspace))
-        .unwrap_or(0)
-        .max(0) as f64;
+    let parts = frame_primitives(lua, ctx, workspace.as_deref(), frame.sequence) as f64;
     Ok(Some(match render_estimate(parts, frame.frame, key) {
         Some(RenderEstimate::Count(n)) => Value::Integer(n),
         Some(RenderEstimate::Seconds(t)) => Value::Number(t),
         None => return Ok(None),
     }))
 }
+
+/// The parts the last frame drew, counted once a frame. A real client reports
+/// render figures of the frame it last drew, the same however often a script
+/// reads them in the next one; Arsenal reads them every Heartbeat, and each
+/// count walked the ancestry of every part (a third of its VM time).
+#[derive(Default)]
+struct FramePrimitives {
+    frame: Option<(u64, u64)>,
+    count: i64,
+}
+
+fn frame_primitives(lua: &Lua, ctx: &WorldRef, workspace: Option<&str>, sequence: u64) -> i64 {
+    let key = Some((ctx.borrow().uid, sequence));
+    if let Some(kept) = lua.app_data_ref::<FramePrimitives>().filter(|kept| kept.frame == key) {
+        return kept.count;
+    }
+    let count = workspace
+        .map(|workspace| super::frame_phases::local_physics::primitive_count(lua, ctx, workspace))
+        .unwrap_or(0)
+        .max(0);
+    let kept = lua.app_data_mut::<FramePrimitives>().map(|mut kept| {
+        kept.frame = key;
+        kept.count = count;
+    });
+    if kept.is_none() {
+        let _ = lua.try_set_app_data(FramePrimitives { frame: key, count });
+    }
+    count
+}
+
+#[cfg(test)]
+#[path = "stats_render_frame_tests.rs"]
+mod render_frame_tests;
 
 #[derive(Debug, PartialEq)]
 enum RenderEstimate {

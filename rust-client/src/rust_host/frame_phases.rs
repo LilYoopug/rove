@@ -21,6 +21,15 @@ pub(super) struct FrameStats {
     pub(super) physics: f64,
     pub(super) scripts: f64,
     pub(super) render: f64,
+    /// Counts the frames of this VM, so per-frame figures can be told apart.
+    pub(super) sequence: u64,
+}
+
+/// Record a finished frame of `seconds` without running one.
+#[cfg(test)]
+pub(super) fn finish_frame_for_test(lua: &Lua, ctx: &world::WorldRef, seconds: f64) {
+    let sequence = lua.app_data_ref::<FrameStats>().map_or(0, |stats| stats.sequence) + 1;
+    lua.set_app_data(FrameStats { world_uid: ctx.borrow().uid, frame: seconds, sequence, ..Default::default() });
 }
 
 pub(super) fn last_frame(lua: &Lua, ctx: &world::WorldRef) -> Option<FrameStats> {
@@ -476,7 +485,9 @@ pub(crate) fn step(
         result.preempted += phase.preempted;
         result.errors.extend(phase.errors);
     }
+    let sequence = lua.app_data_ref::<FrameStats>().map_or(0, |stats| stats.sequence) + 1;
     lua.set_app_data(FrameStats {
+        sequence,
         world_uid: ctx.borrow().uid,
         frame: elapsed,
         step: frame_started.elapsed().as_secs_f64(),
