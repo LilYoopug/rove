@@ -5469,6 +5469,19 @@ pub(super) fn resolve_instance_handle_waiters(lua: &Lua, ctx: &WorldRef) -> mlua
                     waiter.child_name.is_some() && !ctx.borrow().nodes.is_live(&waiter.id),
                 )
             };
+            // Every test that parks a wait checks the skip against a fresh
+            // lookup (not counted in WAITER_LOOKUPS).
+            #[cfg(test)]
+            if unchanged {
+                let fresh = wait_target(ctx, &waiter.id, waiter.child_name.as_deref());
+                let gone = waiter.child_name.is_some() && !ctx.borrow().nodes.is_live(&waiter.id);
+                assert!(
+                    fresh.is_none() && !gone,
+                    "a skipped wait on {:?} for {:?} would resume ({fresh:?}, parent gone: {gone})",
+                    waiter.id,
+                    waiter.child_name
+                );
+            }
             let waited = now.saturating_duration_since(waiter.started);
             let expired = waiter
                 .timeout_seconds

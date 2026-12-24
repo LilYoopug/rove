@@ -2349,6 +2349,18 @@ fn localization_rows(ctx: &WorldRef, id: &str) -> Rc<[Json]> {
         return list.into();
     }
     if let Some(rows) = unchanged_contents_rows(ctx, id) {
+        // Every test that reads a table checks the remembered rows against
+        // its current Contents (not counted in the read and decode hooks).
+        #[cfg(test)]
+        {
+            let text = world::get_property(ctx, id, "Contents").ok();
+            let fresh: Vec<Json> = text
+                .as_ref()
+                .and_then(Json::as_str)
+                .and_then(|text| localization_contents::decode(text.as_bytes()).ok())
+                .unwrap_or_default();
+            assert_eq!(&*rows, &fresh[..], "remembered Contents rows of {id} are not its current Contents");
+        }
         return rows;
     }
     // Taken before the read: a write after it makes the next read look again.

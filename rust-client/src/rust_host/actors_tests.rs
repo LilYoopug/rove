@@ -3,6 +3,8 @@ use super::*;
 mod joint_pose_tests;
 #[path = "actor_animation_loading_tests.rs"]
 mod animation_loading_tests;
+#[path = "actor_wait_tests.rs"]
+mod actor_wait_tests;
 
 fn setup() -> (Lua, WorldRef, SharedTableRegistry) {
     let snapshot = json!({
