@@ -7,6 +7,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "actor_silent_physics_tests.rs"]
+mod silent_physics_tests;
 #[path = "attachment_actor_tests.rs"]
 mod attachment_tests;
 #[path = "bulk_move_actor_tests.rs"]

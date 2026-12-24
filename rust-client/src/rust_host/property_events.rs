@@ -10,8 +10,13 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
 };
 
+/// Planned changes by row, the session ids whose rows changed, and each
+/// planned instance's comparison values after its last row (see `supplement`).
 #[derive(Default)]
-pub(super) struct Receipt<'a>(HashMap<usize, Vec<Change<'a>>>, Vec<&'a str>);
+pub(super) struct Receipt<'a>(HashMap<usize, Vec<Change<'a>>>, Vec<&'a str>, JournalValues<'a>);
+/// Per instance and key, the value the journal leaves for comparisons,
+/// silent physics observations included; `None` when it is not known.
+type JournalValues<'a> = HashMap<String, HashMap<String, Option<Cow<'a, Json>>>>;
 struct Change<'a> {
     id: String,
     key: String,
@@ -604,7 +609,13 @@ impl Snapshot {
                     // Derived events without a payload already use the final read.
                     Some((_, None)) => continue,
                     Some((_, value)) => *value,
-                    None => old.as_ref(),
+                    // A key the journal moved without an event (a silent
+                    // physics observation, then an equal explicit write)
+                    // compares with the journal's own value, as the root does:
+                    // the read from before the sync would replay the silent move.
+                    None => receipt.2.get(id.as_ref()).and_then(|values| values.get(&key))
+                        .and_then(Option::as_deref)
+                        .or(old.as_ref()),
                 }
             };
             let Ok(new) = world::get_property_from_world(actor, &id, &key) else { continue };
@@ -1263,6 +1274,7 @@ fn prepare_where<'a>(
             receipt.0.insert(index, changes);
         }
     }
+    receipt.2 = state;
     receipt
 }
 
