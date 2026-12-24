@@ -201,3 +201,111 @@ fn a_preempted_call_that_errors_leaves_the_caller_at_its_own_depth() {
     assert!(preempted >= 6, "preempted {preempted} times");
     assert_eq!(result, "111010 111010 111010");
 }
+
+/// The same script, run once straight through and once preempted at every
+/// `maybe()`, measures the same C-stack depth at every point: inside and after
+/// iterator calls, pcalls of C functions, wrap chains, caught errors (nested,
+/// in a wrapped coroutine, through an xpcall handler) and real yields mixed
+/// with preemptions.
+#[test]
+fn preemptions_never_change_the_depth_a_script_measures() {
+    let script = r#"
+        local folder = Instance.new("Folder")
+        local op = function() return folder.Name end
+        local function maybe() if P then __preempt() spin() end end
+        local out = {}
+        -- an iterator inside a pcall, preempted in the iterator and the body
+        table.insert(out, (select(2, pcall(function()
+            local acc = {}
+            for v in function(_, last) if last then return nil end maybe() return row(op) end do
+                table.insert(acc, v)
+                maybe()
+                table.insert(acc, row(op))
+            end
+            maybe()
+            table.insert(acc, row(op))
+            return table.concat(acc, ",")
+        end))))
+        -- nested pcalls: an inner error caught after a preemption, then one further out
+        table.insert(out, (select(2, pcall(function()
+            local acc = {}
+            local ok = pcall(function()
+                maybe()
+                pcall(function() maybe() error("inner") end)
+                table.insert(acc, row(op))
+                maybe()
+                error("mid")
+            end)
+            table.insert(acc, row(op))
+            maybe()
+            table.insert(acc, tostring(ok))
+            return table.concat(acc, ",")
+        end))))
+        -- an xpcall handler's depth
+        table.insert(out, (select(2, pcall(function()
+            local seen = "?"
+            xpcall(function() maybe() error("x") end, function(e) seen = row(op) return e end)
+            return seen .. ">" .. row(op)
+        end))))
+        -- a wrap chain that pcalls a C function (the next wrap) at each level
+        table.insert(out, (select(2, pcall(function()
+            local f = function() maybe() return row(op) end
+            for _ = 1, 5 do
+                local g = f
+                f = coroutine.wrap(function() local _, v = pcall(g) maybe() return v .. "/" .. row(op) end)
+            end
+            return f()
+        end))))
+        -- an iterator inside a wrapped coroutine that then errors
+        table.insert(out, (select(2, pcall(function()
+            local acc = {}
+            local ok = pcall(coroutine.wrap(function()
+                for v in function(_, last) if last then return nil end maybe() return row(op) end do
+                    table.insert(acc, v)
+                end
+                maybe()
+                error("wrapped")
+            end))
+            table.insert(acc, row(op))
+            return table.concat(acc, ",") .. ":" .. tostring(ok)
+        end))))
+        -- built-in iterators and a non-yieldable comparator
+        table.insert(out, (select(2, pcall(function()
+            local acc = {}
+            for _ in ipairs({1, 2}) do maybe() table.insert(acc, row(op)) end
+            local t = {3, 1, 2}
+            table.sort(t, function(a, b) return a < b end)
+            maybe()
+            table.insert(acc, row(op))
+            return table.concat(acc, ",")
+        end))))
+        -- preemptions before and after real yields inside nested pcalls
+        table.insert(out, (select(2, pcall(function()
+            local acc = {}
+            pcall(function()
+                maybe()
+                table.insert(acc, row(op))
+                task.wait()
+                table.insert(acc, row(op))
+                maybe()
+                table.insert(acc, row(op))
+                pcall(function() maybe() task.wait() maybe() table.insert(acc, row(op)) end)
+                table.insert(acc, row(op))
+            end)
+            table.insert(acc, row(op))
+            return table.concat(acc, ",")
+        end))))
+        __result = table.concat(out, " | ")
+    "#;
+    let mut results = Vec::new();
+    for preempt in [false, true] {
+        let (lua, sched) = setup();
+        lua.globals().set("P", preempt).unwrap();
+        let (result, preempted) = run(&lua, &sched, script);
+        assert_eq!(preempted > 0, preempt, "preempted {preempted} times");
+        results.push(result);
+    }
+    // Run straight through, the iterator measures one level deeper than its loop.
+    assert!(results[0].starts_with("110100,111010,111010 |"), "{}", results[0]);
+    assert_eq!(results[1], results[0]);
+}
