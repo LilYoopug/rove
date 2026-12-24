@@ -2275,13 +2275,16 @@ fn world_model_spatial_queries_are_isolated_across_all_world_root_methods() -> m
             local ghostHit = wm:Spherecast(Vector3.zero, 0.5, Vector3.new(20, 0, 0), exclSource)
             assert(ghostHit ~= nil and ghostHit.Instance == wmTarget)
 
-            -- Destroyed WorldModel rejects spatial queries
+            -- A destroyed WorldModel answers like an empty one: no hit, no
+            -- parts, no error (real 0.751 client, 24 Dec 2026, for Raycast,
+            -- Spherecast, GetPartBoundsInBox and FindPartOnRay; the other
+            -- queries follow the same rule).
             wm:Destroy()
-            assert(not pcall(function() wm:Raycast(Vector3.zero, Vector3.xAxis) end))
-            assert(not pcall(function() wm:Blockcast(CFrame.identity, Vector3.one, Vector3.xAxis) end))
-            assert(not pcall(function() wm:Spherecast(Vector3.zero, 1, Vector3.xAxis) end))
-            assert(not pcall(function() wm:GetPartBoundsInBox(CFrame.identity, Vector3.one) end))
-            assert(not pcall(function() wm:ArePartsTouchingOthers({}) end))
+            assert(wm:Raycast(Vector3.zero, Vector3.new(20, 0, 0)) == nil)
+            assert(wm:Blockcast(CFrame.identity, Vector3.one, Vector3.new(20, 0, 0)) == nil)
+            assert(wm:Spherecast(Vector3.zero, 1, Vector3.new(20, 0, 0)) == nil)
+            assert(#wm:GetPartBoundsInBox(CFrame.identity, Vector3.one * 100) == 0)
+            assert(wm:ArePartsTouchingOthers({}) == false)
             return true
         "#,
         )

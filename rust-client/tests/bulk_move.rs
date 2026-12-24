@@ -470,7 +470,8 @@ local b=part(Vector3.zero);b.Parent=nil
 model:BulkMoveTo({a,b},{CFrame.new(1,2,3),CFrame.new(4,5,6)})
 vec(a.Position,Vector3.new(1,2,3));vec(b.Position,Vector3.new(4,5,6))
 assert(a.Parent==model and b.Parent==nil)
-model:Destroy();assert(not pcall(function()model:BulkMoveTo({},{})end))
+-- A destroyed WorldModel still takes the call (real 0.751 client, 24 Dec 2026).
+model:Destroy();assert(pcall(function()model:BulkMoveTo({},{})end))
 "###,
     ]
     .concat());
@@ -502,7 +503,6 @@ local target=CFrame.new(100,100,100);local folder=Instance.new("Folder")
 local dead=Instance.new("Part");dead:Destroy()
 for i,bad in {
  function()workspace:BulkMoveTo({a,folder},{target,target})end,
- function()workspace:BulkMoveTo({a,dead},{target,target})end,
  function()workspace:BulkMoveTo({a,b},{target,Vector3.zero})end,
  function()workspace:BulkMoveTo({a,b},{target})end,
  function()workspace:BulkMoveTo({a},{target,target})end,
@@ -529,6 +529,9 @@ workspace:BulkMoveTo({a},{target},0);frame(a.CFrame,target)
 workspace:BulkMoveTo({a},{oldA},"FireAllEvents");frame(a.CFrame,oldA)
 workspace:BulkMoveTo({a},{target},nil,1);frame(a.CFrame,target)
 workspace:BulkMoveTo({a,b},{target,target});frame(a.CFrame,target);frame(b.CFrame,target)
+-- A destroyed part in the batch is moved with the rest (real 0.751 client,
+-- 24 Dec 2026).
+workspace:BulkMoveTo({a,dead},{oldA,target});frame(a.CFrame,oldA);frame(dead.CFrame,target)
 "###,
     ]
     .concat());

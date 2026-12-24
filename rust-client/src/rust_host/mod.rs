@@ -52,6 +52,7 @@ pub(crate) mod hierarchy_events;
 pub mod host_io_bindings;
 pub(crate) mod humanoid_health;
 pub(crate) mod humanoid_state;
+mod instance_place;
 mod seats;
 mod engine_methods;
 pub mod idle;
@@ -313,6 +314,8 @@ mod api_probe_tests;
 mod asset_crypto_live_tests;
 #[cfg(test)]
 mod bindables_tests;
+#[cfg(test)]
+mod destroyed_api_tests;
 #[cfg(test)]
 mod closures_tests;
 #[cfg(test)]

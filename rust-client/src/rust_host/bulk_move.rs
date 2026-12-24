@@ -51,19 +51,27 @@ fn array(value: &Value) -> mlua::Result<(Table, usize)> {
     }
     Ok((table.clone(), length))
 }
+/// A destroyed WorldRoot still takes the call, and a destroyed part in the
+/// list is moved like a destroyed part's PivotTo (real 0.751 client, 24 Dec
+/// 2026: `workspace:BulkMoveTo({destroyed}, {CFrame.new(1, 2, 3)})` and a
+/// destroyed WorldModel's `BulkMoveTo({}, {})` raise nothing).
 fn receiver(ctx: &WorldRef, id: &str) -> mlua::Result<()> {
-    live(ctx, id)?;
+    readable(ctx, id)?;
     if !world::is_a(ctx, id, "WorldRoot") {
-        return Err(err("BulkMoveTo requires a live WorldRoot"));
+        return Err(err("BulkMoveTo requires a WorldRoot"));
+    }
+    Ok(())
+}
+fn movable(ctx: &WorldRef, id: &str) -> mlua::Result<()> {
+    readable(ctx, id)?;
+    if !world::is_a(ctx, id, "BasePart") || world::is_a(ctx, id, "Terrain") {
+        return Err(err("BulkMoveTo requires movable BaseParts"));
     }
     Ok(())
 }
 fn part(ctx: &WorldRef, id: &str) -> mlua::Result<()> {
     live(ctx, id)?;
-    if !world::is_a(ctx, id, "BasePart") || world::is_a(ctx, id, "Terrain") {
-        return Err(err("BulkMoveTo requires live movable BaseParts"));
-    }
-    Ok(())
+    movable(ctx, id)
 }
 /// Comparing an already-local pose should not materialize a JSON matrix.
 /// Keep the general property lookup for independent aliases and wire forms.
@@ -320,28 +328,37 @@ fn call(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<M
         return Err(err("invalid BulkMoveMode"));
     }
     let mut requests = Vec::with_capacity(count);
+    let mut detached = Vec::new();
     for i in 1..=count {
         let value: Value = parts.raw_get(i)?;
         let id = world::instance_id(&value)
             .filter(|_| world::instance_belongs_to(&value, ctx))
             .ok_or_else(|| err("BulkMoveTo partList requires BaseParts from this world"))?;
-        part(ctx, &id)?;
+        movable(ctx, &id)?;
         let cf = cframe_arg(&frames.raw_get(i)?)?;
+        let live = ctx.borrow().nodes.is_live(&id);
         // A bad frame (NaN, infinite or overflowing) puts a part that roots
         // its assembly at the fallen point, the assembly following, and is
         // ignored for any other part (real 0.751 client, 24 Dec 2026, probes
         // nan4-nan6).
         let target = if !cf.rotation_known || finite_f32_frame(&cf) {
             Frame::from_cf(&cf)?
-        } else if roots_own_assembly(ctx, &id)? {
+        } else if live && roots_own_assembly(ctx, &id)? {
             Frame::from_cf(&fallen_frame())?
         } else {
             continue;
         };
-        requests.push(Request { id, target });
+        if live {
+            requests.push(Request { id, target });
+        } else {
+            detached.push((id, target));
+        }
     }
     if !requests.is_empty() {
         commit(lua, ctx, id, &requests, mode == 1)?;
+    }
+    for (id, target) in detached {
+        store_detached_pivot(ctx, &id, target)?;
     }
     Ok(MultiValue::new())
 }

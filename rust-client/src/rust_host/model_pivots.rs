@@ -1581,6 +1581,14 @@ pub(super) fn install(ctx: &WorldRef) {
             get_bounds(lua, ctx, id, args, true)
         });
     }
+    // The deprecated GetModelCFrame answers GetBoundingBox's CFrame alone
+    // (real 0.751 client, 24 Dec 2026: one value, for live, unparented,
+    // destroyed and empty models).
+    world::register_method(ctx, "Model", "GetModelCFrame", |lua, ctx, id, args| {
+        let mut values = get_bounds(lua, ctx, id, args, false)?.into_vec();
+        values.truncate(1);
+        Ok(MultiValue::from_vec(values))
+    });
     world::register_method(ctx, "Model", "TranslateBy", |lua, ctx, id, args| {
         legacy_move(lua, ctx, id, args, false)
     });

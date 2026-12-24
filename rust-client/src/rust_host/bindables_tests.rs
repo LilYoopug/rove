@@ -52,11 +52,8 @@ fn cancelled_bindable_callers_stay_cancelled_after_completion_or_destruction() {
         assert!(report.errors.is_empty(), "{destroy}: {:?}", report.errors);
         assert!(!lua.globals().get::<bool>("cancelled_resumed").unwrap(), "destroy={destroy}");
         assert_eq!(lua.globals().get::<i64>("callbacks").unwrap(), 2);
-        if destroy {
-            lua.load("assert(active_result[1] == false and string.find(active_result[2], 'destroyed'))").exec().unwrap();
-        } else {
-            lua.load("assert(active_result.n == 4 and active_result[1] == true and active_result[2] == 2 and active_result[3] == nil and active_result[4] == 'done')").exec().unwrap();
-        }
+        // Destroy does not end an invocation (real 0.751 client, 24 Dec 2026).
+        lua.load("assert(active_result.n == 4 and active_result[1] == true and active_result[2] == 2 and active_result[3] == nil and active_result[4] == 'done')").exec().unwrap();
     }
 }
 
@@ -286,17 +283,21 @@ fn late_bindable_callback_errors_return_to_the_waiting_caller() {
 }
 
 #[test]
-fn destroying_bindable_before_callback_assignment_releases_only_active_callers() {
+fn destroying_bindable_before_callback_assignment_keeps_only_active_callers_waiting() {
+    // Real 0.751 client (24 Dec 2026): Destroy wakes no caller; a callback
+    // set afterwards answers the ones still waiting.
     let (lua, _world, sched) = fixture();
     lua.load(r#"
         fn=Instance.new('BindableFunction'); cancelled_resumed=false
         cancelled=task.spawn(function() pcall(function() fn:Invoke() end); cancelled_resumed=true end)
-        task.spawn(function() result=table.pack(pcall(function() fn:Invoke() end)) end)
+        task.spawn(function() result=table.pack(pcall(function() return fn:Invoke() end)) end)
     "#).exec().unwrap();
     assert!(step(&lua, &sched, Instant::now()).errors.is_empty());
     lua.load("assert(result == nil); task.cancel(cancelled); fn:Destroy()").exec().unwrap();
     assert!(step(&lua, &sched, Instant::now()).errors.is_empty());
-    lua.load("assert(not cancelled_resumed and result[1] == false and string.find(result[2],'destroyed'))").exec().unwrap();
+    lua.load("assert(not cancelled_resumed and result == nil); fn.OnInvoke = function() return 'late' end").exec().unwrap();
+    assert!(step(&lua, &sched, Instant::now()).errors.is_empty());
+    lua.load("assert(not cancelled_resumed and result[1] == true and result[2] == 'late')").exec().unwrap();
     assert_eq!(scheduler::snapshot(&sched).active_tasks, 0);
 }
 
@@ -386,15 +387,16 @@ fn snapshot_bindables_execute_callbacks_entirely_inside_the_luau_vm() {
 }
 
 #[test]
-fn destroying_a_bindable_wakes_invoke_with_a_local_error() {
+fn destroying_a_bindable_lets_a_running_invoke_finish() {
+    // Real 0.751 client (24 Dec 2026): Destroy leaves a BindableFunction's
+    // callback and its invocations alone, so the invoker gets the result.
     let (lua, world, sched) = fixture();
     lua.load(
         r#"
         fn = Instance.new("BindableFunction")
         fn.OnInvoke = function() task.wait(5); return "late" end
         task.spawn(function()
-            local ok, err = pcall(function() fn:Invoke() end)
-            invoke_error = not ok and string.find(err, "destroyed while Invoke was waiting") ~= nil
+            invoke_ok, invoke_result = pcall(function() return fn:Invoke() end)
         end)
     "#,
     )
@@ -411,7 +413,8 @@ fn destroying_a_bindable_wakes_invoke_with_a_local_error() {
         .clone();
     world::destroy_instance(&lua, &world, &bindable_id).unwrap();
     step(&lua, &sched, Instant::now() + Duration::from_secs(6));
-    assert_eq!(lua.globals().get::<bool>("invoke_error").unwrap(), true);
+    assert_eq!(lua.globals().get::<bool>("invoke_ok").unwrap(), true);
+    assert_eq!(lua.globals().get::<String>("invoke_result").unwrap(), "late");
 }
 
 #[test]

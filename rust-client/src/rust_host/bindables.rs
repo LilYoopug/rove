@@ -22,6 +22,9 @@ struct BindableState {
     pending_invokes: HashMap<u64, PendingInvoke>,
     next_invocation: u64,
     runner: Option<Function>,
+    // Destroy keeps a callback, so the map drops the ones whose instance
+    // the world has since forgotten when it has doubled since the last pass.
+    prune_at: usize,
 }
 
 struct PendingInvoke {
@@ -56,16 +59,12 @@ fn world_key(ctx: &WorldRef) -> usize {
 }
 
 /// Real 0.751 client (24 Dec 2026): a destroyed BindableEvent still fires
-/// (Destroy disconnected its handlers) and still has its Event.
+/// (Destroy disconnected its handlers) and still has its Event. A destroyed
+/// BindableFunction keeps working too: Destroy leaves its OnInvoke in place,
+/// OnInvoke can still be set, Invoke still calls it, and an Invoke waiting
+/// for a callback keeps waiting (it runs once OnInvoke is set).
 fn class_is(ctx: &WorldRef, id: &str, class: &str) -> bool {
     ctx.borrow().nodes.get(id).is_some_and(|node| node.class_name == class)
-}
-
-fn live_class(ctx: &WorldRef, id: &str, class: &str) -> bool {
-    ctx.borrow()
-        .nodes
-        .get(id)
-        .is_some_and(|node| node.class_name == class && !node.destroyed)
 }
 
 fn event_getter(lua: &Lua, ctx: &WorldRef, id: &str) -> Result<Option<Value>> {
@@ -77,7 +76,7 @@ fn event_getter(lua: &Lua, ctx: &WorldRef, id: &str) -> Result<Option<Value>> {
 }
 
 fn invoke_getter(lua: &Lua, ctx: &WorldRef, id: &str) -> Result<Option<Value>> {
-    if !live_class(ctx, id, "BindableFunction") {
+    if !class_is(ctx, id, "BindableFunction") {
         return Ok(None);
     }
     let weak_world = Rc::downgrade(ctx);
@@ -106,7 +105,7 @@ fn invoke_getter(lua: &Lua, ctx: &WorldRef, id: &str) -> Result<Option<Value>> {
 }
 
 fn on_invoke_getter(_lua: &Lua, ctx: &WorldRef, id: &str) -> Result<Option<Value>> {
-    if live_class(ctx, id, "BindableFunction") {
+    if class_is(ctx, id, "BindableFunction") {
         return Err(mlua::Error::RuntimeError(
             // Roblox's message (checked).
             "OnInvoke is a callback member of BindableFunction; you can only set the callback value, get is not available".into(),
@@ -116,7 +115,7 @@ fn on_invoke_getter(_lua: &Lua, ctx: &WorldRef, id: &str) -> Result<Option<Value
 }
 
 fn set_on_invoke(lua: &Lua, ctx: &WorldRef, id: &str, value: Value) -> Result<bool> {
-    if !live_class(ctx, id, "BindableFunction") {
+    if !class_is(ctx, id, "BindableFunction") {
         return Ok(false);
     }
     let key = (world_key(ctx), id.to_owned());
@@ -157,6 +156,12 @@ fn set_on_invoke(lua: &Lua, ctx: &WorldRef, id: &str, value: Value) -> Result<bo
     let mut pending = {
         let mut state = state.borrow_mut();
         state.callbacks.insert(key.clone(), callback.clone());
+        if state.callbacks.len() >= state.prune_at {
+            let world = ctx.borrow();
+            let here = world_key(ctx);
+            state.callbacks.retain(|(owner, id), _| *owner != here || world.nodes.contains_key(id));
+            state.prune_at = (state.callbacks.len() * 2).max(64);
+        }
         state
             .pending_invokes
             .iter()
@@ -175,7 +180,7 @@ fn set_on_invoke(lua: &Lua, ctx: &WorldRef, id: &str, value: Value) -> Result<bo
 /// Read the callback for host-owned local call plumbing. This intentionally
 /// exposes no network request or remote invocation behavior.
 pub fn get_on_invoke(lua: &Lua, ctx: &WorldRef, id: &str) -> Result<Option<Function>> {
-    if !live_class(ctx, id, "BindableFunction") {
+    if !class_is(ctx, id, "BindableFunction") {
         return Ok(None);
     }
     let state = state(lua)?;
@@ -306,9 +311,9 @@ fn fire_event(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> Result<M
 }
 
 fn begin_invoke(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> Result<()> {
-    if !live_class(ctx, id, "BindableFunction") {
+    if !class_is(ctx, id, "BindableFunction") {
         return Err(mlua::Error::RuntimeError(
-            "Invoke requires a live BindableFunction".into(),
+            "Invoke requires a BindableFunction".into(),
         ));
     }
     if args.len() > MAX_ARGS {
@@ -488,40 +493,16 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> Result<()> {
     Ok(())
 }
 
-/// Clear a local BindableFunction callback when its owning local instance is
-/// removed by the host.
-pub fn cleanup_instance(lua: &Lua, ctx: &WorldRef, id: &str) -> Result<bool> {
+/// Forget a BindableFunction's callback and waiting invokes when the server
+/// destroyed it and made a new instance under the same id in one batch: the
+/// new one starts with no callback, and an Invoke made on the old one keeps
+/// waiting, as it would on the old object. A plain Destroy, by a script or the
+/// server, leaves both (real 0.751 client, 24 Dec 2026).
+pub fn forget_replaced(lua: &Lua, ctx: &WorldRef, id: &str) -> Result<bool> {
     let state = state(lua)?;
     let key = (world_key(ctx), id.to_owned());
-    let (removed, callers) = {
-        let mut state = state.borrow_mut();
-        let removed = state.callbacks.remove(&key).is_some();
-        let pending_ids = state
-            .pending_invokes
-            .iter()
-            .filter_map(|(id, pending)| (pending.key == key).then_some(*id))
-            .collect::<Vec<_>>();
-        let callers = pending_ids
-            .into_iter()
-            .filter_map(|id| {
-                state
-                    .pending_invokes
-                    .remove(&id)
-                    .map(|pending| pending.caller)
-            })
-            .collect::<Vec<_>>();
-        (removed, callers)
-    };
-    for caller in callers {
-        if !scheduler::is_waiting(lua, &caller) {
-            continue;
-        }
-        let mut values = MultiValue::new();
-        values.push_back(Value::Boolean(false));
-        values.push_back(Value::String(lua.create_string(
-            "BindableFunction was destroyed while Invoke was waiting",
-        )?));
-        scheduler::resume(lua, caller, values)?;
-    }
+    let mut state = state.borrow_mut();
+    let removed = state.callbacks.remove(&key).is_some();
+    state.pending_invokes.retain(|_, pending| pending.key != key);
     Ok(removed)
 }

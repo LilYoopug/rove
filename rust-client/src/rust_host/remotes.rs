@@ -1393,15 +1393,13 @@ fn on_client_invoke_getter(_lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result
     Ok(None)
 }
 fn on_client_event_getter(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Option<Value>> {
-    let (class, _, destroyed) = node_info(ctx, id)?;
+    let (class, _, _) = node_info(ctx, id)?;
     if class != "RemoteEvent" && class != "UnreliableRemoteEvent" {
         return Ok(None);
     }
-    // Local instances expose the signal too. Only network delivery and
-    // FireServer require a server-owned endpoint (checked by received_node).
-    if destroyed {
-        return Err(error("RemoteEvent receiver destroyed"));
-    }
+    // Local instances expose the signal too, and so do destroyed ones (real
+    // 0.751 client, 24 Dec 2026). Only network delivery and FireServer
+    // require a server-owned endpoint (checked by received_node).
     Ok(Some(signals::signal(lua, ctx, id, "OnClientEvent")?))
 }
 fn set_on_client_invoke(lua: &Lua, ctx: &WorldRef, id: &str, value: Value) -> mlua::Result<bool> {

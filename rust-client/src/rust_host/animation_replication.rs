@@ -299,7 +299,10 @@ fn received_track(
     for track in &evicted {
         super::release_replicated_animation(lua, track)?;
     }
-    if full {
+    // A relayed update is for a character in the game: an Animator outside
+    // the DataModel gets no track (a script's LoadAnimation still makes one
+    // there, as on Roblox).
+    if full || !world::in_data_model(&ctx.borrow(), animator) {
         return Ok(None);
     }
     let animation = world::create_instance(lua, ctx, "Animation", None)?;
@@ -537,8 +540,8 @@ mod tests {
 
     #[test]
     fn relayed_updates_that_cannot_load_leave_no_animation_behind() {
-        // An Animator outside the DataModel (or a full track table) refuses
-        // LoadAnimation; the Animation made for the update must not stay.
+        // An Animator outside the DataModel (or a full track table) takes no
+        // relayed track; no Animation may be left behind for the update.
         let (lua, ctx) = world(Some(1), true);
         lua.load("local m = Instance.new('Model') local h = Instance.new('Humanoid', m) loose = Instance.new('Animator', h)")
             .exec()

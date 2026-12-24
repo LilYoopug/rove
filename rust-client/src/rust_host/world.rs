@@ -4587,7 +4587,6 @@ fn canonical_member<'a>(class: &str, key: &'a str) -> &'a str {
         "localPlayer" if class == "Players" => "LocalPlayer",
         "numPlayers" if class == "Players" => "NumPlayers",
         "GetModelSize" => "GetExtentsSize",
-        "GetModelCFrame" => "GetBoundingBox",
         "TextWrap" if matches!(class, "TextLabel" | "TextButton" | "TextBox") => "TextWrapped",
         _ => match mover_property(class, key) {
             // A deprecated alias reads and writes its current twin, so it
@@ -7890,7 +7889,9 @@ fn cleanup_destroyed_bindings(lua: &Lua, ctx: &WorldRef, id: &str, replaced: boo
     super::player_lifecycle::forget(lua, ctx, id);
     super::gui::forget_selection(lua, ctx, id);
     ctx.borrow_mut().pointer.forget(id);
-    let _ = super::bindables::cleanup_instance(lua, ctx, id);
+    if replaced {
+        let _ = super::bindables::forget_replaced(lua, ctx, id);
+    }
     if ctx.borrow().nodes.class_name(id) == Some("RemoteFunction") {
         let _ = super::remotes::cleanup_instance(lua, ctx, id);
     } else if ctx.borrow().nodes.class_name(id) == Some("Path") {
@@ -13067,18 +13068,23 @@ fn emitter_fast_forward(_: &Lua, _: &WorldRef, _: &str, args: MultiValue) -> mlu
 
 // ---------- Humanoid: accessories and body parts ----------
 
-fn humanoid_character(ctx: &WorldRef, humanoid: &str) -> Option<String> {
-    ctx.borrow().nodes.parent(humanoid).flatten()
-}
-
-fn body_part_arg(ctx: &WorldRef, method: &str, args: MultiValue) -> mlua::Result<String> {
+/// The instance GetLimb or GetBodyPartR15 reads, by name: any Instance with
+/// the Humanoid's own parent, a Folder named Head too. Anything else, a part
+/// nested deeper in the character included, is refused with `refusal`; two
+/// instances without a parent (destroyed ones included) share one (real
+/// 0.751 client, 24 Dec 2026).
+fn body_part_arg(ctx: &WorldRef, humanoid: &str, method: &str, refusal: &str, args: MultiValue) -> mlua::Result<String> {
     let value = args.into_iter().next().unwrap_or(Value::Nil);
     // Roblox (checked): "GetLimb must be passed a non-nil part."
     let id = instance_id(&value).ok_or_else(|| {
         mlua::Error::RuntimeError(format!("{method} must be passed a non-nil part."))
     })?;
-    if !is_a(ctx, &id, "BasePart") {
-        return Err(mlua::Error::RuntimeError(format!("{method} expects a BasePart")));
+    let siblings = {
+        let world = ctx.borrow();
+        world.nodes.live_parent(&id) == world.nodes.live_parent(humanoid)
+    };
+    if !siblings {
+        return Err(mlua::Error::RuntimeError(refusal.into()));
     }
     Ok(id)
 }
@@ -13103,21 +13109,16 @@ fn enum_value(lua: &Lua, ctx: &WorldRef, kind: &str, value: u32) -> mlua::Result
 
 /// Enum.Limb for an R6 or R15 body part of this character; Unknown otherwise.
 fn humanoid_get_limb(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
-    let part = body_part_arg(ctx, "GetLimb", args)?;
-    let inside = humanoid_character(ctx, id).is_some_and(|c| is_inside(ctx, &part, &c));
+    let part = body_part_arg(ctx, id, "GetLimb", "Part is not a child of Humanoid", args)?;
     let name = ctx.borrow().nodes.header_name(&part).map(|n| n.into_owned()).unwrap_or_default();
-    let limb = if !inside {
-        6
-    } else {
-        match name.as_str() {
-            "Head" => 0,
-            "Torso" | "UpperTorso" | "LowerTorso" => 1,
-            "Left Arm" | "LeftUpperArm" | "LeftLowerArm" | "LeftHand" => 2,
-            "Right Arm" | "RightUpperArm" | "RightLowerArm" | "RightHand" => 3,
-            "Left Leg" | "LeftUpperLeg" | "LeftLowerLeg" | "LeftFoot" => 4,
-            "Right Leg" | "RightUpperLeg" | "RightLowerLeg" | "RightFoot" => 5,
-            _ => 6,
-        }
+    let limb = match name.as_str() {
+        "Head" => 0,
+        "Torso" | "UpperTorso" | "LowerTorso" => 1,
+        "Left Arm" | "LeftUpperArm" | "LeftLowerArm" | "LeftHand" => 2,
+        "Right Arm" | "RightUpperArm" | "RightLowerArm" | "RightHand" => 3,
+        "Left Leg" | "LeftUpperLeg" | "LeftLowerLeg" | "LeftFoot" => 4,
+        "Right Leg" | "RightUpperLeg" | "RightLowerLeg" | "RightFoot" => 5,
+        _ => 6,
     };
     enum_value(lua, ctx, "Limb", limb)
 }
@@ -13131,14 +13132,9 @@ pub(super) const R15_PARTS: [&str; 16] = [
 
 /// Enum.BodyPartR15 for an R15 body part of this character; Unknown otherwise.
 fn humanoid_get_body_part_r15(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
-    let part = body_part_arg(ctx, "GetBodyPartR15", args)?;
-    let inside = humanoid_character(ctx, id).is_some_and(|c| is_inside(ctx, &part, &c));
+    let part = body_part_arg(ctx, id, "GetBodyPartR15", "Part does not have the same parent as Humanoid", args)?;
     let name = ctx.borrow().nodes.header_name(&part).map(|n| n.into_owned()).unwrap_or_default();
-    let value = if !inside {
-        17
-    } else {
-        R15_PARTS.iter().position(|&n| n == name).map_or(17, |i| i as u32)
-    };
+    let value = R15_PARTS.iter().position(|&n| n == name).map_or(17, |i| i as u32);
     enum_value(lua, ctx, "BodyPartR15", value)
 }
 
@@ -13274,8 +13270,6 @@ const SERVER_ONLY_METHODS: &[(&str, &[&str], &str)] = &[
     ("MarketplaceService", &["PromptRobuxTransferAsync"], "MarketplaceService: This method can only be called from the server."),
     ("AssetService", &["PromptCreatePlatformContentAsync", "PromptImportAnimationClipFromVideoAsync", "CreatePlaceAsync", "CreatePlaceInPlayerInventoryAsync", "SavePlaceAsync"], "AssetService: This method can only be called from the server."),
     ("AdService", &["ShowRewardedVideoAdAsync"], "AdService: This method can only be called from the server."),
-    ("BasePart", &["GetNetworkOwner", "GetNetworkOwnershipAuto", "SetNetworkOwner", "SetNetworkOwnershipAuto", "CanSetNetworkOwnership"],
-        "Network Ownership API can only be called from the Server."),
     ("BasePart", &["IntersectAsync", "SubtractAsync", "UnionAsync"], "CSG API can only be called from the Server."),
     ("Model", &["AddPersistentPlayer", "GetPersistentPlayers", "RemovePersistentPlayer"],
         "PersistentPerPlayer API can only be called from the Server."),
@@ -13331,6 +13325,27 @@ fn register_server_only_methods(ctx: &WorldRef) {
             return Err(mlua::Error::RuntimeError("FireClient can only be called from the server".into()));
         }
         Ok(MultiValue::new())
+    });
+    // The network ownership API checks Workspace first: a part away from it,
+    // destroyed ones included, gets that message. CanSetNetworkOwnership
+    // answers false and the reason instead of raising (real 0.751 client,
+    // 24 Dec 2026).
+    fn ownership_refusal(ctx: &WorldRef, id: &str) -> &'static str {
+        use super::instance_place::{self, Place};
+        if instance_place::of(ctx, id) == Place::Workspace {
+            "Network Ownership API can only be called from the Server."
+        } else {
+            "Can only call Network Ownership API on a part that is descendent of Workspace"
+        }
+    }
+    for name in ["GetNetworkOwner", "GetNetworkOwnershipAuto", "SetNetworkOwner", "SetNetworkOwnershipAuto"] {
+        register_method_if_missing(ctx, "BasePart", name, |_, ctx, id, _| {
+            Err(mlua::Error::RuntimeError(ownership_refusal(ctx, id).into()))
+        });
+    }
+    register_method_if_missing(ctx, "BasePart", "CanSetNetworkOwnership", |lua, ctx, id, _| {
+        let reason = Value::String(lua.create_string(ownership_refusal(ctx, id))?);
+        Ok(MultiValue::from_vec(vec![Value::Boolean(false), reason]))
     });
     for (class, methods, message) in SERVER_ONLY_METHODS {
         for name in *methods {

@@ -917,6 +917,14 @@ fn humanoid_move(
         Some(Value::Boolean(true)) => true,
         _ => return Err(err("Move camera-relative argument must be a boolean")),
     };
+    // Outside the DataModel, destroyed ones included, a Humanoid's
+    // MoveDirection stays zero (real 0.751 client, 24 Dec 2026; one in
+    // ReplicatedStorage takes it).
+    if receiver == "Humanoid"
+        && super::instance_place::of(ctx, id) == super::instance_place::Place::Detached
+    {
+        return Ok(MultiValue::new());
+    }
     let mut intent =
         json!({"kind":"Move","instance_id":id,"vector":direction,"relative_to_camera":relative});
     if relative {
@@ -1060,6 +1068,9 @@ fn humanoid_get_state(
     if class(ctx, id)? != "Humanoid" {
         return Err(err("Humanoid receiver required"));
     }
+    if !super::humanoid_state::in_workspace(ctx, id) {
+        return Ok(MultiValue::from_vec(vec![state_item(lua, 18)?]));
+    }
     let value = super::humanoid_state::visible(ctx, id)?.ok_or_else(|| err(
         "Humanoid state is unavailable until received state or local physics feedback exists",
     ))?;
@@ -1117,8 +1128,10 @@ fn humanoid_change_state(
         .get(id)
         .cloned()
         .ok_or_else(|| err("Humanoid is unavailable"))?;
-    if node.destroyed {
-        return Err(err("cannot change state on a destroyed Humanoid"));
+    // Outside Workspace, destroyed ones included, a Humanoid has no state
+    // to change (real 0.751 client, 24 Dec 2026: it stays None, no error).
+    if !super::humanoid_state::in_workspace(ctx, id) {
+        return Ok(MultiValue::new());
     }
     let key = format!("__HumanoidStateEnabled_{}", state.value);
     if node.local_overrides.get(&key).and_then(Json::as_bool) == Some(false) {
@@ -1175,8 +1188,10 @@ fn humanoid_set_state_enabled(
     let Value::Boolean(enabled) = args[1] else {
         return Err(err("SetStateEnabled expects a boolean"));
     };
-    if ctx.borrow().nodes.get(id).is_none_or(|n| n.destroyed) {
-        return Err(err("cannot set state enabled on a destroyed Humanoid"));
+    // A destroyed Humanoid keeps the setting (real 0.751 client, 24 Dec 2026:
+    // GetStateEnabled reads it back).
+    if !ctx.borrow().nodes.contains_key(id) {
+        return Err(err("Humanoid is unavailable"));
     }
     let key = format!("__HumanoidStateEnabled_{}", state.value);
     queue_intent(
@@ -1364,8 +1379,10 @@ fn humanoid_equip_tool(
     id: &str,
     args: MultiValue,
 ) -> mlua::Result<MultiValue> {
-    if class(ctx, id)? != "Humanoid" || !ctx.borrow().nodes.is_live(id) {
-        return Err(err("EquipTool requires a live Humanoid"));
+    // A destroyed Humanoid equips nothing and raises nothing (real 0.751
+    // client, 24 Dec 2026): it has no character to put the tool in.
+    if class(ctx, id)? != "Humanoid" {
+        return Err(err("EquipTool requires a Humanoid"));
     }
     // Roblox (checked): nil, or an Instance that is no live Tool, does nothing.
     let args: Vec<Value> = args.into_iter().collect();
@@ -1380,6 +1397,11 @@ fn humanoid_equip_tool(
     let Some(character) = ctx.borrow().nodes.live_parent(id) else {
         return Ok(MultiValue::new());
     };
+    // Nor does one under a parentless model (real 0.751 client, 24 Dec 2026;
+    // one in ReplicatedStorage equips).
+    if super::instance_place::of(ctx, id) == super::instance_place::Place::Detached {
+        return Ok(MultiValue::new());
+    }
     // A tool lying in the Workspace is picked up by the server
     // (Humanoid.ServerEquipTool); any other tool the client moves itself and
     // replicates the Parent change (RobloxPlayer EquipTool, sub_10307F11C).
@@ -1410,8 +1432,8 @@ fn humanoid_unequip_tools(
     if !args.is_empty() {
         return Err(err("UnequipTools expects no arguments"));
     }
-    if class(ctx, id)? != "Humanoid" || !ctx.borrow().nodes.is_live(id) {
-        return Err(err("UnequipTools requires a live Humanoid"));
+    if class(ctx, id)? != "Humanoid" {
+        return Err(err("UnequipTools requires a Humanoid"));
     }
     let Some(character) = ctx.borrow().nodes.live_parent(id) else {
         return Ok(MultiValue::new());
@@ -2115,8 +2137,8 @@ fn humanoid_remove_accessories(
     if !args.is_empty() {
         return Err(err("RemoveAccessories expects no arguments"));
     }
-    if !world::is_a(ctx, id, "Humanoid") || !ctx.borrow().nodes.is_live(id) {
-        return Err(err("RemoveAccessories requires a live Humanoid"));
+    if !world::is_a(ctx, id, "Humanoid") {
+        return Err(err("RemoveAccessories requires a Humanoid"));
     }
     let Some(character) = ctx.borrow().nodes.live_parent(id) else {
         return Ok(MultiValue::new());
@@ -2147,8 +2169,10 @@ fn humanoid_add_accessory(
     id: &str,
     args: MultiValue,
 ) -> mlua::Result<MultiValue> {
-    if !world::is_a(ctx, id, "Humanoid") || !ctx.borrow().nodes.is_live(id) {
-        return Err(err("AddAccessory requires a live Humanoid"));
+    // A destroyed Humanoid takes no accessory and raises nothing (real 0.751
+    // client, 24 Dec 2026).
+    if !world::is_a(ctx, id, "Humanoid") {
+        return Err(err("AddAccessory requires a Humanoid"));
     }
     // Roblox's message (checked) for nil or anything that is no accessory.
     const NOT_ACCESSORY: &str = "AddAccessory should be passed a valid Accessory object.";
@@ -2207,8 +2231,9 @@ fn basepart_resize(
     id: &str,
     args: MultiValue,
 ) -> mlua::Result<MultiValue> {
-    if !is_basepart(ctx, id) || !ctx.borrow().nodes.is_live(id) {
-        return Err(err("Resize requires a live BasePart"));
+    // A destroyed part still resizes (real 0.751 client, 24 Dec 2026).
+    if !is_basepart(ctx, id) {
+        return Err(err("Resize requires a BasePart"));
     }
     let args_vec: Vec<Value> = args.into_iter().collect();
     if args_vec.len() != 2 {
@@ -2249,7 +2274,12 @@ fn basepart_resize(
         cf.position[i] += 0.5 * delta * sign * world_axis[i];
     }
     size[axis] = next_len.max(0.05);
-    set_cframe(lua, ctx, id, Value::UserData(super::cframe::new_userdata(lua, cf)?))?;
+    // A destroyed part grows from the face too (real 0.751 client, 24 Dec
+    // 2026: its pivot moves by half the delta); it takes the move as a plain
+    // property write.
+    if !set_cframe(lua, ctx, id, Value::UserData(super::cframe::new_userdata(lua, cf.clone())?))? {
+        world::set_property(lua, ctx, id, "CFrame", encode_frame(&cf))?;
+    }
     world::set_property(lua, ctx, id, "Size", json!({"$vector3": size}))?;
     Ok(MultiValue::from_vec(vec![Value::Boolean(true)]))
 }

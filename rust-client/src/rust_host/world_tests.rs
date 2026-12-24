@@ -451,7 +451,10 @@ fn humanoid_rig_replace_relinks_neighbors_scales_and_rejects_invalid_swaps() -> 
         rig.PrimaryPart = old
         assert(h:ReplaceBodyPartR15(kind,next))
         assert(old.Parent == nil and rig.UpperTorso == next and rig.PrimaryPart == next)
-        assert(h:GetBodyPartR15(next) == kind and h:GetBodyPartR15(old) == Enum.BodyPartR15.Unknown)
+        -- The replaced part has left the rig: Roblox refuses it (real 0.751
+        -- client, 24 Dec 2026).
+        local ok, problem = pcall(h.GetBodyPartR15, h, old)
+        assert(h:GetBodyPartR15(next) == kind and not ok and problem == "Part does not have the same parent as Humanoid")
         assert(next.Size == Vector3.new(2,6,1) and next.Root.Attachment1 == a)
         assert(head.Neck == neck and head.Neck.Attachment0 == b and head.Position == Vector3.yAxis*2)
         assert(h:ReplaceBodyPartR15(kind,next), "already installed")
@@ -5907,7 +5910,10 @@ fn humanoid_reports_accessories_and_body_parts() {
 
         assert(humanoid:GetLimb(head) == Enum.Limb.Head, "GetLimb Head")
         assert(humanoid:GetLimb(upper) == Enum.Limb.LeftArm, "GetLimb R15 arm")
-        assert(humanoid:GetLimb(stray) == Enum.Limb.Unknown, "part outside the character")
+        -- Roblox (real 0.751 client, 24 Dec 2026) refuses a part that is not
+        -- the Humanoid's sibling.
+        local ok, problem = pcall(humanoid.GetLimb, humanoid, stray)
+        assert(not ok and problem == "Part is not a child of Humanoid", "part outside the character")
         assert(humanoid:GetBodyPartR15(upper) == Enum.BodyPartR15.LeftUpperArm, "GetBodyPartR15")
         assert(humanoid:GetBodyPartR15(root) == Enum.BodyPartR15.RootPart, "RootPart")
         assert(not pcall(function() humanoid:GetLimb(nil) end), "argument required")
@@ -6720,7 +6726,8 @@ fn projected_creation_uses_queued_frame_until_replaced_by_server_motion() -> mlu
                 assert(math.abs(hit.Position.Y-3)<0.001, tostring(hit.Position))
                 local nearby = workspace:GetPartBoundsInBox(p.CFrame,Vector3.one)
                 assert(table.find(nearby,p), "bounds missing queued part")
-                local camera = Instance.new("Camera")
+                -- A camera out of the DataModel sees nothing (real 0.751 client).
+                local camera = Instance.new("Camera", workspace)
                 camera.CFrame = CFrame.new(origin)
                 local hidden = camera:GetPartsObscuringTarget({Vector3.new(expected,-5,3)})
                 assert(table.find(hidden,p), "camera missed queued part")

@@ -80,6 +80,9 @@ fn catalog_clothing_is_typed_and_bad_download_preserves_current_appearance() {
             hat.AssetId=456
             hat.AccessoryType=Enum.AccessoryType.Hat
             rig=players:CreateHumanoidModelFromDescriptionAsync(d,Enum.HumanoidRigType.R6)
+            -- A Humanoid takes a description only in the DataModel (real
+            -- 0.751 client, 24 Dec 2026).
+            rig.Parent=workspace
             assert(rig.Shirt.ShirtTemplate=="rbxassetid://234",rig.Shirt.ShirtTemplate)
             assert(not rig:FindFirstChild("Ignored",true))
             local h=rig.Humanoid
@@ -96,6 +99,7 @@ fn catalog_clothing_is_typed_and_bad_download_preserves_current_appearance() {
             layered:SetAccessories({{AssetId=456,AccessoryType=Enum.AccessoryType.Jacket,
                 IsLayered=true,Order=4,Puffiness=.5}},false)
             local model=players:CreateHumanoidModelFromDescriptionAsync(layered,Enum.HumanoidRigType.R15)
+            model.Parent=workspace
             local avatar=model.Humanoid
             assert(#avatar:GetAccessories()==2)
             avatar:ApplyAvatarRulesAsync({AvatarAccessoryRules={HeadAccessoryOverride=0},
@@ -427,6 +431,9 @@ fn attached_local_accessories_are_cloned_and_removed() {
         a.Instance=hat
         a.AccessoryType=Enum.AccessoryType.Hat
         local rig=players:CreateHumanoidModelFromDescriptionAsync(d,Enum.HumanoidRigType.R15)
+        -- A Humanoid takes a description only in the DataModel (real 0.751
+        -- client, 24 Dec 2026).
+        rig.Parent=workspace
         local h=rig.Humanoid
         local hats=h:GetAccessories()
         assert(#hats==1 and hats[1]~=hat and not hat.Parent)
@@ -474,6 +481,11 @@ fn both_rigs_build_apply_and_reset_from_independent_descriptions() {
         d.HeadColor=Color3.new(1,1,0)
         assert(prev.HeadColor~=d.HeadColor)
         h.ApplyDescriptionFinished:Connect(function(a) assert(a==d); fired=true end)
+        -- Outside the DataModel the description is refused (real 0.751
+        -- client, 24 Dec 2026); in it, it applies.
+        local ok,problem=pcall(h.ApplyDescriptionAsync,h,d)
+        assert(not ok and problem=="Humanoid::ApplyDescription() DataModel was not available",problem)
+        r.Parent=workspace
         h:ApplyDescriptionAsync(d)
         assert(h:GetAppliedDescription().HeadColor==d.HeadColor and r.Head.Color==d.HeadColor)
         local size=r.LeftUpperLeg.Size

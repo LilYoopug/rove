@@ -83,7 +83,8 @@ fn zoom_to_extents_fits_rotated_boxes_and_respects_the_near_plane() {
             end end end
         end
         fit(CFrame.new(1,2,3),Vector3.new(16,2,4))
-        assert(math.abs(c.CFrame.Z-11)<0.001)
+        -- Roblox fits the box's bounding sphere to the vertical field of view.
+        assert(math.abs(c.CFrame.Z-(3+Vector3.new(16,2,4).Magnitude/2/math.sin(math.rad(45))))<0.001)
         c.CFrame=CFrame.Angles(.3,-.2,.5)
         c.FieldOfView=42
         local box=CFrame.new(-22,9,13)*CFrame.Angles(.8,.7,-.9)
@@ -770,7 +771,7 @@ fn render_cframe_pan_tilt_and_zoom_update_camera_pose_accurately() {
 }
 
 #[test]
-fn interpolate_updates_pose_and_fires_interpolation_finished_sync_and_delayed() {
+fn interpolate_updates_pose_and_fires_interpolation_finished_after_the_duration() {
     let (root, _) = setup();
     root.run(
         r#"
@@ -779,24 +780,32 @@ fn interpolate_updates_pose_and_fires_interpolation_finished_sync_and_delayed() 
             finished += 1
         end)
 
-        -- Immediate fire when duration <= 0
-        local target_pos = CFrame.new(4, 8, 12)
-        local target_focus = CFrame.new(1, 2, 3)
-        c:Interpolate(target_pos, target_focus, 0)
-        assert(c.CFrame == target_pos and c.CoordinateFrame == target_pos)
-        assert(c.Focus == target_focus)
+        -- Roblox (real 0.751 client, 24 Dec 2026): the time must be
+        -- positive, checked first; then the camera must be Scriptable.
+        local function message(...)
+            local ok, e = pcall(c.Interpolate, c, ...)
+            assert(not ok)
+            return e
+        end
+        assert(message(CFrame.new(4, 8, 12), CFrame.new(1, 2, 3), 0) == "Interpolation time must be positive.")
+        assert(message(CFrame.new(4, 8, 12), CFrame.new(1, 2, 3), -1) == "Interpolation time must be positive.")
+        assert(message(CFrame.new(4, 8, 12), CFrame.new(1, 2, 3), 1e-9)
+            == "Attempted to use interpolation with a camera mode other than scriptable.")
+        assert(c.CFrame == CFrame.new())
+        c.CFrame = CFrame.new(4, 8, 12)
+        c.Focus = CFrame.new(1, 2, 3)
     "#,
     );
     root.drain();
     root.run(
         r#"
-        assert(finished == 1)
+        assert(finished == 0)
 
         c.CameraType=Enum.CameraType.Scriptable
         c:Interpolate(CFrame.new(10, 10, 10), CFrame.new(3, 4, 5), 1)
         assert(c.CFrame == CFrame.new(4, 8, 12))
         assert(c.Focus == CFrame.new(1, 2, 3))
-        assert(finished == 1, "InterpolationFinished should wait for duration > 0")
+        assert(finished == 0, "InterpolationFinished should wait for the duration")
     "#,
     );
     let advance = |dt| {
@@ -810,24 +819,25 @@ fn interpolate_updates_pose_and_fires_interpolation_finished_sync_and_delayed() 
     root.run(r#"
         assert(c.CFrame.Position==Vector3.new(7,9,11) and c.Focus.Position==Vector3.new(2,3,4))
         assert(c.CFrame.LookVector:Dot((c.Focus.Position-c.CFrame.Position).Unit)>.99999)
-        assert(finished==1)
+        assert(finished==0)
         c:Interpolate(CFrame.new(21,25,31), CFrame.new(2,3,4), 2)
     "#);
     advance(1.);
-    root.run("assert(finished==1 and c.CFrame.Position==Vector3.new(14,17,21))");
+    root.run("assert(finished==0 and c.CFrame.Position==Vector3.new(14,17,21))");
     advance(1.5);
     root.run("assert(c.CFrame.Position==Vector3.new(21,25,31) and c.Focus==CFrame.new(2,3,4))");
     advance(2.);
-    root.run("assert(finished == 2)");
+    root.run("assert(finished == 1)");
     root.run(r#"
         c:Interpolate(CFrame.new(1,2,3),CFrame.new(),1)
-        c:Interpolate(CFrame.new(),CFrame.new(),0)
+        c:Interpolate(CFrame.new(),CFrame.new(),0.5)
+        other.CameraType=Enum.CameraType.Scriptable
         other.InterpolationFinished:Connect(function() finished+=100 end)
         other:Interpolate(CFrame.new(4,5,6),CFrame.new(),1)
         other:Destroy()
     "#);
     advance(2.);
-    root.run("assert(finished==3 and c.CFrame==CFrame.new())");
+    root.run("assert(finished==2 and c.CFrame==CFrame.new())");
 }
 
 #[test]

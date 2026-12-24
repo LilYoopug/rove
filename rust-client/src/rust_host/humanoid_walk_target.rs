@@ -1,14 +1,16 @@
 //! Destination property edits end an existing MoveTo; they do not start one.
 use super::*;
 
+/// WalkToPart and MoveTo take a destroyed part too: WalkToPart reads it back
+/// and MoveTo keeps the point in its space (real 0.751 client, 24 Dec 2026).
 pub(super) fn part(ctx: &WorldRef, value: &Value) -> mlua::Result<Option<String>> {
     if matches!(value, Value::Nil) { return Ok(None); }
     world::instance_id(value)
         .filter(|id| world::instance_belongs_to(value, ctx)
             && world::is_a(ctx, id, "BasePart")
-            && ctx.borrow().nodes.get(id).is_some_and(|node| !node.destroyed))
+            && ctx.borrow().nodes.contains_key(id))
         .map(Some)
-        .ok_or_else(|| err("WalkToPart must be a live BasePart in this world or nil"))
+        .ok_or_else(|| err("WalkToPart must be a BasePart in this world or nil"))
 }
 
 pub(super) fn point(lua: &Lua, ctx: &WorldRef, id: &str, value: Value) -> mlua::Result<bool> {

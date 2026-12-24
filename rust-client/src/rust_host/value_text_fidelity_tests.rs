@@ -196,7 +196,9 @@ fn client_calls_fail_like_a_real_client() {
         ("require_bad", "E:require(assetId) cannot be called from a client.  assetId = 5"),
         ("remote_fireclient", "OK:nil"),
         ("animator_bad", "E:LoadAnimation requires the asset id to not be empty"),
-        ("animator_unparented", "E:LoadAnimation requires the Animator object to be a descendant of the game object"),
+        // Real 0.751 client, 24 Dec 2026: an Animator outside the DataModel
+        // still loads a track (named after its Animation).
+        ("animator_unparented", "OK:Animation"),
         ("cas_bind_bad", "E:Argument 2 missing or nil"),
         ("pluginmanager", "OK:PluginManagerInterface"),
         ("getdebugid", "OK:true"),

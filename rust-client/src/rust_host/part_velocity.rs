@@ -34,8 +34,15 @@ fn resolve_impulse_assembly(
     id: &str,
     label: &str,
 ) -> mlua::Result<(String, Vec<String>, bool)> {
-    if !ctx.borrow().nodes.is_live(id) || !world::is_a(ctx, id, "BasePart") {
-        return Err(err(format!("{label} requires a live BasePart")));
+    if !world::is_a(ctx, id, "BasePart") {
+        return Err(err(format!("{label} requires a BasePart")));
+    }
+    // Outside Workspace, destroyed parts included, an impulse moves nothing
+    // and raises nothing (real 0.751 client, 24 Dec 2026: the assembly's
+    // velocity still reads zero afterwards).
+    use crate::rust_host::instance_place::{self, Place};
+    if instance_place::of(ctx, id) != Place::Workspace {
+        return Ok((id.to_owned(), Vec::new(), true));
     }
     let mut members = mass_assembly_members(ctx, id).unwrap_or_default();
     for part in members.iter().map(String::as_str).chain(std::iter::once(id)) {
@@ -956,8 +963,9 @@ impl ParentMotion {
 }
 
 fn at_position(_lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
-    if !ctx.borrow().nodes.is_live(id) || !world::is_a(ctx, id, "BasePart") {
-        return Err(err("GetVelocityAtPosition requires a live BasePart"));
+    // A destroyed part answers too (real 0.751 client, 24 Dec 2026).
+    if !world::is_a(ctx, id, "BasePart") {
+        return Err(err("GetVelocityAtPosition requires a BasePart"));
     }
     let Some(Value::Vector(position)) = args.front() else {
         return Err(err("GetVelocityAtPosition requires a finite Vector3"));

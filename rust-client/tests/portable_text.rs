@@ -78,6 +78,15 @@ fn sync_and_async_services_use_the_same_real_font_provider() {
         local sync = service:GetTextSize(params.Text, 20, Enum.Font.SourceSans, Vector2.new(55, 1000))
         assert(async == sync, tostring(async).." ~= "..tostring(sync))
         assert(async.Y == 40 and async.X <= 55)
+        -- A destroyed GetTextBoundsParams still measures (real 0.751 client,
+        -- 24 Dec 2026: Vector2.new(25, 14) for "hello" at size 14).
+        local dead = Instance.new("GetTextBoundsParams")
+        dead.Font = params.Font
+        dead.Text = params.Text
+        dead.Size = params.Size
+        dead.Width = params.Width
+        dead:Destroy()
+        assert(service:GetTextBoundsAsync(dead) == async)
         params.RichText = true
         params.Text = '<font size="40">Hi</font>!'
         params.Width = 0

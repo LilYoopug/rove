@@ -43,7 +43,9 @@ fn debris_and_clear_all_children_release_waiters_in_received_subtrees() {
         "#);
         execute(&mut vm,operation);
         poll(&mut vm);
-        assert_eq!(execute(&mut vm,"return destroyed,table.concat(removed,','),child_done,invoke_done,connection.Connected,container.Parent==workspace,#container:GetChildren()"),json!([2.0,"Child,Function",true,true,false,true,0.0]),"{operation}");
+        // The Invoke keeps waiting for a callback: Destroy leaves a
+        // BindableFunction's callers in place (real 0.751 client, 24 Dec 2026).
+        assert_eq!(execute(&mut vm,"return destroyed,table.concat(removed,','),child_done,invoke_done,connection.Connected,container.Parent==workspace,#container:GetChildren()"),json!([2.0,"Child,Function",true,null,false,true,0.0]),"{operation}");
     }
 }
 

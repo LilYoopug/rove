@@ -1506,7 +1506,17 @@ fn zoom_to_extents(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlu
         }
     }
     // Leave room for the f32 round trip of a corner on a frustum plane.
-    let margin = 1. + 8. * f32::EPSILON as f64;
+    let mut margin = 1. + 8. * f32::EPSILON as f64;
+    if let Lens::Perspective(_) = lens {
+        // Roblox backs the camera off along its own axis until the box's
+        // bounding sphere fits the vertical field of view: |size| / 2 /
+        // sin(FieldOfView / 2) from the box's center, the rotation kept
+        // (real 0.751 client, 24 Dec 2026: 6.039 studs for a 4x4x4 box at
+        // 70 degrees, 10.314 for 2x6x10 at 70, 7.141 for 10x1x1 at 90).
+        let radius = half.iter().map(|n| n * n).sum::<f64>().sqrt();
+        distance = radius / (vertical(ctx, id)?.to_radians() * 0.5).sin();
+        margin = 1.;
+    }
     let position = std::array::from_fn(|i| bounds.position[i] + cf.rotation[i * 3 + 2] * distance * margin);
     if position.iter().any(|v| !v.is_finite() || v.abs() > f32::MAX as f64) {
         return Err(error("ZoomToExtents exceeds camera range"));
@@ -1611,24 +1621,44 @@ fn interpolate(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::R
     let end_pos = cframe_arg(args.get(0), "Interpolate endPos")?;
     let end_focus = cframe_arg(args.get(1), "Interpolate endFocus")?;
     let duration = finite_number_arg(args.get(2), "Interpolate duration")?;
-
-    if duration > 0. {
-        let motion = CameraMotion {
-            from: frame(lua, ctx, id)?,
-            to: end_pos,
-            focus_from: focus_frame(lua, ctx, id)?,
-            focus_to: end_focus,
-            elapsed: 0.,
-            duration,
-        };
-        ctx.borrow_mut().camera_state.motions.insert(id.to_owned(), Box::new(motion));
-        return Ok(MultiValue::new());
+    // Roblox checks the time first, then the camera mode, on any Camera:
+    // in Workspace, removed from it, destroyed or never parented (real
+    // 0.751 client, 24 Dec 2026).
+    if duration <= 0. {
+        return Err(error("Interpolation time must be positive."));
     }
-    ctx.borrow_mut().camera_state.motions.remove(id);
-    set_camera_cframe(lua, ctx, id, end_pos)?;
-    world::set_property(lua, ctx, id, "Focus", super::movement::encode_frame(&end_focus))?;
-    super::signals::fire(lua, ctx, id, "InterpolationFinished", MultiValue::new())?;
+    if camera_type_code(ctx, id) != SCRIPTABLE {
+        return Err(error("Attempted to use interpolation with a camera mode other than scriptable."));
+    }
+    let motion = CameraMotion {
+        from: frame(lua, ctx, id)?,
+        to: end_pos,
+        focus_from: focus_frame(lua, ctx, id)?,
+        focus_to: end_focus,
+        elapsed: 0.,
+        duration,
+    };
+    ctx.borrow_mut().camera_state.motions.insert(id.to_owned(), Box::new(motion));
     Ok(MultiValue::new())
+}
+
+/// Enum.CameraType.Scriptable.
+const SCRIPTABLE: i32 = 6;
+
+/// The CameraType a script reads on this camera. The client's own camera
+/// starts in Custom; any other Camera has the class default (Roblox, checked:
+/// Instance.new("Camera").CameraType is Fixed).
+fn camera_type_code(ctx: &WorldRef, id: &str) -> i32 {
+    let stored = world::stored_property(ctx, id, "CameraType");
+    let current = current_camera(ctx).as_deref() == Some(id);
+    match stored {
+        Some(value) => parse_camera_type(&value).ok(),
+        None if current => Some(5),
+        None => world::get_property(ctx, id, "CameraType")
+            .ok()
+            .and_then(|v| parse_camera_type(&v).ok()),
+    }
+    .unwrap_or(5)
 }
 
 // ---------- Zero-materialization spatial wallcheck & popper ray queries ----------
@@ -2264,7 +2294,11 @@ fn get_parts_obscuring_target(
     let cam_cf = frame(lua, ctx, id)?;
     let cam_pos = cam_cf.position;
 
-    if targets.is_empty() {
+    // A camera out of the DataModel (destroyed, removed or never parented)
+    // has no world to look into: nothing obscures its targets (real 0.751
+    // client, 24 Dec 2026).
+    use super::instance_place::{self, Place};
+    if targets.is_empty() || instance_place::of(ctx, id) == Place::Detached {
         return Ok(MultiValue::from_vec(vec![Value::Table(
             lua.create_table()?,
         )]));
@@ -2613,19 +2647,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
             return Ok(None);
         }
         camera(ctx, id)?;
-        // The client's own camera starts in Custom; any other Camera has the class
-        // default (Roblox, checked: Instance.new("Camera").CameraType is Fixed).
-        let stored = world::stored_property(ctx, id, "CameraType");
-        let current = current_camera(ctx).as_deref() == Some(id);
-        let code = match stored {
-            Some(value) => parse_camera_type(&value).ok(),
-            None if current => Some(5),
-            None => world::get_property(ctx, id, "CameraType")
-                .ok()
-                .and_then(|v| parse_camera_type(&v).ok()),
-        }
-        .unwrap_or(5);
-        values::from_json(lua, &camera_type_json(code)).map(Some)
+        values::from_json(lua, &camera_type_json(camera_type_code(ctx, id))).map(Some)
     });
     world::register_setter(ctx, "CameraType", |lua, ctx, id, value| {
         if !world::is_a(ctx, id, "Camera") {

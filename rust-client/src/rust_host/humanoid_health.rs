@@ -395,11 +395,10 @@ fn set_humanoid_health(
     key: &str,
     value: Value,
 ) -> mlua::Result<bool> {
+    // A destroyed Humanoid takes Health and MaxHealth writes and damage like
+    // any other (real 0.751 client, 24 Dec 2026).
     if !world::is_a(ctx, id, "Humanoid") || !matches!(key, "Health" | "MaxHealth") {
         return Ok(false);
-    }
-    if !ctx.borrow().nodes.is_live(id) {
-        return Err(err("health receiver is destroyed"));
     }
     let requested = match value {
         Value::Number(v) => v,
@@ -514,8 +513,8 @@ fn protected(ctx: &WorldRef, id: &str) -> bool {
     })
 }
 fn take_damage(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
-    if !world::is_a(ctx, id, "Humanoid") || !ctx.borrow().nodes.is_live(id) {
-        return Err(err("TakeDamage requires a live Humanoid"));
+    if !world::is_a(ctx, id, "Humanoid") {
+        return Err(err("TakeDamage requires a Humanoid"));
     }
     let amount = args.front().and_then(|v| match v {
         Value::Integer(v) => Some(*v as f64),

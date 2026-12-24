@@ -97,6 +97,13 @@ fn active_event(value: i32) -> Option<&'static str> {
         _ => None,
     }
 }
+/// A Humanoid outside Workspace, destroyed ones included, is in state None
+/// and ChangeState leaves it there (real 0.751 client, 24 Dec 2026: one in
+/// ReplicatedStorage, one under a parentless Model and a destroyed one).
+pub(super) fn in_workspace(ctx: &WorldRef, id: &str) -> bool {
+    super::instance_place::of(ctx, id) == super::instance_place::Place::Workspace
+}
+
 pub(super) fn evaluates(ctx: &WorldRef, id: &str) -> bool {
     world::stored_property(ctx, id, "EvaluateStateMachine") != Some(Json::Bool(false))
 }

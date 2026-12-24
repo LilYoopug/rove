@@ -17,6 +17,13 @@ local active = setmetatable({}, { __mode = "k" })
 -- running tween blocks a new one unless override is true. The callback gets
 -- Enum.TweenStatus.Completed or Canceled.
 local function guiTween(obj, goal, direction, style, time, override, callback)
+    -- Once its arguments are cast (by the method's reflected parameters), an
+    -- object outside the DataModel (destroyed, or under an instance with no
+    -- parent) is refused (real 0.751 client, 24 Dec 2026). Anywhere inside
+    -- it tweens.
+    if not game:IsAncestorOf(obj) then
+        error("Can only tween objects in the workspace", 0)
+    end
     local running = active[obj]
     if running then
         if not override then

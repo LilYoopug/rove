@@ -806,8 +806,7 @@ fn move_to_part_validates_before_mutating_properties_or_queue() {
         rel=workspace.Loose.CFrame:PointToObjectSpace(Vector3.new(4,0,2))
         h:MoveTo(Vector3.new(4,0,2),workspace.Loose)
         assert(h.WalkToPart==workspace.Loose and (h.WalkToPoint-rel).Magnitude<1e-6)
-        local dead=Instance.new('Part');dead:Destroy()
-        for _,target in {workspace,dead,{},false,12} do
+        for _,target in {workspace,{},false,12} do
             assert(not pcall(function() h:MoveTo(Vector3.new(100,0,0),target) end))
         end
         assert(h.WalkToPart==workspace.Loose and (h.WalkToPoint-rel).Magnitude<1e-6)
@@ -824,6 +823,14 @@ fn move_to_part_validates_before_mutating_properties_or_queue() {
     super::limit_actor_intents(&lua, 256);
     lua.load("h:MoveTo(Vector3.new(5,0,0),nil);assert(h.WalkToPart==nil and h.WalkToPoint==Vector3.new(5,0,0))").exec().unwrap();
     assert_eq!(world.borrow().effects["movement_intents"].as_array().unwrap().len(), 2);
+    // A destroyed part is taken: WalkToPart reads it and WalkToPoint is in its
+    // space (real 0.751 client, 24 Dec 2026).
+    lua.load(r#"
+        dead=Instance.new('Part');dead.CFrame=CFrame.new(1,2,3);dead:Destroy()
+        h:MoveTo(Vector3.new(100,0,0),dead)
+        assert(h.WalkToPart==dead and h.WalkToPoint==Vector3.new(99,-2,-3), tostring(h.WalkToPoint))
+    "#).exec().unwrap();
+    assert_eq!(world.borrow().effects["movement_intents"].as_array().unwrap().len(), 3);
 }
 
 #[test]

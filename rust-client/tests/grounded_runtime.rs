@@ -123,9 +123,10 @@ fn unknown_anchor_or_joint_state_is_not_fabricated_as_false() {
     }
 }
 #[test]
-fn invalid_receivers_and_destroyed_parts_are_rejected() {
+fn invalid_receivers_are_rejected_and_destroyed_parts_are_not_grounded() {
     let mut vm = Runtime::new(snapshot(), 32).unwrap();
-    assert_eq!(run(&mut vm,"local p=workspace.Part;local f=p.IsGrounded;local bad=pcall(function() f(workspace) end);p:Destroy();local dead=pcall(function() f(p) end);return bad,dead"),json!([false,false]));
+    // A destroyed part answers false (real 0.751 client, 24 Dec 2026).
+    assert_eq!(run(&mut vm,"local p=workspace.Part;local f=p.IsGrounded;local bad=pcall(function() f(workspace) end);p:Destroy();local ok,grounded=pcall(function() return f(p) end);return bad,ok,grounded"),json!([false,true,false]));
 }
 
 #[test]

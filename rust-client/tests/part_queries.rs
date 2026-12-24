@@ -247,8 +247,11 @@ fn invalid_arguments_and_missing_meshes_report_errors() {
     -- Roblox never fails a query because of a part being tested against.
     local ok,e=pcall(function() return world:Shapecast(source,Vector3.new(20,0,0)) end)
     assert(ok,e)
+    -- A destroyed source part is cast like a parentless one, by its shape
+    -- and CFrame (GetPartsInPart with one was read on a real 0.751 client,
+    -- 24 Dec 2026: no error).
     mesh:Destroy(); source:Destroy()
-    assert(not pcall(function() world:Shapecast(source,Vector3.xAxis) end))
+    assert(pcall(function() world:Shapecast(source,Vector3.xAxis) end))
     "#);
 }
 

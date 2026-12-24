@@ -4778,6 +4778,19 @@ fn get_gui_service_selected_object(
     Ok(Some(mlua::Value::Nil))
 }
 
+/// Whether a live instance sits under a PlayerGui, StarterGui or CoreGui.
+fn under_player_gui(ctx: &WorldRef, id: &str) -> bool {
+    let mut cursor = ctx.borrow().nodes.live_parent(id);
+    for _ in 0..100_000 {
+        let Some(node) = cursor else { return false };
+        if world::is_a(ctx, &node, "BasePlayerGui") {
+            return true;
+        }
+        cursor = ctx.borrow().nodes.live_parent(&node);
+    }
+    false
+}
+
 fn set_gui_service_selected_object(
     lua: &mlua::Lua,
     ctx: &WorldRef,
@@ -4798,10 +4811,18 @@ fn set_gui_service_selected_object(
             {
                 return Err(err("SelectedObject belongs to a different world"));
             }
-            if !ctx.borrow().nodes.is_live(&target_id)
-                || !world::is_a(ctx, &target_id, "GuiObject")
-            {
-                return Err(err("SelectedObject must be a live GuiObject or nil"));
+            if !world::is_a(ctx, &target_id, "GuiObject") {
+                return Err(err("SelectedObject must be a GuiObject or nil"));
+            }
+            // Only a GuiObject under a player GUI can be selected; a
+            // destroyed one, one under a parentless ScreenGui and one in
+            // ReplicatedStorage are refused by full name (real 0.751 client,
+            // 24 Dec 2026).
+            if !under_player_gui(ctx, &target_id) {
+                let name = world::instance_full_name(&ctx.borrow(), &target_id)?;
+                return Err(err(format!(
+                    "Cannot set GuiService.SelectedObject to {name} because it is not a descendant of a PlayerGui"
+                )));
             }
             Some(target_id)
         }
@@ -5165,18 +5186,32 @@ fn gui_service_select(
     id: &str,
     args: mlua::MultiValue,
 ) -> mlua::Result<mlua::MultiValue> {
-    let parent = args.front()
+    // Roblox's message for a selection parent away from the player's GUI,
+    // destroyed ones and non-GUI instances included (real 0.751 client,
+    // 24 Dec 2026).
+    const NOT_UNDER_GUI: &str =
+        "Calling GuiService:Select() on an instance that is not a descendant of a BasePlayerGui";
+    let value = args.front().filter(|value| !matches!(value, mlua::Value::Nil))
+        .ok_or_else(|| err("GuiService:Select() called with a nil value"))?;
+    let parent = Some(value)
         .filter(|value| world::instance_belongs_to(value, ctx))
         .and_then(world::instance_id)
-        .filter(|node| ctx.borrow().nodes.is_live(node))
-        .ok_or_else(|| err("Select expects a live selection parent"))?;
-    let root = local_player(ctx)
+        .ok_or_else(|| err("Select expects a selection parent"))?;
+    let live = ctx.borrow().nodes.is_live(&parent);
+    if !live || !(world::is_a(ctx, &parent, "BasePlayerGui") || under_player_gui(ctx, &parent)) {
+        return Err(err(NOT_UNDER_GUI));
+    }
+    // Under another player GUI, such as StarterGui, nothing is shown, so
+    // nothing is selected (real 0.751 client, 24 Dec 2026).
+    let Some(root) = local_player(ctx)
         .and_then(|player| {
             world::children(ctx, &player).into_iter().find(|gui| {
                 class_is(ctx, gui, "PlayerGui") && is_descendant(ctx, &parent, gui)
             })
         })
-        .ok_or_else(|| err("Select expects PlayerGui or a descendant of it"))?;
+    else {
+        return Ok(mlua::MultiValue::new());
+    };
     let display = DisplayInfo::from_world(&ctx.borrow());
     let viewport = display.inset_area(0).map_err(err)?;
     let selected = with_layout_scratch(|scratch| {
@@ -5679,16 +5714,21 @@ fn page_layout_jump_to(
     let Some(page_id) = world::instance_id(&arg0) else {
         return Err(err("JumpTo expects a GuiObject Instance"));
     };
-    if !world::instance_belongs_to(&arg0, ctx)
-        || !ctx.borrow().nodes.is_live(&page_id)
-        || !fast_is_gui_object(ctx, &page_id)
-    {
-        return Err(err("JumpTo expects a live GuiObject Instance"));
+    if !world::instance_belongs_to(&arg0, ctx) || !ctx.borrow().nodes.contains_key(&page_id) {
+        return Err(err("JumpTo expects a GuiObject Instance"));
     }
-    let (pages, Some(cur)) = resolve_page_layout_pages(ctx, id).map_err(err)? else {
-        return Ok(mlua::MultiValue::new());
+    // Anything that is not one of the layout's pages is refused by name: a
+    // destroyed page, a hidden one, a frame elsewhere, a parentless label
+    // (real 0.751 client, 24 Dec 2026).
+    let (pages, cur) = resolve_page_layout_pages(ctx, id).map_err(err)?;
+    let target = ctx.borrow().nodes.is_live(&page_id)
+        .then(|| pages.iter().position(|p| p == &page_id))
+        .flatten();
+    let Some(target) = target else {
+        let name = header_name_string(ctx, &page_id);
+        return Err(err(format!("{name} passed to PageLayout JumpTo is not part of the layout")));
     };
-    if let Some(target) = pages.iter().position(|p| p == &page_id) {
+    if let Some(cur) = cur {
         transition_page_layout(lua, ctx, id, &pages, cur, target)?;
     }
     Ok(mlua::MultiValue::new())

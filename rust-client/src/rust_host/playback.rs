@@ -1717,8 +1717,10 @@ fn prune_tracks(store: &mut Store) {
             return false;
         }
         // Engine-created emotes release their Animation during the step,
-        // after the playback store borrow has been dropped.
-        if !t.destroyed && (t.emote || t.playing || t.active || Rc::strong_count(track) > 1) {
+        // after the playback store borrow has been dropped. A track whose
+        // Animator is gone lives on only while a script holds it.
+        let orphan = t.world.try_borrow().is_ok_and(|w| !w.nodes.is_live(&t.animator));
+        if !t.destroyed && (Rc::strong_count(track) > 1 || (!orphan && (t.emote || t.playing || t.active))) {
             return true;
         }
         // A released server slot no longer owns the track. Let its fade
@@ -2278,7 +2280,8 @@ fn sync_sound_feedback(
     playing: Option<bool>,
     position: Option<f64>,
 ) -> mlua::Result<()> {
-    if !ctx.borrow().nodes.is_live(id) {
+    // A destroyed Sound still reads back what Play or Stop made of it.
+    if !ctx.borrow().nodes.contains_key(id) {
         return Ok(());
     }
     let has_hub = lua.app_data_ref::<super::signals::SignalHubRef>().is_some();
@@ -2406,10 +2409,9 @@ fn sound_action(
     }
     // Extra arguments are ignored, as for any Roblox method.
     let _ = args;
-    // Play/Pause/Resume/Stop on a destroyed Sound do nothing in Roblox.
-    if !ctx.borrow().nodes.is_live(id) {
-        return Ok(MultiValue::new());
-    }
+    // A destroyed Sound plays, pauses, resumes and stops like one that was
+    // never parented: Play and Resume read Playing and IsPlaying true at once
+    // (real 0.751 client, 24 Dec 2026). Outside the DataModel nothing is heard.
     let index = sound_state(lua, ctx, id)?;
     if action == "Play" || action == "Resume" {
         let _ = sound_load(lua, ctx, id, index)?;
@@ -3378,7 +3380,9 @@ fn stop_track(lua: &Lua, s: &TrackHandle, fade: Option<f64>) -> mlua::Result<()>
     let was_playing = t.playing;
     let before = TrackProperties::read(&t);
     t.playing = false;
-    t.active = was_playing && fade > 0.;
+    // Nothing steps a track whose Animator is out of the DataModel, so after
+    // Stop it is still among GetPlayingAnimationTracks (see stepped).
+    t.active = was_playing && (fade > 0. || !stepped(&t));
     t.fade_from = t.weight;
     t.target_weight = 0.;
     t.fade_duration = fade;
@@ -3598,7 +3602,7 @@ impl UserData for TrackHandle {
             "Play",
             |lua, s, (fade, weight, speed): (Option<f64>, Option<f64>, Option<f64>)| super::immediate_signals::api_call(lua, || {
                 let mut t = s.state.borrow_mut();
-                if t.destroyed || !t.world.borrow().nodes.is_live(&t.animator) {
+                if t.destroyed {
                     return Ok(());
                 }
                 // Like Roblox, a track whose asset failed to load does not
@@ -3653,10 +3657,18 @@ impl UserData for TrackHandle {
                 t.fade_duration = fade;
                 t.fade_elapsed = 0.;
                 t.speed = speed;
-                if t.fade_duration == 0. {
+                // A track whose Animator is out of the DataModel plays
+                // without being stepped: IsPlaying and WeightTarget read what
+                // Play set, WeightCurrent and TimePosition stay put (see
+                // stepped). Nothing about one whose Animator is destroyed
+                // goes anywhere.
+                if t.fade_duration == 0. && stepped(&t) {
                     t.weight = t.target_weight;
                 }
                 before.emit(lua, &t)?;
+                if !t.world.borrow().nodes.is_live(&t.animator) {
+                    return Ok(());
+                }
                 let snapshot = t.clone();
                 drop(t);
                 queue_animation_intent(
@@ -3761,10 +3773,13 @@ impl UserData for TrackHandle {
                 t.target_weight = weight;
                 t.fade_duration = fade;
                 t.fade_elapsed = 0.;
-                if t.fade_duration == 0. {
+                if t.fade_duration == 0. && stepped(&t) {
                     t.weight = t.target_weight;
                 }
                 before.emit(lua, &t)?;
+                if !t.world.borrow().nodes.is_live(&t.animator) {
+                    return Ok(());
+                }
                 let snapshot = t.clone();
                 drop(t);
                 queue_animation_intent(
@@ -3789,6 +3804,9 @@ impl UserData for TrackHandle {
             let t = s.state.borrow();
             super::signals::signal(lua, &t.world, &t.id, &format!("marker:{name}"))
         });
+        // Roblox's message for a name the animation lacks (real 0.751 client,
+        // 24 Dec 2026).
+        const NO_KEYFRAME: &str = "Could not find a keyframe by that name!";
         m.add_method("GetTimeOfKeyframe", |lua, s, name: String| {
             let t = s.state.borrow();
             let store = lua
@@ -3797,18 +3815,20 @@ impl UserData for TrackHandle {
             let clip = store
                 .animation_clips
                 .get(t.timeline())
-                .ok_or_else(|| err("animation is not loaded"))?;
+                // Until its clip has loaded a track has no animation format
+                // (real 0.751 client, 24 Dec 2026: an asset that does not load).
+                .ok_or_else(|| err("Invalid operation for this animation format."))?;
             if let Some(g) = &t.graph_source {
                 let full = clip["length"].as_f64().unwrap_or_default();
                 return clip.keyframes().iter().filter(|f| f.name.as_deref() == Some(name.as_str()))
                     .filter_map(|f| g.window.position(f.time, full)).min_by(f64::total_cmp)
-                    .ok_or_else(|| err("keyframe not found"));
+                    .ok_or_else(|| err(NO_KEYFRAME));
             }
             clip.keyframes()
                 .iter()
                 .find(|f| f.name.as_deref() == Some(name.as_str()))
                 .map(|f| f.time)
-                .ok_or_else(|| err("keyframe not found"))
+                .ok_or_else(|| err(NO_KEYFRAME))
         });
     }
 }
@@ -3963,8 +3983,11 @@ fn animator_load(
     if !world::is_a(ctx, &animation, "Animation") {
         return Err(err(NOT_ANIMATION));
     }
-    // Roblox only requires the Animator to be in the DataModel (Animate
-    // preloads animations before the character is parented to Workspace).
+    // A real 0.751 client loads a track on an Animator, Humanoid or
+    // AnimationController anywhere: destroyed, under a parentless model or
+    // with no parent at all (24 Dec 2026). LoadAnimation on a destroyed
+    // Humanoid gives it a new Animator. Outside the DataModel it only
+    // checks that the Animation has an asset id.
     let mut current = Some(id.to_owned());
     let mut in_game = false;
     let mut guard = 0;
@@ -3980,15 +4003,13 @@ fn animator_load(
         }
     }
     let reference = animation_content_reference(ctx, &animation)?;
-    if !in_game {
-        // A real 0.751 client checks the asset id first: an unparented
-        // Animator loading an Animation without one reports the empty id,
-        // not the DataModel check (read on a real 0.751 client, 23 Dec 2026).
-        // An Animator in the DataModel keeps loading empty tracks (above).
-        if reference.is_empty() {
-            return Err(err("LoadAnimation requires the asset id to not be empty"));
-        }
-        return Err(err("LoadAnimation requires the Animator object to be a descendant of the game object"));
+    // An unparented Animator loading an Animation without an asset id
+    // reports the empty id (read on a real 0.751 client, 23 Dec 2026). The
+    // real client refuses it in Workspace too (24 Dec 2026), but in the
+    // DataModel Rove keeps loading an empty track: Animate can read an
+    // Animation here before its id has arrived (see 404c17f1).
+    if !in_game && reference.is_empty() {
+        return Err(err("LoadAnimation requires the asset id to not be empty"));
     }
     let animator = animator_for(lua, ctx, id, true)?;
     let mut store = ensure_store(lua);
@@ -5042,6 +5063,14 @@ fn advance_plain_clip(
     Ok(())
 }
 
+/// Only an Animator in the DataModel steps its tracks. On one that is
+/// destroyed, or under a model with no parent, Play, AdjustWeight and Stop
+/// set what they set and nothing advances: WeightCurrent and TimePosition
+/// stay put and a stopped track stays listed (real 0.751 client, 24 Dec 2026).
+fn stepped(t: &TrackState) -> bool {
+    world::in_data_model(&t.world.borrow(), &t.animator)
+}
+
 fn advance_tracks(
     lua: &Lua, ctx: &WorldRef, store: &Store, elapsed: f64, only: Option<&str>,
 ) -> mlua::Result<Vec<Rc<RefCell<TrackState>>>> {
@@ -5065,14 +5094,16 @@ fn advance_tracks(
                 continue
             };
         }
-        // The animator can disappear between frames, even while a clip is
-        // loading or paused at speed zero. Do not advance an orphaned clock.
-        if !t.world.borrow().nodes.is_live(&t.animator) {
-            t.destroyed = true;
-            t.world.borrow().debris.forget_playback(lua, Rc::as_ptr(track) as usize);
-            t.finish(lua)?;
-            playback_event(lua, &t.world, &t.id, "Destroying", vec![])?;
-            if t.emote {
+        // The animator can leave the DataModel between frames, even while a
+        // clip is loading or paused at speed zero. Do not advance its clock:
+        // a script's track keeps what it was doing, unstepped (see stepped).
+        // An engine emote ends with its Animator.
+        if !stepped(&t) {
+            if t.emote && !t.world.borrow().nodes.is_live(&t.animator) {
+                t.destroyed = true;
+                t.world.borrow().debris.forget_playback(lua, Rc::as_ptr(track) as usize);
+                t.finish(lua)?;
+                playback_event(lua, &t.world, &t.id, "Destroying", vec![])?;
                 t.emote = false;
                 ended_emotes.push(track.clone());
             }

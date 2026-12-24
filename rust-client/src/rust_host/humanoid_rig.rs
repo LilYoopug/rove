@@ -374,6 +374,11 @@ pub(super) fn replace(
     answer(true)
 }
 
+/// Roblox's message, with its full stop, for a Humanoid without a root part:
+/// a destroyed one and one with no parent included (real 0.751 client,
+/// 24 Dec 2026).
+const NO_ROOT: &str = "Humanoid has no HumanoidRootPart.";
+
 pub(super) fn build(
     lua: &Lua,
     ctx: &WorldRef,
@@ -385,7 +390,7 @@ pub(super) fn build(
         .nodes
         .live_parent(humanoid)
         .filter(|p| world::is_a(ctx, p, "Model"))
-        .ok_or_else(|| err("Humanoid has no character model"))?;
+        .ok_or_else(|| err(NO_ROOT))?;
     crate::rust_host::humanoid_health::rebuilding(lua, humanoid, || {
         crate::rust_host::geometry::SplitMotion::during_rig_edit(lua, ctx, humanoid, || {
             rebuild(lua, ctx, humanoid, &model, None, None, false)
@@ -463,7 +468,7 @@ fn rebuild(
 ) -> Result<()> {
     let root = world::ref_id(&world::get_property(ctx, humanoid, "RootPart")?)
         .or_else(|| swap.map(|s| s.old.clone()))
-        .ok_or_else(|| err("Humanoid has no HumanoidRootPart"))?;
+        .ok_or_else(|| err(NO_ROOT))?;
     let root = swap
         .filter(|s| s.old == root)
         .map_or(root.as_str(), |s| s.new.as_str());

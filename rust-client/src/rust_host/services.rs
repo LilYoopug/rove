@@ -6154,11 +6154,7 @@ fn sound_service_play_local_sound(
             "PlayLocalSound expects a Sound Instance".into(),
         ));
     }
-    if !ctx.borrow().nodes.is_live(&sound_id) {
-        return Err(mlua::Error::RuntimeError(
-            "PlayLocalSound requires a live Sound".into(),
-        ));
-    }
+    // A destroyed Sound is played like any other (real 0.751 client, 24 Dec 2026).
     // Delegate to `Sound:Play` when `playback::install` is active so local
     // `PlaybackStore` state and `Played` stay 100% unified; otherwise update
     // engine-local play state directly without fabricating network effects.

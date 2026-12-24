@@ -451,7 +451,8 @@ fn debris_runs_subtree_events_and_releases_pending_scripts() {
         for _,item in ipairs({root,child,leaf}) do item.Destroying:Connect(function() destroying+=1 end) end
         connection=leaf.Changed:Connect(function() end)
         game.DescendantRemoving:Connect(function(item) table.insert(removed,item.Name) end)
-        task.spawn(function() local ok,err=pcall(function() child:Invoke() end); invoke_done=not ok and string.find(err,'destroyed')~=nil end)
+        -- Real 0.751 client (24 Dec 2026): Destroy does not wake a waiting Invoke.
+        task.spawn(function() pcall(function() child:Invoke() end); invoke_done=true end)
         task.spawn(function() child_done=root:WaitForChild('never')==nil end)
         game:GetService('Debris'):AddItem(root,0)
     "#).exec().unwrap();
@@ -459,7 +460,7 @@ fn debris_runs_subtree_events_and_releases_pending_scripts() {
     services::tick(&lua,&world).unwrap();
     let report=scheduler::step(&lua,&sched,Instant::now(),Duration::from_millis(100));
     assert!(report.errors.is_empty(),"{:?}",report.errors);
-    lua.load("assert(destroying==3 and table.concat(removed,',')=='temporary,callback,leaf'); assert(invoke_done and child_done and not connection.Connected); assert(root.Parent==nil and child.Parent==nil and leaf.Parent==nil); root:Destroy()")
+    lua.load("assert(destroying==3 and table.concat(removed,',')=='temporary,callback,leaf'); assert(not invoke_done and child_done and not connection.Connected); assert(root.Parent==nil and child.Parent==nil and leaf.Parent==nil); root:Destroy()")
         .exec().unwrap();
     let world=world.borrow();
     let destroys=world.effects["mutations"].as_array().unwrap().iter().filter(|row|row["kind"]=="destroy").collect::<Vec<_>>();
@@ -2087,7 +2088,12 @@ fn gui_service_exposes_properties_selection_and_menu_signals() {
         -- Roblox (checked with oc-luau): bool properties take any value by truthiness;
         -- writing 1 or "no" would set them to true, so no failing write is checked here.
 
-        local screen = Instance.new("ScreenGui", game)
+        -- Only a GuiObject under a player GUI can be selected (real 0.751
+        -- client, 24 Dec 2026); StarterGui is one.
+        local stray = Instance.new("TextButton", Instance.new("ScreenGui", game))
+        local ok, problem = pcall(function() gs.SelectedObject = stray end)
+        assert(not ok and problem == "Cannot set GuiService.SelectedObject to ScreenGui.TextButton because it is not a descendant of a PlayerGui", problem)
+        local screen = Instance.new("ScreenGui", game:GetService("StarterGui"))
         local button = Instance.new("TextButton", screen)
         gs.SelectedObject = button
         assert(gs.SelectedObject == button)
@@ -2743,7 +2749,8 @@ fn sound_service_exposes_client_local_properties_and_plays_local_sound_cleanly()
         assert(not pcall(function() ss:PlayLocalSound() end))
         assert(not pcall(function() ss:PlayLocalSound(nil) end))
         assert(not pcall(function() ss:PlayLocalSound(game:FindFirstChild("TaggedPart")) end))
-        assert(not pcall(function() ss:PlayLocalSound(dead_snd) end))
+        -- Real 0.751 client (24 Dec 2026): a destroyed Sound plays too.
+        assert(pcall(function() ss:PlayLocalSound(dead_snd) end))
         assert(not pcall(function() ss:PlayLocalSound(foreign_sound) end))
         assert(not pcall(function() ss:PlayLocalSound(5) end))
     "#,

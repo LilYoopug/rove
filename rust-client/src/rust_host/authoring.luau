@@ -32,6 +32,10 @@ end
 
 function M.Sit(seat,h)
     assert(is(h,"Humanoid"),"Sit expects a Humanoid")
+    -- A seat or Humanoid away from Workspace, destroyed ones and a Humanoid
+    -- under a parentless model included, seats nothing and raises nothing
+    -- (real 0.751 client, 24 Dec 2026).
+    if not seat:IsDescendantOf(workspace) or not h:IsDescendantOf(workspace) then return end
     if not owned(seat) or not owned(h) then
         error("Only the server may assign an occupant to a replicated seat",2)
     end

@@ -21,15 +21,19 @@ fn group_method(lua: &Lua, ctx: &WorldRef, args: MultiValue, method: &str) -> Re
     let name = arg_cast::check_string(lua, &args, 0, method)?
         .to_str()?
         .to_string();
+    // Destroyed instances are taken without an error (real 0.751 client,
+    // 24 Dec 2026). Nothing can be selected through them, so they are not
+    // kept: the group still replaces any of the same name.
     let get = |arg: &Value| {
         world::instance_id(arg)
-            .filter(|id| world::instance_belongs_to(arg, ctx) && ctx.borrow().nodes.is_live(id))
-            .ok_or_else(|| err(format!("{method} expects live GUI instances")))
+            .filter(|id| world::instance_belongs_to(arg, ctx) && ctx.borrow().nodes.contains_key(id))
+            .ok_or_else(|| err(format!("{method} expects GUI instances")))
     };
+    let live = |id: &String| ctx.borrow().nodes.is_live(id);
     let group = match method {
         "AddSelectionParent" => {
             let parent = get(args.get(1).unwrap_or(&Value::Nil))?;
-            Some(Group::Parent(parent))
+            live(&parent).then_some(Group::Parent(parent))
         }
         "AddSelectionTuple" => {
             let mut ids = HashSet::new();
@@ -38,7 +42,9 @@ fn group_method(lua: &Lua, ctx: &WorldRef, args: MultiValue, method: &str) -> Re
                 if !world::is_a(ctx, &id, "GuiObject") {
                     return Err(err("AddSelectionTuple expects GuiObjects"));
                 }
-                ids.insert(id);
+                if live(&id) {
+                    ids.insert(id);
+                }
             }
             (!ids.is_empty()).then_some(Group::Tuple(ids))
         }

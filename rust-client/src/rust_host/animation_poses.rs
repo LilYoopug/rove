@@ -1020,7 +1020,9 @@ fn plan(ctx: &WorldRef, store: &Store) -> mlua::Result<Plan> {
     };
     for track in &store.tracks {
         let t = track.borrow();
-        if t.active && t.weight > 0. {
+        // A track whose Animator is destroyed poses nothing; one outside
+        // Workspace has no rig (see rig).
+        if t.active && t.weight > 0. && ctx.borrow().nodes.is_live(&t.animator) {
             evaluate(&t.animator, t.timeline(), t.position, t.length, t.priority, t.weight,
                 t.graph_source.as_deref(), t.parameters.as_deref(), Some(&t))?;
         }

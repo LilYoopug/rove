@@ -51,7 +51,10 @@ pub(super) fn validate_root_in_world(
     root: &str,
     label: &str,
 ) -> mlua::Result<()> {
-    let valid = world.nodes.live_class_name(root).is_some_and(|c| {
+    // A destroyed WorldModel answers like an empty one: no hit, no parts
+    // (real 0.751 client, 24 Dec 2026). Its descendants are destroyed with
+    // it, so no query finds them.
+    let valid = world.nodes.class_name(root).is_some_and(|c| {
         c == "Workspace"
             || c == "WorldModel"
             || world::class_chain(c)
@@ -59,7 +62,7 @@ pub(super) fn validate_root_in_world(
                 .any(|base| base == "Workspace" || base == "WorldModel")
     });
     if !valid {
-        return Err(err(format!("{label} requires a live WorldRoot")));
+        return Err(err(format!("{label} requires a WorldRoot")));
     }
     Ok(())
 }
@@ -77,16 +80,14 @@ fn source_id(ctx: &WorldRef, value: &Value) -> mlua::Result<String> {
     if !world::is_a(ctx, &id, "BasePart") {
         return Err(err(NOT_PART));
     }
-    let valid = {
-        let w = ctx.borrow();
-        w.nodes.is_live(&id)
-            && w.nodes
-                .class_name(&id)
-                .is_some_and(|c| !matches!(part_class_info(c), PartClass::NotPart | PartClass::Terrain))
-    };
+    // A destroyed source part is used like an unparented one, by its shape
+    // and CFrame (real 0.751 client, 24 Dec 2026: no error).
+    let valid = ctx.borrow().nodes
+        .class_name(&id)
+        .is_some_and(|c| !matches!(part_class_info(c), PartClass::NotPart | PartClass::Terrain));
     if !valid {
         return Err(err(
-            "query source must be a live BasePart without Terrain geometry",
+            "query source must be a BasePart without Terrain geometry",
         ));
     }
     Ok(id)

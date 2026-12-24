@@ -119,7 +119,9 @@ fn request_text(
             .borrow()
             .nodes
             .get(&params)
-            .is_none_or(|n| n.class_name != "GetTextBoundsParams" || n.destroyed)
+            // A destroyed GetTextBoundsParams still measures (real 0.751
+            // client, 24 Dec 2026: Vector2.new(25, 14) for its text).
+            .is_none_or(|n| n.class_name != "GetTextBoundsParams")
         {
             return Err(mlua::Error::RuntimeError(
                 "GetTextBoundsParams instance required".into(),

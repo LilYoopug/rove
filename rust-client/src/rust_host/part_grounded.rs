@@ -2,8 +2,14 @@
 use super::*;
 
 fn grounded(_lua: &Lua, ctx: &WorldRef, id: &str, _args: MultiValue) -> mlua::Result<MultiValue> {
-    if !ctx.borrow().nodes.is_live(id) || !world::is_a(ctx, id, "BasePart") {
-        return Err(err("IsGrounded requires a live BasePart"));
+    if !world::is_a(ctx, id, "BasePart") {
+        return Err(err("IsGrounded requires a BasePart"));
+    }
+    // Outside Workspace, destroyed parts included, nothing is grounded, an
+    // anchored part neither (real 0.751 client, 24 Dec 2026).
+    use crate::rust_host::instance_place::{self, Place};
+    if instance_place::of(ctx, id) != Place::Workspace {
+        return Ok(MultiValue::from_vec(vec![Value::Boolean(false)]));
     }
     let anchored = |part: &str| {
         world::get_property(ctx, part, "Anchored")

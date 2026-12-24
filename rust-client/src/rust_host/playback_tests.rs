@@ -3371,13 +3371,17 @@ fn debris_releases_long_playback_timers_on_early_destruction() -> mlua::Result<(
     lua.load("assert(weak[1] == nil); debris:AddItem(track, 0)").exec()?;
     super::super::services::tick(&lua, &ctx)?;
     assert!(next().is_none(), "later track timer survived early expiry");
+    // Destroying the Animator does not end its tracks (real 0.751 client,
+    // 24 Dec 2026): Debris keeps the track's timer until the track goes.
     lua.load(r#"
-        local other = animator:LoadAnimation(workspace.IncomingAnimation)
+        other = animator:LoadAnimation(workspace.IncomingAnimation)
         debris:AddItem(other, 300)
         rig:Destroy()
     "#).exec()?;
     step(&lua, &ctx, 0.01)?;
-    assert!(next().is_none(), "removed animator retained a scheduled track");
+    assert!(next().is_some(), "a removed animator ended a held track");
+    lua.load("other:Destroy()").exec()?;
+    assert!(next().is_none(), "a destroyed track kept its scheduled timer");
     Ok(())
 }
 
@@ -3539,7 +3543,11 @@ fn destroying_tracks_releases_slots_and_listeners_but_stop_keeps_lookup() -> mlu
 }
 
 #[test]
-fn removed_animator_ends_loops_and_fades_and_releases_held_tracks() -> mlua::Result<()> {
+fn removed_animator_leaves_held_tracks_playing_unstepped() -> mlua::Result<()> {
+    // Real 0.751 client (24 Dec 2026): destroying the Animator neither stops
+    // nor steps its tracks. A playing track keeps IsPlaying with its
+    // TimePosition where it was, nothing ends or loops, and a script can
+    // still play it (its weight stays 0) and stop it.
     let (lua, ctx) = animation_content_test_world("rbxassetid://12345", "");
     let scheduler = Rc::new(RefCell::new(super::super::scheduler::Scheduler::new()));
     super::super::scheduler::install(&lua, &scheduler)?;
@@ -3569,16 +3577,22 @@ fn removed_animator_ends_loops_and_fades_and_releases_held_tracks() -> mlua::Res
     step(&lua, &ctx, 2.)?;
     super::super::scheduler::step(&lua, &scheduler, Instant::now(), Duration::from_millis(50));
     lua.load(r#"
-        assert(not loop.IsPlaying and loop.WeightCurrent == 0 and fading.WeightCurrent == 0)
-        assert(loop.TimePosition == .25 and wraps == 0)
-        assert(stops == 1 and ends == 2, tostring(stops) .. "/" .. tostring(ends))
-        assert(not conn.Connected and not idleConn.Connected)
-        loop:Play(0)
+        assert(loop.IsPlaying and loop.TimePosition == .25 and wraps == 0)
+        assert(not fading.IsPlaying)
+        assert(stops == 0 and ends == 0, tostring(stops) .. "/" .. tostring(ends))
+        assert(conn.Connected and idleConn.Connected)
         idle:Play(0)
-        assert(not loop.IsPlaying and not idle.IsPlaying)
+        assert(idle.IsPlaying and idle.WeightTarget == 1 and idle.WeightCurrent == 0)
+        loop:Stop(0)
+        assert(not loop.IsPlaying and loop.WeightTarget == 0)
         assert(anim.Parent == workspace)
     "#).exec()?;
-    assert!(ensure_store(&lua).tracks.is_empty());
+    assert_eq!(ensure_store(&lua).tracks.len(), 3, "held tracks stay");
+    lua.load("loop, fading, idle, conn, idleConn = nil, nil, nil, nil, nil").exec()?;
+    lua.gc_collect()?;
+    lua.gc_collect()?;
+    step(&lua, &ctx, 0.1)?;
+    assert!(ensure_store(&lua).tracks.is_empty(), "released tracks of a removed animator stay");
     Ok(())
 }
 
