@@ -753,12 +753,16 @@ fn remove_incident(incident: &mut FastMap<String, Vec<usize>>, part: &str, slot:
     }
 }
 
-/// Run the rigid joints' assembly resolution (the full build's union-find, in world order)
-/// over `slots`, which must be whole assemblies: whether a weld in an assembly is active
-/// depends only on that assembly's welds and their order.
+/// Run the rigid joints' assembly resolution (the full build's union-find) over `slots`,
+/// which must be whole assemblies in world order: whether a weld in an assembly is
+/// active depends only on that assembly's welds and their order. The newest joint
+/// joins first: on a real 0.751 client (24 Dec 2026) the oldest joint of a loop is the
+/// inactive one, a weld made later takes a free part from one anchored part to
+/// another, and enabling, parenting or re-pointing a joint again doesn't change its
+/// turn (only creation order counts).
 fn resolve_assemblies(graph: &mut Graph, flags: &[Option<(bool, bool)>], slots: &[usize]) {
     let mut dsu = Dsu::default();
-    for &slot in slots {
+    for &slot in slots.iter().rev() {
         let Some((aa, ab)) = flags[slot] else { continue };
         let edge = &graph.edges[slot];
         let (Some(a), Some(b)) = (edge.a.as_deref(), edge.b.as_deref()) else { continue };
@@ -1190,9 +1194,9 @@ impl Graph {
         Self::build_prefix(ctx, scope, &candidates, candidates.len())
     }
 
-    /// Rigid edges compete for activation in world order. A later constraint
-    /// can never change a decision already made, so assembly history need
-    /// only solve through its last tracked edge. Keep the whole-world limit.
+    /// Rigid edges compete for activation newest first (see `resolve_assemblies`),
+    /// so a prefix must hold every live rigid joint: assembly history passes the
+    /// end of its last tracked one. Keep the whole-world limit.
     pub(crate) fn build_prefix(
         ctx: &world::World,
         scope: Scope,
@@ -1228,7 +1232,7 @@ impl Graph {
             by_id: FastMap::default(),
             rigid_labels: RefCell::default(),
         };
-        let mut dsu = Dsu::default();
+        let mut joins = Vec::new();
         let mut containers = Containers::default();
         for id in ids {
             if !ctx.nodes.is_live(&id) {
@@ -1339,7 +1343,7 @@ impl Graph {
                         Ok((read(a)?, read(b)?))
                     })();
                     match flags {
-                        Ok((aa, ab)) => edge.active = dsu.join(a, b, aa, ab),
+                        Ok(flags) => joins.push((graph.edges.len(), flags)),
                         Err(e) => {
                             edge.active = false;
                             edge.error = Some(e.to_string());
@@ -1358,6 +1362,12 @@ impl Graph {
             }
             graph.by_id.insert(id, index);
             graph.edges.push(edge);
+        }
+        let mut dsu = Dsu::default();
+        for (index, (aa, ab)) in joins.into_iter().rev() {
+            let edge = &graph.edges[index];
+            let (Some(a), Some(b)) = (edge.a.as_deref(), edge.b.as_deref()) else { continue };
+            graph.edges[index].active = dsu.join(a, b, aa, ab);
         }
         Ok(graph)
     }

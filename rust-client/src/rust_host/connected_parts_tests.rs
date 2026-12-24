@@ -198,3 +198,106 @@ fn joints_that_do_not_act_connect_nothing() {
         end)
     "#));
 }
+
+/// Real 0.751 client (24 Dec 2026): rigid joints join assemblies newest
+/// first. The oldest joint of a loop is the inactive one, also when the loop
+/// is closed frames later; a later weld takes a free part from one anchored
+/// part to another; enabling, parenting or re-pointing a joint again doesn't
+/// change its turn.
+#[test]
+fn the_newest_joints_hold_an_assembly_together() {
+    let snapshot = json!({
+        "version": 1, "sequence": 1, "services": {"Workspace": "ws"},
+        "nodes": [
+            {"id": "game", "class_name": "DataModel", "name": "game", "parent": null, "properties": {}, "server_owned": true},
+            {"id": "ws", "class_name": "Workspace", "name": "Workspace", "parent": "game", "properties": {}, "server_owned": true}
+        ]
+    });
+    let world = Rc::new(RefCell::new(World::from_snapshot(&snapshot, None).unwrap()));
+    let lua = Lua::new();
+    let sched = Rc::new(RefCell::new(scheduler::Scheduler::new()));
+    scheduler::install(&lua, &sched).unwrap();
+    crate::rust_host::install_bindings(&lua, &world).unwrap();
+    lua.load(r#"
+        local slot = 0
+        local function part(name, anchored)
+            local p = Instance.new("Part")
+            p.Name = name
+            p.Size = Vector3.new(2, 2, 2)
+            p.Anchored = anchored
+            p.CFrame = CFrame.new(-4300 + slot * 40 + string.byte(name) * 3, 900, 4300)
+            p.Parent = workspace
+            return p
+        end
+        local function wc(name, a, b, parent)
+            local w = Instance.new("WeldConstraint")
+            w.Name = name
+            w.Part0, w.Part1 = a, b
+            if parent ~= false then w.Parent = parent or a end
+            return w
+        end
+        local function state(joints, parts)
+            local s = {}
+            for _, j in joints do table.insert(s, j.Name .. "=" .. (j.Active and "1" or "0")) end
+            local r = {}
+            for _, p in parts do table.insert(r, p.Name .. ">" .. p.AssemblyRootPart.Name) end
+            return table.concat(s, ",") .. " " .. table.concat(r, ",")
+        end
+        local function check(name, got, want)
+            assert(got == want, name .. ": got " .. got .. ", want " .. want)
+        end
+        cases = {}
+        function cases.loop()
+            slot += 1
+            local A, B, C = part("A", false), part("B", false), part("C", false)
+            local w1, w2, w3 = wc("w1", A, B), wc("w2", B, C), wc("w3", C, A)
+            check("same frame", state({w1, w2, w3}, {A, B, C}), "w1=0,w2=1,w3=1 A>C,B>C,C>C")
+            w3.Enabled = false
+            check("newest off", state({w1, w2, w3}, {A, B, C}), "w1=1,w2=1,w3=0 A>C,B>C,C>C")
+            w3.Enabled = true
+            check("newest on", state({w1, w2, w3}, {A, B, C}), "w1=0,w2=1,w3=1 A>C,B>C,C>C")
+            w1.Parent = B
+            w1.Part1 = nil
+            w1.Part1 = B
+            check("oldest moved", state({w1, w2, w3}, {A, B, C}), "w1=0,w2=1,w3=1 A>C,B>C,C>C")
+        end
+        function cases.parented_backwards()
+            slot += 1
+            local A, B, C = part("A", false), part("B", false), part("C", false)
+            local w1, w2, w3 = wc("w1", A, B, false), wc("w2", B, C, false), wc("w3", C, A, false)
+            w3.Parent = C w2.Parent = B w1.Parent = A
+            check("parent order", state({w1, w2, w3}, {A, B, C}), "w1=0,w2=1,w3=1 A>C,B>C,C>C")
+        end
+        function cases.anchored_ends()
+            slot += 1
+            local A, B, C = part("A", true), part("B", false), part("C", true)
+            local bc, ab = wc("bc", B, C), wc("ab", A, B)
+            check("newest to A", state({bc, ab}, {A, B, C}), "bc=0,ab=1 A>A,B>A,C>C")
+        end
+        function cases.later()
+            slot += 1
+            local A, B, C = part("A", false), part("B", false), part("C", false)
+            later = {A = A, B = B, C = C, w1 = wc("w1", A, B), w2 = wc("w2", B, C)}
+            check("open", state({later.w1, later.w2}, {A, B, C}), "w1=1,w2=1 A>C,B>C,C>C")
+            slot += 1
+            local P, Q, R = part("P", true), part("Q", false), part("R", true)
+            later.P, later.Q, later.R = P, Q, R
+            later.pq = wc("pq", P, Q)
+        end
+        function cases.closed()
+            local l = later
+            l.w3 = wc("w3", l.C, l.A)
+            check("closed later", state({l.w1, l.w2, l.w3}, {l.A, l.B, l.C}), "w1=0,w2=1,w3=1 A>C,B>C,C>C")
+            l.qr = wc("qr", l.Q, l.R)
+            check("moved to R", state({l.pq, l.qr}, {l.P, l.Q, l.R}), "pq=0,qr=1 P>P,Q>R,R>R")
+        end
+    "#).exec().unwrap();
+    let step = |name: &str| {
+        lua.load(format!("cases.{name}()")).exec().unwrap();
+        let report = scheduler::step(&lua, &sched, Instant::now(), Duration::from_millis(100));
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+    };
+    for name in ["loop", "parented_backwards", "anchored_ends", "later", "closed"] {
+        step(name);
+    }
+}
