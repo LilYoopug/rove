@@ -37,6 +37,8 @@ mod board;
 mod loads;
 pub(crate) use loads::{binding_changed, container_joined, rigid_joined};
 pub(in crate::rust_host) use loads::received_bindings;
+#[cfg(test)]
+pub(crate) use loads::REFUSE_LOAD_QUERIES;
 #[path = "physics_align.rs"]
 mod align;
 pub(crate) use align::{OwnedPosition,DistanceDrive,JointStops,ForceFrame};

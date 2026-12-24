@@ -357,6 +357,8 @@ mod topbar_inset_tests;
 #[cfg(test)]
 mod mass_lifecycle_tests;
 #[cfg(test)]
+mod debug_load_queries_tests;
+#[cfg(test)]
 mod event_pins_session_tests;
 #[cfg(test)]
 #[path = "size_probe_tests.rs"]

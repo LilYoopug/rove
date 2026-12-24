@@ -437,6 +437,20 @@ pub(crate) fn binding_changed(lua: &Lua, ctx: &world::WorldRef, id: &str, key: &
     trim_samples(&mut st.loads);
 }
 
+// Rove's own tests read the solver loads through GetDebugAppliedForce and
+// GetDebugAppliedTorque; a real client refuses them (see `read`).
+#[cfg(test)]
+thread_local! {
+    pub(crate) static REFUSE_LOAD_QUERIES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn load_queries_supported() -> bool {
+    #[cfg(test)]
+    return !REFUSE_LOAD_QUERIES.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    false
+}
+
 fn read(
     lua: &Lua,
     ctx: &world::WorldRef,
@@ -444,6 +458,12 @@ fn read(
     args: MultiValue,
     torque: bool,
 ) -> mlua::Result<MultiValue> {
+    // A real 0.751 client checks the argument and then refuses every query
+    // (23 Dec 2026: ropes, rods, VectorForce, AlignPosition, a destroyed
+    // spring, body index 0, 1 or 5).
+    if !load_queries_supported() {
+        return Err(err("Querying applied forces is not currently supported."));
+    }
     let second = match args.front() {
         Some(Value::Integer(0) | Value::Number(0.)) => false,
         Some(Value::Integer(1) | Value::Number(1.)) => true,
