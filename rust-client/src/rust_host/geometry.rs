@@ -2342,8 +2342,22 @@ impl RayCache {
         }
         match world.nodes.take_changes() {
             Some(changed) if cache.ready => {
+                // Each id once, read as it is now: a general edit anywhere in
+                // the log outranks its poses. Animated parts are posed every
+                // frame, many times between two raycasts.
+                let mut general = std::collections::HashMap::<&str, bool, foldhash::fast::RandomState>::default();
+                let mut order = Vec::new();
                 for (id, pose) in changed.iter() {
-                    if pose {
+                    match general.entry(id) {
+                        std::collections::hash_map::Entry::Occupied(mut seen) => *seen.get_mut() |= !pose,
+                        std::collections::hash_map::Entry::Vacant(slot) => {
+                            slot.insert(!pose);
+                            order.push(id);
+                        }
+                    }
+                }
+                for id in order {
+                    if !general[id] {
                         // The cache contains every part, including those
                         // with fallback geometry. Pose-only changes cannot
                         // turn a joint or attachment into a part.

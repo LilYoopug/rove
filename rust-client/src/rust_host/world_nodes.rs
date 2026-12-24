@@ -302,7 +302,13 @@ impl SyncLog {
     }
 }
 
+/// Entries the raycast cache's change log holds before it gives up and the
+/// cache rebuilds from every record: at least this many, more in a bigger
+/// world (up to its record count, at most `CHANGE_LOG_MAX`). Between two
+/// raycasts Brookhaven re-poses some 13,000 parts a second, so 4096 entries
+/// rebuilt its cache of the whole map a few times every four seconds.
 const CHANGE_LOG_LIMIT: usize = 4096;
+const CHANGE_LOG_MAX: usize = 65_536;
 
 /// Every non-destroyed record with at least one tag (a superset: an entry is checked
 /// again when asked), plus the records mutated since. CollectionService:GetTagged
@@ -658,11 +664,12 @@ impl NodeMap {
                 }
             }
         }
+        let limit = self.records.len().clamp(CHANGE_LOG_LIMIT, CHANGE_LOG_MAX);
         let log = self.changes.get_mut();
         if log.overflow {
             return;
         }
-        if log.ids.len() >= CHANGE_LOG_LIMIT {
+        if log.ids.len() >= limit {
             *log = ChangeLog::default();
         } else if log.ids.last() != Some(id) {
             log.ids.push(id);
