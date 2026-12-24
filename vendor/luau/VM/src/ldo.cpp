@@ -304,6 +304,58 @@ extern "C" void rove_host_call_leave(lua_State* L)
         rove_ci_slack_restore(L);
 }
 
+// Rove: see ROVE_CALLINFO_SUSPENDEDCALL. The thread runs again. If its last
+// yield was a host preemption, the suspended calls on its stack still owe their
+// C-call level; otherwise a real yield suspended them and Luau's base count is
+// what a Roblox script sees, so they are forgotten.
+static void rove_settle_suspended_calls(lua_State* L)
+{
+    const uint8_t marks = L->rovecalls;
+    if (LUAU_LIKELY(!(marks & ROVE_THREAD_SUSPENDEDCALLS)))
+    {
+        L->rovecalls = 0;
+        return;
+    }
+    if (marks & ROVE_THREAD_PREEMPTED)
+    {
+        L->rovecalls = ROVE_THREAD_SUSPENDEDCALLS;
+        return;
+    }
+    for (CallInfo* ci = L->base_ci + 1; ci <= L->ci; ci++)
+        ci->flags &= ~ROVE_CALLINFO_SUSPENDEDCALL;
+    L->rovecalls = 0;
+}
+
+// Rove: the C-call levels owed by suspended calls below `top`, which runs
+// next (its own call, if any, is finished).
+static int rove_owed_calls(lua_State* L, CallInfo* top)
+{
+    top->flags &= ~ROVE_CALLINFO_SUSPENDEDCALL;
+    if (LUAU_LIKELY(!(L->rovecalls & ROVE_THREAD_SUSPENDEDCALLS)))
+        return 0;
+    int owed = 0;
+    for (CallInfo* ci = L->base_ci + 1; ci < top; ci++)
+        owed += (ci->flags & ROVE_CALLINFO_SUSPENDEDCALL) != 0;
+    return owed;
+}
+
+// Rove: a yield suspends the yieldable C call `ci` made.
+static void rove_note_suspended_call(lua_State* L, CallInfo* ci)
+{
+    if (L->status == LUA_YIELD)
+    {
+        ci->flags |= ROVE_CALLINFO_SUSPENDEDCALL;
+        L->rovecalls |= ROVE_THREAD_SUSPENDEDCALLS;
+    }
+}
+
+// Rove: the host preempts L (the deadline interrupt, or a coroutine passing a
+// preemption up). Call right before the lua_yield.
+extern "C" void rove_mark_preempted(lua_State* L)
+{
+    L->rovecalls |= ROVE_THREAD_PREEMPTED;
+}
+
 CallInfo* luaD_growCI(lua_State* L)
 {
     // allow extra stack space to handle stack overflow in xpcall
@@ -381,11 +433,15 @@ bool luaD_performcally(lua_State* L, StkId func, int nresults)
     if (FFlag::LuauFastpcall)
     {
         L->ci->flags |= LUA_CALLINFO_OPYIELD;
+        ptrdiff_t cioffset = saveci(L, L->ci);
 
         performcall(L, func, nresults, /* preparereentry */ false);
 
         if (L->status != LUA_OK)
+        {
+            rove_note_suspended_call(L, restoreci(L, cioffset));
             return true;
+        }
 
         L->ci->flags &= ~LUA_CALLINFO_OPYIELD;
     }
@@ -400,6 +456,7 @@ bool luaD_performcally(lua_State* L, StkId func, int nresults)
             CallInfo* caller = restoreci(L, cioffset);
 
             caller->flags |= LUA_CALLINFO_OPYIELD;
+            rove_note_suspended_call(L, caller);
             return true;
         }
     }
@@ -453,6 +510,8 @@ void luaD_callint(lua_State* L, StkId func, int nresults, bool preparereentry)
         {
             CallInfo* callerci = restoreci(L, cioffset);
             callerci->top = restorestack(L, funcoffset) + (nresults != LUA_MULTRET ? nresults : 0);
+            // A scheduled reentry is not a suspension: the callee runs at the caller's count.
+            rove_note_suspended_call(L, callerci);
         }
     }
 
@@ -589,6 +648,15 @@ static void resume_continue(lua_State* L, ptrdiff_t basecioffset)
     // unroll Luau/C combined stack, processing continuations
     while ((L->status == LUA_OK || L->status == SCHEDULED_REENTRY) && L->ci > (FFlag::LuauFastpcall ? restoreci(L, basecioffset) : L->base_ci))
     {
+        // Rove: the suspended call this frame made has returned; drop the
+        // C-call level it was restored with (see rove_settle_suspended_calls).
+        if (LUAU_UNLIKELY(L->ci->flags & ROVE_CALLINFO_SUSPENDEDCALL))
+        {
+            L->ci->flags &= ~ROVE_CALLINFO_SUSPENDEDCALL;
+            L->nCcalls--;
+            L->baseCcalls--;
+        }
+
         LUAU_ASSERT(L->baseCcalls == L->nCcalls);
 
         L->status = LUA_OK;
@@ -692,6 +760,12 @@ static void resume(lua_State* L, void* ud)
         }
     }
 
+    // Rove: suspended calls below the top frame owe their C-call level after
+    // a host preemption (see rove_settle_suspended_calls).
+    const int owed = rove_owed_calls(L, L->ci);
+    L->nCcalls += owed;
+    L->baseCcalls += owed;
+
     // run continuations from the stack; typically resumes Luau code and pcalls
     resume_continue(L, /* basecioffset */ 0);
 }
@@ -788,6 +862,11 @@ static void resume_handle(lua_State* L, void* ud)
     // restore the stack frame to the frame with continuation
     L->ci = ci;
 
+    // Rove: plus what suspended calls below the handler still owe.
+    const int owed = rove_owed_calls(L, ci);
+    L->nCcalls += owed;
+    L->baseCcalls += owed;
+
     // close eventual pending closures; this means it's now safe to restore stack
     luaF_close(L, L->ci->base);
 
@@ -838,6 +917,7 @@ static int resume_start(lua_State* L, lua_State* from, int nargs)
 
     L->baseCcalls = ++L->nCcalls;
     L->isactive = true;
+    rove_settle_suspended_calls(L);
 
     luaC_threadbarrier(L);
 

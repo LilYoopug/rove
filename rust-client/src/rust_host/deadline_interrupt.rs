@@ -13,6 +13,9 @@ unsafe extern "C" {
     fn rove_vm_preempt_held() -> std::os::raw::c_int;
     /// Interrupt points the VM itself skips before calling the hook again.
     fn rove_vm_set_interrupt_countdown(state: *mut ffi::lua_State, count: std::os::raw::c_int);
+    /// Marks a thread about to yield for a host preemption: resumed, it
+    /// continues at the C-call depth it had, as if it had run on.
+    fn rove_mark_preempted(state: *mut ffi::lua_State);
     /// "chunk:line" of the innermost running Lua function.
     fn rove_vm_sample_location(
         state: *mut ffi::lua_State,
@@ -132,6 +135,7 @@ unsafe extern "C-unwind" fn interrupt(state: *mut ffi::lua_State, gc: i32) {
                 // propagates the preemption to the scheduler boundary.
                 ffi::lua_pushlstring(state, MARKER_KEY_C.as_ptr().cast(), MARKER_KEY_C.len());
                 ffi::lua_rawget(state, ffi::LUA_REGISTRYINDEX);
+                rove_mark_preempted(state);
                 ffi::lua_yield(state, 1);
             }
         } else if now < budget.hard_deadline {

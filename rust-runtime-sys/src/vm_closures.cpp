@@ -29,6 +29,7 @@ extern "C" void rove_vm_wrap_builtin_checked(lua_State* L, int index, int check,
 extern "C" void rove_vm_make_register_then_yield(lua_State* L, int index, const char* name);
 
 extern "C" void rove_mark_host_frame(lua_State* L); // vendor/luau ldo.cpp
+extern "C" void rove_mark_preempted(lua_State* L);   // vendor/luau ldo.cpp
 // Marks the next Lua frame created hidden from the debug level walk (see
 // vendor/luau ldo.cpp / lvmexecute.cpp). Used so a wrapped function's frame is
 // invisible to debug.info/getfenv/debug.traceback, as in native executors.
@@ -808,6 +809,8 @@ int co_resume(lua_State* L, lua_State* co, int narg, bool can_yield) {
 int co_preempt(lua_State* L) {
     if (!lua_isyieldable(L)) luaL_error(L, "attempt to yield across metamethod/C-call boundary");
     lua_rawgetfield(L, LUA_REGISTRYINDEX, kPreemptMarker);
+    // Resumed, L continues at the C-call depth it had (see ldo.cpp).
+    rove_mark_preempted(L);
     return lua_yield(L, 1);
 }
 

@@ -335,6 +335,8 @@ mod numeric_tests;
 #[cfg(test)]
 mod pathfinding_tests;
 #[cfg(test)]
+mod preemption_depth_tests;
+#[cfg(test)]
 mod services_tests;
 #[cfg(test)]
 mod editable_tests;

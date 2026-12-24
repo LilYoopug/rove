@@ -89,6 +89,18 @@ typedef struct CallInfo
 // the running frame itself (level 0), and never changes what a call returns.
 #define ROVE_CALLINFO_STACKHIDDEN (1u << 6)
 
+// Rove: this frame made a yieldable C call (pcall of a C function, a for
+// loop's iterator call) that a yield suspended. Luau resumes the callee at the
+// thread's base C-call count, so the level that call cost is gone. Roblox
+// scripts see exactly that after a real yield. A host preemption is not a
+// yield Roblox would make: after one the level is put back, and dropped when
+// the call returns (ldo.cpp, rove_settle_suspended_calls).
+#define ROVE_CALLINFO_SUSPENDEDCALL (1u << 8)
+
+// Rove: lua_State::rovecalls bits.
+#define ROVE_THREAD_SUSPENDEDCALLS 1 // some frame may carry ROVE_CALLINFO_SUSPENDEDCALL
+#define ROVE_THREAD_PREEMPTED 2      // the last yield was a host preemption
+
 #define TAGGED_PAGESET_BASE (LUA_TSTRING)
 #define TAGGED_PAGESET_SIZE (LUA_T_COUNT - TAGGED_PAGESET_BASE)
 
@@ -333,6 +345,7 @@ struct lua_State
 
     bool isactive;   // thread is currently executing, stack may be mutated without barriers
     bool singlestep; // call debugstep hook after each instruction
+    uint8_t rovecalls; // Rove: ROVE_THREAD_* bits
 
     StkId top;                                        // first free slot in the stack
     StkId base;                                       // base of current function
