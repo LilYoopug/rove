@@ -300,7 +300,9 @@ pub(crate) fn changed(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> mlua::R
         if let Some(nodes) = crate::rust_host::world::indexed_subtree(&world, id, limit)
             .filter(|nodes| nodes.len() <= limit)
         {
-            let mut moved: HashSet<&str> = nodes.iter().map(String::as_str).collect();
+            // foldhash: this set is probed three times for every active joint.
+            let mut moved: std::collections::HashSet<&str, foldhash::fast::RandomState> =
+                nodes.iter().map(String::as_str).collect();
             moved.insert(id);
             s.active.retain(|joint, (a, b)| {
                 !moved.contains(joint.as_str()) && !moved.contains(a.as_str()) && !moved.contains(b.as_str())
@@ -309,7 +311,8 @@ pub(crate) fn changed(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> mlua::R
             s.dirty = true;
             return Ok(());
         }
-        let mut known: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+        let mut known: std::collections::HashMap<String, bool, foldhash::fast::RandomState> =
+            std::collections::HashMap::default();
         let mut in_subtree = |node: &str| {
             if node == id {
                 return true;

@@ -282,19 +282,48 @@ pub(super) struct Snapshot {
     before: HashSet<(String, String)>,
 }
 
+/// Whether `start` is live and its live parents lead to `game`. Each answer is kept for
+/// every instance the walk passed: the tagged instances of a map share most of their
+/// ancestors, and a full scan walked the same folders once per tagged instance.
+fn reaches_game<'w>(
+    w: &'w world::World,
+    game: &str,
+    known: &mut HashMap<&'w str, bool, foldhash::fast::RandomState>,
+    path: &mut Vec<&'w str>,
+    start: &'w str,
+) -> bool {
+    path.clear();
+    let mut current = start;
+    let mut answer = false;
+    for _ in 0..w.nodes.len() {
+        if let Some(&seen) = known.get(current) {
+            answer = seen;
+            break;
+        }
+        path.push(current);
+        let Some((_, true, Some(parent))) = w.nodes.ancestry_ref(current) else { break };
+        if parent == game {
+            answer = true;
+            break;
+        }
+        current = parent;
+    }
+    for &node in path.iter() {
+        known.insert(node, answer);
+    }
+    answer
+}
+
 fn visible_tags(w: &world::World, candidates: Option<&HashSet<String>>) -> HashSet<(String, String)> {
     let mut result = HashSet::new();
     let Some(game) = world::preferred_game(w) else { return result };
+    let mut known = HashMap::default();
+    let mut path = Vec::new();
     let mut visit = |id: &str, tags: &[String]| {
         if tags.is_empty() || id == game { return; }
-        let mut current = id;
-        for _ in 0..w.nodes.len() {
-            let Some((_, true, Some(parent))) = w.nodes.ancestry_ref(current) else { break };
-            if parent == game {
-                result.extend(tags.iter().map(|tag| (id.to_owned(), tag.clone())));
-                break;
-            }
-            current = parent;
+        let Some((_, true, Some(parent))) = w.nodes.ancestry_ref(id) else { return };
+        if parent == game || reaches_game(w, &game, &mut known, &mut path, parent) {
+            result.extend(tags.iter().map(|tag| (id.to_owned(), tag.clone())));
         }
     };
     if let Some(ids) = candidates {
