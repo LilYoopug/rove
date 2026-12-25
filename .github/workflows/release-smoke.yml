@@ -16,7 +16,9 @@ on:
         required: true
 
 permissions:
-  contents: read
+  # GitHub lists draft releases only to tokens that can push, so reading a draft
+  # needs write access. Nothing here writes: the jobs only download.
+  contents: write
 
 jobs:
   windows:
