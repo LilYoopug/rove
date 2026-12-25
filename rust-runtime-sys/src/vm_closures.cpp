@@ -669,6 +669,10 @@ int instance_index(lua_State* L) {
             lua_rawgetfield(L, lua_upvalueindex(2), "ClassName");
             lua_rawgetfield(L, lua_upvalueindex(3), "GetFullName");
             if (lua_isfunction(L, -1) && lua_isfunction(L, -2)) {
+                // The engine writes this message itself: a hookfunction on
+                // GetFullName is no part of it (the generated helper called
+                // self:GetFullName(), which runs the method's own body).
+                unhook_method_at_top(L);
                 lua_pushvalue(L, 1);
                 host_call(L, 1, 1);  // full name
                 lua_insert(L, -2);

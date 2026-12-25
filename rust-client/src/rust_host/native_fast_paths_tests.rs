@@ -696,3 +696,27 @@ fn a_method_a_datatype_does_not_have_says_so_at_the_c_call_limit() {
         assert(checked >= 40, checked)
     "#);
 }
+
+#[test]
+fn a_property_called_as_a_method_names_the_instance_whatever_hooks_getfullname() {
+    let (lua, _ctx) = setup();
+    lua.load(r#"
+        local part = Instance.new("Part")
+        part.Name = "P"
+        part.Parent = workspace
+        local old
+        old = hookfunction(part.GetFullName, function(self) return "HOOKED" end)
+        -- The hook is reached by calling the function it was placed on...
+        assert(part.GetFullName(part) == "HOOKED")
+        -- ...but the engine writes this message itself, as the generated
+        -- helper did by calling self:GetFullName() (a method call runs the
+        -- method's own body, never a hookfunction on it).
+        local ok, message = pcall(function() return part:Name() end)
+        assert(not ok and message == 'Name is not a valid member of Part "Workspace.P"', tostring(message))
+        ok, message = pcall(function() return part:ClassName() end)
+        assert(not ok and message == 'ClassName is not a valid member of Part "Workspace.P"', tostring(message))
+        assert(old(part) == "Workspace.P")
+    "#)
+    .exec()
+    .unwrap();
+}
