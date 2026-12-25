@@ -449,8 +449,9 @@ struct Pending {
     /// wait. 0 for every other entry.
     wait: u64,
     /// A sleep of the legacy `wait()`, `spawn()` or `delay()`. A frame
-    /// resumes these at a point of their own, before PreAnimation
-    /// (`step_legacy_waits`), not with the task library's threads.
+    /// resumes these at a point of their own, after its render step and so
+    /// before the next PreAnimation (`step_legacy_waits`), not with the task
+    /// library's threads.
     legacy: bool,
 }
 

@@ -452,16 +452,6 @@ pub(crate) fn step(
     // Keep accounting actual execution time in the returned report.
     observe(lua, "prepare", stage);
     let stage = Instant::now();
-    // The threads that wait in the legacy wait(), spawn() and delay() and are
-    // due resume first, at a resumption point of their own: Roblox lists
-    // "legacy waiting script resumption" after the render step and before
-    // PreAnimation ("Deferred engine events"), where the task library's
-    // threads resume after PostSimulation. What they leave unfinished runs
-    // with the other queued work further down.
-    let legacy = scheduler::step_legacy_waits(lua, scheduler, Instant::now(), budget / 2);
-    let budget = budget.saturating_sub(legacy.execution_time.min(budget / 2));
-    observe(lua, "legacy_waits", stage);
-    let stage = Instant::now();
     // Frame signal batches (RenderStepped, Stepped, Heartbeat) are where game
     // scripts do their per-frame work; give each phase half the slice so a
     // large connection count finishes instead of aborting mid-callback.
@@ -540,9 +530,18 @@ pub(crate) fn step(
         render.set(started.elapsed().as_secs_f64());
         Ok(())
     })?;
+    spent += render_step.execution_time;
     observe(lua, "post_signals", stage);
+    let stage = Instant::now();
+    // The threads that wait in the legacy wait(), spawn() and delay() have a
+    // resumption point of their own, after the render step and before the
+    // next frame's PreAnimation ("Deferred engine events"): they close the
+    // frame, where they resumed when every sleeper woke at its end, behind
+    // the work that was queued before the frame (what was received).
+    let legacy = scheduler::step_legacy_waits(lua, scheduler, Instant::now(), tail.saturating_sub(spent));
+    observe(lua, "legacy_waits", stage);
     let (heartbeat, render) = (heartbeat.get(), render.get());
-    for phase in [legacy, animation, simulation, post_simulation, heartbeat_step, render_step] {
+    for phase in [animation, simulation, post_simulation, heartbeat_step, render_step, legacy] {
         result.execution_time += phase.execution_time;
         result.resumed += phase.resumed;
         result.completed += phase.completed;
@@ -1244,11 +1243,11 @@ mod tests {
     }
 
     #[test]
-    fn legacy_waits_resume_before_pre_animation_and_the_task_librarys_after_post_simulation() {
+    fn legacy_waits_resume_after_the_render_step_and_the_task_librarys_after_post_simulation() {
         // Roblox's resumption points ("Deferred engine events"): legacy
         // waiting scripts (wait, spawn, delay) come after the render step and
-        // before PreAnimation; the task library's waiting scripts come after
-        // PostSimulation, before Heartbeat.
+        // before the next PreAnimation; the task library's waiting scripts
+        // come after PostSimulation, before Heartbeat.
         let (lua, ctx, scheduler) = frame_runtime(2);
         lua.load(r#"
             local run = game:GetService("RunService")
@@ -1258,6 +1257,7 @@ mod tests {
             run.Stepped:Connect(note("stepped"))
             run.PostSimulation:Connect(note("post"))
             run.Heartbeat:Connect(note("heartbeat"))
+            run.RenderStepped:Connect(note("render"))
             spawn(note("legacy spawn"))
             delay(0, note("legacy delay"))
             task.spawn(function()
@@ -1275,9 +1275,33 @@ mod tests {
         let report = step(&lua, &ctx, &scheduler, Instant::now(), 1. / 60., Duration::from_millis(100)).unwrap();
         assert!(report.errors.is_empty(), "{report:?}");
         assert_eq!(frame_order(&lua).join(" | "), [
+            "preanimation", "stepped", "post", "delayed", "waited", "heartbeat", "render",
             "legacy spawn", "legacy delay", "legacy wait", "legacy wait in a coroutine", "legacy defer",
-            "preanimation", "stepped", "post", "delayed", "waited", "heartbeat",
         ].join(" | "));
         assert_eq!((report.ready, report.sleeping), (0, 0));
+        // The next frame begins with PreAnimation.
+        lua.load("order = {}").exec().unwrap();
+        step(&lua, &ctx, &scheduler, Instant::now(), 1. / 60., Duration::from_millis(100)).unwrap();
+        assert_eq!(frame_order(&lua)[0], "preanimation");
+    }
+
+    #[test]
+    fn a_legacy_wait_resumes_after_the_handlers_of_what_was_queued_before_the_frame() {
+        // A thread resumed from wait() runs after the work that was queued
+        // before the frame (the handlers of a received packet are), as it
+        // did when every sleeper woke at the frame's end: ahead of them it
+        // would see what the packet changed before the scripts that keep
+        // track of it did. (Where a real client puts its legacy resumption
+        // relative to replication receive was not checked.)
+        let (lua, ctx, scheduler) = frame_runtime(2);
+        lua.load(r#"
+            order = {}
+            task.spawn(function() wait() table.insert(order, "legacy wait") end)
+        "#).exec().unwrap();
+        std::thread::sleep(Duration::from_millis(45));
+        lua.load("task.defer(function() table.insert(order, 'queued before the frame') end)").exec().unwrap();
+        let report = step(&lua, &ctx, &scheduler, Instant::now(), 1. / 60., Duration::from_millis(100)).unwrap();
+        assert!(report.errors.is_empty(), "{report:?}");
+        assert_eq!(frame_order(&lua).join(" | "), "queued before the frame | legacy wait");
     }
 }
