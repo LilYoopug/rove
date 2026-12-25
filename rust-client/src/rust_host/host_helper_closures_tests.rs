@@ -234,6 +234,114 @@ fn no_enumeration_or_stack_inspection_gives_a_script_a_protected_call_helper() {
     assert!(threads_checked >= 1);
 }
 
+/// Stacks the first test does not read: the thread that resumed the running
+/// one (its frames are read through `debug.info(thread, level, "f")`), a
+/// chain of nested host calls, and a frame whose host call ends in an error.
+const OTHER_STACKS: &str = r##"
+    local found, seen = {}, {}
+    local function add(value)
+        if type(value) == "function" and not seen[value] then
+            seen[value] = true
+            found[#found + 1] = value
+        end
+    end
+
+    -- A coroutine reads the frames of the thread that resumed it, which is
+    -- inside a host call: resume <- __index <- helper <- __probe.
+    local frames = {}
+    __probe(setmetatable({}, { __index = function()
+        local me = coroutine.running()
+        local reader = coroutine.create(function()
+            local at
+            for level = 0, 60 do
+                local ok, f = pcall(debug.info, me, level, "f")
+                if not ok or f == nil then break end
+                add(f)
+                frames[#frames + 1] = f
+                if f == __probe and not at then at = #frames end
+            end
+            return at
+        end)
+        local ok, at = coroutine.resume(reader)
+        assert(ok, at)
+        assert(at and at > 1, "__probe is not on the resuming thread's stack")
+        local above = frames[at - 1]
+        assert(iscclosure(above) and above ~= __probe and debug.info(above, "n") == "")
+        assert(select("#", above(1, {}, "x")) == 0)
+        return nil
+    end }))
+    __other_thread_frames = #frames
+
+    -- Twenty host calls nested in each other: every frame and register of
+    -- the whole stack, read at the bottom.
+    local unnamed_c = 0
+    local function deep(n)
+        __probe(setmetatable({}, { __index = function()
+            if n < 20 then
+                deep(n + 1)
+                return nil
+            end
+            for level = 1, 400 do
+                local got, f = pcall(debug.info, level, "f")
+                if not got or f == nil then break end
+                add(f)
+                if iscclosure(f) and f ~= __probe and debug.info(f, "n") == "" then unnamed_c += 1 end
+                local read, registers = pcall(debug.getstack, level)
+                if read and type(registers) == "table" then
+                    for _, value in pairs(registers) do add(value) end
+                end
+            end
+            return nil
+        end }))
+    end
+    deep(1)
+    assert(unnamed_c >= 20, "expected a frame per nested host call, saw " .. unnamed_c)
+    __nested_frames = unnamed_c
+
+    -- What a script kept from a frame is still inert after an error went
+    -- through that frame, and after collections.
+    local held
+    local ok = pcall(__probe, setmetatable({}, { __index = function()
+        held = debug.info(2, "f")
+        error("thrown through the helper")
+    end }))
+    assert(not ok and type(held) == "function" and iscclosure(held))
+    for _ = 1, 3 do getgc(true) end
+    assert(select("#", held(1, {}, "x")) == 0)
+    add(held)
+    __reachable = found
+"##;
+
+#[test]
+fn no_other_stack_a_script_can_read_gives_it_a_protected_call_helper() {
+    let (lua, _ctx, sched) = setup();
+    let probe = lua
+        .create_function(|_, table: Table| {
+            // A non-raw read: mlua runs `__index` inside a protected call.
+            let _: Value = table.get("anything")?;
+            Ok(())
+        })
+        .unwrap();
+    lua.globals().set("__probe", probe).unwrap();
+    run(&lua, &sched, OTHER_STACKS);
+
+    assert!(hidden_alive(&lua) >= 2);
+    assert!(lua.globals().get::<i64>("__other_thread_frames").unwrap() >= 4);
+    assert!(lua.globals().get::<i64>("__nested_frames").unwrap() >= 20);
+    let reachable: Table = lua.globals().get("__reachable").unwrap();
+    let mut checked = 0;
+    for function in reachable.sequence_values::<Function>() {
+        let function = function.unwrap();
+        assert!(
+            !is_hidden(&lua, &function),
+            "a script reached a protected-call helper: {:?}",
+            function.info().name
+        );
+        checked += 1;
+    }
+    assert!(checked >= 30, "expected to check the stacks' functions, saw only {checked}");
+}
+
 #[test]
 fn closing_every_thread_a_script_can_find_leaves_the_host_working() {
     let (lua, _ctx, sched) = setup();
