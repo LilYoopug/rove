@@ -276,10 +276,11 @@ pub fn run(args: &[String]) -> Result<Value, String> {
                 })
                 .transpose()?;
             // A script needs Rove's data folder (the pinned PlayerScripts). A
-            // download unpacked without it must say so here, in plain words,
-            // before signing in or taking a place in a server.
+            // download unpacked without it, or with only part of it, must say
+            // so here, in plain words, before signing in or taking a place in
+            // a server.
             if runtime_config.is_some() {
-                if let Err(message) = crate::runtime_sources::require_data_root() {
+                if let Err(message) = crate::runtime_sources::require_engine_data() {
                     eprintln!("rove: {message}");
                     return Err(message);
                 }

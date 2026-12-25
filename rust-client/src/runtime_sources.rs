@@ -279,14 +279,48 @@ pub fn pinned_class_parents_value_arc() -> Arc<Value> {
     )
 }
 
+/// What to tell the user when the data folder was found at `root` but its
+/// PlayerScripts cannot be loaded: a download that was only partly unpacked,
+/// or a file that was changed or removed afterwards. `cause` is what the
+/// loader hit, which on its own (often a bare "No such file or directory")
+/// names neither the folder nor the fix.
+fn damaged_data_message(root: &Path, cause: &RuntimeSourceError) -> String {
+    format!(
+        "Rove's data folder is incomplete or damaged, so scripts cannot run. The Roblox \
+         PlayerScripts in {} could not be loaded: {cause}. To fix it, replace that folder \
+         with the one that comes with Rove (unpack the download again), or set \
+         ROVE_DATA_ROOT to a folder that contains a complete {DATA_BUNDLE}.",
+        root.join(DATA_BUNDLE).display()
+    )
+}
+
+/// Load and check the pinned PlayerScripts under a data root that was found.
+/// A folder that is there but cannot be loaded is reported in plain words.
+fn load_pinned_player_scripts_from(root: &Path) -> Result<Value> {
+    load_builtin_player_scripts_from_disk(root)
+        .map_err(|cause| RuntimeSourceError::Invalid(damaged_data_message(root, &cause)))
+}
+
+/// What a session with an engine needs from Rove's data folder, checked
+/// before it signs in or connects: the folder is found and its pinned
+/// PlayerScripts load and match their hashes. The error is the whole message
+/// for the user. The loaded bundle is kept for the session, so asking first
+/// costs nothing extra, and asking again is one pointer read.
+pub fn require_engine_data() -> std::result::Result<(), String> {
+    pinned_builtin_player_scripts()
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
 /// Borrow the validated pinned `PlayerScripts` bundle cached in process memory.
 pub fn pinned_builtin_player_scripts() -> Result<&'static Value> {
     if let Some(cached) = PINNED_BUILTIN_PLAYER_SCRIPTS.get() {
         return Ok(cached.as_ref());
     }
-    // A missing data folder is named as such, never as a bare "No such file".
+    // A missing data folder is named as such, never as a bare "No such file",
+    // and so is one that is there but incomplete.
     let root = require_data_root().map_err(RuntimeSourceError::Invalid)?;
-    let loaded = Arc::new(load_builtin_player_scripts_from_disk(root)?);
+    let loaded = Arc::new(load_pinned_player_scripts_from(root)?);
     let _ = PINNED_BUILTIN_PLAYER_SCRIPTS.set(loaded);
     Ok(PINNED_BUILTIN_PLAYER_SCRIPTS
         .get()
@@ -1001,6 +1035,91 @@ mod tests {
         assert!(found.join(DATA_BUNDLE).is_dir());
         assert_eq!(data_root(), found);
         assert!(pinned_builtin_player_scripts().is_ok());
+        // The check a session makes before it signs in passes too.
+        assert_eq!(require_engine_data(), Ok(()));
+    }
+
+    /// Copy the bundle folder `from` into `to`, without the two API dumps,
+    /// which the PlayerScripts loader never reads.
+    fn copy_bundle(from: &Path, to: &Path) {
+        for entry in fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name();
+            if name == "API-Dump.json" || name == "Full-API-Dump.json" {
+                continue;
+            }
+            let target = to.join(&name);
+            if entry.file_type().unwrap().is_dir() {
+                fs::create_dir_all(&target).unwrap();
+                copy_bundle(&entry.path(), &target);
+            } else {
+                fs::copy(entry.path(), &target).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn a_data_folder_that_is_there_but_incomplete_is_explained_in_plain_words() {
+        let scratch = Scratch::new("damaged");
+        let opening = "Rove's data folder is incomplete or damaged, so scripts cannot run.";
+        let fix = format!(
+            "To fix it, replace that folder with the one that comes with Rove (unpack the \
+             download again), or set ROVE_DATA_ROOT to a folder that contains a complete \
+             {DATA_BUNDLE}."
+        );
+        let refused = |root: &Path| {
+            let message = load_pinned_player_scripts_from(root)
+                .expect_err("a damaged data folder must not load")
+                .to_string();
+            let folder = root.join(DATA_BUNDLE).display().to_string();
+            assert!(message.starts_with(opening), "{message}");
+            assert!(
+                message.contains(&format!(
+                    "The Roblox PlayerScripts in {folder} could not be loaded: "
+                )),
+                "{message}"
+            );
+            assert!(message.ends_with(&fix), "{message}");
+            assert!(!message.contains('\n'), "{message}");
+            message
+        };
+
+        // A download unpacked only in part: the bundle folder is there with
+        // nothing in it. The search accepts it, so only loading can tell.
+        let empty = scratch.candidate("empty/data", true);
+        let search = DataRootSearch {
+            from_environment: None,
+            beside_program: Some(empty.clone()),
+            built_from: scratch.candidate("empty/source", false),
+        };
+        assert_eq!(search.find(), Some(empty.as_path()));
+        refused(&empty);
+
+        // A whole copy with no source tree around it, which is what a
+        // download holds, loads and is the pinned bundle.
+        let whole = scratch.candidate("whole/data", true);
+        copy_bundle(&root().join(DATA_BUNDLE), &whole.join(DATA_BUNDLE));
+        assert_eq!(
+            load_pinned_player_scripts_from(&whole).expect("a whole copy loads"),
+            load_builtin_player_scripts_from_disk(&root()).unwrap()
+        );
+
+        // One script changed after unpacking: refused, with the reason.
+        let script = whole
+            .join(DATA_BUNDLE)
+            .join("StarterPlayerScripts/PlayerModule.module.lua");
+        let mut text = fs::read(&script).unwrap();
+        text.extend_from_slice(b"\n-- changed\n");
+        fs::write(&script, text).unwrap();
+        let message = refused(&whole);
+        assert!(
+            message.contains("builtin source differs from its pinned source hash"),
+            "{message}"
+        );
+
+        // One script removed.
+        fs::remove_file(&script).unwrap();
+        refused(&whole);
     }
 
     #[test]

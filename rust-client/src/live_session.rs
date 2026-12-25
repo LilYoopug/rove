@@ -4781,11 +4781,12 @@ pub fn run_with_options(
         return Err(format!("session duration must be 1..{MAX_SESSION_SECONDS} seconds").into());
     }
     // A session with an engine loads the pinned PlayerScripts from Rove's data
-    // folder. Without that folder the engine would stop right after joining
-    // with a bare "No such file or directory"; say what is missing, where it
-    // was looked for and how to fix it, before anything connects.
+    // folder. Without that folder, or with only part of it, the engine would
+    // stop right after joining with a bare "No such file or directory"; say
+    // what is wrong, where it was looked for and how to fix it, before
+    // anything connects.
     if config.is_some() {
-        crate::runtime_sources::require_data_root()?;
+        crate::runtime_sources::require_engine_data()?;
     }
     if std::env::var_os("ROVE_DUMP_JOIN").is_some() {
         let mut keys: Vec<&String> = issued
