@@ -200,7 +200,7 @@ fn unreachable_reason(url: &str, e: &reqwest::Error) -> String {
 /// Largest public reply passed on (servers lists are ~100 KB).
 pub const PUBLIC_MAX_BODY: usize = 2 * 1024 * 1024;
 /// Default Rove API (rove-web) the desktop app asks for public lookups.
-const DEFAULT_ROVE_API: &str = "https://149-28-67-232.sslip.io";
+const DEFAULT_ROVE_API: &str = "https://api.rove.wtf";
 /// Proxy clients kept warm; each holds its own connections (exit IPs).
 const PROXY_SLOTS: usize = 16;
 /// Tries per public call through the proxy: the first, then fresh

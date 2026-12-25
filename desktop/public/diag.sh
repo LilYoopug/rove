@@ -80,7 +80,7 @@ fi
 
 # Can this computer reach Rove and Roblox?
 net=""
-for u in https://play.rove.wtf https://149-28-67-232.sslip.io/health https://www.roblox.com https://apis.roblox.com https://clientsettingscdn.roblox.com/v2/client-version/MacPlayer; do
+for u in https://play.rove.wtf https://api.rove.wtf/health https://www.roblox.com https://apis.roblox.com https://clientsettingscdn.roblox.com/v2/client-version/MacPlayer; do
   r=$(curl -s -o /dev/null -m 8 -w '%{http_code} %{time_total}' "$u" 2>/dev/null)
   code=${r%% *}; t=${r#* }
   ms=$(awk -v t="$t" 'BEGIN{printf "%d", t*1000}')

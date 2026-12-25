@@ -34,7 +34,7 @@
     if (Test-Path "$data\$f") { $files[$f] = (Get-Item "$data\$f").Length }
   }
   $net = @()
-  foreach ($u in 'https://play.rove.wtf', 'https://149-28-67-232.sslip.io/health', 'https://www.roblox.com', 'https://apis.roblox.com', 'https://clientsettingscdn.roblox.com/v2/client-version/WindowsPlayer') {
+  foreach ($u in 'https://play.rove.wtf', 'https://api.rove.wtf/health', 'https://www.roblox.com', 'https://apis.roblox.com', 'https://clientsettingscdn.roblox.com/v2/client-version/WindowsPlayer') {
     $sw = [Diagnostics.Stopwatch]::StartNew(); $code = $null
     try { $code = [int](Invoke-WebRequest -Uri $u -UseBasicParsing -TimeoutSec 8 -Method Head).StatusCode }
     catch { if ($_.Exception.Response) { $code = [int]$_.Exception.Response.StatusCode } }
