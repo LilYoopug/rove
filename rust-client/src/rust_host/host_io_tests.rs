@@ -265,10 +265,11 @@ fn http_await_in_a_coroutine_at_a_finished_tasks_address_still_gets_its_result()
     server.join().unwrap();
 }
 
-/// Script loaders (Luarmor's among them) fetch their files with game:HttpGet
-/// inside coroutine.wrap, with pcall around the call, and from a coroutine
-/// resumed inside another one. Each call returns its body; none of them hands
-/// the host's wait marker to the script that resumed it.
+/// game:HttpGet inside coroutine.wrap, with pcall around the call, and from a
+/// coroutine resumed inside another one, as a script that loads other scripts
+/// may call it. Each call returns its body; none of them hands the host's
+/// wait marker to the script that resumed it. (Luarmor's own loader is not
+/// known to call it so: its test script passed before this worked again.)
 #[test]
 fn game_http_get_inside_nested_script_resumed_coroutines_returns_its_body() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
