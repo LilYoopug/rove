@@ -395,6 +395,141 @@ fn writing_back_the_registers_a_script_read_leaves_the_hosts_helpers_in_place() 
 }
 
 #[test]
+fn numbers_written_over_a_running_host_call_are_refused_with_an_error() {
+    // From a metamethod CreatePath runs, a script wrote numbers over every
+    // register of the outer frames that held a function, userdata or nil.
+    // Those of a frame calling CreatePath are the host's stack and the
+    // function slots of running calls: the client crashed (SIGSEGV) when
+    // debug.info walked the stack or the host call went on. Run on the 2 MB
+    // stack the session worker gives scripts.
+    std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(|| {
+            let (lua, _ctx, sched) = setup();
+            run(
+                &lua,
+                &sched,
+                r#"
+                local paths = game:GetService("PathfindingService")
+                local taken, refused, messages = 0, 0, {}
+                local walked, traceback = 0, ""
+                local ran = false
+                local function outer()
+                    -- A register of the frame's own below the call it makes.
+                    local own = select(2, 1)
+                    local ok, path = pcall(function()
+                        return paths:CreatePath(setmetatable({}, { __index = function()
+                            if ran then return nil end
+                            ran = true
+                            for level = 2, 8 do
+                                for index = 1, 400 do
+                                    local read, value = pcall(debug.getstack, level, index)
+                                    if not read then break end
+                                    if type(value) == "userdata" or type(value) == "function" or value == nil then
+                                        local wrote, err = pcall(debug.setstack, level, index, 12345)
+                                        if wrote then
+                                            taken += 1
+                                        else
+                                            refused += 1
+                                            messages[tostring(err)] = true
+                                        end
+                                    end
+                                end
+                            end
+                            for level = 1, 30 do
+                                local got, f = pcall(debug.info, level, "f")
+                                if got and type(f) == "function" then walked += 1 end
+                                pcall(debug.info, level, "sln")
+                            end
+                            traceback = debug.traceback()
+                            return nil
+                        end }))
+                    end)
+                    return ok, path, own
+                end
+                local ok, path, own = outer()
+                assert(ok and typeof(path) == "Instance" and path.ClassName == "Path", tostring(path))
+                assert(own == 12345, "the frame's own register was not written: " .. tostring(own))
+                assert(taken > 0 and refused > 0, "taken " .. taken .. ", refused " .. refused)
+                assert(messages["stack index belongs to a running C function"], "no write into the host's stack was refused")
+                assert(messages["stack index holds a running function"], "no write over a running function was refused")
+                assert(walked >= 6 and #traceback > 0, "walked " .. walked .. " frames")
+                -- The host goes on working.
+                local part = Instance.new("Part")
+                part.Name = "After"
+                part.Parent = workspace
+                assert(workspace:FindFirstChild("After") == part)
+                -- (Not `paths`: a register of this chunk's, it may have taken a number.)
+                assert(game:GetService("PathfindingService"):CreatePath({ AgentRadius = 2 }).ClassName == "Path")
+            "#,
+            );
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn the_setstack_usages_of_unc_and_the_sunc_documentation_still_work() {
+    let (lua, _ctx, sched) = setup();
+    // Compiled by the environment's own loadstring, as an executor script is.
+    run(
+        &lua,
+        &sched,
+        r#"
+        local function check(name, source, want)
+            local f = assert(loadstring(source))
+            local got = table.pack(pcall(f))
+            local shown = {}
+            for i = 2, got.n do shown[#shown + 1] = tostring(got[i]) end
+            local text = table.concat(shown, " ")
+            assert(got[1] and text == want, name .. ": got " .. text .. ", want " .. want)
+        end
+        check("UNC debug.setstack", [[
+            local function test()
+                return "fail", debug.setstack(1, 1, "success")
+            end
+            return test()
+        ]], "success")
+        check("setstack replaces the function about to be called", [[
+            return error(debug.setstack(1, 1, function()
+                return function() return "Replaced" end
+            end))()
+        ]], "Replaced")
+        check("setstack(2, 1, 100) changes the caller's first local", [[
+            local OuterValue = 10
+            local function InnerFunction()
+                OuterValue += 9
+                debug.setstack(2, 1, 100)
+            end
+            InnerFunction()
+            return OuterValue
+        ]], "100")
+        check("getstack(1, 1) and getstack(1)[1] read the first register", [[
+            local _ = "a" .. "b"
+            return debug.getstack(1, 1), debug.getstack(1)[1]
+        ]], "ab ab")
+        check("getstack(2) reads the caller's locals", [[
+            local function DummyFunction() return "Hello" end
+            local Var = 5
+            Var += 1
+            return (function()
+                return debug.getstack(2)[1](), debug.getstack(2)[2]
+            end)()
+        ]], "Hello 6")
+        check("setstack(2, 3) from a nested call writes the third local", [[
+            local a, b, c = 1, 2, 3
+            local function set() debug.setstack(2, 3, "written") end
+            set()
+            return a, b, c
+        ]], "1 2 written")
+        check("setstack out of range errors", [[ return (pcall(function() debug.setstack(1, 100000, 1) end)) ]], "false")
+        check("getstack level out of range errors", [[ return (pcall(function() return debug.getstack(1000) end)) ]], "false")
+    "#,
+    );
+}
+
+#[test]
 fn closing_every_thread_a_script_can_find_leaves_the_host_working() {
     let (lua, _ctx, sched) = setup();
     // Scripts that clean up after themselves do this (sUNC's getreg test
