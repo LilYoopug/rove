@@ -658,6 +658,11 @@ fn source_item(lifecycle: &Lifecycle, ctx: &WorldRef, id: &str) -> Result<Json> 
     if let Some(item) = catalog.get(id).filter(|item| item.has_code()) {
         return Ok(item.to_json());
     }
+    // A copy made by Clone() runs the code its source had then, even once
+    // that source is gone (see `record_clone`).
+    if let Some(item) = ctx.borrow().clone_code.get(id) {
+        return Ok(item.to_json());
+    }
     // Fall back to a received/local `Source` property when the catalog has no
     // admitted code entry (for example snapshot/delta fixtures or live scripts
     // whose container signature uses a newer format than the V1 catalog key).
@@ -959,19 +964,39 @@ pub(super) fn record_clone(lua: &Lua, source_id: &str, clone_id: &str) -> Result
     let mut guard = state.borrow_mut();
     guard.origins.insert(clone_id.to_owned(), source_id.to_owned());
     guard.bump_revision();
+    // Code registered for the source stays in this VM's sources for the whole
+    // session, and the copy finds it through its lineage.
+    let registered = guard.local_sources.get(source_id).is_some_and(has_script_code);
+    drop(guard);
     if let Some(ctx) = lua.app_data_ref::<WorldRef>().map(|ctx| ctx.clone()) {
         if let Ok(mut world) = ctx.try_borrow_mut() {
+            // A received script's code is catalogued under its network id,
+            // and an Actor VM's world may not hold the source node to
+            // translate one: record the catalog key while it is at hand.
+            let key = world.nodes.get(source_id)
+                .and_then(|node| node.projected.as_ref().map(|p| p.id().to_owned()))
+                .filter(|key| world.script_catalog.contains_key(key))
+                .unwrap_or_else(|| source_id.to_owned());
             // Bounded like the catalog: a game cloning scripts forever keeps
             // only the lineage this VM already holds past the cap.
             if world.clone_origins.len() < 1 << 16 {
-                // A received script's code is catalogued under its network id,
-                // and an Actor VM's world may not hold the source node to
-                // translate one: record the catalog key while it is at hand.
-                let key = world.nodes.get(source_id)
-                    .and_then(|node| node.projected.as_ref().map(|p| p.id().to_owned()))
-                    .filter(|key| world.script_catalog.contains_key(key))
-                    .unwrap_or_else(|| source_id.to_owned());
-                Arc::make_mut(&mut world.clone_origins).insert(clone_id.to_owned(), key);
+                Arc::make_mut(&mut world.clone_origins).insert(clone_id.to_owned(), key.clone());
+            }
+            // The copy holds the code its source has now (a copy of a copy,
+            // the code that copy was made with), so it keeps it when the
+            // source is destroyed and its catalog entry dropped.
+            let code = if registered {
+                None
+            } else {
+                world.script_catalog.get(&key)
+                    .or_else(|| world.clone_code.get(source_id))
+                    .filter(|entry| entry.has_code())
+                    .cloned()
+            };
+            if let Some(code) = code {
+                if world.clone_code.len() < 1 << 16 {
+                    Arc::make_mut(&mut world.clone_code).insert(clone_id.to_owned(), code);
+                }
             }
         }
     }

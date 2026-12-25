@@ -594,6 +594,13 @@ pub struct World {
     /// that decides whether an Actor has anything to run (PS99 clones its
     /// pet Actors from a template and enables their LocalScript).
     pub(crate) clone_origins: Arc<HashMap<String, String>>,
+    /// The admitted code each of those copies was made with. Clone() copies a
+    /// script's code on Roblox, so a copy keeps it after the script it copies
+    /// is destroyed: Steal An Egg's server sends its late controllers through
+    /// PlayerGui, its client copies them into ReplicatedStorage and the server
+    /// then destroys the ones it sent. Shared with VM and Actor forks like the
+    /// catalog; an entry goes when its copy is forgotten.
+    pub(crate) clone_code: ScriptCatalog,
     /// Last `Player.Character` fallback lookup by name. Hierarchy events in one delta read
     /// Character thousands of times; this keeps that from being a world scan
     /// each time.
@@ -919,6 +926,12 @@ impl World {
         super::clone_cache::note_forgotten(gone.len());
         let gone: std::collections::HashSet<&str, foldhash::fast::RandomState> =
             gone.into_iter().collect();
+        if gone.iter().any(|id| self.clone_code.contains_key(*id)) {
+            let pinned = Arc::make_mut(&mut self.clone_code);
+            for id in &gone {
+                pinned.remove(*id);
+            }
+        }
         self.node_order.retain(|id| !gone.contains(id.as_ref()));
         if self.node_order.capacity() >= 1024 && self.node_order.len() * 4 < self.node_order.capacity() {
             self.node_order.shrink_to(self.node_order.len() * 2);
@@ -1028,6 +1041,7 @@ impl World {
             script_catalog_generation: self.script_catalog_generation.clone(),
             script_catalog: self.script_catalog.clone(),
             clone_origins: self.clone_origins.clone(),
+            clone_code: self.clone_code.clone(),
             character_lookup: std::cell::RefCell::new(CharacterLookups::default()),
             ray_cache: Default::default(),
             received_removal_topology: false,
@@ -1443,6 +1457,7 @@ impl World {
         self.script_catalog_generation = root.script_catalog_generation.clone();
         self.script_catalog = root.script_catalog.clone();
         self.clone_origins = root.clone_origins.clone();
+        self.clone_code = root.clone_code.clone();
         self.camera_state
             .sync_from_root(&root.camera_state, &self.local_namespace);
         self.scale_state
@@ -1536,6 +1551,7 @@ impl World {
             script_catalog_generation: Arc::new(()),
             script_catalog: Arc::new(HashMap::new()),
             clone_origins: Arc::new(HashMap::new()),
+            clone_code: Arc::new(HashMap::new()),
             character_lookup: std::cell::RefCell::new(CharacterLookups::default()),
             ray_cache: Default::default(),
             received_removal_topology: false,

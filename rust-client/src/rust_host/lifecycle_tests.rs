@@ -507,6 +507,63 @@ fn clone_source_lookup_follows_catalog_origin_without_exposing_protected_text() 
 }
 
 #[test]
+fn a_module_copy_keeps_its_code_after_the_server_destroys_the_module_it_copies() {
+    // Steal An Egg: the server sends each late controller through PlayerGui,
+    // the client copies it into ReplicatedStorage and the server then destroys
+    // the one it sent. On Roblox the copy holds its own bytecode and loads.
+    let snapshot = json!({
+        "nodes": [
+            {"id":"root","class_name":"DataModel","name":"game","server_owned":true},
+            {"id":"controllers","class_name":"Folder","name":"Controllers","parent":"root","server_owned":true},
+            {"id":"transit","class_name":"Folder","name":"AssetStreamTransit","parent":"root","server_owned":true},
+            {"id":"sent","class_name":"ModuleScript","name":"LateController","parent":"transit","server_owned":true}
+        ],
+        "script_sources": {"sent":{"source":"return 'late controller'"}}
+    });
+    let (lua, world) = session(&snapshot);
+    // A session's world bindings make the world the VM's (Clone() records
+    // its copies there).
+    lua.set_app_data(world.clone());
+    lua.globals().set("sent", world::instance(&lua, &world, "sent").unwrap()).unwrap();
+    lua.globals().set("controllers", world::instance(&lua, &world, "controllers").unwrap()).unwrap();
+    let copy: Value = lua
+        .load("local copy = sent:Clone(); copy.Parent = controllers; local copy2 = copy:Clone(); copy2.Parent = controllers; shared.copy2 = copy2; return copy")
+        .eval()
+        .unwrap();
+    let copy_id = world::instance_id(&copy).unwrap();
+    assert!(!world.borrow().nodes[&copy_id].server_owned);
+    world.borrow_mut().apply_delta(&json!({
+        "version":1,"delta":true,"sequence":1,
+        "actions":[{"kind":"remove","sequence":1,"id":"sent"}],
+        "script_sources":{"$catalog_delta":true,"upsert":{},"remove":["sent"]}
+    }), None).unwrap();
+    assert!(world.borrow().script_catalog.get("sent").is_none());
+    assert_eq!(script_code(&lua, &world, copy.clone()).unwrap()["source"], "return 'late controller'");
+    // Once nothing holds the destroyed module, the world forgets it.
+    lua.globals().set("sent", Value::Nil).unwrap();
+    assert_eq!(world.borrow_mut().forget_destroyed(&["sent".to_owned()]), 1);
+    assert!(!world.borrow().nodes.contains_key("sent"));
+    assert_eq!(script_code(&lua, &world, copy.clone()).unwrap()["source"], "return 'late controller'");
+    lua.globals().set("copy", copy).unwrap();
+    let task: Function = lua
+        .load("return function() shared.got = require(copy); shared.got2 = require(shared.copy2) end")
+        .eval()
+        .unwrap();
+    scheduler::enqueue(&lua, task, MultiValue::new()).unwrap();
+    let errors = run_scheduler(&lua);
+    assert!(errors.is_empty(), "{errors:?}");
+    let got: (String, String) = lua.load("return shared.got, shared.got2").eval().unwrap();
+    assert_eq!(got, ("late controller".to_owned(), "late controller".to_owned()));
+    // The copies' code goes with them: forgetting a destroyed copy drops it.
+    lua.load("copy:Destroy()").exec().unwrap();
+    lua.globals().set("copy", Value::Nil).unwrap();
+    assert!(world.borrow().clone_code.contains_key(&copy_id));
+    assert_eq!(world.borrow_mut().forget_destroyed(&[copy_id.clone()]), 1);
+    assert!(!world.borrow().clone_code.contains_key(&copy_id));
+    assert_eq!(world.borrow().clone_code.len(), 1);
+}
+
+#[test]
 fn local_player_scripts_container_is_created_once_after_late_initial_world() {
     let snapshot = json!({
         "initial_replication_complete":false,
