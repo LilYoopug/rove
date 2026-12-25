@@ -10,7 +10,7 @@ install the rust msvc toolchain, cmake, and visual studio build tools with **des
 .\build-windows.ps1
 ```
 
-if powershell blocks downloaded scripts, inspect the file and run `Unblock-File .\build-windows.ps1`. the script builds and copies the executable, ui, and sample world into `dist/rove-windows-x64`. the `rust desktop` github workflow runs on windows and uploads the same package after its tests pass.
+if powershell blocks downloaded scripts, inspect the file and run `Unblock-File .\build-windows.ps1`. the script builds and copies the executable, ui, sample world, and the `data` folder (the roblox playerscripts `rove.exe` needs beside itself to run a script in a game it joined) into `dist/rove-windows-x64`. the `rust desktop` github workflow runs on windows and uploads the same package after its tests pass.
 
 ## run
 

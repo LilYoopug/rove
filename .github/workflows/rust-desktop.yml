@@ -110,6 +110,7 @@ jobs:
         shell: pwsh
         run: |
           Set-Location dist/rove-windows-x64
+          if (-not (Test-Path 'data/vendor/roblox-player-scripts-751/provenance.json')) { throw 'The package has no data folder: rove.exe could not run a script in a game it joined.' }
           ./rove.exe run --snapshot tests/fixtures/world_snapshot.json --script examples/rust-host-smoke.luau --json
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           ./rove.exe run --snapshot tests/fixtures/world_snapshot.json --script examples/text-service-smoke.luau --content-root tests/fixtures --json
