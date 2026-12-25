@@ -984,6 +984,43 @@ fn legacy_chat_cores_are_registered_and_read_nil_without_a_legacy_chat_window() 
 }
 
 #[test]
+fn avatar_context_menu_is_switched_by_both_names_core_scripts_register() {
+    // CoreScripts' AvatarContextMenu registers SetCore "SetAvatarContextMenuEnabled"
+    // and "AvatarContextMenuEnabled" with one function that keeps `not not value`,
+    // and only the newer name as a GetCore (0.751 CoreScripts/AvatarContextMenu.lua).
+    // Natural Disaster Survival's MainGui script writes the older name; Rove raised
+    // "has not been registered by the CoreScripts" and that script stopped there.
+    let (lua, _ctx, sched) = setup();
+    run(
+        &lua,
+        &sched,
+        r#"
+        local sg = game:GetService("StarterGui")
+        assert(sg:GetCore("AvatarContextMenuEnabled") == false)
+        sg:SetCore("SetAvatarContextMenuEnabled", true)
+        assert(sg:GetCore("AvatarContextMenuEnabled") == true)
+        sg:SetCore("SetAvatarContextMenuEnabled", false)
+        assert(sg:GetCore("AvatarContextMenuEnabled") == false)
+        sg:SetCore("AvatarContextMenuEnabled", true)
+        assert(sg:GetCore("AvatarContextMenuEnabled") == true)
+
+        -- The value is kept as `not not value`, whatever its type.
+        sg:SetCore("AvatarContextMenuEnabled", nil)
+        assert(sg:GetCore("AvatarContextMenuEnabled") == false)
+        sg:SetCore("SetAvatarContextMenuEnabled", 0)
+        assert(sg:GetCore("AvatarContextMenuEnabled") == true)
+        sg:SetCore("AvatarContextMenuEnabled", false)
+        sg:SetCore("AvatarContextMenuEnabled", "no")
+        assert(sg:GetCore("AvatarContextMenuEnabled") == true)
+
+        -- The older name is a SetCore only.
+        local ok, msg = pcall(function() return sg:GetCore("SetAvatarContextMenuEnabled") end)
+        assert(not ok and msg:find("GetCore: SetAvatarContextMenuEnabled has not been registered by the CoreScripts", 1, true), tostring(msg))
+    "#,
+    );
+}
+
+#[test]
 fn children_named_like_undeclared_signals_are_found_and_require_rejects_non_instances() {
     // Pet Simulator 99 keeps a ModuleScript named "RenderStepped" and requires
     // folder.RenderStepped: on Roblox a class without that event finds the child.

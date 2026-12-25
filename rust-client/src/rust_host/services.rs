@@ -3669,14 +3669,13 @@ fn starter_gui_method(
                     };
                     with_starter_gui_state(lua, ctx, |state| state.chat_active = *active);
                 }
-                "AvatarContextMenuEnabled" => {
-                    let Value::Boolean(enabled) = value else {
-                        return Err(mlua::Error::RuntimeError(
-                            "SetCore AvatarContextMenuEnabled expects a boolean".into(),
-                        ));
-                    };
+                // CoreScripts' AvatarContextMenu registers both names with one function,
+                // which keeps `not not value` (0.751 CoreScripts/AvatarContextMenu.lua).
+                // Natural Disaster Survival still writes the older name.
+                "AvatarContextMenuEnabled" | "SetAvatarContextMenuEnabled" => {
+                    let enabled = !matches!(value, Value::Nil | Value::Boolean(false));
                     with_starter_gui_state(lua, ctx, |state| {
-                        state.avatar_context_menu_enabled = *enabled
+                        state.avatar_context_menu_enabled = enabled
                     });
                 }
                 // The legacy chat cores. CoreScripts' ChatSelector registers all three
