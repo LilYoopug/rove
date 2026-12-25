@@ -351,6 +351,11 @@ pub(super) fn wrap_builtin_hidden(lua: &Lua, function: mlua::Function, name: &st
     vm_closures::wrap_builtin_hidden(lua, function, name)
 }
 
+/// See `vm_closures::set_thread_ended`.
+pub(super) fn set_thread_ended_hook(hook: unsafe extern "C" fn(*mut mlua::ffi::lua_State, std::ffi::c_int)) {
+    vm_closures::set_thread_ended(hook)
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum CoroutineHook {
     Create,

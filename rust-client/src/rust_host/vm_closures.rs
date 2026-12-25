@@ -15,6 +15,16 @@ unsafe extern "C" {
     fn rove_vm_wrap_builtin_hidden(state: *mut mlua::ffi::lua_State, index: i32, name: *const std::ffi::c_char);
     fn rove_vm_wrap_builtin_checked(state: *mut mlua::ffi::lua_State, index: i32, check: i32, name: *const std::ffi::c_char);
     fn rove_vm_coroutines_wrap(state: *mut mlua::ffi::lua_State);
+    fn rove_vm_set_thread_ended(hook: Option<unsafe extern "C" fn(*mut mlua::ffi::lua_State, std::ffi::c_int)>);
+}
+
+/// Have the VM glue report every coroutine that ends out of the scheduler's
+/// sight: one that finished or failed under a script's `coroutine.resume` or
+/// wrapped call (second argument 0) or was closed by `coroutine.close` (1).
+/// One function serves every VM of the process; it runs inside the VM and
+/// must not call into Luau or panic.
+pub(super) fn set_thread_ended(hook: unsafe extern "C" fn(*mut mlua::ffi::lua_State, std::ffi::c_int)) {
+    unsafe { rove_vm_set_thread_ended(Some(hook)) }
 }
 
 pub(super) fn install(lua: &Lua) -> mlua::Result<()> {

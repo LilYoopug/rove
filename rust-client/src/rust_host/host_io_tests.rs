@@ -315,6 +315,80 @@ fn game_http_get_inside_nested_script_resumed_coroutines_returns_its_body() {
     server.join().unwrap();
 }
 
+/// A coroutine the script closes while its request is still on the way leaves
+/// nothing behind in the scheduler once the answer arrives. Its record used
+/// to stay, marked as waiting for an event, and a task started later at the
+/// same address inherited the mark: it never woke from its first task.wait.
+#[test]
+fn a_coroutine_closed_while_its_request_is_pending_leaves_no_scheduler_record() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/test", listener.local_addr().unwrap());
+    let server = serve(listener, &["one"]);
+    let (lua, _world, scheduler) = fixture();
+    let run = |source: &str, args: Vec<mlua::Value>| {
+        let function = lua.load(source).into_function().unwrap();
+        let task = scheduler::enqueue_with_policy(
+            &lua,
+            function,
+            MultiValue::from_vec(args),
+            scheduler::TaskPolicy::default(),
+        )
+        .unwrap();
+        drive(&lua, &scheduler, &task)
+    };
+    let records = scheduler.clone();
+    let parked = lua
+        .create_function(move |_, thread: mlua::Thread| Ok(scheduler::is_parked(&records, &thread)))
+        .unwrap();
+    let closed = run(
+        r#"local url, parked = ...
+        local thread = coroutine.create(function() request({Url = url}) end)
+        coroutine.resume(thread)
+        local waiting = parked(thread)
+        coroutine.close(thread)
+        -- The answer arrives for a coroutine that is dead by then.
+        for _ = 1, 200 do
+            if not parked(thread) then break end
+            task.wait()
+        end
+        return waiting, parked(thread)"#,
+        vec![mlua::Value::String(lua.create_string(url).unwrap()), mlua::Value::Function(parked.clone())],
+    );
+    lua.gc_collect().unwrap();
+    lua.gc_collect().unwrap();
+    let later = run(
+        r#"local parked = ...
+        local keep, found, woke = {}, false, false
+        for index = 1, 512 do
+            task.spawn(function()
+                keep[index] = coroutine.running()
+                if not parked(keep[index]) then return end
+                found = true
+                task.wait()
+                woke = true
+            end)
+            if found then break end
+        end
+        if not found then return "no record" end
+        for _ = 1, 100 do
+            if woke then break end
+            task.wait()
+        end
+        return woke and "woke" or "never woke""#,
+        vec![mlua::Value::Function(parked)],
+    );
+    let later = later[0].as_string().map(|s| s.to_string_lossy()).unwrap_or_default();
+    assert_ne!(later, "never woke", "a task at the closed coroutine's address stayed parked");
+    assert_eq!(
+        (closed[0].as_boolean(), closed[1].as_boolean()),
+        (Some(true), Some(false)),
+        "the closed coroutine's record was kept"
+    );
+    assert_eq!(scheduler::snapshot(&scheduler).waiting, 0);
+    host::close(&lua);
+    server.join().unwrap();
+}
+
 /// A server that answers one request with each of `status_lines` (what
 /// follows "HTTP/1.1 " on the first line), in order, and a body of "nope".
 fn answer_with(listener: TcpListener, status_lines: &'static [&'static str]) -> std::thread::JoinHandle<()> {

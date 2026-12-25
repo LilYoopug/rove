@@ -302,8 +302,108 @@ pub struct Scheduler {
     /// The stamp the newest run that started took (`next_sequence` then).
     started_at: Option<u64>,
     contexts: Option<Table>,
+    /// Threads the VM freed while this scheduler was busy (`thread_changed`).
+    freed: Rc<FreedThreads>,
     #[cfg(test)]
     wake_scans: u64,
+}
+
+/// How a thread ended where no scheduler resume saw it.
+#[derive(Clone, Copy)]
+enum Ended {
+    /// It returned or failed under a script's `coroutine.resume` or wrapped call.
+    Finished,
+    /// A script closed it with `coroutine.close`.
+    Closed,
+    /// The VM collected it, or has just made a new thread at its address.
+    Gone,
+}
+
+/// Addresses of threads the VM freed while the scheduler was borrowed (the
+/// collector runs wherever the VM allocates, also under a scheduler call that
+/// makes a table). `Scheduler::settle_freed` retires their records before a
+/// record is made or read for any thread that could have taken an address.
+#[derive(Default)]
+struct FreedThreads(RefCell<Vec<usize>>);
+
+thread_local! {
+    /// The scheduler of each VM on this OS thread, by the address of the VM's
+    /// callback table (one per VM, shared by all its threads).
+    static VM_SCHEDULERS: RefCell<Vec<(usize, std::rc::Weak<RefCell<Scheduler>>, Rc<FreedThreads>)>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+/// Kept in a VM's app data: forgets the VM's scheduler when the VM closes.
+struct VmSchedulerEntry(usize);
+
+impl Drop for VmSchedulerEntry {
+    fn drop(&mut self) {
+        let _ = VM_SCHEDULERS.try_with(|vms| {
+            if let Ok(mut vms) = vms.try_borrow_mut() {
+                vms.retain(|vm| vm.0 != self.0);
+            }
+        });
+    }
+}
+
+/// The VM's own notice of a thread it made (`parent` set) or is freeing.
+unsafe extern "C-unwind" fn thread_event(parent: *mut mlua::ffi::lua_State, thread: *mut mlua::ffi::lua_State) {
+    thread_changed(thread, Ended::Gone, parent.is_null());
+}
+
+/// The VM glue's notice of a coroutine that finished or failed under a
+/// script's own resume, or that a script closed (`rove_thread_ended`).
+unsafe extern "C" fn coroutine_ended(thread: *mut mlua::ffi::lua_State, closed: std::ffi::c_int) {
+    thread_changed(thread, if closed != 0 { Ended::Closed } else { Ended::Finished }, false);
+}
+
+/// A record is kept by thread address, so it must not outlive its thread: the
+/// VM gives a dead thread's address to a later one, which would take the
+/// record over (a task that inherited "waiting for an event" stopped for good
+/// at its first yield). Runs inside the VM, also inside its collector: no
+/// Luau call, no VM allocation, no panic.
+fn thread_changed(thread: *mut mlua::ffi::lua_State, ended: Ended, freed: bool) {
+    let vm = unsafe { mlua::ffi::lua_callbacks(thread) } as usize;
+    let key = thread as usize;
+    let _ = VM_SCHEDULERS.try_with(|vms| {
+        let Ok(vms) = vms.try_borrow() else { return };
+        let Some((_, scheduler, later)) = vms.iter().find(|entry| entry.0 == vm) else { return };
+        let Some(scheduler) = scheduler.upgrade() else { return };
+        match scheduler.try_borrow_mut() {
+            Ok(mut state) => {
+                state.settle_freed();
+                state.retire_ended(key, ended);
+            }
+            // Only a freed address can be handed out again before the
+            // scheduler is free: a closed or finished thread still exists,
+            // and is reported once more when the VM frees it.
+            Err(_) if freed => {
+                if let Ok(mut later) = later.0.try_borrow_mut() {
+                    later.push(key);
+                }
+            }
+            Err(_) => {}
+        };
+    });
+}
+
+/// Have the VM tell `scheduler` of every thread it makes or frees and of
+/// every coroutine that ends under a script's own resume or close.
+fn watch_threads(lua: &Lua, scheduler: &SchedulerRef) -> Result<()> {
+    let mut vm = 0usize;
+    unsafe {
+        lua.exec_raw::<()>((), |state| {
+            let callbacks = mlua::ffi::lua_callbacks(state);
+            (*callbacks).userthread = Some(thread_event);
+            vm = callbacks as usize;
+        })?;
+    }
+    // An earlier install on this VM gives up its entry first.
+    drop(lua.set_app_data(VmSchedulerEntry(vm)));
+    let freed = scheduler.borrow().freed.clone();
+    VM_SCHEDULERS.with(|vms| vms.borrow_mut().push((vm, Rc::downgrade(scheduler), freed)));
+    super::closures::set_thread_ended_hook(coroutine_ended);
+    Ok(())
 }
 
 struct Pending {
@@ -477,6 +577,7 @@ impl Scheduler {
 
     #[inline]
     fn set_task_parked(&mut self, key: usize, parked: bool) -> &mut TaskState {
+        self.settle_freed();
         let task = self.tasks.entry(key).or_default();
         let was_waiting = task.parked && !task.cancelled;
         task.parked = parked;
@@ -499,6 +600,46 @@ impl Scheduler {
             self.keep_finished_diagnostic(key);
         }
         removed
+    }
+
+    /// Retire the record of a thread that ended where no scheduler resume
+    /// saw it (`thread_changed`). A thread with a queue entry is left to its
+    /// turn, which retires it as before: the entry holds the thread, so its
+    /// address stays its own until then.
+    fn retire_ended(&mut self, key: usize, ended: Ended) {
+        match self.tasks.get(&key) {
+            Some(task) if task.queued == 0 && !self.running.contains(&key) => {}
+            _ => return,
+        }
+        match ended {
+            Ended::Finished => {
+                self.set_diagnostic_state(key, TaskStateKind::Completed);
+                self.publish_outcome(key, TaskOutcome::Completed(MultiValue::new()));
+            }
+            Ended::Closed => {
+                self.set_diagnostic_state(key, TaskStateKind::Cancelled);
+                self.publish_outcome(key, TaskOutcome::Cancelled);
+            }
+            // Nothing holds the thread any more, so nobody can ask for its
+            // outcome; and this runs inside the collector, where a replaced
+            // outcome's Luau values must not be released.
+            Ended::Gone => self.set_diagnostic_state(key, TaskStateKind::Cancelled),
+        }
+        self.remove_task(key);
+    }
+
+    /// Retire the records of the threads the VM freed while the scheduler
+    /// was busy. Called before a record is made or read for a thread that
+    /// may be new, so none finds a freed thread's record at its address.
+    #[inline]
+    fn settle_freed(&mut self) {
+        let keys = match self.freed.0.try_borrow_mut() {
+            Ok(mut keys) if !keys.is_empty() => std::mem::take(&mut *keys),
+            _ => return,
+        };
+        for key in keys {
+            self.retire_ended(key, Ended::Gone);
+        }
     }
 
     /// Keep the diagnostics of the last `MAX_PENDING` finished tasks.
@@ -620,6 +761,7 @@ impl Scheduler {
         policy: TaskPolicy,
         depth: u8,
     ) -> Result<()> {
+        self.settle_freed();
         let key = thread_key(&thread);
         let is_active = self.tasks.contains_key(&key);
         if !is_active {
@@ -1585,6 +1727,7 @@ pub fn resume(lua: &Lua, thread: Thread, args: MultiValue) -> Result<()> {
     let key = thread_key(&thread);
     let policy = {
         let mut state = scheduler.borrow_mut();
+        state.settle_freed();
         state.remove_queued_thread(key);
         if let Some(policy) = state.tasks.get(&key).map(|task| task.policy) {
             state.set_task_parked(key, false);
@@ -1610,6 +1753,7 @@ pub fn resume_late(lua: &Lua, thread: Thread, args: MultiValue) -> Result<()> {
         .ok_or_else(|| mlua::Error::RuntimeError("scheduler is not installed".into()))?
         .clone();
     let mut state = scheduler.borrow_mut();
+    state.settle_freed();
     let key = thread_key(&thread);
     state.remove_queued_thread(key);
     let policy = if let Some(policy) = state.tasks.get(&key).map(|task| task.policy) {
@@ -1632,6 +1776,7 @@ pub fn park(lua: &Lua, thread: &Thread) -> Result<()> {
         .ok_or_else(|| mlua::Error::RuntimeError("scheduler is not installed".into()))?
         .clone();
     let mut state = scheduler.borrow_mut();
+    state.settle_freed();
     let key = thread_key(thread);
     state.remove_queued_thread(key);
     state.set_task_parked(key, true);
@@ -1731,6 +1876,7 @@ pub(super) fn install_actor(lua: &Lua, scheduler: &SchedulerRef) -> Result<()> {
 
 fn install_mode(lua: &Lua, scheduler: &SchedulerRef, actor: bool) -> Result<()> {
     lua.set_app_data(scheduler.clone());
+    watch_threads(lua, scheduler)?;
     {
         let mut state = scheduler.borrow_mut();
         state.ensure_contexts(lua)?;
@@ -2682,6 +2828,9 @@ fn step_with_limits_for(
     let budget = budget.min(NONYIELDING_LIMIT);
     let mut report = StepReport::default();
     let mut resumed_keys = Vec::new();
+    if let Ok(mut state) = scheduler.try_borrow_mut() {
+        state.settle_freed();
+    }
 
     // A targeted resume (interactive job or immediate callback) deliberately
     // runs only one already-ready coroutine. Scanning and rebuilding the full
@@ -3277,6 +3426,10 @@ fn step_with_limits_for(
     report.waiting = state.waiting_count();
     report
 }
+
+#[cfg(test)]
+#[path = "scheduler_dead_thread_tests.rs"]
+mod dead_thread_tests;
 
 #[cfg(test)]
 mod queue_diagnostic_tests {

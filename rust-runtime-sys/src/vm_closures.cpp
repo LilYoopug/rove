@@ -978,6 +978,13 @@ enum { CoError = -1, CoBreak = -2, CoPreempted = -3 };
 
 thread_local int rove_preempt_held = 0;
 
+// The host's note of a coroutine that ended where its scheduler does not see
+// it: finished or failed under a script's coroutine.resume or wrapped call
+// (closed = 0), or closed by coroutine.close (closed = 1). The host keeps its
+// scheduler records by thread address, and one left behind would be taken
+// over by the next thread the VM puts at that address.
+void (*rove_thread_ended)(lua_State* co, int closed) = nullptr;
+
 // Resume co with narg values from L's top. Returns the number of results moved
 // to L, or CoError (message on L), CoBreak or CoPreempted. can_yield says
 // whether L itself may yield here, including inside a metamethod.
@@ -1002,6 +1009,7 @@ int co_resume(lua_State* L, lua_State* co, int narg, bool can_yield) {
     if (hold) rove_preempt_held++;
     const int status = lua_resume(co, L, narg);
     if (hold) rove_preempt_held--;
+    if (status != LUA_YIELD && status != LUA_BREAK && rove_thread_ended) rove_thread_ended(co, 0);
     if (status == LUA_OK || status == LUA_YIELD) {
         const int nres = int(co->top - co->base);
         if (status == LUA_YIELD && nres == 1) {
@@ -1138,6 +1146,21 @@ int rove_cowrap(lua_State* L) {
     return 1;
 }
 
+// coroutine.close: the host's note (see rove_thread_ended), then the VM's own
+// function in this same frame, so argument errors, error positions, the C-call
+// depth and the finalizer continuation are the VM's.
+lua_CFunction vm_coclose = nullptr;
+
+int rove_coclose(lua_State* L) {
+    if (lua_State* co = lua_tothread(L, 1)) {
+        const int status = lua_costatus(L, co);
+        // The VM's close resets such a thread before anything else runs.
+        if ((status == LUA_COFIN || status == LUA_COERR || status == LUA_COSUS) && rove_thread_ended)
+            rove_thread_ended(co, 1);
+    }
+    return vm_coclose(L);
+}
+
 void install_coroutine_c_wrappers(lua_State* L) {
     lua_getglobal(L, "coroutine");
     if (!lua_istable(L, -1)) {
@@ -1153,6 +1176,16 @@ void install_coroutine_c_wrappers(lua_State* L) {
     lua_setfield(L, coroutine, "resume");
     lua_pushcfunction(L, rove_cowrap, "wrap");
     lua_setfield(L, coroutine, "wrap");
+    lua_getfield(L, coroutine, "close");
+    if (lua_iscfunction(L, -1)) {
+        Closure* close = clvalue(luaA_toobject(L, -1));
+        if (close->c.f != rove_coclose) {
+            vm_coclose = close->c.f;
+            lua_pushcclosurek(L, rove_coclose, "close", 0, close->c.cont);
+            lua_setfield(L, coroutine, "close");
+        }
+    }
+    lua_pop(L, 1);
     if (was_readonly) lua_setreadonly(L, coroutine, 1);
     lua_pop(L, 1);
 }
@@ -1454,6 +1487,13 @@ extern "C" void rove_vm_make_register_then_yield(lua_State* L, int index, const 
 // deadline interrupt must not preempt it (see co_resume).
 extern "C" int rove_vm_preempt_held(void) {
     return rove_preempt_held;
+}
+
+// Sets the function told of every coroutine that ends out of the scheduler's
+// sight (see rove_thread_ended). It runs inside the VM: it must not call into
+// Luau, raise or allocate VM memory.
+extern "C" void rove_vm_set_thread_ended(void (*hook)(lua_State* co, int closed)) {
+    rove_thread_ended = hook;
 }
 
 // Debug name of the running C function (for host error messages such as
