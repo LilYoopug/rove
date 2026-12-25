@@ -720,3 +720,66 @@ fn a_property_called_as_a_method_names_the_instance_whatever_hooks_getfullname()
     .exec()
     .unwrap();
 }
+
+#[test]
+fn filtergc_finds_the_tables_a_loaded_script_names() {
+    let (lua, _ctx) = setup();
+    // A game script's environment: its own table over the engine globals,
+    // safe, so the chunk's imports are resolved against it when it loads.
+    let env: Table = lua.load("return setmetatable({}, { __index = getrenv() })").eval().unwrap();
+    super::closures::raw_vm_debug::mark_environment_safe(&lua, env.clone()).unwrap();
+    let bytecode = mlua::chunk::Compiler::new()
+        .set_debug_level(2)
+        .compile(r#"return function()
+            local literal = { template_marker = 1, other = 2 }
+            return shared, math, _G, literal
+        end"#)
+        .unwrap();
+    let chunk = super::integrity::load_bytecode_in(&lua, "=Workspace.Probe", &[], &bytecode, Some(&env)).unwrap();
+    let read: Function = chunk.call(()).unwrap();
+    lua.load(r#"
+        local read = ...
+        local engine = getrenv()
+        local a, b, c, made = read()
+        assert(a == engine.shared and b == engine.math and c == engine._G and made.template_marker == 1)
+        -- The imports were resolved when the chunk loaded: a global replaced
+        -- afterwards is not read again, and the tables they resolved to are
+        -- among the function's constants, beside the table literal's template.
+        local real = engine.shared
+        engine.shared = { replaced = true }
+        assert(read() == real, "imports are resolved at load")
+        engine.shared = real
+        local template, cached = nil, 0
+        for _, value in debug.getconstants(read) do
+            if type(value) == "table" then
+                if rawequal(value, engine.shared) or rawequal(value, engine.math) or rawequal(value, engine._G) then
+                    cached += 1
+                elseif rawget(value, "template_marker") ~= nil then
+                    template = value
+                end
+            end
+        end
+        assert(cached == 3 and template and not rawequal(template, made), tostring(cached))
+
+        -- filtergc leaves out a table literal's template (a constant of the
+        -- compiler's, copied each time the literal runs), and only that: the
+        -- tables a script names are found, as before imports were resolved.
+        local function has(list, wanted)
+            for _, value in list do
+                if rawequal(value, wanted) then return true end
+            end
+            return false
+        end
+        engine.shared.import_cache_marker = true
+        engine._G.import_cache_marker_g = true
+        assert(has(filtergc("table", { Keys = { "import_cache_marker" } }), engine.shared), "shared")
+        assert(has(filtergc("table", { Keys = { "import_cache_marker_g" } }), engine._G), "_G")
+        assert(has(filtergc("table", { Keys = { "floor", "sqrt", "pi" } }), engine.math), "math")
+        local literals = filtergc("table", { Keys = { "template_marker" } })
+        assert(has(literals, made) and not has(literals, template), "the literal's copy, not its template")
+        engine.shared.import_cache_marker = nil
+        engine._G.import_cache_marker_g = nil
+    "#)
+    .call::<()>(read)
+    .unwrap();
+}

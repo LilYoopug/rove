@@ -177,6 +177,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
 unsafe extern "C-unwind" {
     fn rove_vm_getgc(state: *mut mlua::ffi::lua_State) -> std::ffi::c_int;
     fn rove_vm_getconstants(state: *mut mlua::ffi::lua_State) -> std::ffi::c_int;
+    fn rove_vm_templatetables(state: *mut mlua::ffi::lua_State) -> std::ffi::c_int;
     fn rove_vm_getconstant(state: *mut mlua::ffi::lua_State) -> std::ffi::c_int;
     fn rove_vm_setconstant(state: *mut mlua::ffi::lua_State) -> std::ffi::c_int;
     fn rove_vm_functiondata(state: *mut mlua::ffi::lua_State) -> std::ffi::c_int;
@@ -250,6 +251,8 @@ fn install_vm_inspection(lua: &Lua, debug: &Table) -> mlua::Result<()> {
 
     let weak_getgc = getgc;
     let weak_getconstants = getconstants;
+    // For filtergc only: not a script-visible function.
+    let templatetables = vm_c_function(lua, rove_vm_templatetables)?;
     let weak_getupvalues = getupvalues;
     let weak_functiondata = functiondata;
     let is_executor: Option<Function> = globals.get("isexecutorclosure").ok();
@@ -286,6 +289,7 @@ fn install_vm_inspection(lua: &Lua, debug: &Table) -> mlua::Result<()> {
                 lua,
                 &weak_getgc,
                 &weak_getconstants,
+                &templatetables,
                 &weak_getupvalues,
                 &weak_functiondata,
                 &userdata_eq,
@@ -369,6 +373,7 @@ fn filter_gc(
     lua: &Lua,
     getgc: &Function,
     getconstants: &Function,
+    templatetables: &Function,
     getupvalues: &Function,
     functiondata: &Function,
     userdata_eq: &Function,
@@ -493,6 +498,10 @@ fn filter_gc(
         // Luau stores LBC_CONSTANT_TABLE / LBC_CONSTANT_TABLE_WITH_CONSTANTS
         // template LuaTables inside Proto::k for DUPTABLE literals. Those
         // compiler template tables are bytecode constants, not script tables.
+        // Only the tables a DUPTABLE copies are templates: a game script's
+        // imports are resolved when it loads, so `shared`, `_G` or a library
+        // table it names is among its constants too (as a GETIMPORT cache)
+        // and must stay in the results.
         for pair in all.clone().pairs::<Value, Value>() {
             let (_, candidate) = pair?;
             let Value::Function(function) = candidate else {
@@ -501,8 +510,8 @@ fn filter_gc(
             if function.info().what == "C" {
                 continue;
             }
-            if let Ok(constants) = getconstants.call::<Table>(function) {
-                for entry in constants.pairs::<Value, Value>() {
+            if let Ok(templates) = templatetables.call::<Table>(function) {
+                for entry in templates.pairs::<Value, Value>() {
                     if let Ok((_, Value::Table(template))) = entry {
                         excluded_table_ptrs.insert(template.to_pointer() as usize);
                     }

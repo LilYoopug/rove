@@ -264,6 +264,29 @@ int rove_vm_getconstants(lua_State* L) {
     return 1;
 }
 
+// The tables the function's DUPTABLE instructions copy: the templates the
+// compiler put among its constants for table literals. Not every table among
+// the constants is one: a game script's imports are resolved when it loads,
+// so a GETIMPORT cache can hold `shared`, `_G` or a library table, which is a
+// table the script names, not a template (for the host's filtergc).
+int rove_vm_templatetables(lua_State* L) {
+    Proto* proto = checked_lclosure(L, 1)->l.p;
+    lua_createtable(L, 0, 0);
+    int count = 0;
+    for (int pc = 0; pc < proto->sizecode;) {
+        const auto op = LuauOpcode(LUAU_INSN_OP(proto->code[pc]));
+        if (op == LOP_DUPTABLE) {
+            const int index = LUAU_INSN_D(proto->code[pc]);
+            if (index >= 0 && index < proto->sizek && ttistable(&proto->k[index])) {
+                luaA_pushvalue(L, &proto->k[index]);
+                lua_rawseti(L, -2, ++count);
+            }
+        }
+        pc += Luau::getOpLength(op);
+    }
+    return 1;
+}
+
 int rove_vm_getconstant(lua_State* L) {
     Proto* proto = checked_lclosure(L, 1)->l.p;
     const int index = checked_index(L, 2, 1);
