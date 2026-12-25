@@ -422,9 +422,13 @@ void reserve_debug_stack_output(lua_State* L) {
 // A frame's registers above its live values overlap the stack of the host
 // function it is calling, where a helper closure of the host can sit: that
 // one is read as nil (ldo.h).
+static bool hidden_helper(const TValue* value) {
+    return ttisfunction(value) && clvalue(value)->isC && rove_cfunction_hidden(clvalue(value)->c.f);
+}
+
 static void push_register(lua_State* L, const TValue* value) {
     luaC_threadbarrier(L);
-    if (ttisfunction(value) && clvalue(value)->isC && rove_cfunction_hidden(clvalue(value)->c.f))
+    if (hidden_helper(value))
         lua_pushnil(L);
     else
         luaA_pushvalue(L, value);
@@ -476,10 +480,18 @@ int rove_vm_setstack(lua_State* L) {
         return 0;
     }
 
+    StkId slot = frame->base + (index - 1);
+    // From the function it is calling upwards, the frame's registers are the
+    // stack of that call. A helper closure of the host there reads as nil
+    // (push_register), so a script that writes back what it read would put
+    // nil in place of the host's error handler: such a slot is left as it is.
+    if (slot >= (frame + 1)->func && hidden_helper(slot))
+        return 0;
+
     // Write the actual active register so ordinary VM reads observe the new
     // value; lua_setlocal only addresses slots with debug local metadata.
     luaC_threadbarrier(L);
-    setobj2s(L, frame->base + (index - 1), luaA_toobject(L, 3));
+    setobj2s(L, slot, luaA_toobject(L, 3));
     return 0;
 }
 

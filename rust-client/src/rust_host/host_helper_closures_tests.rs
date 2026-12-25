@@ -343,6 +343,58 @@ fn no_other_stack_a_script_can_read_gives_it_a_protected_call_helper() {
 }
 
 #[test]
+fn writing_back_the_registers_a_script_read_leaves_the_hosts_helpers_in_place() {
+    let (lua, _ctx, sched) = setup();
+    let probe = lua
+        .create_function(|_, table: Table| {
+            // A non-raw read: mlua runs `__index` inside a protected call.
+            let _: Value = table.get("anything")?;
+            Ok(())
+        })
+        .unwrap();
+    lua.globals().set("__probe", probe).unwrap();
+    // The registers of `outer` above its live values are the stack of the
+    // host call it is making. A helper there reads as nil, so a script that
+    // writes back what it read (index by index) used to put nil in place of
+    // the host's error handler: the error below then came back as "error in
+    // error handling".
+    run(
+        &lua,
+        &sched,
+        r#"
+        local function sink(...) end
+        local function outer()
+            -- Many temporaries, so the frame's registers reach over the host call.
+            sink(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
+                21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40)
+            local kept = "kept"
+            local written = 0
+            local ok, err = pcall(__probe, setmetatable({}, { __index = function()
+                for level = 1, 10 do
+                    for index = 1, 400 do
+                        local read, value = pcall(debug.getstack, level, index)
+                        if not read then break end
+                        if pcall(debug.setstack, level, index, value) then written += 1 end
+                    end
+                end
+                error("raised after the round trip")
+            end }))
+            return ok, err, kept, written
+        end
+        local ok, err, kept, written = outer()
+        assert(written > 40, "the round trip wrote only " .. written .. " registers")
+        assert(not ok and string.find(tostring(err), "raised after the round trip", 1, true), tostring(err))
+        assert(kept == "kept")
+        -- The host goes on working.
+        local part = Instance.new("Part")
+        part.Name = "After"
+        part.Parent = workspace
+        assert(workspace:FindFirstChild("After") == part)
+    "#,
+    );
+}
+
+#[test]
 fn closing_every_thread_a_script_can_find_leaves_the_host_working() {
     let (lua, _ctx, sched) = setup();
     // Scripts that clean up after themselves do this (sUNC's getreg test
