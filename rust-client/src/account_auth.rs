@@ -39,6 +39,19 @@ impl AccountError {
     pub fn retryable_lookup(&self) -> bool {
         self.1
     }
+
+    /// This error, about the credential file Rove read because none was
+    /// named: it says which file that was and how to name another, where the
+    /// error about a named file asks to check the path given.
+    fn in_default_file(self, file: &Path) -> Self {
+        let reason = self.0.strip_suffix(CHECK_NAMED_FILE).unwrap_or(&self.0);
+        let message = format!(
+            "No account credential was named, so Rove used {}. {}. To use another file, pass --credential-file FILE.",
+            file.display(),
+            reason.trim_end_matches('.')
+        );
+        Self(Cow::Owned(message), self.1)
+    }
 }
 
 impl fmt::Display for AccountError {
@@ -124,14 +137,20 @@ impl AccountSession {
     /// When there is none, the error says where the user's file goes and how
     /// to name another.
     pub fn from_default_project() -> Result<Self, AccountError> {
-        if let Some(root) = std::env::var_os("RCR_SESSION_ROOT") {
+        Self::from_default_files(|name| std::env::var_os(name))
+    }
+
+    /// [`Self::from_default_project`], with `env` reading the environment.
+    fn from_default_files(env: impl Fn(&str) -> Option<OsString>) -> Result<Self, AccountError> {
+        if let Some(root) = env("RCR_SESSION_ROOT") {
             return Self::from_project_root(root);
         }
-        let own = user_credential_file(|name| std::env::var_os(name));
+        let own = user_credential_file(&env);
         let built_from = built_from_credential_file();
         let exists = |file: &Path| fs::symlink_metadata(file).is_ok();
         match default_credential_file(own.as_deref(), &built_from, exists) {
-            Ok(file) => Self::from_private_file(file),
+            // The user named no file: what went wrong with this one names it.
+            Ok(file) => Self::from_private_file(file).map_err(|error| error.in_default_file(file)),
             Err(message) => Err(AccountError(Cow::Owned(message), false)),
         }
     }
@@ -305,6 +324,9 @@ fn bounded_identity_text(value: Option<&Value>) -> Option<String> {
 
 // A named file that is not there. The path is not repeated: these messages
 // are also shown where the file is one an app made, in a place of its own.
+// For a file no one named, `AccountError::in_default_file` takes off how they
+// end and names the file instead.
+const CHECK_NAMED_FILE: &str = ". Check the path given with --credential-file";
 #[cfg(unix)]
 const NO_CREDENTIAL_FILE: &str =
     "The account credential file does not exist or cannot be opened. Check the path given with --credential-file";
@@ -652,6 +674,59 @@ mod tests {
         assert_eq!(error, "The folder of the account credential file does not exist or cannot be opened. Check the path given with --credential-file");
         // None of them repeats what a credential file holds.
         assert!(!format!("{message}{error}").contains("synthetic-default-cookie"));
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    // With no --credential-file, a default file that is there but cannot be
+    // used is named in the error, which says how to name another, and never
+    // asks to check a path that was not given.
+    #[cfg(unix)]
+    #[test]
+    fn a_default_credential_file_that_cannot_be_used_is_named_in_its_error() {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let home = std::env::temp_dir().join(format!(
+            "rove-default-credential-error-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let env = |name: &str| (name == "HOME").then(|| home.clone().into_os_string());
+        let own = user_credential_file(env).unwrap();
+        let folder = own.parent().unwrap();
+        fs::create_dir_all(folder).unwrap();
+        let mut options = OpenOptions::new();
+        options.create_new(true).write(true).mode(0o600);
+        options.open(&own).unwrap().write_all(b"synthetic-default-cookie\n").unwrap();
+        let said = |reason: &str| {
+            format!(
+                "No account credential was named, so Rove used {}. {reason}. To use another file, pass --credential-file FILE.",
+                own.display()
+            )
+        };
+        let error = || AccountSession::from_default_files(env).unwrap_err().to_string();
+
+        // Its folder as `mkdir -p` makes it, open to others.
+        fs::set_permissions(folder, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(error(), said("The folder of the account credential file must be yours and closed to everyone else: chmod 700"));
+        fs::set_permissions(folder, fs::Permissions::from_mode(0o700)).unwrap();
+        // The file open to others.
+        fs::set_permissions(&own, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(error(), said("The account credential file must be a regular file of yours, closed to everyone else (chmod 600) and under 32 KiB"));
+        fs::set_permissions(&own, fs::Permissions::from_mode(0o600)).unwrap();
+        // Private: it is read.
+        assert!(AccountSession::from_default_files(env).is_ok());
+
+        // A link in its place is not followed.
+        let real = folder.join("real-cookie.txt");
+        fs::rename(&own, &real).unwrap();
+        std::os::unix::fs::symlink(&real, &own).unwrap();
+        let linked = error();
+        assert_eq!(linked, said("The account credential file does not exist or cannot be opened"));
+        assert!(!linked.contains("Check the path given") && !linked.contains("synthetic-default-cookie"), "{linked}");
+        // A named file keeps its own words.
+        assert_eq!(
+            AccountSession::from_private_file(&own).unwrap_err().to_string(),
+            "The account credential file does not exist or cannot be opened. Check the path given with --credential-file"
+        );
         fs::remove_dir_all(home).unwrap();
     }
 
