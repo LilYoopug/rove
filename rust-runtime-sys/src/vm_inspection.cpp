@@ -12,6 +12,7 @@
 #include "lfunc.h"
 #include "ltable.h"
 #include "ldo.h"
+#include "ldebug.h"
 #include <Luau/Bytecode.h>
 #include <cstring>
 #include <Luau/BytecodeUtils.h>
@@ -494,6 +495,46 @@ int rove_vm_getstack(lua_State* L) {
     return 1;
 }
 
+// The call a register of `frame` belongs to. From the function a frame is
+// calling upwards, its registers are the stack of that call: the function,
+// its arguments, and above them the frames it calls in turn (lgcdebug.cpp
+// attributes stack slots to frames the same way).
+static CallInfo* register_owner(lua_State* L, CallInfo* frame, StkId slot) {
+    CallInfo* owner = frame;
+    while (owner < L->ci && slot >= (owner + 1)->func)
+        ++owner;
+    return owner;
+}
+
+// A frame that uses its stack slots as it left them: a C function (a host
+// callback, pcall, table.sort ...) checks an argument once and then trusts
+// it, and finds its upvalues and continuation through its function slot; the
+// host's Luau glue stands in for C code (debug.info shows it as [C]).
+static bool host_frame(const CallInfo* ci) {
+    if (!isLua(ci) || (ci->flags & LUA_CALLINFO_NATIVE) || ci->p == nullptr)
+        return true;
+    return rove_host_source(ci->p->source);
+}
+
+// Whether `slot` already holds what writing `value` would leave there, as
+// debug.getstack reads it (a helper of the host reads as nil). Numbers and
+// vectors compare by their bits, so writing back NaN or -0 changes nothing.
+static bool reads_as(const TValue* slot, const TValue* value) {
+    if (hidden_helper(slot))
+        return ttisnil(value);
+    if (ttype(slot) != ttype(value))
+        return false;
+    if (ttisnumber(slot)) {
+        const double held = nvalue(slot), written = nvalue(value);
+        return std::memcmp(&held, &written, sizeof(held)) == 0;
+    }
+#if LUA_VECTOR_DOUBLE == 0
+    if (ttisvector(slot))
+        return std::memcmp(vvalue(slot), vvalue(value), sizeof(float) * LUA_VECTOR_SIZE) == 0;
+#endif
+    return luaO_rawequalObj(slot, value) != 0;
+}
+
 int rove_vm_setstack(lua_State* L) {
     CallInfo* frame = checked_stack_frame(L, 1);
     const int index = checked_index(L, 2, 1);
@@ -504,17 +545,33 @@ int rove_vm_setstack(lua_State* L) {
     }
 
     StkId slot = frame->base + (index - 1);
-    // From the function it is calling upwards, the frame's registers are the
-    // stack of that call. A helper closure of the host there reads as nil
-    // (push_register), so a script that writes back what it read would put
-    // nil in place of the host's error handler: such a slot is left as it is.
-    if (slot >= (frame + 1)->func && hidden_helper(slot))
+    const TValue* value = luaA_toobject(L, 3);
+    // What a register can take depends on the call it belongs to. A register
+    // of a script's Luau frame (this one, or one it is calling) takes any
+    // value: interpreted code checks a value's type where it uses it. So do
+    // the arguments of this call, which returns next. The function slot of a
+    // running call and the stack of a running C function do not: the VM and
+    // the host read them back unchecked, so another value there crashed the
+    // client (numbers a script wrote, from a metamethod CreatePath called,
+    // over the registers of the frame calling CreatePath).
+    CallInfo* owner = register_owner(L, frame, slot);
+    const bool writable =
+        owner == L->ci || (slot > owner->func && slot < owner->top && !host_frame(owner));
+    if (!writable) {
+        // Writing back what was read leaves the slot as it is, so a script
+        // that saves and restores a frame's registers still can.
+        if (reads_as(slot, value))
+            return 0;
+        luaL_error(L, slot == owner->func && !host_frame(owner)
+                ? "stack index holds a running function"
+                : "stack index belongs to a running C function");
         return 0;
+    }
 
     // Write the actual active register so ordinary VM reads observe the new
     // value; lua_setlocal only addresses slots with debug local metadata.
     luaC_threadbarrier(L);
-    setobj2s(L, slot, luaA_toobject(L, 3));
+    setobj2s(L, slot, value);
     return 0;
 }
 

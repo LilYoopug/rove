@@ -1042,3 +1042,272 @@ fn a_wrapped_call_that_fails_before_its_frame_exists_hides_no_later_frame() -> R
     assert_eq!(checked, 20);
     Ok(())
 }
+
+unsafe extern "C-unwind" {
+    fn rove_vm_getstack(state: *mut rove_runtime_sys::ffi::lua_State) -> std::ffi::c_int;
+    fn rove_vm_setstack(state: *mut rove_runtime_sys::ffi::lua_State) -> std::ffi::c_int;
+}
+
+/// A VM with debug.getstack / debug.setstack as the client installs them
+/// (rust-client raw_vm_debug.rs).
+fn lua_with_stack_functions() -> Result<Lua> {
+    let lua = Lua::new();
+    let debug: rove_runtime_sys::mlua::Table = lua.globals().get("debug")?;
+    let functions: [(&str, rove_runtime_sys::ffi::lua_CFunction); 2] =
+        [("getstack", rove_vm_getstack), ("setstack", rove_vm_setstack)];
+    for (name, function) in functions {
+        let function = unsafe {
+            lua.exec_raw::<rove_runtime_sys::mlua::Function>((), |state| {
+                rove_runtime_sys::ffi::lua_pushcfunction(state, function);
+            })?
+        };
+        debug.set(name, function)?;
+    }
+    Ok(lua)
+}
+
+#[test]
+fn setstack_writes_the_registers_scripts_use_it_for() -> Result<()> {
+    let lua = lua_with_stack_functions()?;
+    let results: String = lua
+        .load(
+            r#"
+            local results = {}
+            local function check(name, source, want)
+                local f = assert(loadstring(source))
+                local got = table.pack(pcall(f))
+                local shown = {}
+                for i = 2, got.n do shown[#shown + 1] = tostring(got[i]) end
+                local text = table.concat(shown, " ")
+                if not got[1] or text ~= want then
+                    results[#results + 1] = name .. ": got " .. text .. ", want " .. want
+                end
+            end
+            -- UNC's check.
+            check("UNC", [[
+                local function test()
+                    return "fail", debug.setstack(1, 1, "success")
+                end
+                return test()
+            ]], "success")
+            -- Two of the sUNC documentation's examples.
+            check("the function about to be called", [[
+                return error(debug.setstack(1, 1, function()
+                    return function() return "Replaced" end
+                end))()
+            ]], "Replaced")
+            check("the caller's first local", [[
+                local OuterValue = 10
+                local function InnerFunction()
+                    OuterValue += 9
+                    debug.setstack(2, 1, 100)
+                end
+                InnerFunction()
+                return OuterValue
+            ]], "100")
+            -- A script's own registers take a value of any type. (A local the
+            -- source never assigns is a constant to the compiler, which may
+            -- keep it out of the registers: these are assigned.)
+            check("any type over any type", [[
+                local value = 0
+                value += 1
+                local function set(v) debug.setstack(2, 1, v) end
+                set("text") local first = value
+                set(nil) local second = value
+                set(print) local third = value
+                return first, second, third == print
+            ]], "text nil true")
+            check("a temporary register", [[
+                local holder = (function(a, b, c, d, e, f, g, h) return a end)(1, 2, 3, 4, 5, 6, 7, 8)
+                local marker = {}
+                debug.setstack(1, 8, marker)
+                local one = debug.getstack(1, 8) == marker
+                local all = debug.getstack(1)[8] == marker
+                return holder, one, all
+            ]], "1 true true")
+            -- The arguments of a call being made are registers of the caller too:
+            -- here the parameter of the running function `middle`.
+            check("a register of the frame being called", [[
+                local function inner() debug.setstack(3, 3, "changed") end
+                local function middle(x) inner() return x end
+                local function outer() local a = tostring(1) return middle("argument") end
+                return outer()
+            ]], "changed")
+            check("out of range", [[
+                return (pcall(function() debug.setstack(1, 100000, 1) end)),
+                    (pcall(function() debug.setstack(1000, 1, 1) end)),
+                    (pcall(debug.setstack, 1, 1, 1))
+            ]], "false false false")
+            return table.concat(results, "\n")
+        "#,
+        )
+        .eval()?;
+    assert_eq!(results, "");
+    Ok(())
+}
+
+#[test]
+fn setstack_leaves_what_running_calls_depend_on_and_raises_an_error() -> Result<()> {
+    // From the function a frame is calling upwards, its registers are the stack
+    // of that call. The function slot of a running call and the stack of a
+    // running C function are read back unchecked (by the VM when the call
+    // returns or calls again, by the C function for its arguments), so a
+    // different value there crashed the client: setstack refuses it with an
+    // error. Each attempt below puts back what it changed straight away, so a
+    // VM that accepts one fails the test instead of crashing it.
+    let lua = lua_with_stack_functions()?;
+    let host_call = lua.create_function(|_, callback: rove_runtime_sys::mlua::Function| {
+        // Two calls back into the script: the second goes through the slots
+        // the first one tried to change.
+        let first: rove_runtime_sys::mlua::Value = callback.call(1)?;
+        let second: rove_runtime_sys::mlua::Value = callback.call(2)?;
+        Ok((first, second))
+    })?;
+    lua.globals().set("host_call", host_call)?;
+    let report: String = lua
+        .load(
+            r#"
+            local getstack, setstack, info = debug.getstack, debug.setstack, debug.info
+            local failures = {}
+            local function expect(condition, message)
+                if not condition then failures[#failures + 1] = message end
+            end
+            -- The level of the frame running `f`, seen from the caller.
+            local function level_of(f)
+                for level = 2, 40 do
+                    if info(level + 1, "f") == f then return level end
+                end
+            end
+            -- How many registers the frame at `level` has, seen from the caller.
+            local function register_count(level)
+                local count = 0
+                while pcall(getstack, level + 2, count + 1) do count += 1 end
+                return count
+            end
+            -- The first register of the frame at `level` holding `value`.
+            local function register_of(level, value)
+                for index = 1, register_count(level + 1) do
+                    if rawequal(getstack(level + 1, index), value) then return index end
+                end
+            end
+            -- setstack(level, index, value) through pcall; whatever it changed is
+            -- put back before anything can use it. Returns whether it was taken.
+            local function attempt(level, index, value)
+                local before = getstack(level + 1, index)
+                local ok, err = pcall(setstack, level + 2, index, value)
+                local now = getstack(level + 1, index)
+                if not rawequal(now, before) then setstack(level + 1, index, before) end
+                return ok, tostring(err)
+            end
+            -- Every frame of the stack is still whole: debug.info reads each function.
+            local function walk()
+                local frames = 0
+                for level = 1, 40 do
+                    local f = info(level, "f")
+                    if f == nil then break end
+                    expect(type(f) == "function", "frame " .. level .. " is not a function")
+                    frames += 1
+                end
+                return frames
+            end
+
+            -- A Luau frame calling a Luau function: the function slot of that call.
+            local function inner()
+                local level = level_of(outer_lua)
+                local slot = register_of(level, middle_lua)
+                expect(slot ~= nil, "no register of outer_lua holds the running middle_lua")
+                local ok, err = attempt(level, slot, 12345)
+                expect(not ok and err:find("stack index holds a running function", 1, true),
+                    "a number over a running Luau function's slot: " .. tostring(ok) .. " " .. err)
+                ok, err = attempt(level, slot, function() end)
+                expect(not ok, "another function over a running Luau function's slot was taken")
+                expect(rawequal(getstack(level, slot), middle_lua), "the running function's slot changed")
+                -- Writing back what is there changes nothing and is no error.
+                setstack(level, slot, middle_lua)
+                expect(walk() >= 4, "the stack walk stopped early")
+                return "inner"
+            end
+            function middle_lua() local result = inner() return result end
+            function outer_lua() local kept = "kept" return middle_lua(), kept end
+            local lua_result, lua_kept = outer_lua()
+            expect(lua_result == "inner" and lua_kept == "kept", "the Luau calls returned " .. tostring(lua_result))
+
+            -- A Luau frame calling a host (Rust) function that calls back into the script.
+            local calls = 0
+            local function host_outer()
+                local kept, changed = tostring("kept"), tostring("before")
+                local first, second = host_call(function(n)
+                    calls += 1
+                    if n ~= 1 then return "second" end
+                    local level = level_of(host_outer)
+                    local own = register_of(level, "before")
+                    setstack(level, own, "after")
+                    local slot = register_of(level, host_call)
+                    expect(slot ~= nil, "no register of host_outer holds the running host_call")
+                    -- The host function's slot and the arguments above it: none
+                    -- takes another value, of the same type or not.
+                    local ok, err = attempt(level, slot, 12345)
+                    expect(not ok and err:find("stack index belongs to a running C function", 1, true),
+                        "a number over a running host function's slot: " .. tostring(ok) .. " " .. err)
+                    ok = attempt(level, slot, print)
+                    expect(not ok, "another C function over a running host function's slot was taken")
+                    for index = slot + 1, math.min(slot + 2, register_count(level)) do
+                        ok, err = attempt(level, index, 12345)
+                        expect(not ok and err:find("running C function", 1, true),
+                            "a number over register " .. index .. " of the host call: " .. tostring(ok) .. " " .. err)
+                    end
+                    -- Writing back what was read is fine, at every level.
+                    local written = 0
+                    for level = 1, 40 do
+                        local source = info(level, "s")
+                        if source == nil then break end
+                        if source ~= "[C]" then
+                            for index = 1, register_count(level) do
+                                setstack(level, index, getstack(level, index))
+                                written += 1
+                            end
+                        end
+                    end
+                    expect(written > 10, "wrote back only " .. written .. " registers")
+                    expect(walk() >= 4, "the stack walk stopped early")
+                    return "first"
+                end)
+                return kept, changed, first, second
+            end
+            local kept, changed, first, second = host_outer()
+            expect(kept == "kept" and changed == "after", "host_outer's locals: " .. kept .. " " .. changed)
+            expect(first == "first" and second == "second" and calls == 2, "the host call returned " ..
+                tostring(first) .. " " .. tostring(second))
+
+            -- A C function of the VM's (table.sort) calling a script's comparator:
+            -- its function slot and its arguments (the list, the comparator).
+            local function sorter()
+                local list = { 3, 1, 2 }
+                local checked = false
+                local function comparator(a, b)
+                    if not checked then
+                        checked = true
+                        local level = level_of(sorter)
+                        local slot = register_of(level, table.sort)
+                        expect(slot ~= nil, "no register of sorter holds the running table.sort")
+                        for index = slot, slot + 2 do
+                            local ok, err = attempt(level, index, 12345)
+                            expect(not ok and err:find("running C function", 1, true),
+                                "a number over register " .. index .. " of table.sort: " .. tostring(ok) .. " " .. err)
+                        end
+                    end
+                    return a < b
+                end
+                table.sort(list, comparator)
+                return table.concat(list, ",")
+            end
+            expect(sorter() == "1,2,3", "table.sort did not sort")
+            return table.concat(failures, "\n")
+        "#,
+        )
+        .eval()?;
+    assert_eq!(report, "");
+    // The VM goes on working.
+    assert_eq!(lua.load("return 6 * 7").eval::<i64>()?, 42);
+    Ok(())
+}
