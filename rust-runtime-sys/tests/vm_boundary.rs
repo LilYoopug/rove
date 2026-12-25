@@ -798,3 +798,120 @@ fn newlclosure_wraps_c_and_lua_functions_and_preserves_proto_upvalue_yields_and_
     assert!(ok);
     Ok(())
 }
+
+#[test]
+fn named_c_wraps_and_newlclosure_stubs_keep_the_stack_walk_yields_errors_and_call_limits() -> Result<()> {
+    // newcclosure(C function, name) runs through call_wrapped, which marks
+    // "the next frame" hidden from the level walk; that frame is the wrapped
+    // C function's own and nothing after it. Yields and errors pass through,
+    // and deep chains end in Luau's own errors.
+    let lua = Lua::new();
+    unsafe {
+        lua.exec_raw::<()>((), |state| {
+            rove_vm_closures_install(state);
+        })?;
+    }
+    let ok: bool = lua
+        .load(
+            r#"
+            -- A named wrap of a C function is a new path through call_wrapped, which
+            -- marks "the next frame" hidden from the level walk. That frame is the
+            -- wrapped C function's own, and nothing after it.
+            local sort, info = table.sort, debug.info
+            local function comparator_sees_itself()
+                local seen
+                local function cmp(a, b) seen = info(1, "f"); return a < b end
+                sort({ 2, 1 }, cmp)
+                return seen == cmp
+            end
+            local wts = newcclosure(tostring, "wts")
+            for i = 1, 20 do
+                assert(wts(i) == tostring(i))
+                -- A comparator is called through the C API, where a leftover mark would land.
+                assert(comparator_sees_itself(), "a later frame was hidden after a named C wrap call")
+            end
+
+            -- A callback the wrapped C function calls is visible; the frame between it
+            -- and the script is the named wrapper (pcall's own frame is the hidden one).
+            local wpc = newcclosure(pcall, "wpc")
+            local function callback()
+                return info(1, "f"), info(2, "n"), info(3, "f")
+            end
+            local function caller()
+                local ok, self, wrapper_name, above = wpc(callback)
+                return ok, self, wrapper_name, above
+            end
+            local ok, self, wrapper_name, above = caller()
+            assert(ok and self == callback and wrapper_name == "wpc" and above == caller)
+            assert(comparator_sees_itself())
+
+            -- Yields pass through a named C wrap in both directions, with nils.
+            local wy = newcclosure(coroutine.yield, "wy")
+            local co = coroutine.create(function()
+                local a, b = wy("out", nil, 3)
+                return a, b, "done"
+            end)
+            local r1 = table.pack(coroutine.resume(co))
+            assert(r1.n == 4 and r1[1] and r1[2] == "out" and r1[3] == nil and r1[4] == 3)
+            local r2 = table.pack(coroutine.resume(co, "in", nil))
+            assert(r2.n == 4 and r2[1] and r2[2] == "in" and r2[3] == nil and r2[4] == "done")
+            assert(coroutine.status(co) == "dead")
+
+            -- Errors keep their value through named C wraps, tables included.
+            local werr = newcclosure(error, "werr")
+            local eok, emsg = pcall(werr, "boom", 0)
+            assert(not eok and emsg == "boom")
+            local marker = {}
+            local tok, tval = wpc(werr, marker)
+            assert(not tok and tval == marker)
+
+            -- A chain of named C wraps works below the C-call limit, and above it
+            -- fails with Luau's own error instead of running off the C stack. The
+            -- same chain yields 500 times without using up C-call depth.
+            local chain, ychain = tostring, coroutine.yield
+            for i = 1, 150 do
+                chain = newcclosure(chain, "c" .. i)
+                ychain = newcclosure(ychain, "y" .. i)
+            end
+            assert(chain(42) == "42")
+            local gen = coroutine.wrap(function()
+                local n = 0
+                while true do n += ychain(n) end
+            end)
+            assert(gen() == 0)
+            local last
+            for i = 1, 500 do last = gen(1) end
+            assert(last == 500 and chain(7) == "7")
+            local deep = tostring
+            for i = 1, 1000 do deep = newcclosure(deep, "d") end
+            local dok, derr = pcall(deep, 1)
+            assert(not dok and tostring(derr):find("C stack overflow", 1, true), tostring(derr))
+            assert(chain(8) == "8")
+
+            -- hookfunction, restorefunction and clonefunction treat a named C wrap
+            -- like any C closure, and the wrap follows a later hook of its target.
+            local hooked_wrap = newcclosure(tostring, "hw")
+            local previous = hookfunction(hooked_wrap, function(v) return "hooked:" .. tostring(v) end)
+            assert(hooked_wrap(1) == "hooked:1" and previous(1) == "1")
+            restorefunction(hooked_wrap)
+            assert(hooked_wrap(2) == "2" and info(hooked_wrap, "n") == "hw")
+            local copy = clonefunction(hooked_wrap)
+            assert(copy ~= hooked_wrap and copy(3) == "3" and info(copy, "n") == "hw")
+            assert(isnewcclosure(copy) and isexecutorclosure(copy))
+            assert(not isexecutorclosure(tostring) and not isnewcclosure(tostring) and info(tostring, "n") == "tostring")
+
+            -- newlclosure stubs: deep recursion ends in Luau's stack overflow error.
+            local stub
+            local function count(n) if n == 0 then return 0 end return 1 + stub(n - 1) end
+            stub = newlclosure(count)
+            assert(stub(5000) == 5000)
+            local sok, serr = pcall(stub, 10000000)
+            assert(not sok and tostring(serr):find("stack overflow", 1, true), tostring(serr))
+            assert(stub(100) == 100)
+            return true
+        "#,
+        )
+        .eval()?;
+    assert!(ok);
+    Ok(())
+}
