@@ -204,7 +204,9 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     globals.set("checkclosure", is_executor_closure.clone())?;
     globals.set("isourclosure", is_executor_closure)?;
 
-    let get_upvalue = lua.create_function(|lua, (function, index): (Function, i32)| {
+    let get_upvalue = lua.create_function(|lua, (target, index): (Value, i32)| {
+        // A function or a live stack level, like getupvalues and setupvalue.
+        let function = resolve_function_or_level(lua, target)?;
         // An engine (C) function's upvalues are Rove's own callback state, not
         // script values: never hand them out (or let them be replaced, which
         // crashes the next call), like debug.getupvalue.

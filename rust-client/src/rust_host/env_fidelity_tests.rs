@@ -1190,6 +1190,9 @@ fn debug_getupvalues_and_setupvalue_accept_live_stack_levels_and_reject_c_frames
                         local before = debug.getupvalues(3)
                         assert(before[1] == "initial" and before[2] == 10, "level 3 getupvalues mismatch")
                         assert(getupvalues(3)[1] == "initial")
+                        -- The singular global takes a stack level too.
+                        assert(getupvalue(3, 1) == "initial" and getupval(3, 2) == 10)
+                        assert(getupvalue(1, 1) == "inner")
                         assert(debug.setupvalue(3, 1, "updated") == true)
                         assert(setupvalue(3, 2, 42) == true)
                         -- Level 1 is nested itself, which captures inner_tag from run_inner.
@@ -1214,6 +1217,9 @@ fn debug_getupvalues_and_setupvalue_accept_live_stack_levels_and_reject_c_frames
         assert(not pcall(debug.getupvalues, 1))
         assert(not pcall(debug.setupvalue, 1, 1, 1))
         assert(not pcall(debug.getupvalues, print))
+        assert(not pcall(getupvalue, 0, 1) and not pcall(getupvalue, print, 1))
+        assert(not pcall(function() return getupvalue(9999, 1) end))
+        assert(not pcall(function() return getupvalue("bad", 1) end))
         assert(not pcall(debug.setupvalue, print, 1, 1))
 
         -- Out-of-range, negative, fractional, and non-integer levels and invalid upvalue slots error cleanly.
