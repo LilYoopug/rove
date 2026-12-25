@@ -1550,4 +1550,75 @@ fn setstack_ends_a_frame_whose_stack_could_not_grow_at_the_end_of_the_stack() {
         // frame's top would be.
         assert!(highest >= 1 && highest < registers, "{report}");
     }
+
+/// Runs `f` on a new thread with a native stack of `stack` bytes. A native
+/// stack overflow aborts the test binary.
+fn on_stack<T: Send + 'static>(stack: usize, f: impl FnOnce() -> T + Send + 'static) -> T {
+    std::thread::Builder::new()
+        .stack_size(stack)
+        .spawn(f)
+        .expect("test thread")
+        .join()
+        .expect("test thread result")
+}
+
+/// `spawn(f)`: resumes a new thread running `f` at once, as the task
+/// scheduler's task.spawn does (mlua's resume goes through
+/// rove_resume_scheduled), and returns the resume's error, if any.
+fn lua_with_spawn() -> Lua {
+    let lua = Lua::new();
+    let spawn = lua
+        .create_function(|lua, f: rove_runtime_sys::mlua::Function| {
+            let thread = lua.create_thread(f)?;
+            Ok(thread.resume::<()>(()).err().map(|error| error.to_string()))
+        })
+        .unwrap();
+    lua.globals().set("spawn", spawn).unwrap();
+    lua
+}
+
+#[test]
+fn the_native_stack_guard_ends_host_resume_recursion_before_the_stack_runs_out() {
+    // 200 nested host resumes are allowed; on a stack too small for them the
+    // innermost one that would leave too little stack fails instead.
+    let (depth, failure) = on_stack(256 * 1024, || {
+        lua_with_spawn()
+            .load(
+                r#"
+                local depth, failure = 0, nil
+                local function f()
+                    depth += 1
+                    local e = spawn(f)
+                    if e and not failure then failure = e end
+                end
+                f()
+                return depth, failure
+                "#,
+            )
+            .eval::<(i64, Option<String>)>()
+            .unwrap()
+    });
+    assert!(depth < 201, "{depth}: the scheduler's own nesting limit ended it");
+    assert!(failure.as_deref().is_some_and(|e| e.contains("C stack overflow")), "{failure:?}");
+}
+
+#[test]
+fn the_native_stack_guard_ends_c_call_recursion_before_the_stack_runs_out() {
+    // string.gsub calling back into Lua: one native level per C call, under
+    // the C-call limit.
+    let (depth, ok, message) = on_stack(160 * 1024, || {
+        Lua::new()
+            .load(
+                r#"
+                local depth = 0
+                local function g() depth += 1 return (string.gsub("a", "a", g)) end
+                local ok, e = pcall(g)
+                return depth, ok, tostring(e)
+                "#,
+            )
+            .eval::<(i64, bool, String)>()
+            .unwrap()
+    });
+    assert!(!ok && message.contains("C stack overflow"), "{message}");
+    assert!(depth < 190, "{depth}: the C-call limit ended it");
 }

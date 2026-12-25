@@ -20,6 +20,10 @@
 #endif
 
 #include <string.h>
+#include <stdint.h>
+#if defined(_MSC_VER) && !defined(__clang__)
+#include <intrin.h> // Rove: _AddressOfReturnAddress, for the native stack guard
+#endif
 
 LUAU_FASTFLAG(LuauFastpcall)
 LUAU_FASTFLAGVARIABLE(LuauPcallErrorContinuationReentry)
@@ -541,6 +545,84 @@ extern "C" lua_State* rove_host_thread(lua_State* L)
     return L->global->roveHostThread;
 }
 
+// Rove: the native stack. Luau bounds how deep the native stack gets with the
+// C-call count alone, which lua_resume carries from the resuming thread.
+// Rove's task scheduler starts a resumed thread on a fresh count, also when a
+// script resumes it synchronously (task.spawn, an event it fires, require), and
+// its host functions stand in for leaf natives at the C-call limit, so the
+// count does not bound the native stack. Every native entry into the VM also
+// reads the real stack and fails with "C stack overflow", like the C-call
+// limit, when too little is left below it: a resume (which can start a fresh
+// count) when less than a reserve is left (256 KB, a quarter of a smaller
+// stack but never under 128 KB), a call from C only past half of it, so the
+// error handling and host code that run after a refused resume can still call
+// into the VM.
+extern "C" int rove_thread_stack_bounds(uintptr_t* low, uintptr_t* high); // native_stack.cpp
+
+#define ROVE_CSTACK_RESERVE (256 * 1024)
+// The least reserve, on a small stack: the bottom of a stack's range is not
+// all usable (on every thread Rust starts, Windows keeps 20 KB there and a
+// guard page for the stack overflow handler), and the error a refused call
+// throws is dispatched below the call.
+#define ROVE_CSTACK_RESERVE_MIN (128 * 1024)
+
+// The lowest stack addresses a resume and a call may start at on this thread:
+// UINTPTR_MAX until the thread's stack has been read, 0 when it cannot be.
+static thread_local uintptr_t rove_cstack_resume_floor = UINTPTR_MAX;
+static thread_local uintptr_t rove_cstack_call_floor = UINTPTR_MAX;
+static thread_local uintptr_t rove_cstack_low = 0;
+
+#if defined(_MSC_VER) && !defined(__clang__)
+#define ROVE_STACK_ADDRESS() uintptr_t(_AddressOfReturnAddress())
+#else
+#define ROVE_STACK_ADDRESS() uintptr_t(__builtin_frame_address(0))
+#endif
+
+static LUAU_NOINLINE bool rove_cstack_exhausted_slow(uintptr_t sp, bool resume)
+{
+    if (rove_cstack_resume_floor == UINTPTR_MAX)
+    {
+        uintptr_t low = 0, high = 0;
+        if (rove_thread_stack_bounds(&low, &high) && sp > low && sp <= high)
+        {
+            uintptr_t reserve = (high - low) / 4;
+            if (reserve < ROVE_CSTACK_RESERVE_MIN)
+                reserve = ROVE_CSTACK_RESERVE_MIN;
+            else if (reserve > ROVE_CSTACK_RESERVE)
+                reserve = ROVE_CSTACK_RESERVE;
+            rove_cstack_low = low;
+            rove_cstack_resume_floor = low + reserve;
+            rove_cstack_call_floor = low + reserve / 2;
+        }
+        else
+        {
+            rove_cstack_low = 0;
+            rove_cstack_resume_floor = 0;
+            rove_cstack_call_floor = 0;
+        }
+    }
+    // Below the floor of this thread's own stack (code running on a stack of
+    // its own elsewhere is not measured).
+    return sp < (resume ? rove_cstack_resume_floor : rove_cstack_call_floor) && sp >= rove_cstack_low;
+}
+
+static LUAU_FORCEINLINE bool rove_cstack_call_exhausted()
+{
+    const uintptr_t sp = ROVE_STACK_ADDRESS();
+    return LUAU_UNLIKELY(sp < rove_cstack_call_floor) && rove_cstack_exhausted_slow(sp, false);
+}
+
+static LUAU_FORCEINLINE bool rove_cstack_resume_exhausted()
+{
+    const uintptr_t sp = ROVE_STACK_ADDRESS();
+    return LUAU_UNLIKELY(sp < rove_cstack_resume_floor) && rove_cstack_exhausted_slow(sp, true);
+}
+
+static LUAU_NOINLINE void rove_cstack_overflow(lua_State* L)
+{
+    luaG_runerror(L, "C stack overflow");
+}
+
 CallInfo* luaD_growCI(lua_State* L)
 {
     // allow extra stack space to handle stack overflow in xpcall
@@ -624,6 +706,8 @@ bool luaD_performcally(lua_State* L, StkId func, int nresults)
         rove_cstack_callee = func;
         luaD_checkCstack(L);
     }
+    if (rove_cstack_call_exhausted())
+        rove_cstack_overflow(L);
 
     L->baseCcalls++; // Allow yielding across this C call
 
@@ -677,6 +761,8 @@ void luaD_callint(lua_State* L, StkId func, int nresults, bool preparereentry)
         rove_cstack_callee = func;
         luaD_checkCstack(L);
     }
+    if (rove_cstack_call_exhausted())
+        rove_cstack_overflow(L);
 
     // when called from a yieldable C function, maintain yieldable invariant (baseCcalls <= nCcalls)
     bool fromyieldableccall = false;
@@ -737,6 +823,8 @@ void luaD_callny(lua_State* L, StkId func, int nresults)
         rove_cstack_callee = func;
         luaD_checkCstack(L);
     }
+    if (rove_cstack_call_exhausted())
+        rove_cstack_overflow(L);
 
     LUAU_ASSERT(L->nCcalls > L->baseCcalls);
 
@@ -1115,7 +1203,7 @@ static int resume_start(lua_State* L, lua_State* from, int nargs)
         return resume_error(L, "cannot resume non-suspended coroutine", nargs);
 
     L->nCcalls = from ? from->nCcalls : 0;
-    if (L->nCcalls >= LUAI_MAXCCALLS)
+    if (L->nCcalls >= LUAI_MAXCCALLS || rove_cstack_resume_exhausted())
         return resume_error(L, "C stack overflow", nargs);
 
     L->baseCcalls = ++L->nCcalls;
