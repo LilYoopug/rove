@@ -1754,6 +1754,33 @@ fn game_and_workspace_are_plain_entries_of_a_game_scripts_globals() {
     assert!(plain);
 }
 
+// getgenv() writes through to the VM's own globals, where the engine table
+// finds `game` and `workspace`. On Roblox an executor's getgenv().game = x
+// changes the executor's environment only: a game script whose environment
+// is made afterwards still reads the DataModel and the Workspace, and so do
+// the ones made before (the engine table is shared), also after the executor
+// has put the real ones back.
+#[test]
+fn an_executor_write_to_getgenv_game_does_not_reach_game_scripts() {
+    let (lua, _world, _sched) = capped_session();
+    let before = script_environment(&lua, Value::Nil).unwrap();
+    lua.load(r#"getgenv().__real = {game, workspace} getgenv().game = "FAKE" getgenv().workspace = {}"#).exec().unwrap();
+    let after = script_environment(&lua, Value::Nil).unwrap();
+    let read = lua
+        .load(r#"local env = ... return typeof(env.game) .. " " .. typeof(env.workspace) .. " " .. tostring(env.game and env.game.ClassName)"#)
+        .into_function()
+        .unwrap();
+    for env in [&before, &after] {
+        assert_eq!(read.call::<String>(env.clone()).unwrap(), "Instance Instance DataModel");
+    }
+    // The executor itself reads what it wrote.
+    let own: String = lua.load(r#"return typeof(getgenv().game) .. " " .. typeof(getgenv().workspace)"#).eval().unwrap();
+    assert_eq!(own, "string table");
+    lua.load(r#"getgenv().game, getgenv().workspace = getgenv().__real[1], getgenv().__real[2]"#).exec().unwrap();
+    let later = script_environment(&lua, Value::Nil).unwrap();
+    assert_eq!(read.call::<String>(later).unwrap(), "Instance Instance DataModel");
+}
+
 // Checked on a Roblox server (edge.lua, 4 Dec): at the C-call limit a global
 // read, GetService and Instance.new still run; a metamethod the script wrote
 // itself costs the level and fails there. A global the engine table answers

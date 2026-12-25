@@ -462,9 +462,12 @@ fn script_environment(lua: &Lua, instance: Value) -> Result<Table> {
     // They can arrive after the engine table was made (its __index finds them
     // until then); once there, a script reads them without a metamethod call,
     // which matters at the C-call limit (Luraph calls game:GetService there).
+    // Only the host's Instances are copied: getgenv() writes through to these
+    // globals, and on Roblox an executor's getgenv().game = x never reaches a
+    // game script (the engine table is shared by every game script).
     for name in ["game", "workspace"] {
         let live = lua.globals().raw_get::<Value>(name)?;
-        if !live.is_nil() && engine.raw_get::<Value>(name)?.to_pointer() != live.to_pointer() {
+        if world::instance_id(&live).is_some() && engine.raw_get::<Value>(name)?.to_pointer() != live.to_pointer() {
             let readonly = engine.is_readonly();
             engine.set_readonly(false);
             engine.raw_set(name, live)?;
