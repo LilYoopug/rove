@@ -459,3 +459,51 @@ fn value_constructor_front_ends_give_what_the_constructors_they_wrap_give() {
     .exec()
     .unwrap();
 }
+
+#[test]
+fn an_enum_property_read_finds_the_item_made_before() {
+    use super::enums::made_enum_item;
+    let (lua, ctx) = setup();
+    let decode = |tag: serde_json::Value| super::world::value_from_json(&lua, &ctx, &json!({ "$enum": tag }));
+    let item = |source: &str| lua.load(source).eval::<Value>().unwrap();
+    let same = |made: Option<mlua::AnyUserData>, expected: &Value| made.is_some_and(|made| &Value::UserData(made) == expected);
+
+    // The item a script made is found by type, name and value, and only then.
+    let plastic = item("return Enum.Material.Plastic");
+    assert!(same(made_enum_item(&lua, "Material", "Plastic", 256).unwrap(), &plastic));
+    assert!(made_enum_item(&lua, "Material", "Plastic", 257).unwrap().is_none());
+    assert!(made_enum_item(&lua, "Material", "NoSuchItem", 256).unwrap().is_none());
+    assert!(made_enum_item(&lua, "NoSuchEnum", "Plastic", 256).unwrap().is_none());
+    assert!(made_enum_item(&lua, "PartType", "Plastic", 256).unwrap().is_none());
+
+    // A received enum value decodes to that same userdata; a tag whose value
+    // disagrees with its name is refused as before.
+    assert_eq!(decode(json!({"type":"Material","name":"Plastic","value":256})).unwrap(), plastic);
+    assert!(decode(json!({"type":"Material","name":"Plastic","value":257})).is_err());
+    assert!(decode(json!({"type":"Material","name":"NoSuchItem","value":256})).is_err());
+    // An item made by the decode itself is the one found from then on, and
+    // the one a script gets by name.
+    let neon = decode(json!({"type":"Material","name":"Neon","value":288})).unwrap();
+    assert!(same(made_enum_item(&lua, "Material", "Neon", 288).unwrap(), &neon));
+    assert_eq!(decode(json!({"type":"Material","name":"Neon","value":288})).unwrap(), neon);
+    assert_eq!(item("return Enum.Material.Neon"), neon);
+    // By value alone (no name in the tag) the ordinary lookup answers.
+    assert_eq!(decode(json!({"type":"Material","value":288})).unwrap(), neon);
+
+    lua.load(r#"
+        local part = Instance.new("Part")
+        part.Parent = workspace
+        local first = part.Material
+        assert(typeof(first) == "EnumItem" and rawequal(first, Enum.Material.Plastic), tostring(first))
+        for _ = 1, 3 do
+            assert(rawequal(part.Material, first))
+        end
+        part.Material = Enum.Material.Neon
+        assert(rawequal(part.Material, Enum.Material.Neon) and part.Material.Name == "Neon" and part.Material.Value == 288)
+        assert(rawequal(part.Shape, Enum.PartType.Block) and rawequal(part.Shape, part.Shape))
+        assert(tostring(part.Shape) == "Enum.PartType.Block" and part.Shape.EnumType == Enum.PartType)
+        assert(rawequal(workspace.Floor.Material, Enum.Material.Plastic))
+    "#)
+    .exec()
+    .unwrap();
+}
