@@ -452,6 +452,16 @@ pub(crate) fn step(
     // Keep accounting actual execution time in the returned report.
     observe(lua, "prepare", stage);
     let stage = Instant::now();
+    // The threads that wait in the legacy wait(), spawn() and delay() and are
+    // due resume first, at a resumption point of their own: Roblox lists
+    // "legacy waiting script resumption" after the render step and before
+    // PreAnimation ("Deferred engine events"), where the task library's
+    // threads resume after PostSimulation. What they leave unfinished runs
+    // with the other queued work further down.
+    let legacy = scheduler::step_legacy_waits(lua, scheduler, Instant::now(), budget / 2);
+    let budget = budget.saturating_sub(legacy.execution_time.min(budget / 2));
+    observe(lua, "legacy_waits", stage);
+    let stage = Instant::now();
     // Frame signal batches (RenderStepped, Stepped, Heartbeat) are where game
     // scripts do their per-frame work; give each phase half the slice so a
     // large connection count finishes instead of aborting mid-callback.
@@ -511,8 +521,9 @@ pub(crate) fn step(
     spent += post_simulation.execution_time;
     observe(lua, "post_simulation", stage);
     let stage = Instant::now();
-    // The waiting threads that are due, with what earlier steps left queued.
-    let mut result = scheduler::step(lua, scheduler, Instant::now(), tail.saturating_sub(spent));
+    // The task library's waiting threads that are due, with what earlier
+    // steps left queued.
+    let mut result = scheduler::step_delayed(lua, scheduler, Instant::now(), tail.saturating_sub(spent));
     spent += result.execution_time;
     observe(lua, "ordinary_tasks", stage);
     let stage = Instant::now();
@@ -531,7 +542,7 @@ pub(crate) fn step(
     })?;
     observe(lua, "post_signals", stage);
     let (heartbeat, render) = (heartbeat.get(), render.get());
-    for phase in [animation, simulation, post_simulation, heartbeat_step, render_step] {
+    for phase in [legacy, animation, simulation, post_simulation, heartbeat_step, render_step] {
         result.execution_time += phase.execution_time;
         result.resumed += phase.resumed;
         result.completed += phase.completed;
@@ -1230,5 +1241,43 @@ mod tests {
         let (drawn, failed): (i64, i64) = lua.load("return drawn, failed").eval().unwrap();
         assert_eq!(failed, 0, "a listener ran for the destroyed object");
         assert!(drawn >= 1, "the listener never ran while the object was there");
+    }
+
+    #[test]
+    fn legacy_waits_resume_before_pre_animation_and_the_task_librarys_after_post_simulation() {
+        // Roblox's resumption points ("Deferred engine events"): legacy
+        // waiting scripts (wait, spawn, delay) come after the render step and
+        // before PreAnimation; the task library's waiting scripts come after
+        // PostSimulation, before Heartbeat.
+        let (lua, ctx, scheduler) = frame_runtime(2);
+        lua.load(r#"
+            local run = game:GetService("RunService")
+            order = {}
+            local function note(name) return function() table.insert(order, name) end end
+            run.PreAnimation:Connect(note("preanimation"))
+            run.Stepped:Connect(note("stepped"))
+            run.PostSimulation:Connect(note("post"))
+            run.Heartbeat:Connect(note("heartbeat"))
+            spawn(note("legacy spawn"))
+            delay(0, note("legacy delay"))
+            task.spawn(function()
+                wait()
+                table.insert(order, "legacy wait")
+                task.defer(note("legacy defer"))
+            end)
+            -- A legacy wait inside a coroutine the script resumed itself.
+            coroutine.wrap(function() wait() table.insert(order, "legacy wait in a coroutine") end)()
+            task.delay(0.03, note("delayed"))
+            task.spawn(function() task.wait(0.03) table.insert(order, "waited") end)
+        "#).exec().unwrap();
+        // The legacy functions wait two 60 Hz frames at least.
+        std::thread::sleep(Duration::from_millis(45));
+        let report = step(&lua, &ctx, &scheduler, Instant::now(), 1. / 60., Duration::from_millis(100)).unwrap();
+        assert!(report.errors.is_empty(), "{report:?}");
+        assert_eq!(frame_order(&lua).join(" | "), [
+            "legacy spawn", "legacy delay", "legacy wait", "legacy wait in a coroutine", "legacy defer",
+            "preanimation", "stepped", "post", "delayed", "waited", "heartbeat",
+        ].join(" | "));
+        assert_eq!((report.ready, report.sleeping), (0, 0));
     }
 }

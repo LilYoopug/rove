@@ -291,6 +291,9 @@ pub struct Scheduler {
     waits: HashMap<usize, u64>,
     /// The ticket the last such wait got.
     next_wait: u64,
+    /// The thread that is about to sleep in the legacy `wait()` (it says so
+    /// right before it yields): that sleep is a legacy one (`Pending::legacy`).
+    legacy_wait: Option<usize>,
     marker: Option<Table>,
     preempt_marker: Option<Table>,
     errors: VecDeque<String>,
@@ -445,6 +448,42 @@ struct Pending {
     /// ticket: dropped when its turn comes unless the task is still in that
     /// wait. 0 for every other entry.
     wait: u64,
+    /// A sleep of the legacy `wait()`, `spawn()` or `delay()`. A frame
+    /// resumes these at a point of their own, before PreAnimation
+    /// (`step_legacy_waits`), not with the task library's threads.
+    legacy: bool,
+}
+
+/// Which sleepers that are due a step wakes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Waking {
+    All,
+    /// Only those of the task library (`task.wait`, `task.delay`): a frame's
+    /// "resume delayed threads".
+    Task,
+}
+
+/// Take the sleepers that are due at `now` and that `take` accepts out of
+/// `sleeping`. Also returns the earliest wake-up among those left.
+fn take_due(
+    sleeping: &mut Vec<Pending>,
+    now: Instant,
+    take: impl Fn(&Pending) -> bool,
+) -> (Vec<Pending>, Option<Instant>) {
+    let mut woken = Vec::new();
+    let mut next_wake: Option<Instant> = None;
+    let mut index = 0;
+    while index < sleeping.len() {
+        if sleeping[index].due.is_some_and(|due| due <= now) && take(&sleeping[index]) {
+            woken.push(sleeping.swap_remove(index));
+        } else {
+            if let Some(due) = sleeping[index].due {
+                next_wake = Some(next_wake.map_or(due, |cur| cur.min(due)));
+            }
+            index += 1;
+        }
+    }
+    (woken, next_wake)
 }
 
 enum Wake {
@@ -642,6 +681,34 @@ impl Scheduler {
         self.remove_task(key);
     }
 
+    /// Queue sleepers that were taken out as due (`take_due`), oldest first.
+    fn ready_sleepers(&mut self, mut woken: Vec<Pending>, now: Instant) {
+        woken.sort_unstable_by_key(|item| (item.due, item.sequence));
+        for mut item in woken {
+            if let Some(wake) = item.wake.take() {
+                match wake {
+                    Wake::Wait { started } => {
+                        let elapsed = now.saturating_duration_since(started).as_secs_f64();
+                        let mut wake_args = MultiValue::new();
+                        wake_args.push_back(Value::Number(elapsed));
+                        item.args = wake_args;
+                    }
+                    Wake::Delay => {}
+                }
+            }
+            self.set_diagnostic_state(thread_key(&item.thread), TaskStateKind::Ready);
+            // A sleeper becomes ready now, after tasks already in the queue:
+            // a timer's resumption, whoever queued the sleep.
+            item.sequence = self.next_sequence;
+            self.next_sequence = self.next_sequence.wrapping_add(1);
+            item.received = false;
+            item.stamp = None;
+            item.moves = 0;
+            item.legacy = false;
+            self.ready.push_back(item);
+        }
+    }
+
     /// Retire the records of the threads the VM freed while the scheduler
     /// was busy. Called before a record is made or read for a thread that
     /// may be new, so none finds a freed thread's record at its address.
@@ -823,6 +890,7 @@ impl Scheduler {
             stamp,
             moves: 0,
             wait: 0,
+            legacy: false,
         };
         self.next_sequence = self.next_sequence.wrapping_add(1);
         if let Some(due) = item.due {
@@ -2172,6 +2240,7 @@ fn install_mode(lua: &Lua, scheduler: &SchedulerRef, actor: bool) -> Result<()> 
         let policy = current_policy(lua);
         let key = thread_key(&thread);
         let mut state = scheduler.borrow_mut();
+        let legacy = state.legacy_wait.take() == Some(key);
         if state.tasks.contains_key(&key) {
             state.set_task_parked(key, false);
         }
@@ -2185,6 +2254,7 @@ fn install_mode(lua: &Lua, scheduler: &SchedulerRef, actor: bool) -> Result<()> 
         )?;
         if let Some(item) = state.sleeping.last_mut() {
             item.wake = Some(Wake::Wait { started });
+            item.legacy = legacy;
         }
         Ok(())
     })?;
@@ -2270,9 +2340,10 @@ fn install_mode(lua: &Lua, scheduler: &SchedulerRef, actor: bool) -> Result<()> 
     // runs 30 times a second, not 60 like task.wait().
     let legacy_wait_factory: Function = lua
         .load(
-            "return function(task_wait, clock, tonumber, min) return function(seconds)\n\
+            "return function(task_wait, clock, tonumber, min, legacy) return function(seconds)\n\
                 local s = tonumber(seconds)\n\
                 if not s or s ~= s or s < min then s = min end\n\
+                legacy()\n\
                 local elapsed = task_wait(s)\n\
                 return elapsed, clock()\n\
             end end",
@@ -2284,6 +2355,16 @@ fn install_mode(lua: &Lua, scheduler: &SchedulerRef, actor: bool) -> Result<()> 
         runtime_clock.clone(),
         lua.globals().get::<Function>("tonumber")?,
         LEGACY_MIN_WAIT,
+        // Roblox resumes a legacy wait at a point of its own in the frame
+        // (`step_legacy_waits`): the sleep this thread starts next is one.
+        lua.create_function(|lua, ()| {
+            if let Some(scheduler) = lua.app_data_ref::<SchedulerRef>() {
+                if let Ok(mut state) = scheduler.try_borrow_mut() {
+                    state.legacy_wait = Some(thread_key(&lua.current_thread()));
+                }
+            }
+            Ok(())
+        })?,
     ))?;
     lua.globals().set("wait", legacy_wait)?;
 
@@ -2311,6 +2392,7 @@ fn install_mode(lua: &Lua, scheduler: &SchedulerRef, actor: bool) -> Result<()> 
                 LEGACY_MIN_WAIT,
                 now + LEGACY_MIN_WAIT,
             ))?;
+            mark_legacy_sleeper(lua);
             Ok(())
         })?;
         let delay = task_delay.clone();
@@ -2330,6 +2412,7 @@ fn install_mode(lua: &Lua, scheduler: &SchedulerRef, actor: bool) -> Result<()> 
             let callback = legacy_callback(lua, args.next().unwrap_or(Value::Nil))?;
             let now = clock.call::<f64>(())?;
             delay.call::<MultiValue>((seconds, callback, seconds, now + seconds))?;
+            mark_legacy_sleeper(lua);
             Ok(())
         })?;
         lua.globals().set(spawn_name, spawn)?;
@@ -2862,9 +2945,45 @@ pub fn step_with_limits(
     now: Instant,
     budget: Duration,
 ) -> StepReport {
-    let report = step_with_limits_for(lua, scheduler, now, budget, None);
+    let report = step_with_limits_for(lua, scheduler, now, budget, None, Waking::All);
     super::signals::end_frame(lua);
     report
+}
+
+/// A frame's "resume delayed threads": `step`, but of the sleepers that are
+/// due only those of the task library wake (`task.wait`, `task.delay`). The
+/// legacy ones wait for the frame's `step_legacy_waits`.
+pub(crate) fn step_delayed(lua: &Lua, scheduler: &SchedulerRef, now: Instant, budget: Duration) -> StepReport {
+    let report = step_with_limits_for(lua, scheduler, now, budget, None, Waking::Task);
+    super::signals::end_frame(lua);
+    report
+}
+
+/// A frame's "legacy waiting script resumption": resume the threads that
+/// wait in the legacy `wait()`, `spawn()` and `delay()` and are due, as a
+/// resumption point of its own (what they defer runs before it ends). Other
+/// sleepers and the work already queued are left for their own step.
+pub(crate) fn step_legacy_waits(lua: &Lua, scheduler: &SchedulerRef, now: Instant, budget: Duration) -> StepReport {
+    let woken = {
+        let mut state = scheduler.borrow_mut();
+        state.settle_freed();
+        if state.next_wake_at.is_some_and(|earliest| earliest <= now) {
+            let (woken, next_wake) = take_due(&mut state.sleeping, now, |item| item.legacy);
+            state.next_wake_at = next_wake;
+            state.idle_deadline.reset();
+            woken
+        } else {
+            Vec::new()
+        }
+    };
+    if woken.is_empty() {
+        return StepReport { waiting: scheduler.borrow().waiting_count(), ..StepReport::default() };
+    }
+    step_phase(lua, scheduler, budget, || {
+        scheduler.borrow_mut().ready_sleepers(woken, now);
+        Ok(())
+    })
+    .unwrap_or_default()
 }
 
 fn step_specific_thread(
@@ -2874,7 +2993,7 @@ fn step_specific_thread(
     budget: Duration,
     thread: &Thread,
 ) -> StepReport {
-    step_with_limits_for(lua, scheduler, now, budget, Some(thread_key(thread)))
+    step_with_limits_for(lua, scheduler, now, budget, Some(thread_key(thread)), Waking::All)
 }
 
 /// Reinsert a preempted continuation ahead of tasks queued after it. VM
@@ -2898,6 +3017,7 @@ fn step_with_limits_for(
     now: Instant,
     budget: Duration,
     only_thread: Option<usize>,
+    waking: Waking,
 ) -> StepReport {
     let budget = budget.min(NONYIELDING_LIMIT);
     let mut report = StepReport::default();
@@ -2922,44 +3042,11 @@ fn step_with_limits_for(
             {
                 state.wake_scans = state.wake_scans.saturating_add(1);
             }
-            let mut ready_sleepers = Vec::new();
-            let mut next_wake: Option<Instant> = None;
-            let mut index = 0;
-            while index < state.sleeping.len() {
-                if state.sleeping[index].due.is_some_and(|due| due <= now) {
-                    ready_sleepers.push(state.sleeping.swap_remove(index));
-                } else {
-                    if let Some(due) = state.sleeping[index].due {
-                        next_wake = Some(next_wake.map_or(due, |cur| cur.min(due)));
-                    }
-                    index += 1;
-                }
-            }
+            let (woken, next_wake) =
+                take_due(&mut state.sleeping, now, |item| waking == Waking::All || !item.legacy);
             state.next_wake_at = next_wake;
             state.idle_deadline.reset();
-            ready_sleepers.sort_unstable_by_key(|item| (item.due, item.sequence));
-            for mut item in ready_sleepers {
-                if let Some(wake) = item.wake.take() {
-                    match wake {
-                        Wake::Wait { started } => {
-                            let elapsed = now.saturating_duration_since(started).as_secs_f64();
-                            let mut wake_args = MultiValue::new();
-                            wake_args.push_back(Value::Number(elapsed));
-                            item.args = wake_args;
-                        }
-                        Wake::Delay => {}
-                    }
-                }
-                state.set_diagnostic_state(thread_key(&item.thread), TaskStateKind::Ready);
-                // A sleeper becomes ready now, after tasks already in the queue:
-                // a timer's resumption, whoever queued the sleep.
-                item.sequence = state.next_sequence;
-                state.next_sequence = state.next_sequence.wrapping_add(1);
-                item.received = false;
-                item.stamp = None;
-                item.moves = 0;
-                state.ready.push_back(item);
-            }
+            state.ready_sleepers(woken, now);
         }
     }
 
@@ -3202,6 +3289,7 @@ fn step_with_limits_for(
         {
             let mut state = scheduler.borrow_mut();
             state.running.insert(key);
+            state.legacy_wait = None;
             // A run that starts now stands after everything queued so far.
             let stamp = match item.stamp {
                 Some(stamp) => stamp,
@@ -3460,6 +3548,7 @@ fn step_with_limits_for(
                 item.args = MultiValue::new();
                 item.due = Some(started + Duration::from_secs_f64(seconds));
                 item.wake = Some(Wake::Wait { started });
+                item.legacy = state.legacy_wait.take() == Some(key);
                 item.depth = 0;
                 item.sequence = state.next_sequence;
                 state.next_sequence = state.next_sequence.wrapping_add(1);
@@ -3599,6 +3688,49 @@ mod queue_diagnostic_tests {
         assert!(report.errors.is_empty(), "{:?}", report.errors);
         let order: String = lua.load("return table.concat(order, ' | ')").eval().unwrap();
         assert_eq!(order, "D1 | D2 | D1 inner | W1 | W2 | W1 defer | W2 defer");
+    }
+
+    #[test]
+    fn a_frame_wakes_legacy_sleepers_and_the_task_librarys_in_steps_of_their_own() {
+        let sleepers = "order = {}
+            delay(0, function() table.insert(order, 'legacy delay') end)
+            spawn(function() table.insert(order, 'legacy spawn') end)
+            coroutine.wrap(function() wait() table.insert(order, 'legacy wait') end)()
+            task.delay(0, function() table.insert(order, 'task delay') end)
+            task.spawn(function() task.wait() table.insert(order, 'task wait') end)";
+        let order = |lua: &Lua| lua.load("return table.concat(order, ',')").eval::<String>().unwrap();
+        let budget = Duration::from_millis(50);
+        // A plain step (no frame) wakes whatever is due, as before.
+        let lua = Lua::new();
+        let scheduler = Rc::new(RefCell::new(Scheduler::new()));
+        install(&lua, &scheduler).unwrap();
+        lua.load(sleepers).exec().unwrap();
+        let later = Instant::now() + Duration::from_millis(100);
+        let report = step(&lua, &scheduler, later, budget);
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(order(&lua), "task delay,task wait,legacy delay,legacy spawn,legacy wait");
+        // A frame takes them in two steps.
+        let lua = Lua::new();
+        let scheduler = Rc::new(RefCell::new(Scheduler::new()));
+        install(&lua, &scheduler).unwrap();
+        lua.load(sleepers).exec().unwrap();
+        let later = Instant::now() + Duration::from_millis(100);
+        let report = step_delayed(&lua, &scheduler, later, budget);
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(order(&lua), "task delay,task wait");
+        assert_eq!(report.sleeping, 3);
+        let report = step_legacy_waits(&lua, &scheduler, later, budget);
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(order(&lua), "task delay,task wait,legacy delay,legacy spawn,legacy wait");
+        assert_eq!(snapshot(&scheduler).sleeping, 0);
+        // A thread that slept in a legacy wait sleeps in the task library's next.
+        lua.load("order = {} task.spawn(function() wait() task.wait() table.insert(order, 'both') end)").exec().unwrap();
+        let later = later + Duration::from_millis(100);
+        assert_eq!(step_legacy_waits(&lua, &scheduler, later, budget).resumed, 1);
+        let later = later + Duration::from_millis(100);
+        assert_eq!(step_legacy_waits(&lua, &scheduler, later, budget).resumed, 0);
+        step_delayed(&lua, &scheduler, later, budget);
+        assert_eq!(order(&lua), "both");
     }
 
     #[test]
@@ -4331,6 +4463,18 @@ fn inherit_thread_globals(lua: &Lua, creator: &Thread, thread: &Thread) -> Resul
             }
             mlua::ffi::lua_settop(state, thread_slot - 2);
         })
+    }
+}
+
+/// The sleeper `task.delay` has just queued is one of the legacy `spawn()` or
+/// `delay()` (`Pending::legacy`).
+fn mark_legacy_sleeper(lua: &Lua) {
+    if let Some(scheduler) = lua.app_data_ref::<SchedulerRef>() {
+        if let Ok(mut state) = scheduler.try_borrow_mut() {
+            if let Some(item) = state.sleeping.last_mut() {
+                item.legacy = true;
+            }
+        }
     }
 }
 
