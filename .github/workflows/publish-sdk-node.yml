@@ -1,0 +1,60 @@
+# Publishes the Node.js SDK (sdk/node, npm package "rove-sdk").
+# First publish: npm only allows trusted publishing for packages that already exist, so the
+# first run uses a one-time token stored as the repository secret NPM_TOKEN. After that,
+# rove-sdk's npm settings name this workflow as its trusted publisher (environment "npm"),
+# the NPM_TOKEN secret is deleted, and later runs publish with no token at all.
+# Release: bump the version in sdk/node/package.json, then push a tag sdk-node-v<that version>.
+name: Publish Node SDK
+
+on:
+  push:
+    tags: ["sdk-node-v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    environment:
+      name: npm
+      url: https://www.npmjs.com/package/rove-sdk
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        working-directory: sdk/node
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: npm with trusted publishing support
+        run: npm install -g npm@^11.5.1
+      - name: Tag matches the package version
+        if: startsWith(github.ref, 'refs/tags/sdk-node-v')
+        run: |
+          want="${GITHUB_REF_NAME#sdk-node-v}"
+          have=$(node -p "require('./package.json').version")
+          echo "tag $want, package.json $have"
+          test "$want" = "$have"
+      - name: Install, build, test
+        run: |
+          if [ -f package-lock.json ]; then npm ci; else npm install; fi
+          npm run build --if-present
+          npm test --if-present
+      - name: Packed tarball installs and loads (ESM and CommonJS)
+        run: |
+          npm pack --pack-destination /tmp
+          mkdir -p /tmp/try && cd /tmp/try && npm init -y >/dev/null
+          npm install /tmp/rove-sdk-*.tgz
+          node --input-type=module -e "import * as m from 'rove-sdk'; console.log('esm', Object.keys(m).length, 'exports')"
+          node -e "const m = require('rove-sdk'); console.log('cjs', Object.keys(m).length, 'exports')"
+      - name: Publish
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ -n "$NPM_TOKEN" ]; then echo "//registry.npmjs.org/:_authToken=${NPM_TOKEN}" > ~/.npmrc; fi
+          npm publish --access public --provenance
