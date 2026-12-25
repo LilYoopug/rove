@@ -10387,8 +10387,13 @@ mod spatial_broadphase_tests {
         install_bindings(&lua, &world)?;
 
         let materialized_before = world.borrow().nodes.materialized_count();
+        // A client starts with its engine services and the objects its CoreScripts put in
+        // CoreGui (core_gui_objects::OBJECTS); none of the 2,500 shared parts may join them.
         assert!(
-            materialized_before < 32 + crate::rust_host::world::REAL_CLIENT_SERVICES.len() + 1,
+            materialized_before
+                < 32 + crate::rust_host::world::REAL_CLIENT_SERVICES.len()
+                    + 1
+                    + crate::rust_host::core_gui_objects::OBJECTS.len(),
             "2,500+ shared projected parts must start unmaterialized (got {materialized_before})"
         );
 

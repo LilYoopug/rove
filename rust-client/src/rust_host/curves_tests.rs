@@ -984,6 +984,9 @@ fn marker_records_reject_invalid_order_class_and_text() {
 #[test]
 fn root_marker_journal_records_changes_without_copying_all_previous_keys() {
     let (lua, world, _) = setup();
+    // Only the rows the edits add count: the journal already holds the create rows of what a
+    // client starts with (its engine services, Stats' items, the CoreGui objects).
+    let start_rows = rows(&world).len();
     let start = Instant::now();
     lua.load(
         r#"
@@ -996,13 +999,11 @@ fn root_marker_journal_records_changes_without_copying_all_previous_keys() {
     .unwrap();
     let elapsed = start.elapsed();
     let changes = rows(&world);
-    let bytes = serde_json::to_vec(&changes).unwrap().len();
+    let bytes = serde_json::to_vec(&changes[start_rows..]).unwrap().len();
     eprintln!("144 marker edits: {elapsed:?}, {bytes} journal bytes");
     assert_eq!(changes.last().unwrap()["length"], 144);
     assert_eq!(changes.last().unwrap()["old_length"], 143);
-    // The journal also holds the create rows of the engine services a client
-    // starts with (world::REAL_CLIENT_SERVICES) and of the children the
-    // engine makes under them (Stats' items and the like), about 5 KiB.
+    // Copying every earlier key into each row would take about 144 * 72 keys.
     assert!(bytes < 30 * 1024);
 }
 
