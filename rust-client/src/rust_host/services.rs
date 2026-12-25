@@ -3815,6 +3815,35 @@ fn starter_gui_method(
                         true,
                     )?;
                 }
+                // CoreScripts register this for the legacy chat: its ChatScript hands over
+                // the BindableEvents and BindableFunctions that tie the chat window to the
+                // top bar, retries ten times, then raises "Error calling SetCore
+                // CoreGuiChatConnections". The two checks and their messages are the
+                // CoreScript's own (read from the real client's CoreScripts).
+                "CoreGuiChatConnections" => {
+                    if let Value::Table(container) = value {
+                        if !matches!(container.get::<Value>("ChatWindow")?, Value::Table(_)) {
+                            return Err(mlua::Error::RuntimeError(
+                                "Table 'ChatWindow' must be provided!".into(),
+                            ));
+                        }
+                        let set_core = container.get::<Value>("SetCore")?;
+                        let get_core = container.get::<Value>("GetCore")?;
+                        match (&set_core, &get_core) {
+                            (Value::Table(_), Value::Table(_)) | (Value::Nil, Value::Nil) => {}
+                            _ => {
+                                return Err(mlua::Error::RuntimeError(
+                                    "Both 'SetCore' and 'GetCore' must be tables if provided!"
+                                        .into(),
+                                ))
+                            }
+                        }
+                        lua.set_named_registry_value(
+                            "rove.setcore.CoreGuiChatConnections",
+                            container.clone(),
+                        )?;
+                    }
+                }
                 "VRLaserPointerMode" => {
                     let mode = match value {
                         Value::Integer(mode) => *mode,

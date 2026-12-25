@@ -898,6 +898,44 @@ fn get_core_answers_the_friending_events_core_scripts_register() {
 }
 
 #[test]
+fn set_core_takes_the_legacy_chat_connections() {
+    // The legacy chat's ChatScript calls SetCore("CoreGuiChatConnections", container)
+    // on every client and raises "Error calling SetCore CoreGuiChatConnections" when
+    // ten tries fail. The real CoreScripts register it; their two checks are below.
+    let (lua, _ctx, sched) = setup();
+    run(
+        &lua,
+        &sched,
+        r#"
+        local sg = game:GetService("StarterGui")
+        local function bindable(class) return Instance.new(class) end
+        local container = {
+            ChatWindow = {
+                ToggleVisibility = bindable("BindableEvent"),
+                GetVisibility = bindable("BindableFunction"),
+                ChatTypes = { BubbleChatEnabled = false, ClassicChatEnabled = true },
+            },
+            SetCore = { ChatMakeSystemMessage = bindable("BindableEvent") },
+            GetCore = { ChatWindowPosition = bindable("BindableFunction") },
+        }
+        local ok, err = pcall(function() return sg:SetCore("CoreGuiChatConnections", container) end)
+        assert(ok, tostring(err))
+        assert(select('#', sg:SetCore("CoreGuiChatConnections", { ChatWindow = {} })) == 0)
+
+        local ok2, err2 = pcall(function() return sg:SetCore("CoreGuiChatConnections", {}) end)
+        assert(not ok2 and tostring(err2):find("Table 'ChatWindow' must be provided!", 1, true), tostring(err2))
+        local ok3, err3 = pcall(function()
+            return sg:SetCore("CoreGuiChatConnections", { ChatWindow = {}, SetCore = {} })
+        end)
+        assert(not ok3 and tostring(err3):find("Both 'SetCore' and 'GetCore' must be tables if provided!", 1, true), tostring(err3))
+
+        local ok4, err4 = pcall(function() return sg:SetCore("NotACoreThing", true) end)
+        assert(not ok4 and tostring(err4):find("has not been registered by the CoreScripts", 1, true))
+    "#,
+    );
+}
+
+#[test]
 fn children_named_like_undeclared_signals_are_found_and_require_rejects_non_instances() {
     // Pet Simulator 99 keeps a ModuleScript named "RenderStepped" and requires
     // folder.RenderStepped: on Roblox a class without that event finds the child.
