@@ -6710,7 +6710,10 @@ fn game_settings(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> mlua::
 /// The Roblox client version this session presents: the snapshot's own when it
 /// records one, else the version used for the join (or the built-in fallback
 /// offline). Never blocks on the network.
-fn roblox_version(ctx: &WorldRef) -> String {
+/// The client build Rove reports. version(), RunService:GetRobloxVersion and
+/// RunService.ClientGitHash all read it, so they always name the same build, and
+/// it never touches the network: a real client answers these at once.
+pub(super) fn roblox_version(ctx: &WorldRef) -> String {
     ctx.borrow()
         .snapshot
         .get("runtime_version")
@@ -10202,14 +10205,20 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     world::register_getter(ctx, "IsPlaying", sound_fallback_is_playing_getter);
     world::register_getter(ctx, "IsPaused", sound_fallback_is_paused_getter);
     super::material_service::install(ctx);
-    let runtime_version = lua.create_function(|_, args: MultiValue| {
+    // Roblox's version() is the client build, the one RunService:GetRobloxVersion
+    // reports. A weak reference: the world must not outlive its sessions through
+    // a global function.
+    let version_world = Rc::downgrade(ctx);
+    let runtime_version = lua.create_function(move |_, args: MultiValue| {
         if !args.is_empty() {
             return Err(mlua::Error::RuntimeError(
                 "version takes no arguments".into(),
             ));
         }
-        // Roblox's version() is the client build ("0.751.0.7511587").
-        Ok(crate::client_version::current_version())
+        Ok(version_world
+            .upgrade()
+            .map(|world| roblox_version(&world))
+            .unwrap_or_else(crate::client_version::known_version))
     })?;
     lua.globals().set("version", runtime_version.clone())?;
     lua.globals().set("Version", runtime_version)?;

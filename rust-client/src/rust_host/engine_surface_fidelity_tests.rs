@@ -21,7 +21,8 @@ fn real(key: &str) -> &'static str {
 }
 
 fn fixture() -> WorldRef {
-    let snapshot = json!({"version":1,"sequence":3,"local_player":"lp",
+    // Read on a real 0.751.0.7511587 client, so the world reports that build.
+    let snapshot = json!({"version":1,"sequence":3,"runtime_version":"0.751.0.7511587","local_player":"lp",
         "services":{"Workspace":"ws","Players":"players","HttpService":"http"},
         "nodes":[
         {"id":"game","class_name":"DataModel","name":"game","parent":null,"properties":{},"server_owned":true},
@@ -255,6 +256,19 @@ fn user_input_service_at_rest() {
     assert_eq!(get(&report, "image_start"), "OK:rbxasset://textures/ui/Controls/DefaultController/ButtonStart@2x.png");
     assert_eq!(get(&report, "nav_off"), "OK:7|false|true");
     assert_eq!(get(&report, "connected"), "OK:0");
+}
+
+#[test]
+fn version_names_the_same_build_everywhere_without_the_network() {
+    let report = probe(r#"
+        e("version", function() return version() end)
+        e("rs.GetRobloxVersion", function() return game:GetService("RunService"):GetRobloxVersion() end)
+        e("rs.ClientGitHash", function() return game:GetService("RunService").ClientGitHash end)
+    "#);
+    // current_version() would ignore the world and ask Roblox's servers instead.
+    assert_eq!(get(&report, "version"), "OK:0.751.0.7511587");
+    assert_eq!(get(&report, "rs.GetRobloxVersion"), "OK:0.751.0.7511587");
+    assert_eq!(get(&report, "rs.ClientGitHash"), real("rs.ClientGitHash"));
 }
 
 #[test]

@@ -1114,12 +1114,30 @@ fn user_feature_enabled(_lua: &Lua, _ctx: &WorldRef, _id: &str, args: MultiValue
     }
 }
 
-/// The git hash of the real 0.751.0.7511587 client build.
-pub(crate) const CLIENT_GIT_HASH: &str = "b255d6d43711c7d38147611b1b20f03862d82c28";
+/// Git hashes of the real client builds Rove has read, oldest first.
+/// ClientGitHash names the build that version() and RunService:GetRobloxVersion
+/// report, so the three never disagree. A build not listed here gets the newest
+/// hash known.
+const CLIENT_GIT_HASHES: &[(&str, &str)] = &[
+    // Read on a real client: tests/fixtures/real-client/engine-surface-0751.txt.
+    ("0.751.0.7511587", "b255d6d43711c7d38147611b1b20f03862d82c28"),
+    // The 0.751.0.7511605 binary's own build string, in place of the one above.
+    ("0.751.0.7511605", "73ab4c4ef732352377aab7e22e3a9a1dd46310ce"),
+];
 
-fn client_identity_string(lua: &Lua, _ctx: &WorldRef, _id: &str, key: &str) -> mlua::Result<Option<Value>> {
+/// The git hash of the client build `version` names.
+pub(crate) fn client_git_hash(version: &str) -> &'static str {
+    CLIENT_GIT_HASHES
+        .iter()
+        .find(|(known, _)| *known == version)
+        .or(CLIENT_GIT_HASHES.last())
+        .map(|(_, hash)| *hash)
+        .unwrap_or_default()
+}
+
+fn client_identity_string(lua: &Lua, ctx: &WorldRef, _id: &str, key: &str) -> mlua::Result<Option<Value>> {
     let text = match key {
-        "ClientGitHash" => CLIENT_GIT_HASH,
+        "ClientGitHash" => client_git_hash(&super::services::roblox_version(ctx)),
         // Player.PlatformName reads "" on a real 0.751 desktop client.
         _ => "",
     };
@@ -1133,4 +1151,13 @@ fn uis_platform(lua: &Lua, _ctx: &WorldRef, _id: &str, _args: MultiValue) -> mlu
 
 fn analytics_noop(_lua: &Lua, _ctx: &WorldRef, _id: &str, _args: MultiValue) -> mlua::Result<MultiValue> {
     Ok(MultiValue::new())
+}
+
+#[cfg(test)]
+#[test]
+fn client_git_hash_names_the_build_the_reported_version_names() {
+    assert_eq!(client_git_hash("0.751.0.7511587"), "b255d6d43711c7d38147611b1b20f03862d82c28");
+    assert_eq!(client_git_hash("0.751.0.7511605"), "73ab4c4ef732352377aab7e22e3a9a1dd46310ce");
+    // A newer build Rove has not read yet gets the newest hash it knows.
+    assert_eq!(client_git_hash("0.752.0.7520001"), "73ab4c4ef732352377aab7e22e3a9a1dd46310ce");
 }

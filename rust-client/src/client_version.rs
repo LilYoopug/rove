@@ -22,7 +22,7 @@ const ENDPOINT_HOST: &str = "clientsettings.roblox.com";
 /// Used until a live fetch succeeds, and on every later failure. Kept current
 /// with the live deployment so a clientsettings outage never drops the UA to a
 /// stale version gamejoin would reject as an unknown agent (status 12).
-pub const FALLBACK_VERSION: &str = "0.751.0.7511587";
+pub const FALLBACK_VERSION: &str = "0.751.0.7511605";
 
 /// How long a fetched version stays good before another attempt.
 const TTL: Duration = Duration::from_secs(6 * 60 * 60);
