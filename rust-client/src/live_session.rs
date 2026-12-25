@@ -4780,6 +4780,13 @@ pub fn run_with_options(
     if !(1..=MAX_SESSION_SECONDS).contains(&seconds) {
         return Err(format!("session duration must be 1..{MAX_SESSION_SECONDS} seconds").into());
     }
+    // A session with an engine loads the pinned PlayerScripts from Rove's data
+    // folder. Without that folder the engine would stop right after joining
+    // with a bare "No such file or directory"; say what is missing, where it
+    // was looked for and how to fix it, before anything connects.
+    if config.is_some() {
+        crate::runtime_sources::require_data_root()?;
+    }
     if std::env::var_os("ROVE_DUMP_JOIN").is_some() {
         let mut keys: Vec<&String> = issued
             .game_join_fields

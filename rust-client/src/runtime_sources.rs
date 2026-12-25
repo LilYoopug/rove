@@ -73,30 +73,115 @@ fn json_encoded_len(value: &Value) -> Result<usize> {
     Ok(counter.0)
 }
 
+/// The folder that makes a directory Rove's data root: the pinned
+/// PlayerScripts bundle, with the API dump beside it.
+pub const DATA_BUNDLE: &str = "vendor/roblox-player-scripts-751";
+
+/// The three places Rove's data folder is looked for, in the order tried.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DataRootSearch {
+    /// `ROVE_DATA_ROOT`, when it is set (an installed app sets it).
+    pub from_environment: Option<PathBuf>,
+    /// `data/` beside the running program (a downloaded command-line build),
+    /// when the program's own path can be read.
+    pub beside_program: Option<PathBuf>,
+    /// The source tree this binary was built from. It exists on the machine
+    /// that built it and almost never on anyone else's.
+    pub built_from: PathBuf,
+}
+
+impl DataRootSearch {
+    /// The search this process does.
+    pub fn for_this_process() -> Self {
+        Self {
+            from_environment: std::env::var_os("ROVE_DATA_ROOT")
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from),
+            beside_program: std::env::current_exe()
+                .ok()
+                .and_then(|exe| Some(exe.parent()?.join("data"))),
+            built_from: Path::new(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .expect("workspace root parent of rust-client")
+                .to_path_buf(),
+        }
+    }
+
+    /// The first of the three that holds the data, or `None` when none does.
+    pub fn find(&self) -> Option<&Path> {
+        [
+            self.from_environment.as_deref(),
+            self.beside_program.as_deref(),
+            Some(self.built_from.as_path()),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|root| root.join(DATA_BUNDLE).is_dir())
+    }
+
+    /// What to tell the user when none of the three holds the data: what is
+    /// missing, where it was looked for and how to fix it.
+    pub fn missing_message(&self) -> String {
+        let environment = match &self.from_environment {
+            Some(root) => format!(
+                "ROVE_DATA_ROOT is set to {}, and that folder has no {DATA_BUNDLE}",
+                root.display()
+            ),
+            None => "ROVE_DATA_ROOT is not set".to_owned(),
+        };
+        let (beside, fix) = match &self.beside_program {
+            Some(root) => (
+                format!("there is no {}", root.join(DATA_BUNDLE).display()),
+                format!(
+                    "put the data folder that comes with Rove beside this program, so that {} exists",
+                    root.join(DATA_BUNDLE).display()
+                ),
+            ),
+            None => (
+                "this program's own location could not be read".to_owned(),
+                "put the data folder that comes with Rove beside this program".to_owned(),
+            ),
+        };
+        format!(
+            "Rove's data folder is missing, so scripts cannot run. It holds the Roblox \
+             PlayerScripts this build is pinned to ({DATA_BUNDLE}). Rove looked in three \
+             places: 1) the ROVE_DATA_ROOT setting: {environment}; 2) the data folder \
+             beside this program: {beside}; 3) the source tree this program was built \
+             from: there is no {}. To fix it, {fix}, or set ROVE_DATA_ROOT to a folder \
+             that contains {DATA_BUNDLE}.",
+            self.built_from.join(DATA_BUNDLE).display()
+        )
+    }
+}
+
 /// Where Rove's data files (the pinned PlayerScripts bundle and API dump)
 /// live: `ROVE_DATA_ROOT` when it holds them (an installed app ships them
-/// beside itself), otherwise the source tree this binary was built from.
-pub fn data_root() -> &'static Path {
+/// beside itself), then `data/` beside the program, then the source tree this
+/// binary was built from. When none of the three holds them, the error says
+/// so in plain words ([`DataRootSearch::missing_message`]).
+///
+/// Only a found folder is remembered, so a long-running program notices a
+/// folder that was put in place after it started.
+pub fn require_data_root() -> std::result::Result<&'static Path, String> {
     static ROOT: OnceLock<PathBuf> = OnceLock::new();
-    ROOT.get_or_init(|| {
-        if let Some(root) = std::env::var_os("ROVE_DATA_ROOT").map(PathBuf::from) {
-            if root.join("vendor/roblox-player-scripts-751").is_dir() {
-                return root;
-            }
-        }
-        // A downloaded command-line build: `data/` beside the executable.
-        if let Some(root) = std::env::current_exe()
-            .ok()
-            .and_then(|exe| Some(exe.parent()?.join("data")))
-        {
-            if root.join("vendor/roblox-player-scripts-751").is_dir() {
-                return root;
-            }
-        }
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .expect("workspace root parent of rust-client")
-            .to_path_buf()
+    if let Some(root) = ROOT.get() {
+        return Ok(root);
+    }
+    let search = DataRootSearch::for_this_process();
+    match search.find() {
+        Some(root) => Ok(ROOT.get_or_init(|| root.to_path_buf())),
+        None => Err(search.missing_message()),
+    }
+}
+
+/// [`require_data_root`] for callers that only build a path: when the data is
+/// nowhere, this is the source tree the binary was built from (which then
+/// does not exist). Anything that must have the data calls
+/// [`require_data_root`] and reports its message.
+pub fn data_root() -> &'static Path {
+    static BUILT_FROM: OnceLock<PathBuf> = OnceLock::new();
+    require_data_root().unwrap_or_else(|_| {
+        BUILT_FROM.get_or_init(|| DataRootSearch::for_this_process().built_from)
     })
 }
 
@@ -199,7 +284,9 @@ pub fn pinned_builtin_player_scripts() -> Result<&'static Value> {
     if let Some(cached) = PINNED_BUILTIN_PLAYER_SCRIPTS.get() {
         return Ok(cached.as_ref());
     }
-    let loaded = Arc::new(load_builtin_player_scripts_from_disk(pinned_repo_root())?);
+    // A missing data folder is named as such, never as a bare "No such file".
+    let root = require_data_root().map_err(RuntimeSourceError::Invalid)?;
+    let loaded = Arc::new(load_builtin_player_scripts_from_disk(root)?);
     let _ = PINNED_BUILTIN_PLAYER_SCRIPTS.set(loaded);
     Ok(PINNED_BUILTIN_PLAYER_SCRIPTS
         .get()
@@ -783,6 +870,139 @@ mod tests {
                     .to_path_buf()
             })
     }
+    /// A scratch folder for one test, removed when the test ends.
+    struct Scratch(PathBuf);
+    impl Scratch {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir()
+                .join(format!("rove-data-root-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+        /// A folder that could be the data root; `with_data` puts the
+        /// PlayerScripts bundle folder in it.
+        fn candidate(&self, name: &str, with_data: bool) -> PathBuf {
+            let root = self.0.join(name);
+            fs::create_dir_all(&root).unwrap();
+            if with_data {
+                fs::create_dir_all(root.join(DATA_BUNDLE)).unwrap();
+            }
+            root
+        }
+    }
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn data_root_is_looked_for_in_three_places_in_order() {
+        let scratch = Scratch::new("order");
+        let case = |name: &str, environment: bool, beside: bool, built: bool| DataRootSearch {
+            from_environment: Some(scratch.candidate(&format!("{name}/env"), environment)),
+            beside_program: Some(scratch.candidate(&format!("{name}/program/data"), beside)),
+            built_from: scratch.candidate(&format!("{name}/source"), built),
+        };
+        // ROVE_DATA_ROOT wins, then data/ beside the program, then the source tree.
+        let all = case("all", true, true, true);
+        assert_eq!(all.find(), all.from_environment.as_deref());
+        let no_environment = case("no-environment", false, true, true);
+        assert_eq!(no_environment.find(), no_environment.beside_program.as_deref());
+        let only_source = case("only-source", false, false, true);
+        assert_eq!(only_source.find(), Some(only_source.built_from.as_path()));
+        // An unset ROVE_DATA_ROOT, or a program whose own path is unknown, is
+        // skipped; the places after it are still tried.
+        let unset = DataRootSearch { from_environment: None, ..case("unset", false, true, true) };
+        assert_eq!(unset.find(), unset.beside_program.as_deref());
+        let unknown = DataRootSearch {
+            from_environment: None,
+            beside_program: None,
+            ..case("unknown", false, false, true)
+        };
+        assert_eq!(unknown.find(), Some(unknown.built_from.as_path()));
+        // A file where the bundle folder should be is not the data.
+        let file = case("file", false, false, false);
+        fs::create_dir_all(file.built_from.join("vendor")).unwrap();
+        fs::write(file.built_from.join(DATA_BUNDLE), b"").unwrap();
+        assert_eq!(file.find(), None);
+        assert_eq!(case("none", false, false, false).find(), None);
+    }
+
+    #[test]
+    fn a_missing_data_root_is_explained_in_plain_words() {
+        let search = DataRootSearch {
+            from_environment: None,
+            beside_program: Some(PathBuf::from("/opt/rove/data")),
+            built_from: PathBuf::from("/work/src"),
+        };
+        assert_eq!(search.find(), None);
+        let beside = Path::new("/opt/rove/data").join(DATA_BUNDLE).display().to_string();
+        let source = Path::new("/work/src").join(DATA_BUNDLE).display().to_string();
+        let message = search.missing_message();
+        // What is missing, first.
+        assert!(
+            message.starts_with("Rove's data folder is missing, so scripts cannot run."),
+            "{message}"
+        );
+        // Then the three places, in the order they are tried, then both fixes.
+        let expected = [
+            "1) the ROVE_DATA_ROOT setting: ROVE_DATA_ROOT is not set;".to_owned(),
+            format!("2) the data folder beside this program: there is no {beside};"),
+            format!("3) the source tree this program was built from: there is no {source}."),
+            format!(
+                "To fix it, put the data folder that comes with Rove beside this program, \
+                 so that {beside} exists,"
+            ),
+            format!("or set ROVE_DATA_ROOT to a folder that contains {DATA_BUNDLE}."),
+        ];
+        let mut at = 0;
+        for part in &expected {
+            let found = message[at..]
+                .find(part.as_str())
+                .unwrap_or_else(|| panic!("{part:?} is missing or out of order in {message:?}"));
+            at += found + part.len();
+        }
+        assert_eq!(at, message.len(), "{message}");
+        // One line (it is a JSON error and a log line), and never the bare
+        // operating-system error this used to surface as.
+        assert!(!message.contains('\n') && !message.contains("os error"), "{message}");
+
+        // A ROVE_DATA_ROOT that is set but holds no data is named with its value.
+        let wrong = DataRootSearch {
+            from_environment: Some(PathBuf::from("/srv/elsewhere")),
+            ..search.clone()
+        };
+        assert!(
+            wrong.missing_message().contains(&format!(
+                "1) the ROVE_DATA_ROOT setting: ROVE_DATA_ROOT is set to /srv/elsewhere, \
+                 and that folder has no {DATA_BUNDLE};"
+            )),
+            "{}",
+            wrong.missing_message()
+        );
+        // A program that cannot read its own location says so.
+        let unknown = DataRootSearch { beside_program: None, ..search };
+        let message = unknown.missing_message();
+        assert!(
+            message.contains(
+                "2) the data folder beside this program: this program's own location could not be read;"
+            ) && message.contains(
+                "To fix it, put the data folder that comes with Rove beside this program, or set ROVE_DATA_ROOT"
+            ),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn this_build_finds_its_data_and_loads_the_pinned_bundle_from_it() {
+        let found = require_data_root().expect("a build run from its source tree has its data");
+        assert!(found.join(DATA_BUNDLE).is_dir());
+        assert_eq!(data_root(), found);
+        assert!(pinned_builtin_player_scripts().is_ok());
+    }
+
     #[test]
     fn local_player_uses_unique_userid_and_missing_is_unknown() {
         let snapshot = json!({"nodes":[{"id":"game","class_name":"DataModel"},{"id":"p:7","class_name":"Player","properties":{"UserId":42}}]});

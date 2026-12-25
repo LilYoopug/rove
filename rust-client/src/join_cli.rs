@@ -275,6 +275,15 @@ pub fn run(args: &[String]) -> Result<Value, String> {
                     )
                 })
                 .transpose()?;
+            // A script needs Rove's data folder (the pinned PlayerScripts). A
+            // download unpacked without it must say so here, in plain words,
+            // before signing in or taking a place in a server.
+            if runtime_config.is_some() {
+                if let Err(message) = crate::runtime_sources::require_data_root() {
+                    eprintln!("rove: {message}");
+                    return Err(message);
+                }
+            }
             // Validate local file shape and permissions before the authenticated
             // identity request. The URL remains process-local and is never logged.
             let private_link = private_link_file
