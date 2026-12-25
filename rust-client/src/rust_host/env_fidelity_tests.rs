@@ -1578,6 +1578,63 @@ fn host_functions_cost_no_depth_at_the_limit((lua, _ctx, sched): (Lua, WorldRef,
     }
 }
 
+// Checked on a Roblox server (4 Dec): obj:Method() on an Instance or a math
+// datatype finds its method natively and costs no C-call level, so it still
+// runs at the limit (Luraph calls game:GetService there). Signals,
+// connections and enums have no __namecall on Roblox: the lookup is a
+// metamethod call the script pays one level for, and at the limit it fails
+// with the script's position.
+#[test]
+fn method_calls_cost_at_the_c_call_limit_what_they_cost_on_roblox() {
+    for (lua, _ctx, sched) in [setup(), setup_with_memory_cap()] {
+        run_as_game_script(
+            &lua,
+            &sched,
+            r#"
+            getfenv()
+            local function at(n, f)
+                for _ = 1, n do f = coroutine.wrap(f) end
+                return pcall(f)
+            end
+            local folder = Instance.new("Folder")
+            local signal = folder.Changed
+            local connection = signal:Connect(function() end)
+            local item, cf, v = Enum.KeyCode.A, CFrame.new(1, 2, 3), Vector3.new(1, 2, 3)
+            local free = {
+                GetService = function() return game:GetService("RunService") ~= nil end,
+                IsA = function() return folder:IsA("Folder") end,
+                GetFullName = function() return folder:GetFullName() ~= nil end,
+                CFrameInverse = function() return cf:Inverse() ~= nil end,
+                Vector3Dot = function() return v:Dot(v) == 14 end,
+                Color3Lerp = function() local c = Color3.new(1, 0, 0) return c:Lerp(c, 0.5) ~= nil end,
+                UDim2Lerp = function() local u = UDim2.new(1, 2, 3, 4) return u:Lerp(u, 0.5) ~= nil end,
+            }
+            for name, f in free do
+                for _, n in {195, 196, 197, 198} do
+                    local ok, result = at(n, f)
+                    assert(ok and result == true, `{name} at {n}: {result}`)
+                end
+            end
+            local counted = {
+                Connect = function() return signal:Connect(function() end) ~= nil end,
+                Disconnect = function() connection:Disconnect() return true end,
+                EnumItemIsA = function() return item:IsA("KeyCode") end,
+                GetEnumItems = function() return #Enum.KeyCode:GetEnumItems() > 0 end,
+            }
+            local source = debug.info(1, "s")
+            for name, f in counted do
+                for _, n in {195, 196, 198} do
+                    local ok, result = at(n, f)
+                    assert(ok and result == true, `{name} at {n}: {result}`)
+                end
+                local ok, message = at(197, f)
+                assert(not ok and string.find(message, source .. ":%d+: C stack overflow$"), `{name}: {message}`)
+            end
+        "#,
+        );
+    }
+}
+
 #[test]
 fn executor_web_and_signal_functions_are_native_like_a_real_executor() {
     // On a real executor request, http_request, HttpGet, getconnections ...
