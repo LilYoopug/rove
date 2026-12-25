@@ -421,6 +421,62 @@ fn executor_closures_are_marked_while_engine_globals_stay_unmarked_and_isolated(
 }
 
 #[test]
+fn saveinstance_internal_helpers_and_the_getgenv_iterator_are_executor_closures() {
+    let lua = Lua::new();
+    let world = Rc::new(RefCell::new(
+        World::from_snapshot(&json!({"version":1,"sequence":0,"nodes": []}), None).unwrap(),
+    ));
+    super::super::integrity::install(&lua).unwrap();
+    super::super::scheduler::install(
+        &lua,
+        &Rc::new(RefCell::new(super::super::scheduler::Scheduler::new())),
+    )
+    .unwrap();
+    super::super::closures::install(&lua).unwrap();
+    super::super::world::install(&lua, &world).unwrap();
+    install(&lua, &world).unwrap();
+    super::super::lifecycle::install(&lua, &world).unwrap();
+
+    let ok: bool = lua
+        .load(
+            r#"
+        local iter = getmetatable(getgenv()).__iter
+        assert(type(iter) == "function" and isexecutorclosure(iter), "getgenv().__iter is not marked")
+        assert(isexecutorclosure(getrenv), "getrenv is not marked")
+
+        -- Everything saveinstance and synsaveinstance keep alive is Rove's own:
+        -- the loader's Luau helpers and the host functions they call (bundled
+        -- source, helper texts, cache read and write). All of it is marked, so
+        -- filtergc("function") does not hand it out as game functions.
+        local seen, natives = {}, 0
+        local function walk(fn)
+            if seen[fn] then return end
+            seen[fn] = true
+            assert(isexecutorclosure(fn), "unmarked saveinstance helper: " .. tostring(debug.info(fn, "n")))
+            if iscclosure(fn) then
+                natives += 1
+                return
+            end
+            for _, upvalue in pairs(debug.getupvalues(fn)) do
+                if type(upvalue) == "function" then walk(upvalue) end
+            end
+        end
+        walk(synsaveinstance)
+        walk(saveinstance)
+        -- source_text, helper_texts, cache_read, cache_write and the native writer's two.
+        assert(natives >= 6, "expected the host helpers behind saveinstance, found " .. natives)
+        for _, candidate in ipairs(filtergc("function")) do
+            assert(not seen[candidate] and candidate ~= iter, "filtergc lists a saveinstance helper")
+        end
+        return true
+    "#,
+        )
+        .eval()
+        .unwrap();
+    assert!(ok);
+}
+
+#[test]
 fn fflags_strip_prefixes_enforce_512_cap_and_messagebox_records_headless_notice() {
     let (lua, _) = test_lua();
     let ok: bool = lua
