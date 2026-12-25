@@ -4914,9 +4914,11 @@ fn register_save_game(
                     .header_order()
                     .filter(|id| !id.starts_with("local:engine:") && world.nodes.is_live(id))
                     .filter(|id| match kind.as_deref() {
+                        // Not CoreScript: those are the client's own under CoreGui.RobloxGui
+                        // (see `core_gui_objects`), which a place file does not hold.
                         Some("scripts") => matches!(
                             world.nodes.class_name(id),
-                            Some("LocalScript" | "ModuleScript" | "Script" | "CoreScript")
+                            Some("LocalScript" | "ModuleScript" | "Script")
                         ),
                         _ => world.nodes.may_have_attributes_or_tags(id),
                     })

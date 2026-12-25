@@ -35,7 +35,12 @@ const EMPTY_TREE: &str = r#"
     local gui = core.RobloxGui
     assert(gui.ClassName == "ScreenGui" and gui.Parent == core)
     assert(gui.Modules.ClassName == "Folder" and gui.Modules.Parent == gui)
-    assert(#gui.Modules:GetChildren() == 0 and #gui:GetDescendants() == 1)
+    assert(#gui.Modules:GetChildren() == 0 and gui:GetChildren()[1] == gui.Modules)
+    -- beside Modules, only what StarterScript makes there (see core_gui_objects)
+    for _, child in gui:GetChildren() do
+        assert(child == gui.Modules or child.Name == "Sounds" or child.ClassName == "CoreScript", child.Name)
+        assert(child == gui.Modules or #child:GetChildren() == 0)
+    end
     assert(gui.Modules:FindFirstChild("Common") == nil)
     -- an executor script can still put its interface there
     local frame = Instance.new("Frame")

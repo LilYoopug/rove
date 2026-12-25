@@ -532,6 +532,11 @@ pub struct World {
     pub(super) loading_screen: super::services::LoadingScreen,
     /// False while the topbar hides its chat icon (the Chat CoreGui is off).
     pub(super) topbar_chat_icon: bool,
+    /// `CoreGui.RobloxPromptGui` as made at start-up (see `core_gui_objects`): the layer
+    /// the client shows its "Disconnected" dialog in. Its overlay covers the whole screen
+    /// and takes no input, and Rove never shows a dialog there, so the display (drawing,
+    /// what a tap hits) leaves this layer out.
+    pub(super) engine_dialog_layer: Option<String>,
     pub(super) debris: super::services::Debris,
     pub(crate) camera_state: super::camera::CameraState,
     pub(crate) scale_state: super::movement::ScaleState,
@@ -993,6 +998,7 @@ impl World {
             snapshot: self.snapshot.clone(),
             loading_screen: self.loading_screen.fork(),
             topbar_chat_icon: self.topbar_chat_icon,
+            engine_dialog_layer: self.engine_dialog_layer.clone(),
             debris: Default::default(),
             camera_state: self.camera_state.fork_for_vm(),
             scale_state: self.scale_state.clone(),
@@ -1500,6 +1506,7 @@ impl World {
             snapshot: SnapshotMeta::default(),
             loading_screen: Default::default(),
             topbar_chat_icon: true,
+            engine_dialog_layer: None,
             debris: Default::default(),
             camera_state: super::camera::CameraState::default(),
             scale_state: super::movement::ScaleState::default(),

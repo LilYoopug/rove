@@ -6346,6 +6346,10 @@ fn collect_layers(
         if !class_is(ctx, &screen, "ScreenGui") || !read_bool(ctx, &screen, "Enabled", true) {
             continue;
         }
+        // The client's own dialog layer is not part of this display (see the field).
+        if ctx.borrow().engine_dialog_layer.as_deref() == Some(screen.as_str()) {
+            continue;
+        }
         if !box_for_scratch(ctx, &screen, display, scratch, None, 0).is_ok_and(|b| b.attached) {
             continue;
         }

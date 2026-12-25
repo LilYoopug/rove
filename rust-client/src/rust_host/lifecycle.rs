@@ -2194,6 +2194,7 @@ fn install_core_scripts(lua: &Lua, ctx: &WorldRef, state: &Rc<RefCell<Lifecycle>
         return Ok(());
     };
     child(&roblox_gui, "Modules", "Folder")?;
+    install_core_gui_objects(lua, ctx, &core_gui, &roblox_gui, may_create)?;
     'modules: for module in modules.iter() {
         let mut parent = roblox_gui.clone();
         let mut names = module.path.split('/').peekable();
@@ -2207,6 +2208,46 @@ fn install_core_scripts(lua: &Lua, ctx: &WorldRef, state: &Rc<RefCell<Lifecycle>
         let mut guard = state.borrow_mut();
         guard.builtin_sources.insert(parent, module.item.clone());
         guard.bump_revision();
+    }
+    Ok(())
+}
+
+/// What the client's CoreScripts make in CoreGui as an experience starts (see
+/// `core_gui_objects`), beside `RobloxGui.Modules`. An object that is already there under
+/// its name is left as it is.
+fn install_core_gui_objects(
+    lua: &Lua,
+    ctx: &WorldRef,
+    core_gui: &str,
+    roblox_gui: &str,
+    may_create: bool,
+) -> Result<()> {
+    use super::core_gui_objects::{Parent, OBJECTS};
+    if !may_create {
+        return Ok(());
+    }
+    for object in OBJECTS {
+        let parent = match object.parent {
+            Parent::CoreGui => core_gui.to_owned(),
+            Parent::RobloxGui => roblox_gui.to_owned(),
+            Parent::TopLevel(name) => match find_named_child(ctx, core_gui, name) {
+                Some(id) => id,
+                None => continue,
+            },
+        };
+        if find_named_child(ctx, &parent, object.name).is_some() {
+            continue;
+        }
+        let value = world::create_internal_instance(lua, ctx, object.class, None)?;
+        let id = world::instance_id(&value).ok_or_else(|| err("could not create a CoreGui Instance"))?;
+        world::set_property(lua, ctx, &id, "Name", json!(object.name))?;
+        for (key, value) in object.properties {
+            world::set_property(lua, ctx, &id, key, value.json())?;
+        }
+        world::set_property(lua, ctx, &id, "Parent", json!({"$ref":parent}))?;
+        if object.name == super::core_gui_objects::DIALOG_LAYER && matches!(object.parent, Parent::CoreGui) {
+            ctx.borrow_mut().engine_dialog_layer = Some(id);
+        }
     }
     Ok(())
 }

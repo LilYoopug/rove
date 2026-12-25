@@ -37,6 +37,7 @@ pub mod closures;
 pub(crate) mod collection_events;
 mod color3_ctors;
 mod compat_members;
+mod core_gui_objects;
 mod core_scripts;
 pub(crate) mod ctor_args;
 pub(crate) mod curves;
