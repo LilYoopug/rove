@@ -104,6 +104,19 @@ fn trace_url_is_safe(raw: &str) -> bool {
         && url.fragment().is_none()
 }
 
+/// The User-Agent of a script's HTTP request. `request()` names the executor
+/// (`Rove/1.00`). `game:HttpGet`/`HttpPost` carry Roblox's own,
+/// `Roblox/WinInet`: Luarmor fetches its loader with `game:HttpGet` and
+/// accepted Rove with that value, so it must not follow the join's
+/// User-Agent (the macOS client's `Roblox/Darwin`).
+fn script_http_user_agent(roblox_headers: bool, identify: bool) -> &'static str {
+    if roblox_headers && !identify {
+        headless_luau::GAME_HTTP_USER_AGENT
+    } else {
+        headless_luau::EXECUTOR_USER_AGENT
+    }
+}
+
 fn response_trace_config() -> Option<HttpResponseTrace> {
     let path = std::env::var_os("RCR_HTTP_RESPONSE_TRACE")?;
     let raw_urls = std::env::var("RCR_HTTP_RESPONSE_TRACE_URLS").ok()?;
@@ -690,13 +703,10 @@ fn operation_with_ws_timeout(v: Value, websocket_timeout: Duration) -> Result<Va
                 // client; `request` names the executor (Luarmor checks both).
                 .set(
                     "User-Agent",
-                    if v["RobloxHeaders"].as_bool() == Some(true)
-                        && v["Identify"].as_bool() != Some(true)
-                    {
-                        crate::client_version::AGENT_PREFIX
-                    } else {
-                        headless_luau::EXECUTOR_USER_AGENT
-                    },
+                    script_http_user_agent(
+                        v["RobloxHeaders"].as_bool() == Some(true),
+                        v["Identify"].as_bool() == Some(true),
+                    ),
                 );
             if let Some(headers) = v["Headers"].as_object() {
                 if headers.len() > 64 {
@@ -958,6 +968,21 @@ fn operation_with_ws_timeout(v: Value, websocket_timeout: Duration) -> Result<Va
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Luarmor accepted Rove with these two exact User-Agents (3 Dec 2026). A
+    // change to either makes its loader kick with "Your executor is not
+    // supported by Luarmor", as happened when game:HttpGet took the join's
+    // macOS User-Agent.
+    #[test]
+    fn script_http_keeps_the_user_agents_luarmor_accepted() {
+        // game:HttpGet / HttpPost
+        assert_eq!(script_http_user_agent(true, false), "Roblox/WinInet");
+        // request()
+        assert_eq!(script_http_user_agent(true, true), "Rove/1.00");
+        assert_eq!(script_http_user_agent(false, true), "Rove/1.00");
+        assert_eq!(script_http_user_agent(false, false), "Rove/1.00");
+        assert_ne!(headless_luau::GAME_HTTP_USER_AGENT, crate::client_version::AGENT_PREFIX);
+    }
     use std::{
         io::{Read, Write},
         net::TcpListener,
