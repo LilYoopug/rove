@@ -1639,19 +1639,68 @@ fn a_real_model_file_cut_short_or_changed_by_one_bit_never_stops_the_reader() {
     super::super::host_io_bindings::close(&lua);
 }
 
-// The same, over every bit of both files, with nothing left out. About a
-// minute in a test build: `cargo test --lib every_bit_of_the_real_model_files
-// -- --ignored --nocapture`.
+// The same, over every bit of both files, with nothing left out: through the
+// check, the reader and the conversion, and then through GetObjects itself,
+// so that the loader behind it reads everything the reader let through. The
+// XML model of the animation fixtures goes the same way, for the loader's
+// own parser. A quarter of an hour in a test build: `cargo test --lib
+// every_bit_of_the_real_model_files -- --ignored --nocapture`.
 #[test]
-#[ignore = "every bit of both real model files; takes about a minute"]
+#[ignore = "every bit of the real model files; takes a quarter of an hour"]
 fn every_bit_of_the_real_model_files_can_change_without_stopping_the_reader() {
+    let mut vm = model_loading_vm();
+    let mut loads = 0;
+    // What GetObjects makes of these bytes. The VM is replaced now and then:
+    // a world keeps the instances it made until its collector has run, and
+    // nothing runs it here.
+    let mut getobjects = |bytes: &[u8]| -> String {
+        if loads == 2000 {
+            super::super::host_io_bindings::close(&vm.0);
+            vm = model_loading_vm();
+            loads = 0;
+        }
+        loads += 1;
+        vm.3.call(vm.0.create_string(bytes).unwrap()).unwrap()
+    };
+    // Every copy of `whole` with one bit changed from `first` on: (loaded,
+    // answered with an error the script caught).
+    let mut every_bit = |whole: &[u8], first: usize| {
+        let (mut loaded, mut answered) = (0, 0);
+        let mut changed = whole.to_vec();
+        for bit in first..whole.len() * 8 {
+            changed[bit / 8] ^= 1 << (bit % 8);
+            let answer = getobjects(&changed);
+            changed[bit / 8] ^= 1 << (bit % 8);
+            if answer.starts_with("loaded ") {
+                loaded += 1;
+            } else {
+                assert!(!answer.is_empty(), "bit {bit}");
+                answered += 1;
+            }
+        }
+        for cut in 0..whole.len() {
+            assert!(!getobjects(&whole[..cut]).is_empty(), "cut at {cut}");
+        }
+        (loaded, answered)
+    };
     for (_, model) in REAL_MODELS {
         let unpacked = super::super::binary_model::unpacked(model, &model_limits()).unwrap();
         for form in [model, &unpacked[..]] {
             let (read, refused) = damaged_copies(form, 1);
             println!("{} bytes: {read} damaged copies read, {refused} refused", form.len());
+            let (loaded, answered) = every_bit(form, 64);
+            println!("{} bytes through GetObjects: {loaded} loaded, {answered} answered with an error", form.len());
+            // The loader is handed only what the reader read.
+            assert!(loaded <= read, "{} bytes: {loaded} loaded, {read} read", form.len());
         }
     }
+    let xml: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../tests/fixtures/animations/two-keyframes.rbxmx"));
+    let (loaded, answered) = every_bit(xml, 0);
+    println!("{} bytes of XML through GetObjects: {loaded} loaded, {answered} answered with an error", xml.len());
+    for (expected, model) in REAL_MODELS {
+        assert_eq!(getobjects(model), expected);
+    }
+    assert!(getobjects(xml).starts_with("loaded 1 "));
     assert_eq!(model_reader_panics(), 0);
 }
 
