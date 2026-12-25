@@ -101,6 +101,14 @@ pub fn parse_results(value: &Value) -> Result<Vec<Game>, String> {
     Ok(results)
 }
 pub fn search(query: &str) -> Result<Vec<Game>, String> {
+    search_at(
+        "https://apis.roblox.com/search-api/omni-search",
+        query,
+        &crate::client_version::current_app_user_agent(),
+    )
+}
+/// `search` against `endpoint`, sent with the real client's User-Agent.
+fn search_at(endpoint: &str, query: &str, user_agent: &str) -> Result<Vec<Game>, String> {
     let query = query.trim();
     if query.is_empty() || query.len() > 200 {
         return Err("Search needs 1–200 characters".into());
@@ -120,9 +128,10 @@ pub fn search(query: &str) -> Result<Vec<Game>, String> {
     // This public search never receives the account cookie.
     let agent = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(15))
+        .user_agent(user_agent)
         .build();
     let response = agent
-        .get("https://apis.roblox.com/search-api/omni-search")
+        .get(endpoint)
         .query("searchQuery", query)
         .query("sessionId", &session)
         .query("pageType", "all")
@@ -146,10 +155,70 @@ pub fn search(query: &str) -> Result<Vec<Game>, String> {
     parse_results(&serde_json::from_slice(&body).map_err(|_| "Search response was not JSON")?)
 }
 
+/// Tests: one HTTP request read on a local listener.
+#[cfg(test)]
+pub(crate) mod wire {
+    use std::io::{BufRead, BufReader, Write};
+
+    /// Answers one request on 127.0.0.1 with a JSON `body`. Returns
+    /// `http://127.0.0.1:<port>` and the request's head: its first line, then
+    /// every header as `name: value`, in the order it came.
+    pub(crate) fn serve_one(body: &'static str) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let read = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut head = Vec::new();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+                head.push(line.trim_end().to_owned());
+            }
+            let mut stream = stream;
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+            head
+        });
+        (base, read)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+    /// The public search carries the real client's User-Agent, and otherwise
+    /// the request it sent before.
+    #[test]
+    fn search_sends_the_real_client_user_agent() {
+        let (base, read) = wire::serve_one(r#"{"searchResults":[]}"#);
+        let user_agent = crate::client_version::app_user_agent("0.751.0.7511587");
+        let endpoint = format!("{base}/search-api/omni-search");
+        assert_eq!(search_at(&endpoint, " obby ", &user_agent), Ok(Vec::new()));
+        let head = read.join().unwrap();
+        assert!(
+            head[0].starts_with("GET /search-api/omni-search?searchQuery=obby&sessionId=")
+                && head[0].ends_with("&pageType=all HTTP/1.1"),
+            "{}",
+            head[0]
+        );
+        assert_eq!(
+            head[1..],
+            [
+                format!("Host: {}", base.trim_start_matches("http://")).as_str(),
+                "User-Agent: Roblox/DarwinRobloxApp/0.751.0.7511587 (GlobalDist; RobloxDirectDownload)",
+                "Accept: application/json",
+                "accept-encoding: gzip",
+            ]
+        );
+    }
     #[test]
     fn accepts_only_real_public_place_links_and_safe_ids() {
         assert_eq!(place_id("189707"), Some(189707));

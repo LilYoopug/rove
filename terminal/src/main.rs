@@ -21,6 +21,15 @@ extern crate self as rove_client_core;
 #[allow(dead_code)]
 mod memory_budget;
 mod search;
+// The real Roblox client's User-Agent with the live version, from the session
+// worker's own module: the engine's copy in an embedded build, the same file
+// by path otherwise.
+#[cfg(feature = "embedded-worker")]
+use headless_luau::client_version;
+#[cfg(not(feature = "embedded-worker"))]
+#[path = "../../rust-client/src/client_version.rs"]
+#[allow(dead_code)]
+mod client_version;
 mod syntax;
 mod theme;
 mod ui;

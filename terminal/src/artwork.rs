@@ -98,10 +98,12 @@ impl Loader {
     }
 }
 
-fn client() -> ureq::Agent {
+/// Public calls with the real client's User-Agent (`user_agent`).
+fn client(user_agent: &str) -> ureq::Agent {
     ureq::AgentBuilder::new()
         .redirects(0)
         .timeout(Duration::from_secs(6))
+        .user_agent(user_agent)
         .build()
 }
 fn body(response: ureq::Response, limit: usize) -> Result<Vec<u8>, String> {
@@ -188,7 +190,8 @@ fn download(agent: &ureq::Agent, url: &str, size: (u32, u32)) -> Result<Arc<Dyna
     decode(body(response, 3 * 1024 * 1024)?, size.0, size.1)
 }
 fn load(game: &Game) -> Result<Artwork, String> {
-    let agent = client();
+    // On the loader's own thread: the version may wait for clientsettings.
+    let agent = client(&crate::client_version::current_app_user_agent());
     let universe = if let Some(id) = game.universe_id {
         id
     } else {
@@ -247,7 +250,39 @@ fn load(game: &Game) -> Result<Artwork, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::search::wire;
     use serde_json::json;
+    /// The artwork lookups and image downloads carry the real client's
+    /// User-Agent, and otherwise the requests they sent before.
+    #[test]
+    fn artwork_calls_send_the_real_client_user_agent() {
+        let user_agent = crate::client_version::app_user_agent("0.751.0.7511587");
+        let agent_line = "User-Agent: Roblox/DarwinRobloxApp/0.751.0.7511587 (GlobalDist; RobloxDirectDownload)";
+        let (base, read) = wire::serve_one(r#"{"universeId":65241}"#);
+        let reply = json(client(&user_agent).get(&format!("{base}/universes/v1/places/189707/universe"))).unwrap();
+        assert_eq!(reply["universeId"], 65241);
+        let head = read.join().unwrap();
+        let host = format!("Host: {}", base.trim_start_matches("http://"));
+        assert_eq!(
+            head,
+            [
+                "GET /universes/v1/places/189707/universe HTTP/1.1",
+                host.as_str(),
+                agent_line,
+                "Accept: application/json",
+                "accept-encoding: gzip",
+            ]
+        );
+        // An image, as `download` asks for it (which takes only rbxcdn.com).
+        let (base, read) = wire::serve_one("{}");
+        assert_eq!(client(&user_agent).get(&format!("{base}/cover.png")).call().unwrap().status(), 200);
+        let head = read.join().unwrap();
+        let host = format!("Host: {}", base.trim_start_matches("http://"));
+        assert_eq!(
+            head,
+            ["GET /cover.png HTTP/1.1", host.as_str(), agent_line, "Accept: */*", "accept-encoding: gzip"]
+        );
+    }
     #[test]
     fn only_completed_art_for_the_selected_universe_is_used() {
         let url = "https://tr.rbxcdn.com/cover.png";
