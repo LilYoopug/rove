@@ -1009,7 +1009,11 @@ int co_resume(lua_State* L, lua_State* co, int narg, bool can_yield) {
     if (hold) rove_preempt_held++;
     const int status = lua_resume(co, L, narg);
     if (hold) rove_preempt_held--;
-    if (status != LUA_YIELD && status != LUA_BREAK && rove_thread_ended) rove_thread_ended(co, 0);
+    // co ended if it returned, or failed: its own status is then the error's.
+    // A resume the VM refused to start ("C stack overflow" at the C-call
+    // limit) also returns an error but leaves co suspended as it was.
+    if (rove_thread_ended && (status == LUA_OK || (status != LUA_YIELD && status != LUA_BREAK && co->status == status)))
+        rove_thread_ended(co, 0);
     if (status == LUA_OK || status == LUA_YIELD) {
         const int nres = int(co->top - co->base);
         if (status == LUA_YIELD && nres == 1) {

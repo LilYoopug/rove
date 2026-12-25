@@ -114,6 +114,55 @@ fn a_job_the_script_resumes_to_its_end_is_reported_finished() {
 }
 
 #[test]
+fn a_resume_refused_at_the_c_call_limit_leaves_the_task_its_record() {
+    // At the C-call limit the VM refuses to resume a coroutine ("C stack
+    // overflow") and leaves it suspended as it was. Such a resume also returns
+    // an error, and it was taken for the end of the task: the task, still
+    // waiting, lost its record and was reported finished.
+    let (lua, scheduler) = runtime();
+    let job = enqueue_with_policy(
+        &lua,
+        lua.load("target = coroutine.running() while true do coroutine.yield() end").into_function().unwrap(),
+        MultiValue::new(),
+        TaskPolicy::default(),
+    )
+    .unwrap();
+    step(&lua, &scheduler, Instant::now(), Duration::from_millis(50));
+    assert!(matches!(take_outcome(&scheduler, &job), Some(TaskOutcome::Yielded(_))));
+    assert_eq!(records(&scheduler), (1, 1));
+    run(
+        &lua,
+        &scheduler,
+        r#"local function at(n, f)
+            for _ = 1, n do f = coroutine.wrap(f) end
+            return pcall(f)
+        end
+        -- The depth at which a resume is refused, found with coroutines of
+        -- its own: one level less, a resumed coroutine runs and fails there.
+        local limit
+        for n = 120, 240 do
+            local probe = coroutine.create(function() end)
+            local ok, resumed = at(n, function() return coroutine.resume(probe) end)
+            if ok and resumed == false and coroutine.status(probe) == "suspended" then limit = n break end
+        end
+        assert(limit, "no depth refused a resume")
+        local _, resumed, problem = at(limit, function() return coroutine.resume(target) end)
+        refused = resumed == false and tostring(problem) or nil
+        status = coroutine.status(target)"#,
+    );
+    let (refused, status): (Option<String>, String) = lua.load("return refused, status").eval().unwrap();
+    assert!(refused.as_deref().is_some_and(|text| text.contains("C stack overflow")), "{refused:?}");
+    assert_eq!(status, "suspended");
+    assert_eq!(records(&scheduler), (1, 1), "the task the VM did not resume lost its record");
+    assert!(take_outcome(&scheduler, &job).is_none(), "the task was reported finished");
+    // It runs on as before, and its end is still seen.
+    run(&lua, &scheduler, "assert(coroutine.resume(target)) assert(coroutine.status(target) == 'suspended')");
+    assert_eq!(records(&scheduler), (1, 1));
+    run(&lua, &scheduler, "assert(coroutine.close(target)) target = nil");
+    assert_eq!(records(&scheduler), (0, 0));
+}
+
+#[test]
 fn a_task_closed_while_it_is_suspended_leaves_no_record() {
     let (lua, scheduler) = runtime();
     run(&lua, &scheduler, SUSPENDED);
