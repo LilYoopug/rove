@@ -212,11 +212,18 @@ enum ResetCallbackState {
     Bindable(String),
 }
 
+/// `GetCore("ChatActive")`: the chat window's `Visible` as CoreScripts' NewChat keeps it,
+/// which is whatever value `SetCore("ChatActive", value)` last handed over.
+enum ChatActive {
+    Bool(bool),
+    Value(mlua::RegistryKey),
+}
+
 struct StarterGuiState {
     core_gui_enabled: HashMap<String, bool>,
     topbar_enabled: bool,
     dev_console_visible: bool,
-    chat_active: bool,
+    chat_active: ChatActive,
     avatar_context_menu_enabled: bool,
     /// The Player the avatar context menu is open on (`AvatarContextMenuTarget`).
     avatar_context_menu_target: Option<String>,
@@ -238,7 +245,7 @@ impl Default for StarterGuiState {
             dev_console_visible: false,
             // CoreScripts' ChatSelector starts with `Visible = not VRService.VREnabled` and
             // NewChat with `Visible = true`: the chat window is open on a desktop client.
-            chat_active: true,
+            chat_active: ChatActive::Bool(true),
             avatar_context_menu_enabled: false,
             avatar_context_menu_target: None,
             points_notifications_active: true,
@@ -3650,10 +3657,12 @@ fn starter_gui_method(
             let key = core_key_arg(&values[0], "SetCore")?;
             let value = &values[1];
             match key.as_str() {
+                // CoreScripts' TopBar registerSetCores (both the module and InExperienceTopBar's
+                // store, June and December 2026 copies): `error(..., 2)` with this text.
                 "TopbarEnabled" => {
                     let Value::Boolean(enabled) = value else {
                         return Err(mlua::Error::RuntimeError(
-                            "SetCore TopbarEnabled expects a boolean".into(),
+                            "SetCore TopbarEnabled argument must be a boolean".into(),
                         ));
                     };
                     with_starter_gui_state(lua, ctx, |state| state.topbar_enabled = *enabled);
@@ -3666,13 +3675,16 @@ fn starter_gui_method(
                     };
                     set_dev_console_visible(lua, ctx, *visible);
                 }
+                // CoreScripts' ChatSelector fires its ChatActiveChanged signal with whatever it
+                // is given, and NewChat keeps that as the chat window's Visible, which
+                // GetCore("ChatActive") reads back: no value is refused (June and December
+                // 2026 copies of Modules/ChatSelector and Modules/NewChat).
                 "ChatActive" => {
-                    let Value::Boolean(active) = value else {
-                        return Err(mlua::Error::RuntimeError(
-                            "SetCore ChatActive expects a boolean".into(),
-                        ));
+                    let active = match value {
+                        Value::Boolean(active) => ChatActive::Bool(*active),
+                        other => ChatActive::Value(lua.create_registry_value(other.clone())?),
                     };
-                    with_starter_gui_state(lua, ctx, |state| state.chat_active = *active);
+                    with_starter_gui_state(lua, ctx, |state| state.chat_active = active);
                 }
                 // CoreScripts' AvatarContextMenu registers both names with one function,
                 // which keeps `not not value` (0.751 CoreScripts/AvatarContextMenu.lua).
@@ -3717,25 +3729,21 @@ fn starter_gui_method(
                 // until then a write of any value is only kept for that window
                 // (0.751 CoreScripts: Modules/ChatSelector.lua, Modules/NewChat.lua).
                 "ChatWindowPosition" | "ChatWindowSize" | "ChatBarDisabled" => {}
+                // CoreScripts/NotificationScript2 keeps a boolean and ignores any other value
+                // without an error (June and December 2026 copies).
                 "PointsNotificationsActive" => {
-                    let Value::Boolean(active) = value else {
-                        return Err(mlua::Error::RuntimeError(
-                            "SetCore PointsNotificationsActive expects a boolean".into(),
-                        ));
-                    };
-                    with_starter_gui_state(lua, ctx, |state| {
-                        state.points_notifications_active = *active
-                    });
+                    if let Value::Boolean(active) = value {
+                        with_starter_gui_state(lua, ctx, |state| {
+                            state.points_notifications_active = *active
+                        });
+                    }
                 }
                 "BadgesNotificationsActive" => {
-                    let Value::Boolean(active) = value else {
-                        return Err(mlua::Error::RuntimeError(
-                            "SetCore BadgesNotificationsActive expects a boolean".into(),
-                        ));
-                    };
-                    with_starter_gui_state(lua, ctx, |state| {
-                        state.badges_notifications_active = *active
-                    });
+                    if let Value::Boolean(active) = value {
+                        with_starter_gui_state(lua, ctx, |state| {
+                            state.badges_notifications_active = *active
+                        });
+                    }
                 }
                 "ResetButtonCallback" => match value {
                     Value::Boolean(enabled) => {
@@ -3913,11 +3921,13 @@ fn starter_gui_method(
                     ctx,
                     |state| state.dev_console_visible,
                 ))),
-                "ChatActive" => out.push_back(Value::Boolean(with_starter_gui_state(
-                    lua,
-                    ctx,
-                    |state| state.chat_active,
-                ))),
+                "ChatActive" => {
+                    let active = with_starter_gui_state(lua, ctx, |state| match &state.chat_active {
+                        ChatActive::Bool(active) => Ok(Value::Boolean(*active)),
+                        ChatActive::Value(key) => lua.registry_value::<Value>(key),
+                    })?;
+                    out.push_back(active);
+                }
                 "AvatarContextMenuEnabled" => out.push_back(Value::Boolean(
                     with_starter_gui_state(lua, ctx, |state| state.avatar_context_menu_enabled),
                 )),

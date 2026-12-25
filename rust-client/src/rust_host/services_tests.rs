@@ -1496,7 +1496,8 @@ fn starter_gui_tracks_core_gui_enabled_all_and_setcore_getcore_contracts() {
         assert(not pcall(function() sg:SetCore("SendNotification", "not_a_table") end))
         assert(not pcall(function() sg:SetCore("TopbarEnabled", "false") end))
         assert(not pcall(function() sg:SetCore("DevConsoleVisible", 1) end))
-        assert(not pcall(function() sg:SetCore("ChatActive", nil) end))
+        -- ChatSelector takes any value for ChatActive, nil included, and GetCore reads it back
+        assert(pcall(function() sg:SetCore("ChatActive", nil) end) and sg:GetCore("ChatActive") == nil)
         assert(not pcall(function() sg:SetCore("UnregisteredCoreKey", true) end))
         assert(not pcall(function() sg:GetCore("UnregisteredCoreKey") end))
     "#,

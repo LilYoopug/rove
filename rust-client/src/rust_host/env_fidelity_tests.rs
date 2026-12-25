@@ -1121,6 +1121,63 @@ fn chat_starts_active_and_a_system_message_of_any_value_is_taken() {
 }
 
 #[test]
+fn chat_and_notification_cores_take_values_the_way_the_core_scripts_do() {
+    // The CoreScripts (June and December 2026 copies) settle what these cores do with a
+    // value that is not a boolean, where Rove raised "SetCore <name> expects a boolean":
+    // - ChatSelector fires ChatActiveChanged with any value and NewChat keeps it as the
+    //   window's Visible, which GetCore("ChatActive") returns;
+    // - NotificationScript2 sets Points/BadgesNotificationsActive only from a boolean and
+    //   ignores anything else without an error;
+    // - TopBar's registerSetCores refuses a non-boolean TopbarEnabled with
+    //   `error("SetCore TopbarEnabled argument must be a boolean", 2)`.
+    let (lua, _ctx, sched) = setup();
+    run(
+        &lua,
+        &sched,
+        r#"
+        local sg = game:GetService("StarterGui")
+        local t = {}
+        for _, value in { "text", 0, t, workspace, false, true } do
+            local ok, err = pcall(function() sg:SetCore("ChatActive", value) end)
+            assert(ok, typeof(value) .. ": " .. tostring(err))
+            assert(rawequal(sg:GetCore("ChatActive"), value), typeof(value))
+        end
+        sg:SetCore("ChatActive", t)
+        assert(rawequal(sg:GetCore("ChatActive"), t), "the same table comes back")
+        assert(pcall(function() sg:SetCore("ChatActive", nil) end))
+        assert(sg:GetCore("ChatActive") == nil)
+        sg:SetCore("ChatActive", true)
+        assert(sg:GetCore("ChatActive") == true)
+
+        for _, name in { "PointsNotificationsActive", "BadgesNotificationsActive" } do
+            assert(sg:GetCore(name) == true, name)
+            sg:SetCore(name, false)
+            assert(sg:GetCore(name) == false, name)
+            for _, value in { "true", 1, {}, workspace } do
+                local ok, err = pcall(function() sg:SetCore(name, value) end)
+                assert(ok, name .. " " .. typeof(value) .. ": " .. tostring(err))
+                assert(sg:GetCore(name) == false, name .. " keeps its boolean")
+            end
+            assert(pcall(function() sg:SetCore(name, nil) end))
+            assert(sg:GetCore(name) == false, name)
+            sg:SetCore(name, true)
+            assert(sg:GetCore(name) == true, name)
+        end
+
+        local function topbar(value)
+            local ok, msg = pcall(function() sg:SetCore("TopbarEnabled", value) end)
+            assert(not ok, typeof(value))
+            return tostring(msg)
+        end
+        for _, msg in { topbar("false"), topbar(0), topbar({}), topbar(nil) } do
+            assert(msg:find("SetCore TopbarEnabled argument must be a boolean", 1, true), msg)
+        end
+        assert(sg:GetCore("TopbarEnabled") == true)
+    "#,
+    );
+}
+
+#[test]
 fn children_named_like_undeclared_signals_are_found_and_require_rejects_non_instances() {
     // Pet Simulator 99 keeps a ModuleScript named "RenderStepped" and requires
     // folder.RenderStepped: on Roblox a class without that event finds the child.
