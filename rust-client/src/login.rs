@@ -246,7 +246,7 @@ const ISSUED_JOIN_FIELDS: &[&str] = &[
     "ImageTranslationContentVariantType",
 ];
 
-/// Keep only issued fields needed by packets 138/144, rather than retaining
+/// Keep only issued fields needed by packets 138/144 and the runtime, rather than retaining
 /// the whole HTTPS allocation document and its unrelated transport metadata.
 pub(crate) fn retain_issued_game_fields(join: &serde_json::Map<String, Value>) -> Value {
     let mut fields = serde_json::Map::new();
@@ -802,7 +802,13 @@ mod tests {
         let mut join = json!({"UserId":42,"ClientTicket":"owned-ticket","SessionId":"owned-session",
             "RawJoinData":"issued-data","CountryCode":"US","AgeChecked":1,"NetStackTokenValue":"do-not-retain"});
         join["ExtraLargeUnrelatedObject"] = json!(["ignored"]);
+        join["CreatorType"] = json!("Group");
+        join["CreatorId"] = json!(9000000001_u64);
+        join["PlaceVersion"] = json!(823);
         let compact = retain_issued_game_fields(join.as_object().unwrap());
+        assert_eq!(compact["CreatorType"], 1);
+        assert_eq!(compact["CreatorId"], 9000000001_u64);
+        assert_eq!(compact["PlaceVersion"], 823);
         assert_eq!(
             protocol_sync(&join, None, Some((13, 14))).unwrap(),
             protocol_sync(&compact, None, Some((13, 14))).unwrap()
@@ -813,6 +819,15 @@ mod tests {
         );
         assert!(compact.get("NetStackTokenValue").is_none());
         assert!(compact.get("ExtraLargeUnrelatedObject").is_none());
+        for (id, kind) in [
+            (json!(0), json!(1)),
+            (json!(42), json!(2)),
+            (json!(9007199254740992_u64), json!("User")),
+            (json!(42), Value::Null),
+        ] {
+            let input = json!({"CreatorId":id,"CreatorType":kind,"PlaceVersion":2147483648_u64});
+            assert_eq!(retain_issued_game_fields(input.as_object().unwrap()), json!({}));
+        }
     }
 
     #[test]
