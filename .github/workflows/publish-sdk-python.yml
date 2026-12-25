@@ -1,0 +1,55 @@
+# Publishes the Python SDK (sdk/python, PyPI project "rove-sdk") with PyPI trusted publishing:
+# no token is stored anywhere; PyPI trusts this workflow file in alexkkork/rove, environment "pypi".
+# Release: bump the version in sdk/python/pyproject.toml, then push a tag sdk-python-v<that version>.
+name: Publish Python SDK
+
+on:
+  push:
+    tags: ["sdk-python-v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Tag matches the package version
+        if: startsWith(github.ref, 'refs/tags/sdk-python-v')
+        run: |
+          want="${GITHUB_REF_NAME#sdk-python-v}"
+          have=$(python3 -c "import tomllib; print(tomllib.load(open('sdk/python/pyproject.toml','rb'))['project']['version'])")
+          echo "tag $want, pyproject $have"
+          test "$want" = "$have"
+      - name: Build wheel and sdist
+        run: |
+          python -m pip install --upgrade build
+          python -m build sdk/python --outdir dist
+      - name: Install the wheel and import it
+        run: |
+          python -m pip install dist/*.whl
+          python -c "import rove; print('rove', getattr(rove, '__version__', '?'))"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: python-sdk-dist
+          path: dist/
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/rove-sdk
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: python-sdk-dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1
