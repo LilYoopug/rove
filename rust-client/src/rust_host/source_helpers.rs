@@ -1121,6 +1121,97 @@ fn read_workspace_model_bytes(lua: &Lua, state: &Rc<RefCell<LocalState>>, uri: &
         .ok_or_else(|| err("workspace model file does not exist"))
 }
 
+/// The Roblox asset a GetObjects URI names ("rbxassetid://N" or a
+/// roblox.com/asset URL), unless this VM's workspace serves that URI.
+fn remote_model_reference(lua: &Lua, uri: &str) -> Option<String> {
+    use crate::animation_assets::Reference;
+    if with_workspace_asset(lua, uri, |_| ()).is_some() {
+        return None;
+    }
+    match Reference::parse(uri.trim()) {
+        Ok(reference @ Reference::Roblox(_)) => Some(reference.canonical()),
+        _ => None,
+    }
+}
+
+/// A model file as the XML the loader reads. Roblox delivers almost every
+/// model in its binary format ("<roblox!").
+fn model_xml(bytes: &[u8]) -> mlua::Result<std::borrow::Cow<'_, [u8]>> {
+    if !bytes.starts_with(b"<roblox!") {
+        return Ok(std::borrow::Cow::Borrowed(bytes));
+    }
+    let dom = ::rbx_binary::from_reader(bytes)
+        .map_err(|error| err(format!("GetObjects: the model file does not parse: {error}")))?;
+    let mut xml = Vec::new();
+    let options = ::rbx_xml::EncodeOptions::new()
+        .property_behavior(::rbx_xml::EncodePropertyBehavior::WriteUnknown);
+    ::rbx_xml::to_writer(&mut xml, &dom, dom.root().children(), options)
+        .map_err(|error| err(format!("GetObjects: the model file does not convert: {error}")))?;
+    Ok(std::borrow::Cow::Owned(xml))
+}
+
+fn load_model_objects(lua: &Lua, ctx: &WorldRef, bytes: &[u8]) -> mlua::Result<Table> {
+    rbx_xml::load_objects_from_xml_bytes(lua, ctx, &model_xml(bytes)?)
+}
+
+/// Starts downloading a Roblox model asset away from the VM's thread. The
+/// function returned answers nil while the download runs and the loaded
+/// objects once it has finished; called with `true` it waits for the answer.
+fn fetch_model_objects(
+    lua: &Lua,
+    world: std::rc::Weak<RefCell<super::world::World>>,
+    reference: String,
+) -> mlua::Result<Function> {
+    use crate::animation_assets::AnimationBackend;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc, Arc,
+    };
+    let Some(backend) = lua.app_data_ref::<Arc<dyn AnimationBackend>>().map(|backend| backend.clone()) else {
+        return Err(err(format!("GetObjects: {reference} cannot be downloaded in this VM")));
+    };
+    // Each download holds a thread: a script cannot start more than a few at once.
+    static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+    struct Permit;
+    impl Drop for Permit {
+        fn drop(&mut self) {
+            ACTIVE.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+    if ACTIVE
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |active| (active < 8).then_some(active + 1))
+        .is_err()
+    {
+        return Err(err("GetObjects: too many downloads are running"));
+    }
+    let permit = Permit;
+    let (tx, rx) = mpsc::sync_channel(1);
+    let asset = reference.clone();
+    std::thread::Builder::new()
+        .name("rove-getobjects".into())
+        .spawn(move || {
+            let _permit = permit;
+            let _ = tx.send(backend.content_bytes(&asset));
+        })
+        .map_err(mlua::Error::external)?;
+    lua.create_function(move |lua, wait: Option<bool>| {
+        let answer = if wait.unwrap_or(false) {
+            rx.recv_timeout(Duration::from_secs(60)).ok()
+        } else {
+            match rx.try_recv() {
+                Ok(answer) => Some(answer),
+                Err(mpsc::TryRecvError::Empty) => return Ok(Value::Nil),
+                Err(mpsc::TryRecvError::Disconnected) => None,
+            }
+        };
+        let bytes = answer
+            .ok_or_else(|| err(format!("GetObjects: the download of {reference} stopped")))?
+            .map_err(|error| err(format!("GetObjects: {reference} could not be downloaded ({})", error.code())))?;
+        let ctx = world.upgrade().ok_or_else(|| err("world has been released"))?;
+        Ok(Value::Table(load_model_objects(lua, &ctx, &bytes)?))
+    })
+}
+
 fn game_get_objects_getter(
     lua: &Lua,
     ctx: &WorldRef,
@@ -4401,24 +4492,29 @@ pub fn install(lua: &Lua, world: &WorldRef) -> mlua::Result<()> {
         register_save_game(lua, world, &set_executor_global)?;
     }
 
+    // GetObjects(uri) and game:GetObjects(uri). A file in this VM's workspace
+    // loads at once. A Roblox asset ("rbxassetid://N", which is how scripts
+    // ship their interfaces) is downloaded first, and the calling thread
+    // waits for it as it does for HttpGet.
     let get_obj_world = Rc::downgrade(world);
     let get_obj_state = state.clone();
-    let get_objects_global = lua.create_function(move |lua, uri: Value| {
+    let get_objects_start = lua.create_function(move |lua, uri: Value| -> mlua::Result<(Value, Value)> {
         let Value::String(uri_s) = uri else {
             return Err(err("GetObjects asset URI must be a string"));
         };
         let uri_str = uri_s.to_str()?;
+        if let Some(reference) = remote_model_reference(lua, &uri_str) {
+            let poll = fetch_model_objects(lua, get_obj_world.clone(), reference)?;
+            return Ok((Value::Nil, Value::Function(poll)));
+        }
         let ctx = get_obj_world
             .upgrade()
             .ok_or_else(|| err("world has been released"))?;
         let bytes = read_workspace_model_bytes(lua, &get_obj_state, &uri_str)?;
-        rbx_xml::load_objects_from_xml_bytes(lua, &ctx, &bytes)
+        Ok((Value::Table(load_model_objects(lua, &ctx, &bytes)?), Value::Nil))
     })?;
-    set_executor_global("GetObjects", get_objects_global)?;
-
     let dm_obj_world = Rc::downgrade(world);
-    let dm_obj_state = state.clone();
-    let dm_get_objects = lua.create_function(move |lua, (receiver, uri): (Value, Value)| {
+    let get_objects_receiver = lua.create_function(move |_, receiver: Value| {
         let ctx = dm_obj_world
             .upgrade()
             .ok_or_else(|| err("world has been released"))?;
@@ -4428,13 +4524,39 @@ pub fn install(lua: &Lua, world: &WorldRef) -> mlua::Result<()> {
         {
             return Err(err("GetObjects requires DataModel"));
         }
-        let Value::String(uri_s) = uri else {
-            return Err(err("GetObjects asset URI must be a string"));
-        };
-        let uri_str = uri_s.to_str()?;
-        let bytes = read_workspace_model_bytes(lua, &dm_obj_state, &uri_str)?;
-        rbx_xml::load_objects_from_xml_bytes(lua, &ctx, &bytes)
+        Ok(())
     })?;
+    let (get_objects_global, dm_get_objects): (Function, Function) = lua
+        .load(
+            r#"
+            local start, receiver = ...
+            local isyieldable = coroutine.isyieldable
+            local function objects(uri)
+                local loaded, poll = start(uri)
+                if poll then
+                    if not isyieldable() then
+                        return poll(true)
+                    end
+                    repeat
+                        task.wait()
+                        loaded = poll()
+                    until loaded
+                end
+                return loaded
+            end
+            return objects, function(self, uri)
+                receiver(self)
+                return objects(uri)
+            end
+        "#,
+        )
+        .set_name("=[C]")
+        .call((get_objects_start, get_objects_receiver))?;
+    super::closures::mark_executor_closure(lua, &get_objects_global)?;
+    super::closures::mark_executor_closure(lua, &dm_get_objects)?;
+    let get_objects_global = super::closures::wrap_builtin(lua, get_objects_global, "GetObjects")?;
+    let dm_get_objects = super::closures::wrap_builtin(lua, dm_get_objects, "GetObjects")?;
+    set_executor_global("GetObjects", get_objects_global)?;
     super::closures::mark_executor_closure(lua, &dm_get_objects)?;
     state.borrow_mut().game_get_objects = Some(lua.create_registry_value(dm_get_objects)?);
     super::world::register_keyed_getter(world, "GetObjects", game_get_objects_getter);

@@ -1078,3 +1078,148 @@ fn saveinstance_too_big_with_shared_strings_is_saved_without_them() {
     rbx_xml::set_xml_limit(rbx_xml::MAX_XML_BYTES);
     super::super::host_io_bindings::close(&lua);
 }
+
+// Scripts ship their interfaces as Roblox models and load them with
+// game:GetObjects("rbxassetid://N") (Rayfield does). Roblox delivers a model
+// in its binary format.
+#[test]
+fn getobjects_downloads_a_roblox_asset_and_reads_the_binary_model_format() {
+    use crate::animation_assets::{AnimationBackend, AssetError};
+    use ::rbx_dom_weak::{
+        types::{Color3, UDim, UDim2},
+        InstanceBuilder, WeakDom,
+    };
+    use std::sync::Arc;
+
+    let dom = WeakDom::new(
+        InstanceBuilder::new("Folder").with_child(
+            InstanceBuilder::new("ScreenGui")
+                .with_name("Interface")
+                .with_property("ResetOnSpawn", false)
+                .with_child(
+                    InstanceBuilder::new("Frame")
+                        .with_name("Main")
+                        .with_property("Size", UDim2::new(UDim::new(0.0, 500), UDim::new(0.0, 475)))
+                        .with_property("BackgroundColor3", Color3::new(0.25, 0.5, 0.75))
+                        .with_property("Visible", false)
+                        .with_child(
+                            InstanceBuilder::new("TextLabel")
+                                .with_name("Title")
+                                .with_property("Text", "Rayfield")
+                                .with_property("TextSize", 14.0f32),
+                        )
+                        .with_child(
+                            InstanceBuilder::new("UICorner")
+                                .with_property("CornerRadius", UDim::new(0.0, 9)),
+                        ),
+                ),
+        ),
+    );
+    let mut model = Vec::new();
+    ::rbx_binary::to_writer(&mut model, &dom, dom.root().children()).unwrap();
+    assert!(model.starts_with(b"<roblox!"));
+
+    struct Delivery(Vec<u8>);
+    impl AnimationBackend for Delivery {
+        fn load(&self, _: &str) -> Result<serde_json::Value, AssetError> {
+            Err(AssetError::LocalUnavailable)
+        }
+        fn content_bytes(&self, reference: &str) -> Result<Vec<u8>, AssetError> {
+            if reference == "rbxassetid://10804731440" {
+                Ok(self.0.clone())
+            } else {
+                Err(AssetError::LocalUnavailable)
+            }
+        }
+    }
+
+    let lua = Lua::new();
+    let world = Rc::new(RefCell::new(
+        World::from_snapshot(
+            &json!({
+                "version": 1,
+                "sequence": 1,
+                "services": { "Workspace": "ws" },
+                "nodes": [
+                    { "id": "game", "class_name": "DataModel", "name": "Game", "parent": null, "properties": {} },
+                    { "id": "ws", "class_name": "Workspace", "name": "Workspace", "parent": "game", "properties": {} }
+                ]
+            }),
+            None,
+        )
+        .unwrap(),
+    ));
+    let scheduler = Rc::new(RefCell::new(super::super::scheduler::Scheduler::new()));
+    super::super::scheduler::install(&lua, &scheduler).unwrap();
+    super::super::install_bindings(&lua, &world).unwrap();
+    lua.globals().set("model_bytes", lua.create_string(&model).unwrap()).unwrap();
+
+    // Without a delivery service the asset cannot be fetched, and the call says so.
+    let error = lua
+        .load(r#"return tostring(select(2, pcall(game.GetObjects, game, "rbxassetid://10804731440")))"#)
+        .eval::<String>()
+        .unwrap();
+    assert!(error.contains("rbxassetid://10804731440") && error.contains("downloaded"), "{error}");
+
+    lua.set_app_data(Arc::new(Delivery(model)) as Arc<dyn AnimationBackend>);
+    lua.load(
+        r#"
+        local function check(objects)
+            assert(type(objects) == "table" and #objects == 1, "one root object")
+            local gui = objects[1]
+            assert(gui.ClassName == "ScreenGui" and gui.Name == "Interface" and gui.Parent == nil)
+            assert(gui.ResetOnSpawn == false)
+            local main = gui.Main
+            assert(main.ClassName == "Frame" and main.Visible == false)
+            assert(main.Size == UDim2.new(0, 500, 0, 475), tostring(main.Size))
+            local color = main.BackgroundColor3
+            assert(math.abs(color.R - 0.25) < 1e-6 and math.abs(color.G - 0.5) < 1e-6 and math.abs(color.B - 0.75) < 1e-6, tostring(color))
+            assert(main.Title.Text == "Rayfield" and main.Title.TextSize == 14)
+            assert(main.UICorner.CornerRadius == UDim.new(0, 9), tostring(main.UICorner.CornerRadius))
+            return gui
+        end
+
+        -- Called where it cannot yield, it waits for the download.
+        local first = check(game:GetObjects("rbxassetid://10804731440"))
+        local second = check(GetObjects("https://www.roblox.com/asset/?id=10804731440"))
+        assert(first ~= second, "each call builds new objects")
+
+        -- In a script's thread it yields until the download has finished.
+        yielded_done = false
+        task.spawn(function()
+            check(game:GetObjects("rbxassetid://10804731440"))
+            yielded_done = true
+        end)
+
+        -- A binary model file in the workspace loads the same way.
+        writefile("models/interface.rbxm", model_bytes)
+        check(GetObjects("models/interface.rbxm"))
+        check(game:GetObjects(getcustomasset("models/interface.rbxm")))
+
+        -- An asset Roblox does not deliver is an error, not an empty list.
+        local ok, message = pcall(game.GetObjects, game, "rbxassetid://5")
+        assert(not ok and string.find(tostring(message), "rbxassetid://5 could not be downloaded", 1, true), tostring(message))
+        assert(not pcall(game.GetObjects, workspace, "rbxassetid://10804731440"))
+        assert(isexecutorclosure(GetObjects) and isexecutorclosure(game.GetObjects))
+        assert(debug.info(game.GetObjects, "s") == "[C]" and debug.info(GetObjects, "n") == "GetObjects")
+    "#,
+    )
+    .exec()
+    .unwrap();
+    let done = |lua: &Lua| lua.globals().get::<bool>("yielded_done").unwrap();
+    for i in 0..500u64 {
+        if done(&lua) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+        let report = super::super::scheduler::step(
+            &lua,
+            &scheduler,
+            Instant::now() + Duration::from_millis(i * 20),
+            Duration::from_millis(100),
+        );
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+    }
+    assert!(done(&lua), "the yielding call never finished");
+    super::super::host_io_bindings::close(&lua);
+}
