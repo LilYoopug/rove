@@ -964,11 +964,16 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
       end
       WebSocket.Connect=WebSocket.connect
       ws=WebSocket; Websocket=WebSocket; websocket=WebSocket
+      -- Roblox reports a non-2xx answer from HttpGet/HttpPost as "HTTP 404 (Not Found)":
+      -- the status code, then the server's reason phrase in brackets.
+      local function httpStatusError(result)
+        return "HTTP "..tostring(result.StatusCode).." ("..tostring(result.StatusMessage or "")..")"
+      end
       local function doHttpGet(url,cache)
         assert(type(url)=="string","HttpGet URL must be text")
         assert(cache==nil or type(cache)=="boolean","HttpGet cache flag must be boolean")
         local result=sendRequest({Url=url,Method="GET"}, false, true)
-        assert(result.Success,"HttpGet failed with HTTP status "..tostring(result.StatusCode).." "..tostring(result.StatusMessage))
+        if not result.Success then error(httpStatusError(result),0) end
         return result.Body
       end
       HttpGet=doHttpGet; httpget=doHttpGet; http.HttpGet=doHttpGet
@@ -1015,7 +1020,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
           merged[ctKey]="application/json"
         end
         local result=sendRequest({Url=url,Method="POST",Body=data,Headers=merged}, false, true)
-        assert(result.Success,"HttpPost failed with HTTP status "..tostring(result.StatusCode).." "..tostring(result.StatusMessage))
+        if not result.Success then error(httpStatusError(result),0) end
         return result.Body
       end
       HttpPost=doHttpPost; httppost=doHttpPost; http.HttpPost=doHttpPost

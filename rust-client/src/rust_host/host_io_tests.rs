@@ -316,6 +316,81 @@ fn game_http_get_inside_nested_script_resumed_coroutines_returns_its_body() {
 }
 
 #[test]
+fn http_get_and_post_report_a_failed_status_the_way_roblox_does() {
+    // Roblox raises "HTTP 404 (Not Found)" from game:HttpGet / HttpPost: the status
+    // code, then the server's reason phrase in brackets. Scripts match on that text.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/gone", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        for status in ["404 Not Found", "503 Backend.max_conn reached"] {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut input = Vec::new();
+            while !input.ends_with(b"\r\n\r\n") {
+                let mut byte = [0];
+                stream.read_exact(&mut byte).unwrap();
+                input.push(byte[0]);
+                assert!(input.len() < 16_384);
+            }
+            let head = String::from_utf8_lossy(&input).to_lowercase();
+            let body_len = head
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .and_then(|value| value.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            let mut body = vec![0; body_len];
+            stream.read_exact(&mut body).unwrap();
+            if head.contains("transfer-encoding: chunked") {
+                let mut chunked = Vec::new();
+                while !chunked.ends_with(b"0\r\n\r\n") {
+                    let mut byte = [0];
+                    stream.read_exact(&mut byte).unwrap();
+                    chunked.push(byte[0]);
+                    assert!(chunked.len() < 16_384);
+                }
+            }
+            stream
+                .write_all(
+                    format!("HTTP/1.1 {status}\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnope")
+                        .as_bytes(),
+                )
+                .unwrap();
+        }
+    });
+    let (lua, _world, scheduler) = fixture();
+    let function = lua
+        .load(
+            r#"
+        local url = ...
+        local ok1, e1 = pcall(function() return game:HttpGet(url) end)
+        local ok2, e2 = pcall(function() return game:HttpPost(url, "x") end)
+        return ok1, e1, ok2, e2
+    "#,
+        )
+        .into_function()
+        .unwrap();
+    let task = scheduler::enqueue_with_policy(
+        &lua,
+        function,
+        MultiValue::from_vec(vec![mlua::Value::String(lua.create_string(url).unwrap())]),
+        scheduler::TaskPolicy::default(),
+    )
+    .unwrap();
+    let result = drive(&lua, &scheduler, &task);
+    assert_eq!(result[0].as_boolean(), Some(false));
+    assert_eq!(result[1].as_string().unwrap().to_str().unwrap(), "HTTP 404 (Not Found)");
+    assert_eq!(result[2].as_boolean(), Some(false));
+    assert_eq!(
+        result[3].as_string().unwrap().to_str().unwrap(),
+        "HTTP 503 (Backend.max_conn reached)"
+    );
+    host::close(&lua);
+    server.join().unwrap();
+}
+
+#[test]
 fn websocket_delivers_buffered_frames_and_binary_echo_then_closes() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("ws://{}/echo", listener.local_addr().unwrap());
