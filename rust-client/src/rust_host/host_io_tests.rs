@@ -315,14 +315,11 @@ fn game_http_get_inside_nested_script_resumed_coroutines_returns_its_body() {
     server.join().unwrap();
 }
 
-#[test]
-fn http_get_and_post_report_a_failed_status_the_way_roblox_does() {
-    // Roblox raises "HTTP 404 (Not Found)" from game:HttpGet / HttpPost: the status
-    // code, then the server's reason phrase in brackets. Scripts match on that text.
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}/gone", listener.local_addr().unwrap());
-    let server = std::thread::spawn(move || {
-        for status in ["404 Not Found", "503 Backend.max_conn reached"] {
+/// A server that answers one request with each of `status_lines` (what
+/// follows "HTTP/1.1 " on the first line), in order, and a body of "nope".
+fn answer_with(listener: TcpListener, status_lines: &'static [&'static str]) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        for status in status_lines {
             let (mut stream, _) = listener.accept().unwrap();
             stream
                 .set_read_timeout(Some(Duration::from_secs(3)))
@@ -358,27 +355,41 @@ fn http_get_and_post_report_a_failed_status_the_way_roblox_does() {
                 )
                 .unwrap();
         }
-    });
-    let (lua, _world, scheduler) = fixture();
-    let function = lua
-        .load(
-            r#"
-        local url = ...
-        local ok1, e1 = pcall(function() return game:HttpGet(url) end)
-        local ok2, e2 = pcall(function() return game:HttpPost(url, "x") end)
-        return ok1, e1, ok2, e2
-    "#,
-        )
-        .into_function()
-        .unwrap();
+    })
+}
+
+/// What `source` returns, called with `url`, once its requests are done.
+fn run_with_url(lua: &Lua, scheduler: &scheduler::SchedulerRef, source: &str, url: String) -> MultiValue {
+    let function = lua.load(source).into_function().unwrap();
     let task = scheduler::enqueue_with_policy(
-        &lua,
+        lua,
         function,
         MultiValue::from_vec(vec![mlua::Value::String(lua.create_string(url).unwrap())]),
         scheduler::TaskPolicy::default(),
     )
     .unwrap();
-    let result = drive(&lua, &scheduler, &task);
+    drive(lua, scheduler, &task)
+}
+
+#[test]
+fn http_get_and_post_report_a_failed_status_the_way_roblox_does() {
+    // Roblox raises "HTTP 404 (Not Found)" from game:HttpGet / HttpPost: the status
+    // code, then the server's reason phrase in brackets. Scripts match on that text.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/gone", listener.local_addr().unwrap());
+    let server = answer_with(listener, &["404 Not Found", "503 Backend.max_conn reached"]);
+    let (lua, _world, scheduler) = fixture();
+    let result = run_with_url(
+        &lua,
+        &scheduler,
+        r#"
+        local url = ...
+        local ok1, e1 = pcall(function() return game:HttpGet(url) end)
+        local ok2, e2 = pcall(function() return game:HttpPost(url, "x") end)
+        return ok1, e1, ok2, e2
+    "#,
+        url,
+    );
     assert_eq!(result[0].as_boolean(), Some(false));
     assert_eq!(result[1].as_string().unwrap().to_str().unwrap(), "HTTP 404 (Not Found)");
     assert_eq!(result[2].as_boolean(), Some(false));
@@ -388,6 +399,73 @@ fn http_get_and_post_report_a_failed_status_the_way_roblox_does() {
     );
     host::close(&lua);
     server.join().unwrap();
+}
+
+#[test]
+fn a_failed_status_with_no_reason_phrase_is_the_code_alone() {
+    // The client has two formats, "HTTP %d (%s)" and "HTTP %d", and uses the
+    // second when the server's status line carries no reason phrase: a
+    // server may end the line after the code, or after a space.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/gone", listener.local_addr().unwrap());
+    let server = answer_with(listener, &["404 ", "503", "500 Internal Server Error"]);
+    let (lua, _world, scheduler) = fixture();
+    let result = run_with_url(
+        &lua,
+        &scheduler,
+        r#"
+        local url = ...
+        local _, e1 = pcall(function() return game:HttpGet(url) end)
+        local _, e2 = pcall(function() return game:HttpPost(url, "x") end)
+        local _, e3 = pcall(function() return game:HttpGetAsync(url) end)
+        return e1, e2, e3
+    "#,
+        url,
+    );
+    let text = |index: usize| result[index].as_string().map(|s| s.to_string_lossy()).unwrap_or_default();
+    assert_eq!(text(0), "HTTP 404");
+    assert_eq!(text(1), "HTTP 503");
+    assert_eq!(text(2), "HTTP 500 (Internal Server Error)");
+    host::close(&lua);
+    server.join().unwrap();
+}
+
+#[test]
+fn http_get_and_post_report_a_request_that_got_no_answer_the_way_roblox_does() {
+    // Roblox's HTTP stack names a request that got no answer, and raises
+    // "HttpError: " and the name: ConnectFail when nothing listens there,
+    // InvalidUrl for an address that is not HTTP. `request` is the
+    // executor's own function and keeps Rove's account of the failure.
+    let closed = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    let (lua, _world, scheduler) = fixture();
+    let result = run_with_url(
+        &lua,
+        &scheduler,
+        r#"
+        local url = ...
+        local ok1, e1 = pcall(function() return game:HttpGet(url) end)
+        local ok2, e2 = pcall(function() return game:HttpPost(url, "x") end)
+        local ok3, e3 = pcall(function() return game:HttpGetAsync(url) end)
+        local ok4, e4 = pcall(function() return game:HttpGet("gopher://example.invalid/") end)
+        local ok5, e5 = pcall(function() return request({Url = url}) end)
+        return ok1, e1, ok2, e2, ok3, e3, ok4, e4, ok5, tostring(e5)
+    "#,
+        format!("http://{closed}/"),
+    );
+    let text = |index: usize| result[index].as_string().map(|s| s.to_string_lossy()).unwrap_or_default();
+    for index in [0, 2, 4, 6, 8] {
+        assert_eq!(result[index].as_boolean(), Some(false), "call {}", index / 2 + 1);
+    }
+    assert_eq!(text(1), "HttpError: ConnectFail");
+    assert_eq!(text(3), "HttpError: ConnectFail");
+    assert_eq!(text(5), "HttpError: ConnectFail");
+    assert_eq!(text(7), "HttpError: InvalidUrl");
+    let request_error = text(9);
+    assert!(
+        request_error.contains("network: ") && request_error.contains("Connection Failed") && !request_error.contains("HttpError"),
+        "{request_error}"
+    );
+    host::close(&lua);
 }
 
 #[test]

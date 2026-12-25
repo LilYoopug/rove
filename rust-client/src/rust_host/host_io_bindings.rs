@@ -821,7 +821,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         return value
       end
       consoleinput = rconsoleinput
-      local function await(request)
+      local function await(request, robloxErrors)
         local id, managed = networkStart(request)
         local result
         if managed then
@@ -831,7 +831,12 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
           result = coroutine.yield()
           if type(result) ~= "table" then error("network: the waiting coroutine was resumed before its result arrived", 2) end
         end
-        if result.error then error("network: " .. tostring(result.error), 2) end
+        if result.error then
+          -- game:HttpGet/HttpPost report a request that got no answer the way
+          -- Roblox's HTTP stack does: "HttpError: ConnectFail", "HttpError: DnsResolve".
+          if robloxErrors and result.HttpError then error("HttpError: " .. result.HttpError, 0) end
+          error("network: " .. tostring(result.error), 2)
+        end
         return result
       end
       local methods = {GET=true,POST=true,PUT=true,PATCH=true,DELETE=true,HEAD=true,OPTIONS=true}
@@ -882,7 +887,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         end
         return merged
       end
-      local function sendRequest(options, identify, robloxHeaders)
+      local function sendRequest(options, identify, robloxHeaders, robloxErrors)
         -- Fields are read with normal indexing, so options built on a metatable
         -- (__index) or an indexable userdata work as on an executor.
         assert(type(options)=="table" or type(options)=="userdata","request options required")
@@ -891,7 +896,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         assert(methods[method],"Invalid HTTP method")
         local req={operation="http",Url=options.Url,Method=method,Headers=mergeHeaders(options.Headers,options.Cookies),Identify=identify==true,RobloxHeaders=robloxHeaders==true}
         if options.Body~=nil then req.BodyBase64=base64encode(options.Body) end
-        local result=await(req); result.Body=base64decode(result.BodyBase64 or ""); result.BodyBase64=nil
+        local result=await(req, robloxErrors); result.Body=base64decode(result.BodyBase64 or ""); result.BodyBase64=nil
         return result
       end
       -- Bytecode is read from this VM's admitted script catalog; reconstruction
@@ -966,14 +971,19 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
       WebSocket.Connect=WebSocket.connect
       ws=WebSocket; Websocket=WebSocket; websocket=WebSocket
       -- Roblox reports a non-2xx answer from HttpGet/HttpPost as "HTTP 404 (Not Found)":
-      -- the status code, then the server's reason phrase in brackets.
+      -- the status code, then the server's reason phrase in brackets. When the
+      -- server sent no reason phrase it is "HTTP 404" alone (the client has
+      -- both formats, "HTTP %d (%s)" and "HTTP %d", and picks by whether the
+      -- phrase is empty).
       local function httpStatusError(result)
-        return "HTTP "..tostring(result.StatusCode).." ("..tostring(result.StatusMessage or "")..")"
+        local reason = result.StatusMessage
+        if reason == nil or reason == "" then return "HTTP "..tostring(result.StatusCode) end
+        return "HTTP "..tostring(result.StatusCode).." ("..tostring(reason)..")"
       end
       local function doHttpGet(url,cache)
         assert(type(url)=="string","HttpGet URL must be text")
         assert(cache==nil or type(cache)=="boolean","HttpGet cache flag must be boolean")
-        local result=sendRequest({Url=url,Method="GET"}, false, true)
+        local result=sendRequest({Url=url,Method="GET"}, false, true, true)
         if not result.Success then error(httpStatusError(result),0) end
         return result.Body
       end
@@ -1020,7 +1030,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         elseif merged[ctKey]==nil then
           merged[ctKey]="application/json"
         end
-        local result=sendRequest({Url=url,Method="POST",Body=data,Headers=merged}, false, true)
+        local result=sendRequest({Url=url,Method="POST",Body=data,Headers=merged}, false, true, true)
         if not result.Success then error(httpStatusError(result),0) end
         return result.Body
       end
