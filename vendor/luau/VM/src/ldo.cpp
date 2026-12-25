@@ -34,6 +34,14 @@ LUAU_FASTFLAGVARIABLE(LuauIsYieldableSimplify)
 ** =======================================================
 */
 
+// Rove: the one-shot "hide the next frame" mark (rove_hide_next_frame, below).
+// A wrapper sets it right before it calls the wrapped function; when that
+// call raises before its frame exists ("C stack overflow" from
+// luaD_checkCstack), the mark must go with it, or the next frame a C-API
+// call creates (a table.sort comparator, a coroutine body) is hidden from
+// debug.info and getfenv once.
+extern thread_local unsigned rove_stack_hide_pending;
+
 #if LUA_USE_LONGJMP
 struct lua_jmpbuf
 {
@@ -67,6 +75,8 @@ int luaD_rawrunprotected(lua_State* L, Pfunc f, void* ud)
 
 l_noret luaD_throw(lua_State* L, int errcode)
 {
+    rove_stack_hide_pending = 0; // Rove: the frame it was set for will not be created
+
     if (lua_jmpbuf* jb = L->global->errorjmp)
     {
         jb->status = errcode;
@@ -165,6 +175,7 @@ int luaD_rawrunprotected(lua_State* L, Pfunc f, void* ud)
 
 l_noret luaD_throw(lua_State* L, int errcode)
 {
+    rove_stack_hide_pending = 0; // Rove: the frame it was set for will not be created
     throw lua_exception(L, errcode);
 }
 #endif

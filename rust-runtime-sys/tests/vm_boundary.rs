@@ -916,3 +916,129 @@ fn named_c_wraps_and_newlclosure_stubs_keep_the_stack_walk_yields_errors_and_cal
     assert!(ok);
     Ok(())
 }
+
+#[test]
+fn a_wrapped_call_that_fails_before_its_frame_exists_hides_no_later_frame() -> Result<()> {
+    // call_wrapped and hook_target mark "the next frame" hidden from the level
+    // walk right before they call the wrapped function. When that call raised
+    // before its frame existed ("C stack overflow" at the C-call limit), the
+    // mark stayed set and landed on whichever frame the next C-API call
+    // created: debug.info(1) and getfenv(1) skipped that frame once.
+    let lua = Lua::new();
+    unsafe {
+        lua.exec_raw::<()>((), |state| {
+            rove_vm_closures_install(state);
+        })?;
+    }
+    let checked: i64 = lua
+        .load(
+            r#"
+            local sort, info, gsub, pcall = table.sort, debug.info, string.gsub, pcall
+            local resume, create, getfenv, setfenv, fail = coroutine.resume, coroutine.create, getfenv, setfenv, error
+
+            -- Wrapped calls that fail (or return) before the wrapped function's
+            -- frame exists. Each gives a function to call and whether it must fail.
+            local function recursion()
+                local w
+                w = newcclosure(function() return w() end)
+                return w, true
+            end
+            local function recursive_hook()
+                local target = newcclosure(function() return 1 end)
+                hookfunction(target, function() return target() end)
+                return target, true
+            end
+            local function named_chain()
+                local chain = tostring
+                for i = 1, 1000 do chain = newcclosure(chain, "c") end
+                return function() return chain(1) end, true
+            end
+            local function recursion_in_a_coroutine()
+                local w
+                w = newcclosure(function() return w() end)
+                local co = create(w)
+                -- The error stays in the coroutine: the resumer is the one to check.
+                return function() if resume(co) then fail("the recursion must end in an error") end end, false
+            end
+            local function inactive_prototype()
+                local function outer() local function inner() return 1 end return inner end
+                return newcclosure(debug.getproto(outer, 1)), false
+            end
+            local failures = {
+                ["newcclosure recursion"] = recursion,
+                ["a hook that calls what it hooks"] = recursive_hook,
+                ["a 1000-deep chain of named C wraps"] = named_chain,
+                ["newcclosure recursion in a coroutine"] = recursion_in_a_coroutine,
+            }
+            if debug.getproto then failures["a wrapped inactive prototype"] = inactive_prototype end
+
+            -- The frame the next C-API call creates, in each of the places one is
+            -- made, must still see itself. Everything is set up before the failing
+            -- call, so that frame is the very next one.
+            local observers = {
+                ["a table.sort comparator"] = function(call, fails)
+                    local seen
+                    local function cmp(a, b) seen = info(1, "f"); return a < b end
+                    local list = { 2, 1 }
+                    local ok = pcall(call)
+                    sort(list, cmp)
+                    return ok ~= fails and seen == cmp
+                end,
+                ["a string.gsub callback"] = function(call, fails)
+                    local seen
+                    local function replace() seen = info(1, "f"); return "b" end
+                    local ok = pcall(call)
+                    gsub("a", "a", replace)
+                    return ok ~= fails and seen == replace
+                end,
+                ["a protected call"] = function(call, fails)
+                    local body
+                    body = function() return info(1, "f") end
+                    local ok = pcall(call)
+                    local _, seen = pcall(body)
+                    return ok ~= fails and seen == body
+                end,
+                ["a coroutine body"] = function(call, fails)
+                    local body
+                    body = function() return info(1, "f") end
+                    local co = create(body)
+                    local ok = pcall(call)
+                    local _, seen = resume(co)
+                    return ok ~= fails and seen == body
+                end,
+                ["getfenv(1) in a comparator"] = function(call, fails)
+                    local env = setmetatable({}, { __index = getfenv(0) })
+                    local seen
+                    local function cmp(a, b) seen = getfenv(1); return a < b end
+                    setfenv(cmp, env)
+                    local list = { 2, 1 }
+                    local ok = pcall(call)
+                    sort(list, cmp)
+                    return ok ~= fails and seen == env
+                end,
+            }
+            local checked = 0
+            for failure, make in failures do
+                for observer, observe in observers do
+                    local call, fails = make()
+                    assert(observe(call, fails), observer .. " was hidden after " .. failure)
+                    -- ... and nothing is left for the frame after that one either.
+                    assert(observe(function() end, false), observer .. " was hidden one call after " .. failure)
+                    checked += 1
+                end
+            end
+
+            -- A call that does run still hides exactly the wrapped function's frame.
+            local function levels() return info(1, "f"), info(2, "f") end
+            local wrapped = newcclosure(levels)
+            local function caller() return wrapped() end
+            local first, second = caller()
+            assert(first == wrapped and second == caller, "the wrapped frame is hidden behind its C wrapper")
+            return checked
+        "#,
+        )
+        .eval()?;
+    // Four ways to fail (this VM has no debug.getproto for the fifth), five later frames.
+    assert_eq!(checked, 20);
+    Ok(())
+}

@@ -4169,6 +4169,12 @@ extern thread_local unsigned rove_stack_hide_pending;
 
 int luau_precall(lua_State* L, StkId func, int nresults)
 {
+    // Rove: take the one-shot hide mark first, so that an error raised below
+    // ("stack overflow" from incr_ci) or the inactive-prototype return cannot
+    // leave it for whichever frame a later C-API call creates.
+    const unsigned hide = rove_stack_hide_pending;
+    rove_stack_hide_pending = 0;
+
     if (!ttisfunction(func))
     {
         luaV_tryfuncTM(L, func);
@@ -4193,9 +4199,8 @@ int luau_precall(lua_State* L, StkId func, int nresults)
     ci->base = func + 1;
     ci->top = L->top + ccl->stacksize;
     ci->savedpc = NULL;
-    // Rove: consume the one-shot hide sentinel onto this frame (0 normally).
-    ci->flags = rove_stack_hide_pending;
-    rove_stack_hide_pending = 0;
+    // Rove: the one-shot hide sentinel goes onto this frame (0 normally).
+    ci->flags = hide;
     ci->nresults = nresults;
 
     L->base = ci->base;
