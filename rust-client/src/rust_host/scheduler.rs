@@ -1219,6 +1219,18 @@ pub(crate) fn callback_with_timeout(
     }
 }
 
+/// Whether a thread resumed now, from the running one, would start: past
+/// the nesting of resumes on this native stack or the C-call levels held
+/// below them that the VM allows (vm_closures.cpp rove_resume_scheduled), the
+/// resume fails with "C stack overflow" instead.
+pub(super) fn resume_has_room(lua: &Lua) -> bool {
+    unsafe extern "C" {
+        fn rove_resume_scheduled_room(from: *mut mlua::ffi::lua_State) -> std::os::raw::c_int;
+    }
+    // Reads the running thread only: no allocation, no protected call.
+    lua.exec_raw_lua(|raw| unsafe { rove_resume_scheduled_room(raw.state()) != 0 })
+}
+
 /// Run a just-enqueued thread now, up to its first yield, as `task.spawn`
 /// does. Other ready work stays queued behind it.
 pub(super) fn run_now(lua: &Lua, thread: &Thread) {

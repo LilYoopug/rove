@@ -1622,3 +1622,34 @@ fn the_native_stack_guard_ends_c_call_recursion_before_the_stack_runs_out() {
     assert!(!ok && message.contains("C stack overflow"), "{message}");
     assert!(depth < 190, "{depth}: the C-call limit ended it");
 }
+
+#[test]
+fn host_resumes_nested_under_deep_coroutine_wraps_end_in_c_stack_overflow() {
+    // Each host resume used to start a fresh C-call count, so a resume under
+    // 190 nested coroutine.wrap calls whose thread did it again overflowed the
+    // native stack (about 35 levels on 2 MB). The levels held below a host
+    // resume now carry over and the innermost one fails.
+    let (depth, failure) = on_stack(2 * 1024 * 1024, || {
+        lua_with_spawn()
+            .load(
+                r#"
+                local depth, failure = 0, nil
+                local function nest()
+                    depth += 1
+                    local f = function()
+                        local e = spawn(nest)
+                        if e and not failure then failure = e end
+                    end
+                    for _ = 1, 190 do f = coroutine.wrap(f) end
+                    f()
+                end
+                nest()
+                return depth, failure
+                "#,
+            )
+            .eval::<(i64, Option<String>)>()
+            .unwrap()
+    });
+    assert!((2..=10).contains(&depth), "{depth}");
+    assert!(failure.as_deref().is_some_and(|e| e.contains("C stack overflow")), "{failure:?}");
+}

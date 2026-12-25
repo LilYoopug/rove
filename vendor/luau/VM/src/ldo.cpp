@@ -556,7 +556,9 @@ extern "C" lua_State* rove_host_thread(lua_State* L)
 // count) when less than a reserve is left (256 KB, a quarter of a smaller
 // stack but never under 128 KB), a call from C only past half of it, so the
 // error handling and host code that run after a refused resume can still call
-// into the VM.
+// into the VM. The scheduler's own accounting of the levels held below a
+// resume (rove_resume_scheduled in vm_closures.cpp) usually ends such a
+// recursion first.
 extern "C" int rove_thread_stack_bounds(uintptr_t* low, uintptr_t* high); // native_stack.cpp
 
 #define ROVE_CSTACK_RESERVE (256 * 1024)

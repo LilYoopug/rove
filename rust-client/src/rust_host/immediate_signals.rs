@@ -185,10 +185,12 @@ pub(crate) fn api_call<R>(lua: &Lua, f: impl FnOnce() -> mlua::Result<R>) -> mlu
 }
 
 /// Handlers nested inside handlers (each one level of native stack: about
-/// 26 KB in a debug build). Past this, or when the thread's native stack runs
-/// low, the remaining deliveries keep their place in the ready queue and run
-/// at the next resumption instead of overflowing the stack. The re-entrancy
-/// limit (80, `scheduler::MAX_REENTRY_DEPTH`) still applies to them.
+/// 26 KB in a debug build). Past this, when the thread's native stack runs
+/// low, or where the VM would refuse to resume the handler (too many C-call
+/// levels held under it, `scheduler::resume_has_room`), the remaining
+/// deliveries keep their place in the ready queue and run at the next
+/// resumption instead of overflowing the stack. The re-entrancy limit (80,
+/// `scheduler::MAX_REENTRY_DEPTH`) still applies to them.
 const MAX_NESTED: u32 = 64;
 /// Where the thread's stack bounds are unknown (Windows), nest less.
 const MAX_NESTED_UNKNOWN_STACK: u32 = 16;
@@ -231,7 +233,7 @@ fn drain_from(lua: &Lua, state: &State, mark: usize) {
             (pending.len() > mark).then(|| pending.remove(mark))
         };
         let Some(thread) = next else { break };
-        if !room_to_nest(state.nesting.get()) || burst_spent(state) {
+        if !room_to_nest(lua, state.nesting.get()) || burst_spent(state) {
             // Leave these to the scheduler: they are queued already.
             state.pending.borrow_mut().truncate(mark);
             break;
@@ -250,11 +252,12 @@ fn burst_spent(state: &State) -> bool {
         || state.burst_started.get().is_some_and(|started| started.elapsed() >= BURST_LIMIT)
 }
 
-fn room_to_nest(nesting: u32) -> bool {
-    match stack_remaining() {
+fn room_to_nest(lua: &Lua, nesting: u32) -> bool {
+    let room = match stack_remaining() {
         Some(remaining) => nesting < MAX_NESTED && remaining > STACK_RESERVE,
         None => nesting < MAX_NESTED_UNKNOWN_STACK,
-    }
+    };
+    room && super::scheduler::resume_has_room(lua)
 }
 
 /// Bytes of native stack left below the current frame on this thread.

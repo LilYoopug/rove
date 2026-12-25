@@ -1651,7 +1651,35 @@ extern "C" void rove_vm_make_task_wait(lua_State* L) {
 // the code that resumed it. Nested scheduler resumptions are capped separately
 // and the innermost one fails with "C stack overflow" (task.spawn recursing
 // into itself runs 200 levels on Roblox).
+//
+// A resume made while a script runs (task.spawn, an event the script fires,
+// require) still runs on that script's native stack, under every level the
+// script and the threads below it hold. Those levels carry over: a thread
+// resumed there gets its own budget, but once more than kCarriedCcallsMax
+// (four full budgets) are held below it, the resume fails with "C stack
+// overflow" too. Without that, a task.spawn under each of 190 nested
+// coroutine.wrap calls, nested 201 times, put 38,000 levels on the native
+// stack and crashed the client (about 35 nestings fill a 2 MB stack). The
+// native stack guard in vendor/luau ldo.cpp (rove_cstack_resume_exhausted)
+// backs this up.
 namespace {
+constexpr int kScheduledDepthMax = 201;
+constexpr int kCarriedCcallsMax = 4 * LUAI_MAXCCALLS;
+
+// The scheduler resumes running on this OS thread's native stack, and the
+// C-call levels held under the innermost one: by each resuming thread, above
+// the level a fresh thread starts at (1).
+thread_local int scheduled_depth = 0;
+thread_local int scheduled_carried = 0;
+
+int carried_below(const lua_State* from) {
+    return scheduled_carried + (from->nCcalls > 1 ? from->nCcalls - 1 : 0);
+}
+
+bool scheduled_room(const lua_State* from) {
+    return scheduled_depth < kScheduledDepthMax && carried_below(from) <= kCarriedCcallsMax;
+}
+
 // The last scheduler resume that ended in an error, captured while the
 // thread's frames and error value are still intact (mlua replaces the value
 // with a traceback string afterwards). Read by the scheduler, which reports
@@ -1709,17 +1737,27 @@ void capture_resume_error(lua_State* co)
 
 extern "C" int rove_resume_scheduled(lua_State* co, lua_State* from, int narg)
 {
-    static thread_local int depth = 0;
-    const int limit = 201;
     const unsigned short saved = from->nCcalls;
-    from->nCcalls = depth >= limit ? LUAI_MAXCCALLS : 0;
-    depth++;
+    const int outer = scheduled_carried;
+    const bool room = scheduled_room(from);
+    scheduled_carried = carried_below(from);
+    from->nCcalls = room ? 0 : LUAI_MAXCCALLS;
+    scheduled_depth++;
     const int status = narg == -1 ? lua_resumeerror(co, from) : lua_resume(co, from, narg);
-    depth--;
+    scheduled_depth--;
+    scheduled_carried = outer;
     from->nCcalls = saved;
     if (status != LUA_OK && status != LUA_YIELD && status != LUA_ERRMEM)
         capture_resume_error(co);
     return status;
+}
+
+// Whether rove_resume_scheduled, called now from `from`, would start the
+// thread (the native stack aside). Immediate event deliveries are left queued
+// for the next resumption point instead of failing there.
+extern "C" int rove_resume_scheduled_room(lua_State* from)
+{
+    return scheduled_room(from) ? 1 : 0;
 }
 
 // The error captured for `co` by its last failed scheduler resume, if that was
