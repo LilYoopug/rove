@@ -52,7 +52,8 @@ is_elf "$rove" || fail "$rove is not a Linux program"
 is_elf "$worker" || fail "$worker is not a Linux program"
 
 tmp="$(mktemp -d)"
-trap 'rm -rf "$tmp"' EXIT
+# Whatever stops this script, no half-made archive is left beside the output.
+trap 'rm -rf "$tmp"; rm -f "$out.tmp"' EXIT
 
 # ------------------------------------------------------------------ the folder
 root="$tmp/pack/$NAME"
@@ -73,7 +74,11 @@ tar -C "$tmp/pack" --sort=name --owner=0 --group=0 --numeric-owner "${mtime[@]}"
   gzip -n -9 > "$out.tmp"
 
 # ------------------------------------------------------------------- the check
-if tar -tzf "$out.tmp" | grep -qv "^$NAME/"; then
+# The whole listing is read before it is searched. Searching the pipe directly
+# would let grep stop at the first stray name while tar is still writing, and
+# under pipefail tar's broken pipe would then read as "nothing found".
+tar -tzf "$out.tmp" > "$tmp/listing"
+if grep -qv "^$NAME/" "$tmp/listing"; then
   rm -f "$out.tmp"
   fail "the archive holds something outside $NAME/"
 fi
