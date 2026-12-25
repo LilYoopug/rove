@@ -6,7 +6,8 @@ name: Release smoke test
 # so a release can be checked before anyone can download it.
 #
 # Every job uploads its screenshots and logs; a job fails when the installer
-# fails, the app does not stay open, or the worker does not start.
+# fails, the app does not stay open, the Linux window never draws, or the worker
+# does not start.
 
 on:
   workflow_dispatch:
@@ -185,12 +186,20 @@ jobs:
 
       - name: Open the app and look at it
         run: |
+          # A first start on these machines can take most of a minute before the window
+          # draws (the .deb drew after 30-60 s on 25 Dec), so look every 10 s for up to
+          # 2 minutes. The app must stay open at least 30 s, and a window that never draws
+          # fails: a black screen compresses to about 3 KB, the sign-in screen to about 200 KB.
           xvfb-run -a -s '-screen 0 1280x800x24' bash -c '
             "$APP" > out/app.log 2>&1 & pid=$!
-            sleep 30
-            ffmpeg -loglevel error -y -f x11grab -video_size 1280x800 -i "$DISPLAY" -frames:v 1 out/app.png || true
-            if kill -0 $pid 2>/dev/null; then echo "the app is still open after 30 s"; kill $pid; exit 0; fi
-            echo "the app closed by itself"; cat out/app.log; exit 1'
+            for t in $(seq 10 10 120); do
+              sleep 10
+              if ! kill -0 $pid 2>/dev/null; then echo "the app closed by itself after $t s"; cat out/app.log; exit 1; fi
+              ffmpeg -loglevel error -y -f x11grab -video_size 1280x800 -i "$DISPLAY" -frames:v 1 out/app.png || true
+              size=$(stat -c %s out/app.png 2>/dev/null || echo 0)
+              if [ "$size" -gt 30000 ] && [ "$t" -ge 30 ]; then echo "the window drew and the app is still open after $t s"; kill $pid; exit 0; fi
+            done
+            echo "the window was still blank after 120 s"; cat out/app.log; kill $pid; exit 1'
 
       - name: Run the worker
         run: |
