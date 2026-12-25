@@ -22,6 +22,11 @@ const ENDPOINT_HOST: &str = "clientsettings.roblox.com";
 /// Used until a live fetch succeeds, and on every later failure. Kept current
 /// with the live deployment so a clientsettings outage never drops the UA to a
 /// stale version gamejoin would reject as an unknown agent (status 12).
+///
+/// This is only the User-Agent's stand-in, not the version Rove supports. The
+/// supported version (`supported_version`, from the repository's
+/// supported-roblox.json) is the build Rove was checked against and changes
+/// only when it is checked again; this one may follow Roblox ahead of it.
 pub const FALLBACK_VERSION: &str = "0.751.0.7511605";
 
 /// How long a fetched version stays good before another attempt.
@@ -98,6 +103,17 @@ pub fn known_version() -> String {
         .unwrap_or_else(|| FALLBACK_VERSION.to_owned())
 }
 
+/// The live version clientsettings last answered (even a stale one), never the
+/// fallback; `None` when no fetch has succeeded or the latest one failed. No
+/// network: it reads what `current_version()` already fetched.
+pub fn fetched_version() -> Option<String> {
+    confirmed(cache().lock().unwrap_or_else(|e| e.into_inner()).as_ref())
+}
+
+fn confirmed(entry: Option<&Cached>) -> Option<String> {
+    entry.filter(|entry| entry.ok).map(|entry| entry.version.clone())
+}
+
 /// Drop the cached version so the next call refetches. Used when a join is
 /// rejected, in case the deployment moved.
 pub fn invalidate() {
@@ -142,8 +158,16 @@ mod tests {
         assert!(!valid_version("0.748.x.1"));
     }
 
+    /// Tests that seed the process-wide cache take turns: run in parallel, one
+    /// test's seed could land between another's seed and its reads.
+    fn seeding_turn() -> std::sync::MutexGuard<'static, ()> {
+        static SEEDING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        SEEDING.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     #[test]
     fn http_identity_matches_the_native_macos_login_platform() {
+        let _turn = seeding_turn();
         seed("0.751.0.7511587");
         assert_eq!(
             user_agent(),
@@ -152,7 +176,24 @@ mod tests {
     }
 
     #[test]
+    fn only_a_version_roblox_answered_counts_as_fetched() {
+        let entry = |version: &str, ok| Cached { version: version.to_owned(), fetched: Instant::now(), ok };
+        assert_eq!(confirmed(None), None);
+        // A failed fetch caches the fallback; that isn't Roblox's live version.
+        assert_eq!(confirmed(Some(&entry(FALLBACK_VERSION, false))), None);
+        assert_eq!(
+            confirmed(Some(&entry("0.751.0.7511605", true))).as_deref(),
+            Some("0.751.0.7511605")
+        );
+        // Stale is still what Roblox said; current_version() decides when to refetch.
+        let long_ago = Instant::now().checked_sub(2 * TTL).unwrap_or_else(Instant::now);
+        let stale = Cached { fetched: long_ago, ..entry("0.751.0.7511605", true) };
+        assert_eq!(confirmed(Some(&stale)).as_deref(), Some("0.751.0.7511605"));
+    }
+
+    #[test]
     fn seed_overrides_and_invalidate_restores_fallback() {
+        let _turn = seeding_turn();
         seed("0.999.0.9990001");
         assert_eq!(current_version(), "0.999.0.9990001");
         assert!(user_agent().contains("0.999.0.9990001"));

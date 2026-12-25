@@ -1,0 +1,5 @@
+{
+  "version": "0.751.0.7511605",
+  "set": "2026-12-25",
+  "about": "The Roblox client build Rove matches. Its login keys, client git hash, engine API and player scripts were checked against this build (0.751.0.7511605 against 0.751.0.7511587: login keys, Lua API and the client's TLS/QUIC handshake are identical). When Roblox's live version (WindowsPlayer or MacPlayer) differs, Rove warns that games may be able to detect it until Rove is updated. Change version and set together when Rove moves to a new build."
+}

@@ -10,6 +10,7 @@ pub const EXECUTOR_USER_AGENT: &str = "Rove/1.00";
 pub mod account_auth;
 pub mod allocation;
 pub mod client_version;
+pub mod supported_version;
 pub mod asset_crypto;
 mod animation_queue;
 pub mod bytecode_format;

@@ -284,6 +284,11 @@ pub fn run(args: &[String]) -> Result<Value, String> {
             let mut account = load_account(credential_file.as_ref())?;
             let identity = account.validate().map_err(|error| error.to_string())?;
             let user_id = identity.user_id();
+            // The identity check fetched Roblox's live version for the
+            // User-Agent; say once if it isn't the build Rove supports.
+            if let Some(line) = version_warning_line(crate::supported_version::warning()) {
+                eprintln!("{line}");
+            }
             let (mut session, _identity) = account.into_parts();
             let (target, invite) = if let Some(path) = owned_private_server_file {
                 let (target, invite) =
@@ -557,6 +562,12 @@ fn finish_session(ready: &mut Value, live: Value, destination_end: Option<Value>
     }
 }
 
+/// The stderr line a join prints before it starts when Roblox's live version
+/// differs from the supported one (one line, whatever the wording).
+fn version_warning_line(warning: Option<String>) -> Option<String> {
+    warning.map(|text| format!("warning: {}", text.replace(['\r', '\n'], " ")))
+}
+
 fn load_account(path: Option<&PathBuf>) -> Result<AccountSession, String> {
     match path {
         Some(path) => AccountSession::from_private_file(path),
@@ -596,7 +607,7 @@ fn usage() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse, Command};
+    use super::{parse, version_warning_line, Command};
     use std::path::PathBuf;
 
     #[test]
@@ -627,6 +638,17 @@ mod tests {
         assert_eq!(super::incomplete_join(&live).unwrap().0, "local_player");
         live["engine_runtime"]["source_submitted"] = json!(true);
         assert!(super::incomplete_join(&live).is_none());
+    }
+
+    #[test]
+    fn a_version_warning_is_one_stderr_line() {
+        assert_eq!(version_warning_line(None), None);
+        let warning = crate::supported_version::warning_for("0.751.0.7511587", "0.751.0.7511605");
+        assert_eq!(
+            version_warning_line(warning).as_deref(),
+            Some("warning: Roblox updated to 0.751.0.7511605. This version of Rove supports 0.751.0.7511587, so games may be able to detect it until Rove is updated.")
+        );
+        assert_eq!(version_warning_line(Some("a\nb\r".into())).as_deref(), Some("warning: a b "));
     }
 
     #[test]
