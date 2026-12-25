@@ -1688,6 +1688,84 @@ fn a_method_call_at_the_c_call_limit_costs_what_its_own_receiver_costs() {
     }
 }
 
+// The two halves that came back separately, together: obj:Method() on a
+// datatype goes through the native __namecall again (found in the type's
+// method table and run in the same frame), and the C-call limit rules above
+// apply to it. Each line is what a Roblox server did on 4 Dec (dt.lua, three
+// depths around the limit): every method of a math datatype, Ray, DateTime
+// and Random still runs at the limit; signal, connection and enum methods
+// pay one level and fail there with the script's position.
+#[test]
+fn datatype_methods_through_the_native_namecall_cost_at_the_c_call_limit_what_they_cost_on_roblox() {
+    for (lua, _ctx, sched) in [setup(), setup_with_memory_cap()] {
+        run_as_game_script(
+            &lua,
+            &sched,
+            r#"
+            getfenv()
+            local function at(n, f)
+                for _ = 1, n do f = coroutine.wrap(f) end
+                return pcall(f)
+            end
+            local cf, cf2 = CFrame.new(1, 2, 3), CFrame.Angles(0.1, 0.2, 0.3)
+            local c3, v2, v3 = Color3.new(0.1, 0.2, 0.3), Vector2.new(1, 2), Vector3.new(1, 2, 3)
+            local ud2, ray = UDim2.new(1, 2, 3, 4), Ray.new(v3, v3)
+            local dtm, rnd = DateTime.fromUnixTimestamp(1), Random.new(1)
+            local free = {
+                ["cf:Inverse"] = function() return cf:Inverse() end,
+                ["cf:Lerp"] = function() return cf:Lerp(cf2, 0.5) end,
+                ["cf:ToWorldSpace"] = function() return cf:ToWorldSpace(cf2) end,
+                ["cf:GetComponents"] = function() return cf:GetComponents() end,
+                ["cf:ToEulerAnglesXYZ"] = function() return cf:ToEulerAnglesXYZ() end,
+                ["c3:Lerp"] = function() return c3:Lerp(c3, 0.5) end,
+                ["c3:ToHSV"] = function() return c3:ToHSV() end,
+                ["c3:ToHex"] = function() return c3:ToHex() end,
+                ["v2:Dot"] = function() return v2:Dot(v2) end,
+                ["v2:Lerp"] = function() return v2:Lerp(v2, 0.5) end,
+                ["v3:Dot"] = function() return v3:Dot(v3) end,
+                ["v3:Cross"] = function() return v3:Cross(v3) end,
+                ["v3:Lerp"] = function() return v3:Lerp(v3, 0.5) end,
+                ["v3:FuzzyEq"] = function() return v3:FuzzyEq(v3) end,
+                ["ud2:Lerp"] = function() return ud2:Lerp(ud2, 0.5) end,
+                ["ray:ClosestPoint"] = function() return ray:ClosestPoint(v3) end,
+                ["dtm:ToIsoDate"] = function() return dtm:ToIsoDate() end,
+                ["rnd:NextInteger"] = function() return rnd:NextInteger(1, 2) end,
+                ["rnd:NextNumber"] = function() return rnd:NextNumber() end,
+                ["rnd:Clone"] = function() return rnd:Clone() end,
+            }
+            local source = debug.info(1, "s")
+            for name, f in free do
+                -- What the call gives where no limit is near, by type: the same at the limit.
+                local kind = typeof((f()))
+                for _, n in {150, 195, 196, 197, 198} do
+                    local ok, result = at(n, f)
+                    assert(ok and typeof(result) == kind, `{name} at {n}: {result}`)
+                end
+            end
+            local item, enum = Enum.KeyCode.A, Enum.KeyCode
+            local signal = Instance.new("Folder").Changed
+            local counted = {
+                ["item:IsA"] = function() return item:IsA("KeyCode") end,
+                ["enum:GetEnumItems"] = function() return #enum:GetEnumItems() end,
+                ["enum:FromName"] = function() return enum:FromName("A") end,
+                ["Enum:GetEnums"] = function() return #Enum:GetEnums() end,
+                ["signal:Connect"] = function() return signal:Connect(function() end) end,
+                ["signal:Once"] = function() return signal:Once(function() end) end,
+                ["connection:Disconnect"] = function() local c = signal:Connect(function() end) c:Disconnect() return 1 end,
+            }
+            for name, f in counted do
+                for _, n in {150, 195, 196, 198} do
+                    local ok, result = at(n, f)
+                    assert(ok and result ~= nil, `{name} at {n}: {result}`)
+                end
+                local ok, message = at(197, f)
+                assert(not ok and string.find(message, source .. ":%d+: C stack overflow$"), `{name}: {message}`)
+            end
+        "#,
+        );
+    }
+}
+
 #[test]
 fn executor_web_and_signal_functions_are_native_like_a_real_executor() {
     // On a real executor request, http_request, HttpGet, getconnections ...
