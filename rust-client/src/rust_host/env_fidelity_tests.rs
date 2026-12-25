@@ -936,6 +936,54 @@ fn set_core_takes_the_legacy_chat_connections() {
 }
 
 #[test]
+fn legacy_chat_cores_are_registered_and_read_nil_without_a_legacy_chat_window() {
+    // CoreScripts' ChatSelector registers ChatWindowPosition, ChatWindowSize and
+    // ChatBarDisabled (get and set) on every client, and NewChat forwards them to
+    // a legacy Lua chat window once one connects. With none connected a read is
+    // nil and a write of any value is only kept (0.751 CoreScripts:
+    // Modules/ChatSelector.lua, Modules/NewChat.lua). Bee Swarm Simulator polls
+    // GetCore("ChatWindowSize") in a bare loop until it is not nil; Rove raised
+    // "has not been registered by the CoreScripts" there in every session.
+    let (lua, _ctx, sched) = setup();
+    run(
+        &lua,
+        &sched,
+        r#"
+        local sg = game:GetService("StarterGui")
+        for _, name in ipairs({ "ChatWindowSize", "ChatWindowPosition", "ChatBarDisabled" }) do
+            local got = table.pack(pcall(function() return sg:GetCore(name) end))
+            assert(got[1], name .. ": " .. tostring(got[2]))
+            assert(got.n == 2 and got[2] == nil, name .. " read " .. tostring(got[2]))
+            for _, value in ipairs({ UDim2.new(0.4, 0, 0.25, 0), true, "text", 3 }) do
+                local ok, err = pcall(function() return sg:SetCore(name, value) end)
+                assert(ok, name .. ": " .. tostring(err))
+            end
+            assert(select('#', sg:SetCore(name, UDim2.new(1, 0, 0, 0))) == 0, name)
+            assert(sg:GetCore(name) == nil, name .. " read back a write")
+        end
+        assert(sg:GetCore("UseNewLuaChat") == true)
+
+        -- Bee Swarm's loop: it must be able to go round without an error.
+        local rounds = 0
+        local ok, err = pcall(function()
+            for _ = 1, 3 do
+                local core = sg:GetCore("ChatWindowSize")
+                if core then break end
+                rounds += 1
+            end
+        end)
+        assert(ok and rounds == 3, tostring(err))
+
+        -- A name CoreScripts do not register still fails, with Roblox's message.
+        local ok2, msg2 = pcall(function() return sg:GetCore("ChatWindowColor") end)
+        assert(not ok2 and msg2:find("GetCore: ChatWindowColor has not been registered by the CoreScripts", 1, true), tostring(msg2))
+        local ok3, msg3 = pcall(function() sg:SetCore("ChatWindowColor", 1) end)
+        assert(not ok3 and msg3:find("SetCore: ChatWindowColor has not been registered by the CoreScripts", 1, true), tostring(msg3))
+    "#,
+    );
+}
+
+#[test]
 fn children_named_like_undeclared_signals_are_found_and_require_rejects_non_instances() {
     // Pet Simulator 99 keeps a ModuleScript named "RenderStepped" and requires
     // folder.RenderStepped: on Roblox a class without that event finds the child.

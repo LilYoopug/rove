@@ -218,7 +218,6 @@ struct StarterGuiState {
     dev_console_visible: bool,
     chat_active: bool,
     avatar_context_menu_enabled: bool,
-    chat_bar_disabled: bool,
     points_notifications_active: bool,
     badges_notifications_active: bool,
     vr_laser_pointer_mode: i64,
@@ -237,7 +236,6 @@ impl Default for StarterGuiState {
             dev_console_visible: false,
             chat_active: false,
             avatar_context_menu_enabled: false,
-            chat_bar_disabled: false,
             points_notifications_active: true,
             badges_notifications_active: true,
             vr_laser_pointer_mode: 0,
@@ -3681,14 +3679,12 @@ fn starter_gui_method(
                         state.avatar_context_menu_enabled = *enabled
                     });
                 }
-                "ChatBarDisabled" => {
-                    let Value::Boolean(disabled) = value else {
-                        return Err(mlua::Error::RuntimeError(
-                            "SetCore ChatBarDisabled expects a boolean".into(),
-                        ));
-                    };
-                    with_starter_gui_state(lua, ctx, |state| state.chat_bar_disabled = *disabled);
-                }
+                // The legacy chat cores. CoreScripts' ChatSelector registers all three
+                // on every client and NewChat forwards them to a legacy Lua chat
+                // window once one has connected (SetCore "CoreGuiChatConnections");
+                // until then a write of any value is only kept for that window
+                // (0.751 CoreScripts: Modules/ChatSelector.lua, Modules/NewChat.lua).
+                "ChatWindowPosition" | "ChatWindowSize" | "ChatBarDisabled" => {}
                 "PointsNotificationsActive" => {
                     let Value::Boolean(active) = value else {
                         return Err(mlua::Error::RuntimeError(
@@ -3901,11 +3897,13 @@ fn starter_gui_method(
                 "AvatarContextMenuEnabled" => out.push_back(Value::Boolean(
                     with_starter_gui_state(lua, ctx, |state| state.avatar_context_menu_enabled),
                 )),
-                "ChatBarDisabled" => out.push_back(Value::Boolean(with_starter_gui_state(
-                    lua,
-                    ctx,
-                    |state| state.chat_bar_disabled,
-                ))),
+                // The legacy chat cores (see SetCore): registered on every client, and
+                // nil while no legacy chat window has connected to answer them.
+                "ChatWindowPosition" | "ChatWindowSize" | "ChatBarDisabled" => {
+                    out.push_back(Value::Nil)
+                }
+                // ChatSelector: "Retained for legacy reasons", always true.
+                "UseNewLuaChat" => out.push_back(Value::Boolean(true)),
                 "PointsNotificationsActive" => out.push_back(Value::Boolean(
                     with_starter_gui_state(lua, ctx, |state| state.points_notifications_active),
                 )),
