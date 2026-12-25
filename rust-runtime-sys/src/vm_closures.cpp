@@ -1561,7 +1561,12 @@ static int vector_fallback(lua_State* L, int nargs, int nresults) {
     lua_pushvalue(L, lua_upvalueindex(1));
     lua_insert(L, 1);
     rove_mark_host_frame(L);
-    const bool neutral = L->nCcalls > 0;
+    // The call stands in for this function's own body, so it costs the
+    // script no C-call level. A native function the script calls with the
+    // count exactly at LUAI_MAXCCALLS still runs (calling it costs no level);
+    // counting down from there would land on the one value luaD_checkCstack
+    // reports as "C stack overflow", so there the call counts up instead.
+    const bool neutral = L->nCcalls > 0 && L->nCcalls != LUAI_MAXCCALLS;
     if (neutral) L->nCcalls--;
     const int status = lua_pcall(L, nargs, nresults, 0);
     if (neutral) L->nCcalls++;
@@ -1579,6 +1584,11 @@ static int vector_fallback(lua_State* L, int nargs, int nresults) {
         lua_error(L);
     }
     return nresults == LUA_MULTRET ? lua_gettop(L) : nresults;
+}
+
+// The same fallback for the host's own native front ends (fast_paths.rs).
+extern "C" int rove_vm_fast_fallback(lua_State* L, int nargs, int nresults) {
+    return vector_fallback(L, nargs, nresults);
 }
 
 static int vector3_new(lua_State* L) {

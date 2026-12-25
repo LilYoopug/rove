@@ -89,6 +89,8 @@ mod value;
 mod vector;
 
 pub mod chunk;
+#[cfg(feature = "luau")]
+pub mod rove_fast;
 pub mod debug;
 pub mod error;
 pub mod function;

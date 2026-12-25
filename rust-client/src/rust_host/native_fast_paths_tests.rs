@@ -3,7 +3,7 @@
 //! stands in front of, each datatype front end against the function it wraps.
 
 use super::world::{World, WorldRef};
-use mlua::{ffi, Function, Lua, Value};
+use mlua::{ffi, Function, Lua, MultiValue, Table, Value};
 use serde_json::json;
 use std::{cell::RefCell, os::raw::c_int, rc::Rc};
 
@@ -54,6 +54,64 @@ fn upvalue(lua: &Lua, function: &Function, index: c_int) -> Option<Value> {
     .unwrap();
     found.then_some(value)
 }
+
+/// Replaces upvalue `index` of a function.
+fn set_upvalue(lua: &Lua, function: &Function, index: c_int, value: Value) {
+    unsafe {
+        lua.exec_raw::<()>((function.clone(), value), |state| {
+            ffi::lua_setupvalue(state, -2, index);
+            ffi::lua_pop(state, 1);
+        })
+    }
+    .unwrap();
+}
+
+/// A function standing where a front end's wrapped function was: whatever
+/// reaches it was not answered natively.
+fn slow_path_sentinel(lua: &Lua) -> Value {
+    let sentinel = lua
+        .create_function(|_, _: MultiValue| -> mlua::Result<()> { Err(mlua::Error::runtime("slow path taken")) })
+        .unwrap();
+    Value::Function(sentinel)
+}
+
+/// Luau: `bits(...)` is the exact text of every value (numbers with all 17
+/// digits) and `same(what, fast, slow, ...)` checks that two functions give
+/// the same values or the same error for the same arguments.
+const COMPARE: &str = r#"
+    local function bits(...)
+        local t = table.pack(...)
+        for i = 1, t.n do
+            local v = t[i]
+            local kind = typeof(v)
+            if kind == "CFrame" then
+                local c = { v:GetComponents() }
+                for j = 1, 12 do c[j] = string.format("%.17g", c[j]) end
+                t[i] = "CFrame(" .. table.concat(c, ",") .. ")"
+            elseif kind == "Vector3" then
+                t[i] = string.format("Vector3(%.17g,%.17g,%.17g)", v.X, v.Y, v.Z)
+            elseif kind == "Vector2" then
+                t[i] = string.format("Vector2(%.17g,%.17g)", v.X, v.Y)
+            elseif kind == "Color3" then
+                t[i] = string.format("Color3(%.17g,%.17g,%.17g)", v.R, v.G, v.B)
+            elseif kind == "UDim2" then
+                t[i] = string.format("UDim2(%.17g,%d,%.17g,%d)", v.X.Scale, v.X.Offset, v.Y.Scale, v.Y.Offset)
+            elseif kind == "number" then
+                t[i] = string.format("%.17g", v)
+            elseif kind == "function" then
+                t[i] = "function"
+            else
+                t[i] = kind .. ":" .. tostring(v)
+            end
+        end
+        return table.concat(t, " ", 1, t.n)
+    end
+    local function same(what, fast, slow, ...)
+        local a = bits(pcall(fast, ...))
+        local b = bits(pcall(slow, ...))
+        if a ~= b then error(what .. ": " .. a .. " ~= " .. b, 0) end
+    end
+"#;
 
 #[test]
 fn instance_index_answers_natively_what_the_generated_helper_answers() {
@@ -130,4 +188,97 @@ fn instance_index_answers_natively_what_the_generated_helper_answers() {
     "#)
     .call::<()>((index, helper))
     .unwrap();
+}
+
+#[test]
+fn cframe_front_ends_give_what_the_functions_they_wrap_give() {
+    let (lua, _ctx) = setup();
+    // A front end makes its value itself only with ample room under a memory limit.
+    lua.set_memory_limit(1 << 30).unwrap();
+    let cframe: Table = lua.globals().get("CFrame").unwrap();
+    let new: Function = cframe.get("new").unwrap();
+    let sample: Value = new.call((1, 2, 3)).unwrap();
+    let Value::Function(mul) = metamethod(&lua, sample.clone(), c"__mul") else { panic!("no __mul") };
+    let Value::Function(index) = metamethod(&lua, sample, c"__index") else { panic!("no __index") };
+    let wrapped = |front: &Function| match upvalue(&lua, front, 1) {
+        Some(Value::Function(function)) => function,
+        other => panic!("upvalue 1 is the wrapped function, got {other:?}"),
+    };
+    let (slow_new, slow_mul, slow_index) = (wrapped(&new), wrapped(&mul), wrapped(&index));
+    for front in [&new, &mul, &index] {
+        assert_eq!(front.info().what, "C");
+    }
+    lua.load(format!("{COMPARE}{}", r#"
+        local new, slow_new, mul, slow_mul, index, slow_index = ...
+        for _, t in { { 0.1, 2.5, -3 }, { 1e40, -1e40, 0 / 0 }, { 1 / 3, 2 ^ 60, 1e-45 }, { -0, 0, 5e-324 },
+            { math.huge, -math.huge, 1 }, { 16777217, 0.1 + 0.2, -1e-39 } } do
+            same("new", new, slow_new, t[1], t[2], t[3])
+        end
+        same("new()", new, slow_new)
+        same("new(v3)", new, slow_new, Vector3.new(1, 2, 3))
+        same("new(v3, v3)", new, slow_new, Vector3.new(1, 2, 3), Vector3.new(4, 5, 6))
+        same("new(strings)", new, slow_new, "1", "2.5", "x")
+        same("new(1, 2, nil)", new, slow_new, 1, 2, nil)
+        same("new(true, {}, 3)", new, slow_new, true, {}, 3)
+        same("new(1, 2)", new, slow_new, 1, 2)
+        same("new(4 numbers)", new, slow_new, 1, 2, 3, 4)
+        same("new(7 numbers)", new, slow_new, 1, 2, 3, 0, 0.7071, 0, 0.7071)
+        same("new(12 numbers)", new, slow_new, 1, 2, 3, 1, 0, 0, 0, 1, 0, 0, 0, 1)
+
+        local a = CFrame.new(1.5, -2.25, 3.125) * CFrame.Angles(0.3, 1.1, -0.7)
+        local b = CFrame.fromAxisAngle(Vector3.new(1, 2, 3).Unit, 0.9) + Vector3.new(7, 8, 9)
+        local operands = { a, b, CFrame.identity, CFrame.new(1, 2, 3), CFrame.new(0.1, 1e30, -0),
+            Vector3.new(7, 8, 9), Vector3.new(0.1, 0.2, 0.3), Vector3.new(1e20, 1, -1), 2, "x", Color3.new(), workspace }
+        for i, x in operands do
+            for j, y in operands do
+                same("mul " .. i .. " " .. j, mul, slow_mul, x, y)
+            end
+        end
+        same("mul nil", mul, slow_mul, a, nil)
+        same("mul one operand", mul, slow_mul, a)
+        assert(bits(a * b) == bits(slow_mul(a, b)) and bits(a * a * a) == bits(slow_mul(slow_mul(a, a), a)))
+        assert(bits(a * Vector3.new(7, 8, 9)) == bits(slow_mul(a, Vector3.new(7, 8, 9))))
+
+        local keys = { "Position", "p", "X", "Y", "Z", "x", "y", "z", "LookVector", "RightVector", "UpVector",
+            "XVector", "YVector", "ZVector", "lookVector", "rightVector", "upVector", "xVector", "yVector",
+            "zVector", "Rotation", "Inverse", "Nope", "position", "", 1 }
+        for _, cf in { a, b, CFrame.identity, CFrame.new(0.1, 1e30, -0) } do
+            for _, key in keys do
+                same("index " .. tostring(key), index, slow_index, cf, key)
+                if type(key) == "string" then
+                    assert(bits(pcall(function() return cf[key] end)) == bits(pcall(slow_index, cf, key)), key)
+                end
+            end
+        end
+        same("index nil", index, slow_index, a, nil)
+        same("index of a number", index, slow_index, 5, "X")
+        assert(typeof(a.Inverse) == "function" and a.Inverse ~= a.Inverse)
+        assert(bits(a:Inverse()) == bits(a.Inverse(a)) and a:Inverse() * a ~= nil)
+    "#))
+    .call::<()>((new.clone(), slow_new.clone(), mul.clone(), slow_mul.clone(), index.clone(), slow_index.clone()))
+    .unwrap();
+
+    // The plain cases are answered without the wrapped function.
+    for front in [&new, &mul, &index] {
+        set_upvalue(&lua, front, 1, slow_path_sentinel(&lua));
+    }
+    lua.load(r#"
+        local a = CFrame.new(1, 2, 3)
+        local b = a * CFrame.new(0.5, 0, 0)
+        local v = a * Vector3.new(1, 1, 1)
+        assert(b.X == 1.5 and b.Y == 2 and b.Z == 3 and v == Vector3.new(2, 3, 4))
+        assert(a.Position == Vector3.new(1, 2, 3) and a.p == a.Position)
+        assert(a.LookVector == Vector3.new(0, 0, -1) and a.RightVector == Vector3.new(1, 0, 0) and a.UpVector == Vector3.new(0, 1, 0))
+        assert(a.XVector == Vector3.new(1, 0, 0) and a.YVector == Vector3.new(0, 1, 0) and a.ZVector == Vector3.new(0, 0, 1))
+        for _, other in { function() return CFrame.new("1", 2, 3) end, function() return CFrame.new() end,
+            function() return a.Rotation end, function() return a * 2 end, function() return a:Inverse() end } do
+            local ok, message = pcall(other)
+            assert(not ok and string.find(tostring(message), "slow path taken", 1, true), tostring(message))
+        end
+    "#)
+    .exec()
+    .unwrap();
+    set_upvalue(&lua, &new, 1, Value::Function(slow_new));
+    set_upvalue(&lua, &mul, 1, Value::Function(slow_mul));
+    set_upvalue(&lua, &index, 1, Value::Function(slow_index));
 }

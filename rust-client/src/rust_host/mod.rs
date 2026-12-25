@@ -30,6 +30,7 @@ pub mod capture_host;
 pub mod rating_host;
 pub mod client_data;
 pub mod cframe;
+mod fast_paths;
 pub(crate) mod client_0751;
 pub(crate) mod client_replication;
 pub mod closures;
