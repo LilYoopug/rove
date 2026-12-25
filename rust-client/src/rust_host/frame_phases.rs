@@ -1243,6 +1243,34 @@ mod tests {
     }
 
     #[test]
+    fn a_call_destroy_left_pending_runs_in_its_stage_and_one_disconnect_left_pending_never_does() {
+        // Roblox ("Deferred engine events"): Disconnect() drops the handler
+        // calls still pending, the same as for immediate events; Destroy()
+        // disconnects at once but still runs the pending ones. Both run where
+        // their stage ends: here the delayed threads, before the Heartbeat.
+        let (lua, ctx, scheduler) = frame_runtime(2);
+        lua.load(r#"
+            local run = game:GetService("RunService")
+            order = {}
+            local destroyed = Instance.new("BindableEvent")
+            local disconnected = Instance.new("BindableEvent")
+            destroyed.Event:Connect(function(value) table.insert(order, "pending at Destroy: " .. value) end)
+            local connection = disconnected.Event:Connect(function() table.insert(order, "pending at Disconnect") end)
+            run.Heartbeat:Connect(function() table.insert(order, "heartbeat") end)
+            task.delay(0, function()
+                destroyed:Fire("ran")
+                disconnected:Fire()
+                connection:Disconnect()
+                destroyed:Destroy()
+                table.insert(order, "delayed")
+            end)
+        "#).exec().unwrap();
+        let report = step(&lua, &ctx, &scheduler, Instant::now(), 1. / 60., Duration::from_millis(100)).unwrap();
+        assert!(report.errors.is_empty(), "{report:?}");
+        assert_eq!(frame_order(&lua).join(" | "), "delayed | pending at Destroy: ran | heartbeat");
+    }
+
+    #[test]
     fn legacy_waits_resume_after_the_render_step_and_the_task_librarys_after_post_simulation() {
         // Roblox's resumption points ("Deferred engine events"): legacy
         // waiting scripts (wait, spawn, delay) come after the render step and
