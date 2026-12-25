@@ -217,8 +217,8 @@ fn a_callback_preemption_cut_finishes_before_the_receipt_handlers() {
 #[test]
 fn a_receipt_that_only_resumes_wait_for_child_leaves_the_frame_in_place() {
     // WaitForChild resumes once the ready queue has run dry, behind the
-    // frame's callbacks either way: the Heartbeat keeps its place ahead of a
-    // task woken after it.
+    // frame's work either way: that keeps its order (a delayed thread that is
+    // due, then the Heartbeat, as in a Roblox frame), and nothing is moved.
     let (lua, ctx, sched) = runtime_with(r#"
         run.Heartbeat:Connect(walk)
         task.delay(0, function() table.insert(log, "woken") end)
@@ -237,5 +237,5 @@ fn a_receipt_that_only_resumes_wait_for_child_leaves_the_frame_in_place() {
     assert_ne!(scheduler::enqueue_mark(&lua), mark, "the receipt resumes the WaitForChild");
     assert_eq!(frame_phases::receipt_before_unstarted_frame_callbacks(&lua, &sched, mark), 0);
     frame(&lua, &ctx, &sched, Duration::from_millis(100));
-    assert_eq!(log(&lua), "heartbeat,woken,arrived");
+    assert_eq!(log(&lua), "woken,heartbeat,arrived");
 }
