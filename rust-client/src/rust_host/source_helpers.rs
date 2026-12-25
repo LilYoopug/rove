@@ -1134,20 +1134,86 @@ fn remote_model_reference(lua: &Lua, uri: &str) -> Option<String> {
     }
 }
 
+/// What a binary model file says about its own sizes, checked before the
+/// reader trusts it. The reader reserves memory for the header's counts and
+/// for each chunk's stated length, and asserts when a chunk is cut short; a
+/// script can hand GetObjects any bytes through writefile.
+fn binary_model_bounds(bytes: &[u8]) -> mlua::Result<()> {
+    let damaged = || err("GetObjects: the model file does not parse: it is cut short or damaged");
+    let word = |at: usize| -> mlua::Result<usize> {
+        bytes
+            .get(at..at.saturating_add(4))
+            .map(|word| u32::from_le_bytes([word[0], word[1], word[2], word[3]]) as usize)
+            .ok_or_else(damaged)
+    };
+    // Magic 8, signature 6, version 2, class count 4, instance count 4, reserved 8.
+    if word(16)? > rbx_xml::MAX_XML_NODES || word(20)? > rbx_xml::MAX_XML_NODES {
+        return Err(err("GetObjects: the model file holds more than 50000 instances"));
+    }
+    let mut at = 32usize;
+    let mut unpacked = 0usize;
+    loop {
+        // Name 4, compressed length 4, length 4, reserved 4, then the data.
+        let name = bytes.get(at..at.saturating_add(4)).ok_or_else(damaged)?;
+        let (packed, len) = (word(at.saturating_add(4))?, word(at.saturating_add(8))?);
+        // The reader looks at the first four bytes of a compressed chunk.
+        if (1..4).contains(&packed) {
+            return Err(damaged());
+        }
+        let end = at.saturating_add(16).saturating_add(if packed == 0 { len } else { packed });
+        if end > bytes.len() {
+            return Err(damaged());
+        }
+        unpacked = unpacked.saturating_add(len);
+        if unpacked > rbx_xml::MAX_XML_BYTES {
+            return Err(err("GetObjects: the model file is larger than 96 MiB unpacked"));
+        }
+        if name == b"END\0" {
+            return Ok(());
+        }
+        at = end;
+    }
+}
+
+/// The XML a binary model converts to, refused once it passes what the
+/// loader accepts.
+struct BoundedXml(Vec<u8>);
+impl std::io::Write for BoundedXml {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if self.0.len().saturating_add(bytes.len()) > rbx_xml::MAX_XML_BYTES {
+            return Err(std::io::Error::other("it is larger than 96 MiB as XML"));
+        }
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// A model file as the XML the loader reads. Roblox delivers almost every
 /// model in its binary format ("<roblox!").
 fn model_xml(bytes: &[u8]) -> mlua::Result<std::borrow::Cow<'_, [u8]>> {
     if !bytes.starts_with(b"<roblox!") {
         return Ok(std::borrow::Cow::Borrowed(bytes));
     }
-    let dom = ::rbx_binary::from_reader(bytes)
-        .map_err(|error| err(format!("GetObjects: the model file does not parse: {error}")))?;
-    let mut xml = Vec::new();
-    let options = ::rbx_xml::EncodeOptions::new()
-        .property_behavior(::rbx_xml::EncodePropertyBehavior::WriteUnknown);
-    ::rbx_xml::to_writer(&mut xml, &dom, dom.root().children(), options)
-        .map_err(|error| err(format!("GetObjects: the model file does not convert: {error}")))?;
-    Ok(std::borrow::Cow::Owned(xml))
+    binary_model_bounds(bytes)?;
+    // The reader still asserts on contents that contradict the chunk table
+    // (a chunk that unpacks to another length than it states).
+    let converted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<Vec<u8>, String> {
+        let dom = ::rbx_binary::from_reader(bytes).map_err(|error| format!("does not parse: {error}"))?;
+        let mut xml = BoundedXml(Vec::new());
+        let options = ::rbx_xml::EncodeOptions::new()
+            .property_behavior(::rbx_xml::EncodePropertyBehavior::WriteUnknown);
+        ::rbx_xml::to_writer(&mut xml, &dom, dom.root().children(), options)
+            .map_err(|error| format!("does not convert: {error}"))?;
+        Ok(xml.0)
+    }));
+    match converted {
+        Ok(Ok(xml)) => Ok(std::borrow::Cow::Owned(xml)),
+        Ok(Err(reason)) => Err(err(format!("GetObjects: the model file {reason}"))),
+        Err(_) => Err(err("GetObjects: the model file does not parse: it is damaged")),
+    }
 }
 
 fn load_model_objects(lua: &Lua, ctx: &WorldRef, bytes: &[u8]) -> mlua::Result<Table> {

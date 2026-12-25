@@ -1209,6 +1209,8 @@ fn getobjects_downloads_a_roblox_asset_and_reads_the_binary_model_format() {
             check(game:GetObjects("rbxassetid://10804731440"))
             yielded_done = true
         end)
+        -- It has not blocked this VM for the download: the thread is waiting.
+        assert(yielded_done == false, "a script's thread yields while the model downloads")
 
         -- A binary model file in the workspace loads the same way.
         writefile("models/interface.rbxm", model_bytes)
@@ -1240,5 +1242,99 @@ fn getobjects_downloads_a_roblox_asset_and_reads_the_binary_model_format() {
         assert!(report.errors.is_empty(), "{:?}", report.errors);
     }
     assert!(done(&lua), "the yielding call never finished");
+    super::super::host_io_bindings::close(&lua);
+}
+
+// A binary model file states its own sizes, and a script can hand GetObjects
+// any bytes through writefile. A file that is cut short, or that asks for
+// billions of instances, is an error the script can catch; the reader must
+// not be left to reserve memory for it or to assert on it.
+#[test]
+fn getobjects_refuses_a_damaged_binary_model_file() {
+    use ::rbx_dom_weak::{InstanceBuilder, WeakDom};
+
+    let dom = WeakDom::new(
+        InstanceBuilder::new("Folder").with_child(
+            InstanceBuilder::new("ScreenGui")
+                .with_name("Interface")
+                .with_child(InstanceBuilder::new("Frame").with_name("Main").with_property("Visible", false)),
+        ),
+    );
+    let mut model = Vec::new();
+    ::rbx_binary::to_writer(&mut model, &dom, dom.root().children()).unwrap();
+    assert!(model.starts_with(b"<roblox!") && model.len() > 64);
+
+    let lua = Lua::new();
+    let world = Rc::new(RefCell::new(
+        World::from_snapshot(
+            &json!({
+                "version": 1,
+                "sequence": 1,
+                "services": { "Workspace": "ws" },
+                "nodes": [
+                    { "id": "game", "class_name": "DataModel", "name": "Game", "parent": null, "properties": {} },
+                    { "id": "ws", "class_name": "Workspace", "name": "Workspace", "parent": "game", "properties": {} }
+                ]
+            }),
+            None,
+        )
+        .unwrap(),
+    ));
+    let scheduler = Rc::new(RefCell::new(super::super::scheduler::Scheduler::new()));
+    super::super::scheduler::install(&lua, &scheduler).unwrap();
+    super::super::install_bindings(&lua, &world).unwrap();
+    let load: Function = lua
+        .load(
+            r#"
+            return function(bytes)
+                writefile("models/file.rbxm", bytes)
+                local ok, result = pcall(GetObjects, "models/file.rbxm")
+                if ok then
+                    return "loaded " .. #result .. " " .. result[1].Name
+                end
+                return tostring(result)
+            end
+        "#,
+        )
+        .eval()
+        .unwrap();
+    let outcome = |bytes: &[u8]| load.call::<String>(lua.create_string(bytes).unwrap()).unwrap();
+
+    assert_eq!(outcome(&model), "loaded 1 Interface");
+
+    // Cut short anywhere, the file is refused.
+    for cut in 8..model.len() {
+        let message = outcome(&model[..cut]);
+        assert!(message.contains("GetObjects: the model file does not parse"), "cut at {cut}: {message}");
+    }
+
+    // A header that asks the reader to reserve room for billions of instances
+    // (bytes 20..24), or of classes (bytes 16..20).
+    for field in [16, 20] {
+        let mut claims = model.clone();
+        claims[field..field + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        let message = outcome(&claims);
+        assert!(message.contains("more than 50000 instances"), "{message}");
+    }
+
+    // The first chunk (its header is at byte 32: name, compressed length,
+    // length) states a length the file does not hold, or one its data does
+    // not unpack to.
+    let mut huge = model.clone();
+    huge[40..44].copy_from_slice(&u32::MAX.to_le_bytes());
+    let message = outcome(&huge);
+    assert!(message.contains("GetObjects: the model file"), "{message}");
+    let mut longer = model.clone();
+    let stated = u32::from_le_bytes(model[40..44].try_into().unwrap());
+    longer[40..44].copy_from_slice(&(stated + 1).to_le_bytes());
+    let message = outcome(&longer);
+    assert!(message.contains("GetObjects: the model file does not parse"), "{message}");
+    let mut tiny = model.clone();
+    tiny[36..40].copy_from_slice(&2u32.to_le_bytes());
+    let message = outcome(&tiny);
+    assert!(message.contains("GetObjects: the model file does not parse"), "{message}");
+
+    // The file itself still loads after all of that.
+    assert_eq!(outcome(&model), "loaded 1 Interface");
     super::super::host_io_bindings::close(&lua);
 }
