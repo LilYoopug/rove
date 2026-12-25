@@ -426,6 +426,13 @@ pub fn clipboard_text(lua: &Lua) -> Option<String> {
         .and_then(|state| state.borrow().clipboard.clone())
 }
 
+/// Stores the VM-local clipboard value, the one getclipboard returns.
+pub fn set_clipboard_text(lua: &Lua, text: &str) {
+    if let Some(state) = lua.app_data_ref::<Rc<RefCell<LocalState>>>() {
+        state.borrow_mut().clipboard = Some(text.to_owned());
+    }
+}
+
 // Notify listeners when output is produced, not when the UI drains it. Signal
 // callbacks use the scheduler, so a listener can log without a RefCell reentry.
 /// The running thread's Lua frames, innermost first, as Roblox lists them

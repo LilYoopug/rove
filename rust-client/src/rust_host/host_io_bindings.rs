@@ -535,22 +535,23 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     let state = Rc::new(RefCell::new(state_value));
     lua.set_app_data(state.clone());
     let globals = lua.globals();
-    let set_clipboard = marked_function(lua, |_, text: String| {
+    let set_clipboard = marked_function(lua, |lua, text: String| {
         if text.len() > 128 * 1024 {
             return Err(err("clipboard text exceeds 128 KiB"));
         }
+        // getclipboard reads this VM's own copy, whichever clipboard the text goes to.
+        super::source_helpers::set_clipboard_text(lua, &text);
         if crate::session_control::clipboard_to_host() {
             crate::session_control::push_clipboard(text.clone());
             if !crate::session_control::clipboard_to_system() {
                 return Ok(());
             }
         }
-        let response: Json =
-            serde_json::from_slice(&crate::host_io::set_clipboard(text.as_bytes()))
-                .map_err(|error| err(format!("clipboard response was invalid: {error}")))?;
-        if let Some(error) = response.get("error").and_then(Json::as_str) {
-            return Err(err(format!("setclipboard: {error}")));
-        }
+        // An executor's setclipboard returns nothing and never raises for text, and
+        // scripts call it unprotected (copying a key link, a name, a position). On a
+        // machine with no clipboard, such as a server with no graphical session, the
+        // text stays in this VM's copy and the script carries on.
+        let _ = crate::host_io::set_clipboard(text.as_bytes());
         Ok(())
     })?;
     globals.set("setclipboard", set_clipboard.clone())?;

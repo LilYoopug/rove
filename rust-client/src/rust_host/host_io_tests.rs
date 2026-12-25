@@ -391,6 +391,31 @@ fn http_get_and_post_report_a_failed_status_the_way_roblox_does() {
 }
 
 #[test]
+fn setclipboard_never_raises_without_a_clipboard_and_getclipboard_reads_it_back() {
+    // Unit tests see a machine with no clipboard (host_io), as a server with no
+    // graphical session is. An executor's setclipboard returns nothing there too.
+    let (lua, _world, _scheduler) = fixture();
+    lua.load(
+        r#"
+        local ok, value = pcall(setclipboard, "copied by a script")
+        assert(ok and value == nil, tostring(value))
+        assert(select('#', setclipboard("again")) == 0)
+        assert(getclipboard() == "again")
+        toclipboard("from toclipboard")
+        assert(getclipboard() == "from toclipboard")
+        setrbxclipboard("from setrbxclipboard")
+        assert(getclipboard() == "from setrbxclipboard")
+        local big_ok, big_error = pcall(setclipboard, string.rep("a", 128 * 1024 + 1))
+        assert(not big_ok and tostring(big_error):find("exceeds 128 KiB", 1, true))
+        assert(getclipboard() == "from setrbxclipboard")
+    "#,
+    )
+    .exec()
+    .unwrap();
+    host::close(&lua);
+}
+
+#[test]
 fn websocket_delivers_buffered_frames_and_binary_echo_then_closes() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("ws://{}/echo", listener.local_addr().unwrap());

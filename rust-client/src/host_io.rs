@@ -8,6 +8,11 @@ use std::{
 };
 
 fn clipboard_command() -> Result<Command, String> {
+    // Unit tests never write the clipboard of the machine they run on: they see a
+    // machine without one.
+    if cfg!(test) {
+        return Err("clipboard needs a graphical session".into());
+    }
     #[cfg(target_os = "macos")]
     {
         let mut c = Command::new("/usr/bin/pbcopy");
