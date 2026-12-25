@@ -868,6 +868,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
       local marker = ...
       local networkStart, networkAbandon, socketRead = __network_start, __network_abandon, __socket_read
       __network_start, __network_abandon, __socket_read = nil, nil, nil
+      local isyieldable, yield = coroutine.isyieldable, coroutine.yield
       local rawInput = rconsoleinput
       rconsoleinput = function()
         local waitMarker, id = rawInput()
@@ -877,6 +878,10 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
       end
       consoleinput = rconsoleinput
       local function await(request, robloxErrors)
+        -- Where this thread cannot yield (a metamethod, a sort comparator) the
+        -- call fails as its yield would, before a job starts: the job's answer
+        -- would come with no wait to take it and resume the thread at its next yield.
+        if not isyieldable() then yield() end
         local id, managed = networkStart(request)
         local answered, result
         if managed then

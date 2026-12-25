@@ -543,6 +543,80 @@ fn an_answer_already_queued_is_dropped_when_a_script_resumes_the_coroutine_first
     host::close(&lua);
 }
 
+/// A request made where its thread cannot yield (in a table.sort comparator)
+/// fails there as its yield does, and starts nothing. The request used to go
+/// out first: its answer came with no wait to take it and resumed the
+/// coroutine at its next yield, handing that yield the response table.
+#[test]
+fn a_request_where_the_thread_cannot_yield_fails_there_and_sends_nothing() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!("http://{}/test", listener.local_addr().unwrap());
+    // Answers a request that comes while the test runs; says whether one came.
+    let server = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        while Instant::now() < deadline {
+            let Ok((mut stream, _)) = listener.accept() else {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut input = Vec::new();
+            while !input.ends_with(b"\r\n\r\n") && input.len() < 16_384 {
+                let mut byte = [0];
+                if stream.read_exact(&mut byte).is_err() {
+                    break;
+                }
+                input.push(byte[0]);
+            }
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nlate");
+            return true;
+        }
+        false
+    });
+    let (lua, _world, scheduler) = fixture();
+    let function = lua
+        .load(
+            r#"local url = ...
+            local seen = {}
+            local thread = coroutine.create(function()
+                local ok, problem = pcall(table.sort, {3, 1, 2}, function(a, b)
+                    request({Url = url})
+                    return a < b
+                end)
+                seen.request = ok and "answered" or tostring(problem)
+                seen.first = table.pack(coroutine.yield("first"))
+            end)
+            coroutine.resume(thread)
+            -- Time for an answer to come, were a request on its way.
+            local deadline = os.clock() + 0.8
+            while os.clock() < deadline do task.wait() end
+            local status, untouched = coroutine.status(thread), seen.first == nil
+            local mine = table.pack(coroutine.resume(thread, "mine"))
+            return seen.request, status, untouched, seen.first and seen.first[1], mine[1]"#,
+        )
+        .into_function()
+        .unwrap();
+    let task = scheduler::enqueue_with_policy(
+        &lua,
+        function,
+        MultiValue::from_vec(vec![mlua::Value::String(lua.create_string(url).unwrap())]),
+        scheduler::TaskPolicy::default(),
+    )
+    .unwrap();
+    let result = drive(&lua, &scheduler, &task);
+    let text = |index: usize| result[index].as_string().map(|s| s.to_string_lossy()).unwrap_or_default();
+    assert!(text(0).contains("attempt to yield across metamethod/C-call boundary"), "{}", text(0));
+    assert_eq!(text(1), "suspended");
+    assert_eq!(result[2].as_boolean(), Some(true), "an answer resumed the coroutine at its next yield");
+    assert_eq!(text(3), "mine");
+    assert_eq!(result[4].as_boolean(), Some(true));
+    assert_eq!(scheduler::snapshot(&scheduler).waiting, 0, "the coroutine was left waiting for an answer");
+    host::close(&lua);
+    assert!(!server.join().unwrap(), "the request went out");
+}
+
 /// A server that answers one request with each of `status_lines` (what
 /// follows "HTTP/1.1 " on the first line), in order, and a body of "nope".
 fn answer_with(listener: TcpListener, status_lines: &'static [&'static str]) -> std::thread::JoinHandle<()> {
