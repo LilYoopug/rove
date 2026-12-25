@@ -92,6 +92,28 @@ fn a_task_the_script_resumes_to_its_end_leaves_no_record() {
 }
 
 #[test]
+fn a_job_the_script_resumes_to_its_end_is_reported_finished() {
+    // A job whose result the host waits for (an executed script) yields, and
+    // another thread resumes it to its end: its values go to that resumer.
+    // The job used to stay "running" for good, as nothing would resume it.
+    let (lua, scheduler) = runtime();
+    let job = enqueue_with_policy(
+        &lua,
+        lua.load("job = coroutine.running() coroutine.yield() return 'for the resumer'").into_function().unwrap(),
+        MultiValue::new(),
+        TaskPolicy::default(),
+    )
+    .unwrap();
+    step(&lua, &scheduler, Instant::now(), Duration::from_millis(50));
+    assert!(matches!(take_outcome(&scheduler, &job), Some(TaskOutcome::Yielded(_))));
+    run(&lua, &scheduler, "resumed = table.pack(coroutine.resume(job))");
+    let resumed: String = lua.load("return tostring(resumed[1]) .. ' ' .. tostring(resumed[2])").eval().unwrap();
+    assert_eq!(resumed, "true for the resumer");
+    assert!(matches!(take_outcome(&scheduler, &job), Some(TaskOutcome::Completed(_))));
+    assert_eq!(records(&scheduler), (0, 0));
+}
+
+#[test]
 fn a_task_closed_while_it_is_suspended_leaves_no_record() {
     let (lua, scheduler) = runtime();
     run(&lua, &scheduler, SUSPENDED);
