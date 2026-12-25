@@ -13,6 +13,7 @@
 #include "ldebug.h"
 #include <Luau/Bytecode.h>
 #include <cmath>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <cstdio>
@@ -982,8 +983,9 @@ thread_local int rove_preempt_held = 0;
 // it: finished or failed under a script's coroutine.resume or wrapped call
 // (closed = 0), or closed by coroutine.close (closed = 1). The host keeps its
 // scheduler records by thread address, and one left behind would be taken
-// over by the next thread the VM puts at that address.
-void (*rove_thread_ended)(lua_State* co, int closed) = nullptr;
+// over by the next thread the VM puts at that address. Atomic: every VM of
+// the process installs it, also VMs on other threads.
+std::atomic<void (*)(lua_State* co, int closed)> rove_thread_ended{nullptr};
 
 // Resume co with narg values from L's top. Returns the number of results moved
 // to L, or CoError (message on L), CoBreak or CoPreempted. can_yield says
@@ -1012,8 +1014,9 @@ int co_resume(lua_State* L, lua_State* co, int narg, bool can_yield) {
     // co ended if it returned, or failed: its own status is then the error's.
     // A resume the VM refused to start ("C stack overflow" at the C-call
     // limit) also returns an error but leaves co suspended as it was.
-    if (rove_thread_ended && (status == LUA_OK || (status != LUA_YIELD && status != LUA_BREAK && co->status == status)))
-        rove_thread_ended(co, 0);
+    void (*const ended)(lua_State*, int) = rove_thread_ended.load(std::memory_order_relaxed);
+    if (ended && (status == LUA_OK || (status != LUA_YIELD && status != LUA_BREAK && co->status == status)))
+        ended(co, 0);
     if (status == LUA_OK || status == LUA_YIELD) {
         const int nres = int(co->top - co->base);
         if (status == LUA_YIELD && nres == 1) {
@@ -1152,17 +1155,18 @@ int rove_cowrap(lua_State* L) {
 
 // coroutine.close: the host's note (see rove_thread_ended), then the VM's own
 // function in this same frame, so argument errors, error positions, the C-call
-// depth and the finalizer continuation are the VM's.
-lua_CFunction vm_coclose = nullptr;
+// depth and the finalizer continuation are the VM's. Atomic, as every VM of
+// the process installs it.
+std::atomic<lua_CFunction> vm_coclose{nullptr};
 
 int rove_coclose(lua_State* L) {
     if (lua_State* co = lua_tothread(L, 1)) {
         const int status = lua_costatus(L, co);
         // The VM's close resets such a thread before anything else runs.
-        if ((status == LUA_COFIN || status == LUA_COERR || status == LUA_COSUS) && rove_thread_ended)
-            rove_thread_ended(co, 1);
+        void (*const ended)(lua_State*, int) = rove_thread_ended.load(std::memory_order_relaxed);
+        if ((status == LUA_COFIN || status == LUA_COERR || status == LUA_COSUS) && ended) ended(co, 1);
     }
-    return vm_coclose(L);
+    return vm_coclose.load(std::memory_order_relaxed)(L);
 }
 
 void install_coroutine_c_wrappers(lua_State* L) {
@@ -1184,7 +1188,7 @@ void install_coroutine_c_wrappers(lua_State* L) {
     if (lua_iscfunction(L, -1)) {
         Closure* close = clvalue(luaA_toobject(L, -1));
         if (close->c.f != rove_coclose) {
-            vm_coclose = close->c.f;
+            vm_coclose.store(close->c.f, std::memory_order_relaxed);
             lua_pushcclosurek(L, rove_coclose, "close", 0, close->c.cont);
             lua_setfield(L, coroutine, "close");
         }
@@ -1497,7 +1501,7 @@ extern "C" int rove_vm_preempt_held(void) {
 // sight (see rove_thread_ended). It runs inside the VM: it must not call into
 // Luau, raise or allocate VM memory.
 extern "C" void rove_vm_set_thread_ended(void (*hook)(lua_State* co, int closed)) {
-    rove_thread_ended = hook;
+    rove_thread_ended.store(hook, std::memory_order_relaxed);
 }
 
 // Debug name of the running C function (for host error messages such as
