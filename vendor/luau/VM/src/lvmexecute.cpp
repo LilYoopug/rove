@@ -1004,6 +1004,11 @@ reentry:
                         // slow-path: handles full table lookup
                         setobj2s(L, ra + 1, rb);
                         L->cachedslot = LUAU_INSN_C(insn);
+                        // Rove: a table's __index is the script's own and costs its
+                        // C-call level, whatever this instruction looked up on an
+                        // earlier run (see rove_namecall_lookup_pc below).
+                        if (LUAU_UNLIKELY(L->nCcalls >= LUAI_MAXCCALLS - 1))
+                            rove_namecall_lookup_pc = nullptr;
                         VM_PROTECT(luaV_gettable(L, rb, kv, ra));
                         // save cachedslot to accelerate future lookups; patches currently executing instruction since pc-2 rolls back two pc++
                         VM_PATCH_C(pc - 2, L->cachedslot);
@@ -1062,6 +1067,10 @@ reentry:
                             // slow-path: handles slot mismatch
                             setobj2s(L, ra + 1, rb);
                             L->cachedslot = slot;
+                            // Rove: an __index table finds a method without a call; one
+                            // its own __index makes is the script's (see the table case).
+                            if (LUAU_UNLIKELY(L->nCcalls >= LUAI_MAXCCALLS - 1))
+                                rove_namecall_lookup_pc = nullptr;
                             VM_PROTECT(luaV_gettable(L, rb, kv, ra));
                             // save cachedslot to accelerate future lookups; patches currently executing instruction since pc-2 rolls back two pc++
                             VM_PATCH_C(pc - 2, L->cachedslot);
@@ -1100,13 +1109,15 @@ reentry:
                         // Rove: like Roblox's datatypes, whose __namecall is native, a
                         // method call on any userdata leaves its name for getnamecallmethod.
                         if (ttisuserdata(rb) || ttisvector(rb))
-                        {
                             L->namecall = tsvalue(kv);
-                            // ... and finding the method costs no C-call depth
-                            // when the host's __index does it (see luaD_checkCstack).
-                            if (LUAU_UNLIKELY(L->nCcalls >= LUAI_MAXCCALLS - 1))
-                                rove_namecall_lookup_pc = rove_host_namecall(L, rb) ? pc : nullptr;
-                        }
+                        // ... and finding the method costs no C-call depth
+                        // when the host's __index does it (see luaD_checkCstack).
+                        // The note is for this one lookup: the instruction can run
+                        // next on a value whose __index is the script's own, which
+                        // is why every path here that can call one sets or clears it.
+                        const bool rove_edge = L->nCcalls >= LUAI_MAXCCALLS - 1;
+                        if (LUAU_UNLIKELY(rove_edge))
+                            rove_namecall_lookup_pc = (ttisuserdata(rb) || ttisvector(rb)) && rove_host_namecall(L, rb) ? pc : nullptr;
                         // slow-path: handles non-table __index
                         setobj2s(L, ra + 1, rb);
                         // Built-in Instance and vector method lookup is internal to
@@ -1125,6 +1136,8 @@ reentry:
                             L->baseCcalls += 2;
                             L->nCcalls += 2;
                         }
+                        if (LUAU_UNLIKELY(rove_edge))
+                            rove_namecall_lookup_pc = nullptr;
                         // recompute ra since stack might have been reallocated
                         ra = VM_REG(LUAU_INSN_A(insn));
                         if (ttisnil(ra))

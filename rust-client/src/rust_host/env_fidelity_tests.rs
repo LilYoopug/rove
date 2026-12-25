@@ -1635,6 +1635,53 @@ fn method_calls_cost_at_the_c_call_limit_what_they_cost_on_roblox() {
     }
 }
 
+// One `object:Method()` in the source runs on whatever it is handed. At the
+// C-call limit an Instance finds its method for free, and a table or a proxy
+// whose __index is the script's own function pays the level that metamethod
+// call costs (Luau: it fails there), also right after the same line ran on an
+// Instance. The VM's note of a free lookup used to outlive that lookup, and
+// the script's own metamethod then ran at the limit where Roblox raises
+// "C stack overflow".
+#[test]
+fn a_method_call_at_the_c_call_limit_costs_what_its_own_receiver_costs() {
+    for (lua, _ctx, sched) in [setup(), setup_with_memory_cap()] {
+        run_as_game_script(
+            &lua,
+            &sched,
+            r#"
+            getfenv()
+            local function at(n, f)
+                for _ = 1, n do f = coroutine.wrap(f) end
+                return pcall(f)
+            end
+            local folder = Instance.new("Folder")
+            local function method() return "own" end
+            local own = setmetatable({}, {__index = function() return method end})
+            local proxy = newproxy(true)
+            getmetatable(proxy).__index = setmetatable({}, {__index = function() return method end})
+            local function call(object) return object:IsA("Folder") end
+            local source = debug.info(1, "s")
+            for name, object in {table = own, proxy = proxy} do
+                for _, n in {195, 196, 198} do
+                    local ok, result = at(n, function() return call(folder) and call(object) end)
+                    assert(ok and result == "own", `{name} at {n}: {result}`)
+                end
+                local ok, message = at(197, function() return call(object) end)
+                assert(not ok and string.find(message, source .. ":%d+: C stack overflow$"), `{name} alone: {message}`)
+                -- The Instance is still free there after a receiver that was not ...
+                local free, result = at(197, function() return call(folder) end)
+                assert(free and result == true, `an Instance after a {name}: {result}`)
+                -- ... and the receiver still pays after the Instance.
+                local reached = false
+                ok, message = at(197, function() reached = call(folder) return call(object) end)
+                assert(reached == true and not ok and string.find(message, source .. ":%d+: C stack overflow$"),
+                    `{name} after an Instance: {message}`)
+            end
+        "#,
+        );
+    }
+}
+
 #[test]
 fn executor_web_and_signal_functions_are_native_like_a_real_executor() {
     // On a real executor request, http_request, HttpGet, getconnections ...
