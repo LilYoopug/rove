@@ -360,6 +360,84 @@ fn engine_globals_read_through_a_native_index_and_any_missing_name_is_nil() {
 }
 
 #[test]
+fn a_game_scripts_imports_are_resolved_once_when_it_loads() {
+    let snapshot = json!({
+        "nodes": [
+            {"id":"root","class_name":"DataModel","name":"game","server_owned":true},
+            {"id":"imports","class_name":"ModuleScript","name":"Imports","parent":"root","server_owned":true}
+        ],
+        "script_sources": {"imports":{"source":r#"
+            return {
+                import = function() return ImportProbe.value end,
+                live = function() return shared.import_probe end,
+                own = function() return script end,
+                root = function() return game end,
+            }
+        "#}}
+    });
+    let (lua, world) = session(&snapshot);
+    lua.globals().set("imports_module", world::instance(&lua, &world, "imports").unwrap()).unwrap();
+    let task: Function = lua.load(r#"return function()
+        local engine = getrenv()
+        engine.ImportProbe = { value = "at load" }
+        shared.import_probe = "first"
+        local m = require(imports_module)
+        local seen = { m.import() }
+        -- As on Roblox, an import is a constant of the loaded script: a
+        -- global replaced afterwards is not read again...
+        engine.ImportProbe = { value = "replaced" }
+        table.insert(seen, m.import())
+        -- ...while game, workspace, script and shared (Roblox's mutable
+        -- globals) and everything reached through them are read each time.
+        table.insert(seen, m.live())
+        shared.import_probe = "second"
+        table.insert(seen, m.live())
+        table.insert(seen, tostring(m.own() == imports_module and m.root() == game))
+        -- getsenv hands the environment to the executor, which may put
+        -- anything in it: the script's globals are read from it again.
+        getsenv(imports_module)
+        table.insert(seen, m.import())
+        shared.import_seen = table.concat(seen, ",")
+    end"#).eval().unwrap();
+    scheduler::enqueue(&lua, task, MultiValue::new()).unwrap();
+    let errors = run_scheduler(&lua);
+    assert!(errors.is_empty(), "{errors:?}");
+    let seen: String = lua.load("return shared.import_seen").eval().unwrap();
+    assert_eq!(seen, "at load,at load,first,second,true,replaced");
+}
+
+#[test]
+fn bytecode_compiled_without_mutable_globals_keeps_chains_from_them_live() {
+    let snapshot = json!({"nodes":[{"id":"root","class_name":"DataModel","name":"game","server_owned":true}]});
+    let (lua, _world) = session(&snapshot);
+    let env = super::script_environment(&lua, Value::Nil).unwrap();
+    let engine: Table = lua.load("return getrenv()").eval().unwrap();
+    let probe = |text: &str| lua.load(format!("return {{ value = '{text}' }}")).eval::<Table>().unwrap();
+    engine.raw_set("ImportProbe", probe("at load")).unwrap();
+    let shared: Table = lua.globals().get("shared").unwrap();
+    shared.set("import_probe", "first").unwrap();
+    // Any Luau compiler without Roblox's list of mutable globals makes both
+    // chains imports (Rove's pinned player scripts are compiled this way).
+    let bytecode = mlua::chunk::Compiler::new()
+        .compile("return function() return ImportProbe.value, shared.import_probe, _G.import_probe end")
+        .unwrap();
+    let chunk = super::super::integrity::load_bytecode_in(&lua, "=probe", &[], &bytecode, Some(&env)).unwrap();
+    let read: Function = chunk.call(()).unwrap();
+    let first: (String, String, Value) = read.call(()).unwrap();
+    assert_eq!((first.0.as_str(), first.1.as_str(), &first.2), ("at load", "first", &Value::Nil));
+    engine.raw_set("ImportProbe", probe("replaced")).unwrap();
+    shared.set("import_probe", "second").unwrap();
+    engine.get::<Table>("_G").unwrap().set("import_probe", 3).unwrap();
+    let second: (String, String, i64) = read.call(()).unwrap();
+    assert_eq!((second.0.as_str(), second.1.as_str(), second.2), ("at load", "second", 3));
+    // The same bytecode loaded as executor code resolves nothing at load.
+    let loose = super::super::integrity::load_bytecode(&lua, "=probe", &[], &bytecode).unwrap();
+    loose.set_environment(env.clone()).unwrap();
+    let read: Function = loose.call(()).unwrap();
+    assert_eq!(read.call::<(String, String, i64)>(()).unwrap().0, "replaced");
+}
+
+#[test]
 fn engine_service_globals_follow_late_world_refreshes() {
     let snapshot = json!({
         "nodes":[
