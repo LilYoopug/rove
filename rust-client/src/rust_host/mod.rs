@@ -20,6 +20,7 @@ mod loggers;
 pub(crate) mod attribute_events;
 mod audio_attenuation;
 mod authored_budget;
+mod binary_model;
 pub mod bindables;
 mod custom_events;
 mod callback_members;

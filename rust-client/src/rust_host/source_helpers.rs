@@ -1134,47 +1134,6 @@ fn remote_model_reference(lua: &Lua, uri: &str) -> Option<String> {
     }
 }
 
-/// What a binary model file says about its own sizes, checked before the
-/// reader trusts it. The reader reserves memory for the header's counts and
-/// for each chunk's stated length, and asserts when a chunk is cut short; a
-/// script can hand GetObjects any bytes through writefile.
-fn binary_model_bounds(bytes: &[u8]) -> mlua::Result<()> {
-    let damaged = || err("GetObjects: the model file does not parse: it is cut short or damaged");
-    let word = |at: usize| -> mlua::Result<usize> {
-        bytes
-            .get(at..at.saturating_add(4))
-            .map(|word| u32::from_le_bytes([word[0], word[1], word[2], word[3]]) as usize)
-            .ok_or_else(damaged)
-    };
-    // Magic 8, signature 6, version 2, class count 4, instance count 4, reserved 8.
-    if word(16)? > rbx_xml::MAX_XML_NODES || word(20)? > rbx_xml::MAX_XML_NODES {
-        return Err(err("GetObjects: the model file holds more than 50000 instances"));
-    }
-    let mut at = 32usize;
-    let mut unpacked = 0usize;
-    loop {
-        // Name 4, compressed length 4, length 4, reserved 4, then the data.
-        let name = bytes.get(at..at.saturating_add(4)).ok_or_else(damaged)?;
-        let (packed, len) = (word(at.saturating_add(4))?, word(at.saturating_add(8))?);
-        // The reader looks at the first four bytes of a compressed chunk.
-        if (1..4).contains(&packed) {
-            return Err(damaged());
-        }
-        let end = at.saturating_add(16).saturating_add(if packed == 0 { len } else { packed });
-        if end > bytes.len() {
-            return Err(damaged());
-        }
-        unpacked = unpacked.saturating_add(len);
-        if unpacked > rbx_xml::MAX_XML_BYTES {
-            return Err(err("GetObjects: the model file is larger than 96 MiB unpacked"));
-        }
-        if name == b"END\0" {
-            return Ok(());
-        }
-        at = end;
-    }
-}
-
 /// The XML a binary model converts to, refused once it passes what the
 /// loader accepts.
 struct BoundedXml(Vec<u8>);
@@ -1191,28 +1150,85 @@ impl std::io::Write for BoundedXml {
     }
 }
 
+/// The most property values a binary model may hold: more cannot fit in the
+/// 96 MiB of XML the loader accepts, and each one costs memory before the
+/// conversion gets that far. A file of a few hundred bytes can state millions.
+const MAX_MODEL_VALUES: usize = 4_000_000;
+
+thread_local! {
+    /// How often the binary model reader panicked on this thread. It is never
+    /// expected to: the file is checked first (`binary_model`).
+    static MODEL_READER_PANICS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// A checked binary model (see `binary_model::unpacked`) as the XML the loader
+/// reads.
+fn binary_model_xml(model: &[u8]) -> Result<Vec<u8>, String> {
+    use ::rbx_dom_weak::types::{Content, ContentType, Variant};
+    let mut dom = ::rbx_binary::from_reader(model).map_err(|error| format!("does not parse: {error}"))?;
+    // Content that is an object inside the file: the XML writer has no way to
+    // write it and stops the program instead (`todo!`). The loader could not
+    // read one either, so it becomes no content and the rest of the model
+    // loads.
+    let instances: Vec<_> = dom.descendants().map(|instance| instance.referent()).collect();
+    for referent in instances {
+        let Some(instance) = dom.get_by_ref_mut(referent) else { continue };
+        for value in instance.properties.values_mut() {
+            if let Variant::Content(content) = value {
+                if !matches!(content.value(), ContentType::None | ContentType::Uri(_)) {
+                    *content = Content::none();
+                }
+            }
+        }
+    }
+    let mut xml = BoundedXml(Vec::new());
+    let options = ::rbx_xml::EncodeOptions::new()
+        .property_behavior(::rbx_xml::EncodePropertyBehavior::WriteUnknown);
+    ::rbx_xml::to_writer(&mut xml, &dom, dom.root().children(), options)
+        .map_err(|error| format!("does not convert: {error}"))?;
+    Ok(xml.0)
+}
+
 /// A model file as the XML the loader reads. Roblox delivers almost every
 /// model in its binary format ("<roblox!").
+///
+/// A script can hand GetObjects any bytes through writefile, and the binary
+/// reader trusts what a file says about itself: it reserves memory for stated
+/// counts and lengths (which ends the program when the memory cannot be had),
+/// and asserts, indexes and unwraps on contents that contradict each other.
+/// The XML writer after it calls itself once for every level of the tree,
+/// and a tree deep enough overflows the stack. So the file is checked in full
+/// before the reader sees it.
 fn model_xml(bytes: &[u8]) -> mlua::Result<std::borrow::Cow<'_, [u8]>> {
+    use super::binary_model::{Fault, Limits};
     if !bytes.starts_with(b"<roblox!") {
         return Ok(std::borrow::Cow::Borrowed(bytes));
     }
-    binary_model_bounds(bytes)?;
-    // The reader still asserts on contents that contradict the chunk table
-    // (a chunk that unpacks to another length than it states).
-    let converted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<Vec<u8>, String> {
-        let dom = ::rbx_binary::from_reader(bytes).map_err(|error| format!("does not parse: {error}"))?;
-        let mut xml = BoundedXml(Vec::new());
-        let options = ::rbx_xml::EncodeOptions::new()
-            .property_behavior(::rbx_xml::EncodePropertyBehavior::WriteUnknown);
-        ::rbx_xml::to_writer(&mut xml, &dom, dom.root().children(), options)
-            .map_err(|error| format!("does not convert: {error}"))?;
-        Ok(xml.0)
-    }));
+    let limits = Limits {
+        nodes: rbx_xml::MAX_XML_NODES,
+        bytes: rbx_xml::MAX_XML_BYTES,
+        values: MAX_MODEL_VALUES,
+        depth: rbx_xml::MAX_XML_DEPTH,
+    };
+    let model = super::binary_model::unpacked(bytes, &limits).map_err(|fault| {
+        err(match fault {
+            Fault::Damaged => "GetObjects: the model file does not parse: it is cut short or damaged",
+            Fault::TooManyInstances => "GetObjects: the model file holds more than 50000 instances",
+            Fault::TooLarge => "GetObjects: the model file is larger than 96 MiB unpacked",
+            Fault::TooManyValues => "GetObjects: the model file holds more than 4000000 property values",
+            Fault::TooDeep => "GetObjects: the model file nests instances more than 256 deep",
+        })
+    })?;
+    // Nothing is left that the reader is known to panic on. Should it ever,
+    // a build that unwinds still answers the script instead of stopping.
+    let converted = std::panic::catch_unwind(|| binary_model_xml(&model));
     match converted {
         Ok(Ok(xml)) => Ok(std::borrow::Cow::Owned(xml)),
         Ok(Err(reason)) => Err(err(format!("GetObjects: the model file {reason}"))),
-        Err(_) => Err(err("GetObjects: the model file does not parse: it is damaged")),
+        Err(_) => {
+            MODEL_READER_PANICS.with(|panics| panics.set(panics.get() + 1));
+            Err(err("GetObjects: the model file does not parse: it is damaged"))
+        }
     }
 }
 
@@ -1337,7 +1353,7 @@ mod rbx_xml {
     pub(super) fn set_xml_limit(bytes: usize) {
         XML_LIMIT.with(|limit| limit.set(bytes));
     }
-    const MAX_XML_DEPTH: usize = 256;
+    pub(super) const MAX_XML_DEPTH: usize = 256;
     const IDENTITY_ROT: [f64; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
 
     pub(super) struct SaveOptions {
