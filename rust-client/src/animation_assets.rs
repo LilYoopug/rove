@@ -461,6 +461,17 @@ impl AnimationAssetBackend {
         let location = delivery_location(answer)?;
         self.cdn_bytes(id, &location)
     }
+    /// One CDN request: the real client's User-Agent with the live version,
+    /// set per request (this agent lives as long as the session). Accept is
+    /// set after it so the two keep the order ureq gives its own defaults.
+    fn cdn_request(&self, url: &str, remaining: Duration) -> ureq::Request {
+        self.cdn
+            .get(url)
+            .timeout(remaining)
+            .set("User-Agent", &crate::client_version::current_app_user_agent())
+            .set("Accept", "*/*")
+            .set("Accept-Encoding", "identity")
+    }
     /// The bytes at a delivery `location` for asset `id`, decrypted when its key is registered.
     fn cdn_bytes(&self, id: u64, location: &str) -> Result<Vec<u8>, AssetError> {
         let mut current = cdn_url(location)?;
@@ -471,13 +482,7 @@ impl AnimationAssetBackend {
                 return Err(AssetError::DownloadFailed);
             }
             // This separate agent has no cookie or account headers, including on redirects.
-            let response = match self
-                .cdn
-                .get(current.as_str())
-                .timeout(remaining)
-                .set("Accept-Encoding", "identity")
-                .call()
-            {
+            let response = match self.cdn_request(current.as_str(), remaining).call() {
                 Ok(response) => response,
                 Err(ureq::Error::Status(_, response)) => response,
                 Err(_) => return Err(AssetError::DownloadFailed),

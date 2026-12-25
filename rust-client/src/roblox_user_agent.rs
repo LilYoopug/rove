@@ -1,0 +1,60 @@
+//! The User-Agent the real Roblox client sends, and where Rove reads the
+//! version it carries. One file for every Rove program, so they claim the same
+//! client and version: headless_luau and the terminal include it through
+//! `client_version`, the desktop app and rove-web through `#[path]` from
+//! `roblox.rs`. It needs only std and serde_json, so any of them can.
+//!
+//! From the 0.751.0.7511605 macOS client (RobloxPlayer, read in IDA): at launch
+//! it builds one string, the platform prefix "Roblox/Darwin" and
+//! "RobloxApp/<its build version> (GlobalDist; RobloxDirectDownload)" joined
+//! with the format "{}{}" (sub_103CB9B34), so there is no space between the
+//! two. Its HTTP request constructor (sub_10221E87C) sends that string as the
+//! User-Agent of every request, gamejoin included, and the login packet's
+//! UserAgentStr is a copy of it.
+
+use std::time::Duration;
+
+/// The macOS client's platform prefix (entry 1 of its platform table).
+pub const PLATFORM_PREFIX: &str = "Roblox/Darwin";
+
+/// Roblox's live macOS client version, which the User-Agent carries.
+pub const VERSION_URL: &str = "https://clientsettings.roblox.com/v2/client-version/MacPlayer";
+
+/// Used until a live fetch succeeds, and on every later failure. Kept current
+/// with the live deployment so a clientsettings outage never drops the UA to a
+/// stale version gamejoin would reject as an unknown agent (status 12).
+///
+/// This is only the User-Agent's stand-in, not the version Rove supports. The
+/// supported version (`supported_version`, from the repository's
+/// supported-roblox.json) is the build Rove was checked against and changes
+/// only when it is checked again; this one may follow Roblox ahead of it.
+pub const FALLBACK_VERSION: &str = "0.751.0.7511605";
+
+/// How long a fetched version stays good before another attempt.
+pub const VERSION_TTL: Duration = Duration::from_secs(6 * 60 * 60);
+/// A failed fetch is retried sooner than a good one expires.
+pub const VERSION_RETRY: Duration = Duration::from_secs(60);
+/// How long one fetch of the version may take.
+pub const VERSION_TIMEOUT: Duration = Duration::from_secs(6);
+
+/// Plausible `MAJOR.MINOR.PATCH.BUILD` version string, bounded.
+pub fn valid_version(text: &str) -> bool {
+    !text.is_empty()
+        && text.len() <= 32
+        && text.split('.').count() == 4
+        && text.split('.').all(|part| {
+            !part.is_empty() && part.len() <= 9 && part.bytes().all(|b| b.is_ascii_digit())
+        })
+}
+
+/// The version in clientsettings' answer (`{"version": "0.751.0.7511605", ...}`).
+pub fn version_from_reply(body: &serde_json::Value) -> Option<String> {
+    let version = body.get("version")?.as_str()?;
+    valid_version(version).then(|| version.to_owned())
+}
+
+/// The real client's User-Agent for `version`, such as
+/// `Roblox/DarwinRobloxApp/0.751.0.7511605 (GlobalDist; RobloxDirectDownload)`.
+pub fn app_user_agent(version: &str) -> String {
+    format!("{PLATFORM_PREFIX}RobloxApp/{version} (GlobalDist; RobloxDirectDownload)")
+}

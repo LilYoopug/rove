@@ -96,6 +96,15 @@ impl Fetch for Offline {
 
 struct Https(ureq::Agent);
 
+/// The lookups' agent. The User-Agent goes on each request instead (see
+/// `fetch_once`), so it keeps the live version over a long session.
+fn agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(10))
+        .redirects(0)
+        .build()
+}
+
 /// Hosts that answered 429, and until when every worker holds off them.
 fn rate_limited_hosts() -> &'static std::sync::Mutex<HashMap<String, Instant>> {
     static HOSTS: OnceLock<std::sync::Mutex<HashMap<String, Instant>>> = OnceLock::new();
@@ -219,14 +228,18 @@ enum FetchFailure {
 
 impl Https {
     fn fetch_once(&self, request: &Request) -> Result<Json, FetchFailure> {
+        // The real client's User-Agent with the live version, on this lookup
+        // thread: reading the version may wait for clientsettings.
+        let user_agent = || crate::client_version::current_app_user_agent();
         let result = match request {
             Request::GamePass(..) | Request::ItemOwnership(..) => return Err(FetchFailure::Other("unexpanded lookup".into())),
             Request::Outfit(..) | Request::Avatar(..) | Request::FriendIds(_) | Request::Friends(_) | Request::Users(_) | Request::GroupRoles(_) | Request::GroupInfo(_) | Request::BadgeInfo(_) | Request::BadgeAwards(..) | Request::PlayerPolicy(..) | Request::SessionGet(..) | Request::Thumbnail(..) =>
                 return Err(FetchFailure::Other("unexpanded lookup".into())),
-            Request::Get(url) => self.0.get(url).set("Accept", "application/json").call(),
+            Request::Get(url) => self.0.get(url).set("User-Agent", &user_agent()).set("Accept", "application/json").call(),
             Request::PostJson(url, body) => self
                 .0
                 .post(url)
+                .set("User-Agent", &user_agent())
                 .set("Accept", "application/json")
                 .set("Content-Type", "application/json")
                 .send_string(body),
@@ -476,13 +489,8 @@ fn state(lua: &Lua) -> StateRef {
     if let Some(state) = lua.app_data_ref::<StateRef>() {
         return state.clone();
     }
-    let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(10))
-        .redirects(0)
-        .user_agent("Rove")
-        .build();
     let state = Rc::new(RefCell::new(State {
-        fetch: if cfg!(test) { Arc::new(Offline) } else { Arc::new(Https(agent)) },
+        fetch: if cfg!(test) { Arc::new(Offline) } else { Arc::new(Https(agent())) },
         cache: lookup_cache::Cache::default(),
         in_flight: HashMap::new(),
         detached: Vec::new(),
@@ -690,6 +698,52 @@ struct AwaitingReply;
 #[cfg(test)]
 #[path = "web_lookup_yield_tests.rs"]
 mod yield_tests;
+
+/// What the engine's public lookups send: the real client's User-Agent with
+/// the live version, and otherwise the request they sent before.
+#[cfg(test)]
+mod user_agent_tests {
+    use super::*;
+    use crate::client_version::{seed, seeding_turn, wire};
+
+    #[test]
+    fn public_lookups_send_the_real_client_user_agent() {
+        let _turn = seeding_turn();
+        seed("0.751.0.7511587");
+        let https = Https(agent());
+        let agent_line = "User-Agent: Roblox/DarwinRobloxApp/0.751.0.7511587 (GlobalDist; RobloxDirectDownload)";
+
+        let (base, read) = wire::serve_one("200 OK", r#"{"data":[]}"#);
+        let reply = https.fetch_once(&Request::Get(format!("{base}/v1/users/1"))).ok();
+        assert_eq!(reply, Some(serde_json::json!({"data": []})));
+        let request = read.join().unwrap();
+        let host = format!("Host: {}", base.trim_start_matches("http://"));
+        assert_eq!(request.line, "GET /v1/users/1 HTTP/1.1");
+        assert_eq!(
+            wire::lines(&request),
+            [host.as_str(), agent_line, "Accept: application/json", "accept-encoding: gzip"]
+        );
+
+        let (base, read) = wire::serve_one("200 OK", r#"{"data":[]}"#);
+        let body = r#"{"usernames":["Roblox"]}"#;
+        let reply = https.fetch_once(&Request::PostJson(format!("{base}/v1/usernames/users"), body.into())).ok();
+        assert_eq!(reply, Some(serde_json::json!({"data": []})));
+        let request = read.join().unwrap();
+        let host = format!("Host: {}", base.trim_start_matches("http://"));
+        assert_eq!(request.line, "POST /v1/usernames/users HTTP/1.1");
+        assert_eq!(
+            wire::lines(&request),
+            [
+                host.as_str(),
+                agent_line,
+                "Accept: application/json",
+                "Content-Type: application/json",
+                "accept-encoding: gzip",
+                "Content-Length: 24",
+            ]
+        );
+    }
+}
 
 #[cfg(test)]
 mod deadline_tests {

@@ -207,3 +207,28 @@ fn current_content_bytes_asks_delivery_past_a_cached_copy() {
         Err(AssetError::LocalUnavailable)
     );
 }
+
+/// A CDN download carries the real client's User-Agent with the live version,
+/// and otherwise the request it sent before: no cookie, Accept: */* in ureq's
+/// own place, Accept-Encoding: identity.
+#[test]
+fn cdn_requests_send_the_real_client_user_agent() {
+    use crate::client_version::wire;
+    let _turn = crate::client_version::seeding_turn();
+    crate::client_version::seed("0.751.0.7511587");
+    let backend = AnimationAssetBackend::local(None);
+    let (base, read) = wire::serve_one("200 OK", "{}");
+    let response = backend.cdn_request(&format!("{base}/v1/asset"), Duration::from_secs(5)).call().unwrap();
+    assert_eq!(response.status(), 200);
+    let request = read.join().unwrap();
+    assert_eq!(request.line, "GET /v1/asset HTTP/1.1");
+    assert_eq!(
+        wire::lines(&request),
+        [
+            format!("Host: {}", base.trim_start_matches("http://")).as_str(),
+            "User-Agent: Roblox/DarwinRobloxApp/0.751.0.7511587 (GlobalDist; RobloxDirectDownload)",
+            "Accept: */*",
+            "Accept-Encoding: identity",
+        ]
+    );
+}

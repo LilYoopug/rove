@@ -7,32 +7,28 @@
 //!
 //! Everything here is best-effort: any failure falls back to the compiled-in
 //! default so a join never depends on this succeeding.
+//!
+//! The real client's User-Agent, the clientsettings address, the fallback and
+//! the refresh times live in `roblox_user_agent.rs`, which the terminal, the
+//! desktop app and rove-web include too, so every Rove program claims the same
+//! client.
 
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use serde_json::Value;
+
+// A sibling file, by path, so it resolves the same when the terminal
+// includes this file with `#[path]`.
+#[path = "roblox_user_agent.rs"]
+mod roblox_user_agent;
+pub use roblox_user_agent::{app_user_agent, valid_version, FALLBACK_VERSION};
+use roblox_user_agent::{VERSION_RETRY as FAILURE_TTL, VERSION_TIMEOUT, VERSION_TTL as TTL};
 
 /// Platform the UA claims. The login packets and the native protocol constants
 /// come from the same macOS client, so the HTTP identity must agree with them.
 const PLATFORM: &str = "MacPlayer";
-pub(crate) const AGENT_PREFIX: &str = "Roblox/Darwin";
-const ENDPOINT_HOST: &str = "clientsettings.roblox.com";
-
-/// Used until a live fetch succeeds, and on every later failure. Kept current
-/// with the live deployment so a clientsettings outage never drops the UA to a
-/// stale version gamejoin would reject as an unknown agent (status 12).
-///
-/// This is only the User-Agent's stand-in, not the version Rove supports. The
-/// supported version (`supported_version`, from the repository's
-/// supported-roblox.json) is the build Rove was checked against and changes
-/// only when it is checked again; this one may follow Roblox ahead of it.
-pub const FALLBACK_VERSION: &str = "0.751.0.7511605";
-
-/// How long a fetched version stays good before another attempt.
-const TTL: Duration = Duration::from_secs(6 * 60 * 60);
-/// A failed fetch is retried sooner than a good one expires.
-const FAILURE_TTL: Duration = Duration::from_secs(60);
+pub(crate) const AGENT_PREFIX: &str = roblox_user_agent::PLATFORM_PREFIX;
 
 struct Cached {
     version: String,
@@ -45,16 +41,6 @@ fn cache() -> &'static Mutex<Option<Cached>> {
     CACHE.get_or_init(|| Mutex::new(None))
 }
 
-/// Plausible `MAJOR.MINOR.PATCH.BUILD` version string, bounded.
-pub fn valid_version(text: &str) -> bool {
-    !text.is_empty()
-        && text.len() <= 32
-        && text.split('.').count() == 4
-        && text.split('.').all(|part| {
-            !part.is_empty() && part.len() <= 9 && part.bytes().all(|b| b.is_ascii_digit())
-        })
-}
-
 /// Full `User-Agent` for a Roblox desktop client on this platform.
 pub fn user_agent() -> String {
     format!(
@@ -63,6 +49,14 @@ pub fn user_agent() -> String {
         current_version(),
         PLATFORM
     )
+}
+
+/// The real client's User-Agent with the current version: what Rove's own
+/// requests to Roblox without an account carry (the engine's web lookups, CDN
+/// downloads, the terminal's search and artwork). Like `current_version`, it
+/// may fetch the version first, so call it off the Luau thread.
+pub fn current_app_user_agent() -> String {
+    app_user_agent(&current_version())
 }
 
 /// Current best-known version: live if fetched, else the fallback.
@@ -133,14 +127,89 @@ pub fn seed(version: &str) {
 }
 
 fn fetch() -> Option<String> {
-    let url = format!("https://{ENDPOINT_HOST}/v2/client-version/{PLATFORM}");
+    fetch_from(roblox_user_agent::VERSION_URL)
+}
+
+fn fetch_from(url: &str) -> Option<String> {
+    // The fallback version in its own User-Agent: asking for the current one
+    // here would ask clientsettings again.
     let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(6))
+        .timeout(VERSION_TIMEOUT)
+        .user_agent(&app_user_agent(FALLBACK_VERSION))
         .build();
-    let response = agent.get(url.as_str()).call().ok()?;
+    let response = agent.get(url).call().ok()?;
     let body: Value = serde_json::from_reader(response.into_reader()).ok()?;
-    let version = body.get("version").and_then(Value::as_str)?.to_owned();
-    valid_version(&version).then_some(version)
+    roblox_user_agent::version_from_reply(&body)
+}
+
+/// Tests that seed the process-wide cache take turns (this module's and the
+/// request tests elsewhere): run in parallel, one test's seed could land
+/// between another's seed and its reads.
+#[cfg(test)]
+pub(crate) fn seeding_turn() -> std::sync::MutexGuard<'static, ()> {
+    static SEEDING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    SEEDING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Tests: what one HTTP request carried, read on a local listener.
+#[cfg(test)]
+pub(crate) mod wire {
+    use std::io::{BufRead, BufReader, Read, Write};
+
+    pub(crate) struct Request {
+        /// `GET /path HTTP/1.1`
+        pub line: String,
+        /// Every header in the order it came, its name as written.
+        pub headers: Vec<(String, String)>,
+    }
+
+    impl Request {
+        pub(crate) fn header(&self, name: &str) -> Option<&str> {
+            self.headers
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                .map(|(_, value)| value.as_str())
+        }
+    }
+
+    /// A listener on 127.0.0.1 that answers one request with `status` and a
+    /// JSON `body`, and returns `http://127.0.0.1:<port>` and what it read.
+    pub(crate) fn serve_one(status: &str, body: &str) -> (String, std::thread::JoinHandle<Request>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let reply = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let read = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let mut headers = Vec::new();
+            loop {
+                let mut header = String::new();
+                if reader.read_line(&mut header).unwrap() == 0 || header == "\r\n" {
+                    break;
+                }
+                let (name, value) = header.trim_end().split_once(':').unwrap();
+                headers.push((name.to_owned(), value.trim().to_owned()));
+            }
+            let request = Request { line: line.trim_end().to_owned(), headers };
+            let length = request.header("content-length").map_or(0, |n| n.parse().unwrap());
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            let mut stream = stream;
+            stream.write_all(reply.as_bytes()).unwrap();
+            request
+        });
+        (base, read)
+    }
+
+    /// The headers as `name: value` lines, for comparing whole requests.
+    pub(crate) fn lines(request: &Request) -> Vec<String> {
+        request.headers.iter().map(|(name, value)| format!("{name}: {value}")).collect()
+    }
 }
 
 #[cfg(test)]
@@ -156,13 +225,6 @@ mod tests {
         assert!(!valid_version("0.748.0.7481526\n"));
         assert!(!valid_version(&"1".repeat(40)));
         assert!(!valid_version("0.748.x.1"));
-    }
-
-    /// Tests that seed the process-wide cache take turns: run in parallel, one
-    /// test's seed could land between another's seed and its reads.
-    fn seeding_turn() -> std::sync::MutexGuard<'static, ()> {
-        static SEEDING: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        SEEDING.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     #[test]
@@ -189,6 +251,57 @@ mod tests {
         let long_ago = Instant::now().checked_sub(2 * TTL).unwrap_or_else(Instant::now);
         let stale = Cached { fetched: long_ago, ..entry("0.751.0.7511605", true) };
         assert_eq!(confirmed(Some(&stale)).as_deref(), Some("0.751.0.7511605"));
+    }
+
+    /// The 0.751.0.7511605 macOS client joins "Roblox/Darwin" and
+    /// "RobloxApp/<version> (GlobalDist; RobloxDirectDownload)" with "{}{}":
+    /// no space after the platform.
+    #[test]
+    fn the_real_client_user_agent_has_no_space_after_the_platform() {
+        assert_eq!(
+            app_user_agent("0.751.0.7511605"),
+            "Roblox/DarwinRobloxApp/0.751.0.7511605 (GlobalDist; RobloxDirectDownload)"
+        );
+        let _turn = seeding_turn();
+        seed("0.751.0.7511587");
+        assert_eq!(
+            current_app_user_agent(),
+            "Roblox/DarwinRobloxApp/0.751.0.7511587 (GlobalDist; RobloxDirectDownload)"
+        );
+    }
+
+    /// The version check names the fallback version in its own User-Agent
+    /// (asking for the current one would ask clientsettings again); the rest
+    /// of the request is ureq's, as before.
+    #[test]
+    fn the_version_check_sends_the_real_client_user_agent_with_the_fallback() {
+        let (base, read) = wire::serve_one(
+            "200 OK",
+            r#"{"version":"0.752.0.7520001","clientVersionUpload":"version-0000000000000000"}"#,
+        );
+        assert_eq!(
+            fetch_from(&format!("{base}/v2/client-version/MacPlayer")).as_deref(),
+            Some("0.752.0.7520001")
+        );
+        let request = read.join().unwrap();
+        assert_eq!(request.line, "GET /v2/client-version/MacPlayer HTTP/1.1");
+        assert_eq!(
+            wire::lines(&request),
+            [
+                format!("Host: {}", base.trim_start_matches("http://")),
+                "User-Agent: Roblox/DarwinRobloxApp/0.751.0.7511605 (GlobalDist; RobloxDirectDownload)".to_owned(),
+                "Accept: */*".to_owned(),
+                "accept-encoding: gzip".to_owned(),
+            ]
+        );
+        assert_eq!(
+            roblox_user_agent::VERSION_URL,
+            "https://clientsettings.roblox.com/v2/client-version/MacPlayer"
+        );
+        // Not a version: nothing is taken from the reply.
+        let (base, read) = wire::serve_one("200 OK", r#"{"version":"0.752"}"#);
+        assert_eq!(fetch_from(&base), None);
+        read.join().unwrap();
     }
 
     #[test]
