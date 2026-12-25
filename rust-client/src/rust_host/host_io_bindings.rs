@@ -40,7 +40,9 @@ struct State {
     queued: VecDeque<(u64, String)>,
     queued_bytes: usize,
     next_queue: u64,
-    network: Vec<(u64, Thread)>,
+    /// Network jobs under way: job, the thread waiting for its answer and
+    /// the ticket of that wait (`scheduler::begin_wait`).
+    network: Vec<(u64, Thread, u64)>,
     network_operations: HashMap<u64, (String, Option<u64>)>,
     sockets: HashSet<u64>,
     socket_reads: Vec<(u64, Thread)>,
@@ -198,6 +200,10 @@ fn json_to_lua(lua: &Lua, value: &Json, depth: usize) -> mlua::Result<Value> {
 /// files with `request`/`game:HttpGet` inside `coroutine.wrap`). The
 /// scheduler's diagnostics rows cannot answer this: a finished task's row is
 /// kept for a while under its thread address, which a new coroutine can get.
+///
+/// The answer belongs to this one wait: a thread that leaves it first (a
+/// script resumes it before the answer comes, see `network_abandon`) never
+/// gets the answer later, at whatever it yields in by then.
 fn network_start(lua: &Lua, request: Value) -> mlua::Result<(u64, bool)> {
     let thread = lua.current_thread();
     let scheduler_ref = lua
@@ -234,15 +240,47 @@ fn network_start(lua: &Lua, request: Value) -> mlua::Result<(u64, bool)> {
         .get("id")
         .and_then(Json::as_u64)
         .ok_or_else(|| err("network start returned no job ID"))?;
+    let ticket = scheduler::begin_wait(lua, &thread)?;
     if !managed {
         scheduler::park(lua, &thread)?;
     }
-    state.borrow_mut().network.push((id, thread));
+    state.borrow_mut().network.push((id, thread, ticket));
     state
         .borrow_mut()
         .network_operations
         .insert(id, (operation, socket));
     Ok((id, managed))
+}
+
+/// The calling thread, waiting for job `id`, was resumed by something other
+/// than the job's answer (a script resumed the coroutine itself): it waits
+/// for the job no longer. The job's result is thrown away when it comes, and
+/// an answer already on its way to the thread is dropped.
+fn network_abandon(lua: &Lua, id: u64) -> mlua::Result<()> {
+    let state = state(lua)?;
+    let thread = lua.current_thread();
+    let position = state
+        .borrow()
+        .network
+        .iter()
+        .position(|(pending, waiter, _)| *pending == id && *waiter == thread);
+    if let Some(position) = position {
+        let operation = {
+            let mut state = state.borrow_mut();
+            state.network.remove(position);
+            state.network_operations.remove(&id)
+        };
+        // A close still closes the socket; a connection still being made is
+        // released by the network pool when it completes.
+        if let Some((operation, Some(socket))) = operation {
+            if operation == "close" {
+                state.borrow_mut().sockets.remove(&socket);
+            }
+        }
+        let _ = crate::network::operation(json!({"operation":"discard_network_job","id":id}));
+    }
+    scheduler::end_wait(lua, &thread);
+    Ok(())
 }
 
 fn socket_read(lua: &Lua, id: u64) -> mlua::Result<()> {
@@ -281,16 +319,23 @@ pub fn pump(lua: &Lua) -> mlua::Result<usize> {
         .clone();
     let mut completed = Vec::new();
     let mut resumed = 0;
-    for (id, thread) in pending {
+    for (id, thread, ticket) in pending {
         let task_state = scheduler::diagnostics(&scheduler_ref, &thread).map(|d| d.state);
-        if matches!(
-            task_state,
-            Some(Some(
-                scheduler::TaskStateKind::Cancelled
-                    | scheduler::TaskStateKind::Completed
-                    | scheduler::TaskStateKind::Error
-            ))
-        ) {
+        // A coroutine that died while it waited takes no answer.
+        let dead = matches!(
+            thread.status(),
+            mlua::thread::ThreadStatus::Finished | mlua::thread::ThreadStatus::Error
+        );
+        if dead
+            || matches!(
+                task_state,
+                Some(Some(
+                    scheduler::TaskStateKind::Cancelled
+                        | scheduler::TaskStateKind::Completed
+                        | scheduler::TaskStateKind::Error
+                ))
+            )
+        {
             let _ = crate::network::operation(json!({"operation":"discard_network_job","id":id}));
             completed.push(id);
             continue;
@@ -311,9 +356,16 @@ pub fn pump(lua: &Lua) -> mlua::Result<usize> {
             None
         };
         let value = json_to_lua(lua, &result, 0)?;
-        let values = MultiValue::from_vec(vec![value]);
-        scheduler::resume(lua, thread.clone(), values)?;
-        if let Some(socket) = connected {
+        // The answer goes to the wait that asked for it, marked so that the
+        // waiting call can tell it from any other resume.
+        let marker = state.borrow().marker.clone().map_or(Value::Nil, Value::Table);
+        let values = MultiValue::from_vec(vec![marker, value]);
+        let delivered = scheduler::resume_wait(lua, thread.clone(), values, ticket)?;
+        if !delivered {
+            // The thread left this wait before its answer came: the answer
+            // goes nowhere, and a connection made for it is closed.
+            let _ = crate::network::operation(json!({"operation":"discard_network_job","id":id}));
+        } else if let Some(socket) = connected {
             crate::network::operation(json!({"operation":"claim_network_job","id":id}))
                 .map_err(err)?;
             state.borrow_mut().sockets.insert(socket);
@@ -328,13 +380,15 @@ pub fn pump(lua: &Lua) -> mlua::Result<usize> {
             }
         }
         completed.push(id);
-        resumed += 1;
+        if delivered {
+            resumed += 1;
+        }
     }
     if !completed.is_empty() {
         state
             .borrow_mut()
             .network
-            .retain(|(id, _)| !completed.contains(id));
+            .retain(|(id, ..)| !completed.contains(id));
         state
             .borrow_mut()
             .network_operations
@@ -388,7 +442,7 @@ pub fn close(lua: &Lua) {
         return;
     };
     let pending = std::mem::take(&mut state.borrow_mut().network);
-    for (id, _) in pending {
+    for (id, ..) in pending {
         let _ = crate::network::operation(json!({"operation":"discard_network_job","id":id}));
     }
     let sockets = std::mem::take(&mut state.borrow_mut().sockets);
@@ -561,6 +615,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         "__network_start",
         marked_function(lua, |lua, request: Value| network_start(lua, request))?,
     )?;
+    globals.set("__network_abandon", marked_function(lua, network_abandon)?)?;
     globals.set("__socket_read", marked_function(lua, socket_read)?)?;
     let emit_method = marked_function(lua, {
         let state = state.clone();
@@ -811,8 +866,8 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         .load(
             r#"
       local marker = ...
-      local networkStart, socketRead = __network_start, __socket_read
-      __network_start, __socket_read = nil, nil
+      local networkStart, networkAbandon, socketRead = __network_start, __network_abandon, __socket_read
+      __network_start, __network_abandon, __socket_read = nil, nil, nil
       local rawInput = rconsoleinput
       rconsoleinput = function()
         local waitMarker, id = rawInput()
@@ -823,13 +878,18 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
       consoleinput = rconsoleinput
       local function await(request, robloxErrors)
         local id, managed = networkStart(request)
-        local result
+        local answered, result
         if managed then
-          result = coroutine.yield(marker, id)
+          answered, result = coroutine.yield(marker, id)
         else
           -- A coroutine the script resumed itself: its resumer gets no values.
-          result = coroutine.yield()
-          if type(result) ~= "table" then error("network: the waiting coroutine was resumed before its result arrived", 2) end
+          answered, result = coroutine.yield()
+        end
+        if answered ~= marker then
+          -- Something other than the answer resumed this thread (a script did):
+          -- the wait is over, and the answer is dropped when it comes.
+          networkAbandon(id)
+          error("network: the waiting coroutine was resumed before its result arrived", 2)
         end
         if result.error then
           -- game:HttpGet/HttpPost report a request that got no answer the way

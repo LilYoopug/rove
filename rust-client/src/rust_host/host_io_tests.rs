@@ -389,6 +389,160 @@ fn a_coroutine_closed_while_its_request_is_pending_leaves_no_scheduler_record() 
     server.join().unwrap();
 }
 
+/// Answers one request with `body`, `delay` after reading it.
+fn serve_late(listener: TcpListener, delay: Duration, body: &'static str) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut input = Vec::new();
+        while !input.ends_with(b"\r\n\r\n") {
+            let mut byte = [0];
+            stream.read_exact(&mut byte).unwrap();
+            input.push(byte[0]);
+            assert!(input.len() < 16_384);
+        }
+        std::thread::sleep(delay);
+        // Whether the client still listens is not this helper's business.
+        let _ = stream.write_all(
+            format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes(),
+        );
+    })
+}
+
+/// A script resumes a coroutine that waits in request() before the answer
+/// has come: request() raises there. The answer that comes later belonged to
+/// that call. It used to resume the coroutine once more, wherever it had
+/// yielded by then, and hand that yield the response table.
+#[test]
+fn an_answer_that_comes_after_the_script_resumed_the_coroutine_is_dropped() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/test", listener.local_addr().unwrap());
+    let server = serve_late(listener, Duration::from_millis(150), "late");
+    let (lua, _world, scheduler) = fixture();
+    let function = lua
+        .load(
+            r#"local url = ...
+            local seen = {}
+            local thread = coroutine.create(function()
+                local ok, problem = pcall(request, {Url = url})
+                seen.request = ok and "answered" or problem
+                -- It goes on to wait for something of its own.
+                seen.first = table.pack(coroutine.yield("first"))
+                seen.second = table.pack(coroutine.yield("second"))
+            end)
+            coroutine.resume(thread)
+            local early = table.pack(coroutine.resume(thread, "early"))
+            -- The answer comes while the coroutine sits in its own yield.
+            local deadline = os.clock() + 0.6
+            while os.clock() < deadline do task.wait() end
+            local status, untouched = coroutine.status(thread), seen.first == nil
+            local mine = table.pack(coroutine.resume(thread, "mine"))
+            return tostring(seen.request), early[2], status, untouched, seen.first[1], mine[2], seen.second == nil"#,
+        )
+        .into_function()
+        .unwrap();
+    let task = scheduler::enqueue_with_policy(
+        &lua,
+        function,
+        MultiValue::from_vec(vec![mlua::Value::String(lua.create_string(url).unwrap())]),
+        scheduler::TaskPolicy::default(),
+    )
+    .unwrap();
+    let result = drive(&lua, &scheduler, &task);
+    let text = |index: usize| result[index].as_string().map(|s| s.to_string_lossy()).unwrap_or_default();
+    assert!(text(0).contains("the waiting coroutine was resumed before its result arrived"), "{}", text(0));
+    assert_eq!(text(1), "first");
+    assert_eq!(text(2), "suspended");
+    assert_eq!(result[3].as_boolean(), Some(true), "the late answer resumed the coroutine in its own yield");
+    assert_eq!(text(4), "mine");
+    assert_eq!(text(5), "second");
+    assert_eq!(result[6].as_boolean(), Some(true), "the coroutine was resumed once more than the script did");
+    host::close(&lua);
+    server.join().unwrap();
+}
+
+/// The same for a task the scheduler runs, resumed early by another script:
+/// request() raises the same error, and the wait the task starts afterwards
+/// runs its own length and returns its own elapsed time, not the response.
+#[test]
+fn a_task_resumed_before_its_answer_keeps_its_next_wait_to_itself() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/test", listener.local_addr().unwrap());
+    let server = serve_late(listener, Duration::from_millis(150), "late");
+    let (lua, _world, scheduler) = fixture();
+    let function = lua
+        .load(
+            r#"local url = ...
+            local seen = {}
+            local worker = task.spawn(function()
+                local ok, problem = pcall(request, {Url = url})
+                seen.request = ok and "answered" or problem
+                seen.waited = table.pack(task.wait(0.5))
+            end)
+            task.spawn(worker, "early")
+            while seen.waited == nil do task.wait() end
+            local elapsed = seen.waited[1]
+            return tostring(seen.request), seen.waited.n, type(elapsed), type(elapsed) == "number" and elapsed >= 0.45"#,
+        )
+        .into_function()
+        .unwrap();
+    let task = scheduler::enqueue_with_policy(
+        &lua,
+        function,
+        MultiValue::from_vec(vec![mlua::Value::String(lua.create_string(url).unwrap())]),
+        scheduler::TaskPolicy::default(),
+    )
+    .unwrap();
+    let result = drive(&lua, &scheduler, &task);
+    let text = |index: usize| result[index].as_string().map(|s| s.to_string_lossy()).unwrap_or_default();
+    assert!(text(0).contains("the waiting coroutine was resumed before its result arrived"), "{}", text(0));
+    assert_eq!(result[1].as_i64(), Some(1));
+    assert_eq!(text(2), "number", "the wait returned the late answer");
+    assert_eq!(result[3].as_boolean(), Some(true), "the late answer cut the wait short");
+    assert_eq!(scheduler::snapshot(&scheduler).waiting, 0);
+    host::close(&lua);
+    server.join().unwrap();
+}
+
+/// The answer is already queued for the coroutine when a script, running
+/// first, resumes it: the queued answer is dropped at its turn.
+#[test]
+fn an_answer_already_queued_is_dropped_when_a_script_resumes_the_coroutine_first() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/test", listener.local_addr().unwrap());
+    let server = serve(listener, &["ready"]);
+    let (lua, _world, scheduler) = fixture();
+    lua.globals().set("url", url).unwrap();
+    lua.load(
+        r#"seen = {}
+        thread = coroutine.create(function()
+            local ok, problem = pcall(request, {Url = url})
+            seen.request = ok and "answered" or problem
+            seen.first = table.pack(coroutine.yield("first"))
+        end)
+        coroutine.resume(thread)"#,
+    )
+    .exec()
+    .unwrap();
+    // The answer is ready before anything takes it.
+    server.join().unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    lua.load("task.defer(function() early = table.pack(coroutine.resume(thread, 'early')) end)").exec().unwrap();
+    assert_eq!(host::pump(&lua).unwrap(), 1, "the answer was not ready in time for this test");
+    let report = scheduler::step(&lua, &scheduler, Instant::now(), Duration::from_millis(100));
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    let (request, early, status, untouched): (String, String, String, bool) = lua
+        .load("return tostring(seen.request), tostring(early and early[2]), coroutine.status(thread), seen.first == nil")
+        .eval()
+        .unwrap();
+    assert!(request.contains("the waiting coroutine was resumed before its result arrived"), "{request}");
+    assert_eq!(early, "first");
+    assert_eq!(status, "suspended");
+    assert!(untouched, "the queued answer resumed the coroutine in its own yield");
+    assert_eq!(scheduler::snapshot(&scheduler).ready, 0);
+    host::close(&lua);
+}
+
 /// A server that answers one request with each of `status_lines` (what
 /// follows "HTTP/1.1 " on the first line), in order, and a body of "nope".
 fn answer_with(listener: TcpListener, status_lines: &'static [&'static str]) -> std::thread::JoinHandle<()> {

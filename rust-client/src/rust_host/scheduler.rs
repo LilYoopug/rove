@@ -284,6 +284,13 @@ pub struct Scheduler {
     done_cancelled: usize,
     next_sequence: u64,
     last_interactive_sequence: Option<u64>,
+    /// The tasks that wait for one answer `resume_wait` brings, with the
+    /// ticket of that wait (`begin_wait`). Beside the records, which few
+    /// tasks need this in; an entry goes when its wait ends and with its
+    /// task's record.
+    waits: HashMap<usize, u64>,
+    /// The ticket the last such wait got.
+    next_wait: u64,
     marker: Option<Table>,
     preempt_marker: Option<Table>,
     errors: VecDeque<String>,
@@ -434,6 +441,10 @@ struct Pending {
     stamp: Option<u64>,
     /// How many receipts' handlers this unstarted entry was moved behind.
     moves: u8,
+    /// The answer to one wait of its task (`resume_wait`), by that wait's
+    /// ticket: dropped when its turn comes unless the task is still in that
+    /// wait. 0 for every other entry.
+    wait: u64,
 }
 
 enum Wake {
@@ -593,6 +604,9 @@ impl Scheduler {
     #[inline]
     fn remove_task(&mut self, key: usize) -> Option<TaskState> {
         let removed = self.tasks.remove(&key);
+        if !self.waits.is_empty() {
+            self.waits.remove(&key);
+        }
         if let Some(ref task) = removed {
             if task.parked && !task.cancelled {
                 self.waiting_count = self.waiting_count.saturating_sub(1);
@@ -727,6 +741,7 @@ impl Scheduler {
         shrink_vec_deque(&mut self.late);
         shrink_vec(&mut self.sleeping);
         shrink_hash_map(&mut self.tasks);
+        shrink_hash_map(&mut self.waits);
         self.maybe_shrink_outcomes();
         self.maybe_shrink_diagnostics();
         shrink_hash_set(&mut self.running);
@@ -807,6 +822,7 @@ impl Scheduler {
             received,
             stamp,
             moves: 0,
+            wait: 0,
         };
         self.next_sequence = self.next_sequence.wrapping_add(1);
         if let Some(due) = item.due {
@@ -1782,6 +1798,64 @@ pub fn park(lua: &Lua, thread: &Thread) -> Result<()> {
     state.set_task_parked(key, true);
     state.set_diagnostic_state(key, TaskStateKind::Waiting);
     Ok(())
+}
+
+/// `thread` is about to wait for one answer that `resume_wait` will bring
+/// (a network call's result). Returns the wait's ticket. The thread leaves
+/// the wait when the answer is handed to it, when something else resumes it
+/// first (`end_wait`) or when it dies; an answer that comes after that is
+/// dropped, never handed to whatever the thread yields in by then.
+pub fn begin_wait(lua: &Lua, thread: &Thread) -> Result<u64> {
+    let scheduler = lua
+        .app_data_ref::<SchedulerRef>()
+        .ok_or_else(|| mlua::Error::RuntimeError("scheduler is not installed".into()))?
+        .clone();
+    let mut state = scheduler.borrow_mut();
+    state.settle_freed();
+    state.next_wait = state.next_wait.wrapping_add(1).max(1);
+    let ticket = state.next_wait;
+    let key = thread_key(thread);
+    // The wait is kept as long as the thread's record is.
+    state.tasks.entry(key).or_default();
+    state.waits.insert(key, ticket);
+    Ok(ticket)
+}
+
+/// Queue `args` as the answer to wait `ticket` of `thread`, like `resume`.
+/// False, with nothing queued, when the thread is no longer in that wait.
+/// The queued answer is checked once more when its turn comes: the thread
+/// may leave the wait in between.
+pub fn resume_wait(lua: &Lua, thread: Thread, args: MultiValue, ticket: u64) -> Result<bool> {
+    if !thread.is_resumable() {
+        return Ok(false);
+    }
+    let scheduler = lua
+        .app_data_ref::<SchedulerRef>()
+        .ok_or_else(|| mlua::Error::RuntimeError("scheduler is not installed".into()))?
+        .clone();
+    let key = thread_key(&thread);
+    if scheduler.borrow().waits.get(&key) != Some(&ticket) {
+        return Ok(false);
+    }
+    resume(lua, thread.clone(), args)?;
+    let mut state = scheduler.borrow_mut();
+    if let Some(item) = state.ready.back_mut().filter(|item| item.thread == thread) {
+        item.wait = ticket;
+    }
+    Ok(true)
+}
+
+/// `thread` runs again without the answer it waited for (a script resumed
+/// it): it is in no wait any more, and its answer is dropped when it comes
+/// (also one already queued).
+pub fn end_wait(lua: &Lua, thread: &Thread) {
+    let Some(scheduler) = lua.app_data_ref::<SchedulerRef>() else { return };
+    let Ok(mut state) = scheduler.try_borrow_mut() else { return };
+    let key = thread_key(thread);
+    state.waits.remove(&key);
+    if state.tasks.get(&key).is_some_and(|task| task.parked) {
+        state.set_task_parked(key, false);
+    }
 }
 
 pub fn is_parked(scheduler: &SchedulerRef, thread: &Thread) -> bool {
@@ -3003,6 +3077,24 @@ fn step_with_limits_for(
         };
         let key = thread_key(&item.thread);
         cut_runs.retain(|cut| *cut != key);
+        if item.wait != 0 {
+            // The answer to one wait (`resume_wait`). A task that left that
+            // wait meanwhile (a script resumed it first) does not get it at
+            // whatever it yields in now.
+            let mut state = scheduler.borrow_mut();
+            if state.waits.get(&key) == Some(&item.wait) {
+                state.waits.remove(&key);
+            } else if item.thread.is_resumable() {
+                if state.tasks.get(&key).is_some_and(|task| task.parked) {
+                    state.set_diagnostic_state(key, TaskStateKind::Waiting);
+                }
+                continue;
+            }
+            // (A thread that died meanwhile is retired below like any other.)
+            // From here on the entry is the task's own: what queues it again
+            // (a sleep, a preemption) is no answer.
+            item.wait = 0;
+        }
         let disconnected = item.gate.take().is_some_and(|gate| !gate.get());
         let (policy, cpu_elapsed, uninterrupted, cancelled) = {
             let mut state = scheduler.borrow_mut();
