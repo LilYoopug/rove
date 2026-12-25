@@ -618,3 +618,81 @@ fn datatype_method_calls_dispatch_natively_and_give_what_the_lookup_gives() {
     .exec()
     .unwrap();
 }
+
+/// Luau: `deep(n, f)` calls `f` under `n` nested calls of a script function,
+/// and `limit` is the deepest `n` at which a function still runs.
+const CALL_DEPTH: &str = r#"
+    local function deep(n, f)
+        if n <= 0 then return f() end
+        local result = deep(n - 1, f)
+        return result
+    end
+    local limit, above = 1000, 40000
+    while limit < above do
+        local middle = (limit + above + 1) // 2
+        if pcall(deep, middle, function() return 1 end) then limit = middle else above = middle - 1 end
+    end
+"#;
+
+#[test]
+fn a_method_a_datatype_does_not_have_says_so_at_the_call_stack_limit() {
+    let (lua, _ctx) = setup();
+    lua.set_memory_limit(1 << 30).unwrap();
+    lua.load(format!("{CALL_DEPTH}{}", r#"
+        local cf, v2 = CFrame.new(1, 2, 3), Vector2.new(3, 4)
+        assert(limit > 10000, limit)
+        -- Roblox answers obj:Name() in one native frame, so wherever a
+        -- script can still call a function it gets the member's own message,
+        -- never "stack overflow" from the lookup made in that frame's place.
+        local cases = {
+            { function() return cf:Nope() end, "Nope is not a valid member of CFrame" },
+            { function() return cf:X() end, "X is not a valid member of CFrame" },
+            { function() return v2:Nope() end, "Nope is not a valid member of Vector2" },
+            { function() return v2:X() end, "X is not a valid member of Vector2" },
+        }
+        for below = 6, 1, -1 do
+            for i, case in cases do
+                local ok, message = pcall(deep, limit - below, case[1])
+                assert(not ok and string.find(tostring(message), case[2], 1, true),
+                    "case " .. i .. ", " .. below .. " calls below the limit: " .. tostring(message))
+            end
+            -- A method the type has runs there too.
+            local ok, kind = pcall(deep, limit - below, function() return typeof(cf:Inverse()) end)
+            assert(ok and kind == "CFrame", below .. " calls below the limit: " .. tostring(kind))
+        end
+    "#))
+    .exec()
+    .unwrap();
+}
+
+#[test]
+fn a_method_a_datatype_does_not_have_says_so_at_the_c_call_limit() {
+    let (lua, _ctx, sched) = setup_scheduled();
+    lua.set_memory_limit(1 << 30).unwrap();
+    run_scheduled(&lua, &sched, r#"
+        local cf, v2 = CFrame.new(1, 2, 3), Vector2.new(3, 4)
+        local function at(n, f)
+            for _ = 1, n do f = coroutine.wrap(f) end
+            return pcall(f)
+        end
+        local checked = 0
+        for n = 150, 199 do
+            -- Wherever a function runs at all under n nested coroutines...
+            if at(n, function() return 1 end) then
+                -- ...a missing method reports itself, not "C stack overflow"
+                -- from the lookup the native __namecall makes in its place,
+                local ok, message = at(n, function() return cf:Nope() end)
+                assert(not ok and string.find(tostring(message), "Nope is not a valid member of CFrame", 1, true),
+                    "cf:Nope() under " .. n .. " coroutines: " .. tostring(message))
+                ok, message = at(n, function() return v2:Nope() end)
+                assert(not ok and string.find(tostring(message), "Nope is not a valid member of Vector2", 1, true),
+                    "v2:Nope() under " .. n .. " coroutines: " .. tostring(message))
+                -- and a method the type has runs.
+                local ran, kind = at(n, function() return typeof(cf:Inverse()) end)
+                assert(ran and kind == "CFrame", "cf:Inverse() under " .. n .. " coroutines: " .. tostring(kind))
+                checked += 1
+            end
+        end
+        assert(checked >= 40, checked)
+    "#);
+}

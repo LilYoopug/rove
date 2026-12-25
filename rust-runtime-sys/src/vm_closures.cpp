@@ -739,9 +739,19 @@ int userdata_namecall(lua_State* L) {
         lua_rawcheckstack(L, 2);
         setsvalue(L, L->top, method);
         L->top++;
-        begin_nonyieldable(L);
+        // Roblox's __namecall is this one frame, so the lookup made in its
+        // place costs the script nothing it can measure at either limit:
+        // it may use the call-stack slack like any host frame (without the
+        // mark a missing method raised "stack overflow" one call sooner than
+        // the lookup the VM made before), and it is not made from the one
+        // C-call count luaD_checkCstack reports as "C stack overflow" (one
+        // level deeper keeps it from yielding, see begin_nonyieldable; a
+        // second one steps over that count).
+        rove_mark_host_frame(L);
+        const int levels = L->nCcalls + 2 == LUAI_MAXCCALLS ? 2 : 1;
+        L->nCcalls += levels;
         lua_gettable(L, 1);
-        end_nonyieldable(L);
+        L->nCcalls -= levels;
         // What the VM reports when a method lookup gives no function.
         if (lua_isnil(L, -1))
             luaL_error(L, "attempt to call missing method '%s' of %s", getstr(method), luaT_objtypename(L, luaA_toobject(L, 1)));
