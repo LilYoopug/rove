@@ -6,7 +6,11 @@ Headless Roblox executor built on rove's Rust client + the official Luau VM.
 ./bin/rove-exec 1818 my_script.luau 20
 ```
 
-- authenticates with `secrets/roblox-cookie.txt` (`.ROBLOSECURITY`, chmod 600, dir 700)
+- authenticates with the file given to `--credential-file`, or with
+  `~/.config/rove/secrets/roblox-cookie.txt` (on Windows
+  `%LOCALAPPDATA%\rove\secrets\roblox-cookie.txt`). The file holds one
+  `.ROBLOSECURITY` cookie: chmod 600, its folder 700. A source checkout's own
+  `secrets/roblox-cookie.txt` is still read when it is there
 - joins the place over the real QUIC transport (Roblox's RbxTransport path)
 - replicates the world with rove's decoder (83 replication item kinds)
 - runs your Luau against the received DataModel with the official VM
