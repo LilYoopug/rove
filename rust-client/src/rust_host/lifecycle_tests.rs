@@ -340,6 +340,26 @@ fn client_scripts_have_scoped_user_constructors() {
 }
 
 #[test]
+fn engine_globals_read_through_a_native_index_and_any_missing_name_is_nil() {
+    let snapshot = json!({"nodes":[{"id":"root","class_name":"DataModel","name":"game","server_owned":true}]});
+    let (lua, _world) = session(&snapshot);
+    let engine: Table = lua.load("return getrenv()").eval().unwrap();
+    let index: Function = engine.metatable().unwrap().raw_get("__index").unwrap();
+    assert_eq!(index.info().what, "C");
+    // `game` comes from the live globals, where the DataModel may arrive late.
+    let game: Value = lua.globals().raw_get("game").unwrap();
+    assert!(matches!(game, Value::UserData(_)));
+    assert_eq!(engine.get::<Value>("game").unwrap(), game);
+    // Every other missing name is nil: a name that is not UTF-8 (it used to
+    // raise "string expected, got string"), an ordinary one, a non-string key.
+    assert_eq!(engine.get::<Value>(lua.create_string(b"\xff\xfe").unwrap()).unwrap(), Value::Nil);
+    assert_eq!(engine.get::<Value>("nothingHere").unwrap(), Value::Nil);
+    assert_eq!(engine.get::<Value>(1).unwrap(), Value::Nil);
+    // Executor globals stay out of the engine table.
+    assert_eq!(engine.get::<Value>("getgenv").unwrap(), Value::Nil);
+}
+
+#[test]
 fn engine_service_globals_follow_late_world_refreshes() {
     let snapshot = json!({
         "nodes":[
