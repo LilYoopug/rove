@@ -1555,3 +1555,149 @@ fn scripts_ready_together_start_in_world_order() {
         .unwrap_or_else(|_| panic!("{status} {errors:?}"));
     assert_eq!(order, "control,camera,session");
 }
+
+/// A VM like a client session's: engine bindings, the scheduler, and the
+/// memory cap (under which mlua's allocations are protected calls, the C
+/// calls a host function nests at the C-call limit in a real client).
+fn capped_session() -> (Lua, WorldRef, scheduler::SchedulerRef) {
+    let lua = Lua::new();
+    let world = Rc::new(RefCell::new(
+        World::from_snapshot(
+            &json!({"version":1,"sequence":1,"services":{"Workspace":"ws","RunService":"run"},"nodes":[
+                {"id":"game","class_name":"DataModel","name":"game","parent":null,"properties":{},"server_owned":true},
+                {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game","properties":{},"server_owned":true},
+                {"id":"run","class_name":"RunService","name":"RunService","parent":"game","properties":{},"server_owned":true}
+            ]}),
+            None,
+        )
+        .unwrap(),
+    ));
+    let sched = Rc::new(RefCell::new(scheduler::Scheduler::new()));
+    scheduler::install(&lua, &sched).unwrap();
+    crate::rust_host::install_bindings(&lua, &world).unwrap();
+    lua.set_memory_limit(1536 * 1024 * 1024).unwrap();
+    (lua, world, sched)
+}
+
+/// Runs `source` to completion as a scheduled task whose globals are `env`.
+fn run_in_environment(lua: &Lua, sched: &scheduler::SchedulerRef, env: Table, name: &str, source: &str) {
+    let f = lua
+        .load(format!("{source}\n__done = true"))
+        .set_name(name)
+        .set_environment(env.clone())
+        .into_function()
+        .unwrap();
+    scheduler::enqueue_with_policy(lua, f, MultiValue::new(), scheduler::TaskPolicy::default()).unwrap();
+    let started = std::time::Instant::now();
+    while !env.raw_get::<bool>("__done").unwrap_or(false) {
+        assert!(started.elapsed() < std::time::Duration::from_secs(120), "task did not finish");
+        let report = scheduler::step(lua, sched, std::time::Instant::now(), std::time::Duration::from_millis(50));
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+    }
+}
+
+// Luraph's own check, as Steal An Egg's ReplicatedFirst scripts and the
+// sam-obfuscated sample run it: after getfenv(), nested coroutine.wrap calls
+// counted up to the C-call limit, with game:GetService on the last levels.
+// Checked on a Roblox server: 200 levels, each adding its position to the
+// message. A count that comes out different sends the protected script into
+// an endless loop ("Script timeout: exhausted allowed execution time").
+const LURAPH_WRAP_COUNT: &str = r#"
+    getfenv()
+    for round = 1, 3 do
+        local count = 0
+        local function o()
+            count += 1
+            if count > 195 then game:GetService("RunService") end
+            coroutine.wrap(o)()
+        end
+        local ok, message = pcall(o)
+        local positions = 0
+        for _ in string.gmatch(message, ":%d+: ") do positions += 1 end
+        assert(not ok and count == 200 and positions == 200, `round {round}: {count} {positions} {string.sub(message, -70)}`)
+        assert(string.sub(message, -18) == ": C stack overflow", string.sub(message, -70))
+    end
+"#;
+
+// In a game script's environment `game` came from the engine table's native
+// __index: one C call, which raised "C stack overflow" at count 199.
+#[test]
+fn a_game_script_counts_200_nested_wraps_with_get_service_at_the_limit() {
+    let (lua, _world, sched) = capped_session();
+    let env = script_environment(&lua, Value::Nil).unwrap();
+    run_in_environment(&lua, &sched, env, "=ReplicatedFirst.LocalScript", LURAPH_WRAP_COUNT);
+}
+
+// An executor script reads every global through its environment's native
+// __index, where a real executor's globals are plain table entries.
+#[test]
+fn an_executor_script_counts_200_nested_wraps_with_get_service_at_the_limit() {
+    let (lua, _world, sched) = capped_session();
+    let env = crate::rust_host::source_helpers::executor_job_environment(&lua).unwrap();
+    run_in_environment(&lua, &sched, env, "=LocalScript", LURAPH_WRAP_COUNT);
+}
+
+// Roblox's `game` and `workspace` are plain entries of the table a game
+// script's globals come from: reading them calls no metamethod.
+#[test]
+fn game_and_workspace_are_plain_entries_of_a_game_scripts_globals() {
+    let (lua, _world, _sched) = capped_session();
+    let _env = script_environment(&lua, Value::Nil).unwrap();
+    let plain: bool = lua
+        .load(
+            r#"
+            local engine = getrenv()
+            return rawget(engine, "game") == game and rawget(engine, "workspace") == workspace
+                and rawget(engine, "workspace"):IsA("Workspace")
+        "#,
+        )
+        .eval()
+        .unwrap();
+    assert!(plain);
+}
+
+// Checked on a Roblox server (edge.lua, 4 Dec): at the C-call limit a global
+// read, GetService and Instance.new still run; a metamethod the script wrote
+// itself costs the level and fails there. A global the engine table answers
+// from its native __index (an undefined name, `script` of a nil-parented
+// script) is a plain table read on Roblox.
+#[test]
+fn a_game_scripts_global_reads_cost_no_c_call_depth_at_the_limit() {
+    let (lua, _world, sched) = capped_session();
+    let env = script_environment(&lua, Value::Nil).unwrap();
+    run_in_environment(
+        &lua,
+        &sched,
+        env,
+        "=ReplicatedFirst.LocalScript",
+        r#"
+        getfenv()
+        local function at(n, f)
+            for _ = 1, n do f = coroutine.wrap(f) end
+            return pcall(f)
+        end
+        local free = {
+            Undefined = function() return undefined_global_zz == nil end,
+            Script = function() return script == nil end,
+            Game = function() return game ~= nil end,
+            Workspace = function() return workspace ~= nil end,
+            GetService = function() return game:GetService("RunService") ~= nil end,
+            InstanceNew = function() return Instance.new("Folder") ~= nil end,
+            TaskSpawn = function() local ran = false task.spawn(function() ran = true end) return ran end,
+        }
+        for name, f in free do
+            for _, n in {150, 195, 196, 197, 198} do
+                local ok, result = at(n, f)
+                assert(ok and result == true, `{name} at {n}: {result}`)
+            end
+        end
+        -- Globals answered by a Luau __index the script set itself: counted.
+        local own = setmetatable({}, {__index = function() return 1 end})
+        local read = setfenv(function() return own_global_zz end, own)
+        assert(at(196, read))
+        local ok, e = at(197, read)
+        assert(not ok and string.find(e, "C stack overflow", 1, true), tostring(e))
+        assert(at(198, read))
+    "#,
+    );
+}

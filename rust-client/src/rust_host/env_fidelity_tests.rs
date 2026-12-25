@@ -43,6 +43,17 @@ fn setup() -> (Lua, WorldRef, scheduler::SchedulerRef) {
     (lua, ctx, sched)
 }
 
+/// `setup` with the memory cap every client session puts on its VM
+/// (session.rs, standalone.rs). Under a cap mlua makes its allocations
+/// (strings, tables, threads, registry reads) through protected calls: C
+/// calls the uncapped test VM never makes, and the ones a host function
+/// nested at the C-call limit in a real client.
+fn setup_with_memory_cap() -> (Lua, WorldRef, scheduler::SchedulerRef) {
+    let (lua, ctx, sched) = setup();
+    lua.set_memory_limit(1536 * 1024 * 1024).unwrap();
+    (lua, ctx, sched)
+}
+
 /// Steps the scheduler until the task sets `__done`. A loaded machine makes
 /// the 5 ms default slice end more often, so this counts no steps; the clock
 /// only guards against a task that never finishes.
@@ -1352,6 +1363,49 @@ fn path2d_reads_copy_live_points_at_the_coroutine_limit() {
     "#);
 }
 
+// The sam-obfuscated Luraph sample measures a parented Path2D one level past
+// the C-call limit, getting each method by index and calling it. A native
+// call on Roblox; Rove computes the answer in a Luau helper whose own method
+// calls (parent:IsA) landed on the limit: "C stack overflow" from GetLength,
+// and the protected script spun until its time limit.
+#[test]
+fn path2d_measurements_run_at_the_c_call_limit() {
+    for (lua, _ctx, sched) in [setup(), setup_with_memory_cap()] {
+        run_as_game_script(&lua, &sched, r#"
+            getfenv()
+            local function at(n, f)
+                for _ = 1, n do f = coroutine.wrap(f) end
+                return pcall(f)
+            end
+            local gui, frame, path = Instance.new("ScreenGui"), Instance.new("Frame"), Instance.new("Path2D")
+            frame.Size = UDim2.new(0, 353, 0, 487)
+            frame.Parent = gui
+            path.Parent = frame
+            path:SetControlPoints({
+                Path2DControlPoint.new(UDim2.new(0.25, 16, 0.125, 29), UDim2.new(0.0625, 11, 0.0625, 11), UDim2.new(0.0625, 11, 0.0625, 11)),
+                Path2DControlPoint.new(UDim2.new(0.625, 147, 0.875, 151)),
+            })
+            local length, rect, position = path:GetLength(), path:GetBoundingRect(), path:GetPositionOnCurve(0.5)
+            assert(length > 100)
+            for _, n in {150, 195, 196, 197, 198} do
+                local ok, a, b, c, d = at(n, function()
+                    return path:GetLength(), path:GetBoundingRect(), path:GetPositionOnCurve(0.5), path:GetTangentOnCurve(0.5)
+                end)
+                assert(ok and a == length and tostring(b) == tostring(rect) and tostring(c) == tostring(position)
+                    and typeof(d) == "Vector2", `method at {n}: {a}`)
+            end
+            -- As Luraph's interpreter calls a method: indexed, then called.
+            for _, n in {150, 196, 198} do
+                local ok, a, b = at(n, function()
+                    local get, bounds = path.GetLength, path.GetBoundingRect
+                    return get(path), bounds(path)
+                end)
+                assert(ok and a == length and tostring(b) == tostring(rect), `indexed at {n}: {a}`)
+            end
+        "#);
+    }
+}
+
 #[test]
 fn vector_methods_do_not_consume_extra_coroutine_frames() {
     let (lua, _ctx, sched) = setup();
@@ -1390,7 +1444,17 @@ fn coroutine_wrap_overflow_is_catchable_and_does_not_poison_the_next_resume() {
 // 198 nested wraps under a pcall call through and 199 don't.
 #[test]
 fn nested_coroutine_wrap_overflows_the_c_stack_at_200() {
-    let (lua, _ctx, sched) = setup();
+    nested_coroutine_wrap_overflows_at_200(setup());
+}
+
+// The same in the VM a client runs (the 16 Dec merge dropped the VM half of
+// this and the test above still passed: its VM has no memory cap).
+#[test]
+fn nested_coroutine_wrap_overflows_the_c_stack_at_200_under_the_memory_cap() {
+    nested_coroutine_wrap_overflows_at_200(setup_with_memory_cap());
+}
+
+fn nested_coroutine_wrap_overflows_at_200((lua, _ctx, sched): (Lua, WorldRef, scheduler::SchedulerRef)) {
     run_as_game_script(
         &lua,
         &sched,
@@ -1428,7 +1492,18 @@ fn nested_coroutine_wrap_overflows_the_c_stack_at_200() {
 // comparison, not at it.
 #[test]
 fn host_functions_cost_no_c_call_depth_at_the_limit() {
-    let (lua, _ctx, sched) = setup();
+    host_functions_cost_no_depth_at_the_limit(setup());
+}
+
+// The same in the VM a client runs: there Instance.new, GetChildren, Clone,
+// Destroy, GetControlPoints, task.spawn and task.defer make a protected
+// allocation, which raised "C stack overflow" at the limit.
+#[test]
+fn host_functions_cost_no_c_call_depth_at_the_limit_under_the_memory_cap() {
+    host_functions_cost_no_depth_at_the_limit(setup_with_memory_cap());
+}
+
+fn host_functions_cost_no_depth_at_the_limit((lua, _ctx, sched): (Lua, WorldRef, scheduler::SchedulerRef)) {
     run_as_game_script(
         &lua,
         &sched,
