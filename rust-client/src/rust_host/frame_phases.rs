@@ -506,13 +506,27 @@ pub(crate) fn step(
         heartbeat.set(heartbeat.get() + started.elapsed().as_secs_f64());
         fired
     };
+    // First the work queued before this point, with what it defers: the
+    // handlers of what was received before the frame (Deferred events, a
+    // WaitForChild it answered), network answers, executor jobs, what the
+    // physics step fired and what the earlier stages could not finish. A
+    // Roblox client applies what it receives before the frame's first
+    // resumption point (PreAnimation), so its handlers come before the
+    // PostSimulation event; with one queue they also did here, as the event's
+    // listeners were queued behind them. (Whether they run before or after
+    // the PreAnimation and PreSimulation listeners, as here, was not checked
+    // on a real client.)
     let stage = Instant::now();
-    let post_simulation = scheduler::step_phase(lua, scheduler, tail, || dispatch(&["PostSimulation"]))?;
+    let queued = scheduler::step_queued(lua, scheduler, Instant::now(), tail);
+    spent += queued.execution_time;
+    observe(lua, "queued_work", stage);
+    let stage = Instant::now();
+    let post_simulation =
+        scheduler::step_phase(lua, scheduler, tail.saturating_sub(spent), || dispatch(&["PostSimulation"]))?;
     spent += post_simulation.execution_time;
     observe(lua, "post_simulation", stage);
     let stage = Instant::now();
-    // The task library's waiting threads that are due, with what earlier
-    // steps left queued.
+    // The task library's waiting threads that are due.
     let mut result = scheduler::step_delayed(lua, scheduler, Instant::now(), tail.saturating_sub(spent));
     spent += result.execution_time;
     observe(lua, "ordinary_tasks", stage);
@@ -541,7 +555,7 @@ pub(crate) fn step(
     let legacy = scheduler::step_legacy_waits(lua, scheduler, Instant::now(), tail.saturating_sub(spent));
     observe(lua, "legacy_waits", stage);
     let (heartbeat, render) = (heartbeat.get(), render.get());
-    for phase in [animation, simulation, post_simulation, heartbeat_step, render_step, legacy] {
+    for phase in [animation, simulation, queued, post_simulation, heartbeat_step, render_step, legacy] {
         result.execution_time += phase.execution_time;
         result.resumed += phase.resumed;
         result.completed += phase.completed;
@@ -1311,6 +1325,41 @@ mod tests {
         lua.load("order = {}").exec().unwrap();
         step(&lua, &ctx, &scheduler, Instant::now(), 1. / 60., Duration::from_millis(100)).unwrap();
         assert_eq!(frame_order(&lua)[0], "preanimation");
+    }
+
+    #[test]
+    fn what_was_queued_before_the_frame_runs_ahead_of_the_post_simulation_event() {
+        // A Roblox client applies what it received before the frame's first
+        // resumption point (replication receive, then PreAnimation), so the
+        // handlers of a received change, a WaitForChild that change answers
+        // and what they defer all run before the PostSimulation event. Once
+        // the frame had stages they ran after its listeners, with the
+        // delayed threads.
+        let (lua, ctx, scheduler) = frame_runtime(2);
+        lua.load(r#"
+            local run = game:GetService("RunService")
+            order = {}
+            run.PostSimulation:Connect(function() table.insert(order, "post") end)
+            task.delay(0, function() table.insert(order, "delayed") end)
+            local folder = Instance.new("Folder")
+            folder.Parent = workspace
+            task.spawn(function()
+                folder:WaitForChild("Arrived")
+                table.insert(order, "arrived")
+            end)
+            local received = Instance.new("BindableEvent")
+            received.Event:Connect(function()
+                table.insert(order, "handler")
+                task.defer(function() table.insert(order, "handler defer") end)
+            end)
+            received:Fire()
+            local child = Instance.new("Folder")
+            child.Name = "Arrived"
+            child.Parent = folder
+        "#).exec().unwrap();
+        let report = step(&lua, &ctx, &scheduler, Instant::now(), 1. / 60., Duration::from_millis(100)).unwrap();
+        assert!(report.errors.is_empty(), "{report:?}");
+        assert_eq!(frame_order(&lua).join(" | "), "handler | handler defer | arrived | post | delayed");
     }
 
     #[test]

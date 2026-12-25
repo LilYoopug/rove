@@ -462,6 +462,8 @@ enum Waking {
     /// Only those of the task library (`task.wait`, `task.delay`): a frame's
     /// "resume delayed threads".
     Task,
+    /// None: the step runs only the work already queued (`step_queued`).
+    Nothing,
 }
 
 /// Take the sleepers that are due at `now` and that `take` accepts out of
@@ -2960,6 +2962,14 @@ pub(crate) fn step_delayed(lua: &Lua, scheduler: &SchedulerRef, now: Instant, bu
     report
 }
 
+/// `step`, but no sleeper wakes: the work queued already runs, with what it
+/// defers (a frame's work that came before its PostSimulation event).
+pub(crate) fn step_queued(lua: &Lua, scheduler: &SchedulerRef, now: Instant, budget: Duration) -> StepReport {
+    let report = step_with_limits_for(lua, scheduler, now, budget, None, Waking::Nothing);
+    super::signals::end_frame(lua);
+    report
+}
+
 /// A frame's "legacy waiting script resumption": resume the threads that
 /// wait in the legacy `wait()`, `spawn()` and `delay()` and are due, as a
 /// resumption point of its own (what they defer runs before it ends). Other
@@ -3032,7 +3042,7 @@ fn step_with_limits_for(
     // sleeper queue here cannot help that coroutine, and can dominate the
     // reserved slice when many unrelated tasks are waiting. The next ordinary
     // scheduler step performs the normal due-task wakeup in FIFO order.
-    if only_thread.is_none() {
+    if only_thread.is_none() && waking != Waking::Nothing {
         let should_wake = scheduler
             .borrow()
             .next_wake_at

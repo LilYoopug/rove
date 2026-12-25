@@ -1,6 +1,6 @@
 //! `RunService:BindToRenderStep` storage. Bound callbacks replay every render
-//! frame in ascending priority order, in the frame's render step (the last
-//! stage of `frame_phases::step`).
+//! frame in ascending priority order, in the frame's render step (the stage of
+//! `frame_phases::step` after Heartbeat).
 use super::{scheduler, world::WorldRef};
 use mlua::{Function, Lua, MultiValue, Value};
 use std::{
