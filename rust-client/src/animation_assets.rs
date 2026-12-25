@@ -158,6 +158,13 @@ pub trait AnimationBackend: Send + Sync {
     fn content_bytes(&self, _reference: &str) -> Result<Vec<u8>, AssetError> {
         Err(AssetError::LocalUnavailable)
     }
+    /// The bytes Roblox delivers for `reference` now, never a copy kept from
+    /// an earlier download. A model keeps its id when its owner publishes a
+    /// new version (Rayfield's interface does, and its script refuses any
+    /// other build), so a script's GetObjects reads the asset this way.
+    fn current_content_bytes(&self, reference: &str) -> Result<Vec<u8>, AssetError> {
+        self.content_bytes(reference)
+    }
     /// `content_bytes` for several references, handed to `each` one at a
     /// time (index, bytes). Hosts that can ask asset delivery for a batch at
     /// once do, as Roblox's client fetches the Sounds of a place.
@@ -510,10 +517,22 @@ fn decal_texture_id(xml: &[u8]) -> Option<u64> {
         .trim();
     digits.parse().ok().filter(|id| *id > 0)
 }
+#[cfg(test)]
+thread_local! {
+    /// A test's own asset cache folder, for the thread it runs on.
+    static TEST_CACHE_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
 /// Decrypt a downloaded payload when its asset id is registered.
 /// Directory for downloaded animation assets: ROVE_ASSET_CACHE, else
 /// $XDG_CACHE_HOME/rove/assets or ~/.cache/rove/assets.
 fn cache_dir() -> Option<PathBuf> {
+    #[cfg(test)]
+    {
+        if let Some(dir) = TEST_CACHE_DIR.with(|dir| dir.borrow().clone()) {
+            return Some(dir);
+        }
+    }
     if let Some(dir) = std::env::var_os("ROVE_ASSET_CACHE") {
         return Some(PathBuf::from(dir));
     }
@@ -619,6 +638,13 @@ fn cdn_url(raw: &str) -> Result<url::Url, AssetError> {
 impl AnimationBackend for AnimationAssetBackend {
     fn content_bytes(&self, reference: &str) -> Result<Vec<u8>, AssetError> {
         self.platform_audio_bytes(reference)
+    }
+
+    fn current_content_bytes(&self, reference: &str) -> Result<Vec<u8>, AssetError> {
+        match Reference::parse(reference)? {
+            Reference::Local(path) => self.local_bytes(&path),
+            Reference::Roblox(id) => self.download(id),
+        }
     }
 
     fn content_bytes_each(&self, references: &[String], each: &mut dyn FnMut(usize, Result<Vec<u8>, AssetError>)) {

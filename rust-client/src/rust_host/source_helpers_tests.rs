@@ -1119,14 +1119,33 @@ fn getobjects_downloads_a_roblox_asset_and_reads_the_binary_model_format() {
     ::rbx_binary::to_writer(&mut model, &dom, dom.root().children()).unwrap();
     assert!(model.starts_with(b"<roblox!"));
 
-    struct Delivery(Vec<u8>);
+    // An older version of the model, as an earlier download left it in the
+    // asset cache. The owner has published the model again since (Rayfield
+    // does, under the same id), and GetObjects must load what Roblox delivers now.
+    let cached_dom = WeakDom::new(
+        InstanceBuilder::new("Folder").with_child(InstanceBuilder::new("ScreenGui").with_name("OlderBuild")),
+    );
+    let mut cached = Vec::new();
+    ::rbx_binary::to_writer(&mut cached, &cached_dom, cached_dom.root().children()).unwrap();
+
+    struct Delivery {
+        cached: Vec<u8>,
+        current: Vec<u8>,
+    }
     impl AnimationBackend for Delivery {
         fn load(&self, _: &str) -> Result<serde_json::Value, AssetError> {
             Err(AssetError::LocalUnavailable)
         }
         fn content_bytes(&self, reference: &str) -> Result<Vec<u8>, AssetError> {
             if reference == "rbxassetid://10804731440" {
-                Ok(self.0.clone())
+                Ok(self.cached.clone())
+            } else {
+                Err(AssetError::LocalUnavailable)
+            }
+        }
+        fn current_content_bytes(&self, reference: &str) -> Result<Vec<u8>, AssetError> {
+            if reference == "rbxassetid://10804731440" {
+                Ok(self.current.clone())
             } else {
                 Err(AssetError::LocalUnavailable)
             }
@@ -1161,7 +1180,7 @@ fn getobjects_downloads_a_roblox_asset_and_reads_the_binary_model_format() {
         .unwrap();
     assert!(error.contains("rbxassetid://10804731440") && error.contains("downloaded"), "{error}");
 
-    lua.set_app_data(Arc::new(Delivery(model)) as Arc<dyn AnimationBackend>);
+    lua.set_app_data(Arc::new(Delivery { cached, current: model }) as Arc<dyn AnimationBackend>);
     lua.load(
         r#"
         local function check(objects)

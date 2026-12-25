@@ -173,3 +173,37 @@ fn authenticated_downloads_ask_v1_batch_with_the_place() {
     let body: Value = serde_json::from_slice(body.as_ref().unwrap()).unwrap();
     assert_eq!(body, json!([{"assetId": 507_771_019u64, "requestId": "0"}]));
 }
+
+// A model keeps its id when its owner publishes a new version: Rayfield's
+// interface does, and its script warns "Build Mismatch" on any other build.
+// So a script's GetObjects reads what Roblox delivers now, while animations
+// and sounds keep their cached file.
+#[test]
+fn current_content_bytes_asks_delivery_past_a_cached_copy() {
+    let dir = std::env::temp_dir().join(format!("rove-asset-cache-current-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("10804731440.rbxm"), b"<roblox!an older build").unwrap();
+    TEST_CACHE_DIR.with(|slot| *slot.borrow_mut() = Some(dir.clone()));
+    let (session, log) = crate::allocation::scripted_session(vec![(
+        200,
+        json!([{"errors":[{"code":403,"message":"User is not authorized to access Asset."}],"requestId":"0"}]).to_string(),
+    )]);
+    let backend = AnimationAssetBackend::authenticated(None, session);
+    let cached = backend.content_bytes("rbxassetid://10804731440");
+    let asked_for_cached = log.lock().unwrap().len();
+    let current = backend.current_content_bytes("rbxassetid://10804731440");
+    let asked_for_current = log.lock().unwrap().len();
+    TEST_CACHE_DIR.with(|slot| *slot.borrow_mut() = None);
+    fs::remove_dir_all(dir).unwrap();
+    assert_eq!(cached.as_deref(), Ok(&b"<roblox!an older build"[..]));
+    assert_eq!(asked_for_cached, 0, "the cached read asks nothing");
+    assert_eq!(current, Err(AssetError::InvalidDelivery), "delivery's answer, not the cached file");
+    assert_eq!(asked_for_current, 1, "one delivery request");
+    let log = log.lock().unwrap();
+    assert_eq!((log[0].0.as_str(), log[0].1.as_str()), ("POST", "/v1/assets/batch"));
+    // A file of the content folder has no delivery to ask.
+    assert_eq!(
+        AnimationAssetBackend::local(None).current_content_bytes("rbxasset://models/missing.rbxm"),
+        Err(AssetError::LocalUnavailable)
+    );
+}

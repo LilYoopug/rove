@@ -1191,7 +1191,9 @@ fn fetch_model_objects(
         .name("rove-getobjects".into())
         .spawn(move || {
             let _permit = permit;
-            let _ = tx.send(backend.content_bytes(&asset));
+            // Not the asset cache: the model under an id changes when its
+            // owner publishes it again.
+            let _ = tx.send(backend.current_content_bytes(&asset));
         })
         .map_err(mlua::Error::external)?;
     lua.create_function(move |lua, wait: Option<bool>| {
