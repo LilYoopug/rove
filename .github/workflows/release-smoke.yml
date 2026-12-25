@@ -121,9 +121,14 @@ jobs:
 
       - name: Open the app and look at it
         run: |
+          # Gatekeeper accepted the notarized app above. A person then clicks "Open" on
+          # macOS's first-launch question; nobody can click on this machine, so the
+          # question is answered the same way by clearing the download mark.
+          xattr -dr com.apple.quarantine /Applications/Rove.app
           open /Applications/Rove.app
           sleep 30
-          screencapture -x out/app.png || true
+          # screencapture can wait forever for a screen-recording prompt here.
+          perl -e 'alarm 20; exec @ARGV' screencapture -x out/app.png || true
           pgrep -fl 'Rove.app/Contents/MacOS' | tee out/processes.txt
           test -s out/processes.txt
           pkill -f 'Rove.app/Contents/MacOS' || true
