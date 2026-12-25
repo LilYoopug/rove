@@ -375,8 +375,10 @@ fn cframe_front_ends_give_what_the_functions_they_wrap_give() {
         assert(a.Position == Vector3.new(1, 2, 3) and a.p == a.Position)
         assert(a.LookVector == Vector3.new(0, 0, -1) and a.RightVector == Vector3.new(1, 0, 0) and a.UpVector == Vector3.new(0, 1, 0))
         assert(a.XVector == Vector3.new(1, 0, 0) and a.YVector == Vector3.new(0, 1, 0) and a.ZVector == Vector3.new(0, 0, 1))
+        -- (a:Inverse() is dispatched by the type's __namecall, without __index.)
+        assert(a:Inverse() == CFrame.new(-1, -2, -3))
         for _, other in { function() return CFrame.new("1", 2, 3) end, function() return CFrame.new() end,
-            function() return a.Rotation end, function() return a * 2 end, function() return a:Inverse() end } do
+            function() return a.Rotation end, function() return a * 2 end, function() return a.Inverse end } do
             local ok, message = pcall(other)
             assert(not ok and string.find(tostring(message), "slow path taken", 1, true), tostring(message))
         end
@@ -504,6 +506,115 @@ fn an_enum_property_read_finds_the_item_made_before() {
         assert(tostring(part.Shape) == "Enum.PartType.Block" and part.Shape.EnumType == Enum.PartType)
         assert(rawequal(workspace.Floor.Material, Enum.Material.Plastic))
     "#)
+    .exec()
+    .unwrap();
+}
+
+#[test]
+fn datatype_method_calls_dispatch_natively_and_give_what_the_lookup_gives() {
+    let (lua, _ctx) = setup();
+    lua.set_memory_limit(1 << 30).unwrap();
+    lua.load(format!("{COMPARE}{}", r#"
+        local be = Instance.new("BindableEvent")
+        local a = CFrame.new(1.5, -2.25, 3.125) * CFrame.Angles(0.3, 1.1, -0.7)
+        local b = CFrame.fromAxisAngle(Vector3.new(1, 2, 3).Unit, 0.9) + Vector3.new(7, 8, 9)
+        local v2, c3, ud = Vector2.new(3, 4), Color3.new(0.2, 0.4, 0.6), UDim2.new(0.5, 10, 0.25, 20)
+        local via = {
+            Inverse = function(o, ...) return o:Inverse(...) end,
+            ToWorldSpace = function(o, ...) return o:ToWorldSpace(...) end,
+            ToObjectSpace = function(o, ...) return o:ToObjectSpace(...) end,
+            PointToWorldSpace = function(o, ...) return o:PointToWorldSpace(...) end,
+            VectorToObjectSpace = function(o, ...) return o:VectorToObjectSpace(...) end,
+            Lerp = function(o, ...) return o:Lerp(...) end,
+            ToEulerAnglesXYZ = function(o, ...) return o:ToEulerAnglesXYZ(...) end,
+            ToOrientation = function(o, ...) return o:ToOrientation(...) end,
+            GetComponents = function(o, ...) return o:GetComponents(...) end,
+            FuzzyEq = function(o, ...) return o:FuzzyEq(...) end,
+            Orthonormalize = function(o, ...) return o:Orthonormalize(...) end,
+            Dot = function(o, ...) return o:Dot(...) end,
+            Cross = function(o, ...) return o:Cross(...) end,
+            ToHSV = function(o, ...) return o:ToHSV(...) end,
+            ToHex = function(o, ...) return o:ToHex(...) end,
+            -- no such method; a property; a method under its deprecated name
+            Nope = function(o, ...) return o:Nope(...) end,
+            X = function(o, ...) return o:X(...) end,
+            inverse = function(o, ...) return o:inverse(...) end,
+        }
+        local calls = {
+            table.pack(a, "Inverse"), table.pack(a, "ToWorldSpace", b), table.pack(a, "ToObjectSpace", b),
+            table.pack(a, "ToWorldSpace", b, a, b), table.pack(a, "PointToWorldSpace", Vector3.new(1, 2, 3)),
+            table.pack(a, "VectorToObjectSpace", Vector3.new(1, 2, 3)), table.pack(a, "Lerp", b, 0.25),
+            table.pack(a, "ToEulerAnglesXYZ"), table.pack(a, "ToOrientation"), table.pack(a, "GetComponents"),
+            table.pack(a, "FuzzyEq", b), table.pack(a, "FuzzyEq", a), table.pack(a, "Orthonormalize"), table.pack(a, "inverse"),
+            table.pack(v2, "Dot", Vector2.new(1, 1)), table.pack(v2, "Cross", Vector2.new(1, 2)),
+            table.pack(v2, "Lerp", Vector2.new(1, 1), 0.5), table.pack(c3, "Lerp", Color3.new(1, 1, 1), 0.5),
+            table.pack(c3, "ToHSV"), table.pack(c3, "ToHex"), table.pack(ud, "Lerp", UDim2.new(1, 0, 1, 0), 0.5),
+            -- wrong arguments, missing methods and properties called as methods
+            table.pack(a, "ToWorldSpace", 5), table.pack(a, "Lerp", b), table.pack(a, "Lerp", nil, 0.5), table.pack(v2, "Dot", 5),
+            table.pack(c3, "Lerp"), table.pack(ud, "Lerp", 1, 2), table.pack(a, "Nope"), table.pack(v2, "Nope", 1),
+            table.pack(a, "X"), table.pack(v2, "X"), table.pack(c3, "Nope"), table.pack(ud, "X"),
+        }
+        local function results()
+            local out = {}
+            for i, call in calls do
+                out[i] = bits(pcall(via[call[2]], call[1], table.unpack(call, 3, call.n)))
+            end
+            return out
+        end
+        -- The dispatcher is a native function on the datatypes, as on Roblox...
+        for _, object in { a, v2, c3, ud, Random.new(1), DateTime.now() } do
+            local namecall = getrawmetatable(object).__namecall
+            assert(type(namecall) == "function" and iscclosure(namecall) and debug.info(namecall, "s") == "[C]", typeof(object))
+        end
+        -- ...while signals, connections and enums have none there, and Instances keep their own.
+        local connection = be.Event:Connect(function() end)
+        for _, object in { be.Event, connection, Enum.Material, Enum.Material.Plastic, Enum } do
+            assert(getrawmetatable(object).__namecall == nil, typeof(object))
+        end
+
+        local direct = results()
+        assert(string.find(direct[1], "^boolean:true CFrame%(") and direct[15] == "boolean:true 7", direct[1] .. " " .. direct[15])
+        assert(direct[28] == "boolean:false string:Nope is not a valid member of CFrame", direct[28])
+        assert(direct[30] == "boolean:false string:X is not a valid member of CFrame", direct[30])
+        assert(direct[31] == "boolean:false string:X is not a valid member of Vector2", direct[31])
+        -- With __index hooked, every method is looked up through the hook
+        -- (the ordinary path): the same results and the same errors.
+        local seen, hooked = 0, {}
+        for _, object in { a, v2, c3, ud } do
+            local old
+            old = hookmetamethod(object, "__index", function(self, key)
+                seen += 1
+                return old(self, key)
+            end)
+            table.insert(hooked, { object, old })
+        end
+        local looked_up = results()
+        assert(seen >= #calls, "the __index hook saw " .. seen .. " lookups")
+        for i = 1, #calls do
+            assert(direct[i] == looked_up[i], calls[i][2] .. " #" .. i .. ": " .. direct[i] .. " ~= " .. looked_up[i])
+        end
+        for _, pair in hooked do
+            hookmetamethod(pair[1], "__index", pair[2])
+        end
+        local again = results()
+        for i = 1, #calls do
+            assert(direct[i] == again[i], calls[i][2] .. " #" .. i .. " after the hook: " .. again[i])
+        end
+
+        -- A __namecall hook sees the method name and its original runs the method.
+        local name, old
+        old = hookmetamethod(v2, "__namecall", function(self, ...)
+            name = getnamecallmethod()
+            return old(self, ...)
+        end)
+        assert(v2:Dot(Vector2.new(1, 1)) == 7 and name == "Dot")
+        local ok, message = pcall(function() return v2:X() end)
+        assert(not ok and message == "X is not a valid member of Vector2" and name == "X", tostring(message))
+        hookmetamethod(v2, "__namecall", old)
+        assert(v2:Dot(Vector2.new(1, 1)) == 7 and a:Inverse() * a ~= nil)
+        -- A method indexed as a value is still a fresh function each time.
+        assert(a.Inverse ~= a.Inverse and v2.Dot ~= v2.Dot and typeof(a.Inverse) == "function")
+    "#))
     .exec()
     .unwrap();
 }

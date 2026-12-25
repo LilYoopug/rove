@@ -255,7 +255,12 @@ pub(crate) unsafe fn init_userdata_metatable(
                 rawget_field(state, metatable, "__type")?;
                 let mut len = 0usize;
                 let name = ffi::lua_tolstring(state, -1, &mut len);
-                let instance = !name.is_null() && std::slice::from_raw_parts(name as *const u8, len) == b"Instance";
+                let type_name: &[u8] = if name.is_null() { b"" } else { std::slice::from_raw_parts(name as *const u8, len) };
+                let instance = type_name == b"Instance";
+                // Types whose obj:Method(...) is not dispatched by the native
+                // __namecall below (see there).
+                let own_dispatch = instance
+                    || matches!(type_name, b"RBXScriptSignal" | b"RBXScriptConnection" | b"EnumItem" | b"Enum" | b"Enums");
                 ffi::lua_pop(state, 1);
                 if instance {
                     unsafe extern "C-unwind" {
@@ -274,6 +279,31 @@ pub(crate) unsafe fn init_userdata_metatable(
                     }
                     rawget_field(state, metatable, "__index")?;
                     protect_lua!(state, 4, 1, fn(state) rove_vm_wrap_instance_index(state))?;
+                }
+                // Rove: obj:Method(...) on a host datatype goes through a
+                // native __namecall, like Roblox's (the type's methods, its
+                // field getters and the __index just made). A type without
+                // an `__index` of its own keeps its methods in the `__index`
+                // table. Instances have their own dispatch, and signals,
+                // connections and enums have no __namecall on Roblox either.
+                if !own_dispatch && (methods.is_some() || index_type == ffi::LUA_TTABLE) {
+                    unsafe extern "C-unwind" {
+                        fn rove_vm_make_userdata_namecall(state: *mut ffi::lua_State);
+                    }
+                    check_stack(state, 5)?;
+                    match methods {
+                        Some(idx) => ffi::lua_pushvalue(state, idx),
+                        None => {
+                            rawget_field(state, metatable, "__index")?;
+                        }
+                    }
+                    match field_getters {
+                        Some(idx) => ffi::lua_pushvalue(state, idx),
+                        None => ffi::lua_pushnil(state),
+                    }
+                    ffi::lua_pushvalue(state, -3);
+                    protect_lua!(state, 3, 1, fn(state) rove_vm_make_userdata_namecall(state))?;
+                    rawset_field(state, metatable, "__namecall")?;
                 }
             }
             _ => mlua_panic!("improper `__index` type: {}", index_type),

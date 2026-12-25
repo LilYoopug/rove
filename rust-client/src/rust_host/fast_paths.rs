@@ -117,6 +117,18 @@ pub(crate) fn wrap_metamethod(
         return Ok(());
     };
     let wrapped = wrap(lua, original, Some(metatable), front)?;
+    // The type's __namecall finds methods without the lookup while __index
+    // is the type's own: tell it this is still the type's own.
+    if name == "__index" {
+        if let Value::Function(namecall) = metatable.raw_get::<Value>("__namecall")? {
+            unsafe {
+                lua.exec_raw::<()>((namecall, wrapped.clone()), |state| {
+                    ffi::lua_setupvalue(state, -2, 3);
+                    ffi::lua_pop(state, 1);
+                })?;
+            }
+        }
+    }
     let readonly = metatable.is_readonly();
     metatable.set_readonly(false);
     let stored = metatable.raw_set(name, wrapped);
