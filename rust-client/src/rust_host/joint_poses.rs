@@ -71,8 +71,9 @@ fn joint(ctx: &WorldRef, id: &str) -> bool {
             && crate::rust_host::joint_graph::rigid_class(&n.class_name)
     })
 }
-fn ack_edges(state: &Rc<RefCell<state::State>>, graph: &Graph, ids: &HashSet<String>) {
+fn ack_edges(ctx: &WorldRef, state: &Rc<RefCell<state::State>>, graph: &Graph, ids: &HashSet<String>) {
     let mut state = state.borrow_mut();
+    state::settle(&mut state, &ctx.borrow());
     for edge in ids.iter().filter_map(|id| graph.edge(id)) {
         if registers_pose(edge) {
             state.active.insert(
@@ -124,7 +125,7 @@ fn offset(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, target: Frame) -> mlua
         fields,
     });
     let changes = world::apply_pose_command(ctx, prepared.writes, false, command)?;
-    ack_edges(&state(lua, ctx)?, &graph, &HashSet::from([id.into()]));
+    ack_edges(ctx, &state(lua, ctx)?, &graph, &HashSet::from([id.into()]));
     world::pose_events(lua, ctx, changes)
 }
 fn target(lua: &Lua, ctx: &WorldRef, id: &str, target: Frame) -> mlua::Result<()> {
@@ -244,7 +245,7 @@ pub(crate) fn advance_motors(
     {
         let mut s = state.borrow_mut();
         if s.dirty {
-            let activated = activations(&mut s, &graph);
+            let activated = activations(&mut s, &graph, &ctx.borrow());
             s.pending.extend(activated);
             s.topology = Graph::topology_mark(ctx);
         }
@@ -327,7 +328,7 @@ fn flush_batch(
         // inputs to also catch changes made outside this VM's event stream.
         let topology = Graph::topology_mark(ctx);
         if s.dirty || s.topology != topology {
-            ids.extend(activations(&mut s, &graph));
+            ids.extend(activations(&mut s, &graph, &ctx.borrow()));
             s.topology = topology;
         }
         if !s.sockets.is_empty() {
@@ -432,9 +433,87 @@ fn deep_joint_container_reparent_invalidates_only_moved_joint() -> mlua::Result<
     let current = state(&lua, &ctx)?;
     assert_eq!(current.borrow().active.len(), 2);
     lua.load("container.Parent = destination").exec()?;
+    // Recorded, then applied in one pass the next time `active` is used.
+    assert_eq!(current.borrow().moved.len(), 1);
+    state::settle(&mut current.borrow_mut(), &ctx.borrow());
     assert_eq!(current.borrow().active.len(), 1);
     flush(&lua, &ctx)?;
     assert_eq!(current.borrow().active.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn reparents_checked_together_drop_the_joints_each_reparent_dropped() -> mlua::Result<()> {
+    // Random rigs and edits, run once checking each reparent as it happens (the old
+    // behaviour) and once checking them together when `active` is next used.
+    let setup = r#"
+        local seed = ...
+        function rand(n) seed = (seed * 1103515245 + 12345) % 2147483648; return seed % n + 1 end
+        folders = {}
+        for i = 1, 14 do
+            folders[i] = Instance.new("Model", i <= 3 and workspace or folders[rand(i - 1)])
+            folders[i].Name = "F" .. i
+        end
+        joints, parts = {}, {}
+        for i = 1, 12 do
+            local j = Instance.new(i % 3 == 0 and "Weld" or "Motor6D", folders[rand(14)])
+            j.Name = "J" .. i
+            j.Part0 = Instance.new("Part", folders[rand(14)])
+            j.Part1 = Instance.new("Part", folders[rand(14)])
+            table.insert(parts, j.Part0); table.insert(parts, j.Part1)
+            joints[i] = j
+        end
+    "#;
+    let edits = r#"
+        local count = ...
+        for _ = 1, count do
+            local op = rand(6)
+            pcall(function()
+                if op == 1 then
+                    local f, to = folders[rand(14)], folders[rand(14)]
+                    if f ~= to and not to:IsDescendantOf(f) then f.Parent = to end
+                elseif op == 2 then joints[rand(12)].Parent = folders[rand(14)]
+                elseif op == 3 then parts[rand(24)].Parent = folders[rand(14)]
+                elseif op == 4 then joints[rand(12)].C0 = CFrame.new(rand(5), 0, 0)
+                elseif op == 5 then folders[rand(14)].Parent = rand(2) == 1 and workspace or nil
+                elseif rand(8) == 1 then folders[rand(14)]:Destroy() end
+            end)
+        end
+    "#;
+    let names = |ctx: &WorldRef, ids: &mut dyn Iterator<Item = &String>| {
+        let w = ctx.borrow();
+        let mut out: Vec<String> = ids.filter_map(|id| w.nodes.get(id).map(|n| n.name.clone())).collect();
+        out.sort();
+        out
+    };
+    let mut batched = 0;
+    for seed in 1..=60u32 {
+        let mut runs = Vec::new();
+        for each in [true, false] {
+            state::SETTLE_EACH_REPARENT.with(|flag| flag.set(each));
+            let (lua, ctx) = pose_test_world()?;
+            lua.load(setup).call::<()>(seed)?;
+            flush(&lua, &ctx)?;
+            let current = state(&lua, &ctx)?;
+            let mut seen = Vec::new();
+            for round in 0..3 {
+                lua.load(edits).call::<()>(4 + round * 3)?;
+                state::settle(&mut current.borrow_mut(), &ctx.borrow());
+                seen.push(names(&ctx, &mut current.borrow().active.keys()));
+                flush(&lua, &ctx)?;
+                seen.push(names(&ctx, &mut current.borrow().active.keys()));
+                seen.push(names(&ctx, &mut current.borrow().motors.iter()));
+            }
+            if !each {
+                batched += state(&lua, &ctx)?.borrow().batched_settles;
+            }
+            runs.push(seen);
+        }
+        state::SETTLE_EACH_REPARENT.with(|flag| flag.set(false));
+        assert_eq!(runs[0], runs[1], "seed {seed}");
+    }
+    eprintln!("batched settles: {batched}");
+    assert!(batched > 0, "no settle applied several reparents at once");
     Ok(())
 }
 

@@ -97,7 +97,7 @@ pub(crate) fn replay(
                     let p = batch(ctx, &graph, &ids, &mut state.borrow_mut().inputs, false)?;
                     world::apply_pose_batch(ctx, p.writes, false)
                 })();
-                ack_edges(&state, &graph, &ids);
+                ack_edges(ctx, &state, &graph, &ids);
                 match outcome {
                     Ok(changes) => {
                         finish(ctx, &state, &ids, true);

@@ -284,12 +284,12 @@ pub(crate) fn received(
             }
         }
         finish(ctx, &state, &consumed, true);
-        ack_edges(&state, &graph, &ids);
+        ack_edges(ctx, &state, &graph, &ids);
         world::pose_events(lua, ctx, changes)
     })();
     if let Err(error) = result {
         finish(ctx, &state, &consumed, false);
-        ack_edges(&state, &graph, &ids);
+        ack_edges(ctx, &state, &graph, &ids);
         report(ctx, &ids, error);
     }
     Ok(())

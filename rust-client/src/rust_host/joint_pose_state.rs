@@ -19,6 +19,10 @@ fn speed_slot(key: &str) -> Option<&'static str> {
 pub(super) struct State {
     pub motors: HashSet<String>,
     pub active: HashMap<String, (String, String)>,
+    /// Instances reparented since `active` was last read (`settle`). A received batch
+    /// reparents many models in a row; checking every active joint on each one was a
+    /// pass over all of them per reparent (Blox Fruits: 7% of the actor thread).
+    pub moved: HashSet<String, foldhash::fast::RandomState>,
     pub pending: HashSet<String, foldhash::fast::RandomState>,
     pub sockets: HashSet<String>,
     pub topology: (u64, usize),
@@ -28,6 +32,9 @@ pub(super) struct State {
     pub received: solver::Inputs,
     #[cfg(test)]
     pub activation_scans: usize,
+    /// Settles that applied more than one reparent at once.
+    #[cfg(test)]
+    pub batched_settles: usize,
 }
 struct Entry {
     world: Weak<RefCell<world::World>>,
@@ -279,67 +286,22 @@ pub(crate) fn changed(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> mlua::R
             s.dirty = true;
             return Ok(());
         }
-        // Joints moved with this subtree: walk up from each active joint and
-        // its parts (a handful) instead of collecting every descendant,
-        // which rebuilt a child index on each reparent.
-        // Joints in one model share their ancestors, so each walk records its answer for
-        // every instance it passed and later walks stop at the first known one.
-        let world = ctx.borrow();
         // A leaf-class subtree (GUI, effects, values...) holds no joint and no part, so
-        // no active joint moved with it. UI reparents are frequent, and each one walked
-        // the ancestry of every active joint.
-        if crate::rust_host::joint_graph::leaf_instance(&world, id) {
-            drop(world);
+        // no active joint moved with it. UI reparents are frequent.
+        if crate::rust_host::joint_graph::leaf_instance(&ctx.borrow(), id) {
             s.dirty = true;
             return Ok(());
         }
-        // A subtree smaller than the active joints is cheaper to list (from the shared
-        // child index) than walking up from every joint and part; a destroyed instance is
-        // in neither list once `activations` runs, so the outcome is the same.
-        let limit = s.active.len().saturating_mul(3);
-        if let Some(nodes) = crate::rust_host::world::indexed_subtree(&world, id, limit)
-            .filter(|nodes| nodes.len() <= limit)
-        {
-            // foldhash: this set is probed three times for every active joint.
-            let mut moved: std::collections::HashSet<&str, foldhash::fast::RandomState> =
-                nodes.iter().map(String::as_str).collect();
-            moved.insert(id);
-            s.active.retain(|joint, (a, b)| {
-                !moved.contains(joint.as_str()) && !moved.contains(a.as_str()) && !moved.contains(b.as_str())
-            });
-            drop(world);
-            s.dirty = true;
-            return Ok(());
+        // Which joints moved with it is decided when `active` is next used: until then
+        // nothing is added to `active` (`ack_edges` and `activations` settle first), and a
+        // joint under a recorded instance then was under one of them when it moved.
+        if !s.moved.contains(id) {
+            s.moved.insert(id.into());
         }
-        let mut known: std::collections::HashMap<String, bool, foldhash::fast::RandomState> =
-            std::collections::HashMap::default();
-        let mut in_subtree = |node: &str| {
-            if node == id {
-                return true;
-            }
-            if let Some(&answer) = known.get(node) {
-                return answer;
-            }
-            let mut path = Vec::new();
-            let mut answer = false;
-            for n in world::live_attachment_path(&world, node) {
-                if n == id {
-                    answer = true;
-                    break;
-                }
-                if let Some(&seen) = known.get(n) {
-                    answer = seen;
-                    break;
-                }
-                path.push(n);
-            }
-            for n in path {
-                known.insert(n.to_owned(), answer);
-            }
-            answer
-        };
-        s.active.retain(|joint, (a, b)| !in_subtree(joint) && !in_subtree(a) && !in_subtree(b));
-        drop(world);
+        #[cfg(test)]
+        if SETTLE_EACH_REPARENT.with(std::cell::Cell::get) {
+            settle(&mut s, &ctx.borrow());
+        }
         s.dirty = true;
     } else if key == "Anchored" && world::is_a(ctx, id, "BasePart") {
         s.dirty = true;
@@ -349,11 +311,86 @@ pub(crate) fn changed(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> mlua::R
     }
     Ok(())
 }
-pub(super) fn activations(s: &mut State, graph: &Graph) -> HashSet<String> {
+#[cfg(test)]
+thread_local! {
+    /// The check each reparent used to make on its own, for tests to compare against.
+    pub(super) static SETTLE_EACH_REPARENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+/// Drop from `active` the joints that moved with an instance reparented since the last
+/// call, in one pass however many instances moved: a joint, Part0 or Part1 in a moved
+/// subtree registers its pose again.
+pub(super) fn settle(s: &mut State, world: &world::World) {
+    if s.moved.is_empty() {
+        return;
+    }
+    let moved = std::mem::take(&mut s.moved);
+    if s.active.is_empty() {
+        return;
+    }
+    #[cfg(test)]
+    {
+        s.batched_settles += usize::from(moved.len() > 1);
+    }
+    // Subtrees smaller than the active joints are cheaper to list (from the shared child
+    // index) than walking up from every joint and part; a destroyed instance is in
+    // neither list once `activations` runs, so the outcome is the same.
+    let limit = s.active.len().saturating_mul(3);
+    let mut listed: Option<std::collections::HashSet<String, foldhash::fast::RandomState>> =
+        Some(Default::default());
+    for root in &moved {
+        let Some(set) = listed.as_mut() else { break };
+        let remaining = limit.saturating_sub(set.len());
+        match crate::rust_host::world::indexed_subtree(world, root, remaining)
+            .filter(|nodes| nodes.len() <= remaining)
+        {
+            Some(nodes) => set.extend(nodes),
+            None => listed = None,
+        }
+    }
+    if let Some(mut listed) = listed {
+        listed.extend(moved);
+        s.active.retain(|joint, (a, b)| {
+            !listed.contains(joint.as_str()) && !listed.contains(a.as_str()) && !listed.contains(b.as_str())
+        });
+        return;
+    }
+    // Joints in one model share their ancestors, so each walk records its answer for
+    // every instance it passed and later walks stop at the first known one.
+    let mut known: std::collections::HashMap<String, bool, foldhash::fast::RandomState> =
+        std::collections::HashMap::default();
+    let mut in_subtree = |node: &str| {
+        if moved.contains(node) {
+            return true;
+        }
+        if let Some(&answer) = known.get(node) {
+            return answer;
+        }
+        let mut path = Vec::new();
+        let mut answer = false;
+        for n in world::live_attachment_path(world, node) {
+            if moved.contains(n) {
+                answer = true;
+                break;
+            }
+            if let Some(&seen) = known.get(n) {
+                answer = seen;
+                break;
+            }
+            path.push(n);
+        }
+        for n in path {
+            known.insert(n.to_owned(), answer);
+        }
+        answer
+    };
+    s.active.retain(|joint, (a, b)| !in_subtree(joint) && !in_subtree(a) && !in_subtree(b));
+}
+pub(super) fn activations(s: &mut State, graph: &Graph, world: &world::World) -> HashSet<String> {
     #[cfg(test)]
     {
         s.activation_scans += 1;
     }
+    settle(s, world);
     // A topology edit can leave all active pairs intact. Compare before
     // rebuilding the map and cloning every id.
     let mut pending = HashSet::new();
