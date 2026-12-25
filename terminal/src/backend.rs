@@ -508,6 +508,11 @@ fn join(
     control: &DashboardControl,
     cancel: &CancellationToken,
 ) -> Result<Value, String> {
+    // First of all: a worker that cannot run the engine does not sign in,
+    // take a place in a server or start a save folder.
+    if let Some(refusal) = data_folder_refusal() {
+        return Ok(refusal);
+    }
     let Some(dir) = options.save_game.clone() else {
         return join_session(request, options, control, cancel);
     };
@@ -520,6 +525,36 @@ fn join(
 fn before_connection(stage: &str, error: impl ToString, retry: bool) -> Value {
     json!({"ok":false, "stage":stage, "error":error.to_string(), "connect_retryable":retry,
         "game_authentication_attempted":false, "player_spawned":false, "join_ready_seen":false})
+}
+
+/// What stops a joined session before it signs in: Rove's data folder is
+/// missing or incomplete. Every joined session runs the Luau engine, which
+/// loads the Roblox PlayerScripts this build is pinned to from that folder. A
+/// worker installed without it used to sign in, take a place in a server and
+/// only then stop.
+///
+/// The report's error is the whole explanation for the person reading it: what
+/// is missing, where it was looked for and how to fix it. The app shows it as
+/// the reason the client ended (`end_reason`), so it is written in words.
+#[cfg(feature = "embedded-worker")]
+fn data_folder_refusal() -> Option<Value> {
+    use headless_luau::runtime_sources::{require_data_root, require_engine_data};
+    data_refusal(require_data_root().map(|_| ()), require_engine_data)
+}
+
+/// `found` says whether the folder is in any place Rove looks, and `loads`
+/// whether what is in it can be used. Each error is the message to show.
+#[cfg(feature = "embedded-worker")]
+fn data_refusal(
+    found: Result<(), String>,
+    loads: impl FnOnce() -> Result<(), String>,
+) -> Option<Value> {
+    let (stage, message) = match found {
+        Err(message) => ("data_folder_missing", message),
+        Ok(()) => ("data_folder_damaged", loads().err()?),
+    };
+    // Joining again cannot help: nothing changes until the folder is put right.
+    Some(before_connection(stage, message, false))
 }
 
 #[cfg(feature = "embedded-worker")]
@@ -961,6 +996,29 @@ mod tests {
             assert_eq!(report["server_full"], full);
             assert_eq!(report["join_ready_seen"], false);
         }
+    }
+    #[cfg(feature = "embedded-worker")]
+    #[test]
+    fn a_worker_without_its_data_folder_refuses_before_signing_in_and_says_why() {
+        // Nowhere to be found: the message is the report's error, word for
+        // word, and what is in the folder is never looked at.
+        let words = "Rove's data folder is missing, so scripts cannot run. To fix it, put it beside this program.";
+        let missing = data_refusal(Err(words.into()), || unreachable!("a folder that is not there is not opened"));
+        assert_eq!(missing, Some(json!({"ok":false, "stage":"data_folder_missing", "error":words,
+            "connect_retryable":false, "game_authentication_attempted":false,
+            "player_spawned":false, "join_ready_seen":false})));
+        // Found, but what is in it does not load.
+        let damaged = data_refusal(Ok(()), || Err("Rove's data folder is incomplete or damaged.".into())).unwrap();
+        assert_eq!(damaged["stage"], "data_folder_damaged");
+        assert_eq!(damaged["error"], "Rove's data folder is incomplete or damaged.");
+        assert_eq!(damaged["ok"], false);
+        // Neither is worth another join: the app must not rejoin on it.
+        assert_eq!(damaged["connect_retryable"], false);
+        assert_eq!(damaged["game_authentication_attempted"], false);
+        // Found and usable: nothing stops the join.
+        assert_eq!(data_refusal(Ok(()), || Ok(())), None);
+        // A worker run from the source tree it was built in has its data.
+        assert_eq!(data_folder_refusal(), None);
     }
     #[test]
     fn finished_sample_clears_loading_but_keeps_allocation_and_timing() {
