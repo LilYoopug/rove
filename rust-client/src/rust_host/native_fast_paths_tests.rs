@@ -7,7 +7,7 @@ use mlua::{ffi, Function, Lua, MultiValue, Table, Value};
 use serde_json::json;
 use std::{cell::RefCell, os::raw::c_int, rc::Rc};
 
-fn setup() -> (Lua, WorldRef) {
+fn world() -> WorldRef {
     let snapshot = json!({"version":1,"sequence":1,
         "services":{"Workspace":"ws","Players":"players"},
         "nodes":[
@@ -16,10 +16,43 @@ fn setup() -> (Lua, WorldRef) {
             {"id":"players","class_name":"Players","name":"Players","parent":"game","properties":{},"server_owned":true},
             {"id":"floor","class_name":"Part","name":"Floor","parent":"ws","properties":{"Anchored":true},"server_owned":true}
         ]});
+    Rc::new(RefCell::new(World::from_snapshot(&snapshot, None).unwrap()))
+}
+
+fn setup() -> (Lua, WorldRef) {
     let lua = Lua::new();
-    let ctx = Rc::new(RefCell::new(World::from_snapshot(&snapshot, None).unwrap()));
+    let ctx = world();
     super::install_bindings(&lua, &ctx).unwrap();
     (lua, ctx)
+}
+
+/// The same world in a VM with a scheduler, for scripts that nest coroutines.
+fn setup_scheduled() -> (Lua, WorldRef, super::scheduler::SchedulerRef) {
+    let lua = Lua::new();
+    let sched = Rc::new(RefCell::new(super::scheduler::Scheduler::new()));
+    super::scheduler::install(&lua, &sched).unwrap();
+    let ctx = world();
+    super::install_bindings(&lua, &ctx).unwrap();
+    (lua, ctx, sched)
+}
+
+/// Runs `source` as a scheduled task until it has finished.
+fn run_scheduled(lua: &Lua, sched: &super::scheduler::SchedulerRef, source: &str) {
+    use super::scheduler;
+    use std::time::{Duration, Instant};
+    lua.globals().set("__done", false).unwrap();
+    let function = lua
+        .load(format!("{source}\n__done = true"))
+        .set_name("=Workspace.LocalScript")
+        .into_function()
+        .unwrap();
+    scheduler::enqueue_with_policy(lua, function, MultiValue::new(), scheduler::TaskPolicy::default()).unwrap();
+    let started = Instant::now();
+    while !lua.globals().get::<bool>("__done").unwrap() {
+        assert!(started.elapsed() < Duration::from_secs(120), "task did not finish");
+        let report = scheduler::step(lua, sched, Instant::now(), Duration::from_millis(50));
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+    }
 }
 
 /// The raw metamethod `name` of a value's metatable.
@@ -112,6 +145,78 @@ const COMPARE: &str = r#"
         if a ~= b then error(what .. ": " .. a .. " ~= " .. b, 0) end
     end
 "#;
+
+// Roblox's constructors are leaf native functions: a script can call one
+// with the C-call count at its limit (see env_fidelity_tests,
+// host_functions_cost_no_c_call_depth_at_the_limit). A front end must run
+// wherever the constructor it wraps runs, also when it hands the call on.
+#[test]
+fn constructor_front_ends_run_wherever_the_constructors_they_wrap_run() {
+    let (lua, _ctx, sched) = setup_scheduled();
+    lua.set_memory_limit(1 << 30).unwrap();
+    let slow = lua.create_table().unwrap();
+    for (table, name) in [
+        ("CFrame", "new"),
+        ("Color3", "new"),
+        ("Color3", "fromRGB"),
+        ("UDim2", "new"),
+        ("UDim2", "fromScale"),
+        ("UDim2", "fromOffset"),
+        ("Vector2", "new"),
+    ] {
+        let front: Function = lua.globals().get::<Table>(table).unwrap().get(name).unwrap();
+        let Some(Value::Function(wrapped)) = upvalue(&lua, &front, 1) else {
+            panic!("{table}.{name}: upvalue 1 is the wrapped constructor");
+        };
+        slow.set(format!("{table}.{name}"), wrapped).unwrap();
+    }
+    lua.globals().set("__slow", slow).unwrap();
+    run_scheduled(&lua, &sched, r#"
+        local slow = __slow
+        local function at(n, f, args)
+            local g = function() return f(table.unpack(args, 1, args.n)) end
+            for _ = 1, n do g = coroutine.wrap(g) end
+            return pcall(g)
+        end
+        local v3, u = Vector3.new(1, 2, 3), UDim.new(0.5, 3)
+        -- name, front end, arguments, whether the front end builds the value itself
+        local cases = {
+            { "CFrame.new", CFrame.new, table.pack(1, 2, 3), true },
+            { "CFrame.new", CFrame.new, table.pack(v3), false },
+            { "CFrame.new", CFrame.new, table.pack(), false },
+            { "CFrame.new", CFrame.new, table.pack(v3, v3 * 2), false },
+            { "Color3.new", Color3.new, table.pack(1, 0, 0), true },
+            { "Color3.new", Color3.new, table.pack("1", 0, 0), false },
+            { "Color3.fromRGB", Color3.fromRGB, table.pack(1, 2, 3), true },
+            { "Color3.fromRGB", Color3.fromRGB, table.pack("1", 2, 3), false },
+            { "UDim2.new", UDim2.new, table.pack(0, 1, 0, 2), true },
+            { "UDim2.new", UDim2.new, table.pack(u, u), false },
+            { "UDim2.fromScale", UDim2.fromScale, table.pack(1, 2), true },
+            { "UDim2.fromScale", UDim2.fromScale, table.pack("1", 2), false },
+            { "UDim2.fromOffset", UDim2.fromOffset, table.pack(1, 2), true },
+            { "UDim2.fromOffset", UDim2.fromOffset, table.pack("1", 2), false },
+            { "Vector2.new", Vector2.new, table.pack(1, 2), true },
+            { "Vector2.new", Vector2.new, table.pack("1", 2), false },
+        }
+        local both = 0
+        for i, case in cases do
+            local name, front, args, native = case[1], case[2], case[3], case[4]
+            -- The first call of a constructor learns its type's metatable.
+            assert(type(front(table.unpack(args, 1, args.n))) == "userdata")
+            for n = 190, 198 do
+                local ok, value = at(n, front, args)
+                local slow_ok = at(n, slow[name], args)
+                local where = name .. " #" .. i .. " under " .. n .. " coroutines: " .. tostring(value)
+                assert(ok or not slow_ok, where)
+                assert(ok or not native, where)
+                assert(not ok or type(value) == "userdata", where)
+                if ok and slow_ok then both += 1 end
+            end
+        end
+        -- The comparison is only vacuous if the constructors themselves fail there.
+        assert(both >= #cases * 8, both)
+    "#);
+}
 
 #[test]
 fn instance_index_answers_natively_what_the_generated_helper_answers() {
@@ -281,4 +386,76 @@ fn cframe_front_ends_give_what_the_functions_they_wrap_give() {
     set_upvalue(&lua, &new, 1, Value::Function(slow_new));
     set_upvalue(&lua, &mul, 1, Value::Function(slow_mul));
     set_upvalue(&lua, &index, 1, Value::Function(slow_index));
+}
+
+#[test]
+fn value_constructor_front_ends_give_what_the_constructors_they_wrap_give() {
+    let (lua, _ctx) = setup();
+    lua.set_memory_limit(1 << 30).unwrap();
+    let fronts: Vec<(&str, &str, Function)> = [
+        ("Color3", "new"),
+        ("Color3", "fromRGB"),
+        ("UDim2", "new"),
+        ("UDim2", "fromScale"),
+        ("UDim2", "fromOffset"),
+        ("Vector2", "new"),
+    ]
+    .into_iter()
+    .map(|(table, name)| {
+        let front: Function = lua.globals().get::<Table>(table).unwrap().get(name).unwrap();
+        assert_eq!(front.info().what, "C", "{table}.{name}");
+        (table, name, front)
+    })
+    .collect();
+    let compare = lua
+        .load(format!("{COMPARE}{}", r#"
+            local what, front, slow = ...
+            local cases = { table.pack(), table.pack(0.5), table.pack(0.5, 0.25), table.pack(0.1, 0.2, 0.3),
+                table.pack(1, 2, 3, 4), table.pack(1, 2, 3, 4, 5), table.pack(255, 128, 0), table.pack(-1, 1e40, 0 / 0),
+                table.pack(math.huge, -math.huge, 2 ^ 31, -2 ^ 31), table.pack(2 ^ 31 - 1, -2 ^ 31 - 1, 2 ^ 53, 0 / 0),
+                table.pack(0.1 + 0.2, 1e-45, 5e-324, -0), table.pack(1.5, 2.5, -2.5, 1e10), table.pack(nil, 2),
+                table.pack(1, nil, 3), table.pack(nil, nil, nil, 7), table.pack("1", 2, 3), table.pack(" 5 ", "x", true),
+                table.pack({}, 2), table.pack(UDim.new(0.5, 3), UDim.new(1, 2)), table.pack(UDim.new(0.5, 3)),
+                table.pack(Vector2.new(1, 2)), table.pack(Color3.new(1, 0, 0), 1) }
+            -- Twice: the first call of a constructor learns its type's metatable.
+            for round = 1, 2 do
+                for i, case in cases do
+                    same(what .. " case " .. i, front, slow, table.unpack(case, 1, case.n))
+                end
+            end
+        "#))
+        .into_function()
+        .unwrap();
+    for (table, name, front) in &fronts {
+        let Some(Value::Function(slow)) = upvalue(&lua, front, 1) else {
+            panic!("{table}.{name}: upvalue 1 is the wrapped constructor");
+        };
+        compare.call::<()>((format!("{table}.{name}"), front.clone(), slow.clone())).unwrap();
+        // Numbers (or nothing) are built without the wrapped constructor.
+        set_upvalue(&lua, front, 1, slow_path_sentinel(&lua));
+        lua.load(r#"
+            local front = ...
+            for _, args in { table.pack(), table.pack(0.25), table.pack(0.25, 0.5), table.pack(0.25, 0.5, 0.75),
+                table.pack(1, 2, 3, 4), table.pack(nil, 2) } do
+                local value = front(table.unpack(args, 1, args.n))
+                assert(type(value) == "userdata")
+            end
+            local ok, message = pcall(front, "1", 2)
+            assert(not ok and string.find(tostring(message), "slow path taken", 1, true), tostring(message))
+        "#)
+        .call::<()>(front.clone())
+        .unwrap();
+        set_upvalue(&lua, front, 1, Value::Function(slow));
+    }
+    lua.load(r#"
+        local c, u, v = Color3.new(0.1, 0.2, 0.3), UDim2.new(0.5, 10, 0.25, 20), Vector2.new(0.1, 3)
+        assert(typeof(c) == "Color3" and typeof(u) == "UDim2" and typeof(v) == "Vector2")
+        assert(c == Color3.new(0.1, 0.2, 0.3) and c.R == 0.10000000149011612 and Color3.fromRGB(255, 0, 51).B == 0.20000000298023224)
+        assert(u == UDim2.new(UDim.new(0.5, 10), UDim.new(0.25, 20)) and u.X.Offset == 10 and u.Y.Scale == 0.25)
+        assert(UDim2.fromScale(0.5, 1) == UDim2.new(0.5, 0, 1, 0) and UDim2.fromOffset(3, 4) == UDim2.new(0, 3, 0, 4))
+        assert(v == Vector2.new(0.1, 3) and v.X == 0.10000000149011612 and v.Magnitude == Vector2.new(0.1, 3).Magnitude)
+        assert(tostring(Color3.new(1, 0.5, 0)) == "1, 0.5, 0" and tostring(Vector2.new(1, 2)) == "1, 2")
+    "#)
+    .exec()
+    .unwrap();
 }
