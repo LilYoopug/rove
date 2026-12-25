@@ -2803,6 +2803,11 @@ impl ReceivedWorld {
             self.region_records.observe(region);
         }
         self.streaming.observe(record.regions.iter().chain(&pinned_regions));
+        if self.streaming.wants_target_radius() {
+            if let Some(studs) = self.core.world_view().as_ref().and_then(received_streaming_target_radius) {
+                self.streaming.set_target_radius(studs);
+            }
+        }
         if let Some(packet) = self
             .streaming
             .capacity_update(Instant::now(), || rove_client_core::memory::current_process_rss_bytes().ok())
@@ -3538,6 +3543,16 @@ fn local_network_owner(
             .and_then(|terrain| network_owner_id(view, terrain.id()));
     }
     (server_owner.is_some() && Some(owner) != *server_owner).then_some(owner)
+}
+
+/// `Workspace.StreamingTargetRadius` as received, in studs: the DataModel's Workspace, found
+/// beside PhysicsService (a service the world keeps an index of).
+fn received_streaming_target_radius(view: &rove_client_core::world::WorldView) -> Option<f64> {
+    let game = view.parent(view.physics_service_id()?)?;
+    view.child_nodes(game)
+        .into_iter()
+        .find(|node| node.class_name() == "Workspace")?
+        .property_f64("StreamingTargetRadius")
 }
 
 fn network_owner_id(view: &rove_client_core::world::WorldView, id: &str) -> Option<u64> {
@@ -7901,6 +7916,28 @@ mod runtime_tests {
             assert_eq!(report["last_applied_sequence"], 4);
             assert_eq!(report["unapplied_queue_records"], 0);
         }
+    }
+
+    #[test]
+    fn streaming_target_radius_is_read_from_the_data_models_workspace() {
+        let world = |physics: bool| {
+            let mut nodes = vec![
+                json!({"id": "1:0", "class_name": "DataModel", "parent": null, "properties": {}}),
+                json!({"id": "1:1", "class_name": "Workspace", "parent": "1:0",
+                       "properties": {"StreamingEnabled": true, "StreamingTargetRadius": 400}}),
+                json!({"id": "1:7", "class_name": "Model", "parent": "1:1", "properties": {}}),
+                json!({"id": "1:8", "class_name": "Workspace", "parent": "1:7",
+                       "properties": {"StreamingTargetRadius": 64}}),
+            ];
+            if physics {
+                nodes.push(json!({"id": "1:2", "class_name": "PhysicsService", "parent": "1:0", "properties": {}}));
+            }
+            rove_client_core::world::WorldStore::from_snapshot(&json!({"version": 1, "sequence": 1, "nodes": nodes}))
+                .unwrap()
+        };
+        assert_eq!(received_streaming_target_radius(&world(true).view()), Some(400.0));
+        // Without the service the DataModel is not known: no answer, so the cap stays 0x7FFF.
+        assert_eq!(received_streaming_target_radius(&world(false).view()), None);
     }
 
     #[test]
