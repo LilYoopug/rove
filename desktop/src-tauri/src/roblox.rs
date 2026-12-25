@@ -28,32 +28,66 @@ mod roblox_user_agent;
 
 /// Roblox's live client version for the User-Agent, kept the way the session
 /// worker keeps its own (rust-client/src/client_version.rs): read from
-/// clientsettings, good for `VERSION_TTL`, read again after `VERSION_RETRY`
-/// when that failed, and the fallback until then.
+/// clientsettings one read at a time, good for `VERSION_TTL`, read again
+/// after `VERSION_RETRY` when that failed (keeping the version read before
+/// it), and the fallback until one is read.
+struct VersionCache {
+    known: Mutex<Option<KnownVersion>>,
+    /// One clientsettings read at a time; the others wait for its answer.
+    reading: tokio::sync::Mutex<()>,
+}
+
 struct KnownVersion {
     version: String,
     read: Instant,
     ok: bool,
 }
 
-static KNOWN_VERSION: Mutex<Option<KnownVersion>> = Mutex::new(None);
-/// One clientsettings read at a time; the others wait for its answer.
-static READING_VERSION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static VERSION: VersionCache = VersionCache::new();
 
-fn fresh_version() -> Option<String> {
-    let known = KNOWN_VERSION.lock().unwrap_or_else(|e| e.into_inner());
-    let known = known.as_ref()?;
-    let ttl = if known.ok { roblox_user_agent::VERSION_TTL } else { roblox_user_agent::VERSION_RETRY };
-    (known.read.elapsed() < ttl).then(|| known.version.clone())
+impl VersionCache {
+    const fn new() -> Self {
+        Self { known: Mutex::new(None), reading: tokio::sync::Mutex::const_new(()) }
+    }
+
+    fn fresh(&self) -> Option<String> {
+        let known = self.known.lock().unwrap_or_else(|e| e.into_inner());
+        let known = known.as_ref()?;
+        let ttl = if known.ok { roblox_user_agent::VERSION_TTL } else { roblox_user_agent::VERSION_RETRY };
+        (known.read.elapsed() < ttl).then(|| known.version.clone())
+    }
+
+    /// The best-known version without waiting: the last one read, else the fallback.
+    fn known(&self) -> String {
+        self.known
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map_or_else(|| roblox_user_agent::FALLBACK_VERSION.to_owned(), |known| known.version.clone())
+    }
+
+    /// The version, after one `read` of clientsettings when it isn't known or
+    /// has gone stale (see `version_after_read` for a failed one).
+    async fn live(&self, read: impl std::future::Future<Output = Option<String>>) -> String {
+        if let Some(version) = self.fresh() {
+            return version;
+        }
+        let _reading = self.reading.lock().await;
+        if let Some(version) = self.fresh() {
+            return version;
+        }
+        let read = read.await;
+        let mut known = self.known.lock().unwrap_or_else(|e| e.into_inner());
+        let version =
+            roblox_user_agent::version_after_read(read.as_deref(), known.as_ref().map(|known| known.version.as_str()));
+        *known = Some(KnownVersion { version: version.clone(), read: Instant::now(), ok: read.is_some() });
+        version
+    }
 }
 
 /// The best-known version without waiting: the last one read, else the fallback.
 fn known_version() -> String {
-    KNOWN_VERSION
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .map_or_else(|| roblox_user_agent::FALLBACK_VERSION.to_owned(), |known| known.version.clone())
+    VERSION.known()
 }
 
 pub struct Rbx {
@@ -733,18 +767,7 @@ impl Rbx {
     }
 
     async fn live_version(&self) -> String {
-        if let Some(version) = fresh_version() {
-            return version;
-        }
-        let _reading = READING_VERSION.lock().await;
-        if let Some(version) = fresh_version() {
-            return version;
-        }
-        let read = self.read_version(roblox_user_agent::VERSION_URL).await;
-        let version = read.clone().unwrap_or_else(|| roblox_user_agent::FALLBACK_VERSION.to_owned());
-        *KNOWN_VERSION.lock().unwrap_or_else(|e| e.into_inner()) =
-            Some(KnownVersion { version: version.clone(), read: Instant::now(), ok: read.is_some() });
-        version
+        VERSION.live(self.read_version(roblox_user_agent::VERSION_URL)).await
     }
 
     /// clientsettings' live version, straight from Roblox. This request names
@@ -1662,8 +1685,46 @@ mod tests {
     const TEST_AGENT: &str = "Roblox/DarwinRobloxApp/0.751.0.7511587 (GlobalDist; RobloxDirectDownload)";
 
     async fn set_test_version() {
-        let _reading = READING_VERSION.lock().await;
-        *KNOWN_VERSION.lock().unwrap() = Some(KnownVersion { version: TEST_VERSION.into(), read: Instant::now(), ok: true });
+        let _reading = VERSION.reading.lock().await;
+        *VERSION.known.lock().unwrap() = Some(KnownVersion { version: TEST_VERSION.into(), read: Instant::now(), ok: true });
+    }
+
+    /// The app and rove-web keep the version by the worker's rules: calls
+    /// that need it at once wait for one clientsettings read and take its
+    /// answer, and a read that fails keeps the version read before it (tried
+    /// again after VERSION_RETRY) instead of dropping to the fallback.
+    #[tokio::test]
+    async fn one_version_read_at_a_time_and_a_failed_one_keeps_the_last_version() {
+        let cache = VersionCache::new();
+        let reads = AtomicUsize::new(0);
+        let read = |answer: Option<&'static str>| {
+            let reads = &reads;
+            async move {
+                reads.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                answer.map(str::to_owned)
+            }
+        };
+        let versions = futures::future::join_all((0..8).map(|_| cache.live(read(Some("0.752.0.7520001"))))).await;
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+        assert!(versions.iter().all(|version| version == "0.752.0.7520001"), "{versions:?}");
+
+        // Gone stale after a good read (skipped on a machine up less than
+        // VERSION_TTL), or after a failed one: this read fails too.
+        let second = Duration::from_secs(1);
+        for (ok, age) in [(true, roblox_user_agent::VERSION_TTL + second), (false, roblox_user_agent::VERSION_RETRY + second)] {
+            let Some(read_at) = Instant::now().checked_sub(age) else { continue };
+            *cache.known.lock().unwrap() = Some(KnownVersion { version: "0.752.0.7520001".into(), read: read_at, ok });
+            let before = reads.load(Ordering::SeqCst);
+            assert_eq!(cache.live(read(None)).await, "0.752.0.7520001");
+            assert!(!cache.known.lock().unwrap().as_ref().unwrap().ok);
+            // Not read again before VERSION_RETRY.
+            assert_eq!(cache.live(read(Some("0.753.0.7530001"))).await, "0.752.0.7520001");
+            assert_eq!(reads.load(Ordering::SeqCst), before + 1);
+        }
+        let empty = VersionCache::new();
+        assert_eq!(empty.live(read(None)).await, roblox_user_agent::FALLBACK_VERSION);
+        assert_eq!(empty.known(), roblox_user_agent::FALLBACK_VERSION);
     }
 
     /// Answers one request on 127.0.0.1 with `reply` (a whole HTTP answer).

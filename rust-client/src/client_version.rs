@@ -5,8 +5,9 @@
 //! read once from Roblox's own client-settings service, cached for the process
 //! and refreshed if a join is rejected.
 //!
-//! Everything here is best-effort: any failure falls back to the compiled-in
-//! default so a join never depends on this succeeding.
+//! Everything here is best-effort: a failed read keeps the version read before
+//! it, else the compiled-in default, so a join never depends on this
+//! succeeding.
 //!
 //! The real client's User-Agent, the clientsettings address, the fallback and
 //! the refresh times live in `roblox_user_agent.rs`, which the terminal, the
@@ -59,24 +60,42 @@ pub fn current_app_user_agent() -> String {
     app_user_agent(&current_version())
 }
 
+/// One clientsettings read at a time. The account session, the engine's web
+/// lookups and the CDN downloads read the version on many threads at once;
+/// when it has gone stale they wait for one read and take its answer instead
+/// of each asking clientsettings again.
+static READING: Mutex<()> = Mutex::new(());
+
 /// Current best-known version: live if fetched, else the fallback.
 pub fn current_version() -> String {
-    let fresh = {
-        let guard = cache().lock().unwrap_or_else(|e| e.into_inner());
-        guard
+    // Refreshing here keeps `user_agent()` synchronous at the call site.
+    version_in(cache(), &READING, fetch)
+}
+
+/// `current_version` on `cache`: its version while that is good, else the
+/// answer of one `read` made under `reading` (see `version_after_read` for a
+/// failed one).
+fn version_in(cache: &Mutex<Option<Cached>>, reading: &Mutex<()>, read: impl FnOnce() -> Option<String>) -> String {
+    let fresh = || {
+        cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
             .as_ref()
             .filter(|entry| entry.fetched.elapsed() < if entry.ok { TTL } else { FAILURE_TTL })
             .map(|entry| entry.version.clone())
     };
-    if let Some(version) = fresh {
+    if let Some(version) = fresh() {
         return version;
     }
-    // Refreshing here keeps `user_agent()` synchronous at the call site.
-    let fetched = fetch();
-    let version = fetched
-        .clone()
-        .unwrap_or_else(|| FALLBACK_VERSION.to_owned());
-    let mut guard = cache().lock().unwrap_or_else(|e| e.into_inner());
+    let _reading = reading.lock().unwrap_or_else(|e| e.into_inner());
+    // Another thread may have read it while this one waited.
+    if let Some(version) = fresh() {
+        return version;
+    }
+    let fetched = read();
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let version =
+        roblox_user_agent::version_after_read(fetched.as_deref(), guard.as_ref().map(|entry| entry.version.as_str()));
     *guard = Some(Cached {
         version: version.clone(),
         fetched: Instant::now(),
@@ -109,7 +128,8 @@ fn confirmed(entry: Option<&Cached>) -> Option<String> {
 }
 
 /// Drop the cached version so the next call refetches. Used when a join is
-/// rejected, in case the deployment moved.
+/// rejected, in case the deployment moved; a failed refetch then has only the
+/// fallback.
 pub fn invalidate() {
     *cache().lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
@@ -119,6 +139,8 @@ pub fn seed(version: &str) {
     if !valid_version(version) {
         return;
     }
+    // After a read already under way, which would otherwise land on top.
+    let _reading = READING.lock().unwrap_or_else(|e| e.into_inner());
     *cache().lock().unwrap_or_else(|e| e.into_inner()) = Some(Cached {
         version: version.to_owned(),
         fetched: Instant::now(),
@@ -313,5 +335,52 @@ mod tests {
         invalidate();
         // Whatever the network did, we get a valid version back.
         assert!(valid_version(&current_version()));
+    }
+
+    /// Threads that need the version while it is stale (lookups, downloads
+    /// and account calls at once) wait for one clientsettings read and all
+    /// take its answer, instead of each sending its own.
+    #[test]
+    fn one_read_at_a_time_and_every_waiting_thread_takes_its_answer() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let cache = Mutex::new(None);
+        let reading = Mutex::new(());
+        let reads = AtomicUsize::new(0);
+        let read = || {
+            reads.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            Some("0.752.0.7520001".to_owned())
+        };
+        let versions: Vec<String> = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..8).map(|_| scope.spawn(|| version_in(&cache, &reading, read))).collect();
+            threads.into_iter().map(|thread| thread.join().unwrap()).collect()
+        });
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+        assert!(versions.iter().all(|version| version == "0.752.0.7520001"), "{versions:?}");
+    }
+
+    /// A refresh that fails keeps the version read before it, so the
+    /// User-Agent stays on Roblox's live version (with the other programs)
+    /// instead of dropping to the compiled-in fallback, and it is read again
+    /// after FAILURE_TTL. After `invalidate` (a join refused) a failed read
+    /// has only the fallback.
+    #[test]
+    fn a_failed_refresh_keeps_the_version_read_before_it() {
+        let reading = Mutex::new(());
+        let earlier = |ok: bool, age: std::time::Duration| {
+            Instant::now().checked_sub(age).map(|fetched| Cached { version: "0.752.0.7520001".into(), fetched, ok })
+        };
+        let second = std::time::Duration::from_secs(1);
+        // Gone stale after a good read (skipped on a machine up less than
+        // TTL), or after a failed one.
+        for stale in [earlier(true, TTL + second), earlier(false, FAILURE_TTL + second)].into_iter().flatten() {
+            let cache = Mutex::new(Some(stale));
+            assert_eq!(version_in(&cache, &reading, || None), "0.752.0.7520001");
+            assert_eq!(confirmed(cache.lock().unwrap().as_ref()), None);
+            // Not read again before FAILURE_TTL.
+            assert_eq!(version_in(&cache, &reading, || Some("0.753.0.7530001".into())), "0.752.0.7520001");
+        }
+        let cache = Mutex::new(None);
+        assert_eq!(version_in(&cache, &reading, || None), FALLBACK_VERSION);
     }
 }

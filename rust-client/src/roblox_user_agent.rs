@@ -20,9 +20,10 @@ pub const PLATFORM_PREFIX: &str = "Roblox/Darwin";
 /// Roblox's live macOS client version, which the User-Agent carries.
 pub const VERSION_URL: &str = "https://clientsettings.roblox.com/v2/client-version/MacPlayer";
 
-/// Used until a live fetch succeeds, and on every later failure. Kept current
-/// with the live deployment so a clientsettings outage never drops the UA to a
-/// stale version gamejoin would reject as an unknown agent (status 12).
+/// Used until a live fetch succeeds, and when a fetch fails with no version
+/// read before it (see `version_after_read`). Kept current with the live
+/// deployment so a clientsettings outage never drops the UA to a stale version
+/// gamejoin would reject as an unknown agent (status 12).
 ///
 /// This is only the User-Agent's stand-in, not the version Rove supports. The
 /// supported version (`supported_version`, from the repository's
@@ -53,8 +54,32 @@ pub fn version_from_reply(body: &serde_json::Value) -> Option<String> {
     valid_version(version).then(|| version.to_owned())
 }
 
+/// The version to keep after one read of clientsettings: what it answered;
+/// when the read failed, the version kept `before` it (Roblox's live one, read
+/// at most `VERSION_TTL` ago), so a failed refresh doesn't drop this program
+/// back to `FALLBACK_VERSION` while the others keep the live one; and the
+/// fallback only when there was none. A failed read is tried again after
+/// `VERSION_RETRY`.
+pub fn version_after_read(read: Option<&str>, before: Option<&str>) -> String {
+    read.or(before).unwrap_or(FALLBACK_VERSION).to_owned()
+}
+
 /// The real client's User-Agent for `version`, such as
 /// `Roblox/DarwinRobloxApp/0.751.0.7511605 (GlobalDist; RobloxDirectDownload)`.
 pub fn app_user_agent(version: &str) -> String {
     format!("{PLATFORM_PREFIX}RobloxApp/{version} (GlobalDist; RobloxDirectDownload)")
+}
+
+/// Every program that includes this file runs these.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_read_keeps_the_version_read_before_it() {
+        assert_eq!(version_after_read(Some("0.752.0.7520001"), Some("0.751.0.7511605")), "0.752.0.7520001");
+        assert_eq!(version_after_read(None, Some("0.752.0.7520001")), "0.752.0.7520001");
+        assert_eq!(version_after_read(Some("0.752.0.7520001"), None), "0.752.0.7520001");
+        assert_eq!(version_after_read(None, None), FALLBACK_VERSION);
+    }
 }
