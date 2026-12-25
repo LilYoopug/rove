@@ -170,18 +170,16 @@ mod tests {
     #[test]
     fn session_reports_carry_the_supported_version_and_the_warning() {
         let supported = supported_version().unwrap();
-        let ua = format!("Roblox/Darwin RobloxApp/{supported} (MacPlayer)");
+        let ua = crate::client_version::app_user_agent(supported);
         let same = client_version_report(supported, &ua, Some(supported));
         assert_eq!(same["version"], supported);
         assert_eq!(same["user_agent"], ua.as_str());
         assert_eq!(same["supported_version"], supported);
         assert!(same.get("version_warning").is_none());
 
-        let moved = client_version_report(
-            "0.999.0.9990001",
-            "Roblox/Darwin RobloxApp/0.999.0.9990001 (MacPlayer)",
-            Some("0.999.0.9990001"),
-        );
+        let moved_ua = crate::client_version::app_user_agent("0.999.0.9990001");
+        let moved = client_version_report("0.999.0.9990001", &moved_ua, Some("0.999.0.9990001"));
+        assert_eq!(moved["user_agent"], "Roblox/DarwinRobloxApp/0.999.0.9990001 (GlobalDist; RobloxDirectDownload)");
         assert_eq!(moved["version"], "0.999.0.9990001");
         assert_eq!(moved["supported_version"], supported);
         assert_eq!(
@@ -190,8 +188,7 @@ mod tests {
         );
 
         // The User-Agent's fallback isn't a version Roblox confirmed: no warning.
-        let unconfirmed =
-            client_version_report("0.999.0.9990001", "Roblox/Darwin RobloxApp/0.999.0.9990001 (MacPlayer)", None);
+        let unconfirmed = client_version_report("0.999.0.9990001", &moved_ua, None);
         assert_eq!(unconfirmed["supported_version"], supported);
         assert!(unconfirmed.get("version_warning").is_none());
     }

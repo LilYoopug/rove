@@ -164,6 +164,21 @@ impl HttpTransport for UreqTransport {
         {
             return Err(SessionError::new("Request destination is not allowed"));
         }
+        self.send_url(&url, host, method, headers, body)
+    }
+}
+
+impl UreqTransport {
+    /// `send` once the destination is checked; tests point it at a local
+    /// listener to read what goes on the wire.
+    fn send_url(
+        &self,
+        url: &url::Url,
+        host: &str,
+        method: &str,
+        headers: &[(String, String)],
+        body: Option<&[u8]>,
+    ) -> Result<WireResponse, SessionError> {
         let mut request = match method {
             "GET" => self.0.get(url.as_str()),
             "POST" => self.0.post(url.as_str()),
@@ -319,14 +334,15 @@ impl RobloxSession {
                 if redact { ".ROBLOSECURITY=[redacted]".into() } else { format!(".ROBLOSECURITY={}", self.cookie.expose()) },
             ),
             ("Accept".into(), "application/json".into()),
-            // gamejoin rejects unknown agents with status 12 ("Game 211"),
-            // so claim the live desktop client identity on every call.
+            // The three headers the 0.751 macOS client's request constructor
+            // (sub_10221E87C) gives every request, gamejoin included, in its
+            // order. It sends no Origin, Referer, Accept-Language or
+            // Roblox-Browser-Asset-Request. gamejoin rejects unknown agents
+            // with status 12 ("Game 211"), so the User-Agent is the client's
+            // own with the live version.
+            ("Cache-Control".into(), "no-cache".into()),
+            ("Connection".into(), "keep-alive".into()),
             ("User-Agent".into(), crate::client_version::user_agent()),
-            ("Origin".into(), "https://www.roblox.com".into()),
-            ("Referer".into(), crate::PUBLIC_WEB_ROOT.into()),
-            // Present on real client traffic; some endpoints key off them.
-            ("Accept-Language".into(), "en-US,en;q=0.9".into()),
-            ("Roblox-Browser-Asset-Request".into(), "false".into()),
         ];
         if has_body {
             headers.push(("Content-Type".into(), "application/json".into()));
@@ -453,11 +469,10 @@ impl RobloxSession {
             let mut headers = vec![
                 ("Cookie".into(), format!(".ROBLOSECURITY={}", self.cookie.expose())),
                 ("Accept".into(), "application/json".into()),
+                // The real client's defaults, as in `headers`.
+                ("Cache-Control".into(), "no-cache".into()),
+                ("Connection".into(), "keep-alive".into()),
                 ("User-Agent".into(), crate::client_version::user_agent()),
-                ("Origin".into(), "https://www.roblox.com".into()),
-                ("Referer".into(), "https://www.roblox.com/".into()),
-                ("Accept-Language".into(), "en-US,en;q=0.9".into()),
-                ("Roblox-Browser-Asset-Request".into(), "false".into()),
                 ("Content-Type".into(), content_type.to_owned()),
             ];
             if let Some(token) = self.csrf.get_mut().unwrap_or_else(|e| e.into_inner()).get(host) {
@@ -840,10 +855,13 @@ impl IssuedJoinAllocation {
         let encode = || -> Result<Vec<Vec<u8>>, crate::login::LoginCodecError> {
             Ok(vec![
                 crate::login::issued_early_auth(ticket)?,
+                // UserAgentStr: the User-Agent gamejoin just got, without
+                // touching the network on the way into the game.
                 crate::login::protocol_sync(
                     &self.game_join_fields,
                     self.game_join_ticket.as_ref(),
                     range,
+                    &crate::client_version::known_app_user_agent(),
                 )?,
                 crate::login::verification_packet()?,
                 crate::login::ticket_packet(&self.game_join_fields)?,
@@ -1490,6 +1508,93 @@ pub(crate) mod tests {
         }
     }
 
+    /// Sends what `UreqTransport` would send Roblox to a local listener.
+    struct Local(String);
+    impl HttpTransport for Local {
+        fn send(&self, host: &str, method: &str, path: &str, headers: &[(String, String)], body: Option<&[u8]>) -> Result<WireResponse, SessionError> {
+            let url = url::Url::parse(&format!("{}{path}", self.0)).unwrap();
+            UreqTransport::new().send_url(&url, host, method, headers, body)
+        }
+    }
+
+    /// An account call carries the three headers the real client's request
+    /// constructor sets (Cache-Control, Connection, and its User-Agent with
+    /// the live version) next to the cookie and Accept, and none of a
+    /// browser's: no Origin, Referer, Accept-Language or
+    /// Roblox-Browser-Asset-Request.
+    #[test]
+    fn account_calls_send_the_real_clients_headers() {
+        use crate::client_version::wire;
+        let _turn = crate::client_version::seeding_turn();
+        crate::client_version::seed("0.751.0.7511587");
+        let agent = "User-Agent: Roblox/DarwinRobloxApp/0.751.0.7511587 (GlobalDist; RobloxDirectDownload)";
+
+        // A gamejoin POST with Roblox's anti-CSRF token.
+        let (base, read) = wire::serve_one("200 OK", r#"{"status":2}"#);
+        let host = format!("Host: {}", base.trim_start_matches("http://"));
+        let mut session = RobloxSession::with_transport("test-cookie", Box::new(Local(base))).unwrap();
+        session.csrf.lock().unwrap().insert("gamejoin.roblox.com".into(), Secret("test-token".into()));
+        let payload = json!({"placeId": 1818});
+        let reply = session.request("gamejoin.roblox.com", "/v1/join-game", "POST", Some(&payload), true).unwrap();
+        assert_eq!(reply.http_status, 200);
+        let request = read.join().unwrap();
+        assert_eq!(request.line, "POST /v1/join-game HTTP/1.1");
+        assert_eq!(
+            wire::lines(&request),
+            [
+                host.as_str(),
+                "Cookie: .ROBLOSECURITY=test-cookie",
+                "Accept: application/json",
+                "Cache-Control: no-cache",
+                "Connection: keep-alive",
+                agent,
+                "Content-Type: application/json",
+                "X-CSRF-TOKEN: test-token",
+                "accept-encoding: gzip",
+                &format!("Content-Length: {}", payload.to_string().len()),
+            ]
+        );
+
+        // A GET, with the place asset delivery is asked for.
+        let (base, read) = wire::serve_one("200 OK", "{}");
+        let host = format!("Host: {}", base.trim_start_matches("http://"));
+        let mut session = RobloxSession::with_transport("test-cookie", Box::new(Local(base))).unwrap().with_asset_place(1818);
+        session.request("assetdelivery.roblox.com", "/v1/assetId/1818", "GET", None, false).unwrap();
+        assert_eq!(
+            wire::lines(&read.join().unwrap()),
+            [
+                host.as_str(),
+                "Cookie: .ROBLOSECURITY=test-cookie",
+                "Accept: application/json",
+                "Cache-Control: no-cache",
+                "Connection: keep-alive",
+                agent,
+                "Roblox-Place-Id: 1818",
+                "accept-encoding: gzip",
+            ]
+        );
+
+        // An asset upload's body.
+        let (base, read) = wire::serve_one("200 OK", "{}");
+        let host = format!("Host: {}", base.trim_start_matches("http://"));
+        let mut session = RobloxSession::with_transport("test-cookie", Box::new(Local(base))).unwrap();
+        session.request_bytes("apis.roblox.com", "/assets/v1/assets", "POST", "multipart/form-data; boundary=b", b"--b--").unwrap();
+        assert_eq!(
+            wire::lines(&read.join().unwrap()),
+            [
+                host.as_str(),
+                "Cookie: .ROBLOSECURITY=test-cookie",
+                "Accept: application/json",
+                "Cache-Control: no-cache",
+                "Connection: keep-alive",
+                agent,
+                "Content-Type: multipart/form-data; boundary=b",
+                "accept-encoding: gzip",
+                "Content-Length: 5",
+            ]
+        );
+    }
+
     #[test]
     fn https_transport_diagnostics_drop_private_io_details() {
         use std::io::{Error, ErrorKind};
@@ -1608,6 +1713,8 @@ pub(crate) mod tests {
 
     #[test]
     fn fresh_allocation_preserves_object_join_ticket_for_rust_login() {
+        let _turn = crate::client_version::seeding_turn();
+        crate::client_version::seed("0.751.0.7511587");
         let ticket = format!(
             "a;b;{};{};1",
             base64::engine::general_purpose::STANDARD.encode([1; 32]),
@@ -1638,7 +1745,8 @@ pub(crate) mod tests {
             crate::login::protocol_sync(
                 &body["joinScript"],
                 Some(&body["joinTicket"]),
-                Some((13, 14))
+                Some((13, 14)),
+                "Roblox/DarwinRobloxApp/0.751.0.7511587 (GlobalDist; RobloxDirectDownload)",
             )
             .unwrap()
         );

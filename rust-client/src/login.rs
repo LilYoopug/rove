@@ -302,10 +302,14 @@ pub(crate) fn public_place_id(value: &Value) -> Option<u64> {
 }
 
 /// Build the native packet-144 fields from data in the current issued join.
-/// The ordered vector retains native top-level property order.
+/// The ordered vector retains native top-level property order. `user_agent`
+/// is the HTTP User-Agent the join was requested with: the 0.751 macOS
+/// client's join-info builder (sub_104FA665C) copies its own, the whole
+/// string, into UserAgentStr.
 pub fn player_join_info(
     join: &Value,
     join_ticket: Option<&Value>,
+    user_agent: &str,
 ) -> Result<Vec<(String, Value)>, LoginCodecError> {
     let source = join.as_object().ok_or(LoginCodecError::new(
         "Issued join data must be a JSON object",
@@ -332,13 +336,8 @@ pub fn player_join_info(
     for (key, value) in [
         ("IsTeleportedIn", Value::Bool(false)),
         ("VrDevice", Value::String(String::new())),
-        (
-            // The 0.751 macOS client's own HTTP user agent (platform prefix read
-            // from the binary: platform 1 -> "Roblox/Darwin"). This matches the
-            // macOS build identity the login packets already present and gamejoin.
-            "UserAgentStr",
-            Value::String("Roblox/Darwin".to_owned()),
-        ),
+        // The client's own HTTP User-Agent, as gamejoin received it.
+        ("UserAgentStr", Value::String(user_agent.to_owned())),
         ("OsPlatform", Value::String("OSX".to_owned())),
         ("OsPlatformName", Value::String("MacOS".to_owned())),
         ("ClientRobloxChannel", Value::String(String::new())),
@@ -470,12 +469,14 @@ fn json_value(value: &Value, ensure_ascii: bool) -> String {
 }
 
 /// Packet 144 with server-issued identity plus an optional static-reader range.
+/// `user_agent` goes into UserAgentStr (see `player_join_info`).
 pub fn protocol_sync(
     join: &Value,
     join_ticket: Option<&Value>,
     luau_range: Option<(u8, u8)>,
+    user_agent: &str,
 ) -> Result<Vec<u8>, LoginCodecError> {
-    let info = player_join_info(join, join_ticket)?;
+    let info = player_join_info(join, join_ticket, user_agent)?;
     if let Some((low, high)) = luau_range {
         if low > high || !(low..=high).all(|version| SUPPORTED_BYTECODE.contains(&version)) {
             return Err(LoginCodecError::new(
@@ -721,6 +722,10 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// The 0.751.0.7511605 macOS client's User-Agent, which its join-info
+    /// builder copies into UserAgentStr.
+    const REAL_CLIENT_AGENT: &str = "Roblox/DarwinRobloxApp/0.751.0.7511605 (GlobalDist; RobloxDirectDownload)";
+
     fn fixture() -> Value {
         serde_json::from_str(include_str!(
             "../tests/fixtures/login/python_reference_vectors.json"
@@ -810,8 +815,8 @@ mod tests {
         assert_eq!(compact["CreatorId"], 9000000001_u64);
         assert_eq!(compact["PlaceVersion"], 823);
         assert_eq!(
-            protocol_sync(&join, None, Some((13, 14))).unwrap(),
-            protocol_sync(&compact, None, Some((13, 14))).unwrap()
+            protocol_sync(&join, None, Some((13, 14)), REAL_CLIENT_AGENT).unwrap(),
+            protocol_sync(&compact, None, Some((13, 14)), REAL_CLIENT_AGENT).unwrap()
         );
         assert_eq!(
             ticket_packet(&join).unwrap(),
@@ -874,19 +879,19 @@ mod tests {
         let vector = fixture();
         let join = &vector["protocol_sync"]["input_join"];
         let ticket = &vector["protocol_sync"]["join_ticket"];
-        let packet = protocol_sync(join, Some(ticket), Some((13, 14))).unwrap();
+        let packet = protocol_sync(join, Some(ticket), Some((13, 14)), REAL_CLIENT_AGENT).unwrap();
         assert_eq!(
             packet,
             unhex(vector["protocol_sync"]["packet_hex"].as_str().unwrap())
         );
         assert_eq!(&packet[..10], &[0x90, 1, 36, 0, 0, 0, 13, 14, 0, 0]);
-        let default = protocol_sync(&json!({"UserId":123}), None, None).unwrap();
+        let default = protocol_sync(&json!({"UserId":123}), None, None, REAL_CLIENT_AGENT).unwrap();
         assert_eq!(&default[..8], &[0x90, 1, 36, 0, 0, 0, 0, 0]);
-        assert!(protocol_sync(&json!({}), None, None).is_ok());
+        assert!(protocol_sync(&json!({}), None, None, REAL_CLIENT_AGENT).is_ok());
         for range in [(6, 9), (7, 7), (9, 13), (14, 13)] {
-            assert!(protocol_sync(join, None, Some(range)).is_err());
+            assert!(protocol_sync(join, None, Some(range), REAL_CLIENT_AGENT).is_err());
         }
-        let fields = player_join_info(join, Some(ticket)).unwrap();
+        let fields = player_join_info(join, Some(ticket), REAL_CLIENT_AGENT).unwrap();
         let find = |key: &str| {
             fields
                 .iter()
@@ -895,6 +900,8 @@ mod tests {
                 .1
                 .clone()
         };
+        // The whole User-Agent, as the 0.751 macOS client copies its own.
+        assert_eq!(find("UserAgentStr"), json!(REAL_CLIENT_AGENT));
         assert_eq!(find("OsPlatform"), json!("OSX"));
         assert_eq!(find("OsPlatformName"), json!("MacOS"));
         assert_eq!(find("AgeChecked"), json!("7"));

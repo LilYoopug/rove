@@ -26,9 +26,11 @@ mod roblox_user_agent;
 pub use roblox_user_agent::{app_user_agent, valid_version, FALLBACK_VERSION};
 use roblox_user_agent::{VERSION_RETRY as FAILURE_TTL, VERSION_TIMEOUT, VERSION_TTL as TTL};
 
-/// Platform the UA claims. The login packets and the native protocol constants
-/// come from the same macOS client, so the HTTP identity must agree with them.
-const PLATFORM: &str = "MacPlayer";
+/// The platform prefix the UA claims. The login packets and the native
+/// protocol constants come from the same macOS client, so the HTTP identity
+/// must agree with them. Named here for the check that a script's
+/// game:HttpGet agent (network.rs) is never the join's.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const AGENT_PREFIX: &str = roblox_user_agent::PLATFORM_PREFIX;
 
 struct Cached {
@@ -42,22 +44,26 @@ fn cache() -> &'static Mutex<Option<Cached>> {
     CACHE.get_or_init(|| Mutex::new(None))
 }
 
-/// Full `User-Agent` for a Roblox desktop client on this platform.
+/// The account session's `User-Agent` (gamejoin, auth and every other call
+/// `RobloxSession` makes): the real client's, which it sends on all its own
+/// requests, gamejoin included.
 pub fn user_agent() -> String {
-    format!(
-        "{} RobloxApp/{} ({})",
-        AGENT_PREFIX,
-        current_version(),
-        PLATFORM
-    )
+    current_app_user_agent()
 }
 
 /// The real client's User-Agent with the current version: what Rove's own
-/// requests to Roblox without an account carry (the engine's web lookups, CDN
-/// downloads, the terminal's search and artwork). Like `current_version`, it
-/// may fetch the version first, so call it off the Luau thread.
+/// requests to Roblox carry (the account session's, the engine's web lookups,
+/// CDN downloads, the terminal's search and artwork). Like `current_version`,
+/// it may fetch the version first, so call it off the Luau thread.
 pub fn current_app_user_agent() -> String {
     app_user_agent(&current_version())
+}
+
+/// The real client's User-Agent with the version already known, without
+/// touching the network: what the login packet's UserAgentStr carries, the
+/// same string the join was just requested with.
+pub fn known_app_user_agent() -> String {
+    app_user_agent(&known_version())
 }
 
 /// One clientsettings read at a time. The account session, the engine's web
@@ -249,14 +255,18 @@ mod tests {
         assert!(!valid_version("0.748.x.1"));
     }
 
+    /// The account session claims the real 0.751 macOS client: the same value
+    /// its HTTP layer sends on every request, gamejoin included, and copies
+    /// into the login packet.
     #[test]
     fn http_identity_matches_the_native_macos_login_platform() {
         let _turn = seeding_turn();
         seed("0.751.0.7511587");
         assert_eq!(
             user_agent(),
-            "Roblox/Darwin RobloxApp/0.751.0.7511587 (MacPlayer)"
+            "Roblox/DarwinRobloxApp/0.751.0.7511587 (GlobalDist; RobloxDirectDownload)"
         );
+        assert_eq!(known_app_user_agent(), user_agent());
     }
 
     #[test]
