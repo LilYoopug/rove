@@ -218,6 +218,8 @@ struct StarterGuiState {
     dev_console_visible: bool,
     chat_active: bool,
     avatar_context_menu_enabled: bool,
+    /// The Player the avatar context menu is open on (`AvatarContextMenuTarget`).
+    avatar_context_menu_target: Option<String>,
     points_notifications_active: bool,
     badges_notifications_active: bool,
     vr_laser_pointer_mode: i64,
@@ -234,8 +236,11 @@ impl Default for StarterGuiState {
             core_gui_enabled,
             topbar_enabled: true,
             dev_console_visible: false,
-            chat_active: false,
+            // CoreScripts' ChatSelector starts with `Visible = not VRService.VREnabled` and
+            // NewChat with `Visible = true`: the chat window is open on a desktop client.
+            chat_active: true,
             avatar_context_menu_enabled: false,
+            avatar_context_menu_target: None,
             points_notifications_active: true,
             badges_notifications_active: true,
             vr_laser_pointer_mode: 0,
@@ -3678,6 +3683,34 @@ fn starter_gui_method(
                         state.avatar_context_menu_enabled = enabled
                     });
                 }
+                // CoreScripts/AvatarContextMenu: a Player opens the menu on that player, or
+                // moves an open menu to them; nil closes it. `OpenContextMenu` does nothing
+                // while the menu is not enabled. The two messages are the CoreScript's own.
+                "AvatarContextMenuTarget" => match value {
+                    Value::Nil => {
+                        with_starter_gui_state(lua, ctx, |state| state.avatar_context_menu_target = None);
+                    }
+                    other => {
+                        let player = world::instance_id(other).filter(|id| {
+                            world::instance_belongs_to(other, ctx) && world::is_a(ctx, id, "Player")
+                        });
+                        let Some(player) = player else {
+                            return Err(mlua::Error::RuntimeError(
+                                "AvatarContextMenuTarget argument must be a Player or nil".into(),
+                            ));
+                        };
+                        if ctx.borrow().nodes.live_parent(&player).is_none() {
+                            return Err(mlua::Error::RuntimeError(
+                                "AvatarContextMenuTarget Player must be in the game".into(),
+                            ));
+                        }
+                        with_starter_gui_state(lua, ctx, |state| {
+                            if state.avatar_context_menu_enabled || state.avatar_context_menu_target.is_some() {
+                                state.avatar_context_menu_target = Some(player);
+                            }
+                        });
+                    }
+                },
                 // The legacy chat cores. CoreScripts' ChatSelector registers all three
                 // on every client and NewChat forwards them to a legacy Lua chat
                 // window once one has connected (SetCore "CoreGuiChatConnections");
@@ -3797,19 +3830,11 @@ fn starter_gui_method(
                         }
                     }
                 }
-                "ChatMakeSystemMessage" => {
-                    let Value::Table(table) = value else {
-                        return Err(mlua::Error::RuntimeError(
-                            "SetCore ChatMakeSystemMessage expects a table".into(),
-                        ));
-                    };
-                    validate_bounded_table_string(
-                        table,
-                        "Text",
-                        MAX_NOTIFICATION_TEXT_BYTES,
-                        true,
-                    )?;
-                }
+                // CoreScripts check nothing here: ChatSelector's handler queues whatever it
+                // is given and NewChat's hands it to a legacy chat window's BindableEvent
+                // once one has connected (`DoConnectSetCore("ChatMakeSystemMessage")`). The
+                // chat window, a game script, is what reads Text, Color, Font, TextSize.
+                "ChatMakeSystemMessage" => {}
                 // CoreScripts register this for the legacy chat: its ChatScript hands over
                 // the BindableEvents and BindableFunctions that tie the chat window to the
                 // top bar, retries ten times, then raises "Error calling SetCore
@@ -3896,6 +3921,17 @@ fn starter_gui_method(
                 "AvatarContextMenuEnabled" => out.push_back(Value::Boolean(
                     with_starter_gui_state(lua, ctx, |state| state.avatar_context_menu_enabled),
                 )),
+                // The selected Player while the avatar context menu is open, else nil.
+                "AvatarContextMenuTarget" => {
+                    let target = with_starter_gui_state(lua, ctx, |state| {
+                        state.avatar_context_menu_target.clone()
+                    });
+                    let known = target.filter(|id| ctx.borrow().nodes.contains_key(id));
+                    out.push_back(match known {
+                        Some(id) => world::instance(lua, ctx, &id)?,
+                        None => Value::Nil,
+                    });
+                }
                 // The legacy chat cores (see SetCore): registered on every client, and
                 // nil while no legacy chat window has connected to answer them.
                 "ChatWindowPosition" | "ChatWindowSize" | "ChatBarDisabled" => {

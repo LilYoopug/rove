@@ -1032,6 +1032,95 @@ fn avatar_context_menu_is_switched_by_both_names_core_scripts_register() {
 }
 
 #[test]
+fn avatar_context_menu_target_is_registered_and_follows_the_menu() {
+    // CoreScripts/AvatarContextMenu registers GetCore and SetCore "AvatarContextMenuTarget"
+    // on every client: the read gives the Player the menu is open on, a Player written
+    // opens the menu on them (`OpenContextMenu`, which does nothing while the menu is not
+    // enabled) or moves an open menu to them, and nil closes it. Rove raised "has not
+    // been registered by the CoreScripts" for both.
+    let (lua, _ctx, sched) = setup();
+    run(
+        &lua,
+        &sched,
+        r#"
+        local sg = game:GetService("StarterGui")
+        local Players = game:GetService("Players")
+        local function target()
+            local got = table.pack(pcall(function() return sg:GetCore("AvatarContextMenuTarget") end))
+            assert(got[1], tostring(got[2]))
+            assert(got.n == 2, "GetCore gives one value")
+            return got[2]
+        end
+        local one, two = Instance.new("Player"), Instance.new("Player")
+        one.Parent, two.Parent = Players, Players
+        assert(target() == nil)
+
+        -- The menu is off by default: a Player written opens nothing.
+        assert(sg:GetCore("AvatarContextMenuEnabled") == false)
+        assert(select('#', sg:SetCore("AvatarContextMenuTarget", one)) == 0)
+        assert(target() == nil)
+
+        sg:SetCore("AvatarContextMenuEnabled", true)
+        sg:SetCore("AvatarContextMenuTarget", one)
+        assert(target() == one)
+        sg:SetCore("AvatarContextMenuTarget", two)
+        assert(target() == two)
+        -- An open menu still moves after the menu is switched off; nil closes it.
+        sg:SetCore("AvatarContextMenuEnabled", false)
+        sg:SetCore("AvatarContextMenuTarget", one)
+        assert(target() == one)
+        sg:SetCore("AvatarContextMenuTarget", nil)
+        assert(target() == nil)
+        sg:SetCore("AvatarContextMenuTarget", two)
+        assert(target() == nil)
+
+        -- The CoreScript's own two errors.
+        sg:SetCore("AvatarContextMenuEnabled", true)
+        for _, bad in { 5, "name", true, workspace, {} } do
+            local ok, msg = pcall(function() sg:SetCore("AvatarContextMenuTarget", bad) end)
+            assert(not ok and tostring(msg):find("AvatarContextMenuTarget argument must be a Player or nil", 1, true), tostring(msg))
+        end
+        local gone = Instance.new("Player")
+        local ok, msg = pcall(function() sg:SetCore("AvatarContextMenuTarget", gone) end)
+        assert(not ok and tostring(msg):find("AvatarContextMenuTarget Player must be in the game", 1, true), tostring(msg))
+        assert(target() == nil)
+    "#,
+    );
+}
+
+#[test]
+fn chat_starts_active_and_a_system_message_of_any_value_is_taken() {
+    // CoreScripts' ChatSelector answers GetCore("ChatActive") with its visibility, which
+    // starts as `not VRService.VREnabled`, and NewChat keeps `Visible = true`: the chat
+    // window is open when a desktop client starts. Rove answered false.
+    // SetCore("ChatMakeSystemMessage") checks nothing in the CoreScripts (ChatSelector
+    // queues the value, NewChat hands it to a legacy chat window): Rove raised
+    // "SetCore ChatMakeSystemMessage expects a table" for anything but a table with Text.
+    let (lua, _ctx, sched) = setup();
+    run(
+        &lua,
+        &sched,
+        r#"
+        local sg = game:GetService("StarterGui")
+        assert(game:GetService("VRService").VREnabled == false)
+        assert(sg:GetCore("ChatActive") == true)
+        sg:SetCore("ChatActive", false)
+        assert(sg:GetCore("ChatActive") == false)
+        sg:SetCore("ChatActive", true)
+        assert(sg:GetCore("ChatActive") == true)
+
+        for _, value in { "text", 5, true, false, {}, { Text = 5 }, { Color = Color3.new(1, 0, 0) }, workspace,
+            { Text = "Welcome", Color = Color3.new(1, 1, 0), Font = Enum.Font.SourceSansBold, TextSize = 18 } } do
+            local got = table.pack(pcall(function() return sg:SetCore("ChatMakeSystemMessage", value) end))
+            assert(got[1], typeof(value) .. ": " .. tostring(got[2]))
+            assert(got.n == 1, "SetCore gives nothing back")
+        end
+        assert(pcall(function() sg:SetCore("ChatMakeSystemMessage", nil) end))
+    "#,
+    );
+}
+
+#[test]
 fn children_named_like_undeclared_signals_are_found_and_require_rejects_non_instances() {
     // Pet Simulator 99 keeps a ModuleScript named "RenderStepped" and requires
     // folder.RenderStepped: on Roblox a class without that event finds the child.

@@ -1455,14 +1455,17 @@ fn starter_gui_tracks_core_gui_enabled_all_and_setcore_getcore_contracts() {
         -- SetCore / GetCore defaults and updates
         assert(sg:GetCore("TopbarEnabled") == true)
         assert(sg:GetCore("DevConsoleVisible") == false)
-        assert(sg:GetCore("ChatActive") == false)
+        -- the chat window starts open on a desktop client (CoreScripts' ChatSelector)
+        assert(sg:GetCore("ChatActive") == true)
         assert(sg:GetCore("ResetButtonCallback") == true)
 
         sg:SetCore("TopbarEnabled", false)
         sg:SetCore("DevConsoleVisible", true)
-        sg:SetCore("ChatActive", true)
+        sg:SetCore("ChatActive", false)
         assert(sg:GetCore("TopbarEnabled") == false)
         assert(sg:GetCore("DevConsoleVisible") == true)
+        assert(sg:GetCore("ChatActive") == false)
+        sg:SetCore("ChatActive", true)
         assert(sg:GetCore("ChatActive") == true)
 
         -- ResetButtonCallback accepts false, a live BindableEvent, and true
