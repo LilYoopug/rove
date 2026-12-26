@@ -221,8 +221,13 @@ end
 const BODIES = {
   keys: String.raw`
 local codes = {}
-for i, n in ipairs(ARGS.keys) do codes[i] = keycode(n) end
-if ARGS.mode ~= "up" then
+if ARGS.mode == "all" then
+  -- every key the client sees as down, whoever pressed it
+  for _, k in ipairs(UIS:GetKeysPressed()) do codes[#codes + 1] = k.KeyCode end
+else
+  for i, n in ipairs(ARGS.keys) do codes[i] = keycode(n) end
+end
+if ARGS.mode == "tap" or ARGS.mode == "down" then
   for _, c in ipairs(codes) do VIM:SendKeyEvent(true, c, false, game) end
 end
 if ARGS.mode == "tap" then
@@ -231,7 +236,7 @@ end
 if ARGS.mode ~= "down" then
   for i = #codes, 1, -1 do VIM:SendKeyEvent(false, codes[i], false, game) end
 end
-return done({ keys = names(codes), mode = ARGS.mode, hold = ARGS.hold })
+return done({ keys = names(codes), mode = ARGS.mode == "all" and "up" or ARGS.mode, hold = ARGS.hold })
 `,
   move: String.raw`
 local _, hum, root = body()
@@ -345,9 +350,12 @@ local reachedAt = flat(root.Position, goal)
 settle()
 local p = root.Position
 local d = flat(p, goal)
--- Judged where it stays: a server that simulates the character itself can move it back.
+-- Judged where it stays: a server that simulates the character itself can move it back,
+-- after it got there, or on the way (it got over 2 studs closer, then lost more than half of that).
 local kept = d <= math.max(ARGS.within, reachedAt + 1)
-return done({ arrived = arrived and kept, pulled_back = arrived and not kept, goal = v3(goal), from = v3(from), position = v3(p), distance = d, closest = math.min(closest, d), seconds = seconds, jumps = jumps })
+local gained = flat(from, goal) - closest
+local undone = not arrived and gained > 2 and d - closest > gained * 0.5
+return done({ arrived = arrived and kept, pulled_back = (arrived and not kept) or undone, goal = v3(goal), from = v3(from), position = v3(p), distance = d, closest = math.min(closest, d), seconds = seconds, jumps = jumps })
 `,
   character: String.raw`
 local deadline = os.clock() + ARGS.timeout

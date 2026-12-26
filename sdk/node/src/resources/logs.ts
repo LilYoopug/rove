@@ -2,32 +2,32 @@ import { ConnectionError, RateLimitError, ServerError, TimeoutError, ValidationE
 import type { HttpClient, RequestOptions } from "../http.js";
 import { sleep } from "../http.js";
 import type { LogLevel, LogLine, LogPage, LogSearchPage } from "../types.js";
-import { isClientId } from "../validate.js";
+import { isClientId, utf8Length } from "../validate.js";
 
 export interface ListLogsOptions extends RequestOptions {
   /** One client (default: every client of the session). An unknown id gives no lines, not a 404. */
-  client?: number;
+  client?: number | undefined;
   /** Lines after this seq (default 0). */
-  after?: number;
+  after?: number | undefined;
   /** 1-1000 (default 200). */
-  limit?: number;
+  limit?: number | undefined;
 }
 
 export interface SearchLogsOptions extends RequestOptions {
-  client?: number;
+  client?: number | undefined;
   /** Only hits older than this seq (to page back: the lowest seq of the last page). */
-  before?: number;
+  before?: number | undefined;
   /** The server returns at most 200 hits whatever this says. */
-  limit?: number;
+  limit?: number | undefined;
 }
 
 export interface IterateLogsOptions extends RequestOptions {
-  client?: number;
-  after?: number;
+  client?: number | undefined;
+  after?: number | undefined;
   /** Lines per request, 1-1000 (default 1000). */
-  pageSize?: number;
+  pageSize?: number | undefined;
   /** Only these levels (filtered here). */
-  levels?: readonly LogLevel[];
+  levels?: readonly LogLevel[] | undefined;
 }
 
 export interface FollowLogsOptions extends IterateLogsOptions {
@@ -35,14 +35,14 @@ export interface FollowLogsOptions extends IterateLogsOptions {
    * Where to start: lines after this seq. Leave it out to start at the end
    * of what is there now (after giving the last `tail` lines).
    */
-  after?: number;
+  after?: number | undefined;
   /** With no `after`: how many of the latest lines to give first (default 0). */
-  tail?: number;
+  tail?: number | undefined;
   /** ms between polls once caught up (default 1000). */
-  interval?: number;
+  interval?: number | undefined;
 }
 
-function checkQuery(o: { client?: number; after?: number; limit?: number; before?: number }) {
+function checkQuery(o: { client?: number | undefined; after?: number | undefined; limit?: number | undefined; before?: number | undefined }) {
   if (o.client !== undefined && !isClientId(o.client)) throw new ValidationError("A client id is a number, like 3", "client");
   if (o.after !== undefined && (!Number.isSafeInteger(o.after) || o.after < 0)) throw new ValidationError("after is a line's seq number", "after");
   if (o.before !== undefined && (!Number.isSafeInteger(o.before) || o.before < 0)) throw new ValidationError("before is a line's seq number", "before");
@@ -71,13 +71,14 @@ export class LogsResource {
   }
 
   /**
-   * Searches the full history (plain text, any case, up to 500 characters),
+   * Searches the full history (plain text, any case, up to 500 bytes of UTF-8),
    * newest first, at most 200 hits. For older hits, search again with
    * `before` = the lowest seq returned; stop on an empty page.
    */
   async search(query: string, options: SearchLogsOptions = {}): Promise<LogSearchPage> {
     if (typeof query !== "string" || query === "") throw new ValidationError("Say what to search for", "query");
-    if ([...query].length > 500) throw new ValidationError("Searches are limited to 500 characters", "query");
+    // The server counts bytes of UTF-8: "é" is two.
+    if (utf8Length(query) > 500) throw new ValidationError("Searches are limited to 500 characters (UTF-8 bytes)", "query");
     checkQuery(options);
     const { client, before, limit, ...req } = options;
     const r = await this.http.request<LogSearchPage>({ ...req, method: "GET", path: "/logs", query: { q: query, client, before, limit } });
@@ -85,7 +86,7 @@ export class LogsResource {
   }
 
   /** Every search hit, newest first, paging back with `before` until none are left. */
-  async *searchAll(query: string, options: Omit<SearchLogsOptions, "before"> & { max?: number } = {}): AsyncIterableIterator<LogLine> {
+  async *searchAll(query: string, options: Omit<SearchLogsOptions, "before"> & { max?: number | undefined } = {}): AsyncIterableIterator<LogLine> {
     let before: number | undefined;
     let n = 0;
     const max = options.max ?? Infinity;
@@ -117,7 +118,7 @@ export class LogsResource {
   }
 
   /** The seq to follow from: the last line there now (0 when there are none). */
-  async latestSeq(options: { client?: number } & RequestOptions = {}): Promise<number> {
+  async latestSeq(options: { client?: number | undefined } & RequestOptions = {}): Promise<number> {
     let after = 0;
     for (;;) {
       const page = await this.list({ ...options, after, limit: 1000 });

@@ -9,6 +9,7 @@ import {
   PayloadTooLargeError,
   Rove,
   RoveError,
+  TimeoutError,
   ValidationError,
   WebhookVerificationError,
   signWebhook,
@@ -126,5 +127,61 @@ describe("webhook bodies must be raw", () => {
     assert.ok(e instanceof ValidationError);
     assert.equal(e.field, "secret");
     assert.equal(mock.requests.length, 0);
+  });
+});
+
+describe("a mangled API key is refused without being quoted", () => {
+  test("line breaks, spaces and non-ASCII characters: invalid_api_key, and the message holds no part of the key", () => {
+    const secret = "S3cr3tPartThatMustNeverShow0123456789abcdef";
+    for (const bad of [`rove_0123456789ab_${secret.slice(0, 20)}\n${secret.slice(20)}`, `rove_0123456789ab_${secret} x`, `rove_0123456789ab_${secret}​`, `rove_0123456789ab_“${secret}”`]) {
+      const e = (() => {
+        try {
+          new Rove({ apiKey: bad, baseUrl: "http://127.0.0.1:9" });
+        } catch (x) {
+          return x;
+        }
+      })();
+      assert.ok(e instanceof RoveError, String(e));
+      assert.equal(e.code, "invalid_api_key");
+      const shown = inspect(e, { depth: Infinity, showHidden: true }) + JSON.stringify(e);
+      assert.ok(!shown.includes(secret.slice(0, 12)) && !shown.includes(secret.slice(-12)), shown);
+    }
+    // Surrounding whitespace (a newline from a file) is trimmed, not refused.
+    assert.equal(new Rove({ apiKey: ` ${KEY}\n`, baseUrl: "http://127.0.0.1:9" }).http.apiKey(), KEY);
+  });
+});
+
+describe("timers past what setTimeout takes", () => {
+  test("timeout: Infinity or 30 days means no timeout, not one that fires after 1 ms", async () => {
+    mock.route("GET", "/api/v1/status", async () => {
+      await new Promise((r) => setTimeout(r, 60));
+      return { status: 200, body: { key: {}, user: {}, session: { linked: true, active: true }, server: {} } };
+    });
+    const warnings = [];
+    const onWarning = (w) => warnings.push(w.name);
+    process.on("warning", onWarning);
+    try {
+      for (const timeout of [Infinity, 30 * 86_400_000, 0]) {
+        const s = await rove({ timeout }).status();
+        assert.equal(s.session.active, true, `timeout ${timeout}`);
+      }
+      await new Promise((r) => setImmediate(r));
+      assert.ok(!warnings.includes("TimeoutOverflowWarning"), warnings.join(","));
+    } finally {
+      process.off("warning", onWarning);
+    }
+  });
+
+  test("keepAlive 0 or Infinity sends no pings (instead of one every millisecond); stream.waitFor times out with TimeoutError", async () => {
+    for (const keepAlive of [0, Infinity]) {
+      const s = rove().events.connect({ webSocket: "builtin", keepAlive, pongTimeout: Infinity, connectTimeout: Infinity });
+      await s.ready;
+      await new Promise((r) => setTimeout(r, 150));
+      const conn = mock.ws.connections.at(-1);
+      assert.equal(conn.received.length, 0, `keepAlive ${keepAlive}: sent ${conn.received.length} messages`);
+      const e = await s.waitFor(() => false, { timeout: 30 }).catch((x) => x);
+      assert.ok(e instanceof TimeoutError && e.code === "timeout", String(e));
+      await s.close();
+    }
   });
 });

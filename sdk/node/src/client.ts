@@ -13,21 +13,21 @@ import { DEFAULT_BASE_URL } from "./version.js";
 
 export interface RoveOptions {
   /** Your API key (`rove_...`). Default: the `ROVE_API_KEY` environment variable, then `ROVE_KEY`. */
-  apiKey?: string;
+  apiKey?: string | undefined;
   /** Default: `ROVE_API_URL`, then `ROVE_BASE_URL`, then https://api.rove.wtf/api/v1. A bare origin gets `/api/v1` added. */
-  baseUrl?: string;
+  baseUrl?: string | undefined;
   /** ms to wait for each HTTP answer (default 30000). Waiting calls (`execute`) allow for their own wait on top. */
-  timeout?: number;
+  timeout?: number | undefined;
   /** Retries after a 429, a connection that failed, or a 5xx/timeout on a request that is safe to repeat (default 2). */
-  maxRetries?: number;
+  maxRetries?: number | undefined;
   /** Longest Retry-After this SDK waits out by itself, ms (default 60000); longer ones throw {@link RateLimitError} at once. */
-  maxRetryDelay?: number;
+  maxRetryDelay?: number | undefined;
   /** Added after `rove-sdk-node/1.0.0 (...)` in the User-Agent, e.g. `"my-bot/2.1"`. */
-  userAgent?: string;
+  userAgent?: string | undefined;
   /** A fetch to use instead of the global one. */
-  fetch?: FetchLike;
+  fetch?: FetchLike | undefined;
   /** Default WebSocket for event streams (see {@link EventStreamOptions.webSocket}). */
-  webSocket?: WebSocketOption;
+  webSocket?: WebSocketOption | undefined;
 }
 
 function env(name: string): string | undefined {
@@ -83,6 +83,15 @@ export class Rove {
     const apiKey = (options.apiKey ?? env("ROVE_API_KEY") ?? env("ROVE_KEY"))?.trim();
     if (!apiKey) {
       throw new RoveError("No API key: pass new Rove({ apiKey }) or set ROVE_API_KEY (make one on play.rove.wtf: Settings, API keys)", { code: "missing_api_key" });
+    }
+    // A key is visible ASCII. Anything else (a line break, a space, a curly quote or a
+    // zero-width character picked up when copying it) can't go in a header, and fetch's
+    // error for that would quote the whole header, key and all, into the error message.
+    if (!/^[\x21-\x7e]+$/.test(apiKey)) {
+      throw new RoveError(
+        "The API key has a character no Rove API key has (a space, a line break, or a non-ASCII character picked up when copying it): copy it again from play.rove.wtf (Settings, API keys)",
+        { code: "invalid_api_key" },
+      );
     }
     const fetchImpl = options.fetch ?? ((globalThis as any).fetch as FetchLike | undefined);
     if (typeof fetchImpl !== "function") throw new RoveError("This runtime has no fetch; pass { fetch }", { code: "invalid_request" });

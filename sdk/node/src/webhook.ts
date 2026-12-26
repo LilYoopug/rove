@@ -27,9 +27,9 @@ export interface VerifyWebhookOptions {
   /** The webhook's secret (`whsec_...` when Rove made it). */
   secret: string;
   /** Seconds the timestamp may differ from now (default 300). `Infinity` turns the check off. */
-  tolerance?: number;
+  tolerance?: number | undefined;
   /** The current time in ms (default `Date.now()`), for tests. */
-  now?: number;
+  now?: number | undefined;
 }
 
 /** Header names Rove sends with every delivery. */
@@ -76,7 +76,7 @@ export function webhookSignature(secret: string, timestamp: string | number, bod
 export function signWebhook(
   secret: string,
   body: RawBody,
-  options: { timestamp?: number; event?: string; delivery?: string } = {},
+  options: { timestamp?: number | undefined; event?: string | undefined; delivery?: string | undefined } = {},
 ): Record<string, string> {
   const timestamp = String(options.timestamp ?? Math.floor(Date.now() / 1000));
   const out: Record<string, string> = {

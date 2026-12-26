@@ -10,7 +10,7 @@ import { request as httpRequest, type IncomingMessage } from "node:http";
 import { request as httpsRequest } from "node:https";
 import type { Socket } from "node:net";
 import { ConnectionError, TimeoutError, errorFromResponse } from "../errors.js";
-import { abortReason, parseRetryAfter } from "../http.js";
+import { abortReason, parseRetryAfter, timeoutMs } from "../http.js";
 import type { WsConnectOptions, WsConnection, WsHandlers } from "./types.js";
 
 const GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -58,10 +58,11 @@ export function connectBuiltin(opts: WsConnectOptions): Promise<WsConnection> {
       },
       ...(secure ? { servername: host } : {}),
     });
-    const timer = setTimeout(() => {
-      settle(() => reject(new TimeoutError(`The WebSocket handshake with ${shown} took over ${opts.timeout} ms`, { code: "timeout", method: "GET", url: shown })));
+    const limit = timeoutMs(opts.timeout);
+    const timer = limit === undefined ? undefined : setTimeout(() => {
+      settle(() => reject(new TimeoutError(`The WebSocket handshake with ${shown} took over ${limit} ms`, { code: "timeout", method: "GET", url: shown })));
       req.destroy();
-    }, opts.timeout);
+    }, limit);
     const onAbort = () => {
       settle(() => reject(abortReason(opts.signal!)));
       req.destroy();

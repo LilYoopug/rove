@@ -6,27 +6,27 @@ import { clientSelector, scriptSource, type ClientSelector } from "../validate.j
 
 export interface ExecuteOptions extends RequestOptions {
   /** `"all"` (default: every client still running, ready or not yet), one id, or a list of ids. */
-  clients?: ClientSelector;
+  clients?: ClientSelector | undefined;
   /**
    * Wait for the run to finish (default true): the server holds the request
    * up to 60 s, then this SDK polls `GET /jobs/:id` until `timeout`. With
    * `false` the job comes back at once, usually `running`.
    */
-  wait?: boolean;
+  wait?: boolean | undefined;
   /** ms to wait in all (default 30000). A job still running then throws {@link JobTimeoutError} (its `job` holds the state so far). */
-  timeout?: number;
+  timeout?: number | undefined;
   /** Throw {@link ExecutionError} when any client's run isn't `ok` (default false: read each `status`). */
-  throwOnError?: boolean;
+  throwOnError?: boolean | undefined;
   /** ms between polls after the server's own wait (default: 250, growing to 2000). */
-  pollInterval?: number;
+  pollInterval?: number | undefined;
 }
 
 export interface WaitJobOptions {
   /** ms (default 60000). */
-  timeout?: number;
+  timeout?: number | undefined;
   /** ms between polls (default: 250, growing to 2000). */
-  pollInterval?: number;
-  signal?: AbortSignal;
+  pollInterval?: number | undefined;
+  signal?: AbortSignal | undefined;
 }
 
 /** @internal */

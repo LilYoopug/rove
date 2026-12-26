@@ -8,11 +8,11 @@ import { clientId, clientSelector, launchBody, type ClientSelector, type LaunchP
 
 export interface LaunchAndWaitOptions extends RequestOptions {
   /** ms to wait for every new client to be ready (default 180000). */
-  timeout?: number;
+  timeout?: number | undefined;
   /** ms between checks (default 1000). */
-  interval?: number;
+  interval?: number | undefined;
   /** Throw {@link ClientEndedError} when a new client fails or ends instead of getting ready (default true; false gives back those that got ready). */
-  throwOnFailure?: boolean;
+  throwOnFailure?: boolean | undefined;
 }
 
 /** Joining a private server through Rove's MCP `join_game` tool (the REST launch takes no private-server links). */
@@ -20,10 +20,10 @@ export interface PrivateServerParams {
   /** The private server link (`https://www.roblox.com/share?code=...&type=Server` or a `privateServerLinkCode` link), at most 400 characters. */
   link: string;
   /** Accounts by label, Roblox user id or Rove account id (default: your first signed-in account). Labels and user ids need the `accounts` scope to look up. */
-  accounts?: ReadonlyArray<string | number>;
-  serverMode?: "any" | "same" | "spread";
+  accounts?: ReadonlyArray<string | number> | undefined;
+  serverMode?: "any" | "same" | "spread" | undefined;
   /** A game name for labels. */
-  gameName?: string;
+  gameName?: string | undefined;
 }
 
 export interface PrivateServerLaunch {
@@ -180,7 +180,7 @@ export class ClientsResource {
    * list, ended) with your saved launch options. Refused (422) for
    * sandboxes and private-server clients.
    */
-  async rejoin(id: number, params: { sameServer?: boolean } = {}, options: RequestOptions = {}): Promise<RejoinResult> {
+  async rejoin(id: number, params: { sameServer?: boolean | undefined } = {}, options: RequestOptions = {}): Promise<RejoinResult> {
     const body: Record<string, unknown> = {};
     if (params.sameServer !== undefined) {
       if (typeof params.sameServer !== "boolean") throw new ValidationError("sameServer is true or false", "sameServer");

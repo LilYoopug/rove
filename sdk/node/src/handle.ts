@@ -15,10 +15,10 @@ export type Target = readonly [number, number, number] | { x: number; y: number;
 /** Options for waiting on a client. */
 export interface WaitOptions {
   /** ms (default 120000). */
-  timeout?: number;
+  timeout?: number | undefined;
   /** ms between checks (default 1000). */
-  interval?: number;
-  signal?: AbortSignal;
+  interval?: number | undefined;
+  signal?: AbortSignal | undefined;
 }
 
 export interface KeyResult {
@@ -67,7 +67,11 @@ export interface JumpResult {
 export interface WalkResult {
   /** It got within `within` studs (on the ground) and stayed there through `settle`. */
   arrived: boolean;
-  /** It got there on the client, but the server moved it back (see {@link MoveResult.pulled_back}). */
+  /**
+   * The server moved the character back (see {@link MoveResult.pulled_back}):
+   * after it got there, or on the way (it got over 2 studs closer, then lost
+   * more than half of that).
+   */
   pulled_back: boolean;
   goal: [number, number, number];
   from: [number, number, number];
@@ -138,53 +142,53 @@ export interface ClickResult {
 
 export interface KeyOptions extends RequestOptions {
   /** ms to hold the key(s) down (default: one frame). */
-  hold?: number;
+  hold?: number | undefined;
 }
 
 export interface JumpOptions extends RequestOptions {
   /** `"key"` (default): press Space, as a player does. `"humanoid"`: set Humanoid.Jump. */
-  via?: "key" | "humanoid";
+  via?: "key" | "humanoid" | undefined;
   /** ms to hold Space (default 100: shorter presses sometimes go unseen, longer ones can jump again on landing). */
-  hold?: number;
+  hold?: number | undefined;
   /** Wait until it lands to say what happened (default true). */
-  wait?: boolean;
+  wait?: boolean | undefined;
 }
 
 export interface MoveOptions extends RequestOptions {
   /** ms to wait after walking before reading where the character stays (default 750; 0: one frame). A server that didn't take the walk moves it back within about 0.3 s. */
-  settle?: number;
+  settle?: number | undefined;
 }
 
 export interface WalkOptions extends MoveOptions {
   /** ms to keep trying (default 15000). */
-  timeout?: number;
+  timeout?: number | undefined;
   /** Arrived when this close on the ground, studs (default 2.5). */
-  within?: number;
+  within?: number | undefined;
   /** Jump when no progress for a second (default true). */
-  jump?: boolean;
+  jump?: boolean | undefined;
 }
 
 export interface FaceOptions extends RequestOptions {
   /** Also swing the camera behind the character, so W walks that way (default true). */
-  camera?: boolean;
+  camera?: boolean | undefined;
 }
 
 export interface ClickOptions extends RequestOptions {
   /** `"left"` (default), `"right"` or `"middle"`. */
-  button?: "left" | "right" | "middle";
+  button?: "left" | "right" | "middle" | undefined;
   /** ms between press and release (default: one frame). */
-  hold?: number;
+  hold?: number | undefined;
   /** Also activate the GUI button under the point (default true). Rove's engine doesn't send VirtualInputManager clicks to GUI buttons, so the SDK fires the button's signals itself. */
-  gui?: boolean;
+  gui?: boolean | undefined;
 }
 
 export interface ClickGuiOptions extends RequestOptions {
   /** ms to wait for the object to appear (default 5000). */
-  timeout?: number;
+  timeout?: number | undefined;
   /** Click even if it is hidden or not interactable (default false). */
-  force?: boolean;
+  force?: boolean | undefined;
   /** ms between press and release (default: one frame). */
-  hold?: number;
+  hold?: number | undefined;
 }
 
 function point(t: Target): unknown {
@@ -214,8 +218,6 @@ function ms(v: number | undefined, dflt: number, name: string): number {
  * bursts-of-10 run limit).
  */
 export class ClientHandle {
-  private readonly held = new Set<string>();
-
   constructor(
     private readonly rove: Rove,
     readonly id: number,
@@ -234,7 +236,7 @@ export class ClientHandle {
   }
 
   /** Leaves and joins again (a new client id; this one stays in the list, ended). */
-  rejoin(params?: { sameServer?: boolean }, options?: RequestOptions): Promise<RejoinResult> {
+  rejoin(params?: { sameServer?: boolean | undefined }, options?: RequestOptions): Promise<RejoinResult> {
     return this.rove.clients.rejoin(this.id, params, options);
   }
 
@@ -298,7 +300,7 @@ export class ClientHandle {
    * Waits until the LocalPlayer's character is there and alive (a client is
    * `ready` before its character has loaded), and describes it.
    */
-  async waitForCharacter(options: RequestOptions & { timeout?: number } = {}): Promise<CharacterInfo> {
+  async waitForCharacter(options: RequestOptions & { timeout?: number | undefined } = {}): Promise<CharacterInfo> {
     const timeout = ms(options.timeout, 20_000, "timeout");
     return this.helper<CharacterInfo>("character", { timeout: timeout / 1000 }, "wait for the character", timeout + 15_000, options);
   }
@@ -310,26 +312,26 @@ export class ClientHandle {
     return this.helper<KeyResult>("keys", { keys, mode: "tap", hold: hold / 1000 }, `press ${keys.join("+")}`, hold + 15_000, options);
   }
 
-  /** Presses a key and keeps it down (until {@link releaseKey}). Held keys stay down between runs. */
+  /** Presses a key and keeps it down (until {@link releaseKey} or {@link releaseAllKeys}). Held keys stay down between runs. */
   async holdKey(key: string | readonly string[], options: RequestOptions = {}): Promise<KeyResult> {
     const keys = (Array.isArray(key) ? key : [key]).map(keyName);
-    const r = await this.helper<KeyResult>("keys", { keys, mode: "down", hold: 0 }, `hold ${keys.join("+")}`, 15_000, options);
-    for (const k of keys) this.held.add(k);
-    return r;
+    return this.helper<KeyResult>("keys", { keys, mode: "down", hold: 0 }, `hold ${keys.join("+")}`, 15_000, options);
   }
 
   /** Lets go of a key held with {@link holdKey}. */
   async releaseKey(key: string | readonly string[], options: RequestOptions = {}): Promise<KeyResult> {
     const keys = (Array.isArray(key) ? key : [key]).map(keyName);
-    const r = await this.helper<KeyResult>("keys", { keys, mode: "up", hold: 0 }, `release ${keys.join("+")}`, 15_000, options);
-    for (const k of keys) this.held.delete(k);
-    return r;
+    return this.helper<KeyResult>("keys", { keys, mode: "up", hold: 0 }, `release ${keys.join("+")}`, 15_000, options);
   }
 
-  /** Lets go of every key this handle is holding. */
-  async releaseAllKeys(options: RequestOptions = {}): Promise<KeyResult | undefined> {
-    if (this.held.size === 0) return undefined;
-    return this.releaseKey([...this.held], options);
+  /**
+   * Lets go of every key the client's UserInputService sees as down,
+   * whichever handle or program held it (`rove.client(id)` makes a new
+   * handle each time, so a handle can't know what others hold). `keys` lists
+   * the keys released (`[]` when none was down).
+   */
+  async releaseAllKeys(options: RequestOptions = {}): Promise<KeyResult> {
+    return this.helper<KeyResult>("keys", { keys: [], mode: "all", hold: 0 }, "release every key", 15_000, options);
   }
 
   /**

@@ -117,10 +117,13 @@ describe("helpers on a client handle", () => {
     assert.deepEqual(argsOf(sent[1].source).keys, ["LeftShift", "W"]);
     await bot.holdKey("w");
     assert.equal(argsOf(sent[2].source).mode, "down");
-    await bot.releaseAllKeys();
-    assert.deepEqual(argsOf(sent[3].source), { keys: ["W"], mode: "up", hold: 0 });
-    assert.equal(await bot.releaseAllKeys(), undefined, "nothing left held");
-    assert.equal(sent.length, 4);
+    // releaseAllKeys asks the client which keys are down, so it also lets go of keys another handle held.
+    await rove().client(3).releaseAllKeys();
+    assert.deepEqual(argsOf(sent[3].source), { keys: [], mode: "all", hold: 0 });
+    assert.match(sent[3].source, /UIS:GetKeysPressed\(\)/);
+    await bot.releaseKey("w");
+    assert.deepEqual(argsOf(sent[4].source), { keys: ["W"], mode: "up", hold: 0 });
+    assert.equal(sent.length, 5);
   });
 
   test("move maps directions to WASD and holds them for the duration", async () => {

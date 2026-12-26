@@ -302,6 +302,9 @@ describe("logs", () => {
     assert.equal(new Set(all).size, 225);
     assert.equal(mock.last("GET", "/api/v1/logs").query.before !== undefined, true);
     await assert.rejects(rove().logs.search("x".repeat(501)), /500 characters/);
+    // The server counts UTF-8 bytes: 251 "é" are 502.
+    await assert.rejects(rove().logs.search("é".repeat(251)), (e) => e instanceof ValidationError && e.field === "query");
+    await rove().logs.search("é".repeat(250));
   });
 
   test("iterate pages with after = next until more is false", async () => {

@@ -19,8 +19,9 @@ import {
   RateLimitError,
   RoveError,
   ConnectionError,
+  TimeoutError,
 } from "./errors.js";
-import { abortReason, backoff, sleep } from "./http.js";
+import { abortReason, backoff, sleep, timeoutMs } from "./http.js";
 import type {
   Client,
   ClientChange,
@@ -45,46 +46,46 @@ export type WebSocketOption = "auto" | "builtin" | "global" | WebSocketConstruct
 
 export interface ReconnectOptions {
   /** Attempts in a row before giving up (default: no limit). */
-  maxAttempts?: number;
+  maxAttempts?: number | undefined;
   /** First delay, ms (default 500); it doubles up to `maxDelay`, with jitter. */
-  initialDelay?: number;
+  initialDelay?: number | undefined;
   /** Longest delay, ms (default 30000). */
-  maxDelay?: number;
+  maxDelay?: number | undefined;
   /**
    * Keep trying while no Rove session is linked to the key's Discord account
    * (409 not_linked: someone has to open play.rove.wtf). Default true; false
    * makes that refusal end the stream with a {@link NotLinkedError}.
    */
-  whenNotLinked?: boolean;
+  whenNotLinked?: boolean | undefined;
 }
 
 export interface EventStreamOptions {
   /** Only these kinds (default all four). `hello`, `session`, `gap`, `pong` and `closing` always come. */
-  kinds?: readonly EventKind[];
+  kinds?: readonly EventKind[] | undefined;
   /** Only these clients (also filters `job` events: sent if any of the job's clients matches). */
-  clients?: readonly number[];
+  clients?: readonly number[] | undefined;
   /** Reconnect after drops and refusals that can pass (default true). */
-  reconnect?: boolean | ReconnectOptions;
+  reconnect?: boolean | ReconnectOptions | undefined;
   /**
-   * Send `{"type":"ping"}` this often, ms (default 30000; false: never). It
-   * keeps the Rove session in use and finds dead connections: when nothing
-   * comes back within `pongTimeout`, the stream reconnects.
+   * Send `{"type":"ping"}` this often, ms (default 30000; `false` or `0`:
+   * never). It keeps the Rove session in use and finds dead connections:
+   * when nothing comes back within `pongTimeout`, the stream reconnects.
    */
-  keepAlive?: number | false;
-  /** ms to wait for an answer to a keepalive ping (default 15000). */
-  pongTimeout?: number;
+  keepAlive?: number | false | undefined;
+  /** ms to wait for an answer to a keepalive ping (default 15000; `0` or `Infinity`: wait as long as it takes). */
+  pongTimeout?: number | undefined;
   /** After a reconnect, emit the client changes and output lines missed meanwhile (default true). */
-  resume?: boolean;
+  resume?: boolean | undefined;
   /** Events an async iterator keeps while its loop is busy; the oldest are dropped past it and a `gap` event with `dropped` says so (default 10000). */
-  bufferSize?: number;
-  /** Handshake timeout, ms (default 15000). */
-  connectTimeout?: number;
+  bufferSize?: number | undefined;
+  /** Handshake timeout, ms (default 15000; `0` or `Infinity`: none). */
+  connectTimeout?: number | undefined;
   /** Default `"auto"`. */
-  webSocket?: WebSocketOption;
+  webSocket?: WebSocketOption | undefined;
   /** Send the key in the Authorization header (default) or as `?token=` (for WebSockets that can't set headers). */
-  auth?: "header" | "query";
+  auth?: "header" | "query" | undefined;
   /** Closes the stream when aborted. */
-  signal?: AbortSignal;
+  signal?: AbortSignal | undefined;
 }
 
 export interface StreamOpenInfo {
@@ -255,7 +256,9 @@ export class EventStream implements AsyncIterable<RoveEvent> {
       whenNotLinked: true,
       ...(r === true ? {} : r),
     };
-    this.keepAlive = options.keepAlive === false ? undefined : options.keepAlive ?? 30_000;
+    // 0, Infinity and the like mean "never" (a timer would otherwise fire every millisecond).
+    const keepAlive = options.keepAlive ?? 30_000;
+    this.keepAlive = keepAlive === false ? undefined : timeoutMs(keepAlive);
     this.ready = new Promise<HelloEvent>((res, rej) => {
       this.readyResolve = res;
       this.readyReject = rej;
@@ -305,8 +308,8 @@ export class EventStream implements AsyncIterable<RoveEvent> {
     this.conn?.send('{"type":"ping"}');
   }
 
-  /** Resolves with the next event that matches (rejects on timeout or when the stream ends first). */
-  waitFor<E extends RoveEvent = RoveEvent>(match: (e: RoveEvent) => boolean, options: { timeout?: number; signal?: AbortSignal } = {}): Promise<E> {
+  /** Resolves with the next event that matches; rejects with {@link TimeoutError} after `timeout` ms (default: no limit), or with the stream's error when it ends first. */
+  waitFor<E extends RoveEvent = RoveEvent>(match: (e: RoveEvent) => boolean, options: { timeout?: number | undefined; signal?: AbortSignal | undefined } = {}): Promise<E> {
     return new Promise<E>((resolve, reject) => {
       const done = (fn: () => void) => {
         this.off("event", onEvent);
@@ -326,8 +329,9 @@ export class EventStream implements AsyncIterable<RoveEvent> {
       };
       const onClose = (i: StreamCloseInfo) => done(() => reject(i.error ?? new ConnectionError("The event stream closed", { code: "stream_closed" })));
       const onAbort = () => done(() => reject(abortReason(options.signal!)));
-      const timer = options.timeout !== undefined
-        ? setTimeout(() => done(() => reject(new RoveError(`No matching event within ${options.timeout} ms`, { code: "timeout" }))), options.timeout)
+      const limit = timeoutMs(options.timeout);
+      const timer = limit !== undefined
+        ? setTimeout(() => done(() => reject(new TimeoutError(`No matching event within ${limit} ms`, { code: "timeout" }))), limit)
         : undefined;
       if (this.isClosed) return onClose({ code: undefined, reason: "", ...(this.fatal ? { error: this.fatal } : {}) });
       if (options.signal?.aborted) return onAbort();
@@ -574,12 +578,15 @@ export class EventStream implements AsyncIterable<RoveEvent> {
         }
       };
       if (this.keepAlive !== undefined) {
+        const pongTimeout = timeoutMs(this.opts.pongTimeout);
         ka = setInterval(() => {
           alive = false;
           conn.send('{"type":"ping"}');
-          deadline ??= setTimeout(() => {
-            if (!alive) conn.terminate();
-          }, this.opts.pongTimeout);
+          if (pongTimeout !== undefined) {
+            deadline ??= setTimeout(() => {
+              if (!alive) conn.terminate();
+            }, pongTimeout);
+          }
         }, this.keepAlive);
       }
       conn.start({

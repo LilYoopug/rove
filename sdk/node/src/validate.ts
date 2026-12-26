@@ -41,36 +41,36 @@ export function jobIdOk(v: string): boolean {
 /** Launch options; anything left out comes from your saved launch settings in Rove. */
 export interface LaunchClientOptions {
   /** Minutes before the client stops (1-60). Checked even when `endless` is set. */
-  minutes?: number;
+  minutes?: number | undefined;
   /** No timer (the worker gets 30 days). Saved default: true, also for sandboxes. */
-  endless?: boolean;
+  endless?: boolean | undefined;
   /** Rejoin after an unplanned disconnect (at most 3 in 10 minutes). Always off for sandboxes. */
-  autoRejoin?: boolean;
+  autoRejoin?: boolean | undefined;
   /** Run physics. Saved default: true, also for sandboxes. */
-  physics?: boolean;
+  physics?: boolean | undefined;
   /** Lightweight mode. */
-  lightweight?: boolean;
+  lightweight?: boolean | undefined;
   /** Luau memory limit in MiB (8-512, saved default 64). */
-  luaMemoryMib?: number;
+  luaMemoryMib?: number | undefined;
 }
 
 /** What to launch: a game on one or more of your accounts, or sandboxes. */
 export interface LaunchParams {
   /** The game (required unless `sandbox`). */
-  placeId?: number;
+  placeId?: number | undefined;
   /** One account: its label in Rove (alias, display name or user name, any case, a leading @ is fine), Roblox user id, or Rove account id. */
-  account?: string | number;
+  account?: string | number | undefined;
   /** Several accounts (at most 20), named like `account`. */
-  accounts?: ReadonlyArray<string | number>;
+  accounts?: ReadonlyArray<string | number> | undefined;
   /** A server id (8-4-4-4-12 hex) to join that server. */
-  jobId?: string;
+  jobId?: string | undefined;
   /** `any` (default), `same` (everyone on one server) or `spread` (a different server each). */
-  serverMode?: "any" | "same" | "spread";
+  serverMode?: "any" | "same" | "spread" | undefined;
   /** `true` or a count (1-8; at most your free room, 3 per session in production): local Luau sandboxes, no game, no account. */
-  sandbox?: boolean | number;
-  options?: LaunchClientOptions;
+  sandbox?: boolean | number | undefined;
+  options?: LaunchClientOptions | undefined;
   /** Seconds between accounts (the server clamps to 60; saved default 6). Ignored for sandboxes. */
-  staggerSeconds?: number;
+  staggerSeconds?: number | undefined;
 }
 
 /** @internal The body of POST /clients. */
@@ -234,11 +234,11 @@ export interface WebhookParams {
   /** An https address (public IPs only in production), at most 2000 bytes. */
   url: string;
   /** Which events: `client`, `job` (default both). */
-  events?: ReadonlyArray<"client" | "job">;
+  events?: ReadonlyArray<"client" | "job"> | undefined;
   /** Only these clients (default: every client). */
-  clients?: readonly number[];
+  clients?: readonly number[] | undefined;
   /** 16-256 bytes (UTF-8), no control characters. Leave it out and Rove makes one (returned once as `secret`). */
-  secret?: string;
+  secret?: string | undefined;
 }
 
 /** @internal The body of POST /webhooks. */

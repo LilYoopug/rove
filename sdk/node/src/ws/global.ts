@@ -1,7 +1,7 @@
 // A WHATWG WebSocket (globalThis.WebSocket in Node 22+, Bun and Deno, or a
 // class you pass, such as the `ws` package's) behind the stream's interface.
 import { ConnectionError, TimeoutError } from "../errors.js";
-import { abortReason } from "../http.js";
+import { abortReason, timeoutMs } from "../http.js";
 import { redactUrl } from "./builtin.js";
 import type { WebSocketConstructor, WebSocketLike, WsConnectOptions, WsConnection, WsHandlers } from "./types.js";
 
@@ -37,14 +37,15 @@ export function connectWhatwg(Impl: WebSocketConstructor, opts: WsConnectOptions
       opts.signal?.removeEventListener("abort", onAbort);
       fn();
     };
-    const timer = setTimeout(() => {
-      settle(() => reject(new TimeoutError(`The WebSocket handshake with ${shown} took over ${opts.timeout} ms`, { code: "timeout" })));
+    const limit = timeoutMs(opts.timeout);
+    const timer = limit === undefined ? undefined : setTimeout(() => {
+      settle(() => reject(new TimeoutError(`The WebSocket handshake with ${shown} took over ${limit} ms`, { code: "timeout" })));
       try {
         ws.close();
       } catch {
         // already gone
       }
-    }, opts.timeout);
+    }, limit);
     const onAbort = () => {
       settle(() => reject(abortReason(opts.signal!)));
       try {
@@ -60,7 +61,8 @@ export function connectWhatwg(Impl: WebSocketConstructor, opts: WsConnectOptions
     ws.onopen = () => settle(() => resolve(conn));
     ws.onerror = (ev: any) => {
       if (!settled) {
-        settle(() => reject(new OpaqueHandshakeError(`The WebSocket to ${shown} failed before opening${ev?.message ? ` (${ev.message})` : ""}`, { code: "connection_error" })));
+        // Some runtimes put the URL (with a ?token=) in the event's message.
+        settle(() => reject(new OpaqueHandshakeError(`The WebSocket to ${shown} failed before opening${ev?.message ? ` (${redactUrl(String(ev.message))})` : ""}`, { code: "connection_error" })));
       }
     };
     ws.onclose = (ev) => {

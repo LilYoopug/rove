@@ -118,7 +118,7 @@ await stream.close();
 const rove = new Rove({
   apiKey: "rove_…",                       // default: ROVE_API_KEY, then ROVE_KEY
   baseUrl: "https://api.rove.wtf/api/v1", // default: ROVE_API_URL, then ROVE_BASE_URL, then this; a bare origin gets /api/v1
-  timeout: 30_000,                        // ms per HTTP answer (waiting calls add their own wait)
+  timeout: 30_000,                        // ms per HTTP answer (waiting calls add their own wait); 0: none
   maxRetries: 2,                          // see "Errors and retries"
   maxRetryDelay: 60_000,                  // longest Retry-After waited out automatically
   userAgent: "my-bot/2.1",                // added after rove-sdk-node/1.0.0 (node/22.x; linux)
@@ -131,7 +131,9 @@ Every method takes `RequestOptions` last: `{ signal, timeout, maxRetries }`. `si
 the request and any waiting the method does.
 
 The key is kept out of `console.log` / `util.inspect` and `JSON.stringify` of every SDK object (the client, its
-resources, client handles, event streams) and out of every error, so logging them doesn't leak it.
+resources, client handles, event streams) and out of every error, so logging them doesn't leak it. `new Rove()`
+throws `RoveError` with code `missing_api_key` when there is no key, and `invalid_api_key` (without quoting it) for
+one with a character no key has: a space or line break inside it, or a non-ASCII character picked up when copying it.
 
 Answers are the API's JSON as it is (snake_case fields, times in milliseconds since the Unix epoch), fully typed:
 `Client`, `Job`, `ClientRun`, `LogLine`, `Account`, `Webhook`, `Status`, `RoveEvent`, ... Options you pass are
@@ -210,10 +212,10 @@ const run = await bot.execute("return 1 + 1");    // its ClientRun: status, valu
 const [n, name] = await bot.eval("return 1 + 1, game.Players.LocalPlayer.Name"); // converted; throws ExecutionError unless ok
 const raw = await bot.evalRaw("return Vector3.new(1, 2, 3)");                   // [{ type: "Vector3", value: "1, 2, 3" }]
 const page = await bot.logs({ after: 0 });
-for await (const line of bot.followLogs({ tail: 20 })) console.log(line.text);
-await bot.rejoin({ sameServer: false });
-await bot.stop();
-await bot.remove();
+for await (const line of bot.followLogs({ tail: 20, signal: AbortSignal.timeout(10_000) })) console.log(line.text);
+const { clients: [next] } = await bot.rejoin({ sameServer: false }); // a NEW client; bot (the old one) has ended
+await rove.client(next.id).stop();
+await bot.remove();                               // the ended one, from the list
 ```
 
 The [input helpers](#input-helpers) are on handles too.
@@ -254,6 +256,10 @@ const again = await rove.jobs.get(later.job);               // as it is now
 - Strings must be valid Unicode: one with a lone UTF-16 surrogate (half of an emoji, from slicing a string) has no
   UTF-8 form, so the SDK refuses it with a `ValidationError` naming the field instead of sending a body the server
   can't read.
+- A client sends a run's console output in one message while the script runs without yielding, and drops a message
+  over 64 KiB (the console then shows "Large console result omitted"). The run's result goes with it: the job stays
+  `running`, so `execute` ends in `JobTimeoutError`. A script that prints a lot should yield now and then
+  (`task.wait()`); 1000 short lines are fine.
 - Jobs are kept 15 minutes after they finish, in the memory of the server process that ran them; a `NotFoundError`
   (`job_not_found`) from `jobs.get` means it is gone.
 - `POST /execute` is not retried after it may have reached the server (a run is not safe to repeat); 429 answers
@@ -335,7 +341,7 @@ sends none today), `method`, `url` and `body`.
 | `RejectedError` | 422 `rejected`: Rove said no (client limits, an account that needs signing in again, a sandbox rejoin ...) |
 | `RateLimitError` | 429 `rate_limited`; `retryAfter` in seconds |
 | `ServerError` | 5xx: `internal`, `not_available` (501), `disabled` (503: the API is switched off) |
-| `TimeoutError` | No answer in time, or a wait ran out (`waitUntilReady`, `launchAndWait`) |
+| `TimeoutError` | No answer in time, or a wait ran out (`waitUntilReady`, `launchAndWait`, `stream.waitFor`) |
 | `JobTimeoutError` (a `TimeoutError`) | `execute` / `jobs.wait` gave up while the job still ran; `job` is its last state |
 | `ConnectionError` | DNS, refused or reset connections, TLS ... |
 | `ExecutionError` | `throwOnError`, `eval`, input helpers: a client's run wasn't `ok`; `job` and `failures` |
@@ -379,7 +385,7 @@ const stream = rove.events.connect({
   kinds: ["client", "output", "job", "batch"],  // default all four; hello, session, gap, pong, closing always come
   clients: [3, 4],                              // only these clients (also filters job events)
   reconnect: { maxAttempts: Infinity, initialDelay: 500, maxDelay: 30_000, whenNotLinked: true },
-  keepAlive: 30_000,
+  keepAlive: 30_000,                            // ms between {"type":"ping"}s; false or 0: none
   resume: true,
 });
 
@@ -394,9 +400,12 @@ stream.on("close", ({ code, error }) => console.log("closed", code, error?.messa
 const hello = await stream.ready;           // the greeting is in; stream.clients holds the snapshot
 console.log(stream.clients.map((c) => c.id));
 
-// Async iteration (each iterator gets every event from when it starts)
+// Async iteration (each iterator gets every event from when it starts; the loop runs until you break or close)
 for await (const e of stream.iterate("client", "job")) {
-  if (e.type === "job") console.log(e.job.state);
+  if (e.type === "job") {
+    console.log(e.job.state);
+    break;
+  }
 }
 
 // One event
@@ -499,7 +508,7 @@ await bot.waitForCharacter();                 // the character is there and aliv
 await bot.pressKey("e");                      // tap E (down, a frame, up)
 await bot.pressKey(["shift", "w"], { hold: 500 });
 await bot.holdKey("w");                       // stays down between runs ...
-await bot.releaseKey("w");                    // ... until released (releaseAllKeys() lets go of everything)
+await bot.releaseKey("w");                    // ... until released (releaseAllKeys() lets go of every key that is down)
 const walk = await bot.move("forward", 1500); // W for 1.5 s; "back", "left", "right", ["forward", "right"], key names
 await bot.jump();                             // Space, waits for the landing: { jumped, states, rise }
 await bot.walkTo([120, 5, -40]);              // Humanoid:MoveTo, re-issued, jumps when stuck: { arrived, distance }
@@ -513,10 +522,10 @@ await bot.tap(640, 360);                             // a touch tap
 
 | Helper | What it does |
 |---|---|
-| `pressKey(key, { hold })`, `holdKey(key)`, `releaseKey(key)`, `releaseAllKeys()` | `VirtualInputManager:SendKeyEvent` with `Enum.KeyCode` names (`E`, `Space`, `LeftShift`); names in any case (`"leftshift"`) and aliases like `"e"`, `"space"`, `"shift"`, `"1"` work; the result lists the KeyCodes used. The game sees them through `UserInputService`, `ContextActionService` and InputActions. |
+| `pressKey(key, { hold })`, `holdKey(key)`, `releaseKey(key)`, `releaseAllKeys()` | `VirtualInputManager:SendKeyEvent` with `Enum.KeyCode` names (`E`, `Space`, `LeftShift`); names in any case (`"leftshift"`) and aliases like `"e"`, `"space"`, `"shift"`, `"1"` work; the result lists the KeyCodes used. The game sees them through `UserInputService`, `ContextActionService` and InputActions. `releaseAllKeys()` lets go of every key the client's `UserInputService` sees as down, whichever handle or program held it. |
 | `move(direction, ms, { settle })` | Holds W/A/S/D. Directions follow the camera, as for a player. Resolves with `from`, `to` (where it stays after `settle`, default 750 ms), `distance`, `peak`, `walk_speed` and `pulled_back`. |
 | `jump({ via, hold, wait })` | Presses Space (or sets `Humanoid.Jump` with `via: "humanoid"`), presses again if the first didn't take, waits for the landing: `jumped`, `states` (HumanoidStateType names), `rise`, `tries`. |
-| `walkTo(target, { timeout, within, jump, settle })` | `Humanoid:MoveTo` to a position or an instance, re-issued every 5 s, jumping when stuck for a second, until within `within` studs on the ground (default 2.5) or `timeout` (default 15 s). Resolves (never throws for not getting there) with `arrived`, `pulled_back`, `distance`, `closest`, `jumps`. |
+| `walkTo(target, { timeout, within, jump, settle })` | `Humanoid:MoveTo` to a position or an instance, re-issued every 5 s, jumping when stuck for a second, until within `within` studs on the ground (default 2.5) or `timeout` (default 15 s). Resolves (never throws for not getting there) with `arrived`, `pulled_back` (the server moved the character back, after it got there or on the way), `distance`, `closest`, `jumps`. |
 | `lookAt(target, { camera })`, `turn(degrees, { camera })` | Turn the `HumanoidRootPart` to face a position or an instance, or by some degrees (positive: right), and by default swing the camera behind it so W walks that way. |
 | `clickAt(x, y, { button, hold, gui })`, `tap(x, y)` | `VirtualInputManager` mouse (`SendMouseButtonEvent`) or touch (`SendTouchEvent`) events at a screen position, and the GUI button there is activated (see below). `input` says whether `UserInputService` saw the press. |
 | `clickGui(path, { timeout, force, hold })` | Waits for a GUI object by its path (`PlayerGui.Menu["Play Button"]`, `game:GetService("Players").LocalPlayer.PlayerGui.Shop.Buy`, `Workspace.Gates.Gate#2` for the second `Gate`), refuses hidden or non-interactable ones unless `force`, and clicks its middle. |

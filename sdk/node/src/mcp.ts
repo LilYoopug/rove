@@ -34,7 +34,7 @@ export interface McpToolResult {
 
 export interface CallToolOptions extends RequestOptions {
   /** Throw when the tool answers `isError` (default true). Rate-limited calls are retried first: they did nothing. */
-  throwOnError?: boolean;
+  throwOnError?: boolean | undefined;
 }
 
 const PROTOCOL = "2025-06-18";
@@ -66,7 +66,7 @@ export class McpResource {
   ) {}
 
   /** Any JSON-RPC method (`initialize`, `ping`, `tools/list`, `tools/call`, `prompts/list`...); resolves with its `result`. */
-  async call(method: string, params?: unknown, options: RequestOptions & { idempotent?: boolean } = {}): Promise<any> {
+  async call(method: string, params?: unknown, options: RequestOptions & { idempotent?: boolean | undefined } = {}): Promise<any> {
     const { idempotent, ...req } = options;
     const r = await this.http.request<any>({
       ...req,

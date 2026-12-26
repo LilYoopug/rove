@@ -31,11 +31,11 @@ export interface FetchResponse {
 /** Options every method takes as its last argument. */
 export interface RequestOptions {
   /** Cancels the request (and any waiting the method does). */
-  signal?: AbortSignal;
+  signal?: AbortSignal | undefined;
   /** Milliseconds to wait for each HTTP answer (default: the client's `timeout`). */
-  timeout?: number;
+  timeout?: number | undefined;
   /** Overrides the client's `maxRetries` for this call. */
-  maxRetries?: number;
+  maxRetries?: number | undefined;
 }
 
 /** @internal */
@@ -116,11 +116,26 @@ export function defaultUserAgent(suffix?: string): string {
   return `rove-sdk-node/${VERSION} (${runtime}${platform})${suffix ? " " + suffix : ""}`;
 }
 
+/**
+ * @internal The longest delay a timer takes (about 24.8 days). Node runs a
+ * timer set for longer, or for Infinity, after 1 ms instead.
+ */
+export const MAX_DELAY = 2_147_483_647;
+
+/**
+ * @internal A timeout in ms as a timer can take it, or undefined for no
+ * timeout: 0, a negative number, NaN, Infinity and anything past
+ * {@link MAX_DELAY} all mean "never".
+ */
+export function timeoutMs(ms: number | undefined): number | undefined {
+  return typeof ms === "number" && ms > 0 && ms < MAX_DELAY ? ms : undefined;
+}
+
 /** @internal */
 export function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) return reject(abortReason(signal));
-    const t = setTimeout(done, Math.max(0, ms));
+    const t = setTimeout(done, ms > 0 ? Math.min(ms, MAX_DELAY) : 0);
     function done() {
       signal?.removeEventListener("abort", onAbort);
       resolve();
@@ -249,11 +264,12 @@ export class HttpClient {
       if (spec.signal?.aborted) throw abortReason(spec.signal);
       const ctrl = new AbortController();
       let timedOut = false;
-      const timer = timeout > 0 && Number.isFinite(timeout)
+      const ms = timeoutMs(timeout);
+      const timer = ms !== undefined
         ? setTimeout(() => {
             timedOut = true;
             ctrl.abort();
-          }, timeout)
+          }, ms)
         : undefined;
       const onAbort = () => ctrl.abort(spec.signal?.reason);
       spec.signal?.addEventListener("abort", onAbort, { once: true });
