@@ -1,0 +1,107 @@
+# overview-256 120x40 · dark theme · 256 colours
+-- text --
+| rove / local Luau sandbox  offline · fixture world                                                 ● sandbox  00:00:47 |
+|                                                                                                                        |
+| ╭━ 1 overview ━ 2 console ─ 3 network ────────────────────┬────────────────────────────┬─────────── ctrl+k commands ─╮ |
+| │ memory              client │ peak               sampled │ latency          transport │ worker time                 │ |
+| │ ╶─╮ ╭─╮   ╭─╴              │ ╷ ╷ ╭─╮   ╭─╮              │                            │ ╭─╮ ╭─╮   ╷ ╷ ╶─╮           │ |
+| │ ╭─╯ ├─┤   ╰─╮              │ ╰─┤ ├─┤   │ │              │ —                          │ │ │ │ │ : ╰─┤   │           │ |
+| │ ╰─╴ ╰─╯ • ╶─╯ MB           │   ╵ ╰─╯ • ╰─╯ MB           │                            │ ╰─╯ ╰─╯     ╵   ╵           │ |
+| │ ━━━━━━━╸────────────── 34% │ ━━━━━━━━╸───────────── 38% │                            │ ╸────────────────────────── │ |
+| │ 28.5 MB  total 43 / 128    │ 48.0 MB  highest so far    │ offline sandbox            │ 00:00:47 of 1h              │ |
+| ├ memory  ■ client  ⠒⠒ client + dashboard ────────────────┴──────────── 2m f8 ┬ session ─────────────────────────────┤ |
+| │   80 ┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈ │ local Luau sandbox                   │ |
+| │                                                                             │ official VM · fixture world          │ |
+| │      ⣀⣀⣀⡤⠤⠤⠤⠤⠤⠶⣄⣀⣀⣠⠤⠤⠤⠤⠤⠶⢤⣀⣀⣀⡤⠤⠤⠤⠤⠴⠦⣄⣀⣀⣠⠤⠤⠤⠤⠤⠶⣄⣀⣀                           │                                      │ |
+| │                                                 ⠸⡄                          │ luau                         ● ready │ |
+| │   40 ▄▅▅▅▆▆▆▇▇▇▅▄▅▅▅▆▆▆▇▇▅▄▅▅▅▆▆▆▇▇▆▄▅▅▅▆▆▆▇▇▇▄▄▅⠹⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤⠤ │ jobs                               0 │ |
+| │      ████████████████████████████████████████████                           │ vm calls                       2,872 │ |
+| │      ████████████████████████████████████████████▆▆▆▆▆▇▇▆▆▆▆▆▆▇▆▆▆▆▆▆▇▇▆▆▆▆ │ tasks                              0 │ |
+| │      ██████████████████████████████████████████████████████████████████████ │                                      │ |
+| │    0 ██████████████████████████████████████████████████████████████████████ │                                      │ |
+| │      −47s                             −24s                              now │                                      │ |
+| │ now 24.6  avg 35.3  max 43.6 MB                                             │                                      │ |
+| │ budget 128 MB (auto, 10 MB buffer)                                          │ f2 switch game                       │ |
+| ├ activity  all ctrl+e ───────────────────────────────────────────────────────┴────────────────────────────── ● live ┤ |
+| │ 00:00:00 info    Ready. Find a game with F2, or type :sandbox to try Luau locally.                                 │ |
+| │ 00:00:01 info    Starting local Luau sandbox…                                                                      │ |
+| │ 00:00:03 info    Luau VM ready · fixture world                                                                     │ |
+| │ 00:00:14 input   › local players = game:GetService("Players")                                                      │ |
+| │ 00:00:14 print   tick 1 0.5                                                                                        │ |
+| │ 00:00:14 print   tick 2 1                                                                                          │ |
+| │ 00:00:14 result  [0,"Workspace"]                                                                                   │ |
+| │ 00:00:18 warn    low fuel                                                                                          │ |
+| │ 00:00:21 error   runtime error: LocalScript:1: the bridge is out                                                   │ |
+| │ 00:00:21 job     #3 · failed                                                                                       │ |
+| ├ luau ● ready ─────────────────────────────────────────────────────────────────────── enter run · alt+enter newline ┤ |
+| │  1  -- edit, then Enter                                                                                            │ |
+| │  2  local t = { 1, 2.5, "three", nil, true }                                                                       │ |
+| │  3  for k, v in pairs(t) do print(k, v) end                                                                        │ |
+| ╰────────────────────────────────────────────────────────────────────────────────────────────────────────────── 3:40 ╯ |
+|                                                                                                                        |
+|  ctrl+k  actions   f2  games   alt+1/2/3  views   ctrl+t  theme   ctrl+d  leave   f1  help   ctrl+q  quit              |
+-- style --
+|abbbbcccddddddddddddddddddeeeeeeeeeeeeeeeeeeeeeeeeeaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaffaaaaaaaccaaaaaaaaa|
+|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|
+|aghbbbbbbbbbbbbheeeeeeeeeeegeeeeeeeeeeegggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggaaaaaaaeeeeeeeeeegga|
+|agaeeeeeeaaaaaaaaaaaaaaccccccagaeeeeaaaaaaaaaaaaaaacccccccagaeeeeeeeaaaaaaaaaacccccccccagaeeeeeeeeeeeaaaaaaaaaaaaaaaaaga|
+|agaaaaaaaaaaaaaaaaaaaaaaaaaaaagaaaaaaaaaaaaaaaaaaaaaaaaaaaagaaaaaaaaaaaaaaaaaaaaaaaaaaaagaaaaaaaaaaaaaaaaaaaaaaaaaaaaaga|
+|agaaaaaaaaaaaaaaaaaaaaaaaaaaaagaaaaaaaaaaaaaaaaaaaaaaaaaaaagaeaaaaaaaaaaaaaaaaaaaaaaaaaagaaaaaaaaaaaaaaaaaaaaaaaaaaaaaga|
+|agaaaaaaaaaaaaaaaeeaaaaaaaaaaagaaaaaaaaaaaaaaaeeaaaaaaaaaaagaaaaaaaaaaaaaaaaaaaaaaaaaaaagaaaaaaaaaaaaaaaaaaaaaaaaaaaaaga|
+|agahhhhhhhhggggggggggggggaaaaagahhhhhhhhhgggggggggggggaaaaagaaaaaaaaaaaaaaaaaaaaaaaaaaaagahggggggggggggggggggggggggggaga|
+|agaaaaaeeeeeeeeeeeaaeeeeeeaaaagaaaaaeeeccccccccccccccccaaaagacccccccccccccccaaaaaaaaaaaagaaaaaaaaaeeeeeeaaaaaaaaaaaaaaga|
+|aggddddddgghheeeeeeeeeeeeeeeeeeeeeeeeeeeeegggggggggggggggggggggggggggggggaacccgggdddddddggggggggggggggggggggggggggggggga|
+|agaaaccaggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggagaddddddddddddddddddaaaaaaaaaaaaaaaaaaaga|
+|agaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagaeeeeeeeeeeeeeeeeeeeeeeeeeeeaaaaaaaaaaga|
+|agaaaaaaeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeaaaaaaaaaaaaaaaaaaaaaaaaaaagaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaga|
+|agaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaeeaaaaaaaaaaaaaaaaaaaaaaaaaagaeeeeaaaaaaaaaaaaaaaaaaaaaaaaaffiiiiiaga|
+|agaaaccahhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhheeeeeeeeeeeeeeeeeeeeeeeeeeagaeeeeaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaga|
+|agaaaaaajjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjaaaaaaaaaaaaaaaaaaaaaaaaaaagaeeeeeeeeaaaaaaaaaaaaaaaaaaaaaaaaaaaaaga|
+|agaaaaaajjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjhhhhhhhhhhhhhhhhhhhhhhhhhhagaeeeeeaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaga|
+|agaaaaaajjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjagaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaga|
+|agaaaacajjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjagaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaga|
+|agaaaaaaccccaaaaaaaaaaaaaaaaaaaaaaaaaaaaaccccaaaaaaaaaaaaaaaaaaaaaaaaaaaaaacccagaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaga|
+|agaeeeeddddeeeeeeaaaaeeeeeeaaaaeeeaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaga|
+|agaeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagaaaeeeeeeeeeeeeaaaaaaaaaaaaaaaaaaaaaaaga|
+|aggddddddddggiiicccccccggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggffeeeegga|
+|agaccccccccceeeeeeeeiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaga|
+|agaccccccccceeeeeeeeiiiiiiiiiiiiiiiiiiiiiiiiiiiiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaga|
+|agaccccccccceeeeeeeeiiiiiiiiiiiiiiiiiiiiiiiiiiiiiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaga|
+|agaccccccccckkkkkkkkkkiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaga|
+|agacccccccccaaaaaaaaiiiiiiiiiiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaga|
+|agacccccccccaaaaaaaaiiiiiiiiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaga|
+|agacccccccccffffffffiiiiiiiiiiiiiiiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaga|
+|agaccccccccclllllllliiiiiiiiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaga|
+|agacccccccccmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaga|
+|agaccccccccccccccccciiiiiiiiiiiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaga|
+|ahhddddhffiiiiihhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhaaaaaeeeeeeeaaaaaaaaaeeeeeeeehha|
+|ahnoooopppppppppppppppppppnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnha|
+|ahnooooqqqqqrrrrrrrsrrsssrrtttttttrrqqqrrqqqqrrnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnha|
+|ahnuuuuuuuvvvvvvuuvwwwwwvvvvuuvwwwwwvvvvvvvuuuwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwnha|
+|ahhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhheeeehha|
+|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|
+|awwwwwwwweeeeeeeeeewwwweeeeeeeewwwwwwwwwwweeeeeeeewwwwwwwweeeeeeeewwwwwwwweeeeeeeewwwweeeeeeewwwwwwwweeeeeeeaaaaaaaaaaaa|
+-- legend --
+a fg x255 bg x232
+b fg x141 bg x232 bold
+c fg x59 bg x232
+d fg x255 bg x232 bold
+e fg x245 bg x232
+f fg x115 bg x232
+g fg x236 bg x232
+h fg x99 bg x232
+i fg x251 bg x232
+j fg x60 bg x232
+k fg x141 bg x232
+l fg x180 bg x232
+m fg x203 bg x232
+n fg x255 bg x233
+o fg x59 bg x233
+p fg x59 bg x233 italic
+q fg x141 bg x233
+r fg x251 bg x233
+s fg x180 bg x233
+t fg x151 bg x233
+u fg x141 bg x234
+v fg x251 bg x234
+w fg x255 bg x234

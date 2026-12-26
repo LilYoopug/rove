@@ -3,18 +3,22 @@
 A Rust dashboard for the Rust client. Game search, a scrolling RAM chart,
 real ping/session counters, and a Luau console in one terminal.
 
-It is laid out like an instrument: every panel shares one hairline grid, a
-meter bridge across the top carries the live readouts (segment digits with a
-line gauge or latency sparkline on larger terminals, one exact row each on
-small ones), and colour only ever means something: violet is focus,
-selection and measured levels, green/amber/red are states, the rest is grey.
-There is a dedicated full-page game browser and an image gallery with framed
-photo previews.
+It is laid out like an instrument in play.rove.wtf's colours: near-black,
+one violet accent, lowercase labels. Every panel shares one hairline grid
+with rounded outer corners, and a meter bridge across the top carries the live
+readouts: thin numerals with a gauge, a latency sparkline or the five stages of
+a join on larger terminals, one exact row each on smaller ones. The state of the
+session is a dot and a word in the top bar. Colour only ever means something:
+violet is focus, selection and measured levels, green/amber/red are states, the
+rest is grey. There is a dedicated full-page game browser and an image gallery
+with framed photo previews.
 Press **F6** or click **expand preview** for the larger gallery, including on
 compact terminals. Left/right switches photos there; F6 or Esc returns to the
 results without losing your search. Search typing and paste are paused while
-that gallery is expanded. Cover photos fill their frames; logos stay uncropped.
-The compact layout keeps exact values, units, and keyboard controls readable.
+that gallery is expanded. Photos are fitted whole in 16:9 frames, never cropped.
+The compact layout keeps exact values, units, and keyboard controls readable,
+down to 44 × 16: phone-sized terminals get a two-row bridge, one row per game
+in search, full-screen menus and short key hints.
 
 ```sh
 ./terminal/run.sh --credential-file /path/to/roblox-cookie.txt
@@ -47,17 +51,40 @@ columns wide and up) also accept clicks. The console view keeps a one-row
 meter bridge above the output. Terminals 180 columns wide and 40 rows tall
 give the overview a full-height console column beside the charts.
 Ctrl+T cycles the dark (default), light, and terminal themes; terminal uses
-your terminal's own colours and background. Unavailable measurements stay
-muted.
+your terminal's own colours and background. Unavailable measurements show a
+muted dash and the reason.
 
-Colour follows the terminal: 24-bit where COLORTERM or the terminal says so,
-the nearest xterm-256 colours elsewhere (Apple Terminal included), and the
-terminal's own 16 colours on a plain `xterm` or the Linux console, where the
-canvas is not painted, so light and dark terminals both read correctly. The
-light theme starts automatically when COLORFGBG reports a light background.
-`NO_COLOR` turns colour off; emphasis then uses bold and dim. `ROVE_COLORS`
-(`truecolor`, `256`, `16`, `none`) overrides the guess. Photos need 256
-colours or more.
+### Themes and colours
+
+Colour follows the terminal, read from the environment once at startup (Rove
+never queries the terminal, which could swallow the first keys you type). The
+first match wins:
+
+1. `NO_COLOR` (set and not empty): no colour; bold, dim and reverse video carry
+   the hierarchy.
+2. `ROVE_COLOR=truecolor|256|16|none` chooses.
+3. `TERM=dumb`: no colour.
+4. `COLORTERM=truecolor` or `24bit`, then tmux or zellij (they convert colours
+   for the outer terminal): 24-bit.
+5. Apple Terminal: the nearest xterm-256 colours (Terminal.app before macOS 26
+   garbles 24-bit colour).
+6. Known 24-bit terminals (iTerm2, WezTerm, VS Code, Ghostty, kitty, Alacritty,
+   foot, Windows Terminal and others): 24-bit.
+7. `screen` and `rxvt`: 256 colours when TERM says 256, else 16.
+8. `linux`, plain `xterm`, `vt100`, `ansi` and `*-16color` terminals: the
+   terminal's own 16 colours, with the background left alone, so light and dark
+   terminals both read correctly.
+9. Anything else, including `xterm-256color` over SSH: 24-bit, as before.
+
+The first theme is `ROVE_THEME=dark|light|terminal` when set; otherwise the
+terminal theme with 16 colours or none, light when `COLORFGBG` reports a light
+background (colour 7 or 9–15), and dark otherwise. The dark and light themes
+paint every cell, so either reads cleanly on any terminal background. With 16
+colours or none, `--images auto` shows no pictures (asking for a mode by name
+still does), selected rows are in reverse video, and the charts keep their top
+edge with a shaded body. `ROVE_GLYPHS=basic` (automatic with `TERM=linux`) uses
+square corners and no braille or eighth blocks, for console fonts.
+
 F8 switches graph history between 30 seconds,
 2 minutes, and 10 minutes. Ctrl+E filters activity to all events, scripts, or
 problems. The Luau editor has line numbers and syntax colors; highlighting
@@ -69,7 +96,7 @@ about their width and they push a row out of its columns.
 Search previews include game artwork and a clickable screenshot strip.
 Ctrl+Left/Right switches photos without editing the search query.
 The Rove icon you supplied also appears on the welcome screen and in the
-empty preview.
+empty preview, recoloured onto the theme and cropped to its R.
 Compatible Kitty, iTerm2, and Sixel terminals get pixel images and smooth,
 gradient-filled charts. Other terminals get colored adaptive-block artwork and
 the filled Braille charts. Images are detected automatically at startup.
@@ -118,6 +145,11 @@ submissions are capped at 1 MiB, output/history are bounded, and the VM stays on
 its owner thread. This adds a frontend, not missing engine APIs or a renderer.
 Private share links are not yet accepted by this picker; use a public game URL
 or place ID. Server/account errors are shown without claiming a connection.
+
+The look of the main screens is pinned by snapshot tests (`src/ui/snapshots/`):
+every cell's text and style, drawn from offline fixtures. After an intended
+change, run the terminal tests with `ROVE_UPDATE_SNAPSHOTS=1` and review the
+changed snapshots like any other diff.
 
 Visual references: studio meter bridges and [btop](https://github.com/aristocratos/btop)
 for the readouts and filled monitoring graphs, and

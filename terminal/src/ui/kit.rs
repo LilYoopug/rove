@@ -1,5 +1,6 @@
-//! Instrument parts: a hairline grid whose lines join where modules meet,
-//! line gauges, sparklines and segment digits.
+//! Instrument parts: a hairline grid whose lines join where modules meet
+//! (rounded at its outer corners), line gauges, sparklines, thin numerals
+//! and the text helpers every module shares.
 use super::*;
 use ratatui::buffer::Buffer;
 
@@ -82,10 +83,10 @@ fn glyph(bits: u8) -> char {
         b if b == L | R | U => '┴',
         b if b == U | D | R => '├',
         b if b == U | D | L => '┤',
-        b if b == R | D => '┌',
-        b if b == L | D => '┐',
-        b if b == R | U => '└',
-        b if b == L | U => '┘',
+        b if b == R | D => '╭',
+        b if b == L | D => '╮',
+        b if b == R | U => '╰',
+        b if b == L | U => '╯',
         b if b & (U | D) != 0 && b & (L | R) == 0 => '│',
         _ => '─',
     }
@@ -175,43 +176,59 @@ pub(super) fn spark_range(values: &[Option<f64>]) -> (f64, f64) {
     ((lo - pad).max(0.), hi + pad * 0.3)
 }
 
-/// Segment digits, three cells wide and three rows tall.
-pub(super) fn segment(c: char) -> [&'static str; 3] {
-    match c {
-        '0' => ["┏━┓", "┃ ┃", "┗━┛"],
-        '1' => ["  ╻", "  ┃", "  ╹"],
-        '2' => ["╺━┓", "┏━┛", "┗━╸"],
-        '3' => ["╺━┓", "╺━┫", "╺━┛"],
-        '4' => ["╻ ╻", "┗━┫", "  ╹"],
-        '5' => ["┏━╸", "┗━┓", "╺━┛"],
-        '6' => ["┏━╸", "┣━┓", "┗━┛"],
-        '7' => ["╺━┓", "  ┃", "  ╹"],
-        '8' => ["┏━┓", "┣━┫", "┗━┛"],
-        '9' => ["┏━┓", "┗━┫", "╺━┛"],
-        '-' => ["   ", "╺━╸", "   "],
-        '.' => [" ", " ", "▪"],
-        ':' => [" ", "▪", "▪"],
-        _ => ["   ", "   ", "   "],
-    }
+/// Thin numerals drawn with box-drawing lines: three rows tall, digits
+/// three cells wide, one space between glyphs.
+pub(super) fn numeral(c: char) -> Option<[&'static str; 3]> {
+    Some(match c {
+        '0' => ["╭─╮", "│ │", "╰─╯"],
+        '1' => ["╶╮ ", " │ ", "╶┴╴"],
+        '2' => ["╶─╮", "╭─╯", "╰─╴"],
+        '3' => ["╶─╮", " ─┤", "╶─╯"],
+        '4' => ["╷ ╷", "╰─┤", "  ╵"],
+        '5' => ["╭─╴", "╰─╮", "╶─╯"],
+        '6' => ["╭─╴", "├─╮", "╰─╯"],
+        '7' => ["╶─╮", "  │", "  ╵"],
+        '8' => ["╭─╮", "├─┤", "╰─╯"],
+        '9' => ["╭─╮", "╰─┤", "╶─╯"],
+        '.' => [" ", " ", "•"],
+        ':' => [" ", ":", " "],
+        '-' => ["   ", "╶─╴", "   "],
+        _ => return None,
+    })
 }
-pub(super) fn segment_width(text: &str) -> u16 {
-    text.chars()
-        .map(|c| if matches!(c, '.' | ':') { 2 } else { 4 })
-        .sum::<u16>()
-        .saturating_sub(1)
-}
-pub(super) fn segments(frame: &mut Frame, x: u16, y: u16, text: &str, color: Color) {
-    for row in 0..3u16 {
-        let mut spans = Vec::new();
-        for (i, c) in text.chars().enumerate() {
+/// The three rows of `text` in numerals, or None when a character has none.
+pub(super) fn numerals(text: &str) -> Option<[String; 3]> {
+    let mut rows: [String; 3] = Default::default();
+    for (i, c) in text.chars().enumerate() {
+        let glyph = numeral(c)?;
+        for (row, part) in rows.iter_mut().zip(glyph) {
             if i > 0 {
-                spans.push(Span::raw(" "));
+                row.push(' ');
             }
-            spans.push(Span::styled(segment(c)[row as usize], style(color)));
+            row.push_str(part);
         }
-        let line = Line::from(spans);
-        let width = line.width() as u16;
-        frame.render_widget(Paragraph::new(line), Rect::new(x, y + row, width, 1));
+    }
+    Some(rows)
+}
+pub(super) fn numerals_width(text: &str) -> Option<u16> {
+    numerals(text).map(|rows| rows[0].chars().count() as u16)
+}
+/// What the numerals show for a figure with its unit in `width` cells: the
+/// figure, or its whole part when the decimals don't fit ("181" for
+/// 181.7 MB); None when neither fits.
+pub(super) fn big_figure(figure: &str, unit: &str, width: u16) -> Option<String> {
+    let unit_w = if unit.is_empty() { 0 } else { unit.chars().count() as u16 + 1 };
+    let whole = figure.split('.').next().unwrap_or(figure).to_owned();
+    [figure.to_owned(), whole]
+        .into_iter()
+        .find(|text| numerals_width(text).is_some_and(|w| w + unit_w <= width))
+}
+pub(super) fn draw_numerals(frame: &mut Frame, x: u16, y: u16, text: &str, color: Color) {
+    if let Some(rows) = numerals(text) {
+        for (n, row) in rows.into_iter().enumerate() {
+            let width = row.chars().count() as u16;
+            frame.render_widget(Paragraph::new(span(row, color)), Rect::new(x, y + n as u16, width, 1));
+        }
     }
 }
 
@@ -220,7 +237,7 @@ pub(super) fn grouped(n: u64) -> String {
     let digits = n.to_string();
     let mut out = String::new();
     for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i) % 3 == 0 {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(c);
@@ -246,6 +263,23 @@ pub(super) fn fit(text: &str, width: usize) -> String {
     }
     out.push('…');
     out
+}
+
+/// `label ········ value`: dotted leaders in `faint` when the gap between
+/// a label and its value is 6 cells or more, plain space otherwise.
+pub(super) fn leaders(label: Vec<Span<'static>>, value: Vec<Span<'static>>, width: usize, faint: Color) -> Line<'static> {
+    let used = Line::from(label.clone()).width() + Line::from(value.clone()).width();
+    let gap = width.saturating_sub(used);
+    let mut spans = label;
+    if gap >= 6 {
+        spans.push(Span::raw(" "));
+        spans.push(span("·".repeat(gap - 2), faint));
+        spans.push(Span::raw(" "));
+    } else {
+        spans.push(Span::raw(" ".repeat(gap)));
+    }
+    spans.extend(value);
+    Line::from(spans)
 }
 
 /// A game name as shown: pictographs, variation selectors and joiners are
@@ -367,7 +401,7 @@ mod tests {
         let rows: Vec<String> = (0..5)
             .map(|y| (0..9).map(|x| buf[(x, y)].symbol().to_owned()).collect())
             .collect();
-        assert_eq!(rows, ["┌───┬───┐", "│   │   │", "│   ├───┤", "│   │   │", "└───┴───┘"]);
+        assert_eq!(rows, ["╭───┬───╮", "│   │   │", "│   ├───┤", "│   │   │", "╰───┴───╯"]);
     }
     #[test]
     fn gauges_fill_in_half_cells_and_keep_their_width() {
@@ -378,10 +412,25 @@ mod tests {
         assert_eq!(text(7.0), "━━━━━━━━━━");
     }
     #[test]
-    fn segment_digits_are_distinct_and_numbers_are_grouped() {
-        let digits: std::collections::HashSet<_> = ('0'..='9').map(segment).collect();
+    fn numerals_are_distinct_evenly_wide_and_drop_decimals_before_giving_up() {
+        let digits: std::collections::HashSet<_> = ('0'..='9').map(|c| numeral(c).unwrap()).collect();
         assert_eq!(digits.len(), 10);
-        assert_eq!(segment_width("51.2"), 13);
+        for c in '0'..='9' {
+            assert!(numeral(c).unwrap().iter().all(|row| row.chars().count() == 3), "{c}");
+        }
+        assert_eq!(numerals_width("51.2"), Some(13));
+        assert_eq!(numerals_width("00:47"), Some(17));
+        assert!(numerals("4.4").unwrap()[2].contains('•'));
+        assert!(numerals("00:15").unwrap()[1].contains(':'));
+        assert!(numerals("—").is_none());
+        assert_eq!(big_figure("44.4", "MB", 19).as_deref(), Some("44.4"));
+        assert_eq!(big_figure("181.7", "MB", 19).as_deref(), Some("181"));
+        assert_eq!(big_figure("1840.5", "MB", 12), None);
+        assert_eq!(big_figure("00:47", "", 17).as_deref(), Some("00:47"));
+        let line = leaders(vec![span("pings", Color::Reset)], vec![span("1,204", Color::Reset)], 20, Color::Reset);
+        assert_eq!(line.to_string(), "pings ········ 1,204");
+        let tight = leaders(vec![span("pings", Color::Reset)], vec![span("1,204", Color::Reset)], 14, Color::Reset);
+        assert_eq!(tight.to_string(), "pings    1,204");
         assert_eq!(grouped(15565), "15,565");
         assert_eq!(grouped(999), "999");
         assert_eq!(fit("Natural Disaster Survival", 10), "Natural D…");

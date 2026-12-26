@@ -44,11 +44,11 @@ impl Chart {
                     let depth = y as f64 - edge;
                     if depth >= 0. {
                         let level = 1. - y as f64 / h.max(1) as f64;
-                        let fill = rgba(mix(theme.accent_dim, theme.accent, 0.2 + 0.8 * level));
+                        let fill = rgba(mix(theme.accent_dim, theme.accent, theme.chart.0 + theme.chart.1 * level));
                         *pixel = blend(*pixel, fill, 0.9);
                     }
                     if depth.abs() < 1.6 {
-                        *pixel = blend(*pixel, rgba(theme.accent_text), 0.95);
+                        *pixel = blend(*pixel, rgba(theme.accent), 0.95);
                     }
                 }
             }
@@ -116,10 +116,11 @@ pub fn row_of(value: f64, upper: f64, height: u16) -> u16 {
 }
 const LOWER: [char; 9] = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
 
-/// The cell chart. The primary series is a violet area whose colour rises
-/// with the level; the secondary series (a total that includes it) is a
-/// fine dotted line above it. A guide value (the RAM budget) is a dashed
-/// amber rule when it is in range.
+/// The cell chart. The primary series is a violet area: its top edge in the
+/// accent, its body a gradient that deepens toward the floor (two xterm-256
+/// colours, or a shaded body under an accent edge with fewer colours). The
+/// secondary series (a total that includes it) is a fine dotted line above
+/// it. A guide value (the RAM budget) is a dashed amber rule when in range.
 pub struct History<'a> {
     pub primary: &'a [(f64, f64)],
     pub secondary: &'a [(f64, f64)],
@@ -166,29 +167,36 @@ impl Widget for History<'_> {
             .guide
             .filter(|g| *g > 0. && *g < self.upper)
             .map(|g| row_of(g, self.upper, area.height));
+        let (base, rise) = t.chart;
+        let top_colour = match self.fill {
+            Fill::TwoTone { top, .. } => Color::Indexed(top),
+            _ => t.accent,
+        };
+        let total_colour = if self.fill == Fill::Flat { t.faint } else { t.muted };
         for x in 0..w {
             let a = primary[x].map(eighths);
             for y in 0..h {
                 let below = (h - 1 - y) * 8;
                 let fa = a.map_or(0, |v| v.saturating_sub(below).min(8));
                 let level = 1. - y as f64 / h as f64;
-                let fill = match self.fill {
-                    Fill::Gradient => mix(t.accent_dim, t.accent, 0.3 + 0.7 * level),
-                    Fill::Ramp(ramp) => Color::Indexed(ramp[((level * 5.).ceil() as usize).clamp(1, 5) - 1]),
-                    Fill::Flat => t.accent,
-                };
                 let Some(cell) = buf.cell_mut((area.x + x as u16, area.y + y as u16)) else {
                     continue;
                 };
                 cell.set_bg(t.bg);
                 let line = total[y * w + x];
                 if fa > 0 {
-                    // Few colours: a solid edge over a shaded body.
-                    let top = a.is_some_and(|v| v <= below + 8);
-                    let glyph = if self.fill == Fill::Flat && !top { '░' } else { LOWER[fa] };
-                    cell.set_char(glyph).set_fg(fill);
+                    // The cell holding the top edge, then the body below it.
+                    if a.is_some_and(|v| v <= below + 8) {
+                        cell.set_char(LOWER[fa]).set_fg(top_colour);
+                    } else {
+                        match self.fill {
+                            Fill::Gradient => cell.set_char('█').set_fg(mix(t.accent_dim, t.accent, base + rise * level)),
+                            Fill::TwoTone { body, .. } => cell.set_char('█').set_fg(Color::Indexed(body)),
+                            Fill::Flat => cell.set_char('░').set_fg(t.faint),
+                        };
+                    }
                 } else if line != 0 {
-                    cell.set_char(char::from_u32(0x2800 + line as u32).unwrap_or(' ')).set_fg(t.muted);
+                    cell.set_char(char::from_u32(0x2800 + line as u32).unwrap_or(' ')).set_fg(total_colour);
                 } else if guide == Some(y as u16) {
                     cell.set_char('╌').set_fg(t.amber);
                 } else if grid.contains(&(y as u16)) {
@@ -245,17 +253,23 @@ mod tests {
         assert_eq!(column[0], "╌");
         assert_eq!(row_of(80., 80., 4), 0);
         assert_eq!(row_of(0., 80., 4), 3);
-        // Few colours: a solid edge over a shaded body; 256 colours: a ramp.
+        // The top edge is the accent; the body deepens toward the floor in
+        // 24-bit colour, is one quiet colour in 256, and shaded with fewer.
+        let t = crate::theme::THEMES[0];
+        assert_eq!(buf[(1, 2)].fg, t.accent);
+        assert!(matches!(buf[(1, 3)].fg, Color::Rgb(..)) && buf[(1, 3)].fg != t.accent);
         let tall = Rect::new(0, 0, 3, 6);
-        for (fill, body) in [(Fill::Flat, "░"), (Fill::Ramp([1, 2, 3, 4, 5]), "█")] {
+        for (fill, body, body_fg, top_fg) in [
+            (Fill::Flat, "░", t.faint, t.accent),
+            (Fill::TwoTone { top: 99, body: 60 }, "█", Color::Indexed(60), Color::Indexed(99)),
+        ] {
             let mut buf = Buffer::empty(tall);
-            History { primary: &[(0., 50.), (2., 50.)], secondary: &[], start: 0., end: 2., upper: 80., guide: None, theme: crate::theme::THEMES[0], fill }
+            History { primary: &[(0., 50.), (2., 50.)], secondary: &[], start: 0., end: 2., upper: 80., guide: None, theme: t, fill }
                 .render(tall, &mut buf);
             assert_eq!(buf[(1, 5)].symbol(), body);
+            assert_eq!(buf[(1, 5)].fg, body_fg);
             assert_eq!(buf[(1, 2)].symbol(), "▆");
-            if let Fill::Ramp(_) = fill {
-                assert_eq!(buf[(1, 5)].fg, Color::Indexed(1));
-            }
+            assert_eq!(buf[(1, 2)].fg, top_fg);
         }
         let empty = [(0., 1.)];
         let mut buf = Buffer::empty(area);

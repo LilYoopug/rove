@@ -1,0 +1,169 @@
+# overview-connected 200x60 · dark theme · truecolor
+-- text --
+|                                                                                                                                                                                                        |
+|  rove / Natural Disaster Survival  public server                                                                                                                                ● connected  00:00:58  |
+|                                                                                                                                                                                                        |
+|  ╭ session ─────────────────┬━ 1 overview ━ 2 console ─ 3 network ────────────────────────────┬────────────────────────────────┬────────────────────────────────┬───────────────── ctrl+k commands ─╮  |
+|  │ navigate                 │ memory                  client │ peak                   sampled │ latency              transport │ connected                      │ luau                         jobs │  |
+|  │ f2        find a game    │ ╶╮  ╷ ╷ ╷ ╷   ╭─╴              │ ╶╮  ╭─╴ ╶─╮   ╶─╮              │ ╶╮  ╶╮                         │ ╭─╮ ╭─╮   ╭─╴ ╭─╮              │ ╭─╮                               │  |
+|  │▎alt+1     overview       │  │  ╰─┤ ╰─┤   ╰─╮              │  │  ╰─╮  ─┤    ─┤              │  │   │                         │ │ │ │ │ : ╰─╮ ├─┤              │ │ │                               │  |
+|  │ alt+2     console        │ ╶┴╴   ╵   ╵ • ╶─╯ MB           │ ╶┴╴ ╶─╯ ╶─╯ • ╶─╯ MB           │ ╶┴╴ ╶┴╴ ms                     │ ╰─╯ ╰─╯   ╶─╯ ╰─╯              │ ╰─╯                               │  |
+|  │ alt+3     network        │ ━━━━━━━━━━━━━━━━━━━━━━──── 85% │ ━━━━━━━━━━━━━━━━━━━━────── 77% │ ▃▅▇▄▆▃▅▇▄▆▃▅▇▄▆▃▅▇▄▆▃▅▇▄▆▃▅▇▄▆ │ ╸───────────────────────────── │ ● ready                           │  |
+|  │                          │ 144.5 MB  total 168 / 198      │ 153.3 MB  highest so far       │ 11 ms  range 10–13 ms          │ 00:00:58 of 1h                 │ 0 active · 7,118 calls · 8 tasks  │  |
+|  │ tools                    ├ memory  ■ client  ⠒⠒ client + dashboard ────────────────────────┴─────────────────────────────── 2m f8 ┬ console  all ctrl+e ─────┴─────────────────────────── ● live ┤  |
+|  │ :run      open script    │  200 ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌ budget 198  │ 00:00:00 info    Ready. Find a game with F2, or type         │  |
+|  │ :save     export samples │                                                                                                        │                  :sandbox to try Luau locally.               │  |
+|  │ :sandbox  local sandbox  │                                                                                                        │ 00:00:01 info    Starting Natural Disaster Survival…         │  |
+|  │                          │                                             ⣀⣀⣀⣀⣀    ⢀⣀⣀⣀⣀⣀⣀⡤⠤⠤⣄⣀⣀⣀⣀⣀⣀⡤⠤⠤⠤⠤⠤⠴⠲⢤⣀⡤⠤⠤⠤⠤⠤⠴⠒⠒⠒⠒⠒⠒⠦⠤⠤⠖⠒⠒⠒⠒⠒ │ 00:00:04 info    Joined a public server · 17 players         │  |
+|  │                          │      ⠤⠤⠤⠤⠤⠤⠖⠒⠒⠒⠒⠒⠚⠙⠒⠦⠖⠒⠒⠒⠒⠒⠚⠉⠉⠉⠉⠉⠉⠓⠒⠒⠚⠉⠉⠉⠉⠉⠉⠁   ⠈⠉⠉⠉⠉⠉                                                 │ 00:00:30 input   › print(#game.Players:GetPlayers())         │  |
+|  │ status                   │                                                                             ▁▁       ▁▁▁▁▂▂▂▁  ▁▁▁▂▂▂▂ │ 00:00:30 print   17                                          │  |
+|  │ luau             ● ready │            ▁▁▁▂▂▂▃▃▁▁▁▁▁▂▂▂▃▃▃▄▄▄▄▂▂▂▃▃▃▄▄▄▅▅▅▆▆▅▃▄▄▄▅▅▅▆▆▆▇▇▇▇▆▅▅▆▆▆▇▇▇██████▇▇▇▇████████████████████ │                                                              │  |
+|  │ link         ● connected │      ▇▇▇██████████████████████████████████████████████████████████████████████████████████████████████ │                                                              │  |
+|  │ account         Eas_TE73 │      █████████████████████████████████████████████████████████████████████████████████████████████████ │                                                              │  |
+|  │ jobs                   0 │      █████████████████████████████████████████████████████████████████████████████████████████████████ │                                                              │  |
+|  │                          │  100 █████████████████████████████████████████████████████████████████████████████████████████████████ │                                                              │  |
+|  │                          │      █████████████████████████████████████████████████████████████████████████████████████████████████ │                                                              │  |
+|  │                          │      █████████████████████████████████████████████████████████████████████████████████████████████████ │                                                              │  |
+|  │                          │      █████████████████████████████████████████████████████████████████████████████████████████████████ │                                                              │  |
+|  │                          │      █████████████████████████████████████████████████████████████████████████████████████████████████ │                                                              │  |
+|  │                          │      █████████████████████████████████████████████████████████████████████████████████████████████████ │                                                              │  |
+|  │                          │      █████████████████████████████████████████████████████████████████████████████████████████████████ │                                                              │  |
+|  │                          │      █████████████████████████████████████████████████████████████████████████████████████████████████ │                                                              │  |
+|  │                          │      █████████████████████████████████████████████████████████████████████████████████████████████████ │                                                              │  |
+|  │                          │      █████████████████████████████████████████████████████████████████████████████████████████████████ │                                                              │  |
+|  │                          │    0 █████████████████████████████████████████████████████████████████████████████████████████████████ │                                                              │  |
+|  │                          │      −59s                                          −30s                                            now │                                                              │  |
+|  │                          │ now 145.8  avg 139.4  max 145.8 MB                                                                     │                                                              │  |
+|  │                          │ budget 198 MB (auto, 10 MB buffer)                                                                     │                                                              │  |
+|  │                          ├ latency  ■ rtt ───────────────────────────── 2m f8 ┬ session ──────────────────────────────────────────┤                                                              │  |
+|  │                          │   20 ┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈ │                                                   │                                                              │  |
+|  │                          │                                                    │                                                   │                                                              │  |
+|  │                          │                                                    │                                                   │                                                              │  |
+|  │                          │                                                    │                                                   │                                                              │  |
+|  │                          │                                                    │                  ────── + ──────                  │                                                              │  |
+|  │                          │       ▂   ▂   ▂   ▂  ▂   ▂   ▂   ▂  ▂   ▂   ▂   ▂  │                                                   │                                                              │  |
+|  │                          │       █ ▄ █ ▄ █▄  █▄ █ ▄ █ ▄ █▄ ▁█▄ █ ▄ █ ▄ █▄ ▂█▄ │                                                   │                                                              │  |
+|  │                          │       █▇█▇█▂█▇██ ███ █▅█▇█▃█▇██ ███ █▃█▇█▄█▇██ ███ │                                                   │                                                              │  |
+|  │                          │   10 ▄██████████████▅██████████▆███▆██████████▄███ │                                                   │                                                              │  |
+|  │                          │      █████████████████████████████████████████████ │                                                   │                                                              │  |
+|  │                          │      █████████████████████████████████████████████ │                                                   │                                                              │  |
+|  │                          │      █████████████████████████████████████████████ │ Natural Disaster Survival                         │                                                              │  |
+|  │ next launch              │      █████████████████████████████████████████████ │ Stickmasterluke                                   │                                                              │  |
+|  │ physics               on │      █████████████████████████████████████████████ │                                                   │                                                              │  |
+|  │ world               full │      █████████████████████████████████████████████ │ place                                      189707 ├ luau ● ready ────────────────────────────────────────────────┤  |
+|  │ luau cap         512 MiB │      █████████████████████████████████████████████ │ server                         4f1c2a90-7d1e-4c5… │  1  -- write Luau here; Enter runs, Alt+Enter adds a line    │  |
+|  │ budget            198 MB │    0 █████████████████████████████████████████████ │ account                                  Eas_TE73 │                                                              │  |
+|  │      auto · 10 MB buffer │      −59s                −30s                  now │ vm calls                                    7,118 │                                                              │  |
+|  │                          │ now 12  avg 12  max 13 ms                          │ tasks                                           8 │                                                              │  |
+|  │ ctrl+k  all actions      │ actual transport observations                      │ f2 switch game                                    │                                                              │  |
+|  ╰──────────────────────────┴────────────────────────────────────────────────────┴───────────────────────────────────────────────────┴───────────────────────────────────────────────────────── 1:1 ╯  |
+|                                                                                                                                                                                                        |
+|   ctrl+k  actions   f2  games   alt+1/2/3  views   ctrl+t  theme   ctrl+d  leave   f1  help   ctrl+q  quit                                                                                             |
+|                                                                                                                                                                                                        |
+-- style --
+|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|
+|aabbbbcccdddddddddddddddddddddddddeeeeeeeeeeeeeeeaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaffaaaaaaaaaccaaaaaaaaaa|
+|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|
+|aaggdddddddggggggggggggggggggghbbbbbbbbbbbbheeeeeeeeeeegeeeeeeeeeeeggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggaaaaaaaeeeeeeeeeeggaa|
+|aagaccccccccaaaaaaaaaaaaaaaaagaeeeeeeaaaaaaaaaaaaaaaaaaccccccagaeeeeaaaaaaaaaaaaaaaaaaacccccccagaeeeeeeeaaaaaaaaaaaaaacccccccccagaeeeeeeeeeaaaaaaaaaaaaaaaaaaaaaagaeeeeaaaaaaaaaaaaaaaaaaaaaaaaaccccagaa|
+|aagacccccccccciiiiiiiiiiiaaaagaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagaa|
+|aagjkkkkkkkkkkllllllllmmmmmmmgaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagaa|
+|aagacccccccccciiiiiiiaaaaaaaagaaaaaaaaaaaaaaaaaaaeeaaaaaaaaaaagaaaaaaaaaaaaaaaaaaaeeaaaaaaaaaaagaaaaaaaaaeeaaaaaaaaaaaaaaaaaaaaagaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagaa|
+|aagacccccccccciiiiiiiaaaaaaaagahhhhhhhhhhhhhhhhhhhhhhggggaaaaagahhhhhhhhhhhhhhhhhhhhggggggaaaaagahhhhhhhhhhhhhhhhhhhhhhhhhhhhhhagahgggggggggggggggggggggggggggggagaffiiiiiaaaaaaaaaaaaaaaaaaaaaaaaaaagaa|
+|aagaaaaaaaaaaaaaaaaaaaaaaaaaagaaaaaaeeeeeeeeeeeaaaeeeeeeaaaaaagaaaaaaeeeccccccccccccccccaaaaaaagaaaeeeeeeeeeeeaaaaaeeeaaaaaaaaaagaaaaaaaaaeeeeeeaaaaaaaaaaaaaaaaagaaeeeeeeeeeeaaaaaeeeeeeeeeaeeeeeeaagaa|
+|aagacccccaaaaaaaaaaaaaaaaaaaaggddddddgghheeeeeeeeeeeeeeeeeeeeeeeeeeeeeggggggggggggggggggggggggggggggggggggggggggggggggggggggggggaacccgggdddddddggiiicccccccgggggggggggggggggggggggggggggggggggffeeeeggaa|
+|aagacccccccccciiiiiiiiiiiaaaagaacccannnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnagaccccccccceeeeeeeeiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiaaaaaaaaagaa|
+|aagacccccccccciiiiiiiiiiiiiiagaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagaaaaaaaaaaaaaaaaaaiiiiiiiiiiiiiiiiiiiiiiiiiiiiiaaaaaaaaaaaaaaagaa|
+|aagacccccccccciiiiiiiiiiiiiaagaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagaccccccccceeeeeeeeiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiaaaaaaaaagaa|
+|aagaaaaaaaaaaaaaaaaaaaaaaaaaagaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaeeeeeaaaaeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeagaccccccccceeeeeeeeiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiaaaaaaaaagaa|
+|aagaaaaaaaaaaaaaaaaaaaaaaaaaagaaaaaaeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeaaaeeeeeeaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagacccccccccooooooooooiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiaaaaaaaaagaa|
+|aagaccccccaaaaaaaaaaaaaaaaaaagaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaahhaaaaaaahhhhhhhhaahhhhhhhagacccccccccaaaaaaaaiiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagaa|
+|aagaeeeeaaaaaaaaaaaaaffiiiiiagaaaaaaaaaaaahhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhpphhhhhhhpppppppphhpppppppagaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagaa|
+|aagaeeeeaaaaaaaaaffiiiiiiiiiagaaaaaahhhhhhqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqagaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagaa|
+|aagaeeeeeeeaaaaaaaaaiiiiiiiiagaaaaaarrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrragaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagaa|
+|aagaeeeeaaaaaaaaaaaaaaaaaaaiagaaaaaasssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssagaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagaa|
+|aagaaaaaaaaaaaaaaaaaaaaaaaaaagaacccatttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttagaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagaa|
+|aagaaaaaaaaaaaaaaaaaaaaaaaaaagaaaaaauuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuagaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagaa|
+|aagaaaaaaaaaaaaaaaaaaaaaaaaaagaaaaaavvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvagaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagaa|
+|aagaaaaaaaaaaaaaaaaaaaaaaaaaagaaaaaawwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwagaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagaa|
+|aagaaaaaaaaaaaaaaaaaaaaaaaaaagaaaaaaxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxagaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagaa|
+|aagaaaaaaaaaaaaaaaaaaaaaaaaaagaaaaaayyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyagaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagaa|
+|aagaaaaaaaaaaaaaaaaaaaaaaaaaagaaaaaazzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzagaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagaa|
+|aagaaaaaaaaaaaaaaaaaaaaaaaaaagaaaaaaAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAagaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagaa|
+|aagaaaaaaaaaaaaaaaaaaaaaaaaaagaaaaaaBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBagaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagaa|
+|aagaaaaaaaaaaaaaaaaaaaaaaaaaagaaaaaaCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCagaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagaa|
+|aagaaaaaaaaaaaaaaaaaaaaaaaaaagaaaacaDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDagaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagaa|
+|aagaaaaaaaaaaaaaaaaaaaaaaaaaagaaaaaaccccaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaccccaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaacccagaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagaa|
+|aagaaaaaaaaaaaaaaaaaaaaaaaaaagaeeeedddddeeeeeeaaaaaeeeeeeaaaaaeeeaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagaa|
+|aagaaaaaaaaaaaaaaaaaaaaaaaaaagaeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagaa|
+|aagaaaaaaaaaaaaaaaaaaaaaaaaaaggdddddddgghheeegggggggggggggggggggggggggggggggaacccgggdddddddggggggggggggggggggggggggggggggggggggggggggggaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagaa|
+|aagaaaaaaaaaaaaaaaaaaaaaaaaaagaaaccagggggggggggggggggggggggggggggggggggggggggggggagaaaaaaaEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEaaaaaaaagaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagaa|
+|aagaaaaaaaaaaaaaaaaaaaaaaaaaagaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagaaaaaaaEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEaaaaaaaagaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagaa|
+|aagaaaaaaaaaaaaaaaaaaaaaaaaaagaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagaaaaaaaEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEaaaaaaaagaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagaa|
+|aagaaaaaaaaaaaaaaaaaaaaaaaaaagaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagaaaaaaaEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEaaaaaaaagaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagaa|
+|aagaaaaaaaaaaaaaaaaaaaaaaaaaagaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagaaaaaaaEEEEEEEEEEEFFFFFFGGGFFFFFFEEEEEEEEEEaaaaaaaagaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagaa|
+|aagaaaaaaaaaaaaaaaaaaaaaaaaaagaaaaaaahaaahaaahaaahaahaaahaaahaaahaahaaahaaahaaahaagaaaaaaaEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEaaaaaaaagaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagaa|
+|aagaaaaaaaaaaaaaaaaaaaaaaaaaagaaaaaaaHahaHahaHhaaHhaHahaHahaHhahHhaHahaHahaHhahHhagaaaaaaaEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEaaaaaaaagaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagaa|
+|aagaaaaaaaaaaaaaaaaaaaaaaaaaagaaaaaaaIhIhIhIhIIahIIaIhIhIhIhIIaIIIaIhIhIhIhIIaIIIagaaaaaaaEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEaaaaaaaagaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagaa|
+|aagaaaaaaaaaaaaaaaaaaaaaaaaaagaaaccahtttttttttthttthtttttttttthttthtttttttttthtttagaaaaaaaEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEaaaaaaaagaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagaa|
+|aagaaaaaaaaaaaaaaaaaaaaaaaaaagaaaaaauuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuagaaaaaaaEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEaaaaaaaagaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagaa|
+|aagaaaaaaaaaaaaaaaaaaaaaaaaaagaaaaaaJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJJagaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagaa|
+|aagaaaaaaaaaaaaaaaaaaaaaaaaaagaaaaaaKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKagadddddddddddddddddddddddddaaaaaaaaaaaaaaaaaaaaaaaaagaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagaa|
+|aagacccccccccccaaaaaaaaaaaaaagaaaaaaLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLagaeeeeeeeeeeeeeeeaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagaa|
+|aagaeeeeeeeaaaaaaaaaaaaaaaaaagaaaaaaMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMagaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagaa|
+|aagaeeeeeaaaaaaaaaaaaaaaaaaaagaaaaaaNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNagaeeeeeaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaahhddddhffiiiiihhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhaa|
+|aagaeeeeeeeeaaaaaaaaaaaaaaaaagaaaaaaOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOOagaeeeeeeaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaahEPPPPQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQEhaa|
+|aagaeeeeeeaaaaaaaaaaaaaaaaaaagaaaacaRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRagaeeeeeeeaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaahEEEEEGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGEhaa|
+|aagaaaaaacccccccccccccccccccagaaaaaaccccaaaaaaaaaaaaaaaaccccaaaaaaaaaaaaaaaaaacccagaeeeeeeeeaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaahEEEEEGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGEhaa|
+|aagaaaaaaaaaaaaaaaaaaaaaaaaaagaeeeeddeeeeeeaaeeeeeeaaeeeaaaaaaaaaaaaaaaaaaaaaaaaaagaeeeeeaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaahEEEEEGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGEhaa|
+|aagaaaaaaaeeeeeeeeeeeeeaaaaaagaeeeeeeeeeeeeeeeeeeeeeeeeeeeeeaaaaaaaaaaaaaaaaaaaaaagaaaeeeeeeeeeeeeaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaahEEEEEGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGEhaa|
+|aagggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggghhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhheeehhaa|
+|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|
+|aaSSSSSSSSeeeeeeeeeeSSSSeeeeeeeeSSSSSSSSSSSeeeeeeeeSSSSSSSSeeeeeeeeSSSSSSSSeeeeeeeeSSSSeeeeeeeSSSSSSSSeeeeeeeaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|
+|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|
+-- legend --
+a fg #f4f3f7 bg #09080b
+b fg #b49cff bg #09080b bold
+c fg #5f5c6a bg #09080b
+d fg #f4f3f7 bg #09080b bold
+e fg #8f8c9a bg #09080b
+f fg #7fd6a4 bg #09080b
+g fg #2e2b37 bg #09080b
+h fg #9362f4 bg #09080b
+i fg #c9c6d2 bg #09080b
+j fg #9362f4 bg #211a33
+k fg #b49cff bg #211a33
+l fg #f4f3f7 bg #211a33 bold
+m fg #f4f3f7 bg #211a33
+n fg #e8c391 bg #09080b
+o fg #b49cff bg #09080b
+p fg #6e4ab8 bg #09080b
+q fg #6b48b4 bg #09080b
+r fg #6847b0 bg #09080b
+s fg #6645ab bg #09080b
+t fg #6343a7 bg #09080b
+u fg #6041a2 bg #09080b
+v fg #5e409e bg #09080b
+w fg #5b3e9a bg #09080b
+x fg #583c95 bg #09080b
+y fg #553a91 bg #09080b
+z fg #53398d bg #09080b
+A fg #503788 bg #09080b
+B fg #4d3584 bg #09080b
+C fg #4a337f bg #09080b
+D fg #48327b bg #09080b
+E fg #f4f3f7 bg #0f0e13
+F fg #2e2b37 bg #0f0e13
+G fg #5f5c6a bg #0f0e13
+H fg #6a48b2 bg #09080b
+I fg #6745ad bg #09080b
+J fg #5d3f9d bg #09080b
+K fg #593d97 bg #09080b
+L fg #563b92 bg #09080b
+M fg #52388c bg #09080b
+N fg #4f3687 bg #09080b
+O fg #4c3482 bg #09080b
+P fg #b49cff bg #1c1a23
+Q fg #5f5c6a bg #1c1a23
+R fg #48327c bg #09080b
+S fg #f4f3f7 bg #1c1a23

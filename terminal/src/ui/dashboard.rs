@@ -14,50 +14,52 @@ fn clock(app: &App) -> Option<f64> {
 fn count(value: &Value) -> String {
     value.as_u64().map(kit::grouped).unwrap_or_else(|| display(value))
 }
-
-/// The top bar: wordmark, what is running, its state and clock, the theme.
-pub(super) fn header(frame: &mut Frame, app: &App, r: Rect, t: Theme) {
-    let theme = theme_rect(app, r);
-    let mut right = status_spans(app, t);
-    right.push(span("   ", t.faint));
-    right.push(match clock(app) {
-        Some(n) => span(duration(n), t.text),
-        None => span("--:--:--", t.faint),
-    });
-    let right_line = Line::from(right);
-    let right_w = right_line.width() as u16 + 3;
-    let theme_w = theme.map_or(0, |r| r.width);
-    put_right(
-        frame,
-        Rect::new(r.x, r.y, r.width.saturating_sub(theme_w), 1),
-        right_line,
-    );
-    if let Some(theme) = theme {
-        put_right(frame, theme, Line::from(vec![span("theme ", t.faint), span(THEMES[app.theme].name, t.muted)]));
-    }
-    let mut left = vec![bold("rove", t.accent_text), span("  /  ", t.faint)];
-    let room = r.width.saturating_sub(right_w + theme_w + 12) as usize;
-    match &app.target {
-        Some(target) => {
-            let shown = kit::name(target.name());
-            left.push(span(kit::fit(&shown, room), t.text));
-            if let Some(id) = target.place_id().filter(|id| target.name() != format!("place {id}")) {
-                if room > shown.chars().count() + 12 {
-                    left.push(span(format!("  {id}"), t.faint));
-                }
-            } else if matches!(target, Target::Sandbox) && room > 40 {
-                left.push(span("  offline · fixture world", t.faint));
-            }
-        }
-        None => left.push(span("no session", t.faint)),
-    }
-    put(frame, r, Line::from(left));
+fn stopped(app: &App) -> bool {
+    matches!(phase(app), "error" | "failed" | "ended")
 }
-pub(super) fn theme_rect(app: &App, header: Rect) -> Option<Rect> {
-    (header.width >= 100).then(|| {
-        let w = 6 + THEMES[app.theme].name.len() as u16 + 3;
-        Rect::new(header.right().saturating_sub(w), header.y, w, 1)
-    })
+
+/// Where the top bar says you are.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Place {
+    Workspace,
+    Discover,
+    Gallery,
+}
+/// The top bar: the wordmark, what is running or where you are, and on the
+/// right the session state (once, as a dot and a word) and its clock.
+pub(super) fn header(frame: &mut Frame, app: &App, r: Rect, t: Theme, place: Place) {
+    if r.height == 0 {
+        return;
+    }
+    let narrow = r.width < 68;
+    let mut right = status_spans(app, t, narrow);
+    if let Some(n) = clock(app) {
+        right.push(span("  ", t.faint));
+        right.push(span(duration(n), t.text));
+    }
+    let right_line = Line::from(right);
+    let right_w = right_line.width() as u16 + 2;
+    put_right(frame, r, right_line);
+    let mut left = vec![bold("rove", t.accent_text), span(" / ", t.faint)];
+    let room = r.width.saturating_sub(right_w + 7) as usize;
+    let (context, subtitle): (String, Option<&str>) = match (place, &app.target) {
+        (Place::Discover, _) => ("find a game".into(), None),
+        (Place::Gallery, _) => ("gallery".into(), None),
+        (Place::Workspace, Some(Target::Sandbox)) => ("local Luau sandbox".into(), Some("offline · fixture world")),
+        (Place::Workspace, Some(Target::PrivateLink(_))) => ("private server".into(), Some("from a share link")),
+        (Place::Workspace, Some(Target::Game(game))) => {
+            let by_id = game.name == format!("place {}", game.place_id);
+            (kit::name(&game.name), Some(if by_id { "joined by place ID" } else { "public server" }))
+        }
+        (Place::Workspace, None) => ("no session".into(), None),
+    };
+    let shown = kit::fit(&context, room);
+    let used = shown.chars().count();
+    left.push(bold(shown, t.text));
+    if let Some(subtitle) = subtitle.filter(|s| used + s.chars().count() + 3 <= room) {
+        left.push(span(format!("  {subtitle}"), t.muted));
+    }
+    put(frame, Rect::new(r.x, r.y, r.width.saturating_sub(right_w), 1), Line::from(left));
 }
 
 const NAV: [(u16, Action, &str, &str); 7] = [
@@ -79,11 +81,21 @@ fn spec(frame: &mut Frame, r: Rect, key: &str, value: Vec<Span<'static>>, t: The
     put(frame, r, Line::from(span(key.to_owned(), t.muted)));
     put_right(frame, r, Line::from(value));
 }
+fn ready_spans(app: &App, t: Theme) -> Vec<Span<'static>> {
+    if app.telemetry["luau_ready"] == true {
+        vec![span("● ", t.green), span("ready", t.body)]
+    } else {
+        vec![span("○ ", t.faint), span("waiting", t.muted)]
+    }
+}
+/// The session rail: where to go, the tools, how the session is doing (its
+/// state is in the top bar) and what the next launch will use.
 pub(super) fn sidebar(frame: &mut Frame, app: &App, side: Rect, cell: Rect, t: Theme) {
-    kit::title(frame, cell.x + 1, cell.y, cell.width.saturating_sub(4), vec![bold("SESSION", t.text)]);
-    for (offset, label) in [(0, "NAVIGATE"), (6, "TOOLS")] {
+    kit::title(frame, cell.x + 1, cell.y, cell.width.saturating_sub(4), vec![bold("session", t.text)]);
+    for (offset, label) in [(0, "navigate"), (6, "tools")] {
         put(frame, row(side, offset), Line::from(span(label, t.faint)));
     }
+    let plain = theme::plain(&t);
     for (offset, action, key, label) in NAV {
         let r = row(side, offset);
         if r.height == 0 {
@@ -91,9 +103,11 @@ pub(super) fn sidebar(frame: &mut Frame, app: &App, side: Rect, cell: Rect, t: T
         }
         let active = matches!(action, Action::View(v) if v == app.view);
         if active {
-            fill(frame, Rect::new(cell.x + 1, r.y, cell.width.saturating_sub(2), 1), t.raised);
-            if let Some(c) = frame.buffer_mut().cell_mut((cell.x + 1, r.y)) {
-                c.set_char('▐').set_fg(t.accent);
+            fill(frame, Rect::new(cell.x + 1, r.y, cell.width.saturating_sub(2), 1), t.select);
+            if !plain {
+                if let Some(c) = frame.buffer_mut().cell_mut((cell.x + 1, r.y)) {
+                    c.set_char('▎').set_fg(t.accent);
+                }
             }
         }
         put(
@@ -107,17 +121,8 @@ pub(super) fn sidebar(frame: &mut Frame, app: &App, side: Rect, cell: Rect, t: T
     }
     let sandbox = matches!(app.target, Some(Target::Sandbox));
     let d = &app.telemetry;
-    let ready = d["luau_ready"] == true;
     let mut rows: Vec<(&str, Vec<Span<'static>>)> = vec![
-        ("state", status_spans(app, t)),
-        (
-            "luau",
-            if ready {
-                vec![span("● ", t.green), span("ready", t.body)]
-            } else {
-                vec![span("○ ", t.faint), span("waiting", t.muted)]
-            },
-        ),
+        ("luau", ready_spans(app, t)),
         (
             "link",
             if sandbox {
@@ -130,22 +135,19 @@ pub(super) fn sidebar(frame: &mut Frame, app: &App, side: Rect, cell: Rect, t: T
         ),
         (
             "account",
-            vec![span(
-                kit::fit(d["account"].as_str().unwrap_or(if sandbox { "none needed" } else { "—" }), 14),
-                t.body,
-            )],
+            vec![span(kit::fit(d["account"].as_str().unwrap_or(if sandbox { "none needed" } else { "—" }), 14), t.body)],
         ),
     ];
     if let Some(stage) = d["load_stage"].as_str().filter(|s| *s != "ready") {
         let nodes = d["load_progress"]["world_nodes"].as_u64().map(|n| format!(" {}", kit::grouped(n))).unwrap_or_default();
-        rows.push(("loading", vec![span(format!("{stage}{nodes}"), t.amber)]));
+        rows.push(("loading", vec![span(kit::fit(&format!("{stage}{nodes}"), 14), t.amber)]));
     }
     if d["active_jobs"].is_number() {
         rows.push(("jobs", vec![span(count(&d["active_jobs"]), t.body)]));
     }
     let start = 12;
     if side.height > start + 1 {
-        put(frame, row(side, start), Line::from(span("STATUS", t.faint)));
+        put(frame, row(side, start), Line::from(span("status", t.faint)));
         for (i, (key, value)) in rows.into_iter().enumerate() {
             let r = row(side, start + 1 + i as u16);
             if r.height > 0 && r.y + 9 < side.bottom() {
@@ -155,7 +157,7 @@ pub(super) fn sidebar(frame: &mut Frame, app: &App, side: Rect, cell: Rect, t: T
     }
     if side.height >= 30 {
         let base = side.height - 8;
-        put(frame, row(side, base), Line::from(span("NEXT LAUNCH", t.faint)));
+        put(frame, row(side, base), Line::from(span("next launch", t.faint)));
         let values = [
             ("physics", if app.options.physics { "on" } else { "off" }.to_owned()),
             ("world", if app.options.lightweight { "lightweight" } else { "full" }.to_owned()),
@@ -168,71 +170,95 @@ pub(super) fn sidebar(frame: &mut Frame, app: &App, side: Rect, cell: Rect, t: T
         put_right(frame, row(side, base + 5), Line::from(span("auto · 10 MB buffer", t.faint)));
     }
     if side.height > 2 {
-        put(
-            frame,
-            row(side, side.height - 1),
-            Line::from(vec![span("ctrl+k", t.body), span("  all actions", t.faint)]),
-        );
+        put(frame, row(side, side.height - 1), Line::from(vec![span("ctrl+k", t.text), span("  all actions", t.muted)]));
     }
 }
 
 enum Meter {
+    /// A level against a full scale, with its note (a percentage).
     Gauge(f64, String),
     Spark(Vec<Option<f64>>),
     State(Vec<Span<'static>>),
-    /// A segmented bar, one segment per stage.
-    Steps(Vec<Color>),
+    /// The five stages of a game join: done, current, pending.
+    Steps(usize),
+    None,
 }
 /// How far a game join has come: signing in, finding a server, connecting,
-/// loading the world, starting Luau. Done stages are green, the current one
-/// amber, the rest unlit. None when there is no game join to show.
-fn join_steps(app: &App, t: Theme) -> Option<Vec<Color>> {
+/// loading the world, starting Luau. None when there is no join under way.
+fn join_done(app: &App) -> Option<usize> {
     if !matches!(app.target, Some(Target::Game(_) | Target::PrivateLink(_))) {
         return None;
     }
     let d = &app.telemetry;
-    let done = match phase(app) {
+    Some(match phase(app) {
         "starting" | "authenticating" => 0,
         "allocating" => 1,
         "connecting" | "teleporting" => 2,
-        "connected" if d["luau_ready"] == true => 5,
+        "connected" if d["luau_ready"] == true => return None,
         "connected" => 3 + usize::from(d["load_stage"].as_str().is_some_and(|s| s == "runtime" || s == "local_player")),
         _ => return None,
-    };
-    Some((0..5).map(|i| if i < done { t.green } else if i == done { t.amber } else { t.line_hi }).collect())
+    })
 }
 fn join_stage(app: &App) -> String {
     let d = &app.telemetry;
-    match (phase(app), &app.target) {
-        (_, Some(Target::Sandbox)) => "sandbox".into(),
-        ("starting" | "authenticating", _) => "signing in".into(),
-        ("allocating", _) => "finding a server".into(),
-        ("connecting", _) => "connecting".into(),
-        ("teleporting", _) => "teleporting".into(),
-        ("connected", _) if d["luau_ready"] == true => "in game".into(),
-        ("connected", _) => match d["load_progress"]["world_nodes"].as_u64() {
-            Some(n) => format!("loading world {}", kit::grouped(n)),
-            None => format!("loading {}", d["load_stage"].as_str().unwrap_or("world")),
+    match phase(app) {
+        "starting" | "authenticating" => "signing in…".into(),
+        "allocating" => "finding a server…".into(),
+        "connecting" => "connecting…".into(),
+        "teleporting" => "teleporting…".into(),
+        "connected" => match d["load_progress"]["world_nodes"].as_u64() {
+            Some(n) => format!("loading world {}…", kit::grouped(n)),
+            None => format!("loading {}…", d["load_stage"].as_str().unwrap_or("world")),
         },
-        ("error", _) => "stopped".into(),
-        ("ended", _) => "ended".into(),
-        _ => "worker".into(),
+        other => other.to_owned(),
     }
+}
+fn steps_spans(done: usize, width: u16, t: Theme) -> Vec<Span<'static>> {
+    let n = 5u16;
+    let seg = (width.saturating_sub(n - 1) / n).max(1);
+    let mono = theme::mono();
+    let mut spans = Vec::new();
+    for i in 0..n as usize {
+        if i > 0 {
+            spans.push(Span::raw(" "));
+        }
+        let w = if i + 1 == n as usize { width.saturating_sub((seg + 1) * (n - 1)) } else { seg } as usize;
+        spans.push(if i < done {
+            Span::styled("━".repeat(w), style(t.green).add_modifier(if mono { Modifier::BOLD } else { Modifier::empty() }))
+        } else if i == done {
+            span((if mono { "╍" } else { "━" }).repeat(w), t.amber)
+        } else {
+            span("─".repeat(w), t.line)
+        });
+    }
+    spans
 }
 struct Channel {
     label: &'static str,
+    /// A shorter label for one-row bridges.
     short: &'static str,
-    sub: &'static str,
-    /// The figure, for segment digits.
+    qualifier: &'static str,
+    /// The figure for the numerals, and its unit.
     figure: Option<String>,
     unit: &'static str,
-    /// The exact readout with its unit.
-    exact: Option<String>,
+    /// The exact readout row (figure, unit and context).
+    exact: Vec<Span<'static>>,
+    /// The value on a one-row bridge.
+    value: Option<String>,
+    /// Why there is no value.
+    reason: &'static str,
     meter: Meter,
-    caption: Vec<Span<'static>>,
 }
-fn channel_count(r: Rect) -> usize {
-    if r.width >= 150 {
+fn unit_spans(number: String, unit: &str, t: Theme) -> Vec<Span<'static>> {
+    let mut s = vec![span(number, t.text)];
+    if !unit.is_empty() {
+        s.push(span(format!(" {unit}"), t.muted));
+    }
+    s
+}
+/// Five channels (with Luau or messages) when there is studio room.
+fn channel_count(area: Rect) -> usize {
+    if area.width >= 180 && area.height >= 40 {
         5
     } else {
         4
@@ -249,8 +275,22 @@ fn channel_rects(r: Rect, n: usize) -> Vec<Rect> {
         })
         .collect()
 }
-pub(super) fn channel_dividers(r: Rect, _app: &App) -> Vec<u16> {
-    let rects = channel_rects(r, channel_count(r));
+/// The channels as laid out: one row of n channels, or two rows of two on
+/// a narrow terminal.
+fn layout(r: Rect, area: Rect) -> Vec<Rect> {
+    if area.width < 68 && r.height >= 2 {
+        let top = channel_rects(Rect::new(r.x, r.y, r.width, 1), 2);
+        let bottom = channel_rects(Rect::new(r.x, r.y + 1, r.width, 1), 2);
+        // memory, latency / peak, time
+        vec![top[0], bottom[0], top[1], bottom[1]]
+    } else if area.width < 68 {
+        channel_rects(r, 2)
+    } else {
+        channel_rects(r, channel_count(area))
+    }
+}
+pub(super) fn channel_dividers(r: Rect, area: Rect) -> Vec<u16> {
+    let rects = if area.width < 68 { channel_rects(Rect::new(r.x, r.y, r.width, 1), 2) } else { channel_rects(r, channel_count(area)) };
     rects.iter().take(rects.len().saturating_sub(1)).map(|c| c.right() + 1).collect()
 }
 fn rtt_history(app: &App, n: usize) -> Vec<Option<f64>> {
@@ -258,112 +298,154 @@ fn rtt_history(app: &App, n: usize) -> Vec<Option<f64>> {
     values.reverse();
     values
 }
+fn seconds_label(n: u64) -> String {
+    if n.is_multiple_of(3600) {
+        format!("{}h", n / 3600)
+    } else if n.is_multiple_of(60) {
+        format!("{}m", n / 60)
+    } else {
+        format!("{n}s")
+    }
+}
 fn channels(app: &App, t: Theme, n: usize, width: u16) -> Vec<Channel> {
     let d = &app.telemetry;
     let budget = d["ram_budget_bytes"].as_u64().unwrap_or(app.ram_budget.limit_bytes());
     let rss = d["rss_bytes"].as_u64();
     let peak = d["peak_sampled_rss_bytes"].as_u64();
-    let total = d["total_rss_bytes"].as_u64().or(rss);
+    let total = d["total_rss_bytes"].as_u64();
     let rtt = d["rtt_ms"].as_f64().filter(|v| v.is_finite());
     let history = rtt_history(app, width as usize);
     let low = history.iter().flatten().copied().reduce(f64::min);
     let high = history.iter().flatten().copied().reduce(f64::max);
+    let sandbox = matches!(app.target, Some(Target::Sandbox));
+    let mut latency_exact = rtt.map(|v| unit_spans(format!("{v:.0}"), "ms", t)).unwrap_or_default();
+    if let (Some(lo), Some(hi)) = (low, high) {
+        let range = if format!("{lo:.0}") == format!("{hi:.0}") { format!("{lo:.0}") } else { format!("{lo:.0}–{hi:.0}") };
+        latency_exact.extend([span("  range ", t.muted), span(range, t.text), span(" ms", t.muted)]);
+    }
     let latency = Channel {
-        label: "LATENCY",
-        short: "RTT",
-        sub: "transport",
+        label: "latency",
+        short: "rtt",
+        qualifier: "transport",
         figure: rtt.map(|v| format!("{v:.0}")),
         unit: "ms",
-        exact: rtt.map(|v| format!("{v:.0} ms")),
-        meter: Meter::Spark(history),
-        caption: match (low, high) {
-            (Some(lo), Some(hi)) => vec![span("range ", t.faint), span(format!("{lo:.0}–{hi:.0}"), t.body), span(" ms", t.faint)],
-            _ => vec![span("no transport yet", t.faint)],
-        },
+        exact: latency_exact,
+        value: rtt.map(|v| format!("{v:.0} ms")),
+        reason: if sandbox { "offline sandbox" } else { "no transport yet" },
+        meter: if rtt.is_some() { Meter::Spark(history) } else { Meter::None },
     };
     let mut list = if app.view == View::Network {
         let requests = d["ping_requests"].as_u64();
         let replies = d["ping_replies"].as_u64();
         let pending_pings = d["ping_pending"].as_u64();
+        let share = match (replies, requests) {
+            (Some(a), Some(b)) if b > 0 => Some(a as f64 / b as f64),
+            _ => None,
+        };
         vec![
             latency,
             Channel {
-                label: "PINGS",
-                short: "PINGS",
-                sub: "received",
+                label: "pings",
+                short: "pings",
+                qualifier: "from the server",
                 figure: requests.map(|v| v.to_string()),
                 unit: "",
-                exact: requests.map(kit::grouped),
-                meter: Meter::State(vec![span("from the server", t.faint)]),
-                caption: vec![span("requests", t.faint)],
+                exact: requests.map(|v| vec![span(kit::grouped(v), t.text), span(" received", t.muted)]).unwrap_or_default(),
+                value: requests.map(kit::grouped),
+                reason: "no pings yet",
+                meter: Meter::None,
             },
             Channel {
-                label: "REPLIES",
-                short: "REPLIES",
-                sub: "sent",
+                label: "replies",
+                short: "replies",
+                qualifier: "sent",
                 figure: replies.map(|v| v.to_string()),
                 unit: "",
-                exact: replies.map(kit::grouped),
-                meter: Meter::Gauge(
-                    match (replies, requests) {
-                        (Some(a), Some(b)) if b > 0 => a as f64 / b as f64,
-                        _ => 0.,
-                    },
-                    match (replies, requests) {
-                        (Some(a), Some(b)) if b > 0 => format!("{:.0}%", a as f64 / b as f64 * 100.),
-                        _ => "—".into(),
-                    },
-                ),
-                caption: vec![span("answered", t.faint)],
-            },
-            Channel {
-                label: "PENDING",
-                short: "PENDING",
-                sub: "awaiting",
-                figure: pending_pings.map(|v| v.to_string()),
-                unit: "",
-                exact: pending_pings.map(kit::grouped),
-                meter: Meter::State(match pending_pings {
-                    Some(0) => vec![span("● ", t.green), span("all answered", t.muted)],
-                    Some(_) => vec![span("● ", t.amber), span("awaiting reply", t.muted)],
-                    None => vec![span("○ ", t.faint), span("no pings yet", t.faint)],
-                }),
-                caption: vec![span("in flight", t.faint)],
-            },
-        ]
-    } else {
-        let gauge_note = |v: Option<u64>| v.map(|v| format!("{:.0}%", v as f64 / budget.max(1) as f64 * 100.)).unwrap_or("—".into());
-        let ratio = |v: Option<u64>| v.map_or(0., |v| v as f64 / budget.max(1) as f64);
-        let time = clock(app);
-        vec![
-            Channel {
-                label: "MEMORY",
-                short: "RSS",
-                sub: "client",
-                figure: rss.map(|v| format!("{:.1}", mb(v))),
-                unit: "MB",
-                exact: rss.map(|v| format!("{:.1} MB", mb(v))),
-                meter: Meter::Gauge(ratio(total), gauge_note(total)),
-                caption: match total {
-                    Some(v) => vec![span("total ", t.faint), span(format!("{:.0}", mb(v)), t.body), span(format!(" / {:.0}", mb(budget)), t.faint)],
-                    None => vec![span(format!("budget {:.0} MB", mb(budget)), t.faint)],
+                exact: replies.map(|v| vec![span(kit::grouped(v), t.text), span(" answered", t.muted)]).unwrap_or_default(),
+                value: replies.map(kit::grouped),
+                reason: "no replies yet",
+                meter: match share {
+                    Some(s) => Meter::Gauge(s, format!("{:.0}%", s * 100.)),
+                    None => Meter::None,
                 },
             },
             Channel {
-                label: "PEAK",
-                short: "PEAK",
-                sub: "sampled",
+                label: "pending",
+                short: "pending",
+                qualifier: "replies",
+                figure: pending_pings.map(|v| v.to_string()),
+                unit: "",
+                exact: pending_pings.map(|v| vec![span(kit::grouped(v), t.text), span(" in flight", t.muted)]).unwrap_or_default(),
+                value: pending_pings.map(kit::grouped),
+                reason: "no pings yet",
+                meter: match pending_pings {
+                    Some(0) => Meter::State(vec![span("● ", t.green), span("all answered", t.muted)]),
+                    Some(n) => Meter::State(vec![span("● ", t.amber), span(format!("{} in flight", kit::grouped(n)), t.muted)]),
+                    None => Meter::None,
+                },
+            },
+        ]
+    } else {
+        let percent = |v: u64| format!("{:.0}%", v as f64 / budget.max(1) as f64 * 100.);
+        let ratio = |v: u64| v as f64 / budget.max(1) as f64;
+        let time = clock(app);
+        let mut memory_exact = rss.map(|v| unit_spans(format!("{:.1}", mb(v)), "MB", t)).unwrap_or_default();
+        match total {
+            Some(v) => memory_exact.extend([
+                span("  total ", t.muted),
+                span(format!("{:.0}", mb(v)), t.text),
+                span(format!(" / {:.0}", mb(budget)), t.muted),
+            ]),
+            None if rss.is_some() => memory_exact.push(span(format!("  budget {:.0} MB", mb(budget)), t.muted)),
+            None => {}
+        }
+        let mut peak_exact = peak.map(|v| unit_spans(format!("{:.1}", mb(v)), "MB", t)).unwrap_or_default();
+        if peak.is_some() {
+            peak_exact.push(span("  highest so far", t.faint));
+        }
+        let joining = join_done(app);
+        let mut time_exact = time.map(|n| vec![span(duration(n), t.text)]).unwrap_or_default();
+        if stopped(app) {
+            time_exact.push(span("  stopped", t.red));
+        } else if joining.is_some() {
+            time_exact = vec![span(join_stage(app), t.muted)];
+        } else if time.is_some() {
+            time_exact.push(span(format!(" of {}", seconds_label(app.options.seconds)), t.muted));
+        }
+        vec![
+            Channel {
+                label: "memory",
+                short: "mem",
+                qualifier: "client",
+                figure: rss.map(|v| format!("{:.1}", mb(v))),
+                unit: "MB",
+                exact: memory_exact,
+                value: rss.map(|v| format!("{:.1} MB", mb(v))),
+                reason: "no sample yet",
+                meter: match total.or(rss) {
+                    Some(v) => Meter::Gauge(ratio(v), percent(v)),
+                    None => Meter::None,
+                },
+            },
+            Channel {
+                label: "peak",
+                short: "peak",
+                qualifier: "sampled",
                 figure: peak.map(|v| format!("{:.1}", mb(v))),
                 unit: "MB",
-                exact: peak.map(|v| format!("{:.1} MB", mb(v))),
-                meter: Meter::Gauge(ratio(peak), gauge_note(peak)),
-                caption: vec![span("highest so far", t.faint)],
+                exact: peak_exact,
+                value: peak.map(|v| format!("{:.1} MB", mb(v))),
+                reason: "no sample yet",
+                meter: match peak {
+                    Some(v) => Meter::Gauge(ratio(v), percent(v)),
+                    None => Meter::None,
+                },
             },
             latency,
             Channel {
-                label: if d["connected_seconds"].is_number() { "CONNECTED" } else { "WORKER TIME" },
-                short: "TIME",
-                sub: "",
+                label: if d["connected_seconds"].is_number() { "connected" } else { "worker time" },
+                short: "time",
+                qualifier: "",
                 figure: time.map(|n| {
                     let n = n.max(0.) as u64;
                     if n >= 3600 {
@@ -373,12 +455,14 @@ fn channels(app: &App, t: Theme, n: usize, width: u16) -> Vec<Channel> {
                     }
                 }),
                 unit: if time.is_some_and(|n| n >= 3600.) { "h" } else { "" },
-                exact: time.map(duration),
-                meter: match join_steps(app, t) {
-                    Some(steps) => Meter::Steps(steps),
-                    None => Meter::State(status_spans(app, t)),
+                exact: time_exact,
+                value: time.map(duration),
+                reason: "not started",
+                meter: match (joining, time) {
+                    (Some(done), _) => Meter::Steps(done),
+                    (None, Some(n)) => Meter::Gauge(n / app.options.seconds.max(1) as f64, String::new()),
+                    _ => Meter::None,
                 },
-                caption: vec![span(join_stage(app), t.faint)],
             },
         ]
     };
@@ -386,38 +470,42 @@ fn channels(app: &App, t: Theme, n: usize, width: u16) -> Vec<Channel> {
         list.push(if app.view == View::Network {
             let messages = d["messages_received"].as_u64();
             Channel {
-                label: "MESSAGES",
-                short: "MSGS",
-                sub: "received",
+                label: "messages",
+                short: "msgs",
+                qualifier: "received",
                 figure: messages.map(compact),
                 unit: "",
-                exact: messages.map(kit::grouped),
-                meter: Meter::State(match d["last_packet_age_seconds"].as_f64() {
-                    Some(age) => vec![span("last packet ", t.faint), span(format!("{age:.2}s"), t.body), span(" ago", t.faint)],
-                    None => vec![span("no packets yet", t.faint)],
-                }),
-                caption: vec![span("application messages", t.faint)],
+                exact: match d["last_packet_age_seconds"].as_f64() {
+                    Some(age) => vec![span("last packet ", t.muted), span(format!("{age:.2}s"), t.text), span(" ago", t.muted)],
+                    None => vec![],
+                },
+                value: messages.map(kit::grouped),
+                reason: "no packets yet",
+                meter: Meter::None,
             }
         } else {
             let jobs = d["active_jobs"].as_u64();
             Channel {
-                label: "LUAU",
-                short: "LUAU",
-                sub: "jobs",
+                label: "luau",
+                short: "luau",
+                qualifier: "jobs",
                 figure: jobs.map(|v| v.to_string()),
                 unit: "",
-                exact: jobs.map(|v| format!("{v} active")),
-                meter: Meter::State(if d["luau_ready"] == true {
-                    vec![span("● ", t.green), span("ready", t.muted)]
-                } else {
-                    vec![span("○ ", t.faint), span("waiting", t.faint)]
-                }),
-                caption: vec![
-                    span(count(&d["vm_requests"]), t.body),
-                    span(" calls  ", t.faint),
-                    span(count(&d["pending_tasks"]), t.body),
-                    span(" tasks", t.faint),
-                ],
+                exact: jobs
+                    .map(|v| {
+                        vec![
+                            span(v.to_string(), t.text),
+                            span(" active · ", t.muted),
+                            span(count(&d["vm_requests"]), t.text),
+                            span(" calls · ", t.muted),
+                            span(count(&d["pending_tasks"]), t.text),
+                            span(" tasks", t.muted),
+                        ]
+                    })
+                    .unwrap_or_default(),
+                value: jobs.map(|v| format!("{v} active")),
+                reason: "no Luau yet",
+                meter: Meter::State(ready_spans(app, t)),
             }
         });
     }
@@ -427,10 +515,11 @@ fn channels(app: &App, t: Theme, n: usize, width: u16) -> Vec<Channel> {
 fn meter(frame: &mut Frame, r: Rect, m: &Meter, t: Theme) {
     match m {
         Meter::Gauge(ratio, note) => {
-            let note_w = note.chars().count() as u16 + 1;
-            let gauge_w = r.width.saturating_sub(note_w);
-            let mut spans = kit::gauge(*ratio, gauge_w, t.accent, t.line_hi);
-            spans.push(span(format!("{note:>w$}", w = note_w as usize), t.body));
+            let note_w = if note.is_empty() { 0 } else { note.chars().count() as u16 + 1 };
+            let mut spans = kit::gauge(*ratio, r.width.saturating_sub(note_w), t.accent, t.line);
+            if !note.is_empty() {
+                spans.push(span(format!("{note:>w$}", w = note_w as usize), t.text));
+            }
             put(frame, r, Line::from(spans));
         }
         Meter::Spark(values) => {
@@ -438,7 +527,7 @@ fn meter(frame: &mut Frame, r: Rect, m: &Meter, t: Theme) {
             let tail: Vec<Option<f64>> = values.iter().rev().take(width).rev().copied().collect();
             let pad = width.saturating_sub(tail.len());
             if tail.iter().all(Option::is_none) {
-                put(frame, r, Line::from(span("─".repeat(width), t.line_hi)));
+                put(frame, r, Line::from(span("─".repeat(width), t.line)));
             } else {
                 let (low, high) = kit::spark_range(&tail);
                 let line = kit::sparkline(&tail, low, high);
@@ -446,246 +535,310 @@ fn meter(frame: &mut Frame, r: Rect, m: &Meter, t: Theme) {
             }
         }
         Meter::State(spans) => put(frame, r, Line::from(kit::clip(spans.clone(), r.width as usize))),
-        Meter::Steps(colors) => {
-            let n = colors.len().max(1) as u16;
-            let seg = (r.width.saturating_sub(n - 1) / n).max(1);
-            let mut spans = Vec::new();
-            for (i, color) in colors.iter().enumerate() {
-                if i > 0 {
-                    spans.push(Span::raw(" "));
-                }
-                let w = if i + 1 == colors.len() { r.width.saturating_sub((seg + 1) * (n - 1)) } else { seg };
-                spans.push(span("━".repeat(w as usize), *color));
-            }
-            put(frame, r, Line::from(spans));
-        }
+        Meter::Steps(done) => put(frame, r, Line::from(steps_spans(*done, r.width, t))),
+        Meter::None => {}
     }
 }
-pub(super) fn metrics(frame: &mut Frame, app: &App, r: Rect, t: Theme) {
-    let n = channel_count(r);
-    let rects = channel_rects(r, n);
+/// The bridge: a channel per measurement. Tall bridges show each figure in
+/// numerals over a meter and an exact readout; short ones show one row.
+pub(super) fn metrics(frame: &mut Frame, app: &App, r: Rect, area: Rect, t: Theme) {
+    let n = if area.width < 68 { 4 } else { channel_count(area) };
+    let rects = layout(r, area);
     let width = rects.first().map_or(0, |c| c.width);
-    for (c, ch) in rects.iter().zip(channels(app, t, n, width)) {
-        let label = if c.width < 18 { ch.short } else { ch.label };
-        let exact = ch.exact.clone();
-        let exact_spans = |emphasis: bool| -> Vec<Span<'static>> {
-            match &exact {
-                Some(text) => {
-                    let (number, unit) = text.split_once(' ').unwrap_or((text.as_str(), ""));
-                    let mut s = vec![if emphasis { bold(number.to_owned(), t.text) } else { span(number.to_owned(), t.text) }];
-                    if !unit.is_empty() {
-                        s.push(span(format!(" {unit}"), t.muted));
+    let list = channels(app, t, n, width);
+    if area.width < 68 {
+        // Narrow: memory | latency over peak | clock, no gauges; one row
+        // keeps memory | latency.
+        let picks: Vec<&Channel> = if r.height >= 2 { list.iter().collect() } else { list.iter().step_by(2).collect() };
+        for (c, ch) in rects.iter().zip(picks) {
+            let value = ch.value.clone().map(|v| {
+                let (number, unit) = v.split_once(' ').unwrap_or((v.as_str(), ""));
+                Line::from(unit_spans(number.to_owned(), unit, t))
+            });
+            let clock = ch.short == "time";
+            if !clock {
+                put(frame, *c, Line::from(span(ch.label, t.muted)));
+            }
+            match value {
+                Some(line) if clock => put(frame, *c, line),
+                Some(line) => put_right(frame, *c, line),
+                None => put_right(frame, *c, Line::from(span("—", t.muted))),
+            }
+        }
+        return;
+    }
+    if r.height >= 6 {
+        // One size for the whole row: numerals only when every measured
+        // figure fits, decimals dropped first.
+        let plans: Vec<Option<String>> = rects
+            .iter()
+            .zip(&list)
+            .map(|(c, ch)| ch.figure.as_deref().and_then(|f| kit::big_figure(f, ch.unit, c.width)))
+            .collect();
+        let big = list.iter().zip(&plans).all(|(ch, plan)| ch.figure.is_none() || plan.is_some());
+        for ((c, ch), plan) in rects.iter().zip(&list).zip(&plans) {
+            put(frame, row(*c, 0), Line::from(span(ch.label, t.muted)));
+            if !ch.qualifier.is_empty() && c.width >= 20 {
+                put_right(frame, row(*c, 0), Line::from(span(ch.qualifier, t.faint)));
+            }
+            match (&ch.figure, plan) {
+                (Some(_), Some(text)) if big => {
+                    kit::draw_numerals(frame, c.x, c.y + 1, text, t.text);
+                    if !ch.unit.is_empty() {
+                        let x = c.x + kit::numerals_width(text).unwrap_or(0) + 1;
+                        put(frame, Rect::new(x, c.y + 3, c.right().saturating_sub(x), 1), Line::from(span(ch.unit, t.muted)));
                     }
-                    s
                 }
-                None => vec![span("—", t.faint)],
-            }
-        };
-        if c.height >= 6 {
-            put(frame, row(*c, 0), Line::from(span(label, t.muted)));
-            if !ch.sub.is_empty() {
-                put_right(frame, row(*c, 0), Line::from(span(ch.sub, t.faint)));
-            }
-            let figure = ch.figure.clone().unwrap_or("--".into());
-            let unit_w = if ch.unit.is_empty() { 0 } else { ch.unit.len() as u16 + 1 };
-            if kit::segment_width(&figure) + unit_w <= c.width {
-                let color = if ch.figure.is_some() { t.text } else { t.line_hi };
-                kit::segments(frame, c.x, c.y + 1, &figure, color);
-                if !ch.unit.is_empty() {
-                    put(
-                        frame,
-                        Rect::new(c.x + kit::segment_width(&figure) + 1, c.y + 3, unit_w, 1),
-                        Line::from(span(ch.unit, t.muted)),
-                    );
+                (Some(figure), _) => {
+                    let mut value = vec![bold(figure.clone(), t.text)];
+                    if !ch.unit.is_empty() {
+                        value.push(span(format!(" {}", ch.unit), t.muted));
+                    }
+                    put(frame, row(*c, 2), Line::from(value));
                 }
-            } else {
-                put(frame, row(*c, 2), Line::from(exact_spans(true)));
+                (None, _) => put(frame, row(*c, 2), Line::from(span("—", t.muted))),
             }
             meter(frame, row(*c, 4), &ch.meter, t);
-            let mut caption = exact_spans(false);
-            caption.push(span("  ", t.faint));
-            caption.extend(ch.caption.clone());
-            put(frame, row(*c, 5), Line::from(kit::clip(caption, c.width as usize)));
-        } else if c.height == 1 {
-            let value = Line::from(exact_spans(true));
-            let room = (c.width as usize).saturating_sub(value.width() + 1);
-            let label = [ch.label, ch.short].into_iter().find(|l| l.len() <= room).unwrap_or("");
-            put(frame, row(*c, 0), Line::from(span(label, t.muted)));
-            put_right(frame, row(*c, 0), value);
-        } else if c.height >= 3 {
-            put(frame, row(*c, 0), Line::from(span(label, t.muted)));
-            if !ch.sub.is_empty() && c.width >= 22 {
-                put_right(frame, row(*c, 0), Line::from(span(ch.sub, t.faint)));
-            }
-            put(frame, row(*c, 1), Line::from(exact_spans(true)));
-            meter(frame, row(*c, 2), &ch.meter, t);
-        } else {
-            let value = Line::from(exact_spans(true));
-            let room = (c.width as usize).saturating_sub(value.width() + 1);
-            let label = [ch.label, ch.short].into_iter().find(|l| l.len() <= room).unwrap_or("");
-            put(frame, row(*c, 0), Line::from(span(label, t.muted)));
-            put_right(frame, row(*c, 0), value);
-            meter(frame, row(*c, 1), &ch.meter, t);
+            let exact = if ch.figure.is_none() && ch.exact.is_empty() { vec![span(ch.reason, t.faint)] } else { ch.exact.clone() };
+            put(frame, row(*c, 5), Line::from(kit::clip(exact, c.width as usize)));
         }
+        return;
+    }
+    // One row: the label and the value; a stopped session says so.
+    for (c, ch) in rects.iter().zip(&list) {
+        let value = match &ch.value {
+            Some(_) if ch.short == "time" && stopped(app) => Line::from(span("stopped", t.red)),
+            Some(v) => {
+                let (number, unit) = v.split_once(' ').unwrap_or((v.as_str(), ""));
+                Line::from(unit_spans(number.to_owned(), unit, t))
+            }
+            None => Line::from(span("—", t.muted)),
+        };
+        let room = (c.width as usize).saturating_sub(value.width() + 1);
+        let label = [ch.label, ch.short].into_iter().find(|l| l.len() <= room).unwrap_or("");
+        put(frame, *c, Line::from(span(label, t.muted)));
+        put_right(frame, *c, value);
     }
 }
 
+/// The welcome, centred as one stack: the mark (when there is room and
+/// colour for it), what is going on, and the two ways to start.
+struct Welcome {
+    mark: Option<Rect>,
+    copy: Rect,
+    actions: [Rect; 2],
+    side_by_side: bool,
+}
+const PRIMARY: &str = " f2  find a game → ";
+const SECONDARY: &str = " :sandbox  try local sandbox ";
+/// Whether the welcome shows the R mark: 256 colours or more, pictures on,
+/// and not on the terminal's own colours.
+pub(super) fn mark_shown(app: &App, t: Theme) -> bool {
+    theme::pictures() && !t.ansi && app.images.borrow().enabled()
+}
+fn welcome_layout(area: Rect, mark: bool) -> Welcome {
+    let copy_w = area.width.min(60);
+    let primary_w = PRIMARY.chars().count() as u16;
+    let secondary_w = SECONDARY.chars().count() as u16;
+    let side_by_side = area.width >= primary_w + secondary_w + 4;
+    let lines = if area.width >= 60 { 3 } else { 4 };
+    let actions_h = if side_by_side { 3 } else { 4 };
+    let mark_h = if mark && area.height >= 14 + lines + actions_h { 8.min(area.height / 3) } else { 0 };
+    let gap = |h: u16| if h > 0 { 2 } else { 0 };
+    let total = mark_h + gap(mark_h) + lines + 1 + actions_h;
+    let mut y = area.y + area.height.saturating_sub(total) / 2;
+    let mark = (mark_h > 0).then(|| {
+        let w = mark_h * 2;
+        let r = Rect::new(area.x + area.width.saturating_sub(w) / 2, y, w.min(area.width), mark_h);
+        y += mark_h + 2;
+        r
+    });
+    let copy = Rect::new(area.x + area.width.saturating_sub(copy_w) / 2, y, copy_w, lines.min(area.bottom().saturating_sub(y)));
+    y += lines + 1;
+    let actions = if side_by_side {
+        let x = area.x + area.width.saturating_sub(primary_w + secondary_w + 2) / 2;
+        [Rect::new(x, y, primary_w, 3), Rect::new(x + primary_w + 2, y, secondary_w, 3)]
+    } else {
+        let w = secondary_w.min(area.width);
+        let x = area.x + area.width.saturating_sub(w) / 2;
+        [Rect::new(x, y, w, 1), Rect::new(x, y + 2, w, 1)]
+    };
+    let clip = |r: Rect| r.intersection(area);
+    Welcome { mark, copy, actions: [clip(actions[0]), clip(actions[1])], side_by_side }
+}
 pub(super) fn welcome_area(body: Rect) -> Rect {
     inner(body)
 }
-fn welcome_layout(area: Rect) -> (Option<Rect>, Rect) {
-    if area.width >= 90 && area.height >= 14 {
-        let mark_w = 28.min(area.width / 3);
-        let mark_h = (mark_w / 2).min(area.height);
-        let mark = Rect::new(area.x + 2, area.y + area.height.saturating_sub(mark_h) / 2, mark_w, mark_h);
-        let x = mark.right() + 6;
-        (Some(mark), Rect::new(x, area.y, area.right().saturating_sub(x), area.height))
-    } else {
-        (None, area)
-    }
-}
-fn welcome_top(copy: Rect) -> u16 {
-    copy.y + copy.height.saturating_sub(9) / 2
-}
-pub(super) fn welcome_actions(area: Rect) -> [(Rect, Action); 2] {
-    let (_, copy) = welcome_layout(area);
-    let width = 34.min(copy.width);
-    let y = (welcome_top(copy) + 6).min(copy.bottom().saturating_sub(2));
-    [
-        (Rect::new(copy.x, y, width, 1), Action::Search),
-        (Rect::new(copy.x, y + 1, width, 1), Action::Sandbox),
-    ]
+/// The click targets: the row with each button's label.
+pub(super) fn welcome_actions(area: Rect, mark: bool) -> [(Rect, Action); 2] {
+    let w = welcome_layout(area, mark);
+    let label_row = |r: Rect| if w.side_by_side && r.height >= 3 { Rect::new(r.x, r.y + 1, r.width, 1) } else { Rect::new(r.x, r.y, r.width, 1.min(r.height)) };
+    [(label_row(w.actions[0]), Action::Search), (label_row(w.actions[1]), Action::Sandbox)]
 }
 pub(super) fn welcome(frame: &mut Frame, app: &App, body: Rect, t: Theme) {
-    kit::title(frame, body.x + 1, body.y, body.width.saturating_sub(4), vec![bold("NO SESSION", t.text)]);
     let area = welcome_area(body);
     if area.height < 4 {
         return;
     }
-    let (mark, copy) = welcome_layout(area);
-    if let Some(mark) = mark {
-        if !(workspace_visible(app) && draw_mark(frame, app, Slot::Welcome, mark, t)) {
-            frame.render_widget(
-                Paragraph::new(vec![Line::from(bold("rove", t.accent_text))]).alignment(Alignment::Center),
-                Rect::new(mark.x, mark.y + mark.height / 2, mark.width, 1),
-            );
+    let shown = mark_shown(app, t);
+    let w = welcome_layout(area, shown);
+    if let Some(mark) = w.mark {
+        if workspace_visible(app) {
+            draw_mark(frame, app, Slot::Welcome, mark, t);
         }
     }
-    let y = welcome_top(copy);
-    let text = Rect::new(copy.x, y, copy.width, 5.min(copy.bottom().saturating_sub(y)));
-    frame.render_widget(
-        Paragraph::new(vec![
-            Line::from(span("READY", t.muted)),
-            Line::from(""),
-            Line::from(bold("Nothing is running yet.", t.text)),
-            Line::from(span(
-                "Join a game to measure memory, latency and scripts live, or try Luau in a local sandbox.",
-                t.muted,
-            )),
-        ])
-        .wrap(Wrap { trim: true }),
-        text,
-    );
-    for (i, (r, _)) in welcome_actions(area).iter().enumerate() {
-        let line = if i == 0 {
-            Line::from(vec![span(" f2", t.bg), span("        find a game", t.bg), span(" → ", t.bg)])
-        } else {
-            Line::from(vec![span(" :sandbox", t.muted), span("  try local sandbox", t.text)])
-        };
+    let text = "Join a game to measure memory, latency and scripts live, or try Luau in a local sandbox.";
+    let mut lines = vec![Line::from(bold("Nothing is running yet.", t.text))];
+    lines.extend(kit::wrap(text, w.copy.width as usize, 3).into_iter().map(|l| Line::from(span(l, t.muted))));
+    frame.render_widget(Paragraph::new(lines).alignment(Alignment::Center), w.copy);
+    let [(primary, _), (secondary, _)] = welcome_actions(area, shown);
+    button(frame, w.actions[0], primary, PRIMARY.trim(), t, true);
+    button(frame, w.actions[1], secondary, SECONDARY.trim(), t, false);
+}
+/// A button: the primary filled with the accent, the secondary outlined.
+/// `label_row` is the row the label sits on (inside `r`).
+pub(super) fn button(frame: &mut Frame, r: Rect, label_row: Rect, label: &str, t: Theme, primary: bool) {
+    if r.is_empty() {
+        return;
+    }
+    let plain = theme::plain(&t);
+    if primary {
+        if r.height >= 3 && !plain {
+            // Half a row of the accent above and below the label.
+            put(frame, Rect::new(r.x, r.y, r.width, 1), Line::from(span("▄".repeat(r.width as usize), t.accent)));
+            put(frame, Rect::new(r.x, r.bottom() - 1, r.width, 1), Line::from(span("▀".repeat(r.width as usize), t.accent)));
+        }
         frame.render_widget(
-            Paragraph::new(line).style(if i == 0 {
-                style(t.bg).bg(t.accent).add_modifier(Modifier::BOLD)
-            } else {
-                style(t.text).bg(t.raised)
-            }),
-            *r,
+            Paragraph::new(label.to_owned()).alignment(Alignment::Center).style(style(t.bg).bg(t.accent).add_modifier(Modifier::BOLD)),
+            label_row,
         );
+    } else {
+        if r.height >= 3 {
+            let mut lines = Lines::new(r);
+            lines.rect(r);
+            lines.render(frame.buffer_mut(), t.line_hi);
+        }
+        let mut s = style(t.text);
+        if plain {
+            s = s.add_modifier(Modifier::BOLD);
+        }
+        let (key, rest) = label.split_once("  ").unwrap_or(("", label));
+        let line = if key.is_empty() {
+            Line::from(Span::styled(rest.to_owned(), s))
+        } else {
+            Line::from(vec![span(format!("{key}  "), t.muted), Span::styled(rest.to_owned(), s)])
+        };
+        frame.render_widget(Paragraph::new(line).alignment(Alignment::Center), label_row);
     }
 }
 
-/// What is running: the game's cover and facts, or the sandbox's.
-pub(super) fn session_card(frame: &mut Frame, app: &App, cell: Rect, t: Theme) {
-    kit::title(frame, cell.x + 1, cell.y, cell.width.saturating_sub(4), vec![bold("SESSION", t.text)]);
+/// What is running: the game's cover and facts, or the sandbox's. With the
+/// rail on screen, the rows it already shows (luau, jobs) are left out here.
+/// The facts come first; the cover takes the room that is left.
+pub(super) fn session_card(frame: &mut Frame, app: &App, cell: Rect, t: Theme, rail: bool) {
+    kit::title(frame, cell.x + 1, cell.y, cell.width.saturating_sub(4), vec![bold("session", t.text)]);
     let inside = inner(cell);
     if inside.height < 2 {
         return;
     }
     let d = &app.telemetry;
-    let mut facts: Vec<(&str, Vec<Span<'static>>)> = vec![("state", status_spans(app, t))];
-    let mut y = inside.y;
-    match app.target.as_ref() {
-        Some(Target::Game(game)) => {
-            let rows_needed = 7;
-            if inside.height >= rows_needed + 6 && workspace_visible(app) {
-                let cover_h = (inside.height - rows_needed).min(inside.width / 2 + 1);
-                let cover = Rect::new(inside.x, y, inside.width, cover_h);
-                let art = app.images.borrow().art.get(game.place_id).and_then(|a| a.pictures.first()).cloned();
-                let drawn = match art {
-                    Some(image) => picture(app, frame, Slot::Session, ImageKey::new(game.place_id, 0, app.theme, cover), cover, t, || Source::Picture(image)),
-                    None => false,
-                };
-                if !drawn {
-                    gallery::placeholder(frame, cover, t, if theme::pictures() { "loading artwork…" } else { "" });
-                }
-                y += cover_h + 1;
-            }
-            put(frame, Rect::new(inside.x, y, inside.width, 1), Line::from(bold(kit::fit(&kit::name(&game.name), inside.width as usize), t.text)));
-            y += 1;
-            if !game.creator.is_empty() {
-                put(frame, Rect::new(inside.x, y, inside.width, 1), Line::from(span(kit::fit(&game.creator, inside.width as usize), t.muted)));
-                y += 1;
-            }
-            facts.push(("place", vec![span(game.place_id.to_string(), t.body)]));
-            if let Some(job) = d["job_id"].as_str() {
-                facts.push(("server", vec![span(kit::fit(job, 13), t.body)]));
-            }
-            if let Some(account) = d["account"].as_str() {
-                facts.push(("account", vec![span(kit::fit(account, 18), t.body)]));
-            }
-        }
-        _ => {
-            let name = app.target.as_ref().map(Target::name).unwrap_or("no session");
-            put(frame, Rect::new(inside.x, y, inside.width, 1), Line::from(bold(name.to_owned(), t.text)));
-            put(
-                frame,
-                Rect::new(inside.x, y + 1, inside.width, 1),
-                Line::from(span(kit::fit("official VM · fixture world", inside.width as usize), t.muted)),
-            );
-            y += 2;
-            facts.push(("luau", if d["luau_ready"] == true {
-                vec![span("● ", t.green), span("ready", t.body)]
-            } else {
-                vec![span("○ ", t.faint), span("waiting", t.muted)]
-            }));
-            facts.push(("jobs", vec![span(count(&d["active_jobs"]), t.body)]));
-            facts.push(("vm calls", vec![span(count(&d["vm_requests"]), t.body)]));
-            facts.push(("tasks", vec![span(count(&d["pending_tasks"]), t.body)]));
+    let value_w = (inside.width as usize).saturating_sub(10).max(4);
+    let mut facts: Vec<(&str, Vec<Span<'static>>)> = vec![];
+    if let Some(Target::Game(game)) = &app.target {
+        // A game joined by its place ID is already named by it.
+        if game.name != format!("place {}", game.place_id) {
+            facts.push(("place", vec![span(game.place_id.to_string(), t.text)]));
         }
     }
-    if let Some(stage) = d["load_stage"].as_str() {
+    if let Some(job) = d["job_id"].as_str() {
+        facts.push(("server", vec![span(kit::fit(job, value_w.min(18)), t.text)]));
+    }
+    if let Some(account) = d["account"].as_str() {
+        facts.push(("account", vec![span(kit::fit(account, value_w), t.text)]));
+    }
+    if !rail {
+        facts.push(("luau", ready_spans(app, t)));
+        if d["active_jobs"].is_number() {
+            facts.push(("jobs", vec![span(count(&d["active_jobs"]), t.text)]));
+        }
+    }
+    if d["vm_requests"].is_number() {
+        facts.push(("vm calls", vec![span(count(&d["vm_requests"]), t.text)]));
+    }
+    if d["pending_tasks"].is_number() {
+        facts.push(("tasks", vec![span(count(&d["pending_tasks"]), t.text)]));
+    }
+    if let Some(stage) = d["load_stage"].as_str().filter(|s| *s != "ready") {
         let nodes = d["load_progress"]["world_nodes"].as_u64().map(|n| format!(" · {} nodes", kit::grouped(n))).unwrap_or_default();
-        facts.push(("stage", vec![span(format!("{stage}{nodes}"), if stage == "ready" { t.body } else { t.amber })]));
+        facts.push(("stage", vec![span(kit::fit(&format!("{stage}{nodes}"), value_w), t.amber)]));
+    }
+    let (name, sub) = match &app.target {
+        Some(Target::Game(game)) => (kit::name(&game.name), (!game.creator.is_empty()).then(|| game.creator.clone())),
+        Some(Target::Sandbox) => ("local Luau sandbox".to_owned(), Some("official VM · fixture world".to_owned())),
+        Some(other) => (other.name().to_owned(), None),
+        None => ("no session".to_owned(), None),
+    };
+    let text_rows = 1 + u16::from(sub.is_some()) + 1 + facts.len() as u16 + 1;
+    let mut y = inside.y;
+    if let Some(Target::Game(game)) = &app.target {
+        let room = inside.height.saturating_sub(text_rows + 1);
+        if room >= 5 && workspace_visible(app) {
+            let cover = gallery::cover(Rect::new(inside.x, y, inside.width, room));
+            let art = app.images.borrow().art.get(game.place_id).and_then(|a| a.pictures.first()).cloned();
+            let drawn = match art {
+                Some(image) => picture(app, frame, Slot::Session, ImageKey::new(game.place_id, 0, app.theme, cover), cover, t, || Source::Picture(image)),
+                None => false,
+            };
+            if !drawn {
+                let loading = app.images.borrow().enabled();
+                gallery::placeholder(frame, cover, t, if loading { "loading artwork…" } else { "" });
+            }
+            y += cover.height + 1;
+        }
+    }
+    put(frame, Rect::new(inside.x, y, inside.width, 1), Line::from(bold(kit::fit(&name, inside.width as usize), t.text)));
+    y += 1;
+    if let Some(sub) = sub {
+        put(frame, Rect::new(inside.x, y, inside.width, 1), Line::from(span(kit::fit(&sub, inside.width as usize), t.muted)));
+        y += 1;
     }
     y += 1;
     for (key, value) in facts {
-        if y >= inside.bottom() {
+        if y + 1 >= inside.bottom() {
             break;
         }
         spec(frame, Rect::new(inside.x, y, inside.width, 1), key, value, t);
         y += 1;
     }
-    if inside.bottom() > y + 1 {
-        put(frame, row(inside, inside.height - 1), Line::from(vec![span("f2", t.body), span(" switch game", t.faint)]));
+    if inside.bottom() > y {
+        put(frame, row(inside, inside.height - 1), Line::from(vec![span("f2", t.text), span(" switch game", t.muted)]));
     }
 }
 
-/// Every transport counter the session reports, as a two-column table.
+/// Every transport counter the session reports, as a table with dotted
+/// leaders: two columns on wide terminals.
 pub(super) fn network_details(frame: &mut Frame, app: &App, cell: Rect, t: Theme) {
-    kit::title(frame, cell.x + 1, cell.y, cell.width.saturating_sub(4), vec![bold("TRAFFIC", t.text)]);
+    kit::title(frame, cell.x + 1, cell.y, cell.width.saturating_sub(4), vec![bold("traffic", t.text)]);
     let inside = inner(cell);
     let d = &app.telemetry;
     let ms = |v: &Value| v.as_f64().map(|n| format!("{n:.0} ms")).unwrap_or("—".into());
-    let fields: Vec<(&str, String)> = vec![
+    let fields = traffic_fields(d, ms);
+    let columns = if two_columns(inside.width, narrow(frame.area())) { 2 } else { 1 };
+    let per = fields.len().div_ceil(columns).min(inside.height as usize).max(1);
+    let col_w = if columns == 2 { (inside.width - 6) / 2 } else { inside.width.min(64) };
+    for (i, (key, value)) in fields.into_iter().enumerate() {
+        let (col, r) = (i / per, i % per);
+        if col >= columns {
+            break;
+        }
+        let x = inside.x + col as u16 * (col_w + 6);
+        let rect = Rect::new(x, inside.y + r as u16, col_w, 1);
+        let shown = if value == "—" { span(value, t.faint) } else { span(value, t.text) };
+        put(frame, rect, kit::leaders(vec![span(key, t.muted)], vec![shown], col_w as usize, t.faint));
+    }
+}
+fn traffic_fields(d: &Value, ms: impl Fn(&Value) -> String) -> Vec<(&'static str, String)> {
+    vec![
         ("application messages", count(&d["messages_received"])),
         ("ping requests received", count(&d["ping_requests"])),
         ("ping replies sent", count(&d["ping_replies"])),
@@ -701,18 +854,18 @@ pub(super) fn network_details(frame: &mut Frame, app: &App, cell: Rect, t: Theme
         ("contact packets sent", count(&d["physics_contact_packets_sent"])),
         ("receive lag", ms(&d["receive_lag_ms"])),
         ("vm queue lag", ms(&d["vm_queue_lag_ms"])),
-    ];
-    let columns = if inside.width >= 84 { 2 } else { 1 };
-    let per = (inside.height as usize).max(1);
-    let col_w = if columns == 2 { (inside.width - 4) / 2 } else { inside.width.min(60) };
-    for (i, (key, value)) in fields.into_iter().enumerate() {
-        let (col, r) = (i / per, i % per);
-        if col >= columns {
-            break;
-        }
-        let x = inside.x + col as u16 * (col_w + 4);
-        let rect = Rect::new(x, inside.y + r as u16, col_w, 1);
-        spec(frame, rect, key, vec![span(value.clone(), if value == "—" { t.faint } else { t.text })], t);
+    ]
+}
+/// Two columns of counters when both fit (never on a phone).
+fn two_columns(inside_width: u16, narrow: bool) -> bool {
+    !narrow && inside_width >= 70
+}
+/// Rows the traffic table needs in a module `width` cells wide.
+pub(super) fn traffic_rows(width: u16, narrow: bool) -> u16 {
+    if two_columns(inner(Rect::new(0, 0, width, 3)).width, narrow) {
+        6
+    } else {
+        12
     }
 }
 
@@ -722,25 +875,28 @@ mod tests {
     use crate::backend::Options;
     #[test]
     fn join_progress_lights_the_stages_a_game_join_has_passed() {
-        let t = THEMES[0];
         let mut app = App::new(Options::default(), None);
-        assert!(join_steps(&app, t).is_none(), "no game, no join bar");
+        assert!(join_done(&app).is_none(), "no game, no join bar");
         app.target = Some(Target::Game(crate::search::direct("189707").unwrap()));
-        for (telemetry, green, amber) in [
-            (serde_json::json!({"phase":"authenticating"}), 0, Some(0)),
-            (serde_json::json!({"phase":"allocating"}), 1, Some(1)),
-            (serde_json::json!({"phase":"connecting"}), 2, Some(2)),
-            (serde_json::json!({"phase":"connected","load_stage":"world","load_progress":{"world_nodes":1284}}), 3, Some(3)),
-            (serde_json::json!({"phase":"connected","luau_ready":true,"load_stage":"ready"}), 5, None),
+        for (telemetry, done) in [
+            (serde_json::json!({"phase":"authenticating"}), Some(0)),
+            (serde_json::json!({"phase":"allocating"}), Some(1)),
+            (serde_json::json!({"phase":"connecting"}), Some(2)),
+            (serde_json::json!({"phase":"connected","load_stage":"world","load_progress":{"world_nodes":1284}}), Some(3)),
+            (serde_json::json!({"phase":"connected","load_stage":"runtime"}), Some(4)),
+            (serde_json::json!({"phase":"connected","luau_ready":true,"load_stage":"ready"}), None),
         ] {
             app.telemetry = telemetry;
-            let steps = join_steps(&app, t).unwrap();
-            assert_eq!(steps.iter().filter(|c| **c == t.green).count(), green);
-            assert_eq!(steps.iter().position(|c| *c == t.amber), amber);
+            assert_eq!(join_done(&app), done);
         }
         app.telemetry = serde_json::json!({"phase":"connected","load_stage":"world","load_progress":{"world_nodes":1284}});
-        assert_eq!(join_stage(&app), "loading world 1,284");
+        assert_eq!(join_stage(&app), "loading world 1,284…");
         app.telemetry = serde_json::json!({"phase":"error"});
-        assert!(join_steps(&app, t).is_none());
+        assert!(join_done(&app).is_none());
+        let t = THEMES[0];
+        let spans = steps_spans(2, 24, t);
+        let colours: Vec<Color> = spans.iter().filter(|s| !s.content.trim().is_empty()).map(|s| s.style.fg.unwrap()).collect();
+        assert_eq!(colours, [t.green, t.green, t.amber, t.line, t.line]);
+        assert_eq!(Line::from(spans).width(), 24);
     }
 }

@@ -1,0 +1,99 @@
+# palette 120x40 · dark theme · truecolor
+-- text --
+| rove / local Luau sandbox  offline · fixture world                                                 ● sandbox  00:00:47 |
+|                                                                                                                        |
+| ╭━ 1 overview ━ 2 console ─ 3 network ────────────────────┬────────────────────────────┬─────────── ctrl+k commands ─╮ |
+| │ memory              client │ peak               sampled │ latency          transport │ worker time                 │ |
+| │ ╶─╮ ╭─╮   ╭─╴              │ ╷ ╷ ╭─╮   ╭─╮              │                            │ ╭─╮ ╭─╮   ╷ ╷ ╶─╮           │ |
+| │ ╭─╯ ├─┤   ╰─╮              │ ╰─┤ ├─┤   │ │              │ —                          │ │ │ │ │ : ╰─┤   │           │ |
+| │ ╰─╴ ╰─╯ • ╶─╯ MB           │   ╵ ╰─╯ • ╰─╯ MB           │                            │ ╰─╯ ╰─╯     ╵   ╵           │ |
+| │ ━━━━━━━╸───────────                                                                            ─────────────────── │ |
+| │ 28.5 MB  total 43 /  commands                                                             esc   of 1h              │ |
+| ├ memory  ■ client  ⠒  › search, theme, export, leave…                                           ────────────────────┤ |
+| │   80 ┈┈┈┈┈┈┈┈┈┈┈┈┈┈                                                                            x                   │ |
+| │                     ▎Find a game   Search Roblox or enter a place ID                       f2  ture world          │ |
+| │      ⣀⣀⣀⡤⠤⠤⠤⠤⠤⠶⣄⣀⣀⣠                                                                                                │ |
+| │                      Overview   Memory, session, and recent activity                    alt+1              ● ready │ |
+| │   40                                                                                                             0 │ |
+| │                      Focus console   More room for Luau and output                      alt+2                2,872 │ |
+| │                                                                                                                  0 │ |
+| │                      Network view   Transport RTT and real ping counters                alt+3                      │ |
+| │    0                                                                                                               │ |
+| │      −47s            Switch theme   Dark, light, or your terminal's own colours        ctrl+t                      │ |
+| │ now 24.6  avg 35.3                                                                                                 │ |
+| │ budget 128 MB (auto  Change graph window   30 seconds, 2 minutes, or 10 minutes            f8                      │ |
+| ├ activity  all ctrl+                                                                            ──────────── ● live ┤ |
+| │ 00:00:00 info    Re  Filter activity   All, script output, or problems                 ctrl+e                      │ |
+| │ 00:00:01 info    St                                                                                                │ |
+| │ 00:00:03 info    Lu  Run a script file   Put a file path after :run                      :run                      │ |
+| │ 00:00:14 input   ›                                                                                                 │ |
+| │ 00:00:14 print   ti  Export memory samples   Save collected measurements to CSV         :save                      │ |
+| │ 00:00:14 print   ti                                                                                                │ |
+| │ 00:00:14 result  [0                                                                                                │ |
+| │ 00:00:18 warn    lo                                                                                                │ |
+| │ 00:00:21 error   ru  16 actions · ↑↓ navigate · enter select · esc close                                           │ |
+| │ 00:00:21 job     #3                                                                                                │ |
+| ├ luau ● ready ─────────────────────────────────────────────────────────────────────── enter run · alt+enter newline ┤ |
+| │  1  -- edit, then Enter                                                                                            │ |
+| │  2  local t = { 1, 2.5, "three", nil, true }                                                                       │ |
+| │  3  for k, v in pairs(t) do print(k, v) end                                                                        │ |
+| ╰────────────────────────────────────────────────────────────────────────────────────────────────────────────── 3:40 ╯ |
+|                                                                                                                        |
+|  ctrl+k  actions   f2  games   alt+1/2/3  views   ctrl+t  theme   ctrl+d  leave   f1  help   ctrl+q  quit              |
+-- style --
+|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|
+|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|
+|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|
+|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|
+|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|
+|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|
+|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|
+|aaaaaaaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbaaaaaaaaaaaaaaaaaaaaaa|
+|aaaaaaaaaaaaaaaaaaaaaabbccccccccbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbdddbbeaaaaaaaaaaaaaaaaaaaaa|
+|aaaaaaaaaaaaaaaaaaaaaabfgghhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhfbeaaaaaaaaaaaaaaaaaaaaa|
+|aaaaaaaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbeaaaaaaaaaaaaaaaaaaaaa|
+|aaaaaaaaaaaaaaaaaaaaaabijjjjjjjjjjjkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkklllllllllllllllllllllllmmlbeaaaaaaaaaaaaaaaaaaaaa|
+|aaaaaaaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbeaaaaaaaaaaaaaaaaaaaaa|
+|aaaaaaaaaaaaaaaaaaaaaabbnnnnnnnndddddddddddddddddddddddddddddddddddddddbbbbbbbbbbbbbbbbbbbbooooobbeaaaaaaaaaaaaaaaaaaaaa|
+|aaaaaaaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbeaaaaaaaaaaaaaaaaaaaaa|
+|aaaaaaaaaaaaaaaaaaaaaabbnnnnnnnnnnnnnddddddddddddddddddddddddddddddddbbbbbbbbbbbbbbbbbbbbbbooooobbeaaaaaaaaaaaaaaaaaaaaa|
+|aaaaaaaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbeaaaaaaaaaaaaaaaaaaaaa|
+|aaaaaaaaaaaaaaaaaaaaaabbnnnnnnnnnnnndddddddddddddddddddddddddddddddddddddddbbbbbbbbbbbbbbbbooooobbeaaaaaaaaaaaaaaaaaaaaa|
+|aaaaaaaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbeaaaaaaaaaaaaaaaaaaaaa|
+|aaaaaaaaaaaaaaaaaaaaaabbnnnnnnnnnnnnddddddddddddddddddddddddddddddddddddddddddddddbbbbbbbboooooobbeaaaaaaaaaaaaaaaaaaaaa|
+|aaaaaaaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbeaaaaaaaaaaaaaaaaaaaaa|
+|aaaaaaaaaaaaaaaaaaaaaabbnnnnnnnnnnnnnnnnnnndddddddddddddddddddddddddddddddddddddddbbbbbbbbbbbboobbeaaaaaaaaaaaaaaaaaaaaa|
+|aaaaaaaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbeaaaaaaaaaaaaaaaaaaaaa|
+|aaaaaaaaaaaaaaaaaaaaaabbnnnnnnnnnnnnnnnddddddddddddddddddddddddddddddddddbbbbbbbbbbbbbbbbboooooobbeaaaaaaaaaaaaaaaaaaaaa|
+|aaaaaaaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbeaaaaaaaaaaaaaaaaaaaaa|
+|aaaaaaaaaaaaaaaaaaaaaabbnnnnnnnnnnnnnnnnndddddddddddddddddddddddddddddbbbbbbbbbbbbbbbbbbbbbboooobbeaaaaaaaaaaaaaaaaaaaaa|
+|aaaaaaaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbeaaaaaaaaaaaaaaaaaaaaa|
+|aaaaaaaaaaaaaaaaaaaaaabbnnnnnnnnnnnnnnnnnnnnndddddddddddddddddddddddddddddddddddddbbbbbbbbbooooobbeaaaaaaaaaaaaaaaaaaaaa|
+|aaaaaaaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbeaaaaaaaaaaaaaaaaaaaaa|
+|aaaaaaaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbeaaaaaaaaaaaaaaaaaaaaa|
+|aaaaaaaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbeaaaaaaaaaaaaaaaaaaaaa|
+|aaaaaaaaaaaaaaaaaaaaaabbbbooooooooooobboooooooooooobbbbboooooooooobbboooooobbbbbbbbbbbbbbbbbbbbbbbeaaaaaaaaaaaaaaaaaaaaa|
+|aaaaaaaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbeaaaaaaaaaaaaaaaaaaaaa|
+|aaaaaaaaaaaaaaaaaaaaaaaeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeaaaaaaaaaaaaaaaaaaaaa|
+|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|
+|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|
+|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|
+|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|
+|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|
+|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|
+-- legend --
+a fg #5f5c6a bg #09080b
+b fg #f4f3f7 bg #1c1a23
+c fg #f4f3f7 bg #1c1a23 bold
+d fg #5f5c6a bg #1c1a23
+e fg #5f5c6a bg #050407
+f fg #f4f3f7 bg #0f0e13
+g fg #9362f4 bg #0f0e13
+h fg #8f8c9a bg #0f0e13
+i fg #9362f4 bg #211a33
+j fg #f4f3f7 bg #211a33 bold
+k fg #8f8c9a bg #211a33
+l fg #f4f3f7 bg #211a33
+m fg #b49cff bg #211a33
+n fg #c9c6d2 bg #1c1a23
+o fg #8f8c9a bg #1c1a23

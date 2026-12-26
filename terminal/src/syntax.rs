@@ -1,4 +1,6 @@
 //! Small display-only lexer. The original source always goes to Luau unchanged.
+//! Keywords are violet, strings green, numbers amber, comments faint
+//! italic, calls bright; everything else is body text.
 use crate::theme::Theme;
 use ratatui::{
     style::{Modifier, Style},
@@ -29,7 +31,7 @@ pub fn line(source: &str, theme: Theme) -> Line<'static> {
                 }
                 escape = !escape && next == '\\';
             }
-            style = style.fg(theme.green);
+            style = style.fg(theme.string);
         } else if c.is_ascii_digit() {
             size = tail
                 .char_indices()
@@ -74,11 +76,6 @@ pub fn line(source: &str, theme: Theme) -> Line<'static> {
             } else if tail[size..].starts_with('(') {
                 style = style.fg(theme.text);
             }
-        } else if matches!(
-            c,
-            '(' | ')' | '{' | '}' | '[' | ']' | '=' | '+' | '-' | '*' | '/' | ':' | '.'
-        ) {
-            style = style.fg(theme.muted);
         }
         spans.push(Span::styled(tail[..size].to_owned(), style));
         offset += size;

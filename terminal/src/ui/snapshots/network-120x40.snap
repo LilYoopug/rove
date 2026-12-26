@@ -1,0 +1,107 @@
+# network 120x40 · dark theme · truecolor
+-- text --
+| rove / Natural Disaster Survival  public server                                                  ● connected  00:00:58 |
+|                                                                                                                        |
+| ╭─ 1 overview ─ 2 console ━ 3 network ━───────────────────┬────────────────────────────┬─────────── ctrl+k commands ─╮ |
+| │ latency          transport │ pings      from the server │ replies               sent │ pending             replies │ |
+| │ ╶╮  ╶╮                     │ ╶╮  ╶─╮ ╭─╮ ╷ ╷            │ ╶╮  ╶─╮ ╭─╮ ╷ ╷            │ ╭─╮                         │ |
+| │  │   │                     │  │  ╭─╯ │ │ ╰─┤            │  │  ╭─╯ │ │ ╰─┤            │ │ │                         │ |
+| │ ╶┴╴ ╶┴╴ ms                 │ ╶┴╴ ╰─╴ ╰─╯   ╵            │ ╶┴╴ ╰─╴ ╰─╯   ╵            │ ╰─╯                         │ |
+| │ ▆▃▅▇▄▆▃▅▇▄▆▃▅▇▄▆▃▅▇▄▆▃▅▇▄▆ │                            │ ━━━━━━━━━━━━━━━━━━━━━ 100% │ ● all answered              │ |
+| │ 11 ms  range 10–13 ms      │ 1,204 received             │ 1,204 answered             │ 0 in flight                 │ |
+| ├ latency  ■ rtt ────────────┴────────────────────────────┴────────────────────────────┴────────────────────── 2m f8 ┤ |
+| │   20 ┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈ │ |
+| │                                                                                                                    │ |
+| │                                                                                                                    │ |
+| │                                                                                                                    │ |
+| │          ▂        ▂        ▂        ▂        ▂        ▂         ▂        ▂        ▂        ▂        ▂        ▂     │ |
+| │        ▂▇█  ▅   ▁▆█▁ ▅▂  ▁▅█▂ ▂▅  ▁▄█▃ ▂▅  ▁▄█▅ ▁▅   ▃█▆  ▅   ▂▇█  ▅   ▁▆█▁ ▅▁  ▁▆█▂ ▃▅  ▁▅█▃ ▂▅  ▁▄█▄ ▁▅   ▃█▅ ▁▅ │ |
+| │   10 ┈▅████▇██▁▄████▆██▂▃████▅██▃▃████▅██▄▂████▅██▆▁▆███▆██▇┈▅███▇▇██┈▅████▇██▂▄████▆██▃▃████▅██▄▂████▅██▅▂▆███▆██ │ |
+| │      █████████████████████████████████████████████████████████████████████████████████████████████████████████████ │ |
+| │      █████████████████████████████████████████████████████████████████████████████████████████████████████████████ │ |
+| │      █████████████████████████████████████████████████████████████████████████████████████████████████████████████ │ |
+| │      █████████████████████████████████████████████████████████████████████████████████████████████████████████████ │ |
+| │      █████████████████████████████████████████████████████████████████████████████████████████████████████████████ │ |
+| │      █████████████████████████████████████████████████████████████████████████████████████████████████████████████ │ |
+| │    0 █████████████████████████████████████████████████████████████████████████████████████████████████████████████ │ |
+| │      −59s                                                −30s                                                  now │ |
+| │ now 12  avg 12  max 13 ms                                                                                          │ |
+| │ actual transport observations                                                                                      │ |
+| ├ traffic ───────────────────────────────────────────────────────────────────────────────────────────────────────────┤ |
+| │ application messages ·························· 48,211      unreliable packets ···························· 15,880 │ |
+| │ ping requests received ························· 1,204      datagram frames ······························· 15,880 │ |
+| │ ping replies sent ······························ 1,204      owned part records ································· 0 │ |
+| │ pending replies ···································· 0      contact packets sent ······························ 12 │ |
+| │ physics frames sent ···························· 3,480      receive lag ····································· 1 ms │ |
+| │ last packet ································ 0.02s ago      vm queue lag ···································· 0 ms │ |
+| ├ luau ● ready ─────────────────────────────────────────────────────────────────────── enter run · alt+enter newline ┤ |
+| │  1  -- write Luau here; Enter runs, Alt+Enter adds a line                                                          │ |
+| │                                                                                                                    │ |
+| ╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────── 1:1 ╯ |
+|                                                                                                                        |
+|  ctrl+k  actions   f2  games   alt+1/2/3  views   ctrl+t  theme   ctrl+d  leave   f1  help   ctrl+q  quit              |
+-- style --
+|abbbbcccdddddddddddddddddddddddddeeeeeeeeeeeeeeeaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaffaaaaaaaaaccaaaaaaaaa|
+|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|
+|aggeeeeeeeeeeeegeeeeeeeeeeehbbbbbbbbbbbhggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggaaaaaaaeeeeeeeeeegga|
+|agaeeeeeeeaaaaaaaaaacccccccccagaeeeeeaaaaaacccccccccccccccagaeeeeeeeaaaaaaaaaaaaaaaccccagaeeeeeeeaaaaaaaaaaaaacccccccaga|
+|agaaaaaaaaaaaaaaaaaaaaaaaaaaaagaaaaaaaaaaaaaaaaaaaaaaaaaaaagaaaaaaaaaaaaaaaaaaaaaaaaaaaagaaaaaaaaaaaaaaaaaaaaaaaaaaaaaga|
+|agaaaaaaaaaaaaaaaaaaaaaaaaaaaagaaaaaaaaaaaaaaaaaaaaaaaaaaaagaaaaaaaaaaaaaaaaaaaaaaaaaaaagaaaaaaaaaaaaaaaaaaaaaaaaaaaaaga|
+|agaaaaaaaaaeeaaaaaaaaaaaaaaaaagaaaaaaaaaaaaaaaaaaaaaaaaaaaagaaaaaaaaaaaaaaaaaaaaaaaaaaaagaaaaaaaaaaaaaaaaaaaaaaaaaaaaaga|
+|agahhhhhhhhhhhhhhhhhhhhhhhhhhagaaaaaaaaaaaaaaaaaaaaaaaaaaaagahhhhhhhhhhhhhhhhhhhhhaaaaaagaffeeeeeeeeeeeeaaaaaaaaaaaaaaga|
+|agaaaeeeeeeeeeeeaaaaaeeeaaaaaagaaaaaaeeeeeeeeeaaaaaaaaaaaaagaaaaaaeeeeeeeeeaaaaaaaaaaaaagaaeeeeeeeeeeaaaaaaaaaaaaaaaaaga|
+|aggdddddddgghheeegggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggaacccgga|
+|agaaaccagggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggaga|
+|agaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaga|
+|agaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaga|
+|agaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaga|
+|agaaaaaaaaaahaaaaaaaahaaaaaaaahaaaaaaaahaaaaaaaahaaaaaaaahaaaaaaaaahaaaaaaaahaaaaaaaahaaaaaaaahaaaaaaaahaaaaaaaahaaaaaga|
+|agaaaaaaaahhiaahaaahhihahhaahhihahhaahhihahhaahhihahhaaahihaahaaahhiaahaaahhihahhaahhihahhaahhihahhaahhihahhaaahihahhaga|
+|agaaaccaghjjjhhjhhhjjjjhjjhhjjjjhjjhhjjjjhjjhhjjjjhjjhhhjjjhhjhghjjjhhjhghjjjjhjjhhjjjjhjjhhjjjjhjjhhjjjjhjjhhhjjjhjjaga|
+|agaaaaaahkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkhkkkkkkkkhkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkaga|
+|agaaaaaalllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllaga|
+|agaaaaaammmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmaga|
+|agaaaaaannnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnaga|
+|agaaaaaaoooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooaga|
+|agaaaaaapppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppaga|
+|agaaaacaqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqaga|
+|agaaaaaaccccaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaccccaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaacccaga|
+|agaeeeeddeeeeeeaaeeeeeeaaeeeaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaga|
+|agaeeeeeeeeeeeeeeeeeeeeeeeeeeeeeaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaga|
+|aggdddddddggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggga|
+|agaeeeeeeeeeeeeeeeeeeeeaccccccccccccccccccccccccccaaaaaaaaaaaaaeeeeeeeeeeeeeeeeeeaccccccccccccccccccccccccccccaaaaaaaaga|
+|agaeeeeeeeeeeeeeeeeeeeeeeacccccccccccccccccccccccccaaaaaaaaaaaaeeeeeeeeeeeeeeeacccccccccccccccccccccccccccccccaaaaaaaaga|
+|agaeeeeeeeeeeeeeeeeeaccccccccccccccccccccccccccccccaaaaaaaaaaaaeeeeeeeeeeeeeeeeeeacccccccccccccccccccccccccccccccccaaaga|
+|agaeeeeeeeeeeeeeeeaccccccccccccccccccccccccccccccccccccaaaaaaaaeeeeeeeeeeeeeeeeeeeeaccccccccccccccccccccccccccccccaaaaga|
+|agaeeeeeeeeeeeeeeeeeeeaccccccccccccccccccccccccccccaaaaaaaaaaaaeeeeeeeeeeeacccccccccccccccccccccccccccccccccccccaaaaaaga|
+|agaeeeeeeeeeeeaccccccccccccccccccccccccccccccccaaaaaaaaaaaaaaaaeeeeeeeeeeeeaccccccccccccccccccccccccccccccccccccaaaaaaga|
+|ahhddddhffrrrrrhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhaaaaaeeeeeeeaaaaaaaaaeeeeeeeehha|
+|ahsttttuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuusha|
+|ahsssssvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvsha|
+|ahhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhheeehha|
+|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|
+|awwwwwwwweeeeeeeeeewwwweeeeeeeewwwwwwwwwwweeeeeeeewwwwwwwweeeeeeeewwwwwwwweeeeeeeewwwweeeeeeewwwwwwwweeeeeeeaaaaaaaaaaaa|
+-- legend --
+a fg #f4f3f7 bg #09080b
+b fg #b49cff bg #09080b bold
+c fg #5f5c6a bg #09080b
+d fg #f4f3f7 bg #09080b bold
+e fg #8f8c9a bg #09080b
+f fg #7fd6a4 bg #09080b
+g fg #2e2b37 bg #09080b
+h fg #9362f4 bg #09080b
+i fg #6a47b2 bg #09080b
+j fg #6645ab bg #09080b
+k fg #6242a5 bg #09080b
+l fg #5e409e bg #09080b
+m fg #593d98 bg #09080b
+n fg #553a91 bg #09080b
+o fg #51388a bg #09080b
+p fg #4d3584 bg #09080b
+q fg #49327d bg #09080b
+r fg #c9c6d2 bg #09080b
+s fg #f4f3f7 bg #0f0e13
+t fg #b49cff bg #1c1a23
+u fg #5f5c6a bg #1c1a23
+v fg #5f5c6a bg #0f0e13
+w fg #f4f3f7 bg #1c1a23

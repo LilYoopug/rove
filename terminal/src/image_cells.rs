@@ -15,6 +15,18 @@ impl Cells {
         fill: bool,
         background: Rgba<u8>,
     ) -> Result<Self, String> {
+        Self::with_filter(source, area, cell, fill, background, imageops::FilterType::Lanczos3)
+    }
+    /// As `new`, with the resampling filter chosen: flat artwork such as a
+    /// logo wants one without Lanczos ringing, which shows as dark halos.
+    pub fn with_filter(
+        source: &DynamicImage,
+        area: Rect,
+        cell: (u16, u16),
+        fill: bool,
+        background: Rgba<u8>,
+        filter: imageops::FilterType,
+    ) -> Result<Self, String> {
         if area.is_empty() || u32::from(area.width) * u32::from(area.height) > 131_072 {
             return Err("artwork cell budget exceeded".into());
         }
@@ -36,7 +48,7 @@ impl Cells {
                 .min((f64::from(source.width()) / ratio).round().max(1.) as u32);
             source
                 .crop_imm((source.width() - w) / 2, (source.height() - h) / 2, w, h)
-                .resize_exact(size.0, size.1, imageops::FilterType::Lanczos3)
+                .resize_exact(size.0, size.1, filter)
                 .to_rgba8()
         } else {
             let scale = (physical.0 / f64::from(source.width()))
@@ -47,9 +59,7 @@ impl Cells {
             let h = (f64::from(source.height()) * scale * 8. / f64::from(cell.1.max(1)))
                 .round()
                 .clamp(1., f64::from(size.1)) as u32;
-            source
-                .resize_exact(w, h, imageops::FilterType::Lanczos3)
-                .to_rgba8()
+            source.resize_exact(w, h, filter).to_rgba8()
         };
         imageops::overlay(
             &mut canvas,

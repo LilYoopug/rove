@@ -135,7 +135,6 @@ pub enum Slot {
     Thumb0,
     Thumb1,
     Thumb2,
-    GameIcon,
     Session,
     Memory,
     Network,
@@ -354,12 +353,6 @@ fn fit(source: &DynamicImage, size: (u32, u32), bg: Rgba<u8>) -> DynamicImage {
     );
     DynamicImage::ImageRgba8(canvas)
 }
-/// Fill a cover slot edge to edge, cropping the middle instead of stretching
-/// the artwork or leaving theme-colored bars around it.
-fn cover(source: &DynamicImage, size: (u32, u32)) -> DynamicImage {
-    let (width, height) = (size.0.max(1), size.1.max(1));
-    source.resize_to_fill(width, height, imageops::FilterType::Lanczos3)
-}
 fn encode(job: &Job) -> Result<EncodedImage, String> {
     let area = Rect::new(0, 0, job.key.width, job.key.height);
     let desired = (
@@ -372,9 +365,15 @@ fn encode(job: &Job) -> Result<EncodedImage, String> {
         job.config.mode
     };
     if !mode.pixels() {
+        if let Source::Mark = &job.source {
+            let image = mark_on(job.theme.bg, job.theme);
+            return image_cells::Cells::with_filter(&image, area, job.config.cell, false, rgba(job.theme.bg), imageops::FilterType::Triangle)
+                .map(EncodedImage::Cells);
+        }
+        // Pictures are fitted whole (their frames already have their shape).
         let (source, fill, background) = match &job.source {
-            Source::Picture(image) => (image.as_ref(), job.slot != Slot::GameIcon, rgba(job.theme.bg)),
-            Source::Mark => (mark(job.theme), false, rgba(job.theme.bg)),
+            Source::Picture(image) => (image.as_ref(), false, rgba(job.theme.bg)),
+            Source::Mark => unreachable!("drawn above"),
             // Chart fallback is normally rendered by the graph widget itself.
             Source::Chart(chart) => {
                 let raster = chart.raster((u32::from(area.width).max(1), u32::from(area.height).max(1)*2), job.theme);
@@ -393,13 +392,10 @@ fn encode(job: &Job) -> Result<EncodedImage, String> {
         (area.height as u32 * cell.1 as u32).clamp(1, 720),
     );
     let image = match &job.source {
-        // Square game marks should stay whole; landscape cover art fills its
-        // gallery frame edge to edge and gets a restrained center crop.
-        Source::Picture(image) if job.slot == Slot::GameIcon => {
-            fit(image, size, rgba(job.theme.bg))
-        }
-        Source::Picture(image) => cover(image, size),
-        Source::Mark => fit(mark(job.theme), size, rgba(job.theme.bg)),
+        // Pictures are fitted whole, never cropped: their frames have the
+        // 16:9 shape of Roblox artwork already.
+        Source::Picture(image) => fit(image, size, rgba(job.theme.bg)),
+        Source::Mark => fit(&mark_on(job.theme.bg, job.theme), size, rgba(job.theme.bg)),
         Source::Chart(chart) => chart.raster(size, job.theme),
     };
     let result = match mode {
@@ -431,26 +427,74 @@ pub fn mark(_theme: Theme) -> &'static DynamicImage {
             .expect("bundled Rove icon must decode")
     })
 }
+/// How much of the icon's violet R covers each pixel, measured against the
+/// icon's own dark square, so the R can be set on any surface; cropped to
+/// the R with a little air.
+fn mark_coverage() -> &'static image::GrayImage {
+    static COVERAGE: OnceLock<image::GrayImage> = OnceLock::new();
+    COVERAGE.get_or_init(|| {
+        let icon = mark(crate::theme::THEMES[0]).resize_exact(512, 512, imageops::FilterType::Triangle).to_rgba8();
+        let bg = *icon.get_pixel(8, 8);
+        // Inside the R's stem.
+        let ink = *icon.get_pixel(130, 300);
+        let d: [f64; 3] = std::array::from_fn(|i| ink[i] as f64 - bg[i] as f64);
+        let len = d.iter().map(|v| v * v).sum::<f64>().max(1.);
+        let full = image::GrayImage::from_fn(512, 512, |x, y| {
+            let p = icon.get_pixel(x, y);
+            let t = (0..3).map(|i| (p[i] as f64 - bg[i] as f64) * d[i]).sum::<f64>() / len;
+            image::Luma([(t.clamp(0., 1.) * 255.).round() as u8])
+        });
+        let (mut x0, mut y0, mut x1, mut y1) = (512, 512, 0, 0);
+        for (x, y, p) in full.enumerate_pixels() {
+            if p[0] > 128 {
+                (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
+            }
+        }
+        if x1 <= x0 || y1 <= y0 {
+            return full;
+        }
+        let air = (x1 - x0).max(y1 - y0) / 16;
+        let (x0, y0) = (x0.saturating_sub(air), y0.saturating_sub(air));
+        let (x1, y1) = ((x1 + air).min(511), (y1 + air).min(511));
+        imageops::crop_imm(&full, x0, y0, x1 - x0 + 1, y1 - y0 + 1).to_image()
+    })
+}
+/// The mark in the theme's violet on `surface`, with no square behind it.
+fn mark_on(surface: Color, theme: Theme) -> DynamicImage {
+    let coverage = mark_coverage();
+    let (bg, ink) = (rgba(surface), rgba(theme.accent));
+    DynamicImage::ImageRgba8(RgbaImage::from_fn(coverage.width(), coverage.height(), |x, y| {
+        mix(bg, ink, coverage.get_pixel(x, y)[0] as f64 / 255.)
+    }))
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use ratatui::{backend::TestBackend, Terminal};
     #[test]
-    fn artwork_covers_wide_and_tall_slots_without_distortion_or_letterboxing() {
+    fn artwork_is_fitted_whole_and_never_cropped() {
         let mut source = image::RgbaImage::from_pixel(8, 4, Rgba([0, 0, 0, 255]));
         for y in 0..4 {
             for x in 4..8 {
                 source.put_pixel(x, y, Rgba([255, 0, 0, 255]));
             }
         }
-        let wide = cover(&DynamicImage::ImageRgba8(source.clone()), (4, 4)).to_rgba8();
-        assert!(wide.pixels().all(|pixel| pixel[3] == 255));
-        assert!(wide.get_pixel(0, 0)[0] < wide.get_pixel(3, 0)[0]);
-        let tall = cover(&DynamicImage::ImageRgba8(source), (4, 8)).to_rgba8();
-        assert_eq!(tall.dimensions(), (4, 8));
-        assert!(tall.pixels().all(|pixel| pixel[3] == 255));
-        assert!(tall.get_pixel(0, 4)[0] < tall.get_pixel(3, 4)[0]);
+        let bg = rgba(crate::theme::THEMES[0].bg);
+        let wide = fit(&DynamicImage::ImageRgba8(source), (4, 4), bg).to_rgba8();
+        assert_eq!(wide.dimensions(), (4, 4));
+        // Both halves of the picture survive; the spare rows are the canvas.
+        assert!(wide.get_pixel(0, 2)[0] < wide.get_pixel(3, 2)[0]);
+        assert_eq!(*wide.get_pixel(0, 0), bg);
+    }
+    #[test]
+    fn the_mark_is_the_r_alone_in_the_accent_on_the_canvas() {
+        let t = crate::theme::THEMES[0];
+        let image = mark_on(t.bg, t).to_rgba8();
+        assert_eq!(*image.get_pixel(0, 0), rgba(t.bg));
+        let (w, h) = image.dimensions();
+        assert!((w as f64 / h as f64 - 1.).abs() < 0.4, "cropped to the R: {w}x{h}");
+        assert!(image.pixels().any(|p| *p == rgba(t.accent)));
     }
     #[test]
     fn game_icons_keep_their_full_square_artwork() {
