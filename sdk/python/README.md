@@ -536,7 +536,8 @@ Add `--json` (before the command) for JSON output. Exit codes: 0 ok, 1 an API or
   relaunch the ones that end, watch the event stream with automatic recovery.
 - [`examples/webhook_receiver.py`](examples/webhook_receiver.py): verify signatures, skip retried duplicates.
 - [`examples/discord_bot.py`](examples/discord_bot.py): a `!command` handler (`!status`, `!launch`, `!run`,
-  `!stop`, `!logs`, `!jump`...) to wire into any Discord library.
+  `!stop`, `!logs`, `!jump`...) to wire into any Discord library. Let it answer only you: whoever can send it
+  commands launches with your accounts and runs any Luau in them.
 - [`examples/player_control.py`](examples/player_control.py): walk a square, jump, walk back, turn.
 
 ## Limits

@@ -19,13 +19,16 @@ To run it as a real bot with discord.py (pip install discord.py):
     import discord
     from discord_bot import Commands
 
+    OWNER = int(os.environ["DISCORD_OWNER_ID"])  # your own Discord user id
     intents = discord.Intents.default(); intents.message_content = True
     bot = discord.Client(intents=intents)
     commands = Commands()
 
     @bot.event
     async def on_message(message):
-        if message.author.bot or not message.content.startswith("!"):
+        # Whoever can give these commands drives your Rove: launches with your accounts and runs
+        # any Luau in them. Answer only yourself (or a list of people you trust).
+        if message.author.bot or message.author.id != OWNER or not message.content.startswith("!"):
             return
         await message.channel.send(await commands.handle(message.content))
 
