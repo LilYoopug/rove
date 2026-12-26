@@ -27,46 +27,37 @@ impl Cells {
         background: Rgba<u8>,
         filter: imageops::FilterType,
     ) -> Result<Self, String> {
-        if area.is_empty() || u32::from(area.width) * u32::from(area.height) > 131_072 {
-            return Err("artwork cell budget exceeded".into());
+        Ok(Self::from_samples(&samples(source, area, cell, fill, background, filter)?, area))
+    }
+    /// A two-colour logo in exactly `a` and `b`: its samples are set to the
+    /// nearer of the two before the cells are fitted, and so are the cells'
+    /// colours after, so the shape stays crisp and no blended edge colour is
+    /// left for a 256-colour palette to turn into stray greys.
+    pub fn two_tone(
+        source: &DynamicImage,
+        area: Rect,
+        cell: (u16, u16),
+        background: Rgba<u8>,
+        filter: imageops::FilterType,
+        (a, b): (Rgba<u8>, Rgba<u8>),
+    ) -> Result<Self, String> {
+        let mut canvas = samples(source, area, cell, false, background, filter)?;
+        for pixel in canvas.pixels_mut() {
+            *pixel = nearer(*pixel, a, b);
         }
-        let size = (u32::from(area.width) * 4, u32::from(area.height) * 8);
-        let physical = (
-            f64::from(area.width) * f64::from(cell.0.max(1)),
-            f64::from(area.height) * f64::from(cell.1.max(1)),
-        );
-        let mut canvas = RgbaImage::from_pixel(size.0, size.1, background);
-        let image = if fill {
-            // Crop in physical coordinates before sampling the non-square
-            // quadrants, so circles stay circular in a tall terminal font.
-            let ratio = physical.0 / physical.1;
-            let w = source
-                .width()
-                .min((f64::from(source.height()) * ratio).round().max(1.) as u32);
-            let h = source
-                .height()
-                .min((f64::from(source.width()) / ratio).round().max(1.) as u32);
-            source
-                .crop_imm((source.width() - w) / 2, (source.height() - h) / 2, w, h)
-                .resize_exact(size.0, size.1, filter)
-                .to_rgba8()
-        } else {
-            let scale = (physical.0 / f64::from(source.width()))
-                .min(physical.1 / f64::from(source.height()));
-            let w = (f64::from(source.width()) * scale * 4. / f64::from(cell.0.max(1)))
-                .round()
-                .clamp(1., f64::from(size.0)) as u32;
-            let h = (f64::from(source.height()) * scale * 8. / f64::from(cell.1.max(1)))
-                .round()
-                .clamp(1., f64::from(size.1)) as u32;
-            source.resize_exact(w, h, filter).to_rgba8()
+        let mut cells = Self::from_samples(&canvas, area);
+        let colour = |p: Rgba<u8>| Color::Rgb(p[0], p[1], p[2]);
+        let snap = |c: Color| match c {
+            Color::Rgb(r, g, bl) => colour(nearer(Rgba([r, g, bl, 255]), a, b)),
+            other => other,
         };
-        imageops::overlay(
-            &mut canvas,
-            &image,
-            i64::from((size.0 - image.width()) / 2),
-            i64::from((size.1 - image.height()) / 2),
-        );
+        for cell in &mut cells.data {
+            cell.1 = snap(cell.1);
+            cell.2 = snap(cell.2);
+        }
+        Ok(cells)
+    }
+    fn from_samples(canvas: &RgbaImage, area: Rect) -> Self {
         let mut data = Vec::with_capacity(usize::from(area.width) * usize::from(area.height));
         for y in 0..area.height {
             for x in 0..area.width {
@@ -76,42 +67,72 @@ impl Cells {
                 })));
             }
         }
-        Ok(Self {
+        Self {
             width: area.width,
             data,
-        })
+        }
     }
 }
-impl Cells {
-    /// Every colour set to whichever of `a` and `b` is nearer, so a
-    /// two-colour logo stays two clean colours where the terminal maps each
-    /// colour to its 256-colour palette (blended edges would land on
-    /// unrelated greys and purples).
-    pub fn two_tone(mut self, a: Color, b: Color) -> Self {
-        let rgb = |c: Color| match c {
-            Color::Rgb(r, g, b) => Some([r, g, b].map(i32::from)),
-            _ => None,
-        };
-        let (Some(pa), Some(pb)) = (rgb(a), rgb(b)) else {
-            return self;
-        };
-        let snap = |c: Color| match rgb(c) {
-            Some(p) => {
-                let d = |q: [i32; 3]| (0..3).map(|i| (p[i] - q[i]).pow(2)).sum::<i32>();
-                if d(pa) <= d(pb) {
-                    a
-                } else {
-                    b
-                }
-            }
-            None => c,
-        };
-        for cell in &mut self.data {
-            cell.1 = snap(cell.1);
-            cell.2 = snap(cell.2);
-        }
-        self
+/// The nearer of `a` and `b` to `p`.
+fn nearer(p: Rgba<u8>, a: Rgba<u8>, b: Rgba<u8>) -> Rgba<u8> {
+    let d = |q: Rgba<u8>| (0..3).map(|i| (i32::from(p[i]) - i32::from(q[i])).pow(2)).sum::<i32>();
+    if d(a) <= d(b) {
+        a
+    } else {
+        b
     }
+}
+/// The picture resampled to four by eight samples per cell, fitted whole
+/// (or cropped to fill) and centred on `background`.
+fn samples(
+    source: &DynamicImage,
+    area: Rect,
+    cell: (u16, u16),
+    fill: bool,
+    background: Rgba<u8>,
+    filter: imageops::FilterType,
+) -> Result<RgbaImage, String> {
+    if area.is_empty() || u32::from(area.width) * u32::from(area.height) > 131_072 {
+        return Err("artwork cell budget exceeded".into());
+    }
+    let size = (u32::from(area.width) * 4, u32::from(area.height) * 8);
+    let physical = (
+        f64::from(area.width) * f64::from(cell.0.max(1)),
+        f64::from(area.height) * f64::from(cell.1.max(1)),
+    );
+    let mut canvas = RgbaImage::from_pixel(size.0, size.1, background);
+    let image = if fill {
+        // Crop in physical coordinates before sampling the non-square
+        // quadrants, so circles stay circular in a tall terminal font.
+        let ratio = physical.0 / physical.1;
+        let w = source
+            .width()
+            .min((f64::from(source.height()) * ratio).round().max(1.) as u32);
+        let h = source
+            .height()
+            .min((f64::from(source.width()) / ratio).round().max(1.) as u32);
+        source
+            .crop_imm((source.width() - w) / 2, (source.height() - h) / 2, w, h)
+            .resize_exact(size.0, size.1, filter)
+            .to_rgba8()
+    } else {
+        let scale = (physical.0 / f64::from(source.width()))
+            .min(physical.1 / f64::from(source.height()));
+        let w = (f64::from(source.width()) * scale * 4. / f64::from(cell.0.max(1)))
+            .round()
+            .clamp(1., f64::from(size.0)) as u32;
+        let h = (f64::from(source.height()) * scale * 8. / f64::from(cell.1.max(1)))
+            .round()
+            .clamp(1., f64::from(size.1)) as u32;
+        source.resize_exact(w, h, filter).to_rgba8()
+    };
+    imageops::overlay(
+        &mut canvas,
+        &image,
+        i64::from((size.0 - image.width()) / 2),
+        i64::from((size.1 - image.height()) / 2),
+    );
+    Ok(canvas)
 }
 // Retain every old quadrant partition and add thinner horizontal/vertical cuts.
 // Complements are represented by swapping the two ink colors.
@@ -209,12 +230,22 @@ impl Widget for &Cells {
 mod tests {
     use super::*;
     #[test]
-    fn a_two_tone_mark_keeps_only_its_two_colours() {
-        let canvas = Color::Rgb(9, 8, 11);
-        let accent = Color::Rgb(147, 98, 244);
-        let cells = Cells { width: 3, data: vec![('▀', Color::Rgb(60, 40, 100), Color::Rgb(20, 16, 30)), ('█', accent, canvas), (' ', Color::Rgb(120, 80, 200), Color::Reset)] }
-            .two_tone(canvas, accent);
-        assert_eq!(cells.data, vec![('▀', canvas, canvas), ('█', accent, canvas), (' ', accent, Color::Reset)]);
+    fn a_two_tone_logo_keeps_only_its_two_colours() {
+        let canvas = Rgba([9, 8, 11, 255]);
+        let accent = Rgba([147, 98, 244, 255]);
+        // A soft-edged disc: every blend between the two colours.
+        let source = DynamicImage::ImageRgba8(RgbaImage::from_fn(64, 64, |x, y| {
+            let d = ((x as f64 - 31.5).hypot(y as f64 - 31.5) / 32.).clamp(0., 1.);
+            let m = |i: usize| (f64::from(accent[i]) * (1. - d) + f64::from(canvas[i]) * d).round() as u8;
+            Rgba([m(0), m(1), m(2), 255])
+        }));
+        let area = Rect::new(0, 0, 8, 4);
+        let cells = Cells::two_tone(&source, area, (8, 16), canvas, imageops::FilterType::Triangle, (canvas, accent)).unwrap();
+        let (c, a) = (Color::Rgb(9, 8, 11), Color::Rgb(147, 98, 244));
+        assert!(cells.data.iter().all(|(_, fg, bg)| [fg, bg].iter().all(|x| **x == c || **x == a)));
+        assert!(cells.data.iter().any(|(_, fg, bg)| *fg == a || *bg == a), "the disc is there");
+        let soft = Cells::with_filter(&source, area, (8, 16), false, canvas, imageops::FilterType::Triangle).unwrap();
+        assert!(soft.data.iter().any(|(_, fg, bg)| ![c, a].contains(fg) || ![c, a].contains(bg)), "without it, edges blend");
     }
     fn quadrants(pixels: [Rgba<u8>; 4]) -> (char, Color, Color) {
         fit_cell(std::array::from_fn(|i| {

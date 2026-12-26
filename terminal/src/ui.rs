@@ -1262,7 +1262,8 @@ fn picker(frame: &mut Frame, app: &App, t: Theme) {
                 put(frame, rect, Line::from(vec![span("› ", t.accent_text), span(name, t.text)]));
             }
             if r.list.height > 8 {
-                put(frame, row(r.list, 8), Line::from(span(kit::fit("Type above, or click a suggestion.", r.list.width as usize), t.muted)));
+                let lines: Vec<Line> = kit::wrap("Type above, or click a suggestion.", r.list.width as usize, 2).into_iter().map(|l| Line::from(span(l, t.muted))).collect();
+                frame.render_widget(Paragraph::new(lines), Rect::new(r.list.x, r.list.y + 8, r.list.width, 2.min(r.list.height - 8)));
             }
         }
     } else if matches.is_empty() {
