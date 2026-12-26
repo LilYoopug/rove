@@ -617,3 +617,26 @@ fn destroyed_watches_are_let_go_and_fire_nothing() {
         assert_eq!((&left["trees"], &left["pending"], &left["parked"]), (&json!(0), &json!(0), &json!(0)), "{left}");
     }
 }
+
+/// A GUI made after the world renumbered its order (instances it had
+/// forgotten left it, or the services swapped places) is still new to the
+/// engine: its first layout fires, as any other's.
+#[test]
+fn a_gui_made_after_the_order_was_renumbered_fires_its_first_layout() {
+    for behavior in [IMMEDIATE, DEFERRED] {
+        let (world, lua, step) = stepped(behavior);
+        lua.load(r#"junk = Instance.new("Part", workspace)"#).exec().unwrap();
+        step(2);
+        lua.load("junk:Destroy()").exec().unwrap();
+        let parts = world.borrow().nodes.class_ids_unordered(&["Part"]);
+        assert_eq!(world.borrow_mut().forget_destroyed(&parts), 1);
+        lua.load(r#"
+            local sg = Instance.new("ScreenGui", game:GetService("Players").LocalPlayer.PlayerGui)
+            fired = {}
+            sg:GetPropertyChangedSignal("AbsoluteSize"):Connect(function() table.insert(fired, tostring(sg.AbsoluteSize)) end)
+        "#).exec().unwrap();
+        step(2);
+        let fired: String = lua.load("return table.concat(fired, ' | ')").eval().unwrap();
+        assert_eq!(fired, "1000, 542", "behavior {behavior}");
+    }
+}

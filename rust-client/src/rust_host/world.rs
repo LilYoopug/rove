@@ -943,11 +943,25 @@ impl World {
                 pinned.remove(*id);
             }
         }
-        self.node_order.retain(|id| !gone.contains(id.as_ref()));
+        // Where in the order the forgotten ones were, for what counts
+        // positions in it (see `gui_memory.renumbered`).
+        let mut removed = Vec::new();
+        let mut at = 0;
+        self.node_order.retain(|id| {
+            let keep = !gone.contains(id.as_ref());
+            if !keep {
+                removed.push(at);
+            }
+            at += 1;
+            keep
+        });
         if self.node_order.capacity() >= 1024 && self.node_order.len() * 4 < self.node_order.capacity() {
             self.node_order.shrink_to(self.node_order.len() * 2);
         }
+        let from = self.order_epoch;
         self.order_epoch = self.order_epoch.wrapping_add(1);
+        self.gui_memory
+            .renumbered(from, self.order_epoch, |through| through - removed.partition_point(|&at| at < through));
         gone.len()
     }
     pub(super) fn forget_unreferenced_paths(&mut self, ids: &[String]) {
@@ -1001,7 +1015,11 @@ impl World {
         for (&slot, (_, id)) in slots.iter().zip(ranked) {
             self.node_order[slot] = id;
         }
+        let from = self.order_epoch;
         self.order_epoch = self.order_epoch.wrapping_add(1);
+        // The services swapped slots: as many instances as before are ahead
+        // of any point in the order.
+        self.gui_memory.renumbered(from, self.order_epoch, |through| through);
         self.nodes.order_permuted();
         true
     }
