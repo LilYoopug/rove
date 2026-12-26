@@ -340,3 +340,45 @@ fn clicks_and_hovers_stay_on_the_clients_screen() {
     let attached = rig.ask("input.attach", json!({"client": "page_driver_inset_0123456789abcdefghij"})).unwrap();
     assert_eq!(attached["inset"], json!([0.0, 58.0]));
 }
+
+#[test]
+fn the_cursor_hovers_a_click_detector_before_it_clicks_it() {
+    // A real client sends MouseHoverEnter as the cursor reaches a
+    // ClickDetector's part and MouseHoverLeave as it leaves; a click comes
+    // between them, never alone.
+    let mut rig = Rig::new();
+    rig.lua(r#"
+        _G.order = {}
+        -- In reach of the character (the detector's 32 studs), the camera
+        -- looking at it from behind the character.
+        local root = game:GetService("Players").LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+        local at = (root and root.Position or Vector3.zero) + Vector3.new(0, 0, -12)
+        workspace.CurrentCamera.CFrame = CFrame.lookAt(at + Vector3.new(0, 0, 30), at)
+        local p = Instance.new("Part")
+        p.Name = "Lever"
+        p.Anchored = true
+        p.Size = Vector3.new(6, 6, 2)
+        p.CFrame = CFrame.new(at)
+        p.Parent = workspace
+        local cd = Instance.new("ClickDetector")
+        cd.Parent = p
+        for _, name in ipairs({"MouseHoverEnter", "MouseHoverLeave", "MouseClick", "RightMouseClick"}) do
+            cd[name]:Connect(function() table.insert(_G.order, name) end)
+        end
+    "#);
+    // The window's centre (960, 540) is GuiObject 960, 482 under the topbar.
+    rig.ask("input.pointer", json!({"x": 960, "y": 482})).unwrap();
+    let hit = rig.ask("input.pointer", json!({"x": 962, "y": 484})).unwrap();
+    assert_eq!(hit["target"]["name"], "Lever");
+    rig.ask("input.click", json!({"x": 962, "y": 484})).unwrap();
+    rig.settle(150);
+    rig.ask("input.click", json!({"x": 962, "y": 484, "button": 2})).unwrap();
+    rig.settle(150);
+    rig.ask("input.pointer", json!({"x": 10, "y": 10})).unwrap();
+    rig.settle(30);
+    assert_eq!(order(&mut rig), "MouseHoverEnter|MouseClick|RightMouseClick|MouseHoverLeave");
+    // A click straight at the part (no movement first) still hovers it first.
+    rig.ask("input.click", json!({"x": 960, "y": 482})).unwrap();
+    rig.settle(150);
+    assert_eq!(order(&mut rig), "MouseHoverEnter|MouseClick");
+}
