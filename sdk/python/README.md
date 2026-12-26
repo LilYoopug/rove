@@ -299,12 +299,14 @@ then you get `RoveConnectionError` with `may_have_reached_server=True`, and can 
 the event stream.
 
 ```python
-from rove import Rove, RateLimitError, RejectedError, SessionError
+from rove import NotFoundError, Rove, RateLimitError, RejectedError, SessionError
 
 try:
     rove.clients.launch(1818, accounts=["Main", "Alt"])
 except SessionError:
     print("Open play.rove.wtf signed in with Discord; the key works again with the new session.")
+except NotFoundError as err:
+    print(err.message)                            # You have no account called "Main"
 except RejectedError as err:
     print("Rove said no:", err.message)          # e.g. "Rove on the web runs up to 3 clients per visitor"
 except RateLimitError as err:
@@ -526,7 +528,7 @@ rove-sdk accounts
 rove-sdk input 1 move forward 2                    # press KEY, hold, release, jump, walk-to X Y Z, look-at, turn, click X Y, tap, click-gui PATH, character
 ```
 
-Add `--json` (before the command) for JSON output. Exit codes: 0 ok, 1 an API or script error, 2 bad usage.
+Add `--json` (before the command) for JSON output. Exit codes: 0 ok, 1 an API or script error, 2 bad usage, 130 Ctrl-C.
 
 ## Examples
 

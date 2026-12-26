@@ -249,7 +249,7 @@ def execute(source: str, clients: Targets = "all", *, wait: bool = True, timeout
         raise TypeError("source is the Luau to run, as a str")
     if not source.strip():
         raise ValueError("the script is empty")
-    if len(source.encode("utf-8")) > MAX_SCRIPT_BYTES:
+    if _utf8_len(source) > MAX_SCRIPT_BYTES:
         raise ValueError("scripts are limited to 1 MiB")
     body: Dict[str, Any] = {"source": source, "clients": targets_value(clients), "wait": bool(wait)}
     hold = 0.0

@@ -234,7 +234,11 @@ class Op(Generic[T]):
     def body_bytes(self) -> Optional[bytes]:
         if self.json is NO_BODY:
             return None
-        data = json.dumps(self.json, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        try:
+            data = json.dumps(self.json, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        except UnicodeEncodeError:
+            # A lone surrogate (from surrogateescape decoding, or "\udcff" typed in): not UTF-8.
+            raise ValueError("the request holds a lone surrogate character, which isn't UTF-8; Rove takes UTF-8 text only") from None
         if len(data) > MAX_REQUEST_BODY:
             # The server answers 413 before reading such a body and drops the connection while it is
             # still being sent, which would look like a network failure.

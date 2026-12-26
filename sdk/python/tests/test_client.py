@@ -746,3 +746,12 @@ def test_a_key_with_a_line_break_is_refused_without_echoing_it():
             Rove(bad)
         assert bad.strip() not in str(info.value) and "CCCC" not in str(info.value)
     assert Rove("  " + KEY + "\n").key_hint == "rove_0123456789ab_…"  # surrounding whitespace is trimmed
+
+
+def test_a_lone_surrogate_is_a_clear_error_before_sending(rove, mock):
+    rove.clients.launch(sandbox=True)
+    seen = len(mock.state.requests)
+    for call in (lambda: rove.execute('return "\udcff"', 1), lambda: rove.webhooks.create("https://example.com/h", secret="s" * 16 + "\ud800")):
+        with pytest.raises(ValueError, match="lone surrogate"):
+            call()
+    assert len(mock.state.requests) == seen
