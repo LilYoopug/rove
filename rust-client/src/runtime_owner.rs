@@ -277,10 +277,12 @@ impl Runtime {
             .and_then(Value::as_str)
             .ok_or("Runtime request needs an operation")?
             .to_owned();
+        // (A live control request, `live_*`, is answered before the VM looks
+        // at service responses: they wait for the next ordinary request.)
         if !matches!(
             operation.as_str(),
             "init" | "render" | "host_io" | "physics_feedback"
-        ) {
+        ) && !operation.starts_with("live_") {
             if command.get("loaded_animation_responses").is_some() {
                 return Err("Animation loading responses are owned by this runtime".into());
             }
