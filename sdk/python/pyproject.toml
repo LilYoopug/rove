@@ -1,0 +1,64 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rove-sdk"
+version = "1.0.0"
+description = "Python SDK for the Rove API: clients, Luau, logs, events, webhooks and scripted player input"
+readme = "README.md"
+requires-python = ">=3.9"
+license = "LicenseRef-Rove-License"
+license-files = ["LICENSE"]
+authors = [{ name = "alexkkork" }]
+keywords = ["rove", "roblox", "luau", "api", "sdk", "websocket"]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Framework :: AsyncIO",
+    "Typing :: Typed",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://rove.wtf"
+Documentation = "https://docs.rove.wtf/rove-api"
+Source = "https://github.com/alexkkork/rove/tree/main/sdk/python"
+
+[project.scripts]
+rove-sdk = "rove.cli:main"
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+rove = ["py.typed"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+
+[tool.ruff]
+target-version = "py39"
+line-length = 160
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "B", "I"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["E741", "B011", "B017"]
+
+[tool.mypy]
+strict = true
+files = ["src/rove"]
