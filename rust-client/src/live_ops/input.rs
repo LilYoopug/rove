@@ -535,6 +535,12 @@ fn mouse_event(kind: &str, phase: &str, at: [f64; 2], delta: [f64; 2]) -> Value 
     json!({"input_type": kind, "phase": phase, "position": [at[0], at[1], 0], "delta": [delta[0], delta[1], 0], "mouse_location": [at[0], at[1]]})
 }
 
+/// GuiService:GetGuiInset()'s top left: window = GuiObject space + this.
+fn inset(vm: &mut Runtime) -> Result<[f64; 2], String> {
+    let metrics = vm.live_native("input_metrics", &json!({}))?;
+    Ok([metrics["inset"][0].as_f64().unwrap_or(0.), metrics["inset"][1].as_f64().unwrap_or(0.)])
+}
+
 fn cursor(vm: &mut Runtime) -> Result<[f64; 2], String> {
     let metrics = vm.live_native("input_metrics", &json!({}))?;
     let m = &metrics["mouse"];
@@ -554,7 +560,10 @@ fn gui_wheel(vm: &mut Runtime, event: &Value) -> Result<Option<Value>, String> {
     }
     let wheel = vm.live_native("input_wheel_target", &json!({"x": x, "y": y}))?;
     let Some(id) = wheel["id"].as_str() else { return Ok(None) };
-    Ok(Some(json!({"kind": "wheel", "id": id, "delta": [0.0, -40.0 * steps as f64], "position": [x, y], "steps": steps.clamp(-128, 128)})))
+    // GetMouseLocation stays a window point (the GuiObject point plus the inset).
+    let inset = inset(vm)?;
+    Ok(Some(json!({"kind": "wheel", "id": id, "delta": [0.0, -40.0 * steps as f64], "position": [x, y],
+        "mouse_location": [x + inset[0], y + inset[1]], "steps": steps.clamp(-128, 128)})))
 }
 
 fn apply_update(vm: &mut Runtime, fields: Value) -> Result<(), String> {

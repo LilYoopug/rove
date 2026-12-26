@@ -16,6 +16,11 @@ fn snapshot() -> Value {
         "id": "scope:player-gui", "class_name": "PlayerGui", "name": "PlayerGui",
         "parent": "scope:player-1", "properties": {}
     }));
+    s["nodes"].as_array_mut().unwrap().push(json!({
+        "id": "scope:vim", "class_name": "VirtualInputManager", "name": "VirtualInputManager",
+        "parent": "game", "properties": {}, "server_owned": true
+    }));
+    s["services"]["VirtualInputManager"] = json!("scope:vim");
     s
 }
 
@@ -247,4 +252,76 @@ fn live_input_reports_what_it_can_do_and_refuses_bad_requests_plainly() {
     };
     assert_eq!(status["input"], true);
     assert_eq!(status["world"], true);
+}
+
+#[test]
+fn the_mouse_reads_the_gui_object_space_and_its_first_movement_begins_its_input() {
+    // A real 0.751 client (world-input's capture): the first movement of the
+    // mouse makes its InputObject in Begin (UserInputService.InputBegan and the
+    // GUI object's InputBegan); later ones are Changes. PlayerMouse.X/Y are
+    // GetMouseLocation less the 58 px topbar inset.
+    let mut rig = Rig::new();
+    rig.lua(RECORDER);
+    rig.lua(r#"
+        local uis = game:GetService("UserInputService")
+        local b = game:GetService("Players").LocalPlayer:FindFirstChildOfClass("PlayerGui").Probe.ProbeButton
+        local function moved(i) return i.UserInputType == Enum.UserInputType.MouseMovement end
+        uis.InputBegan:Connect(function(i, g) if moved(i) then table.insert(_G.order, "UIS.InputBegan " .. i.UserInputState.Name .. " " .. tostring(g)) end end)
+        uis.InputChanged:Connect(function(i, g) if moved(i) then table.insert(_G.order, "UIS.InputChanged " .. i.UserInputState.Name .. " " .. tostring(g)) end end)
+        b.InputBegan:Connect(function(i) if moved(i) then table.insert(_G.order, "Button.InputBegan " .. i.UserInputState.Name) end end)
+        b.MouseEnter:Connect(function(x, y) table.insert(_G.order, "Enter " .. x .. "," .. y) end)
+    "#);
+    rig.ask("input.pointer", json!({"x": 400, "y": 250})).unwrap();
+    rig.ask("input.pointer", json!({"x": 410, "y": 260})).unwrap();
+    rig.settle(30);
+    assert_eq!(order(&mut rig), "Enter 400,308|Button.InputBegan Begin|UIS.InputBegan Begin true|UIS.InputChanged Change true");
+    let read = "local m = game:GetService('Players').LocalPlayer:GetMouse() \
+        local l = game:GetService('UserInputService'):GetMouseLocation() \
+        return m.X .. ',' .. m.Y .. ' ' .. l.X .. ',' .. l.Y";
+    assert_eq!(rig.text(read), "410,260 410,318");
+    // The executor's mousemoveabs takes window coordinates, like a real one's.
+    rig.lua("mousemoveabs(500, 508)");
+    assert_eq!(rig.text(read), "500,450 500,508");
+}
+
+#[test]
+fn virtual_input_manager_clicks_a_button_at_window_coordinates_as_the_real_client_does() {
+    // world-input's real-client capture was made with these very calls: the
+    // press at window 400,308 is the button at GuiObject 400,250.
+    let mut rig = Rig::new();
+    rig.lua(RECORDER);
+    rig.lua(r#"
+        local vim = game:GetService("VirtualInputManager")
+        vim:SendMouseMoveEvent(400, 308, game)
+        vim:SendMouseButtonEvent(400, 308, 0, true, game, 1)
+        vim:SendMouseButtonEvent(400, 308, 0, false, game, 1)
+    "#);
+    rig.vm.poll().unwrap();
+    let clicked = order(&mut rig);
+    assert!(
+        clicked.contains("Down 400,308|InputBegan 400, 250, 0|UIS.InputBegan true|Click|Up 400,308|Activated MouseButton1 0|InputEnded|UIS.InputEnded true"),
+        "{clicked}"
+    );
+    assert!(!clicked.contains("Mouse.Button1Down"), "{clicked}");
+    assert_eq!(rig.text("local m = game:GetService('Players').LocalPlayer:GetMouse() return m.X .. ',' .. m.Y"), "400,250");
+    // Window 400,250 is above the button (GuiObject y 192): it reaches the world.
+    rig.lua(r#"
+        local vim = game:GetService("VirtualInputManager")
+        vim:SendMouseButtonEvent(400, 250, 0, true, game, 1)
+        vim:SendMouseButtonEvent(400, 250, 0, false, game, 1)
+    "#);
+    rig.vm.poll().unwrap();
+    assert_eq!(order(&mut rig), "Mouse.Button1Down|UIS.InputBegan false|Mouse.Button1Up|UIS.InputEnded false");
+}
+
+#[test]
+fn a_wheel_over_the_gui_keeps_the_mouse_at_its_window_point() {
+    let mut rig = Rig::new();
+    rig.lua(RECORDER);
+    rig.lua("mousemoveabs(400, 308)");
+    rig.ask("input.scroll", json!({"x": 400, "y": 250, "delta": 1})).unwrap();
+    rig.lua("mousescroll(120)");
+    rig.lua("game:GetService('VirtualInputManager'):SendMouseWheelEvent(400, 308, true, game)");
+    let read = "local l = game:GetService('UserInputService'):GetMouseLocation() return l.X .. ',' .. l.Y";
+    assert_eq!(rig.text(read), "400,308");
 }

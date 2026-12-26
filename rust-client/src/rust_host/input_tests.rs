@@ -87,7 +87,12 @@ fn mouse_samples_preserve_screen_and_viewport_positions_across_focus_loss() -> m
     lua.globals().set("uis",world::instance(&lua,&ctx,"uis")?)?;
     lua.load(r#"
         v=vector.create
-        uis.InputBegan:Connect(function(i) pressed=i; start=i.Position end)
+        -- The mouse's first movement begins its InputObject (InputBegan, as
+        -- on a real client); later movements change it.
+        uis.InputBegan:Connect(function(i)
+            if i.UserInputType==Enum.UserInputType.MouseMovement then moved=i.Position; first=i.UserInputState
+            else pressed=i; start=i.Position end
+        end)
         uis.InputChanged:Connect(function(i) moved=i.Position end)
         uis.InputEnded:Connect(function(i) ended=i end)
     "#).exec()?;
@@ -101,7 +106,7 @@ fn mouse_samples_preserve_screen_and_viewport_positions_across_focus_loss() -> m
         {"input_type":"MouseMovement","phase":"change","mouse_location":[50,80]},
         {"input_type":"MouseButton1","phase":"begin"}
     ]))?;
-    lua.load("assert(moved==v(50,80,0) and start==moved,'missing click position')").exec()?;
+    lua.load("assert(moved==v(50,80,0) and start==moved,'missing click position') assert(first==Enum.UserInputState.Begin)").exec()?;
     send(json!([
         {"input_type":"MouseMovement","phase":"change","mouse_location":[62,96],"position":[62,60,0]},
         {"input_type":"MouseMovement","phase":"change","position":[70,65,0]},
