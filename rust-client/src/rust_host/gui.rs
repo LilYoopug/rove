@@ -6430,6 +6430,28 @@ fn gui_service_select(
     Ok(mlua::MultiValue::new())
 }
 
+/// Mouse input at a screen point (input_screen.rs): the GUI objects at a point
+/// of the GuiObject space (AbsolutePosition, InputObject.Position), topmost
+/// first, by GetGuiObjectsAtPosition's rules over the local PlayerGui and CoreGui.
+pub(super) fn objects_at_point(ctx: &WorldRef, point: [f64; 2]) -> Vec<String> {
+    let roots = display_roots(ctx);
+    if roots.is_empty() {
+        return Vec::new();
+    }
+    let display = DisplayInfo::from_world(&ctx.borrow());
+    with_layout_scratch(|scratch| {
+        collect_layers(ctx, &roots, display, Some(point), scratch);
+        scratch.hits.iter().rev().map(|hit| hit.id.to_string()).collect()
+    })
+}
+
+/// GuiService:GetGuiInset()'s top left (what UserInputService:GetMouseLocation
+/// adds to the GuiObject space) and the display size, for input_screen.rs.
+pub(super) fn screen_metrics(ctx: &WorldRef) -> ([f64; 2], [f64; 2]) {
+    let display = DisplayInfo::from_world(&ctx.borrow());
+    ([display.core_insets[0], display.core_insets[1]], display.size.unwrap_or([0., 0.]))
+}
+
 pub(super) fn touch_hits_gui(ctx:&WorldRef,point:[f64;2])->bool {
     let roots=display_roots(ctx);
     if roots.is_empty() {return false;}

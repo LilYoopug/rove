@@ -145,3 +145,33 @@ pub(in crate::rust_host) fn hover(
     }
     Ok(())
 }
+
+/// The hovered element for GuiState only (Hover), without MouseEnter or
+/// MouseLeave: screen-coordinate input (input_screen.rs) fires those itself,
+/// on every object the cursor enters or leaves.
+pub(in crate::rust_host) fn set_hovered(lua: &Lua, ctx: &WorldRef, id: Option<&str>) -> mlua::Result<()> {
+    let old = ctx.borrow().pointer.0.as_ref().and_then(|c| c.hover.clone());
+    if old.as_deref() == id {
+        return Ok(());
+    }
+    let previous_old = old.as_deref().map(|old| state(&ctx.borrow(), old));
+    let previous_new = id.map(|id| state(&ctx.borrow(), id));
+    {
+        let mut w = ctx.borrow_mut();
+        match id {
+            Some(id) => w.pointer.0.get_or_insert_with(Default::default).hover = Some(id.into()),
+            None => {
+                if let Some(c) = w.pointer.0.as_mut() {
+                    c.hover = None;
+                }
+            }
+        }
+    }
+    if let (Some(old), Some(previous)) = (old.as_deref(), previous_old) {
+        changed(lua, ctx, old, previous)?;
+    }
+    if let (Some(id), Some(previous)) = (id, previous_new) {
+        changed(lua, ctx, id, previous)?;
+    }
+    Ok(())
+}

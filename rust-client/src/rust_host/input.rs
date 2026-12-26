@@ -882,6 +882,10 @@ fn dispatch_batch(lua:&Lua,ctx:&WorldRef,action:&Json,synthetic:bool,record:bool
         .as_array()
         .or_else(|| action.get("events").and_then(Json::as_array))
         .ok_or_else(|| mlua::Error::RuntimeError("input action requires an events array".into()))?;
+    // Mouse events at screen points (live input, the executor's mouse
+    // functions): the GUI under the point sees them first (input_screen.rs).
+    let screen = action.get("screen") == Some(&Json::Bool(true));
+    let screen_inset = if screen { super::input_screen::inset(ctx) } else { [0.; 2] };
     if events.len() > MAX_BATCH {
         return Err(mlua::Error::RuntimeError(
             "input batch limit exceeded".into(),
@@ -1010,6 +1014,27 @@ fn dispatch_batch(lua:&Lua,ctx:&WorldRef,action:&Json,synthetic:bool,record:bool
         ));
     }
     for (mut event, input_type, key, state_name, controller) in parsed {
+        let screen_mouse = screen && matches!(input_type.as_str(),
+            "MouseButton1" | "MouseButton2" | "MouseButton3" | "MouseMovement" | "MouseWheel");
+        if screen_mouse {
+            // `position` is the GuiObject space; GetMouseLocation adds the inset.
+            if let Some([x, y]) = event.get("position").and_then(Json::as_array)
+                .and_then(|p| Some([p.first()?.as_f64()?, p.get(1)?.as_f64()?]))
+            {
+                event["mouse_location"] = json!([x + screen_inset[0], y + screen_inset[1]]);
+            }
+            // A free cursor's movement has no Delta on a real client (the
+            // camera scripts turn by every movement's Delta): only a locked
+            // mouse (MouseBehavior LockCenter or LockCurrentPosition, as while
+            // right-dragging the camera) reports one.
+            if input_type == "MouseMovement" {
+                let behavior = state(lua)?.borrow().properties.get("MouseBehavior")
+                    .and_then(|v| v["$enum"]["value"].as_i64()).unwrap_or(0);
+                if behavior == 0 {
+                    event["delta"] = json!([0, 0, 0]);
+                }
+            }
+        }
         if matches!(state_name.as_str(), "connect" | "disconnect") {
             let standard=crate::input_bridge::standard_pad(&event)
                 .map(|(buttons,sticks,rumble)| (buttons,sticks,rumble && !playback && !synthetic));
@@ -1260,6 +1285,15 @@ fn dispatch_batch(lua:&Lua,ctx:&WorldRef,action:&Json,synthetic:bool,record:bool
                 s.mouse_motion_pending=!playback;
             }
         }
+        if screen_mouse {
+            let pick = || {
+                refresh_mouse_pick(lua, ctx);
+                state(lua).ok().and_then(|s| s.borrow().mouse_pick.as_ref().map(|p| p.target.clone()))
+            };
+            if let Some(sunk) = super::input_screen::route(lua, ctx, &input_type, &state_name, &id, &event, &pick)? {
+                event["processed"] = Json::Bool(sunk);
+            }
+        }
         let mut args = MultiValue::new();
         args.push_back(world::instance(lua, ctx, &id)?);
         // Deliver after the contact map and device samples are committed.
@@ -1461,6 +1495,9 @@ fn dispatch_batch(lua:&Lua,ctx:&WorldRef,action:&Json,synthetic:bool,record:bool
 }
 
 fn cancel_devices(lua:&Lua,ctx:&WorldRef,disabled:impl Fn(&str)->bool,only_pad:Option<u8>,record:bool)->mlua::Result<()> {
+    if only_pad.is_none() {
+        super::input_screen::forget(lua);
+    }
     let data=state(lua)?;
     let mut pending=Vec::new();
     let gui_target;
@@ -1681,6 +1718,58 @@ fn text_action(lua: &Lua, ctx: &WorldRef, action: &Json) -> mlua::Result<()> {
     w.focused_anchor = anchor;
     let _ = editor_revision;
     Ok(())
+}
+
+/// Live input's `text` (features wave A): types `text` at the end of the
+/// focused TextBox, as text input does; false when no TextBox has focus.
+pub(super) fn type_text(lua: &Lua, ctx: &WorldRef, text: &str) -> mlua::Result<bool> {
+    let (id, revision) = {
+        let w = ctx.borrow();
+        (w.focused_textbox.clone(), w.focused_text_revision)
+    };
+    let Some(id) = id else { return Ok(false) };
+    if world::get_property(ctx, &id, "TextEditable").ok().and_then(|v| v.as_bool()) == Some(false) {
+        return Ok(false);
+    }
+    let mut value = world::get_property(ctx, &id, "Text").ok()
+        .and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default();
+    for c in text.chars() {
+        if value.len() + c.len_utf8() > 4096 {
+            break;
+        }
+        value.push(c);
+    }
+    text_action(lua, ctx, &json!({"kind": "text_edit", "id": id, "text": value, "revision": revision}))?;
+    Ok(true)
+}
+
+/// UserInputService.MouseBehavior's value (0 Default, 1 LockCenter, 2
+/// LockCurrentPosition), for live input's camera turns.
+pub(super) fn mouse_behavior(lua: &Lua) -> i64 {
+    state(lua).ok().and_then(|s| {
+        s.borrow().properties.get("MouseBehavior").and_then(|v| v["$enum"]["value"].as_i64())
+    }).unwrap_or(0)
+}
+
+/// UserInputService:GetMouseLocation() (window coordinates), for live input.
+pub(super) fn mouse_location(lua: &Lua) -> [f64; 2] {
+    state(lua).map(|s| {
+        let m = s.borrow().mouse;
+        [m[0] as f64, m[1] as f64]
+    }).unwrap_or([0.; 2])
+}
+
+/// A mouse press in a TextBox at a screen point focuses it (input_screen.rs).
+pub(super) fn focus_textbox(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<()> {
+    text_action(lua, ctx, &json!({"kind": "text_focus", "id": id}))
+}
+
+/// A mouse press anywhere else lets go of the focused TextBox (input_screen.rs).
+pub(super) fn blur_textbox(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
+    match focused_textbox(ctx) {
+        Some(id) => release_textbox(lua, ctx, &id, false),
+        None => Ok(()),
+    }
 }
 
 fn release_textbox(lua: &Lua, ctx: &WorldRef, id: &str, submitted: bool) -> mlua::Result<()> {
@@ -2949,7 +3038,7 @@ fn refresh_mouse_pick(lua: &Lua, ctx: &WorldRef) {
 
 /// Fire the nearest enabled ProximityPrompt or ClickDetector on the picked
 /// model (or the picked part itself) beneath the virtual cursor.
-fn fire_prompt_under_cursor(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
+fn fire_prompt_under_cursor(lua: &Lua, ctx: &WorldRef, detectors: bool) -> mlua::Result<()> {
     let (target, distance) = {
         let s = state(lua)?;
         let s = s.borrow();
@@ -2989,7 +3078,7 @@ fn fire_prompt_under_cursor(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
                 return super::interactions::trigger_local_prompt(lua, ctx, &prompt);
             }
         }
-        if let Some(detector) = detector {
+        if let Some(detector) = detector.filter(|_| detectors) {
             let reach = world::get_property(ctx, &detector, "MaxActivationDistance")
                 .ok()
                 .and_then(|v| v.as_f64())
@@ -3262,7 +3351,7 @@ fn virtual_user_method(
             if button == 0 {
                 // A click also opens the pointed-at ProximityPrompt, matching
                 // the engine's default prompt key binding.
-                fire_prompt_under_cursor(lua, ctx)?;
+                fire_prompt_under_cursor(lua, ctx, true)?;
             }
         }
         "MoveMouse" => {
@@ -4348,6 +4437,7 @@ pub(super) fn refresh_haptics(lua: &Lua,ctx: &WorldRef) {
 }
 
 pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
+    super::input_screen::install(lua);
     for method in ["GetMotor","SetMotor","IsMotorSupported","IsVibrationSupported"] {
         world::register_method_closure(ctx,"HapticService",method,move |lua,ctx,_,args| {
             gamepads::haptic(lua,ctx,&args,method)
@@ -4701,7 +4791,24 @@ fn executor_mouse_button(lua: &Lua, ctx: &WorldRef, button: i64, down: bool) -> 
     if down == held {
         return Ok(());
     }
-    vu_mouse(lua, ctx, button, down, [stored[0] as f64, stored[1] as f64])
+    screen_mouse_button(lua, ctx, button, down, [stored[0] as f64, stored[1] as f64])
+}
+
+/// A mouse button at window point `at` (GetMouseLocation space), as the real
+/// client handles a click there: the GUI under it sees it first
+/// (input_screen.rs). Executor mouse functions; keeps them synthetic.
+fn screen_mouse_button(lua: &Lua, ctx: &WorldRef, button: i64, down: bool, at: [f64; 2]) -> mlua::Result<()> {
+    state(lua)?.borrow_mut().mouse = [at[0] as f32, at[1] as f32];
+    refresh_mouse_pick(lua, ctx);
+    let [ix, iy] = super::input_screen::inset(ctx);
+    let payload = json!({"screen": true, "events": [{
+        "phase": if down { "begin" } else { "end" },
+        "input_type": format!("MouseButton{}", button + 1),
+        "position": [at[0] - ix, at[1] - iy, 0.],
+        "delta": [0., 0., 0.],
+        "mouse_location": at,
+    }]});
+    virtual_action(lua, ctx, &payload)
 }
 
 fn executor_mouse_move(lua: &Lua, ctx: &WorldRef, x: f64, y: f64, relative: bool) -> mlua::Result<()> {
@@ -4723,10 +4830,13 @@ fn executor_mouse_move(lua: &Lua, ctx: &WorldRef, x: f64, y: f64, relative: bool
     }
     state(lua)?.borrow_mut().mouse = [px as f32, py as f32];
     refresh_mouse_pick(lua, ctx);
-    let payload = json!({"events":[{
+    // Window coordinates, like a real executor's: InputObject.Position and
+    // PlayerMouse.X/Y are those less GuiService:GetGuiInset().
+    let [ix, iy] = super::input_screen::inset(ctx);
+    let payload = json!({"screen": true, "events":[{
         "phase":"change",
         "input_type":"MouseMovement",
-        "position":[px, py, 0.0],
+        "position":[px - ix, py - iy, 0.0],
         "delta":[dx, dy, 0.0],
         "mouse_location":[px, py],
     }]});
@@ -4762,7 +4872,8 @@ fn install_executor_input(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
                     executor_mouse_button(lua, &ctx, button, true)?;
                     executor_mouse_button(lua, &ctx, button, false)?;
                     if button == 0 {
-                        fire_prompt_under_cursor(lua, &ctx)?;
+                        // The release clicked any ClickDetector under the cursor.
+                        fire_prompt_under_cursor(lua, &ctx, false)?;
                     }
                 }
             }
@@ -4800,10 +4911,18 @@ fn install_executor_input(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
                 .ok_or_else(|| mlua::Error::RuntimeError("world has been released".into()))?;
             let stored = state(lua)?.borrow().mouse;
             let step = if px > 0.0 { 1.0 } else { -1.0 };
-            let payload = json!({"events":[{
+            let [ix, iy] = super::input_screen::inset(&ctx);
+            let at = [stored[0] as f64 - ix, stored[1] as f64 - iy];
+            // Over the GUI the object under the cursor scrolls, as on a real client.
+            if let Some(target) = super::input_screen::wheel_target(&ctx, at) {
+                let wheel = json!({"kind":"wheel","id":target,"delta":[0.0, -40.0 * step],
+                    "position":[at[0], at[1]],"steps":step as i64});
+                return with_synthetic_capabilities(lua, || scroll_action(lua, &ctx, &wheel));
+            }
+            let payload = json!({"screen": true, "events":[{
                 "phase":"change",
                 "input_type":"MouseWheel",
-                "position":[stored[0] as f64, stored[1] as f64, step],
+                "position":[at[0], at[1], step],
                 "delta":[0.0, 0.0, step],
                 "mouse_location":[stored[0] as f64, stored[1] as f64],
             }]});
