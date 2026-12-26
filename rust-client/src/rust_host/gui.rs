@@ -8172,6 +8172,7 @@ fn set_canvas_position(
             .unwrap_or(0.)
     };
     let requested = [axis(0), axis(1)];
+    let before = ctx.borrow().nodes.contains_key(id).then(|| prop(ctx, id, "CanvasPosition", Json::Null));
     let disp = DisplayInfo::from_world(&ctx.borrow());
     // Measured like AbsoluteCanvasSize: a frame in a ScreenGui kept in
     // ReplicatedStorage clamps against its canvas too.
@@ -8195,6 +8196,7 @@ fn set_canvas_position(
             .ok_or_else(|| err("scroll target disappeared"))?
             .local_overrides
             .insert("CanvasPosition".into(), json!({"$vector2":requested.map(super::values::json_number_tagged)}));
+        canvas_position_written(lua, ctx, id, before)?;
         return Ok(true);
     }
     let axes = {
@@ -8226,7 +8228,19 @@ fn set_canvas_position(
         .ok_or_else(|| err("scroll target disappeared"))?
         .local_overrides
         .insert("CanvasPosition".into(), json!({"$vector2":[x,y]}));
+    canvas_position_written(lua, ctx, id, before)?;
     Ok(true)
+}
+
+/// A script wrote CanvasPosition: its Changed and property signal fire when
+/// the frame scrolled (real 0.751 client, 26 Dec 2026, probe abs1 K07:
+/// `CanvasPosition = Vector2.new(0, 200)` fires at the write).
+fn canvas_position_written(lua: &mlua::Lua, ctx: &WorldRef, id: &str, before: Option<Json>) -> mlua::Result<()> {
+    let after = prop(ctx, id, "CanvasPosition", Json::Null);
+    if before.as_ref().is_some_and(|before| *before == after) {
+        return Ok(());
+    }
+    world::emit_property_changed(lua, ctx, id, "CanvasPosition")
 }
 
 #[cfg(test)]
