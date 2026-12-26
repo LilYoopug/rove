@@ -336,6 +336,24 @@ fn abs4_immediate_place() {
     );
 }
 
+#[test]
+fn abs5_immediate_place() {
+    holds(
+        fixture!("abs5.luau"),
+        "abs5.txt",
+        IMMEDIATE,
+        fixture!("abs5-real-nds.txt"),
+        &[
+            // Destroying an instance leaves the threads waiting on its
+            // signals waiting for ever on a real client; Rove resumes them,
+            // with no value, whatever the signal (signals::detach_instance).
+            "D01.destroyWatched",
+            "D02.destroyScreenGui",
+            "D03.unparentThenDestroyLater",
+        ],
+    );
+}
+
 /// A runtime with a ScreenGui on screen, and a frame stepper.
 fn stepped(behavior: i64) -> (Rc<RefCell<World>>, Lua, impl Fn(usize)) {
     let (world, lua, sched) = stage(behavior);

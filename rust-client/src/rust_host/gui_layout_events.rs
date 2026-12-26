@@ -836,29 +836,44 @@ pub(in crate::rust_host) fn watch(lua: &Lua, ctx: &WorldRef, id: &str, signal: &
     watched.entries.insert(shared, watch);
 }
 
-/// A script reads a layout value of `id`: the engine lays its tree out
-/// first, and what changed in it fires before the read returns (in an
-/// Immediate place; in a Deferred one it waits for the thread to yield).
-pub(in crate::rust_host) fn before_read(lua: &Lua, ctx: &WorldRef, id: &str) {
-    let Some(registry) = lua.app_data_ref::<Registry>().map(|registry| registry.clone()) else { return };
-    if crate::rust_host::scheduler::is_parallel(lua) {
-        return;
+/// A script reads a layout value of `id`, which `value` works out: the
+/// engine lays its tree out first, and what changed in it fires before the
+/// read returns (in an Immediate place; in a Deferred one it waits for the
+/// thread to yield), the read keeping the value it had before those
+/// handlers ran. A handler that resizes what it watches, woken by another
+/// thread's read, leaves that read 121 wide where it made the frame 122
+/// (real 0.751 client, 26 Dec 2026, probe abs5 F03).
+pub(in crate::rust_host) fn read<T>(lua: &Lua, ctx: &WorldRef, id: &str, value: impl FnOnce() -> T) -> T {
+    let fires = lay_out_for_read(lua, ctx, id);
+    let value = value();
+    if !fires.is_empty() {
+        // A read does not fail for what the layout it makes fires.
+        let _ = deliver(lua, ctx, fires);
     }
-    let fires = {
-        let Ok(mut state) = registry.0.try_borrow_mut() else { return };
-        let Some(watched) = state.worlds.get_mut(&world_key(ctx)) else { return };
+    value
+}
+
+/// The layout a read of `id` makes (see `read`), and what it fires.
+fn lay_out_for_read(lua: &Lua, ctx: &WorldRef, id: &str) -> Vec<(Arc<str>, &'static str)> {
+    let Some(registry) = lua.app_data_ref::<Registry>().map(|registry| registry.clone()) else { return Vec::new() };
+    if crate::rust_host::scheduler::is_parallel(lua) {
+        return Vec::new();
+    }
+    let Ok(mut state) = registry.0.try_borrow_mut() else { return Vec::new() };
+    {
+        let Some(watched) = state.worlds.get_mut(&world_key(ctx)) else { return Vec::new() };
         if watched.entries.is_empty() {
-            return;
+            return Vec::new();
         }
         watched.absorb(ctx, false);
         if watched.pending.is_empty() && watched.parked.is_empty() {
-            return;
+            return Vec::new();
         }
         watched.settle_all(ctx);
-        let Some(root) = kept::kept_root(ctx, id).or_else(|| kept::root_of(ctx, id)) else { return };
+        let Some(root) = kept::kept_root(ctx, id).or_else(|| kept::root_of(ctx, id)) else { return Vec::new() };
         let pending = watched.pending.remove(&root);
         if !(watched.parked.remove(&root) || pending) {
-            return;
+            return Vec::new();
         }
         // The object read and what holds it are laid out first.
         let path: Vec<Arc<str>> = {
@@ -892,9 +907,7 @@ pub(in crate::rust_host) fn before_read(lua: &Lua, ctx: &WorldRef, id: &str) {
         state.stats.evaluated(&root, entries);
         state.stats.fired(&fires);
         fires
-    };
-    // A read does not fail for what the layout it makes fires.
-    let _ = deliver(lua, ctx, fires);
+    }
 }
 
 /// A TextBox's Text was written: the engine measures its text at once,

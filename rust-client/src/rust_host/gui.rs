@@ -2796,8 +2796,7 @@ fn text_bounds(lua: &mlua::Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Option
     if !is_text_object(ctx, id) {
         return Ok(None);
     }
-    layout_events::before_read(lua, ctx, id);
-    let bounds = text_bounds_value(ctx, id).map_err(err)?;
+    let bounds = layout_events::read(lua, ctx, id, || text_bounds_value(ctx, id)).map_err(err)?;
     display_vector(lua, bounds[0], bounds[1]).map(Some)
 }
 
@@ -2818,8 +2817,8 @@ fn text_fits(lua: &mlua::Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Option<m
     if !is_text_object(ctx, id) {
         return Ok(None);
     }
-    layout_events::before_read(lua, ctx, id);
-    Ok(Some(mlua::Value::Boolean(text_fits_value(ctx, id).map_err(err)?)))
+    let fits = layout_events::read(lua, ctx, id, || text_fits_value(ctx, id)).map_err(err)?;
+    Ok(Some(mlua::Value::Boolean(fits)))
 }
 
 /// TextFits of the text object `id`, as a script reads it (and as the
@@ -8482,9 +8481,10 @@ fn absolute_value(
     } else {
         // The engine lays the tree out before it answers (see `layout_events`).
         if world::is_a(ctx, id, "GuiBase2d") {
-            layout_events::before_read(lua, ctx, id);
+            layout_events::read(lua, ctx, id, || placed_box(ctx, id))
+        } else {
+            placed_box(ctx, id)
         }
-        placed_box(ctx, id)
     };
     match key {
         "AbsoluteSize" => display_vector(lua, placed.size[0], placed.size[1]).map(Some),
@@ -8690,8 +8690,7 @@ fn absolute_canvas_size(
     if !class_is(ctx, id, "ScrollingFrame") {
         return Ok(None);
     }
-    layout_events::before_read(lua, ctx, id);
-    let canvas = canvas_size_value(ctx, id).map_err(err)?;
+    let canvas = layout_events::read(lua, ctx, id, || canvas_size_value(ctx, id)).map_err(err)?;
     display_vector(lua, canvas[0], canvas[1]).map(Some)
 }
 
@@ -8744,8 +8743,7 @@ fn absolute_window_size(
     if !class_is(ctx, id, "ScrollingFrame") {
         return Ok(None);
     }
-    layout_events::before_read(lua, ctx, id);
-    let window = window_size_value(ctx, id).map_err(err)?;
+    let window = layout_events::read(lua, ctx, id, || window_size_value(ctx, id)).map_err(err)?;
     display_vector(lua, window[0], window[1]).map(Some)
 }
 
@@ -8808,8 +8806,7 @@ fn canvas_position(lua: &mlua::Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Op
     if !class_is(ctx, id, "ScrollingFrame") {
         return Ok(None);
     }
-    layout_events::before_read(lua, ctx, id);
-    let pos = clamped_canvas_position(ctx, id).1;
+    let pos = layout_events::read(lua, ctx, id, || clamped_canvas_position(ctx, id).1);
     display_vector(lua, pos[0], pos[1]).map(Some)
 }
 
@@ -8842,8 +8839,7 @@ fn absolute_content_size(
     ) {
         return Ok(None);
     }
-    layout_events::before_read(lua, ctx, id);
-    let [width, height] = content_size_value(ctx, id, &cls).map_err(err)?;
+    let [width, height] = layout_events::read(lua, ctx, id, || content_size_value(ctx, id, &cls)).map_err(err)?;
     display_vector(lua, width, height).map(Some)
 }
 
@@ -9033,8 +9029,7 @@ fn absolute_cell_size(
     if !class_is(ctx, id, "UIGridLayout") {
         return Ok(None);
     }
-    layout_events::before_read(lua, ctx, id);
-    let cell = cell_size_value(ctx, id).map_err(err)?;
+    let cell = layout_events::read(lua, ctx, id, || cell_size_value(ctx, id)).map_err(err)?;
     display_vector(lua, cell[0], cell[1]).map(Some)
 }
 
@@ -9068,8 +9063,7 @@ fn absolute_cell_count(
     if !class_is(ctx, id, "UIGridLayout") {
         return Ok(None);
     }
-    layout_events::before_read(lua, ctx, id);
-    let used = cell_count_value(ctx, id).map_err(err)?;
+    let used = layout_events::read(lua, ctx, id, || cell_count_value(ctx, id)).map_err(err)?;
     display_vector(lua, used[0], used[1]).map(Some)
 }
 
