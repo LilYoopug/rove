@@ -1311,3 +1311,95 @@ fn setstack_leaves_what_running_calls_depend_on_and_raises_an_error() -> Result<
     assert_eq!(lua.load("return 6 * 7").eval::<i64>()?, 42);
     Ok(())
 }
+
+#[test]
+fn setstack_over_the_table_a_constructor_is_filling_raises_an_error_in_the_constructor() {
+    // A value debug.setstack wrote over the register of a table constructor
+    // still filling reached SETLIST, which returned from the interpreter in the
+    // middle of the frame: resume_continue entered the frame again at its last
+    // call and came back to SETLIST forever, a thread spinning with no
+    // interrupt to stop it (the client hung past every script timeout). The
+    // constructor now raises the error storing into that value raises; another
+    // table in its place is filled. The VM runs on a thread of its own so that
+    // one that hangs fails the test instead of hanging it.
+    const SOURCE: &str = r#"
+        local getstack, setstack = debug.getstack, debug.setstack
+        local failures = {}
+        local function expect(condition, message)
+            if not condition then failures[#failures + 1] = message end
+        end
+        -- Writes `value` over the registers of the calling frame that hold an
+        -- empty table with no metatable: the table its constructor is filling.
+        local function clobber(value)
+            local written = 0
+            for index = 1, 255 do
+                local read, held = pcall(getstack, 3, index)
+                if not read then break end
+                if type(held) == "table" and next(held) == nil and getmetatable(held) == nil then
+                    setstack(2, index, value)
+                    written += 1
+                end
+            end
+            return written
+        end
+        local shapes = {
+            -- SETLIST with a fixed count, after the call.
+            first = function(value) local t = { clobber(value), 2, 3 } return t end,
+            -- SETLIST taking every result of the last call.
+            last = function(value) local t = { 1, 2, clobber(value) } return t end,
+        }
+        -- The last of these is nil.
+        local values = { 12345, "text", true, print, coroutine.create(print), vector.create(1, 2, 3) }
+        for name, shape in shapes do
+            for i = 1, #values + 1 do
+                local value = values[i]
+                local ok, err = pcall(shape, value)
+                local want = "attempt to index " .. typeof(value) .. " with number"
+                expect(not ok and string.find(tostring(err), want, 1, true),
+                    name .. " with " .. typeof(value) .. " in place: " .. tostring(ok) .. " " .. tostring(err))
+            end
+        end
+        -- Through a C function's callback and in a coroutine, the error comes
+        -- back the way any other error does.
+        local sorted, sort_err = pcall(table.sort, { 2, 1 }, function(a, b)
+            local t = { clobber(5) }
+            return a < b
+        end)
+        expect(not sorted and string.find(tostring(sort_err), "attempt to index number with number", 1, true),
+            "in a table.sort comparator: " .. tostring(sort_err))
+        local resumed, co_err = coroutine.resume(coroutine.create(function() return { clobber(5) } end))
+        expect(not resumed and string.find(tostring(co_err), "attempt to index number with number", 1, true),
+            "in a coroutine: " .. tostring(co_err))
+        -- Another table takes the place of the one being filled.
+        local function fill(target) local t = { clobber(target), "two" } return t end
+        local target = { "kept" }
+        local t = fill(target)
+        expect(t == target and target[1] == 1 and target[2] == "two",
+            "a table in place: " .. tostring(t == target) .. " " .. tostring(target[1]) .. " " .. tostring(target[2]))
+        return table.concat(failures, "\n")
+    "#;
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let report = (|| -> Result<String> {
+            let lua = lua_with_stack_functions()?;
+            let mut report: String = lua.load(SOURCE).eval()?;
+            // A sandboxed environment, as scripts get, takes the in-VM pcall path.
+            lua.sandbox(true)?;
+            let sandboxed: String = lua.load(SOURCE).eval()?;
+            if !sandboxed.is_empty() {
+                report = format!("{report}\nsandboxed:\n{sandboxed}");
+            }
+            // The VM goes on working.
+            if lua.load("return 6 * 7").eval::<i64>()? != 42 {
+                report.push_str("\nthe VM stopped working");
+            }
+            Ok(report)
+        })()
+        .map_err(|error| error.to_string());
+        let _ = sender.send(report);
+    });
+    let report = receiver
+        .recv_timeout(Duration::from_secs(60))
+        .expect("the VM hung on a table constructor whose table setstack replaced");
+    assert_eq!(report, Ok(String::new()));
+}

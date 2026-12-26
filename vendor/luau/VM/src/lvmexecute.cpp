@@ -2629,11 +2629,22 @@ reentry:
                     L->top = L->ci->top;
                 }
 
-                LuaTable* h = hvalue(ra);
+                // Rove: a script's debug.setstack can put another value in the
+                // register of a table constructor that is still filling. Upstream
+                // returns from the interpreter here (its guard against tampered
+                // bytecode), in the middle of the frame: resume_continue then
+                // entered the frame again at its last call and came back to this
+                // instruction forever, with no interrupt to stop it. Raise the
+                // error storing into that value raises instead.
+                if (LUAU_UNLIKELY(!ttistable(ra)))
+                {
+                    VM_PROTECT_PC();
+                    TValue key;
+                    setnvalue(&key, double(index));
+                    luaG_indexerror(L, ra, &key);
+                }
 
-                // TODO: we really don't need this anymore
-                if (!ttistable(ra))
-                    return; // temporary workaround to weaken a rather powerful exploitation primitive in case of a MITM attack on bytecode
+                LuaTable* h = hvalue(ra);
 
                 int last = index + c - 1;
                 if (last > h->sizearray)
