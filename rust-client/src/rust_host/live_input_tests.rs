@@ -615,4 +615,7 @@ fn the_holders_one_shots_keep_its_keys_held_and_heartbeats_say_what_holds_the_ch
     rig.settle(1600);
     let beat = rig.ask("input.heartbeat", json!({"client": driver, "lease": lease, "sequence": 3})).unwrap();
     assert!(beat["game"]["fps"].as_f64().is_some_and(|fps| fps > 0.), "{beat}");
+    // A Jump button needs no lease: its answer says it too.
+    let jumped = rig.ask("input.jump", json!({"client": driver})).unwrap();
+    assert_eq!(jumped["game"]["character"]["walk_speed"], 0.);
 }

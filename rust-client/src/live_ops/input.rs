@@ -249,11 +249,15 @@ pub fn run(state: &mut State, vm: &mut Runtime, verb: &str, args: &Value, emit: 
             // pattern: without an asked hold, 90 to 150 ms.
             let hold = bounded(args, "hold_ms", 60., 400., 90. + jitter(60.))?;
             state.press_key(vm, "Space", Duration::from_millis(hold as u64), now)?;
-            Ok(json!({}))
+            // A page's Jump button needs no lease: what the game does with the
+            // character comes back here too (a jump power of 0 jumps nowhere).
+            Ok(json!({"game": state.game(vm, now)}))
         }
         "turn" => {
             state.may_act(args, now)?;
-            turn(state, vm, args, now)
+            let mut reply = turn(state, vm, args, now)?;
+            reply["game"] = state.game(vm, now);
+            Ok(reply)
         }
         "click" => {
             state.may_act(args, now)?;
@@ -281,7 +285,9 @@ pub fn run(state: &mut State, vm: &mut Runtime, verb: &str, args: &Value, emit: 
         }
         "walk_to" => {
             state.may_act(args, now)?;
-            walk_to(state, vm, args, now, emit)
+            let mut reply = walk_to(state, vm, args, now, emit)?;
+            reply["game"] = state.game(vm, now);
+            Ok(reply)
         }
         "walk_status" => {
             let distance = match (state.walk.as_ref().map(|w| w.target), character_position(vm)) {
