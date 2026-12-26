@@ -1082,14 +1082,17 @@ fn preview_regions(inside: Rect, gallery: bool, pictures: bool, description: usi
     let roomy = !gallery && inside.height >= 24;
     let spacer = u16::from(!gallery && inside.height > 16);
     let copy_h = (description as u16).min(3).min(inside.height.saturating_sub(12) / 2);
+    let footer = if gallery { Rect::default() } else { Rect::new(inside.x, inside.bottom().saturating_sub(1), inside.width, 1.min(inside.height)) };
+    if !pictures {
+        // One line stands in for the photos; the rest moves up under it.
+        let clip = |y: u16, h: u16| Rect::new(inside.x, y.min(inside.bottom()), inside.width, h.min(inside.bottom().saturating_sub(y + u16::from(!gallery))));
+        let hero = clip(heading.bottom() + spacer, 1);
+        let stats = clip(hero.bottom() + 1, 1);
+        let copy = clip(stats.bottom() + 1, copy_h);
+        return PreviewRegions { heading, hero, thumbs: vec![], stats, copy, footer };
+    }
     // Bottom up: the keys, the description, the figures.
-    let mut y = inside.bottom();
-    let footer = if gallery {
-        Rect::default()
-    } else {
-        y = y.saturating_sub(1);
-        Rect::new(inside.x, y, inside.width, 1.min(inside.height))
-    };
+    let mut y = if gallery { inside.bottom() } else { footer.y };
     if roomy {
         y = y.saturating_sub(1);
     }
@@ -1102,9 +1105,7 @@ fn preview_regions(inside: Rect, gallery: bool, pictures: bool, description: usi
     let stats = Rect::new(inside.x, y, inside.width, 1.min(inside.bottom().saturating_sub(y)));
     let top = heading.bottom() + spacer;
     let available = y.saturating_sub(top + spacer);
-    let (hero_h, strip_h) = if !pictures {
-        (1.min(available), 0)
-    } else if !gallery && available >= 18 {
+    let (hero_h, strip_h) = if !gallery && available >= 18 {
         (available - 5, 5)
     } else {
         (available, 0)
@@ -1553,8 +1554,8 @@ fn help(frame: &mut Frame, t: Theme) {
         k(":save PATH", "export RAM measurements to a new CSV"),
         (1, Line::from("")),
         k("ctrl+d / ctrl+q", "leave / leave and quit"),
-        (2, Line::from(span("Search: Tab filters; F6 expands artwork; Esc returns.", t.faint))),
-        (2, Line::from(span("RAM uses decimal MB; total includes the dashboard process.", t.faint))),
+        (2, Line::from(kit::clip(vec![span("Search: Tab filters; F6 expands artwork; Esc returns.", t.faint)], width))),
+        (2, Line::from(kit::clip(vec![span("RAM uses decimal MB; total includes the dashboard process.", t.faint)], width))),
     ];
     // Keep every key binding readable in a small terminal: drop the
     // commentary first, then the spacing.
