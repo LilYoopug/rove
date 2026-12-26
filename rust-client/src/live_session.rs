@@ -4614,6 +4614,13 @@ async fn receive_budgeted_datagram(
     Ok((packet, clock.word(), permit))
 }
 
+/// The queue from the reliable readers to the session loop and the byte budget
+/// its messages hold (`QUEUE_MESSAGES`, `QUEUE_BYTES`).
+fn network_queue() -> (mpsc::Sender<Incoming>, mpsc::Receiver<Incoming>, Arc<Semaphore>) {
+    let (tx, rx) = mpsc::channel(QUEUE_MESSAGES);
+    (tx, rx, Arc::new(Semaphore::new(QUEUE_BYTES)))
+}
+
 async fn enqueue(
     tx: &mpsc::Sender<Incoming>,
     budget: &Arc<Semaphore>,
@@ -4942,8 +4949,7 @@ pub fn run_with_options(
         let mut ping_responder=PingResponder::new(128).map_err(|_| "ping-queue-init-failed")?;
         let mut ping_writer=PingWriter::default();
         let sender=connection.reliable_sender();
-        let (network_tx,mut network_rx)=mpsc::channel(QUEUE_MESSAGES);
-        let budget=Arc::new(Semaphore::new(QUEUE_BYTES));
+        let (network_tx,mut network_rx,budget)=network_queue();
         let receive_failure=Arc::new(Mutex::new(None));
         let mut readers=start_receivers(&connection,network_tx.clone(),budget.clone(),receive_failure.clone(),ping_clock);
         let (world_tx,world_rx)=mpsc::channel(32);
@@ -6237,6 +6243,42 @@ mod tests {
         assert_eq!(budget.available_permits(), 3);
         assert_eq!(reason.unwrap().payload, [152]);
         assert_eq!(budget.available_permits(), 4);
+    }
+
+    #[test]
+    fn readers_keep_taking_and_stamping_messages_while_the_world_owner_is_held() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        runtime.block_on(async {
+            let (tx, mut rx, budget) = network_queue();
+            let clock = PingClock::new(Instant::now());
+            // Nothing takes from the queue, as while a busy VM holds the world
+            // owner: the readers still take the next half minute of a busy
+            // game's traffic (Jailbreak: about 100 messages a second) off the
+            // network, each stamped when it came in. The queue stopped them at 32.
+            for i in 0..4000 {
+                if i == 2000 {
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                }
+                tokio::time::timeout(Duration::from_millis(500), enqueue(&tx, &budget, 4, 1, vec![0; 200], clock))
+                    .await
+                    .expect("a reader waited for the held world owner")
+                    .unwrap();
+            }
+            let words: Vec<u32> = (0..4000).map(|_| rx.try_recv().unwrap().received_clock_word).collect();
+            assert!(words.windows(2).all(|pair| pair[1].wrapping_sub(pair[0]) < 0x8000_0000));
+            assert!(words[2000].wrapping_sub(words[1999]) >= 40, "{} then {}", words[1999], words[2000]);
+
+            // What waits stays bounded by the byte budget: a reader holding the
+            // next message waits for room (the server's flow control takes over).
+            let (tx, mut rx, budget) = network_queue();
+            for _ in 0..4 {
+                enqueue(&tx, &budget, 4, 1, vec![0; QUEUE_BYTES / 4], clock).await.unwrap();
+            }
+            let blocked = tokio::time::timeout(Duration::from_millis(50), enqueue(&tx, &budget, 4, 1, vec![0; 1], clock)).await;
+            assert!(blocked.is_err(), "a reader went past the byte budget");
+            drop(rx.try_recv().unwrap());
+            enqueue(&tx, &budget, 4, 1, vec![0; 1], clock).await.unwrap();
+        });
     }
 
     #[test]
