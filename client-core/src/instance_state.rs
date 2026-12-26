@@ -1687,6 +1687,12 @@ pub(crate) struct Receiver {
     /// PV format proven by this connection's records (live decoding).
     pv_evidence: PvEvidence,
     pv_format: Option<PvDecodeMode>,
+    /// An AdaptivePV-only record has arrived on this connection. The server
+    /// picks the format once per connection, so this outlasts the decoder
+    /// going back to probing after a record it could not read (an NDS server
+    /// left 1,761 records undecodable in 75 s, 26 Dec 2026): owned-part sends
+    /// keep their format instead of stopping until the records prove it again.
+    adaptive_pv_seen: bool,
 }
 
 /// Records that decode only as one PV format before the connection's
@@ -1770,6 +1776,7 @@ impl Receiver {
         self.undecodable = 0;
         self.pv_evidence = PvEvidence::default();
         self.pv_format = None;
+        self.adaptive_pv_seen = false;
         self.lods = [0; 4];
         self.last_timestamp = None;
         self.last_error = None;
@@ -1809,6 +1816,7 @@ impl Receiver {
         self.decoded += 1;
         self.undecodable += u64::from(packet.undecodable_records);
         self.last_timestamp = Some(packet.timestamp);
+        self.adaptive_pv_seen |= self.pv_evidence.adaptive_only > 0;
         if self.pv_format.is_some() && packet.undecodable_records > 0 {
             // A proven format no longer accounts for a record: prove it again
             // rather than keep dropping poses.
@@ -1872,14 +1880,16 @@ impl Receiver {
     /// is not known. A record in the other encoding ends the session
     /// (DisconnectReceivePacketError, 260), so nothing goes out on a guess:
     /// AdaptivePV when the received config selects it (the engine default) or
-    /// the server's own records are AdaptivePV; legacy PV only once its
-    /// records prove it. A config that announces legacy PV proves nothing:
-    /// such servers send and read AdaptivePV (Crossroads 8 Dec, Jailbreak
-    /// 26 Dec 2026), and a world owner that is behind may not have decoded
-    /// a single record yet when a script first moves an owned part.
+    /// the server's own records are AdaptivePV (any one so far on this
+    /// connection); legacy PV only while its records prove it. A config that
+    /// announces legacy PV proves nothing: such servers send and read
+    /// AdaptivePV (Crossroads 8 Dec, Jailbreak and NDS 26 Dec 2026), and a
+    /// world owner that is behind may not have decoded a single record yet
+    /// when a script first moves an owned part.
     pub fn pv_send_format(&self) -> Option<PvSendFormat> {
         let PvEvidence { adaptive_only, legacy_only } = self.pv_evidence;
         if !self.legacy
+            || self.adaptive_pv_seen
             || adaptive_only > 0
             || self.pv_format == Some(PvDecodeMode::AdaptiveStrict)
         {
@@ -1905,6 +1915,11 @@ impl Receiver {
                 _ => "probing",
             },
             "pv_format_evidence":[self.pv_evidence.adaptive_only, self.pv_evidence.legacy_only],"tracked_instances":self.stamps.len(),
+            "pv_send_format":match self.pv_send_format() {
+                Some(PvSendFormat::Adaptive) => Some("adaptive"),
+                Some(PvSendFormat::Legacy) => Some("legacy"),
+                None => None,
+            },
             "legacy_pv_enabled":self.legacy,"last_packet_timestamp":self.last_timestamp,"last_decode_error":self.last_error})
     }
 }

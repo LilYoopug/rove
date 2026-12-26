@@ -1267,9 +1267,30 @@ fn live_receiver_fixes_the_pv_format_and_never_publishes_an_undecodable_pv() {
     assert_eq!(receiver.report()["undecodable_records"], 1);
     // A record the proven format cannot read sends the receiver back to probing.
     assert_eq!(receiver.report()["pv_format"], "probing");
+    assert_eq!(receiver.report()["pv_format_evidence"], json!([0, 0]));
+    // The server picks the format once per connection: the decoder probing
+    // again does not stop this client's AdaptivePV sends (they used to stop,
+    // and the owned-part simulation was cleared, until the next
+    // AdaptivePV-only record arrived).
+    assert_eq!(receiver.pv_send_format(), Some(PvSendFormat::Adaptive));
+    assert_eq!(receiver.report()["pv_send_format"], "adaptive");
+    assert!(!receiver.legacy_pv_confirmed());
+    // Legacy-only records on the same connection do not turn that into legacy.
+    for step in 30..33u32 {
+        let prepared = receiver
+            .prepare(&packet(step, 0, &[(42, 4, vec![0xe1])]), &schema(), &world.view())
+            .unwrap();
+        receiver.committed(prepared);
+    }
+    assert_eq!(receiver.report()["pv_format_evidence"], json!([0, 3]));
+    assert_eq!(receiver.pv_send_format(), Some(PvSendFormat::Adaptive));
+    assert!(!receiver.legacy_pv_confirmed());
 
+    // A new connection's world starts over: nothing goes out on a guess.
     receiver.reset();
     assert_eq!(receiver.report()["pv_format"], "probing");
+    assert_eq!(receiver.pv_send_format(), None);
+    assert_eq!(receiver.report()["pv_send_format"], Value::Null);
 }
 
 #[test]
