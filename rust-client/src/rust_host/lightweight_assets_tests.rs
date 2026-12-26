@@ -122,9 +122,14 @@ fn probe(world: &WorldRef) -> String {
     );
     let f = lua.load(&source).into_function().unwrap();
     super::scheduler::enqueue(&lua, f, mlua::MultiValue::new()).unwrap();
-    for _ in 0..3 {
+    // A debug build on a loaded machine can outlast a step's budget, and the
+    // scheduler then resumes the thread on the next step: step until it is done.
+    for _ in 0..50 {
         let step = super::scheduler::step(&lua, &sched, std::time::Instant::now(), std::time::Duration::from_millis(60));
         assert!(step.errors.is_empty(), "{:?}", step.errors);
+        if lua.globals().contains_key("REPORT").unwrap() {
+            break;
+        }
     }
     lua.globals().get("REPORT").expect("the probe finished")
 }
