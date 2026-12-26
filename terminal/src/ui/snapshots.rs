@@ -133,7 +133,7 @@ fn connected() -> App {
     app.telemetry = serde_json::json!({
         "phase":"connected","rss_bytes":144_500_000,"peak_sampled_rss_bytes":153_300_000,"total_rss_bytes":168_200_000,
         "ram_budget_bytes":188_000_000,"connected_seconds":58.0,"elapsed_seconds":61.0,"luau_ready":true,"rtt_ms":11.0,
-        "active_jobs":0,"vm_requests":7118,"pending_tasks":8,"account":"Eas_TE73","job_id":"4f1c2a90-7d1e-4c55-9a3b-2b8c6e0d1f77",
+        "active_jobs":0,"vm_requests":7118,"pending_tasks":8,"account":"RoveDemo","job_id":"4f1c2a90-7d1e-4c55-9a3b-2b8c6e0d1f77",
         "load_stage":"ready","ping_requests":1204,"ping_replies":1204,"ping_pending":0,"messages_received":48211,
         "physics_frames_sent":3480,"last_packet_age_seconds":0.02,"unreliable_packets_received":15880,
         "quic_datagram_frames_received":15880,"owned_part_records_sent":0,"physics_contact_packets_sent":12,
