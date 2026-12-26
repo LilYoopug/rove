@@ -727,6 +727,18 @@ fn source_item(lifecycle: &Lifecycle, ctx: &WorldRef, id: &str) -> Result<Json> 
         }
         origin = lifecycle.origins.get(&current).cloned().or_else(|| world_origin(&current));
     }
+    // Once the source is gone, a copy runs the Source that Clone() copied
+    // into it. Only bytecode, for the protected-text reason above. This
+    // covers what catalog pins miss: copies an Actor's VM makes, and copies
+    // of a module with no admitted entry (Steal An Egg's late controller
+    // TundraBossController.Fight has an unrecognized signature envelope).
+    if lifecycle.origins.contains_key(id) {
+        if let Some(item) = node_source(id)
+            .filter(|item| item.get("bytecode_hex").and_then(Json::as_str).is_some_and(|hex| !hex.is_empty()))
+        {
+            return Ok(item);
+        }
+    }
     Err(err("code_unavailable"))
 }
 

@@ -564,6 +564,66 @@ fn a_module_copy_keeps_its_code_after_the_server_destroys_the_module_it_copies()
 }
 
 #[test]
+fn a_module_copy_keeps_the_received_bytecode_of_a_module_whose_catalog_entry_is_blocked() {
+    // Steal An Egg's TundraBossController.Fight: its catalog entry is blocked
+    // (an unrecognized signature envelope), so its only code is its received
+    // Source, which Clone() copies. The copy still runs it after the server
+    // destroys the module and the world forgets it; a protected module's
+    // received text still stays hidden.
+    let bytecode = mlua::chunk::Compiler::new().compile("return 'fight'").unwrap();
+    let hex: String = bytecode.iter().map(|byte| format!("{byte:02x}")).collect();
+    let snapshot = json!({
+        "nodes": [
+            {"id":"root","class_name":"DataModel","name":"game","server_owned":true},
+            {"id":"controllers","class_name":"Folder","name":"Controllers","parent":"root","server_owned":true},
+            {"id":"sent","class_name":"ModuleScript","name":"Fight","parent":"root","server_owned":true,
+             "properties":{"Source":{"$bytes_hex":hex}}},
+            {"id":"protected","class_name":"ModuleScript","name":"Protected","parent":"root","server_owned":true,
+             "properties":{"Source":"return 'server text must stay hidden'"}}
+        ],
+        "script_sources": {
+            "sent":{"reason":"unrecognized-signature-envelope"},
+            "protected":{"reason":"code_unavailable"}
+        }
+    });
+    let (lua, world) = session(&snapshot);
+    lua.set_app_data(world.clone());
+    for id in ["sent", "protected", "controllers"] {
+        lua.globals().set(id, world::instance(&lua, &world, id).unwrap()).unwrap();
+    }
+    let copy: Value = lua
+        .load("local copy = sent:Clone(); copy.Parent = controllers; shared.hidden = protected:Clone(); return copy")
+        .eval()
+        .unwrap();
+    let copy_id = world::instance_id(&copy).unwrap();
+    // Nothing catalogued to pin: the copy reads the module's received bytecode.
+    assert!(!world.borrow().clone_code.contains_key(&copy_id));
+    let has_bytecode = |item: Json| item["bytecode_hex"].as_str().is_some_and(|hex| !hex.is_empty());
+    assert!(has_bytecode(script_code(&lua, &world, copy.clone()).unwrap()));
+    world.borrow_mut().apply_delta(&json!({
+        "version":1,"delta":true,"sequence":2,
+        "actions":[{"kind":"remove","sequence":1,"id":"sent"},{"kind":"remove","sequence":2,"id":"protected"}],
+        "script_sources":{"$catalog_delta":true,"upsert":{},"remove":["sent","protected"]}
+    }), None).unwrap();
+    lua.globals().set("sent", Value::Nil).unwrap();
+    lua.globals().set("protected", Value::Nil).unwrap();
+    assert_eq!(world.borrow_mut().forget_destroyed(&["sent".to_owned(), "protected".to_owned()]), 2);
+    assert!(has_bytecode(script_code(&lua, &world, copy.clone()).unwrap()));
+    let hidden: Value = lua.load("return shared.hidden").eval().unwrap();
+    assert!(script_code(&lua, &world, hidden).unwrap_err().to_string().contains("code_unavailable"));
+    lua.globals().set("copy", copy).unwrap();
+    let task: Function = lua
+        .load("return function() shared.got = require(copy) end")
+        .eval()
+        .unwrap();
+    scheduler::enqueue(&lua, task, MultiValue::new()).unwrap();
+    let errors = run_scheduler(&lua);
+    assert!(errors.is_empty(), "{errors:?}");
+    let got: String = lua.load("return shared.got").eval().unwrap();
+    assert_eq!(got, "fight");
+}
+
+#[test]
 fn local_player_scripts_container_is_created_once_after_late_initial_world() {
     let snapshot = json!({
         "initial_replication_complete":false,
