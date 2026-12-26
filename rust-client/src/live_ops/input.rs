@@ -14,22 +14,43 @@
 //!
 //! One driver at a time: a page attaches (a lease), and while it holds the
 //! lease focused, other pages and the lease-free one-shot verbs are refused.
-//! Held input lets go by itself when its page goes quiet for 2 s (an
-//! `input {released}` event). Under the leases sits one InputBridge (the local
+//! Held input lets go by itself when its page goes quiet for 3 s (an
+//! `input {released}` event): every call of the page counts, its one-shots
+//! too, as heard by this thread (a frame that stalled for seconds is no
+//! silence of the page's). Under the leases sits one InputBridge (the local
 //! session UI's), which validates events, remembers what is held and cancels
 //! it like a window losing focus.
+//!
+//! A press reaches the game for at least two of its frames (`Gate`): on a
+//! busy client a key's begin and end can arrive between the same two frames,
+//! and the PlayerModule, which reads its keys once a frame, would never see
+//! it down. Heartbeats answer what the game is doing to the character
+//! (`game`), so the page can say why it doesn't move.
 use super::Emit;
-use crate::input_bridge::{InputBridge, InputPlan, OwnerAction};
+use crate::input_bridge::{InputBridge, OwnerAction};
 use crate::runtime_owner::{successful, Runtime};
 use serde_json::{json, Value};
+use std::collections::{HashMap, VecDeque};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 /// Whether this build answers `input.*` requests (reported by `live.status`).
 pub const CAPABLE: bool = true;
 
-/// Held input lets go this long after its page's last call.
-const TTL: Duration = Duration::from_secs(2);
+/// Held input lets go this long after its page's last call. Production
+/// answers a call in up to a second or two (26 Dec 2026: p90 1.0 s, max
+/// 2.8 s on a busy runner), so 2 s let go of keys pages were still holding.
+const TTL: Duration = Duration::from_secs(3);
+/// A key's end waits until this many frames began after its begin: the first
+/// one ran its render step (the PlayerModule's read of the keys) whole by the
+/// time the second begins. A person's 100 ms tap spans six frames at 60 fps;
+/// at 5 fps its begin and end would land between the same two frames and the
+/// jump or the step was lost (production, 26 Dec 2026: 14 of 35 jumps).
+const MIN_FRAMES: u64 = 2;
+/// ...but a press waits no longer than this for them (a client whose frames stopped).
+const MAX_GATE_WAIT: Duration = Duration::from_secs(3);
+/// Frames per second are measured over at least this long.
+const FPS_WINDOW: Duration = Duration::from_millis(1500);
 /// A page that went quiet keeps its (unfocused) lease this long.
 const KEEP_LEASE: Duration = Duration::from_secs(60);
 /// The one driver the bridge sees; pages hold leases above it.
@@ -102,6 +123,104 @@ struct Turn {
     deadline: Instant,
 }
 
+/// Input on its way to the game, held back until the game's frames have seen
+/// what came before it (`MIN_FRAMES`): a key's end and, in order, everything
+/// after it.
+#[derive(Default)]
+struct Gate {
+    pending: VecDeque<Pending>,
+    /// Each key, button or touch the game holds down: the frame count when
+    /// its begin reached the game, and when.
+    begun: HashMap<String, (u64, Instant)>,
+}
+
+enum Pending {
+    /// The bridge's planned input events, applied as one update.
+    Events(Vec<Value>),
+    /// Another action of the same plan, in its place.
+    Action(OwnerAction),
+    /// An update of its own (a wheel step over the GUI: a scroll).
+    Update(Value),
+}
+
+/// The key, button or touch an input event presses or lets go, and whether
+/// it lets go.
+fn held_input(event: &Value) -> Option<(String, bool)> {
+    let ending = match event["phase"].as_str()? {
+        "begin" => false,
+        "end" | "cancel" => true,
+        _ => return None,
+    };
+    let id = match event["input_type"].as_str()? {
+        "Keyboard" => format!("key:{}", event["key_code"].as_str()?),
+        kind @ ("MouseButton1" | "MouseButton2" | "MouseButton3") => kind.to_owned(),
+        "Touch" => format!("touch:{}", event["input_id"].as_str()?),
+        _ => return None,
+    };
+    Some((id, ending))
+}
+
+impl Gate {
+    /// How many of `events` may reach the game now, at `frames`: up to the
+    /// first end of something fewer than `MIN_FRAMES` frames have seen down.
+    fn ready(&self, events: &[Value], frames: Option<u64>, now: Instant) -> usize {
+        let Some(frames) = frames else { return events.len() };
+        let mut begun_here: Vec<&str> = Vec::new();
+        let ids: Vec<Option<(String, bool)>> = events.iter().map(held_input).collect();
+        for (index, id) in ids.iter().enumerate() {
+            let Some((id, ending)) = id else { continue };
+            if !ending {
+                begun_here.push(id);
+                continue;
+            }
+            // Begun in this same batch: no frame has seen it yet.
+            if begun_here.contains(&id.as_str()) {
+                return index;
+            }
+            if let Some(&(at, when)) = self.begun.get(id) {
+                if frames < at.saturating_add(MIN_FRAMES) && now.duration_since(when) < MAX_GATE_WAIT {
+                    return index;
+                }
+            }
+        }
+        events.len()
+    }
+
+    /// What applied events pressed and let go.
+    fn applied(&mut self, events: &[Value], frames: Option<u64>, now: Instant) {
+        for (id, ending) in events.iter().filter_map(held_input) {
+            if ending {
+                self.begun.remove(&id);
+            } else if let Some(frames) = frames {
+                self.begun.insert(id, (frames, now));
+            }
+        }
+    }
+}
+
+/// Frames per second, from the frame count at heartbeats.
+#[derive(Default)]
+struct Fps {
+    mark: Option<(Instant, u64)>,
+    value: Option<f64>,
+}
+
+impl Fps {
+    fn observe(&mut self, frames: Option<u64>, now: Instant) -> Option<f64> {
+        let Some(frames) = frames else { return self.value };
+        match self.mark {
+            Some((at, count)) if now.duration_since(at) >= FPS_WINDOW => {
+                let seconds = now.duration_since(at).as_secs_f64();
+                self.value = Some(((frames.saturating_sub(count) as f64 / seconds) * 10.).round() / 10.);
+                self.mark = Some((now, frames));
+            }
+            Some(_) => {}
+            None => self.mark = Some((now, frames)),
+        }
+        self.value
+    }
+}
+
 #[derive(Default)]
 pub struct State {
     turn: Option<Turn>,
@@ -114,6 +233,8 @@ pub struct State {
     /// Walks started so far, and how the last one ended (`walk_status`).
     walks: u64,
     last_walk: Option<Value>,
+    gate: Gate,
+    fps: Fps,
 }
 
 pub fn run(state: &mut State, vm: &mut Runtime, verb: &str, args: &Value, emit: Emit<'_>) -> Result<Value, String> {
@@ -199,7 +320,12 @@ pub fn tick(state: &mut State, vm: &mut Runtime, emit: Emit<'_>) {
             owner.move_keys.clear();
         }
         let _ = state.release_all(vm, now);
-        emit("input", json!({"released": true, "reason": "The page driving this client went quiet for 2 seconds, so it let go of every key"}));
+        let reason = format!("The page driving this client went quiet for {} seconds, so it let go of every key", TTL.as_secs());
+        emit("input", json!({"released": true, "reason": reason}));
+    }
+    // Input waiting for the game's frames goes on when they allow.
+    if !state.gate.pending.is_empty() {
+        state.drain_gate(vm, now);
     }
     if state.owner.as_ref().is_some_and(|o| !o.focused && now.duration_since(o.seen) >= KEEP_LEASE) {
         state.owner = None;
@@ -218,18 +344,13 @@ pub fn tick(state: &mut State, vm: &mut Runtime, emit: Emit<'_>) {
         for (_, step) in due {
             let _ = match step {
                 Step::Events(events) => state.send(vm, events, now).map(|_| ()),
-                Step::GuiWheel(action) => apply_update(vm, json!({"input_events": action})),
+                Step::GuiWheel(action) => state.update(vm, json!({"input_events": action})),
             };
         }
     }
     // The bridge's own lease ran out: what it held is cancelled, devices restored.
-    if let Some(bridge) = state.bridge.as_ref() {
-        if state.bridge_lease.is_some() && bridge.expiry_due(now) {
-            let plan = bridge.plan_expiry(now, None);
-            if apply_plan(vm, state.bridge.as_mut().unwrap(), plan).is_ok() {
-                state.bridge_lease = None;
-            }
-        }
+    if state.bridge_lease.is_some() && state.bridge.as_ref().is_some_and(|b| b.expiry_due(now)) {
+        let _ = state.expire_bridge(vm, now);
     }
     if state.turn.as_ref().is_some_and(|t| now >= t.next) {
         turn_tick(state, vm, now);
@@ -301,7 +422,8 @@ fn attach(state: &mut State, vm: &mut Runtime, args: &Value, now: Instant) -> Re
     let metrics = vm.live_native("input_metrics", &json!({}))?;
     // `inset`: GuiService:GetGuiInset()'s top left, the topbar's strip the
     // GuiObject space (every x, y here) starts below.
-    Ok(json!({"lease": lease, "ttl_ms": TTL.as_millis() as u64, "viewport": metrics["viewport"], "inset": metrics["inset"]}))
+    Ok(json!({"lease": lease, "ttl_ms": TTL.as_millis() as u64, "viewport": metrics["viewport"], "inset": metrics["inset"],
+        "game": state.game(vm, now)}))
 }
 
 fn leased(state: &mut State, vm: &mut Runtime, verb: &str, args: &Value, now: Instant) -> Result<Value, String> {
@@ -337,7 +459,7 @@ fn leased(state: &mut State, vm: &mut Runtime, verb: &str, args: &Value, now: In
             }
             state.ensure_bridge(vm, now)?;
             state.bridge_call(vm, "heartbeat", None, now)?;
-            json!({"focused": true})
+            json!({"focused": true, "game": state.game(vm, now)})
         }
         "release" => {
             state.release_all(vm, now)?;
@@ -429,14 +551,30 @@ fn move_keys(direction: &Value) -> Result<Vec<&'static str>, String> {
 
 impl State {
     /// Lease-free verbs act as this worker's own driver: refused while a
-    /// different page drives (a page may name itself with `client`).
-    fn may_act(&self, args: &Value, now: Instant) -> Result<(), String> {
-        match &self.owner {
-            Some(owner) if owner.focused && now.duration_since(owner.seen) < TTL && args["client"].as_str() != Some(owner.client.as_str()) => {
-                Err(ANOTHER_PAGE.into())
+    /// different page drives (a page may name itself with `client`). The
+    /// lease's own page calling one is a call of that page: it isn't quiet
+    /// (a page waits for a slow turn's answer before its next heartbeat).
+    fn may_act(&mut self, args: &Value, now: Instant) -> Result<(), String> {
+        match self.owner.as_mut() {
+            Some(owner) if args["client"].as_str() == Some(owner.client.as_str()) => {
+                owner.seen = now;
+                Ok(())
             }
+            Some(owner) if owner.focused && now.duration_since(owner.seen) < TTL => Err(ANOTHER_PAGE.into()),
             _ => Ok(()),
         }
+    }
+
+    /// What the game does with the character, for the page's bar: its frames
+    /// per second and the character's state (a game that holds it still
+    /// until its menu is closed sets its walk speed to 0, for one).
+    fn game(&mut self, vm: &mut Runtime, now: Instant) -> Value {
+        let fps = self.fps.observe(vm.frame_count(), now);
+        let mut character = vm.live_native("input_character", &json!({})).unwrap_or(Value::Null);
+        if let Some(fields) = character.as_object_mut() {
+            fields.remove("yaw");
+        }
+        json!({"fps": fps, "character": character})
     }
 
     fn bridge(&mut self, vm: &Runtime) -> &mut InputBridge {
@@ -456,8 +594,25 @@ impl State {
             request["events"] = Value::Array(events);
         }
         let bridge = self.bridge(vm);
-        let plan = bridge.plan_keyboard(&request, now).map_err(|e| e.to_string())?;
-        let reply = apply_plan(vm, self.bridge.as_mut().unwrap(), plan)?;
+        let mut plan = bridge.plan_keyboard(&request, now).map_err(|e| e.to_string())?;
+        let actions = std::mem::take(&mut plan.actions);
+        if action == "events" {
+            self.apply_gated(vm, actions, now)?;
+        } else {
+            // Letting go: what waits for frames goes first, then the cancels.
+            let letting_go = matches!(action, "release" | "detach");
+            if letting_go {
+                self.flush_gate(vm);
+            }
+            for action in &actions {
+                apply_action(vm, action)?;
+            }
+            if letting_go {
+                self.gate.begun.clear();
+            }
+        }
+        let reply = plan.response.clone();
+        self.bridge.as_mut().unwrap().commit(plan);
         if action == "attach" {
             self.bridge_lease = reply["lease"].as_str().map(str::to_owned);
         }
@@ -466,13 +621,101 @@ impl State {
 
     /// The bridge attached and focused (attaching restores it after its lease ran out).
     fn ensure_bridge(&mut self, vm: &mut Runtime, now: Instant) -> Result<(), String> {
-        let expired = self.bridge.as_ref().is_some_and(|b| b.expiry_due(now));
-        if expired {
-            let plan = self.bridge.as_ref().unwrap().plan_expiry(now, None);
-            apply_plan(vm, self.bridge.as_mut().unwrap(), plan)?;
-            self.bridge_lease = None;
+        if self.bridge.as_ref().is_some_and(|b| b.expiry_due(now)) {
+            self.expire_bridge(vm, now)?;
         }
         self.bridge_call(vm, "attach", None, now).map(|_| ())
+    }
+
+    /// The bridge's own lease ran out: what waits for frames goes, then what
+    /// it held is cancelled and the devices restored.
+    fn expire_bridge(&mut self, vm: &mut Runtime, now: Instant) -> Result<(), String> {
+        self.flush_gate(vm);
+        let plan = self.bridge.as_ref().ok_or("No input bridge")?.plan_expiry(now, None);
+        for action in &plan.actions {
+            apply_action(vm, action)?;
+        }
+        self.bridge.as_mut().unwrap().commit(plan);
+        self.gate.begun.clear();
+        self.bridge_lease = None;
+        Ok(())
+    }
+
+    /// A plan's actions through the gate: what may reach the game now goes
+    /// now, the rest (in order) when the frames allow. An error is for what
+    /// was applied now, with nothing queued.
+    fn apply_gated(&mut self, vm: &mut Runtime, actions: Vec<OwnerAction>, now: Instant) -> Result<(), String> {
+        let pending = |action: OwnerAction| match action {
+            OwnerAction::InputEvents(events) => Pending::Events(events),
+            other => Pending::Action(other),
+        };
+        if !self.gate.pending.is_empty() {
+            self.gate.pending.extend(actions.into_iter().map(pending));
+            return Ok(());
+        }
+        let frames = vm.frame_count();
+        let mut actions = actions.into_iter();
+        while let Some(action) = actions.next() {
+            let OwnerAction::InputEvents(mut events) = action else {
+                apply_action(vm, &action)?;
+                continue;
+            };
+            let rest = events.split_off(self.gate.ready(&events, frames, now));
+            if !events.is_empty() {
+                apply_events(vm, &events)?;
+                self.gate.applied(&events, frames, now);
+            }
+            if !rest.is_empty() {
+                self.gate.pending.push_back(Pending::Events(rest));
+                self.gate.pending.extend(actions.map(pending));
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    /// What waits for frames and may go now, in order (a tick).
+    fn drain_gate(&mut self, vm: &mut Runtime, now: Instant) {
+        let frames = vm.frame_count();
+        while let Some(head) = self.gate.pending.pop_front() {
+            let _ = match head {
+                Pending::Action(action) => apply_action(vm, &action),
+                Pending::Update(fields) => apply_update(vm, fields),
+                Pending::Events(mut events) => {
+                    let rest = events.split_off(self.gate.ready(&events, frames, now));
+                    if !events.is_empty() {
+                        let _ = apply_events(vm, &events);
+                        self.gate.applied(&events, frames, now);
+                    }
+                    if !rest.is_empty() {
+                        self.gate.pending.push_front(Pending::Events(rest));
+                        return;
+                    }
+                    Ok(())
+                }
+            };
+        }
+    }
+
+    /// Everything that waits for frames goes now (letting go of it all).
+    fn flush_gate(&mut self, vm: &mut Runtime) {
+        for pending in std::mem::take(&mut self.gate.pending) {
+            let _ = match pending {
+                Pending::Events(events) => apply_events(vm, &events),
+                Pending::Action(action) => apply_action(vm, &action),
+                Pending::Update(fields) => apply_update(vm, fields),
+            };
+        }
+    }
+
+    /// An update of its own (a scroll over the GUI), behind what waits for frames.
+    fn update(&mut self, vm: &mut Runtime, fields: Value) -> Result<(), String> {
+        if self.gate.pending.is_empty() {
+            apply_update(vm, fields)
+        } else {
+            self.gate.pending.push_back(Pending::Update(fields));
+            Ok(())
+        }
     }
 
     /// Input events through the bridge; mouse wheel steps over the GUI become
@@ -493,7 +736,7 @@ impl State {
                     if !batch.is_empty() {
                         self.bridge_call(vm, "events", Some(std::mem::take(&mut batch)), now)?;
                     }
-                    apply_update(vm, json!({"input_events": action}))?;
+                    self.update(vm, json!({"input_events": action}))?;
                     continue;
                 }
             }
@@ -509,6 +752,7 @@ impl State {
     /// window losing focus), keeping the bridge attached.
     fn release_all(&mut self, vm: &mut Runtime, now: Instant) -> Result<(), String> {
         if self.bridge_lease.is_none() || self.bridge.as_ref().is_some_and(|b| b.expiry_due(now)) {
+            self.flush_gate(vm);
             return Ok(());
         }
         self.bridge_call(vm, "release", None, now).map(|_| ())
@@ -580,23 +824,20 @@ fn apply_update(vm: &mut Runtime, fields: Value) -> Result<(), String> {
     successful(&vm.call(json!({"op": "update", "delta": delta, "defer_script_step": true, "timeout_ms": 20}))?)
 }
 
-/// Apply a bridge plan the way the local session UI does (session_ui.rs
-/// `apply_plan`), with mouse events routed at their screen points, then
-/// commit it.
-fn apply_plan(vm: &mut Runtime, bridge: &mut InputBridge, plan: InputPlan) -> Result<Value, String> {
-    for action in &plan.actions {
-        match action {
-            OwnerAction::InputEvents(events) => apply_update(vm, json!({"input_events": {"events": events, "screen": true}}))?,
-            OwnerAction::InputCapabilities(value) => apply_update(vm, json!({"input_capabilities": value}))?,
-            OwnerAction::Display(value) => apply_update(vm, json!({"display": value}))?,
-            OwnerAction::ExecuteLocalLuau { source, timeout_ms } => {
-                vm.execute_control(source.clone(), *timeout_ms)?;
-            }
-        }
+/// Input events of a bridge plan, routed at their screen points (as the local
+/// session UI applies them, session_ui.rs `apply_plan`).
+fn apply_events(vm: &mut Runtime, events: &[Value]) -> Result<(), String> {
+    apply_update(vm, json!({"input_events": {"events": events, "screen": true}}))
+}
+
+/// One action of a bridge plan, the way the local session UI applies it.
+fn apply_action(vm: &mut Runtime, action: &OwnerAction) -> Result<(), String> {
+    match action {
+        OwnerAction::InputEvents(events) => apply_events(vm, events),
+        OwnerAction::InputCapabilities(value) => apply_update(vm, json!({"input_capabilities": value})),
+        OwnerAction::Display(value) => apply_update(vm, json!({"display": value})),
+        OwnerAction::ExecuteLocalLuau { source, timeout_ms } => vm.execute_control(source.clone(), *timeout_ms).map(|_| ()),
     }
-    let response = plan.response.clone();
-    bridge.commit(plan);
-    Ok(response)
 }
 
 /// 0 to `range` (ms), for automated presses only (never a person's own input).
@@ -764,7 +1005,7 @@ fn scroll(state: &mut State, vm: &mut Runtime, args: &Value, now: Instant) -> Re
         let event = json!({"input_type": "MouseWheel", "phase": "change", "position": [point[0], point[1], step], "delta": [0, 0, step], "mouse_location": [point[0], point[1]]});
         let at = now + STEP * i;
         match gui_wheel(vm, &event)? {
-            Some(action) if i == 0 => apply_update(vm, json!({"input_events": action}))?,
+            Some(action) if i == 0 => state.update(vm, json!({"input_events": action}))?,
             Some(action) => state.timers.push((at, Step::GuiWheel(action))),
             None if i == 0 => {
                 state.send(vm, vec![event], now)?;

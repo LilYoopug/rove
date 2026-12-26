@@ -281,6 +281,16 @@ impl Runtime {
     pub(crate) fn live_native(&mut self, _name: &str, _args: &Value) -> Result<Value, String> {
         Err("This Rove build has no live control".into())
     }
+    /// How many frames the root world has begun (RunService's frame count),
+    /// or None without one: live input holds a press until frames saw it.
+    #[cfg(feature = "rust-host")]
+    pub(crate) fn frame_count(&mut self) -> Option<u64> {
+        self.with_host_world(|_, world| Ok(crate::rust_host::live_input::frame_count(world))).ok().flatten()
+    }
+    #[cfg(not(feature = "rust-host"))]
+    pub(crate) fn frame_count(&mut self) -> Option<u64> {
+        None
+    }
     /// Whether this runtime is a live game session (not a local sandbox).
     pub(crate) fn is_networked(&self) -> bool {
         self.networked

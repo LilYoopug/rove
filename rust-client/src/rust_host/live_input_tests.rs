@@ -66,6 +66,41 @@ impl Rig {
         }
     }
 
+    /// One live request answered with no frame after it: a busy client
+    /// whose next frame hasn't started.
+    fn ask_between_frames(&mut self, action: &str, args: Value) -> Result<Value, String> {
+        self.next += 1;
+        let id = self.next;
+        self.live.submit(json!({"op": "live", "id": id, "action": action, "args": args}), || true);
+        self.live.poll(&mut self.vm, true);
+        let lines = self.lines.lock().unwrap();
+        let reply = lines.iter().find(|l| l["kind"] == "live_reply" && l["id"] == id).cloned().expect("a reply");
+        if reply["ok"] == true {
+            Ok(reply["data"].clone())
+        } else {
+            Err(reply["error"].as_str().unwrap_or_default().to_owned())
+        }
+    }
+
+    /// Live work only (timers, held keys) for `ms`, no frame: a client
+    /// whose frame takes that long.
+    fn without_frames(&mut self, ms: u64) {
+        let until = std::time::Instant::now() + Duration::from_millis(ms);
+        loop {
+            self.live.poll(&mut self.vm, true);
+            if std::time::Instant::now() >= until {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// One frame, then the live work that follows it.
+    fn frame(&mut self) {
+        self.vm.poll().unwrap();
+        self.live.poll(&mut self.vm, true);
+    }
+
     /// Let timers (key and button releases) run.
     fn settle(&mut self, ms: u64) {
         let until = std::time::Instant::now() + Duration::from_millis(ms);
@@ -152,7 +187,7 @@ fn a_press_dragged_off_the_button_ends_it_without_a_click() {
     let driver = "page_driver_0123456789abcdefghijklmnop";
     let attached = rig.ask("input.attach", json!({"client": driver})).unwrap();
     let lease = attached["lease"].as_str().unwrap().to_owned();
-    assert_eq!(attached["ttl_ms"], 2000);
+    assert_eq!(attached["ttl_ms"], 3000);
     let mouse = |kind: &str, phase: &str, x: f64, y: f64| {
         json!({"input_type": kind, "phase": phase, "position": [x, y, 0], "delta": [0, 0, 0], "mouse_location": [x, y]})
     };
@@ -162,6 +197,8 @@ fn a_press_dragged_off_the_button_ends_it_without_a_click() {
     rig.ask("input.events", json!({"client": driver, "lease": lease, "sequence": 2, "events": [
         mouse("MouseMovement", "change", 400., 450.), mouse("MouseButton1", "end", 400., 450.)
     ]})).unwrap();
+    // The button goes up once two frames have seen it down.
+    rig.settle(50);
     assert_eq!(
         order(&mut rig),
         "Down 400,308|InputBegan 400, 250, 0|UIS.InputBegan true|InputEnded|Mouse.Button1Up|UIS.InputEnded false"
@@ -207,8 +244,10 @@ fn keys_reach_user_input_service_and_bound_actions_and_let_go_when_the_page_goes
     rig.ask("input.key", json!({"client": driver, "lease": lease, "sequence": 1, "key": "W", "down": true})).unwrap();
     rig.settle(50);
     assert_eq!(rig.text("return tostring(game:GetService('UserInputService'):IsKeyDown(Enum.KeyCode.W))"), "true");
-    // The page goes quiet: after 2 s the client lets go by itself.
-    rig.settle(2300);
+    // The page goes quiet: after 3 s the client lets go by itself.
+    rig.settle(2000);
+    assert_eq!(rig.text("return tostring(game:GetService('UserInputService'):IsKeyDown(Enum.KeyCode.W))"), "true");
+    rig.settle(1300);
     assert_eq!(rig.text("return tostring(game:GetService('UserInputService'):IsKeyDown(Enum.KeyCode.W))"), "false");
     let order = order(&mut rig);
     assert!(order.starts_with("UIS.InputBegan false|CAS Begin"), "{order}");
@@ -222,6 +261,8 @@ fn keys_reach_user_input_service_and_bound_actions_and_let_go_when_the_page_goes
     assert_eq!(moved.unwrap()["keys"], json!(["W", "D"]));
     let moved = rig.ask("input.move", json!({"client": driver, "lease": lease, "sequence": 4, "direction": null}));
     assert_eq!(moved.unwrap()["keys"], json!([]));
+    // They go up once two frames have seen them down.
+    rig.settle(50);
     assert_eq!(rig.text("return tostring(#game:GetService('UserInputService'):GetKeysPressed())"), "0");
 }
 
@@ -442,4 +483,136 @@ fn the_mouse_is_always_at_a_whole_pixel_inside_the_window() {
     assert_eq!(rig.text(read), "1919,-58 1919,0");
     rig.lua("mousemoverel(-30.4, 20.2)");
     assert_eq!(rig.text(read), "1889,-38 1889,20");
+}
+
+/// Records, at every render step (where the PlayerModule reads its keys),
+/// whether Space and W are down, and the key events between. Reading it
+/// (`seen`) runs a frame of its own, so a record starts with that frame's.
+const KEY_FRAMES: &str = r#"
+    _G.seen = {}
+    local uis = game:GetService("UserInputService")
+    local function key(i) return i.KeyCode == Enum.KeyCode.Space or i.KeyCode == Enum.KeyCode.W end
+    uis.InputBegan:Connect(function(i) if key(i) then table.insert(_G.seen, "began " .. i.KeyCode.Name) end end)
+    uis.InputEnded:Connect(function(i) if key(i) then table.insert(_G.seen, "ended " .. i.KeyCode.Name .. " " .. i.UserInputState.Name) end end)
+    game:GetService("RunService"):BindToRenderStep("rove_test_keys", Enum.RenderPriority.Input.Value, function()
+        local down = {}
+        if uis:IsKeyDown(Enum.KeyCode.Space) then table.insert(down, "Space") end
+        if uis:IsKeyDown(Enum.KeyCode.W) then table.insert(down, "W") end
+        table.insert(_G.seen, "frame " .. (#down > 0 and table.concat(down, "+") or "-"))
+    end)
+"#;
+
+fn seen(rig: &mut Rig) -> String {
+    rig.text("local s = table.concat(_G.seen, ' | ') table.clear(_G.seen) return s")
+}
+
+fn key(code: &str, phase: &str) -> Value {
+    json!({"input_type": "Keyboard", "phase": phase, "key_code": code})
+}
+
+#[test]
+fn a_tap_sent_between_two_frames_is_down_for_the_frames_that_follow() {
+    // A busy client (5 frames a second) gets a page's quick tap, begin and
+    // end, before its next frame: the render step must still see the key
+    // down, or the PlayerModule never jumps (production, 26 Dec 2026).
+    let mut rig = Rig::new();
+    rig.lua(KEY_FRAMES);
+    let driver = "page_driver_taps_0123456789abcdefghij";
+    let lease = rig.ask("input.attach", json!({"client": driver})).unwrap()["lease"].as_str().unwrap().to_owned();
+    seen(&mut rig);
+    rig.ask_between_frames("input.events", json!({"client": driver, "lease": lease, "sequence": 1,
+        "events": [key("Space", "begin"), key("Space", "end")]})).unwrap();
+    // No frame for 150 ms: the end waits for them.
+    rig.without_frames(150);
+    for _ in 0..3 {
+        rig.frame();
+    }
+    assert_eq!(seen(&mut rig), "frame - | began Space | frame Space | frame Space | ended Space End | frame -");
+    // A tap whose begin a frame saw ends after the next one.
+    rig.ask_between_frames("input.events", json!({"client": driver, "lease": lease, "sequence": 2, "events": [key("W", "begin")]})).unwrap();
+    rig.frame();
+    rig.ask_between_frames("input.events", json!({"client": driver, "lease": lease, "sequence": 3, "events": [key("W", "end")]})).unwrap();
+    rig.frame();
+    rig.frame();
+    assert_eq!(seen(&mut rig), "frame - | began W | frame W | frame W | ended W End | frame -");
+    // One that two frames saw goes up at once.
+    rig.ask_between_frames("input.events", json!({"client": driver, "lease": lease, "sequence": 4, "events": [key("W", "begin")]})).unwrap();
+    rig.frame();
+    rig.frame();
+    rig.ask_between_frames("input.events", json!({"client": driver, "lease": lease, "sequence": 5, "events": [key("W", "end")]})).unwrap();
+    rig.frame();
+    assert_eq!(seen(&mut rig), "frame - | began W | frame W | frame W | ended W End | frame -");
+}
+
+#[test]
+fn input_after_a_waiting_end_keeps_its_order() {
+    let mut rig = Rig::new();
+    rig.lua(KEY_FRAMES);
+    let driver = "page_driver_order_0123456789abcdefghi";
+    let lease = rig.ask("input.attach", json!({"client": driver})).unwrap()["lease"].as_str().unwrap().to_owned();
+    seen(&mut rig);
+    // Space tapped, then W pressed, all before the next frame: W waits behind
+    // Space's end, so the game sees them in the order they were pressed.
+    rig.ask_between_frames("input.events", json!({"client": driver, "lease": lease, "sequence": 1,
+        "events": [key("Space", "begin"), key("Space", "end")]})).unwrap();
+    rig.ask_between_frames("input.events", json!({"client": driver, "lease": lease, "sequence": 2, "events": [key("W", "begin")]})).unwrap();
+    for _ in 0..3 {
+        rig.frame();
+    }
+    assert_eq!(seen(&mut rig), "frame - | began Space | frame Space | frame Space | ended Space End | began W | frame W");
+    // Letting go sends what waits first, then cancels the rest.
+    rig.ask_between_frames("input.events", json!({"client": driver, "lease": lease, "sequence": 3,
+        "events": [key("Space", "begin"), key("Space", "end")]})).unwrap();
+    rig.ask_between_frames("input.release", json!({"client": driver, "lease": lease, "sequence": 4})).unwrap();
+    rig.frame();
+    assert_eq!(seen(&mut rig), "frame W | began Space | ended Space End | ended W Cancel | frame -");
+    assert_eq!(rig.text("return tostring(#game:GetService('UserInputService'):GetKeysPressed())"), "0");
+}
+
+#[test]
+fn a_jump_on_a_slow_client_holds_space_until_two_frames_saw_it() {
+    let mut rig = Rig::new();
+    rig.lua(KEY_FRAMES);
+    seen(&mut rig);
+    rig.ask_between_frames("input.jump", json!({})).unwrap();
+    // The press would end after 90 to 150 ms; no frame ran in 400.
+    rig.without_frames(400);
+    rig.frame();
+    rig.without_frames(200);
+    rig.frame();
+    rig.frame();
+    assert_eq!(seen(&mut rig), "frame - | began Space | frame Space | frame Space | ended Space End | frame -");
+}
+
+#[test]
+fn the_holders_one_shots_keep_its_keys_held_and_heartbeats_say_what_holds_the_character() {
+    let mut rig = Rig::new();
+    let driver = "page_driver_quiet_0123456789abcdefghi";
+    let attached = rig.ask("input.attach", json!({"client": driver})).unwrap();
+    let lease = attached["lease"].as_str().unwrap().to_owned();
+    assert_eq!(attached["game"]["character"]["walk_speed"], 16.);
+    rig.ask("input.key", json!({"client": driver, "lease": lease, "sequence": 1, "key": "W", "down": true})).unwrap();
+    let held = "return tostring(game:GetService('UserInputService'):IsKeyDown(Enum.KeyCode.W))";
+    rig.settle(2000);
+    // A click from the page that holds the lease (a one-shot) counts as one of its calls.
+    rig.ask("input.click", json!({"x": 900, "y": 700, "client": driver})).unwrap();
+    rig.settle(2000);
+    assert_eq!(rig.text(held), "true");
+    assert!(rig.events("input").is_empty());
+    rig.settle(1300);
+    assert_eq!(rig.text(held), "false");
+    assert_eq!(rig.events("input").len(), 1);
+    // The game holds the character still: its heartbeat says so, with the frame rate.
+    rig.lua("game:GetService('Players').LocalPlayer.Character:FindFirstChildOfClass('Humanoid').WalkSpeed = 0");
+    let beat = rig.ask("input.heartbeat", json!({"client": driver, "lease": lease, "sequence": 2})).unwrap();
+    assert_eq!(beat["focused"], true);
+    let character = &beat["game"]["character"];
+    assert_eq!(character["humanoid"], true);
+    assert_eq!(character["walk_speed"], 0.);
+    assert_eq!(character["anchored"], true);
+    assert_eq!(character["server_authority"], false);
+    assert_eq!(character["fallen_height"], -500.);
+    rig.settle(1600);
+    let beat = rig.ask("input.heartbeat", json!({"client": driver, "lease": lease, "sequence": 3})).unwrap();
+    assert!(beat["game"]["fps"].as_f64().is_some_and(|fps| fps > 0.), "{beat}");
 }
