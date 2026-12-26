@@ -893,9 +893,14 @@ fn add_join_outcome(report: &Value, public: &mut Value) {
     {
         return;
     }
+    // AFK mode (`--join-only`) runs no engine, so nothing in it reports
+    // readiness: the world milestones its replication decoder saw are the
+    // evidence, and an AFK client that reached them all and stayed its whole
+    // time has done what it was asked.
+    let afk = report["join_only"] == true;
     // An interactive worker needs positive evidence of readiness. Missing
     // telemetry cannot prove which loading milestone the engine reached.
-    let (stage, message) = if ready.is_none() {
+    let (stage, message) = if ready.is_none() && !afk {
         ("runtime", "Session ended without a readiness report from the game runtime.")
     } else if report["schema_received"] == false && report["globals_received"] != true {
         ("schema", "Session ended before the world schema was installed.")
@@ -905,6 +910,8 @@ fn add_join_outcome(report: &Value, public: &mut Value) {
         ("globals", "Session ended before the first world data arrived.")
     } else if report["initial_world_tag_received"] != true {
         ("world", "Session ended before initial world replication finished.")
+    } else if afk {
+        return;
     } else if vm["local_player_bound"] != true {
         ("local_player", "World received, but the local player was not bound before the session ended.")
     } else {
@@ -1192,6 +1199,36 @@ mod tests {
             assert_eq!(public["load_stage"], "runtime");
             assert!(public.get("join_ready_seen").is_none());
         }
+    }
+
+    #[test]
+    fn an_afk_client_that_stayed_its_whole_time_in_the_world_completed_its_join() {
+        // What run_presence reports when --seconds runs out (AFK, 26 Dec):
+        // no engine, so no readiness report, but the whole world handshake.
+        let report = json!({"ok":true,"stage":"receive_duration_complete","afk":true,"join_only":true,
+            "schema_received":true,"globals_received":true,"initial_world_tag_received":true,
+            "player_spawned":true,"connected_seconds":30.0});
+        let mut public = report.clone();
+        add_join_outcome(&report, &mut public);
+        assert_eq!((public["ok"].clone(), public["stage"].clone()), (json!(true), json!("receive_duration_complete")));
+        assert!(public.get("error").is_none() && public.get("load_stage").is_none() && public.get("join_ready_seen").is_none());
+        // One that never got the world still says where it stopped.
+        for (stage, schema, globals, world) in [("schema",false,false,false), ("globals",true,false,false), ("world",true,true,false)] {
+            let mut report = report.clone();
+            report["schema_received"] = json!(schema);
+            report["globals_received"] = json!(globals);
+            report["initial_world_tag_received"] = json!(world);
+            let mut public = report.clone();
+            add_join_outcome(&report, &mut public);
+            assert_eq!((public["ok"].clone(), public["stage"].clone(), public["load_stage"].clone()),
+                (json!(false), json!("join_incomplete"), json!(stage)));
+        }
+        // Without join_only, a report with no engine still proves nothing.
+        let mut normal = report.clone();
+        normal.as_object_mut().unwrap().remove("join_only");
+        let mut public = normal.clone();
+        add_join_outcome(&normal, &mut public);
+        assert_eq!((public["stage"].clone(), public["load_stage"].clone()), (json!("join_incomplete"), json!("runtime")));
     }
 
     #[test]
