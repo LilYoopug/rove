@@ -38,10 +38,30 @@ fn runtime(immediate: bool) -> (Lua, WorldRef, SchedulerRef) {
 /// errors the scheduler reported for its threads. A native stack overflow
 /// aborts the test binary.
 fn run_on_stack(stack: usize, immediate: bool, source: &'static str) -> (String, Vec<String>) {
+    let (result, errors, _) = run_on_stack_measured(stack, immediate, source);
+    (result, errors)
+}
+
+/// The size of the calling thread's native stack, as the VM's native stack
+/// guard reads it (rust-runtime-sys native_stack.cpp), or 0 where it cannot.
+fn native_stack_size() -> usize {
+    unsafe extern "C" {
+        fn rove_thread_stack_bounds(low: *mut usize, high: *mut usize) -> std::os::raw::c_int;
+    }
+    let (mut low, mut high) = (0usize, 0usize);
+    if unsafe { rove_thread_stack_bounds(&mut low, &mut high) } == 0 {
+        return 0;
+    }
+    high - low
+}
+
+/// `run_on_stack`, and the size of the native stack the thread really got.
+fn run_on_stack_measured(stack: usize, immediate: bool, source: &'static str) -> (String, Vec<String>, usize) {
     std::thread::Builder::new()
         .name("native-stack-test".into())
         .stack_size(stack)
         .spawn(move || {
+            let actual = native_stack_size();
             let (lua, _ctx, sched) = runtime(immediate);
             lua.globals().set("__done", false).unwrap();
             let f = lua
@@ -60,7 +80,7 @@ fn run_on_stack(stack: usize, immediate: bool, source: &'static str) -> (String,
                 errors.extend(scheduler::step(&lua, &sched, Instant::now(), Duration::from_millis(50)).errors);
             }
             errors.extend(scheduler::drain_errors(&sched));
-            (lua.globals().get::<String>("__result").unwrap(), errors)
+            (lua.globals().get::<String>("__result").unwrap(), errors, actual)
         })
         .unwrap()
         .join()
@@ -98,9 +118,12 @@ fn task_spawn_recursing_into_itself_still_runs_200_levels() {
 fn task_spawn_recursing_into_itself_on_a_small_stack_ends_in_c_stack_overflow() {
     // Where 200 levels of the scheduler's own frames do not fit (an
     // unoptimized build on the worker's stack, or a smaller stack), the
-    // native stack guard ends the recursion instead.
-    for stack in [WORKER_STACK, 512 * 1024] {
-        let (result, errors) = run_on_stack(
+    // native stack guard ends the recursion instead. glibc hands a new
+    // thread a cached stack of up to four times the size it asks for, so the
+    // small stack stays under a quarter of an earlier test thread's 2 MB (a
+    // 512 KB thread ran on one of those).
+    for stack in [WORKER_STACK, 448 * 1024] {
+        let (result, errors, actual) = run_on_stack_measured(
             stack,
             false,
             r#"
@@ -110,6 +133,9 @@ fn task_spawn_recursing_into_itself_on_a_small_stack_ends_in_c_stack_overflow() 
             __result = tostring(depth)
             "#,
         );
+        if stack < WORKER_STACK {
+            assert!(actual <= 2 * stack, "asked for a {stack}-byte stack, ran on {actual} bytes");
+        }
         assert!((1..=201).contains(&depth(&result)), "{result}");
         assert!(overflowed(&errors), "{stack}: {errors:?}");
     }
