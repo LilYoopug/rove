@@ -46,6 +46,8 @@ pub enum TransportError {
     StreamProtocolError,
     DatagramFailure,
     Routing(ChannelError),
+    /// The account's proxy could not open a UDP relay for this connection.
+    ProxyRelay,
 }
 
 impl std::fmt::Display for TransportError {
@@ -87,6 +89,9 @@ impl std::fmt::Display for TransportError {
             Self::StreamFailure => f.write_str("WebTransport reliable stream failed"),
             Self::DatagramFailure => f.write_str("WebTransport datagram failed"),
             Self::Routing(error) => write!(f, "invalid routing envelope: {error}"),
+            Self::ProxyRelay => {
+                f.write_str("the account's proxy could not relay the game connection (UDP)")
+            }
         }
     }
 }
@@ -381,6 +386,106 @@ pub fn encode_client_header(
     Ok(result)
 }
 
+/// The SOCKS5 UDP request header (RFC 1928 section 7) that goes before a
+/// datagram sent through a relay to `destination`: RSV (2 bytes, zero), FRAG
+/// (zero: Rove never fragments), ATYP, DST.ADDR and DST.PORT. 10 bytes for
+/// an IPv4 destination, 22 for IPv6.
+pub fn socks5_udp_header(destination: SocketAddr) -> Vec<u8> {
+    let mut header = Vec::with_capacity(22);
+    header.extend_from_slice(&[0, 0, 0]);
+    match destination {
+        SocketAddr::V4(address) => {
+            header.push(1);
+            header.extend_from_slice(&address.ip().octets());
+        }
+        SocketAddr::V6(address) => {
+            header.push(4);
+            header.extend_from_slice(&address.ip().octets());
+        }
+    }
+    header.extend_from_slice(&destination.port().to_be_bytes());
+    header
+}
+
+/// A datagram from a SOCKS5 relay: the address it came from (None when the
+/// relay names it by host name) and its payload. None for anything that
+/// isn't one: too short, a reserved byte set, an unknown address type, or a
+/// fragment (FRAG other than zero), which Rove drops as UDP loss instead of
+/// reassembling.
+pub fn socks5_udp_payload(datagram: &[u8]) -> Option<(Option<SocketAddr>, &[u8])> {
+    if datagram.len() < 4 || datagram[0] != 0 || datagram[1] != 0 || datagram[2] != 0 {
+        return None;
+    }
+    let (origin, rest) = match datagram[3] {
+        1 => {
+            let (address, rest) = datagram[4..].split_at_checked(4)?;
+            let ip = std::net::Ipv4Addr::from(<[u8; 4]>::try_from(address).ok()?);
+            (Some(std::net::IpAddr::V4(ip)), rest)
+        }
+        4 => {
+            let (address, rest) = datagram[4..].split_at_checked(16)?;
+            let ip = std::net::Ipv6Addr::from(<[u8; 16]>::try_from(address).ok()?);
+            (Some(std::net::IpAddr::V6(ip)), rest)
+        }
+        3 => {
+            let length = *datagram.get(4)? as usize;
+            let (_, rest) = datagram[5..].split_at_checked(length)?;
+            (None, rest)
+        }
+        _ => return None,
+    };
+    let (port, payload) = rest.split_at_checked(2)?;
+    let port = u16::from_be_bytes([port[0], port[1]]);
+    Some((origin.map(|ip| SocketAddr::new(ip, port)), payload))
+}
+
+/// A UDP relay of the account's SOCKS5 proxy (RFC 1928 section 7, UDP
+/// ASSOCIATE) that one game connection's datagrams go through, so Roblox's
+/// game server sees the proxy's address. The engine's egress module opens
+/// it; this module only frames the datagrams. The association lives as long
+/// as `control`: when the proxy closes it, the game connection ends (it
+/// never carries on directly).
+#[cfg(feature = "transport")]
+pub struct UdpRelay {
+    /// The local UDP socket the association was opened for.
+    pub socket: std::net::UdpSocket,
+    /// Where datagrams go: the relay address the proxy gave (BND.ADDR and
+    /// BND.PORT, or the proxy's own address when it answered 0.0.0.0).
+    pub relay: SocketAddr,
+    /// The association's TCP control connection to the proxy.
+    pub control: std::net::TcpStream,
+}
+
+#[cfg(feature = "transport")]
+impl std::fmt::Debug for UdpRelay {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UdpRelay").field("relay", &self.relay).finish_non_exhaustive()
+    }
+}
+
+/// Opens one relay (for each game connection's socket). Its error is for
+/// diagnostics only; the connection fails with `TransportError::ProxyRelay`.
+#[cfg(feature = "transport")]
+pub type UdpRelayOpener = fn() -> Result<UdpRelay, String>;
+
+#[cfg(feature = "transport")]
+static UDP_RELAY: std::sync::OnceLock<UdpRelayOpener> = std::sync::OnceLock::new();
+
+/// From now on every game connection of this process sends its datagrams
+/// through relays `open` gives, and none is made when it can't give one.
+/// Set once, before the first game connection, by a process whose account
+/// has a proxy; it can't be undone. False if it was already set.
+#[cfg(feature = "transport")]
+pub fn route_udp_through(open: UdpRelayOpener) -> bool {
+    UDP_RELAY.set(open).is_ok()
+}
+
+/// Whether game connections go through a proxy's UDP relay.
+#[cfg(feature = "transport")]
+pub fn udp_relayed() -> bool {
+    UDP_RELAY.get().is_some()
+}
+
 /// Report the implemented WebTransport client stack used by this module.
 pub const fn webtransport_client_support() -> WebTransportClientSupport {
     WebTransportClientSupport::SupportedByPinnedWtransport
@@ -487,22 +592,78 @@ mod quinn_socket {
 
     /// A single-datagram socket adapter that inserts/removes the allocation's
     /// RUPP routing header. It binds only an ephemeral local UDP port and only
-    /// sends to the fixed allocation endpoint.
+    /// sends to the fixed allocation endpoint, or, when the account has a
+    /// proxy, only to that proxy's UDP relay (`route_udp_through`).
     pub struct RuppUdpSocket {
         io: Arc<UdpSocket>,
         route: Mutex<RuppTransport>,
+        relay: Option<Relay>,
+    }
+
+    /// The proxy relay this socket's datagrams go through.
+    struct Relay {
+        address: SocketAddr,
+        /// The association's control connection: its end is the relay's.
+        control: tokio::net::TcpStream,
+        closed: std::sync::atomic::AtomicBool,
+    }
+
+    impl Relay {
+        fn closed_error() -> io::Error {
+            io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "the account's proxy closed the game connection's UDP relay",
+            )
+        }
+
+        /// Fails once the proxy has closed the control connection (and
+        /// with it the association); otherwise waits for that with `cx`.
+        fn poll_open(&self, cx: &mut Context<'_>) -> io::Result<()> {
+            use std::sync::atomic::Ordering;
+            if self.closed.load(Ordering::Acquire) {
+                return Err(Self::closed_error());
+            }
+            loop {
+                match self.control.poll_read_ready(cx) {
+                    Poll::Pending => return Ok(()),
+                    Poll::Ready(Ok(())) => {}
+                    Poll::Ready(Err(_)) => break,
+                }
+                // The proxy says nothing on it after its reply; whatever it
+                // sends is read and dropped, and only its end matters.
+                let mut scratch = [0u8; 256];
+                match self.control.try_read(&mut scratch) {
+                    Ok(0) => break,
+                    Ok(_) => continue,
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+                    Err(_) => break,
+                }
+            }
+            self.closed.store(true, Ordering::Release);
+            Err(Self::closed_error())
+        }
     }
 
     impl fmt::Debug for RuppUdpSocket {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             f.debug_struct("RuppUdpSocket")
                 .field("local_addr", &self.io.local_addr())
+                .field("relayed", &self.relay.is_some())
                 .finish_non_exhaustive()
         }
     }
 
     impl RuppUdpSocket {
         pub async fn bind(allocation: &IssuedAllocation) -> Result<Arc<Self>, TransportError> {
+            // An account with a proxy: the socket its relay was opened for,
+            // or no socket at all. Nothing falls back to a direct one.
+            if let Some(open) = super::UDP_RELAY.get().copied() {
+                let relay = tokio::task::spawn_blocking(open)
+                    .await
+                    .map_err(|_| TransportError::ProxyRelay)?
+                    .map_err(|_| TransportError::ProxyRelay)?;
+                return Self::through_relay(allocation, relay);
+            }
             let route = RuppTransport::new(allocation)?;
             let socket = std::net::UdpSocket::bind(if allocation.endpoint.is_ipv4() {
                 "0.0.0.0:0"
@@ -517,7 +678,39 @@ mod quinn_socket {
             Ok(Arc::new(Self {
                 io: Arc::new(io),
                 route: Mutex::new(route),
+                relay: None,
             }))
+        }
+
+        /// A socket for `allocation` whose datagrams all go through `relay`
+        /// (the account's proxy). Needs a running Tokio runtime.
+        pub fn through_relay(
+            allocation: &IssuedAllocation,
+            relay: UdpRelay,
+        ) -> Result<Arc<Self>, TransportError> {
+            let route = RuppTransport::new(allocation)?;
+            let UdpRelay { socket, relay, control } = relay;
+            socket
+                .set_nonblocking(true)
+                .and_then(|()| control.set_nonblocking(true))
+                .map_err(|_| TransportError::ProxyRelay)?;
+            let io = UdpSocket::from_std(socket).map_err(|_| TransportError::ProxyRelay)?;
+            let control =
+                tokio::net::TcpStream::from_std(control).map_err(|_| TransportError::ProxyRelay)?;
+            Ok(Arc::new(Self {
+                io: Arc::new(io),
+                route: Mutex::new(route),
+                relay: Some(Relay {
+                    address: relay,
+                    control,
+                    closed: std::sync::atomic::AtomicBool::new(false),
+                }),
+            }))
+        }
+
+        /// Whether this socket's datagrams go through the account's proxy.
+        pub fn relayed(&self) -> bool {
+            self.relay.is_some()
         }
 
         pub fn stats(&self) -> TransportStats {
@@ -558,7 +751,20 @@ mod quinn_socket {
             let datagram = route
                 .wrap_outgoing(transmit.destination, transmit.contents)
                 .map_err(to_io_error)?;
-            match self.io.try_send_to(&datagram, transmit.destination) {
+            // Through the account's proxy: the relay's header names the
+            // game server, and the datagram goes only to the relay.
+            let (datagram, target) = match &self.relay {
+                Some(relay) => {
+                    if relay.closed.load(std::sync::atomic::Ordering::Acquire) {
+                        return Err(Relay::closed_error());
+                    }
+                    let mut relayed = socks5_udp_header(transmit.destination);
+                    relayed.extend_from_slice(&datagram);
+                    (relayed, relay.address)
+                }
+                None => (datagram, transmit.destination),
+            };
+            match self.io.try_send_to(&datagram, target) {
                 Ok(written) if written == datagram.len() => {
                     route.record_send_success(transmit.contents.len());
                     Ok(())
@@ -577,6 +783,13 @@ mod quinn_socket {
             let (Some(buffer), Some(metadata)) = (bufs.first_mut(), meta.first_mut()) else {
                 return Poll::Ready(Ok(0));
             };
+            // A closed relay ends the endpoint (and its connections) with an
+            // I/O error; nothing is ever retried without the proxy.
+            if let Some(relay) = &self.relay {
+                if let Err(error) = relay.poll_open(cx) {
+                    return Poll::Ready(Err(error));
+                }
+            }
             loop {
                 match self.io.poll_recv_ready(cx) {
                     Poll::Pending => return Poll::Pending,
@@ -589,13 +802,23 @@ mod quinn_socket {
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
                     Err(error) => return Poll::Ready(Err(error)),
                 };
+                // Through a relay, only the relay's datagrams count, without
+                // its header; fragments and anything else are dropped as loss.
+                let received = match &self.relay {
+                    Some(relay) if source != relay.address => continue,
+                    Some(_) => match socks5_udp_payload(&packet[..length]) {
+                        Some((_, payload)) => payload,
+                        None => continue,
+                    },
+                    None => &packet[..length],
+                };
                 let inbound = match self
                     .route
                     .lock()
                     .map_err(|_| io::Error::other("RUPP state poisoned"))
                     .and_then(|mut route| {
                         route
-                            .unwrap_incoming(&packet[..length])
+                            .unwrap_incoming(received)
                             .map_err(to_io_error)
                     }) {
                     Ok(packet) => packet,
@@ -1137,6 +1360,109 @@ mod tests {
             certificate_sha256: vec![[0x77; 32]],
             capabilities: 0x10_0000,
         }
+    }
+
+    #[test]
+    fn socks5_udp_header_names_the_game_server_and_payloads_come_back_without_it() {
+        let v4: SocketAddr = "8.8.8.8:53640".parse().unwrap();
+        assert_eq!(socks5_udp_header(v4), [0, 0, 0, 1, 8, 8, 8, 8, 0xd1, 0x88]);
+        let v6: SocketAddr = "[2001:db8::7]:443".parse().unwrap();
+        let header = socks5_udp_header(v6);
+        assert_eq!(header.len(), 22);
+        assert_eq!(&header[..4], &[0, 0, 0, 4]);
+        for origin in [v4, v6] {
+            let mut datagram = socks5_udp_header(origin);
+            datagram.extend_from_slice(b"quic");
+            assert_eq!(socks5_udp_payload(&datagram), Some((Some(origin), &b"quic"[..])));
+        }
+        // A relay may name the origin by host name.
+        let mut named = vec![0, 0, 0, 3, 11];
+        named.extend_from_slice(b"example.com");
+        named.extend_from_slice(&[0x01, 0xbb]);
+        named.extend_from_slice(b"x");
+        assert_eq!(socks5_udp_payload(&named), Some((None, &b"x"[..])));
+        // Fragments, reserved bytes, unknown address types and short ones are not datagrams.
+        let mut fragment = socks5_udp_header(v4);
+        fragment[2] = 1;
+        fragment.push(1);
+        let mut reserved = socks5_udp_header(v4);
+        reserved[0] = 1;
+        for bad in [&fragment[..], &reserved[..], &[0, 0, 0, 9, 1, 2][..], &[0, 0, 0, 1, 8, 8][..], &[0, 0][..]] {
+            assert_eq!(socks5_udp_payload(bad), None, "{bad:?}");
+        }
+    }
+
+    #[cfg(feature = "transport")]
+    #[tokio::test]
+    async fn a_relayed_socket_talks_only_to_its_relay_and_ends_with_the_association() {
+        use quinn::{udp::{RecvMeta, Transmit}, AsyncUdpSocket};
+        use std::io::IoSliceMut;
+        let relay = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        relay.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let control = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (proxy_side, _) = listener.accept().unwrap();
+        let local = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let local_addr = local.local_addr().unwrap();
+        let socket = RuppUdpSocket::through_relay(
+            &allocation(),
+            UdpRelay { socket: local, relay: relay.local_addr().unwrap(), control },
+        )
+        .unwrap();
+        assert!(socket.relayed());
+        let endpoint = allocation().endpoint;
+        // As quinn does: wait until the socket is writable, then send.
+        let mut writable = socket.clone().create_io_poller();
+        std::future::poll_fn(|cx| writable.as_mut().poll_writable(cx)).await.unwrap();
+        socket
+            .try_send(&Transmit { destination: endpoint, ecn: None, contents: b"quic", segment_size: None, src_ip: None })
+            .unwrap();
+        // The relay gets its header (the game server), the RUPP envelope and the packet.
+        let mut buffer = [0u8; 2048];
+        let (length, from) = relay.recv_from(&mut buffer).unwrap();
+        assert_eq!(from, local_addr);
+        let (destination, rupp) = socks5_udp_payload(&buffer[..length]).unwrap();
+        assert_eq!(destination, Some(endpoint));
+        assert_eq!(&rupp[..7], &[1, 0, 0, 31, 1, 17, 1]);
+        assert_eq!(&rupp[31..], b"quic");
+        // Only the relay's datagrams count, fragments don't, and the header goes.
+        let stranger = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut reply = socks5_udp_header(endpoint);
+        reply.extend_from_slice(&[0x40, 1, 2, 3]);
+        stranger.send_to(&reply, local_addr).unwrap();
+        let mut fragment = reply.clone();
+        fragment[2] = 1;
+        relay.send_to(&fragment, local_addr).unwrap();
+        relay.send_to(&reply, local_addr).unwrap();
+        let mut storage = [0u8; 2048];
+        let mut metadata = [RecvMeta::default()];
+        let received = std::future::poll_fn(|cx| {
+            let mut buffers = [IoSliceMut::new(&mut storage)];
+            socket.poll_recv(cx, &mut buffers, &mut metadata)
+        })
+        .await
+        .unwrap();
+        assert_eq!(received, 1);
+        assert_eq!(&storage[..metadata[0].len], &[0x40, 1, 2, 3]);
+        assert_eq!(metadata[0].addr, endpoint);
+        // The proxy closing the association ends the socket: no more sends.
+        drop(proxy_side);
+        let ended = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            std::future::poll_fn(|cx| {
+                let mut buffers = [IoSliceMut::new(&mut storage)];
+                socket.poll_recv(cx, &mut buffers, &mut metadata)
+            }),
+        )
+        .await
+        .expect("the closed relay is noticed");
+        assert_eq!(ended.unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
+        let error = socket
+            .try_send(&Transmit { destination: endpoint, ecn: None, contents: b"quic", segment_size: None, src_ip: None })
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+        relay.set_read_timeout(Some(std::time::Duration::from_millis(200))).unwrap();
+        assert!(relay.recv_from(&mut buffer).is_err(), "nothing is sent once the relay is gone");
     }
 
     fn server_header() -> Vec<u8> {

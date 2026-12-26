@@ -8,7 +8,7 @@ use crate::engine_world_projection::ProjectedNode;
 use crate::engine_world_view::SharedProjectedWorldView;
 use hashbrown::{Equivalent, HashMap as RawHashMap};
 use mlua::{
-    AnyUserData, IntoLua, Lua, MetaMethod, MultiValue, ObjectLike, Thread, UserData,
+    AnyUserData, Lua, MetaMethod, MultiValue, ObjectLike, Thread, UserData,
     UserDataFields, UserDataMethods, Value,
 };
 use rove_client_core::property_storage::ColdBytes;
@@ -532,6 +532,11 @@ pub struct World {
     pub(super) loading_screen: super::services::LoadingScreen,
     /// False while the topbar hides its chat icon (the Chat CoreGui is off).
     pub(super) topbar_chat_icon: bool,
+    /// `CoreGui.RobloxPromptGui` as made at start-up (see `core_gui_objects`): the layer
+    /// the client shows its "Disconnected" dialog in. Its overlay covers the whole screen
+    /// and takes no input, and Rove never shows a dialog there, so the display (drawing,
+    /// what a tap hits) leaves this layer out.
+    pub(super) engine_dialog_layer: Option<String>,
     pub(super) debris: super::services::Debris,
     pub(crate) camera_state: super::camera::CameraState,
     pub(crate) scale_state: super::movement::ScaleState,
@@ -589,6 +594,13 @@ pub struct World {
     /// that decides whether an Actor has anything to run (PS99 clones its
     /// pet Actors from a template and enables their LocalScript).
     pub(crate) clone_origins: Arc<HashMap<String, String>>,
+    /// The admitted code each of those copies was made with. Clone() copies a
+    /// script's code on Roblox, so a copy keeps it after the script it copies
+    /// is destroyed: Steal An Egg's server sends its late controllers through
+    /// PlayerGui, its client copies them into ReplicatedStorage and the server
+    /// then destroys the ones it sent. Shared with VM and Actor forks like the
+    /// catalog; an entry goes when its copy is forgotten.
+    pub(crate) clone_code: ScriptCatalog,
     /// Last `Player.Character` fallback lookup by name. Hierarchy events in one delta read
     /// Character thousands of times; this keeps that from being a world scan
     /// each time.
@@ -837,6 +849,38 @@ impl World {
     pub(crate) fn has_part_descendant(&self, id: &str) -> bool {
         self.first_descendant(id, world_nodes::DescendantQuery::IsA, "BasePart").is_some()
     }
+    /// The BaseParts in the world root `root`: its live descendants, less
+    /// what another WorldModel or Workspace below it holds. `None` when the
+    /// child index cannot say.
+    pub(crate) fn parts_in_world_root(&self, root: &str) -> Option<usize> {
+        if !self.nodes.is_live(root) {
+            return Some(0);
+        }
+        // Siblings share a few classes: one table lookup for each class, not
+        // for each instance.
+        let known = RefCell::new(HashMap::<Box<str>, bool, foldhash::fast::RandomState>::default());
+        self.nodes.count_descendants(
+            root,
+            &self.node_order,
+            |entry| matches!(entry.class_name(), "WorldModel" | "Workspace"),
+            |entry| {
+                let class = entry.class_name();
+                if let Some(&part) = known.borrow().get(class) {
+                    return part;
+                }
+                let part = crate::engine_classes::static_class_is_a(class, "BasePart");
+                known.borrow_mut().insert(class.into(), part);
+                part
+            },
+        )
+    }
+    /// Whether `id` holds a BasePart, looking at no more than `limit`
+    /// descendants; `None` when that is not known.
+    pub(crate) fn holds_part_within(&self, id: &str, limit: &mut usize) -> Option<bool> {
+        self.nodes.any_descendant(id, &self.node_order, limit, |entry| {
+            crate::engine_classes::static_class_is_a(entry.class_name(), "BasePart")
+        })
+    }
 
     fn first_descendant(&self, root: &str, kind: world_nodes::DescendantQuery, query: &str) -> Option<String> {
         self.nodes.cached_descendant(root, kind, query, (self.order_epoch, self.node_order.len()), || {
@@ -882,6 +926,12 @@ impl World {
         super::clone_cache::note_forgotten(gone.len());
         let gone: std::collections::HashSet<&str, foldhash::fast::RandomState> =
             gone.into_iter().collect();
+        if gone.iter().any(|id| self.clone_code.contains_key(*id)) {
+            let pinned = Arc::make_mut(&mut self.clone_code);
+            for id in &gone {
+                pinned.remove(*id);
+            }
+        }
         self.node_order.retain(|id| !gone.contains(id.as_ref()));
         if self.node_order.capacity() >= 1024 && self.node_order.len() * 4 < self.node_order.capacity() {
             self.node_order.shrink_to(self.node_order.len() * 2);
@@ -961,6 +1011,7 @@ impl World {
             snapshot: self.snapshot.clone(),
             loading_screen: self.loading_screen.fork(),
             topbar_chat_icon: self.topbar_chat_icon,
+            engine_dialog_layer: self.engine_dialog_layer.clone(),
             debris: Default::default(),
             camera_state: self.camera_state.fork_for_vm(),
             scale_state: self.scale_state.clone(),
@@ -990,6 +1041,7 @@ impl World {
             script_catalog_generation: self.script_catalog_generation.clone(),
             script_catalog: self.script_catalog.clone(),
             clone_origins: self.clone_origins.clone(),
+            clone_code: self.clone_code.clone(),
             character_lookup: std::cell::RefCell::new(CharacterLookups::default()),
             ray_cache: Default::default(),
             received_removal_topology: false,
@@ -1405,6 +1457,7 @@ impl World {
         self.script_catalog_generation = root.script_catalog_generation.clone();
         self.script_catalog = root.script_catalog.clone();
         self.clone_origins = root.clone_origins.clone();
+        self.clone_code = root.clone_code.clone();
         self.camera_state
             .sync_from_root(&root.camera_state, &self.local_namespace);
         self.scale_state
@@ -1468,6 +1521,7 @@ impl World {
             snapshot: SnapshotMeta::default(),
             loading_screen: Default::default(),
             topbar_chat_icon: true,
+            engine_dialog_layer: None,
             debris: Default::default(),
             camera_state: super::camera::CameraState::default(),
             scale_state: super::movement::ScaleState::default(),
@@ -1497,6 +1551,7 @@ impl World {
             script_catalog_generation: Arc::new(()),
             script_catalog: Arc::new(HashMap::new()),
             clone_origins: Arc::new(HashMap::new()),
+            clone_code: Arc::new(HashMap::new()),
             character_lookup: std::cell::RefCell::new(CharacterLookups::default()),
             ray_cache: Default::default(),
             received_removal_topology: false,
@@ -4837,94 +4892,15 @@ pub fn instance(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Value> {
     Ok(Value::UserData(userdata))
 }
 
-/// Read an InstanceHandle payload out of userdata whose metatable a script
-/// replaced with `setrawmetatable`. mlua's borrow dispatches on the
-/// userdata's current metatable pointer, so this swaps the genuine one in
-/// (taken from a fresh wrapper of the same type, whose metatable lives in
-/// the registry), re-registers that pointer in mlua's type map, reads the
-/// payload, and puts the script's metatable object back. Nothing observable
-/// changes: the spoofed metatable object identity survives, and the payload
-/// is untouched.
-fn instance_handle_payload(lua: &Lua, userdata: &mlua::AnyUserData) -> mlua::Result<Option<InstanceHandle>> {
-    if let Ok(handle) = userdata.borrow::<InstanceHandle>() {
-        return Ok(Some(InstanceHandle {
-            id: handle.id.clone(),
-            world: handle.world.clone(),
-        }));
-    }
-    let genuine = lua.create_userdata(InstanceHandle {
-        id: "0".into(),
-        world: Weak::new(),
-    })?;
-    let value = userdata.clone();
-    let payload: Option<InstanceHandle> = unsafe {
-        lua.exec_raw_lua(|raw| {
-            let state = raw.state();
-            // Push: [spoofed_ud, genuine_ud]
-            if mlua::Value::UserData(value.clone()).push_into_stack(raw).is_err()
-                || mlua::Value::UserData(genuine.clone()).push_into_stack(raw).is_err()
-            {
-                RESULT.with(|cell| *cell.borrow_mut() = None);
-                return;
-            }
-            let top = mlua::ffi::lua_gettop(state);
-            let spoofed_slot = top - 1; // userdata with spoofed mt
-            let genuine_slot = top;     // userdata with genuine mt
-            let mut result: Option<InstanceHandle> = None;
-
-            // Fetch both metatables: [.., spoofed_mt, genuine_mt]
-            let have_spoofed = mlua::ffi::lua_getmetatable(state, spoofed_slot) != 0;
-            if !have_spoofed {
-                RESULT.with(|cell| *cell.borrow_mut() = None);
-                mlua::ffi::lua_pop(state, 2);
-                return;
-            }
-            let spoofed_mt = mlua::ffi::lua_gettop(state);
-            let have_genuine = mlua::ffi::lua_getmetatable(state, genuine_slot) != 0;
-            if !have_genuine {
-                RESULT.with(|cell| *cell.borrow_mut() = None);
-                mlua::ffi::lua_pop(state, 3);
-                return;
-            }
-            let genuine_mt = mlua::ffi::lua_gettop(state);
-            let same = mlua::ffi::lua_rawequal(state, spoofed_mt, genuine_mt) != 0;
-            if !same {
-                // Apply genuine mt: lua_setmetatable pops the top value.
-                mlua::ffi::lua_pushvalue(state, genuine_mt);
-                mlua::ffi::lua_setmetatable(state, spoofed_slot);
-                // Stack: [spoofed_ud, genuine_ud, spoofed_mt] (genuine_mt copy popped by setmetatable)
-
-                // Register the genuine table pointer in mlua's type map.
-                let genuine_mt_ptr = mlua::ffi::lua_topointer(state, genuine_mt);
-                raw.register_userdata_metatable(
-                    genuine_mt_ptr,
-                    Some(std::any::TypeId::of::<InstanceHandle>()),
-                );
-                raw.clear_cached_userdata_mt();
-
-                // Read the payload.
-                if let Ok(inner) = mlua::UserDataRef::<InstanceHandle>::borrow_from_stack(raw, state, spoofed_slot) {
-                    result = Some(InstanceHandle {
-                        id: inner.id.clone(),
-                        world: inner.world.clone(),
-                    });
-                }
-
-                // Restore the spoofed mt: push a copy, then setmetatable pops it.
-                mlua::ffi::lua_pushvalue(state, spoofed_mt);
-                mlua::ffi::lua_setmetatable(state, spoofed_slot);
-            }
-            // Stack cleanup: pop genuine_mt, spoofed_mt, genuine_ud, spoofed_ud.
-            mlua::ffi::lua_pop(state, 4);
-            RESULT.with(|cell| *cell.borrow_mut() = result);
-        });
-        RESULT.with(|cell| cell.borrow_mut().take())
-    };
-    Ok(payload)
-}
-
-thread_local! {
-    static RESULT: std::cell::RefCell<Option<InstanceHandle>> = const { std::cell::RefCell::new(None) };
+/// The InstanceHandle payload of a userdata, also of one whose metatable a
+/// script replaced with `setrawmetatable` (cloneref through a swapped
+/// metatable): a userdata is the type it was made as, whatever metatable it
+/// has now, and nothing else is ever read as an Instance.
+fn instance_handle_payload(_lua: &Lua, userdata: &mlua::AnyUserData) -> mlua::Result<Option<InstanceHandle>> {
+    Ok(userdata.borrow::<InstanceHandle>().ok().map(|handle| InstanceHandle {
+        id: handle.id.clone(),
+        world: handle.world.clone(),
+    }))
 }
 
 /// Make a second userdata wrapper for the same underlying Instance handle.
@@ -5087,6 +5063,13 @@ fn decode_enum_tag(lua: &Lua, tag: &Json) -> mlua::Result<Value> {
         .get("value")
         .and_then(Json::as_i64)
         .ok_or_else(|| mlua::Error::RuntimeError("$enum.value must be an integer".into()))?;
+    // The item, when it was made before (every read of an enum property
+    // after the first): the same userdata the lookups below would return.
+    if let Some(name) = tag.get("name").and_then(Json::as_str) {
+        if let Some(item) = super::enums::made_enum_item(lua, enum_name, name, expected)? {
+            return Ok(Value::UserData(item));
+        }
+    }
     let enum_root: mlua::Table = super::enums::enums_table(lua)?;
     let enum_type: AnyUserData = enum_root.get(enum_name)?;
     let item = if let Some(name) = tag.get("name").and_then(Json::as_str) {
@@ -6570,11 +6553,11 @@ fn get_property_from_node(world: &World, id: &str, key: &str, node: &Node) -> ml
             return Ok(json!(""));
         }
     }
-    if world.lightweight_assets && super::world_aliases::is_lightweight_asset(key) {
-        return Err(mlua::Error::RuntimeError(format!(
-            "property '{key}' unavailable in lightweight asset mode"
-        )));
-    }
+    // An asset property lightweight mode dropped (`world_aliases::is_lightweight_asset`) is
+    // one the world holds no value for, as if the server had left it out, so it reads its
+    // default below. A real client never fails a read of a property its instance has; this
+    // used to be an error, and Bee Swarm's BeeTypes (Decal.Texture) and ~25 modules that
+    // require it stopped on it.
     if !node.server_owned {
         if let Some(default) = super::joint_graph::local_mode_default(&node.class_name, key) {
             return Ok(default);
@@ -7189,11 +7172,7 @@ fn get_property_from_projected(
             return Ok(json!(""));
         }
     }
-    if world.lightweight_assets && super::world_aliases::is_lightweight_asset(key) {
-        return Err(mlua::Error::RuntimeError(format!(
-            "property '{key}' unavailable in lightweight asset mode"
-        )));
-    }
+    // A dropped lightweight asset property reads as an omitted one, as for a held node.
     if projected_complete || world.tolerate_unknown_sets {
         let face = || projected.property("FontFace").ok().flatten();
         if let Some(value) = not_replicated_default(class_name, key, face) {
@@ -7741,9 +7720,7 @@ pub fn set_engine_property(
             node.parent = ref_id(&value);
         }
         std::ops::DerefMut::deref_mut(node)
-    } else if visual_part_property(key)
-        && world.nodes.class_name(id).is_some_and(|c| class_is_a(c, "BasePart"))
-    {
+    } else if visual_write(world.nodes.class_name(id), key) {
         world.nodes.visual_data_mut(id).ok_or_else(unknown)?
     } else {
         // Header fields are unchanged: keep an untouched record shared.
@@ -8083,6 +8060,11 @@ pub(super) struct LocalSimulation {
 }
 
 impl LocalSimulation {
+    /// This client's network id, as its character's root carries it.
+    pub(super) fn own_peer(&self) -> Option<u64> {
+        self.own.filter(|own| *own >= 4)
+    }
+
     /// `World::simulates_locally` for `id`, with the character read before.
     pub(super) fn simulates(&self, world: &World, id: &str) -> bool {
         let Some(character) = self.character.as_deref() else {
@@ -8119,6 +8101,26 @@ fn visual_part_property(key: &str) -> bool {
     matches!(key, "TextureID" | "TextureId" | "TextureContent" | "Transparency"
         | "LocalTransparencyModifier" | "Reflectance" | "CastShadow" | "Color"
         | "Color3uint8" | "RenderFidelity")
+}
+
+/// A GuiObject's colours and transparencies. Nothing that lays out, hit
+/// tests, measures text, or follows tags, attributes and joints reads them,
+/// and a tween writes them at every frame: like a part's recolour, such a
+/// write is journalled as visual, so what is kept by tree for layout (see
+/// `gui_layout_kept.rs`) outlives a fade.
+fn cosmetic_gui_property(key: &str) -> bool {
+    matches!(key, "BackgroundColor3" | "BackgroundTransparency" | "BorderColor3"
+        | "ImageColor3" | "ImageTransparency" | "TextColor3" | "TextTransparency"
+        | "TextStrokeColor3" | "TextStrokeTransparency" | "GroupColor3"
+        | "GroupTransparency" | "PlaceholderColor3" | "ScrollBarImageColor3"
+        | "ScrollBarImageTransparency")
+}
+
+/// A write of `key` changes how an instance of `class` looks and nothing
+/// else.
+fn visual_write(class: Option<&str>, key: &str) -> bool {
+    (visual_part_property(key) && class.is_some_and(|c| class_is_a(c, "BasePart")))
+        || (cosmetic_gui_property(key) && class.is_some_and(|c| class_is_a(c, "GuiObject")))
 }
 
 fn socket_report_parts(ctx: &WorldRef, sockets: &std::collections::HashSet<String>) -> Vec<Arc<str>> {
@@ -8376,8 +8378,7 @@ fn set_property_value_watched(
     if key == "JobId" && world.nodes.class_name(id) == Some("DataModel") {
         return Err(mlua::Error::RuntimeError("JobId is read-only".into()));
     }
-    let visual = visual_part_property(key)
-        && class.as_deref().is_some_and(|c| class_is_a_pub(c, "BasePart"));
+    let visual = visual_write(class.as_deref(), key);
     if key == "Name" || key == "Parent" {
         let node = world.nodes.get_mut(id).unwrap();
         if key == "Name" {
@@ -12622,8 +12623,7 @@ impl UserData for InstanceHandle {
             Ok(MultiValue::new())
         }));
         methods.add_method("IsA", |lua, this, class: RString| {
-            let class = class.text(lua, 1)?;
-            Ok(is_a(&this.ctx()?, &this.id, &class))
+            class.with_text(lua, 1, |class| -> mlua::Result<bool> { Ok(is_a(&this.ctx()?, &this.id, class)) })?
         });
         methods.add_method("FindFirstAncestor", |lua, this, name: RString| {
             let name = name.instance_name(lua, 1)?;
@@ -14246,8 +14246,8 @@ fn get_service_member(lua: &Lua, this: &InstanceHandle, name: String) -> mlua::R
         return Err(mlua::Error::RuntimeError(format!("'{name}' is not a valid Service name")));
     }
     // A service the client does not make (CLIENT_ABSENT_SERVICES: LoginService,
-    // which Pet Simulator 99 asks for, DataStoreService, NetworkSettings...),
-    // or a class that is no service: nil, as on a real 0.751 client.
+    // which Pet Simulator 99 asks for, NetworkServer, NetworkSettings...), or a
+    // class that is no service: nil, as on a real 0.751 client.
     Ok(Value::Nil)
 }
 
@@ -14334,10 +14334,12 @@ fn client_lazy_service(class: &str) -> bool {
 /// DataModel" (checked on a server). A real 0.751 client answers nil the same
 /// way for every service in CLIENT_ABSENT_SERVICES, the ones it holds
 /// (CoreGui, CorePackages, RobloxReplicatedStorage, CSGDictionaryService...)
-/// and the ones it never makes (DataStoreService, ServerStorage...); Rove,
-/// which holds some of those (the server replicates them, or Rove's own code
-/// needs them), hides them the same way. Rust code and executor functions
-/// (gethui, getinstances) still reach them.
+/// and the ones it never makes (LoginService, NetworkServer...); Rove, which
+/// holds some of those (the server replicates them, or Rove's own code needs
+/// them), hides them the same way. Rust code and executor functions (gethui,
+/// getinstances) still reach them. ServerStorage, ServerScriptService and
+/// DataStoreService are no such service: a game script's first GetService
+/// makes them (CLIENT_LAZY_SERVICES).
 fn locked_service_hidden(lua: &Lua, name: &str) -> bool {
     client_service_lookup(name) == ClientServiceLookup::Absent
         && !super::scheduler::has_capability(lua, "Plugin")
@@ -15013,7 +15015,7 @@ fn assign_declared_type(
             if value.is_nil() {
                 return Ok(Some(value));
             }
-            if luau_typeof(lua, &value) != "Instance" {
+            if !is_value_of_type(lua, &value, "Instance") {
                 if key == "Parent" {
                     return Err(mlua::Error::RuntimeError(format!(
                         "invalid argument #3 (Instance expected, got {})",
@@ -15040,7 +15042,7 @@ fn assign_declared_type(
             | "NumberRange" | "NumberSequence" | "ColorSequence" | "Ray" | "Faces" | "Axes" | "Font"
             | "PhysicalProperties" | "Content" | "SecurityCapabilities",
         ) => {
-            if luau_typeof(lua, &value) == expected {
+            if is_value_of_type(lua, &value, expected) {
                 let mut read = |name: &str| current_member(lua, ctx, id, name);
                 return super::write_rules::data_type(lua, class, key, value, &mut read);
             }
@@ -15079,7 +15081,7 @@ pub(crate) fn coerce_text_assignment(lua: &Lua, class: &str, key: &str, value: V
             let tostring: mlua::Function = lua.globals().get("tostring")?;
             Ok(Value::String(tostring.call::<mlua::LuaString>(value)?))
         }
-        Value::UserData(_) if actual == "Content" => Ok(value),
+        Value::UserData(_) if is_value_of_type(lua, &value, "Content") => Ok(value),
         _ => Err(mlua::Error::RuntimeError(format!(
             "Unable to assign property {key}. {expected} expected, got {actual}"
         ))),
@@ -15101,6 +15103,19 @@ pub(crate) fn luau_typeof(lua: &Lua, value: &Value) -> String {
             other.type_name().to_owned()
         }
     }
+}
+
+/// Whether `value` is a `type_name` for a property that takes exactly that type:
+/// its typeof, and for a userdata also what it was made as. A script can give
+/// any value another type's metatable (setrawmetatable): a Color3 wearing
+/// UDim2's reads as a UDim2 but still holds a Color3, which the property would
+/// store as one. Roblox reads a userdata by what it is and refuses it.
+fn is_value_of_type(lua: &Lua, value: &Value, type_name: &str) -> bool {
+    luau_typeof(lua, value) == type_name
+        && match value {
+            Value::UserData(ud) => ud.rove_typeof_is_own(),
+            _ => true,
+        }
 }
 
 

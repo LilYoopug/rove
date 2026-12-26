@@ -32,6 +32,13 @@ pub(super) fn award_millis(value: &serde_json::Value) -> Option<i64> {
     (0..=MAX_MS).contains(&ms).then_some(ms)
 }
 
+/// UTC microseconds of a time one of Roblox's web replies sent, read the way
+/// the client reads one: GameJoinUtil reads a creator ban's start time with
+/// the same boost::date_time parse as DateTime.fromIsoDate (`parse_iso`).
+pub(crate) fn iso_micros(text: &str) -> Option<i64> {
+    parse_iso(text.as_bytes())
+}
+
 pub(super) fn translation_time(seconds:f64, spec:&str, locale:&str)->Result<String> {
     let seconds=seconds.trunc() as i64;
     if !(MIN_MS/1000..=MAX_MS/1000).contains(&seconds) {

@@ -563,7 +563,56 @@ fn set_part_transform(
     if !finite_f32_frame(&frame) {
         return set_non_finite_transform(lua, ctx, id, key);
     }
+    if held_by_its_assembly(ctx, id, key)? {
+        return ignored_pose_events(lua, ctx, id, &frame).map(|()| true);
+    }
     apply_part_transform(lua, ctx, id, key, frame)
+}
+
+/// Whether a finite pose write on `id` is taken and dropped. Read on a real
+/// 0.751 client, 24 Dec 2026 (probes phys3-phys5): a CFrame written to a part
+/// its assembly does not root leaves every part where it was, whatever joins
+/// it (Weld, WeldConstraint, Motor6D animated or not, Snap, ManualWeld,
+/// Motor, a kinematic AnimationConstraint) and whether the root is anchored;
+/// so are a character's limbs, head and accessories, its own or another
+/// player's. A Position, Orientation or Rotation write moves the part alone
+/// and rebases a joint's offset to it, but a part held only by socket joints
+/// (kinematic AnimationConstraints and RigidConstraints: an R15 body with the
+/// avatar joint upgrade, an accessory on one) has no offset to rebase, and
+/// stays as well. Only a part that another member outranks for root counts:
+/// a tie, which goes to the part made last, is left to the move.
+pub(super) fn held_by_its_assembly(ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<bool> {
+    use crate::rust_host::joint_graph::{self, Graph, Scope};
+    if !ctx.borrow().nodes.is_live(id) || joint_graph::container(ctx, id, false)?.is_none() {
+        return Ok(false);
+    }
+    let graph = Graph::build(ctx, Scope::Rigid)?;
+    let Some(incident) = graph.incident.get(id) else { return Ok(false) };
+    let Ok(members) = graph.connected(id, true) else { return Ok(false) };
+    let Ok(own) = super::geometry::root_score(ctx, id) else { return Ok(false) };
+    if !members.iter().any(|m| super::geometry::root_score(ctx, m).is_ok_and(|score| score > own)) {
+        return Ok(false);
+    }
+    if key == "CFrame" {
+        return Ok(true);
+    }
+    let mut joints = incident.iter().map(|&i| &graph.edges[i])
+        .filter(|edge| edge.rigid && edge.active && edge.error.is_none())
+        .peekable();
+    Ok(joints.peek().is_some() && joints.all(|edge| joint_graph::socket_joint(&edge.class)))
+}
+
+/// A dropped pose write still fires what a move to `target` would change:
+/// CFrame and Position for a shift (probe phys5: CFrame, Position and Changed
+/// all fired for a CFrame write that moved nothing).
+fn ignored_pose_events(lua: &Lua, ctx: &WorldRef, id: &str, target: &CFrameValue) -> mlua::Result<()> {
+    let current = cframe_from_json_lenient(&pivots::pose_property(ctx, id, "CFrame")?)?;
+    let rotation = roblox_orthonormalize(target.rotation);
+    let moved = current.position != target.position;
+    let turned = current.rotation != rotation;
+    let keys = [("CFrame", moved || turned), ("Position", moved), ("Orientation", turned), ("Rotation", turned)];
+    world::pose_events(lua, ctx, keys.iter().filter(|(_, fires)| *fires)
+        .map(|(key, _)| (id.to_owned(), (*key).to_owned())).collect())
 }
 
 /// Degrees to radians as a real 0.751 client turns an Orientation or

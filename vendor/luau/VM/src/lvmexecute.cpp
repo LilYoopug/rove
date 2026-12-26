@@ -17,6 +17,12 @@
 #include "lbytecode.h"
 
 #include <string.h>
+
+// Rove (ldo.cpp): a method lookup the host's __index answers, see luaD_checkCstack.
+extern thread_local const Instruction* rove_namecall_lookup_pc;
+extern thread_local const Instruction* rove_global_lookup_pc;
+bool rove_host_namecall(lua_State* L, const TValue* obj);
+
 #if defined(__SSE__) || defined(_M_X64) || defined(__x86_64__)
 #include <xmmintrin.h>
 #endif
@@ -440,7 +446,11 @@ reentry:
                     TValue g;
                     sethvalue(L, &g, h);
                     L->cachedslot = slot;
+                    if (LUAU_UNLIKELY(L->nCcalls >= LUAI_MAXCCALLS - 1))
+                        rove_global_lookup_pc = pc; // Rove: see luaD_checkCstack
                     VM_PROTECT(luaV_gettable(L, &g, kv, ra));
+                    if (LUAU_UNLIKELY(L->nCcalls >= LUAI_MAXCCALLS - 1))
+                        rove_global_lookup_pc = nullptr;
                     // save cachedslot to accelerate future lookups; patches currently executing instruction since pc-2 rolls back two pc++
                     VM_PATCH_C(pc - 2, L->cachedslot);
                     VM_NEXT();
@@ -994,6 +1004,11 @@ reentry:
                         // slow-path: handles full table lookup
                         setobj2s(L, ra + 1, rb);
                         L->cachedslot = LUAU_INSN_C(insn);
+                        // Rove: a table's __index is the script's own and costs its
+                        // C-call level, whatever this instruction looked up on an
+                        // earlier run (see rove_namecall_lookup_pc below).
+                        if (LUAU_UNLIKELY(L->nCcalls >= LUAI_MAXCCALLS - 1))
+                            rove_namecall_lookup_pc = nullptr;
                         VM_PROTECT(luaV_gettable(L, rb, kv, ra));
                         // save cachedslot to accelerate future lookups; patches currently executing instruction since pc-2 rolls back two pc++
                         VM_PATCH_C(pc - 2, L->cachedslot);
@@ -1052,6 +1067,10 @@ reentry:
                             // slow-path: handles slot mismatch
                             setobj2s(L, ra + 1, rb);
                             L->cachedslot = slot;
+                            // Rove: an __index table finds a method without a call; one
+                            // its own __index makes is the script's (see the table case).
+                            if (LUAU_UNLIKELY(L->nCcalls >= LUAI_MAXCCALLS - 1))
+                                rove_namecall_lookup_pc = nullptr;
                             VM_PROTECT(luaV_gettable(L, rb, kv, ra));
                             // save cachedslot to accelerate future lookups; patches currently executing instruction since pc-2 rolls back two pc++
                             VM_PATCH_C(pc - 2, L->cachedslot);
@@ -1091,6 +1110,14 @@ reentry:
                         // method call on any userdata leaves its name for getnamecallmethod.
                         if (ttisuserdata(rb) || ttisvector(rb))
                             L->namecall = tsvalue(kv);
+                        // ... and finding the method costs no C-call depth
+                        // when the host's __index does it (see luaD_checkCstack).
+                        // The note is for this one lookup: the instruction can run
+                        // next on a value whose __index is the script's own, which
+                        // is why every path here that can call one sets or clears it.
+                        const bool rove_edge = L->nCcalls >= LUAI_MAXCCALLS - 1;
+                        if (LUAU_UNLIKELY(rove_edge))
+                            rove_namecall_lookup_pc = (ttisuserdata(rb) || ttisvector(rb)) && rove_host_namecall(L, rb) ? pc : nullptr;
                         // slow-path: handles non-table __index
                         setobj2s(L, ra + 1, rb);
                         // Built-in Instance and vector method lookup is internal to
@@ -1109,6 +1136,8 @@ reentry:
                             L->baseCcalls += 2;
                             L->nCcalls += 2;
                         }
+                        if (LUAU_UNLIKELY(rove_edge))
+                            rove_namecall_lookup_pc = nullptr;
                         // recompute ra since stack might have been reallocated
                         ra = VM_REG(LUAU_INSN_A(insn));
                         if (ttisnil(ra))
@@ -2600,11 +2629,22 @@ reentry:
                     L->top = L->ci->top;
                 }
 
-                LuaTable* h = hvalue(ra);
+                // Rove: a script's debug.setstack can put another value in the
+                // register of a table constructor that is still filling. Upstream
+                // returns from the interpreter here (its guard against tampered
+                // bytecode), in the middle of the frame: resume_continue then
+                // entered the frame again at its last call and came back to this
+                // instruction forever, with no interrupt to stop it. Raise the
+                // error storing into that value raises instead.
+                if (LUAU_UNLIKELY(!ttistable(ra)))
+                {
+                    VM_PROTECT_PC();
+                    TValue key;
+                    setnvalue(&key, double(index));
+                    luaG_indexerror(L, ra, &key);
+                }
 
-                // TODO: we really don't need this anymore
-                if (!ttistable(ra))
-                    return; // temporary workaround to weaken a rather powerful exploitation primitive in case of a MITM attack on bytecode
+                LuaTable* h = hvalue(ra);
 
                 int last = index + c - 1;
                 if (last > h->sizearray)
@@ -4140,6 +4180,12 @@ extern thread_local unsigned rove_stack_hide_pending;
 
 int luau_precall(lua_State* L, StkId func, int nresults)
 {
+    // Rove: take the one-shot hide mark first, so that an error raised below
+    // ("stack overflow" from incr_ci) or the inactive-prototype return cannot
+    // leave it for whichever frame a later C-API call creates.
+    const unsigned hide = rove_stack_hide_pending;
+    rove_stack_hide_pending = 0;
+
     if (!ttisfunction(func))
     {
         luaV_tryfuncTM(L, func);
@@ -4164,9 +4210,8 @@ int luau_precall(lua_State* L, StkId func, int nresults)
     ci->base = func + 1;
     ci->top = L->top + ccl->stacksize;
     ci->savedpc = NULL;
-    // Rove: consume the one-shot hide sentinel onto this frame (0 normally).
-    ci->flags = rove_stack_hide_pending;
-    rove_stack_hide_pending = 0;
+    // Rove: the one-shot hide sentinel goes onto this frame (0 normally).
+    ci->flags = hide;
     ci->nresults = nresults;
 
     L->base = ci->base;

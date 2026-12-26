@@ -142,6 +142,15 @@ impl<T> UserDataRegistry<T> {
                 $res.map_err(|err| Error::bad_self_argument(&name, err))?
             };
         }
+        // Rove: a self that is no `T` says what it is ("CFrame expected, got table").
+        macro_rules! try_self_type {
+            ($rawlua:expr, $state:expr, $index:expr, $hints:expr, $res:expr) => {
+                $res.map_err(|err| {
+                    let err = $rawlua.self_type_error($state, $index, $hints.type_id(), short_type_name::<T>, err);
+                    Error::bad_self_argument(&name, err)
+                })?
+            };
+        }
 
         let target_type = self.r#type.clone();
         Box::new(move |rawlua, nargs| unsafe {
@@ -158,8 +167,8 @@ impl<T> UserDataRegistry<T> {
             match target_type {
                 #[rustfmt::skip]
                 UserDataType::Shared(type_hints) => {
-                    let type_id = try_self_arg!(rawlua.get_userdata_type_id::<T>(state, self_index));
-                    try_self_arg!(borrow_userdata_scoped(state, self_index, type_id, type_hints, |ud| {
+                    let type_id = try_self_type!(rawlua, state, self_index, type_hints, rawlua.get_userdata_type_id::<T>(state, self_index));
+                    try_self_type!(rawlua, state, self_index, type_hints, borrow_userdata_scoped(state, self_index, type_id, type_hints, |ud| {
                         method(rawlua.lua(), ud, args?)?.push_into_stack_multi(rawlua)
                     }))
                 }
@@ -193,6 +202,15 @@ impl<T> UserDataRegistry<T> {
                 $res.map_err(|err| Error::bad_self_argument(&name, err))?
             };
         }
+        // Rove: a self that is no `T` says what it is ("CFrame expected, got table").
+        macro_rules! try_self_type {
+            ($rawlua:expr, $state:expr, $index:expr, $hints:expr, $res:expr) => {
+                $res.map_err(|err| {
+                    let err = $rawlua.self_type_error($state, $index, $hints.type_id(), short_type_name::<T>, err);
+                    Error::bad_self_argument(&name, err)
+                })?
+            };
+        }
 
         let method = RefCell::new(method);
         let target_type = self.r#type.clone();
@@ -211,8 +229,8 @@ impl<T> UserDataRegistry<T> {
             match target_type {
                 #[rustfmt::skip]
                 UserDataType::Shared(type_hints) => {
-                    let type_id = try_self_arg!(rawlua.get_userdata_type_id::<T>(state, self_index));
-                    try_self_arg!(borrow_userdata_scoped_mut(state, self_index, type_id, type_hints, |ud| {
+                    let type_id = try_self_type!(rawlua, state, self_index, type_hints, rawlua.get_userdata_type_id::<T>(state, self_index));
+                    try_self_type!(rawlua, state, self_index, type_hints, borrow_userdata_scoped_mut(state, self_index, type_id, type_hints, |ud| {
                         method(rawlua.lua(), ud, args?)?.push_into_stack_multi(rawlua)
                     }))
                 }

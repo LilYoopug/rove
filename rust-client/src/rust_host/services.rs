@@ -212,13 +212,21 @@ enum ResetCallbackState {
     Bindable(String),
 }
 
+/// `GetCore("ChatActive")`: the chat window's `Visible` as CoreScripts' NewChat keeps it,
+/// which is whatever value `SetCore("ChatActive", value)` last handed over.
+enum ChatActive {
+    Bool(bool),
+    Value(mlua::RegistryKey),
+}
+
 struct StarterGuiState {
     core_gui_enabled: HashMap<String, bool>,
     topbar_enabled: bool,
     dev_console_visible: bool,
-    chat_active: bool,
+    chat_active: ChatActive,
     avatar_context_menu_enabled: bool,
-    chat_bar_disabled: bool,
+    /// The Player the avatar context menu is open on (`AvatarContextMenuTarget`).
+    avatar_context_menu_target: Option<String>,
     points_notifications_active: bool,
     badges_notifications_active: bool,
     vr_laser_pointer_mode: i64,
@@ -235,9 +243,11 @@ impl Default for StarterGuiState {
             core_gui_enabled,
             topbar_enabled: true,
             dev_console_visible: false,
-            chat_active: false,
+            // CoreScripts' ChatSelector starts with `Visible = not VRService.VREnabled` and
+            // NewChat with `Visible = true`: the chat window is open on a desktop client.
+            chat_active: ChatActive::Bool(true),
             avatar_context_menu_enabled: false,
-            chat_bar_disabled: false,
+            avatar_context_menu_target: None,
             points_notifications_active: true,
             badges_notifications_active: true,
             vr_laser_pointer_mode: 0,
@@ -3647,10 +3657,12 @@ fn starter_gui_method(
             let key = core_key_arg(&values[0], "SetCore")?;
             let value = &values[1];
             match key.as_str() {
+                // CoreScripts' TopBar registerSetCores (both the module and InExperienceTopBar's
+                // store, June and December 2026 copies): `error(..., 2)` with this text.
                 "TopbarEnabled" => {
                     let Value::Boolean(enabled) = value else {
                         return Err(mlua::Error::RuntimeError(
-                            "SetCore TopbarEnabled expects a boolean".into(),
+                            "SetCore TopbarEnabled argument must be a boolean".into(),
                         ));
                     };
                     with_starter_gui_state(lua, ctx, |state| state.topbar_enabled = *enabled);
@@ -3663,51 +3675,75 @@ fn starter_gui_method(
                     };
                     set_dev_console_visible(lua, ctx, *visible);
                 }
+                // CoreScripts' ChatSelector fires its ChatActiveChanged signal with whatever it
+                // is given, and NewChat keeps that as the chat window's Visible, which
+                // GetCore("ChatActive") reads back: no value is refused (June and December
+                // 2026 copies of Modules/ChatSelector and Modules/NewChat).
                 "ChatActive" => {
-                    let Value::Boolean(active) = value else {
-                        return Err(mlua::Error::RuntimeError(
-                            "SetCore ChatActive expects a boolean".into(),
-                        ));
+                    let active = match value {
+                        Value::Boolean(active) => ChatActive::Bool(*active),
+                        other => ChatActive::Value(lua.create_registry_value(other.clone())?),
                     };
-                    with_starter_gui_state(lua, ctx, |state| state.chat_active = *active);
+                    with_starter_gui_state(lua, ctx, |state| state.chat_active = active);
                 }
-                "AvatarContextMenuEnabled" => {
-                    let Value::Boolean(enabled) = value else {
-                        return Err(mlua::Error::RuntimeError(
-                            "SetCore AvatarContextMenuEnabled expects a boolean".into(),
-                        ));
-                    };
+                // CoreScripts' AvatarContextMenu registers both names with one function,
+                // which keeps `not not value` (0.751 CoreScripts/AvatarContextMenu.lua).
+                // Natural Disaster Survival still writes the older name.
+                "AvatarContextMenuEnabled" | "SetAvatarContextMenuEnabled" => {
+                    let enabled = !matches!(value, Value::Nil | Value::Boolean(false));
                     with_starter_gui_state(lua, ctx, |state| {
-                        state.avatar_context_menu_enabled = *enabled
+                        state.avatar_context_menu_enabled = enabled
                     });
                 }
-                "ChatBarDisabled" => {
-                    let Value::Boolean(disabled) = value else {
-                        return Err(mlua::Error::RuntimeError(
-                            "SetCore ChatBarDisabled expects a boolean".into(),
-                        ));
-                    };
-                    with_starter_gui_state(lua, ctx, |state| state.chat_bar_disabled = *disabled);
-                }
+                // CoreScripts/AvatarContextMenu: a Player opens the menu on that player, or
+                // moves an open menu to them; nil closes it. `OpenContextMenu` does nothing
+                // while the menu is not enabled. The two messages are the CoreScript's own.
+                "AvatarContextMenuTarget" => match value {
+                    Value::Nil => {
+                        with_starter_gui_state(lua, ctx, |state| state.avatar_context_menu_target = None);
+                    }
+                    other => {
+                        let player = world::instance_id(other).filter(|id| {
+                            world::instance_belongs_to(other, ctx) && world::is_a(ctx, id, "Player")
+                        });
+                        let Some(player) = player else {
+                            return Err(mlua::Error::RuntimeError(
+                                "AvatarContextMenuTarget argument must be a Player or nil".into(),
+                            ));
+                        };
+                        if ctx.borrow().nodes.live_parent(&player).is_none() {
+                            return Err(mlua::Error::RuntimeError(
+                                "AvatarContextMenuTarget Player must be in the game".into(),
+                            ));
+                        }
+                        with_starter_gui_state(lua, ctx, |state| {
+                            if state.avatar_context_menu_enabled || state.avatar_context_menu_target.is_some() {
+                                state.avatar_context_menu_target = Some(player);
+                            }
+                        });
+                    }
+                },
+                // The legacy chat cores. CoreScripts' ChatSelector registers all three
+                // on every client and NewChat forwards them to a legacy Lua chat
+                // window once one has connected (SetCore "CoreGuiChatConnections");
+                // until then a write of any value is only kept for that window
+                // (0.751 CoreScripts: Modules/ChatSelector.lua, Modules/NewChat.lua).
+                "ChatWindowPosition" | "ChatWindowSize" | "ChatBarDisabled" => {}
+                // CoreScripts/NotificationScript2 keeps a boolean and ignores any other value
+                // without an error (June and December 2026 copies).
                 "PointsNotificationsActive" => {
-                    let Value::Boolean(active) = value else {
-                        return Err(mlua::Error::RuntimeError(
-                            "SetCore PointsNotificationsActive expects a boolean".into(),
-                        ));
-                    };
-                    with_starter_gui_state(lua, ctx, |state| {
-                        state.points_notifications_active = *active
-                    });
+                    if let Value::Boolean(active) = value {
+                        with_starter_gui_state(lua, ctx, |state| {
+                            state.points_notifications_active = *active
+                        });
+                    }
                 }
                 "BadgesNotificationsActive" => {
-                    let Value::Boolean(active) = value else {
-                        return Err(mlua::Error::RuntimeError(
-                            "SetCore BadgesNotificationsActive expects a boolean".into(),
-                        ));
-                    };
-                    with_starter_gui_state(lua, ctx, |state| {
-                        state.badges_notifications_active = *active
-                    });
+                    if let Value::Boolean(active) = value {
+                        with_starter_gui_state(lua, ctx, |state| {
+                            state.badges_notifications_active = *active
+                        });
+                    }
                 }
                 "ResetButtonCallback" => match value {
                     Value::Boolean(enabled) => {
@@ -3802,18 +3838,39 @@ fn starter_gui_method(
                         }
                     }
                 }
-                "ChatMakeSystemMessage" => {
-                    let Value::Table(table) = value else {
-                        return Err(mlua::Error::RuntimeError(
-                            "SetCore ChatMakeSystemMessage expects a table".into(),
-                        ));
-                    };
-                    validate_bounded_table_string(
-                        table,
-                        "Text",
-                        MAX_NOTIFICATION_TEXT_BYTES,
-                        true,
-                    )?;
+                // CoreScripts check nothing here: ChatSelector's handler queues whatever it
+                // is given and NewChat's hands it to a legacy chat window's BindableEvent
+                // once one has connected (`DoConnectSetCore("ChatMakeSystemMessage")`). The
+                // chat window, a game script, is what reads Text, Color, Font, TextSize.
+                "ChatMakeSystemMessage" => {}
+                // CoreScripts register this for the legacy chat: its ChatScript hands over
+                // the BindableEvents and BindableFunctions that tie the chat window to the
+                // top bar, retries ten times, then raises "Error calling SetCore
+                // CoreGuiChatConnections". The two checks and their messages are the
+                // CoreScript's own (read from the real client's CoreScripts).
+                "CoreGuiChatConnections" => {
+                    if let Value::Table(container) = value {
+                        if !matches!(container.get::<Value>("ChatWindow")?, Value::Table(_)) {
+                            return Err(mlua::Error::RuntimeError(
+                                "Table 'ChatWindow' must be provided!".into(),
+                            ));
+                        }
+                        let set_core = container.get::<Value>("SetCore")?;
+                        let get_core = container.get::<Value>("GetCore")?;
+                        match (&set_core, &get_core) {
+                            (Value::Table(_), Value::Table(_)) | (Value::Nil, Value::Nil) => {}
+                            _ => {
+                                return Err(mlua::Error::RuntimeError(
+                                    "Both 'SetCore' and 'GetCore' must be tables if provided!"
+                                        .into(),
+                                ))
+                            }
+                        }
+                        lua.set_named_registry_value(
+                            "rove.setcore.CoreGuiChatConnections",
+                            container.clone(),
+                        )?;
+                    }
                 }
                 "VRLaserPointerMode" => {
                     let mode = match value {
@@ -3864,19 +3921,34 @@ fn starter_gui_method(
                     ctx,
                     |state| state.dev_console_visible,
                 ))),
-                "ChatActive" => out.push_back(Value::Boolean(with_starter_gui_state(
-                    lua,
-                    ctx,
-                    |state| state.chat_active,
-                ))),
+                "ChatActive" => {
+                    let active = with_starter_gui_state(lua, ctx, |state| match &state.chat_active {
+                        ChatActive::Bool(active) => Ok(Value::Boolean(*active)),
+                        ChatActive::Value(key) => lua.registry_value::<Value>(key),
+                    })?;
+                    out.push_back(active);
+                }
                 "AvatarContextMenuEnabled" => out.push_back(Value::Boolean(
                     with_starter_gui_state(lua, ctx, |state| state.avatar_context_menu_enabled),
                 )),
-                "ChatBarDisabled" => out.push_back(Value::Boolean(with_starter_gui_state(
-                    lua,
-                    ctx,
-                    |state| state.chat_bar_disabled,
-                ))),
+                // The selected Player while the avatar context menu is open, else nil.
+                "AvatarContextMenuTarget" => {
+                    let target = with_starter_gui_state(lua, ctx, |state| {
+                        state.avatar_context_menu_target.clone()
+                    });
+                    let known = target.filter(|id| ctx.borrow().nodes.contains_key(id));
+                    out.push_back(match known {
+                        Some(id) => world::instance(lua, ctx, &id)?,
+                        None => Value::Nil,
+                    });
+                }
+                // The legacy chat cores (see SetCore): registered on every client, and
+                // nil while no legacy chat window has connected to answer them.
+                "ChatWindowPosition" | "ChatWindowSize" | "ChatBarDisabled" => {
+                    out.push_back(Value::Nil)
+                }
+                // ChatSelector: "Retained for legacy reasons", always true.
+                "UseNewLuaChat" => out.push_back(Value::Boolean(true)),
                 "PointsNotificationsActive" => out.push_back(Value::Boolean(
                     with_starter_gui_state(lua, ctx, |state| state.points_notifications_active),
                 )),
@@ -6710,7 +6782,10 @@ fn game_settings(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> mlua::
 /// The Roblox client version this session presents: the snapshot's own when it
 /// records one, else the version used for the join (or the built-in fallback
 /// offline). Never blocks on the network.
-fn roblox_version(ctx: &WorldRef) -> String {
+/// The client build Rove reports. version(), RunService:GetRobloxVersion and
+/// RunService.ClientGitHash all read it, so they always name the same build, and
+/// it never touches the network: a real client answers these at once.
+pub(super) fn roblox_version(ctx: &WorldRef) -> String {
     ctx.borrow()
         .snapshot
         .get("runtime_version")
@@ -10202,14 +10277,20 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     world::register_getter(ctx, "IsPlaying", sound_fallback_is_playing_getter);
     world::register_getter(ctx, "IsPaused", sound_fallback_is_paused_getter);
     super::material_service::install(ctx);
-    let runtime_version = lua.create_function(|_, args: MultiValue| {
+    // Roblox's version() is the client build, the one RunService:GetRobloxVersion
+    // reports. A weak reference: the world must not outlive its sessions through
+    // a global function.
+    let version_world = Rc::downgrade(ctx);
+    let runtime_version = lua.create_function(move |_, args: MultiValue| {
         if !args.is_empty() {
             return Err(mlua::Error::RuntimeError(
                 "version takes no arguments".into(),
             ));
         }
-        // Roblox's version() is the client build ("0.751.0.7511587").
-        Ok(crate::client_version::current_version())
+        Ok(version_world
+            .upgrade()
+            .map(|world| roblox_version(&world))
+            .unwrap_or_else(crate::client_version::known_version))
     })?;
     lua.globals().set("version", runtime_version.clone())?;
     lua.globals().set("Version", runtime_version)?;

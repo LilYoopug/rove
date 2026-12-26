@@ -204,7 +204,9 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     globals.set("checkclosure", is_executor_closure.clone())?;
     globals.set("isourclosure", is_executor_closure)?;
 
-    let get_upvalue = lua.create_function(|lua, (function, index): (Function, i32)| {
+    let get_upvalue = lua.create_function(|lua, (target, index): (Value, i32)| {
+        // A function or a live stack level, like getupvalues and setupvalue.
+        let function = resolve_function_or_level(lua, target)?;
         // An engine (C) function's upvalues are Rove's own callback state, not
         // script values: never hand them out (or let them be replaced, which
         // crashes the next call), like debug.getupvalue.
@@ -347,6 +349,11 @@ pub(super) fn wrap_builtin(lua: &Lua, function: mlua::Function, name: &str) -> m
 /// wrap_builtin, with the Luau function's frame hidden from debug levels.
 pub(super) fn wrap_builtin_hidden(lua: &Lua, function: mlua::Function, name: &str) -> mlua::Result<mlua::Function> {
     vm_closures::wrap_builtin_hidden(lua, function, name)
+}
+
+/// See `vm_closures::set_thread_ended`.
+pub(super) fn set_thread_ended_hook(hook: unsafe extern "C" fn(*mut mlua::ffi::lua_State, std::ffi::c_int)) {
+    vm_closures::set_thread_ended(hook)
 }
 
 #[derive(Clone, Copy)]

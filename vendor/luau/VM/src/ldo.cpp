@@ -14,9 +14,16 @@
 #include <stdlib.h>
 #else
 #include <stdexcept>
+#include <mutex>
+#include <shared_mutex>
+#include <unordered_set>
 #endif
 
 #include <string.h>
+#include <stdint.h>
+#if defined(_MSC_VER) && !defined(__clang__)
+#include <intrin.h> // Rove: _AddressOfReturnAddress, for the native stack guard
+#endif
 
 LUAU_FASTFLAG(LuauFastpcall)
 LUAU_FASTFLAGVARIABLE(LuauPcallErrorContinuationReentry)
@@ -30,6 +37,14 @@ LUAU_FASTFLAGVARIABLE(LuauIsYieldableSimplify)
 ** Error-recovery functions
 ** =======================================================
 */
+
+// Rove: the one-shot "hide the next frame" mark (rove_hide_next_frame, below).
+// A wrapper sets it right before it calls the wrapped function; when that
+// call raises before its frame exists ("C stack overflow" from
+// luaD_checkCstack), the mark must go with it, or the next frame a C-API
+// call creates (a table.sort comparator, a coroutine body) is hidden from
+// debug.info and getfenv once.
+extern thread_local unsigned rove_stack_hide_pending;
 
 #if LUA_USE_LONGJMP
 struct lua_jmpbuf
@@ -64,6 +79,8 @@ int luaD_rawrunprotected(lua_State* L, Pfunc f, void* ud)
 
 l_noret luaD_throw(lua_State* L, int errcode)
 {
+    rove_stack_hide_pending = 0; // Rove: the frame it was set for will not be created
+
     if (lua_jmpbuf* jb = L->global->errorjmp)
     {
         jb->status = errcode;
@@ -162,6 +179,7 @@ int luaD_rawrunprotected(lua_State* L, Pfunc f, void* ud)
 
 l_noret luaD_throw(lua_State* L, int errcode)
 {
+    rove_stack_hide_pending = 0; // Rove: the frame it was set for will not be created
     throw lua_exception(L, errcode);
 }
 #endif
@@ -272,9 +290,10 @@ void rove_ci_slack_check(lua_State* L)
 // script's behalf don't cost the script extra call-stack depth.
 extern "C" void rove_mark_host_frame(lua_State* L)
 {
-    // Only near the call-stack limit does the mark matter; leaving ordinary
-    // frames untouched keeps everyday execution exactly as before.
-    if (L->ci != L->base_ci && cast_int(L->ci - L->base_ci) > LUAI_MAXCALLS - 64)
+    // Only near the call-stack limit (or the C-call limit, see
+    // luaD_checkCstack) does the mark matter; leaving ordinary frames
+    // untouched keeps everyday execution exactly as before.
+    if (L->ci != L->base_ci && (cast_int(L->ci - L->base_ci) > LUAI_MAXCALLS - 64 || L->nCcalls >= LUAI_MAXCCALLS - 16))
         L->ci->flags |= ROVE_CALLINFO_HOST;
 }
 
@@ -291,9 +310,22 @@ extern "C" void rove_hide_next_frame(lua_State* L)
     rove_stack_hide_pending = ROVE_CALLINFO_STACKHIDDEN;
 }
 
+// The frames mlua's protected helper calls run in (the C function lua_pcall
+// is about to call): thread and frame index, innermost last.
+static const int ROVE_HOST_PROTECTED_MAX = 32;
+static thread_local struct
+{
+    lua_State* L;
+    int frame;
+} rove_host_protected[ROVE_HOST_PROTECTED_MAX];
+
 extern "C" void rove_host_call_enter(lua_State* L)
 {
-    (void)L;
+    if (rove_host_call_depth >= 0 && rove_host_call_depth < ROVE_HOST_PROTECTED_MAX)
+    {
+        rove_host_protected[rove_host_call_depth].L = L;
+        rove_host_protected[rove_host_call_depth].frame = cast_int(L->ci - L->base_ci) + 1;
+    }
     rove_host_call_depth++;
 }
 
@@ -356,6 +388,243 @@ extern "C" void rove_mark_preempted(lua_State* L)
     L->rovecalls |= ROVE_THREAD_PREEMPTED;
 }
 
+// Rove: Roblox's built-ins are leaf native functions: calling one costs a
+// script no C-call depth, so it works at the very edge of LUAI_MAXCCALLS
+// (checked on a server: 199 nested coroutine.wrap calls deep, GetService,
+// Instance.new, obj:Method(), task.spawn ... still run; Luraph calls
+// GetService there on purpose). Rove's host functions nest calls of their own
+// (mlua's protected helpers, its Luau __index helpers, a method looked up
+// through __index where Roblox has a native __namecall). Those calls don't
+// raise "C stack overflow" at the limit; the hard limit above it still ends
+// runaway recursion. Calls a script makes itself (metamethods, pcall,
+// string.gsub callbacks ...) are counted as before.
+thread_local const Instruction* rove_namecall_lookup_pc = nullptr; // set by LOP_NAMECALL (lvmexecute.cpp)
+// A global variable read (GETGLOBAL, the first step of GETIMPORT) in progress,
+// and the function luaD_call is about to call: on Roblox a script's globals
+// are plain table entries, where Rove's environments answer some names from a
+// native __index (a script's own __index function is Luau and still counts).
+thread_local const Instruction* rove_global_lookup_pc = nullptr;
+// Set by luaD_call's entry points right before luaD_checkCstack, which takes
+// it: a stack slot, so it is never left set past that one check.
+static thread_local const TValue* rove_cstack_callee = nullptr;
+
+static bool rove_host_chunk(TString* source)
+{
+    if (!source)
+        return false;
+    const char* s = getstr(source);
+    // "=[C]" is what the host names its Luau glue (compat members, signals,
+    // host I/O ...; see rove_host_source in ldebug.cpp), "=__mlua_" mlua's
+    // own member helpers.
+    if (strncmp(s, "=__mlua_", 8) == 0 || strncmp(s, "=rove-", 6) == 0 || strcmp(s, "=[C]") == 0)
+        return true;
+    // Luau the host loads without a name is called after its Rust source line.
+    return s[0] == '@' && strstr(s, ".rs:") != nullptr;
+}
+
+// Whether obj:Method() on this value finds its method for free: the host's
+// __index (a C function or one of its Luau helpers) stands in for the native
+// __namecall Roblox gives Instances and the math datatypes. Signals,
+// connections and enums have none there either (checked on a server:
+// signal:Connect(f) and Enum.KeyCode:GetEnumItems() cost a C-call level):
+// rove_counted_namecall is true for those.
+bool rove_counted_namecall(lua_State* L, const TValue* obj)
+{
+    if (!ttisuserdata(obj))
+        return false;
+    const char* type = luaT_objtypename(L, obj);
+    static const char* const counted[] = {"RBXScriptSignal", "RBXScriptConnection", "EnumItem", "Enum", "Enums"};
+    for (const char* name : counted)
+        if (strcmp(type, name) == 0)
+            return true;
+    return false;
+}
+
+bool rove_host_namecall(lua_State* L, const TValue* obj)
+{
+    const TValue* tm = luaT_gettmbyobj(L, obj, TM_INDEX);
+    if (!ttisfunction(tm))
+        return false;
+    Closure* cl = clvalue(tm);
+    if (!cl->isC && !rove_host_chunk(cl->l.p->source))
+        return false;
+    return !rove_counted_namecall(L, obj);
+}
+
+static bool rove_cstack_host(lua_State* L, const TValue* callee)
+{
+    CallInfo* ci = L->ci;
+    if (!ttisfunction(ci->func))
+        return false;
+    Closure* cl = clvalue(ci->func);
+    if (!cl->isC)
+    {
+        if (rove_host_chunk(cl->l.p->source))
+            return true;
+        if (rove_namecall_lookup_pc != nullptr && ci->savedpc == rove_namecall_lookup_pc)
+            return true;
+        return rove_global_lookup_pc != nullptr && ci->savedpc == rove_global_lookup_pc && callee && ttisfunction(callee) &&
+               clvalue(callee)->isC;
+    }
+    if (ci->flags & ROVE_CALLINFO_HOST)
+        return true;
+    // A library function (pcall, error ...) one of the host's Luau helpers called.
+    if (ci > L->base_ci && ttisfunction((ci - 1)->func) && !clvalue((ci - 1)->func)->isC &&
+        rove_host_chunk(clvalue((ci - 1)->func)->l.p->source))
+        return true;
+    const int depth = rove_host_call_depth;
+    if (depth > 0 && depth <= ROVE_HOST_PROTECTED_MAX)
+    {
+        const auto& top = rove_host_protected[depth - 1];
+        return top.L == L && top.frame == cast_int(ci - L->base_ci);
+    }
+    return false;
+}
+
+// Rove: see ldo.h. The set is per process (C function addresses are): it is
+// written a few hundred times in a process's life and read only by heap
+// snapshots and by stack inspection that asks for a frame's function.
+static std::shared_mutex& rove_hidden_lock()
+{
+    static std::shared_mutex lock;
+    return lock;
+}
+
+static std::unordered_set<lua_CFunction>& rove_hidden_functions()
+{
+    static std::unordered_set<lua_CFunction> functions;
+    return functions;
+}
+
+extern "C" int rove_cfunction_hidden(lua_CFunction f)
+{
+    std::shared_lock<std::shared_mutex> guard(rove_hidden_lock());
+    return rove_hidden_functions().count(f) != 0;
+}
+
+extern "C" void rove_hide_cfunction(lua_CFunction f)
+{
+    if (rove_cfunction_hidden(f))
+        return;
+    std::unique_lock<std::shared_mutex> guard(rove_hidden_lock());
+    rove_hidden_functions().insert(f);
+}
+
+static int rove_hidden_standin(lua_State* L)
+{
+    (void)L;
+    return 0;
+}
+
+Closure* rove_scriptvisible_closure(lua_State* L, Closure* cl)
+{
+    if (!cl->isC || !rove_cfunction_hidden(cl->c.f))
+        return cl;
+    // Like the closure it stands for it is an unnamed C function, so a script
+    // walking the stack sees what it saw before; calling it does nothing.
+    Closure* standin = luaF_newCclosure(L, 0, L->gt);
+    standin->c.f = rove_hidden_standin;
+    standin->c.cont = NULL;
+    standin->c.debugname = NULL;
+    return standin;
+}
+
+extern "C" int rove_keep_host_thread(lua_State* L, lua_State* thread)
+{
+    global_State* g = L->global;
+    if (g->roveHostThread || thread->global != g)
+        return 0;
+    // The collector marks it with the roots and again in its atomic step, so
+    // setting it in the middle of a cycle needs no barrier.
+    g->roveHostThread = thread;
+    return 1;
+}
+
+extern "C" lua_State* rove_host_thread(lua_State* L)
+{
+    return L->global->roveHostThread;
+}
+
+// Rove: the native stack. Luau bounds how deep the native stack gets with the
+// C-call count alone, which lua_resume carries from the resuming thread.
+// Rove's task scheduler starts a resumed thread on a fresh count, also when a
+// script resumes it synchronously (task.spawn, an event it fires, require), and
+// its host functions stand in for leaf natives at the C-call limit, so the
+// count does not bound the native stack. Every native entry into the VM also
+// reads the real stack and fails with "C stack overflow", like the C-call
+// limit, when too little is left below it: a resume (which can start a fresh
+// count) when less than a reserve is left (256 KB, a quarter of a smaller
+// stack but never under 128 KB), a call from C only past half of it, so the
+// error handling and host code that run after a refused resume can still call
+// into the VM. The scheduler's own accounting of the levels held below a
+// resume (rove_resume_scheduled in vm_closures.cpp) usually ends such a
+// recursion first.
+extern "C" int rove_thread_stack_bounds(uintptr_t* low, uintptr_t* high); // native_stack.cpp
+
+#define ROVE_CSTACK_RESERVE (256 * 1024)
+// The least reserve, on a small stack: the bottom of a stack's range is not
+// all usable (on every thread Rust starts, Windows keeps 20 KB there and a
+// guard page for the stack overflow handler), and the error a refused call
+// throws is dispatched below the call.
+#define ROVE_CSTACK_RESERVE_MIN (128 * 1024)
+
+// The lowest stack addresses a resume and a call may start at on this thread:
+// UINTPTR_MAX until the thread's stack has been read, 0 when it cannot be.
+static thread_local uintptr_t rove_cstack_resume_floor = UINTPTR_MAX;
+static thread_local uintptr_t rove_cstack_call_floor = UINTPTR_MAX;
+static thread_local uintptr_t rove_cstack_low = 0;
+
+#if defined(_MSC_VER) && !defined(__clang__)
+#define ROVE_STACK_ADDRESS() uintptr_t(_AddressOfReturnAddress())
+#else
+#define ROVE_STACK_ADDRESS() uintptr_t(__builtin_frame_address(0))
+#endif
+
+static LUAU_NOINLINE bool rove_cstack_exhausted_slow(uintptr_t sp, bool resume)
+{
+    if (rove_cstack_resume_floor == UINTPTR_MAX)
+    {
+        uintptr_t low = 0, high = 0;
+        if (rove_thread_stack_bounds(&low, &high) && sp > low && sp <= high)
+        {
+            uintptr_t reserve = (high - low) / 4;
+            if (reserve < ROVE_CSTACK_RESERVE_MIN)
+                reserve = ROVE_CSTACK_RESERVE_MIN;
+            else if (reserve > ROVE_CSTACK_RESERVE)
+                reserve = ROVE_CSTACK_RESERVE;
+            rove_cstack_low = low;
+            rove_cstack_resume_floor = low + reserve;
+            rove_cstack_call_floor = low + reserve / 2;
+        }
+        else
+        {
+            rove_cstack_low = 0;
+            rove_cstack_resume_floor = 0;
+            rove_cstack_call_floor = 0;
+        }
+    }
+    // Below the floor of this thread's own stack (code running on a stack of
+    // its own elsewhere is not measured).
+    return sp < (resume ? rove_cstack_resume_floor : rove_cstack_call_floor) && sp >= rove_cstack_low;
+}
+
+static LUAU_FORCEINLINE bool rove_cstack_call_exhausted()
+{
+    const uintptr_t sp = ROVE_STACK_ADDRESS();
+    return LUAU_UNLIKELY(sp < rove_cstack_call_floor) && rove_cstack_exhausted_slow(sp, false);
+}
+
+static LUAU_FORCEINLINE bool rove_cstack_resume_exhausted()
+{
+    const uintptr_t sp = ROVE_STACK_ADDRESS();
+    return LUAU_UNLIKELY(sp < rove_cstack_resume_floor) && rove_cstack_exhausted_slow(sp, true);
+}
+
+static LUAU_NOINLINE void rove_cstack_overflow(lua_State* L)
+{
+    luaG_runerror(L, "C stack overflow");
+}
+
 CallInfo* luaD_growCI(lua_State* L)
 {
     // allow extra stack space to handle stack overflow in xpcall
@@ -382,8 +651,17 @@ void luaD_checkCstack(lua_State* L)
     // allow extra stack space to handle stack overflow in xpcall
     const int hardlimit = LUAI_MAXCCALLS + (LUAI_MAXCCALLS >> 3);
 
+    // Rove: the function about to be called, when luaD_call noted it for this
+    // check. Taken here on every path: the callers that note none (Luau
+    // metamethods, see lvmutils.cpp) must not find an earlier call's slot.
+    const TValue* callee = rove_cstack_callee;
+    rove_cstack_callee = nullptr;
+
     if (L->nCcalls == LUAI_MAXCCALLS)
-        luaG_runerror(L, "C stack overflow");
+    {
+        if (!rove_cstack_host(L, callee))
+            luaG_runerror(L, "C stack overflow");
+    }
     else if (L->nCcalls >= hardlimit)
         luaD_throw(L, LUA_ERRERR); // error while handling stack error
 }
@@ -426,7 +704,12 @@ static void performcall(lua_State* L, StkId func, int nresults, bool preparereen
 bool luaD_performcally(lua_State* L, StkId func, int nresults)
 {
     if (++L->nCcalls >= LUAI_MAXCCALLS)
+    {
+        rove_cstack_callee = func;
         luaD_checkCstack(L);
+    }
+    if (rove_cstack_call_exhausted())
+        rove_cstack_overflow(L);
 
     L->baseCcalls++; // Allow yielding across this C call
 
@@ -476,7 +759,12 @@ bool luaD_performcally(lua_State* L, StkId func, int nresults)
 void luaD_callint(lua_State* L, StkId func, int nresults, bool preparereentry)
 {
     if (++L->nCcalls >= LUAI_MAXCCALLS)
+    {
+        rove_cstack_callee = func;
         luaD_checkCstack(L);
+    }
+    if (rove_cstack_call_exhausted())
+        rove_cstack_overflow(L);
 
     // when called from a yieldable C function, maintain yieldable invariant (baseCcalls <= nCcalls)
     bool fromyieldableccall = false;
@@ -533,7 +821,12 @@ void luaD_call(lua_State* L, StkId func, int nresults)
 void luaD_callny(lua_State* L, StkId func, int nresults)
 {
     if (++L->nCcalls >= LUAI_MAXCCALLS)
+    {
+        rove_cstack_callee = func;
         luaD_checkCstack(L);
+    }
+    if (rove_cstack_call_exhausted())
+        rove_cstack_overflow(L);
 
     LUAU_ASSERT(L->nCcalls > L->baseCcalls);
 
@@ -912,7 +1205,7 @@ static int resume_start(lua_State* L, lua_State* from, int nargs)
         return resume_error(L, "cannot resume non-suspended coroutine", nargs);
 
     L->nCcalls = from ? from->nCcalls : 0;
-    if (L->nCcalls >= LUAI_MAXCCALLS)
+    if (L->nCcalls >= LUAI_MAXCCALLS || rove_cstack_resume_exhausted())
         return resume_error(L, "C stack overflow", nargs);
 
     L->baseCcalls = ++L->nCcalls;

@@ -349,6 +349,7 @@ pub(crate) fn step(
     super::styling::tick(ctx, elapsed);
     super::gui::momentum::tick(lua, ctx, elapsed)?;
     super::gui::layout_memory::pass(ctx, true);
+    super::gui::kept_layout_frame(ctx);
     let credit = enforced_interval(lua).map_or(0.0, |min_dt| {
         (admission.credit - min_dt).clamp(-cap_tolerance(min_dt), min_dt)
     });
@@ -482,33 +483,90 @@ pub(crate) fn step(
     world::refresh_derived_properties(lua)?;
     super::pathfinding::refresh(lua, ctx, elapsed)?;
     observe(lua, "derived_properties", stage);
+    // After the simulation a Roblox frame goes on in this order (its task
+    // scheduler documentation, "Scheduler priority"): the PostSimulation
+    // event; the threads that wait in the task library and are due ("resume
+    // delayed threads"); the Heartbeat event; and, after input, the render
+    // step. Each is a resumption point of its own ("Deferred engine events"):
+    // what its scripts defer, deferred event handlers included, runs before
+    // the next one begins. All four used to share one queue, in the order
+    // Heartbeat, render step, waiting threads, with everything they deferred
+    // at the very end: a listener queued by the camera's render-step update
+    // ran after a resumed thread had destroyed what the listener draws, and
+    // before the Destroying handler that disconnects it (Fluent's acrylic
+    // blur: 'Mesh is not a valid member of Part "Body"').
+    let tail = remaining.saturating_sub(simulation.execution_time.min(simulation_allowance));
+    let mut spent = Duration::ZERO;
+    // The Heartbeat job as Stats reports it: dispatching PostSimulation and
+    // Heartbeat, not the scripts they run.
+    let heartbeat = std::cell::Cell::new(0.0);
+    let dispatch = |events: &[&str]| {
+        let started = Instant::now();
+        let fired = fire(events);
+        heartbeat.set(heartbeat.get() + started.elapsed().as_secs_f64());
+        fired
+    };
+    // First the work queued before this point, with what it defers: the
+    // handlers of what was received before the frame (Deferred events, a
+    // WaitForChild it answered), network answers, executor jobs, what the
+    // physics step fired and what the earlier stages could not finish. A
+    // Roblox client applies what it receives before the frame's first
+    // resumption point (PreAnimation), so its handlers come before the
+    // PostSimulation event; with one queue they also did here, as the event's
+    // listeners were queued behind them. (Whether they run before or after
+    // the PreAnimation and PreSimulation listeners, as here, was not checked
+    // on a real client.)
     let stage = Instant::now();
-    let heartbeat_started = Instant::now();
-    fire(&["PostSimulation", "Heartbeat"])?;
-    let heartbeat = heartbeat_started.elapsed().as_secs_f64();
-    // Headless render work is dispatch of the render signals and bindings.
-    // Their queued script execution is charged to the scheduler below.
-    let render_started = Instant::now();
-    fire(&["PreRender", "RenderStepped"])?;
-    let bound = scheduler::frame_callback_batch(scheduler, || super::render_steps::replay(lua, elapsed))?;
-    note_pre_physics(&bound);
-    let render = render_started.elapsed().as_secs_f64();
+    let queued = scheduler::step_queued(lua, scheduler, Instant::now(), tail);
+    spent += queued.execution_time;
+    observe(lua, "queued_work", stage);
+    let stage = Instant::now();
+    let post_simulation =
+        scheduler::step_phase(lua, scheduler, tail.saturating_sub(spent), || dispatch(&["PostSimulation"]))?;
+    spent += post_simulation.execution_time;
+    observe(lua, "post_simulation", stage);
+    let stage = Instant::now();
+    // The task library's waiting threads that are due.
+    let mut result = scheduler::step_delayed(lua, scheduler, Instant::now(), tail.saturating_sub(spent));
+    spent += result.execution_time;
+    observe(lua, "ordinary_tasks", stage);
+    let stage = Instant::now();
+    let heartbeat_step = scheduler::step_phase(lua, scheduler, tail.saturating_sub(spent), || dispatch(&["Heartbeat"]))?;
+    spent += heartbeat_step.execution_time;
+    // Headless render work is dispatch of the render signals and bindings;
+    // the scripts they run are charged to the scheduler.
+    let render = std::cell::Cell::new(0.0);
+    let render_step = scheduler::step_phase(lua, scheduler, tail.saturating_sub(spent), || {
+        let started = Instant::now();
+        fire(&["PreRender", "RenderStepped"])?;
+        let bound = scheduler::frame_callback_batch(scheduler, || super::render_steps::replay(lua, elapsed))?;
+        note_pre_physics(&bound);
+        render.set(started.elapsed().as_secs_f64());
+        Ok(())
+    })?;
+    spent += render_step.execution_time;
     observe(lua, "post_signals", stage);
     let stage = Instant::now();
-    let mut result = scheduler::step(
-        lua,
-        scheduler,
-        Instant::now(),
-        remaining.saturating_sub(simulation.execution_time.min(simulation_allowance)),
-    );
-    observe(lua, "ordinary_tasks", stage);
-    for phase in [animation, simulation] {
+    // The threads that wait in the legacy wait(), spawn() and delay() have a
+    // resumption point of their own, after the render step and before the
+    // next frame's PreAnimation ("Deferred engine events"): they close the
+    // frame, where they resumed when every sleeper woke at its end, behind
+    // the work that was queued before the frame (what was received).
+    let legacy = scheduler::step_legacy_waits(lua, scheduler, Instant::now(), tail.saturating_sub(spent));
+    observe(lua, "legacy_waits", stage);
+    let (heartbeat, render) = (heartbeat.get(), render.get());
+    for phase in [animation, simulation, queued, post_simulation, heartbeat_step, render_step, legacy] {
         result.execution_time += phase.execution_time;
         result.resumed += phase.resumed;
         result.completed += phase.completed;
         result.preempted += phase.preempted;
         result.errors.extend(phase.errors);
     }
+    // The queues as the whole frame leaves them, not as the middle step did.
+    let queues = scheduler::snapshot(scheduler);
+    result.ready = queues.ready;
+    result.sleeping = queues.sleeping;
+    result.waiting = queues.waiting;
     let stats = FrameStats {
         sequence: 0,
         world_uid: ctx.borrow().uid,
@@ -1069,5 +1127,258 @@ mod tests {
         )
         .unwrap();
         lua.load("assert(frames == 2)").exec().unwrap();
+    }
+
+    /// A world whose Workspace has `Enum.SignalBehavior` `behavior`
+    /// (1: Immediate, 2: Deferred).
+    fn frame_runtime(behavior: i64) -> (Lua, world::WorldRef, scheduler::SchedulerRef) {
+        let lua = Lua::new();
+        let scheduler = Rc::new(RefCell::new(scheduler::Scheduler::new()));
+        scheduler::install(&lua, &scheduler).unwrap();
+        let ctx = Rc::new(RefCell::new(world::World::from_snapshot(&serde_json::json!({
+            "version":1,"sequence":0,"services":{"RunService":"run","Workspace":"ws"},"nodes":[
+                {"id":"game","class_name":"DataModel","name":"game"},
+                {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game",
+                 "properties":{"SignalBehavior":{"$enum":{"type":"SignalBehavior","value":behavior}}}},
+                {"id":"run","class_name":"RunService","name":"RunService","parent":"game"}
+            ]
+        }), None).unwrap()));
+        super::super::install_bindings(&lua, &ctx).unwrap();
+        (lua, ctx, scheduler)
+    }
+
+    fn frame_order(lua: &Lua) -> Vec<String> {
+        lua.load("return order").eval::<Vec<String>>().unwrap()
+    }
+
+    #[test]
+    fn a_frame_goes_on_after_the_simulation_in_roblox_order() {
+        // Roblox's task scheduler documentation ("Scheduler priority"): the
+        // PostSimulation event, the delayed threads that are due, the
+        // Heartbeat event, and after input the render step. Rove ran
+        // Heartbeat and the render step before the delayed threads.
+        for behavior in [1, 2] {
+            let (lua, ctx, scheduler) = frame_runtime(behavior);
+            lua.load(r#"
+                local run = game:GetService("RunService")
+                order = {}
+                local function note(name) return function() table.insert(order, name) end end
+                run.RenderStepped:Connect(note("render"))
+                run.Heartbeat:Connect(note("heartbeat"))
+                run.PostSimulation:Connect(note("post"))
+                run.Stepped:Connect(note("stepped"))
+                run:BindToRenderStep("bound", Enum.RenderPriority.Camera.Value, note("bound"))
+                task.delay(0, note("delayed"))
+                task.spawn(function() task.wait() table.insert(order, "waited") end)
+            "#).exec().unwrap();
+            let report = step(&lua, &ctx, &scheduler, Instant::now(), 1. / 60., Duration::from_millis(100)).unwrap();
+            assert!(report.errors.is_empty(), "{report:?}");
+            let order = frame_order(&lua);
+            assert_eq!(order[..5], ["stepped", "post", "delayed", "waited", "heartbeat"], "{order:?}");
+            // (Which of a RenderStepped listener and a bound render step runs
+            // first is not checked here.)
+            assert_eq!(order.len(), 7, "{order:?}");
+            assert!(order[5..].contains(&"render".to_owned()) && order[5..].contains(&"bound".to_owned()), "{order:?}");
+            assert_eq!((report.ready, report.sleeping), (0, 0));
+        }
+    }
+
+    #[test]
+    fn what_one_stage_of_a_frame_defers_runs_before_the_next_stage() {
+        // Each stage is a resumption point of its own (Roblox's "Deferred
+        // engine events"): a deferred thread and a deferred event handler run
+        // at the end of the stage that queued them. With one queue for the
+        // whole frame they all ran after the last stage.
+        let (lua, ctx, scheduler) = frame_runtime(2);
+        lua.load(r#"
+            local run = game:GetService("RunService")
+            order = {}
+            local changed = Instance.new("BindableEvent")
+            changed.Event:Connect(function(name) table.insert(order, name .. " event") end)
+            local function stage(name)
+                return function()
+                    table.insert(order, name)
+                    task.defer(function() table.insert(order, name .. " defer") end)
+                    changed:Fire(name)
+                end
+            end
+            run.PostSimulation:Connect(stage("post"))
+            task.delay(0, stage("delayed"))
+            run.Heartbeat:Connect(stage("heartbeat"))
+            run:BindToRenderStep("bound", Enum.RenderPriority.Camera.Value, stage("bound"))
+        "#).exec().unwrap();
+        let report = step(&lua, &ctx, &scheduler, Instant::now(), 1. / 60., Duration::from_millis(100)).unwrap();
+        assert!(report.errors.is_empty(), "{report:?}");
+        assert_eq!(frame_order(&lua).join(" | "), [
+            "post", "post defer", "post event",
+            "delayed", "delayed defer", "delayed event",
+            "heartbeat", "heartbeat defer", "heartbeat event",
+            "bound", "bound defer", "bound event",
+        ].join(" | "));
+    }
+
+    #[test]
+    fn a_render_step_listener_never_runs_for_an_object_a_resumed_thread_destroyed() {
+        // Fluent's acrylic blur: a listener on the camera redraws a Part's
+        // Mesh, and the Part's Destroying handler disconnects the listener.
+        // The player scripts move the camera in every render step; the
+        // library destroys the Part from a thread that waited. The listener
+        // the render step queued ran after that thread, before the deferred
+        // Destroying handler: 'Mesh is not a valid member of Part "Body"'.
+        let (lua, ctx, scheduler) = frame_runtime(2);
+        lua.load(r#"
+            local run = game:GetService("RunService")
+            local camera = Instance.new("NumberValue")
+            local body = Instance.new("Folder")
+            body.Name = "Body"
+            local mesh = Instance.new("Folder")
+            mesh.Name = "Mesh"
+            mesh.Parent = body
+            body.Parent = workspace
+            drawn, failed = 0, 0
+            local connection = camera:GetPropertyChangedSignal("Value"):Connect(function()
+                if pcall(function() return body.Mesh end) then drawn += 1 else failed += 1 end
+            end)
+            body.Destroying:Connect(function() connection:Disconnect() end)
+            run:BindToRenderStep("camera", Enum.RenderPriority.Camera.Value, function() camera.Value += 1 end)
+            task.spawn(function()
+                task.wait()
+                task.wait()
+                body:Destroy()
+            end)
+        "#).exec().unwrap();
+        for _ in 0..5 {
+            let report = step(&lua, &ctx, &scheduler, Instant::now(), 1. / 60., Duration::from_millis(100)).unwrap();
+            assert!(report.errors.is_empty(), "{report:?}");
+        }
+        let (drawn, failed): (i64, i64) = lua.load("return drawn, failed").eval().unwrap();
+        assert_eq!(failed, 0, "a listener ran for the destroyed object");
+        assert!(drawn >= 1, "the listener never ran while the object was there");
+    }
+
+    #[test]
+    fn a_call_destroy_left_pending_runs_in_its_stage_and_one_disconnect_left_pending_never_does() {
+        // Roblox ("Deferred engine events"): Disconnect() drops the handler
+        // calls still pending, the same as for immediate events; Destroy()
+        // disconnects at once but still runs the pending ones. Both run where
+        // their stage ends: here the delayed threads, before the Heartbeat.
+        let (lua, ctx, scheduler) = frame_runtime(2);
+        lua.load(r#"
+            local run = game:GetService("RunService")
+            order = {}
+            local destroyed = Instance.new("BindableEvent")
+            local disconnected = Instance.new("BindableEvent")
+            destroyed.Event:Connect(function(value) table.insert(order, "pending at Destroy: " .. value) end)
+            local connection = disconnected.Event:Connect(function() table.insert(order, "pending at Disconnect") end)
+            run.Heartbeat:Connect(function() table.insert(order, "heartbeat") end)
+            task.delay(0, function()
+                destroyed:Fire("ran")
+                disconnected:Fire()
+                connection:Disconnect()
+                destroyed:Destroy()
+                table.insert(order, "delayed")
+            end)
+        "#).exec().unwrap();
+        let report = step(&lua, &ctx, &scheduler, Instant::now(), 1. / 60., Duration::from_millis(100)).unwrap();
+        assert!(report.errors.is_empty(), "{report:?}");
+        assert_eq!(frame_order(&lua).join(" | "), "delayed | pending at Destroy: ran | heartbeat");
+    }
+
+    #[test]
+    fn legacy_waits_resume_after_the_render_step_and_the_task_librarys_after_post_simulation() {
+        // Roblox's resumption points ("Deferred engine events"): legacy
+        // waiting scripts (wait, spawn, delay) come after the render step and
+        // before the next PreAnimation; the task library's waiting scripts
+        // come after PostSimulation, before Heartbeat.
+        let (lua, ctx, scheduler) = frame_runtime(2);
+        lua.load(r#"
+            local run = game:GetService("RunService")
+            order = {}
+            local function note(name) return function() table.insert(order, name) end end
+            run.PreAnimation:Connect(note("preanimation"))
+            run.Stepped:Connect(note("stepped"))
+            run.PostSimulation:Connect(note("post"))
+            run.Heartbeat:Connect(note("heartbeat"))
+            run.RenderStepped:Connect(note("render"))
+            spawn(note("legacy spawn"))
+            delay(0, note("legacy delay"))
+            task.spawn(function()
+                wait()
+                table.insert(order, "legacy wait")
+                task.defer(note("legacy defer"))
+            end)
+            -- A legacy wait inside a coroutine the script resumed itself.
+            coroutine.wrap(function() wait() table.insert(order, "legacy wait in a coroutine") end)()
+            task.delay(0.03, note("delayed"))
+            task.spawn(function() task.wait(0.03) table.insert(order, "waited") end)
+        "#).exec().unwrap();
+        // The legacy functions wait two 60 Hz frames at least.
+        std::thread::sleep(Duration::from_millis(45));
+        let report = step(&lua, &ctx, &scheduler, Instant::now(), 1. / 60., Duration::from_millis(100)).unwrap();
+        assert!(report.errors.is_empty(), "{report:?}");
+        assert_eq!(frame_order(&lua).join(" | "), [
+            "preanimation", "stepped", "post", "delayed", "waited", "heartbeat", "render",
+            "legacy spawn", "legacy delay", "legacy wait", "legacy wait in a coroutine", "legacy defer",
+        ].join(" | "));
+        assert_eq!((report.ready, report.sleeping), (0, 0));
+        // The next frame begins with PreAnimation.
+        lua.load("order = {}").exec().unwrap();
+        step(&lua, &ctx, &scheduler, Instant::now(), 1. / 60., Duration::from_millis(100)).unwrap();
+        assert_eq!(frame_order(&lua)[0], "preanimation");
+    }
+
+    #[test]
+    fn what_was_queued_before_the_frame_runs_ahead_of_the_post_simulation_event() {
+        // A Roblox client applies what it received before the frame's first
+        // resumption point (replication receive, then PreAnimation), so the
+        // handlers of a received change, a WaitForChild that change answers
+        // and what they defer all run before the PostSimulation event. Once
+        // the frame had stages they ran after its listeners, with the
+        // delayed threads.
+        let (lua, ctx, scheduler) = frame_runtime(2);
+        lua.load(r#"
+            local run = game:GetService("RunService")
+            order = {}
+            run.PostSimulation:Connect(function() table.insert(order, "post") end)
+            task.delay(0, function() table.insert(order, "delayed") end)
+            local folder = Instance.new("Folder")
+            folder.Parent = workspace
+            task.spawn(function()
+                folder:WaitForChild("Arrived")
+                table.insert(order, "arrived")
+            end)
+            local received = Instance.new("BindableEvent")
+            received.Event:Connect(function()
+                table.insert(order, "handler")
+                task.defer(function() table.insert(order, "handler defer") end)
+            end)
+            received:Fire()
+            local child = Instance.new("Folder")
+            child.Name = "Arrived"
+            child.Parent = folder
+        "#).exec().unwrap();
+        let report = step(&lua, &ctx, &scheduler, Instant::now(), 1. / 60., Duration::from_millis(100)).unwrap();
+        assert!(report.errors.is_empty(), "{report:?}");
+        assert_eq!(frame_order(&lua).join(" | "), "handler | handler defer | arrived | post | delayed");
+    }
+
+    #[test]
+    fn a_legacy_wait_resumes_after_the_handlers_of_what_was_queued_before_the_frame() {
+        // A thread resumed from wait() runs after the work that was queued
+        // before the frame (the handlers of a received packet are), as it
+        // did when every sleeper woke at the frame's end: ahead of them it
+        // would see what the packet changed before the scripts that keep
+        // track of it did. (Where a real client puts its legacy resumption
+        // relative to replication receive was not checked.)
+        let (lua, ctx, scheduler) = frame_runtime(2);
+        lua.load(r#"
+            order = {}
+            task.spawn(function() wait() table.insert(order, "legacy wait") end)
+        "#).exec().unwrap();
+        std::thread::sleep(Duration::from_millis(45));
+        lua.load("task.defer(function() table.insert(order, 'queued before the frame') end)").exec().unwrap();
+        let report = step(&lua, &ctx, &scheduler, Instant::now(), 1. / 60., Duration::from_millis(100)).unwrap();
+        assert!(report.errors.is_empty(), "{report:?}");
+        assert_eq!(frame_order(&lua).join(" | "), "queued before the frame | legacy wait");
     }
 }

@@ -145,7 +145,17 @@ fn decode(bytes: &[u8]) -> Result<Json, &'static str> {
         return Err("expected a Roblox avatar asset");
     }
     let dom = if bytes.starts_with(b"<roblox!") {
-        rbx_binary::from_reader(bytes).map_err(|_| "invalid binary avatar asset")?
+        // Checked first, like a model file a script hands GetObjects: the
+        // reader believes what a file says about itself (`binary_model`).
+        let limits = super::super::binary_model::Limits {
+            nodes: 50_000,
+            bytes: 64 * 1024 * 1024,
+            values: 2_000_000,
+            depth: 256,
+        };
+        let model = super::super::binary_model::unpacked(bytes, &limits)
+            .map_err(|_| "invalid binary avatar asset")?;
+        rbx_binary::from_reader(&model[..]).map_err(|_| "invalid binary avatar asset")?
     } else {
         rbx_xml::from_reader(
             bytes,
@@ -255,4 +265,50 @@ pub(super) fn load(lua: &Lua, ids: mlua::Table) -> mlua::Result<Option<mlua::Fun
         }
     })
     .map(Some)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rbx_dom_weak::InstanceBuilder;
+
+    // Avatar assets come from Roblox, but they go through the same reader as
+    // the model files a script hands GetObjects, which reserves memory for
+    // whatever a file states and asserts on what contradicts it. They are
+    // checked first too.
+    #[test]
+    fn an_avatar_asset_is_checked_before_the_binary_reader_sees_it() {
+        let dom = WeakDom::new(
+            InstanceBuilder::new("Folder").with_child(
+                InstanceBuilder::new("Accessory")
+                    .with_name("Hat")
+                    .with_child(InstanceBuilder::new("Part").with_name("Handle")),
+            ),
+        );
+        let mut asset = Vec::new();
+        rbx_binary::to_writer(&mut asset, &dom, dom.root().children()).unwrap();
+        let decoded = decode(&asset).unwrap();
+        assert_eq!(decoded[0]["class"], "Accessory");
+        assert_eq!(decoded[0]["children"][0]["name"], "Handle");
+
+        // Its first chunk (the header of one is at byte 32: name, packed
+        // length, length) stating one byte more than it unpacks to: the
+        // reader asserts on that.
+        let mut longer = asset.clone();
+        let stated = u32::from_le_bytes(asset[40..44].try_into().unwrap());
+        longer[40..44].copy_from_slice(&(stated + 1).to_le_bytes());
+        assert_eq!(decode(&longer), Err("invalid binary avatar asset"));
+
+        // A metadata chunk stating four thousand million entries: the reader
+        // makes room for them before it reads one.
+        let mut stating = asset[..32].to_vec();
+        stating.extend_from_slice(b"META\0\0\0\0\x04\0\0\0\0\0\0\0\xff\xff\xff\xff");
+        stating.extend_from_slice(&asset[32..]);
+        assert_eq!(decode(&stating), Err("invalid binary avatar asset"));
+
+        // Cut short anywhere, it is an error and nothing else.
+        for cut in 8..asset.len() {
+            assert_eq!(decode(&asset[..cut]), Err("invalid binary avatar asset"), "cut at {cut}");
+        }
+    }
 }

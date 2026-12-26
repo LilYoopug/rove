@@ -34,3 +34,7 @@ LUAI_FUNC int luaG_getline(Proto* p, int pc);
 
 LUAI_FUNC int luaG_isnative(lua_State* L, int level);
 LUAI_FUNC int luaG_hasnative(lua_State* L, int level);
+
+// Rove: whether a function from this chunk is the host's own Luau glue,
+// which debug.info reports as C (ldebug.cpp).
+LUAI_FUNC bool rove_host_source(const TString* source);

@@ -7,30 +7,56 @@
 
 use crate::allocation::{HttpReply, RobloxSession, SessionError};
 use serde_json::Value;
+use std::borrow::Cow;
+use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const COOKIE_LIMIT: usize = 32 * 1024;
 const IDENTITY_TEXT_LIMIT: usize = 256;
 
+/// What a credential file must be, said the same way wherever one is asked
+/// for.
+#[cfg(not(windows))]
+const CREDENTIAL_FILE_RULES: &str = "The file holds one .ROBLOSECURITY cookie and nothing else, \
+    and must be readable only by you: chmod 600 on the file, chmod 700 on its folder";
+#[cfg(windows)]
+const CREDENTIAL_FILE_RULES: &str = "The file holds one .ROBLOSECURITY cookie and nothing else, \
+    and must be in a folder only your Windows account can open";
+
+/// The message is fixed text, or fixed text around the place a credential file
+/// is looked for. It never holds anything read from a file or from Roblox.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AccountError(&'static str, bool);
+pub struct AccountError(Cow<'static, str>, bool);
 
 impl AccountError {
     const fn new(message: &'static str) -> Self {
-        Self(message, false)
+        Self(Cow::Borrowed(message), false)
     }
 
     pub fn retryable_lookup(&self) -> bool {
         self.1
     }
+
+    /// This error, about the credential file Rove read because none was
+    /// named: it says which file that was and how to name another, where the
+    /// error about a named file asks to check the path given.
+    fn in_default_file(self, file: &Path) -> Self {
+        let reason = self.0.strip_suffix(CHECK_NAMED_FILE).unwrap_or(&self.0);
+        let message = format!(
+            "No account credential was named, so Rove used {}. {}. To use another file, pass --credential-file FILE.",
+            file.display(),
+            reason.trim_end_matches('.')
+        );
+        Self(Cow::Owned(message), self.1)
+    }
 }
 
 impl fmt::Display for AccountError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.0)
+        f.write_str(&self.0)
     }
 }
 
@@ -104,24 +130,28 @@ impl AccountSession {
         Self::from_private_file(root.as_ref().join("secrets/roblox-cookie.txt"))
     }
 
-    /// Load the configured session root or the platform's local account files.
+    /// Load the credential a user keeps for Rove, when no file was named:
+    /// `secrets/roblox-cookie.txt` under `RCR_SESSION_ROOT` if that is set,
+    /// otherwise the user's own file ([`user_credential_file`]), otherwise the
+    /// one in the source tree this program was built from (a developer's).
+    /// When there is none, the error says where the user's file goes and how
+    /// to name another.
     pub fn from_default_project() -> Result<Self, AccountError> {
-        if let Some(root) = std::env::var_os("RCR_SESSION_ROOT") {
+        Self::from_default_files(|name| std::env::var_os(name))
+    }
+
+    /// [`Self::from_default_project`], with `env` reading the environment.
+    fn from_default_files(env: impl Fn(&str) -> Option<OsString>) -> Result<Self, AccountError> {
+        if let Some(root) = env("RCR_SESSION_ROOT") {
             return Self::from_project_root(root);
         }
-        #[cfg(windows)]
-        {
-            let local = std::env::var_os("LOCALAPPDATA").ok_or_else(|| {
-                AccountError::new("Use --credential-file when LOCALAPPDATA is unavailable")
-            })?;
-            return Self::from_project_root(std::path::PathBuf::from(local).join("rove"));
-        }
-        #[cfg(not(windows))]
-        {
-            let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-                .parent()
-                .ok_or_else(|| AccountError::new("Project root is unavailable"))?;
-            Self::from_project_root(root)
+        let own = user_credential_file(&env);
+        let built_from = built_from_credential_file();
+        let exists = |file: &Path| fs::symlink_metadata(file).is_ok();
+        match default_credential_file(own.as_deref(), &built_from, exists) {
+            // The user named no file: what went wrong with this one names it.
+            Ok(file) => Self::from_private_file(file).map_err(|error| error.in_default_file(file)),
+            Err(message) => Err(AccountError(Cow::Owned(message), false)),
         }
     }
 
@@ -150,7 +180,7 @@ impl AccountSession {
                     false,
                 )
                 .map_err(|e| AccountError(
-                    e.network_message().unwrap_or("Could not verify the account session"),
+                    Cow::Borrowed(e.network_message().unwrap_or("Could not verify the account session")),
                     e.retryable_lookup(),
                 ))?;
             self.identity = Some(parse_authenticated_identity(&reply)?);
@@ -182,13 +212,67 @@ impl AccountSession {
     }
 }
 
+/// Where a user keeps the credential for Rove when no file is named. `env`
+/// reads an environment variable.
+///
+/// - Windows: `%LOCALAPPDATA%\rove\secrets\roblox-cookie.txt`
+/// - elsewhere: `$XDG_CONFIG_HOME/rove/secrets/roblox-cookie.txt`, which is
+///   `~/.config/rove/secrets/roblox-cookie.txt` unless that variable names
+///   another folder
+///
+/// `None` when the variables that place it are not set.
+fn user_credential_file(env: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    let set = |name: &str| env(name).filter(|value| !value.is_empty()).map(PathBuf::from);
+    let folder = if cfg!(windows) {
+        set("LOCALAPPDATA")?
+    } else {
+        // The XDG rule: a value that is not a full path is ignored.
+        match set("XDG_CONFIG_HOME").filter(|folder| folder.is_absolute()) {
+            Some(folder) => folder,
+            None => set("HOME")?.join(".config"),
+        }
+    };
+    Some(folder.join("rove").join("secrets").join("roblox-cookie.txt"))
+}
+
+/// The credential file of the source tree this program was built from. It is
+/// there on a developer's machine and on no one else's.
+fn built_from_credential_file() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap_or(Path::new(env!("CARGO_MANIFEST_DIR")))
+        .join("secrets/roblox-cookie.txt")
+}
+
+/// Which credential file to read when none was named: the user's `own` if it
+/// `exists`, then the source tree's (`built_from`). When neither is there, the
+/// message to show: it names the user's own place, never the source tree, and
+/// says how to name a file instead.
+fn default_credential_file<'a>(
+    own: Option<&'a Path>,
+    built_from: &'a Path,
+    exists: impl Fn(&Path) -> bool,
+) -> Result<&'a Path, String> {
+    if let Some(file) = own.into_iter().chain([built_from]).find(|file| exists(file)) {
+        return Ok(file);
+    }
+    Err(match own {
+        Some(own) => format!(
+            "No account credential was named, and there is none at {}. Pass --credential-file FILE, \
+             or save the file there. {CREDENTIAL_FILE_RULES}.",
+            own.display()
+        ),
+        None => format!("No account credential was named. Pass --credential-file FILE. {CREDENTIAL_FILE_RULES}."),
+    })
+}
+
 fn parse_authenticated_identity(reply: &HttpReply) -> Result<AuthenticatedIdentity, AccountError> {
     if reply.challenge_present {
         return Err(AccountError::new("Roblox requires an account challenge"));
     }
     if reply.http_status != 200 {
         if matches!(reply.http_status, 408 | 500..=599) {
-            return Err(AccountError("Roblox account lookup temporarily unavailable", true));
+            return Err(AccountError(Cow::Borrowed("Roblox account lookup temporarily unavailable"), true));
         }
         return Err(AccountError::new(
             "Roblox did not authenticate this account session",
@@ -238,24 +322,34 @@ fn bounded_identity_text(value: Option<&Value>) -> Option<String> {
     Some(text.to_owned())
 }
 
+// A named file that is not there. The path is not repeated: these messages
+// are also shown where the file is one an app made, in a place of its own.
+// For a file no one named, `AccountError::in_default_file` takes off how they
+// end and names the file instead.
+const CHECK_NAMED_FILE: &str = ". Check the path given with --credential-file";
+#[cfg(unix)]
+const NO_CREDENTIAL_FILE: &str =
+    "The account credential file does not exist or cannot be opened. Check the path given with --credential-file";
+#[cfg(unix)]
+const NO_CREDENTIAL_FOLDER: &str =
+    "The folder of the account credential file does not exist or cannot be opened. Check the path given with --credential-file";
+
 fn read_private_cookie(path: &Path) -> Result<String, AccountError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
         // Reject a symlinked secrets directory before opening the final file.
-        let parent = path
-            .parent()
-            .ok_or_else(|| AccountError::new("Account credential file is unavailable"))?;
-        let parent_meta = fs::symlink_metadata(parent)
-            .map_err(|_| AccountError::new("Account credential directory is unavailable"))?;
+        let parent = path.parent().ok_or_else(|| AccountError::new(NO_CREDENTIAL_FILE))?;
+        let parent_meta =
+            fs::symlink_metadata(parent).map_err(|_| AccountError::new(NO_CREDENTIAL_FOLDER))?;
         let euid = unsafe { libc::geteuid() };
         if !parent_meta.file_type().is_dir()
             || parent_meta.uid() != euid
             || parent_meta.mode() & 0o077 != 0
         {
             return Err(AccountError::new(
-                "Account credential directory must be private and owner-controlled",
+                "The folder of the account credential file must be yours and closed to everyone else: chmod 700",
             ));
         }
 
@@ -265,7 +359,7 @@ fn read_private_cookie(path: &Path) -> Result<String, AccountError> {
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
         let mut file = options
             .open(path)
-            .map_err(|_| AccountError::new("Account credential file is unavailable"))?;
+            .map_err(|_| AccountError::new(NO_CREDENTIAL_FILE))?;
         validate_private_file(&file)?;
         read_cookie_bytes(&mut file)
     }
@@ -287,9 +381,7 @@ fn read_private_cookie(path: &Path) -> Result<String, AccountError> {
 #[cfg(unix)]
 fn validate_private_file(file: &File) -> Result<(), AccountError> {
     use std::os::unix::fs::MetadataExt;
-    let meta = file
-        .metadata()
-        .map_err(|_| AccountError::new("Account credential file is unavailable"))?;
+    let meta = file.metadata().map_err(|_| AccountError::new(NO_CREDENTIAL_FILE))?;
     let euid = unsafe { libc::geteuid() };
     if !meta.is_file()
         || meta.uid() != euid
@@ -297,7 +389,7 @@ fn validate_private_file(file: &File) -> Result<(), AccountError> {
         || meta.len() > COOKIE_LIMIT as u64
     {
         return Err(AccountError::new(
-            "Account credential must be an owner-only regular file under 32 KiB",
+            "The account credential file must be a regular file of yours, closed to everyone else (chmod 600) and under 32 KiB",
         ));
     }
     Ok(())
@@ -459,6 +551,183 @@ mod tests {
         std::os::unix::fs::symlink(&path, &leaked_symlink).unwrap();
         assert!(read_private_cookie(&leaked_symlink).is_err());
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn the_default_credential_file_is_the_users_own_not_the_build_machines() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |name: &str| pairs.iter().find(|pair| pair.0 == name).map(|pair| OsString::from(pair.1))
+        };
+        #[cfg(not(windows))]
+        {
+            let file = |pairs| user_credential_file(env(pairs));
+            assert_eq!(
+                file(&[("HOME", "/home/someone")]),
+                Some(PathBuf::from("/home/someone/.config/rove/secrets/roblox-cookie.txt"))
+            );
+            // XDG_CONFIG_HOME moves it; a value that is empty or not a full
+            // path is ignored, as the XDG rule says.
+            assert_eq!(
+                file(&[("HOME", "/home/someone"), ("XDG_CONFIG_HOME", "/srv/config")]),
+                Some(PathBuf::from("/srv/config/rove/secrets/roblox-cookie.txt"))
+            );
+            assert_eq!(
+                file(&[("HOME", "/home/someone"), ("XDG_CONFIG_HOME", "")]),
+                Some(PathBuf::from("/home/someone/.config/rove/secrets/roblox-cookie.txt"))
+            );
+            assert_eq!(
+                file(&[("HOME", "/home/someone"), ("XDG_CONFIG_HOME", "relative/config")]),
+                Some(PathBuf::from("/home/someone/.config/rove/secrets/roblox-cookie.txt"))
+            );
+            assert_eq!(file(&[]), None);
+            assert_eq!(file(&[("HOME", "")]), None);
+        }
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                user_credential_file(env(&[("LOCALAPPDATA", r"C:\Users\someone\AppData\Local")])),
+                Some(PathBuf::from(r"C:\Users\someone\AppData\Local\rove\secrets\roblox-cookie.txt"))
+            );
+            assert_eq!(user_credential_file(env(&[])), None);
+        }
+        // The source tree this program was built from is still read when a
+        // developer keeps a credential there, but it is never the place a
+        // user is sent to.
+        assert!(built_from_credential_file().ends_with("secrets/roblox-cookie.txt"));
+        assert!(built_from_credential_file().starts_with(Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap()));
+    }
+
+    #[test]
+    fn with_no_credential_anywhere_the_message_says_where_one_goes_and_how_to_name_one() {
+        let own = Path::new("/home/someone/.config/rove/secrets/roblox-cookie.txt");
+        let built_from = Path::new("/build/machine/rove/secrets/roblox-cookie.txt");
+        // The user's own file first, then a developer's.
+        assert_eq!(default_credential_file(Some(own), built_from, |_| true), Ok(own));
+        assert_eq!(default_credential_file(Some(own), built_from, |file| file == built_from), Ok(built_from));
+        assert_eq!(default_credential_file(None, built_from, |_| true), Ok(built_from));
+
+        let message = default_credential_file(Some(own), built_from, |_| false).unwrap_err();
+        assert!(
+            message.starts_with(
+                "No account credential was named, and there is none at \
+                 /home/someone/.config/rove/secrets/roblox-cookie.txt. Pass --credential-file FILE, \
+                 or save the file there. The file holds one .ROBLOSECURITY cookie and nothing else, "
+            ),
+            "{message}"
+        );
+        #[cfg(not(windows))]
+        assert!(
+            message.ends_with("must be readable only by you: chmod 600 on the file, chmod 700 on its folder."),
+            "{message}"
+        );
+        // Nobody is sent to the machine this program was built on.
+        assert!(!message.contains("/build/machine"), "{message}");
+
+        let nowhere = default_credential_file(None, built_from, |_| false).unwrap_err();
+        assert!(
+            nowhere.starts_with("No account credential was named. Pass --credential-file FILE. The file holds one .ROBLOSECURITY cookie"),
+            "{nowhere}"
+        );
+        assert!(!nowhere.contains("/build/machine"), "{nowhere}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_default_credential_file_is_read_with_the_same_privacy_checks_as_a_named_one() {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let home = std::env::temp_dir().join(format!(
+            "rove-default-credential-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let own = user_credential_file(|name| (name == "HOME").then(|| home.clone().into_os_string())).unwrap();
+        let folder = own.parent().unwrap();
+        let nothing = Path::new("/nonexistent/rove/secrets/roblox-cookie.txt");
+        let exists = |file: &Path| fs::symlink_metadata(file).is_ok();
+
+        // Nothing saved yet: the message names the user's own place.
+        let message = default_credential_file(Some(own.as_path()), nothing, exists).unwrap_err();
+        assert!(message.contains(&own.display().to_string()) && message.contains("--credential-file FILE"), "{message}");
+
+        fs::create_dir_all(folder).unwrap();
+        fs::set_permissions(folder, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut options = OpenOptions::new();
+        options.create_new(true).write(true).mode(0o600);
+        options.open(&own).unwrap().write_all(b"synthetic-default-cookie\n").unwrap();
+        assert_eq!(default_credential_file(Some(own.as_path()), nothing, exists), Ok(own.as_path()));
+        assert!(AccountSession::from_private_file(&own).is_ok());
+
+        // Open to others, the file or its folder: refused, with the fix.
+        fs::set_permissions(&own, fs::Permissions::from_mode(0o644)).unwrap();
+        let error = AccountSession::from_private_file(&own).unwrap_err().to_string();
+        assert_eq!(error, "The account credential file must be a regular file of yours, closed to everyone else (chmod 600) and under 32 KiB");
+        fs::set_permissions(&own, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(folder, fs::Permissions::from_mode(0o755)).unwrap();
+        let error = AccountSession::from_private_file(&own).unwrap_err().to_string();
+        assert_eq!(error, "The folder of the account credential file must be yours and closed to everyone else: chmod 700");
+        fs::set_permissions(folder, fs::Permissions::from_mode(0o700)).unwrap();
+
+        // A named file that is not there, and one whose folder is not there.
+        let error = AccountSession::from_private_file(folder.join("missing.txt")).unwrap_err().to_string();
+        assert_eq!(error, "The account credential file does not exist or cannot be opened. Check the path given with --credential-file");
+        let error = AccountSession::from_private_file(folder.join("missing/cookie.txt")).unwrap_err().to_string();
+        assert_eq!(error, "The folder of the account credential file does not exist or cannot be opened. Check the path given with --credential-file");
+        // None of them repeats what a credential file holds.
+        assert!(!format!("{message}{error}").contains("synthetic-default-cookie"));
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    // With no --credential-file, a default file that is there but cannot be
+    // used is named in the error, which says how to name another, and never
+    // asks to check a path that was not given.
+    #[cfg(unix)]
+    #[test]
+    fn a_default_credential_file_that_cannot_be_used_is_named_in_its_error() {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let home = std::env::temp_dir().join(format!(
+            "rove-default-credential-error-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let env = |name: &str| (name == "HOME").then(|| home.clone().into_os_string());
+        let own = user_credential_file(env).unwrap();
+        let folder = own.parent().unwrap();
+        fs::create_dir_all(folder).unwrap();
+        let mut options = OpenOptions::new();
+        options.create_new(true).write(true).mode(0o600);
+        options.open(&own).unwrap().write_all(b"synthetic-default-cookie\n").unwrap();
+        let said = |reason: &str| {
+            format!(
+                "No account credential was named, so Rove used {}. {reason}. To use another file, pass --credential-file FILE.",
+                own.display()
+            )
+        };
+        let error = || AccountSession::from_default_files(env).unwrap_err().to_string();
+
+        // Its folder as `mkdir -p` makes it, open to others.
+        fs::set_permissions(folder, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(error(), said("The folder of the account credential file must be yours and closed to everyone else: chmod 700"));
+        fs::set_permissions(folder, fs::Permissions::from_mode(0o700)).unwrap();
+        // The file open to others.
+        fs::set_permissions(&own, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(error(), said("The account credential file must be a regular file of yours, closed to everyone else (chmod 600) and under 32 KiB"));
+        fs::set_permissions(&own, fs::Permissions::from_mode(0o600)).unwrap();
+        // Private: it is read.
+        assert!(AccountSession::from_default_files(env).is_ok());
+
+        // A link in its place is not followed.
+        let real = folder.join("real-cookie.txt");
+        fs::rename(&own, &real).unwrap();
+        std::os::unix::fs::symlink(&real, &own).unwrap();
+        let linked = error();
+        assert_eq!(linked, said("The account credential file does not exist or cannot be opened"));
+        assert!(!linked.contains("Check the path given") && !linked.contains("synthetic-default-cookie"), "{linked}");
+        // A named file keeps its own words.
+        assert_eq!(
+            AccountSession::from_private_file(&own).unwrap_err().to_string(),
+            "The account credential file does not exist or cannot be opened. Check the path given with --credential-file"
+        );
+        fs::remove_dir_all(home).unwrap();
     }
 
     #[cfg(windows)]

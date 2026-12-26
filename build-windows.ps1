@@ -29,6 +29,12 @@ Copy-Item 'tests/fixtures/animations' $animations -Recurse
 $fonts = Join-Path $package 'tests/fixtures/fonts'
 if (Test-Path $fonts) { Remove-Item $fonts -Recurse -Force }
 Copy-Item 'tests/fixtures/fonts' $fonts -Recurse
+# rove.exe loads the Roblox PlayerScripts it is pinned to from data\ beside
+# itself. Without them it cannot run a script in a game it joined.
+New-Item -ItemType Directory -Force (Join-Path $package 'data/vendor') | Out-Null
+$playerScripts = Join-Path $package 'data/vendor/roblox-player-scripts-751'
+if (Test-Path $playerScripts) { Remove-Item $playerScripts -Recurse -Force }
+Copy-Item 'vendor/roblox-player-scripts-751' $playerScripts -Recurse
 Copy-Item 'docs/windows.md' (Join-Path $package 'README.md') -Force
 Copy-Item 'docs/bulk-move.md' (Join-Path $package 'bulk-move.md') -Force
 Copy-Item 'docs/joint-poses.md' (Join-Path $package 'joint-poses.md') -Force

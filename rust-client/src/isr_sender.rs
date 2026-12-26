@@ -8,6 +8,9 @@ pub(crate) const APPLICATION: u8 = 4;
 pub(crate) const CHANNEL: u8 = 5;
 pub(crate) const WIRE_ID: u32 = 10;
 const MAX_DATAGRAM: usize = 1100;
+/// Legacy PV flags (`read_pv`): position present, rotation selector 0 (the
+/// smallest-three quaternion follows), linear and angular velocity present.
+const LEGACY_PV_FULL: u8 = 0;
 
 struct StackGuid {
     buf: [u8; 24],
@@ -79,10 +82,14 @@ pub(crate) fn record_into(
         }
     }
     let bit = selected.ok_or("isr-pv-schema-unavailable")?;
-    // The PV value (everything after the record's LOD byte) is either the
-    // legacy pos/rot/lin/ang encoding or a single AdaptivePV blob. The record
-    // framing around it is identical for both (see `read_adaptive_pv`: the LOD
-    // byte is record framing, not part of the PV value).
+    // The record body is the ReplicationPV value itself, as the server reads
+    // it (`decode_isr_property`, type 57) and the real client writes it: its
+    // AdaptivePV records are the bare AdaptivePV, 13,377 of them in the
+    // captured 0.751 sends (Part, MeshPart, ...). A legacy PV starts with its
+    // flags byte (`read_pv`): 0 means a position, the smallest-three quaternion
+    // and both velocities follow. A leading byte before an AdaptivePV shifted
+    // every field, and the server ended the session on it
+    // (DisconnectReceivePacketError, 260: Jailbreak's focus part, 26 Dec 2026).
     let pv_body = if adaptive {
         let matrix = [
             frame.rotation[0], frame.rotation[1], frame.rotation[2],
@@ -102,14 +109,15 @@ pub(crate) fn record_into(
         let rot = crate::physics_sender::encode_rotation(frame.rotation)?;
         let lin = encode_velocity(frame.linear).map_err(|_| "isr-velocity-invalid")?;
         let ang = encode_velocity(frame.angular).map_err(|_| "isr-velocity-invalid")?;
-        let mut body = Vec::with_capacity(pos.len() + rot.len() + lin.len() + ang.len());
+        let mut body = Vec::with_capacity(1 + pos.len() + rot.len() + lin.len() + ang.len());
+        body.push(LEGACY_PV_FULL);
         body.extend_from_slice(&pos);
         body.extend_from_slice(&rot);
         body.extend_from_slice(&lin);
         body.extend_from_slice(&ang);
         body
     };
-    let body_len = 1 + pv_body.len();
+    let body_len = pv_body.len();
     let mask_words = class.isr_properties.len().div_ceil(64);
     output.reserve(9 + 6 + mask_words * 8 + body_len);
     if let Err(err) =
@@ -125,7 +133,6 @@ pub(crate) fn record_into(
         output.extend_from_slice(&mask.to_le_bytes());
     }
     output.extend_from_slice(&(body_len as u16).to_le_bytes());
-    output.push(0); // LOD 0, explicit position/rotation/both velocities
     output.extend_from_slice(&pv_body);
     Ok(())
 }

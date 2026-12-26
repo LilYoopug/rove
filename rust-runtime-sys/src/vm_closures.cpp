@@ -10,8 +10,11 @@
 #include "lmem.h"
 #include "ltm.h"
 #include "ltable.h"
+#include "ldebug.h"
+#include "vm_userdata.h"
 #include <Luau/Bytecode.h>
 #include <cmath>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <cstdio>
@@ -29,6 +32,7 @@ extern "C" void rove_vm_wrap_builtin_checked(lua_State* L, int index, int check,
 extern "C" void rove_vm_make_register_then_yield(lua_State* L, int index, const char* name);
 
 extern "C" void rove_mark_host_frame(lua_State* L); // vendor/luau ldo.cpp
+bool rove_counted_namecall(lua_State* L, const TValue* obj); // vendor/luau ldo.cpp
 extern "C" void rove_mark_preempted(lua_State* L);   // vendor/luau ldo.cpp
 // Marks the next Lua frame created hidden from the debug level walk (see
 // vendor/luau ldo.cpp / lvmexecute.cpp). Used so a wrapped function's frame is
@@ -104,6 +108,7 @@ int wrapped_continuation(lua_State* L, int status) { return continuation(L, stat
 
 int call_wrapped(lua_State* L) {
     const int argc = lua_gettop(L);
+    rove_mark_host_frame(L);  // the trampoline costs the caller no C-call depth
     registry_table(L, kWrapped);
     luaA_pushvalue(L, L->ci->func);
     lua_rawget(L, -2);
@@ -183,6 +188,7 @@ int clonefunction(lua_State* L) {
 
 int hook_target(lua_State* L) {
     const int argc = lua_gettop(L);
+    rove_mark_host_frame(L);
     registry_table(L, kRoutes);
     luaA_pushvalue(L, L->ci->func);
     lua_rawget(L, -2);
@@ -201,6 +207,22 @@ int hook_target(lua_State* L) {
     // made through that hook; a visible hook frame is a foreign environment.
     if (lua_isLfunction(L, 1)) rove_hide_next_frame(L);
     return lua_callyieldable(L, argc, LUA_MULTRET);
+}
+
+// Minimal 1-interval line table so active-frame debug.info(level, "l")
+// reports linedefined rather than 0, matching lvmload.cpp allocation layout.
+void init_single_lineinfo(lua_State* L, Proto* p, int code_count, int linedefined) {
+    p->linedefined = linedefined;
+    if (code_count <= 0) return;
+    p->linegaplog2 = 3;
+    const int abs_offset = (code_count + 3) & ~3;
+    const int intervals = ((code_count - 1) >> 3) + 1;
+    const int size_lineinfo = abs_offset + intervals * int(sizeof(int));
+    p->lineinfo = luaM_newarray(L, size_lineinfo, uint8_t, p->memcat);
+    p->sizelineinfo = size_lineinfo;
+    std::memset(p->lineinfo, 0, size_lineinfo);
+    p->abslineinfo = reinterpret_cast<int*>(p->lineinfo + abs_offset);
+    for (int i = 0; i < intervals; ++i) p->abslineinfo[i] = linedefined;
 }
 
 // Forward a hooked Lua closure through a 5-instruction vararg stub while
@@ -232,17 +254,7 @@ Proto* forwarding_prototype(lua_State* L, int replacement, Proto* original) {
     p->code[4] = LOP_RETURN;
     p->codeentry = p->code;
 
-    // Minimal 1-interval line table so active-frame debug.info(level, "l")
-    // reports linedefined rather than 0, matching lvmload.cpp allocation layout.
-    p->linegaplog2 = 3;
-    constexpr int kAbsOffset = (kCodeCount + 3) & ~3;
-    constexpr int kIntervals = ((kCodeCount - 1) >> 3) + 1;
-    const int size_lineinfo = kAbsOffset + kIntervals * int(sizeof(int));
-    p->lineinfo = luaM_newarray(L, size_lineinfo, uint8_t, p->memcat);
-    p->sizelineinfo = size_lineinfo;
-    std::memset(p->lineinfo, 0, size_lineinfo);
-    p->abslineinfo = reinterpret_cast<int*>(p->lineinfo + kAbsOffset);
-    p->abslineinfo[0] = original->linedefined;
+    init_single_lineinfo(L, p, kCodeCount, original->linedefined);
 
     p->k = luaM_newarray(L, 1, TValue, p->memcat);
     p->sizek = 1;
@@ -253,7 +265,6 @@ Proto* forwarding_prototype(lua_State* L, int replacement, Proto* original) {
     if (p->source) luaC_objbarrier(L, p, p->source);
     p->debugname = original->debugname;
     if (p->debugname) luaC_objbarrier(L, p, p->debugname);
-    p->linedefined = original->linedefined;
     p->userdata = original->userdata;
     return p;
 }
@@ -363,23 +374,53 @@ int isfunctionhooked(lua_State* L) {
     return 1;
 }
 
+bool has_debug_name(lua_State* L, int index) {
+    if (lua_isnoneornil(L, index)) return false;
+    luaL_checktype(L, index, LUA_TSTRING);
+    const TString* ts = tsvalue(luaA_toobject(L, index));
+    return ts->len != 0 && getstr(ts)[0] != '\0';
+}
+
+TString* intern_debug_name(lua_State* L, int index) {
+    // Call only after luaC_checkGC + luaC_threadbarrier (or lua_pushcclosurek)
+    // so a truncated TString cannot be collected before attachment.
+    TString* ts = tsvalue(luaA_toobject(L, index));
+    const char* raw = getstr(ts);
+    const size_t c_len = std::strlen(raw);
+    return c_len == ts->len ? ts : luaS_newlstr(L, raw, c_len);
+}
+
 int newcclosure(lua_State* L) {
     luaL_checktype(L, 1, LUA_TFUNCTION);
     // Like a C closure an executor makes around a Lua function: no debug
-    // name unless one is given (debug.info(f, "n") is "", as for [C]).
-    const char* debug_name = luaL_optstring(L, 2, nullptr);
-    if (lua_iscfunction(L, 1)) {
+    // name unless one is given (debug.info(f, "n") is "", as for [C]). The
+    // name must be a string (a number is not converted); nil, "" and a
+    // string starting with NUL mean no name. A C function given a name is
+    // wrapped as well, so the name shows; without one it is returned as is.
+    const bool has_name = has_debug_name(L, 2);
+    if (!has_name && lua_iscfunction(L, 1)) {
         lua_pushvalue(L, 1);
         return 1;
     }
-    lua_pushcclosurek(L, call_wrapped, debug_name, 0, wrapped_continuation);
+    lua_pushcclosurek(L, call_wrapped, nullptr, 0, wrapped_continuation);
+    Closure* cl = clvalue(luaA_toobject(L, -1));
+    if (has_name) {
+        TString* debug_name = intern_debug_name(L, 2);
+        cl->c.debugname = debug_name;
+        luaC_objbarrier(L, cl, debug_name);
+    }
     registry_table(L, kWrapped);
     lua_pushvalue(L, -2);
     lua_pushvalue(L, 1);
     lua_rawset(L, -3);
     lua_pop(L, 1);
-    lua_getfenv(L, 1);
-    lua_setfenv(L, -2);
+    if (lua_iscfunction(L, 1)) {
+        cl->env = L->gt;
+        luaC_objbarrier(L, cl, cl->env);
+    } else {
+        lua_getfenv(L, 1);
+        lua_setfenv(L, -2);
+    }
     rove_vm_closures_mark(L, -1);
     return 1;
 }
@@ -392,6 +433,54 @@ int isnewcclosure(lua_State* L) {
     const bool result = lua_isfunction(L, -1);
     lua_pop(L, 2);
     lua_pushboolean(L, result);
+    return 1;
+}
+
+int newlclosure(lua_State* L) {
+    luaL_checktype(L, 1, LUA_TFUNCTION);
+    const bool has_name = has_debug_name(L, 2);
+    luaC_checkGC(L);
+    luaC_threadbarrier(L);
+    luaL_checkstack(L, 1, "newlclosure");
+
+    TString* debug_name = has_name ? intern_debug_name(L, 2) : nullptr;
+    TString* source = luaS_new(L, "=[C]");
+    Proto* p = luaF_newproto(L);
+    p->funid = L->global->lastprotoid == 0 ? 0 : L->global->lastprotoid++;
+    p->nups = 1;
+    p->numparams = 0;
+    p->is_vararg = 1;
+    p->maxstacksize = 2;
+
+    constexpr int kCodeCount = 5;
+    p->code = luaM_newarray(L, kCodeCount, Instruction, p->memcat);
+    p->sizecode = kCodeCount;
+    p->code[0] = LOP_PREPVARARGS;
+    p->code[1] = LOP_GETUPVAL;
+    p->code[2] = LOP_GETVARARGS | (1u << 8);
+    p->code[3] = LOP_CALL;
+    p->code[4] = LOP_RETURN;
+    p->codeentry = p->code;
+    init_single_lineinfo(L, p, kCodeCount, 1);
+
+    p->source = source;
+    luaC_objbarrier(L, p, source);
+    if (debug_name) {
+        p->debugname = debug_name;
+        luaC_objbarrier(L, p, debug_name);
+    }
+    p->userdata = &executor_prototype;
+
+    Closure* target = clvalue(luaA_toobject(L, 1));
+    LuaTable* env = target->isC ? L->gt : target->env;
+    Closure* cl = luaF_newLclosure(L, 1, env, p);
+    luaC_objbarrier(L, cl, p);
+    luaC_objbarrier(L, cl, cl->env);
+    setobj(L, &cl->l.uprefs[0], luaA_toobject(L, 1));
+    luaC_barrier(L, cl, &cl->l.uprefs[0]);
+    TValue value{};
+    setclvalue(L, &value, cl);
+    luaA_pushvalue(L, &value);
     return 1;
 }
 
@@ -421,6 +510,71 @@ int islclosure(lua_State* L) {
 void begin_nonyieldable(lua_State* L) { L->nCcalls++; }
 void end_nonyieldable(lua_State* L) { L->nCcalls--; }
 
+// The C-call count and base a thread had before an uncounted call.
+struct CcallCounts {
+    unsigned short count;
+    unsigned short base;
+};
+
+// Sets the C-call count to `count`, below the running count, for the
+// lua_call or lua_pcall the running C function makes next: a call a native
+// function makes in its own place (the host function behind a datatype front
+// end, a getter or the member helper Instance's __index calls, the coroutine
+// hooks) costs the script no level. The lower count alone put that call at
+// the level the native function itself was called at, and a C function
+// called from a point that can yield (pcall(f, ...), f(...) in a coroutine)
+// runs where the script can yield: the call was yieldable, with the hazard
+// above. The deadline interrupt preempted the thread inside the CFrame
+// __index front end's Luau member helper, the front end returned on top of
+// the suspended helper, pcall gave true with no values and the client
+// crashed later. So baseCcalls comes down too, as far as the call needs to
+// stay non-yieldable (under a C function with a continuation luaD_call raises
+// it with the count): the call runs at the count asked for (at least the one
+// level that needs) and cannot yield, like any call from a native function.
+// Restore with end_uncounted; on an error the enclosing protected call or
+// resume restores both.
+CcallCounts begin_uncounted(lua_State* L, unsigned short count) {
+    const CcallCounts saved{L->nCcalls, L->baseCcalls};
+    const Closure* running = L->ci != L->base_ci ? clvalue(L->ci->func) : nullptr;
+    const unsigned short raised = running && running->isC && running->c.cont ? 1 : 0;
+    if (count < raised) count = raised;
+    L->nCcalls = count;
+    const int most = count - raised;
+    if (L->baseCcalls > most) L->baseCcalls = static_cast<unsigned short>(most);
+    return saved;
+}
+
+void end_uncounted(lua_State* L, CcallCounts saved) {
+    L->nCcalls = saved.count;
+    L->baseCcalls = saved.base;
+}
+
+// Whether the running C function was called where the script can yield
+// (lua_isyieldable): a call by the script costs a C function no level, so
+// one made directly from a point that can yield runs at the yieldable base.
+// A C function without a continuation (Instance's __index, the datatype front
+// ends) then needs begin_uncounted to keep its call one level down
+// non-yieldable. Called by the VM as a metamethod, as every property read
+// reaches host_call, it runs a level above the base and lowering the count
+// is enough, as before.
+LUAU_FORCEINLINE bool called_where_yieldable(const lua_State* L) {
+    return LUAU_UNLIKELY(L->nCcalls <= L->baseCcalls);
+}
+
+// lua_call, or lua_pcall returning its status, at C-call count `count` and
+// not yieldable (see begin_uncounted), for the C functions above when they
+// were called where the script can yield.
+LUAU_NOINLINE int call_uncounted(lua_State* L, unsigned short count, int nargs, int nresults, bool protect) {
+    const CcallCounts saved = begin_uncounted(L, count);
+    int status = LUA_OK;
+    if (protect)
+        status = lua_pcall(L, nargs, nresults, 0);
+    else
+        lua_call(L, nargs, nresults);
+    end_uncounted(L, saved);
+    return status;
+}
+
 // A method that hookfunction changed runs its original body when it is called
 // as a method (obj:Method()), as on Roblox: there __namecall finds the member
 // by name and calls its implementation, so a hook on the function obj.Method
@@ -447,6 +601,19 @@ void unhook_method_at_top(lua_State* L) {
 // does not apply to it.
 thread_local bool g_namecall_lookup = false;
 
+// Whether the value was made as an Instance: with the Instance metatable, or
+// with another type's whose __type is "Instance" (a Tween). A value only
+// wearing such a metatable is not one.
+static bool made_as_instance(lua_State* L, const TValue* o, const LuaTable* instance_metatable) {
+    LuaTable* type = rove_userdata::type_of(o);
+    if (type == nullptr || type == instance_metatable) return type != nullptr;
+    const TValue* name = luaH_getstr(type, L->global->tmname[TM_TYPE]);
+    return ttisstring(name) && std::strcmp(svalue(name), "Instance") == 0;
+}
+
+// The Instance metatable's __namecall (upvalue 1: that metatable), and the
+// plain dispatcher hookmetamethod hands out as the previous __namecall of a
+// type that has none (no upvalue).
 int instance_namecall(lua_State* L) {
     const int argc = lua_gettop(L);
     if (argc < 1) {
@@ -460,9 +627,22 @@ int instance_namecall(lua_State* L) {
         lua_error(L);
         return 0;
     }
+    // As the Instance metatable's __namecall it dispatches Instances only:
+    // another value given it, called directly or by a hook forwarding to it,
+    // is refused as Roblox's own refuses it, where the lookup below would run
+    // that value's own method.
+    const Closure* self_fn = clvalue(L->ci->func);
+    if (self_fn->nupvalues >= 1 && ttistable(&self_fn->c.upvals[0]) &&
+        !made_as_instance(L, luaA_toobject(L, 1), hvalue(&self_fn->c.upvals[0]))) {
+        lua_pushfstring(L, "Expected ':' not '.' calling member function %s", getstr(method));
+        lua_error(L);
+    }
     lua_pushlstring(L, getstr(method), method->len);
     const int method_slot = lua_gettop(L);
     lua_pushvalue(L, method_slot);
+    // Roblox's __namecall is one native frame: finding and calling the method
+    // costs the script no C-call depth (see luaD_checkCstack in ldo.cpp).
+    rove_mark_host_frame(L);
     begin_nonyieldable(L);
     g_namecall_lookup = true;
     lua_gettable(L, 1);
@@ -582,6 +762,25 @@ int hookmetamethod(lua_State* L) {
     return 1;
 }
 
+extern "C" int rove_vm_index_by_namecall(lua_State* L, const char* key, size_t key_len);
+
+// A nested call made on the script's behalf from a native member function:
+// it costs the script no extra C-call level (and cannot yield, see
+// begin_uncounted), and may use the call-stack slack near the limit like any
+// host frame (obfuscators probe both edges).
+static void host_call(lua_State* L, int nargs, int nresults) {
+    rove_mark_host_frame(L);
+    // Called by the VM as a metamethod (every property read): a level above
+    // the base, so the call one level down still cannot yield.
+    if (LUAU_LIKELY(!called_where_yieldable(L))) {
+        L->nCcalls--;
+        lua_call(L, nargs, nresults);
+        L->nCcalls++;
+    } else {
+        call_uncounted(L, L->nCcalls ? L->nCcalls - 1 : 0, nargs, nresults, false);
+    }
+}
+
 // Instance __index: one native function, as on Roblox, around mlua's member
 // lookup helper (upvalue 1). A key that is not a string fails here, from
 // this frame: scripts find Roblox's __index as the C function at level 2 of
@@ -590,7 +789,9 @@ int instance_index(lua_State* L) {
     const bool namecall_lookup = g_namecall_lookup;
     g_namecall_lookup = false;
     lua_settop(L, 2);
-    const int type = lua_type(L, 2);
+    // The key's slot read in place (the API's checks cost a fifth of the
+    // self check below).
+    const int type = ttype(L->base + 1);
     if (type == LUA_TNUMBER) {
         lua_tostring(L, 2);  // game[1] looks up "1"
     } else if (type != LUA_TSTRING) {
@@ -599,8 +800,9 @@ int instance_index(lua_State* L) {
     } else if (!namecall_lookup) {
         // 0.751 (sub_1014F8DD8) reads a member name up to its first NUL and
         // warns about the bytes after it: workspace["Name\0x"] is Name.
-        size_t len = 0;
-        const char* key = lua_tolstring(L, 2, &len);
+        const TString* name = tsvalue(L->base + 1);
+        const size_t len = name->len;
+        const char* key = getstr(name);
         const size_t head = std::strlen(key);
         if (head != len) {
             lua_rawgetfield(L, LUA_REGISTRYINDEX, "Rove.InvalidStringAtom");
@@ -616,17 +818,183 @@ int instance_index(lua_State* L) {
             lua_replace(L, 2);
         }
     }
+    // Upvalues: 1 the generated member-lookup helper (mlua's =__mlua_index),
+    // 2 the type's field getters, 3 its methods, 4 the host's own __index,
+    // 5 the type's metatable (the one its values are made with), read in
+    // place like the key.
+    // The helper's steps for a string key are done here, in its order: a
+    // field getter's value, else a method, else the host's __index. (As a
+    // Luau function it was a fifth of every property read and method call.)
+    const Closure* self_fn = clvalue(L->ci->func);
+    const TValue* getters = self_fn->nupvalues >= 5 ? &self_fn->c.upvals[1] : nullptr;
+    const TValue* methods = getters != nullptr ? &self_fn->c.upvals[2] : nullptr;
+    if (getters != nullptr && ttistable(getters) && ttistable(methods) && ttisfunction(&self_fn->c.upvals[3])) {
+        TString* key = tsvalue(L->base + 1);
+        const TValue* getter = luaH_getstr(hvalue(getters), key);
+        if (ttisnil(getter)) {
+            // Only an Instance has members besides its properties (whose
+            // getters check their self): a table or any other value a script
+            // gave the Instance metatable is refused, as Roblox refuses it.
+            const TValue* own = &self_fn->c.upvals[4];
+            if (LUAU_UNLIKELY(ttistable(own) && rove_userdata::type_of(L->base) != hvalue(own))) {
+                lua_pushfstring(L, "Expected ':' not '.' calling member function %s", getstr(key));
+                lua_error(L);
+            }
+            const TValue* method = luaH_getstr(hvalue(methods), key);
+            if (!ttisnil(method)) {
+                luaA_pushvalue(L, method);
+                return 1;
+            }
+            lua_pushvalue(L, lua_upvalueindex(4));
+            lua_insert(L, 1);
+            host_call(L, 2, 1);
+            return 1;
+        }
+        if (ttisfunction(getter)) {
+            luaA_pushvalue(L, getter);
+            lua_pushvalue(L, 1);
+            host_call(L, 1, 1);
+            if (lua_isfunction(L, -1) || !rove_vm_index_by_namecall(L, getstr(key), key->len)) return 1;
+            // obj:Name(): a property called as a method is no member. The
+            // class and full name come straight from their own getter and
+            // method (looked up as members they would be taken for part of
+            // the same obj:Name() call).
+            lua_pop(L, 1);
+            lua_rawgetfield(L, lua_upvalueindex(2), "ClassName");
+            lua_rawgetfield(L, lua_upvalueindex(3), "GetFullName");
+            if (lua_isfunction(L, -1) && lua_isfunction(L, -2)) {
+                // The engine writes this message itself: a hookfunction on
+                // GetFullName is no part of it (the generated helper called
+                // self:GetFullName(), which runs the method's own body).
+                unhook_method_at_top(L);
+                lua_pushvalue(L, 1);
+                host_call(L, 1, 1);  // full name
+                lua_insert(L, -2);
+                lua_pushvalue(L, 1);
+                host_call(L, 1, 1);  // class name
+                const int cls = lua_gettop(L);
+                lua_pushvalue(L, 2);
+                lua_pushliteral(L, " is not a valid member of ");
+                lua_pushvalue(L, cls);
+                lua_pushliteral(L, " \"");
+                lua_pushvalue(L, cls - 1);
+                lua_pushliteral(L, "\"");
+                lua_concat(L, 6);
+                lua_error(L);
+            }
+            lua_settop(L, 2);
+        }
+    }
     lua_pushvalue(L, lua_upvalueindex(1));
     lua_insert(L, 1);
-    // Roblox's lookup is this one frame: the helper costs the script no
-    // extra C-call level, and may use the call-stack slack near the limit
-    // like any host frame (obfuscators probe both edges).
-    rove_mark_host_frame(L);
-    const bool neutral = L->nCcalls > 0;
-    if (neutral) L->nCcalls--;
-    lua_call(L, 2, 1);
-    if (neutral) L->nCcalls++;
+    host_call(L, 2, 1);
     return 1;
+}
+
+// Whether hookfunction (or hookmetamethod on a Lua metamethod) replaced this
+// function's body: the function object is the same, but calling it runs the
+// hook.
+static bool hooked_in_place(const Closure* cl) {
+    return cl->isC ? cl->c.f == hook_target : (cl->l.p->execflags & PEF_HOOK_FORWARD) != 0;
+}
+
+// __namecall of a host datatype with methods (upvalues: 1 the type's methods,
+// 2 its field getters or nil, 3 its __index, 4 its metatable, the one its
+// values are made with). Roblox dispatches obj:Method(...)
+// on its datatypes through a native __namecall too. The method is what
+// `obj.Method` gives, found without the lookup when the metatable's __index is
+// still the type's own and unhooked (an executor hook of __index sees every
+// lookup, as before) and the name is one of the type's methods; it then runs
+// in this very frame, so it sees the same call stack as when the VM called it
+// right after looking it up. (The lookup was a Luau helper call, plus a fresh
+// copy of the function for the datatypes that hand those out.)
+// Instances keep their own dispatch (instance_namecall, see LOP_NAMECALL);
+// signals, connections and enums have no __namecall, as on Roblox.
+int userdata_namecall(lua_State* L) {
+    const int argc = lua_gettop(L);
+    if (argc < 1) {
+        lua_pushliteral(L, "expected ':' not '.' calling member function");
+        lua_error(L);
+    }
+    TString* method = L->namecall;
+    if (!method) {
+        lua_pushliteral(L, "namecall method is unavailable");
+        lua_error(L);
+    }
+    const TValue* self = luaA_toobject(L, 1);
+    // At the C-call limit (see luaD_checkCstack in ldo.cpp): Roblox finds a
+    // method of an Instance or a math datatype natively, at no C-call depth,
+    // and so does this function, whichever way it finds it below. Signals,
+    // connections and enums have no __namecall on Roblox: there obj:Method()
+    // looks the method up through a metamethod call the script pays one
+    // level for, and fails with the script's position when that level is
+    // the limit.
+    if (LUAU_UNLIKELY(L->nCcalls >= LUAI_MAXCCALLS - 16)) {
+        if (L->nCcalls + 1 == LUAI_MAXCCALLS && rove_counted_namecall(L, self)) luaL_error(L, "C stack overflow");
+        rove_mark_host_frame(L);
+    }
+    const TValue* methods = luaA_toobject(L, lua_upvalueindex(1));
+    const TValue* getters = luaA_toobject(L, lua_upvalueindex(2));
+    const TValue* found = nullptr;
+    if (ttisuserdata(self) && uvalue(self)->metatable && ttistable(methods)) {
+        const TValue* index = luaH_getstr(uvalue(self)->metatable, L->global->tmname[TM_INDEX]);
+        if (ttisfunction(index) && luaO_rawequalObj(index, luaA_toobject(L, lua_upvalueindex(3))) &&
+            !hooked_in_place(clvalue(index)) &&
+            (!ttistable(getters) || ttisnil(luaH_getstr(hvalue(getters), method)))) {
+            const TValue* own = luaH_getstr(hvalue(methods), method);
+            if (ttisfunction(own) && clvalue(own)->isC && !hooked_in_place(clvalue(own))) found = own;
+        }
+    }
+    if (!found) {
+        // Another type's value, given to this __namecall called directly, is
+        // refused (Roblox's checks its self): the lookup below would find
+        // that value's own member and call it. A value only carrying this
+        // type's metatable is refused by that lookup.
+        const TValue* type = luaA_toobject(L, lua_upvalueindex(4));
+        if (ttisuserdata(self) && type != nullptr && ttistable(type) && rove_userdata::type_of(self) != hvalue(type) &&
+            uvalue(self)->metatable != hvalue(type)) {
+            const TValue* expected = luaH_getstr(hvalue(type), L->global->tmname[TM_TYPE]);
+            size_t len = 0;
+            const char* got = rove_value_typename(L, 1, &len);
+            luaL_error(L, "invalid argument #1 to '%s' (%s expected, got %s)", getstr(method),
+                ttisstring(expected) ? svalue(expected) : "userdata", got);
+        }
+        lua_rawcheckstack(L, 2);
+        setsvalue(L, L->top, method);
+        L->top++;
+        // Roblox's __namecall is this one frame, so the lookup made in its
+        // place costs the script nothing it can measure at either limit:
+        // it may use the call-stack slack like any host frame (without the
+        // mark a missing method raised "stack overflow" one call sooner than
+        // the lookup the VM made before), and it is not made from the one
+        // C-call count luaD_checkCstack reports as "C stack overflow" (one
+        // level deeper keeps it from yielding, see begin_nonyieldable; a
+        // second one steps over that count).
+        rove_mark_host_frame(L);
+        const int levels = L->nCcalls + 2 == LUAI_MAXCCALLS ? 2 : 1;
+        L->nCcalls += levels;
+        lua_gettable(L, 1);
+        L->nCcalls -= levels;
+        // What the VM reports when a method lookup gives no function.
+        if (lua_isnil(L, -1))
+            luaL_error(L, "attempt to call missing method '%s' of %s", getstr(method), luaT_objtypename(L, luaA_toobject(L, 1)));
+        if (!lua_isfunction(L, -1)) {
+            // Roblox's own datatypes: "X is not a valid member of CFrame".
+            luaG_rovenamecallcheck(L, luaA_toobject(L, 1), method);
+            luaL_error(L, "attempt to call a %s value", luaT_objtypename(L, luaA_toobject(L, -1)));
+        }
+        if (!clvalue(luaA_toobject(L, -1))->isC) {
+            lua_insert(L, 1);
+            return lua_callyieldable(L, argc, LUA_MULTRET);
+        }
+        found = luaA_toobject(L, -1);
+    }
+    // Become the method: its closure takes this frame's function slot
+    // (upvalues, continuation and debug name are read from there).
+    Closure* target = clvalue(found);
+    setobj2s(L, L->ci->func, found);
+    lua_settop(L, argc);
+    return target->c.f(L);
 }
 
 // Executor job environment __index (upvalues: executor globals, engine
@@ -717,8 +1085,7 @@ void run_co_hooks(lua_State* L, const char* key, int thread) {
     // out of the script's C-call depth, so a coroutine nested 199 deep still
     // starts like in Roblox. (A protected call that catches an error from a
     // hook restores its own saved depth.)
-    const unsigned short depth = L->nCcalls;
-    L->nCcalls = 0;
+    const CcallCounts saved = begin_uncounted(L, 0);
     // Likewise out of its call-stack depth (see luaD_growCI in ldo.cpp).
     rove_mark_host_frame(L);
     for (int i = 1; i <= count; i++) {
@@ -726,13 +1093,21 @@ void run_co_hooks(lua_State* L, const char* key, int thread) {
         lua_pushvalue(L, thread);
         lua_call(L, 1, 0);
     }
-    L->nCcalls = depth;
+    end_uncounted(L, saved);
     lua_pop(L, 1);
 }
 
 enum { CoError = -1, CoBreak = -2, CoPreempted = -3 };
 
 thread_local int rove_preempt_held = 0;
+
+// The host's note of a coroutine that ended where its scheduler does not see
+// it: finished or failed under a script's coroutine.resume or wrapped call
+// (closed = 0), or closed by coroutine.close (closed = 1). The host keeps its
+// scheduler records by thread address, and one left behind would be taken
+// over by the next thread the VM puts at that address. Atomic: every VM of
+// the process installs it, also VMs on other threads.
+std::atomic<void (*)(lua_State* co, int closed)> rove_thread_ended{nullptr};
 
 // Resume co with narg values from L's top. Returns the number of results moved
 // to L, or CoError (message on L), CoBreak or CoPreempted. can_yield says
@@ -758,6 +1133,12 @@ int co_resume(lua_State* L, lua_State* co, int narg, bool can_yield) {
     if (hold) rove_preempt_held++;
     const int status = lua_resume(co, L, narg);
     if (hold) rove_preempt_held--;
+    // co ended if it returned, or failed: its own status is then the error's.
+    // A resume the VM refused to start ("C stack overflow" at the C-call
+    // limit) also returns an error but leaves co suspended as it was.
+    void (*const ended)(lua_State*, int) = rove_thread_ended.load(std::memory_order_relaxed);
+    if (ended && (status == LUA_OK || (status != LUA_YIELD && status != LUA_BREAK && co->status == status)))
+        ended(co, 0);
     if (status == LUA_OK || status == LUA_YIELD) {
         const int nres = int(co->top - co->base);
         if (status == LUA_YIELD && nres == 1) {
@@ -785,10 +1166,10 @@ int co_resume(lua_State* L, lua_State* co, int narg, bool can_yield) {
                     lua_pushvalue(L, -3);                   // seconds
                     // Like the resume hooks, adopting a wait is internal
                     // bookkeeping, not an additional script call.
-                    const unsigned short depth = L->nCcalls;
-                    if (depth) --L->nCcalls;
+                    const CcallCounts saved = begin_uncounted(L, L->nCcalls ? L->nCcalls - 1 : 0);
+                    rove_mark_host_frame(L);
                     lua_call(L, 2, 0);
-                    L->nCcalls = depth;
+                    end_uncounted(L, saved);
                     lua_pop(L, 2);
                     return 0;
                 }
@@ -872,7 +1253,10 @@ int rove_auxwrap(lua_State* L) {
     run_co_hooks(L, kCoResumeHooks, -1);
     lua_pop(L, 1);
     const int narg = lua_gettop(L);
-    // A synchronous wrap shares its caller's native stack. Only scheduled
+    // A synchronous wrap shares its caller's native stack: the coroutine
+    // inherits this thread's C-call depth plus one, as in Luau's own auxwrap
+    // (checked on a Roblox server: 199 nested wraps call through, the 200th
+    // fails with "C stack overflow"; Luraph counts them). Only scheduled
     // tasks start a fresh budget; resetting it here permits unbounded recursion.
     return co_wrap_finish(L, co_resume(L, co, narg, lua_isyieldable(L) != 0));
 }
@@ -890,6 +1274,22 @@ int rove_cowrap(lua_State* L) {
     return 1;
 }
 
+// coroutine.close: the host's note (see rove_thread_ended), then the VM's own
+// function in this same frame, so argument errors, error positions, the C-call
+// depth and the finalizer continuation are the VM's. Atomic, as every VM of
+// the process installs it.
+std::atomic<lua_CFunction> vm_coclose{nullptr};
+
+int rove_coclose(lua_State* L) {
+    if (lua_State* co = lua_tothread(L, 1)) {
+        const int status = lua_costatus(L, co);
+        // The VM's close resets such a thread before anything else runs.
+        void (*const ended)(lua_State*, int) = rove_thread_ended.load(std::memory_order_relaxed);
+        if ((status == LUA_COFIN || status == LUA_COERR || status == LUA_COSUS) && ended) ended(co, 1);
+    }
+    return vm_coclose.load(std::memory_order_relaxed)(L);
+}
+
 void install_coroutine_c_wrappers(lua_State* L) {
     lua_getglobal(L, "coroutine");
     if (!lua_istable(L, -1)) {
@@ -905,6 +1305,16 @@ void install_coroutine_c_wrappers(lua_State* L) {
     lua_setfield(L, coroutine, "resume");
     lua_pushcfunction(L, rove_cowrap, "wrap");
     lua_setfield(L, coroutine, "wrap");
+    lua_getfield(L, coroutine, "close");
+    if (lua_iscfunction(L, -1)) {
+        Closure* close = clvalue(luaA_toobject(L, -1));
+        if (close->c.f != rove_coclose) {
+            vm_coclose.store(close->c.f, std::memory_order_relaxed);
+            lua_pushcclosurek(L, rove_coclose, "close", 0, close->c.cont);
+            lua_setfield(L, coroutine, "close");
+        }
+    }
+    lua_pop(L, 1);
     if (was_readonly) lua_setreadonly(L, coroutine, 1);
     lua_pop(L, 1);
 }
@@ -941,7 +1351,8 @@ extern "C" void rove_vm_install_default_namecall(lua_State* L, int index) {
     if (absent) {
         const bool was_readonly = lua_getreadonly(L, metatable) != 0;
         if (was_readonly) lua_setreadonly(L, metatable, 0);
-        lua_pushcclosurek(L, instance_namecall, nullptr, 0, continuation);
+        lua_pushvalue(L, metatable);
+        lua_pushcclosurek(L, instance_namecall, nullptr, 1, continuation);
         lua_rawsetfield(L, metatable, "__namecall");
         if (was_readonly) lua_setreadonly(L, metatable, 1);
         lua_pushvalue(L, metatable);
@@ -997,9 +1408,9 @@ extern "C" void rove_vm_closures_install(lua_State* L) {
              {"replaceclosure", hookfunction}, {"restorefunction", restorefunction},
              {"hookmetamethod", hookmetamethod}, {"clonefunction", clonefunction},
              {"clonefunc", clonefunction}, {"newcclosure", newcclosure},
-             {"isnewcclosure", isnewcclosure}, {"iscclosure", iscclosure},
-             {"islclosure", islclosure}, {"isexecutorclosure", isexecutorclosure},
-             {"getnamecallmethod", getnamecallmethod},
+             {"isnewcclosure", isnewcclosure}, {"newlclosure", newlclosure},
+             {"iscclosure", iscclosure}, {"islclosure", islclosure},
+             {"isexecutorclosure", isexecutorclosure}, {"getnamecallmethod", getnamecallmethod},
              {"setnamecallmethod", setnamecallmethod}, {"restorefunc", restorefunction},
              {"isfunctionhooked", isfunctionhooked}}) {
         lua_pushcfunction(L, item.second, item.first);
@@ -1093,6 +1504,7 @@ namespace {
 // Forward to the Luau function in upvalue 1, keeping yields (task.wait).
 int call_builtin(lua_State* L) {
     const int argc = lua_gettop(L);
+    rove_mark_host_frame(L);
     lua_pushvalue(L, lua_upvalueindex(1));
     lua_insert(L, 1);
     return lua_callyieldable(L, argc, LUA_MULTRET);
@@ -1117,6 +1529,7 @@ namespace {
 // frame directly above it, as under an executor's C function.
 int call_builtin_hidden(lua_State* L) {
     const int argc = lua_gettop(L);
+    rove_mark_host_frame(L);
     lua_pushvalue(L, lua_upvalueindex(1));
     lua_insert(L, 1);
     rove_hide_next_frame(L);
@@ -1139,6 +1552,7 @@ namespace {
 // Roblox's own member functions.
 int call_builtin_checked(lua_State* L) {
     const int argc = lua_gettop(L);
+    rove_mark_host_frame(L);
     lua_pushvalue(L, lua_upvalueindex(2));
     for (int i = 1; i <= argc; i++) lua_pushvalue(L, i);
     begin_nonyieldable(L);
@@ -1178,6 +1592,7 @@ int register_then_yield(lua_State* L) {
         lua_error(L);
     }
     const int argc = lua_gettop(L);
+    rove_mark_host_frame(L);
     lua_pushvalue(L, lua_upvalueindex(1));
     lua_insert(L, 1);
     begin_nonyieldable(L);
@@ -1204,6 +1619,13 @@ extern "C" int rove_vm_preempt_held(void) {
     return rove_preempt_held;
 }
 
+// Sets the function told of every coroutine that ends out of the scheduler's
+// sight (see rove_thread_ended). It runs inside the VM: it must not call into
+// Luau, raise or allocate VM memory.
+extern "C" void rove_vm_set_thread_ended(void (*hook)(lua_State* co, int closed)) {
+    rove_thread_ended.store(hook, std::memory_order_relaxed);
+}
+
 // Debug name of the running C function (for host error messages such as
 // "invalid argument #1 to 'cancel' (...)"), or null.
 extern "C" const char* rove_vm_current_cname(lua_State* L) {
@@ -1228,6 +1650,27 @@ extern "C" int rove_vm_clone_cfunction(lua_State* L) {
     lua_getfenv(L, 1);
     lua_setfenv(L, -2);
     return 1;
+}
+
+// A member the generated __index helper (mlua's =__mlua_index) found in the
+// type's methods or __index table: argument 1, for the self at 2 when that is
+// a value made with the type's metatable at 3, as a fresh copy when 4 is true
+// (see rove_vm_clone_cfunction); for any other self nil and what it is
+// ("table", "userdata", "Color3", ...). One call where the helper made two
+// (isfunction, then the copy) for a type whose methods are handed out fresh.
+extern "C" int rove_vm_member_for(lua_State* L) {
+    lua_settop(L, 4);
+    const TValue* type = luaA_toobject(L, 3);
+    if (!ttistable(type) || rove_userdata::type_of(luaA_toobject(L, 2)) != hvalue(type)) {
+        size_t len = 0;
+        const char* name = rove_value_typename(L, 2, &len);
+        lua_pushnil(L);
+        lua_pushlstring(L, name, len);
+        return 2;
+    }
+    const bool fresh = lua_toboolean(L, 4);
+    lua_settop(L, 1);
+    return fresh ? rove_vm_clone_cfunction(L) : 1;
 }
 
 // Nonzero when the running C function was called as obj:Method(...) on a
@@ -1351,7 +1794,35 @@ extern "C" void rove_vm_make_task_wait(lua_State* L) {
 // the code that resumed it. Nested scheduler resumptions are capped separately
 // and the innermost one fails with "C stack overflow" (task.spawn recursing
 // into itself runs 200 levels on Roblox).
+//
+// A resume made while a script runs (task.spawn, an event the script fires,
+// require) still runs on that script's native stack, under every level the
+// script and the threads below it hold. Those levels carry over: a thread
+// resumed there gets its own budget, but once more than kCarriedCcallsMax
+// (four full budgets) are held below it, the resume fails with "C stack
+// overflow" too. Without that, a task.spawn under each of 190 nested
+// coroutine.wrap calls, nested 201 times, put 38,000 levels on the native
+// stack and crashed the client (about 35 nestings fill a 2 MB stack). The
+// native stack guard in vendor/luau ldo.cpp (rove_cstack_resume_exhausted)
+// backs this up.
 namespace {
+constexpr int kScheduledDepthMax = 201;
+constexpr int kCarriedCcallsMax = 4 * LUAI_MAXCCALLS;
+
+// The scheduler resumes running on this OS thread's native stack, and the
+// C-call levels held under the innermost one: by each resuming thread, above
+// the level a fresh thread starts at (1).
+thread_local int scheduled_depth = 0;
+thread_local int scheduled_carried = 0;
+
+int carried_below(const lua_State* from) {
+    return scheduled_carried + (from->nCcalls > 1 ? from->nCcalls - 1 : 0);
+}
+
+bool scheduled_room(const lua_State* from) {
+    return scheduled_depth < kScheduledDepthMax && carried_below(from) <= kCarriedCcallsMax;
+}
+
 // The last scheduler resume that ended in an error, captured while the
 // thread's frames and error value are still intact (mlua replaces the value
 // with a traceback string afterwards). Read by the scheduler, which reports
@@ -1409,17 +1880,27 @@ void capture_resume_error(lua_State* co)
 
 extern "C" int rove_resume_scheduled(lua_State* co, lua_State* from, int narg)
 {
-    static thread_local int depth = 0;
-    const int limit = 201;
     const unsigned short saved = from->nCcalls;
-    from->nCcalls = depth >= limit ? LUAI_MAXCCALLS : 0;
-    depth++;
+    const int outer = scheduled_carried;
+    const bool room = scheduled_room(from);
+    scheduled_carried = carried_below(from);
+    from->nCcalls = room ? 0 : LUAI_MAXCCALLS;
+    scheduled_depth++;
     const int status = narg == -1 ? lua_resumeerror(co, from) : lua_resume(co, from, narg);
-    depth--;
+    scheduled_depth--;
+    scheduled_carried = outer;
     from->nCcalls = saved;
     if (status != LUA_OK && status != LUA_YIELD && status != LUA_ERRMEM)
         capture_resume_error(co);
     return status;
+}
+
+// Whether rove_resume_scheduled, called now from `from`, would start the
+// thread (the native stack aside). Immediate event deliveries are left queued
+// for the next resumption point instead of failing there.
+extern "C" int rove_resume_scheduled_room(lua_State* from)
+{
+    return scheduled_room(from) ? 1 : 0;
 }
 
 // The error captured for `co` by its last failed scheduler resume, if that was
@@ -1490,10 +1971,21 @@ static int vector_fallback(lua_State* L, int nargs, int nresults) {
     lua_pushvalue(L, lua_upvalueindex(1));
     lua_insert(L, 1);
     rove_mark_host_frame(L);
-    const bool neutral = L->nCcalls > 0;
-    if (neutral) L->nCcalls--;
-    const int status = lua_pcall(L, nargs, nresults, 0);
-    if (neutral) L->nCcalls++;
+    // The call stands in for this function's own body, so it costs the
+    // script no C-call level (and cannot yield, see begin_uncounted). A
+    // native function the script calls with the count exactly at
+    // LUAI_MAXCCALLS still runs (calling it costs no level); counting down
+    // from there would land on the one value luaD_checkCstack reports as
+    // "C stack overflow", so there the call counts up instead.
+    const bool neutral = L->nCcalls > 0 && L->nCcalls != LUAI_MAXCCALLS;
+    int status;
+    if (neutral && called_where_yieldable(L)) {
+        status = call_uncounted(L, L->nCcalls - 1, nargs, nresults, true);
+    } else {
+        if (neutral) L->nCcalls--;
+        status = lua_pcall(L, nargs, nresults, 0);
+        if (neutral) L->nCcalls++;
+    }
     if (status != LUA_OK) {
         // The host adds the calling script's position to argument errors
         // from the frame below it, which is this one; add the script's.
@@ -1508,6 +2000,11 @@ static int vector_fallback(lua_State* L, int nargs, int nresults) {
         lua_error(L);
     }
     return nresults == LUA_MULTRET ? lua_gettop(L) : nresults;
+}
+
+// The same fallback for the host's own native front ends (fast_paths.rs).
+extern "C" int rove_vm_fast_fallback(lua_State* L, int nargs, int nresults) {
+    return vector_fallback(L, nargs, nresults);
 }
 
 static int vector3_new(lua_State* L) {
@@ -1655,10 +2152,44 @@ extern "C" bool rove_is_builtin_index(lua_CFunction fn) {
     return fn == instance_index || fn == vector_index;
 }
 
-// Replaces the function on top (an Instance metatable's generated __index)
-// with the native instance_index around it.
+// Replaces the four values on top (an Instance metatable's generated __index,
+// its field getters, its methods and the host's own __index) with the native
+// instance_index over them.
 extern "C" void rove_vm_wrap_instance_index(lua_State* L) {
-    lua_pushcclosurek(L, instance_index, nullptr, 1, nullptr);
+    lua_pushcclosurek(L, instance_index, nullptr, 5, nullptr);
+}
+
+
+// Pops a type's methods, field getters, __index and metatable; pushes its
+// __namecall.
+extern "C" void rove_vm_make_userdata_namecall(lua_State* L) {
+    lua_pushcclosurek(L, userdata_namecall, nullptr, 4, continuation);
+}
+
+namespace {
+// Engine globals __index (upvalue: the VM's globals table). The DataModel and
+// Workspace can arrive after the engine table is built, so `game` and
+// `workspace` are read from the live globals; every other missing name is
+// nil. Every `game` or `workspace` a game script mentions comes through here
+// (as a host callback it cost about forty times a table read).
+int engine_env_index(lua_State* L) {
+    if (lua_type(L, 2) == LUA_TSTRING) {
+        size_t len = 0;
+        const char* name = lua_tolstring(L, 2, &len);
+        if ((len == 4 && std::memcmp(name, "game", 4) == 0) || (len == 9 && std::memcmp(name, "workspace", 9) == 0)) {
+            lua_pushvalue(L, 2);
+            lua_rawget(L, lua_upvalueindex(1));
+            return 1;
+        }
+    }
+    lua_pushnil(L);
+    return 1;
+}
+} // namespace
+
+// Replaces the globals table on top with the engine globals' __index.
+extern "C" void rove_vm_make_engine_env_index(lua_State* L) {
+    lua_pushcclosurek(L, engine_env_index, nullptr, 1, nullptr);
 }
 
 // Pops executor globals, engine globals and the shared-value table; pushes the

@@ -7647,7 +7647,9 @@ fn constraints_on_anchored_or_rigidly_joined_parts_are_inactive() -> mlua::Resul
 // the way the engine does for a game script, so the lookups run as a
 // LocalScript would (identity 2, no Plugin capability), in a world holding the
 // services a live session's server replicates, the hidden ones included
-// (RobloxReplicatedStorage, CSGDictionaryService, PlaceSettings...).
+// (RobloxReplicatedStorage, CSGDictionaryService, PlaceSettings...). The
+// fixture's ServerStorage, ServerScriptService and DataStoreService lines are
+// what a game script gets (see the next test), not the executor's nil.
 #[test]
 fn service_lookups_answer_like_a_real_client() {
     let mut nodes = vec![json!({"id":"game","class_name":"DataModel","name":"Game","parent":null,"properties":{},"server_owned":true})];
@@ -7735,6 +7737,71 @@ fn service_lookups_answer_like_a_real_client() {
     }
     let report: String = lua.globals().get("REPORT").expect("the lookups finished");
     assert!(report.is_empty(), "service lookups differ from a real 0.751 client:\n{report}");
+}
+
+/// Bee Swarm Simulator's shared HiveCombos module runs
+/// `local ServerStorage = game:GetService("ServerStorage")` and
+/// `ServerStorage:FindFirstChild("HiveComboList")` at its top level, and loads
+/// without an error on a real 0.751 client (26 Dec 2026): a game script's first
+/// GetService makes an empty ServerStorage there, as it makes
+/// ServerScriptService and DataStoreService (Brookhaven's DataModel held all
+/// three, 23 Dec 2026). Before that GetService, FindService gives nil and
+/// `game.ServerStorage` is no member. Rove answered nil to game scripts, so
+/// HiveCombos failed at line 175 and Runes, Hive Combos and HiveComboBorders
+/// never started.
+#[test]
+fn game_scripts_get_server_storage_from_get_service_on_the_client() {
+    let world = fixture();
+    let lua = Lua::new();
+    let sched = Rc::new(RefCell::new(super::scheduler::Scheduler::new()));
+    super::scheduler::install(&lua, &sched).unwrap();
+    super::install_bindings(&lua, &world).unwrap();
+    let scenario = lua.load(r#"
+        setthreadidentity(2)
+        local bad = {}
+        local function check(ok, what) if not ok then table.insert(bad, what) end end
+        for _, name in {"ServerStorage", "ServerScriptService", "DataStoreService"} do
+            check(game:FindService(name) == nil, name .. ": FindService before GetService")
+            check(game:FindFirstChildOfClass(name) == nil, name .. ": a child before GetService")
+            local ok, err = pcall(function() return game[name] end)
+            check(not ok and tostring(err):find(name .. " is not a valid member of DataModel", 1, true) ~= nil,
+                "game." .. name .. " before GetService: " .. tostring(err))
+            local service = game:GetService(name)
+            check(service ~= nil, name .. ": GetService gave nil")
+            if service then
+                check(service.ClassName == name and service.Name == name and service.Parent == game,
+                    name .. ": class, name and parent")
+                check(service.Archivable and #service:GetChildren() == 0, name .. ": archivable and empty")
+                check(game:GetService(name) == service and game:FindService(name) == service,
+                    name .. ": one service")
+                check(game:FindFirstChildOfClass(name) == service and game[name] == service,
+                    name .. ": a child of the DataModel after GetService")
+            end
+        end
+        -- HiveCombos' top level.
+        local ServerStorage = game:GetService("ServerStorage")
+        local ok, list = pcall(function() return ServerStorage:FindFirstChild("HiveComboList") end)
+        check(ok and list == nil, "HiveCombos:175: " .. tostring(list))
+        -- A server-only method fails with the client's message, not as an index of nil.
+        local okStore, storeErr = pcall(function() return game:GetService("DataStoreService"):GetDataStore("x") end)
+        check(not okStore and tostring(storeErr):find("DataStore can't be accessed from client", 1, true) ~= nil,
+            "GetDataStore: " .. tostring(storeErr))
+        -- The engine's locked services stay out of a game script's reach.
+        check(game:GetService("CoreGui") == nil and game:FindService("CoreGui") == nil, "CoreGui at identity 2")
+        REPORT = table.concat(bad, "\n")
+    "#).into_function().unwrap();
+    super::scheduler::enqueue(&lua, scenario, mlua::MultiValue::new()).unwrap();
+    // A debug build's first lookups can outlast one step's budget (the
+    // scheduler then preempts the thread and resumes it on the next step).
+    for _ in 0..20 {
+        let step = super::scheduler::step(&lua, &sched, std::time::Instant::now(), std::time::Duration::from_millis(60));
+        assert!(step.errors.is_empty(), "{:?}", step.errors);
+        if lua.globals().contains_key("REPORT").unwrap() {
+            break;
+        }
+    }
+    let report: String = lua.globals().get("REPORT").expect("the scenario finished");
+    assert!(report.is_empty(), "a game script's service lookups differ from a real 0.751 client:\n{report}");
 }
 
 /// The nodes a server sent for the deprecated-alias checks below, as read on

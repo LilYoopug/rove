@@ -158,6 +158,13 @@ pub trait AnimationBackend: Send + Sync {
     fn content_bytes(&self, _reference: &str) -> Result<Vec<u8>, AssetError> {
         Err(AssetError::LocalUnavailable)
     }
+    /// The bytes Roblox delivers for `reference` now, never a copy kept from
+    /// an earlier download. A model keeps its id when its owner publishes a
+    /// new version (Rayfield's interface does, and its script refuses any
+    /// other build), so a script's GetObjects reads the asset this way.
+    fn current_content_bytes(&self, reference: &str) -> Result<Vec<u8>, AssetError> {
+        self.content_bytes(reference)
+    }
     /// `content_bytes` for several references, handed to `each` one at a
     /// time (index, bytes). Hosts that can ask asset delivery for a batch at
     /// once do, as Roblox's client fetches the Sounds of a place.
@@ -291,7 +298,7 @@ impl AnimationAssetBackend {
                 .filter(|p| p.is_dir()),
             account,
             delivery: Mutex::new(()),
-            cdn: ureq::AgentBuilder::new()
+            cdn: crate::egress::agent_builder()
                 .timeout(Duration::from_secs(12))
                 .redirects(0)
                 .build(),
@@ -454,6 +461,17 @@ impl AnimationAssetBackend {
         let location = delivery_location(answer)?;
         self.cdn_bytes(id, &location)
     }
+    /// One CDN request: the real client's User-Agent with the live version,
+    /// set per request (this agent lives as long as the session). Accept is
+    /// set after it so the two keep the order ureq gives its own defaults.
+    fn cdn_request(&self, url: &str, remaining: Duration) -> ureq::Request {
+        self.cdn
+            .get(url)
+            .timeout(remaining)
+            .set("User-Agent", &crate::client_version::current_app_user_agent())
+            .set("Accept", "*/*")
+            .set("Accept-Encoding", "identity")
+    }
     /// The bytes at a delivery `location` for asset `id`, decrypted when its key is registered.
     fn cdn_bytes(&self, id: u64, location: &str) -> Result<Vec<u8>, AssetError> {
         let mut current = cdn_url(location)?;
@@ -464,13 +482,7 @@ impl AnimationAssetBackend {
                 return Err(AssetError::DownloadFailed);
             }
             // This separate agent has no cookie or account headers, including on redirects.
-            let response = match self
-                .cdn
-                .get(current.as_str())
-                .timeout(remaining)
-                .set("Accept-Encoding", "identity")
-                .call()
-            {
+            let response = match self.cdn_request(current.as_str(), remaining).call() {
                 Ok(response) => response,
                 Err(ureq::Error::Status(_, response)) => response,
                 Err(_) => return Err(AssetError::DownloadFailed),
@@ -510,10 +522,22 @@ fn decal_texture_id(xml: &[u8]) -> Option<u64> {
         .trim();
     digits.parse().ok().filter(|id| *id > 0)
 }
+#[cfg(test)]
+thread_local! {
+    /// A test's own asset cache folder, for the thread it runs on.
+    static TEST_CACHE_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
 /// Decrypt a downloaded payload when its asset id is registered.
 /// Directory for downloaded animation assets: ROVE_ASSET_CACHE, else
 /// $XDG_CACHE_HOME/rove/assets or ~/.cache/rove/assets.
 fn cache_dir() -> Option<PathBuf> {
+    #[cfg(test)]
+    {
+        if let Some(dir) = TEST_CACHE_DIR.with(|dir| dir.borrow().clone()) {
+            return Some(dir);
+        }
+    }
     if let Some(dir) = std::env::var_os("ROVE_ASSET_CACHE") {
         return Some(PathBuf::from(dir));
     }
@@ -619,6 +643,13 @@ fn cdn_url(raw: &str) -> Result<url::Url, AssetError> {
 impl AnimationBackend for AnimationAssetBackend {
     fn content_bytes(&self, reference: &str) -> Result<Vec<u8>, AssetError> {
         self.platform_audio_bytes(reference)
+    }
+
+    fn current_content_bytes(&self, reference: &str) -> Result<Vec<u8>, AssetError> {
+        match Reference::parse(reference)? {
+            Reference::Local(path) => self.local_bytes(&path),
+            Reference::Roblox(id) => self.download(id),
+        }
     }
 
     fn content_bytes_each(&self, references: &[String], each: &mut dyn FnMut(usize, Result<Vec<u8>, AssetError>)) {

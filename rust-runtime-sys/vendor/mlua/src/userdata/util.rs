@@ -242,12 +242,14 @@ pub(crate) unsafe fn init_userdata_metatable(
                     }
                 }
                 // Rove: the type name, for the datatypes whose methods are
-                // handed out fresh on every index.
-                check_stack(state, 1)?;
+                // handed out fresh on every index, and the metatable, which
+                // its values were made with.
+                check_stack(state, 2)?;
                 rawget_field(state, metatable, "__type")?;
+                ffi::lua_pushvalue(state, metatable);
 
                 // Generate `__index`
-                protect_lua!(state, 5, 1, fn(state) ffi::lua_call(state, 4, 1))?;
+                protect_lua!(state, 6, 1, fn(state) ffi::lua_call(state, 5, 1))?;
 
                 // Rove: Instance's __index is one native function, like
                 // Roblox's (scripts locate it on an error's stack).
@@ -255,13 +257,59 @@ pub(crate) unsafe fn init_userdata_metatable(
                 rawget_field(state, metatable, "__type")?;
                 let mut len = 0usize;
                 let name = ffi::lua_tolstring(state, -1, &mut len);
-                let instance = !name.is_null() && std::slice::from_raw_parts(name as *const u8, len) == b"Instance";
+                let type_name: &[u8] = if name.is_null() { b"" } else { std::slice::from_raw_parts(name as *const u8, len) };
+                let instance = type_name == b"Instance";
+                // Types whose obj:Method(...) is not dispatched by the native
+                // __namecall below (see there).
+                let own_dispatch = instance
+                    || matches!(type_name, b"RBXScriptSignal" | b"RBXScriptConnection" | b"EnumItem" | b"Enum" | b"Enums");
                 ffi::lua_pop(state, 1);
                 if instance {
                     unsafe extern "C-unwind" {
                         fn rove_vm_wrap_instance_index(state: *mut ffi::lua_State);
                     }
-                    protect_lua!(state, 1, 1, fn(state) rove_vm_wrap_instance_index(state))?;
+                    // The native __index does the generated helper's steps
+                    // itself: it gets the getters, the methods and the
+                    // type's own __index besides the helper, and the
+                    // metatable its values are made with.
+                    check_stack(state, 7)?;
+                    for &idx in &[field_getters, methods] {
+                        if let Some(idx) = idx {
+                            ffi::lua_pushvalue(state, idx);
+                        } else {
+                            ffi::lua_pushnil(state);
+                        }
+                    }
+                    rawget_field(state, metatable, "__index")?;
+                    ffi::lua_pushvalue(state, metatable);
+                    protect_lua!(state, 5, 1, fn(state) rove_vm_wrap_instance_index(state))?;
+                }
+                // Rove: obj:Method(...) on a host datatype goes through a
+                // native __namecall, like Roblox's (the type's methods, its
+                // field getters, the __index just made and the metatable its
+                // values are made with). A type without
+                // an `__index` of its own keeps its methods in the `__index`
+                // table. Instances have their own dispatch, and signals,
+                // connections and enums have no __namecall on Roblox either.
+                if !own_dispatch && (methods.is_some() || index_type == ffi::LUA_TTABLE) {
+                    unsafe extern "C-unwind" {
+                        fn rove_vm_make_userdata_namecall(state: *mut ffi::lua_State);
+                    }
+                    check_stack(state, 6)?;
+                    match methods {
+                        Some(idx) => ffi::lua_pushvalue(state, idx),
+                        None => {
+                            rawget_field(state, metatable, "__index")?;
+                        }
+                    }
+                    match field_getters {
+                        Some(idx) => ffi::lua_pushvalue(state, idx),
+                        None => ffi::lua_pushnil(state),
+                    }
+                    ffi::lua_pushvalue(state, -3);
+                    ffi::lua_pushvalue(state, metatable);
+                    protect_lua!(state, 4, 1, fn(state) rove_vm_make_userdata_namecall(state))?;
+                    rawset_field(state, metatable, "__namecall")?;
                 }
             }
             _ => mlua_panic!("improper `__index` type: {}", index_type),
@@ -346,6 +394,20 @@ unsafe extern "C-unwind" fn lua_isnamecall_impl(state: *mut ffi::lua_State) -> c
     1
 }
 
+// Rove: nil when the value at 1 is a userdata made with the metatable at 2
+// (a value of that type), else what it is ("table", "userdata", "Color3", ...).
+unsafe extern "C-unwind" fn lua_selftype_impl(state: *mut ffi::lua_State) -> c_int {
+    let made_with = crate::util::rove_userdata_type_metatable(state, 1);
+    if !made_with.is_null() && made_with == ffi::lua_topointer(state, 2) {
+        ffi::lua_pushnil(state);
+    } else {
+        let mut len = 0usize;
+        let name = crate::util::rove_value_typename(state, 1, &mut len);
+        ffi::lua_pushlstring(state, name, len);
+    }
+    1
+}
+
 unsafe extern "C-unwind" fn lua_isfunction_impl(state: *mut ffi::lua_State) -> c_int {
     ffi::lua_pushboolean(state, ffi::lua_isfunction(state, -1));
     1
@@ -357,8 +419,9 @@ unsafe extern "C-unwind" fn lua_istable_impl(state: *mut ffi::lua_State) -> c_in
 }
 
 unsafe extern "C-unwind" {
-    // rust-runtime-sys (vm_closures.cpp): a fresh copy of a C function.
-    fn rove_vm_clone_cfunction(state: *mut ffi::lua_State) -> c_int;
+    // rust-runtime-sys (vm_closures.cpp): a found member, for a self that is
+    // a value of the type, as a fresh copy for the types that hand those out.
+    fn rove_vm_member_for(state: *mut ffi::lua_State) -> c_int;
 }
 
 unsafe fn init_userdata_metatable_index(state: *mut ffi::lua_State) -> Result<()> {
@@ -370,17 +433,11 @@ unsafe fn init_userdata_metatable_index(state: *mut ffi::lua_State) -> Result<()
 
     // Create and cache `__index` generator
     let code = cr#"
-        local error, isfunction, istable, clone, isnamecall = ...
+        local error, isfunction, istable, isnamecall, selftype, memberfor = ...
         -- Roblox makes a fresh function each time one of these datatypes'
-        -- methods is indexed (Vector2.one.Dot ~= Vector2.one.Dot).
+        -- methods is indexed (Vector2.one.Dot ~= Vector2.one.Dot): see memberfor.
         local FRESH = { Vector2 = true, Color3 = true, UDim2 = true, Random = true, DateTime = true, CFrame = true,
             RBXScriptSignal = true, RBXScriptConnection = true }
-        local function method_value(fresh, value)
-            if fresh and isfunction(value) then
-                return clone(value)
-            end
-            return value
-        end
         -- Rove: Roblox's member lookup rules. Most datatypes reject a
         -- non-string key; these quote it ('1' is not a valid member of X)
         -- and the Instance/Enum family looks numbers up as strings.
@@ -424,23 +481,44 @@ unsafe fn init_userdata_metatable_index(state: *mut ffi::lua_State) -> Result<()
             end
             error(key .. " is not a valid member of " .. t)
         end
-        return function (__index, field_getters, methods, typename)
+        return function (__index, field_getters, methods, typename, metatable)
             local fresh = FRESH[typename] == true
+            -- Rove: a self that is no value of this type (a table or another
+            -- value a script gave the type's metatable) is refused before a
+            -- member is looked up for it, as Roblox's own __index refuses it.
+            -- Field getters check their self themselves; `memberfor` checks
+            -- it with the member it hands out.
+            local function refuse(key, got)
+                if type(key) == "string" then
+                    error("invalid argument #1 to '" .. key .. "' (" .. typename .. " expected, got " .. got .. ")")
+                end
+                error("invalid argument #1 (" .. typename .. " expected, got " .. got .. ")")
+            end
+            local function checkself(self, key)
+                local got = selftype(self, metatable)
+                if got ~= nil then
+                    refuse(key, got)
+                end
+            end
             -- Common case: has field getters and index is a table
             if field_getters ~= nil and methods == nil and istable(__index) then
                 return function (self, key)
                     if type(key) ~= "string" then
+                        checkself(self, key)
                         key = badkey(self, key)
                     end
                     local field_getter = field_getters[key]
                     if field_getter ~= nil then
                         return field_getter(self)
                     end
-                    local value = __index[key]
+                    local value, got = memberfor(__index[key], self, metatable, fresh)
+                    if got ~= nil then
+                        refuse(key, got)
+                    end
                     if value == nil then
                         unknown(self, key)
                     end
-                    return method_value(fresh, value)
+                    return value
                 end
             end
 
@@ -449,6 +527,7 @@ unsafe fn init_userdata_metatable_index(state: *mut ffi::lua_State) -> Result<()
             local instance = typename == "Instance"
             return function (self, key)
                 if type(key) ~= "string" then
+                    checkself(self, key)
                     key = badkey(self, key)
                 end
                 if field_getters ~= nil then
@@ -470,21 +549,30 @@ unsafe fn init_userdata_metatable_index(state: *mut ffi::lua_State) -> Result<()
                 if methods ~= nil then
                     local method = methods[key]
                     if method ~= nil then
-                        return method_value(fresh, method)
+                        local value, got = memberfor(method, self, metatable, fresh)
+                        if got ~= nil then
+                            refuse(key, got)
+                        end
+                        return value
                     end
                 end
 
                 if isfunction(__index) then
+                    -- The type's own __index checks its self.
                     return __index(self, key)
                 elseif __index == nil then
+                    checkself(self, key)
                     unknown(self, key)
                     error(tostring(key) .. " is not a valid member of " .. typeof(self))
                 else
-                    local value = __index[key]
+                    local value, got = memberfor(__index[key], self, metatable, fresh)
+                    if got ~= nil then
+                        refuse(key, got)
+                    end
                     if value == nil and ruled(typeof(self)) then
                         unknown(self, key)
                     end
-                    return method_value(fresh, value)
+                    return value
                 end
             end
         end
@@ -497,9 +585,10 @@ unsafe fn init_userdata_metatable_index(state: *mut ffi::lua_State) -> Result<()
         ffi::lua_pushcfunction(state, lua_error_impl);
         ffi::lua_pushcfunction(state, lua_isfunction_impl);
         ffi::lua_pushcfunction(state, lua_istable_impl);
-        ffi::lua_pushcfunction(state, rove_vm_clone_cfunction);
         ffi::lua_pushcfunction(state, lua_isnamecall_impl);
-        ffi::lua_call(state, 5, 1);
+        ffi::lua_pushcfunction(state, lua_selftype_impl);
+        ffi::lua_pushcfunction(state, rove_vm_member_for);
+        ffi::lua_call(state, 6, 1);
 
         #[cfg(feature = "luau-jit")]
         if ffi::luau_codegen_supported() != 0 {

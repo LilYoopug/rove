@@ -7,14 +7,25 @@ pub(crate) const EXECUTOR_VERSION: &str = "1.00";
 /// `request()`'s User-Agent, `Name/Version` as Luarmor's executor guide asks
 /// (game:HttpGet sends Roblox's own, `Roblox/WinInet`).
 pub const EXECUTOR_USER_AGENT: &str = "Rove/1.00";
+/// The User-Agent of `game:HttpGet`/`HttpPost`. Luarmor's loader is fetched
+/// with it, and Luarmor accepted Rove with exactly this value, the one its
+/// executor guide names; with another one its loader kicks with "Your
+/// executor is not supported by Luarmor". It is deliberately not the join's
+/// own User-Agent (`client_version::AGENT_PREFIX`, the macOS client's).
+pub const GAME_HTTP_USER_AGENT: &str = "Roblox/WinInet";
 pub mod account_auth;
 pub mod allocation;
 pub mod client_version;
+pub mod supported_version;
 pub mod asset_crypto;
 mod animation_queue;
 pub mod bytecode_format;
 pub mod capture_replay;
 pub mod dashboard;
+/// Where a worker's network traffic leaves: directly or through its account's proxy (features wave A).
+pub mod egress;
+/// Live control of a running session: world view, player input and chat (features wave A).
+pub mod live_ops;
 mod codecs;
 mod json_bounds;
 #[cfg(test)]

@@ -50,6 +50,13 @@ use tokio::{
 };
 
 const QUEUE_BYTES: usize = 8 * 1024 * 1024;
+/// Received reliable messages the reader tasks may queue for the session loop;
+/// `QUEUE_BYTES` bounds their memory. A reader stamps a message's arrival when
+/// it takes it off its stream, so a short queue (it was 32) stopped the readers
+/// a fraction of a second into a busy VM and the rest of a long script's
+/// traffic was stamped when the VM let go (Crossroads, 19 s held: the server's
+/// step clock fell 4,274 steps behind) instead of when it came in.
+const QUEUE_MESSAGES: usize = 16_384;
 /// How long a closing session keeps reading frames the server sent before it
 /// closed (its kick or disconnect reason).
 const LATE_FRAME_WAIT: Duration = Duration::from_millis(500);
@@ -62,6 +69,10 @@ const BYTECODE_RANGE_CAPABILITY: u64 = 0x10_0000;
 const ISR_OFFSET_WINDOW: Duration = Duration::from_secs(3);
 
 use crate::live_physics::physics_hz;
+
+/// AFK mode (`--join-only`, `run_presence`): the replication stream read for
+/// what the connection needs, with no world kept.
+mod presence;
 
 #[derive(Default)]
 struct PhysicsOutput {
@@ -1238,6 +1249,10 @@ struct ReceivedWorld {
     /// The server's world step, from the replicated `server_step` items
     /// (server-authority input frames are scheduled from it).
     input_clock: crate::input_sender::ServerStepClock,
+    /// When the message being routed arrived from the network. A busy VM
+    /// can keep a received message waiting seconds before this owner decodes
+    /// it; the server's step is timed from its arrival, not from then.
+    received_at: Option<Instant>,
     input_packets_built: u64,
     /// ISR packet step minus the step clock's estimate when it arrived:
     /// (count, min, max, last). A report is late, never early, so this is
@@ -1288,6 +1303,9 @@ struct ReceivedWorld {
     unhandled_game_packets: BTreeMap<u8, u64>,
     /// What the network inspector shows for the packet being handled.
     net_note: Option<NetNote>,
+    /// AFK mode (`--join-only`): no world and no VM; the replication stream is
+    /// read only for what the connection needs (see `presence`).
+    presence: Option<presence::Presence>,
 }
 impl ReceivedWorld {
     fn new(user_id: u64) -> Result<Self, &'static str> {
@@ -1379,6 +1397,7 @@ impl ReceivedWorld {
             owned_part_clock: SimulationStepClock::new(),
             prediction_started: Instant::now(),
             input_clock: Default::default(),
+            received_at: None,
             input_packets_built: 0,
             isr_step_vs_clock: (0, i32::MAX, i32::MIN, 0),
             isr_step_gaps: Default::default(),
@@ -1421,7 +1440,16 @@ impl ReceivedWorld {
             handled_auxiliary_packets: BTreeMap::new(),
             unhandled_game_packets: BTreeMap::new(),
             net_note: None,
+            presence: None,
         })
+    }
+    /// This client's scope: from the received world, or in AFK mode from the
+    /// replication decoder that reads the stream without a world.
+    fn scope(&self) -> Option<u64> {
+        match &self.presence {
+            Some(presence) => presence.scope(),
+            None => self.core.scope(),
+        }
     }
     #[allow(dead_code)]
     fn ingest(&mut self, payload: &[u8]) -> Result<Vec<Vec<u8>>, &'static str> {
@@ -1532,6 +1560,21 @@ impl ReceivedWorld {
         remote_ts_ms: Option<u64>,
     ) -> Result<Vec<Vec<u8>>, &'static str> {
         let kind = *payload.first().ok_or("empty-game-packet")?;
+        if self.presence.is_some() {
+            return self.route_presence(channel, kind, payload);
+        }
+        self.route_app4_common(channel, kind, payload, remote_ts_ms)
+    }
+    /// The routing every session shares (AFK mode uses it for the packets it
+    /// keeps: markers, disconnects, place-id verification, early pings, the
+    /// auxiliary packets).
+    fn route_app4_common(
+        &mut self,
+        channel: u32,
+        kind: u8,
+        payload: &[u8],
+        remote_ts_ms: Option<u64>,
+    ) -> Result<Vec<Vec<u8>>, &'static str> {
         match (channel, kind) {
             (_, 147) => {
                 let config = decode_protocol_sync_packet(payload)?;
@@ -1547,7 +1590,7 @@ impl ReceivedWorld {
             (_, 132 | 176) => {
                 let normalized: Option<[u8; 5]> = (payload.len() == 5)
                     .then(|| [132, payload[1], payload[2], payload[3], payload[4]]);
-                if self.core.scope().is_some() {
+                if self.scope().is_some() {
                     let Some(marker_payload) = normalized.as_ref() else {
                         return Err("marker-rejected");
                     };
@@ -1566,7 +1609,7 @@ impl ReceivedWorld {
                     Ok(vec![])
                 }
             }
-            (3, 131) if self.core.scope().is_none() => {
+            (3, 131) if self.scope().is_none() => {
                 let counts = PingCounts::from_packet(payload)?;
                 match decode_ping_packet(payload) {
                     Ok(items) => self.validated_pings.extend(items),
@@ -1857,7 +1900,7 @@ impl ReceivedWorld {
                 .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
             self.prediction.isr_step = None;
             if let (Some(step), Some(clock)) = (label, self.input_clock.snapshot()) {
-                let now = Instant::now();
+                let now = self.received_at.unwrap_or_else(Instant::now);
                 let gap = step.wrapping_sub(clock.estimate(now)) as i32;
                 let entry = &mut self.isr_step_vs_clock;
                 *entry = (entry.0 + 1, entry.1.min(gap), entry.2.max(gap), gap);
@@ -2224,16 +2267,14 @@ impl ReceivedWorld {
         )
         .unwrap_or(u64::MAX);
         self.owned_parts.legacy_pv_confirmed = self.core.instance_state_legacy_pv_confirmed();
-        // Build frames whenever either PV format is sendable; the encoding
-        // (legacy vs AdaptivePV) is chosen per record below.
-        let legacy_pv_sendable = self.core.instance_state_legacy_pv_sendable();
-        let pv_sendable =
-            legacy_pv_sendable || self.core.instance_state_adaptive_pv_sendable();
+        // Frames are built only once the connection's PV format is known: a
+        // record in the other format ends the session (260).
+        let pv_format = self.core.instance_state_pv_send_format();
         let simulated = self.owned_parts.advance(
             &view,
             &self.rpc_class_parents,
             local_owner,
-            pv_sendable,
+            pv_format.is_some(),
             self.prediction_started.elapsed().as_secs_f64(),
         );
         self.stage_timings
@@ -2265,7 +2306,9 @@ impl ReceivedWorld {
                 }, written.contains(&part.id))
             }).collect()
         };
-        let send_adaptive = !legacy_pv_sendable;
+        // Bodies simulated earlier wait too while the format is unknown again.
+        let parts = if pv_format.is_some() { parts } else { Vec::new() };
+        let send_adaptive = pv_format == Some(rove_client_core::instance_state::PvSendFormat::Adaptive);
         for part in parts {
             match crate::isr_sender::record(schema, &view, &part, send_adaptive) {
                 Ok(record) => {
@@ -2767,80 +2810,8 @@ impl ReceivedWorld {
         Ok(())
     }
     fn observe(&mut self, record: &SessionRecord) -> Result<(), &'static str> {
-        if record.pings.len() > crate::ping_responder::MAX_PING_ITEMS {
-            return Err("committed-ping-batch-limit");
-        }
-        let mut pings = Vec::with_capacity(record.pings.len());
-        for ping in &record.pings {
-            let kind = ping["kind"]
-                .as_u64()
-                .and_then(|v| u8::try_from(v).ok())
-                .filter(|k| matches!(*k, 5 | 6))
-                .ok_or("invalid-committed-ping")?;
-            let flags = ping["flags"]
-                .as_u64()
-                .and_then(|v| u8::try_from(v).ok())
-                .filter(|f| *f <= 0x1f)
-                .ok_or("invalid-committed-ping")?;
-            if flags & !5 == 0 {
-                pings.push(PingItem::from_record(ping).map_err(|_| "invalid-committed-ping")?);
-            } else {
-                let timestamp = ping["timestamp"].as_u64().ok_or("invalid-committed-ping")?;
-                let first_word = ping["first_word"]
-                    .as_u64()
-                    .and_then(|v| u32::try_from(v).ok())
-                    .ok_or("invalid-committed-ping")?;
-                let trailer = ping["trailer_words"]
-                    .as_array()
-                    .filter(|a| a.len() == 2)
-                    .ok_or("invalid-committed-ping")?;
-                let t0 = trailer[0]
-                    .as_u64()
-                    .and_then(|v| u32::try_from(v).ok())
-                    .ok_or("invalid-committed-ping")?;
-                let t1 = trailer[1]
-                    .as_u64()
-                    .and_then(|v| u32::try_from(v).ok())
-                    .ok_or("invalid-committed-ping")?;
-                let unreliable = ping["unreliable"]
-                    .as_bool()
-                    .ok_or("invalid-committed-ping")?;
-                let synthetic = if kind == 6 || flags & 1 != 0 {
-                    json!({
-                        "kind": 6,
-                        "flags": 0,
-                        "timestamp": timestamp,
-                        "first_word": first_word,
-                        "reply_words": [],
-                        "trailer_words": [t0, t1],
-                        "unreliable": unreliable,
-                        "extra_word": Value::Null,
-                    })
-                } else {
-                    json!({
-                        "kind": 5,
-                        "flags": 4,
-                        "timestamp": timestamp,
-                        "first_word": first_word,
-                        "reply_words": [],
-                        "trailer_words": [t0, t1],
-                        "unreliable": unreliable,
-                        "extra_word": 0u32,
-                    })
-                };
-                pings
-                    .push(PingItem::from_record(&synthetic).map_err(|_| "invalid-committed-ping")?);
-            }
-        }
-        // Tag 12: ReplicatedFirst has finished replicating (it arrives long
-        // before 13, the end of the initial world).
-        if record.tags.contains(&12) {
-            self.milestones.mark("replicated_first_tag");
-        }
-        if !self.initial_tag && record.tags.contains(&13) {
-            self.initial_tag = true;
-            self.milestones.mark("initial_world_tag");
-        }
+        let pings = committed_pings(&record.pings)?;
+        self.observe_tags(&record.tags);
         for ping in &record.pings {
             self.pings.observe(
                 ping["kind"].as_u64().ok_or("invalid-committed-ping")? as u8,
@@ -2892,7 +2863,7 @@ impl ReceivedWorld {
                         {
                             self.last_isr_timestamp_step = Some(step);
                         }
-                        self.input_clock.observe(step, Instant::now());
+                        self.input_clock.observe(step, self.received_at.unwrap_or_else(Instant::now));
                     }
                 }
                 Some("stream_pin") => {
@@ -2911,6 +2882,11 @@ impl ReceivedWorld {
             self.region_records.observe(region);
         }
         self.streaming.observe(record.regions.iter().chain(&pinned_regions));
+        if self.streaming.wants_target_radius() {
+            if let Some(studs) = self.core.world_view().as_ref().and_then(received_streaming_target_radius) {
+                self.streaming.set_target_radius(studs);
+            }
+        }
         if let Some(packet) = self
             .streaming
             .capacity_update(Instant::now(), || rove_client_core::memory::current_process_rss_bytes().ok())
@@ -3004,8 +2980,165 @@ impl ReceivedWorld {
         self.owned_parts.observe_replication(record);
         Ok(())
     }
+    /// Tag 12: ReplicatedFirst has finished replicating (it arrives long
+    /// before 13, the end of the initial world, which the markers wait for).
+    fn observe_tags(&mut self, tags: &[i32]) {
+        if tags.contains(&12) {
+            self.milestones.mark("replicated_first_tag");
+        }
+        if !self.initial_tag && tags.contains(&13) {
+            self.initial_tag = true;
+            self.milestones.mark("initial_world_tag");
+        }
+    }
+    /// AFK mode: one game packet. What the connection needs is handled as in
+    /// a normal session; what only builds the world is counted and dropped
+    /// (see `presence`).
+    fn route_presence(&mut self, channel: u32, kind: u8, payload: &[u8]) -> Result<Vec<Vec<u8>>, &'static str> {
+        let counters = self.presence.as_ref().expect("presence session").counters.clone();
+        match kind {
+            // A schema or globals packet that can't be read is skipped, as a
+            // normal live session skips it (`skip_decode_errors`).
+            151 | 129 => {
+                counters.kept();
+                let presence = self.presence.as_mut().expect("presence session");
+                let read = if kind == 151 { presence.install_schema(payload) } else { presence.globals(payload) };
+                match read {
+                    Ok(()) => self.milestones.mark(if kind == 151 { "schema" } else { "globals" }),
+                    Err(error) => note_rejected_packet(&mut self.rejected_packet_reasons, payload, error),
+                }
+                Ok(vec![])
+            }
+            147 => {
+                counters.kept();
+                let config = decode_protocol_sync_packet(payload)?;
+                let legacy_pv = config
+                    .iter()
+                    .rev()
+                    .find(|(name, _)| name == "DebugAdaptivePVCompressor")
+                    .is_some_and(|(_, value)| value.eq_ignore_ascii_case("false") || value == "0");
+                self.presence.as_mut().expect("presence session").set_legacy_pv(legacy_pv);
+                self.server_feature_count = Some(config.len());
+                Ok(vec![])
+            }
+            // The server's pings before the globals arrive: answered as always.
+            131 if channel == 3 && self.scope().is_none() => {
+                counters.kept();
+                self.route_app4_common(channel, kind, payload, None)
+            }
+            131 => {
+                // Read for its pings, tags, local player and regions, then dropped.
+                counters.dropped(kind, payload.len());
+                let read = self.presence.as_mut().expect("presence session").read(payload);
+                counters.read(read.is_ok());
+                // What reading it allocated goes back to the system at once,
+                // as after every batch of a normal session.
+                crate::memory_maintenance::between_batches();
+                match read {
+                    Ok(transaction) => {
+                        self.observe_presence(&transaction)?;
+                        Ok(self.flush_markers())
+                    }
+                    // Unreadable (as a normal session would skip it): its
+                    // world was never going to be kept anyway.
+                    Err(error) => {
+                        note_rejected_packet(&mut self.rejected_packet_reasons, payload, error);
+                        Ok(vec![])
+                    }
+                }
+            }
+            kind if presence::world_packet(kind) => {
+                counters.dropped(kind, payload.len());
+                if crate::net_inspector::log_on() {
+                    let mut note = NetNote::new(crate::net_inspector::Category::Replication, || {
+                        ("World data (dropped: AFK mode)".into(), Vec::new())
+                    });
+                    note.action = Some(crate::net_inspector::Action::Ignored);
+                    self.net_note = Some(note);
+                }
+                Ok(vec![])
+            }
+            _ => {
+                counters.kept();
+                self.route_app4_common(channel, kind, payload, None)
+            }
+        }
+    }
+    /// AFK mode: what one read replication packet tells the connection.
+    fn observe_presence(&mut self, transaction: &rove_client_core::replication::PacketTransaction) -> Result<(), &'static str> {
+        let pings = committed_pings(&transaction.pings)?;
+        self.observe_tags(&transaction.tags);
+        for ping in &transaction.pings {
+            self.pings.observe(
+                ping["kind"].as_u64().ok_or("invalid-committed-ping")? as u8,
+                ping["flags"].as_u64().ok_or("invalid-committed-ping")? as u8,
+            );
+        }
+        let presence = self.presence.as_ref().expect("presence session");
+        presence.counters.answered(pings.len());
+        self.validated_pings.extend(pings);
+        if let Some(player) = &presence.local_player {
+            self.player_ids.insert(player.clone());
+        }
+        // Streaming regions, as a normal session reports its capacity for
+        // them (the AFK profile: low memory, the server's minimum radius).
+        let mut pinned: Vec<Value> = Vec::new();
+        for meta in &transaction.metadata {
+            if meta.get("kind").and_then(Value::as_str) == Some("stream_pin") {
+                if let Some(regions) = meta.get("regions").and_then(Value::as_array) {
+                    pinned.extend(regions.iter().cloned());
+                }
+            }
+        }
+        self.regions += (transaction.regions.len() + pinned.len()) as u64;
+        self.streaming.observe(transaction.regions.iter().chain(&pinned));
+        if let Some(packet) = self
+            .streaming
+            .capacity_update(Instant::now(), || rove_client_core::memory::current_process_rss_bytes().ok())
+        {
+            self.pending_capacity = Some(packet);
+        }
+        // The server teleports the local player (a lobby sending it into a
+        // round): followed as in a normal session.
+        let local = presence.local_player.clone();
+        for event in &transaction.events {
+            let id = event["key"].as_str().unwrap_or_default();
+            if local.as_deref() != Some(id) || event["arguments"][0].as_u64() != Some(0) {
+                continue;
+            }
+            match event["name"].as_str() {
+                Some("OnTeleport") => self.teleport_place = event["arguments"][1].as_u64().filter(|p| *p > 0),
+                Some("OnTeleportInternal") if !crate::session_control::teleport_pending() => {
+                    if let Some(request) = crate::session_control::TeleportRequest::from_info(
+                        self.teleport_place.unwrap_or(0), &event["arguments"][1])
+                    {
+                        self.teleport_requested = Some(request.summary());
+                        crate::session_control::request_teleport(request);
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Once the server streams the spawn area (or spawns the character),
+        // a normal session tells it this client is no longer paused.
+        let presence = self.presence.as_ref().expect("presence session");
+        if !self.streaming_ready_sent && (self.regions > 0 || presence.character) {
+            if let (Some(player), Some(property)) = (presence.local_player.clone(), presence.pause_property()) {
+                let payload = streaming_ready(
+                    parse_instance_guid(&player)?,
+                    property,
+                    9,
+                    StreamingEvidence { player_spawned: presence.character, spawn_region_received: true },
+                )
+                .map_err(|_| "streaming-resume-encode-failed")?;
+                self.streaming_ready_sent = true;
+                self.ready_streaming_resume = Some(payload);
+            }
+        }
+        Ok(())
+    }
     fn marker(&mut self, payload: &[u8]) -> Result<Vec<Vec<u8>>, &'static str> {
-        if self.core.scope().is_none() {
+        if self.scope().is_none() {
             return Err("marker-before-globals");
         }
         self.markers.add(payload).map_err(|_| "marker-rejected")?;
@@ -3013,7 +3146,7 @@ impl ReceivedWorld {
     }
     fn flush_markers(&mut self) -> Vec<Vec<u8>> {
         self.markers.drain(MarkerReadiness {
-            client_scope_received: self.core.scope().is_some(),
+            client_scope_received: self.scope().is_some(),
             initial_world_tag_received: self.initial_tag,
         })
     }
@@ -3145,6 +3278,15 @@ impl ReceivedWorld {
             "unconsumed_receipts":{"remote_events":self.events,"streaming_regions":self.regions,
                 "property_acknowledgements":self.property_acks.report()["pending"],"metadata":self.metadata}});
         report["world_and_player_seen"] = json!(self.world_and_player_seen);
+        if let Some(presence) = &self.presence {
+            // AFK mode keeps no world: these come from the replication decoder.
+            report["join_only"] = json!(true);
+            report["schema_received"] = json!(presence.schema().is_some());
+            report["globals_received"] = json!(presence.scope().is_some());
+            report["own_player_parented_to_players"] = json!(presence.local_player.is_some());
+            report["own_character_model_received"] = json!(presence.character);
+            report["player_spawned"] = json!(presence.character);
+        }
         report["streaming"] = self.streaming.report();
         report["character_contacts_dropped"] = json!(self.character_contacts_dropped);
         // The own root as received: which part, its owner and pose fields.
@@ -3648,6 +3790,16 @@ fn local_network_owner(
     (server_owner.is_some() && Some(owner) != *server_owner).then_some(owner)
 }
 
+/// `Workspace.StreamingTargetRadius` as received, in studs: the DataModel's Workspace, found
+/// beside PhysicsService (a service the world keeps an index of).
+fn received_streaming_target_radius(view: &rove_client_core::world::WorldView) -> Option<f64> {
+    let game = view.parent(view.physics_service_id()?)?;
+    view.child_nodes(game)
+        .into_iter()
+        .find(|node| node.class_name() == "Workspace")?
+        .property_f64("StreamingTargetRadius")
+}
+
 fn network_owner_id(view: &rove_client_core::world::WorldView, id: &str) -> Option<u64> {
     view.read_only_node(id)?
         .property_f64("NetworkOwnerV3")
@@ -3951,6 +4103,77 @@ fn emit_rpc_outbound(
         .map_err(|_| "session-stopped-before-send")
 }
 
+/// The server's ping requests in one committed replication packet, as the
+/// ping responder answers them (requests whose flags it doesn't reply to
+/// verbatim are answered as their basic form).
+fn committed_pings(records: &[Value]) -> Result<Vec<PingItem>, &'static str> {
+    if records.len() > crate::ping_responder::MAX_PING_ITEMS {
+        return Err("committed-ping-batch-limit");
+    }
+    let mut pings = Vec::with_capacity(records.len());
+    for ping in records {
+        let kind = ping["kind"]
+            .as_u64()
+            .and_then(|v| u8::try_from(v).ok())
+            .filter(|k| matches!(*k, 5 | 6))
+            .ok_or("invalid-committed-ping")?;
+        let flags = ping["flags"]
+            .as_u64()
+            .and_then(|v| u8::try_from(v).ok())
+            .filter(|f| *f <= 0x1f)
+            .ok_or("invalid-committed-ping")?;
+        if flags & !5 == 0 {
+            pings.push(PingItem::from_record(ping).map_err(|_| "invalid-committed-ping")?);
+        } else {
+            let timestamp = ping["timestamp"].as_u64().ok_or("invalid-committed-ping")?;
+            let first_word = ping["first_word"]
+                .as_u64()
+                .and_then(|v| u32::try_from(v).ok())
+                .ok_or("invalid-committed-ping")?;
+            let trailer = ping["trailer_words"]
+                .as_array()
+                .filter(|a| a.len() == 2)
+                .ok_or("invalid-committed-ping")?;
+            let t0 = trailer[0]
+                .as_u64()
+                .and_then(|v| u32::try_from(v).ok())
+                .ok_or("invalid-committed-ping")?;
+            let t1 = trailer[1]
+                .as_u64()
+                .and_then(|v| u32::try_from(v).ok())
+                .ok_or("invalid-committed-ping")?;
+            let unreliable = ping["unreliable"]
+                .as_bool()
+                .ok_or("invalid-committed-ping")?;
+            let synthetic = if kind == 6 || flags & 1 != 0 {
+                json!({
+                    "kind": 6,
+                    "flags": 0,
+                    "timestamp": timestamp,
+                    "first_word": first_word,
+                    "reply_words": [],
+                    "trailer_words": [t0, t1],
+                    "unreliable": unreliable,
+                    "extra_word": Value::Null,
+                })
+            } else {
+                json!({
+                    "kind": 5,
+                    "flags": 4,
+                    "timestamp": timestamp,
+                    "first_word": first_word,
+                    "reply_words": [],
+                    "trailer_words": [t0, t1],
+                    "unreliable": unreliable,
+                    "extra_word": 0u32,
+                })
+            };
+            pings.push(PingItem::from_record(&synthetic).map_err(|_| "invalid-committed-ping")?);
+        }
+    }
+    Ok(pings)
+}
+
 /// When the next physics tick is due after one that took `spent` and ended at
 /// `now`: on cadence (`due`) normally; while messages wait, no sooner than
 /// `spent` from now, so a slow tick leaves them at least half the thread.
@@ -4007,6 +4230,7 @@ fn worker(
     physics_enabled: bool,
     physics_output: Arc<Mutex<PhysicsOutput>>,
     replication_step: Arc<AtomicU64>,
+    presence: Option<Arc<presence::Counters>>,
 ) -> Value {
     // Avoid a cycle where the network waits for the input queue while this
     // worker waits for that same network to drain replies. Permits bound the
@@ -4032,6 +4256,8 @@ fn worker(
     let mut next_progress = Instant::now();
     world.engine = engine;
     world.physics_enabled = physics_enabled;
+    // AFK mode: the replication stream is read without building a world.
+    world.presence = presence.map(|counters| presence::Presence::new(user_id, counters));
     let mut next_physics = Instant::now();
     let physics_interval = Duration::from_secs_f64(1.0 / physics_hz());
     let mut program_requests = 0u64;
@@ -4041,6 +4267,9 @@ fn worker(
     // order) while the loop keeps producing character frames, instead of blocking
     // the physics cadence for as long as the VM takes to drain.
     let mut held: Option<Incoming> = None;
+    // The longest a received message waited for this owner (a busy VM holds
+    // it back); the network loop keeps running meanwhile.
+    let mut max_receive_wait_ms = 0u64;
     loop {
         // A busy receiver may never reach the idle branch. Once the VM
         // exits, don't let later packet errors hide its failure. Only
@@ -4155,7 +4384,8 @@ fn worker(
                             remote_step,
                             contacts: std::mem::take(&mut world.ready_physics_contacts),
                             prepared_at: Instant::now(),
-                            adaptive: !world.core.instance_state_legacy_pv_sendable(),
+                            adaptive: world.core.instance_state_pv_send_format()
+                                == Some(rove_client_core::instance_state::PvSendFormat::Adaptive),
                             _budget: permit,
                         })
                         .map_err(|_| "session-stopped-before-physics-send")
@@ -4230,6 +4460,7 @@ fn worker(
             None => incoming.try_recv(),
         };
         let age = next.as_ref().ok().and_then(|message| crate::receive_lag::note_worker_word(message.received_clock_word));
+        max_receive_wait_ms = max_receive_wait_ms.max(age.unwrap_or(0));
         if let Some(engine) = world.engine.as_ref() {
             // A drain on the VM may wait a moment for this message's update,
             // and the rest of its budget when the message is already late.
@@ -4302,6 +4533,8 @@ fn worker(
             continue;
         }
         let message_started = Instant::now();
+        world.received_at = crate::receive_lag::age_ms(message.received_clock_word)
+            .and_then(|age| message_started.checked_sub(Duration::from_millis(age)));
         let result = (|| -> Result<(), &'static str> {
             let payload = &message.payload;
             let kind = payload.first().copied().ok_or("empty-game-packet")?;
@@ -4386,6 +4619,7 @@ fn worker(
             emit_rpc_outbound(&mut world, &outgoing, &reply_budget)?;
             Ok(())
         })();
+        world.received_at = None;
         crate::receive_lag::note_worker_message(message_started.elapsed());
         if let Err(error) = result {
             failure = Some(error);
@@ -4407,16 +4641,21 @@ fn worker(
     report["error"] = json!(failure);
     report["client_environment_challenges_received"] = json!(program_requests);
     report["client_environment_auth"] = auth.summary();
-    report["client_version"] = serde_json::json!({
-        "version": crate::client_version::current_version(),
-        "user_agent": crate::client_version::user_agent(),
-    });
+    // The version the User-Agent claimed, the build Rove supports and, when
+    // Roblox's live version differs from it, the same warning the app shows.
+    let version = crate::client_version::current_version();
+    report["client_version"] = crate::supported_version::client_version_report(
+        &version,
+        &crate::client_version::user_agent(),
+        crate::client_version::fetched_version().as_deref(),
+    );
     report["asset_encryption"] = serde_json::json!({
         "key_seeded": crate::asset_crypto::has_any_key(),
         "registered_assets": crate::asset_crypto::encrypted_assets().len(),
         "decrypt_failures": crate::asset_crypto::failures().len(),
     });
     report["packets_discarded_after_stop"] = json!(discarded);
+    report["received_message_max_wait_ms"] = json!(max_receive_wait_ms);
     report
 }
 
@@ -4683,6 +4922,13 @@ async fn receive_budgeted_datagram(
     Ok((packet, clock.word(), permit))
 }
 
+/// The queue from the reliable readers to the session loop and the byte budget
+/// its messages hold (`QUEUE_MESSAGES`, `QUEUE_BYTES`).
+fn network_queue() -> (mpsc::Sender<Incoming>, mpsc::Receiver<Incoming>, Arc<Semaphore>) {
+    let (tx, rx) = mpsc::channel(QUEUE_MESSAGES);
+    (tx, rx, Arc::new(Semaphore::new(QUEUE_BYTES)))
+}
+
 async fn enqueue(
     tx: &mpsc::Sender<Incoming>,
     budget: &Arc<Semaphore>,
@@ -4876,14 +5122,51 @@ pub fn run_with_runtime(
 /// user leaves use this, and auto-rejoin takes over if it is ever reached.
 pub const MAX_SESSION_SECONDS: u64 = 30 * 24 * 60 * 60;
 
+/// AFK mode (`--join-only`, features wave A): join and stay connected with no
+/// Luau VM, keeping only the packets the connection needs and dropping the
+/// ones that build the world before they are stored (see `presence`). Same
+/// report shape as `run_with_options`, plus `afk: true` and the `presence`
+/// counters. `dashboard` (the worker's) gets the connection's telemetry and
+/// asks the session to leave; the CLI runs without one.
+pub fn run_presence(
+    issued: &IssuedJoinAllocation,
+    seconds: u64,
+    dashboard: Option<crate::dashboard::DashboardControl>,
+) -> Result<Value, String> {
+    run_session(issued, seconds, None, false, Some(PresenceMode { dashboard }))
+}
+
+/// A presence-only session (`run_presence`).
+struct PresenceMode {
+    dashboard: Option<crate::dashboard::DashboardControl>,
+}
+
 pub fn run_with_options(
     issued: &IssuedJoinAllocation,
     seconds: u64,
     config: Option<RuntimeConfig>,
     physics_enabled: bool,
 ) -> Result<Value, String> {
+    run_session(issued, seconds, config, physics_enabled, None)
+}
+
+fn run_session(
+    issued: &IssuedJoinAllocation,
+    seconds: u64,
+    config: Option<RuntimeConfig>,
+    physics_enabled: bool,
+    presence_mode: Option<PresenceMode>,
+) -> Result<Value, String> {
     if !(1..=MAX_SESSION_SECONDS).contains(&seconds) {
         return Err(format!("session duration must be 1..{MAX_SESSION_SECONDS} seconds").into());
+    }
+    // A session with an engine loads the pinned PlayerScripts from Rove's data
+    // folder. Without that folder, or with only part of it, the engine would
+    // stop right after joining with a bare "No such file or directory"; say
+    // what is wrong, where it was looked for and how to fix it, before
+    // anything connects.
+    if config.is_some() {
+        crate::runtime_sources::require_engine_data()?;
     }
     if std::env::var_os("ROVE_DUMP_JOIN").is_some() {
         let mut keys: Vec<&String> = issued
@@ -4911,7 +5194,12 @@ pub fn run_with_options(
     )
     .map_err(|e| e.to_string())?;
     let integrity = SessionIntegrity::new();
-    let dashboard = config.as_ref().and_then(|config| config.dashboard.clone());
+    // AFK mode: no VM and no world; only what the connection needs is kept.
+    let presence_counters = presence_mode.as_ref().map(|_| Arc::new(presence::Counters::default()));
+    let dashboard = match presence_mode {
+        Some(mode) => mode.dashboard,
+        None => config.as_ref().and_then(|config| config.dashboard.clone()),
+    };
     let mut auth = ProgramAuth::for_allocation(issued, trust).map_err(|e| e.to_string())?;
     auth.set_integrity(integrity.clone());
     // Encoding and credential validation occur before the socket opens.
@@ -5003,8 +5291,7 @@ pub fn run_with_options(
         let mut ping_responder=PingResponder::new(128).map_err(|_| "ping-queue-init-failed")?;
         let mut ping_writer=PingWriter::default();
         let sender=connection.reliable_sender();
-        let (network_tx,mut network_rx)=mpsc::channel(32);
-        let budget=Arc::new(Semaphore::new(QUEUE_BYTES));
+        let (network_tx,mut network_rx,budget)=network_queue();
         let receive_failure=Arc::new(Mutex::new(None));
         let mut readers=start_receivers(&connection,network_tx.clone(),budget.clone(),receive_failure.clone(),ping_clock);
         let (world_tx,world_rx)=mpsc::channel(32);
@@ -5020,7 +5307,8 @@ pub fn run_with_options(
         // Shared 240Hz replication step for the send loop's reliable heartbeat.
         let replication_step=Arc::new(AtomicU64::new(0));
         let worker_replication_step=replication_step.clone();
-        let owner=tokio::task::spawn_blocking(move || worker(auth,user_id,world_rx,effect_tx,worker_stop,engine,worker_property_acks,physics_enabled,worker_physics_output,worker_replication_step));
+        let worker_presence=presence_counters.clone();
+        let owner=tokio::task::spawn_blocking(move || worker(auth,user_id,world_rx,effect_tx,worker_stop,engine,worker_property_acks,physics_enabled,worker_physics_output,worker_replication_step,worker_presence));
         let mut clock=SessionWireClock::new();
         let mut sync=TimeSyncProbe::default();
         let mut time_sync_channel_frames=BTreeMap::<u32,u64>::new();
@@ -5127,6 +5415,9 @@ pub fn run_with_options(
         let mut physics_stale_frames=0u64;
         // Outgoing messages the packet controls hold back (net_inspector).
         let mut held_out=crate::net_inspector::HoldQueue::<HeldOut>::default();
+        // The longest the network loop went between ticks. It runs on its
+        // own thread, apart from the world owner and the VM.
+        let mut last_tick=Instant::now(); let mut network_loop_max_gap=Duration::ZERO;
         let session_result=async {
             crate::net_inspector::session_connected();
             clock.initialize_replicator().map_err(|_| "wire-clock-init-failed")?;
@@ -5153,6 +5444,9 @@ pub fn run_with_options(
                     _=&mut deadline => { duration_reached=true; return Ok::<_, &'static str>(()); }
                     meta=connection.closed() => { close=Some(meta); return Ok(()); }
                     _=tick.tick() => {
+                        let now=Instant::now();
+                        network_loop_max_gap=network_loop_max_gap.max(now.duration_since(last_tick));
+                        last_tick=now;
                         if Instant::now()>=ram_sample_at {
                             ram_sample_at=Instant::now()+Duration::from_millis(250);
                             ram_budget.sample_process();
@@ -5233,6 +5527,9 @@ pub fn run_with_options(
                                     "last_packet_age_seconds":last_received.elapsed().as_secs_f64(),
                                     "receive_lag_ms":receive_lag.0,"vm_queue_lag_ms":receive_lag.1,
                                     "worker_busy_ms":crate::receive_lag::take_worker()}));
+                                if let Some(counters)=&presence_counters {
+                                    dashboard.update(json!({"afk":true,"presence":counters.report(accepted_at.elapsed().as_secs_f64())}));
+                                }
                             }
                         }
                         ping_writer.flush(&mut ping_responder,&mut ping_telemetry,&sender,&connection).await?;
@@ -5806,6 +6103,7 @@ pub fn run_with_options(
         report["stayed_open_for_requested_duration"]=json!(duration_reached);
         if !teleport_failures.is_empty() { report["teleports_refused"]=json!(teleport_failures); }
         report["requested_seconds"]=json!(seconds); report["connected_seconds"]=json!(connected_seconds);
+        report["network_loop_max_gap_ms"]=json!(network_loop_max_gap.as_millis() as u64);
         report["elapsed_seconds"]=json!(started.elapsed().as_secs_f64());report["application_messages_received"]=json!(received);
         report["last_application_message_age_seconds"]=json!(last_received.elapsed().as_secs_f64());
         report["close_kind"]=json!(close.map(|c|c.0));report["close_code"]=json!(close.and_then(|c|c.1));report["application_close"]=json!(application_close);
@@ -5828,6 +6126,10 @@ pub fn run_with_options(
         report["ram_buffer_bytes"]=json!(ram_budget.buffer_bytes());
         report["ram_budget_scope"]=json!("client_process");
         report["ram_budget_is_soft"]=json!(true);
+        if let Some(counters)=&presence_counters {
+            report["afk"]=json!(true);
+            report["presence"]=counters.report(connected_seconds);
+        }
         Ok(report)
     })
 }
@@ -5889,8 +6191,17 @@ mod tests {
     }
 
     fn owned_world() -> ReceivedWorld {
+        ReceivedWorld::with_core(SessionCore::with_schema(part_schema(), 8, 65536).unwrap(), 42).unwrap()
+    }
+    /// AFK mode's world: no world store, a decoder with the same schema.
+    fn presence_world() -> ReceivedWorld {
+        let mut state = ReceivedWorld::new(42).unwrap();
+        state.presence = Some(presence::Presence::with_schema(42, part_schema()));
+        state
+    }
+    fn part_schema() -> rove_client_core::schema::Schema {
         use rove_client_core::schema::{ClassDesc, PropertyDesc, Schema};
-        let schema = Schema {
+        Schema {
             version: 3,
             flags: 0,
             enums: vec![],
@@ -5916,9 +6227,93 @@ mod tests {
             lr_types: vec![],
             parent_property_id: 1,
             decoded_bytes: 0,
-        };
-        ReceivedWorld::with_core(SessionCore::with_schema(schema, 8, 65536).unwrap(), 42).unwrap()
+        }
     }
+    #[test]
+    fn afk_mode_reads_replication_for_pings_and_tags_but_builds_no_world() {
+        let mut state = presence_world();
+        // Globals give the scope (no world store is made).
+        state.route_packet(4, 0, &[129, 0, 0, 0, 0, 0, 0, 0, 1, 0]).unwrap();
+        assert_eq!(state.scope(), Some(1));
+        assert!(state.core.world_view().is_none());
+        // An instance the server creates is read (the decoder moves on) and dropped.
+        let mut create = vec![131, 2, 1];
+        create.extend(7u32.to_le_bytes());
+        create.extend(0u16.to_le_bytes());
+        create.push(0);
+        create.extend(0.25f32.to_le_bytes());
+        create.extend([255, 255, 0, 0]);
+        assert!(state.route_packet(4, 0, &create).unwrap().is_empty());
+        assert!(state.core.world_view().is_none());
+        // A marker waits for the initial world's tag, as in a normal session...
+        assert!(state.route_packet(4, 0, &[132, 1, 2, 3, 4]).unwrap().is_empty());
+        assert!(!state.initial_tag);
+        // ...which arrives inside replication: read, so the marker is answered.
+        assert_eq!(state.route_packet(4, 0, &[131, 16, 13, 0, 0, 0, 0]).unwrap(), vec![vec![131, 4, 1, 2, 3, 4, 0]]);
+        assert!(state.initial_tag);
+        // The server's keepalive ping rides in the replication stream: answered.
+        let mut ping = vec![131, 5, 0];
+        ping.extend(77u64.to_le_bytes());
+        ping.extend(5u32.to_le_bytes());
+        ping.extend([0; 8]);
+        ping.extend([0, 0]);
+        state.route_packet(4, 3, &ping).unwrap();
+        assert_eq!(state.validated_pings.len(), 1);
+        assert_eq!(state.pings.requests, 1);
+        let presence = state.presence.as_ref().unwrap().counters.report(1.0);
+        assert_eq!(presence["by_id"], json!({"131": 3}));
+        assert_eq!(presence["replication_read"], 3);
+        assert_eq!(presence["pings_answered"], 1);
+        // Globals and the marker are kept.
+        assert_eq!(presence["kept_packets"], 2);
+        let summary = state.summary();
+        assert_eq!((summary["join_only"].clone(), summary["world_nodes"].clone()), (json!(true), json!(0)));
+        assert_eq!((summary["globals_received"].clone(), summary["initial_world_tag_received"].clone()), (json!(true), json!(true)));
+    }
+    #[test]
+    fn afk_mode_drops_server_physics_movement_touches_and_terrain_unread() {
+        let mut state = presence_world();
+        state.route_packet(4, 0, &[129, 0, 0, 0, 0, 0, 0, 0, 1, 0]).unwrap();
+        for packet in [&[161u8, 1, 2, 3][..], &[133, 9, 9], &[231, 1], &[134, 0], &[189, 0], &[141, 7, 7, 7]] {
+            assert!(state.route_packet(4, 0, packet).unwrap().is_empty());
+        }
+        // Even a damaged world packet is just dropped: nothing reads it.
+        let report = state.presence.as_ref().unwrap().counters.report(0.0);
+        assert_eq!(report["dropped_packets"], 6);
+        assert_eq!(report["dropped_bytes"], 4 + 3 + 2 + 2 + 2 + 4);
+        assert_eq!(report["by_id"], json!({"133": 1, "134": 1, "141": 1, "161": 1, "189": 1, "231": 1}));
+        assert_eq!(state.received_physics_packets + state.received_touch_packets + state.received_cluster_packets, 0);
+        assert_eq!(state.malformed_aux_packets, 0);
+        // A server-timestamped (0x1b) wrapper is opened first, then dropped the same way.
+        let mut stamped = vec![0x1b];
+        stamped.extend(1u64.to_le_bytes());
+        stamped.extend(2u64.to_le_bytes());
+        stamped.extend([161, 0, 0, 0, 0]);
+        state.route_packet(4, 0, &stamped).unwrap();
+        assert_eq!(state.presence.as_ref().unwrap().counters.report(0.0)["by_id"]["161"], 2);
+        // An unreadable replication packet costs nothing but its counter.
+        state.route_packet(4, 0, &[131, 99]).unwrap();
+        assert_eq!(state.presence.as_ref().unwrap().counters.report(0.0)["replication_unreadable"], 1);
+    }
+    #[test]
+    fn afk_mode_skips_what_it_cannot_read_as_a_normal_session_does() {
+        let mut state = presence_world();
+        // A second schema and damaged globals are skipped, not fatal.
+        assert!(state.route_packet(4, 0, &[151, 0, 0]).unwrap().is_empty());
+        assert!(state.route_packet(4, 0, &[129, 1]).unwrap().is_empty());
+        state.route_packet(4, 0, &[129, 0, 0, 0, 0, 0, 0, 0, 1, 0]).unwrap();
+        assert_eq!(state.scope(), Some(1));
+        assert_eq!(state.rejected_packet_reasons.values().sum::<u64>(), 2);
+    }
+    #[test]
+    fn afk_mode_keeps_disconnects_and_place_verification() {
+        let mut state = presence_world();
+        state.route_packet(4, 0, &[146, 0]).unwrap();
+        assert_eq!(state.placeid_verified, Some(false));
+        assert_eq!(state.disconnect_notification.as_ref().unwrap()["reason_code"], 263);
+        assert_eq!(state.presence.as_ref().unwrap().counters.report(0.0)["kept_packets"], 1);
+    }
+
     #[test]
     fn live_owner_keeps_received_properties_and_releases_consumed_receipts() {
         let mut state = owned_world();
@@ -6296,6 +6691,27 @@ mod tests {
     }
 
     #[test]
+    fn server_steps_are_timed_from_arrival_not_from_a_late_decode() {
+        let mut world = owned_world();
+        world.input_clock = crate::input_sender::ServerStepClock::starting_at(Instant::now() - Duration::from_secs(10));
+        world.ingest(&[129, 0, 0, 0, 0, 0, 0, 0, 1, 0]).unwrap();
+        // Item 35 (ISRTimestampItem) naming server step 4200, received two
+        // seconds before this owner got to it (a busy VM held the queue).
+        let mut pkt = vec![131, 35];
+        pkt.extend_from_slice(&4200i32.to_le_bytes());
+        pkt.push(0);
+        let arrived = Instant::now() - Duration::from_secs(2);
+        world.received_at = Some(arrived);
+        world.ingest(&pkt).unwrap();
+        world.received_at = None;
+        let clock = world.input_clock.snapshot().unwrap();
+        // The server kept stepping (240 per second) while the message waited.
+        assert!((4199..=4200).contains(&clock.estimate(arrived)));
+        let now = clock.estimate(Instant::now());
+        assert!((4200 + 470..4200 + 600).contains(&now), "{now}");
+    }
+
+    #[test]
     fn destroy_instance_isr_timestamp_and_stream_pin_items_update_session_state() {
         let mut world = owned_world();
         world.ingest(&[129, 0, 0, 0, 0, 0, 0, 0, 1, 0]).unwrap();
@@ -6366,6 +6782,42 @@ mod tests {
     }
 
     #[test]
+    fn readers_keep_taking_and_stamping_messages_while_the_world_owner_is_held() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        runtime.block_on(async {
+            let (tx, mut rx, budget) = network_queue();
+            let clock = PingClock::new(Instant::now());
+            // Nothing takes from the queue, as while a busy VM holds the world
+            // owner: the readers still take the next half minute of a busy
+            // game's traffic (Jailbreak: about 100 messages a second) off the
+            // network, each stamped when it came in. The queue stopped them at 32.
+            for i in 0..4000 {
+                if i == 2000 {
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                }
+                tokio::time::timeout(Duration::from_millis(500), enqueue(&tx, &budget, 4, 1, vec![0; 200], clock))
+                    .await
+                    .expect("a reader waited for the held world owner")
+                    .unwrap();
+            }
+            let words: Vec<u32> = (0..4000).map(|_| rx.try_recv().unwrap().received_clock_word).collect();
+            assert!(words.windows(2).all(|pair| pair[1].wrapping_sub(pair[0]) < 0x8000_0000));
+            assert!(words[2000].wrapping_sub(words[1999]) >= 40, "{} then {}", words[1999], words[2000]);
+
+            // What waits stays bounded by the byte budget: a reader holding the
+            // next message waits for room (the server's flow control takes over).
+            let (tx, mut rx, budget) = network_queue();
+            for _ in 0..4 {
+                enqueue(&tx, &budget, 4, 1, vec![0; QUEUE_BYTES / 4], clock).await.unwrap();
+            }
+            let blocked = tokio::time::timeout(Duration::from_millis(50), enqueue(&tx, &budget, 4, 1, vec![0; 1], clock)).await;
+            assert!(blocked.is_err(), "a reader went past the byte budget");
+            drop(rx.try_recv().unwrap());
+            enqueue(&tx, &budget, 4, 1, vec![0; 1], clock).await.unwrap();
+        });
+    }
+
+    #[test]
     fn busy_worker_reports_vm_failure_and_preserves_queued_disconnect() {
         failed_vm_worker(true);
     }
@@ -6404,6 +6856,7 @@ mod tests {
             Some(engine), PropertyAcknowledgments::new(), false,
             Arc::new(Mutex::new(PhysicsOutput::default())),
             Arc::new(AtomicU64::new(0)),
+            None,
         ));
         let deadline = Instant::now() + Duration::from_secs(2);
         while !task.is_finished() && Instant::now() < deadline {
@@ -6468,6 +6921,7 @@ mod tests {
             false,
             Arc::new(Mutex::new(PhysicsOutput::default())),
             Arc::new(AtomicU64::new(0)),
+            None,
         );
         assert_eq!(report["packets_discarded_after_stop"], 3, "{report}");
         assert_eq!(
@@ -6595,6 +7049,7 @@ mod tests {
             false,
             Arc::new(Mutex::new(PhysicsOutput::default())),
             Arc::new(AtomicU64::new(0)),
+            None,
         );
         assert_eq!(report["ok"], true, "{report}");
         assert_eq!(report["unhandled_game_packets"], json!({}), "{report}");
@@ -7076,6 +7531,7 @@ mod runtime_tests {
                 false,
                 Arc::new(Mutex::new(PhysicsOutput::default())),
                 Arc::new(AtomicU64::new(0)),
+                None,
             )
         });
 
@@ -8095,6 +8551,28 @@ mod runtime_tests {
             assert_eq!(report["last_applied_sequence"], 4);
             assert_eq!(report["unapplied_queue_records"], 0);
         }
+    }
+
+    #[test]
+    fn streaming_target_radius_is_read_from_the_data_models_workspace() {
+        let world = |physics: bool| {
+            let mut nodes = vec![
+                json!({"id": "1:0", "class_name": "DataModel", "parent": null, "properties": {}}),
+                json!({"id": "1:1", "class_name": "Workspace", "parent": "1:0",
+                       "properties": {"StreamingEnabled": true, "StreamingTargetRadius": 400}}),
+                json!({"id": "1:7", "class_name": "Model", "parent": "1:1", "properties": {}}),
+                json!({"id": "1:8", "class_name": "Workspace", "parent": "1:7",
+                       "properties": {"StreamingTargetRadius": 64}}),
+            ];
+            if physics {
+                nodes.push(json!({"id": "1:2", "class_name": "PhysicsService", "parent": "1:0", "properties": {}}));
+            }
+            rove_client_core::world::WorldStore::from_snapshot(&json!({"version": 1, "sequence": 1, "nodes": nodes}))
+                .unwrap()
+        };
+        assert_eq!(received_streaming_target_radius(&world(true).view()), Some(400.0));
+        // Without the service the DataModel is not known: no answer, so the cap stays 0x7FFF.
+        assert_eq!(received_streaming_target_radius(&world(false).view()), None);
     }
 
     #[test]

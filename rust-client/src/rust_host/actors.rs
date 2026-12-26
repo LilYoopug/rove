@@ -1206,6 +1206,9 @@ fn cached_runnable_actor_ids<'a>(
 
 /// Whether a script copy made by Clone() copies a script with catalogued code.
 fn cloned_from_code(world: &world::World, id: &str) -> bool {
+    if world.clone_code.get(id).is_some_and(|entry| entry.has_code()) {
+        return true;
+    }
     let mut current = world.clone_origins.get(id);
     for _ in 0..64 {
         let Some(origin) = current else { return false };

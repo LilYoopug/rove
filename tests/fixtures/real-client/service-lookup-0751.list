@@ -8,6 +8,14 @@
 # The executor hides the engine's locked services (CoreGui, CorePackages,
 # RobloxReplicatedStorage...) as the engine does for a game script, so Rove's
 # test checks the table in a thread without the Plugin capability (identity 2).
+# Three lines are what a game script gets instead of the executor's nil: the
+# executor's own GetService gave nil for ServerStorage, ServerScriptService and
+# DataStoreService, but a real 0.751 client makes them on a game script's first
+# GetService. Bee Swarm Simulator's shared HiveCombos module reads
+# game:GetService("ServerStorage"):FindFirstChild("HiveComboList") as it loads
+# and loads without an error on a real 0.751 client (26 Dec 2026), and
+# Brookhaven's DataModel held all three, each Archivable and named after its
+# class (23 Dec 2026).
 AccountService=nopre|nil|nopost
 AchievementService=nopre|nil|nopost
 ActivityHistoryEventService=E:'ActivityHistoryEventService' is not a valid Service name|E:'ActivityHistoryEventService' is not a valid Service name|E:'ActivityHistoryEventService' is not a valid Service name
@@ -80,7 +88,7 @@ CreatorStoreService=pre|I:CreatorStoreService:CreatorStoreService:Ugc|post
 CrossDMCommandService=E:'CrossDMCommandService' is not a valid Service name|E:'CrossDMCommandService' is not a valid Service name|E:'CrossDMCommandService' is not a valid Service name
 CrossDMScriptChangeListener=E:'CrossDMScriptChangeListener' is not a valid Service name|E:'CrossDMScriptChangeListener' is not a valid Service name|E:'CrossDMScriptChangeListener' is not a valid Service name
 DataModelChangeLogService=nopre|nil|nopost
-DataStoreService=nopre|nil|nopost
+DataStoreService=nopre|I:DataStoreService:DataStoreService:Ugc|post
 Debris=pre|I:Debris:Debris:Ugc|post
 DebugSettings=nopre|nil|nopost
 DebuggablePluginWatcher=E:'DebuggablePluginWatcher' is not a valid Service name|E:'DebuggablePluginWatcher' is not a valid Service name|E:'DebuggablePluginWatcher' is not a valid Service name
@@ -279,8 +287,8 @@ ScriptService=pre|I:ScriptService:ScriptService:Ugc|post
 Selection=pre|I:Selection:Selection:Ugc|post
 SelectionHighlightManager=E:'SelectionHighlightManager' is not a valid Service name|E:'SelectionHighlightManager' is not a valid Service name|E:'SelectionHighlightManager' is not a valid Service name
 SerializationService=nopre|I:SerializationService:SerializationService:Ugc|post
-ServerScriptService=nopre|nil|nopost
-ServerStorage=nopre|nil|nopost
+ServerScriptService=nopre|I:ServerScriptService:ServerScriptService:Ugc|post
+ServerStorage=nopre|I:ServerStorage:ServerStorage:Ugc|post
 ServiceVisibilityService=E:'ServiceVisibilityService' is not a valid Service name|E:'ServiceVisibilityService' is not a valid Service name|E:'ServiceVisibilityService' is not a valid Service name
 SessionCheckService=nopre|nil|nopost
 SessionService=nopre|nil|nopost

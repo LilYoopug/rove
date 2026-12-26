@@ -1230,8 +1230,8 @@ fn live_receiver_fixes_the_pv_format_and_never_publishes_an_undecodable_pv() {
     receiver.configure(true);
     receiver.set_lenient(true);
     // The received config announces legacy PV and nothing contradicts it yet,
-    // but nothing confirms it either.
-    assert!(receiver.legacy_pv_sendable());
+    // but nothing confirms it either: no format to send in.
+    assert_eq!(receiver.pv_send_format(), None);
     assert!(!receiver.legacy_pv_confirmed());
     // Adaptive-only records prove the connection's format.
     for step in 0..3u32 {
@@ -1246,7 +1246,7 @@ fn live_receiver_fixes_the_pv_format_and_never_publishes_an_undecodable_pv() {
     assert_eq!(report["pv_format_evidence"], json!([3, 0]), "{report}");
     // Such a server reads this client's PV as AdaptivePV: a legacy record
     // would end the session with DisconnectReceivePacketError (260).
-    assert!(!receiver.legacy_pv_sendable());
+    assert_eq!(receiver.pv_send_format(), Some(PvSendFormat::Adaptive));
     assert!(!receiver.legacy_pv_confirmed());
 
     // A body that only fits the legacy reader (flags 0xe1: no position, no
@@ -1267,9 +1267,68 @@ fn live_receiver_fixes_the_pv_format_and_never_publishes_an_undecodable_pv() {
     assert_eq!(receiver.report()["undecodable_records"], 1);
     // A record the proven format cannot read sends the receiver back to probing.
     assert_eq!(receiver.report()["pv_format"], "probing");
+    assert_eq!(receiver.report()["pv_format_evidence"], json!([0, 0]));
+    // The server picks the format once per connection: the decoder probing
+    // again does not stop this client's AdaptivePV sends (they used to stop,
+    // and the owned-part simulation was cleared, until the next
+    // AdaptivePV-only record arrived).
+    assert_eq!(receiver.pv_send_format(), Some(PvSendFormat::Adaptive));
+    assert_eq!(receiver.report()["pv_send_format"], "adaptive");
+    assert!(!receiver.legacy_pv_confirmed());
+    // Legacy-only records on the same connection do not turn that into legacy.
+    for step in 30..33u32 {
+        let prepared = receiver
+            .prepare(&packet(step, 0, &[(42, 4, vec![0xe1])]), &schema(), &world.view())
+            .unwrap();
+        receiver.committed(prepared);
+    }
+    assert_eq!(receiver.report()["pv_format_evidence"], json!([0, 3]));
+    assert_eq!(receiver.pv_send_format(), Some(PvSendFormat::Adaptive));
+    assert!(!receiver.legacy_pv_confirmed());
 
+    // A new connection's world starts over: nothing goes out on a guess.
     receiver.reset();
     assert_eq!(receiver.report()["pv_format"], "probing");
+    assert_eq!(receiver.pv_send_format(), None);
+    assert_eq!(receiver.report()["pv_send_format"], Value::Null);
+}
+
+#[test]
+fn owned_part_pv_goes_out_only_in_the_format_the_connection_uses() {
+    let world = world();
+    // A config without legacy PV is the engine default: AdaptivePV at once.
+    let mut receiver = Receiver::default();
+    receiver.configure(false);
+    receiver.set_lenient(true);
+    assert_eq!(receiver.pv_send_format(), Some(PvSendFormat::Adaptive));
+
+    // A config announcing legacy PV waits for the server's own records, and
+    // legacy-only ones prove legacy (flags 0xe1: no position or velocities,
+    // rotation selector 1, a body only the legacy reader accounts for).
+    let mut receiver = Receiver::default();
+    receiver.configure(true);
+    receiver.set_lenient(true);
+    assert_eq!(receiver.pv_send_format(), None);
+    for step in 0..3u32 {
+        let prepared = receiver
+            .prepare(&packet(10 + step, 0, &[(42, 4, vec![0xe1])]), &schema(), &world.view())
+            .unwrap();
+        receiver.committed(prepared);
+    }
+    assert_eq!(receiver.report()["pv_format_evidence"], json!([0, 3]));
+    assert_eq!(receiver.pv_send_format(), Some(PvSendFormat::Legacy));
+    assert!(receiver.legacy_pv_confirmed());
+    // A record the legacy reader cannot account for sends the receiver back to
+    // probing: nothing goes out until the records show the format again, and
+    // an AdaptivePV-only one rules legacy out.
+    for (step, expected) in [(20, None), (21, Some(PvSendFormat::Adaptive))] {
+        let prepared = receiver
+            .prepare(&packet(step, 0, &[(42, 4, hex(LIVE_WALKING_HRP_PV))]), &schema(), &world.view())
+            .unwrap();
+        receiver.committed(prepared);
+        assert_eq!(receiver.pv_send_format(), expected, "{}", receiver.report());
+    }
+    assert!(!receiver.legacy_pv_confirmed());
 }
 
 #[test]

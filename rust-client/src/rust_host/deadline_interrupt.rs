@@ -97,6 +97,35 @@ thread_local! {
     static ACTIVE: Cell<*const Budget> = const { Cell::new(ptr::null()) };
 }
 
+#[cfg(test)]
+thread_local! {
+    static EVERY_POINT: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Tests: while on, the interrupt runs at every interrupt point (each loop
+/// iteration and call) and takes each one as the end of the slice, so a task
+/// is preempted at every point where the VM says it can yield. Anything that
+/// wrongly looks yieldable there (a Luau helper under a native function) is
+/// then cut every time, not once in many runs under machine load. A resume
+/// passes over its first check, the one the instruction a preempted thread
+/// was cut at makes again, so the task gets on. The hard deadline still ends
+/// a run that cannot yield.
+#[cfg(test)]
+pub(super) fn preempt_at_every_point(on: bool) {
+    EVERY_POINT.with(|every| every.set(on));
+}
+
+#[cfg(test)]
+fn every_point() -> bool {
+    EVERY_POINT.with(Cell::get)
+}
+
+#[cfg(not(test))]
+#[inline(always)]
+fn every_point() -> bool {
+    false
+}
+
 unsafe extern "C-unwind" fn interrupt(state: *mut ffi::lua_State, gc: i32) {
     if gc >= 0 {
         return; // Luau GC callbacks cannot yield.
@@ -115,8 +144,11 @@ unsafe extern "C-unwind" fn interrupt(state: *mut ffi::lua_State, gc: i32) {
     // set below runs out), so a loop iteration costs no call in between.
     let now = Instant::now();
     sample(state, now);
+    let every = every_point();
     let stride = budget.stride.get();
-    let stride = if now.duration_since(budget.last_read.get()) < FAST_GAP {
+    let stride = if every {
+        1
+    } else if now.duration_since(budget.last_read.get()) < FAST_GAP {
         (stride * 2).min(MAX_STRIDE)
     } else {
         (stride / 2).max(1)
@@ -124,7 +156,7 @@ unsafe extern "C-unwind" fn interrupt(state: *mut ffi::lua_State, gc: i32) {
     budget.stride.set(stride);
     unsafe { rove_vm_set_interrupt_countdown(state, stride as _) };
     budget.last_read.set(now);
-    if now >= budget.deadline.get() {
+    if every || now >= budget.deadline.get() {
         if unsafe { ffi::lua_isyieldable(state) } != 0
             && unsafe { rove_vm_preempt_held() } == 0
             && unsafe { ffi::lua_checkstack(state, 2) } != 0
@@ -205,7 +237,10 @@ impl DeadlineInterrupt {
         // A protected call here would consume a caller frame on task.spawn.
         let (callbacks, main_state) = lua.exec_raw_lua(|raw| unsafe {
             let state = raw.state();
-            rove_vm_set_interrupt_countdown(state, 0);
+            // (Tests preempting at every point skip the first check: it is
+            // the one the instruction a preempted thread was cut at makes
+            // again when this resume continues it.)
+            rove_vm_set_interrupt_countdown(state, if every_point() { 2 } else { 0 });
             (ffi::lua_callbacks(state), ffi::lua_mainthread(state))
         });
         let budget = Box::new(Budget {

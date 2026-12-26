@@ -1156,6 +1156,42 @@ fn raycast_rechecks_local_solid_and_query_flags_after_pose_edits() -> mlua::Resu
 }
 
 #[test]
+fn one_refresh_takes_each_part_once_with_its_last_general_edit() -> mlua::Result<()> {
+    let (lua, w) = spatial_test_world(vec![]);
+    lua.globals().set("ws", super::world::instance(&lua, &w, "ws")?)?;
+    lua.load(r#"
+        local a = Instance.new("Part", ws)
+        local b = Instance.new("Part", ws)
+        local c = Instance.new("Part", ws)
+        a.Anchored, b.Anchored, c.Anchored = true, true, true
+        a.Size, b.Size, c.Size = Vector3.new(4,4,4), Vector3.new(4,4,4), Vector3.new(4,4,4)
+        a.CFrame, b.CFrame = CFrame.new(0,0,-6), CFrame.new(0,0,-30)
+        c.CFrame = CFrame.new(50, 0, 0)
+        local function first()
+            local hit = ws:Raycast(Vector3.zero, Vector3.new(0,0,-40))
+            return hit and hit.Instance, hit and hit.Position.Z
+        end
+        assert(first() == a)
+        -- Poses, then a general edit, then poses again, all before one query
+        -- and each between poses of another part (the log merges a run).
+        for i = 1, 50 do a.CFrame = CFrame.new(0, i, -6); c.CFrame = CFrame.new(50, i, 0) end
+        a.Size = Vector3.new(4, 120, 4)
+        for i = 1, 50 do c.CFrame = CFrame.new(50, i, 0); a.CFrame = CFrame.new(0, i, -10) end
+        -- Only the new height reaches the ray at y 0.
+        local hit, z = first()
+        assert(hit == a and math.abs(z + 8) < 1e-4, tostring(hit) .. " " .. tostring(z))
+        -- A general edit first, then poses: still the edit and the last pose.
+        a.Size = Vector3.new(4, 4, 4)
+        for i = 1, 50 do c.CFrame = CFrame.new(50, i, 0); a.CFrame = CFrame.new(0, i, -6) end
+        hit = first()
+        assert(hit == b, tostring(hit))
+        a.CFrame = CFrame.new(0, 1, -6)
+        hit, z = first()
+        assert(hit == a and math.abs(z + 4) < 1e-4, tostring(z))
+    "#).exec()
+}
+
+#[test]
 fn raycast_group_changes_apply_to_the_very_next_query() -> mlua::Result<()> {
     let (lua, w) = spatial_test_world(vec![]);
     lua.globals().set("ws", super::world::instance(&lua, &w, "ws")?)?;

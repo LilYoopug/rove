@@ -1044,6 +1044,28 @@ impl AnyUserData {
         lua.get_userdata_ref_type_id(&self.0).ok().flatten()
     }
 
+    /// Rove: whether this userdata's typeof names what it was made as: the
+    /// metatable it wears now has the `__type` of the one its type was
+    /// registered with. A script can give a value another type's metatable
+    /// (setrawmetatable): a Color3 given UDim2's reads as a UDim2 and still
+    /// holds a Color3. False for a userdata of no registered type.
+    pub fn rove_typeof_is_own(&self) -> bool {
+        let lua = self.0.lua.lock();
+        let state = lua.state();
+        unsafe {
+            let _sg = StackGuard::new(state);
+            // The userdata and four for `wears_own_type_name`.
+            if check_stack(state, 5).is_err() {
+                return false;
+            }
+            let Ok(Some(type_id)) = lua.push_userdata_ref(&self.0) else {
+                return false;
+            };
+            // Still wearing the metatable it was made with.
+            !crate::util::rove_userdata_own_metatable(state, -1).is_null() || lua.wears_own_type_name(state, type_id)
+        }
+    }
+
     /// Returns a type name of this userdata (from a metatable field).
     ///
     /// If no type name is set, returns `userdata`.

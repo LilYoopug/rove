@@ -408,6 +408,24 @@ impl RString {
     pub(crate) fn text(&self, lua: &Lua, position: usize) -> mlua::Result<String> {
         super::services::reflected_string_arg(lua, &self.0, position)
     }
+
+    /// `f` of the text, without copying a UTF-8 string argument (the common
+    /// case, in hot methods such as `IsA`); anything else reads as `text`.
+    pub(crate) fn with_text<R>(
+        &self,
+        lua: &Lua,
+        position: usize,
+        f: impl FnOnce(&str) -> R,
+    ) -> mlua::Result<R> {
+        if let Value::String(value) = &self.0 {
+            let bytes = value.as_bytes();
+            let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+            if let Ok(text) = std::str::from_utf8(&bytes[..end]) {
+                return Ok(f(text));
+            }
+        }
+        Ok(f(&self.text(lua, position)?))
+    }
 }
 
 /// A reflection `bool` parameter (checked on a server): nil or absent is

@@ -341,7 +341,12 @@ fn call(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<M
         // its assembly at the fallen point, the assembly following, and is
         // ignored for any other part (real 0.751 client, 24 Dec 2026, probes
         // nan4-nan6).
+        // So is a good one, for a part its assembly does not root, in either
+        // BulkMoveMode (probe phys6), as a CFrame written to it is.
         let target = if !cf.rotation_known || finite_f32_frame(&cf) {
+            if live && held_by_its_assembly(ctx, &id, "CFrame")? {
+                continue;
+            }
             Frame::from_cf(&cf)?
         } else if live && roots_own_assembly(ctx, &id)? {
             Frame::from_cf(&fallen_frame())?

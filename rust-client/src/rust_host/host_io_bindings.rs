@@ -40,7 +40,9 @@ struct State {
     queued: VecDeque<(u64, String)>,
     queued_bytes: usize,
     next_queue: u64,
-    network: Vec<(u64, Thread)>,
+    /// Network jobs under way: job, the thread waiting for its answer and
+    /// the ticket of that wait (`scheduler::begin_wait`).
+    network: Vec<(u64, Thread, u64)>,
     network_operations: HashMap<u64, (String, Option<u64>)>,
     sockets: HashSet<u64>,
     socket_reads: Vec<(u64, Thread)>,
@@ -188,15 +190,27 @@ fn json_to_lua(lua: &Lua, value: &Json, depth: usize) -> mlua::Result<Value> {
     }
 }
 
-fn network_start(lua: &Lua, request: Value) -> mlua::Result<u64> {
+/// Starts a network job for the calling thread. Returns its id and whether
+/// the scheduler is resuming this thread itself (its yield then goes to the
+/// scheduler). A coroutine the script resumed (`coroutine.wrap`,
+/// `coroutine.resume`) yields to that script instead: it is parked here like
+/// a thread in `Signal:Wait()`, so its yield hands its resumer nothing and
+/// `pump` continues it with the result, as Roblox suspends a coroutine inside
+/// a yielding call (sUNC calls `decompile` so, and script loaders fetch their
+/// files with `request`/`game:HttpGet` inside `coroutine.wrap`). The
+/// scheduler's diagnostics rows cannot answer this: a finished task's row is
+/// kept for a while under its thread address, which a new coroutine can get.
+///
+/// The answer belongs to this one wait: a thread that leaves it first (a
+/// script resumes it before the answer comes, see `network_abandon`) never
+/// gets the answer later, at whatever it yields in by then.
+fn network_start(lua: &Lua, request: Value) -> mlua::Result<(u64, bool)> {
     let thread = lua.current_thread();
     let scheduler_ref = lua
         .app_data_ref::<scheduler::SchedulerRef>()
         .ok_or_else(|| err("network await requires the local task scheduler"))?
         .clone();
-    if scheduler::diagnostics(&scheduler_ref, &thread).is_none() {
-        return Err(err("network await requires a managed scheduler thread"));
-    }
+    let managed = scheduler::is_running(&scheduler_ref, &thread);
     let mut budget = 0;
     let request = value_to_json(&request, 0, &mut budget)?;
     let operation = request
@@ -226,12 +240,47 @@ fn network_start(lua: &Lua, request: Value) -> mlua::Result<u64> {
         .get("id")
         .and_then(Json::as_u64)
         .ok_or_else(|| err("network start returned no job ID"))?;
-    state.borrow_mut().network.push((id, thread));
+    let ticket = scheduler::begin_wait(lua, &thread)?;
+    if !managed {
+        scheduler::park(lua, &thread)?;
+    }
+    state.borrow_mut().network.push((id, thread, ticket));
     state
         .borrow_mut()
         .network_operations
         .insert(id, (operation, socket));
-    Ok(id)
+    Ok((id, managed))
+}
+
+/// The calling thread, waiting for job `id`, was resumed by something other
+/// than the job's answer (a script resumed the coroutine itself): it waits
+/// for the job no longer. The job's result is thrown away when it comes, and
+/// an answer already on its way to the thread is dropped.
+fn network_abandon(lua: &Lua, id: u64) -> mlua::Result<()> {
+    let state = state(lua)?;
+    let thread = lua.current_thread();
+    let position = state
+        .borrow()
+        .network
+        .iter()
+        .position(|(pending, waiter, _)| *pending == id && *waiter == thread);
+    if let Some(position) = position {
+        let operation = {
+            let mut state = state.borrow_mut();
+            state.network.remove(position);
+            state.network_operations.remove(&id)
+        };
+        // A close still closes the socket; a connection still being made is
+        // released by the network pool when it completes.
+        if let Some((operation, Some(socket))) = operation {
+            if operation == "close" {
+                state.borrow_mut().sockets.remove(&socket);
+            }
+        }
+        let _ = crate::network::operation(json!({"operation":"discard_network_job","id":id}));
+    }
+    scheduler::end_wait(lua, &thread);
+    Ok(())
 }
 
 fn socket_read(lua: &Lua, id: u64) -> mlua::Result<()> {
@@ -270,16 +319,23 @@ pub fn pump(lua: &Lua) -> mlua::Result<usize> {
         .clone();
     let mut completed = Vec::new();
     let mut resumed = 0;
-    for (id, thread) in pending {
+    for (id, thread, ticket) in pending {
         let task_state = scheduler::diagnostics(&scheduler_ref, &thread).map(|d| d.state);
-        if matches!(
-            task_state,
-            Some(Some(
-                scheduler::TaskStateKind::Cancelled
-                    | scheduler::TaskStateKind::Completed
-                    | scheduler::TaskStateKind::Error
-            ))
-        ) {
+        // A coroutine that died while it waited takes no answer.
+        let dead = matches!(
+            thread.status(),
+            mlua::thread::ThreadStatus::Finished | mlua::thread::ThreadStatus::Error
+        );
+        if dead
+            || matches!(
+                task_state,
+                Some(Some(
+                    scheduler::TaskStateKind::Cancelled
+                        | scheduler::TaskStateKind::Completed
+                        | scheduler::TaskStateKind::Error
+                ))
+            )
+        {
             let _ = crate::network::operation(json!({"operation":"discard_network_job","id":id}));
             completed.push(id);
             continue;
@@ -300,9 +356,16 @@ pub fn pump(lua: &Lua) -> mlua::Result<usize> {
             None
         };
         let value = json_to_lua(lua, &result, 0)?;
-        let values = MultiValue::from_vec(vec![value]);
-        scheduler::resume(lua, thread.clone(), values)?;
-        if let Some(socket) = connected {
+        // The answer goes to the wait that asked for it, marked so that the
+        // waiting call can tell it from any other resume.
+        let marker = state.borrow().marker.clone().map_or(Value::Nil, Value::Table);
+        let values = MultiValue::from_vec(vec![marker, value]);
+        let delivered = scheduler::resume_wait(lua, thread.clone(), values, ticket)?;
+        if !delivered {
+            // The thread left this wait before its answer came: the answer
+            // goes nowhere, and a connection made for it is closed.
+            let _ = crate::network::operation(json!({"operation":"discard_network_job","id":id}));
+        } else if let Some(socket) = connected {
             crate::network::operation(json!({"operation":"claim_network_job","id":id}))
                 .map_err(err)?;
             state.borrow_mut().sockets.insert(socket);
@@ -317,13 +380,15 @@ pub fn pump(lua: &Lua) -> mlua::Result<usize> {
             }
         }
         completed.push(id);
-        resumed += 1;
+        if delivered {
+            resumed += 1;
+        }
     }
     if !completed.is_empty() {
         state
             .borrow_mut()
             .network
-            .retain(|(id, _)| !completed.contains(id));
+            .retain(|(id, ..)| !completed.contains(id));
         state
             .borrow_mut()
             .network_operations
@@ -377,7 +442,7 @@ pub fn close(lua: &Lua) {
         return;
     };
     let pending = std::mem::take(&mut state.borrow_mut().network);
-    for (id, _) in pending {
+    for (id, ..) in pending {
         let _ = crate::network::operation(json!({"operation":"discard_network_job","id":id}));
     }
     let sockets = std::mem::take(&mut state.borrow_mut().sockets);
@@ -524,22 +589,23 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     let state = Rc::new(RefCell::new(state_value));
     lua.set_app_data(state.clone());
     let globals = lua.globals();
-    let set_clipboard = marked_function(lua, |_, text: String| {
+    let set_clipboard = marked_function(lua, |lua, text: String| {
         if text.len() > 128 * 1024 {
             return Err(err("clipboard text exceeds 128 KiB"));
         }
+        // getclipboard reads this VM's own copy, whichever clipboard the text goes to.
+        super::source_helpers::set_clipboard_text(lua, &text);
         if crate::session_control::clipboard_to_host() {
             crate::session_control::push_clipboard(text.clone());
             if !crate::session_control::clipboard_to_system() {
                 return Ok(());
             }
         }
-        let response: Json =
-            serde_json::from_slice(&crate::host_io::set_clipboard(text.as_bytes()))
-                .map_err(|error| err(format!("clipboard response was invalid: {error}")))?;
-        if let Some(error) = response.get("error").and_then(Json::as_str) {
-            return Err(err(format!("setclipboard: {error}")));
-        }
+        // An executor's setclipboard returns nothing and never raises for text, and
+        // scripts call it unprotected (copying a key link, a name, a position). On a
+        // machine with no clipboard, such as a server with no graphical session, the
+        // text stays in this VM's copy and the script carries on.
+        let _ = crate::host_io::set_clipboard(text.as_bytes());
         Ok(())
     })?;
     globals.set("setclipboard", set_clipboard.clone())?;
@@ -549,6 +615,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         "__network_start",
         marked_function(lua, |lua, request: Value| network_start(lua, request))?,
     )?;
+    globals.set("__network_abandon", marked_function(lua, network_abandon)?)?;
     globals.set("__socket_read", marked_function(lua, socket_read)?)?;
     let emit_method = marked_function(lua, {
         let state = state.clone();
@@ -799,8 +866,9 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         .load(
             r#"
       local marker = ...
-      local networkStart, socketRead = __network_start, __socket_read
-      __network_start, __socket_read = nil, nil
+      local networkStart, networkAbandon, socketRead = __network_start, __network_abandon, __socket_read
+      __network_start, __network_abandon, __socket_read = nil, nil, nil
+      local isyieldable, yield = coroutine.isyieldable, coroutine.yield
       local rawInput = rconsoleinput
       rconsoleinput = function()
         local waitMarker, id = rawInput()
@@ -809,10 +877,31 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         return value
       end
       consoleinput = rconsoleinput
-      local function await(request)
-        local id = networkStart(request)
-        local result = coroutine.yield(marker, id)
-        if result.error then error("network: " .. tostring(result.error), 2) end
+      local function await(request, robloxErrors)
+        -- Where this thread cannot yield (a metamethod, a sort comparator) the
+        -- call fails as its yield would, before a job starts: the job's answer
+        -- would come with no wait to take it and resume the thread at its next yield.
+        if not isyieldable() then yield() end
+        local id, managed = networkStart(request)
+        local answered, result
+        if managed then
+          answered, result = coroutine.yield(marker, id)
+        else
+          -- A coroutine the script resumed itself: its resumer gets no values.
+          answered, result = coroutine.yield()
+        end
+        if answered ~= marker then
+          -- Something other than the answer resumed this thread (a script did):
+          -- the wait is over, and the answer is dropped when it comes.
+          networkAbandon(id)
+          error("network: the waiting coroutine was resumed before its result arrived", 2)
+        end
+        if result.error then
+          -- game:HttpGet/HttpPost report a request that got no answer the way
+          -- Roblox's HTTP stack does: "HttpError: ConnectFail", "HttpError: DnsResolve".
+          if robloxErrors and result.HttpError then error("HttpError: " .. result.HttpError, 0) end
+          error("network: " .. tostring(result.error), 2)
+        end
         return result
       end
       local methods = {GET=true,POST=true,PUT=true,PATCH=true,DELETE=true,HEAD=true,OPTIONS=true}
@@ -863,7 +952,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         end
         return merged
       end
-      local function sendRequest(options, identify, robloxHeaders)
+      local function sendRequest(options, identify, robloxHeaders, robloxErrors)
         -- Fields are read with normal indexing, so options built on a metatable
         -- (__index) or an indexable userdata work as on an executor.
         assert(type(options)=="table" or type(options)=="userdata","request options required")
@@ -872,7 +961,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         assert(methods[method],"Invalid HTTP method")
         local req={operation="http",Url=options.Url,Method=method,Headers=mergeHeaders(options.Headers,options.Cookies),Identify=identify==true,RobloxHeaders=robloxHeaders==true}
         if options.Body~=nil then req.BodyBase64=base64encode(options.Body) end
-        local result=await(req); result.Body=base64decode(result.BodyBase64 or ""); result.BodyBase64=nil
+        local result=await(req, robloxErrors); result.Body=base64decode(result.BodyBase64 or ""); result.BodyBase64=nil
         return result
       end
       -- Bytecode is read from this VM's admitted script catalog; reconstruction
@@ -946,11 +1035,21 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
       end
       WebSocket.Connect=WebSocket.connect
       ws=WebSocket; Websocket=WebSocket; websocket=WebSocket
+      -- Roblox reports a non-2xx answer from HttpGet/HttpPost as "HTTP 404 (Not Found)":
+      -- the status code, then the server's reason phrase in brackets. When the
+      -- server sent no reason phrase it is "HTTP 404" alone (the client has
+      -- both formats, "HTTP %d (%s)" and "HTTP %d", and picks by whether the
+      -- phrase is empty).
+      local function httpStatusError(result)
+        local reason = result.StatusMessage
+        if reason == nil or reason == "" then return "HTTP "..tostring(result.StatusCode) end
+        return "HTTP "..tostring(result.StatusCode).." ("..tostring(reason)..")"
+      end
       local function doHttpGet(url,cache)
         assert(type(url)=="string","HttpGet URL must be text")
         assert(cache==nil or type(cache)=="boolean","HttpGet cache flag must be boolean")
-        local result=sendRequest({Url=url,Method="GET"}, false, true)
-        assert(result.Success,"HttpGet failed with HTTP status "..tostring(result.StatusCode).." "..tostring(result.StatusMessage))
+        local result=sendRequest({Url=url,Method="GET"}, false, true, true)
+        if not result.Success then error(httpStatusError(result),0) end
         return result.Body
       end
       HttpGet=doHttpGet; httpget=doHttpGet; http.HttpGet=doHttpGet
@@ -996,8 +1095,8 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         elseif merged[ctKey]==nil then
           merged[ctKey]="application/json"
         end
-        local result=sendRequest({Url=url,Method="POST",Body=data,Headers=merged}, false, true)
-        assert(result.Success,"HttpPost failed with HTTP status "..tostring(result.StatusCode).." "..tostring(result.StatusMessage))
+        local result=sendRequest({Url=url,Method="POST",Body=data,Headers=merged}, false, true, true)
+        if not result.Success then error(httpStatusError(result),0) end
         return result.Body
       end
       HttpPost=doHttpPost; httppost=doHttpPost; http.HttpPost=doHttpPost

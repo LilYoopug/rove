@@ -1652,7 +1652,6 @@ pub(crate) fn roblox_int32(number: f64) -> i32 {
 /// The EnumItem already made for `Enum.<enum_name>.<name>`, when it is
 /// exactly that item with this value: what indexing `Enum` by those two
 /// names returns (the same userdata), found without the two member lookups.
-#[allow(dead_code)]
 pub(crate) fn made_enum_item(
     lua: &Lua,
     enum_name: &str,

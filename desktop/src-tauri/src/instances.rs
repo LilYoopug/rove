@@ -1847,6 +1847,46 @@ mod tests {
         }
     }
 
+    // A worker installed without Rove's data folder refuses before it signs
+    // in (terminal/src/backend.rs, data_folder_refusal). What it says is the
+    // whole explanation, written for a person: the client's card and its log
+    // show those words, not the stage's name, and the client is not started
+    // again, because nothing changes until the folder is put right.
+    #[cfg(unix)]
+    #[test]
+    fn a_worker_without_its_data_folder_ends_with_its_own_words_and_is_not_rejoined() {
+        let words = "Rove's data folder is missing, so scripts cannot run. It holds the Roblox PlayerScripts \
+            this build is pinned to (vendor/roblox-player-scripts-751). Rove looked in three places: 1) the \
+            ROVE_DATA_ROOT setting: ROVE_DATA_ROOT is not set; 2) the data folder beside this program: there \
+            is no /app/data/vendor/roblox-player-scripts-751; 3) the source tree this program was built from: \
+            there is no /build/rove/vendor/roblox-player-scripts-751. To fix it, put the data folder that comes \
+            with Rove beside this program, so that /app/data/vendor/roblox-player-scripts-751 exists, or set \
+            ROVE_DATA_ROOT to a folder that contains vendor/roblox-player-scripts-751.";
+        for stage in ["data_folder_missing", "data_folder_damaged"] {
+            let (manager, dir, id) = test_worker("IFS= read -r line");
+            let generation = manager.views()[0].generation;
+            {
+                let mut inner = manager.inner.lock().unwrap();
+                inner.instances[0].spec.sandbox = false;
+                inner.instances[0].spec.options.auto_rejoin = true;
+            }
+            manager.on_frame(id, generation, json!({"kind":"finished","report":{
+                "ok":false,"stage":stage,"error":words,"connect_retryable":false,
+                "game_authentication_attempted":false,"player_spawned":false,"join_ready_seen":false
+            }}));
+            wait("worker exit", || manager.inner.lock().unwrap().instances[0].child.is_none());
+            let view = manager.views().remove(0);
+            let log = manager.logs(Some(id), 16);
+            manager.kill_all();
+            std::fs::remove_dir_all(dir).unwrap();
+            assert_eq!(view.end_reason.as_deref(), Some(words));
+            assert!(view.failed && view.ended_at.is_some());
+            assert_eq!(view.status, "error");
+            assert!(view.rejoin_at.is_none(), "joining again cannot help");
+            assert!(log.iter().any(|line| line.level == "error" && line.text == words), "{:?}", log.iter().map(|line| &line.text).collect::<Vec<_>>());
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn rejected_connection_ends_loading_and_limits_retries_for_this_generation() {

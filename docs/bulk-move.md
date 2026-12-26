@@ -3,7 +3,11 @@
 `WorldRoot:BulkMoveTo` now runs in Rust. It validates both arrays, expands each
 registered rigid component once, then commits the entire pose before callbacks.
 Welded partners retain their current offsets. Ordinary BasePart CFrame assignment
-uses the same transaction for parts in a Workspace or WorldModel.
+uses the same transaction for parts in a Workspace or WorldModel. As on a real
+client, only an assembly's root moves it: a CFrame written to, or a BulkMoveTo
+entry for, a part that another member outranks for root is dropped, and the part
+stays where its joints hold it (a CFrame write still fires CFrame and Position
+changed).
 
 The shared graph supplies `GetConnectedParts`, `GetJoints`, `GetRootPart`,
 `AssemblyRootPart`, joint `Active`, and assembly mass calculations. It supports

@@ -20,6 +20,76 @@ pub const FRIENDS_PAGE: usize = 50;
 /// Most friends one listing reads (Roblox's own friend cap is 1000).
 const FRIENDS_MAX: usize = 1000;
 
+// The real Roblox client's User-Agent, and where the live version it carries
+// is read: the session worker's own file (rust-client), so the app, rove-web
+// and the workers they start all claim the same client and version.
+#[path = "../../../rust-client/src/roblox_user_agent.rs"]
+mod roblox_user_agent;
+
+/// Roblox's live client version for the User-Agent, kept the way the session
+/// worker keeps its own (rust-client/src/client_version.rs): read from
+/// clientsettings one read at a time, good for `VERSION_TTL`, read again
+/// after `VERSION_RETRY` when that failed (keeping the version read before
+/// it), and the fallback until one is read.
+struct VersionCache {
+    known: Mutex<Option<KnownVersion>>,
+    /// One clientsettings read at a time; the others wait for its answer.
+    reading: tokio::sync::Mutex<()>,
+}
+
+struct KnownVersion {
+    version: String,
+    read: Instant,
+    ok: bool,
+}
+
+static VERSION: VersionCache = VersionCache::new();
+
+impl VersionCache {
+    const fn new() -> Self {
+        Self { known: Mutex::new(None), reading: tokio::sync::Mutex::const_new(()) }
+    }
+
+    fn fresh(&self) -> Option<String> {
+        let known = self.known.lock().unwrap_or_else(|e| e.into_inner());
+        let known = known.as_ref()?;
+        let ttl = if known.ok { roblox_user_agent::VERSION_TTL } else { roblox_user_agent::VERSION_RETRY };
+        (known.read.elapsed() < ttl).then(|| known.version.clone())
+    }
+
+    /// The best-known version without waiting: the last one read, else the fallback.
+    fn known(&self) -> String {
+        self.known
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map_or_else(|| roblox_user_agent::FALLBACK_VERSION.to_owned(), |known| known.version.clone())
+    }
+
+    /// The version, after one `read` of clientsettings when it isn't known or
+    /// has gone stale (see `version_after_read` for a failed one).
+    async fn live(&self, read: impl std::future::Future<Output = Option<String>>) -> String {
+        if let Some(version) = self.fresh() {
+            return version;
+        }
+        let _reading = self.reading.lock().await;
+        if let Some(version) = self.fresh() {
+            return version;
+        }
+        let read = read.await;
+        let mut known = self.known.lock().unwrap_or_else(|e| e.into_inner());
+        let version =
+            roblox_user_agent::version_after_read(read.as_deref(), known.as_ref().map(|known| known.version.as_str()));
+        *known = Some(KnownVersion { version: version.clone(), read: Instant::now(), ok: read.is_some() });
+        version
+    }
+}
+
+/// The best-known version without waiting: the last one read, else the fallback.
+fn known_version() -> String {
+    VERSION.known()
+}
+
 pub struct Rbx {
     /// Direct to Roblox. Every call that carries a cookie or a CSRF token
     /// uses only this client.
@@ -130,7 +200,7 @@ fn unreachable_reason(url: &str, e: &reqwest::Error) -> String {
 /// Largest public reply passed on (servers lists are ~100 KB).
 pub const PUBLIC_MAX_BODY: usize = 2 * 1024 * 1024;
 /// Default Rove API (rove-web) the desktop app asks for public lookups.
-const DEFAULT_ROVE_API: &str = "https://149-28-67-232.sslip.io";
+const DEFAULT_ROVE_API: &str = "https://api.rove.wtf";
 /// Proxy clients kept warm; each holds its own connections (exit IPs).
 const PROXY_SLOTS: usize = 16;
 /// Tries per public call through the proxy: the first, then fresh
@@ -139,9 +209,11 @@ const PROXY_TRIES: usize = 4;
 /// Proxied requests in flight at once.
 const PROXY_CONCURRENCY: usize = 64;
 
+/// Straight to Roblox. Each request sets the real client's User-Agent with
+/// the live version; this default (the best-known one) covers anything else.
 fn direct_client() -> reqwest::Client {
     reqwest::Client::builder()
-        .user_agent("Rove-Desktop/0.1")
+        .user_agent(roblox_user_agent::app_user_agent(&known_version()))
         .timeout(Duration::from_secs(15))
         .connect_timeout(Duration::from_secs(8))
         .build()
@@ -486,7 +558,9 @@ impl ProxyPool {
         let proxy = reqwest::Proxy::all(url).map_err(|_| "the Roblox proxy setting is invalid".to_owned())?;
         reqwest::Client::builder()
             .proxy(proxy)
-            .user_agent("Rove/0.1")
+            // The proxy sees this one on its CONNECT; each request through it
+            // sets the live version's own (see `fetch`).
+            .user_agent(roblox_user_agent::app_user_agent(&known_version()))
             .timeout(Duration::from_secs(12))
             .connect_timeout(Duration::from_secs(6))
             // An allowlisted URL can't redirect anywhere else.
@@ -516,7 +590,7 @@ impl ProxyPool {
 
     /// A public call through the proxy, retrying on fresh IPs. None when the
     /// proxy itself kept failing (the caller then goes direct).
-    async fn fetch(&self, method: &reqwest::Method, url: &str, body: Option<&Value>) -> Option<PublicReply> {
+    async fn fetch(&self, method: &reqwest::Method, url: &str, body: Option<&Value>, user_agent: &str) -> Option<PublicReply> {
         let _permit = self.gate.acquire().await.ok()?;
         let deadline = Instant::now() + Duration::from_secs(20);
         let result = retry_fresh(PROXY_TRIES, |i| async move {
@@ -527,6 +601,8 @@ impl ProxyPool {
             if let Some(body) = body {
                 request = request.json(body);
             }
+            // Last, where the client's default would go: the order stays.
+            let request = request.header(reqwest::header::USER_AGENT, user_agent);
             match request.send().await {
                 Ok(response) => read_reply(response, Via::Proxy).await.map(Attempt::Reply).unwrap_or(Attempt::Failed),
                 Err(_) => Attempt::Failed,
@@ -683,13 +759,67 @@ impl Rbx {
         }
     }
 
+    /// The User-Agent of every request this sends to Roblox: the real
+    /// client's, with Roblox's live version (read first when it isn't known
+    /// or has gone stale, like the session worker's).
+    async fn user_agent(&self) -> String {
+        roblox_user_agent::app_user_agent(&self.live_version().await)
+    }
+
+    async fn live_version(&self) -> String {
+        VERSION.live(self.read_version(roblox_user_agent::VERSION_URL)).await
+    }
+
+    /// clientsettings' live version, straight from Roblox. This request names
+    /// the fallback version: asking for the current one would read it again.
+    async fn read_version(&self, url: &str) -> Option<String> {
+        let reply = self
+            .http
+            .get(url)
+            .header(reqwest::header::USER_AGENT, roblox_user_agent::app_user_agent(roblox_user_agent::FALLBACK_VERSION))
+            .timeout(roblox_user_agent::VERSION_TIMEOUT)
+            .send()
+            .await
+            .ok()?;
+        if !reply.status().is_success() {
+            return None;
+        }
+        let body: Value = serde_json::from_slice(&reply.bytes().await.ok()?).ok()?;
+        roblox_user_agent::version_from_reply(&body)
+    }
+
+    /// A request straight to Roblox: Accept, the account's cookie and
+    /// anti-CSRF token when there are any, the body, and last the real
+    /// client's User-Agent, where the client's own default would go.
+    fn direct_request(
+        &self,
+        method: reqwest::Method,
+        url: &str,
+        cookie: Option<&str>,
+        csrf: Option<&str>,
+        body: Option<&Value>,
+        user_agent: &str,
+    ) -> reqwest::RequestBuilder {
+        let mut request = self.http.request(method, url).header("Accept", "application/json");
+        if let Some(cookie) = cookie {
+            request = request.header("Cookie", format!(".ROBLOSECURITY={cookie}"));
+        }
+        if let Some(token) = csrf {
+            request = request.header("x-csrf-token", token);
+        }
+        if let Some(body) = body {
+            request = request.json(body);
+        }
+        request.header(reqwest::header::USER_AGENT, user_agent)
+    }
+
     /// One public request. Deliberately has no cookie or token parameter:
     /// nothing that reaches the proxy or the Rove API can carry one.
     async fn public_fetch(&self, method: reqwest::Method, url: &str, body: Option<&Value>) -> Result<PublicReply, String> {
         debug_assert!(may_use_public_route(&method, url, false, false));
         match &self.public {
             PublicVia::Proxy(pool) if !pool.is_down() => {
-                if let Some(reply) = pool.fetch(&method, url, body).await {
+                if let Some(reply) = pool.fetch(&method, url, body, &self.user_agent().await).await {
                     return Ok(reply);
                 }
             }
@@ -701,10 +831,7 @@ impl Rbx {
             _ => {}
         }
         // No proxy, or it failed: straight to Roblox, as before.
-        let mut request = self.http.request(method, url).header("Accept", "application/json");
-        if let Some(body) = body {
-            request = request.json(body);
-        }
+        let request = self.direct_request(method, url, None, None, body, &self.user_agent().await);
         let retry = request.try_clone();
         let response = match request.send().await {
             Err(e) if e.is_connect() && retry.is_some() => {
@@ -744,21 +871,10 @@ impl Rbx {
                 return interpret(reply.status, &reply.body);
             }
         }
+        let user_agent = self.user_agent().await;
         let mut csrf: Option<String> = None;
         for _ in 0..2 {
-            let mut request = self
-                .http
-                .request(method.clone(), url)
-                .header("Accept", "application/json");
-            if let Some(cookie) = cookie {
-                request = request.header("Cookie", format!(".ROBLOSECURITY={cookie}"));
-            }
-            if let Some(token) = &csrf {
-                request = request.header("x-csrf-token", token);
-            }
-            if let Some(body) = body {
-                request = request.json(body);
-            }
+            let request = self.direct_request(method.clone(), url, cookie, csrf.as_deref(), body, &user_agent);
             // A failed connection never reached Roblox, so one retry is safe
             // for any method; it covers brief network or DNS hiccups.
             let retry = request.try_clone();
@@ -1560,6 +1676,178 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The live version the User-Agent tests use. Set through the reading
+    /// lock, so a read already under way can't land after it; every test sets
+    /// the same one, and it stays good for hours.
+    const TEST_VERSION: &str = "0.751.0.7511587";
+    const TEST_AGENT: &str = "Roblox/DarwinRobloxApp/0.751.0.7511587 (GlobalDist; RobloxDirectDownload)";
+
+    async fn set_test_version() {
+        let _reading = VERSION.reading.lock().await;
+        *VERSION.known.lock().unwrap() = Some(KnownVersion { version: TEST_VERSION.into(), read: Instant::now(), ok: true });
+    }
+
+    /// The app and rove-web keep the version by the worker's rules: calls
+    /// that need it at once wait for one clientsettings read and take its
+    /// answer, and a read that fails keeps the version read before it (tried
+    /// again after VERSION_RETRY) instead of dropping to the fallback.
+    #[tokio::test]
+    async fn one_version_read_at_a_time_and_a_failed_one_keeps_the_last_version() {
+        let cache = VersionCache::new();
+        let reads = AtomicUsize::new(0);
+        let read = |answer: Option<&'static str>| {
+            let reads = &reads;
+            async move {
+                reads.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                answer.map(str::to_owned)
+            }
+        };
+        let versions = futures::future::join_all((0..8).map(|_| cache.live(read(Some("0.752.0.7520001"))))).await;
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+        assert!(versions.iter().all(|version| version == "0.752.0.7520001"), "{versions:?}");
+
+        // Gone stale after a good read (skipped on a machine up less than
+        // VERSION_TTL), or after a failed one: this read fails too.
+        let second = Duration::from_secs(1);
+        for (ok, age) in [(true, roblox_user_agent::VERSION_TTL + second), (false, roblox_user_agent::VERSION_RETRY + second)] {
+            let Some(read_at) = Instant::now().checked_sub(age) else { continue };
+            *cache.known.lock().unwrap() = Some(KnownVersion { version: "0.752.0.7520001".into(), read: read_at, ok });
+            let before = reads.load(Ordering::SeqCst);
+            assert_eq!(cache.live(read(None)).await, "0.752.0.7520001");
+            assert!(!cache.known.lock().unwrap().as_ref().unwrap().ok);
+            // Not read again before VERSION_RETRY.
+            assert_eq!(cache.live(read(Some("0.753.0.7530001"))).await, "0.752.0.7520001");
+            assert_eq!(reads.load(Ordering::SeqCst), before + 1);
+        }
+        let empty = VersionCache::new();
+        assert_eq!(empty.live(read(None)).await, roblox_user_agent::FALLBACK_VERSION);
+        assert_eq!(empty.known(), roblox_user_agent::FALLBACK_VERSION);
+    }
+
+    /// Answers one request on 127.0.0.1 with `reply` (a whole HTTP answer).
+    /// Returns the port and the request's head: its first line, then every
+    /// header as `name: value`, in the order it came.
+    fn serve_one(reply: &'static str) -> (u16, std::thread::JoinHandle<Vec<String>>) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let read = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut head = Vec::new();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+                head.push(line.trim_end().to_owned());
+            }
+            let length = head
+                .iter()
+                .find_map(|h| h.to_ascii_lowercase().strip_prefix("content-length: ").map(|n| n.parse::<usize>().unwrap()))
+                .unwrap_or(0);
+            reader.read_exact(&mut vec![0; length]).unwrap();
+            let mut stream = stream;
+            stream.write_all(reply.as_bytes()).unwrap();
+            head
+        });
+        (port, read)
+    }
+
+    const JSON_OK: &str = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+
+    /// What the app and rove-web send Roblox: the real client's User-Agent
+    /// with the live version, in the place the client's own default took, on
+    /// the cookie calls and the public ones, direct and through the proxy.
+    #[tokio::test]
+    async fn requests_to_roblox_carry_the_real_client_user_agent() {
+        set_test_version().await;
+        let rbx = Rbx::new();
+        assert_eq!(rbx.user_agent().await, TEST_AGENT);
+        let agent_line = format!("user-agent: {TEST_AGENT}");
+
+        // An account call (`call` builds it with `direct_request`).
+        let (port, read) = serve_one(JSON_OK);
+        let url = format!("http://127.0.0.1:{port}/v1/users/authenticated");
+        let reply = rbx.direct_request(reqwest::Method::GET, &url, Some("test-cookie"), None, None, &rbx.user_agent().await);
+        assert_eq!(reply.send().await.unwrap().status(), 200);
+        assert_eq!(
+            read.join().unwrap(),
+            [
+                "GET /v1/users/authenticated HTTP/1.1",
+                "accept: application/json",
+                "cookie: .ROBLOSECURITY=test-cookie",
+                agent_line.as_str(),
+                &format!("host: 127.0.0.1:{port}"),
+            ]
+        );
+
+        // A post with Roblox's anti-CSRF token and a body.
+        let (port, read) = serve_one(JSON_OK);
+        let url = format!("http://127.0.0.1:{port}/v1/presence/users");
+        let body = json!({"userIds": [1]});
+        let reply = rbx.direct_request(reqwest::Method::POST, &url, Some("test-cookie"), Some("test-token"), Some(&body), &rbx.user_agent().await);
+        assert_eq!(reply.send().await.unwrap().status(), 200);
+        assert_eq!(
+            read.join().unwrap(),
+            [
+                "POST /v1/presence/users HTTP/1.1",
+                "accept: application/json",
+                "cookie: .ROBLOSECURITY=test-cookie",
+                "x-csrf-token: test-token",
+                "content-type: application/json",
+                agent_line.as_str(),
+                &format!("host: 127.0.0.1:{port}"),
+                "content-length: 15",
+            ]
+        );
+
+        // A public call through the residential proxy, and its CONNECT.
+        let (port, read) = serve_one(JSON_OK);
+        let pool = ProxyPool::new(&format!("http://127.0.0.1:{port}")).unwrap();
+        let reply = pool.fetch(&reqwest::Method::GET, "http://users.roblox.com/v1/users/1", None, &rbx.user_agent().await).await;
+        assert_eq!(reply.map(|r| r.status), Some(200));
+        assert_eq!(
+            read.join().unwrap(),
+            [
+                "GET http://users.roblox.com/v1/users/1 HTTP/1.1",
+                "accept: application/json",
+                agent_line.as_str(),
+                "host: users.roblox.com",
+            ]
+        );
+        let (port, read) = serve_one("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
+        let client = ProxyPool::client(&format!("http://127.0.0.1:{port}")).unwrap();
+        assert!(client.get("https://users.roblox.com/v1/users/1").send().await.is_err());
+        assert_eq!(
+            read.join().unwrap(),
+            ["CONNECT users.roblox.com:443 HTTP/1.1", "Host: users.roblox.com:443", agent_line.as_str()]
+        );
+    }
+
+    /// The version read itself names the fallback version (asking for the
+    /// current one would read it again), and takes only a version.
+    #[tokio::test]
+    async fn the_version_read_sends_the_real_client_user_agent_with_the_fallback() {
+        let rbx = Rbx::new();
+        let (port, read) = serve_one(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 76\r\nConnection: close\r\n\r\n{\"version\":\"0.752.0.7520001\",\"clientVersionUpload\":\"version-00000000000000\"}",
+        );
+        let url = format!("http://127.0.0.1:{port}/v2/client-version/MacPlayer");
+        assert_eq!(rbx.read_version(&url).await.as_deref(), Some("0.752.0.7520001"));
+        let head = read.join().unwrap();
+        assert_eq!(head[0], "GET /v2/client-version/MacPlayer HTTP/1.1");
+        assert!(
+            head.contains(&"user-agent: Roblox/DarwinRobloxApp/0.751.0.7511605 (GlobalDist; RobloxDirectDownload)".to_owned()),
+            "{head:?}"
+        );
+        assert_eq!(roblox_user_agent::VERSION_URL, "https://clientsettings.roblox.com/v2/client-version/MacPlayer");
+        let (port, read) = serve_one("HTTP/1.1 200 OK\r\nContent-Length: 19\r\nConnection: close\r\n\r\n{\"version\":\"0.752\"}");
+        assert_eq!(rbx.read_version(&format!("http://127.0.0.1:{port}/")).await, None);
+        read.join().unwrap();
     }
 
     /// A fake proxy / fake rove-web that counts connections and drops them.

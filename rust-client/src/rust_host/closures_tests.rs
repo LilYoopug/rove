@@ -977,7 +977,7 @@ fn executor_closure_aliases_readonly_helpers_and_getrenv_isolation_are_complete(
 
             local executor_closures = {
                 isexecutorclosure, checkclosure, isourclosure,
-                iscclosure, islclosure, newcclosure, isnewcclosure,
+                iscclosure, islclosure, newcclosure, isnewcclosure, newlclosure,
                 clonefunction, clonefunc, hookfunction, replaceclosure,
                 restorefunction, hookmetamethod,
                 getnamecallmethod, get_namecall_method, get_namecall, getnamecall,
@@ -1032,7 +1032,7 @@ fn executor_closure_aliases_readonly_helpers_and_getrenv_isolation_are_complete(
             for _, forbidden in ipairs({
                 "filtergc", "getgc", "getfunctionhash",
                 "isexecutorclosure", "checkclosure", "isourclosure",
-                "iscclosure", "islclosure", "newcclosure", "isnewcclosure",
+                "iscclosure", "islclosure", "newcclosure", "isnewcclosure", "newlclosure",
                 "clonefunction", "clonefunc", "hookfunction", "replaceclosure",
                 "restorefunction", "hookmetamethod", "getnamecallmethod",
                 "get_namecall_method", "get_namecall", "getnamecall",
@@ -1767,4 +1767,537 @@ fn a_lua_hook_on_a_c_function_hides_its_frame_from_the_stack_walk() {
     assert_eq!(seen, "", "a hook frame was visible to the stack walk");
     assert_eq!(result, "AB");
     assert_eq!(hooked_calls, 1);
+}
+
+#[test]
+fn newcclosure_defaults_to_empty_debug_name_and_preserves_custom_name() {
+    let lua = runtime();
+    let info_name_is_none = lua
+        .create_function(|_, func: mlua::Function| Ok(func.info().name.is_none()))
+        .unwrap();
+    lua.globals()
+        .set("info_name_is_none", info_name_is_none)
+        .unwrap();
+    let ok: bool = lua
+        .load(
+            r#"
+            -- The wrapped Lua function's own frame is hidden from the level walk
+            -- (as under a native executor), so level 1 is the C wrapper.
+            local unnamed = newcclosure(function()
+                return debug.info(1, "n"), debug.getinfo(1).name, getcallstack()[2].name
+            end)
+            assert(info_name_is_none(unnamed) and debug.info(unnamed, "n") == "" and debug.getinfo(unnamed).name == "")
+            local active_info_n, active_getinfo_n, active_stack_n = unnamed()
+            assert(active_info_n == "" and active_getinfo_n == "" and active_stack_n == "anonymous")
+
+            local with_nil = newcclosure(function() return 1 end, nil)
+            assert(info_name_is_none(with_nil) and debug.info(with_nil, "n") == "" and debug.getinfo(with_nil).name == "")
+
+            local with_empty = newcclosure(function()
+                return getcallstack()[2].name
+            end, "")
+            assert(info_name_is_none(with_empty) and debug.info(with_empty, "n") == "" and debug.getinfo(with_empty).name == "")
+            assert(with_empty() == "anonymous")
+
+            local with_nul = newcclosure(function()
+                return getcallstack()[2].name
+            end, "\0")
+            assert(info_name_is_none(with_nul) and debug.info(with_nul, "n") == "" and debug.getinfo(with_nul).name == "")
+            assert(with_nul() == "anonymous")
+
+            local with_embedded_nul = newcclosure(function() return 1 end, "foo\0bar")
+            assert(not info_name_is_none(with_embedded_nul) and debug.info(with_embedded_nul, "n") == "foo")
+
+            local named = newcclosure(function()
+                return debug.info(1, "n"), debug.getinfo(1).name
+            end, "custom_c")
+            assert(not info_name_is_none(named) and debug.info(named, "n") == "custom_c")
+            assert(debug.getinfo(named).name == "custom_c")
+            local cn1, cn2 = named()
+            assert(cn1 == "custom_c" and cn2 == "custom_c")
+
+            local wrapped_named_c = newcclosure(tostring, "custom_tostring")
+            assert(wrapped_named_c ~= tostring and iscclosure(wrapped_named_c) and isnewcclosure(wrapped_named_c) and isexecutorclosure(wrapped_named_c))
+            assert(debug.info(wrapped_named_c, "n") == "custom_tostring" and debug.getinfo(wrapped_named_c).name == "custom_tostring")
+            assert(wrapped_named_c(456) == "456")
+
+            local cloned = clonefunction(unnamed)
+            assert(info_name_is_none(cloned) and debug.info(cloned, "n") == "" and debug.getinfo(cloned).name == "")
+            local cloned_named = clonefunction(named)
+            assert(debug.info(cloned_named, "n") == "custom_c" and debug.getinfo(cloned_named).name == "custom_c")
+
+            local prev = hookfunction(unnamed, function() return "hooked" end)
+            assert(info_name_is_none(unnamed) and debug.info(unnamed, "n") == "" and debug.getinfo(unnamed).name == "")
+            assert(unnamed() == "hooked")
+            assert(info_name_is_none(prev) and debug.info(prev, "n") == "")
+            restorefunction(unnamed)
+            assert(info_name_is_none(unnamed) and debug.info(unnamed, "n") == "")
+            local rn1, rn2, rn3 = unnamed()
+            assert(rn1 == "" and rn2 == "" and rn3 == "anonymous")
+
+            assert(newcclosure(print) == print and not isnewcclosure(print))
+            assert(newcclosure(print, nil) == print and newcclosure(print, "") == print and newcclosure(print, "\0") == print)
+            assert(not pcall(newcclosure, function() end, 123))
+            assert(not pcall(newcclosure, function() end, {}))
+            assert(not pcall(newcclosure, function() end, false))
+            assert(not pcall(newcclosure, print, 123))
+            return true
+        "#,
+        )
+        .eval()
+        .expect("newcclosure debug_name default empty, custom name, and non-string rejection");
+    assert!(ok);
+}
+
+#[test]
+fn newlclosure_supports_full_host_debug_info_getinfo_upvalues_filtergc_hooks_and_yields() {
+    let lua = Lua::new();
+    let world = Rc::new(RefCell::new(
+        super::world::World::from_snapshot(
+            &serde_json::json!({
+                "version": 1,
+                "sequence": 0,
+                "nodes": [{
+                    "id": "game",
+                    "class_name": "DataModel",
+                    "name": "game",
+                    "parent": null,
+                    "properties": {}
+                }]
+            }),
+            None,
+        )
+        .unwrap(),
+    ));
+    let scheduler = Rc::new(RefCell::new(super::scheduler::Scheduler::new()));
+    super::scheduler::install(&lua, &scheduler).unwrap();
+    super::integrity::install(&lua).unwrap();
+    closures::install(&lua).unwrap();
+    super::world::install(&lua, &world).unwrap();
+    super::lifecycle::install(&lua, &world).unwrap();
+
+    let ok: bool = lua
+        .load(
+            r##"
+            assert(iscclosure(newlclosure) and isexecutorclosure(newlclosure))
+            assert(debug.info(newlclosure, "n") == "newlclosure")
+            assert(debug.getinfo(newlclosure).name == "newlclosure")
+            assert(getrenv().newlclosure == nil)
+
+            local wrapped_c = newlclosure(print)
+            assert(islclosure(wrapped_c) and not iscclosure(wrapped_c))
+            assert(not isnewcclosure(wrapped_c) and isexecutorclosure(wrapped_c))
+
+            local function game_fn(x, ...)
+                return x, select("#", ...), ...
+            end
+            local wl = newlclosure(game_fn)
+            assert(wl ~= game_fn and islclosure(wl) and not iscclosure(wl))
+            assert(not isnewcclosure(wl) and isexecutorclosure(wl))
+
+            -- debug.getinfo / getinfo / debug.info metadata. The stub's chunk is
+            -- "=[C]", which debug.getinfo and debug.info report like a C function
+            -- (what "C", no lines, no upvalue count: see
+            -- host_glue_chunks_read_as_c_functions); islclosure and the upvalue
+            -- readers below still see the Lua closure.
+            local info = debug.getinfo(wl)
+            assert(info.what == "C" and info.short_src == "[C]" and info.source == "=[C]")
+            assert(info.name == "" and info.linedefined == -1 and info.nups == 0)
+            assert(info.numparams == 0 and info.is_vararg == 1 and info.func == wl)
+            assert(debug.info(wl, "s") == "[C]" and debug.info(wl, "l") == -1)
+
+            local named_wl = newlclosure(function()
+                return debug.info(2, "n"), debug.getinfo(2)
+            end, "host_l_named")
+            assert(debug.info(named_wl, "n") == "host_l_named")
+            assert(debug.getinfo(named_wl).name == "host_l_named")
+            local an, ainfo = named_wl()
+            assert(an == "host_l_named" and ainfo.name == "host_l_named" and ainfo.currentline == -1)
+
+            -- Upvalues & constants & getfunctionhash
+            assert(debug.getupvalue(wl, 1) == game_fn)
+            local uvs = debug.getupvalues(wl)
+            assert(#uvs == 1 and uvs[1] == game_fn)
+            assert(#getconstants(wl) == 0)
+            local h = getfunctionhash(wl)
+            assert(type(h) == "string" and #h == 96)
+
+            -- Mutual wrapping: newcclosure(newlclosure) and newlclosure(newcclosure)
+            local nc = newcclosure(function(v) return v + 1 end)
+            local l_over_c = newlclosure(nc)
+            local c_over_l = newcclosure(wl)
+            assert(islclosure(l_over_c) and not isnewcclosure(l_over_c) and isexecutorclosure(l_over_c) and l_over_c(9) == 10)
+            assert(iscclosure(c_over_l) and isnewcclosure(c_over_l) and isexecutorclosure(c_over_l))
+
+            -- filtergc exclusion when IgnoreExecutor = true (both newlclosure and wrapped closures),
+            -- and safe enumeration when IgnoreExecutor = false.
+            _G.__wl_gc_anchor = { wl, named_wl, l_over_c }
+            for _, cand in ipairs(filtergc("function", { IgnoreExecutor = true })) do
+                assert(cand ~= newlclosure, "filtergc IgnoreExecutor leaked newlclosure")
+                assert(cand ~= wl and cand ~= named_wl and cand ~= l_over_c, "filtergc IgnoreExecutor leaked wrapped newlclosure")
+            end
+            local found_named_in_all = filtergc("function", { Name = "host_l_named", IgnoreExecutor = false }, true)
+            assert(found_named_in_all == named_wl, "expected named newlclosure via filtergc IgnoreExecutor = false")
+
+            -- Yielding + hookfunction + restorefunction + clonefunction under GC stress
+            local wy = newlclosure(coroutine.yield)
+            local co = coroutine.create(function() return wy("y1", nil) end)
+            local ok1, y1a, y1b = coroutine.resume(co)
+            assert(ok1 and y1a == "y1" and y1b == nil)
+            local ok2, r2a, r2b = coroutine.resume(co, "back", 2)
+            assert(ok2 and r2a == "back" and r2b == 2)
+
+            local cloned = clonefunction(wl)
+            assert(cloned ~= wl and isexecutorclosure(cloned) and islclosure(cloned))
+            local old_wl = hookfunction(wl, function() return "hooked_wl" end)
+            assert(wl() == "hooked_wl" and select(1, old_wl("v")) == "v")
+            restorefunction(wl)
+            assert(select(1, wl("restored")) == "restored")
+
+            -- Upvalue mutation independence with clonefunction, empty getprotos / out-of-range getconstant,
+            -- empty "" debugname traceback, setfenv, C-target sandbox env, newcclosure(wl), 0-return, >255 varargs, xpcall.
+            local clone_ind = clonefunction(wl)
+            debug.setupvalue(wl, 1, function(v) return "mutated:" .. tostring(v) end)
+            assert(wl("a") == "mutated:a")
+            assert(select(1, clone_ind("a")) == "a")
+            assert(#getprotos(wl) == 0)
+            assert(not pcall(getconstant, wl, 1))
+            assert(not pcall(setconstant, wl, 1, 123))
+
+            local empty_l = newlclosure(function() return debug.traceback("", 2) end, "")
+            assert(debug.info(empty_l, "n") == "" and debug.getinfo(empty_l).name == "")
+            assert(string.find(empty_l(), "function ", 1, true) == nil)
+
+            local nul_l = newlclosure(function() return debug.traceback("", 2) end, "\0")
+            assert(debug.info(nul_l, "n") == "" and debug.getinfo(nul_l).name == "")
+            assert(string.find(nul_l(), "function ", 1, true) == nil)
+
+            local emb_l = newlclosure(function() return debug.info(2, "n") end, "foo\0bar")
+            assert(debug.info(emb_l, "n") == "foo" and debug.getinfo(emb_l).name == "foo" and emb_l() == "foo")
+
+            -- Nested newlclosure, coroutine.wrap(newlclosure), newlclosure as __namecall hook,
+            -- and newcclosure(named_newcclosure) vs newcclosure(named_newcclosure, "other").
+            local nested_l = newlclosure(newlclosure(function(a, b) return a * b, nil end))
+            assert(islclosure(nested_l) and isexecutorclosure(nested_l))
+            local nl_pack = table.pack(nested_l(6, 7))
+            assert(nl_pack.n == 2 and nl_pack[1] == 42 and nl_pack[2] == nil)
+
+            local wrap_co = coroutine.wrap(newlclosure(function(v)
+                local r = coroutine.yield(v + 1)
+                return r + 2
+            end))
+            assert(wrap_co(10) == 11 and wrap_co(20) == 22)
+
+            local nc_proxy = newproxy(true)
+            getmetatable(nc_proxy).__namecall = function(self, arg)
+                return getnamecallmethod(), arg
+            end
+            local prev_nc_hook
+            prev_nc_hook = hookmetamethod(nc_proxy, "__namecall", newlclosure(function(self, arg)
+                return getnamecallmethod(), prev_nc_hook(self, arg)
+            end))
+            local m1, m2, v1 = nc_proxy:ProbeNamecall("ok")
+            assert(m1 == "ProbeNamecall" and m2 == "ProbeNamecall" and v1 == "ok")
+
+            local named_nc = newcclosure(function(x) return x + 1 end, "orig_nc")
+            assert(newcclosure(named_nc) == named_nc and debug.info(newcclosure(named_nc), "n") == "orig_nc")
+            local rewrapped_nc = newcclosure(named_nc, "other_nc")
+            assert(rewrapped_nc ~= named_nc and debug.info(rewrapped_nc, "n") == "other_nc" and rewrapped_nc(9) == 10)
+
+            local new_env = setmetatable({ custom_k = 55 }, { __index = _G })
+            setfenv(wl, new_env)
+            assert(getfenv(wl) == new_env)
+
+            local sandbox = setmetatable({}, { __index = getfenv(0) })
+            local co_sandbox = coroutine.create(function()
+                setfenv(0, sandbox)
+                local wc_sb = newlclosure(print)
+                assert(getfenv(wc_sb) == sandbox and getfenv(wc_sb) == getfenv(print))
+                return true
+            end)
+            local sb_ok, sb_res = coroutine.resume(co_sandbox)
+            assert(sb_ok and sb_res)
+
+            local wrapped_back = newcclosure(newlclosure(function(x) return x + 7 end))
+            assert(wrapped_back(3) == 10)
+            assert(table.pack(newlclosure(function() end)()).n == 0)
+
+            local big = {}
+            for i = 1, 260 do big[i] = i end
+            local big_l = newlclosure(function(...) return select("#", ...), select(260, ...) end)
+            local big_n, big_last = big_l(table.unpack(big, 1, 260))
+            assert(big_n == 260 and big_last == 260)
+
+            local xp_ok, xp_err = xpcall(newlclosure(function() error("xp_host_boom") end), function(e) return "xp:" .. tostring(e) end)
+            assert(not xp_ok and string.find(xp_err, "xp:", 1, true) ~= nil)
+
+            collectgarbage("collect")
+            _G.__wl_gc_anchor = nil
+            return true
+        "##,
+        )
+        .eval()
+        .expect("full-host newlclosure inspection, filtergc exclusion, hooks, and yields");
+    assert!(ok);
+}
+
+#[test]
+fn named_c_wraps_and_newlclosure_stubs_keep_the_stack_walk_yields_errors_and_call_limits() {
+    // newcclosure(C function, name) and newlclosure came back after the frame
+    // hiding was written: the wrapper marks "the next frame" hidden, and that
+    // frame is now sometimes a C function's. Checked here: the mark lands on
+    // the wrapped function's own frame only, yields and errors pass through,
+    // and deep chains end in an error.
+    let lua = runtime();
+    let ok: bool = lua
+        .load(
+            r#"
+            -- A named wrap of a C function is a new path through call_wrapped, which
+            -- marks "the next frame" hidden from the level walk. That frame is the
+            -- wrapped C function's own, and nothing after it.
+            local sort, info = table.sort, debug.info
+            local function comparator_sees_itself()
+                local seen
+                local function cmp(a, b) seen = info(1, "f"); return a < b end
+                sort({ 2, 1 }, cmp)
+                return seen == cmp
+            end
+            local wts = newcclosure(tostring, "wts")
+            for i = 1, 20 do
+                assert(wts(i) == tostring(i))
+                -- A comparator is called through the C API, where a leftover mark would land.
+                assert(comparator_sees_itself(), "a later frame was hidden after a named C wrap call")
+            end
+
+            -- A callback the wrapped C function calls is visible; the frame between it
+            -- and the script is the named wrapper (pcall's own frame is the hidden one).
+            local wpc = newcclosure(pcall, "wpc")
+            local function callback()
+                return info(1, "f"), info(2, "n"), info(3, "f")
+            end
+            local function caller()
+                local ok, self, wrapper_name, above = wpc(callback)
+                return ok, self, wrapper_name, above
+            end
+            local ok, self, wrapper_name, above = caller()
+            assert(ok and self == callback and wrapper_name == "wpc" and above == caller)
+            assert(comparator_sees_itself())
+
+            -- Yields pass through a named C wrap in both directions, with nils.
+            local wy = newcclosure(coroutine.yield, "wy")
+            local co = coroutine.create(function()
+                local a, b = wy("out", nil, 3)
+                return a, b, "done"
+            end)
+            local r1 = table.pack(coroutine.resume(co))
+            assert(r1.n == 4 and r1[1] and r1[2] == "out" and r1[3] == nil and r1[4] == 3)
+            local r2 = table.pack(coroutine.resume(co, "in", nil))
+            assert(r2.n == 4 and r2[1] and r2[2] == "in" and r2[3] == nil and r2[4] == "done")
+            assert(coroutine.status(co) == "dead")
+
+            -- Errors keep their value through named C wraps, tables included.
+            local werr = newcclosure(error, "werr")
+            local eok, emsg = pcall(werr, "boom", 0)
+            assert(not eok and emsg == "boom")
+            local marker = {}
+            local tok, tval = wpc(werr, marker)
+            assert(not tok and tval == marker)
+
+            -- A chain of named C wraps works below the C-call limit, and above it
+            -- fails with an error instead of running off the C stack (which limit
+            -- ends it, and so the message, is the VM's business). The same chain
+            -- yields 500 times without using up C-call depth.
+            local chain, ychain = tostring, coroutine.yield
+            for i = 1, 150 do
+                chain = newcclosure(chain, "c" .. i)
+                ychain = newcclosure(ychain, "y" .. i)
+            end
+            assert(chain(42) == "42")
+            local gen = coroutine.wrap(function()
+                local n = 0
+                while true do n += ychain(n) end
+            end)
+            assert(gen() == 0)
+            local last
+            for i = 1, 500 do last = gen(1) end
+            assert(last == 500 and chain(7) == "7")
+            local deep = tostring
+            for i = 1, 1000 do deep = newcclosure(deep, "d") end
+            local dok, derr = pcall(deep, 1)
+            assert(not dok and derr ~= nil, "a 1000-deep chain of C wraps must fail")
+            assert(chain(8) == "8")
+
+            -- hookfunction, restorefunction and clonefunction treat a named C wrap
+            -- like any C closure, and the wrap follows a later hook of its target.
+            local hooked_wrap = newcclosure(tostring, "hw")
+            local previous = hookfunction(hooked_wrap, function(v) return "hooked:" .. tostring(v) end)
+            assert(hooked_wrap(1) == "hooked:1" and previous(1) == "1")
+            restorefunction(hooked_wrap)
+            assert(hooked_wrap(2) == "2" and info(hooked_wrap, "n") == "hw")
+            local copy = clonefunction(hooked_wrap)
+            assert(copy ~= hooked_wrap and copy(3) == "3" and info(copy, "n") == "hw")
+            assert(isnewcclosure(copy) and isexecutorclosure(copy))
+            assert(not isexecutorclosure(tostring) and not isnewcclosure(tostring) and info(tostring, "n") == "tostring")
+
+            -- newlclosure stubs: unbounded recursion ends in an error, a retargeted
+            -- stub calls its new target, and a target that is no longer callable is
+            -- an ordinary error.
+            local stub
+            local function count(n) if n == 0 then return 0 end return 1 + stub(n - 1) end
+            stub = newlclosure(count)
+            assert(stub(5000) == 5000)
+            local sok, serr = pcall(stub, 10000000)
+            assert(not sok and serr ~= nil, "unbounded recursion through a stub must fail")
+            assert(stub(100) == 100)
+            local retarget = newlclosure(function() return "one" end)
+            debug.setupvalue(retarget, 1, function() return "two" end)
+            assert(retarget() == "two")
+            debug.setupvalue(retarget, 1, 5)
+            local cok, cerr = pcall(retarget)
+            assert(not cok and tostring(cerr):find("attempt to call a number value", 1, true), tostring(cerr))
+
+            -- The stack-level form of getupvalue reads a stub's frame like any Lua
+            -- frame and still refuses C frames, named wraps included.
+            local function inside()
+                local by_level = {}
+                for level = 1, 3 do
+                    local lok, value = pcall(getupvalue, level, 1)
+                    by_level[level] = lok and value or false
+                end
+                return by_level
+            end
+            local lstub = newlclosure(inside)
+            local by_level = lstub()
+            -- Level 1 is pcall (C), level 2 is `inside` (its first upvalue), level 3 the stub.
+            assert(by_level[1] == false and by_level[3] == inside, "stub frame upvalue by level")
+            local wrapped_getupvalue = newcclosure(getupvalue, "wgu")
+            assert(not pcall(wrapped_getupvalue, 1, 1), "level 1 under a named wrap is the C wrapper")
+            return true
+        "#,
+        )
+        .eval()
+        .expect("named C wraps and newlclosure stubs under yields, errors and call limits");
+    assert!(ok);
+}
+
+#[test]
+fn a_wrapped_call_that_fails_before_its_frame_exists_hides_no_later_frame() {
+    // newcclosure, a Lua hook on a C function and the hidden built-in wrapper
+    // mark "the next frame" hidden from the level walk right before they call
+    // the wrapped function. When that call raised before its frame existed
+    // ("C stack overflow" at the C-call limit: a wrapper or hook recursion, a
+    // deep chain of named wraps) or returned without one (an inactive
+    // prototype), the mark stayed set and landed on whichever frame the next
+    // C-API call created: debug.info(1) and getfenv(1) skipped that frame once.
+    let lua = runtime();
+    let checked: i64 = lua
+        .load(
+            r#"
+            local sort, info, gsub, pcall = table.sort, debug.info, string.gsub, pcall
+            local resume, create, getfenv, setfenv, fail = coroutine.resume, coroutine.create, getfenv, setfenv, error
+
+            -- Wrapped calls that fail (or return) before the wrapped function's
+            -- frame exists. Each gives a function to call and whether it must fail.
+            local function recursion()
+                local w
+                w = newcclosure(function() return w() end)
+                return w, true
+            end
+            local function recursive_hook()
+                local target = newcclosure(function() return 1 end)
+                hookfunction(target, function() return target() end)
+                return target, true
+            end
+            local function named_chain()
+                local chain = tostring
+                for i = 1, 1000 do chain = newcclosure(chain, "c") end
+                return function() return chain(1) end, true
+            end
+            local function recursion_in_a_coroutine()
+                local w
+                w = newcclosure(function() return w() end)
+                local co = create(w)
+                -- The error stays in the coroutine: the resumer is the one to check.
+                return function() if resume(co) then fail("the recursion must end in an error") end end, false
+            end
+            local function inactive_prototype()
+                local function outer() local function inner() return 1 end return inner end
+                return newcclosure(debug.getproto(outer, 1)), false
+            end
+            local failures = {
+                ["newcclosure recursion"] = recursion,
+                ["a hook that calls what it hooks"] = recursive_hook,
+                ["a 1000-deep chain of named C wraps"] = named_chain,
+                ["newcclosure recursion in a coroutine"] = recursion_in_a_coroutine,
+            }
+            if debug.getproto then failures["a wrapped inactive prototype"] = inactive_prototype end
+
+            -- The frame the next C-API call creates, in each of the places one is
+            -- made, must still see itself. Everything is set up before the failing
+            -- call, so that frame is the very next one.
+            local observers = {
+                ["a table.sort comparator"] = function(call, fails)
+                    local seen
+                    local function cmp(a, b) seen = info(1, "f"); return a < b end
+                    local list = { 2, 1 }
+                    local ok = pcall(call)
+                    sort(list, cmp)
+                    return ok ~= fails and seen == cmp
+                end,
+                ["a string.gsub callback"] = function(call, fails)
+                    local seen
+                    local function replace() seen = info(1, "f"); return "b" end
+                    local ok = pcall(call)
+                    gsub("a", "a", replace)
+                    return ok ~= fails and seen == replace
+                end,
+                ["a protected call"] = function(call, fails)
+                    local body
+                    body = function() return info(1, "f") end
+                    local ok = pcall(call)
+                    local _, seen = pcall(body)
+                    return ok ~= fails and seen == body
+                end,
+                ["a coroutine body"] = function(call, fails)
+                    local body
+                    body = function() return info(1, "f") end
+                    local co = create(body)
+                    local ok = pcall(call)
+                    local _, seen = resume(co)
+                    return ok ~= fails and seen == body
+                end,
+                ["getfenv(1) in a comparator"] = function(call, fails)
+                    local env = setmetatable({}, { __index = getfenv(0) })
+                    local seen
+                    local function cmp(a, b) seen = getfenv(1); return a < b end
+                    setfenv(cmp, env)
+                    local list = { 2, 1 }
+                    local ok = pcall(call)
+                    sort(list, cmp)
+                    return ok ~= fails and seen == env
+                end,
+            }
+            local checked = 0
+            for failure, make in failures do
+                for observer, observe in observers do
+                    local call, fails = make()
+                    assert(observe(call, fails), observer .. " was hidden after " .. failure)
+                    -- ... and nothing is left for the frame after that one either.
+                    assert(observe(function() end, false), observer .. " was hidden one call after " .. failure)
+                    checked += 1
+                end
+            end
+
+            -- A call that does run still hides exactly the wrapped function's frame.
+            local function levels() return info(1, "f"), info(2, "f") end
+            local wrapped = newcclosure(levels)
+            local function caller() return wrapped() end
+            local first, second = caller()
+            assert(first == wrapped and second == caller, "the wrapped frame is hidden behind its C wrapper")
+            return checked
+        "#,
+        )
+        .eval()
+        .expect("a failed wrapped call leaves no frame hidden");
+    assert_eq!(checked, 25);
 }

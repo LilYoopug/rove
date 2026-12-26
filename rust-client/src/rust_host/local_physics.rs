@@ -2430,6 +2430,27 @@ pub(crate) fn step_auto(lua: &Lua, ctx: &world::WorldRef, elapsed: f64) -> mlua:
         elapsed.min(MAX_AUTO_DT),
     );
 
+    // An awake part another machine owns is never stepped here (see
+    // `replicated_elsewhere`): a run for such parts alone would sample the
+    // whole scene and step nothing. In Brookhaven, where a client script
+    // unanchors a server part, that was a fifth of every frame.
+    let elsewhere: HashSet<String, foldhash::fast::RandomState> = {
+        let awake: Vec<String> = state_rc.borrow().active_roots.iter().cloned().collect();
+        if awake.is_empty() {
+            HashSet::default()
+        } else {
+            let mut built = None;
+            let mut graph = || built.get_or_insert_with(|| {
+                joint_graph::Graph::build(ctx, joint_graph::Scope::Rigid).ok()
+            }).clone();
+            let simulation = ctx.borrow().local_simulation();
+            let mut owned_here = HashMap::default();
+            awake.iter()
+                .filter(|id| replicated_elsewhere(ctx, &mut graph, &simulation, &mut owned_here, id))
+                .cloned()
+                .collect()
+        }
+    };
     let departed;
     let should_run = {
         let mut st = state_rc.borrow_mut();
@@ -2463,6 +2484,7 @@ pub(crate) fn step_auto(lua: &Lua, ctx: &world::WorldRef, elapsed: f64) -> mlua:
             || boards.iter().any(|id| pins.free(ctx, id))
             || st.active_roots.iter().any(|id| {
                 live_excluded_char.as_ref().and_then(|c| c.root_id.as_ref()) != Some(id)
+                    && !elsewhere.contains(id)
                     && in_world_root(&w, id, &workspace_id)
                     && pins.free(ctx, id)
             })
@@ -3077,15 +3099,57 @@ fn wake_mutated_parts(
     });
 }
 
-/// A live server's part that this client neither owns nor edited: its
-/// owner simulates it and replication moves it here, as on a real client
+/// A live server's part that this client does not own: its owner
+/// simulates it and replication moves it here, as on a real client
 /// (Brookhaven's parked cars and NPCs woke into seconds-long mesh casts).
-fn replicated_elsewhere(ctx: &world::WorldRef, id: &str) -> bool {
+/// An edit here does not make it this client's: a real client keeps a
+/// velocity or CFrame a script writes on such a part (until the next update
+/// replaces it) but never integrates it. On 0.751 another player's root
+/// given 200 studs/s upward, and a server part unanchored here and pushed,
+/// both stayed where they were. Ownership is the assembly's, so a part
+/// welded to one this client owns is its own too (only the root carries
+/// the owner's id). Without this client's own network id (no character
+/// root yet, or a world that carries no owner ids) an edit here still makes
+/// a part local, as before.
+///
+/// `graph` gives the rigid joint graph, built only when an assembly decides.
+fn replicated_elsewhere(
+    ctx: &world::WorldRef,
+    graph: &mut dyn FnMut() -> Option<Rc<joint_graph::Graph>>,
+    simulation: &world::LocalSimulation,
+    owned_here: &mut HashMap<String, bool, foldhash::fast::RandomState>,
+    id: &str,
+) -> bool {
+    {
+        let w = ctx.borrow();
+        if w.nodes.projected(id).is_none()
+            || w.nodes.server_owned(id) != Some(true)
+            || simulation.simulates(&w, id)
+        {
+            return false;
+        }
+        if w.nodes.local_revision(id).unwrap_or(0) == 0 {
+            return true;
+        }
+        if simulation.own_peer().is_none() {
+            return false;
+        }
+        if let Some(&local) = owned_here.get(id) {
+            return !local;
+        }
+    }
+    let graph = graph();
     let w = ctx.borrow();
-    w.nodes.projected(id).is_some()
-        && w.nodes.server_owned(id) == Some(true)
-        && w.nodes.local_revision(id).unwrap_or(0) == 0
-        && !w.simulates_locally(id)
+    let mut seen = HashSet::default();
+    let mut members = Vec::new();
+    // An incomplete joint leaves the members empty: the part alone decides.
+    if let Some(graph) = &graph {
+        let _ = graph.connected_into(id, &mut seen, &mut members);
+    }
+    let local = members.iter().any(|member| simulation.simulates(&w, member));
+    owned_here.insert(id.to_owned(), local);
+    owned_here.extend(members.into_iter().map(|member| (member.to_owned(), local)));
+    !local
 }
 
 fn has_velocity(data: &world::NodeData, server_owned: bool) -> bool {
@@ -5318,6 +5382,8 @@ fn run_simulation(
     let mut passive_parts = Vec::<&DynamicPart>::new();
     let mut sparse_terrain_ids = scene.sparse.clone();
     let has_contacts = state_rc.borrow().active_touches.contains_key(world_root_id);
+    let simulation = ctx.borrow().local_simulation();
+    let mut owned_here = HashMap::default();
 
     for part in &scene.dynamic {
         let id = scan.parts[part.index].as_ref();
@@ -5333,7 +5399,9 @@ fn run_simulation(
                 || mech_woken_parts.contains(id)
                 || humanoid_by_root.contains_key(id)
                 || part.moving(ctx, id));
-        if wants_step && !explicit_call && !full_gravity && replicated_elsewhere(ctx, id) {
+        if wants_step && !explicit_call && !full_gravity
+            && replicated_elsewhere(ctx, &mut || Some(graph.clone()), &simulation, &mut owned_here, id)
+        {
             passive_parts.push(part);
         } else if wants_step {
             unanchored_candidates.push(id);
@@ -10192,10 +10260,80 @@ pub(crate) fn relative_velocity(lua: &Lua, ctx: &world::WorldRef, id: &str) -> O
     Some(sub3(read_vec3_prop(ctx, &root, "AssemblyLinearVelocity")?, base))
 }
 
+/// Where the world's hierarchy stood when a count was taken.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct HierarchyStamp {
+    world: u64,
+    order_epoch: u64,
+    order_len: usize,
+    header_epoch: u64,
+    mark: world::HeaderMark,
+}
+
+impl HierarchyStamp {
+    fn of(w: &world::World) -> Self {
+        Self {
+            world: w.uid,
+            order_epoch: w.order_epoch,
+            order_len: w.order_len(),
+            header_epoch: w.nodes.header_epoch(),
+            mark: w.nodes.header_mark(),
+        }
+    }
+}
+
 struct PrimitiveCount {
     root: Box<str>,
-    stamp: (u64, u64),
+    stamp: HierarchyStamp,
     count: i64,
+}
+
+/// Instances a hierarchy change may name before a count is simply taken
+/// again, counting what each one holds.
+const PRIMITIVE_COUNT_WATCH: usize = 8192;
+
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread counted a world root's parts from nothing.
+    static PRIMITIVE_RECOUNTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+impl PrimitiveCount {
+    /// The count still stands: the hierarchy has not changed, or no change
+    /// named a part or anything that holds one. Membership follows class and
+    /// ancestry alone, and a game makes and removes GUI objects, sounds and
+    /// values at every frame: Arsenal's kill feed and effects had every part
+    /// of the place counted again at each Heartbeat (a quarter of its VM
+    /// time), for a number that had not moved.
+    fn stands(&mut self, w: &world::World) -> bool {
+        let stamp = &mut self.stamp;
+        if stamp.world != w.uid || stamp.order_epoch != w.order_epoch {
+            return false;
+        }
+        let now = w.nodes.header_epoch();
+        if stamp.header_epoch == now {
+            return stamp.order_len == w.order_len();
+        }
+        if w.order_len() < stamp.order_len {
+            return false;
+        }
+        let mut limit = PRIMITIVE_COUNT_WATCH;
+        let changed = w.nodes.header_changes_since(stamp.mark, |id| {
+            if limit == 0 {
+                return true;
+            }
+            limit -= 1;
+            // An instance that is gone may have been a part or held one.
+            let Some(class) = w.nodes.class_name(id) else { return true };
+            crate::engine_classes::static_class_is_a(class, "BasePart")
+                || w.holds_part_within(id, &mut limit) != Some(false)
+        });
+        if changed != Some(false) {
+            return false;
+        }
+        *stamp = HierarchyStamp::of(w);
+        true
+    }
 }
 
 pub(crate) fn primitive_count(lua: &Lua, ctx: &world::WorldRef, workspace: &str) -> i64 {
@@ -10209,18 +10347,24 @@ pub(crate) fn primitive_count(lua: &Lua, ctx: &world::WorldRef, workspace: &str)
     }
     // Before the first step (or after a scene edit), membership depends
     // only on class and ancestry. Motion writes needn't repeat this walk.
-    let stamp = (w.uid, w.nodes.header_epoch());
     let mut cached = lua.app_data_mut::<PrimitiveCount>();
-    if let Some(previous) = cached.as_ref() {
-        if previous.stamp == stamp && previous.root.as_ref() == workspace {
+    if let Some(previous) = cached.as_mut() {
+        if previous.root.as_ref() == workspace && previous.stands(&w) {
             return previous.count;
         }
     }
-    let count = count_in_world_root(
-        &w,
-        w.nodes.matching_class_ids(|cls| crate::engine_classes::static_class_is_a(cls, "BasePart")),
-        workspace,
-    ) as i64;
+    let stamp = HierarchyStamp::of(&w);
+    #[cfg(test)]
+    PRIMITIVE_RECOUNTS.with(|n| n.set(n.get() + 1));
+    // The root's own subtree, when the child index has it: the place's other
+    // parts (every tool and map kept in storage) are not looked at.
+    let count = w.parts_in_world_root(workspace).unwrap_or_else(|| {
+        count_in_world_root(
+            &w,
+            w.nodes.matching_class_ids(|cls| crate::engine_classes::static_class_is_a(cls, "BasePart")),
+            workspace,
+        )
+    }) as i64;
     if let Some(previous) = cached.as_mut() {
         if previous.root.as_ref() != workspace { previous.root = workspace.into(); }
         previous.stamp = stamp;
@@ -10245,61 +10389,150 @@ pub(crate) fn moving_part_count(lua: &Lua, ctx: &world::WorldRef, workspace: &st
 // or pin the graph, parts or preview worlds that produced the counts.
 struct ActivityCounts {
     root: Box<str>,
-    stamp: [u64; 5],
-    values: [Option<i64>; 2],
+    /// What the physics journal does not record: the world, its hierarchy
+    /// and joints, and the solver's sleepers. (Snapshot metadata, which each
+    /// received batch writes, does not decide a count.)
+    stamp: [u64; 4],
+    /// The world epoch and journal position the parts below were read at.
+    epoch: u64,
+    cursor: world::SyncCursor,
+    /// The parts counted awake (0) and moving (1), for each kind read.
+    parts: [Option<HashSet<Arc<str>, foldhash::fast::RandomState>>; 2],
     requested: u8,
+}
+
+/// Parts the journal names past which a count reads the whole world again.
+const ACTIVITY_REREAD_LIMIT: usize = 2048;
+
+impl ActivityCounts {
+    fn count(&self, slot: usize) -> Option<i64> {
+        self.parts[slot].as_ref().map(|parts| parts.len() as i64)
+    }
+
+    /// Read the parts of `mask`'s kinds afresh.
+    fn read(lua: &Lua, ctx: &world::WorldRef, workspace: &str, mask: u8) -> [Option<HashSet<Arc<str>, foldhash::fast::RandomState>>; 2] {
+        #[cfg(test)]
+        tests::ACTIVITY_READS.with(|reads| reads.set(reads.get() + 1));
+        let mut parts = [0, 1].map(|i| (mask & (1 << i) != 0).then(HashSet::default));
+        let w = ctx.borrow();
+        scan_active_parts(lua, ctx, workspace, mask, None, |id, flags| {
+            for (slot, set) in parts.iter_mut().enumerate() {
+                if let Some(set) = set.as_mut().filter(|_| flags[slot]) {
+                    if let Some(id) = w.nodes.shared_id(id) { set.insert(id); }
+                }
+            }
+        });
+        parts
+    }
+
+    /// Bring the parts read up to the world's `epoch` from the physics
+    /// journal, re-reading only the rigid bodies it names. Any entry can
+    /// carry a velocity (inferred speeds are kept like poses), so the moving
+    /// parts take every entry. Which parts are awake a pose or a received
+    /// motion leaves as it was, but for a part the solver has asleep: a
+    /// velocity wakes that one. False when the journal cannot say.
+    fn catch_up(&mut self, lua: &Lua, ctx: &world::WorldRef, workspace: &str, epoch: u64) -> bool {
+        let moving = self.parts[1].is_some();
+        let mut named: Vec<Arc<str>> = Vec::new();
+        let cursor = {
+            let w = ctx.borrow();
+            let state = lua.app_data_ref::<LocalPhysicsRef>();
+            let state = state.as_ref().and_then(|s| s.0.try_borrow().ok())
+                .filter(|s| s.world_uid == w.uid);
+            let asleep = |id: &str| state.as_ref().is_some_and(|st| st.sleeping.contains_key(id));
+            let mut seen = HashSet::<Arc<str>, foldhash::fast::RandomState>::default();
+            let mut overflow = false;
+            let readable = w.nodes.physics_changes_with_motion_since(self.cursor, |id, pose, motion| {
+                let wanted = moving || (!pose && !motion) || asleep(id);
+                if overflow || !wanted { return; }
+                let Some(id) = w.nodes.shared_id(id) else { return };
+                if seen.insert(id.clone()) {
+                    named.push(id);
+                    overflow = named.len() > ACTIVITY_REREAD_LIMIT;
+                }
+            });
+            if !readable || overflow { return false; }
+            w.nodes.sync_cursor()
+        };
+        if !named.is_empty() {
+            let mask = u8::from(self.parts[0].is_some()) | (u8::from(moving) << 1);
+            let w = ctx.borrow();
+            let parts = &mut self.parts;
+            scan_active_parts(lua, ctx, workspace, mask, Some(&named), |id, flags| {
+                for (slot, set) in parts.iter_mut().enumerate() {
+                    let Some(set) = set.as_mut() else { continue };
+                    if !flags[slot] {
+                        set.remove(id);
+                    } else if !set.contains(id) {
+                        if let Some(id) = w.nodes.shared_id(id) { set.insert(id); }
+                    }
+                }
+            });
+        }
+        self.epoch = epoch;
+        self.cursor = cursor;
+        true
+    }
 }
 
 fn active_part_count(lua: &Lua, ctx: &world::WorldRef, workspace: &str, moving_only: bool) -> i64 {
     let slot = usize::from(moving_only);
-    let stamp = {
+    let request = 1 << slot;
+    let (stamp, epoch, cursor) = {
         let w = ctx.borrow();
         let mut sleep = 0;
         if let Some(state) = lua.app_data_ref::<LocalPhysicsRef>() {
             let Ok(st) = state.0.try_borrow() else {
                 drop(state);
                 drop(w);
-                return scan_active_parts(lua, ctx, workspace, 1 << slot)[slot];
+                return scan_active_parts(lua, ctx, workspace, request, None, |_, _| {})[slot];
             };
             if st.world_uid == w.uid {
                 sleep = st.sleep_revision;
             }
         }
-        [w.uid, w.nodes.epoch(), w.snapshot_revision, w.joint_topology_revision, sleep]
+        let stamp = [w.uid, w.nodes.header_epoch(), w.joint_topology_revision, sleep];
+        (stamp, w.nodes.epoch(), w.nodes.sync_cursor())
     };
-    let request = 1 << slot;
-    let mut mask = request;
     if let Some(mut cache) = lua.app_data_mut::<ActivityCounts>() {
-        if cache.root.as_ref() == workspace {
-            if cache.stamp == stamp {
-                cache.requested |= request;
-                if let Some(value) = cache.values[slot] { return value; }
-            } else if cache.requested == 3 {
-                // Paired stats readers can share a graph walk. Remember
-                // actual reads, not prefetched slots, for the next frame.
-                mask = 3;
-            }
-        }
-    }
-    let counts = scan_active_parts(lua, ctx, workspace, mask);
-    let values = [0, 1].map(|i| (mask & (1 << i) != 0).then_some(counts[i]));
-    if let Some(mut cache) = lua.app_data_mut::<ActivityCounts>() {
-        if cache.stamp != stamp || cache.root.as_ref() != workspace {
+        let current = cache.root.as_ref() == workspace && cache.stamp == stamp
+            && (cache.epoch == epoch || cache.catch_up(lua, ctx, workspace, epoch));
+        if !current {
+            // Paired stats readers can share a graph walk. Remember actual
+            // reads, not prefetched kinds, for the next time.
+            let mask = if cache.root.as_ref() == workspace && cache.requested == 3 { 3 } else { request };
             if cache.root.as_ref() != workspace { cache.root = workspace.into(); }
+            cache.parts = ActivityCounts::read(lua, ctx, workspace, mask);
             cache.stamp = stamp;
-            cache.values = values;
+            cache.epoch = epoch;
+            cache.cursor = cursor;
             cache.requested = request;
-        } else {
-            cache.values[slot] = values[slot];
         }
-        return counts[slot];
+        cache.requested |= request;
+        if let Some(count) = cache.count(slot) {
+            return count;
+        }
+        // The other kind was read since: read this one at the same point.
+        let [awake, moving] = ActivityCounts::read(lua, ctx, workspace, request);
+        cache.parts[slot] = if moving_only { moving } else { awake };
+        return cache.count(slot).unwrap_or(0);
     }
+    let parts = ActivityCounts::read(lua, ctx, workspace, request);
+    let cache = ActivityCounts { root: workspace.into(), stamp, epoch, cursor, parts, requested: request };
+    let count = cache.count(slot).unwrap_or(0);
     // A callback may already hold another VM data guard; caching is optional.
-    let _ = lua.try_set_app_data(ActivityCounts { root: workspace.into(), stamp, values, requested: request });
-    counts[slot]
+    let _ = lua.try_set_app_data(cache);
+    count
 }
 
-fn scan_active_parts(lua: &Lua, ctx: &world::WorldRef, workspace: &str, mask: u8) -> [i64; 2] {
+/// Count the parts in `workspace` that are awake (`mask` bit 0) and moving
+/// (bit 1), telling `out` each member of every rigid body met and whether it
+/// counts as each. With `only`, just the bodies of those parts are visited,
+/// and the counts cover those bodies alone.
+fn scan_active_parts(
+    lua: &Lua, ctx: &world::WorldRef, workspace: &str, mask: u8,
+    only: Option<&[Arc<str>]>, mut out: impl FnMut(&str, [bool; 2]),
+) -> [i64; 2] {
     let moving_only = mask == 2;
     let motion = mask & 2 != 0;
     let graph = joint_graph::Graph::build(ctx, joint_graph::Scope::Rigid).ok();
@@ -10329,8 +10562,11 @@ fn scan_active_parts(lua: &Lua, ctx: &world::WorldRef, workspace: &str, mask: u8
     // WorldRoot's scene just to answer a read-only stats query.
     let scan = state.as_ref().and_then(|s| s.scan.as_ref())
         .filter(|s| s.root.as_ref() == workspace && s.current(&w));
+    // Without a current scan, decide each ancestor once: walking every
+    // part's chain was a third of a full read in Brookhaven.
+    let members = RootMembers::new(&w, workspace);
     let member = |id: &str| scan.map_or_else(
-        || in_world_root(&w, id, workspace),
+        || members.contains(id),
         |s| s.set.contains_key(id),
     );
     let mut covered = HashSet::<&str, foldhash::fast::RandomState>::default();
@@ -10342,27 +10578,34 @@ fn scan_active_parts(lua: &Lua, ctx: &world::WorldRef, workspace: &str, mask: u8
         if let Some((key, graph)) = graph.as_ref().and_then(|g|
             g.incident.get_key_value(id).map(|(key, _)| (key.as_str(), g))) {
             if graph.connected_into(key, &mut covered, &mut parts).is_ok() {
-                if !awake(id) || !parts.iter().all(|p| member(p) && awake(p)) { return [0; 2]; }
-                let n = 1 + parts.len() as i64;
-                let moves = motion && (moving(id) || parts.iter().any(|p| moving(p)));
+                let counted = awake(id) && parts.iter().all(|p| member(p) && awake(p));
+                let moves = counted && motion && (moving(id) || parts.iter().any(|p| moving(p)));
+                for part in std::iter::once(id).chain(parts.iter().copied()) {
+                    out(part, [counted && !moving_only, moves]);
+                }
+                let n = if counted { 1 + parts.len() as i64 } else { 0 };
                 return [n, if moves { n } else { 0 }];
             }
         }
         // An independent local part needs only one node lookup. Check
         // velocity first for motion queries so stationary parts never
         // need an anchor or sleep lookup. Keep class defaults intact.
-        if let Some(node) = local {
-            let sleeping = state.as_ref().is_some_and(|st| st.sleeping.contains_key(id));
-            let moves = (motion || sleeping) && has_velocity(node, false);
-            if (moving_only || sleeping) && !moves { return [0; 2]; }
-            if let Some(Json::Bool(anchored)) = node.local_overrides.get("Anchored")
-                .or_else(|| node.properties.get("Anchored"))
-            {
-                return [i64::from(!*anchored), i64::from(!*anchored && moves)];
+        let counts = (|| {
+            if let Some(node) = local {
+                let sleeping = state.as_ref().is_some_and(|st| st.sleeping.contains_key(id));
+                let moves = (motion || sleeping) && has_velocity(node, false);
+                if (moving_only || sleeping) && !moves { return [0; 2]; }
+                if let Some(Json::Bool(anchored)) = node.local_overrides.get("Anchored")
+                    .or_else(|| node.properties.get("Anchored"))
+                {
+                    return [i64::from(!*anchored), i64::from(!*anchored && moves)];
+                }
             }
-        }
-        if !awake(id) { return [0; 2]; }
-        [1, i64::from(motion && moving(id))]
+            if !awake(id) { return [0; 2]; }
+            [1, i64::from(motion && moving(id))]
+        })();
+        out(id, [counts[0] != 0 && !moving_only, motion && counts[1] != 0]);
+        counts
     };
     let mut total = [0; 2];
     let mut count = |id: &str, local: Option<&world::Node>| {
@@ -10370,7 +10613,17 @@ fn scan_active_parts(lua: &Lua, ctx: &world::WorldRef, workspace: &str, mask: u8
         if !moving_only { total[0] += awake; }
         if motion { total[1] += moving; }
     };
-    if let Some(scan) = scan {
+    if let Some(only) = only {
+        for id in only.iter().map(|id| id.as_ref()) {
+            // Anything else was never counted: a part the hierarchy gave or
+            // took would have changed the stamp.
+            let part = w.nodes.is_live(id) && w.nodes.class_name(id).is_some_and(|class|
+                class != "Terrain" && crate::engine_classes::static_class_is_a(class, "BasePart"));
+            if part && member(id) {
+                count(id, w.nodes.standalone_local(id));
+            }
+        }
+    } else if let Some(scan) = scan {
         let mut terrain = scan.terrain.iter().copied().peekable();
         scan.parts.iter().enumerate()
             .filter(|(i, _)| terrain.next_if_eq(i).is_none())
@@ -10379,7 +10632,7 @@ fn scan_active_parts(lua: &Lua, ctx: &world::WorldRef, workspace: &str, mask: u8
         for (id, parent, local) in w.nodes.matching_live_locals(|cls| {
             cls != "Terrain" && crate::engine_classes::static_class_is_a(cls, "BasePart")
         }) {
-            if parent.is_some_and(|p| p == workspace || in_world_root(&w, p, workspace)) {
+            if parent.is_some_and(|p| p == workspace || members.below(p)) {
                 count(id, local);
             }
         }
@@ -11556,37 +11809,63 @@ fn valid_floor_parent(w: &world::World, support: &str, scene: &str, humanoid: &s
 pub(super) fn count_in_world_root<'a>(
     w: &'a world::World,
     ids: impl Iterator<Item = &'a str>,
-    root: &str,
+    root: &'a str,
 ) -> usize {
-    let mut known: HashMap<&'a str, bool> = HashMap::new();
-    let mut chain: Vec<&'a str> = Vec::new();
-    let mut count = 0;
-    for id in ids {
-        chain.clear();
-        let mut cur = id;
+    let members = RootMembers::new(w, root);
+    ids.filter(|id| members.contains(id)).count()
+}
+
+/// `in_world_root` of one root for many instances, each ancestor's answer
+/// kept: the instances of a scene share long chains of models and folders.
+struct RootMembers<'a> {
+    w: &'a world::World,
+    root: &'a str,
+    known: RefCell<HashMap<&'a str, bool, foldhash::fast::RandomState>>,
+}
+
+impl<'a> RootMembers<'a> {
+    fn new(w: &'a world::World, root: &'a str) -> Self {
+        Self { w, root, known: RefCell::default() }
+    }
+
+    /// `in_world_root(w, id, root)`.
+    fn contains(&self, id: &str) -> bool {
+        if id == self.root {
+            return self.w.nodes.is_live(id);
+        }
+        match self.w.nodes.ancestry_ref(id) {
+            Some((class, true, Some(parent))) if !matches!(class, "WorldModel" | "Workspace") => self.below(parent),
+            _ => false,
+        }
+    }
+
+    /// `in_world_root(w, start, root)` for an instance of the world itself.
+    fn below(&self, start: &'a str) -> bool {
+        let mut known = self.known.borrow_mut();
+        let mut chain: Vec<&'a str> = Vec::new();
+        let mut cur = start;
         // The same steps as in_world_root_except, each node's answer kept.
         let verdict = loop {
             if let Some(&known) = known.get(cur) {
                 break known;
             }
-            if cur == root {
-                break w.nodes.is_live(cur);
+            if cur == self.root {
+                break self.w.nodes.is_live(cur);
             }
-            if chain.len() > w.nodes.len() {
+            if chain.len() > self.w.nodes.len() {
                 break false;
             }
             chain.push(cur);
-            match w.nodes.ancestry_ref(cur) {
+            match self.w.nodes.ancestry_ref(cur) {
                 Some((class, true, Some(parent))) if !matches!(class, "WorldModel" | "Workspace") => cur = parent,
                 _ => break false,
             }
         };
-        for &node in &chain {
+        for node in chain {
             known.insert(node, verdict);
         }
-        count += usize::from(verdict);
+        verdict
     }
-    count
 }
 
 pub(super) fn in_world_root_except(w: &world::World, start: &str, ancestor: &str, exclude: Option<&str>) -> bool {
@@ -12856,6 +13135,150 @@ mod tests {
         "#).exec().unwrap();
     }
 
+    /// A part as a live server gives it, at height 30. The ids are a live
+    /// server's: 2 the server, 3 another player, this client's root 129.
+    /// Only the root of an assembly carries its owner.
+    fn owned_part(id: &str, x: f64, owner: u64, anchored: bool) -> Json {
+        json!({
+            "id":id,"class_name":"Part","name":id,"parent":"ws",
+            "properties":{
+                "Anchored":anchored,"CanCollide":true,"Size":{"$vector3":[2.0,2.0,2.0]},
+                "CFrame":{"$cframe":{"position":[x,30.0,0.0],"rotation":[1,0,0,0,1,0,0,0,1]}},
+                "AssemblyLinearVelocity":{"$vector3":[0.0,0.0,0.0]},
+                "NetworkOwnerV3":owner
+            }
+        })
+    }
+
+    /// A projected world whose local character root peer 129 owns, with
+    /// `nodes` beside it.
+    fn owned_world(nodes: Vec<Json>) -> (Lua, world::WorldRef, Rc<RefCell<scheduler::Scheduler>>) {
+        use crate::{
+            engine_world_projection::ProjectionContext,
+            engine_world_view::{SharedProjectedWorldView, SharedWorldView},
+        };
+        use rove_client_core::{schema::Schema, world::WorldStore};
+        let mut root = owned_part("HumanoidRootPart", -40., 129, true);
+        root["parent"] = json!("char");
+        let mut all = vec![
+            json!({"id":"game","class_name":"DataModel","name":"game","parent":null,"properties":{}}),
+            json!({"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game","properties":{"Gravity":196.2}}),
+            json!({"id":"run","class_name":"RunService","name":"RunService","parent":"game","properties":{}}),
+            json!({"id":"players","class_name":"Players","name":"Players","parent":"game","properties":{}}),
+            json!({"id":"player","class_name":"Player","name":"Me","parent":"players","properties":{"Character":{"$ref":"char"}}}),
+            json!({"id":"char","class_name":"Model","name":"Me","parent":"ws","properties":{}}),
+            root,
+        ];
+        all.extend(nodes);
+        let snapshot = json!({
+            "version": 1, "sequence": 1, "local_player": "player",
+            "services": {"Workspace": "ws", "RunService": "run", "Players": "players"},
+            "nodes": all
+        });
+        let store = WorldStore::from_snapshot(&snapshot).unwrap();
+        let schema = Schema {
+            version: 3, flags: 0, enums: vec![], classes: vec![], properties: vec![], events: vec![],
+            strings: vec![], names: vec![], lr_types: vec![], parent_property_id: 0, decoded_bytes: 0,
+        };
+        let view: SharedProjectedWorldView = SharedWorldView::projected(
+            store.view(), ProjectionContext::new(&schema, HashMap::new()).unwrap());
+        let lua = Lua::new();
+        let sched = Rc::new(RefCell::new(scheduler::Scheduler::new()));
+        scheduler::install(&lua, &sched).unwrap();
+        let ctx = Rc::new(RefCell::new(world::World::from_snapshot(&json!({
+            "version": 1, "sequence": 1, "local_player": "player",
+            "services": {"Workspace": "ws", "RunService": "run", "Players": "players"},
+            "nodes": []
+        }), Some(&view)).unwrap()));
+        crate::rust_host::install_bindings(&lua, &ctx).unwrap();
+        frame_phases::install_world(&ctx);
+        assert_eq!(ctx.borrow().local_simulation().own_peer(), Some(129));
+        (lua, ctx, sched)
+    }
+
+    #[test]
+    fn a_script_write_does_not_make_another_machines_part_this_clients() {
+        let (lua, ctx, sched) = owned_world(vec![
+            owned_part("server", 0., 2, false), owned_part("theirs", 10., 3, false),
+            owned_part("unanchored", 20., 2, true), owned_part("untouched", 30., 2, false),
+            owned_part("mine", 40., 129, false),
+            owned_part("ownRoot", 50., 129, false), owned_part("carried", 52., 2, false),
+            json!({"id":"weld","class_name":"WeldConstraint","name":"WeldConstraint","parent":"ws",
+                "properties":{"Part0":{"$ref":"ownRoot"},"Part1":{"$ref":"carried"},"Enabled":true}}),
+        ]);
+        lua.load(r#"
+            workspace.server.AssemblyLinearVelocity = Vector3.new(0, 200, 0)
+            workspace.theirs.CFrame = workspace.theirs.CFrame + Vector3.new(0, 25, 0)
+            workspace.unanchored.Anchored = false
+            workspace.unanchored.AssemblyLinearVelocity = Vector3.new(0, 100, 0)
+            workspace.mine.AssemblyLinearVelocity = Vector3.new(0, -5, 0)
+            workspace.carried.AssemblyLinearVelocity = Vector3.new(0, -5, 0)
+        "#).exec().unwrap();
+        pump_frames(&lua, &ctx, &sched, 1, 1./60.);
+        // Any wake (a contact, a sleeping stack, a rewired joint) stands in here.
+        for id in ["server", "theirs", "unanchored", "untouched"] {
+            super::wake_released(&lua, &ctx, id);
+        }
+        pump_frames(&lua, &ctx, &sched, 30, 1./60.);
+        lua.load(r#"
+            local function at(name, y)
+                local p = workspace[name].Position
+                assert(p.Y == y, name .. " was integrated here: " .. tostring(p))
+            end
+            at("server", 30)
+            assert(workspace.server.AssemblyLinearVelocity == Vector3.new(0, 200, 0),
+                "the written velocity reads back: " .. tostring(workspace.server.AssemblyLinearVelocity))
+            at("theirs", 55)
+            at("unanchored", 30)
+            assert(not workspace.unanchored.Anchored)
+            at("untouched", 30)
+            assert(workspace.mine.Position.Y < 29, "this client's own part: " .. workspace.mine.Position.Y)
+            assert(workspace.ownRoot.Position.Y < 29, "the assembly this client owns: " .. workspace.ownRoot.Position.Y)
+            assert(math.abs(workspace.carried.Position.Y - workspace.ownRoot.Position.Y) < 1e-6,
+                "its welded part goes with it: " .. workspace.carried.Position.Y)
+        "#).exec().unwrap();
+    }
+
+    #[test]
+    fn parts_another_machine_owns_do_not_keep_the_solver_running() {
+        // Brookhaven's hospital unanchors a server part from a client script.
+        // The part stays where the server has it, and it is no reason to
+        // sample the whole map again whenever anything in the world changes,
+        // which in a live game is every frame.
+        let (lua, ctx, sched) = owned_world(vec![
+            owned_part("server", 0., 2, true), owned_part("theirs", 10., 3, false),
+            owned_part("wall", 20., 2, true),
+        ]);
+        lua.load(r#"
+            workspace.server.Anchored = false
+            workspace.theirs.AssemblyLinearVelocity = Vector3.new(0, 50, 0)
+            game:GetService("RunService").Heartbeat:Connect(function()
+                workspace.wall.Transparency = (workspace.wall.Transparency + 0.01) % 1
+            end)
+        "#).exec().unwrap();
+        pump_frames(&lua, &ctx, &sched, 2, 1./60.);
+        for id in ["server", "theirs"] {
+            super::wake_released(&lua, &ctx, id);
+        }
+        pump_frames(&lua, &ctx, &sched, 2, 1./60.);
+        let before = simulation_runs(&lua);
+        pump_frames(&lua, &ctx, &sched, 30, 1./60.);
+        assert_eq!(simulation_runs(&lua), before, "the solver ran for parts it never steps");
+        // A part of this client's own still runs it, and falls.
+        lua.load(r#"
+            local p = Instance.new("Part")
+            p.Name = "local"; p.Size = Vector3.new(2, 2, 2); p.Position = Vector3.new(30, 30, 0)
+            p.Parent = workspace
+            p.AssemblyLinearVelocity = Vector3.new(0, -5, 0)
+        "#).exec().unwrap();
+        pump_frames(&lua, &ctx, &sched, 30, 1./60.);
+        lua.load(r#"
+            assert(workspace["local"].Position.Y < 29, "the client's part falls: " .. tostring(workspace["local"].Position))
+            assert(workspace.server.Position.Y == 30 and workspace.theirs.Position.Y == 30)
+        "#).exec().unwrap();
+        assert!(simulation_runs(&lua) > before + 20, "runs {} after {before}", simulation_runs(&lua));
+    }
+
     #[test]
     fn passive_unanchored_parts_stay_stationary_until_physics_enabled_or_stepped() {
         let (lua, ctx, sched) = setup_world(vec![json!({
@@ -13694,6 +14117,208 @@ mod tests {
     }
 
     #[test]
+    fn a_part_count_stands_until_a_part_or_what_holds_one_changes_place() {
+        let (lua, ctx, _sched) = setup_world(vec![]);
+        let recounts = || PRIMITIVE_RECOUNTS.with(std::cell::Cell::get);
+        let fresh = |root: &str| {
+            let w = ctx.borrow();
+            count_in_world_root(
+                &w,
+                w.nodes.matching_class_ids(|c| crate::engine_classes::static_class_is_a(c, "BasePart")),
+                root,
+            ) as i64
+        };
+        lua.load(r#"
+            storage = Instance.new("Folder")
+            storage.Name = "Storage"
+        "#).exec().unwrap();
+        assert_eq!(primitive_count(&lua, &ctx, "ws"), fresh("ws"));
+        // What each step does to the count, and whether the parts of the
+        // world have to be counted again for it (None: either is right).
+        let steps: &[(&str, i64, Option<bool>)] = &[
+            // Nothing that is a part or holds one.
+            ("empty = Instance.new('Folder', workspace)", 0, Some(false)),
+            ("gui = Instance.new('ScreenGui'); frame = Instance.new('Frame', gui)", 0, Some(false)),
+            ("gui.Parent = workspace", 0, Some(false)),
+            ("for i = 1, 40 do Instance.new('TextLabel', frame) end", 0, Some(false)),
+            ("frame:ClearAllChildren()", 0, Some(false)),
+            ("gui:Destroy()", 0, Some(false)),
+            ("empty.Name = 'Renamed'", 0, Some(false)),
+            ("empty.Parent = storage", 0, Some(false)),
+            ("empty.Parent = workspace", 0, Some(false)),
+            ("sound = Instance.new('Sound', workspace.Baseplate)", 0, Some(false)),
+            ("sound:Destroy()", 0, Some(false)),
+            ("workspace.Baseplate.Transparency = 0.5; workspace.Baseplate.Anchored = true", 0, Some(false)),
+            // Parts, and what holds them.
+            ("p1 = Instance.new('Part', workspace)", 1, Some(true)),
+            ("p1.Name = 'Other'", 0, None),
+            ("model = Instance.new('Model'); a = Instance.new('Part', model); b = Instance.new('MeshPart', model)", 0, None),
+            ("model.Parent = workspace", 2, Some(true)),
+            ("model.Parent = empty", 0, None),
+            ("empty.Parent = storage", -2, Some(true)),
+            ("empty.Parent = workspace", 2, Some(true)),
+            ("empty.Name = 'Again'", 0, None),
+            ("inner = Instance.new('Part', a); deep = Instance.new('Folder', inner); Instance.new('WedgePart', deep)", 2, Some(true)),
+            ("deep.Parent = storage", -1, Some(true)),
+            ("deep.Parent = b", 1, Some(true)),
+            ("a:Destroy()", -2, Some(true)),
+            ("copy = model:Clone()", 0, None),
+            ("copy.Parent = workspace", 2, Some(true)),
+            ("copy.Parent = nil", -2, Some(true)),
+            ("copy.Parent = workspace", 2, Some(true)),
+            ("copy:Destroy()", -2, Some(true)),
+            // Another world root below this one takes what it holds.
+            ("preview = Instance.new('WorldModel', workspace)", 0, Some(false)),
+            ("model.Parent = preview", -2, Some(true)),
+            ("held = Instance.new('Part', preview)", 0, None),
+            ("preview.Parent = storage", 0, None),
+            ("preview.Parent = workspace", 0, None),
+            ("model.Parent = workspace", 2, Some(true)),
+            ("preview:Destroy()", 0, None),
+            // A change too large to follow is counted again.
+            ("for i = 1, 9000 do Instance.new('Folder') end", 0, Some(true)),
+            ("many = Instance.new('Folder', workspace); for i = 1, 300 do Instance.new('Part', many) end", 300, Some(true)),
+            ("many:ClearAllChildren()", -300, Some(true)),
+            ("many:Destroy()", 0, Some(false)),
+            ("model:Destroy(); p1:Destroy()", -3, Some(true)),
+        ];
+        let mut expected = fresh("ws");
+        for (step, change, recount) in steps {
+            let before = recounts();
+            lua.load(*step).exec().unwrap_or_else(|error| panic!("{step}: {error}"));
+            expected += change;
+            let count = primitive_count(&lua, &ctx, "ws");
+            assert_eq!(count, fresh("ws"), "{step}");
+            assert_eq!(count, expected, "{step}");
+            if let Some(recount) = recount {
+                assert_eq!(recounts() != before, *recount, "{step}");
+            }
+            // And a second read of an unchanged world counts nothing.
+            let before = recounts();
+            assert_eq!(primitive_count(&lua, &ctx, "ws"), count, "{step}");
+            assert_eq!(recounts(), before, "{step}");
+        }
+        // Each root has its own count.
+        lua.load(r#"
+            preview = Instance.new("WorldModel", workspace)
+            Instance.new("Part", preview)
+            Instance.new("Part", Instance.new("Model", preview))
+        "#).exec().unwrap();
+        // The steps' WorldModel is destroyed but may still be listed, in no order.
+        let preview = {
+            let w = ctx.borrow();
+            w.nodes.class_ids("WorldModel").into_iter().find(|id| w.nodes.is_live(id)).unwrap()
+        };
+        assert_eq!(primitive_count(&lua, &ctx, &preview), 2);
+        assert_eq!(primitive_count(&lua, &ctx, &preview), fresh(&preview));
+        assert_eq!(primitive_count(&lua, &ctx, "ws"), expected);
+        lua.load("preview:Destroy()").exec().unwrap();
+        assert_eq!(primitive_count(&lua, &ctx, &preview), 0);
+        assert_eq!(primitive_count(&lua, &ctx, "ws"), expected);
+    }
+
+    thread_local! {
+        pub(super) static ACTIVITY_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn activity_counts_kept_from_the_journal_match_a_fresh_read() {
+        // Readers of the awake count alone, of the moving count alone, and of either.
+        for reader in 0..3 {
+            let (lua, ctx, sched) = setup_world(vec![]);
+            lua.load(r#"
+                local floor = Instance.new("Part")
+                floor.Anchored = true; floor.Size = Vector3.new(200, 2, 20); floor.Position = Vector3.new(50, 0, 0)
+                floor.Parent = workspace
+                parts = {}
+                for i = 1, 24 do
+                    local p = Instance.new("Part")
+                    p.Anchored = i % 3 == 0
+                    p.Size = Vector3.new(2, 2, 2)
+                    p.Position = Vector3.new(i * 4, 2, 0)
+                    p.Parent = workspace
+                    parts[i] = p
+                end
+                welds = {}
+                for i = 1, 24, 4 do
+                    local w = Instance.new("WeldConstraint")
+                    w.Part0 = parts[i]; w.Part1 = parts[i + 1]; w.Parent = parts[i]
+                    table.insert(welds, w)
+                end
+            "#).exec().unwrap();
+            let fresh = |lua: &Lua| scan_active_parts(lua, &ctx, "ws", 3, None, |_, _| {});
+            let reads = || ACTIVITY_READS.with(std::cell::Cell::get);
+            let before = reads();
+            let mut seed = 0x9e37_79b9_7f4a_7c15_u64 ^ reader;
+            let steps = 600;
+            for step in 0..steps {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                let i = seed % 24 + 1;
+                let kind = (seed >> 8) % 9;
+                let edit = match kind {
+                    0 => format!("parts[{i}].Anchored = not parts[{i}].Anchored"),
+                    1 => format!("parts[{i}].AssemblyLinearVelocity = Vector3.new({}, 0, 0)", (seed >> 16) % 3),
+                    2 => format!("parts[{i}].CFrame = parts[{i}].CFrame + Vector3.new(0, 0, 1)"),
+                    3 => format!("parts[{i}].Color = Color3.new(1, 0, {})", (seed >> 16) % 2),
+                    4 => format!("parts[{i}].AssemblyAngularVelocity = Vector3.new(0, {}, 0)", (seed >> 20) % 2),
+                    5 => format!("parts[{i}].Massless = not parts[{i}].Massless"),
+                    6 => format!("welds[{}].Enabled = not welds[{}].Enabled", i % 6 + 1, i % 6 + 1),
+                    7 => "-- a frame".to_owned(),
+                    _ => format!("parts[{i}].Size = Vector3.new(2, {}, 2)", 2 + (seed >> 16) % 2),
+                };
+                lua.load(&edit).exec().unwrap();
+                if kind == 7 {
+                    pump_frames(&lua, &ctx, &sched, 1 + (seed >> 28) as usize % 4, 1. / 60.);
+                }
+                let kinds = if reader == 2 { (seed >> 24) % 3 } else { reader };
+                let awake = (kinds != 1).then(|| awake_part_count(&lua, &ctx, "ws"));
+                let moving = (kinds != 0).then(|| moving_part_count(&lua, &ctx, "ws"));
+                let [a, m] = fresh(&lua);
+                if let Some(awake) = awake {
+                    assert_eq!(awake, a, "reader {reader}: awake after step {step}: {edit}");
+                }
+                if let Some(moving) = moving {
+                    assert_eq!(moving, m, "reader {reader}: moving after step {step}: {edit}");
+                }
+            }
+            // Anchoring, joints, sleep and a kind not read before still read
+            // the world again; the rest come from the journal.
+            let full = reads() - before;
+            assert!(full < steps / 2, "reader {reader}: {full} full reads in {steps} steps");
+        }
+    }
+
+    #[test]
+    fn a_received_velocity_reaches_the_moving_count() {
+        let (lua, ctx, _sched) = setup_world(vec![json!({
+            "id":"box","class_name":"Part","name":"Box","parent":"ws",
+            "properties":{
+                "Anchored":false,"Size":{"$vector3":[2.0,2.0,2.0]},
+                "CFrame":{"$cframe":{"position":[0.0,15.0,0.0],"rotation":[1,0,0,0,1,0,0,0,1]}},
+                "AssemblyLinearVelocity":{"$vector3":[0.0,0.0,0.0]}
+            }
+        })]);
+        assert_eq!(moving_part_count(&lua, &ctx, "ws"), 0);
+        let reads = || ACTIVITY_READS.with(std::cell::Cell::get);
+        let before = reads();
+        let receive = |sequence: u64, fields: Json| {
+            world::apply_delta_with_lua(&lua, &ctx, &json!({
+                "version":1,"delta":true,"sequence":sequence,"actions":[
+                    {"sequence":sequence,"kind":"set","id":"box","fields":fields}
+                ]
+            }), None).unwrap();
+        };
+        receive(2, json!({"AssemblyLinearVelocity":{"$vector3":[0.0,5.0,0.0]},
+            "CFrame":{"$cframe":{"position":[0.0,16.0,0.0],"rotation":[1,0,0,0,1,0,0,0,1]}}}));
+        assert_eq!(moving_part_count(&lua, &ctx, "ws"), 1);
+        receive(3, json!({"AssemblyLinearVelocity":{"$vector3":[0.0,0.0,0.0]}}));
+        assert_eq!(moving_part_count(&lua, &ctx, "ws"), 0);
+        assert_eq!(reads(), before, "read the world again for a received motion");
+    }
+
+    #[test]
     fn paired_stats_prefetch_tracks_reads_not_cached_slots() {
         let (lua, ctx, _sched) = setup_world(vec![]);
         lua.load("p = Instance.new('Part', workspace)").exec().unwrap();
@@ -13701,15 +14326,30 @@ mod tests {
         assert_eq!(moving_part_count(&lua, &ctx, "ws"), 0);
         lua.load("p.AssemblyLinearVelocity = Vector3.xAxis").exec().unwrap();
         assert_eq!(moving_part_count(&lua, &ctx, "ws"), 1);
-        let cached = || lua.app_data_ref::<ActivityCounts>().unwrap().values;
+        let cached = || {
+            let cache = lua.app_data_ref::<ActivityCounts>().unwrap();
+            [cache.count(0), cache.count(1)]
+        };
         assert_eq!(cached(), [Some(1), Some(1)]);
+        // Both kinds read follow each edit from the journal.
         lua.load("p.Anchored = true").exec().unwrap();
         assert_eq!(moving_part_count(&lua, &ctx, "ws"), 0);
-        assert_eq!(cached(), [None, Some(0)]);
+        assert_eq!(cached(), [Some(0), Some(0)]);
         assert_eq!(awake_part_count(&lua, &ctx, "ws"), 0);
         lua.load("p.Anchored = false; p.AssemblyLinearVelocity = Vector3.zero").exec().unwrap();
         assert_eq!(awake_part_count(&lua, &ctx, "ws"), 1);
         assert_eq!(cached(), [Some(1), Some(0)]);
+        // Anchoring regroups assemblies, so that was a fresh read, of the
+        // kind read since the last one. Read the other too: a new part reads
+        // the world again, both kinds, as both were read.
+        assert_eq!(moving_part_count(&lua, &ctx, "ws"), 0);
+        lua.load("q = Instance.new('Part', workspace)").exec().unwrap();
+        assert_eq!(awake_part_count(&lua, &ctx, "ws"), 2);
+        assert_eq!(cached(), [Some(2), Some(0)]);
+        // Since then only the awake count was read.
+        lua.load("q:Destroy()").exec().unwrap();
+        assert_eq!(awake_part_count(&lua, &ctx, "ws"), 1);
+        assert_eq!(cached(), [Some(1), None]);
     }
 
     #[test]

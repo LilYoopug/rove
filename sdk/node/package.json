@@ -1,0 +1,67 @@
+{
+  "name": "rove-sdk",
+  "version": "1.0.0",
+  "description": "Node.js SDK for the Rove API: launch and stop Rove clients, run Luau in them, read their output, follow events over WebSocket, verify webhooks, and drive the player (keys, WASD, jumping, walking, clicks).",
+  "license": "SEE LICENSE IN LICENSE",
+  "author": "alexkkork (https://github.com/alexkkork/rove)",
+  "homepage": "https://github.com/alexkkork/rove/tree/main/sdk/node#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/alexkkork/rove.git",
+    "directory": "sdk/node"
+  },
+  "bugs": {
+    "url": "https://github.com/alexkkork/rove/issues"
+  },
+  "keywords": [
+    "rove",
+    "roblox",
+    "luau",
+    "api",
+    "sdk",
+    "websocket",
+    "webhooks"
+  ],
+  "type": "module",
+  "main": "./dist/cjs/index.js",
+  "module": "./dist/esm/index.js",
+  "types": "./dist/cjs/index.d.ts",
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./dist/esm/index.d.ts",
+        "default": "./dist/esm/index.js"
+      },
+      "require": {
+        "types": "./dist/cjs/index.d.ts",
+        "default": "./dist/cjs/index.js"
+      }
+    },
+    "./package.json": "./package.json"
+  },
+  "bin": {
+    "rove-sdk": "dist/esm/cli.js"
+  },
+  "files": [
+    "dist/",
+    "examples/",
+    "README.md",
+    "LICENSE"
+  ],
+  "sideEffects": false,
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node scripts/run-tests.mjs unit",
+    "test:live": "node scripts/run-tests.mjs live",
+    "test:all": "node scripts/run-tests.mjs unit live",
+    "prepack": "node scripts/build.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "18.19.130",
+    "typescript": "5.9.3"
+  }
+}

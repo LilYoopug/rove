@@ -39,6 +39,9 @@ mod part_derived_members;
 #[cfg(test)]
 #[path = "geometry_tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "geometry_simplex_tests.rs"]
+mod simplex_tests;
 use mlua::{Lua, MultiValue, UserData, UserDataFields, UserDataMethods, Value, Vector};
 use serde_json::{json, Value as Json};
 use std::{
@@ -2179,6 +2182,25 @@ impl RayCache {
         self.blast_candidates(windowed, WorldAabb { low, high }).map(|row| row.id.as_ref())
     }
 
+    /// The parts in a box, from the broad phase's own rows (centre, size,
+    /// rotation; no property reads), for the app's map (live_world.rs). A row
+    /// without a prepared pose (a detailed mesh, an incomplete part) comes as
+    /// `None` for the caller to read itself. `visit` answers false to stop.
+    pub(super) fn part_boxes(world: &world::World, low: [f64; 3], high: [f64; 3],
+        mut visit: impl FnMut(&str, Option<([f64; 3], [f64; 3], [f64; 9])>) -> bool) {
+        let (cache, windowed) = Self::spatial_rows(world, low, high);
+        for row in cache.blast_candidates(windowed, WorldAabb { low, high }) {
+            if row.class == CLASS_TERRAIN {
+                continue;
+            }
+            let pose = (row.flags & PREP_POSE != 0)
+                .then(|| (row.pos, row.size, row.rot.as_deref().copied().unwrap_or(IDENTITY_ROT)));
+            if !visit(&row.id, pose) {
+                break;
+            }
+        }
+    }
+
     /// Borrow the engine's existing broad phase for repeated navigation
     /// queries. Rows without a reliable box (terrain, detailed meshes and
     /// incomplete parts) stay in the candidate list for full validation.
@@ -2339,8 +2361,22 @@ impl RayCache {
         }
         match world.nodes.take_changes() {
             Some(changed) if cache.ready => {
+                // Each id once, read as it is now: a general edit anywhere in
+                // the log outranks its poses. Animated parts are posed every
+                // frame, many times between two raycasts.
+                let mut general = std::collections::HashMap::<&str, bool, foldhash::fast::RandomState>::default();
+                let mut order = Vec::new();
                 for (id, pose) in changed.iter() {
-                    if pose {
+                    match general.entry(id) {
+                        std::collections::hash_map::Entry::Occupied(mut seen) => *seen.get_mut() |= !pose,
+                        std::collections::hash_map::Entry::Vacant(slot) => {
+                            slot.insert(!pose);
+                            order.push(id);
+                        }
+                    }
+                }
+                for id in order {
+                    if !general[id] {
                         // The cache contains every part, including those
                         // with fallback geometry. Pose-only changes cannot
                         // turn a joint or attachment into a part.
@@ -4935,6 +4971,21 @@ fn scale3(a: [f64; 3], s: f64) -> [f64; 3] {
 fn length3(a: [f64; 3]) -> f64 {
     a[0].hypot(a[1]).hypot(a[2])
 }
+/// Whether `length3(a)` is surely more than `limit`, told from the squared
+/// length where that is certain: `length3` and the square round within a
+/// few units in the last place, and the margin here is millions of them, so
+/// this never says "longer" of a length that `length3` reads as `limit` or
+/// less. Outside ordinary magnitudes (where squares underflow or overflow)
+/// it says nothing. The two `hypot`s of each `length3` were most of what a
+/// distance query cost (a fifth of Jailbreak's frame, its cars and debris
+/// cast against the town).
+fn surely_longer(a: [f64; 3], limit: f64) -> bool {
+    (1e-100..=1e100).contains(&limit) && dot3(a, a) > limit * limit * (1. + 1e-9)
+}
+/// Whether `length3(a)` is surely less than `limit` (see `surely_longer`).
+fn surely_shorter(a: [f64; 3], limit: f64) -> bool {
+    (1e-100..=1e100).contains(&limit) && dot3(a, a) * (1. + 1e-9) < limit * limit
+}
 fn cast_weights(simplex: &CastSimplex, indices: &[usize]) -> Option<[f64; 4]> {
     let count = indices.len();
     let origin = simplex.vertices[indices[0]].delta;
@@ -4950,7 +5001,8 @@ fn cast_weights(simplex: &CastSimplex, indices: &[usize]) -> Option<[f64; 4]> {
             residual = sub3(residual, scale3(basis[row], upper[row][col]))
         }
         upper[col][col] = length3(residual);
-        if upper[col][col] <= length3(edge) * 1e-14 {
+        // The edge's own length matters only when the residual is nearly none.
+        if !surely_shorter(edge, upper[col][col] * 1e14) && upper[col][col] <= length3(edge) * 1e-14 {
             return None;
         }
         basis[col] = scale3(residual, 1. / upper[col][col]);
@@ -5006,14 +5058,20 @@ fn reduce_simplex(simplex: &mut CastSimplex) -> CastWitness {
             continue;
         };
         let mut delta = [0.; 3];
-        let mut target = [0.; 3];
         for (i, id) in ids.iter().enumerate() {
             delta = add3(delta, scale3(original.vertices[*id].delta, weights[i]));
-            target = add3(target, scale3(original.vertices[*id].target, weights[i]))
+        }
+        // Most subsets lie farther out than the best one so far.
+        if surely_longer(delta, best.distance) {
+            continue;
         }
         let distance = length3(delta);
         if distance >= best.distance {
             continue;
+        }
+        let mut target = [0.; 3];
+        for (i, id) in ids.iter().enumerate() {
+            target = add3(target, scale3(original.vertices[*id].target, weights[i]))
         }
         best = CastWitness {
             delta,
@@ -10348,8 +10406,13 @@ mod spatial_broadphase_tests {
         install_bindings(&lua, &world)?;
 
         let materialized_before = world.borrow().nodes.materialized_count();
+        // A client starts with its engine services and the objects its CoreScripts put in
+        // CoreGui (core_gui_objects::OBJECTS); none of the 2,500 shared parts may join them.
         assert!(
-            materialized_before < 32 + crate::rust_host::world::REAL_CLIENT_SERVICES.len() + 1,
+            materialized_before
+                < 32 + crate::rust_host::world::REAL_CLIENT_SERVICES.len()
+                    + 1
+                    + crate::rust_host::core_gui_objects::OBJECTS.len(),
             "2,500+ shared projected parts must start unmaterialized (got {materialized_before})"
         );
 

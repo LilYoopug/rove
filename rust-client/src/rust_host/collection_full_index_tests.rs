@@ -1,6 +1,7 @@
-//! Batches that touch more instances than the lazy subtree answers allow
-//! build the index of every tagged instance by ancestor (`build_full`).
-//! Their notifications still match a full recomputation of membership.
+//! Batches that touch hundreds of instances, as streaming sends them, plan
+//! the same notifications as a full recomputation of membership, whether
+//! their subtree queries walk the batch or read the index of every tagged
+//! instance by ancestor (`build_full`).
 use super::*;
 use serde_json::json;
 use std::{cell::RefCell, rc::Rc};
@@ -39,8 +40,8 @@ fn large_batches_plan_the_same_notifications_as_a_full_recomputation() {
         ));
         let mut ids: Vec<String> = (0..count).map(|i| format!("n{i}")).collect();
         let mut actions = Vec::new();
-        // Enough creates that the next reparent or removal takes the full index.
-        for i in 0..(LAZY_MAX_TOUCHED + next(40)) {
+        // As many creates as once sent the next reparent or removal to the full index.
+        for i in 0..(256 + next(40)) {
             let id = format!("new{i}");
             let parent = ids[next(ids.len())].clone();
             let tags: Vec<&str> = (0..next(3)).map(|_| tag_names[next(3)]).collect();
@@ -67,5 +68,9 @@ fn large_batches_plan_the_same_notifications_as_a_full_recomputation() {
         let expected = tests::reference_prepare(&ctx, &actions, Some(0)).0;
         let actual = prepare(&ctx, &actions, Some(0)).0;
         assert_eq!(actual, expected, "round {round}");
+        FULL_INDEX.with(|full| full.set(true));
+        let full = prepare(&ctx, &actions, Some(0)).0;
+        FULL_INDEX.with(|full| full.set(false));
+        assert_eq!(full, expected, "round {round}, full index");
     }
 }

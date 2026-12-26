@@ -43,6 +43,17 @@ fn setup() -> (Lua, WorldRef, scheduler::SchedulerRef) {
     (lua, ctx, sched)
 }
 
+/// `setup` with the memory cap every client session puts on its VM
+/// (session.rs, standalone.rs). Under a cap mlua makes its allocations
+/// (strings, tables, threads, registry reads) through protected calls: C
+/// calls the uncapped test VM never makes, and the ones a host function
+/// nested at the C-call limit in a real client.
+fn setup_with_memory_cap() -> (Lua, WorldRef, scheduler::SchedulerRef) {
+    let (lua, ctx, sched) = setup();
+    lua.set_memory_limit(1536 * 1024 * 1024).unwrap();
+    (lua, ctx, sched)
+}
+
 /// Steps the scheduler until the task sets `__done`. A loaded machine makes
 /// the 5 ms default slice end more often, so this counts no steps; the clock
 /// only guards against a task that never finishes.
@@ -898,6 +909,275 @@ fn get_core_answers_the_friending_events_core_scripts_register() {
 }
 
 #[test]
+fn set_core_takes_the_legacy_chat_connections() {
+    // The legacy chat's ChatScript calls SetCore("CoreGuiChatConnections", container)
+    // on every client and raises "Error calling SetCore CoreGuiChatConnections" when
+    // ten tries fail. The real CoreScripts register it; their two checks are below.
+    let (lua, _ctx, sched) = setup();
+    run(
+        &lua,
+        &sched,
+        r#"
+        local sg = game:GetService("StarterGui")
+        local function bindable(class) return Instance.new(class) end
+        local container = {
+            ChatWindow = {
+                ToggleVisibility = bindable("BindableEvent"),
+                GetVisibility = bindable("BindableFunction"),
+                ChatTypes = { BubbleChatEnabled = false, ClassicChatEnabled = true },
+            },
+            SetCore = { ChatMakeSystemMessage = bindable("BindableEvent") },
+            GetCore = { ChatWindowPosition = bindable("BindableFunction") },
+        }
+        local ok, err = pcall(function() return sg:SetCore("CoreGuiChatConnections", container) end)
+        assert(ok, tostring(err))
+        assert(select('#', sg:SetCore("CoreGuiChatConnections", { ChatWindow = {} })) == 0)
+
+        local ok2, err2 = pcall(function() return sg:SetCore("CoreGuiChatConnections", {}) end)
+        assert(not ok2 and tostring(err2):find("Table 'ChatWindow' must be provided!", 1, true), tostring(err2))
+        local ok3, err3 = pcall(function()
+            return sg:SetCore("CoreGuiChatConnections", { ChatWindow = {}, SetCore = {} })
+        end)
+        assert(not ok3 and tostring(err3):find("Both 'SetCore' and 'GetCore' must be tables if provided!", 1, true), tostring(err3))
+
+        local ok4, err4 = pcall(function() return sg:SetCore("NotACoreThing", true) end)
+        assert(not ok4 and tostring(err4):find("has not been registered by the CoreScripts", 1, true))
+    "#,
+    );
+}
+
+#[test]
+fn legacy_chat_cores_are_registered_and_read_nil_without_a_legacy_chat_window() {
+    // CoreScripts' ChatSelector registers ChatWindowPosition, ChatWindowSize and
+    // ChatBarDisabled (get and set) on every client, and NewChat forwards them to
+    // a legacy Lua chat window once one connects. With none connected a read is
+    // nil and a write of any value is only kept (0.751 CoreScripts:
+    // Modules/ChatSelector.lua, Modules/NewChat.lua). Bee Swarm Simulator polls
+    // GetCore("ChatWindowSize") in a bare loop until it is not nil; Rove raised
+    // "has not been registered by the CoreScripts" there in every session.
+    let (lua, _ctx, sched) = setup();
+    run(
+        &lua,
+        &sched,
+        r#"
+        local sg = game:GetService("StarterGui")
+        for _, name in ipairs({ "ChatWindowSize", "ChatWindowPosition", "ChatBarDisabled" }) do
+            local got = table.pack(pcall(function() return sg:GetCore(name) end))
+            assert(got[1], name .. ": " .. tostring(got[2]))
+            assert(got.n == 2 and got[2] == nil, name .. " read " .. tostring(got[2]))
+            for _, value in ipairs({ UDim2.new(0.4, 0, 0.25, 0), true, "text", 3 }) do
+                local ok, err = pcall(function() return sg:SetCore(name, value) end)
+                assert(ok, name .. ": " .. tostring(err))
+            end
+            assert(select('#', sg:SetCore(name, UDim2.new(1, 0, 0, 0))) == 0, name)
+            assert(sg:GetCore(name) == nil, name .. " read back a write")
+        end
+        assert(sg:GetCore("UseNewLuaChat") == true)
+
+        -- Bee Swarm's loop: it must be able to go round without an error.
+        local rounds = 0
+        local ok, err = pcall(function()
+            for _ = 1, 3 do
+                local core = sg:GetCore("ChatWindowSize")
+                if core then break end
+                rounds += 1
+            end
+        end)
+        assert(ok and rounds == 3, tostring(err))
+
+        -- A name CoreScripts do not register still fails, with Roblox's message.
+        local ok2, msg2 = pcall(function() return sg:GetCore("ChatWindowColor") end)
+        assert(not ok2 and msg2:find("GetCore: ChatWindowColor has not been registered by the CoreScripts", 1, true), tostring(msg2))
+        local ok3, msg3 = pcall(function() sg:SetCore("ChatWindowColor", 1) end)
+        assert(not ok3 and msg3:find("SetCore: ChatWindowColor has not been registered by the CoreScripts", 1, true), tostring(msg3))
+    "#,
+    );
+}
+
+#[test]
+fn avatar_context_menu_is_switched_by_both_names_core_scripts_register() {
+    // CoreScripts' AvatarContextMenu registers SetCore "SetAvatarContextMenuEnabled"
+    // and "AvatarContextMenuEnabled" with one function that keeps `not not value`,
+    // and only the newer name as a GetCore (0.751 CoreScripts/AvatarContextMenu.lua).
+    // Natural Disaster Survival's MainGui script writes the older name; Rove raised
+    // "has not been registered by the CoreScripts" and that script stopped there.
+    let (lua, _ctx, sched) = setup();
+    run(
+        &lua,
+        &sched,
+        r#"
+        local sg = game:GetService("StarterGui")
+        assert(sg:GetCore("AvatarContextMenuEnabled") == false)
+        sg:SetCore("SetAvatarContextMenuEnabled", true)
+        assert(sg:GetCore("AvatarContextMenuEnabled") == true)
+        sg:SetCore("SetAvatarContextMenuEnabled", false)
+        assert(sg:GetCore("AvatarContextMenuEnabled") == false)
+        sg:SetCore("AvatarContextMenuEnabled", true)
+        assert(sg:GetCore("AvatarContextMenuEnabled") == true)
+
+        -- The value is kept as `not not value`, whatever its type.
+        sg:SetCore("AvatarContextMenuEnabled", nil)
+        assert(sg:GetCore("AvatarContextMenuEnabled") == false)
+        sg:SetCore("SetAvatarContextMenuEnabled", 0)
+        assert(sg:GetCore("AvatarContextMenuEnabled") == true)
+        sg:SetCore("AvatarContextMenuEnabled", false)
+        sg:SetCore("AvatarContextMenuEnabled", "no")
+        assert(sg:GetCore("AvatarContextMenuEnabled") == true)
+
+        -- The older name is a SetCore only.
+        local ok, msg = pcall(function() return sg:GetCore("SetAvatarContextMenuEnabled") end)
+        assert(not ok and msg:find("GetCore: SetAvatarContextMenuEnabled has not been registered by the CoreScripts", 1, true), tostring(msg))
+    "#,
+    );
+}
+
+#[test]
+fn avatar_context_menu_target_is_registered_and_follows_the_menu() {
+    // CoreScripts/AvatarContextMenu registers GetCore and SetCore "AvatarContextMenuTarget"
+    // on every client: the read gives the Player the menu is open on, a Player written
+    // opens the menu on them (`OpenContextMenu`, which does nothing while the menu is not
+    // enabled) or moves an open menu to them, and nil closes it. Rove raised "has not
+    // been registered by the CoreScripts" for both.
+    let (lua, _ctx, sched) = setup();
+    run(
+        &lua,
+        &sched,
+        r#"
+        local sg = game:GetService("StarterGui")
+        local Players = game:GetService("Players")
+        local function target()
+            local got = table.pack(pcall(function() return sg:GetCore("AvatarContextMenuTarget") end))
+            assert(got[1], tostring(got[2]))
+            assert(got.n == 2, "GetCore gives one value")
+            return got[2]
+        end
+        local one, two = Instance.new("Player"), Instance.new("Player")
+        one.Parent, two.Parent = Players, Players
+        assert(target() == nil)
+
+        -- The menu is off by default: a Player written opens nothing.
+        assert(sg:GetCore("AvatarContextMenuEnabled") == false)
+        assert(select('#', sg:SetCore("AvatarContextMenuTarget", one)) == 0)
+        assert(target() == nil)
+
+        sg:SetCore("AvatarContextMenuEnabled", true)
+        sg:SetCore("AvatarContextMenuTarget", one)
+        assert(target() == one)
+        sg:SetCore("AvatarContextMenuTarget", two)
+        assert(target() == two)
+        -- An open menu still moves after the menu is switched off; nil closes it.
+        sg:SetCore("AvatarContextMenuEnabled", false)
+        sg:SetCore("AvatarContextMenuTarget", one)
+        assert(target() == one)
+        sg:SetCore("AvatarContextMenuTarget", nil)
+        assert(target() == nil)
+        sg:SetCore("AvatarContextMenuTarget", two)
+        assert(target() == nil)
+
+        -- The CoreScript's own two errors.
+        sg:SetCore("AvatarContextMenuEnabled", true)
+        for _, bad in { 5, "name", true, workspace, {} } do
+            local ok, msg = pcall(function() sg:SetCore("AvatarContextMenuTarget", bad) end)
+            assert(not ok and tostring(msg):find("AvatarContextMenuTarget argument must be a Player or nil", 1, true), tostring(msg))
+        end
+        local gone = Instance.new("Player")
+        local ok, msg = pcall(function() sg:SetCore("AvatarContextMenuTarget", gone) end)
+        assert(not ok and tostring(msg):find("AvatarContextMenuTarget Player must be in the game", 1, true), tostring(msg))
+        assert(target() == nil)
+    "#,
+    );
+}
+
+#[test]
+fn chat_starts_active_and_a_system_message_of_any_value_is_taken() {
+    // CoreScripts' ChatSelector answers GetCore("ChatActive") with its visibility, which
+    // starts as `not VRService.VREnabled`, and NewChat keeps `Visible = true`: the chat
+    // window is open when a desktop client starts. Rove answered false.
+    // SetCore("ChatMakeSystemMessage") checks nothing in the CoreScripts (ChatSelector
+    // queues the value, NewChat hands it to a legacy chat window): Rove raised
+    // "SetCore ChatMakeSystemMessage expects a table" for anything but a table with Text.
+    let (lua, _ctx, sched) = setup();
+    run(
+        &lua,
+        &sched,
+        r#"
+        local sg = game:GetService("StarterGui")
+        assert(game:GetService("VRService").VREnabled == false)
+        assert(sg:GetCore("ChatActive") == true)
+        sg:SetCore("ChatActive", false)
+        assert(sg:GetCore("ChatActive") == false)
+        sg:SetCore("ChatActive", true)
+        assert(sg:GetCore("ChatActive") == true)
+
+        for _, value in { "text", 5, true, false, {}, { Text = 5 }, { Color = Color3.new(1, 0, 0) }, workspace,
+            { Text = "Welcome", Color = Color3.new(1, 1, 0), Font = Enum.Font.SourceSansBold, TextSize = 18 } } do
+            local got = table.pack(pcall(function() return sg:SetCore("ChatMakeSystemMessage", value) end))
+            assert(got[1], typeof(value) .. ": " .. tostring(got[2]))
+            assert(got.n == 1, "SetCore gives nothing back")
+        end
+        assert(pcall(function() sg:SetCore("ChatMakeSystemMessage", nil) end))
+    "#,
+    );
+}
+
+#[test]
+fn chat_and_notification_cores_take_values_the_way_the_core_scripts_do() {
+    // The CoreScripts (June and December 2026 copies) settle what these cores do with a
+    // value that is not a boolean, where Rove raised "SetCore <name> expects a boolean":
+    // - ChatSelector fires ChatActiveChanged with any value and NewChat keeps it as the
+    //   window's Visible, which GetCore("ChatActive") returns;
+    // - NotificationScript2 sets Points/BadgesNotificationsActive only from a boolean and
+    //   ignores anything else without an error;
+    // - TopBar's registerSetCores refuses a non-boolean TopbarEnabled with
+    //   `error("SetCore TopbarEnabled argument must be a boolean", 2)`.
+    let (lua, _ctx, sched) = setup();
+    run(
+        &lua,
+        &sched,
+        r#"
+        local sg = game:GetService("StarterGui")
+        local t = {}
+        for _, value in { "text", 0, t, workspace, false, true } do
+            local ok, err = pcall(function() sg:SetCore("ChatActive", value) end)
+            assert(ok, typeof(value) .. ": " .. tostring(err))
+            assert(rawequal(sg:GetCore("ChatActive"), value), typeof(value))
+        end
+        sg:SetCore("ChatActive", t)
+        assert(rawequal(sg:GetCore("ChatActive"), t), "the same table comes back")
+        assert(pcall(function() sg:SetCore("ChatActive", nil) end))
+        assert(sg:GetCore("ChatActive") == nil)
+        sg:SetCore("ChatActive", true)
+        assert(sg:GetCore("ChatActive") == true)
+
+        for _, name in { "PointsNotificationsActive", "BadgesNotificationsActive" } do
+            assert(sg:GetCore(name) == true, name)
+            sg:SetCore(name, false)
+            assert(sg:GetCore(name) == false, name)
+            for _, value in { "true", 1, {}, workspace } do
+                local ok, err = pcall(function() sg:SetCore(name, value) end)
+                assert(ok, name .. " " .. typeof(value) .. ": " .. tostring(err))
+                assert(sg:GetCore(name) == false, name .. " keeps its boolean")
+            end
+            assert(pcall(function() sg:SetCore(name, nil) end))
+            assert(sg:GetCore(name) == false, name)
+            sg:SetCore(name, true)
+            assert(sg:GetCore(name) == true, name)
+        end
+
+        local function topbar(value)
+            local ok, msg = pcall(function() sg:SetCore("TopbarEnabled", value) end)
+            assert(not ok, typeof(value))
+            return tostring(msg)
+        end
+        for _, msg in { topbar("false"), topbar(0), topbar({}), topbar(nil) } do
+            assert(msg:find("SetCore TopbarEnabled argument must be a boolean", 1, true), msg)
+        end
+        assert(sg:GetCore("TopbarEnabled") == true)
+    "#,
+    );
+}
+
+#[test]
 fn children_named_like_undeclared_signals_are_found_and_require_rejects_non_instances() {
     // Pet Simulator 99 keeps a ModuleScript named "RenderStepped" and requires
     // folder.RenderStepped: on Roblox a class without that event finds the child.
@@ -1056,6 +1336,9 @@ fn debug_getupvalues_and_setupvalue_accept_live_stack_levels_and_reject_c_frames
                         local before = debug.getupvalues(3)
                         assert(before[1] == "initial" and before[2] == 10, "level 3 getupvalues mismatch")
                         assert(getupvalues(3)[1] == "initial")
+                        -- The singular global takes a stack level too.
+                        assert(getupvalue(3, 1) == "initial" and getupval(3, 2) == 10)
+                        assert(getupvalue(1, 1) == "inner")
                         assert(debug.setupvalue(3, 1, "updated") == true)
                         assert(setupvalue(3, 2, 42) == true)
                         -- Level 1 is nested itself, which captures inner_tag from run_inner.
@@ -1080,6 +1363,9 @@ fn debug_getupvalues_and_setupvalue_accept_live_stack_levels_and_reject_c_frames
         assert(not pcall(debug.getupvalues, 1))
         assert(not pcall(debug.setupvalue, 1, 1, 1))
         assert(not pcall(debug.getupvalues, print))
+        assert(not pcall(getupvalue, 0, 1) and not pcall(getupvalue, print, 1))
+        assert(not pcall(function() return getupvalue(9999, 1) end))
+        assert(not pcall(function() return getupvalue("bad", 1) end))
         assert(not pcall(debug.setupvalue, print, 1, 1))
 
         -- Out-of-range, negative, fractional, and non-integer levels and invalid upvalue slots error cleanly.
@@ -1229,6 +1515,49 @@ fn path2d_reads_copy_live_points_at_the_coroutine_limit() {
     "#);
 }
 
+// The sam-obfuscated Luraph sample measures a parented Path2D one level past
+// the C-call limit, getting each method by index and calling it. A native
+// call on Roblox; Rove computes the answer in a Luau helper whose own method
+// calls (parent:IsA) landed on the limit: "C stack overflow" from GetLength,
+// and the protected script spun until its time limit.
+#[test]
+fn path2d_measurements_run_at_the_c_call_limit() {
+    for (lua, _ctx, sched) in [setup(), setup_with_memory_cap()] {
+        run_as_game_script(&lua, &sched, r#"
+            getfenv()
+            local function at(n, f)
+                for _ = 1, n do f = coroutine.wrap(f) end
+                return pcall(f)
+            end
+            local gui, frame, path = Instance.new("ScreenGui"), Instance.new("Frame"), Instance.new("Path2D")
+            frame.Size = UDim2.new(0, 353, 0, 487)
+            frame.Parent = gui
+            path.Parent = frame
+            path:SetControlPoints({
+                Path2DControlPoint.new(UDim2.new(0.25, 16, 0.125, 29), UDim2.new(0.0625, 11, 0.0625, 11), UDim2.new(0.0625, 11, 0.0625, 11)),
+                Path2DControlPoint.new(UDim2.new(0.625, 147, 0.875, 151)),
+            })
+            local length, rect, position = path:GetLength(), path:GetBoundingRect(), path:GetPositionOnCurve(0.5)
+            assert(length > 100)
+            for _, n in {150, 195, 196, 197, 198} do
+                local ok, a, b, c, d = at(n, function()
+                    return path:GetLength(), path:GetBoundingRect(), path:GetPositionOnCurve(0.5), path:GetTangentOnCurve(0.5)
+                end)
+                assert(ok and a == length and tostring(b) == tostring(rect) and tostring(c) == tostring(position)
+                    and typeof(d) == "Vector2", `method at {n}: {a}`)
+            end
+            -- As Luraph's interpreter calls a method: indexed, then called.
+            for _, n in {150, 196, 198} do
+                local ok, a, b = at(n, function()
+                    local get, bounds = path.GetLength, path.GetBoundingRect
+                    return get(path), bounds(path)
+                end)
+                assert(ok and a == length and tostring(b) == tostring(rect), `indexed at {n}: {a}`)
+            end
+        "#);
+    }
+}
+
 #[test]
 fn vector_methods_do_not_consume_extra_coroutine_frames() {
     let (lua, _ctx, sched) = setup();
@@ -1267,7 +1596,17 @@ fn coroutine_wrap_overflow_is_catchable_and_does_not_poison_the_next_resume() {
 // 198 nested wraps under a pcall call through and 199 don't.
 #[test]
 fn nested_coroutine_wrap_overflows_the_c_stack_at_200() {
-    let (lua, _ctx, sched) = setup();
+    nested_coroutine_wrap_overflows_at_200(setup());
+}
+
+// The same in the VM a client runs (the 16 Dec merge dropped the VM half of
+// this and the test above still passed: its VM has no memory cap).
+#[test]
+fn nested_coroutine_wrap_overflows_the_c_stack_at_200_under_the_memory_cap() {
+    nested_coroutine_wrap_overflows_at_200(setup_with_memory_cap());
+}
+
+fn nested_coroutine_wrap_overflows_at_200((lua, _ctx, sched): (Lua, WorldRef, scheduler::SchedulerRef)) {
     run_as_game_script(
         &lua,
         &sched,
@@ -1305,7 +1644,18 @@ fn nested_coroutine_wrap_overflows_the_c_stack_at_200() {
 // comparison, not at it.
 #[test]
 fn host_functions_cost_no_c_call_depth_at_the_limit() {
-    let (lua, _ctx, sched) = setup();
+    host_functions_cost_no_depth_at_the_limit(setup());
+}
+
+// The same in the VM a client runs: there Instance.new, GetChildren, Clone,
+// Destroy, GetControlPoints, task.spawn and task.defer make a protected
+// allocation, which raised "C stack overflow" at the limit.
+#[test]
+fn host_functions_cost_no_c_call_depth_at_the_limit_under_the_memory_cap() {
+    host_functions_cost_no_depth_at_the_limit(setup_with_memory_cap());
+}
+
+fn host_functions_cost_no_depth_at_the_limit((lua, _ctx, sched): (Lua, WorldRef, scheduler::SchedulerRef)) {
     run_as_game_script(
         &lua,
         &sched,
@@ -1377,6 +1727,188 @@ fn host_functions_cost_no_c_call_depth_at_the_limit() {
     // Let the waits started above finish.
     for _ in 0..5 {
         scheduler::step(&lua, &sched, Instant::now(), Duration::from_millis(50));
+    }
+}
+
+// Checked on a Roblox server (4 Dec): obj:Method() on an Instance or a math
+// datatype finds its method natively and costs no C-call level, so it still
+// runs at the limit (Luraph calls game:GetService there). Signals,
+// connections and enums have no __namecall on Roblox: the lookup is a
+// metamethod call the script pays one level for, and at the limit it fails
+// with the script's position.
+#[test]
+fn method_calls_cost_at_the_c_call_limit_what_they_cost_on_roblox() {
+    for (lua, _ctx, sched) in [setup(), setup_with_memory_cap()] {
+        run_as_game_script(
+            &lua,
+            &sched,
+            r#"
+            getfenv()
+            local function at(n, f)
+                for _ = 1, n do f = coroutine.wrap(f) end
+                return pcall(f)
+            end
+            local folder = Instance.new("Folder")
+            local signal = folder.Changed
+            local connection = signal:Connect(function() end)
+            local item, cf, v = Enum.KeyCode.A, CFrame.new(1, 2, 3), Vector3.new(1, 2, 3)
+            local free = {
+                GetService = function() return game:GetService("RunService") ~= nil end,
+                IsA = function() return folder:IsA("Folder") end,
+                GetFullName = function() return folder:GetFullName() ~= nil end,
+                CFrameInverse = function() return cf:Inverse() ~= nil end,
+                Vector3Dot = function() return v:Dot(v) == 14 end,
+                Color3Lerp = function() local c = Color3.new(1, 0, 0) return c:Lerp(c, 0.5) ~= nil end,
+                UDim2Lerp = function() local u = UDim2.new(1, 2, 3, 4) return u:Lerp(u, 0.5) ~= nil end,
+            }
+            for name, f in free do
+                for _, n in {195, 196, 197, 198} do
+                    local ok, result = at(n, f)
+                    assert(ok and result == true, `{name} at {n}: {result}`)
+                end
+            end
+            local counted = {
+                Connect = function() return signal:Connect(function() end) ~= nil end,
+                Disconnect = function() connection:Disconnect() return true end,
+                EnumItemIsA = function() return item:IsA("KeyCode") end,
+                GetEnumItems = function() return #Enum.KeyCode:GetEnumItems() > 0 end,
+            }
+            local source = debug.info(1, "s")
+            for name, f in counted do
+                for _, n in {195, 196, 198} do
+                    local ok, result = at(n, f)
+                    assert(ok and result == true, `{name} at {n}: {result}`)
+                end
+                local ok, message = at(197, f)
+                assert(not ok and string.find(message, source .. ":%d+: C stack overflow$"), `{name}: {message}`)
+            end
+        "#,
+        );
+    }
+}
+
+// One `object:Method()` in the source runs on whatever it is handed. At the
+// C-call limit an Instance finds its method for free, and a table or a proxy
+// whose __index is the script's own function pays the level that metamethod
+// call costs (Luau: it fails there), also right after the same line ran on an
+// Instance. The VM's note of a free lookup used to outlive that lookup, and
+// the script's own metamethod then ran at the limit where Roblox raises
+// "C stack overflow".
+#[test]
+fn a_method_call_at_the_c_call_limit_costs_what_its_own_receiver_costs() {
+    for (lua, _ctx, sched) in [setup(), setup_with_memory_cap()] {
+        run_as_game_script(
+            &lua,
+            &sched,
+            r#"
+            getfenv()
+            local function at(n, f)
+                for _ = 1, n do f = coroutine.wrap(f) end
+                return pcall(f)
+            end
+            local folder = Instance.new("Folder")
+            local function method() return "own" end
+            local own = setmetatable({}, {__index = function() return method end})
+            local proxy = newproxy(true)
+            getmetatable(proxy).__index = setmetatable({}, {__index = function() return method end})
+            local function call(object) return object:IsA("Folder") end
+            local source = debug.info(1, "s")
+            for name, object in {table = own, proxy = proxy} do
+                for _, n in {195, 196, 198} do
+                    local ok, result = at(n, function() return call(folder) and call(object) end)
+                    assert(ok and result == "own", `{name} at {n}: {result}`)
+                end
+                local ok, message = at(197, function() return call(object) end)
+                assert(not ok and string.find(message, source .. ":%d+: C stack overflow$"), `{name} alone: {message}`)
+                -- The Instance is still free there after a receiver that was not ...
+                local free, result = at(197, function() return call(folder) end)
+                assert(free and result == true, `an Instance after a {name}: {result}`)
+                -- ... and the receiver still pays after the Instance.
+                local reached = false
+                ok, message = at(197, function() reached = call(folder) return call(object) end)
+                assert(reached == true and not ok and string.find(message, source .. ":%d+: C stack overflow$"),
+                    `{name} after an Instance: {message}`)
+            end
+        "#,
+        );
+    }
+}
+
+// The two halves that came back separately, together: obj:Method() on a
+// datatype goes through the native __namecall again (found in the type's
+// method table and run in the same frame), and the C-call limit rules above
+// apply to it. Each line is what a Roblox server did on 4 Dec (dt.lua, three
+// depths around the limit): every method of a math datatype, Ray, DateTime
+// and Random still runs at the limit; signal, connection and enum methods
+// pay one level and fail there with the script's position.
+#[test]
+fn datatype_methods_through_the_native_namecall_cost_at_the_c_call_limit_what_they_cost_on_roblox() {
+    for (lua, _ctx, sched) in [setup(), setup_with_memory_cap()] {
+        run_as_game_script(
+            &lua,
+            &sched,
+            r#"
+            getfenv()
+            local function at(n, f)
+                for _ = 1, n do f = coroutine.wrap(f) end
+                return pcall(f)
+            end
+            local cf, cf2 = CFrame.new(1, 2, 3), CFrame.Angles(0.1, 0.2, 0.3)
+            local c3, v2, v3 = Color3.new(0.1, 0.2, 0.3), Vector2.new(1, 2), Vector3.new(1, 2, 3)
+            local ud2, ray = UDim2.new(1, 2, 3, 4), Ray.new(v3, v3)
+            local dtm, rnd = DateTime.fromUnixTimestamp(1), Random.new(1)
+            local free = {
+                ["cf:Inverse"] = function() return cf:Inverse() end,
+                ["cf:Lerp"] = function() return cf:Lerp(cf2, 0.5) end,
+                ["cf:ToWorldSpace"] = function() return cf:ToWorldSpace(cf2) end,
+                ["cf:GetComponents"] = function() return cf:GetComponents() end,
+                ["cf:ToEulerAnglesXYZ"] = function() return cf:ToEulerAnglesXYZ() end,
+                ["c3:Lerp"] = function() return c3:Lerp(c3, 0.5) end,
+                ["c3:ToHSV"] = function() return c3:ToHSV() end,
+                ["c3:ToHex"] = function() return c3:ToHex() end,
+                ["v2:Dot"] = function() return v2:Dot(v2) end,
+                ["v2:Lerp"] = function() return v2:Lerp(v2, 0.5) end,
+                ["v3:Dot"] = function() return v3:Dot(v3) end,
+                ["v3:Cross"] = function() return v3:Cross(v3) end,
+                ["v3:Lerp"] = function() return v3:Lerp(v3, 0.5) end,
+                ["v3:FuzzyEq"] = function() return v3:FuzzyEq(v3) end,
+                ["ud2:Lerp"] = function() return ud2:Lerp(ud2, 0.5) end,
+                ["ray:ClosestPoint"] = function() return ray:ClosestPoint(v3) end,
+                ["dtm:ToIsoDate"] = function() return dtm:ToIsoDate() end,
+                ["rnd:NextInteger"] = function() return rnd:NextInteger(1, 2) end,
+                ["rnd:NextNumber"] = function() return rnd:NextNumber() end,
+                ["rnd:Clone"] = function() return rnd:Clone() end,
+            }
+            local source = debug.info(1, "s")
+            for name, f in free do
+                -- What the call gives where no limit is near, by type: the same at the limit.
+                local kind = typeof((f()))
+                for _, n in {150, 195, 196, 197, 198} do
+                    local ok, result = at(n, f)
+                    assert(ok and typeof(result) == kind, `{name} at {n}: {result}`)
+                end
+            end
+            local item, enum = Enum.KeyCode.A, Enum.KeyCode
+            local signal = Instance.new("Folder").Changed
+            local counted = {
+                ["item:IsA"] = function() return item:IsA("KeyCode") end,
+                ["enum:GetEnumItems"] = function() return #enum:GetEnumItems() end,
+                ["enum:FromName"] = function() return enum:FromName("A") end,
+                ["Enum:GetEnums"] = function() return #Enum:GetEnums() end,
+                ["signal:Connect"] = function() return signal:Connect(function() end) end,
+                ["signal:Once"] = function() return signal:Once(function() end) end,
+                ["connection:Disconnect"] = function() local c = signal:Connect(function() end) c:Disconnect() return 1 end,
+            }
+            for name, f in counted do
+                for _, n in {150, 195, 196, 198} do
+                    local ok, result = at(n, f)
+                    assert(ok and result ~= nil, `{name} at {n}: {result}`)
+                end
+                local ok, message = at(197, f)
+                assert(not ok and string.find(message, source .. ":%d+: C stack overflow$"), `{name}: {message}`)
+            end
+        "#,
+        );
     }
 }
 

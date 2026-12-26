@@ -104,6 +104,19 @@ fn trace_url_is_safe(raw: &str) -> bool {
         && url.fragment().is_none()
 }
 
+/// The User-Agent of a script's HTTP request. `request()` names the executor
+/// (`Rove/1.00`). `game:HttpGet`/`HttpPost` carry Roblox's own,
+/// `Roblox/WinInet`: Luarmor fetches its loader with `game:HttpGet` and
+/// accepted Rove with that value, so it must not follow the join's
+/// User-Agent (the macOS client's `Roblox/Darwin`).
+fn script_http_user_agent(roblox_headers: bool, identify: bool) -> &'static str {
+    if roblox_headers && !identify {
+        headless_luau::GAME_HTTP_USER_AGENT
+    } else {
+        headless_luau::EXECUTOR_USER_AGENT
+    }
+}
+
 fn response_trace_config() -> Option<HttpResponseTrace> {
     let path = std::env::var_os("RCR_HTTP_RESPONSE_TRACE")?;
     let raw_urls = std::env::var("RCR_HTTP_RESPONSE_TRACE_URLS").ok()?;
@@ -465,47 +478,58 @@ fn connect_socket_with_timeout(raw: &str, deadline_budget: Duration) -> Result<S
         let port = url
             .port_or_known_default()
             .ok_or("WebSocket URL requires a port")?;
-        // Name resolution is synchronous in std::net::ToSocketAddrs and can
-        // exceed the connection deadline. All resolved-address connection,
-        // TLS, and WebSocket handshake I/O below shares the absolute deadline.
-        let addresses = match url.host().ok_or("WebSocket URL requires a host")? {
-            url::Host::Ipv4(address) => vec![std::net::SocketAddr::new(
-                std::net::IpAddr::V4(address),
-                port,
-            )],
-            url::Host::Ipv6(address) => vec![std::net::SocketAddr::new(
-                std::net::IpAddr::V6(address),
-                port,
-            )],
-            url::Host::Domain(host) => (host, port)
-                .to_socket_addrs()
-                .map_err(|e| e.to_string())?
-                .collect::<Vec<_>>(),
-        };
-        let mut connected = None;
-        let mut last_connect_error = None;
-        for address in addresses {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                break;
-            }
-            match TcpStream::connect_timeout(&address, remaining) {
-                Ok(stream) => {
-                    connected = Some(stream);
+        // With the account's proxy, the proxy connects (and looks the host
+        // name up): nothing here resolves or connects directly.
+        let stream = if crate::egress::active() {
+            let host = match url.host().ok_or("WebSocket URL requires a host")? {
+                url::Host::Domain(name) => name.to_owned(),
+                url::Host::Ipv4(address) => address.to_string(),
+                url::Host::Ipv6(address) => address.to_string(),
+            };
+            crate::egress::tcp_connect(&host, port, deadline).map_err(|e| e.to_string())?
+        } else {
+            // Name resolution is synchronous in std::net::ToSocketAddrs and can
+            // exceed the connection deadline. All resolved-address connection,
+            // TLS, and WebSocket handshake I/O below shares the absolute deadline.
+            let addresses = match url.host().ok_or("WebSocket URL requires a host")? {
+                url::Host::Ipv4(address) => vec![std::net::SocketAddr::new(
+                    std::net::IpAddr::V4(address),
+                    port,
+                )],
+                url::Host::Ipv6(address) => vec![std::net::SocketAddr::new(
+                    std::net::IpAddr::V6(address),
+                    port,
+                )],
+                url::Host::Domain(host) => (host, port)
+                    .to_socket_addrs()
+                    .map_err(|e| e.to_string())?
+                    .collect::<Vec<_>>(),
+            };
+            let mut connected = None;
+            let mut last_connect_error = None;
+            for address in addresses {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
                     break;
                 }
-                Err(error) => last_connect_error = Some(error),
+                match TcpStream::connect_timeout(&address, remaining) {
+                    Ok(stream) => {
+                        connected = Some(stream);
+                        break;
+                    }
+                    Err(error) => last_connect_error = Some(error),
+                }
             }
-        }
-        let stream = match connected {
-            Some(stream) => stream,
-            None if Instant::now() >= deadline => {
-                return Err("WebSocket connect deadline exceeded".into());
-            }
-            None => {
-                return Err(last_connect_error
-                    .map(|e| e.to_string())
-                    .unwrap_or_else(|| "WebSocket URL resolved to no addresses".into()))
+            match connected {
+                Some(stream) => stream,
+                None if Instant::now() >= deadline => {
+                    return Err("WebSocket connect deadline exceeded".into());
+                }
+                None => {
+                    return Err(last_connect_error
+                        .map(|e| e.to_string())
+                        .unwrap_or_else(|| "WebSocket URL resolved to no addresses".into()))
+                }
             }
         };
         stream.set_nodelay(true).map_err(|e| e.to_string())?;
@@ -567,6 +591,238 @@ fn connect_socket_with_timeout(raw: &str, deadline_budget: Duration) -> Result<S
     }
     unreachable!()
 }
+/// A script HTTP request that got no answer. `message` is Rove's own account
+/// of it, which `request` raises. `roblox` is the name Roblox's HTTP stack
+/// gives that way of failing, which game:HttpGet and game:HttpPost raise as
+/// "HttpError: " and the name; it is absent for what only Rove refuses (too
+/// many headers, a body over the limit).
+struct HttpFailure {
+    message: String,
+    roblox: Option<&'static str>,
+}
+
+impl From<String> for HttpFailure {
+    fn from(message: String) -> Self {
+        Self { message, roblox: None }
+    }
+}
+
+impl From<&str> for HttpFailure {
+    fn from(message: &str) -> Self {
+        Self { message: message.to_owned(), roblox: None }
+    }
+}
+
+/// The name Roblox's HTTP stack gives a request that got no answer, for the
+/// way this one failed: the `kind` and `message` of the failure, its whole
+/// `text`, and the kind of the I/O error under it when there is one.
+///
+/// The names are the client's own. Its library holds them as a table, by
+/// error number: OK, InvalidUrl, DnsResolve, ConnectFail, OutOfMemory,
+/// Timedout, TooManyRedirects, InvalidRedirect, NetFail, Aborted,
+/// SslConnectFail, TlsVerificationFail, Unknown, and six more that have no
+/// counterpart here. The message of a failed request is "HttpError: " and the
+/// name; of an answer with a failing status, "HTTP 404 (Not Found)".
+fn roblox_http_error(
+    kind: ureq::ErrorKind,
+    message: Option<&str>,
+    text: &str,
+    io: Option<ErrorKind>,
+) -> &'static str {
+    use ureq::ErrorKind as Kind;
+    let timed_out = matches!(io, Some(ErrorKind::TimedOut | ErrorKind::WouldBlock));
+    match kind {
+        _ if timed_out => "Timedout",
+        Kind::Dns => "DnsResolve",
+        // The connection, or the TLS session on top of it, was not made.
+        Kind::ConnectionFailed if message.is_some_and(|message| message.contains("tls")) => {
+            if text.contains("invalid peer certificate") {
+                "TlsVerificationFail"
+            } else {
+                "SslConnectFail"
+            }
+        }
+        Kind::ConnectionFailed | Kind::ProxyConnect | Kind::ProxyUnauthorized | Kind::InvalidProxyUrl => "ConnectFail",
+        // A redirect to an address that cannot be followed.
+        Kind::InvalidUrl if message.is_some_and(|message| message.starts_with("Bad redirection")) => "InvalidRedirect",
+        Kind::UnknownScheme => "InvalidRedirect",
+        Kind::InvalidUrl => "InvalidUrl",
+        Kind::TooManyRedirects => "TooManyRedirects",
+        // The connection was made and then failed, or what came back over it
+        // was not an HTTP answer.
+        Kind::Io | Kind::BadStatus | Kind::BadHeader => "NetFail",
+        _ => "Unknown",
+    }
+}
+
+/// One script HTTP request, from start to finished body.
+fn http_request(v: &Value) -> Result<Value, HttpFailure> {
+    let url = text(v, "Url")?;
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return Err(HttpFailure { message: "HTTP(S) URL required".into(), roblox: Some("InvalidUrl") });
+    }
+    let method = v["Method"].as_str().unwrap_or("GET");
+    if !["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"].contains(&method) {
+        return Err("unsupported HTTP method".into());
+    }
+    static AGENT: OnceLock<Result<(ureq::Agent, Option<String>), String>> = OnceLock::new();
+    let (agent, proxy_authorization) = AGENT
+        .get_or_init(|| {
+            let builder = crate::egress::agent_builder()
+                .timeout(HTTP_REQUEST_TIMEOUT)
+                .redirects(3);
+            // The account's proxy (egress) already carries every request;
+            // ROVE_CLIENT_HTTP_PROXY_FILE is for sessions without one.
+            let client_proxy = if crate::egress::active() { None } else { client_http_proxy()? };
+            Ok(match client_proxy {
+                Some(proxy) => (builder.proxy(proxy.proxy).build(), proxy.plain_authorization),
+                None => (builder.build(), None),
+            })
+        })
+        .as_ref()
+        .map_err(Clone::clone)?;
+    let mut request = agent
+        .request(method, url)
+        // game:HttpGet/HttpPost go through Roblox's HTTP stack on a real
+        // client; `request` names the executor (Luarmor checks both).
+        .set(
+            "User-Agent",
+            script_http_user_agent(
+                v["RobloxHeaders"].as_bool() == Some(true),
+                v["Identify"].as_bool() == Some(true),
+            ),
+        );
+    if let Some(headers) = v["Headers"].as_object() {
+        if headers.len() > 64 {
+            return Err("too many HTTP headers".into());
+        }
+        let identify = v["Identify"].as_bool() == Some(true);
+        for (key, value) in headers {
+            let value = value.as_str().ok_or("header value must be text")?;
+            if identify
+                && [
+                    crate::executor_identity::USER_IDENTIFIER_HEADER,
+                    crate::executor_identity::FINGERPRINT_HEADER,
+                ]
+                .iter()
+                .any(|name| key.eq_ignore_ascii_case(name))
+            {
+                continue;
+            }
+            if key.len() + value.len() > 8192
+                || key.contains(['\r', '\n'])
+                || value.contains(['\r', '\n'])
+            {
+                return Err("invalid HTTP header".into());
+            }
+            request = request.set(key, value);
+        }
+    }
+    // game:HttpGet/HttpPost and request() carry Roblox-Game-Id and
+    // Roblox-Session-Id (Luarmor's executor guide asks for both on both).
+    if v["RobloxHeaders"].as_bool() == Some(true) {
+        if let Some((session, game)) = crate::session_control::roblox_headers() {
+            request = request
+                .set("Roblox-Session-Id", &session)
+                .set("Roblox-Game-Id", &game);
+        }
+    }
+    // UNC `request` identification headers, set after the script's
+    // own headers so a script cannot replace them.
+    if v["Identify"].as_bool() == Some(true) {
+        request = request
+            .set(
+                crate::executor_identity::USER_IDENTIFIER_HEADER,
+                crate::executor_identity::user_identifier(),
+            )
+            .set(
+                crate::executor_identity::FINGERPRINT_HEADER,
+                crate::executor_identity::fingerprint(),
+            );
+    }
+    if url.starts_with("http://") {
+        if let Some(authorization) = proxy_authorization {
+            request = request.set("Proxy-Authorization", authorization);
+        }
+    }
+    let trace = if method == "GET" {
+        response_trace_config()
+    } else {
+        None
+    };
+    let request_started = Instant::now();
+    let result = if let Some(body) = v["BodyBase64"].as_str() {
+        request.send_bytes(&STANDARD.decode(body).map_err(|e| e.to_string())?)
+    } else {
+        request.call()
+    };
+    let response = match result {
+        Ok(r) => r,
+        Err(ureq::Error::Status(_, r)) => r,
+        Err(ureq::Error::Transport(failure)) => {
+            return Err(HttpFailure {
+                roblox: Some(roblox_http_error(
+                    failure.kind(),
+                    failure.message(),
+                    &failure.to_string(),
+                    std::error::Error::source(&failure)
+                        .and_then(|source| source.downcast_ref::<io::Error>())
+                        .map(io::Error::kind),
+                )),
+                message: failure.to_string(),
+            })
+        }
+    };
+    if method != "HEAD"
+        && response
+            .header("Content-Length")
+            .and_then(|value| value.parse::<u64>().ok())
+            .is_some_and(|length| length > HTTP_RESPONSE_LIMIT as u64)
+    {
+        return Err("HTTP body exceeds configured response limit".into());
+    }
+    let status = response.status();
+    let message = response.status_text().to_string();
+    let effective_url = response.get_url().to_string();
+    let content_type = response.header("Content-Type").map(str::to_string);
+    let mut headers = serde_json::Map::new();
+    for name in response.headers_names() {
+        if let Some(value) = response.header(&name) {
+            headers.insert(name, json!(value));
+        }
+    }
+    let mut body = Vec::new();
+    response
+        .into_reader()
+        .take(HTTP_RESPONSE_LIMIT as u64 + 1)
+        .read_to_end(&mut body)
+        // The answer began and did not finish.
+        .map_err(|e| HttpFailure {
+            roblox: Some(roblox_http_error(ureq::ErrorKind::Io, None, "", Some(e.kind()))),
+            message: e.to_string(),
+        })?;
+    if body.len() > HTTP_RESPONSE_LIMIT {
+        return Err("HTTP body exceeds configured response limit".into());
+    }
+    if let Some(trace) = trace {
+        if let Some(record) = response_trace_record(
+            method,
+            url,
+            &effective_url,
+            status,
+            content_type.as_deref(),
+            &body,
+            request_started.elapsed().as_millis(),
+            &trace.allowed_urls,
+        ) {
+            append_http_trace(&trace.path, &record);
+        }
+    }
+    Ok(
+        json!({"StatusCode":status,"StatusMessage":message,"Success":(200..300).contains(&status),"Headers":headers,"BodyBase64":STANDARD.encode(body)}),
+    )
+}
+
 pub(crate) fn operation(v: Value) -> Result<Value, String> {
     operation_with_ws_timeout(v, WEBSOCKET_CONNECT_TIMEOUT)
 }
@@ -597,9 +853,18 @@ fn operation_with_ws_timeout(v: Value, websocket_timeout: Duration) -> Result<Va
             );
             drop(jobs);
             thread::spawn(move || {
-                let result = match operation(request) {
-                    Ok(v) => v,
-                    Err(e) => json!({"error":e}),
+                let result = if request["operation"] == "http" {
+                    // What game:HttpGet and game:HttpPost raise for a request
+                    // that got no answer goes with what `request` raises.
+                    match http_request(&request) {
+                        Ok(v) => v,
+                        Err(failure) => json!({"error":failure.message,"HttpError":failure.roblox}),
+                    }
+                } else {
+                    match operation(request) {
+                        Ok(v) => v,
+                        Err(e) => json!({"error":e}),
+                    }
                 };
                 let discard_socket = if let Ok(mut jobs) = self::jobs().lock() {
                     jobs.publish(id, result)
@@ -662,156 +927,7 @@ fn operation_with_ws_timeout(v: Value, websocket_timeout: Duration) -> Result<Va
             Ok(json!({}))
         }
         "decompile" => crate::decompiler::decompile(&v),
-        "http" => {
-            let url = text(&v, "Url")?;
-            if !(url.starts_with("https://") || url.starts_with("http://")) {
-                return Err("HTTP(S) URL required".into());
-            }
-            let method = v["Method"].as_str().unwrap_or("GET");
-            if !["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"].contains(&method) {
-                return Err("unsupported HTTP method".into());
-            }
-            static AGENT: OnceLock<Result<(ureq::Agent, Option<String>), String>> = OnceLock::new();
-            let (agent, proxy_authorization) = AGENT
-                .get_or_init(|| {
-                    let builder = ureq::AgentBuilder::new()
-                        .timeout(HTTP_REQUEST_TIMEOUT)
-                        .redirects(3);
-                    Ok(match client_http_proxy()? {
-                        Some(proxy) => (builder.proxy(proxy.proxy).build(), proxy.plain_authorization),
-                        None => (builder.build(), None),
-                    })
-                })
-                .as_ref()
-                .map_err(Clone::clone)?;
-            let mut request = agent
-                .request(method, url)
-                // game:HttpGet/HttpPost go through Roblox's HTTP stack on a real
-                // client; `request` names the executor (Luarmor checks both).
-                .set(
-                    "User-Agent",
-                    if v["RobloxHeaders"].as_bool() == Some(true)
-                        && v["Identify"].as_bool() != Some(true)
-                    {
-                        crate::client_version::AGENT_PREFIX
-                    } else {
-                        headless_luau::EXECUTOR_USER_AGENT
-                    },
-                );
-            if let Some(headers) = v["Headers"].as_object() {
-                if headers.len() > 64 {
-                    return Err("too many HTTP headers".into());
-                }
-                let identify = v["Identify"].as_bool() == Some(true);
-                for (key, value) in headers {
-                    let value = value.as_str().ok_or("header value must be text")?;
-                    if identify
-                        && [
-                            crate::executor_identity::USER_IDENTIFIER_HEADER,
-                            crate::executor_identity::FINGERPRINT_HEADER,
-                        ]
-                        .iter()
-                        .any(|name| key.eq_ignore_ascii_case(name))
-                    {
-                        continue;
-                    }
-                    if key.len() + value.len() > 8192
-                        || key.contains(['\r', '\n'])
-                        || value.contains(['\r', '\n'])
-                    {
-                        return Err("invalid HTTP header".into());
-                    }
-                    request = request.set(key, value);
-                }
-            }
-            // game:HttpGet/HttpPost and request() carry Roblox-Game-Id and
-            // Roblox-Session-Id (Luarmor's executor guide asks for both on both).
-            if v["RobloxHeaders"].as_bool() == Some(true) {
-                if let Some((session, game)) = crate::session_control::roblox_headers() {
-                    request = request
-                        .set("Roblox-Session-Id", &session)
-                        .set("Roblox-Game-Id", &game);
-                }
-            }
-            // UNC `request` identification headers, set after the script's
-            // own headers so a script cannot replace them.
-            if v["Identify"].as_bool() == Some(true) {
-                request = request
-                    .set(
-                        crate::executor_identity::USER_IDENTIFIER_HEADER,
-                        crate::executor_identity::user_identifier(),
-                    )
-                    .set(
-                        crate::executor_identity::FINGERPRINT_HEADER,
-                        crate::executor_identity::fingerprint(),
-                    );
-            }
-            if url.starts_with("http://") {
-                if let Some(authorization) = proxy_authorization {
-                    request = request.set("Proxy-Authorization", authorization);
-                }
-            }
-            let trace = if method == "GET" {
-                response_trace_config()
-            } else {
-                None
-            };
-            let request_started = Instant::now();
-            let result = if let Some(body) = v["BodyBase64"].as_str() {
-                request.send_bytes(&STANDARD.decode(body).map_err(|e| e.to_string())?)
-            } else {
-                request.call()
-            };
-            let response = match result {
-                Ok(r) => r,
-                Err(ureq::Error::Status(_, r)) => r,
-                Err(e) => return Err(e.to_string()),
-            };
-            if method != "HEAD"
-                && response
-                    .header("Content-Length")
-                    .and_then(|value| value.parse::<u64>().ok())
-                    .is_some_and(|length| length > HTTP_RESPONSE_LIMIT as u64)
-            {
-                return Err("HTTP body exceeds configured response limit".into());
-            }
-            let status = response.status();
-            let message = response.status_text().to_string();
-            let effective_url = response.get_url().to_string();
-            let content_type = response.header("Content-Type").map(str::to_string);
-            let mut headers = serde_json::Map::new();
-            for name in response.headers_names() {
-                if let Some(value) = response.header(&name) {
-                    headers.insert(name, json!(value));
-                }
-            }
-            let mut body = Vec::new();
-            response
-                .into_reader()
-                .take(HTTP_RESPONSE_LIMIT as u64 + 1)
-                .read_to_end(&mut body)
-                .map_err(|e| e.to_string())?;
-            if body.len() > HTTP_RESPONSE_LIMIT {
-                return Err("HTTP body exceeds configured response limit".into());
-            }
-            if let Some(trace) = trace {
-                if let Some(record) = response_trace_record(
-                    method,
-                    url,
-                    &effective_url,
-                    status,
-                    content_type.as_deref(),
-                    &body,
-                    request_started.elapsed().as_millis(),
-                    &trace.allowed_urls,
-                ) {
-                    append_http_trace(&trace.path, &record);
-                }
-            }
-            Ok(
-                json!({"StatusCode":status,"StatusMessage":message,"Success":(200..300).contains(&status),"Headers":headers,"BodyBase64":STANDARD.encode(body)}),
-            )
-        }
+        "http" => http_request(&v).map_err(|failure| failure.message),
         "connect" => {
             let url = text(&v, "Url")?;
             if !(url.starts_with("wss://") || url.starts_with("ws://")) {
@@ -958,6 +1074,21 @@ fn operation_with_ws_timeout(v: Value, websocket_timeout: Duration) -> Result<Va
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Luarmor accepted Rove with these two exact User-Agents (3 Dec 2026). A
+    // change to either makes its loader kick with "Your executor is not
+    // supported by Luarmor", as happened when game:HttpGet took the join's
+    // macOS User-Agent.
+    #[test]
+    fn script_http_keeps_the_user_agents_luarmor_accepted() {
+        // game:HttpGet / HttpPost
+        assert_eq!(script_http_user_agent(true, false), "Roblox/WinInet");
+        // request()
+        assert_eq!(script_http_user_agent(true, true), "Rove/1.00");
+        assert_eq!(script_http_user_agent(false, true), "Rove/1.00");
+        assert_eq!(script_http_user_agent(false, false), "Rove/1.00");
+        assert_ne!(headless_luau::GAME_HTTP_USER_AGENT, crate::client_version::AGENT_PREFIX);
+    }
     use std::{
         io::{Read, Write},
         net::TcpListener,
@@ -1841,6 +1972,148 @@ mod tests {
         let error = get(&url).unwrap_err();
         server.join().unwrap();
         assert!(error.contains("response limit"), "{error}");
+    }
+
+    /// A server on a local port that answers every connection with `answer`
+    /// once the request's headers (or a TLS hello) have arrived. It stops when
+    /// the guard is dropped.
+    struct Answering {
+        port: u16,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        server: Option<thread::JoinHandle<()>>,
+    }
+
+    impl Drop for Answering {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::Release);
+            if let Some(server) = self.server.take() {
+                let _ = server.join();
+            }
+        }
+    }
+
+    fn answering(answer: &'static [u8]) -> Answering {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stopped = stop.clone();
+        let server = thread::spawn(move || {
+            while !stopped.load(std::sync::atomic::Ordering::Acquire) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    thread::sleep(Duration::from_millis(2));
+                    continue;
+                };
+                stream.set_nonblocking(false).unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut request = Vec::new();
+                let mut chunk = [0_u8; 512];
+                // An HTTP request ends at a blank line. A TLS hello (first
+                // byte 0x16) has none: it is answered as soon as it arrives.
+                while !request.windows(4).any(|bytes| bytes == b"\r\n\r\n") && request.first() != Some(&0x16) {
+                    match stream.read(&mut chunk) {
+                        Ok(count) if count > 0 => request.extend_from_slice(&chunk[..count]),
+                        _ => break,
+                    }
+                }
+                let _ = stream.write_all(answer);
+            }
+        });
+        Answering { port, stop, server: Some(server) }
+    }
+
+    fn failure(url: &str) -> HttpFailure {
+        match http_request(&json!({"operation":"http", "Url":url, "Method":"GET"})) {
+            Ok(answer) => panic!("{url} was answered: {answer}"),
+            Err(failure) => failure,
+        }
+    }
+
+    // Roblox's HTTP stack names a request that got no answer: its message is
+    // "HttpError: " and the name. The names are the client's own table.
+    #[test]
+    fn a_request_that_got_no_answer_is_named_the_way_roblox_names_it() {
+        use ureq::ErrorKind as Kind;
+        // Nothing listens on this port: the listener that had it is gone.
+        let closed = TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
+        let refused = failure(&format!("http://127.0.0.1:{closed}/"));
+        assert_eq!(refused.roblox, Some("ConnectFail"));
+        // What `request` raises is unchanged: Rove's own account of it.
+        assert!(refused.message.contains("Connection Failed: Connect error"), "{}", refused.message);
+
+        // The connection was made, and no HTTP answer came over it.
+        let silent = answering(b"");
+        assert_eq!(failure(&format!("http://127.0.0.1:{}/", silent.port)).roblox, Some("NetFail"));
+        let babble = answering(b"this is not an answer\r\n\r\n");
+        assert_eq!(failure(&format!("http://127.0.0.1:{}/", babble.port)).roblox, Some("NetFail"));
+        // A TLS session that cannot be made (the server does not speak TLS).
+        assert_eq!(failure(&format!("https://127.0.0.1:{}/", babble.port)).roblox, Some("SslConnectFail"));
+
+        // Redirects: one that never ends, and one to an address that cannot
+        // be followed.
+        let circle = answering(b"HTTP/1.1 302 Found\r\nLocation: /again\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        assert_eq!(failure(&format!("http://127.0.0.1:{}/", circle.port)).roblox, Some("TooManyRedirects"));
+        let elsewhere = answering(b"HTTP/1.1 302 Found\r\nLocation: ftp://files.invalid/x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        assert_eq!(failure(&format!("http://127.0.0.1:{}/", elsewhere.port)).roblox, Some("InvalidRedirect"));
+
+        // An address that is not HTTP at all.
+        let scheme = failure("gopher://example.invalid/");
+        assert_eq!((scheme.roblox, scheme.message.as_str()), (Some("InvalidUrl"), "HTTP(S) URL required"));
+
+        // What only Rove refuses has no Roblox name, and keeps its own words.
+        let headers: serde_json::Map<String, Value> = (0..65).map(|index| (format!("X-{index}"), json!("v"))).collect();
+        let crowded = http_request(&json!({"operation":"http", "Url":"http://127.0.0.1:1/", "Headers":headers}));
+        assert!(matches!(crowded, Err(HttpFailure { roblox: None, ref message }) if message == "too many HTTP headers"));
+
+        // The ways of failing that need a slow or far-away server, by what
+        // the HTTP client reports for them.
+        let name = |kind, message: Option<&str>, text: &str, io| roblox_http_error(kind, message, text, io);
+        assert_eq!(name(Kind::Dns, Some("resolve dns name 'no-such-host.invalid:80'"), "", Some(ErrorKind::Other)), "DnsResolve");
+        assert_eq!(name(Kind::Dns, Some("No ip address for no-such-host.invalid"), "", None), "DnsResolve");
+        assert_eq!(name(Kind::ConnectionFailed, Some("Connect error"), "", Some(ErrorKind::TimedOut)), "Timedout");
+        assert_eq!(name(Kind::Io, None, "", Some(ErrorKind::TimedOut)), "Timedout");
+        assert_eq!(name(Kind::Io, None, "", Some(ErrorKind::WouldBlock)), "Timedout");
+        assert_eq!(name(Kind::Io, None, "", Some(ErrorKind::ConnectionReset)), "NetFail");
+        assert_eq!(
+            name(
+                Kind::ConnectionFailed,
+                Some("tls connection init failed"),
+                "https://expired.example/: Connection Failed: tls connection init failed: invalid peer certificate: Expired",
+                Some(ErrorKind::InvalidData),
+            ),
+            "TlsVerificationFail"
+        );
+        assert_eq!(name(Kind::InvalidUrl, Some("Bad redirection: http://[bad"), "", None), "InvalidRedirect");
+        assert_eq!(name(Kind::InvalidUrl, None, "", None), "InvalidUrl");
+        assert_eq!(name(Kind::ProxyConnect, None, "", None), "ConnectFail");
+        assert_eq!(name(Kind::HTTP, None, "", None), "Unknown");
+    }
+
+    // A script's request runs on a worker; its failure reaches the script's
+    // thread with both accounts of it.
+    #[test]
+    fn a_failed_request_reaches_the_script_with_rove_and_roblox_names() {
+        let _guard = socket_registry_test_guard();
+        let closed = TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
+        let started = operation(json!({
+            "operation":"start",
+            "request":{"operation":"http", "Url":format!("http://127.0.0.1:{closed}/"), "Method":"GET"}
+        }))
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let value = loop {
+            let polled = operation(json!({"operation":"result", "id":started["id"]})).unwrap();
+            if polled["ready"] == true {
+                break polled["value"].clone();
+            }
+            assert!(Instant::now() < deadline, "the request did not finish");
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(value["HttpError"], "ConnectFail");
+        assert!(value["error"].as_str().is_some_and(|error| error.contains("Connection Failed")), "{value}");
+        // Called directly, a failed request is still an error with Rove's text.
+        let direct = get(&format!("http://127.0.0.1:{closed}/")).unwrap_err();
+        assert!(direct.contains("Connection Failed"), "{direct}");
     }
 
     #[test]

@@ -284,6 +284,16 @@ pub struct Scheduler {
     done_cancelled: usize,
     next_sequence: u64,
     last_interactive_sequence: Option<u64>,
+    /// The tasks that wait for one answer `resume_wait` brings, with the
+    /// ticket of that wait (`begin_wait`). Beside the records, which few
+    /// tasks need this in; an entry goes when its wait ends and with its
+    /// task's record.
+    waits: HashMap<usize, u64>,
+    /// The ticket the last such wait got.
+    next_wait: u64,
+    /// The thread that is about to sleep in the legacy `wait()` (it says so
+    /// right before it yields): that sleep is a legacy one (`Pending::legacy`).
+    legacy_wait: Option<usize>,
     marker: Option<Table>,
     preempt_marker: Option<Table>,
     errors: VecDeque<String>,
@@ -302,8 +312,108 @@ pub struct Scheduler {
     /// The stamp the newest run that started took (`next_sequence` then).
     started_at: Option<u64>,
     contexts: Option<Table>,
+    /// Threads the VM freed while this scheduler was busy (`thread_changed`).
+    freed: Rc<FreedThreads>,
     #[cfg(test)]
     wake_scans: u64,
+}
+
+/// How a thread ended where no scheduler resume saw it.
+#[derive(Clone, Copy)]
+enum Ended {
+    /// It returned or failed under a script's `coroutine.resume` or wrapped call.
+    Finished,
+    /// A script closed it with `coroutine.close`.
+    Closed,
+    /// The VM collected it, or has just made a new thread at its address.
+    Gone,
+}
+
+/// Addresses of threads the VM freed while the scheduler was borrowed (the
+/// collector runs wherever the VM allocates, also under a scheduler call that
+/// makes a table). `Scheduler::settle_freed` retires their records before a
+/// record is made or read for any thread that could have taken an address.
+#[derive(Default)]
+struct FreedThreads(RefCell<Vec<usize>>);
+
+thread_local! {
+    /// The scheduler of each VM on this OS thread, by the address of the VM's
+    /// callback table (one per VM, shared by all its threads).
+    static VM_SCHEDULERS: RefCell<Vec<(usize, std::rc::Weak<RefCell<Scheduler>>, Rc<FreedThreads>)>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+/// Kept in a VM's app data: forgets the VM's scheduler when the VM closes.
+struct VmSchedulerEntry(usize);
+
+impl Drop for VmSchedulerEntry {
+    fn drop(&mut self) {
+        let _ = VM_SCHEDULERS.try_with(|vms| {
+            if let Ok(mut vms) = vms.try_borrow_mut() {
+                vms.retain(|vm| vm.0 != self.0);
+            }
+        });
+    }
+}
+
+/// The VM's own notice of a thread it made (`parent` set) or is freeing.
+unsafe extern "C-unwind" fn thread_event(parent: *mut mlua::ffi::lua_State, thread: *mut mlua::ffi::lua_State) {
+    thread_changed(thread, Ended::Gone, parent.is_null());
+}
+
+/// The VM glue's notice of a coroutine that finished or failed under a
+/// script's own resume, or that a script closed (`rove_thread_ended`).
+unsafe extern "C" fn coroutine_ended(thread: *mut mlua::ffi::lua_State, closed: std::ffi::c_int) {
+    thread_changed(thread, if closed != 0 { Ended::Closed } else { Ended::Finished }, false);
+}
+
+/// A record is kept by thread address, so it must not outlive its thread: the
+/// VM gives a dead thread's address to a later one, which would take the
+/// record over (a task that inherited "waiting for an event" stopped for good
+/// at its first yield). Runs inside the VM, also inside its collector: no
+/// Luau call, no VM allocation, no panic.
+fn thread_changed(thread: *mut mlua::ffi::lua_State, ended: Ended, freed: bool) {
+    let vm = unsafe { mlua::ffi::lua_callbacks(thread) } as usize;
+    let key = thread as usize;
+    let _ = VM_SCHEDULERS.try_with(|vms| {
+        let Ok(vms) = vms.try_borrow() else { return };
+        let Some((_, scheduler, later)) = vms.iter().find(|entry| entry.0 == vm) else { return };
+        let Some(scheduler) = scheduler.upgrade() else { return };
+        match scheduler.try_borrow_mut() {
+            Ok(mut state) => {
+                state.settle_freed();
+                state.retire_ended(key, ended);
+            }
+            // Only a freed address can be handed out again before the
+            // scheduler is free: a closed or finished thread still exists,
+            // and is reported once more when the VM frees it.
+            Err(_) if freed => {
+                if let Ok(mut later) = later.0.try_borrow_mut() {
+                    later.push(key);
+                }
+            }
+            Err(_) => {}
+        };
+    });
+}
+
+/// Have the VM tell `scheduler` of every thread it makes or frees and of
+/// every coroutine that ends under a script's own resume or close.
+fn watch_threads(lua: &Lua, scheduler: &SchedulerRef) -> Result<()> {
+    let mut vm = 0usize;
+    unsafe {
+        lua.exec_raw::<()>((), |state| {
+            let callbacks = mlua::ffi::lua_callbacks(state);
+            (*callbacks).userthread = Some(thread_event);
+            vm = callbacks as usize;
+        })?;
+    }
+    // An earlier install on this VM gives up its entry first.
+    drop(lua.set_app_data(VmSchedulerEntry(vm)));
+    let freed = scheduler.borrow().freed.clone();
+    VM_SCHEDULERS.with(|vms| vms.borrow_mut().push((vm, Rc::downgrade(scheduler), freed)));
+    super::closures::set_thread_ended_hook(coroutine_ended);
+    Ok(())
 }
 
 struct Pending {
@@ -334,6 +444,49 @@ struct Pending {
     stamp: Option<u64>,
     /// How many receipts' handlers this unstarted entry was moved behind.
     moves: u8,
+    /// The answer to one wait of its task (`resume_wait`), by that wait's
+    /// ticket: dropped when its turn comes unless the task is still in that
+    /// wait. 0 for every other entry.
+    wait: u64,
+    /// A sleep of the legacy `wait()`, `spawn()` or `delay()`. A frame
+    /// resumes these at a point of their own, after its render step and so
+    /// before the next PreAnimation (`step_legacy_waits`), not with the task
+    /// library's threads.
+    legacy: bool,
+}
+
+/// Which sleepers that are due a step wakes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Waking {
+    All,
+    /// Only those of the task library (`task.wait`, `task.delay`): a frame's
+    /// "resume delayed threads".
+    Task,
+    /// None: the step runs only the work already queued (`step_queued`).
+    Nothing,
+}
+
+/// Take the sleepers that are due at `now` and that `take` accepts out of
+/// `sleeping`. Also returns the earliest wake-up among those left.
+fn take_due(
+    sleeping: &mut Vec<Pending>,
+    now: Instant,
+    take: impl Fn(&Pending) -> bool,
+) -> (Vec<Pending>, Option<Instant>) {
+    let mut woken = Vec::new();
+    let mut next_wake: Option<Instant> = None;
+    let mut index = 0;
+    while index < sleeping.len() {
+        if sleeping[index].due.is_some_and(|due| due <= now) && take(&sleeping[index]) {
+            woken.push(sleeping.swap_remove(index));
+        } else {
+            if let Some(due) = sleeping[index].due {
+                next_wake = Some(next_wake.map_or(due, |cur| cur.min(due)));
+            }
+            index += 1;
+        }
+    }
+    (woken, next_wake)
 }
 
 enum Wake {
@@ -477,6 +630,7 @@ impl Scheduler {
 
     #[inline]
     fn set_task_parked(&mut self, key: usize, parked: bool) -> &mut TaskState {
+        self.settle_freed();
         let task = self.tasks.entry(key).or_default();
         let was_waiting = task.parked && !task.cancelled;
         task.parked = parked;
@@ -492,6 +646,9 @@ impl Scheduler {
     #[inline]
     fn remove_task(&mut self, key: usize) -> Option<TaskState> {
         let removed = self.tasks.remove(&key);
+        if !self.waits.is_empty() {
+            self.waits.remove(&key);
+        }
         if let Some(ref task) = removed {
             if task.parked && !task.cancelled {
                 self.waiting_count = self.waiting_count.saturating_sub(1);
@@ -499,6 +656,74 @@ impl Scheduler {
             self.keep_finished_diagnostic(key);
         }
         removed
+    }
+
+    /// Retire the record of a thread that ended where no scheduler resume
+    /// saw it (`thread_changed`). A thread with a queue entry is left to its
+    /// turn, which retires it as before: the entry holds the thread, so its
+    /// address stays its own until then.
+    fn retire_ended(&mut self, key: usize, ended: Ended) {
+        match self.tasks.get(&key) {
+            Some(task) if task.queued == 0 && !self.running.contains(&key) => {}
+            _ => return,
+        }
+        match ended {
+            Ended::Finished => {
+                self.set_diagnostic_state(key, TaskStateKind::Completed);
+                self.publish_outcome(key, TaskOutcome::Completed(MultiValue::new()));
+            }
+            Ended::Closed => {
+                self.set_diagnostic_state(key, TaskStateKind::Cancelled);
+                self.publish_outcome(key, TaskOutcome::Cancelled);
+            }
+            // Nothing holds the thread any more, so nobody can ask for its
+            // outcome; and this runs inside the collector, where a replaced
+            // outcome's Luau values must not be released.
+            Ended::Gone => self.set_diagnostic_state(key, TaskStateKind::Cancelled),
+        }
+        self.remove_task(key);
+    }
+
+    /// Queue sleepers that were taken out as due (`take_due`), oldest first.
+    fn ready_sleepers(&mut self, mut woken: Vec<Pending>, now: Instant) {
+        woken.sort_unstable_by_key(|item| (item.due, item.sequence));
+        for mut item in woken {
+            if let Some(wake) = item.wake.take() {
+                match wake {
+                    Wake::Wait { started } => {
+                        let elapsed = now.saturating_duration_since(started).as_secs_f64();
+                        let mut wake_args = MultiValue::new();
+                        wake_args.push_back(Value::Number(elapsed));
+                        item.args = wake_args;
+                    }
+                    Wake::Delay => {}
+                }
+            }
+            self.set_diagnostic_state(thread_key(&item.thread), TaskStateKind::Ready);
+            // A sleeper becomes ready now, after tasks already in the queue:
+            // a timer's resumption, whoever queued the sleep.
+            item.sequence = self.next_sequence;
+            self.next_sequence = self.next_sequence.wrapping_add(1);
+            item.received = false;
+            item.stamp = None;
+            item.moves = 0;
+            item.legacy = false;
+            self.ready.push_back(item);
+        }
+    }
+
+    /// Retire the records of the threads the VM freed while the scheduler
+    /// was busy. Called before a record is made or read for a thread that
+    /// may be new, so none finds a freed thread's record at its address.
+    #[inline]
+    fn settle_freed(&mut self) {
+        let keys = match self.freed.0.try_borrow_mut() {
+            Ok(mut keys) if !keys.is_empty() => std::mem::take(&mut *keys),
+            _ => return,
+        };
+        for key in keys {
+            self.retire_ended(key, Ended::Gone);
+        }
     }
 
     /// Keep the diagnostics of the last `MAX_PENDING` finished tasks.
@@ -586,6 +811,7 @@ impl Scheduler {
         shrink_vec_deque(&mut self.late);
         shrink_vec(&mut self.sleeping);
         shrink_hash_map(&mut self.tasks);
+        shrink_hash_map(&mut self.waits);
         self.maybe_shrink_outcomes();
         self.maybe_shrink_diagnostics();
         shrink_hash_set(&mut self.running);
@@ -620,6 +846,7 @@ impl Scheduler {
         policy: TaskPolicy,
         depth: u8,
     ) -> Result<()> {
+        self.settle_freed();
         let key = thread_key(&thread);
         let is_active = self.tasks.contains_key(&key);
         if !is_active {
@@ -665,6 +892,8 @@ impl Scheduler {
             received,
             stamp,
             moves: 0,
+            wait: 0,
+            legacy: false,
         };
         self.next_sequence = self.next_sequence.wrapping_add(1);
         if let Some(due) = item.due {
@@ -990,6 +1219,18 @@ pub(crate) fn callback_with_timeout(
     }
 }
 
+/// Whether a thread resumed now, from the running one, would start: past
+/// the nesting of resumes on this native stack or the C-call levels held
+/// below them that the VM allows (vm_closures.cpp rove_resume_scheduled), the
+/// resume fails with "C stack overflow" instead.
+pub(super) fn resume_has_room(lua: &Lua) -> bool {
+    unsafe extern "C" {
+        fn rove_resume_scheduled_room(from: *mut mlua::ffi::lua_State) -> std::os::raw::c_int;
+    }
+    // Reads the running thread only: no allocation, no protected call.
+    lua.exec_raw_lua(|raw| unsafe { rove_resume_scheduled_room(raw.state()) != 0 })
+}
+
 /// Run a just-enqueued thread now, up to its first yield, as `task.spawn`
 /// does. Other ready work stays queued behind it.
 pub(super) fn run_now(lua: &Lua, thread: &Thread) {
@@ -1245,6 +1486,12 @@ pub(crate) fn top_owner_cpu(scheduler: &SchedulerRef, n: usize) -> Vec<(Arc<str>
 /// See `deadline_interrupt::request_preemption`.
 pub(crate) fn request_preemption() {
     deadline_interrupt::request_preemption();
+}
+
+/// Tests: see `deadline_interrupt::preempt_at_every_point`.
+#[cfg(test)]
+pub(crate) fn preempt_at_every_point(on: bool) {
+    deadline_interrupt::preempt_at_every_point(on);
 }
 
 /// Whether the running thread belongs to a game script: a script's task or one
@@ -1585,6 +1832,7 @@ pub fn resume(lua: &Lua, thread: Thread, args: MultiValue) -> Result<()> {
     let key = thread_key(&thread);
     let policy = {
         let mut state = scheduler.borrow_mut();
+        state.settle_freed();
         state.remove_queued_thread(key);
         if let Some(policy) = state.tasks.get(&key).map(|task| task.policy) {
             state.set_task_parked(key, false);
@@ -1610,6 +1858,7 @@ pub fn resume_late(lua: &Lua, thread: Thread, args: MultiValue) -> Result<()> {
         .ok_or_else(|| mlua::Error::RuntimeError("scheduler is not installed".into()))?
         .clone();
     let mut state = scheduler.borrow_mut();
+    state.settle_freed();
     let key = thread_key(&thread);
     state.remove_queued_thread(key);
     let policy = if let Some(policy) = state.tasks.get(&key).map(|task| task.policy) {
@@ -1632,11 +1881,70 @@ pub fn park(lua: &Lua, thread: &Thread) -> Result<()> {
         .ok_or_else(|| mlua::Error::RuntimeError("scheduler is not installed".into()))?
         .clone();
     let mut state = scheduler.borrow_mut();
+    state.settle_freed();
     let key = thread_key(thread);
     state.remove_queued_thread(key);
     state.set_task_parked(key, true);
     state.set_diagnostic_state(key, TaskStateKind::Waiting);
     Ok(())
+}
+
+/// `thread` is about to wait for one answer that `resume_wait` will bring
+/// (a network call's result). Returns the wait's ticket. The thread leaves
+/// the wait when the answer is handed to it, when something else resumes it
+/// first (`end_wait`) or when it dies; an answer that comes after that is
+/// dropped, never handed to whatever the thread yields in by then.
+pub fn begin_wait(lua: &Lua, thread: &Thread) -> Result<u64> {
+    let scheduler = lua
+        .app_data_ref::<SchedulerRef>()
+        .ok_or_else(|| mlua::Error::RuntimeError("scheduler is not installed".into()))?
+        .clone();
+    let mut state = scheduler.borrow_mut();
+    state.settle_freed();
+    state.next_wait = state.next_wait.wrapping_add(1).max(1);
+    let ticket = state.next_wait;
+    let key = thread_key(thread);
+    // The wait is kept as long as the thread's record is.
+    state.tasks.entry(key).or_default();
+    state.waits.insert(key, ticket);
+    Ok(ticket)
+}
+
+/// Queue `args` as the answer to wait `ticket` of `thread`, like `resume`.
+/// False, with nothing queued, when the thread is no longer in that wait.
+/// The queued answer is checked once more when its turn comes: the thread
+/// may leave the wait in between.
+pub fn resume_wait(lua: &Lua, thread: Thread, args: MultiValue, ticket: u64) -> Result<bool> {
+    if !thread.is_resumable() {
+        return Ok(false);
+    }
+    let scheduler = lua
+        .app_data_ref::<SchedulerRef>()
+        .ok_or_else(|| mlua::Error::RuntimeError("scheduler is not installed".into()))?
+        .clone();
+    let key = thread_key(&thread);
+    if scheduler.borrow().waits.get(&key) != Some(&ticket) {
+        return Ok(false);
+    }
+    resume(lua, thread.clone(), args)?;
+    let mut state = scheduler.borrow_mut();
+    if let Some(item) = state.ready.back_mut().filter(|item| item.thread == thread) {
+        item.wait = ticket;
+    }
+    Ok(true)
+}
+
+/// `thread` runs again without the answer it waited for (a script resumed
+/// it): it is in no wait any more, and its answer is dropped when it comes
+/// (also one already queued).
+pub fn end_wait(lua: &Lua, thread: &Thread) {
+    let Some(scheduler) = lua.app_data_ref::<SchedulerRef>() else { return };
+    let Ok(mut state) = scheduler.try_borrow_mut() else { return };
+    let key = thread_key(thread);
+    state.waits.remove(&key);
+    if state.tasks.get(&key).is_some_and(|task| task.parked) {
+        state.set_task_parked(key, false);
+    }
 }
 
 pub fn is_parked(scheduler: &SchedulerRef, thread: &Thread) -> bool {
@@ -1731,6 +2039,7 @@ pub(super) fn install_actor(lua: &Lua, scheduler: &SchedulerRef) -> Result<()> {
 
 fn install_mode(lua: &Lua, scheduler: &SchedulerRef, actor: bool) -> Result<()> {
     lua.set_app_data(scheduler.clone());
+    watch_threads(lua, scheduler)?;
     {
         let mut state = scheduler.borrow_mut();
         state.ensure_contexts(lua)?;
@@ -1952,6 +2261,7 @@ fn install_mode(lua: &Lua, scheduler: &SchedulerRef, actor: bool) -> Result<()> 
         let policy = current_policy(lua);
         let key = thread_key(&thread);
         let mut state = scheduler.borrow_mut();
+        let legacy = state.legacy_wait.take() == Some(key);
         if state.tasks.contains_key(&key) {
             state.set_task_parked(key, false);
         }
@@ -1965,6 +2275,7 @@ fn install_mode(lua: &Lua, scheduler: &SchedulerRef, actor: bool) -> Result<()> 
         )?;
         if let Some(item) = state.sleeping.last_mut() {
             item.wake = Some(Wake::Wait { started });
+            item.legacy = legacy;
         }
         Ok(())
     })?;
@@ -2050,9 +2361,10 @@ fn install_mode(lua: &Lua, scheduler: &SchedulerRef, actor: bool) -> Result<()> 
     // runs 30 times a second, not 60 like task.wait().
     let legacy_wait_factory: Function = lua
         .load(
-            "return function(task_wait, clock, tonumber, min) return function(seconds)\n\
+            "return function(task_wait, clock, tonumber, min, legacy) return function(seconds)\n\
                 local s = tonumber(seconds)\n\
                 if not s or s ~= s or s < min then s = min end\n\
+                legacy()\n\
                 local elapsed = task_wait(s)\n\
                 return elapsed, clock()\n\
             end end",
@@ -2064,6 +2376,16 @@ fn install_mode(lua: &Lua, scheduler: &SchedulerRef, actor: bool) -> Result<()> 
         runtime_clock.clone(),
         lua.globals().get::<Function>("tonumber")?,
         LEGACY_MIN_WAIT,
+        // Roblox resumes a legacy wait at a point of its own in the frame
+        // (`step_legacy_waits`): the sleep this thread starts next is one.
+        lua.create_function(|lua, ()| {
+            if let Some(scheduler) = lua.app_data_ref::<SchedulerRef>() {
+                if let Ok(mut state) = scheduler.try_borrow_mut() {
+                    state.legacy_wait = Some(thread_key(&lua.current_thread()));
+                }
+            }
+            Ok(())
+        })?,
     ))?;
     lua.globals().set("wait", legacy_wait)?;
 
@@ -2091,6 +2413,7 @@ fn install_mode(lua: &Lua, scheduler: &SchedulerRef, actor: bool) -> Result<()> 
                 LEGACY_MIN_WAIT,
                 now + LEGACY_MIN_WAIT,
             ))?;
+            mark_legacy_sleeper(lua);
             Ok(())
         })?;
         let delay = task_delay.clone();
@@ -2110,6 +2433,7 @@ fn install_mode(lua: &Lua, scheduler: &SchedulerRef, actor: bool) -> Result<()> 
             let callback = legacy_callback(lua, args.next().unwrap_or(Value::Nil))?;
             let now = clock.call::<f64>(())?;
             delay.call::<MultiValue>((seconds, callback, seconds, now + seconds))?;
+            mark_legacy_sleeper(lua);
             Ok(())
         })?;
         lua.globals().set(spawn_name, spawn)?;
@@ -2642,9 +2966,53 @@ pub fn step_with_limits(
     now: Instant,
     budget: Duration,
 ) -> StepReport {
-    let report = step_with_limits_for(lua, scheduler, now, budget, None);
+    let report = step_with_limits_for(lua, scheduler, now, budget, None, Waking::All);
     super::signals::end_frame(lua);
     report
+}
+
+/// A frame's "resume delayed threads": `step`, but of the sleepers that are
+/// due only those of the task library wake (`task.wait`, `task.delay`). The
+/// legacy ones wait for the frame's `step_legacy_waits`.
+pub(crate) fn step_delayed(lua: &Lua, scheduler: &SchedulerRef, now: Instant, budget: Duration) -> StepReport {
+    let report = step_with_limits_for(lua, scheduler, now, budget, None, Waking::Task);
+    super::signals::end_frame(lua);
+    report
+}
+
+/// `step`, but no sleeper wakes: the work queued already runs, with what it
+/// defers (a frame's work that came before its PostSimulation event).
+pub(crate) fn step_queued(lua: &Lua, scheduler: &SchedulerRef, now: Instant, budget: Duration) -> StepReport {
+    let report = step_with_limits_for(lua, scheduler, now, budget, None, Waking::Nothing);
+    super::signals::end_frame(lua);
+    report
+}
+
+/// A frame's "legacy waiting script resumption": resume the threads that
+/// wait in the legacy `wait()`, `spawn()` and `delay()` and are due, as a
+/// resumption point of its own (what they defer runs before it ends). Other
+/// sleepers and the work already queued are left for their own step.
+pub(crate) fn step_legacy_waits(lua: &Lua, scheduler: &SchedulerRef, now: Instant, budget: Duration) -> StepReport {
+    let woken = {
+        let mut state = scheduler.borrow_mut();
+        state.settle_freed();
+        if state.next_wake_at.is_some_and(|earliest| earliest <= now) {
+            let (woken, next_wake) = take_due(&mut state.sleeping, now, |item| item.legacy);
+            state.next_wake_at = next_wake;
+            state.idle_deadline.reset();
+            woken
+        } else {
+            Vec::new()
+        }
+    };
+    if woken.is_empty() {
+        return StepReport { waiting: scheduler.borrow().waiting_count(), ..StepReport::default() };
+    }
+    step_phase(lua, scheduler, budget, || {
+        scheduler.borrow_mut().ready_sleepers(woken, now);
+        Ok(())
+    })
+    .unwrap_or_default()
 }
 
 fn step_specific_thread(
@@ -2654,7 +3022,7 @@ fn step_specific_thread(
     budget: Duration,
     thread: &Thread,
 ) -> StepReport {
-    step_with_limits_for(lua, scheduler, now, budget, Some(thread_key(thread)))
+    step_with_limits_for(lua, scheduler, now, budget, Some(thread_key(thread)), Waking::All)
 }
 
 /// Reinsert a preempted continuation ahead of tasks queued after it. VM
@@ -2678,17 +3046,21 @@ fn step_with_limits_for(
     now: Instant,
     budget: Duration,
     only_thread: Option<usize>,
+    waking: Waking,
 ) -> StepReport {
     let budget = budget.min(NONYIELDING_LIMIT);
     let mut report = StepReport::default();
     let mut resumed_keys = Vec::new();
+    if let Ok(mut state) = scheduler.try_borrow_mut() {
+        state.settle_freed();
+    }
 
     // A targeted resume (interactive job or immediate callback) deliberately
     // runs only one already-ready coroutine. Scanning and rebuilding the full
     // sleeper queue here cannot help that coroutine, and can dominate the
     // reserved slice when many unrelated tasks are waiting. The next ordinary
     // scheduler step performs the normal due-task wakeup in FIFO order.
-    if only_thread.is_none() {
+    if only_thread.is_none() && waking != Waking::Nothing {
         let should_wake = scheduler
             .borrow()
             .next_wake_at
@@ -2699,44 +3071,11 @@ fn step_with_limits_for(
             {
                 state.wake_scans = state.wake_scans.saturating_add(1);
             }
-            let mut ready_sleepers = Vec::new();
-            let mut next_wake: Option<Instant> = None;
-            let mut index = 0;
-            while index < state.sleeping.len() {
-                if state.sleeping[index].due.is_some_and(|due| due <= now) {
-                    ready_sleepers.push(state.sleeping.swap_remove(index));
-                } else {
-                    if let Some(due) = state.sleeping[index].due {
-                        next_wake = Some(next_wake.map_or(due, |cur| cur.min(due)));
-                    }
-                    index += 1;
-                }
-            }
+            let (woken, next_wake) =
+                take_due(&mut state.sleeping, now, |item| waking == Waking::All || !item.legacy);
             state.next_wake_at = next_wake;
             state.idle_deadline.reset();
-            ready_sleepers.sort_unstable_by_key(|item| (item.due, item.sequence));
-            for mut item in ready_sleepers {
-                if let Some(wake) = item.wake.take() {
-                    match wake {
-                        Wake::Wait { started } => {
-                            let elapsed = now.saturating_duration_since(started).as_secs_f64();
-                            let mut wake_args = MultiValue::new();
-                            wake_args.push_back(Value::Number(elapsed));
-                            item.args = wake_args;
-                        }
-                        Wake::Delay => {}
-                    }
-                }
-                state.set_diagnostic_state(thread_key(&item.thread), TaskStateKind::Ready);
-                // A sleeper becomes ready now, after tasks already in the queue:
-                // a timer's resumption, whoever queued the sleep.
-                item.sequence = state.next_sequence;
-                state.next_sequence = state.next_sequence.wrapping_add(1);
-                item.received = false;
-                item.stamp = None;
-                item.moves = 0;
-                state.ready.push_back(item);
-            }
+            state.ready_sleepers(woken, now);
         }
     }
 
@@ -2854,6 +3193,24 @@ fn step_with_limits_for(
         };
         let key = thread_key(&item.thread);
         cut_runs.retain(|cut| *cut != key);
+        if item.wait != 0 {
+            // The answer to one wait (`resume_wait`). A task that left that
+            // wait meanwhile (a script resumed it first) does not get it at
+            // whatever it yields in now.
+            let mut state = scheduler.borrow_mut();
+            if state.waits.get(&key) == Some(&item.wait) {
+                state.waits.remove(&key);
+            } else if item.thread.is_resumable() {
+                if state.tasks.get(&key).is_some_and(|task| task.parked) {
+                    state.set_diagnostic_state(key, TaskStateKind::Waiting);
+                }
+                continue;
+            }
+            // (A thread that died meanwhile is retired below like any other.)
+            // From here on the entry is the task's own: what queues it again
+            // (a sleep, a preemption) is no answer.
+            item.wait = 0;
+        }
         let disconnected = item.gate.take().is_some_and(|gate| !gate.get());
         let (policy, cpu_elapsed, uninterrupted, cancelled) = {
             let mut state = scheduler.borrow_mut();
@@ -2961,6 +3318,7 @@ fn step_with_limits_for(
         {
             let mut state = scheduler.borrow_mut();
             state.running.insert(key);
+            state.legacy_wait = None;
             // A run that starts now stands after everything queued so far.
             let stamp = match item.stamp {
                 Some(stamp) => stamp,
@@ -3219,6 +3577,7 @@ fn step_with_limits_for(
                 item.args = MultiValue::new();
                 item.due = Some(started + Duration::from_secs_f64(seconds));
                 item.wake = Some(Wake::Wait { started });
+                item.legacy = state.legacy_wait.take() == Some(key);
                 item.depth = 0;
                 item.sequence = state.next_sequence;
                 state.next_sequence = state.next_sequence.wrapping_add(1);
@@ -3277,6 +3636,10 @@ fn step_with_limits_for(
     report.waiting = state.waiting_count();
     report
 }
+
+#[cfg(test)]
+#[path = "scheduler_dead_thread_tests.rs"]
+mod dead_thread_tests;
 
 #[cfg(test)]
 mod queue_diagnostic_tests {
@@ -3354,6 +3717,49 @@ mod queue_diagnostic_tests {
         assert!(report.errors.is_empty(), "{:?}", report.errors);
         let order: String = lua.load("return table.concat(order, ' | ')").eval().unwrap();
         assert_eq!(order, "D1 | D2 | D1 inner | W1 | W2 | W1 defer | W2 defer");
+    }
+
+    #[test]
+    fn a_frame_wakes_legacy_sleepers_and_the_task_librarys_in_steps_of_their_own() {
+        let sleepers = "order = {}
+            delay(0, function() table.insert(order, 'legacy delay') end)
+            spawn(function() table.insert(order, 'legacy spawn') end)
+            coroutine.wrap(function() wait() table.insert(order, 'legacy wait') end)()
+            task.delay(0, function() table.insert(order, 'task delay') end)
+            task.spawn(function() task.wait() table.insert(order, 'task wait') end)";
+        let order = |lua: &Lua| lua.load("return table.concat(order, ',')").eval::<String>().unwrap();
+        let budget = Duration::from_millis(50);
+        // A plain step (no frame) wakes whatever is due, as before.
+        let lua = Lua::new();
+        let scheduler = Rc::new(RefCell::new(Scheduler::new()));
+        install(&lua, &scheduler).unwrap();
+        lua.load(sleepers).exec().unwrap();
+        let later = Instant::now() + Duration::from_millis(100);
+        let report = step(&lua, &scheduler, later, budget);
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(order(&lua), "task delay,task wait,legacy delay,legacy spawn,legacy wait");
+        // A frame takes them in two steps.
+        let lua = Lua::new();
+        let scheduler = Rc::new(RefCell::new(Scheduler::new()));
+        install(&lua, &scheduler).unwrap();
+        lua.load(sleepers).exec().unwrap();
+        let later = Instant::now() + Duration::from_millis(100);
+        let report = step_delayed(&lua, &scheduler, later, budget);
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(order(&lua), "task delay,task wait");
+        assert_eq!(report.sleeping, 3);
+        let report = step_legacy_waits(&lua, &scheduler, later, budget);
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(order(&lua), "task delay,task wait,legacy delay,legacy spawn,legacy wait");
+        assert_eq!(snapshot(&scheduler).sleeping, 0);
+        // A thread that slept in a legacy wait sleeps in the task library's next.
+        lua.load("order = {} task.spawn(function() wait() task.wait() table.insert(order, 'both') end)").exec().unwrap();
+        let later = later + Duration::from_millis(100);
+        assert_eq!(step_legacy_waits(&lua, &scheduler, later, budget).resumed, 1);
+        let later = later + Duration::from_millis(100);
+        assert_eq!(step_legacy_waits(&lua, &scheduler, later, budget).resumed, 0);
+        step_delayed(&lua, &scheduler, later, budget);
+        assert_eq!(order(&lua), "both");
     }
 
     #[test]
@@ -4086,6 +4492,18 @@ fn inherit_thread_globals(lua: &Lua, creator: &Thread, thread: &Thread) -> Resul
             }
             mlua::ffi::lua_settop(state, thread_slot - 2);
         })
+    }
+}
+
+/// The sleeper `task.delay` has just queued is one of the legacy `spawn()` or
+/// `delay()` (`Pending::legacy`).
+fn mark_legacy_sleeper(lua: &Lua) {
+    if let Some(scheduler) = lua.app_data_ref::<SchedulerRef>() {
+        if let Ok(mut state) = scheduler.try_borrow_mut() {
+            if let Some(item) = state.sleeping.last_mut() {
+                item.legacy = true;
+            }
+        }
     }
 }
 

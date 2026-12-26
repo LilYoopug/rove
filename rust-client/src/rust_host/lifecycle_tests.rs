@@ -340,6 +340,104 @@ fn client_scripts_have_scoped_user_constructors() {
 }
 
 #[test]
+fn engine_globals_read_through_a_native_index_and_any_missing_name_is_nil() {
+    let snapshot = json!({"nodes":[{"id":"root","class_name":"DataModel","name":"game","server_owned":true}]});
+    let (lua, _world) = session(&snapshot);
+    let engine: Table = lua.load("return getrenv()").eval().unwrap();
+    let index: Function = engine.metatable().unwrap().raw_get("__index").unwrap();
+    assert_eq!(index.info().what, "C");
+    // `game` comes from the live globals, where the DataModel may arrive late.
+    let game: Value = lua.globals().raw_get("game").unwrap();
+    assert!(matches!(game, Value::UserData(_)));
+    assert_eq!(engine.get::<Value>("game").unwrap(), game);
+    // Every other missing name is nil: a name that is not UTF-8 (it used to
+    // raise "string expected, got string"), an ordinary one, a non-string key.
+    assert_eq!(engine.get::<Value>(lua.create_string(b"\xff\xfe").unwrap()).unwrap(), Value::Nil);
+    assert_eq!(engine.get::<Value>("nothingHere").unwrap(), Value::Nil);
+    assert_eq!(engine.get::<Value>(1).unwrap(), Value::Nil);
+    // Executor globals stay out of the engine table.
+    assert_eq!(engine.get::<Value>("getgenv").unwrap(), Value::Nil);
+}
+
+#[test]
+fn a_game_scripts_imports_are_resolved_once_when_it_loads() {
+    let snapshot = json!({
+        "nodes": [
+            {"id":"root","class_name":"DataModel","name":"game","server_owned":true},
+            {"id":"imports","class_name":"ModuleScript","name":"Imports","parent":"root","server_owned":true}
+        ],
+        "script_sources": {"imports":{"source":r#"
+            return {
+                import = function() return ImportProbe.value end,
+                live = function() return shared.import_probe end,
+                own = function() return script end,
+                root = function() return game end,
+            }
+        "#}}
+    });
+    let (lua, world) = session(&snapshot);
+    lua.globals().set("imports_module", world::instance(&lua, &world, "imports").unwrap()).unwrap();
+    let task: Function = lua.load(r#"return function()
+        local engine = getrenv()
+        engine.ImportProbe = { value = "at load" }
+        shared.import_probe = "first"
+        local m = require(imports_module)
+        local seen = { m.import() }
+        -- As on Roblox, an import is a constant of the loaded script: a
+        -- global replaced afterwards is not read again...
+        engine.ImportProbe = { value = "replaced" }
+        table.insert(seen, m.import())
+        -- ...while game, workspace, script and shared (Roblox's mutable
+        -- globals) and everything reached through them are read each time.
+        table.insert(seen, m.live())
+        shared.import_probe = "second"
+        table.insert(seen, m.live())
+        table.insert(seen, tostring(m.own() == imports_module and m.root() == game))
+        -- getsenv hands the environment to the executor, which may put
+        -- anything in it: the script's globals are read from it again.
+        getsenv(imports_module)
+        table.insert(seen, m.import())
+        shared.import_seen = table.concat(seen, ",")
+    end"#).eval().unwrap();
+    scheduler::enqueue(&lua, task, MultiValue::new()).unwrap();
+    let errors = run_scheduler(&lua);
+    assert!(errors.is_empty(), "{errors:?}");
+    let seen: String = lua.load("return shared.import_seen").eval().unwrap();
+    assert_eq!(seen, "at load,at load,first,second,true,replaced");
+}
+
+#[test]
+fn bytecode_compiled_without_mutable_globals_keeps_chains_from_them_live() {
+    let snapshot = json!({"nodes":[{"id":"root","class_name":"DataModel","name":"game","server_owned":true}]});
+    let (lua, _world) = session(&snapshot);
+    let env = super::script_environment(&lua, Value::Nil).unwrap();
+    let engine: Table = lua.load("return getrenv()").eval().unwrap();
+    let probe = |text: &str| lua.load(format!("return {{ value = '{text}' }}")).eval::<Table>().unwrap();
+    engine.raw_set("ImportProbe", probe("at load")).unwrap();
+    let shared: Table = lua.globals().get("shared").unwrap();
+    shared.set("import_probe", "first").unwrap();
+    // Any Luau compiler without Roblox's list of mutable globals makes both
+    // chains imports (Rove's pinned player scripts are compiled this way).
+    let bytecode = mlua::chunk::Compiler::new()
+        .compile("return function() return ImportProbe.value, shared.import_probe, _G.import_probe end")
+        .unwrap();
+    let chunk = super::super::integrity::load_bytecode_in(&lua, "=probe", &[], &bytecode, Some(&env)).unwrap();
+    let read: Function = chunk.call(()).unwrap();
+    let first: (String, String, Value) = read.call(()).unwrap();
+    assert_eq!((first.0.as_str(), first.1.as_str(), &first.2), ("at load", "first", &Value::Nil));
+    engine.raw_set("ImportProbe", probe("replaced")).unwrap();
+    shared.set("import_probe", "second").unwrap();
+    engine.get::<Table>("_G").unwrap().set("import_probe", 3).unwrap();
+    let second: (String, String, i64) = read.call(()).unwrap();
+    assert_eq!((second.0.as_str(), second.1.as_str(), second.2), ("at load", "second", 3));
+    // The same bytecode loaded as executor code resolves nothing at load.
+    let loose = super::super::integrity::load_bytecode(&lua, "=probe", &[], &bytecode).unwrap();
+    loose.set_environment(env.clone()).unwrap();
+    let read: Function = loose.call(()).unwrap();
+    assert_eq!(read.call::<(String, String, i64)>(()).unwrap().0, "replaced");
+}
+
+#[test]
 fn engine_service_globals_follow_late_world_refreshes() {
     let snapshot = json!({
         "nodes":[
@@ -406,6 +504,123 @@ fn clone_source_lookup_follows_catalog_origin_without_exposing_protected_text() 
         .unwrap_err()
         .to_string()
         .contains("code_unavailable"));
+}
+
+#[test]
+fn a_module_copy_keeps_its_code_after_the_server_destroys_the_module_it_copies() {
+    // Steal An Egg: the server sends each late controller through PlayerGui,
+    // the client copies it into ReplicatedStorage and the server then destroys
+    // the one it sent. On Roblox the copy holds its own bytecode and loads.
+    let snapshot = json!({
+        "nodes": [
+            {"id":"root","class_name":"DataModel","name":"game","server_owned":true},
+            {"id":"controllers","class_name":"Folder","name":"Controllers","parent":"root","server_owned":true},
+            {"id":"transit","class_name":"Folder","name":"AssetStreamTransit","parent":"root","server_owned":true},
+            {"id":"sent","class_name":"ModuleScript","name":"LateController","parent":"transit","server_owned":true}
+        ],
+        "script_sources": {"sent":{"source":"return 'late controller'"}}
+    });
+    let (lua, world) = session(&snapshot);
+    // A session's world bindings make the world the VM's (Clone() records
+    // its copies there).
+    lua.set_app_data(world.clone());
+    lua.globals().set("sent", world::instance(&lua, &world, "sent").unwrap()).unwrap();
+    lua.globals().set("controllers", world::instance(&lua, &world, "controllers").unwrap()).unwrap();
+    let copy: Value = lua
+        .load("local copy = sent:Clone(); copy.Parent = controllers; local copy2 = copy:Clone(); copy2.Parent = controllers; shared.copy2 = copy2; return copy")
+        .eval()
+        .unwrap();
+    let copy_id = world::instance_id(&copy).unwrap();
+    assert!(!world.borrow().nodes[&copy_id].server_owned);
+    world.borrow_mut().apply_delta(&json!({
+        "version":1,"delta":true,"sequence":1,
+        "actions":[{"kind":"remove","sequence":1,"id":"sent"}],
+        "script_sources":{"$catalog_delta":true,"upsert":{},"remove":["sent"]}
+    }), None).unwrap();
+    assert!(world.borrow().script_catalog.get("sent").is_none());
+    assert_eq!(script_code(&lua, &world, copy.clone()).unwrap()["source"], "return 'late controller'");
+    // Once nothing holds the destroyed module, the world forgets it.
+    lua.globals().set("sent", Value::Nil).unwrap();
+    assert_eq!(world.borrow_mut().forget_destroyed(&["sent".to_owned()]), 1);
+    assert!(!world.borrow().nodes.contains_key("sent"));
+    assert_eq!(script_code(&lua, &world, copy.clone()).unwrap()["source"], "return 'late controller'");
+    lua.globals().set("copy", copy).unwrap();
+    let task: Function = lua
+        .load("return function() shared.got = require(copy); shared.got2 = require(shared.copy2) end")
+        .eval()
+        .unwrap();
+    scheduler::enqueue(&lua, task, MultiValue::new()).unwrap();
+    let errors = run_scheduler(&lua);
+    assert!(errors.is_empty(), "{errors:?}");
+    let got: (String, String) = lua.load("return shared.got, shared.got2").eval().unwrap();
+    assert_eq!(got, ("late controller".to_owned(), "late controller".to_owned()));
+    // The copies' code goes with them: forgetting a destroyed copy drops it.
+    lua.load("copy:Destroy()").exec().unwrap();
+    lua.globals().set("copy", Value::Nil).unwrap();
+    assert!(world.borrow().clone_code.contains_key(&copy_id));
+    assert_eq!(world.borrow_mut().forget_destroyed(&[copy_id.clone()]), 1);
+    assert!(!world.borrow().clone_code.contains_key(&copy_id));
+    assert_eq!(world.borrow().clone_code.len(), 1);
+}
+
+#[test]
+fn a_module_copy_keeps_the_received_bytecode_of_a_module_whose_catalog_entry_is_blocked() {
+    // Steal An Egg's TundraBossController.Fight: its catalog entry is blocked
+    // (an unrecognized signature envelope), so its only code is its received
+    // Source, which Clone() copies. The copy still runs it after the server
+    // destroys the module and the world forgets it; a protected module's
+    // received text still stays hidden.
+    let bytecode = mlua::chunk::Compiler::new().compile("return 'fight'").unwrap();
+    let hex: String = bytecode.iter().map(|byte| format!("{byte:02x}")).collect();
+    let snapshot = json!({
+        "nodes": [
+            {"id":"root","class_name":"DataModel","name":"game","server_owned":true},
+            {"id":"controllers","class_name":"Folder","name":"Controllers","parent":"root","server_owned":true},
+            {"id":"sent","class_name":"ModuleScript","name":"Fight","parent":"root","server_owned":true,
+             "properties":{"Source":{"$bytes_hex":hex}}},
+            {"id":"protected","class_name":"ModuleScript","name":"Protected","parent":"root","server_owned":true,
+             "properties":{"Source":"return 'server text must stay hidden'"}}
+        ],
+        "script_sources": {
+            "sent":{"reason":"unrecognized-signature-envelope"},
+            "protected":{"reason":"code_unavailable"}
+        }
+    });
+    let (lua, world) = session(&snapshot);
+    lua.set_app_data(world.clone());
+    for id in ["sent", "protected", "controllers"] {
+        lua.globals().set(id, world::instance(&lua, &world, id).unwrap()).unwrap();
+    }
+    let copy: Value = lua
+        .load("local copy = sent:Clone(); copy.Parent = controllers; shared.hidden = protected:Clone(); return copy")
+        .eval()
+        .unwrap();
+    let copy_id = world::instance_id(&copy).unwrap();
+    // Nothing catalogued to pin: the copy reads the module's received bytecode.
+    assert!(!world.borrow().clone_code.contains_key(&copy_id));
+    let has_bytecode = |item: Json| item["bytecode_hex"].as_str().is_some_and(|hex| !hex.is_empty());
+    assert!(has_bytecode(script_code(&lua, &world, copy.clone()).unwrap()));
+    world.borrow_mut().apply_delta(&json!({
+        "version":1,"delta":true,"sequence":2,
+        "actions":[{"kind":"remove","sequence":1,"id":"sent"},{"kind":"remove","sequence":2,"id":"protected"}],
+        "script_sources":{"$catalog_delta":true,"upsert":{},"remove":["sent","protected"]}
+    }), None).unwrap();
+    lua.globals().set("sent", Value::Nil).unwrap();
+    lua.globals().set("protected", Value::Nil).unwrap();
+    assert_eq!(world.borrow_mut().forget_destroyed(&["sent".to_owned(), "protected".to_owned()]), 2);
+    assert!(has_bytecode(script_code(&lua, &world, copy.clone()).unwrap()));
+    let hidden: Value = lua.load("return shared.hidden").eval().unwrap();
+    assert!(script_code(&lua, &world, hidden).unwrap_err().to_string().contains("code_unavailable"));
+    lua.globals().set("copy", copy).unwrap();
+    let task: Function = lua
+        .load("return function() shared.got = require(copy) end")
+        .eval()
+        .unwrap();
+    scheduler::enqueue(&lua, task, MultiValue::new()).unwrap();
+    let errors = run_scheduler(&lua);
+    assert!(errors.is_empty(), "{errors:?}");
+    let got: String = lua.load("return shared.got").eval().unwrap();
+    assert_eq!(got, "fight");
 }
 
 #[test]
@@ -1554,4 +1769,177 @@ fn scripts_ready_together_start_in_world_order() {
     let order: String = lua.load("return shared.order").eval()
         .unwrap_or_else(|_| panic!("{status} {errors:?}"));
     assert_eq!(order, "control,camera,session");
+}
+
+/// A VM like a client session's: engine bindings, the scheduler, and the
+/// memory cap (under which mlua's allocations are protected calls, the C
+/// calls a host function nests at the C-call limit in a real client).
+fn capped_session() -> (Lua, WorldRef, scheduler::SchedulerRef) {
+    let lua = Lua::new();
+    let world = Rc::new(RefCell::new(
+        World::from_snapshot(
+            &json!({"version":1,"sequence":1,"services":{"Workspace":"ws","RunService":"run"},"nodes":[
+                {"id":"game","class_name":"DataModel","name":"game","parent":null,"properties":{},"server_owned":true},
+                {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game","properties":{},"server_owned":true},
+                {"id":"run","class_name":"RunService","name":"RunService","parent":"game","properties":{},"server_owned":true}
+            ]}),
+            None,
+        )
+        .unwrap(),
+    ));
+    let sched = Rc::new(RefCell::new(scheduler::Scheduler::new()));
+    scheduler::install(&lua, &sched).unwrap();
+    crate::rust_host::install_bindings(&lua, &world).unwrap();
+    lua.set_memory_limit(1536 * 1024 * 1024).unwrap();
+    (lua, world, sched)
+}
+
+/// Runs `source` to completion as a scheduled task whose globals are `env`.
+fn run_in_environment(lua: &Lua, sched: &scheduler::SchedulerRef, env: Table, name: &str, source: &str) {
+    let f = lua
+        .load(format!("{source}\n__done = true"))
+        .set_name(name)
+        .set_environment(env.clone())
+        .into_function()
+        .unwrap();
+    scheduler::enqueue_with_policy(lua, f, MultiValue::new(), scheduler::TaskPolicy::default()).unwrap();
+    let started = std::time::Instant::now();
+    while !env.raw_get::<bool>("__done").unwrap_or(false) {
+        assert!(started.elapsed() < std::time::Duration::from_secs(120), "task did not finish");
+        let report = scheduler::step(lua, sched, std::time::Instant::now(), std::time::Duration::from_millis(50));
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+    }
+}
+
+// Luraph's own check, as Steal An Egg's ReplicatedFirst scripts and the
+// sam-obfuscated sample run it: after getfenv(), nested coroutine.wrap calls
+// counted up to the C-call limit, with game:GetService on the last levels.
+// Checked on a Roblox server: 200 levels, each adding its position to the
+// message. A count that comes out different sends the protected script into
+// an endless loop ("Script timeout: exhausted allowed execution time").
+const LURAPH_WRAP_COUNT: &str = r#"
+    getfenv()
+    for round = 1, 3 do
+        local count = 0
+        local function o()
+            count += 1
+            if count > 195 then game:GetService("RunService") end
+            coroutine.wrap(o)()
+        end
+        local ok, message = pcall(o)
+        local positions = 0
+        for _ in string.gmatch(message, ":%d+: ") do positions += 1 end
+        assert(not ok and count == 200 and positions == 200, `round {round}: {count} {positions} {string.sub(message, -70)}`)
+        assert(string.sub(message, -18) == ": C stack overflow", string.sub(message, -70))
+    end
+"#;
+
+// In a game script's environment `game` came from the engine table's native
+// __index: one C call, which raised "C stack overflow" at count 199.
+#[test]
+fn a_game_script_counts_200_nested_wraps_with_get_service_at_the_limit() {
+    let (lua, _world, sched) = capped_session();
+    let env = script_environment(&lua, Value::Nil).unwrap();
+    run_in_environment(&lua, &sched, env, "=ReplicatedFirst.LocalScript", LURAPH_WRAP_COUNT);
+}
+
+// An executor script reads every global through its environment's native
+// __index, where a real executor's globals are plain table entries.
+#[test]
+fn an_executor_script_counts_200_nested_wraps_with_get_service_at_the_limit() {
+    let (lua, _world, sched) = capped_session();
+    let env = crate::rust_host::source_helpers::executor_job_environment(&lua).unwrap();
+    run_in_environment(&lua, &sched, env, "=LocalScript", LURAPH_WRAP_COUNT);
+}
+
+// Roblox's `game` and `workspace` are plain entries of the table a game
+// script's globals come from: reading them calls no metamethod.
+#[test]
+fn game_and_workspace_are_plain_entries_of_a_game_scripts_globals() {
+    let (lua, _world, _sched) = capped_session();
+    let _env = script_environment(&lua, Value::Nil).unwrap();
+    let plain: bool = lua
+        .load(
+            r#"
+            local engine = getrenv()
+            return rawget(engine, "game") == game and rawget(engine, "workspace") == workspace
+                and rawget(engine, "workspace"):IsA("Workspace")
+        "#,
+        )
+        .eval()
+        .unwrap();
+    assert!(plain);
+}
+
+// getgenv() writes through to the VM's own globals, where the engine table
+// finds `game` and `workspace`. On Roblox an executor's getgenv().game = x
+// changes the executor's environment only: a game script whose environment
+// is made afterwards still reads the DataModel and the Workspace, and so do
+// the ones made before (the engine table is shared), also after the executor
+// has put the real ones back.
+#[test]
+fn an_executor_write_to_getgenv_game_does_not_reach_game_scripts() {
+    let (lua, _world, _sched) = capped_session();
+    let before = script_environment(&lua, Value::Nil).unwrap();
+    lua.load(r#"getgenv().__real = {game, workspace} getgenv().game = "FAKE" getgenv().workspace = {}"#).exec().unwrap();
+    let after = script_environment(&lua, Value::Nil).unwrap();
+    let read = lua
+        .load(r#"local env = ... return typeof(env.game) .. " " .. typeof(env.workspace) .. " " .. tostring(env.game and env.game.ClassName)"#)
+        .into_function()
+        .unwrap();
+    for env in [&before, &after] {
+        assert_eq!(read.call::<String>(env.clone()).unwrap(), "Instance Instance DataModel");
+    }
+    // The executor itself reads what it wrote.
+    let own: String = lua.load(r#"return typeof(getgenv().game) .. " " .. typeof(getgenv().workspace)"#).eval().unwrap();
+    assert_eq!(own, "string table");
+    lua.load(r#"getgenv().game, getgenv().workspace = getgenv().__real[1], getgenv().__real[2]"#).exec().unwrap();
+    let later = script_environment(&lua, Value::Nil).unwrap();
+    assert_eq!(read.call::<String>(later).unwrap(), "Instance Instance DataModel");
+}
+
+// Checked on a Roblox server (edge.lua, 4 Dec): at the C-call limit a global
+// read, GetService and Instance.new still run; a metamethod the script wrote
+// itself costs the level and fails there. A global the engine table answers
+// from its native __index (an undefined name, `script` of a nil-parented
+// script) is a plain table read on Roblox.
+#[test]
+fn a_game_scripts_global_reads_cost_no_c_call_depth_at_the_limit() {
+    let (lua, _world, sched) = capped_session();
+    let env = script_environment(&lua, Value::Nil).unwrap();
+    run_in_environment(
+        &lua,
+        &sched,
+        env,
+        "=ReplicatedFirst.LocalScript",
+        r#"
+        getfenv()
+        local function at(n, f)
+            for _ = 1, n do f = coroutine.wrap(f) end
+            return pcall(f)
+        end
+        local free = {
+            Undefined = function() return undefined_global_zz == nil end,
+            Script = function() return script == nil end,
+            Game = function() return game ~= nil end,
+            Workspace = function() return workspace ~= nil end,
+            GetService = function() return game:GetService("RunService") ~= nil end,
+            InstanceNew = function() return Instance.new("Folder") ~= nil end,
+            TaskSpawn = function() local ran = false task.spawn(function() ran = true end) return ran end,
+        }
+        for name, f in free do
+            for _, n in {150, 195, 196, 197, 198} do
+                local ok, result = at(n, f)
+                assert(ok and result == true, `{name} at {n}: {result}`)
+            end
+        end
+        -- Globals answered by a Luau __index the script set itself: counted.
+        local own = setmetatable({}, {__index = function() return 1 end})
+        local read = setfenv(function() return own_global_zz end, own)
+        assert(at(196, read))
+        local ok, e = at(197, read)
+        assert(not ok and string.find(e, "C stack overflow", 1, true), tostring(e))
+        assert(at(198, read))
+    "#,
+    );
 }

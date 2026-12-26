@@ -20,6 +20,7 @@ mod loggers;
 pub(crate) mod attribute_events;
 mod audio_attenuation;
 mod authored_budget;
+mod binary_model;
 pub mod bindables;
 mod custom_events;
 mod callback_members;
@@ -30,12 +31,14 @@ pub mod capture_host;
 pub mod rating_host;
 pub mod client_data;
 pub mod cframe;
+mod fast_paths;
 pub(crate) mod client_0751;
 pub(crate) mod client_replication;
 pub mod closures;
 pub(crate) mod collection_events;
 mod color3_ctors;
 mod compat_members;
+mod core_gui_objects;
 mod core_scripts;
 pub(crate) mod ctor_args;
 pub(crate) mod curves;
@@ -58,12 +61,23 @@ mod engine_methods;
 pub mod idle;
 pub mod input;
 pub mod input_actions;
+/// Mouse input at screen points: GUI hit testing and the real client's event order (features wave A).
+pub mod input_screen;
 pub mod instance_cache;
 pub mod instance_helpers;
 pub mod integrity;
 pub mod interactions;
 pub(crate) mod joint_graph;
 pub mod lifecycle;
+/// Native requests of the app's live control (`live_<group>_<verb>`, features wave A).
+pub mod live;
+pub mod live_chat;
+pub mod live_input;
+pub mod live_world;
+#[cfg(test)]
+mod live_input_tests;
+#[cfg(test)]
+mod live_world_tests;
 mod material_history;
 mod material_service;
 mod method_security;
@@ -325,6 +339,8 @@ mod errors_tests;
 #[cfg(test)]
 mod executor_members_tests;
 #[cfg(test)]
+mod host_helper_closures_tests;
+#[cfg(test)]
 mod host_io_tests;
 #[cfg(test)]
 mod host_tests;
@@ -339,6 +355,10 @@ mod numeric_tests;
 mod pathfinding_tests;
 #[cfg(test)]
 mod preemption_depth_tests;
+#[cfg(test)]
+mod host_call_preemption_tests;
+#[cfg(test)]
+mod native_stack_tests;
 #[cfg(test)]
 mod services_tests;
 #[cfg(test)]
@@ -390,6 +410,10 @@ mod event_pins_session_tests;
 #[cfg(test)]
 mod event_pins_tag_tests;
 #[cfg(test)]
+mod native_fast_paths_tests;
+#[cfg(test)]
+mod metatable_swap_tests;
+#[cfg(test)]
 mod script_run_tests;
 #[cfg(test)]
 #[path = "size_probe_tests.rs"]
@@ -402,6 +426,8 @@ mod wrapper_compaction_tests;
 mod derived_reads_tests;
 #[cfg(test)]
 mod received_values_tests;
+#[cfg(test)]
+mod lightweight_assets_tests;
 #[cfg(test)]
 mod physics_props_tests;
 #[cfg(test)]

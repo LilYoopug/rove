@@ -421,6 +421,62 @@ fn executor_closures_are_marked_while_engine_globals_stay_unmarked_and_isolated(
 }
 
 #[test]
+fn saveinstance_internal_helpers_and_the_getgenv_iterator_are_executor_closures() {
+    let lua = Lua::new();
+    let world = Rc::new(RefCell::new(
+        World::from_snapshot(&json!({"version":1,"sequence":0,"nodes": []}), None).unwrap(),
+    ));
+    super::super::integrity::install(&lua).unwrap();
+    super::super::scheduler::install(
+        &lua,
+        &Rc::new(RefCell::new(super::super::scheduler::Scheduler::new())),
+    )
+    .unwrap();
+    super::super::closures::install(&lua).unwrap();
+    super::super::world::install(&lua, &world).unwrap();
+    install(&lua, &world).unwrap();
+    super::super::lifecycle::install(&lua, &world).unwrap();
+
+    let ok: bool = lua
+        .load(
+            r#"
+        local iter = getmetatable(getgenv()).__iter
+        assert(type(iter) == "function" and isexecutorclosure(iter), "getgenv().__iter is not marked")
+        assert(isexecutorclosure(getrenv), "getrenv is not marked")
+
+        -- Everything saveinstance and synsaveinstance keep alive is Rove's own:
+        -- the loader's Luau helpers and the host functions they call (bundled
+        -- source, helper texts, cache read and write). All of it is marked, so
+        -- filtergc("function") does not hand it out as game functions.
+        local seen, natives = {}, 0
+        local function walk(fn)
+            if seen[fn] then return end
+            seen[fn] = true
+            assert(isexecutorclosure(fn), "unmarked saveinstance helper: " .. tostring(debug.info(fn, "n")))
+            if iscclosure(fn) then
+                natives += 1
+                return
+            end
+            for _, upvalue in pairs(debug.getupvalues(fn)) do
+                if type(upvalue) == "function" then walk(upvalue) end
+            end
+        end
+        walk(synsaveinstance)
+        walk(saveinstance)
+        -- source_text, helper_texts, cache_read, cache_write and the native writer's two.
+        assert(natives >= 6, "expected the host helpers behind saveinstance, found " .. natives)
+        for _, candidate in ipairs(filtergc("function")) do
+            assert(not seen[candidate] and candidate ~= iter, "filtergc lists a saveinstance helper")
+        end
+        return true
+    "#,
+        )
+        .eval()
+        .unwrap();
+    assert!(ok);
+}
+
+#[test]
 fn fflags_strip_prefixes_enforce_512_cap_and_messagebox_records_headless_notice() {
     let (lua, _) = test_lua();
     let ok: bool = lua
@@ -1077,4 +1133,814 @@ fn saveinstance_too_big_with_shared_strings_is_saved_without_them() {
     assert!(error.contains("saveinstance XML output exceeds 96 MiB limit"), "{error}");
     rbx_xml::set_xml_limit(rbx_xml::MAX_XML_BYTES);
     super::super::host_io_bindings::close(&lua);
+}
+
+// Scripts ship their interfaces as Roblox models and load them with
+// game:GetObjects("rbxassetid://N") (Rayfield does). Roblox delivers a model
+// in its binary format.
+#[test]
+fn getobjects_downloads_a_roblox_asset_and_reads_the_binary_model_format() {
+    use crate::animation_assets::{AnimationBackend, AssetError};
+    use ::rbx_dom_weak::{
+        types::{Color3, UDim, UDim2},
+        InstanceBuilder, WeakDom,
+    };
+    use std::sync::Arc;
+
+    let dom = WeakDom::new(
+        InstanceBuilder::new("Folder").with_child(
+            InstanceBuilder::new("ScreenGui")
+                .with_name("Interface")
+                .with_property("ResetOnSpawn", false)
+                .with_child(
+                    InstanceBuilder::new("Frame")
+                        .with_name("Main")
+                        .with_property("Size", UDim2::new(UDim::new(0.0, 500), UDim::new(0.0, 475)))
+                        .with_property("BackgroundColor3", Color3::new(0.25, 0.5, 0.75))
+                        .with_property("Visible", false)
+                        .with_child(
+                            InstanceBuilder::new("TextLabel")
+                                .with_name("Title")
+                                .with_property("Text", "Rayfield")
+                                .with_property("TextSize", 14.0f32),
+                        )
+                        .with_child(
+                            InstanceBuilder::new("UICorner")
+                                .with_property("CornerRadius", UDim::new(0.0, 9)),
+                        ),
+                ),
+        ),
+    );
+    let mut model = Vec::new();
+    ::rbx_binary::to_writer(&mut model, &dom, dom.root().children()).unwrap();
+    assert!(model.starts_with(b"<roblox!"));
+
+    // An older version of the model, as an earlier download left it in the
+    // asset cache. The owner has published the model again since (Rayfield
+    // does, under the same id), and GetObjects must load what Roblox delivers now.
+    let cached_dom = WeakDom::new(
+        InstanceBuilder::new("Folder").with_child(InstanceBuilder::new("ScreenGui").with_name("OlderBuild")),
+    );
+    let mut cached = Vec::new();
+    ::rbx_binary::to_writer(&mut cached, &cached_dom, cached_dom.root().children()).unwrap();
+
+    struct Delivery {
+        cached: Vec<u8>,
+        current: Vec<u8>,
+    }
+    impl AnimationBackend for Delivery {
+        fn load(&self, _: &str) -> Result<serde_json::Value, AssetError> {
+            Err(AssetError::LocalUnavailable)
+        }
+        fn content_bytes(&self, reference: &str) -> Result<Vec<u8>, AssetError> {
+            if reference == "rbxassetid://10804731440" {
+                Ok(self.cached.clone())
+            } else {
+                Err(AssetError::LocalUnavailable)
+            }
+        }
+        fn current_content_bytes(&self, reference: &str) -> Result<Vec<u8>, AssetError> {
+            if reference == "rbxassetid://10804731440" {
+                Ok(self.current.clone())
+            } else {
+                Err(AssetError::LocalUnavailable)
+            }
+        }
+    }
+
+    let lua = Lua::new();
+    let world = Rc::new(RefCell::new(
+        World::from_snapshot(
+            &json!({
+                "version": 1,
+                "sequence": 1,
+                "services": { "Workspace": "ws" },
+                "nodes": [
+                    { "id": "game", "class_name": "DataModel", "name": "Game", "parent": null, "properties": {} },
+                    { "id": "ws", "class_name": "Workspace", "name": "Workspace", "parent": "game", "properties": {} }
+                ]
+            }),
+            None,
+        )
+        .unwrap(),
+    ));
+    let scheduler = Rc::new(RefCell::new(super::super::scheduler::Scheduler::new()));
+    super::super::scheduler::install(&lua, &scheduler).unwrap();
+    super::super::install_bindings(&lua, &world).unwrap();
+    lua.globals().set("model_bytes", lua.create_string(&model).unwrap()).unwrap();
+
+    // Without a delivery service the asset cannot be fetched, and the call says so.
+    let error = lua
+        .load(r#"return tostring(select(2, pcall(game.GetObjects, game, "rbxassetid://10804731440")))"#)
+        .eval::<String>()
+        .unwrap();
+    assert!(error.contains("rbxassetid://10804731440") && error.contains("downloaded"), "{error}");
+
+    lua.set_app_data(Arc::new(Delivery { cached, current: model }) as Arc<dyn AnimationBackend>);
+    lua.load(
+        r#"
+        local function check(objects)
+            assert(type(objects) == "table" and #objects == 1, "one root object")
+            local gui = objects[1]
+            assert(gui.ClassName == "ScreenGui" and gui.Name == "Interface" and gui.Parent == nil)
+            assert(gui.ResetOnSpawn == false)
+            local main = gui.Main
+            assert(main.ClassName == "Frame" and main.Visible == false)
+            assert(main.Size == UDim2.new(0, 500, 0, 475), tostring(main.Size))
+            local color = main.BackgroundColor3
+            assert(math.abs(color.R - 0.25) < 1e-6 and math.abs(color.G - 0.5) < 1e-6 and math.abs(color.B - 0.75) < 1e-6, tostring(color))
+            assert(main.Title.Text == "Rayfield" and main.Title.TextSize == 14)
+            assert(main.UICorner.CornerRadius == UDim.new(0, 9), tostring(main.UICorner.CornerRadius))
+            return gui
+        end
+
+        -- Called where it cannot yield, it waits for the download.
+        local first = check(game:GetObjects("rbxassetid://10804731440"))
+        local second = check(GetObjects("https://www.roblox.com/asset/?id=10804731440"))
+        assert(first ~= second, "each call builds new objects")
+
+        -- In a script's thread it yields until the download has finished.
+        yielded_done = false
+        task.spawn(function()
+            check(game:GetObjects("rbxassetid://10804731440"))
+            yielded_done = true
+        end)
+        -- It has not blocked this VM for the download: the thread is waiting.
+        assert(yielded_done == false, "a script's thread yields while the model downloads")
+
+        -- A binary model file in the workspace loads the same way.
+        writefile("models/interface.rbxm", model_bytes)
+        check(GetObjects("models/interface.rbxm"))
+        check(game:GetObjects(getcustomasset("models/interface.rbxm")))
+
+        -- An asset Roblox does not deliver is an error, not an empty list.
+        local ok, message = pcall(game.GetObjects, game, "rbxassetid://5")
+        assert(not ok and string.find(tostring(message), "rbxassetid://5 could not be downloaded", 1, true), tostring(message))
+        assert(not pcall(game.GetObjects, workspace, "rbxassetid://10804731440"))
+        assert(isexecutorclosure(GetObjects) and isexecutorclosure(game.GetObjects))
+        assert(debug.info(game.GetObjects, "s") == "[C]" and debug.info(GetObjects, "n") == "GetObjects")
+    "#,
+    )
+    .exec()
+    .unwrap();
+    let done = |lua: &Lua| lua.globals().get::<bool>("yielded_done").unwrap();
+    for i in 0..500u64 {
+        if done(&lua) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+        let report = super::super::scheduler::step(
+            &lua,
+            &scheduler,
+            Instant::now() + Duration::from_millis(i * 20),
+            Duration::from_millis(100),
+        );
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+    }
+    assert!(done(&lua), "the yielding call never finished");
+    super::super::host_io_bindings::close(&lua);
+}
+
+// A binary model file states its own sizes, and a script can hand GetObjects
+// any bytes through writefile. A file that is cut short, or that asks for
+// billions of instances, is an error the script can catch; the reader must
+// not be left to reserve memory for it or to assert on it.
+#[test]
+fn getobjects_refuses_a_damaged_binary_model_file() {
+    use ::rbx_dom_weak::{InstanceBuilder, WeakDom};
+
+    let dom = WeakDom::new(
+        InstanceBuilder::new("Folder").with_child(
+            InstanceBuilder::new("ScreenGui")
+                .with_name("Interface")
+                .with_child(InstanceBuilder::new("Frame").with_name("Main").with_property("Visible", false)),
+        ),
+    );
+    let mut model = Vec::new();
+    ::rbx_binary::to_writer(&mut model, &dom, dom.root().children()).unwrap();
+    assert!(model.starts_with(b"<roblox!") && model.len() > 64);
+
+    let lua = Lua::new();
+    let world = Rc::new(RefCell::new(
+        World::from_snapshot(
+            &json!({
+                "version": 1,
+                "sequence": 1,
+                "services": { "Workspace": "ws" },
+                "nodes": [
+                    { "id": "game", "class_name": "DataModel", "name": "Game", "parent": null, "properties": {} },
+                    { "id": "ws", "class_name": "Workspace", "name": "Workspace", "parent": "game", "properties": {} }
+                ]
+            }),
+            None,
+        )
+        .unwrap(),
+    ));
+    let scheduler = Rc::new(RefCell::new(super::super::scheduler::Scheduler::new()));
+    super::super::scheduler::install(&lua, &scheduler).unwrap();
+    super::super::install_bindings(&lua, &world).unwrap();
+    let load: Function = lua
+        .load(
+            r#"
+            return function(bytes)
+                writefile("models/file.rbxm", bytes)
+                local ok, result = pcall(GetObjects, "models/file.rbxm")
+                if ok then
+                    return "loaded " .. #result .. " " .. result[1].Name
+                end
+                return tostring(result)
+            end
+        "#,
+        )
+        .eval()
+        .unwrap();
+    let outcome = |bytes: &[u8]| load.call::<String>(lua.create_string(bytes).unwrap()).unwrap();
+
+    assert_eq!(outcome(&model), "loaded 1 Interface");
+
+    // Cut short anywhere, the file is refused.
+    for cut in 8..model.len() {
+        let message = outcome(&model[..cut]);
+        assert!(message.contains("GetObjects: the model file does not parse"), "cut at {cut}: {message}");
+    }
+
+    // A header that asks the reader to reserve room for billions of instances
+    // (bytes 20..24), or of classes (bytes 16..20).
+    for field in [16, 20] {
+        let mut claims = model.clone();
+        claims[field..field + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        let message = outcome(&claims);
+        assert!(message.contains("more than 50000 instances"), "{message}");
+    }
+
+    // The first chunk (its header is at byte 32: name, compressed length,
+    // length) states a length the file does not hold, or one its data does
+    // not unpack to.
+    let mut huge = model.clone();
+    huge[40..44].copy_from_slice(&u32::MAX.to_le_bytes());
+    let message = outcome(&huge);
+    assert!(message.contains("GetObjects: the model file"), "{message}");
+    let mut longer = model.clone();
+    let stated = u32::from_le_bytes(model[40..44].try_into().unwrap());
+    longer[40..44].copy_from_slice(&(stated + 1).to_le_bytes());
+    let message = outcome(&longer);
+    assert!(message.contains("GetObjects: the model file does not parse"), "{message}");
+    let mut tiny = model.clone();
+    tiny[36..40].copy_from_slice(&2u32.to_le_bytes());
+    let message = outcome(&tiny);
+    assert!(message.contains("GetObjects: the model file does not parse"), "{message}");
+
+    // The file itself still loads after all of that.
+    assert_eq!(outcome(&model), "loaded 1 Interface");
+    super::super::host_io_bindings::close(&lua);
+}
+
+// ---------------------------------------------------------------------------
+// Binary model files, checked before the reader sees them (`binary_model`).
+// ---------------------------------------------------------------------------
+
+/// Two models byte for byte as Roblox served them (tests/fixtures/models).
+const REAL_MODELS: [(&str, &[u8]); 2] = [
+    (
+        "loaded 1 KeyframeSequence Test 10",
+        include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../tests/fixtures/models/roblox-animation-182393478.rbxm")),
+    ),
+    (
+        "loaded 1 KeyframeSequence tool 12",
+        include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../tests/fixtures/models/roblox-animation-507768375.rbxm")),
+    ),
+];
+
+fn model_limits() -> super::super::binary_model::Limits {
+    super::super::binary_model::Limits {
+        nodes: rbx_xml::MAX_XML_NODES,
+        bytes: rbx_xml::MAX_XML_BYTES,
+        values: MAX_MODEL_VALUES,
+        depth: rbx_xml::MAX_XML_DEPTH,
+    }
+}
+
+/// How often the binary model reader panicked on this test's thread.
+fn model_reader_panics() -> usize {
+    MODEL_READER_PANICS.with(|panics| panics.get())
+}
+
+/// A VM with GetObjects, and a function that writes the bytes it is given to
+/// a model file and answers what GetObjects made of it: "loaded", the number
+/// of roots, then the first root's class, name and number of descendants, or
+/// the error a script would catch.
+fn model_loading_vm() -> (Lua, WorldRef, super::super::scheduler::SchedulerRef, Function) {
+    let lua = Lua::new();
+    let world = Rc::new(RefCell::new(
+        World::from_snapshot(
+            &json!({
+                "version": 1,
+                "sequence": 1,
+                "services": { "Workspace": "ws" },
+                "nodes": [
+                    { "id": "game", "class_name": "DataModel", "name": "Game", "parent": null, "properties": {} },
+                    { "id": "ws", "class_name": "Workspace", "name": "Workspace", "parent": "game", "properties": {} }
+                ]
+            }),
+            None,
+        )
+        .unwrap(),
+    ));
+    let scheduler = Rc::new(RefCell::new(super::super::scheduler::Scheduler::new()));
+    super::super::scheduler::install(&lua, &scheduler).unwrap();
+    super::super::install_bindings(&lua, &world).unwrap();
+    let load: Function = lua
+        .load(
+            r#"
+            return function(bytes)
+                writefile("models/file.rbxm", bytes)
+                local ok, result = pcall(GetObjects, "models/file.rbxm")
+                if not ok then
+                    return tostring(result)
+                end
+                local first = result[1]
+                local text = "loaded " .. #result
+                if first then
+                    text ..= " " .. first.ClassName .. " " .. first.Name .. " " .. #first:GetDescendants()
+                end
+                for _, object in result do
+                    object:Destroy()
+                end
+                return text
+            end
+        "#,
+        )
+        .eval()
+        .unwrap();
+    (lua, world, scheduler, load)
+}
+
+// What a model file is made of, for building ones that are wrong in one way.
+mod model_parts {
+    pub fn file(classes: u32, instances: u32, chunks: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = b"<roblox!\x89\xff\x0d\x0a\x1a\x0a\x00\x00".to_vec();
+        out.extend_from_slice(&classes.to_le_bytes());
+        out.extend_from_slice(&instances.to_le_bytes());
+        out.extend_from_slice(&[0; 8]);
+        for chunk in chunks {
+            out.extend_from_slice(chunk);
+        }
+        out.extend_from_slice(&chunk(b"END\0", b"</roblox>"));
+        out
+    }
+
+    /// A chunk that is not compressed.
+    pub fn chunk(name: &[u8; 4], data: &[u8]) -> Vec<u8> {
+        stored(name, 0, data.len() as u32, 0, data)
+    }
+
+    /// A chunk with every word of its header as given.
+    pub fn stored(name: &[u8; 4], packed: u32, length: u32, reserved: u32, data: &[u8]) -> Vec<u8> {
+        let mut out = name.to_vec();
+        for word in [packed, length, reserved] {
+            out.extend_from_slice(&word.to_le_bytes());
+        }
+        out.extend_from_slice(data);
+        out
+    }
+
+    pub fn word(value: u32) -> Vec<u8> {
+        value.to_le_bytes().to_vec()
+    }
+
+    /// A string: its length, then its bytes.
+    pub fn text(bytes: &[u8]) -> Vec<u8> {
+        [&word(bytes.len() as u32)[..], bytes].concat()
+    }
+
+    /// 32-bit numbers as a chunk stores them: sign in the lowest bit, then the
+    /// first byte of each, the second of each, and so on.
+    pub fn interleaved(values: &[i32]) -> Vec<u8> {
+        let stored: Vec<[u8; 4]> = values.iter().map(|value| ((value << 1) ^ (value >> 31)).to_be_bytes()).collect();
+        (0..4).flat_map(|byte| stored.iter().map(move |value| value[byte])).collect()
+    }
+
+    /// Referents, each stored as the difference from the one before.
+    pub fn referents(ids: &[i32]) -> Vec<u8> {
+        let mut last = 0;
+        let steps: Vec<i32> = ids
+            .iter()
+            .map(|id| {
+                let step = id.wrapping_sub(last);
+                last = *id;
+                step
+            })
+            .collect();
+        interleaved(&steps)
+    }
+
+    /// The instances of one class, stating `count` of them.
+    pub fn inst_stating(number: u32, class: &str, count: u32, ids: &[i32]) -> Vec<u8> {
+        chunk(b"INST", &[&word(number)[..], &text(class.as_bytes()), &[0], &word(count), &referents(ids)].concat())
+    }
+
+    pub fn inst(number: u32, class: &str, ids: &[i32]) -> Vec<u8> {
+        inst_stating(number, class, ids.len() as u32, ids)
+    }
+
+    /// One property of a class: its name, the type of its values, the values.
+    pub fn prop(number: u32, name: &str, kind: u8, values: &[u8]) -> Vec<u8> {
+        chunk(b"PROP", &[&word(number)[..], &text(name.as_bytes()), &[kind], values].concat())
+    }
+
+    /// Parent links (child, parent), stating `count` of them. -1 is the root.
+    pub fn prnt_stating(count: u32, links: &[(i32, i32)]) -> Vec<u8> {
+        let children: Vec<i32> = links.iter().map(|link| link.0).collect();
+        let parents: Vec<i32> = links.iter().map(|link| link.1).collect();
+        chunk(b"PRNT", &[&[0][..], &word(count), &referents(&children), &referents(&parents)].concat())
+    }
+
+    pub fn prnt(links: &[(i32, i32)]) -> Vec<u8> {
+        prnt_stating(links.len() as u32, links)
+    }
+}
+
+#[test]
+fn getobjects_reads_model_files_as_roblox_delivers_them() {
+    let (lua, _world, _scheduler, load) = model_loading_vm();
+    for (expected, model) in REAL_MODELS {
+        let loaded: String = load.call(lua.create_string(model).unwrap()).unwrap();
+        assert_eq!(loaded, expected);
+        // What the reader is given is the same model with every chunk
+        // unpacked: it reads to the same XML as the file Roblox served.
+        let unpacked = super::super::binary_model::unpacked(model, &model_limits()).unwrap();
+        assert!(unpacked.len() > model.len());
+        assert_eq!(binary_model_xml(&unpacked).unwrap(), binary_model_xml(model).unwrap());
+    }
+    assert_eq!(model_reader_panics(), 0);
+    super::super::host_io_bindings::close(&lua);
+}
+
+/// Every copy of `model` cut short, and every copy with one bit changed
+/// (every `step`th bit), through the check, the reader and the conversion.
+/// Each is either read or refused with an error; the answer is (read, refused).
+fn damaged_copies(model: &[u8], step: usize) -> (usize, usize) {
+    let (mut read, mut refused) = (0, 0);
+    let mut attempt = |what: &str, at: usize, bytes: &[u8]| match model_xml(bytes) {
+        Ok(_) => read += 1,
+        Err(error) => {
+            let message = error.to_string();
+            assert!(message.contains("GetObjects: the model file"), "{what} {at}: {message}");
+            refused += 1;
+        }
+    };
+    for cut in 8..model.len() {
+        attempt("cut at byte", cut, &model[..cut]);
+    }
+    let mut changed = model.to_vec();
+    for bit in (64..model.len() * 8).step_by(step) {
+        changed[bit / 8] ^= 1 << (bit % 8);
+        attempt("changed bit", bit, &changed);
+        changed[bit / 8] ^= 1 << (bit % 8);
+    }
+    (read, refused)
+}
+
+// A script can hand GetObjects any bytes: a real model cut short anywhere, or
+// with one bit changed, is read or refused with an error the script can
+// catch. The reader never panics on it, whether the damage is in the file as
+// Roblox packed it or in the chunks themselves.
+//
+// This changes a few thousand bits, spread over every part of both files. The
+// test after it changes every bit: 101,836 damaged copies on 25 Dec 2026,
+// each read or refused, none of which made the reader panic.
+#[test]
+fn a_real_model_file_cut_short_or_changed_by_one_bit_never_stops_the_reader() {
+    let (lua, _world, _scheduler, load) = model_loading_vm();
+    // Every how-manieth bit changes, in the file as served and unpacked.
+    for ((expected, model), (packed_step, unpacked_step)) in REAL_MODELS.into_iter().zip([(5, 3), (29, 29)]) {
+        let unpacked = super::super::binary_model::unpacked(model, &model_limits()).unwrap();
+        for (form, step) in [(model, packed_step), (&unpacked[..], unpacked_step)] {
+            let (read, refused) = damaged_copies(form, step);
+            // Cut short, a file is never read: the END chunk is its last.
+            assert!(refused >= form.len() - 8, "{refused}");
+            assert!(read > 0, "no changed copy was read: the reader was not exercised");
+        }
+        // Through GetObjects itself, as a script calls it.
+        let mut changed = model.to_vec();
+        for at in (8..model.len()).step_by(41) {
+            changed[at] ^= 0x10;
+            let answer: String = load.call(lua.create_string(&changed).unwrap()).unwrap();
+            // Read, or an error the script caught: either way it answered.
+            assert!(!answer.is_empty(), "byte {at}");
+            changed[at] ^= 0x10;
+            let cut: String = load.call(lua.create_string(&model[..at]).unwrap()).unwrap();
+            assert!(cut.contains("GetObjects: the model file does not parse"), "cut at {at}: {cut}");
+        }
+        // And the file itself still loads after all of that.
+        assert_eq!(load.call::<String>(lua.create_string(model).unwrap()).unwrap(), expected);
+    }
+    assert_eq!(model_reader_panics(), 0, "the reader panicked on a file that had been checked");
+    super::super::host_io_bindings::close(&lua);
+}
+
+// The same, over every bit of both files, with nothing left out: through the
+// check, the reader and the conversion, and then through GetObjects itself,
+// so that the loader behind it reads everything the reader let through. The
+// XML model of the animation fixtures goes the same way, for the loader's
+// own parser. A quarter of an hour in a test build: `cargo test --lib
+// every_bit_of_the_real_model_files -- --ignored --nocapture`.
+#[test]
+#[ignore = "every bit of the real model files; takes a quarter of an hour"]
+fn every_bit_of_the_real_model_files_can_change_without_stopping_the_reader() {
+    let mut vm = model_loading_vm();
+    let mut loads = 0;
+    // What GetObjects makes of these bytes. The VM is replaced now and then:
+    // a world keeps the instances it made until its collector has run, and
+    // nothing runs it here.
+    let mut getobjects = |bytes: &[u8]| -> String {
+        if loads == 2000 {
+            super::super::host_io_bindings::close(&vm.0);
+            vm = model_loading_vm();
+            loads = 0;
+        }
+        loads += 1;
+        vm.3.call(vm.0.create_string(bytes).unwrap()).unwrap()
+    };
+    // Every copy of `whole` with one bit changed from `first` on: (loaded,
+    // answered with an error the script caught).
+    let mut every_bit = |whole: &[u8], first: usize| {
+        let (mut loaded, mut answered) = (0, 0);
+        let mut changed = whole.to_vec();
+        for bit in first..whole.len() * 8 {
+            changed[bit / 8] ^= 1 << (bit % 8);
+            let answer = getobjects(&changed);
+            changed[bit / 8] ^= 1 << (bit % 8);
+            if answer.starts_with("loaded ") {
+                loaded += 1;
+            } else {
+                assert!(!answer.is_empty(), "bit {bit}");
+                answered += 1;
+            }
+        }
+        for cut in 0..whole.len() {
+            assert!(!getobjects(&whole[..cut]).is_empty(), "cut at {cut}");
+        }
+        (loaded, answered)
+    };
+    for (_, model) in REAL_MODELS {
+        let unpacked = super::super::binary_model::unpacked(model, &model_limits()).unwrap();
+        for form in [model, &unpacked[..]] {
+            let (read, refused) = damaged_copies(form, 1);
+            println!("{} bytes: {read} damaged copies read, {refused} refused", form.len());
+            let (loaded, answered) = every_bit(form, 64);
+            println!("{} bytes through GetObjects: {loaded} loaded, {answered} answered with an error", form.len());
+            // The loader is handed only what the reader read.
+            assert!(loaded <= read, "{} bytes: {loaded} loaded, {read} read", form.len());
+        }
+    }
+    let xml: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../tests/fixtures/animations/two-keyframes.rbxmx"));
+    let (loaded, answered) = every_bit(xml, 0);
+    println!("{} bytes of XML through GetObjects: {loaded} loaded, {answered} answered with an error", xml.len());
+    for (expected, model) in REAL_MODELS {
+        assert_eq!(getobjects(model), expected);
+    }
+    assert!(getobjects(xml).starts_with("loaded 1 "));
+    assert_eq!(model_reader_panics(), 0);
+}
+
+// What a model file says about itself, contradicted in one way at a time.
+// Each of these made the reader reserve memory for a number the file only
+// stated (which ends the program where the memory cannot be had), or assert,
+// index or unwrap. Each is now refused before the reader sees it.
+#[test]
+fn a_model_file_that_contradicts_itself_is_refused_before_the_reader_sees_it() {
+    use super::super::binary_model::{unpacked, Fault, Limits};
+    use model_parts::*;
+
+    let folder = || inst(0, "Folder", &[0]);
+    let name = || prop(0, "Name", 0x01, &text(b"One"));
+    let root = || prnt(&[(0, -1)]);
+    let huge = u32::MAX;
+    // A property of the one Folder, of this type and with these bytes.
+    let with = |property: &str, kind: u8, values: &[u8]| file(1, 1, &[folder(), name(), prop(0, property, kind, values), root()]);
+    // An attributes value: one entry named "k", of this type and these bytes.
+    let attribute = |kind: u8, value: &[u8]| {
+        let entry = [&word(1)[..], &text(b"k"), &[kind], value].concat();
+        with("AttributesSerialize", 0x01, &text(&entry))
+    };
+    let lz4_of_three = [0x30, b'a', b'b', b'c'];
+    let zstd_of_nine = zstd::bulk::compress(b"</roblox>", 0).unwrap();
+
+    let damaged: Vec<(&str, Vec<u8>)> = vec![
+        ("a chunk's reserved word is not zero", file(1, 1, &[folder(), stored(b"PROP", 0, 0, 7, b""), root()])),
+        ("a chunk unpacks to fewer bytes than it states", file(1, 1, &[folder(), stored(b"JUNK", 4, 4, 0, &lz4_of_three), root()])),
+        ("a chunk unpacks to more bytes than it states", file(1, 1, &[folder(), stored(b"JUNK", 4, 2, 0, &lz4_of_three), root()])),
+        ("a Zstandard chunk states one byte too many", file(1, 1, &[folder(), stored(b"JUNK", zstd_of_nine.len() as u32, 10, 0, &zstd_of_nine), root()])),
+        ("a packed chunk of two bytes", file(1, 1, &[folder(), stored(b"JUNK", 2, 1, 0, &[0x10, b'a']), root()])),
+        ("metadata: four thousand million entries", file(1, 1, &[chunk(b"META", &word(huge)), folder(), root()])),
+        ("metadata: more entries than any file has", file(1, 1, &[chunk(b"META", &[&word(5000)[..], &vec![0; 40_000]].concat()), folder(), root()])),
+        ("shared strings: one whose length is not there", file(1, 1, &[chunk(b"SSTR", &[&word(0)[..], &word(1), &[0; 16], &word(huge)].concat()), folder(), root()])),
+        ("instances: more stated than the chunk holds", file(1, 1, &[inst_stating(0, "Folder", 9, &[0]), root()])),
+        ("instances: a class name longer than the chunk", file(1, 1, &[chunk(b"INST", &[&word(0)[..], &word(huge), b"Folder"].concat()), root()])),
+        ("instances: the same referent twice", file(1, 2, &[inst(0, "Folder", &[4, 4]), prnt(&[(4, -1)])])),
+        ("instances: the same class number twice", file(2, 2, &[inst(0, "Folder", &[0]), inst(0, "Model", &[1]), root()])),
+        ("instances: referents that add up past 32 bits", file(1, 2, &[chunk(b"INST", &[&word(0)[..], &text(b"Folder"), &[0], &word(2), &interleaved(&[i32::MAX, i32::MAX])].concat())])),
+        ("a name longer than the chunk", file(1, 1, &[folder(), prop(0, "Name", 0x01, &[&word(huge)[..], b"One"].concat()), root()])),
+        ("a string longer than the chunk", with("Text", 0x01, &[&word(4096)[..], b"short"].concat())),
+        ("a number sequence of four thousand million keypoints", with("Curve", 0x15, &word(huge))),
+        ("a colour sequence of four thousand million keypoints", with("Ramp", 0x16, &word(huge))),
+        ("a font whose family is longer than the chunk", with("FontFace", 0x20, &word(huge))),
+        ("a reference that adds up past 32 bits", file(1, 2, &[inst(0, "Folder", &[0, 1]), prop(0, "Link", 0x13, &interleaved(&[i32::MAX, i32::MAX])), root()])),
+        ("content: nothing after the objects", with("Picture", 0x22, &[&interleaved(&[0])[..], &word(0), &word(0)].concat())),
+        ("content: a URI is used and none is there", with("Picture", 0x22, &[&interleaved(&[1])[..], &word(0), &word(0), &word(0)].concat())),
+        ("content: an object is used and none is there", with("Picture", 0x22, &[&interleaved(&[2])[..], &word(0), &word(0), &word(0)].concat())),
+        ("content: four thousand million URIs", with("Picture", 0x22, &[&interleaved(&[0])[..], &word(huge)].concat())),
+        ("content: four thousand million objects", with("Picture", 0x22, &[&interleaved(&[0])[..], &word(0), &word(huge)].concat())),
+        ("content: four thousand million entries in the last list", with("Picture", 0x22, &[&interleaved(&[0])[..], &word(0), &word(0), &word(huge)].concat())),
+        ("parents: a parent no chunk declared", file(1, 1, &[folder(), name(), prnt(&[(0, 77)])])),
+        ("parents: the same child twice", file(1, 1, &[folder(), name(), prnt(&[(0, -1), (0, -1)])])),
+        ("parents: a child no chunk declared", file(1, 1, &[folder(), name(), prnt(&[(0, -1), (5, 0)])])),
+        ("parents: more links stated than the chunk holds", file(1, 1, &[folder(), name(), prnt_stating(huge, &[(0, -1)])])),
+        ("parents: referents that add up past 32 bits", file(1, 1, &[folder(), chunk(b"PRNT", &[&[0][..], &word(2), &interleaved(&[i32::MAX, i32::MAX]), &interleaved(&[-1, 0])].concat())])),
+        ("attributes: a name of four thousand million bytes", with("AttributesSerialize", 0x01, &text(&[&word(1)[..], &word(huge), b"k"].concat()))),
+        ("attributes: a string of four thousand million bytes", attribute(0x02, &word(huge))),
+        ("attributes: a number sequence of four thousand million keypoints", attribute(0x17, &word(huge))),
+        ("attributes: a colour sequence of four thousand million keypoints", attribute(0x19, &word(huge))),
+        ("attributes: a font whose family is four thousand million bytes", attribute(0x21, &[&[0; 3][..], &word(huge)].concat())),
+        ("attributes: an enum whose name is four thousand million bytes", attribute(0x15, &word(huge))),
+        ("attributes of a style rule", file(1, 1, &[inst(0, "StyleRule", &[0]), prop(0, "PropertiesSerialize", 0x01, &text(&[&word(1)[..], &word(huge)].concat())), root()])),
+        ("no END chunk", file(1, 1, &[folder(), name(), root()])[..32 + folder().len() + name().len() + root().len()].to_vec()),
+    ];
+    let (lua, _world, _scheduler, load) = model_loading_vm();
+    let limits = model_limits();
+    for (what, model) in &damaged {
+        assert_eq!(unpacked(model, &limits), Err(Fault::Damaged), "{what}");
+        let answer: String = load.call(lua.create_string(model).unwrap()).unwrap();
+        assert!(answer.contains("GetObjects: the model file does not parse: it is cut short or damaged"), "{what}: {answer}");
+    }
+
+    // More than the model may hold, whatever the file's own header says.
+    let crowd: Vec<i32> = (0..40_000).collect();
+    let too_many = [
+        ("the header states four thousand million instances", file(1, huge, &[folder(), root()])),
+        ("the header states four thousand million classes", file(huge, 1, &[folder(), root()])),
+        ("one chunk states four thousand million instances", file(1, 1, &[inst_stating(0, "Folder", huge, &[0]), root()])),
+        ("two chunks hold more instances than a model may", file(2, 2, &[inst(0, "Folder", &crowd), inst(1, "Model", &crowd.iter().map(|id| id + 40_000).collect::<Vec<_>>())])),
+    ];
+    for (what, model) in &too_many {
+        assert_eq!(unpacked(model, &limits), Err(Fault::TooManyInstances), "{what}");
+        let answer: String = load.call(lua.create_string(model).unwrap()).unwrap();
+        assert!(answer.contains("GetObjects: the model file holds more than 50000 instances"), "{what}: {answer}");
+    }
+    // A chunk that states more unpacked bytes than a model may hold: a few
+    // packed bytes can state anything.
+    let bomb = file(1, 1, &[stored(b"JUNK", 4, 200 * 1024 * 1024, 0, &lz4_of_three), folder(), root()]);
+    assert_eq!(unpacked(&bomb, &limits), Err(Fault::TooLarge));
+    let answer: String = load.call(lua.create_string(&bomb).unwrap()).unwrap();
+    assert!(answer.contains("GetObjects: the model file is larger than 96 MiB unpacked"), "{answer}");
+    // Instances inside one another. What the reader builds is written out by
+    // code that calls itself once for every level: fifty thousand levels
+    // overflowed the stack of the thread scripts run on, and ended the
+    // session worker. A chain is refused beyond the depth the loader takes,
+    // and so is a ring of instances that are each other's parents.
+    let chain = |length: i32| {
+        let ids: Vec<i32> = (0..length).collect();
+        let links: Vec<(i32, i32)> = ids.iter().map(|id| (*id, id - 1)).collect();
+        file(1, length as u32, &[inst(0, "Folder", &ids), prnt(&links)])
+    };
+    let ring = file(1, 3, &[inst(0, "Folder", &[0, 1, 2]), prnt(&[(0, -1), (1, 2), (2, 1)])]);
+    for (what, model) in [("a chain of 257", chain(257)), ("a chain as long as a model may be large", chain(50_000)), ("a ring", ring)] {
+        assert_eq!(unpacked(&model, &limits), Err(Fault::TooDeep), "{what}");
+        let answer: String = load.call(lua.create_string(&model).unwrap()).unwrap();
+        assert!(answer.contains("GetObjects: the model file nests instances more than 256 deep"), "{what}: {answer}");
+    }
+    assert!(unpacked(&chain(256), &limits).is_ok());
+    assert_eq!(unpacked(&chain(256), &Limits { depth: 255, ..limits }), Err(Fault::TooDeep));
+    let nested: String = load.call(lua.create_string(chain(200)).unwrap()).unwrap();
+    assert_eq!(nested, "loaded 1 Folder Folder 199");
+    // Property values: each property holds one for every instance of its
+    // class, so a small file can state a great many.
+    let three = file(1, 3, &[
+        inst(0, "Folder", &[0, 1, 2]),
+        prop(0, "A", 0x02, &[1, 0, 1]),
+        prop(0, "B", 0x02, &[0, 0, 1]),
+        prnt(&[(0, -1), (1, 0), (2, 0)]),
+    ]);
+    assert!(unpacked(&three, &limits).is_ok());
+    assert_eq!(unpacked(&three, &Limits { values: 5, ..limits }), Err(Fault::TooManyValues));
+    assert_eq!(unpacked(&three, &Limits { values: 6, ..limits }).map(|_| ()), Ok(()));
+    assert_eq!(unpacked(&three, &Limits { nodes: 2, ..limits }), Err(Fault::TooManyInstances));
+    assert_eq!(unpacked(&three, &Limits { bytes: 40, ..limits }), Err(Fault::TooLarge));
+
+    assert_eq!(model_reader_panics(), 0);
+    super::super::host_io_bindings::close(&lua);
+}
+
+// The check refuses what would hurt, and nothing else: these files are unusual
+// or wrong in ways the reader handles itself, and they are read (or answered
+// with the reader's own error) exactly as before.
+#[test]
+fn a_model_file_that_is_only_unusual_is_still_read() {
+    use super::super::binary_model::unpacked;
+    use model_parts::*;
+
+    let folder = || inst(0, "Folder", &[0]);
+    let name = || prop(0, "Name", 0x01, &text(b"One"));
+    let root = || prnt(&[(0, -1)]);
+    let with = |chunks: Vec<Vec<u8>>| file(1, 1, &[vec![folder(), name()], chunks, vec![root()]].concat());
+    let zstd_name = {
+        let data = [&word(0)[..], &text(b"Name"), &[0x01], &text(b"Packed")].concat();
+        let packed = zstd::bulk::compress(&data, 0).unwrap();
+        stored(b"PROP", packed.len() as u32, data.len() as u32, 0, &packed)
+    };
+    // "abcabcabcabcabc" as LZ4: three literals, a match of seven bytes that
+    // starts three back and so runs into what it is writing, then five
+    // literals to end the block.
+    let lz4_overlap = [0x33, b'a', b'b', b'c', 3, 0, 0x50, b'b', b'c', b'a', b'b', b'c'];
+    let mut trailing = with(vec![]);
+    trailing.extend_from_slice(b"anything at all after the END chunk");
+    let read: Vec<(&str, Vec<u8>, &str)> = vec![
+        ("the plain file", with(vec![]), "loaded 1 Folder One 0"),
+        ("a Zstandard chunk", file(1, 1, &[folder(), zstd_name, root()]), "loaded 1 Folder Packed 0"),
+        ("an LZ4 chunk whose match overlaps itself", with(vec![stored(b"JUNK", 12, 15, 0, &lz4_overlap)]), "loaded 1 Folder One 0"),
+        ("a chunk the reader does not know", with(vec![chunk(b"WHAT", b"\xff\xff\xff\xff\xff\xff\xff\xff")]), "loaded 1 Folder One 0"),
+        ("bytes after the END chunk", trailing, "loaded 1 Folder One 0"),
+        ("a property with no type", with(vec![chunk(b"PROP", &[&word(0)[..], &text(b"Later")].concat())]), "loaded 1 Folder One 0"),
+        ("a property of a type the reader does not know", with(vec![prop(0, "Later", 0x7f, &word(u32::MAX))]), "loaded 1 Folder One 0"),
+        ("metadata", file(1, 1, &[chunk(b"META", &[&word(1)[..], &text(b"ExplicitAutoJoints"), &text(b"true")].concat()), folder(), name(), root()]), "loaded 1 Folder One 0"),
+        // Content that is an object in the file: the XML writer stops the
+        // program on it. It becomes no content and the model loads.
+        ("content that is an object in the file", with(vec![prop(0, "Picture", 0x22, &[&interleaved(&[2])[..], &word(0), &word(1), &referents(&[0]), &word(0)].concat())]), "loaded 1 Folder One 0"),
+        ("content that is a URI", with(vec![prop(0, "Picture", 0x22, &[&interleaved(&[1])[..], &word(1), &text(b"rbxassetid://1"), &word(0), &word(0)].concat())]), "loaded 1 Folder One 0"),
+        // Attributes whose last value is cut short by a few bytes: their own
+        // reader gives up and the value is kept as plain bytes, as before.
+        ("attributes cut short", with(vec![prop(0, "AttributesSerialize", 0x01, &text(&[&word(1)[..], &text(b"k"), &[0x02], &word(9), b"short"].concat()))]), "loaded 1 Folder One 0"),
+        ("attributes that are whole", with(vec![prop(0, "AttributesSerialize", 0x01, &text(&[&word(2)[..], &text(b"k"), &[0x02], &text(b"value"), &text(b"n"), &[0x06], &[0; 8]].concat()))]), "loaded 1 Folder One 0"),
+        ("a number sequence", with(vec![prop(0, "Curve", 0x15, &[&word(2)[..], &[0; 24]].concat())]), "loaded 1 Folder One 0"),
+        ("an instance with no parent link", file(1, 1, &[folder(), name()]), "loaded 0"),
+    ];
+    let (lua, _world, _scheduler, load) = model_loading_vm();
+    for (what, model, expected) in &read {
+        assert!(unpacked(model, &model_limits()).is_ok(), "{what}");
+        let answer: String = load.call(lua.create_string(model).unwrap()).unwrap();
+        assert_eq!(&answer, expected, "{what}");
+    }
+    // Wrong in ways the reader answers itself, in its own words.
+    let own_words = [
+        (file(1, 1, &[folder(), prop(9, "Name", 0x01, &text(b"One")), root()]), "File referred to type ID 9, which was not declared"),
+        (file(1, 1, &[folder(), name(), chunk(b"PRNT", &[9, 0, 0, 0, 0])]), "Unknown version 9 for chunk PRNT"),
+        (with(vec![prop(0, "Archivable", 0x03, &interleaved(&[1]))]), "Type mismatch"),
+        (with(vec![prop(0, "Picture", 0x22, &[&interleaved(&[5])[..], &word(0), &word(0), &word(0)].concat())]), "'Content' type 5 is not implemented"),
+    ];
+    for (model, words) in &own_words {
+        assert!(unpacked(model, &model_limits()).is_ok(), "{words}");
+        let answer: String = load.call(lua.create_string(model).unwrap()).unwrap();
+        assert!(answer.contains("GetObjects: the model file does not parse:") && answer.contains(words), "{words}: {answer}");
+    }
+    assert_eq!(model_reader_panics(), 0);
+    super::super::host_io_bindings::close(&lua);
+}
+
+/// Check a folder of model files as Roblox served them, such as the asset
+/// cache: `ROVE_MODEL_CORPUS=~/.cache/rove/assets cargo test --lib
+/// a_folder_of_real_model_files -- --ignored --nocapture`. Every binary model
+/// in it must pass the check and convert to the same XML as the reader makes
+/// of the file unchecked. One that is over a limit (instances, size, depth)
+/// is counted and named; the loader refuses those as well.
+#[test]
+#[ignore = "reads a folder of real model files named by ROVE_MODEL_CORPUS"]
+fn a_folder_of_real_model_files_reads_the_same_checked_as_unchecked() {
+    let folder = std::env::var("ROVE_MODEL_CORPUS").expect("ROVE_MODEL_CORPUS");
+    let (mut binary, mut same, mut other, mut neither, mut over) = (0, 0, 0, 0, 0);
+    let mut refused = Vec::new();
+    for entry in std::fs::read_dir(&folder).unwrap() {
+        let path = entry.unwrap().path();
+        let Ok(bytes) = std::fs::read(&path) else { continue };
+        if !bytes.starts_with(b"<roblox!") {
+            other += 1;
+            continue;
+        }
+        binary += 1;
+        let unchecked = std::panic::catch_unwind(|| binary_model_xml(&bytes)).unwrap_or_else(|_| Err("the reader panicked".into()));
+        match (model_xml(&bytes), unchecked) {
+            (Ok(checked), Ok(unchecked)) => {
+                assert!(checked[..] == unchecked[..], "{} converts differently once checked", path.display());
+                same += 1;
+            }
+            (Err(error), Err(reason)) => {
+                println!("{}: read by neither ({error}; unchecked: {reason})", path.display());
+                neither += 1;
+            }
+            (Ok(_), Err(reason)) => println!("{}: read only when checked ({reason})", path.display()),
+            (Err(error), Ok(_)) if error.to_string().contains("does not parse") => {
+                refused.push(format!("{}: {error}", path.display()));
+            }
+            (Err(error), Ok(_)) => {
+                println!("{}: over a limit ({error})", path.display());
+                over += 1;
+            }
+        }
+    }
+    println!(
+        "{binary} binary models: {same} read the same, {neither} read by neither, {over} over a limit, {} refused as damaged; {other} other files",
+        refused.len()
+    );
+    assert!(refused.is_empty(), "{refused:#?}");
+    assert_eq!(model_reader_panics(), 0);
 }

@@ -458,6 +458,22 @@ fn script_environment(lua: &Lua, instance: Value) -> Result<Table> {
     env.set("script", instance)?;
     let metatable = lua.create_table()?;
     let engine: Table = lua.globals().get::<Function>("getrenv")?.call(())?;
+    // `game` and `workspace` are plain entries of Roblox's globals table.
+    // They can arrive after the engine table was made (its __index finds them
+    // until then); once there, a script reads them without a metamethod call,
+    // which matters at the C-call limit (Luraph calls game:GetService there).
+    // Only the host's Instances are copied: getgenv() writes through to these
+    // globals, and on Roblox an executor's getgenv().game = x never reaches a
+    // game script (the engine table is shared by every game script).
+    for name in ["game", "workspace"] {
+        let live = lua.globals().raw_get::<Value>(name)?;
+        if world::instance_id(&live).is_some() && engine.raw_get::<Value>(name)?.to_pointer() != live.to_pointer() {
+            let readonly = engine.is_readonly();
+            engine.set_readonly(false);
+            engine.raw_set(name, live)?;
+            engine.set_readonly(readonly);
+        }
+    }
     metatable.set("__index", engine)?;
     // Roblox: getmetatable(getfenv()) is "The metatable is locked" and
     // setmetatable on it fails ("cannot change a protected metatable").
@@ -541,9 +557,7 @@ fn engine_environment(lua: &Lua) -> Result<Table> {
         .load(
             r#"
             local out = {}
-            out.PluginManager = function() error("The current thread cannot call 'PluginManager' (lacking capability Plugin)", 2) end
             out.Stats = stats
-            out.loadstring = function() error("loadstring() is not available", 2) end
             local function constructor(text)
                 return { new = function()
                     local p = newproxy(true)
@@ -558,15 +572,12 @@ fn engine_environment(lua: &Lua) -> Result<Table> {
         )
         .set_name("=[C]")
         .eval()?;
-    // These extras are written as anonymous Luau functions, so debug.info
-    // reports an empty name where Roblox reports the global's own name (and an
+    // These constructors are written as anonymous Luau functions, so
+    // debug.info reports an empty name where Roblox reports "new" (and an
     // obfuscator's native-function check reads it). Wrap each in a named C
-    // closure, as native_executor_globals does for the executor's own built-ins.
-    for key in ["loadstring", "PluginManager"] {
-        if let Ok(Value::Function(f)) = engine_extras.raw_get::<Value>(key) {
-            engine_extras.raw_set(key, super::closures::wrap_builtin(lua, f, key)?)?;
-        }
-    }
+    // closure, as native_executor_globals does for the executor's own
+    // built-ins (checked on a server: C functions in read-only tables, like
+    // every other datatype's).
     for key in ["PluginDrag", "CellId"] {
         if let Ok(Value::Table(datatype)) = engine_extras.raw_get::<Value>(key) {
             if let Ok(Value::Function(new)) = datatype.raw_get::<Value>("new") {
@@ -582,6 +593,20 @@ fn engine_environment(lua: &Lua) -> Result<Table> {
             engine.raw_set(key, value)?;
         }
     }
+    // PluginManager and loadstring are C functions on Roblox like every other
+    // global (checked on a server: debug.info gives "[C]", -1 and the name,
+    // and setfenv on them fails). Luraph's built-in check walks the globals
+    // it knows, and a Luau-written stand-in made the protected script spin
+    // until its time limit. PluginManager is the host function (a game script
+    // lacks the Plugin capability, so it raises Roblox's message).
+    if let Value::Function(plugin_manager) = globals.raw_get::<Value>("PluginManager")? {
+        engine.raw_set("PluginManager", plugin_manager)?;
+    }
+    let loadstring = lua.create_function(|_, _: mlua::MultiValue| -> Result<()> {
+        Err(mlua::Error::RuntimeError("loadstring() is not available".into()))
+    })?;
+    super::closures::set_cname(lua, &loadstring, "loadstring")?;
+    engine.raw_set("loadstring", loadstring)?;
     lua.set_named_registry_value("rove.engine_globals", engine.clone())?;
     lua.set_named_registry_value("rove.engine_shared", shared)?;
     // Roblox gives game scripts a shared `_G` table separate from the engine
@@ -589,22 +614,16 @@ fn engine_environment(lua: &Lua) -> Result<Table> {
     engine.raw_set("_G", lua.create_table()?)?;
     // DataModel and Workspace can arrive after the Lua host is initialized.
     // Keep these service globals live without falling through to executor APIs.
-    let live_globals = globals;
     let metatable = lua.create_table()?;
-    metatable.set(
-        "__index",
-        lua.create_function(move |_, (_table, key): (Table, Value)| {
-            let Some(name) = key.as_string() else {
-                return Ok(Value::Nil);
-            };
-            let name = name.to_str()?;
-            if matches!(name.as_ref(), "game" | "workspace") {
-                live_globals.raw_get(name.as_ref())
-            } else {
-                Ok(Value::Nil)
-            }
-        })?,
-    )?;
+    // A native function: every `game` and `workspace` a game script reads
+    // that was not resolved when it loaded comes through here.
+    let index: Function = unsafe {
+        unsafe extern "C-unwind" {
+            fn rove_vm_make_engine_env_index(state: *mut mlua::ffi::lua_State);
+        }
+        lua.exec_raw((globals,), |state| rove_vm_make_engine_env_index(state))?
+    };
+    metatable.set("__index", index)?;
     engine.set_metatable(Some(metatable))?;
     Ok(engine)
 }
@@ -637,6 +656,11 @@ fn source_item(lifecycle: &Lifecycle, ctx: &WorldRef, id: &str) -> Result<Json> 
         return Ok(item.to_json());
     }
     if let Some(item) = catalog.get(id).filter(|item| item.has_code()) {
+        return Ok(item.to_json());
+    }
+    // A copy made by Clone() runs the code its source had then, even once
+    // that source is gone (see `record_clone`).
+    if let Some(item) = ctx.borrow().clone_code.get(id) {
         return Ok(item.to_json());
     }
     // Fall back to a received/local `Source` property when the catalog has no
@@ -702,6 +726,18 @@ fn source_item(lifecycle: &Lifecycle, ctx: &WorldRef, id: &str) -> Result<Json> 
             return Ok(item);
         }
         origin = lifecycle.origins.get(&current).cloned().or_else(|| world_origin(&current));
+    }
+    // Once the source is gone, a copy runs the Source that Clone() copied
+    // into it. Only bytecode, for the protected-text reason above. This
+    // covers what catalog pins miss: copies an Actor's VM makes, and copies
+    // of a module with no admitted entry (Steal An Egg's late controller
+    // TundraBossController.Fight has an unrecognized signature envelope).
+    if lifecycle.origins.contains_key(id) {
+        if let Some(item) = node_source(id)
+            .filter(|item| item.get("bytecode_hex").and_then(Json::as_str).is_some_and(|hex| !hex.is_empty()))
+        {
+            return Ok(item);
+        }
     }
     Err(err("code_unavailable"))
 }
@@ -940,19 +976,39 @@ pub(super) fn record_clone(lua: &Lua, source_id: &str, clone_id: &str) -> Result
     let mut guard = state.borrow_mut();
     guard.origins.insert(clone_id.to_owned(), source_id.to_owned());
     guard.bump_revision();
+    // Code registered for the source stays in this VM's sources for the whole
+    // session, and the copy finds it through its lineage.
+    let registered = guard.local_sources.get(source_id).is_some_and(has_script_code);
+    drop(guard);
     if let Some(ctx) = lua.app_data_ref::<WorldRef>().map(|ctx| ctx.clone()) {
         if let Ok(mut world) = ctx.try_borrow_mut() {
+            // A received script's code is catalogued under its network id,
+            // and an Actor VM's world may not hold the source node to
+            // translate one: record the catalog key while it is at hand.
+            let key = world.nodes.get(source_id)
+                .and_then(|node| node.projected.as_ref().map(|p| p.id().to_owned()))
+                .filter(|key| world.script_catalog.contains_key(key))
+                .unwrap_or_else(|| source_id.to_owned());
             // Bounded like the catalog: a game cloning scripts forever keeps
             // only the lineage this VM already holds past the cap.
             if world.clone_origins.len() < 1 << 16 {
-                // A received script's code is catalogued under its network id,
-                // and an Actor VM's world may not hold the source node to
-                // translate one: record the catalog key while it is at hand.
-                let key = world.nodes.get(source_id)
-                    .and_then(|node| node.projected.as_ref().map(|p| p.id().to_owned()))
-                    .filter(|key| world.script_catalog.contains_key(key))
-                    .unwrap_or_else(|| source_id.to_owned());
-                Arc::make_mut(&mut world.clone_origins).insert(clone_id.to_owned(), key);
+                Arc::make_mut(&mut world.clone_origins).insert(clone_id.to_owned(), key.clone());
+            }
+            // The copy holds the code its source has now (a copy of a copy,
+            // the code that copy was made with), so it keeps it when the
+            // source is destroyed and its catalog entry dropped.
+            let code = if registered {
+                None
+            } else {
+                world.script_catalog.get(&key)
+                    .or_else(|| world.clone_code.get(source_id))
+                    .filter(|entry| entry.has_code())
+                    .cloned()
+            };
+            if let Some(code) = code {
+                if world.clone_code.len() < 1 << 16 {
+                    Arc::make_mut(&mut world.clone_code).insert(clone_id.to_owned(), code);
+                }
             }
         }
     }
@@ -972,10 +1028,10 @@ pub(super) fn looks_like_bytecode(bytes: &[u8]) -> bool {
         }
 }
 
-fn compile_item(lua: &Lua, name: &str, item: &Json) -> Result<Function> {
+fn compile_item(lua: &Lua, name: &str, item: &Json, env: &Table) -> Result<Function> {
     if let Some(source) = item.get("source").and_then(Json::as_str) {
         if item.get("bytecode_provenance").is_none() && looks_like_bytecode(source.as_bytes()) {
-            return super::integrity::load_bytecode(lua, name, &[], source.as_bytes());
+            return super::integrity::load_bytecode_in(lua, name, &[], source.as_bytes(), Some(env));
         }
         if item.get("bytecode_provenance").is_some() {
             validate_builtin_entry(item)?;
@@ -984,9 +1040,9 @@ fn compile_item(lua: &Lua, name: &str, item: &Json) -> Result<Function> {
                     .and_then(Json::as_str)
                     .ok_or_else(|| err("pinned builtin bytecode missing"))?,
             )?;
-            return super::integrity::load_bytecode(lua, name, source.as_bytes(), &bytes);
+            return super::integrity::load_bytecode_in(lua, name, source.as_bytes(), &bytes, Some(env));
         }
-        return super::integrity::load_source(lua, name, source);
+        return super::integrity::load_source_in(lua, name, source, env);
     }
     let encoded = item
         .get("bytecode_hex")
@@ -998,7 +1054,7 @@ fn compile_item(lua: &Lua, name: &str, item: &Json) -> Result<Function> {
                 .unwrap_or("code_unavailable"))
         })?;
     let bytecode = hex_decode(encoded)?;
-    super::integrity::load_bytecode(lua, name, &[], &bytecode)
+    super::integrity::load_bytecode_in(lua, name, &[], &bytecode, Some(env))
 }
 
 fn compile_for_instance(
@@ -1089,11 +1145,12 @@ fn compile_for_instance(
     }
 
     let env = script_environment(lua, instance)?;
+    // Loaded into its environment, so its imports resolve against it.
     let covered = script_coverage::eligible(lua, ctx, id, &item);
     let function = if let Some(source) = covered {
-        super::integrity::load_authored_source(lua, &chunk_name, source.as_bytes(), true)?
+        super::integrity::load_authored_source(lua, &chunk_name, source.as_bytes(), true, Some(&env))?
     } else {
-        compile_item(lua, &chunk_name, &item)?
+        compile_item(lua, &chunk_name, &item, &env)?
     };
     if !function.set_environment(env.clone())? {
         return Err(err("could not set script environment"));
@@ -2015,13 +2072,23 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> Result<()> {
             return Err(err("script Instance required"));
         }
         let state = state_for_env.borrow();
-        if let Some(entry) = state.modules.get(&id).and_then(|e| e.environment.as_ref()) {
-            return lua.registry_value::<Value>(entry);
-        }
-        if let Some(entry) = state.scripts.get(&id) {
-            return lua.registry_value(&entry.environment);
-        }
+        let found = if let Some(entry) = state.modules.get(&id).and_then(|e| e.environment.as_ref()) {
+            Some(lua.registry_value::<Value>(entry)?)
+        } else if let Some(entry) = state.scripts.get(&id) {
+            Some(lua.registry_value::<Value>(&entry.environment)?)
+        } else {
+            None
+        };
         drop(state);
+        if let Some(environment) = found {
+            // The executor may now put anything in the script's environment
+            // (getsenv(s).print = f): the script reads its globals from the
+            // table again instead of using the ones resolved when it loaded.
+            if let Value::Table(table) = &environment {
+                super::closures::raw_vm_debug::mark_environment_unsafe(lua, table.clone())?;
+            }
+            return Ok(environment);
+        }
         if is_running_in_actor_vm(lua, &id)? {
             return Ok(Value::Nil);
         }
@@ -2164,6 +2231,7 @@ fn install_core_scripts(lua: &Lua, ctx: &WorldRef, state: &Rc<RefCell<Lifecycle>
         return Ok(());
     };
     child(&roblox_gui, "Modules", "Folder")?;
+    install_core_gui_objects(lua, ctx, &core_gui, &roblox_gui, may_create)?;
     'modules: for module in modules.iter() {
         let mut parent = roblox_gui.clone();
         let mut names = module.path.split('/').peekable();
@@ -2177,6 +2245,46 @@ fn install_core_scripts(lua: &Lua, ctx: &WorldRef, state: &Rc<RefCell<Lifecycle>
         let mut guard = state.borrow_mut();
         guard.builtin_sources.insert(parent, module.item.clone());
         guard.bump_revision();
+    }
+    Ok(())
+}
+
+/// What the client's CoreScripts make in CoreGui as an experience starts (see
+/// `core_gui_objects`), beside `RobloxGui.Modules`. An object that is already there under
+/// its name is left as it is.
+fn install_core_gui_objects(
+    lua: &Lua,
+    ctx: &WorldRef,
+    core_gui: &str,
+    roblox_gui: &str,
+    may_create: bool,
+) -> Result<()> {
+    use super::core_gui_objects::{Parent, OBJECTS};
+    if !may_create {
+        return Ok(());
+    }
+    for object in OBJECTS {
+        let parent = match object.parent {
+            Parent::CoreGui => core_gui.to_owned(),
+            Parent::RobloxGui => roblox_gui.to_owned(),
+            Parent::TopLevel(name) => match find_named_child(ctx, core_gui, name) {
+                Some(id) => id,
+                None => continue,
+            },
+        };
+        if find_named_child(ctx, &parent, object.name).is_some() {
+            continue;
+        }
+        let value = world::create_internal_instance(lua, ctx, object.class, None)?;
+        let id = world::instance_id(&value).ok_or_else(|| err("could not create a CoreGui Instance"))?;
+        world::set_property(lua, ctx, &id, "Name", json!(object.name))?;
+        for (key, value) in object.properties {
+            world::set_property(lua, ctx, &id, key, value.json())?;
+        }
+        world::set_property(lua, ctx, &id, "Parent", json!({"$ref":parent}))?;
+        if object.name == super::core_gui_objects::DIALOG_LAYER && matches!(object.parent, Parent::CoreGui) {
+            ctx.borrow_mut().engine_dialog_layer = Some(id);
+        }
     }
     Ok(())
 }

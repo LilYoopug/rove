@@ -308,8 +308,41 @@ impl GameReliableReceiver {
             Self::Raw(r) => Ok(r
                 .next()
                 .await
-                .map_err(|_| TransportError::StreamFailure)?
+                .map_err(raw_read_error)?
                 .map(|m| m.payload)),
         }
+    }
+}
+
+/// The raw binding's read failure in the same terms the WebTransport binding
+/// reports: the peer's reset code, the connection ending, or a framing error.
+#[cfg(feature = "rbx-rtcio")]
+fn raw_read_error(error: rbx_transport::quic_mux::MultiplexError) -> TransportError {
+    use rbx_transport::quic_mux::MultiplexError;
+    match error {
+        MultiplexError::StreamReset(code) => TransportError::StreamReset { code },
+        MultiplexError::Connection(_) => TransportError::StreamNotConnected,
+        MultiplexError::Channel(error) => TransportError::Routing(crate::channels::ChannelError(error.0)),
+        _ => TransportError::StreamFailure,
+    }
+}
+
+#[cfg(all(test, feature = "rbx-rtcio"))]
+mod raw_read_error_tests {
+    use super::*;
+    use rbx_transport::quic_mux::MultiplexError;
+
+    #[test]
+    fn raw_reads_report_the_peer_reset_code_like_webtransport() {
+        // What the receive failure shows when a server resets a channel
+        // (Jailbreak, an unreadable owned-part record: (256 << 32) | 260).
+        let code = (256u64 << 32) | 260;
+        assert_eq!(raw_read_error(MultiplexError::StreamReset(code)), TransportError::StreamReset { code });
+        assert_eq!(raw_read_error(MultiplexError::Connection("connection lost")), TransportError::StreamNotConnected);
+        assert_eq!(
+            raw_read_error(MultiplexError::Channel(rbx_transport::channels::ChannelError("frame too large"))),
+            TransportError::Routing(crate::channels::ChannelError("frame too large"))
+        );
+        assert_eq!(raw_read_error(MultiplexError::Stream("reliable stream read failed")), TransportError::StreamFailure);
     }
 }

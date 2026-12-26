@@ -11,6 +11,8 @@
 #include "lmem.h"
 #include "lfunc.h"
 #include "ltable.h"
+#include "ldo.h"
+#include "ldebug.h"
 #include <Luau/Bytecode.h>
 #include <cstring>
 #include <Luau/BytecodeUtils.h>
@@ -76,6 +78,9 @@ bool visit_gc(void* context, lua_Page*, GCObject* object) {
         : object->gch.tt == LUA_TFUNCTION || object->gch.tt == LUA_TUSERDATA ||
               (snapshot.include_tables && object->gch.tt == LUA_TTABLE);
     if (!include || object == snapshot.excluded)
+        return false;
+    // The host's own helper closures are not script values (ldo.h).
+    if (object->gch.tt == LUA_TFUNCTION && object->cl.isC && rove_cfunction_hidden(object->cl.c.f))
         return false;
 
     if (snapshot.write_results) {
@@ -213,6 +218,23 @@ void canonical_proto(lua_State* L, std::string& output, const Proto* proto, int 
 
 extern "C" {
 
+// How many hidden host helper closures (ldo.h) are alive: diagnostics and
+// tests, which prove that the snapshots below leave exactly these out.
+int rove_vm_count_hidden_closures(lua_State* L) {
+    struct Count {
+        global_State* global;
+        int found;
+    } count{L->global, 0};
+    luaM_visitgco(L, &count, [](void* context, lua_Page*, GCObject* object) -> bool {
+        Count& count = *static_cast<Count*>(context);
+        if (!isdead(count.global, object) && object->gch.tt == LUA_TFUNCTION && object->cl.isC &&
+            rove_cfunction_hidden(object->cl.c.f))
+            ++count.found;
+        return false;
+    });
+    return count.found;
+}
+
 int rove_vm_getgc(lua_State* L) {
     const bool include_tables = lua_toboolean(L, 1) != 0;
     if (!lua_checkstack(L, 3)) {
@@ -239,6 +261,29 @@ int rove_vm_getconstants(lua_State* L) {
         else
             luaA_pushvalue(L, &proto->k[index]);
         lua_rawseti(L, -2, index + 1);
+    }
+    return 1;
+}
+
+// The tables the function's DUPTABLE instructions copy: the templates the
+// compiler put among its constants for table literals. Not every table among
+// the constants is one: a game script's imports are resolved when it loads,
+// so a GETIMPORT cache can hold `shared`, `_G` or a library table, which is a
+// table the script names, not a template (for the host's filtergc).
+int rove_vm_templatetables(lua_State* L) {
+    Proto* proto = checked_lclosure(L, 1)->l.p;
+    lua_createtable(L, 0, 0);
+    int count = 0;
+    for (int pc = 0; pc < proto->sizecode;) {
+        const auto op = LuauOpcode(LUAU_INSN_OP(proto->code[pc]));
+        if (op == LOP_DUPTABLE) {
+            const int index = LUAU_INSN_D(proto->code[pc]);
+            if (index >= 0 && index < proto->sizek && ttistable(&proto->k[index])) {
+                luaA_pushvalue(L, &proto->k[index]);
+                lua_rawseti(L, -2, ++count);
+            }
+        }
+        pc += Luau::getOpLength(op);
     }
     return 1;
 }
@@ -398,6 +443,21 @@ void reserve_debug_stack_output(lua_State* L) {
     L->top = L->stack + protected_offset;
 }
 
+// A frame's registers above its live values overlap the stack of the host
+// function it is calling, where a helper closure of the host can sit: that
+// one is read as nil (ldo.h).
+static bool hidden_helper(const TValue* value) {
+    return ttisfunction(value) && clvalue(value)->isC && rove_cfunction_hidden(clvalue(value)->c.f);
+}
+
+static void push_register(lua_State* L, const TValue* value) {
+    luaC_threadbarrier(L);
+    if (hidden_helper(value))
+        lua_pushnil(L);
+    else
+        luaA_pushvalue(L, value);
+}
+
 int rove_vm_getstack(lua_State* L) {
     CallInfo* frame = checked_stack_frame(L, 1);
     const int level = effective_level(L, checked_index(L, 1, 1));
@@ -415,8 +475,7 @@ int rove_vm_getstack(lua_State* L) {
         }
         reserve_debug_stack_output(L);
         frame = L->ci - level;
-        luaC_threadbarrier(L);
-        luaA_pushvalue(L, frame->base + (index - 1));
+        push_register(L, frame->base + (index - 1));
         return 1;
     }
 
@@ -430,26 +489,93 @@ int rove_vm_getstack(lua_State* L) {
     // Access frame->base afresh: table allocation or GC may relocate the VM
     // value stack and update the CallInfo pointers.
     for (int index = 1; index <= register_count; ++index) {
-        luaC_threadbarrier(L);
-        luaA_pushvalue(L, frame->base + (index - 1));
+        push_register(L, frame->base + (index - 1));
         lua_rawseti(L, result, index);
     }
     return 1;
 }
 
+// The call a register of `frame` belongs to. From the function a frame is
+// calling upwards, its registers are the stack of that call: the function,
+// its arguments, and above them the frames it calls in turn (lgcdebug.cpp
+// attributes stack slots to frames the same way).
+static CallInfo* register_owner(lua_State* L, CallInfo* frame, StkId slot) {
+    CallInfo* owner = frame;
+    while (owner < L->ci && slot >= (owner + 1)->func)
+        ++owner;
+    return owner;
+}
+
+// A frame that uses its stack slots as it left them: a C function (a host
+// callback, pcall, table.sort ...) checks an argument once and then trusts
+// it, and finds its upvalues and continuation through its function slot; the
+// host's Luau glue stands in for C code (debug.info shows it as [C]).
+static bool host_frame(const CallInfo* ci) {
+    if (!isLua(ci) || (ci->flags & LUA_CALLINFO_NATIVE) || ci->p == nullptr)
+        return true;
+    return rove_host_source(ci->p->source);
+}
+
+// Whether `slot` already holds what writing `value` would leave there, as
+// debug.getstack reads it (a helper of the host reads as nil). Numbers and
+// vectors compare by their bits, so writing back NaN or -0 changes nothing.
+static bool reads_as(const TValue* slot, const TValue* value) {
+    if (hidden_helper(slot))
+        return ttisnil(value);
+    if (ttype(slot) != ttype(value))
+        return false;
+    if (ttisnumber(slot)) {
+        const double held = nvalue(slot), written = nvalue(value);
+        return std::memcmp(&held, &written, sizeof(held)) == 0;
+    }
+#if LUA_VECTOR_DOUBLE == 0
+    if (ttisvector(slot))
+        return std::memcmp(vvalue(slot), vvalue(value), sizeof(float) * LUA_VECTOR_SIZE) == 0;
+#endif
+    return luaO_rawequalObj(slot, value) != 0;
+}
+
 int rove_vm_setstack(lua_State* L) {
     CallInfo* frame = checked_stack_frame(L, 1);
     const int index = checked_index(L, 2, 1);
-    const ptrdiff_t register_count = frame->top - frame->base;
+    // A call that ran out of memory growing the stack leaves its frame on the
+    // call stack while an xpcall handler runs, with a top past the end of the
+    // stack (LOP_CALL and luau_precall set the top before they grow it): its
+    // registers end where the stack does. Every other frame ends before that.
+    const ptrdiff_t register_count = std::min(frame->top, L->stack_last) - frame->base;
     if (register_count < 0 || index > register_count) {
         luaL_error(L, "stack index out of range");
+        return 0;
+    }
+
+    StkId slot = frame->base + (index - 1);
+    const TValue* value = luaA_toobject(L, 3);
+    // What a register can take depends on the call it belongs to. A register
+    // of a script's Luau frame (this one, or one it is calling) takes any
+    // value: interpreted code checks a value's type where it uses it. So do
+    // the arguments of this call, which returns next. The function slot of a
+    // running call and the stack of a running C function do not: the VM and
+    // the host read them back unchecked, so another value there crashed the
+    // client (numbers a script wrote, from a metamethod CreatePath called,
+    // over the registers of the frame calling CreatePath).
+    CallInfo* owner = register_owner(L, frame, slot);
+    const bool writable =
+        owner == L->ci || (slot > owner->func && slot < owner->top && !host_frame(owner));
+    if (!writable) {
+        // Writing back what was read leaves the slot as it is, so a script
+        // that saves and restores a frame's registers still can.
+        if (reads_as(slot, value))
+            return 0;
+        luaL_error(L, slot == owner->func && !host_frame(owner)
+                ? "stack index holds a running function"
+                : "stack index belongs to a running C function");
         return 0;
     }
 
     // Write the actual active register so ordinary VM reads observe the new
     // value; lua_setlocal only addresses slots with debug local metadata.
     luaC_threadbarrier(L);
-    setobj2s(L, frame->base + (index - 1), luaA_toobject(L, 3));
+    setobj2s(L, slot, value);
     return 0;
 }
 

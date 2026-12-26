@@ -1,0 +1,98 @@
+name: Windows one-line install
+
+# Runs the one-line installer on clean GitHub Windows machines the way a
+# first-time user would (irm https://rove.wtf/install.ps1 | iex), in Windows
+# PowerShell 5.1 and in PowerShell 7, then checks that Rove is installed, opens
+# and stays open, with a screenshot. Start it from the Actions tab.
+
+on:
+  workflow_dispatch:
+    inputs:
+      url:
+        description: "Installer script URL, or 'repo' for scripts/install.ps1 from this commit"
+        default: "https://rove.wtf/install.ps1"
+      tag:
+        description: "Release tag to install (empty: the newest release)"
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  install:
+    name: ${{ matrix.os }}, ${{ matrix.shell }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+        shell: [powershell, pwsh]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      ROVE_TAG: ${{ inputs.tag }}
+      SCRIPT_URL: ${{ inputs.url }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: inputs.url == 'repo'
+
+      - name: Install with the one-liner (Windows PowerShell 5.1)
+        if: matrix.shell == 'powershell'
+        shell: powershell
+        run: |
+          New-Item -ItemType Directory -Force out | Out-Null
+          "PowerShell $($PSVersionTable.PSVersion)" | Tee-Object out/install.log
+          if ($env:SCRIPT_URL -eq 'repo') { $text = Get-Content -Raw scripts/install.ps1 } else { $text = Invoke-RestMethod $env:SCRIPT_URL }
+          $text | Invoke-Expression *>&1 | Tee-Object -Append out/install.log
+
+      - name: Install with the one-liner (PowerShell 7)
+        if: matrix.shell == 'pwsh'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force out | Out-Null
+          "PowerShell $($PSVersionTable.PSVersion)" | Tee-Object out/install.log
+          if ($env:SCRIPT_URL -eq 'repo') { $text = Get-Content -Raw scripts/install.ps1 } else { $text = Invoke-RestMethod $env:SCRIPT_URL }
+          $text | Invoke-Expression *>&1 | Tee-Object -Append out/install.log
+
+      - name: Rove is installed, open, and stays open
+        shell: pwsh
+        run: |
+          $log = Get-Content -Raw out/install.log
+          if ($log -notmatch 'is installed') { throw "the installer didn't finish: $log" }
+          $exe = Get-ChildItem "$env:LOCALAPPDATA\Rove", "$env:LOCALAPPDATA\Programs\Rove" -Recurse -Filter *.exe -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -notmatch 'session-worker|uninstall' } | Select-Object -First 1
+          if (-not $exe) { throw 'Rove was not found after installing' }
+          "app: $($exe.FullName)"
+          Start-Sleep -Seconds 30
+          $running = Get-Process -Name $exe.BaseName -ErrorAction SilentlyContinue
+          if (-not $running) { throw 'the installer said it opened Rove, but Rove is not running' }
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+          $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+          [System.Drawing.Graphics]::FromImage($bmp).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+          $bmp.Save("$PWD\out\app.png")
+          "Rove is still open after 30 s"
+          $running | Stop-Process -Force
+          $worker = Get-ChildItem $exe.DirectoryName -Filter 'rove-session-worker*.exe' | Select-Object -First 1
+          if (-not $worker) { throw 'the bundled worker is missing next to the app' }
+          $out = & $worker.FullName --help 2>&1 | Out-String
+          if ($out -notmatch 'rove terminal') { throw 'the bundled worker did not start' }
+          'the bundled worker starts'
+
+      - name: Running it again while Rove is open says so and changes nothing
+        if: matrix.shell == 'pwsh'
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem "$env:LOCALAPPDATA\Rove" -Recurse -Filter *.exe | Where-Object { $_.Name -notmatch 'session-worker|uninstall' } | Select-Object -First 1
+          $app = Start-Process $exe.FullName -PassThru
+          Start-Sleep -Seconds 10
+          if ($env:SCRIPT_URL -eq 'repo') { $text = Get-Content -Raw scripts/install.ps1 } else { $text = Invoke-RestMethod $env:SCRIPT_URL }
+          $out = $text | Invoke-Expression *>&1 | Out-String
+          $out
+          Stop-Process -Id $app.Id -Force -ErrorAction SilentlyContinue
+          if ($out -notmatch 'is running') { throw 'the installer did not notice Rove was open' }
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: install-${{ matrix.os }}-${{ matrix.shell }}
+          path: out/

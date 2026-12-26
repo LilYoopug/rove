@@ -532,7 +532,7 @@ fn bulk_root_move_forwards_one_final_pose_and_noop_does_not_repeat_it() {
 }
 
 #[test]
-fn moving_a_welded_member_forwards_the_resolved_root_not_the_requested_endpoint() {
+fn a_welded_member_takes_no_cframe_and_its_root_forwards_the_move() {
     let (mut vm, mut world) = runtime();
     let delta = json!({"version":1,"delta":true,"sequence":2,"actions":[
         {"kind":"set","sequence":2,"id":"1:10","fields":{"Anchored":false}}
@@ -540,18 +540,23 @@ fn moving_a_welded_member_forwards_the_resolved_root_not_the_requested_endpoint(
     world.apply_delta(&delta).unwrap();
     let view = SharedWorldView::projected(world.view(), context());
     successful(&vm.call_with_shared_world(json!({"op":"update","delta":delta,"timeout_ms":100}), &view).unwrap()).unwrap();
-    run(&mut vm, "c=game:GetService('Players').LocalPlayer.Character;r=c.HumanoidRootPart;local w=Instance.new('WeldConstraint',c);w.Part0=r;w.Part1=c.Head;c.Head.CFrame=CFrame.new(10,5,0);assert(r.Position==Vector3.new(10,2,0))");
+    // A CFrame written to a part the root holds moves nothing and sends
+    // nothing (real 0.751 client, 24 Dec 2026, probes phys3-phys5).
+    run(&mut vm, "c=game:GetService('Players').LocalPlayer.Character;r=c.HumanoidRootPart;local w=Instance.new('WeldConstraint',c);w.Part0=r;w.Part1=c.Head;local at=r.Position;c.Head.CFrame=CFrame.new(10,5,0);assert(r.Position==at)");
+    assert!(vm.take_movement_intents().is_empty());
+    // Moved through its root, the component goes out as the root's pose.
+    run(&mut vm, "r.CFrame=CFrame.new(10,2,0);assert(c.Head.Position.X==10)");
     let commands = vm.take_movement_intents();
     assert_eq!(commands.len(), 1);
     assert_eq!(commands[0]["root_id"], "1:6");
     let mut prediction = LocalPrediction::default();
     assert_eq!(advance(&mut prediction, &world, &commands, 1.).position, [10.,2.,0.]);
-    // The existing batch rule is last endpoint wins for a shared rigid component.
-    run(&mut vm, "workspace:BulkMoveTo({r,c.Head},{CFrame.new(80,2,0),CFrame.new(30,5,0)},Enum.BulkMoveMode.FireCFrameChanged);assert(r.Position==Vector3.new(30,2,0))");
+    // BulkMoveTo passes over the part the root holds (probe phys6).
+    run(&mut vm, "workspace:BulkMoveTo({r,c.Head},{CFrame.new(80,2,0),CFrame.new(30,5,0)},Enum.BulkMoveMode.FireCFrameChanged);assert(r.Position==Vector3.new(80,2,0))");
     let commands = vm.take_movement_intents();
     assert_eq!(commands.len(), 1);
-    assert_eq!(commands[0]["cframe"]["$cframe"]["position"], json!([30.,2.,0.]));
-    assert_eq!(advance(&mut prediction, &world, &commands, 1.1).position, [30.,2.,0.]);
+    assert_eq!(commands[0]["cframe"]["$cframe"]["position"], json!([80.,2.,0.]));
+    assert_eq!(advance(&mut prediction, &world, &commands, 1.1).position, [80.,2.,0.]);
     assert_eq!(prediction.report()["accepted_pivots"], 2);
 }
 

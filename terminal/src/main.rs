@@ -21,6 +21,15 @@ extern crate self as rove_client_core;
 #[allow(dead_code)]
 mod memory_budget;
 mod search;
+// The real Roblox client's User-Agent with the live version, from the session
+// worker's own module: the engine's copy in an embedded build, the same file
+// by path otherwise.
+#[cfg(feature = "embedded-worker")]
+use headless_luau::client_version;
+#[cfg(not(feature = "embedded-worker"))]
+#[path = "../../rust-client/src/client_version.rs"]
+#[allow(dead_code)]
+mod client_version;
 mod syntax;
 mod theme;
 mod ui;
@@ -37,10 +46,30 @@ use std::{
 };
 
 const MAX_SESSION_SECONDS: u64 = 30 * 24 * 60 * 60;
+/// The Luau allocator cap (MiB). Real games run out of Luau memory ("not
+/// enough memory") below the floor: Brookhaven at 64 MiB, and at 128 MiB
+/// before the collector fitted its goal to the cap. A lower value, as older
+/// Rove apps allowed (8 MiB), is raised to it; the cap is a soft ceiling, so
+/// lighter games never use it all.
+const MIN_LUA_MEMORY_MIB: u32 = 256;
+const MAX_LUA_MEMORY_MIB: u32 = 512;
+
+/// `--lua-memory-mib`: up to 512 MiB, raised to the floor when lower.
+fn lua_memory_mib(value: &str) -> Result<u32, String> {
+    let mib: u32 = value
+        .parse()
+        .ok()
+        .filter(|v| *v <= MAX_LUA_MEMORY_MIB)
+        .ok_or("Luau memory limit must be 256..512 MiB")?;
+    if mib < MIN_LUA_MEMORY_MIB {
+        eprintln!("Luau memory limit raised from {mib} to {MIN_LUA_MEMORY_MIB} MiB: games run out of Luau memory below that");
+    }
+    Ok(mib.max(MIN_LUA_MEMORY_MIB))
+}
 #[cfg(feature = "embedded-worker")]
 const _: () = assert!(MAX_SESSION_SECONDS == headless_luau::live_session::MAX_SESSION_SECONDS);
 
-const HELP: &str = "rove terminal — live RAM, game search, and Luau\n\n  terminal/run.sh [--credential-file FILE] [--place-id ID]\n  terminal/run.sh --offline\n\n  --seconds 1..2592000    session duration (default: 3600)\n  --lua-memory-mib 8..512 Luau allocator cap (default: 32)\n  --no-physics           disable own-character physics\n  --lightweight          omit visual/audio asset properties\n  --afk                  lightweight, ask streaming servers for their minimum radius, and run 10 script frames a second while idle\n  --afk-fps 2..30        --afk with this idle frame rate\n  --job-id UUID          join this public server of the place\n  --private-link URL     join a private server share link\n  --save-game DIR        join, save everything, package it as a zip in DIR, leave\n  --purchases JSON       let this client buy developer products within a policy (also ROVE_PURCHASES; off by default)\n  --search NAME          print public Roblox search results\n  --images MODE          auto (default), blocks, off; kitty/iterm2/sixel override\n\n  Ctrl+K actions · F2 search · Alt+1/2/3 views · Ctrl+T theme · Ctrl+Q quit\n  Enter runs Luau · Alt+Enter adds a line · :run PATH loads a script\n\nWhole-client RAM uses a 128 MB soft budget, growing by 10 MB with a 10 MB buffer.\nThis includes the dashboard and is separate from the Luau script cap.\n\nSet ROVE_COOKIE_FILE or pass --credential-file. Cookies are never typed in the UI.";
+const HELP: &str = "rove terminal — live RAM, game search, and Luau\n\n  terminal/run.sh [--credential-file FILE] [--place-id ID]\n  terminal/run.sh --offline\n\n  --seconds 1..2592000    session duration (default: 3600)\n  --lua-memory-mib 256..512 Luau allocator cap (default: 512); a lower value is raised to 256\n  --no-physics           disable own-character physics\n  --lightweight          omit visual/audio asset properties\n  --afk                  lightweight, ask streaming servers for their minimum radius, and run 10 script frames a second while idle\n  --afk-fps 2..30        --afk with this idle frame rate\n  --join-only            AFK mode: join and stay connected with no Luau VM and almost no world kept\n  --proxy-file FILE      send everything through the proxy URL in FILE (SOCKS5 with UDP for joins)\n  --proxy-check          with --proxy-file: test the proxy (TCP, UDP, exit address), print JSON, exit\n  --job-id UUID          join this public server of the place\n  --private-link URL     join a private server share link\n  --save-game DIR        join, save everything, package it as a zip in DIR, leave\n  --purchases JSON       let this client buy developer products within a policy (also ROVE_PURCHASES; off by default)\n  --search NAME          print public Roblox search results\n  --images MODE          auto (default), blocks, off; kitty/iterm2/sixel override\n\n  Ctrl+K actions · F2 search · Alt+1/2/3 views · Ctrl+T theme · Ctrl+Q quit\n  Enter runs Luau · Alt+Enter adds a line · :run PATH loads a script\n\nWhole-client RAM uses a 128 MB soft budget, growing by 10 MB with a 10 MB buffer.\nThis includes the dashboard and is separate from the Luau script cap.\n\nSet ROVE_COOKIE_FILE or pass --credential-file. Cookies are never typed in the UI.";
 
 fn main() {
     // Live sessions queue updates for objects that haven't arrived yet instead
@@ -75,6 +104,11 @@ fn run() -> Result<(), String> {
             "--no-physics" => options.physics = false,
             "--lightweight" => options.lightweight = true,
             "--afk" => options.afk = true,
+            "--join-only" => options.join_only = true,
+            "--proxy-check" => options.proxy_check = true,
+            "--proxy-file" => {
+                options.proxy_file = Some(PathBuf::from(args.next().ok_or("Missing proxy file path")?))
+            }
             "--afk-fps" => {
                 options.afk = true;
                 options.afk_fps = Some(
@@ -107,13 +141,7 @@ fn run() -> Result<(), String> {
                     .ok_or("Duration must be 1..2592000 seconds (30 days)")?
             }
             "--lua-memory-mib" => {
-                options.memory_mib = args
-                    .next()
-                    .ok_or("Missing memory limit")?
-                    .parse()
-                    .ok()
-                    .filter(|v| (8..=512).contains(v))
-                    .ok_or("Luau memory limit must be 8..512 MiB")?
+                options.memory_mib = lua_memory_mib(&args.next().ok_or("Missing memory limit")?)?
             }
             "--search" => query = Some(args.next().ok_or("Missing search query")?),
             "--job-id" => {
@@ -135,7 +163,15 @@ fn run() -> Result<(), String> {
             _ => return Err(format!("Unknown option {arg}. Use --help.")),
         }
     }
+    if options.join_only && (options.save_game.is_some() || options.purchases.is_some()) {
+        return Err("--join-only runs no scripts and keeps no world: it can't save a game or buy anything".into());
+    }
+    if options.proxy_check && options.proxy_file.is_none() {
+        return Err("--proxy-check needs --proxy-file".into());
+    }
     if worker {
+        // A proxy check joins nothing.
+        let target = target.or(options.proxy_check.then_some(Target::Sandbox));
         return backend::worker(target.ok_or("Worker needs a target")?, options);
     }
     if let Some(query) = query {
@@ -168,4 +204,30 @@ fn run() -> Result<(), String> {
     let result = app.run(&mut terminal).map_err(|e| e.to_string());
     app.images.borrow().cleanup();
     result
+}
+
+#[cfg(test)]
+mod help_tests {
+    /// The help names the Luau cap a session really starts with.
+    #[test]
+    fn help_states_the_default_luau_memory_cap() {
+        let default = super::Options::default().memory_mib;
+        assert!(
+            super::HELP.contains(&format!("Luau allocator cap (default: {default})")),
+            "{}",
+            super::HELP
+        );
+    }
+
+    /// No session starts with less Luau memory than games need: a lower value
+    /// (older apps sent as little as 8) is raised to the floor.
+    #[test]
+    fn luau_memory_below_the_floor_is_raised_to_it() {
+        let parsed: Vec<_> = ["8", "64", "255", "256", "384", "512"].iter().map(|v| super::lua_memory_mib(v)).collect();
+        assert_eq!(parsed, [Ok(256), Ok(256), Ok(256), Ok(256), Ok(384), Ok(512)]);
+        for bad in ["513", "4096", "-1", "lots", ""] {
+            assert_eq!(super::lua_memory_mib(bad), Err("Luau memory limit must be 256..512 MiB".into()), "{bad}");
+        }
+        assert!(super::HELP.contains("--lua-memory-mib 256..512"));
+    }
 }

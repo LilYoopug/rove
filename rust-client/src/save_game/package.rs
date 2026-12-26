@@ -496,6 +496,15 @@ impl AssetCache {
     }
 }
 
+/// The CDN fetchers' agent: no cookie, and the real client's User-Agent.
+fn cdn_agent(user_agent: &str) -> ureq::Agent {
+    crate::egress::agent_builder().timeout(Duration::from_secs(60)).redirects(0).user_agent(user_agent).build()
+}
+
+fn cdn_get(cdn: &ureq::Agent, url: &str) -> ureq::Request {
+    cdn.get(url).set("Accept-Encoding", "identity")
+}
+
 /// Fetch a file from Roblox's CDN (no cookie), as the CDN stores it.
 fn fetch_cdn(cdn: &ureq::Agent, location: &str) -> Result<Vec<u8>, String> {
     let mut url = url::Url::parse(location).map_err(|_| "bad location")?;
@@ -504,7 +513,7 @@ fn fetch_cdn(cdn: &ureq::Agent, location: &str) -> Result<Vec<u8>, String> {
         if url.scheme() != "https" || !(host.ends_with(".rbxcdn.com") || host == "rbxcdn.com" || host == "contentdelivery.roblox.com") {
             return Err("asset location outside Roblox's CDN".into());
         }
-        let response = match cdn.get(url.as_str()).set("Accept-Encoding", "identity").call() {
+        let response = match cdn_get(cdn, url.as_str()).call() {
             Ok(r) => r,
             Err(ureq::Error::Status(_, r)) => r,
             Err(_) => return Err("download failed".into()),
@@ -566,6 +575,9 @@ fn download_assets(dir: &Path, account: &RobloxSession, ids: &[u64], timing: &Ti
     let cache = AssetCache::open();
     let cache = cache.as_ref();
     let located_after = Mutex::new(None::<Duration>);
+    // One version for the whole download (it may wait for clientsettings).
+    let user_agent = crate::client_version::current_app_user_agent();
+    let user_agent = user_agent.as_str();
     let fail = |id: u64, error: String| {
         results.lock().unwrap().insert(id, Downloaded { file: None, bytes: 0, kind: "unknown", error: Some(error), asset_type: None });
         done.fetch_add(1, Ordering::Relaxed);
@@ -630,7 +642,7 @@ fn download_assets(dir: &Path, account: &RobloxSession, ids: &[u64], timing: &Ti
             let stop = stop.clone();
             let locating_done = locating_done.clone();
             scope.spawn(move || {
-                let cdn = ureq::AgentBuilder::new().timeout(Duration::from_secs(60)).redirects(0).build();
+                let cdn = cdn_agent(user_agent);
                 loop {
                     if stop.load(Ordering::Relaxed) {
                         break;
@@ -1298,6 +1310,28 @@ fn dos_now() -> (u16, u16) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A save's CDN fetch carries the real client's User-Agent, and otherwise
+    /// the request it sent before (no cookie, Accept-Encoding: identity).
+    #[test]
+    fn cdn_fetches_send_the_real_client_user_agent() {
+        use crate::client_version::wire;
+        let user_agent = crate::client_version::app_user_agent("0.751.0.7511587");
+        let (base, read) = wire::serve_one("200 OK", "{}");
+        let response = cdn_get(&cdn_agent(&user_agent), &format!("{base}/hash")).call().unwrap();
+        assert_eq!(response.status(), 200);
+        let request = read.join().unwrap();
+        assert_eq!(request.line, "GET /hash HTTP/1.1");
+        assert_eq!(
+            wire::lines(&request),
+            [
+                format!("Host: {}", base.trim_start_matches("http://")).as_str(),
+                "User-Agent: Roblox/DarwinRobloxApp/0.751.0.7511587 (GlobalDist; RobloxDirectDownload)",
+                "Accept: */*",
+                "Accept-Encoding: identity",
+            ]
+        );
+    }
 
     /// Check a saved place: `ROVE_SAVE_RBXL=/path/place.rbxl cargo test --lib
     /// saved_place_reads_back -- --ignored --nocapture`. Reads it with

@@ -126,7 +126,7 @@ fn open_data_dir(state: State<'_, AppState>) -> Res<()> {
 /// browser-origin list don't apply.
 async fn reports_post(path: &str, body: Value) -> Res<Value> {
     let reply = reqwest::Client::new()
-        .post(format!("https://149-28-67-232.sslip.io{path}"))
+        .post(format!("https://api.rove.wtf{path}"))
         .json(&body)
         .timeout(std::time::Duration::from_secs(20))
         .send()
@@ -165,7 +165,7 @@ fn discord_open(poll: String, code: String) -> Res<()> {
     if !plain(&poll, 64) || !plain(&code, 8) {
         return Err("Bad sign-in request".into());
     }
-    let url = format!("https://149-28-67-232.sslip.io/api/discord/start?poll={poll}&code={code}");
+    let url = format!("https://api.rove.wtf/api/discord/start?poll={poll}&code={code}");
     let mut command = if cfg!(target_os = "macos") {
         std::process::Command::new("open")
     } else if cfg!(windows) {

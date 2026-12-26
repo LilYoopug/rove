@@ -1,9 +1,44 @@
-use std::os::raw::{c_int, c_void};
+use std::os::raw::{c_char, c_int, c_void};
 use std::{mem, ptr};
 
 use crate::error::Result;
 use crate::userdata::collect_userdata;
-use crate::util::{TypeKey, check_stack, get_metatable_ptr, push_table, rawset_field};
+use crate::util::{TypeKey, check_stack, push_table, rawset_field};
+
+// Rove (rust-runtime-sys vm_userdata.cpp): what a userdata is. A script can
+// put any metatable on any value (setrawmetatable), so a metatable does not
+// say what a userdata holds: every userdata made here keeps a stamp slot after
+// its value, set to the metatable it is given here, its type for good.
+unsafe extern "C-unwind" {
+    /// `lua_setmetatable(state, -2)` for a userdata just made here (with a
+    /// stamp slot, see `push_userdata`), which also records the metatable on
+    /// top as its type.
+    pub(crate) fn rove_userdata_settype(state: *mut ffi::lua_State);
+    /// Pushes a new userdata of `size` bytes (the value, then the stamp)
+    /// with the destructor `dtor` and the metatable at `metatable` as its
+    /// type; returns its data.
+    pub(crate) fn rove_userdata_new(
+        state: *mut ffi::lua_State,
+        size: usize,
+        dtor: ffi::lua_Destructor,
+        metatable: c_int,
+    ) -> *mut c_void;
+    /// Whether the value at `index` was made here with the metatable at
+    /// `metatable`.
+    pub(crate) fn rove_userdata_is(state: *mut ffi::lua_State, index: c_int, metatable: c_int) -> c_int;
+    /// The metatable a userdata was made with here, whatever its metatable
+    /// is now; null for any other value.
+    pub(crate) fn rove_userdata_type_metatable(state: *mut ffi::lua_State, index: c_int) -> *const c_void;
+    /// The same, only while that is still the userdata's metatable.
+    pub(crate) fn rove_userdata_own_metatable(state: *mut ffi::lua_State, index: c_int) -> *const c_void;
+    /// What a value is, for argument errors: its typeof, a userdata named by
+    /// the `__type` of the metatable it has now (copy the name before running
+    /// anything).
+    pub(crate) fn rove_value_typename(state: *mut ffi::lua_State, index: c_int, len: *mut usize) -> *const c_char;
+}
+
+/// The stamp slot after a userdata's value (see `rove_userdata_settype`).
+pub(crate) const USERDATA_STAMP_SIZE: usize = mem::size_of::<*const c_void>();
 
 // Pushes the userdata and attaches a metatable with __gc method.
 // Internally uses 3 stack spaces, does not call checkstack.
@@ -14,7 +49,7 @@ pub(crate) unsafe fn push_internal_userdata<T: TypeKey>(
 ) -> Result<*mut T> {
     let ud_ptr = push_userdata(state, t, protect)?;
     get_internal_metatable::<T>(state);
-    ffi::lua_setmetatable(state, -2);
+    rove_userdata_settype(state);
     Ok(ud_ptr)
 }
 
@@ -61,11 +96,13 @@ pub(crate) unsafe fn get_internal_userdata<T: TypeKey>(
     index: c_int,
     mut type_mt_ptr: *const c_void,
 ) -> *mut T {
-    let ud = ffi::lua_touserdata(state, index) as *mut T;
-    if ud.is_null() {
+    // Rove: only a userdata made with that metatable that still has it (see
+    // `rove_userdata_settype`): scripts reach these values through getgc and
+    // can copy their metatables.
+    let mt_ptr = rove_userdata_own_metatable(state, index);
+    if mt_ptr.is_null() {
         return ptr::null_mut();
     }
-    let mt_ptr = get_metatable_ptr(state, index);
     if type_mt_ptr.is_null() {
         get_internal_metatable::<T>(state);
         type_mt_ptr = ffi::lua_topointer(state, -1);
@@ -74,7 +111,7 @@ pub(crate) unsafe fn get_internal_userdata<T: TypeKey>(
     if mt_ptr != type_mt_ptr {
         return ptr::null_mut();
     }
-    ud
+    ffi::lua_touserdata(state, index) as *mut T
 }
 
 // Internally uses 3 stack spaces, does not call checkstack.
@@ -86,9 +123,15 @@ pub(crate) unsafe fn push_uninit_userdata<T>(state: *mut ffi::lua_State, protect
 }
 
 // Internally uses 3 stack spaces, does not call checkstack.
+// Rove: with an empty stamp slot after the value (see `rove_userdata_settype`).
 #[inline]
 pub(crate) unsafe fn push_userdata<T>(state: *mut ffi::lua_State, t: T, protect: bool) -> Result<*mut T> {
-    let size = const { mem::size_of::<T>() };
+    // At least a pointer wide, so a binding userdata is never as short as
+    // the one other kind with an inline destructor (vm_userdata.h).
+    let size = const {
+        assert!(mem::size_of::<T>() >= mem::size_of::<*const c_void>());
+        mem::size_of::<T>() + USERDATA_STAMP_SIZE
+    };
 
     #[cfg(not(feature = "luau"))]
     let ud_ptr =
@@ -100,7 +143,16 @@ pub(crate) unsafe fn push_userdata<T>(state: *mut ffi::lua_State, t: T, protect:
     })? as *mut T;
 
     ptr::write(ud_ptr, t);
+    clear_userdata_stamp::<T>(ud_ptr);
     Ok(ud_ptr)
+}
+
+/// Empties the stamp slot of a userdata just allocated for a `T` with
+/// `USERDATA_STAMP_SIZE` spare bytes, so that reused memory cannot hold an
+/// old stamp (`rove_userdata_settype` fills it with the metatable).
+#[inline(always)]
+pub(crate) unsafe fn clear_userdata_stamp<T>(ud_ptr: *mut T) {
+    ptr::write_unaligned((ud_ptr as *mut u8).add(mem::size_of::<T>()) as *mut *const c_void, ptr::null());
 }
 
 #[inline]
