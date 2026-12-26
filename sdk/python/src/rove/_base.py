@@ -8,7 +8,7 @@ import platform
 import random
 import ssl
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, Generic, Mapping, Optional, TypeVar
+from typing import Any, Callable, Dict, Generic, Iterator, Mapping, Optional, TypeVar
 
 from ._version import __version__
 from ._wire import Endpoint, Headers, parse_base_url
@@ -26,6 +26,7 @@ __all__ = [
     "gone_after_retry",
     "user_agent",
     "NO_BODY",
+    "RequestHeaders",
 ]
 
 DEFAULT_BASE_URL = "https://api.rove.wtf/api/v1"
@@ -44,6 +45,68 @@ def user_agent(extra: Optional[str] = None) -> str:
     """``rove-sdk-python/1.0.0 (Python 3.12.3; Linux)``, plus your own part."""
     base = f"rove-sdk-python/{__version__} (Python {platform.python_version()}; {platform.system() or 'unknown'})"
     return f"{base} {extra.strip()}" if extra and extra.strip() else base
+
+
+class RequestHeaders:
+    """The headers of one request. Not a dict on purpose: its repr shows ``Authorization: Bearer
+    rove_<id>_…``, because error reporters (Sentry and the like, ``traceback`` with
+    ``capture_locals``) record the local variables of the frames an exception passes through, and a
+    dict there would hand them the whole key."""
+
+    __slots__ = ("_items",)
+
+    def __init__(self, items: Optional[Mapping[str, str]] = None) -> None:
+        self._items: Dict[str, str] = {}
+        if items:
+            self.update(items)
+
+    def __setitem__(self, name: str, value: str) -> None:
+        for existing in list(self._items):
+            if existing.lower() == name.lower():
+                del self._items[existing]
+        self._items[name] = value
+
+    def __getitem__(self, name: str) -> str:
+        for existing, value in self._items.items():
+            if existing.lower() == name.lower():
+                return value
+        raise KeyError(name)
+
+    def get(self, name: str, default: Optional[str] = None) -> Optional[str]:
+        try:
+            return self[name]
+        except KeyError:
+            return default
+
+    def update(self, other: Mapping[str, str]) -> None:
+        for name, value in other.items():
+            self[name] = value
+
+    def items(self) -> "list[tuple[str, str]]":
+        return list(self._items.items())
+
+    def __iter__(self) -> "Iterator[str]":
+        return iter(list(self._items))
+
+    def __len__(self) -> int:
+        return len(self._items)
+
+    def __contains__(self, name: object) -> bool:
+        return isinstance(name, str) and any(k.lower() == name.lower() for k in self._items)
+
+    def __repr__(self) -> str:
+        shown = {k: (_hide_key(v) if k.lower() == "authorization" else v) for k, v in self._items.items()}
+        return f"RequestHeaders({shown!r})"
+
+    def __reduce__(self) -> Any:
+        raise TypeError("request headers hold the API key; they aren't pickled")
+
+
+def _hide_key(value: str) -> str:
+    scheme, _, token = value.partition(" ")
+    parts = token.split("_")
+    shown = f"rove_{parts[1]}_…" if len(parts) >= 3 and parts[0] == "rove" else "…"
+    return f"{scheme} {shown}"
 
 
 class _NoBody:
@@ -86,6 +149,9 @@ class Config:
             raise RoveError(
                 "No API key: pass api_key=... or set ROVE_API_KEY. Make one on play.rove.wtf: Settings -> API keys."
             )
+        if not isinstance(key, str) or any(not 0x21 <= ord(ch) <= 0x7E for ch in key.strip()):
+            # Never echoed: a header error would otherwise print the key.
+            raise RoveError("That API key has a space, a line break or a character no key has (keys look like rove_<id>_<secret>)")
         url = base_url or next((os.environ[name] for name in BASE_URL_ENV if os.environ.get(name)), None) or DEFAULT_BASE_URL
         endpoint = parse_base_url(url)
         if not endpoint.prefix:  # a bare origin (https://api.rove.wtf): the API is under /api/v1
@@ -132,8 +198,8 @@ class Config:
         root = prefix[: -len("/api/v1")] if prefix.endswith("/api/v1") else ""
         return Endpoint(self.endpoint.scheme, self.endpoint.host, self.endpoint.port, ""), root + "/mcp"
 
-    def base_headers(self, auth: bool = True) -> Dict[str, str]:
-        out = {"User-Agent": self.user_agent, "Accept": "application/json"}
+    def base_headers(self, auth: bool = True) -> RequestHeaders:
+        out = RequestHeaders({"User-Agent": self.user_agent, "Accept": "application/json"})
         out.update(self.headers)
         if auth:
             out["Authorization"] = f"Bearer {self.api_key}"

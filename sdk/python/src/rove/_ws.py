@@ -20,9 +20,15 @@ import struct
 import threading
 import time
 from dataclasses import dataclass
-from typing import List, Mapping, Optional, Tuple, Union
+from typing import TYPE_CHECKING, List, Mapping, Optional, Tuple, Union
 
 from ._wire import Endpoint, Headers, ResponseParser, build_request
+
+if TYPE_CHECKING:  # pragma: no cover
+    from ._base import RequestHeaders
+
+#: Request headers: a mapping, or the SDK's own RequestHeaders (which keeps the key out of reprs).
+HeaderSource = Union[Mapping[str, str], "RequestHeaders"]
 
 __all__ = [
     "WSProtocol",
@@ -295,7 +301,7 @@ class WSProtocol:
         return build_frame(OP_CLOSE, data)
 
 
-def handshake(endpoint: Endpoint, target: str, headers: Mapping[str, str]) -> Tuple[bytes, str]:
+def handshake(endpoint: Endpoint, target: str, headers: HeaderSource) -> Tuple[bytes, str]:
     """The upgrade request and the ``Sec-WebSocket-Key`` it carries."""
     key = base64.b64encode(os.urandom(16)).decode("ascii")
     items = [
@@ -354,7 +360,7 @@ class SyncWebSocket:
         cls,
         endpoint: Endpoint,
         target: str,
-        headers: Mapping[str, str],
+        headers: HeaderSource,
         *,
         timeout: float,
         ssl_context: Optional[ssl.SSLContext] = None,
@@ -368,6 +374,7 @@ class SyncWebSocket:
             data, key = handshake(endpoint, target, headers)
             sock.settimeout(timeout)
             sock.sendall(data)
+            del data  # it holds the key in clear; error reporters record frame locals
             parser = ResponseParser("GET", upgrade=True)
             while not parser.done:
                 chunk = sock.recv(65536)
@@ -546,7 +553,7 @@ class AsyncWebSocket:
         cls,
         endpoint: Endpoint,
         target: str,
-        headers: Mapping[str, str],
+        headers: HeaderSource,
         *,
         timeout: float,
         ssl_context: Optional[ssl.SSLContext] = None,
@@ -559,6 +566,7 @@ class AsyncWebSocket:
         try:
             data, key = handshake(endpoint, target, headers)
             writer.write(data)
+            del data  # it holds the key in clear; error reporters record frame locals
             await asyncio.wait_for(writer.drain(), timeout)
             parser = ResponseParser("GET", upgrade=True)
             deadline = time.monotonic() + timeout

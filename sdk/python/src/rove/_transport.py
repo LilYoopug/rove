@@ -8,7 +8,7 @@ import socket
 import ssl
 import threading
 import time
-from typing import Any, List, Optional, Tuple
+from typing import Any, List, Mapping, Optional, Tuple, cast
 
 from ._base import Config, Op, Response, RetryPolicy, T, TransportFailure, gone_after_retry
 from ._wire import MAX_BODY, Endpoint, Headers, HTTPProtocolError, encode_query
@@ -193,7 +193,8 @@ class SyncTransport:
             h.timeout = timeout
             if h.sock is not None:
                 h.sock.settimeout(timeout)
-            h.request(op.method, target, body=body, headers=headers)
+            # http.client only iterates the names and calls items(); RequestHeaders isn't a dict on purpose.
+            h.request(op.method, target, body=body, headers=cast(Mapping[str, str], headers))
         except socket.timeout as exc:
             conn.close()
             raise TransportFailure("send", exc, timeout=True, reused=reused) from exc

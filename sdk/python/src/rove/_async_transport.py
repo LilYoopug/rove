@@ -126,7 +126,6 @@ class AsyncTransport:
             headers["Content-Type"] = "application/json"
         if op.headers:
             headers.update(op.headers)
-        data = build_request(op.method, target, endpoint.host_header, headers.items(), body)
         key = (endpoint.scheme, endpoint.host, endpoint.port)
         started = time.monotonic()
         conn = self._pool.take(key)
@@ -140,7 +139,8 @@ class AsyncTransport:
                 raise TransportFailure("connect", exc) from exc
             conn = _AConn(reader, writer, key)
         try:
-            conn.writer.write(data)
+            # Built here and never kept in a variable: the raw request holds the key in clear.
+            conn.writer.write(build_request(op.method, target, endpoint.host_header, headers.items(), body))
             await asyncio.wait_for(conn.writer.drain(), timeout)
         except asyncio.TimeoutError as exc:
             conn.close()

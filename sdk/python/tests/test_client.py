@@ -691,3 +691,58 @@ def test_client_ids_beyond_32_bits_are_refused(rove, mock):
     assert len(mock.state.requests) == seen
     with pytest.raises(NotFoundError):  # the largest id is still sent (and isn't one of yours)
         rove.clients.stop([2**32 - 1])
+
+
+def _failure_with_locals(call):
+    """The text an error reporter that records frame locals would keep for ``call``'s error."""
+    import traceback
+
+    try:
+        call()
+    except Exception as exc:  # noqa: BLE001 - any error will do
+        return "".join(traceback.TracebackException.from_exception(exc, capture_locals=True).format())
+    raise AssertionError("no error")
+
+
+def _unused_port():
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+
+def test_the_key_stays_out_of_frame_locals(mock):
+    """Sentry and the like record the local variables of every frame an exception passed through:
+    the request headers there show the key's public part only."""
+    import asyncio
+
+    from rove import AsyncRove
+    from rove._base import RequestHeaders
+
+    url = f"http://127.0.0.1:{_unused_port()}/api/v1"
+    dead = Rove(KEY, base_url=url, max_retries=0)
+    texts = [
+        _failure_with_locals(dead.status),
+        _failure_with_locals(lambda: dead.events(max_reconnect_attempts=0).next_event(timeout=5)),
+        _failure_with_locals(lambda: asyncio.run(AsyncRove(KEY, base_url=url, max_retries=0).status())),
+    ]
+    mock.state.ws_refusals.append((400, error_body("bad_request", "There is no event kind x"), {}))
+    texts.append(_failure_with_locals(lambda: Rove(KEY, base_url=mock.url).events().next_event(timeout=5)))
+    secret = KEY.split("_", 2)[2]
+    assert all(secret not in text for text in texts)
+    assert "rove_0123456789ab_…" in texts[0]  # the headers are there, masked
+    headers = RequestHeaders({"authorization": "Bearer " + KEY, "X-Other": "1"})
+    headers["Authorization"] = "Bearer " + KEY  # one header whatever the case
+    assert headers.items() == [("X-Other", "1"), ("Authorization", "Bearer " + KEY)]
+    assert secret not in repr(headers) and "Bearer rove_0123456789ab_…" in repr(headers)
+    with pytest.raises(TypeError):
+        __import__("pickle").dumps(headers)
+
+
+def test_a_key_with_a_line_break_is_refused_without_echoing_it():
+    for bad in ("rove_0123456789ab_" + "C" * 20 + "\n" + "C" * 22, "rove_0123456789ab_" + "C" * 42 + "é", "rove 0123"):
+        with pytest.raises(RoveError) as info:
+            Rove(bad)
+        assert bad.strip() not in str(info.value) and "CCCC" not in str(info.value)
+    assert Rove("  " + KEY + "\n").key_hint == "rove_0123456789ab_…"  # surrounding whitespace is trimmed
