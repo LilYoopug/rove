@@ -8817,6 +8817,11 @@ fn canvas_position(lua: &mlua::Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Op
 /// keeps it inside the canvas (which a script read does too).
 fn clamped_canvas_position(ctx: &WorldRef, id: &str) -> ([f64; 2], [f64; 2]) {
     let before = read_vec2(ctx, id, "CanvasPosition").unwrap_or([0.; 2]);
+    // A frame at the top left is inside any canvas: nothing to lay out (a
+    // watched ScrollingFrame is checked at every change to its tree).
+    if before == [0., 0.] {
+        return (before, before);
+    }
     let _ = scroll_by(ctx, id, [0., 0.]);
     (before, read_vec2(ctx, id, "CanvasPosition").unwrap_or([0.; 2]))
 }
