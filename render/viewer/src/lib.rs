@@ -530,13 +530,28 @@ impl SceneView {
 
     /// The explorer id of the part under a point of the canvas (CSS pixels).
     pub fn pick(&self, x: f32, y: f32) -> Option<String> {
+        let ray = self.screen_ray(x, y)?;
+        let (id, _) = picking::nearest(&ray, &self.picks)?;
+        self.scene.parts.get(&id).map(|p| p.instance.clone())
+    }
+
+    /// Where a click at a point of the canvas (CSS pixels) would walk to: the nearest solid part
+    /// the ray through it meets (characters and see-through parts let it pass, as they let the
+    /// camera pass) and the point of the world where it meets it.
+    pub fn pick_point(&self, x: f32, y: f32) -> Option<(String, Vec3)> {
+        let ray = self.screen_ray(x, y)?;
+        let (id, along) = picking::nearest(&ray, self.picks.iter().filter(|t| t.solid))?;
+        let part = self.scene.parts.get(&id)?;
+        Some((part.instance.clone(), ray.origin + ray.dir * along))
+    }
+
+    /// The ray from the camera through a point of the canvas (CSS pixels).
+    fn screen_ray(&self, x: f32, y: f32) -> Option<picking::Ray> {
         let (w, h) = self.viewport;
         if w <= 0.0 || h <= 0.0 {
             return None;
         }
-        let ray = self.camera.ray(2.0 * x / w - 1.0, 1.0 - 2.0 * y / h);
-        let (id, _) = picking::nearest(&ray, &self.picks)?;
-        self.scene.parts.get(&id).map(|p| p.instance.clone())
+        Some(self.camera.ray(2.0 * x / w - 1.0, 1.0 - 2.0 * y / h))
     }
 
     /// Name tags for the characters, in canvas CSS pixels.
@@ -798,6 +813,10 @@ impl Viewer {
         self.view.pick(x, y)
     }
 
+    pub fn pick_point(&self, x: f32, y: f32) -> Option<(String, [f32; 3])> {
+        self.view.pick_point(x, y).map(|(id, at)| (id, at.to_array()))
+    }
+
     pub fn select(&mut self, instance: Option<&str>) {
         self.view.select(instance);
     }
@@ -944,10 +963,40 @@ mod tests {
         v.build(Quality::Low, true);
         assert_eq!(v.pick(400.0, 300.0).as_deref(), Some("i1"));
         assert_eq!(v.pick(5.0, 5.0), None);
+        // The point a click meets: the near face of the 2-stud block at (10, 1, 0).
+        let (id, at) = v.pick_point(400.0, 300.0).unwrap();
+        assert_eq!(id, "i1");
+        assert!(at.distance(Vec3::new(10.0, 1.0, 1.0)) < 1e-3, "on the block's near face: {at}");
+        assert_eq!(v.pick_point(5.0, 5.0), None);
         v.select(Some("i1"));
         v.build(Quality::Low, true);
         assert_eq!(v.list.lines.len(), 24, "a selection box");
         assert_eq!(v.list.instances[0].params[2] & flags::SELECTED, flags::SELECTED);
+    }
+
+    #[test]
+    fn a_click_walks_through_glass_to_the_part_behind_it() {
+        // A see-through pane (transparency 200 of 255) in front of a block.
+        let pane = Record::PartNew {
+            id: 2,
+            look: Look { shape: Shape::Block, flags: 0, size: [6.0, 6.0, 0.2], color: [200, 220, 255], transparency: 200, reflectance: 0, material: 256 },
+            pose: Pose { position: [0.0, 1.0, 6.0], rotation: [0.0, 0.0, 0.0, 1.0] },
+            group: 0,
+            name: "Pane".into(),
+            instance: "i2".into(),
+        };
+        let mut v = view_with(vec![part(1, 0.0, 0, 256), pane]);
+        v.camera.set_mode(CameraMode::Fly);
+        v.camera.eye = Vec3::new(0.0, 1.0, 20.0);
+        v.camera.yaw = 0.0;
+        v.camera.pitch = 0.0;
+        v.update(16.0);
+        v.viewport = (800.0, 600.0);
+        v.build(Quality::Low, true);
+        assert_eq!(v.pick(400.0, 300.0).as_deref(), Some("i2"), "a click selects the pane");
+        let (id, at) = v.pick_point(400.0, 300.0).unwrap();
+        assert_eq!(id, "i1", "a walk goes through it");
+        assert!(at.distance(Vec3::new(0.0, 1.0, 1.0)) < 1e-3, "{at}");
     }
 
     #[test]

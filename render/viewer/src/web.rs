@@ -316,6 +316,17 @@ impl Viewer {
         self.inner.as_ref().and_then(|i| i.viewer.pick(x as f32, y as f32)).map(JsValue::from).unwrap_or(JsValue::NULL)
     }
 
+    /// `{id, position: [x, y, z]}`: where a click at a point of the canvas (CSS pixels) would walk
+    /// to, the nearest solid part the ray through it meets (characters and see-through parts let
+    /// it pass) and the point on it, or null.
+    pub fn pick_point(&self, x: f64, y: f64) -> JsValue {
+        let Some((id, at)) = self.inner.as_ref().and_then(|i| i.viewer.pick_point(x as f32, y as f32)) else { return JsValue::NULL };
+        let out = Object::new();
+        set(&out, "id", id.as_str());
+        set(&out, "position", at.iter().map(|v| JsValue::from_f64(*v as f64)).collect::<Array>());
+        out.into()
+    }
+
     /// Selects a part by explorer id (null: nothing).
     pub fn select(&mut self, instance_id: JsValue) {
         if let Some(inner) = self.inner.as_mut() {

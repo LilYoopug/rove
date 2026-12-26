@@ -87,7 +87,9 @@ while `more`, else every 100 ms; `scene_asset` for meshes, at most 4 at a time; 
 The JavaScript API is section 2 of the wave C UI contract (`Viewer.create(canvas, {quality})`, `apply_frame`,
 `missing_meshes`, `add_mesh`, `mesh_failed`, `set_camera`, `pointer`, `key`, `resize`, `frame`, `pick`,
 `select`, `focus_point`, `labels`, `stats`, `destroy`). Extras: `apply_frame_at(bytes, t_ms)`, `set_quality`,
-`camera()`, and the module functions `version()` and `synthetic(name, parts)`. Copy `pkg/rove_render.js`,
+`camera()`, `pick_point(x, y)` (`{id, position: [x, y, z]}`: the nearest solid part under a canvas point,
+characters and see-through parts let through, and where the ray meets it, for the app's click-to-walk), and the
+module functions `version()` and `synthetic(name, parts)`. Copy `pkg/rove_render.js`,
 `pkg/rove_render_bg.wasm` and `pkg/snippets/` together. A page with a Content-Security-Policy needs
 `script-src 'self' 'wasm-unsafe-eval'`.
 
