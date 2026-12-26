@@ -40,7 +40,7 @@
     "./package.json": "./package.json"
   },
   "bin": {
-    "rove-sdk": "./dist/esm/cli.js"
+    "rove-sdk": "dist/esm/cli.js"
   },
   "files": [
     "dist/",
