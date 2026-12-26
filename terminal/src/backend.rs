@@ -352,7 +352,9 @@ pub fn worker(target: Target, options: Options) -> Result<(), String> {
             return Ok(());
         }
     }
-    if options.afk {
+    // AFK mode reports its streaming capacity like a low-memory client, so
+    // a StreamingEnabled server sends only its minimum radius (it is dropped).
+    if options.afk || options.join_only {
         std::env::set_var("ROVE_AFK", "1");
     }
     if let Some(fps) = options.afk_fps {
@@ -719,7 +721,7 @@ fn join_session(
                 let report = if options.join_only {
                     // AFK mode: no VM, no assets, no purchases; only the connection.
                     resolver = join_coordinator::TeleportResolver::spawn(account.fork().map_err(|e| e.to_string())?, user_id, budget.token(cancel));
-                    headless_luau::live_session::run_presence(&allocation, left)
+                    headless_luau::live_session::run_presence(&allocation, left, Some(control.clone()))
                 } else {
                     let assets = Arc::new(headless_luau::animation_assets::AnimationAssetBackend::authenticated(headless_luau::engine_services::local_text::default_content_root(), account.fork().map_err(|e| e.to_string())?.with_asset_place(allocation.place_id)));
                     if let Some(ui) = control.ui() {
@@ -772,7 +774,7 @@ fn join_session(
                 }
             };
             let mut public = json!({});
-            for key in ["ok", "stage", "error", "transport_error", "stopped_by_user", "connected_seconds", "elapsed_seconds", "close_kind", "close_code", "application_close", "receive_failure", "transport_driver_notes", "player_spawned", "application_messages_received", "application_ping_requests_received", "application_ping_replies_sent", "peak_kernel_resident_bytes", "owned_part_physics", "physics_contact_packets_sent", "character_physics", "remote_client_replies_sent", "remote_server_calls_sent", "remote_server_results_received", "remote_server_errors_received", "remote_rpc_pending", "remote_rpc_pending_details", "remote_receive_error", "engine_error", "streaming_ready_sent", "streaming", "world_nodes", "instance_state_replication", "unknown_datagrams", "fragmented_datagrams", "unhandled_game_packets", "unreliable_packets_received", "quic_datagram_frames_received", "unreliable_channels_received", "unreliable_channel_mappings", "world_stage_timings", "attribute_receipts", "archivable_receipts", "time_sync", "remote_client_callback_successes", "remote_client_callback_errors", "last_client_callback_error", "client_version"] {
+            for key in ["ok", "stage", "error", "transport_error", "stopped_by_user", "connected_seconds", "elapsed_seconds", "close_kind", "close_code", "application_close", "receive_failure", "transport_driver_notes", "player_spawned", "application_messages_received", "application_ping_requests_received", "application_ping_replies_sent", "peak_kernel_resident_bytes", "owned_part_physics", "physics_contact_packets_sent", "character_physics", "remote_client_replies_sent", "remote_server_calls_sent", "remote_server_results_received", "remote_server_errors_received", "remote_rpc_pending", "remote_rpc_pending_details", "remote_receive_error", "engine_error", "streaming_ready_sent", "streaming", "world_nodes", "instance_state_replication", "unknown_datagrams", "fragmented_datagrams", "unhandled_game_packets", "unreliable_packets_received", "quic_datagram_frames_received", "unreliable_channels_received", "unreliable_channel_mappings", "world_stage_timings", "attribute_receipts", "archivable_receipts", "time_sync", "remote_client_callback_successes", "remote_client_callback_errors", "last_client_callback_error", "client_version", "afk", "presence", "join_only"] {
                 if let Some(value) = report.get(key) { public[key] = value.clone(); }
             }
             // Why the Luau engine stopped, when it did: the session's own error
@@ -785,7 +787,10 @@ fn join_session(
             public["host_stage_timings"] = report["engine_runtime"]["runtime"]["diagnostics"]["host_stage_timings"].clone();
             public["vm_stage_timings"] = report["engine_runtime"]["vm_stage_timings"].clone();
             // AFK mode's frame counts and wake-ups; the animation rig cache; local simulation frames.
-            public["afk"] = report["engine_runtime"]["afk"].clone();
+            // (AFK mode, `--join-only`, has no engine: its report says `afk: true`.)
+            if report["afk"] != true {
+                public["afk"] = report["engine_runtime"]["afk"].clone();
+            }
             public["animation_rig_cache"] = report["engine_runtime"]["animation_rig_cache"].clone();
             public["local_simulation"] = report["engine_runtime"]["local_simulation"].clone();
             // Which scripts and Luau lines used the VM's time (diagnostics, refreshed once a second).
