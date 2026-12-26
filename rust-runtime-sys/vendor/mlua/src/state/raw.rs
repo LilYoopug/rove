@@ -29,6 +29,7 @@ use crate::util::{
     StackGuard, WrappedFailure, assert_stack, check_stack, get_destructed_userdata_metatable,
     get_internal_userdata, get_main_state, get_metatable_ptr, get_userdata, init_error_registry,
     init_internal_metatable, pop_error, push_internal_userdata, push_string, push_table, push_userdata,
+    rove_userdata_settype, rove_userdata_type_metatable, rove_value_typename,
     rawset_field, safe_pcall, safe_xpcall, short_type_name,
 };
 use crate::value::{Nil, Value};
@@ -1183,7 +1184,8 @@ impl RawLua {
             && !(std::mem::size_of::<UserDataStorage<T>>() < 64 * 1024 && self.ample_memory_headroom());
         push_userdata(state, data, protect)?;
         ffi::lua_rawgeti(state, ffi::LUA_REGISTRYINDEX, mt_id as _);
-        ffi::lua_setmetatable(state, -2);
+        // Rove: the metatable that makes it a `T`, for good (see `rove_userdata_settype`).
+        rove_userdata_settype(state);
 
         // Set empty environment for Lua 5.1
         #[cfg(any(feature = "lua51", feature = "luajit"))]
@@ -1397,18 +1399,11 @@ impl RawLua {
     }
 
     #[inline(always)]
-    pub unsafe fn register_userdata_metatable(&self, mt_ptr: *const c_void, type_id: Option<TypeId>) {
+    pub(crate) unsafe fn register_userdata_metatable(&self, mt_ptr: *const c_void, type_id: Option<TypeId>) {
         (*self.extra.get()).registered_userdata_mt.insert(mt_ptr, type_id);
         if (*self.extra.get()).last_checked_userdata_mt.0 == mt_ptr {
             (*self.extra.get()).last_checked_userdata_mt = (ptr::null(), None);
         }
-    }
-
-    /// Drops the cached last-checked metatable pointer so the next userdata
-    /// type lookup consults the registry map fresh. Needed after a script
-    /// swaps metatables with `setrawmetatable` and the cache holds the spoof.
-    pub unsafe fn clear_cached_userdata_mt(&self) {
-        (*self.extra.get()).last_checked_userdata_mt = (ptr::null(), None);
     }
 
     #[inline(always)]
@@ -1447,15 +1442,64 @@ impl RawLua {
         }
     }
 
+    /// Rove: why the value at `idx` is no `T` for a method's self, in the
+    /// words of Roblox's own check of it ("CFrame expected, got table").
+    /// Any other error (a destructed or borrowed userdata) is kept.
+    #[cold]
+    #[inline(never)]
+    pub(crate) unsafe fn self_type_error(
+        &self,
+        state: *mut ffi::lua_State,
+        idx: c_int,
+        type_id: TypeId,
+        rust_name: impl FnOnce() -> String,
+        err: Error,
+    ) -> Error {
+        if !matches!(err, Error::UserDataTypeMismatch | Error::FromLuaConversionError { .. }) {
+            return err;
+        }
+        let expected = self.userdata_type_name(state, type_id).unwrap_or_else(rust_name);
+        let mut len = 0usize;
+        let got = rove_value_typename(state, idx, &mut len);
+        let got = String::from_utf8_lossy(std::slice::from_raw_parts(got as *const u8, len)).into_owned();
+        Error::RuntimeError(format!("{expected} expected, got {got}"))
+    }
+
+    /// Rove: the Luau name of a registered userdata type: its metatable's `__type`.
+    unsafe fn userdata_type_name(&self, state: *mut ffi::lua_State, type_id: TypeId) -> Option<String> {
+        if let Some(&id) = (*self.extra.get()).registered_userdata_t.get(&type_id) {
+            if ffi::lua_checkstack(state, 2) != 0 {
+                ffi::lua_rawgeti(state, ffi::LUA_REGISTRYINDEX, id as _);
+                let mut name = None;
+                if ffi::lua_type(state, -1) == ffi::LUA_TTABLE {
+                    if ffi::lua_rawgetfield(state, -1, cstr!("__type")) == ffi::LUA_TSTRING {
+                        let mut len = 0usize;
+                        let p = ffi::lua_tolstring(state, -1, &mut len);
+                        name = Some(String::from_utf8_lossy(std::slice::from_raw_parts(p as *const u8, len)).into_owned());
+                    }
+                    ffi::lua_pop(state, 1);
+                }
+                ffi::lua_pop(state, 1);
+                return name;
+            }
+        }
+        None
+    }
+
     #[inline]
     unsafe fn get_userdata_type_id_inner(
         &self,
         state: *mut ffi::lua_State,
         idx: c_int,
     ) -> Result<Option<TypeId>> {
-        let mt_ptr = get_metatable_ptr(state, idx);
+        // Rove: the metatable the userdata was made with is its type (see
+        // `rove_userdata_settype`), whatever metatable a script gave it since. A
+        // type's metatable on anything else (a table, a newproxy, another
+        // type's userdata) does not make it one, and its memory is never read
+        // as one.
+        let mt_ptr = rove_userdata_type_metatable(state, idx);
         if mt_ptr.is_null() {
-            return Err(Error::UserDataTypeMismatch);
+            return self.get_unmade_userdata_type_id(state, idx);
         }
 
         // Fast path to skip looking up the metatable in the map
@@ -1465,6 +1509,23 @@ impl RawLua {
         }
 
         self.get_userdata_type_id_uncached(mt_ptr)
+    }
+
+    // Rove: a value not made here as a userdata of a type.
+    #[cold]
+    #[inline(never)]
+    unsafe fn get_unmade_userdata_type_id(&self, state: *mut ffi::lua_State, idx: c_int) -> Result<Option<TypeId>> {
+        let mt_ptr = get_metatable_ptr(state, idx);
+        match (*self.extra.get()).registered_userdata_mt.get(&mt_ptr) {
+            // Taken or destroyed (`take_userdata` retags it, so it has no stamp).
+            Some(&type_id) if type_id == Some(TypeId::of::<DestructedUserdata>()) => {
+                Err(Error::UserDataDestructed)
+            }
+            // A scoped (non-'static) userdata has no stamp: nothing reads it
+            // by type, its methods compare the userdata's address instead.
+            Some(&None) if ffi::lua_type(state, idx) == ffi::LUA_TUSERDATA => Ok(None),
+            _ => Err(Error::UserDataTypeMismatch),
+        }
     }
 
     #[inline(never)]

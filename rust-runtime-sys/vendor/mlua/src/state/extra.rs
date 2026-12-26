@@ -259,6 +259,13 @@ impl ExtraData {
         self.weak.write(WeakLua(XRc::downgrade(raw)));
     }
 
+    /// Rove: the type a metatable was registered for (`Some(None)` for a
+    /// non-'static type), or `None` when it is no userdata type's metatable.
+    #[inline]
+    pub(crate) fn registered_userdata_type(&self, mt_ptr: *const c_void) -> Option<Option<TypeId>> {
+        self.registered_userdata_mt.get(&mt_ptr).copied()
+    }
+
     pub(crate) unsafe fn get(state: *mut ffi::lua_State) -> *mut Self {
         #[cfg(feature = "luau")]
         if cfg!(not(feature = "module")) {

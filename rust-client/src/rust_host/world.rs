@@ -8,7 +8,7 @@ use crate::engine_world_projection::ProjectedNode;
 use crate::engine_world_view::SharedProjectedWorldView;
 use hashbrown::{Equivalent, HashMap as RawHashMap};
 use mlua::{
-    AnyUserData, IntoLua, Lua, MetaMethod, MultiValue, ObjectLike, Thread, UserData,
+    AnyUserData, Lua, MetaMethod, MultiValue, ObjectLike, Thread, UserData,
     UserDataFields, UserDataMethods, Value,
 };
 use rove_client_core::property_storage::ColdBytes;
@@ -4892,94 +4892,15 @@ pub fn instance(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Value> {
     Ok(Value::UserData(userdata))
 }
 
-/// Read an InstanceHandle payload out of userdata whose metatable a script
-/// replaced with `setrawmetatable`. mlua's borrow dispatches on the
-/// userdata's current metatable pointer, so this swaps the genuine one in
-/// (taken from a fresh wrapper of the same type, whose metatable lives in
-/// the registry), re-registers that pointer in mlua's type map, reads the
-/// payload, and puts the script's metatable object back. Nothing observable
-/// changes: the spoofed metatable object identity survives, and the payload
-/// is untouched.
-fn instance_handle_payload(lua: &Lua, userdata: &mlua::AnyUserData) -> mlua::Result<Option<InstanceHandle>> {
-    if let Ok(handle) = userdata.borrow::<InstanceHandle>() {
-        return Ok(Some(InstanceHandle {
-            id: handle.id.clone(),
-            world: handle.world.clone(),
-        }));
-    }
-    let genuine = lua.create_userdata(InstanceHandle {
-        id: "0".into(),
-        world: Weak::new(),
-    })?;
-    let value = userdata.clone();
-    let payload: Option<InstanceHandle> = unsafe {
-        lua.exec_raw_lua(|raw| {
-            let state = raw.state();
-            // Push: [spoofed_ud, genuine_ud]
-            if mlua::Value::UserData(value.clone()).push_into_stack(raw).is_err()
-                || mlua::Value::UserData(genuine.clone()).push_into_stack(raw).is_err()
-            {
-                RESULT.with(|cell| *cell.borrow_mut() = None);
-                return;
-            }
-            let top = mlua::ffi::lua_gettop(state);
-            let spoofed_slot = top - 1; // userdata with spoofed mt
-            let genuine_slot = top;     // userdata with genuine mt
-            let mut result: Option<InstanceHandle> = None;
-
-            // Fetch both metatables: [.., spoofed_mt, genuine_mt]
-            let have_spoofed = mlua::ffi::lua_getmetatable(state, spoofed_slot) != 0;
-            if !have_spoofed {
-                RESULT.with(|cell| *cell.borrow_mut() = None);
-                mlua::ffi::lua_pop(state, 2);
-                return;
-            }
-            let spoofed_mt = mlua::ffi::lua_gettop(state);
-            let have_genuine = mlua::ffi::lua_getmetatable(state, genuine_slot) != 0;
-            if !have_genuine {
-                RESULT.with(|cell| *cell.borrow_mut() = None);
-                mlua::ffi::lua_pop(state, 3);
-                return;
-            }
-            let genuine_mt = mlua::ffi::lua_gettop(state);
-            let same = mlua::ffi::lua_rawequal(state, spoofed_mt, genuine_mt) != 0;
-            if !same {
-                // Apply genuine mt: lua_setmetatable pops the top value.
-                mlua::ffi::lua_pushvalue(state, genuine_mt);
-                mlua::ffi::lua_setmetatable(state, spoofed_slot);
-                // Stack: [spoofed_ud, genuine_ud, spoofed_mt] (genuine_mt copy popped by setmetatable)
-
-                // Register the genuine table pointer in mlua's type map.
-                let genuine_mt_ptr = mlua::ffi::lua_topointer(state, genuine_mt);
-                raw.register_userdata_metatable(
-                    genuine_mt_ptr,
-                    Some(std::any::TypeId::of::<InstanceHandle>()),
-                );
-                raw.clear_cached_userdata_mt();
-
-                // Read the payload.
-                if let Ok(inner) = mlua::UserDataRef::<InstanceHandle>::borrow_from_stack(raw, state, spoofed_slot) {
-                    result = Some(InstanceHandle {
-                        id: inner.id.clone(),
-                        world: inner.world.clone(),
-                    });
-                }
-
-                // Restore the spoofed mt: push a copy, then setmetatable pops it.
-                mlua::ffi::lua_pushvalue(state, spoofed_mt);
-                mlua::ffi::lua_setmetatable(state, spoofed_slot);
-            }
-            // Stack cleanup: pop genuine_mt, spoofed_mt, genuine_ud, spoofed_ud.
-            mlua::ffi::lua_pop(state, 4);
-            RESULT.with(|cell| *cell.borrow_mut() = result);
-        });
-        RESULT.with(|cell| cell.borrow_mut().take())
-    };
-    Ok(payload)
-}
-
-thread_local! {
-    static RESULT: std::cell::RefCell<Option<InstanceHandle>> = const { std::cell::RefCell::new(None) };
+/// The InstanceHandle payload of a userdata, also of one whose metatable a
+/// script replaced with `setrawmetatable` (cloneref through a swapped
+/// metatable): a userdata is the type it was made as, whatever metatable it
+/// has now, and nothing else is ever read as an Instance.
+fn instance_handle_payload(_lua: &Lua, userdata: &mlua::AnyUserData) -> mlua::Result<Option<InstanceHandle>> {
+    Ok(userdata.borrow::<InstanceHandle>().ok().map(|handle| InstanceHandle {
+        id: handle.id.clone(),
+        world: handle.world.clone(),
+    }))
 }
 
 /// Make a second userdata wrapper for the same underlying Instance handle.

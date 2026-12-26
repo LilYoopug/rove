@@ -54,7 +54,7 @@ mod fast {
                 }
             }
         }
-        fast_paths::fallback_learning(state)
+        fast_paths::fallback_learning::<Color3>(state)
     }
 
     pub(super) unsafe extern "C-unwind" fn from_rgb(state: *mut lua_State) -> c_int {
@@ -67,7 +67,7 @@ mod fast {
                 }
             }
         }
-        fast_paths::fallback_learning(state)
+        fast_paths::fallback_learning::<Color3>(state)
     }
 }
 

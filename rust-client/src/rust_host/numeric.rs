@@ -931,7 +931,7 @@ mod fast {
                 }
             }
         }
-        fast_paths::fallback_learning(state)
+        fast_paths::fallback_learning::<Vector2>(state)
     }
 }
 

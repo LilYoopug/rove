@@ -13,9 +13,10 @@ pub(crate) use path::parse_path as parse_lookup_path;
 pub(crate) use short_names::short_type_name;
 pub(crate) use types::TypeKey;
 pub(crate) use userdata::{
-    DESTRUCTED_USERDATA_METATABLE, get_destructed_userdata_metatable, get_internal_metatable,
-    get_internal_userdata, get_userdata, init_internal_metatable, push_internal_userdata,
-    push_uninit_userdata, push_userdata, take_userdata,
+    DESTRUCTED_USERDATA_METATABLE, USERDATA_STAMP_SIZE, get_destructed_userdata_metatable, get_internal_metatable,
+    get_internal_userdata, get_userdata, init_internal_metatable, push_internal_userdata, push_uninit_userdata,
+    push_userdata, rove_userdata_is, rove_userdata_new, rove_userdata_own_metatable, rove_userdata_settype,
+    rove_userdata_type_metatable, rove_value_typename, take_userdata,
 };
 
 // Checks that Lua has enough free stack space for future stack operations. On failure, this will
