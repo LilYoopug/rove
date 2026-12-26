@@ -158,10 +158,21 @@ fn fetch() -> Option<String> {
     fetch_from(roblox_user_agent::VERSION_URL)
 }
 
+/// How this program's clientsettings reads leave the machine: through the
+/// account's proxy when the session worker's egress module set one (before
+/// anything connected), else directly. A hook rather than a call into egress,
+/// since the terminal also compiles this file on its own.
+static AGENT_BUILDER: OnceLock<fn() -> ureq::AgentBuilder> = OnceLock::new();
+
+/// Sends every clientsettings read from now on through agents `builder` makes.
+pub fn route_through(builder: fn() -> ureq::AgentBuilder) {
+    let _ = AGENT_BUILDER.set(builder);
+}
+
 fn fetch_from(url: &str) -> Option<String> {
     // The fallback version in its own User-Agent: asking for the current one
     // here would ask clientsettings again.
-    let agent = ureq::AgentBuilder::new()
+    let agent = AGENT_BUILDER.get().map_or_else(ureq::AgentBuilder::new, |builder| builder())
         .timeout(VERSION_TIMEOUT)
         .user_agent(&app_user_agent(FALLBACK_VERSION))
         .build();
