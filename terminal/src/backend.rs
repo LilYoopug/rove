@@ -147,7 +147,10 @@ impl Backend {
             command.arg("--join-only");
         }
         if let Some(path) = &options.proxy_file {
-            command.arg("--proxy-file").arg(path);
+            // The person's own proxy file on their own machine, as for `rove
+            // join`: its host is looked up and may be on their network. Only
+            // rove-web's handoffs must name the public address it checked.
+            command.arg("--proxy-file").arg(path).env("ROVE_PROXY_ALLOW_PRIVATE", "1");
         }
         let mut child = command
             .stdin(Stdio::piped())
@@ -334,7 +337,7 @@ pub fn worker(target: Target, options: Options) -> Result<(), String> {
     // goes wrong, then exit. Nothing joins.
     if options.proxy_check {
         let report = match &options.proxy_file {
-            Some(path) => match headless_luau::egress::configure_from_file(path) {
+            Some(path) => match headless_luau::egress::configure_from_handoff(path) {
                 Ok(()) => headless_luau::egress::check(),
                 Err(error) => json!({"ok": false, "error": error}),
             },
@@ -345,10 +348,12 @@ pub fn worker(target: Target, options: Options) -> Result<(), String> {
     }
     // The account's proxy carries everything or nothing: an unusable one ends
     // the session here, before any connection, never quietly going direct.
-    // A join first tests it (sign-in, a UDP relay that carries traffic, one
-    // exit address); a sandbox joins nothing, so its script HTTP just uses it.
+    // It is reached only at the address rove-web checked (the handoff's
+    // `addr`), never by looking its name up again. A join first tests it
+    // (sign-in, a UDP relay that carries traffic, one exit address); a
+    // sandbox joins nothing, so its script HTTP just uses it.
     if let Some(path) = &options.proxy_file {
-        let ready = headless_luau::egress::configure_from_file(path)
+        let ready = headless_luau::egress::configure_from_handoff(path)
             .map_err(|error| ("proxy_unusable", error))
             .and_then(|()| match &target {
                 Target::Sandbox => Ok(()),

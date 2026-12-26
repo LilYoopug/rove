@@ -18,8 +18,15 @@
 //!   and sends only to that relay; it gets none (and makes no socket) for a
 //!   proxy without UDP.
 //! - nothing else connects: the proxy's own host name is the only one this
-//!   machine looks up (when it is a name). Everything else, the checks'
-//!   STUN servers included, is looked up by the proxy.
+//!   machine looks up (when it is a name, and only from a person's own proxy
+//!   file). Everything else, the checks' STUN servers included, is looked up
+//!   by the proxy.
+//!
+//! A worker gets its proxy from rove-web in a handoff file
+//! ([`configure_from_handoff`]) that names the address rove-web checked for
+//! the proxy's host: every connection to the proxy goes to that address,
+//! which must be out on the internet, and the name is never looked up again
+//! (a name that points inside Rove's network by launch time changes nothing).
 mod check;
 mod socks5;
 mod spec;
@@ -81,14 +88,44 @@ struct Exits {
 
 static EGRESS: OnceLock<Egress> = OnceLock::new();
 
-/// Reads this process's proxy from a private handoff file (its first
-/// non-comment line is the proxy URL) and makes it the only way out. Reads
-/// nothing from the network: [`prepare_join`] tests the proxy.
+/// The worker's `--proxy-file`: rove-web's one-launch handoff, holding the
+/// proxy URL and the address rove-web checked for its host (`addr`, see
+/// `spec::from_file_text`). Makes that proxy, at that address only, the
+/// only way out; a handoff without the address, or with one in a private
+/// network or on this machine, is refused (ROVE_PROXY_ALLOW_PRIVATE=1 lifts
+/// that, for local tests and a person's own terminal). Reads nothing from
+/// the network: [`prepare_join`] tests the proxy.
+pub fn configure_from_handoff(path: &Path) -> Result<(), String> {
+    configure(handoff_spec(path, allow_private())?)
+}
+
+fn handoff_spec(path: &Path, allow_private: bool) -> Result<ProxySpec, String> {
+    let spec = read_spec(path)?;
+    spec::require_checked_public_address(&spec, allow_private)?;
+    Ok(spec)
+}
+
+/// `rove auth` / `rove join` (`ROVE_PROXY_FILE`): a person's own proxy file
+/// (its first non-comment line is the proxy URL), whose host is looked up
+/// here when it names no `addr`. Makes it the only way out. Reads nothing
+/// from the network: [`prepare_join`] tests the proxy.
 pub fn configure_from_file(path: &Path) -> Result<(), String> {
+    configure(read_spec(path)?)
+}
+
+fn read_spec(path: &Path) -> Result<ProxySpec, String> {
     let mut text = read_private(path)?;
     let parsed = spec::from_file_text(&text);
     spec::wipe(&mut text);
-    configure(parsed?)
+    parsed
+}
+
+/// ROVE_PROXY_ALLOW_PRIVATE=1: a proxy on this machine or its network, and
+/// a handoff without a checked address. For local tests and a person's own
+/// terminal only; never set on a real server (rove-web reads the same
+/// variable for its own check).
+fn allow_private() -> bool {
+    std::env::var("ROVE_PROXY_ALLOW_PRIVATE").as_deref() == Ok("1")
 }
 
 fn read_private(path: &Path) -> Result<String, String> {
@@ -183,7 +220,10 @@ fn http_connect(spec: &ProxySpec, host: &str, port: u16, deadline: Instant) -> s
             Ok(left)
         }
     };
-    let address = std::net::ToSocketAddrs::to_socket_addrs(&(spec.host.as_str(), spec.port))?
+    // The checked address when the handoff names one (no lookup at all).
+    let address = socks5::proxy_addresses(spec)
+        .map_err(|failure| std::io::Error::other(failure.message))?
+        .into_iter()
         .next()
         .ok_or_else(|| std::io::Error::other("the proxy has no address"))?;
     let mut stream = TcpStream::connect_timeout(&address, left()?)?;
@@ -433,6 +473,89 @@ mod tests {
         assert!(!text.contains("hunter2") && !text.contains("alice"), "{text}");
         // The address lookups went to the proxy by name.
         assert!(seen.lock().unwrap().names.iter().any(|name| name == "api.ipify.org"));
+    }
+
+    /// A handoff file in a folder of its own, removed when dropped.
+    struct Handoff(std::path::PathBuf);
+
+    impl Handoff {
+        fn new(text: &str) -> Self {
+            static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!("rove-egress-handoff-{}-{n}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("handoff.proxy"), text).unwrap();
+            Self(dir)
+        }
+
+        fn path(&self) -> std::path::PathBuf {
+            self.0.join("handoff.proxy")
+        }
+    }
+
+    impl Drop for Handoff {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_workers_handoff_must_name_a_checked_address_out_on_the_internet() {
+        // rove-web's handoff: the URL and the address it checked.
+        let file = Handoff::new("socks5://alice:hunter2@proxy.example.com:1080\naddr 8.8.4.4:1080\n");
+        let spec = handoff_spec(&file.path(), false).unwrap();
+        assert_eq!(spec.addr, Some("8.8.4.4:1080".parse().unwrap()));
+        // ureq (HTTP through the proxy) is handed the address, not the name.
+        let mut url = spec.ureq_url();
+        assert!(url.ends_with("@8.8.4.4:1080") && !url.contains("proxy.example.com"));
+        spec::wipe(&mut url);
+        // No checked address: refused, whatever the host.
+        for text in ["socks5://alice:hunter2@proxy.example.com:1080", "socks5://alice:hunter2@8.8.4.4:1080"] {
+            let file = Handoff::new(text);
+            let error = handoff_spec(&file.path(), false).unwrap_err();
+            assert!(error.contains("without the address Rove checked"), "{error}");
+            assert!(!error.contains("hunter2") && !error.contains("alice"), "{error}");
+        }
+        // A checked address on this machine or inside a private network
+        // (what a name rebound after the check would give): refused.
+        for addr in ["127.0.0.1", "10.0.0.5", "169.254.169.254", "192.168.1.20", "100.64.0.1", "0.0.0.0", "[::ffff:127.0.0.1]"] {
+            let file = Handoff::new(&format!("socks5://alice:hunter2@proxy.example.com:1080\naddr {addr}:1080\n"));
+            let error = handoff_spec(&file.path(), false).unwrap_err();
+            assert_eq!(
+                error,
+                "The proxy (socks5://proxy.example.com:1080) is at a private or local address; Rove on the web uses proxies on the internet only",
+                "{addr}"
+            );
+        }
+        // ROVE_PROXY_ALLOW_PRIVATE=1 (local tests): both are allowed, and a
+        // handoff without an address looks its host up as before.
+        let file = Handoff::new("socks5://alice:hunter2@127.0.0.1:19192\naddr 127.0.0.1:19192\n");
+        assert_eq!(handoff_spec(&file.path(), true).unwrap().addr, Some("127.0.0.1:19192".parse().unwrap()));
+        let file = Handoff::new("socks5://alice:hunter2@localhost:19192\n");
+        assert_eq!(handoff_spec(&file.path(), true).unwrap().addr, None);
+        // A person's own file (`rove join`, ROVE_PROXY_FILE) needs none either.
+        assert_eq!(read_spec(&file.path()).unwrap().addr, None);
+    }
+
+    #[test]
+    fn an_http_proxy_is_reached_at_the_checked_address_without_a_lookup() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let proxy = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap() == 1 {
+                head.push(byte[0]);
+            }
+            stream.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").unwrap();
+            String::from_utf8(head).unwrap()
+        });
+        // proxy.invalid can't be looked up (RFC 6761): only the address leads there.
+        let spec = spec::from_file_text(&format!("http://proxy.invalid:{}\naddr {address}", address.port())).unwrap();
+        http_connect(&spec, "example.com", 443, Instant::now() + Duration::from_secs(5)).unwrap();
+        assert!(proxy.join().unwrap().starts_with("CONNECT example.com:443 HTTP/1.1\r\n"));
     }
 
     #[test]

@@ -1,7 +1,15 @@
 //! The account's proxy as it was given: a URL, read once and kept only here.
 //! Its user name and password stay in `Secret`s (redacted when printed,
 //! wiped when dropped), and no error repeats any part of the URL.
-use std::fmt;
+//!
+//! A worker's proxy comes from rove-web in a handoff file that also names the
+//! address rove-web checked for the proxy's host (`addr`): the worker
+//! connects to that address only and never looks the name up again, so a
+//! name that points somewhere else by launch (DNS rebinding) changes nothing.
+use std::{
+    fmt,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+};
 
 /// How Rove talks to the proxy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,16 +65,131 @@ pub struct ProxySpec {
     pub port: u16,
     pub user: Option<Secret>,
     pub password: Option<Secret>,
+    /// The proxy's address as the server that wrote the handoff checked it
+    /// (`addr`): every connection to the proxy goes there, and its host name
+    /// is never looked up. None in a person's own proxy file, whose host is
+    /// looked up as usual.
+    pub addr: Option<SocketAddr>,
 }
 
-/// The first line of a proxy file that isn't blank or a `#` comment.
+/// A proxy file: the proxy URL, on its first line that isn't blank, a `#`
+/// comment or an `addr` line, and in a handoff from rove-web the address it
+/// checked for the proxy's host, as `addr IP:port` on a line of its own.
 pub fn from_file_text(text: &str) -> Result<ProxySpec, String> {
-    let line = text
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty() && !line.starts_with('#'))
-        .ok_or("The proxy file is empty")?;
-    ProxySpec::parse(line)
+    let mut url = None;
+    let mut addr = None;
+    for line in text.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(value) = addr_value(line) {
+            if addr.replace(value).is_some() {
+                return Err("The proxy file names more than one checked address".into());
+            }
+        } else if url.is_none() {
+            url = Some(line);
+        }
+    }
+    let url = url.ok_or("The proxy file is empty")?;
+    with_checked_address(ProxySpec::parse(url)?, addr)
+}
+
+/// What an `addr IP:port` line names, or None for any other line.
+fn addr_value(line: &str) -> Option<&str> {
+    let rest = line.strip_prefix("addr")?;
+    (rest.is_empty() || rest.starts_with(char::is_whitespace)).then(|| rest.trim())
+}
+
+/// `spec` with the address its handoff names: an IPv4 address on the
+/// proxy's own port, the very address when the proxy's host is one.
+fn with_checked_address(mut spec: ProxySpec, value: Option<&str>) -> Result<ProxySpec, String> {
+    let Some(value) = value else {
+        return Ok(spec);
+    };
+    let mut addr = value
+        .parse::<SocketAddr>()
+        .map_err(|_| "The proxy file's checked address isn't an IP address and port")?;
+    if let IpAddr::V6(v6) = addr.ip() {
+        // [::ffff:a.b.c.d] is the IPv4 address a.b.c.d.
+        let v4 = v6
+            .to_ipv4_mapped()
+            .ok_or("Rove can't use a proxy at an IPv6 address yet; use its IPv4 address or host name")?;
+        addr.set_ip(IpAddr::V4(v4));
+    }
+    if addr.port() != spec.port {
+        return Err("The proxy file's checked address is for another port than the proxy's".into());
+    }
+    if spec.host.parse::<IpAddr>().is_ok_and(|ip| ip != addr.ip()) {
+        return Err("The proxy file's checked address isn't the proxy's own address".into());
+    }
+    spec.addr = Some(addr);
+    Ok(spec)
+}
+
+/// Is this an address out on the internet? The rule rove-web applies when a
+/// visitor sets or checks a proxy (`check_public`, api_hooks.rs `public_ip`):
+/// not this machine, a private, shared or link-local network (the cloud's
+/// metadata address), multicast, documentation, benchmarking or reserved
+/// space, nor an IPv6 form that reaches one of those.
+pub fn public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => public_v4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return public_v4(v4);
+            }
+            let s = v6.segments();
+            !(v6.is_unspecified()
+                || v6.is_loopback()
+                || v6.is_multicast()
+                || (s[0] & 0xfe00) == 0xfc00 // unique local fc00::/7
+                || (s[0] & 0xffc0) == 0xfe80 // link-local fe80::/10
+                || (s[0] & 0xffc0) == 0xfec0 // site-local (deprecated)
+                || (s[0] == 0x2001 && s[1] == 0x0db8) // documentation
+                || (s[0] == 0x0064 && s[1] == 0xff9b) // NAT64 (reaches IPv4 inside)
+                || (s[0] == 0x2002) // 6to4 (embeds IPv4)
+                || (s[0] == 0x2001 && s[1] == 0) // Teredo
+                || s[..6] == [0, 0, 0, 0, 0, 0]) // IPv4-compatible and the like
+        }
+    }
+}
+
+fn public_v4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    !(ip.is_unspecified()
+        || ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_multicast()
+        || ip.is_broadcast()
+        || ip.is_documentation()
+        || o[0] == 0 // this network
+        || (o[0] == 100 && (o[1] & 0xc0) == 64) // carrier-grade NAT 100.64/10
+        || (o[0] == 192 && o[1] == 0 && o[2] == 0) // IETF protocol assignments
+        || (o[0] == 198 && (o[1] & 0xfe) == 18) // benchmarking 198.18/15
+        || o[0] >= 240) // reserved
+}
+
+/// A worker's proxy from rove-web must come with the address rove-web
+/// checked, and that address must be out on the internet: otherwise Rove
+/// connects to nothing. `allow_private` (ROVE_PROXY_ALLOW_PRIVATE=1: local
+/// tests, a person's own terminal) lifts both, and a file without an `addr`
+/// then has its host looked up as before.
+pub fn require_checked_public_address(spec: &ProxySpec, allow_private: bool) -> Result<(), String> {
+    if allow_private {
+        return Ok(());
+    }
+    match spec.addr {
+        None => Err(format!(
+            "The proxy ({}) came without the address Rove checked for it, so Rove won't connect to it",
+            spec.label()
+        )),
+        Some(addr) if !public_ip(addr.ip()) => Err(format!(
+            "The proxy ({}) is at a private or local address; Rove on the web uses proxies on the internet only",
+            spec.label()
+        )),
+        Some(_) => Ok(()),
+    }
 }
 
 impl ProxySpec {
@@ -142,7 +265,7 @@ impl ProxySpec {
                 (Some(Secret(user)), Some(Secret(password.unwrap_or_default())))
             }
         };
-        Ok(Self { scheme, scheme_name, host, port, user, password })
+        Ok(Self { scheme, scheme_name, host, port, user, password, addr: None })
     }
 
     /// `scheme://host:port`: what may be shown or logged about the proxy.
@@ -155,7 +278,9 @@ impl ProxySpec {
     }
 
     /// The setting for ureq's `Proxy::new`, credentials decoded (ureq takes
-    /// them as written). A secret itself: wipe it after use.
+    /// them as written), and the checked address in place of the host when
+    /// there is one (ureq would look the name up). A secret itself: wipe it
+    /// after use.
     pub fn ureq_url(&self) -> String {
         let scheme = match self.scheme {
             Scheme::Socks5 => "socks5",
@@ -165,7 +290,10 @@ impl ProxySpec {
             (Some(user), Some(password)) => format!("{}:{}@", user.expose(), password.expose()),
             _ => String::new(),
         };
-        format!("{scheme}://{credentials}{}:{}", self.host, self.port)
+        match self.addr {
+            Some(addr) => format!("{scheme}://{credentials}{}:{}", addr.ip(), addr.port()),
+            None => format!("{scheme}://{credentials}{}:{}", self.host, self.port),
+        }
     }
 }
 
@@ -241,6 +369,68 @@ mod tests {
         let spec = from_file_text("# the account's proxy\n\n  socks5://a:b@h:1080  \nhttp://x:1\n").unwrap();
         assert_eq!(spec.label(), "socks5://h:1080");
         assert!(from_file_text("# nothing\n\n").is_err());
+    }
+
+    #[test]
+    fn a_handoff_names_the_address_its_server_checked() {
+        let checked = |text: &str| from_file_text(text).map(|spec| spec.addr);
+        let addr: SocketAddr = "8.8.4.4:1080".parse().unwrap();
+        let url = "socks5://alice:hunter2@proxy.example.com:1080";
+        // What rove-web writes (proxy_spec.rs `Handoff::file_text`), and the
+        // same with comments, blank lines or the address first.
+        for text in [
+            format!("{url}\naddr 8.8.4.4:1080\n"),
+            format!("# rove-web\n\n  {url}  \naddr\t8.8.4.4:1080"),
+            format!("addr 8.8.4.4:1080\n{url}\n"),
+            format!("{url}\naddr [::ffff:8.8.4.4]:1080\n"),
+        ] {
+            assert_eq!(checked(&text), Ok(Some(addr)), "{text}");
+            let spec = from_file_text(&text).unwrap();
+            assert_eq!(spec.label(), "socks5://proxy.example.com:1080");
+            assert_eq!(spec.user.as_ref().unwrap().expose(), "alice");
+        }
+        // A person's own file names none: its host is looked up as before.
+        assert_eq!(checked(url), Ok(None));
+        // An IP host's checked address is that address.
+        assert_eq!(checked("socks5://8.8.4.4:1080\naddr 8.8.4.4:1080"), Ok(Some(addr)));
+    }
+
+    #[test]
+    fn a_checked_address_that_doesnt_fit_its_proxy_is_refused_without_quoting_the_setting() {
+        let url = "socks5://alice:hunter2@proxy.example.com:1080";
+        for (text, why) in [
+            (format!("{url}\naddr 8.8.4.4:1080\naddr 8.8.8.8:1080"), "more than one checked address"),
+            (format!("{url}\naddr 8.8.4.4:1081"), "another port"),
+            ("socks5://alice:hunter2@8.8.4.4:1080\naddr 8.8.8.8:1080".to_owned(), "isn't the proxy's own address"),
+            (format!("{url}\naddr [2001:4860:4860::8844]:1080"), "IPv6"),
+            (format!("{url}\naddr proxy.example.com:1080"), "isn't an IP address and port"),
+            (format!("{url}\naddr 8.8.4.4"), "isn't an IP address and port"),
+            (format!("{url}\naddr"), "isn't an IP address and port"),
+            ("addr 8.8.4.4:1080\n".to_owned(), "empty"),
+        ] {
+            let error = from_file_text(&text).unwrap_err();
+            assert!(error.contains(why), "{text}: {error}");
+            assert!(!error.contains("hunter2") && !error.contains("alice"), "{text}: {error}");
+        }
+        // Only `addr` and a space start an addr line; `address=` would be the URL.
+        assert!(from_file_text("address=8.8.4.4:1080\n").is_err());
+        assert_eq!(from_file_text(&format!("{url}\naddress=8.8.4.4:1080")).unwrap().addr, None);
+    }
+
+    #[test]
+    fn public_addresses_are_the_ones_rove_web_lets_a_visitor_use() {
+        let ip = |text: &str| text.parse::<IpAddr>().unwrap();
+        for public in ["8.8.4.4", "1.1.1.1", "104.16.0.1", "2606:4700::1111", "::ffff:8.8.4.4"] {
+            assert!(public_ip(ip(public)), "{public}");
+        }
+        for inside in [
+            "127.0.0.1", "10.0.0.5", "172.16.0.1", "192.168.1.20", "169.254.169.254", "100.64.0.1", "0.0.0.0",
+            "0.1.2.3", "192.0.0.8", "198.18.0.1", "203.0.113.7", "224.0.0.1", "255.255.255.255", "240.0.0.1",
+            "::", "::1", "fd00::1", "fe80::1", "2001:db8::1", "64:ff9b::a00:1", "2002:a00:1::", "2001:0:1::",
+            "::127.0.0.1", "::ffff:127.0.0.1",
+        ] {
+            assert!(!public_ip(ip(inside)), "{inside}");
+        }
     }
 
     #[test]

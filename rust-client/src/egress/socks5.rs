@@ -2,8 +2,9 @@
 //! the account's proxy: TCP CONNECT for script WebSockets and the checks,
 //! UDP ASSOCIATE for the game connection's relay. Host names go to the proxy
 //! as names (ATYP 3), so the proxy looks them up, never this machine. Only
-//! the proxy's own host name is looked up here (it isn't Roblox's).
-use super::spec::ProxySpec;
+//! the proxy's own host name is looked up here (it isn't Roblox's), and not
+//! even that when rove-web's handoff names the address it checked.
+use super::spec::{self, ProxySpec};
 use rove_client_core::transport::UdpRelay;
 use std::{
     io::{self, Read, Write},
@@ -92,8 +93,13 @@ fn remaining(deadline: Instant) -> io::Result<Duration> {
     }
 }
 
-/// The proxy's addresses (a lookup only when its host is a name).
-fn proxy_addresses(spec: &ProxySpec) -> Result<Vec<SocketAddr>, Failure> {
+/// The proxy's addresses: the one its handoff names (`addr`, the address
+/// rove-web checked), never looked up again; else its host's (a lookup only
+/// when that is a name).
+pub(super) fn proxy_addresses(spec: &ProxySpec) -> Result<Vec<SocketAddr>, Failure> {
+    if let Some(addr) = spec.addr {
+        return Ok(vec![addr]);
+    }
     let label = spec.label();
     let addresses: Vec<SocketAddr> = (spec.host.as_str(), spec.port)
         .to_socket_addrs()
@@ -298,13 +304,27 @@ pub fn associate(spec: &ProxySpec, deadline: Instant) -> Result<UdpRelay, Failur
     if bound.port() == 0 {
         return Err(Failure::new(UDP_UNSUPPORTED, format!("{NO_UDP} (The proxy gave no relay port.)")));
     }
-    let relay = if bound.ip().is_unspecified() { SocketAddr::new(proxy_ip, bound.port()) } else { bound };
+    let relay = relay_address(bound, proxy_ip);
     let socket = UdpSocket::bind(if relay.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" })
         .map_err(|_| Failure::new(UDP_UNSUPPORTED, "Rove couldn't open a UDP socket for the proxy's relay"))?;
     let _ = stream.set_read_timeout(None);
     let _ = stream.set_write_timeout(None);
     keep_alive(&stream);
     Ok(UdpRelay { socket, relay, control: stream })
+}
+
+/// Where an association's datagrams go: the relay the proxy named
+/// (BND.ADDR:BND.PORT), or the proxy's own address with that port when it
+/// named none (0.0.0.0) or when a proxy out on the internet named one in a
+/// private network or on this machine. A proxy behind NAT names its own
+/// interface that way, and taking it as given would send this machine's
+/// datagrams inside its own network instead of to the proxy.
+fn relay_address(bound: SocketAddr, proxy: IpAddr) -> SocketAddr {
+    if bound.ip().is_unspecified() || (spec::public_ip(proxy) && !spec::public_ip(bound.ip())) {
+        SocketAddr::new(proxy, bound.port())
+    } else {
+        bound
+    }
 }
 
 /// TCP keepalive on the association's control connection, so NAT between
@@ -517,6 +537,41 @@ mod tests {
         let failure = associate(&spec(address, ""), soon()).unwrap_err();
         assert_eq!(failure.stage, UDP_UNSUPPORTED);
         assert!(failure.message.starts_with(NO_UDP), "{}", failure.message);
+    }
+
+    #[test]
+    fn a_handoffs_checked_address_is_where_the_proxy_is_reached_and_its_name_is_never_looked_up() {
+        let (address, seen, relay) = fake::serve(fake::Behaviour { method: 2, password: "p", associate: 0 }, 2);
+        // A name that can't be looked up (.invalid, RFC 6761): only the
+        // checked address can lead to the proxy.
+        let text = format!("socks5://alice:p@proxy.invalid:{}\naddr {address}\n", address.port());
+        let spec = spec::from_file_text(&text).unwrap();
+        assert_eq!(proxy_addresses(&spec).unwrap(), vec![address]);
+        drop(connect(&spec, Target::of("users.roblox.com", 443), soon()).unwrap());
+        let association = associate(&spec, soon()).unwrap();
+        assert_eq!(association.relay, relay.local_addr().unwrap());
+        assert_eq!(seen.lock().unwrap().commands, vec![(1, 3), (3, 1)]);
+        // Without it the name is looked up, and fails.
+        let unchecked = spec::from_file_text(&format!("socks5://alice:p@proxy.invalid:{}", address.port())).unwrap();
+        assert_eq!(connect(&unchecked, Target::of("users.roblox.com", 443), soon()).unwrap_err().stage, UNREACHABLE);
+    }
+
+    #[test]
+    fn a_relay_inside_a_private_network_is_reached_at_a_public_proxys_own_address() {
+        let at = |text: &str| text.parse::<SocketAddr>().unwrap();
+        let public = "8.8.4.4".parse::<IpAddr>().unwrap();
+        // No address, or this machine, a private network or the metadata
+        // address from a proxy out on the internet: the proxy's own.
+        for bound in ["0.0.0.0:40000", "127.0.0.1:40000", "10.0.0.5:40000", "169.254.169.254:40000", "[::1]:40000"] {
+            assert_eq!(relay_address(at(bound), public), SocketAddr::new(public, 40000), "{bound}");
+        }
+        // A relay on another public address is taken as given.
+        assert_eq!(relay_address(at("1.1.1.1:40000"), public), at("1.1.1.1:40000"));
+        // A proxy on this machine or its network (tests, a person's own) keeps its relay.
+        let local = "127.0.0.1".parse::<IpAddr>().unwrap();
+        assert_eq!(relay_address(at("127.0.0.1:40000"), local), at("127.0.0.1:40000"));
+        assert_eq!(relay_address(at("10.0.0.5:40000"), local), at("10.0.0.5:40000"));
+        assert_eq!(relay_address(at("0.0.0.0:40000"), local), at("127.0.0.1:40000"));
     }
 
     #[test]
