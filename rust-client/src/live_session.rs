@@ -50,6 +50,13 @@ use tokio::{
 };
 
 const QUEUE_BYTES: usize = 8 * 1024 * 1024;
+/// Received reliable messages the reader tasks may queue for the session loop;
+/// `QUEUE_BYTES` bounds their memory. A reader stamps a message's arrival when
+/// it takes it off its stream, so a short queue (it was 32) stopped the readers
+/// a fraction of a second into a busy VM and the rest of a long script's
+/// traffic was stamped when the VM let go (Crossroads, 19 s held: the server's
+/// step clock fell 4,274 steps behind) instead of when it came in.
+const QUEUE_MESSAGES: usize = 16_384;
 /// How long a closing session keeps reading frames the server sent before it
 /// closed (its kick or disconnect reason).
 const LATE_FRAME_WAIT: Duration = Duration::from_millis(500);
@@ -4935,7 +4942,7 @@ pub fn run_with_options(
         let mut ping_responder=PingResponder::new(128).map_err(|_| "ping-queue-init-failed")?;
         let mut ping_writer=PingWriter::default();
         let sender=connection.reliable_sender();
-        let (network_tx,mut network_rx)=mpsc::channel(32);
+        let (network_tx,mut network_rx)=mpsc::channel(QUEUE_MESSAGES);
         let budget=Arc::new(Semaphore::new(QUEUE_BYTES));
         let receive_failure=Arc::new(Mutex::new(None));
         let mut readers=start_receivers(&connection,network_tx.clone(),budget.clone(),receive_failure.clone(),ping_clock);
