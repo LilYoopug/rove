@@ -12623,8 +12623,7 @@ impl UserData for InstanceHandle {
             Ok(MultiValue::new())
         }));
         methods.add_method("IsA", |lua, this, class: RString| {
-            let class = class.text(lua, 1)?;
-            Ok(is_a(&this.ctx()?, &this.id, &class))
+            class.with_text(lua, 1, |class| -> mlua::Result<bool> { Ok(is_a(&this.ctx()?, &this.id, class)) })?
         });
         methods.add_method("FindFirstAncestor", |lua, this, name: RString| {
             let name = name.instance_name(lua, 1)?;

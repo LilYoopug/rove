@@ -512,3 +512,58 @@ fn all_instance_cache_and_enumeration_closures_are_marked_executor_closures() {
         .unwrap();
     assert!(all_marked);
 }
+
+/// Run with `--ignored --nocapture`: what `workspace:GetDescendants()` and an
+/// `IsA` pass over it cost in a world the size of a streamed-in Jailbreak.
+#[test]
+#[ignore]
+fn bench_get_descendants_and_is_a_over_a_large_world() {
+    for &count in &[10_000usize, 100_000] {
+        let mut nodes = vec![
+            json!({"id":"game","class_name":"DataModel","name":"game","parent":null,"properties":{}}),
+            json!({"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game","properties":{}}),
+        ];
+        // Models of ten instances: a few parts, a mesh, folders and values.
+        for i in 0..count {
+            let (class, parent) = match i % 10 {
+                0 => ("Model", "ws".to_owned()),
+                1 | 2 | 3 => ("Part", format!("1:{}", i - i % 10)),
+                4 => ("MeshPart", format!("1:{}", i - i % 10)),
+                5 => ("Folder", format!("1:{}", i - i % 10)),
+                6 => ("StringValue", format!("1:{}", i - i % 10 + 5)),
+                7 => ("Decal", format!("1:{}", i - i % 10 + 1)),
+                8 => ("Weld", format!("1:{}", i - i % 10 + 1)),
+                _ => ("UnionOperation", format!("1:{}", i - i % 10)),
+            };
+            nodes.push(json!({"id":format!("1:{i}"),"class_name":class,"name":format!("{class}{i}"),
+                "parent":parent,"properties":{}}));
+        }
+        let snapshot = json!({"version":1,"sequence":1,"services":{"Workspace":"ws"},"nodes":nodes});
+        let world = Rc::new(RefCell::new(World::from_snapshot(&snapshot, None).unwrap()));
+        let lua = Lua::new();
+        world::install(&lua, &world).unwrap();
+        super::super::closures::install(&lua).unwrap();
+        install(&lua, &world).unwrap();
+        let script = r#"
+            local t0 = os.clock()
+            local all = workspace:GetDescendants()
+            local t1 = os.clock()
+            local parts = 0
+            for _, item in all do
+                if item:IsA("BasePart") then parts += 1 end
+            end
+            local t2 = os.clock()
+            local again = workspace:GetDescendants()
+            local t3 = os.clock()
+            return #all, parts, (t1 - t0) * 1000, (t2 - t1) * 1000, (t3 - t2) * 1000, #again
+        "#;
+        let (total, parts, first, is_a, second, again): (usize, usize, f64, f64, f64, usize) =
+            lua.load(script).eval().unwrap();
+        assert_eq!((total, again, parts), (count, count, count / 2));
+        eprintln!(
+            "{count} descendants: GetDescendants {first:.1} ms ({:.2} us each), IsA pass {is_a:.1} ms ({:.2} us each), GetDescendants again {second:.1} ms",
+            first * 1000.0 / count as f64,
+            is_a * 1000.0 / count as f64,
+        );
+    }
+}
