@@ -2182,6 +2182,25 @@ impl RayCache {
         self.blast_candidates(windowed, WorldAabb { low, high }).map(|row| row.id.as_ref())
     }
 
+    /// The parts in a box, from the broad phase's own rows (centre, size,
+    /// rotation; no property reads), for the app's map (live_world.rs). A row
+    /// without a prepared pose (a detailed mesh, an incomplete part) comes as
+    /// `None` for the caller to read itself. `visit` answers false to stop.
+    pub(super) fn part_boxes(world: &world::World, low: [f64; 3], high: [f64; 3],
+        mut visit: impl FnMut(&str, Option<([f64; 3], [f64; 3], [f64; 9])>) -> bool) {
+        let (cache, windowed) = Self::spatial_rows(world, low, high);
+        for row in cache.blast_candidates(windowed, WorldAabb { low, high }) {
+            if row.class == CLASS_TERRAIN {
+                continue;
+            }
+            let pose = (row.flags & PREP_POSE != 0)
+                .then(|| (row.pos, row.size, row.rot.as_deref().copied().unwrap_or(IDENTITY_ROT)));
+            if !visit(&row.id, pose) {
+                break;
+            }
+        }
+    }
+
     /// Borrow the engine's existing broad phase for repeated navigation
     /// queries. Rows without a reliable box (terrain, detailed meshes and
     /// incomplete parts) stay in the candidate list for full validation.
