@@ -380,14 +380,14 @@ fn watched_values_are_laid_out_only_when_their_tree_changes() {
     step(2);
     assert_eq!(evaluated(), 0, "another tree changed");
     lua.load("rows[1].Text = 'a longer row'").exec().unwrap();
-    step(2);
+    step(4);
     assert_eq!(evaluated(), 20, "the watched tree is laid out once");
     // After 600 frames with no read, what is kept of other trees goes; the
     // watched one stays, and still notices a change.
     step(650);
     evaluated();
     lua.load("rows[2].Text = 'longer still, a row'").exec().unwrap();
-    step(1);
+    step(4);
     assert_eq!(evaluated(), 20);
     // A read after a write lays out what it reads and a bounded number of
     // the others; the frame does the rest, and a read with nothing changed
@@ -405,8 +405,9 @@ fn watched_values_are_laid_out_only_when_their_tree_changes() {
     lua.load("rows[3].Text = 'x'; local _ = rows[120].TextBounds").exec().unwrap();
     let read = evaluated();
     assert!((1..=33).contains(&read), "{read} laid out by one read");
-    step(1);
-    assert_eq!(evaluated(), 120 - read, "the frame lays out the rest");
+    // In 2 ms a frame (a debug build may take more than one).
+    step(10);
+    assert_eq!(evaluated(), 120 - read, "the frames lay out the rest, once each");
     lua.load("local _ = rows[120].TextBounds").exec().unwrap();
     assert_eq!(evaluated(), 0, "nothing changed since");
 }

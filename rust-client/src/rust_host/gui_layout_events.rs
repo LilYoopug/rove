@@ -567,6 +567,7 @@ impl Watched {
         root: &Arc<str>,
         first: &[Arc<str>],
         limit: usize,
+        deadline: Option<Instant>,
         fires: &mut Vec<(Arc<str>, &'static str)>,
     ) -> bool {
         let Some(ids) = self.by_root.get(root).cloned() else { return true };
@@ -591,7 +592,7 @@ impl Watched {
             if self.entries.get(id).is_none_or(|watch| watch.seen == generation) {
                 continue;
             }
-            if others >= limit {
+            if others >= limit || deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                 all = false;
                 break;
             }
@@ -630,7 +631,10 @@ impl Watched {
             }
             self.pending.remove(&root);
             if each_frame(ctx, &root) {
-                self.lay_out(ctx, &root, &[], usize::MAX, &mut fires);
+                // A tree the budget cuts goes on at the next frame.
+                if !self.lay_out(ctx, &root, &[], usize::MAX, Some(started + FRAME_BUDGET), &mut fires) {
+                    self.pending.insert(Arc::clone(&root));
+                }
                 laid_out.push((Arc::clone(&root), self.by_root.get(&root).map_or(0, Vec::len)));
             } else {
                 // Laid out only by a read until something changes it: what
@@ -816,7 +820,7 @@ pub(in crate::rust_host) fn before_read(lua: &Lua, ctx: &WorldRef, id: &str) {
             path
         };
         let mut fires = Vec::new();
-        if !watched.lay_out(ctx, &root, &path, READ_LIMIT, &mut fires) {
+        if !watched.lay_out(ctx, &root, &path, READ_LIMIT, None, &mut fires) {
             watched.pending.insert(Arc::clone(&root));
         }
         let entries = watched.by_root.get(&root).map_or(0, |ids| ids.len().min(READ_LIMIT + path.len()));
