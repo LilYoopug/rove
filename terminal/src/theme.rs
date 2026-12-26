@@ -41,6 +41,8 @@ pub struct Theme {
     pub red: Color,
     /// Use the terminal's own colours (its 16 ANSI roles) at any depth.
     pub ansi: bool,
+    /// The level gradient in xterm-256 colours, low to high.
+    pub ramp256: [u8; 5],
 }
 const fn rgb(n: u32) -> Color {
     Color::Rgb((n >> 16) as u8, (n >> 8) as u8, n as u8)
@@ -64,6 +66,7 @@ pub const THEMES: [Theme; 3] = [
         amber: rgb(0xe8c391),
         red: rgb(0xf0707a),
         ansi: false,
+        ramp256: [60, 61, 97, 98, 99],
     },
     Theme {
         name: "light",
@@ -83,6 +86,7 @@ pub const THEMES: [Theme; 3] = [
         amber: rgb(0x9a5f00),
         red: rgb(0xc93245),
         ansi: false,
+        ramp256: [189, 183, 147, 141, 99],
     },
     Theme {
         name: "terminal",
@@ -102,6 +106,7 @@ pub const THEMES: [Theme; 3] = [
         amber: rgb(0xd8b06a),
         red: rgb(0xe56b6f),
         ansi: true,
+        ramp256: [5, 5, 5, 5, 5],
     },
 ];
 
@@ -185,9 +190,21 @@ pub fn initial_for(depth: Depth, colorfgbg: Option<&str>) -> usize {
 pub fn pictures() -> bool {
     matches!(depth(), Depth::True | Depth::Ansi256)
 }
-/// Gradients only where the terminal can show them.
-pub fn smooth(t: &Theme) -> bool {
-    !t.ansi && matches!(depth(), Depth::True | Depth::Ansi256)
+/// How a level area is filled: a 24-bit gradient, a ramp of xterm-256
+/// violets, or one flat colour with a shaded body.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Fill {
+    Gradient,
+    Ramp([u8; 5]),
+    Flat,
+}
+pub fn fill(t: &Theme) -> Fill {
+    match depth() {
+        _ if t.ansi => Fill::Flat,
+        Depth::True => Fill::Gradient,
+        Depth::Ansi256 => Fill::Ramp(t.ramp256),
+        _ => Fill::Flat,
+    }
 }
 
 pub fn mix(a: Color, b: Color, amount: f64) -> Color {

@@ -3,8 +3,13 @@
 A Rust dashboard for the Rust client. Game search, a scrolling RAM chart,
 real ping/session counters, and a Luau console in one terminal.
 
-The workspace has oversized live readouts on larger terminals, a dedicated
-full-page game browser, and an image gallery with bordered photo previews.
+It is laid out like an instrument: every panel shares one hairline grid, a
+meter bridge across the top carries the live readouts (segment digits with a
+line gauge or latency sparkline on larger terminals, one exact row each on
+small ones), and colour only ever means something: violet is focus,
+selection and measured levels, green/amber/red are states, the rest is grey.
+There is a dedicated full-page game browser and an image gallery with framed
+photo previews.
 Press **F6** or click **expand preview** for the larger gallery, including on
 compact terminals. Left/right switches photos there; F6 or Esc returns to the
 results without losing your search. Search typing and paste are paused while
@@ -37,19 +42,34 @@ the previous session first. Physics is on by default; F3/F4 change physics and
 lightweight mode before joining.
 
 Ctrl+K opens the searchable action menu. Alt+1/2/3 switch between overview,
-console, and network views; the tabs and workspace sidebar also accept clicks.
-Ctrl+T cycles aurora (default), orchid, midnight, ember, and glacier themes.
-Aurora pairs violet memory graphs with cyan network charts, mint ready states,
-and amber peak readouts. Unavailable measurements stay muted.
+console, and network views; the tabs and the session rail (terminals 140
+columns wide and up) also accept clicks. The console view keeps a one-row
+meter bridge above the output. Terminals 180 columns wide and 40 rows tall
+give the overview a full-height console column beside the charts.
+Ctrl+T cycles the dark (default), light, and terminal themes; terminal uses
+your terminal's own colours and background. Unavailable measurements stay
+muted.
+
+Colour follows the terminal: 24-bit where COLORTERM or the terminal says so,
+the nearest xterm-256 colours elsewhere (Apple Terminal included), and the
+terminal's own 16 colours on a plain `xterm` or the Linux console, where the
+canvas is not painted, so light and dark terminals both read correctly. The
+light theme starts automatically when COLORFGBG reports a light background.
+`NO_COLOR` turns colour off; emphasis then uses bold and dim. `ROVE_COLORS`
+(`truecolor`, `256`, `16`, `none`) overrides the guess. Photos need 256
+colours or more.
 F8 switches graph history between 30 seconds,
 2 minutes, and 10 minutes. Ctrl+E filters activity to all events, scripts, or
 problems. The Luau editor has line numbers and syntax colors; highlighting
 never changes the source sent to the VM. Search results show the creator,
-player count, approval, and description when Roblox supplies them.
+player count, approval, and description when Roblox supplies them. Emoji in
+game names are left out of lists and headings, because terminals disagree
+about their width and they push a row out of its columns.
 
 Search previews include game artwork and a clickable screenshot strip.
 Ctrl+Left/Right switches photos without editing the search query.
-The Rove icon you supplied also appears in the header and empty preview.
+The Rove icon you supplied also appears on the welcome screen and in the
+empty preview.
 Compatible Kitty, iTerm2, and Sixel terminals get pixel images and smooth,
 gradient-filled charts. Other terminals get colored adaptive-block artwork and
 the filled Braille charts. Images are detected automatically at startup.
@@ -73,9 +93,11 @@ images in the terminal. [Artwork attribution](THIRD_PARTY.md).
 Try `./terminal/run.sh --offline` without credentials. It uses the official VM
 and a small local fixture world, clearly marked as a sandbox. No game is joined.
 
-RAM is measured from the OS, in decimal MB. The graph legend identifies the
-client worker and client + dashboard. Peak is sampled, not an exact kernel peak. The graph shows
-the selected time window, with filled areas and current/average/maximum readouts.
+RAM is measured from the OS, in decimal MB. The memory chart fills the client
+worker's RSS as a violet area and draws client + dashboard as a dotted line
+above it; the RAM budget is a dashed amber rule once it is in range. Peak is
+sampled, not an exact kernel peak. The graph shows the selected time window
+(the whole session until it is that old), with current/average/maximum readouts.
 Downsampling preserves spikes; observation gaps longer than two seconds stay
 blank. CSV retains up to an hour at four samples per second.
 Network values stay unavailable until the transport reports them. Search is
@@ -97,8 +119,8 @@ its owner thread. This adds a frontend, not missing engine APIs or a renderer.
 Private share links are not yet accepted by this picker; use a public game URL
 or place ID. Server/account errors are shown without claiming a connection.
 
-Visual references: [Posting](https://posting.sh/) for the workspace and pane
-hierarchy, [btop](https://github.com/aristocratos/btop) for filled monitoring
-graphs, and [Television](https://github.com/alexpasmantier/television) for the
+Visual references: studio meter bridges and [btop](https://github.com/aristocratos/btop)
+for the readouts and filled monitoring graphs, and
+[Television](https://github.com/alexpasmantier/television) for the
 search/results/preview layout and local matching.
 The layout and widgets here are our own implementation.

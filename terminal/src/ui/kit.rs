@@ -283,6 +283,48 @@ pub(super) fn name(text: &str) -> String {
     plain(text).0
 }
 
+/// Break text into rows of at most `width` cells, at a space when one is
+/// near; at most `max` rows, the last ending with `…` when text remains.
+pub(super) fn wrap(text: &str, width: usize, max: usize) -> Vec<String> {
+    use unicode_width::UnicodeWidthChar;
+    let width = width.max(4);
+    let mut rows: Vec<String> = Vec::new();
+    let mut rest: Vec<char> = text.chars().collect();
+    while !rest.is_empty() && rows.len() < max {
+        let mut used = 0;
+        let mut cut = rest.len();
+        for (i, c) in rest.iter().enumerate() {
+            let w = c.width().unwrap_or(0);
+            if used + w > width {
+                cut = i;
+                break;
+            }
+            used += w;
+        }
+        if cut < rest.len() {
+            if let Some(space) = rest[..cut].iter().rposition(|c| *c == ' ').filter(|p| *p > cut / 2) {
+                cut = space + 1;
+            }
+        }
+        let piece: String = rest[..cut.max(1)].iter().collect();
+        rest.drain(..cut.max(1));
+        rows.push(piece.trim_end().to_owned());
+    }
+    if !rest.is_empty() {
+        if let Some(last) = rows.last_mut() {
+            let mut chars: Vec<char> = last.chars().collect();
+            while chars.iter().map(|c| c.width().unwrap_or(0)).sum::<usize>() + 1 > width {
+                chars.pop();
+            }
+            *last = chars.into_iter().collect::<String>().trim_end().to_owned() + "…";
+        }
+    }
+    if rows.is_empty() {
+        rows.push(String::new());
+    }
+    rows
+}
+
 /// Cut a line of spans to `width` cells, ending with `…` when cut.
 pub(super) fn clip(spans: Vec<Span<'static>>, width: usize) -> Vec<Span<'static>> {
     use unicode_width::UnicodeWidthStr;
@@ -349,6 +391,9 @@ mod tests {
         assert_eq!(name("🌊Tsunami Disaster Island Survival🌴"), "Tsunami Disaster Island Survival");
         assert_eq!(name("[❄\u{fe0f}EVENT!] Disaster Island 🏝\u{fe0f} Survival"), "[❄EVENT!] Disaster Island Survival");
         assert_eq!(name("🔥🔥"), "🔥🔥");
+        assert_eq!(wrap("one two three four", 9, 6), ["one two", "three", "four"]);
+        assert_eq!(wrap("abcdefghij", 4, 2), ["abcd", "efg…"]);
+        assert_eq!(wrap("", 10, 3), [""]);
         let (shown, map) = plain("🌊Obby");
         assert_eq!((shown.as_str(), map[1]), ("Obby", Some(0)));
     }

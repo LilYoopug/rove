@@ -180,6 +180,44 @@ enum Meter {
     Gauge(f64, String),
     Spark(Vec<Option<f64>>),
     State(Vec<Span<'static>>),
+    /// A segmented bar, one segment per stage.
+    Steps(Vec<Color>),
+}
+/// How far a game join has come: signing in, finding a server, connecting,
+/// loading the world, starting Luau. Done stages are green, the current one
+/// amber, the rest unlit. None when there is no game join to show.
+fn join_steps(app: &App, t: Theme) -> Option<Vec<Color>> {
+    if !matches!(app.target, Some(Target::Game(_) | Target::PrivateLink(_))) {
+        return None;
+    }
+    let d = &app.telemetry;
+    let done = match phase(app) {
+        "starting" | "authenticating" => 0,
+        "allocating" => 1,
+        "connecting" | "teleporting" => 2,
+        "connected" if d["luau_ready"] == true => 5,
+        "connected" => 3 + usize::from(d["load_stage"].as_str().is_some_and(|s| s == "runtime" || s == "local_player")),
+        _ => return None,
+    };
+    Some((0..5).map(|i| if i < done { t.green } else if i == done { t.amber } else { t.line_hi }).collect())
+}
+fn join_stage(app: &App) -> String {
+    let d = &app.telemetry;
+    match (phase(app), &app.target) {
+        (_, Some(Target::Sandbox)) => "sandbox".into(),
+        ("starting" | "authenticating", _) => "signing in".into(),
+        ("allocating", _) => "finding a server".into(),
+        ("connecting", _) => "connecting".into(),
+        ("teleporting", _) => "teleporting".into(),
+        ("connected", _) if d["luau_ready"] == true => "in game".into(),
+        ("connected", _) => match d["load_progress"]["world_nodes"].as_u64() {
+            Some(n) => format!("loading world {}", kit::grouped(n)),
+            None => format!("loading {}", d["load_stage"].as_str().unwrap_or("world")),
+        },
+        ("error", _) => "stopped".into(),
+        ("ended", _) => "ended".into(),
+        _ => "worker".into(),
+    }
 }
 struct Channel {
     label: &'static str,
@@ -256,7 +294,7 @@ fn channels(app: &App, t: Theme, n: usize, width: u16) -> Vec<Channel> {
                 figure: requests.map(|v| v.to_string()),
                 unit: "",
                 exact: requests.map(kit::grouped),
-                meter: Meter::State(vec![span("from the game server", t.faint)]),
+                meter: Meter::State(vec![span("from the server", t.faint)]),
                 caption: vec![span("requests", t.faint)],
             },
             Channel {
@@ -336,21 +374,11 @@ fn channels(app: &App, t: Theme, n: usize, width: u16) -> Vec<Channel> {
                 }),
                 unit: if time.is_some_and(|n| n >= 3600.) { "h" } else { "" },
                 exact: time.map(duration),
-                meter: Meter::State({
-                    let mut s = status_spans(app, t);
-                    if let Some(stage) = d["load_stage"].as_str().filter(|s| *s != "ready") {
-                        s.push(span(format!("  {stage}"), t.muted));
-                    }
-                    s
-                }),
-                caption: vec![span(
-                    match &app.target {
-                        Some(Target::Sandbox) => "sandbox",
-                        Some(_) if d["connected_seconds"].is_number() => "in game",
-                        _ => "worker",
-                    },
-                    t.faint,
-                )],
+                meter: match join_steps(app, t) {
+                    Some(steps) => Meter::Steps(steps),
+                    None => Meter::State(status_spans(app, t)),
+                },
+                caption: vec![span(join_stage(app), t.faint)],
             },
         ]
     };
@@ -417,7 +445,20 @@ fn meter(frame: &mut Frame, r: Rect, m: &Meter, t: Theme) {
                 put(frame, Rect::new(r.x + pad as u16, r.y, r.width.saturating_sub(pad as u16), 1), Line::from(span(line, t.accent)));
             }
         }
-        Meter::State(spans) => put(frame, r, Line::from(spans.clone())),
+        Meter::State(spans) => put(frame, r, Line::from(kit::clip(spans.clone(), r.width as usize))),
+        Meter::Steps(colors) => {
+            let n = colors.len().max(1) as u16;
+            let seg = (r.width.saturating_sub(n - 1) / n).max(1);
+            let mut spans = Vec::new();
+            for (i, color) in colors.iter().enumerate() {
+                if i > 0 {
+                    spans.push(Span::raw(" "));
+                }
+                let w = if i + 1 == colors.len() { r.width.saturating_sub((seg + 1) * (n - 1)) } else { seg };
+                spans.push(span("━".repeat(w as usize), *color));
+            }
+            put(frame, r, Line::from(spans));
+        }
     }
 }
 pub(super) fn metrics(frame: &mut Frame, app: &App, r: Rect, t: Theme) {
@@ -663,7 +704,7 @@ pub(super) fn network_details(frame: &mut Frame, app: &App, cell: Rect, t: Theme
     ];
     let columns = if inside.width >= 84 { 2 } else { 1 };
     let per = (inside.height as usize).max(1);
-    let col_w = if columns == 2 { (inside.width - 4) / 2 } else { inside.width.min(56) };
+    let col_w = if columns == 2 { (inside.width - 4) / 2 } else { inside.width.min(60) };
     for (i, (key, value)) in fields.into_iter().enumerate() {
         let (col, r) = (i / per, i % per);
         if col >= columns {
@@ -672,5 +713,34 @@ pub(super) fn network_details(frame: &mut Frame, app: &App, cell: Rect, t: Theme
         let x = inside.x + col as u16 * (col_w + 4);
         let rect = Rect::new(x, inside.y + r as u16, col_w, 1);
         spec(frame, rect, key, vec![span(value.clone(), if value == "—" { t.faint } else { t.text })], t);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::Options;
+    #[test]
+    fn join_progress_lights_the_stages_a_game_join_has_passed() {
+        let t = THEMES[0];
+        let mut app = App::new(Options::default(), None);
+        assert!(join_steps(&app, t).is_none(), "no game, no join bar");
+        app.target = Some(Target::Game(crate::search::direct("189707").unwrap()));
+        for (telemetry, green, amber) in [
+            (serde_json::json!({"phase":"authenticating"}), 0, Some(0)),
+            (serde_json::json!({"phase":"allocating"}), 1, Some(1)),
+            (serde_json::json!({"phase":"connecting"}), 2, Some(2)),
+            (serde_json::json!({"phase":"connected","load_stage":"world","load_progress":{"world_nodes":1284}}), 3, Some(3)),
+            (serde_json::json!({"phase":"connected","luau_ready":true,"load_stage":"ready"}), 5, None),
+        ] {
+            app.telemetry = telemetry;
+            let steps = join_steps(&app, t).unwrap();
+            assert_eq!(steps.iter().filter(|c| **c == t.green).count(), green);
+            assert_eq!(steps.iter().position(|c| *c == t.amber), amber);
+        }
+        app.telemetry = serde_json::json!({"phase":"connected","load_stage":"world","load_progress":{"world_nodes":1284}});
+        assert_eq!(join_stage(&app), "loading world 1,284");
+        app.telemetry = serde_json::json!({"phase":"error"});
+        assert!(join_steps(&app, t).is_none());
     }
 }

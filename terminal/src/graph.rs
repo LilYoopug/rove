@@ -1,7 +1,8 @@
 //! Strip charts. A stacked area of eighth blocks for any terminal, and the
 //! same picture in pixels for terminals that show images. Samples stay
 //! optional: missing is not zero.
-use crate::theme::{mix, Theme};
+use crate::theme::{mix, Fill, Theme};
+use ratatui::style::Color;
 use ratatui::{buffer::Buffer, layout::Rect, widgets::Widget};
 
 pub struct Chart {
@@ -127,8 +128,8 @@ pub struct History<'a> {
     pub upper: f64,
     pub guide: Option<f64>,
     pub theme: Theme,
-    /// Gradients and blends; off where the terminal shows few colours.
-    pub smooth: bool,
+    /// How the area is coloured for this terminal.
+    pub fill: Fill,
 }
 /// Braille dots of a line through `points`, two columns and four rows per cell.
 fn dots(points: &[(f64, f64)], start: f64, end: f64, upper: f64, w: usize, h: usize) -> Vec<u8> {
@@ -160,7 +161,6 @@ impl Widget for History<'_> {
         let primary = columns(self.primary, self.start, self.end, w);
         let total = dots(self.secondary, self.start, self.end, self.upper.max(1.), w, h);
         let eighths = |v: f64| ((v / self.upper.max(1.)).clamp(0., 1.) * (h * 8) as f64).round() as usize;
-        let smooth = self.smooth;
         let grid = [0, row_of(self.upper / 2., self.upper, area.height)];
         let guide = self
             .guide
@@ -172,10 +172,10 @@ impl Widget for History<'_> {
                 let below = (h - 1 - y) * 8;
                 let fa = a.map_or(0, |v| v.saturating_sub(below).min(8));
                 let level = 1. - y as f64 / h as f64;
-                let fill = if smooth {
-                    mix(t.accent_dim, t.accent, 0.3 + 0.7 * level)
-                } else {
-                    t.accent
+                let fill = match self.fill {
+                    Fill::Gradient => mix(t.accent_dim, t.accent, 0.3 + 0.7 * level),
+                    Fill::Ramp(ramp) => Color::Indexed(ramp[((level * 5.).ceil() as usize).clamp(1, 5) - 1]),
+                    Fill::Flat => t.accent,
                 };
                 let Some(cell) = buf.cell_mut((area.x + x as u16, area.y + y as u16)) else {
                     continue;
@@ -183,7 +183,10 @@ impl Widget for History<'_> {
                 cell.set_bg(t.bg);
                 let line = total[y * w + x];
                 if fa > 0 {
-                    cell.set_char(LOWER[fa]).set_fg(fill);
+                    // Few colours: a solid edge over a shaded body.
+                    let top = a.is_some_and(|v| v <= below + 8);
+                    let glyph = if self.fill == Fill::Flat && !top { '░' } else { LOWER[fa] };
+                    cell.set_char(glyph).set_fg(fill);
                 } else if line != 0 {
                     cell.set_char(char::from_u32(0x2800 + line as u32).unwrap_or(' ')).set_fg(t.muted);
                 } else if guide == Some(y as u16) {
@@ -231,7 +234,7 @@ mod tests {
             upper: 80.,
             guide: Some(70.),
             theme: crate::theme::THEMES[0],
-            smooth: true,
+            fill: Fill::Gradient,
         }
         .render(area, &mut buf);
         let column: Vec<String> = (0..4).map(|y| buf[(1, y)].symbol().to_owned()).collect();
@@ -242,9 +245,21 @@ mod tests {
         assert_eq!(column[0], "╌");
         assert_eq!(row_of(80., 80., 4), 0);
         assert_eq!(row_of(0., 80., 4), 3);
+        // Few colours: a solid edge over a shaded body; 256 colours: a ramp.
+        let tall = Rect::new(0, 0, 3, 6);
+        for (fill, body) in [(Fill::Flat, "░"), (Fill::Ramp([1, 2, 3, 4, 5]), "█")] {
+            let mut buf = Buffer::empty(tall);
+            History { primary: &[(0., 50.), (2., 50.)], secondary: &[], start: 0., end: 2., upper: 80., guide: None, theme: crate::theme::THEMES[0], fill }
+                .render(tall, &mut buf);
+            assert_eq!(buf[(1, 5)].symbol(), body);
+            assert_eq!(buf[(1, 2)].symbol(), "▆");
+            if let Fill::Ramp(_) = fill {
+                assert_eq!(buf[(1, 5)].fg, Color::Indexed(1));
+            }
+        }
         let empty = [(0., 1.)];
         let mut buf = Buffer::empty(area);
-        History { primary: &empty, secondary: &[], start: 5., end: 9., upper: 10., guide: None, theme: crate::theme::THEMES[0], smooth: false }
+        History { primary: &empty, secondary: &[], start: 5., end: 9., upper: 10., guide: None, theme: crate::theme::THEMES[0], fill: Fill::Flat }
             .render(area, &mut buf);
         assert!(buf.content.iter().all(|c| matches!(c.symbol(), " " | "┈")));
     }

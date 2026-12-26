@@ -121,8 +121,11 @@ fn compact(n: u64) -> String {
         n.to_string()
     }
 }
+/// The session phase. A worker that has not reported one yet is starting.
 fn phase(app: &App) -> &str {
-    app.telemetry["phase"].as_str().unwrap_or("idle")
+    app.telemetry["phase"]
+        .as_str()
+        .unwrap_or(if app.running { "starting" } else { "idle" })
 }
 fn pending(app: &App) -> bool {
     !matches!(phase(app), "connected" | "sandbox" | "error" | "idle" | "ended")
@@ -235,7 +238,7 @@ fn regions(area: Rect, app: &App) -> Regions {
     let work_x = if side { f.x + side_w + 1 } else { f.x };
     let work = Rect::new(work_x, f.y, f.right().saturating_sub(work_x), f.height);
     let lines = app.input.text.lines().count().max(1) as u16;
-    let wide = app.view == View::Overview && work.width >= 150 && area.height >= 40;
+    let wide = app.view == View::Overview && area.width >= 180 && area.height >= 40;
     let input_h = if app.view == View::Console || wide {
         (lines + 1).clamp(5, 10)
     } else if area.height >= 30 {
@@ -599,7 +602,7 @@ fn plot(frame: &mut Frame, app: &App, cell: Rect, t: Theme, network: bool) {
                 upper,
                 guide,
                 theme: t,
-                smooth: theme::smooth(&t),
+                fill: theme::fill(&t),
             },
             plot_area,
         );
@@ -725,7 +728,6 @@ fn logs(frame: &mut Frame, app: &App, cell: Rect, t: Theme) {
         return;
     }
     let available = inside.height as usize;
-    let begin = end.saturating_sub(available);
     if rows.is_empty() {
         frame.render_widget(
             Paragraph::new(span(
@@ -741,45 +743,71 @@ fn logs(frame: &mut Frame, app: &App, cell: Rect, t: Theme) {
         return;
     }
     let levels = inside.width >= 46;
-    let lines: Vec<_> = rows[begin..end]
-        .iter()
-        .map(|log| {
-            let color = log_color(log.level, t);
-            let text = if log.level == "input" {
-                log.text.strip_prefix("> ").unwrap_or(&log.text).to_owned()
+    let lead = if levels { 16 } else { 11 };
+    let text_w = (inside.width as usize).saturating_sub(lead + usize::from(levels)).max(8);
+    // Newest entries last; long ones wrap under their text (up to six rows),
+    // and the oldest visible entry gives up its first rows when space runs out.
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut index = end;
+    while index > 0 && lines.len() < available {
+        index -= 1;
+        let log = rows[index];
+        let color = log_color(log.level, t);
+        let text = if log.level == "input" {
+            log.text.strip_prefix("> ").unwrap_or(&log.text).to_owned()
+        } else {
+            log.text.clone()
+        };
+        let text_color = match log.level {
+            "error" => t.red,
+            "print" | "input" => t.text,
+            "result" | "warn" => t.body,
+            _ => t.muted,
+        };
+        let mut head = vec![span(format!("{} ", duration(log.at)), t.faint)];
+        if levels {
+            head.push(span(format!("{:<7}", log.level), color));
+        } else {
+            head.push(span(
+                match log.level {
+                    "input" => "› ",
+                    "result" => "↳ ",
+                    "error" => "✕ ",
+                    "warn" => "! ",
+                    "print" => "  ",
+                    _ => "· ",
+                },
+                color,
+            ));
+        }
+        let mut indent = lead;
+        if log.level == "input" && levels {
+            head.push(span("› ", t.accent_text));
+        } else if levels {
+            head.push(span(" ", t.faint));
+        }
+        if levels {
+            indent += 1;
+        }
+        let pieces = kit::wrap(&text, if log.level == "input" && levels { text_w.saturating_sub(1) } else { text_w }, 6);
+        let mut entry: Vec<Line<'static>> = Vec::new();
+        for (n, piece) in pieces.into_iter().enumerate() {
+            if n == 0 {
+                let mut spans = head.clone();
+                spans.push(span(piece, text_color));
+                entry.push(Line::from(spans));
             } else {
-                log.text.clone()
-            };
-            let text_color = match log.level {
-                "error" => t.red,
-                "print" | "input" => t.text,
-                "result" => t.body,
-                "warn" => t.body,
-                _ => t.muted,
-            };
-            let mut spans = vec![span(format!("{} ", duration(log.at)), t.faint)];
-            if levels {
-                spans.push(span(format!("{:<7}", log.level), color));
-            } else {
-                spans.push(span(
-                    match log.level {
-                        "input" => "› ",
-                        "result" => "↳ ",
-                        "error" => "✕ ",
-                        "warn" => "! ",
-                        "print" => "  ",
-                        _ => "· ",
-                    },
-                    color,
-                ));
+                entry.push(Line::from(vec![span(" ".repeat(indent + usize::from(log.level == "input" && levels)), t.faint), span(piece, text_color)]));
             }
-            if log.level == "input" && levels {
-                spans.push(span("› ", t.accent_text));
+        }
+        for line in entry.into_iter().rev() {
+            if lines.len() >= available {
+                break;
             }
-            spans.push(span(text, text_color));
-            Line::from(spans)
-        })
-        .collect();
+            lines.push(line);
+        }
+    }
+    lines.reverse();
     frame.render_widget(Paragraph::new(lines), inside);
 }
 /// The Luau editor module: an inset well with line numbers, outlined in
@@ -1412,7 +1440,7 @@ fn palette(frame: &mut Frame, app: &App, t: Theme) {
         let line = Rect::new(r.list.x, y, r.list.width, 1);
         if active {
             fill(frame, Rect::new(r.outer.x + 1, y, r.outer.width - 2, 1), t.raised);
-            if let Some(cell) = frame.buffer_mut().cell_mut((r.outer.x + 1, y)) {
+            if let Some(cell) = frame.buffer_mut().cell_mut((r.outer.x, y)) {
                 cell.set_char('▐').set_fg(t.accent);
             }
         }
