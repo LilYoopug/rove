@@ -7,7 +7,7 @@
 | │ ╶╮  ╷ ╷ ╷ ╷   ╭─╴          │ ╶╮  ╭─╴ ╶─╮   ╶─╮          │ ╶╮  ╶╮                     │ ╭─╮ ╭─╮   ╭─╴ ╭─╮           │ |
 | │  │  ╰─┤ ╰─┤   ╰─╮          │  │  ╰─╮  ─┤    ─┤          │  │   │                     │ │ │ │ │ : ╰─╮ ├─┤           │ |
 | │ ╶┴╴   ╵   ╵ • ╶─╯ MB       │ ╶┴╴ ╶─╯ ╶─╯ • ╶─╯ MB       │ ╶┴╴ ╶┴╴ ms                 │ ╰─╯ ╰─╯   ╶─╯ ╰─╯           │ |
-| │ ━━━━━━━━━━━━━━━━━━╸─── 85% │ ━━━━━━━━━━━━━━━━━───── 77% │ ▆▃▅▇▄▆▃▅▇▄▆▃▅▇▄▆▃▅▇▄▆▃▅▇▄▆ │ ╸────────────────────────── │ |
+| │ ━━━━━━━━━━━━━━━━────── 73% │ ━━━━━━━━━━━━━━━━━───── 77% │ ▆▃▅▇▄▆▃▅▇▄▆▃▅▇▄▆▃▅▇▄▆▃▅▇▄▆ │ ╸────────────────────────── │ |
 | │ 144.5 MB  total 168 / 198  │ 153.3 MB  highest so far   │ 11 ms  range 10–13 ms      │ 00:00:58 of 1h              │ |
 | ├ memory  ■ client  ⠒⠒ client + dashboard ────────────────┴──────────── 2m f8 ┬ session ─────────────────────────────┤ |
 | │  200 ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌ budget 198  │ Natural Disaster Survival            │ |
@@ -48,7 +48,7 @@
 |agaaaaaaaaaaaaaaaaaaaaaaaaaaaagaaaaaaaaaaaaaaaaaaaaaaaaaaaagaaaaaaaaaaaaaaaaaaaaaaaaaaaagaaaaaaaaaaaaaaaaaaaaaaaaaaaaaga|
 |agaaaaaaaaaaaaaaaaaaaaaaaaaaaagaaaaaaaaaaaaaaaaaaaaaaaaaaaagaaaaaaaaaaaaaaaaaaaaaaaaaaaagaaaaaaaaaaaaaaaaaaaaaaaaaaaaaga|
 |agaaaaaaaaaaaaaaaaaaaeeaaaaaaagaaaaaaaaaaaaaaaaaaaeeaaaaaaagaaaaaaaaaeeaaaaaaaaaaaaaaaaagaaaaaaaaaaaaaaaaaaaaaaaaaaaaaga|
-|agahhhhhhhhhhhhhhhhhhhgggaaaaagahhhhhhhhhhhhhhhhhgggggaaaaagahhhhhhhhhhhhhhhhhhhhhhhhhhagahggggggggggggggggggggggggggaga|
+|agahhhhhhhhhhhhhhhhggggggaaaaagahhhhhhhhhhhhhhhhhgggggaaaaagahhhhhhhhhhhhhhhhhhhhhhhhhhagahggggggggggggggggggggggggggaga|
 |agaaaaaaeeeeeeeeeeeaaaeeeeeeaagaaaaaaeeeccccccccccccccccaaagaaaeeeeeeeeeeeaaaaaeeeaaaaaagaaaaaaaaaeeeeeeaaaaaaaaaaaaaaga|
 |aggddddddgghheeeeeeeeeeeeeeeeeeeeeeeeeeeeegggggggggggggggggggggggggggggggaacccgggdddddddggggggggggggggggggggggggggggggga|
 |agaacccaiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiagadddddddddddddddddddddddddaaaaaaaaaaaaga|

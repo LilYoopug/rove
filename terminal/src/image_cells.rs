@@ -82,6 +82,37 @@ impl Cells {
         })
     }
 }
+impl Cells {
+    /// Every colour set to whichever of `a` and `b` is nearer, so a
+    /// two-colour logo stays two clean colours where the terminal maps each
+    /// colour to its 256-colour palette (blended edges would land on
+    /// unrelated greys and purples).
+    pub fn two_tone(mut self, a: Color, b: Color) -> Self {
+        let rgb = |c: Color| match c {
+            Color::Rgb(r, g, b) => Some([r, g, b].map(i32::from)),
+            _ => None,
+        };
+        let (Some(pa), Some(pb)) = (rgb(a), rgb(b)) else {
+            return self;
+        };
+        let snap = |c: Color| match rgb(c) {
+            Some(p) => {
+                let d = |q: [i32; 3]| (0..3).map(|i| (p[i] - q[i]).pow(2)).sum::<i32>();
+                if d(pa) <= d(pb) {
+                    a
+                } else {
+                    b
+                }
+            }
+            None => c,
+        };
+        for cell in &mut self.data {
+            cell.1 = snap(cell.1);
+            cell.2 = snap(cell.2);
+        }
+        self
+    }
+}
 // Retain every old quadrant partition and add thinner horizontal/vertical cuts.
 // Complements are represented by swapping the two ink colors.
 const fn candidates() -> [(char, u32); 16] {
@@ -177,6 +208,14 @@ impl Widget for &Cells {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_two_tone_mark_keeps_only_its_two_colours() {
+        let canvas = Color::Rgb(9, 8, 11);
+        let accent = Color::Rgb(147, 98, 244);
+        let cells = Cells { width: 3, data: vec![('▀', Color::Rgb(60, 40, 100), Color::Rgb(20, 16, 30)), ('█', accent, canvas), (' ', Color::Rgb(120, 80, 200), Color::Reset)] }
+            .two_tone(canvas, accent);
+        assert_eq!(cells.data, vec![('▀', canvas, canvas), ('█', accent, canvas), (' ', accent, Color::Reset)]);
+    }
     fn quadrants(pixels: [Rgba<u8>; 4]) -> (char, Color, Color) {
         fit_cell(std::array::from_fn(|i| {
             pixels[(i / 4 / 4) * 2 + (i % 4 / 2)]

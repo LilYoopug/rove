@@ -7,7 +7,7 @@
 | │ ╭─╮ ╭─╮   ╶─╮              │ ╭─╮ ╭─╮   ╶─╮              │ ╶╮  ╶─╮                    │ ╭─╮ ╭─╮   ╭─╮ ╷ ╷           │ |
 | │ ╰─┤ ├─┤   ╭─╯              │ ╰─┤ ├─┤   ╭─╯              │  │  ╭─╯                    │ │ │ │ │ : │ │ ╰─┤           │ |
 | │ ╶─╯ ╰─╯ • ╰─╴ MB           │ ╶─╯ ╰─╯ • ╰─╴ MB           │ ╶┴╴ ╰─╴ ms                 │ ╰─╯ ╰─╯   ╰─╯   ╵           │ |
-| │ ━━━━━━━━━━━━━╸──────── 62% │ ━━━━━━━━━━━─────────── 50% │                        ▆▆▆ │ ━━━━ ━━━━ ━━━━ ━━━━ ─────── │ |
+| │ ━━━━━━━━━━━─────────── 50% │ ━━━━━━━━━━━─────────── 50% │                        ▆▆▆ │ ━━━━ ━━━━ ━━━━ ━━━━ ─────── │ |
 | │ 98.2 MB  total 122 / 198   │ 98.2 MB  highest so far    │ 12 ms  range 12 ms         │ loading world 1,284…        │ |
 | ├ memory  ■ client  ⠒⠒ client + dashboard ────────────────┴──────────── 2m f8 ┬ session ─────────────────────────────┤ |
 | │  150 ┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈ │                                      │ |
@@ -48,7 +48,7 @@
 |agaaaaaaaaaaaaaaaaaaaaaaaaaaaagaaaaaaaaaaaaaaaaaaaaaaaaaaaagaaaaaaaaaaaaaaaaaaaaaaaaaaaagaaaaaaaaaaaaaaaaaaaaaaaaaaaaaga|
 |agaaaaaaaaaaaaaaaaaaaaaaaaaaaagaaaaaaaaaaaaaaaaaaaaaaaaaaaagaaaaaaaaaaaaaaaaaaaaaaaaaaaagaaaaaaaaaaaaaaaaaaaaaaaaaaaaaga|
 |agaaaaaaaaaaaaaaaeeaaaaaaaaaaagaaaaaaaaaaaaaaaeeaaaaaaaaaaagaaaaaaaaaeeaaaaaaaaaaaaaaaaagaaaaaaaaaaaaaaaaaaaaaaaaaaaaaga|
-|agahhhhhhhhhhhhhhggggggggaaaaagahhhhhhhhhhhgggggggggggaaaaagaaaaaaaaaaaaaaaaaaaaahhhhhhagaiiiiaiiiiaiiiiaffffagggggggaga|
+|agahhhhhhhhhhhgggggggggggaaaaagahhhhhhhhhhhgggggggggggaaaaagaaaaaaaaaaaaaaaaaaaaahhhhhhagaiiiiaiiiiaiiiiaffffagggggggaga|
 |agaaaaaeeeeeeeeeeeaaaeeeeeeaaagaaaaaeeeccccccccccccccccaaaagaaaeeeeeeeeeeeaaeeeaaaaaaaaagaeeeeeeeeeeeeeeeeeeeeaaaaaaaaga|
 |aggddddddgghheeeeeeeeeeeeeeeeeeeeeeeeeeeeegggggggggggggggggggggggggggggggaacccgggdddddddggggggggggggggggggggggggggggggga|
 |agaacccaggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggagaaaaaaaaaajjjjjjjjjjjjjjjjjjaaaaaaaaaaga|

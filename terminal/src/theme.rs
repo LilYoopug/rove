@@ -549,8 +549,10 @@ pub fn adapt_to(buffer: &mut Buffer, t: &Theme, depth: Depth, keep: &[Rect]) {
         };
         if picture {
             if depth == Depth::Ansi256 {
-                cell.fg = indexed(cell.fg);
-                cell.bg = indexed(cell.bg);
+                // A theme colour in a picture (the mark's canvas and violet)
+                // takes the role's own index, so it meets the page exactly.
+                cell.fg = t.to_256(cell.fg);
+                cell.bg = t.to_256(cell.bg);
             }
             continue;
         }

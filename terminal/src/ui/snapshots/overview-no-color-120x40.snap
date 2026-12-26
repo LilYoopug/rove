@@ -7,7 +7,7 @@
 | │ ╶─╮ ╭─╮   ╭─╴              │ ╷ ╷ ╭─╮   ╭─╮              │                            │ ╭─╮ ╭─╮   ╷ ╷ ╶─╮           │ |
 | │ ╭─╯ ├─┤   ╰─╮              │ ╰─┤ ├─┤   │ │              │ —                          │ │ │ │ │ : ╰─┤   │           │ |
 | │ ╰─╴ ╰─╯ • ╶─╯ MB           │   ╵ ╰─╯ • ╰─╯ MB           │                            │ ╰─╯ ╰─╯     ╵   ╵           │ |
-| │ ━━━━━━━╸────────────── 34% │ ━━━━━━━━╸───────────── 38% │                            │ ╸────────────────────────── │ |
+| │ ━━━━━───────────────── 22% │ ━━━━━━━━╸───────────── 38% │                            │ ╸────────────────────────── │ |
 | │ 28.5 MB  total 43 / 128    │ 48.0 MB  highest so far    │ offline sandbox            │ 00:00:47 of 1h              │ |
 | ├ memory  ■ client  ⠒⠒ client + dashboard ────────────────┴──────────── 2m f8 ┬ session ─────────────────────────────┤ |
 | │   80 ┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈ │ local Luau sandbox                   │ |
@@ -48,7 +48,7 @@
 |acaaaaaaaaaaaaaaaaaaaaaaaaaaaacaaaaaaaaaaaaaaaaaaaaaaaaaaaacaaaaaaaaaaaaaaaaaaaaaaaaaaaacaaaaaaaaaaaaaaaaaaaaaaaaaaaaaca|
 |acaaaaaaaaaaaaaaaaaaaaaaaaaaaacaaaaaaaaaaaaaaaaaaaaaaaaaaaacacaaaaaaaaaaaaaaaaaaaaaaaaaacaaaaaaaaaaaaaaaaaaaaaaaaaaaaaca|
 |acaaaaaaaaaaaaaaaccaaaaaaaaaaacaaaaaaaaaaaaaaaccaaaaaaaaaaacaaaaaaaaaaaaaaaaaaaaaaaaaaaacaaaaaaaaaaaaaaaaaaaaaaaaaaaaaca|
-|acabbbbbbbbccccccccccccccaaaaacabbbbbbbbbcccccccccccccaaaaacaaaaaaaaaaaaaaaaaaaaaaaaaaaacabccccccccccccccccccccccccccaca|
+|acabbbbbcccccccccccccccccaaaaacabbbbbbbbbcccccccccccccaaaaacaaaaaaaaaaaaaaaaaaaaaaaaaaaacabccccccccccccccccccccccccccaca|
 |acaaaaacccccccccccaaccccccaaaacaaaaacccccccccccccccccccaaaacacccccccccccccccaaaaaaaaaaaacaaaaaaaaaccccccaaaaaaaaaaaaaaca|
 |accbbbbbbccbbccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccaaccccccbbbbbbbccccccccccccccccccccccccccccccca|
 |acaaaccaccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccacabbbbbbbbbbbbbbbbbbaaaaaaaaaaaaaaaaaaaca|

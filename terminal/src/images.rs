@@ -367,8 +367,11 @@ fn encode(job: &Job) -> Result<EncodedImage, String> {
     if !mode.pixels() {
         if let Source::Mark = &job.source {
             let image = mark_on(job.theme.bg, job.theme);
-            return image_cells::Cells::with_filter(&image, area, job.config.cell, false, rgba(job.theme.bg), imageops::FilterType::Triangle)
-                .map(EncodedImage::Cells);
+            let cells = image_cells::Cells::with_filter(&image, area, job.config.cell, false, rgba(job.theme.bg), imageops::FilterType::Triangle)?;
+            // With 256 colours the R's soft edges would turn into a speckle
+            // of unrelated greys: keep it to the canvas and the accent.
+            let cells = if crate::theme::depth() == crate::theme::Depth::Ansi256 { cells.two_tone(job.theme.bg, job.theme.accent) } else { cells };
+            return Ok(EncodedImage::Cells(cells));
         }
         // Pictures are fitted whole (their frames already have their shape).
         let (source, fill, background) = match &job.source {

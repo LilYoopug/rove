@@ -8,7 +8,7 @@
 |  │ f2        find a game    │ ╶╮  ╷ ╷ ╷ ╷   ╭─╴              │ ╶╮  ╭─╴ ╶─╮   ╶─╮              │ ╶╮  ╶╮                         │ ╭─╮ ╭─╮   ╭─╴ ╭─╮              │ ╭─╮                               │  |
 |  │▎alt+1     overview       │  │  ╰─┤ ╰─┤   ╰─╮              │  │  ╰─╮  ─┤    ─┤              │  │   │                         │ │ │ │ │ : ╰─╮ ├─┤              │ │ │                               │  |
 |  │ alt+2     console        │ ╶┴╴   ╵   ╵ • ╶─╯ MB           │ ╶┴╴ ╶─╯ ╶─╯ • ╶─╯ MB           │ ╶┴╴ ╶┴╴ ms                     │ ╰─╯ ╰─╯   ╶─╯ ╰─╯              │ ╰─╯                               │  |
-|  │ alt+3     network        │ ━━━━━━━━━━━━━━━━━━━━━━──── 85% │ ━━━━━━━━━━━━━━━━━━━━────── 77% │ ▃▅▇▄▆▃▅▇▄▆▃▅▇▄▆▃▅▇▄▆▃▅▇▄▆▃▅▇▄▆ │ ╸───────────────────────────── │ ● ready                           │  |
+|  │ alt+3     network        │ ━━━━━━━━━━━━━━━━━━━─────── 73% │ ━━━━━━━━━━━━━━━━━━━━────── 77% │ ▃▅▇▄▆▃▅▇▄▆▃▅▇▄▆▃▅▇▄▆▃▅▇▄▆▃▅▇▄▆ │ ╸───────────────────────────── │ ● ready                           │  |
 |  │                          │ 144.5 MB  total 168 / 198      │ 153.3 MB  highest so far       │ 11 ms  range 10–13 ms          │ 00:00:58 of 1h                 │ 0 active · 7,118 calls · 8 tasks  │  |
 |  │ tools                    ├ memory  ■ client  ⠒⠒ client + dashboard ────────────────────────┴─────────────────────────────── 2m f8 ┬ console  all ctrl+e ─────┴─────────────────────────── ● live ┤  |
 |  │ :run      open script    │  200 ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌ budget 198  │ 00:00:00 info    Ready. Find a game with F2, or type         │  |
@@ -69,7 +69,7 @@
 |aagacccccccccciiiiiiiiiiiaaaagaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagaa|
 |aagjkkkkkkkkkkllllllllmmmmmmmgaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagaa|
 |aagacccccccccciiiiiiiaaaaaaaagaaaaaaaaaaaaaaaaaaaeeaaaaaaaaaaagaaaaaaaaaaaaaaaaaaaeeaaaaaaaaaaagaaaaaaaaaeeaaaaaaaaaaaaaaaaaaaaagaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagaa|
-|aagacccccccccciiiiiiiaaaaaaaagahhhhhhhhhhhhhhhhhhhhhhggggaaaaagahhhhhhhhhhhhhhhhhhhhggggggaaaaagahhhhhhhhhhhhhhhhhhhhhhhhhhhhhhagahgggggggggggggggggggggggggggggagaffiiiiiaaaaaaaaaaaaaaaaaaaaaaaaaaagaa|
+|aagacccccccccciiiiiiiaaaaaaaagahhhhhhhhhhhhhhhhhhhgggggggaaaaagahhhhhhhhhhhhhhhhhhhhggggggaaaaagahhhhhhhhhhhhhhhhhhhhhhhhhhhhhhagahgggggggggggggggggggggggggggggagaffiiiiiaaaaaaaaaaaaaaaaaaaaaaaaaaagaa|
 |aagaaaaaaaaaaaaaaaaaaaaaaaaaagaaaaaaeeeeeeeeeeeaaaeeeeeeaaaaaagaaaaaaeeeccccccccccccccccaaaaaaagaaaeeeeeeeeeeeaaaaaeeeaaaaaaaaaagaaaaaaaaaeeeeeeaaaaaaaaaaaaaaaaagaaeeeeeeeeeeaaaaaeeeeeeeeeaeeeeeeaagaa|
 |aagacccccaaaaaaaaaaaaaaaaaaaaggddddddgghheeeeeeeeeeeeeeeeeeeeeeeeeeeeeggggggggggggggggggggggggggggggggggggggggggggggggggggggggggaacccgggdddddddggiiicccccccgggggggggggggggggggggggggggggggggggffeeeeggaa|
 |aagacccccccccciiiiiiiiiiiaaaagaacccannnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnagaccccccccceeeeeeeeiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiaaaaaaaaagaa|

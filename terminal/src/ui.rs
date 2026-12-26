@@ -657,7 +657,11 @@ fn plot(frame: &mut Frame, app: &App, cell: Rect, t: Theme, network: bool) {
         );
     }
     if a.is_empty() {
-        let message = if network { "no transport measurements yet" } else { "waiting for the first sample" };
+        let message = match (network, &app.target) {
+            (true, Some(Target::Sandbox)) => "no transport in the offline sandbox",
+            (true, _) => "no transport measurements yet",
+            (false, _) => "waiting for the first sample",
+        };
         let y = plot_area.y + plot_area.height / 2;
         let text = kit::fit(message, plot_area.width.saturating_sub(4) as usize);
         let w = text.chars().count() as u16 + 2;
@@ -1370,6 +1374,8 @@ fn picker(frame: &mut Frame, app: &App, t: Theme) {
             (format!("{} searching Roblox…", spinner(app)), t.amber)
         } else if p.filtering {
             (format!("{} of {} results · the filter stays on this device", matches.len(), p.results.len()), t.muted)
+        } else if let Some(id) = crate::search::place_id(&p.input.text).filter(|_| !p.results.is_empty()) {
+            (format!("place {id} · Enter joins this place"), t.muted)
         } else if p.message == crate::app::Picker::default().message {
             ("names search as you type · place IDs and links join on Enter".to_owned(), t.muted)
         } else if searched_error || p.message.starts_with("Use a positive") {
@@ -1410,9 +1416,9 @@ fn picker(frame: &mut Frame, app: &App, t: Theme) {
     };
     frame.render_widget(Paragraph::new(toggle_label).alignment(Alignment::Center).style(toggle), r.toggle);
     let between = Rect::new(r.button.right() + 2, r.button.y, r.toggle.x.saturating_sub(r.button.right() + 4), 1);
-    if between.width > 16 {
-        if let Some(game) = p.selected_game().filter(|_| ready) {
-            put(frame, between, Line::from(span(format!("joins {}", kit::fit(&kit::name(&game.name), between.width as usize - 6)), t.muted)));
+    if between.width > 16 && ready {
+        if let Some(name) = join_caption(p) {
+            put(frame, between, Line::from(span(format!("joins {}", kit::fit(&name, between.width as usize - 6)), t.muted)));
         }
     }
     if narrow {
@@ -1429,6 +1435,16 @@ fn picker(frame: &mut Frame, app: &App, t: Theme) {
             },
             &if p.expanded_preview { vec![("f6/esc", "close preview")] } else { vec![("esc", "back")] },
         );
+    }
+}
+/// What Enter joins, as the button's caption says it: a place ID or game
+/// link in the search field before the selected result (as `picker_key`
+/// decides), named by the result when it is that place.
+fn join_caption(p: &crate::app::Picker) -> Option<String> {
+    let selected = p.selected_game();
+    match crate::search::place_id(&p.input.text) {
+        Some(id) if selected.is_none_or(|g| g.place_id != id) => Some(format!("place {id}")),
+        _ => selected.map(|g| kit::name(&g.name)),
     }
 }
 struct PaletteRects {
@@ -1515,16 +1531,20 @@ fn palette(frame: &mut Frame, app: &App, t: Theme) {
         );
         put_right(frame, line, Line::from(span(item.key.to_lowercase(), if active { t.accent_text } else { t.muted })));
     }
-    let footer = vec![
-        span(rows.len().to_string(), t.text),
-        span(" actions · ", t.muted),
-        span("↑↓", t.text),
-        span(" navigate · ", t.muted),
-        span("enter", t.text),
-        span(" select · ", t.muted),
-        span("esc", t.text),
-        span(" close", t.muted),
-    ];
+    // Whole hints only, dropped from the right (the card's corner says esc).
+    let mut groups = vec![(rows.len().to_string(), " actions"), ("↑↓".into(), " navigate"), ("enter".into(), " select"), ("esc".into(), " close")];
+    let width = |groups: &[(String, &str)]| groups.iter().map(|(k, l)| k.chars().count() + l.chars().count() + 3).sum::<usize>().saturating_sub(3);
+    while groups.len() > 1 && width(&groups) > r.footer.width as usize {
+        groups.pop();
+    }
+    let mut footer = Vec::new();
+    for (i, (key, label)) in groups.into_iter().enumerate() {
+        if i > 0 {
+            footer.push(span(" · ", t.muted));
+        }
+        footer.push(span(key, t.text));
+        footer.push(span(label, t.muted));
+    }
     put(frame, r.footer, Line::from(kit::clip(footer, r.footer.width as usize)));
 }
 fn help(frame: &mut Frame, t: Theme) {
@@ -1995,6 +2015,85 @@ mod tests {
         assert_eq!(b[(p.outer.right(), p.outer.bottom())].bg, t.shadow);
         let mono = styled(&app, 120, 40, theme::Depth::Mono);
         assert!(mono[(1, 0)].modifier.contains(Modifier::DIM));
+    }
+    #[test]
+    fn the_join_caption_names_the_place_enter_will_join() {
+        let mut app = App::new(Options::default(), None);
+        let mut nds = crate::search::direct("189707").unwrap();
+        nds.name = "Natural Disaster Survival".into();
+        let p = app.picker.as_mut().unwrap();
+        p.results = vec![nds, crate::search::direct("2201").unwrap()];
+        p.searched_for = "natural disaster".into();
+        p.input.set("natural disaster".into());
+        assert!(text(&render(&app, 120, 40)).contains("joins Natural Disaster Survival"));
+        // A place ID typed over the results: Enter joins it, not the selection.
+        app.picker.as_mut().unwrap().input.set("606849621".into());
+        let shown = text(&render(&app, 120, 40));
+        assert!(shown.contains("joins place 606849621"), "{shown}");
+        assert!(shown.contains("place 606849621 · Enter joins this place"), "{shown}");
+        assert!(!shown.contains("joins Natural Disaster Survival"));
+        // A link to the selected result names it.
+        app.picker.as_mut().unwrap().input.set("https://www.roblox.com/games/189707/Natural-Disaster-Survival".into());
+        assert!(text(&render(&app, 120, 40)).contains("joins Natural Disaster Survival"));
+    }
+    #[test]
+    fn readouts_keep_their_context_whole_and_gauge_their_own_figure() {
+        let mut app = App::new(Options::default(), None);
+        app.picker = None;
+        app.target = Some(Target::Game(crate::search::direct("189707").unwrap()));
+        app.telemetry = serde_json::json!({"phase":"connected","rss_bytes":134_900_000,"peak_sampled_rss_bytes":137_500_000,
+            "total_rss_bytes":158_300_000,"ram_budget_bytes":178_000_000,"rtt_ms":13.0,"connected_seconds":26.0,"luau_ready":true});
+        for i in 0..30 {
+            app.samples.push_back(Sample { time: i as f64, client_bytes: 134_900_000, ui_bytes: 23_400_000, rtt_ms: Some(11. + (i % 4) as f64) });
+        }
+        for (w, h) in [(100, 30), (120, 40), (200, 60)] {
+            let bridge = rows(&render(&app, w, h))[1..10].join("\n");
+            assert!(!bridge.contains('…'), "{w}x{h}:\n{bridge}");
+            for value in ["134.9 MB  total 158", "137.5 MB  highest", "13 ms  range 11–14"] {
+                assert!(bridge.contains(value), "{value} at {w}x{h}:\n{bridge}");
+            }
+            // Each gauge measures the figure above it: 134.9 and 137.5 of 178.
+            assert!(bridge.contains("76%") && bridge.contains("77%"), "{w}x{h}:\n{bridge}");
+        }
+    }
+    #[test]
+    fn welcome_buttons_answer_clicks_anywhere_they_are_drawn() {
+        let mut app = App::new(Options::default(), None);
+        app.picker = None;
+        let area = Rect::new(0, 0, 120, 40);
+        let terminal = render(&app, 120, 40);
+        let body = regions(area, &app).welcome.unwrap();
+        for (r, action) in dashboard::welcome_actions(dashboard::welcome_area(body), dashboard::mark_shown(&app, THEMES[0])) {
+            assert_eq!(r.height, 3);
+            for y in r.top()..r.bottom() {
+                for x in r.left()..r.right() {
+                    assert!(matches!(hit(&app, area, x, y), Some(Hit::Action(a)) if a == action), "{x},{y}");
+                }
+            }
+            let b = terminal.backend().buffer();
+            assert_ne!(b[(r.x + 1, r.y)].symbol(), " ", "the button's top row is drawn");
+            assert_ne!(b[(r.x + 1, r.bottom() - 1)].symbol(), " ", "the button's bottom row is drawn");
+        }
+    }
+    #[test]
+    fn the_sandbox_says_it_has_no_transport_instead_of_waiting_for_it() {
+        let mut app = sandbox();
+        app.view = View::Network;
+        let shown = text(&render(&app, 120, 40));
+        assert!(shown.contains("no transport in the offline sandbox"));
+        assert!(!shown.contains("measurements yet"));
+    }
+    #[test]
+    fn the_palette_footer_drops_whole_hints() {
+        let mut app = sandbox();
+        app.palette = Some(crate::actions::Palette::default());
+        for (w, h) in [(50, 30), (80, 24), (120, 40)] {
+            let terminal = render(&app, w, h);
+            let r = palette_rects(Rect::new(0, 0, w, h));
+            let footer = cells(&terminal, r.footer.y, r.footer.x, r.footer.right());
+            assert!(!footer.contains('…'), "{w}x{h}: {footer}");
+            assert!(footer.contains("16 actions"), "{w}x{h}: {footer}");
+        }
     }
 }
 

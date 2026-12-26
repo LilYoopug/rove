@@ -243,6 +243,9 @@ struct Channel {
     unit: &'static str,
     /// The exact readout row (figure, unit and context).
     exact: Vec<Span<'static>>,
+    /// The readout row for a channel too narrow for `exact`: the same
+    /// figure with shorter context. Empty: `exact` is cut.
+    brief: Vec<Span<'static>>,
     /// The value on a one-row bridge.
     value: Option<String>,
     /// Why there is no value.
@@ -319,8 +322,11 @@ fn channels(app: &App, t: Theme, n: usize, width: u16) -> Vec<Channel> {
     let high = history.iter().flatten().copied().reduce(f64::max);
     let sandbox = matches!(app.target, Some(Target::Sandbox));
     let mut latency_exact = rtt.map(|v| unit_spans(format!("{v:.0}"), "ms", t)).unwrap_or_default();
+    let mut latency_brief = vec![];
     if let (Some(lo), Some(hi)) = (low, high) {
         let range = if format!("{lo:.0}") == format!("{hi:.0}") { format!("{lo:.0}") } else { format!("{lo:.0}–{hi:.0}") };
+        latency_brief = latency_exact.clone();
+        latency_brief.extend([span("  range ", t.muted), span(range.clone(), t.text)]);
         latency_exact.extend([span("  range ", t.muted), span(range, t.text), span(" ms", t.muted)]);
     }
     let latency = Channel {
@@ -330,6 +336,7 @@ fn channels(app: &App, t: Theme, n: usize, width: u16) -> Vec<Channel> {
         figure: rtt.map(|v| format!("{v:.0}")),
         unit: "ms",
         exact: latency_exact,
+        brief: latency_brief,
         value: rtt.map(|v| format!("{v:.0} ms")),
         reason: if sandbox { "offline sandbox" } else { "no transport yet" },
         meter: if rtt.is_some() { Meter::Spark(history) } else { Meter::None },
@@ -351,6 +358,7 @@ fn channels(app: &App, t: Theme, n: usize, width: u16) -> Vec<Channel> {
                 figure: requests.map(|v| v.to_string()),
                 unit: "",
                 exact: requests.map(|v| vec![span(kit::grouped(v), t.text), span(" received", t.muted)]).unwrap_or_default(),
+                brief: vec![],
                 value: requests.map(kit::grouped),
                 reason: "no pings yet",
                 meter: Meter::None,
@@ -362,6 +370,7 @@ fn channels(app: &App, t: Theme, n: usize, width: u16) -> Vec<Channel> {
                 figure: replies.map(|v| v.to_string()),
                 unit: "",
                 exact: replies.map(|v| vec![span(kit::grouped(v), t.text), span(" answered", t.muted)]).unwrap_or_default(),
+                brief: vec![],
                 value: replies.map(kit::grouped),
                 reason: "no replies yet",
                 meter: match share {
@@ -376,6 +385,7 @@ fn channels(app: &App, t: Theme, n: usize, width: u16) -> Vec<Channel> {
                 figure: pending_pings.map(|v| v.to_string()),
                 unit: "",
                 exact: pending_pings.map(|v| vec![span(kit::grouped(v), t.text), span(" in flight", t.muted)]).unwrap_or_default(),
+                brief: vec![],
                 value: pending_pings.map(kit::grouped),
                 reason: "no pings yet",
                 meter: match pending_pings {
@@ -390,21 +400,27 @@ fn channels(app: &App, t: Theme, n: usize, width: u16) -> Vec<Channel> {
         let ratio = |v: u64| v as f64 / budget.max(1) as f64;
         let time = clock(app);
         let mut memory_exact = rss.map(|v| unit_spans(format!("{:.1}", mb(v)), "MB", t)).unwrap_or_default();
+        let mut memory_brief = memory_exact.clone();
         match total {
-            Some(v) => memory_exact.extend([
-                span("  total ", t.muted),
-                span(format!("{:.0}", mb(v)), t.text),
-                span(format!(" / {:.0}", mb(budget)), t.muted),
-            ]),
-            None if rss.is_some() => memory_exact.push(span(format!("  budget {:.0} MB", mb(budget)), t.muted)),
+            Some(v) => {
+                memory_exact.extend([span("  total ", t.muted), span(format!("{:.0}", mb(v)), t.text), span(format!(" / {:.0}", mb(budget)), t.muted)]);
+                memory_brief.extend([span("  total ", t.muted), span(format!("{:.0}", mb(v)), t.text)]);
+            }
+            None if rss.is_some() => {
+                memory_exact.push(span(format!("  budget {:.0} MB", mb(budget)), t.muted));
+                memory_brief.push(span(format!("  budget {:.0}", mb(budget)), t.muted));
+            }
             None => {}
         }
         let mut peak_exact = peak.map(|v| unit_spans(format!("{:.1}", mb(v)), "MB", t)).unwrap_or_default();
+        let mut peak_brief = peak_exact.clone();
         if peak.is_some() {
             peak_exact.push(span("  highest so far", t.faint));
+            peak_brief.push(span("  highest", t.faint));
         }
         let joining = join_done(app);
         let mut time_exact = time.map(|n| vec![span(duration(n), t.text)]).unwrap_or_default();
+        let time_brief = time_exact.clone();
         if stopped(app) {
             time_exact.push(span("  stopped", t.red));
         } else if joining.is_some() {
@@ -412,6 +428,7 @@ fn channels(app: &App, t: Theme, n: usize, width: u16) -> Vec<Channel> {
         } else if time.is_some() {
             time_exact.push(span(format!(" of {}", seconds_label(app.options.seconds)), t.muted));
         }
+        let time_brief = if joining.is_some() || stopped(app) { vec![] } else { time_brief };
         vec![
             Channel {
                 label: "memory",
@@ -420,9 +437,12 @@ fn channels(app: &App, t: Theme, n: usize, width: u16) -> Vec<Channel> {
                 figure: rss.map(|v| format!("{:.1}", mb(v))),
                 unit: "MB",
                 exact: memory_exact,
+                brief: memory_brief,
                 value: rss.map(|v| format!("{:.1} MB", mb(v))),
                 reason: "no sample yet",
-                meter: match total.or(rss) {
+                // The figure above it against the budget, as the peak's
+                // gauge is: the total is on the readout row.
+                meter: match rss {
                     Some(v) => Meter::Gauge(ratio(v), percent(v)),
                     None => Meter::None,
                 },
@@ -434,6 +454,7 @@ fn channels(app: &App, t: Theme, n: usize, width: u16) -> Vec<Channel> {
                 figure: peak.map(|v| format!("{:.1}", mb(v))),
                 unit: "MB",
                 exact: peak_exact,
+                brief: peak_brief,
                 value: peak.map(|v| format!("{:.1} MB", mb(v))),
                 reason: "no sample yet",
                 meter: match peak {
@@ -456,6 +477,7 @@ fn channels(app: &App, t: Theme, n: usize, width: u16) -> Vec<Channel> {
                 }),
                 unit: if time.is_some_and(|n| n >= 3600.) { "h" } else { "" },
                 exact: time_exact,
+                brief: time_brief,
                 value: time.map(duration),
                 reason: "not started",
                 meter: match (joining, time) {
@@ -477,6 +499,10 @@ fn channels(app: &App, t: Theme, n: usize, width: u16) -> Vec<Channel> {
                 unit: "",
                 exact: match d["last_packet_age_seconds"].as_f64() {
                     Some(age) => vec![span("last packet ", t.muted), span(format!("{age:.2}s"), t.text), span(" ago", t.muted)],
+                    None => vec![],
+                },
+                brief: match d["last_packet_age_seconds"].as_f64() {
+                    Some(age) => vec![span(format!("{age:.2}s"), t.text), span(" ago", t.muted)],
                     None => vec![],
                 },
                 value: messages.map(kit::grouped),
@@ -502,6 +528,9 @@ fn channels(app: &App, t: Theme, n: usize, width: u16) -> Vec<Channel> {
                             span(" tasks", t.muted),
                         ]
                     })
+                    .unwrap_or_default(),
+                brief: jobs
+                    .map(|_| vec![span(count(&d["vm_requests"]), t.text), span(" calls · ", t.muted), span(count(&d["pending_tasks"]), t.text), span(" tasks", t.muted)])
                     .unwrap_or_default(),
                 value: jobs.map(|v| format!("{v} active")),
                 reason: "no Luau yet",
@@ -599,7 +628,13 @@ pub(super) fn metrics(frame: &mut Frame, app: &App, r: Rect, area: Rect, t: Them
                 (None, _) => put(frame, row(*c, 2), Line::from(span("—", t.muted))),
             }
             meter(frame, row(*c, 4), &ch.meter, t);
-            let exact = if ch.figure.is_none() && ch.exact.is_empty() { vec![span(ch.reason, t.faint)] } else { ch.exact.clone() };
+            let exact = if ch.figure.is_none() && ch.exact.is_empty() {
+                vec![span(ch.reason, t.faint)]
+            } else if Line::from(ch.exact.clone()).width() > c.width as usize && !ch.brief.is_empty() {
+                ch.brief.clone()
+            } else {
+                ch.exact.clone()
+            };
             put(frame, row(*c, 5), Line::from(kit::clip(exact, c.width as usize)));
         }
         return;
@@ -669,11 +704,16 @@ fn welcome_layout(area: Rect, mark: bool) -> Welcome {
 pub(super) fn welcome_area(body: Rect) -> Rect {
     inner(body)
 }
-/// The click targets: the row with each button's label.
+/// The click targets: each button as drawn, all three rows of it side by
+/// side, its one row when stacked.
 pub(super) fn welcome_actions(area: Rect, mark: bool) -> [(Rect, Action); 2] {
     let w = welcome_layout(area, mark);
+    [(w.actions[0], Action::Search), (w.actions[1], Action::Sandbox)]
+}
+/// The row with each button's label.
+fn welcome_labels(w: &Welcome) -> [Rect; 2] {
     let label_row = |r: Rect| if w.side_by_side && r.height >= 3 { Rect::new(r.x, r.y + 1, r.width, 1) } else { Rect::new(r.x, r.y, r.width, 1.min(r.height)) };
-    [(label_row(w.actions[0]), Action::Search), (label_row(w.actions[1]), Action::Sandbox)]
+    [label_row(w.actions[0]), label_row(w.actions[1])]
 }
 pub(super) fn welcome(frame: &mut Frame, app: &App, body: Rect, t: Theme) {
     let area = welcome_area(body);
@@ -691,7 +731,7 @@ pub(super) fn welcome(frame: &mut Frame, app: &App, body: Rect, t: Theme) {
     let mut lines = vec![Line::from(bold("Nothing is running yet.", t.text))];
     lines.extend(kit::wrap(text, w.copy.width as usize, 3).into_iter().map(|l| Line::from(span(l, t.muted))));
     frame.render_widget(Paragraph::new(lines).alignment(Alignment::Center), w.copy);
-    let [(primary, _), (secondary, _)] = welcome_actions(area, shown);
+    let [primary, secondary] = welcome_labels(&w);
     button(frame, w.actions[0], primary, PRIMARY.trim(), t, true);
     button(frame, w.actions[1], secondary, SECONDARY.trim(), t, false);
 }
