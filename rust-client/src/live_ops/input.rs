@@ -140,7 +140,7 @@ pub fn run(state: &mut State, vm: &mut Runtime, verb: &str, args: &Value, emit: 
         }
         "pointer" => {
             state.may_act(args, now)?;
-            let point = point(args)?;
+            let point = screen_point(vm, args)?;
             let target = hit(vm, point)?;
             state.move_cursor(vm, point, now)?;
             Ok(json!({"target": target}))
@@ -297,7 +297,9 @@ fn attach(state: &mut State, vm: &mut Runtime, args: &Value, now: Instant) -> Re
         move_keys: Vec::new(),
     });
     let metrics = vm.live_native("input_metrics", &json!({}))?;
-    Ok(json!({"lease": lease, "ttl_ms": TTL.as_millis() as u64, "viewport": metrics["viewport"]}))
+    // `inset`: GuiService:GetGuiInset()'s top left, the topbar's strip the
+    // GuiObject space (every x, y here) starts below.
+    Ok(json!({"lease": lease, "ttl_ms": TTL.as_millis() as u64, "viewport": metrics["viewport"], "inset": metrics["inset"]}))
 }
 
 fn leased(state: &mut State, vm: &mut Runtime, verb: &str, args: &Value, now: Instant) -> Result<Value, String> {
@@ -627,6 +629,26 @@ fn point(args: &Value) -> Result<[f64; 2], String> {
     Ok([x, y])
 }
 
+/// A point on the client's screen, in the GuiObject space (`gui[].box`'s):
+/// somewhere a real cursor can be, the topbar's strip above y 0 included. A
+/// click or hover off the window would give game scripts an InputObject no
+/// real mouse makes.
+fn screen_point(vm: &mut Runtime, args: &Value) -> Result<[f64; 2], String> {
+    let [x, y] = point(args)?;
+    let metrics = vm.live_native("input_metrics", &json!({}))?;
+    let number = |v: &Value| v.as_f64().unwrap_or(0.);
+    let (inset, size) = ([number(&metrics["inset"][0]), number(&metrics["inset"][1])],
+        [number(&metrics["viewport"][0]), number(&metrics["viewport"][1])]);
+    let on_screen = (0.0..size[0]).contains(&(x + inset[0])) && (0.0..size[1]).contains(&(y + inset[1]));
+    if size[0] > 0. && size[1] > 0. && !on_screen {
+        return Err(format!(
+            "That point is off the client's screen: x is 0 to {} and y {} to {}",
+            size[0] - inset[0] - 1., -inset[1], size[1] - inset[1] - 1.
+        ));
+    }
+    Ok([x, y])
+}
+
 /// Movement needs the character simulated: a live client launched without
 /// physics can't walk.
 fn movement_ready(vm: &mut Runtime) -> Result<Value, String> {
@@ -708,7 +730,7 @@ fn turn(state: &mut State, vm: &mut Runtime, args: &Value, now: Instant) -> Resu
 }
 
 fn click(state: &mut State, vm: &mut Runtime, args: &Value, now: Instant) -> Result<Value, String> {
-    let point = point(args)?;
+    let point = screen_point(vm, args)?;
     let button = match args.get("button").and_then(Value::as_u64) {
         None => 1,
         Some(b @ (1 | 2)) => b,
@@ -731,7 +753,7 @@ fn click(state: &mut State, vm: &mut Runtime, args: &Value, now: Instant) -> Res
 }
 
 fn scroll(state: &mut State, vm: &mut Runtime, args: &Value, now: Instant) -> Result<Value, String> {
-    let point = point(args)?;
+    let point = screen_point(vm, args)?;
     let delta = args["delta"].as_i64().filter(|d| (-10..=10).contains(d) && *d != 0).ok_or("delta is -10 to 10 wheel steps")?;
     state.move_cursor(vm, point, now)?;
     let step = delta.signum() as f64;
@@ -933,7 +955,8 @@ fn walk_tick(state: &mut State, vm: &mut Runtime, now: Instant, emit: Emit<'_>) 
         walk.last_event = now;
     }
     if jump {
-        let _ = state.press_key(vm, "Space", Duration::from_millis(120), now);
+        // An automated press, held a little differently each time (see `jump`).
+        let _ = state.press_key(vm, "Space", Duration::from_millis(90 + jitter(60.) as u64), now);
     }
     if event {
         let number = state.walk.as_ref().map_or(0, |w| w.number);

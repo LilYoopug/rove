@@ -184,7 +184,11 @@ fn detector_for(ctx: &WorldRef, part: &str) -> Option<String> {
         let node = current?;
         if let Some(detector) = world::children(ctx, &node).into_iter().find(|c| world::is_a(ctx, c, "ClickDetector")) {
             let reach = world::get_property(ctx, &detector, "MaxActivationDistance").ok().and_then(|v| v.as_f64()).unwrap_or(32.);
-            let close = match (reference, position_of(ctx, &node)) {
+            // A detector in a Model is reached through the part clicked: that
+            // part's distance counts (never no distance check at all, which
+            // would send the server a click a real client couldn't make).
+            let at = position_of(ctx, &node).or_else(|| position_of(ctx, part));
+            let close = match (reference, at) {
                 (Some(a), Some(b)) => ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt() <= reach,
                 _ => true,
             };

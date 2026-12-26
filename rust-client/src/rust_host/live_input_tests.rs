@@ -325,3 +325,18 @@ fn a_wheel_over_the_gui_keeps_the_mouse_at_its_window_point() {
     let read = "local l = game:GetService('UserInputService'):GetMouseLocation() return l.X .. ',' .. l.Y";
     assert_eq!(rig.text(read), "400,308");
 }
+
+#[test]
+fn clicks_and_hovers_stay_on_the_clients_screen() {
+    let mut rig = Rig::new();
+    // 1920x1080 with the 58 px topbar: GuiObject y runs from -58 to 1021.
+    for (x, y) in [(-1., 10.), (1920., 10.), (10., -59.), (10., 1022.)] {
+        let error = rig.ask("input.click", json!({"x": x, "y": y})).unwrap_err();
+        assert!(error.starts_with("That point is off the client's screen"), "{error}");
+        assert!(rig.ask("input.pointer", json!({"x": x, "y": y})).is_err());
+    }
+    assert!(rig.ask("input.pointer", json!({"x": 1919, "y": -58})).is_ok());
+    assert!(rig.ask("input.pointer", json!({"x": 0, "y": 1021})).is_ok());
+    let attached = rig.ask("input.attach", json!({"client": "page_driver_inset_0123456789abcdefghij"})).unwrap();
+    assert_eq!(attached["inset"], json!([0.0, 58.0]));
+}
