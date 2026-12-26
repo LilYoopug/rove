@@ -997,6 +997,21 @@ mod tests {
             assert_eq!(report["join_ready_seen"], false);
         }
     }
+    // A creator ban ends the client with the words Roblox's own client shows,
+    // not the internal note gamejoin sends as its message, and the app does
+    // not join again: another try is banned too.
+    #[cfg(feature = "embedded-worker")]
+    #[test]
+    fn a_creator_ban_ends_in_the_clients_words_and_is_not_retried() {
+        use headless_luau::allocation::{creator_ban_message, JOIN_STATUS_CREATOR_BAN};
+        let ban = json!({"creatorExperienceBan":{"startTime":"2026-12-17T15:40:12Z",
+            "durationSeconds":0,"displayReason":"Exploiting"}});
+        let report = allocation_rejected(200, Some(JOIN_STATUS_CREATOR_BAN), Some(creator_ban_message(Some(&ban), 0)));
+        assert_eq!(report["error"], "Roblox rejected this join: You were banned from this experience. Moderation message: Exploiting");
+        assert_eq!(report["stage"], "allocation_rejected");
+        assert_eq!(report["connect_retryable"], false);
+        assert_eq!(report["server_full"], false);
+    }
     #[cfg(feature = "embedded-worker")]
     #[test]
     fn a_worker_without_its_data_folder_refuses_before_signing_in_and_says_why() {
