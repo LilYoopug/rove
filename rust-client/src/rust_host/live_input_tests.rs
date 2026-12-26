@@ -270,7 +270,11 @@ fn the_mouse_reads_the_gui_object_space_and_its_first_movement_begins_its_input(
         uis.InputChanged:Connect(function(i, g) if moved(i) then table.insert(_G.order, "UIS.InputChanged " .. i.UserInputState.Name .. " " .. tostring(g)) end end)
         b.InputBegan:Connect(function(i) if moved(i) then table.insert(_G.order, "Button.InputBegan " .. i.UserInputState.Name) end end)
         b.MouseEnter:Connect(function(x, y) table.insert(_G.order, "Enter " .. x .. "," .. y) end)
+        -- A desktop client prefers the keyboard and mouse from the start: the
+        -- first movement changes nothing there.
+        uis:GetPropertyChangedSignal("PreferredInput"):Connect(function() table.insert(_G.order, "PreferredInput " .. uis.PreferredInput.Name) end)
     "#);
+    assert_eq!(rig.text("return game:GetService('UserInputService').PreferredInput.Name"), "KeyboardAndMouse");
     rig.ask("input.pointer", json!({"x": 400, "y": 250})).unwrap();
     rig.ask("input.pointer", json!({"x": 410, "y": 260})).unwrap();
     rig.settle(30);

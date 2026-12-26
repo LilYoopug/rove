@@ -1321,9 +1321,14 @@ fn dispatch_batch(lua:&Lua,ctx:&WorldRef,action:&Json,synthetic:bool,record:bool
                 .and_then(Json::as_bool)
                 .unwrap_or(false),
         ));
-        if old_preferred != state(lua)?.borrow().preferred {
+        // Before any input PreferredInput reads KeyboardAndMouse (a desktop
+        // client's), so the first keyboard or mouse input changes nothing a
+        // script can see: no Changed signal for the same value.
+        let preferred_now = state(lua)?.borrow().preferred.clone();
+        let shown = |p: &str| if p.is_empty() { "KeyboardAndMouse".to_owned() } else { p.to_owned() };
+        if shown(&old_preferred) != shown(&preferred_now) {
             if !synthetic {
-                super::styling::query::preferred(ctx, &state(lua)?.borrow().preferred);
+                super::styling::query::preferred(ctx, &preferred_now);
             }
             world::emit_property_changed(lua, ctx, &sid, "PreferredInput")?;
         }
