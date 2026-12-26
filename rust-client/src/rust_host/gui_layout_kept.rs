@@ -149,8 +149,12 @@ fn kind(class: &str) -> Kind {
         "ScreenGui" | "SurfaceGui" | "BillboardGui" => Kind::Layer,
         "Folder" => Kind::Folder,
         "UIListLayout" | "UIGridLayout" | "UIPageLayout" | "UITableLayout" | "UIPadding"
-        | "UIScale" | "UICorner" | "UIStroke" | "UIGradient" | "UISizeConstraint"
-        | "UIAspectRatioConstraint" | "UITextSizeConstraint" | "UIFlexItem" => Kind::Component,
+        | "UIScale" | "UISizeConstraint" | "UIAspectRatioConstraint" | "UITextSizeConstraint"
+        | "UIFlexItem" => Kind::Component,
+        // How an object is drawn, never where: no layout reads them (see
+        // `ensure_modifiers`), and a shine that turns a UIGradient or a
+        // pulsing UIStroke writes them at every frame.
+        "UICorner" | "UIStroke" | "UIGradient" => Kind::Other,
         // What a live world writes most.
         "Part" | "MeshPart" | "Model" | "UnionOperation" | "Attachment" | "Weld" | "Motor6D"
         | "Humanoid" | "Sound" | "Decal" | "Texture" | "SpecialMesh" | "Bone" | "Beam"

@@ -529,6 +529,43 @@ fn a_tree_that_changes_every_frame_does_not_starve_its_values_or_other_trees() {
     assert_eq!(other, 1, "the other tree fired");
 }
 
+/// What draws an object and never places it (a UIGradient, a UIStroke, a
+/// UICorner) leaves the watched values of its tree alone: a shine that
+/// turns a gradient at every frame lays out nothing.
+#[test]
+fn a_gradient_or_stroke_animating_lays_out_nothing() {
+    let (_world, lua, step) = stepped(IMMEDIATE);
+    lua.load(r#"
+        local sg = Instance.new("ScreenGui", game:GetService("Players").LocalPlayer.PlayerGui)
+        local title = Instance.new("TextLabel", sg)
+        title.Text = "Shiny"
+        title.Size = UDim2.fromOffset(200, 50)
+        title.Changed:Connect(function() end)
+        gradient = Instance.new("UIGradient", title)
+        stroke = Instance.new("UIStroke", title)
+        corner = Instance.new("UICorner", title)
+        for i = 1, 10 do
+            local row = Instance.new("Frame", sg)
+            row:GetPropertyChangedSignal("AbsoluteSize"):Connect(function() end)
+        end
+    "#).exec().unwrap();
+    step(3);
+    evaluated();
+    for turn in 0..20 {
+        lua.load(format!(
+            "gradient.Rotation = {turn}; gradient.Offset = Vector2.new({turn} / 20, 0); stroke.Thickness = 1 + {turn} % 3; stroke.Color = Color3.new({turn} / 20, 0, 0); corner.CornerRadius = UDim.new(0, {turn})"
+        ))
+        .exec()
+        .unwrap();
+        step(1);
+    }
+    assert_eq!(evaluated(), 0);
+    // A write that places it still does.
+    lua.load("sg = gradient.Parent.Parent; gradient.Parent.Size = UDim2.fromOffset(210, 50)").exec().unwrap();
+    step(2);
+    assert_eq!(evaluated(), 11);
+}
+
 /// Watches of destroyed instances, and of trees that went, are let go; what
 /// a destroyed object's write would have fired never does.
 #[test]
