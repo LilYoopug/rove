@@ -47,12 +47,13 @@ pub(crate) unsafe fn fallback(state: *mut lua_State) -> c_int {
 }
 
 /// `fallback` for a constructor whose type has no metatable until its first
-/// value is made: the metatable of the userdata it returns is remembered, so
-/// later calls can make their own.
+/// value is made: the metatable of the `T` it returns is remembered, so later
+/// calls can make their own (only a genuine `T`'s: a hooked constructor's
+/// value is no reason to make `T`s with its metatable).
 #[inline]
-pub(crate) unsafe fn fallback_learning(state: *mut lua_State) -> c_int {
+pub(crate) unsafe fn fallback_learning<T: 'static>(state: *mut lua_State) -> c_int {
     let results = rove_vm_fast_fallback(state, ffi::lua_gettop(state), 1);
-    if !metatable_known(state) && ffi::lua_type(state, -1) == ffi::LUA_TUSERDATA && ffi::lua_getmetatable(state, -1) != 0 {
+    if !metatable_known(state) && mlua::rove_fast::is_registered::<T>(state, -1) && ffi::lua_getmetatable(state, -1) != 0 {
         ffi::lua_replace(state, METATABLE);
     }
     results

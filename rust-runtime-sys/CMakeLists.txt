@@ -20,7 +20,8 @@ foreach(lib Common Ast Bytecode Compiler Config VM)
         # Layout-sensitive adapters for our own VM; upstream Luau stays intact.
         list(APPEND sources "${CMAKE_CURRENT_SOURCE_DIR}/src/vm_closures.cpp"
             "${CMAKE_CURRENT_SOURCE_DIR}/src/vm_inspection.cpp"
-            "${CMAKE_CURRENT_SOURCE_DIR}/src/native_stack.cpp")
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/native_stack.cpp"
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/vm_userdata.cpp")
     endif()
     add_library(Luau.${lib} STATIC ${sources})
     foreach(headers Common Ast Bytecode Compiler Config VM)

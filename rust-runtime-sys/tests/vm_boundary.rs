@@ -1,4 +1,7 @@
-use rove_runtime_sys::mlua::{Error, Lua, Result, UserData, UserDataMethods, VmState};
+use rove_runtime_sys::mlua::{
+    AnyUserData, Error, LightUserData, Lua, MetaMethod, Result, Table, UserData, UserDataFields, UserDataMethods,
+    UserDataRef, Value, VmState,
+};
 use std::ffi::c_void;
 use std::time::Duration;
 
@@ -82,6 +85,165 @@ fn official_vm_runs_source_and_lua_callback_and_userdata() -> Result<()> {
         .load("return native_add(native_value:get()), 'official-luau'")
         .eval()?;
     assert_eq!(got, (42, "official-luau".to_owned()));
+    Ok(())
+}
+
+/// A userdata type wider than `BoxedValue`, with every kind of member, for
+/// the metatable-swap test below.
+struct Wide {
+    values: [f64; 16],
+    name: String,
+}
+
+impl UserData for Wide {
+    fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
+        fields.add_meta_field("__type", "Wide");
+        fields.add_field_method_get("first", |_, this| Ok(this.values[0]));
+        fields.add_field_method_get("name", |_, this| Ok(this.name.clone()));
+        fields.add_field_method_set("first", |_, this, value: f64| {
+            this.values[0] = value;
+            Ok(())
+        });
+    }
+
+    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        methods.add_method("sum", |_, this, ()| Ok(this.values.iter().sum::<f64>()));
+        methods.add_method_mut("grow", |_, this, ()| {
+            this.name.push_str("++");
+            Ok(this.name.len())
+        });
+        methods.add_meta_method(MetaMethod::ToString, |_, this, ()| Ok(this.name.clone()));
+        methods.add_meta_method(MetaMethod::Len, |_, this, ()| Ok(this.name.len()));
+        methods.add_meta_method(MetaMethod::Concat, |_, this, _: Value| Ok(this.name.clone()));
+        methods.add_meta_method(MetaMethod::Unm, |_, this, ()| Ok(-this.values[0]));
+        methods.add_meta_method(MetaMethod::Call, |_, this, ()| Ok(this.values[1]));
+        methods.add_meta_method(MetaMethod::Lt, |_, this, other: AnyUserData| {
+            Ok(other.borrow::<Wide>().map(|o| this.values[0] < o.values[0]).unwrap_or(false))
+        });
+        methods.add_meta_method(MetaMethod::Eq, |_, this, other: AnyUserData| {
+            Ok(other.borrow::<Wide>().map(|o| o.name == this.name).unwrap_or(false))
+        });
+        methods.add_meta_function(MetaMethod::Add, |_, (a, b): (UserDataRef<Wide>, UserDataRef<Wide>)| {
+            Ok(a.values[0] + b.values[0])
+        });
+    }
+}
+
+/// getrawmetatable and setrawmetatable, as executors give scripts them.
+fn raw_metatable_functions(lua: &Lua) -> Result<()> {
+    use rove_runtime_sys::ffi;
+    let get = lua.create_function(|lua, value: Value| unsafe {
+        lua.exec_raw::<Value>((value,), |state| {
+            if ffi::lua_getmetatable(state, -1) == 0 {
+                ffi::lua_pushnil(state);
+            }
+            ffi::lua_remove(state, -2);
+        })
+    })?;
+    let set = lua.create_function(|lua, (value, metatable): (Value, Option<Table>)| unsafe {
+        lua.exec_raw::<()>((value, metatable), |state| {
+            ffi::lua_setmetatable(state, -2);
+            ffi::lua_pop(state, 1);
+        })
+    })?;
+    lua.globals().set("getrawmetatable", get)?;
+    lua.globals().set("setrawmetatable", set)?;
+    Ok(())
+}
+
+#[test]
+fn a_userdata_types_metatable_on_any_other_value_raises_instead_of_reading_it() -> Result<()> {
+    let lua = Lua::new();
+    raw_metatable_functions(&lua)?;
+    let wide = || Wide { values: [1.0; 16], name: "wide".to_owned() };
+    lua.globals().set("wide", wide())?;
+    lua.globals().set("boxed", BoxedValue(41))?;
+    let taken = lua.create_userdata(wide())?;
+    lua.globals().set("taken", taken.clone())?;
+    let mut light_target = 0u64;
+    lua.globals().set("light", LightUserData(&mut light_target as *mut u64 as *mut c_void))?;
+    let (uses, errors, messages): (i64, i64, Vec<String>) = lua
+        .load(
+            r#"
+            local mt = getrawmetatable(wide)
+            local uses, errors = 0, 0
+            local function try(f, ...)
+                uses += 1
+                local ok = pcall(f, ...)
+                if not ok then errors += 1 end
+            end
+            local function exercise(w)
+                for key, fn in mt do
+                    if type(fn) == "function" then
+                        try(fn, w) try(fn, w, "first") try(fn, w, "sum") try(fn, w, "name")
+                        try(fn, w, wide) try(fn, wide, w) try(fn, w, w) try(fn, w, "first", 2)
+                    end
+                end
+                try(function() return w.first end) try(function() return w.name end)
+                try(function() w.first = 3 end) try(function() return w:sum() end)
+                try(function() return w:grow() end) try(function() return w.sum(w) end)
+                try(function() return tostring(w) end) try(function() return #w end)
+                try(function() return w .. "x" end) try(function() return -w end)
+                try(function() return w() end) try(function() return w < wide end)
+                try(function() return wide < w end) try(function() return w == wide end)
+                try(function() return w + wide end) try(function() return wide + w end)
+                try(function() return w + w end)
+            end
+            -- The type's own values, the other type's, a table, newproxies.
+            for _, w in { {}, newproxy(false), newproxy(true), boxed, taken } do
+                local old = getrawmetatable(w)
+                setrawmetatable(w, mt)
+                exercise(w)
+                setrawmetatable(w, old)
+                exercise(w)
+            end
+            -- Through the global metatables of the other types.
+            for i, w in { 0, "s", true, print, coroutine.create(print), vector.create(1, 2, 3), buffer.create(1), light } do
+                local old = getrawmetatable(w)
+                setrawmetatable(w, mt)
+                exercise(w)
+                setrawmetatable(w, old)
+            end
+            setrawmetatable(nil, mt)
+            exercise(nil)
+            setrawmetatable(nil, nil)
+
+            local messages = {}
+            local t = {}
+            setrawmetatable(t, mt)
+            table.insert(messages, select(2, pcall(function() return t.first end)))
+            table.insert(messages, select(2, pcall(mt.__index, newproxy(false), "first")))
+            table.insert(messages, select(2, pcall(mt.__index, boxed, "first")))
+            table.insert(messages, select(2, pcall(mt.__index, 5, "name")))
+            table.insert(messages, select(2, pcall(wide.sum, {})))
+            table.insert(messages, select(2, pcall(mt.__tostring, "s")))
+            -- The type's own values still work (a stale namecall above may
+            -- have grown the name).
+            assert(wide.first == 1 and wide:sum() == 16 and tostring(wide):sub(1, 4) == "wide" and boxed:get() == 41)
+            return uses, errors, messages
+            "#,
+        )
+        .eval()?;
+    assert!(uses > 1000, "{uses}");
+    assert!(errors > uses / 2, "{errors} of {uses}");
+    let expected = [
+        "invalid argument #1 to 'first' (Wide expected, got table)",
+        "invalid argument #1 to 'first' (Wide expected, got userdata)",
+        "invalid argument #1 to 'first' (Wide expected, got BoxedValue)",
+        "invalid argument #1 to 'name' (Wide expected, got number)",
+        "invalid argument #1 to 'sum' (Wide expected, got table)",
+        "invalid argument #1 to '__tostring' (Wide expected, got string)",
+    ];
+    for (message, expected) in messages.iter().zip(expected) {
+        assert!(message.ends_with(expected), "{message:?} does not end with {expected:?}");
+    }
+    // A userdata taken out of the VM stays dead, whatever metatable it gets.
+    assert!(matches!(taken.borrow::<Wide>(), Ok(_)));
+    let _ = taken.take::<Wide>()?;
+    let after: (bool, bool) = lua
+        .load("setrawmetatable(taken, getrawmetatable(wide)) return pcall(function() return taken.first end), pcall(function() return taken:sum() end)")
+        .eval()?;
+    assert_eq!(after, (false, false));
     Ok(())
 }
 

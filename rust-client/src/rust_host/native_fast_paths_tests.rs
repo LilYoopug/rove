@@ -227,7 +227,8 @@ fn instance_index_answers_natively_what_the_generated_helper_answers() {
     };
     assert_eq!(index.info().what, "C");
     // The native __index holds the helper it stands in front of, the type's
-    // field getters, its methods and the host's own lookup.
+    // field getters, its methods, the host's own lookup and the metatable
+    // Instances are made with.
     let Some(Value::Function(helper)) = upvalue(&lua, &index, 1) else {
         panic!("upvalue 1 is the generated helper");
     };
@@ -235,7 +236,12 @@ fn instance_index_answers_natively_what_the_generated_helper_answers() {
     assert!(matches!(upvalue(&lua, &index, 2), Some(Value::Table(_))), "field getters");
     assert!(matches!(upvalue(&lua, &index, 3), Some(Value::Table(_))), "methods");
     assert!(matches!(upvalue(&lua, &index, 4), Some(Value::Function(_))), "host __index");
-    assert!(upvalue(&lua, &index, 5).is_none());
+    let Some(Value::Table(own)) = upvalue(&lua, &index, 5) else {
+        panic!("upvalue 5 is the Instance metatable");
+    };
+    let game_metatable: mlua::Table = lua.load("return getrawmetatable(game)").eval().unwrap();
+    assert_eq!(own.to_pointer(), game_metatable.to_pointer());
+    assert!(upvalue(&lua, &index, 6).is_none());
 
     lua.load(r#"
         local index, helper = ...

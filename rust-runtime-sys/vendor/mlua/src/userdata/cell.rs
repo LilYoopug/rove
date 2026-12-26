@@ -17,7 +17,12 @@ type DynSerialize = dyn erased_serde::Serialize + Send + Sync;
 
 pub(crate) enum UserDataStorage<T> {
     Owned(UserDataVariant<T>),
-    Scoped(ScopedUserDataVariant<T>),
+    // Rove: boxed, so that the storage is two words. A userdata keeps its
+    // type stamp after its storage (see `util::push_userdata`): two words, the
+    // stamp and Luau's destructor pointer fill the 32 bytes Luau rounds the
+    // data of a userdata up to, where a third word made it 48. Scoped values
+    // (`Lua::scope`) are the rare ones.
+    Scoped(Box<ScopedUserDataVariant<T>>),
 }
 
 // A enum for storing userdata values.
@@ -158,12 +163,12 @@ impl<T: 'static> UserDataStorage<T> {
 
     #[inline(always)]
     pub(crate) fn new_ref(data: &T) -> Self {
-        Self::Scoped(ScopedUserDataVariant::Ref(data))
+        Self::Scoped(Box::new(ScopedUserDataVariant::Ref(data)))
     }
 
     #[inline(always)]
     pub(crate) fn new_ref_mut(data: &mut T) -> Self {
-        Self::Scoped(ScopedUserDataVariant::RefMut(RefCell::new(data)))
+        Self::Scoped(Box::new(ScopedUserDataVariant::RefMut(RefCell::new(data))))
     }
 
     #[cfg(feature = "serde")]
@@ -214,7 +219,7 @@ impl<T> UserDataStorage<T> {
     #[inline(always)]
     pub(crate) fn new_scoped(data: T) -> Self {
         let data = Box::into_raw(Box::new(data));
-        Self::Scoped(ScopedUserDataVariant::Boxed(RefCell::new(data)))
+        Self::Scoped(Box::new(ScopedUserDataVariant::Boxed(RefCell::new(data))))
     }
 
     /// Returns `true` if it's safe to destroy the container.
@@ -242,11 +247,13 @@ impl<T> UserDataStorage<T> {
     pub(crate) fn try_borrow_scoped<R>(&self, f: impl FnOnce(&T) -> R) -> Result<R> {
         match self {
             Self::Owned(data) => data.try_borrow_scoped(f),
-            Self::Scoped(ScopedUserDataVariant::Ref(value)) => Ok(f(unsafe { &**value })),
-            Self::Scoped(ScopedUserDataVariant::RefMut(value) | ScopedUserDataVariant::Boxed(value)) => {
-                let t = value.try_borrow().map_err(|_| Error::UserDataBorrowError)?;
-                Ok(f(unsafe { &**t }))
-            }
+            Self::Scoped(scoped) => match &**scoped {
+                ScopedUserDataVariant::Ref(value) => Ok(f(unsafe { &**value })),
+                ScopedUserDataVariant::RefMut(value) | ScopedUserDataVariant::Boxed(value) => {
+                    let t = value.try_borrow().map_err(|_| Error::UserDataBorrowError)?;
+                    Ok(f(unsafe { &**t }))
+                }
+            },
         }
     }
 
@@ -254,13 +261,15 @@ impl<T> UserDataStorage<T> {
     pub(crate) fn try_borrow_scoped_mut<R>(&self, f: impl FnOnce(&mut T) -> R) -> Result<R> {
         match self {
             Self::Owned(data) => data.try_borrow_scoped_mut(f),
-            Self::Scoped(ScopedUserDataVariant::Ref(_)) => Err(Error::UserDataBorrowMutError),
-            Self::Scoped(ScopedUserDataVariant::RefMut(value) | ScopedUserDataVariant::Boxed(value)) => {
-                let mut t = value
-                    .try_borrow_mut()
-                    .map_err(|_| Error::UserDataBorrowMutError)?;
-                Ok(f(unsafe { &mut **t }))
-            }
+            Self::Scoped(scoped) => match &**scoped {
+                ScopedUserDataVariant::Ref(_) => Err(Error::UserDataBorrowMutError),
+                ScopedUserDataVariant::RefMut(value) | ScopedUserDataVariant::Boxed(value) => {
+                    let mut t = value
+                        .try_borrow_mut()
+                        .map_err(|_| Error::UserDataBorrowMutError)?;
+                    Ok(f(unsafe { &mut **t }))
+                }
+            },
         }
     }
 }

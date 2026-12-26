@@ -11,6 +11,7 @@
 #include "ltm.h"
 #include "ltable.h"
 #include "ldebug.h"
+#include "vm_userdata.h"
 #include <Luau/Bytecode.h>
 #include <cmath>
 #include <atomic>
@@ -535,6 +536,19 @@ void unhook_method_at_top(lua_State* L) {
 // does not apply to it.
 thread_local bool g_namecall_lookup = false;
 
+// Whether the value was made as an Instance: with the Instance metatable, or
+// with another type's whose __type is "Instance" (a Tween). A value only
+// wearing such a metatable is not one.
+static bool made_as_instance(lua_State* L, const TValue* o, const LuaTable* instance_metatable) {
+    LuaTable* type = rove_userdata::type_of(o);
+    if (type == nullptr || type == instance_metatable) return type != nullptr;
+    const TValue* name = luaH_getstr(type, L->global->tmname[TM_TYPE]);
+    return ttisstring(name) && std::strcmp(svalue(name), "Instance") == 0;
+}
+
+// The Instance metatable's __namecall (upvalue 1: that metatable), and the
+// plain dispatcher hookmetamethod hands out as the previous __namecall of a
+// type that has none (no upvalue).
 int instance_namecall(lua_State* L) {
     const int argc = lua_gettop(L);
     if (argc < 1) {
@@ -547,6 +561,16 @@ int instance_namecall(lua_State* L) {
         lua_pushliteral(L, "namecall method is unavailable");
         lua_error(L);
         return 0;
+    }
+    // As the Instance metatable's __namecall it dispatches Instances only:
+    // another value given it, called directly or by a hook forwarding to it,
+    // is refused as Roblox's own refuses it, where the lookup below would run
+    // that value's own method.
+    const Closure* self_fn = clvalue(L->ci->func);
+    if (self_fn->nupvalues >= 1 && ttistable(&self_fn->c.upvals[0]) &&
+        !made_as_instance(L, luaA_toobject(L, 1), hvalue(&self_fn->c.upvals[0]))) {
+        lua_pushfstring(L, "Expected ':' not '.' calling member function %s", getstr(method));
+        lua_error(L);
     }
     lua_pushlstring(L, getstr(method), method->len);
     const int method_slot = lua_gettop(L);
@@ -694,7 +718,9 @@ int instance_index(lua_State* L) {
     const bool namecall_lookup = g_namecall_lookup;
     g_namecall_lookup = false;
     lua_settop(L, 2);
-    const int type = lua_type(L, 2);
+    // The key's slot read in place (the API's checks cost a fifth of the
+    // self check below).
+    const int type = ttype(L->base + 1);
     if (type == LUA_TNUMBER) {
         lua_tostring(L, 2);  // game[1] looks up "1"
     } else if (type != LUA_TSTRING) {
@@ -703,8 +729,9 @@ int instance_index(lua_State* L) {
     } else if (!namecall_lookup) {
         // 0.751 (sub_1014F8DD8) reads a member name up to its first NUL and
         // warns about the bytes after it: workspace["Name\0x"] is Name.
-        size_t len = 0;
-        const char* key = lua_tolstring(L, 2, &len);
+        const TString* name = tsvalue(L->base + 1);
+        const size_t len = name->len;
+        const char* key = getstr(name);
         const size_t head = std::strlen(key);
         if (head != len) {
             lua_rawgetfield(L, LUA_REGISTRYINDEX, "Rove.InvalidStringAtom");
@@ -721,17 +748,28 @@ int instance_index(lua_State* L) {
         }
     }
     // Upvalues: 1 the generated member-lookup helper (mlua's =__mlua_index),
-    // 2 the type's field getters, 3 its methods, 4 the host's own __index.
+    // 2 the type's field getters, 3 its methods, 4 the host's own __index,
+    // 5 the type's metatable (the one its values are made with), read in
+    // place like the key.
     // The helper's steps for a string key are done here, in its order: a
     // field getter's value, else a method, else the host's __index. (As a
     // Luau function it was a fifth of every property read and method call.)
-    const TValue* getters = luaA_toobject(L, lua_upvalueindex(2));
-    const TValue* methods = luaA_toobject(L, lua_upvalueindex(3));
-    if (ttistable(getters) && ttistable(methods) && lua_isfunction(L, lua_upvalueindex(4))) {
-        const TString* key = tsvalue(luaA_toobject(L, 2));
-        const TValue* getter = luaH_getstr(hvalue(getters), const_cast<TString*>(key));
+    const Closure* self_fn = clvalue(L->ci->func);
+    const TValue* getters = self_fn->nupvalues >= 5 ? &self_fn->c.upvals[1] : nullptr;
+    const TValue* methods = getters != nullptr ? &self_fn->c.upvals[2] : nullptr;
+    if (getters != nullptr && ttistable(getters) && ttistable(methods) && ttisfunction(&self_fn->c.upvals[3])) {
+        TString* key = tsvalue(L->base + 1);
+        const TValue* getter = luaH_getstr(hvalue(getters), key);
         if (ttisnil(getter)) {
-            const TValue* method = luaH_getstr(hvalue(methods), const_cast<TString*>(key));
+            // Only an Instance has members besides its properties (whose
+            // getters check their self): a table or any other value a script
+            // gave the Instance metatable is refused, as Roblox refuses it.
+            const TValue* own = &self_fn->c.upvals[4];
+            if (LUAU_UNLIKELY(ttistable(own) && rove_userdata::type_of(L->base) != hvalue(own))) {
+                lua_pushfstring(L, "Expected ':' not '.' calling member function %s", getstr(key));
+                lua_error(L);
+            }
+            const TValue* method = luaH_getstr(hvalue(methods), key);
             if (!ttisnil(method)) {
                 luaA_pushvalue(L, method);
                 return 1;
@@ -790,7 +828,8 @@ static bool hooked_in_place(const Closure* cl) {
 }
 
 // __namecall of a host datatype with methods (upvalues: 1 the type's methods,
-// 2 its field getters or nil, 3 its __index). Roblox dispatches obj:Method(...)
+// 2 its field getters or nil, 3 its __index, 4 its metatable, the one its
+// values are made with). Roblox dispatches obj:Method(...)
 // on its datatypes through a native __namecall too. The method is what
 // `obj.Method` gives, found without the lookup when the metatable's __index is
 // still the type's own and unhooked (an executor hook of __index sees every
@@ -836,6 +875,19 @@ int userdata_namecall(lua_State* L) {
         }
     }
     if (!found) {
+        // Another type's value, given to this __namecall called directly, is
+        // refused (Roblox's checks its self): the lookup below would find
+        // that value's own member and call it. A value only carrying this
+        // type's metatable is refused by that lookup.
+        const TValue* type = luaA_toobject(L, lua_upvalueindex(4));
+        if (ttisuserdata(self) && type != nullptr && ttistable(type) && rove_userdata::type_of(self) != hvalue(type) &&
+            uvalue(self)->metatable != hvalue(type)) {
+            const TValue* expected = luaH_getstr(hvalue(type), L->global->tmname[TM_TYPE]);
+            size_t len = 0;
+            const char* got = rove_value_typename(L, 1, &len);
+            luaL_error(L, "invalid argument #1 to '%s' (%s expected, got %s)", getstr(method),
+                ttisstring(expected) ? svalue(expected) : "userdata", got);
+        }
         lua_rawcheckstack(L, 2);
         setsvalue(L, L->top, method);
         L->top++;
@@ -1230,7 +1282,8 @@ extern "C" void rove_vm_install_default_namecall(lua_State* L, int index) {
     if (absent) {
         const bool was_readonly = lua_getreadonly(L, metatable) != 0;
         if (was_readonly) lua_setreadonly(L, metatable, 0);
-        lua_pushcclosurek(L, instance_namecall, nullptr, 0, continuation);
+        lua_pushvalue(L, metatable);
+        lua_pushcclosurek(L, instance_namecall, nullptr, 1, continuation);
         lua_rawsetfield(L, metatable, "__namecall");
         if (was_readonly) lua_setreadonly(L, metatable, 1);
         lua_pushvalue(L, metatable);
@@ -1528,6 +1581,27 @@ extern "C" int rove_vm_clone_cfunction(lua_State* L) {
     lua_getfenv(L, 1);
     lua_setfenv(L, -2);
     return 1;
+}
+
+// A member the generated __index helper (mlua's =__mlua_index) found in the
+// type's methods or __index table: argument 1, for the self at 2 when that is
+// a value made with the type's metatable at 3, as a fresh copy when 4 is true
+// (see rove_vm_clone_cfunction); for any other self nil and what it is
+// ("table", "userdata", "Color3", ...). One call where the helper made two
+// (isfunction, then the copy) for a type whose methods are handed out fresh.
+extern "C" int rove_vm_member_for(lua_State* L) {
+    lua_settop(L, 4);
+    const TValue* type = luaA_toobject(L, 3);
+    if (!ttistable(type) || rove_userdata::type_of(luaA_toobject(L, 2)) != hvalue(type)) {
+        size_t len = 0;
+        const char* name = rove_value_typename(L, 2, &len);
+        lua_pushnil(L);
+        lua_pushlstring(L, name, len);
+        return 2;
+    }
+    const bool fresh = lua_toboolean(L, 4);
+    lua_settop(L, 1);
+    return fresh ? rove_vm_clone_cfunction(L) : 1;
 }
 
 // Nonzero when the running C function was called as obj:Method(...) on a
@@ -2007,13 +2081,14 @@ extern "C" bool rove_is_builtin_index(lua_CFunction fn) {
 // its field getters, its methods and the host's own __index) with the native
 // instance_index over them.
 extern "C" void rove_vm_wrap_instance_index(lua_State* L) {
-    lua_pushcclosurek(L, instance_index, nullptr, 4, nullptr);
+    lua_pushcclosurek(L, instance_index, nullptr, 5, nullptr);
 }
 
 
-// Pops a type's methods, field getters and __index; pushes its __namecall.
+// Pops a type's methods, field getters, __index and metatable; pushes its
+// __namecall.
 extern "C" void rove_vm_make_userdata_namecall(lua_State* L) {
-    lua_pushcclosurek(L, userdata_namecall, nullptr, 3, continuation);
+    lua_pushcclosurek(L, userdata_namecall, nullptr, 4, continuation);
 }
 
 namespace {

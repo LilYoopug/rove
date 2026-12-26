@@ -410,6 +410,8 @@ mod event_pins_tag_tests;
 #[cfg(test)]
 mod native_fast_paths_tests;
 #[cfg(test)]
+mod metatable_swap_tests;
+#[cfg(test)]
 mod script_run_tests;
 #[cfg(test)]
 #[path = "size_probe_tests.rs"]

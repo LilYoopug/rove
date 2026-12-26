@@ -604,7 +604,7 @@ mod fast {
                 }
             }
         }
-        fast_paths::fallback_learning(state)
+        fast_paths::fallback_learning::<UDim2>(state)
     }
 
     pub(super) unsafe extern "C-unwind" fn from_scale(state: *mut lua_State) -> c_int {
@@ -616,7 +616,7 @@ mod fast {
                 }
             }
         }
-        fast_paths::fallback_learning(state)
+        fast_paths::fallback_learning::<UDim2>(state)
     }
 
     pub(super) unsafe extern "C-unwind" fn from_offset(state: *mut lua_State) -> c_int {
@@ -628,7 +628,7 @@ mod fast {
                 }
             }
         }
-        fast_paths::fallback_learning(state)
+        fast_paths::fallback_learning::<UDim2>(state)
     }
 }
 
