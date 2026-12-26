@@ -24,6 +24,7 @@ import {
   ForbiddenError,
   NotFoundError,
   NotLinkedError,
+  PayloadTooLargeError,
   RateLimitError,
   RejectedError,
   Rove,
@@ -145,7 +146,7 @@ function explain(e) {
   if (e instanceof ForbiddenError) return `The bot's API key lacks the "${e.scope ?? "?"}" scope.`;
   if (e instanceof NotFoundError) return e.message;
   if (e instanceof RejectedError) return `Rove said no: ${e.message}`;
-  if (e instanceof ValidationError) return e.message;
+  if (e instanceof ValidationError || e instanceof PayloadTooLargeError) return e.message;
   if (e instanceof ExecutionError) return `It failed: ${e.failures.map((f) => f.error ?? f.status).join("; ")}`;
   if (e instanceof TypeError) return e.message;
   console.error(e);

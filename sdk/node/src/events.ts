@@ -131,10 +131,10 @@ export type StreamEventMap = { [K in RoveEventType]: EventOf<K> } & {
   close: StreamCloseInfo;
 };
 
-/** @internal What the stream needs from the client. */
+/** @internal What the stream needs from the client (the key as a function, so inspecting a stream doesn't show it). */
 export interface StreamDeps {
   baseUrl: string;
-  apiKey: string;
+  apiKey: () => string;
   userAgent: string;
   logs(query: { client?: number | undefined; after: number; limit: number }): Promise<LogPage>;
 }
@@ -223,6 +223,8 @@ export class EventStream implements AsyncIterable<RoveEvent> {
   private seen = new Map<number, { ts: number; repeat: number }>();
   private maxSeq = 0;
   private lastEventAt = 0;
+  /** Server time (ms) the stream began following its session: older lines were never this stream's to deliver, so a resume doesn't replay them. */
+  private floorAt = -Infinity;
   private reconnecting = false;
   private snapshotSeen = false;
   private held: OutputEvent[] | undefined;
@@ -520,6 +522,10 @@ export class EventStream implements AsyncIterable<RoveEvent> {
     if (err instanceof NotLinkedError) return !this.reconnect?.whenNotLinked;
     if (err instanceof ConflictError) return false;
     if (err instanceof RoveError && err.code === "missing_api_key") return true;
+    // Any other answer that isn't an upgrade, a 408/429 or a 5xx won't change by trying again:
+    // a 404 or a 200 page means the base URL isn't Rove's API.
+    const s = err.status;
+    if (s !== undefined && s < 500 && s !== 408 && s !== 429) return true;
     return false;
   }
 
@@ -536,9 +542,9 @@ export class EventStream implements AsyncIterable<RoveEvent> {
     const G = globalWebSocket();
     const useGlobal = typeof choice === "function" || choice === "global" || (choice === "auto" && G !== undefined);
     const query = this.opts.auth === "query" || (useGlobal && this.opts.auth === undefined && typeof choice !== "function" && !headerAuthWorks());
-    const url = eventsUrl(this.deps.baseUrl, this.opts, query ? this.deps.apiKey : undefined);
+    const url = eventsUrl(this.deps.baseUrl, this.opts, query ? this.deps.apiKey() : undefined);
     const headers: Record<string, string> = { "user-agent": this.deps.userAgent };
-    if (!query) headers.authorization = `Bearer ${this.deps.apiKey}`;
+    if (!query) headers.authorization = `Bearer ${this.deps.apiKey()}`;
     const base = { url, headers, timeout: this.opts.connectTimeout, signal: this.stop.signal };
     if (choice === "builtin" || (choice === "auto" && !G)) return connectBuiltin(base);
     const Impl = typeof choice === "function" ? choice : G;
@@ -548,7 +554,7 @@ export class EventStream implements AsyncIterable<RoveEvent> {
       // ourselves: a refusal then comes back typed (401, 409, 429 + Retry-After...),
       // and if it works now, the stream carries on over that connection.
       if (e instanceof OpaqueHandshakeError && !this.closing) {
-        const headersAuth: Record<string, string> = { "user-agent": this.deps.userAgent, authorization: `Bearer ${this.deps.apiKey}` };
+        const headersAuth: Record<string, string> = { "user-agent": this.deps.userAgent, authorization: `Bearer ${this.deps.apiKey()}` };
         return connectBuiltin({ ...base, url: eventsUrl(this.deps.baseUrl, this.opts), headers: headersAuth });
       }
       throw e;
@@ -603,6 +609,7 @@ export class EventStream implements AsyncIterable<RoveEvent> {
     switch (ev.type) {
       case "hello":
         this.greeting = ev as HelloEvent;
+        if (this.floorAt === -Infinity && typeof ev.at === "number") this.floorAt = ev.at;
         if (this.reconnecting && this.opts.resume && this.wants("output")) {
           // Hold live output until the missed lines are read back.
           this.held = [];
@@ -660,6 +667,7 @@ export class EventStream implements AsyncIterable<RoveEvent> {
     this.snapshotSeen = true;
     if (firstOnThisConnection && this.reconnecting) {
       const same = sameSession(prev, next);
+      if (!same) this.followNewSession(ev);
       if (same && this.opts.resume) {
         for (const [id, c] of next) {
           const old = prev.get(id);
@@ -682,11 +690,17 @@ export class EventStream implements AsyncIterable<RoveEvent> {
     }
     if (!firstOnThisConnection) {
       // A relink: the stream now follows another session (seq numbers start over there).
-      this.seen.clear();
-      this.maxSeq = 0;
+      this.followNewSession(ev);
     }
     this.known = next;
     this.dispatch(ev);
+  }
+
+  /** Forgets the output of the session followed so far: `ev` is the first snapshot of another one. */
+  private followNewSession(ev: ClientsEvent): void {
+    this.seen.clear();
+    this.maxSeq = 0;
+    if (typeof ev.at === "number") this.floorAt = ev.at;
   }
 
   /** The lines of `ev` not delivered yet (a repeat that grew counts as new). */
@@ -714,7 +728,8 @@ export class EventStream implements AsyncIterable<RoveEvent> {
     if (!sameSession) return this.flushHeld();
     const want = this.opts.clients && this.opts.clients.length ? new Set(this.opts.clients) : undefined;
     const single = want && want.size === 1 ? [...want][0] : undefined;
-    const floorTs = this.maxSeq === 0 ? this.lastEventAt - 2000 : -Infinity;
+    // Lines from before the stream started are not "missed"; with no line seen yet, neither are lines well before the drop.
+    const floorTs = Math.max(this.floorAt, this.maxSeq === 0 ? this.lastEventAt - 2000 : -Infinity);
     const lines: Array<OutputLine & { client: number }> = [];
     try {
       let after = Math.max(0, this.maxSeq - 2000);

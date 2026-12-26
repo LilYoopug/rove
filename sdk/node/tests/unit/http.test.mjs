@@ -34,22 +34,26 @@ beforeEach(() => mock.reset());
 const rove = (o = {}) => new Rove({ apiKey: KEY, baseUrl: mock.url, maxRetries: 2, ...o });
 
 describe("configuration", () => {
-  test("needs a key; reads ROVE_API_KEY then ROVE_KEY", () => {
-    const saved = { a: process.env.ROVE_API_KEY, b: process.env.ROVE_KEY, u: process.env.ROVE_API_URL };
+  test("needs a key; reads ROVE_API_KEY then ROVE_KEY, and ROVE_API_URL then ROVE_BASE_URL", () => {
+    const saved = { a: process.env.ROVE_API_KEY, b: process.env.ROVE_KEY, u: process.env.ROVE_API_URL, v: process.env.ROVE_BASE_URL };
     try {
       delete process.env.ROVE_API_KEY;
       delete process.env.ROVE_KEY;
+      delete process.env.ROVE_BASE_URL;
       assert.throws(() => new Rove(), (e) => e instanceof RoveError && e.code === "missing_api_key");
       process.env.ROVE_KEY = "rove_fromkey";
-      assert.equal(new Rove().http.config.apiKey, "rove_fromkey");
+      assert.equal(new Rove().http.apiKey(), "rove_fromkey");
       process.env.ROVE_API_KEY = " rove_fromapikey\n";
-      assert.equal(new Rove().http.config.apiKey, "rove_fromapikey");
+      assert.equal(new Rove().http.apiKey(), "rove_fromapikey");
+      process.env.ROVE_BASE_URL = "https://second.test";
+      assert.equal(new Rove().baseUrl, "https://second.test/api/v1");
       process.env.ROVE_API_URL = "https://example.test";
       assert.equal(new Rove().baseUrl, "https://example.test/api/v1");
       delete process.env.ROVE_API_URL;
+      delete process.env.ROVE_BASE_URL;
       assert.equal(new Rove().baseUrl, "https://api.rove.wtf/api/v1");
     } finally {
-      for (const [k, v] of [["ROVE_API_KEY", saved.a], ["ROVE_KEY", saved.b], ["ROVE_API_URL", saved.u]]) {
+      for (const [k, v] of [["ROVE_API_KEY", saved.a], ["ROVE_KEY", saved.b], ["ROVE_API_URL", saved.u], ["ROVE_BASE_URL", saved.v]]) {
         if (v === undefined) delete process.env[k];
         else process.env[k] = v;
       }

@@ -61,8 +61,18 @@ local function body()
 end
 local function keycode(name)
   local ok, code = pcall(function() return Enum.KeyCode[name] end)
-  if not ok or not code then error("There is no Enum.KeyCode." .. tostring(name), 0) end
-  return code
+  if ok and code then return code end
+  -- KeyCode names in any case: "leftshift", "PAGEUP"
+  local want = string.lower(tostring(name))
+  for _, item in ipairs(Enum.KeyCode:GetEnumItems()) do
+    if string.lower(item.Name) == want then return item end
+  end
+  error("There is no Enum.KeyCode." .. tostring(name), 0)
+end
+local function names(codes)
+  local out = {}
+  for i, c in ipairs(codes) do out[i] = c.Name end
+  return out
 end
 local function child(parent, name)
   if parent == Players and name == "LocalPlayer" then return LP end
@@ -221,7 +231,7 @@ end
 if ARGS.mode ~= "down" then
   for i = #codes, 1, -1 do VIM:SendKeyEvent(false, codes[i], false, game) end
 end
-return done({ keys = ARGS.keys, mode = ARGS.mode, hold = ARGS.hold })
+return done({ keys = names(codes), mode = ARGS.mode, hold = ARGS.hold })
 `,
   move: String.raw`
 local _, hum, root = body()
@@ -246,7 +256,7 @@ settle()
 local to = root.Position
 local dist = flat(to, from)
 peak = math.max(peak, dist)
-return done({ keys = ARGS.keys, seconds = ARGS.seconds, from = v3(from), to = v3(to), distance = dist, peak = peak, moved = (to - from).Magnitude, walk_speed = hum.WalkSpeed, pulled_back = peak > 2 and dist < peak * 0.5 })
+return done({ keys = names(codes), seconds = ARGS.seconds, from = v3(from), to = v3(to), distance = dist, peak = peak, moved = (to - from).Magnitude, walk_speed = hum.WalkSpeed, pulled_back = peak > 2 and dist < peak * 0.5 })
 `,
   jump: String.raw`
 local _, hum, root = body()

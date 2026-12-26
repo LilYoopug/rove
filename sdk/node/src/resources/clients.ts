@@ -186,7 +186,8 @@ export class ClientsResource {
       if (typeof params.sameServer !== "boolean") throw new ValidationError("sameServer is true or false", "sameServer");
       body.same_server = params.sameServer;
     }
-    const r = await this.http.request<RejoinResult>({ ...options, method: "POST", path: `/clients/${clientId(id)}/rejoin`, body, timeout: Math.max(this.http.config.timeout, 30_000) });
+    // The server stops a running client first and waits up to 10 s for it: allow 30 s unless told otherwise.
+    const r = await this.http.request<RejoinResult>({ ...options, method: "POST", path: `/clients/${clientId(id)}/rejoin`, body, timeout: options.timeout ?? Math.max(this.http.config.timeout, 30_000) });
     return r.data;
   }
 

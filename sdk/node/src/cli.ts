@@ -13,7 +13,7 @@ Usage: rove-sdk [options] <command> [arguments]
 
 Options:
   --key <key>      API key (default: $ROVE_API_KEY, then $ROVE_KEY)
-  --url <url>      API base URL (default: $ROVE_API_URL, then https://api.rove.wtf/api/v1)
+  --url <url>      API base URL (default: $ROVE_API_URL, then $ROVE_BASE_URL, then https://api.rove.wtf/api/v1)
   --json           print JSON instead of text
   --timeout <ms>   HTTP timeout per request (default 30000)
   -h, --help       this help; -v, --version: the version

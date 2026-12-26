@@ -7,6 +7,7 @@ import {
   ClientHandle,
   ConflictError,
   ExecutionError,
+  ForbiddenError,
   JobTimeoutError,
   NotFoundError,
   Rove,
@@ -451,6 +452,10 @@ describe("MCP", () => {
       if (body.method === "tools/list") return { status: 200, body: { jsonrpc: "2.0", id: body.id, result: { tools: [{ name: "jump", description: "x", inputSchema: {} }] } } };
       if (body.params?.name === "nope") return { status: 200, body: { jsonrpc: "2.0", id: body.id, error: { code: -32602, message: "Unknown tool: nope" } } };
       if (body.params?.name === "bad") return { status: 200, body: { jsonrpc: "2.0", id: body.id, result: { content: [{ type: "text", text: "No such client" }], structuredContent: { error: "You have no client 9", code: "client_not_found" }, isError: true } } };
+      if (body.params?.name === "join_game") {
+        const text = 'This key doesn\'t have the "control" scope, which join_game needs. Make a key with it in Settings → API keys on play.rove.wtf.';
+        return { status: 200, body: { jsonrpc: "2.0", id: body.id, result: { content: [{ type: "text", text }], structuredContent: { error: text }, isError: true } } };
+      }
       return { status: 200, body: { jsonrpc: "2.0", id: body.id, result: { content: [{ type: "text", text: "ok" }], structuredContent: { message: "ok" }, isError: false } } };
     });
     const r = rove();
@@ -465,6 +470,9 @@ describe("MCP", () => {
     await assert.rejects(r.mcp.callTool("bad"), (e) => e instanceof NotFoundError && e.code === "client_not_found");
     const soft = await r.mcp.callTool("bad", {}, { throwOnError: false });
     assert.equal(soft.isError, true);
+    // A tool the key's scopes don't allow says so in words only: the same ForbiddenError as the REST routes.
+    await assert.rejects(r.mcp.callTool("join_game", {}), (e) => e instanceof ForbiddenError && e.code === "missing_scope" && e.scope === "control");
+    await assert.rejects(r.clients.launchPrivateServer({ link: "https://www.roblox.com/share?code=abc&type=Server" }), (e) => e instanceof ForbiddenError && e.scope === "control");
   });
 
   test("a rate-limited tool call is retried after retry_after", async () => {

@@ -43,7 +43,12 @@ export const WEBHOOK_HEADERS = {
 function bytes(body: RawBody): Uint8Array {
   if (typeof body === "string") return new TextEncoder().encode(body);
   if (body instanceof ArrayBuffer) return new Uint8Array(body);
-  return body;
+  if (ArrayBuffer.isView(body)) return new Uint8Array(body.buffer, body.byteOffset, body.byteLength);
+  // Most often a body a framework already parsed (express.json()): its bytes are gone, so nothing can be checked.
+  throw new WebhookVerificationError(
+    `The body must be the raw request body (a string, Buffer or Uint8Array), not ${body === null ? "null" : typeof body === "object" ? "parsed JSON" : typeof body}: read it with express.raw() or before parsing`,
+    "invalid_body",
+  );
 }
 
 function header(headers: HeadersLike, name: string): string | undefined {

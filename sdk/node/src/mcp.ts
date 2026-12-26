@@ -102,7 +102,8 @@ export class McpResource {
       if (!result?.isError) return result;
       const data = result.structuredContent ?? {};
       const message = String(data.error ?? result.content?.find((c) => c.type === "text")?.text ?? `The ${name} tool failed`);
-      const code = typeof data.code === "string" ? data.code : undefined;
+      // A tool the key's scopes don't allow answers in words only; make it the API's 403.
+      const code = typeof data.code === "string" ? data.code : /doesn't have the "(read|control|execute|accounts)" scope/.test(message) ? "missing_scope" : undefined;
       const err = code
         ? errorFromResponse(CODE_STATUS[code] ?? 422, { error: { code, message, retry_after: data.retry_after ?? undefined } }, { method: "POST", url: this.url })
         : new RoveError(message, { code: "tool_error", body: result });

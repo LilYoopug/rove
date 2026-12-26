@@ -14,7 +14,7 @@ import { DEFAULT_BASE_URL } from "./version.js";
 export interface RoveOptions {
   /** Your API key (`rove_...`). Default: the `ROVE_API_KEY` environment variable, then `ROVE_KEY`. */
   apiKey?: string;
-  /** Default: `ROVE_API_URL`, then https://api.rove.wtf/api/v1. A bare origin gets `/api/v1` added. */
+  /** Default: `ROVE_API_URL`, then `ROVE_BASE_URL`, then https://api.rove.wtf/api/v1. A bare origin gets `/api/v1` added. */
   baseUrl?: string;
   /** ms to wait for each HTTP answer (default 30000). Waiting calls (`execute`) allow for their own wait on top. */
   timeout?: number;
@@ -86,23 +86,25 @@ export class Rove {
     }
     const fetchImpl = options.fetch ?? ((globalThis as any).fetch as FetchLike | undefined);
     if (typeof fetchImpl !== "function") throw new RoveError("This runtime has no fetch; pass { fetch }", { code: "invalid_request" });
-    this.baseUrl = normalizeBaseUrl(options.baseUrl ?? env("ROVE_API_URL") ?? DEFAULT_BASE_URL);
-    this.http = new HttpClient({
+    this.baseUrl = normalizeBaseUrl(options.baseUrl ?? env("ROVE_API_URL") ?? env("ROVE_BASE_URL") ?? DEFAULT_BASE_URL);
+    this.http = new HttpClient(
+      {
+        baseUrl: this.baseUrl,
+        timeout: options.timeout ?? 30_000,
+        maxRetries: options.maxRetries ?? 2,
+        maxRetryDelay: options.maxRetryDelay ?? 60_000,
+        userAgent: defaultUserAgent(options.userAgent),
+        fetch: options.fetch ?? ((input, init) => (fetchImpl as FetchLike)(input, init)),
+      },
       apiKey,
-      baseUrl: this.baseUrl,
-      timeout: options.timeout ?? 30_000,
-      maxRetries: options.maxRetries ?? 2,
-      maxRetryDelay: options.maxRetryDelay ?? 60_000,
-      userAgent: defaultUserAgent(options.userAgent),
-      fetch: options.fetch ?? ((input, init) => (fetchImpl as FetchLike)(input, init)),
-    });
+    );
     this.mcp = new McpResource(this.http, this.baseUrl.replace(/\/api\/v1$/, "") + "/mcp");
     this.accounts = new AccountsResource(this.http);
     this.clients = new ClientsResource(this.http, (id) => new ClientHandle(this, id), this.mcp, (o) => this.accounts.list(o));
     this.jobs = new JobsResource(this.http);
     this.logs = new LogsResource(this.http);
     this.webhooks = new WebhooksResource(this.http);
-    this.events = new EventsResource(this, apiKey, options.webSocket);
+    this.events = new EventsResource(this, options.webSocket);
   }
 
   /** `GET /status`: your key, your Discord account, your session and the server's load. Never 409: an unreachable session shows `{linked: false, active: false}`. */
@@ -143,7 +145,6 @@ export class EventsResource {
   /** @internal */
   constructor(
     private readonly rove: Rove,
-    private readonly apiKey: string,
     private readonly webSocket: WebSocketOption | undefined,
   ) {}
 
@@ -157,7 +158,7 @@ export class EventsResource {
     return new EventStream(
       {
         baseUrl: rove.baseUrl,
-        apiKey: this.apiKey,
+        apiKey: () => rove.http.apiKey(),
         userAgent: rove.http.config.userAgent,
         logs: (q) => rove.logs.list({ ...(q.client !== undefined ? { client: q.client } : {}), after: q.after, limit: q.limit }),
       },

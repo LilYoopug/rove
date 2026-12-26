@@ -4,6 +4,7 @@ import {
   RateLimitError,
   ServerError,
   TimeoutError,
+  ValidationError,
   errorFromResponse,
 } from "./errors.js";
 import { VERSION } from "./version.js";
@@ -69,9 +70,8 @@ export interface ApiResponse<T> {
   headers: { get(name: string): string | null };
 }
 
-/** @internal */
+/** @internal The client's settings. The API key is not one of them: it is kept where `console.log` and `JSON.stringify` can't see it. */
 export interface HttpConfig {
-  apiKey: string | undefined;
   baseUrl: string;
   timeout: number;
   maxRetries: number;
@@ -168,9 +168,45 @@ function errorCodes(e: unknown, seen = new Set<unknown>()): string[] {
   return out;
 }
 
+/** @internal A string holds a lone UTF-16 surrogate (half of an emoji, say): it has no UTF-8 form, and the server refuses the whole body. */
+const LONE_SURROGATE = /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/;
+
+/** @internal The path (e.g. `source`, `accounts[1]`) of the first string in `v` with a lone surrogate. */
+export function loneSurrogateAt(v: unknown, path = "body", depth = 0): string | undefined {
+  if (typeof v === "string") return LONE_SURROGATE.test(v) ? path : undefined;
+  if (!v || typeof v !== "object" || depth > 20) return undefined;
+  if (Array.isArray(v)) {
+    for (let i = 0; i < v.length; i++) {
+      const hit = loneSurrogateAt(v[i], `${path}[${i}]`, depth + 1);
+      if (hit) return hit;
+    }
+    return undefined;
+  }
+  for (const [k, x] of Object.entries(v)) {
+    const hit = loneSurrogateAt(x, path === "body" ? k : `${path}.${k}`, depth + 1);
+    if (hit) return hit;
+  }
+  return undefined;
+}
+
 /** @internal */
 export class HttpClient {
-  constructor(readonly config: HttpConfig) {}
+  readonly #apiKey: string | undefined;
+
+  constructor(
+    readonly config: HttpConfig,
+    apiKey?: string,
+  ) {
+    this.#apiKey = apiKey;
+  }
+
+  /** @internal The key, for the event stream's handshake. */
+  apiKey(): string {
+    if (!this.#apiKey) {
+      throw new RoveError("No API key: pass { apiKey } or set ROVE_API_KEY (make one on play.rove.wtf: Settings, API keys)", { code: "missing_api_key" });
+    }
+    return this.#apiKey;
+  }
 
   url(path: string, query?: RequestSpec["query"]): string {
     let url = /^https?:\/\//i.test(path) ? path : this.config.baseUrl + path;
@@ -189,15 +225,7 @@ export class HttpClient {
   headers(auth: boolean, hasBody: boolean): Record<string, string> {
     const h: Record<string, string> = { accept: "application/json", "user-agent": this.config.userAgent };
     if (hasBody) h["content-type"] = "application/json";
-    if (auth) {
-      if (!this.config.apiKey) {
-        throw new RoveError(
-          "No API key: pass { apiKey } or set ROVE_API_KEY (make one on play.rove.wtf: Settings, API keys)",
-          { code: "missing_api_key" },
-        );
-      }
-      h.authorization = `Bearer ${this.config.apiKey}`;
-    }
+    if (auth) h.authorization = `Bearer ${this.apiKey()}`;
     return h;
   }
 
@@ -208,6 +236,11 @@ export class HttpClient {
     const url = this.url(spec.path, spec.query);
     const hasBody = spec.body !== undefined;
     const headers = { ...this.headers(spec.auth !== false, hasBody), ...spec.headers };
+    if (hasBody) {
+      // JSON.stringify writes a lone surrogate as an escape the server's JSON parser refuses ("isn't valid JSON").
+      const bad = loneSurrogateAt(spec.body);
+      if (bad) throw new ValidationError(`${bad} holds a lone UTF-16 surrogate (half of an emoji or another character), which isn't valid Unicode and can't be sent`, bad);
+    }
     const body = hasBody ? JSON.stringify(spec.body) : undefined;
     const timeout = spec.timeout ?? this.config.timeout;
     const where = { method, url };
@@ -262,6 +295,13 @@ export class HttpClient {
         const parsed = parseBody(text, res.headers.get("content-type"));
         const requestId = res.headers.get("x-request-id") ?? undefined;
         if (res.ok) {
+          if (typeof parsed === "string") {
+            // Every success from the API is JSON (or empty, for 204): this answer came from something else.
+            throw new RoveError(
+              `${method} ${spec.path} answered ${res.status} with something that isn't JSON (${JSON.stringify(parsed.slice(0, 80))}): is the base URL (${this.config.baseUrl}) Rove's API?`,
+              { ...where, status: res.status, code: "invalid_response", body: parsed, requestId },
+            );
+          }
           return { status: res.status, data: parsed as T, headers: res.headers };
         }
         const err = errorFromResponse(res.status, parsed, {

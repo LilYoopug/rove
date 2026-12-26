@@ -2,7 +2,7 @@
 // routes take a rate-limit token before they validate (POST /clients takes a
 // launch token, POST /webhooks a webhook token), so a request the server
 // would refuse anyway is better refused here.
-import { ValidationError } from "./errors.js";
+import { PayloadTooLargeError, ValidationError } from "./errors.js";
 
 /** Which clients a call acts on: `"all"` (the running ones), one id, or a list of 1-50 ids. */
 export type ClientSelector = "all" | number | readonly number[];
@@ -168,25 +168,76 @@ function optionsBody(o: LaunchClientOptions): Record<string, unknown> {
   return out;
 }
 
+const MIB = 1024 * 1024;
+/**
+ * Bytes Rove's API adds around a script when it sends a run to a client: the
+ * console label line, `local JOB, SOURCE = "<job id>", "<the script>"` and
+ * its own result-reporting Luau (about 1.8 KB as of API version 1). Rounded
+ * down: the server has the last word.
+ */
+const RUN_FRAMING = 1800;
+
+/** @internal UTF-8 length of a string. */
+export function utf8Length(s: string): number {
+  return new TextEncoder().encode(s).length;
+}
+
+/**
+ * @internal How big a run of `source` is as Rove sends it to a client, which
+ * must stay within 1 MiB: the script goes in a Luau string literal (`\`, `"`,
+ * line breaks and tabs take two bytes, other control characters four), after
+ * a label made of its first non-empty line (60 characters at most).
+ */
+export function runSize(source: string): number {
+  let first = "";
+  for (let start = 0; start <= source.length; ) {
+    let end = source.indexOf("\n", start);
+    if (end < 0) end = source.length;
+    first = source.slice(start, end).trim();
+    if (first !== "") break;
+    start = end + 1;
+  }
+  let label = "";
+  let n = 0;
+  for (const ch of first) {
+    if (n === 60) break;
+    if (/[\u0000-\u001f\u007f-\u009f]/.test(ch)) continue;
+    label += ch;
+    n++;
+  }
+  const twice = source.match(/[\\"\n\r\t]/g)?.length ?? 0;
+  const control = source.match(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g)?.length ?? 0;
+  return RUN_FRAMING + utf8Length(label) + utf8Length(source) + 2 + twice + 3 * control;
+}
+
 /** @internal */
 export function scriptSource(source: unknown): string {
   if (typeof source !== "string") throw new ValidationError('Send the Luau to run as "source"', "source");
   if (source.trim() === "") throw new ValidationError("The script is empty", "source");
-  if (new TextEncoder().encode(source).length > 1024 * 1024) {
-    throw new ValidationError("Scripts are limited to 1 MiB", "source");
+  const bytes = utf8Length(source);
+  if (bytes > MIB) {
+    throw new PayloadTooLargeError(`Scripts are limited to 1 MiB; this one is ${bytes} bytes`, { code: "too_large" });
+  }
+  const size = runSize(source);
+  if (size > MIB) {
+    throw new PayloadTooLargeError(
+      `Scripts are limited to 1 MiB as Rove sends them, and this one comes to about ${size} bytes: Rove puts it in a Luau string ` +
+        `(each \\, ", line break and tab takes two bytes, other control characters four) and adds about 1.8 KB of its own`,
+      { code: "too_large" },
+    );
   }
   return source;
 }
 
 /** What a new webhook sends where. */
 export interface WebhookParams {
-  /** An https address (public IPs only in production), at most 2000 characters. */
+  /** An https address (public IPs only in production), at most 2000 bytes. */
   url: string;
   /** Which events: `client`, `job` (default both). */
   events?: ReadonlyArray<"client" | "job">;
   /** Only these clients (default: every client). */
   clients?: readonly number[];
-  /** 16-256 characters, no control characters. Leave it out and Rove makes one (returned once as `secret`). */
+  /** 16-256 bytes (UTF-8), no control characters. Leave it out and Rove makes one (returned once as `secret`). */
   secret?: string;
 }
 
@@ -194,7 +245,7 @@ export interface WebhookParams {
 export function webhookBody(p: WebhookParams): Record<string, unknown> {
   if (!p || typeof p !== "object") throw new ValidationError('Send the address as "url"', "url");
   if (typeof p.url !== "string" || p.url.trim() === "") throw new ValidationError('Send the address as "url"', "url");
-  if (p.url.length > 2000) throw new ValidationError("That address is too long (at most 2000 characters)", "url");
+  if (utf8Length(p.url) > 2000) throw new ValidationError("That address is too long (at most 2000 bytes)", "url");
   try {
     new URL(p.url);
   } catch {
@@ -217,8 +268,9 @@ export function webhookBody(p: WebhookParams): Record<string, unknown> {
   }
   if (p.secret !== undefined) {
     if (typeof p.secret !== "string") throw new ValidationError("secret is a string of 16 to 256 characters", "secret");
-    const n = [...p.secret].length;
-    if (n < 16 || n > 256 || CONTROL.test(p.secret)) throw new ValidationError("secret is 16 to 256 characters", "secret");
+    // The server counts UTF-8 bytes: "é" is two.
+    const n = utf8Length(p.secret);
+    if (n < 16 || n > 256 || CONTROL.test(p.secret)) throw new ValidationError("secret is 16 to 256 characters (UTF-8 bytes), with no control characters", "secret");
     body.secret = p.secret;
   }
   return body;

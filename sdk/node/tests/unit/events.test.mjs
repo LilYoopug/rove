@@ -11,6 +11,7 @@ import {
   ForbiddenError,
   NotLinkedError,
   Rove,
+  RoveError,
 } from "../../dist/esm/index.js";
 import { KEY, client, roveGreeting, startMock } from "../helpers/mock.mjs";
 
@@ -234,6 +235,20 @@ for (const transport of transports) {
       assert.ok(info.error instanceof BadRequestError);
     });
 
+    test("a 404 or a 200 page instead of an upgrade is fatal (a wrong base URL), not retried forever", async () => {
+      for (const [status, body] of [[404, { error: { code: "not_found", message: "There's no such API endpoint." } }], [200, "<!doctype html>"], [405, ""]]) {
+        mock.ws.refuse = () => ({ status, body });
+        const s = open();
+        const err = await s.ready.then(() => null, (e) => e);
+        assert.ok(err instanceof RoveError, `${status}: ${err}`);
+        assert.equal(err.status, status);
+        const info = await s.closed;
+        assert.equal(info.error, err);
+        assert.ok(mock.ws.handshakes <= attempt(1) * 2, `${status}: ${mock.ws.handshakes} handshakes`);
+        mock.ws.handshakes = 0;
+      }
+    });
+
     test("409 not_linked: keeps trying (or ends when whenNotLinked is false)", async () => {
       mock.ws.refuse = (req, u, n) => (attempt(n) <= 2 ? { status: 409, body: { error: { code: "not_linked", message: "not linked" } } } : null);
       const tries = [];
@@ -312,7 +327,8 @@ for (const transport of transports) {
       await s.ready;
       await until(() => events.some((e) => e.type === "clients"));
       const c1 = mock.ws.connections[0];
-      const line = (seq, text, level = "print", extra = {}) => ({ seq, ts: 1000 + seq, level, text, ...extra });
+      const base = Date.now() + 60_000; // printed after the stream started
+      const line = (seq, text, level = "print", extra = {}) => ({ seq, ts: base + seq, level, text, ...extra });
       c1.json({ type: "output", client: 1, lines: [line(10, "a"), line(11, "b"), line(12, "c")] });
       await until(() => events.some((e) => e.type === "output"));
       // While the socket is down: 2 ends, 3 starts, client 1 prints 13-15 (14 is an input line).
@@ -336,6 +352,26 @@ for (const transport of transports) {
       const live = after.find((e) => e.type === "output" && !e.replayed);
       assert.deepEqual(live.lines.map((l) => [l.seq, l.repeat ?? 1]), [[16, 1], [11, 2]], "the duplicate dropped, the repeat update kept");
       assert.ok(mock.requests.some((r) => r.path === "/api/v1/logs" && Number(r.query.after) <= 12));
+      await s.close();
+    });
+
+    test("resume doesn't replay lines from before the stream started", async () => {
+      mock.state.clients.set(1, client(1));
+      const now = Date.now();
+      // In the session's log before the stream opened (a client's start-up lines).
+      mock.state.logs.push({ client: 1, seq: 1, ts: now - 60_000, level: "notice", text: "old 1" }, { client: 1, seq: 2, ts: now - 59_000, level: "print", text: "old 2" });
+      const s = open();
+      const out = [];
+      s.on("output", (e) => out.push(...e.lines.map((l) => `${l.text}${e.replayed ? "*" : ""}`)));
+      await s.ready;
+      const c1 = mock.ws.connections[0];
+      c1.json({ type: "output", client: 1, lines: [{ seq: 5, ts: now + 10, level: "print", text: "live" }] });
+      await until(() => out.length === 1);
+      mock.state.logs.push({ client: 1, seq: 5, ts: now + 10, level: "print", text: "live" }, { client: 1, seq: 6, ts: now + 20, level: "print", text: "missed" });
+      c1.destroy();
+      await until(() => out.length >= 2);
+      await sleep(50);
+      assert.deepEqual(out, ["live", "missed*"]);
       await s.close();
     });
 

@@ -72,8 +72,9 @@ The package will also be published to npm as `rove-sdk` (`npm install rove-sdk`)
 | `accounts` | list your Roblox accounts (names and ids, never sign-ins) |
 
 A key acts on the Rove session your Discord account last linked on play.rove.wtf: the clients and accounts you
-see there. Keep it on your server or bot: it is a password. Every API call (and an open event stream) keeps that
-session alive; a session nobody uses for 10 minutes ends and its clients stop.
+see there. Keep it on your server or bot: it is a password. Every call that reaches the session (status, clients,
+`execute`, logs, accounts) and an open event stream keep that session alive (`jobs.get` and the webhook routes
+don't); a session nobody uses for 10 minutes ends and its clients stop.
 
 ## Quick start
 
@@ -116,7 +117,7 @@ await stream.close();
 ```js
 const rove = new Rove({
   apiKey: "rove_…",                       // default: ROVE_API_KEY, then ROVE_KEY
-  baseUrl: "https://api.rove.wtf/api/v1", // default: ROVE_API_URL, then this; a bare origin gets /api/v1
+  baseUrl: "https://api.rove.wtf/api/v1", // default: ROVE_API_URL, then ROVE_BASE_URL, then this; a bare origin gets /api/v1
   timeout: 30_000,                        // ms per HTTP answer (waiting calls add their own wait)
   maxRetries: 2,                          // see "Errors and retries"
   maxRetryDelay: 60_000,                  // longest Retry-After waited out automatically
@@ -128,6 +129,9 @@ const rove = new Rove({
 
 Every method takes `RequestOptions` last: `{ signal, timeout, maxRetries }`. `signal` (an `AbortSignal`) cancels
 the request and any waiting the method does.
+
+The key is kept out of `console.log` / `util.inspect` and `JSON.stringify` of every SDK object (the client, its
+resources, client handles, event streams) and out of every error, so logging them doesn't leak it.
 
 Answers are the API's JSON as it is (snake_case fields, times in milliseconds since the Unix epoch), fully typed:
 `Client`, `Job`, `ClientRun`, `LogLine`, `Account`, `Webhook`, `Status`, `RoveEvent`, ... Options you pass are
@@ -242,8 +246,16 @@ const again = await rove.jobs.get(later.job);               // as it is now
   `luauToJs(v)` converts the exact ones (numbers, booleans, nil, strings).
 - `output`: what that client printed during the run, at most 1000 lines or 256 KiB (`output_truncated`). Lines
   over the console's rate cap (500 lines a second, bursts of 1000) never reach it, without `output_truncated`.
-- Scripts are at most 1 MiB. Jobs are kept 15 minutes after they finish, in the memory of the server process that
-  ran them; a `NotFoundError` (`job_not_found`) from `jobs.get` means it is gone.
+- Scripts are at most 1 MiB **as Rove sends them to the client**: the script goes inside a Luau string, where each
+  `\`, `"`, line break and tab takes two bytes and other control characters four, next to about 1.8 KB of Rove's own
+  framing. So a script close to 1 MiB (an obfuscated one full of `\` escapes, say) can be over. The SDK measures it
+  that way and throws `PayloadTooLargeError` (`too_large`) before sending; the server would refuse it with
+  `RejectedError` "Scripts are limited to 1 MiB" after spending a run token.
+- Strings must be valid Unicode: one with a lone UTF-16 surrogate (half of an emoji, from slicing a string) has no
+  UTF-8 form, so the SDK refuses it with a `ValidationError` naming the field instead of sending a body the server
+  can't read.
+- Jobs are kept 15 minutes after they finish, in the memory of the server process that ran them; a `NotFoundError`
+  (`job_not_found`) from `jobs.get` means it is gone.
 - `POST /execute` is not retried after it may have reached the server (a run is not safe to repeat); 429 answers
   are retried, because the server ran nothing.
 
@@ -284,7 +296,7 @@ on play.rove.wtf. `matchAccount(accounts, name)` picks one the way a launch does
 | Method | API | Notes |
 |---|---|---|
 | `list()` | `GET /webhooks` | `{ webhooks, max }` (5), oldest first, never secrets. |
-| `create({ url, events, clients, secret })` | `POST /webhooks` | `events`: `client`, `job` (default both); `clients`: only these (default all). Leave `secret` out and Rove makes one: it is in the answer (`webhook.secret`) this once. A 6th: `ConflictError` `limit_reached`. |
+| `create({ url, events, clients, secret })` | `POST /webhooks` | `events`: `client`, `job` (default both); `clients`: only these (default all); `secret`: 16-256 bytes of UTF-8 with no control characters. Leave `secret` out and Rove makes one: it is in the answer (`webhook.secret`) this once. A 6th: `ConflictError` `limit_reached`. |
 | `remove(id)` | `DELETE /webhooks/:id` | |
 | `test(id)` | `POST /webhooks/:id/test` | Sends a `ping` now: `{ delivered, status, error, delivery }`. |
 
@@ -312,14 +324,14 @@ sends none today), `method`, `url` and `body`.
 | Class | When |
 |---|---|
 | `BadRequestError` | 400 `bad_request` |
-| `ValidationError` (a `BadRequestError`) | The SDK refused to send: the server would reject it. `status` undefined, `code` `invalid_request`, `field` names the field. |
+| `ValidationError` (a `BadRequestError`) | The SDK refused to send: the server would reject it (or couldn't read it: a lone surrogate). `status` undefined, `code` `invalid_request`, `field` names the field. |
 | `AuthenticationError` | 401 `unauthorized` (no key, a wrong or revoked one), and code `revoked` when the event stream was closed for it |
 | `ForbiddenError` | 403 `missing_scope`; `scope` names the scope |
 | `NotFoundError` | 404: `not_found`, `client_not_found`, `account_not_found`, `job_not_found`, `webhook_not_found` |
 | `ConflictError` | 409: `no_clients`, `client_running`, `limit_reached` ... |
 | `NotLinkedError` (a `ConflictError`) | 409 `not_linked`: no Rove session is linked to your Discord account. Open play.rove.wtf and sign in with Discord. |
 | `SessionEndedError` (a `ConflictError`) | 409 `session_ended`: the linked session ended. Only the first request after the end says so; the next ones get `NotLinkedError` until a new session is linked. |
-| `PayloadTooLargeError` | 413 `too_large` (a script over 1 MiB) |
+| `PayloadTooLargeError` | 413 `too_large`: a script over 1 MiB, or a body over 2 MiB. The SDK checks scripts before sending (then `status` is undefined), counting the escaping Rove adds |
 | `RejectedError` | 422 `rejected`: Rove said no (client limits, an account that needs signing in again, a sandbox rejoin ...) |
 | `RateLimitError` | 429 `rate_limited`; `retryAfter` in seconds |
 | `ServerError` | 5xx: `internal`, `not_available` (501), `disabled` (503: the API is switched off) |
@@ -328,6 +340,7 @@ sends none today), `method`, `url` and `body`.
 | `ConnectionError` | DNS, refused or reset connections, TLS ... |
 | `ExecutionError` | `throwOnError`, `eval`, input helpers: a client's run wasn't `ok`; `job` and `failures` |
 | `ClientEndedError` | A client the SDK waited for ended or failed; `client` |
+| `RoveError` (code `invalid_response`) | A success answer that isn't JSON: the base URL leads to something that isn't Rove's API (a web page, a proxy) |
 | `WebhookVerificationError` | `verifyWebhook` refused a delivery; `code` says why |
 | `McpError` | A JSON-RPC error from the MCP server; `rpcCode` |
 
@@ -358,8 +371,8 @@ Retries (`maxRetries`, default 2, with exponential backoff and jitter):
 
 `rove.events.connect(options)` opens `GET /events` (scope `read`) over WebSocket and keeps it open: it reconnects
 with backoff after drops, waits out 429s and `not_linked` (until a session is linked again), sends a keepalive
-`{"type":"ping"}` every 30 s (which also keeps your Rove session in use), and ends for good on 401/403/400 or a
-revoked key.
+`{"type":"ping"}` every 30 s (which also keeps your Rove session in use), and ends for good on an answer that won't
+change by trying again (401, 403, 400, or a 404 or a web page when the base URL is wrong) or a revoked key.
 
 ```js
 const stream = rove.events.connect({
@@ -401,8 +414,8 @@ What the protocol allows, and what the SDK adds:
 
 - The server has no event ids and no replay. After a reconnect the SDK compares the new `clients` snapshot with
   the last one and emits the client changes it missed (`replayed: true`), and reads the output lines it missed back
-  from `GET /logs` (`replayed: true`). Job results that finished while it was away are in `GET /jobs/:id` for 15
-  minutes.
+  from `GET /logs` (`replayed: true`), leaving out lines from before the stream started. Job results that finished
+  while it was away are in `GET /jobs/:id` for 15 minutes.
 - Output lines can be sent again under the same `seq` with a higher `repeat`; the SDK passes on a line only when it
   is new or its `repeat` grew.
 - The server sends no close code (you see 1005, or 1006 after closing yourself). Both are normal after `close()` or
@@ -458,6 +471,8 @@ createServer((req, res) => {
 ```
 
 With Express: `app.post("/rove", express.raw({ type: "*/*" }), (req, res) => verifyWebhook({ body: req.body, headers: req.headers, secret }))`.
+A body some middleware already parsed (`express.json()`) can't be checked: `verifyWebhook` refuses it with
+`WebhookVerificationError` `invalid_body`.
 `isValidWebhook(...)` answers true or false; `signWebhook(secret, body)` makes the headers Rove would send (for
 testing a receiver); `webhookSignature(secret, timestamp, body)` is the bare signature.
 
@@ -498,7 +513,7 @@ await bot.tap(640, 360);                             // a touch tap
 
 | Helper | What it does |
 |---|---|
-| `pressKey(key, { hold })`, `holdKey(key)`, `releaseKey(key)`, `releaseAllKeys()` | `VirtualInputManager:SendKeyEvent` with `Enum.KeyCode` names (`E`, `Space`, `LeftShift`); aliases like `"e"`, `"space"`, `"shift"`, `"1"` work. The game sees them through `UserInputService`, `ContextActionService` and InputActions. |
+| `pressKey(key, { hold })`, `holdKey(key)`, `releaseKey(key)`, `releaseAllKeys()` | `VirtualInputManager:SendKeyEvent` with `Enum.KeyCode` names (`E`, `Space`, `LeftShift`); names in any case (`"leftshift"`) and aliases like `"e"`, `"space"`, `"shift"`, `"1"` work; the result lists the KeyCodes used. The game sees them through `UserInputService`, `ContextActionService` and InputActions. |
 | `move(direction, ms, { settle })` | Holds W/A/S/D. Directions follow the camera, as for a player. Resolves with `from`, `to` (where it stays after `settle`, default 750 ms), `distance`, `peak`, `walk_speed` and `pulled_back`. |
 | `jump({ via, hold, wait })` | Presses Space (or sets `Humanoid.Jump` with `via: "humanoid"`), presses again if the first didn't take, waits for the landing: `jumped`, `states` (HumanoidStateType names), `rise`, `tries`. |
 | `walkTo(target, { timeout, within, jump, settle })` | `Humanoid:MoveTo` to a position or an instance, re-issued every 5 s, jumping when stuck for a second, until within `within` studs on the ground (default 2.5) or `timeout` (default 15 s). Resolves (never throws for not getting there) with `arrived`, `pulled_back`, `distance`, `closest`, `jumps`. |
@@ -580,7 +595,7 @@ In [`examples/`](examples):
 | Event streams | 3 open per person |
 | Wrong keys | 20 from one address in 5 minutes lock that address out for 5 minutes |
 | Clients | 3 running per session; each server machine has its own cap |
-| Scripts / bodies | 1 MiB / 2 MiB |
+| Scripts / bodies | 1 MiB as Rove sends them (see [Running Luau](#running-luau-roveexecute-and-rovejobs)) / 2 MiB |
 
 Buckets live in the memory of the server process that answers, and there are no `X-RateLimit-*` headers: a 429
 carries `Retry-After`.

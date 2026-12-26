@@ -45,7 +45,8 @@ export class WebhooksResource {
       ...options,
       method: "POST",
       path: `/webhooks/${encodeURIComponent(webhookId(id))}/test`,
-      timeout: Math.max(this.http.config.timeout, 20_000),
+      // The server waits up to 10 s for your endpoint (5 s to connect).
+      timeout: options.timeout ?? Math.max(this.http.config.timeout, 20_000),
     });
     return r.data;
   }
