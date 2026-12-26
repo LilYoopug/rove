@@ -61,6 +61,8 @@ mod engine_methods;
 pub mod idle;
 pub mod input;
 pub mod input_actions;
+/// Mouse input at screen points: GUI hit testing and the real client's event order (features wave A).
+pub mod input_screen;
 pub mod instance_cache;
 pub mod instance_helpers;
 pub mod integrity;
@@ -72,6 +74,10 @@ pub mod live;
 pub mod live_chat;
 pub mod live_input;
 pub mod live_world;
+#[cfg(test)]
+mod live_input_tests;
+#[cfg(test)]
+mod live_world_tests;
 mod material_history;
 mod material_service;
 mod method_security;

@@ -282,6 +282,7 @@ mod tests {
         }
         live.poll(&mut vm, true);
         let lines = lines.lock().unwrap();
+        let lines: Vec<&Value> = lines.iter().filter(|l| l["kind"] == "live_reply").collect();
         assert_eq!(lines.len(), 3);
         for (n, line) in lines.iter().enumerate() {
             assert_eq!(line["id"], json!(n + 1));

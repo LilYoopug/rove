@@ -261,6 +261,25 @@ impl Runtime {
         };
         session.with_host_world(f)
     }
+    /// One native live request (rust_host/live.rs `live_<group>_<verb>`) for
+    /// the app's live control (live_ops), straight on the world without a
+    /// script step or the full request path: reads and direct world work
+    /// only. Answers the request's `data`.
+    #[cfg(feature = "rust-host")]
+    pub(crate) fn live_native(&mut self, name: &str, args: &Value) -> Result<Value, String> {
+        let reply = self
+            .with_host_world(|lua, world| crate::rust_host::live::request(lua, world, name, args))?
+            .ok_or("Runtime is closed")?;
+        Ok(reply.get("data").cloned().unwrap_or(Value::Null))
+    }
+    #[cfg(not(feature = "rust-host"))]
+    pub(crate) fn live_native(&mut self, _name: &str, _args: &Value) -> Result<Value, String> {
+        Err("This Rove build has no live control".into())
+    }
+    /// Whether this runtime is a live game session (not a local sandbox).
+    pub(crate) fn is_networked(&self) -> bool {
+        self.networked
+    }
     fn call_inner(
         &mut self,
         mut command: Value,
