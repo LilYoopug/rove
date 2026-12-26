@@ -60,6 +60,10 @@ fn stage(behavior: i64) -> (Rc<RefCell<World>>, Lua, Rc<RefCell<scheduler::Sched
     let sched = Rc::new(RefCell::new(scheduler::Scheduler::new()));
     scheduler::install(&lua, &sched).unwrap();
     crate::rust_host::install_bindings(&lua, &world).unwrap();
+    // What fires, and when, not how fast: a frame here lays out all that
+    // changed (a debug build on a busy machine ran out of a frame's 2 ms in
+    // the probes' first layouts). The budget has a test of its own.
+    super::gui::layout_events::TEST_FRAME_BUDGET.with(|budget| budget.set(Some(Duration::from_secs(10))));
     (world, lua, sched)
 }
 
@@ -405,7 +409,6 @@ fn watched_values_are_laid_out_only_when_their_tree_changes() {
     lua.load("rows[3].Text = 'x'; local _ = rows[120].TextBounds").exec().unwrap();
     let read = evaluated();
     assert!((1..=33).contains(&read), "{read} laid out by one read");
-    // In 2 ms a frame (a debug build may take more than one).
     step(10);
     assert_eq!(evaluated(), 120 - read, "the frames lay out the rest, once each");
     lua.load("local _ = rows[120].TextBounds").exec().unwrap();
