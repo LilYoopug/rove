@@ -1403,3 +1403,151 @@ fn setstack_over_the_table_a_constructor_is_filling_raises_an_error_in_the_const
         .expect("the VM hung on a table constructor whose table setstack replaced");
     assert_eq!(report, Ok(String::new()));
 }
+
+thread_local! {
+    /// The next allocation larger than this many bytes fails, once (0: none).
+    static FAIL_NEXT_ALLOCATION_OVER: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+unsafe extern "C" fn allocator_that_can_fail_once(
+    ud: *mut c_void,
+    ptr: *mut c_void,
+    osize: usize,
+    size: usize,
+) -> *mut c_void {
+    let limit = FAIL_NEXT_ALLOCATION_OVER.with(std::cell::Cell::get);
+    if size != 0 && limit != 0 && size > limit {
+        FAIL_NEXT_ALLOCATION_OVER.with(|cell| cell.set(0));
+        return std::ptr::null_mut();
+    }
+    unsafe { test_alloc(ud, ptr, osize, size) }
+}
+
+/// fail_next_allocation_over(bytes) from a script.
+unsafe extern "C-unwind" fn fail_next_allocation_over(
+    state: *mut rove_runtime_sys::ffi::lua_State,
+) -> std::ffi::c_int {
+    let bytes = unsafe { rove_runtime_sys::ffi::lua_tonumber(state, 1) };
+    FAIL_NEXT_ALLOCATION_OVER.with(|cell| cell.set(bytes as usize));
+    0
+}
+
+/// grow_stack(slots) from a script: the thread's stack keeps the room after.
+unsafe extern "C-unwind" fn grow_stack(state: *mut rove_runtime_sys::ffi::lua_State) -> std::ffi::c_int {
+    unsafe {
+        let slots = rove_runtime_sys::ffi::lua_tonumber(state, 1);
+        let grown = rove_runtime_sys::ffi::lua_checkstack(state, slots as std::ffi::c_int);
+        rove_runtime_sys::ffi::lua_pushboolean(state, grown);
+    }
+    1
+}
+
+#[test]
+fn setstack_ends_a_frame_whose_stack_could_not_grow_at_the_end_of_the_stack() {
+    // A Luau call sets the new frame's top before it grows the stack for the
+    // frame's registers. When growing runs out of memory, that frame stays on
+    // the call stack while an xpcall handler runs, its registers reaching past
+    // the end of the stack: setstack wrote there, outside the stack (heap
+    // corruption that crashed the client). Now its registers end where the
+    // stack does, and an index past that is "stack index out of range".
+    let names = |prefix: &str, count: usize| {
+        (1..=count).map(|i| format!("{prefix}{i}")).collect::<Vec<_>>().join(", ")
+    };
+    let source = format!(
+        r#"
+        local getstack, setstack, info = debug.getstack, debug.setstack, debug.info
+        local function noop() end
+        -- A call of this needs over 200 registers (a function has at most 200 locals).
+        local function big(probe)
+            local {big} = noop()
+            if probe then probe() end
+            return a1
+        end
+        -- How many registers a call of big with one argument has.
+        local registers = 0
+        big(function() while pcall(getstack, 3, registers + 1) do registers += 1 end end)
+        local report = {{}}
+        coroutine.wrap(function()
+            -- A new thread's stack is small: give it call frames and room for
+            -- the handler's calls below, not for big's registers.
+            local function deep(n) if n > 0 then return deep(n - 1) + 1 end return 0 end
+            deep(12)
+            assert(grow_stack(100))
+            xpcall(function()
+                fail_next_allocation_over(1024) -- growing the stack for big
+                big(nil)
+            end, function(err)
+                report.err = tostring(err)
+                for level = 1, 10 do
+                    if info(level, "f") == big then report.level = level break end
+                end
+                -- setstack counts through pcall: one level further.
+                local level = (report.level or 0) + 1
+                for index = registers + 8, 1, -1 do
+                    local ok, e = pcall(setstack, level, index, nil)
+                    if ok or not string.find(tostring(e), "stack index out of range", 1, true) then
+                        report.highest = index
+                        break
+                    end
+                end
+                return err
+            end)
+        end)()
+        return string.format("%s|%d|%d|%d", tostring(report.err), report.level or -1, registers, report.highest or -1)
+        "#,
+        big = names("a", 199),
+    );
+    // The VM flags the client runs with (in-VM pcall), which mlua sets when
+    // it opens its first VM.
+    drop(Lua::new());
+    let run = |sandboxed: bool| unsafe {
+        use rove_runtime_sys::ffi;
+        let state = ffi::lua_newstate(allocator_that_can_fail_once, std::ptr::null_mut());
+        assert!(!state.is_null());
+        ffi::luaL_openlibs(state);
+        ffi::lua_getglobal(state, c"debug".as_ptr());
+        ffi::lua_pushcfunction(state, rove_vm_getstack);
+        ffi::lua_setfield(state, -2, c"getstack".as_ptr());
+        ffi::lua_pushcfunction(state, rove_vm_setstack);
+        ffi::lua_setfield(state, -2, c"setstack".as_ptr());
+        ffi::lua_pop(state, 1);
+        ffi::lua_pushcfunction(state, fail_next_allocation_over);
+        ffi::lua_setglobal(state, c"fail_next_allocation_over".as_ptr());
+        ffi::lua_pushcfunction(state, grow_stack);
+        ffi::lua_setglobal(state, c"grow_stack".as_ptr());
+        if sandboxed {
+            // A safe environment, as scripts get: xpcall runs inside the VM and
+            // its handler runs from the thread's resume.
+            ffi::luaL_sandbox(state, 1);
+        }
+        let bytecode = ffi::luau_compile(source.as_bytes(), Default::default());
+        assert_eq!(
+            ffi::luau_load(state, c"=oom".as_ptr(), bytecode.as_ptr().cast(), bytecode.len(), 0),
+            0
+        );
+        let status = ffi::lua_pcall(state, 0, 1, 0);
+        let result = ffi::lua_tostring(state, -1);
+        let text = if result.is_null() {
+            "(not a string)".to_owned()
+        } else {
+            std::ffi::CStr::from_ptr(result).to_string_lossy().into_owned()
+        };
+        assert_eq!(status, 0, "{text}");
+        ffi::lua_close(state);
+        text
+    };
+    for sandboxed in [false, true] {
+        let report = run(sandboxed);
+        let report = format!("{report}|sandboxed {sandboxed}");
+        let fields: Vec<&str> = report.split('|').collect();
+        assert_eq!(fields.len(), 5, "{report}");
+        let (registers, highest): (i64, i64) = (fields[2].parse().unwrap(), fields[3].parse().unwrap());
+        // The call ran out of memory growing the stack, and its frame was found.
+        assert!(fields[0].contains("not enough memory"), "{report}");
+        assert!(fields[1].parse::<i64>().unwrap() >= 2, "{report}");
+        assert!(registers > 200, "{report}");
+        // Its highest register setstack takes is inside the stack, below where the
+        // frame's top would be.
+        assert!(highest >= 1 && highest < registers, "{report}");
+    }
+}
