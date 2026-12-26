@@ -15016,7 +15016,7 @@ fn assign_declared_type(
             if value.is_nil() {
                 return Ok(Some(value));
             }
-            if luau_typeof(lua, &value) != "Instance" {
+            if !is_value_of_type(lua, &value, "Instance") {
                 if key == "Parent" {
                     return Err(mlua::Error::RuntimeError(format!(
                         "invalid argument #3 (Instance expected, got {})",
@@ -15043,7 +15043,7 @@ fn assign_declared_type(
             | "NumberRange" | "NumberSequence" | "ColorSequence" | "Ray" | "Faces" | "Axes" | "Font"
             | "PhysicalProperties" | "Content" | "SecurityCapabilities",
         ) => {
-            if luau_typeof(lua, &value) == expected {
+            if is_value_of_type(lua, &value, expected) {
                 let mut read = |name: &str| current_member(lua, ctx, id, name);
                 return super::write_rules::data_type(lua, class, key, value, &mut read);
             }
@@ -15082,7 +15082,7 @@ pub(crate) fn coerce_text_assignment(lua: &Lua, class: &str, key: &str, value: V
             let tostring: mlua::Function = lua.globals().get("tostring")?;
             Ok(Value::String(tostring.call::<mlua::LuaString>(value)?))
         }
-        Value::UserData(_) if actual == "Content" => Ok(value),
+        Value::UserData(_) if is_value_of_type(lua, &value, "Content") => Ok(value),
         _ => Err(mlua::Error::RuntimeError(format!(
             "Unable to assign property {key}. {expected} expected, got {actual}"
         ))),
@@ -15104,6 +15104,19 @@ pub(crate) fn luau_typeof(lua: &Lua, value: &Value) -> String {
             other.type_name().to_owned()
         }
     }
+}
+
+/// Whether `value` is a `type_name` for a property that takes exactly that type:
+/// its typeof, and for a userdata also what it was made as. A script can give
+/// any value another type's metatable (setrawmetatable): a Color3 wearing
+/// UDim2's reads as a UDim2 but still holds a Color3, which the property would
+/// store as one. Roblox reads a userdata by what it is and refuses it.
+fn is_value_of_type(lua: &Lua, value: &Value, type_name: &str) -> bool {
+    luau_typeof(lua, value) == type_name
+        && match value {
+            Value::UserData(ud) => ud.rove_typeof_is_own(),
+            _ => true,
+        }
 }
 
 

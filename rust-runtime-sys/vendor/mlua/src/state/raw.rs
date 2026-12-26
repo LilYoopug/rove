@@ -1465,6 +1465,24 @@ impl RawLua {
         Error::RuntimeError(format!("{expected} expected, got {got}"))
     }
 
+    /// Rove: whether the userdata on top of `state`, of the registered type
+    /// `type_id`, wears a metatable with the `__type` of the one registered for
+    /// that type (see `AnyUserData::rove_typeof_is_own`). Uses 4 stack slots
+    /// and leaves the stack as it was.
+    pub(crate) unsafe fn wears_own_type_name(&self, state: *mut ffi::lua_State, type_id: TypeId) -> bool {
+        let Some(&id) = (*self.extra.get()).registered_userdata_t.get(&type_id) else {
+            return false;
+        };
+        let _sg = StackGuard::new(state);
+        if ffi::lua_getmetatable(state, -1) == 0 || ffi::lua_rawgetfield(state, -1, cstr!("__type")) != ffi::LUA_TSTRING {
+            return false;
+        }
+        if ffi::lua_rawgeti(state, ffi::LUA_REGISTRYINDEX, id as _) != ffi::LUA_TTABLE {
+            return false;
+        }
+        ffi::lua_rawgetfield(state, -1, cstr!("__type")) == ffi::LUA_TSTRING && ffi::lua_rawequal(state, -1, -3) != 0
+    }
+
     /// Rove: the Luau name of a registered userdata type: its metatable's `__type`.
     unsafe fn userdata_type_name(&self, state: *mut ffi::lua_State, type_id: TypeId) -> Option<String> {
         if let Some(&id) = (*self.extra.get()).registered_userdata_t.get(&type_id) {

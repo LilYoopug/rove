@@ -11,6 +11,7 @@ use serde_json::json;
 use std::{cell::RefCell, rc::Rc};
 
 const SWAP_ALL: &str = include_str!("../../../tests/fixtures/metatable-swap.luau");
+const SWAP_ARGUMENTS: &str = include_str!("../../../tests/fixtures/metatable-swap-arguments.luau");
 
 fn world() -> WorldRef {
     let snapshot = json!({"version":1,"sequence":1,
@@ -27,8 +28,22 @@ fn world() -> WorldRef {
 /// while the memory limit is far away) and the Instance metatable's native
 /// __namecall, which executor code's first job gives it.
 fn setup() -> (Lua, WorldRef) {
+    setup_with(None)
+}
+
+/// `setup` with a task scheduler, which parenting instances and bindables need.
+fn setup_scheduled() -> (Lua, WorldRef, super::scheduler::SchedulerRef) {
+    let scheduler = Rc::new(RefCell::new(super::scheduler::Scheduler::new()));
+    let (lua, ctx) = setup_with(Some(&scheduler));
+    (lua, ctx, scheduler)
+}
+
+fn setup_with(scheduler: Option<&super::scheduler::SchedulerRef>) -> (Lua, WorldRef) {
     let lua = Lua::new();
     lua.set_memory_limit(1 << 30).unwrap();
+    if let Some(scheduler) = scheduler {
+        super::scheduler::install(&lua, scheduler).unwrap();
+    }
     let ctx = world();
     super::install_bindings(&lua, &ctx).unwrap();
     super::source_helpers::executor_chunk_name(&lua);
@@ -74,6 +89,24 @@ fn every_datatype_and_instance_metatable_on_a_value_of_another_type_raises_inste
     }
     // The binding's own userdata (its error values, callback state) as well.
     assert!(names.iter().any(|name| name.starts_with("gc:")), "{names:?}");
+}
+
+#[test]
+fn a_value_given_another_types_metatable_is_refused_by_the_host_functions_and_properties_that_read_it() {
+    // Property setters, attributes, tween goals, spatial queries, bindables,
+    // remotes and the executor's Instance functions read their arguments as
+    // Roblox values: each such value must raise or pass as what it really is,
+    // and a typed property must refuse it (a Color3 wearing UDim2's metatable
+    // was stored in Frame.Position as a Color3).
+    let (summary, accepted) = on_worker_stack(|| {
+        let (lua, _ctx, _scheduler) = setup_scheduled();
+        lua.load(SWAP_ARGUMENTS)
+            .set_name("=Workspace.LocalScript")
+            .eval::<(String, String)>()
+            .unwrap()
+    });
+    assert!(summary.starts_with("DONE "), "{summary}");
+    assert!(accepted.is_empty(), "{summary}\n{accepted}");
 }
 
 #[test]
