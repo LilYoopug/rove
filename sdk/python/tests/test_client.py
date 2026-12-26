@@ -67,6 +67,20 @@ def test_default_base_url(monkeypatch):
     monkeypatch.delenv("ROVE_API_URL", raising=False)
     monkeypatch.delenv("ROVE_BASE_URL", raising=False)
     assert Rove(KEY).base_url == "https://api.rove.wtf/api/v1"
+    # a bare origin gets /api/v1 (as the Node SDK does); ROVE_BASE_URL is the second choice
+    assert Rove(KEY, base_url="https://api.rove.wtf").base_url == "https://api.rove.wtf/api/v1"
+    assert Rove(KEY, base_url="https://api.rove.wtf/").base_url == "https://api.rove.wtf/api/v1"
+    assert Rove(KEY, base_url="http://127.0.0.1:8080/api/v1/").base_url == "http://127.0.0.1:8080/api/v1"
+    monkeypatch.setenv("ROVE_BASE_URL", "http://127.0.0.1:9000")
+    assert Rove(KEY).base_url == "http://127.0.0.1:9000/api/v1"
+    monkeypatch.setenv("ROVE_API_URL", "http://127.0.0.1:9001/api/v1")
+    assert Rove(KEY).base_url == "http://127.0.0.1:9001/api/v1"
+
+
+def test_a_bare_origin_reaches_the_api(mock):
+    with Rove(KEY, base_url=mock.url.rsplit("/api/v1", 1)[0]) as r:
+        assert r.status().session.active
+        assert r.mcp.list_tools() is not None
 
 
 def test_headers_sent(rove, mock):
@@ -113,7 +127,7 @@ def test_clients_lifecycle(rove, mock):
     assert rove.clients.stop([2]) == [2]
     assert body_of(mock.state.requests[-1]) == {"clients": [2]}
     assert rove.clients.stop("all") == [3]
-    assert body_of(mock.state.requests[-1]) == {"clients": "all"}
+    assert body_of(mock.state.requests_to("POST", "/api/v1/clients/stop")[-1]) == {"clients": "all"}
     assert rove.clients.stop_all() == []  # 409 no_clients -> []
     with pytest.raises(ConflictError) as info:
         rove.clients.stop_all(missing_ok=False)
@@ -638,3 +652,42 @@ def test_limits_count_utf8_bytes_as_the_server_does(rove, mock):
     with pytest.raises(ValueError, match="500 bytes"):
         rove.logs.search("日" * 167)  # 167 characters, 501 bytes
     assert len(mock.state.requests) == seen
+
+
+def test_stop_all_also_stops_clients_waiting_to_rejoin(rove, mock):
+    """The server's "all" leaves out clients waiting to auto-rejoin; they would come back seconds later."""
+    rove.clients.launch(sandbox=2)
+    with mock.state.lock:
+        mock.state.clients[2].update(state="rejoining", status="rejoining", ended_at=1, rejoin_at=2)
+    assert rove.clients.stop_all() == [1, 2]
+    assert body_of(mock.state.requests_to("POST", "/api/v1/clients/stop")[-1]) == {"clients": [2]}
+    assert mock.state.clients[2]["rejoin_at"] is None and mock.state.clients[2]["state"] == "ended"
+    rove.clients.launch(sandbox=True)
+    with mock.state.lock:
+        mock.state.clients[3].update(state="rejoining", status="rejoining", ended_at=1, rejoin_at=2)
+    assert rove.clients.stop("all") == [3]  # only one waiting to rejoin: "all" alone said 409 no_clients
+    assert rove.clients.stop_all() == []
+    with pytest.raises(ConflictError) as info:
+        rove.clients.stop_all(missing_ok=False)
+    assert info.value.code == "no_clients"
+
+
+def test_client_ids_beyond_32_bits_are_refused(rove, mock):
+    """The server cuts ids in a body down to 32 bits: 2**32 + 1 would stop or run in client 1."""
+    rove.clients.launch(sandbox=True)
+    seen = len(mock.state.requests)
+    for call in (
+        lambda: rove.clients.stop([2**32 + 1]),
+        lambda: rove.clients.stop(2**32 + 1),
+        lambda: rove.execute("return 1", [2**32 + 1]),
+        lambda: rove.execute("return 1", 2**32 + 1),
+        lambda: rove.client(2**32 + 1),
+        lambda: rove.events(clients=[2**32 + 1]),
+        lambda: rove.webhooks.create("https://example.com/hook", clients=[2**32 + 1]),
+        lambda: rove.logs.list(str(2**32 + 1)),
+    ):
+        with pytest.raises(ValueError, match="4294967295"):
+            call()
+    assert len(mock.state.requests) == seen
+    with pytest.raises(NotFoundError):  # the largest id is still sent (and isn't one of yours)
+        rove.clients.stop([2**32 - 1])

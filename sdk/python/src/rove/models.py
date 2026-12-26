@@ -838,19 +838,28 @@ class Batch(Model):
         )
 
 
+#: Client ids are 32-bit on the server. It cuts a bigger id in a request body down to 32 bits
+#: (2**32 + 3 would name client 3), so the SDK refuses those instead of sending them.
+MAX_CLIENT_ID = 2**32 - 1
+
+
+def _checked_id(value: int) -> int:
+    if not 0 <= value <= MAX_CLIENT_ID:
+        raise ValueError(f"a client id is a whole number from 0 to {MAX_CLIENT_ID}, not {value}")
+    return value
+
+
 def client_id_of(value: Any) -> int:
     """A client id from an int, a :class:`Client`, a client handle, or digits."""
     if isinstance(value, bool):
         raise TypeError("a client id is an integer, not a bool")
     if isinstance(value, int):
-        if value < 0:
-            raise ValueError("a client id is a non-negative integer")
-        return value
+        return _checked_id(value)
     ident = getattr(value, "id", None)
     if isinstance(ident, int) and not isinstance(ident, bool):
-        return ident
-    if isinstance(value, str) and value.strip().isdigit():
-        return int(value.strip())
+        return _checked_id(ident)
+    if isinstance(value, str) and value.strip().isascii() and value.strip().isdigit():
+        return _checked_id(int(value.strip()))
     raise TypeError(f"expected a client id (int), a Client or a client handle, not {type(value).__name__}")
 
 

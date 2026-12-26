@@ -142,7 +142,8 @@ class Rove:
         job = rove.execute("return game.PlaceId")
 
     Parameters: ``api_key`` (default ``$ROVE_API_KEY``, then ``$ROVE_KEY``),
-    ``base_url`` (default ``$ROVE_API_URL`` or ``https://api.rove.wtf/api/v1``),
+    ``base_url`` (default ``$ROVE_API_URL``, then ``$ROVE_BASE_URL``, or ``https://api.rove.wtf/api/v1``;
+    a bare origin gets ``/api/v1``),
     ``timeout`` (seconds per request, default 30), ``max_retries`` (default 3),
     ``retry_max_wait`` (the longest ``Retry-After`` to wait out by itself,
     default 60), ``user_agent`` (added after ``rove-sdk-python/1.0.0``),
@@ -446,13 +447,26 @@ class Clients:
         return self._t.call(ops.clients_stop(list(clients)))
 
     def stop_all(self, *, missing_ok: bool = True) -> List[int]:
-        """Stop every running client. With none running: [] (or 409 ``no_clients`` if not ``missing_ok``)."""
+        """Stop every client that runs or waits to rejoin. With none: [] (or 409 ``no_clients`` if not ``missing_ok``).
+
+        The server's ``"all"`` leaves out clients waiting to auto-rejoin (their ``ended_at`` is set),
+        which would come back seconds later; they are stopped by id too, which cancels the rejoin,
+        and so is one that came back from a rejoin while this ran."""
+        stopped: List[int] = []
+        nothing: Optional[ConflictError] = None
         try:
-            return self._t.call(ops.clients_stop("all"))
+            stopped = self._t.call(ops.clients_stop("all"))
         except ConflictError as err:
-            if missing_ok and err.code == "no_clients":
-                return []
-            raise
+            if err.code != "no_clients":
+                raise
+            nothing = err
+        # Also any that came back from a rejoin in the meantime (and so missed "all").
+        left = [c.id for c in self.list() if (c.state == "rejoining" or c.running) and c.id not in stopped]
+        for start in range(0, len(left), 50):
+            stopped = stopped + self._t.call(ops.clients_stop(left[start : start + 50]))
+        if not stopped and nothing is not None and not missing_ok:
+            raise nothing
+        return stopped
 
     def rejoin(self, client: Any, *, same_server: bool = True) -> RejoinResult:
         """Leave and join again (same server by default): a *new* client replaces it (``replaces``)."""

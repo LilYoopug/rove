@@ -88,6 +88,8 @@ class Config:
             )
         url = base_url or next((os.environ[name] for name in BASE_URL_ENV if os.environ.get(name)), None) or DEFAULT_BASE_URL
         endpoint = parse_base_url(url)
+        if not endpoint.prefix:  # a bare origin (https://api.rove.wtf): the API is under /api/v1
+            endpoint = Endpoint(endpoint.scheme, endpoint.host, endpoint.port, "/api/v1")
         if timeout is not None and (not isinstance(timeout, (int, float)) or timeout <= 0):
             raise ValueError("timeout is a number of seconds above 0")
         if max_retries is not None and (not isinstance(max_retries, int) or max_retries < 0):

@@ -301,12 +301,22 @@ class AsyncClients:
         return await self._t.call(ops.clients_stop(list(clients)))
 
     async def stop_all(self, *, missing_ok: bool = True) -> List[int]:
+        """See :meth:`rove.Clients.stop_all` (clients waiting to auto-rejoin are stopped too)."""
+        stopped: List[int] = []
+        nothing: Optional[ConflictError] = None
         try:
-            return await self._t.call(ops.clients_stop("all"))
+            stopped = await self._t.call(ops.clients_stop("all"))
         except ConflictError as err:
-            if missing_ok and err.code == "no_clients":
-                return []
-            raise
+            if err.code != "no_clients":
+                raise
+            nothing = err
+        # Also any that came back from a rejoin in the meantime (and so missed "all").
+        left = [c.id for c in await self.list() if (c.state == "rejoining" or c.running) and c.id not in stopped]
+        for start in range(0, len(left), 50):
+            stopped = stopped + await self._t.call(ops.clients_stop(left[start : start + 50]))
+        if not stopped and nothing is not None and not missing_ok:
+            raise nothing
+        return stopped
 
     async def rejoin(self, client: Any, *, same_server: bool = True) -> RejoinResult:
         return await self._t.call(ops.client_rejoin(client, same_server))

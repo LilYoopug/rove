@@ -12,7 +12,7 @@
     rove-sdk input 1 move forward 2
 
 The key comes from ``$ROVE_API_KEY`` (or ``$ROVE_KEY``), the server from
-``$ROVE_API_URL`` (default https://api.rove.wtf/api/v1). ``--json`` prints
+``$ROVE_API_URL`` or ``$ROVE_BASE_URL`` (default https://api.rove.wtf/api/v1). ``--json`` prints
 JSON. Exit codes: 0 ok, 1 an API or script error, 2 bad usage, 130 Ctrl-C.
 """
 

@@ -104,7 +104,8 @@ asyncio.run(main())
 ```python
 Rove(
     api_key=None,          # default: $ROVE_API_KEY, then $ROVE_KEY
-    base_url=None,         # default: $ROVE_API_URL, or https://api.rove.wtf/api/v1
+    base_url=None,         # default: $ROVE_API_URL, then $ROVE_BASE_URL, or https://api.rove.wtf/api/v1
+                           # (a bare origin such as https://api.rove.wtf gets /api/v1 added)
     timeout=30.0,          # seconds per request (requests that the server holds, like execute, get more)
     max_retries=3,         # retries for requests that are safe to repeat (see "Errors and retries")
     retry_max_wait=60.0,   # the longest Retry-After the SDK waits out by itself
@@ -144,7 +145,7 @@ Every method below exists on `Rove` (blocking) and on `AsyncRove` (awaited, asyn
 | `launch(place_id=None, *, account=None, accounts=None, sandbox=None, job_id=None, private_link=None, server_mode=None, stagger_seconds=None, options=None, wait=False, wait_timeout=180, minutes=None, endless=None, auto_rejoin=None, physics=None, lightweight=None, lua_memory_mib=None)` | `LaunchResult`: `batch`, `expected`, `clients`, `note` |
 | `sandbox(count=1, *, wait=False, **options)` | `LaunchResult` |
 | `stop(client)` / `stop([ids])` / `stop("all")` | `list[int]`: the ids stopping |
-| `stop_all(*, missing_ok=True)` | `list[int]` (`[]` when nothing runs, instead of 409 `no_clients`) |
+| `stop_all(*, missing_ok=True)` | `list[int]` (`[]` when nothing runs, instead of 409 `no_clients`). Also stops clients waiting to auto-rejoin, which the server's `"all"` leaves out (so they don't come back seconds later); `stop("all")` is the same call |
 | `rejoin(client, *, same_server=True)` | `RejoinResult`: `batch`, `replaces`, `same_server`, `clients` / `client` |
 | `remove(client)` | `None` (only ended clients; 409 `client_running` otherwise) |
 | `remove_ended()` | `list[int]` |
@@ -507,7 +508,7 @@ How they work in Rove (checked against the engine's input code and in a live gam
 
 ## Command line
 
-`pip install` adds `rove-sdk` (also `python -m rove`). It reads `ROVE_API_KEY` and `ROVE_API_URL`.
+`pip install` adds `rove-sdk` (also `python -m rove`). It reads `ROVE_API_KEY` and `ROVE_API_URL` (or `ROVE_BASE_URL`).
 
 ```bash
 rove-sdk status

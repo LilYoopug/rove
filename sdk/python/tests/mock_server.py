@@ -452,6 +452,9 @@ class MockRove:
 
     def end_client(self, cid: int) -> None:
         client = self.clients[cid]
+        if client.get("rejoin_at") is not None:  # stopping one that waits to rejoin cancels the rejoin
+            client.update(state="ended", rejoin_at=None)
+            self.broadcast({"type": "client", "change": "updated", "client": client})
         if client["ended_at"] is None:
             client.update(state="ended", status="ended", luau_ready=False, ended_at=now_ms(), end_reason="Left the game")
             self.broadcast({"type": "client", "change": "ended", "client": client})
