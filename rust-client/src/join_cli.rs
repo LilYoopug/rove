@@ -34,6 +34,9 @@ enum Command {
         physics: bool,
         lightweight: bool,
         afk: bool,
+        /// AFK mode: join and stay connected with no Luau VM and no received
+        /// world (`live_session::run_presence`).
+        join_only: bool,
         /// The window the session lays its GUI out in and projects its
         /// camera to (default 1920x1080).
         display: Option<[u32; 2]>,
@@ -57,6 +60,7 @@ fn parse(args: &[String]) -> Result<Command, String> {
     let mut no_physics = false;
     let mut lightweight = false;
     let mut afk = false;
+    let mut join_only = false;
     let mut display = None;
     let mut seen = std::collections::HashSet::new();
     let mut options = args[1..].iter();
@@ -79,6 +83,10 @@ fn parse(args: &[String]) -> Result<Command, String> {
         }
         if command == "join" && flag == "--afk" {
             afk = true;
+            continue;
+        }
+        if command == "join" && flag == "--join-only" {
+            join_only = true;
             continue;
         }
         let Some(value) = options.next() else {
@@ -188,6 +196,20 @@ fn parse(args: &[String]) -> Result<Command, String> {
             if display.is_some() && session_seconds.is_none() {
                 return Err("--display requires --session-seconds".into());
             }
+            if join_only {
+                // AFK mode holds a live connection open with no VM and no
+                // received world: no scripts, no physics, nothing to lay out.
+                if session_seconds.is_none() {
+                    return Err("--join-only requires --session-seconds".into());
+                }
+                for (given, flag) in [(script.is_some(), "--script"), (seen.contains("--physics"), "--physics"),
+                    (afk, "--afk"), (lightweight, "--lightweight"), (display.is_some(), "--display")]
+                {
+                    if given {
+                        return Err(format!("--join-only runs no scripts and keeps no world; omit {flag}"));
+                    }
+                }
+            }
             if lua_memory_mib.is_some() && script.is_none() {
                 return Err("--lua-memory-mib requires --script".into());
             }
@@ -216,6 +238,7 @@ fn parse(args: &[String]) -> Result<Command, String> {
                 physics,
                 lightweight,
                 afk,
+                join_only,
                 display,
             })
         }
@@ -250,6 +273,7 @@ pub fn run(args: &[String]) -> Result<Value, String> {
             physics,
             lightweight,
             afk,
+            join_only,
             display,
         } => {
             // This CLI owns a fresh process and configures storage before any
@@ -257,7 +281,8 @@ pub fn run(args: &[String]) -> Result<Value, String> {
             if let Some([width, height]) = display {
                 std::env::set_var(crate::live_runtime::DISPLAY_ENV, format!("{width}x{height}"));
             }
-            if afk {
+            // AFK mode reports its streaming capacity like a low-memory client.
+            if afk || join_only {
                 std::env::set_var("ROVE_AFK", "1");
             }
             if lightweight || afk {
@@ -364,12 +389,16 @@ pub fn run(args: &[String]) -> Result<Value, String> {
                         let purchases = crate::purchases::PurchasePolicy::from_env()?;
                         crate::purchases::configure(purchases.clone(), session.fork().map_err(safe_session_error)?,
                             user_id, allocation.place_id, None, None);
-                        let result = crate::live_session::run_with_options(
-                            &allocation,
-                            seconds,
-                            runtime_config,
-                            physics,
-                        );
+                        let result = if join_only {
+                            crate::live_session::run_presence(&allocation, seconds, None)
+                        } else {
+                            crate::live_session::run_with_options(
+                                &allocation,
+                                seconds,
+                                runtime_config,
+                                physics,
+                            )
+                        };
                         let mut purchase_report = purchases.as_ref().map(|_| crate::purchases::status());
                         crate::purchases::clear();
                         let mut live = result?;
@@ -402,7 +431,11 @@ pub fn run(args: &[String]) -> Result<Value, String> {
                                         session.fork().map_err(safe_session_error)?, user_id, budget.token(&cancellation));
                                     crate::purchases::configure(purchases.clone(), session.fork().map_err(safe_session_error)?,
                                         user_id, next.place_id, None, None);
-                                    let result = crate::live_session::run_with_options(&next, left, config, physics);
+                                    let result = if join_only {
+                                        crate::live_session::run_presence(&next, left, None)
+                                    } else {
+                                        crate::live_session::run_with_options(&next, left, config, physics)
+                                    };
                                     purchase_report = purchases.as_ref().map(|_| crate::purchases::status());
                                     crate::purchases::clear();
                                     let previous = std::mem::replace(&mut live, result?);
@@ -513,6 +546,10 @@ fn incomplete_join(live: &Value) -> Option<(&'static str, &'static str)> {
     {
         return None;
     }
+    // AFK mode never builds the world: staying connected is the whole job.
+    if live["join_only"] == true {
+        return None;
+    }
     let vm = &live["engine_runtime"];
     if live["globals_received"] != true {
         if live["schema_received"] == false {
@@ -612,7 +649,7 @@ fn transport_probe_succeeded(probe: &Value) -> bool {
 }
 
 fn usage() -> String {
-    "usage: rove auth [--credential-file FILE] | rove join (--place-id ID [--job-id UUID] | --private-link-file FILE | --owned-private-server-file FILE) [--credential-file FILE] [--transport-seconds 1..30 | --session-seconds 1..3600 [--physics | --no-physics] [--lightweight] [--afk] [--display WIDTHxHEIGHT] [--script FILE [--lua-memory-mib 1536]]]".into()
+    "usage: rove auth [--credential-file FILE] | rove join (--place-id ID [--job-id UUID] | --private-link-file FILE | --owned-private-server-file FILE) [--credential-file FILE] [--transport-seconds 1..30 | --session-seconds 1..3600 [--physics | --no-physics] [--lightweight] [--afk] [--join-only] [--display WIDTHxHEIGHT] [--script FILE [--lua-memory-mib 1536]]]".into()
 }
 
 #[cfg(test)]
@@ -715,6 +752,28 @@ mod tests {
         assert!(parse(&argv(&["join","--place-id","4","--afk"])).is_err());
         assert!(matches!(parse(&argv(&["join","--place-id","4","--session-seconds","60","--afk"])),
             Ok(Command::Join {afk:true,lightweight:false,..})));
+    }
+
+    #[test]
+    fn join_only_is_a_presence_session_without_scripts_or_world_options() {
+        // Needs a live session.
+        assert!(parse(&argv(&["join", "--place-id", "4", "--join-only"])).is_err());
+        assert!(matches!(
+            parse(&argv(&["join", "--place-id", "4", "--session-seconds", "60", "--join-only"])),
+            Ok(Command::Join { join_only: true, physics: false, script: None, afk: false, .. })
+        ));
+        // No VM, no physics, nothing to lay out or keep.
+        for extra in [&["--script", "s.luau"][..], &["--physics"], &["--afk"], &["--lightweight"], &["--display", "800x600"]] {
+            let mut args = vec!["join", "--place-id", "4", "--session-seconds", "60", "--join-only"];
+            args.extend(extra);
+            let error = parse(&argv(&args)).unwrap_err();
+            assert!(error.contains(extra[0]), "{error}");
+        }
+        assert!(parse(&argv(&["join", "--place-id", "4", "--session-seconds", "60", "--join-only", "--join-only"])).is_err());
+        // A presence session that stayed connected is a complete join.
+        let live = serde_json::json!({"ok": true, "stage": "receive_duration_complete", "join_only": true,
+            "globals_received": true, "initial_world_tag_received": true, "world_and_player_seen": false});
+        assert_eq!(super::incomplete_join(&live), None);
     }
 
     #[test]

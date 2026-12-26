@@ -43,6 +43,14 @@ pub struct Options {
     /// Purchase policy (JSON, see headless_luau::purchases): `--purchases`
     /// or `ROVE_PURCHASES`. Without one, every purchase prompt is declined.
     pub purchases: Option<String>,
+    /// AFK mode (`--join-only`): join and stay connected with no Luau VM and
+    /// almost no world kept (headless_luau::live_session::run_presence).
+    pub join_only: bool,
+    /// The account's proxy (`--proxy-file`): a private handoff file holding
+    /// its URL; every connection then goes through it (headless_luau::egress).
+    pub proxy_file: Option<PathBuf>,
+    /// `--proxy-check`: test the proxy in `proxy_file`, print the result, exit.
+    pub proxy_check: bool,
 }
 impl Default for Options {
     fn default() -> Self {
@@ -60,6 +68,9 @@ impl Default for Options {
             job_id: None,
             save_game: None,
             purchases: std::env::var("ROVE_PURCHASES").ok().filter(|v| !v.trim().is_empty()),
+            join_only: false,
+            proxy_file: None,
+            proxy_check: false,
         }
     }
 }
@@ -131,6 +142,15 @@ impl Backend {
         }
         if let Some(job) = &options.job_id {
             command.args(["--job-id", job]);
+        }
+        if options.join_only {
+            command.arg("--join-only");
+        }
+        if let Some(path) = &options.proxy_file {
+            // The person's own proxy file on their own machine, as for `rove
+            // join`: its host is looked up and may be on their network. Only
+            // rove-web's handoffs must name the public address it checked.
+            command.arg("--proxy-file").arg(path).env("ROVE_PROXY_ALLOW_PRIVATE", "1");
         }
         let mut child = command
             .stdin(Stdio::piped())
@@ -313,7 +333,44 @@ fn net_reply(request: &Value) -> Value {
 
 #[cfg(feature = "embedded-worker")]
 pub fn worker(target: Target, options: Options) -> Result<(), String> {
-    if options.afk {
+    // --proxy-check: one {"kind":"proxy_check","report":{...}} line, whatever
+    // goes wrong, then exit. Nothing joins.
+    if options.proxy_check {
+        let report = match &options.proxy_file {
+            Some(path) => match headless_luau::egress::configure_from_handoff(path) {
+                Ok(()) => headless_luau::egress::check(),
+                Err(error) => json!({"ok": false, "error": error}),
+            },
+            None => json!({"ok": false, "error": "--proxy-check needs --proxy-file"}),
+        };
+        let _ = send_stdout(&json!({"kind":"proxy_check","report":report}));
+        return Ok(());
+    }
+    // The account's proxy carries everything or nothing: an unusable one ends
+    // the session here, before any connection, never quietly going direct.
+    // It is reached only at the address rove-web checked (the handoff's
+    // `addr`), never by looking its name up again. A join first tests it
+    // (sign-in, a UDP relay that carries traffic, one exit address); a
+    // sandbox joins nothing, so its script HTTP just uses it.
+    if let Some(path) = &options.proxy_file {
+        let ready = headless_luau::egress::configure_from_handoff(path)
+            .map_err(|error| ("proxy_unusable", error))
+            .and_then(|()| match &target {
+                Target::Sandbox => Ok(()),
+                _ => {
+                    let _ = send_stdout(&json!({"kind":"notice","message":"Testing the account's proxy before joining…"}));
+                    headless_luau::egress::prepare_join().map_err(|refusal| (refusal.stage, refusal.error))
+                }
+            });
+        if let Err((stage, error)) = ready {
+            let report = before_connection(stage, error, false);
+            let _ = send_stdout(&json!({"kind":"finished","report":report}));
+            return Ok(());
+        }
+    }
+    // AFK mode reports its streaming capacity like a low-memory client, so
+    // a StreamingEnabled server sends only its minimum radius (it is dropped).
+    if options.afk || options.join_only {
         std::env::set_var("ROVE_AFK", "1");
     }
     if let Some(fps) = options.afk_fps {
@@ -338,6 +395,19 @@ pub fn worker(target: Target, options: Options) -> Result<(), String> {
         }),
         headless_luau::engine_services::local_text::default_content_root(),
     ));
+    // Live control from the app (world view, input, chat): answered between
+    // frames on the VM owner thread, replies written straight to stdout.
+    control.attach_live(headless_luau::live_ops::LiveOps::new(Box::new(|line: &[u8]| {
+        let mut stdout = io::stdout().lock();
+        let _ = stdout
+            .write_all(line)
+            .and_then(|_| stdout.write_all(b"\n"))
+            .and_then(|_| stdout.flush());
+    })));
+    if options.join_only {
+        control.set_presence_only(true);
+        control.update(json!({"afk": true}));
+    }
     let cancellation = CancellationToken::new();
     let input_control = control.clone();
     let input_cancel = cancellation.clone();
@@ -353,6 +423,12 @@ pub fn worker(target: Target, options: Options) -> Result<(), String> {
                 {
                     let op = value["op"].as_str().or(value["kind"].as_str()).unwrap_or("").to_owned();
                     input_control.ui_request(&op, value)
+                }
+                // Live control (world view, input, chat): queued for the VM
+                // owner thread; always answered with a live_reply.
+                Ok(Some(value)) if value["op"].as_str().is_some_and(headless_luau::live_ops::LiveOps::handles) => {
+                    input_control.live_request(value);
+                    Ok(())
                 }
                 // The network inspector, spy and controls: answered here, on
                 // the input thread, from the session's shared state (never
@@ -436,6 +512,10 @@ pub fn worker(target: Target, options: Options) -> Result<(), String> {
         sample["ram_buffer_bytes"] = json!(ram_budget.buffer_bytes());
         sample["ram_budget_scope"] = json!("client_process");
         sample["ram_budget_is_soft"] = json!(true);
+        sample["live"] = control.live_capabilities();
+        if headless_luau::egress::active() {
+            sample["proxy"] = headless_luau::egress::describe();
+        }
         if send_stdout(&json!({"kind":"telemetry","data":sample})).is_err() {
             control.request_leave();
             cancellation.cancel();
@@ -653,16 +733,24 @@ fn join_session(
             let mut teleports = Vec::new();
             let settings = headless_luau::live_runtime::TeleportSettings::default();
             let report = loop {
-                let assets = Arc::new(headless_luau::animation_assets::AnimationAssetBackend::authenticated(headless_luau::engine_services::local_text::default_content_root(), account.fork().map_err(|e| e.to_string())?.with_asset_place(allocation.place_id)));
-                if let Some(ui) = control.ui() {
-                    ui.set_image_backend(assets.clone());
-                }
-                let config = RuntimeConfig::interactive(options.memory_mib, control.clone())?
-                    .with_teleport_settings(settings.clone()).with_session_assets(user_id, assets);
-                let resolver = join_coordinator::TeleportResolver::spawn(account.fork().map_err(|e| e.to_string())?, user_id, budget.token(cancel));
-                headless_luau::purchases::configure(purchases.clone(), account.fork().map_err(|e| e.to_string())?, user_id, allocation.place_id, None, Some(control.clone()));
-                let report = headless_luau::live_session::run_with_options(&allocation, left, Some(config), options.physics);
-                headless_luau::purchases::clear();
+                let resolver;
+                let report = if options.join_only {
+                    // AFK mode: no VM, no assets, no purchases; only the connection.
+                    resolver = join_coordinator::TeleportResolver::spawn(account.fork().map_err(|e| e.to_string())?, user_id, budget.token(cancel));
+                    headless_luau::live_session::run_presence(&allocation, left, Some(control.clone()))
+                } else {
+                    let assets = Arc::new(headless_luau::animation_assets::AnimationAssetBackend::authenticated(headless_luau::engine_services::local_text::default_content_root(), account.fork().map_err(|e| e.to_string())?.with_asset_place(allocation.place_id)));
+                    if let Some(ui) = control.ui() {
+                        ui.set_image_backend(assets.clone());
+                    }
+                    let config = RuntimeConfig::interactive(options.memory_mib, control.clone())?
+                        .with_teleport_settings(settings.clone()).with_session_assets(user_id, assets);
+                    resolver = join_coordinator::TeleportResolver::spawn(account.fork().map_err(|e| e.to_string())?, user_id, budget.token(cancel));
+                    headless_luau::purchases::configure(purchases.clone(), account.fork().map_err(|e| e.to_string())?, user_id, allocation.place_id, None, Some(control.clone()));
+                    let report = headless_luau::live_session::run_with_options(&allocation, left, Some(config), options.physics);
+                    headless_luau::purchases::clear();
+                    report
+                };
                 let report = report?;
                 drop(resolver);
                 // The game server teleported this client (a lobby sending its
@@ -702,7 +790,7 @@ fn join_session(
                 }
             };
             let mut public = json!({});
-            for key in ["ok", "stage", "error", "transport_error", "stopped_by_user", "connected_seconds", "elapsed_seconds", "close_kind", "close_code", "application_close", "receive_failure", "transport_driver_notes", "player_spawned", "application_messages_received", "application_ping_requests_received", "application_ping_replies_sent", "peak_kernel_resident_bytes", "owned_part_physics", "physics_contact_packets_sent", "character_physics", "remote_client_replies_sent", "remote_server_calls_sent", "remote_server_results_received", "remote_server_errors_received", "remote_rpc_pending", "remote_rpc_pending_details", "remote_receive_error", "engine_error", "streaming_ready_sent", "streaming", "world_nodes", "instance_state_replication", "unknown_datagrams", "fragmented_datagrams", "unhandled_game_packets", "unreliable_packets_received", "quic_datagram_frames_received", "unreliable_channels_received", "unreliable_channel_mappings", "world_stage_timings", "attribute_receipts", "archivable_receipts", "time_sync", "remote_client_callback_successes", "remote_client_callback_errors", "last_client_callback_error", "client_version", "network_loop_max_gap_ms", "received_message_max_wait_ms"] {
+            for key in ["ok", "stage", "error", "transport_error", "stopped_by_user", "connected_seconds", "elapsed_seconds", "close_kind", "close_code", "application_close", "receive_failure", "transport_driver_notes", "player_spawned", "application_messages_received", "application_ping_requests_received", "application_ping_replies_sent", "peak_kernel_resident_bytes", "owned_part_physics", "physics_contact_packets_sent", "character_physics", "remote_client_replies_sent", "remote_server_calls_sent", "remote_server_results_received", "remote_server_errors_received", "remote_rpc_pending", "remote_rpc_pending_details", "remote_receive_error", "engine_error", "streaming_ready_sent", "streaming", "world_nodes", "instance_state_replication", "unknown_datagrams", "fragmented_datagrams", "unhandled_game_packets", "unreliable_packets_received", "quic_datagram_frames_received", "unreliable_channels_received", "unreliable_channel_mappings", "world_stage_timings", "attribute_receipts", "archivable_receipts", "time_sync", "remote_client_callback_successes", "remote_client_callback_errors", "last_client_callback_error", "client_version", "network_loop_max_gap_ms", "received_message_max_wait_ms", "afk", "presence", "join_only"] {
                 if let Some(value) = report.get(key) { public[key] = value.clone(); }
             }
             // Why the Luau engine stopped, when it did: the session's own error
@@ -715,7 +803,10 @@ fn join_session(
             public["host_stage_timings"] = report["engine_runtime"]["runtime"]["diagnostics"]["host_stage_timings"].clone();
             public["vm_stage_timings"] = report["engine_runtime"]["vm_stage_timings"].clone();
             // AFK mode's frame counts and wake-ups; the animation rig cache; local simulation frames.
-            public["afk"] = report["engine_runtime"]["afk"].clone();
+            // (AFK mode, `--join-only`, has no engine: its report says `afk: true`.)
+            if report["afk"] != true {
+                public["afk"] = report["engine_runtime"]["afk"].clone();
+            }
             public["animation_rig_cache"] = report["engine_runtime"]["animation_rig_cache"].clone();
             public["local_simulation"] = report["engine_runtime"]["local_simulation"].clone();
             // Which scripts and Luau lines used the VM's time (diagnostics, refreshed once a second).
@@ -802,9 +893,14 @@ fn add_join_outcome(report: &Value, public: &mut Value) {
     {
         return;
     }
+    // AFK mode (`--join-only`) runs no engine, so nothing in it reports
+    // readiness: the world milestones its replication decoder saw are the
+    // evidence, and an AFK client that reached them all and stayed its whole
+    // time has done what it was asked.
+    let afk = report["join_only"] == true;
     // An interactive worker needs positive evidence of readiness. Missing
     // telemetry cannot prove which loading milestone the engine reached.
-    let (stage, message) = if ready.is_none() {
+    let (stage, message) = if ready.is_none() && !afk {
         ("runtime", "Session ended without a readiness report from the game runtime.")
     } else if report["schema_received"] == false && report["globals_received"] != true {
         ("schema", "Session ended before the world schema was installed.")
@@ -814,6 +910,8 @@ fn add_join_outcome(report: &Value, public: &mut Value) {
         ("globals", "Session ended before the first world data arrived.")
     } else if report["initial_world_tag_received"] != true {
         ("world", "Session ended before initial world replication finished.")
+    } else if afk {
+        return;
     } else if vm["local_player_bound"] != true {
         ("local_player", "World received, but the local player was not bound before the session ended.")
     } else {
@@ -1101,6 +1199,36 @@ mod tests {
             assert_eq!(public["load_stage"], "runtime");
             assert!(public.get("join_ready_seen").is_none());
         }
+    }
+
+    #[test]
+    fn an_afk_client_that_stayed_its_whole_time_in_the_world_completed_its_join() {
+        // What run_presence reports when --seconds runs out (AFK, 26 Dec):
+        // no engine, so no readiness report, but the whole world handshake.
+        let report = json!({"ok":true,"stage":"receive_duration_complete","afk":true,"join_only":true,
+            "schema_received":true,"globals_received":true,"initial_world_tag_received":true,
+            "player_spawned":true,"connected_seconds":30.0});
+        let mut public = report.clone();
+        add_join_outcome(&report, &mut public);
+        assert_eq!((public["ok"].clone(), public["stage"].clone()), (json!(true), json!("receive_duration_complete")));
+        assert!(public.get("error").is_none() && public.get("load_stage").is_none() && public.get("join_ready_seen").is_none());
+        // One that never got the world still says where it stopped.
+        for (stage, schema, globals, world) in [("schema",false,false,false), ("globals",true,false,false), ("world",true,true,false)] {
+            let mut report = report.clone();
+            report["schema_received"] = json!(schema);
+            report["globals_received"] = json!(globals);
+            report["initial_world_tag_received"] = json!(world);
+            let mut public = report.clone();
+            add_join_outcome(&report, &mut public);
+            assert_eq!((public["ok"].clone(), public["stage"].clone(), public["load_stage"].clone()),
+                (json!(false), json!("join_incomplete"), json!(stage)));
+        }
+        // Without join_only, a report with no engine still proves nothing.
+        let mut normal = report.clone();
+        normal.as_object_mut().unwrap().remove("join_only");
+        let mut public = normal.clone();
+        add_join_outcome(&normal, &mut public);
+        assert_eq!((public["stage"].clone(), public["load_stage"].clone()), (json!("join_incomplete"), json!("runtime")));
     }
 
     #[test]

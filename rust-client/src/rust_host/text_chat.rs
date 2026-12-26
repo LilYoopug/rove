@@ -153,11 +153,11 @@ pub fn message_id(user_id: i64, guid: &str) -> String {
     format!("{user_id}-{guid}")
 }
 
-fn service_id(ctx: &WorldRef) -> Option<String> {
+pub(super) fn service_id(ctx: &WorldRef) -> Option<String> {
     ctx.borrow().services.get("TextChatService").cloned()
 }
 
-fn class_of(ctx: &WorldRef, id: &str) -> Option<String> {
+pub(super) fn class_of(ctx: &WorldRef, id: &str) -> Option<String> {
     let world = ctx.borrow();
     world
         .nodes
@@ -193,7 +193,7 @@ fn json_i64(value: &Json) -> Option<i64> {
         .or_else(|| value.get("$int64").and_then(json_i64))
 }
 
-fn local_user_id(ctx: &WorldRef) -> Option<i64> {
+pub(super) fn local_user_id(ctx: &WorldRef) -> Option<i64> {
     let player = ctx.borrow().snapshot["local_player"].as_str()?.to_owned();
     world::get_property(ctx, &player, "UserId")
         .ok()
@@ -209,14 +209,14 @@ pub fn source_user_id(ctx: &WorldRef, source: &str) -> Option<i64> {
         .and_then(json_i64)
 }
 
-fn local_text_source(ctx: &WorldRef, channel: &str) -> Option<String> {
+pub(super) fn local_text_source(ctx: &WorldRef, channel: &str) -> Option<String> {
     let user = local_user_id(ctx)?;
     world::children(ctx, channel).into_iter().find(|child| {
         class_of(ctx, child).as_deref() == Some("TextSource") && source_user_id(ctx, child) == Some(user)
     })
 }
 
-fn node_name(ctx: &WorldRef, id: &str) -> String {
+pub(super) fn node_name(ctx: &WorldRef, id: &str) -> String {
     ctx.borrow()
         .nodes
         .get(id)
@@ -443,6 +443,8 @@ fn record_entry(lua: &Lua, ctx: &WorldRef, mut entry: Json) {
     if state.log.len() >= LOG_LIMIT {
         state.log.pop_front();
     }
+    // The app's chat panel gets every recorded message as it happens.
+    super::live_chat::push(&entry, local_user_id(ctx));
     state.log.push_back(entry);
 }
 
@@ -598,6 +600,21 @@ pub fn record_legacy(lua: &Lua, ctx: &WorldRef, remote: &str, args: &Json) {
         "message_id": field("ID").map(|v| json_i64(&v).map(|n| n.to_string()).or_else(|| wire_string(&v)).unwrap_or_default()),
     });
     record_entry(lua, ctx, entry);
+}
+
+/// getchatlog's answer for this place: the account's kept history when the
+/// app gave the client a history folder (earlier sessions included, each
+/// line naming its server), else this session's log; at or after `since`
+/// (Unix seconds), the last `limit`, oldest first.
+pub(super) fn recent_messages(lua: &Lua, ctx: &WorldRef, limit: usize, since: Option<f64>) -> Vec<Json> {
+    match (history_root(), local_user_id(ctx), current_place(ctx)) {
+        (Some(root), Some(user), Some(place)) => read_history(&root, user, Some(place), since, limit.min(HISTORY_KEEP)),
+        _ => chat_log(lua, ctx, LOG_LIMIT)
+            .into_iter()
+            .filter(|e| since.is_none_or(|since| e["time"].as_f64().is_some_and(|t| t >= since)))
+            .collect::<Vec<_>>()
+            .split_off_last(limit),
+    }
 }
 
 /// The recent chat this client saw, oldest first (at most `limit`).
@@ -1069,7 +1086,7 @@ fn show_command_help(lua: &Lua, ctx: &WorldRef, service: &str) -> mlua::Result<(
 
 // Switching the input bar never creates a private channel, grants membership,
 // or resends the command's arguments as an ordinary chat message.
-fn choose_default_channel(ctx: &WorldRef, service: &str, whisper: Option<&str>) -> Option<String> {
+pub(super) fn choose_default_channel(ctx: &WorldRef, service: &str, whisper: Option<&str>) -> Option<String> {
     let me = local_user_id(ctx)?;
     let channels = ctx.borrow().first_child_named(service, "TextChannels")?;
     let (channel, recipient) = if let Some(query) = whisper {
@@ -1245,6 +1262,28 @@ pub fn send(lua: &Lua, ctx: &WorldRef, channel: &str, args: MultiValue) -> mlua:
     let mut args = args.into_iter();
     let text = string_arg(lua, args.next(), 1, "SendAsync", true)?;
     let metadata = string_arg(lua, args.next(), 2, "SendAsync", false)?;
+    Ok(send_text(lua, ctx, channel, text, metadata, false)?.instance)
+}
+
+/// What one send did: its message, its status before the server answers
+/// (Sending, or the local refusal), and whether it went to the server.
+pub(super) struct Sent {
+    pub instance: Value,
+    pub status: i64,
+    pub message_id: String,
+    /// A chat command the client handled itself (nothing was sent).
+    pub local_command: bool,
+}
+
+/// The send path of TextChannel:SendAsync and of the chat bar (the real
+/// client's SendInternalAsync, which the ExperienceChat CoreScript calls when
+/// the person presses Enter: both run the same engine code, 0.751
+/// `sub_1038B4A94`). `verified` is the V4 signal's flag the real client sets
+/// when the message's text was typed into a TextBox by the person (0.751
+/// `sub_1038CA8A4` marks the TextChatMessage; `sub_1038C9AB4` sends it and
+/// logs it as is_text_message_verified): true for text a person typed into
+/// Rove's chat box, false for scripts.
+pub(super) fn send_text(lua: &Lua, ctx: &WorldRef, channel: &str, text: String, metadata: String, verified: bool) -> mlua::Result<Sent> {
     if !descends_from_service(ctx, channel) {
         return Err(error("SendAsync error: TextChannel not a descendant of TextChatService"));
     }
@@ -1283,11 +1322,11 @@ pub fn send(lua: &Lua, ctx: &WorldRef, channel: &str, args: MultiValue) -> mlua:
     let instance = world::create_internal_node(lua, ctx, "TextChatMessage", None, message.properties())?;
     if status != STATUS_SENDING {
         record(lua, ctx, "refused", &message);
-        return Ok(instance);
+        return Ok(Sent { instance, status, message_id: message.message_id, local_command: false });
     }
     let route = trigger_commands(lua, ctx, &service, source.as_deref().unwrap_or_default(), &text)?;
     match route {
-        CommandRoute::Local => return Ok(instance),
+        CommandRoute::Local => return Ok(Sent { instance, status, message_id: message.message_id, local_command: true }),
         CommandRoute::Server => {} // The server also needs the command, through normal chat transport.
         CommandRoute::Chat => {
             run_incoming_callbacks(lua, ctx, Some(channel), &instance)?;
@@ -1301,7 +1340,7 @@ pub fn send(lua: &Lua, ctx: &WorldRef, channel: &str, args: MultiValue) -> mlua:
         Value::String(lua.create_string(&message.message_id)?),
         world::instance(lua, ctx, source.as_deref().unwrap_or_default())?,
         world::instance(lua, ctx, channel)?,
-        Value::Boolean(false), // verified: only the chat bar's own typing is
+        Value::Boolean(verified), // the person typed it (see `send_text`)
         Value::Boolean(escaped),
         Value::String(lua.create_string("")?), // presetId
         Value::String(lua.create_string("")?), // presetChatVersion
@@ -1320,7 +1359,7 @@ pub fn send(lua: &Lua, ctx: &WorldRef, channel: &str, args: MultiValue) -> mlua:
     if route == CommandRoute::Chat {
         record(lua, ctx, "sent", &message);
     }
-    Ok(instance)
+    Ok(Sent { instance, status, message_id: message.message_id, local_command: false })
 }
 
 /// TextChannel:DisplaySystemMessage(systemMessage, metadata): a message only

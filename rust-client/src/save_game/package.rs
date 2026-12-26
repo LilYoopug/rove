@@ -498,7 +498,7 @@ impl AssetCache {
 
 /// The CDN fetchers' agent: no cookie, and the real client's User-Agent.
 fn cdn_agent(user_agent: &str) -> ureq::Agent {
-    ureq::AgentBuilder::new().timeout(Duration::from_secs(60)).redirects(0).user_agent(user_agent).build()
+    crate::egress::agent_builder().timeout(Duration::from_secs(60)).redirects(0).user_agent(user_agent).build()
 }
 
 fn cdn_get(cdn: &ureq::Agent, url: &str) -> ureq::Request {

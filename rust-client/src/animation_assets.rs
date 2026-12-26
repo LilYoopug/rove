@@ -298,7 +298,7 @@ impl AnimationAssetBackend {
                 .filter(|p| p.is_dir()),
             account,
             delivery: Mutex::new(()),
-            cdn: ureq::AgentBuilder::new()
+            cdn: crate::egress::agent_builder()
                 .timeout(Duration::from_secs(12))
                 .redirects(0)
                 .build(),

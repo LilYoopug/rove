@@ -99,7 +99,7 @@ struct Https(ureq::Agent);
 /// The lookups' agent. The User-Agent goes on each request instead (see
 /// `fetch_once`), so it keeps the live version over a long session.
 fn agent() -> ureq::Agent {
-    ureq::AgentBuilder::new()
+    crate::egress::agent_builder()
         .timeout(Duration::from_secs(10))
         .redirects(0)
         .build()
