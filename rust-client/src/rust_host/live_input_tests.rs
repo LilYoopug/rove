@@ -386,3 +386,39 @@ fn the_cursor_hovers_a_click_detector_before_it_clicks_it() {
     rig.settle(150);
     assert_eq!(order(&mut rig), "MouseHoverEnter|MouseClick");
 }
+
+#[test]
+fn a_key_reaches_the_games_input_handlers_before_the_controls_move_the_character() {
+    // A real client processes input at the start of its frame and resumes
+    // what it fired there, before the render step and the simulation: a
+    // game's InputBegan handler sees the key before a PlayerModule that reads
+    // it in PreSimulation (as server-authority places' does with its
+    // InputActions) changes Humanoid.MoveDirection and Jump.
+    let mut rig = Rig::new();
+    rig.lua(r#"
+        _G.order = {}
+        local uis = game:GetService("UserInputService")
+        local run = game:GetService("RunService")
+        local hum = game:GetService("Players").LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+        local moving = false
+        uis.InputBegan:Connect(function(i) if i.KeyCode == Enum.KeyCode.W then table.insert(_G.order, "InputBegan W") end end)
+        uis.InputEnded:Connect(function(i) if i.KeyCode == Enum.KeyCode.W then table.insert(_G.order, "InputEnded W") end end)
+        run.PreSimulation:Connect(function()
+            local held = uis:IsKeyDown(Enum.KeyCode.W)
+            if held ~= moving then
+                moving = held
+                hum:Move(held and Vector3.new(0, 0, -1) or Vector3.zero, false)
+            end
+        end)
+        hum:GetPropertyChangedSignal("MoveDirection"):Connect(function()
+            table.insert(_G.order, "MoveDirection " .. tostring(hum.MoveDirection))
+        end)
+    "#);
+    let driver = "page_driver_keys_0123456789abcdefghij";
+    let lease = rig.ask("input.attach", json!({"client": driver})).unwrap()["lease"].as_str().unwrap().to_owned();
+    rig.ask("input.move", json!({"client": driver, "lease": lease, "sequence": 1, "direction": [0, -1]})).unwrap();
+    rig.settle(100);
+    rig.ask("input.move", json!({"client": driver, "lease": lease, "sequence": 2, "direction": null})).unwrap();
+    rig.settle(100);
+    assert_eq!(order(&mut rig), "InputBegan W|MoveDirection 0, 0, -1|InputEnded W|MoveDirection 0, 0, 0");
+}
