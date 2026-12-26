@@ -830,4 +830,23 @@ mod tests {
             crate::channels::parse_control_open(&messages[0]).unwrap();
         assert_eq!((application, channel, wire_id), (4, 6, 7));
     }
+
+    #[test]
+    fn a_peer_reset_keeps_its_code_and_a_lost_connection_is_not_a_stream_error() {
+        // Jailbreak's server reset 4:1 with (256 << 32) | 260 when it could
+        // not read an owned-part record (DisconnectReceivePacketError).
+        let code = (256u64 << 32) | 260;
+        assert_eq!(
+            read_error(quinn::ReadError::Reset(VarInt::from_u64(code).unwrap())),
+            MultiplexError::StreamReset(code)
+        );
+        assert_eq!(
+            read_error(quinn::ReadError::ConnectionLost(ConnectionError::TimedOut)),
+            MultiplexError::Connection("connection lost")
+        );
+        assert_eq!(
+            read_error(quinn::ReadError::ClosedStream),
+            MultiplexError::Stream("reliable stream read failed")
+        );
+    }
 }

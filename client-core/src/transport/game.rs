@@ -326,3 +326,23 @@ fn raw_read_error(error: rbx_transport::quic_mux::MultiplexError) -> TransportEr
         _ => TransportError::StreamFailure,
     }
 }
+
+#[cfg(all(test, feature = "rbx-rtcio"))]
+mod raw_read_error_tests {
+    use super::*;
+    use rbx_transport::quic_mux::MultiplexError;
+
+    #[test]
+    fn raw_reads_report_the_peer_reset_code_like_webtransport() {
+        // What the receive failure shows when a server resets a channel
+        // (Jailbreak, an unreadable owned-part record: (256 << 32) | 260).
+        let code = (256u64 << 32) | 260;
+        assert_eq!(raw_read_error(MultiplexError::StreamReset(code)), TransportError::StreamReset { code });
+        assert_eq!(raw_read_error(MultiplexError::Connection("connection lost")), TransportError::StreamNotConnected);
+        assert_eq!(
+            raw_read_error(MultiplexError::Channel(rbx_transport::channels::ChannelError("frame too large"))),
+            TransportError::Routing(crate::channels::ChannelError("frame too large"))
+        );
+        assert_eq!(raw_read_error(MultiplexError::Stream("reliable stream read failed")), TransportError::StreamFailure);
+    }
+}
