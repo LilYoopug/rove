@@ -2767,12 +2767,27 @@ fn text_in_room(
     let bounds = run_bounds(minimum, maximum);
     let laid_out = if bounds.is_some() { size * zoom } else { plain };
     let mut bounds = text_measure_at_size(ctx, id, width, Some(laid_out), max_height, false, bounds)?;
-    // An empty label or button still holds one line: TextBounds 0, 14 at
-    // TextSize 14 (read on a real 0.751 client, 23 Dec 2026).
+    // An empty label or button still holds one line of its font, whatever
+    // its LineHeight: TextBounds 0, 14 at TextSize 14 in SourceSans, and in
+    // Legacy (the default face, whose lines are half as tall again) 0, 12 at
+    // 8 and 0, 21 at 14, with LineHeight 1 or 2 (real 0.751 client, 23 and 26
+    // Dec 2026, probe abs4 Q01).
     if empty {
-        bounds[1] = (plain * spacing()).ceil();
+        bounds[1] = font_line_height(ctx, id, plain).unwrap_or(plain).ceil();
     }
     Ok(bounds)
+}
+
+/// How tall one line of `id`'s font is at `size` screen pixels.
+fn font_line_height(ctx: &WorldRef, id: &str, size: f64) -> Option<f64> {
+    let font = prop(ctx, id, "FontFace", Json::Null).get("$font").map(measure_font)?;
+    if !(size.is_finite() && size > 0.) {
+        return None;
+    }
+    let request = json!({"request_id":1,"kind":"bounds","text":"x","font":font,"size":size,"width":0.,
+        "layout_scale":1.,"line_height":1.});
+    let raw = serde_json::to_vec(&request).ok()?;
+    crate::engine_text_measure::measure(&raw).ok().map(|bounds| bounds[1]).filter(|h| h.is_finite() && *h > 0.)
 }
 
 fn text_bounds(lua: &mlua::Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Option<mlua::Value>> {

@@ -2659,12 +2659,13 @@ fn off_screen_gui_is_measured_like_the_real_client() {
         -- (GetTextSize reads 136x21 for "Hello World 123" at 14 on a real
         -- 0.751 client, 23 Dec 2026).
         assert(label.TextBounds.X > 0 and label.TextBounds.Y == 21, tostring(label.TextBounds))
-        -- An empty button still has one line: 0, TextSize (real: V2(0,14)).
+        -- An empty button still has one line of its font: 0, 21 at 14 in
+        -- Legacy (real 0.751 client, 26 Dec 2026, probe abs4 Q01).
         local button = Instance.new("TextButton", panel)
         button.Size = UDim2.fromScale(1, 1)
         button.TextSize = 14
         button.Text = ""
-        assert(button.TextBounds == Vector2.new(0, 14), tostring(button.TextBounds))
+        assert(button.TextBounds == Vector2.new(0, 21), tostring(button.TextBounds))
         local box = Instance.new("TextBox", panel)
         box.Size = UDim2.fromScale(1, 1)
         box.TextSize = 14
