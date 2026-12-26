@@ -13,13 +13,13 @@ pub fn line(source: &str, theme: Theme) -> Line<'static> {
         if tail.starts_with("--") {
             spans.push(Span::styled(
                 tail.to_owned(),
-                Style::default().fg(theme.muted),
+                Style::default().fg(theme.faint).add_modifier(Modifier::ITALIC),
             ));
             break;
         }
         let c = tail.chars().next().unwrap();
         let mut size = c.len_utf8();
-        let mut style = Style::default().fg(theme.text);
+        let mut style = Style::default().fg(theme.body);
         if matches!(c, '\'' | '"' | '`') {
             let mut escape = false;
             for next in tail[c.len_utf8()..].chars() {
@@ -70,9 +70,9 @@ pub fn line(source: &str, theme: Theme) -> Line<'static> {
                     | "break"
                     | "continue"
             ) {
-                style = style.fg(theme.accent).add_modifier(Modifier::BOLD);
+                style = style.fg(theme.accent_text);
             } else if tail[size..].starts_with('(') {
-                style = style.fg(theme.blue);
+                style = style.fg(theme.text);
             }
         } else if matches!(
             c,

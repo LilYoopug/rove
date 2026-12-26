@@ -200,6 +200,7 @@ fn run() -> Result<(), String> {
     let _guard = ui::TerminalGuard;
     let config = images::Config::detect(image_mode);
     let mut app = app::App::new(options, target);
+    app.theme = theme::initial();
     app.images = std::cell::RefCell::new(images::Images::new(config));
     let result = app.run(&mut terminal).map_err(|e| e.to_string());
     app.images.borrow().cleanup();

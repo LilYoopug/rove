@@ -1,6 +1,8 @@
-//! Area history in terminal pixels. Samples stay optional: missing is not zero.
-use crate::theme::Theme;
-use ratatui::{buffer::Buffer, layout::Rect, style::Color, widgets::Widget};
+//! Strip charts. A stacked area of eighth blocks for any terminal, and the
+//! same picture in pixels for terminals that show images. Samples stay
+//! optional: missing is not zero.
+use crate::theme::{mix, Theme};
+use ratatui::{buffer::Buffer, layout::Rect, widgets::Widget};
 
 pub struct Chart {
     pub primary: Vec<(f64, f64)>,
@@ -8,54 +10,64 @@ pub struct Chart {
     pub start: f64,
     pub end: f64,
     pub upper: f64,
-    pub color: Color,
+    pub guide: Option<f64>,
 }
 impl Chart {
     pub fn raster(&self, size: (u32, u32), theme: Theme) -> image::DynamicImage {
-        use crate::images::{mix, rgba};
+        use crate::images::{mix as blend, rgba};
         let (w, h) = size;
         let bg = rgba(theme.bg);
         let mut image = image::RgbaImage::from_pixel(w, h, bg);
-        for y in 0..h {
-            for x in 0..w {
-                if (y == h / 4 || y == h / 2 || y == h * 3 / 4 || y == h - 1) && x % 8 < 3 {
-                    image.put_pixel(x, y, mix(bg, rgba(theme.edge), 0.65));
+        let top = |value: f64| (1. - (value / self.upper.max(1.)).clamp(0., 1.)) * h.saturating_sub(1) as f64;
+        for y in [0, h / 2] {
+            for x in (0..w).filter(|x| x % 6 < 2) {
+                image.put_pixel(x, y, rgba(theme.line));
+            }
+        }
+        let secondary = columns(&self.secondary, self.start, self.end, w as usize);
+        let primary = columns(&self.primary, self.start, self.end, w as usize);
+        for x in 0..w as usize {
+            if let Some(value) = secondary[x] {
+                let edge = top(value);
+                for y in 0..h {
+                    if (y as f64 - edge).abs() < 1.2 {
+                        let pixel = image.get_pixel_mut(x as u32, y);
+                        *pixel = blend(*pixel, rgba(theme.muted), 0.85);
+                    }
+                }
+            }
+            if let Some(value) = primary[x] {
+                let edge = top(value);
+                for y in 0..h {
+                    let pixel = image.get_pixel_mut(x as u32, y);
+                    let depth = y as f64 - edge;
+                    if depth >= 0. {
+                        let level = 1. - y as f64 / h.max(1) as f64;
+                        let fill = rgba(mix(theme.accent_dim, theme.accent, 0.2 + 0.8 * level));
+                        *pixel = blend(*pixel, fill, 0.9);
+                    }
+                    if depth.abs() < 1.6 {
+                        *pixel = blend(*pixel, rgba(theme.accent_text), 0.95);
+                    }
                 }
             }
         }
-        for (data, color, opacity) in [
-            (&self.secondary, theme.secondary, 0.20),
-            (&self.primary, self.color, 0.48),
-        ] {
-            let samples = columns(data, self.start, self.end, w as usize);
-            for (x, value) in samples.into_iter().enumerate() {
-                let Some(value) = value else { continue };
-                let top = (1. - (value / self.upper.max(1.)).clamp(0., 1.))
-                    * (h.saturating_sub(1)) as f64;
-                for y in 0..h {
-                    let distance = (y as f64 - top).abs();
-                    let pixel = image.get_pixel_mut(x as u32, y);
-                    if y as f64 >= top {
-                        let fade = 1. - (y as f64 - top) / (h as f64 - top).max(1.);
-                        *pixel = mix(*pixel, rgba(color), 0.05 + opacity * fade);
-                    }
-                    if distance < 5. {
-                        *pixel = mix(*pixel, rgba(color), 0.35 * (-distance / 1.8).exp());
-                    }
-                    if distance < 0.85 {
-                        *pixel = mix(*pixel, rgba(color), 0.95);
-                    }
-                }
+        if let Some(guide) = self.guide.filter(|g| *g > 0. && *g <= self.upper) {
+            let y = top(guide).round() as u32;
+            for x in (0..w).filter(|x| x % 10 < 6) {
+                image.put_pixel(x, y.min(h.saturating_sub(1)), rgba(theme.amber));
             }
         }
         image::DynamicImage::ImageRgba8(image)
     }
 }
 
+/// A round top for a chart a little above `value`, in steps fine enough
+/// that the data fills most of the height.
 pub fn ceiling(value: f64) -> f64 {
     let value = value.max(1.0) * 1.15;
     let power = 10f64.powf(value.log10().floor());
-    [1., 2., 5., 10.]
+    [1., 1.2, 1.5, 2., 2.5, 3., 4., 5., 6., 8., 10.]
         .into_iter()
         .map(|v| v * power)
         .find(|v| *v >= value)
@@ -95,75 +107,91 @@ pub fn columns(points: &[(f64, f64)], start: f64, end: f64, width: usize) -> Vec
     }
     result
 }
-fn blend(a: Color, b: Color, amount: f64) -> Color {
-    match (a, b) {
-        (Color::Rgb(ar, ag, ab), Color::Rgb(br, bg, bb)) => {
-            let mix = |x: u8, y: u8| (x as f64 + (y as f64 - x as f64) * amount) as u8;
-            Color::Rgb(mix(ar, br), mix(ag, bg), mix(ab, bb))
-        }
-        _ => b,
-    }
+/// The row (from the top) of a `height`-row chart that holds `value`.
+pub fn row_of(value: f64, upper: f64, height: u16) -> u16 {
+    let h = height.max(1) as f64;
+    let filled = ((value / upper.max(f64::EPSILON)).clamp(0., 1.) * h).floor() as u16;
+    height.saturating_sub(1).saturating_sub(filled.min(height.saturating_sub(1)))
 }
+const LOWER: [char; 9] = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+
+/// The cell chart. The primary series is a violet area whose colour rises
+/// with the level; the secondary series (a total that includes it) is a
+/// fine dotted line above it. A guide value (the RAM budget) is a dashed
+/// amber rule when it is in range.
 pub struct History<'a> {
     pub primary: &'a [(f64, f64)],
     pub secondary: &'a [(f64, f64)],
     pub start: f64,
     pub end: f64,
     pub upper: f64,
-    pub primary_color: Color,
+    pub guide: Option<f64>,
     pub theme: Theme,
+    /// Gradients and blends; off where the terminal shows few colours.
+    pub smooth: bool,
+}
+/// Braille dots of a line through `points`, two columns and four rows per cell.
+fn dots(points: &[(f64, f64)], start: f64, end: f64, upper: f64, w: usize, h: usize) -> Vec<u8> {
+    const BIT: [[u8; 2]; 4] = [[0, 3], [1, 4], [2, 5], [6, 7]];
+    let mut cells = vec![0u8; w * h];
+    let rows = h * 4;
+    let mut previous: Option<usize> = None;
+    for (sx, value) in columns(points, start, end, w * 2).into_iter().enumerate() {
+        let Some(value) = value else {
+            previous = None;
+            continue;
+        };
+        let row = ((1. - (value / upper.max(f64::EPSILON)).clamp(0., 1.)) * (rows - 1) as f64).round() as usize;
+        let (low, high) = previous.map_or((row, row), |p| (p.min(row), p.max(row)));
+        for r in low..=high {
+            cells[r / 4 * w + sx / 2] |= 1 << BIT[r % 4][sx % 2];
+        }
+        previous = Some(row);
+    }
+    cells
 }
 impl Widget for History<'_> {
     fn render(self, area: Rect, buf: &mut Buffer) {
         if area.width == 0 || area.height == 0 {
             return;
         }
-        let w = area.width as usize;
-        let h = area.height as usize;
-        let raster = |points| {
-            let mut mask = vec![0u8; w * h];
-            let mut edge = vec![false; w * h];
-            for (x, value) in columns(points, self.start, self.end, w * 2)
-                .into_iter()
-                .enumerate()
-            {
-                let Some(value) = value else {
+        let t = self.theme;
+        let (w, h) = (area.width as usize, area.height as usize);
+        let primary = columns(self.primary, self.start, self.end, w);
+        let total = dots(self.secondary, self.start, self.end, self.upper.max(1.), w, h);
+        let eighths = |v: f64| ((v / self.upper.max(1.)).clamp(0., 1.) * (h * 8) as f64).round() as usize;
+        let smooth = self.smooth;
+        let grid = [0, row_of(self.upper / 2., self.upper, area.height)];
+        let guide = self
+            .guide
+            .filter(|g| *g > 0. && *g < self.upper)
+            .map(|g| row_of(g, self.upper, area.height));
+        for x in 0..w {
+            let a = primary[x].map(eighths);
+            for y in 0..h {
+                let below = (h - 1 - y) * 8;
+                let fa = a.map_or(0, |v| v.saturating_sub(below).min(8));
+                let level = 1. - y as f64 / h as f64;
+                let fill = if smooth {
+                    mix(t.accent_dim, t.accent, 0.3 + 0.7 * level)
+                } else {
+                    t.accent
+                };
+                let Some(cell) = buf.cell_mut((area.x + x as u16, area.y + y as u16)) else {
                     continue;
                 };
-                let top = ((1. - (value / self.upper.max(1.)).clamp(0., 1.)) * (h * 4 - 1) as f64)
-                    .round() as usize;
-                for y in top..h * 4 {
-                    let bit = [[0, 3], [1, 4], [2, 5], [6, 7]][y % 4][x % 2];
-                    mask[y / 4 * w + x / 2] |= 1 << bit;
-                }
-                edge[top / 4 * w + x / 2] = true;
-            }
-            (mask, edge)
-        };
-        let (a, ae) = raster(self.primary);
-        let (b, be) = raster(self.secondary);
-        for y in 0..h {
-            for x in 0..w {
-                let i = y * w + x;
-                let cell = &mut buf[(area.x + x as u16, area.y + y as u16)];
-                cell.set_bg(self.theme.bg);
-                let bits = a[i] | b[i];
-                if bits != 0 {
-                    let tint = if a[i] != 0 {
-                        self.primary_color
-                    } else {
-                        self.theme.secondary
-                    };
-                    let strength = if ae[i] || be[i] {
-                        0.95
-                    } else {
-                        0.24 + 0.40 * (1. - y as f64 / h as f64)
-                    };
-                    cell.set_char(char::from_u32(0x2800 + bits as u32).unwrap())
-                        .set_fg(blend(self.theme.bg, tint, strength));
+                cell.set_bg(t.bg);
+                let line = total[y * w + x];
+                if fa > 0 {
+                    cell.set_char(LOWER[fa]).set_fg(fill);
+                } else if line != 0 {
+                    cell.set_char(char::from_u32(0x2800 + line as u32).unwrap_or(' ')).set_fg(t.muted);
+                } else if guide == Some(y as u16) {
+                    cell.set_char('╌').set_fg(t.amber);
+                } else if grid.contains(&(y as u16)) {
+                    cell.set_char('┈').set_fg(t.line);
                 } else {
-                    cell.set_char(if y == h / 2 || y == h - 1 { '┄' } else { ' ' })
-                        .set_fg(self.theme.edge);
+                    cell.set_char(' ');
                 }
             }
         }
@@ -186,5 +214,38 @@ mod tests {
         assert_eq!(columns(&[(0., f64::NAN)], 0., 1., 2), vec![None, None]);
         assert_eq!(ceiling(42.), 50.);
         assert!(ceiling(128.) > 128.);
+        assert_eq!(ceiling(210.), 250.);
+        assert_eq!(ceiling(17.), 20.);
+    }
+    #[test]
+    fn the_area_holds_the_client_and_a_dotted_line_the_total() {
+        let primary = [(0., 40.), (1., 40.), (2., 40.)];
+        let secondary = [(0., 60.), (1., 60.), (2., 60.)];
+        let area = Rect::new(0, 0, 3, 4);
+        let mut buf = Buffer::empty(area);
+        History {
+            primary: &primary,
+            secondary: &secondary,
+            start: 0.,
+            end: 2.,
+            upper: 80.,
+            guide: Some(70.),
+            theme: crate::theme::THEMES[0],
+            smooth: true,
+        }
+        .render(area, &mut buf);
+        let column: Vec<String> = (0..4).map(|y| buf[(1, y)].symbol().to_owned()).collect();
+        // 40 of 80 fills two rows; the total, 60, is a braille line in the row above.
+        assert_eq!(column[2], "█");
+        assert_eq!(column[3], "█");
+        assert!(column[1].chars().all(|c| ('\u{2801}'..='\u{28ff}').contains(&c)), "{column:?}");
+        assert_eq!(column[0], "╌");
+        assert_eq!(row_of(80., 80., 4), 0);
+        assert_eq!(row_of(0., 80., 4), 3);
+        let empty = [(0., 1.)];
+        let mut buf = Buffer::empty(area);
+        History { primary: &empty, secondary: &[], start: 5., end: 9., upper: 10., guide: None, theme: crate::theme::THEMES[0], smooth: false }
+            .render(area, &mut buf);
+        assert!(buf.content.iter().all(|c| matches!(c.symbol(), " " | "┈")));
     }
 }

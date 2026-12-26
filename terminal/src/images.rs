@@ -130,7 +130,6 @@ fn known_protocol(program: &str, term: &str, legacy: &str, windows: bool, metric
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum Slot {
-    Brand,
     Welcome,
     Hero,
     Thumb0,
@@ -374,12 +373,12 @@ fn encode(job: &Job) -> Result<EncodedImage, String> {
     };
     if !mode.pixels() {
         let (source, fill, background) = match &job.source {
-            Source::Picture(image) => (image.as_ref(), job.slot != Slot::GameIcon, rgba(job.theme.panel)),
+            Source::Picture(image) => (image.as_ref(), job.slot != Slot::GameIcon, rgba(job.theme.bg)),
             Source::Mark => (mark(job.theme), false, rgba(job.theme.bg)),
             // Chart fallback is normally rendered by the graph widget itself.
             Source::Chart(chart) => {
                 let raster = chart.raster((u32::from(area.width).max(1), u32::from(area.height).max(1)*2), job.theme);
-                return image_cells::Cells::new(&raster, area, job.config.cell, true, rgba(job.theme.panel)).map(EncodedImage::Cells);
+                return image_cells::Cells::new(&raster, area, job.config.cell, true, rgba(job.theme.bg)).map(EncodedImage::Cells);
             }
         };
         return image_cells::Cells::new(source, area, job.config.cell, fill, background).map(EncodedImage::Cells);
@@ -397,7 +396,7 @@ fn encode(job: &Job) -> Result<EncodedImage, String> {
         // Square game marks should stay whole; landscape cover art fills its
         // gallery frame edge to edge and gets a restrained center crop.
         Source::Picture(image) if job.slot == Slot::GameIcon => {
-            fit(image, size, rgba(job.theme.panel))
+            fit(image, size, rgba(job.theme.bg))
         }
         Source::Picture(image) => cover(image, size),
         Source::Mark => fit(mark(job.theme), size, rgba(job.theme.bg)),
@@ -457,8 +456,8 @@ mod tests {
     fn game_icons_keep_their_full_square_artwork() {
         let source =
             DynamicImage::ImageRgba8(RgbaImage::from_pixel(8, 8, Rgba([230, 90, 140, 255])));
-        let image = fit(&source, (16, 8), rgba(crate::theme::THEMES[0].panel)).to_rgba8();
-        assert_eq!(*image.get_pixel(0, 0), rgba(crate::theme::THEMES[0].panel));
+        let image = fit(&source, (16, 8), rgba(crate::theme::THEMES[0].bg)).to_rgba8();
+        assert_eq!(*image.get_pixel(0, 0), rgba(crate::theme::THEMES[0].bg));
         assert_eq!(*image.get_pixel(4, 0), Rgba([230, 90, 140, 255]));
     }
     #[test]
@@ -493,7 +492,7 @@ mod tests {
         for mode in [Mode::Blocks, Mode::Kitty, Mode::Iterm2, Mode::Sixel] {
             let area = Rect::new(0, 0, 12, 6);
             let job = Job {
-                slot: Slot::Brand,
+                slot: Slot::Welcome,
                 key: Key::new(0, 0, 0, area),
                 source: Source::Mark,
                 theme: crate::theme::THEMES[0],

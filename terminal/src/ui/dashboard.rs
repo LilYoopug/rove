@@ -1,500 +1,676 @@
-//! Main dashboard composition: metrics, workspace rail and welcome view.
+//! The workspace: top bar, session rail, meter bridge, welcome, session card
+//! and the traffic table.
 use super::*;
+use serde_json::Value;
 
+pub(super) fn is_welcome(app: &App) -> bool {
+    phase(app) == "idle" && app.samples.is_empty()
+}
+fn clock(app: &App) -> Option<f64> {
+    app.telemetry["connected_seconds"]
+        .as_f64()
+        .or_else(|| app.telemetry["elapsed_seconds"].as_f64())
+}
+fn count(value: &Value) -> String {
+    value.as_u64().map(kit::grouped).unwrap_or_else(|| display(value))
+}
+
+/// The top bar: wordmark, what is running, its state and clock, the theme.
 pub(super) fn header(frame: &mut Frame, app: &App, r: Rect, t: Theme) {
-    let c = Layout::horizontal([
-        Constraint::Length(25),
-        Constraint::Min(18),
-        Constraint::Length(24),
-    ])
-    .split(r);
-    let mark = Rect::new(c[0].x, c[0].y, 6, r.height.min(3));
-    if !workspace_visible(app) || !draw_mark(frame, app, Slot::Brand, mark, t) {
-        frame.render_widget(Paragraph::new(bold(" ◇ ", t.accent)), mark);
+    let theme = theme_rect(app, r);
+    let mut right = status_spans(app, t);
+    right.push(span("   ", t.faint));
+    right.push(match clock(app) {
+        Some(n) => span(duration(n), t.text),
+        None => span("--:--:--", t.faint),
+    });
+    let right_line = Line::from(right);
+    let right_w = right_line.width() as u16 + 3;
+    let theme_w = theme.map_or(0, |r| r.width);
+    put_right(
+        frame,
+        Rect::new(r.x, r.y, r.width.saturating_sub(theme_w), 1),
+        right_line,
+    );
+    if let Some(theme) = theme {
+        put_right(frame, theme, Line::from(vec![span("theme ", t.faint), span(THEMES[app.theme].name, t.muted)]));
     }
-    frame.render_widget(
-        Paragraph::new(vec![
-            Line::from(bold("r o v e", t.text)),
-            Line::from(span("SESSION WORKSPACE", t.muted)),
-        ]),
-        Rect::new(c[0].x + 7, c[0].y, 18, r.height),
-    );
-    let name = app
-        .target
-        .as_ref()
-        .map(Target::name)
-        .unwrap_or("make yourself at home.");
-    frame.render_widget(
-        Paragraph::new(vec![
-            Line::from(bold(name, t.text)),
-            Line::from(span(
-                format!(
-                    "{}   /   {}",
-                    if matches!(app.target, Some(Target::Sandbox)) {
-                        "local sandbox"
-                    } else {
-                        "workspace"
-                    },
-                    app.view.label()
-                ),
-                t.muted,
-            )),
-        ]),
-        c[1],
-    );
-    frame.render_widget(
-        Paragraph::new(vec![
-            Line::from(Span::styled(
-                format!(" {} ", phase_label(app)),
-                style(phase_color(app, t)).bg(t.raised),
-            )),
-            Line::from(span(format!("{}  ·  ctrl+t", t.name), t.muted)),
-        ])
-        .alignment(Alignment::Right),
-        c[2],
-    );
-    if r.height >= 4 {
-        frame.render_widget(
-            Block::default()
-                .borders(Borders::BOTTOM)
-                .border_style(style(t.edge)),
-            r,
-        );
+    let mut left = vec![bold("rove", t.accent_text), span("  /  ", t.faint)];
+    let room = r.width.saturating_sub(right_w + theme_w + 12) as usize;
+    match &app.target {
+        Some(target) => {
+            let shown = kit::name(target.name());
+            left.push(span(kit::fit(&shown, room), t.text));
+            if let Some(id) = target.place_id().filter(|id| target.name() != format!("place {id}")) {
+                if room > shown.chars().count() + 12 {
+                    left.push(span(format!("  {id}"), t.faint));
+                }
+            } else if matches!(target, Target::Sandbox) && room > 40 {
+                left.push(span("  offline · fixture world", t.faint));
+            }
+        }
+        None => left.push(span("no session", t.faint)),
     }
+    put(frame, r, Line::from(left));
+}
+pub(super) fn theme_rect(app: &App, header: Rect) -> Option<Rect> {
+    (header.width >= 100).then(|| {
+        let w = 6 + THEMES[app.theme].name.len() as u16 + 3;
+        Rect::new(header.right().saturating_sub(w), header.y, w, 1)
+    })
 }
 
-pub(super) fn sidebar_rows(r: Rect) -> Vec<(Rect, Action)> {
-    let inside = inset(r, 1, 1);
-    [
-        (1, Action::Search),
-        (5, Action::View(View::Overview)),
-        (6, Action::View(View::Console)),
-        (7, Action::View(View::Network)),
-        (11, Action::Load),
-        (12, Action::Export),
-        (13, Action::Sandbox),
-    ]
-    .into_iter()
-    .filter_map(|(offset, action)| {
-        (offset < inside.height).then_some((
-            Rect::new(inside.x, inside.y + offset, inside.width, 1),
-            action,
-        ))
-    })
-    .collect()
+const NAV: [(u16, Action, &str, &str); 7] = [
+    (1, Action::Search, "f2", "find a game"),
+    (2, Action::View(View::Overview), "alt+1", "overview"),
+    (3, Action::View(View::Console), "alt+2", "console"),
+    (4, Action::View(View::Network), "alt+3", "network"),
+    (7, Action::Load, ":run", "open script"),
+    (8, Action::Export, ":save", "export samples"),
+    (9, Action::Sandbox, ":sandbox", "local sandbox"),
+];
+pub(super) fn sidebar_rows(side: Rect) -> Vec<(Rect, Action)> {
+    NAV.iter()
+        .filter(|(offset, ..)| *offset < side.height)
+        .map(|(offset, action, ..)| (Rect::new(side.x, side.y + offset, side.width, 1), *action))
+        .collect()
 }
-pub(super) fn sidebar(frame: &mut Frame, app: &App, r: Rect, t: Theme) {
-    frame.render_widget(Block::default().style(style(t.text).bg(t.panel)), r);
-    let inside = inset(r, 2, 1);
-    for ((row, action), label) in sidebar_rows(r).into_iter().zip([
-        "  + find a game     f2",
-        "  1 overview",
-        "  2 console",
-        "  3 network",
-        "  ↗ open script",
-        "  ↓ export samples",
-        "  ◇ local sandbox",
-    ]) {
-        let active = matches!(action,Action::View(v) if v==app.view);
-        let text = if active {
-            label.replacen("  ", "▎ ", 1)
-        } else {
-            label.to_owned()
-        };
-        let style = if active {
-            style(view_color(app.view, t))
-                .bg(t.raised)
-                .add_modifier(Modifier::BOLD)
-        } else if action == Action::Search {
-            style(t.secondary).bg(t.raised)
-        } else {
-            style(t.muted)
-        };
-        frame.render_widget(Paragraph::new(text).style(style), row);
+fn spec(frame: &mut Frame, r: Rect, key: &str, value: Vec<Span<'static>>, t: Theme) {
+    put(frame, r, Line::from(span(key.to_owned(), t.muted)));
+    put_right(frame, r, Line::from(value));
+}
+pub(super) fn sidebar(frame: &mut Frame, app: &App, side: Rect, cell: Rect, t: Theme) {
+    kit::title(frame, cell.x + 1, cell.y, cell.width.saturating_sub(4), vec![bold("SESSION", t.text)]);
+    for (offset, label) in [(0, "NAVIGATE"), (6, "TOOLS")] {
+        put(frame, row(side, offset), Line::from(span(label, t.faint)));
     }
-    for (offset, label) in [(3, "YOUR SPACE"), (9, "TOOLS"), (16, "SESSION")] {
-        if offset < inside.height {
-            frame.render_widget(
-                Paragraph::new(bold(label, t.muted)),
-                Rect::new(inside.x, inside.y + offset, inside.width, 1),
-            );
+    for (offset, action, key, label) in NAV {
+        let r = row(side, offset);
+        if r.height == 0 {
+            continue;
         }
+        let active = matches!(action, Action::View(v) if v == app.view);
+        if active {
+            fill(frame, Rect::new(cell.x + 1, r.y, cell.width.saturating_sub(2), 1), t.raised);
+            if let Some(c) = frame.buffer_mut().cell_mut((cell.x + 1, r.y)) {
+                c.set_char('▐').set_fg(t.accent);
+            }
+        }
+        put(
+            frame,
+            r,
+            Line::from(vec![
+                span(format!("{key:<10}"), if active { t.accent_text } else { t.faint }),
+                if active { bold(label, t.text) } else { span(label, t.body) },
+            ]),
+        );
     }
     let sandbox = matches!(app.target, Some(Target::Sandbox));
-    let info = vec![
-        Line::from(bold(
+    let d = &app.telemetry;
+    let ready = d["luau_ready"] == true;
+    let mut rows: Vec<(&str, Vec<Span<'static>>)> = vec![
+        ("state", status_spans(app, t)),
+        (
+            "luau",
+            if ready {
+                vec![span("● ", t.green), span("ready", t.body)]
+            } else {
+                vec![span("○ ", t.faint), span("waiting", t.muted)]
+            },
+        ),
+        (
+            "link",
             if sandbox {
-                "◇  LOCAL SANDBOX"
+                vec![span("○ ", t.faint), span("offline", t.muted)]
+            } else if d["connected_seconds"].is_number() {
+                vec![span("● ", t.green), span("connected", t.body)]
             } else {
-                "●  ROBLOX"
+                vec![span("○ ", t.faint), span("waiting", t.muted)]
             },
-            t.secondary,
-        )),
-        Line::from(span(
-            app.telemetry["account"].as_str().unwrap_or(if sandbox {
-                "offline sandbox"
-            } else {
-                "no account connected"
-            }),
-            t.muted,
-        )),
-        Line::from(""),
-        Line::from(span(
-            if app.telemetry["luau_ready"] == true {
-                "●  Luau ready"
-            } else {
-                "○  Luau waiting"
-            },
-            if app.telemetry["luau_ready"] == true {
-                t.green
-            } else {
-                t.muted
-            },
-        )),
-        Line::from(span(
-            if sandbox {
-                "○  transport offline"
-            } else if app.telemetry["connected_seconds"].is_number() {
-                "●  transport connected"
-            } else {
-                "○  transport waiting"
-            },
-            t.muted,
-        )),
+        ),
+        (
+            "account",
+            vec![span(
+                kit::fit(d["account"].as_str().unwrap_or(if sandbox { "none needed" } else { "—" }), 14),
+                t.body,
+            )],
+        ),
     ];
-    if inside.height > 19 {
-        frame.render_widget(
-            Paragraph::new(info),
-            Rect::new(inside.x, inside.y + 18, inside.width, 5),
-        );
+    if let Some(stage) = d["load_stage"].as_str().filter(|s| *s != "ready") {
+        let nodes = d["load_progress"]["world_nodes"].as_u64().map(|n| format!(" {}", kit::grouped(n))).unwrap_or_default();
+        rows.push(("loading", vec![span(format!("{stage}{nodes}"), t.amber)]));
     }
-    if inside.height >= 31 {
+    if d["active_jobs"].is_number() {
+        rows.push(("jobs", vec![span(count(&d["active_jobs"]), t.body)]));
+    }
+    let start = 12;
+    if side.height > start + 1 {
+        put(frame, row(side, start), Line::from(span("STATUS", t.faint)));
+        for (i, (key, value)) in rows.into_iter().enumerate() {
+            let r = row(side, start + 1 + i as u16);
+            if r.height > 0 && r.y + 9 < side.bottom() {
+                spec(frame, r, key, value, t);
+            }
+        }
+    }
+    if side.height >= 30 {
+        let base = side.height - 8;
+        put(frame, row(side, base), Line::from(span("NEXT LAUNCH", t.faint)));
         let values = [
-            (
-                "PHYSICS",
-                if app.options.physics { "on" } else { "off" }.to_owned(),
-            ),
-            (
-                "WORLD",
-                if app.options.lightweight {
-                    "lightweight"
-                } else {
-                    "full"
-                }
-                .to_owned(),
-            ),
-            ("LUAU", format!("{} MiB", app.options.memory_mib)),
-            (
-                "BUDGET",
-                format!("{:.0} MB", mb(app.ram_budget.limit_bytes())),
-            ),
+            ("physics", if app.options.physics { "on" } else { "off" }.to_owned()),
+            ("world", if app.options.lightweight { "lightweight" } else { "full" }.to_owned()),
+            ("luau cap", format!("{} MiB", app.options.memory_mib)),
+            ("budget", format!("{:.0} MB", mb(app.ram_budget.limit_bytes()))),
         ];
         for (i, (key, value)) in values.into_iter().enumerate() {
-            let y = inside.bottom().saturating_sub(7) + i as u16;
-            frame.render_widget(
-                Paragraph::new(Line::from(vec![
-                    span(format!("{key:<11}"), t.muted),
-                    bold(value, t.text),
-                ])),
-                Rect::new(inside.x, y, inside.width, 1),
-            );
+            spec(frame, row(side, base + 1 + i as u16), key, vec![span(value, t.text)], t);
         }
-        frame.render_widget(
-            Paragraph::new(span("adaptive · 10 MB buffer", t.edge)),
-            Rect::new(inside.x, inside.bottom() - 2, inside.width, 1),
-        );
+        put_right(frame, row(side, base + 5), Line::from(span("auto · 10 MB buffer", t.faint)));
     }
-    if inside.height > 2 {
-        frame.render_widget(
-            Paragraph::new(span("ctrl+k  all actions", t.secondary)),
-            Rect::new(inside.x, inside.bottom() - 1, inside.width, 1),
+    if side.height > 2 {
+        put(
+            frame,
+            row(side, side.height - 1),
+            Line::from(vec![span("ctrl+k", t.body), span("  all actions", t.faint)]),
         );
     }
 }
 
-fn items(app: &App) -> Vec<(&'static str, String, Color)> {
-    let d = &app.telemetry;
-    if app.view == View::Network {
-        return vec![
-            (
-                "TRANSPORT RTT",
-                d["rtt_ms"]
-                    .as_f64()
-                    .map(|x| format!("{x:.0} ms"))
-                    .unwrap_or("—".into()),
-                tint(app, 0),
-            ),
-            ("PING REQUESTS", display(&d["ping_requests"]), tint(app, 1)),
-            ("REPLIES SENT", display(&d["ping_replies"]), tint(app, 2)),
-            ("PENDING", display(&d["ping_pending"]), tint(app, 3)),
-        ];
-    }
-    let elapsed = d["connected_seconds"]
-        .as_f64()
-        .or_else(|| d["elapsed_seconds"].as_f64());
-    vec![
-        (
-            "CLIENT RSS",
-            d["rss_bytes"]
-                .as_u64()
-                .map(|v| format!("{:.1} MB", mb(v)))
-                .unwrap_or("—".into()),
-            tint(app, 0),
-        ),
-        (
-            "SAMPLED PEAK",
-            d["peak_sampled_rss_bytes"]
-                .as_u64()
-                .map(|v| format!("{:.1} MB", mb(v)))
-                .unwrap_or("—".into()),
-            tint(app, 1),
-        ),
-        (
-            "TRANSPORT RTT",
-            d["rtt_ms"]
-                .as_f64()
-                .map(|x| format!("{x:.0} ms"))
-                .unwrap_or("—".into()),
-            tint(app, 2),
-        ),
-        (
-            if d["connected_seconds"].is_number() {
-                "CONNECTED"
-            } else {
-                "WORKER TIME"
-            },
-            elapsed.map(duration).unwrap_or("—".into()),
-            tint(app, 3),
-        ),
-    ]
+enum Meter {
+    Gauge(f64, String),
+    Spark(Vec<Option<f64>>),
+    State(Vec<Span<'static>>),
 }
-fn tint(app: &App, index: usize) -> Color {
-    let t = THEMES[app.theme];
-    if app.view == View::Network {
-        [t.blue, t.accent, t.green, t.amber][index]
+struct Channel {
+    label: &'static str,
+    short: &'static str,
+    sub: &'static str,
+    /// The figure, for segment digits.
+    figure: Option<String>,
+    unit: &'static str,
+    /// The exact readout with its unit.
+    exact: Option<String>,
+    meter: Meter,
+    caption: Vec<Span<'static>>,
+}
+fn channel_count(r: Rect) -> usize {
+    if r.width >= 150 {
+        5
     } else {
-        [t.accent, t.amber, t.blue, t.green][index]
+        4
     }
 }
-fn big_digit(c: char) -> [String; 3] {
-    let pixels = match c {
-        '0' => [7, 5, 5, 5, 7],
-        '1' => [2, 6, 2, 2, 7],
-        '2' => [7, 1, 7, 4, 7],
-        '3' => [7, 1, 7, 1, 7],
-        '4' => [5, 5, 7, 1, 1],
-        '5' => [7, 4, 7, 1, 7],
-        '6' => [7, 4, 7, 5, 7],
-        '7' => [7, 1, 1, 1, 1],
-        '8' => [7, 5, 7, 5, 7],
-        '9' => [7, 5, 7, 1, 7],
-        '.' => [0, 0, 0, 0, 2],
-        ':' => [0, 2, 0, 2, 0],
-        _ => [0; 5],
+fn channel_rects(r: Rect, n: usize) -> Vec<Rect> {
+    let n = n.max(1) as u16;
+    let width = r.width.saturating_sub(3 * (n - 1)) / n;
+    (0..n)
+        .map(|i| {
+            let x = r.x + i * (width + 3);
+            let w = if i == n - 1 { r.right().saturating_sub(x) } else { width };
+            Rect::new(x, r.y, w, r.height)
+        })
+        .collect()
+}
+pub(super) fn channel_dividers(r: Rect, _app: &App) -> Vec<u16> {
+    let rects = channel_rects(r, channel_count(r));
+    rects.iter().take(rects.len().saturating_sub(1)).map(|c| c.right() + 1).collect()
+}
+fn rtt_history(app: &App, n: usize) -> Vec<Option<f64>> {
+    let mut values: Vec<Option<f64>> = app.samples.iter().rev().take(n).map(|s| s.rtt_ms).collect();
+    values.reverse();
+    values
+}
+fn channels(app: &App, t: Theme, n: usize, width: u16) -> Vec<Channel> {
+    let d = &app.telemetry;
+    let budget = d["ram_budget_bytes"].as_u64().unwrap_or(app.ram_budget.limit_bytes());
+    let rss = d["rss_bytes"].as_u64();
+    let peak = d["peak_sampled_rss_bytes"].as_u64();
+    let total = d["total_rss_bytes"].as_u64().or(rss);
+    let rtt = d["rtt_ms"].as_f64().filter(|v| v.is_finite());
+    let history = rtt_history(app, width as usize);
+    let low = history.iter().flatten().copied().reduce(f64::min);
+    let high = history.iter().flatten().copied().reduce(f64::max);
+    let latency = Channel {
+        label: "LATENCY",
+        short: "RTT",
+        sub: "transport",
+        figure: rtt.map(|v| format!("{v:.0}")),
+        unit: "ms",
+        exact: rtt.map(|v| format!("{v:.0} ms")),
+        meter: Meter::Spark(history),
+        caption: match (low, high) {
+            (Some(lo), Some(hi)) => vec![span("range ", t.faint), span(format!("{lo:.0}–{hi:.0}"), t.body), span(" ms", t.faint)],
+            _ => vec![span("no transport yet", t.faint)],
+        },
     };
-    std::array::from_fn(|row| {
-        (0..3)
-            .map(|col| {
-                let top = pixels[row * 2] & (1 << (2 - col)) != 0;
-                let bottom = pixels
-                    .get(row * 2 + 1)
-                    .is_some_and(|n| n & (1 << (2 - col)) != 0);
-                match (top, bottom) {
-                    (true, true) => '█',
-                    (true, false) => '▀',
-                    (false, true) => '▄',
-                    _ => ' ',
-                }
-            })
-            .collect()
-    })
+    let mut list = if app.view == View::Network {
+        let requests = d["ping_requests"].as_u64();
+        let replies = d["ping_replies"].as_u64();
+        let pending_pings = d["ping_pending"].as_u64();
+        vec![
+            latency,
+            Channel {
+                label: "PINGS",
+                short: "PINGS",
+                sub: "received",
+                figure: requests.map(|v| v.to_string()),
+                unit: "",
+                exact: requests.map(kit::grouped),
+                meter: Meter::State(vec![span("from the game server", t.faint)]),
+                caption: vec![span("requests", t.faint)],
+            },
+            Channel {
+                label: "REPLIES",
+                short: "REPLIES",
+                sub: "sent",
+                figure: replies.map(|v| v.to_string()),
+                unit: "",
+                exact: replies.map(kit::grouped),
+                meter: Meter::Gauge(
+                    match (replies, requests) {
+                        (Some(a), Some(b)) if b > 0 => a as f64 / b as f64,
+                        _ => 0.,
+                    },
+                    match (replies, requests) {
+                        (Some(a), Some(b)) if b > 0 => format!("{:.0}%", a as f64 / b as f64 * 100.),
+                        _ => "—".into(),
+                    },
+                ),
+                caption: vec![span("answered", t.faint)],
+            },
+            Channel {
+                label: "PENDING",
+                short: "PENDING",
+                sub: "awaiting",
+                figure: pending_pings.map(|v| v.to_string()),
+                unit: "",
+                exact: pending_pings.map(kit::grouped),
+                meter: Meter::State(match pending_pings {
+                    Some(0) => vec![span("● ", t.green), span("all answered", t.muted)],
+                    Some(_) => vec![span("● ", t.amber), span("awaiting reply", t.muted)],
+                    None => vec![span("○ ", t.faint), span("no pings yet", t.faint)],
+                }),
+                caption: vec![span("in flight", t.faint)],
+            },
+        ]
+    } else {
+        let gauge_note = |v: Option<u64>| v.map(|v| format!("{:.0}%", v as f64 / budget.max(1) as f64 * 100.)).unwrap_or("—".into());
+        let ratio = |v: Option<u64>| v.map_or(0., |v| v as f64 / budget.max(1) as f64);
+        let time = clock(app);
+        vec![
+            Channel {
+                label: "MEMORY",
+                short: "RSS",
+                sub: "client",
+                figure: rss.map(|v| format!("{:.1}", mb(v))),
+                unit: "MB",
+                exact: rss.map(|v| format!("{:.1} MB", mb(v))),
+                meter: Meter::Gauge(ratio(total), gauge_note(total)),
+                caption: match total {
+                    Some(v) => vec![span("total ", t.faint), span(format!("{:.0}", mb(v)), t.body), span(format!(" / {:.0}", mb(budget)), t.faint)],
+                    None => vec![span(format!("budget {:.0} MB", mb(budget)), t.faint)],
+                },
+            },
+            Channel {
+                label: "PEAK",
+                short: "PEAK",
+                sub: "sampled",
+                figure: peak.map(|v| format!("{:.1}", mb(v))),
+                unit: "MB",
+                exact: peak.map(|v| format!("{:.1} MB", mb(v))),
+                meter: Meter::Gauge(ratio(peak), gauge_note(peak)),
+                caption: vec![span("highest so far", t.faint)],
+            },
+            latency,
+            Channel {
+                label: if d["connected_seconds"].is_number() { "CONNECTED" } else { "WORKER TIME" },
+                short: "TIME",
+                sub: "",
+                figure: time.map(|n| {
+                    let n = n.max(0.) as u64;
+                    if n >= 3600 {
+                        format!("{}:{:02}", n / 3600, n / 60 % 60)
+                    } else {
+                        format!("{:02}:{:02}", n / 60, n % 60)
+                    }
+                }),
+                unit: if time.is_some_and(|n| n >= 3600.) { "h" } else { "" },
+                exact: time.map(duration),
+                meter: Meter::State({
+                    let mut s = status_spans(app, t);
+                    if let Some(stage) = d["load_stage"].as_str().filter(|s| *s != "ready") {
+                        s.push(span(format!("  {stage}"), t.muted));
+                    }
+                    s
+                }),
+                caption: vec![span(
+                    match &app.target {
+                        Some(Target::Sandbox) => "sandbox",
+                        Some(_) if d["connected_seconds"].is_number() => "in game",
+                        _ => "worker",
+                    },
+                    t.faint,
+                )],
+            },
+        ]
+    };
+    if n >= 5 {
+        list.push(if app.view == View::Network {
+            let messages = d["messages_received"].as_u64();
+            Channel {
+                label: "MESSAGES",
+                short: "MSGS",
+                sub: "received",
+                figure: messages.map(compact),
+                unit: "",
+                exact: messages.map(kit::grouped),
+                meter: Meter::State(match d["last_packet_age_seconds"].as_f64() {
+                    Some(age) => vec![span("last packet ", t.faint), span(format!("{age:.2}s"), t.body), span(" ago", t.faint)],
+                    None => vec![span("no packets yet", t.faint)],
+                }),
+                caption: vec![span("application messages", t.faint)],
+            }
+        } else {
+            let jobs = d["active_jobs"].as_u64();
+            Channel {
+                label: "LUAU",
+                short: "LUAU",
+                sub: "jobs",
+                figure: jobs.map(|v| v.to_string()),
+                unit: "",
+                exact: jobs.map(|v| format!("{v} active")),
+                meter: Meter::State(if d["luau_ready"] == true {
+                    vec![span("● ", t.green), span("ready", t.muted)]
+                } else {
+                    vec![span("○ ", t.faint), span("waiting", t.faint)]
+                }),
+                caption: vec![
+                    span(count(&d["vm_requests"]), t.body),
+                    span(" calls  ", t.faint),
+                    span(count(&d["pending_tasks"]), t.body),
+                    span(" tasks", t.faint),
+                ],
+            }
+        });
+    }
+    list.truncate(n);
+    list
+}
+fn meter(frame: &mut Frame, r: Rect, m: &Meter, t: Theme) {
+    match m {
+        Meter::Gauge(ratio, note) => {
+            let note_w = note.chars().count() as u16 + 1;
+            let gauge_w = r.width.saturating_sub(note_w);
+            let mut spans = kit::gauge(*ratio, gauge_w, t.accent, t.line_hi);
+            spans.push(span(format!("{note:>w$}", w = note_w as usize), t.body));
+            put(frame, r, Line::from(spans));
+        }
+        Meter::Spark(values) => {
+            let width = r.width as usize;
+            let tail: Vec<Option<f64>> = values.iter().rev().take(width).rev().copied().collect();
+            let pad = width.saturating_sub(tail.len());
+            if tail.iter().all(Option::is_none) {
+                put(frame, r, Line::from(span("─".repeat(width), t.line_hi)));
+            } else {
+                let (low, high) = kit::spark_range(&tail);
+                let line = kit::sparkline(&tail, low, high);
+                put(frame, Rect::new(r.x + pad as u16, r.y, r.width.saturating_sub(pad as u16), 1), Line::from(span(line, t.accent)));
+            }
+        }
+        Meter::State(spans) => put(frame, r, Line::from(spans.clone())),
+    }
 }
 pub(super) fn metrics(frame: &mut Frame, app: &App, r: Rect, t: Theme) {
-    let data = items(app);
-    let cols = Layout::horizontal([Constraint::Ratio(1, 4); 4])
-        .spacing(1)
-        .split(r);
-    for (i, (label, value, color)) in data.into_iter().enumerate() {
-        let w = cols[i];
-        let card = Block::default()
-            .borders(Borders::LEFT)
-            .padding(Padding::horizontal(1))
-            .border_style(style(if value == "—" { t.edge } else { color }))
-            .style(style(t.text).bg(t.panel));
-        let inner = card.inner(w);
-        frame.render_widget(card, w);
-        let raw = value.split_whitespace().next().unwrap_or("—");
-        let numeric = if raw.len() == 8 && raw.contains(':') {
-            if raw.starts_with("00:") {
-                &raw[3..]
-            } else {
-                &raw[..5]
+    let n = channel_count(r);
+    let rects = channel_rects(r, n);
+    let width = rects.first().map_or(0, |c| c.width);
+    for (c, ch) in rects.iter().zip(channels(app, t, n, width)) {
+        let label = if c.width < 18 { ch.short } else { ch.label };
+        let exact = ch.exact.clone();
+        let exact_spans = |emphasis: bool| -> Vec<Span<'static>> {
+            match &exact {
+                Some(text) => {
+                    let (number, unit) = text.split_once(' ').unwrap_or((text.as_str(), ""));
+                    let mut s = vec![if emphasis { bold(number.to_owned(), t.text) } else { span(number.to_owned(), t.text) }];
+                    if !unit.is_empty() {
+                        s.push(span(format!(" {unit}"), t.muted));
+                    }
+                    s
+                }
+                None => vec![span("—", t.faint)],
             }
-        } else {
-            raw
         };
-        if r.height >= 7
-            && value != "—"
-            && numeric.chars().count() <= 5
-            && numeric.chars().count() * 4 <= inner.width as usize
-        {
-            frame.render_widget(
-                Paragraph::new(span(label, t.muted)),
-                Rect::new(inner.x, inner.y, inner.width, 1),
-            );
-            for (line_no, y) in (0..3).zip(inner.y + 1..inner.y + 4) {
-                let mut spans = Vec::new();
-                for c in numeric.chars() {
-                    spans.push(bold(big_digit(c)[line_no].clone(), color));
-                    spans.push(span(" ", color));
-                }
-                frame.render_widget(
-                    Paragraph::new(Line::from(spans)),
-                    Rect::new(inner.x, y, inner.width, 1),
-                );
+        if c.height >= 6 {
+            put(frame, row(*c, 0), Line::from(span(label, t.muted)));
+            if !ch.sub.is_empty() {
+                put_right(frame, row(*c, 0), Line::from(span(ch.sub, t.faint)));
             }
-            frame.render_widget(
-                Paragraph::new(bold(value, t.text)),
-                Rect::new(inner.x, inner.y + 5, inner.width, 1),
-            );
-            let track = match label {
-                "CLIENT RSS" => "live sample",
-                "SAMPLED PEAK" => "peak sampled",
-                "TRANSPORT RTT" => "measured latency",
-                "PING REQUESTS" => "received",
-                "REPLIES SENT" => "sent this session",
-                "PENDING" => "awaiting reply",
-                _ => "session clock",
-            };
-            frame.render_widget(
-                Paragraph::new(span(track, t.muted)),
-                Rect::new(inner.x, inner.y + 6, inner.width, 1),
-            );
-        } else {
-            let short = if w.width < 22 {
-                match label {
-                    "CLIENT RSS" => "MEMORY",
-                    "SAMPLED PEAK" => "PEAK",
-                    "TRANSPORT RTT" => "LATENCY",
-                    "PING REQUESTS" => "REQUESTS",
-                    "REPLIES SENT" => "REPLIES",
-                    "WORKER TIME" => "WORKER TIME",
-                    _ => label,
+            let figure = ch.figure.clone().unwrap_or("--".into());
+            let unit_w = if ch.unit.is_empty() { 0 } else { ch.unit.len() as u16 + 1 };
+            if kit::segment_width(&figure) + unit_w <= c.width {
+                let color = if ch.figure.is_some() { t.text } else { t.line_hi };
+                kit::segments(frame, c.x, c.y + 1, &figure, color);
+                if !ch.unit.is_empty() {
+                    put(
+                        frame,
+                        Rect::new(c.x + kit::segment_width(&figure) + 1, c.y + 3, unit_w, 1),
+                        Line::from(span(ch.unit, t.muted)),
+                    );
                 }
             } else {
-                label
-            };
-            let value_color = if value == "—" { t.muted } else { color };
-            frame.render_widget(
-                Paragraph::new(vec![
-                    Line::from(span(short, t.muted)),
-                    Line::from(bold(value, value_color)),
-                ]),
-                Rect::new(inner.x, inner.y + u16::from(inner.height >= 4),
-                    inner.width, inner.height.saturating_sub(u16::from(inner.height >= 4))),
-            );
+                put(frame, row(*c, 2), Line::from(exact_spans(true)));
+            }
+            meter(frame, row(*c, 4), &ch.meter, t);
+            let mut caption = exact_spans(false);
+            caption.push(span("  ", t.faint));
+            caption.extend(ch.caption.clone());
+            put(frame, row(*c, 5), Line::from(kit::clip(caption, c.width as usize)));
+        } else if c.height == 1 {
+            let value = Line::from(exact_spans(true));
+            let room = (c.width as usize).saturating_sub(value.width() + 1);
+            let label = [ch.label, ch.short].into_iter().find(|l| l.len() <= room).unwrap_or("");
+            put(frame, row(*c, 0), Line::from(span(label, t.muted)));
+            put_right(frame, row(*c, 0), value);
+        } else if c.height >= 3 {
+            put(frame, row(*c, 0), Line::from(span(label, t.muted)));
+            if !ch.sub.is_empty() && c.width >= 22 {
+                put_right(frame, row(*c, 0), Line::from(span(ch.sub, t.faint)));
+            }
+            put(frame, row(*c, 1), Line::from(exact_spans(true)));
+            meter(frame, row(*c, 2), &ch.meter, t);
+        } else {
+            let value = Line::from(exact_spans(true));
+            let room = (c.width as usize).saturating_sub(value.width() + 1);
+            let label = [ch.label, ch.short].into_iter().find(|l| l.len() <= room).unwrap_or("");
+            put(frame, row(*c, 0), Line::from(span(label, t.muted)));
+            put_right(frame, row(*c, 0), value);
+            meter(frame, row(*c, 1), &ch.meter, t);
         }
     }
 }
 
+pub(super) fn welcome_area(body: Rect) -> Rect {
+    inner(body)
+}
+fn welcome_layout(area: Rect) -> (Option<Rect>, Rect) {
+    if area.width >= 90 && area.height >= 14 {
+        let mark_w = 28.min(area.width / 3);
+        let mark_h = (mark_w / 2).min(area.height);
+        let mark = Rect::new(area.x + 2, area.y + area.height.saturating_sub(mark_h) / 2, mark_w, mark_h);
+        let x = mark.right() + 6;
+        (Some(mark), Rect::new(x, area.y, area.right().saturating_sub(x), area.height))
+    } else {
+        (None, area)
+    }
+}
+fn welcome_top(copy: Rect) -> u16 {
+    copy.y + copy.height.saturating_sub(9) / 2
+}
 pub(super) fn welcome_actions(area: Rect) -> [(Rect, Action); 2] {
-    let width = 26.min(area.width);
-    let x = area.x + area.width.saturating_sub(width) / 2;
-    let y = area.y + area.height.saturating_sub(3);
+    let (_, copy) = welcome_layout(area);
+    let width = 34.min(copy.width);
+    let y = (welcome_top(copy) + 6).min(copy.bottom().saturating_sub(2));
     [
-        (Rect::new(x, y, width, 1), Action::Search),
-        (Rect::new(x, y + 1, width, 1), Action::Sandbox),
+        (Rect::new(copy.x, y, width, 1), Action::Search),
+        (Rect::new(copy.x, y + 1, width, 1), Action::Sandbox),
     ]
 }
-pub(super) fn welcome(frame: &mut Frame, app: &App, r: Rect, t: Theme) {
-    let block = panel("  A WORLD OF YOUR OWN  ", t);
-    let inside = inset(block.inner(r), 1, 0);
-    frame.render_widget(block, r);
-    if inside.height < 5 {
+pub(super) fn welcome(frame: &mut Frame, app: &App, body: Rect, t: Theme) {
+    kit::title(frame, body.x + 1, body.y, body.width.saturating_sub(4), vec![bold("NO SESSION", t.text)]);
+    let area = welcome_area(body);
+    if area.height < 4 {
         return;
     }
-    let band = Layout::horizontal([Constraint::Percentage(48), Constraint::Percentage(52)]).split(
-        Rect::new(
-            inside.x,
-            inside.y,
-            inside.width,
-            inside.height.saturating_sub(5),
-        ),
-    );
-    let mark = Rect::new(
-        band[0].x + band[0].width.saturating_sub(24) / 2,
-        band[0].y + 1,
-        band[0].width.min(24),
-        band[0].height.min(12),
-    );
-    if workspace_visible(app) && mark.height >= 3
-        && !draw_mark(frame, app, Slot::Welcome, mark, t) {
-        frame.render_widget(
-            Paragraph::new(vec![Line::from(bold("r o v e", t.accent)),
-                Line::from(""), Line::from(span("your session, in focus", t.muted))])
-                .alignment(Alignment::Center),
-            Rect::new(mark.x, mark.y + mark.height.saturating_sub(3) / 2, mark.width, 3),
-        );
+    let (mark, copy) = welcome_layout(area);
+    if let Some(mark) = mark {
+        if !(workspace_visible(app) && draw_mark(frame, app, Slot::Welcome, mark, t)) {
+            frame.render_widget(
+                Paragraph::new(vec![Line::from(bold("rove", t.accent_text))]).alignment(Alignment::Center),
+                Rect::new(mark.x, mark.y + mark.height / 2, mark.width, 1),
+            );
+        }
     }
-    let copy = Rect::new(
-        band[1].x,
-        band[1].y + 1,
-        band[1].width,
-        band[1].height.saturating_sub(1),
-    );
-    let title = if app.target.is_some() {
-        "your next world is waiting."
-    } else {
-        "make room for a new adventure."
-    };
+    let y = welcome_top(copy);
+    let text = Rect::new(copy.x, y, copy.width, 5.min(copy.bottom().saturating_sub(y)));
     frame.render_widget(
         Paragraph::new(vec![
-            Line::from(span("ROVE  /  SESSION STUDIO", t.secondary)),
+            Line::from(span("READY", t.muted)),
             Line::from(""),
-            Line::from(bold(title, t.text)),
-            Line::from(""),
+            Line::from(bold("Nothing is running yet.", t.text)),
             Line::from(span(
-                "Find a game, preview the world, then\nwatch memory and network activity live.",
+                "Join a game to measure memory, latency and scripts live, or try Luau in a local sandbox.",
                 t.muted,
             )),
-            Line::from(""),
-            Line::from(span("F2  DISCOVER     ·     CTRL+K  COMMANDS", t.accent)),
         ])
         .wrap(Wrap { trim: true }),
-        copy,
+        text,
     );
-    let y = inside.y + inside.height.saturating_sub(4);
-    frame.render_widget(
-        Block::default()
-            .borders(Borders::TOP)
-            .border_style(style(t.edge)),
-        Rect::new(inside.x, y, inside.width, 3),
-    );
-    for (i, (area, _)) in welcome_actions(inside).iter().enumerate() {
+    for (i, (r, _)) in welcome_actions(area).iter().enumerate() {
+        let line = if i == 0 {
+            Line::from(vec![span(" f2", t.bg), span("        find a game", t.bg), span(" → ", t.bg)])
+        } else {
+            Line::from(vec![span(" :sandbox", t.muted), span("  try local sandbox", t.text)])
+        };
         frame.render_widget(
-            Paragraph::new(if i == 0 {
-                "  f2   find a game       →  "
-            } else {
-                "     try local sandbox     "
-            })
-            .style(if i == 0 {
+            Paragraph::new(line).style(if i == 0 {
                 style(t.bg).bg(t.accent).add_modifier(Modifier::BOLD)
             } else {
-                style(t.secondary).bg(t.raised)
-            })
-            .alignment(Alignment::Center),
-            *area,
+                style(t.text).bg(t.raised)
+            }),
+            *r,
         );
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn oversized_numbers_remain_unambiguous() {
-        let digits: std::collections::HashSet<_> = ('0'..='9').map(big_digit).collect();
-        assert_eq!(digits.len(), 10);
-        assert!(big_digit('.').iter().any(|row| row.contains('▀')));
+/// What is running: the game's cover and facts, or the sandbox's.
+pub(super) fn session_card(frame: &mut Frame, app: &App, cell: Rect, t: Theme) {
+    kit::title(frame, cell.x + 1, cell.y, cell.width.saturating_sub(4), vec![bold("SESSION", t.text)]);
+    let inside = inner(cell);
+    if inside.height < 2 {
+        return;
+    }
+    let d = &app.telemetry;
+    let mut facts: Vec<(&str, Vec<Span<'static>>)> = vec![("state", status_spans(app, t))];
+    let mut y = inside.y;
+    match app.target.as_ref() {
+        Some(Target::Game(game)) => {
+            let rows_needed = 7;
+            if inside.height >= rows_needed + 6 && workspace_visible(app) {
+                let cover_h = (inside.height - rows_needed).min(inside.width / 2 + 1);
+                let cover = Rect::new(inside.x, y, inside.width, cover_h);
+                let art = app.images.borrow().art.get(game.place_id).and_then(|a| a.pictures.first()).cloned();
+                let drawn = match art {
+                    Some(image) => picture(app, frame, Slot::Session, ImageKey::new(game.place_id, 0, app.theme, cover), cover, t, || Source::Picture(image)),
+                    None => false,
+                };
+                if !drawn {
+                    gallery::placeholder(frame, cover, t, if theme::pictures() { "loading artwork…" } else { "" });
+                }
+                y += cover_h + 1;
+            }
+            put(frame, Rect::new(inside.x, y, inside.width, 1), Line::from(bold(kit::fit(&kit::name(&game.name), inside.width as usize), t.text)));
+            y += 1;
+            if !game.creator.is_empty() {
+                put(frame, Rect::new(inside.x, y, inside.width, 1), Line::from(span(kit::fit(&game.creator, inside.width as usize), t.muted)));
+                y += 1;
+            }
+            facts.push(("place", vec![span(game.place_id.to_string(), t.body)]));
+            if let Some(job) = d["job_id"].as_str() {
+                facts.push(("server", vec![span(kit::fit(job, 13), t.body)]));
+            }
+            if let Some(account) = d["account"].as_str() {
+                facts.push(("account", vec![span(kit::fit(account, 18), t.body)]));
+            }
+        }
+        _ => {
+            let name = app.target.as_ref().map(Target::name).unwrap_or("no session");
+            put(frame, Rect::new(inside.x, y, inside.width, 1), Line::from(bold(name.to_owned(), t.text)));
+            put(
+                frame,
+                Rect::new(inside.x, y + 1, inside.width, 1),
+                Line::from(span(kit::fit("official VM · fixture world", inside.width as usize), t.muted)),
+            );
+            y += 2;
+            facts.push(("luau", if d["luau_ready"] == true {
+                vec![span("● ", t.green), span("ready", t.body)]
+            } else {
+                vec![span("○ ", t.faint), span("waiting", t.muted)]
+            }));
+            facts.push(("jobs", vec![span(count(&d["active_jobs"]), t.body)]));
+            facts.push(("vm calls", vec![span(count(&d["vm_requests"]), t.body)]));
+            facts.push(("tasks", vec![span(count(&d["pending_tasks"]), t.body)]));
+        }
+    }
+    if let Some(stage) = d["load_stage"].as_str() {
+        let nodes = d["load_progress"]["world_nodes"].as_u64().map(|n| format!(" · {} nodes", kit::grouped(n))).unwrap_or_default();
+        facts.push(("stage", vec![span(format!("{stage}{nodes}"), if stage == "ready" { t.body } else { t.amber })]));
+    }
+    y += 1;
+    for (key, value) in facts {
+        if y >= inside.bottom() {
+            break;
+        }
+        spec(frame, Rect::new(inside.x, y, inside.width, 1), key, value, t);
+        y += 1;
+    }
+    if inside.bottom() > y + 1 {
+        put(frame, row(inside, inside.height - 1), Line::from(vec![span("f2", t.body), span(" switch game", t.faint)]));
+    }
+}
+
+/// Every transport counter the session reports, as a two-column table.
+pub(super) fn network_details(frame: &mut Frame, app: &App, cell: Rect, t: Theme) {
+    kit::title(frame, cell.x + 1, cell.y, cell.width.saturating_sub(4), vec![bold("TRAFFIC", t.text)]);
+    let inside = inner(cell);
+    let d = &app.telemetry;
+    let ms = |v: &Value| v.as_f64().map(|n| format!("{n:.0} ms")).unwrap_or("—".into());
+    let fields: Vec<(&str, String)> = vec![
+        ("application messages", count(&d["messages_received"])),
+        ("ping requests received", count(&d["ping_requests"])),
+        ("ping replies sent", count(&d["ping_replies"])),
+        ("pending replies", count(&d["ping_pending"])),
+        ("physics frames sent", count(&d["physics_frames_sent"])),
+        (
+            "last packet",
+            d["last_packet_age_seconds"].as_f64().map(|n| format!("{n:.2}s ago")).unwrap_or_else(|| "—".into()),
+        ),
+        ("unreliable packets", count(&d["unreliable_packets_received"])),
+        ("datagram frames", count(&d["quic_datagram_frames_received"])),
+        ("owned part records", count(&d["owned_part_records_sent"])),
+        ("contact packets sent", count(&d["physics_contact_packets_sent"])),
+        ("receive lag", ms(&d["receive_lag_ms"])),
+        ("vm queue lag", ms(&d["vm_queue_lag_ms"])),
+    ];
+    let columns = if inside.width >= 84 { 2 } else { 1 };
+    let per = (inside.height as usize).max(1);
+    let col_w = if columns == 2 { (inside.width - 4) / 2 } else { inside.width.min(56) };
+    for (i, (key, value)) in fields.into_iter().enumerate() {
+        let (col, r) = (i / per, i % per);
+        if col >= columns {
+            break;
+        }
+        let x = inside.x + col as u16 * (col_w + 4);
+        let rect = Rect::new(x, inside.y + r as u16, col_w, 1);
+        spec(frame, rect, key, vec![span(value.clone(), if value == "—" { t.faint } else { t.text })], t);
     }
 }
