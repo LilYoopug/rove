@@ -65,7 +65,7 @@ pub const ITEMS: &[Item] = &[
     },
     Item {
         name: "Switch theme",
-        hint: "Aurora, orchid, midnight, ember, or glacier",
+        hint: "Dark, light, or your terminal's own colours",
         key: "Ctrl+T",
         action: Action::Theme,
     },

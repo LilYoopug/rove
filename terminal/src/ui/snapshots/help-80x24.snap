@@ -1,0 +1,60 @@
+# help 80x24 · dark theme · truecolor
+-- text --
+|rove / local Luau sandbox  offline · fixture world           ● sandbox  00:00:47|
+|╭━                                                                            ─╮|
+|│   keys                                                                 esc   │|
+|├                                                                              ┤|
+|│   ctrl+k / ctrl+p    searchable command menu                                 │|
+|│   f2                 find a game by name, ID, or link                        │|
+|│   alt+1 / 2 / 3      overview / console / network                            │|
+|│   ctrl+t             cycle themes: dark, light, terminal                     │|
+|│   f8                 graph window: 30s / 2m / 10m                            │|
+|│   ctrl+e             activity filter: all / scripts / problems               │|
+|│                                                                              │|
+|│   writing luau                                                               │|
+|├   enter              run your source                                         ┤|
+|│   alt+enter          newline; multiline paste waits for Enter                │|
+|│   ↑ / ↓              command history                                         │|
+|│   ctrl+u / ctrl+l    clear input / clear activity                            │|
+|│   :run PATH          load a script file (up to 1 MiB)                        │|
+|│   :status ID         inspect a script job                                    │|
+|├   :save PATH         export RAM measurements to a new CSV                    ┤|
+|│                                                                              │|
+|│   ctrl+d / ctrl+q    leave / leave and quit                                  │|
+|│   esc or f1 closes this guide                                                │|
+|╰─                                                                             ╯|
+| ctrl+k  actions   f2  games   alt+1/2/3  views   f1  help   ctrl+q  quit       |
+-- style --
+|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|
+|aabbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbaa|
+|aabbccccbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbdddbbea|
+|aabbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbea|
+|aabbfffffffffffffffffffgggggggggggggggggggggggbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbea|
+|aabbfffffffffffffffffffggggggggggggggggggggggggggggggggbbbbbbbbbbbbbbbbbbbbbbbea|
+|aabbfffffffffffffffffffggggggggggggggggggggggggggggbbbbbbbbbbbbbbbbbbbbbbbbbbbea|
+|aabbfffffffffffffffffffgggggggggggggggggggggggggggggggggggbbbbbbbbbbbbbbbbbbbbea|
+|aabbfffffffffffffffffffggggggggggggggggggggggggggggbbbbbbbbbbbbbbbbbbbbbbbbbbbea|
+|aabbfffffffffffffffffffgggggggggggggggggggggggggggggggggggggggggbbbbbbbbbbbbbbea|
+|aabbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbea|
+|aabbccccccccccccbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbea|
+|aabbfffffffffffffffffffgggggggggggggggbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbea|
+|aabbfffffffffffffffffffggggggggggggggggggggggggggggggggggggggggbbbbbbbbbbbbbbbea|
+|aabbfffffffffffffffffffgggggggggggggggbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbea|
+|aabbfffffffffffffffffffggggggggggggggggggggggggggggbbbbbbbbbbbbbbbbbbbbbbbbbbbea|
+|aabbfffffffffffffffffffggggggggggggggggggggggggggggggggbbbbbbbbbbbbbbbbbbbbbbbea|
+|aabbfffffffffffffffffffggggggggggggggggggggbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbea|
+|aabbfffffffffffffffffffggggggggggggggggggggggggggggggggggggbbbbbbbbbbbbbbbbbbbea|
+|aabbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbea|
+|aabbfffffffffffffffffffggggggggggggggggggggggbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbea|
+|aabbbbbhhhhbbhhhhhhhhhhhhhhhhhhbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbea|
+|aabbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbea|
+|aaaeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeea|
+-- legend --
+a fg #5f5c6a bg #09080b
+b fg #f4f3f7 bg #1c1a23
+c fg #f4f3f7 bg #1c1a23 bold
+d fg #5f5c6a bg #1c1a23
+e fg #5f5c6a bg #050407
+f fg #b49cff bg #1c1a23
+g fg #c9c6d2 bg #1c1a23
+h fg #8f8c9a bg #1c1a23

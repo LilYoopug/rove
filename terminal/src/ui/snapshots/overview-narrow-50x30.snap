@@ -1,0 +1,89 @@
+# overview-narrow 50x30 · dark theme · truecolor
+-- text --
+|rove / local Luau sandbox              ●  00:00:47|
+|╭━ 1 overview ━ 2 console ─ 3 network ───────────╮|
+|│ memory        28.5 MB │ latency              — │|
+|│ peak          48.0 MB │ 00:00:47               │|
+|├ memory  ■ client ─────┴───────────────── 2m f8 ┤|
+|│   80 ┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈ │|
+|│                                                │|
+|│      ⠤⠖⠒⠒⠒⠛⠦⠴⠒⠒⠒⠛⠦⠴⠒⠒⠒⠛⠦⠴⠒⠒⠒⠋⠧⢤                │|
+|│   40 ┈▁▁▂▂▃┈▁▁▂▂▃┈▁▁▂▂▃┈▁▁▂▂▃┈⠘⡆┈┈┈┈┈┈┈┈┈┈┈┈┈┈ │|
+|│      ██████████████████████████⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉ │|
+|│      ██████████████████████████▃▄▄▄▃▄▄▄▃▃▄▄▄▃▄ │|
+|│      █████████████████████████████████████████ │|
+|│    0 █████████████████████████████████████████ │|
+|│      −47s                                  now │|
+|│ now 24.6  avg 35.3  max 43.6 MB                │|
+|├ activity  all ctrl+e ────────────────── ● live ┤|
+|│ 00:14   tick 1 0.5                             │|
+|│ 00:14   tick 2 1                               │|
+|│ 00:14 = [0,"Workspace"]                        │|
+|│ 00:18 ! low fuel                               │|
+|│ 00:21 ✕ runtime error: LocalScript:1: the      │|
+|│         bridge is out                          │|
+|│ 00:21 · #3 · failed                            │|
+|│                                                │|
+|├ luau ● ready ──────────────────────────────────┤|
+|│  1  -- edit, then Enter                        │|
+|│  2  local t = { 1, 2.5, "three", nil, true }   │|
+|│  3  for k, v in pairs(t) do print(k, v) end    │|
+|╰────────────────────────────────────────── 3:40 ╯|
+| ctrl+k  menu   f1  help   ctrl+q  quit           |
+-- style --
+|aaaabbbccccccccccccccccccddddddddddddddebbdddddddd|
+|fgaaaaaaaaaaaaghhhhhhhhhhhfhhhhhhhhhhhffffffffffff|
+|fdhhhhhhddddddddddddhhhdfdhhhhhhhddddddddddddddhdf|
+|fdhhhhddddddddddddddhhhdfddddddddddddddddddddddddf|
+|ffccccccffgghhhhhhfffffffffffffffffffffffffddbbbff|
+|fdddbbdfffffffffffffffffffffffffffffffffffffffffdf|
+|fddddddddddddddddddddddddddddddddddddddddddddddddf|
+|fddddddhhhhhhhhhhhhhhhhhhhhhhhhhhddddddddddddddddf|
+|fdddbbdfgggggfgggggfgggggfgggggfhhffffffffffffffdf|
+|fddddddgiiiiigiiiiigiiiiigiiiiigghhhhhhhhhhhhhhhdf|
+|fddddddjjjjjjjjjjjjjjjjjjjjjjjjjjgggggggggggggggdf|
+|fddddddkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkdf|
+|fddddbdllllllllllllllllllllllllllllllllllllllllldf|
+|fddddddbbbbddddddddddddddddddddddddddddddddddbbbdf|
+|fdhhhhcccchhhhhhddddhhhhhhddddhhhddddddddddddddddf|
+|ffccccccccffmmmbbbbbbbffffffffffffffffffffeehhhhff|
+|fdbbbbbbddmmmmmmmmmmdddddddddddddddddddddddddddddf|
+|fdbbbbbbddmmmmmmmmdddddddddddddddddddddddddddddddf|
+|fdbbbbbbeemmmmmmmmmmmmmmmddddddddddddddddddddddddf|
+|fdbbbbbbnnmmmmmmmmdddddddddddddddddddddddddddddddf|
+|fdbbbbbboooooooooooooooooooooooooooooooooooddddddf|
+|fdddddddddoooooooooooooddddddddddddddddddddddddddf|
+|fdbbbbbbbbmmmmmmmmmmmddddddddddddddddddddddddddddf|
+|fddddddddddddddddddddddddddddddddddddddddddddddddf|
+|ggccccgeemmmmmgggggggggggggggggggggggggggggggggggg|
+|gpqqqqrrrrrrrrrrrrrrrrrrrppppppppppppppppppppppppg|
+|gpqqqqssssstttttttuttuuuttvvvvvvvttsssttssssttpppg|
+|gpwwwwwwwxxxxxxwwxyyyyyxxxxwwxyyyyyxxxxxxxwwwyyypg|
+|gggggggggggggggggggggggggggggggggggggggggggghhhhgg|
+|yyyyyyyyhhhhhhhyyyyhhhhhhhyyyyyyyyhhhhhhhddddddddd|
+-- legend --
+a fg #b49cff bg #09080b bold
+b fg #5f5c6a bg #09080b
+c fg #f4f3f7 bg #09080b bold
+d fg #f4f3f7 bg #09080b
+e fg #7fd6a4 bg #09080b
+f fg #2e2b37 bg #09080b
+g fg #9362f4 bg #09080b
+h fg #8f8c9a bg #09080b
+i fg #6242a5 bg #09080b
+j fg #5a3e99 bg #09080b
+k fg #53398e bg #09080b
+l fg #4c3482 bg #09080b
+m fg #c9c6d2 bg #09080b
+n fg #e8c391 bg #09080b
+o fg #f0707a bg #09080b
+p fg #f4f3f7 bg #0f0e13
+q fg #5f5c6a bg #0f0e13
+r fg #5f5c6a bg #0f0e13 italic
+s fg #b49cff bg #0f0e13
+t fg #c9c6d2 bg #0f0e13
+u fg #e8c391 bg #0f0e13
+v fg #a3d7b0 bg #0f0e13
+w fg #b49cff bg #1c1a23
+x fg #c9c6d2 bg #1c1a23
+y fg #f4f3f7 bg #1c1a23

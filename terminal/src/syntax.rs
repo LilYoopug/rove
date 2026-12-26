@@ -1,4 +1,6 @@
 //! Small display-only lexer. The original source always goes to Luau unchanged.
+//! Keywords are violet, strings green, numbers amber, comments faint
+//! italic, calls bright; everything else is body text.
 use crate::theme::Theme;
 use ratatui::{
     style::{Modifier, Style},
@@ -13,13 +15,13 @@ pub fn line(source: &str, theme: Theme) -> Line<'static> {
         if tail.starts_with("--") {
             spans.push(Span::styled(
                 tail.to_owned(),
-                Style::default().fg(theme.muted),
+                Style::default().fg(theme.faint).add_modifier(Modifier::ITALIC),
             ));
             break;
         }
         let c = tail.chars().next().unwrap();
         let mut size = c.len_utf8();
-        let mut style = Style::default().fg(theme.text);
+        let mut style = Style::default().fg(theme.body);
         if matches!(c, '\'' | '"' | '`') {
             let mut escape = false;
             for next in tail[c.len_utf8()..].chars() {
@@ -29,7 +31,7 @@ pub fn line(source: &str, theme: Theme) -> Line<'static> {
                 }
                 escape = !escape && next == '\\';
             }
-            style = style.fg(theme.green);
+            style = style.fg(theme.string);
         } else if c.is_ascii_digit() {
             size = tail
                 .char_indices()
@@ -70,15 +72,10 @@ pub fn line(source: &str, theme: Theme) -> Line<'static> {
                     | "break"
                     | "continue"
             ) {
-                style = style.fg(theme.accent).add_modifier(Modifier::BOLD);
+                style = style.fg(theme.accent_text);
             } else if tail[size..].starts_with('(') {
-                style = style.fg(theme.blue);
+                style = style.fg(theme.text);
             }
-        } else if matches!(
-            c,
-            '(' | ')' | '{' | '}' | '[' | ']' | '=' | '+' | '-' | '*' | '/' | ':' | '.'
-        ) {
-            style = style.fg(theme.muted);
         }
         spans.push(Span::styled(tail[..size].to_owned(), style));
         offset += size;

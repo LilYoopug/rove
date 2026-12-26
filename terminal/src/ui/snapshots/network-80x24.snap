@@ -1,0 +1,69 @@
+# network 80x24 · dark theme · truecolor
+-- text --
+|rove / Natural Disaster Survival  public server            ● connected  00:00:58|
+|╭─ 1 overview ─ 2 console ━ 3 network ━──────────────────┬─── ctrl+k commands ─╮|
+|│ latency    11 ms │ pings      1,204 │ replies    1,204 │ pending           0 │|
+|├ latency  ■ rtt ──┴──────────────────┴──────────────────┴────────────── 2m f8 ┤|
+|│   20 ┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈ │|
+|│                                                                              │|
+|│   10 ┈▄█▅▃▆┈▄█▄▄▆┈▄█▄▄▆▁▄█▄▄▆▁▄█▃▆▃▁▄█▃▆▃▁▅█▃▆▃▂▅█▂▆▂▂▅█▂▆▂▂▅█▂▆▂▂▅█▂▆▁▄▆█▃▆ │|
+|│      ███████████████████████████████████████████████████████████████████████ │|
+|│      ███████████████████████████████████████████████████████████████████████ │|
+|│    0 ███████████████████████████████████████████████████████████████████████ │|
+|│      −59s                             −30s                               now │|
+|│ now 12  avg 12  max 13 ms   actual transport observations                    │|
+|├ traffic ─────────────────────────────────────────────────────────────────────┤|
+|│ application messages ······· 48,211      unreliable packets ········· 15,880 │|
+|│ ping requests received ······ 1,204      datagram frames ············ 15,880 │|
+|│ ping replies sent ··········· 1,204      owned part records ·············· 0 │|
+|│ pending replies ················· 0      contact packets sent ··········· 12 │|
+|│ physics frames sent ········· 3,480      receive lag ·················· 1 ms │|
+|│ last packet ············· 0.02s ago      vm queue lag ················· 0 ms │|
+|├ luau ● ready ───────────────────────────────── enter run · alt+enter newline ┤|
+|│  1  -- write Luau here; Enter runs, Alt+Enter adds a line                    │|
+|│                                                                              │|
+|╰───────────────────────────────────────────────────────────────────────── 1:1 ╯|
+| ctrl+k  actions   f2  games   alt+1/2/3  views   f1  help   ctrl+q  quit       |
+-- style --
+|aaaabbbcccccccccccccccccccccccccdddddddddddddddeeeeeeeeeeeeffeeeeeeeeebbeeeeeeee|
+|ggddddddddddddgdddddddddddhaaaaaaaaaaahggggggggggggggggggggggeeeeeeeddddddddddgg|
+|gedddddddeeeeeedddegedddddeeeeeeeeeeeegedddddddeeeeeeeeeegedddddddeeeeeeeeeeeeeg|
+|ggcccccccgghhdddgggggggggggggggggggggggggggggggggggggggggggggggggggggggggeebbbgg|
+|geeebbegggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggeg|
+|geeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeg|
+|geeebbeghhhhhghhhhhghhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhheg|
+|geeeeeehiiiiihiiiiihiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiieg|
+|geeeeeejjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjeg|
+|geeeebekkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkeg|
+|geeeeeebbbbeeeeeeeeeeeeeeeeeeeeeeeeeeeeebbbbeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeebbbeg|
+|geddddccddddddeeddddddeedddbbbdddddddddddddddddddddddddddddeeeeeeeeeeeeeeeeeeeeg|
+|ggcccccccggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg|
+|geddddddddddddddddddddebbbbbbbeeeeeeeeeeeeeddddddddddddddddddebbbbbbbbbeeeeeeeeg|
+|geddddddddddddddddddddddebbbbbbeeeeeeeeeeeedddddddddddddddebbbbbbbbbbbbeeeeeeeeg|
+|gedddddddddddddddddebbbbbbbbbbbeeeeeeeeeeeeddddddddddddddddddebbbbbbbbbbbbbbeeeg|
+|gedddddddddddddddebbbbbbbbbbbbbbbbbeeeeeeeeddddddddddddddddddddebbbbbbbbbbbeeeeg|
+|gedddddddddddddddddddebbbbbbbbbeeeeeeeeeeeedddddddddddebbbbbbbbbbbbbbbbbbeeeeeeg|
+|gedddddddddddebbbbbbbbbbbbbeeeeeeeeeeeeeeeeddddddddddddebbbbbbbbbbbbbbbbbeeeeeeg|
+|hhcccchfflllllhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhheeeeedddddddeeeeeeeeeddddddddhh|
+|hmnnnnoooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooomh|
+|hmmmmmppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppmh|
+|hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhdddhh|
+|qqqqqqqqddddddddddqqqqddddddddqqqqqqqqqqqddddddddqqqqdddddddqqqqqqqqdddddddeeeee|
+-- legend --
+a fg #b49cff bg #09080b bold
+b fg #5f5c6a bg #09080b
+c fg #f4f3f7 bg #09080b bold
+d fg #8f8c9a bg #09080b
+e fg #f4f3f7 bg #09080b
+f fg #7fd6a4 bg #09080b
+g fg #2e2b37 bg #09080b
+h fg #9362f4 bg #09080b
+i fg #6242a5 bg #09080b
+j fg #583c95 bg #09080b
+k fg #4f3686 bg #09080b
+l fg #c9c6d2 bg #09080b
+m fg #f4f3f7 bg #0f0e13
+n fg #b49cff bg #1c1a23
+o fg #5f5c6a bg #1c1a23
+p fg #5f5c6a bg #0f0e13
+q fg #f4f3f7 bg #1c1a23

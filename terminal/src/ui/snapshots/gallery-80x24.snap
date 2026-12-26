@@ -1,0 +1,61 @@
+# gallery 80x24 · dark theme · truecolor
+-- text --
+|rove / gallery                                                            ○ idle|
+|╭ gallery ─────────────────────────────────────────────────────────────────────╮|
+|│ Natural Disaster Survival ✓                                                  │|
+|│ Stickmasterluke                                                              │|
+|│ pictures are off                                                             │|
+|│                                                                              │|
+|│ playing 16,511 · rating 91% · place 189707                                   │|
+|│                                                                              │|
+|│ Quickly, run around in circles! Your life depends on it!                     │|
+|│                                                                              │|
+|│                                                                              │|
+|│                                                                              │|
+|│                                                                              │|
+|│                                                                              │|
+|│                                                                              │|
+|│                                                                              │|
+|│                                                                              │|
+|│                                                                              │|
+|│                                                                              │|
+|│                                                                              │|
+|├──────────────────────────────────────────────────────────────────────────────┤|
+|│  enter  join this world →   joins Natural Disaster Su…   f6  back to results │|
+|╰──────────────────────────────────────────────────────────────────────────────╯|
+| ←/→  photos   ↑↓  games   enter  join   f6/esc  close preview                  |
+-- style --
+|aaaabbbcccccccddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddbbdddd|
+|eeccccccceeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee|
+|edcccccccccccccccccccccccccffdddddddddddddddddddddddddddddddddddddddddddddddddde|
+|edgggggggggggggggdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddde|
+|edggggggggggggggggddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddde|
+|edddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddde|
+|edggggggggddddddggggggggggdddgggggggggddddddddddddddddddddddddddddddddddddddddde|
+|edddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddde|
+|edggggggggggggggggggggggggggggggggggggggggggggggggggggggggddddddddddddddddddddde|
+|edddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddde|
+|edddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddde|
+|edddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddde|
+|edddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddde|
+|edddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddde|
+|edddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddde|
+|edddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddde|
+|edddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddde|
+|edddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddde|
+|edddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddde|
+|edddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddde|
+|eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee|
+|edhhhhhhhhhhhhhhhhhhhhhhhhhhddggggggggggggggggggggggggggddiiiiiiiiiiiiiiiiiiiide|
+|eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee|
+|iiiiigggggggggiiiiggggggggiiiiiiigggggggiiiiiiiiggggggggggggggggdddddddddddddddd|
+-- legend --
+a fg #b49cff bg #09080b bold
+b fg #5f5c6a bg #09080b
+c fg #f4f3f7 bg #09080b bold
+d fg #f4f3f7 bg #09080b
+e fg #2e2b37 bg #09080b
+f fg #b49cff bg #09080b
+g fg #8f8c9a bg #09080b
+h fg #09080b bg #9362f4 bold
+i fg #f4f3f7 bg #1c1a23

@@ -1,0 +1,107 @@
+# joining 120x40 · dark theme · truecolor
+-- text --
+| rove / Natural Disaster Survival  public server                                                    ● loading  00:00:04 |
+|                                                                                                                        |
+| ╭━ 1 overview ━ 2 console ─ 3 network ────────────────────┬────────────────────────────┬─────────── ctrl+k commands ─╮ |
+| │ memory              client │ peak               sampled │ latency          transport │ connected                   │ |
+| │ ╭─╮ ╭─╮   ╶─╮              │ ╭─╮ ╭─╮   ╶─╮              │ ╶╮  ╶─╮                    │ ╭─╮ ╭─╮   ╭─╮ ╷ ╷           │ |
+| │ ╰─┤ ├─┤   ╭─╯              │ ╰─┤ ├─┤   ╭─╯              │  │  ╭─╯                    │ │ │ │ │ : │ │ ╰─┤           │ |
+| │ ╶─╯ ╰─╯ • ╰─╴ MB           │ ╶─╯ ╰─╯ • ╰─╴ MB           │ ╶┴╴ ╰─╴ ms                 │ ╰─╯ ╰─╯   ╰─╯   ╵           │ |
+| │ ━━━━━━━━━━━─────────── 50% │ ━━━━━━━━━━━─────────── 50% │                        ▆▆▆ │ ━━━━ ━━━━ ━━━━ ━━━━ ─────── │ |
+| │ 98.2 MB  total 122 / 198   │ 98.2 MB  highest so far    │ 12 ms  range 12 ms         │ loading world 1,284…        │ |
+| ├ memory  ■ client  ⠒⠒ client + dashboard ────────────────┴──────────── 2m f8 ┬ session ─────────────────────────────┤ |
+| │  150 ┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈ │                                      │ |
+| │                                                                          ⢀⣀ │               ─── + ───              │ |
+| │                                              ⣀⣀⣀⣀⣀⣀⣀⡤⠤⠤⠤⠤⠤⠤⠴⠒⠒⠒⠒⠒⠒⠚⠉⠉⠉⠉⠉⠉⠉  │                                      │ |
+| │                 ⣀⣀⣀⣀⣀⣀⣀⡤⠤⠤⠤⠤⠤⠤⠴⠒⠒⠒⠒⠒⠒⠚⠉⠉⠉⠉⠉⠉⠉⠁               ▁▁▁▁▂▂▂▃▃▃▃▄▄▄ │                                      │ |
+| │   75 ⠒⠒⠒⠚⠉⠉⠉⠉⠉⠉⠉⠁┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈▁▁▁▁▂▂▂▃▃▃▃▄▄▄▅▅▅▅▆▆▆▇▇▇▇█████████████████ │                                      │ |
+| │      ▁▁▁▁▂▂▂▃▃▃▃▄▄▄▅▅▅▅▆▆▆▇▇▇▇█████████████████████████████████████████████ │                                      │ |
+| │      ██████████████████████████████████████████████████████████████████████ │ Natural Disaster Survival            │ |
+| │      ██████████████████████████████████████████████████████████████████████ │ Stickmasterluke                      │ |
+| │      ██████████████████████████████████████████████████████████████████████ │                                      │ |
+| │    0 ██████████████████████████████████████████████████████████████████████ │ place                         189707 │ |
+| │      −5.0s                            −2.5s                             now │ luau                       ○ waiting │ |
+| │ now 98.0  avg 79.5  max 98.0 MB                                             │ stage            world · 1,284 nodes │ |
+| │ budget 198 MB (auto, 10 MB buffer)                                          │ f2 switch game                       │ |
+| ├ activity  all ctrl+e ───────────────────────────────────────────────────────┴────────────────────────────── ● live ┤ |
+| │ 00:00:00 info    Ready. Find a game with F2, or type :sandbox to try Luau locally.                                 │ |
+| │ 00:00:01 info    Starting Natural Disaster Survival…                                                               │ |
+| │ 00:00:04 info    Joined a public server · 17 players                                                               │ |
+| │ 00:00:30 input   › print(#game.Players:GetPlayers())                                                               │ |
+| │ 00:00:30 print   17                                                                                                │ |
+| │                                                                                                                    │ |
+| │                                                                                                                    │ |
+| │                                                                                                                    │ |
+| │                                                                                                                    │ |
+| │                                                                                                                    │ |
+| ├ luau ○ waiting ───────────────────────────────────────────────────────────────────── enter run · alt+enter newline ┤ |
+| │  1  -- write Luau here; Enter runs, Alt+Enter adds a line                                                          │ |
+| │                                                                                                                    │ |
+| ╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────── 1:1 ╯ |
+|                                                                                                                        |
+|  ctrl+k  actions   f2  games   alt+1/2/3  views   ctrl+t  theme   ctrl+d  leave   f1  help   ctrl+q  quit              |
+-- style --
+|abbbbcccdddddddddddddddddddddddddeeeeeeeeeeeeeeeaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaffaaaaaaaccaaaaaaaaa|
+|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|
+|aghbbbbbbbbbbbbheeeeeeeeeeegeeeeeeeeeeegggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggaaaaaaaeeeeeeeeeegga|
+|agaeeeeeeaaaaaaaaaaaaaaccccccagaeeeeaaaaaaaaaaaaaaacccccccagaeeeeeeeaaaaaaaaaacccccccccagaeeeeeeeeeaaaaaaaaaaaaaaaaaaaga|
+|agaaaaaaaaaaaaaaaaaaaaaaaaaaaagaaaaaaaaaaaaaaaaaaaaaaaaaaaagaaaaaaaaaaaaaaaaaaaaaaaaaaaagaaaaaaaaaaaaaaaaaaaaaaaaaaaaaga|
+|agaaaaaaaaaaaaaaaaaaaaaaaaaaaagaaaaaaaaaaaaaaaaaaaaaaaaaaaagaaaaaaaaaaaaaaaaaaaaaaaaaaaagaaaaaaaaaaaaaaaaaaaaaaaaaaaaaga|
+|agaaaaaaaaaaaaaaaeeaaaaaaaaaaagaaaaaaaaaaaaaaaeeaaaaaaaaaaagaaaaaaaaaeeaaaaaaaaaaaaaaaaagaaaaaaaaaaaaaaaaaaaaaaaaaaaaaga|
+|agahhhhhhhhhhhgggggggggggaaaaagahhhhhhhhhhhgggggggggggaaaaagaaaaaaaaaaaaaaaaaaaaahhhhhhagaiiiiaiiiiaiiiiaffffagggggggaga|
+|agaaaaaeeeeeeeeeeeaaaeeeeeeaaagaaaaaeeeccccccccccccccccaaaagaaaeeeeeeeeeeeaaeeeaaaaaaaaagaeeeeeeeeeeeeeeeeeeeeaaaaaaaaga|
+|aggddddddgghheeeeeeeeeeeeeeeeeeeeeeeeeeeeegggggggggggggggggggggggggggggggaacccgggdddddddggggggggggggggggggggggggggggggga|
+|agaacccaggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggagaaaaaaaaaajjjjjjjjjjjjjjjjjjaaaaaaaaaaga|
+|agaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaeeagaaaaaaaaaajjjjjkkklllkkkjjjjaaaaaaaaaaga|
+|agaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaeeeeeeeeeeeeeeeeeeeeeeeeeeeeeaagaaaaaaaaaajjjjjjjjjjjjjjjjjjaaaaaaaaaaga|
+|agaaaaaaaaaaaaaaaaaeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeaaaaaaaaaaaaaaahhhhhhhhhhhhhhagaaaaaaaaaajjjjjjjjjjjjjjjjjjaaaaaaaaaaga|
+|agaaaccaeeeeeeeeeeeegggggggggggggggghhhhhhhhhhhhhhhhhhhhhhhhhhhhmmmmmmmmmmmmmmagaaaaaaaaaajjjjjjjjjjjjjjjjjjaaaaaaaaaaga|
+|agaaaaaahhhhhhhhhhhhhhhhhhhhhhhhhhhhnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnagaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaga|
+|agaaaaaaooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooagadddddddddddddddddddddddddaaaaaaaaaaaaga|
+|agaaaaaappppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppagaeeeeeeeeeeeeeeeaaaaaaaaaaaaaaaaaaaaaaga|
+|agaaaaaaqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqagaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaga|
+|agaaaacarrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrragaeeeeeaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaga|
+|agaaaaaacccccaaaaaaaaaaaaaaaaaaaaaaaaaaaacccccaaaaaaaaaaaaaaaaaaaaaaaaaaaaacccagaeeeeaaaaaaaaaaaaaaaaaaaaaaacceeeeeeeaga|
+|agaeeeeddddeeeeeeaaaaeeeeeeaaaaeeeaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagaeeeeeaaaaaaaaaaaafffffffffffffffffffaga|
+|agaeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaagaaaeeeeeeeeeeeeaaaaaaaaaaaaaaaaaaaaaaaga|
+|aggddddddddggssscccccccggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggiieeeegga|
+|agaccccccccceeeeeeeesssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaga|
+|agaccccccccceeeeeeeesssssssssssssssssssssssssssssssssssaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaga|
+|agaccccccccceeeeeeeesssssssssssssssssssssssssssssssssssaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaga|
+|agacccccccccttttttttttsssssssssssssssssssssssssssssssssaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaga|
+|agacccccccccaaaaaaaassaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaga|
+|agaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaga|
+|agaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaga|
+|agaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaga|
+|agaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaga|
+|agaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaga|
+|ahhddddhcceeeeeeehhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhaaaaaeeeeeeeaaaaaaaaaeeeeeeeehha|
+|ahjuuuuvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvjha|
+|ahjjjjjlllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllljha|
+|ahhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhheeehha|
+|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|
+|awwwwwwwweeeeeeeeeewwwweeeeeeeewwwwwwwwwwweeeeeeeewwwwwwwweeeeeeeewwwwwwwweeeeeeeewwwweeeeeeewwwwwwwweeeeeeeaaaaaaaaaaaa|
+-- legend --
+a fg #f4f3f7 bg #09080b
+b fg #b49cff bg #09080b bold
+c fg #5f5c6a bg #09080b
+d fg #f4f3f7 bg #09080b bold
+e fg #8f8c9a bg #09080b
+f fg #e8c391 bg #09080b
+g fg #2e2b37 bg #09080b
+h fg #9362f4 bg #09080b
+i fg #7fd6a4 bg #09080b
+j fg #f4f3f7 bg #0f0e13
+k fg #2e2b37 bg #0f0e13
+l fg #5f5c6a bg #0f0e13
+m fg #6746ae bg #09080b
+n fg #6242a5 bg #09080b
+o fg #5c3e9b bg #09080b
+p fg #563b92 bg #09080b
+q fg #503789 bg #09080b
+r fg #4b3380 bg #09080b
+s fg #c9c6d2 bg #09080b
+t fg #b49cff bg #09080b
+u fg #b49cff bg #1c1a23
+v fg #5f5c6a bg #1c1a23
+w fg #f4f3f7 bg #1c1a23

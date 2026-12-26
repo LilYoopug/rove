@@ -1,0 +1,76 @@
+# stopped 80x24 · dark theme · truecolor
+-- text --
+|rove / local Luau sandbox  offline · fixture world             ● error  00:00:47|
+|╭━ 1 overview ━ 2 console ─ 3 network ┬──────────────────┬─── ctrl+k commands ─╮|
+|│ memory   28.5 MB │ peak     48.0 MB │ latency        — │ worker time stopped │|
+|├ memory  ■ client  ⠒⠒ client + dashboard ───────────────┴────────────── 2m f8 ┤|
+|│   80 ┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈ │|
+|│      ⣀⣀⣀⣀⣀⣀⣠⠤⠤⢤⣀⣀⣀⣀⣀⣀⣀⡤⠤⠤⣄⣀⣀⣀⣀⣀⣀⣠⠤⠤⢤⣀⣀⣀⣀⣀⣀⣀⡤⠤⠤⣄⣀⣀⡀                           │|
+|│   40 ┈┈┈▁▁▁▁▂▂▂▁┈┈▁▁▁▁▂▂▂▁┈┈▁▁▁▁▁▂▂▂┈┈┈▁▁▁▁▂▂▂▁┈┈⠳⡄┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈┈ │|
+|│      ████████████████████████████████████████████▃⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉⠉ │|
+|│      █████████████████████████████████████████████▆▇▇▇▇▇▇▆▇▇▇▇▇▇▇▆▇▇▇▇▇▇▆▇▇▇ │|
+|│    0 ███████████████████████████████████████████████████████████████████████ │|
+|│      −47s                             −24s                               now │|
+|│ now 24.6  avg 35.3  max 43.6 MB   budget 128 MB (auto, 10 MB buffer)         │|
+|├ activity  all ctrl+e ──────────────────────────────────────────────── ● live ┤|
+|│ 00:00:14 print   tick 2 1                                                    │|
+|│ 00:00:14 result  [0,"Workspace"]                                             │|
+|│ 00:00:18 warn    low fuel                                                    │|
+|│ 00:00:21 error   runtime error: LocalScript:1: the bridge is out             │|
+|│ 00:00:21 job     #3 · failed                                                 │|
+|├ luau ● ready ───────────────────────────────── enter run · alt+enter newline ┤|
+|│  1  -- edit, then Enter                                                      │|
+|│  2  local t = { 1, 2.5, "three", nil, true }                                 │|
+|│  3  for k, v in pairs(t) do print(k, v) end                                  │|
+|╰──────────────────────────────────────────────────────────────────────── 3:40 ╯|
+| ctrl+k  actions   f2  games   alt+1/2/3  views   f1  help   ctrl+q  quit       |
+-- style --
+|aaaabbbccccccccccccccccccdddddddddddddddddddddddddeeeeeeeeeeeeefffffffbbeeeeeeee|
+|ghaaaaaaaaaaaahdddddddddddgdddddddddddgggggggggggggggggggggggeeeeeeeddddddddddgg|
+|geddddddeeeeeeedddegeddddeeeeeeeeedddegedddddddeeeeeeeedegedddddddddddefffffffeg|
+|ggccccccgghhdddddddddddddddddddddddddddddggggggggggggggggggggggggggggggggeebbbgg|
+|geeebbegggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggeg|
+|geeeeeedddddddddddddddddddddddddddddddddddddddddddddeeeeeeeeeeeeeeeeeeeeeeeeeeeg|
+|geeebbeggghhhhhhhhgghhhhhhhhgghhhhhhhhggghhhhhhhhggddgggggggggggggggggggggggggeg|
+|geeeeeehhhiiiiiiiihhiiiiiiiihhiiiiiiiihhhiiiiiiiihhhddddddddddddddddddddddddddeg|
+|geeeeeejjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjhhhhhhhhhhhhhhhhhhhhhhhhhheg|
+|geeeebekkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkeg|
+|geeeeeebbbbeeeeeeeeeeeeeeeeeeeeeeeeeeeeebbbbeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeebbbeg|
+|geddddccccddddddeeeeddddddeeeedddbbbddddddddddddddddddddddddddddddddddeeeeeeeeeg|
+|ggccccccccgglllbbbbbbbggggggggggggggggggggggggggggggggggggggggggggggggggmmddddgg|
+|gebbbbbbbbbeeeeeeeelllllllleeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeg|
+|gebbbbbbbbbmmmmmmmmllllllllllllllleeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeg|
+|gebbbbbbbbbnnnnnnnnlllllllleeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeg|
+|gebbbbbbbbbfffffffffffffffffffffffffffffffffffffffffffffffffffffffeeeeeeeeeeeeeg|
+|gebbbbbbbbbbbbbbbbbllllllllllleeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeg|
+|hhcccchmmlllllhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhheeeeedddddddeeeeeeeeeddddddddhh|
+|hoppppqqqqqqqqqqqqqqqqqqqooooooooooooooooooooooooooooooooooooooooooooooooooooooh|
+|hopppprrrrrssssssstsstttssuuuuuuussrrrssrrrrssoooooooooooooooooooooooooooooooooh|
+|hovvvvvvvwwwwwwvvwxxxxxwwwwvvwxxxxxwwwwwwwvvvxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxoh|
+|hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhddddhh|
+|xxxxxxxxddddddddddxxxxddddddddxxxxxxxxxxxddddddddxxxxdddddddxxxxxxxxdddddddeeeee|
+-- legend --
+a fg #b49cff bg #09080b bold
+b fg #5f5c6a bg #09080b
+c fg #f4f3f7 bg #09080b bold
+d fg #8f8c9a bg #09080b
+e fg #f4f3f7 bg #09080b
+f fg #f0707a bg #09080b
+g fg #2e2b37 bg #09080b
+h fg #9362f4 bg #09080b
+i fg #6242a5 bg #09080b
+j fg #583c95 bg #09080b
+k fg #4f3686 bg #09080b
+l fg #c9c6d2 bg #09080b
+m fg #7fd6a4 bg #09080b
+n fg #e8c391 bg #09080b
+o fg #f4f3f7 bg #0f0e13
+p fg #5f5c6a bg #0f0e13
+q fg #5f5c6a bg #0f0e13 italic
+r fg #b49cff bg #0f0e13
+s fg #c9c6d2 bg #0f0e13
+t fg #e8c391 bg #0f0e13
+u fg #a3d7b0 bg #0f0e13
+v fg #b49cff bg #1c1a23
+w fg #c9c6d2 bg #1c1a23
+x fg #f4f3f7 bg #1c1a23

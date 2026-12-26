@@ -1,0 +1,31 @@
+# too-small 40x12 · dark theme · truecolor
+-- text --
+|                                        |
+|                                        |
+|                                        |
+|                                        |
+|                  rove                  |
+|                                        |
+|       needs 44 × 16 · now 40 × 12      |
+|              ctrl+q quits              |
+|                                        |
+|                                        |
+|                                        |
+|                                        |
+-- style --
+|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|
+|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|
+|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|
+|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|
+|aaaaaaaaaaaaaaaaaabbbbaaaaaaaaaaaaaaaaaa|
+|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|
+|aaaaaaaccccccaaaaaaaccccccccccccccaaaaaa|
+|aaaaaaaaaaaaaaaaaaaaccccccaaaaaaaaaaaaaa|
+|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|
+|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|
+|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|
+|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|
+-- legend --
+a fg #f4f3f7 bg #09080b
+b fg #b49cff bg #09080b bold
+c fg #8f8c9a bg #09080b
