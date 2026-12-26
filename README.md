@@ -33,7 +33,7 @@ rust-client/target/release/rove serve --snapshot tests/fixtures/world_snapshot.j
 
 the old c++ host stays in `runtime` for comparison with `--no-default-features`. it is not compiled by the normal build. some legacy compatibility helpers are still unported; [the migration notes](docs/rust-host.md) list the gaps and the local engine smoke command.
 
-`--lightweight` is optional on live joins. it drops visual/audio asset properties to save ram, so scripts can't read those properties in that mode. this is still a work in progress.
+`--lightweight` is optional on live joins. it drops visual/audio asset properties to save ram, so in that mode scripts read those properties as their defaults (mostly an empty asset id) instead of the game's assets. this is still a work in progress.
 
 to run the rust tests:
 

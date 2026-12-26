@@ -6616,11 +6616,11 @@ fn get_property_from_node(world: &World, id: &str, key: &str, node: &Node) -> ml
             return Ok(json!(""));
         }
     }
-    if world.lightweight_assets && super::world_aliases::is_lightweight_asset(key) {
-        return Err(mlua::Error::RuntimeError(format!(
-            "property '{key}' unavailable in lightweight asset mode"
-        )));
-    }
+    // An asset property lightweight mode dropped (`world_aliases::is_lightweight_asset`) is
+    // one the world holds no value for, as if the server had left it out, so it reads its
+    // default below. A real client never fails a read of a property its instance has; this
+    // used to be an error, and Bee Swarm's BeeTypes (Decal.Texture) and ~25 modules that
+    // require it stopped on it.
     if !node.server_owned {
         if let Some(default) = super::joint_graph::local_mode_default(&node.class_name, key) {
             return Ok(default);
@@ -7235,11 +7235,7 @@ fn get_property_from_projected(
             return Ok(json!(""));
         }
     }
-    if world.lightweight_assets && super::world_aliases::is_lightweight_asset(key) {
-        return Err(mlua::Error::RuntimeError(format!(
-            "property '{key}' unavailable in lightweight asset mode"
-        )));
-    }
+    // A dropped lightweight asset property reads as an omitted one, as for a held node.
     if projected_complete || world.tolerate_unknown_sets {
         let face = || projected.property("FontFace").ok().flatten();
         if let Some(value) = not_replicated_default(class_name, key, face) {

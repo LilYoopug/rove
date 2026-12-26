@@ -1,6 +1,7 @@
 //! the opt-in lightweight mode drops the listed visual/audio asset properties.
 //! instance ids, parents, attributes, gameplay fields and physics inputs stay.
-//! scripts can still use those; omitted asset properties report unavailable.
+//! scripts can still use those; an omitted asset property reads its default (mostly an
+//! empty asset id), as one the server left out would.
 use std::{collections::HashSet, sync::OnceLock};
 use serde_json::{Map, Value};
 

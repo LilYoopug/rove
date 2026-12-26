@@ -283,7 +283,7 @@ impl Harness {
 }
 
 #[test]
-fn lightweight_omitted_asset_reports_error_and_supported_local_assets_remain_readable() {
+fn lightweight_omitted_asset_reads_its_default_and_supported_local_assets_remain_readable() {
     let mut raw=raw_snapshot();
     raw["lightweight_assets"]=json!(true);
     raw["nodes"].as_array_mut().unwrap().push(json!({
@@ -294,8 +294,10 @@ fn lightweight_omitted_asset_reports_error_and_supported_local_assets_remain_rea
     assert_eq!(harness.run(r#"
         local part=workspace:FindFirstChild("SharedProbe")
         local visual=part:FindFirstChild("Visual")
-        local ok,message=pcall(function()return visual.ColorMap end)
-        assert(not ok and string.find(message,"lightweight asset mode",1,true))
+        -- A dropped asset reads like one the server left out, never as an error.
+        local ok,value=pcall(function()return visual.ColorMap end)
+        assert(ok and value=="",tostring(value))
+        assert(visual.ColorMapContent.SourceType==Enum.ContentSourceType.None)
         assert(part.Position.X==1 and part.Size.X==4)
         local image=Instance.new("ImageLabel")
         image.Image="rbxassetid://123"
