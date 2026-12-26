@@ -799,7 +799,7 @@ fn join_session(
             add_join_outcome(&report, &mut public);
             public["script_catalog"] = report["engine_runtime"]["script_catalog"].clone();
             public["delivery_stage_timings"] = report["engine_runtime"]["delivery_stage_timings"].clone();
-            for key in ["frame_stage_timings", "actor_stage_timings"] { public[key] = report["engine_runtime"]["runtime"]["diagnostics"][key].clone(); }
+            for key in ["frame_stage_timings", "actor_stage_timings", "gui_layout_watched"] { public[key] = report["engine_runtime"]["runtime"]["diagnostics"][key].clone(); }
             public["host_stage_timings"] = report["engine_runtime"]["runtime"]["diagnostics"]["host_stage_timings"].clone();
             public["vm_stage_timings"] = report["engine_runtime"]["vm_stage_timings"].clone();
             // AFK mode's frame counts and wake-ups; the animation rig cache; local simulation frames.

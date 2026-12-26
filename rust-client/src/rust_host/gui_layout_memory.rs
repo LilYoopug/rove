@@ -763,6 +763,13 @@ fn fresh(world: &world::World, id: &str) -> bool {
     made_since(world, world.gui_memory.laid_out.get(), id)
 }
 
+/// No layout has had `id` where it is: it was made, or given a GUI parent,
+/// since the engine last laid out (a frame went by, or a script read a
+/// layout value).
+pub(in crate::rust_host) fn new_since_layout(world: &world::World, id: &str) -> bool {
+    fresh(world, id) || world.gui_memory.gained.borrow().contains(id)
+}
+
 /// Before `Position` or `AnchorPoint` of `id` is written: an object
 /// destroyed with its tree stays where its last layout had it, which until
 /// now could be worked out from what it holds.

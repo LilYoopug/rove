@@ -416,6 +416,8 @@ mod gui_layout_rules_tests;
 #[cfg(test)]
 mod gui_real_probe_tests;
 #[cfg(test)]
+mod gui_layout_events_tests;
+#[cfg(test)]
 mod event_pins_session_tests;
 #[cfg(test)]
 mod event_pins_tag_tests;

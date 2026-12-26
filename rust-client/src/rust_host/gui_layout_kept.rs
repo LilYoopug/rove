@@ -26,6 +26,12 @@
 //! to the tree or drops everything here (`forget`), and the styles of a
 //! StyleSheet, which restyle an object without writing it: with one in the
 //! world nothing outlives a change.
+//!
+//! Which trees went is also what tells `layout_events` where the layout
+//! values scripts watch may have changed: each dropped root is noted for it
+//! (`take_dropped`), and every time all of them go at once (another world,
+//! another screen, `forget`, idleness) `RESETS` counts it. A tree that holds
+//! a watched value is pinned: room is made, and idleness lets go, without it.
 
 use super::*;
 use std::borrow::Cow;
@@ -36,6 +42,9 @@ use std::hash::{Hash, Hasher};
 const MAX_TREES: usize = 256;
 /// Frames without a read after which everything kept is let go.
 const IDLE_FRAMES: u32 = 600;
+/// The most dropped roots noted between two `take_dropped`; past it they
+/// all count as dropped.
+const MAX_DROPPED: usize = 4096;
 
 /// What layout passes work out on the way to their boxes (the fields of
 /// `LayoutScratch` by these names).
@@ -89,11 +98,20 @@ struct KeptLayout {
     /// Frames since a script last read a layout value.
     idle: u32,
     frames: u32,
+    /// The roots dropped since `take_dropped` last asked, and whether more
+    /// went than that (or all of them at once).
+    dropped: Vec<Arc<str>>,
+    dropped_all: bool,
 }
 
 thread_local! {
     static KEPT: RefCell<Option<KeptLayout>> = const { RefCell::new(None) };
     static LAST_PASS: Cell<u64> = const { Cell::new(0) };
+    /// Times everything kept went at once, other than by `drop_all`.
+    static RESETS: Cell<u64> = const { Cell::new(0) };
+    /// Roots of trees holding a layout value a script watches, with how many
+    /// watched instances each holds (see `pin`).
+    static PINNED: RefCell<HashMap<Arc<str>, u32>> = RefCell::new(HashMap::new());
     /// What `ROVE_GUI_LAYOUT_CACHE=stats` reports: changes looked at, trees
     /// dropped for a member, for where a changed instance is, for what is
     /// above them, and times everything was dropped.
@@ -111,7 +129,7 @@ fn count(which: usize, by: u64) {
 /// The tree a pass reads in: its root, and whether it is in the DataModel.
 #[derive(Clone)]
 pub(super) struct Tree {
-    root: Arc<str>,
+    pub(super) root: Arc<str>,
     pub(super) rooted: bool,
 }
 
@@ -273,12 +291,16 @@ impl KeptLayout {
             clock: 0,
             idle: 0,
             frames: 0,
+            dropped: Vec::new(),
+            dropped_all: false,
         }
     }
 
     fn drop_all(&mut self) {
         if !self.trees.is_empty() {
             count(4, 1);
+            self.dropped_all = true;
+            self.dropped = Vec::new();
         }
         self.trees.clear();
         self.owner.clear();
@@ -286,7 +308,16 @@ impl KeptLayout {
     }
 
     fn drop_tree(&mut self, root: &str) {
-        let Some(tree) = self.trees.remove(root) else { return };
+        let Some((root, tree)) = self.trees.remove_entry(root) else { return };
+        if !self.dropped_all {
+            if self.dropped.len() < MAX_DROPPED {
+                self.dropped.push(Arc::clone(&root));
+            } else {
+                self.dropped_all = true;
+                self.dropped = Vec::new();
+            }
+        }
+        let root = root.as_ref();
         for member in &tree.members {
             if self.owner.get(member).is_some_and(|owner| owner.as_ref() == root) {
                 self.owner.remove(member);
@@ -412,13 +443,24 @@ impl KeptLayout {
         Some(Tree { root, rooted: tree.rooted })
     }
 
-    /// Lets the trees read longest ago go when there are too many.
+    /// Lets the trees read longest ago go when there are too many. A pinned
+    /// tree stays, and does not count.
     fn make_room(&mut self) {
-        if self.trees.len() < MAX_TREES {
+        let pinned = PINNED.with(|pinned| {
+            let pinned = pinned.borrow();
+            if pinned.is_empty() { 0 } else { self.trees.keys().filter(|root| pinned.contains_key(*root)).count() }
+        });
+        if self.trees.len() < MAX_TREES + pinned {
             return;
         }
-        let mut by_use: Vec<(u64, Arc<str>)> =
-            self.trees.iter().map(|(root, tree)| (tree.used, Arc::clone(root))).collect();
+        let mut by_use: Vec<(u64, Arc<str>)> = PINNED.with(|pinned| {
+            let pinned = pinned.borrow();
+            self.trees
+                .iter()
+                .filter(|(root, _)| !pinned.contains_key(*root))
+                .map(|(root, tree)| (tree.used, Arc::clone(root)))
+                .collect()
+        });
         by_use.sort_unstable_by_key(|(used, _)| *used);
         for (_, root) in by_use.into_iter().take(MAX_TREES / 2) {
             self.drop_tree(&root);
@@ -482,6 +524,9 @@ fn with_kept<R>(ctx: &WorldRef, f: impl FnOnce(&mut KeptLayout, &world::World) -
                 }
             }
             other => {
+                if other.is_some() {
+                    reset();
+                }
                 started(match other {
                     None => Started::First,
                     Some(kept) if kept.world != world.uid => Started::World,
@@ -601,6 +646,7 @@ pub(in crate::rust_host) fn forget() {
         if let Ok(mut slot) = cell.try_borrow_mut() {
             if slot.is_some() {
                 started(Started::Forgotten);
+                reset();
             }
             *slot = None;
         }
@@ -615,6 +661,7 @@ pub(in crate::rust_host) fn forget_tree(ctx: &WorldRef, id: &str) {
         let Some(kept) = slot.as_mut() else { return };
         let Ok(world) = ctx.try_borrow() else {
             started(Started::Unknown);
+            reset();
             *slot = None;
             return;
         };
@@ -629,8 +676,105 @@ pub(in crate::rust_host) fn forget_tree(ctx: &WorldRef, id: &str) {
             Some(root) => kept.drop_tree(&root),
             None => {
                 started(Started::Unknown);
+                reset();
                 *slot = None;
             }
+        }
+    });
+}
+
+/// Everything kept went at once: whatever watched the trees it held has to
+/// look again at all of them.
+fn reset() {
+    RESETS.with(|resets| resets.set(resets.get().wrapping_add(1)));
+}
+
+/// The trees dropped since the caller last asked (see `take_dropped`).
+pub(super) enum Dropped {
+    Roots(Vec<Arc<str>>),
+    /// Every tree, or more than were noted one by one.
+    All,
+}
+
+/// The roots of the trees dropped since the last call, after catching up
+/// with the world's changes. `seen` is the caller's count of `RESETS`: a
+/// reset since it was taken drops every tree. Asking keeps nothing from
+/// going idle: only reads do.
+/// With `screen`, a screen that changed since what is kept was laid out on
+/// it drops everything now; without, the next read or frame finds that.
+pub(super) fn take_dropped(ctx: &WorldRef, seen: &mut u64, screen: bool) -> Dropped {
+    KEPT.with(|cell| {
+        let Ok(mut slot) = cell.try_borrow_mut() else { return Dropped::All };
+        let Ok(world) = ctx.try_borrow() else { return Dropped::All };
+        let mut roots = Vec::new();
+        let mut all = false;
+        match slot.as_mut() {
+            Some(kept) if kept.world == world.uid => {
+                let display = if screen { display_key(&DisplayInfo::from_world(&world)) } else { kept.display };
+                if kept.display != display {
+                    // The screen changed: nothing kept holds, as the next
+                    // read would find.
+                    started(Started::Display);
+                    reset();
+                    *slot = Some(KeptLayout::new(&world, display));
+                } else {
+                    if kept.epoch != world.nodes.epoch() {
+                        kept.catch_up(&world);
+                    }
+                    roots = std::mem::take(&mut kept.dropped);
+                    all = std::mem::take(&mut kept.dropped_all);
+                }
+            }
+            // Nothing, or another world's: `RESETS` tells what went.
+            _ => {}
+        }
+        let resets = RESETS.with(Cell::get);
+        if *seen != resets {
+            *seen = resets;
+            all = true;
+        }
+        if all { Dropped::All } else { Dropped::Roots(roots) }
+    })
+}
+
+/// The root of the tree `id` is kept with, made now if there is none:
+/// what is above it and on the way to it are then watched for changes.
+pub(super) fn root_of(ctx: &WorldRef, id: &str) -> Option<Arc<str>> {
+    tree_of(ctx, id).map(|tree| tree.root)
+}
+
+/// The root of the tree `id` is kept with, when one is: no tree is made,
+/// and nothing is caught up (as `take_dropped` just did).
+pub(super) fn kept_root(ctx: &WorldRef, id: &str) -> Option<Arc<str>> {
+    KEPT.with(|cell| {
+        let slot = cell.try_borrow().ok()?;
+        let kept = slot.as_ref()?;
+        (kept.world == ctx.try_borrow().ok()?.uid).then(|| kept.owner.get(id).cloned()).flatten()
+    })
+}
+
+/// `root_of` for each of `ids`, with one look at what is kept: `None` for
+/// one `live` says is gone (or the world does not place). `None` in all when
+/// what is kept cannot be reached now.
+pub(super) fn roots_of(ctx: &WorldRef, ids: &[Arc<str>], live: &[bool]) -> Option<Vec<Option<Arc<str>>>> {
+    with_kept(ctx, |kept, world| {
+        ids.iter()
+            .zip(live)
+            .map(|(id, &live)| if live { kept.tree(world, id, true).map(|tree| tree.root) } else { None })
+            .collect()
+    })
+}
+
+/// Keeps the tree `root` past `make_room` and idleness while `pinned`
+/// watched instances are in it.
+pub(super) fn pin(root: &Arc<str>, delta: i32) {
+    // Also while the thread ends (a VM dropped then lets go of its pins).
+    let _ = PINNED.try_with(|pinned| {
+        let Ok(mut pinned) = pinned.try_borrow_mut() else { return };
+        let count = pinned.entry(Arc::clone(root)).or_insert(0);
+        *count = count.saturating_add_signed(delta);
+        if *count == 0 {
+            pinned.remove(root.as_ref());
         }
     });
 }
@@ -652,8 +796,24 @@ pub(in crate::rust_host) fn frame(ctx: &WorldRef) {
         kept.idle += 1;
         if kept.idle > IDLE_FRAMES {
             started(Started::Idle);
-            *slot = None;
-            return;
+            // What holds a watched value stays: its changes are how the
+            // values are known to change (see `layout_events`).
+            let unpinned: Vec<Arc<str>> = PINNED.with(|pinned| {
+                let pinned = pinned.borrow();
+                if pinned.is_empty() {
+                    return Vec::new();
+                }
+                kept.trees.keys().filter(|root| !pinned.contains_key(*root)).cloned().collect()
+            });
+            if unpinned.len() == kept.trees.len() {
+                reset();
+                *slot = None;
+                return;
+            }
+            for root in unpinned {
+                kept.drop_tree(&root);
+            }
+            kept.idle = 0;
         }
         if kept.epoch != world.nodes.epoch() {
             kept.catch_up(&world);

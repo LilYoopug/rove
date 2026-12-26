@@ -8,7 +8,10 @@ pub(crate) struct StageTiming {
 }
 impl StageTiming {
     pub(crate) fn observe(&mut self, started: Instant) {
-        let us = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
+        self.observe_spent(started.elapsed());
+    }
+    pub(crate) fn observe_spent(&mut self, spent: std::time::Duration) {
+        let us = spent.as_micros().min(u64::MAX as u128) as u64;
         self.calls += 1;
         self.total_us = self.total_us.saturating_add(us);
         self.max_us = self.max_us.max(us);

@@ -8883,6 +8883,10 @@ fn set_property_value_watched(
             // The old asset unloads (and a held one loads) before SoundId signals.
             super::playback::sound_loading::asset_written(lua, ctx, id, &value)?;
         }
+        if key == "Text" && class.as_deref() == Some("TextBox") {
+            // Its TextBounds is measured at once, and signals first.
+            super::gui::layout_events::text_box_text_written(lua, ctx, id)?;
+        }
         emit_property_changed(lua, ctx, id, key)?;
         derived_changed(lua, false)?;
         if class.as_deref() == Some("ControllerPartSensor")
@@ -9190,6 +9194,7 @@ pub(crate) fn watch_property_signal(
     super::playback::watch_sound_load(lua, ctx, id, key)?;
     super::custom_events::watch(lua, key);
     super::joint_graph::watch_signal(lua, ctx, id, key)?;
+    super::gui::layout_events::watch(lua, ctx, id, key);
     super::geometry::mass_events::watch_signal(lua, ctx, id, key)
 }
 

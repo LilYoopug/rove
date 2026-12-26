@@ -30,6 +30,8 @@ pub(super) mod interaction;
 pub(super) mod layout_memory;
 #[path = "gui_layout_kept.rs"]
 mod kept;
+#[path = "gui_layout_events.rs"]
+pub(super) mod layout_events;
 
 const MAX_DEPTH: usize = 128;
 /// Layouts of each kind a pass remembers the answer of; the oldest go first.
@@ -2794,36 +2796,48 @@ fn text_bounds(lua: &mlua::Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Option
     if !is_text_object(ctx, id) {
         return Ok(None);
     }
+    layout_events::before_read(lua, ctx, id);
+    let bounds = text_bounds_value(ctx, id).map_err(err)?;
+    display_vector(lua, bounds[0], bounds[1]).map(Some)
+}
+
+/// TextBounds of the text object `id`, as a script reads it.
+fn text_bounds_value(ctx: &WorldRef, id: &str) -> Result<[f64; 2], String> {
     // Roblox (checked): text outside the DataModel is laid out nowhere
     // (TextBounds 0, 0, TextFits false), with a parent or without: a label in
     // a ScreenGui that was never parented, or in another label (real 0.751
     // client, 24 Dec 2026, probe gui2).
     if !gui_tree_is_rooted(ctx, id) {
-        return display_vector(lua, 0., 0.).map(Some);
+        return Ok([0., 0.]);
     }
-    let (bounds, _, _) = measured_text_box(ctx, id, true).map_err(err)?;
-    display_vector(lua, bounds[0], bounds[1]).map(Some)
+    let (bounds, _, _) = measured_text_box(ctx, id, true)?;
+    Ok(bounds)
 }
 
-fn text_fits(_: &mlua::Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Option<mlua::Value>> {
+fn text_fits(lua: &mlua::Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Option<mlua::Value>> {
     if !is_text_object(ctx, id) {
         return Ok(None);
     }
+    layout_events::before_read(lua, ctx, id);
+    Ok(Some(mlua::Value::Boolean(text_fits_value(ctx, id).map_err(err)?)))
+}
+
+/// TextFits of the text object `id`, as a script reads it (and as the
+/// engine keeps it).
+fn text_fits_value(ctx: &WorldRef, id: &str) -> Result<bool, String> {
     // Outside the DataModel text is not measured and TextFits stays what it
     // last was: true for a label that fitted, after its ScreenGui or the
     // label itself is unparented and after a Size of 5x5 out there; false for
     // one never laid out in the DataModel (real 0.751 client, 24 Dec 2026,
     // probes gui3 and gui4).
     if !gui_tree_is_rooted(ctx, id) {
-        return Ok(Some(mlua::Value::Boolean(last_text_fits(ctx, id))));
+        return Ok(last_text_fits(ctx, id));
     }
-    let fits = text_fits_now(ctx, id).map_err(err)?;
-    {
-        let world = ctx.borrow();
-        let shared = world.nodes.shared_id(id).unwrap_or_else(|| Arc::from(id));
-        world.gui_memory.note_text_fits(shared, fits);
-    }
-    Ok(Some(mlua::Value::Boolean(fits)))
+    let fits = text_fits_now(ctx, id)?;
+    let world = ctx.borrow();
+    let shared = world.nodes.shared_id(id).unwrap_or_else(|| Arc::from(id));
+    world.gui_memory.note_text_fits(shared, fits);
+    Ok(fits)
 }
 
 /// TextFits of a text object outside the DataModel: what it last read
@@ -8457,29 +8471,63 @@ fn absolute_value(
 ) -> mlua::Result<Option<mlua::Value>> {
     // TextChatService's configurations are not GUI objects: they hold what
     // the chat UI wrote as it laid out (see `chat_config_box`).
-    let b = if world::is_a(ctx, id, "TextChatConfigurations") {
+    let placed = if world::is_a(ctx, id, "TextChatConfigurations") {
         if !matches!(key, "AbsoluteSize" | "AbsolutePosition") || class_is(ctx, id, "BubbleChatConfiguration") {
             return Ok(None);
         }
         let display = DisplayInfo::from_world(&ctx.borrow());
-        chat_config_box(ctx, id, display)
+        let b = chat_config_box(ctx, id, display);
+        let origin = screen_corner(ctx, id);
+        Placed::of(b, origin)
     } else {
-        absolute_box(ctx, id)
+        // The engine lays the tree out before it answers (see `layout_events`).
+        if world::is_a(ctx, id, "GuiBase2d") {
+            layout_events::before_read(lua, ctx, id);
+        }
+        placed_box(ctx, id)
     };
     match key {
-        "AbsoluteSize" => display_vector(lua, b.w, b.h).map(Some),
-        "AbsolutePosition" => {
-            let origin = screen_corner(ctx, id);
-            display_vector(
-                lua,
-                corner_from_centre(b.x, b.w, origin[0]),
-                corner_from_centre(b.y, b.h, origin[1]),
-            )
-            .map(Some)
-        }
-        "AbsoluteRotation" => super::values::from_json(lua, &json!(b.rotation)).map(Some),
+        "AbsoluteSize" => display_vector(lua, placed.size[0], placed.size[1]).map(Some),
+        "AbsolutePosition" => display_vector(lua, placed.position[0], placed.position[1]).map(Some),
+        "AbsoluteRotation" => super::values::from_json(lua, &json!(placed.rotation)).map(Some),
         _ => Ok(None),
     }
+}
+
+/// A GUI object's AbsolutePosition, AbsoluteSize and AbsoluteRotation as a
+/// script reads them, and where the screen's corner is in the coordinates
+/// the position counts from (see `screen_corner`).
+#[derive(Clone, Copy, Debug)]
+struct Placed {
+    position: [f64; 2],
+    size: [f64; 2],
+    rotation: f64,
+    corner: [f64; 2],
+}
+
+impl Placed {
+    /// A child of a rotated object sits where the rotation takes its middle,
+    /// upright: in a 100x50 frame at 10, 20 turned 30 degrees, a 50x25 child
+    /// at 5, 5 reads AbsolutePosition 21.4295, 16.0048 and AbsoluteRotation
+    /// 30 (real 0.751 client, 26 Dec 2026, probe abs1 G10).
+    fn of(b: Box2, corner: [f64; 2]) -> Self {
+        let shown = b.screen();
+        Placed {
+            position: [
+                corner_from_centre(shown.x, b.w, corner[0]),
+                corner_from_centre(shown.y, b.h, corner[1]),
+            ],
+            size: [b.w, b.h],
+            rotation: b.rotation,
+            corner,
+        }
+    }
+}
+
+/// `Placed` for the GuiBase2d `id`, laid out as a script read lays it out.
+fn placed_box(ctx: &WorldRef, id: &str) -> Placed {
+    let b = absolute_box(ctx, id);
+    Placed::of(b, screen_corner(ctx, id))
 }
 /// Where the screen's corner is in the coordinates `id` is laid out in: 0,
 /// -58 under a ScreenGui in a window with a 58 pixel topbar, 0, 0 on any
@@ -8642,12 +8690,19 @@ fn absolute_canvas_size(
     if !class_is(ctx, id, "ScrollingFrame") {
         return Ok(None);
     }
+    layout_events::before_read(lua, ctx, id);
+    let canvas = canvas_size_value(ctx, id).map_err(err)?;
+    display_vector(lua, canvas[0], canvas[1]).map(Some)
+}
+
+/// AbsoluteCanvasSize of the ScrollingFrame `id`, as a script reads it.
+fn canvas_size_value(ctx: &WorldRef, id: &str) -> Result<[f64; 2], String> {
     // Roblox (checked): a ScrollingFrame with no parent measures 0, 0.
     if parent(ctx, id).is_none() {
-        return display_vector(lua, 0., 0.).map(Some);
+        return Ok([0., 0.]);
     }
     let disp = DisplayInfo::from_world(&ctx.borrow());
-    let canvas = read_pass(ctx, id, |scratch| -> Result<[f64; 2], String> {
+    read_pass(ctx, id, |scratch| -> Result<[f64; 2], String> {
         // Roblox (checked): measured like AbsoluteSize even when the frame
         // isn't on screen (inside an unparented Frame, or a ScreenGui in
         // ReplicatedStorage), never an error.
@@ -8680,8 +8735,6 @@ fn absolute_canvas_size(
         }
         Ok(canvas)
     })
-    .map_err(err)?;
-    display_vector(lua, canvas[0], canvas[1]).map(Some)
 }
 fn absolute_window_size(
     lua: &mlua::Lua,
@@ -8691,8 +8744,15 @@ fn absolute_window_size(
     if !class_is(ctx, id, "ScrollingFrame") {
         return Ok(None);
     }
+    layout_events::before_read(lua, ctx, id);
+    let window = window_size_value(ctx, id).map_err(err)?;
+    display_vector(lua, window[0], window[1]).map(Some)
+}
+
+/// AbsoluteWindowSize of the ScrollingFrame `id`, as a script reads it.
+fn window_size_value(ctx: &WorldRef, id: &str) -> Result<[f64; 2], String> {
     if parent(ctx, id).is_none() {
-        return display_vector(lua, 0., 0.).map(Some);
+        return Ok([0., 0.]);
     }
     let disp = DisplayInfo::from_world(&ctx.borrow());
     let (box_, canvas) = read_pass(ctx, id, |scratch| -> Result<(Box2, [f64; 2]), String> {
@@ -8708,8 +8768,7 @@ fn absolute_window_size(
         let box_ = box_.normalized();
         let canvas = scroll_canvas_extent_scratch(ctx, id, &shared, box_, scratch);
         Ok((box_, canvas))
-    })
-    .map_err(err)?;
+    })?;
     let axes = {
         let world = ctx.borrow();
         read_prop_parsed(&world, id, "ScrollingDirection", |v| Some(scrolling_axes(v)))
@@ -8727,12 +8786,10 @@ fn absolute_window_size(
     let [can_x, can_y] = scroll_bars_shown(axes, canvas, [box_.w, box_.h], bar);
     // What is left can go below zero; it reads as its size (a 0x0 frame
     // with CanvasSize 0, 1 and bar 5 shows both bars and reads 5, 5).
-    display_vector(
-        lua,
+    Ok([
         (box_.w - if can_y { bar } else { 0. }).abs(),
         (box_.h - if can_x { bar } else { 0. }).abs(),
-    )
-    .map(Some)
+    ])
 }
 
 /// Which scroll bars a ScrollingFrame of `size` shows for its canvas: the
@@ -8751,9 +8808,17 @@ fn canvas_position(lua: &mlua::Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Op
     if !class_is(ctx, id, "ScrollingFrame") {
         return Ok(None);
     }
-    let _ = scroll_by(ctx, id, [0., 0.]);
-    let pos = read_vec2(ctx, id, "CanvasPosition").unwrap_or([0.; 2]);
+    layout_events::before_read(lua, ctx, id);
+    let pos = clamped_canvas_position(ctx, id).1;
     display_vector(lua, pos[0], pos[1]).map(Some)
+}
+
+/// CanvasPosition of the ScrollingFrame `id` before and after its layout
+/// keeps it inside the canvas (which a script read does too).
+fn clamped_canvas_position(ctx: &WorldRef, id: &str) -> ([f64; 2], [f64; 2]) {
+    let before = read_vec2(ctx, id, "CanvasPosition").unwrap_or([0.; 2]);
+    let _ = scroll_by(ctx, id, [0., 0.]);
+    (before, read_vec2(ctx, id, "CanvasPosition").unwrap_or([0.; 2]))
 }
 fn absolute_content_size(
     lua: &mlua::Lua,
@@ -8772,10 +8837,18 @@ fn absolute_content_size(
     ) {
         return Ok(None);
     }
+    layout_events::before_read(lua, ctx, id);
+    let [width, height] = content_size_value(ctx, id, &cls).map_err(err)?;
+    display_vector(lua, width, height).map(Some)
+}
+
+/// AbsoluteContentSize of the layout `id` (of class `cls`), as a script
+/// reads it.
+fn content_size_value(ctx: &WorldRef, id: &str, cls: &str) -> Result<[f64; 2], String> {
     let is_page = cls == "UIPageLayout";
     // Roblox (checked): a layout with no parent lays out nothing.
     let Some(container) = parent(ctx, id) else {
-        return display_vector(lua, 0., 0.).map(Some);
+        return Ok([0., 0.]);
     };
     let disp = DisplayInfo::from_world(&ctx.borrow());
     let (width, height) = read_pass(ctx, id, |scratch| -> Result<(f64, f64), String> {
@@ -8900,10 +8973,9 @@ fn absolute_content_size(
             }
         }
         Ok((width, height))
-    })
-    .map_err(err)?;
+    })?;
     let floor = |v: f64| if v.is_nan() { v } else { v.max(0.) };
-    display_vector(lua, floor(width), floor(height)).map(Some)
+    Ok([floor(width), floor(height)])
 }
 
 /// AbsoluteContentSize of a UIListLayout that placed nothing (see
@@ -8956,9 +9028,15 @@ fn absolute_cell_size(
     if !class_is(ctx, id, "UIGridLayout") {
         return Ok(None);
     }
-    let cell = read_solved_grid(ctx, id, |grid| if grid.collapsed { [0.; 2] } else { grid.cell })
-        .map_err(err)?;
-    let cell = match cell {
+    layout_events::before_read(lua, ctx, id);
+    let cell = cell_size_value(ctx, id).map_err(err)?;
+    display_vector(lua, cell[0], cell[1]).map(Some)
+}
+
+/// AbsoluteCellSize of the UIGridLayout `id`, as a script reads it.
+fn cell_size_value(ctx: &WorldRef, id: &str) -> Result<[f64; 2], String> {
+    let cell = read_solved_grid(ctx, id, |grid| if grid.collapsed { [0.; 2] } else { grid.cell })?;
+    Ok(match cell {
         Some(cell) => cell,
         // Roblox (checked): with no parent the cells are sized against an
         // empty area.
@@ -8966,16 +9044,14 @@ fn absolute_cell_size(
             let disp = DisplayInfo::from_world(&ctx.borrow());
             let area = match parent(ctx, id) {
                 Some(container) => {
-                    read_pass(ctx, id, |scratch| box_for_scratch(ctx, &container, disp, scratch, None, 0))
-                        .map_err(err)?
+                    read_pass(ctx, id, |scratch| box_for_scratch(ctx, &container, disp, scratch, None, 0))?
                         .normalized()
                 }
                 None => Box2 { scale: 1.0, ..Box2::default() },
             };
-            grid_cell_and_padding(ctx, id, area).map_err(err)?.0
+            grid_cell_and_padding(ctx, id, area)?.0
         }
-    };
-    display_vector(lua, cell[0], cell[1]).map(Some)
+    })
 }
 
 /// The columns and rows a grid has in use (see `solve_grid_layout`).
@@ -8987,10 +9063,16 @@ fn absolute_cell_count(
     if !class_is(ctx, id, "UIGridLayout") {
         return Ok(None);
     }
-    let used = read_solved_grid(ctx, id, |grid| if grid.collapsed { [0; 2] } else { grid.used })
-        .map_err(err)?
+    layout_events::before_read(lua, ctx, id);
+    let used = cell_count_value(ctx, id).map_err(err)?;
+    display_vector(lua, used[0], used[1]).map(Some)
+}
+
+/// AbsoluteCellCount of the UIGridLayout `id`, as a script reads it.
+fn cell_count_value(ctx: &WorldRef, id: &str) -> Result<[f64; 2], String> {
+    let used = read_solved_grid(ctx, id, |grid| if grid.collapsed { [0; 2] } else { grid.used })?
         .unwrap_or([0; 2]);
-    display_vector(lua, used[0] as f64, used[1] as f64).map(Some)
+    Ok([used[0] as f64, used[1] as f64])
 }
 
 fn project_players_and_terrain(ctx: &WorldRef, frame: &mut Json) {
