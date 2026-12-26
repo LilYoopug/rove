@@ -129,3 +129,75 @@ fn isr_sender_reuses_caller_buffers_and_clears_on_error() {
     );
     assert!(pkt_buf.is_empty());
 }
+
+/// The real 0.751 client's record body for an owned part's ReplicationPV is
+/// the bare AdaptivePV: this one (class 344, falling, identity rotation) is
+/// from a captured client send, record `0158af2200 5801 0300 04.. 0e00 <body>`.
+const REAL_CLIENT_FALLING_PART_PV: &str = "400460e9091805000067de090000";
+
+fn unhex(text: &str) -> Vec<u8> {
+    (0..text.len()).step_by(2).map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap()).collect()
+}
+
+fn vec3(value: &Value) -> [f64; 3] {
+    std::array::from_fn(|i| value[i].as_f64().unwrap())
+}
+
+/// The body of a record built by `record`, checked against its length prefix.
+fn record_body(record: &[u8], mask_words: usize) -> &[u8] {
+    // reference (scope varint + u32 index) + class u16 + bit count u16 + mask words.
+    let scope = record.iter().position(|b| b & 0x80 == 0).unwrap() + 1;
+    let at = scope + 4 + 4 + mask_words * 8;
+    let length = u16::from_le_bytes([record[at], record[at + 1]]) as usize;
+    let body = &record[at + 2..];
+    assert_eq!(body.len(), length, "the body length covers the rest of the record");
+    body
+}
+
+#[test]
+fn adaptive_record_body_is_the_bare_adaptive_pv_like_the_real_client() {
+    let real = unhex(REAL_CLIENT_FALLING_PART_PV);
+    let decoded = rove_client_core::instance_state::read_adaptive_pv(
+        &mut rove_client_core::wire::Reader::new(&real),
+    )
+    .unwrap();
+    let velocities = &decoded["decoded_velocities"];
+    let frame = PartFrame {
+        id: 1234u64 << 32 | 42,
+        position: vec3(&decoded["position"]),
+        rotation: crate::physics_sender::IDENTITY,
+        linear: vec3(&velocities[0]),
+        angular: vec3(&velocities[1]),
+    };
+    let schema = schema(3, 2);
+    let record = record(&schema, &view(), &frame, true).unwrap();
+    // No byte before the AdaptivePV: a leading one shifted every field and the
+    // server ended the session (DisconnectReceivePacketError, 260).
+    assert_eq!(hex(record_body(&record, 1)), REAL_CLIENT_FALLING_PART_PV);
+}
+
+#[test]
+fn adaptive_records_decode_exactly_with_the_received_isr_reader() {
+    let schema = schema(3, 2);
+    for (position, linear, angular) in [
+        ([-1352.95, 18.93, -1661.74], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]),
+        ([-1352.95, 18.93, -1661.74], [0.0, 1e-9, 0.0], [0.0, 0.0, 0.0]),
+        ([12.0, -12.18, 3.0], [0.0, -24.5, 0.0], [0.5, 0.0, -2.0]),
+    ] {
+        let frame = PartFrame { id: 1234u64 << 32 | 42, position, rotation: crate::physics_sender::IDENTITY, linear, angular };
+        let payload = packet(77, &[record(&schema, &view(), &frame, true).unwrap()]).unwrap();
+        // How a server reads it: per-record format probing on length-prefixed bodies.
+        let decoded = rove_client_core::instance_state::decode_packet_lenient(&payload, &schema, true).unwrap();
+        assert_eq!(decoded.undecodable_records, 0);
+        assert_eq!(decoded.records.len(), 1);
+        let pv = &decoded.records[0].fields["ReplicationPV"];
+        assert_eq!(pv["wire_format"], "adaptive_pv", "{pv}");
+        let strict = rove_client_core::instance_state::decode_packet_adaptive(&payload, &schema).unwrap();
+        assert_eq!(&strict.records[0].fields["ReplicationPV"], pv);
+        for i in 0..3 {
+            assert!((pv["position"][i].as_f64().unwrap() - position[i]).abs() < 0.01, "{pv}");
+            assert!((pv["decoded_velocities"][0][i].as_f64().unwrap() - linear[i]).abs() < 0.01, "{pv}");
+            assert!((pv["decoded_velocities"][1][i].as_f64().unwrap() - angular[i]).abs() < 0.01, "{pv}");
+        }
+    }
+}

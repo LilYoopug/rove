@@ -2116,16 +2116,14 @@ impl ReceivedWorld {
         )
         .unwrap_or(u64::MAX);
         self.owned_parts.legacy_pv_confirmed = self.core.instance_state_legacy_pv_confirmed();
-        // Build frames whenever either PV format is sendable; the encoding
-        // (legacy vs AdaptivePV) is chosen per record below.
-        let legacy_pv_sendable = self.core.instance_state_legacy_pv_sendable();
-        let pv_sendable =
-            legacy_pv_sendable || self.core.instance_state_adaptive_pv_sendable();
+        // Frames are built only once the connection's PV format is known: a
+        // record in the other format ends the session (260).
+        let pv_format = self.core.instance_state_pv_send_format();
         let simulated = self.owned_parts.advance(
             &view,
             &self.rpc_class_parents,
             local_owner,
-            pv_sendable,
+            pv_format.is_some(),
             self.prediction_started.elapsed().as_secs_f64(),
         );
         self.stage_timings
@@ -2157,7 +2155,9 @@ impl ReceivedWorld {
                 }, written.contains(&part.id))
             }).collect()
         };
-        let send_adaptive = !legacy_pv_sendable;
+        // Bodies simulated earlier wait too while the format is unknown again.
+        let parts = if pv_format.is_some() { parts } else { Vec::new() };
+        let send_adaptive = pv_format == Some(rove_client_core::instance_state::PvSendFormat::Adaptive);
         for part in parts {
             match crate::isr_sender::record(schema, &view, &part, send_adaptive) {
                 Ok(record) => {
@@ -4061,7 +4061,8 @@ fn worker(
                             remote_step,
                             contacts: std::mem::take(&mut world.ready_physics_contacts),
                             prepared_at: Instant::now(),
-                            adaptive: !world.core.instance_state_legacy_pv_sendable(),
+                            adaptive: world.core.instance_state_pv_send_format()
+                                == Some(rove_client_core::instance_state::PvSendFormat::Adaptive),
                             _budget: permit,
                         })
                         .map_err(|_| "session-stopped-before-physics-send")

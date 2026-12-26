@@ -53,6 +53,14 @@ fn reference(r: &mut Reader<'_>) -> Result<Option<String>, WireError> {
     Ok(read_key(r)?.map(|(scope, index)| format_key_string(scope, index)))
 }
 
+/// How this client encodes the ReplicationPV of the parts it owns; see
+/// `Receiver::pv_send_format`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PvSendFormat {
+    Adaptive,
+    Legacy,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PvDecodeMode {
     Legacy,
@@ -1860,36 +1868,32 @@ impl Receiver {
         self.applied += prepared.stamps.len() as u64;
         self.stamps.extend(prepared.stamps);
     }
-    /// Whether this client may send PV in the legacy encoding. The received
-    /// config can announce the legacy format while the server's own records
-    /// are AdaptivePV (Crossroads, 8 Dec 2026); such a server reads the
-    /// client's records as AdaptivePV too and ends the session with
-    /// DisconnectReceivePacketError (260) on a legacy one. Any AdaptivePV-only
-    /// evidence rules legacy out; no evidence yet keeps the received config.
-    pub fn legacy_pv_sendable(&self) -> bool {
+    /// The PV encoding this client's own records must use, or None while it
+    /// is not known. A record in the other encoding ends the session
+    /// (DisconnectReceivePacketError, 260), so nothing goes out on a guess:
+    /// AdaptivePV when the received config selects it (the engine default) or
+    /// the server's own records are AdaptivePV; legacy PV only once its
+    /// records prove it. A config that announces legacy PV proves nothing:
+    /// such servers send and read AdaptivePV (Crossroads 8 Dec, Jailbreak
+    /// 26 Dec 2026), and a world owner that is behind may not have decoded
+    /// a single record yet when a script first moves an owned part.
+    pub fn pv_send_format(&self) -> Option<PvSendFormat> {
         let PvEvidence { adaptive_only, legacy_only } = self.pv_evidence;
-        self.legacy
-            && self.pv_format != Some(PvDecodeMode::AdaptiveStrict)
-            && !(adaptive_only > 0 && legacy_only == 0)
+        if !self.legacy
+            || adaptive_only > 0
+            || self.pv_format == Some(PvDecodeMode::AdaptiveStrict)
+        {
+            Some(PvSendFormat::Adaptive)
+        } else if legacy_only > 0 || self.pv_format == Some(PvDecodeMode::Legacy) {
+            Some(PvSendFormat::Legacy)
+        } else {
+            None
+        }
     }
-    /// Legacy records have been seen from this server and no AdaptivePV-only
-    /// ones: what a send nothing asked for (a part the server handed over at
-    /// spawn) waits for, since it would otherwise go out before the server's
-    /// own records show the format.
+    /// The server's own records show legacy PV: what a send nothing asked
+    /// for (a part the server handed over at spawn) waits for.
     pub fn legacy_pv_confirmed(&self) -> bool {
-        self.legacy_pv_sendable() && self.pv_evidence.legacy_only > 0
-    }
-    /// Whether this client should send PV in the AdaptivePV encoding: the
-    /// complement of `legacy_pv_sendable`. The two formats are exhaustive, so a
-    /// server that rules legacy out (AdaptivePV-only records, an AdaptiveStrict
-    /// decode, or a config that is not legacy) expects AdaptivePV sends.
-    pub fn adaptive_pv_sendable(&self) -> bool {
-        !self.legacy_pv_sendable()
-    }
-    /// AdaptivePV records have been seen from this server: what a send nothing
-    /// asked for waits for, mirroring `legacy_pv_confirmed`.
-    pub fn adaptive_pv_confirmed(&self) -> bool {
-        self.adaptive_pv_sendable() && self.pv_evidence.adaptive_only > 0
+        self.pv_send_format() == Some(PvSendFormat::Legacy)
     }
     pub fn report(&self) -> Value {
         json!({"packets_received":self.received,"packets_decoded":self.decoded,"packets_rejected":self.rejected,

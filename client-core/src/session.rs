@@ -448,21 +448,13 @@ impl SessionCore {
         self.instance_state.report()
     }
 
-    /// See `instance_state::Receiver::legacy_pv_sendable`.
-    pub fn instance_state_legacy_pv_sendable(&self) -> bool {
-        self.instance_state.legacy_pv_sendable()
+    /// See `instance_state::Receiver::pv_send_format`.
+    pub fn instance_state_pv_send_format(&self) -> Option<crate::instance_state::PvSendFormat> {
+        self.instance_state.pv_send_format()
     }
     /// See `instance_state::Receiver::legacy_pv_confirmed`.
     pub fn instance_state_legacy_pv_confirmed(&self) -> bool {
         self.instance_state.legacy_pv_confirmed()
-    }
-    /// See `instance_state::Receiver::adaptive_pv_sendable`.
-    pub fn instance_state_adaptive_pv_sendable(&self) -> bool {
-        self.instance_state.adaptive_pv_sendable()
-    }
-    /// See `instance_state::Receiver::adaptive_pv_confirmed`.
-    pub fn instance_state_adaptive_pv_confirmed(&self) -> bool {
-        self.instance_state.adaptive_pv_confirmed()
     }
 
     /// Unreliable movement shares the ordinary world's transaction sequence.
