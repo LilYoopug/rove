@@ -55,6 +55,15 @@ jobs:
       - name: Publish
         env:
           NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+          NPM_TOTP_SEED: ${{ secrets.NPM_TOTP_SEED }}
         run: |
           if [ -n "$NPM_TOKEN" ]; then echo "//registry.npmjs.org/:_authToken=${NPM_TOKEN}" > ~/.npmrc; fi
-          npm publish --access public --provenance
+          otp=()
+          if [ -n "$NPM_TOTP_SEED" ]; then
+            # A token that can't skip 2FA needs the one-time code: computed here, right before publishing,
+            # from a temporary secret that is deleted after the first release (trusted publishing needs none).
+            code=$(python3 -c 'import base64,hmac,hashlib,os,struct,time; k=base64.b32decode(os.environ["NPM_TOTP_SEED"].replace(" ","").upper()+"="*(-len(os.environ["NPM_TOTP_SEED"].replace(" ",""))%8)); h=hmac.new(k,struct.pack(">Q",int(time.time())//30),hashlib.sha1).digest(); o=h[-1]&15; print("%06d"%((struct.unpack(">I",h[o:o+4])[0]&0x7fffffff)%1000000))')
+            echo "::add-mask::$code"
+            otp=(--otp="$code")
+          fi
+          npm publish --access public --provenance "${otp[@]}"
