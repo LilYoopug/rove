@@ -1,0 +1,6 @@
+# package.json "files" decides what is published; this keeps stray files out.
+src/
+tests/
+scripts/
+tsconfig*.json
+*.tgz
