@@ -66,6 +66,20 @@ const MAX_ENTRIES: usize = 65_536;
 const READ_LIMIT: usize = 32;
 /// The time one frame's layout may take; trees left over wait a frame.
 const FRAME_BUDGET: Duration = Duration::from_millis(2);
+
+#[cfg(test)]
+thread_local! {
+    /// Another `FRAME_BUDGET`, for tests.
+    pub(in crate::rust_host) static TEST_FRAME_BUDGET: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
+}
+
+fn frame_budget() -> Duration {
+    #[cfg(test)]
+    if let Some(budget) = TEST_FRAME_BUDGET.with(std::cell::Cell::get) {
+        return budget;
+    }
+    FRAME_BUDGET
+}
 /// Watched instances checked for a listener each frame.
 const PRUNE_PER_FRAME: usize = 256;
 /// Frames an instance may go without a listener before it is let go (a
@@ -216,6 +230,17 @@ struct Watched {
     resets: u64,
     /// Instances to check for listeners.
     prune: Vec<Arc<str>>,
+    /// Where a tree's next layout begins (an index into its `by_root`) when
+    /// its last one ran out of time or reads: a tree that changes every
+    /// frame (something in it animates) still has each of its values laid
+    /// out in turn, not the first ones over and over.
+    resume_at: HashMap<Arc<str>, usize>,
+    /// The turn of each pending tree when a frame cannot lay them all out:
+    /// the lowest goes first, and one the frame's time cut short goes to the
+    /// back, so a tree that takes the whole frame does not keep the others
+    /// waiting for ever.
+    turns: HashMap<Arc<str>, u64>,
+    next_turn: u64,
 }
 
 impl Drop for Watched {
@@ -507,6 +532,8 @@ impl Watched {
                 self.pending.remove(&watch.root);
                 self.parked.remove(&watch.root);
                 self.unsettled.remove(&watch.root);
+                self.resume_at.remove(&watch.root);
+                self.turns.remove(&watch.root);
             }
         }
         kept::pin(&watch.root, -1);
@@ -551,6 +578,10 @@ impl Watched {
         }
         if stay.is_empty() {
             self.generations.remove(root);
+            self.pending.remove(root);
+            self.parked.remove(root);
+            self.resume_at.remove(root);
+            self.turns.remove(root);
         } else {
             self.by_root.insert(Arc::clone(root), stay);
         }
@@ -588,12 +619,17 @@ impl Watched {
         for id in first {
             lay(id, &mut self.entries);
         }
-        for id in &ids {
+        // From where the last layout of this tree stopped, round to it.
+        let start = self.resume_at.remove(root).filter(|&at| at < ids.len()).unwrap_or(0);
+        for at in (start..ids.len()).chain(0..start) {
+            let id = &ids[at];
             if self.entries.get(id).is_none_or(|watch| watch.seen == generation) {
                 continue;
             }
-            if others >= limit || deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            // Out of reads, or of time once one value is on.
+            if others >= limit || (others > 0 && deadline.is_some_and(|deadline| Instant::now() >= deadline)) {
                 all = false;
+                self.resume_at.insert(Arc::clone(root), at);
                 break;
             }
             others += 1;
@@ -617,30 +653,56 @@ impl Watched {
         let started = Instant::now();
         let mut queue: Vec<Arc<str>> = self.pending.iter().cloned().collect();
         {
+            // In the tree's order, but for trees still waiting from earlier
+            // frames: those whose turn came longest ago go first.
             let world = ctx.borrow();
-            queue.sort_by_cached_key(|root| (world::order_position(&world, root).unwrap_or(u32::MAX), Arc::clone(root)));
+            let turns = &self.turns;
+            queue.sort_by_cached_key(|root| {
+                (
+                    turns.get(root).copied().unwrap_or(u64::MAX),
+                    world::order_position(&world, root).unwrap_or(u32::MAX),
+                    Arc::clone(root),
+                )
+            });
         }
-        for root in queue {
-            if started.elapsed() >= FRAME_BUDGET {
-                // What is left stays pending for the next frame.
+        let budget = frame_budget();
+        let mut reached = 0;
+        let mut cut = Vec::new();
+        for root in &queue {
+            // Every frame gets at least one tree on.
+            if reached > 0 && started.elapsed() >= budget {
                 break;
             }
-            if !self.by_root.contains_key(&root) {
-                self.pending.remove(&root);
+            reached += 1;
+            self.pending.remove(root);
+            self.turns.remove(root);
+            if !self.by_root.contains_key(root) {
                 continue;
             }
-            self.pending.remove(&root);
-            if each_frame(ctx, &root) {
+            if each_frame(ctx, root) {
                 // A tree the budget cuts goes on at the next frame.
-                if !self.lay_out(ctx, &root, &[], usize::MAX, Some(started + FRAME_BUDGET), &mut fires) {
-                    self.pending.insert(Arc::clone(&root));
+                if !self.lay_out(ctx, root, &[], usize::MAX, Some(started + budget), &mut fires) {
+                    self.pending.insert(Arc::clone(root));
+                    cut.push(Arc::clone(root));
                 }
-                laid_out.push((Arc::clone(&root), self.by_root.get(&root).map_or(0, Vec::len)));
+                laid_out.push((Arc::clone(root), self.by_root.get(root).map_or(0, Vec::len)));
             } else {
                 // Laid out only by a read until something changes it: what
                 // is kept of it (see `settle`) notices that.
-                self.parked.insert(root);
+                self.parked.insert(Arc::clone(root));
             }
+        }
+        // What the frame did not reach stays pending and keeps its turn (or
+        // takes one now); a tree it cut short goes behind them all.
+        for root in &queue[reached..] {
+            if !self.turns.contains_key(root) {
+                self.next_turn += 1;
+                self.turns.insert(Arc::clone(root), self.next_turn);
+            }
+        }
+        for root in cut {
+            self.next_turn += 1;
+            self.turns.insert(root, self.next_turn);
         }
         (fires, laid_out)
     }
@@ -822,6 +884,8 @@ pub(in crate::rust_host) fn before_read(lua: &Lua, ctx: &WorldRef, id: &str) {
         let mut fires = Vec::new();
         if !watched.lay_out(ctx, &root, &path, READ_LIMIT, None, &mut fires) {
             watched.pending.insert(Arc::clone(&root));
+        } else {
+            watched.turns.remove(&root);
         }
         let entries = watched.by_root.get(&root).map_or(0, |ids| ids.len().min(READ_LIMIT + path.len()));
         state.stats.read_passes += 1;

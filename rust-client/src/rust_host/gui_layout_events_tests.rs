@@ -461,3 +461,122 @@ fn a_connected_handler_sees_each_change_once() {
         assert_eq!(seen, "AbsolutePosition | AbsoluteSize | 500, 271 | AbsoluteSize | 50, 30", "behavior {behavior}");
     }
 }
+
+/// A handler that writes the size it watches is laid out again at the next
+/// frame, not inside the layout that fired it: one fire a frame, in either
+/// kind of place.
+#[test]
+fn a_handler_that_resizes_what_it_watches_fires_once_a_frame() {
+    for behavior in [IMMEDIATE, DEFERRED] {
+        let (_world, lua, step) = stepped(behavior);
+        lua.load(r#"
+            frameNo = 0
+            game:GetService("RunService").PreAnimation:Connect(function() frameNo += 1 end)
+            local sg = Instance.new("ScreenGui", game:GetService("Players").LocalPlayer.PlayerGui)
+            local f = Instance.new("Frame")
+            f.Size = UDim2.fromOffset(10, 10)
+            f.Parent = sg
+            seen = {}
+            f:GetPropertyChangedSignal("AbsoluteSize"):Connect(function()
+                table.insert(seen, frameNo .. ":" .. f.AbsoluteSize.X)
+                if #seen < 6 then
+                    f.Size = UDim2.fromOffset(f.AbsoluteSize.X + 1, 10)
+                end
+            end)
+        "#).exec().unwrap();
+        step(10);
+        let seen: String = lua.load("return table.concat(seen, ' ')").eval().unwrap();
+        assert_eq!(seen, "1:10 2:11 3:12 4:13 5:14 6:15", "behavior {behavior}");
+    }
+}
+
+/// A tree that changes at every frame (something in it turns) and holds
+/// more watched values than a frame's time lays out still has each of them
+/// laid out in turn, and does not keep another tree's change waiting.
+#[test]
+fn a_tree_that_changes_every_frame_does_not_starve_its_values_or_other_trees() {
+    let (_world, lua, step) = stepped(DEFERRED);
+    lua.load(r#"
+        local pg = game:GetService("Players").LocalPlayer.PlayerGui
+        local busy = Instance.new("ScreenGui", pg)
+        spinner = Instance.new("Frame", busy)
+        rows, seen = {}, {}
+        for i = 1, 5 do
+            local row = Instance.new("Frame", busy)
+            row.Size = UDim2.fromOffset(100, 20)
+            row:GetPropertyChangedSignal("AbsoluteSize"):Connect(function() seen[i] = true end)
+            rows[i] = row
+        end
+        local quiet = Instance.new("ScreenGui", pg)
+        other = Instance.new("Frame", quiet)
+        otherSeen = 0
+        other:GetPropertyChangedSignal("AbsoluteSize"):Connect(function() otherSeen += 1 end)
+    "#).exec().unwrap();
+    step(3);
+    // A frame's time lays out one value.
+    super::gui::layout_events::TEST_FRAME_BUDGET.with(|budget| budget.set(Some(Duration::ZERO)));
+    lua.load("seen = {}; otherSeen = 0; for _, row in rows do row.Size = UDim2.fromOffset(120, 20) end; other.Size = UDim2.fromOffset(9, 9)")
+        .exec()
+        .unwrap();
+    for turn in 0..12 {
+        lua.load(format!("spinner.Rotation = {turn}")).exec().unwrap();
+        step(1);
+    }
+    super::gui::layout_events::TEST_FRAME_BUDGET.with(|budget| budget.set(None));
+    let seen: String = lua.load("local all = {} for i = 1, 5 do all[i] = seen[i] and 'y' or 'n' end return table.concat(all)").eval().unwrap();
+    assert_eq!(seen, "yyyyy", "every row fired while the tree changed at every frame");
+    let other: i64 = lua.load("return otherSeen").eval().unwrap();
+    assert_eq!(other, 1, "the other tree fired");
+}
+
+/// Watches of destroyed instances, and of trees that went, are let go; what
+/// a destroyed object's write would have fired never does.
+#[test]
+fn destroyed_watches_are_let_go_and_fire_nothing() {
+    for behavior in [IMMEDIATE, DEFERRED] {
+        let (world, lua, step) = stepped(behavior);
+        lua.load(r#"
+            pg = game:GetService("Players").LocalPlayer.PlayerGui
+            fired = 0
+            function cycle(n)
+                local sg = Instance.new("ScreenGui", pg)
+                for i = 1, n do
+                    local f = Instance.new("Frame")
+                    f.Size = UDim2.fromOffset(i, 10)
+                    f.Parent = sg
+                    f.Changed:Connect(function() fired += 1 end)
+                    f:GetPropertyChangedSignal("AbsoluteSize"):Connect(function() fired += 1 end)
+                    local loose = Instance.new("Frame")
+                    loose:GetPropertyChangedSignal("AbsoluteSize"):Connect(function() fired += 1 end)
+                    loose:Destroy()
+                end
+                return sg
+            end
+        "#).exec().unwrap();
+        for _ in 0..10 {
+            lua.load("current = cycle(50)").exec().unwrap();
+            step(2);
+            lua.load("current:Destroy(); current = nil").exec().unwrap();
+            step(1);
+        }
+        lua.load(r#"
+            local sg = Instance.new("ScreenGui", pg)
+            d = Instance.new("Frame")
+            d.Size = UDim2.fromOffset(10, 10)
+            d.Parent = sg
+            dc = Instance.new("Frame", d)
+            dfired = 0
+            d:GetPropertyChangedSignal("AbsoluteSize"):Connect(function() dfired += 1 end)
+            dc:GetPropertyChangedSignal("AbsoluteSize"):Connect(function() dfired += 1 end)
+            dsg = sg
+        "#).exec().unwrap();
+        step(3);
+        lua.load("dfired = 0; fired = 0; d.Size = UDim2.fromOffset(50, 50); d:Destroy(); dsg:Destroy()").exec().unwrap();
+        step(60);
+        let (dfired, fired): (i64, i64) = lua.load("return dfired, fired").eval().unwrap();
+        assert_eq!((dfired, fired), (0, 0), "behavior {behavior}");
+        assert_eq!(super::gui::layout_events::followed(&lua), 0, "behavior {behavior}");
+        let left = super::gui::layout_events::diagnostics(&lua, &world);
+        assert_eq!((&left["trees"], &left["pending"], &left["parked"]), (&json!(0), &json!(0), &json!(0)), "{left}");
+    }
+}
