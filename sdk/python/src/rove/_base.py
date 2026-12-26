@@ -32,6 +32,8 @@ DEFAULT_BASE_URL = "https://api.rove.wtf/api/v1"
 DEFAULT_TIMEOUT = 30.0
 DEFAULT_MAX_RETRIES = 3
 DEFAULT_RETRY_MAX_WAIT = 60.0
+#: The server's limit on every request body.
+MAX_REQUEST_BODY = 2 * 1024 * 1024
 
 #: Environment variables read for defaults, in order.
 API_KEY_ENV = ("ROVE_API_KEY", "ROVE_KEY")
@@ -54,7 +56,8 @@ NO_BODY: Any = _NoBody()
 
 @dataclass
 class Config:
-    api_key: str
+    # Never in a repr: error reporters and debuggers print frame locals (``self.config``...).
+    api_key: str = field(repr=False)
     endpoint: Endpoint
     base_url: str
     timeout: float
@@ -163,7 +166,15 @@ class Op(Generic[T]):
     def body_bytes(self) -> Optional[bytes]:
         if self.json is NO_BODY:
             return None
-        return json.dumps(self.json, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        data = json.dumps(self.json, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        if len(data) > MAX_REQUEST_BODY:
+            # The server answers 413 before reading such a body and drops the connection while it is
+            # still being sent, which would look like a network failure.
+            raise ValueError(
+                f"the request is {len(data)} bytes as JSON; the API takes at most 2 MiB "
+                "(in a script, quotes, backslashes and control characters take 2 to 6 bytes each once encoded)"
+            )
+        return data
 
 
 @dataclass
@@ -178,7 +189,18 @@ class Response:
     def json(self) -> Any:
         if not self.body:
             return None
-        return json.loads(self.body.decode("utf-8"))
+        try:
+            return json.loads(self.body.decode("utf-8"))
+        except ValueError:  # also UnicodeDecodeError: a web page, a captive portal, a proxy's own answer...
+            kind = self.headers.get("content-type") or "no content type"
+            raise APIError(
+                f"{self.method} {self.url}: the server answered {self.status} with something that isn't JSON ({kind}); is base_url the Rove API?",
+                status=self.status,
+                body=self.body[:500].decode("utf-8", "replace"),
+                headers=self.headers.to_dict(),
+                method=self.method,
+                url=self.url,
+            ) from None
 
     @property
     def request_id(self) -> Optional[str]:

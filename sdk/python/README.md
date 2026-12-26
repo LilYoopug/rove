@@ -22,13 +22,12 @@ print(job.clients[0].value)                           # 42
 
 ## Install
 
-From a GitHub release (the wheel is attached to the release):
-
 ```bash
-pip install https://github.com/alexkkork/rove/releases/download/sdk-python-v1.0.0/rove_sdk-1.0.0-py3-none-any.whl
+pip install rove-sdk
 ```
 
-From the repository:
+Releases go to PyPI as `rove-sdk` (from `sdk-python-v*` tags). Before the first one, or for the latest code,
+install from the repository:
 
 ```bash
 pip install "git+https://github.com/alexkkork/rove.git#subdirectory=sdk/python"
@@ -36,8 +35,7 @@ pip install "git+https://github.com/alexkkork/rove.git#subdirectory=sdk/python"
 pip install ./sdk/python
 ```
 
-The package will also be on PyPI as `rove-sdk` (`pip install rove-sdk`) once it's published there. You import it
-as `rove`.
+You import it as `rove`.
 
 ## Get a key
 
@@ -118,7 +116,9 @@ Rove(
 ```
 
 `AsyncRove` takes the same arguments. Both are safe to share: `Rove` across threads, `AsyncRove` across tasks.
-Close them (or use `with` / `async with`) to close kept-alive connections.
+Close them (or use `with` / `async with`) to close kept-alive connections. The SDK connects to the API directly:
+it doesn't read `HTTP_PROXY` / `HTTPS_PROXY`, and it never follows a redirect (the key would go along), so give
+`base_url` as `https://`, not `http://`.
 
 ## Reference
 
@@ -197,6 +197,10 @@ job = rove.execute(source, clients="all", *, wait=True, timeout=60.0, raise_on_e
   waiting with `rove.jobs.wait(err.job)`.
 - `wait=False`: returns the job at once (`state == "running"`).
 - `raise_on_error=True`: raises `JobError` unless every client returned `ok` (`err.failures`).
+- Size: a script may be up to 1 MiB, but Rove escapes it into a small wrapper before sending it to the client and
+  that has to fit in 1 MiB too, so a script very close to the limit can still be refused (`RejectedError`, "Scripts
+  are limited to 1 MiB"). A request whose JSON is over 2 MiB (quotes, backslashes and control characters grow when
+  encoded) is refused by the SDK before it is sent.
 
 A `Job` has `id`, `state` (`running` / `done`), `created`, `finished`, `clients` (`ClientRun` each), and `done`,
 `ok`, `failures`, `run_for(client)`, `raise_for_errors()`. A `ClientRun` has `client`, `status`, `values`
@@ -225,7 +229,9 @@ times in a row; it can grow later under the same `seq`). Paging reads the newest
 (each client keeps its newest 2000); always page with `after=page.next` until `more` is False, because a page
 can be short, even empty, while `more` is True (`iter` does this). Search covers a session's whole history,
 at most 200 hits a page, and never says `more`: `search_iter` asks again with `before` until a page is empty.
-`levels` filters on your side; the API has no level filter.
+`levels` filters on your side; the API has no level filter. Seq numbers belong to a session: when a new
+sign-in on play.rove.wtf links a new session, they start again at 1, so an `after` from the old session hides the
+new session's first lines (start a new `follow()`; the event stream notices this by itself).
 
 ### Accounts: `rove.accounts`
 
@@ -277,6 +283,7 @@ Every error is a `RoveError` with `status` (HTTP status or None), `code` (the AP
 | `WebhookVerificationError` | a delivery failed verification |
 | `InputError` | an input helper couldn't do it (no character, no such key or GUI object) |
 | `MCPError` | a JSON-RPC error or a failed tool from `/mcp` |
+| `APIError` (the base class) | any other answer that isn't a success: a redirect, a page that isn't JSON (is `base_url` right?) |
 
 The SDK retries by itself, with exponential backoff and jitter, up to `max_retries` times:
 
@@ -376,8 +383,13 @@ job events to those client ids. Every event has `type`, `at` (ms) and `raw`.
 - output you missed, read back from `GET /logs?after=<the last seq seen>` (`backfilled=True`), skipping lines
   you already got. Output lines can come again with the same `seq` and a higher `repeat`: upsert by `seq`.
 
-It doesn't reconnect after a 401, 403 or 400 (raised to you), a 409 `not_linked` (raised, unless
-`retry_not_linked=True`), a TLS certificate that fails verification, or `closing`. Options: `reconnect=True`, `max_reconnect_attempts=None`,
+The socket also follows your Discord account to a new session by itself (a new sign-in on play.rove.wtf): a
+second `clients` snapshot arrives on the same connection, and that session's seq numbers start again at 1. The SDK
+tells lines apart by `seq` and timestamp, so none of the new session's lines are taken for ones already seen.
+
+It doesn't reconnect after a 401, 403, 400 or any other refusal that won't change by itself (a redirect, a
+404...; raised to you), a 409 `not_linked` (raised, unless `retry_not_linked=True`), a TLS certificate that fails
+verification, or `closing`. Options: `reconnect=True`, `max_reconnect_attempts=None`,
 `reconnect_delay=1.0`, `max_reconnect_delay=30.0`, `ping_interval=30.0` (a `{"type":"ping"}` that also keeps
 the session alive), `idle_timeout=60.0` (silence that counts as a dead connection; the server pings every 20 s),
 `backfill_output=True`, `resync_clients=True`, `connection_events=True`, `max_message_size`.

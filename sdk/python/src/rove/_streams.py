@@ -61,6 +61,7 @@ from .events import (
     HelloEvent,
     OutputEvent,
     PongEvent,
+    SessionEvent,
     diff_clients,
     now_ms,
     parse_event,
@@ -76,6 +77,9 @@ __all__ = ["EventStream", "AsyncEventStream"]
 Handler = Callable[[Event], Any]
 ErrorHandler = Callable[[BaseException, Event], Any]
 _SEEN_MAX = 20000
+#: Seq numbers are session-wide, so batches of different clients interleave a little; a new line this
+#: far below the newest one seen means the numbering started again (another session).
+_SEQ_SLACK = 5000
 _BACKFILL_PAGES = 10
 #: A connection that lasted this long resets the reconnect backoff.
 _STABLE_SECONDS = 30.0
@@ -139,8 +143,11 @@ class _Common:
         self._queue: Deque[Event] = collections.deque()
         self._known: Dict[int, Client] = {}
         self._have_snapshot = False
+        self._snapshot_on_this_socket = False
         self._last_seq: Optional[int] = None
-        self._seen: "collections.OrderedDict[int, int]" = collections.OrderedDict()
+        # Lines already handed out, by (seq, ts) -> repeat. Not by seq alone: seq numbers start
+        # again at 1 in a new session, and the socket follows a relink to a new session by itself.
+        self._seen: "collections.OrderedDict[Tuple[int, int], int]" = collections.OrderedDict()
         self._auto_pings = 0
         self._closing = False
         self._closed = False
@@ -214,7 +221,10 @@ class _Common:
             return not self.retry_not_linked
         if isinstance(err, RoveConnectionError) and isinstance(err.cause, ssl.SSLCertVerificationError):
             return True  # trying again won't fix a certificate
-        return isinstance(err, (AuthenticationError, PermissionDeniedError, BadRequestError, NotFoundError))
+        if isinstance(err, (AuthenticationError, PermissionDeniedError, BadRequestError, NotFoundError)):
+            return True
+        # Any other refusal that won't change by itself (a redirect, 405, 413...); 408 and 429 pass.
+        return isinstance(err, APIError) and 300 <= err.status < 500 and err.status not in (408, 429)
 
     def _delay(self, attempt: int, err: Optional[BaseException]) -> float:
         if isinstance(err, RateLimitError) and err.retry_after is not None:
@@ -247,6 +257,7 @@ class _Common:
         self._last_ping = now
         self._auto_pings = 0  # pongs owed by a dropped connection never come
         self.hello = None
+        self._snapshot_on_this_socket = False
         self._backfill_pending = self.connections > 1
         if self.connection_events:
             self._queue.append(self._connected_event(self._attempt))
@@ -298,7 +309,15 @@ class _Common:
         if isinstance(event, ClosingEvent):
             self._closing = True
             return [event]
+        if isinstance(event, SessionEvent) and event.state != "active":
+            self._new_session_ahead()
+            return [event]
         if isinstance(event, ClientsEvent):
+            if self._snapshot_on_this_socket:
+                # A second snapshot on one socket: the server re-attached it, to the session the
+                # Discord account linked since (or back after an end), with seq numbers of its own.
+                self._new_session_ahead()
+            self._snapshot_on_this_socket = True
             out: List[Event] = [event]
             if self.resync_clients and self._have_snapshot:
                 out += diff_clients(self._known, event.clients, event.at)
@@ -330,21 +349,34 @@ class _Common:
                 return True
         return False
 
+    def _new_session_ahead(self) -> None:
+        """What follows may come from another session: read it back from its start after a reconnect."""
+        if self._last_seq is not None:
+            self._last_seq = 0
+
     def _fresh(self, lines: Sequence[LogLine]) -> List[LogLine]:
         """Lines not seen before (or seen with a lower ``repeat``); remembers them."""
         out = []
+        newest: Optional[int] = None
         for line in lines:
-            before = self._seen.get(line.seq)
+            key = (line.seq, line.ts)
+            before = self._seen.get(key)
             if before is not None and before >= line.repeat:
                 continue
-            self._seen[line.seq] = line.repeat
-            self._seen.move_to_end(line.seq)
+            self._seen[key] = line.repeat
+            self._seen.move_to_end(key)
             if len(self._seen) > _SEEN_MAX:
                 self._seen.popitem(last=False)
-            if self._last_seq is None or line.seq > self._last_seq:
-                self._last_seq = line.seq
+            if before is None and (newest is None or line.seq > newest):
+                newest = line.seq  # a repeat count growing on an old line doesn't move the cursor
             out.append(line)
+        if newest is not None and (self._last_seq is None or newest > self._last_seq or self._seq_restarted(newest)):
+            self._last_seq = newest
         return out
+
+    def _seq_restarted(self, seq: int) -> bool:
+        """A new line far below the cursor: the socket followed a new session, whose seq starts at 1."""
+        return self._last_seq is not None and seq < self._last_seq - _SEQ_SLACK
 
     def _wants_backfill(self) -> bool:
         return self.backfill_output and (self.kinds is None or "output" in self.kinds) and self._last_seq is not None

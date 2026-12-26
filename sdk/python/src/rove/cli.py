@@ -471,6 +471,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     except KeyboardInterrupt:
         return EXIT_INTERRUPTED
     except BrokenPipeError:
+        # `rove-sdk events | head`: the reader went away. Point stdout at /dev/null so the
+        # interpreter's last flush doesn't fail too ("Exception ignored ..." and exit status 120).
+        try:
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        except (OSError, ValueError):
+            pass
         return EXIT_OK
     except APIError as exc:
         print(f"rove-sdk: {exc}", file=sys.stderr)

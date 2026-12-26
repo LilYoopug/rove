@@ -186,7 +186,8 @@ local h = humanoid(c)
 local r = rootpart(c, h)
 local hold, observe, use_key = {lua(float(hold))}, {lua(float(observe))}, {lua(use_key)}
 local states = {{}}
-local scon = h.StateChanged:Connect(function(_, new) table.insert(states, new.Name) end)
+-- At most 100 (the answer must stay under the 4000 bytes a returned value keeps).
+local scon = h.StateChanged:Connect(function(_, new) if #states < 100 then table.insert(states, new.Name) end end)
 local y0 = r.Position.Y
 local peak = y0
 local V = if use_key then vim() else nil

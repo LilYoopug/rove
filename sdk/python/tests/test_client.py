@@ -583,3 +583,58 @@ def test_mcp(rove, mock):
     assert info.value.rpc_code == -32602
     failed = rove.mcp.call_tool("join_game", {"private_link": "bad"}, raise_on_error=False)
     assert failed.is_error and "doesn't work" in failed.text
+
+
+# ---------- answers and inputs that once went wrong ----------
+
+def test_the_key_is_in_no_repr(rove):
+    for thing in (rove, rove._config, rove._transport.config, rove.events()):
+        assert KEY not in repr(thing)
+
+
+def test_odd_ids_get_the_apis_404_not_a_broken_request(rove, mock):
+    from rove import NotFoundError
+
+    for call, code in ((lambda: rove.jobs.get("job x/ü"), "job_not_found"), (lambda: rove.webhooks.remove("wh 1"), "webhook_not_found"),
+                       (lambda: rove.webhooks.test("wh_\x00"), "webhook_not_found")):
+        with pytest.raises(NotFoundError) as info:
+            call()
+        assert info.value.code == code
+    assert [r["path"] for r in mock.state.requests[-3:]] == ["/api/v1/jobs/job%20x%2F%C3%BC", "/api/v1/webhooks/wh%201", "/api/v1/webhooks/wh_%00/test"]
+    assert rove._transport._sleep == []  # no retries: nothing failed on the way
+
+
+def test_redirects_and_answers_that_arent_json_are_errors(rove, mock):
+    from rove import APIError
+
+    mock.state.fail("GET", "/api/v1/status", status=308, body=b"", headers={"Location": "https://api.example/api/v1/status"})
+    with pytest.raises(APIError) as info:
+        rove.status()  # http:// behind TLS: before, a Status of empty defaults came back
+    assert info.value.status == 308 and "https://api.example/api/v1/status" in str(info.value)
+    mock.state.fail("POST", "/api/v1/clients", status=200, body=b"<html>a captive portal</html>", headers={"Content-Type": "text/html"})
+    with pytest.raises(APIError) as info:
+        rove.clients.launch(sandbox=True)
+    assert info.value.status == 200 and "isn't JSON (text/html)" in str(info.value) and "captive" in info.value.body
+    assert len(mock.state.requests_to("POST", "/api/v1/clients")) == 1
+
+
+def test_a_body_over_2_mib_is_refused_before_it_is_sent(rove, mock):
+    seen = len(mock.state.requests)
+    with pytest.raises(ValueError, match="at most 2 MiB"):
+        rove.execute("--" + "\x01" * 400_000, "all")  # 400 KB of text, 2.4 MB as JSON
+    assert len(mock.state.requests) == seen
+
+
+def test_limits_count_utf8_bytes_as_the_server_does(rove, mock):
+    rove.webhooks.create("https://example.com/h", secret="é" * 10)  # 10 characters, 20 bytes: accepted
+    assert body_of(mock.state.requests[-1])["secret"] == "é" * 10
+    rove.webhooks.create("  https://example.com/trimmed ")
+    assert body_of(mock.state.requests[-1])["url"] == "https://example.com/trimmed"
+    seen = len(mock.state.requests)
+    with pytest.raises(ValueError, match="16 to 256 bytes"):
+        rove.webhooks.create("https://example.com/h", secret="€" * 86)  # 86 characters, 258 bytes
+    with pytest.raises(ValueError, match="control character"):
+        rove.webhooks.create("https://example.com/h", secret="a" * 20 + "\x85")  # a C1 control
+    with pytest.raises(ValueError, match="500 bytes"):
+        rove.logs.search("日" * 167)  # 167 characters, 501 bytes
+    assert len(mock.state.requests) == seen

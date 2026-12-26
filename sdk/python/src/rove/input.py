@@ -111,7 +111,7 @@ class MoveResult:
 
 @dataclass(frozen=True)
 class JumpResult:
-    """``jump``: the Humanoid states seen and how high the root part rose."""
+    """``jump``: the Humanoid states seen (the first 100) and how high the root part rose."""
 
     jumped: bool
     states: List[str]

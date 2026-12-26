@@ -211,7 +211,7 @@ class AsyncTransport:
                 await self._sleep(delay)
                 attempt += 1
                 continue
-            if response.status >= 400:
+            if response.status >= 300:  # 3xx too: a redirect is never followed
                 gone = gone_after_retry(op, response, maybe_applied)
                 if gone is not None:
                     return gone

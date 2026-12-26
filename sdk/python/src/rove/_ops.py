@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import math
 import re
+import unicodedata
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Union
+from urllib.parse import quote
 
 from ._base import Op, Response
 from .models import (
@@ -51,6 +53,16 @@ def _json(response: Response) -> Dict[str, Any]:
 
 def _is_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _segment(value: str) -> str:
+    """An id as one path segment, percent-encoded: an odd id gets the API's 404, not a broken request."""
+    return quote(value, safe="")
+
+
+def _utf8_len(text: str) -> int:
+    """Length as the server counts it (Rust ``str::len``: UTF-8 bytes)."""
+    return len(text.encode("utf-8", "surrogatepass"))
 
 
 # ---------- index, status ----------
@@ -252,9 +264,9 @@ def execute(source: str, clients: Targets = "all", *, wait: bool = True, timeout
 
 
 def job_get(job_id: str) -> Op[Job]:
-    if not isinstance(job_id, str) or not job_id or "/" in job_id or "?" in job_id:
+    if not isinstance(job_id, str) or not job_id.strip() or job_id in (".", ".."):
         raise ValueError("a job id looks like job_0123456789abcdef")
-    return Op("GET", f"/jobs/{job_id}", parse=lambda r: Job.from_dict(_json(r)))
+    return Op("GET", f"/jobs/{_segment(job_id)}", parse=lambda r: Job.from_dict(_json(r)))
 
 
 # ---------- logs ----------
@@ -277,8 +289,8 @@ def logs(client: Optional[ClientRef] = None, *, after: Optional[int] = None, lim
 def logs_search(q: str, client: Optional[ClientRef] = None, *, before: Optional[int] = None, limit: Optional[int] = None) -> Op[LogPage]:
     if not isinstance(q, str) or not q:
         raise ValueError("say what to search for")
-    if len(q) > 500:
-        raise ValueError("searches are limited to 500 characters")
+    if _utf8_len(q) > 500:
+        raise ValueError("searches are limited to 500 bytes (UTF-8)")
     query: Dict[str, Any] = {"q": q}
     if client is not None:
         query["client"] = client_id_of(client)
@@ -314,8 +326,9 @@ def webhook_create(
 ) -> Op[Webhook]:
     if not isinstance(url, str) or not url.strip():
         raise ValueError('send the address as url, like "https://example.com/rove-hook"')
-    if len(url) > 2000:
-        raise ValueError("a webhook address is at most 2000 characters")
+    url = url.strip()  # the server trims it too
+    if _utf8_len(url) > 2000:
+        raise ValueError("a webhook address is at most 2000 bytes")
     if not re.match(r"^https?://", url, re.I):
         raise ValueError("webhook addresses must start with https://")
     body: Dict[str, Any] = {"url": url}
@@ -334,9 +347,10 @@ def webhook_create(
     if secret is not None:
         if not isinstance(secret, str):
             raise TypeError("secret is a str")
-        if not 16 <= len(secret) <= 256:
-            raise ValueError("secret is 16 to 256 characters")
-        if any(ord(ch) < 32 or ord(ch) == 127 for ch in secret):
+        # As the server checks it: 16-256 bytes of UTF-8, no control character (C0, DEL or C1).
+        if not 16 <= _utf8_len(secret) <= 256:
+            raise ValueError("secret is 16 to 256 bytes (UTF-8)")
+        if any(unicodedata.category(ch) == "Cc" for ch in secret):
             raise ValueError("secret holds a control character")
         body["secret"] = secret
     return Op("POST", "/webhooks", json=body, idempotent=False, timeout=HOLD_MARGIN, parse=lambda r: Webhook.from_dict(_json(r).get("webhook") or {}))
@@ -346,9 +360,9 @@ def _webhook_id(webhook: Any) -> str:
     ident = webhook if isinstance(webhook, str) else getattr(webhook, "id", None)
     if not isinstance(ident, str) or not ident:
         raise TypeError("expected a webhook id (wh_...) or a Webhook")
-    if "/" in ident or "?" in ident or "#" in ident:
+    if not ident.strip() or ident in (".", ".."):
         raise ValueError(f"not a webhook id: {ident!r}")
-    return ident
+    return _segment(ident)
 
 
 def webhook_remove(webhook: Any) -> Op[None]:
@@ -356,8 +370,9 @@ def webhook_remove(webhook: Any) -> Op[None]:
 
 
 def webhook_test(webhook: Any) -> Op[WebhookTestResult]:
-    # A test sends a real ping; never repeat it on our own.
-    return Op("POST", f"/webhooks/{_webhook_id(webhook)}/test", json={}, idempotent=False, timeout=HOLD_MARGIN, parse=lambda r: WebhookTestResult.from_dict(_json(r)))
+    # A test sends a real ping; never repeat it on our own. The server may take 5 s to look the
+    # address up and 10 s more for your server to answer.
+    return Op("POST", f"/webhooks/{_webhook_id(webhook)}/test", json={}, idempotent=False, timeout=HOLD_MARGIN + 15, parse=lambda r: WebhookTestResult.from_dict(_json(r)))
 
 
 # ---------- account names, as the server matches them ----------

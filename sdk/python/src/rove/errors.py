@@ -381,6 +381,10 @@ def error_from_response(
             retry_after = float(err["retry_after"])
     elif isinstance(decoded, str) and decoded.strip():
         message = decoded.strip()[:500]
+    if 300 <= status < 400:
+        # Never followed (the key would go along): http:// behind TLS answers 301/308, for one.
+        where = headers.get("location")
+        message = f"the server redirected ({status}) to {where or 'another address'}; set base_url to the API's own address (https://...)"
     if not message:
         message = _REASONS.get(status, f"HTTP {status}")
         if status == 405 and headers.get("allow"):

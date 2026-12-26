@@ -420,3 +420,41 @@ def test_async_close_while_another_task_reads(arove_factory, mock):
         await rove.close()
 
     run(main())
+
+
+def test_a_new_sessions_lines_arent_taken_for_old_ones(rove, mock):
+    """The socket follows a relink to a new session by itself (a second ``clients`` snapshot on the same
+    socket), and seq numbers start at 1 again there: the same seq is a different line."""
+    stream = rove.events(kinds=["output", "client"], reconnect_delay=0.05)
+    collect_until(stream, lambda e: e.type == "clients")
+    old = {"seq": 7, "ts": 1_000, "level": "print", "text": "old session"}
+    mock.state.broadcast({"type": "output", "client": 1, "lines": [old]})
+    collect_until(stream, lambda e: isinstance(e, OutputEvent))
+    mock.state.broadcast({"type": "clients", "clients": []})
+    mock.state.broadcast({"type": "output", "client": 1, "lines": [dict(old, ts=2_000, text="new session")]})
+    mock.state.broadcast({"type": "output", "client": 1, "lines": [dict(old, ts=2_000, text="new session")]})  # a real duplicate
+    got = collect_until(stream, lambda e: isinstance(e, OutputEvent))
+    end = time.time() + 0.5
+    while time.time() < end:  # anything else that comes soon after
+        extra = stream.next_event(timeout=0.05)
+        if extra is not None:
+            got.append(extra)
+    assert [line.text for e in got if isinstance(e, OutputEvent) for line in e.lines] == ["new session"]
+    # after the re-attach, a reconnect reads the new session back from its start
+    mock.state.broadcast({"type": "clients", "clients": []})
+    collect_until(stream, lambda e: e.type == "clients")
+    mock.state.drop_sockets()
+    collect_until(stream, lambda e: isinstance(e, ConnectedEvent) and e.reconnect, timeout=5)
+    collect_until(stream, lambda e: e.type == "clients", timeout=5)
+    assert mock.state.requests_to("GET", "/api/v1/logs")[-1]["query"].get("after") == "0"
+    stream.close()
+
+
+def test_a_redirected_handshake_is_not_retried_forever(rove, mock):
+    from rove import APIError
+
+    mock.state.ws_refusals.append((308, b"", {"Location": "https://elsewhere.example/api/v1/events"}))
+    stream = rove.events(reconnect_delay=0.01)
+    with pytest.raises(APIError) as info:
+        stream.next_event(timeout=5)
+    assert info.value.status == 308 and stream.finished
