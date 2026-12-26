@@ -2755,3 +2755,92 @@ fn gui_built_outside_the_data_model_is_laid_out_against_what_holds_it() {
     .exec()
     .unwrap();
 }
+
+/// The UI preview paints a UIGradient as `backgroundGradient` (a Frame,
+/// TextLabel, TextButton, ImageLabel, ImageButton or ViewportFrame) and as a
+/// border UIStroke's `gradient`: its first enabled UIGradient, keypoints as
+/// `[time, r, g, b]` and `[time, 1 - transparency]`, with offset, rotation,
+/// scale, tile and type; a sequence it could not draw is left out.
+#[test]
+fn ui_render_exports_gradients_as_the_preview_paints_them() {
+    let ctx = Rc::new(RefCell::new(world::World::from_snapshot(&json!({
+        "version": 1, "sequence": 1, "local_player": "player",
+        "display": {"size": [800, 600], "device_insets": [0, 0, 0, 0], "core_insets": [0, 0, 0, 0]},
+        "services": {"Players": "players"},
+        "nodes": [
+            {"id": "game", "class_name": "DataModel", "name": "game", "parent": null, "properties": {}},
+            {"id": "players", "class_name": "Players", "name": "Players", "parent": "game", "properties": {}},
+            {"id": "player", "class_name": "Player", "name": "tester", "parent": "players", "properties": {}},
+            {"id": "pg", "class_name": "PlayerGui", "name": "PlayerGui", "parent": "player", "properties": {}}
+        ]
+    }), None).unwrap()));
+    let lua = mlua::Lua::new();
+    let scheduler = Rc::new(RefCell::new(super::super::scheduler::Scheduler::new()));
+    super::super::scheduler::install(&lua, &scheduler).unwrap();
+    crate::rust_host::install_bindings(&lua, &ctx).unwrap();
+    lua.load(r#"
+        local screen = Instance.new("ScreenGui", game:GetService("Players").tester.PlayerGui)
+        local title = Instance.new("TextLabel", screen)
+        title.Name = "Title"
+        title.Size = UDim2.fromOffset(300, 60)
+        title.Text = "Natural Disaster Survival"
+        local off = Instance.new("UIGradient", title)
+        off.Enabled = false
+        off.Color = ColorSequence.new(Color3.new(1, 0, 0))
+        local g = Instance.new("UIGradient", title)
+        g.Color = ColorSequence.new({
+            ColorSequenceKeypoint.new(0, Color3.fromRGB(255, 170, 0)),
+            ColorSequenceKeypoint.new(0.5, Color3.new(1, 1, 1)),
+            ColorSequenceKeypoint.new(1, Color3.fromRGB(255, 85, 0)),
+        })
+        g.Transparency = NumberSequence.new({
+            NumberSequenceKeypoint.new(0, 0),
+            NumberSequenceKeypoint.new(1, 0.25),
+        })
+        g.Rotation = 450
+        g.Offset = Vector2.new(0.25, -2000)
+        g.Scale = 0
+        g.Type = Enum.GradientType.Radial
+        g.TileMode = Enum.GradientTileMode.Mirror
+        local stroke = Instance.new("UIStroke", title)
+        stroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+        stroke.Thickness = 2
+        local sg = Instance.new("UIGradient", stroke)
+        sg.Color = ColorSequence.new(Color3.new(0, 0, 1), Color3.new(0, 1, 0))
+        local box = Instance.new("TextBox", screen)
+        box.Name = "Box"
+        box.Position = UDim2.fromOffset(0, 100)
+        box.Size = UDim2.fromOffset(100, 30)
+        Instance.new("UIGradient", box)
+        local plain = Instance.new("Frame", screen)
+        plain.Name = "Plain"
+        plain.Position = UDim2.fromOffset(0, 200)
+        plain.Size = UDim2.fromOffset(100, 30)
+    "#).exec().unwrap();
+    let frame = render_view(&ctx, false).unwrap();
+    let node = |name: &str| {
+        frame["gui"].as_array().unwrap().iter().find(|row| row["name"] == name).cloned().unwrap()
+    };
+    let title = node("Title");
+    let gradient = &title["backgroundGradient"];
+    let near = |value: &Json, expected: f64| (value.as_f64().unwrap() - expected).abs() < 1e-4;
+    let colors = gradient["colors"].as_array().unwrap();
+    assert_eq!(colors.len(), 3, "{gradient}");
+    for (stop, expected) in colors.iter().zip([[0., 1., 170. / 255., 0.], [0.5, 1., 1., 1.], [1., 1., 85. / 255., 0.]]) {
+        for (value, expected) in stop.as_array().unwrap().iter().zip(expected) {
+            assert!(near(value, expected), "{gradient}");
+        }
+    }
+    let alpha = gradient["alpha"].as_array().unwrap();
+    assert!(near(&alpha[0][0], 0.) && near(&alpha[0][1], 1.), "{gradient}");
+    assert!(near(&alpha[1][0], 1.) && near(&alpha[1][1], 0.75), "{gradient}");
+    assert!(near(&gradient["offset"][0], 0.25) && near(&gradient["offset"][1], -1000.), "{gradient}");
+    assert!(near(&gradient["rotation"], 90.) && near(&gradient["scale"], 0.001), "{gradient}");
+    assert_eq!((gradient["type"].clone(), gradient["tile"].clone()), (json!(1), json!(2)), "{gradient}");
+    let stroke = &title["stroke"]["gradient"];
+    assert_eq!(stroke["colors"].as_array().map(Vec::len), Some(2), "{title}");
+    assert!(near(&stroke["colors"][0][3], 1.) && near(&stroke["colors"][1][2], 1.), "{stroke}");
+    // A TextBox paints none (nor does the preview tint its text).
+    assert!(node("Box").get("backgroundGradient").is_none());
+    assert!(node("Plain").get("backgroundGradient").is_none());
+}

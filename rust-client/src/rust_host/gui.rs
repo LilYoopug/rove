@@ -9281,19 +9281,41 @@ pub fn render_view(ctx: &WorldRef, parts: bool) -> mlua::Result<Json> {
                     gui["interactive"] = json!(true)
                 }
             }
+            // What it holds that changes how it looks, in one look at its
+            // children: its first UICorner, its UIStrokes, and the first of
+            // its UIGradients that is enabled.
+            let held = world::children(ctx, &id);
+            let (mut corner, mut strokes, mut gradient) = (None, Vec::new(), None);
+            for child in &held {
+                match ctx.borrow().nodes.class_name(child) {
+                    Some("UICorner") if corner.is_none() => corner = Some(child.as_str()),
+                    Some("UIStroke") => strokes.push(child.as_str()),
+                    Some("UIGradient") if gradient.is_none() && read_bool(ctx, child, "Enabled", true) => {
+                        gradient = Some(child.as_str())
+                    }
+                    _ => {}
+                }
+            }
             // A `::UICorner` style rule gives the element a corner without a child.
             let styled_corner = || {
                 let world = ctx.borrow();
                 world.styling.modifier_value(&world, &id, "UICorner", "CornerRadius")
             };
-            let radius = match component(ctx, &id, "UICorner") {
-                Some(corner) => Some(prop(ctx, &corner, "CornerRadius", json!({"$udim":[0,8]}))),
+            let radius = match corner {
+                Some(corner) => Some(prop(ctx, corner, "CornerRadius", json!({"$udim":[0,8]}))),
                 None => styled_corner(),
             };
             if let Some(radius) = radius {
                 if let Some(radius) = udim(&radius, b.w.min(b.h), b.scale) {
                     gui["cornerRadius"] = json!(radius.clamp(0., b.w.min(b.h) * 0.5));
                 }
+            }
+            let paints_gradient = matches!(
+                cls.as_str(),
+                "Frame" | "TextLabel" | "TextButton" | "ImageLabel" | "ImageButton" | "ViewportFrame"
+            );
+            if let Some(gradient) = gradient.filter(|_| paints_gradient).and_then(|g| gradient_json(ctx, g)) {
+                gui["backgroundGradient"] = gradient;
             }
             gui["displayOrder"] = json!(hit.display_order);
             gui["paintOrder"] = json!(paint_order);
@@ -9327,11 +9349,8 @@ pub fn render_view(ctx: &WorldRef, parts: bool) -> mlua::Result<Json> {
                 let mut outline: Option<(f64, Json)> = None;
                 let mut borders: Vec<(f64, Json)> = Vec::new();
                 let shortest = b.w.min(b.h);
-                for stroke in world::children(ctx, &id)
-                    .into_iter()
-                    .filter(|child| class_is(ctx, child, "UIStroke"))
-                {
-                    if !read_bool(ctx, &stroke, "Enabled", true) {
+                for &stroke in &strokes {
+                    if !read_bool(ctx, stroke, "Enabled", true) {
                         continue;
                     }
                     let thickness = read_f64(ctx, &stroke, "Thickness", 1.);
@@ -9363,6 +9382,9 @@ pub fn render_view(ctx: &WorldRef, parts: bool) -> mlua::Result<Json> {
                         }
                         if join != 0 {
                             out["join"] = json!(join)
+                        }
+                        if let Some(gradient) = first_gradient(ctx, stroke).and_then(|g| gradient_json(ctx, &g)) {
+                            out["gradient"] = gradient;
                         }
                         let insertion = borders.partition_point(|(order, _)| *order <= z);
                         borders.insert(insertion, (z, out));
@@ -9412,6 +9434,77 @@ pub fn render_view(ctx: &WorldRef, parts: bool) -> mlua::Result<Json> {
         super::editable::project(ctx, &mut frame);
     }
     Ok(frame)
+}
+
+/// The first UIGradient among `id`'s children that is enabled.
+fn first_gradient(ctx: &WorldRef, id: &str) -> Option<String> {
+    world::children(ctx, id).into_iter().find(|child| {
+        ctx.borrow().nodes.class_name(child) == Some("UIGradient") && read_bool(ctx, child, "Enabled", true)
+    })
+}
+
+/// A UIGradient as the UI preview paints it: `colors` as `[time, r, g, b]`
+/// and `alpha` as `[time, opacity]` (1 less the Transparency), each 2 to 64
+/// keypoints whose times rise from 0 to 1; `offset`, `rotation` (degrees,
+/// within a turn), `scale`, `tile` (Enum.GradientTileMode: Clamp 0, Repeat 1,
+/// Mirror 2) and `type` (Enum.GradientType: Linear 0, Radial 1, Conical 2,
+/// Elliptical 3). `None` for one that paints nothing it could draw.
+fn gradient_json(ctx: &WorldRef, id: &str) -> Option<Json> {
+    let unit = |v: &Json| v.as_f64().filter(|v| v.is_finite()).map(|v| v.clamp(0., 1.));
+    // Times must lie in 0..1 already, rising, from exactly 0 to exactly 1.
+    let times_ok = |times: &[f64]| {
+        times.len() >= 2
+            && times.len() <= 64
+            && times.windows(2).all(|pair| pair[0] <= pair[1])
+            && times.first() == Some(&0.)
+            && times.last() == Some(&1.)
+    };
+    let time = |v: &Json| v.as_f64().filter(|t| (0. ..=1.).contains(t));
+    let color = prop(ctx, id, "Color", Json::Null);
+    let mut colors = Vec::new();
+    let mut times = Vec::new();
+    for point in color.get("$color_sequence")?.as_array()? {
+        let point = point.get("$color_keypoint").unwrap_or(point).as_array()?;
+        let t = time(point.first()?)?;
+        let rgb = match point.get(1)? {
+            Json::Object(map) => map.get("$color3")?.as_array()?.clone(),
+            Json::Array(rgb) => rgb.clone(),
+            first => vec![first.clone(), point.get(2)?.clone(), point.get(3)?.clone()],
+        };
+        let [r, g, b] = [unit(rgb.first()?)?, unit(rgb.get(1)?)?, unit(rgb.get(2)?)?];
+        times.push(t);
+        colors.push(json!([t, r, g, b]));
+    }
+    if !times_ok(&times) {
+        return None;
+    }
+    let transparency = prop(ctx, id, "Transparency", Json::Null);
+    let mut alpha = Vec::new();
+    times.clear();
+    for point in transparency.get("$number_sequence")?.as_array()? {
+        let point = point.get("$number_keypoint").unwrap_or(point).as_array()?;
+        let t = time(point.first()?)?;
+        times.push(t);
+        alpha.push(json!([t, 1. - unit(point.get(1)?)?]));
+    }
+    if !times_ok(&times) {
+        return None;
+    }
+    let offset = vector2(&prop(ctx, id, "Offset", json!({"$vector2":[0,0]})))?;
+    if !offset.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let rotation = read_f64(ctx, id, "Rotation", 0.);
+    let scale = read_f64(ctx, id, "Scale", 1.);
+    Some(json!({
+        "colors": colors,
+        "alpha": alpha,
+        "offset": [offset[0].clamp(-1000., 1000.), offset[1].clamp(-1000., 1000.)],
+        "rotation": if rotation.is_finite() { rotation % 360. } else { 0. },
+        "scale": if scale.is_finite() { scale.clamp(0.001, 1000.) } else { 1. },
+        "tile": read_enum(ctx, id, "TileMode", 0),
+        "type": read_enum(ctx, id, "Type", 0),
+    }))
 }
 
 #[cfg(test)]
