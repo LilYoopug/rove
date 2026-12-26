@@ -137,7 +137,7 @@ fn read_retry<T>(read_only: bool, mut send: impl FnMut(Duration) -> Result<T, Se
 impl UreqTransport {
     fn new() -> Self {
         Self(
-            ureq::AgentBuilder::new()
+            crate::egress::agent_builder()
                 .timeout_connect(CONNECT_LIMIT)
                 .timeout(HTTPS_BUDGET)
                 .redirects(0)

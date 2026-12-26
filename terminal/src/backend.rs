@@ -345,9 +345,20 @@ pub fn worker(target: Target, options: Options) -> Result<(), String> {
     }
     // The account's proxy carries everything or nothing: an unusable one ends
     // the session here, before any connection, never quietly going direct.
+    // A join first tests it (sign-in, a UDP relay that carries traffic, one
+    // exit address); a sandbox joins nothing, so its script HTTP just uses it.
     if let Some(path) = &options.proxy_file {
-        if let Err(error) = headless_luau::egress::configure_from_file(path) {
-            let report = before_connection("proxy_unusable", error, false);
+        let ready = headless_luau::egress::configure_from_file(path)
+            .map_err(|error| ("proxy_unusable", error))
+            .and_then(|()| match &target {
+                Target::Sandbox => Ok(()),
+                _ => {
+                    let _ = send_stdout(&json!({"kind":"notice","message":"Testing the account's proxy before joining…"}));
+                    headless_luau::egress::prepare_join().map_err(|refusal| (refusal.stage, refusal.error))
+                }
+            });
+        if let Err((stage, error)) = ready {
+            let report = before_connection(stage, error, false);
             let _ = send_stdout(&json!({"kind":"finished","report":report}));
             return Ok(());
         }

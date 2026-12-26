@@ -983,6 +983,11 @@ fn main_result(arguments: Vec<String>) -> Result<Value, String> {
         .first()
         .is_some_and(|mode| matches!(mode.as_str(), "auth" | "join"))
     {
+        // ROVE_PROXY_FILE: the account's proxy carries all of this run's
+        // traffic, or nothing connects (headless_luau::egress).
+        if let Some(refusal) = headless_luau::egress::configure_from_env(arguments[0] == "join") {
+            return Ok(refusal);
+        }
         return join_cli::run(&arguments);
     }
     let options = parse(arguments.into_iter())?;
