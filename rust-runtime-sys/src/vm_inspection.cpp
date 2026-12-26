@@ -538,7 +538,11 @@ static bool reads_as(const TValue* slot, const TValue* value) {
 int rove_vm_setstack(lua_State* L) {
     CallInfo* frame = checked_stack_frame(L, 1);
     const int index = checked_index(L, 2, 1);
-    const ptrdiff_t register_count = frame->top - frame->base;
+    // A call that ran out of memory growing the stack leaves its frame on the
+    // call stack while an xpcall handler runs, with a top past the end of the
+    // stack (LOP_CALL and luau_precall set the top before they grow it): its
+    // registers end where the stack does. Every other frame ends before that.
+    const ptrdiff_t register_count = std::min(frame->top, L->stack_last) - frame->base;
     if (register_count < 0 || index > register_count) {
         luaL_error(L, "stack index out of range");
         return 0;
