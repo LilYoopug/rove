@@ -95,7 +95,7 @@ about their width and they push a row out of its columns.
 
 Search previews include game artwork and a clickable screenshot strip.
 Ctrl+Left/Right switches photos without editing the search query.
-The Rove icon you supplied also appears on the welcome screen and in the
+The Rove icon appears on the welcome screen and in the
 empty preview, recoloured onto the theme and cropped to its R.
 Compatible Kitty, iTerm2, and Sixel terminals get pixel images and smooth,
 gradient-filled charts. Other terminals get colored adaptive-block artwork and
