@@ -3,7 +3,13 @@
 // engine's service classes (engine_classes.rs SERVICE_CLASSES). The client
 // differs from a game server (an older table here was measured on a server,
 // 3 Dec): it does not know the Studio-only services at all, and it makes or
-// shows far fewer. The full table is the fixture
+// shows far fewer. The executor's own GetService also gave nil for services a
+// game script does get: a real 0.751 client makes ServerStorage,
+// ServerScriptService and DataStoreService on a game script's first GetService
+// (Bee Swarm Simulator's HiveCombos module, which indexes
+// game:GetService("ServerStorage") as it loads, loads without an error there,
+// 26 Dec 2026; Brookhaven's DataModel held all three, 23 Dec 2026), so they are
+// lazy here, not absent. The full table is the fixture
 // tests/fixtures/real-client/service-lookup-0751.list. Sorted for binary search.
 
 /// Names the client build does not know as services: GetService and FindService
@@ -88,7 +94,7 @@ pub(super) const CLIENT_UNKNOWN_SERVICES: &[&str] = &[
 ];
 
 /// Services a script does not get on the client: FindService and GetService give
-/// nil. Some the client never makes (DataStoreService, ServerStorage...); the
+/// nil. Some the client never makes (LoginService, NetworkServer...); the
 /// others it holds but hides from a thread without the Plugin capability
 /// (CoreGui, CorePackages, RobloxReplicatedStorage, CSGDictionaryService...).
 pub(super) const CLIENT_ABSENT_SERVICES: &[&str] = &[
@@ -125,7 +131,6 @@ pub(super) const CLIENT_ABSENT_SERVICES: &[&str] = &[
     "CorePackages",
     "CoreScriptSyncService",
     "DataModelChangeLogService",
-    "DataStoreService",
     "DebugSettings",
     "DebuggerManager",
     "DeferredAssetManagerService",
@@ -225,8 +230,6 @@ pub(super) const CLIENT_ABSENT_SERVICES: &[&str] = &[
     "SafetyService",
     "ScriptDebuggerService",
     "ScriptRegistrationService",
-    "ServerScriptService",
-    "ServerStorage",
     "SessionCheckService",
     "SessionService",
     "SlimAnimationReplicationService",
@@ -259,11 +262,16 @@ pub(super) const CLIENT_ABSENT_SERVICES: &[&str] = &[
 ];
 
 /// Services the client makes on the first GetService: FindService gives nil
-/// before it and the new service after it.
+/// before it and the new service after it, and `game.<Name>` finds no such
+/// child until then. A game script gets them too (identity 2): Bee Swarm
+/// Simulator's shared HiveCombos module reads
+/// `game:GetService("ServerStorage"):FindFirstChild("HiveComboList")` on the
+/// client.
 pub(super) const CLIENT_LAZY_SERVICES: &[&str] = &[
     "AnimationFromVideoCreatorService",
     "AssetDeliveryProxy",
     "ConfigService",
+    "DataStoreService",
     "EncodingService",
     "FeatureMatchingService",
     "HeightmapImporterService",
@@ -279,6 +287,8 @@ pub(super) const CLIENT_LAZY_SERVICES: &[&str] = &[
     "ReflectionService",
     "SceneAnalysisService",
     "SerializationService",
+    "ServerScriptService",
+    "ServerStorage",
     "StartupMessageService",
     "UGCValidationService",
     "VirtualInputManager",

@@ -14314,8 +14314,8 @@ fn get_service_member(lua: &Lua, this: &InstanceHandle, name: String) -> mlua::R
         return Err(mlua::Error::RuntimeError(format!("'{name}' is not a valid Service name")));
     }
     // A service the client does not make (CLIENT_ABSENT_SERVICES: LoginService,
-    // which Pet Simulator 99 asks for, DataStoreService, NetworkSettings...),
-    // or a class that is no service: nil, as on a real 0.751 client.
+    // which Pet Simulator 99 asks for, NetworkServer, NetworkSettings...), or a
+    // class that is no service: nil, as on a real 0.751 client.
     Ok(Value::Nil)
 }
 
@@ -14402,10 +14402,12 @@ fn client_lazy_service(class: &str) -> bool {
 /// DataModel" (checked on a server). A real 0.751 client answers nil the same
 /// way for every service in CLIENT_ABSENT_SERVICES, the ones it holds
 /// (CoreGui, CorePackages, RobloxReplicatedStorage, CSGDictionaryService...)
-/// and the ones it never makes (DataStoreService, ServerStorage...); Rove,
-/// which holds some of those (the server replicates them, or Rove's own code
-/// needs them), hides them the same way. Rust code and executor functions
-/// (gethui, getinstances) still reach them.
+/// and the ones it never makes (LoginService, NetworkServer...); Rove, which
+/// holds some of those (the server replicates them, or Rove's own code needs
+/// them), hides them the same way. Rust code and executor functions (gethui,
+/// getinstances) still reach them. ServerStorage, ServerScriptService and
+/// DataStoreService are no such service: a game script's first GetService
+/// makes them (CLIENT_LAZY_SERVICES).
 fn locked_service_hidden(lua: &Lua, name: &str) -> bool {
     client_service_lookup(name) == ClientServiceLookup::Absent
         && !super::scheduler::has_capability(lua, "Plugin")
