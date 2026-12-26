@@ -74,6 +74,9 @@ pub enum MultiplexError {
     Channel(ChannelError),
     /// Opening, writing, or finishing a reliable QUIC stream failed.
     Stream(&'static str),
+    /// The peer reset a reliable stream it was sending (RESET_STREAM), with
+    /// its application error code.
+    StreamReset(u64),
     /// Sending or receiving a QUIC datagram failed.
     Datagram(&'static str),
     /// The underlying QUIC connection ended.
@@ -87,6 +90,7 @@ impl std::fmt::Display for MultiplexError {
         match self {
             MultiplexError::Channel(e) => write!(f, "channel framing error: {e}"),
             MultiplexError::Stream(e) => write!(f, "reliable stream error: {e}"),
+            MultiplexError::StreamReset(code) => write!(f, "reliable stream reset (code: {code})"),
             MultiplexError::Datagram(e) => write!(f, "datagram error: {e}"),
             MultiplexError::Connection(e) => write!(f, "connection error: {e}"),
             MultiplexError::Capability(e) => write!(f, "capability negotiation error: {e}"),
@@ -588,12 +592,7 @@ impl ReliableChannelReader {
 
         let mut scratch = [0u8; RELIABLE_READ_CHUNK];
         loop {
-            match self
-                .stream
-                .read(&mut scratch)
-                .await
-                .map_err(|_| MultiplexError::Stream("reliable stream read failed"))?
-            {
+            match self.stream.read(&mut scratch).await.map_err(read_error)? {
                 Some(0) => continue,
                 Some(count) => {
                     self.pending.extend(self.decoder.feed(&scratch[..count])?);
@@ -617,6 +616,16 @@ impl ReliableChannelReader {
             channel: self.channel,
             payload,
         })
+    }
+}
+
+/// Why a reliable stream read failed: the peer's reset code, the connection
+/// ending, or a local stream error.
+fn read_error(error: quinn::ReadError) -> MultiplexError {
+    match error {
+        quinn::ReadError::Reset(code) => MultiplexError::StreamReset(code.into_inner()),
+        quinn::ReadError::ConnectionLost(_) => MultiplexError::Connection("connection lost"),
+        _ => MultiplexError::Stream("reliable stream read failed"),
     }
 }
 

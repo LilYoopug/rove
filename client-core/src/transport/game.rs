@@ -308,8 +308,21 @@ impl GameReliableReceiver {
             Self::Raw(r) => Ok(r
                 .next()
                 .await
-                .map_err(|_| TransportError::StreamFailure)?
+                .map_err(raw_read_error)?
                 .map(|m| m.payload)),
         }
+    }
+}
+
+/// The raw binding's read failure in the same terms the WebTransport binding
+/// reports: the peer's reset code, the connection ending, or a framing error.
+#[cfg(feature = "rbx-rtcio")]
+fn raw_read_error(error: rbx_transport::quic_mux::MultiplexError) -> TransportError {
+    use rbx_transport::quic_mux::MultiplexError;
+    match error {
+        MultiplexError::StreamReset(code) => TransportError::StreamReset { code },
+        MultiplexError::Connection(_) => TransportError::StreamNotConnected,
+        MultiplexError::Channel(error) => TransportError::Routing(crate::channels::ChannelError(error.0)),
+        _ => TransportError::StreamFailure,
     }
 }
