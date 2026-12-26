@@ -316,11 +316,12 @@ pub fn associate(spec: &ProxySpec, deadline: Instant) -> Result<UdpRelay, Failur
 /// Where an association's datagrams go: the relay the proxy named
 /// (BND.ADDR:BND.PORT), or the proxy's own address with that port when it
 /// named none (0.0.0.0) or when a proxy out on the internet named one in a
-/// private network or on this machine. A proxy behind NAT names its own
-/// interface that way, and taking it as given would send this machine's
-/// datagrams inside its own network instead of to the proxy.
+/// private network or on this machine (any of its addresses, its public one
+/// too). A proxy behind NAT names its own interface that way, and taking it
+/// as given would send this machine's datagrams inside its own network
+/// instead of to the proxy.
 fn relay_address(bound: SocketAddr, proxy: IpAddr) -> SocketAddr {
-    if bound.ip().is_unspecified() || (spec::public_ip(proxy) && !spec::public_ip(bound.ip())) {
+    if bound.ip().is_unspecified() || (spec::outside(proxy) && !spec::outside(bound.ip())) {
         SocketAddr::new(proxy, bound.port())
     } else {
         bound
@@ -564,6 +565,11 @@ mod tests {
         // address from a proxy out on the internet: the proxy's own.
         for bound in ["0.0.0.0:40000", "127.0.0.1:40000", "10.0.0.5:40000", "169.254.169.254:40000", "[::1]:40000"] {
             assert_eq!(relay_address(at(bound), public), SocketAddr::new(public, 40000), "{bound}");
+        }
+        // A relay at this machine's own address (its public one on a
+        // server) from a proxy out there: the proxy's own too.
+        if let Some(own) = spec::own_address_for_tests() {
+            assert_eq!(relay_address(SocketAddr::new(own, 40000), public), SocketAddr::new(public, 40000), "{own}");
         }
         // A relay on another public address is taken as given.
         assert_eq!(relay_address(at("1.1.1.1:40000"), public), at("1.1.1.1:40000"));

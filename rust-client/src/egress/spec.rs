@@ -128,7 +128,8 @@ fn with_checked_address(mut spec: ProxySpec, value: Option<&str>) -> Result<Prox
 
 /// Is this an address out on the internet? The rule rove-web applies when a
 /// visitor sets or checks a proxy (`check_public`, api_hooks.rs `public_ip`):
-/// not this machine, a private, shared or link-local network (the cloud's
+/// not loopback (this machine's other addresses: `on_this_machine`), a
+/// private, shared or link-local network (the cloud's
 /// metadata address), multicast, documentation, benchmarking or reserved
 /// space, nor an IPv6 form that reaches one of those.
 pub fn public_ip(ip: IpAddr) -> bool {
@@ -170,8 +171,43 @@ fn public_v4(ip: Ipv4Addr) -> bool {
         || o[0] >= 240) // reserved
 }
 
+/// Is this one of this machine's own addresses, its public one included? A
+/// connection there reaches this machine's own services, the ones its
+/// firewall keeps from the internet too, as 127.0.0.1 would (rove-web's
+/// `check_public` asks the same). Only an address of this machine can be
+/// bound; on a system set to let any address be bound (a documentation
+/// address that no machine has binds too), no address counts.
+pub fn on_this_machine(ip: IpAddr) -> bool {
+    let ip = match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+        v4 => v4,
+    };
+    let binds = |ip: IpAddr| std::net::UdpSocket::bind(SocketAddr::new(ip, 0)).is_ok();
+    let nobodys: IpAddr = match ip {
+        IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+        IpAddr::V6(_) => IpAddr::V6(std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1)),
+    };
+    binds(ip) && !binds(nobodys)
+}
+
+/// Out on the internet and not this machine: where a visitor's proxy, and
+/// the relay a proxy out there names, may be.
+pub fn outside(ip: IpAddr) -> bool {
+    public_ip(ip) && !on_this_machine(ip)
+}
+
+/// The address this machine goes out from (a server's public one; no packet
+/// is sent), for tests.
+#[cfg(test)]
+pub(crate) fn own_address_for_tests() -> Option<IpAddr> {
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect("192.0.2.1:9").ok()?;
+    socket.local_addr().ok().map(|address| address.ip()).filter(|ip| !ip.is_unspecified())
+}
+
 /// A worker's proxy from rove-web must come with the address rove-web
-/// checked, and that address must be out on the internet: otherwise Rove
+/// checked, and that address must be out on the internet, not this machine
+/// (its own public address reaches its own services): otherwise Rove
 /// connects to nothing. `allow_private` (ROVE_PROXY_ALLOW_PRIVATE=1: local
 /// tests, a person's own terminal) lifts both, and a file without an `addr`
 /// then has its host looked up as before.
@@ -184,7 +220,7 @@ pub fn require_checked_public_address(spec: &ProxySpec, allow_private: bool) -> 
             "The proxy ({}) came without the address Rove checked for it, so Rove won't connect to it",
             spec.label()
         )),
-        Some(addr) if !public_ip(addr.ip()) => Err(format!(
+        Some(addr) if !outside(addr.ip()) => Err(format!(
             "The proxy ({}) is at a private or local address; Rove on the web uses proxies on the internet only",
             spec.label()
         )),
@@ -430,6 +466,27 @@ mod tests {
             "::127.0.0.1", "::ffff:127.0.0.1",
         ] {
             assert!(!public_ip(ip(inside)), "{inside}");
+        }
+    }
+
+    #[test]
+    fn this_machines_own_addresses_are_never_outside() {
+        let ip = |text: &str| text.parse::<IpAddr>().unwrap();
+        for local in ["127.0.0.1", "::ffff:127.0.0.1"] {
+            assert!(on_this_machine(ip(local)) && !outside(ip(local)), "{local}");
+        }
+        for elsewhere in ["8.8.4.4", "1.1.1.1", "192.0.2.1", "2606:4700::1111"] {
+            assert!(!on_this_machine(ip(elsewhere)), "{elsewhere}");
+        }
+        assert!(outside(ip("8.8.4.4")) && !outside(ip("::1")));
+        // The address this machine goes out from (a server's public one) is
+        // its own, and a handoff naming it is refused as 127.0.0.1 is.
+        if let Some(own) = own_address_for_tests() {
+            assert!(on_this_machine(own) && !outside(own), "{own}");
+            let spec = from_file_text(&format!("socks5://alice:hunter2@proxy.example.com:1080\naddr {own}:1080")).unwrap();
+            let error = require_checked_public_address(&spec, false).unwrap_err();
+            assert!(error.contains("private or local address") && !error.contains("hunter2"), "{error}");
+            assert!(require_checked_public_address(&spec, true).is_ok());
         }
     }
 
