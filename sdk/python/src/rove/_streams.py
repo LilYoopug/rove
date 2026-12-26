@@ -77,9 +77,6 @@ __all__ = ["EventStream", "AsyncEventStream"]
 Handler = Callable[[Event], Any]
 ErrorHandler = Callable[[BaseException, Event], Any]
 _SEEN_MAX = 20000
-#: Seq numbers are session-wide, so batches of different clients interleave a little; a new line this
-#: far below the newest one seen means the numbering started again (another session).
-_SEQ_SLACK = 5000
 _BACKFILL_PAGES = 10
 #: A connection that lasted this long resets the reconnect backoff.
 _STABLE_SECONDS = 30.0
@@ -144,7 +141,13 @@ class _Common:
         self._known: Dict[int, Client] = {}
         self._have_snapshot = False
         self._snapshot_on_this_socket = False
+        # The followed session ended or was unlinked on this socket: the next snapshot is another session's.
+        self._session_left = False
         self._last_seq: Optional[int] = None
+        self._cursor_ts = 0  # the ts of the line at _last_seq
+        # Server time of the first hello: until a line has been seen, a reconnect backfills the lines
+        # printed since then (there is no seq to start from yet).
+        self._since_at: Optional[int] = None
         # Lines already handed out, by (seq, ts) -> repeat. Not by seq alone: seq numbers start
         # again at 1 in a new session, and the socket follows a relink to a new session by itself.
         self._seen: "collections.OrderedDict[Tuple[int, int], int]" = collections.OrderedDict()
@@ -305,22 +308,29 @@ class _Common:
             return []
         if isinstance(event, HelloEvent):
             self.hello = event
+            if self._since_at is None and event.at:
+                self._since_at = event.at
             return [event]
         if isinstance(event, ClosingEvent):
             self._closing = True
             return [event]
         if isinstance(event, SessionEvent) and event.state != "active":
+            self._session_left = True
             self._new_session_ahead()
             return [event]
         if isinstance(event, ClientsEvent):
-            if self._snapshot_on_this_socket:
-                # A second snapshot on one socket: the server re-attached it, to the session the
-                # Discord account linked since (or back after an end), with seq numbers of its own.
+            # A second snapshot on one socket: the server re-attached it to the session the Discord
+            # account linked since, with seq numbers and client ids of its own. Likewise after the
+            # followed session ended.
+            other_session = self._snapshot_on_this_socket or self._session_left
+            if other_session:
                 self._new_session_ahead()
             self._snapshot_on_this_socket = True
+            self._session_left = False
             out: List[Event] = [event]
             if self.resync_clients and self._have_snapshot:
-                out += diff_clients(self._known, event.clients, event.at)
+                # Client ids start at 1 again in another session: its client 1 is not the old client 1.
+                out += diff_clients(self._known, event.clients, event.at, replaced=other_session)
             self._known = {c.id: c for c in event.clients}
             self._have_snapshot = True
             return out
@@ -352,12 +362,11 @@ class _Common:
     def _new_session_ahead(self) -> None:
         """What follows may come from another session: read it back from its start after a reconnect."""
         if self._last_seq is not None:
-            self._last_seq = 0
+            self._last_seq, self._cursor_ts = 0, 0
 
     def _fresh(self, lines: Sequence[LogLine]) -> List[LogLine]:
         """Lines not seen before (or seen with a lower ``repeat``); remembers them."""
         out = []
-        newest: Optional[int] = None
         for line in lines:
             key = (line.seq, line.ts)
             before = self._seen.get(key)
@@ -367,23 +376,32 @@ class _Common:
             self._seen.move_to_end(key)
             if len(self._seen) > _SEEN_MAX:
                 self._seen.popitem(last=False)
-            if before is None and (newest is None or line.seq > newest):
-                newest = line.seq  # a repeat count growing on an old line doesn't move the cursor
+            if before is None:
+                self._advance(line)
             out.append(line)
-        if newest is not None and (self._last_seq is None or newest > self._last_seq or self._seq_restarted(newest)):
-            self._last_seq = newest
         return out
 
-    def _seq_restarted(self, seq: int) -> bool:
-        """A new line far below the cursor: the socket followed a new session, whose seq starts at 1."""
-        return self._last_seq is not None and seq < self._last_seq - _SEQ_SLACK
+    def _advance(self, line: LogLine) -> None:
+        """Move the backfill cursor for a line seen for the first time."""
+        if self._last_seq is None or line.seq > self._last_seq:
+            self._last_seq, self._cursor_ts = line.seq, line.ts
+        elif line.repeat <= 1 and line.ts > self._cursor_ts:
+            # A lower seq printed later: within one session seq and ts grow together, so the socket
+            # followed a new session whose numbering started again. (A repeat count going up resends
+            # an old seq with a new ts; such lines, repeat > 1, never move the cursor back.)
+            self._last_seq, self._cursor_ts = line.seq, line.ts
 
     def _wants_backfill(self) -> bool:
-        return self.backfill_output and (self.kinds is None or "output" in self.kinds) and self._last_seq is not None
+        return self.backfill_output and (self.kinds is None or "output" in self.kinds) and (self._last_seq is not None or self._since_at is not None)
 
-    def _backfill_query(self) -> Tuple[Optional[int], int]:
+    def _backfill_query(self) -> Tuple[Optional[int], int, int]:
+        """(client filter, after, since): page from ``after``; with no line seen yet, keep what was printed since ``since``."""
         client = self.clients[0] if self.clients is not None and len(self.clients) == 1 else None
-        return client, self._last_seq or 0
+        since = self._since_at if self._last_seq is None and self._since_at is not None else 0
+        return client, self._last_seq or 0, since
+
+    def _backfill_keep(self, line: LogLine, after: int, since: int) -> bool:
+        return line.seq > after and line.ts >= since
 
     def _backfill_events(self, lines: List[LogLine]) -> List[Event]:
         by_client: Dict[int, List[LogLine]] = collections.OrderedDict()
@@ -636,12 +654,13 @@ class EventStream(_Common):
             self._queue.extend(self._backfill())
 
     def _backfill(self) -> List[Event]:
-        client, after = self._backfill_query()
+        client, after, since = self._backfill_query()
+        start = after
         lines: List[LogLine] = []
         try:
             for _ in range(_BACKFILL_PAGES):
                 page = self._rove.logs.list(client, after=after, limit=1000)
-                lines += [line for line in page.lines if line.seq > (self._last_seq or 0)]
+                lines += [line for line in page.lines if self._backfill_keep(line, start, since)]
                 if not page.more or page.next is None or page.next <= after:
                     break
                 after = page.next
@@ -860,12 +879,13 @@ class AsyncEventStream(_Common):
             self._queue.extend(await self._backfill())
 
     async def _backfill(self) -> List[Event]:
-        client, after = self._backfill_query()
+        client, after, since = self._backfill_query()
+        start = after
         lines: List[LogLine] = []
         try:
             for _ in range(_BACKFILL_PAGES):
                 page = await self._rove.logs.list(client, after=after, limit=1000)
-                lines += [line for line in page.lines if line.seq > (self._last_seq or 0)]
+                lines += [line for line in page.lines if self._backfill_keep(line, start, since)]
                 if not page.more or page.next is None or page.next <= after:
                     break
                 after = page.next

@@ -380,12 +380,15 @@ job events to those client ids. Every event has `type`, `at` (ms) and `raw`.
 4 s... up to `max_reconnect_delay`, with jitter; `Retry-After` on the 4th socket's 429) and then fills in:
 
 - `client` changes you missed, worked out from the fresh `clients` snapshot (`resynced=True`);
-- output you missed, read back from `GET /logs?after=<the last seq seen>` (`backfilled=True`), skipping lines
-  you already got. Output lines can come again with the same `seq` and a higher `repeat`: upsert by `seq`.
+- output you missed, read back from `GET /logs?after=<the last seq seen>` (`backfilled=True`; before the first
+  line, everything printed since the stream started), skipping lines you already got. Output lines can come again
+  with the same `seq` and a higher `repeat`: upsert by `seq`.
 
 The socket also follows your Discord account to a new session by itself (a new sign-in on play.rove.wtf): a
-second `clients` snapshot arrives on the same connection, and that session's seq numbers start again at 1. The SDK
-tells lines apart by `seq` and timestamp, so none of the new session's lines are taken for ones already seen.
+second `clients` snapshot arrives on the same connection, and that session's seq numbers and client ids start
+again at 1. The SDK tells lines apart by `seq` and timestamp, so none of the new session's lines are taken for ones
+already seen, and with `resync_clients` it reports the switch as `removed` for every old client and `added` for
+every new one (`resynced=True`), never as an `updated` client 1 that is really another client.
 
 It doesn't reconnect after a 401, 403, 400 or any other refusal that won't change by itself (a redirect, a
 404...; raised to you), a 409 `not_linked` (raised, unless `retry_not_linked=True`), a TLS certificate that fails

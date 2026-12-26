@@ -249,9 +249,18 @@ def _signature(client: Client) -> Tuple[Any, ...]:
     )
 
 
-def diff_clients(before: Mapping[int, Client], after: List[Client], at: int) -> List[ClientEvent]:
-    """The ``client`` events that turn ``before`` into ``after`` (a reconnect's snapshot)."""
+def diff_clients(before: Mapping[int, Client], after: List[Client], at: int, *, replaced: bool = False) -> List[ClientEvent]:
+    """The ``client`` events that turn ``before`` into ``after`` (a reconnect's snapshot).
+
+    ``replaced``: ``after`` is another session's (ids start at 1 again there), so every old
+    client is ``removed`` and every new one ``added``, even where the ids are the same."""
     out: List[ClientEvent] = []
+    if replaced:
+        for gone in before.values():
+            out.append(ClientEvent(type="client", at=at, raw={"type": "client", "change": "removed", "client": gone.raw, "at": at}, change="removed", client=gone, resynced=True))
+        for client in after:
+            out.append(ClientEvent(type="client", at=at, raw={"type": "client", "change": "added", "client": client.raw, "at": at}, change="added", client=client, resynced=True))
+        return out
     now = {c.id: c for c in after}
     for client in after:
         old = before.get(client.id)

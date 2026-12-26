@@ -458,3 +458,65 @@ def test_a_redirected_handshake_is_not_retried_forever(rove, mock):
     with pytest.raises(APIError) as info:
         stream.next_event(timeout=5)
     assert info.value.status == 308 and stream.finished
+
+
+def test_reconnect_backfills_output_even_before_the_first_line(rove, mock):
+    """No line seen yet means no seq to page from: what was printed since the stream started is read back."""
+    rove.clients.launch(sandbox=True)
+    mock.state.add_line(1, "printed before the stream started")
+    time.sleep(0.01)
+    stream = rove.events(reconnect_delay=0.05)
+    collect_until(stream, lambda e: e.type == "clients")
+    time.sleep(0.01)
+    with mock.state.lock:
+        mock.state.drop_sockets()
+        time.sleep(0.2)
+        mock.state.add_line(1, "while away")
+    got = collect_until(stream, lambda e: isinstance(e, OutputEvent) and e.backfilled, timeout=10)
+    assert [line.text for line in got[-1].lines] == ["while away"]
+    stream.close()
+
+
+def test_a_repeat_count_going_up_never_moves_the_cursor_back(rove, mock):
+    """A line whose repeat count grows comes again with its old seq and a new ts; seq numbers far below
+    the cursor that way are no sign of a new session."""
+    rove.clients.launch(sandbox=True)
+    stream = rove.events(reconnect_delay=0.05)
+    collect_until(stream, lambda e: e.type == "clients")
+    tick = mock.state.add_line(1, "tick")
+    with mock.state.lock:
+        mock.state.seq += 20000  # other clients, and lines over the rate cap, use up seq numbers
+    late = mock.state.add_line(1, "late")
+    strip = lambda line: {k: v for k, v in line.items() if k != "client"}  # noqa: E731
+    mock.state.broadcast({"type": "output", "client": 1, "lines": [strip(tick), strip(late)]})
+    collect_until(stream, lambda e: isinstance(e, OutputEvent) and e.lines[-1].text == "late")
+    mock.state.broadcast({"type": "output", "client": 1, "lines": [dict(strip(tick), ts=tick["ts"] + 5000, repeat=2)]})
+    got = collect_until(stream, lambda e: isinstance(e, OutputEvent))
+    assert got[-1].lines[0].text == "tick" and got[-1].lines[0].repeat == 2
+    mock.state.drop_sockets()
+    collect_until(stream, lambda e: isinstance(e, ConnectedEvent) and e.reconnect, timeout=5)
+    collect_until(stream, lambda e: e.type == "clients", timeout=5)
+    assert mock.state.requests_to("GET", "/api/v1/logs")[-1]["query"].get("after") == str(late["seq"])
+    stream.close()
+
+
+def test_another_sessions_snapshot_replaces_the_clients(rove, mock):
+    """Client ids start at 1 again in a new session: its client 1 is not the old one, updated."""
+    rove.clients.launch(sandbox=True)
+    stream = rove.events(reconnect_delay=0.05)
+    collect_until(stream, lambda e: e.type == "clients")
+    # a relink: the socket follows the new session with a second snapshot (no session event)
+    mock.state.broadcast({"type": "clients", "clients": [client_view(1, sandbox=False, state="starting", place=1818)]})
+    got = collect_until(stream, lambda e: isinstance(e, ClientEvent) and e.change == "added")
+    assert [(e.change, e.client.id, e.client.sandbox, e.resynced) for e in got if isinstance(e, ClientEvent)] == [
+        ("removed", 1, True, True),
+        ("added", 1, False, True),
+    ]
+    # the followed session ended, and a new one was linked: the same
+    mock.state.broadcast({"type": "session", "state": "ended"})
+    mock.state.broadcast({"type": "session", "state": "active"})
+    mock.state.broadcast({"type": "clients", "clients": [client_view(1)]})
+    got = collect_until(stream, lambda e: isinstance(e, ClientEvent) and e.change == "added")
+    assert [(e.change, e.client.sandbox) for e in got if isinstance(e, ClientEvent)] == [("removed", False), ("added", True)]
+    assert stream.known_clients[1].sandbox
+    stream.close()
