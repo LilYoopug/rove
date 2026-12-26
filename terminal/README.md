@@ -90,7 +90,8 @@ allocation cap or a reservation: it does not force a heavy game below 128 MB.
 It is separate from the Luau allocator cap below.
 
 Sessions default to one hour (`--seconds 1..3600`). The Luau memory setting
-(`--lua-memory-mib 8..512`) is separate from total process memory. Console
+(`--lua-memory-mib 256..512`; a lower value is raised to 256, below which real
+games run out of Luau memory) is separate from total process memory. Console
 submissions are capped at 1 MiB, output/history are bounded, and the VM stays on
 its owner thread. This adds a frontend, not missing engine APIs or a renderer.
 Private share links are not yet accepted by this picker; use a public game URL
