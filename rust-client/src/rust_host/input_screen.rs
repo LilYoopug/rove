@@ -236,11 +236,14 @@ fn hover_detector(lua: &Lua, ctx: &WorldRef, part: Option<&str>) -> mlua::Result
         }
     });
     let Some(previous) = previous else { return Ok(()) };
+    // Best effort: a frame whose interaction queue is already full (a script
+    // sweeping the cursor over dozens of detectors at once) never makes the
+    // mouse movement itself fail.
     if let Some(left) = previous.filter(|id| ctx.borrow().nodes.is_live(id)) {
-        super::interactions::local_detector_action(lua, ctx, &left, "MouseHoverLeave")?;
+        let _ = super::interactions::local_detector_action(lua, ctx, &left, "MouseHoverLeave");
     }
     if let Some(entered) = next {
-        super::interactions::local_detector_action(lua, ctx, &entered, "MouseHoverEnter")?;
+        let _ = super::interactions::local_detector_action(lua, ctx, &entered, "MouseHoverEnter");
     }
     Ok(())
 }
