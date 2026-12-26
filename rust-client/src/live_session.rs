@@ -1136,6 +1136,10 @@ struct ReceivedWorld {
     /// The server's world step, from the replicated `server_step` items
     /// (server-authority input frames are scheduled from it).
     input_clock: crate::input_sender::ServerStepClock,
+    /// When the message being routed arrived from the network. A busy VM
+    /// can keep a received message waiting seconds before this owner decodes
+    /// it; the server's step is timed from its arrival, not from then.
+    received_at: Option<Instant>,
     input_packets_built: u64,
     /// ISR packet step minus the step clock's estimate when it arrived:
     /// (count, min, max, last). A report is late, never early, so this is
@@ -1274,6 +1278,7 @@ impl ReceivedWorld {
             owned_part_clock: SimulationStepClock::new(),
             prediction_started: Instant::now(),
             input_clock: Default::default(),
+            received_at: None,
             input_packets_built: 0,
             isr_step_vs_clock: (0, i32::MAX, i32::MIN, 0),
             isr_step_gaps: Default::default(),
@@ -1752,7 +1757,7 @@ impl ReceivedWorld {
                 .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
             self.prediction.isr_step = None;
             if let (Some(step), Some(clock)) = (label, self.input_clock.snapshot()) {
-                let now = Instant::now();
+                let now = self.received_at.unwrap_or_else(Instant::now);
                 let gap = step.wrapping_sub(clock.estimate(now)) as i32;
                 let entry = &mut self.isr_step_vs_clock;
                 *entry = (entry.0 + 1, entry.1.min(gap), entry.2.max(gap), gap);
@@ -2784,7 +2789,7 @@ impl ReceivedWorld {
                         {
                             self.last_isr_timestamp_step = Some(step);
                         }
-                        self.input_clock.observe(step, Instant::now());
+                        self.input_clock.observe(step, self.received_at.unwrap_or_else(Instant::now));
                     }
                 }
                 Some("stream_pin") => {
@@ -3947,6 +3952,9 @@ fn worker(
     // order) while the loop keeps producing character frames, instead of blocking
     // the physics cadence for as long as the VM takes to drain.
     let mut held: Option<Incoming> = None;
+    // The longest a received message waited for this owner (a busy VM holds
+    // it back); the network loop keeps running meanwhile.
+    let mut max_receive_wait_ms = 0u64;
     loop {
         // A busy receiver may never reach the idle branch. Once the VM
         // exits, don't let later packet errors hide its failure. Only
@@ -4137,6 +4145,7 @@ fn worker(
             None => incoming.try_recv(),
         };
         let age = next.as_ref().ok().and_then(|message| crate::receive_lag::note_worker_word(message.received_clock_word));
+        max_receive_wait_ms = max_receive_wait_ms.max(age.unwrap_or(0));
         if let Some(engine) = world.engine.as_ref() {
             // A drain on the VM may wait a moment for this message's update,
             // and the rest of its budget when the message is already late.
@@ -4209,6 +4218,8 @@ fn worker(
             continue;
         }
         let message_started = Instant::now();
+        world.received_at = crate::receive_lag::age_ms(message.received_clock_word)
+            .and_then(|age| message_started.checked_sub(Duration::from_millis(age)));
         let result = (|| -> Result<(), &'static str> {
             let payload = &message.payload;
             let kind = payload.first().copied().ok_or("empty-game-packet")?;
@@ -4293,6 +4304,7 @@ fn worker(
             emit_rpc_outbound(&mut world, &outgoing, &reply_budget)?;
             Ok(())
         })();
+        world.received_at = None;
         crate::receive_lag::note_worker_message(message_started.elapsed());
         if let Err(error) = result {
             failure = Some(error);
@@ -4328,6 +4340,7 @@ fn worker(
         "decrypt_failures": crate::asset_crypto::failures().len(),
     });
     report["packets_discarded_after_stop"] = json!(discarded);
+    report["received_message_max_wait_ms"] = json!(max_receive_wait_ms);
     report
 }
 
@@ -5000,6 +5013,9 @@ pub fn run_with_options(
         let mut physics_stale_frames=0u64;
         // Outgoing messages the packet controls hold back (net_inspector).
         let mut held_out=crate::net_inspector::HoldQueue::<HeldOut>::default();
+        // The longest the network loop went between ticks. It runs on its
+        // own thread, apart from the world owner and the VM.
+        let mut last_tick=Instant::now(); let mut network_loop_max_gap=Duration::ZERO;
         let session_result=async {
             crate::net_inspector::session_connected();
             clock.initialize_replicator().map_err(|_| "wire-clock-init-failed")?;
@@ -5026,6 +5042,9 @@ pub fn run_with_options(
                     _=&mut deadline => { duration_reached=true; return Ok::<_, &'static str>(()); }
                     meta=connection.closed() => { close=Some(meta); return Ok(()); }
                     _=tick.tick() => {
+                        let now=Instant::now();
+                        network_loop_max_gap=network_loop_max_gap.max(now.duration_since(last_tick));
+                        last_tick=now;
                         if Instant::now()>=ram_sample_at {
                             ram_sample_at=Instant::now()+Duration::from_millis(250);
                             ram_budget.sample_process();
@@ -5632,6 +5651,7 @@ pub fn run_with_options(
         report["stayed_open_for_requested_duration"]=json!(duration_reached);
         if !teleport_failures.is_empty() { report["teleports_refused"]=json!(teleport_failures); }
         report["requested_seconds"]=json!(seconds); report["connected_seconds"]=json!(connected_seconds);
+        report["network_loop_max_gap_ms"]=json!(network_loop_max_gap.as_millis() as u64);
         report["elapsed_seconds"]=json!(started.elapsed().as_secs_f64());report["application_messages_received"]=json!(received);
         report["last_application_message_age_seconds"]=json!(last_received.elapsed().as_secs_f64());
         report["close_kind"]=json!(close.map(|c|c.0));report["close_code"]=json!(close.and_then(|c|c.1));report["application_close"]=json!(application_close);
@@ -6119,6 +6139,27 @@ mod tests {
         );
         assert_eq!(summary["handled_auxiliary_packets"]["server_kick"], 1);
         assert_eq!(summary["unhandled_game_packets"], json!({}));
+    }
+
+    #[test]
+    fn server_steps_are_timed_from_arrival_not_from_a_late_decode() {
+        let mut world = owned_world();
+        world.input_clock = crate::input_sender::ServerStepClock::starting_at(Instant::now() - Duration::from_secs(10));
+        world.ingest(&[129, 0, 0, 0, 0, 0, 0, 0, 1, 0]).unwrap();
+        // Item 35 (ISRTimestampItem) naming server step 4200, received two
+        // seconds before this owner got to it (a busy VM held the queue).
+        let mut pkt = vec![131, 35];
+        pkt.extend_from_slice(&4200i32.to_le_bytes());
+        pkt.push(0);
+        let arrived = Instant::now() - Duration::from_secs(2);
+        world.received_at = Some(arrived);
+        world.ingest(&pkt).unwrap();
+        world.received_at = None;
+        let clock = world.input_clock.snapshot().unwrap();
+        // The server kept stepping (240 per second) while the message waited.
+        assert!((4199..=4200).contains(&clock.estimate(arrived)));
+        let now = clock.estimate(Instant::now());
+        assert!((4200 + 470..4200 + 600).contains(&now), "{now}");
     }
 
     #[test]

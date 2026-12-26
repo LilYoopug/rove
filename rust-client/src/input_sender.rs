@@ -97,6 +97,12 @@ impl Default for ServerStepClock {
 }
 
 impl ServerStepClock {
+    /// A clock whose local time starts at `origin` (a session that began then).
+    #[cfg(test)]
+    pub(crate) fn starting_at(origin: std::time::Instant) -> Self {
+        Self { origin, ..Self::default() }
+    }
+
     pub(crate) fn observe(&mut self, step: u32, at: std::time::Instant) {
         if let Some(clock) = self.snapshot() {
             let behind = clock.estimate(at).wrapping_sub(step) as i32;
