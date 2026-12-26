@@ -1550,6 +1550,7 @@ fn setstack_ends_a_frame_whose_stack_could_not_grow_at_the_end_of_the_stack() {
         // frame's top would be.
         assert!(highest >= 1 && highest < registers, "{report}");
     }
+}
 
 /// Runs `f` on a new thread with a native stack of `stack` bytes. A native
 /// stack overflow aborts the test binary.
