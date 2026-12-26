@@ -422,3 +422,24 @@ fn a_key_reaches_the_games_input_handlers_before_the_controls_move_the_character
     rig.settle(100);
     assert_eq!(order(&mut rig), "InputBegan W|MoveDirection 0, 0, -1|InputEnded W|MoveDirection 0, 0, 0");
 }
+
+#[test]
+fn the_mouse_is_always_at_a_whole_pixel_inside_the_window() {
+    let mut rig = Rig::new();
+    rig.lua(RECORDER);
+    let read = "local m = game:GetService('Players').LocalPlayer:GetMouse() \
+        local l = game:GetService('UserInputService'):GetMouseLocation() \
+        return m.X .. ',' .. m.Y .. ' ' .. l.X .. ',' .. l.Y";
+    // A page's scaled preview gives fractions; a real mouse never does.
+    rig.ask("input.click", json!({"x": 400.4, "y": 249.6})).unwrap();
+    rig.settle(150);
+    assert!(order(&mut rig).starts_with("Down 400,308|InputBegan 400, 250, 0"));
+    assert_eq!(rig.text(read), "400,250 400,308");
+    // An executor's cursor stays on the screen, on whole pixels.
+    rig.lua("mousemoveabs(500.6, 508.4)");
+    assert_eq!(rig.text(read), "501,450 501,508");
+    rig.lua("mousemoveabs(5000, -10)");
+    assert_eq!(rig.text(read), "1919,-58 1919,0");
+    rig.lua("mousemoverel(-30.4, 20.2)");
+    assert_eq!(rig.text(read), "1889,-38 1889,20");
+}
