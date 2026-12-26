@@ -570,7 +570,7 @@ macro_rules! impl_int_vector {
                     (MetaMethod::Div, 3),
                 ] {
                     m.add_meta_function(meta, move |lua, (a, b): (Value, Value)| {
-                        intop(lua, a, b, op)
+                        intop(lua, a, b, op, $dim)
                     });
                 }
             }
@@ -586,7 +586,10 @@ fn numeric_scalar(v: &Value) -> Option<f64> {
         _ => None,
     }
 }
-fn intop(lua: &Lua, a: Value, b: Value, op: u8) -> Result<AnyUserData> {
+/// `a op b` for the metatable of the integer vectors of dimension `own`
+/// (each type's operators are their own: Vector2int16's are no way to
+/// compute with a Vector3int16, called directly or put on one).
+fn intop(lua: &Lua, a: Value, b: Value, op: u8, own: u8) -> Result<AnyUserData> {
     let (left_vec, right_vec, left_scalar, right_scalar) = match (&a, &b) {
         (Value::UserData(a), Value::UserData(b)) => {
             (Some(int_data(a)?), Some(int_data(b)?), None, None)
@@ -602,6 +605,14 @@ fn intop(lua: &Lua, a: Value, b: Value, op: u8) -> Result<AnyUserData> {
     } else {
         return Err(mlua::Error::RuntimeError("integer vector expected".into()));
     };
+    if base.dim != own {
+        let (position, operand) = if matches!(a, Value::UserData(_)) { (1, &a) } else { (2, &b) };
+        return Err(mlua::Error::RuntimeError(format!(
+            "invalid argument #{position} ({} expected, got {})",
+            if own == 2 { "Vector2int16" } else { "Vector3int16" },
+            super::world::luau_typeof(lua, operand)
+        )));
+    }
     if scalar_left && op != 2 {
         return Err(mlua::Error::RuntimeError(
             "only scalar multiplication supports a left scalar".into(),
