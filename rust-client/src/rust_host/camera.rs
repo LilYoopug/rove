@@ -72,6 +72,9 @@ pub(crate) struct CameraState {
     /// the server yet. Until initial replication completes, the place's own
     /// Workspace Camera replaces it when it arrives (see `adopt_received_camera`).
     made: Option<String>,
+    /// Cameras that were current in a headless session with no display: they
+    /// keep its screen after another becomes current (see `surface`).
+    headless_current: std::cell::RefCell<std::collections::HashSet<String>>,
 }
 
 // One numeric entry per world, only after a successful camera query.
@@ -177,7 +180,18 @@ fn surface(ctx: &WorldRef, id: &str) -> Surface {
         let w = ctx.borrow();
         w.snapshot.get("display").is_none() && w.snapshot.get("viewport").is_none()
     };
-    if headless_no_display && is_current(ctx, id) {
+    // A camera keeps the viewport it had while current: the one the screen
+    // left reads 1000, 600 after another becomes current in a 1000x600 window
+    // (real 0.751 client, 26 Dec 2026, probes abs1 C02 and abs2 C03). A new
+    // Camera reads 1, 1 until it is current.
+    let shown = headless_no_display
+        && (is_current(ctx, id) || ctx.borrow().camera_state.headless_current.borrow().contains(id));
+    if shown {
+        let w = ctx.borrow();
+        let mut seen = w.camera_state.headless_current.borrow_mut();
+        if !seen.contains(id) && seen.len() < 64 {
+            seen.insert(id.to_owned());
+        }
         Surface {
             size: [1920., 1080.],
             device: [0.; 4],
@@ -259,9 +273,19 @@ fn fov_fields(fov: f64, surface: Surface) -> Map<String, Json> {
     .collect()
 }
 
+/// CurrentCamera was written. The camera that became current takes the
+/// screen's viewport, and its lens follows, without firing: swapping
+/// CurrentCamera to a new Camera fires no ViewportSize or FieldOfView signal
+/// on either camera, though the new one reads 1, 1 before and the window's
+/// size right after (real 0.751 client, 26 Dec 2026, probes abs1 C01 and
+/// C02 in an Immediate and a Deferred place).
 pub(crate) fn refresh(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     initialize_client_camera(lua, ctx)?;
+    let first = current(ctx).is_some_and(|id| !ctx.borrow().camera_state.surfaces.contains_key(&id));
     let changes = update_surface(ctx, &[])?;
+    if first {
+        return Ok(());
+    }
     world::pose_events(lua, ctx, changes)
 }
 
