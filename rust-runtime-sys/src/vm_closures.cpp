@@ -510,6 +510,71 @@ int islclosure(lua_State* L) {
 void begin_nonyieldable(lua_State* L) { L->nCcalls++; }
 void end_nonyieldable(lua_State* L) { L->nCcalls--; }
 
+// The C-call count and base a thread had before an uncounted call.
+struct CcallCounts {
+    unsigned short count;
+    unsigned short base;
+};
+
+// Sets the C-call count to `count`, below the running count, for the
+// lua_call or lua_pcall the running C function makes next: a call a native
+// function makes in its own place (the host function behind a datatype front
+// end, a getter or the member helper Instance's __index calls, the coroutine
+// hooks) costs the script no level. The lower count alone put that call at
+// the level the native function itself was called at, and a C function
+// called from a point that can yield (pcall(f, ...), f(...) in a coroutine)
+// runs where the script can yield: the call was yieldable, with the hazard
+// above. The deadline interrupt preempted the thread inside the CFrame
+// __index front end's Luau member helper, the front end returned on top of
+// the suspended helper, pcall gave true with no values and the client
+// crashed later. So baseCcalls comes down too, as far as the call needs to
+// stay non-yieldable (under a C function with a continuation luaD_call raises
+// it with the count): the call runs at the count asked for (at least the one
+// level that needs) and cannot yield, like any call from a native function.
+// Restore with end_uncounted; on an error the enclosing protected call or
+// resume restores both.
+CcallCounts begin_uncounted(lua_State* L, unsigned short count) {
+    const CcallCounts saved{L->nCcalls, L->baseCcalls};
+    const Closure* running = L->ci != L->base_ci ? clvalue(L->ci->func) : nullptr;
+    const unsigned short raised = running && running->isC && running->c.cont ? 1 : 0;
+    if (count < raised) count = raised;
+    L->nCcalls = count;
+    const int most = count - raised;
+    if (L->baseCcalls > most) L->baseCcalls = static_cast<unsigned short>(most);
+    return saved;
+}
+
+void end_uncounted(lua_State* L, CcallCounts saved) {
+    L->nCcalls = saved.count;
+    L->baseCcalls = saved.base;
+}
+
+// Whether the running C function was called where the script can yield
+// (lua_isyieldable): a call by the script costs a C function no level, so
+// one made directly from a point that can yield runs at the yieldable base.
+// A C function without a continuation (Instance's __index, the datatype front
+// ends) then needs begin_uncounted to keep its call one level down
+// non-yieldable. Called by the VM as a metamethod, as every property read
+// reaches host_call, it runs a level above the base and lowering the count
+// is enough, as before.
+LUAU_FORCEINLINE bool called_where_yieldable(const lua_State* L) {
+    return LUAU_UNLIKELY(L->nCcalls <= L->baseCcalls);
+}
+
+// lua_call, or lua_pcall returning its status, at C-call count `count` and
+// not yieldable (see begin_uncounted), for the C functions above when they
+// were called where the script can yield.
+LUAU_NOINLINE int call_uncounted(lua_State* L, unsigned short count, int nargs, int nresults, bool protect) {
+    const CcallCounts saved = begin_uncounted(L, count);
+    int status = LUA_OK;
+    if (protect)
+        status = lua_pcall(L, nargs, nresults, 0);
+    else
+        lua_call(L, nargs, nresults);
+    end_uncounted(L, saved);
+    return status;
+}
+
 // A method that hookfunction changed runs its original body when it is called
 // as a method (obj:Method()), as on Roblox: there __namecall finds the member
 // by name and calls its implementation, so a hook on the function obj.Method
@@ -700,14 +765,20 @@ int hookmetamethod(lua_State* L) {
 extern "C" int rove_vm_index_by_namecall(lua_State* L, const char* key, size_t key_len);
 
 // A nested call made on the script's behalf from a native member function:
-// it costs the script no extra C-call level, and may use the call-stack
-// slack near the limit like any host frame (obfuscators probe both edges).
+// it costs the script no extra C-call level (and cannot yield, see
+// begin_uncounted), and may use the call-stack slack near the limit like any
+// host frame (obfuscators probe both edges).
 static void host_call(lua_State* L, int nargs, int nresults) {
     rove_mark_host_frame(L);
-    const bool neutral = L->nCcalls > 0;
-    if (neutral) L->nCcalls--;
-    lua_call(L, nargs, nresults);
-    if (neutral) L->nCcalls++;
+    // Called by the VM as a metamethod (every property read): a level above
+    // the base, so the call one level down still cannot yield.
+    if (LUAU_LIKELY(!called_where_yieldable(L))) {
+        L->nCcalls--;
+        lua_call(L, nargs, nresults);
+        L->nCcalls++;
+    } else {
+        call_uncounted(L, L->nCcalls ? L->nCcalls - 1 : 0, nargs, nresults, false);
+    }
 }
 
 // Instance __index: one native function, as on Roblox, around mlua's member
@@ -1014,8 +1085,7 @@ void run_co_hooks(lua_State* L, const char* key, int thread) {
     // out of the script's C-call depth, so a coroutine nested 199 deep still
     // starts like in Roblox. (A protected call that catches an error from a
     // hook restores its own saved depth.)
-    const unsigned short depth = L->nCcalls;
-    L->nCcalls = 0;
+    const CcallCounts saved = begin_uncounted(L, 0);
     // Likewise out of its call-stack depth (see luaD_growCI in ldo.cpp).
     rove_mark_host_frame(L);
     for (int i = 1; i <= count; i++) {
@@ -1023,7 +1093,7 @@ void run_co_hooks(lua_State* L, const char* key, int thread) {
         lua_pushvalue(L, thread);
         lua_call(L, 1, 0);
     }
-    L->nCcalls = depth;
+    end_uncounted(L, saved);
     lua_pop(L, 1);
 }
 
@@ -1096,11 +1166,10 @@ int co_resume(lua_State* L, lua_State* co, int narg, bool can_yield) {
                     lua_pushvalue(L, -3);                   // seconds
                     // Like the resume hooks, adopting a wait is internal
                     // bookkeeping, not an additional script call.
-                    const unsigned short depth = L->nCcalls;
-                    if (depth) --L->nCcalls;
+                    const CcallCounts saved = begin_uncounted(L, L->nCcalls ? L->nCcalls - 1 : 0);
                     rove_mark_host_frame(L);
                     lua_call(L, 2, 0);
-                    L->nCcalls = depth;
+                    end_uncounted(L, saved);
                     lua_pop(L, 2);
                     return 0;
                 }
@@ -1903,14 +1972,20 @@ static int vector_fallback(lua_State* L, int nargs, int nresults) {
     lua_insert(L, 1);
     rove_mark_host_frame(L);
     // The call stands in for this function's own body, so it costs the
-    // script no C-call level. A native function the script calls with the
-    // count exactly at LUAI_MAXCCALLS still runs (calling it costs no level);
-    // counting down from there would land on the one value luaD_checkCstack
-    // reports as "C stack overflow", so there the call counts up instead.
+    // script no C-call level (and cannot yield, see begin_uncounted). A
+    // native function the script calls with the count exactly at
+    // LUAI_MAXCCALLS still runs (calling it costs no level); counting down
+    // from there would land on the one value luaD_checkCstack reports as
+    // "C stack overflow", so there the call counts up instead.
     const bool neutral = L->nCcalls > 0 && L->nCcalls != LUAI_MAXCCALLS;
-    if (neutral) L->nCcalls--;
-    const int status = lua_pcall(L, nargs, nresults, 0);
-    if (neutral) L->nCcalls++;
+    int status;
+    if (neutral && called_where_yieldable(L)) {
+        status = call_uncounted(L, L->nCcalls - 1, nargs, nresults, true);
+    } else {
+        if (neutral) L->nCcalls--;
+        status = lua_pcall(L, nargs, nresults, 0);
+        if (neutral) L->nCcalls++;
+    }
     if (status != LUA_OK) {
         // The host adds the calling script's position to argument errors
         // from the frame below it, which is this one; add the script's.

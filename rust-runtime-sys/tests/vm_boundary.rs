@@ -1816,3 +1816,140 @@ fn host_resumes_nested_under_deep_coroutine_wraps_end_in_c_stack_overflow() {
     assert!((2..=10).contains(&depth), "{depth}");
     assert!(failure.as_deref().is_some_and(|e| e.contains("C stack overflow")), "{failure:?}");
 }
+
+unsafe extern "C-unwind" {
+    fn rove_vm_wrap_vector3_new(state: *mut rove_runtime_sys::ffi::lua_State);
+    fn rove_vm_wrap_vector_index(state: *mut rove_runtime_sys::ffi::lua_State);
+    fn rove_vm_wrap_instance_index(state: *mut rove_runtime_sys::ffi::lua_State);
+    fn rove_vm_fast_fallback(
+        state: *mut rove_runtime_sys::ffi::lua_State,
+        nargs: std::ffi::c_int,
+        nresults: std::ffi::c_int,
+    ) -> std::ffi::c_int;
+}
+
+/// A native front end that hands every call to the function in its upvalue
+/// 1, as the client's datatype front ends do with what they don't answer.
+unsafe extern "C-unwind" fn fallback_front_end(state: *mut rove_runtime_sys::ffi::lua_State) -> std::ffi::c_int {
+    unsafe { rove_vm_fast_fallback(state, rove_runtime_sys::ffi::lua_gettop(state), 1) }
+}
+
+/// Every call a native function makes in its own place, costing the script no
+/// C-call level (a datatype front end's fallback, Instance __index calling a
+/// getter, the type's own __index or the member helper, the coroutine resume
+/// hooks, taking over a task.wait yielded to coroutine.resume), cannot yield,
+/// like any call a native function makes: also when the native function
+/// itself was called from a point that can (a coroutine's body, pcall in one).
+/// It used to be yieldable there, and a yield in it (the deadline
+/// preemption, a script function that yields) suspended the thread under a
+/// native frame that cannot be continued.
+#[test]
+fn a_native_functions_call_into_the_host_in_its_place_cannot_yield() -> Result<()> {
+    use rove_runtime_sys::ffi;
+    use rove_runtime_sys::mlua::{Function, Vector};
+    let lua = Lua::new();
+    unsafe {
+        lua.exec_raw::<()>((), |state| rove_vm_closures_install(state))?;
+    }
+    // The host function each one calls: a yield there must fail with the
+    // boundary error.
+    let probe: Function = lua
+        .load(
+            r#"
+            return function()
+                if coroutine.isyieldable() then return "yieldable" end
+                local ok, message = pcall(coroutine.yield)
+                return if ok then "yielded" else message
+            end
+            "#,
+        )
+        .eval()?;
+    let vector3_new: Function = unsafe { lua.exec_raw((probe.clone(),), |state| rove_vm_wrap_vector3_new(state))? };
+    let vector_index: Function =
+        unsafe { lua.exec_raw((probe.clone(), lua.create_table()?), |state| rove_vm_wrap_vector_index(state))? };
+    let front_end: Function = unsafe {
+        lua.exec_raw((probe.clone(), false), |state| {
+            ffi::lua_pushcclosurek(state, fallback_front_end, std::ptr::null(), 2, None);
+        })?
+    };
+    // Instance __index's upvalues: the member helper, getters, methods, the
+    // type's own __index, and no metatable (any self passes).
+    let getters = lua.create_table()?;
+    getters.set("Name", probe.clone())?;
+    let instance_index: Function = unsafe {
+        lua.exec_raw((probe.clone(), getters, lua.create_table()?, probe.clone(), false), |state| {
+            rove_vm_wrap_instance_index(state)
+        })?
+    };
+    // ...and one with no getters table, which hands every key to the helper.
+    let helper_index: Function = unsafe {
+        lua.exec_raw((probe.clone(), false, lua.create_table()?, probe.clone(), false), |state| {
+            rove_vm_wrap_instance_index(state)
+        })?
+    };
+    // coroutine.resume's hook, and the function that takes over a task.wait
+    // a coroutine yielded to coroutine.resume instead of the scheduler.
+    let hook: Function = lua
+        .load("local probe = ... return function() hooked = probe() end")
+        .call(probe.clone())?;
+    let hooks = lua.create_table()?;
+    hooks.raw_push(hook)?;
+    lua.set_named_registry_value("Rove.CoroutineResumeHooks", hooks)?;
+    let marker = lua.create_table()?;
+    lua.set_named_registry_value("Rove.TaskWaitMarker", marker.clone())?;
+    let adopt: Function = lua
+        .load("local probe = ... return function() adopted = probe() end")
+        .call(probe)?;
+    lua.set_named_registry_value("Rove.AdoptWait", adopt)?;
+
+    let report: String = lua
+        .load(
+            r#"
+            local vector3_new, vector_index, front_end, instance_index, helper_index, marker, v = ...
+            local cases = {
+                {"Vector3.new fallback", function() return vector3_new("x") end},
+                {"vector __index fallback", function() return vector_index(v, "Nope") end},
+                {"front end fallback", function() return front_end(1, 2) end},
+                {"Instance __index getter", function() return instance_index({}, "Name") end},
+                {"Instance __index own __index", function() return instance_index({}, "Other") end},
+                {"Instance __index helper", function() return helper_index({}, "Other") end},
+                {"coroutine.resume hook", function()
+                    hooked = nil
+                    coroutine.resume(coroutine.create(function() end))
+                    return hooked
+                end},
+                {"coroutine.wrap hook", function()
+                    hooked = nil
+                    coroutine.wrap(function() end)()
+                    return hooked
+                end},
+                {"adopting a wait", function()
+                    adopted = nil
+                    coroutine.resume(coroutine.create(function() coroutine.yield(marker, 0) end))
+                    return adopted
+                end},
+            }
+            local out = {}
+            for _, case in cases do
+                local name, f = case[1], case[2]
+                -- Called in a coroutine's body, in a pcall there, and from
+                -- this chunk (the main thread cannot yield at all).
+                local direct = coroutine.wrap(function() return f() end)()
+                local protected = coroutine.wrap(function() return select(2, pcall(f)) end)()
+                local main = f()
+                table.insert(out, string.format("%s: %s / %s / %s", name, tostring(direct), tostring(protected), tostring(main)))
+            end
+            return table.concat(out, "\n")
+            "#,
+        )
+        .call((vector3_new, vector_index, front_end, instance_index, helper_index, marker, Vector::new(1.0, 2.0, 3.0)))?;
+    let refused = "attempt to yield across metamethod/C-call boundary";
+    for line in report.lines() {
+        let (name, outcomes) = line.split_once(": ").unwrap();
+        for outcome in outcomes.split(" / ") {
+            assert!(outcome.ends_with(refused), "{name}: {outcome}\n{report}");
+        }
+    }
+    assert_eq!(report.lines().count(), 9, "{report}");
+    Ok(())
+}

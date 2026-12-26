@@ -1488,6 +1488,12 @@ pub(crate) fn request_preemption() {
     deadline_interrupt::request_preemption();
 }
 
+/// Tests: see `deadline_interrupt::preempt_at_every_point`.
+#[cfg(test)]
+pub(crate) fn preempt_at_every_point(on: bool) {
+    deadline_interrupt::preempt_at_every_point(on);
+}
+
 /// Whether the running thread belongs to a game script: a script's task or one
 /// it started. `checkcaller()` is false exactly there. The origin does not
 /// change with the thread's identity number, which a script may set.

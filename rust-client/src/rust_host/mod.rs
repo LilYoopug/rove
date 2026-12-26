@@ -345,6 +345,8 @@ mod pathfinding_tests;
 #[cfg(test)]
 mod preemption_depth_tests;
 #[cfg(test)]
+mod host_call_preemption_tests;
+#[cfg(test)]
 mod native_stack_tests;
 #[cfg(test)]
 mod services_tests;
