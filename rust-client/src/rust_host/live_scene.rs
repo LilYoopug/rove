@@ -94,12 +94,57 @@ impl Default for Include {
     }
 }
 
+/// Records beyond version 1 a subscription can read (`subscribe {caps: [...]}`); a viewer
+/// from before them lists none and gets exactly what it got before.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Caps {
+    /// `Clock` first in every frame.
+    pub clock: bool,
+    /// `CharState` for the local character.
+    pub char_state: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Settings {
     pub radius: f32,
     pub max_parts: usize,
     pub focus: Focus,
     pub include: Include,
+    pub caps: Caps,
+}
+
+/// The worker's clock for `Clock` records: microseconds since this process first built a frame.
+pub(crate) fn clock_us() -> u64 {
+    static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    EPOCH.get_or_init(Instant::now).elapsed().as_micros() as u64
+}
+
+/// The local character's movement numbers (`CharState`), read from its Humanoid.
+fn char_state_record(w: &World, world: &WorldRef, eid: u32, humanoid: &str, root: Option<&str>) -> Record {
+    use format::char_flags as f;
+    let mut flags = 0u16;
+    let bit = |on: Option<bool>, b: u16| if on == Some(true) { b } else { 0 };
+    flags |= bit(read_bool(w, humanoid, "UseJumpPower"), f::USE_JUMP_POWER);
+    flags |= bit(read_bool(w, humanoid, "PlatformStand"), f::PLATFORM_STAND);
+    flags |= bit(read_bool(w, humanoid, "Sit"), f::SEATED);
+    flags |= bit(read_bool(w, humanoid, "AutoRotate").or(Some(true)), f::AUTO_ROTATE);
+    flags |= bit(root.and_then(|r| read_bool(w, r, "Anchored")), f::ANCHORED);
+    let health = read_f32(w, humanoid, "Health").unwrap_or(100.0);
+    let state = super::humanoid_state::observed(world, humanoid).ok().flatten().filter(|s| (0..=18).contains(s)).map_or(255, |s| s as u8);
+    if health <= 0.0 || state == 15 {
+        flags |= f::DEAD;
+    }
+    let gravity = w.services.get("Workspace").and_then(|ws| read_f32(w, ws, "Gravity")).unwrap_or(196.2);
+    Record::CharState {
+        id: eid,
+        flags,
+        state,
+        walk_speed: read_f32(w, humanoid, "WalkSpeed").unwrap_or(16.0),
+        jump_power: read_f32(w, humanoid, "JumpPower").unwrap_or(50.0),
+        jump_height: read_f32(w, humanoid, "JumpHeight").unwrap_or(7.2),
+        gravity,
+        hip_height: read_f32(w, humanoid, "HipHeight").unwrap_or(2.0),
+    }
 }
 
 /// Counts for `scene.pull`'s `stats`.
@@ -1429,6 +1474,11 @@ pub(crate) struct View {
     /// kept while it is in view or about to be, so a frame that didn't fit
     /// its Character record doesn't renumber it.
     char_eids: HashMap<u32, (u64, u32)>,
+    /// The last `CharState` sent (its bytes' hash) and when: sent again on a change, else
+    /// once a second (a lost frame costs at most a second).
+    char_state_sent: Option<(u64, Instant)>,
+    /// Frames built (the `Clock` record's counter).
+    frames: u32,
 }
 
 /// What the build reads from the world for the scalar records.
@@ -1537,6 +1587,8 @@ impl View {
             meshes: HashSet::default(),
             want: Vec::new(),
             char_eids: HashMap::default(),
+            char_state_sent: None,
+            frames: 0,
         }
     }
 
@@ -1576,6 +1628,7 @@ impl View {
         self.pending = None;
         self.meshes.clear();
         self.char_eids.clear();
+        self.char_state_sent = None;
     }
 
     fn commit(&mut self, pending: Pending) {
@@ -1644,6 +1697,11 @@ impl View {
         let settings = self.settings.clone();
         let include = settings.include;
         let now = Instant::now();
+        self.frames = self.frames.wrapping_add(1);
+        // When the world was read: first, so a viewer times every pose in the frame by it.
+        if settings.caps.clock {
+            put!(writer, Record::Clock { server_us: clock_us(), frame: self.frames }, full);
+        }
 
         // Lighting, sky, atmosphere, the client's camera and the focus.
         if include.lighting {
@@ -1978,6 +2036,21 @@ impl View {
             }
             pending.ops.push(Op::Char(c, Some(shown)));
         }
+        // The local character's movement numbers, for a viewer that predicts it.
+        if settings.caps.char_state && !full {
+            let local = char_candidates.iter().find_map(|&(_, c)| {
+                let ch = tracker.chars.get(c as usize)?.as_ref()?;
+                ch.local.then(|| (groups.get(&c).copied(), ch.humanoid.clone(), ch.root.clone()))
+            });
+            if let Some((Some(eid), humanoid, root)) = local {
+                let record = char_state_record(&w, world, eid, &humanoid, root.as_deref());
+                let hash = hash_of(format!("{record:?}"));
+                let due = self.char_state_sent.is_none_or(|(h, at)| h != hash || now.duration_since(at) >= Duration::from_secs(1));
+                if due && put!(writer, record, full) {
+                    self.char_state_sent = Some((hash, now));
+                }
+            }
+        }
 
         if more {
             writer.set_flags(writer_flags(reset, true));
@@ -2022,7 +2095,7 @@ pub fn request(lua: &Lua, world: &WorldRef, verb: &str, command: &Json) -> Resul
             let mut tracker = Tracker::new();
             tracker.refresh(world, Duration::from_millis(50));
             let radius = command["radius"].as_f64().unwrap_or(384.0).clamp(64.0, 2048.0) as f32;
-            let mut view = View::new(Settings { radius, max_parts: 2000, focus: Focus::Character, include: Include::default() });
+            let mut view = View::new(Settings { radius, max_parts: 2000, focus: Focus::Character, include: Include::default(), caps: Caps::default() });
             let built = view.pull(&mut tracker, world, 0, 1 << 20, 0, Duration::from_millis(50));
             Ok(json!({"ok": true, "values": [], "records": built.stats.records, "in_view": built.stats.in_view, "total_parts": built.stats.total_parts, "bytes": built.bytes.len()}))
         }

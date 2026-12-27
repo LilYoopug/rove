@@ -1363,6 +1363,9 @@ fn dispatch_batch(lua:&Lua,ctx:&WorldRef,action:&Json,synthetic:bool,record:bool
             _ => "InputEnded",
         };
         super::signals::fire(lua, ctx, &sid, signal, args)?;
+        if input_type == "MouseWheel" {
+            pointer_action_wheel(lua, ctx, &sid, &event)?;
+        }
         if connected || input_type == "Keyboard" || (controller.is_some()
             && matches!(key.as_str(), "Thumbstick1" | "ButtonL2" | "ButtonR2")) {
             update_vehicle(lua, ctx)?;
@@ -1518,6 +1521,27 @@ fn dispatch_batch(lua:&Lua,ctx:&WorldRef,action:&Json,synthetic:bool,record:bool
     }
     if record {record_input_events(lua, events)?;}
     Ok(())
+}
+
+/// UserInputService.PointerAction(wheel, pan, pinch, gameProcessedEvent) for a
+/// wheel step, after its InputChanged, as a real desktop client fires it. The
+/// 0.751 PlayerModule's CameraInput zooms from this signal alone
+/// (UserPointerActionsInPlayerScripts is on and its RbxCameraMouseWheel bind is
+/// only ever unbound), so without it the wheel never zoomed the camera.
+fn pointer_action_wheel(lua: &Lua, ctx: &WorldRef, sid: &str, event: &Json) -> mlua::Result<()> {
+    let wheel = event["position"][2].as_f64().or_else(|| event["delta"][2].as_f64()).unwrap_or(0.);
+    if wheel == 0. || !wheel.is_finite() || !super::signals::has_listeners(lua, ctx, sid, "PointerAction")? {
+        return Ok(());
+    }
+    let pan = Value::UserData(super::numeric::push_vector2(lua, 0., 0.)?);
+    let processed = event.get("processed").and_then(Json::as_bool).unwrap_or(false);
+    super::signals::fire(
+        lua,
+        ctx,
+        sid,
+        "PointerAction",
+        MultiValue::from_vec(vec![Value::Number(wheel), pan, Value::Number(0.), Value::Boolean(processed)]),
+    )
 }
 
 fn cancel_devices(lua:&Lua,ctx:&WorldRef,disabled:impl Fn(&str)->bool,only_pad:Option<u8>,record:bool)->mlua::Result<()> {

@@ -253,7 +253,7 @@ impl UiPreview {
             }
             UiOperation::Display => {
                 let OwnerAction::Display(display) =
-                    InputBridge::plan_display(&payload).map_err(|e| e.to_string())?
+                    InputBridge::plan_display(&with_topbar(payload.clone())).map_err(|e| e.to_string())?
                 else {
                     return Err("Invalid display profile".into());
                 };
@@ -504,6 +504,25 @@ pub fn image_id(reference: &str) -> Option<u64> {
     digits(&id)
 }
 
+/// Roblox's topbar strip: GuiService:GetGuiInset()'s top on a real 0.751
+/// client, and the display a session starts with (live_runtime.rs).
+const TOPBAR_INSET: f64 = 58.0;
+
+/// A viewer's display profile is its size alone; the topbar stays. Without
+/// it the core insets fell back to the device's (none): GetGuiInset() said
+/// (0, 0), the game laid its ScreenGuis over the whole screen, and the page,
+/// going by the lease's inset of 58, drew them 58 px low (Work at a Pizza
+/// Place's Play button cut off at the bottom of the UI tab and the 3D view).
+fn with_topbar(mut payload: Value) -> Value {
+    let tall = payload["size"][1].as_f64().is_some_and(|h| h > TOPBAR_INSET * 2.0);
+    if let Some(obj) = payload.as_object_mut() {
+        if tall && !obj.contains_key("core_insets") && !obj.contains_key("device_insets") {
+            obj.insert("core_insets".into(), json!([0.0, TOPBAR_INSET, 0.0, 0.0]));
+        }
+    }
+    payload
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -666,6 +685,9 @@ mod tests {
             button["id"].as_str().unwrap().to_owned()
         };
         assert!(ui.images.lock().unwrap().allowed.contains(&424242));
+        // The topbar stays (a real client's GetGuiInset), as at join.
+        let inset = vm.execute_control("local a = game:GetService('GuiService'):GetGuiInset(); return a.X, a.Y".into(), 100).unwrap();
+        assert_eq!(inset["values"], json!([0.0, 58.0]), "{inset}");
         let before = vm.events(0)["cursor"].as_u64().unwrap();
         ui.submit(
             "ui_gui",

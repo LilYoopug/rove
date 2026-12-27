@@ -72,6 +72,10 @@ pub mod lifecycle;
 /// Native requests of the app's live control (`live_<group>_<verb>`, features wave A).
 pub mod live;
 pub mod live_chat;
+/// Native `live_hud_<verb>` requests: the CoreGui hotbar for the 3D view's play mode.
+pub mod live_hud;
+#[cfg(test)]
+mod live_hud_tests;
 /// Native `live_explore_<verb>` requests: the game explorer (features wave C).
 pub mod live_explore;
 pub mod live_input;

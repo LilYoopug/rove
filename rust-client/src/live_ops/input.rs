@@ -50,6 +50,11 @@ const TTL: Duration = Duration::from_secs(3);
 const MIN_FRAMES: u64 = 2;
 /// ...but a press waits no longer than this for them (a client whose frames stopped).
 const MAX_GATE_WAIT: Duration = Duration::from_secs(3);
+/// Mouse movement right after the right (or middle) button went down waits
+/// this long at most for the camera to lock the mouse: a free cursor's
+/// movement has no Delta, so a drag's first pixels turned nothing on the game
+/// while the page's own camera had turned with them.
+const LOCK_WAIT: Duration = Duration::from_millis(400);
 /// Frames per second are measured over at least this long.
 const FPS_WINDOW: Duration = Duration::from_millis(1500);
 /// A page that went quiet keeps its (unfocused) lease this long.
@@ -127,12 +132,50 @@ struct Turn {
 /// Input on its way to the game, held back until the game's frames have seen
 /// what came before it (`MIN_FRAMES`): a key's end and, in order, everything
 /// after it.
+///
+/// Mouse movement and wheel steps reach the game at most once a frame each:
+/// the PlayerModule's CameraInput keeps only a frame's last movement Delta
+/// and wheel step, so two in one frame turned or zoomed the camera once.
+/// Movement waiting its turn adds up into one (a turn is linear in the
+/// pixels); wheel steps wait (a zoom step isn't), so the game's camera turns
+/// and zooms by exactly what the page sent, as the page's own camera does.
 #[derive(Default)]
 struct Gate {
     pending: VecDeque<Pending>,
     /// Each key, button or touch the game holds down: the frame count when
     /// its begin reached the game, and when.
     begun: HashMap<String, (u64, Instant)>,
+    /// The frame count when a movement and a wheel step last reached the game.
+    stepped: HashMap<&'static str, u64>,
+}
+
+/// A mouse movement with a Delta ("move") or a wheel step ("wheel"): what
+/// CameraInput reads once a frame.
+fn per_frame(event: &Value) -> Option<&'static str> {
+    match event["input_type"].as_str()? {
+        "MouseMovement" => {
+            let d = &event["delta"];
+            (d[0].as_f64().unwrap_or(0.) != 0. || d[1].as_f64().unwrap_or(0.) != 0.).then_some("move")
+        }
+        "MouseWheel" => Some("wheel"),
+        _ => None,
+    }
+}
+
+/// Mouse movements next to each other become one: the later position, the
+/// deltas added up.
+fn merge_moves(events: &mut Vec<Value>) {
+    let mut index = 0;
+    while index + 1 < events.len() {
+        if events[index]["input_type"] == "MouseMovement" && events[index + 1]["input_type"] == "MouseMovement" {
+            let first = events.remove(index);
+            let sum = |i: usize| first["delta"][i].as_f64().unwrap_or(0.) + events[index]["delta"][i].as_f64().unwrap_or(0.);
+            let delta = json!([sum(0), sum(1), 0]);
+            events[index]["delta"] = delta;
+        } else {
+            index += 1;
+        }
+    }
 }
 
 enum Pending {
@@ -164,11 +207,30 @@ fn held_input(event: &Value) -> Option<(String, bool)> {
 impl Gate {
     /// How many of `events` may reach the game now, at `frames`: up to the
     /// first end of something fewer than `MIN_FRAMES` frames have seen down.
-    fn ready(&self, events: &[Value], frames: Option<u64>, now: Instant) -> usize {
+    /// A movement waits for the next frame after one already sent in this
+    /// frame, and (`locked`: whether the game has locked the mouse) for the
+    /// lock after the right or middle button went down.
+    fn ready(&self, events: &[Value], frames: Option<u64>, now: Instant, locked: &mut dyn FnMut() -> bool) -> usize {
         let Some(frames) = frames else { return events.len() };
         let mut begun_here: Vec<&str> = Vec::new();
+        let mut stepped_here: Vec<&str> = Vec::new();
         let ids: Vec<Option<(String, bool)>> = events.iter().map(held_input).collect();
         for (index, id) in ids.iter().enumerate() {
+            if let Some(kind) = per_frame(&events[index]) {
+                if stepped_here.contains(&kind) || self.stepped.get(kind) == Some(&frames) {
+                    return index;
+                }
+                if kind == "move" {
+                    let turning = ["MouseButton2", "MouseButton3"].iter().any(|b| {
+                        begun_here.contains(b) || self.begun.get(*b).is_some_and(|(_, when)| now.duration_since(*when) < LOCK_WAIT)
+                    });
+                    if turning && (begun_here.iter().any(|b| b.starts_with("MouseButton")) || !locked()) {
+                        return index;
+                    }
+                }
+                stepped_here.push(kind);
+                continue;
+            }
             let Some((id, ending)) = id else { continue };
             if !ending {
                 begun_here.push(id);
@@ -189,6 +251,11 @@ impl Gate {
 
     /// What applied events pressed and let go.
     fn applied(&mut self, events: &[Value], frames: Option<u64>, now: Instant) {
+        if let Some(frames) = frames {
+            for kind in events.iter().filter_map(per_frame) {
+                self.stepped.insert(kind, frames);
+            }
+        }
         for (id, ending) in events.iter().filter_map(held_input) {
             if ending {
                 self.begun.remove(&id);
@@ -581,7 +648,12 @@ impl State {
         if let Some(fields) = character.as_object_mut() {
             fields.remove("yaw");
         }
-        json!({"fps": fps, "character": character})
+        // The client's camera, for a page that draws its own copy of it (the
+        // 3D view's Roblox camera): it hands back to the streamed camera when
+        // the game takes it over (a cutscene, a custom camera) and locks the
+        // pointer while the game locks the mouse (shift-lock, first person).
+        let camera = vm.live_native("input_camera", &json!({})).unwrap_or(Value::Null);
+        json!({"fps": fps, "character": character, "camera": camera})
     }
 
     fn bridge(&mut self, vm: &Runtime) -> &mut InputBridge {
@@ -661,7 +733,9 @@ impl State {
             other => Pending::Action(other),
         };
         if !self.gate.pending.is_empty() {
-            self.gate.pending.extend(actions.into_iter().map(pending));
+            for action in actions {
+                self.gate.queue(pending(action));
+            }
             return Ok(());
         }
         let frames = vm.frame_count();
@@ -671,14 +745,17 @@ impl State {
                 apply_action(vm, &action)?;
                 continue;
             };
-            let rest = events.split_off(self.gate.ready(&events, frames, now));
+            merge_moves(&mut events);
+            let rest = events.split_off(self.gate.ready(&events, frames, now, &mut || mouse_locked(vm)));
             if !events.is_empty() {
                 apply_events(vm, &events)?;
                 self.gate.applied(&events, frames, now);
             }
             if !rest.is_empty() {
                 self.gate.pending.push_back(Pending::Events(rest));
-                self.gate.pending.extend(actions.map(pending));
+                for action in actions {
+                    self.gate.queue(pending(action));
+                }
                 return Ok(());
             }
         }
@@ -693,7 +770,7 @@ impl State {
                 Pending::Action(action) => apply_action(vm, &action),
                 Pending::Update(fields) => apply_update(vm, fields),
                 Pending::Events(mut events) => {
-                    let rest = events.split_off(self.gate.ready(&events, frames, now));
+                    let rest = events.split_off(self.gate.ready(&events, frames, now, &mut || mouse_locked(vm)));
                     if !events.is_empty() {
                         let _ = apply_events(vm, &events);
                         self.gate.applied(&events, frames, now);
@@ -724,7 +801,7 @@ impl State {
         if self.gate.pending.is_empty() {
             apply_update(vm, fields)
         } else {
-            self.gate.pending.push_back(Pending::Update(fields));
+            self.gate.queue(Pending::Update(fields));
             Ok(())
         }
     }
@@ -789,6 +866,23 @@ impl State {
         self.send(vm, vec![mouse_event("MouseMovement", "change", point, [point[0] - from[0], point[1] - from[1]])], now)?;
         Ok(())
     }
+}
+
+impl Gate {
+    /// Behind what waits already; movement next to movement waiting adds up.
+    fn queue(&mut self, item: Pending) {
+        if let (Some(Pending::Events(tail)), Pending::Events(events)) = (self.pending.back_mut(), &item) {
+            tail.extend(events.iter().cloned());
+            merge_moves(tail);
+            return;
+        }
+        self.pending.push_back(item);
+    }
+}
+
+/// Whether the game has locked the mouse (its camera turning, shift-lock).
+fn mouse_locked(vm: &mut Runtime) -> bool {
+    vm.live_native("input_metrics", &json!({})).is_ok_and(|m| m["mouse_locked"] == true)
 }
 
 fn mouse_event(kind: &str, phase: &str, at: [f64; 2], delta: [f64; 2]) -> Value {
@@ -1219,3 +1313,7 @@ fn walk_tick(state: &mut State, vm: &mut Runtime, now: Instant, emit: Emit<'_>) 
         emit("walk", json!({"state": "progress", "distance": (remaining * 10.).round() / 10., "walk": number}));
     }
 }
+
+#[cfg(test)]
+#[path = "input_gate_tests.rs"]
+mod gate_tests;

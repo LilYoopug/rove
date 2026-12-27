@@ -5258,6 +5258,29 @@ fn core_tool_button_press(lua: &Lua, ctx: &WorldRef, slot: usize) -> mlua::Resul
     Ok(())
 }
 
+/// The live HUD (live_hud.rs, the 3D view's hotbar): the local player's
+/// hotbar slots as the Backpack CoreScript keeps them (tool ids, slot N at
+/// index N-1, None for an empty slot) and its character, refreshed the way a
+/// ToolButton press refreshes them; None without a player or a Backpack.
+pub(crate) fn live_core_hotbar(lua: &Lua, ctx: &WorldRef) -> Option<(Vec<Option<String>>, Option<String>)> {
+    let player = local_player_id(ctx)?;
+    let character = match world::instance(lua, ctx, &player).ok()? {
+        Value::UserData(ud) => match ud.get::<Value>("Character").ok()? {
+            value @ Value::UserData(_) => world::instance_id(&value),
+            _ => None,
+        },
+        _ => None,
+    };
+    let backpack = ctx.borrow().first_child_of_class(&player, "Backpack")?;
+    Some((refresh_core_hotbar(lua, ctx, &backpack, character.as_deref()), character))
+}
+
+/// StarterGui:GetCoreGuiEnabled(`item`) for the live HUD (a CoreGuiType name,
+/// "Backpack" or "Chat"), true until a game turns it off.
+pub(crate) fn live_core_gui_enabled(lua: &Lua, ctx: &WorldRef, item: &str) -> bool {
+    with_starter_gui_state(lua, ctx, |state| state.core_gui_enabled.get(item).copied().unwrap_or(true))
+}
+
 fn core_action_entry(
     state: &mut ContextActionServiceState,
     callback: mlua::Function,

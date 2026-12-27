@@ -27,6 +27,7 @@ pub mod lighting;
 pub mod materials;
 pub mod meshes;
 pub mod picking;
+pub mod predict;
 pub mod recording;
 pub mod shadows;
 pub mod sky;
@@ -212,6 +213,25 @@ pub struct SceneView {
     blend: Vec<(f32, u32, MeshKey, bool, Instance)>,
     /// Canvas size in CSS pixels (picking and labels).
     pub viewport: (f32, f32),
+    /// The driven character, predicted (`predict.rs`).
+    pub predictor: predict::Predictor,
+    /// What the predictor drew this frame (None: the stream's pose).
+    predicted: Option<predict::Root>,
+    /// Character parts -> the part each hangs from (by the rig's names), and each
+    /// character's parts.
+    rig: HashMap<u32, u32>,
+    members: HashMap<u32, Vec<u32>>,
+    rig_dirty: bool,
+    /// Character parts' poses at the draw time (limbs follow their parents), this frame.
+    drawn: HashMap<u32, format::Pose>,
+    /// The local character's root part id the predictor follows.
+    predicted_root: u32,
+    /// Don't draw the local character (the camera is inside its head: first person).
+    pub hide_local: bool,
+    /// Where the local root was drawn when the page set the external pose: the pose
+    /// moves with the character from there, so a camera worked out from the last
+    /// frame's root doesn't trail the character by a frame.
+    external_anchor: Option<Vec3>,
 }
 
 impl Default for SceneView {
@@ -234,12 +254,64 @@ impl Default for SceneView {
             buckets: BTreeMap::new(),
             blend: Vec::new(),
             viewport: (1280.0, 720.0),
+            predictor: predict::Predictor::new(),
+            predicted: None,
+            rig: HashMap::new(),
+            members: HashMap::new(),
+            rig_dirty: false,
+            drawn: HashMap::new(),
+            predicted_root: 0,
+            hide_local: false,
+            external_anchor: None,
         }
     }
 }
 
 fn quat(r: [f32; 4]) -> Quat {
     Quat::from_array(r).normalize()
+}
+
+fn pose_mul(a: &format::Pose, b: &format::Pose) -> format::Pose {
+    let qa = quat(a.rotation);
+    let p = Vec3::from(a.position) + qa * Vec3::from(b.position);
+    format::Pose { position: p.to_array(), rotation: (qa * quat(b.rotation)).normalize().to_array() }
+}
+
+/// `b` in `a`'s frame: a⁻¹·b.
+fn pose_rel(a: &format::Pose, b: &format::Pose) -> format::Pose {
+    let inv = quat(a.rotation).conjugate();
+    let p = inv * (Vec3::from(b.position) - Vec3::from(a.position));
+    format::Pose { position: p.to_array(), rotation: (inv * quat(b.rotation)).normalize().to_array() }
+}
+
+fn pose_differs(a: &format::Pose, b: &format::Pose) -> bool {
+    let dp = (0..3).map(|k| (a.position[k] - b.position[k]).abs()).fold(0.0f32, f32::max);
+    let dot: f32 = (0..4).map(|k| a.rotation[k] * b.rotation[k]).sum();
+    dp > 1e-3 || dot.abs() < 0.999_999
+}
+
+/// The body part a character part hangs from (R15 and R6 names): what its pose is kept
+/// relative to. Anything else (accessories, tools) hangs from the nearest body part.
+pub fn rig_parent(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "LowerTorso" | "Torso" => "HumanoidRootPart",
+        "UpperTorso" | "LeftUpperLeg" | "RightUpperLeg" => "LowerTorso",
+        "LeftUpperArm" | "RightUpperArm" => "UpperTorso",
+        "LeftLowerArm" => "LeftUpperArm",
+        "RightLowerArm" => "RightUpperArm",
+        "LeftHand" => "LeftLowerArm",
+        "RightHand" => "RightLowerArm",
+        "LeftLowerLeg" => "LeftUpperLeg",
+        "RightLowerLeg" => "RightUpperLeg",
+        "LeftFoot" => "LeftLowerLeg",
+        "RightFoot" => "RightLowerLeg",
+        "Left Arm" | "Right Arm" | "Left Leg" | "Right Leg" => "Torso",
+        _ => return None,
+    })
+}
+
+fn is_body(name: &str) -> bool {
+    name == "HumanoidRootPart" || name == "Head" || rig_parent(name).is_some()
 }
 
 impl SceneView {
@@ -253,18 +325,46 @@ impl SceneView {
         Ok(self.apply(&frame, t))
     }
 
-    pub fn apply(&mut self, frame: &format::Frame, t: f64) -> FrameInfo {
+    pub fn apply(&mut self, frame: &format::Frame, arrival: f64) -> FrameInfo {
         let reset = frame.reset() || frame.generation != self.scene.generation;
         if reset {
             self.interp.clear();
             self.camera.snap();
             self.selected_part = None;
+            self.predictor.forget();
+            self.rig.clear();
+            self.members.clear();
+            self.drawn.clear();
         }
+        // The worker's clock, when the frame carries it (it comes first).
+        let clock = frame.records.iter().find_map(|r| match r {
+            Record::Clock { server_us, .. } => Some(*server_us),
+            _ => None,
+        });
+        let t = self.interp.stamp(arrival, clock);
+        // Characters whose parts move in this frame, and their parts' poses relative to the
+        // part each hangs from, before it.
+        let mut touched: HashSet<u32> = HashSet::new();
         for record in &frame.records {
             match record {
-                Record::PartNew { id, .. } | Record::PartDel { id } => self.interp.forget(*id),
+                Record::PartNew { id, group, .. } => {
+                    self.interp.forget(*id);
+                    self.rig_dirty = true;
+                    if *group != 0 {
+                        touched.insert(*group);
+                    }
+                }
+                Record::PartDel { id } => {
+                    self.interp.forget(*id);
+                    self.rig_dirty = true;
+                }
+                Record::Character { .. } | Record::CharacterDel { .. } => self.rig_dirty = true,
                 Record::PartPose { id, pose } if !reset => {
-                    if let Some(old) = self.scene.parts.get(id).map(|p| p.pose) {
+                    if let Some(p) = self.scene.parts.get(id) {
+                        if p.group != 0 {
+                            touched.insert(p.group);
+                        }
+                        let old = p.pose;
                         self.interp.moved(*id, t, Some(old), *pose);
                     }
                 }
@@ -275,12 +375,58 @@ impl SceneView {
                 _ => {}
             }
         }
+        let mut old_rel: Vec<(u32, format::Pose)> = Vec::new();
+        if !reset {
+            for g in &touched {
+                for &id in self.members.get(g).into_iter().flatten() {
+                    if let (Some(&parent), Some(p)) = (self.rig.get(&id), self.scene.parts.get(&id)) {
+                        if let Some(pp) = self.scene.parts.get(&parent) {
+                            old_rel.push((id, pose_rel(&pp.pose, &p.pose)));
+                        }
+                    }
+                }
+            }
+        }
         // Learn the pull interval from ordinary pulls (not a snapshot's parts).
         if !frame.more() && !self.prev_more {
             self.interp.frame_arrived(t);
         }
         self.prev_more = frame.more();
         let applied = self.scene.apply(frame);
+        if self.rig_dirty {
+            self.rebuild_rig();
+        }
+        // Limbs relative to their parents, after the frame.
+        for (id, old) in old_rel {
+            let (Some(&parent), Some(p)) = (self.rig.get(&id), self.scene.parts.get(&id)) else { continue };
+            let Some(pp) = self.scene.parts.get(&parent) else { continue };
+            let new = pose_rel(&pp.pose, &p.pose);
+            if pose_differs(&old, &new) || self.interp.rel_pose(id, t).is_some() {
+                self.interp.rel_moved(id, t, Some(old), new);
+            }
+        }
+        // The stream's root of the driven character: the prediction reconciles against it.
+        if let Some(ch) = self.scene.local_character() {
+            let root = ch.root;
+            if root != self.predicted_root {
+                self.predictor.forget();
+                self.predicted_root = root;
+            }
+            let moved = frame.records.iter().any(|r| matches!(r, Record::PartPose { id, .. } | Record::PartNew { id, .. } if *id == root));
+            if let Some(p) = self.scene.parts.get(&root).filter(|_| moved || self.predictor.enabled) {
+                let pos = Vec3::from(p.pose.position);
+                let yaw = camera::yaw_of(quat(p.pose.rotation));
+                let picks = &self.picks;
+                let world = |o: Vec3, d: Vec3, max: f32| picking::clearance(&picking::Ray { origin: o, dir: d }, picks.iter()).filter(|h| *h <= max);
+                self.predictor.server_sample(t, pos, yaw, &world);
+            }
+        } else if self.predicted_root != 0 {
+            self.predictor.forget();
+            self.predicted_root = 0;
+        }
+        if let Some(cs) = self.scene.char_state {
+            self.predictor.params = predict::Params::from_state(&cs);
+        }
         FrameInfo {
             reset: applied.reset,
             more: frame.more(),
@@ -394,9 +540,121 @@ impl SceneView {
         self.selected_part = self.scene.parts.values().find(|p| &p.instance == want).map(|p| p.id);
     }
 
-    /// A part's pose at the draw time (smoothed while it moves).
+    /// A part's pose at the draw time (smoothed while it moves; a character's parts follow
+    /// the part they hang from, and the driven character's root is predicted).
     pub fn pose_of(&self, id: u32) -> Option<format::Pose> {
-        self.interp.pose(id, self.draw_time).or_else(|| self.scene.parts.get(&id).map(|p| p.pose))
+        self.drawn.get(&id).copied().or_else(|| self.interp.pose(id, self.draw_time)).or_else(|| self.scene.parts.get(&id).map(|p| p.pose))
+    }
+
+    /// Which part each character part hangs from: the rig's own names (R15, R6), else the
+    /// nearest body part (accessories, tools), else the root.
+    fn rebuild_rig(&mut self) {
+        self.rig_dirty = false;
+        self.rig.clear();
+        self.members.clear();
+        for p in self.scene.parts.values() {
+            if p.group != 0 {
+                self.members.entry(p.group).or_default().push(p.id);
+            }
+        }
+        for (group, ids) in self.members.iter_mut() {
+            ids.sort_unstable();
+            let by_name: HashMap<&str, u32> = ids.iter().filter_map(|id| self.scene.parts.get(id).map(|p| (p.name.as_str(), *id))).collect();
+            let root = self.scene.characters.get(group).map(|c| c.root).filter(|r| *r != 0 && self.scene.parts.contains_key(r)).or_else(|| by_name.get("HumanoidRootPart").copied());
+            let body: Vec<(u32, Vec3)> = ids
+                .iter()
+                .filter_map(|id| self.scene.parts.get(id))
+                .filter(|p| is_body(&p.name) || Some(p.id) == root)
+                .map(|p| (p.id, Vec3::from(p.pose.position)))
+                .collect();
+            for id in ids.iter() {
+                let Some(p) = self.scene.parts.get(id) else { continue };
+                if Some(*id) == root {
+                    continue;
+                }
+                let parent = match rig_parent(&p.name) {
+                    Some(name) => by_name.get(name).copied().or(root),
+                    None if p.name == "Head" => by_name.get("UpperTorso").or(by_name.get("Torso")).copied().or(root),
+                    None => {
+                        let at = Vec3::from(p.pose.position);
+                        body.iter().filter(|(b, _)| b != id).min_by(|a, b| a.1.distance_squared(at).total_cmp(&b.1.distance_squared(at))).map(|b| b.0).or(root)
+                    }
+                };
+                if let Some(parent) = parent.filter(|q| q != id) {
+                    self.rig.insert(*id, parent);
+                }
+            }
+        }
+        // Never a loop (a part named like its own ancestor): drop any edge that closes one.
+        let ids: Vec<u32> = self.rig.keys().copied().collect();
+        for id in ids {
+            let mut at = id;
+            for _ in 0..16 {
+                match self.rig.get(&at) {
+                    Some(&next) if next == id => {
+                        self.rig.remove(&id);
+                        break;
+                    }
+                    Some(&next) => at = next,
+                    None => break,
+                }
+            }
+        }
+    }
+
+    /// The driven character's root, predicted, and every character part at the draw time.
+    fn place_characters(&mut self, now: f64) {
+        self.drawn.clear();
+        let t = self.draw_time;
+        // The local root: the prediction, else the stream's.
+        self.predicted = None;
+        if self.predicted_root != 0 {
+            if let Some(p) = self.scene.parts.get(&self.predicted_root) {
+                let stream = self.interp.pose(p.id, t).unwrap_or(p.pose);
+                let centre = Vec3::from(stream.position);
+                let near: Vec<&picking::Target> = self.picks.iter().filter(|k| k.solid && (k.centre - centre).length() < 48.0 + k.half.length()).collect();
+                let world = |o: Vec3, d: Vec3, max: f32| picking::clearance(&picking::Ray { origin: o, dir: d }, near.iter().copied()).filter(|h| *h <= max);
+                let root = self.predictor.step(now, Some((centre, camera::yaw_of(quat(stream.rotation)))), &world);
+                if let Some(r) = root {
+                    self.drawn.insert(p.id, format::Pose { position: r.position.to_array(), rotation: self.predictor.rotation().to_array() });
+                }
+                self.predicted = root;
+            }
+        }
+        // Then each part from its parent (roots first: depth by walking up).
+        let mut order: Vec<(u32, u32)> = Vec::with_capacity(self.rig.len());
+        for &id in self.rig.keys() {
+            let mut depth = 0;
+            let mut at = id;
+            while let Some(&up) = self.rig.get(&at) {
+                depth += 1;
+                at = up;
+                if depth > 16 {
+                    break;
+                }
+            }
+            order.push((depth, id));
+        }
+        order.sort_unstable();
+        for (_, id) in order {
+            let parent = self.rig[&id];
+            let (Some(p), Some(pp)) = (self.scene.parts.get(&id), self.scene.parts.get(&parent)) else { continue };
+            let parent_now = self.drawn.get(&parent).copied().or_else(|| self.interp.pose(parent, t)).unwrap_or(pp.pose);
+            let rel = self.interp.rel_pose(id, t).unwrap_or_else(|| pose_rel(&pp.pose, &p.pose));
+            self.drawn.insert(id, pose_mul(&parent_now, &rel));
+        }
+    }
+
+    /// What the predictor draws for the driven character's root, if it predicts now.
+    pub fn local_root(&self) -> Option<predict::Root> {
+        self.predicted
+    }
+
+    /// The local character's root as drawn (predicted or streamed), with its yaw.
+    pub fn drawn_local_root(&self) -> Option<(Vec3, f32)> {
+        let ch = self.scene.local_character()?;
+        let pose = self.pose_of(ch.root).filter(|_| ch.root != 0)?;
+        Some((Vec3::from(pose.position), camera::yaw_of(quat(pose.rotation))))
     }
 
     fn subject(&self) -> camera::Subject {
@@ -424,7 +682,15 @@ impl SceneView {
         }
         let game = self.interp.camera(self.draw_time).or(self.scene.camera.map(|c| c.0));
         if let (Some(pose), Some((_, fov))) = (game, self.scene.camera) {
-            s.game = Some((Vec3::from(pose.position), quat(pose.rotation), fov));
+            let mut position = Vec3::from(pose.position);
+            // The client's camera follows its character: while the view predicts the
+            // character, the camera goes with the prediction (by as much as the drawn root is
+            // ahead of the stream's).
+            if let (Some(r), Some(p)) = (self.predicted, self.scene.parts.get(&self.predicted_root)) {
+                let stream = self.interp.pose(p.id, self.draw_time).unwrap_or(p.pose);
+                position += r.position - Vec3::from(stream.position);
+            }
+            s.game = Some((position, quat(pose.rotation), fov));
         }
         s
     }
@@ -434,12 +700,35 @@ impl SceneView {
         let dt = self.last_now.map(|l| ((now - l) / 1000.0) as f32).unwrap_or(0.0);
         self.last_now = Some(now);
         self.started.get_or_insert(now);
+        self.interp.advance(now);
         self.draw_time = self.interp.draw_time(now);
         self.interp.prune(self.draw_time);
+        self.place_characters(now);
         self.resolve_selection();
         let subject = self.subject();
         self.camera.update(dt, now, &subject);
+        if self.camera.mode == CameraMode::External {
+            if let (Some(anchor), Some((root, _))) = (self.external_anchor, self.drawn_local_root()) {
+                let shift = root - anchor;
+                if shift.is_finite() && shift.length() < 50.0 {
+                    self.camera.eye += shift;
+                }
+            }
+        }
         self.pop_camera();
+    }
+
+    /// The External camera's pose, worked out by the page from the local root as
+    /// `drawn_local_root` gave it (the last frame's): it moves with the character from there.
+    pub fn set_camera_pose(&mut self, eye: Vec3, rotation: Quat, fov_deg: f32) {
+        self.external_anchor = self.drawn_local_root().map(|r| r.0);
+        self.camera.set_pose(eye, rotation, fov_deg);
+    }
+
+    /// The local character's head as drawn (first person and the camera's subject).
+    pub fn drawn_local_head(&self) -> Option<Vec3> {
+        let ch = self.scene.local_character()?;
+        (ch.head != 0).then(|| self.pose_of(ch.head)).flatten().map(|p| Vec3::from(p.position))
     }
 
     /// Follow comes in front of a wall between the camera and the character, as
@@ -473,8 +762,9 @@ impl SceneView {
         let env = lighting::environment(&self.scene.lighting, &self.scene.atmosphere, &self.scene.sky);
         let eye = self.camera.eye;
         let t = self.draw_time;
+        let hidden_group = if self.hide_local { self.scene.local_character().map(|c| c.id) } else { None };
         let clock = self.last_now.unwrap_or(0.0);
-        let SceneView { scene, interp, mesh_info, failed, arrived, list, picks, buckets, blend, selected_part, .. } = self;
+        let SceneView { scene, interp, mesh_info, failed, arrived, list, picks, buckets, blend, selected_part, drawn, .. } = self;
         list.clear();
         picks.clear();
         blend.clear();
@@ -490,7 +780,10 @@ impl SceneView {
             if opacity < 0.015 && mat.class != materials::class::FORCEFIELD {
                 continue;
             }
-            let pose = interp.pose(id, t).unwrap_or(p.pose);
+            if hidden_group.is_some_and(|g| g != 0 && p.group == g) {
+                continue;
+            }
+            let pose = drawn.get(&id).copied().or_else(|| interp.pose(id, t)).unwrap_or(p.pose);
             let mut geo = meshes::geometry(&p.look, p.mesh.as_ref(), |mid| mesh_info.get(&mid).copied());
             // Shadows only from what is really there.
             let mut ghost = false;
@@ -637,6 +930,42 @@ impl SceneView {
             return None;
         }
         Some(self.camera.ray(2.0 * x / w - 1.0, 1.0 - 2.0 * y / h))
+    }
+
+    /// Distance along a ray to the nearest solid part (characters and see-through parts let
+    /// it through, as they let the camera through), within `max`.
+    pub fn raycast(&self, origin: Vec3, dir: Vec3, max: f32) -> Option<f32> {
+        let dir = dir.normalize_or_zero();
+        if dir == Vec3::ZERO || !origin.is_finite() {
+            return None;
+        }
+        picking::clearance(&picking::Ray { origin, dir }, self.picks.iter()).filter(|d| *d <= max)
+    }
+
+    /// A world point on the canvas: CSS pixels and whether it is in front of the camera and on
+    /// screen.
+    pub fn project(&self, point: Vec3) -> (f32, f32, bool) {
+        let clip = self.camera.view_projection() * Vec4::new(point.x, point.y, point.z, 1.0);
+        let (w, h) = self.viewport;
+        if clip.w <= 0.05 {
+            return (0.0, 0.0, false);
+        }
+        let ndc = clip.truncate() / clip.w;
+        ((ndc.x * 0.5 + 0.5) * w, (0.5 - ndc.y * 0.5) * h, ndc.x.abs() <= 1.0 && ndc.y.abs() <= 1.0)
+    }
+
+    /// The client's camera as the Game camera draws it at the draw time: position, rotation,
+    /// fov. While the view predicts the driven character the camera goes with the prediction (as
+    /// the client's camera follows its character), so a page comparing its own camera with this
+    /// one compares them about the same character.
+    pub fn stream_camera(&self) -> Option<(Vec3, Quat, f32)> {
+        self.subject().game
+    }
+
+    /// The client's newest camera pose (not delayed): what the game turns its movement by.
+    pub fn stream_camera_latest(&self) -> Option<(Vec3, Quat, f32)> {
+        let pose = self.interp.camera_latest().or(self.scene.camera.map(|c| c.0))?;
+        Some((Vec3::from(pose.position), quat(pose.rotation), self.scene.camera.map_or(70.0, |c| c.1)))
     }
 
     /// Name tags for the characters, in canvas CSS pixels.
@@ -1102,6 +1431,57 @@ mod tests {
     }
 
     #[test]
+    fn the_external_camera_follows_the_root_and_rays_stop_at_walls() {
+        let mut root = part(10, 0.0, 0, 256);
+        let mut head = part(11, 0.0, 0, 256);
+        for (r, y) in [(&mut root, 3.0), (&mut head, 4.5)] {
+            if let Record::PartNew { group, pose, look, .. } = r {
+                *group = 20;
+                pose.position = [0.0, y, 0.0];
+                look.flags |= part_flags::CHARACTER;
+            }
+        }
+        let me = Record::Character { id: 20, local: true, root: 10, head: 11, health: 100.0, max_health: 100.0, team_color: [0; 3], name: "me".into(), display_name: "me".into() };
+        // A wall 10 studs behind the character (+Z).
+        let wall = Record::PartNew {
+            id: 2,
+            look: Look { shape: Shape::Block, flags: 0, size: [40.0, 40.0, 1.0], color: [9; 3], transparency: 0, reflectance: 0, material: 256 },
+            pose: Pose { position: [0.0, 3.0, 10.0], rotation: [0.0, 0.0, 0.0, 1.0] },
+            group: 0,
+            name: "Wall".into(),
+            instance: "i2".into(),
+        };
+        let mut v = view_with(vec![root, head, me, wall]);
+        v.interp.fixed_delay = Some(0.0);
+        let (r, _) = v.drawn_local_root().expect("the local root");
+        assert!((r - Vec3::new(0.0, 3.0, 0.0)).length() < 1e-5);
+        assert!((v.drawn_local_head().unwrap() - Vec3::new(0.0, 4.5, 0.0)).length() < 1e-5);
+        v.build(Quality::Low, true);
+        // The wall stops a ray going back; characters don't (it starts in the root).
+        let hit = v.raycast(Vec3::new(0.0, 4.5, 0.0), Vec3::Z, 100.0).expect("the wall");
+        assert!((hit - 9.5).abs() < 1e-3, "{hit}");
+        assert_eq!(v.raycast(Vec3::new(0.0, 4.5, 0.0), Vec3::NEG_Z, 100.0), None);
+        assert_eq!(v.raycast(Vec3::new(0.0, 4.5, 0.0), Vec3::Z, 5.0), None, "farther than max");
+        // The page sets a pose from this root; the root moves before the frame: the pose moves with it.
+        v.camera.set_mode(CameraMode::External);
+        v.set_camera_pose(Vec3::new(0.0, 6.0, 8.0), Quat::IDENTITY, 70.0);
+        let moved = encode(&Frame { flags: 0, generation: 1, cursor: 2, records: vec![Record::PartPose { id: 10, pose: Pose { position: [2.0, 3.0, 0.0], rotation: [0.0, 0.0, 0.0, 1.0] } }] });
+        v.apply_frame_at(&moved, 100.0).unwrap();
+        v.update(200.0);
+        assert!((v.camera.eye - Vec3::new(2.0, 6.0, 8.0)).length() < 1e-4, "{}", v.camera.eye);
+        v.viewport = (800.0, 600.0);
+        let (x, _, visible) = v.project(Vec3::new(2.0, 6.0, 0.0));
+        assert!(visible && (x - 400.0).abs() < 1.0, "{x}");
+        assert!(!v.project(Vec3::new(2.0, 6.0, 20.0)).2, "behind the camera");
+        // First person: the local character isn't drawn.
+        v.build(Quality::Low, true);
+        let drawn = v.counts().1;
+        v.hide_local = true;
+        v.build(Quality::Low, true);
+        assert_eq!(v.counts().1, drawn - 2);
+    }
+
+    #[test]
     fn a_click_walks_through_glass_to_the_part_behind_it() {
         // A see-through pane (transparency 200 of 255) in front of a block.
         let pane = Record::PartNew {
@@ -1324,5 +1704,116 @@ mod tests {
         v.build(Quality::Low, true);
         assert!(v.list.lines.is_empty(), "the old selection is gone");
         assert_eq!(v.scene.parts.len(), 1);
+    }
+
+    fn body(id: u32, name: &str, at: [f32; 3], rotation: [f32; 4]) -> Record {
+        Record::PartNew {
+            id,
+            look: Look { shape: Shape::Block, flags: part_flags::CHARACTER | part_flags::LOCAL_CHARACTER, size: [1.0, 2.0, 1.0], color: [200, 200, 200], transparency: 0, reflectance: 0, material: 256 },
+            pose: Pose { position: at, rotation },
+            group: 50,
+            name: name.into(),
+            instance: format!("c{id}"),
+        }
+    }
+
+    fn me() -> Record {
+        Record::Character { id: 50, local: true, root: 1, head: 0, health: 100.0, max_health: 100.0, team_color: [255; 3], name: "tester".into(), display_name: "Tester".into() }
+    }
+
+    fn clocked(cursor: u64, server_ms: u64, mut records: Vec<Record>) -> Vec<u8> {
+        records.insert(0, Record::Clock { server_us: server_ms * 1000, frame: cursor as u32 });
+        encode(&Frame { flags: 0, generation: 1, cursor, records })
+    }
+
+    /// A leg hanging 1 stud below a hip at `hip`, swung `deg` about X.
+    fn leg(hip: Vec3, deg: f32) -> Pose {
+        let q = Quat::from_rotation_x(deg.to_radians());
+        Pose { position: (hip + q * Vec3::new(0.0, -1.0, 0.0)).to_array(), rotation: q.to_array() }
+    }
+
+    #[test]
+    fn limbs_hang_from_their_parents_and_swing_on_the_arc_of_the_joint() {
+        let id = [0.0, 0.0, 0.0, 1.0];
+        let l0 = leg(Vec3::new(0.0, 2.0, 0.0), -40.0);
+        let mut v = view_with(vec![
+            body(1, "HumanoidRootPart", [0.0, 3.0, 0.0], id),
+            body(2, "LowerTorso", [0.0, 2.0, 0.0], id),
+            body(3, "LeftUpperLeg", l0.position, l0.rotation),
+            body(4, "Hat", [0.0, 5.5, 0.0], id),
+            body(5, "UpperTorso", [0.0, 3.5, 0.0], id),
+            body(6, "Head", [0.0, 5.0, 0.0], id),
+            me(),
+        ]);
+        v.interp.fixed_delay = Some(100.0);
+        assert_eq!(v.rig.get(&2), Some(&1));
+        assert_eq!(v.rig.get(&3), Some(&2));
+        assert_eq!(v.rig.get(&6), Some(&5));
+        assert_eq!(v.rig.get(&4), Some(&6), "an accessory hangs from the nearest body part");
+        assert!(!v.rig.contains_key(&1));
+        // The worker read 100 ms later: the root walked 2 studs along -Z, the leg swung forward.
+        let hip = Vec3::new(0.0, 2.0, -2.0);
+        let l1 = leg(hip, 40.0);
+        let f1 = clocked(2, 1_000, vec![
+            Record::PartPose { id: 1, pose: Pose { position: [0.0, 3.0, -2.0], rotation: id } },
+            Record::PartPose { id: 2, pose: Pose { position: hip.to_array(), rotation: id } },
+            Record::PartPose { id: 3, pose: l1 },
+            Record::PartPose { id: 4, pose: Pose { position: [0.0, 5.5, -2.0], rotation: id } },
+            Record::PartPose { id: 5, pose: Pose { position: [0.0, 3.5, -2.0], rotation: id } },
+            Record::PartPose { id: 6, pose: Pose { position: [0.0, 5.0, -2.0], rotation: id } },
+        ]);
+        v.apply_frame_at(&clocked(1, 900, vec![]), 950.0).unwrap();
+        v.apply_frame_at(&f1, 1050.0).unwrap();
+        assert!(v.interp.clocked());
+        // Halfway between the two reads (stamps 950 and 1050 on the page's clock).
+        v.update(1100.0);
+        let root = Vec3::from(v.pose_of(1).unwrap().position);
+        assert!((root.z + 1.0).abs() < 1e-3, "{root:?}");
+        let thigh = Vec3::from(v.pose_of(3).unwrap().position);
+        let hip_now = Vec3::from(v.pose_of(2).unwrap().position);
+        // The leg's middle stays a stud from the hip and hangs straight down halfway through.
+        assert!((thigh.distance(hip_now) - 1.0).abs() < 1e-3, "{thigh:?} {hip_now:?}");
+        assert!((thigh.z - hip_now.z).abs() < 1e-3);
+        // The hat rides with the head.
+        let hat = Vec3::from(v.pose_of(4).unwrap().position);
+        assert!((hat - Vec3::new(0.0, 5.5, -1.0)).length() < 1e-3, "{hat:?}");
+    }
+
+    #[test]
+    fn the_driven_character_moves_at_once_and_its_limbs_and_the_game_camera_go_with_it() {
+        let id = [0.0, 0.0, 0.0, 1.0];
+        let mut v = SceneView::new();
+        let floor = Record::PartNew {
+            id: 9,
+            look: Look { shape: Shape::Block, flags: part_flags::ANCHORED, size: [200.0, 1.0, 200.0], color: [90; 3], transparency: 0, reflectance: 0, material: 256 },
+            pose: Pose { position: [0.0, -0.5, 0.0], rotation: id },
+            group: 0,
+            name: "Baseplate".into(),
+            instance: "floor".into(),
+        };
+        let cam = Record::Camera { pose: Pose { position: [0.0, 6.0, 12.0], rotation: id }, fov: 70.0 };
+        let first = encode(&Frame { flags: FLAG_RESET, generation: 1, cursor: 1, records: vec![Record::Clock { server_us: 0, frame: 0 }, floor, body(1, "HumanoidRootPart", [0.0, 3.0, 0.0], id), body(2, "LowerTorso", [0.0, 2.0, 0.0], id), me(), cam] });
+        v.apply_frame_at(&first, 0.0).unwrap();
+        v.camera.set_mode(CameraMode::Game);
+        let mut t = 16.0;
+        while t < 200.0 {
+            v.update(t);
+            v.build(Quality::Low, true);
+            t += 16.0;
+        }
+        assert!(v.local_root().is_none(), "nothing predicted until the page drives");
+        v.predictor.enabled = true;
+        v.predictor.set_move(0.0, -1.0, 1.0, false, t);
+        v.update(t + 16.0);
+        v.update(t + 32.0);
+        let r = v.local_root().expect("predicted");
+        assert!(r.predicted && r.position.z < -0.2, "{r:?}");
+        assert!((r.position.y - 3.0).abs() < 0.05, "stands on the floor: {r:?}");
+        let torso = Vec3::from(v.pose_of(2).unwrap().position);
+        assert!((torso - (r.position - Vec3::Y)).length() < 1e-3, "the torso follows the predicted root");
+        // The game's camera goes with the predicted character.
+        assert!((v.camera.eye.z - 12.0) < -0.05, "{:?}", v.camera.eye);
+        // Labels and picking use the drawn poses: the stream itself is untouched.
+        assert_eq!(v.scene.parts[&1].pose.position, [0.0, 3.0, 0.0]);
     }
 }

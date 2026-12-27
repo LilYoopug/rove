@@ -24,5 +24,9 @@ pub fn request(lua: &Lua, world: &WorldRef, name: &str, command: &Json) -> Resul
     if let Some(verb) = name.strip_prefix("scene_") {
         return super::live_scene::request(lua, world, verb, command);
     }
+    // The 3D view's play mode: the CoreGui hotbar and chat settings.
+    if let Some(verb) = name.strip_prefix("hud_") {
+        return super::live_hud::request(lua, world, verb, command);
+    }
     Err(format!("unsupported live request: {name}"))
 }

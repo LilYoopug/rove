@@ -77,7 +77,7 @@ pub fn reset(state: &mut State) {
 mod imp {
     use super::meshes::{self, Cache};
     use crate::runtime_owner::Runtime;
-    use crate::rust_host::live_scene::{Focus, Include, Settings, Tracker, View};
+    use crate::rust_host::live_scene::{Caps, Focus, Include, Settings, Tracker, View};
     use base64::Engine;
     use serde_json::{json, Value};
     use std::collections::HashSet;
@@ -216,6 +216,34 @@ mod imp {
         Ok(include)
     }
 
+    /// `caps`: the newer records the viewer reads. Unknown names are ignored (a newer page on
+    /// an older worker), so a page can always list everything it knows.
+    fn parse_caps(v: &Value) -> Result<Caps, String> {
+        let Some(list) = v.as_array() else {
+            return if v.is_null() { Ok(Caps::default()) } else { Err("caps must be a list".into()) };
+        };
+        let mut caps = Caps::default();
+        for item in list {
+            match item.as_str() {
+                Some(crate::scene_format::caps::CLOCK) => caps.clock = true,
+                Some(crate::scene_format::caps::CHAR_STATE) => caps.char_state = true,
+                _ => {}
+            }
+        }
+        Ok(caps)
+    }
+
+    fn caps_list(caps: Caps) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        if caps.clock {
+            out.push(crate::scene_format::caps::CLOCK);
+        }
+        if caps.char_state {
+            out.push(crate::scene_format::caps::CHAR_STATE);
+        }
+        out
+    }
+
     fn sub_id(args: &Value) -> Result<u32, String> {
         args["sub"].as_u64().and_then(|n| u32::try_from(n).ok()).ok_or_else(|| "A scene request needs its sub".into())
     }
@@ -243,6 +271,7 @@ mod imp {
                     }
                     other => parse_include(other)?,
                 };
+                let caps = parse_caps(&args["caps"])?;
                 if state.subs.len() >= MAX_SUBSCRIPTIONS {
                     // The oldest view gives way to the new one.
                     let oldest = state.subs.iter().enumerate().min_by_key(|(_, s)| s.created).map(|(i, _)| i).unwrap_or(0);
@@ -255,7 +284,7 @@ mod imp {
                 let now = Instant::now();
                 state.subs.push(Sub {
                     id,
-                    view: View::new(Settings { radius, max_parts, focus, include }),
+                    view: View::new(Settings { radius, max_parts, focus, include, caps }),
                     created: now,
                     last_pull: now,
                     pulls: 0,
@@ -272,6 +301,7 @@ mod imp {
                     "max_parts": max_parts,
                     "max_bytes": DEFAULT_MAX_BYTES,
                     "max_bytes_limit": MAX_MAX_BYTES,
+                    "caps": caps_list(caps),
                     "meshes": push,
                 }))
             }
@@ -1200,6 +1230,21 @@ mod tests {
         let stats = call(&mut state, &mut vm, "stats", json!({})).unwrap();
         assert_eq!(stats["subs"].as_array().unwrap().len(), 2);
         assert!(stats["tracked_parts"].as_u64().unwrap() > 0);
+    }
+
+    #[test]
+    fn caps_turn_the_clock_on_and_unknown_caps_are_ignored() {
+        let mut vm = fixture();
+        let mut state = State::default();
+        let plain = call(&mut state, &mut vm, "subscribe", json!({"radius": 256})).unwrap();
+        assert_eq!(plain["caps"], json!([]));
+        let sub = call(&mut state, &mut vm, "subscribe", json!({"radius": 256, "caps": ["clock", "char_state", "from_the_future"]})).unwrap();
+        assert_eq!(sub["caps"], json!(["clock", "char_state"]));
+        let reply = call(&mut state, &mut vm, "pull", json!({"sub": sub["sub"], "ack": 0})).unwrap();
+        assert!(matches!(frame_of(&reply).records.first(), Some(format::Record::Clock { .. })));
+        let reply = call(&mut state, &mut vm, "pull", json!({"sub": plain["sub"], "ack": 0})).unwrap();
+        assert!(!frame_of(&reply).records.iter().any(|r| matches!(r, format::Record::Clock { .. })));
+        assert!(call(&mut state, &mut vm, "subscribe", json!({"caps": "clock"})).unwrap_err().contains("caps must be a list"));
     }
 
     #[test]
