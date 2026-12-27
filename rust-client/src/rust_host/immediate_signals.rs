@@ -87,6 +87,8 @@ pub(crate) struct State {
     depth: Cell<u32>,
     /// Threads to run at the safe point, oldest first.
     pending: RefCell<Vec<Thread>>,
+    /// Where the outermost API call's deliveries start in `pending`.
+    base: Cell<usize>,
     /// While set, fires stay deferred (a RemoteEvent's held events).
     deferred_only: Cell<u32>,
     /// Handlers started from the queue that have not yet yielded or ended.
@@ -168,20 +170,69 @@ pub(crate) fn api_call<R>(lua: &Lua, f: impl FnOnce() -> mlua::Result<R>) -> mlu
     let Some(state) = state(lua) else { return f() };
     let outer = state.depth.get();
     let mark = state.pending.borrow().len();
+    // A handler a `safe_point` runs is outermost again: its own calls keep
+    // their deliveries apart from the operation it runs inside.
+    let base = (outer == 0).then(|| state.base.replace(mark));
     state.depth.set(outer + 1);
-    struct Restore(StateRef, u32);
+    struct Restore(StateRef, u32, Option<usize>);
     impl Drop for Restore {
         fn drop(&mut self) {
             self.0.depth.set(self.1);
+            if let Some(base) = self.2 {
+                self.0.base.set(base);
+            }
         }
     }
-    let restore = Restore(state.clone(), outer);
+    let restore = Restore(state.clone(), outer, base);
     let result = f();
-    drop(restore);
     if outer == 0 {
+        state.depth.set(outer);
         drain_from(lua, &state, mark);
     }
+    drop(restore);
     result
+}
+
+/// Whether an operation that fires one event after another, called now, may
+/// run each event's handlers right after that event (`safe_point`), as a
+/// real client does in an Immediate place: it is the outermost API call
+/// (made by Lua directly, with no Rust frame of another call under it), not
+/// desynchronized, and every fire it makes would be Immediate.
+pub(crate) fn may_run_inline(lua: &Lua, ctx: &WorldRef) -> bool {
+    let Some(state) = state(lua) else { return false };
+    state.depth.get() == 1
+        && state.deferred_only.get() == 0
+        && !super::scheduler::is_parallel(lua)
+        && signal_behavior(ctx).immediate()
+}
+
+/// A point between two events of such an operation (one `may_run_inline`
+/// allowed), where it holds no borrow: start the handlers and waiting threads
+/// the events so far reached, each up to its first yield, before the
+/// operation goes on. A real client runs them inside each fire, so they see
+/// the operation half done (a Destroying handler finds the instance still
+/// parented, a ChildRemoved one finds it unparented with its children still
+/// attached), and what they connect on the way gets the operation's later
+/// events.
+pub(crate) fn safe_point(lua: &Lua) {
+    let Some(state) = state(lua) else { return };
+    if state.depth.get() != 1 {
+        return;
+    }
+    let mark = state.base.get();
+    if state.pending.borrow().len() <= mark {
+        return;
+    }
+    // What the handlers call is outermost, as after the operation returns.
+    state.depth.set(0);
+    struct Reenter<'a>(&'a State);
+    impl Drop for Reenter<'_> {
+        fn drop(&mut self) {
+            self.0.depth.set(1);
+        }
+    }
+    let _reenter = Reenter(&state);
+    drain_from(lua, &state, mark);
 }
 
 /// Handlers nested inside handlers (each one level of native stack: about

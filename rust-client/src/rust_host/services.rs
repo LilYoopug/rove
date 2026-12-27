@@ -87,11 +87,15 @@ impl DebrisTarget {
         }
     }
 
+    /// Destroy the item as a script's Destroy does: the Debris step is the
+    /// outermost call, so an Immediate place runs its handlers inside it
+    /// (real 0.751 client, probe dw O11: a Destroying waiter finds the part
+    /// still parented, a ChildRemoved one finds it unparented).
     fn destroy(self, lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         match self {
-            Self::Node(id) => world::destroy_instance(lua, ctx, &id),
+            Self::Node(id) => super::immediate_signals::api_call(lua, || world::destroy_from_script(lua, ctx, &id)),
             Self::Playback(owner, handle, _) => match owner.try_upgrade() {
-                Some(vm) => super::playback::destroy_playback(&vm, &handle),
+                Some(vm) => super::immediate_signals::api_call(&vm, || super::playback::destroy_playback(&vm, &handle)),
                 None => Ok(()),
             },
         }

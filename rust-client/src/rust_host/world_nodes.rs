@@ -1329,7 +1329,7 @@ impl NodeMap {
     pub(crate) fn parent_locked(&self, id: &str) -> bool {
         self.entry(id).is_some_and(NodeEntry::parent_locked)
     }
-    pub(super) fn destroy_by_script(&mut self, id: &str) {
+    pub(crate) fn destroy_by_script(&mut self, id: &str) {
         self.note_header_write(id);
         self.note_mutation(id);
         if let Some(entry) = self.records.find_mut(self.hashes.hash_one(id), |entry| entry.id() == id) {

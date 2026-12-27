@@ -90,10 +90,20 @@ fn fire(
     event: &str,
     ids: &[Option<&str>],
 ) -> mlua::Result<()> {
+    fired(lua, ctx, source, event, ids).map(drop)
+}
+/// `fire`, and whether anything received it.
+fn fired(
+    lua: &Lua,
+    ctx: &WorldRef,
+    source: &str,
+    event: &str,
+    ids: &[Option<&str>],
+) -> mlua::Result<bool> {
     // Most of these events have no listener: don't make Instance handles for
     // arguments nothing will receive (every descendant times every ancestor).
     if !signals::has_receivers(lua, ctx, source, event)? {
-        return Ok(());
+        return Ok(false);
     }
     let mut args = MultiValue::new();
     for id in ids {
@@ -103,17 +113,114 @@ fn fire(
         });
     }
     signals::fire(lua, ctx, source, event, args)?;
+    Ok(true)
+}
+
+/// Destroy's first event: `id`'s Destroying, while it is still parented and
+/// holds all its children.
+pub(super) fn fire_destroying(lua: &Lua, ctx: &WorldRef, id: &str, step: &dyn Fn()) -> mlua::Result<()> {
+    if fired(lua, ctx, id, "Destroying", &[])? {
+        step();
+    }
     Ok(())
+}
+
+/// `id` and every live instance under it, parents before their children and
+/// siblings in order (pre-order), or children before their parent (post-order:
+/// t s1 s2 c for c{s1{t}, s2}). `id` itself need not be live.
+fn subtree_of(world: &World, id: &str, post: bool) -> Vec<String> {
+    let mut order = Vec::new();
+    let mut pending = vec![id.to_owned()];
+    while let Some(node) = pending.pop() {
+        let children = world.live_children(&node);
+        if post {
+            pending.extend(children);
+        } else {
+            pending.extend(children.into_iter().rev());
+        }
+        order.push(node);
+    }
+    if post {
+        order.reverse();
+    }
+    order
+}
+
+/// The unparenting inside `id`'s Destroy, one event at a time, as a real
+/// 0.751 client does it (probe dw O01-O05, 26 Dec 2026), the way `Parent =
+/// nil` would do it: DescendantRemoving on every old ancestor for `id` and
+/// each of its descendants (pre-order) while all of them are attached; the
+/// detach (Parent nil, locked for good); ChildRemoved(`id`) on the old
+/// parent; AncestryChanged(`id`, nil) on `id` and each descendant, children
+/// first; Changed("Parent"), then the Parent signal. `step` runs after each
+/// event something received (where an Immediate place runs the handlers).
+/// Who listens is asked event by event: a handler that ran at an earlier one
+/// may have connected, and gets the later ones. An instance with no parent
+/// is only locked.
+pub(super) fn unparent_destroyed(lua: &Lua, ctx: &WorldRef, id: &str, step: &dyn Fn()) -> mlua::Result<()> {
+    let old = ctx.borrow().nodes.parent(id).flatten();
+    let Some(old) = old else {
+        ctx.borrow_mut().nodes.destroy_by_script(id);
+        return Ok(());
+    };
+    let chain = {
+        let world = ctx.borrow();
+        let mut chain: Vec<String> = Vec::new();
+        let mut cursor = Some(old.clone());
+        while let Some(current) = cursor {
+            if !world.nodes.contains_key(&current) || chain.contains(&current) {
+                break;
+            }
+            cursor = world.nodes.parent(&current).flatten();
+            chain.push(current);
+        }
+        chain
+    };
+    let mut removing = false;
+    for ancestor in &chain {
+        removing |= signals::has_receivers(lua, ctx, ancestor, "DescendantRemoving")?;
+    }
+    if removing {
+        let descendants = subtree_of(&ctx.borrow(), id, false);
+        for descendant in &descendants {
+            for ancestor in &chain {
+                if fired(lua, ctx, ancestor, "DescendantRemoving", &[Some(descendant)])? {
+                    step();
+                }
+            }
+        }
+    }
+    ctx.borrow_mut().nodes.destroy_by_script(id);
+    // What runs from here on sees the moved instance at its new parent.
+    super::removal_view::detached(lua);
+    if fired(lua, ctx, &old, "ChildRemoved", &[Some(id)])? {
+        step();
+    }
+    // Any instance in the world that ever listened (a count, not a scan of them).
+    if signals::listeners(lua, ctx).bound("AncestryChanged") > 0 {
+        let receivers = subtree_of(&ctx.borrow(), id, true);
+        for receiver in &receivers {
+            if fired(lua, ctx, receiver, "AncestryChanged", &[Some(id), None])? {
+                step();
+            }
+        }
+    }
+    world::emit_parent_changed_steps(lua, ctx, id, step)
 }
 impl Change {
     fn publish(&self, lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
+        self.publish_from(lua, ctx, true)
+    }
+    /// `publish`, without DescendantRemoving when `removing` is false (fired
+    /// before the parent changed: `before_parent_write`).
+    fn publish_from(&self, lua: &Lua, ctx: &WorldRef, removing: bool) -> mlua::Result<()> {
         if self.destroying {
             fire(lua, ctx, &self.id, "Destroying", &[])?;
         }
         if self.old == self.new {
             return Ok(());
         }
-        for id in &self.descendants {
+        for id in self.descendants.iter().filter(|_| removing) {
             for ancestor in &self.removed_from {
                 fire(lua, ctx, ancestor, "DescendantRemoving", &[Some(id)])?;
             }
