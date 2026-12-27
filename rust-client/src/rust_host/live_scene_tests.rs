@@ -3,7 +3,7 @@
 //! acknowledgements (rust_host::live_scene).
 use super::live_scene::{asset_id, Caps, Focus, Include, Settings, Tracker, View};
 use super::world::{World, WorldRef};
-use crate::scene_format::{self as format, part_flags, MeshKind, Record, Scene, Shape};
+use crate::scene_format::{self as format, part_flags, LightKind, MeshKind, Record, Scene, Shape};
 use mlua::Lua;
 use serde_json::json;
 use std::{cell::RefCell, rc::Rc, time::Duration};
@@ -562,7 +562,7 @@ fn a_viewer_that_asks_gets_the_clock_and_the_local_characters_movement() {
     assert!(!frame.records.iter().any(|r| matches!(r, Record::Clock { .. } | Record::CharState { .. })));
     assert!(old.scene.clock.is_none() && old.scene.char_state.is_none());
 
-    let mut new = Viewer::new(Settings { caps: Caps { clock: true, char_state: true }, ..settings(Focus::Character, 100.0) });
+    let mut new = Viewer::new(Settings { caps: Caps { clock: true, char_state: true, ..Caps::default() }, ..settings(Focus::Character, 100.0) });
     new.settle(&world);
     let first = new.scene.clock.expect("a clock");
     let me = new.scene.local_character().expect("the local character").id;
@@ -630,4 +630,68 @@ fn the_meshes_a_view_needs_are_those_of_the_parts_it_shows_now() {
     run(&lua, "workspace.Far.Position = Vector3.new(5000, 0, 0)");
     viewer.settle(&world);
     assert!(!viewer.view.mesh_uses().contains_key(&222), "culled: not needed");
+}
+
+#[test]
+fn a_viewer_that_asks_gets_the_lights_that_are_on_near_it() {
+    let (lua, world) = setup();
+    run(&lua, r#"
+        local lamp = Instance.new("Part"); lamp.Name = "Lamp"; lamp.Anchored = true; lamp.Position = Vector3.new(0, 8, 0)
+        local bulb = Instance.new("PointLight"); bulb.Name = "Bulb"; bulb.Brightness = 2; bulb.Range = 16; bulb.Color = Color3.new(1, 0.8, 0.5); bulb.Parent = lamp
+        lamp.Parent = workspace
+        local post = Instance.new("Part"); post.Name = "Post"; post.Anchored = true; post.Position = Vector3.new(10, 4, 0)
+        local a = Instance.new("Attachment"); a.CFrame = CFrame.new(0, 2, 0); a.Parent = post
+        local spot = Instance.new("SpotLight"); spot.Angle = 45; spot.Face = Enum.NormalId.Bottom; spot.Range = 20; spot.Parent = a
+        post.Parent = workspace
+        local sign = Instance.new("Part"); sign.Name = "Sign"; sign.Anchored = true; sign.Position = Vector3.new(-10, 4, 0)
+        local surface = Instance.new("SurfaceLight"); surface.Face = Enum.NormalId.Top; surface.Parent = sign
+        sign.Parent = workspace
+        local ghost = Instance.new("Part"); ghost.Name = "Ghost"; ghost.Anchored = true; ghost.Transparency = 1; ghost.Position = Vector3.new(0, 3, 20)
+        Instance.new("PointLight", ghost)
+        ghost.Parent = workspace
+        local off = Instance.new("Part"); off.Name = "Off"; off.Anchored = true; off.Position = Vector3.new(5, 1, 5)
+        local dark = Instance.new("PointLight"); dark.Enabled = false; dark.Parent = off
+        off.Parent = workspace
+        local far = Instance.new("Part"); far.Name = "Far"; far.Anchored = true; far.Position = Vector3.new(500, 1, 0)
+        Instance.new("PointLight", far)
+        far.Parent = workspace
+    "#);
+    // A viewer from before lights gets none.
+    let mut old = Viewer::new(settings(Focus::Point([0.0; 3]), 100.0));
+    old.settle(&world);
+    assert!(old.scene.lights.is_empty());
+
+    let mut viewer = Viewer::new(Settings { caps: Caps { lights: true, ..Caps::default() }, ..settings(Focus::Point([0.0; 3]), 100.0) });
+    viewer.settle(&world);
+    let lights = &viewer.scene.lights;
+    assert_eq!(lights.len(), 4, "the lamp, the spot, the surface light and the invisible lamp's: {lights:?}");
+    let eid = |name: &str| viewer.part(name).id;
+    let of = |part: u32| lights.values().find(|l| l.part == part).copied().unwrap_or_else(|| panic!("no light in {part}"));
+    let bulb = of(eid("Lamp"));
+    assert_eq!((bulb.kind, bulb.brightness, bulb.range, bulb.color), (LightKind::PointLight, 2.0, 16.0, [255, 204, 128]));
+    assert_eq!(bulb.pose.position, [0.0; 3], "relative to its part");
+    let spot = of(eid("Post"));
+    assert_eq!((spot.kind, spot.angle, spot.face, spot.range), (LightKind::SpotLight, 45.0, 4, 20.0));
+    assert_eq!(spot.pose.position, [0.0, 2.0, 0.0], "its Attachment's CFrame");
+    let surface = of(eid("Sign"));
+    assert_eq!((surface.kind, surface.face), (LightKind::SurfaceLight, 1));
+    // The invisible part isn't in the stream: its light stands in the world.
+    let ghost = of(0);
+    assert_eq!(ghost.pose.position, [0.0, 3.0, 20.0]);
+
+    // A change is sent again; a light turned off or destroyed goes.
+    run(&lua, "workspace.Lamp.Bulb.Brightness = 5");
+    std::thread::sleep(Duration::from_millis(260));
+    let frame = viewer.pull(&world);
+    assert!(frame.records.iter().any(|r| matches!(r, Record::Light { .. })), "{:?}", frame.records);
+    assert_eq!(viewer.scene.lights.values().find(|l| l.part == viewer.part("Lamp").id).unwrap().brightness, 5.0);
+    run(&lua, "workspace.Lamp.Bulb.Enabled = false; workspace.Sign.SurfaceLight:Destroy()");
+    std::thread::sleep(Duration::from_millis(260));
+    let frame = viewer.pull(&world);
+    assert_eq!(frame.records.iter().filter(|r| matches!(r, Record::LightDel { .. })).count(), 2, "{:?}", frame.records);
+    assert_eq!(viewer.scene.lights.len(), 2);
+    // Nothing changed: nothing sent.
+    std::thread::sleep(Duration::from_millis(260));
+    let quiet = viewer.pull(&world);
+    assert!(!quiet.records.iter().any(|r| matches!(r, Record::Light { .. } | Record::LightDel { .. })), "{:?}", quiet.records);
 }

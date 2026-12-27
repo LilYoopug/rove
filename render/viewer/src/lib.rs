@@ -4,7 +4,9 @@
 //! parts with their shape, size, CFrame, colour, material (approximated),
 //! transparency and reflectance; MeshParts and SpecialMeshes with their real
 //! meshes; characters with name tags; Lighting (time of day, sun, ambient,
-//! fog, Atmosphere) and a procedural sky; soft sun shadows.
+//! fog, Atmosphere) and a procedural sky; soft sun shadows; PointLights,
+//! SpotLights and SurfaceLights (`lights.rs`); Neon's glow (bloom on High, a
+//! halo around each glowing part below it).
 //!
 //! It reads the session worker's live scene stream (`RSC1` frames and `RSM1`
 //! meshes, crate `rove-scene-format`) and draws with wgpu:
@@ -24,6 +26,7 @@ pub mod draw;
 pub mod gpu;
 pub mod interp;
 pub mod lighting;
+pub mod lights;
 pub mod materials;
 pub mod meshes;
 pub mod picking;
@@ -58,6 +61,9 @@ pub enum Quality {
     /// 2048 shadow map (9 taps), 4x MSAA, clouds, Neon glow, up to 2 pixels per CSS pixel.
     High,
 }
+
+/// Neon parts that get a halo (below High) at most, the nearest first.
+pub const MAX_HALOS: usize = 256;
 
 impl Quality {
     pub fn parse(s: &str) -> Option<Quality> {
@@ -96,6 +102,27 @@ impl Quality {
             Quality::Medium => 4.0,
             Quality::High => 9.0,
         }
+    }
+    /// Local lights (PointLight, SpotLight, SurfaceLight) the shaders draw at most.
+    pub fn max_lights(self) -> usize {
+        match self {
+            Quality::Low => 4,
+            Quality::Medium => 12,
+            Quality::High => lights::MAX_LIGHTS,
+        }
+    }
+    /// Studs from the camera past which local lights fade out.
+    pub fn light_reach(self) -> f32 {
+        match self {
+            Quality::Low => 140.0,
+            Quality::Medium => 220.0,
+            Quality::High => 320.0,
+        }
+    }
+    /// Neon's glow: the blurred bloom passes (High), else a cheap halo
+    /// sprite around each glowing part (one instanced draw, WebGL2-safe).
+    pub fn bloom(self) -> bool {
+        self == Quality::High
     }
     pub fn msaa(self) -> bool {
         self >= Quality::Medium
@@ -184,6 +211,9 @@ pub struct Stats {
     pub quality: String,
     pub msaa: u32,
     pub shadow_map: u32,
+    /// Local lights in the scene, and drawn this frame (the quality's budget).
+    pub lights: u32,
+    pub lights_drawn: u32,
     pub width: u32,
     pub height: u32,
 }
@@ -215,6 +245,10 @@ pub struct SceneView {
     pub viewport: (f32, f32),
     /// The driven character, predicted (`predict.rs`).
     pub predictor: predict::Predictor,
+    /// The local lights the shaders draw this frame (`lights::select`).
+    pub lights: lights::LightUniforms,
+    placed: Vec<lights::Placed>,
+    halos: Vec<(f32, Instance)>,
     /// What the predictor drew this frame (None: the stream's pose).
     predicted: Option<predict::Root>,
     /// Character parts -> the part each hangs from (by the rig's names), and each
@@ -255,6 +289,9 @@ impl Default for SceneView {
             blend: Vec::new(),
             viewport: (1280.0, 720.0),
             predictor: predict::Predictor::new(),
+            lights: lights::LightUniforms::default(),
+            placed: Vec::new(),
+            halos: Vec::new(),
             predicted: None,
             rig: HashMap::new(),
             members: HashMap::new(),
@@ -764,10 +801,13 @@ impl SceneView {
         let t = self.draw_time;
         let hidden_group = if self.hide_local { self.scene.local_character().map(|c| c.id) } else { None };
         let clock = self.last_now.unwrap_or(0.0);
-        let SceneView { scene, interp, mesh_info, failed, arrived, list, picks, buckets, blend, selected_part, drawn, .. } = self;
+        let SceneView { scene, interp, mesh_info, failed, arrived, list, picks, buckets, blend, selected_part, drawn, placed, halos, .. } = self;
         list.clear();
         picks.clear();
         blend.clear();
+        placed.clear();
+        halos.clear();
+        let bloom = quality.bloom();
         for b in buckets.values_mut() {
             b.clear();
         }
@@ -842,6 +882,13 @@ impl SceneView {
             let two_sided = geo.two_sided || truss;
             if !materials::blended(&mat, opacity) && (mat.class == materials::class::NEON || mat.pattern == materials::pattern::LAVA) {
                 list.glowing = true;
+                if !bloom && mat.class == materials::class::NEON && !ghost {
+                    // Below High: a halo sprite around the part's box.
+                    let half = Vec3::from(p.look.size) * 0.5;
+                    let ball = if p.look.shape == Shape::Ball && geo.key == MeshKey::Ball { 1.0 } else { 0.0 };
+                    let halo = Instance { scale: half.to_array(), offset: [ball, 0.0, 0.0], ..inst };
+                    halos.push((eye.distance_squared(Vec3::from(pose.position)), halo));
+                }
             }
             if materials::blended(&mat, opacity) {
                 blend.push((eye.distance_squared(Vec3::from(pose.position)), id, geo.key, two_sided, inst));
@@ -879,7 +926,31 @@ impl SceneView {
             list.instances.push(*inst);
         }
 
+        // Neon halos, the nearest first, after every other instance.
+        if !halos.is_empty() {
+            if halos.len() > MAX_HALOS {
+                halos.select_nth_unstable_by(MAX_HALOS, |a, b| a.0.total_cmp(&b.0));
+                halos.truncate(MAX_HALOS);
+            }
+            list.halos = Batch { key: MeshKey::Block, two_sided: true, start: list.instances.len() as u32, count: halos.len() as u32 };
+            list.instances.extend(halos.iter().map(|h| h.1));
+        }
+        // Local lights: placed where their part is drawn, the nearest few kept.
+        for (&id, light) in scene.lights.iter() {
+            let (position, rotation, size) = if light.part != 0 {
+                let Some(p) = scene.parts.get(&light.part) else { continue };
+                let pose = drawn.get(&light.part).copied().or_else(|| interp.pose(light.part, t)).unwrap_or(p.pose);
+                let world = pose_mul(&pose, &light.pose);
+                (Vec3::from(world.position), quat(world.rotation), Vec3::from(p.look.size))
+            } else {
+                (Vec3::from(light.pose.position), quat(light.pose.rotation), Vec3::ZERO)
+            };
+            if let Some(l) = lights::place(id, light, position, rotation, size) {
+                placed.push(l);
+            }
+        }
         let view_proj = self.camera.view_projection();
+        self.lights = lights::select(&mut self.placed, eye, self.camera.look(), view_proj, quality);
         let shadows_on = env.shadows && quality.shadow_size() > 0;
         let reach = quality.shadow_reach();
         let light = if shadows_on { shadows::light_matrix(self.camera.focus_point(), env.light_dir, reach, quality.shadow_size()) } else { Mat4::IDENTITY };
@@ -1233,8 +1304,8 @@ impl Viewer {
                 self.mesh_used.insert(id, now);
             }
         }
-        let glow = self.quality == Quality::High;
-        self.last = self.renderer.render(&self.gpu.device, &self.gpu.queue, target, self.width, self.height, &uniforms, &self.view.list, shadows, glow);
+        let glow = self.quality.bloom();
+        self.last = self.renderer.render(&self.gpu.device, &self.gpu.queue, target, self.width, self.height, &uniforms, &self.view.lights, &self.view.list, shadows, glow);
     }
 
     /// The platform measured `ms` of CPU time for the last `frame`.
@@ -1298,6 +1369,8 @@ impl Viewer {
             quality: self.quality.name().to_string(),
             msaa: self.renderer.samples(),
             shadow_map: if self.quality.shadow_size() > 0 { self.renderer.shadow_size() } else { 0 },
+            lights: self.view.scene.lights.len() as u32,
+            lights_drawn: self.view.lights.count() as u32,
             width: self.width,
             height: self.height,
         }
@@ -1376,6 +1449,78 @@ mod tests {
         assert_eq!(u.light_color[3], 1.0, "shadows on at high quality");
         let low = v.build(Quality::Low, false);
         assert_eq!((low.light_color[3], low.params[3]), (0.0, 0.0));
+    }
+
+    fn light(part: u32, kind: format::LightKind, at: [f32; 3]) -> format::Light {
+        format::Light { kind, flags: 0, part, pose: Pose { position: at, rotation: [0.0, 0.0, 0.0, 1.0] }, color: [255, 200, 150], brightness: 2.0, range: 12.0, angle: 90.0, face: 1 }
+    }
+
+    #[test]
+    fn lights_follow_their_part_as_drawn_and_stand_alone_in_the_world() {
+        let mut v = view_with(vec![
+            part(1, 0.0, 0, 256),
+            Record::Light { id: 10, light: light(1, format::LightKind::PointLight, [0.0, 2.0, 0.0]) },
+            Record::Light { id: 11, light: light(0, format::LightKind::SpotLight, [30.0, 8.0, 0.0]) },
+            Record::Light { id: 12, light: light(77, format::LightKind::PointLight, [0.0; 3]) },
+            Record::Light { id: 13, light: format::Light { face: 2, ..light(1, format::LightKind::SurfaceLight, [0.0; 3]) } },
+        ]);
+        v.camera.set_mode(CameraMode::Fly);
+        v.camera.eye = Vec3::new(10.0, 10.0, 60.0);
+        v.camera.update(0.0, 16.0, &camera::Subject::default());
+        v.build(Quality::High, true);
+        // The part's light, the world light and the surface light; not the one whose part isn't here.
+        assert_eq!(v.lights.count(), 3);
+        let at = |v: &SceneView, kind: f32| v.lights.items[..v.lights.count()].iter().find(|l| l.color_kind[3] == kind).copied().unwrap();
+        let point = at(&v, 0.0);
+        assert_eq!(&point.pos_range[..3], &[0.0, 3.0, 0.0], "the part (at y 1) plus the light's own offset");
+        assert_eq!(point.pos_range[3], 12.0);
+        let spot = at(&v, 1.0);
+        assert_eq!(&spot.pos_range[..3], &[30.0, 8.0, 0.0]);
+        assert!((spot.dir_cos[1] - 1.0).abs() < 1e-5, "Top: shines up");
+        // The SurfaceLight on the part's Back face (+Z): its centre 1 stud out (the part is 2 studs).
+        let surface = at(&v, 2.0);
+        assert!((Vec3::from_slice(&surface.pos_range[..3]) - Vec3::new(0.0, 1.0, 1.0)).length() < 1e-5);
+        assert!((Vec3::from_slice(&surface.dir_cos[..3]) - Vec3::Z).length() < 1e-5);
+        // Its colour is linear Color * Brightness.
+        assert!((point.color_kind[0] - 2.0).abs() < 1e-4 && point.color_kind[2] < point.color_kind[0]);
+
+        // The part moves: its light goes with it. Off: gone.
+        let moved = encode(&Frame { flags: 0, generation: 1, cursor: 2, records: vec![Record::PartPose { id: 1, pose: Pose { position: [5.0, 1.0, 0.0], rotation: [0.0, 0.0, 0.0, 1.0] } }, Record::LightDel { id: 11 }] });
+        v.apply_frame_at(&moved, 20.0).unwrap();
+        v.update(2000.0);
+        v.build(Quality::High, true);
+        assert_eq!(v.lights.count(), 2);
+        assert_eq!(&at(&v, 0.0).pos_range[..3], &[5.0, 3.0, 0.0]);
+    }
+
+    #[test]
+    fn the_light_budget_and_neon_glow_degrade_with_the_quality() {
+        let mut records = vec![];
+        for i in 0..40u32 {
+            records.push(part(i + 1, i as f32 * 3.0, 0, 288));
+            records.push(Record::Light { id: 100 + i, light: light(i + 1, format::LightKind::PointLight, [0.0, 1.0, 0.0]) });
+        }
+        let mut v = view_with(records);
+        v.camera.set_mode(CameraMode::Fly);
+        v.camera.eye = Vec3::new(-20.0, 30.0, 90.0);
+        v.camera.update(0.0, 16.0, &camera::Subject::default());
+        let neon = |v: &SceneView| v.list.instances.iter().filter(|i| i.params[0] == materials::class::NEON).count();
+        v.build(Quality::High, true);
+        assert_eq!(v.lights.count(), Quality::High.max_lights());
+        assert!(v.list.glowing);
+        assert_eq!(v.list.halos.count, 0, "High blooms instead");
+        assert_eq!(neon(&v), 40);
+        v.build(Quality::Medium, true);
+        assert_eq!(v.lights.count(), Quality::Medium.max_lights());
+        assert_eq!(v.list.halos.count, 40, "one halo per Neon part");
+        v.build(Quality::Low, false);
+        assert!(v.lights.count() <= Quality::Low.max_lights());
+        assert_eq!(v.lights.info[1], 0.0, "no highlights from lights on Low");
+        let h = v.list.halos;
+        assert_eq!(h.count, 40);
+        // The halos are the Neon parts' boxes (half size), after every other instance.
+        assert_eq!(h.start + h.count, v.list.instances.len() as u32);
+        assert_eq!(v.list.instances[h.start as usize].scale, [1.0; 3]);
     }
 
     #[test]

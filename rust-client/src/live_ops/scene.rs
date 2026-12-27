@@ -227,6 +227,7 @@ mod imp {
             match item.as_str() {
                 Some(crate::scene_format::caps::CLOCK) => caps.clock = true,
                 Some(crate::scene_format::caps::CHAR_STATE) => caps.char_state = true,
+                Some(crate::scene_format::caps::LIGHTS) => caps.lights = true,
                 _ => {}
             }
         }
@@ -240,6 +241,9 @@ mod imp {
         }
         if caps.char_state {
             out.push(crate::scene_format::caps::CHAR_STATE);
+        }
+        if caps.lights {
+            out.push(crate::scene_format::caps::LIGHTS);
         }
         out
     }

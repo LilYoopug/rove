@@ -2,11 +2,13 @@
 //!
 //! A frame is (1) the sun's shadow map, (2) the main pass: opaque parts in
 //! batches by mesh, the sky where nothing was drawn, transparent parts back
-//! to front, the selection box. Depth is reversed (1 near, 0 at infinity) on
-//! a 32-bit float buffer. Everything stays inside WebGL2's limits: per-instance
-//! vertex attributes, one 400-byte uniform buffer, no storage buffers, no
-//! compute, index buffers used only as index buffers.
+//! to front, Neon halos (below High), the selection box; (3) on High the
+//! glow passes. Depth is reversed (1 near, 0 at infinity) on a 32-bit float
+//! buffer. Everything stays inside WebGL2's limits: per-instance vertex
+//! attributes, a 400-byte uniform buffer and a 2 KiB one of local lights, no
+//! storage buffers, no compute, index buffers used only as index buffers.
 
+use crate::lights::LightUniforms;
 use crate::meshes::{CpuMesh, MeshKey, Vertex};
 use std::collections::HashMap;
 use wgpu::util::DeviceExt;
@@ -73,6 +75,12 @@ pub struct Batch {
     pub count: u32,
 }
 
+impl Default for Batch {
+    fn default() -> Self {
+        Batch { key: MeshKey::Block, two_sided: false, start: 0, count: 0 }
+    }
+}
+
 /// Everything one frame draws.
 #[derive(Clone, Debug, Default)]
 pub struct DrawList {
@@ -82,6 +90,8 @@ pub struct DrawList {
     pub lines: Vec<LineVertex>,
     /// An opaque part glows (Neon, cracked lava): the glow passes run on high quality.
     pub glowing: bool,
+    /// Neon halo sprites (below High): instances whose `scale` is the part's half size.
+    pub halos: Batch,
 }
 
 impl DrawList {
@@ -91,6 +101,7 @@ impl DrawList {
         self.blended.clear();
         self.lines.clear();
         self.glowing = false;
+        self.halos = Batch::default();
     }
 }
 
@@ -116,6 +127,7 @@ struct Pipes {
     blended_two_sided: wgpu::RenderPipeline,
     sky: wgpu::RenderPipeline,
     lines: wgpu::RenderPipeline,
+    halo: wgpu::RenderPipeline,
 }
 
 struct Targets {
@@ -163,6 +175,7 @@ pub struct Renderer {
     pub encode_srgb: bool,
     samples: u32,
     uniform: wgpu::Buffer,
+    light_uniform: wgpu::Buffer,
     frame_layout: wgpu::BindGroupLayout,
     main_layout: wgpu::BindGroupLayout,
     frame_group: wgpu::BindGroup,
@@ -328,6 +341,12 @@ impl Renderer {
             ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: wgpu::BufferSize::new(std::mem::size_of::<Uniforms>() as u64) },
             count: None,
         };
+        let light_uniform = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("rove local lights"),
+            size: std::mem::size_of::<LightUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let frame_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("rove frame"), entries: &[uniform_entry] });
         let main_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("rove main"),
@@ -340,6 +359,12 @@ impl Renderer {
                     count: None,
                 },
                 wgpu::BindGroupLayoutEntry { binding: 2, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison), count: None },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: wgpu::BufferSize::new(std::mem::size_of::<LightUniforms>() as u64) },
+                    count: None,
+                },
             ],
         });
         let frame_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -375,7 +400,7 @@ impl Renderer {
             cache: None,
         });
         let (shadow_view, size) = shadow_texture(device, shadow_size);
-        let main_group = main_group(device, &main_layout, &uniform, &shadow_view, &shadow_sampler);
+        let main_group = main_group(device, &main_layout, &uniform, &light_uniform, &shadow_view, &shadow_sampler);
         let pipes = pipes(device, &main_layout, &scene_module, &sky_module, &line_module, format, samples);
         let encode_srgb = format.remove_srgb_suffix() == format;
         let glow = glow_pipes(device, &main_layout, &scene_module, format, encode_srgb);
@@ -384,6 +409,7 @@ impl Renderer {
             encode_srgb,
             samples,
             uniform,
+            light_uniform,
             frame_layout,
             main_layout,
             frame_group,
@@ -433,7 +459,7 @@ impl Renderer {
         let (view, size) = shadow_texture(device, size);
         self.shadow_view = view;
         self.shadow_size = size;
-        self.main_group = main_group(device, &self.main_layout, &self.uniform, &self.shadow_view, &self.shadow_sampler);
+        self.main_group = main_group(device, &self.main_layout, &self.uniform, &self.light_uniform, &self.shadow_view, &self.shadow_sampler);
         let _ = &self.frame_layout;
     }
 
@@ -555,7 +581,7 @@ impl Renderer {
     /// Draws one frame into `target` (`width` x `height` pixels, `self.format`).
     /// `glow`: run the Neon glow passes (high quality) when something glows.
     #[allow(clippy::too_many_arguments)]
-    pub fn render(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, target: &wgpu::TextureView, width: u32, height: u32, uniforms: &Uniforms, list: &DrawList, shadows: bool, glow: bool) -> DrawStats {
+    pub fn render(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, target: &wgpu::TextureView, width: u32, height: u32, uniforms: &Uniforms, lights: &LightUniforms, list: &DrawList, shadows: bool, glow: bool) -> DrawStats {
         let (width, height) = (width.max(1), height.max(1));
         self.ensure_targets(device, width, height);
         let glow = glow && list.glowing;
@@ -563,6 +589,7 @@ impl Renderer {
             self.ensure_glow_targets(device, width, height);
         }
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(uniforms));
+        queue.write_buffer(&self.light_uniform, 0, bytemuck::bytes_of(lights));
         self.instances.write(device, queue, bytemuck::cast_slice(&list.instances));
         self.lines.write(device, queue, bytemuck::cast_slice(&list.lines));
         let mut stats = DrawStats::default();
@@ -626,6 +653,15 @@ impl Renderer {
                     current = Some(batch.two_sided);
                 }
                 draw_batch(&mut pass, &self.meshes, &self.instances.buffer, batch, &mut stats);
+            }
+            if list.halos.count > 0 {
+                let stride = std::mem::size_of::<Instance>() as u64;
+                let (start, end) = (list.halos.start as u64 * stride, (list.halos.start + list.halos.count) as u64 * stride);
+                pass.set_pipeline(&self.pipes.halo);
+                pass.set_vertex_buffer(0, self.instances.buffer.slice(start..end));
+                pass.draw(0..6, 0..list.halos.count);
+                stats.draw_calls += 1;
+                stats.triangles += 2 * list.halos.count as u64;
             }
             if !list.lines.is_empty() {
                 pass.set_pipeline(&self.pipes.lines);
@@ -715,7 +751,7 @@ fn shadow_texture(device: &wgpu::Device, size: u32) -> (wgpu::TextureView, u32) 
     (texture.create_view(&wgpu::TextureViewDescriptor::default()), size)
 }
 
-fn main_group(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, uniform: &wgpu::Buffer, shadow: &wgpu::TextureView, sampler: &wgpu::Sampler) -> wgpu::BindGroup {
+fn main_group(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, uniform: &wgpu::Buffer, lights: &wgpu::Buffer, shadow: &wgpu::TextureView, sampler: &wgpu::Sampler) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("rove main"),
         layout,
@@ -723,6 +759,7 @@ fn main_group(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, uniform: &w
             wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(shadow) },
             wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(sampler) },
+            wgpu::BindGroupEntry { binding: 3, resource: lights.as_entire_binding() },
         ],
     })
 }
@@ -794,7 +831,28 @@ fn pipes(
         multiview_mask: None,
         cache: None,
     });
-    Pipes { opaque, opaque_two_sided, blended, blended_two_sided, sky, lines }
+    let halo_buffers = [Some(wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<Instance>() as u64, step_mode: wgpu::VertexStepMode::Instance, attributes: &INSTANCE_ATTRIBUTES })];
+    let add = wgpu::BlendState {
+        color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add },
+        alpha: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Zero, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add },
+    };
+    let halo = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("rove neon halo"),
+        layout: Some(&pipeline_layout),
+        vertex: wgpu::VertexState { module: scene, entry_point: Some("vs_halo"), compilation_options: Default::default(), buffers: &halo_buffers },
+        primitive: primitive(wgpu::PrimitiveTopology::TriangleList, None),
+        depth_stencil: depth_state(DEPTH_FORMAT, false, wgpu::CompareFunction::Greater, wgpu::DepthBiasState::default()),
+        multisample: multisample(samples),
+        fragment: Some(wgpu::FragmentState {
+            module: scene,
+            entry_point: Some("fs_halo"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState { format, blend: Some(add), write_mask: wgpu::ColorWrites::COLOR })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    });
+    Pipes { opaque, opaque_two_sided, blended, blended_two_sided, sky, lines, halo }
 }
 
 #[cfg(test)]
@@ -821,7 +879,7 @@ mod tests {
         // writes the GLSL ES 3.00 that WebGL2 runs.
         type Shader<'a> = (&'a str, &'a str, &'a [(naga::ShaderStage, &'a str)]);
         let shaders: [Shader; 3] = [
-            ("scene", include_str!("shaders/scene.wgsl"), &[(Vertex, "vs_main"), (Vertex, "vs_shadow"), (Fragment, "fs_main"), (Fragment, "fs_glow")]),
+            ("scene", include_str!("shaders/scene.wgsl"), &[(Vertex, "vs_main"), (Vertex, "vs_shadow"), (Fragment, "fs_main"), (Fragment, "fs_glow"), (Vertex, "vs_halo"), (Fragment, "fs_halo")]),
             ("sky", include_str!("shaders/sky.wgsl"), &[(Vertex, "vs_sky"), (Fragment, "fs_sky")]),
             ("lines", include_str!("shaders/lines.wgsl"), &[(Vertex, "vs_line"), (Fragment, "fs_line")]),
         ];

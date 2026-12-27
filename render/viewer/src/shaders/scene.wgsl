@@ -6,6 +6,80 @@
 @group(0) @binding(1) var shadow_map: texture_depth_2d;
 @group(0) @binding(2) var shadow_sampler: sampler_comparison;
 
+// Local lights (lights.rs): PointLights, SpotLights and SurfaceLights, the
+// nearest few the quality allows.
+struct LocalLight {
+    // xyz position (a SurfaceLight: its face's centre), w Range
+    pos_range: vec4<f32>,
+    // rgb linear Color * Brightness (faded), w kind: 0 point, 1 spot, 2 surface
+    color_kind: vec4<f32>,
+    // xyz where it shines, w cos of half its Angle
+    dir_cos: vec4<f32>,
+    // a SurfaceLight's face: xyz first edge * half its length, w half the other edge
+    extent: vec4<f32>,
+}
+
+struct Lights {
+    // x lights in use, y 1 = their highlights too
+    info: vec4<f32>,
+    items: array<LocalLight, 32>,
+}
+
+@group(0) @binding(3) var<uniform> lights: Lights;
+
+struct LocalLit {
+    diffuse: vec3<f32>,
+    specular: vec3<f32>,
+}
+
+// What the local lights add at a point: diffuse irradiance, and highlights
+// (Blinn-Phong, like the sun's) when the quality has them.
+fn local_lights(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, shininess: f32) -> LocalLit {
+    var out = LocalLit(vec3<f32>(0.0), vec3<f32>(0.0));
+    let count = min(u32(lights.info.x + 0.5), 32u);
+    let highlights = lights.info.y > 0.5;
+    for (var i = 0u; i < count; i = i + 1u) {
+        let light = lights.items[i];
+        let kind = light.color_kind.w;
+        let range = light.pos_range.w;
+        let dir = light.dir_cos.xyz;
+        var from_light = p - light.pos_range.xyz;
+        if (kind > 1.5) {
+            // A SurfaceLight: from the nearest point of its face, only in front of it.
+            if (dot(from_light, dir) <= 0.0) {
+                continue;
+            }
+            let hu = length(light.extent.xyz);
+            let u = light.extent.xyz / max(hu, 0.0001);
+            let w = cross(dir, u);
+            let nearest = light.pos_range.xyz + u * clamp(dot(from_light, u), -hu, hu) + w * clamp(dot(from_light, w), -light.extent.w, light.extent.w);
+            from_light = p - nearest;
+        }
+        let dist = length(from_light);
+        if (dist >= range) {
+            continue;
+        }
+        let l = -from_light / max(dist, 0.0001);
+        // Roblox's falloff: smooth, nothing at Range (lights.rs `falloff`).
+        let x = dist / range;
+        let fade = (1.0 - x * x) * (1.0 - x * x);
+        var cone = 1.0;
+        if (kind > 0.5) {
+            let c = light.dir_cos.w;
+            let along = select(dot(-l, dir), 1.0, kind > 1.5 && dist < 0.0001);
+            cone = smoothstep(c, mix(c, 1.0, 0.2) + 0.01, along);
+        }
+        let ndl = max(dot(n, l), 0.0);
+        let k = light.color_kind.rgb * (fade * cone);
+        out.diffuse = out.diffuse + k * ndl;
+        if (highlights) {
+            let h = normalize(l + v);
+            out.specular = out.specular + k * (ndl * pow(max(dot(n, h), 0.0), shininess) * (shininess + 8.0) / 25.0);
+        }
+    }
+    return out;
+}
+
 const FLAG_SELECTED: u32 = 1u;
 const FLAG_CAST_SHADOW: u32 = 2u;
 const FLAG_TRUSS: u32 = 8u;
@@ -311,17 +385,18 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     let ambient = frame.ambient.rgb * 0.6 + frame.outdoor.rgb * mix(0.55, 1.0, hemi);
     let sky_light = mix(frame.horizon.rgb, frame.zenith.rgb, hemi) * frame.ambient.w * 0.3;
     let sun = frame.light_color.rgb * ndl * shadow;
-    var color = albedo * (sun + ambient + sky_light) * (1.0 - metal * 0.9);
+    let shininess = exp2(11.0 * (1.0 - rough) + 1.0);
+    let local = local_lights(in.world, n, v, shininess);
+    var color = albedo * (sun + ambient + sky_light + local.diffuse) * (1.0 - metal * 0.9);
 
     // Highlight (normalised Blinn-Phong) and sky reflections.
     let ndv = max(dot(n, v), 0.0);
     let fresnel = pow(1.0 - ndv, 5.0);
     let h = normalize(l + v);
-    let shininess = exp2(11.0 * (1.0 - rough) + 1.0);
     let f0 = mix(vec3<f32>(0.04 * spec), albedo, metal);
     let fr = f0 + (vec3<f32>(1.0) - f0) * fresnel * spec;
     let highlight = pow(max(dot(n, h), 0.0), shininess) * (shininess + 8.0) / 25.0;
-    color = color + frame.light_color.rgb * fr * highlight * ndl * shadow;
+    color = color + frame.light_color.rgb * fr * highlight * ndl * shadow + local.specular * fr;
     let mirror = clamp(reflectance + metal * 0.75 + fresnel * spec * 0.6, 0.0, 1.0) * frame.outdoor.w * (1.0 - rough * 0.85);
     color = mix(color, sky_color(reflect(-v, n)) * mix(vec3<f32>(1.0), albedo, metal), mirror * 0.6);
     color = color + emissive;
@@ -357,4 +432,80 @@ fn fs_glow(in: VertexOut) -> @location(0) vec4<f32> {
     }
     glow = glow * (1.0 - fog_amount(length(frame.camera.xyz - in.world)));
     return vec4<f32>(glow, 1.0);
+}
+
+// Neon halos (below High, where the bloom passes don't run): one camera-facing
+// sprite per glowing part, through its centre, a little bigger than its box.
+// Each pixel glows by how far its point on the sprite is from the part's box,
+// so a long strip gets a long glow. Depth-tested (walls hide it), added on.
+struct HaloIn {
+    @location(2) rotation: vec4<f32>,
+    @location(3) origin: vec3<f32>,
+    // the part's half size
+    @location(4) half: vec3<f32>,
+    // x 1 = a ball (its glow is round, not its box's)
+    @location(5) shape: vec3<f32>,
+    @location(6) color: vec4<f32>,
+    @location(7) params: vec4<u32>,
+}
+
+struct HaloOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) world: vec3<f32>,
+    @location(1) @interpolate(flat) origin: vec3<f32>,
+    @location(2) @interpolate(flat) rotation: vec4<f32>,
+    @location(3) @interpolate(flat) half: vec3<f32>,
+    @location(4) @interpolate(flat) color_spread: vec4<f32>,
+}
+
+fn halo_spread(half: vec3<f32>) -> f32 {
+    return clamp(0.5 + 0.18 * max(max(half.x, half.y), half.z), 0.6, 3.0);
+}
+
+@vertex
+fn vs_halo(@builtin(vertex_index) index: u32, h: HaloIn) -> HaloOut {
+    var corners = array<vec2<f32>, 6>(vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(1.0, 1.0), vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, 1.0), vec2<f32>(-1.0, 1.0));
+    let corner = corners[index % 6u];
+    let to_cam = normalize(frame.camera.xyz - h.origin + vec3<f32>(0.0, 0.0001, 0.0));
+    var right = cross(vec3<f32>(0.0, 1.0, 0.0), to_cam);
+    if (dot(right, right) < 0.000001) {
+        right = vec3<f32>(1.0, 0.0, 0.0);
+    }
+    right = normalize(right);
+    let up = cross(to_cam, right);
+    let spread = halo_spread(abs(h.half));
+    let size = length(h.half) + spread * 2.0;
+    let world = h.origin + (right * corner.x + up * corner.y) * size;
+    var out: HaloOut;
+    out.clip = frame.view_proj * vec4<f32>(world, 1.0);
+    out.world = world;
+    out.origin = h.origin;
+    out.rotation = h.rotation;
+    out.half = select(h.half, vec3<f32>(-min(min(h.half.x, h.half.y), h.half.z)), h.shape.x > 0.5);
+    out.color_spread = vec4<f32>(to_linear(h.color.rgb), spread);
+    return out;
+}
+
+@fragment
+fn fs_halo(in: HaloOut) -> @location(0) vec4<f32> {
+    // The point's distance from the part's box, in the part's space.
+    let q = in.rotation;
+    let inv = vec4<f32>(-q.xyz, q.w);
+    let local = rotate(inv, in.world - in.origin);
+    var outside = length(max(abs(local) - in.half, vec3<f32>(0.0)));
+    if (in.half.x < 0.0) {
+        // A ball: from its sphere (half holds minus its radius).
+        outside = max(length(local) + in.half.x, 0.0);
+    }
+    let d = outside / in.color_spread.w;
+    // Gone well inside the sprite's edge (2 spreads out), so its square never shows.
+    let edge = clamp(1.0 - d * 0.5, 0.0, 1.0);
+    let k = (exp(-d * d * 2.5) * 0.7 + exp(-d * 2.0) * 0.3) * edge * edge;
+    let fog = 1.0 - fog_amount(length(frame.camera.xyz - in.origin));
+    let g = vec3<f32>(1.0) - exp(-in.color_spread.rgb * k * fog * 1.4);
+    if (frame.params.y > 0.5) {
+        // The target holds sRGB the shaders encoded.
+        return vec4<f32>(pow(g, vec3<f32>(1.0 / 2.2)) * 0.42 * edge, 0.0);
+    }
+    return vec4<f32>(g * 0.3, 0.0);
 }
