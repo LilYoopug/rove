@@ -598,7 +598,7 @@ fn ggx(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, rough: f32) -> f32 {
     let dist = a2 / (PI * den * den);
     let k = a * 0.5;
     let vis = 0.25 / ((ndl * (1.0 - k) + k) * (ndv * (1.0 - k) + k));
-    return min(PI * dist * vis, 60.0);
+    return min(PI * dist * vis, 40.0);
 }
 
 @fragment
@@ -707,7 +707,9 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     let ndv = max(dot(n, v), 0.0);
     let fresnel = pow(1.0 - ndv, 5.0);
     let f0 = mix(vec3<f32>(0.04 * spec), albedo, metal);
-    let fr = f0 + (vec3<f32>(1.0) - f0) * fresnel * spec;
+    // Grazing-angle Fresnel only on smooth surfaces: a rough baseplate seen
+    // toward the sun keeps its colour instead of turning into a white glare.
+    let fr = f0 + (vec3<f32>(1.0) - f0) * fresnel * spec * pow(1.0 - rough, 3.0) * 0.5;
     let highlight = ggx(n, v, l, rough);
     color = color + frame.light_color.rgb * fr * highlight * ndl * shadow;
     // What the surface reflects: the sky, blurred toward its average as it gets rougher.

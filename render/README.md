@@ -27,9 +27,16 @@ PCF), then opaque parts, the sky where nothing was drawn (`sky.rs`, `shaders/sky
 the selection box, and on high quality a Neon glow (Neon and cracked-lava surfaces drawn into a quarter-size
 image where every other part is black, so walls still hide them, blurred and added on top). Depth is reversed on a 32-bit float buffer, so a 2048-stud baseplate and a hand-sized part both
 keep their precision. Materials (`materials.rs`) map each `Enum.Material` to a lighting class (Plastic,
-SmoothPlastic, Neon, Glass, Metal, ForceField, Ice, rough) and a procedural surface pattern (wood grain, planks,
-brick, marble, diamond plate, cobblestone, grass, fabric, stone, concrete, sand, rust, foil, cracked lava): no
-Roblox textures are shipped. Lighting (`lighting.rs`) follows the place's Lighting service: the sun's direction and
+SmoothPlastic, Neon, Glass, Metal, ForceField, Ice, rough) and a procedural surface pattern drawn in the shader
+(`scene.wgsl` `pattern`): wood grain, staggered planks, running-bond brick, Voronoi cobblestone, pebble, slate, ice
+and cracked lava, granite grains, marble veins, concrete pores, pavement slabs, asphalt chips, sand ripples, snow,
+grass, fabric weave, brushed metal, tread plate, rust and foil facets; no Roblox textures are shipped. Patterns
+live in the part's own space in studs (they move with the part and keep their size, as Roblox's do), get bump
+from screen-space height derivatives, and fade to their average below a pixel. Low quality draws flat colours,
+Medium (and WebGL2 at any quality) patterns with bump, High also blends three projections on curved surfaces
+and adds the finest octaves (`materials::detail_level`). The sun's highlight is GGX; shiny surfaces reflect the
+sky, blurred by roughness, and Reflectance turns any material into a mirror.
+`cargo run --release --features native --example material_gallery -- out.png` draws a contact sheet of them. Lighting (`lighting.rs`) follows the place's Lighting service: the sun's direction and
 colour through the day (warm near the horizon, the moon at night), Brightness, Ambient, OutdoorAmbient,
 ColorShift_Top, ExposureCompensation, EnvironmentDiffuse/SpecularScale, FogStart/FogEnd/FogColor, or an
 Atmosphere's density and colour. Studs and inlets aren't drawn (Studio's modern default).
