@@ -8076,3 +8076,69 @@ fn terrain_anchored_stays_true_through_a_whole_member_dump() -> mlua::Result<()>
     }
     Ok(())
 }
+
+#[test]
+fn overlay_reads_in_place_equal_reads_through_a_temporary_node() {
+    use crate::{engine_world_projection::ProjectionContext, engine_world_view::SharedWorldView};
+    use rove_client_core::{schema::Schema, world::WorldStore};
+    let mut nodes = vec![
+        json!({"id":"game","class_name":"DataModel","name":"game"}),
+        json!({"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game"}),
+        json!({"id":"pl","class_name":"Players","name":"Players","parent":"game"}),
+        json!({"id":"me","class_name":"Player","name":"Me","parent":"pl","received_creation_complete":true}),
+    ];
+    for index in 0..8 {
+        nodes.push(json!({"id":format!("p{index}"),"class_name":"Part","name":format!("P{index}"),"parent":"ws",
+            "received_creation_complete":true,
+            "properties":{"Anchored":true,"Transparency":0.25,
+                "CFrame":{"$cframe":{"position":[1.0,2.0,3.0],"rotation":[1.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,1.0]}}}}));
+    }
+    nodes.push(json!({"id":"a0","class_name":"Attachment","name":"A","parent":"p0"}));
+    let store = WorldStore::from_snapshot(&json!({"version":1,"sequence":1,"nodes":nodes})).unwrap();
+    let schema = Schema { version: 3, flags: 0, enums: vec![], classes: vec![], properties: vec![], events: vec![],
+        strings: vec![], names: vec![], lr_types: vec![], parent_property_id: 0, decoded_bytes: 0 };
+    let view = SharedWorldView::projected(store.view(), ProjectionContext::new(&schema, Default::default()).unwrap());
+    let world = Rc::new(RefCell::new(
+        World::from_snapshot(&json!({"version":1,"sequence":1,"services":{"Workspace":"ws","Players":"pl"},"nodes":[]}), Some(&view)).unwrap(),
+    ));
+    let lua = Lua::new();
+    super::enums::install(&lua).unwrap();
+    super::signals::install(&lua, &world).unwrap();
+    super::world::install(&lua, &world).unwrap();
+    super::numeric::install(&lua).unwrap();
+    super::cframe::install(&lua).unwrap();
+    super::movement::install(&lua, &world).unwrap();
+    lua.load(r#"
+        workspace.P1.Transparency = 0.5
+        workspace.P2.CFrame = CFrame.new(4, 5, 6) * CFrame.Angles(0, math.rad(30), 0)
+        workspace.P3.Position = Vector3.new(7, 8, 9)
+        workspace.P4.Name = "Renamed"
+    "#).exec().unwrap();
+    {
+        // Overlays that hold received fields (queued updates, a received
+        // joint pose's fields) take the in-place read.
+        let mut w = world.borrow_mut();
+        for id in ["p0", "p1", "p2", "p5", "me", "a0"] {
+            let data = w.nodes.data_mut(id).unwrap();
+            data.properties.insert("Reflectance".into(), json!(0.5));
+            data.properties.insert("Size".into(), json!({"$vector3":[2.0,1.0,4.0]}));
+            data.revisions.insert("Position".into(), 9);
+        }
+        w.nodes.data_mut("p6").unwrap().revisions.insert("Orientation".into(), 3);
+    }
+    let w = world.borrow();
+    let keys = ["Transparency", "Anchored", "Reflectance", "Size", "Position", "Orientation", "Rotation", "CFrame",
+        "Name", "ClassName", "Parent", "CastShadow", "Color", "BrickColor", "Material", "Locked", "Velocity",
+        "AssemblyLinearVelocity", "Massless", "NoSuchProperty", "CameraMode", "DevEnableMouseLock", "UserId",
+        "Character", "Archivable", "WorldPosition", "Visible"];
+    let mut compared = 0;
+    for id in ["p0", "p1", "p2", "p3", "p4", "p5", "p6", "p7", "me", "a0"] {
+        for key in keys {
+            if let Some((in_place, through_node)) = super::world::overlay_read_both_ways(&w, id, key) {
+                assert_eq!(in_place, through_node, "{id}.{key}");
+                compared += 1;
+            }
+        }
+    }
+    assert!(compared >= 6 * keys.len(), "{compared}");
+}

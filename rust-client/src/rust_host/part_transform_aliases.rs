@@ -42,48 +42,69 @@ pub(crate) fn local_frame<'a>(
 /// read constantly, and copying its whole CFrame for each read was a third of
 /// the cost.
 fn raw<'a>(node: &'a world::Node, key: &str) -> Option<std::borrow::Cow<'a, Json>> {
+    raw_in(node, node.projected.as_ref(), key)
+}
+fn raw_in<'a>(
+    data: &'a world::NodeData,
+    projected: Option<&ProjectedNode>,
+    key: &str,
+) -> Option<std::borrow::Cow<'a, Json>> {
     use std::borrow::Cow;
-    if let Some(value) = node.local_overrides.get(key) {
+    if let Some(value) = data.local_overrides.get(key) {
         return Some(Cow::Borrowed(value));
     }
-    if let Some(value) = received_joint_property_ref(node, key) {
+    if let Some(value) = received_joint_property_ref(data, key) {
         return Some(Cow::Borrowed(value));
     }
-    if let Some(projected) = &node.projected {
+    if let Some(projected) = projected {
         // Match get_property_from_projected: a pre-create update may be
         // the only copy of this frame. An explicit projected nil still wins.
         projected.property(key).ok()?.map(Cow::Owned).or_else(|| {
             if projected.has_property(key) { return None; }
-            node.properties.local(key).map(Cow::Borrowed)
+            data.properties.local(key).map(Cow::Borrowed)
         })
     } else {
-        node.properties.get(key).map(Cow::Borrowed)
+        data.properties.get(key).map(Cow::Borrowed)
     }
 }
 fn revision(node: &world::Node, key: &str) -> u64 {
-    if let Some(value) = received_joint_revision(node, key) { return value; }
-    node.revisions
+    revision_in(node, node.projected.as_ref(), key)
+}
+fn revision_in(data: &world::NodeData, projected: Option<&ProjectedNode>, key: &str) -> u64 {
+    if let Some(value) = received_joint_revision(data, key) { return value; }
+    data.revisions
         .get(key)
         .copied()
         .or_else(|| {
-            node.projected
-                .as_ref()
+            projected
                 .and_then(|p| p.revision(key).ok().flatten())
                 .and_then(|v| v.as_u64())
         })
         .unwrap_or(0)
 }
 pub(crate) fn alias(node: &world::Node, key: &str) -> Option<mlua::Result<Json>> {
+    alias_in(&node.class_name, node, node.projected.as_ref(), key)
+}
+/// `alias` over a node's parts, for a received record read with its local data
+/// in place (no temporary `Node`).
+pub(crate) fn alias_in(
+    class_name: &str,
+    data: &world::NodeData,
+    projected: Option<&ProjectedNode>,
+    key: &str,
+) -> Option<mlua::Result<Json>> {
     if !matches!(key, "Position" | "Orientation" | "Rotation")
-        || !world::class_chain(&node.class_name)
+        || !world::class_chain(class_name)
             .iter()
             .any(|c| c == "BasePart")
     {
         return None;
     }
-    let cf = raw(node, "CFrame")?;
+    let cf = raw_in(data, projected, "CFrame")?;
     let cf = cf.as_ref();
-    if revision(node, key) > revision(node, "CFrame") && raw(node, key).is_some() {
+    if revision_in(data, projected, key) > revision_in(data, projected, "CFrame")
+        && raw_in(data, projected, key).is_some()
+    {
         return None;
     }
     // BasePart aliases must always answer: games iterate every part and read
