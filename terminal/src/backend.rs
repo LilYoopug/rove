@@ -51,6 +51,12 @@ pub struct Options {
     pub proxy_file: Option<PathBuf>,
     /// `--proxy-check`: test the proxy in `proxy_file`, print the result, exit.
     pub proxy_check: bool,
+    /// `--challenge-relay APP_TYPE`: the app can show Roblox's challenge
+    /// page to the person, so a challenged join waits for them
+    /// (`challenge_required`, then `challenge_answer` / `challenge_cancel`
+    /// on stdin) instead of ending. APP_TYPE is the page's `app-type`
+    /// (unknown for a browser, osx or windows for the desktop app).
+    pub challenge_relay: Option<String>,
 }
 impl Default for Options {
     fn default() -> Self {
@@ -71,6 +77,10 @@ impl Default for Options {
             join_only: false,
             proxy_file: None,
             proxy_check: false,
+            // The host sets ROVE_CHALLENGE_RELAY when it can show the page
+            // (an env var, so hosts and workers from before it still pair).
+            challenge_relay: std::env::var("ROVE_CHALLENGE_RELAY").ok()
+                .filter(|app| matches!(app.as_str(), "unknown" | "osx" | "windows" | "ios" | "android")),
         }
     }
 }
@@ -441,6 +451,19 @@ pub fn worker(target: Target, options: Options) -> Result<(), String> {
                     Ok(())
                 }
                 Ok(Some(value)) => match value["op"].as_str() {
+                    // The person's answer to Roblox's check (or closing it),
+                    // for the join waiting in `ask_person`.
+                    Some("challenge_answer") => {
+                        let result = value.get("result").filter(|v| !v.is_null());
+                        headless_luau::generic_challenge::ChallengeAnswer::from_page(result)
+                            .map_err(str::to_owned)
+                            .and_then(|answer| challenge_inbox()
+                                .deliver(headless_luau::generic_challenge::ChallengeReply::Answer(answer))
+                                .map_err(str::to_owned))
+                    }
+                    Some("challenge_cancel") => challenge_inbox()
+                        .deliver(headless_luau::generic_challenge::ChallengeReply::Cancelled)
+                        .map_err(str::to_owned),
                     Some("execute") => value["source"]
                         .as_str()
                         .ok_or_else(|| "Missing source".to_owned())
@@ -653,6 +676,88 @@ fn allocation_rejected(http_status: u16, status: Option<i64>, message: Option<St
 }
 
 #[cfg(feature = "embedded-worker")]
+/// Where the app's answer to Roblox's check arrives (one session per worker).
+fn challenge_inbox() -> &'static headless_luau::generic_challenge::ChallengeInbox {
+    static INBOX: std::sync::OnceLock<headless_luau::generic_challenge::ChallengeInbox> = std::sync::OnceLock::new();
+    INBOX.get_or_init(Default::default)
+}
+
+/// Shows Roblox's check to the person through the app and waits for them,
+/// as the Roblox client holds a challenged request for its challenge page.
+/// The page address holds the challenge, so it goes to the app in this one
+/// event and never into a notice, the log or the report.
+#[cfg(feature = "embedded-worker")]
+fn ask_person(
+    control: &DashboardControl,
+    app_type: &str,
+    account: &str,
+    challenge: &headless_luau::generic_challenge::RobloxChallenge,
+    prompt: join_coordinator::ChallengePrompt,
+    token: &CancellationToken,
+) -> headless_luau::generic_challenge::ChallengeReply {
+    use headless_luau::generic_challenge::{ChallengeReply, ANSWER_WAIT};
+    let inbox = challenge_inbox();
+    inbox.open();
+    control.update(json!({"phase":"challenge"}));
+    control.emit(json!({"kind":"notice","message": if prompt.after_failure {
+        "Roblox didn't accept that check and asked for a new one; waiting for you to complete it…"
+    } else {
+        "Roblox wants a quick check before this account joins; waiting for you to complete it…"
+    }}));
+    control.emit(challenge_event(app_type, account, challenge, prompt));
+    let reply = inbox.wait(ANSWER_WAIT, || token.is_cancelled());
+    let outcome = match &reply {
+        ChallengeReply::Answer(_) => "answered",
+        ChallengeReply::Cancelled => "cancelled",
+        ChallengeReply::TimedOut => "timed_out",
+    };
+    control.emit(json!({"kind":"challenge_ended","outcome":outcome}));
+    if matches!(reply, ChallengeReply::Answer(_)) {
+        control.update(json!({"phase":"allocating"}));
+        control.emit(json!({"kind":"notice","message":"Check done; joining…"}));
+    }
+    reply
+}
+
+#[cfg(feature = "embedded-worker")]
+fn challenge_event(
+    app_type: &str,
+    account: &str,
+    challenge: &headless_luau::generic_challenge::RobloxChallenge,
+    prompt: headless_luau::join_coordinator::ChallengePrompt,
+) -> Value {
+    json!({"kind":"challenge_required",
+        "challenge_type": challenge.kind(),
+        "action_type": challenge.action_type(),
+        "account": account,
+        "round": prompt.round,
+        "after_failure": prompt.after_failure,
+        "expires_in_seconds": headless_luau::generic_challenge::ANSWER_WAIT.as_secs(),
+        "hybrid_url": challenge.hybrid_url(app_type, true)})
+}
+
+#[cfg(feature = "embedded-worker")]
+/// The report of a join that stopped on Roblox's check. The stage stays
+/// `account_challenge` (load tests count it as a captcha).
+fn challenge_report(http_status: u16, kind: Option<&str>, end: join_coordinator::ChallengeEnd) -> Value {
+    use join_coordinator::ChallengeEnd::*;
+    let what = kind.map_or_else(|| "an account check".to_owned(), |k| format!("an account check ({k})"));
+    let message = match end {
+        NotAsked => format!("Roblox requires {what} (HTTP {http_status}); complete it in Roblox before retrying"),
+        Unsupported => format!("Roblox requires {what} that only Roblox's own app can show; complete it in Roblox before retrying"),
+        Cancelled => "The Roblox check was closed before it was completed, so the join stopped".to_owned(),
+        TimedOut => "Nobody completed the Roblox check within 10 minutes, so the join stopped".to_owned(),
+        Failed => "Roblox didn't accept the check, so the join stopped; try again".to_owned(),
+    };
+    let mut report = before_connection("account_challenge", message, false);
+    report["challenge_end"] = json!(end.as_str());
+    if let Some(kind) = kind {
+        report["challenge_type"] = json!(kind);
+    }
+    report
+}
+
+#[cfg(feature = "embedded-worker")]
 fn join_session(
     request: JoinRequest,
     options: Options,
@@ -675,6 +780,8 @@ fn join_session(
         Err(e) => return Ok(before_connection("account_check_failed", &e, e.retryable_lookup())),
     };
     let user_id = identity.user_id();
+    // Named in the "Roblox wants a quick check" event, if Roblox asks for one.
+    let account_name = identity.name().to_owned();
     // The identity check fetched Roblox's live version for the User-Agent;
     // the client's log says so if it isn't the build Rove supports.
     if let Some(warning) = headless_luau::supported_version::warning() {
@@ -701,7 +808,14 @@ fn join_session(
         Ok(pair) => pair,
         Err(e) => return Ok(before_connection("target_lookup_failed", &e, e.retryable_lookup())),
     };
-    let outcome = join_coordinator::request_until_ready(&mut account, &target, invite.as_ref(), user_id, cancel, |progress| {
+    let relay = options.challenge_relay.clone();
+    let mut asking = |challenge: &headless_luau::generic_challenge::RobloxChallenge,
+                      prompt: join_coordinator::ChallengePrompt,
+                      token: &CancellationToken| {
+        ask_person(control, relay.as_deref().unwrap_or("unknown"), &account_name, challenge, prompt, token)
+    };
+    let ask: Option<&mut join_coordinator::ChallengeAsk<'_>> = if relay.is_some() { Some(&mut asking) } else { None };
+    let outcome = join_coordinator::request_until_ready_asking(&mut account, &target, invite.as_ref(), user_id, cancel, |progress| {
         let message = match progress.status {
             Some(22) => format!("Queued for a slot in this server · check {}", progress.attempt),
             Some(13) => format!("Roblox is rate limiting joins; retrying · attempt {}", progress.attempt),
@@ -709,7 +823,7 @@ fn join_session(
             _ => format!("Join attempt {} · {:?} · HTTP {}", progress.attempt, progress.state, progress.http_status),
         };
         control.emit(json!({"kind":"notice","message":message}));
-    });
+    }, ask);
     // A lost response here may follow an accepted join POST. Do not
     // automatically submit a second join with a fresh attempt ID.
     let outcome = match outcome {
@@ -821,8 +935,7 @@ fn join_session(
             Ok(public)
         }
         JoinOutcome::Cancelled { .. } => Ok(json!({"ok":true,"stopped_by_user":true})),
-        JoinOutcome::Challenge { http_status, .. } => Ok(before_connection("account_challenge",
-            format!("Roblox requires an account check (HTTP {http_status}); complete it in Roblox before retrying"), false)),
+        JoinOutcome::Challenge { http_status, kind, end, .. } => Ok(challenge_report(http_status, kind.as_deref(), end)),
         JoinOutcome::Rejected { http_status, status, message, .. } => {
             Ok(allocation_rejected(http_status, status, message))
         }
@@ -1439,5 +1552,32 @@ mod tests {
         );
         assert!(read_frame(&mut &b"not json\n"[..]).is_err());
         assert!(read_frame(&mut vec![b'x'; 2 * 1024 * 1024 + 2].as_slice()).is_err());
+    }
+
+    #[cfg(feature = "embedded-worker")]
+    #[test]
+    fn a_challenge_event_carries_the_page_and_the_report_never_does() {
+        use headless_luau::generic_challenge::RobloxChallenge;
+        use headless_luau::join_coordinator::{ChallengeEnd, ChallengePrompt};
+        // "{\"actionType\":\"ACTION_TYPE_GAME_JOIN\"}" in base64.
+        let meta = "eyJhY3Rpb25UeXBlIjoiQUNUSU9OX1RZUEVfR0FNRV9KT0lOIn0=";
+        let challenge = RobloxChallenge::from_headers(403, Some("aa-secret-id"), Some("captchav2"), Some(meta)).unwrap();
+        let event = challenge_event("unknown", "alt_1", &challenge, ChallengePrompt { round: 1, after_failure: false });
+        assert_eq!(event["kind"], "challenge_required");
+        assert_eq!(event["challenge_type"], "captchav2");
+        assert_eq!(event["action_type"], "ACTION_TYPE_GAME_JOIN");
+        assert_eq!(event["account"], "alt_1");
+        assert_eq!(event["expires_in_seconds"], 600);
+        let url = event["hybrid_url"].as_str().unwrap();
+        assert!(url.starts_with("https://www.roblox.com/challenge/cdn/hybrid?app-type=unknown&challenge-type=generic"));
+        assert!(url.contains("generic-challenge-id=aa-secret-id"));
+        for end in [ChallengeEnd::NotAsked, ChallengeEnd::Unsupported, ChallengeEnd::Cancelled, ChallengeEnd::TimedOut, ChallengeEnd::Failed] {
+            let report = challenge_report(403, Some("captchav2"), end);
+            assert_eq!(report["stage"], "account_challenge");
+            assert_eq!(report["connect_retryable"], false);
+            assert_eq!(report["challenge_end"], end.as_str());
+            assert!(!report.to_string().contains("aa-secret-id") && !report.to_string().contains("hybrid"));
+        }
+        assert!(challenge_report(403, None, ChallengeEnd::NotAsked)["error"].as_str().unwrap().contains("HTTP 403"));
     }
 }
