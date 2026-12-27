@@ -24,8 +24,9 @@
 //! A press reaches the game for at least two of its frames (`Gate`): on a
 //! busy client a key's begin and end can arrive between the same two frames,
 //! and the PlayerModule, which reads its keys once a frame, would never see
-//! it down. Heartbeats answer what the game is doing to the character
-//! (`game`), so the page can say why it doesn't move.
+//! it down. A page letting go (its release) waits the same way. Heartbeats
+//! answer what the game is doing to the character (`game`), so the page can
+//! say why it doesn't move.
 use super::Emit;
 use crate::input_bridge::{InputBridge, OwnerAction};
 use crate::runtime_owner::{successful, Runtime};
@@ -602,18 +603,22 @@ impl State {
         let bridge = self.bridge(vm);
         let mut plan = bridge.plan_keyboard(&request, now).map_err(|e| e.to_string())?;
         let actions = std::mem::take(&mut plan.actions);
-        if action == "events" {
+        if matches!(action, "events" | "release") {
+            // A release (the page let go: Esc, a blur, a thumb off the stick, Stop, a quiet page,
+            // another page taking over) ends what is held as a key's end does: a press fewer
+            // than two frames have seen stays down until they have. A Jump tapped as the other
+            // thumb leaves the stick jumps; the release used to cancel it before any frame ran.
             self.apply_gated(vm, actions, now)?;
         } else {
-            // Letting go: what waits for frames goes first, then the cancels.
-            let letting_go = matches!(action, "release" | "detach");
-            if letting_go {
+            // The bridge detaching: what waits for frames goes first, then the cancels.
+            let detaching = action == "detach";
+            if detaching {
                 self.flush_gate(vm);
             }
             for action in &actions {
                 apply_action(vm, action)?;
             }
-            if letting_go {
+            if detaching {
                 self.gate.begun.clear();
             }
         }
@@ -755,7 +760,8 @@ impl State {
     }
 
     /// Let go of everything held (the bridge's release: cancel, like a
-    /// window losing focus), keeping the bridge attached.
+    /// window losing focus), keeping the bridge attached. A press fewer than
+    /// two frames have seen is cancelled once they have (`Gate`).
     fn release_all(&mut self, vm: &mut Runtime, now: Instant) -> Result<(), String> {
         if self.bridge_lease.is_none() || self.bridge.as_ref().is_some_and(|b| b.expiry_due(now)) {
             self.flush_gate(vm);

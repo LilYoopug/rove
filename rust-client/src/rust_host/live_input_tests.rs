@@ -560,12 +560,41 @@ fn input_after_a_waiting_end_keeps_its_order() {
         rig.frame();
     }
     assert_eq!(seen(&mut rig), "frame - | began Space | frame Space | frame Space | ended Space End | began W | frame W");
-    // Letting go sends what waits first, then cancels the rest.
+    // Letting go waits behind what waits, in order: the tap still reaches two
+    // frames, then its end and the cancel of the rest.
     rig.ask_between_frames("input.events", json!({"client": driver, "lease": lease, "sequence": 3,
         "events": [key("Space", "begin"), key("Space", "end")]})).unwrap();
     rig.ask_between_frames("input.release", json!({"client": driver, "lease": lease, "sequence": 4})).unwrap();
-    rig.frame();
-    assert_eq!(seen(&mut rig), "frame W | began Space | ended Space End | ended W Cancel | frame -");
+    for _ in 0..3 {
+        rig.frame();
+    }
+    assert_eq!(seen(&mut rig), "frame W | began Space | frame Space+W | frame Space+W | ended Space End | ended W Cancel | frame -");
+    assert_eq!(rig.text("return tostring(#game:GetService('UserInputService'):GetKeysPressed())"), "0");
+}
+
+#[test]
+fn a_release_right_after_a_jump_still_jumps() {
+    // A phone's Jump pressed as the other thumb leaves the stick: the Jump
+    // (a one-shot) and the page's release land between the same two frames
+    // of a busy client. Space still reaches two render steps before the
+    // release cancels it (it used to be cancelled before any frame ran).
+    let mut rig = Rig::new();
+    rig.lua(KEY_FRAMES);
+    let driver = "page_driver_jumprel_0123456789abcdefg";
+    let lease = rig.ask("input.attach", json!({"client": driver})).unwrap()["lease"].as_str().unwrap().to_owned();
+    rig.ask_between_frames("input.key", json!({"client": driver, "lease": lease, "sequence": 1, "key": "W", "down": true})).unwrap();
+    for _ in 0..3 {
+        rig.frame();
+    }
+    seen(&mut rig);
+    rig.ask_between_frames("input.jump", json!({"client": driver})).unwrap();
+    rig.ask_between_frames("input.release", json!({"client": driver, "lease": lease, "sequence": 2})).unwrap();
+    // The jump's own release (90 to 150 ms) comes due before any frame ran.
+    rig.without_frames(200);
+    for _ in 0..3 {
+        rig.frame();
+    }
+    assert_eq!(seen(&mut rig), "frame W | began Space | frame Space+W | frame Space+W | ended Space Cancel | ended W Cancel | frame -");
     assert_eq!(rig.text("return tostring(#game:GetService('UserInputService'):GetKeysPressed())"), "0");
 }
 
