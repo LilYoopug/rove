@@ -323,6 +323,29 @@ fn fs_textured(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0
     return shade(in, front, albedo, alpha, Detail(1.0, 0.0, 0.0));
 }
 
+// A mesh's own texture alone (no clothing, no face): one texture read instead of five, the
+// path most textured parts take (MeshPart TextureID, FileMesh TextureId, SurfaceAppearance).
+@fragment
+fn fs_mesh_textured(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    let base = unpremultiply(textureSample(t_base, s_repeat, in.uv));
+    let flags = in.params.z;
+    var albedo = to_linear(in.color.rgb);
+    var alpha = in.color.a;
+    if ((flags & FLAG_TEX_MULTIPLY) != 0u) {
+        albedo = to_linear(base.rgb) * albedo;
+        alpha = alpha * base.a;
+    } else if ((flags & FLAG_TEX_CUTOUT) != 0u) {
+        albedo = to_linear(base.rgb);
+        alpha = alpha * base.a;
+    } else {
+        albedo = over(albedo, base, 1.0);
+    }
+    if ((flags & (FLAG_TEX_MULTIPLY | FLAG_TEX_CUTOUT)) != 0u && alpha < 0.3 && in.color.a > 0.99) {
+        discard;
+    }
+    return shade(in, front, albedo, alpha, Detail(1.0, 0.0, 0.0));
+}
+
 // Light, reflections, fog: everything after the surface's colour.
 fn shade(in: VertexOut, front: bool, albedo_in: vec3<f32>, alpha_in: f32, d: Detail) -> vec4<f32> {
     let mat_class = in.params.x;

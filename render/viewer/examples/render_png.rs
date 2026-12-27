@@ -39,6 +39,8 @@ fn main() {
         Some("showcase") => synth::showcase(),
         Some("sunset") => synth::sunset(),
         Some("outfit") => synth::outfit(),
+        Some("crowd") => synth::crowd(120, 30, true),
+        Some("crowd-plain") => synth::crowd(120, 30, false),
         Some(city) if city.starts_with("city") => synth::city(city.trim_start_matches("city").trim_start_matches('-').parse().unwrap_or(6000)),
         Some(other) => panic!("no synthetic scene {other:?}"),
         None => Recording::parse(&std::fs::read_to_string(&args[0]).unwrap_or_else(|e| panic!("{}: {e}", args[0]))).unwrap_or_else(|e| panic!("{}: {e}", args[0])),

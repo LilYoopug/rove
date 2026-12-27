@@ -68,6 +68,17 @@ impl TexSet {
     pub fn ids(&self) -> [u64; 5] {
         [self.base, self.shirt, self.pants, self.graphic, self.face]
     }
+
+    /// Which fragment path draws it: 0 untextured, 1 a mesh's own texture alone, 2 clothing or a face.
+    pub fn kind(&self) -> u8 {
+        if self.is_none() {
+            0
+        } else if self.pants == 0 && self.shirt == 0 && self.graphic == 0 && self.face == 0 {
+            1
+        } else {
+            2
+        }
+    }
 }
 
 #[repr(C)]
@@ -151,6 +162,26 @@ struct GpuMesh {
     bytes: u64,
 }
 
+impl Pipes {
+    /// The pipeline for a batch: transparent or not, two-sided or not, its texture path.
+    fn part(&self, blended: bool, two_sided: bool, kind: u8) -> &wgpu::RenderPipeline {
+        match (blended, two_sided, kind) {
+            (false, false, 0) => &self.opaque,
+            (false, true, 0) => &self.opaque_two_sided,
+            (true, false, 0) => &self.blended,
+            (true, true, 0) => &self.blended_two_sided,
+            (false, false, 1) => &self.opaque_mesh_tex,
+            (false, true, 1) => &self.opaque_mesh_tex_two_sided,
+            (true, false, 1) => &self.blended_mesh_tex,
+            (true, true, 1) => &self.blended_mesh_tex_two_sided,
+            (false, false, _) => &self.opaque_tex,
+            (false, true, _) => &self.opaque_tex_two_sided,
+            (true, false, _) => &self.blended_tex,
+            (true, true, _) => &self.blended_tex_two_sided,
+        }
+    }
+}
+
 struct Pipes {
     opaque: wgpu::RenderPipeline,
     opaque_two_sided: wgpu::RenderPipeline,
@@ -161,6 +192,11 @@ struct Pipes {
     opaque_tex_two_sided: wgpu::RenderPipeline,
     blended_tex: wgpu::RenderPipeline,
     blended_tex_two_sided: wgpu::RenderPipeline,
+    /// A mesh's own texture alone (`fs_mesh_textured`: one texture read).
+    opaque_mesh_tex: wgpu::RenderPipeline,
+    opaque_mesh_tex_two_sided: wgpu::RenderPipeline,
+    blended_mesh_tex: wgpu::RenderPipeline,
+    blended_mesh_tex_two_sided: wgpu::RenderPipeline,
     sky: wgpu::RenderPipeline,
     lines: wgpu::RenderPipeline,
 }
@@ -776,19 +812,14 @@ impl Renderer {
                 ..Default::default()
             });
             pass.set_bind_group(0, &self.main_group, &[]);
-            let mut current: Option<(bool, bool)> = None;
+            let mut current: Option<(bool, u8)> = None;
             let mut bound: Option<TexSet> = None;
             for batch in &list.opaque {
                 let textured = !batch.tex.is_none();
-                if current != Some((batch.two_sided, textured)) {
-                    let p = &self.pipes;
-                    pass.set_pipeline(match (batch.two_sided, textured) {
-                        (false, false) => &p.opaque,
-                        (true, false) => &p.opaque_two_sided,
-                        (false, true) => &p.opaque_tex,
-                        (true, true) => &p.opaque_tex_two_sided,
-                    });
-                    current = Some((batch.two_sided, textured));
+                let kind = batch.tex.kind();
+                if current != Some((batch.two_sided, kind)) {
+                    pass.set_pipeline(self.pipes.part(false, batch.two_sided, kind));
+                    current = Some((batch.two_sided, kind));
                 }
                 if textured && bound != Some(batch.tex) {
                     let Some((group, _)) = self.groups.get(&batch.tex) else { continue };
@@ -800,19 +831,14 @@ impl Renderer {
             pass.set_pipeline(&self.pipes.sky);
             pass.draw(0..3, 0..1);
             stats.draw_calls += 1;
-            let mut current: Option<(bool, bool)> = None;
+            let mut current: Option<(bool, u8)> = None;
             bound = None;
             for batch in &list.blended {
                 let textured = !batch.tex.is_none();
-                if current != Some((batch.two_sided, textured)) {
-                    let p = &self.pipes;
-                    pass.set_pipeline(match (batch.two_sided, textured) {
-                        (false, false) => &p.blended,
-                        (true, false) => &p.blended_two_sided,
-                        (false, true) => &p.blended_tex,
-                        (true, true) => &p.blended_tex_two_sided,
-                    });
-                    current = Some((batch.two_sided, textured));
+                let kind = batch.tex.kind();
+                if current != Some((batch.two_sided, kind)) {
+                    pass.set_pipeline(self.pipes.part(true, batch.two_sided, kind));
+                    current = Some((batch.two_sided, kind));
                 }
                 if textured && bound != Some(batch.tex) {
                     let Some((group, _)) = self.groups.get(&batch.tex) else { continue };
@@ -964,7 +990,8 @@ fn pipes(
     let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("rove main"), bind_group_layouts: &[Some(layout)], immediate_size: 0 });
     let textured_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("rove textured"), bind_group_layouts: &[Some(layout), Some(tex_layout)], immediate_size: 0 });
     let buffers = part_buffers();
-    let part = |label: &str, cull: Option<wgpu::Face>, blend: Option<wgpu::BlendState>, write: bool, textured: bool| {
+    let part = |label: &str, cull: Option<wgpu::Face>, blend: Option<wgpu::BlendState>, write: bool, kind: u8| {
+        let textured = kind != 0;
         device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some(label),
             layout: Some(if textured { &textured_layout } else { &pipeline_layout }),
@@ -974,7 +1001,11 @@ fn pipes(
             multisample: multisample(samples),
             fragment: Some(wgpu::FragmentState {
                 module: scene,
-                entry_point: Some(if textured { "fs_textured" } else { "fs_main" }),
+                entry_point: Some(match kind {
+                    0 => "fs_main",
+                    1 => "fs_mesh_textured",
+                    _ => "fs_textured",
+                }),
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState { format, blend, write_mask: wgpu::ColorWrites::ALL })],
             }),
@@ -983,14 +1014,18 @@ fn pipes(
         })
     };
     let alpha = Some(wgpu::BlendState::ALPHA_BLENDING);
-    let opaque = part("rove opaque", Some(wgpu::Face::Back), None, true, false);
-    let opaque_two_sided = part("rove opaque (two-sided)", None, None, true, false);
-    let blended = part("rove transparent", Some(wgpu::Face::Back), alpha, false, false);
-    let blended_two_sided = part("rove transparent (two-sided)", None, alpha, false, false);
-    let opaque_tex = part("rove opaque textured", Some(wgpu::Face::Back), None, true, true);
-    let opaque_tex_two_sided = part("rove opaque textured (two-sided)", None, None, true, true);
-    let blended_tex = part("rove transparent textured", Some(wgpu::Face::Back), alpha, false, true);
-    let blended_tex_two_sided = part("rove transparent textured (two-sided)", None, alpha, false, true);
+    let opaque = part("rove opaque", Some(wgpu::Face::Back), None, true, 0);
+    let opaque_two_sided = part("rove opaque (two-sided)", None, None, true, 0);
+    let blended = part("rove transparent", Some(wgpu::Face::Back), alpha, false, 0);
+    let blended_two_sided = part("rove transparent (two-sided)", None, alpha, false, 0);
+    let opaque_tex = part("rove opaque textured", Some(wgpu::Face::Back), None, true, 2);
+    let opaque_tex_two_sided = part("rove opaque textured (two-sided)", None, None, true, 2);
+    let blended_tex = part("rove transparent textured", Some(wgpu::Face::Back), alpha, false, 2);
+    let blended_tex_two_sided = part("rove transparent textured (two-sided)", None, alpha, false, 2);
+    let opaque_mesh_tex = part("rove opaque mesh-textured", Some(wgpu::Face::Back), None, true, 1);
+    let opaque_mesh_tex_two_sided = part("rove opaque mesh-textured (two-sided)", None, None, true, 1);
+    let blended_mesh_tex = part("rove transparent mesh-textured", Some(wgpu::Face::Back), alpha, false, 1);
+    let blended_mesh_tex_two_sided = part("rove transparent mesh-textured (two-sided)", None, alpha, false, 1);
     let sky = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("rove sky"),
         layout: Some(&pipeline_layout),
@@ -1024,7 +1059,22 @@ fn pipes(
         multiview_mask: None,
         cache: None,
     });
-    Pipes { opaque, opaque_two_sided, blended, blended_two_sided, opaque_tex, opaque_tex_two_sided, blended_tex, blended_tex_two_sided, sky, lines }
+    Pipes {
+        opaque,
+        opaque_two_sided,
+        blended,
+        blended_two_sided,
+        opaque_tex,
+        opaque_tex_two_sided,
+        blended_tex,
+        blended_tex_two_sided,
+        opaque_mesh_tex,
+        opaque_mesh_tex_two_sided,
+        blended_mesh_tex,
+        blended_mesh_tex_two_sided,
+        sky,
+        lines,
+    }
 }
 
 #[cfg(test)]
@@ -1052,7 +1102,7 @@ mod tests {
         // writes the GLSL ES 3.00 that WebGL2 runs.
         type Shader<'a> = (&'a str, &'a str, &'a [(naga::ShaderStage, &'a str)]);
         let shaders: [Shader; 3] = [
-            ("scene", include_str!("shaders/scene.wgsl"), &[(Vertex, "vs_main"), (Vertex, "vs_shadow"), (Fragment, "fs_main"), (Fragment, "fs_textured"), (Fragment, "fs_glow")]),
+            ("scene", include_str!("shaders/scene.wgsl"), &[(Vertex, "vs_main"), (Vertex, "vs_shadow"), (Fragment, "fs_main"), (Fragment, "fs_textured"), (Fragment, "fs_mesh_textured"), (Fragment, "fs_glow")]),
             ("sky", include_str!("shaders/sky.wgsl"), &[(Vertex, "vs_sky"), (Fragment, "fs_sky")]),
             ("lines", include_str!("shaders/lines.wgsl"), &[(Vertex, "vs_line"), (Fragment, "fs_line")]),
         ];

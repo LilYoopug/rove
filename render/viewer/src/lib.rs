@@ -1291,6 +1291,24 @@ const MESH_BUDGET: u64 = 96 * 1024 * 1024;
 /// (a 585 x 559 clothing template with its mip levels takes about 1.7 MiB).
 pub const IMAGE_BUDGET: u64 = 64 * 1024 * 1024;
 
+/// The most pixels a side the next image gets with `used` of `budget` taken:
+/// the quality's cap while under half the budget, then a half, a quarter and,
+/// over the budget, 64. Images come nearest first, so what is near gets the
+/// detail and a scene with hundreds of textures (Brookhaven: 170 in view)
+/// stays near the budget instead of passing it many times over.
+pub fn budget_cap(base: u32, used: u64, budget: u64) -> u32 {
+    let floor = 64.min(base);
+    if used >= budget {
+        floor
+    } else if used >= budget / 4 * 3 {
+        (base / 4).max(floor)
+    } else if used >= budget / 2 {
+        (base / 2).max(floor)
+    } else {
+        base
+    }
+}
+
 /// Which of the `held` assets (id, GPU bytes, when last drawn) go so that
 /// `total` comes down to `budget`: those the scene doesn't use (`needed`),
 /// least recently drawn first. What the scene uses stays even over the
@@ -1439,7 +1457,8 @@ impl Viewer {
     /// The most pixels a side an image is uploaded with now (the page may
     /// scale it down that far before handing it over).
     pub fn image_cap(&self) -> u32 {
-        textures::cap(self.quality).min(self.gpu.max_texture.max(1))
+        let base = textures::cap(self.quality).min(self.gpu.max_texture.max(1));
+        budget_cap(base, self.renderer.image_bytes, IMAGE_BUDGET)
     }
 
     /// An image's straight (not premultiplied) RGBA pixels for asset `id`,
@@ -1459,6 +1478,8 @@ impl Viewer {
         } else {
             rgba
         };
+        // Room first (images the scene no longer draws), then the cap the budget leaves.
+        self.evict_images();
         let image = match textures::prepare(width, height, rgba, self.image_cap()) {
             Ok(image) => image,
             Err(e) => {
@@ -2253,6 +2274,25 @@ mod tests {
         // Everything in use: nothing goes, even over the budget.
         let all: HashSet<u64> = [1, 2, 3, 4].into_iter().collect();
         assert!(evictions(&held, 120 * mib, 64 * mib, &all).is_empty());
+    }
+
+    #[test]
+    fn images_get_smaller_as_the_budget_fills() {
+        let mib = 1024 * 1024;
+        assert_eq!(budget_cap(1024, 0, 64 * mib), 1024);
+        assert_eq!(budget_cap(1024, 32 * mib, 64 * mib), 512);
+        assert_eq!(budget_cap(1024, 48 * mib, 64 * mib), 256);
+        assert_eq!(budget_cap(1024, 64 * mib, 64 * mib), 64);
+        assert_eq!(budget_cap(256, 60 * mib, 64 * mib), 64);
+        assert_eq!(budget_cap(32, 100 * mib, 64 * mib), 32);
+        // 200 textures of 1024 x 1024 (5.3 MiB each with mips at full size): the total stays
+        // within about 1.5 times the budget.
+        let mut used = 0u64;
+        for _ in 0..200 {
+            let side = budget_cap(1024, used, 64 * mib) as u64;
+            used += side * side * 4 * 4 / 3;
+        }
+        assert!(used < 96 * mib, "{} MiB", used / mib);
     }
 
     #[test]

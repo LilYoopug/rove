@@ -885,6 +885,44 @@ pub fn outfit() -> Recording {
     s.record(4.0, 10.0, 256 * 1024)
 }
 
+/// A crowd for measuring what clothing costs: `n` R6 characters walking in
+/// circles, each in one of `outfits` outfits (a shirt, pants and a face of its
+/// own: 3 images per outfit), or, `dressed` false, the same crowd in plain
+/// colours (what the 3D view drew before textures).
+pub fn crowd(n: usize, outfits: usize, dressed: bool) -> Recording {
+    let mut s = Synth::new(30.0);
+    s.lighting.brightness = 2.5;
+    s.still("Baseplate", look(Shape::Block, [256.0, 1.0, 256.0], [99, 95, 98], 256), Vec3::new(0.0, -0.5, 0.0));
+    let (shirt, pants, face) = (synthetic_shirt(), synthetic_pants(), synthetic_face());
+    // Each outfit's images: the shared drawings tinted its own way.
+    let tint = |img: &(u32, u32, Vec<u8>), k: usize| -> (u32, u32, Vec<u8>) {
+        let mut px = img.2.clone();
+        for p in px.chunks_exact_mut(4) {
+            p[0] = p[0].wrapping_add((k * 53) as u8);
+            p[1] = p[1].wrapping_add((k * 97) as u8);
+        }
+        (img.0, img.1, px)
+    };
+    for k in 0..n {
+        let ring = 6.0 + (k / 12) as f32 * 4.0;
+        let a = (k % 12) as f32 / 12.0 * TAU;
+        let ch = s.character(&format!("Crowd_{k}"), "Crowd", k == 0, [255, 255, 255], Path::Circle { centre: Vec3::new(a.cos() * ring, 0.0, a.sin() * ring), radius: 3.0, speed: 6.0, phase: a }, [[245, 205, 48], [13, 105, 172], [75, 151, 75]]);
+        if dressed {
+            let o = (k % outfits) as u64;
+            s.looks.push(fmt::CharLook { id: s.chars[ch].id, shirt: 3000 + o * 3, pants: 3001 + o * 3, face: 3002 + o * 3, shirt_color: [255; 3], pants_color: [255; 3], graphic_color: [255; 3], face_color: [255; 3], ..fmt::CharLook::default() });
+        }
+    }
+    if dressed {
+        for o in 0..outfits {
+            let at = 200.0 + o as f64 * 10.0;
+            s.images.push((3000 + o as u64 * 3, at, Some(tint(&shirt, o))));
+            s.images.push((3001 + o as u64 * 3, at, Some(tint(&pants, o))));
+            s.images.push((3002 + o as u64 * 3, at, Some(face.clone())));
+        }
+    }
+    s.record(4.0, 10.0, 256 * 1024)
+}
+
 /// The fixtures the demo ships: (file name, recording).
 pub fn fixtures() -> Vec<(&'static str, Recording)> {
     vec![("showcase.jsonl", showcase()), ("sunset.jsonl", sunset()), ("outfit.jsonl", outfit())]
