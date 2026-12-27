@@ -277,7 +277,7 @@ fn packed_rows_compile_like_plain_json() {
 /// Everything a clip gives back, bit for bit: samples of every channel at
 /// many times, keys by keyframe, and the keyframes' JSON.
 fn clip_readout(clip: &Clip) -> Vec<String> {
-    let poses = clip.poses();
+    let poses = clip.full_poses();
     let mut out = Vec::new();
     for channel in &poses.channels {
         out.push(format!("{:?} {}", channel.path, channel.key_count()));
@@ -315,6 +315,98 @@ fn clip_readout(clip: &Clip) -> Vec<String> {
 /// exactly what it gave before, for every kind of channel.
 #[test]
 fn cold_clips_read_back_exactly() {
+    let clip = Clip::compile(&mixed_clip()).unwrap();
+    let before = clip_readout(&clip);
+    let storage = || clip.storage_bytes(&mut Default::default());
+    let hot = storage();
+    clip.touch(10.);
+    assert!(!clip.sweep(20., 30.), "in use within the idle time");
+    assert!(!clip.is_cold());
+    assert!(clip.sweep(50., 30.));
+    let packed = storage();
+    assert!(packed < hot);
+    assert_eq!(packed, storage());
+    assert!(clip.is_cold());
+    assert_eq!(clip_readout(&clip), before);
+    assert!(!clip.is_cold(), "read again: unpacked");
+    assert!(storage() > packed);
+    // Packed and unpacked again, it reads the same again.
+    clip.touch(f64::NEG_INFINITY);
+    assert!(clip.sweep(0., 30.));
+    assert_eq!(clip_readout(&clip), before);
+}
+
+/// A clip sampled through its curves keeps its channels' keys only packed
+/// (`Clip::detach`). Whatever reads keys gets back exactly the compiled ones,
+/// and through the same sweeps and reads it reports the storage the clip with
+/// its keys attached reports.
+#[test]
+fn detached_keys_read_back_exactly_and_report_attached_storage() {
+    for source in [mixed_clip(), sampled_curve_clip()] {
+        let attached = Clip::compile(&source).unwrap();
+        let mut lean = Clip::compile(&source).unwrap();
+        let before = clip_readout(&attached);
+        lean.detach();
+        assert!(lean.detached.is_some());
+        let storage = |clip: &Clip| clip.storage_bytes(&mut Default::default());
+        let held = |clip: &Clip| match &*clip.poses.borrow() {
+            Poses::Hot(data) | Poses::Lean(data) => data.storage_bytes(),
+            Poses::Cold { bytes, .. } => bytes.len(),
+        } + clip.detached.as_ref().map_or(0, |d| d.bytes.len());
+        assert!(held(&lean) * 2 < held(&attached), "{} {}", held(&lean), held(&attached));
+        {
+            let (a, b) = (attached.poses(), lean.poses());
+            assert_eq!(a.channels.iter().map(|c| &c.path).collect::<Vec<_>>(),
+                b.channels.iter().map(|c| &c.path).collect::<Vec<_>>());
+            assert_eq!(a.numbers.iter().map(|c| (&c.path, c.binds_face_float)).collect::<Vec<_>>(),
+                b.numbers.iter().map(|c| (&c.path, c.binds_face_float)).collect::<Vec<_>>());
+            assert!(b.channels.iter().all(|c| c.key_count() == 0));
+        }
+        let same = |step: &str| assert_eq!(storage(&lean), storage(&attached), "{step}");
+        same("detached");
+        for clip in [&attached, &lean] { clip.touch(10.); }
+        assert_eq!(attached.sweep(20., 30.), lean.sweep(20., 30.));
+        same("in use");
+        assert!(attached.sweep(50., 30.) && lean.sweep(50., 30.));
+        same("swept");
+        assert_eq!(attached.sweep(60., 30.), lean.sweep(60., 30.));
+        same("swept again");
+        drop((attached.poses(), lean.poses()));
+        same("read");
+        for clip in [&attached, &lean] { clip.touch(f64::NEG_INFINITY); }
+        assert!(attached.sweep(0., 30.) && lean.sweep(0., 30.));
+        same("swept after reading");
+        // A KeyframeSequence build reads the keys: exactly the compiled ones.
+        assert_eq!(clip_readout(&lean), before);
+        drop(attached.poses());
+        same("built");
+        assert!(lean.sweep(100., 30.) && attached.sweep(100., 30.));
+        same("swept after building");
+        assert!(lean.poses().channels.iter().all(|c| c.key_count() == 0), "keys detached again");
+        assert_eq!(clip_readout(&lean), before);
+    }
+}
+
+/// Keys as a curve clip's loader samples them: no value float32 holds exactly,
+/// so every channel keeps full keys.
+fn sampled_curve_clip() -> Json {
+    let frames = (0..120)
+        .map(|i| {
+            let t = i as f64 / 30.;
+            let (s, c) = ((t * 1.7).sin(), (t * 1.7).cos());
+            let poses = ["LowerTorso", "UpperTorso", "LeftUpperArm", "RightUpperArm"].iter().enumerate()
+                .map(|(j, name)| json!({"path":["HumanoidRootPart",name],
+                    "position":[0.1 * t + j as f64 / 7., (t * 0.3).sin(), 0.],
+                    "rotation":[c,-s,0.,s,c,0.,0.,0.,1.],"easing_style":1}))
+                .collect::<Vec<_>>();
+            json!({"time":t,"name":"Keyframe","poses":poses,
+                "number_poses":[{"path":["Head","FaceControls","JawDrop"],"value":(t / 7.).sin().abs()}]})
+        })
+        .collect::<Vec<_>>();
+    json!({"length":4.,"keyframes":frames})
+}
+
+fn mixed_clip() -> Json {
     let frames = (0..90)
         .map(|i| {
             let t = i as f64 / 30.;
@@ -343,25 +435,7 @@ fn cold_clips_read_back_exactly() {
                     "easing_style":i % 6,"easing_direction":Json::Null}]})
         })
         .collect::<Vec<_>>();
-    let clip = Clip::compile(&json!({"length":3.,"keyframes":frames})).unwrap();
-    let before = clip_readout(&clip);
-    let storage = || clip.storage_bytes(&mut Default::default());
-    let hot = storage();
-    clip.touch(10.);
-    assert!(!clip.sweep(20., 30.), "in use within the idle time");
-    assert!(!clip.is_cold());
-    assert!(clip.sweep(50., 30.));
-    let packed = storage();
-    assert!(packed < hot);
-    assert_eq!(packed, storage());
-    assert!(clip.is_cold());
-    assert_eq!(clip_readout(&clip), before);
-    assert!(!clip.is_cold(), "read again: unpacked");
-    assert!(storage() > packed);
-    // Packed and unpacked again, it reads the same again.
-    clip.touch(f64::NEG_INFINITY);
-    assert!(clip.sweep(0., 30.));
-    assert_eq!(clip_readout(&clip), before);
+    json!({"length":3.,"keyframes":frames})
 }
 
 /// The key columns give back the keys the clip compiled, rotation included,

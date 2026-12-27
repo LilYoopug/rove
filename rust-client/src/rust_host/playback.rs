@@ -4436,6 +4436,9 @@ fn complete_animation_entries(lua: &Lua, entries: &[Json], loaded: bool, registe
                     .saturating_sub(store.animation_clip_bytes).saturating_sub(total)) {
                     total += tree.bytes;
                     compiled.curves = Some(Rc::new(tree));
+                    // Sampled through the curves from here on: the compiled
+                    // keys are only for KeyframeSequence builds.
+                    compiled.detach_keys();
                 }
             }
             validated.push((
@@ -4648,7 +4651,9 @@ pub fn clip_diagnostics(lua: &Lua) -> Json {
         .iter()
         .map(|(reference, clip)| {
             let (cold, encoded, packed, keyframes, timeline) = clip.diagnostics();
-            json!([reference, cold, encoded, packed, keyframes, timeline, Rc::strong_count(clip), clip.channel_diagnostics()])
+            let (curve_bytes, curve_heap, detached) = clip.curve_diagnostics();
+            json!([reference, cold, encoded, packed, keyframes, timeline, Rc::strong_count(clip), clip.channel_diagnostics(),
+                curve_bytes, curve_heap, detached])
         })
         .collect();
     rows.sort_by(|a, b| b[2].as_u64().cmp(&a[2].as_u64()));

@@ -18,7 +18,7 @@ fn frame_bytes(frames: &Frames) -> usize {
 }
 
 impl PoseData {
-    fn storage_bytes(&self) -> usize {
+    pub(super) fn storage_bytes(&self) -> usize {
         let mut bytes = self.channels.capacity() * size_of::<Channel>()
             + self.numbers.capacity() * size_of::<NumberChannel>();
         for ch in &self.channels {
@@ -53,7 +53,9 @@ impl Clip {
     pub(in super::super) fn storage_bytes(&self, rigs: &mut HashSet<*const Json>) -> usize {
         // Do not call poses(): inspecting Stats must never unpack idle data.
         let owned = self.storage.get().unwrap_or_else(|| {
-            let mut bytes = size_of::<Self>()
+            // Without `detached`, so that reports stay what they were before
+            // clips could detach their keys.
+            let mut bytes = size_of::<Self>() - size_of::<Option<Box<Detached>>>()
                 + nested(&self.timeline)
                 + self.keyframes.capacity() * size_of::<KeyframeMeta>()
                 + optional(&self.event_indices)
@@ -83,6 +85,13 @@ impl Clip {
             bytes += match &*self.poses.borrow() {
                 Poses::Hot(data) => data.storage_bytes(),
                 Poses::Cold { bytes, .. } => bytes.len(),
+                // Reported as with the keys attached (see `Detached::cold`).
+                Poses::Lean(_) => self.detached.as_ref().map_or(0, |d| {
+                    match (d.cold.get(), d.packed.get()) {
+                        (true, Some(Some(packed))) => packed,
+                        _ => d.hot_bytes,
+                    }
+                }),
             };
             self.storage.set(Some(bytes));
             bytes
