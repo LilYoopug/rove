@@ -324,7 +324,11 @@ mod imp {
                 let ids: Vec<u64> = order.into_iter().map(|(_, id)| id).collect();
                 let cache = state.meshes.get_or_insert_with(|| Arc::new(Cache::new())).clone();
                 if !rove_client_core::lightweight::enabled() {
-                    cache.want(sub.id, &ids, || vm.asset_backend());
+                    // A mesh dropped for room is fetched again only for a view that
+                    // hasn't been sent it: one that asks by itself holds it already (or
+                    // asks again), and fetching it every pull would never end once a
+                    // view's meshes outgrow the cache.
+                    cache.want(sub.id, &ids, sub.push.on, || vm.asset_backend());
                 }
                 let mut container: Vec<u8> = Vec::new();
                 let mut failed: Vec<Value> = Vec::new();
@@ -573,6 +577,8 @@ pub(crate) mod meshes {
     const PER_MINUTE: f64 = 90.0;
     const BURST: f64 = 20.0;
     const ATTEMPTS: u8 = 3;
+    /// How long fetching pauses after Roblox answers 429.
+    const LIMITED_PAUSE: Duration = Duration::from_secs(10);
     const FAILURE_TTL: Duration = Duration::from_secs(600);
     const IDLE_EXIT: Duration = Duration::from_secs(20);
 
@@ -801,9 +807,10 @@ pub(crate) mod meshes {
         }
 
         /// The meshes view `sub` draws, nearest first, that it doesn't have:
-        /// fetched after what pages asked for. Starts fetch threads (with the
-        /// backend `backend` gives) when there is work.
-        pub(crate) fn want(self: &Arc<Self>, sub: u32, ids: &[u64], backend: impl FnOnce() -> Arc<dyn AnimationBackend>) {
+        /// fetched after what pages asked for (`dropped`: also those dropped
+        /// for room). Starts fetch threads (with the backend `backend` gives)
+        /// when there is work.
+        pub(crate) fn want(self: &Arc<Self>, sub: u32, ids: &[u64], dropped: bool, backend: impl FnOnce() -> Arc<dyn AnimationBackend>) {
             let Ok(mut inner) = self.inner.lock() else { return };
             if inner.closed {
                 return;
@@ -812,7 +819,7 @@ pub(crate) mod meshes {
             let list: Vec<u64> = ids
                 .iter()
                 .copied()
-                .filter(|id| inner.entries.get(id).is_none_or(|e| e.fetchable(now).is_some() || matches!(e, Entry::Retry { .. })))
+                .filter(|id| inner.entries.get(id).is_none_or(|e| (dropped || !matches!(e, Entry::Evicted)) && (e.fetchable(now).is_some() || matches!(e, Entry::Retry { .. }))))
                 .take(MAX_WANTED)
                 .collect();
             let work = list.len();
@@ -1003,7 +1010,9 @@ pub(crate) mod meshes {
                 let references: Vec<String> = batch.iter().map(|(id, _)| format!("rbxassetid://{id}")).collect();
                 type Got = Result<(Vec<u8>, u32, u32), (String, bool)>;
                 let mut results: Vec<Option<Got>> = (0..batch.len()).map(|_| None).collect();
+                let mut limited = false;
                 backend.content_bytes_each(&references, &mut |index, bytes| {
+                    limited |= matches!(bytes, Err(AssetError::Http(429)));
                     if let Some(slot) = results.get_mut(index) {
                         *slot = Some(bytes.map_err(|e| sentence(&e)).and_then(|raw| {
                             // A reader fault must not end this thread (its batch would wait forever).
@@ -1015,6 +1024,11 @@ pub(crate) mod meshes {
                 });
                 let Ok(mut inner) = self.inner.lock() else { return };
                 inner.fetches += 1;
+                if limited {
+                    // Roblox said slow down: no new batch for about 10 s (the account's
+                    // own game assets come through the same limit).
+                    inner.tokens = inner.tokens.min(0.0) - LIMITED_PAUSE.as_secs_f64() * PER_MINUTE / 60.0;
+                }
                 let now = Instant::now();
                 for ((id, attempt), result) in batch.into_iter().zip(results) {
                     let result = result.unwrap_or_else(|| Err(("Roblox didn't answer for this mesh".into(), true)));
@@ -1065,6 +1079,59 @@ pub(crate) mod meshes {
 
     fn retry_ms(place: usize) -> u64 {
         (400 + place as u64 * 60).min(4000)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use serde_json::Value;
+
+        struct Limited;
+        impl AnimationBackend for Limited {
+            fn load(&self, _: &str) -> Result<Value, AssetError> {
+                Err(AssetError::LocalUnavailable)
+            }
+            fn content_bytes(&self, _: &str) -> Result<Vec<u8>, AssetError> {
+                Err(AssetError::Http(429))
+            }
+        }
+
+        #[test]
+        fn a_mesh_dropped_for_room_is_fetched_again_only_for_a_view_that_was_never_sent_it() {
+            // A view whose page asks by itself holds a dropped mesh already: fetching
+            // it again at every pull would never end once its meshes outgrow the cache.
+            let cache = Arc::new(Cache::new());
+            cache.inner.lock().unwrap().entries.insert(10, Entry::Evicted);
+            cache.want(1, &[10], false, || Arc::new(Limited));
+            assert!(cache.inner.lock().unwrap().wanted.is_empty());
+            assert_eq!(cache.pending_of([10u64].iter()), 0, "delivered once: not loading");
+            cache.close();
+            let cache = Arc::new(Cache::new());
+            cache.inner.lock().unwrap().entries.insert(10, Entry::Evicted);
+            cache.inner.lock().unwrap().threads = THREADS; // no fetch thread here
+            cache.want(2, &[10], true, || Arc::new(Limited));
+            assert_eq!(cache.inner.lock().unwrap().wanted.get(&2), Some(&vec![10]), "a pushing view not sent it yet needs it");
+        }
+
+        #[test]
+        fn roblox_answering_429_pauses_new_batches() {
+            let cache = Arc::new(Cache::new());
+            assert!(matches!(cache.request(77, || Arc::new(Limited)), Answer::Pending(_)));
+            let start = Instant::now();
+            loop {
+                {
+                    let inner = cache.inner.lock().unwrap();
+                    if inner.fetches > 0 {
+                        assert!(inner.tokens < -10.0, "{}", inner.tokens);
+                        assert!(matches!(inner.entries.get(&77), Some(Entry::Retry { .. })), "429 is tried again");
+                        break;
+                    }
+                }
+                assert!(start.elapsed() < Duration::from_secs(10), "never fetched");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            cache.close();
+        }
     }
 }
 
@@ -1322,7 +1389,7 @@ mod tests {
     fn wanted_meshes_are_fetched_before_any_page_asks_and_a_teleport_keeps_them() {
         let cache = Arc::new(Cache::new());
         // A view names 10 and 11 (nearest first): fetched without a request.
-        cache.want(1, &[10, 11], || Arc::new(Fake));
+        cache.want(1, &[10, 11], true, || Arc::new(Fake));
         let start = Instant::now();
         while cache.pending_of([10u64, 11].iter()) > 0 {
             assert!(start.elapsed() < Duration::from_secs(10), "wanted meshes never came");

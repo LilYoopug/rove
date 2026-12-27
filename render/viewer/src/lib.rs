@@ -721,9 +721,11 @@ pub fn mesh_container(bytes: &[u8]) -> Result<Vec<(u64, &[u8])>, format::Error> 
         }
         let id = u64::from_le_bytes(rest[..8].try_into().unwrap());
         let len = u32::from_le_bytes(rest[8..12].try_into().unwrap()) as usize;
-        let blob = rest.get(12..12 + len).ok_or(format::Error::Truncated)?;
+        // 12 + len can pass usize::MAX on wasm32 (a damaged length).
+        let end = len.checked_add(12).ok_or(format::Error::Truncated)?;
+        let blob = rest.get(12..end).ok_or(format::Error::Truncated)?;
         out.push((id, blob));
-        rest = &rest[12 + len..];
+        rest = &rest[end..];
     }
     Ok(out)
 }
