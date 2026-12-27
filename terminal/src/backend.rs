@@ -745,9 +745,9 @@ fn challenge_report(http_status: u16, kind: Option<&str>, end: join_coordinator:
     let message = match end {
         NotAsked => format!("Roblox requires {what} (HTTP {http_status}); complete it in Roblox before retrying"),
         Unsupported => format!("Roblox requires {what} that only Roblox's own app can show; complete it in Roblox before retrying"),
-        Cancelled => "The Roblox check was closed before it was completed, so the join stopped".to_owned(),
-        TimedOut => "Nobody completed the Roblox check within 10 minutes, so the join stopped".to_owned(),
-        Failed => "Roblox didn't accept the check, so the join stopped; try again".to_owned(),
+        Cancelled => "The Roblox account check was closed before it was completed, so the join stopped".to_owned(),
+        TimedOut => "Nobody completed the Roblox account check within 10 minutes, so the join stopped".to_owned(),
+        Failed => "Roblox didn't accept the account check, so the join stopped; try again".to_owned(),
     };
     let mut report = before_connection("account_challenge", message, false);
     report["challenge_end"] = json!(end.as_str());
@@ -1576,6 +1576,8 @@ mod tests {
             assert_eq!(report["stage"], "account_challenge");
             assert_eq!(report["connect_retryable"], false);
             assert_eq!(report["challenge_end"], end.as_str());
+            // Travel and other automations stop on "account check" instead of joining again.
+            assert!(report["error"].as_str().unwrap().contains("account check"), "{report}");
             assert!(!report.to_string().contains("aa-secret-id") && !report.to_string().contains("hybrid"));
         }
         assert!(challenge_report(403, None, ChallengeEnd::NotAsked)["error"].as_str().unwrap().contains("HTTP 403"));
