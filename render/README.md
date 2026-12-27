@@ -18,8 +18,7 @@ render/
 The worker sends what changed since the cursor the viewer acknowledged (`scene.pull`), as records: parts entering,
 moving, changing and leaving the view, characters, Lighting, Sky, Atmosphere, the client's camera and the culling
 focus. `SceneView` (viewer/src/lib.rs) applies them to a `format::Scene`, keeps a pose history for moving parts
-(`interp.rs`: drawn about one pull interval behind the newest pose and blended, so 10 pulls a second look smooth;
-teleports snap), moves the camera (`camera.rs`: Follow, Orbit, Fly, Game; Follow comes in front of a wall between it
+(`interp.rs`: drawn a little behind the newest pose and blended; teleports snap), moves the camera (`camera.rs`: Follow, Orbit, Fly, Game; Follow comes in front of a wall between it
 and the character, as Roblox's camera does) and builds the frame's draw list on the
 CPU: opaque parts in instanced batches by mesh, transparent parts sorted far to near.
 
@@ -46,6 +45,29 @@ accessory mesh draws nothing and a missing head mesh draws the classic round hea
 Everything stays inside WebGL2's limits: per-instance vertex attributes (no storage buffers), one 400-byte uniform
 buffer, no compute, index buffers used only for indices. `cargo test` checks every shader with naga and
 translates it to GLSL ES 3.00, the language WebGL2 runs.
+
+## Smooth motion, prediction and limbs
+
+- **Timing** (`interp.rs`). A subscription that lists `caps: ["clock", "char_state"]` gets a `Clock` record first
+  in every frame: when the worker read the world, on its own clock. The viewer moves it onto the page's clock by
+  the smallest `arrival - server` seen (relaxed 1 ms a second) and keeps each pose at that time, so motion is
+  timed by the worker's reads, not by when answers arrived. It draws behind the newest stamp by the 90th
+  percentile of how old the newest stamp was when each frame arrived, plus 8 ms, eased (motion plays at most
+  ~10 % slower or faster while the delay changes). A frame without a clock is stamped when it arrived and drawn
+  about 1.25 pull intervals behind, as before. A part the newest frame still moved goes on at its speed for at most
+  50 ms past its last pose (a late frame), then holds.
+- **Limbs** (`lib.rs` `rebuild_rig`, `interp::arc_blend`). Each character part is kept relative to the body part
+  it hangs from (R15 and R6 names; accessories and tools the nearest body part) and blended on the arc of the
+  joint between them, so a swinging leg keeps its length between samples, and every part follows its root
+  wherever the root is drawn.
+- **Prediction** (`predict.rs`). While the page drives (`set_predict(true)`, `set_move(wx, wz, magnitude,
+  jump)`), the local character's root walks at once at the Humanoid's WalkSpeed, jumps with JumpPower (or
+  JumpHeight) under Gravity (the worker's `CharState` record, else Roblox's defaults), stands on the view's parts
+  and stops at walls, and faces where it walks. Each streamed root pose is compared with the prediction at the
+  lag that best explains the samples (0-600 ms, learnt from starts and stops); the error moves the prediction
+  and is drawn out over ~150 ms, and over 6 studs it snaps. It stands down while the character is anchored,
+  seated, platform-standing, dead or in a state it doesn't model, and for 3 s when corrections keep pulling it one
+  way (over 4 studs in a second). The Game camera goes with the predicted root.
 
 ## Build and test
 
@@ -87,7 +109,11 @@ while `more`, else every 100 ms; `scene_asset` for meshes, at most 4 at a time; 
 The JavaScript API is section 2 of the wave C UI contract (`Viewer.create(canvas, {quality})`, `apply_frame`,
 `missing_meshes`, `add_mesh`, `mesh_failed`, `set_camera`, `pointer`, `key`, `resize`, `frame`, `pick`,
 `select`, `focus_point`, `labels`, `stats`, `destroy`). Extras: `apply_frame_at(bytes, t_ms)`, `set_quality`,
-`camera()`, `pick_point(x, y)` (`{id, position: [x, y, z]}`: the nearest solid part under a canvas point,
+`camera()`, builder A's world API (`set_predict(on)`, `set_move(wx, wz, magnitude, jump)`, `local_root()`
+`{pos, vel, yaw, grounded, state, predicted, lag_ms, error, snaps}`, `stream_camera(latest?)`,
+`set_camera("external")` + `set_camera_pose(px, py, pz, qx, qy, qz, qw, fov)` drawn as given, `raycast(ox, oy, oz,
+dx, dy, dz, max)` (-1: no hit), `project(x, y, z)` `[x, y, visible]`, `timing()` `{delay_ms, target_delay_ms,
+interval_ms, clocked, offset_ms, stale_p50, stale_p90, ...}`), `pick_point(x, y)` (`{id, position: [x, y, z]}`: the nearest solid part under a canvas point,
 characters and see-through parts let through, and where the ray meets it, for the app's click-to-walk), and the
 module functions `version()` and `synthetic(name, parts)`. Copy `pkg/rove_render.js`,
 `pkg/rove_render_bg.wasm` and `pkg/snippets/` together. A page with a Content-Security-Policy needs

@@ -16,6 +16,9 @@ pub enum CameraMode {
     Orbit,
     Fly,
     Game,
+    /// Drawn where the page puts it every frame (`set_pose`), as given: the page's own
+    /// Roblox camera while driving.
+    External,
 }
 
 impl CameraMode {
@@ -25,6 +28,7 @@ impl CameraMode {
             "orbit" => CameraMode::Orbit,
             "fly" => CameraMode::Fly,
             "game" => CameraMode::Game,
+            "external" => CameraMode::External,
             _ => return None,
         })
     }
@@ -35,6 +39,7 @@ impl CameraMode {
             CameraMode::Orbit => "orbit",
             CameraMode::Fly => "fly",
             CameraMode::Game => "game",
+            CameraMode::External => "external",
         }
     }
 }
@@ -155,6 +160,8 @@ pub struct Camera {
     drag: Option<u32>,
     last_input: f64,
     fresh: bool,
+    /// The page's pose for External: position, rotation, vertical fov (degrees).
+    external: Option<(Vec3, Quat, f32)>,
 }
 
 impl Default for Camera {
@@ -177,6 +184,7 @@ impl Default for Camera {
             drag: None,
             last_input: f64::NEG_INFINITY,
             fresh: true,
+            external: None,
         }
     }
 }
@@ -195,7 +203,7 @@ impl Camera {
         if mode == self.mode {
             return;
         }
-        if self.mode == CameraMode::Game {
+        if matches!(self.mode, CameraMode::Game | CameraMode::External) {
             // Leave the client's camera where it was looking.
             self.yaw = yaw_of_look(self.look);
             self.pitch = self.look.y.clamp(-1.0, 1.0).asin();
@@ -207,12 +215,39 @@ impl Camera {
         self.mode = mode;
     }
 
+    /// The External camera's pose for the next frames (drawn as given, no easing).
+    pub fn set_pose(&mut self, position: Vec3, rotation: Quat, fov_deg: f32) {
+        if position.is_finite() && rotation.is_finite() && fov_deg.is_finite() {
+            self.external = Some((position, rotation.normalize(), fov_deg.clamp(1.0, 120.0)));
+        }
+    }
+
     /// Moves the camera for a frame `dt` seconds long at `now` (ms).
     pub fn update(&mut self, dt: f32, now: f64, subject: &Subject) {
         let dt = dt.clamp(0.0, 0.25);
         let fresh = std::mem::take(&mut self.fresh);
-        let mode = if self.mode == CameraMode::Game && subject.game.is_none() { CameraMode::Follow } else { self.mode };
+        let mode = match self.mode {
+            CameraMode::Game if subject.game.is_none() => CameraMode::Follow,
+            // No pose from the page yet: the client's camera, else Follow.
+            CameraMode::External if self.external.is_none() => {
+                if subject.game.is_some() {
+                    CameraMode::Game
+                } else {
+                    CameraMode::Follow
+                }
+            }
+            m => m,
+        };
         match mode {
+            CameraMode::External => {
+                let (position, rotation, fov) = self.external.unwrap_or((self.eye, Quat::IDENTITY, 70.0));
+                self.eye = position;
+                self.look = rotation * Vec3::NEG_Z;
+                self.up = rotation * Vec3::Y;
+                self.fov_y = fov.to_radians();
+                self.target = self.eye + self.look * self.distance;
+                return;
+            }
             CameraMode::Follow | CameraMode::Orbit => {
                 let goal = match mode {
                     CameraMode::Orbit => self.orbit_centre.or(subject.target),
@@ -278,7 +313,7 @@ impl Camera {
             PointerKind::Move => {
                 let Some(buttons) = self.drag else { return };
                 let buttons = if p.buttons != 0 { p.buttons } else { buttons };
-                if self.mode == CameraMode::Game {
+                if matches!(self.mode, CameraMode::Game | CameraMode::External) {
                     return;
                 }
                 self.last_input = now;
@@ -336,7 +371,7 @@ impl Camera {
     pub fn focus_point(&self) -> Vec3 {
         match self.mode {
             CameraMode::Follow | CameraMode::Orbit => self.target,
-            CameraMode::Fly | CameraMode::Game => self.eye + self.look * 20.0,
+            CameraMode::Fly | CameraMode::Game | CameraMode::External => self.eye + self.look * 20.0,
         }
     }
 
