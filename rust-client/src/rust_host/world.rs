@@ -12104,13 +12104,24 @@ impl InstanceHandle {
         {
             return Err(mlua::Error::RuntimeError(message));
         }
-        set_property(
+        // An Immediate place runs DescendantRemoving's handlers before the
+        // parent changes, where a real client fires it.
+        let write = if super::immediate_signals::may_run_inline(lua, &ctx) {
+            super::hierarchy_events::before_parent_write(lua, &ctx, &self.id, parent_id.as_deref())?
+        } else {
+            None
+        };
+        let result = set_property(
             lua,
             &ctx,
             &self.id,
             "Parent",
             parent_id.map(|id| json!({"$ref":id})).unwrap_or(Json::Null),
-        )
+        );
+        if let Some(write) = write {
+            super::hierarchy_events::after_parent_write(write);
+        }
+        result
     }
 }
 impl UserData for InstanceHandle {

@@ -749,6 +749,12 @@ pub(super) fn local_parent(
     if old == new {
         return Ok(());
     }
+    // This very move's DescendantRemoving went before the write.
+    let removing = !FIRED_REMOVING.with(|fired| {
+        let mut fired = fired.borrow_mut();
+        let at = fired.iter().rposition(|(_, moved, from, to)| moved == id && *from == old && *to == new);
+        at.map(|at| fired.remove(at)).is_some()
+    });
     let observed = signals::listeners(lua, ctx);
     let change = {
         let world = ctx.borrow();
@@ -757,9 +763,83 @@ pub(super) fn local_parent(
         graph.move_node(&observed, id, new, false)?
     };
     if let Some(change) = change {
-        change.publish(lua, ctx)?;
+        change.publish_from(lua, ctx, removing)?;
     }
     Ok(())
+}
+
+thread_local! {
+    /// Script Parent writes whose DescendantRemoving `before_parent_write`
+    /// fired: (write, instance, old parent, new parent), innermost last. A
+    /// handler that ran there may write another Parent before this one is made.
+    static FIRED_REMOVING: std::cell::RefCell<Vec<(u64, String, Option<String>, Option<String>)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    static NEXT_WRITE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Before a script's `Parent` write that may run handlers inline
+/// (`immediate_signals::may_run_inline`): DescendantRemoving on every
+/// ancestor the instance leaves, for it and each of its descendants, with
+/// their handlers run at each, while all of them are still where they were
+/// (real 0.751 client, probe dw O03 and O04: a DescendantRemoving waiter
+/// finds X still under K, and one that waits again gets X, C, G and B in
+/// turn). The write's other events follow it (`local_parent`, which leaves
+/// DescendantRemoving out then). Returns the write to hand to
+/// `after_parent_write` once it is made, when it fired them.
+pub(super) fn before_parent_write(lua: &Lua, ctx: &WorldRef, id: &str, new: Option<&str>) -> mlua::Result<Option<u64>> {
+    let (old, removed_from) = {
+        let world = ctx.borrow();
+        let old = world.nodes.parent(id).flatten();
+        if old.as_deref() == new || !world.nodes.is_live(id) {
+            return Ok(None);
+        }
+        let chain = |start: Option<&str>| {
+            let mut chain: Vec<String> = Vec::new();
+            let mut cursor = start.map(str::to_owned);
+            while let Some(current) = cursor {
+                if !world.nodes.contains_key(&current) || chain.contains(&current) {
+                    break;
+                }
+                cursor = world.nodes.parent(&current).flatten();
+                chain.push(current);
+            }
+            chain
+        };
+        let new_chain = chain(new);
+        // A move under itself fails in the write.
+        if new_chain.iter().any(|ancestor| ancestor == id) {
+            return Ok(None);
+        }
+        let removed_from: Vec<String> =
+            chain(old.as_deref()).into_iter().filter(|ancestor| !new_chain.contains(ancestor)).collect();
+        (old, removed_from)
+    };
+    let write = NEXT_WRITE.with(|next| {
+        next.set(next.get().wrapping_add(1));
+        next.get()
+    });
+    FIRED_REMOVING.with(|fired| fired.borrow_mut().push((write, id.to_owned(), old, new.map(str::to_owned))));
+    let mut removing = false;
+    for ancestor in &removed_from {
+        removing |= signals::has_receivers(lua, ctx, ancestor, "DescendantRemoving")?;
+    }
+    if removing {
+        let descendants = subtree_of(&ctx.borrow(), id, false);
+        for descendant in &descendants {
+            for ancestor in &removed_from {
+                if fired(lua, ctx, ancestor, "DescendantRemoving", &[Some(descendant)])? {
+                    super::immediate_signals::safe_point(lua);
+                }
+            }
+        }
+    }
+    Ok(Some(write))
+}
+
+/// The script's Parent write `write` is over: what `before_parent_write`
+/// noted for it goes, if no move used it.
+pub(super) fn after_parent_write(write: u64) {
+    FIRED_REMOVING.with(|fired| fired.borrow_mut().retain(|(noted, ..)| *noted != write));
 }
 
 #[cfg(test)]
