@@ -524,16 +524,17 @@ fn debris_runs_subtree_events_and_releases_pending_scripts() {
         for _,item in ipairs({root,child,leaf}) do item.Destroying:Connect(function() destroying+=1 end) end
         connection=leaf.Changed:Connect(function() end)
         game.DescendantRemoving:Connect(function(item) table.insert(removed,item.Name) end)
-        -- Real 0.751 client (24 Dec 2026): Destroy does not wake a waiting Invoke.
+        -- Real 0.751 client (24 Dec 2026): Destroy does not wake a waiting Invoke,
+        -- nor a WaitForChild on the destroyed instance (probe dwn F01).
         task.spawn(function() pcall(function() child:Invoke() end); invoke_done=true end)
-        task.spawn(function() child_done=root:WaitForChild('never')==nil end)
+        task.spawn(function() root:WaitForChild('never'); child_done=true end)
         game:GetService('Debris'):AddItem(root,0)
     "#).exec().unwrap();
     assert!(scheduler::step(&lua,&sched,Instant::now(),Duration::from_millis(100)).errors.is_empty());
     services::tick(&lua,&world).unwrap();
     let report=scheduler::step(&lua,&sched,Instant::now(),Duration::from_millis(100));
     assert!(report.errors.is_empty(),"{:?}",report.errors);
-    lua.load("assert(destroying==3 and table.concat(removed,',')=='temporary,callback,leaf'); assert(not invoke_done and child_done and not connection.Connected); assert(root.Parent==nil and child.Parent==nil and leaf.Parent==nil); root:Destroy()")
+    lua.load("assert(destroying==3 and table.concat(removed,',')=='temporary,callback,leaf'); assert(not invoke_done and not child_done and not connection.Connected); assert(root.Parent==nil and child.Parent==nil and leaf.Parent==nil); root:Destroy()")
         .exec().unwrap();
     let world=world.borrow();
     let destroys=world.effects["mutations"].as_array().unwrap().iter().filter(|row|row["kind"]=="destroy").collect::<Vec<_>>();

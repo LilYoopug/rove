@@ -5528,15 +5528,9 @@ fn begin_instance_wait(
     if timeout == Some(0.0) {
         return Ok((true, Value::Nil));
     }
-    // Roblox: WaitForChild on a destroyed instance with no timeOut suspends
-    // the caller for good (no child can arrive). With a timeOut it answers
-    // nil (checked, parented or not before Destroy).
-    if child_name.is_some() && timeout.is_none() && !world.borrow().nodes.is_live(id) {
-        if unsafe { mlua::ffi::lua_isyieldable(lua.state()) } == 0 {
-            return Err(mlua::Error::RuntimeError("thread is not yieldable".into()));
-        }
-        return Ok((false, Value::Nil));
-    }
+    // A destroyed instance is waited on like any other (real 0.751 client,
+    // probe dwn F01-F03): a child named so that a script parents into it
+    // later ends the wait, and a timeOut runs its whole course.
     let waiters = lua
         .app_data_ref::<InstanceHandleWaiters>()
         .ok_or_else(|| {
@@ -5725,28 +5719,25 @@ pub(super) fn resolve_instance_handle_waiters(lua: &Lua, ctx: &WorldRef) -> mlua
                 continue;
             }
             // A waiter the last scan found nothing for, under an id no header
-            // change touched since, still finds nothing and has a live parent.
+            // change touched since, still finds nothing. A destroyed parent
+            // ends no wait (see `begin_instance_wait`).
             let unchanged = waiter.checked
                 && changes.as_ref().is_some_and(|touched| !touched.contains(waiter.id.as_str()));
-            let (target, destroyed_parent) = if unchanged {
-                (None, false)
+            let target = if unchanged {
+                None
             } else {
                 #[cfg(test)]
                 WAITER_LOOKUPS.with(|count| count.set(count.get() + 1));
-                (
-                    wait_target(ctx, &waiter.id, waiter.child_name.as_deref()),
-                    waiter.child_name.is_some() && !ctx.borrow().nodes.is_live(&waiter.id),
-                )
+                wait_target(ctx, &waiter.id, waiter.child_name.as_deref())
             };
             // Every test that parks a wait checks the skip against a fresh
             // lookup (not counted in WAITER_LOOKUPS).
             #[cfg(test)]
             if unchanged {
                 let fresh = wait_target(ctx, &waiter.id, waiter.child_name.as_deref());
-                let gone = waiter.child_name.is_some() && !ctx.borrow().nodes.is_live(&waiter.id);
                 assert!(
-                    fresh.is_none() && !gone,
-                    "a skipped wait on {:?} for {:?} would resume ({fresh:?}, parent gone: {gone})",
+                    fresh.is_none(),
+                    "a skipped wait on {:?} for {:?} would resume ({fresh:?})",
                     waiter.id,
                     waiter.child_name
                 );
@@ -5757,7 +5748,6 @@ pub(super) fn resolve_instance_handle_waiters(lua: &Lua, ctx: &WorldRef) -> mlua
                 .is_some_and(|seconds| waited.as_secs_f64() >= seconds);
             if target.is_some()
                 || waiter.id.is_empty()
-                || destroyed_parent
                 || expired
                 || !super::scheduler::is_waiting(lua, &waiter.thread)
             {
