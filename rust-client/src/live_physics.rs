@@ -3104,32 +3104,80 @@ struct MemoEntry {
 }
 
 // Repeated platforms and moving assemblies share a local-space tessellation.
-// A small move-to-front list avoids a hash table and keeps repeated hits
-// constant time. Charge every variant against the same per-scene budget.
+// A template is a pure function of the hull data and the part's half size
+// (`MeshTemplate::build_into` places every piece with `LocalPiece::placed`
+// on both paths), so a hit yields the very colliders a fresh build would.
+// Busy places (Brookhaven, Jailbreak) hold hundreds of distinct mesh and
+// size pairs: keep a few hundred, least recently used out first, under one
+// piece budget (about 4 MiB), so rebuilds stop re-tessellating every hull.
 #[derive(Default)]
-struct MeshTemplates(Vec<MeshTemplate>);
+struct MeshTemplates {
+    entries: HashMap<MeshTemplateKey, MeshTemplate, foldhash::fast::RandomState>,
+    pieces: usize,
+    tick: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct MeshTemplateKey {
+    source: usize,
+    half: [u64; 3],
+}
+
+impl MeshTemplateKey {
+    // Equal as f64 (`==`) means equal key: -0 and 0 share one. A NaN size
+    // never matched before and is not cached now.
+    fn new(source: *const crate::physical_config::Hulls, half: [f64; 3]) -> Option<Self> {
+        if half.iter().any(|h| h.is_nan()) { return None; }
+        Some(Self { source: source as usize, half: half.map(|h| (h + 0.0).to_bits()) })
+    }
+}
 
 impl MeshTemplates {
-    const MAX_ENTRIES: usize = 16;
-    const MAX_PIECES: usize = (65536 - Self::MAX_ENTRIES * std::mem::size_of::<MeshTemplate>())
+    const MAX_ENTRIES: usize = 512;
+    /// Pieces one template may stage (the old whole-cache budget, 64 KiB).
+    const MAX_PIECES: usize = (65536 - 16 * std::mem::size_of::<MeshTemplate>())
         / std::mem::size_of::<LocalPiece>();
+    /// Pieces all templates together may hold.
+    const BUDGET_PIECES: usize = (4 << 20) / std::mem::size_of::<LocalPiece>();
 
     fn get(&mut self, source: &Arc<crate::physical_config::Hulls>, half: [f64;3]) -> Option<&MeshTemplate> {
-        let index = self.0.iter().position(|t|
-            t.source.as_ptr() == Arc::as_ptr(source) && t.half == half)?;
-        if index != 0 { self.0[..=index].rotate_right(1); }
-        self.0.first()
+        let key = MeshTemplateKey::new(Arc::as_ptr(source), half)?;
+        self.tick += 1;
+        let tick = self.tick;
+        let template = self.entries.get_mut(&key)?;
+        // The `Weak` keeps the allocation, so the address cannot name another
+        // hull set while the entry lives.
+        template.used = tick;
+        Some(template)
     }
 
     fn insert(&mut self, template: MeshTemplate) {
-        self.0.retain(|t| t.source.strong_count() != 0);
-        let mut count = template.pieces.len();
-        let keep = self.0.iter().take(Self::MAX_ENTRIES-1).take_while(|t| {
-            count += t.pieces.len();
-            count <= Self::MAX_PIECES
-        }).count();
-        self.0.truncate(keep);
-        self.0.insert(0,template);
+        let Some(key) = MeshTemplateKey::new(template.source.as_ptr(), template.half) else { return };
+        if let Some(old) = self.entries.remove(&key) { self.pieces -= old.pieces.len(); }
+        let before = self.entries.len();
+        let mut freed = 0;
+        self.entries.retain(|_, t| if t.source.strong_count() != 0 { true } else { freed += t.pieces.len(); false });
+        if self.entries.len() != before { self.pieces -= freed; }
+        while !self.entries.is_empty() && (self.entries.len() >= Self::MAX_ENTRIES
+            || self.pieces + template.pieces.len() > Self::BUDGET_PIECES)
+        {
+            let coldest = self.entries.iter().min_by_key(|(_, t)| t.used).map(|(k, _)| *k);
+            let Some(coldest) = coldest else { break };
+            if let Some(old) = self.entries.remove(&coldest) { self.pieces -= old.pieces.len(); }
+        }
+        self.tick += 1;
+        self.pieces += template.pieces.len();
+        self.entries.insert(key, MeshTemplate { used: self.tick, ..template });
+    }
+
+    #[cfg(test)]
+    fn clear(&mut self) { self.entries.clear(); self.pieces = 0; }
+    #[cfg(test)]
+    fn keep_one(&mut self) {
+        if let Some(hot) = self.entries.iter().max_by_key(|(_, t)| t.used).map(|(k, _)| *k) {
+            self.entries.retain(|k, _| *k == hot);
+            self.pieces = self.entries.values().map(|t| t.pieces.len()).sum();
+        }
     }
 }
 
@@ -3137,6 +3185,8 @@ struct MeshTemplate {
     source: std::sync::Weak<crate::physical_config::Hulls>,
     half: [f64;3],
     pieces: Box<[LocalPiece]>,
+    /// `MeshTemplates::tick` of the last lookup that hit it.
+    used: u64,
 }
 
 struct LocalPiece {
@@ -3182,7 +3232,7 @@ impl MeshTemplate {
         }
         surfaces[index] = first?;
         if surfaces.len()-start < LIMIT {
-            cache.insert(Self {source:Arc::downgrade(hulls),half,pieces:local.into_boxed_slice()});
+            cache.insert(Self {source:Arc::downgrade(hulls),half,pieces:local.into_boxed_slice(),used:0});
         }
         Some(())
     }
@@ -4043,9 +4093,9 @@ fn received_surfaces_near(
                 continue;
             }
             #[cfg(test)]
-            if memo.disable_template { memo.mesh_templates.0.clear(); }
+            if memo.disable_template { memo.mesh_templates.clear(); }
             #[cfg(test)]
-            if memo.single_template { memo.mesh_templates.0.truncate(1); }
+            if memo.single_template { memo.mesh_templates.keep_one(); }
             if let Some(template) = memo.mesh_templates.get(&hulls,parent.half) {
                 if start + template.pieces.len() - 1 > 65_536 { continue; }
                 surfaces[index as usize] = template.pieces[0].placed(&parent);
@@ -10448,26 +10498,36 @@ mod tests {
             let template = cache.get(source,parent.half).unwrap();
             assert_eq!(template.pieces.len(),surfaces.len());
             for (p,c) in template.pieces.iter().zip(surfaces) { assert_eq!(p.placed(&parent),c); }
-            assert!(cache.0.len()<=MeshTemplates::MAX_ENTRIES);
-            assert!(cache.0.iter().map(|t|t.pieces.len()).sum::<usize>()<=MeshTemplates::MAX_PIECES);
+            assert!(cache.entries.len()<=MeshTemplates::MAX_ENTRIES);
+            assert_eq!(cache.pieces,cache.entries.values().map(|t|t.pieces.len()).sum::<usize>());
+            assert!(cache.pieces<=MeshTemplates::BUDGET_PIECES);
         };
-        for i in 1..=32 {
+        let n = MeshTemplates::MAX_ENTRIES * 2;
+        for i in 1..=n {
             add(&mut cache,&hulls,i as f64);
             assert!(cache.get(&hulls,[1.,1.,2.]).is_some());
         }
+        // The hot shape stays; the oldest cold one went first.
         assert!(cache.get(&hulls,[2.,1.,2.]).is_none());
-        assert!(cache.get(&hulls,[32.,1.,2.]).is_some());
+        assert!(cache.get(&hulls,[n as f64,1.,2.]).is_some());
+        assert_eq!(cache.entries.len(),MeshTemplates::MAX_ENTRIES);
+        // -0 and 0 are one size, as `==` had it; NaN is never cached.
+        let parent = Collider::from_half(ShapeKind::Block,[0.;3],crate::physics_sender::IDENTITY,[-0.0,1.,2.],false);
+        let mut surfaces = vec![parent];
+        if MeshTemplate::build_into(&hulls,&parent,&mut surfaces,0,&mut cache).is_some() {
+            assert!(cache.get(&hulls,[0.0,1.,2.]).is_some());
+        }
+        assert!(cache.get(&hulls,[f64::NAN,1.,2.]).is_none());
         let mut many = (*hulls).clone();
         many.hulls = (0..12).flat_map(|_| hulls.hulls.iter().cloned()).collect();
         let many = Arc::new(many);
         add(&mut cache,&many,1.);
         assert_ne!(cache.get(&many,[1.,1.,2.]).unwrap().pieces.len(),
             cache.get(&hulls,[1.,1.,2.]).unwrap().pieces.len());
-        add(&mut cache,&many,2.);
-        assert!(cache.get(&many,[1.,1.,2.]).is_none());
         drop(many);
-        add(&mut cache,&hulls,33.);
-        assert!(cache.0.iter().all(|t| t.source.as_ptr()==Arc::as_ptr(&hulls)));
+        // An expired hull set leaves at the next insert and frees its pieces.
+        add(&mut cache,&hulls,(n+1) as f64);
+        assert!(cache.entries.values().all(|t| t.source.as_ptr()==Arc::as_ptr(&hulls)));
     }
 
     #[test]
@@ -10490,12 +10550,12 @@ mod tests {
         let mut large = vec![parent];
         MeshTemplate::build_into(&Arc::new(many),&parent,&mut large,0,&mut cache).unwrap();
         assert_eq!(large.len(),32*surfaces.len());
-        assert!(cache.0.is_empty());
+        assert!(cache.entries.is_empty());
         let mut full = vec![parent;65_535];
         assert!(MeshTemplate::build_into(&hulls,&parent,&mut full,0,&mut cache).is_none());
         assert_eq!(full.len(),65_535);
         assert_eq!(full[0],parent);
-        assert!(cache.0.is_empty());
+        assert!(cache.entries.is_empty());
     }
 
     #[test]
