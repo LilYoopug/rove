@@ -248,7 +248,7 @@ fn explicit_box(node:&ReadOnlyNode) -> bool {
 
 fn collision_hulls(node:&ReadOnlyNode)->Option<Arc<crate::physical_config::Hulls>> {
     let mode=node.property("CollisionFidelity").and_then(|v|crate::physical_config::fidelity(&v));
-    crate::physical_config::collision_hulls(&node.property("PhysicalConfigData")?,mode)
+    crate::physical_config::node_collision_hulls(node,mode)
 }
 
 fn mesh_class(class:&str)->bool {
@@ -569,7 +569,41 @@ impl ReceivedGroups {
         self.id(node)
     }
 }
-fn isa<'a>(mut class: &'a str, target: &str, parents: &'a HashMap<String, String>) -> bool {
+fn isa(class: &str, target: &str, parents: &HashMap<String, String>) -> bool {
+    class_isa(class, target, parents)
+}
+
+type FoldMap<K, V> = std::collections::HashMap<K, V, foldhash::fast::RandomState>;
+
+/// `isa_walk`, remembered per (target, class) for one class table: a scene
+/// build asks it several times for every instance, and each walk step was a
+/// SipHash lookup. The table is loaded once per session and never edited;
+/// a different table (address or size) starts a fresh memo.
+pub(crate) fn class_isa(class: &str, target: &str, parents: &HashMap<String, String>) -> bool {
+    thread_local! {
+        static MEMO: std::cell::RefCell<((usize, usize), FoldMap<Box<str>, FoldMap<Box<str>, bool>>)> =
+            std::cell::RefCell::new(((0, 0), FoldMap::default()));
+    }
+    MEMO.with(|memo| {
+        let Ok(mut memo) = memo.try_borrow_mut() else { return isa_walk(class, target, parents) };
+        let table = (parents as *const HashMap<String, String> as usize, parents.len());
+        if memo.0 != table {
+            memo.0 = table;
+            memo.1.clear();
+        }
+        if let Some(&known) = memo.1.get(target).and_then(|classes| classes.get(class)) {
+            return known;
+        }
+        let known = isa_walk(class, target, parents);
+        if memo.1.len() > 256 { memo.1.clear(); }
+        let classes = memo.1.entry(target.into()).or_default();
+        if classes.len() > 4096 { classes.clear(); }
+        classes.insert(class.into(), known);
+        known
+    })
+}
+
+fn isa_walk<'a>(mut class: &'a str, target: &str, parents: &'a HashMap<String, String>) -> bool {
     for _ in 0..128 {
         if class == target {
             return true;
@@ -1331,6 +1365,21 @@ impl Scene {
             .is_some_and(|n| n.has_property("AssemblyCenterOfMass")));
         *next.support_centers.get_mut().unwrap() = std::mem::take(centers);
         *self = next;
+    }
+
+    /// What `rebuild` would change in a scene whose membership, shapes and
+    /// rules still stand (only instances `Scene::build` never reads were
+    /// created since): every item's pose read afresh, the per-step state reset
+    /// to a new scene's, and support centres pruned the same way.
+    pub fn reread_build_inputs(&mut self, view: &WorldView) {
+        for item in self.colliders.iter_mut().chain(self.listeners.iter_mut()) {
+            item.bounds = bounds(view, &item.id);
+        }
+        self.unresolved = HashMap::new();
+        self.disjoint_flight = false;
+        let centers = self.support_centers.get_mut().unwrap();
+        centers.retain(|id, value| value.is_some() && view.read_only_node(id)
+            .is_some_and(|n| n.has_property("AssemblyCenterOfMass")));
     }
 
     fn support_center(&self, node: &ReadOnlyNode, pose: crate::character_contacts::Frame) -> Option<[f64;3]> {
