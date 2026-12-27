@@ -170,7 +170,16 @@ fn enum_name(lua: &Lua, value: &Value) -> Option<String> {
     encoded["$enum"]["name"].as_str().map(str::to_owned)
 }
 
-/// The local character as live input sees it.
+/// How many frames the root world has begun (RunService's frame count): live
+/// input holds a press until the game's frames have seen it.
+pub(crate) fn frame_count(ctx: &WorldRef) -> u64 {
+    ctx.borrow().frame_clock.number.get().max(0) as u64
+}
+
+/// The local character as live input sees it, with what can keep it from
+/// moving or jumping (for the page that drives it: a game that holds its
+/// character still until its own menu is closed, an anchored root, a place
+/// whose server moves the characters).
 fn character(lua: &Lua, ctx: &WorldRef) -> Json {
     let Some((character, humanoid)) = local_humanoid(ctx) else {
         return json!({"humanoid": false});
@@ -178,17 +187,45 @@ fn character(lua: &Lua, ctx: &WorldRef) -> Json {
     let root = root_part(ctx, &character);
     let frame = root.as_deref().and_then(|r| part_frame(ctx, r));
     let number = |key: &str| world::get_property(ctx, &humanoid, key).ok().and_then(|v| v.as_f64());
+    let flag = |id: &str, key: &str| world::get_property(ctx, id, key).ok().and_then(|v| v.as_bool());
     let state = method(lua, ctx, "Humanoid", &humanoid, "GetState", Vec::new())
         .ok()
         .and_then(|values| values.into_iter().next())
         .and_then(|value| enum_name(lua, &value));
+    let workspace = ctx.borrow().services.get("Workspace").cloned();
+    // Workspace.AuthorityMode Server (0): the server simulates every
+    // character from the players' InputActions.
+    let server_authority = workspace.as_deref().and_then(|ws| world::get_property(ctx, ws, "AuthorityMode").ok()).is_some_and(|mode| {
+        mode.as_i64() == Some(0)
+            || mode.as_str() == Some("Server")
+            || mode["$enum"]["value"].as_i64() == Some(0)
+            || mode["$enum"]["name"].as_str() == Some("Server")
+    });
+    let fallen_height = workspace.as_deref().and_then(|ws| {
+        if flag(ws, "FallHeightEnabled") == Some(false) {
+            return None;
+        }
+        // Roblox's default when the server sent none.
+        match world::get_property(ctx, ws, "FallenPartsDestroyHeight") {
+            Ok(Json::Null) | Err(_) => Some(-500.),
+            Ok(height) => height.as_f64().or_else(|| height["$number"].as_f64()).filter(|h| h.is_finite()),
+        }
+    });
+    let use_jump_power = flag(&humanoid, "UseJumpPower").unwrap_or(true);
     json!({
         "humanoid": true,
         "pos": frame.map(|f| f.0),
         "yaw": frame.and_then(|f| yaw_of(&f.1)),
         "health": number("Health"),
         "jump_power": number("JumpPower"),
-        "sitting": world::get_property(ctx, &humanoid, "Sit").ok().and_then(|v| v.as_bool()).unwrap_or(false),
+        "jump_height": number("JumpHeight"),
+        "use_jump_power": use_jump_power,
+        "walk_speed": number("WalkSpeed"),
+        "sitting": flag(&humanoid, "Sit").unwrap_or(false),
+        "platform_stand": flag(&humanoid, "PlatformStand").unwrap_or(false),
+        "anchored": root.as_deref().and_then(|r| flag(r, "Anchored")).unwrap_or(false),
+        "server_authority": server_authority,
+        "fallen_height": fallen_height,
         "state": state,
     })
 }
