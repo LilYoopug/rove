@@ -28,11 +28,14 @@ use std::collections::VecDeque;
 pub const SNAP_STUDS: f32 = 6.0;
 /// The drawn correction fades with this time constant (ms).
 const BLEND_MS: f32 = 150.0;
-/// History kept (ms of predicted poses).
-const HISTORY_MS: f64 = 1200.0;
-/// Lag candidates (ms): 0, 20, ... 600.
+/// History kept (ms of predicted poses): the longest lag plus the longest gap between samples.
+const HISTORY_MS: f64 = 2400.0;
+/// Lag candidates (ms): 0, 20, ... 1500. A slow network and a slow client add up: 300 ms there
+/// and back and a client at 8 frames a second (its input gate holds two frames) put the stream
+/// 700-900 ms behind the keys; with candidates up to 600 the lag stuck at 600, every walk
+/// corrected by more than GIVE_UP_STUDS and prediction rested through the next press.
 const LAG_STEP: f64 = 20.0;
-const LAG_BINS: usize = 31;
+const LAG_BINS: usize = 76;
 /// Corrections that add up to more than this (studs) within `GIVE_UP_MS` (the stream keeps
 /// pulling the prediction one way: the game holds the character, or something carries it)
 /// stand prediction down for `REST_MS`.
@@ -136,6 +139,10 @@ pub struct Predictor {
     /// Recent corrections (stamp, error).
     corrections: VecDeque<(f64, Vec3)>,
     rest_until: f64,
+    /// The rest began after the keys were let go (the stream walked on longer than predicted):
+    /// the next press predicts again (a rest while a key is held means the game holds the
+    /// character, and lasts REST_MS).
+    rest_ends_on_press: bool,
     last_now: Option<f64>,
     /// The stream's newest root: stamp and pose.
     server: Option<(f64, Vec3, f32)>,
@@ -162,6 +169,7 @@ impl Default for Predictor {
             lag_samples: 0,
             corrections: VecDeque::new(),
             rest_until: f64::NEG_INFINITY,
+            rest_ends_on_press: false,
             last_now: None,
             server: None,
             last_error: 0.0,
@@ -190,6 +198,11 @@ impl Predictor {
         let len = (dx * dx + dz * dz).sqrt();
         let dir = if len > 1e-4 && len.is_finite() { [dx / len, dz / len] } else { [0.0, 0.0] };
         let magnitude = if dir == [0.0, 0.0] { 0.0 } else { magnitude.clamp(0.0, 1.0) };
+        let pressed = (magnitude > 0.0 && self.input.magnitude == 0.0) || (jump && !self.input.jump);
+        if pressed && self.rest_ends_on_press {
+            self.rest_until = f64::NEG_INFINITY;
+            self.rest_ends_on_press = false;
+        }
         self.input = Move { dir, magnitude, jump };
         self.input_at = now;
     }
@@ -308,6 +321,7 @@ impl Predictor {
         let span = self.corrections.front().map_or(0.0, |c| stamp - c.0);
         if sum.length() > GIVE_UP_STUDS && span >= GIVE_UP_MS * 0.6 {
             self.rest_until = stamp + REST_MS;
+            self.rest_ends_on_press = self.input.magnitude == 0.0 && !self.input.jump;
             self.corrections.clear();
             self.pos = None;
         }
@@ -541,6 +555,100 @@ mod tests {
         assert_eq!(p.snaps, 1);
         let r = p.step(3116.0, Some((start, 0.0)), &room).unwrap();
         assert!(r.position.distance(Vec3::new(500.0, 3.0, 500.0)) < 2.0, "{r:?}");
+    }
+
+    #[test]
+    fn a_stream_900_ms_behind_is_learnt_and_prediction_keeps_going() {
+        let mut p = Predictor::new();
+        p.enabled = true;
+        let start = Vec3::new(0.0, 3.0, 0.0);
+        p.server_sample(0.0, start, 0.0, &room);
+        // Walk 1.2 s, stand 1.3 s, back the other way, ...: the worker follows 900 ms later,
+        // three samples a second (a slow network and a slow client).
+        let walking = |t: f64| -> f32 {
+            let phase = t.rem_euclid(5000.0);
+            if phase < 1200.0 { -1.0 } else if (2500.0..3700.0).contains(&phase) { 1.0 } else { 0.0 }
+        };
+        let server_z = |t: f64| -> f32 {
+            // Integrate the walk 900 ms late, 16 studs a second.
+            let mut z = 0.0f32;
+            let mut u = 0.0f64;
+            while u < t - 900.0 {
+                z += walking(u) * 16.0 * 0.004;
+                u += 4.0;
+            }
+            z
+        };
+        let mut t = 0.0;
+        let mut next = 333.0;
+        let mut predicted_frames = 0;
+        let mut walking_frames = 0;
+        while t < 20000.0 {
+            let w = walking(t);
+            p.set_move(0.0, w, w.abs(), false, t);
+            if t >= next {
+                next += 333.0;
+                p.server_sample(t, start + Vec3::Z * server_z(t), 0.0, &room);
+            }
+            let r = p.step(t, Some((start, 0.0)), &room);
+            if t > 5000.0 && w != 0.0 {
+                walking_frames += 1;
+                if r.is_some_and(|r| r.predicted) {
+                    predicted_frames += 1;
+                }
+            }
+            t += 16.0;
+        }
+        assert!((p.lag() - 900.0).abs() <= 60.0, "lag {} errs {:?}", p.lag(), p.lag_err);
+        assert!(predicted_frames * 10 >= walking_frames * 9, "predicted {predicted_frames} of {walking_frames} walking frames");
+    }
+
+    #[test]
+    fn a_stream_that_walks_on_after_the_keys_rests_only_until_the_next_press() {
+        let mut p = Predictor::new();
+        p.enabled = true;
+        let start = Vec3::new(0.0, 3.0, 0.0);
+        p.server_sample(0.0, start, 0.0, &room);
+        p.set_move(0.0, -1.0, 1.0, false, 0.0);
+        let mut t = 0.0;
+        while t < 1000.0 {
+            p.step(t, Some((start, 0.0)), &room);
+            t += 16.0;
+        }
+        // Let go; the stream keeps walking for a second and a half (a backlog in the game),
+        // pulling the prediction back each sample: it gives up.
+        p.set_move(0.0, 0.0, 0.0, false, t);
+        let mut z = 0.0f32;
+        while t < 2600.0 {
+            z -= 16.0 * 0.1;
+            p.server_sample(t, start + Vec3::Z * z, 0.0, &room);
+            for _ in 0..6 {
+                p.step(t, Some((start + Vec3::Z * z, 0.0)), &room);
+                t += 16.0;
+            }
+        }
+        assert!(!p.active(t), "gave up");
+        // The next press predicts at once (the rest isn't for a game holding the character).
+        p.set_move(1.0, 0.0, 1.0, false, t);
+        let r = p.step(t + 16.0, Some((start + Vec3::Z * z, 0.0)), &room);
+        assert!(r.is_some_and(|r| r.predicted), "{r:?}");
+        // A rest that began with the key held lasts.
+        let mut q = Predictor::new();
+        q.enabled = true;
+        q.server_sample(0.0, start, 0.0, &room);
+        q.set_move(1.0, 0.0, 1.0, false, 0.0);
+        let mut t = 0.0;
+        while t < 2000.0 {
+            q.server_sample(t, start, 0.0, &room);
+            for _ in 0..6 {
+                q.step(t, Some((start, 0.0)), &room);
+                t += 16.0;
+            }
+        }
+        assert!(!q.active(t));
+        q.set_move(0.0, 0.0, 0.0, false, t);
+        q.set_move(1.0, 0.0, 1.0, false, t + 50.0);
+        assert!(!q.active(t + 66.0));
     }
 
     #[test]
