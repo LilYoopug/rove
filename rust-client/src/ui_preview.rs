@@ -194,7 +194,13 @@ impl UiPreview {
             Err(_) => return,
         };
         for request in batch {
-            let result = if ready {
+            let result = if ready && request.operation == UiOperation::Render && request.parts {
+                match self.render_frame(vm, &request.id, &request.payload) {
+                    Ok(None) => continue,
+                    Ok(Some(answer)) => Ok(answer),
+                    Err(error) => Err(error),
+                }
+            } else if ready {
                 self.run(vm, request.operation, request.payload, request.parts)
             } else {
                 Err(WAITING.into())
@@ -265,6 +271,59 @@ impl UiPreview {
                 .ok_or("Preview mesh is not ready".into()),
             _ => Err("Unsupported UI preview operation".into()),
         }
+    }
+
+    /// A render with parts, as `run` answers it, but a new frame is written
+    /// straight into the reply from the sample's cached JSON text. `Ok(None)`:
+    /// replied. `Ok(Some(answer))`: an unchanged sample, still to be sent.
+    fn render_frame(&self, vm: &mut Runtime, id: &Value, payload: &Value) -> Result<Option<Value>, String> {
+        if let Some(metrics) = payload.get("metrics") {
+            vm.observe_render_metrics(metrics)?;
+        }
+        let (sample, age_ms) = vm.render_sample()?;
+        let after = payload.get("after").and_then(Value::as_u64);
+        if self.observed_sample.swap(sample, Ordering::AcqRel) != sample {
+            if let Some(frame) = vm.render_projection() {
+                if let Some(assets) = &self.assets {
+                    assets.observe(frame).map_err(|e| e.to_string())?;
+                }
+                self.allow_images(frame.frame());
+            }
+        }
+        let screenshot_requests = vm.take_screenshot_requests()?;
+        if after == Some(sample) {
+            let mut result = json!({"ok":true,"unchanged":true,"sample":sample,"age_ms":age_ms,"shadowMetrics":true});
+            if !screenshot_requests.is_empty() {
+                result["screenshotRequests"] = Value::Array(screenshot_requests);
+            }
+            return Ok(Some(result));
+        }
+        // The bytes `reply_shared` writes for this answer: the same fields in
+        // the serialized `Value`'s (sorted) key order.
+        let frame = vm.render_text()?;
+        let mut bytes = Vec::with_capacity(frame.len() + 256);
+        let encoded = (|| -> serde_json::Result<()> {
+            bytes.extend_from_slice(br#"{"kind":"ui_reply","id":"#);
+            serde_json::to_writer(&mut bytes, id)?;
+            bytes.extend_from_slice(br#","ok":true,"data":{"age_ms":"#);
+            serde_json::to_writer(&mut bytes, &age_ms)?;
+            bytes.extend_from_slice(br#","frame":"#);
+            bytes.extend_from_slice(frame);
+            bytes.extend_from_slice(br#","ok":true,"sample":"#);
+            serde_json::to_writer(&mut bytes, &sample)?;
+            if !screenshot_requests.is_empty() {
+                bytes.extend_from_slice(br#","screenshotRequests":"#);
+                serde_json::to_writer(&mut bytes, &screenshot_requests)?;
+            }
+            bytes.extend_from_slice(br#","shadowMetrics":true}}"#);
+            Ok(())
+        })();
+        match encoded {
+            Ok(()) if bytes.len() <= MAX_REPLY_BYTES => (self.sink)(&bytes),
+            Ok(()) => return Err("UI preview reply exceeds 6 MiB".into()),
+            Err(_) => return Err("UI preview reply could not be encoded".into()),
+        }
+        Ok(None)
     }
 
     fn allow_images(&self, frame: &Value) {
@@ -597,6 +656,68 @@ mod tests {
         );
         assert_eq!(lines[6]["error"], "Invalid visual asset request");
         assert_eq!(ui.queued.load(Ordering::Acquire), 0);
+    }
+
+    /// A render with parts writes the cached frame text into the reply: the
+    /// same bytes as serializing the `run` answer (bar the age).
+    #[test]
+    fn render_reply_from_frame_text_matches_the_value_reply() {
+        let fixture = serde_json::from_str(include_str!(
+            "../../tools/fixtures/rust-rewrite/compact/snapshot.json"
+        ))
+        .unwrap();
+        let mut vm = Runtime::new(fixture, 32).unwrap();
+        let raw = Arc::new(StdMutex::new(Vec::<Vec<u8>>::new()));
+        let sink_raw = Arc::clone(&raw);
+        let ui = UiPreview::new(Box::new(move |bytes: &[u8]| sink_raw.lock().unwrap().push(bytes.to_vec())), None);
+        successful(&vm.call(json!({"op":"execute","timeout_ms":500,"source":r#"
+            for i = 1, 30 do
+                local p = Instance.new("Part")
+                p.Name = "p" .. i
+                p.Position = Vector3.new(i, 2, 0)
+                Instance.new("Decal", p).Texture = "rbxassetid://" .. i
+                p.Parent = workspace
+            end
+            local gui = Instance.new("ScreenGui")
+            local label = Instance.new("TextLabel", gui)
+            label.Text = "hello"
+            gui.Parent = game:GetService("CoreGui")
+        "#})).unwrap()).unwrap();
+        let age = regex_lite_age;
+        let mut after = None;
+        for n in [10, 11] {
+            let mut request = json!({"id":n});
+            let mut payload = json!({});
+            if let Some(after) = after {
+                request["after"] = json!(after);
+                payload["after"] = json!(after);
+            }
+            ui.submit("ui_render", request, true);
+            ui.poll(&mut vm, true);
+            let fast = String::from_utf8(raw.lock().unwrap().pop().unwrap()).unwrap();
+            let answer = ui.run(&mut vm, UiOperation::Render, payload, true).unwrap();
+            ui.reply_shared(json!(n), &answer);
+            let slow = String::from_utf8(raw.lock().unwrap().pop().unwrap()).unwrap();
+            assert!(fast.contains("\"parts\":[{"), "{fast}");
+            assert_eq!(age(&fast), age(&slow));
+            // The next request names this sample; a later edit makes a new one.
+            after = Some(answer["sample"].as_u64().unwrap());
+            successful(&vm.call(json!({"op":"execute","timeout_ms":500,"source":"workspace.p3.Color = Color3.new(1, 0, 0)"})).unwrap()).unwrap();
+            std::thread::sleep(Duration::from_millis(110));
+        }
+        // An unchanged sample answers the same way too.
+        let sample = vm.render_sample().unwrap().0;
+        ui.submit("ui_render", json!({"id":12,"after":sample}), true);
+        ui.poll(&mut vm, true);
+        let fast = String::from_utf8(raw.lock().unwrap().pop().unwrap()).unwrap();
+        assert!(fast.contains("\"unchanged\":true"), "{fast}");
+    }
+
+    /// The reply with its `age_ms` number blanked.
+    fn regex_lite_age(text: &str) -> String {
+        let at = text.find("\"age_ms\":").expect("age_ms") + "\"age_ms\":".len();
+        let end = at + text[at..].find(|c: char| !c.is_ascii_digit()).unwrap();
+        format!("{}#{}", &text[..at], &text[end..])
     }
 
     #[test]

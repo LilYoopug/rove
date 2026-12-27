@@ -21,6 +21,8 @@ mod tests;
 mod geometry_tests;
 #[path = "part_order.rs"]
 mod part_order;
+#[path = "part_projections.rs"]
+mod part_projections;
 pub(super) use part_order::PartOrder;
 #[path = "gui_momentum.rs"]
 pub(super) mod momentum;
@@ -7535,171 +7537,236 @@ fn project_parts(ctx: &WorldRef, frame: &mut Json) {
     };
     let owner = local_player(ctx).map(|id| prop(ctx, &id, "Character", Json::Null));
     let local = owner.as_ref().and_then(|v| v["$ref"].as_str());
-    let mut cache = w.preview_parts.borrow_mut();
-    let order = PartOrder::get(&mut cache, &w, workspace, local);
+    let mut preview = w.preview_parts.borrow_mut();
+    let PreviewParts { order: cache, rows } = &mut *preview;
+    let check = preview_cache_check();
+    rows.begin(&w, local);
+    let styled = w.styling.styles_any(&w);
+    let order = PartOrder::get(cache, &w, workspace, local);
     let mut bytes = 512usize;
     let mut parts = Vec::with_capacity(order.count.min(MAX_PARTS));
     for (id, own) in order.parts(&w) {
         if parts.len() == MAX_PARTS {
             break;
         }
-        let Some(position) = part_position(ctx, id) else {
+        let row = match rows.get(&w, id, own, styled) {
+            Some(row) if !check => row,
+            kept => {
+                let mut deps = Vec::new();
+                let row = project_part(ctx, &w, id, own, &mut deps);
+                if kept.is_some_and(|kept| kept != row) {
+                    PREVIEW_CACHE_MISMATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    eprintln!("[preview] kept part row differs from a fresh one: {id}");
+                }
+                rows.keep(&w, id, own, row.clone(), deps);
+                row
+            }
+        };
+        let Some(row) = row else {
             continue;
         };
-        let size = prop(ctx, id, "Size", Json::Null);
-        if size.get("$vector3").is_none() {
-            continue;
+        if let Some(focus) = &row.focus {
+            frame["focus"] = focus.clone();
         }
-        let name = header_name_string(ctx, id);
-        let cls = w.nodes.class_name(id).unwrap_or_default();
-        if own && name == "HumanoidRootPart" {
-            frame["focus"] = position.clone();
-        }
-        let mut part = Json::Object(serde_json::Map::with_capacity(15));
-        part["id"] = Json::String(id.into());
-        if own {
-            part["characterPart"] = Json::String(name.clone());
-        }
-        part["name"] = Json::String(name);
-        part["class"] = Json::String(cls.into());
-        part["position"] = position;
-        part["size"] = size;
-        part["color"] = prop_with(ctx, id, "Color", || json!({"$color3":[0.64,0.64,0.64]}));
-        part["transparency"] = prop(ctx, id, "Transparency", json!(0));
-        part["localTransparency"] = prop(ctx, id, "LocalTransparencyModifier", json!(0));
-        part["material"] = prop(ctx, id, "Material", json!(256));
-        part["reflectance"] = prop(ctx, id, "Reflectance", json!(0));
-        part["castShadow"] = prop(ctx, id, "CastShadow", Json::Bool(true));
-        part["shape"] = prop(ctx, id, "Shape", json!(1));
-        part["own"] = Json::Bool(own);
-        let cf = part_frame(ctx, id);
-        if !cf.is_null() {
-            part["frame"] = cf;
-        }
-        if cls == "MeshPart" {
-            let mut mesh = json!({"class":"MeshPart","id":prop(ctx,id,"MeshId",json!("")),"texture":prop(ctx,id,"TextureID",json!("")),"size":prop(ctx,id,"MeshSize",Json::Null)});
-            if mesh["id"].as_str().unwrap_or("").is_empty() {
-                mesh["id"] = prop(ctx, id, "MeshContent", json!(""));
-            }
-            if mesh["texture"].as_str().unwrap_or("").is_empty() {
-                mesh["texture"] = prop(ctx, id, "TextureContent", json!(""));
-            }
-            part["mesh"] = mesh;
-        }
-        if own {
-            if let Some(model) = parent(ctx, id) {
-                if world::children(ctx, &model)
-                    .iter()
-                    .any(|child| class(ctx, child) == "Humanoid")
-                {
-                    let mut clothing = json!({});
-                    for child in world::children(ctx, &model) {
-                        let class = class(ctx, &child);
-                        let (key, property) = match class.as_str() {
-                            "Shirt" => ("shirt", "ShirtTemplate"),
-                            "Pants" => ("pants", "PantsTemplate"),
-                            "ShirtGraphic" => ("graphic", "Graphic"),
-                            _ => continue,
-                        };
-                        let value = prop(ctx, &child, property, json!(""));
-                        if value.as_str().is_some_and(|v| !v.is_empty()) {
-                            clothing[key] = value;
-                        }
-                    }
-                    if clothing.as_object().is_some_and(|v| !v.is_empty()) {
-                        part["clothing"] = clothing;
-                    }
-                }
-            }
-        }
-        for child in world::children(ctx, id) {
-            let child_class = class(ctx, &child);
-            if child_class == "SurfaceAppearance" && cls == "MeshPart" {
-                let mut appearance = json!({"color":prop(ctx,&child,"Color",json!({"$color3":[1,1,1]})),"alphaMode":prop(ctx,&child,"AlphaMode",json!(0))});
-                if ctx.borrow().assets.active() {
-                    appearance["sourceId"] = json!(child);
-                }
-                if read_enum(ctx, &child, "ResampleMode", 0) == 1 {
-                    appearance["pixelated"] = json!(true);
-                }
-                for (out, key) in [
-                    ("colorMap", "ColorMap"),
-                    ("normalMap", "NormalMap"),
-                    ("roughnessMap", "RoughnessMap"),
-                    ("metalnessMap", "MetalnessMap"),
-                ] {
-                    let value = prop(ctx, &child, key, json!(""));
-                    let content = prop(ctx, &child, &format!("{key}Content"), json!(""));
-                    let selected = if value.as_str().is_some_and(|v| !v.is_empty()) {
-                        value
-                    } else {
-                        super::reflection::as_address(content)
-                    };
-                    if selected.as_str().is_some_and(|v| !v.is_empty()) {
-                        appearance[out] = selected;
-                    }
-                }
-                let emissive = prop(ctx, &child, "EmissiveMaskContent", Json::Null);
-                let mask = super::reflection::as_address(emissive.clone());
-                if mask.as_str().is_some_and(|v| !v.is_empty())
-                    || emissive["$content"]["source_type"] == 2
-                {
-                    appearance["emissiveMap"] = mask;
-                    appearance["emissiveStrength"] =
-                        prop(ctx, &child, "EmissiveStrength", json!(1));
-                    appearance["emissiveTint"] =
-                        prop(ctx, &child, "EmissiveTint", json!({"$color3":[1,1,1]}));
-                }
-                part["appearance"] = appearance;
-            }
-            if matches!(
-                child_class.as_str(),
-                "SpecialMesh" | "BlockMesh" | "CylinderMesh"
-            ) {
-                part["mesh"] = json!({"class":child_class,"type":prop(ctx,&child,"MeshType",json!(0)),"id":prop(ctx,&child,"MeshId",json!("")),"texture":prop(ctx,&child,"TextureId",json!("")),"scale":prop(ctx,&child,"Scale",json!({"$vector3":[1,1,1]})),"offset":prop(ctx,&child,"Offset",json!({"$vector3":[0,0,0]})),"vertexColor":prop(ctx,&child,"VertexColor",json!({"$vector3":[1,1,1]}))});
-            }
-            if matches!(child_class.as_str(), "Decal" | "Texture")
-                && part
-                    .get("decals")
-                    .and_then(Json::as_array)
-                    .is_none_or(|a| a.len() < 12)
-            {
-                if !part.get("decals").is_some() {
-                    part["decals"] = json!([])
-                }
-                let mut texture = prop(ctx, &child, "ColorMap", json!(""));
-                if texture.as_str().is_none_or(str::is_empty) {
-                    texture = prop(ctx, &child, "Texture", json!(""));
-                }
-                let mut decal = json!({
-                    "id": child, "class": child_class, "texture": texture,
-                    "face": prop(ctx, &child, "Face", json!(5)),
-                    "color": prop(ctx, &child, "Color3", json!({"$color3":[1,1,1]})),
-                    "transparency": prop(ctx, &child, "Transparency", json!(0)),
-                    "tileU": prop(ctx, &child, "StudsPerTileU", json!(2)),
-                    "tileV": prop(ctx, &child, "StudsPerTileV", json!(2)),
-                });
-                if read_enum(ctx, &child, "ResampleMode", 0) == 1 {
-                    decal["pixelated"] = json!(true);
-                }
-                part["decals"].as_array_mut().unwrap().push(decal);
-            }
-        }
-        if matches!(cls, "MeshPart" | "UnionOperation") {
+        if row.mesh_bound {
             increment(frame, "meshBounds")
         }
-        let Ok(size) = crate::render_projection::bounded_json_byte_len(&part, MAX_BYTES - bytes)
-        else {
+        let Some(size) = row.bytes.filter(|size| *size <= MAX_BYTES - bytes) else {
             break;
         };
         bytes += size;
-        parts.push(part);
+        parts.push(row.part);
     }
     frame["skippedParts"] = json!(order.count - parts.len());
     frame["parts"] = Json::Array(parts);
     if !order.cacheable() {
         *cache = None;
     }
+}
+
+/// Parts the preview lists, and their rows from earlier renders.
+#[derive(Default)]
+pub(in crate::rust_host) struct PreviewParts {
+    order: Option<Box<PartOrder>>,
+    rows: part_projections::PartProjections,
+}
+
+/// Kept rows found different from a fresh projection (`ROVE_PREVIEW_CACHE_CHECK=1`).
+pub(crate) static PREVIEW_CACHE_MISMATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// With `ROVE_PREVIEW_CACHE_CHECK=1`, every kept row is rebuilt and compared.
+fn preview_cache_check() -> bool {
+    #[cfg(test)]
+    if PREVIEW_CHECK_IN_TESTS.with(|on| on.get()) {
+        return true;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("ROVE_PREVIEW_CACHE_CHECK").is_some_and(|v| v == "1"))
+}
+#[cfg(test)]
+thread_local! {
+    pub(super) static PREVIEW_CHECK_IN_TESTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// One part's preview row. `deps`: every node read, for the row cache.
+fn project_part(
+    ctx: &WorldRef,
+    w: &world::World,
+    id: &str,
+    own: bool,
+    deps: &mut Vec<Box<str>>,
+) -> Option<part_projections::Row> {
+    let mut focus = None;
+    deps.push(id.into());
+    let Some(position) = part_position(ctx, id) else {
+        return None;
+    };
+    let size = prop(ctx, id, "Size", Json::Null);
+    if size.get("$vector3").is_none() {
+        return None;
+    }
+    let name = header_name_string(ctx, id);
+    let cls = w.nodes.class_name(id).unwrap_or_default();
+    if own && name == "HumanoidRootPart" {
+        focus = Some(position.clone());
+    }
+    let mut part = Json::Object(serde_json::Map::with_capacity(15));
+    part["id"] = Json::String(id.into());
+    if own {
+        part["characterPart"] = Json::String(name.clone());
+    }
+    part["name"] = Json::String(name);
+    part["class"] = Json::String(cls.into());
+    part["position"] = position;
+    part["size"] = size;
+    part["color"] = prop_with(ctx, id, "Color", || json!({"$color3":[0.64,0.64,0.64]}));
+    part["transparency"] = prop(ctx, id, "Transparency", json!(0));
+    part["localTransparency"] = prop(ctx, id, "LocalTransparencyModifier", json!(0));
+    part["material"] = prop(ctx, id, "Material", json!(256));
+    part["reflectance"] = prop(ctx, id, "Reflectance", json!(0));
+    part["castShadow"] = prop(ctx, id, "CastShadow", Json::Bool(true));
+    part["shape"] = prop(ctx, id, "Shape", json!(1));
+    part["own"] = Json::Bool(own);
+    let cf = part_frame(ctx, id);
+    if !cf.is_null() {
+        part["frame"] = cf;
+    }
+    if cls == "MeshPart" {
+        let mut mesh = json!({"class":"MeshPart","id":prop(ctx,id,"MeshId",json!("")),"texture":prop(ctx,id,"TextureID",json!("")),"size":prop(ctx,id,"MeshSize",Json::Null)});
+        if mesh["id"].as_str().unwrap_or("").is_empty() {
+            mesh["id"] = prop(ctx, id, "MeshContent", json!(""));
+        }
+        if mesh["texture"].as_str().unwrap_or("").is_empty() {
+            mesh["texture"] = prop(ctx, id, "TextureContent", json!(""));
+        }
+        part["mesh"] = mesh;
+    }
+    if own {
+        if let Some(model) = parent(ctx, id) {
+            let held = world::children(ctx, &model);
+            deps.push(model.as_str().into());
+            deps.extend(held.iter().map(|child| Box::<str>::from(child.as_str())));
+            if held
+                .iter()
+                .any(|child| class(ctx, child) == "Humanoid")
+            {
+                let mut clothing = json!({});
+                for child in held {
+                    let class = class(ctx, &child);
+                    let (key, property) = match class.as_str() {
+                        "Shirt" => ("shirt", "ShirtTemplate"),
+                        "Pants" => ("pants", "PantsTemplate"),
+                        "ShirtGraphic" => ("graphic", "Graphic"),
+                        _ => continue,
+                    };
+                    let value = prop(ctx, &child, property, json!(""));
+                    if value.as_str().is_some_and(|v| !v.is_empty()) {
+                        clothing[key] = value;
+                    }
+                }
+                if clothing.as_object().is_some_and(|v| !v.is_empty()) {
+                    part["clothing"] = clothing;
+                }
+            }
+        }
+    }
+    for child in world::children(ctx, id) {
+        deps.push(child.as_str().into());
+        let child_class = class(ctx, &child);
+        if child_class == "SurfaceAppearance" && cls == "MeshPart" {
+            let mut appearance = json!({"color":prop(ctx,&child,"Color",json!({"$color3":[1,1,1]})),"alphaMode":prop(ctx,&child,"AlphaMode",json!(0))});
+            if ctx.borrow().assets.active() {
+                appearance["sourceId"] = json!(child);
+            }
+            if read_enum(ctx, &child, "ResampleMode", 0) == 1 {
+                appearance["pixelated"] = json!(true);
+            }
+            for (out, key) in [
+                ("colorMap", "ColorMap"),
+                ("normalMap", "NormalMap"),
+                ("roughnessMap", "RoughnessMap"),
+                ("metalnessMap", "MetalnessMap"),
+            ] {
+                let value = prop(ctx, &child, key, json!(""));
+                let content = prop(ctx, &child, &format!("{key}Content"), json!(""));
+                let selected = if value.as_str().is_some_and(|v| !v.is_empty()) {
+                    value
+                } else {
+                    super::reflection::as_address(content)
+                };
+                if selected.as_str().is_some_and(|v| !v.is_empty()) {
+                    appearance[out] = selected;
+                }
+            }
+            let emissive = prop(ctx, &child, "EmissiveMaskContent", Json::Null);
+            let mask = super::reflection::as_address(emissive.clone());
+            if mask.as_str().is_some_and(|v| !v.is_empty())
+                || emissive["$content"]["source_type"] == 2
+            {
+                appearance["emissiveMap"] = mask;
+                appearance["emissiveStrength"] =
+                    prop(ctx, &child, "EmissiveStrength", json!(1));
+                appearance["emissiveTint"] =
+                    prop(ctx, &child, "EmissiveTint", json!({"$color3":[1,1,1]}));
+            }
+            part["appearance"] = appearance;
+        }
+        if matches!(
+            child_class.as_str(),
+            "SpecialMesh" | "BlockMesh" | "CylinderMesh"
+        ) {
+            part["mesh"] = json!({"class":child_class,"type":prop(ctx,&child,"MeshType",json!(0)),"id":prop(ctx,&child,"MeshId",json!("")),"texture":prop(ctx,&child,"TextureId",json!("")),"scale":prop(ctx,&child,"Scale",json!({"$vector3":[1,1,1]})),"offset":prop(ctx,&child,"Offset",json!({"$vector3":[0,0,0]})),"vertexColor":prop(ctx,&child,"VertexColor",json!({"$vector3":[1,1,1]}))});
+        }
+        if matches!(child_class.as_str(), "Decal" | "Texture")
+            && part
+                .get("decals")
+                .and_then(Json::as_array)
+                .is_none_or(|a| a.len() < 12)
+        {
+            if !part.get("decals").is_some() {
+                part["decals"] = json!([])
+            }
+            let mut texture = prop(ctx, &child, "ColorMap", json!(""));
+            if texture.as_str().is_none_or(str::is_empty) {
+                texture = prop(ctx, &child, "Texture", json!(""));
+            }
+            let mut decal = json!({
+                "id": child, "class": child_class, "texture": texture,
+                "face": prop(ctx, &child, "Face", json!(5)),
+                "color": prop(ctx, &child, "Color3", json!({"$color3":[1,1,1]})),
+                "transparency": prop(ctx, &child, "Transparency", json!(0)),
+                "tileU": prop(ctx, &child, "StudsPerTileU", json!(2)),
+                "tileV": prop(ctx, &child, "StudsPerTileV", json!(2)),
+            });
+            if read_enum(ctx, &child, "ResampleMode", 0) == 1 {
+                decal["pixelated"] = json!(true);
+            }
+            part["decals"].as_array_mut().unwrap().push(decal);
+        }
+    }
+    let mesh_bound = matches!(cls, "MeshPart" | "UnionOperation");
+    let bytes = crate::render_projection::bounded_json_byte_len(&part, MAX_BYTES).ok();
+    Some(part_projections::Row { part, bytes, focus, mesh_bound })
 }
 
 /// Create GUI/engine bindings that are backed by data in the current snapshot.

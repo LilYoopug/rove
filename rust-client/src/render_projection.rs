@@ -71,6 +71,21 @@ impl std::error::Error for RenderProjectionError {}
 /// The original `Value` is retained unchanged, including SurfaceAppearance
 /// color, alpha mode, and texture-map fields.
 pub fn project_frame(frame: Value) -> Result<RenderProjection, RenderProjectionError> {
+    project(frame, None).map(|(projection, _)| projection)
+}
+
+/// `project_frame`, also giving the frame's JSON text: the size check
+/// measures the text instead of counting a separate serialization, so the
+/// frame is serialized once. `capacity`: the expected length (the last one).
+pub fn project_frame_text(
+    frame: Value,
+    capacity: usize,
+) -> Result<(RenderProjection, Vec<u8>), RenderProjectionError> {
+    let (projection, text) = project(frame, Some(capacity))?;
+    Ok((projection, text.unwrap_or_default()))
+}
+
+fn project(frame: Value, text: Option<usize>) -> Result<(RenderProjection, Option<Vec<u8>>), RenderProjectionError> {
     let obj = frame
         .as_object()
         .ok_or(RenderProjectionError::Unavailable)?;
@@ -135,7 +150,16 @@ pub fn project_frame(frame: Value) -> Result<RenderProjection, RenderProjectionE
             ));
         }
     }
-    let encoded_size = bounded_json_byte_len(&frame, MAX_FRAME_BYTES)?;
+    let (encoded_size, text) = if let Some(capacity) = text {
+        // The frame is host-built and bounded by the checks above, so the
+        // text is written whole and its length checked after.
+        let mut text = Vec::with_capacity(capacity.min(MAX_FRAME_BYTES + 1));
+        serde_json::to_writer(&mut text, &frame)
+            .map_err(|_| RenderProjectionError::InvalidFrame("frame cannot be serialized"))?;
+        (text.len(), Some(text))
+    } else {
+        (bounded_json_byte_len(&frame, MAX_FRAME_BYTES)?, None)
+    };
     if encoded_size > MAX_FRAME_BYTES {
         return Err(RenderProjectionError::TooLarge);
     }
@@ -225,11 +249,14 @@ pub fn project_frame(frame: Value) -> Result<RenderProjection, RenderProjectionE
     let AssetCollector { assets, seen } = collector;
     drop(seen);
 
-    Ok(RenderProjection {
-        frame,
-        sequence,
-        assets,
-    })
+    Ok((
+        RenderProjection {
+            frame,
+            sequence,
+            assets,
+        },
+        text,
+    ))
 }
 
 struct BoundedByteCount {
@@ -470,6 +497,14 @@ mod tests {
     }
 
     #[test]
+    fn frame_text_has_the_size_limit_of_the_projection() {
+        let mut f = frame();
+        f["note"] = json!("x".repeat(MAX_FRAME_BYTES));
+        assert!(matches!(project_frame(f.clone()), Err(RenderProjectionError::TooLarge)));
+        assert!(matches!(project_frame_text(f, 64), Err(RenderProjectionError::TooLarge)));
+    }
+
+    #[test]
     fn local_light_packets_have_fixed_shapes_and_count_limits() {
         let mut f = frame();
         let point = json!({"kind":"point","at":[2,3,4],"range":16,"brightness":2,"color":[1,1,1]});
@@ -548,6 +583,9 @@ mod tests {
         let mut value = frame();
         value["sequence"] = serde_json::json!(7.0);
         let projection = project_frame(value.clone()).unwrap();
+        let (with_text, text) = project_frame_text(value.clone(), 0).unwrap();
+        assert_eq!(text, serde_json::to_vec(&value).unwrap());
+        assert_eq!(with_text.frame(), projection.frame());
         assert_eq!(projection.sequence(), 7);
         assert_eq!(projection.frame(), &value);
         for bad in [

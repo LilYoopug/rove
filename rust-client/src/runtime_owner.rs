@@ -17,6 +17,8 @@ enum ReplyMode {
     Full,
     Control,
     Frame,
+    /// A full reply to this runtime's own render request (see `refresh_render`).
+    Render,
 }
 
 pub struct Runtime {
@@ -50,6 +52,8 @@ pub struct Runtime {
     render_cache: Option<(Instant, u64, RenderProjection)>,
     render_has_parts: bool,
     render_sample: u64,
+    /// The cached frame's JSON text, made once for the sample it names.
+    render_text: Option<(u64, Vec<u8>)>,
     started: Instant,
     original_input_devices: [bool; 2],
     pub(crate) original_gamepad: bool,
@@ -162,6 +166,7 @@ impl Runtime {
             render_cache: None,
             render_has_parts: false,
             render_sample: 0,
+            render_text: None,
             started: Instant::now(),
             original_input_devices: ["KeyboardEnabled", "MouseEnabled"].map(|key| {
                 snapshot
@@ -349,7 +354,9 @@ impl Runtime {
         #[cfg(feature = "rust-host")]
         let mut parsed = {
             let known = if mode == ReplyMode::Frame { self.diagnostics.get("script_runtime") } else { None };
-            let reply = self.vm.as_mut().unwrap().request_value(&command, world, mode != ReplyMode::Frame, known)?;
+            let reply = self.vm.as_mut().unwrap().request_value(
+                &command, world, mode != ReplyMode::Frame, known, mode != ReplyMode::Render,
+            )?;
             drop(command);
             reply
         };
@@ -869,6 +876,40 @@ impl Runtime {
     /// `parts: false` samples only the GUI (the frame's `parts` stay empty);
     /// a cached sample that has parts still serves such a request.
     pub fn render_view(&mut self, after: Option<u64>, parts: bool) -> Result<Value, String> {
+        self.refresh_render(parts, false)?;
+        let (at, sample, projection) = self.render_cache.as_ref().unwrap();
+        if after == Some(*sample) {
+            return Ok(
+                json!({"ok":true,"unchanged":true,"sample":sample,"age_ms":at.elapsed().as_millis(),"shadowMetrics":true}),
+            );
+        }
+        Ok(
+            json!({"ok":true,"frame":projection.frame(),"sample":sample,"age_ms":at.elapsed().as_millis(),"shadowMetrics":true}),
+        )
+    }
+
+    /// Bring the render sample up to date as `render_view(_, true)` does:
+    /// its number and age in milliseconds.
+    pub fn render_sample(&mut self) -> Result<(u64, u128), String> {
+        self.refresh_render(true, true)?;
+        let (at, sample, _) = self.render_cache.as_ref().unwrap();
+        Ok((*sample, at.elapsed().as_millis()))
+    }
+
+    /// The JSON text of the cached sample's frame (made once per sample), so
+    /// a reply can embed the frame without copying it into a new value.
+    pub fn render_text(&mut self) -> Result<&[u8], String> {
+        let (_, sample, projection) = self.render_cache.as_ref().ok_or("No render sample")?;
+        if self.render_text.as_ref().is_none_or(|(of, _)| of != sample) {
+            let text = serde_json::to_vec(projection.frame())
+                .map_err(|_| "Render frame could not be encoded".to_string())?;
+            self.render_text = Some((*sample, text));
+        }
+        Ok(&self.render_text.as_ref().unwrap().1)
+    }
+
+    /// `text`: also keep a new sample's JSON text (see `render_text`).
+    fn refresh_render(&mut self, parts: bool, text: bool) -> Result<(), String> {
         // All callers see a sample from this same VM. Cache only its bounded
         // display projection, never a second complete world snapshot.
         if (parts && !self.render_has_parts)
@@ -877,7 +918,7 @@ impl Runtime {
                 .as_ref()
                 .is_none_or(|(at, _, _)| at.elapsed() >= Duration::from_millis(100))
         {
-            let mut response = self.call(json!({"op":"render","parts":parts}))?;
+            let mut response = self.call_inner(json!({"op":"render","parts":parts}), ReplyMode::Render, None)?;
             successful(&response)?;
             let frame = response
                 .get_mut("frame")
@@ -892,24 +933,24 @@ impl Runtime {
             if same {
                 self.render_cache.as_mut().unwrap().0 = Instant::now();
             } else {
-                let projection = project_frame(frame).map_err(|e| e.to_string())?;
+                let (projection, frame_text) = if text {
+                    let capacity = self.render_text.as_ref().map_or(0, |(_, text)| text.len() + 4096);
+                    crate::render_projection::project_frame_text(frame, capacity)
+                        .map(|(projection, text)| (projection, Some(text)))
+                } else {
+                    project_frame(frame).map(|projection| (projection, None))
+                }
+                .map_err(|e| e.to_string())?;
                 self.render_sample = self
                     .render_sample
                     .checked_add(1)
                     .ok_or("Render sequence exhausted")?;
                 self.render_cache = Some((Instant::now(), self.render_sample, projection));
                 self.render_has_parts = parts;
+                self.render_text = frame_text.map(|text| (self.render_sample, text));
             }
         }
-        let (at, sample, projection) = self.render_cache.as_ref().unwrap();
-        if after == Some(*sample) {
-            return Ok(
-                json!({"ok":true,"unchanged":true,"sample":sample,"age_ms":at.elapsed().as_millis(),"shadowMetrics":true}),
-            );
-        }
-        Ok(
-            json!({"ok":true,"frame":projection.frame(),"sample":sample,"age_ms":at.elapsed().as_millis(),"shadowMetrics":true}),
-        )
+        Ok(())
     }
 
     pub fn render_projection(&self) -> Option<&RenderProjection> {
@@ -983,6 +1024,7 @@ impl Runtime {
         self.animation_service.take();
         self.local_errors.clear();
         self.render_cache = None;
+        self.render_text = None;
         self.buffer = Vec::new();
     }
 }

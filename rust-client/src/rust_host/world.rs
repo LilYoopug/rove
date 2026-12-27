@@ -561,7 +561,7 @@ pub struct World {
     pub(super) pointer_impulses: HashMap<String, (i64,bool)>,
     pub(super) pressed_triggers: std::collections::HashSet<String>,
     /// Per-world only. An Actor fork can have a different receipt order.
-    pub(super) preview_parts: RefCell<Option<Box<super::gui::PartOrder>>>,
+    pub(super) preview_parts: RefCell<super::gui::PreviewParts>,
     /// StyleRule values, rule lists and the styles applied to GuiObjects.
     pub(crate) styling: super::styling::StyleStore,
     pub sequence: u64,

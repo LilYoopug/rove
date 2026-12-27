@@ -213,17 +213,20 @@ impl Session {
         command: &Json,
         shared: Option<&SharedProjectedWorldView>,
     ) -> Result<Json, String> {
-        self.request_value(command, shared, true, None)
+        self.request_value(command, shared, true, None, true)
     }
 
     /// Mutation records and detailed scheduler reports are public reply
     /// data. Only the in-process frame driver can decline that export.
+    /// `check_reply: false` only for the runtime's own render request, whose
+    /// frame the render projection checks next.
     pub(crate) fn request_value(
         &mut self,
         command: &Json,
         shared: Option<&SharedProjectedWorldView>,
         export_mutations: bool,
         known_status: Option<&Json>,
+        check_reply: bool,
     ) -> Result<Json, String> {
         if !json_parser_depth(command, 128) {
             return Err("invalid runtime request: recursion limit exceeded".into());
@@ -232,6 +235,13 @@ impl Session {
             return Err("persistent request exceeds 608 MiB".into());
         }
         let response = self.dispatch(command, shared, export_mutations, known_status)?;
+        // The runtime's own render reply is a frame of fixed shape (its
+        // depth is the host's, not a script's) that the render projection
+        // bounds at 2 MiB next. Walking a watched client's frames twice more
+        // here cost a tenth of its CPU.
+        if !check_reply && command.get("op").and_then(Json::as_str) == Some("render") {
+            return Ok(response);
+        }
         if !json_parser_depth(&response, 128) {
             return Err("invalid VM reply: recursion limit exceeded".into());
         }
