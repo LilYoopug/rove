@@ -1552,11 +1552,16 @@ impl View {
         let focus = self.committed.focus.map_or([0.0; 3], |f| f.0);
         let d2 = |p: &[f32; 3]| (0..3).map(|k| (p[k] - focus[k]) * (p[k] - focus[k])).sum::<f32>();
         let mut uses: HashMap<u64, f32> = HashMap::default();
-        let pending = self.pending.iter().flat_map(|p| p.ops.iter()).filter_map(|op| match op {
-            Op::Part(_, Some(part)) => Some(part),
-            _ => None,
-        });
-        for part in self.committed.parts.values().chain(pending) {
+        // The frame on its way changes what the viewer will hold: a part it
+        // adds or changes counts as it will be, one it removes not at all.
+        let mut coming: HashMap<u32, Option<&ShownPart>> = HashMap::default();
+        for op in self.pending.iter().flat_map(|p| p.ops.iter()) {
+            if let Op::Part(slot, part) = op {
+                coming.insert(*slot, part.as_ref());
+            }
+        }
+        let held = self.committed.parts.iter().filter(|(slot, _)| !coming.contains_key(*slot)).map(|(_, part)| part);
+        for part in held.chain(coming.values().flatten().copied()) {
             if part.mesh_id != 0 {
                 let d = d2(&part.position);
                 uses.entry(part.mesh_id).and_modify(|e| *e = e.min(d)).or_insert(d);
