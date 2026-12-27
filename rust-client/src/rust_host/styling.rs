@@ -99,6 +99,18 @@ impl StyleStore {
         Some(applied.running.sample(id, key, goal, self.clock.get()).unwrap_or_else(|| goal.clone()))
     }
 
+    /// Whether the last current refresh put any styled value on `id`.
+    pub(crate) fn styles(&self, world: &world::World, id: &str) -> bool {
+        let applied = self.applied.borrow();
+        !applied.values.is_empty() && applied.stamp == Some(stamp(world)) && applied.values.contains_key(id)
+    }
+
+    /// Whether the last current refresh put a styled value on anything.
+    pub(crate) fn styles_any(&self, world: &world::World) -> bool {
+        let applied = self.applied.borrow();
+        !applied.values.is_empty() && applied.stamp == Some(stamp(world))
+    }
+
     /// A property of the modifier a `::Class` rule adds to `id` (a styled UICorner).
     pub(crate) fn modifier_value(&self, world: &world::World, id: &str, class: &str, key: &str) -> Option<Json> {
         let applied = self.applied.borrow();
