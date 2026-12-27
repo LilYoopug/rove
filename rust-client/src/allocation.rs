@@ -70,6 +70,8 @@ pub(crate) struct WireResponse {
     status: u16,
     csrf: Option<String>,
     challenge: bool,
+    /// The whole challenge (403 and all three headers), for the person.
+    challenge_details: Option<crate::generic_challenge::RobloxChallenge>,
     content_type: String,
     body: Vec<u8>,
 }
@@ -215,6 +217,12 @@ impl UreqTransport {
         let status = response.status();
         let csrf = response.header("x-csrf-token").map(str::to_owned);
         let challenge = response.header("rblx-challenge-id").is_some();
+        let challenge_details = crate::generic_challenge::RobloxChallenge::from_headers(
+            status,
+            response.header("rblx-challenge-id"),
+            response.header("rblx-challenge-type"),
+            response.header("rblx-challenge-metadata"),
+        );
         let content_type = response
             .header("content-type")
             .unwrap_or("")
@@ -238,6 +246,7 @@ impl UreqTransport {
             status,
             csrf,
             challenge,
+            challenge_details,
             content_type,
             body,
         })
@@ -393,8 +402,16 @@ impl RobloxSession {
         &self, host: &str, path: &str, method: &str, payload: Option<&Value>,
         csrf_retry: bool, extra: &[(&str, String)],
     ) -> Result<HttpReply, SessionError> {
+        // Roblox- headers the client sends on some calls, and the three a
+        // held join carries again once a person completed its challenge.
         if extra.iter().any(|(key, value)| {
-            !key.starts_with("Roblox-") || value.is_empty() || value.len() > 256 || !value.bytes().all(|b| (33..=126).contains(&b))
+            let limit = match *key {
+                "rblx-challenge-id" | "rblx-challenge-type" => 128,
+                "rblx-challenge-metadata" => crate::generic_challenge::MAX_METADATA,
+                _ if key.starts_with("Roblox-") => 256,
+                _ => 0,
+            };
+            value.is_empty() || value.len() > limit || !value.bytes().all(|b| (33..=126).contains(&b))
         }) {
             return Err(SessionError::new("Request header is not allowed"));
         }
@@ -440,6 +457,7 @@ impl RobloxSession {
             return Ok(HttpReply {
                 http_status: wire.status,
                 challenge_present: wire.challenge,
+                challenge: wire.challenge_details,
                 content_type: wire.content_type,
                 data,
             });
@@ -492,6 +510,7 @@ impl RobloxSession {
             return Ok(HttpReply {
                 http_status: wire.status,
                 challenge_present: wire.challenge,
+                challenge: wire.challenge_details,
                 content_type: wire.content_type,
                 data,
             });
@@ -518,7 +537,7 @@ pub(crate) fn scripted_session(
                 return Err(SessionError::new("no scripted reply"));
             }
             let (status, body) = replies.remove(0);
-            Ok(WireResponse { status, csrf: None, challenge: false, content_type: "application/json".into(), body: body.into_bytes() })
+            Ok(WireResponse { status, csrf: None, challenge: false, challenge_details: None, content_type: "application/json".into(), body: body.into_bytes() })
         }
     }
     let log: Log = Arc::default();
@@ -547,7 +566,7 @@ pub(crate) fn scripted_web_session(
                 return Err(SessionError::new("no scripted reply"));
             }
             let (status, csrf, body) = replies.remove(0);
-            Ok(WireResponse { status, csrf, challenge: false, content_type: "application/json".into(), body: body.into_bytes() })
+            Ok(WireResponse { status, csrf, challenge: false, challenge_details: None, content_type: "application/json".into(), body: body.into_bytes() })
         }
     }
     let log: Log = Arc::default();
@@ -601,6 +620,8 @@ fn valid_csrf_token(token: &str) -> bool {
 pub struct HttpReply {
     pub http_status: u16,
     pub challenge_present: bool,
+    /// The challenge a person can complete, when the reply is one.
+    pub challenge: Option<crate::generic_challenge::RobloxChallenge>,
     pub content_type: String,
     pub data: Option<Value>,
 }
@@ -609,6 +630,7 @@ impl fmt::Debug for HttpReply {
         f.debug_struct("HttpReply")
             .field("http_status", &self.http_status)
             .field("challenge_present", &self.challenge_present)
+            .field("challenge", &self.challenge)
             .field("content_type_length", &self.content_type.len())
             .field(
                 "data",
@@ -955,6 +977,8 @@ pub enum AllocationResult {
     },
     Challenge {
         http_status: u16,
+        /// None when Roblox's reply lacked a header the page needs.
+        challenge: Option<crate::generic_challenge::RobloxChallenge>,
     },
     Rejected {
         http_status: u16,
@@ -1047,6 +1071,20 @@ pub fn request_allocation(
     attempt_id: &str,
     expected_user_id: u64,
 ) -> Result<AllocationResult, SessionError> {
+    request_allocation_answering(session, target, invite, attempt_id, expected_user_id, None)
+}
+
+/// `request_allocation`, resending the held join with a completed
+/// challenge's three headers when there is one (the same body, the same
+/// attempt id, as the client resends its held request).
+pub fn request_allocation_answering(
+    session: &mut RobloxSession,
+    target: &JoinTarget,
+    invite: Option<&PrivateInvite>,
+    attempt_id: &str,
+    expected_user_id: u64,
+    answered: Option<(&crate::generic_challenge::RobloxChallenge, &crate::generic_challenge::ChallengeAnswer)>,
+) -> Result<AllocationResult, SessionError> {
     if !target.is_playable {
         return Err(SessionError::new("Target is not verified playable"));
     }
@@ -1087,12 +1125,14 @@ pub fn request_allocation(
     } else {
         endpoint
     };
-    let reply = session.request(
+    let headers = answered.map(|(challenge, answer)| challenge.resend_headers(answer));
+    let reply = session.request_with_headers(
         "gamejoin.roblox.com",
         endpoint,
         "POST",
         Some(&payload),
         true,
+        headers.as_ref().map_or(&[][..], |h| &h[..]),
     )?;
     allocation_from_reply(reply, target, invite, expected_user_id)
 }
@@ -1191,6 +1231,7 @@ fn allocation_from_reply(
     if reply.challenge_present {
         return Ok(AllocationResult::Challenge {
             http_status: reply.http_status,
+            challenge: reply.challenge,
         });
     }
     let data = reply.data.as_ref().and_then(Value::as_object);
@@ -1789,6 +1830,7 @@ pub(crate) mod tests {
             status,
             csrf: csrf.map(str::to_owned),
             challenge,
+            challenge_details: None,
             content_type: "application/json".into(),
             body: body.as_bytes().to_vec(),
         }
@@ -2111,6 +2153,7 @@ pub(crate) mod tests {
             status: 200,
             csrf: None,
             challenge: false,
+            challenge_details: None,
             content_type: "application/json".into(),
             body: vec![b'x'; MAX_RESPONSE + 1],
         };

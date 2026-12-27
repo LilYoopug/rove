@@ -983,7 +983,7 @@ impl Web for FakeWeb {
             return Err("no reply".into());
         }
         let data = self.replies.remove(0)?;
-        Ok(HttpReply { http_status: 200, challenge_present: false, content_type: String::new(), data: Some(data) })
+        Ok(HttpReply { http_status: 200, challenge_present: false, challenge: None, content_type: String::new(), data: Some(data) })
     }
 }
 

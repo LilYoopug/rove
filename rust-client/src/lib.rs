@@ -15,6 +15,7 @@ pub const EXECUTOR_USER_AGENT: &str = "Rove/1.00";
 pub const GAME_HTTP_USER_AGENT: &str = "Roblox/WinInet";
 pub mod account_auth;
 pub mod allocation;
+pub mod generic_challenge;
 pub mod client_version;
 pub mod supported_version;
 pub mod asset_crypto;

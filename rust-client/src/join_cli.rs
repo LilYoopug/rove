@@ -483,6 +483,8 @@ pub fn run(args: &[String]) -> Result<Value, String> {
                 JoinOutcome::Challenge {
                     attempts,
                     http_status,
+                    kind,
+                    ..
                 } => json!({
                     "ok": false,
                     "command": "join",
@@ -491,6 +493,7 @@ pub fn run(args: &[String]) -> Result<Value, String> {
                     "allocation_attempts": attempts,
                     "last_http_status": http_status,
                     "stage": "account_challenge_required",
+                    "challenge_type": kind,
                     "game_authentication_attempted": false,
                     "player_spawned": false,
                 }),

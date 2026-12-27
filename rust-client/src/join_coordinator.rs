@@ -7,6 +7,8 @@ use crate::allocation::{
     new_join_attempt_id, request_allocation, AllocationResult, IssuedJoinAllocation, JoinTarget,
     PrivateInvite, RobloxSession, Selection, SessionError,
 };
+use crate::generic_challenge::{ChallengeAnswer, ChallengeReply, RobloxChallenge, MAX_CHALLENGES};
+pub use crate::generic_challenge::ChallengeEnd;
 use serde_json::{json, Value};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -570,6 +572,7 @@ pub const PENDING_RETRY_DELAY: Duration = Duration::from_secs(3);
 /// Backoff when Roblox reports the join requests as flooded (rate-limited).
 pub const FLOODED_RETRY_DELAY: Duration = Duration::from_secs(6);
 const CANCEL_POLL: Duration = Duration::from_millis(50);
+const CHALLENGE_RETRY_DELAY: Duration = Duration::from_secs(1);
 
 /// Cloneable cancellation shared between the session owner and UI commands.
 #[derive(Clone, Debug, Default)]
@@ -675,6 +678,10 @@ pub enum JoinOutcome {
     Challenge {
         attempts: u8,
         http_status: u16,
+        /// The challenge's type (`captchav2` ...), when Roblox named one.
+        kind: Option<String>,
+        /// Why the join stopped there.
+        end: ChallengeEnd,
     },
     Rejected {
         attempts: u8,
@@ -732,7 +739,21 @@ pub fn request_until_ready(
     invite: Option<&PrivateInvite>,
     authenticated_user_id: u64,
     cancellation: &CancellationToken,
+    progress: impl FnMut(JoinProgress),
+) -> Result<JoinOutcome, SessionError> {
+    request_until_ready_asking(session, target, invite, authenticated_user_id, cancellation, progress, None)
+}
+
+/// `request_until_ready` that holds a challenged join for a person (`ask`)
+/// instead of ending it, as the Roblox client holds it for its challenge page.
+pub fn request_until_ready_asking(
+    session: &mut RobloxSession,
+    target: &JoinTarget,
+    invite: Option<&PrivateInvite>,
+    authenticated_user_id: u64,
+    cancellation: &CancellationToken,
     mut progress: impl FnMut(JoinProgress),
+    ask: Option<&mut ChallengeAsk<'_>>,
 ) -> Result<JoinOutcome, SessionError> {
     if cancellation.is_cancelled() {
         return Ok(JoinOutcome::Cancelled { attempts: 0 });
@@ -745,15 +766,16 @@ pub fn request_until_ready(
     // never accepted as proof at the allocation boundary.
     verify_playable(session, target.place_id)?;
     let attempt_id = new_join_attempt_id()?;
-    run_policy(
+    run_policy_with(
         cancellation,
-        |attempt| {
-            let result =
-                request_allocation(session, target, invite, &attempt_id, authenticated_user_id)?;
+        |attempt, answered| {
+            let result = crate::allocation::request_allocation_answering(
+                session, target, invite, &attempt_id, authenticated_user_id, answered)?;
             progress(progress_for(attempt, &result));
             Ok(result)
         },
         sleep_cancellable,
+        ask,
     )
 }
 
@@ -877,7 +899,7 @@ fn progress_for(attempt: u8, result: &AllocationResult) -> JoinProgress {
             http_status,
             status,
         } => (*http_status, Some(*status), ProgressState::Pending),
-        AllocationResult::Challenge { http_status } => {
+        AllocationResult::Challenge { http_status, .. } => {
             (*http_status, None, ProgressState::Challenge)
         }
         AllocationResult::Rejected {
@@ -898,17 +920,71 @@ fn progress_for(attempt: u8, result: &AllocationResult) -> JoinProgress {
 fn run_policy(
     cancellation: &CancellationToken,
     mut request: impl FnMut(u8) -> Result<AllocationResult, SessionError>,
+    wait: impl FnMut(Duration, &CancellationToken) -> bool,
+) -> Result<JoinOutcome, SessionError> {
+    run_policy_with(cancellation, |attempt, _| request(attempt), wait, None)
+}
+
+/// One challenge shown to a person: which of the join's checks it is (from
+/// 1), and whether Roblox refused the answer to the one before it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChallengePrompt {
+    pub round: u8,
+    pub after_failure: bool,
+}
+
+/// Shows a challenge to a person and waits for what their page gave back.
+pub type ChallengeAsk<'a> = dyn FnMut(&RobloxChallenge, ChallengePrompt, &CancellationToken) -> ChallengeReply + 'a;
+
+/// `run_policy`, holding a challenged join for a person when `ask` is given:
+/// the join waits (no other join-game goes out, which would only make a new
+/// challenge), then the same request is sent again with the challenge's
+/// headers. A refused answer or a chained check asks again, at most
+/// MAX_CHALLENGES times in one join.
+fn run_policy_with(
+    cancellation: &CancellationToken,
+    mut request: impl FnMut(u8, Option<(&RobloxChallenge, &ChallengeAnswer)>) -> Result<AllocationResult, SessionError>,
     mut wait: impl FnMut(Duration, &CancellationToken) -> bool,
+    mut ask: Option<&mut ChallengeAsk<'_>>,
 ) -> Result<JoinOutcome, SessionError> {
     let mut attempts: u8 = 0;
+    let mut rounds: u8 = 0;
+    // Requests that carried an answer don't use the pending budget.
+    let mut answered_requests: u8 = 0;
+    let mut answer: Option<(RobloxChallenge, ChallengeAnswer)> = None;
+    let mut after_failure = false;
     loop {
         if cancellation.is_cancelled() {
             return Ok(JoinOutcome::Cancelled { attempts });
         }
-        attempts += 1;
-        let result = request(attempts)?;
+        attempts = attempts.saturating_add(1);
+        let sent = answer.take();
+        if sent.is_some() {
+            answered_requests += 1;
+        }
+        let result = request(attempts, sent.as_ref().map(|(c, a)| (c, a)))?;
         if cancellation.is_cancelled() {
             return Ok(JoinOutcome::Cancelled { attempts });
+        }
+        // The answer was refused ("Challenge failed to authorize request":
+        // a 403 with no new challenge). A person may try a fresh check: the
+        // next plain request makes Roblox issue one.
+        if let (Some((refused, _)), AllocationResult::Rejected { http_status: 403, .. }) = (&sent, &result) {
+            if ask.is_some() && rounds < MAX_CHALLENGES {
+                after_failure = true;
+                // Roblox's challenge replies ask for a second between tries
+                // (minimum-retry-wait-seconds: 1).
+                if !wait(CHALLENGE_RETRY_DELAY, cancellation) {
+                    return Ok(JoinOutcome::Cancelled { attempts });
+                }
+                continue;
+            }
+            return Ok(JoinOutcome::Challenge {
+                attempts,
+                http_status: 403,
+                kind: Some(refused.kind().to_owned()),
+                end: ChallengeEnd::Failed,
+            });
         }
         match result {
             AllocationResult::Ready(allocation) => {
@@ -917,11 +993,25 @@ fn run_policy(
                     allocation,
                 });
             }
-            AllocationResult::Challenge { http_status } => {
-                return Ok(JoinOutcome::Challenge {
-                    attempts,
-                    http_status,
-                });
+            AllocationResult::Challenge { http_status, challenge } => {
+                let kind = challenge.as_ref().map(|c| c.kind().to_owned());
+                let stop = |end| Ok(JoinOutcome::Challenge { attempts, http_status, kind: kind.clone(), end });
+                let Some(ask) = ask.as_deref_mut() else { return stop(ChallengeEnd::NotAsked) };
+                let Some(challenge) = challenge.filter(RobloxChallenge::page_can_show) else {
+                    return stop(ChallengeEnd::Unsupported);
+                };
+                if rounds >= MAX_CHALLENGES {
+                    return stop(ChallengeEnd::Failed);
+                }
+                rounds += 1;
+                let prompt = ChallengePrompt { round: rounds, after_failure };
+                after_failure = false;
+                match ask(&challenge, prompt, cancellation) {
+                    ChallengeReply::Answer(given) => answer = Some((challenge, given)),
+                    _ if cancellation.is_cancelled() => return Ok(JoinOutcome::Cancelled { attempts }),
+                    ChallengeReply::Cancelled => return stop(ChallengeEnd::Cancelled),
+                    ChallengeReply::TimedOut => return stop(ChallengeEnd::TimedOut),
+                }
             }
             AllocationResult::Rejected {
                 http_status,
@@ -944,7 +1034,7 @@ fn run_policy(
                 } else {
                     MAX_ALLOCATION_ATTEMPTS
                 };
-                if attempts >= budget {
+                if attempts.saturating_sub(answered_requests) >= budget {
                     return Ok(JoinOutcome::PendingExhausted {
                         attempts,
                         http_status,
@@ -1034,7 +1124,7 @@ mod tests {
                 message:None }), "temporarily_unavailable"),
             (Ok(JoinOutcome::Rejected { attempts:1, status:None, http_status:400,
                 message:None }), "rejected"),
-            (Ok(JoinOutcome::Challenge { attempts:1, http_status:403 }), "account_check"),
+            (Ok(JoinOutcome::Challenge { attempts:1, http_status:403, kind:None, end:ChallengeEnd::NotAsked }), "account_check"),
             (Ok(JoinOutcome::PendingExhausted { attempts:10, http_status:200, status:13 }), "rate_limited"),
             (Ok(JoinOutcome::PendingExhausted { attempts:10, http_status:200, status:22 }), "pending"),
             (Err("private detail".into()), "request_failed"),
@@ -1260,7 +1350,7 @@ mod tests {
             &cancellation,
             |_| {
                 calls.set(calls.get() + 1);
-                Ok(AllocationResult::Challenge { http_status: 403 })
+                Ok(AllocationResult::Challenge { http_status: 403, challenge: None })
             },
             |_, _| panic!("challenge must not be retried"),
         )
@@ -1269,7 +1359,9 @@ mod tests {
             result,
             JoinOutcome::Challenge {
                 attempts: 1,
-                http_status: 403
+                http_status: 403,
+                end: ChallengeEnd::NotAsked,
+                ..
             }
         ));
         assert_eq!(calls.get(), 1);
@@ -1412,5 +1504,139 @@ mod tests {
             ..private
         };
         assert!(validate_target(&public, Some(&invite)).is_err());
+    }
+
+    fn challenge(id: &str) -> RobloxChallenge {
+        use base64::Engine;
+        let meta = base64::engine::general_purpose::STANDARD
+            .encode(r#"{"challengeId":"x","actionType":"ACTION_TYPE_GAME_JOIN"}"#);
+        RobloxChallenge::from_headers(403, Some(id), Some("captchav2"), Some(&meta)).unwrap()
+    }
+
+    fn challenged(id: &str) -> AllocationResult {
+        AllocationResult::Challenge { http_status: 403, challenge: Some(challenge(id)) }
+    }
+
+    fn refused() -> AllocationResult {
+        AllocationResult::Rejected { http_status: 403, status: None, message: None }
+    }
+
+    /// Plays `replies` in order; records which challenge each request answered.
+    fn play(
+        replies: Vec<AllocationResult>,
+        mut ask: impl FnMut(&RobloxChallenge, ChallengePrompt, &CancellationToken) -> ChallengeReply,
+    ) -> (JoinOutcome, Vec<Option<String>>, Vec<ChallengePrompt>) {
+        let cancellation = CancellationToken::new();
+        let replies = std::cell::RefCell::new(replies);
+        let sent = std::cell::RefCell::new(Vec::new());
+        let mut prompts = Vec::new();
+        let mut asking = |c: &RobloxChallenge, p: ChallengePrompt, t: &CancellationToken| {
+            prompts.push(p);
+            ask(c, p, t)
+        };
+        let outcome = run_policy_with(
+            &cancellation,
+            |_, answered| {
+                sent.borrow_mut().push(answered.map(|(c, _)| c.resend_headers(&ChallengeAnswer::from_page(None).unwrap())[0].1.clone()));
+                Ok(replies.borrow_mut().remove(0))
+            },
+            |_, _| true,
+            Some(&mut asking),
+        )
+        .unwrap();
+        (outcome, sent.into_inner(), prompts)
+    }
+
+    fn done() -> ChallengeReply {
+        ChallengeReply::Answer(ChallengeAnswer::from_page(Some(&json!({"redemptionToken":"t"}))).unwrap())
+    }
+
+    #[test]
+    fn a_challenge_holds_the_join_and_resends_it_with_the_answer() {
+        let ready_after = vec![challenged("c1"), pending(), AllocationResult::Rejected { http_status: 200, status: Some(6), message: None }];
+        let (outcome, sent, prompts) = play(ready_after, |c, _, _| {
+            assert_eq!(c.kind(), "captchav2");
+            done()
+        });
+        // The challenged request, the same join with c1's answer, then a plain pending poll.
+        assert_eq!(sent, vec![None, Some("c1".into()), None]);
+        assert_eq!(prompts, vec![ChallengePrompt { round: 1, after_failure: false }]);
+        assert!(matches!(outcome, JoinOutcome::Rejected { attempts: 3, status: Some(6), .. }));
+    }
+
+    #[test]
+    fn a_chained_check_asks_again_and_a_refused_answer_gets_a_fresh_one() {
+        let (outcome, sent, prompts) = play(
+            vec![challenged("c1"), challenged("c2"), refused(), challenged("c3"), pending(), refused()],
+            |_, _, _| done(),
+        );
+        assert_eq!(sent, vec![None, Some("c1".into()), Some("c2".into()), None, Some("c3".into()), None]);
+        assert_eq!(prompts, vec![
+            ChallengePrompt { round: 1, after_failure: false },
+            ChallengePrompt { round: 2, after_failure: false },
+            ChallengePrompt { round: 3, after_failure: true },
+        ]);
+        // The last plain poll's 403 is an ordinary rejection.
+        assert!(matches!(outcome, JoinOutcome::Rejected { http_status: 403, .. }));
+    }
+
+    #[test]
+    fn challenges_stop_after_three_and_on_cancel_or_timeout() {
+        let (outcome, _, prompts) = play(
+            vec![challenged("c1"), challenged("c2"), challenged("c3"), challenged("c4")],
+            |_, _, _| done(),
+        );
+        assert_eq!(prompts.len(), 3);
+        assert!(matches!(outcome, JoinOutcome::Challenge { end: ChallengeEnd::Failed, attempts: 4, .. }));
+        let (outcome, sent, _) = play(vec![challenged("c1")], |_, _, _| ChallengeReply::Cancelled);
+        assert_eq!(sent, vec![None]);
+        assert!(matches!(outcome, JoinOutcome::Challenge { end: ChallengeEnd::Cancelled, ref kind, .. } if kind.as_deref() == Some("captchav2")));
+        let (outcome, _, _) = play(vec![challenged("c1")], |_, _, _| ChallengeReply::TimedOut);
+        assert!(matches!(outcome, JoinOutcome::Challenge { end: ChallengeEnd::TimedOut, .. }));
+    }
+
+    #[test]
+    fn a_refusal_with_no_rounds_left_ends_as_a_failed_check() {
+        let (outcome, sent, _) = play(
+            vec![challenged("c1"), refused(), challenged("c2"), refused(), challenged("c3"), refused()],
+            |_, _, _| done(),
+        );
+        assert_eq!(sent.len(), 6);
+        assert!(matches!(outcome, JoinOutcome::Challenge { end: ChallengeEnd::Failed, http_status: 403, .. }));
+    }
+
+    #[test]
+    fn types_the_page_cannot_show_and_missing_headers_end_at_once() {
+        use base64::Engine;
+        let meta = base64::engine::general_purpose::STANDARD.encode("{}");
+        let native = RobloxChallenge::from_headers(403, Some("id"), Some("rocaptcha"), Some(&meta)).unwrap();
+        let (outcome, sent, prompts) = play(
+            vec![AllocationResult::Challenge { http_status: 403, challenge: Some(native) }],
+            |_, _, _| unreachable!(),
+        );
+        assert_eq!((sent.len(), prompts.len()), (1, 0));
+        assert!(matches!(outcome, JoinOutcome::Challenge { end: ChallengeEnd::Unsupported, .. }));
+        let (outcome, _, _) = play(vec![AllocationResult::Challenge { http_status: 403, challenge: None }], |_, _, _| unreachable!());
+        assert!(matches!(outcome, JoinOutcome::Challenge { end: ChallengeEnd::Unsupported, kind: None, .. }));
+    }
+
+    #[test]
+    fn a_session_that_ends_while_the_check_waits_is_a_cancelled_join() {
+        let cancellation = CancellationToken::new();
+        let mut ask = |_: &RobloxChallenge, _: ChallengePrompt, t: &CancellationToken| {
+            t.cancel();
+            ChallengeReply::Cancelled
+        };
+        let outcome = run_policy_with(&cancellation, |_, _| Ok(challenged("c1")), |_, _| true, Some(&mut ask)).unwrap();
+        assert!(matches!(outcome, JoinOutcome::Cancelled { attempts: 1 }));
+    }
+
+    #[test]
+    fn answered_requests_do_not_use_the_pending_budget() {
+        let mut replies = vec![challenged("c1")];
+        replies.extend((0..MAX_ALLOCATION_ATTEMPTS).map(|_| pending()));
+        let (outcome, sent, _) = play(replies, |_, _, _| done());
+        assert_eq!(sent.len(), 1 + MAX_ALLOCATION_ATTEMPTS as usize);
+        assert!(matches!(outcome, JoinOutcome::PendingExhausted { .. }));
     }
 }

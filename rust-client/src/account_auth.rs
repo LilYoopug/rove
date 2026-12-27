@@ -422,6 +422,7 @@ mod tests {
         HttpReply {
             http_status: status,
             challenge_present: challenge,
+            challenge: None,
             content_type: content_type.to_owned(),
             data,
         }
