@@ -683,7 +683,10 @@ fn ancestor_frame(
 // Rotation reads and position edits can use a partial received pose. Keep
 // the ordinary CFrame getter strict for callers that need the translation.
 fn components(ctx: &WorldRef, id: &str) -> mlua::Result<Json> {
-    world::get_property(ctx, id, "CFrame").or_else(|error| {
+    components_from(ctx, id, world::get_property(ctx, id, "CFrame"))
+}
+fn components_from(ctx: &WorldRef, id: &str, cframe: mlua::Result<Json>) -> mlua::Result<Json> {
+    cframe.or_else(|error| {
         if !attachment(ctx, id) {
             return Err(error);
         }
@@ -718,17 +721,21 @@ pub(super) fn value(ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Json> {
     if key == "Transform" && world::is_a(ctx, id, "Bone") {
         return world::get_property(ctx, id, key);
     }
-    if let Some(local) = stored_non_finite(ctx, id) {
+    // One CFrame read serves the non-finite check and the value: composing a
+    // received attachment's pose is most of the cost of these reads, and
+    // nothing between the two reads could change it.
+    let cframe = world::get_property(ctx, id, "CFrame");
+    if let Some(local) = cframe.as_ref().ok().and_then(non_finite_cframe) {
         if let Some(v) = non_finite_read(ctx, id, key, &local)? {
             return Ok(v);
         }
     }
     let raw = if rotation_property(key) {
-        let mut raw = components(ctx, id)?;
+        let mut raw = components_from(ctx, id, cframe)?;
         rotation_workspace(&mut raw)?;
         raw
     } else {
-        world::get_property(ctx, id, "CFrame")?
+        cframe?
     };
     if LOCAL.contains(&key) {
         return local_value(&raw, key);
@@ -872,7 +879,10 @@ fn set_json(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, input: &Json) -> mlu
 // that X column and makes the others NaN; WorldPosition = (0/0, 0, 0) reads
 // nan, nan, nan locally and in the world. Such a frame is kept raw.
 fn stored_non_finite(ctx: &WorldRef, id: &str) -> Option<CFrameValue> {
-    let cf = raw_cframe(&world::get_property(ctx, id, "CFrame").ok()?)?;
+    non_finite_cframe(&world::get_property(ctx, id, "CFrame").ok()?)
+}
+fn non_finite_cframe(raw: &Json) -> Option<CFrameValue> {
+    let cf = raw_cframe(raw)?;
     (!finite_f32_frame(&cf)).then_some(cf)
 }
 fn current_local(ctx: &WorldRef, id: &str) -> CFrameValue {
