@@ -1227,8 +1227,15 @@ pub fn cleanup_owner(lua: &Lua, owner: &str) -> Result<usize> {
     Ok(removed)
 }
 
-/// Drop an instance's callbacks and wake parked Wait coroutines with an empty
-/// tuple so destroying a node cannot leave scheduler tasks parked forever.
+/// Disconnect everything connected to an instance's signals, as a real
+/// client's Destroy does at the end of that instance's own destruction. A
+/// thread in `:Wait()` on one of them is not resumed: it stays suspended for
+/// good (real 0.751 client, probe dw: `coroutine.status` is "suspended", a
+/// script may still resume or cancel it), and nothing here keeps it, so once
+/// no script holds it the collector takes it and whatever it holds (a
+/// destroyed folder, its children). Returns how many such threads were left
+/// waiting. Deliveries already queued (a Deferred place's handlers and
+/// resumed waiters) still run.
 pub fn cleanup_instance(lua: &Lua, ctx: &WorldRef, id: &str) -> Result<usize> {
     detach_instance(lua, ctx, id, true)
 }
@@ -1241,43 +1248,33 @@ pub(super) fn detach_replaced(lua: &Lua, ctx: &WorldRef, id: &str) -> Result<usi
 fn detach_instance(lua: &Lua, ctx: &WorldRef, id: &str, close: bool) -> Result<usize> {
     let hub = app_hub(lua)?;
     let world_id = world_key(ctx);
-    let waiters = {
+    let dropped = {
         let mut state = hub.borrow_mut();
         if close {
             state.record_closed_instance(ctx, id);
         }
-        let mut waiters = Vec::new();
+        let mut dropped = Vec::new();
         let instance = ClosedKeyRef(world_id, id);
         if let Some(entry) = state.keyed_instances.remove(&instance) {
             entry.visit(|name| {
                 if let Some(records) = state.signals.remove(&SignalKeyRef(world_id, id, name)) {
-                    waiters.extend(records.into_iter().filter_map(|record| record.waiter));
+                    dropped.push(records);
                 }
                 state.remove_named(instance, name);
             });
             state.maybe_shrink_signals();
         }
-        waiters
+        dropped
     };
-    release_waiters(lua, waiters)
-}
-
-fn release_waiters(lua: &Lua, waiters: Vec<Thread>) -> Result<usize> {
-    let mut count = 0;
-    let mut first_error = None;
-    for thread in waiters {
-        if !scheduler::is_waiting(lua, &thread) {
-            continue;
-        }
-        count += 1;
-        if let Err(error) = scheduler::resume(lua, thread, MultiValue::new()) {
-            first_error.get_or_insert(error);
-        }
-    }
-    if let Some(error) = first_error {
-        return Err(error);
-    }
-    Ok(count)
+    let left_waiting = dropped
+        .iter()
+        .flatten()
+        .filter(|record| record.waiter.as_ref().is_some_and(|thread| scheduler::is_waiting(lua, thread)))
+        .count();
+    // The callbacks and threads go once the hub is free again: one of these
+    // may be the last handle to a thread.
+    drop(dropped);
+    Ok(left_waiting)
 }
 
 /// Whether firing this signal can reach an enabled callback or parked waiter.
