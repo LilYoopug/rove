@@ -15,9 +15,9 @@
 //!
 //! Delay: with a clock it is measured, not guessed: just before each frame
 //! arrives, how old the newest stamp the view held was (`staleness`); drawing
-//! that far behind (its 90th percentile, plus a margin) means the next pose is
+//! that far behind (its 95th percentile, plus a margin) means the next pose is
 //! nearly always there before the view needs it. The delay eases toward that
-//! (motion plays at most ~10 % slower or faster meanwhile), so a change in
+//! (motion plays at most 10 % slower or 3 % faster meanwhile), so a change in
 //! the rate never shows as a jump. Without a clock: about 1.25 pull
 //! intervals.
 //!
@@ -45,7 +45,9 @@ pub const EXTRAPOLATE_MS: f64 = 50.0;
 /// so a once-fast path that slowed down is followed.
 const OFFSET_RELAX: f64 = 0.001;
 /// Staleness samples kept for the delay.
-const STALE_SAMPLES: usize = 48;
+const STALE_SAMPLES: usize = 96;
+/// The percentile of the staleness the delay covers.
+const DELAY_QUANTILE: f64 = 0.95;
 /// Margin over the measured staleness (ms).
 const DELAY_MARGIN: f64 = 8.0;
 
@@ -197,6 +199,8 @@ pub struct Interp {
     interval: f64,
     /// A fixed delay instead of the measured one (tests, recordings).
     pub fixed_delay: Option<f64>,
+    /// Which percentile of the staleness the delay covers (with a clock).
+    pub quantile: f64,
     clock: Clock,
     /// The delay drawn with now (eases toward the target).
     eased: Option<f64>,
@@ -212,6 +216,7 @@ impl Default for Interp {
             last_frame: None,
             interval: 100.0,
             fixed_delay: None,
+            quantile: DELAY_QUANTILE,
             clock: Clock::default(),
             eased: None,
             eased_at: None,
@@ -304,7 +309,7 @@ impl Interp {
             return d;
         }
         if self.clock.active && self.clock.stale.len() >= 4 {
-            return (percentile(&self.clock.stale, 0.9) + DELAY_MARGIN).clamp(20.0, 450.0);
+            return (percentile(&self.clock.stale, self.quantile) + DELAY_MARGIN).clamp(20.0, 450.0);
         }
         (self.interval * 1.25 + 15.0).clamp(40.0, 400.0)
     }
@@ -314,14 +319,14 @@ impl Interp {
         self.fixed_delay.or(self.eased).unwrap_or_else(|| self.target_delay())
     }
 
-    /// Moves the eased delay toward the target for a clock of `now`: up at half speed (a late
-    /// stream catches up within a few frames), down at a tenth (invisible).
+    /// Moves the eased delay toward the target for a clock of `now`: up at a tenth of real time
+    /// (motion plays 10 % slower until the stream is covered), down at 3 % (invisible).
     pub fn advance(&mut self, now: f64) {
         let target = self.target_delay();
         let dt = self.eased_at.map_or(0.0, |at| (now - at).clamp(0.0, 250.0));
         self.eased_at = Some(now);
         let cur = self.eased.unwrap_or(target);
-        let next = if target > cur { (cur + dt * 0.5).min(target) } else { (cur - dt * 0.1).max(target) };
+        let next = if target > cur { (cur + dt * 0.1).min(target) } else { (cur - dt * 0.03).max(target) };
         self.eased = Some(next);
     }
 
@@ -572,7 +577,7 @@ mod tests {
         assert!((ip.interval() - 200.0).abs() < 5.0);
         assert!(ip.delay() > 240.0 && ip.delay() < 280.0, "{}", ip.delay());
         // At 30 frames a second on the clock the target drops to ~40 ms; the drawn delay
-        // eases down at a tenth of real time.
+        // eases down at 3 % of real time.
         ip.advance(0.0);
         let before = ip.delay();
         for k in 0..30 {
@@ -581,7 +586,7 @@ mod tests {
         }
         assert!(ip.target_delay() < 60.0, "{}", ip.target_delay());
         ip.advance(100.0);
-        assert!((ip.delay() - (before - 10.0)).abs() < 1.0, "{} {}", ip.delay(), before);
+        assert!((ip.delay() - (before - 3.0)).abs() < 1.0, "{} {}", ip.delay(), before);
         ip.fixed_delay = Some(50.0);
         assert_eq!(ip.draw_time(1000.0), 950.0);
         ip.moved(3, 1000.0, None, at(1.0));
