@@ -193,6 +193,23 @@ pub struct SceneView {
     blend: Vec<(f32, u32, MeshKey, bool, Instance)>,
     /// Canvas size in CSS pixels (picking and labels).
     pub viewport: (f32, f32),
+    /// Don't draw the local character (the camera is inside its head: first person).
+    pub hide_local: bool,
+    /// Where the local root was drawn when the page set the external pose:
+    /// the pose moves with the character from there, so a camera worked out
+    /// from the last frame's root doesn't trail the character by a frame.
+    external_anchor: Option<Vec3>,
+}
+
+/// The local character's root as drawn (`SceneView::local_root`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LocalRoot {
+    pub position: Vec3,
+    pub yaw: f32,
+    pub head: Option<Vec3>,
+    /// The anchor is the root part (false: the head, the root isn't in view).
+    pub is_root: bool,
+    pub moving: bool,
 }
 
 impl Default for SceneView {
@@ -214,6 +231,8 @@ impl Default for SceneView {
             buckets: BTreeMap::new(),
             blend: Vec::new(),
             viewport: (1280.0, 720.0),
+            hide_local: false,
+            external_anchor: None,
         }
     }
 }
@@ -366,6 +385,61 @@ impl SceneView {
         s
     }
 
+    /// External mode's pose, worked out from the local root as `local_root`
+    /// gave it (the last frame's): it moves with the character from there.
+    pub fn set_camera_pose(&mut self, eye: Vec3, rotation: Quat, fov_deg: f32) {
+        self.external_anchor = self.local_root().map(|r| r.position);
+        self.camera.set_pose(eye, rotation, fov_deg);
+    }
+
+    /// The client's camera as the stream draws it now (interpolated): eye,
+    /// rotation, vertical field of view (degrees).
+    pub fn stream_camera(&self) -> Option<(Vec3, Quat, f32)> {
+        self.subject().game
+    }
+
+    /// The local character's root as drawn now: its position, the yaw it
+    /// faces (radians, camera.rs convention), its head's position, and
+    /// whether it is moving.
+    pub fn local_root(&self) -> Option<LocalRoot> {
+        let ch = self.scene.local_character()?;
+        let root = [ch.root, ch.head].into_iter().find(|id| *id != 0 && self.scene.parts.contains_key(id))?;
+        let pose = self.pose_of(root)?;
+        let head = (ch.head != 0).then(|| self.pose_of(ch.head)).flatten().map(|p| Vec3::from(p.position));
+        Some(LocalRoot {
+            position: Vec3::from(pose.position),
+            yaw: camera::yaw_of(quat(pose.rotation)),
+            head,
+            is_root: root == ch.root,
+            moving: self.interp.pose(root, self.draw_time).is_some(),
+        })
+    }
+
+    /// How far a ray from `origin` along `dir` goes before a solid part (the
+    /// ones the camera can't see through; characters let it pass), up to
+    /// `max`; parts it starts inside don't count. Built from the last drawn
+    /// frame's parts.
+    pub fn raycast(&self, origin: Vec3, dir: Vec3, max: f32) -> Option<f32> {
+        let dir = dir.normalize_or_zero();
+        if dir == Vec3::ZERO || !origin.is_finite() {
+            return None;
+        }
+        let ray = picking::Ray { origin, dir };
+        picking::clearance(&ray, self.picks.iter().filter(|t| t.solid)).filter(|d| *d <= max)
+    }
+
+    /// A point of the world in canvas CSS pixels, and whether it is in front
+    /// of the camera and on the canvas.
+    pub fn project(&self, at: Vec3) -> (f32, f32, bool) {
+        let clip = self.camera.view_projection() * Vec4::new(at.x, at.y, at.z, 1.0);
+        let (w, h) = self.viewport;
+        if clip.w <= 0.05 {
+            return (0.0, 0.0, false);
+        }
+        let ndc = clip.truncate() / clip.w;
+        ((ndc.x * 0.5 + 0.5) * w, (0.5 - ndc.y * 0.5) * h, ndc.x.abs() <= 1.0 && ndc.y.abs() <= 1.0)
+    }
+
     /// Advances the clock to `now` (ms) and moves the camera.
     pub fn update(&mut self, now: f64) {
         let dt = self.last_now.map(|l| ((now - l) / 1000.0) as f32).unwrap_or(0.0);
@@ -376,6 +450,14 @@ impl SceneView {
         self.resolve_selection();
         let subject = self.subject();
         self.camera.update(dt, now, &subject);
+        if self.camera.mode == CameraMode::External {
+            if let (Some(anchor), Some(root)) = (self.external_anchor, self.local_root()) {
+                let shift = root.position - anchor;
+                if shift.is_finite() && shift.length() < 50.0 {
+                    self.camera.eye += shift;
+                }
+            }
+        }
         self.pop_camera();
     }
 
@@ -410,6 +492,7 @@ impl SceneView {
         let env = lighting::environment(&self.scene.lighting, &self.scene.atmosphere, &self.scene.sky);
         let eye = self.camera.eye;
         let t = self.draw_time;
+        let hidden_group = if self.hide_local { self.scene.local_character().map(|c| c.id) } else { None };
         let SceneView { scene, interp, mesh_info, list, picks, buckets, blend, selected_part, .. } = self;
         list.clear();
         picks.clear();
@@ -424,6 +507,9 @@ impl SceneView {
             let opacity = 1.0 - p.look.transparency as f32 / 255.0;
             let mat = materials::material(p.look.material);
             if opacity < 0.015 && mat.class != materials::class::FORCEFIELD {
+                continue;
+            }
+            if hidden_group.is_some_and(|g| g != 0 && p.group == g) {
                 continue;
             }
             let pose = interp.pose(id, t).unwrap_or(p.pose);
@@ -754,6 +840,31 @@ impl Viewer {
         self.view.camera.set_mode(mode);
     }
 
+    /// External mode's pose (see `Camera::set_pose`).
+    pub fn set_camera_pose(&mut self, eye: [f32; 3], rotation: [f32; 4], fov_deg: f32) {
+        self.view.set_camera_pose(Vec3::from(eye), Quat::from_array(rotation), fov_deg);
+    }
+
+    pub fn stream_camera(&self) -> Option<([f32; 3], [f32; 4], f32)> {
+        self.view.stream_camera().map(|(p, r, f)| (p.to_array(), r.to_array(), f))
+    }
+
+    pub fn local_root(&self) -> Option<LocalRoot> {
+        self.view.local_root()
+    }
+
+    pub fn raycast(&self, origin: [f32; 3], dir: [f32; 3], max: f32) -> Option<f32> {
+        self.view.raycast(Vec3::from(origin), Vec3::from(dir), max)
+    }
+
+    pub fn project(&self, at: [f32; 3]) -> (f32, f32, bool) {
+        self.view.project(Vec3::from(at))
+    }
+
+    pub fn hide_local(&mut self, hide: bool) {
+        self.view.hide_local = hide;
+    }
+
     pub fn pointer(&mut self, p: &Pointer) {
         let now = self.view.now();
         self.view.camera.pointer(p, now);
@@ -972,6 +1083,58 @@ mod tests {
         v.build(Quality::Low, true);
         assert_eq!(v.list.lines.len(), 24, "a selection box");
         assert_eq!(v.list.instances[0].params[2] & flags::SELECTED, flags::SELECTED);
+    }
+
+    #[test]
+    fn the_external_camera_follows_the_root_and_rays_stop_at_walls() {
+        let mut root = part(10, 0.0, 0, 256);
+        let mut head = part(11, 0.0, 0, 256);
+        for (r, y) in [(&mut root, 3.0), (&mut head, 4.5)] {
+            if let Record::PartNew { group, pose, look, .. } = r {
+                *group = 20;
+                pose.position = [0.0, y, 0.0];
+                look.flags |= part_flags::CHARACTER;
+            }
+        }
+        let me = Record::Character { id: 20, local: true, root: 10, head: 11, health: 100.0, max_health: 100.0, team_color: [0; 3], name: "me".into(), display_name: "me".into() };
+        // A wall 10 studs behind the character (+Z).
+        let wall = Record::PartNew {
+            id: 2,
+            look: Look { shape: Shape::Block, flags: 0, size: [40.0, 40.0, 1.0], color: [9; 3], transparency: 0, reflectance: 0, material: 256 },
+            pose: Pose { position: [0.0, 3.0, 10.0], rotation: [0.0, 0.0, 0.0, 1.0] },
+            group: 0,
+            name: "Wall".into(),
+            instance: "i2".into(),
+        };
+        let mut v = view_with(vec![root, head, me, wall]);
+        v.interp.fixed_delay = Some(0.0);
+        let r = v.local_root().expect("the local root");
+        assert!(r.is_root && (r.position - Vec3::new(0.0, 3.0, 0.0)).length() < 1e-5);
+        assert!((r.head.unwrap() - Vec3::new(0.0, 4.5, 0.0)).length() < 1e-5);
+        v.build(Quality::Low, true);
+        // The wall stops a ray going back; characters don't (it starts in the root).
+        let hit = v.raycast(Vec3::new(0.0, 4.5, 0.0), Vec3::Z, 100.0).expect("the wall");
+        assert!((hit - 9.5).abs() < 1e-3, "{hit}");
+        assert_eq!(v.raycast(Vec3::new(0.0, 4.5, 0.0), Vec3::NEG_Z, 100.0), None);
+        assert_eq!(v.raycast(Vec3::new(0.0, 4.5, 0.0), Vec3::Z, 5.0), None, "farther than max");
+        // The page sets a pose from this root; the root moves before the frame: the pose moves with it.
+        v.camera.set_mode(CameraMode::External);
+        v.set_camera_pose(Vec3::new(0.0, 6.0, 8.0), Quat::IDENTITY, 70.0);
+        let moved = encode(&Frame { flags: 0, generation: 1, cursor: 2, records: vec![Record::PartPose { id: 10, pose: Pose { position: [2.0, 3.0, 0.0], rotation: [0.0, 0.0, 0.0, 1.0] } }] });
+        v.apply_frame_at(&moved, 100.0).unwrap();
+        v.update(200.0);
+        assert!((v.camera.eye - Vec3::new(2.0, 6.0, 8.0)).length() < 1e-4, "{}", v.camera.eye);
+        // On the screen: the root is in the middle-ish, in front of the camera.
+        v.viewport = (800.0, 600.0);
+        let (x, _, visible) = v.project(Vec3::new(2.0, 6.0, 0.0));
+        assert!(visible && (x - 400.0).abs() < 1.0, "{x}");
+        assert!(!v.project(Vec3::new(2.0, 6.0, 20.0)).2, "behind the camera");
+        // First person: the local character isn't drawn.
+        v.build(Quality::Low, true);
+        let drawn = v.counts().1;
+        v.hide_local = true;
+        v.build(Quality::Low, true);
+        assert_eq!(v.counts().1, drawn - 2);
     }
 
     #[test]

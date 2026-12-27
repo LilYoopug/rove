@@ -244,13 +244,69 @@ impl Viewer {
         }
     }
 
-    /// "follow" | "orbit" | "fly" | "game".
+    /// "follow" | "orbit" | "fly" | "game" | "external".
     pub fn set_camera(&mut self, mode: &str) -> Result<(), JsValue> {
         let mode = CameraMode::parse(mode).ok_or_else(|| error("Unknown camera mode"))?;
         if let Some(inner) = self.inner.as_mut() {
             inner.viewer.set_camera(mode);
         }
         Ok(())
+    }
+
+    /// External mode's pose: eye `px, py, pz`, rotation quaternion `qx, qy,
+    /// qz, qw`, vertical field of view in degrees. Drawn as given (no easing)
+    /// from the next frame until the next call.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_camera_pose(&mut self, px: f64, py: f64, pz: f64, qx: f64, qy: f64, qz: f64, qw: f64, fov_deg: f64) {
+        if let Some(inner) = self.inner.as_mut() {
+            inner.viewer.set_camera_pose([px as f32, py as f32, pz as f32], [qx as f32, qy as f32, qz as f32, qw as f32], fov_deg as f32);
+        }
+    }
+
+    /// `[px, py, pz, qx, qy, qz, qw, fov_deg]`: the client's camera as the
+    /// stream draws it now, or null before the stream sent one.
+    pub fn stream_camera(&self) -> JsValue {
+        let Some((p, r, f)) = self.inner.as_ref().and_then(|i| i.viewer.stream_camera()) else { return JsValue::NULL };
+        p.iter().chain(r.iter()).chain(std::iter::once(&f)).map(|v| JsValue::from_f64(*v as f64)).collect::<Array>().into()
+    }
+
+    /// `{pos: [x, y, z], yaw, head: [x, y, z] | null, is_root, moving, predicted}`:
+    /// the local character's root as drawn now, or null.
+    pub fn local_root(&self) -> JsValue {
+        let Some(r) = self.inner.as_ref().and_then(|i| i.viewer.local_root()) else { return JsValue::NULL };
+        let o = Object::new();
+        let arr = |v: glam::Vec3| v.to_array().iter().map(|n| JsValue::from_f64(*n as f64)).collect::<Array>();
+        set(&o, "pos", arr(r.position));
+        set(&o, "yaw", r.yaw);
+        set(&o, "head", r.head.map(|h| JsValue::from(arr(h))).unwrap_or(JsValue::NULL));
+        set(&o, "is_root", r.is_root);
+        set(&o, "moving", r.moving);
+        set(&o, "predicted", false);
+        o.into()
+    }
+
+    /// How far a ray goes before a solid part (characters and see-through
+    /// parts let it pass), up to `max`; null when nothing is that close.
+    #[allow(clippy::too_many_arguments)]
+    pub fn raycast(&self, ox: f64, oy: f64, oz: f64, dx: f64, dy: f64, dz: f64, max: f64) -> JsValue {
+        self.inner
+            .as_ref()
+            .and_then(|i| i.viewer.raycast([ox as f32, oy as f32, oz as f32], [dx as f32, dy as f32, dz as f32], max as f32))
+            .map(|d| JsValue::from_f64(d as f64))
+            .unwrap_or(JsValue::NULL)
+    }
+
+    /// `[x, y, visible]`: a point of the world in canvas CSS pixels.
+    pub fn project(&self, x: f64, y: f64, z: f64) -> Array {
+        let (sx, sy, visible) = self.inner.as_ref().map(|i| i.viewer.project([x as f32, y as f32, z as f32])).unwrap_or((0.0, 0.0, false));
+        [JsValue::from_f64(sx as f64), JsValue::from_f64(sy as f64), JsValue::from_bool(visible)].into_iter().collect()
+    }
+
+    /// Don't draw the local character (first person: the camera is in its head).
+    pub fn hide_local(&mut self, hide: bool) {
+        if let Some(inner) = self.inner.as_mut() {
+            inner.viewer.hide_local(hide);
+        }
     }
 
     pub fn camera(&self) -> String {
