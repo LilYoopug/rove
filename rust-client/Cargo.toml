@@ -46,6 +46,8 @@ rbx_dom_weak = "=4.2.0"
 rbx_xml = "=3.0.1"
 flate2 = "=1.1.10"
 crc32fast = "1.5"
+# The 3D view reads meshes of version 7.00, most of which hold Draco-compressed geometry (pure Rust, no unsafe).
+draco-core = { version = "=2.7.1", default-features = false, features = ["decoder", "legacy_bitstream_decode", "edgebreaker_valence_decode"] }
 unicode-segmentation = "=1.13.3"
 unicode-bidi = "=0.3.18"
 unicode-linebreak = "=0.1.5"

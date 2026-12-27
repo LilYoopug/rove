@@ -120,6 +120,23 @@ impl Quality {
     }
 }
 
+/// How a mesh that arrives comes in: from the loading ghost to solid over this long (ms).
+pub const MESH_FADE_MS: f64 = 450.0;
+/// A part whose mesh is still coming shows as a faint rounded box this opaque
+/// (of the part's own opacity): where it is and how big, clearly not there yet.
+pub const GHOST_OPACITY: f32 = 0.2;
+
+/// The view's meshes (`viewer.mesh_progress()`): of the meshes its parts are
+/// drawn with now, how many it has, how many can't load (drawn as stand-ins),
+/// and how many are still coming.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MeshProgress {
+    pub needed: u32,
+    pub ready: u32,
+    pub failed: u32,
+    pub missing: u32,
+}
+
 /// What applying one frame did (`viewer.apply_frame`'s answer).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FrameInfo {
@@ -181,6 +198,8 @@ pub struct SceneView {
     pub camera: camera::Camera,
     mesh_info: HashMap<u64, MeshInfo>,
     failed: HashSet<u64>,
+    /// When each mesh arrived (the view's clock, ms): it fades in from there.
+    arrived: HashMap<u64, f64>,
     selected: Option<String>,
     selected_part: Option<u32>,
     last_now: Option<f64>,
@@ -223,6 +242,7 @@ impl Default for SceneView {
             camera: camera::Camera::new(),
             mesh_info: HashMap::new(),
             failed: HashSet::new(),
+            arrived: HashMap::new(),
             selected: None,
             selected_part: None,
             last_now: None,
@@ -421,7 +441,13 @@ impl SceneView {
 
     /// A mesh asset arrived (decoded RSM1).
     pub fn add_mesh_info(&mut self, id: u64, info: MeshInfo) {
-        self.mesh_info.insert(id, info);
+        if self.mesh_info.insert(id, info).is_none() {
+            // A mesh new to the view fades in; one it had before (dropped for
+            // room, sent again) is simply there.
+            if !self.arrived.contains_key(&id) {
+                self.arrived.insert(id, self.last_now.unwrap_or(0.0));
+            }
+        }
         self.failed.remove(&id);
     }
 
@@ -449,9 +475,46 @@ impl SceneView {
         ids
     }
 
-    /// Mesh ids the scene needs and the view neither has nor gave up on.
+    /// Mesh ids the scene needs and the view neither has nor gave up on,
+    /// those nearest the camera first (what to ask for first).
     pub fn missing_meshes(&self) -> Vec<u64> {
-        self.needed_meshes().into_iter().filter(|id| !self.mesh_info.contains_key(id) && !self.failed.contains(id)).collect()
+        let eye = self.camera.eye;
+        let mut nearest: HashMap<u64, f32> = HashMap::new();
+        for p in self.scene.parts.values() {
+            let Some(m) = p.mesh else { continue };
+            if m.mesh == 0 || !(m.kind == format::MeshKind::MeshPart || (m.kind == format::MeshKind::SpecialMesh && m.mesh_type == 5)) {
+                continue;
+            }
+            if self.mesh_info.contains_key(&m.mesh) || self.failed.contains(&m.mesh) {
+                continue;
+            }
+            let d = eye.distance_squared(Vec3::from(p.pose.position));
+            nearest.entry(m.mesh).and_modify(|e| *e = e.min(d)).or_insert(d);
+        }
+        let mut ids: Vec<(f32, u64)> = nearest.into_iter().map(|(id, d)| (d, id)).collect();
+        ids.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        ids.into_iter().map(|(_, id)| id).collect()
+    }
+
+    /// Of the meshes the scene's parts are drawn with: had, failed, still coming.
+    pub fn mesh_progress(&self) -> MeshProgress {
+        let mut p = MeshProgress::default();
+        for id in self.needed_meshes() {
+            p.needed += 1;
+            if self.mesh_info.contains_key(&id) {
+                p.ready += 1;
+            } else if self.failed.contains(&id) {
+                p.failed += 1;
+            } else {
+                p.missing += 1;
+            }
+        }
+        p
+    }
+
+    /// Whether the view gave up on this mesh.
+    pub fn mesh_has_failed(&self, id: u64) -> bool {
+        self.failed.contains(&id)
     }
 
     pub fn loaded_meshes(&self) -> usize {
@@ -700,7 +763,8 @@ impl SceneView {
         let eye = self.camera.eye;
         let t = self.draw_time;
         let hidden_group = if self.hide_local { self.scene.local_character().map(|c| c.id) } else { None };
-        let SceneView { scene, interp, mesh_info, list, picks, buckets, blend, selected_part, drawn, .. } = self;
+        let clock = self.last_now.unwrap_or(0.0);
+        let SceneView { scene, interp, mesh_info, failed, arrived, list, picks, buckets, blend, selected_part, drawn, .. } = self;
         list.clear();
         picks.clear();
         blend.clear();
@@ -711,7 +775,7 @@ impl SceneView {
         ids.sort_unstable();
         for id in ids {
             let p = &scene.parts[&id];
-            let opacity = 1.0 - p.look.transparency as f32 / 255.0;
+            let mut opacity = 1.0 - p.look.transparency as f32 / 255.0;
             let mat = materials::material(p.look.material);
             if opacity < 0.015 && mat.class != materials::class::FORCEFIELD {
                 continue;
@@ -721,14 +785,35 @@ impl SceneView {
             }
             let pose = drawn.get(&id).copied().or_else(|| interp.pose(id, t)).unwrap_or(p.pose);
             let mut geo = meshes::geometry(&p.look, p.mesh.as_ref(), |mid| mesh_info.get(&mid).copied());
-            if geo.waiting_for.is_some() && p.look.flags & part_flags::CHARACTER != 0 {
-                // A character's mesh that isn't here (still coming, or one the worker
-                // can't decode): an accessory shows nothing rather than a box over the
-                // head, and a head shows the classic round head.
-                match p.name.as_str() {
-                    "Handle" => continue,
-                    "Head" => geo = meshes::head_geometry(Vec3::from(p.look.size)),
-                    _ => {}
+            // Shadows only from what is really there.
+            let mut ghost = false;
+            if let Some(waiting) = geo.waiting_for {
+                if p.look.flags & part_flags::CHARACTER != 0 && matches!(p.name.as_str(), "Handle" | "Head") {
+                    // A character's mesh that isn't here (still coming, or one that
+                    // can't load): an accessory shows nothing rather than a box over
+                    // the head, and a head shows the classic round head.
+                    if p.name == "Handle" {
+                        continue;
+                    }
+                    geo = meshes::head_geometry(Vec3::from(p.look.size));
+                } else if failed.contains(&waiting) {
+                    // Can't load: a solid rounded stand-in of the part's size and colour.
+                    geo.key = MeshKey::Rounded;
+                } else {
+                    // Still coming: a faint rounded ghost where it will be.
+                    geo.key = MeshKey::Rounded;
+                    opacity *= GHOST_OPACITY;
+                    ghost = true;
+                }
+            } else if let MeshKey::Asset(mid) = geo.key {
+                // Just arrived: it grows from the ghost to solid.
+                if let Some(at) = arrived.get(&mid) {
+                    let k = ((clock - at) / MESH_FADE_MS).clamp(0.0, 1.0) as f32;
+                    if k < 1.0 {
+                        let eased = k * k * (3.0 - 2.0 * k);
+                        opacity *= GHOST_OPACITY + (1.0 - GHOST_OPACITY) * eased;
+                        ghost = k < 0.5;
+                    }
                 }
             }
             let tint = |c: u8, k: f32| (c as f32 * k).round().clamp(0.0, 255.0) as u8;
@@ -737,7 +822,7 @@ impl SceneView {
             if *selected_part == Some(id) {
                 fl |= flags::SELECTED;
             }
-            if p.look.flags & part_flags::CAST_SHADOW != 0 && materials::shadows(&mat, opacity) {
+            if !ghost && p.look.flags & part_flags::CAST_SHADOW != 0 && materials::shadows(&mat, opacity) {
                 fl |= flags::CAST_SHADOW;
             }
             if p.look.flags & part_flags::CHARACTER != 0 {
@@ -769,7 +854,7 @@ impl SceneView {
                 rotation: quat(pose.rotation),
                 half: Vec3::from(p.look.size) * 0.5,
                 ball: geo.key == MeshKey::Ball && p.look.shape == Shape::Ball,
-                solid: opacity >= 0.5 && p.look.flags & part_flags::CHARACTER == 0 && mat.class != materials::class::FORCEFIELD,
+                solid: !ghost && opacity >= 0.5 && p.look.flags & part_flags::CHARACTER == 0 && mat.class != materials::class::FORCEFIELD,
             });
             if *selected_part == Some(id) {
                 selection_box(&mut list.lines, Vec3::from(pose.position), quat(pose.rotation), Vec3::from(p.look.size) * 0.5 + Vec3::splat(0.06));
@@ -955,6 +1040,25 @@ impl QualityChoice {
     }
 }
 
+/// The meshes in a pushed container (see [`Viewer::add_meshes`]).
+pub fn mesh_container(bytes: &[u8]) -> Result<Vec<(u64, &[u8])>, format::Error> {
+    let Some(mut rest) = bytes.strip_prefix(b"RMB1") else { return Err(format::Error::BadMagic) };
+    let mut out = Vec::new();
+    while !rest.is_empty() {
+        if rest.len() < 12 {
+            return Err(format::Error::Truncated);
+        }
+        let id = u64::from_le_bytes(rest[..8].try_into().unwrap());
+        let len = u32::from_le_bytes(rest[8..12].try_into().unwrap()) as usize;
+        // 12 + len can pass usize::MAX on wasm32 (a damaged length).
+        let end = len.checked_add(12).ok_or(format::Error::Truncated)?;
+        let blob = rest.get(12..end).ok_or(format::Error::Truncated)?;
+        out.push((id, blob));
+        rest = &rest[end..];
+    }
+    Ok(out)
+}
+
 /// Mesh assets kept on the GPU beyond what the scene uses (LRU by id): 96 MiB.
 const MESH_BUDGET: u64 = 96 * 1024 * 1024;
 
@@ -1059,6 +1163,25 @@ impl Viewer {
 
     pub fn missing_meshes(&self) -> Vec<u64> {
         self.view.missing_meshes()
+    }
+
+    pub fn mesh_progress(&self) -> MeshProgress {
+        self.view.mesh_progress()
+    }
+
+    /// Meshes that came with a frame (a scene_pull answer's `mesh`): the
+    /// container "RMB1" then, per mesh, `id:u64 len:u32 rsm1[len]`. Each is
+    /// added (or marked failed when its blob doesn't read); the answer is
+    /// how many were added. A damaged container stops at the damage.
+    pub fn add_meshes(&mut self, bytes: &[u8]) -> Result<u32, format::Error> {
+        let mut added = 0;
+        for (id, blob) in mesh_container(bytes)? {
+            match self.add_mesh(id, blob) {
+                Ok(()) => added += 1,
+                Err(_) => self.mesh_failed(id),
+            }
+        }
+        Ok(added)
     }
 
     /// Over budget: drop the meshes the scene no longer uses, oldest first.
@@ -1265,10 +1388,14 @@ mod tests {
         v.add_mesh_info(42, MeshInfo { min: Vec3::splat(-1.0), max: Vec3::splat(1.0), vertices: 3, triangles: 1 });
         v.mesh_failed(43);
         assert!(v.missing_meshes().is_empty());
+        assert_eq!(v.mesh_progress(), MeshProgress { needed: 2, ready: 1, failed: 1, missing: 0 });
+        // Past the fade-in.
+        v.update(1000.0);
         v.build(Quality::Low, true);
         let keys: Vec<MeshKey> = v.list.opaque.iter().map(|b| b.key).collect();
         assert!(keys.contains(&MeshKey::Asset(42)));
-        assert!(!keys.contains(&MeshKey::Asset(43)), "a failed mesh draws as its box");
+        assert!(!keys.contains(&MeshKey::Asset(43)));
+        assert!(keys.contains(&MeshKey::Rounded), "a failed mesh draws as a rounded stand-in");
     }
 
     #[test]
@@ -1441,8 +1568,79 @@ mod tests {
         v.mesh_failed(52);
         v.build(Quality::Low, true);
         let keys: Vec<(MeshKey, u32)> = v.list.opaque.iter().map(|b| (b.key, b.count)).collect();
-        // The hat is gone, the head is round, a world part keeps its box.
-        assert_eq!(keys, vec![(MeshKey::Block, 1), (MeshKey::Head, 1)]);
+        // The hat is gone, the head is round, a world part gets its rounded stand-in.
+        assert_eq!(keys, vec![(MeshKey::Head, 1), (MeshKey::Rounded, 1)]);
+    }
+
+    #[test]
+    fn a_mesh_still_coming_is_a_faint_ghost_and_fades_in_when_it_arrives() {
+        let mesh = format::MeshRef { kind: format::MeshKind::MeshPart, mesh_type: 0, mesh: 7, texture: 0, scale: [1.0; 3], offset: [0.0; 3], vertex_color: [1.0; 3] };
+        let mut v = view_with(vec![part(1, 0.0, 0, 256), Record::PartMesh { id: 1, mesh }]);
+        v.update(100.0);
+        v.build(Quality::High, true);
+        // Loading: no solid box, a faint rounded ghost that casts no shadow and stops no click.
+        assert!(v.list.opaque.is_empty());
+        let ghost = v.list.instances[v.list.blended[0].start as usize];
+        assert_eq!(v.list.blended[0].key, MeshKey::Rounded);
+        assert_eq!(ghost.color[3], (GHOST_OPACITY * 255.0).round() as u8);
+        assert_eq!(ghost.params[2] & draw::flags::CAST_SHADOW, 0);
+        assert_eq!(v.mesh_progress(), MeshProgress { needed: 1, ready: 0, failed: 0, missing: 1 });
+        // It arrives at 100 ms: half-way through the fade it is the mesh, part see-through.
+        v.add_mesh_info(7, MeshInfo { min: Vec3::splat(-1.0), max: Vec3::splat(1.0), vertices: 3, triangles: 1 });
+        v.update(100.0 + MESH_FADE_MS / 2.0);
+        v.build(Quality::High, true);
+        let b = v.list.blended[0];
+        assert_eq!(b.key, MeshKey::Asset(7));
+        let a = v.list.instances[b.start as usize].color[3];
+        assert!(a > 100 && a < 255, "{a}");
+        // Then solid.
+        v.update(100.0 + MESH_FADE_MS + 1.0);
+        v.build(Quality::High, true);
+        assert!(v.list.blended.is_empty());
+        assert_eq!(v.list.opaque[0].key, MeshKey::Asset(7));
+        assert_ne!(v.list.instances[v.list.opaque[0].start as usize].params[2] & draw::flags::CAST_SHADOW, 0);
+        assert_eq!(v.mesh_progress(), MeshProgress { needed: 1, ready: 1, failed: 0, missing: 0 });
+        // Dropped for room and sent again: no second fade.
+        v.forget_mesh(7);
+        v.add_mesh_info(7, MeshInfo { min: Vec3::splat(-1.0), max: Vec3::splat(1.0), vertices: 3, triangles: 1 });
+        v.build(Quality::High, true);
+        assert!(v.list.blended.is_empty());
+    }
+
+    #[test]
+    fn missing_meshes_come_nearest_the_camera_first() {
+        let mesh = |id| format::MeshRef { kind: format::MeshKind::MeshPart, mesh_type: 0, mesh: id, texture: 0, scale: [1.0; 3], offset: [0.0; 3], vertex_color: [1.0; 3] };
+        let mut v = view_with(vec![
+            part(1, 300.0, 0, 256), Record::PartMesh { id: 1, mesh: mesh(1) },
+            part(2, 5.0, 0, 256), Record::PartMesh { id: 2, mesh: mesh(99) },
+            part(3, 60.0, 0, 256), Record::PartMesh { id: 3, mesh: mesh(50) },
+            part(4, 2.0, 0, 256), Record::PartMesh { id: 4, mesh: mesh(1) },
+        ]);
+        v.camera.eye = Vec3::ZERO;
+        // 1 is used by the nearest part (x 2), then 99 (x 5), then 50 (x 60).
+        assert_eq!(v.missing_meshes(), vec![1, 99, 50]);
+    }
+
+    #[test]
+    fn pushed_mesh_containers_read_or_fail_without_panicking() {
+        let blob = format::mesh::encode(&format::mesh::Mesh { positions: vec![[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], normals: vec![], uvs: vec![], indices: vec![0, 1, 2] }).unwrap();
+        let mut c = b"RMB1".to_vec();
+        for id in [5u64, 6] {
+            c.extend_from_slice(&id.to_le_bytes());
+            c.extend_from_slice(&(blob.len() as u32).to_le_bytes());
+            c.extend_from_slice(&blob);
+        }
+        let got = mesh_container(&c).unwrap();
+        assert_eq!(got.iter().map(|(id, b)| (*id, b.len())).collect::<Vec<_>>(), vec![(5, blob.len()), (6, blob.len())]);
+        assert!(mesh_container(b"RMB1").unwrap().is_empty());
+        assert!(mesh_container(b"XXXX").is_err());
+        for cut in 4..c.len() {
+            let _ = mesh_container(&c[..cut]);
+        }
+        let mut huge = b"RMB1".to_vec();
+        huge.extend_from_slice(&1u64.to_le_bytes());
+        huge.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert!(mesh_container(&huge).is_err());
     }
 
     #[test]

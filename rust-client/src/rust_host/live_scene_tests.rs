@@ -586,3 +586,48 @@ fn a_viewer_that_asks_gets_the_clock_and_the_local_characters_movement() {
     assert_eq!(cs.walk_speed, 0.0);
     assert!(cs.flags & format::char_flags::ANCHORED != 0);
 }
+
+#[test]
+fn the_meshes_a_view_needs_are_those_of_the_parts_it_shows_now() {
+    // The worker's "meshes loading" counted every mesh a view had ever sent,
+    // so a part that left before the page asked for its mesh (a character
+    // leaving, the part budget swapping far parts for near ones) left a mesh
+    // "loading" forever (Brookhaven, 26 Dec 2026: 199 of them).
+    let (lua, world) = setup_with(vec![
+        json!({"id":"near","class_name":"MeshPart","name":"Near","parent":"ws","properties":{
+            "MeshId":"rbxassetid://111","Size":{"$vector3":[2,2,2]},
+            "CFrame":{"$cframe":{"position":[5,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}}}}),
+        json!({"id":"far","class_name":"MeshPart","name":"Far","parent":"ws","properties":{
+            "MeshId":"rbxassetid://222","Size":{"$vector3":[2,2,2]},
+            "CFrame":{"$cframe":{"position":[60,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}}}}),
+        json!({"id":"twin","class_name":"MeshPart","name":"Twin","parent":"ws","properties":{
+            "MeshId":"rbxassetid://222","Size":{"$vector3":[2,2,2]},
+            "CFrame":{"$cframe":{"position":[2,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}}}}),
+    ]);
+    run(&lua, r#"
+        -- A SpecialMesh that isn't a FileMesh draws its own shape: its MeshId is never fetched.
+        local p = Instance.new("Part"); p.Name = "Ball"; p.Position = Vector3.new(0, 3, 0)
+        local m = Instance.new("SpecialMesh"); m.MeshType = Enum.MeshType.Sphere; m.MeshId = "rbxassetid://333"; m.Parent = p
+        p.Parent = workspace
+        local h = Instance.new("Part"); h.Name = "Hat"; h.Position = Vector3.new(0, 1, 0)
+        local f = Instance.new("SpecialMesh"); f.MeshType = Enum.MeshType.FileMesh; f.MeshId = "rbxassetid://444"; f.Parent = h
+        h.Parent = workspace
+    "#);
+    let mut viewer = Viewer::new(settings(Focus::Point([0.0; 3]), 100.0));
+    viewer.settle(&world);
+    let uses = viewer.view.mesh_uses();
+    let mut ids: Vec<u64> = uses.keys().copied().collect();
+    ids.sort_unstable();
+    assert_eq!(ids, vec![111, 222, 444]);
+    // 222's nearest part is the twin, 2 studs away.
+    assert!((uses[&222] - 4.0).abs() < 1e-3 && (uses[&111] - 25.0).abs() < 1e-3, "{uses:?}");
+    // Parts leave: their meshes go from what the view needs.
+    run(&lua, "workspace.Near:Destroy(); workspace.Twin:Destroy(); workspace.Hat.Mesh.MeshId = 'rbxassetid://555'");
+    viewer.settle(&world);
+    let mut ids: Vec<u64> = viewer.view.mesh_uses().keys().copied().collect();
+    ids.sort_unstable();
+    assert_eq!(ids, vec![222, 555]);
+    run(&lua, "workspace.Far.Position = Vector3.new(5000, 0, 0)");
+    viewer.settle(&world);
+    assert!(!viewer.view.mesh_uses().contains_key(&222), "culled: not needed");
+}
