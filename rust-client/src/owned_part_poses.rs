@@ -108,17 +108,7 @@ fn owner(value: &Value) -> Option<u64> {
         .filter(|n| *n > 0 && *n < u32::MAX as u64)
 }
 fn is_a(class: &str, target: &str, parents: &HashMap<String, String>) -> bool {
-    let mut current = class;
-    for _ in 0..128 {
-        if current == target {
-            return true;
-        }
-        let Some(parent) = parents.get(current) else {
-            return false;
-        };
-        current = parent;
-    }
-    false
+    crate::owned_part_scene::class_isa(class, target, parents)
 }
 
 // Unresolved ancestry is not evidence that a joint is inactive. Keep the
