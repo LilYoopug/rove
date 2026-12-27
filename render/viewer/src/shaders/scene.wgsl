@@ -9,6 +9,18 @@
 const FLAG_SELECTED: u32 = 1u;
 const FLAG_CAST_SHADOW: u32 = 2u;
 const FLAG_TRUSS: u32 = 8u;
+const FLAG_TEX_MULTIPLY: u32 = 16u;
+const FLAG_TEX_CUTOUT: u32 = 32u;
+
+// The textured pipelines' images (draw.rs `TexSet`): straight from Roblox's
+// files, RGBA8 with premultiplied alpha, every mip level.
+@group(1) @binding(0) var t_base: texture_2d<f32>;
+@group(1) @binding(1) var t_pants: texture_2d<f32>;
+@group(1) @binding(2) var t_shirt: texture_2d<f32>;
+@group(1) @binding(3) var t_graphic: texture_2d<f32>;
+@group(1) @binding(4) var t_face: texture_2d<f32>;
+@group(1) @binding(5) var s_repeat: sampler;
+@group(1) @binding(6) var s_clamp: sampler;
 
 // Lighting classes (materials.rs `class`).
 const CLASS_PLASTIC: u32 = 0u;
@@ -34,6 +46,8 @@ struct VertexIn {
     @location(6) color: vec4<f32>,
     // x lighting class, y Reflectance * 255, z flags, w surface pattern
     @location(7) params: vec4<u32>,
+    // texture coordinates (0, 0 = the image's top left)
+    @location(8) uv: vec2<f32>,
 }
 
 struct VertexOut {
@@ -44,6 +58,10 @@ struct VertexOut {
     @location(3) local_normal: vec3<f32>,
     @location(4) color: vec4<f32>,
     @location(5) @interpolate(flat) params: vec4<u32>,
+    @location(6) uv: vec2<f32>,
+    // where on the mesh's own unit box (-0.5 .. 0.5) the point is: a face
+    // decal is projected onto the box's front
+    @location(7) unit: vec3<f32>,
 }
 
 fn rotate(q: vec4<f32>, v: vec3<f32>) -> vec3<f32> {
@@ -70,6 +88,8 @@ fn vs_main(v: VertexIn) -> VertexOut {
     out.local_normal = local_normal;
     out.color = v.color;
     out.params = v.params;
+    out.uv = v.uv;
+    out.unit = v.position;
     return out;
 }
 
@@ -239,6 +259,72 @@ fn detail(kind: u32, p: vec3<f32>, n: vec3<f32>) -> Detail {
 
 @fragment
 fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    var ln = in.local_normal;
+    if (!front) {
+        ln = -ln;
+    }
+    let d = detail(in.params.w, in.local, ln);
+    return shade(in, front, to_linear(in.color.rgb) * d.tint, in.color.a, d);
+}
+
+fn unpremultiply(c: vec4<f32>) -> vec4<f32> {
+    return vec4<f32>(c.rgb / max(c.a, 0.004), c.a);
+}
+
+// Over `under` (linear), an image's straight sRGB colour by its alpha.
+fn over(under: vec3<f32>, layer: vec4<f32>, weight: f32) -> vec3<f32> {
+    return mix(under, to_linear(layer.rgb), clamp(layer.a * weight, 0.0, 1.0));
+}
+
+// Parts with images: the mesh's texture with its coordinates, then (character
+// body parts) pants, shirt and T-shirt from the clothing template, then the
+// face on the head's front, each over what is under it, so the skin (the
+// part's colour) shows where the clothes are see-through. Every image is
+// read first, in uniform control flow.
+@fragment
+fn fs_textured(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    let base = unpremultiply(textureSample(t_base, s_repeat, in.uv));
+    let pants = unpremultiply(textureSample(t_pants, s_clamp, in.uv));
+    let shirt = unpremultiply(textureSample(t_shirt, s_clamp, in.uv));
+    // The T-shirt fills the template's torso front (231, 74, 128 x 128 of 585 x 559).
+    let guv = (in.uv * vec2<f32>(585.0, 559.0) - vec2<f32>(231.0, 74.0)) / 128.0;
+    let graphic = unpremultiply(textureSample(t_graphic, s_clamp, guv));
+    // The face: the box's front (-Z) seen from outside, its left at +X.
+    let fuv = vec2<f32>(0.5 - in.unit.x, 0.5 - in.unit.y);
+    let face = unpremultiply(textureSample(t_face, s_clamp, fuv));
+
+    let flags = in.params.z;
+    var albedo = to_linear(in.color.rgb);
+    var alpha = in.color.a;
+    if ((flags & FLAG_TEX_MULTIPLY) != 0u) {
+        // SpecialMesh: the texture is the colour, VertexColor tints it.
+        albedo = to_linear(base.rgb) * albedo;
+        alpha = alpha * base.a;
+    } else if ((flags & FLAG_TEX_CUTOUT) != 0u) {
+        albedo = to_linear(base.rgb);
+        alpha = alpha * base.a;
+    } else {
+        albedo = over(albedo, base, 1.0);
+    }
+    albedo = over(albedo, pants, 1.0);
+    albedo = over(albedo, shirt, 1.0);
+    let inside = all(guv >= vec2<f32>(0.0)) && all(guv <= vec2<f32>(1.0));
+    albedo = over(albedo, graphic, select(0.0, 1.0, inside));
+    var ln = in.local_normal;
+    if (!front) {
+        ln = -ln;
+    }
+    let on_front = all(fuv >= vec2<f32>(0.0)) && all(fuv <= vec2<f32>(1.0)) && in.unit.z < 0.0;
+    albedo = over(albedo, face, select(0.0, smoothstep(0.05, 0.35, -ln.z), on_front));
+    if ((flags & (FLAG_TEX_MULTIPLY | FLAG_TEX_CUTOUT)) != 0u && alpha < 0.3 && in.color.a > 0.99) {
+        // See-through texels of an opaque part: cut out.
+        discard;
+    }
+    return shade(in, front, albedo, alpha, Detail(1.0, 0.0, 0.0));
+}
+
+// Light, reflections, fog: everything after the surface's colour.
+fn shade(in: VertexOut, front: bool, albedo_in: vec3<f32>, alpha_in: f32, d: Detail) -> vec4<f32> {
     let mat_class = in.params.x;
     let reflectance = f32(in.params.y) / 255.0;
     let flags = in.params.z;
@@ -259,9 +345,8 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     let to_cam = frame.camera.xyz - in.world;
     let dist = length(to_cam);
     let v = to_cam / max(dist, 0.0001);
-    let d = detail(in.params.w, in.local, ln);
-    var albedo = to_linear(in.color.rgb) * d.tint;
-    var alpha = in.color.a;
+    var albedo = albedo_in;
+    var alpha = alpha_in;
 
     var rough = 0.62;
     var spec = 0.35;

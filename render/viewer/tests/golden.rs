@@ -45,6 +45,7 @@ fn fixture_scenes_match_their_golden_images() {
     std::fs::create_dir_all(&dir).unwrap();
     let showcase = synth::showcase();
     let sunset = synth::sunset();
+    let outfit = synth::outfit();
     type Setup = Box<dyn Fn(&mut rove_render::camera::Camera)>;
     type Case<'a> = (&'a str, &'a Recording, f64, Quality, Setup);
     let cases: Vec<Case> = vec![
@@ -64,6 +65,33 @@ fn fixture_scenes_match_their_golden_images() {
         ),
         ("showcase-low", &showcase, 4000.0, Quality::Low, Box::new(|c| c.set_mode(CameraMode::Game))),
         ("sunset-game", &sunset, 5000.0, Quality::High, Box::new(|c| c.set_mode(CameraMode::Game))),
+        // Clothing, faces and mesh textures (R6 boxes, R15-like meshes, one image that fails).
+        (
+            "outfit-front",
+            &outfit,
+            3500.0,
+            Quality::High,
+            Box::new(|c| {
+                c.set_mode(CameraMode::Orbit);
+                c.orbit_centre = Some(glam::Vec3::new(0.0, 3.2, 0.0));
+                c.yaw = 0.0;
+                c.pitch = -0.1;
+                c.distance = 10.0;
+            }),
+        ),
+        (
+            "outfit-back-low",
+            &outfit,
+            3500.0,
+            Quality::Low,
+            Box::new(|c| {
+                c.set_mode(CameraMode::Orbit);
+                c.orbit_centre = Some(glam::Vec3::new(0.0, 3.0, 0.0));
+                c.yaw = 2.6;
+                c.pitch = -0.35;
+                c.distance = 11.0;
+            }),
+        ),
     ];
     let mut failures = vec![];
     for (name, rec, t, quality, setup) in cases {

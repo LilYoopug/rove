@@ -33,6 +33,41 @@ pub mod flags {
     pub const CAST_SHADOW: u8 = 2;
     pub const CHARACTER: u8 = 4;
     pub const TRUSS: u8 = 8;
+    /// The base texture replaces the colour, which tints it (a SpecialMesh's
+    /// TextureId times VertexColor); its alpha cuts the surface out. Else it
+    /// lies over the part's colour (a MeshPart's TextureID).
+    pub const TEX_MULTIPLY: u8 = 16;
+    /// The base texture's alpha cuts the surface out (SurfaceAppearance
+    /// AlphaMode Transparency) and its colour is the surface's.
+    pub const TEX_CUTOUT: u8 = 32;
+}
+
+/// The images one batch is drawn with (bind group 1), by asset id; 0 = none
+/// (a transparent image). Only images the GPU has are named here, so a
+/// missing or failed one simply isn't drawn.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct TexSet {
+    /// The mesh's own texture, drawn with its texture coordinates.
+    pub base: u64,
+    /// Clothing templates (585 x 559), with the same coordinates.
+    pub pants: u64,
+    pub shirt: u64,
+    /// The T-shirt, in the template's torso-front rectangle.
+    pub graphic: u64,
+    /// The face, projected onto the front of the part's box.
+    pub face: u64,
+}
+
+impl TexSet {
+    pub const NONE: TexSet = TexSet { base: 0, pants: 0, shirt: 0, graphic: 0, face: 0 };
+
+    pub fn is_none(&self) -> bool {
+        *self == TexSet::NONE
+    }
+
+    pub fn ids(&self) -> [u64; 5] {
+        [self.base, self.shirt, self.pants, self.graphic, self.face]
+    }
 }
 
 #[repr(C)]
@@ -69,6 +104,8 @@ pub struct Uniforms {
 pub struct Batch {
     pub key: MeshKey,
     pub two_sided: bool,
+    /// Its textures (`TexSet::NONE`: the untextured pipelines).
+    pub tex: TexSet,
     pub start: u32,
     pub count: u32,
 }
@@ -101,6 +138,11 @@ pub struct DrawStats {
     pub instances: u32,
 }
 
+struct GpuImage {
+    view: wgpu::TextureView,
+    bytes: u64,
+}
+
 struct GpuMesh {
     vertex: wgpu::Buffer,
     index: wgpu::Buffer,
@@ -114,6 +156,11 @@ struct Pipes {
     opaque_two_sided: wgpu::RenderPipeline,
     blended: wgpu::RenderPipeline,
     blended_two_sided: wgpu::RenderPipeline,
+    /// The same with textures (bind group 1, `fs_textured`).
+    opaque_tex: wgpu::RenderPipeline,
+    opaque_tex_two_sided: wgpu::RenderPipeline,
+    blended_tex: wgpu::RenderPipeline,
+    blended_tex_two_sided: wgpu::RenderPipeline,
     sky: wgpu::RenderPipeline,
     lines: wgpu::RenderPipeline,
 }
@@ -181,6 +228,17 @@ pub struct Renderer {
     meshes: HashMap<MeshKey, GpuMesh>,
     /// GPU bytes held by mesh assets (primitives not counted).
     pub mesh_bytes: u64,
+    tex_layout: wgpu::BindGroupLayout,
+    repeat_sampler: wgpu::Sampler,
+    clamp_sampler: wgpu::Sampler,
+    /// A 1 x 1 see-through image for a texture slot with nothing in it.
+    empty: wgpu::TextureView,
+    images: HashMap<u64, GpuImage>,
+    /// Bind groups by the images they hold, and the frame each was last drawn in.
+    groups: HashMap<TexSet, (wgpu::BindGroup, u64)>,
+    frames: u64,
+    /// GPU bytes held by images (every mip level).
+    pub image_bytes: u64,
     glow: GlowPipes,
     glow_targets: Option<GlowTargets>,
 }
@@ -289,7 +347,7 @@ fn shader(device: &wgpu::Device, label: &str, body: &str) -> wgpu::ShaderModule 
     device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(source.into()) })
 }
 
-const VERTEX_ATTRIBUTES: [wgpu::VertexAttribute; 2] = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3];
+const VERTEX_ATTRIBUTES: [wgpu::VertexAttribute; 3] = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 8 => Float32x2];
 const INSTANCE_ATTRIBUTES: [wgpu::VertexAttribute; 6] =
     wgpu::vertex_attr_array![2 => Float32x4, 3 => Float32x3, 4 => Float32x3, 5 => Float32x3, 6 => Unorm8x4, 7 => Uint8x4];
 const LINE_ATTRIBUTES: [wgpu::VertexAttribute; 2] = wgpu::vertex_attr_array![0 => Float32x3, 1 => Unorm8x4];
@@ -376,7 +434,23 @@ impl Renderer {
         });
         let (shadow_view, size) = shadow_texture(device, shadow_size);
         let main_group = main_group(device, &main_layout, &uniform, &shadow_view, &shadow_sampler);
-        let pipes = pipes(device, &main_layout, &scene_module, &sky_module, &line_module, format, samples);
+        let tex_layout = tex_layout(device);
+        let pipes = pipes(device, &main_layout, &tex_layout, &scene_module, &sky_module, &line_module, format, samples);
+        let sampler = |label: &str, mode: wgpu::AddressMode| {
+            device.create_sampler(&wgpu::SamplerDescriptor {
+                label: Some(label),
+                address_mode_u: mode,
+                address_mode_v: mode,
+                address_mode_w: mode,
+                mag_filter: wgpu::FilterMode::Linear,
+                min_filter: wgpu::FilterMode::Linear,
+                mipmap_filter: wgpu::MipmapFilterMode::Linear,
+                ..Default::default()
+            })
+        };
+        let repeat_sampler = sampler("rove texture (repeat)", wgpu::AddressMode::Repeat);
+        let clamp_sampler = sampler("rove texture (clamp)", wgpu::AddressMode::ClampToEdge);
+        let empty = image_texture(device, 1, 1, 1).create_view(&wgpu::TextureViewDescriptor::default());
         let encode_srgb = format.remove_srgb_suffix() == format;
         let glow = glow_pipes(device, &main_layout, &scene_module, format, encode_srgb);
         Renderer {
@@ -401,6 +475,14 @@ impl Renderer {
             lines: GrowBuffer::new(device, "rove lines", wgpu::BufferUsages::VERTEX, 4 * 1024),
             meshes: HashMap::new(),
             mesh_bytes: 0,
+            tex_layout,
+            repeat_sampler,
+            clamp_sampler,
+            empty,
+            images: HashMap::new(),
+            groups: HashMap::new(),
+            frames: 0,
+            image_bytes: 0,
             glow,
             glow_targets: None,
         }
@@ -420,7 +502,7 @@ impl Renderer {
             return;
         }
         self.samples = samples;
-        self.pipes = pipes(device, &self.main_layout, &self.scene_module, &self.sky_module, &self.line_module, self.format, samples);
+        self.pipes = pipes(device, &self.main_layout, &self.tex_layout, &self.scene_module, &self.sky_module, &self.line_module, self.format, samples);
         self.targets = None;
     }
 
@@ -471,6 +553,91 @@ impl Renderer {
                 self.mesh_bytes -= old.bytes;
             }
         }
+    }
+
+    pub fn has_image(&self, id: u64) -> bool {
+        self.images.contains_key(&id)
+    }
+
+    /// Uploads an image (every level of it) as asset `id`.
+    pub fn upload_image(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, id: u64, image: &crate::textures::Image) {
+        if id == 0 || image.levels.is_empty() {
+            return;
+        }
+        let texture = image_texture(device, image.width, image.height, image.levels.len() as u32);
+        for (level, (w, h, pixels)) in image.levels.iter().enumerate() {
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo { texture: &texture, mip_level: level as u32, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                pixels,
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: Some(*h) },
+                wgpu::Extent3d { width: *w, height: *h, depth_or_array_layers: 1 },
+            );
+        }
+        let bytes = image.bytes();
+        self.remove_image(id);
+        self.images.insert(id, GpuImage { view: texture.create_view(&wgpu::TextureViewDescriptor::default()), bytes });
+        self.image_bytes += bytes;
+    }
+
+    pub fn remove_image(&mut self, id: u64) {
+        if let Some(old) = self.images.remove(&id) {
+            self.image_bytes -= old.bytes;
+            self.groups.retain(|set, _| !set.ids().contains(&id));
+        }
+    }
+
+    /// Images on the GPU and the bytes each takes.
+    pub fn image_sizes(&self) -> Vec<(u64, u64)> {
+        let mut out: Vec<(u64, u64)> = self.images.iter().map(|(id, i)| (*id, i.bytes)).collect();
+        out.sort_unstable();
+        out
+    }
+
+    /// Images on the GPU.
+    pub fn image_ids(&self) -> Vec<u64> {
+        let mut ids: Vec<u64> = self.images.keys().copied().collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    /// Bind groups for every texture set of `list` (made once, kept while drawn).
+    fn prepare_groups(&mut self, device: &wgpu::Device, list: &DrawList) {
+        self.frames += 1;
+        let frame = self.frames;
+        for batch in list.opaque.iter().chain(&list.blended) {
+            if batch.tex.is_none() {
+                continue;
+            }
+            if let Some(entry) = self.groups.get_mut(&batch.tex) {
+                entry.1 = frame;
+                continue;
+            }
+            let view = |id: u64| self.images.get(&id).map_or(&self.empty, |i| &i.view);
+            let set = batch.tex;
+            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("rove textures"),
+                layout: &self.tex_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(view(set.base)) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(view(set.pants)) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(view(set.shirt)) },
+                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(view(set.graphic)) },
+                    wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(view(set.face)) },
+                    wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::Sampler(&self.repeat_sampler) },
+                    wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Sampler(&self.clamp_sampler) },
+                ],
+            });
+            self.groups.insert(set, (group, frame));
+        }
+        // Sets nobody drew for a while go (a character left, an outfit changed).
+        if frame.is_multiple_of(120) {
+            self.groups.retain(|_, (_, used)| frame - *used < 600);
+        }
+    }
+
+    /// Texture sets with a bind group now.
+    pub fn texture_sets(&self) -> usize {
+        self.groups.len()
     }
 
     /// Mesh assets on the GPU.
@@ -562,6 +729,7 @@ impl Renderer {
         if glow {
             self.ensure_glow_targets(device, width, height);
         }
+        self.prepare_groups(device, list);
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(uniforms));
         self.instances.write(device, queue, bytemuck::cast_slice(&list.instances));
         self.lines.write(device, queue, bytemuck::cast_slice(&list.lines));
@@ -608,22 +776,48 @@ impl Renderer {
                 ..Default::default()
             });
             pass.set_bind_group(0, &self.main_group, &[]);
-            let mut current: Option<bool> = None;
+            let mut current: Option<(bool, bool)> = None;
+            let mut bound: Option<TexSet> = None;
             for batch in &list.opaque {
-                if current != Some(batch.two_sided) {
-                    pass.set_pipeline(if batch.two_sided { &self.pipes.opaque_two_sided } else { &self.pipes.opaque });
-                    current = Some(batch.two_sided);
+                let textured = !batch.tex.is_none();
+                if current != Some((batch.two_sided, textured)) {
+                    let p = &self.pipes;
+                    pass.set_pipeline(match (batch.two_sided, textured) {
+                        (false, false) => &p.opaque,
+                        (true, false) => &p.opaque_two_sided,
+                        (false, true) => &p.opaque_tex,
+                        (true, true) => &p.opaque_tex_two_sided,
+                    });
+                    current = Some((batch.two_sided, textured));
+                }
+                if textured && bound != Some(batch.tex) {
+                    let Some((group, _)) = self.groups.get(&batch.tex) else { continue };
+                    pass.set_bind_group(1, group, &[]);
+                    bound = Some(batch.tex);
                 }
                 draw_batch(&mut pass, &self.meshes, &self.instances.buffer, batch, &mut stats);
             }
             pass.set_pipeline(&self.pipes.sky);
             pass.draw(0..3, 0..1);
             stats.draw_calls += 1;
-            let mut current: Option<bool> = None;
+            let mut current: Option<(bool, bool)> = None;
+            bound = None;
             for batch in &list.blended {
-                if current != Some(batch.two_sided) {
-                    pass.set_pipeline(if batch.two_sided { &self.pipes.blended_two_sided } else { &self.pipes.blended });
-                    current = Some(batch.two_sided);
+                let textured = !batch.tex.is_none();
+                if current != Some((batch.two_sided, textured)) {
+                    let p = &self.pipes;
+                    pass.set_pipeline(match (batch.two_sided, textured) {
+                        (false, false) => &p.blended,
+                        (true, false) => &p.blended_two_sided,
+                        (false, true) => &p.blended_tex,
+                        (true, true) => &p.blended_tex_two_sided,
+                    });
+                    current = Some((batch.two_sided, textured));
+                }
+                if textured && bound != Some(batch.tex) {
+                    let Some((group, _)) = self.groups.get(&batch.tex) else { continue };
+                    pass.set_bind_group(1, group, &[]);
+                    bound = Some(batch.tex);
                 }
                 draw_batch(&mut pass, &self.meshes, &self.instances.buffer, batch, &mut stats);
             }
@@ -727,9 +921,40 @@ fn main_group(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, uniform: &w
     })
 }
 
+/// Bind group 1 of the textured pipelines: base, pants, shirt, T-shirt and
+/// face images, a repeating and a clamping sampler (7 of WebGL2's 16 per stage
+/// with the shadow map).
+fn tex_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+    let image = |binding: u32| wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+        count: None,
+    };
+    let sampler = |binding: u32| wgpu::BindGroupLayoutEntry { binding, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None };
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("rove textures"), entries: &[image(0), image(1), image(2), image(3), image(4), sampler(5), sampler(6)] })
+}
+
+/// An RGBA8 image (`levels` mip levels) the shaders sample; they decode sRGB themselves.
+fn image_texture(device: &wgpu::Device, width: u32, height: u32, levels: u32) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("rove image"),
+        size: wgpu::Extent3d { width: width.max(1), height: height.max(1), depth_or_array_layers: 1 },
+        mip_level_count: levels.max(1),
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn pipes(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
+    tex_layout: &wgpu::BindGroupLayout,
     scene: &wgpu::ShaderModule,
     sky: &wgpu::ShaderModule,
     lines: &wgpu::ShaderModule,
@@ -737,18 +962,19 @@ fn pipes(
     samples: u32,
 ) -> Pipes {
     let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("rove main"), bind_group_layouts: &[Some(layout)], immediate_size: 0 });
+    let textured_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("rove textured"), bind_group_layouts: &[Some(layout), Some(tex_layout)], immediate_size: 0 });
     let buffers = part_buffers();
-    let part = |label: &str, cull: Option<wgpu::Face>, blend: Option<wgpu::BlendState>, write: bool| {
+    let part = |label: &str, cull: Option<wgpu::Face>, blend: Option<wgpu::BlendState>, write: bool, textured: bool| {
         device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some(label),
-            layout: Some(&pipeline_layout),
+            layout: Some(if textured { &textured_layout } else { &pipeline_layout }),
             vertex: wgpu::VertexState { module: scene, entry_point: Some("vs_main"), compilation_options: Default::default(), buffers: &buffers },
             primitive: primitive(wgpu::PrimitiveTopology::TriangleList, cull),
             depth_stencil: depth_state(DEPTH_FORMAT, write, wgpu::CompareFunction::Greater, wgpu::DepthBiasState::default()),
             multisample: multisample(samples),
             fragment: Some(wgpu::FragmentState {
                 module: scene,
-                entry_point: Some("fs_main"),
+                entry_point: Some(if textured { "fs_textured" } else { "fs_main" }),
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState { format, blend, write_mask: wgpu::ColorWrites::ALL })],
             }),
@@ -757,10 +983,14 @@ fn pipes(
         })
     };
     let alpha = Some(wgpu::BlendState::ALPHA_BLENDING);
-    let opaque = part("rove opaque", Some(wgpu::Face::Back), None, true);
-    let opaque_two_sided = part("rove opaque (two-sided)", None, None, true);
-    let blended = part("rove transparent", Some(wgpu::Face::Back), alpha, false);
-    let blended_two_sided = part("rove transparent (two-sided)", None, alpha, false);
+    let opaque = part("rove opaque", Some(wgpu::Face::Back), None, true, false);
+    let opaque_two_sided = part("rove opaque (two-sided)", None, None, true, false);
+    let blended = part("rove transparent", Some(wgpu::Face::Back), alpha, false, false);
+    let blended_two_sided = part("rove transparent (two-sided)", None, alpha, false, false);
+    let opaque_tex = part("rove opaque textured", Some(wgpu::Face::Back), None, true, true);
+    let opaque_tex_two_sided = part("rove opaque textured (two-sided)", None, None, true, true);
+    let blended_tex = part("rove transparent textured", Some(wgpu::Face::Back), alpha, false, true);
+    let blended_tex_two_sided = part("rove transparent textured (two-sided)", None, alpha, false, true);
     let sky = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("rove sky"),
         layout: Some(&pipeline_layout),
@@ -794,7 +1024,7 @@ fn pipes(
         multiview_mask: None,
         cache: None,
     });
-    Pipes { opaque, opaque_two_sided, blended, blended_two_sided, sky, lines }
+    Pipes { opaque, opaque_two_sided, blended, blended_two_sided, opaque_tex, opaque_tex_two_sided, blended_tex, blended_tex_two_sided, sky, lines }
 }
 
 #[cfg(test)]
@@ -805,7 +1035,8 @@ mod tests {
     fn gpu_structs_have_the_layouts_the_shaders_read() {
         assert_eq!(std::mem::size_of::<Instance>(), 60);
         assert_eq!(std::mem::size_of::<LineVertex>(), 16);
-        assert_eq!(std::mem::size_of::<Vertex>(), 24);
+        assert_eq!(std::mem::size_of::<Vertex>(), 32);
+        assert_eq!(VERTEX_ATTRIBUTES[2].offset, 24);
         assert_eq!(std::mem::size_of::<Uniforms>(), 400);
         // Attribute offsets follow the struct's fields.
         assert_eq!(INSTANCE_ATTRIBUTES[1].offset, 16);
@@ -821,7 +1052,7 @@ mod tests {
         // writes the GLSL ES 3.00 that WebGL2 runs.
         type Shader<'a> = (&'a str, &'a str, &'a [(naga::ShaderStage, &'a str)]);
         let shaders: [Shader; 3] = [
-            ("scene", include_str!("shaders/scene.wgsl"), &[(Vertex, "vs_main"), (Vertex, "vs_shadow"), (Fragment, "fs_main"), (Fragment, "fs_glow")]),
+            ("scene", include_str!("shaders/scene.wgsl"), &[(Vertex, "vs_main"), (Vertex, "vs_shadow"), (Fragment, "fs_main"), (Fragment, "fs_textured"), (Fragment, "fs_glow")]),
             ("sky", include_str!("shaders/sky.wgsl"), &[(Vertex, "vs_sky"), (Fragment, "fs_sky")]),
             ("lines", include_str!("shaders/lines.wgsl"), &[(Vertex, "vs_line"), (Fragment, "fs_line")]),
         ];

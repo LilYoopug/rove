@@ -26,7 +26,7 @@ web = [
     "dep:console_error_panic_hook",
 ]
 # Offscreen rendering to RGBA / PNG on Vulkan, Metal, DX12 or GL.
-native = ["wgpu/vulkan", "wgpu/metal", "wgpu/dx12", "wgpu/gles", "dep:pollster", "dep:png"]
+native = ["wgpu/vulkan", "wgpu/metal", "wgpu/dx12", "wgpu/gles", "dep:pollster", "dep:png", "dep:zune-jpeg"]
 
 [dependencies]
 rove-scene-format = { path = "../format" }
@@ -37,6 +37,8 @@ log = "0.4"
 
 pollster = { version = "0.4", optional = true }
 png = { version = "0.18", optional = true }
+# Texture images natively (the browser decodes its own).
+zune-jpeg = { version = "0.5", optional = true }
 
 wasm-bindgen = { version = "0.2", optional = true }
 wasm-bindgen-futures = { version = "0.4", optional = true }

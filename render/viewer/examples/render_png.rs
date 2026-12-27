@@ -38,6 +38,7 @@ fn main() {
     let rec = match args[0].strip_prefix("synthetic:") {
         Some("showcase") => synth::showcase(),
         Some("sunset") => synth::sunset(),
+        Some("outfit") => synth::outfit(),
         Some(city) if city.starts_with("city") => synth::city(city.trim_start_matches("city").trim_start_matches('-').parse().unwrap_or(6000)),
         Some(other) => panic!("no synthetic scene {other:?}"),
         None => Recording::parse(&std::fs::read_to_string(&args[0]).unwrap_or_else(|e| panic!("{}: {e}", args[0]))).unwrap_or_else(|e| panic!("{}: {e}", args[0])),
@@ -116,7 +117,7 @@ fn main() {
     }
     let s = off.viewer.stats();
     println!(
-        "{{\"out\":{:?},\"t\":{:.1},\"size\":\"{w}x{h}\",\"backend\":{:?},\"adapter\":{:?},\"quality\":{:?},\"camera\":{:?},\"parts\":{},\"drawn\":{},\"meshes\":{},\"meshes_missing\":{},\"draw_calls\":{},\"triangles\":{},\"setup_ms\":{setup_ms:.0},\"first_frame_ms\":{first_ms:.1}{bench}}}",
+        "{{\"out\":{:?},\"t\":{:.1},\"size\":\"{w}x{h}\",\"backend\":{:?},\"adapter\":{:?},\"quality\":{:?},\"camera\":{:?},\"parts\":{},\"drawn\":{},\"meshes\":{},\"meshes_missing\":{},\"images\":{},\"images_missing\":{},\"image_mib\":{:.2},\"mesh_mib\":{:.2},\"draw_calls\":{},\"triangles\":{},\"setup_ms\":{setup_ms:.0},\"first_frame_ms\":{first_ms:.1}{bench}}}",
         out.display().to_string(),
         t / 1000.0,
         s.backend,
@@ -127,6 +128,10 @@ fn main() {
         s.drawn,
         s.meshes,
         s.meshes_missing,
+        s.images,
+        s.images_missing,
+        s.image_bytes as f64 / 1048576.0,
+        s.mesh_bytes as f64 / 1048576.0,
         s.draw_calls,
         s.triangles
     );

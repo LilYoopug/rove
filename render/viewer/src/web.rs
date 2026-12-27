@@ -57,13 +57,14 @@ pub fn version() -> String {
     env!("CARGO_PKG_VERSION").to_string()
 }
 
-/// A synthetic recording (`.jsonl` text): "showcase", "sunset" or "city"
+/// A synthetic recording (`.jsonl` text): "showcase", "sunset", "outfit" or "city"
 /// (about `parts` parts; default 6000). No real players in it.
 #[wasm_bindgen]
 pub fn synthetic(name: &str, parts: Option<u32>) -> Result<String, JsValue> {
     let rec = match name {
         "showcase" => crate::synth::showcase(),
         "sunset" => crate::synth::sunset(),
+        "outfit" => crate::synth::outfit(),
         "city" => crate::synth::city(parts.unwrap_or(6000).clamp(100, 50_000) as usize),
         _ => return Err(JsValue::from(js_sys::Error::new("Unknown synthetic scene"))),
     };

@@ -32,6 +32,7 @@ pub mod recording;
 pub mod shadows;
 pub mod sky;
 pub mod synth;
+pub mod textures;
 
 #[cfg(feature = "native")]
 pub mod native;
@@ -42,7 +43,7 @@ pub use camera::{CameraMode, Pointer, PointerKind};
 pub use gpu::Gpu;
 pub use rove_scene_format as format;
 
-use draw::{flags, Batch, DrawList, DrawStats, Instance, LineVertex, Uniforms};
+use draw::{flags, Batch, DrawList, DrawStats, Instance, LineVertex, TexSet, Uniforms};
 use format::{part_flags, Record, Shape};
 use glam::{Mat4, Quat, Vec3, Vec4};
 use meshes::{MeshInfo, MeshKey};
@@ -176,6 +177,12 @@ pub struct Stats {
     pub drawn: u32,
     pub meshes: u32,
     pub meshes_missing: u32,
+    /// Images on the GPU, and those the scene draws with that are still coming.
+    pub images: u32,
+    pub images_missing: u32,
+    /// GPU bytes of mesh assets and of images.
+    pub mesh_bytes: u64,
+    pub image_bytes: u64,
     pub moving: u32,
     pub draw_calls: u32,
     pub triangles: u64,
@@ -198,6 +205,9 @@ pub struct SceneView {
     pub camera: camera::Camera,
     mesh_info: HashMap<u64, MeshInfo>,
     failed: HashSet<u64>,
+    /// Images the view has (width, height as uploaded) and those it gave up on.
+    image_info: HashMap<u64, (u32, u32)>,
+    image_failed: HashSet<u64>,
     /// When each mesh arrived (the view's clock, ms): it fades in from there.
     arrived: HashMap<u64, f64>,
     selected: Option<String>,
@@ -209,8 +219,8 @@ pub struct SceneView {
     /// The frame being drawn.
     pub list: DrawList,
     picks: Vec<picking::Target>,
-    buckets: BTreeMap<(bool, MeshKey), Vec<Instance>>,
-    blend: Vec<(f32, u32, MeshKey, bool, Instance)>,
+    buckets: BTreeMap<(bool, MeshKey, TexSet), Vec<Instance>>,
+    blend: Vec<(f32, u32, MeshKey, bool, TexSet, Instance)>,
     /// Canvas size in CSS pixels (picking and labels).
     pub viewport: (f32, f32),
     /// The driven character, predicted (`predict.rs`).
@@ -242,6 +252,8 @@ impl Default for SceneView {
             camera: camera::Camera::new(),
             mesh_info: HashMap::new(),
             failed: HashSet::new(),
+            image_info: HashMap::new(),
+            image_failed: HashSet::new(),
             arrived: HashMap::new(),
             selected: None,
             selected_part: None,
@@ -312,6 +324,120 @@ pub fn rig_parent(name: &str) -> Option<&'static str> {
 
 fn is_body(name: &str) -> bool {
     name == "HumanoidRootPart" || name == "Head" || rig_parent(name).is_some()
+}
+
+/// What a character's part wears, by its name: R6's plain-box body parts
+/// (drawn as template boxes), R15's meshes (their own texture coordinates
+/// point into the template), and the head (its face).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BodyRole {
+    /// R6 Torso: pants, shirt, T-shirt.
+    R6Torso,
+    R6RightArm,
+    R6LeftArm,
+    R6RightLeg,
+    R6LeftLeg,
+    /// R15 UpperTorso: pants, shirt, T-shirt; LowerTorso: pants, shirt.
+    UpperTorso,
+    LowerTorso,
+    /// R15 arm pieces (shirt) and leg pieces (pants).
+    Arm,
+    Leg,
+    Head,
+}
+
+pub fn body_role(name: &str) -> Option<BodyRole> {
+    Some(match name {
+        "Torso" => BodyRole::R6Torso,
+        "Right Arm" => BodyRole::R6RightArm,
+        "Left Arm" => BodyRole::R6LeftArm,
+        "Right Leg" => BodyRole::R6RightLeg,
+        "Left Leg" => BodyRole::R6LeftLeg,
+        "UpperTorso" => BodyRole::UpperTorso,
+        "LowerTorso" => BodyRole::LowerTorso,
+        "LeftUpperArm" | "LeftLowerArm" | "LeftHand" | "RightUpperArm" | "RightLowerArm" | "RightHand" => BodyRole::Arm,
+        "LeftUpperLeg" | "LeftLowerLeg" | "LeftFoot" | "RightUpperLeg" | "RightLowerLeg" | "RightFoot" => BodyRole::Leg,
+        "Head" => BodyRole::Head,
+        _ => return None,
+    })
+}
+
+/// The images one part is drawn with, of those the view has (`has`), and
+/// the mesh it is drawn with then (R6 body boxes become template boxes);
+/// `flags` gets the base texture's mode. Nothing it can't draw is named:
+/// a missing or failed image leaves the part as it was.
+#[allow(clippy::too_many_arguments)]
+pub fn textures_of(
+    name: &str,
+    character: bool,
+    mesh: Option<&format::MeshRef>,
+    key: MeshKey,
+    uvs: bool,
+    look: Option<&format::CharLook>,
+    has: impl Fn(u64) -> bool,
+    flags: &mut u8,
+) -> (TexSet, MeshKey) {
+    let mut set = TexSet::NONE;
+    let mut key_out = key;
+    let have = |id: u64| if id != 0 && has(id) { id } else { 0 };
+    if let Some(m) = mesh {
+        let base = have(m.texture);
+        if base != 0 && matches!(key, MeshKey::Asset(_)) && uvs {
+            set.base = base;
+            match m.kind {
+                format::MeshKind::SpecialMesh => *flags |= flags::TEX_MULTIPLY,
+                format::MeshKind::MeshPart if m.mesh_type & format::mesh_part::ALPHA_CUTOUT != 0 => *flags |= flags::TEX_CUTOUT,
+                _ => {}
+            }
+        }
+    }
+    let (Some(look), true) = (look, character) else { return (set, key_out) };
+    let Some(role) = body_role(name) else { return (set, key_out) };
+    let (shirt, pants, graphic) = (have(look.shirt), have(look.pants), have(look.graphic));
+    let r6 = |k: MeshKey, wanted: bool, key_out: &mut MeshKey| {
+        // R6 body parts are plain boxes: drawn as boxes that carry the template.
+        let plain = key == MeshKey::Block && mesh.is_none_or(|m| m.kind == format::MeshKind::BlockMesh);
+        if plain && wanted {
+            *key_out = k;
+            true
+        } else {
+            false
+        }
+    };
+    let mesh_uvs = matches!(key, MeshKey::Asset(_)) && uvs;
+    match role {
+        BodyRole::R6Torso => {
+            if r6(MeshKey::R6Torso, shirt | pants | graphic != 0, &mut key_out) {
+                (set.pants, set.shirt, set.graphic) = (pants, shirt, graphic);
+            }
+        }
+        BodyRole::R6RightArm | BodyRole::R6LeftArm => {
+            let k = if role == BodyRole::R6RightArm { MeshKey::R6RightLimb } else { MeshKey::R6LeftLimb };
+            if r6(k, shirt != 0, &mut key_out) {
+                set.shirt = shirt;
+            }
+        }
+        BodyRole::R6RightLeg | BodyRole::R6LeftLeg => {
+            let k = if role == BodyRole::R6RightLeg { MeshKey::R6RightLimb } else { MeshKey::R6LeftLimb };
+            if r6(k, pants != 0, &mut key_out) {
+                set.pants = pants;
+            }
+        }
+        BodyRole::UpperTorso if mesh_uvs => (set.pants, set.shirt, set.graphic) = (pants, shirt, graphic),
+        BodyRole::LowerTorso if mesh_uvs => (set.pants, set.shirt) = (pants, shirt),
+        BodyRole::Arm if mesh_uvs => set.shirt = shirt,
+        BodyRole::Leg if mesh_uvs => set.pants = pants,
+        BodyRole::Head => {
+            // The face, on the front of the head's box (a classic head, a head mesh).
+            let shown = look.face_transparency < 250;
+            let head_shape = matches!(key, MeshKey::Head | MeshKey::Asset(_) | MeshKey::Block | MeshKey::Ball);
+            if shown && head_shape {
+                set.face = have(look.face);
+            }
+        }
+        _ => {}
+    }
+    (set, key_out)
 }
 
 impl SceneView {
@@ -519,6 +645,94 @@ impl SceneView {
 
     pub fn loaded_meshes(&self) -> usize {
         self.mesh_info.len()
+    }
+
+    /// An image arrived (its size as uploaded).
+    pub fn add_image_info(&mut self, id: u64, width: u32, height: u32) {
+        self.image_info.insert(id, (width, height));
+        self.image_failed.remove(&id);
+    }
+
+    /// The worker (or the browser) couldn't give this image: draw without it.
+    pub fn image_failed(&mut self, id: u64) {
+        if !self.image_info.contains_key(&id) {
+            self.image_failed.insert(id);
+        }
+    }
+
+    pub fn forget_image(&mut self, id: u64) {
+        self.image_info.remove(&id);
+    }
+
+    pub fn has_image(&self, id: u64) -> bool {
+        self.image_info.contains_key(&id)
+    }
+
+    pub fn image_has_failed(&self, id: u64) -> bool {
+        self.image_failed.contains(&id)
+    }
+
+    pub fn loaded_images(&self) -> usize {
+        self.image_info.len()
+    }
+
+    /// Each image the scene draws with and the squared distance from the
+    /// camera of the nearest part that uses it: mesh textures, and what the
+    /// characters in view wear.
+    fn image_uses(&self) -> HashMap<u64, f32> {
+        let eye = self.camera.eye;
+        let mut uses: HashMap<u64, f32> = HashMap::new();
+        let mut near_char: HashMap<u32, f32> = HashMap::new();
+        for p in self.scene.parts.values() {
+            let d = eye.distance_squared(Vec3::from(p.pose.position));
+            if let Some(m) = p.mesh {
+                if m.texture != 0 && (m.kind == format::MeshKind::MeshPart || (m.kind == format::MeshKind::SpecialMesh && m.mesh_type == 5)) {
+                    uses.entry(m.texture).and_modify(|e| *e = e.min(d)).or_insert(d);
+                }
+            }
+            if p.group != 0 {
+                near_char.entry(p.group).and_modify(|e| *e = e.min(d)).or_insert(d);
+            }
+        }
+        for (group, d) in near_char {
+            if let Some(look) = self.scene.looks.get(&group) {
+                for id in look.images() {
+                    uses.entry(id).and_modify(|e| *e = e.min(d)).or_insert(d);
+                }
+            }
+        }
+        uses
+    }
+
+    /// Image ids the scene draws with (each once).
+    pub fn needed_images(&self) -> Vec<u64> {
+        let mut ids: Vec<u64> = self.image_uses().into_keys().collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    /// Images the scene needs that the view neither has nor gave up on,
+    /// nearest the camera first.
+    pub fn missing_images(&self) -> Vec<u64> {
+        let mut ids: Vec<(f32, u64)> = self.image_uses().into_iter().filter(|(id, _)| !self.image_info.contains_key(id) && !self.image_failed.contains(id)).map(|(id, d)| (d, id)).collect();
+        ids.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        ids.into_iter().map(|(_, id)| id).collect()
+    }
+
+    /// Of the images the scene draws with: had, failed, still coming.
+    pub fn image_progress(&self) -> MeshProgress {
+        let mut p = MeshProgress::default();
+        for id in self.needed_images() {
+            p.needed += 1;
+            if self.image_info.contains_key(&id) {
+                p.ready += 1;
+            } else if self.image_failed.contains(&id) {
+                p.failed += 1;
+            } else {
+                p.missing += 1;
+            }
+        }
+        p
     }
 
     /// Selects the part whose explorer id is `instance` (or nothing).
@@ -764,7 +978,7 @@ impl SceneView {
         let t = self.draw_time;
         let hidden_group = if self.hide_local { self.scene.local_character().map(|c| c.id) } else { None };
         let clock = self.last_now.unwrap_or(0.0);
-        let SceneView { scene, interp, mesh_info, failed, arrived, list, picks, buckets, blend, selected_part, drawn, .. } = self;
+        let SceneView { scene, interp, mesh_info, failed, arrived, list, picks, buckets, blend, selected_part, drawn, image_info, .. } = self;
         list.clear();
         picks.clear();
         blend.clear();
@@ -831,12 +1045,24 @@ impl SceneView {
             if truss {
                 fl |= flags::TRUSS;
             }
+            // Its images (a mesh's texture, what a character wears), of those the view has.
+            let mut tex = TexSet::NONE;
+            if geo.key != MeshKey::Rounded {
+                let uvs = matches!(geo.key, MeshKey::Asset(mid) if mesh_info.get(&mid).is_some_and(|i| i.uvs));
+                let character = p.look.flags & part_flags::CHARACTER != 0 && p.group != 0;
+                let look = scene.looks.get(&p.group);
+                let (set, key) = textures_of(&p.name, character, p.mesh.as_ref(), geo.key, uvs, look, |id| image_info.contains_key(&id), &mut fl);
+                tex = set;
+                geo.key = key;
+            }
+            // A SpecialMesh's texture replaces the part's colour (VertexColor tints it).
+            let base = if fl & flags::TEX_MULTIPLY != 0 { [255u8; 3] } else { p.look.color };
             let inst = Instance {
                 rotation: pose.rotation,
                 origin: pose.position,
                 scale: geo.scale.to_array(),
                 offset: geo.offset.to_array(),
-                color: [tint(p.look.color[0], geo.tint.x), tint(p.look.color[1], geo.tint.y), tint(p.look.color[2], geo.tint.z), (opacity * 255.0).round() as u8],
+                color: [tint(base[0], geo.tint.x), tint(base[1], geo.tint.y), tint(base[2], geo.tint.z), (opacity * 255.0).round() as u8],
                 params: [mat.class, p.look.reflectance, fl, mat.pattern],
             };
             let two_sided = geo.two_sided || truss;
@@ -844,9 +1070,9 @@ impl SceneView {
                 list.glowing = true;
             }
             if materials::blended(&mat, opacity) {
-                blend.push((eye.distance_squared(Vec3::from(pose.position)), id, geo.key, two_sided, inst));
+                blend.push((eye.distance_squared(Vec3::from(pose.position)), id, geo.key, two_sided, tex, inst));
             } else {
-                buckets.entry((two_sided, geo.key)).or_default().push(inst);
+                buckets.entry((two_sided, geo.key, tex)).or_default().push(inst);
             }
             picks.push(picking::Target {
                 id,
@@ -860,21 +1086,21 @@ impl SceneView {
                 selection_box(&mut list.lines, Vec3::from(pose.position), quat(pose.rotation), Vec3::from(p.look.size) * 0.5 + Vec3::splat(0.06));
             }
         }
-        for ((two_sided, key), insts) in buckets.iter() {
+        for ((two_sided, key, tex), insts) in buckets.iter() {
             if insts.is_empty() {
                 continue;
             }
             let start = list.instances.len() as u32;
             list.instances.extend_from_slice(insts);
-            list.opaque.push(Batch { key: *key, two_sided: *two_sided, start, count: insts.len() as u32 });
+            list.opaque.push(Batch { key: *key, two_sided: *two_sided, tex: *tex, start, count: insts.len() as u32 });
         }
         buckets.retain(|_, v| !v.is_empty());
         // Transparent parts: far to near.
         blend.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
-        for (_, _, key, two_sided, inst) in blend.iter() {
+        for (_, _, key, two_sided, tex, inst) in blend.iter() {
             match list.blended.last_mut() {
-                Some(b) if b.key == *key && b.two_sided == *two_sided => b.count += 1,
-                _ => list.blended.push(Batch { key: *key, two_sided: *two_sided, start: list.instances.len() as u32, count: 1 }),
+                Some(b) if b.key == *key && b.two_sided == *two_sided && b.tex == *tex => b.count += 1,
+                _ => list.blended.push(Batch { key: *key, two_sided: *two_sided, tex: *tex, start: list.instances.len() as u32, count: 1 }),
             }
             list.instances.push(*inst);
         }
@@ -1061,6 +1287,28 @@ pub fn mesh_container(bytes: &[u8]) -> Result<Vec<(u64, &[u8])>, format::Error> 
 
 /// Mesh assets kept on the GPU beyond what the scene uses (LRU by id): 96 MiB.
 const MESH_BUDGET: u64 = 96 * 1024 * 1024;
+/// Images kept on the GPU beyond what the scene uses (LRU by id): 64 MiB
+/// (a 585 x 559 clothing template with its mip levels takes about 1.7 MiB).
+pub const IMAGE_BUDGET: u64 = 64 * 1024 * 1024;
+
+/// Which of the `held` assets (id, GPU bytes, when last drawn) go so that
+/// `total` comes down to `budget`: those the scene doesn't use (`needed`),
+/// least recently drawn first. What the scene uses stays even over the
+/// budget (it would only come straight back).
+pub fn evictions(held: &[(u64, u64, f64)], total: u64, budget: u64, needed: &HashSet<u64>) -> Vec<u64> {
+    let mut idle: Vec<&(u64, u64, f64)> = held.iter().filter(|(id, _, _)| !needed.contains(id)).collect();
+    idle.sort_by(|a, b| a.2.total_cmp(&b.2).then(a.0.cmp(&b.0)));
+    let mut total = total;
+    let mut out = Vec::new();
+    for (id, bytes, _) in idle {
+        if total <= budget {
+            break;
+        }
+        total = total.saturating_sub(*bytes);
+        out.push(*id);
+    }
+    out
+}
 
 /// The whole view: the scene side plus the GPU.
 pub struct Viewer {
@@ -1076,6 +1324,7 @@ pub struct Viewer {
     width: u32,
     height: u32,
     mesh_used: HashMap<u64, f64>,
+    image_used: HashMap<u64, f64>,
 }
 
 impl Viewer {
@@ -1103,6 +1352,7 @@ impl Viewer {
             width: 1,
             height: 1,
             mesh_used: HashMap::new(),
+            image_used: HashMap::new(),
         }
     }
 
@@ -1145,13 +1395,15 @@ impl Viewer {
     /// An RSM1 mesh blob for asset `id`.
     pub fn add_mesh(&mut self, id: u64, bytes: &[u8]) -> Result<(), format::Error> {
         let mesh = format::mesh::decode(bytes)?;
-        let cpu = meshes::from_rsm1(&mesh);
+        let mut cpu = meshes::from_rsm1(&mesh);
         if cpu.vertices.is_empty() || cpu.indices.is_empty() {
             self.view.mesh_failed(id);
             return Ok(());
         }
+        let info = MeshInfo::of(&cpu);
+        meshes::normalize(&mut cpu, &info);
         self.renderer.upload_mesh(&self.gpu.device, MeshKey::Asset(id), &cpu);
-        self.view.add_mesh_info(id, MeshInfo::of(&cpu));
+        self.view.add_mesh_info(id, info);
         self.mesh_used.insert(id, self.view.now());
         self.evict_meshes();
         Ok(())
@@ -1182,6 +1434,101 @@ impl Viewer {
             }
         }
         Ok(added)
+    }
+
+    /// The most pixels a side an image is uploaded with now (the page may
+    /// scale it down that far before handing it over).
+    pub fn image_cap(&self) -> u32 {
+        textures::cap(self.quality).min(self.gpu.max_texture.max(1))
+    }
+
+    /// An image's straight (not premultiplied) RGBA pixels for asset `id`,
+    /// decoded by the page; scaled down to the cap, uploaded with its mip levels.
+    pub fn add_image_rgba(&mut self, id: u64, width: u32, height: u32, rgba: &[u8]) -> Result<(), String> {
+        if id == 0 {
+            return Err("An image needs its asset id".into());
+        }
+        // A Shirt's or Pants' template: its faces grow into the unused space around them first.
+        let template = self.view.scene.looks.values().any(|l| l.shirt == id || l.pants == id);
+        let padded;
+        let rgba = if template && rgba.len() == width as usize * height as usize * 4 {
+            let mut copy = rgba.to_vec();
+            textures::pad_template(width, height, &mut copy);
+            padded = copy;
+            &padded[..]
+        } else {
+            rgba
+        };
+        let image = match textures::prepare(width, height, rgba, self.image_cap()) {
+            Ok(image) => image,
+            Err(e) => {
+                self.view.image_failed(id);
+                return Err(e);
+            }
+        };
+        self.renderer.upload_image(&self.gpu.device, &self.gpu.queue, id, &image);
+        self.view.add_image_info(id, image.width, image.height);
+        self.image_used.insert(id, self.view.now());
+        self.evict_images();
+        Ok(())
+    }
+
+    /// An image file (PNG or JPEG, Roblox's own bytes) for asset `id`,
+    /// decoded here (native builds; the browser decodes its own).
+    #[cfg(feature = "native")]
+    pub fn add_image(&mut self, id: u64, bytes: &[u8]) -> Result<(), String> {
+        match textures::decode(bytes) {
+            Ok((w, h, rgba)) => self.add_image_rgba(id, w, h, &rgba),
+            Err(e) => {
+                self.view.image_failed(id);
+                Err(e)
+            }
+        }
+    }
+
+    /// Images that came with a frame (a pull's `image`, the RIB1 container),
+    /// decoded here (native builds). Answers how many were added.
+    #[cfg(feature = "native")]
+    pub fn add_images(&mut self, bytes: &[u8]) -> Result<u32, format::Error> {
+        let mut added = 0;
+        for (id, file) in format::image_container(bytes)? {
+            if self.add_image(id, file).is_ok() {
+                added += 1;
+            }
+        }
+        Ok(added)
+    }
+
+    /// The worker or the page couldn't give this image: draw without it.
+    pub fn image_failed(&mut self, id: u64) {
+        self.view.image_failed(id);
+    }
+
+    pub fn missing_images(&self) -> Vec<u64> {
+        self.view.missing_images()
+    }
+
+    pub fn image_progress(&self) -> MeshProgress {
+        self.view.image_progress()
+    }
+
+    /// GPU bytes held by images.
+    pub fn image_bytes(&self) -> u64 {
+        self.renderer.image_bytes
+    }
+
+    /// Over budget: drop the images the scene no longer uses, oldest first.
+    fn evict_images(&mut self) {
+        if self.renderer.image_bytes <= IMAGE_BUDGET {
+            return;
+        }
+        let needed: HashSet<u64> = self.view.needed_images().into_iter().collect();
+        let held: Vec<(u64, u64, f64)> = self.renderer.image_sizes().into_iter().map(|(id, bytes)| (id, bytes, self.image_used.get(&id).copied().unwrap_or(0.0))).collect();
+        for id in evictions(&held, self.renderer.image_bytes, IMAGE_BUDGET, &needed) {
+            self.renderer.remove_image(id);
+            self.view.forget_image(id);
+            self.image_used.remove(&id);
+        }
     }
 
     /// Over budget: drop the meshes the scene no longer uses, oldest first.
@@ -1231,6 +1578,11 @@ impl Viewer {
         for b in self.view.list.opaque.iter().chain(&self.view.list.blended) {
             if let MeshKey::Asset(id) = b.key {
                 self.mesh_used.insert(id, now);
+            }
+            for id in b.tex.ids() {
+                if id != 0 {
+                    self.image_used.insert(id, now);
+                }
             }
         }
         let glow = self.quality == Quality::High;
@@ -1290,6 +1642,10 @@ impl Viewer {
             drawn,
             meshes: self.view.loaded_meshes() as u32,
             meshes_missing: self.view.missing_meshes().len() as u32,
+            images: self.view.loaded_images() as u32,
+            images_missing: self.view.missing_images().len() as u32,
+            mesh_bytes: self.renderer.mesh_bytes,
+            image_bytes: self.renderer.image_bytes,
             moving: self.view.interp.moving() as u32,
             draw_calls: self.last.draw_calls,
             triangles: self.last.triangles,
@@ -1318,6 +1674,22 @@ impl recording::Sink for Viewer {
     fn mesh_failed(&mut self, id: u64) {
         Viewer::mesh_failed(self, id);
     }
+    fn image(&mut self, id: u64, bytes: &[u8]) {
+        #[cfg(feature = "native")]
+        if let Err(e) = self.add_image(id, bytes) {
+            log::warn!("rove-render: image {id}: {e}");
+        }
+        #[cfg(not(feature = "native"))]
+        let _ = (id, bytes);
+    }
+    fn image_rgba(&mut self, id: u64, width: u32, height: u32, rgba: &[u8]) {
+        if let Err(e) = self.add_image_rgba(id, width, height, rgba) {
+            log::warn!("rove-render: image {id}: {e}");
+        }
+    }
+    fn image_failed(&mut self, id: u64) {
+        Viewer::image_failed(self, id);
+    }
 }
 
 impl recording::Sink for SceneView {
@@ -1332,6 +1704,19 @@ impl recording::Sink for SceneView {
     }
     fn mesh_failed(&mut self, id: u64) {
         SceneView::mesh_failed(self, id);
+    }
+    fn image(&mut self, id: u64, bytes: &[u8]) {
+        if textures::sniff(bytes).is_some() {
+            self.add_image_info(id, 0, 0);
+        } else {
+            SceneView::image_failed(self, id);
+        }
+    }
+    fn image_rgba(&mut self, id: u64, width: u32, height: u32, _rgba: &[u8]) {
+        self.add_image_info(id, width, height);
+    }
+    fn image_failed(&mut self, id: u64) {
+        SceneView::image_failed(self, id);
     }
 }
 
@@ -1366,7 +1751,7 @@ mod tests {
         v.camera.eye = Vec3::new(45.0, 1.0, 10.0);
         let u = v.build(Quality::High, true);
         // Two opaque blocks in one batch; the invisible part isn't drawn.
-        assert_eq!(v.list.opaque, vec![Batch { key: MeshKey::Block, two_sided: false, start: 0, count: 2 }]);
+        assert_eq!(v.list.opaque, vec![Batch { key: MeshKey::Block, two_sided: false, tex: TexSet::NONE, start: 0, count: 2 }]);
         // Transparent: part 3 (far) first, then the force field (6), then 4 (near).
         assert_eq!(v.list.blended.iter().map(|b| b.count).sum::<u32>(), 3);
         let order: Vec<f32> = v.list.instances[2..].iter().map(|i| i.origin[0]).collect();
@@ -1385,7 +1770,7 @@ mod tests {
         let brick = format::MeshRef { kind: format::MeshKind::SpecialMesh, mesh_type: 6, mesh: 44, ..mesh };
         let mut v = view_with(vec![part(1, 0.0, 0, 256), Record::PartMesh { id: 1, mesh }, part(2, 0.0, 0, 256), Record::PartMesh { id: 2, mesh: file }, part(3, 0.0, 0, 256), Record::PartMesh { id: 3, mesh: brick }]);
         assert_eq!(v.missing_meshes(), vec![42, 43]);
-        v.add_mesh_info(42, MeshInfo { min: Vec3::splat(-1.0), max: Vec3::splat(1.0), vertices: 3, triangles: 1 });
+        v.add_mesh_info(42, MeshInfo { min: Vec3::splat(-1.0), max: Vec3::splat(1.0), vertices: 3, triangles: 1, uvs: false });
         v.mesh_failed(43);
         assert!(v.missing_meshes().is_empty());
         assert_eq!(v.mesh_progress(), MeshProgress { needed: 2, ready: 1, failed: 1, missing: 0 });
@@ -1586,7 +1971,7 @@ mod tests {
         assert_eq!(ghost.params[2] & draw::flags::CAST_SHADOW, 0);
         assert_eq!(v.mesh_progress(), MeshProgress { needed: 1, ready: 0, failed: 0, missing: 1 });
         // It arrives at 100 ms: half-way through the fade it is the mesh, part see-through.
-        v.add_mesh_info(7, MeshInfo { min: Vec3::splat(-1.0), max: Vec3::splat(1.0), vertices: 3, triangles: 1 });
+        v.add_mesh_info(7, MeshInfo { min: Vec3::splat(-1.0), max: Vec3::splat(1.0), vertices: 3, triangles: 1, uvs: false });
         v.update(100.0 + MESH_FADE_MS / 2.0);
         v.build(Quality::High, true);
         let b = v.list.blended[0];
@@ -1602,7 +1987,7 @@ mod tests {
         assert_eq!(v.mesh_progress(), MeshProgress { needed: 1, ready: 1, failed: 0, missing: 0 });
         // Dropped for room and sent again: no second fade.
         v.forget_mesh(7);
-        v.add_mesh_info(7, MeshInfo { min: Vec3::splat(-1.0), max: Vec3::splat(1.0), vertices: 3, triangles: 1 });
+        v.add_mesh_info(7, MeshInfo { min: Vec3::splat(-1.0), max: Vec3::splat(1.0), vertices: 3, triangles: 1, uvs: false });
         v.build(Quality::High, true);
         assert!(v.list.blended.is_empty());
     }
@@ -1704,6 +2089,183 @@ mod tests {
         v.build(Quality::Low, true);
         assert!(v.list.lines.is_empty(), "the old selection is gone");
         assert_eq!(v.scene.parts.len(), 1);
+    }
+
+    fn worn(id: u32, name: &str, group: u32, mesh: Option<format::MeshRef>) -> Vec<Record> {
+        let shape = if mesh.is_some_and(|m| m.kind == format::MeshKind::MeshPart) { Shape::Mesh } else { Shape::Block };
+        let mut out = vec![Record::PartNew {
+            id,
+            look: Look { shape, flags: part_flags::CHARACTER, size: [1.0, 2.0, 1.0], color: [245, 205, 48], transparency: 0, reflectance: 0, material: 256 },
+            pose: Pose { position: [id as f32 * 3.0, 3.0, 0.0], rotation: [0.0, 0.0, 0.0, 1.0] },
+            group,
+            name: name.into(),
+            instance: format!("w{id}"),
+        }];
+        if let Some(mesh) = mesh {
+            out.push(Record::PartMesh { id, mesh });
+        }
+        out
+    }
+
+    fn outfit(group: u32, shirt: u64) -> Record {
+        Record::CharLook(format::CharLook { id: group, shirt, pants: 102, graphic: 103, face: 104, ..format::CharLook::default() })
+    }
+
+    fn character(id: u32) -> Record {
+        Record::Character { id, local: false, root: 0, head: 0, health: 100.0, max_health: 100.0, team_color: [255; 3], name: format!("c{id}"), display_name: String::new() }
+    }
+
+    fn file_mesh(id: u64, texture: u64) -> format::MeshRef {
+        format::MeshRef { kind: format::MeshKind::SpecialMesh, mesh_type: 5, mesh: id, texture, scale: [1.0; 3], offset: [0.0; 3], vertex_color: [0.5, 1.0, 1.0] }
+    }
+
+    fn tex_of(v: &SceneView, x: f32) -> Option<(MeshKey, TexSet, u8, [u8; 4])> {
+        let list = &v.list;
+        for b in list.opaque.iter().chain(&list.blended) {
+            for i in &list.instances[b.start as usize..(b.start + b.count) as usize] {
+                if (i.origin[0] - x).abs() < 1e-3 {
+                    return Some((b.key, b.tex, i.params[2], i.color));
+                }
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn r6_body_parts_wear_the_templates_by_role_and_the_head_its_face() {
+        let mut records = vec![character(7), outfit(7, 101)];
+        for (id, name) in [(1, "Torso"), (2, "Left Arm"), (3, "Right Arm"), (4, "Left Leg"), (5, "Right Leg"), (6, "HumanoidRootPart")] {
+            records.extend(worn(id, name, 7, None));
+        }
+        let head_mesh = format::MeshRef { kind: format::MeshKind::SpecialMesh, mesh_type: 0, mesh: 0, texture: 0, scale: [1.25; 3], offset: [0.0; 3], vertex_color: [1.0; 3] };
+        records.extend(worn(8, "Head", 7, Some(head_mesh)));
+        let mut v = view_with(records);
+        // Nothing loaded yet: drawn as today (plain boxes, no images), and every image is wanted.
+        v.build(Quality::High, true);
+        assert_eq!(tex_of(&v, 3.0).map(|t| (t.0, t.1)), Some((MeshKey::Block, TexSet::NONE)));
+        assert_eq!(v.missing_images(), vec![101, 102, 103, 104]);
+        for id in [101, 102, 103, 104] {
+            v.add_image_info(id, 585, 559);
+        }
+        v.build(Quality::High, true);
+        let torso = TexSet { pants: 102, shirt: 101, graphic: 103, ..TexSet::NONE };
+        assert_eq!(tex_of(&v, 3.0).map(|t| (t.0, t.1)), Some((MeshKey::R6Torso, torso)));
+        assert_eq!(tex_of(&v, 6.0).map(|t| (t.0, t.1)), Some((MeshKey::R6LeftLimb, TexSet { shirt: 101, ..TexSet::NONE })));
+        assert_eq!(tex_of(&v, 9.0).map(|t| (t.0, t.1)), Some((MeshKey::R6RightLimb, TexSet { shirt: 101, ..TexSet::NONE })));
+        assert_eq!(tex_of(&v, 12.0).map(|t| (t.0, t.1)), Some((MeshKey::R6LeftLimb, TexSet { pants: 102, ..TexSet::NONE })));
+        assert_eq!(tex_of(&v, 15.0).map(|t| (t.0, t.1)), Some((MeshKey::R6RightLimb, TexSet { pants: 102, ..TexSet::NONE })));
+        assert_eq!(tex_of(&v, 24.0).map(|t| (t.0, t.1)), Some((MeshKey::Head, TexSet { face: 104, ..TexSet::NONE })));
+        // The skin stays the part's colour (it shows where the clothes are see-through).
+        assert_eq!(tex_of(&v, 3.0).unwrap().3, [245, 205, 48, 255]);
+        assert_eq!(v.image_progress(), MeshProgress { needed: 4, ready: 4, failed: 0, missing: 0 });
+        // A hidden face (Transparency 1) isn't drawn.
+        let hidden = format::CharLook { face_transparency: 255, ..match outfit(7, 101) { Record::CharLook(l) => l, _ => unreachable!() } };
+        v.apply(&Frame { flags: 0, generation: 1, cursor: 2, records: vec![Record::CharLook(hidden)] }, 20.0);
+        v.build(Quality::High, true);
+        assert_eq!(tex_of(&v, 24.0).map(|t| t.1), Some(TexSet::NONE));
+    }
+
+    #[test]
+    fn r15_meshes_wear_the_templates_with_their_own_coordinates() {
+        let mp = |id: u64| format::MeshRef { kind: format::MeshKind::MeshPart, mesh_type: 0, mesh: id, texture: 0, scale: [1.0; 3], offset: [0.0; 3], vertex_color: [1.0; 3] };
+        let mut records = vec![character(9), outfit(9, 101)];
+        for (id, name) in [(1, "UpperTorso"), (2, "LowerTorso"), (3, "LeftLowerArm"), (4, "RightFoot")] {
+            records.extend(worn(id, name, 9, Some(mp(500 + id as u64))));
+        }
+        let mut v = view_with(records);
+        for id in [101, 102, 103] {
+            v.add_image_info(id, 585, 559);
+        }
+        let with_uvs = MeshInfo { min: Vec3::splat(-0.5), max: Vec3::splat(0.5), vertices: 3, triangles: 1, uvs: true };
+        for id in [501, 502, 503] {
+            v.add_mesh_info(id, with_uvs);
+        }
+        // A mesh without texture coordinates can't wear anything.
+        v.add_mesh_info(504, MeshInfo { uvs: false, ..with_uvs });
+        v.build(Quality::High, true);
+        assert_eq!(tex_of(&v, 3.0).map(|t| t.1), Some(TexSet { pants: 102, shirt: 101, graphic: 103, ..TexSet::NONE }));
+        assert_eq!(tex_of(&v, 6.0).map(|t| t.1), Some(TexSet { pants: 102, shirt: 101, ..TexSet::NONE }));
+        assert_eq!(tex_of(&v, 9.0).map(|t| t.1), Some(TexSet { shirt: 101, ..TexSet::NONE }));
+        assert_eq!(tex_of(&v, 12.0).map(|t| t.1), Some(TexSet::NONE));
+        assert_eq!(tex_of(&v, 3.0).map(|t| t.0), Some(MeshKey::Asset(501)), "R15 keeps its own meshes");
+    }
+
+    #[test]
+    fn mesh_textures_draw_with_their_mode_and_a_failed_image_leaves_the_plain_colour() {
+        let mut records = Vec::new();
+        records.extend(worn(1, "Handle", 0, Some(file_mesh(700, 801))));
+        records.extend(worn(2, "Handle", 0, Some(file_mesh(700, 802))));
+        let sa = format::MeshRef { kind: format::MeshKind::MeshPart, mesh_type: format::mesh_part::SURFACE_APPEARANCE | format::mesh_part::ALPHA_CUTOUT, mesh: 700, texture: 803, scale: [1.0; 3], offset: [0.0; 3], vertex_color: [1.0; 3] };
+        records.extend(worn(3, "Hair", 0, Some(sa)));
+        let mut v = view_with(records);
+        v.add_mesh_info(700, MeshInfo { min: Vec3::splat(-1.0), max: Vec3::splat(1.0), vertices: 3, triangles: 1, uvs: true });
+        v.add_image_info(801, 64, 64);
+        v.image_failed(802);
+        v.add_image_info(803, 64, 64);
+        v.build(Quality::High, true);
+        // A SpecialMesh's texture replaces the colour; VertexColor (0.5, 1, 1) tints it.
+        let (key, set, fl, color) = tex_of(&v, 3.0).unwrap();
+        assert_eq!((key, set.base), (MeshKey::Asset(700), 801));
+        assert!(fl & flags::TEX_MULTIPLY != 0);
+        assert_eq!(&color[..3], &[128, 255, 255]);
+        // Its image failed: today's look (the part's colour times VertexColor), no textures.
+        let (_, set, fl, color) = tex_of(&v, 6.0).unwrap();
+        assert!(set.is_none() && fl & (flags::TEX_MULTIPLY | flags::TEX_CUTOUT) == 0);
+        assert_eq!(&color[..3], &[123, 205, 48]);
+        assert_eq!(v.image_progress(), MeshProgress { needed: 3, ready: 2, failed: 1, missing: 0 });
+        assert!(v.missing_images().is_empty(), "a failed image isn't asked for again");
+        // A SurfaceAppearance in Transparency mode cuts out.
+        let (_, set, fl, _) = tex_of(&v, 9.0).unwrap();
+        assert_eq!(set.base, 803);
+        assert!(fl & flags::TEX_CUTOUT != 0);
+        // An image that arrives after failing is used.
+        v.add_image_info(802, 64, 64);
+        v.build(Quality::High, true);
+        assert_eq!(tex_of(&v, 6.0).unwrap().1.base, 802);
+    }
+
+    #[test]
+    fn parts_batch_by_texture_set() {
+        let mut records = vec![character(1), character(2), character(3), outfit(1, 101), outfit(2, 101), outfit(3, 111)];
+        records.extend(worn(1, "Torso", 1, None));
+        records.extend(worn(2, "Torso", 2, None));
+        records.extend(worn(3, "Torso", 3, None));
+        let mut v = view_with(records);
+        for id in [101, 102, 103, 111] {
+            v.add_image_info(id, 585, 559);
+        }
+        v.build(Quality::High, true);
+        // The same outfit shares one batch; another outfit gets its own.
+        let torsos: Vec<(TexSet, u32)> = v.list.opaque.iter().filter(|b| b.key == MeshKey::R6Torso).map(|b| (b.tex, b.count)).collect();
+        assert_eq!(torsos.len(), 2, "{torsos:?}");
+        assert!(torsos.contains(&(TexSet { pants: 102, shirt: 101, graphic: 103, ..TexSet::NONE }, 2)));
+        assert!(torsos.contains(&(TexSet { pants: 102, shirt: 111, graphic: 103, ..TexSet::NONE }, 1)));
+    }
+
+    #[test]
+    fn images_over_the_budget_go_least_recently_drawn_first_but_never_ones_in_use() {
+        let mib = 1024 * 1024;
+        let held = [(1, 30 * mib, 100.0), (2, 30 * mib, 50.0), (3, 30 * mib, 10.0), (4, 30 * mib, 5.0)];
+        let needed: HashSet<u64> = [4].into_iter().collect();
+        // 120 MiB held, 64 allowed: 3 (oldest idle) then 2 go; 4 is in use, 1 is newest.
+        assert_eq!(evictions(&held, 120 * mib, 64 * mib, &needed), vec![3, 2]);
+        assert!(evictions(&held, 60 * mib, 64 * mib, &needed).is_empty());
+        // Everything in use: nothing goes, even over the budget.
+        let all: HashSet<u64> = [1, 2, 3, 4].into_iter().collect();
+        assert!(evictions(&held, 120 * mib, 64 * mib, &all).is_empty());
+    }
+
+    #[test]
+    fn the_outfit_scene_loads_its_images_and_one_fails() {
+        let rec = synth::outfit();
+        let mut v = SceneView::new();
+        rec.play(0, f64::INFINITY, &mut v);
+        v.update(5000.0);
+        v.build(Quality::High, true);
+        assert_eq!(v.image_progress(), MeshProgress { needed: 6, ready: 5, failed: 1, missing: 0 });
+        let textured = v.list.opaque.iter().filter(|b| !b.tex.is_none()).count();
+        assert!(textured >= 8, "{textured} textured batches");
+        assert!(v.list.opaque.iter().any(|b| b.key == MeshKey::R6Torso));
     }
 
     fn body(id: u32, name: &str, at: [f32; 3], rotation: [f32; 4]) -> Record {
