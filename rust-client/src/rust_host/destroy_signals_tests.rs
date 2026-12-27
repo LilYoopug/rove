@@ -403,3 +403,63 @@ fn destroy_and_wait_loops_do_not_grow() {
         assert!(last.3 <= first.3 + first.3 / 10, "behavior {behavior}: Luau heap {sizes:?}");
     }
 }
+
+/// ClearAllChildren lists the children once and again only after a Destroy
+/// whose handlers changed the hierarchy (listing them after every Destroy
+/// made a clear cost as many listings as there were children: 5000 parts
+/// took 7.5 s where Rove took 0.26 s before). What it destroys is the same:
+/// last child first, all of them with handlers that count, rename or
+/// destroy a later sibling, and it stops when a handler parents a new child
+/// in for the one destroyed (probe dwg R05).
+#[test]
+fn clear_all_children_relists_only_after_a_handler_moves_something() {
+    for behavior in [IMMEDIATE, DEFERRED] {
+        let (world, lua, sched) = stage(behavior);
+        let read = |source: &str| -> String { lua.load(source).eval::<String>().unwrap() };
+        lua.load(r#"
+            local RS = game:GetService("ReplicatedStorage")
+            function make(n)
+                local box = Instance.new("Folder")
+                box.Parent = RS
+                for i = 1, n do
+                    local f = Instance.new("Folder")
+                    f.Name = "c" .. i
+                    f.Parent = box
+                end
+                return box
+            end
+            order = {}
+            counted = make(300)
+            counted.ChildRemoved:Connect(function(c) order[#order + 1] = c.Name end)
+            renamed = make(300)
+            renamed.ChildRemoved:Connect(function(c)
+                local first = renamed:FindFirstChild("c1")
+                if first then first.Name = "c1" .. "x" end
+            end)
+            pruned = make(300)
+            pruned.ChildRemoved:Connect(function(c)
+                local next = pruned:FindFirstChild("c" .. (tonumber(c.Name:sub(2)) - 2))
+                if next then next:Destroy() end
+            end)
+            refilled = make(10)
+            refilled.ChildRemoved:Connect(function(c)
+                if c.Name == "c7" then Instance.new("Folder", refilled).Name = "new" end
+            end)
+        "#).exec().unwrap();
+        lua.load("counted:ClearAllChildren() renamed:ClearAllChildren() pruned:ClearAllChildren() refilled:ClearAllChildren()").exec().unwrap();
+        run_frames(&lua, &world, &sched, 2);
+        let counts = read("return #counted:GetChildren() .. '/' .. #renamed:GetChildren() .. '/' .. #pruned:GetChildren()");
+        assert_eq!(counts, "0/0/0", "behavior {behavior}");
+        let order = read("return order[1] .. ' ' .. order[2] .. ' ' .. order[300] .. ' ' .. #order");
+        assert_eq!(order, "c300 c299 c1 300", "behavior {behavior}");
+        let left = read("local names = {} for _, c in refilled:GetChildren() do names[#names + 1] = c.Name end return table.concat(names, ' ')");
+        if behavior == IMMEDIATE {
+            // The handler runs inside the clear: c7's Destroy leaves as many
+            // children as there were, and the clear stops there.
+            assert_eq!(left, "c1 c2 c3 c4 c5 c6 new", "behavior {behavior}");
+        } else {
+            // The handlers run after the clear: the new child comes after.
+            assert_eq!(left, "new", "behavior {behavior}");
+        }
+    }
+}

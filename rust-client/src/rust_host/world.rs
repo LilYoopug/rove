@@ -13318,14 +13318,29 @@ impl UserData for InstanceHandle {
             // once a Destroy leaves as many children as there were (a
             // ChildRemoved handler parented one in: probe dwg R05, the clear
             // stops with both the new child and the next one in place).
-            loop {
-                let kids = children(&ctx, &this.id);
-                let Some(last) = kids.last() else { break };
-                if let Some(message) = locked_instance_error(&ctx, last, LockedAction::Destroy) {
+            // The children are listed again only after a Destroy whose
+            // handlers (an Immediate place's) changed the hierarchy: listing
+            // them after every one made clearing n children cost n listings
+            // (5000 children took 7.5 s instead of 0.26 s).
+            let mut kids = children(&ctx, &this.id);
+            while let Some(last) = kids.last().cloned() {
+                if let Some(message) = locked_instance_error(&ctx, &last, LockedAction::Destroy) {
                     return Err(mlua::Error::RuntimeError(message));
                 }
-                destroy_from_script(lua, &ctx, last)?;
-                if children(&ctx, &this.id).len() >= kids.len() {
+                let before = kids.len();
+                let changes = super::immediate_signals::safe_point_changes(lua);
+                destroy_from_script(lua, &ctx, &last)?;
+                if super::immediate_signals::safe_point_changes(lua) == changes {
+                    kids.pop();
+                    continue;
+                }
+                kids = {
+                    // With the child index, so a big world is not scanned
+                    // once for every child a handler ran for.
+                    let world = ctx.borrow();
+                    world.nodes.children_indexed(&this.id, &world.node_order)
+                };
+                if kids.len() >= before {
                     break;
                 }
             }

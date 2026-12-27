@@ -97,6 +97,10 @@ pub(crate) struct State {
     /// (with every drain nested in it) has started.
     burst_started: Cell<Option<std::time::Instant>>,
     burst_runs: Cell<u32>,
+    /// How many `safe_point`s ran handlers that changed an instance's name,
+    /// parent or existence: an operation that lists what it works on once can
+    /// tell whether a handler may have changed it since.
+    safe_point_changes: Cell<u64>,
 }
 
 pub(crate) type StateRef = Rc<State>;
@@ -206,6 +210,13 @@ pub(crate) fn may_run_inline(lua: &Lua, ctx: &WorldRef) -> bool {
         && signal_behavior(ctx).immediate()
 }
 
+/// How many `safe_point`s have run handlers or waiting threads that changed
+/// some instance's name, parent or existence. When it has not moved across a
+/// step of an operation, no script changed the hierarchy in it.
+pub(crate) fn safe_point_changes(lua: &Lua) -> u64 {
+    state(lua).map_or(0, |state| state.safe_point_changes.get())
+}
+
 /// A point between two events of such an operation (one `may_run_inline`
 /// allowed), where it holds no borrow: start the handlers and waiting threads
 /// the events so far reached, each up to its first yield, before the
@@ -223,6 +234,7 @@ pub(crate) fn safe_point(lua: &Lua) {
     if state.pending.borrow().len() <= mark {
         return;
     }
+    let before = header_epoch(lua);
     // What the handlers call is outermost, as after the operation returns.
     state.depth.set(0);
     struct Reenter<'a>(&'a State);
@@ -231,8 +243,21 @@ pub(crate) fn safe_point(lua: &Lua) {
             self.0.depth.set(1);
         }
     }
-    let _reenter = Reenter(&state);
+    let reenter = Reenter(&state);
     drain_from(lua, &state, mark);
+    drop(reenter);
+    if before.is_none() || header_epoch(lua) != before {
+        state.safe_point_changes.set(state.safe_point_changes.get().wrapping_add(1));
+    }
+}
+
+/// The header epoch of the world `lua` runs in (`NodeMap::header_epoch`:
+/// the same value means no instance was renamed, moved, made or destroyed),
+/// None when it cannot be read.
+fn header_epoch(lua: &Lua) -> Option<u64> {
+    let world = lua.app_data_ref::<std::rc::Weak<std::cell::RefCell<super::world::World>>>()?.upgrade()?;
+    let world = world.try_borrow().ok()?;
+    Some(world.nodes.header_epoch())
 }
 
 /// Handlers nested inside handlers (each one level of native stack: about
