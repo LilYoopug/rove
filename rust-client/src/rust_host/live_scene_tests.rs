@@ -562,7 +562,7 @@ fn a_viewer_that_asks_gets_the_clock_and_the_local_characters_movement() {
     assert!(!frame.records.iter().any(|r| matches!(r, Record::Clock { .. } | Record::CharState { .. })));
     assert!(old.scene.clock.is_none() && old.scene.char_state.is_none());
 
-    let mut new = Viewer::new(Settings { caps: Caps { clock: true, char_state: true }, ..settings(Focus::Character, 100.0) });
+    let mut new = Viewer::new(Settings { caps: Caps { clock: true, char_state: true, ..Caps::default() }, ..settings(Focus::Character, 100.0) });
     new.settle(&world);
     let first = new.scene.clock.expect("a clock");
     let me = new.scene.local_character().expect("the local character").id;
@@ -630,4 +630,84 @@ fn the_meshes_a_view_needs_are_those_of_the_parts_it_shows_now() {
     run(&lua, "workspace.Far.Position = Vector3.new(5000, 0, 0)");
     viewer.settle(&world);
     assert!(!viewer.view.mesh_uses().contains_key(&222), "culled: not needed");
+}
+
+#[test]
+fn what_characters_wear_goes_to_a_viewer_that_asks() {
+    let pose = |x: f32| json!({"$cframe":{"position":[x,3,0],"rotation":[1,0,0,0,1,0,0,0,1]}});
+    let (lua, world) = setup_with(vec![
+        json!({"id":"me","class_name":"Model","name":"tester","parent":"ws","properties":{}}),
+        json!({"id":"me_h","class_name":"Humanoid","name":"Humanoid","parent":"me","properties":{}}),
+        json!({"id":"me_root","class_name":"Part","name":"HumanoidRootPart","parent":"me","properties":{"CFrame":pose(0.0)}}),
+        json!({"id":"me_torso","class_name":"Part","name":"Torso","parent":"me","properties":{"CFrame":pose(0.0)}}),
+        json!({"id":"me_head","class_name":"Part","name":"Head","parent":"me","properties":{"CFrame":pose(0.0)}}),
+        json!({"id":"me_face","class_name":"Decal","name":"face","parent":"me_head","properties":{
+            "Texture":"rbxasset://textures/face.png","Face":{"$enum":{"value":5}}}}),
+        json!({"id":"me_shirt","class_name":"Shirt","name":"Shirt","parent":"me","properties":{
+            "ShirtTemplate":"http://www.roblox.com/asset/?id=101","Color3":{"$color3":[1,0.5,0]}}}),
+        json!({"id":"me_pants","class_name":"Pants","name":"Pants","parent":"me","properties":{"PantsTemplate":"rbxassetid://102"}}),
+        json!({"id":"me_tee","class_name":"ShirtGraphic","name":"Shirt Graphic","parent":"me","properties":{"Graphic":"rbxassetid://103"}}),
+        // A second character: only a face (a decal on its head's back is not one).
+        json!({"id":"bob","class_name":"Model","name":"Bob","parent":"ws","properties":{}}),
+        json!({"id":"bob_h","class_name":"Humanoid","name":"Humanoid","parent":"bob","properties":{}}),
+        json!({"id":"bob_root","class_name":"Part","name":"HumanoidRootPart","parent":"bob","properties":{"CFrame":pose(10.0)}}),
+        json!({"id":"bob_head","class_name":"Part","name":"Head","parent":"bob","properties":{"CFrame":pose(10.0)}}),
+        json!({"id":"bob_sticker","class_name":"Decal","name":"Sticker","parent":"bob_head","properties":{
+            "Texture":"rbxassetid://299","Face":{"$enum":{"value":2}}}}),
+        json!({"id":"bob_face","class_name":"Decal","name":"face","parent":"bob_head","properties":{
+            "Texture":"rbxassetid://204","Transparency":0.5}}),
+        // A MeshPart with a SurfaceAppearance in its Transparency alpha mode.
+        json!({"id":"hair","class_name":"MeshPart","name":"Hair","parent":"ws","properties":{
+            "MeshId":"rbxassetid://500","TextureID":"rbxassetid://501","Size":{"$vector3":[1,1,1]},"CFrame":pose(20.0)}}),
+        json!({"id":"hair_sa","class_name":"SurfaceAppearance","name":"SurfaceAppearance","parent":"hair","properties":{
+            "ColorMap":"rbxassetid://502","AlphaMode":{"$enum":{"value":1}}}}),
+    ]);
+    run(&lua, "game.Players.LocalPlayer.Character = workspace.tester");
+    // A viewer from before: no looks, the stream as it was.
+    let mut old = Viewer::new(settings(Focus::Point([0.0; 3]), 200.0));
+    old.settle(&world);
+    assert!(old.scene.looks.is_empty());
+    assert_eq!(old.scene.characters.len(), 2);
+
+    let mut viewer = Viewer::new(Settings { caps: Caps { char_look: true, images: true, ..Caps::default() }, ..settings(Focus::Point([0.0; 3]), 200.0) });
+    viewer.settle(&world);
+    let me = viewer.scene.local_character().expect("the local character").id;
+    let look = viewer.scene.looks.get(&me).copied().expect("what the local character wears");
+    assert_eq!((look.shirt, look.pants, look.graphic), (101, 102, 103));
+    assert_eq!(look.shirt_color, [255, 128, 0]);
+    assert_eq!(look.face, 0, "the default face is an engine file, not an asset");
+    let bob = viewer.scene.characters.values().find(|c| c.name == "Bob").unwrap().id;
+    let bob_look = viewer.scene.looks[&bob];
+    assert_eq!((bob_look.face, bob_look.face_transparency, bob_look.shirt), (204, 128, 0));
+    // The hair's colour map replaces its TextureID, and cuts out.
+    let hair = viewer.part("Hair").mesh.unwrap();
+    assert_eq!(hair.texture, 502);
+    assert_eq!(hair.mesh_type, format::mesh_part::SURFACE_APPEARANCE | format::mesh_part::ALPHA_CUTOUT);
+    // What the viewer needs, and what `scene.asset` may fetch.
+    let uses = viewer.view.image_uses();
+    let mut ids: Vec<u64> = uses.keys().copied().collect();
+    ids.sort_unstable();
+    assert_eq!(ids, vec![101, 102, 103, 204, 502]);
+    assert!(uses[&101] < uses[&502], "the local character's clothes are nearer than the hair");
+    for id in [101, 102, 103, 204, 502] {
+        assert!(viewer.view.images.contains(&id), "{id}");
+    }
+    // Unchanged: not sent again.
+    let quiet = viewer.pull(&world);
+    assert!(!quiet.records.iter().any(|r| matches!(r, Record::CharLook(_))));
+    // A character that takes its shirt off: an updated look (characters are read every 2 s).
+    run(&lua, "workspace.tester.Shirt:Destroy()");
+    std::thread::sleep(Duration::from_millis(2100));
+    viewer.settle(&world);
+    assert_eq!(viewer.scene.looks[&me].shirt, 0);
+    assert_eq!(viewer.scene.looks[&me].pants, 102);
+    // One that leaves takes its look with it.
+    run(&lua, "workspace.Bob:Destroy()");
+    viewer.settle(&world);
+    assert!(!viewer.scene.looks.contains_key(&bob));
+    // A view that starts over sends the looks again.
+    viewer.ack = 999;
+    viewer.settle(&world);
+    let me = viewer.scene.local_character().expect("the local character again").id;
+    assert_eq!(viewer.scene.looks[&me].pants, 102);
 }

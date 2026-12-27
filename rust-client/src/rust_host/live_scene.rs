@@ -25,7 +25,7 @@
 //! state; anything else starts over with `FLAG_RESET`.
 use super::world::{self, HeaderMark, SyncCursor, World, WorldRef};
 use crate::scene_format::{
-    self as format, part_flags, Atmosphere, Lighting, Look, MeshKind, MeshRef, Pose, Record, Shape, Sky, Writer,
+    self as format, mesh_part, part_flags, Atmosphere, CharLook, Lighting, Look, MeshKind, MeshRef, Pose, Record, Shape, Sky, Writer,
 };
 use mlua::Lua;
 use serde_json::{json, Value as Json};
@@ -102,6 +102,11 @@ pub(crate) struct Caps {
     pub clock: bool,
     /// `CharState` for the local character.
     pub char_state: bool,
+    /// `CharLook`: what each character wears (clothing templates, T-shirt, face).
+    pub char_look: bool,
+    /// The images the viewer draws with come with the meshes (the subscription
+    /// fetches them; the scene stream itself is the same either way).
+    pub images: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -219,6 +224,40 @@ struct CharInfo {
     health: f32,
     max_health: f32,
     team_color: [u8; 3],
+    /// What it wears (`id` 0: set to the stream id when sent).
+    look: CharLook,
+}
+
+/// The clothes a character model wears and its head's face: the classic
+/// Shirt / Pants / ShirtGraphic children of the model and the head's "face"
+/// Decal (on the head's front), as the renderer composites them.
+fn read_char_look(w: &World, model: &str, head: Option<&str>) -> CharLook {
+    let mut look = CharLook::default();
+    let color = |id: &str| read_color(w, id, "Color3").map(rgb8).unwrap_or([255; 3]);
+    if let Some(shirt) = w.first_child_of_class(model, "Shirt") {
+        look.shirt = read_asset(w, &shirt, &["ShirtTemplate", "ShirtTemplateContent"]);
+        look.shirt_color = color(&shirt);
+    }
+    if let Some(pants) = w.first_child_of_class(model, "Pants") {
+        look.pants = read_asset(w, &pants, &["PantsTemplate", "PantsTemplateContent"]);
+        look.pants_color = color(&pants);
+    }
+    if let Some(graphic) = w.first_child_of_class(model, "ShirtGraphic") {
+        look.graphic = read_asset(w, &graphic, &["Graphic", "TextureContent"]);
+        look.graphic_color = color(&graphic);
+    }
+    if let Some(head) = head {
+        // The head's "face" Decal, else the first Decal on its front.
+        let front = |id: &str| read_enum(w, id, "Face").is_none_or(|f| f == 5);
+        let named = w.first_child_where(head, |e| e.class_name() == "Decal" && w.nodes.header_name(e.id()).is_some_and(|n| n.eq_ignore_ascii_case("face")));
+        let face = named.filter(|id| front(id)).or_else(|| w.first_child_where(head, |e| e.class_name() == "Decal" && front(e.id())));
+        if let Some(face) = face {
+            look.face = read_asset(w, &face, &["Texture", "TextureContent"]);
+            look.face_color = color(&face);
+            look.face_transparency = unit8(read_f32(w, &face, "Transparency").unwrap_or(0.0));
+        }
+    }
+    look
 }
 
 #[derive(Clone, Debug)]
@@ -607,12 +646,25 @@ fn read_look(w: &World, id: &str, shape: Shape, size: [f32; 3], character: bool)
 fn read_mesh(w: &World, id: &str, class: &str, size: [f32; 3], child: Option<&str>) -> Option<MeshRef> {
     if class == "MeshPart" {
         let mesh = read_asset(w, id, &["MeshId", "MeshContent"]);
-        let texture = read_asset(w, id, &["TextureID", "TextureContent"]);
+        let mut texture = read_asset(w, id, &["TextureID", "TextureContent"]);
+        let mut mesh_type = 0;
+        // A SurfaceAppearance's colour map replaces TextureID; in its
+        // Transparency alpha mode the see-through pixels cut the mesh out.
+        if let Some(sa) = w.first_child_of_class(id, "SurfaceAppearance") {
+            let color_map = read_asset(w, &sa, &["ColorMap", "ColorMapContent"]);
+            if color_map != 0 {
+                texture = color_map;
+                mesh_type |= mesh_part::SURFACE_APPEARANCE;
+                if read_enum(w, &sa, "AlphaMode") == Some(1) {
+                    mesh_type |= mesh_part::ALPHA_CUTOUT;
+                }
+            }
+        }
         // Size / MeshSize scales the mesh's own bounds to the part; 0 on an
         // axis = MeshSize unknown, fit the mesh's bounds to Size instead.
         let mesh_size = read_vec3(w, id, "MeshSize").unwrap_or([0.0; 3]);
         let scale = std::array::from_fn(|k| if mesh_size[k].abs() > 1e-6 { size[k] / mesh_size[k] } else { 0.0 });
-        return Some(MeshRef { kind: MeshKind::MeshPart, mesh_type: 0, mesh, texture, scale, offset: [0.0; 3], vertex_color: [1.0; 3] });
+        return Some(MeshRef { kind: MeshKind::MeshPart, mesh_type, mesh, texture, scale, offset: [0.0; 3], vertex_color: [1.0; 3] });
     }
     let child = child?;
     let class = w.nodes.live_class_name(child)?;
@@ -634,7 +686,10 @@ fn read_mesh(w: &World, id: &str, class: &str, size: [f32; 3], child: Option<&st
     })
 }
 
-const MESH_CLASSES: [&str; 3] = ["SpecialMesh", "BlockMesh", "CylinderMesh"];
+/// The children that change how a part is drawn. SurfaceAppearance comes last: a part
+/// with a SpecialMesh keeps that one; a MeshPart's SurfaceAppearance is read with the
+/// MeshPart (and a change to it reads the mesh again).
+const MESH_CLASSES: [&str; 4] = ["SpecialMesh", "BlockMesh", "CylinderMesh", "SurfaceAppearance"];
 
 impl Tracker {
     pub(crate) fn new() -> Self {
@@ -1035,7 +1090,8 @@ impl Tracker {
             };
             let humanoid_display = read_text(w, &ch.humanoid, "DisplayName");
             let display_name = [humanoid_display, player_display].into_iter().find(|s| !s.is_empty()).unwrap_or_else(|| name.clone());
-            ch.info = Some(CharInfo { name, display_name, health, max_health, team_color });
+            let look = read_char_look(w, &ch.model, ch.head.as_deref());
+            ch.info = Some(CharInfo { name, display_name, health, max_health, team_color, look });
             ch.read_at = Some(now);
         }
         ch.info.as_ref()
@@ -1384,6 +1440,8 @@ struct ShownPart {
     /// The mesh asset the viewer draws this part with (0 = none): what it
     /// will ask for, and what the view counts as loading.
     mesh_id: u64,
+    /// The image the viewer draws that mesh with (0 = none).
+    texture: u64,
     group: u32,
 }
 
@@ -1397,11 +1455,24 @@ pub(crate) fn drawn_mesh_id(mesh: &MeshRef) -> u64 {
     }
 }
 
+/// The image a part's mesh is drawn with (a MeshPart's TextureID or
+/// SurfaceAppearance colour map, a FileMesh's TextureId), 0 for the rest.
+pub(crate) fn drawn_texture_id(mesh: &MeshRef) -> u64 {
+    if drawn_mesh_id(mesh) != 0 {
+        mesh.texture
+    } else {
+        0
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct ShownChar {
     uid: u64,
     eid: u32,
     hash: u64,
+    /// Hash of the `CharLook` sent (0 = none) and its images.
+    look: u64,
+    look_images: [u64; 4],
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1469,6 +1540,8 @@ pub(crate) struct View {
     next_cursor: u64,
     /// Mesh asset ids this view has sent (what `scene.asset` may fetch).
     pub meshes: HashSet<u64>,
+    /// Image asset ids this view has sent (mesh textures, clothing, faces).
+    pub images: HashSet<u64>,
     want: Vec<u64>,
     /// The stream id of each character (by character slot, with its uid),
     /// kept while it is in view or about to be, so a frame that didn't fit
@@ -1585,6 +1658,7 @@ impl View {
             next_eid: 1,
             next_cursor: 1,
             meshes: HashSet::default(),
+            images: HashSet::default(),
             want: Vec::new(),
             char_eids: HashMap::default(),
             char_state_sent: None,
@@ -1622,11 +1696,52 @@ impl View {
         uses
     }
 
+    /// The images the viewer draws with (mesh textures of the parts it holds,
+    /// what its characters wear), each with the squared distance of its nearest
+    /// part from the view's focus, as `mesh_uses` counts them.
+    pub(crate) fn image_uses(&self) -> HashMap<u64, f32> {
+        let focus = self.committed.focus.map_or([0.0; 3], |f| f.0);
+        let d2 = |p: &[f32; 3]| (0..3).map(|k| (p[k] - focus[k]) * (p[k] - focus[k])).sum::<f32>();
+        let mut coming: HashMap<u32, Option<&ShownPart>> = HashMap::default();
+        let mut chars: HashMap<u32, Option<&ShownChar>> = HashMap::default();
+        for op in self.pending.iter().flat_map(|p| p.ops.iter()) {
+            match op {
+                Op::Part(slot, part) => {
+                    coming.insert(*slot, part.as_ref());
+                }
+                Op::Char(slot, ch) => {
+                    chars.insert(*slot, ch.as_ref());
+                }
+            }
+        }
+        let held = self.committed.parts.iter().filter(|(slot, _)| !coming.contains_key(*slot)).map(|(_, part)| part);
+        let mut uses: HashMap<u64, f32> = HashMap::default();
+        let mut near: HashMap<u32, f32> = HashMap::default();
+        for part in held.chain(coming.values().flatten().copied()) {
+            let d = d2(&part.position);
+            if part.texture != 0 {
+                uses.entry(part.texture).and_modify(|e| *e = e.min(d)).or_insert(d);
+            }
+            if part.group != 0 {
+                near.entry(part.group).and_modify(|e| *e = e.min(d)).or_insert(d);
+            }
+        }
+        let held_chars = self.committed.chars.iter().filter(|(slot, _)| !chars.contains_key(*slot)).map(|(_, ch)| ch);
+        for ch in held_chars.chain(chars.values().flatten().copied()) {
+            let d = near.get(&ch.eid).copied().unwrap_or(f32::MAX);
+            for &id in ch.look_images.iter().filter(|&&id| id != 0) {
+                uses.entry(id).and_modify(|e| *e = e.min(d)).or_insert(d);
+            }
+        }
+        uses
+    }
+
     /// Forget what the viewer holds: the next frame starts over with RESET.
     pub(crate) fn restart(&mut self) {
         self.committed = Shown::default();
         self.pending = None;
         self.meshes.clear();
+        self.images.clear();
         self.char_eids.clear();
         self.char_state_sent = None;
     }
@@ -1902,13 +2017,17 @@ impl View {
                     pending.recheck.extend_from_slice(&changed_slots[n..]);
                     break;
                 }
-                next = ShownPart { uid: shown.uid, eid: shown.eid, position: p, rotation: r, look: info.hash, name: info.name_hash, mesh: 0, mesh_id: 0, group };
+                next = ShownPart { uid: shown.uid, eid: shown.eid, position: p, rotation: r, look: info.hash, name: info.name_hash, mesh: 0, mesh_id: 0, texture: 0, group };
                 if let Some(mesh) = mesh {
                     if put!(writer, Record::PartMesh { id: shown.eid, mesh }, full) {
                         next.mesh = mesh_h;
                         next.mesh_id = drawn_mesh_id(&mesh);
+                        next.texture = drawn_texture_id(&mesh);
                         if mesh.mesh != 0 {
                             self.meshes.insert(mesh.mesh);
+                        }
+                        if next.texture != 0 {
+                            self.images.insert(next.texture);
                         }
                     } else {
                         pending.recheck.push(slot);
@@ -1930,8 +2049,12 @@ impl View {
                     if put!(writer, Record::PartMesh { id: shown.eid, mesh }, full) {
                         next.mesh = mesh_h;
                         next.mesh_id = drawn_mesh_id(&mesh);
+                        next.texture = drawn_texture_id(&mesh);
                         if mesh.mesh != 0 {
                             self.meshes.insert(mesh.mesh);
+                        }
+                        if next.texture != 0 {
+                            self.images.insert(next.texture);
                         }
                     }
                 }
@@ -1975,13 +2098,17 @@ impl View {
             }
             self.next_eid += 1;
             let (p, r) = packed_pose(position, rotation);
-            let mut shown = ShownPart { uid, eid, position: p, rotation: r, look: info.hash, name: info.name_hash, mesh: 0, mesh_id: 0, group };
+            let mut shown = ShownPart { uid, eid, position: p, rotation: r, look: info.hash, name: info.name_hash, mesh: 0, mesh_id: 0, texture: 0, group };
             if let Some(mesh) = mesh {
                 if put!(writer, Record::PartMesh { id: eid, mesh }, full) {
                     shown.mesh = mesh_hash(&Some(mesh));
                     shown.mesh_id = drawn_mesh_id(&mesh);
+                    shown.texture = drawn_texture_id(&mesh);
                     if mesh.mesh != 0 {
                         self.meshes.insert(mesh.mesh);
+                    }
+                    if shown.texture != 0 {
+                        self.images.insert(shown.texture);
                     }
                 } else {
                     more = true;
@@ -2008,12 +2135,32 @@ impl View {
             };
             rows.push((c, ch.uid, ch.local, eid_of(ch.root.as_deref()), eid_of(ch.head.as_deref())));
         }
-        let mut char_records: Vec<(u32, Record, ShownChar)> = Vec::new();
+        let mut char_records: Vec<(u32, Option<Record>, Option<Record>, ShownChar)> = Vec::new();
         for (c, uid, local, root, head) in rows {
             let eid = groups[&c];
             let Some(info) = tracker.char_info(&w, c, now).cloned() else { continue };
             let hash = hash_of((local, root, head, info.health.to_bits(), info.max_health.to_bits(), info.team_color, &info.name, &info.display_name));
-            if self.committed.chars.get(&c).is_some_and(|s| s.uid == uid && s.hash == hash) {
+            let shown = self.committed.chars.get(&c).filter(|s| s.uid == uid);
+            // What it wears: sent when it changes or the viewer doesn't hold the character (it
+            // forgets a character's look with the character).
+            let look = CharLook { id: eid, ..info.look };
+            let look_hash = if settings.caps.char_look && look.images().next().is_some() { hash_of(format!("{look:?}")) } else { 0 };
+            // (One that took its clothes off gets an empty look.)
+            let changed = match shown {
+                Some(s) => s.look != look_hash,
+                None => look_hash != 0,
+            };
+            let look_record = changed.then_some(Record::CharLook(look));
+            let mut look_images = [0u64; 4];
+            if look_hash != 0 {
+                for (slot, id) in look_images.iter_mut().zip(look.images()) {
+                    *slot = id;
+                }
+            }
+            if shown.is_some_and(|s| s.hash == hash) {
+                if let Some(record) = look_record {
+                    char_records.push((c, None, Some(record), ShownChar { uid, eid, hash, look: look_hash, look_images }));
+                }
                 continue;
             }
             let record = Record::Character {
@@ -2027,14 +2174,30 @@ impl View {
                 name: info.name,
                 display_name: info.display_name,
             };
-            char_records.push((c, record, ShownChar { uid, eid, hash }));
+            char_records.push((c, Some(record), look_record, ShownChar { uid, eid, hash, look: look_hash, look_images }));
         }
-        for (c, record, shown) in char_records {
-            if full || !put!(writer, record, full) {
-                more = true;
-                break;
+        for (c, record, look, mut shown) in char_records {
+            let previous = self.committed.chars.get(&c).filter(|s| s.uid == shown.uid).copied();
+            if let Some(record) = record {
+                if full || !put!(writer, record, full) {
+                    more = true;
+                    break;
+                }
+            }
+            if let Some(look) = look {
+                if full || !put!(writer, look, full) {
+                    // Sent next frame.
+                    shown.look = previous.map_or(0, |p| p.look);
+                    shown.look_images = previous.map_or([0; 4], |p| p.look_images);
+                    more = true;
+                } else {
+                    self.images.extend(shown.look_images.iter().copied().filter(|&id| id != 0));
+                }
             }
             pending.ops.push(Op::Char(c, Some(shown)));
+            if more {
+                break;
+            }
         }
         // The local character's movement numbers, for a viewer that predicts it.
         if settings.caps.char_state && !full {
