@@ -420,6 +420,8 @@ mod gui_layout_events_tests;
 #[cfg(test)]
 mod destroy_signals_tests;
 #[cfg(test)]
+mod received_removal_tests;
+#[cfg(test)]
 mod event_pins_session_tests;
 #[cfg(test)]
 mod event_pins_tag_tests;

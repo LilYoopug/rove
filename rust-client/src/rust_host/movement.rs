@@ -1702,14 +1702,18 @@ fn local_player_id(ctx: &WorldRef) -> Option<String> {
         .get("local_player")
         .and_then(Json::as_str)
         .map(str::to_owned);
-    if let Some(lp) = direct.filter(|lp| ctx.borrow().nodes.is_live(lp)) {
+    let present = |id: &str| {
+        let world = ctx.borrow();
+        world.nodes.is_live(id) && !world.released(id)
+    };
+    if let Some(lp) = direct.filter(|lp| present(lp)) {
         return Some(lp);
     }
     let players_id = ctx.borrow().services.get("Players").cloned()?;
     let lp = world::get_property(ctx, &players_id, "LocalPlayer")
         .ok()
         .and_then(|v| v.get("$ref").and_then(Json::as_str).map(str::to_owned))?;
-    ctx.borrow().nodes.is_live(&lp).then_some(lp)
+    present(&lp).then_some(lp)
 }
 
 fn is_local_player_character(ctx: &WorldRef, character: &str) -> bool {

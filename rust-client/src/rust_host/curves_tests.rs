@@ -139,6 +139,13 @@ fn received_subtree_deletion_releases_curve_storage_only_after_commit() {
     assert!(Arc::ptr_eq(&w.curve_state.entries,&peer.borrow().curve_state.entries));
     let valid = json!({"version":1,"delta":true,"sequence":seq,"actions":[remove]});
     w.apply_delta(&valid,None).unwrap();
+    // A replicated removal only takes the folder out of the DataModel: its
+    // curves are released once no script can reach it.
+    assert_eq!(w.curve_state.entries.len(),33);
+    drop(w);
+    lua.gc_collect().unwrap();
+    assert_eq!(crate::rust_host::world::retire_unreachable_removals(&lua,&root),33);
+    let w = root.borrow();
     assert_eq!(w.curve_state.entries.len(),1);
     assert!(w.curve_state.entries.capacity() <= 4, "retained {} slots", w.curve_state.entries.capacity());
     let (id, entry) = w.curve_state.entries.iter().next().unwrap();

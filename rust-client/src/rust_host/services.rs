@@ -10127,7 +10127,8 @@ fn local_player_id(ctx: &WorldRef) -> Option<String> {
 
 pub(super) fn live_local_player(world: &world::World) -> Option<&str> {
     let id = world.snapshot.get("local_player")?.as_str()?;
-    if world.nodes.class_name(id) != Some("Player") || !world.nodes.is_live(id) {
+    // A Player the server removed is no longer the local player.
+    if world.nodes.class_name(id) != Some("Player") || !world.nodes.is_live(id) || world.released(id) {
         return None;
     }
     Some(id)

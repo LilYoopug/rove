@@ -128,7 +128,7 @@ fn tagged_instance_removed_by_a_later_batch_before_its_handler_starts() {
     frame(&lua, &ctx, &sched);
     assert_eq!(log(&lua), "added:Bags:Owner,removed,later:nil");
     assert_eq!(bag_parent(&lua), "nil");
-    assert!(!ctx.borrow().nodes.is_live("owner"));
+    assert!(!world::in_data_model(&ctx.borrow(), "owner"));
     assert_eq!(ctx.borrow().sequence, 14);
 }
 
@@ -156,7 +156,8 @@ fn deferred_place_applies_the_removal_with_its_batch() {
     assert_eq!(bag_parent(&lua), "nil");
     frame(&lua, &ctx, &sched);
     frame(&lua, &ctx, &sched);
-    assert!(log(&lua).starts_with("added:nil:nil"), "{}", log(&lua));
+    // Out of the DataModel by then, with its Owner still under it.
+    assert!(log(&lua).starts_with("added:nil:Owner"), "{}", log(&lua));
 }
 
 #[test]

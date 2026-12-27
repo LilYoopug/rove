@@ -1337,6 +1337,34 @@ impl NodeMap {
             Rc::make_mut(entry).destroy_by_script();
         }
     }
+    /// `destroy_stub_in_place` for a replicated removal: a pristine stub
+    /// reads a nil Parent and stays live. False when `id` is no stub.
+    pub(super) fn detach_stub_in_place(&mut self, id: &str) -> bool {
+        self.note_header_write(id);
+        let is_stub = self
+            .records
+            .find(self.hashes.hash_one(id), |entry| entry.id() == id)
+            .is_some_and(|entry| entry.is_stub());
+        if !is_stub {
+            return false;
+        }
+        self.note_mutation(id);
+        if let Some(entry) = self
+            .records
+            .find_mut(self.hashes.hash_one(id), |entry| entry.id() == id)
+        {
+            if entry.class_name() == "Terrain" { self.terrain_epoch = self.epoch; }
+            if entry.class_name() == "Player" { self.roster_epoch = self.epoch; }
+            Rc::make_mut(entry).mark_stub_detached();
+            return true;
+        }
+        false
+    }
+    /// Log a change to `id` without writing it, so what follows the change
+    /// log (the ray cache, the tag index) reads it again.
+    pub(crate) fn touch(&mut self, id: &str) {
+        self.bump_epoch_for(id);
+    }
     pub(super) fn destroy_stub_in_place(&mut self, id: &str) -> bool {
         self.note_header_write(id);
         let is_stub = self

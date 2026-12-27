@@ -979,7 +979,8 @@ fn validate_remote_json_detailed(
 /// Whether the client has `id` as a received Instance, or held it when the
 /// event carrying it arrived (`held`) and still has its record.
 fn ref_received(world: &world::World, id: &str, held: &HashSet<String>) -> bool {
-    if world.nodes.is_live(id) {
+    // A replicated removal released the id: the client no longer has it.
+    if world.nodes.is_live(id) && !world.released(id) {
         return world.nodes.server_owned(id) == Some(true);
     }
     held.contains(id) && world.nodes.server_owned(id) == Some(true)

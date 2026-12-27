@@ -43,30 +43,49 @@ impl Receipt {
             .map(move |change| (index, change.id.as_str(), change.old.as_deref())))
     }
 
+    /// The instances this receipt destroys or takes out of the DataModel.
     pub(super) fn destroyed_ids(&self) -> impl Iterator<Item = &str> {
-        self.0.values().flatten().filter(|change| change.destroy).map(|change| change.id.as_str())
+        self.0.values().flatten().filter(|change| change.destroy || change.removed).map(|change| change.id.as_str())
     }
 
+    /// The instances action `index` destroys or takes out of the DataModel.
     pub(super) fn removed(&self, index: usize) -> impl Iterator<Item = &str> {
         self.0.get(&index).into_iter().flatten()
-            .filter(|change| change.destroy).map(|change| change.id.as_str())
+            .filter(|change| change.destroy || change.removed).map(|change| change.id.as_str())
     }
     pub(super) fn publish(
         &mut self,
         lua: &Lua,
         ctx: &WorldRef,
         index: usize,
-    ) -> mlua::Result<Vec<String>> {
-        let mut destroyed = Vec::new();
+    ) -> mlua::Result<Published> {
+        let mut published = Published::default();
         let changes = self.0.remove(&index).unwrap_or_default();
         world::note_hierarchy_changes(changes.len());
         for change in changes {
             change.publish(lua, ctx)?;
             if change.destroy {
-                destroyed.push(change.id);
+                published.destroyed.push(change.id);
+            } else if change.removed {
+                published.removed.push(change.id);
             }
         }
-        Ok(destroyed)
+        Ok(published)
+    }
+}
+/// What an action's published changes took away.
+#[derive(Default)]
+pub(super) struct Published {
+    /// Destroyed instances.
+    pub(super) destroyed: Vec<String>,
+    /// Instances a replicated removal took out of the DataModel: its root,
+    /// unparented, and the descendants that stay under it.
+    pub(super) removed: Vec<String>,
+}
+impl Published {
+    /// Both lists, destroyed first.
+    pub(super) fn all(&self) -> Vec<String> {
+        self.destroyed.iter().chain(&self.removed).cloned().collect()
     }
 }
 struct Change {
@@ -82,6 +101,10 @@ struct Change {
     child_added: bool,
     destroy: bool,
     destroying: bool,
+    /// Taken out of the DataModel by a replicated removal, not destroyed:
+    /// the removed root (unparented) or a descendant that stays under it
+    /// (no events of its own).
+    removed: bool,
 }
 fn fire(
     lua: &Lua,
@@ -208,6 +231,26 @@ pub(super) fn unparent_destroyed(lua: &Lua, ctx: &WorldRef, id: &str, step: &dyn
     world::emit_parent_changed_steps(lua, ctx, id, step)
 }
 impl Change {
+    /// An instance a replicated removal takes out of the DataModel without
+    /// moving it: a descendant of the removed root, which stays where it is.
+    fn stays(graph: &Graph<'_>, id: String) -> Self {
+        let parent = graph.parent(&id);
+        Change {
+            fallback: false,
+            id,
+            old: parent.clone(),
+            new: parent,
+            removed_from: Vec::new(),
+            added_to: Vec::new(),
+            descendants: Vec::new(),
+            ancestry: Vec::new(),
+            child_removed: false,
+            child_added: false,
+            destroy: false,
+            destroying: false,
+            removed: true,
+        }
+    }
     fn publish(&self, lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         self.publish_from(lua, ctx, true)
     }
@@ -504,6 +547,7 @@ impl<'a> Graph<'a> {
             ancestry,
             destroy,
             destroying: destroy && listens(observed, "Destroying", id),
+            removed: false,
         };
         self.set_parent(id, new);
         Ok(Some(change))
@@ -654,11 +698,30 @@ pub(super) fn prepare_received(
     let track = previous.is_some() && world.tolerate_unknown_sets && actions.iter().any(|a|
         a["kind"] == "create" && (a["node"].get("parent").is_none()
             || matches!(a["node"]["class_name"].as_str(), Some("Player" | "Humanoid"))));
+    // Ids replicated removals released (`World::released`), before this
+    // receipt or by its earlier actions, and those it has named again since.
+    let mut released_here: HashSet<String> = HashSet::new();
+    let mut reused: HashSet<String> = HashSet::new();
     for (index, action) in actions
         .iter()
         .enumerate()
         .filter(|(_, a)| fresh(a))
     {
+        // The server names a released id again only for a new instance: the
+        // one scripts held is done with here (`World::retire_reused_removal`).
+        if matches!(action["kind"].as_str(), Some("create" | "set" | "set_property" | "attribute" | "set_tags")) {
+            let target = action["id"].as_str().or_else(|| action["node"]["id"].as_str()).unwrap_or_default();
+            if !target.is_empty()
+                && !reused.contains(target)
+                && (released_here.contains(target) || world.released(target))
+                && graph.live(target)
+            {
+                for gone in graph.subtree(target)? {
+                    graph.dead.insert(gone);
+                }
+                reused.insert(target.to_owned());
+            }
+        }
         if track { planner.observe(&world, index, action, |id| graph.live(id), early); }
         if !relevant(action) { continue; }
         let id = action["id"]
@@ -712,6 +775,40 @@ pub(super) fn prepare_received(
                             changes.push(change);
                         }
                     }
+                }
+                // A replicated removal unparents the removed root only (real 0.751
+                // client, probes dwq, dwl and dw CHAR): Parent = nil's events for it,
+                // and none of Destroy's; its descendants stay under it (listed, so
+                // what drops their pending events still does). See `World::apply_delta`.
+                if action["kind"] == "remove" && !roots.iter().any(|id| world.nodes.class_name(id) == Some("DataModel")) {
+                    let mut listed: Vec<&str> = Vec::new();
+                    for id in roots {
+                        if !listed.contains(&id) {
+                            listed.push(id);
+                        }
+                    }
+                    for root in listed {
+                        if !graph.live(root) {
+                            continue;
+                        }
+                        let below = graph.subtree(root)?;
+                        released_here.extend(below.iter().cloned());
+                        reused.retain(|id| !below.contains(id));
+                        match graph.move_node(&observed, root, None, false)? {
+                            Some(mut change) => {
+                                change.removed = true;
+                                changes.push(change);
+                            }
+                            None => changes.push(Change::stays(&graph, root.to_owned())),
+                        }
+                        for id in below.into_iter().filter(|id| id != root) {
+                            changes.push(Change::stays(&graph, id));
+                        }
+                    }
+                    if !changes.is_empty() {
+                        receipt.0.insert(index, changes);
+                    }
+                    continue;
                 }
                 let top = if roots.len() <= 1 {
                     roots
