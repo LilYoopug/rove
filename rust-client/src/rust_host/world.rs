@@ -9424,12 +9424,25 @@ pub(crate) fn indexed_subtree(world: &World, root: &str, limit: usize) -> Option
 
 /// The first id in world order that is in `ids`, without copying the order.
 /// `node_order` positions, valid for one `order_epoch` (the order only grows
-/// in between, so a first position never moves).
+/// in between, so a first position never moves). The table holds only the
+/// positions and finds an id by comparing it with `node_order` at each
+/// candidate position: 5 bytes a slot instead of a map that kept a second
+/// `Arc<str>` handle per id (25 bytes a slot, 3.3 MB in Brookhaven).
 #[derive(Default)]
 pub(crate) struct OrderPositions {
     epoch: Option<u64>,
     len: usize,
-    first: std::collections::HashMap<Arc<str>, u32, foldhash::fast::RandomState>,
+    hasher: foldhash::fast::RandomState,
+    first: hashbrown::HashTable<u32>,
+}
+
+impl OrderPositions {
+    /// The first position of `id` in `order` (the order this cache was built from).
+    #[inline]
+    fn get(&self, order: &[Arc<str>], id: &str) -> Option<u32> {
+        let hash = std::hash::BuildHasher::hash_one(&self.hasher, id);
+        self.first.find(hash, |&at| order[at as usize].as_ref() == id).copied()
+    }
 }
 
 /// The member of `ids` that comes first in world order. Assembly root ties
@@ -9440,14 +9453,14 @@ pub(crate) fn last_ordered_id_in(ctx: &WorldRef, ids: &std::collections::HashSet
     let world = ctx.borrow();
     let cache = order_positions(&world);
     ids.iter()
-        .filter_map(|id| cache.first.get(*id).map(|&position| (position, *id)))
+        .filter_map(|id| cache.get(&world.node_order, id).map(|position| (position, *id)))
         .max()
         .map(|(_, id)| id.to_owned())
 }
 
 /// Where `id` stands in world order (the order instances joined the world).
 pub(crate) fn order_position(world: &World, id: &str) -> Option<u32> {
-    order_positions(world).first.get(id).copied()
+    order_positions(world).get(&world.node_order, id)
 }
 
 fn order_positions(world: &World) -> std::cell::RefMut<'_, OrderPositions> {
@@ -9458,10 +9471,17 @@ fn order_positions(world: &World) -> std::cell::RefMut<'_, OrderPositions> {
         cache.epoch = Some(world.order_epoch);
     }
     let start = cache.len;
-    for (offset, id) in world.node_order[start..].iter().enumerate() {
-        cache.first.entry(id.clone()).or_insert((start + offset) as u32);
+    let order = &world.node_order;
+    let OrderPositions { hasher, first, .. } = &mut *cache;
+    first.reserve(order.len() - start, |&at| std::hash::BuildHasher::hash_one(&*hasher, order[at as usize].as_ref()));
+    for (at, id) in order.iter().enumerate().skip(start) {
+        let hash = std::hash::BuildHasher::hash_one(&*hasher, id.as_ref());
+        // The first position wins, as `entry().or_insert` did.
+        if first.find(hash, |&seen| order[seen as usize] == *id).is_none() {
+            first.insert_unique(hash, at as u32, |&at| std::hash::BuildHasher::hash_one(&*hasher, order[at as usize].as_ref()));
+        }
     }
-    cache.len = world.node_order.len();
+    cache.len = order.len();
     cache
 }
 
@@ -9472,7 +9492,7 @@ pub(crate) fn sort_in_world_order(ctx: &WorldRef, ids: &mut [String]) {
     let world = ctx.borrow();
     let cache = order_positions(&world);
     ids.sort_by(|a, b| {
-        let position = |id: &str| cache.first.get(id).copied().unwrap_or(u32::MAX);
+        let position = |id: &str| cache.get(&world.node_order, id).unwrap_or(u32::MAX);
         position(a).cmp(&position(b)).then_with(|| a.cmp(b))
     });
 }
