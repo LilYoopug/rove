@@ -184,11 +184,12 @@ mod tests {
     }
 }
 
-/// A teleport the game server asked this client to make: the server fires
-/// `Player.OnTeleportInternal(RequestedFromServer, info)` on the local player
-/// (after `Player.OnTeleport(RequestedFromServer, placeId, spawnName)`), and
-/// the client then joins the destination itself. `info` holds the
-/// destination server's credentials (a reserved server's access code), so
+/// A teleport this client makes: the game server asked for it (it fires
+/// `Player.OnTeleportInternal(RequestedFromServer, info)` on the local player,
+/// after `Player.OnTeleport(RequestedFromServer, placeId, spawnName)`), or a
+/// LocalScript called `TeleportService:Teleport` and its kin. The client then
+/// joins the destination itself. `info` holds the destination server's
+/// credentials (a reserved server's access code, the signed join data), so
 /// they never appear in reports or logs.
 #[derive(Clone)]
 pub struct TeleportRequest {
@@ -201,6 +202,24 @@ pub struct TeleportRequest {
     pub teleport_type: Option<String>,
     /// The keys the server sent, without their values (diagnostics).
     pub keys: Vec<String>,
+    /// The destination's handshake `RawJoinData`, as the real 0.751 client's
+    /// TeleportService saves it when the teleport starts (sub_1041EFAFC,
+    /// "[FLog::Teleport] Save joinData"): one JSON object holding
+    /// `trustedDataTable` (when `isTrustedTeleport`), `auth`, `partyData`,
+    /// `joinData` and `teleportClientStartMsSinceEpoch`. The destination server
+    /// checks `joinData` against `auth` (an HMAC) and builds the player's
+    /// `GetJoinData()` (TeleportData, SourcePlaceId, Members ...) from it.
+    raw_join_data: Option<String>,
+    /// What the destination's client reads: `{data, screen?, settings?}` for
+    /// `client_api.teleportArrival` (GetLocalPlayerTeleportData,
+    /// LocalPlayerArrivedFromTeleport, GetArrivingTeleportGui).
+    arrival: Option<serde_json::Value>,
+    /// The universe this client is leaving (the handshake's PreviousUniverseId).
+    pub source_universe: u64,
+    /// A particular server of the place (TeleportToPlaceInstance).
+    instance: Option<String>,
+    /// The local TeleportService request id, when a LocalScript asked.
+    pub local_request: Option<u64>,
 }
 
 impl std::fmt::Debug for TeleportRequest {
@@ -209,9 +228,37 @@ impl std::fmt::Debug for TeleportRequest {
             .field("place_id", &self.place_id)
             .field("reserved", &self.access_code.is_some())
             .field("teleport_type", &self.teleport_type)
+            .field("join_data", &self.raw_join_data.is_some())
             .finish()
     }
 }
+
+/// A Variant dictionary in a replicated event argument decodes as a list of
+/// `[key, value]` pairs (client-core replication, Variant tags 31/32), an
+/// array as a plain list. Teleport data is a Lua table: give it back its
+/// shape. The server's signed join data carries the same table as JSON, which
+/// is preferred when present (it cannot confuse a list of pairs with a map).
+fn variant_table(value: &serde_json::Value, depth: usize) -> serde_json::Value {
+    use serde_json::Value;
+    match value {
+        Value::Array(items) if depth < 32 && !items.is_empty() && items.iter().all(|pair| {
+            pair.as_array().is_some_and(|pair| pair.len() == 2 && pair[0].is_string())
+        }) => Value::Object(items.iter()
+            .map(|pair| (pair[0].as_str().unwrap_or_default().to_owned(), variant_table(&pair[1], depth + 1)))
+            .collect()),
+        Value::Array(items) if depth < 32 => Value::Array(items.iter().map(|v| variant_table(v, depth + 1)).collect()),
+        other => other.clone(),
+    }
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(0))
+}
+
+/// The most teleport data a destination receives (Roblox's own limit is
+/// far below this; the signed join data is about 1 KiB here).
+const MAX_ARRIVAL_BYTES: usize = 256 * 1024;
 
 impl TeleportRequest {
     /// Read the server's `OnTeleportInternal` info list (`[[key, value], ...]`).
@@ -219,7 +266,9 @@ impl TeleportRequest {
         if place_id == 0 {
             return None;
         }
-        let mut request = Self { place_id, access_code: None, teleport_token: None, teleport_type: None, keys: Vec::new() };
+        let mut request = Self::to_place(place_id);
+        let (mut auth, mut join, mut party, mut trusted, mut is_trusted, mut data) =
+            (None, None, None, None, false, None);
         for pair in info.as_array()?.iter().take(64) {
             let (Some(key), Some(value)) = (pair.get(0).and_then(|v| v.as_str()), pair.get(1)) else {
                 continue;
@@ -227,6 +276,7 @@ impl TeleportRequest {
             if request.keys.len() < 32 {
                 request.keys.push(key.chars().take(64).collect());
             }
+            let text = || value.as_str().filter(|t| t.len() <= MAX_ARRIVAL_BYTES).map(str::to_owned);
             match key {
                 "reservedServerAccessCode" => {
                     request.access_code = value.as_str().filter(|code| !code.is_empty()).map(str::to_owned);
@@ -240,15 +290,71 @@ impl TeleportRequest {
                     }
                 }
                 "joinData" => {
-                    request.teleport_type = value
-                        .as_str()
+                    join = text();
+                    request.teleport_type = join.as_deref()
                         .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
                         .and_then(|data| data["internalData"]["teleportType"].as_str().map(|t| t.chars().take(64).collect()));
                 }
+                "auth" => auth = text(),
+                "partyData" => party = text(),
+                "trustedDataTable" => trusted = Some(variant_table(value, 0)),
+                "isTrustedTeleport" => is_trusted = value.as_bool() == Some(true),
+                "teleportData" => data = Some(variant_table(value, 0)),
                 _ => {}
             }
         }
+        // As sub_1041EFAFC builds it: a copy of trustedDataTable for a
+        // trusted teleport, then auth, partyData and joinData when the server
+        // sent them, then the time the teleport started.
+        let mut raw = match trusted.filter(|_| is_trusted) {
+            Some(serde_json::Value::Object(table)) => table,
+            _ => serde_json::Map::new(),
+        };
+        for (key, value) in [("auth", auth), ("partyData", party), ("joinData", join.clone())] {
+            if let Some(value) = value {
+                raw.insert(key.into(), value.into());
+            }
+        }
+        raw.insert("teleportClientStartMsSinceEpoch".into(), now_ms().into());
+        request.raw_join_data = serde_json::to_string(&raw).ok().filter(|t| t.len() <= MAX_ARRIVAL_BYTES);
+        // The destination client's GetLocalPlayerTeleportData: the table the
+        // source server passed (null when it passed none).
+        let signed = join.as_deref()
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+            .and_then(|join| join.get("userData").and_then(|u| u.get("TeleportData")).cloned())
+            .filter(|v| !v.is_null());
+        let data = signed.or(data).unwrap_or(serde_json::Value::Null);
+        request.arrival = Some(serde_json::json!({"data": data}));
         Some(request)
+    }
+
+    fn to_place(place_id: u64) -> Self {
+        Self { place_id, access_code: None, teleport_token: None, teleport_type: None, keys: Vec::new(),
+            raw_join_data: None, arrival: None, source_universe: 0, instance: None, local_request: None }
+    }
+
+    /// A teleport a LocalScript asked for (`TeleportService:Teleport`,
+    /// `TeleportToPlaceInstance`, `TeleportToSpawnByName`): `arrival` is the
+    /// local TeleportService's handoff (`take_teleport_arrival`).
+    pub fn local(place_id: u64, instance: Option<String>, request_id: u64, arrival: Option<serde_json::Value>) -> Option<Self> {
+        if place_id == 0 || place_id > 9_007_199_254_740_991 {
+            return None;
+        }
+        let mut request = Self::to_place(place_id);
+        request.instance = instance.filter(|job| job.len() == 36);
+        request.local_request = Some(request_id);
+        request.teleport_type = Some(if request.instance.is_some() { "TeleportToPlaceInstance" } else { "Teleport" }.into());
+        // No server join data: the start time is all the client sends.
+        request.raw_join_data = serde_json::to_string(&serde_json::json!({
+            "teleportClientStartMsSinceEpoch": now_ms()})).ok();
+        request.arrival = Some(arrival.filter(|a| a.is_object()).unwrap_or_else(|| serde_json::json!({"data": null})));
+        Some(request)
+    }
+
+    /// The universe this client is leaving, for the destination's handshake.
+    pub fn from_universe(mut self, universe: u64) -> Self {
+        self.source_universe = universe;
+        self
     }
 
     pub fn access_code(&self) -> Option<&str> {
@@ -257,6 +363,20 @@ impl TeleportRequest {
 
     pub fn teleport_token(&self) -> Option<&str> {
         self.teleport_token.as_deref()
+    }
+
+    pub fn instance(&self) -> Option<&str> {
+        self.instance.as_deref()
+    }
+
+    /// The destination handshake's RawJoinData (holds the signed join data).
+    pub fn raw_join_data(&self) -> Option<&str> {
+        self.raw_join_data.as_deref()
+    }
+
+    /// The destination client's `client_api.teleportArrival` record.
+    pub fn arrival(&self) -> Option<&serde_json::Value> {
+        self.arrival.as_ref()
     }
 
     /// The names of the claims in the teleport token (a JWT), never their values.
@@ -273,11 +393,15 @@ impl TeleportRequest {
             .unwrap_or_default()
     }
 
-    /// What may be reported: no credentials.
+    /// What may be reported: no credentials, and not the teleport data
+    /// (games put access codes and server ids in it).
     pub fn summary(&self) -> serde_json::Value {
+        let data = self.arrival.as_ref().map(|a| &a["data"]).filter(|d| !d.is_null());
         serde_json::json!({"place_id": self.place_id, "reserved_server": self.access_code.is_some(),
             "teleport_token": self.teleport_token.is_some(), "token_claims": self.token_claims(),
-            "teleport_type": self.teleport_type, "keys": self.keys})
+            "teleport_type": self.teleport_type, "keys": self.keys,
+            "join_data": self.raw_join_data.is_some(), "teleport_data": data.is_some(),
+            "from_script": self.local_request.is_some()})
     }
 }
 
@@ -346,7 +470,11 @@ static TELEPORT_CHANGED: std::sync::Condvar = std::sync::Condvar::new();
 static TELEPORT_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Start a fresh wait for this destination, independent of prior attempts.
-pub fn request_teleport(request: TeleportRequest) {
+/// The request leaves from the session's own universe unless it says otherwise.
+pub fn request_teleport(mut request: TeleportRequest) {
+    if request.source_universe == 0 {
+        request.source_universe = place_ids().map_or(0, |(_, universe)| u64::try_from(universe).unwrap_or(0));
+    }
     let mut slot = TELEPORT.lock().unwrap();
     slot.replace(request);
     TELEPORT_PENDING.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -658,5 +786,94 @@ mod teleport_tests {
             assert!(!shown.contains(secret), "{shown}");
         }
         assert!(TeleportRequest::from_info(0, &json!([])).is_none());
+    }
+
+    // The info a lobby's TeleportAsync/TeleportToPrivateServer sends, shaped
+    // as the live Anime Crusaders X lobby sent it (values made up).
+    fn private_server_info() -> serde_json::Value {
+        let join = json!({"accountAge": 26, "internalData": {"teleportType": "TeleportToPrivateServer"},
+            "userId": 7, "teleportStartMsSinceEpoch": 1,
+            "userData": {"Members": [7], "SourceGameId": 11, "SourcePlaceId": 12,
+                "TeleportData": {"level_data": {"Level": "namek_level_1", "levelData": {"map": "namek_cartoon"}},
+                    "playersJoining": [7], "pairs": [["a", 1], ["b", 2]], "serverAccessCode": "code-secret-1"}}});
+        json!([
+            ["auth", "{\"mac\":\"mac-secret\",\"ver\":5}"],
+            ["teleportFailedGuid", "guid"],
+            ["joinData", join.to_string()],
+            ["reservedServerAccessCode", "11111111-2222-4333-8444-555555555555"],
+            ["teleportToken", "secret.token.sig"],
+            ["teleportType", {"$enum": {"type": "TeleportType", "value": 2}}],
+            ["UniverseId", 11],
+            ["spawnName", ""],
+            ["teleportData", [["level_data", [["Level", "namek_level_1"], ["levelData", [["map", "namek_cartoon"]]]]],
+                ["playersJoining", [7.0]], ["serverAccessCode", "code-secret-1"]]],
+            ["placeId", 72115712027203u64]
+        ])
+    }
+
+    #[test]
+    fn a_server_teleport_carries_the_signed_join_data_and_teleport_data() {
+        let request = TeleportRequest::from_info(72115712027203, &private_server_info()).unwrap();
+        // RawJoinData as the real client saves it: auth, joinData, start time.
+        let raw: serde_json::Value = serde_json::from_str(request.raw_join_data().unwrap()).unwrap();
+        let mut keys: Vec<&str> = raw.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["auth", "joinData", "teleportClientStartMsSinceEpoch"]);
+        assert_eq!(raw["auth"], "{\"mac\":\"mac-secret\",\"ver\":5}");
+        let join: serde_json::Value = serde_json::from_str(raw["joinData"].as_str().unwrap()).unwrap();
+        assert_eq!(join["userData"]["SourcePlaceId"], 12);
+        assert!(raw["teleportClientStartMsSinceEpoch"].as_u64().unwrap() > 1_700_000_000_000);
+        // The destination client's data is the table the server passed; the
+        // signed copy keeps a list of pairs a list.
+        let data = &request.arrival().unwrap()["data"];
+        assert_eq!(data["level_data"]["levelData"]["map"], "namek_cartoon");
+        assert_eq!(data["pairs"], json!([["a", 1], ["b", 2]]));
+        assert_eq!(data["playersJoining"], json!([7]));
+        let shown = format!("{} {:?}", request.summary(), request);
+        for secret in ["mac-secret", "code-secret", "11111111-2222", "secret.token", "namek"] {
+            assert!(!shown.contains(secret), "{shown}");
+        }
+        assert_eq!(request.summary()["join_data"], true);
+        assert_eq!(request.summary()["teleport_data"], true);
+    }
+
+    #[test]
+    fn teleport_data_without_signed_join_data_comes_from_the_variant_dictionary() {
+        let info = json!([
+            ["teleportData", [["level", 3.0], ["list", [1.0, 2.0]], ["nested", [["k", "v"]]]]],
+            ["partyData", "party"],
+            ["isTrustedTeleport", true],
+            ["trustedDataTable", [["trusted", "yes"]]]
+        ]);
+        let request = TeleportRequest::from_info(5, &info).unwrap();
+        assert_eq!(request.arrival().unwrap()["data"], json!({"level": 3.0, "list": [1.0, 2.0], "nested": {"k": "v"}}));
+        let raw: serde_json::Value = serde_json::from_str(request.raw_join_data().unwrap()).unwrap();
+        let mut keys: Vec<&str> = raw.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["partyData", "teleportClientStartMsSinceEpoch", "trusted"]);
+        // An untrusted teleport never copies the table.
+        let info = json!([["trustedDataTable", [["trusted", "yes"]]]]);
+        let raw = TeleportRequest::from_info(5, &info).unwrap().raw_join_data().unwrap().to_owned();
+        assert!(!raw.contains("trusted"), "{raw}");
+        // Nothing passed: the destination still arrived by teleport, with nil data.
+        assert_eq!(TeleportRequest::from_info(5, &json!([])).unwrap().arrival().unwrap()["data"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn a_script_teleport_names_its_server_and_hands_over_its_arrival() {
+        let job = "11111111-2222-4333-8444-555555555555";
+        let request = TeleportRequest::local(107573139811370, Some(job.into()), 4,
+            Some(json!({"data": {"loading_rejoin": 1}}))).unwrap();
+        assert_eq!(request.instance(), Some(job));
+        assert_eq!(request.local_request, Some(4));
+        assert_eq!(request.teleport_type.as_deref(), Some("TeleportToPlaceInstance"));
+        assert_eq!(request.arrival().unwrap()["data"]["loading_rejoin"], 1);
+        let raw: serde_json::Value = serde_json::from_str(request.raw_join_data().unwrap()).unwrap();
+        assert_eq!(raw.as_object().unwrap().keys().collect::<Vec<_>>(), ["teleportClientStartMsSinceEpoch"]);
+        let plain = TeleportRequest::local(5, Some("not-a-job".into()), 1, None).unwrap();
+        assert_eq!((plain.instance(), plain.teleport_type.as_deref()), (None, Some("Teleport")));
+        assert_eq!(plain.arrival().unwrap(), &json!({"data": null}));
+        assert!(TeleportRequest::local(0, None, 1, None).is_none());
+        assert_eq!(plain.from_universe(9).source_universe, 9);
     }
 }

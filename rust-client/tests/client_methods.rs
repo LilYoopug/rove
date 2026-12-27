@@ -853,7 +853,8 @@ fn teleport_screen_is_a_request_time_copy_with_fresh_local_instances() {
         assert(gui.Frame.TextLabel.TextColor3==Color3.new(1,0,0))
         assert(ts:GetArrivingTeleportGui()==gui and ts:GetTeleportGui()==nil)
         gui:Destroy()
-        assert(ts:GetArrivingTeleportGui()==nil)
+        -- Still the same (destroyed) instance, as the real client returns it.
+        assert(ts:GetArrivingTeleportGui()==gui and gui.Parent==nil)
     "#);
     let second=vm.take_teleport_arrival(ids(1),12,4).unwrap().unwrap();
     assert_eq!(second["screen"][0]["name"],"Override");
@@ -4908,4 +4909,33 @@ fn saved_preview_requires_explicit_review_on_the_runtime_owner() {
     assert!(vm.take_capture_review().unwrap().is_none());
     vm.close();
     assert!(vm.set_capture_review(true).is_err());
+}
+
+#[test]
+fn a_server_teleports_data_reaches_the_destination_as_a_table() {
+    // OnTeleportInternal's info as a lobby's TeleportToPrivateServer sends it:
+    // replicated dictionaries arrive as [key, value] pairs.
+    let info = json!([
+        ["teleportData", [["level_data", [["Level", "namek_level_1"], ["levelData", [["map", "namek_cartoon"]]]]],
+            ["playersJoining", [7.0]]]],
+        ["placeId", 72115712027203u64]
+    ]);
+    let request = headless_luau::session_control::TeleportRequest::from_info(1, &info).unwrap();
+    let mut initial = snapshot();
+    initial["initial_replication_complete"] = json!(false);
+    initial["client_api"]["teleportArrival"] = request.arrival().unwrap().clone();
+    let mut vm = Runtime::new(initial, 32).unwrap();
+    run(&mut vm, r#"
+        local ts=game:GetService("TeleportService")
+        local data=ts:GetLocalPlayerTeleportData()
+        assert(data.level_data.levelData.map=="namek_cartoon" and data.playersJoining[1]==7)
+        ts.LocalPlayerArrivedFromTeleport:Connect(function(gui,arrived)
+            arrivedLevel=arrived.level_data.Level
+        end)
+    "#);
+    call(&mut vm, json!({"op":"update","timeout_ms":500,"delta":{
+        "version":1,"delta":true,"sequence":1,"actions":[],"initial_replication_complete":true
+    }}));
+    call(&mut vm, json!({"op":"poll","timeout_ms":100}));
+    assert_eq!(run(&mut vm, "return arrivedLevel"), json!(["namek_level_1"]));
 }

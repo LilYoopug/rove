@@ -716,9 +716,10 @@ async fn client_rejoin(AxState(app): AxState<Arc<App>>, ConnectInfo(peer): Peer,
         if v["private"] == true {
             return Err(ApiError::rejected("That client was on a private server; launch it again with its link from the app"));
         }
-        let place = v["place_id"].as_u64().ok_or_else(|| ApiError::rejected("Rove doesn't know which game that client was in"))?;
         let same = b["same_server"].as_bool().unwrap_or(true);
-        let job = v["job_id"].as_str().filter(|j| same && valid_job(j)).map(str::to_owned);
+        let (place, job) = crate::bot::tools::rejoin_target(&v, same);
+        let place = place.ok_or_else(|| ApiError::rejected("Rove doesn't know which game that client was in"))?;
+        let job = job.filter(|j| valid_job(j));
         if v["ended_at"].is_null() {
             c.call("instances_stop", json!({"ids": [v["id"]]})).await?;
             for _ in 0..25 {

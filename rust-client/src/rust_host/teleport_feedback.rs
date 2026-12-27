@@ -176,6 +176,21 @@ impl Runtime {
         .ok_or_else(|| "Client closed".into())
     }
 
+    /// `take_teleport_arrival` for this client's own LocalPlayer, before the
+    /// destination is known: no TeleportSettings (those cross only within the
+    /// experience, through `TeleportSettings`), but the teleport data and the
+    /// loading screen as they were when the script asked, as the real client
+    /// keeps them from the moment the teleport starts (sub_1041EFAFC).
+    pub fn take_local_teleport_arrival(&mut self, id: u64) -> Result<Option<Json>, String> {
+        let user = self.with_host_world(|_, ctx| {
+            Ok(resolve_teleport_local_player_id(ctx).map_or(0, |player| player_user_id(ctx, &player)))
+        })?.unwrap_or(0);
+        if user <= 0 {
+            return Ok(None);
+        }
+        self.take_teleport_arrival(id, 0, user)
+    }
+
     /// Report a client-visible failure for a local teleport_requests effect.
     /// False means the request is unknown, expired or already consumed.
     /// Delivery is deferred to the next world tick, outside the host callback.

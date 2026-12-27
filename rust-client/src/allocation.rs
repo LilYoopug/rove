@@ -716,6 +716,10 @@ impl SessionTicketMetadata {
     }
 }
 
+/// The teleport arrival record kept with a teleport's join (never a
+/// packet-144 field: `login::player_join_info` copies named fields only).
+pub(crate) const TELEPORT_ARRIVAL_FIELD: &str = "$teleportArrival";
+
 /// Explicit allocation fields parsed only from the HTTPS server's issued
 /// `joinScript`. Fields required for native transport can be handed to the
 /// transport constructor once all validation succeeds.
@@ -822,6 +826,34 @@ impl IssuedJoinAllocation {
             }
         }
         walk(&self.game_join_fields, "", &mut push);
+        // The signed teleport join data (auth, joinData) and the teleport
+        // data, which games fill with server ids and access codes.
+        if let Some(raw) = self.game_join_fields.get("RawJoinData").and_then(Value::as_str) {
+            push(raw);
+            if let Ok(Value::Object(parts)) = serde_json::from_str::<Value>(raw) {
+                for value in parts.values() {
+                    if let Some(text) = value.as_str() { push(text); }
+                }
+            }
+        }
+        fn walk_arrival(value: &Value, key: &str, depth: usize, push: &mut dyn FnMut(&str)) {
+            match value {
+                Value::Object(map) if depth < 32 => map.iter().for_each(|(k, v)| walk_arrival(v, k, depth + 1, push)),
+                Value::Array(items) if depth < 32 => items.iter().for_each(|v| walk_arrival(v, key, depth + 1, push)),
+                Value::String(text) => {
+                    let lower = key.to_ascii_lowercase();
+                    if ["code", "job", "token", "auth", "key", "secret", "server", "guid", "ticket", "session"]
+                        .iter().any(|word| lower.contains(word))
+                    {
+                        push(text);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(arrival) = self.game_join_fields.get(TELEPORT_ARRIVAL_FIELD) {
+            walk_arrival(arrival, "", 0, &mut push);
+        }
         if let Some(ticket) = &self.game_join_ticket {
             walk(ticket, "ticket", &mut push);
         }
@@ -829,6 +861,21 @@ impl IssuedJoinAllocation {
     }
     pub fn session_id(&self) -> &str {
         self.session_id.expose()
+    }
+    /// This join is the destination of a teleport: the handshake says so as
+    /// the real client's does (IsTeleportedIn, PreviousUniverseId and the
+    /// RawJoinData its TeleportService saved), and the destination VM gets
+    /// the teleport data. Only the teleport's own fields replace gamejoin's.
+    pub(crate) fn arrive_by_teleport(&mut self, request: &crate::session_control::TeleportRequest) {
+        let Some(fields) = self.game_join_fields.as_object_mut() else { return };
+        fields.insert("IsTeleportedIn".into(), Value::Bool(true));
+        fields.insert("PreviousUniverseId".into(), json!(request.source_universe));
+        if let Some(raw) = request.raw_join_data() {
+            fields.insert("RawJoinData".into(), json!(raw));
+        }
+        if let Some(arrival) = request.arrival() {
+            fields.insert(TELEPORT_ARRIVAL_FIELD.into(), arrival.clone());
+        }
     }
     pub fn token(&self) -> Option<&[u8; 16]> {
         self.token.as_ref()
@@ -1048,6 +1095,48 @@ pub fn request_allocation(
         true,
     )?;
     allocation_from_reply(reply, target, invite, expected_user_id)
+}
+
+/// A teleport to a place (or one of its servers) that is not a reserved
+/// server, requested the way the real 0.751 client does (sub_104CD3E98 for
+/// /v1/join-game, sub_104CD501C for /v1/join-game-instance; both add the
+/// server's teleportToken through sub_104CD274C): `isTeleport` true. A
+/// non-root place that allows only teleports refuses the same join without
+/// it (status 12, "Cannot join this non-root place due to join restrictions").
+pub fn request_teleport_allocation(
+    session: &mut RobloxSession,
+    place_id: u64,
+    instance: Option<&str>,
+    teleport_token: Option<&str>,
+    attempt_id: &str,
+    expected_user_id: u64,
+) -> Result<AllocationResult, SessionError> {
+    if place_id == 0 || place_id > 9_007_199_254_740_991 {
+        return Err(SessionError::new("Teleport place id is invalid"));
+    }
+    if attempt_id.len() != 36 || !canonical_uuid(attempt_id) {
+        return Err(SessionError::new("Invalid join attempt identifier"));
+    }
+    let mut payload = json!({"placeId":place_id,"isTeleport":true,"gameJoinAttemptId":attempt_id});
+    let endpoint = match instance {
+        Some(job) if canonical_uuid(job) => {
+            payload["gameId"] = json!(job);
+            "/v1/join-game-instance"
+        }
+        Some(_) => return Err(SessionError::new("Invalid public server selection")),
+        None => "/v1/join-game",
+    };
+    if let Some(token) = teleport_token {
+        payload["teleportToken"] = json!(token);
+    }
+    let reply = session.request("gamejoin.roblox.com", endpoint, "POST", Some(&payload), true)?;
+    let target = JoinTarget {
+        place_id,
+        is_playable: true,
+        selection: Selection::UserSelectedPlace,
+        job_id: instance.map(str::to_owned),
+    };
+    allocation_from_reply(reply, &target, None, expected_user_id)
 }
 
 /// A server-initiated teleport into a reserved server, requested the way the
@@ -1860,6 +1949,67 @@ pub(crate) mod tests {
         assert!(request_reserved_teleport_allocation(&mut session, 555, "not a code", None,
             "00000000-0000-4000-8000-000000000001", 42).is_err());
         assert!(mock.requests.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn place_teleport_joins_with_is_teleport_and_the_named_server() {
+        // A non-root place refuses this join without isTeleport (status 12).
+        let job = "00000000-0000-4000-8000-000000000002";
+        let (mut session, mock) = mock_session(vec![
+            wire(200, None, false, &ready_body(555).to_string()),
+            wire(200, None, false, &ready_body(555).to_string()),
+        ]);
+        let attempt = "00000000-0000-4000-8000-000000000001";
+        assert!(matches!(request_teleport_allocation(&mut session, 555, None, Some("t.o.k"), attempt, 42).unwrap(),
+            AllocationResult::Ready(_)));
+        assert!(matches!(request_teleport_allocation(&mut session, 555, Some(job), None, attempt, 42).unwrap(),
+            AllocationResult::Ready(_)));
+        let requests = mock.requests.lock().unwrap();
+        assert_eq!(requests[0].2, "/v1/join-game");
+        assert_eq!(requests[1].2, "/v1/join-game-instance");
+        let bodies = mock.bodies.lock().unwrap();
+        let body = |i: usize| serde_json::from_slice::<Value>(bodies[i].as_ref().unwrap()).unwrap();
+        assert_eq!(body(0), json!({"placeId":555,"isTeleport":true,"gameJoinAttemptId":attempt,"teleportToken":"t.o.k"}));
+        assert_eq!(body(1), json!({"placeId":555,"isTeleport":true,"gameJoinAttemptId":attempt,"gameId":job}));
+        drop((requests, bodies));
+        let (mut session, mock) = mock_session(vec![]);
+        assert!(request_teleport_allocation(&mut session, 555, Some("job"), None, attempt, 42).is_err());
+        assert!(mock.requests.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_teleport_join_hands_the_destination_its_join_data() {
+        let info = json!([
+            ["auth", "{\"mac\":\"mac-secret-value\",\"ver\":5}"],
+            ["joinData", "{\"userData\":{\"TeleportData\":{\"level\":\"namek_level_1\",\"jobId\":\"job-secret-value\"}}}"],
+            ["placeId", 555]
+        ]);
+        let request = crate::session_control::TeleportRequest::from_info(555, &info).unwrap().from_universe(7660436108);
+        let mut issued = test_issued_allocation();
+        issued.game_join_fields = json!({"UserId": 7, "RawJoinData": "", "UniverseId": 99});
+        issued.arrive_by_teleport(&request);
+        let fields = crate::login::player_join_info(&issued.game_join_fields, None, "agent").unwrap();
+        let find = |key: &str| fields.iter().find(|(name, _)| name == key).map(|(_, v)| v.clone());
+        assert_eq!(find("IsTeleportedIn"), Some(json!(true)));
+        assert_eq!(find("PreviousUniverseId"), Some(json!(7660436108u64)));
+        let raw: Value = serde_json::from_str(find("RawJoinData").unwrap().as_str().unwrap()).unwrap();
+        assert!(raw["joinData"].as_str().unwrap().contains("namek_level_1"));
+        // The arrival record is for this client's VM, never the server.
+        assert!(fields.iter().all(|(name, _)| !name.starts_with('$')));
+        assert_eq!(issued.game_join_fields[TELEPORT_ARRIVAL_FIELD]["data"]["level"], "namek_level_1");
+        // None of it reaches a report, and logs redact it.
+        let public = issued.public_join_fields().to_string();
+        assert!(!public.contains("namek") && !public.contains("secret"), "{public}");
+        let secrets = issued.secret_values();
+        for secret in ["mac-secret-value", "job-secret-value"] {
+            assert!(secrets.iter().any(|s| s.contains(secret)), "{secret}");
+        }
+        assert!(!secrets.iter().any(|s| s == "namek_level_1"));
+        // A plain join says it was not teleported, as the real client does.
+        let plain = crate::login::player_join_info(&json!({"UserId": 7}), None, "agent").unwrap();
+        let find = |key: &str| plain.iter().find(|(name, _)| name == key).map(|(_, v)| v.clone());
+        assert_eq!((find("IsTeleportedIn"), find("PreviousUniverseId")), (Some(json!(false)), Some(json!(0))));
+        assert_eq!(find("RawJoinData"), Some(json!("")));
     }
 
     #[test]

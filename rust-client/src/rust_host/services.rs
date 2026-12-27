@@ -7576,11 +7576,14 @@ fn arriving_gui(lua: &Lua, ctx: &WorldRef) -> mlua::Result<Value> {
         gui = teleport_screen::restore(lua,ctx,&screen);
         with_teleport_service_state(lua,ctx,|state| state.arriving_gui=gui.clone());
     }
-    let live = gui.filter(|gid| {
+    // The real client keeps returning the clone it made (TeleportService+472,
+    // sub_1041F9150) after a script parents and destroys it, as games do
+    // with their loading screen; a destroyed GUI is still that instance.
+    let known = gui.filter(|gid| {
         let w = ctx.borrow();
-        w.nodes.is_live(gid) && w.nodes.class_name(gid) == Some("ScreenGui")
+        !w.nodes.is_live(gid) || w.nodes.class_name(gid) == Some("ScreenGui")
     });
-    match live {
+    match known {
         Some(gid) => world::instance(lua, ctx, &gid),
         None => Ok(Value::Nil),
     }
