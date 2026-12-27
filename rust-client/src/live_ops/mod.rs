@@ -20,6 +20,8 @@
 //! preview; every request gets exactly one reply. A session in AFK mode
 //! (`--join-only`) has no VM: its requests are answered at once with why.
 pub mod chat;
+/// `hud.*`: the CoreGui hotbar and chat settings for the 3D view's play mode.
+pub mod hud;
 /// `explore.*`: the game explorer (features wave C, C1).
 pub mod explore;
 pub mod input;
@@ -64,6 +66,7 @@ pub struct Groups {
     pub chat: chat::State,
     pub explore: explore::State,
     pub scene: scene::State,
+    pub hud: hud::State,
 }
 
 pub struct LiveOps {
@@ -104,6 +107,7 @@ impl LiveOps {
             "chat": chat::CAPABLE,
             "explore": explore::CAPABLE,
             "scene": scene::CAPABLE,
+            "hud": hud::CAPABLE,
             "presence_only": self.presence_only.load(Ordering::Acquire),
         })
     }
@@ -134,7 +138,7 @@ impl LiveOps {
             return self.reply(id, Err(PRESENCE_ONLY.into()));
         }
         let group = action.split('.').next().unwrap_or("");
-        if !matches!(group, "world" | "input" | "chat" | "explore" | "scene") {
+        if !matches!(group, "world" | "input" | "chat" | "explore" | "scene" | "hud") {
             return self.reply(id, Err(format!("Unknown live action {action}")));
         }
         let Ok(mut queue) = self.queue.lock() else {
@@ -184,6 +188,7 @@ impl LiveOps {
                     "chat" => chat::run(&mut groups.chat, vm, verb, &request.args, &emit),
                     "explore" => explore::run(&mut groups.explore, vm, verb, &request.args, &emit),
                     "scene" => scene::run(&mut groups.scene, vm, verb, &request.args, &emit),
+                    "hud" => hud::run(&mut groups.hud, vm, verb, &request.args, &emit),
                     _ => Err(format!("Unknown live action {}", request.action)),
                 }
             };
