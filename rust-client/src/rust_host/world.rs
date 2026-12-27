@@ -6728,7 +6728,7 @@ fn read_entry_property(
             }
         }
         if !data.properties.is_empty() {
-            return entry.with_node(|node| get_property_from_node(world, id, key, node));
+            return overlay_property(world, id, key, entry, data, projected);
         }
     } else if entry.is_parent_detached() && key == "Parent" {
         return Ok(Json::Null);
@@ -6736,10 +6736,10 @@ fn read_entry_property(
 
     if matches!(key, "Position" | "Orientation" | "Rotation") && class_is_a(class_name, "BasePart")
     {
-        if overlay
-            .is_some_and(|d| d.local_overrides.contains_key("CFrame") || !d.revisions.is_empty())
+        if let Some(data) = overlay
+            .filter(|d| d.local_overrides.contains_key("CFrame") || !d.revisions.is_empty())
         {
-            return entry.with_node(|node| get_property_from_node(world, id, key, node));
+            return overlay_property(world, id, key, entry, data, projected);
         }
         if key == "Position" {
             match projected.property("Position") {
@@ -6865,6 +6865,46 @@ fn session_property(world: &World, class_name: &str, key: &str) -> Option<Json> 
             .map(|id| json!(id)),
         _ => None,
     }
+}
+
+/// `get_property_from_node` for an untouched received record with a local
+/// overlay, read in place: `with_node` would copy the whole overlay (every
+/// local property map) into a temporary `Node` on each read, which was most of
+/// the cost of reading a part that has received joint poses. Only reached
+/// after `read_entry_property` has already answered the session, JobId,
+/// Attachment.CFrame and local-override cases, which `get_property_from_node`
+/// would answer identically from the same overlay; the header keys and
+/// Player.Character still go through the temporary `Node`.
+fn overlay_property(
+    world: &World,
+    id: &str,
+    key: &str,
+    entry: &world_nodes::NodeEntry,
+    data: &NodeData,
+    projected: &ProjectedNode,
+) -> mlua::Result<Json> {
+    let class_name = entry.class_name();
+    if matches!(key, "Name" | "ClassName" | "Parent" | "Character" | "JobId")
+        || class_is_a(class_name, "Attachment")
+        || data.local_overrides.contains_key(key)
+        || session_property(world, class_name, key).is_some()
+    {
+        return entry.with_node(|node| get_property_from_node(world, id, key, node));
+    }
+    if let Some(value) = super::movement::received_joint_property_ref(data, key) {
+        return Ok(value.clone());
+    }
+    if let Some(value) = super::movement::part_transform_alias_in(class_name, data, Some(projected), key) {
+        return value;
+    }
+    get_property_from_projected(
+        world,
+        class_name,
+        entry.server_owned(),
+        Some(&data.properties),
+        projected,
+        key,
+    )
 }
 
 fn get_property_from_node(world: &World, id: &str, key: &str, node: &Node) -> mlua::Result<Json> {
@@ -7956,13 +7996,16 @@ fn player_constructor_defaults() -> [(&'static str, Json); 9] {
 }
 
 fn player_constructor_default(class: &str, key: &str) -> Option<Json> {
-    (class == "Player")
-        .then(|| {
-            player_constructor_defaults()
-                .into_iter()
-                .find_map(|(name, value)| (name == key).then_some(value))
-        })
-        .flatten()
+    // Scripts read Player properties every frame: build the table once and
+    // clone only the one value asked for.
+    static DEFAULTS: OnceLock<[(&'static str, Json); 9]> = OnceLock::new();
+    if class != "Player" {
+        return None;
+    }
+    DEFAULTS
+        .get_or_init(player_constructor_defaults)
+        .iter()
+        .find_map(|(name, value)| (*name == key).then(|| value.clone()))
 }
 
 /// Parse a snapshot `property_revisions` object into typed revisions.
@@ -9736,7 +9779,59 @@ fn local_part_mass_default(class: &str, key: &str) -> Option<Json> {
     Some(json!({"$enum":{"type":enum_type,"name":item,"value":value}}))
 }
 
+/// Answers `constructor_default` gave, per (class, key). The answer is a pure
+/// function of the two (static catalogs and class chains only), and received
+/// instances fall back to it on every read of a property the server left at
+/// its default. Only successful answers and the fixed "unavailable" refusal are
+/// kept, so every other error is produced afresh.
+type ConstructorDefaults = RawHashMap<(Box<str>, Box<str>), Option<(Json, bool)>, foldhash::fast::RandomState>;
+
+const MAX_CONSTRUCTOR_DEFAULTS: usize = 4096;
+const CONSTRUCTOR_DEFAULT_UNAVAILABLE: &str = "code-instantiated default is unavailable for this property";
+
+thread_local! {
+    static CONSTRUCTOR_DEFAULTS: std::cell::RefCell<ConstructorDefaults> = Default::default();
+}
+
 pub(crate) fn constructor_default(class: &str, key: &str) -> mlua::Result<(Json, bool)> {
+    const MAX_KEY_BYTES: usize = 128;
+    if class.len() + key.len() > MAX_KEY_BYTES {
+        return constructor_default_uncached(class, key);
+    }
+    let hit = CONSTRUCTOR_DEFAULTS.with(|cache| {
+        cache.borrow().get(&ConstructorProbe(class, key)).cloned()
+    });
+    if let Some(answer) = hit {
+        return answer.ok_or_else(|| mlua::Error::RuntimeError(CONSTRUCTOR_DEFAULT_UNAVAILABLE.into()));
+    }
+    let answer = constructor_default_uncached(class, key);
+    let keep = match &answer {
+        Ok(value) => Some(Some(value.clone())),
+        Err(mlua::Error::RuntimeError(message)) if message == CONSTRUCTOR_DEFAULT_UNAVAILABLE => Some(None),
+        Err(_) => None,
+    };
+    if let Some(keep) = keep {
+        CONSTRUCTOR_DEFAULTS.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            if cache.len() >= MAX_CONSTRUCTOR_DEFAULTS {
+                cache.clear();
+            }
+            cache.insert((class.into(), key.into()), keep);
+        });
+    }
+    answer
+}
+
+/// A borrowed (class, key) probe into `ConstructorDefaults`.
+#[derive(Hash)]
+struct ConstructorProbe<'a>(&'a str, &'a str);
+impl Equivalent<(Box<str>, Box<str>)> for ConstructorProbe<'_> {
+    fn equivalent(&self, key: &(Box<str>, Box<str>)) -> bool {
+        self.0 == &*key.0 && self.1 == &*key.1
+    }
+}
+
+fn constructor_default_uncached(class: &str, key: &str) -> mlua::Result<(Json, bool)> {
     if let Some(value) = settings_defaults(class).and_then(|map| map.get(key)) {
         return Ok((value.clone(), !matches!(key, "ThreadPoolSize" | "HttpProxyEnabled" | "HttpProxyURL")));
     }
@@ -15992,3 +16087,71 @@ mod assignment_api_info_tests {
     }
 }
 
+
+/// For tests: a read of an overlay record through `overlay_property` and
+/// through the temporary `Node` it replaces.
+#[cfg(test)]
+pub(crate) fn overlay_read_both_ways(world: &World, id: &str, key: &str) -> Option<(String, String)> {
+    let entry = world.nodes.entry(id)?;
+    let data = entry.overlay_data()?;
+    let projected = entry.projected()?;
+    let show = |result: mlua::Result<Json>| match result {
+        Ok(value) => format!("ok {value}"),
+        Err(err) => format!("err {err}"),
+    };
+    Some((
+        show(overlay_property(world, id, key, entry, data, projected)),
+        show(entry.with_node(|node| get_property_from_node(world, id, key, node))),
+    ))
+}
+
+#[cfg(test)]
+mod constructor_default_memo_tests {
+    use super::*;
+
+    fn same(left: &mlua::Result<(Json, bool)>, right: &mlua::Result<(Json, bool)>) -> bool {
+        match (left, right) {
+            (Ok(a), Ok(b)) => a == b,
+            (Err(a), Err(b)) => a.to_string() == b.to_string(),
+            _ => false,
+        }
+    }
+
+    #[test]
+    fn remembered_constructor_defaults_equal_a_fresh_lookup() {
+        let mut classes: Vec<&str> = cached_class_chains().keys().map(|class| &**class).collect();
+        classes.extend(["Player", "NetworkSettings", "TaskScheduler", "NoSuchClass"]);
+        classes.sort_unstable();
+        let mut checked = 0;
+        for class in classes {
+            let mut keys: Vec<String> = constructor_class(class)
+                .and_then(|desc| desc.get("properties"))
+                .and_then(Json::as_object)
+                .map(|props| props.keys().cloned().collect())
+                .unwrap_or_default();
+            keys.extend(
+                ["Name", "ClassName", "Parent", "BrickColor", "Color", "Archivable", "archivable",
+                 "Material", "Shape", "FieldOfViewMode", "RelativeTo", "Mode", "ThreadPoolSize",
+                 "HttpProxyURL", "NoSuchProperty"]
+                    .map(String::from),
+            );
+            for key in keys {
+                let fresh = constructor_default_uncached(class, &key);
+                let first = constructor_default(class, &key);
+                let again = constructor_default(class, &key);
+                assert!(same(&fresh, &first) && same(&fresh, &again), "{class}.{key}");
+                checked += 1;
+            }
+        }
+        assert!(checked > 1000, "{checked}");
+    }
+
+    #[test]
+    fn player_constructor_defaults_answer_each_key_once_built() {
+        for (key, value) in player_constructor_defaults() {
+            assert_eq!(player_constructor_default("Player", key), Some(value));
+            assert_eq!(player_constructor_default("Part", key), None);
+        }
+        assert_eq!(player_constructor_default("Player", "UserId"), None);
+    }
+}
