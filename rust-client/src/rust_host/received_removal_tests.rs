@@ -5,9 +5,10 @@
 //! unparented; its descendants stay under it; Destroying never fires and
 //! nothing is locked; everything connected to the tree stays connected (a
 //! local rename resumes a Name waiter, moving a child out fires the root's
-//! ChildRemoved). A tree no script can reach any more is let go of; one a
-//! waiting thread still holds stays, as on the real client (a waiter
-//! connected to a live instance is kept).
+//! ChildRemoved). On a respawn the old character's AncestryChanged and Parent
+//! signal come first, then CharacterRemoving. A tree no script can reach any
+//! more is let go of; one a waiting thread still holds stays, as on the real
+//! client (a waiter connected to a live instance is kept).
 
 use super::{
     scheduler::{self, Scheduler, SchedulerRef},
@@ -180,6 +181,81 @@ fn a_replicated_removal_unparents_its_root_and_leaves_the_tree_whole_and_connect
         lua.load("X.Parent = K; assert(X.Parent == K and X:IsDescendantOf(game) and C.Parent == X)").exec().unwrap();
         pump(&lua, &sched);
         assert_eq!(eval(&lua, "return statuses({'xDe', 'cDe', 'bDe'})"), "xDe=s cDe=s bDe=s", "behavior {behavior}");
+    }
+}
+
+#[test]
+fn a_respawn_unparents_the_old_character_before_character_removing() {
+    for behavior in [IMMEDIATE, DEFERRED] {
+        let (lua, ctx, sched) = runtime(behavior);
+        lua.load(
+            r#"
+            local lp = game:GetService("Players").LocalPlayer
+            CHR = lp.Character
+            HUM, HRP = CHR.Humanoid, CHR.HumanoidRootPart
+            KID = Instance.new("Folder")
+            KID.Name = "Kid"
+            KID.Parent = CHR
+            for tag, sig in { cDe = CHR.Destroying, hDe = HUM.Destroying, rDe = HRP.Destroying, kDe = KID.Destroying,
+                cPa = CHR:GetPropertyChangedSignal("Parent"), hPa = HUM:GetPropertyChangedSignal("Parent"),
+                cAC = CHR.AncestryChanged, hAC = HUM.AncestryChanged, rAC = HRP.AncestryChanged,
+                kAC = KID.AncestryChanged, pCR = lp.CharacterRemoving, pCA = lp.CharacterAdded,
+                hNm = HUM:GetPropertyChangedSignal("Name") } do
+                W(tag, sig)
+            end
+            W("CCR", CHR.ChildRemoved)
+        "#,
+        )
+        .exec()
+        .unwrap();
+        pump(&lua, &sched);
+        receive(&lua, &ctx, json!([{"kind":"remove","id":"chr"}]));
+        pump(&lua, &sched);
+        let got = eval(&lua, "return took()");
+        let order: Vec<&str> = got.split(' ').collect();
+        let mut sorted = order.clone();
+        sorted.sort_unstable();
+        assert_eq!(
+            sorted,
+            ["cAC(Tester,nil)", "cPa()", "hAC(Tester,nil)", "kAC(Tester,nil)", "pCR(Tester)", "rAC(Tester,nil)"],
+            "behavior {behavior}: {got}"
+        );
+        let at = |tag: &str| order.iter().position(|e| e.starts_with(tag)).unwrap();
+        // Children first, in their order, then the character, its Parent
+        // signal, and then CharacterRemoving.
+        assert!(at("rAC") < at("hAC") && at("hAC") < at("kAC") && at("kAC") < at("cAC"), "behavior {behavior}: {got}");
+        assert!(at("cAC") < at("cPa") && at("cPa") < at("pCR"), "behavior {behavior}: {got}");
+        receive(
+            &lua,
+            &ctx,
+            json!([
+                {"kind":"create","node":{"id":"chr2","class_name":"Model","name":"Tester","parent":"ws","properties":{}}},
+                {"kind":"set","id":"player","fields":{"Character":{"$ref":"chr2"}}}
+            ]),
+        );
+        pump(&lua, &sched);
+        assert_eq!(eval(&lua, "return took()"), "pCA(Tester)", "behavior {behavior}");
+        assert_eq!(
+            eval(
+                &lua,
+                "return table.concat({tostring(CHR.Parent), HUM.Parent.Name, HRP.Parent.Name, KID.Parent.Name, #CHR:GetChildren(), \
+                 tostring(game.Players.LocalPlayer.Character ~= CHR)}, ' ')"
+            ),
+            "nil Tester Tester Tester 3 true",
+            "behavior {behavior}"
+        );
+        assert_eq!(
+            eval(&lua, "return statuses({'cDe', 'hDe', 'rDe', 'kDe', 'hPa', 'CCR', 'hNm'})"),
+            "cDe=s hDe=s rDe=s kDe=s hPa=s CCR=s hNm=s",
+            "behavior {behavior}"
+        );
+        // The old character stays connected and unlocked: a script moves its
+        // folder out and renames its humanoid.
+        lua.load("KID.Parent = game:GetService('ReplicatedStorage'); HUM.Name = 'Old'").exec().unwrap();
+        pump(&lua, &sched);
+        let mut later: Vec<String> = eval(&lua, "return took()").split(' ').map(str::to_owned).collect();
+        later.sort_unstable();
+        assert_eq!(later, ["CCR(Kid)", "hNm()"], "behavior {behavior}");
     }
 }
 

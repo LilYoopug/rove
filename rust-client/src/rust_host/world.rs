@@ -3716,6 +3716,8 @@ pub fn apply_delta_with_lua(
         collection_events.publish(lua, ctx, action_index)?;
         attribute_events.publish(lua, ctx, action_index)?;
         let gone = hierarchy_events.publish(lua, ctx, action_index)?;
+        // A removed character's CharacterRemoving follows its unparenting.
+        player_events.publish_after(lua, ctx, action_index)?;
         if let Some(replay) = &mut custom {
             replay.publish(lua, ctx, action, &gone.all())?;
         }
@@ -4792,6 +4794,7 @@ fn refresh_actor_fork_with_lua(
         collection_events.publish(lua, actor_world, row_index)?;
         attribute_events.publish(lua, actor_world, row_index)?;
         let gone = hierarchy_events.publish(lua, actor_world, row_index)?;
+        player_events.publish_after(lua, actor_world, row_index)?;
         if let Some(replay) = &mut custom {
             replay.publish(lua, actor_world, row, &gone.all())?;
         }
