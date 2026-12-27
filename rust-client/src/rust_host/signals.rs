@@ -1688,7 +1688,9 @@ fn getconnections(lua: &Lua, signal_value: Value) -> Result<mlua::Table> {
             .into_iter()
             .flatten()
             .rev()
-            .filter(|record| (record.connected || record.waiter.is_some()) && !record.engine_internal())
+            // A thread in `:Wait()` is no connection the executor lists (real
+            // 0.751 client, Mac executor, probe dwn K1: n=0 with one waiting).
+            .filter(|record| record.connected && record.waiter.is_none() && !record.engine_internal())
             .map(|record| record.id)
             .collect::<Vec<_>>()
     };
