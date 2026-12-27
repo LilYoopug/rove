@@ -427,6 +427,8 @@ impl Viewer {
         } else {
             return JsValue::NULL;
         }
+        set(&o, "head", view.drawn_local_head().map(|h| JsValue::from(arr(h))).unwrap_or(JsValue::NULL));
+        set(&o, "is_root", true);
         set(&o, "state", view.scene.char_state.map_or(255, |c| c.state));
         set(&o, "lag_ms", view.predictor.lag());
         set(&o, "error", view.predictor.last_error);
@@ -454,7 +456,7 @@ impl Viewer {
         if let Some(inner) = self.inner.as_mut() {
             let p = glam::Vec3::new(px as f32, py as f32, pz as f32);
             let q = glam::Quat::from_xyzw(qx as f32, qy as f32, qz as f32, qw as f32);
-            inner.viewer.view.camera.set_pose(p, q, fov_deg as f32);
+            inner.viewer.view.set_camera_pose(p, q, fov_deg as f32);
         }
     }
 
@@ -472,6 +474,13 @@ impl Viewer {
         let Some(inner) = &self.inner else { return Array::new() };
         let (sx, sy, vis) = inner.viewer.view.project(glam::Vec3::new(x as f32, y as f32, z as f32));
         [JsValue::from_f64(sx as f64), JsValue::from_f64(sy as f64), JsValue::from_bool(vis)].into_iter().collect()
+    }
+
+    /// Don't draw the local character (first person: the camera is in its head).
+    pub fn hide_local(&mut self, hide: bool) {
+        if let Some(inner) = self.inner.as_mut() {
+            inner.viewer.view.hide_local = hide;
+        }
     }
 
     /// The stream's timing: `{delay_ms, target_delay_ms, interval_ms, clocked, offset_ms,

@@ -1439,3 +1439,36 @@ fn mouse_hit_and_origin_face_along_the_mouse_ray() {
     assert_eq!([r[2], r[5], r[8]], [0., 1., 0.]);
     assert_eq!(super::MOUSE_RAY_LENGTH, 1000.);
 }
+
+/// The wheel fires UserInputService.PointerAction(wheel, pan, pinch, gpe) after
+/// its InputChanged: the 0.751 PlayerModule's CameraInput zooms from it alone.
+#[test]
+fn a_wheel_step_fires_pointer_action_after_input_changed() -> mlua::Result<()> {
+    let lua = Lua::new();
+    let ctx = fixture();
+    let sched = install(&lua, &ctx)?;
+    lua.globals().set("uis", world::instance(&lua, &ctx, "uis")?)?;
+    lua.load(r#"
+        seen = {}
+        uis.InputChanged:Connect(function(i)
+            if i.UserInputType == Enum.UserInputType.MouseWheel then table.insert(seen, "changed " .. i.Position.Z) end
+        end)
+        uis.PointerAction:Connect(function(wheel, pan, pinch, gpe)
+            assert(typeof(pan) == "Vector2" and pan.X == 0 and pan.Y == 0, "pan is a zero Vector2, not " .. typeof(pan))
+            table.insert(seen, string.format("pointer %d %d %s", wheel, pinch, tostring(gpe)))
+        end)
+    "#).exec()?;
+    let send = |events| {
+        input::action(&lua, &ctx, &events)?;
+        let step = scheduler::step(&lua, &sched, Instant::now(), Duration::from_millis(100));
+        assert!(step.errors.is_empty(), "{:?}", step.errors);
+        Ok::<_, mlua::Error>(())
+    };
+    send(json!([{"input_type":"MouseWheel","phase":"change","position":[10,10,1],"delta":[0,0,1]}]))?;
+    send(json!([{"input_type":"MouseWheel","phase":"change","position":[10,10,-3],"delta":[0,0,-3],"processed":true}]))?;
+    // A wheel event that turned no notch (a pan's movement) fires nothing.
+    send(json!([{"input_type":"MouseWheel","phase":"change","position":[10,10,0],"delta":[0,0,0]}]))?;
+    let seen: Vec<String> = lua.load("seen").eval()?;
+    assert_eq!(seen, ["changed 1", "pointer 1 0 false", "changed -3", "pointer -3 0 true", "changed 0"]);
+    Ok(())
+}

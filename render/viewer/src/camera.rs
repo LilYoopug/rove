@@ -217,7 +217,7 @@ impl Camera {
 
     /// The External camera's pose for the next frames (drawn as given, no easing).
     pub fn set_pose(&mut self, position: Vec3, rotation: Quat, fov_deg: f32) {
-        if position.is_finite() && rotation.is_finite() && fov_deg.is_finite() {
+        if position.is_finite() && rotation.is_finite() && rotation.length_squared() > 1e-6 && fov_deg.is_finite() {
             self.external = Some((position, rotation.normalize(), fov_deg.clamp(1.0, 120.0)));
         }
     }
@@ -457,6 +457,30 @@ mod tests {
         cam.key("KeyW", false);
         cam.key("ShiftLeft", false);
         assert!(!cam.busy());
+    }
+
+    #[test]
+    fn external_mode_draws_the_pose_it_is_given_without_easing() {
+        let mut cam = Camera::new();
+        cam.set_mode(CameraMode::External);
+        let game = Subject { game: Some((Vec3::new(9.0, 9.0, 9.0), Quat::IDENTITY, 70.0)), ..Default::default() };
+        // No pose yet: it shows the client's camera, as Game does.
+        cam.update(0.016, 0.0, &game);
+        assert!((cam.eye - Vec3::new(9.0, 9.0, 9.0)).length() < 1e-5);
+        let rot = Quat::from_rotation_y(0.7) * Quat::from_rotation_x(-0.2);
+        cam.set_pose(Vec3::new(1.0, 2.0, 3.0), rot, 40.0);
+        cam.update(0.016, 16.0, &game);
+        assert!((cam.eye - Vec3::new(1.0, 2.0, 3.0)).length() < 1e-6, "as given, not eased: {}", cam.eye);
+        assert!((cam.look() - rot * Vec3::NEG_Z).length() < 1e-5);
+        assert!((cam.fov_y - 40f32.to_radians()).abs() < 1e-6);
+        // A broken pose is ignored; drags don't move it.
+        cam.set_pose(Vec3::NAN, rot, 40.0);
+        cam.set_pose(Vec3::ONE, Quat::from_xyzw(0.0, 0.0, 0.0, 0.0), 40.0);
+        cam.pointer(&Pointer { kind: PointerKind::Down, buttons: 1, ..Default::default() }, 20.0);
+        cam.pointer(&Pointer { kind: PointerKind::Move, dx: 100.0, buttons: 1, ..Default::default() }, 21.0);
+        cam.update(0.016, 32.0, &game);
+        assert!((cam.eye - Vec3::new(1.0, 2.0, 3.0)).length() < 1e-6);
+        assert_eq!(CameraMode::parse("external"), Some(CameraMode::External));
     }
 
     #[test]

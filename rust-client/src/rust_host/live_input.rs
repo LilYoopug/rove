@@ -20,7 +20,7 @@ pub fn request(lua: &Lua, world: &WorldRef, verb: &str, command: &Json) -> Resul
         "metrics" => Ok(metrics(lua, world)),
         "hit" => hit(lua, world, command),
         "character" => Ok(character(lua, world)),
-        "camera" => Ok(json!({"yaw": camera_yaw(world)})),
+        "camera" => Ok(camera(lua, world)),
         "path" => path(lua, world, command),
         "move_to" => move_to(lua, world, command),
         "walk_mark" => {
@@ -155,6 +155,58 @@ pub(super) fn camera_yaw(ctx: &WorldRef) -> Option<f64> {
         _ => super::cframe::wire_rotation(raw)?,
     };
     yaw_of(&rotation)
+}
+
+/// The client's camera as a page drawing its own copy of it needs it (the 3D
+/// view's Roblox camera, drive-map camera.ts): whether the PlayerModule's
+/// ClassicCamera follows the local Humanoid (CameraType Custom, the subject
+/// the Humanoid), its yaw and pitch (degrees), its distance from the Focus,
+/// the field of view, the zoom limits and the mouse's lock (shift-lock and
+/// first person lock it to the centre).
+fn camera(lua: &Lua, ctx: &WorldRef) -> Json {
+    let Some(camera) = super::camera::current_camera(ctx) else {
+        return json!({"yaw": Json::Null});
+    };
+    let prop = |id: &str, key: &str| world::get_property(ctx, id, key).ok();
+    let cframe = |value: Option<Json>| -> Option<([f64; 3], [f64; 9])> {
+        let value = value?;
+        let raw = value.get("$cframe")?.as_object()?;
+        let position = raw.get("position")?.as_array().filter(|p| p.len() == 3)?;
+        let position: [f64; 3] = std::array::from_fn(|i| position[i].as_f64().unwrap_or(f64::NAN));
+        let rotation: [f64; 9] = match raw.get("rotation") {
+            Some(Json::Array(r)) if r.len() == 9 => std::array::from_fn(|i| r[i].as_f64().unwrap_or(0.)),
+            _ => super::cframe::wire_rotation(raw)?,
+        };
+        position.iter().chain(rotation.iter()).all(|n| n.is_finite()).then_some((position, rotation))
+    };
+    let frame = cframe(prop(&camera, "CFrame"));
+    let focus = cframe(prop(&camera, "Focus")).map(|f| f.0);
+    let camera_type = prop(&camera, "CameraType").and_then(|v| v["$enum"]["name"].as_str().map(str::to_owned));
+    let humanoid = local_humanoid(ctx).map(|h| h.1);
+    // As CameraSubject reads (camera.rs camera_subject): a live subject a script set, else the
+    // local character's Humanoid.
+    let subject = prop(&camera, "CameraSubject")
+        .and_then(|v| v["$ref"].as_str().map(str::to_owned))
+        .filter(|id| ctx.borrow().nodes.is_live(id))
+        .or_else(|| humanoid.clone());
+    let player = local_player(ctx);
+    let number = |id: Option<&str>, key: &str| id.and_then(|id| prop(id, key)).and_then(|v| v.as_f64().or_else(|| v["$number"].as_f64()));
+    let enum_of = |id: Option<&str>, key: &str| id.and_then(|id| prop(id, key)).and_then(|v| v["$enum"]["name"].as_str().map(str::to_owned));
+    // LookVector = -(column 2) of the row-major rotation.
+    let look = frame.map(|f| [-f.1[2], -f.1[5], -f.1[8]]);
+    json!({
+        "camera_type": camera_type,
+        "subject_is_humanoid": subject.is_some() && subject == humanoid,
+        "yaw": frame.and_then(|f| yaw_of(&f.1)),
+        "pitch": look.map(|l| l[1].clamp(-1., 1.).asin().to_degrees()),
+        "distance": frame.zip(focus).map(|(f, p)| ((f.0[0] - p[0]).powi(2) + (f.0[1] - p[1]).powi(2) + (f.0[2] - p[2]).powi(2)).sqrt()),
+        "fov": number(Some(&camera), "FieldOfView"),
+        "min_zoom": number(player.as_deref(), "CameraMinZoomDistance"),
+        "max_zoom": number(player.as_deref(), "CameraMaxZoomDistance"),
+        "camera_mode": enum_of(player.as_deref(), "CameraMode"),
+        "mouse_lock_allowed": player.as_deref().and_then(|p| prop(p, "DevEnableMouseLock")).and_then(|v| v.as_bool()),
+        "mouse_behavior": match super::input::mouse_behavior(lua) { 1 => "LockCenter", 2 => "LockCurrentPosition", _ => "Default" },
+    })
 }
 
 fn method(lua: &Lua, ctx: &WorldRef, class: &str, id: &str, name: &str, args: Vec<Value>) -> mlua::Result<MultiValue> {

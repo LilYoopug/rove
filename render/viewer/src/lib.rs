@@ -207,6 +207,12 @@ pub struct SceneView {
     drawn: HashMap<u32, format::Pose>,
     /// The local character's root part id the predictor follows.
     predicted_root: u32,
+    /// Don't draw the local character (the camera is inside its head: first person).
+    pub hide_local: bool,
+    /// Where the local root was drawn when the page set the external pose: the pose
+    /// moves with the character from there, so a camera worked out from the last
+    /// frame's root doesn't trail the character by a frame.
+    external_anchor: Option<Vec3>,
 }
 
 impl Default for SceneView {
@@ -235,6 +241,8 @@ impl Default for SceneView {
             rig_dirty: false,
             drawn: HashMap::new(),
             predicted_root: 0,
+            hide_local: false,
+            external_anchor: None,
         }
     }
 }
@@ -636,7 +644,28 @@ impl SceneView {
         self.resolve_selection();
         let subject = self.subject();
         self.camera.update(dt, now, &subject);
+        if self.camera.mode == CameraMode::External {
+            if let (Some(anchor), Some((root, _))) = (self.external_anchor, self.drawn_local_root()) {
+                let shift = root - anchor;
+                if shift.is_finite() && shift.length() < 50.0 {
+                    self.camera.eye += shift;
+                }
+            }
+        }
         self.pop_camera();
+    }
+
+    /// The External camera's pose, worked out by the page from the local root as
+    /// `drawn_local_root` gave it (the last frame's): it moves with the character from there.
+    pub fn set_camera_pose(&mut self, eye: Vec3, rotation: Quat, fov_deg: f32) {
+        self.external_anchor = self.drawn_local_root().map(|r| r.0);
+        self.camera.set_pose(eye, rotation, fov_deg);
+    }
+
+    /// The local character's head as drawn (first person and the camera's subject).
+    pub fn drawn_local_head(&self) -> Option<Vec3> {
+        let ch = self.scene.local_character()?;
+        (ch.head != 0).then(|| self.pose_of(ch.head)).flatten().map(|p| Vec3::from(p.position))
     }
 
     /// Follow comes in front of a wall between the camera and the character, as
@@ -670,6 +699,7 @@ impl SceneView {
         let env = lighting::environment(&self.scene.lighting, &self.scene.atmosphere, &self.scene.sky);
         let eye = self.camera.eye;
         let t = self.draw_time;
+        let hidden_group = if self.hide_local { self.scene.local_character().map(|c| c.id) } else { None };
         let SceneView { scene, interp, mesh_info, list, picks, buckets, blend, selected_part, drawn, .. } = self;
         list.clear();
         picks.clear();
@@ -684,6 +714,9 @@ impl SceneView {
             let opacity = 1.0 - p.look.transparency as f32 / 255.0;
             let mat = materials::material(p.look.material);
             if opacity < 0.015 && mat.class != materials::class::FORCEFIELD {
+                continue;
+            }
+            if hidden_group.is_some_and(|g| g != 0 && p.group == g) {
                 continue;
             }
             let pose = drawn.get(&id).copied().or_else(|| interp.pose(id, t)).unwrap_or(p.pose);
@@ -1266,6 +1299,57 @@ mod tests {
         v.build(Quality::Low, true);
         assert_eq!(v.list.lines.len(), 24, "a selection box");
         assert_eq!(v.list.instances[0].params[2] & flags::SELECTED, flags::SELECTED);
+    }
+
+    #[test]
+    fn the_external_camera_follows_the_root_and_rays_stop_at_walls() {
+        let mut root = part(10, 0.0, 0, 256);
+        let mut head = part(11, 0.0, 0, 256);
+        for (r, y) in [(&mut root, 3.0), (&mut head, 4.5)] {
+            if let Record::PartNew { group, pose, look, .. } = r {
+                *group = 20;
+                pose.position = [0.0, y, 0.0];
+                look.flags |= part_flags::CHARACTER;
+            }
+        }
+        let me = Record::Character { id: 20, local: true, root: 10, head: 11, health: 100.0, max_health: 100.0, team_color: [0; 3], name: "me".into(), display_name: "me".into() };
+        // A wall 10 studs behind the character (+Z).
+        let wall = Record::PartNew {
+            id: 2,
+            look: Look { shape: Shape::Block, flags: 0, size: [40.0, 40.0, 1.0], color: [9; 3], transparency: 0, reflectance: 0, material: 256 },
+            pose: Pose { position: [0.0, 3.0, 10.0], rotation: [0.0, 0.0, 0.0, 1.0] },
+            group: 0,
+            name: "Wall".into(),
+            instance: "i2".into(),
+        };
+        let mut v = view_with(vec![root, head, me, wall]);
+        v.interp.fixed_delay = Some(0.0);
+        let (r, _) = v.drawn_local_root().expect("the local root");
+        assert!((r - Vec3::new(0.0, 3.0, 0.0)).length() < 1e-5);
+        assert!((v.drawn_local_head().unwrap() - Vec3::new(0.0, 4.5, 0.0)).length() < 1e-5);
+        v.build(Quality::Low, true);
+        // The wall stops a ray going back; characters don't (it starts in the root).
+        let hit = v.raycast(Vec3::new(0.0, 4.5, 0.0), Vec3::Z, 100.0).expect("the wall");
+        assert!((hit - 9.5).abs() < 1e-3, "{hit}");
+        assert_eq!(v.raycast(Vec3::new(0.0, 4.5, 0.0), Vec3::NEG_Z, 100.0), None);
+        assert_eq!(v.raycast(Vec3::new(0.0, 4.5, 0.0), Vec3::Z, 5.0), None, "farther than max");
+        // The page sets a pose from this root; the root moves before the frame: the pose moves with it.
+        v.camera.set_mode(CameraMode::External);
+        v.set_camera_pose(Vec3::new(0.0, 6.0, 8.0), Quat::IDENTITY, 70.0);
+        let moved = encode(&Frame { flags: 0, generation: 1, cursor: 2, records: vec![Record::PartPose { id: 10, pose: Pose { position: [2.0, 3.0, 0.0], rotation: [0.0, 0.0, 0.0, 1.0] } }] });
+        v.apply_frame_at(&moved, 100.0).unwrap();
+        v.update(200.0);
+        assert!((v.camera.eye - Vec3::new(2.0, 6.0, 8.0)).length() < 1e-4, "{}", v.camera.eye);
+        v.viewport = (800.0, 600.0);
+        let (x, _, visible) = v.project(Vec3::new(2.0, 6.0, 0.0));
+        assert!(visible && (x - 400.0).abs() < 1.0, "{x}");
+        assert!(!v.project(Vec3::new(2.0, 6.0, 20.0)).2, "behind the camera");
+        // First person: the local character isn't drawn.
+        v.build(Quality::Low, true);
+        let drawn = v.counts().1;
+        v.hide_local = true;
+        v.build(Quality::Low, true);
+        assert_eq!(v.counts().1, drawn - 2);
     }
 
     #[test]
