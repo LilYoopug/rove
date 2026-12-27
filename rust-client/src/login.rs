@@ -333,8 +333,16 @@ pub fn player_join_info(
             insert_or_replace(&mut result, target, value.clone());
         }
     }
+    // The 0.751 builder (sub_104FA5DC4) writes both whenever the client
+    // has a TeleportService: IsTeleportedIn (TeleportService+408 > 0) and
+    // PreviousUniverseId (+416, the universe a teleport left). A teleport's
+    // join sets them (`IssuedJoinAllocation::arrive_by_teleport`).
+    let teleported = source.get("IsTeleportedIn").and_then(Value::as_bool).unwrap_or(false);
+    let previous = source.get("PreviousUniverseId").and_then(Value::as_u64)
+        .filter(|_| teleported).unwrap_or(0);
     for (key, value) in [
-        ("IsTeleportedIn", Value::Bool(false)),
+        ("IsTeleportedIn", Value::Bool(teleported)),
+        ("PreviousUniverseId", Value::from(previous)),
         ("VrDevice", Value::String(String::new())),
         // The client's own HTTP User-Agent, as gamejoin received it.
         ("UserAgentStr", Value::String(user_agent.to_owned())),

@@ -889,7 +889,9 @@ impl<R: RoveApi> Tools<R> {
         if i["private"] == true {
             return Err("That client is on a private server; use join_private_server to go back.".into());
         }
-        let place = i["place_id"].as_u64().ok_or("Rove doesn't know which game that client was in.")?;
+        let (place, same) = rejoin_target(i, job.is_some());
+        let job = same.and(job);
+        let place = place.ok_or("Rove doesn't know which game that client was in.")?;
         if i["ended_at"].is_null() {
             self.call("instances_stop", json!({"ids": [i["id"]]})).await?;
             for _ in 0..20 {
@@ -907,7 +909,7 @@ impl<R: RoveApi> Tools<R> {
     /// Rejoin one client (the /clients button and scheduled tasks use it too).
     pub async fn rejoin(&self, id: u64, same_server: bool) -> Res<String> {
         let i = self.instances().await?.into_iter().find(|x| x["id"].as_u64() == Some(id)).ok_or_else(|| format!("Unknown client id {id}. Use list_clients."))?;
-        let same = same_server && i["job_id"].as_str().is_some_and(|j| !j.is_empty());
+        let same = same_server && rejoin_target(&i, true).1.is_some();
         let (ids, expected) = self.relaunch(&i, if same { i["job_id"].as_str().map(str::to_owned) } else { None }).await?;
         Ok(Self::launch_text(
             &format!(
@@ -1693,5 +1695,40 @@ impl<R: RoveApi> ToolRunner for Tools<R> {
             _ => name.replace('_', " "),
         };
         ui::plain(&label, 120)
+    }
+}
+
+/// Where a rejoin goes: the client's place, on its server when `same`. A
+/// client a teleport took somewhere goes back through the place it was
+/// launched into instead: the destination (a lobby's match server, a
+/// reserved server) is often a non-root place that refuses every join but a
+/// teleport (gamejoin status 12, "Cannot join this non-root place due to join
+/// restrictions"), and a real player gets back in the same way, through the
+/// game's start place.
+pub(crate) fn rejoin_target(i: &Value, same: bool) -> (Option<u64>, Option<String>) {
+    let launched = i["launch_place_id"].as_u64();
+    if i["teleported"] == true && launched.is_some() {
+        return (launched, None);
+    }
+    let job = i["job_id"].as_str().filter(|j| same && !j.is_empty()).map(str::to_owned);
+    (i["place_id"].as_u64(), job)
+}
+
+#[cfg(test)]
+mod rejoin_target_tests {
+    use super::rejoin_target;
+    use serde_json::json;
+
+    #[test]
+    fn a_teleported_client_rejoins_through_its_launch_place() {
+        let job = "11111111-2222-4333-8444-555555555555";
+        let lobby = json!({"place_id": 107573139811370u64, "job_id": job, "launch_place_id": 107573139811370u64, "teleported": false});
+        assert_eq!(rejoin_target(&lobby, true), (Some(107573139811370), Some(job.to_owned())));
+        assert_eq!(rejoin_target(&lobby, false), (Some(107573139811370), None));
+        let matched = json!({"place_id": 72115712027203u64, "job_id": job, "launch_place_id": 107573139811370u64, "teleported": true});
+        assert_eq!(rejoin_target(&matched, true), (Some(107573139811370), None));
+        // An older desktop app sends neither field: the old behaviour.
+        let old = json!({"place_id": 5, "job_id": job});
+        assert_eq!(rejoin_target(&old, true), (Some(5), Some(job.to_owned())));
     }
 }

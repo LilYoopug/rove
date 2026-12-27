@@ -2154,7 +2154,36 @@ fn forward_remote_io(
             .map_err(|_| "Input action state poisoned")? = Some(actions);
     }
     remotes += forward_remote_server_calls(vm, remote_server)?;
+    #[cfg(feature = "rust-host")]
+    forward_teleport_requests(vm)?;
     Ok(Forwarded { remotes, moves, other_intents })
+}
+
+/// A LocalScript's TeleportService:Teleport (and TeleportToSpawnByName,
+/// TeleportToPlaceInstance) for this client: the real client starts the
+/// teleport itself (sub_1041F210C -> sub_1041EFAFC), joins the destination
+/// with `isTeleport` and leaves once the join is ready. A game's "back to
+/// lobby" and rejoin buttons are exactly this. One teleport at a time; a
+/// request made while one is in flight is dropped, as `IsTeleporting`.
+#[cfg(feature = "rust-host")]
+fn forward_teleport_requests(vm: &mut Runtime) -> Result<(), String> {
+    for request in vm.take_teleport_requests() {
+        let Some(id) = request["request_id"].as_u64() else { continue };
+        if !matches!(request["kind"].as_str(), Some("Teleport" | "TeleportToSpawnByName" | "TeleportToPlaceInstance")) {
+            continue;
+        }
+        let Some(place) = request["place_id"].as_u64() else { continue };
+        if crate::session_control::teleport_pending() {
+            let _ = vm.report_teleport_failure(id, "IsTeleporting", "A teleport is already in progress.");
+            continue;
+        }
+        let arrival = vm.take_local_teleport_arrival(id)?;
+        let instance = request["job_id"].as_str().map(str::to_owned);
+        if let Some(teleport) = crate::session_control::TeleportRequest::local(place, instance, id, arrival) {
+            crate::session_control::request_teleport(teleport);
+        }
+    }
+    Ok(())
 }
 
 fn deliver_remote_server_results(
@@ -3162,8 +3191,11 @@ fn vm_loop(
         }
         Ok(())
     })();
+    // The real client keeps the teleport GUI and settings from the moment the
+    // teleport starts (sub_1041EFAFC), so a source VM that stopped with an
+    // error (its updates cut off as the session left) still hands them over.
     #[cfg(feature = "rust-host")]
-    if result.is_ok() && crate::session_control::teleport_pending() {
+    if crate::session_control::teleport_pending() {
         if let Some(vm) = vm.as_mut() {
             config.save_teleport_settings(vm);
         }
@@ -3251,6 +3283,8 @@ struct SessionPlayer {
     region: Option<String>,
     party: Option<String>,
     properties: serde_json::Map<String, Value>,
+    /// A teleport's arrival record (`client_api.teleportArrival`).
+    arrival: Option<Value>,
 }
 
 impl SessionPlayer {
@@ -3291,8 +3325,14 @@ impl SessionPlayer {
             }
         }
         let join_data = crate::player_join_data::project(user, &fields["ClientJoinData"], &fields["GameJoinContext"]);
-        (region.is_some() || party.is_some() || !properties.is_empty() || join_data.is_some())
-            .then_some(Self { user, region, party, properties, join_data })
+        // What the source left this client's TeleportService (the real
+        // client carries TeleportService state over the DataModel re-init:
+        // sub_104109D08 / sub_1041F8C74).
+        let arrival = (fields["IsTeleportedIn"] == true)
+            .then(|| fields.get(crate::allocation::TELEPORT_ARRIVAL_FIELD).filter(|a| a.is_object()).cloned())
+            .flatten();
+        (region.is_some() || party.is_some() || !properties.is_empty() || join_data.is_some() || arrival.is_some())
+            .then_some(Self { user, region, party, properties, join_data, arrival })
     }
 
     fn install(self, snapshot: &mut Value) {
@@ -3305,6 +3345,9 @@ impl SessionPlayer {
             root.entry("session_player").or_insert(session);
         }
         let Some(api) = root.entry("client_api").or_insert_with(|| json!({})).as_object_mut() else { return };
+        if let Some(arrival) = self.arrival {
+            api.entry("teleportArrival").or_insert(arrival);
+        }
         for (topic, value) in [("region", self.region), ("initialPartyId", self.party)] {
             let Some(value) = value else { continue };
             if let Some(rows) = api.entry(topic).or_insert_with(|| json!({})).as_object_mut() {
@@ -3507,6 +3550,21 @@ mod tests {
             assert_eq!(url, path);
             assert!(body.is_none());
         }
+    }
+
+    #[test]
+    fn a_teleport_join_gives_the_destination_vm_its_arrival() {
+        use super::*;
+        let arrival = json!({"data":{"level_data":{"Level":"namek_level_1"}}});
+        let field = crate::allocation::TELEPORT_ARRIVAL_FIELD;
+        let mut snapshot = json!({});
+        SessionPlayer::from_fields(7, &json!({"IsTeleportedIn":true, field: arrival.clone()})).unwrap().install(&mut snapshot);
+        assert_eq!(snapshot["client_api"]["teleportArrival"], arrival);
+        // A host-supplied arrival wins; a join that was no teleport has none.
+        let mut snapshot = json!({"client_api":{"teleportArrival":{"data":1}}});
+        SessionPlayer::from_fields(7, &json!({"IsTeleportedIn":true, field: arrival.clone()})).unwrap().install(&mut snapshot);
+        assert_eq!(snapshot["client_api"]["teleportArrival"], json!({"data":1}));
+        assert!(SessionPlayer::from_fields(7, &json!({"IsTeleportedIn":false, field: arrival})).is_none());
     }
 
     #[test]

@@ -37,6 +37,8 @@ pub struct Runtime {
     local_errors: VecDeque<Value>,
     remote_client_replies: VecDeque<Value>,
     remote_server_events: VecDeque<Value>,
+    /// TeleportService requests a LocalScript made (bounded; newest kept).
+    teleport_requests: VecDeque<Value>,
     /// Latest replicated InputAction states (server-authority places only).
     input_actions: Option<Value>,
     haptic_motors: Option<Value>,
@@ -149,6 +151,7 @@ impl Runtime {
             local_errors: VecDeque::new(),
             remote_client_replies: VecDeque::new(),
             remote_server_events: VecDeque::new(),
+            teleport_requests: VecDeque::new(),
             input_actions: None,
             haptic_motors: None,
             remote_server_calls: VecDeque::new(),
@@ -713,6 +716,14 @@ impl Runtime {
         {
             self.remote_server_events.extend(items.iter().cloned());
         }
+        if let Some(items) = response.get("teleport_requests").and_then(Value::as_array) {
+            for item in items {
+                if self.teleport_requests.len() == 16 {
+                    self.teleport_requests.pop_front();
+                }
+                self.teleport_requests.push_back(item.clone());
+            }
+        }
         if let Some(actions) = response.get("input_actions").filter(|v| v.is_object()) {
             self.input_actions = Some(actions.clone());
         }
@@ -765,6 +776,11 @@ impl Runtime {
 
     pub fn take_remote_client_replies(&mut self) -> Vec<Value> {
         self.remote_client_replies.drain(..).collect()
+    }
+
+    /// The teleports scripts asked for since the last call.
+    pub fn take_teleport_requests(&mut self) -> Vec<Value> {
+        self.teleport_requests.drain(..).collect()
     }
 
     pub fn take_remote_server_events(&mut self) -> Vec<Value> {

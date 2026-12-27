@@ -2975,7 +2975,8 @@ fn teleport_arrival_is_distinct_from_outgoing_gui_and_local_setting_changes() {
         ts:SetTeleportSetting("theme",nil)
         assert(ts:GetTeleportSetting("theme")==nil)
         incoming:Destroy()
-        assert(ts:GetArrivingTeleportGui()==nil)
+        -- The real client keeps its arriving clone (TeleportService+472).
+        assert(ts:GetArrivingTeleportGui()==incoming and incoming.Parent==nil)
         ts:Teleport(123,nil,{from="outgoing"})
         assert(ts:GetLocalPlayerTeleportData().from=="hub")
     "#).exec().unwrap();

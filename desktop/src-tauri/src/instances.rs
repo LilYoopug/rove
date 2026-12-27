@@ -104,6 +104,11 @@ pub struct InstanceView {
     pub place_id: Option<u64>,
     pub job_id: Option<String>,
     pub private: bool,
+    /// The place this client was launched into. After a teleport `place_id`
+    /// is the destination, which may refuse direct joins (a match server).
+    pub launch_place_id: Option<u64>,
+    /// The client is in a server a teleport took it to.
+    pub teleported: bool,
     pub game_name: Option<String>,
     pub phase: String,
     pub load_stage: Option<&'static str>,
@@ -252,6 +257,8 @@ impl Instance {
             place_id: self.place_id.or(self.spec.place_id),
             job_id: self.job_id.clone(),
             private: self.spec.private_link.is_some(),
+            launch_place_id: self.spec.place_id,
+            teleported: self.allocation_seq.is_some_and(|seq| seq > 0),
             game_name: self.spec.game_name.clone(),
             phase: self.phase.clone(),
             load_stage: self.load_stage,

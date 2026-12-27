@@ -760,7 +760,10 @@ pub fn request_until_ready(
 /// Join the destination of a server-initiated teleport, retrying only
 /// explicit pending answers like `request_until_ready`. A reserved server's
 /// access code goes to /v1/join-reserved-game; a plain place teleport joins
-/// the place with `isTeleport` set.
+/// the place (or the named server) with `isTeleport` set. The issued join
+/// then carries what the real client hands the destination: its
+/// RawJoinData, IsTeleportedIn and PreviousUniverseId, and the teleport data
+/// for the destination's TeleportService.
 pub fn request_teleport_until_ready(
     session: &mut RobloxSession,
     request: &crate::session_control::TeleportRequest,
@@ -774,19 +777,23 @@ pub fn request_teleport_until_ready(
         return Err(SessionError::new("Authenticated account id is invalid"));
     }
     let attempt_id = new_join_attempt_id()?;
-    run_policy(
+    let outcome = run_policy(
         cancellation,
         |_| match request.access_code() {
             Some(code) => crate::allocation::request_reserved_teleport_allocation(
                 session, request.place_id, code, request.teleport_token(), &attempt_id, authenticated_user_id),
-            None => {
-                let target = JoinTarget { place_id: request.place_id, is_playable: true,
-                    selection: Selection::UserSelectedPlace, job_id: None };
-                request_allocation(session, &target, None, &attempt_id, authenticated_user_id)
-            }
+            None => crate::allocation::request_teleport_allocation(
+                session, request.place_id, request.instance(), request.teleport_token(), &attempt_id, authenticated_user_id),
         },
         sleep_cancellable,
-    )
+    )?;
+    Ok(match outcome {
+        JoinOutcome::Ready { attempts, mut allocation } => {
+            allocation.arrive_by_teleport(request);
+            JoinOutcome::Ready { attempts, allocation }
+        }
+        other => other,
+    })
 }
 
 /// Requests the destination of a server teleport while the session is still

@@ -134,9 +134,12 @@ pub(super) fn restore(lua: &Lua, ctx: &WorldRef, screen: &Json) -> Option<String
             )
             .ok()?;
             let props = row["props"].as_object()?;
+            // A value this world won't take (a class's own reading of a
+            // shared name, say) costs that one property, not the screen: the
+            // real client hands over the whole clone (sub_1037B6DE0).
             for key in FIELDS.split_whitespace() {
                 if let Some(v) = props.get(key).filter(|v| portable(v)) {
-                    world::set_engine_property(ctx, &id, key, v.clone(), None).ok()?;
+                    let _ = world::set_engine_property(ctx, &id, key, v.clone(), None);
                 }
             }
         }
