@@ -26,7 +26,7 @@
 //! older generation is gone, and the frame carries `FLAG_RESET`.
 #![forbid(unsafe_code)]
 
-pub use state::{Applied, Scene, SceneCharacter, ScenePart};
+pub use state::{Applied, CharState, Scene, SceneCharacter, ScenePart};
 
 /// The first bytes of every frame.
 pub const MAGIC: [u8; 4] = *b"RSC1";
@@ -46,6 +46,20 @@ pub const FLAG_RESET: u8 = 1;
 /// The worker has more for this cursor (a large first snapshot is sent in
 /// parts): pull again at once instead of waiting for the next tick.
 pub const FLAG_MORE: u8 = 2;
+/// A "hot" frame: only the characters, the client's camera and the clock,
+/// sent between full diffs while someone drives (no new parts, no looks).
+/// It is still an ordinary frame with its own cursor.
+pub const FLAG_HOT: u8 = 4;
+
+/// What a viewer can read beyond version 1's records. The worker sends the
+/// newer records only to a subscription that listed them in `caps`, so a
+/// viewer from before them gets exactly what it got before.
+pub mod caps {
+    /// `Record::Clock` at the start of every frame.
+    pub const CLOCK: &str = "clock";
+    /// `Record::CharState` for the local character.
+    pub const CHAR_STATE: &str = "char_state";
+}
 
 /// Record tags.
 pub mod tag {
@@ -56,11 +70,38 @@ pub mod tag {
     pub const PART_DEL: u8 = 0x05;
     pub const CHARACTER: u8 = 0x10;
     pub const CHARACTER_DEL: u8 = 0x11;
+    /// The local character's movement parameters (prediction).
+    pub const CHAR_STATE: u8 = 0x12;
+    /// Reserved: a character's Motor6D rig (C0/C1 per joint), sent once.
+    pub const CHAR_RIG: u8 = 0x13;
+    /// Reserved: a character's joint transforms, every frame.
+    pub const CHAR_JOINTS: u8 = 0x14;
     pub const LIGHTING: u8 = 0x20;
     pub const SKY: u8 = 0x21;
     pub const ATMOSPHERE: u8 = 0x22;
     pub const CAMERA: u8 = 0x30;
     pub const FOCUS: u8 = 0x31;
+    /// When the worker built the frame (its own clock).
+    pub const CLOCK: u8 = 0x40;
+}
+
+/// `Record::CharState` flag bits.
+pub mod char_flags {
+    /// `Humanoid.UseJumpPower` (else JumpHeight is the jump).
+    pub const USE_JUMP_POWER: u16 = 1 << 0;
+    /// The root part is anchored.
+    pub const ANCHORED: u16 = 1 << 1;
+    /// `Humanoid.PlatformStand`.
+    pub const PLATFORM_STAND: u16 = 1 << 2;
+    /// `Humanoid.Sit` (or a seat holds it).
+    pub const SEATED: u16 = 1 << 3;
+    /// The server moves this character, not the client (server authority,
+    /// a server-owned root).
+    pub const SERVER_AUTHORITY: u16 = 1 << 4;
+    /// Health is 0 or the Humanoid is Dead.
+    pub const DEAD: u16 = 1 << 5;
+    /// `Humanoid.AutoRotate`.
+    pub const AUTO_ROTATE: u16 = 1 << 6;
 }
 
 /// `Look::flags` bits.
@@ -301,6 +342,23 @@ pub enum Record {
     Camera { pose: Pose, fov: f32 },
     /// The point the stream culls around and its radius, studs.
     Focus { position: [f32; 3], radius: f32 },
+    /// The worker's clock when it read the world for this frame
+    /// (microseconds on its own monotonic clock) and its frame counter.
+    /// Viewers time motion by it instead of by when the frame arrived.
+    Clock { server_us: u64, frame: u32 },
+    /// The local character's movement, for a viewer that predicts it: the
+    /// `Character` id, `char_flags` bits, the `Enum.HumanoidStateType` value
+    /// (255 = unknown) and the Humanoid's and Workspace's numbers.
+    CharState {
+        id: u32,
+        flags: u16,
+        state: u8,
+        walk_speed: f32,
+        jump_power: f32,
+        jump_height: f32,
+        gravity: f32,
+        hip_height: f32,
+    },
     /// A record this version doesn't know (kept so a frame can be passed on).
     Unknown { tag: u8, payload: Vec<u8> },
 }
@@ -412,6 +470,8 @@ fn tag_of(record: &Record) -> u8 {
         Record::Atmosphere(_) => tag::ATMOSPHERE,
         Record::Camera { .. } => tag::CAMERA,
         Record::Focus { .. } => tag::FOCUS,
+        Record::Clock { .. } => tag::CLOCK,
+        Record::CharState { .. } => tag::CHAR_STATE,
         Record::Unknown { tag, .. } => *tag,
     }
 }
@@ -500,6 +560,20 @@ fn payload(record: &Record, out: &mut Vec<u8>) {
         Record::Focus { position, radius } => {
             put_vec3(out, *position);
             put_f32(out, *radius);
+        }
+        Record::Clock { server_us, frame } => {
+            put_u64(out, *server_us);
+            put_u32(out, *frame);
+        }
+        Record::CharState { id, flags, state, walk_speed, jump_power, jump_height, gravity, hip_height } => {
+            put_u32(out, *id);
+            put_u16(out, *flags);
+            out.push(*state);
+            put_f32(out, *walk_speed);
+            put_f32(out, *jump_power);
+            put_f32(out, *jump_height);
+            put_f32(out, *gravity);
+            put_f32(out, *hip_height);
         }
         Record::Unknown { payload, .. } => out.extend_from_slice(&payload[..payload.len().min(u16::MAX as usize)]),
     }
@@ -732,6 +806,17 @@ fn record(tag: u8, payload: &[u8]) -> Result<Record, Error> {
             }),
             tag::CAMERA => Record::Camera { pose: r.pose()?, fov: r.f32()? },
             tag::FOCUS => Record::Focus { position: r.vec3()?, radius: r.f32()? },
+            tag::CLOCK => Record::Clock { server_us: r.u64()?, frame: r.u32()? },
+            tag::CHAR_STATE => Record::CharState {
+                id: r.u32()?,
+                flags: r.u16()?,
+                state: r.u8()?,
+                walk_speed: r.f32()?,
+                jump_power: r.f32()?,
+                jump_height: r.f32()?,
+                gravity: r.f32()?,
+                hip_height: r.f32()?,
+            },
             other => return Ok(Record::Unknown { tag: other, payload: payload.to_vec() }),
         })
     })()
@@ -1161,6 +1246,23 @@ mod state {
         pub focus: Option<([f32; 3], f32)>,
         /// Goes up with every frame that changed something.
         pub revision: u64,
+        /// The newest `Clock` record: (server_us, frame).
+        pub clock: Option<(u64, u32)>,
+        /// The local character's movement (the newest `CharState`).
+        pub char_state: Option<CharState>,
+    }
+
+    /// The local character's movement parameters (a `CharState` record).
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct CharState {
+        pub id: u32,
+        pub flags: u16,
+        pub state: u8,
+        pub walk_speed: f32,
+        pub jump_power: f32,
+        pub jump_height: f32,
+        pub gravity: f32,
+        pub hip_height: f32,
     }
 
     impl Scene {
@@ -1254,6 +1356,21 @@ mod state {
                     }
                     Record::Focus { position, radius } => {
                         self.focus = Some((*position, *radius));
+                    }
+                    Record::Clock { server_us, frame } => {
+                        self.clock = Some((*server_us, *frame));
+                    }
+                    Record::CharState { id, flags, state, walk_speed, jump_power, jump_height, gravity, hip_height } => {
+                        self.char_state = Some(CharState {
+                            id: *id,
+                            flags: *flags,
+                            state: *state,
+                            walk_speed: *walk_speed,
+                            jump_power: *jump_power,
+                            jump_height: *jump_height,
+                            gravity: *gravity,
+                            hip_height: *hip_height,
+                        });
                     }
                     Record::Unknown { .. } => {}
                 }
@@ -1375,6 +1492,8 @@ mod tests {
                 Record::Atmosphere(Atmosphere { present: true, density: 0.3, ..Atmosphere::default() }),
                 Record::Camera { pose, fov: 70.0 },
                 Record::Focus { position: [0.0, 5.0, 0.0], radius: 256.0 },
+                Record::Clock { server_us: 9_876_543_210, frame: 4242 },
+                Record::CharState { id: 3, flags: char_flags::USE_JUMP_POWER | char_flags::AUTO_ROTATE, state: 8, walk_speed: 16.0, jump_power: 50.0, jump_height: 7.2, gravity: 196.2, hip_height: 2.0 },
                 Record::CharacterDel { id: 3 },
                 Record::PartDel { id: 1 },
             ],
@@ -1458,5 +1577,38 @@ mod tests {
         let rec = Record::Focus { position: [f32::NAN, f32::INFINITY, 1.0], radius: f32::NEG_INFINITY };
         let back = decode(&encode(&Frame { records: vec![rec], ..Frame::default() })).unwrap();
         assert_eq!(back.records[0], Record::Focus { position: [0.0, 0.0, 1.0], radius: 0.0 });
+    }
+
+    #[test]
+    fn the_scene_keeps_the_newest_clock_and_char_state_and_hot_is_a_flag() {
+        let mut scene = Scene::new();
+        let frame = Frame { flags: FLAG_HOT, generation: 0, cursor: 1, records: sample().records };
+        scene.apply(&frame);
+        assert_eq!(scene.clock, Some((9_876_543_210, 4242)));
+        let cs = scene.char_state.unwrap();
+        assert_eq!((cs.id, cs.state, cs.walk_speed, cs.gravity), (3, 8, 16.0, 196.2));
+        assert!(cs.flags & char_flags::USE_JUMP_POWER != 0);
+        let back = decode(&encode(&frame)).unwrap();
+        assert_eq!(back.flags & FLAG_HOT, FLAG_HOT);
+        assert!(!back.more() && !back.reset());
+        // The new tags are reserved apart from every older one.
+        let all = [tag::PART_NEW, tag::PART_POSE, tag::PART_LOOK, tag::PART_MESH, tag::PART_DEL, tag::CHARACTER, tag::CHARACTER_DEL, tag::CHAR_STATE, tag::CHAR_RIG, tag::CHAR_JOINTS, tag::LIGHTING, tag::SKY, tag::ATMOSPHERE, tag::CAMERA, tag::FOCUS, tag::CLOCK];
+        let mut sorted = all.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), all.len());
+    }
+
+    #[test]
+    fn a_truncated_clock_or_char_state_is_refused_not_misread() {
+        for rec in [Record::Clock { server_us: 1, frame: 2 }, Record::CharState { id: 1, flags: 0, state: 255, walk_speed: 16.0, jump_power: 50.0, jump_height: 7.2, gravity: 196.2, hip_height: 2.0 }] {
+            let tag = super::tag_of(&rec);
+            let mut payload = Vec::new();
+            super::payload(&rec, &mut payload);
+            payload.pop();
+            let mut w = Writer::new(0, 0, 0, usize::MAX);
+            assert!(w.push(&Record::Unknown { tag, payload }));
+            assert_eq!(decode(&w.finish()), Err(Error::BadRecord(tag)));
+        }
     }
 }
