@@ -276,6 +276,44 @@ pub(crate) fn collision_hulls(value: &Value, mode: Option<i64>) -> Option<Arc<Hu
     decoded
 }
 
+thread_local! {
+    static BY_VALUE: RefCell<HashMap<(usize, bool), (rove_client_core::LargeValueId, Option<Arc<Hulls>>)>> =
+        RefCell::new(HashMap::new());
+}
+
+/// `collision_hulls` of a node's PhysicalConfigData, remembered by the
+/// stored value itself. A received mesh's config is a large interned value
+/// shared by every record of the part (it moves, the bytes stay) and by parts
+/// with the same mesh, so the collider rebuild no longer turns it into hex
+/// JSON, parses the hex back and hashes the bytes for every mesh part on
+/// every rebuild. The answer is the one the content path gave for that value.
+pub(crate) fn node_collision_hulls(
+    node: &rove_client_core::world::ReadOnlyNode,
+    mode: Option<i64>,
+) -> Option<Arc<Hulls>> {
+    if mode == Some(2) { return None; }
+    let combined = mode == Some(1);
+    let Some(id) = node.large_property_id("PhysicalConfigData") else {
+        return collision_hulls(&node.property("PhysicalConfigData")?, mode);
+    };
+    let key = (id.address(), combined);
+    if let Some(hit) = BY_VALUE.with(|c| {
+        c.borrow().get(&key).filter(|(held, _)| held.same(&id)).map(|(_, hulls)| hulls.clone())
+    }) {
+        return hit;
+    }
+    let decoded = collision_hulls(&node.property("PhysicalConfigData")?, mode);
+    BY_VALUE.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.len() >= 4096 {
+            c.retain(|_, (held, _)| held.live());
+            if c.len() >= 2048 { c.clear(); }
+        }
+        c.insert(key, (id, decoded.clone()));
+    });
+    decoded
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;

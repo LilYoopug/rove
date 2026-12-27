@@ -217,8 +217,12 @@ pub(crate) struct Simulation {
     bodies: BTreeMap<String, Body>,
     scene: Scene,
     dirty: bool,
+    /// Instances created since the last scene refresh while it was clean.
+    created: Vec<String>,
     pose_changes: HashSet<String>,
     scene_builds: u64,
+    /// Refreshes that re-read a clean scene instead of rebuilding it.
+    scene_rereads: u64,
     scene_pose_refreshes: u64,
     active: BTreeMap<(String, String), (u64, u64)>,
     steps: u64,
@@ -267,8 +271,10 @@ impl Default for Simulation {
             bodies: BTreeMap::new(),
             scene: Scene::default(),
             dirty: true,
+            created: Vec::new(),
             pose_changes: HashSet::new(),
             scene_builds: 0,
+            scene_rereads: 0,
             scene_pose_refreshes: 0,
             active: BTreeMap::new(),
             steps: 0,
@@ -292,6 +298,37 @@ impl Default for Simulation {
         }
     }
 }
+/// Creations queued for the refresh's check past which the scene just rebuilds.
+const CREATED_LIMIT: usize = 4096;
+
+/// Classes `Scene::build` never reads and that resolve no reference it
+/// follows: scripts, values, remotes, sounds, effects, lights, GUI objects.
+/// Anything else (parts, terrain, joints, constraints, attachments, movers,
+/// touch transmitters, meshes, humanoids, containers we did not list)
+/// rebuilds the scene as before.
+fn inert_class(class: &str) -> bool {
+    matches!(class,
+        "Script" | "LocalScript" | "ModuleScript"
+        | "StringValue" | "IntValue" | "NumberValue" | "BoolValue" | "ObjectValue" | "CFrameValue"
+        | "Vector3Value" | "Color3Value" | "BrickColorValue" | "RayValue"
+        | "RemoteEvent" | "RemoteFunction" | "UnreliableRemoteEvent" | "BindableEvent" | "BindableFunction"
+        | "Sound" | "Animation" | "Decal" | "Texture" | "SurfaceAppearance"
+        | "ParticleEmitter" | "Fire" | "Smoke" | "Sparkles" | "Trail" | "Beam" | "Highlight"
+        | "PointLight" | "SpotLight" | "SurfaceLight"
+        | "ScreenGui" | "BillboardGui" | "SurfaceGui" | "Frame" | "TextLabel" | "TextButton" | "TextBox"
+        | "ImageLabel" | "ImageButton" | "ScrollingFrame" | "CanvasGroup"
+        | "UICorner" | "UIStroke" | "UIPadding" | "UIGradient" | "UIScale" | "UIListLayout" | "UIGridLayout"
+        | "ProximityPrompt" | "ClickDetector")
+}
+
+/// A created instance cannot change what `Scene::build` produces when its
+/// class is inert and no record names it as a parent (a part received before
+/// its container would join the scene once the container arrives). Its own
+/// later children are creations judged the same way.
+fn inert_creation(view: &WorldView, id: &str) -> bool {
+    view.class_name(id).is_some_and(inert_class) && !view.may_have_children(id)
+}
+
 impl Simulation {
     /// Compatibility path ported from the exact Python CP10 source snapshot:
     /// owned_part_contacts.py a5c92806..., isr_sender.py 162f05dc.... Contacts
@@ -368,7 +405,17 @@ impl Simulation {
     }
     fn refresh_scene(&mut self, view: &WorldView, parents: &HashMap<String, String>) {
         if self.pose_changes.iter().any(|id|view.class_name(id)==Some("Terrain")) { self.dirty=true; }
-        if self.dirty {
+        // Inert creations change nothing a build reads but the time it reads
+        // poses at: re-read what a rebuild would, minus the world walk.
+        let mut reread = false;
+        if !self.dirty && !self.created.is_empty() {
+            if self.created.iter().all(|id| inert_creation(view, id)) { reread = true; } else { self.dirty = true; }
+        }
+        self.created.clear();
+        if reread && !self.dirty {
+            self.scene.reread_build_inputs(view);
+            self.scene_rereads += 1;
+        } else if self.dirty {
             let water=self.scene.water.take();
             self.scene.rebuild(view, parents);
             self.scene.water=water;
@@ -410,8 +457,17 @@ impl Simulation {
                     self.grants.push(id.to_owned());
                 }
             }
-            if matches!(action["kind"].as_str(), Some("create" | "remove")) {
-                self.dirty = true;
+            match action["kind"].as_str() {
+                Some("remove") => self.dirty = true,
+                // Whether a creation can change the scene is decided against
+                // the committed world at the next refresh (`inert_creation`).
+                Some("create") if !self.dirty => {
+                    match action["id"].as_str().or(action["node"]["id"].as_str()) {
+                        Some(id) if self.created.len() < CREATED_LIMIT => self.created.push(id.to_owned()),
+                        _ => self.dirty = true,
+                    }
+                }
+                _ => {}
             }
             if let Some(fields) = action["fields"].as_object() {
                 for key in fields.keys() {
@@ -1091,7 +1147,7 @@ impl Simulation {
     }
     pub fn report(&self, submitted: bool) -> Value {
         json!({"model":if submitted {"python_submitted_owned_box_overlap"} else {"isolated_boxes_gravity_single_body_velocity_static_contacts"},
-            "scene_builds":self.scene_builds,"granted_part_frames":self.granted_parts_sent,"grant_candidates":self.grant_candidates,"grant_rejected":self.grant_rejected,"grant_samples":self.grant_samples,"waking_parts":self.waking.len(),"scene_pose_refreshes":self.scene_pose_refreshes,"active_bodies":self.bodies.len(),"physical_steps":self.steps,"simulated_body_seconds":self.seconds,
+            "scene_builds":self.scene_builds,"scene_rereads":self.scene_rereads,"granted_part_frames":self.granted_parts_sent,"grant_candidates":self.grant_candidates,"grant_rejected":self.grant_rejected,"grant_samples":self.grant_samples,"waking_parts":self.waking.len(),"scene_pose_refreshes":self.scene_pose_refreshes,"active_bodies":self.bodies.len(),"physical_steps":self.steps,"simulated_body_seconds":self.seconds,
             "discarded_wall_seconds":self.discarded_seconds,"contact_begins_prepared":self.begins,
             "contact_ends_prepared":self.ends,"active_contacts":self.active.len(),"skipped":self.skipped,
             "last_contact_check":self.last_contact_check,
@@ -6658,6 +6714,67 @@ mod scene_cache_tests {
         assert!(simulation.scene.colliders.is_empty());
     }
 
+
+    #[test]
+    fn inert_creations_reread_the_scene_like_a_rebuild_and_others_rebuild() {
+        let mut store = WorldStore::from_snapshot(&json!({"version":1,"sequence":1,"nodes":[
+            {"id":"workspace","class_name":"Workspace","received_creation_complete":true,"properties":{}},
+            {"id":"1:8","class_name":"Part","parent":"workspace","received_creation_complete":true,
+             "properties":{"Anchored":true,"CanTouch":true,"CanCollide":true,"Size":{"$vector3":[2,2,2]},
+                "CFrame":{"$cframe":{"position":[0,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}}}},
+            {"id":"1:9","class_name":"TouchTransmitter","parent":"1:8","properties":{}},
+            // Received before its container: joins the scene when 1:30 arrives.
+            {"id":"1:20","class_name":"Part","parent":"1:30","received_creation_complete":true,
+             "properties":{"Anchored":true,"CanCollide":true,"Size":{"$vector3":[2,2,2]},
+                "CFrame":{"$cframe":{"position":[5,0,0],"rotation":[1,0,0,0,1,0,0,0,1]}}}}
+        ]})).unwrap();
+        let parents = HashMap::from([("Part".into(), "BasePart".into())]);
+        let mut simulation = Simulation::default();
+        simulation.refresh_scene(&store.view(), &parents);
+        assert_eq!((simulation.scene_builds, simulation.scene.colliders.len()), (1, 1));
+        let same_as_build = |simulation: &Simulation, view: &WorldView| {
+            let rebuilt = Scene::build(view, &parents);
+            assert_eq!(simulation.scene.colliders.len(), rebuilt.colliders.len());
+            assert_eq!(simulation.scene.listeners.len(), rebuilt.listeners.len());
+            for (cached, fresh) in simulation.scene.colliders.iter().chain(&simulation.scene.listeners)
+                .zip(rebuilt.colliders.iter().chain(&rebuilt.listeners)) {
+                assert_eq!(cached.id, fresh.id);
+                assert_eq!(cached.anchored, fresh.anchored);
+                assert_eq!(cached.supported, fresh.supported);
+                assert_eq!(cached.bounds.map(|b| (b.center, b.rotation, b.half_size)),
+                    fresh.bounds.map(|b| (b.center, b.rotation, b.half_size)));
+            }
+        };
+        // A pose that reached the world by a route the change tracking does
+        // not see, then a batch creating only inert instances.
+        let moved = vec![json!({"kind":"set","sequence":2,"id":"1:8","fields":
+            {"CFrame":{"$cframe":{"position":[3,1,0],"rotation":[1,0,0,0,1,0,0,0,1]}}}})];
+        store.apply_delta(&json!({"version":1,"delta":true,"sequence":2,"actions":moved})).unwrap();
+        let rows = vec![
+            json!({"kind":"create","sequence":3,"node":{"id":"1:40","class_name":"Sound","parent":"1:8","properties":{}}}),
+            json!({"kind":"create","sequence":4,"node":{"id":"1:41","class_name":"StringValue","parent":"workspace","properties":{}}}),
+        ];
+        store.apply_delta(&json!({"version":1,"delta":true,"sequence":4,"actions":rows})).unwrap();
+        simulation.observe_scene_actions(&rows);
+        simulation.refresh_scene(&store.view(), &parents);
+        assert_eq!((simulation.scene_builds, simulation.scene_rereads), (1, 1));
+        assert_eq!(simulation.scene.colliders[0].bounds.unwrap().center, [3., 1., 0.]);
+        same_as_build(&simulation, &store.view());
+        // An inert class that adopts a waiting part rebuilds.
+        let rows = vec![json!({"kind":"create","sequence":5,"node":{"id":"1:30","class_name":"Sound","parent":"workspace","properties":{}}})];
+        store.apply_delta(&json!({"version":1,"delta":true,"sequence":5,"actions":rows})).unwrap();
+        simulation.observe_scene_actions(&rows);
+        simulation.refresh_scene(&store.view(), &parents);
+        assert_eq!((simulation.scene_builds, simulation.scene.colliders.len()), (2, 2));
+        same_as_build(&simulation, &store.view());
+        // So does any class the scene reads.
+        let rows = vec![json!({"kind":"create","sequence":6,"node":{"id":"1:50","class_name":"Attachment","parent":"1:8","properties":{}}})];
+        store.apply_delta(&json!({"version":1,"delta":true,"sequence":6,"actions":rows})).unwrap();
+        simulation.observe_scene_actions(&rows);
+        simulation.refresh_scene(&store.view(), &parents);
+        assert_eq!(simulation.scene_builds, 3);
+        same_as_build(&simulation, &store.view());
+    }
 
     /// The first node is the snapshot; the rest arrive as creations (which
     /// carry a creation sequence, as received parts do).
