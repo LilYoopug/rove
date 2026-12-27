@@ -295,6 +295,14 @@ impl TeleportRequest {
                         .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
                         .and_then(|data| data["internalData"]["teleportType"].as_str().map(|t| t.chars().take(64).collect()));
                 }
+                // A server TeleportToPlaceInstance / TeleportAsync with
+                // ServerInstanceId names the server (the real client reads
+                // info.instanceId in sub_1041EFAFC and sub_1041F210C).
+                "instanceId" => {
+                    request.instance = value.as_str()
+                        .filter(|job| job.len() == 36 && job.bytes().all(|b| b == b'-' || b.is_ascii_hexdigit()))
+                        .map(str::to_owned);
+                }
                 "auth" => auth = text(),
                 "partyData" => party = text(),
                 "trustedDataTable" => trusted = Some(variant_table(value, 0)),
@@ -857,6 +865,12 @@ mod teleport_tests {
         assert!(!raw.contains("trusted"), "{raw}");
         // Nothing passed: the destination still arrived by teleport, with nil data.
         assert_eq!(TeleportRequest::from_info(5, &json!([])).unwrap().arrival().unwrap()["data"], serde_json::Value::Null);
+        // A server teleport to a named server joins that server.
+        let job = "11111111-2222-4333-8444-555555555555";
+        let to_server = TeleportRequest::from_info(5, &json!([["instanceId", job]])).unwrap();
+        assert_eq!(to_server.instance(), Some(job));
+        assert!(!format!("{:?} {}", to_server, to_server.summary()).contains(job));
+        assert_eq!(TeleportRequest::from_info(5, &json!([["instanceId", ""]])).unwrap().instance(), None);
     }
 
     #[test]
