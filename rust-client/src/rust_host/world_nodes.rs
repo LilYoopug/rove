@@ -367,38 +367,140 @@ impl ChangeLog {
     }
 }
 
-/// `child_named` answers, valid for one `header_epoch`: a name lookup walks
-/// the parent's children in order (a record lookup each), and scripts look
-/// the same few children up again and again (`workspace.Map`, a character's
-/// `Humanoid`). Nothing but a header or membership change can alter an answer.
+/// `child_named` answers: a name lookup walks the parent's children in order
+/// (a record lookup each), and scripts look the same few children up again
+/// and again (`workspace.Map`, a character's `Humanoid`). Only a header or
+/// membership change can alter an answer, and only for the parent the changed
+/// record is under now, or for an answer that names the changed record itself
+/// (a record that left the parent, or was renamed, destroyed or detached).
+/// Each answer keeps the generation it was found in; `refresh` reads the header
+/// log once per header change and stamps those ids and their current parents
+/// with a new generation, so an answer is stale exactly when its parent or its
+/// child was stamped after it. A game that creates and destroys instances every
+/// frame (Arsenal's bullet holes and kill feed) no longer drops every answer.
+/// When the log cannot say what changed (another map, a change without an id,
+/// a log that moved past the mark) every answer goes, as before.
 #[derive(Default)]
 struct NamedChildren {
     epoch: u64,
-    /// (parent, name, first child of that name).
-    found: HashTable<(Box<str>, Box<str>, Option<Box<str>>)>,
+    /// Where in the header log `epoch` was read; `None` until the first refresh.
+    mark: Option<HeaderMark>,
+    generation: u64,
+    /// `hashes.hash_one(id)` of the ids stamped by `refresh` (changed records and
+    /// their current parents) -> the generation that stamped them.
+    stamped: std::collections::HashMap<u64, u64, foldhash::fast::FixedState>,
+    found: HashTable<NamedAnswer>,
     string_bytes: usize,
     // Keep expensive recursive hits and misses separate from direct names.
     recursive: std::collections::VecDeque<(Box<str>, DescendantQuery, Box<str>, Option<Box<str>>)>,
     order: (u64, usize),
+    /// The order slice the last `child_named` searched: (address, length,
+    /// address of the last id). A record can be in the map before the order
+    /// lists it (its header logged first), so a miss also holds only until
+    /// the order changes; `order_generation` counts those changes.
+    order_seen: (usize, usize, usize),
+    order_generation: u64,
+}
+
+/// One `child_named` answer: (parent, name) -> first child of that name.
+struct NamedAnswer {
+    parent: Box<str>,
+    name: Box<str>,
+    child: Option<Box<str>>,
+    /// `hashes.hash_one` of `parent` and of `child` (0 for a miss).
+    parent_hash: u64,
+    child_hash: u64,
+    generation: u64,
+    /// `NamedChildren::order_generation` when found; a miss is stale after it.
+    order_generation: u64,
+}
+
+impl NamedAnswer {
+    fn bytes(&self) -> usize {
+        self.parent.len() + self.name.len() + self.child.as_ref().map_or(0, |id| id.len())
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum DescendantQuery { Name, IsA }
 
+/// Ids one `NamedChildren::refresh` stamps before it drops every answer instead.
+const MAX_NAMED_STAMPS_PER_REFRESH: usize = 4096;
+/// Stamps kept before every answer (and stamp) is dropped.
+const MAX_NAMED_STAMPS: usize = 8192;
+
 impl NamedChildren {
-    fn refresh(&mut self, epoch: u64) {
-        if self.epoch != epoch {
-            // Don't keep a large table from a previous hierarchy alive
-            // for the rest of the session. Reuse small, common tables.
-            if self.found.capacity() > MAX_CACHED_CHILDREN {
-                self.found = HashTable::new();
-            } else {
-                self.found.clear();
-            }
-            self.string_bytes = 0;
-            self.recursive.clear();
-            self.epoch = epoch;
+    fn clear_answers(&mut self) {
+        // Don't keep a large table from a previous hierarchy alive
+        // for the rest of the session. Reuse small, common tables.
+        if self.found.capacity() > MAX_CACHED_CHILDREN {
+            self.found = HashTable::new();
+        } else {
+            self.found.clear();
         }
+        if self.stamped.capacity() > MAX_CACHED_CHILDREN {
+            self.stamped = Default::default();
+        } else {
+            self.stamped.clear();
+        }
+        self.string_bytes = 0;
+    }
+    fn refresh(&mut self, nodes: &NodeMap, epoch: u64) {
+        if self.epoch == epoch {
+            return;
+        }
+        self.generation += 1;
+        let generation = self.generation;
+        let hashes = &nodes.hashes;
+        let mut count = 0usize;
+        let stamped = &mut self.stamped;
+        let known = !self.found.is_empty()
+            && self.mark.is_some_and(|mark| {
+                nodes.header_ids_since(mark, |id| {
+                    count += 1;
+                    if count > MAX_NAMED_STAMPS_PER_REFRESH {
+                        return false;
+                    }
+                    stamped.insert(hashes.hash_one(id), generation);
+                    if let Some(parent) = nodes.entry(id).and_then(|entry| entry.parent_ref()) {
+                        stamped.insert(hashes.hash_one(parent), generation);
+                    }
+                    true
+                })
+            });
+        if !known || self.stamped.len() > MAX_NAMED_STAMPS {
+            self.clear_answers();
+        }
+        self.recursive.clear();
+        self.epoch = epoch;
+        self.mark = Some(nodes.header_mark());
+    }
+    /// Note the order a lookup searches. Growth (the order listing records,
+    /// some of which the map may have held unlisted) can only turn a miss into
+    /// a hit: an id appended after a found child cannot come before it. A
+    /// shorter order is not growth; every answer goes.
+    fn observe_order<S: AsRef<str>>(&mut self, order: &[S]) {
+        let seen = (
+            order.as_ptr() as usize,
+            order.len(),
+            order.last().map_or(0, |id| id.as_ref().as_ptr() as usize),
+        );
+        if seen == self.order_seen {
+            return;
+        }
+        if seen.1 < self.order_seen.1 {
+            self.clear_answers();
+        }
+        self.order_seen = seen;
+        self.order_generation += 1;
+    }
+    fn stale(&self, answer: &NamedAnswer) -> bool {
+        let after = |hash: u64| self.stamped.get(&hash).is_some_and(|&at| at > answer.generation);
+        after(answer.parent_hash)
+            || match answer.child {
+                Some(_) => after(answer.child_hash),
+                None => answer.order_generation != self.order_generation,
+            }
     }
 }
 
@@ -616,6 +718,20 @@ impl NodeMap {
             return None;
         }
         Some(log.ids.range(skip..).any(|id| relevant(id)))
+    }
+    /// Every id whose header changed since `mark`, oldest first, until `each`
+    /// returns false. False when that is unknown (another map, or the log moved
+    /// past the mark) or `each` stopped early.
+    fn header_ids_since(&self, mark: HeaderMark, mut each: impl FnMut(&str) -> bool) -> bool {
+        let log = self.header_log.borrow();
+        if mark.instance != log.instance || mark.position < log.start {
+            return false;
+        }
+        let Ok(skip) = usize::try_from(mark.position - log.start) else { return false };
+        if skip > log.ids.len() {
+            return false;
+        }
+        log.ids.range(skip..).all(|id| each(id))
     }
     fn log_header(&self, id: &str) {
         let mut log = self.header_log.borrow_mut();
@@ -2155,11 +2271,25 @@ impl NodeMap {
         let hash = self.hashes.hash_one((parent, name));
         {
             let mut known = self.named_children.borrow_mut();
-            known.refresh(epoch);
-            if let Some((_, _, found)) =
-                known.found.find(hash, |(p, n, _)| &**p == parent && &**n == name)
-            {
-                return found.as_deref().map(str::to_owned);
+            known.refresh(self, epoch);
+            known.observe_order(order);
+            let known = &mut *known;
+            let stale = known
+                .found
+                .find(hash, |answer| &*answer.parent == parent && &*answer.name == name)
+                .map(|answer| (known.stale(answer), answer.child.as_deref().map(str::to_owned)));
+            match stale {
+                Some((false, child)) => return child,
+                Some((true, _)) => {
+                    if let Ok(slot) = known
+                        .found
+                        .find_entry(hash, |answer| &*answer.parent == parent && &*answer.name == name)
+                    {
+                        let (answer, _) = slot.remove();
+                        known.string_bytes -= answer.bytes();
+                    }
+                }
+                None => {}
             }
         }
         let found = lookup();
@@ -2168,15 +2298,24 @@ impl NodeMap {
         let bytes = parent.len() + name.len() + id_bytes;
         let mut known = self.named_children.borrow_mut();
         if known.found.len() >= MAX_NAMED_CHILDREN || known.string_bytes + bytes > MAX_NAMED_STRING_BYTES {
-            known.found.clear();
-            known.string_bytes = 0;
+            known.clear_answers();
         }
         known.string_bytes += bytes;
+        let generation = known.generation;
+        let order_generation = known.order_generation;
         let hashes = &self.hashes;
         known.found.insert_unique(
             hash,
-            (parent.into(), name.into(), found.as_deref().map(Into::into)),
-            |(p, n, _)| hashes.hash_one((&**p, &**n)),
+            NamedAnswer {
+                parent: parent.into(),
+                name: name.into(),
+                child_hash: found.as_deref().map_or(0, |id| hashes.hash_one(id)),
+                child: found.as_deref().map(Into::into),
+                parent_hash: hashes.hash_one(parent),
+                generation,
+                order_generation,
+            },
+            |answer| hashes.hash_one((&*answer.parent, &*answer.name)),
         );
         found
     }
@@ -2790,7 +2929,7 @@ impl NodeMap {
         let epoch = self.header_epoch();
         {
             let mut cache = self.named_children.borrow_mut();
-            cache.refresh(epoch);
+            cache.refresh(self, epoch);
             if cache.order != order {
                 cache.recursive.clear();
                 cache.order = order;
@@ -3451,8 +3590,7 @@ mod tests {
         }
         let bytes = |nodes: &NodeMap| {
             let cache = nodes.named_children.borrow();
-            let strings = cache.found.iter().map(|(p,n,id)|
-                p.len() + n.len() + id.as_ref().map_or(0, |s| s.len())).sum::<usize>();
+            let strings = cache.found.iter().map(NamedAnswer::bytes).sum::<usize>();
             (strings, cache.found.capacity())
         };
         let (strings, capacity) = bytes(&nodes);
@@ -3460,8 +3598,97 @@ mod tests {
         assert!(strings <= 256 * 1024);
         nodes.get_mut("a").unwrap().name = "new".into();
         assert_eq!(nodes.child_named("root", "new", &order).as_deref(), Some("a"));
+        assert!(bytes(&nodes).0 <= 256 * 1024);
+        // A change no answer can know about (no id) drops the table and its capacity.
+        nodes.order_permuted();
+        assert_eq!(nodes.child_named("root", "new", &order).as_deref(), Some("a"));
         assert_eq!(bytes(&nodes).0, 8);
         assert!(bytes(&nodes).1 <= 256);
+    }
+
+    #[test]
+    fn named_answers_match_a_fresh_search_through_random_header_changes() {
+        // Answers survive changes elsewhere; every answer must still equal a
+        // search of the children in order, whatever moved, was renamed,
+        // created, destroyed or removed in between.
+        let mut nodes = NodeMap::default();
+        let mut order: Vec<String> = Vec::new();
+        let parents = ["root", "p0", "p1", "p2", "p3"];
+        let names = ["a", "b", "c", "d"];
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        for p in &parents[1..] {
+            nodes.insert((*p).into(), node(p, "root"));
+            order.push((*p).into());
+        }
+        let mut made = 0;
+        let mut hits = 0;
+        let mut unlisted: Vec<String> = Vec::new();
+        for step in 0..6000 {
+            match next(10) {
+                0 | 1 => {
+                    let id = format!("n{made}");
+                    made += 1;
+                    let mut n = node(&id, parents[next(parents.len())]);
+                    n.name = names[next(names.len())].into();
+                    nodes.insert(id.clone(), n);
+                    // Sometimes the map holds a record before the order lists it.
+                    if next(4) == 0 { unlisted.push(id) } else { order.push(id) }
+                }
+                7 if !unlisted.is_empty() => {
+                    order.push(unlisted.remove(next(unlisted.len())));
+                }
+                2 if made > 0 => {
+                    let id = format!("n{}", next(made));
+                    if let Some(n) = nodes.get_mut(&id) { n.name = names[next(names.len())].into(); }
+                }
+                3 if made > 0 => {
+                    let id = format!("n{}", next(made));
+                    if let Some(n) = nodes.get_mut(&id) { n.parent = Some(parents[next(parents.len())].into()); }
+                }
+                4 if made > 0 => {
+                    let id = format!("n{}", next(made));
+                    if let Some(n) = nodes.get_mut(&id) { n.destroyed = true; }
+                }
+                5 if made > 0 => {
+                    let id = format!("n{}", next(made));
+                    nodes.remove(&id);
+                }
+                6 if step % 97 == 0 => {
+                    let at = next(order.len());
+                    let other = next(order.len());
+                    order.swap(at, other);
+                    nodes.order_permuted();
+                }
+                _ => {
+                    // Unrelated property-only writes keep the header epoch.
+                    if made > 0 {
+                        let id = format!("n{}", next(made));
+                        if let Some(data) = nodes.data_mut(&id) {
+                            data.local_overrides.insert("Value".into(), serde_json::json!(step));
+                        }
+                    }
+                }
+            }
+            for _ in 0..3 {
+                let parent = parents[next(parents.len())];
+                let name = names[next(names.len())];
+                let cached = nodes.child_named(parent, name, &order);
+                let fresh = order.iter().find_map(|id| {
+                    let entry = nodes.entry(id)?;
+                    (entry.is_child(parent) && entry.matches_child_name(parent, name))
+                        .then(|| entry.id().to_owned())
+                });
+                assert_eq!(cached, fresh, "step {step}: {parent}.{name}");
+                hits += 1;
+            }
+        }
+        assert!(hits > 0);
     }
 
     #[test]
