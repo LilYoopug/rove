@@ -1,0 +1,12 @@
+HEADER exec=Rove place=189707 mode=immediate/immediate
+R01.destroyAgainInDestroying=ok nil/nil/nil/nil/0/0/locked/locked | !SET re@K/X/C/X/2/1 again=false:The_Parent_property_of_ReplicatedStorage.DwK1.X_is_locked@K/X/C/X/2/1 !END !DEF w1 w2 w3 w4 w5 || st[XDe=d CDe=d KCR=d re=d]
+R02.moveChildOutInDestroying=ok nil/nil/nil/nil/0/0/nil/locked/locked | !SET move=true@K/K/C/X/1/1 !END !DEF w1 w2 w3 w4 w5 || st[CDe=d GDe=d CAC=d mv=d]
+R03.addChildInDestroying=ok nil/nil/nil/nil/1/0/X/free | !SET add@K/X/C/X/3/1 !END !DEF w1 w2 w3 w4 w5 || st[XCR=d ad=d NDe=d]
+R04.addChildInChildRemoved=ok nil/nil/nil/nil/1/0/X/free | !SET add:C@nil/nil/C/X/2/1 !END !DEF w1 w2 w3 w4 w5 || st[XCR=d ar=d NDe=d]
+R05.addChildDuringClearAllChildren=ok 2/K/free | !SET add:M@2 !END !DEF w1 w2 w3 w4 w5 || st[KCR=d kc=d NDe=d]
+R06.destroyChildInDestroying=ok nil/nil/nil/nil/0/0 | !SET dc@K/nil/nil/X/1/0 !END !DEF w1 w2 w3 w4 w5 || st[CDe=d GDe=d XCR=d dc=d]
+R07.parentWriteInDestroying=ok nil/nil/nil/nil/0/0/0 | !SET pw=false:The_Parent_property_of_ReplicatedStorage.DwK7.X_is_locked,_current_parent:_DwK7,_new_parent_Folder@K/X/C/X/2/1 !END !DEF w1 w2 w3 w4 w5 || st[KCR=d XAC=d pw=d]
+WGC0 before W01.liveInDataModel.waiter=+s W01.liveInDataModel.folder=+ W02.unparented.waiter=+s W02.unparented.folder=+ W03.destroyedAfterWait.waiter=+s W03.destroyedAfterWait.folder=+ W03.destroyedAfterWait.child=+ W04.waitAfterDestroy.waiter=+s W04.waitAfterDestroy.folder=+ W05.destroyedTimeout1000.waiter=+s W05.destroyedTimeout1000.folder=+ W06.descendantOfDestroyed.waiter=+s W06.descendantOfDestroyed.leaf=+ W06.descendantOfDestroyed.root=+ W07.unparentedAfterWait.waiter=+s W07.unparentedAfterWait.folder=+
+WGC1 cycles=3 secs=0.4 W01.liveInDataModel.waiter=+s W01.liveInDataModel.folder=+ W02.unparented.waiter=+s W02.unparented.folder=+ W03.destroyedAfterWait.waiter=+s W03.destroyedAfterWait.folder=+ W03.destroyedAfterWait.child=- W04.waitAfterDestroy.waiter=+s W04.waitAfterDestroy.folder=+ W05.destroyedTimeout1000.waiter=+s W05.destroyedTimeout1000.folder=+ W06.descendantOfDestroyed.waiter=+s W06.descendantOfDestroyed.leaf=+ W06.descendantOfDestroyed.root=- W07.unparentedAfterWait.waiter=+s W07.unparentedAfterWait.folder=+
+WGCBULK cycles=3 secs=0.4 destroyed: threads 300/300 folders 300/300 | unparented: threads 300/300 folders 300/300
+DONE

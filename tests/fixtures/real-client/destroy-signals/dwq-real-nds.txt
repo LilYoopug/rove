@@ -1,0 +1,9 @@
+HEADER exec=Rove place=189707 mode=immediate/immediate charDestroy=? respawn=5 autoload=true gcCollect=false
+Q0 watched=7034 of 7342 ok=true 
+Q1 removedRoots=10 removedDescendants=319 secs=45
+Q2 roots: parentSig dead=10 susp=0 | destroying dead=9 susp=1 | nameSig dead=0 susp=10 | lock free=10
+Q3 descendants: parentSig dead=0 susp=319 | destroying dead=0 susp=319 | nameSig dead=0 susp=319
+Q4 local rename after removal -> name waiter resumed: roots 1/10, descendants 15/15
+Q5 root samples Model[p=n0@140.4,d=nil,n=n0] Sound[p=n0@140.4,d=n0,n=nil] Sound[p=n0@140.4,d=n0,n=nil] Sound[p=n0@140.4,d=n0,n=nil] Sound[p=n0@140.4,d=n0,n=nil] Sound[p=n0@140.4,d=n0,n=nil] Sound[p=n0@140.4,d=n0,n=nil] Sound[p=n0@140.4,d=n0,n=nil] Sound[p=n0@140.4,d=n0,n=nil] Sound[p=n0@140.4,d=n0,n=nil]
+Q6 desc samples LocalScript[p=nil,d=nil,n=n0,parent=<Model:OtherPlayer_dw>] StringValue[p=nil,d=nil,n=n0,parent=<LocalScript:Animate_dw>] Animation[p=nil,d=nil,n=n0,parent=<StringValue:idle_dw>] NumberValue[p=nil,d=nil,n=n0,parent=<Animation:Animation1_dw>] Animation[p=nil,d=nil,n=n0,parent=<StringValue:idle_dw>] NumberValue[p=nil,d=nil,n=n0,parent=<Animation:Animation2_dw>] NumberValue[p=nil,d=nil,n=n0,parent=<LocalScript:Animate_dw>] StringValue[p=nil,d=nil,n=n0,parent=<LocalScript:Animate_dw>] Animation[p=nil,d=nil,n=n0,parent=<StringValue:cheer_dw>] StringValue[p=nil,d=nil,n=n0,parent=<LocalScript:Animate_dw>] Animation[p=nil,d=nil,n=n0,parent=<StringValue:swimidle_dw>] StringValue[p=nil,d=nil,n=n0,parent=<LocalScript:Animate_dw>]
+DONE

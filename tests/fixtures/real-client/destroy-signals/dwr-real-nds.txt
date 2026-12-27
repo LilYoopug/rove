@@ -1,0 +1,4 @@
+HEADER exec=Rove place=189707 mode=immediate/immediate charDestroy=? respawn=5 autoload=true gcCollect=false
+GUIS n=0 
+RESPAWN  char:free,#=25 hum:parented ani:parented,CHR head:parented,CHR | !KILL dAC(CHR,nil) aAC(CHR,nil) cAC(CHR,nil) !NEW@5.28 w1 w2 w3 || st[cDe=s cAC=d cNm=s hDe=s hNm=s aDe=s aAC=d dDe=s dAC=d dNm=s]
+DONE
