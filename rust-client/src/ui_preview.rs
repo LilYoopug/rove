@@ -298,35 +298,29 @@ impl UiPreview {
             }
             return Ok(Some(result));
         }
-        // Field order is that of the serialized `Value` (sorted keys).
-        #[derive(serde::Serialize)]
-        struct Data<'a> {
-            age_ms: u128,
-            frame: &'a serde_json::value::RawValue,
-            ok: bool,
-            sample: u64,
-            #[serde(rename = "screenshotRequests", skip_serializing_if = "Vec::is_empty")]
-            screenshot_requests: Vec<Value>,
-            #[serde(rename = "shadowMetrics")]
-            shadow_metrics: bool,
-        }
-        #[derive(serde::Serialize)]
-        struct Reply<'a> {
-            kind: &'static str,
-            id: &'a Value,
-            ok: bool,
-            data: Data<'a>,
-        }
+        // The bytes `reply_shared` writes for this answer: the same fields in
+        // the serialized `Value`'s (sorted) key order.
         let frame = vm.render_text()?;
-        let reply = Reply {
-            kind: "ui_reply",
-            id,
-            ok: true,
-            data: Data { age_ms, frame, ok: true, sample, screenshot_requests, shadow_metrics: true },
-        };
-        match serde_json::to_vec(&reply) {
-            Ok(bytes) if bytes.len() <= MAX_REPLY_BYTES => (self.sink)(&bytes),
-            Ok(_) => return Err("UI preview reply exceeds 6 MiB".into()),
+        let mut bytes = Vec::with_capacity(frame.len() + 256);
+        let encoded = (|| -> serde_json::Result<()> {
+            bytes.extend_from_slice(br#"{"kind":"ui_reply","id":"#);
+            serde_json::to_writer(&mut bytes, id)?;
+            bytes.extend_from_slice(br#","ok":true,"data":{"age_ms":"#);
+            serde_json::to_writer(&mut bytes, &age_ms)?;
+            bytes.extend_from_slice(br#","frame":"#);
+            bytes.extend_from_slice(frame);
+            bytes.extend_from_slice(br#","ok":true,"sample":"#);
+            serde_json::to_writer(&mut bytes, &sample)?;
+            if !screenshot_requests.is_empty() {
+                bytes.extend_from_slice(br#","screenshotRequests":"#);
+                serde_json::to_writer(&mut bytes, &screenshot_requests)?;
+            }
+            bytes.extend_from_slice(br#","shadowMetrics":true}}"#);
+            Ok(())
+        })();
+        match encoded {
+            Ok(()) if bytes.len() <= MAX_REPLY_BYTES => (self.sink)(&bytes),
+            Ok(()) => return Err("UI preview reply exceeds 6 MiB".into()),
             Err(_) => return Err("UI preview reply could not be encoded".into()),
         }
         Ok(None)

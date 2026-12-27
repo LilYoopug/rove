@@ -51,7 +51,7 @@ pub struct Runtime {
     render_has_parts: bool,
     render_sample: u64,
     /// The cached frame's JSON text, made once for the sample it names.
-    render_text: Option<(u64, Box<serde_json::value::RawValue>)>,
+    render_text: Option<(u64, Vec<u8>)>,
     started: Instant,
     original_input_devices: [bool; 2],
     pub(crate) original_gamepad: bool,
@@ -882,10 +882,10 @@ impl Runtime {
 
     /// The JSON text of the cached sample's frame (made once per sample), so
     /// a reply can embed the frame without copying it into a new value.
-    pub fn render_text(&mut self) -> Result<&serde_json::value::RawValue, String> {
+    pub fn render_text(&mut self) -> Result<&[u8], String> {
         let (_, sample, projection) = self.render_cache.as_ref().ok_or("No render sample")?;
         if self.render_text.as_ref().is_none_or(|(of, _)| of != sample) {
-            let text = serde_json::value::to_raw_value(projection.frame())
+            let text = serde_json::to_vec(projection.frame())
                 .map_err(|_| "Render frame could not be encoded".to_string())?;
             self.render_text = Some((*sample, text));
         }
@@ -918,7 +918,8 @@ impl Runtime {
                 self.render_cache.as_mut().unwrap().0 = Instant::now();
             } else {
                 let (projection, frame_text) = if text {
-                    crate::render_projection::project_frame_text(frame)
+                    let capacity = self.render_text.as_ref().map_or(0, |(_, text)| text.len() + 4096);
+                    crate::render_projection::project_frame_text(frame, capacity)
                         .map(|(projection, text)| (projection, Some(text)))
                 } else {
                     project_frame(frame).map(|projection| (projection, None))

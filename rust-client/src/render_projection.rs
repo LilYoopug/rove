@@ -71,23 +71,21 @@ impl std::error::Error for RenderProjectionError {}
 /// The original `Value` is retained unchanged, including SurfaceAppearance
 /// color, alpha mode, and texture-map fields.
 pub fn project_frame(frame: Value) -> Result<RenderProjection, RenderProjectionError> {
-    project(frame, false).map(|(projection, _)| projection)
+    project(frame, None).map(|(projection, _)| projection)
 }
 
-/// `project_frame`, also giving the frame's JSON text: the size check writes
-/// it instead of only counting it, so the frame is serialized once.
+/// `project_frame`, also giving the frame's JSON text: the size check
+/// measures the text instead of counting a separate serialization, so the
+/// frame is serialized once. `capacity`: the expected length (the last one).
 pub fn project_frame_text(
     frame: Value,
-) -> Result<(RenderProjection, Box<serde_json::value::RawValue>), RenderProjectionError> {
-    let (projection, text) = project(frame, true)?;
-    let text = String::from_utf8(text.unwrap_or_default())
-        .ok()
-        .and_then(|text| serde_json::value::RawValue::from_string(text).ok())
-        .ok_or(RenderProjectionError::InvalidFrame("frame cannot be serialized"))?;
-    Ok((projection, text))
+    capacity: usize,
+) -> Result<(RenderProjection, Vec<u8>), RenderProjectionError> {
+    let (projection, text) = project(frame, Some(capacity))?;
+    Ok((projection, text.unwrap_or_default()))
 }
 
-fn project(frame: Value, text: bool) -> Result<(RenderProjection, Option<Vec<u8>>), RenderProjectionError> {
+fn project(frame: Value, text: Option<usize>) -> Result<(RenderProjection, Option<Vec<u8>>), RenderProjectionError> {
     let obj = frame
         .as_object()
         .ok_or(RenderProjectionError::Unavailable)?;
@@ -152,8 +150,12 @@ fn project(frame: Value, text: bool) -> Result<(RenderProjection, Option<Vec<u8>
             ));
         }
     }
-    let (encoded_size, text) = if text {
-        let text = bounded_json_bytes(&frame, MAX_FRAME_BYTES)?;
+    let (encoded_size, text) = if let Some(capacity) = text {
+        // The frame is host-built and bounded by the checks above, so the
+        // text is written whole and its length checked after.
+        let mut text = Vec::with_capacity(capacity.min(MAX_FRAME_BYTES + 1));
+        serde_json::to_writer(&mut text, &frame)
+            .map_err(|_| RenderProjectionError::InvalidFrame("frame cannot be serialized"))?;
         (text.len(), Some(text))
     } else {
         (bounded_json_byte_len(&frame, MAX_FRAME_BYTES)?, None)
@@ -298,46 +300,6 @@ pub(crate) fn bounded_json_byte_len(frame: &Value, limit: usize) -> Result<usize
         ));
     }
     Ok(counter.bytes)
-}
-
-/// The JSON text of `frame`, with the errors of `bounded_json_byte_len`.
-fn bounded_json_bytes(frame: &Value, limit: usize) -> Result<Vec<u8>, RenderProjectionError> {
-    let mut writer = BoundedBytes { bytes: Vec::new(), limit, exceeded: false };
-    if let Err(err) = serde_json::to_writer(&mut writer, frame) {
-        if writer.exceeded && err.is_io() {
-            return Err(RenderProjectionError::TooLarge);
-        }
-        return Err(RenderProjectionError::InvalidFrame(
-            "frame cannot be serialized",
-        ));
-    }
-    Ok(writer.bytes)
-}
-
-struct BoundedBytes {
-    bytes: Vec<u8>,
-    limit: usize,
-    exceeded: bool,
-}
-
-impl io::Write for BoundedBytes {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.write_all(buf)?;
-        Ok(buf.len())
-    }
-
-    fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
-        if self.bytes.len().saturating_add(buf.len()) > self.limit {
-            self.exceeded = true;
-            return Err(io::Error::other("frame byte limit exceeded"));
-        }
-        self.bytes.extend_from_slice(buf);
-        Ok(())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
 }
 
 fn bounded_array<'a>(
@@ -539,7 +501,7 @@ mod tests {
         let mut f = frame();
         f["note"] = json!("x".repeat(MAX_FRAME_BYTES));
         assert!(matches!(project_frame(f.clone()), Err(RenderProjectionError::TooLarge)));
-        assert!(matches!(project_frame_text(f), Err(RenderProjectionError::TooLarge)));
+        assert!(matches!(project_frame_text(f, 64), Err(RenderProjectionError::TooLarge)));
     }
 
     #[test]
@@ -621,8 +583,8 @@ mod tests {
         let mut value = frame();
         value["sequence"] = serde_json::json!(7.0);
         let projection = project_frame(value.clone()).unwrap();
-        let (with_text, text) = project_frame_text(value.clone()).unwrap();
-        assert_eq!(text.get(), serde_json::to_string(&value).unwrap());
+        let (with_text, text) = project_frame_text(value.clone(), 0).unwrap();
+        assert_eq!(text, serde_json::to_vec(&value).unwrap());
         assert_eq!(with_text.frame(), projection.frame());
         assert_eq!(projection.sequence(), 7);
         assert_eq!(projection.frame(), &value);
