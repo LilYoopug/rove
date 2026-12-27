@@ -1336,7 +1336,20 @@ struct ShownPart {
     look: u64,
     name: u64,
     mesh: u64,
+    /// The mesh asset the viewer draws this part with (0 = none): what it
+    /// will ask for, and what the view counts as loading.
+    mesh_id: u64,
     group: u32,
+}
+
+/// The asset id of a mesh the renderer draws from a file (a MeshPart's mesh,
+/// a FileMesh), 0 for the rest: the renderer's own `needed_meshes` rule.
+pub(crate) fn drawn_mesh_id(mesh: &MeshRef) -> u64 {
+    match mesh.kind {
+        MeshKind::MeshPart => mesh.mesh,
+        MeshKind::SpecialMesh if mesh.mesh_type == 5 => mesh.mesh,
+        _ => 0,
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1530,6 +1543,26 @@ impl View {
     /// Parts the viewer holds (as of its last acknowledged frame).
     pub(crate) fn shown(&self) -> usize {
         self.committed.parts.len()
+    }
+
+    /// The meshes the viewer draws parts with, as of the frames it holds and
+    /// the one on its way, each with the squared distance of its nearest part
+    /// from the view's focus: what it needs, nearest first.
+    pub(crate) fn mesh_uses(&self) -> HashMap<u64, f32> {
+        let focus = self.committed.focus.map_or([0.0; 3], |f| f.0);
+        let d2 = |p: &[f32; 3]| (0..3).map(|k| (p[k] - focus[k]) * (p[k] - focus[k])).sum::<f32>();
+        let mut uses: HashMap<u64, f32> = HashMap::default();
+        let pending = self.pending.iter().flat_map(|p| p.ops.iter()).filter_map(|op| match op {
+            Op::Part(_, Some(part)) => Some(part),
+            _ => None,
+        });
+        for part in self.committed.parts.values().chain(pending) {
+            if part.mesh_id != 0 {
+                let d = d2(&part.position);
+                uses.entry(part.mesh_id).and_modify(|e| *e = e.min(d)).or_insert(d);
+            }
+        }
+        uses
     }
 
     /// Forget what the viewer holds: the next frame starts over with RESET.
@@ -1806,10 +1839,11 @@ impl View {
                     pending.recheck.extend_from_slice(&changed_slots[n..]);
                     break;
                 }
-                next = ShownPart { uid: shown.uid, eid: shown.eid, position: p, rotation: r, look: info.hash, name: info.name_hash, mesh: 0, group };
+                next = ShownPart { uid: shown.uid, eid: shown.eid, position: p, rotation: r, look: info.hash, name: info.name_hash, mesh: 0, mesh_id: 0, group };
                 if let Some(mesh) = mesh {
                     if put!(writer, Record::PartMesh { id: shown.eid, mesh }, full) {
                         next.mesh = mesh_h;
+                        next.mesh_id = drawn_mesh_id(&mesh);
                         if mesh.mesh != 0 {
                             self.meshes.insert(mesh.mesh);
                         }
@@ -1832,6 +1866,7 @@ impl View {
                 if let Some(mesh) = mesh {
                     if put!(writer, Record::PartMesh { id: shown.eid, mesh }, full) {
                         next.mesh = mesh_h;
+                        next.mesh_id = drawn_mesh_id(&mesh);
                         if mesh.mesh != 0 {
                             self.meshes.insert(mesh.mesh);
                         }
@@ -1877,10 +1912,11 @@ impl View {
             }
             self.next_eid += 1;
             let (p, r) = packed_pose(position, rotation);
-            let mut shown = ShownPart { uid, eid, position: p, rotation: r, look: info.hash, name: info.name_hash, mesh: 0, group };
+            let mut shown = ShownPart { uid, eid, position: p, rotation: r, look: info.hash, name: info.name_hash, mesh: 0, mesh_id: 0, group };
             if let Some(mesh) = mesh {
                 if put!(writer, Record::PartMesh { id: eid, mesh }, full) {
                     shown.mesh = mesh_hash(&Some(mesh));
+                    shown.mesh_id = drawn_mesh_id(&mesh);
                     if mesh.mesh != 0 {
                         self.meshes.insert(mesh.mesh);
                     }

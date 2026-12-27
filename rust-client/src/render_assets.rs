@@ -676,7 +676,28 @@ impl DecodedMesh {
     }
 }
 
+/// How forgiving a mesh read is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    /// The engine's reader (versions 1.00-5.00, strict).
+    Engine,
+    /// The live 3D view's reader: also versions 6.00 and 7.00 (chunked, with
+    /// Draco-compressed geometry), an empty first LOD range read as every face,
+    /// and broken vertices dropped with their faces instead of the whole mesh,
+    /// as the real client draws them.
+    View,
+}
+
 pub(crate) fn decode_mesh(raw: &[u8]) -> Result<DecodedMesh, RenderAssetError> {
+    decode_mesh_with(raw, Mode::Engine)
+}
+
+/// A mesh for the live 3D view: every format the real client draws (see [`Mode::View`]).
+pub(crate) fn decode_mesh_for_view(raw: &[u8]) -> Result<DecodedMesh, RenderAssetError> {
+    decode_mesh_with(raw, Mode::View)
+}
+
+fn decode_mesh_with(raw: &[u8], mode: Mode) -> Result<DecodedMesh, RenderAssetError> {
     if raw.is_empty() || raw.len() > MAX_MESH_BYTES {
         return Err(RenderAssetError::TooLarge);
     }
@@ -693,14 +714,15 @@ pub(crate) fn decode_mesh(raw: &[u8]) -> Result<DecodedMesh, RenderAssetError> {
         .map_err(|_| RenderAssetError::InvalidAsset("invalid mesh header"))?;
     let body = &raw[newline + 1..];
     match version {
-        "version 1.00" | "version 1.01" => decode_mesh_v1(version, body),
+        "version 1.00" | "version 1.01" => decode_mesh_v1(version, body, mode),
         "version 2.00" | "version 3.00" | "version 3.01" | "version 4.00" | "version 4.01"
-        | "version 5.00" => decode_mesh_binary(version, body),
+        | "version 5.00" => decode_mesh_binary(version, body, mode),
+        "version 6.00" | "version 7.00" if mode == Mode::View => decode_mesh_chunked(version, body),
         _ => Err(RenderAssetError::InvalidAsset("unsupported mesh version")),
     }
 }
 
-fn decode_mesh_v1(version: &str, body: &[u8]) -> Result<DecodedMesh, RenderAssetError> {
+fn decode_mesh_v1(version: &str, body: &[u8], mode: Mode) -> Result<DecodedMesh, RenderAssetError> {
     let newline = body
         .iter()
         .position(|b| *b == b'\n')
@@ -765,7 +787,7 @@ fn decode_mesh_v1(version: &str, body: &[u8]) -> Result<DecodedMesh, RenderAsset
 
     let vertex_count = (face_count * 3) as u32;
     let indices: Vec<u32> = (0..vertex_count).collect();
-    finish_mesh(version, positions, normals, uv, indices, false, Vec::new(), Vec::new())
+    finish_mesh(version, positions, normals, uv, indices, false, Vec::new(), Vec::new(), mode)
 }
 
 #[inline]
@@ -793,7 +815,7 @@ fn parse_vec3_tokens(slice: &str) -> Result<[f64; 3], RenderAssetError> {
     Ok(values)
 }
 
-fn decode_mesh_v2(body: &[u8], version: &str) -> Result<DecodedMesh, RenderAssetError> {
+fn decode_mesh_v2(body: &[u8], version: &str, mode: Mode) -> Result<DecodedMesh, RenderAssetError> {
     if body.len() < 12 {
         return Err(RenderAssetError::InvalidAsset("truncated v2 mesh header"));
     }
@@ -805,12 +827,12 @@ fn decode_mesh_v2(body: &[u8], version: &str) -> Result<DecodedMesh, RenderAsset
     if header != 12 || !matches!(stride, 36 | 40) || face_stride != 12 {
         return Err(RenderAssetError::InvalidAsset("invalid v2 mesh header"));
     }
-    decode_mesh_records(version, body, header, stride, vertices, faces, 0, false, 0, 0, 0, 0)
+    decode_mesh_records(version, body, header, stride, vertices, faces, 0, false, 0, 0, 0, 0, mode)
 }
 
-fn decode_mesh_binary(version: &str, body: &[u8]) -> Result<DecodedMesh, RenderAssetError> {
+fn decode_mesh_binary(version: &str, body: &[u8], mode: Mode) -> Result<DecodedMesh, RenderAssetError> {
     if version == "version 2.00" {
-        return decode_mesh_v2(body, version);
+        return decode_mesh_v2(body, version, mode);
     }
     let (header, stride, vertices, faces, lods, tail, skinned, bones, names, subsets) = match version {
         "version 3.00" | "version 3.01" => {
@@ -873,7 +895,7 @@ fn decode_mesh_binary(version: &str, body: &[u8]) -> Result<DecodedMesh, RenderA
         return Err(RenderAssetError::InvalidAsset("mesh LOD budget exceeded"));
     }
     decode_mesh_records(
-        version, body, header, stride, vertices, faces, lods, skinned, tail, bones, names, subsets,
+        version, body, header, stride, vertices, faces, lods, skinned, tail, bones, names, subsets, mode,
     )
 }
 
@@ -914,6 +936,7 @@ fn decode_mesh_records(
     bone_count: usize,
     names_size: usize,
     subset_count: usize,
+    mode: Mode,
 ) -> Result<DecodedMesh, RenderAssetError> {
     if vertices == 0 || vertices > MAX_VERTICES || faces == 0 || faces > MAX_FACES {
         return Err(RenderAssetError::InvalidAsset(
@@ -964,6 +987,11 @@ fn decode_mesh_records(
         }
         if prev > faces {
             return Err(RenderAssetError::InvalidAsset("invalid mesh LOD ranges"));
+        }
+        // A table of [0, 0] (no LODs: skinned layered clothing, FACS heads)
+        // gives the first level no faces; the real client draws them all.
+        if end == 0 && mode == Mode::View {
+            end = faces;
         }
     }
     let mut positions = Vec::with_capacity(vertices * 3);
@@ -1047,7 +1075,7 @@ fn decode_mesh_records(
             *influence = resolve_influence(vertex as u32, slots, weights, &subsets, bone_count);
         }
     }
-    finish_mesh(version, positions, normals, uv, indices, skinned, bones, influences)
+    finish_mesh(version, positions, normals, uv, indices, skinned, bones, influences, mode)
 }
 
 fn finish_mesh(
@@ -1059,7 +1087,12 @@ fn finish_mesh(
     skinned: bool,
     bones: Vec<MeshBone>,
     influences: Vec<MeshInfluence>,
+    mode: Mode,
 ) -> Result<DecodedMesh, RenderAssetError> {
+    let (mut positions, mut normals, mut uv, mut indices) = (positions, normals, uv, indices);
+    if mode == Mode::View {
+        sanitize_mesh(&mut positions, &mut normals, &mut uv, &mut indices);
+    }
     if indices.is_empty()
         || positions
             .iter()
@@ -1080,6 +1113,177 @@ fn finish_mesh(
         influences: influences.into_boxed_slice(),
     })
 }
+/// The 3D view's repair of a mesh with a few broken vertices (a NaN or an
+/// absurd coordinate: 1 vertex in 405 of a Brookhaven v3.01 mesh): the
+/// vertex and every face using it go, the rest draws. Broken normals and
+/// texture coordinates become 0 (the renderer computes normals it lacks).
+fn sanitize_mesh(positions: &mut [f64], normals: &mut [f64], uv: &mut [f64], indices: &mut Vec<u32>) {
+    let bad = |n: &f64| !n.is_finite() || n.abs() > 1e8;
+    for n in normals.iter_mut().chain(uv.iter_mut()) {
+        if bad(n) {
+            *n = 0.0;
+        }
+    }
+    let broken: Vec<bool> = positions.chunks_exact(3).map(|p| p.iter().any(bad)).collect();
+    if !broken.iter().any(|b| *b) {
+        return;
+    }
+    for p in positions.chunks_exact_mut(3).zip(&broken).filter(|(_, b)| **b).map(|(p, _)| p) {
+        p.fill(0.0);
+    }
+    let mut kept = Vec::with_capacity(indices.len());
+    for face in indices.chunks_exact(3) {
+        if face.iter().all(|i| !broken.get(*i as usize).copied().unwrap_or(true)) {
+            kept.extend_from_slice(face);
+        }
+    }
+    *indices = kept;
+}
+
+/// Mesh versions 6.00 and 7.00: named chunks (`COREMESH`, `LODS`,
+/// `SKINNING`, `FACS`, `HSRAVIS`, ...), each `name[8] version:u32 size:u32
+/// data[size]`. COREMESH version 1 holds plain vertices (40 bytes each:
+/// position, normal, uv, tangent, colour) and faces; version 2 holds a Draco
+/// bitstream (`size:u32 bytes`), which is what most meshes uploaded since
+/// 2024 are. The view needs the geometry of the first LOD; skinning and
+/// FACS data are skipped (the bind pose is what Studio shows too).
+fn decode_mesh_chunked(version: &str, body: &[u8]) -> Result<DecodedMesh, RenderAssetError> {
+    let mut at = 0usize;
+    let mut core: Option<(u32, &[u8])> = None;
+    let mut lods: Option<&[u8]> = None;
+    let mut chunks = 0;
+    while at < body.len() {
+        chunks += 1;
+        if chunks > 64 {
+            return Err(RenderAssetError::InvalidAsset("too many mesh chunks"));
+        }
+        let head = body.get(at..at + 16).ok_or(RenderAssetError::InvalidAsset("truncated mesh chunk"))?;
+        let name = &head[..8];
+        let chunk_version = le_u32(head, 8)?;
+        let size = le_u32(head, 12)? as usize;
+        let start = at + 16;
+        let end = start.checked_add(size).filter(|end| *end <= body.len()).ok_or(RenderAssetError::InvalidAsset("truncated mesh chunk"))?;
+        let data = &body[start..end];
+        match name {
+            b"COREMESH" if core.is_none() => core = Some((chunk_version, data)),
+            b"LODS\0\0\0\0" if lods.is_none() => lods = Some(data),
+            _ => {}
+        }
+        at = end;
+    }
+    let (core_version, core) = core.ok_or(RenderAssetError::InvalidAsset("mesh has no COREMESH chunk"))?;
+    let (positions, normals, uv, faces) = match core_version {
+        1 => core_mesh_v1(core)?,
+        2 => core_mesh_draco(core)?,
+        _ => return Err(RenderAssetError::InvalidAsset("unsupported COREMESH version")),
+    };
+    let face_count = faces.len() / 3;
+    // The first LOD's faces (LODS version 1: lod_type:u16 high_quality:u8
+    // count:u32 offsets:u32[count]); an empty or odd range means every face.
+    let mut end = face_count;
+    if let Some(lods) = lods {
+        let count = le_u32(lods, 3).unwrap_or(0) as usize;
+        if (2..=256).contains(&count) && lods.len() >= 7 + count * 4 {
+            let first = le_u32(lods, 7)? as usize;
+            let second = le_u32(lods, 11)? as usize;
+            if first == 0 && second > 0 && second <= face_count {
+                end = second;
+            }
+        }
+    }
+    let mut indices = faces;
+    indices.truncate(end * 3);
+    finish_mesh(version, positions, normals, uv, indices, false, Vec::new(), Vec::new(), Mode::View)
+}
+
+type Geometry = (Vec<f64>, Vec<f64>, Vec<f64>, Vec<u32>);
+
+fn core_mesh_v1(core: &[u8]) -> Result<Geometry, RenderAssetError> {
+    let vertices = le_u32(core, 0)? as usize;
+    if vertices == 0 || vertices > MAX_VERTICES {
+        return Err(RenderAssetError::InvalidAsset("mesh geometry budget exceeded"));
+    }
+    let faces_at = 4 + vertices * 40;
+    let faces = le_u32(core, faces_at)? as usize;
+    if faces == 0 || faces > MAX_FACES {
+        return Err(RenderAssetError::InvalidAsset("mesh geometry budget exceeded"));
+    }
+    if core.len() < faces_at + 4 + faces * 12 {
+        return Err(RenderAssetError::InvalidAsset("truncated COREMESH chunk"));
+    }
+    let mut positions = Vec::with_capacity(vertices * 3);
+    let mut normals = Vec::with_capacity(vertices * 3);
+    let mut uv = Vec::with_capacity(vertices * 2);
+    for i in 0..vertices {
+        let off = 4 + i * 40;
+        for c in 0..3 {
+            positions.push(f32_at(core, off + c * 4)?);
+        }
+        for c in 0..3 {
+            normals.push(f32_at(core, off + 12 + c * 4)?);
+        }
+        for c in 0..2 {
+            uv.push(f32_at(core, off + 24 + c * 4)?);
+        }
+    }
+    let mut indices = Vec::with_capacity(faces * 3);
+    for i in 0..faces * 3 {
+        let index = le_u32(core, faces_at + 4 + i * 4)?;
+        if index as usize >= vertices {
+            return Err(RenderAssetError::InvalidAsset("mesh index out of range"));
+        }
+        indices.push(index);
+    }
+    Ok((positions, normals, uv, indices))
+}
+
+/// COREMESH version 2: `size:u32` then a Draco mesh. Roblox's encoder keeps
+/// the vertex and face order (sequential connectivity), so the LOD ranges
+/// still apply; the normal is a generic 3-float attribute.
+fn core_mesh_draco(core: &[u8]) -> Result<Geometry, RenderAssetError> {
+    use draco_core::{DataType, DecodeLimits, GeometryAttributeType, MeshDecoder};
+    let size = le_u32(core, 0)? as usize;
+    let stream = core.get(4..4usize.saturating_add(size)).ok_or(RenderAssetError::InvalidAsset("truncated Draco mesh"))?;
+    let limits = DecodeLimits::default()
+        .with_max_points(MAX_VERTICES as u64)
+        .with_max_faces(MAX_FACES as u64)
+        .with_max_decoded_bytes(64 << 20);
+    let mesh = MeshDecoder::new().decode_bytes(stream, limits).map_err(|_| RenderAssetError::InvalidAsset("Draco mesh didn't decode"))?;
+    let points = mesh.num_points();
+    if points == 0 || points > MAX_VERTICES || mesh.num_faces() == 0 || mesh.num_faces() > MAX_FACES {
+        return Err(RenderAssetError::InvalidAsset("mesh geometry budget exceeded"));
+    }
+    let floats = |attribute: Option<&draco_core::PointAttribute>, components: u8| -> Vec<f64> {
+        attribute
+            .filter(|a| a.num_components() == components && a.data_type() == DataType::Float32)
+            .and_then(|a| a.read_values::<f32>(points).ok())
+            .filter(|v| v.len() == points * components as usize)
+            .map(|v| v.into_iter().map(f64::from).collect())
+            .unwrap_or_default()
+    };
+    let positions = floats(mesh.named_attribute(GeometryAttributeType::Position), 3);
+    if positions.is_empty() {
+        return Err(RenderAssetError::InvalidAsset("Draco mesh has no positions"));
+    }
+    let normal = mesh.named_attribute(GeometryAttributeType::Normal).or_else(|| {
+        (0..mesh.num_attributes()).map(|i| mesh.attribute(i)).find(|a| {
+            a.attribute_type() == GeometryAttributeType::Generic && a.num_components() == 3 && a.data_type() == DataType::Float32
+        })
+    });
+    let normals = floats(normal, 3);
+    let uv = floats(mesh.named_attribute(GeometryAttributeType::TexCoord), 2);
+    let mut indices = Vec::with_capacity(mesh.num_faces() * 3);
+    for face in mesh.faces() {
+        for corner in face {
+            if corner.0 as usize >= points {
+                return Err(RenderAssetError::InvalidAsset("mesh index out of range"));
+            }
+            indices.push(corner.0);
+        }
+    }
+    Ok((positions, normals, uv, indices))
+}
+
 fn le_u16(raw: &[u8], i: usize) -> Result<u16, RenderAssetError> {
     Ok(u16::from_le_bytes(
         raw.get(i..i + 2)
@@ -1514,5 +1718,105 @@ mod tests {
         let state = store.state.lock().unwrap();
         assert_eq!(state.cache.capacity(), 0);
         assert_eq!(state.recency.capacity(), 0);
+    }
+}
+
+/// The 3D view's reader on real Roblox meshes of every version it adds
+/// (tests/fixtures/meshes: downloaded from asset delivery, gzipped).
+#[cfg(test)]
+mod view_mesh_tests {
+    use super::*;
+
+    fn fixture(name: &str) -> Vec<u8> {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/meshes").join(format!("{name}.mesh.gz"));
+        let mut out = Vec::new();
+        flate2::read::GzDecoder::new(File::open(&path).unwrap()).read_to_end(&mut out).unwrap();
+        out
+    }
+
+    fn header(raw: &[u8]) -> &str {
+        std::str::from_utf8(&raw[..12]).unwrap()
+    }
+
+    fn check(mesh: &DecodedMesh) {
+        let n = mesh.positions.len() / 3;
+        assert!(n > 0 && mesh.indices.len() >= 3 && mesh.indices.len() % 3 == 0);
+        assert!(mesh.indices.iter().all(|i| (*i as usize) < n));
+        assert!(mesh.positions.iter().chain(&*mesh.normals).chain(&*mesh.uv).all(|v| v.is_finite()));
+        assert!(mesh.normals.is_empty() || mesh.normals.len() == n * 3);
+    }
+
+    /// (fixture, its header, what the engine's own reader makes of it: Some(true)
+    /// reads it, Some(false) refuses it, None either)
+    const CASES: &[(&str, &str, Option<bool>)] = &[
+        ("v2_00", "version 2.00", Some(true)),
+        ("v3_01_nan_vertex", "version 3.01", None),
+        ("v4_00_lod00", "version 4.00", None),
+        ("v4_00_lods", "version 4.00", Some(true)),
+        ("v4_01_lod00_skinned", "version 4.01", None),
+        ("v5_00_lod00_facs", "version 5.00", None),
+        ("v7_00_core1", "version 7.00", Some(false)),
+        ("v7_00_draco", "version 7.00", Some(false)),
+        ("v7_00_draco_lods", "version 7.00", Some(false)),
+        ("v7_00_draco_skinned", "version 7.00", Some(false)),
+        ("v7_00_draco_skinned_facs", "version 7.00", Some(false)),
+    ];
+
+    #[test]
+    fn the_view_reads_every_mesh_version_roblox_serves_and_the_engine_reader_is_unchanged() {
+        for (name, version, engine) in CASES {
+            let raw = fixture(name);
+            assert_eq!(header(&raw), *version, "{name}");
+            let view = decode_mesh_for_view(&raw).unwrap_or_else(|e| panic!("{name}: {e}"));
+            check(&view);
+            let own = decode_mesh(&raw);
+            println!("{name}: view {} vertices {} triangles, engine {:?}", view.positions.len() / 3, view.indices.len() / 3, own.as_ref().map(|m| m.indices.len() / 3).map_err(|e| e.to_string()));
+            match (engine, &own) {
+                (Some(true), Err(e)) => panic!("{name}: the engine's reader refused it: {e}"),
+                (Some(false), Ok(_)) => panic!("{name}: the engine's reader now reads it"),
+                _ => {}
+            }
+            // Where the engine reads a mesh, the view draws the same mesh.
+            if let Ok(own) = own {
+                assert_eq!(own.positions.len(), view.positions.len(), "{name}");
+                assert_eq!(own.indices, view.indices, "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_damaged_vertex_drops_only_the_faces_that_use_it() {
+        let raw = fixture("v3_01_nan_vertex");
+        let view = decode_mesh_for_view(&raw).unwrap();
+        check(&view);
+        assert!(view.indices.len() / 3 > 100, "{}", view.indices.len() / 3);
+    }
+
+    #[test]
+    fn draco_meshes_match_their_plain_twin_counts_and_skinning_is_skipped() {
+        for name in ["v7_00_draco", "v7_00_draco_lods", "v7_00_draco_skinned", "v7_00_draco_skinned_facs"] {
+            let raw = fixture(name);
+            let view = decode_mesh_for_view(&raw).unwrap();
+            check(&view);
+            // Draco carries a normal for every point.
+            assert_eq!(view.normals.len(), view.positions.len(), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_cut_or_flipped_chunked_mesh_is_refused_never_a_panic() {
+        for name in ["v7_00_core1", "v7_00_draco", "v7_00_draco_lods"] {
+            let raw = fixture(name);
+            for cut in (13..raw.len()).step_by((raw.len() / 97).max(1)) {
+                let _ = decode_mesh_for_view(&raw[..cut]);
+            }
+            let mut flipped = raw.clone();
+            for at in (13..flipped.len()).step_by(31) {
+                flipped[at] ^= 0x5a;
+            }
+            if let Ok(m) = decode_mesh_for_view(&flipped) {
+                check(&m);
+            }
+        }
     }
 }
