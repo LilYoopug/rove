@@ -1428,6 +1428,7 @@ impl Vm {
         );
         response["host_stage_timings"] = json!(self.stage_timings);
         response["frame_stage_timings"] = super::frame_phases::timings(&self.lua);
+        response["gui_layout_watched"] = super::gui::layout_events::diagnostics(&self.lua, &self.world);
         response["actor_stage_timings"] = super::actors::diagnostics(&self.lua).map_err(|e|e.to_string())?;
         }
         let fields = response.as_object_mut().unwrap();

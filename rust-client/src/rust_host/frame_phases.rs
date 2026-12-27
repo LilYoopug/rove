@@ -186,6 +186,18 @@ fn observe(lua: &Lua, name: &'static str, started: Instant) {
         .or_default()
         .observe(started);
 }
+/// `observe` for a stage whose time was measured inside another.
+pub(in crate::rust_host) fn observe_spent(lua: &Lua, name: &'static str, spent: Duration) {
+    if lua.app_data_ref::<Timings>().is_none() {
+        lua.set_app_data(Timings::default());
+    }
+    lua.app_data_mut::<Timings>()
+        .unwrap()
+        .0
+        .entry(name)
+        .or_default()
+        .observe_spent(spent);
+}
 pub(crate) fn timings(lua: &Lua) -> serde_json::Value {
     lua.app_data_ref::<Timings>()
         .map_or(serde_json::Value::Null, |v| serde_json::json!(v.0))
@@ -348,7 +360,6 @@ pub(crate) fn step(
     super::visual_effects::tick(ctx, elapsed);
     super::styling::tick(ctx, elapsed);
     super::gui::momentum::tick(lua, ctx, elapsed)?;
-    super::gui::layout_memory::pass(ctx, true);
     super::gui::kept_layout_frame(ctx);
     let credit = enforced_interval(lua).map_or(0.0, |min_dt| {
         (admission.credit - min_dt).clamp(-cap_tolerance(min_dt), min_dt)
@@ -536,12 +547,29 @@ pub(crate) fn step(
     // Headless render work is dispatch of the render signals and bindings;
     // the scripts they run are charged to the scheduler.
     let render = std::cell::Cell::new(0.0);
+    // The engine lays its GUI out after the RenderStepped and PreRender
+    // handlers. In an Immediate place they have run by then (a size they
+    // write is laid out this frame) and what the layout fires runs inside
+    // it; in a Deferred place what it fires queues behind them, and what
+    // they write waits for the next frame's layout (see `layout_events`).
+    let immediate_layout = super::immediate_signals::signal_behavior(ctx).immediate();
     let render_step = scheduler::step_phase(lua, scheduler, tail.saturating_sub(spent), || {
         let started = Instant::now();
         fire(&["PreRender", "RenderStepped"])?;
         let bound = scheduler::frame_callback_batch(scheduler, || super::render_steps::replay(lua, elapsed))?;
         note_pre_physics(&bound);
         render.set(started.elapsed().as_secs_f64());
+        if immediate_layout && super::gui::layout_events::watching(lua, ctx) {
+            // After the handlers this step resumes, before anything they
+            // defer: a thread a RenderStepped handler defers writes after
+            // the layout (real client, probe abs2 M01).
+            let layout = scheduler::frame_callback_batch(scheduler, || super::gui::layout_events::queue_frame(lua, ctx))?;
+            callbacks.borrow_mut().extend(layout);
+        } else {
+            let started = Instant::now();
+            super::gui::layout_events::frame(lua, ctx)?;
+            observe_spent(lua, "gui_layout", started.elapsed());
+        }
         Ok(())
     })?;
     spent += render_step.execution_time;

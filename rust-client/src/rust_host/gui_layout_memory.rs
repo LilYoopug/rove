@@ -207,6 +207,24 @@ impl State {
         }
     }
 
+    /// The world's order was renumbered from the epoch `from` to `to`
+    /// (instances it forgot left it, or the services swapped slots): how far
+    /// the engine had laid out still names the same instances, `through` of
+    /// the old order being `shift(through)` of the new. Without it every
+    /// instance made before the next layout read as laid out already: a
+    /// ScreenGui made after a `GetService` that added a service fired none
+    /// of its first layout's values.
+    pub(in crate::rust_host) fn renumbered(&mut self, from: u64, to: u64, shift: impl Fn(usize) -> usize) {
+        let moved = |mark: Option<(u64, usize)>| match mark {
+            Some((epoch, through)) if epoch == from => Some((to, shift(through))),
+            other => other,
+        };
+        self.laid_out.set(moved(self.laid_out.get()));
+        for mark in self.shown.values_mut() {
+            *mark = moved(*mark);
+        }
+    }
+
     fn show(&mut self, id: Arc<str>) {
         if self.shown.len() >= MAX_ENTRIES {
             self.shown.clear();
@@ -761,6 +779,13 @@ fn made_since(world: &world::World, through: Option<(u64, usize)>, id: &str) -> 
 /// The engine has not laid `id` out yet: it was made since the last layout.
 fn fresh(world: &world::World, id: &str) -> bool {
     made_since(world, world.gui_memory.laid_out.get(), id)
+}
+
+/// No layout has had `id` where it is: it was made, or given a GUI parent,
+/// since the engine last laid out (a frame went by, or a script read a
+/// layout value).
+pub(in crate::rust_host) fn new_since_layout(world: &world::World, id: &str) -> bool {
+    fresh(world, id) || world.gui_memory.gained.borrow().contains(id)
 }
 
 /// Before `Position` or `AnchorPoint` of `id` is written: an object

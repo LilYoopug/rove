@@ -943,11 +943,25 @@ impl World {
                 pinned.remove(*id);
             }
         }
-        self.node_order.retain(|id| !gone.contains(id.as_ref()));
+        // Where in the order the forgotten ones were, for what counts
+        // positions in it (see `gui_memory.renumbered`).
+        let mut removed = Vec::new();
+        let mut at = 0;
+        self.node_order.retain(|id| {
+            let keep = !gone.contains(id.as_ref());
+            if !keep {
+                removed.push(at);
+            }
+            at += 1;
+            keep
+        });
         if self.node_order.capacity() >= 1024 && self.node_order.len() * 4 < self.node_order.capacity() {
             self.node_order.shrink_to(self.node_order.len() * 2);
         }
+        let from = self.order_epoch;
         self.order_epoch = self.order_epoch.wrapping_add(1);
+        self.gui_memory
+            .renumbered(from, self.order_epoch, |through| through - removed.partition_point(|&at| at < through));
         gone.len()
     }
     pub(super) fn forget_unreferenced_paths(&mut self, ids: &[String]) {
@@ -1001,7 +1015,11 @@ impl World {
         for (&slot, (_, id)) in slots.iter().zip(ranked) {
             self.node_order[slot] = id;
         }
+        let from = self.order_epoch;
         self.order_epoch = self.order_epoch.wrapping_add(1);
+        // The services swapped slots: as many instances as before are ahead
+        // of any point in the order.
+        self.gui_memory.renumbered(from, self.order_epoch, |through| through);
         self.nodes.order_permuted();
         true
     }
@@ -8883,6 +8901,10 @@ fn set_property_value_watched(
             // The old asset unloads (and a held one loads) before SoundId signals.
             super::playback::sound_loading::asset_written(lua, ctx, id, &value)?;
         }
+        if key == "Text" && class.as_deref() == Some("TextBox") {
+            // Its TextBounds is measured at once, and signals first.
+            super::gui::layout_events::text_box_text_written(lua, ctx, id)?;
+        }
         emit_property_changed(lua, ctx, id, key)?;
         derived_changed(lua, false)?;
         if class.as_deref() == Some("ControllerPartSensor")
@@ -9190,6 +9212,7 @@ pub(crate) fn watch_property_signal(
     super::playback::watch_sound_load(lua, ctx, id, key)?;
     super::custom_events::watch(lua, key);
     super::joint_graph::watch_signal(lua, ctx, id, key)?;
+    super::gui::layout_events::watch(lua, ctx, id, key);
     super::geometry::mass_events::watch_signal(lua, ctx, id, key)
 }
 

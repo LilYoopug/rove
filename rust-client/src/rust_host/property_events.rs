@@ -566,8 +566,12 @@ impl Snapshot {
                         && !fields.is_some_and(|f| f.contains_key(source) || f.contains_key(&key))
                     { continue; }
                 }
-                // Dedicated hierarchy, lifecycle, wiring and mass observers own these.
-                if matches!(key.as_str(), "Parent" | "ClassName" | "Mass" | "ReplicationPV")
+                // Dedicated hierarchy, lifecycle, wiring, mass and GUI layout
+                // observers own these.
+                if matches!(key.as_str(), "Parent" | "ClassName" | "Mass" | "ReplicationPV"
+                        | "AbsoluteSize" | "AbsolutePosition" | "AbsoluteRotation" | "TextBounds"
+                        | "TextFits" | "AbsoluteContentSize" | "AbsoluteCellSize" | "AbsoluteCellCount"
+                        | "AbsoluteCanvasSize" | "AbsoluteWindowSize")
                     || matches!((class,key.as_str()), ("Wire","Connected") | ("Player","Character")
                         | ("Camera", "ViewportSize" | "FieldOfView" | "DiagonalFieldOfView" | "MaxAxisFieldOfView")
                         | ("Players","LocalPlayer") | ("Workspace","CurrentCamera"))

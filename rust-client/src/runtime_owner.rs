@@ -498,6 +498,7 @@ impl Runtime {
                     | "root_pending_tasks" | "actor_pending_tasks" | "runtime_stage_timings_ms"
                     | "host_stage_timings" | "frame_stage_timings" | "actor_stage_timings"
                     | "far_nodes_pruned" | "wrappers_compacted" | "script_cpu_ms" | "lua_hot_lines"
+                    | "gui_layout_watched"
                 ) {
                     continue;
                 }
