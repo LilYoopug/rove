@@ -869,10 +869,12 @@ impl SceneView {
         ((ndc.x * 0.5 + 0.5) * w, (0.5 - ndc.y * 0.5) * h, ndc.x.abs() <= 1.0 && ndc.y.abs() <= 1.0)
     }
 
-    /// The stream's own view of the client's camera at the draw time: position, rotation, fov.
+    /// The client's camera as the Game camera draws it at the draw time: position, rotation,
+    /// fov. While the view predicts the driven character the camera goes with the prediction (as
+    /// the client's camera follows its character), so a page comparing its own camera with this
+    /// one compares them about the same character.
     pub fn stream_camera(&self) -> Option<(Vec3, Quat, f32)> {
-        let pose = self.interp.camera(self.draw_time).or(self.scene.camera.map(|c| c.0))?;
-        Some((Vec3::from(pose.position), quat(pose.rotation), self.scene.camera.map_or(70.0, |c| c.1)))
+        self.subject().game
     }
 
     /// The client's newest camera pose (not delayed): what the game turns its movement by.
