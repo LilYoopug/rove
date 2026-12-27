@@ -3556,6 +3556,7 @@ name = "rove-client-core"
 version = "0.1.0"
 dependencies = [
  "blake2",
+ "foldhash",
  "getrandom 0.3.4",
  "hashbrown 0.16.1",
  "libc",

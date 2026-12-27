@@ -33,28 +33,65 @@ const MAX_NODES: usize = 400_000;
 #[derive(Clone, Default)]
 struct NodeMap {
     entries: hashbrown::HashTable<(Arc<NodeRecord>, usize)>,
-    hashes: std::collections::hash_map::RandomState,
+}
+
+/// One seeded foldhash per process for instance ids. `WorldData` picks the shard from
+/// middle bits of this hash and the shard's table probes with its low and top bits, so a
+/// lookup hashes the id once (it used to run SipHash twice: once for the shard, once in
+/// the shard's table). Like std's `RandomState`, the seed is random per process, so no
+/// iteration order anyone could see changes; every ordered walk goes by receipt position.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct IdHash;
+
+impl IdHash {
+    #[inline]
+    fn state() -> &'static foldhash::fast::SeedableRandomState {
+        static STATE: OnceLock<foldhash::fast::SeedableRandomState> = OnceLock::new();
+        STATE.get_or_init(foldhash::fast::SeedableRandomState::random)
+    }
+    #[inline]
+    pub(crate) fn of(id: &str) -> u64 {
+        std::hash::BuildHasher::hash_one(Self::state(), id)
+    }
+}
+
+impl std::hash::BuildHasher for IdHash {
+    type Hasher = foldhash::fast::FoldHasher<'static>;
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        Self::state().build_hasher()
+    }
 }
 
 impl NodeMap {
+    #[inline]
     fn hash(&self, id: &str) -> u64 {
-        std::hash::BuildHasher::hash_one(&self.hashes, id)
+        IdHash::of(id)
     }
     fn get(&self, id: &str) -> Option<&Arc<NodeRecord>> {
-        self.entries.find(self.hash(id), |(node, _)| node.id.as_ref() == id).map(|(node, _)| node)
+        self.get_hashed(self.hash(id), id)
+    }
+    #[inline]
+    fn get_hashed(&self, hash: u64, id: &str) -> Option<&Arc<NodeRecord>> {
+        self.entries.find(hash, |(node, _)| node.id.as_ref() == id).map(|(node, _)| node)
     }
     fn position(&self, id: &str) -> Option<usize> {
-        self.entries.find(self.hash(id), |(node, _)| node.id.as_ref() == id).map(|(_, position)| *position)
+        self.position_hashed(self.hash(id), id)
+    }
+    #[inline]
+    fn position_hashed(&self, hash: u64, id: &str) -> Option<usize> {
+        self.entries.find(hash, |(node, _)| node.id.as_ref() == id).map(|(_, position)| *position)
+    }
+    #[inline]
+    fn entry_hashed(&self, hash: u64, id: &str) -> Option<&(Arc<NodeRecord>, usize)> {
+        self.entries.find(hash, |(node, _)| node.id.as_ref() == id)
     }
     fn insert(&mut self, record: Arc<NodeRecord>, position: usize) {
         let hash = self.hash(&record.id);
         if let Some(entry) = self.entries.find_mut(hash, |(node, _)| node.id == record.id) {
             *entry = (record, position);
         } else {
-            let hashes = &self.hashes;
-            self.entries.insert_unique(hash, (record, position), |(node, _)| {
-                std::hash::BuildHasher::hash_one(hashes, node.id.as_ref())
-            });
+            self.entries.insert_unique(hash, (record, position), |(node, _)| IdHash::of(node.id.as_ref()));
         }
     }
     fn remove(&mut self, id: &str) -> Option<(Arc<NodeRecord>, usize)> {
@@ -77,10 +114,7 @@ impl NodeMap {
                 self.entries = hashbrown::HashTable::new();
             }
         } else if cap >= 16 && cap > len.saturating_mul(4) {
-            let hashes = &self.hashes;
-            self.entries.shrink_to(len.saturating_mul(2).max(4), |(node, _)| {
-                std::hash::BuildHasher::hash_one(hashes, node.id.as_ref())
-            });
+            self.entries.shrink_to(len.saturating_mul(2).max(4), |(node, _)| IdHash::of(node.id.as_ref()));
         }
     }
     fn values(&self) -> impl Iterator<Item = &Arc<NodeRecord>> {
@@ -1017,7 +1051,7 @@ struct WorldData {
     children: Vec<Arc<ChildShard>>,
 }
 
-type ChildShard = HashMap<Arc<str>, Arc<Vec<Arc<str>>>>;
+type ChildShard = HashMap<Arc<str>, Arc<Vec<Arc<str>>>, IdHash>;
 /// Child lists up to this length grow exactly (see `link_child`).
 const SMALL_CHILD_LIST: usize = 8;
 
@@ -1031,7 +1065,7 @@ impl WorldData {
             order: Arc::new(ReceiptOrder::default()),
             events: Arc::new(Vec::new()),
             node_count: 0,
-            children: (0..SHARD_COUNT).map(|_| Arc::new(ChildShard::new())).collect(),
+            children: (0..SHARD_COUNT).map(|_| Arc::new(ChildShard::default())).collect(),
         }
     }
 
@@ -1083,14 +1117,29 @@ impl WorldData {
         }
     }
 
-    fn shard_index(id: &str) -> usize {
-        let mut hasher = DefaultHasher::new();
-        id.hash(&mut hasher);
-        (hasher.finish() as usize) & (SHARD_COUNT - 1)
+    /// The shard of an id hash: bits 32.. (the shard's own table probes with the low bits
+    /// and tags with the top 7, so these stay independent of both).
+    #[inline]
+    fn shard_of(hash: u64) -> usize {
+        ((hash >> 32) as usize) & (SHARD_COUNT - 1)
     }
 
+    #[inline]
+    fn shard_index(id: &str) -> usize {
+        Self::shard_of(IdHash::of(id))
+    }
+
+    #[inline]
     fn get(&self, id: &str) -> Option<&Arc<NodeRecord>> {
-        self.shards[Self::shard_index(id)].get(id)
+        let hash = IdHash::of(id);
+        self.shards[Self::shard_of(hash)].get_hashed(hash, id)
+    }
+
+    /// The record and its receipt position, from one hash of the id.
+    #[inline]
+    fn get_with_position(&self, id: &str) -> Option<(&Arc<NodeRecord>, usize)> {
+        let hash = IdHash::of(id);
+        self.shards[Self::shard_of(hash)].entry_hashed(hash, id).map(|(node, position)| (node, *position))
     }
 
     fn insert(&mut self, node: NodeRecord) {
@@ -2031,8 +2080,8 @@ impl WorldStore {
     pub fn view(&self) -> WorldView {
         WorldView {
             base: self.data.clone(),
-            overlay: HashMap::new(),
-            removed: HashSet::new(),
+            overlay: HashMap::default(),
+            removed: HashSet::default(),
             new_order: Vec::new(),
             sequence: self.data.sequence,
         }
@@ -2585,8 +2634,8 @@ fn apply_set_to_record<'a>(
 #[derive(Clone)]
 pub struct WorldView {
     base: Arc<WorldData>,
-    overlay: HashMap<Arc<str>, Arc<NodeRecord>>,
-    removed: HashSet<Arc<str>>,
+    overlay: HashMap<Arc<str>, Arc<NodeRecord>, IdHash>,
+    removed: HashSet<Arc<str>, IdHash>,
     new_order: Vec<Arc<str>>,
     sequence: u64,
 }
@@ -2663,13 +2712,22 @@ impl WorldView {
             .child_ids(parent)
             .iter()
             .filter_map(|id| {
-                let shard = &self.base.shards[WorldData::shard_index(id)];
-                let position = shard.position(id)?;
-                shard.get(id).map(|record| (position, ReadOnlyNode(Arc::clone(record))))
+                let (record, position) = self.base.get_with_position(id)?;
+                Some((position, ReadOnlyNode(Arc::clone(record))))
             })
             .collect();
         children.sort_unstable_by_key(|(position, _)| *position);
         children.into_iter().map(|(_, node)| node).collect()
+    }
+    /// Whether any record names `parent` as its parent (whether or not `parent` exists),
+    /// from the maintained child index. A view with local edits answers true: it would
+    /// need a scan to know, and callers use this to skip work only when nothing can hang
+    /// below an id.
+    pub fn may_have_children(&self, parent: &str) -> bool {
+        if !(self.overlay.is_empty() && self.removed.is_empty() && self.new_order.is_empty()) {
+            return true;
+        }
+        !self.base.child_ids(parent).is_empty()
     }
     /// Return direct children in canonical world order, including view overlays.
     pub fn children_of(&self, parent: &str) -> Vec<ReadOnlyNode> {
@@ -3026,6 +3084,12 @@ impl ReadOnlyNode {
         self.0.property(key)
     }
 
+    /// The identity of the separately stored large value `property(key)` would
+    /// decode, if it is one. Equal ids mean equal values.
+    pub fn large_property_id(&self, key: &str) -> Option<crate::LargeValueId> {
+        self.0.properties.large_value_id(key)
+    }
+
     /// Probe a short marker without expanding separately stored large payloads.
     /// Returns None for a missing property or a skipped large value.
     pub fn small_property(&self, key: &str) -> Option<Value> {
@@ -3342,6 +3406,63 @@ mod tests {
         assert!(Arc::ptr_eq(other.name.as_ref().unwrap(), &other.class_name));
     }
     use super::*;
+
+    /// A large value keeps one id across records that only changed another property, and
+    /// two parts with the same bytes share it; different bytes, or a small value, do not.
+    #[test]
+    fn large_property_id_follows_the_stored_value() {
+        use serde_json::json;
+        let blob = |b: &str| json!({"$bytes_hex": b.repeat(400)});
+        let mut store = WorldStore::from_snapshot(&json!({"version":1,"sequence":1,"nodes":[
+            {"id":"a","class_name":"MeshPart","properties":{"PhysicalConfigData":blob("ab"),"Anchored":true}},
+            {"id":"b","class_name":"MeshPart","properties":{"PhysicalConfigData":blob("ab")}},
+            {"id":"c","class_name":"MeshPart","properties":{"PhysicalConfigData":blob("cd")}},
+            {"id":"d","class_name":"MeshPart","properties":{"PhysicalConfigData":{"$bytes_hex":"00"}}}
+        ]})).unwrap();
+        let id = |store: &WorldStore, node: &str| store.view().read_only_node(node).unwrap()
+            .large_property_id("PhysicalConfigData");
+        let a = id(&store, "a").unwrap();
+        assert!(a.same(&id(&store, "b").unwrap()));
+        assert!(!a.same(&id(&store, "c").unwrap()));
+        assert!(id(&store, "d").is_none());
+        let before = store.view().read_only_node("a").unwrap();
+        store.apply_delta(&json!({"version":1,"delta":true,"sequence":2,"actions":[
+            {"kind":"set","sequence":2,"id":"a","fields":{"Anchored":false}}]})).unwrap();
+        let after = store.view().read_only_node("a").unwrap();
+        assert!(!after.same_record(&before));
+        assert!(a.same(&after.large_property_id("PhysicalConfigData").unwrap()));
+        assert_eq!(after.property("PhysicalConfigData"), Some(blob("ab")));
+        store.apply_delta(&json!({"version":1,"delta":true,"sequence":3,"actions":[
+            {"kind":"set","sequence":3,"id":"a","fields":{"PhysicalConfigData":blob("ef")}}]})).unwrap();
+        assert!(!a.same(&id(&store, "a").unwrap()));
+        assert!(a.live(), "b still holds the old bytes");
+    }
+
+    /// One hash picks the shard and probes it: every id is found where it was put, through
+    /// creates, replacements and removals, and `may_have_children` follows the child index.
+    #[test]
+    fn single_hash_lookups_find_every_record() {
+        use serde_json::json;
+        let mut nodes = vec![json!({"id":"root","class_name":"Folder","properties":{}})];
+        for i in 0..3000 {
+            nodes.push(json!({"id":format!("n{i}"),"class_name":"Part","parent":"root","properties":{}}));
+        }
+        let mut store = WorldStore::from_snapshot(&json!({"version":1,"sequence":1,"nodes":nodes})).unwrap();
+        let actions: Vec<_> = (0..1000).map(|i| json!({"kind":"remove","sequence":2 + i,"id":format!("n{}", i * 3)})).collect();
+        store.apply_delta(&json!({"version":1,"delta":true,"sequence":1001,"actions":actions})).unwrap();
+        let view = store.view();
+        for i in 0..3000 {
+            assert_eq!(view.contains(&format!("n{i}")), i % 3 != 0, "n{i}");
+        }
+        assert!(view.may_have_children("root"));
+        assert!(!view.may_have_children("n1"));
+        assert_eq!(view.child_nodes("root").len(), 2000);
+        let mut order = Vec::new();
+        view.for_each_node(|n| order.push(n.id().to_owned()));
+        let expected: Vec<String> = std::iter::once("root".to_owned())
+            .chain((0..3000).filter(|i| i % 3 != 0).map(|i| format!("n{i}"))).collect();
+        assert_eq!(order, expected);
+    }
 
     /// The child index lists exactly what a scan of the records finds, after creates (new and
     /// repeated ids, missing and absent parents), reparents and subtree removals, and an

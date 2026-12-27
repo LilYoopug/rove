@@ -10,7 +10,7 @@ pub mod instance_state;
 pub mod lightweight;
 pub mod memory;
 mod packed_properties;
-pub use packed_properties::PackedValues;
+pub use packed_properties::{LargeValueId, PackedValues};
 pub mod property_storage;
 pub mod physics;
 pub mod property_acknowledgments;

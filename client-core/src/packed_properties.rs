@@ -3359,6 +3359,30 @@ enum ValueStorage {
     SharedHex(Arc<SharedPayload>),
 }
 
+/// Names one immutable large property value (a mesh's PhysicalConfigData, a
+/// script's source). Records that share the value (a part that only moved,
+/// or parts with the same mesh, interned by content) share the id, so a
+/// consumer can keep what it derived from the value's bytes and skip decoding
+/// them again. Holding the id keeps the value's allocation (not its bytes),
+/// so its address cannot come to name another value while the id lives.
+#[derive(Clone, Debug)]
+pub struct LargeValueId(std::sync::Weak<PackedValue>);
+
+impl LargeValueId {
+    /// The same stored value: then `get` returns equal JSON for both.
+    pub fn same(&self, other: &LargeValueId) -> bool {
+        std::sync::Weak::ptr_eq(&self.0, &other.0)
+    }
+    /// A key for hash maps; equal ids have equal addresses.
+    pub fn address(&self) -> usize {
+        self.0.as_ptr() as *const u8 as usize
+    }
+    /// Whether some record still holds the value.
+    pub fn live(&self) -> bool {
+        self.0.strong_count() > 0
+    }
+}
+
 #[derive(Clone, Debug)]
 struct PackedValue {
     storage: ValueStorage,
@@ -4523,6 +4547,17 @@ impl PackedProperties {
             full_path.extend_from_slice(rest);
             select_packed_path(small_pv, &full_path)
         }
+    }
+
+    /// The identity of a separately stored large value, when `get(key)` would
+    /// decode one (see `LargeValueId`).
+    pub(crate) fn large_value_id(&self, key: &str) -> Option<LargeValueId> {
+        if self.typed_slice(key).is_some() {
+            return None;
+        }
+        let ov = self.overflow.as_ref()?;
+        let (_, value) = ov.large.iter().find(|(name, _)| name.as_ref() == key)?;
+        Some(LargeValueId(Arc::downgrade(value)))
     }
 
     pub fn for_each_shared_payload(&self, mut visit: impl FnMut(&Arc<SharedPayload>)) {
