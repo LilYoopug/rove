@@ -278,13 +278,22 @@ fn dwg_immediate_place() {
 }
 
 /// Steps `frames` frames as fast as they come (what the memory test does
-/// needs no clock).
+/// needs no clock), and more until one begins with nothing left to run, so a
+/// frame runs after the last Destroy: on a loaded machine a frame's budget
+/// gets less done, and a Debris item destroyed in the last frame was still
+/// held at the count, with the threads left waiting on it, until the frame
+/// after.
 fn run_frames(lua: &Lua, world: &Rc<RefCell<World>>, sched: &Rc<RefCell<scheduler::Scheduler>>, frames: usize) {
     let started = Instant::now();
-    for _ in 0..frames {
+    for stepped in 1.. {
+        let queued = scheduler::snapshot(sched);
+        let idle = queued.ready + queued.running == 0;
         super::services::tick(lua, world).unwrap();
         let report = frame_phases::step(lua, world, sched, started, 1. / 60., Duration::from_millis(200)).unwrap();
         assert!(report.errors.is_empty(), "{:?}", report.errors);
+        if (stepped >= frames && idle) || stepped >= frames + 600 {
+            break;
+        }
     }
 }
 
