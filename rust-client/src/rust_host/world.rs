@@ -583,6 +583,19 @@ pub struct World {
     /// `apply_delta_with_lua` hands them to `removal_view` for that action's
     /// handlers; any other caller's are dropped by the next receipt.
     pub(crate) received_removal_parents: Vec<(u64, String, String, bool)>,
+    /// Instances whose Destroy is running, outermost first (see
+    /// `destroy_tree`): their Parent is locked from the start, while they are
+    /// still parented, and a Destroy that runs into one leaves it to the one
+    /// already at it.
+    pub(crate) destroying: Vec<String>,
+    /// Roots of trees a replicated removal took out of the DataModel, which
+    /// stay whole and connected while a script can reach them (see the
+    /// `remove` action and `retire_unreachable_removals`). Actor forks share
+    /// root's: their instances are root's.
+    pub(crate) received_detached: Arc<std::collections::HashSet<String>>,
+    /// Instances of such trees destroyed because the server named them again
+    /// (`retire_reused_removal`), whose bindings go once their batch commits.
+    pub(crate) reused_removals: Vec<String>,
     /// Changes only when Actor runnable-source admission inputs change.
     pub(crate) actor_runnable_revision: u64,
     /// Root topology revision last merged into this Actor fork.
@@ -1076,6 +1089,9 @@ impl World {
             received_removal_topology: false,
             received_removal_runnable: false,
             received_removal_parents: Vec::new(),
+            destroying: Vec::new(),
+            received_detached: self.received_detached.clone(),
+            reused_removals: Vec::new(),
             variant_order: Default::default(),
             actor_sync_stamp: None,
             actor_sync: None,
@@ -1540,6 +1556,9 @@ impl World {
         }
         self.local_revision = self.local_revision.max(root.local_revision);
         self.next_local_id = self.next_local_id.max(root.next_local_id);
+        if !Arc::ptr_eq(&self.received_detached, &root.received_detached) {
+            self.received_detached = root.received_detached.clone();
+        }
     }
 
     pub fn from_snapshot(
@@ -1615,6 +1634,9 @@ impl World {
             received_removal_topology: false,
             received_removal_runnable: false,
             received_removal_parents: Vec::new(),
+            destroying: Vec::new(),
+            received_detached: Default::default(),
+            reused_removals: Vec::new(),
             variant_order: Default::default(),
             actor_sync_stamp: None,
             actor_sync: None,
@@ -2058,6 +2080,8 @@ impl World {
                 self.snapshot.get(key).is_none_or(|old| old != true && old != value)
             }));
         let before_catalog = self.script_catalog.clone();
+        let detached_before = self.received_detached.clone();
+        let reused_before = self.reused_removals.len();
         if let Some(root) = delta.as_object() {
             for key in root.keys() {
                 if !matches!(key.as_str(), "actions" | "sequence" | "version" | "delta" | "script_sources") {
@@ -2077,6 +2101,8 @@ impl World {
             }
             self.sequence = before_sequence;
             self.script_catalog = before_catalog;
+            self.received_detached = detached_before;
+            self.reused_removals.truncate(reused_before);
             self.node_order.truncate(before_order_len);
             self.order_epoch = self.order_epoch.wrapping_add(1);
             self.note_snapshot_write();
@@ -2341,6 +2367,13 @@ impl World {
                 );
             }
             last_action_sequence = action_sequence;
+            if kind == "create" && !self.received_detached.is_empty() {
+                if let Some(id) = a.get("node").and_then(|node| node.get("id")).and_then(Json::as_str) {
+                    if self.released(id) {
+                        self.retire_reused_removal(id, before_nodes)?;
+                    }
+                }
+            }
             match kind {
                 "create" => {
                     services_might_change = true;
@@ -3030,6 +3063,49 @@ impl World {
                         self,
                         selected.iter().map(String::as_str),
                     );
+                    // A replicated removal (DeleteInstance) takes the instance out of
+                    // the DataModel the way `Parent = nil` would (real 0.751 client,
+                    // probes dwq, dwl and dw CHAR, 27 Dec 2026): only the removed root
+                    // is unparented, its descendants stay under it, nothing is locked
+                    // or destroyed, and what is connected to them stays connected.
+                    // `retire_unreachable_removals` forgets such a tree once no
+                    // script can reach it. A DataModel teardown is still taken apart.
+                    if kind == "remove" && !removal_roots.iter().any(|id| self.nodes.class_name(id) == Some("DataModel")) {
+                        for id in &selected {
+                            if self.nodes.class_name(id).is_some_and(super::assembly_history::history_joint) {
+                                let shared = self.nodes.shared_id(id).unwrap_or_else(|| Arc::from(id.as_str()));
+                                self.assembly_history.confirm_removed(shared, action_sequence);
+                            }
+                        }
+                        let mut listed = Vec::new();
+                        if let Some(id) = a.get("id").and_then(Json::as_str) {
+                            listed.push(id.to_owned());
+                        } else {
+                            for id in a.get("ids").and_then(Json::as_array).into_iter().flatten().filter_map(Json::as_str) {
+                                if !listed.iter().any(|other| other == id) {
+                                    listed.push(id.to_owned());
+                                }
+                            }
+                        }
+                        for root in listed {
+                            if !self.nodes.is_live(&root) {
+                                continue;
+                            }
+                            remember_node(&self.nodes, before_nodes, &root);
+                            if let Some(parent) = self.nodes.parent(&root).flatten() {
+                                self.received_removal_parents.push((action_sequence, root.clone(), parent, true));
+                                // A received stub keeps its shared record.
+                                if !self.nodes.detach_stub_in_place(&root) {
+                                    if let Some(node) = self.nodes.get_mut(&root) {
+                                        node.parent = None;
+                                        node.local_overrides.insert("Parent".into(), Json::Null);
+                                    }
+                                }
+                            }
+                            Arc::make_mut(&mut self.received_detached).insert(root);
+                        }
+                        continue;
+                    }
                     for id in selected {
                         remember_node(&self.nodes, before_nodes, &id);
                         if let Some(parent) = self.nodes.parent(&id).flatten() {
@@ -3191,7 +3267,55 @@ impl World {
     // Streaming retains tombstones for outstanding handles. An update for
     // a removed ID must not mutate that record or depend on GC timing.
     fn received_update_target(&self, id: &str) -> bool {
-        if self.tolerate_unknown_sets { self.nodes.is_live(id) } else { self.nodes.contains_key(id) }
+        if self.tolerate_unknown_sets { self.nodes.is_live(id) && !self.released(id) } else { self.nodes.contains_key(id) }
+    }
+
+    /// Whether a replicated removal took `id` out of the DataModel (it is in
+    /// such a tree, which no script has put back). The real client released
+    /// the network id with the removal: what the server sends under it later
+    /// is for another instance (`retire_reused_removal`).
+    pub(crate) fn released(&self, id: &str) -> bool {
+        if self.received_detached.is_empty() || !self.nodes.is_live(id) {
+            return false;
+        }
+        let mut cursor = std::borrow::Cow::Borrowed(id);
+        for _ in 0..4096 {
+            match self.nodes.live_parent_str(&cursor) {
+                Some(parent) => cursor = parent,
+                None => return self.received_detached.contains(cursor.as_ref()),
+            }
+        }
+        false
+    }
+
+    /// The server creates `id` again after a replicated removal released it.
+    /// A real client makes a new instance, and the one scripts hold stays out
+    /// of the DataModel; Rove keeps instances by network id, so the held one
+    /// and what is under it are destroyed the way a removal used to destroy
+    /// them, before the new one takes the id. Their bindings go once the
+    /// batch commits (`reused_removals`).
+    fn retire_reused_removal(
+        &mut self,
+        id: &str,
+        before_nodes: &mut HashMap<String, world_nodes::SavedEntry>,
+    ) -> Result<(), String> {
+        let mut tree = vec![id.to_owned()];
+        tree.extend(indexed_subtree(self, id, 400_000).ok_or("destroy subtree limit exceeded")?);
+        for id in &tree {
+            remember_node(&self.nodes, before_nodes, id);
+            if !self.nodes.destroy_stub_in_place(id) {
+                if let Some(node) = self.nodes.get_mut(id) {
+                    node.destroyed = true;
+                    node.parent = None;
+                    node.local_overrides.insert("Parent".into(), Json::Null);
+                }
+            }
+        }
+        if self.received_detached.contains(id) {
+            Arc::make_mut(&mut self.received_detached).remove(id);
+        }
+        self.reused_removals.extend(tree);
+        Ok(())
     }
 
     pub(super) fn queued_properties(&self, id: &str) -> impl Iterator<Item = (&str, (u64, &Json))> {
@@ -3471,6 +3595,7 @@ pub fn apply_delta_with_lua(
     let wiring = super::audio_wiring::before_delta(lua, ctx, actions, starting_sequence);
     let mut custom = super::custom_events::Replay::prepare(lua, ctx, actions, starting_sequence);
     let mut destroyed_nodes = Vec::new();
+    let mut removed_count = 0;
     let collision = super::avatar_collision::prepare(lua,ctx,actions,starting_sequence);
     let mut adopted = Vec::new();
     // ClassName is immutable. A create that changes it replaces the object,
@@ -3495,7 +3620,7 @@ pub fn apply_delta_with_lua(
     let removed = std::mem::take(&mut ctx.borrow_mut().received_removal_parents);
     // Only Immediate delivery runs a removal's handlers inside the
     // unparenting; Deferred (and AncestryDeferred, kept fully deferred) runs
-    // them after Destroy has taken the subtree apart, as Rove does.
+    // them once the removal is done.
     if !removed.is_empty() && super::immediate_signals::signal_behavior(ctx).immediate() {
         for (sequence, id, parent, root) in removed {
             removal_parents.entry(sequence).or_default().push((id, parent, root));
@@ -3503,6 +3628,13 @@ pub fn apply_delta_with_lua(
     }
     for id in replaced {
         super::signals::detach_replaced(lua, ctx, id)?;
+    }
+    // Instances of removed trees the server named again are done with (see
+    // `World::retire_reused_removal`), before the new ones' events run.
+    let reused = std::mem::take(&mut ctx.borrow_mut().reused_removals);
+    for id in &reused {
+        cleanup_received_destruction(lua, ctx, id);
+        ctx.borrow_mut().nodes.compact_destroyed(id);
     }
     super::signals::reopen_created(lua, ctx, actions.iter().filter_map(|a| {
         if a["kind"] == "create" && a["sequence"].as_u64()? > starting_sequence {
@@ -3583,9 +3715,11 @@ pub fn apply_delta_with_lua(
         player_events.publish(lua, ctx, action_index)?;
         collection_events.publish(lua, ctx, action_index)?;
         attribute_events.publish(lua, ctx, action_index)?;
-        let destroyed = hierarchy_events.publish(lua, ctx, action_index)?;
+        let gone = hierarchy_events.publish(lua, ctx, action_index)?;
+        // A removed character's CharacterRemoving follows its unparenting.
+        player_events.publish_after(lua, ctx, action_index)?;
         if let Some(replay) = &mut custom {
-            replay.publish(lua, ctx, action, &destroyed)?;
+            replay.publish(lua, ctx, action, &gone.all())?;
         }
         property_events.publish(lua, ctx, action_index)?;
         health_events.publish(lua, ctx, action_index)?;
@@ -3593,10 +3727,14 @@ pub fn apply_delta_with_lua(
         if removal.is_some() {
             super::removal_view::finish(lua);
         }
-        for id in &destroyed {
+        for id in &gone.destroyed {
             cleanup_received_destruction(lua, ctx, id);
         }
-        destroyed_nodes.extend(destroyed);
+        for id in &gone.removed {
+            cleanup_received_removal(lua, ctx, id);
+        }
+        removed_count += gone.removed.len();
+        destroyed_nodes.extend(gone.destroyed);
     }
     publish_service_adoptions(lua, ctx, adopted)?;
     super::movement::received_joint_poses(
@@ -3609,7 +3747,7 @@ pub fn apply_delta_with_lua(
     super::seats::after_delta(lua, ctx, actions, starting_sequence, seats)?;
     super::audio_wiring::publish(lua, ctx, wiring)?;
     let result = refresh_derived_properties(lua);
-    super::gc_pacing::note_removed(lua, destroyed_nodes.len());
+    super::gc_pacing::note_removed(lua, destroyed_nodes.len() + removed_count);
     for id in &destroyed_nodes {
         ctx.borrow_mut().nodes.compact_destroyed(id);
     }
@@ -4655,12 +4793,16 @@ fn refresh_actor_fork_with_lua(
         player_events.publish(lua, actor_world, row_index)?;
         collection_events.publish(lua, actor_world, row_index)?;
         attribute_events.publish(lua, actor_world, row_index)?;
-        let destroyed = hierarchy_events.publish(lua, actor_world, row_index)?;
+        let gone = hierarchy_events.publish(lua, actor_world, row_index)?;
+        player_events.publish_after(lua, actor_world, row_index)?;
         if let Some(replay) = &mut custom {
-            replay.publish(lua, actor_world, row, &destroyed)?;
+            replay.publish(lua, actor_world, row, &gone.all())?;
         }
-        for id in destroyed {
+        for id in gone.destroyed {
             cleanup_received_destruction(lua, actor_world, &id);
+        }
+        for id in gone.removed {
+            cleanup_received_removal(lua, actor_world, &id);
         }
         property_events.publish(lua, actor_world, row_index)?;
         health_events.publish(lua, actor_world, row_index)?;
@@ -4675,8 +4817,12 @@ fn refresh_actor_fork_with_lua(
     } else {
         attribute_events.publish(lua, actor_world, row_count)?;
     }
-    for id in hierarchy_events.publish(lua, actor_world, journal.len())? {
+    let gone = hierarchy_events.publish(lua, actor_world, journal.len())?;
+    for id in gone.destroyed {
         cleanup_received_destruction(lua, actor_world, &id);
+    }
+    for id in gone.removed {
+        cleanup_received_removal(lua, actor_world, &id);
     }
     property_events.publish(lua, actor_world, journal.len())?;
     // Explicit removals already cleaned their listeners. Check the merged
@@ -5528,15 +5674,9 @@ fn begin_instance_wait(
     if timeout == Some(0.0) {
         return Ok((true, Value::Nil));
     }
-    // Roblox: WaitForChild on a destroyed instance with no timeOut suspends
-    // the caller for good (no child can arrive). With a timeOut it answers
-    // nil (checked, parented or not before Destroy).
-    if child_name.is_some() && timeout.is_none() && !world.borrow().nodes.is_live(id) {
-        if unsafe { mlua::ffi::lua_isyieldable(lua.state()) } == 0 {
-            return Err(mlua::Error::RuntimeError("thread is not yieldable".into()));
-        }
-        return Ok((false, Value::Nil));
-    }
+    // A destroyed instance is waited on like any other (real 0.751 client,
+    // probe dwn F01-F03): a child named so that a script parents into it
+    // later ends the wait, and a timeOut runs its whole course.
     let waiters = lua
         .app_data_ref::<InstanceHandleWaiters>()
         .ok_or_else(|| {
@@ -5725,28 +5865,25 @@ pub(super) fn resolve_instance_handle_waiters(lua: &Lua, ctx: &WorldRef) -> mlua
                 continue;
             }
             // A waiter the last scan found nothing for, under an id no header
-            // change touched since, still finds nothing and has a live parent.
+            // change touched since, still finds nothing. A destroyed parent
+            // ends no wait (see `begin_instance_wait`).
             let unchanged = waiter.checked
                 && changes.as_ref().is_some_and(|touched| !touched.contains(waiter.id.as_str()));
-            let (target, destroyed_parent) = if unchanged {
-                (None, false)
+            let target = if unchanged {
+                None
             } else {
                 #[cfg(test)]
                 WAITER_LOOKUPS.with(|count| count.set(count.get() + 1));
-                (
-                    wait_target(ctx, &waiter.id, waiter.child_name.as_deref()),
-                    waiter.child_name.is_some() && !ctx.borrow().nodes.is_live(&waiter.id),
-                )
+                wait_target(ctx, &waiter.id, waiter.child_name.as_deref())
             };
             // Every test that parks a wait checks the skip against a fresh
             // lookup (not counted in WAITER_LOOKUPS).
             #[cfg(test)]
             if unchanged {
                 let fresh = wait_target(ctx, &waiter.id, waiter.child_name.as_deref());
-                let gone = waiter.child_name.is_some() && !ctx.borrow().nodes.is_live(&waiter.id);
                 assert!(
-                    fresh.is_none() && !gone,
-                    "a skipped wait on {:?} for {:?} would resume ({fresh:?}, parent gone: {gone})",
+                    fresh.is_none(),
+                    "a skipped wait on {:?} for {:?} would resume ({fresh:?})",
                     waiter.id,
                     waiter.child_name
                 );
@@ -5757,7 +5894,6 @@ pub(super) fn resolve_instance_handle_waiters(lua: &Lua, ctx: &WorldRef) -> mlua
                 .is_some_and(|seconds| waited.as_secs_f64() >= seconds);
             if target.is_some()
                 || waiter.id.is_empty()
-                || destroyed_parent
                 || expired
                 || !super::scheduler::is_waiting(lua, &waiter.thread)
             {
@@ -8061,6 +8197,34 @@ pub(crate) fn emit_property_changed_direct(
     emit_property_changed_value(lua, ctx, id, key, None)
 }
 
+/// `emit_property_changed_direct(id, "Parent")` with `step` after each event
+/// it fires (Changed("Parent"), then the Parent signal; a ValueBase has the
+/// signal only), for an operation that runs handlers between its events.
+pub(super) fn emit_parent_changed_steps(lua: &Lua, ctx: &WorldRef, id: &str, step: &dyn Fn()) -> mlua::Result<()> {
+    super::movement::joint_pose_changed(lua, ctx, id, "Parent")?;
+    if super::movement::attachment_transform_property(ctx, id, "Parent")
+        || super::joint_graph::derived_property(ctx, id, "Parent")
+    {
+        return Ok(());
+    }
+    if !is_a(ctx, id, "ValueBase") {
+        if super::signals::none_keyed(lua, ctx, std::iter::once(id)) {
+            return Ok(());
+        }
+        if super::signals::has_receivers(lua, ctx, id, "Changed")? {
+            let mut args = MultiValue::new();
+            args.push_back(Value::String(lua.create_string("Parent")?));
+            super::signals::fire(lua, ctx, id, "Changed", args)?;
+            step();
+        }
+    }
+    if super::signals::has_receivers(lua, ctx, id, "property:Parent")? {
+        super::signals::fire(lua, ctx, id, "property:Parent", MultiValue::new())?;
+        step();
+    }
+    Ok(())
+}
+
 pub(crate) fn emit_property_changed_value(
     lua: &Lua,
     ctx: &WorldRef,
@@ -8185,8 +8349,104 @@ fn cleanup_received_destruction(lua: &Lua, ctx: &WorldRef, id: &str) {
     cleanup_destroyed_bindings(lua, ctx, id, replaced);
 }
 
+/// What the engine kept for an instance a replicated removal took out of the
+/// DataModel goes, as for a destroyed one, but the instance is not destroyed:
+/// what is connected to its signals stays connected (real 0.751 client, probe
+/// dwq: a removed model's Name waiter resumes on a local rename) and a Debris
+/// lifetime still runs out on it.
+fn cleanup_received_removal(lua: &Lua, ctx: &WorldRef, id: &str) {
+    cleanup_bindings(lua, ctx, id, false, true);
+}
+
 fn cleanup_destroyed_bindings(lua: &Lua, ctx: &WorldRef, id: &str, replaced: bool) {
-    ctx.borrow().debris.forget(id);
+    cleanup_bindings(lua, ctx, id, replaced, false);
+}
+
+/// Let go of the trees replicated removals took out of the DataModel that no
+/// script can reach any more, as a real client frees an instance once
+/// nothing references it: the root is still parentless and no Luau handle to
+/// it or anything under it is alive, here or in an Actor's VM. Each instance
+/// in such a tree is destroyed without events (nothing can observe it), with
+/// everything connected to it, so the next sweep forgets it like any
+/// destroyed instance. A thread left waiting on one of its signals goes with
+/// it (real 0.751 client: a waiter connected to a live instance is kept, and
+/// one that only the instance's own connections reach is collected with it).
+/// Returns how many instances it destroyed.
+pub(crate) fn retire_unreachable_removals(lua: &Lua, ctx: &WorldRef) -> usize {
+    if ctx.borrow().received_detached.is_empty() {
+        return 0;
+    }
+    let Ok(cache) = instance_cache_table(lua, ctx) else { return 0 };
+    let mut caches = vec![cache];
+    let _ = super::actors::for_each_actor(lua, |_, actor_lua, actor_world, _| {
+        if let Ok(cache) = instance_cache_table(actor_lua, actor_world) {
+            caches.push(cache);
+        }
+        Ok(())
+    });
+    let pinned: std::collections::HashSet<String> = super::gui::stale_page_ids(lua).into_iter().collect();
+    let roots: Vec<String> = ctx.borrow().received_detached.iter().cloned().collect();
+    let mut retired = 0;
+    for root in roots {
+        let tree = {
+            let world = ctx.borrow();
+            // Destroyed by a script since (the destroyed sweep has it), or put
+            // back in the DataModel: no longer a removal's.
+            if !world.nodes.is_live(&root) || world.nodes.parent(&root).flatten().is_some() {
+                None
+            } else {
+                let mut tree = vec![root.clone()];
+                tree.extend(indexed_subtree(&world, &root, 400_000).unwrap_or_default());
+                Some(tree)
+            }
+        };
+        let Some(tree) = tree else {
+            let mut world = ctx.borrow_mut();
+            Arc::make_mut(&mut world.received_detached).remove(&root);
+            // Put back by a script: what rays and touches index sees it again.
+            if world.nodes.is_live(&root) {
+                for id in indexed_subtree(&world, &root, 400_000).unwrap_or_default() {
+                    world.nodes.touch(&id);
+                }
+            }
+            continue;
+        };
+        let reachable = tree.iter().any(|id| {
+            pinned.contains(id)
+                || caches.iter().any(|cache| !cache.raw_get::<Value>(id.as_str()).is_ok_and(|handle| handle.is_nil()))
+        });
+        if reachable {
+            continue;
+        }
+        Arc::make_mut(&mut ctx.borrow_mut().received_detached).remove(&root);
+        for id in &tree {
+            cleanup_destroyed_bindings(lua, ctx, id, false);
+            let mut world = ctx.borrow_mut();
+            if !world.nodes.destroy_stub_in_place(id) {
+                if let Some(node) = world.nodes.get_mut(id) {
+                    node.destroyed = true;
+                    node.parent = None;
+                    node.local_overrides.insert("Parent".into(), Json::Null);
+                }
+            }
+            world.nodes.compact_destroyed(id);
+            world.release_instance_storage(id);
+        }
+        // What a received removal's commit releases for a destroyed instance.
+        let gone: std::collections::HashSet<String> = tree.iter().cloned().collect();
+        let mut world = ctx.borrow_mut();
+        world.scale_state.remove_destroyed(&gone);
+        world.curve_state.remove_destroyed(&gone);
+        drop(world);
+        retired += tree.len();
+    }
+    retired
+}
+
+fn cleanup_bindings(lua: &Lua, ctx: &WorldRef, id: &str, replaced: bool, removed: bool) {
+    if !removed {
+        ctx.borrow().debris.forget(id);
+    }
     super::engine_methods::forget(lua,id);
     if !replaced && ctx.borrow().nodes.class_name(id) == Some("Sound") {
         super::playback::sound_loading::forget(lua, ctx, id);
@@ -8220,6 +8480,9 @@ fn cleanup_destroyed_bindings(lua: &Lua, ctx: &WorldRef, id: &str, replaced: boo
     } else if ctx.borrow().nodes.class_name(id) == Some("InputAction") {
         ctx.borrow_mut().motion_actions.remove(id);
         ctx.borrow_mut().pointer_impulses.remove(id);
+    }
+    if removed {
+        return;
     }
     if replaced {
         let _ = super::signals::detach_replaced(lua, ctx, id);
@@ -11196,9 +11459,43 @@ pub fn destroy_instance(lua: &Lua, ctx: &WorldRef, root_id: &str) -> mlua::Resul
     destroy_with_journal(lua, ctx, root_id, true)
 }
 
+/// Destroy as a script's `Instance:Destroy()` does it (also ClearAllChildren
+/// and Debris): in an Immediate place, as the outermost API call, each event's
+/// handlers and waiting threads run right after that event, as on a real
+/// client (`immediate_signals::safe_point`). The engine's own destroys (a
+/// weld a tool replaces, a received removal) keep their events for later.
+pub(super) fn destroy_from_script(lua: &Lua, ctx: &WorldRef, root_id: &str) -> mlua::Result<()> {
+    let inline = super::immediate_signals::may_run_inline(lua, ctx);
+    destroy_tree(lua, ctx, root_id, true, inline)
+}
+
 pub(super) fn destroy_with_journal(lua: &Lua, ctx: &WorldRef, root_id: &str, journal: bool) -> mlua::Result<()> {
-    if !ctx.borrow().nodes.is_live(root_id) {
-        return Ok(());
+    destroy_tree(lua, ctx, root_id, journal, false)
+}
+
+/// Destroy `root_id` as a real 0.751 client does (probes dw and dwg, 26-27 Dec
+/// 2026). Each instance's Destroy, its children's nested in it: its Parent is
+/// locked; its Destroying fires (it is still parented, its children still
+/// under it); it is unparented as `Parent = nil` would do it
+/// (`hierarchy_events::unparent_destroyed`); the children it had when its
+/// Destroy began are destroyed, first child first, wherever a handler put
+/// them meanwhile; then everything connected to its signals is disconnected,
+/// what connected during this Destroy included, and the threads waiting on
+/// them are left waiting (`signals::cleanup_instance`). Until then its own
+/// connections get the events of its children's Destroys. `inline` runs the
+/// handlers at each event (see `destroy_from_script`).
+fn destroy_tree(lua: &Lua, ctx: &WorldRef, root_id: &str, journal: bool, inline: bool) -> mlua::Result<()> {
+    {
+        let world = ctx.borrow();
+        // One already being destroyed is left to that Destroy (a real client
+        // raises when it is still parented: see `locked_instance_error`).
+        if !world.nodes.contains_key(root_id) || world.destroying.iter().any(|id| id == root_id) {
+            return Ok(());
+        }
+        if !world.nodes.is_live(root_id) {
+            drop(world);
+            return destroy_again(lua, ctx, root_id, journal, inline);
+        }
     }
     let neck = journal.then(|| super::humanoid_health::neck_before(lua, ctx, root_id, true)).flatten();
     super::gui::note_page_destroying(lua, ctx, root_id);
@@ -11247,12 +11544,6 @@ pub(super) fn destroy_with_journal(lua: &Lua, ctx: &WorldRef, root_id: &str, jou
     } else {
         JsonMap::new()
     };
-    let mut hierarchy_events = super::hierarchy_events::prepare(
-        lua,
-        ctx,
-        &[json!({"kind":"destroy","id":root_id})],
-        None,
-    )?;
     super::avatar_collision::destroying(lua,ctx,&selected)?;
     super::collection_events::destroying(lua, ctx, root_id)?;
     if removes_model {
@@ -11269,18 +11560,7 @@ pub(super) fn destroy_with_journal(lua: &Lua, ctx: &WorldRef, root_id: &str, jou
         super::player_lifecycle::local_parent(lua, ctx, id, old_parent, None)?;
     }
     super::playback::sound_loading::destroying(lua, ctx, &selected)?;
-    hierarchy_events.publish(lua, ctx, 0)?;
-    // Only script containers own threads ("script:<id>"); a subtree without one has
-    // nothing to stop, and looking cost a pass over every live thread per Destroy.
-    let script_ids: Vec<String> = {
-        let world = ctx.borrow();
-        selected
-            .iter()
-            .filter(|id| matches!(world.nodes.class_name(id), Some("Script" | "LocalScript" | "ModuleScript")))
-            .cloned()
-            .collect()
-    };
-    super::lifecycle::destroy_script_instances(lua, &script_ids)?;
+    // What the joints and parts were before anything is taken apart.
     let mut splits = Vec::new();
     let mut sockets = std::collections::HashSet::new();
     let mut received_sockets = std::collections::HashSet::new();
@@ -11339,22 +11619,29 @@ pub(super) fn destroy_with_journal(lua: &Lua, ctx: &WorldRef, root_id: &str, jou
         w.assembly_history.release_socket_parts(released, sequence);
         super::joint_graph::note_topology_ids(&mut w, received_sockets.iter().map(String::as_str));
     }
-    // Preserve the old ancestry until every descendant's removal event has
-    // been queued; detaching the root first loses its ancestors for children.
-    for id in &selected {
-        cleanup_destroyed_bindings(lua, ctx, id, false);
-        ctx.borrow_mut().nodes.destroy_by_script(id);
-    }
+    let destroyed = destroy_walk(lua, ctx, root_id, &seen, journal, inline)?;
+    drop(seen);
+    // Only script containers own threads ("script:<id>"); a subtree without one has
+    // nothing to stop, and looking cost a pass over every live thread per Destroy.
+    let script_ids: Vec<String> = {
+        let world = ctx.borrow();
+        destroyed
+            .iter()
+            .filter(|id| matches!(world.nodes.class_name(id), Some("Script" | "LocalScript" | "ModuleScript")))
+            .cloned()
+            .collect()
+    };
+    super::lifecycle::destroy_script_instances(lua, &script_ids)?;
     if removes_model {
         super::player_lifecycle::local_named(lua, ctx)?;
     }
-    super::gc_pacing::note_removed(lua, selected.len());
+    super::gc_pacing::note_removed(lua, destroyed.len());
     super::seats::sync_changed(lua, ctx, seats)?;
     {
         // Only a subtree holding a script or an Actor changes which scripts run (games
         // that create and destroy parts every frame made every runnable cache rescan).
         let mut world = ctx.borrow_mut();
-        let runnable = selected.iter().any(|id| {
+        let runnable = destroyed.iter().any(|id| {
             world.nodes.class_name(id).is_none_or(|class| matches!(class, "LocalScript" | "Script" | "Actor"))
         });
         if runnable {
@@ -11368,17 +11655,19 @@ pub(super) fn destroy_with_journal(lua: &Lua, ctx: &WorldRef, root_id: &str, jou
         w.material_history
             .record(material_before, after, false, sequence);
     }
+    let gone: std::collections::HashSet<String> = destroyed.iter().cloned().collect();
     {
         let mut w = ctx.borrow_mut();
-        w.scale_state.remove_destroyed(&seen);
-        w.curve_state.remove_destroyed(&seen);
-        for id in &selected {
+        w.scale_state.remove_destroyed(&gone);
+        w.curve_state.remove_destroyed(&gone);
+        for id in &destroyed {
             w.release_instance_storage(id);
         }
     }
-    drop(seen);
-    if journal {
-        let mut mutation = json!({"kind":"destroy","ids":selected});
+    if journal && !destroyed.is_empty() {
+        let mut base_revisions = base_revisions;
+        base_revisions.retain(|id, _| gone.contains(id));
+        let mut mutation = json!({"kind":"destroy","ids":destroyed});
         if let Some(parent) = base_parent {
             mutation["_base_parent"] = json!(parent);
             mutation["_base_local_revisions"] = Json::Object(base_revisions);
@@ -11398,6 +11687,105 @@ pub(super) fn destroy_with_journal(lua: &Lua, ctx: &WorldRef, root_id: &str, jou
     live_collections::refresh(lua, ctx)?;
     super::audio_wiring::publish(lua, ctx, wiring)?;
     Ok(())
+}
+
+/// The events and taking apart of `root_id`'s Destroy (see `destroy_tree`),
+/// for the instances `planned` (what it held when the Destroy began, which
+/// `destroy_tree` prepared). Returns those it destroyed, in the order they
+/// were unparented. An instance a handler destroyed meanwhile, or one that
+/// came under a destroyed instance since the Destroy began, has a Destroy of
+/// its own.
+fn destroy_walk(
+    lua: &Lua,
+    ctx: &WorldRef,
+    root_id: &str,
+    planned: &std::collections::HashSet<String>,
+    journal: bool,
+    inline: bool,
+) -> mlua::Result<Vec<String>> {
+    enum Step {
+        Enter(String),
+        Exit(String),
+    }
+    let step = || {
+        if inline {
+            super::immediate_signals::safe_point(lua);
+        }
+    };
+    let mut destroyed = Vec::new();
+    // What this walk marked as being destroyed and has not finished.
+    let mut open: Vec<String> = Vec::new();
+    let mut stack = vec![Step::Enter(root_id.to_owned())];
+    let result = (|| -> mlua::Result<()> {
+        while let Some(next) = stack.pop() {
+            match next {
+                Step::Enter(id) => {
+                    let (exists, live, busy) = {
+                        let world = ctx.borrow();
+                        (
+                            world.nodes.contains_key(&id),
+                            world.nodes.is_live(&id),
+                            world.destroying.iter().any(|other| other == &id),
+                        )
+                    };
+                    if !exists || busy {
+                        continue;
+                    }
+                    if !live || !planned.contains(&id) {
+                        destroy_tree(lua, ctx, &id, journal, inline)?;
+                        continue;
+                    }
+                    // Its children as they are before anything of its Destroy runs:
+                    // one a Destroying handler adds stays (probe dwg R03), one it
+                    // moves away is destroyed where it is (R02).
+                    let kids = children(ctx, &id);
+                    ctx.borrow_mut().destroying.push(id.clone());
+                    open.push(id.clone());
+                    super::hierarchy_events::fire_destroying(lua, ctx, &id, &step)?;
+                    super::hierarchy_events::unparent_destroyed(lua, ctx, &id, &step)?;
+                    destroyed.push(id.clone());
+                    stack.push(Step::Exit(id));
+                    stack.extend(kids.into_iter().rev().map(Step::Enter));
+                }
+                Step::Exit(id) => {
+                    cleanup_destroyed_bindings(lua, ctx, &id, false);
+                    ctx.borrow_mut().destroying.retain(|other| other != &id);
+                    open.retain(|other| other != &id);
+                }
+            }
+        }
+        Ok(())
+    })();
+    if !open.is_empty() {
+        // An error cut the walk short: nothing it began stays marked.
+        ctx.borrow_mut().destroying.retain(|id| !open.contains(id));
+    }
+    result.map(|()| destroyed)
+}
+
+/// Destroy of an instance already destroyed (real 0.751 client, probe dw
+/// O07): its Parent is nil and locked already, so nothing is unparented; its
+/// Destroying fires again, for what connected since the first; what was
+/// parented to it since is destroyed; then what connected since is
+/// disconnected.
+fn destroy_again(lua: &Lua, ctx: &WorldRef, id: &str, journal: bool, inline: bool) -> mlua::Result<()> {
+    let kids = children(ctx, id);
+    ctx.borrow_mut().destroying.push(id.to_owned());
+    let result = (|| -> mlua::Result<()> {
+        let step = || {
+            if inline {
+                super::immediate_signals::safe_point(lua);
+            }
+        };
+        super::hierarchy_events::fire_destroying(lua, ctx, id, &step)?;
+        for kid in kids {
+            destroy_tree(lua, ctx, &kid, journal, inline)?;
+        }
+        Ok(())
+    })();
+    cleanup_destroyed_bindings(lua, ctx, id, false);
+    ctx.borrow_mut().destroying.retain(|other| other != id);
+    result
 }
 
 #[inline]
@@ -11954,13 +12342,24 @@ impl InstanceHandle {
         {
             return Err(mlua::Error::RuntimeError(message));
         }
-        set_property(
+        // An Immediate place runs DescendantRemoving's handlers before the
+        // parent changes, where a real client fires it.
+        let write = if super::immediate_signals::may_run_inline(lua, &ctx) {
+            super::hierarchy_events::before_parent_write(lua, &ctx, &self.id, parent_id.as_deref())?
+        } else {
+            None
+        };
+        let result = set_property(
             lua,
             &ctx,
             &self.id,
             "Parent",
             parent_id.map(|id| json!({"$ref":id})).unwrap_or(Json::Null),
-        )
+        );
+        if let Some(write) = write {
+            super::hierarchy_events::after_parent_write(write);
+        }
+        result
     }
 }
 impl UserData for InstanceHandle {
@@ -12908,19 +13307,42 @@ impl UserData for InstanceHandle {
             if let Some(message) = locked_instance_error(&ctx, &this.id, LockedAction::Destroy) {
                 return Err(mlua::Error::RuntimeError(message));
             }
-            destroy_instance(lua, &ctx, &this.id)
+            destroy_from_script(lua, &ctx, &this.id)
         }));
         methods.add_method("ClearAllChildren", |lua, this, ()| super::immediate_signals::api_call(lua, || {
             let ctx = this.ctx()?;
             require_serial(lua, &ctx, "ClearAllChildren")?;
             // Roblox (checked): last child first, stopping at the first one
             // that cannot be destroyed (workspace: "Cannot Destroy() Terrain"
-            // after the parts after Terrain are gone; game: a service).
-            for child in children(&ctx, &this.id).into_iter().rev() {
-                if let Some(message) = locked_instance_error(&ctx, &child, LockedAction::Destroy) {
+            // after the parts after Terrain are gone; game: a service), and
+            // once a Destroy leaves as many children as there were (a
+            // ChildRemoved handler parented one in: probe dwg R05, the clear
+            // stops with both the new child and the next one in place).
+            // The children are listed again only after a Destroy whose
+            // handlers (an Immediate place's) changed the hierarchy: listing
+            // them after every one made clearing n children cost n listings
+            // (5000 children took 7.5 s instead of 0.26 s).
+            let mut kids = children(&ctx, &this.id);
+            while let Some(last) = kids.last().cloned() {
+                if let Some(message) = locked_instance_error(&ctx, &last, LockedAction::Destroy) {
                     return Err(mlua::Error::RuntimeError(message));
                 }
-                destroy_instance(lua, &ctx, &child)?;
+                let before = kids.len();
+                let changes = super::immediate_signals::safe_point_changes(lua);
+                destroy_from_script(lua, &ctx, &last)?;
+                if super::immediate_signals::safe_point_changes(lua) == changes {
+                    kids.pop();
+                    continue;
+                }
+                kids = {
+                    // With the child index, so a big world is not scanned
+                    // once for every child a handler ran for.
+                    let world = ctx.borrow();
+                    world.nodes.children_indexed(&this.id, &world.node_order)
+                };
+                if kids.len() >= before {
+                    break;
+                }
             }
             Ok(())
         }));
@@ -14244,7 +14666,8 @@ mod nodemap_fast_path_tests {
         apply_delta_with_lua(&lua, &world, &remove_delta, Some(&view3)).unwrap();
         assert!(!world.borrow().nodes.is_materialized("p1"));
         assert!(!world.borrow().nodes.is_materialized("p2"));
-        assert!(!world.borrow().nodes.is_live("p2"));
+        // A replicated removal takes it out of the DataModel.
+        assert!(!in_data_model(&world.borrow(), "p2"));
         lua.load(r#"
             local p = workspace.Group.Wall1
             p:SetAttribute("Extra", true)
@@ -14454,6 +14877,26 @@ fn locked_instance_error(ctx: &WorldRef, id: &str, action: LockedAction<'_>) -> 
         node.and_then(|node| world.nodes.header_name(node).map(|name| name.into_owned()))
             .unwrap_or_else(|| "NULL".to_owned())
     };
+    // An instance whose Destroy is running has its Parent locked from the
+    // start, while still parented (real 0.751 client, probe dwg R01 and R07:
+    // a Destroying handler's `Destroy()` and `Parent = folder` both raise,
+    // with the full name).
+    if parent.is_some() && world.destroying.iter().any(|other| other == id) {
+        let full = instance_full_name(&world, id).unwrap_or_else(|_| name_of(Some(id)));
+        return match action {
+            LockedAction::Clone => None,
+            LockedAction::Destroy => Some(format!("The Parent property of {full} is locked")),
+            LockedAction::Parent(target) => Some(format!(
+                "The Parent property of {full} is locked, current parent: {}, new parent {}",
+                name_of(parent.as_deref()),
+                name_of(target)
+            )),
+            LockedAction::Remove => Some(format!(
+                "The Parent property of {full} is locked, current parent: {}, new parent NULL",
+                name_of(parent.as_deref())
+            )),
+        };
+    }
     if class == "Terrain" {
         return Some(match action {
             LockedAction::Clone => "Cannot Clone() Terrain".to_owned(),

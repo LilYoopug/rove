@@ -539,8 +539,11 @@ fn a_module_copy_keeps_its_code_after_the_server_destroys_the_module_it_copies()
     }), None).unwrap();
     assert!(world.borrow().script_catalog.get("sent").is_none());
     assert_eq!(script_code(&lua, &world, copy.clone()).unwrap()["source"], "return 'late controller'");
-    // Once nothing holds the destroyed module, the world forgets it.
+    // Once nothing holds the removed module, it is destroyed and the world
+    // forgets it.
     lua.globals().set("sent", Value::Nil).unwrap();
+    lua.gc_collect().unwrap();
+    assert_eq!(world::retire_unreachable_removals(&lua, &world), 1);
     assert_eq!(world.borrow_mut().forget_destroyed(&["sent".to_owned()]), 1);
     assert!(!world.borrow().nodes.contains_key("sent"));
     assert_eq!(script_code(&lua, &world, copy.clone()).unwrap()["source"], "return 'late controller'");
@@ -607,6 +610,8 @@ fn a_module_copy_keeps_the_received_bytecode_of_a_module_whose_catalog_entry_is_
     }), None).unwrap();
     lua.globals().set("sent", Value::Nil).unwrap();
     lua.globals().set("protected", Value::Nil).unwrap();
+    lua.gc_collect().unwrap();
+    assert_eq!(world::retire_unreachable_removals(&lua, &world), 2);
     assert_eq!(world.borrow_mut().forget_destroyed(&["sent".to_owned(), "protected".to_owned()]), 2);
     assert!(has_bytecode(script_code(&lua, &world, copy.clone()).unwrap()));
     let hidden: Value = lua.load("return shared.hidden").eval().unwrap();

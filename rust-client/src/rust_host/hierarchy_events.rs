@@ -43,30 +43,49 @@ impl Receipt {
             .map(move |change| (index, change.id.as_str(), change.old.as_deref())))
     }
 
+    /// The instances this receipt destroys or takes out of the DataModel.
     pub(super) fn destroyed_ids(&self) -> impl Iterator<Item = &str> {
-        self.0.values().flatten().filter(|change| change.destroy).map(|change| change.id.as_str())
+        self.0.values().flatten().filter(|change| change.destroy || change.removed).map(|change| change.id.as_str())
     }
 
+    /// The instances action `index` destroys or takes out of the DataModel.
     pub(super) fn removed(&self, index: usize) -> impl Iterator<Item = &str> {
         self.0.get(&index).into_iter().flatten()
-            .filter(|change| change.destroy).map(|change| change.id.as_str())
+            .filter(|change| change.destroy || change.removed).map(|change| change.id.as_str())
     }
     pub(super) fn publish(
         &mut self,
         lua: &Lua,
         ctx: &WorldRef,
         index: usize,
-    ) -> mlua::Result<Vec<String>> {
-        let mut destroyed = Vec::new();
+    ) -> mlua::Result<Published> {
+        let mut published = Published::default();
         let changes = self.0.remove(&index).unwrap_or_default();
         world::note_hierarchy_changes(changes.len());
         for change in changes {
             change.publish(lua, ctx)?;
             if change.destroy {
-                destroyed.push(change.id);
+                published.destroyed.push(change.id);
+            } else if change.removed {
+                published.removed.push(change.id);
             }
         }
-        Ok(destroyed)
+        Ok(published)
+    }
+}
+/// What an action's published changes took away.
+#[derive(Default)]
+pub(super) struct Published {
+    /// Destroyed instances.
+    pub(super) destroyed: Vec<String>,
+    /// Instances a replicated removal took out of the DataModel: its root,
+    /// unparented, and the descendants that stay under it.
+    pub(super) removed: Vec<String>,
+}
+impl Published {
+    /// Both lists, destroyed first.
+    pub(super) fn all(&self) -> Vec<String> {
+        self.destroyed.iter().chain(&self.removed).cloned().collect()
     }
 }
 struct Change {
@@ -82,6 +101,10 @@ struct Change {
     child_added: bool,
     destroy: bool,
     destroying: bool,
+    /// Taken out of the DataModel by a replicated removal, not destroyed:
+    /// the removed root (unparented) or a descendant that stays under it
+    /// (no events of its own).
+    removed: bool,
 }
 fn fire(
     lua: &Lua,
@@ -90,10 +113,20 @@ fn fire(
     event: &str,
     ids: &[Option<&str>],
 ) -> mlua::Result<()> {
+    fired(lua, ctx, source, event, ids).map(drop)
+}
+/// `fire`, and whether anything received it.
+fn fired(
+    lua: &Lua,
+    ctx: &WorldRef,
+    source: &str,
+    event: &str,
+    ids: &[Option<&str>],
+) -> mlua::Result<bool> {
     // Most of these events have no listener: don't make Instance handles for
     // arguments nothing will receive (every descendant times every ancestor).
     if !signals::has_receivers(lua, ctx, source, event)? {
-        return Ok(());
+        return Ok(false);
     }
     let mut args = MultiValue::new();
     for id in ids {
@@ -103,17 +136,134 @@ fn fire(
         });
     }
     signals::fire(lua, ctx, source, event, args)?;
+    Ok(true)
+}
+
+/// Destroy's first event: `id`'s Destroying, while it is still parented and
+/// holds all its children.
+pub(super) fn fire_destroying(lua: &Lua, ctx: &WorldRef, id: &str, step: &dyn Fn()) -> mlua::Result<()> {
+    if fired(lua, ctx, id, "Destroying", &[])? {
+        step();
+    }
     Ok(())
 }
+
+/// `id` and every live instance under it, parents before their children and
+/// siblings in order (pre-order), or children before their parent (post-order:
+/// t s1 s2 c for c{s1{t}, s2}). `id` itself need not be live.
+fn subtree_of(world: &World, id: &str, post: bool) -> Vec<String> {
+    let mut order = Vec::new();
+    let mut pending = vec![id.to_owned()];
+    while let Some(node) = pending.pop() {
+        let children = world.live_children(&node);
+        if post {
+            pending.extend(children);
+        } else {
+            pending.extend(children.into_iter().rev());
+        }
+        order.push(node);
+    }
+    if post {
+        order.reverse();
+    }
+    order
+}
+
+/// The unparenting inside `id`'s Destroy, one event at a time, as a real
+/// 0.751 client does it (probe dw O01-O05, 26 Dec 2026), the way `Parent =
+/// nil` would do it: DescendantRemoving on every old ancestor for `id` and
+/// each of its descendants (pre-order) while all of them are attached; the
+/// detach (Parent nil, locked for good); ChildRemoved(`id`) on the old
+/// parent; AncestryChanged(`id`, nil) on `id` and each descendant, children
+/// first; Changed("Parent"), then the Parent signal. `step` runs after each
+/// event something received (where an Immediate place runs the handlers).
+/// Who listens is asked event by event: a handler that ran at an earlier one
+/// may have connected, and gets the later ones. An instance with no parent
+/// is only locked.
+pub(super) fn unparent_destroyed(lua: &Lua, ctx: &WorldRef, id: &str, step: &dyn Fn()) -> mlua::Result<()> {
+    let old = ctx.borrow().nodes.parent(id).flatten();
+    let Some(old) = old else {
+        ctx.borrow_mut().nodes.destroy_by_script(id);
+        return Ok(());
+    };
+    let chain = {
+        let world = ctx.borrow();
+        let mut chain: Vec<String> = Vec::new();
+        let mut cursor = Some(old.clone());
+        while let Some(current) = cursor {
+            if !world.nodes.contains_key(&current) || chain.contains(&current) {
+                break;
+            }
+            cursor = world.nodes.parent(&current).flatten();
+            chain.push(current);
+        }
+        chain
+    };
+    let mut removing = false;
+    for ancestor in &chain {
+        removing |= signals::has_receivers(lua, ctx, ancestor, "DescendantRemoving")?;
+    }
+    if removing {
+        let descendants = subtree_of(&ctx.borrow(), id, false);
+        for descendant in &descendants {
+            for ancestor in &chain {
+                if fired(lua, ctx, ancestor, "DescendantRemoving", &[Some(descendant)])? {
+                    step();
+                }
+            }
+        }
+    }
+    ctx.borrow_mut().nodes.destroy_by_script(id);
+    // What runs from here on sees the moved instance at its new parent.
+    super::removal_view::detached(lua);
+    if fired(lua, ctx, &old, "ChildRemoved", &[Some(id)])? {
+        step();
+    }
+    // Any instance in the world that ever listened (a count, not a scan of them).
+    if signals::listeners(lua, ctx).bound("AncestryChanged") > 0 {
+        let receivers = subtree_of(&ctx.borrow(), id, true);
+        for receiver in &receivers {
+            if fired(lua, ctx, receiver, "AncestryChanged", &[Some(id), None])? {
+                step();
+            }
+        }
+    }
+    world::emit_parent_changed_steps(lua, ctx, id, step)
+}
 impl Change {
+    /// An instance a replicated removal takes out of the DataModel without
+    /// moving it: a descendant of the removed root, which stays where it is.
+    fn stays(graph: &Graph<'_>, id: String) -> Self {
+        let parent = graph.parent(&id);
+        Change {
+            fallback: false,
+            id,
+            old: parent.clone(),
+            new: parent,
+            removed_from: Vec::new(),
+            added_to: Vec::new(),
+            descendants: Vec::new(),
+            ancestry: Vec::new(),
+            child_removed: false,
+            child_added: false,
+            destroy: false,
+            destroying: false,
+            removed: true,
+        }
+    }
     fn publish(&self, lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
+        self.publish_from(lua, ctx, true)
+    }
+    /// `publish`, without DescendantRemoving when `removing` is false (fired
+    /// before the parent changed: `before_parent_write`).
+    fn publish_from(&self, lua: &Lua, ctx: &WorldRef, removing: bool) -> mlua::Result<()> {
         if self.destroying {
             fire(lua, ctx, &self.id, "Destroying", &[])?;
         }
         if self.old == self.new {
             return Ok(());
         }
-        for id in &self.descendants {
+        for id in self.descendants.iter().filter(|_| removing) {
             for ancestor in &self.removed_from {
                 fire(lua, ctx, ancestor, "DescendantRemoving", &[Some(id)])?;
             }
@@ -397,6 +547,7 @@ impl<'a> Graph<'a> {
             ancestry,
             destroy,
             destroying: destroy && listens(observed, "Destroying", id),
+            removed: false,
         };
         self.set_parent(id, new);
         Ok(Some(change))
@@ -547,11 +698,30 @@ pub(super) fn prepare_received(
     let track = previous.is_some() && world.tolerate_unknown_sets && actions.iter().any(|a|
         a["kind"] == "create" && (a["node"].get("parent").is_none()
             || matches!(a["node"]["class_name"].as_str(), Some("Player" | "Humanoid"))));
+    // Ids replicated removals released (`World::released`), before this
+    // receipt or by its earlier actions, and those it has named again since.
+    let mut released_here: HashSet<String> = HashSet::new();
+    let mut reused: HashSet<String> = HashSet::new();
     for (index, action) in actions
         .iter()
         .enumerate()
         .filter(|(_, a)| fresh(a))
     {
+        // The server names a released id again only for a new instance: the
+        // one scripts held is done with here (`World::retire_reused_removal`).
+        if matches!(action["kind"].as_str(), Some("create" | "set" | "set_property" | "attribute" | "set_tags")) {
+            let target = action["id"].as_str().or_else(|| action["node"]["id"].as_str()).unwrap_or_default();
+            if !target.is_empty()
+                && !reused.contains(target)
+                && (released_here.contains(target) || world.released(target))
+                && graph.live(target)
+            {
+                for gone in graph.subtree(target)? {
+                    graph.dead.insert(gone);
+                }
+                reused.insert(target.to_owned());
+            }
+        }
         if track { planner.observe(&world, index, action, |id| graph.live(id), early); }
         if !relevant(action) { continue; }
         let id = action["id"]
@@ -606,6 +776,40 @@ pub(super) fn prepare_received(
                         }
                     }
                 }
+                // A replicated removal unparents the removed root only (real 0.751
+                // client, probes dwq, dwl and dw CHAR): Parent = nil's events for it,
+                // and none of Destroy's; its descendants stay under it (listed, so
+                // what drops their pending events still does). See `World::apply_delta`.
+                if action["kind"] == "remove" && !roots.iter().any(|id| world.nodes.class_name(id) == Some("DataModel")) {
+                    let mut listed: Vec<&str> = Vec::new();
+                    for id in roots {
+                        if !listed.contains(&id) {
+                            listed.push(id);
+                        }
+                    }
+                    for root in listed {
+                        if !graph.live(root) {
+                            continue;
+                        }
+                        let below = graph.subtree(root)?;
+                        released_here.extend(below.iter().cloned());
+                        reused.retain(|id| !below.contains(id));
+                        match graph.move_node(&observed, root, None, false)? {
+                            Some(mut change) => {
+                                change.removed = true;
+                                changes.push(change);
+                            }
+                            None => changes.push(Change::stays(&graph, root.to_owned())),
+                        }
+                        for id in below.into_iter().filter(|id| id != root) {
+                            changes.push(Change::stays(&graph, id));
+                        }
+                    }
+                    if !changes.is_empty() {
+                        receipt.0.insert(index, changes);
+                    }
+                    continue;
+                }
                 let top = if roots.len() <= 1 {
                     roots
                 } else {
@@ -642,6 +846,12 @@ pub(super) fn local_parent(
     if old == new {
         return Ok(());
     }
+    // This very move's DescendantRemoving went before the write.
+    let removing = !FIRED_REMOVING.with(|fired| {
+        let mut fired = fired.borrow_mut();
+        let at = fired.iter().rposition(|(_, moved, from, to)| moved == id && *from == old && *to == new);
+        at.map(|at| fired.remove(at)).is_some()
+    });
     let observed = signals::listeners(lua, ctx);
     let change = {
         let world = ctx.borrow();
@@ -650,9 +860,83 @@ pub(super) fn local_parent(
         graph.move_node(&observed, id, new, false)?
     };
     if let Some(change) = change {
-        change.publish(lua, ctx)?;
+        change.publish_from(lua, ctx, removing)?;
     }
     Ok(())
+}
+
+thread_local! {
+    /// Script Parent writes whose DescendantRemoving `before_parent_write`
+    /// fired: (write, instance, old parent, new parent), innermost last. A
+    /// handler that ran there may write another Parent before this one is made.
+    static FIRED_REMOVING: std::cell::RefCell<Vec<(u64, String, Option<String>, Option<String>)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    static NEXT_WRITE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Before a script's `Parent` write that may run handlers inline
+/// (`immediate_signals::may_run_inline`): DescendantRemoving on every
+/// ancestor the instance leaves, for it and each of its descendants, with
+/// their handlers run at each, while all of them are still where they were
+/// (real 0.751 client, probe dw O03 and O04: a DescendantRemoving waiter
+/// finds X still under K, and one that waits again gets X, C, G and B in
+/// turn). The write's other events follow it (`local_parent`, which leaves
+/// DescendantRemoving out then). Returns the write to hand to
+/// `after_parent_write` once it is made, when it fired them.
+pub(super) fn before_parent_write(lua: &Lua, ctx: &WorldRef, id: &str, new: Option<&str>) -> mlua::Result<Option<u64>> {
+    let (old, removed_from) = {
+        let world = ctx.borrow();
+        let old = world.nodes.parent(id).flatten();
+        if old.as_deref() == new || !world.nodes.is_live(id) {
+            return Ok(None);
+        }
+        let chain = |start: Option<&str>| {
+            let mut chain: Vec<String> = Vec::new();
+            let mut cursor = start.map(str::to_owned);
+            while let Some(current) = cursor {
+                if !world.nodes.contains_key(&current) || chain.contains(&current) {
+                    break;
+                }
+                cursor = world.nodes.parent(&current).flatten();
+                chain.push(current);
+            }
+            chain
+        };
+        let new_chain = chain(new);
+        // A move under itself fails in the write.
+        if new_chain.iter().any(|ancestor| ancestor == id) {
+            return Ok(None);
+        }
+        let removed_from: Vec<String> =
+            chain(old.as_deref()).into_iter().filter(|ancestor| !new_chain.contains(ancestor)).collect();
+        (old, removed_from)
+    };
+    let write = NEXT_WRITE.with(|next| {
+        next.set(next.get().wrapping_add(1));
+        next.get()
+    });
+    FIRED_REMOVING.with(|fired| fired.borrow_mut().push((write, id.to_owned(), old, new.map(str::to_owned))));
+    let mut removing = false;
+    for ancestor in &removed_from {
+        removing |= signals::has_receivers(lua, ctx, ancestor, "DescendantRemoving")?;
+    }
+    if removing {
+        let descendants = subtree_of(&ctx.borrow(), id, false);
+        for descendant in &descendants {
+            for ancestor in &removed_from {
+                if fired(lua, ctx, ancestor, "DescendantRemoving", &[Some(descendant)])? {
+                    super::immediate_signals::safe_point(lua);
+                }
+            }
+        }
+    }
+    Ok(Some(write))
+}
+
+/// The script's Parent write `write` is over: what `before_parent_write`
+/// noted for it goes, if no move used it.
+pub(super) fn after_parent_write(write: u64) {
+    FIRED_REMOVING.with(|fired| fired.borrow_mut().retain(|(noted, ..)| *noted != write));
 }
 
 #[cfg(test)]

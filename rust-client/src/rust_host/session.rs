@@ -338,6 +338,8 @@ struct Vm {
     nodes_pruned: u64,
     last_destroyed_sweep: Instant,
     destroyed_forgotten: u64,
+    /// Instances of trees the server removed, let go of once unreachable.
+    removals_retired: u64,
     /// When the reply last carried the diagnostic-only fields (see `pump`).
     last_diagnostics: Option<Instant>,
     wrappers_compacted: u64,
@@ -496,6 +498,7 @@ impl Vm {
             last_prune: Instant::now(),
             last_destroyed_sweep: Instant::now(),
             destroyed_forgotten: 0,
+            removals_retired: 0,
             last_diagnostics: None,
             nodes_pruned: 0,
             wrappers_compacted: 0,
@@ -1006,6 +1009,7 @@ impl Vm {
         response["far_nodes_pruned"] = json!(self.nodes_pruned);
         if export_mutations {
             response["destroyed_forgotten"] = json!(self.destroyed_forgotten);
+            response["removals_retired"] = json!(self.removals_retired);
         }
         response["wrappers_compacted"] = json!(self.wrappers_compacted);
         if op == "gui_action" {
@@ -1131,6 +1135,8 @@ impl Vm {
             return;
         }
         self.last_destroyed_sweep = now;
+        // Trees the server removed are let go of first, once nothing reaches them.
+        self.removals_retired += super::world::retire_unreachable_removals(&self.lua, &self.world) as u64;
         let destroyed = self.world.borrow().nodes.destroyed_ids();
         if destroyed.is_empty() {
             return;

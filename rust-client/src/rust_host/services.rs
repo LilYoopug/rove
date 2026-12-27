@@ -87,11 +87,15 @@ impl DebrisTarget {
         }
     }
 
+    /// Destroy the item as a script's Destroy does: the Debris step is the
+    /// outermost call, so an Immediate place runs its handlers inside it
+    /// (real 0.751 client, probe dw O11: a Destroying waiter finds the part
+    /// still parented, a ChildRemoved one finds it unparented).
     fn destroy(self, lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         match self {
-            Self::Node(id) => world::destroy_instance(lua, ctx, &id),
+            Self::Node(id) => super::immediate_signals::api_call(lua, || world::destroy_from_script(lua, ctx, &id)),
             Self::Playback(owner, handle, _) => match owner.try_upgrade() {
-                Some(vm) => super::playback::destroy_playback(&vm, &handle),
+                Some(vm) => super::immediate_signals::api_call(&vm, || super::playback::destroy_playback(&vm, &handle)),
                 None => Ok(()),
             },
         }
@@ -1351,6 +1355,25 @@ fn debris_add_item(
     };
     // Very large finite lifetimes are bounded to avoid Duration overflow.
     let delay = Duration::from_secs_f64(seconds.clamp(0.0, 1.0e9));
+    // No lifetime: the item goes at the next resumption point, before every
+    // deferred thread, a task.defer queued ahead of this call included (real
+    // 0.751 client, probe dw O12 and O24: `!END xDe !dB !dA !DEF` in an
+    // Immediate place; a Deferred one delivers Destroying after the defers).
+    if delay.is_zero()
+        && !ctx.borrow().debris.actor
+        && lua.app_data_ref::<super::scheduler::SchedulerRef>().is_some()
+    {
+        let world = Rc::downgrade(ctx);
+        let job = lua.create_function(move |lua, ()| {
+            let Some(ctx) = world.upgrade() else { return Ok(()) };
+            if !target.live(&ctx.borrow()) {
+                return Ok(());
+            }
+            target.clone().destroy(lua, &ctx)
+        })?;
+        super::scheduler::enqueue_first(lua, job, MultiValue::new())?;
+        return Ok(MultiValue::new());
+    }
     let evicted = {
         let world_ref = ctx.borrow();
         let mut queue = world_ref.debris.queue.borrow_mut();
@@ -10107,7 +10130,8 @@ fn local_player_id(ctx: &WorldRef) -> Option<String> {
 
 pub(super) fn live_local_player(world: &world::World) -> Option<&str> {
     let id = world.snapshot.get("local_player")?.as_str()?;
-    if world.nodes.class_name(id) != Some("Player") || !world.nodes.is_live(id) {
+    // A Player the server removed is no longer the local player.
+    if world.nodes.class_name(id) != Some("Player") || !world.nodes.is_live(id) || world.released(id) {
         return None;
     }
     Some(id)

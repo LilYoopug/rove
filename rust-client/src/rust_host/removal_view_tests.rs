@@ -93,26 +93,28 @@ fn tag_removed_handler_sees_descendants_under_their_parents() {
     assert!(log.contains("first:Folder/Other/Players"), "{log}");
     assert!(log.contains("nested:Folder"), "{log}");
     assert!(log.contains("removing:Folder"), "{log}");
-    assert!(log.contains("later:nil"), "{log}");
+    // Only the Player was unparented: the rest stays under it for good.
+    assert!(log.contains("later:Folder"), "{log}");
     // Every handler has yielded or finished: nothing is kept.
     world::apply_delta_with_lua(&lua, &ctx, &json!({"version":1,"delta":true,"sequence":6,"actions":[]}), None).unwrap();
     assert_eq!(removal_view::scope_count(&lua), 0);
 }
 
 #[test]
-fn other_threads_see_removed_descendants_unparented() {
+fn other_threads_see_the_removed_root_unparented() {
     let (lua, ctx, sched) = runtime();
     lua.load(r#"
         gun = game:GetService("Players").Other.Folder.Pistol
         game:GetService("CollectionService"):GetInstanceRemovedSignal("InventoryItem"):Connect(function() end)
         seen = "unset"
-        task.defer(function() seen = tostring(gun.Parent) end)
+        task.defer(function() seen = tostring(gun.Parent) .. "/" .. tostring(gun.Parent.Parent.Parent) end)
     "#).exec().unwrap();
     remove_player(&lua, &ctx);
-    // The main chunk is not a handler of the removal.
-    assert_eq!(text(&lua, "return tostring(gun.Parent)"), "nil");
+    // The main chunk is not a handler of the removal: the Player is out of
+    // the DataModel, and what was under it still is under it.
+    assert_eq!(text(&lua, "return tostring(gun.Parent) .. '/' .. tostring(gun.Parent.Parent.Parent)"), "Folder/nil");
     pump(&lua, &sched);
-    assert_eq!(text(&lua, "return seen"), "nil");
+    assert_eq!(text(&lua, "return seen"), "Folder/nil");
 }
 
 #[test]
@@ -122,7 +124,7 @@ fn removal_without_handlers_keeps_nothing() {
     remove_player(&lua, &ctx);
     assert_eq!(removal_view::scope_count(&lua), 0);
     pump(&lua, &sched);
-    assert_eq!(text(&lua, "return tostring(gun.Parent)"), "nil");
+    assert_eq!(text(&lua, "return tostring(gun.Parent) .. '/' .. tostring(gun.Parent.Parent.Parent)"), "Folder/nil");
     assert!(ctx.borrow().received_removal_parents.is_empty());
 }
 
@@ -181,15 +183,15 @@ fn ancestor_queries_agree_with_parent_inside_the_handler() {
     pump(&lua, &sched);
     let log = text(&lua, "return table.concat(log, ',')");
     for expected in ["player:Other", "named:Folder", "isa:Other", "desc:true", "anc:true",
-                     "full:Players.Other.Folder.Pistol", "later:Pistol/false/nil"] {
+                     "full:Players.Other.Folder.Pistol", "later:Other.Folder.Pistol/false/Other"] {
         assert!(log.contains(expected), "{expected} missing from {log}");
     }
 }
 
 #[test]
 fn deferred_signal_behavior_shows_the_committed_world() {
-    // A Deferred server runs the handlers after Destroy took the subtree
-    // apart, on a real client as well.
+    // A Deferred server runs the handlers once the removal is done, on a
+    // real client as well: the Player unparented, the rest under it.
     let (lua, ctx, sched) = runtime_with(2);
     lua.load(r#"
         seen = "unset"
@@ -200,5 +202,5 @@ fn deferred_signal_behavior_shows_the_committed_world() {
     remove_player(&lua, &ctx);
     assert_eq!(removal_view::scope_count(&lua), 0);
     pump(&lua, &sched);
-    assert_eq!(text(&lua, "return seen"), "nil/Pistol");
+    assert_eq!(text(&lua, "return seen"), "Folder/Other.Folder.Pistol");
 }

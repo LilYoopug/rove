@@ -128,8 +128,9 @@ fn a_run_cut_before_thousands_of_removals_walks_the_hierarchy_as_fast_as_a_new_r
     assert!(global::<Option<f64>>(&lua, "cut_spent").is_none(), "the run must be cut by VM preemption");
     remove_models(&lua, &ctx, 0, MODELS);
     assert_eq!(removal_view::scope_count(&lua), MODELS as usize, "the cut run keeps every removal");
+    // Only the models: a replicated removal leaves their parts under them.
     let (indexed, counted) = removal_view::kept_count(&lua);
-    assert_eq!((indexed, counted), (2 * MODELS as usize, 2 * MODELS as usize));
+    assert_eq!((indexed, counted), (MODELS as usize, MODELS as usize));
     drain(&lua, &sched);
     let cut: Option<f64> = global(&lua, "cut_spent");
     let cut = cut.expect("the cut run finished its walks (a pass over every kept removal per read timed it out)");
@@ -181,7 +182,7 @@ fn each_run_reads_an_instance_as_its_first_removal_after_the_run_started() {
     assert_eq!(removal_view::scope_count(&lua), 2);
     drain(&lua, &sched);
     let log: String = lua.load("return table.concat(log, ' | ')").eval().unwrap();
-    assert_eq!(log, "cut Workspace/M0 Workspace/M1 | handler nil/nil Workspace/M1");
+    assert_eq!(log, "cut Workspace/M0 Workspace/M1 | handler nil/M0 Workspace/M1");
     // Nothing that can see them is left: the next receipt forgets both, and
     // the index with them.
     let sequence = ctx.borrow().sequence + 1;

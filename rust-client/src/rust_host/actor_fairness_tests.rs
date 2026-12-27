@@ -121,6 +121,18 @@ fn a_cloned_actor_runs_the_enabled_copy_of_its_received_script() {
     assert_eq!(template, Value::Nil, "the disabled template stays idle");
 }
 
+/// What the session's sweep does with a replicated removal: once no VM holds
+/// a handle to anything in the removed tree, it is destroyed, ready to forget.
+fn retire_removals(root: &Lua, world: &Rc<RefCell<World>>) -> usize {
+    root.gc_collect().unwrap();
+    for_each_actor(root, |_, actor, _, _| {
+        actor.gc_collect()?;
+        Ok(())
+    })
+    .unwrap();
+    crate::rust_host::world::retire_unreachable_removals(root, world)
+}
+
 #[test]
 fn a_cloned_actor_runs_its_copy_after_the_server_destroys_the_template() {
     // A copy holds its script's code, so an Actor cloned from a template the
@@ -162,6 +174,7 @@ fn a_cloned_actor_runs_its_copy_after_the_server_destroys_the_template() {
         "script_sources":{"$catalog_delta":true,"upsert":{},"remove":["template-script"]}
     }), None).unwrap();
     assert!(world.borrow().script_catalog.get("template-script").is_none());
+    assert_eq!(retire_removals(&root, &world), 2);
     assert_eq!(world.borrow_mut().forget_destroyed(&["template-script".to_owned(), "template".to_owned()]), 2);
     root.load(r#"copy:FindFirstChildOfClass("LocalScript").Enabled = true"#).exec().unwrap();
     for _ in 0..8 {
@@ -213,6 +226,7 @@ fn a_module_copied_inside_an_actor_still_loads_after_the_server_destroys_the_mod
         "actions":[{"kind":"remove","sequence":1,"id":"sent"}],
         "script_sources":{"$catalog_delta":true,"upsert":{},"remove":["sent"]}
     }), None).unwrap();
+    assert_eq!(retire_removals(&root, &world), 1);
     assert_eq!(world.borrow_mut().forget_destroyed(&["sent".to_owned()]), 1);
     for _ in 0..3 {
         step(&root, &world, &shared, Duration::from_millis(20)).unwrap();

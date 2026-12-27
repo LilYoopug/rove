@@ -20,7 +20,9 @@ use std::{
 };
 
 /// A binder of tagged items, as Jailbreak's InventoryItem binder has, and a
-/// walk over it that reads each item's owner (`item.Parent.Parent`).
+/// walk over it that reads each item's owner (`item.Parent.Parent`), stale
+/// for an item out of the DataModel (a replicated removal leaves a removed
+/// Player's items under it).
 const BINDER: &str = r#"
     local cs = game:GetService("CollectionService")
     run = game:GetService("RunService")
@@ -32,7 +34,7 @@ const BINDER: &str = r#"
     end)
     function walk()
         for item in items do
-            local ok = pcall(function() return item.Parent.Parent end)
+            local ok = item:IsDescendantOf(game) and pcall(function() return item.Parent.Parent end)
             table.insert(log, ok and "heartbeat" or "stale")
         end
         if next(items) == nil then table.insert(log, "heartbeat") end

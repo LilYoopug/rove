@@ -352,8 +352,11 @@ fn engine_owned_listeners_receive_fires_but_getconnections_lists_only_script_con
     assert_eq!(lua.load("return owned, script_hits").eval::<(i64, i64)>().unwrap(), (2, 1));
 }
 
+/// A real 0.751 client's Destroy disconnects what is connected to the
+/// instance and leaves a thread in `:Wait()` waiting for good (probe dw O01):
+/// suspended, never resumed by a later fire, still a script's to resume.
 #[test]
-fn instance_cleanup_disconnects_callbacks_and_wakes_waiters() {
+fn instance_cleanup_disconnects_callbacks_and_leaves_waiters_waiting() {
     let (lua, world, sched) = fixture();
     let signal = signals::signal(&lua, &world, "removed", "event").unwrap();
     lua.globals().set("event", signal).unwrap();
@@ -361,9 +364,10 @@ fn instance_cleanup_disconnects_callbacks_and_wakes_waiters() {
         r#"
         callback_ran = false
         connection = event:Connect(function() callback_ran = true end)
-        task.spawn(function()
+        waiter = task.spawn(function()
             local packed = table.pack(event:Wait())
             wait_result_count = packed.n
+            wait_result = packed[1]
         end)
     "#,
     )
@@ -375,11 +379,21 @@ fn instance_cleanup_disconnects_callbacks_and_wakes_waiters() {
         1
     );
     tick(&lua, &sched);
+    signals::fire(&lua, &world, "removed", "event", MultiValue::new()).unwrap();
+    tick(&lua, &sched);
     assert_eq!(
-        lua.load("return connection.Connected, wait_result_count, #event:GetConnections()")
-            .eval::<(bool, i64, i64)>()
+        lua.load("return connection.Connected, coroutine.status(waiter), wait_result_count == nil, #event:GetConnections(), callback_ran")
+            .eval::<(bool, String, bool, i64, bool)>()
             .unwrap(),
-        (false, 0, 0)
+        (false, "suspended".to_owned(), true, 0, false)
+    );
+    assert_eq!(signals::diagnostics(&lua).unwrap().waiting_coroutines, 0);
+    lua.load("coroutine.resume(waiter, 'by hand', 2)").exec().unwrap();
+    assert_eq!(
+        lua.load("return coroutine.status(waiter), wait_result_count, wait_result")
+            .eval::<(String, i64, String)>()
+            .unwrap(),
+        ("dead".to_owned(), 2, "by hand".to_owned())
     );
     // Connecting after cleanup is still allowed (the engine does not throw);
     // the handler just stays dormant.

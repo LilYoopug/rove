@@ -453,6 +453,9 @@ struct Pending {
     /// before the next PreAnimation (`step_legacy_waits`), not with the task
     /// library's threads.
     legacy: bool,
+    /// Engine work that runs at the next resumption point ahead of every
+    /// deferred thread (`enqueue_first`).
+    first: bool,
 }
 
 /// Which sleepers that are due a step wakes.
@@ -894,6 +897,7 @@ impl Scheduler {
             moves: 0,
             wait: 0,
             legacy: false,
+            first: false,
         };
         self.next_sequence = self.next_sequence.wrapping_add(1);
         if let Some(due) = item.due {
@@ -1067,6 +1071,27 @@ pub(super) fn current_policy(lua: &Lua) -> TaskPolicy {
 /// Schedule a local function using the active parent policy or the default.
 pub fn enqueue(lua: &Lua, function: Function, args: MultiValue) -> Result<Thread> {
     enqueue_inner(lua, function, args, current_policy(lua), false, None, None, None)
+}
+
+/// `enqueue`, to run at the next resumption point before every thread queued
+/// there already (task.defer threads, deferred handlers), after what was
+/// queued this way before it. A real client destroys a `Debris:AddItem(x, 0)`
+/// item there (probe dw O24: before a task.defer queued ahead of AddItem).
+pub(crate) fn enqueue_first(lua: &Lua, function: Function, args: MultiValue) -> Result<Thread> {
+    let thread = enqueue(lua, function, args)?;
+    let scheduler = lua
+        .app_data_ref::<SchedulerRef>()
+        .ok_or_else(|| mlua::Error::RuntimeError("scheduler is not installed".into()))?
+        .clone();
+    let mut state = scheduler.borrow_mut();
+    if let Some(at) = state.ready.iter().rposition(|item| item.thread == thread) {
+        if let Some(mut item) = state.ready.remove(at) {
+            item.first = true;
+            let front = state.ready.iter().take_while(|queued| queued.first).count();
+            state.ready.insert(front, item);
+        }
+    }
+    Ok(thread)
 }
 
 /// Schedule a local function with a per-thread execution budget.

@@ -564,6 +564,12 @@ impl NodeEntry {
         debug_assert!(self.is_stub() && !self.is_parent_detached());
         self.projected = Some(projected);
     }
+    /// Give a pristine stub a local nil Parent (a replicated removal takes it
+    /// out of the DataModel) without allocating a full `Node` wrapper.
+    pub fn mark_stub_detached(&mut self) {
+        debug_assert!(self.is_stub());
+        self.node.set_flags((self.node.flags() & !ORPHAN_DETACHED) | PARENT_DETACHED);
+    }
     /// Mark a pristine stub as destroyed with detached nil Parent without
     /// allocating and then immediately discarding a full `Node` wrapper.
     pub fn mark_stub_destroyed(&mut self) {

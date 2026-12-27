@@ -29,6 +29,9 @@ use std::{
 
 /// A binder of tagged items, as Jailbreak's InventoryItem binder is, with its
 /// owner lookup (`item.Parent.Parent`) and a walk over every item it lists.
+/// An item out of the DataModel reads as stale: a removed Player's items stay
+/// under it (a replicated removal unparents only the Player), so Jailbreak's
+/// `item.Parent.Parent` no longer fails there, but the item is gone.
 const BINDER: &str = r#"
     local cs = game:GetService("CollectionService")
     items, log = {}, {}
@@ -36,6 +39,7 @@ const BINDER: &str = r#"
         if item.Name == "Pistol" then pistol = item end
     end
     function owner(item)
+        if not item:IsDescendantOf(game) then return "stale" end
         local ok, result = pcall(function() return item.Parent.Parent end)
         return ok and (result and result.Name or "nil") or "stale"
     end

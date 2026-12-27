@@ -296,7 +296,7 @@ fn prepare_where(ctx: &WorldRef, actions: &[Json], previous: Option<u64>,
         if !touched.contains_key(id) { continue; }
         if !states.contains_key(id) {
             let Some(known) = world.nodes.attributes_known(id).filter(|_| !queue_early ||
-                (!consumed.contains(id) && world.nodes.is_live(id))) else {
+                (!consumed.contains(id) && world.nodes.is_live(id) && !world.released(id))) else {
                 if queue_early && action["kind"] == "attribute" {
                     let update = &action["attribute_update"];
                     if let Some(name) = update["name"].as_str() {

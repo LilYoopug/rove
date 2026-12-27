@@ -1,0 +1,6 @@
+HEADER exec=Rove place=189707 mode=immediate/immediate charDestroy=? respawn=5 autoload=true gcCollect=false
+L1 scriptDestroyed: assignNil=true lockTest=locked
+L1b unparented: lockTest=free
+L2 serverRemovals secs=2 desc/noDestroying/err:Cannot_change_Parent_of_type_TouchTransmitter=1 desc/noDestroying/free=15 root/noDestroying/free=22 | Part:root/noDestroying/free Part:root/noDestroying/free Part:root/noDestroying/free Part:root/noDestroying/free Part:root/noDestroying/free Weld:root/noDestroying/free Weld:root/noDestroying/free Weld:root/noDestroying/free Part:root/noDestroying/free Weld:root/noDestroying/free Part:root/noDestroying/free Weld:root/noDestroying/free Part:root/noDestroying/free Part:root/noDestroying/free Model:root/noDestroying/free
+L3 respawn new=true@7.41 char:parent=nil,destroying=false,lock=free hum:parent=<Model:LocalPlayer>,destroying=false,lock=free hrp:parent=nil,destroying=false,lock=free head:parent=<Model:LocalPlayer>,destroying=false,lock=free
+DONE

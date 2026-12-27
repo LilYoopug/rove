@@ -3,11 +3,13 @@
 //!
 //! A real client takes a replicated instance out of the DataModel by
 //! unparenting it. PlayerRemoving, CollectionService's instance-removed
-//! signal, Destroying and DescendantRemoving run before the parent changes,
-//! and ChildRemoved and AncestryChanged right after it, all Immediate
-//! (`Workspace.SignalBehavior` Default is Immediate on 0.751) and all while
-//! every descendant is still under its own parent; only afterwards does
-//! Destroy take the descendants apart. It reads a replication packet item by
+//! signal and DescendantRemoving run before the parent changes, and
+//! ChildRemoved and AncestryChanged right after it, all Immediate
+//! (`Workspace.SignalBehavior` Default is Immediate on 0.751). Nothing is
+//! destroyed: the descendants stay under their parents for good (probe dwq,
+//! 27 Dec 2026: a removed character kept its 319 descendants, connected),
+//! so only a removed root needs a view (a tree a "destroy" action takes apart
+//! has one for every instance in it). It reads a replication packet item by
 //! item, running each item's handlers to their first yield before it reads
 //! the next, and it never reads one while a script is running. So no script
 //! finds a removed instance without its parent before that removal's

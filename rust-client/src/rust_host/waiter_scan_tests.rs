@@ -120,7 +120,7 @@ fn a_wait_resumes_on_the_write_that_brings_its_child_by_any_route() {
 }
 
 #[test]
-fn a_wait_on_a_destroyed_parent_and_a_handle_wait_still_resolve() {
+fn a_wait_on_a_destroyed_parent_ends_with_a_child_parented_in_and_a_handle_wait_resolves() {
     let (lua, world, sched) = runtime();
     lua.load(r#"
         got = {}
@@ -144,9 +144,14 @@ fn a_wait_on_a_destroyed_parent_and_a_handle_wait_still_resolve() {
     step(&lua, &sched);
     assert_eq!(eval(&lua, "return tostring(got.handle)"), "Later");
 
-    lua.load("workspace.Doomed:Destroy()").exec().unwrap();
+    lua.load("doomed = workspace.Doomed; doomed:Destroy()").exec().unwrap();
     step(&lua, &sched);
-    assert_eq!(eval(&lua, "return tostring(got.child)"), "resumed with nil");
+    // A destroyed parent ends no wait; a child of that name parented into it
+    // does (real 0.751 client, probe dwn F01).
+    assert_eq!(eval(&lua, "return tostring(got.child)"), "nil");
+    lua.load(r#"local never = Instance.new("Folder") never.Name = "Never" never.Parent = doomed"#).exec().unwrap();
+    step(&lua, &sched);
+    assert_eq!(eval(&lua, "return tostring(got.child)"), "resumed with Never");
 }
 
 #[test]

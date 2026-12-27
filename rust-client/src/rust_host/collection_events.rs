@@ -548,7 +548,11 @@ pub(super) fn prepare_received(
         // A pending parent is applied at creation. Publishing a tag before
         // that point would pass nil to the added-signal callback.
         if tolerate && matches!(kind, Some("set" | "set_property" | "set_tags"))
-            && !existence.get(id.as_str()).copied().unwrap_or_else(|| ctx.borrow().nodes.is_live(&id))
+            && !existence.get(id.as_str()).copied().unwrap_or_else(|| {
+                // A replicated removal released the id: an update names its next instance.
+                let world = ctx.borrow();
+                world.nodes.is_live(&id) && !world.released(&id)
+            })
         {
             let key = action["id"].as_str().unwrap_or_default();
             if kind == Some("set_tags") {

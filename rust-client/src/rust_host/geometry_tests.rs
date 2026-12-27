@@ -4762,7 +4762,9 @@ fn spatial_window_tracks_streamed_insertions_and_swap_removals() -> mlua::Result
         sequence += 1;
         let action = match x {
             Some(x) => json!({"kind":"create","sequence":sequence,"node":part(id,x)}),
-            None => json!({"kind":"remove","sequence":sequence,"id":id}),
+            // Destroyed, it leaves the cache (a replicated removal only takes it
+            // out of the DataModel, which a ray's root check answers).
+            None => json!({"kind":"destroy","sequence":sequence,"id":id}),
         };
         ctx.borrow_mut().apply_delta(&json!({"version":1,"delta":true,"sequence":sequence,"actions":[action]}),None).unwrap();
         query()

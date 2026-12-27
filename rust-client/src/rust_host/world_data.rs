@@ -423,22 +423,22 @@ mod tests {
         );
         // The Lua handle survives removal and must keep its original properties.
         lua.load("assert(lastChild.Parent == nil); assert(lastChild.Name == 'third'); assert(lastChild.Anchored == false); assert(pcall(function() lastChild.Parent = game end))").exec().unwrap();
-        assert!(world.borrow().nodes["r"].destroyed);
-        // Reparenting works on a destroyed instance, so the Parent override now
-        // points at the new container while the node stays destroyed.
+        // A replicated removal only took it out of the DataModel: a script
+        // puts it back, and the Parent override points at the new container.
+        assert!(!world.borrow().nodes["r"].destroyed);
         assert_eq!(
             world.borrow().nodes["r"].local_overrides.get("Parent"),
             Some(&json!({"$ref":"game"}))
         );
-        // Detach again so the destroyed node returns to its compact form.
+        // Detach again so the removed node returns to its compact form.
         let mut guard = world.borrow_mut();
         let node = guard.nodes.get_mut("r").unwrap();
         node.local_overrides.insert("Parent".into(), Json::Null);
         node.parent = None;
         node.local_revision = 0;
         drop(guard);
-        world.borrow_mut().nodes.compact_destroyed("r");
-        assert_eq!(world.borrow().nodes.materialized_count(), before);
+        world.borrow_mut().nodes.compact_wrappers(usize::MAX);
+        assert!(!world.borrow().nodes.is_materialized("r"));
         let bad = json!({"version":1,"delta":true,"sequence":4,"actions":[
             {"kind":"remove","sequence":3,"id":"q"},{"kind":"unsupported","sequence":4}
         ]});

@@ -283,6 +283,8 @@ pub(super) struct Receipt {
     state: StateRef,
     next: Option<HashMap<String, Player>>,
     events: HashMap<usize, Vec<Event>>,
+    /// Events that follow the action's hierarchy events (`publish_after`).
+    after: HashMap<usize, Vec<Event>>,
     consumed: HashSet<u64>,
     refresh_at: Option<usize>,
     previous: Option<u64>,
@@ -360,6 +362,16 @@ impl Receipt {
         }
         Ok(())
     }
+    /// The action's events that follow its hierarchy events: a replicated
+    /// removal of a player's character fires CharacterRemoving after the
+    /// character is unparented (real 0.751 client, probe dw CHAR: its
+    /// AncestryChanged and Parent signal, then CharacterRemoving).
+    pub(super) fn publish_after(&mut self, lua: &Lua, ctx: &WorldRef, index: usize) -> mlua::Result<()> {
+        for event in self.after.remove(&index).unwrap_or_default() {
+            event.publish(lua, ctx)?;
+        }
+        Ok(())
+    }
 }
 
 fn field<'a>(action: &'a Json, key: &str) -> Option<&'a Json> {
@@ -415,6 +427,7 @@ pub(super) fn prepare(
         state: state.clone(),
         next: None,
         events: HashMap::new(),
+        after: HashMap::new(),
         consumed: HashSet::new(),
         refresh_at: None,
         previous,
@@ -626,7 +639,13 @@ pub(super) fn prepare(
                     }
                 }
                 if lost_model {
-                    retire_characters(&mut players, |id| available.get(id) == Some(&false), &mut events);
+                    let mut retired = Vec::new();
+                    retire_characters(&mut players, |id| available.get(id) == Some(&false), &mut retired);
+                    if action["kind"] == "remove" {
+                        receipt.after.entry(index).or_default().extend(retired);
+                    } else {
+                        events.extend(retired);
+                    }
                 }
                 let mut removed = players
                     .keys()
@@ -649,7 +668,7 @@ pub(super) fn prepare(
     // genuine arguments (including a supplied exit reason), but deliver once.
     // Index only reflected lifecycle events; reverse traversal lets pop()
     // pair repeated transitions in receipt order without copying argument lists.
-    if !receipt.events.is_empty() {
+    if !receipt.events.is_empty() || !receipt.after.is_empty() {
         let mut reflected: HashMap<(&str, &str, &str), Vec<&Json>> = HashMap::new();
         for row in actions.iter().rev().filter(|a| a["kind"] == "event" && fresh(a)) {
             let Some(name @ ("PlayerAdded" | "PlayerRemoving" | "CharacterAdded" | "CharacterRemoving"))
@@ -660,8 +679,10 @@ pub(super) fn prepare(
             reflected.entry((source, name, target)).or_insert_with(Vec::new).push(row);
         }
         if !reflected.is_empty() {
-            let mut ordered = receipt.events.iter_mut().collect::<Vec<_>>();
-            ordered.sort_unstable_by_key(|(index, _)| **index);
+            let mut ordered = receipt.events.iter_mut().map(|(index, events)| ((*index, false), events))
+                .chain(receipt.after.iter_mut().map(|(index, events)| ((*index, true), events)))
+                .collect::<Vec<_>>();
+            ordered.sort_unstable_by_key(|(at, _)| *at);
             for (_, events) in ordered {
                 for event in events {
                     let Some(target) = event.target.as_deref() else { continue };

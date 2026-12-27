@@ -87,6 +87,8 @@ pub(crate) struct State {
     depth: Cell<u32>,
     /// Threads to run at the safe point, oldest first.
     pending: RefCell<Vec<Thread>>,
+    /// Where the outermost API call's deliveries start in `pending`.
+    base: Cell<usize>,
     /// While set, fires stay deferred (a RemoteEvent's held events).
     deferred_only: Cell<u32>,
     /// Handlers started from the queue that have not yet yielded or ended.
@@ -95,6 +97,10 @@ pub(crate) struct State {
     /// (with every drain nested in it) has started.
     burst_started: Cell<Option<std::time::Instant>>,
     burst_runs: Cell<u32>,
+    /// How many `safe_point`s ran handlers that changed an instance's name,
+    /// parent or existence: an operation that lists what it works on once can
+    /// tell whether a handler may have changed it since.
+    safe_point_changes: Cell<u64>,
 }
 
 pub(crate) type StateRef = Rc<State>;
@@ -168,20 +174,90 @@ pub(crate) fn api_call<R>(lua: &Lua, f: impl FnOnce() -> mlua::Result<R>) -> mlu
     let Some(state) = state(lua) else { return f() };
     let outer = state.depth.get();
     let mark = state.pending.borrow().len();
+    // A handler a `safe_point` runs is outermost again: its own calls keep
+    // their deliveries apart from the operation it runs inside.
+    let base = (outer == 0).then(|| state.base.replace(mark));
     state.depth.set(outer + 1);
-    struct Restore(StateRef, u32);
+    struct Restore(StateRef, u32, Option<usize>);
     impl Drop for Restore {
         fn drop(&mut self) {
             self.0.depth.set(self.1);
+            if let Some(base) = self.2 {
+                self.0.base.set(base);
+            }
         }
     }
-    let restore = Restore(state.clone(), outer);
+    let restore = Restore(state.clone(), outer, base);
     let result = f();
-    drop(restore);
     if outer == 0 {
+        state.depth.set(outer);
         drain_from(lua, &state, mark);
     }
+    drop(restore);
     result
+}
+
+/// Whether an operation that fires one event after another, called now, may
+/// run each event's handlers right after that event (`safe_point`), as a
+/// real client does in an Immediate place: it is the outermost API call
+/// (made by Lua directly, with no Rust frame of another call under it), not
+/// desynchronized, and every fire it makes would be Immediate.
+pub(crate) fn may_run_inline(lua: &Lua, ctx: &WorldRef) -> bool {
+    let Some(state) = state(lua) else { return false };
+    state.depth.get() == 1
+        && state.deferred_only.get() == 0
+        && !super::scheduler::is_parallel(lua)
+        && signal_behavior(ctx).immediate()
+}
+
+/// How many `safe_point`s have run handlers or waiting threads that changed
+/// some instance's name, parent or existence. When it has not moved across a
+/// step of an operation, no script changed the hierarchy in it.
+pub(crate) fn safe_point_changes(lua: &Lua) -> u64 {
+    state(lua).map_or(0, |state| state.safe_point_changes.get())
+}
+
+/// A point between two events of such an operation (one `may_run_inline`
+/// allowed), where it holds no borrow: start the handlers and waiting threads
+/// the events so far reached, each up to its first yield, before the
+/// operation goes on. A real client runs them inside each fire, so they see
+/// the operation half done (a Destroying handler finds the instance still
+/// parented, a ChildRemoved one finds it unparented with its children still
+/// attached), and what they connect on the way gets the operation's later
+/// events.
+pub(crate) fn safe_point(lua: &Lua) {
+    let Some(state) = state(lua) else { return };
+    if state.depth.get() != 1 {
+        return;
+    }
+    let mark = state.base.get();
+    if state.pending.borrow().len() <= mark {
+        return;
+    }
+    let before = header_epoch(lua);
+    // What the handlers call is outermost, as after the operation returns.
+    state.depth.set(0);
+    struct Reenter<'a>(&'a State);
+    impl Drop for Reenter<'_> {
+        fn drop(&mut self) {
+            self.0.depth.set(1);
+        }
+    }
+    let reenter = Reenter(&state);
+    drain_from(lua, &state, mark);
+    drop(reenter);
+    if before.is_none() || header_epoch(lua) != before {
+        state.safe_point_changes.set(state.safe_point_changes.get().wrapping_add(1));
+    }
+}
+
+/// The header epoch of the world `lua` runs in (`NodeMap::header_epoch`:
+/// the same value means no instance was renamed, moved, made or destroyed),
+/// None when it cannot be read.
+fn header_epoch(lua: &Lua) -> Option<u64> {
+    let world = lua.app_data_ref::<std::rc::Weak<std::cell::RefCell<super::world::World>>>()?.upgrade()?;
+    let world = world.try_borrow().ok()?;
+    Some(world.nodes.header_epoch())
 }
 
 /// Handlers nested inside handlers (each one level of native stack: about

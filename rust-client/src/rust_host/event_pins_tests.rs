@@ -332,7 +332,7 @@ fn children_removed_with_their_pinned_parent_wait_with_it() {
         frame(&lua, &ctx, &sched);
         assert_eq!(log(&lua), "speed:120,parent:Ray_Ignore,later:nil", "children_first={children_first}");
         assert_eq!(rocket_parent(&lua), "nil");
-        assert!(!ctx.borrow().nodes.is_live("speed"));
+        assert!(!world::in_data_model(&ctx.borrow(), "speed"));
     }
 }
 
@@ -348,7 +348,7 @@ fn a_child_removed_before_the_event_is_not_held() {
     batch.push(remove(15));
     receive(&lua, &ctx, batch);
     assert_eq!(event_pins::held_count(&lua), 1);
-    assert!(!ctx.borrow().nodes.is_live("speed"));
+    assert!(!world::in_data_model(&ctx.borrow(), "speed"));
     frame(&lua, &ctx, &sched);
     frame(&lua, &ctx, &sched);
     assert_eq!(log(&lua), "speed:nil,parent:Ray_Ignore,later:nil");
@@ -379,11 +379,13 @@ fn an_earlier_hold_running_out_keeps_what_a_later_event_handed_over() {
     event_pins::expire_oldest(&lua);
     event_pins::release_due(&lua, &ctx).unwrap();
     assert_eq!(event_pins::held_count(&lua), 1);
-    assert!(ctx.borrow().nodes.is_live("car"));
+    assert!(world::in_data_model(&ctx.borrow(), "car"));
     frame(&lua, &ctx, &sched);
     assert_eq!(log(&lua), "Car:Workspace,Seat:Car");
-    assert!(!ctx.borrow().nodes.is_live("car"));
-    assert!(!ctx.borrow().nodes.is_live("seat"));
+    // The removal took the car out of the DataModel, its seat still in it.
+    assert!(!world::in_data_model(&ctx.borrow(), "car"));
+    assert!(!world::in_data_model(&ctx.borrow(), "seat"));
+    assert_eq!(ctx.borrow().nodes.parent("seat"), Some(Some("car".to_owned())));
 }
 
 /// The ready-queue scan behind every release answers each range at once.
