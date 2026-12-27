@@ -89,12 +89,15 @@ pub enum MeshKey {
     Ball,
     /// SpecialMesh MeshType Head: a cylinder with rounded edges.
     Head,
+    /// A box with rounded edges: the stand-in for a mesh that can't load
+    /// (it reads as "a thing this big" rather than as a brick).
+    Rounded,
     /// A mesh asset (RSM1), by Roblox asset id.
     Asset(u64),
 }
 
 impl MeshKey {
-    pub const PRIMITIVES: [MeshKey; 7] = [MeshKey::Block, MeshKey::Wedge, MeshKey::CornerWedge, MeshKey::CylinderX, MeshKey::CylinderY, MeshKey::Ball, MeshKey::Head];
+    pub const PRIMITIVES: [MeshKey; 8] = [MeshKey::Block, MeshKey::Wedge, MeshKey::CornerWedge, MeshKey::CylinderX, MeshKey::CylinderY, MeshKey::Ball, MeshKey::Head, MeshKey::Rounded];
 
     /// The CPU mesh of a primitive (`None` for assets).
     pub fn primitive(self) -> Option<CpuMesh> {
@@ -106,6 +109,7 @@ impl MeshKey {
             MeshKey::CylinderY => cylinder(false, 32),
             MeshKey::Ball => sphere(32, 20),
             MeshKey::Head => head(28),
+            MeshKey::Rounded => rounded_box(0.18, 4),
             MeshKey::Asset(_) => return None,
         })
     }
@@ -127,6 +131,52 @@ pub fn block() -> CpuMesh {
         let (u, v) = (u * 0.5, v * 0.5);
         m.polygon(&[c - u - v, c + u - v, c + u + v, c - u + v], Vec3::ZERO);
     }
+    m
+}
+
+/// A unit cube with edges rounded at `radius` (of 0.5), each face a grid
+/// whose rim bends round: every point of a subdivided cube pulled onto the
+/// rounded surface (`steps` grid cells across each bend).
+pub fn rounded_box(radius: f32, steps: u32) -> CpuMesh {
+    let r = radius.clamp(0.01, 0.5);
+    let inner = 0.5 - r;
+    // Grid coordinates along one face edge: dense at the bends, one span across the flat middle.
+    let mut ticks: Vec<f32> = Vec::new();
+    for k in 0..=steps {
+        ticks.push(-0.5 + r * k as f32 / steps as f32);
+    }
+    for k in 0..=steps {
+        ticks.push(inner + r * k as f32 / steps as f32);
+    }
+    ticks.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
+    let n = ticks.len() as u32;
+    let mut m = CpuMesh::default();
+    let axes = [
+        (Vec3::X, Vec3::Y, Vec3::Z),
+        (Vec3::NEG_X, Vec3::Z, Vec3::Y),
+        (Vec3::Y, Vec3::Z, Vec3::X),
+        (Vec3::NEG_Y, Vec3::X, Vec3::Z),
+        (Vec3::Z, Vec3::X, Vec3::Y),
+        (Vec3::NEG_Z, Vec3::Y, Vec3::X),
+    ];
+    for (face, u, v) in axes {
+        let base = m.vertices.len() as u32;
+        for &b in &ticks {
+            for &a in &ticks {
+                let on_cube = face * 0.5 + u * a + v * b;
+                let core = on_cube.clamp(Vec3::splat(-inner), Vec3::splat(inner));
+                let normal = (on_cube - core).normalize_or(face);
+                m.push(core + normal * r, normal);
+            }
+        }
+        for j in 0..n - 1 {
+            for i in 0..n - 1 {
+                let a = base + j * n + i;
+                m.indices.extend([a, a + 1, a + n + 1, a, a + n + 1, a + n]);
+            }
+        }
+    }
+    m.orient();
     m
 }
 

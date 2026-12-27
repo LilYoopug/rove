@@ -237,6 +237,26 @@ impl Viewer {
         })
     }
 
+    /// Meshes that came with a frame: a scene_pull answer's `mesh`, decoded
+    /// (the "RMB1" container of RSM1 blobs). Answers how many were added.
+    pub fn add_meshes(&mut self, bytes: &[u8]) -> Result<u32, JsValue> {
+        let Some(inner) = self.inner.as_mut() else { return Ok(0) };
+        inner.viewer.add_meshes(bytes).map_err(|e| error(&format!("Those meshes couldn't be read: {e}")))
+    }
+
+    /// `{needed, ready, failed, missing}`: of the meshes the scene's parts are
+    /// drawn with now, how many the view has, can't get, and still waits for.
+    pub fn mesh_progress(&self) -> JsValue {
+        let Some(inner) = &self.inner else { return JsValue::NULL };
+        let p = inner.viewer.mesh_progress();
+        let o = Object::new();
+        set(&o, "needed", p.needed);
+        set(&o, "ready", p.ready);
+        set(&o, "failed", p.failed);
+        set(&o, "missing", p.missing);
+        o.into()
+    }
+
     /// The worker couldn't give that mesh: keep drawing its box.
     pub fn mesh_failed(&mut self, id: f64) {
         if let Some(inner) = self.inner.as_mut() {

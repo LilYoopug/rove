@@ -1,6 +1,7 @@
 //! The 3D view's mesh reader against damaged and random Roblox mesh files:
-//! `meshes::blob` (the engine's `decode_mesh` for versions 1.00-5.00, then
-//! the RSM1 limits) refuses or reads every input without a panic, in time
+//! `meshes::blob` (the 3D view's `decode_mesh_for_view` for versions
+//! 1.00-7.00, Draco geometry included, then the RSM1 limits) refuses or
+//! reads every input without a panic, in time
 //! proportional to its size, and what it accepts is a mesh the renderer can
 //! draw. Mesh bytes come from Roblox's asset delivery (anyone can upload a
 //! mesh), and a panic here would end the session worker's fetch thread.
@@ -207,11 +208,60 @@ fn modern_mesh(rng: &mut Rng) -> Vec<u8> {
     out
 }
 
+/// One chunk of a version 6.00/7.00 mesh.
+fn chunk(out: &mut Vec<u8>, name: &[u8; 8], version: u32, data: &[u8]) {
+    out.extend_from_slice(name);
+    u32le(out, version);
+    u32le(out, data.len() as u32);
+    out.extend_from_slice(data);
+}
+
+/// Version 6.00 or 7.00 with plain geometry (COREMESH 1), a LODS chunk and
+/// now and then chunks the view skips (SKINNING, FACS, unknown ones).
+fn chunked_mesh(rng: &mut Rng) -> Vec<u8> {
+    let version = if rng.chance(2) { "version 6.00\n" } else { "version 7.00\n" };
+    let (n, f) = (3 + rng.below(50) as u32, 1 + rng.below(50) as u32);
+    let mut core = Vec::new();
+    u32le(&mut core, n);
+    vertices(rng, &mut core, n, 40);
+    u32le(&mut core, f);
+    faces(rng, &mut core, n, f);
+    let mut out = version.as_bytes().to_vec();
+    if rng.chance(5) {
+        chunk(&mut out, b"HSRAVIS\0", 1, &[rng.byte(); 9]);
+    }
+    chunk(&mut out, b"COREMESH", 1, &core);
+    let lods = rng.below(4) as u32;
+    let mut l = Vec::new();
+    u16le(&mut l, rng.below(3) as u16);
+    l.push(rng.byte());
+    u32le(&mut l, lods);
+    lod_table(rng, &mut l, f, lods as u16);
+    chunk(&mut out, b"LODS\0\0\0\0", 1, &l);
+    if rng.chance(3) {
+        let junk: Vec<u8> = (0..rng.below(64)).map(|_| rng.byte()).collect();
+        chunk(&mut out, if rng.chance(2) { b"SKINNING" } else { b"FACS\0\0\0\0" }, 1, &junk);
+    }
+    out
+}
+
+/// A real version 7.00 mesh with Draco geometry (tests/fixtures/meshes).
+fn draco_fixture(rng: &mut Rng) -> Vec<u8> {
+    use std::io::Read as _;
+    let name = ["v7_00_draco", "v7_00_draco_lods", "v7_00_draco_skinned"][rng.below(3) as usize];
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/meshes").join(format!("{name}.mesh.gz"));
+    let mut out = Vec::new();
+    flate2::read::GzDecoder::new(std::fs::File::open(path).unwrap()).read_to_end(&mut out).unwrap();
+    out
+}
+
 fn mesh_file(rng: &mut Rng) -> Vec<u8> {
-    match rng.below(4) {
+    match rng.below(6) {
         0 => text_mesh(rng),
         1 => v2_mesh(rng),
         2 => v3_mesh(rng),
+        3 => chunked_mesh(rng),
+        4 => draco_fixture(rng),
         _ => modern_mesh(rng),
     }
 }
@@ -285,16 +335,19 @@ fn read(bytes: &[u8], slowest: &mut Duration) -> Result<(Vec<u8>, u32, u32), Str
 fn every_mesh_version_reads_back_through_the_blob_limits() {
     let mut rng = Rng(0x6d65_7368_0001);
     let mut slowest = Duration::ZERO;
-    let mut ok = [0u32; 4];
-    for _ in 0..400 {
-        let kind = rng.below(4) as usize;
+    let mut ok = [0u32; 6];
+    for _ in 0..600 {
+        let kind = rng.below(6) as usize;
         let bytes = match kind {
             0 => text_mesh(&mut rng),
             1 => v2_mesh(&mut rng),
             2 => v3_mesh(&mut rng),
-            _ => modern_mesh(&mut rng),
+            3 => modern_mesh(&mut rng),
+            4 => chunked_mesh(&mut rng),
+            _ => draco_fixture(&mut rng),
         };
-        // Generated floats include NaN and infinities (refused as a whole); the rest read.
+        // Generated floats include NaN and infinities: the vertices go with their faces
+        // (a mesh left without faces is refused); the rest read.
         if read(&bytes, &mut slowest).is_ok() {
             ok[kind] += 1;
         }
@@ -325,12 +378,13 @@ fn damaged_meshes_are_refused_or_read_never_a_panic() {
 fn noise_after_a_mesh_header_is_refused_never_a_panic() {
     let mut rng = Rng(0x6d65_7368_0003);
     let mut slowest = Duration::ZERO;
-    let headers: [&[u8]; 9] = [
+    let headers: [&[u8]; 13] = [
         b"version 1.00\n", b"version 1.01\n", b"version 2.00\n", b"version 3.00\n", b"version 3.01\n", b"version 4.00\n",
-        b"version 4.01\n", b"version 5.00\n", b"version 1.00\r\n",
+        b"version 4.01\n", b"version 5.00\n", b"version 1.00\r\n", b"version 6.00\n", b"version 7.00\n",
+        b"version 7.00\nCOREMESH\x02\0\0\0", b"version 7.00\nCOREMESH\x01\0\0\0",
     ];
     for _ in 0..20_000 * rounds() {
-        let mut bytes = if rng.chance(8) { Vec::new() } else { headers[rng.below(9) as usize].to_vec() };
+        let mut bytes = if rng.chance(8) { Vec::new() } else { headers[rng.below(13) as usize].to_vec() };
         let n = rng.below(400);
         bytes.extend((0..n).map(|_| rng.byte()));
         let _ = read(&bytes, &mut slowest);
@@ -393,4 +447,37 @@ fn big_and_extreme_meshes_stay_within_the_blob_limits() {
     modern.extend_from_slice(&[0; 200]);
     assert!(read(&modern, &mut slowest).is_err());
     assert!(slowest < Duration::from_secs(2), "the slowest took {slowest:?}");
+}
+
+#[test]
+fn damaged_draco_streams_are_refused_or_read_never_a_panic() {
+    // Draco is a compressed bitstream: every byte of it matters to the
+    // decoder. Real Roblox Draco meshes, damaged a byte or a span at a time
+    // (the size fields included), never panic or run away.
+    let mut rng = Rng(0x6d65_7368_0004);
+    let mut slowest = Duration::ZERO;
+    let (mut accepted, mut refused) = (0u64, 0u64);
+    for _ in 0..3_000 * rounds() {
+        let mut bytes = draco_fixture(&mut rng);
+        // Most edits inside the Draco stream (after the 13-byte header and the chunk head).
+        for _ in 0..1 + rng.below(3) {
+            let len = bytes.len();
+            if len < 32 {
+                break;
+            }
+            let at = 13 + 16 + rng.below((len - 29) as u64) as usize;
+            match rng.below(4) {
+                0 => bytes[at] ^= 1 << rng.below(8),
+                1 => bytes[at] = rng.byte(),
+                2 => bytes.truncate(at),
+                _ => mutate(&mut rng, &mut bytes),
+            }
+        }
+        match read(&bytes, &mut slowest) {
+            Ok(_) => accepted += 1,
+            Err(_) => refused += 1,
+        }
+    }
+    assert!(refused > 0, "accepted {accepted}, refused {refused}");
+    assert!(slowest < Duration::from_millis(500), "the slowest damaged Draco mesh took {slowest:?}");
 }
