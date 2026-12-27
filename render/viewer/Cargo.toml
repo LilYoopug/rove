@@ -61,6 +61,10 @@ name = "render_png"
 required-features = ["native"]
 
 [[example]]
+name = "material_gallery"
+required-features = ["native"]
+
+[[example]]
 name = "synth_scene"
 
 [profile.release]

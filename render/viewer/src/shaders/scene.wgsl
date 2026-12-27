@@ -117,6 +117,22 @@ fn shadow_at(world: vec3<f32>, n: vec3<f32>) -> f32 {
     return mix(sum, 1.0, smoothstep(0.82, 1.0, edge));
 }
 
+// ---------------------------------------------------------------------------
+// Materials: procedural surfaces for Roblox's named materials (materials.rs
+// `pattern`; no Roblox textures are shipped). Patterns live in the part's own
+// space in studs, so they move with the part and keep their size whatever the
+// part's size, as Roblox's material textures do.
+//
+// frame.light_dir.w is the detail level (materials.rs `detail_level`):
+//   0 flat colour (Low),
+//   1 patterns with bump from screen-space height derivatives (Medium, WebGL2),
+//   2 also triplanar blending on curved surfaces and the finest octaves (High).
+// Every pattern fades to its average as its features get smaller than a pixel
+// (`foot` = studs per pixel), so distant surfaces don't shimmer.
+
+const TAU: f32 = 6.2831853;
+const PI: f32 = 3.14159265;
+
 fn face_uv(p: vec3<f32>, n: vec3<f32>) -> vec2<f32> {
     let a = abs(n);
     if (a.y >= a.x && a.y >= a.z) {
@@ -129,112 +145,460 @@ fn face_uv(p: vec3<f32>, n: vec3<f32>) -> vec2<f32> {
 }
 
 struct Detail {
-    tint: f32,
+    // albedo multiplier
+    tint: vec3<f32>,
+    // studs above the surface (bump)
+    height: f32,
+    // added to the class's roughness
     rough: f32,
+    // multiplies the class's metalness (rust isn't metal)
+    metal: f32,
+    // cracked lava's glow
     glow: f32,
 }
 
-// Procedural surface detail for Roblox's named materials (no Roblox textures
-// are shipped): a brightness multiplier, a roughness change and a glow.
-fn detail(kind: u32, p: vec3<f32>, n: vec3<f32>) -> Detail {
-    var d = Detail(1.0, 0.0, 0.0);
-    let uv = face_uv(p, n);
+fn plain() -> Detail {
+    return Detail(vec3<f32>(1.0), 0.0, 0.0, 1.0, 0.0);
+}
+
+// 1 while features `freq` per stud are well over a pixel, 0 once they are under one.
+fn fade(freq: f32, foot: f32) -> f32 {
+    return 1.0 - smoothstep(0.18, 0.55, foot * freq);
+}
+
+// Centred value noise (-0.5..0.5) that fades out below a pixel.
+fn vn(p: vec3<f32>, freq: f32, foot: f32) -> f32 {
+    return (noise3(p * freq) - 0.5) * fade(freq, foot);
+}
+
+// Three octaves of centred noise.
+fn fbm(p: vec3<f32>, freq: f32, foot: f32) -> f32 {
+    return vn(p, freq, foot) + 0.5 * vn(p + vec3<f32>(5.2, 1.3, 7.1), freq * 2.03, foot) + 0.25 * vn(p + vec3<f32>(1.7, 9.2, 3.4), freq * 4.1, foot);
+}
+
+// 1 inside a line `half` studs wide around distance 0, anti-aliased over a pixel.
+fn groove(dist: f32, half: f32, foot: f32) -> f32 {
+    let w = max(foot, 0.0001);
+    return 1.0 - smoothstep(half - w * 0.5, half + w * 0.5, dist);
+}
+
+// The height profile of a groove: a soft V at least three pixels wide on each
+// side, so the bump (taken from screen-space derivatives) stays smooth.
+fn ramp(dist: f32, half: f32, foot: f32) -> f32 {
+    return 1.0 - smoothstep(0.0, half + max(foot * 3.0, half), dist);
+}
+
+// 0 on an edge rising to 1 three pixels (or 0.02 studs) away: for heights that
+// differ from cell to cell, so they meet at the edge without a step.
+fn shoulder(edge: f32, foot: f32) -> f32 {
+    return smoothstep(0.0, max(foot * 3.0, 0.02), edge);
+}
+
+fn hash2(c: vec2<i32>, salt: i32) -> f32 {
+    return hash3(vec3<i32>(c.x, c.y, salt));
+}
+
+// Cellular noise: x distance to the nearest point, y how far from the edge to
+// the next cell (0 on the edge), z the nearest cell's random id, w a second id.
+fn cells(q: vec2<f32>) -> vec4<f32> {
+    let i = vec2<i32>(floor(q));
+    let f = fract(q);
+    var d1 = 9.0;
+    var d2 = 9.0;
+    var id = vec2<f32>(0.0);
+    for (var y = -1; y <= 1; y = y + 1) {
+        for (var x = -1; x <= 1; x = x + 1) {
+            let c = i + vec2<i32>(x, y);
+            let o = vec2<f32>(hash2(c, 17), hash2(c, 29)) * 0.8 + 0.1;
+            let r = vec2<f32>(f32(x), f32(y)) + o - f;
+            let d = dot(r, r);
+            if (d < d1) {
+                d2 = d1;
+                d1 = d;
+                id = vec2<f32>(hash2(c, 41), hash2(c, 53));
+            } else if (d < d2) {
+                d2 = d;
+            }
+        }
+    }
+    let a = sqrt(d1);
+    return vec4<f32>(a, (sqrt(d2) - a) * 0.5, id.x, id.y);
+}
+
+// A stone-like surface of cells `size` studs across: gaps, domed tops, per-stone colour.
+fn stones(c: vec4<f32>, p: vec3<f32>, size: f32, gap: f32, foot: f32, spread: f32) -> Detail {
+    var d = plain();
+    let edge = c.y * size;
+    let k = fade(1.0 / size, foot);
+    let g = groove(edge, gap, foot) * k;
+    let stone = 0.8 + spread * (c.z - 0.5) * 2.0 * k + 0.08 * fbm(p, 3.0, foot);
+    let warm = vec3<f32>(1.0 + 0.06 * (c.w - 0.5), 1.0, 1.0 - 0.06 * (c.w - 0.5));
+    d.tint = mix(vec3<f32>(stone + 0.2) * warm, vec3<f32>(0.5), g);
+    d.height = (smoothstep(0.0, size * 0.35, edge) * 0.06 * size - ramp(edge, gap, foot) * 0.03) * k + 0.01 * fbm(p, 3.0, foot);
+    d.rough = g * 0.15;
+    return d;
+}
+
+// How many cells a stud the cellular patterns use (0: the pattern has none),
+// and how much noise warps them. One `cells` call per pattern keeps the
+// shader small (drivers inline every call).
+fn cell_scale(kind: u32) -> vec3<f32> {
+    switch kind {
+        case 7u: { return vec3<f32>(0.74, 0.74, 0.0); }
+        case 14u: { return vec3<f32>(1.8, 1.8, 0.4); }
+        case 15u: { return vec3<f32>(0.55, 0.55, 0.5); }
+        case 16u: { return vec3<f32>(1.8, 1.8, 0.0); }
+        case 17u: { return vec3<f32>(0.3, 0.75, 0.35); }
+        case 23u: { return vec3<f32>(0.5, 0.5, 0.6); }
+        case 26u: { return vec3<f32>(1.4, 1.4, 0.0); }
+        case 27u: { return vec3<f32>(3.0, 3.0, 0.0); }
+        default: { return vec3<f32>(0.0); }
+    }
+}
+
+// One pattern evaluated with one set of face coordinates.
+fn pattern(kind: u32, uv: vec2<f32>, p: vec3<f32>, foot: f32, fine: f32) -> Detail {
+    var d = plain();
+    var c = vec4<f32>(0.0);
+    let cs = cell_scale(kind);
+    if (cs.x > 0.0) {
+        c = cells(uv * cs.xy + vec2<f32>(noise3(p * 0.6)) * cs.z);
+    }
     switch kind {
         case 1u: {
-            // Plastic: a faint grain.
-            d.tint = 0.975 + 0.05 * noise3(p * 3.0);
+            // Plastic: today's Roblox plastic is nearly flat, a faint mottle.
+            d.tint = vec3<f32>(1.0 + 0.03 * vn(p, 1.7, foot) + 0.02 * vn(p, 7.0, foot) * fine);
         }
-        case 2u, 3u: {
-            // Wood / WoodPlanks: rings along the part's X axis.
-            let g = length(p.yz) * 1.6 + noise3(p * vec3<f32>(0.25, 1.5, 1.5)) * 2.0;
-            d.tint = 0.84 + 0.16 * (0.5 + 0.5 * sin(g * 6.2832)) + 0.05 * (noise3(p * vec3<f32>(0.5, 6.0, 6.0)) - 0.5);
-            if (kind == 3u) {
-                let row = floor(uv.y / 1.0);
-                let seam_v = fract(uv.y);
-                let shift = hash3(vec3<i32>(i32(row), 7, 3)) * 4.0;
-                let seam_u = fract((uv.x + shift) / 4.0);
-                if (seam_v < 0.04 || seam_u < 0.008) {
-                    d.tint = d.tint * 0.62;
-                }
-                d.tint = d.tint * (0.9 + 0.2 * hash3(vec3<i32>(i32(row), i32(floor((uv.x + shift) / 4.0)), 1)));
-            }
+        case 2u: {
+            // Wood: long streaky grain along the face, gently warped.
+            let warp = noise3(p * 0.3) * 1.6 + 0.3 * noise3(vec3<f32>(uv.x * 0.35, uv.y * 3.0, p.y + p.x));
+            let g = uv.y * 2.4 + warp;
+            let s = 0.5 + 0.5 * sin(g * TAU);
+            let rings = pow(s, 3.0) * fade(2.4, foot);
+            let streak = vn(vec3<f32>(uv.x * 0.5, uv.y * 22.0, 0.5), 1.0, foot * 22.0) * fine;
+            let k = 1.0 - 0.24 * rings + 0.12 * streak;
+            d.tint = vec3<f32>(k * 1.06, k * 1.04, k * 1.02) * mix(vec3<f32>(1.0), vec3<f32>(0.94, 0.9, 0.86), rings);
+            d.height = -rings * 0.006 + streak * 0.004;
+            d.rough = 0.06;
+        }
+        case 3u: {
+            // WoodPlanks: boards a stud wide, 4 to 6 long, staggered, with dark seams.
+            let row = floor(uv.y);
+            let shift = hash3(vec3<i32>(i32(row), 7, 3)) * 6.0;
+            let len = 4.0 + 2.0 * hash3(vec3<i32>(i32(row), 9, 5));
+            let u = uv.x + shift;
+            let board = floor(u / len);
+            let fu = u - board * len;
+            let fv = uv.y - row;
+            let k = fade(1.0, foot);
+            let seam = max(groove(min(fv, 1.0 - fv), 0.03, foot), groove(min(fu, len - fu), 0.025, foot)) * k;
+            let b = hash3(vec3<i32>(i32(row), i32(board), 1));
+            let gp = vec3<f32>(u * 0.4, fv * 5.0 + b * 13.0, b * 7.0);
+            let grain = 0.5 + 0.5 * sin((fv * 3.0 + noise3(gp) * 2.2) * TAU);
+            let streak = vn(vec3<f32>(u * 0.6, fv * 26.0, b * 5.0), 1.0, foot * 26.0) * fine;
+            let shade = (0.88 + 0.22 * b) * (1.0 - 0.14 * grain * fade(3.0, foot)) + 0.08 * streak;
+            d.tint = mix(vec3<f32>(shade), vec3<f32>(0.42, 0.38, 0.36), seam);
+            let seam_h = max(ramp(min(fv, 1.0 - fv), 0.03, foot), ramp(min(fu, len - fu), 0.025, foot)) * k;
+            d.height = -seam_h * 0.03 - grain * 0.004 + streak * 0.003;
+            d.rough = 0.05 + seam * 0.2;
         }
         case 4u: {
-            // Brick: 2 x 1 studs, every other row shifted, lighter mortar.
-            let row = floor(uv.y);
+            // Brick: 2 x 2/3 stud bricks in running bond, recessed lighter mortar.
+            let h = 2.0 / 3.0;
+            let row = floor(uv.y / h);
             let x = uv.x * 0.5 + 0.5 * (row - 2.0 * floor(row * 0.5));
-            let fy = fract(uv.y);
-            let fx = fract(x);
-            if (fy < 0.09 || fx < 0.045) {
-                d.tint = 1.22;
-                d.rough = 0.2;
-            } else {
-                d.tint = 0.86 + 0.18 * hash3(vec3<i32>(i32(row), i32(floor(x)), 5)) + 0.06 * (noise3(p * 4.0) - 0.5);
-            }
+            let col = floor(x);
+            let fy = (uv.y / h - row) * h;
+            let fx = (x - col) * 2.0;
+            let k = fade(1.5, foot);
+            let mortar = max(groove(min(fy, h - fy), 0.045, foot), groove(min(fx, 2.0 - fx), 0.045, foot)) * k;
+            let b = hash3(vec3<i32>(i32(row), i32(col), 5));
+            let b2 = hash3(vec3<i32>(i32(row), i32(col), 6));
+            let face = (0.82 + 0.24 * b) * k + (1.0 - k) * 0.94 + 0.07 * fbm(p, 4.0, foot);
+            let hue = vec3<f32>(1.0 + 0.08 * (b2 - 0.5), 1.0 - 0.04 * (b2 - 0.5), 1.0 - 0.08 * (b2 - 0.5));
+            d.tint = mix(vec3<f32>(face) * hue, vec3<f32>(1.32, 1.3, 1.26), mortar);
+            let mortar_h = max(ramp(min(fy, h - fy), 0.045, foot), ramp(min(fx, 2.0 - fx), 0.045, foot)) * k;
+            d.height = -mortar_h * 0.04 + 0.006 * fbm(p, 4.0, foot);
+            d.rough = 0.04 + mortar * 0.2;
         }
         case 5u: {
-            // Marble: veins.
-            let s = abs(sin(p.x * 0.8 + p.y * 0.6 + p.z * 0.4 + noise3(p * 0.45) * 5.0));
-            d.tint = 0.95 - 0.28 * pow(1.0 - s, 14.0) + 0.04 * noise3(p * 2.0);
+            // Marble: polished, soft clouds and thin dark veins.
+            let w = fbm(p, 0.35, foot) * 5.0;
+            let v1 = abs(sin(p.x * 0.45 + p.y * 0.32 + p.z * 0.21 + w));
+            let v2 = abs(sin(p.x * 0.2 - p.y * 0.55 + p.z * 0.37 + w * 1.3 + 1.7));
+            let vein = (pow(1.0 - v1, 16.0) + 0.5 * pow(1.0 - v2, 24.0)) * fade(1.2, foot);
+            let cloud = 0.04 * fbm(p, 0.8, foot);
+            d.tint = vec3<f32>(0.98 + cloud - 0.32 * vein) * mix(vec3<f32>(1.0), vec3<f32>(0.96, 0.97, 1.0), vein);
+            d.rough = -0.18;
         }
         case 6u: {
-            // DiamondPlate: raised diamonds.
-            let c = fract(uv * vec2<f32>(1.25, 0.625)) - 0.5;
-            let r = abs(c.x * 2.0) + abs(c.y);
-            d.tint = select(0.9, 1.12, r < 0.28);
+            // DiamondPlate: tread plate, raised bars alternating ±45 degrees.
+            let s = 0.75;
+            let q = uv / s;
+            let ci = vec2<i32>(floor(q));
+            let f = fract(q) - 0.5;
+            let flip = ((ci.x + ci.y) & 1) == 1;
+            let dir = select(vec2<f32>(0.7071, -0.7071), vec2<f32>(0.7071, 0.7071), flip);
+            let along = dot(f, dir);
+            let across = dot(f, vec2<f32>(-dir.y, dir.x));
+            let e = sqrt((along * along) / 0.13 + (across * across) / 0.0049);
+            let k = fade(1.0 / s, foot);
+            let bar = (1.0 - smoothstep(0.8, 1.0 + foot / (s * 0.07), e)) * k;
+            let brushed = vn(vec3<f32>(uv.x * 0.5, uv.y * 30.0, 0.0), 1.0, foot * 30.0) * fine;
+            d.tint = vec3<f32>(0.94 + 0.16 * bar + 0.05 * brushed);
+            d.height = (1.0 - smoothstep(0.5, 1.0 + 3.0 * foot / (s * 0.07), e)) * k * 0.03;
+            d.rough = -0.06 * bar;
         }
         case 7u: {
-            // Cobblestone: irregular stones.
-            let q = uv * 0.9;
-            let row = floor(q.y);
-            let x = q.x + hash3(vec3<i32>(i32(row), 11, 2)) * 0.7;
-            let cell = vec3<i32>(i32(floor(x)), i32(row), 4);
-            let f = vec2<f32>(fract(x), fract(q.y));
-            let edge = min(min(f.x, 1.0 - f.x), min(f.y, 1.0 - f.y));
-            d.tint = select(0.55, 0.78 + 0.32 * hash3(cell), edge > 0.07) + 0.06 * (noise3(p * 3.0) - 0.5);
+            // Cobblestone: rounded stones of different sizes and shades, dark gaps.
+            d = stones(c, p, 1.35, 0.06, foot, 0.14);
         }
-        case 8u: {
-            // Grass / LeafyGrass.
-            d.tint = 0.82 + 0.26 * noise3(p * 2.4) * (0.6 + 0.4 * noise3(p * 0.5));
+        case 8u, 26u: {
+            // Grass / LeafyGrass: patchy green, yellower in places, fine blades.
+            let patches = fbm(p, 0.22, foot);
+            let blades = vn(p * vec3<f32>(1.0, 0.6, 1.0), 12.0, foot) * (0.4 + 0.6 * fine) + 0.7 * vn(p, 5.0, foot) + 0.4 * vn(p, 2.2, foot);
+            var t = vec3<f32>(0.98 + 0.5 * patches + 0.34 * blades);
+            t = t * mix(vec3<f32>(1.0), vec3<f32>(1.14, 1.06, 0.68), smoothstep(0.05, 0.35, patches));
+            d.tint = t;
+            d.height = blades * 0.015;
+            d.rough = 0.08;
+            if (kind == 26u) {
+                // LeafyGrass: clumps of leaves.
+                let leaf = smoothstep(0.02, 0.12, c.y) * fade(1.4, foot);
+                d.tint = d.tint * (0.86 + 0.26 * leaf * (0.6 + 0.4 * c.z));
+                d.height = d.height + leaf * 0.03;
+            }
         }
         case 9u: {
-            // Fabric: a weave.
-            let w = fract(uv * 6.0);
-            let a = select(0.0, 1.0, w.x > 0.5);
-            let b = select(0.0, 1.0, w.y > 0.5);
-            d.tint = 0.9 + 0.1 * abs(a - b) + 0.05 * (noise3(p * 8.0) - 0.5);
+            // Fabric: plain weave, 4 threads a stud, a little fuzz.
+            let q = uv * 4.0;
+            let id = vec2<i32>(floor(q));
+            let a = fract(q);
+            let over = ((id.x + id.y) & 1) == 0;
+            // Across the thread it is round; along it, it dips where it goes under.
+            let thread = select(sin(PI * a.y) * (0.55 + 0.45 * sin(PI * a.x)), sin(PI * a.x) * (0.55 + 0.45 * sin(PI * a.y)), over);
+            let k = fade(4.0, foot);
+            let fuzz = vn(p, 14.0, foot) * fine;
+            d.tint = vec3<f32>((0.86 + 0.16 * thread) * k + 0.94 * (1.0 - k) + 0.06 * fuzz);
+            d.height = thread * 0.012 * k;
+            d.rough = 0.1;
         }
         case 10u: {
-            // Rock, Granite, Slate, Basalt: coarse noise.
-            d.tint = 0.76 + 0.3 * noise3(p * 1.1) + 0.12 * (noise3(p * 4.5) - 0.5);
+            // Rock, Basalt: coarse lumps and dark cracks.
+            let n = fbm(p, 0.55, foot);
+            let crack = groove(abs(noise3(p * 0.7 + 3.1) - 0.5), 0.02, foot * 0.7) * fade(0.7, foot);
+            d.tint = vec3<f32>(0.96 + 0.6 * n - 0.35 * crack + 0.08 * vn(p, 6.0, foot) * fine);
+            d.height = n * 0.18 - ramp(abs(noise3(p * 0.7 + 3.1) - 0.5), 0.02, foot * 0.7) * fade(0.7, foot) * 0.04;
+            d.rough = 0.05;
         }
         case 11u: {
-            // Concrete, Pavement, Asphalt, Limestone, Sandstone: fine speckle.
-            d.tint = 0.9 + 0.12 * noise3(p * 2.5) + 0.08 * (noise3(p * 12.0) - 0.5);
+            // Concrete, Limestone: blotches, fine speckle, small dark pores.
+            let blot = fbm(p, 0.4, foot);
+            let speck = vn(p, 9.0, foot) * fine;
+            let pore = smoothstep(0.84, 0.9, noise3(p * 11.0 + 11.0)) * fade(11.0, foot);
+            d.tint = vec3<f32>(0.99 + 0.22 * blot + 0.12 * speck - 0.14 * pore);
+            d.height = -pore * 0.01 + speck * 0.004;
         }
         case 12u: {
-            // Sand, Snow, Salt, Ground, Mud.
-            d.tint = 0.92 + 0.1 * noise3(p * 6.0);
+            // Sand: fine grains and soft wind ripples.
+            let grain = vn(p, 11.0, foot) * fine + 0.5 * vn(p, 5.0, foot);
+            let rip = sin((p.x * 0.9 + p.z * 0.35 + noise3(p * 0.3) * 2.5) * TAU) * fade(0.9, foot);
+            d.tint = vec3<f32>(0.97 + 0.16 * grain + 0.035 * rip + 0.1 * fbm(p, 0.15, foot));
+            d.height = rip * 0.025 + grain * 0.006;
+            d.rough = 0.1;
         }
         case 13u: {
-            // CorrodedMetal: rust patches.
-            let r = smoothstep(0.48, 0.7, noise3(p * 0.9));
-            d.tint = mix(1.0, 0.62, r);
+            // CorrodedMetal: rust patches (orange-brown, rough, not shiny) and pits.
+            let r = smoothstep(0.08, 0.26, fbm(p, 0.6, foot) + 0.12 * vn(p, 5.0, foot));
+            let pit = smoothstep(0.8, 0.88, noise3(p * 7.0)) * fade(7.0, foot);
+            let rust = vec3<f32>(0.95, 0.6, 0.4) * (0.42 + 0.22 * noise3(p * 3.0));
+            d.tint = mix(vec3<f32>(1.0 + 0.05 * vn(p, 2.0, foot)), rust, r) * (1.0 - 0.25 * pit);
+            d.height = r * 0.012 - pit * 0.015;
             d.rough = r * 0.5;
+            d.metal = 1.0 - r * 0.9;
         }
         case 14u: {
-            // Foil: crinkles.
-            d.tint = 0.84 + 0.32 * noise3(p * 3.5);
+            // Foil: crumpled facets that catch the light one by one.
+            let k = fade(1.8, foot);
+            // Each facet is a plane at its own tilt: the bump turns it as a whole.
+            let tilt = (c.z - 0.5) * uv.x + (c.w - 0.5) * uv.y;
+            d.tint = vec3<f32>(0.92 + 0.16 * c.z * k);
+            d.height = tilt * 0.05 * k * shoulder(c.y / 1.8, foot);
         }
         case 15u: {
-            // CrackedLava: dark rock, glowing cracks.
-            let c = 1.0 - smoothstep(0.0, 0.05, abs(noise3(p * 0.9) - 0.5));
-            d.tint = 0.55 + 0.15 * noise3(p * 3.0);
-            d.glow = c;
+            // CrackedLava: dark rock plates, glowing cracks between them.
+            let crack = groove(c.y / 0.55, 0.09, foot) * fade(0.55, foot);
+            // (lava_cracks below draws the same cracks for the glow image.)
+            d.tint = vec3<f32>(0.6 + 0.25 * c.z + 0.12 * vn(p, 3.0, foot));
+            d.height = -ramp(c.y / 0.55, 0.09, foot) * fade(0.55, foot) * 0.06 + 0.02 * fbm(p, 1.5, foot);
+            d.glow = crack;
+            d.rough = 0.05;
+        }
+        case 16u: {
+            // Pebble: small rounded stones packed close.
+            d = stones(c, p, 0.55, 0.035, foot, 0.2);
+        }
+        case 17u: {
+            // Slate: flat stacked shards in grey-blue layers with chipped edges.
+            let k = fade(0.75, foot);
+            let edge = groove(c.y / 0.75, 0.018, foot) * k;
+            let layer = floor(c.z * 4.0) / 4.0;
+            let flake = fbm(p * vec3<f32>(1.0, 2.5, 1.0), 1.2, foot);
+            d.tint = vec3<f32>(0.88 + 0.14 * layer * k + 0.14 * flake - 0.16 * edge) * vec3<f32>(0.98, 1.0, 1.03);
+            d.height = (layer * 0.03 * shoulder(c.y / 0.75, foot) - ramp(c.y / 0.75, 0.018, foot) * 0.012) * k + flake * 0.02;
+            d.rough = 0.04;
+        }
+        case 18u: {
+            // Granite: mottled, with black and white grains.
+            let s = noise3(p * 16.0);
+            let k = fade(16.0, foot) * (0.5 + 0.5 * fine);
+            let dark = smoothstep(0.3, 0.24, s) * k;
+            let light = smoothstep(0.72, 0.78, s) * k;
+            let mottle = fbm(p, 0.9, foot);
+            d.tint = vec3<f32>(1.0 + 0.2 * mottle - 0.42 * dark + 0.25 * light) * mix(vec3<f32>(1.0), vec3<f32>(1.04, 0.99, 0.95), smoothstep(-0.1, 0.2, mottle));
+            d.height = 0.004 * (light - dark);
+            d.rough = -0.1;
+        }
+        case 19u: {
+            // Pavement: square slabs, 4 studs, with grooves; concrete inside.
+            let q = uv / 4.0;
+            let id = vec2<i32>(floor(q));
+            let f = (q - floor(q)) * 4.0;
+            let k = fade(0.25, foot);
+            let gr = groove(min(min(f.x, 4.0 - f.x), min(f.y, 4.0 - f.y)), 0.06, foot) * k;
+            let slab = 0.92 + 0.12 * hash2(id, 9) * k + 0.08 * fbm(p, 0.8, foot) + 0.06 * vn(p, 9.0, foot) * fine;
+            d.tint = mix(vec3<f32>(slab), vec3<f32>(0.62), gr);
+            d.height = -ramp(min(min(f.x, 4.0 - f.x), min(f.y, 4.0 - f.y)), 0.06, foot) * k * 0.04;
+        }
+        case 20u: {
+            // Asphalt: dark aggregate, light and dark chips.
+            let s = noise3(p * 8.0);
+            let k = fade(8.0, foot);
+            d.tint = vec3<f32>(0.98 + 0.12 * fbm(p, 0.3, foot) + 0.3 * smoothstep(0.72, 0.82, s) * k - 0.2 * smoothstep(0.3, 0.2, s) * k + 0.06 * vn(p, 20.0, foot) * fine);
+            d.height = 0.006 * (s - 0.5) * k;
+            d.rough = 0.08;
+        }
+        case 21u: {
+            // Snow: soft drifts and a faint sparkle.
+            let drift = fbm(p, 0.25, foot);
+            let sparkle = smoothstep(0.9, 0.97, noise3(p * 13.0)) * fade(13.0, foot) * fine;
+            d.tint = vec3<f32>(1.0 + 0.06 * drift + 0.1 * sparkle) * vec3<f32>(0.98, 0.99, 1.02);
+            d.height = drift * 0.06;
+            d.rough = -0.25 * sparkle;
+        }
+        case 22u: {
+            // Metal: brushed along the face with fine scratches.
+            let brushed = vn(vec3<f32>(uv.x * 0.4, uv.y * 40.0, p.x + p.z), 1.0, foot * 40.0) * fine;
+            let scratch = groove(abs(noise3(vec3<f32>(uv * vec2<f32>(0.25, 2.2), 1.0)) - 0.5), 0.008, foot) * fade(2.2, foot);
+            d.tint = vec3<f32>(1.0 + 0.1 * brushed + 0.07 * fbm(p, 0.5, foot) + 0.1 * scratch);
+            d.height = brushed * 0.002;
+            d.rough = 0.05 * scratch;
+        }
+        case 23u: {
+            // Ice, Glacier: clear with faint white fractures.
+            let crack = groove(c.y / 0.5, 0.025, foot) * fade(0.5, foot);
+            let cloud = fbm(p, 0.5, foot);
+            d.tint = vec3<f32>(1.0 + 0.06 * cloud + 0.28 * crack);
+            d.height = cloud * 0.015 - ramp(c.y / 0.5, 0.025, foot) * fade(0.5, foot) * 0.003;
+            d.rough = crack * 0.25;
+        }
+        case 24u: {
+            // Sandstone: horizontal layers of sand.
+            let band = sin((p.y * 0.8 + noise3(p * vec3<f32>(0.25, 0.8, 0.25)) * 1.6) * TAU) * fade(0.8, foot);
+            let grain = vn(p, 10.0, foot) * fine + 0.5 * vn(p, 4.0, foot);
+            d.tint = vec3<f32>(0.98 + 0.07 * band + 0.12 * grain) * mix(vec3<f32>(1.0), vec3<f32>(1.04, 0.98, 0.92), 0.5 + 0.5 * band);
+            d.height = band * 0.015 + grain * 0.005;
+            d.rough = 0.05;
+        }
+        case 25u: {
+            // Ground, Mud: lumpy earth with darker damp patches.
+            let lump = fbm(p, 0.9, foot);
+            let damp = smoothstep(0.0, 0.25, fbm(p + 7.0, 0.2, foot));
+            d.tint = vec3<f32>(1.02 + 0.3 * lump + 0.08 * vn(p, 8.0, foot) * fine) * (1.0 - 0.2 * damp);
+            d.height = lump * 0.06;
+            d.rough = -0.15 * damp;
+        }
+        case 27u: {
+            // Salt: crystalline grains.
+            let k = fade(3.0, foot);
+            d.tint = vec3<f32>(0.97 + 0.1 * c.z * k + 0.05 * vn(p, 2.0, foot));
+            d.height = (c.z - 0.5) * c.x * 0.02 * k * shoulder(c.y / 3.0, foot);
+            d.rough = -0.12 * c.w * k;
         }
         default: {}
     }
     return d;
+}
+
+// Cracked lava's glowing cracks alone (the glow image).
+fn lava_cracks(uv: vec2<f32>, p: vec3<f32>, foot: f32) -> f32 {
+    let cs = cell_scale(15u);
+    let c = cells(uv * cs.xy + vec2<f32>(noise3(p * 0.6)) * cs.z);
+    return groove(c.y / 0.55, 0.09, foot) * fade(0.55, foot);
+}
+
+fn weigh(a: Detail, b: Detail, w: f32) -> Detail {
+    return Detail(a.tint + b.tint * w, a.height + b.height * w, a.rough + b.rough * w, a.metal + b.metal * w, a.glow + b.glow * w);
+}
+
+// The surface detail at a point of a part. On flat faces (and below level 2)
+// the face's own axis gives the coordinates; on curved surfaces at level 2
+// the three axes blend (triplanar) so there are no seams where they switch.
+fn surface(kind: u32, p: vec3<f32>, n: vec3<f32>, foot: f32, level: f32, curved: bool) -> Detail {
+    if (kind == 0u) {
+        return plain();
+    }
+    if (level < 0.5) {
+        // Flat colours; cracked lava keeps a dim glow so it still reads as lava.
+        if (kind == 15u) {
+            return Detail(vec3<f32>(0.7), 0.0, 0.0, 1.0, 0.12);
+        }
+        return plain();
+    }
+    let fine = select(0.0, 1.0, level > 1.5);
+    let a = abs(n);
+    let top = max(a.x, max(a.y, a.z));
+    var w = a * a * a * a;
+    w = w / (w.x + w.y + w.z);
+    if (level < 1.5 || top > 0.97 || !curved) {
+        // One projection: the face's own axis (also on flat faces at an angle,
+        // a wedge's slope: blending there would show the pattern twice).
+        w = select(select(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(1.0, 0.0, 0.0), a.x >= a.z), vec3<f32>(0.0, 1.0, 0.0), a.y >= a.x && a.y >= a.z);
+    }
+    // A loop, not three calls: one copy of the pattern code in the shader.
+    var d = Detail(vec3<f32>(0.0), 0.0, 0.0, 0.0, 0.0);
+    var total = 0.0;
+    for (var axis = 0; axis < 3; axis = axis + 1) {
+        let wa = w[axis];
+        if (wa > 0.02) {
+            var uv = p.xy;
+            if (axis == 0) {
+                uv = p.zy;
+            } else if (axis == 1) {
+                uv = p.xz;
+            }
+            d = weigh(d, pattern(kind, uv, p, foot, fine), wa);
+            total = total + wa;
+        }
+    }
+    let s = 1.0 / max(total, 0.0001);
+    return Detail(d.tint * s, d.height * s, d.rough * s, d.metal * s, d.glow * s);
+}
+
+// GGX specular (what Roblox's Future and ShadowMap lighting use), times pi so it
+// sits with this shader's diffuse (albedo * irradiance).
+fn ggx(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, rough: f32) -> f32 {
+    let h = normalize(l + v);
+    let a = max(rough * rough, 0.002);
+    let a2 = a * a;
+    let ndh = max(dot(n, h), 0.0);
+    let ndl = max(dot(n, l), 0.0);
+    let ndv = max(dot(n, v), 0.001);
+    let den = ndh * ndh * (a2 - 1.0) + 1.0;
+    let dist = a2 / (PI * den * den);
+    let k = a * 0.5;
+    let vis = 0.25 / ((ndl * (1.0 - k) + k) * (ndv * (1.0 - k) + k));
+    return min(PI * dist * vis, 60.0);
 }
 
 @fragment
@@ -242,11 +606,36 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     let mat_class = in.params.x;
     let reflectance = f32(in.params.y) / 255.0;
     let flags = in.params.z;
+    let level = frame.light_dir.w;
     var n = normalize(in.normal);
     var ln = in.local_normal;
     if (!front) {
         n = -n;
         ln = -ln;
+    }
+    // Screen-space derivatives, taken here in uniform control flow: the pixel's
+    // size on the part (studs), and the surface's slope for bump.
+    let dlx = dpdxFine(in.local);
+    let dly = dpdyFine(in.local);
+    let foot = max(length(dlx), length(dly));
+    // Curved where the normal turns from pixel to pixel (a radius under ~500 studs).
+    let bend = length(dpdxFine(ln)) + length(dpdyFine(ln));
+    let d = surface(in.params.w, in.local, ln, foot, level, bend > foot * 0.002);
+    let dwx = dpdxFine(in.world);
+    let dwy = dpdyFine(in.world);
+    let dhx = dpdxFine(d.height);
+    let dhy = dpdyFine(d.height);
+    if (level > 0.5) {
+        // Bump: tilt the normal by the height's screen-space gradient (Mikkelsen's
+        // surface gradient), as much as the slope says, never past grazing.
+        let r1 = cross(dwy, n);
+        let r2 = cross(n, dwx);
+        let det = dot(dwx, r1);
+        if (abs(det) > 1e-12) {
+            let grad = sign(det) * (dhx * r1 + dhy * r2);
+            let bent = normalize(abs(det) * n - grad);
+            n = select(n, bent, dot(bent, n) > 0.2);
+        }
     }
     if ((flags & FLAG_TRUSS) != 0u) {
         // A truss is a lattice: keep the bars of each 2-stud cell.
@@ -259,18 +648,17 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     let to_cam = frame.camera.xyz - in.world;
     let dist = length(to_cam);
     let v = to_cam / max(dist, 0.0001);
-    let d = detail(in.params.w, in.local, ln);
     var albedo = to_linear(in.color.rgb) * d.tint;
     var alpha = in.color.a;
 
-    var rough = 0.62;
-    var spec = 0.35;
+    var rough = 0.55;
+    var spec = 0.5;
     var metal = 0.0;
     var emissive = vec3<f32>(0.0);
     switch mat_class {
         case 1u: {
-            rough = 0.38;
-            spec = 0.55;
+            rough = 0.34;
+            spec = 0.6;
         }
         case 2u: {
             // Neon glows in its own colour and barely takes light.
@@ -280,32 +668,34 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
             spec = 0.2;
         }
         case 3u: {
-            rough = 0.05;
+            rough = 0.04;
             spec = 1.0;
         }
         case 4u: {
-            rough = 0.32;
+            rough = 0.3;
             spec = 1.0;
-            metal = 0.85;
+            metal = 0.9 * d.metal;
         }
         case 6u: {
-            rough = 0.12;
-            spec = 0.8;
+            rough = 0.1;
+            spec = 0.9;
         }
         case 7u: {
-            rough = 0.86;
-            spec = 0.12;
+            rough = 0.85;
+            spec = 0.25;
         }
         default: {}
     }
-    rough = clamp(rough + d.rough, 0.02, 1.0);
+    rough = clamp(rough + d.rough, 0.03, 1.0);
+    // Reflectance makes any material a mirror in Roblox: smoother as it rises.
+    rough = mix(rough, 0.04, reflectance);
     emissive = emissive + vec3<f32>(1.0, 0.36, 0.06) * d.glow * 2.2;
 
     let l = frame.light_dir.xyz;
     let ndl = max(dot(n, l), 0.0);
     var shadow = 1.0;
     if (ndl > 0.0) {
-        shadow = shadow_at(in.world, n);
+        shadow = shadow_at(in.world, normalize(in.normal) * select(-1.0, 1.0, front));
     }
     let hemi = n.y * 0.5 + 0.5;
     let ambient = frame.ambient.rgb * 0.6 + frame.outdoor.rgb * mix(0.55, 1.0, hemi);
@@ -313,22 +703,26 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     let sun = frame.light_color.rgb * ndl * shadow;
     var color = albedo * (sun + ambient + sky_light) * (1.0 - metal * 0.9);
 
-    // Highlight (normalised Blinn-Phong) and sky reflections.
+    // Sun highlight (GGX, Schlick Fresnel) and sky reflections.
     let ndv = max(dot(n, v), 0.0);
     let fresnel = pow(1.0 - ndv, 5.0);
-    let h = normalize(l + v);
-    let shininess = exp2(11.0 * (1.0 - rough) + 1.0);
     let f0 = mix(vec3<f32>(0.04 * spec), albedo, metal);
     let fr = f0 + (vec3<f32>(1.0) - f0) * fresnel * spec;
-    let highlight = pow(max(dot(n, h), 0.0), shininess) * (shininess + 8.0) / 25.0;
+    let highlight = ggx(n, v, l, rough);
     color = color + frame.light_color.rgb * fr * highlight * ndl * shadow;
-    let mirror = clamp(reflectance + metal * 0.75 + fresnel * spec * 0.6, 0.0, 1.0) * frame.outdoor.w * (1.0 - rough * 0.85);
-    color = mix(color, sky_color(reflect(-v, n)) * mix(vec3<f32>(1.0), albedo, metal), mirror * 0.6);
+    // What the surface reflects: the sky, blurred toward its average as it gets rougher.
+    let r = reflect(-v, n);
+    let sky_avg = mix(frame.horizon.rgb, frame.zenith.rgb, 0.5 + 0.5 * clamp(r.y, -1.0, 1.0) * 0.6);
+    let env = mix(sky_color(r), sky_avg, smoothstep(0.1, 0.7, rough));
+    let gloss = 1.0 - rough * 0.85;
+    let shine = clamp((metal * 0.75 + fresnel * spec * 0.6) * frame.outdoor.w * gloss, 0.0, 1.0);
+    let mirror = clamp(reflectance * (1.0 - 0.3 * fresnel) + fresnel * reflectance + shine * 0.6, 0.0, 1.0);
+    color = mix(color, env * mix(vec3<f32>(1.0), albedo, metal), mirror);
     color = color + emissive;
 
     if (mat_class == CLASS_GLASS) {
         // Glass gets more opaque at grazing angles and where it shines.
-        alpha = clamp(alpha + fresnel * 0.55 + highlight * 0.02, 0.0, 1.0);
+        alpha = clamp(alpha + fresnel * 0.55 + highlight * fresnel * 0.05 + reflectance * 0.3, 0.0, 1.0);
     }
     if (mat_class == CLASS_FORCEFIELD) {
         let t = frame.camera.w;
@@ -348,12 +742,13 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
 // else black so walls still hide what glows behind them.
 @fragment
 fn fs_glow(in: VertexOut) -> @location(0) vec4<f32> {
+    let foot = max(length(dpdx(in.local)), length(dpdy(in.local)));
     var glow = vec3<f32>(0.0);
     if (in.params.x == CLASS_NEON) {
         glow = to_linear(in.color.rgb);
     }
     if (in.params.w == 15u) {
-        glow = vec3<f32>(1.0, 0.36, 0.06) * detail(15u, in.local, in.local_normal).glow;
+        glow = vec3<f32>(1.0, 0.36, 0.06) * lava_cracks(face_uv(in.local, in.local_normal), in.local, foot);
     }
     glow = glow * (1.0 - fog_amount(length(frame.camera.xyz - in.world)));
     return vec4<f32>(glow, 1.0);
