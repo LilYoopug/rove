@@ -387,6 +387,112 @@ impl Viewer {
     }
 
     /// "auto" | "low" | "medium" | "high".
+    /// Predict the driven character (Drive on) or not.
+    pub fn set_predict(&mut self, on: bool) {
+        if let Some(inner) = self.inner.as_mut() {
+            inner.viewer.view.predictor.enabled = on;
+            if !on {
+                inner.viewer.view.predictor.forget();
+            }
+        }
+    }
+
+    /// The driver's move as the game will get it: a world direction on the ground (x, z),
+    /// its magnitude (0..1) and whether jump is held. Send it on every change.
+    pub fn set_move(&mut self, wx: f64, wz: f64, magnitude: f64, jump: bool) {
+        if let Some(inner) = self.inner.as_mut() {
+            inner.viewer.view.predictor.set_move(wx as f32, wz as f32, magnitude as f32, jump, now());
+        }
+    }
+
+    /// The driven character's root as drawn: `{pos, vel, yaw, grounded, state, predicted}`
+    /// (null without a local character).
+    pub fn local_root(&self) -> JsValue {
+        let Some(inner) = &self.inner else { return JsValue::NULL };
+        let view = &inner.viewer.view;
+        let arr = |v: glam::Vec3| [v.x, v.y, v.z].iter().map(|c| JsValue::from_f64(*c as f64)).collect::<Array>();
+        let o = Object::new();
+        if let Some(r) = view.local_root() {
+            set(&o, "pos", arr(r.position));
+            set(&o, "vel", arr(r.velocity));
+            set(&o, "yaw", r.yaw);
+            set(&o, "grounded", r.grounded);
+            set(&o, "predicted", true);
+        } else if let Some((p, yaw)) = view.drawn_local_root() {
+            set(&o, "pos", arr(p));
+            set(&o, "vel", arr(glam::Vec3::ZERO));
+            set(&o, "yaw", yaw);
+            set(&o, "grounded", true);
+            set(&o, "predicted", false);
+        } else {
+            return JsValue::NULL;
+        }
+        set(&o, "state", view.scene.char_state.map_or(255, |c| c.state));
+        set(&o, "lag_ms", view.predictor.lag());
+        set(&o, "error", view.predictor.last_error);
+        set(&o, "snaps", view.predictor.snaps);
+        o.into()
+    }
+
+    /// The client's camera as streamed, at the draw time (`latest`: its newest pose):
+    /// `{position:[x,y,z], rotation:[qx,qy,qz,qw], fov}` or null.
+    pub fn stream_camera(&self, latest: Option<bool>) -> JsValue {
+        let Some(inner) = &self.inner else { return JsValue::NULL };
+        let view = &inner.viewer.view;
+        let cam = if latest.unwrap_or(false) { view.stream_camera_latest() } else { view.stream_camera() };
+        let Some((p, q, fov)) = cam else { return JsValue::NULL };
+        let o = Object::new();
+        set(&o, "position", [p.x, p.y, p.z].iter().map(|c| JsValue::from_f64(*c as f64)).collect::<Array>());
+        set(&o, "rotation", [q.x, q.y, q.z, q.w].iter().map(|c| JsValue::from_f64(*c as f64)).collect::<Array>());
+        set(&o, "fov", fov);
+        o.into()
+    }
+
+    /// The External camera's pose (`set_camera("external")`), drawn as given on the next frame.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_camera_pose(&mut self, px: f64, py: f64, pz: f64, qx: f64, qy: f64, qz: f64, qw: f64, fov_deg: f64) {
+        if let Some(inner) = self.inner.as_mut() {
+            let p = glam::Vec3::new(px as f32, py as f32, pz as f32);
+            let q = glam::Quat::from_xyzw(qx as f32, qy as f32, qz as f32, qw as f32);
+            inner.viewer.view.camera.set_pose(p, q, fov_deg as f32);
+        }
+    }
+
+    /// Distance along a ray to the nearest solid part within `max` studs, or -1.
+    #[allow(clippy::too_many_arguments)]
+    pub fn raycast(&self, ox: f64, oy: f64, oz: f64, dx: f64, dy: f64, dz: f64, max: f64) -> f64 {
+        let Some(inner) = &self.inner else { return -1.0 };
+        let o = glam::Vec3::new(ox as f32, oy as f32, oz as f32);
+        let d = glam::Vec3::new(dx as f32, dy as f32, dz as f32);
+        inner.viewer.view.raycast(o, d, max as f32).map_or(-1.0, |h| h as f64)
+    }
+
+    /// A world point on the canvas: `[x, y, visible]` in CSS pixels.
+    pub fn project(&self, x: f64, y: f64, z: f64) -> Array {
+        let Some(inner) = &self.inner else { return Array::new() };
+        let (sx, sy, vis) = inner.viewer.view.project(glam::Vec3::new(x as f32, y as f32, z as f32));
+        [JsValue::from_f64(sx as f64), JsValue::from_f64(sy as f64), JsValue::from_bool(vis)].into_iter().collect()
+    }
+
+    /// The stream's timing: `{delay_ms, target_delay_ms, interval_ms, clocked, offset_ms,
+    /// stale_p50, stale_p90, moving}`.
+    pub fn timing(&self) -> JsValue {
+        let Some(inner) = &self.inner else { return JsValue::NULL };
+        let ip = &inner.viewer.view.interp;
+        let (p50, p90, n) = ip.staleness();
+        let o = Object::new();
+        set(&o, "delay_ms", ip.delay());
+        set(&o, "target_delay_ms", ip.target_delay());
+        set(&o, "interval_ms", ip.interval());
+        set(&o, "clocked", ip.clocked());
+        set(&o, "offset_ms", ip.offset().map_or(JsValue::NULL, JsValue::from_f64));
+        set(&o, "stale_p50", p50);
+        set(&o, "stale_p90", p90);
+        set(&o, "stale_samples", n as u32);
+        set(&o, "moving", ip.moving() as u32);
+        o.into()
+    }
+
     pub fn set_quality(&mut self, quality: &str) -> Result<(), JsValue> {
         let choice = QualityChoice::parse(quality).ok_or_else(|| error("Unknown quality"))?;
         if let Some(inner) = self.inner.as_mut() {

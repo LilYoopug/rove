@@ -100,7 +100,7 @@ fn id(rng: &mut Rng) -> u32 {
 }
 
 fn record(rng: &mut Rng) -> Record {
-    match rng.below(14) {
+    match rng.below(15) {
         0 | 1 => Record::PartNew { id: id(rng), look: look(rng), pose: pose(rng), group: id(rng), name: rng.text(), instance: rng.text() },
         2 | 3 => Record::PartPose { id: id(rng), pose: pose(rng) },
         4 => Record::PartLook { id: id(rng), look: look(rng) },
@@ -171,11 +171,27 @@ fn record(rng: &mut Rng) -> Record {
                 Record::Focus { position: rng.vec3(), radius: rng.float() }
             }
         }
+        13 => {
+            if rng.chance(2) {
+                Record::Clock { server_us: rng.next(), frame: rng.next() as u32 }
+            } else {
+                Record::CharState {
+                    id: id(rng),
+                    flags: rng.next() as u16,
+                    state: rng.byte(),
+                    walk_speed: rng.float(),
+                    jump_power: rng.float(),
+                    jump_height: rng.float(),
+                    gravity: rng.float(),
+                    hip_height: rng.float(),
+                }
+            }
+        }
         _ => {
             // A record kind from a later version (any tag the reader doesn't know).
             let tag = loop {
                 let t = rng.byte();
-                if !matches!(t, 0x01..=0x05 | 0x10 | 0x11 | 0x20..=0x22 | 0x30 | 0x31) {
+                if !matches!(t, 0x01..=0x05 | 0x10..=0x12 | 0x20..=0x22 | 0x30 | 0x31 | 0x40) {
                     break t;
                 }
             };

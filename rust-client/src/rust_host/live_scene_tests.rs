@@ -1,7 +1,7 @@
 //! The scene stream against fixture worlds: snapshots in parts, deltas from
 //! the logs, culling, budgets, characters, meshes and the exactly-once
 //! acknowledgements (rust_host::live_scene).
-use super::live_scene::{asset_id, Focus, Include, Settings, Tracker, View};
+use super::live_scene::{asset_id, Caps, Focus, Include, Settings, Tracker, View};
 use super::world::{World, WorldRef};
 use crate::scene_format::{self as format, part_flags, MeshKind, Record, Scene, Shape};
 use mlua::Lua;
@@ -44,7 +44,7 @@ fn run(lua: &Lua, source: &str) {
 }
 
 fn settings(focus: Focus, radius: f32) -> Settings {
-    Settings { radius, max_parts: 6000, focus, include: Include::default() }
+    Settings { radius, max_parts: 6000, focus, include: Include::default(), caps: Caps::default() }
 }
 
 /// A viewer: pulls, applies each frame to a `Scene` and acknowledges it.
@@ -262,7 +262,7 @@ fn big_parts_are_culled_by_their_box_not_their_sphere() {
 fn only_the_nearest_max_parts_are_sent() {
     let (lua, world) = setup();
     run(&lua, "for i = 1, 600 do local p = Instance.new('Part'); p.Name = 'R' .. i; p.Size = Vector3.new(1,1,1); p.Position = Vector3.new(i * 0.25, 0, 0); p.Parent = workspace end");
-    let mut viewer = Viewer::new(Settings { radius: 400.0, max_parts: 500, focus: Focus::Point([0.0; 3]), include: Include::default() });
+    let mut viewer = Viewer::new(Settings { radius: 400.0, max_parts: 500, focus: Focus::Point([0.0; 3]), include: Include::default(), caps: Caps::default() });
     viewer.settle(&world);
     let (_, built) = viewer.pull_with(&world, 1 << 20);
     assert_eq!(viewer.scene.parts.len(), 500);
@@ -404,6 +404,7 @@ fn include_leaves_groups_out() {
         max_parts: 6000,
         focus: Focus::Point([0.0; 3]),
         include: Include { parts: false, characters: true, lighting: false, camera: false },
+        caps: Caps::default(),
     });
     let frame = viewer.pull(&world);
     assert!(part_records(&frame).is_empty());
@@ -539,4 +540,49 @@ fn a_view_fills_in_and_keeps_up_when_the_time_budget_is_gone() {
     }
     let lifted = viewer.scene.parts.values().filter(|p| (p.pose.position[1] - 10.0).abs() < 0.01).count();
     assert_eq!(lifted, 1500, "every mover shows its last position");
+}
+
+#[test]
+fn a_viewer_that_asks_gets_the_clock_and_the_local_characters_movement() {
+    let (lua, world) = setup();
+    run(&lua, r#"
+        local m = Instance.new("Model"); m.Name = "tester"
+        local h = Instance.new("Humanoid"); h.WalkSpeed = 24; h.JumpPower = 60; h.UseJumpPower = true; h.Parent = m
+        for _, part in ipairs({"HumanoidRootPart", "Head", "Torso"}) do
+            local p = Instance.new("Part"); p.Name = part; p.Position = Vector3.new(0, 3, 0); p.Parent = m
+        end
+        m.Parent = workspace
+        game.Players.LocalPlayer.Character = m
+        workspace.Gravity = 100
+    "#);
+    // A viewer from before the clock gets neither record.
+    let mut old = Viewer::new(settings(Focus::Character, 100.0));
+    old.settle(&world);
+    let frame = old.pull(&world);
+    assert!(!frame.records.iter().any(|r| matches!(r, Record::Clock { .. } | Record::CharState { .. })));
+    assert!(old.scene.clock.is_none() && old.scene.char_state.is_none());
+
+    let mut new = Viewer::new(Settings { caps: Caps { clock: true, char_state: true }, ..settings(Focus::Character, 100.0) });
+    new.settle(&world);
+    let first = new.scene.clock.expect("a clock");
+    let me = new.scene.local_character().expect("the local character").id;
+    let cs = new.scene.char_state.expect("the local character's movement");
+    assert_eq!(cs.id, me);
+    assert_eq!((cs.walk_speed, cs.jump_power, cs.gravity), (24.0, 60.0, 100.0));
+    assert!(cs.flags & format::char_flags::USE_JUMP_POWER != 0);
+    assert!(cs.flags & format::char_flags::AUTO_ROTATE != 0);
+    assert!(cs.flags & (format::char_flags::DEAD | format::char_flags::SEATED | format::char_flags::ANCHORED) == 0);
+    // Every frame starts with the clock, quiet ones too, and it only goes forward.
+    std::thread::sleep(Duration::from_millis(3));
+    let quiet = new.pull(&world);
+    assert!(matches!(quiet.records.first(), Some(Record::Clock { .. })), "{:?}", quiet.records);
+    let later = new.scene.clock.unwrap();
+    assert!(later.0 > first.0 && later.1 > first.1);
+    // Unchanged movement isn't sent every frame; a change is.
+    assert!(!quiet.records.iter().any(|r| matches!(r, Record::CharState { .. })));
+    run(&lua, "workspace.tester.Humanoid.WalkSpeed = 0; workspace.tester.HumanoidRootPart.Anchored = true");
+    new.pull(&world);
+    let cs = new.scene.char_state.unwrap();
+    assert_eq!(cs.walk_speed, 0.0);
+    assert!(cs.flags & format::char_flags::ANCHORED != 0);
 }
