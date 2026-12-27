@@ -1351,6 +1351,25 @@ fn debris_add_item(
     };
     // Very large finite lifetimes are bounded to avoid Duration overflow.
     let delay = Duration::from_secs_f64(seconds.clamp(0.0, 1.0e9));
+    // No lifetime: the item goes at the next resumption point, before every
+    // deferred thread, a task.defer queued ahead of this call included (real
+    // 0.751 client, probe dw O12 and O24: `!END xDe !dB !dA !DEF` in an
+    // Immediate place; a Deferred one delivers Destroying after the defers).
+    if delay.is_zero()
+        && !ctx.borrow().debris.actor
+        && lua.app_data_ref::<super::scheduler::SchedulerRef>().is_some()
+    {
+        let world = Rc::downgrade(ctx);
+        let job = lua.create_function(move |lua, ()| {
+            let Some(ctx) = world.upgrade() else { return Ok(()) };
+            if !target.live(&ctx.borrow()) {
+                return Ok(());
+            }
+            target.clone().destroy(lua, &ctx)
+        })?;
+        super::scheduler::enqueue_first(lua, job, MultiValue::new())?;
+        return Ok(MultiValue::new());
+    }
     let evicted = {
         let world_ref = ctx.borrow();
         let mut queue = world_ref.debris.queue.borrow_mut();
