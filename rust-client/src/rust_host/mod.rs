@@ -81,6 +81,8 @@ pub mod live_explore;
 pub mod live_input;
 /// Native `live_scene_<verb>` requests: the 3D view's scene stream (features wave C).
 pub mod live_scene;
+/// The 3D view's smooth terrain (blocks of replicated voxels).
+pub(crate) mod live_terrain;
 #[cfg(test)]
 mod live_scene_tests;
 pub mod live_world;

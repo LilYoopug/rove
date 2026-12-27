@@ -562,7 +562,7 @@ fn a_viewer_that_asks_gets_the_clock_and_the_local_characters_movement() {
     assert!(!frame.records.iter().any(|r| matches!(r, Record::Clock { .. } | Record::CharState { .. })));
     assert!(old.scene.clock.is_none() && old.scene.char_state.is_none());
 
-    let mut new = Viewer::new(Settings { caps: Caps { clock: true, char_state: true }, ..settings(Focus::Character, 100.0) });
+    let mut new = Viewer::new(Settings { caps: Caps { clock: true, char_state: true, ..Caps::default() }, ..settings(Focus::Character, 100.0) });
     new.settle(&world);
     let first = new.scene.clock.expect("a clock");
     let me = new.scene.local_character().expect("the local character").id;

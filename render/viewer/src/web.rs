@@ -64,6 +64,7 @@ pub fn synthetic(name: &str, parts: Option<u32>) -> Result<String, JsValue> {
     let rec = match name {
         "showcase" => crate::synth::showcase(),
         "sunset" => crate::synth::sunset(),
+        "valley" => crate::synth::valley(),
         "city" => crate::synth::city(parts.unwrap_or(6000).clamp(100, 50_000) as usize),
         _ => return Err(JsValue::from(js_sys::Error::new("Unknown synthetic scene"))),
     };
@@ -402,6 +403,9 @@ impl Viewer {
         set(&o, "shadow_map", s.shadow_map);
         set(&o, "width", s.width);
         set(&o, "height", s.height);
+        set(&o, "terrain_blocks", s.terrain_blocks);
+        set(&o, "terrain_regions", s.terrain_regions);
+        set(&o, "terrain_waiting", s.terrain_waiting);
         set(&o, "camera", inner.viewer.view.camera.mode.name());
         o.into()
     }

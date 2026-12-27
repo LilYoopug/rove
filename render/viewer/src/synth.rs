@@ -2,7 +2,8 @@
 //! shape, many materials, transparency, Neon, meshes (one that fails), and
 //! blocky characters walking about. No real players: the names are made up.
 //!
-//! `showcase()`, `sunset()` and `city(parts)` return recordings in the same
+//! `showcase()`, `sunset()`, `city(parts)` and `valley()` (smooth terrain
+//! and water) return recordings in the same
 //! format the session worker's recorder writes (`recording.rs`).
 
 use crate::recording::{Event, Meta, Recording};
@@ -158,6 +159,8 @@ struct Synth {
     atmosphere: Atmosphere,
     next: u32,
     focus: Vec3,
+    /// Terrain records (look and blocks), sent after the lighting.
+    terrain: Vec<Record>,
 }
 
 fn look(shape: Shape, size: [f32; 3], color: [u8; 3], material: u16) -> Look {
@@ -177,6 +180,7 @@ impl Synth {
             atmosphere: Atmosphere::default(),
             next: 1,
             focus: Vec3::ZERO,
+            terrain: Vec::new(),
         }
     }
 
@@ -301,6 +305,7 @@ impl Synth {
             Record::Atmosphere(self.atmosphere),
             Record::Focus { position: focus.to_array(), radius: 384.0 },
         ];
+        snapshot.extend(self.terrain.iter().cloned());
         let mut order: Vec<usize> = (0..self.parts.len()).collect();
         order.sort_by(|&a, &b| {
             let (pa, pb) = (&self.parts[a], &self.parts[b]);
@@ -642,6 +647,82 @@ pub fn city(parts: usize) -> Recording {
     }
     s.character("Player1", "Player One", true, [13, 105, 172], Path::Circle { centre: Vec3::new(7.0, 0.0, 7.0), radius: 30.0, speed: 14.0, phase: 0.0 }, [[245, 205, 48], [13, 105, 172], [75, 151, 75]]);
     s.record(10.0, 10.0, 256 * 1024)
+}
+
+/// Smooth terrain: grassy hills over a lake, rock on the steep slopes,
+/// snow on the peaks, sand at the shore, a jetty and a walker by the water.
+pub fn valley() -> Recording {
+    use fmt::terrain::{encode_runs, index, TerrainLook, Voxel, BLOCK, BLOCK_VOXELS};
+    let mut s = Synth::new(15.0);
+    s.atmosphere = Atmosphere { present: true, density: 0.28, offset: 0.0, color: [0.78, 0.84, 0.9], decay: [0.36, 0.42, 0.5], glare: 0.1, haze: 1.2 };
+    // Heights in voxels (4 studs) over a 768-stud square: hills, a basin, peaks to the north.
+    let height = |x: f32, z: f32| -> f32 {
+        let hills = 7.0 + 2.6 * (x * 0.021).sin() * (z * 0.017).cos() + 1.4 * (x * 0.047 + z * 0.031).sin();
+        let lake = 6.5 * (-((x - 40.0).powi(2) + (z + 30.0).powi(2)) / 9000.0).exp();
+        let peaks = 16.0 * (((-z - 140.0) / 120.0).clamp(0.0, 1.0)).powf(1.6) * (0.75 + 0.25 * (x * 0.033).sin());
+        hills - lake + peaks
+    };
+    let water = 5.6f32;
+    let span = 6; // blocks each way from the centre
+    for bx in -span..span {
+        for bz in -span..span {
+            for by in 0..3 {
+                let mut v = vec![Voxel::AIR; BLOCK_VOXELS];
+                let mut any = false;
+                for y in 0..BLOCK {
+                    for z in 0..BLOCK {
+                        for x in 0..BLOCK {
+                            let (gx, gy, gz) = (bx * BLOCK as i32 + x as i32, by * BLOCK as i32 + y as i32, bz * BLOCK as i32 + z as i32);
+                            let (wx, wz) = ((gx as f32 + 0.5) * 4.0, (gz as f32 + 0.5) * 4.0);
+                            let h = height(wx, wz);
+                            let fill = (h - gy as f32).clamp(0.0, 1.0);
+                            let slope = ((height(wx + 4.0, wz) - height(wx - 4.0, wz)).powi(2) + (height(wx, wz + 4.0) - height(wx, wz - 4.0)).powi(2)).sqrt() * 0.5;
+                            let material = if h - (gy as f32) > 3.0 {
+                                8
+                            } else if slope > 0.75 {
+                                8
+                            } else if h > 19.0 {
+                                10
+                            } else if h < water + 0.9 {
+                                6
+                            } else if ((wx * 0.05).sin() + (wz * 0.07).cos()) > 1.1 {
+                                19
+                            } else {
+                                2
+                            };
+                            // Water fills what the ground leaves of a voxel below the water line.
+                            let level = (water - gy as f32).clamp(0.0, 1.0);
+                            let wet = (level * 255.0) as u8;
+                            let voxel = if fill > 0.0 {
+                                let shore = ((level - fill).max(0.0) * 255.0) as u8;
+                                Voxel { material, solid: (fill * 255.0).round().max(1.0) as u8, water: shore }
+                            } else if wet > 0 {
+                                Voxel { material: 1, solid: 0, water: wet }
+                            } else {
+                                Voxel::AIR
+                            };
+                            any |= voxel.normal() != Voxel::AIR;
+                            v[index(x, y, z)] = voxel;
+                        }
+                    }
+                }
+                if any {
+                    s.terrain.push(Record::TerrainBlock { key: [bx, by, bz], runs: encode_runs(&v) });
+                }
+            }
+        }
+    }
+    s.terrain.insert(0, Record::Terrain(TerrainLook::default()));
+    // A jetty into the lake and a hut on the shore.
+    let ground = |x: f32, z: f32| height(x, z).max(water) * 4.0;
+    s.still("Jetty", look(Shape::Block, [6.0, 1.0, 40.0], [139, 109, 79], 528), Vec3::new(-10.0, water * 4.0 + 1.0, 30.0));
+    let hx = -40.0;
+    let hz = 60.0;
+    s.still("Hut", look(Shape::Block, [16.0, 10.0, 12.0], [160, 95, 53], 512), Vec3::new(hx, ground(hx, hz) + 4.0, hz));
+    s.still("Roof", look(Shape::Wedge, [16.0, 5.0, 12.0], [99, 95, 98], 800), Vec3::new(hx, ground(hx, hz) + 11.5, hz));
+    s.character("Player1", "Player One", true, [13, 105, 172], Path::Line { a: Vec3::new(-10.0, water * 4.0 + 1.5, 46.0), b: Vec3::new(-10.0, water * 4.0 + 1.5, 14.0), speed: 8.0 }, [[245, 205, 48], [13, 105, 172], [75, 151, 75]]);
+    s.focus = Vec3::new(-10.0, water * 4.0, 30.0);
+    s.record(8.0, 10.0, 64 * 1024)
 }
 
 /// The fixtures the demo ships: (file name, recording).

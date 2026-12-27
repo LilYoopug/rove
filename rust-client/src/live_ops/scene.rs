@@ -227,6 +227,7 @@ mod imp {
             match item.as_str() {
                 Some(crate::scene_format::caps::CLOCK) => caps.clock = true,
                 Some(crate::scene_format::caps::CHAR_STATE) => caps.char_state = true,
+                Some(crate::scene_format::caps::TERRAIN) => caps.terrain = true,
                 _ => {}
             }
         }
@@ -240,6 +241,9 @@ mod imp {
         }
         if caps.char_state {
             out.push(crate::scene_format::caps::CHAR_STATE);
+        }
+        if caps.terrain {
+            out.push(crate::scene_format::caps::TERRAIN);
         }
         out
     }
@@ -428,6 +432,8 @@ mod imp {
                         "meshes_pending": pending,
                         "meshes_needed": needed,
                         "discovering": s.discovering,
+                        "terrain_blocks": s.terrain_blocks,
+                        "terrain_waiting": s.terrain_waiting,
                         "lightweight": rove_client_core::lightweight::enabled(),
                         "build_ms": (build_ms * 100.0).round() / 100.0,
                         "refresh_ms": (refresh_ms * 100.0).round() / 100.0,

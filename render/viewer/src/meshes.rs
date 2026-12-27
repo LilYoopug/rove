@@ -94,6 +94,8 @@ pub enum MeshKey {
     Rounded,
     /// A mesh asset (RSM1), by Roblox asset id.
     Asset(u64),
+    /// One region's terrain of one material (`terrain::mesh_key`).
+    Terrain(u64),
 }
 
 impl MeshKey {
@@ -110,7 +112,7 @@ impl MeshKey {
             MeshKey::Ball => sphere(32, 20),
             MeshKey::Head => head(28),
             MeshKey::Rounded => rounded_box(0.18, 4),
-            MeshKey::Asset(_) => return None,
+            MeshKey::Asset(_) | MeshKey::Terrain(_) => return None,
         })
     }
 }

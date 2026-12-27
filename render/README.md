@@ -46,6 +46,23 @@ Everything stays inside WebGL2's limits: per-instance vertex attributes (no stor
 buffer, no compute, index buffers used only for indices. `cargo test` checks every shader with naga and
 translates it to GLSL ES 3.00, the language WebGL2 runs.
 
+Smooth terrain (`terrain.rs`, records in `format/src/terrain.rs`, subscription cap `"terrain"`). The worker reads the
+terrain the server replicates (cluster packets, the voxels `saveinstance` writes as `Terrain.SmoothGrid`;
+`rust-client/src/rust_host/live_terrain.rs`) into blocks of 16^3 voxels (64 studs) and sends the ones within twice the
+part radius (512-2048 studs) of the focus, nearest first, in at most a third of each frame, plus `Terrain`'s
+`MaterialColors`, `WaterColor`, `WaterTransparency`, `WaterReflectance`, `WaterWaveSize` and `WaterWaveSpeed`. The
+viewer meshes regions of 2^3 blocks (128 studs) with surface nets on the solid occupancy (the surface where it
+crosses one half: a full voxel beside air ends at its face, a lone voxel is a blob), smooth normals from the
+occupancy's gradient, one mesh per material drawn with the parts' pipeline in its `MaterialColors` colour and the
+material's procedural pattern (the pattern runs in world space, so it continues across regions). Water is its own
+mesh where wet voxels meet air, drawn see-through (`CLASS_WATER` in `scene.wgsl`): its colour lit like a surface,
+the sky by the Fresnel term times WaterReflectance, a sun glint, ripples from three directional waves scaled by
+WaterWaveSize at WaterWaveSpeed, and on medium and high the surface itself moves with them. Per quality: regions
+meshed per frame (low 1, medium 2, high 4, nearest the camera first) and draw distance (512, 1024, 2048 studs;
+regions beyond leave the GPU). Rays (Follow's camera, `raycast`, `pick_point` for click-to-walk, the predicted
+character's ground) stop at the terrain's surface. Not drawn: streaming games' coarse far terrain (level-3 LOD
+chunks), voxel-grid fragments, terrain a LocalScript edits on the client, and grass decoration.
+
 ## Smooth motion, prediction and limbs
 
 - **Timing** (`interp.rs`). A subscription that lists `caps: ["clock", "char_state"]` gets a `Clock` record first

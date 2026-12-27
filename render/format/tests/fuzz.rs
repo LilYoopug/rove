@@ -100,7 +100,7 @@ fn id(rng: &mut Rng) -> u32 {
 }
 
 fn record(rng: &mut Rng) -> Record {
-    match rng.below(15) {
+    match rng.below(16) {
         0 | 1 => Record::PartNew { id: id(rng), look: look(rng), pose: pose(rng), group: id(rng), name: rng.text(), instance: rng.text() },
         2 | 3 => Record::PartPose { id: id(rng), pose: pose(rng) },
         4 => Record::PartLook { id: id(rng), look: look(rng) },
@@ -187,11 +187,25 @@ fn record(rng: &mut Rng) -> Record {
                 }
             }
         }
+        14 => match rng.below(3) {
+            0 => {
+                let mut colors = [[0u8; 3]; rove_scene_format::terrain::MATERIAL_COUNT];
+                for c in colors.iter_mut() {
+                    *c = [rng.byte(), rng.byte(), rng.byte()];
+                }
+                Record::Terrain(rove_scene_format::terrain::TerrainLook { water_color: [rng.byte(), rng.byte(), rng.byte()], water_transparency: rng.byte(), water_reflectance: rng.byte(), wave_size: rng.float(), wave_speed: rng.float(), colors })
+            }
+            1 => {
+                let n = rng.below(300) as usize;
+                Record::TerrainBlock { key: [rng.next() as i32, rng.next() as i32, rng.next() as i32], runs: rng.bytes(n) }
+            }
+            _ => Record::TerrainDel { key: [rng.next() as i32, rng.next() as i32, rng.next() as i32] },
+        },
         _ => {
             // A record kind from a later version (any tag the reader doesn't know).
             let tag = loop {
                 let t = rng.byte();
-                if !matches!(t, 0x01..=0x05 | 0x10..=0x12 | 0x20..=0x22 | 0x30 | 0x31 | 0x40) {
+                if !matches!(t, 0x01..=0x05 | 0x10..=0x12 | 0x20..=0x22 | 0x30 | 0x31 | 0x40 | 0x50..=0x52) {
                     break t;
                 }
             };
