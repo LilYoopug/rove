@@ -508,10 +508,11 @@ macro_rules! playback_attribute_methods {
 
 impl TweenHandle {
     fn destroy(&self, lua: &Lua) -> mlua::Result<()> {
+        // A second Destroy fires Destroying again, for what connected since
+        // the first (real 0.751 client, probe dw O07: an Instance's Destroy).
         let (world, id) = {
             let mut state = self.state.borrow_mut();
             world::require_serial(lua, &state.world, "Destroy")?;
-            if state.destroyed { return Ok(()); }
             state.destroyed = true;
             (state.world.clone(), state.id.clone())
         };
@@ -686,7 +687,7 @@ impl UserData for TweenHandle {
         // Roblox (checked): Destroy on a tween doesn't stop it; a later Play
         // still runs. Retire listeners independently of the playback clock.
         m.add_meta_method(MetaMethod::ToString, |_, this, ()| Ok(this.name()));
-        m.add_method("Destroy", |lua, this, ()| this.destroy(lua));
+        m.add_method("Destroy", |lua, this, ()| super::immediate_signals::api_call(lua, || this.destroy(lua)));
         m.add_method("IsA", |_, _, class: String| {
             Ok(matches!(class.as_str(), "Tween" | "TweenBase" | "Instance"))
         });
@@ -3449,7 +3450,14 @@ pub(super) fn destroy_playback(lua: &Lua, target: &AnyUserData) -> mlua::Result<
 fn destroy_track(lua: &Lua, handle: &TrackHandle, (): ()) -> mlua::Result<()> {
     world::require_serial(lua, &handle.state.borrow().world, "Destroy")?;
     if handle.state.borrow().destroyed {
-        return Ok(());
+        // Again: Destroying for what connected since (see `TweenHandle::destroy`).
+        let (ctx, id) = {
+            let t = handle.state.borrow();
+            (t.world.clone(), t.id.clone())
+        };
+        let fired = playback_event(lua, &ctx, &id, "Destroying", vec![]);
+        super::signals::cleanup_instance(lua, &ctx, &id)?;
+        return fired;
     }
     stop_track(lua, handle, Some(0.))?;
     let (ctx, id, emote) = {
@@ -3728,7 +3736,7 @@ impl UserData for TrackHandle {
         );
         // AnimationTrack is an Instance: Animate destroys the tracks it
         // replaces. Destroying stops the track at once.
-        m.add_method("Destroy", destroy_track);
+        m.add_method("Destroy", |lua, s, ()| super::immediate_signals::api_call(lua, || destroy_track(lua, s, ())));
         m.add_method("Stop", |lua, s, fade: Option<f64>| super::immediate_signals::api_call(lua, || stop_track(lua, s, fade)));
         // The Instance side of AnimationTrack. A track has no parent and no
         // children; attributes survive replacement of its weakly cached handle.
