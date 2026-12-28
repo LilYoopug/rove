@@ -61,7 +61,8 @@ pub fn version() -> String {
 /// list these instead of its own copy, so a newer module asks for what it can draw.
 #[wasm_bindgen]
 pub fn scene_caps() -> Array {
-    [crate::format::caps::CLOCK, crate::format::caps::CHAR_STATE, crate::format::caps::EFFECTS].into_iter().map(JsValue::from_str).collect()
+    use crate::format::caps;
+    [caps::CLOCK, caps::CHAR_STATE, caps::TERRAIN, caps::LIGHTS, caps::EFFECTS, caps::GUIS].into_iter().map(JsValue::from_str).collect()
 }
 
 /// A synthetic recording (`.jsonl` text): "showcase", "sunset", "effects" or "city"
