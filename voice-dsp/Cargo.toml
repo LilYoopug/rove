@@ -1,0 +1,8 @@
+[package]
+name = "voice-dsp"
+version = "0.1.0"
+edition = "2021"
+description = "Rove voice send: decode-side helpers (WAV reading, resampling to 48 kHz mono), BS.1770 loudness normalisation, a true-peak limiter and the hard -3 dBFS clamp. Pure Rust, no dependencies."
+license-file = "../LICENSE"
+
+[dependencies]
