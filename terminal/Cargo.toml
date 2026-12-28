@@ -25,6 +25,8 @@ default = []
 embedded-worker = ["dep:headless-luau", "dep:rove-client-core"]
 # Off by default. A worker for heap profiling (heaptrack): system malloc, no mimalloc.
 heap-profile = ["embedded-worker", "headless-luau/system-allocator"]
+# Off by default. PROTOTYPE listen-only voice (also needs ROVE_VOICE_LISTEN=1 at run time).
+voice-listen = ["embedded-worker", "headless-luau/voice-listen"]
 
 [[test]]
 name = "worker"

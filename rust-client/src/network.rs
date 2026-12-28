@@ -2260,7 +2260,7 @@ mod tests {
                 "elapsed_ms"
             ]
             .into_iter()
-            .collect()
+            .collect::<HashSet<&str>>()
         );
         assert_eq!(written["body_length"], body.len());
         assert!(written["unix_ms"].as_u64().is_some());

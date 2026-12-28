@@ -38,6 +38,10 @@ pub mod connection_probe;
 mod decompiler;
 pub mod executor_identity;
 pub mod session_control;
+pub mod voice_audio;
+pub mod voice_signal;
+#[cfg(feature = "voice-listen")]
+pub mod voice_rtc;
 pub mod purchases;
 pub mod net_inspector;
 pub mod engine_attributes;

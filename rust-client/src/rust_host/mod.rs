@@ -123,6 +123,7 @@ mod runtime_identity;
 mod script_bytes;
 mod derived_reads;
 mod reflected_signals;
+mod voice_listen;
 mod reflection;
 pub(crate) mod write_rules;
 #[cfg(test)]

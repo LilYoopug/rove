@@ -56,6 +56,9 @@ harfrust = "=0.16.0"
 libc = "=0.2.191"
 tokio = { version = "=1.50.0", features = ["rt", "net", "time"] }
 unicode-normalization = "=0.1.26"
+# voice-listen (off by default): PROTOTYPE listen-only voice. webrtc-rs is not the real
+# client's libwebrtc, so its SDP/ICE/DTLS shape differs (see rust_host/voice_listen.rs).
+webrtc = { version = "=0.17.5", optional = true }
 
 [features]
 default = ["rust-host"]
@@ -65,6 +68,8 @@ allocator-mimalloc-native = ["allocator-mimalloc", "mimalloc/override", "mimallo
 # Off by default. Heap profiling only (heaptrack): leave mimalloc unlinked so every
 # allocation goes through the system malloc that the profiler intercepts.
 system-allocator = []
+# Off by default. PROTOTYPE listen-only voice chat (ROVE_VOICE_LISTEN=1 at run time too).
+voice-listen = ["rust-host", "dep:webrtc"]
 
 [build-dependencies]
 serde_json = "=1.0.154"
