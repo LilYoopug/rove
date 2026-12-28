@@ -2,14 +2,22 @@
 //! `debug.getinfo` and the native `debug.info` must report the forged frame,
 //! `getfenv`/identity/caller must read the forged context, and the return is
 //! `(ok, ...results|error)`. The forged frames are real Luau frames; the target
-//! runs on a fresh thread carrying the forged context.
+//! runs INLINE on the caller's own thread, so `coroutine.running()` and thread
+//! identity are the caller's, a yielding target suspends the caller the way any
+//! yield does, and `debug.getinfo`/`traceback` reach the caller's real frames
+//! below the forged ones. A guard forges the caller's identity/script for the
+//! duration and restores it on every outcome (return, error, yield+resume).
 use crate::rust_host::{
     closures,
     errors,
     scheduler::{self, Scheduler},
 };
-use mlua::Lua;
-use std::{cell::RefCell, rc::Rc};
+use mlua::{Lua, MultiValue};
+use std::{
+    cell::RefCell,
+    rc::Rc,
+    time::{Duration, Instant},
+};
 
 fn fixture() -> (Lua, scheduler::SchedulerRef) {
     let lua = Lua::new();
@@ -115,22 +123,203 @@ fn error_value_is_preserved_not_stringified() -> mlua::Result<()> {
 }
 
 #[test]
-fn yielding_target_does_not_report_ok_with_the_yielded_tuple() -> mlua::Result<()> {
+fn yielding_target_on_a_nonyieldable_caller_is_a_caught_error() -> mlua::Result<()> {
     let (lua, _sched) = fixture();
-    // A target that yields never completes across the trampoline's Rust
-    // boundary. It must NOT return (true, <yielded values>); it reports the
-    // failure instead, and the runner thread is not left dangling with the
-    // forged context.
+    // Running inline means a yielding target can only yield where its caller
+    // could: here the caller is a top-level chunk (not resumable), so the
+    // target's yield raises "cannot yield across..." exactly as it would for any
+    // inline call. The yieldable protected call catches it, pcall-shaped, and
+    // the forged context is still restored afterwards (checked below).
     lua.load(
         r#"
         local function yielder()
-            coroutine.yield("partial")   -- never resumed by trampoline_call
+            coroutine.yield("partial")
             return "never reached"
         end
         local ok, err = trampoline_call(yielder, {{ source = "=S", currentLine = 1 }})
-        assert(ok == false, "a yield across trampoline_call is a failure, got ok=" .. tostring(ok))
+        assert(ok == false, "a yield with no resumable caller fails, got ok=" .. tostring(ok))
         assert(err ~= "partial", "the yielded value is not passed off as a result")
         assert(type(err) == "string" and err:find("yield"), "error explains the yield, got " .. tostring(err))
+    "#,
+    )
+    .exec()
+}
+
+#[test]
+fn coroutine_yield_target_returns_its_real_results_after_a_resume() -> mlua::Result<()> {
+    let (lua, _sched) = fixture();
+    // With a resumable caller the target's yield propagates to the caller's
+    // resumer like any yield, and when resumed the target runs to completion;
+    // trampoline_call then returns the target's REAL results, (ok, ...).
+    lua.load(
+        r#"
+        local function target()
+            local resumed = coroutine.yield("partial")
+            return "done", resumed
+        end
+        local results
+        local co = coroutine.create(function()
+            results = table.pack(trampoline_call(target, {{ source = "=S", currentLine = 1 }}))
+        end)
+        local ok1, yielded = coroutine.resume(co)
+        assert(ok1 == true, "first resume ran to the yield")
+        assert(yielded == "partial", "the target's yield surfaces to the caller's resumer, got " .. tostring(yielded))
+        assert(results == nil, "trampoline_call has not returned across the yield yet")
+        local ok2 = coroutine.resume(co, "again")
+        assert(ok2 == true, "second resume ran the target to completion")
+        assert(results ~= nil and results[1] == true, "trampoline_call returned ok=true after the yield")
+        assert(results[2] == "done" and results[3] == "again", "the target's real results come back")
+        assert(results.n == 3, "no extra values")
+    "#,
+    )
+    .exec()
+}
+
+#[test]
+fn coroutine_running_inside_the_target_is_the_caller_thread() -> mlua::Result<()> {
+    let (lua, _sched) = fixture();
+    // The target runs on the caller's thread, so coroutine.running() inside it
+    // is the caller's thread (the fresh-thread design saw a different thread).
+    lua.load(
+        r#"
+        local results
+        local co = coroutine.create(function()
+            local caller_thread = coroutine.running()
+            local function target() return coroutine.running() end
+            local ok, inner = trampoline_call(target, {{ source = "=S", currentLine = 1 }})
+            results = { ok, inner == caller_thread }
+        end)
+        assert(coroutine.resume(co))
+        assert(results[1] == true, "ok")
+        assert(results[2] == true, "coroutine.running() inside the target IS the caller thread")
+    "#,
+    )
+    .exec()
+}
+
+#[test]
+fn task_wait_target_returns_its_real_results() -> mlua::Result<()> {
+    let (lua, sched) = fixture();
+    // A yielding scheduler primitive (task.wait) works too: the caller suspends
+    // through the scheduler and, once resumed, the target completes and
+    // trampoline_call returns its real result.
+    let body = lua
+        .load(
+            r#"
+            local function target()
+                task.wait()
+                return "after-wait"
+            end
+            local ok, value = trampoline_call(target, {{ source = "=S", currentLine = 1 }})
+            _G.tw_ok = ok
+            _G.tw_value = value
+        "#,
+        )
+        .into_function()?;
+    scheduler::enqueue_owned(&lua, body, MultiValue::new(), "script:waiter".into())?;
+    let mut steps = 0;
+    while lua.globals().get::<mlua::Value>("tw_ok")?.is_nil() && steps < 200 {
+        scheduler::step(&lua, &sched, Instant::now(), Duration::from_millis(5));
+        steps += 1;
+    }
+    assert_eq!(lua.globals().get::<bool>("tw_ok")?, true, "task.wait target completed");
+    assert_eq!(lua.globals().get::<String>("tw_value")?, "after-wait", "its real result came back");
+    Ok(())
+}
+
+#[test]
+fn forged_frames_sit_on_top_of_the_caller_real_frames() -> mlua::Result<()> {
+    let (lua, _sched) = fixture();
+    // Levels 1..n are the forged frames; level n+1 climbs into the caller's real
+    // stack (the fresh-thread design bottomed out at nil there).
+    lua.load(
+        r#"
+        local function target()
+            local f1 = debug.getinfo(1)
+            local f2 = debug.getinfo(2)
+            local below = debug.getinfo(3)
+            return f1.short_src, f2.short_src, below ~= nil, below and below.what or nil
+        end
+        local ok, s1, s2, has_below, below_what = trampoline_call(target, {
+            { source = "=forged_one", currentLine = 1 },
+            { source = "=forged_two", currentLine = 2 },
+        })
+        assert(ok == true, "ok")
+        assert(s1 == "forged_one" and s2 == "forged_two", "forged frames are on top, got " .. tostring(s1) .. "," .. tostring(s2))
+        assert(has_below == true, "a real caller frame sits below the forged frames")
+        assert(type(below_what) == "string", "the caller frame is a real frame, what=" .. tostring(below_what))
+    "#,
+    )
+    .exec()
+}
+
+#[test]
+fn context_is_restored_after_an_error_in_the_target() -> mlua::Result<()> {
+    let (lua, _sched) = fixture();
+    lua.load(
+        r#"
+        local before = getidentity()
+        local function boom() error("x") end
+        local ok = trampoline_call(boom, {{ source = "=S", currentLine = 1 }}, { identity = 3 })
+        assert(ok == false, "the target errored")
+        assert(getidentity() == before, "caller identity restored after an error, got " .. tostring(getidentity()))
+    "#,
+    )
+    .exec()
+}
+
+#[test]
+fn context_is_reapplied_across_a_yield_and_restored_after() -> mlua::Result<()> {
+    let (lua, _sched) = fixture();
+    // The forged identity holds before the yield, STILL holds after the target
+    // resumes (the context crosses the yield on the suspended caller thread),
+    // and is restored once the whole call completes.
+    lua.load(
+        r#"
+        local results = {}
+        local co = coroutine.create(function()
+            results.before = getidentity()
+            local function target()
+                local mid = getidentity()
+                coroutine.yield()
+                return getidentity(), mid
+            end
+            local ok, after_target, mid = trampoline_call(target, {{ source = "=S", currentLine = 1 }}, { identity = 6 })
+            results.ok = ok
+            results.mid = mid
+            results.after_target = after_target
+            results.after_call = getidentity()
+        end)
+        assert(coroutine.resume(co))   -- to the yield
+        assert(coroutine.resume(co))   -- resume the target to completion
+        assert(results.ok == true, "ok")
+        assert(results.mid == 6, "forged identity before the yield, got " .. tostring(results.mid))
+        assert(results.after_target == 6, "forged identity STILL applies after the resume, got " .. tostring(results.after_target))
+        assert(results.after_call == results.before, "caller identity restored after the call, got " .. tostring(results.after_call))
+    "#,
+    )
+    .exec()
+}
+
+#[test]
+fn options_thread_supplies_the_forged_identity() -> mlua::Result<()> {
+    let (lua, sched) = fixture();
+    // A donor thread with a known identity (5), kept alive and suspended on a
+    // long task.wait, so options.thread can read its context.
+    let donor_body = lua.load("setthreadidentity(5) task.wait(60)").into_function()?;
+    let donor = scheduler::enqueue_owned(&lua, donor_body, MultiValue::new(), "script:donor".into())?;
+    scheduler::step(&lua, &sched, Instant::now(), Duration::from_millis(5));
+    lua.globals().set("donor", donor)?;
+    lua.load(
+        r#"
+        local function target() return getidentity() end
+        -- No options.identity: the forged identity comes from options.thread (5).
+        local ok, id = trampoline_call(target, {{ source = "=S", currentLine = 1 }}, { thread = donor })
+        assert(ok == true, "ok")
+        assert(id == 5, "options.thread supplies the forged identity, got " .. tostring(id))
+        -- options.identity still wins over options.thread.
+        local ok2, id2 = trampoline_call(target, {{ source = "=S", currentLine = 1 }}, { thread = donor, identity = 3 })
+        assert(ok2 == true and id2 == 3, "options.identity overrides options.thread, got " .. tostring(id2))
     "#,
     )
     .exec()
@@ -244,10 +433,10 @@ fn fixture_with_oracles() -> (Lua, scheduler::SchedulerRef) {
 }
 
 /// The forged identity/caller/script are visible inside the target, and the
-/// caller's own context is untouched after trampoline_call returns (the target
-/// runs on a fresh thread, per the contract).
+/// caller's own context is back to normal after trampoline_call returns — now
+/// because the inline guard restores it, not because a separate thread held it.
 #[test]
-fn probe_forged_context_is_isolated_to_the_target_thread() -> mlua::Result<()> {
+fn probe_forged_context_is_restored_after_the_call() -> mlua::Result<()> {
     let (lua, _sched) = fixture_with_oracles();
     lua.load(
         r#"
