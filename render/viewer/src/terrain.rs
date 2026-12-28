@@ -6,9 +6,11 @@
 //! nets on the voxels' solid occupancy (the surface where it crosses one
 //! half, so a full voxel beside air ends at the voxel's face and a lone voxel
 //! is a 4-stud blob, as Roblox draws them), with smooth normals from the
-//! occupancy's gradient. Each face takes the material of the voxel on its
-//! solid side; a region becomes one mesh per material, drawn as an instance
-//! with that material's `Terrain.MaterialColors` colour and the parts'
+//! occupancy's gradient. Faces take the material of the voxel they belong
+//! to, except where a material edge cuts a quad's corner: that triangle takes
+//! the corner's material, so edges across the voxel grid follow the
+//! triangles' diagonals instead of stepping (`paint_quad`); a region becomes one
+//! mesh per material, drawn as an instance with that material's `Terrain.MaterialColors` colour and the parts'
 //! procedural pattern for it. Water is a separate mesh: where a wet voxel
 //! meets air, drawn see-through with `WaterColor` and `WaterTransparency`,
 //! its normals rippled (and, above Low, its surface moved) by waves of
@@ -435,6 +437,14 @@ pub fn wave_param(size: f32, speed: f32) -> u8 {
 /// Surface nets over a gathered region (`(REGION + 2)^3` voxels, see
 /// `gather`): one mesh per solid material and one for water, positions in
 /// studs from the region's corner.
+///
+/// The solid surface is one net (its vertices shared by every material, so
+/// meshes of different materials meet without cracks). Each vertex leans to
+/// the material most of the surface voxels around it hold (`cell_material`)
+/// and each quad is split and painted from its corners' (`paint_quad`), so a
+/// boundary between two materials that runs across the voxel grid follows
+/// the triangles' diagonals instead of stepping 4 studs at a time, nearer
+/// Roblox's blended material edges.
 pub fn mesh_voxels(voxels: &[Voxel]) -> Vec<(u8, CpuMesh)> {
     const N: usize = REGION + 2;
     debug_assert_eq!(voxels.len(), N * N * N);
@@ -442,9 +452,89 @@ pub fn mesh_voxels(voxels: &[Voxel]) -> Vec<(u8, CpuMesh)> {
     let solid: Vec<f32> = voxels.iter().map(|v| solid_of(*v)).collect();
     // Water's field: how full each voxel is, ground and water together (a
     // shoreline voxel holds both), so a lake's surface meets its shore.
-    let wet: Vec<f32> = voxels.iter().map(|v| (solid_of(*v) + wet_of(*v)).min(1.0)).collect();
+    let mut wet: Vec<f32> = voxels.iter().map(|v| (solid_of(*v) + wet_of(*v)).min(1.0)).collect();
+    // The water's surface carries on, level, one voxel into dry ground beside
+    // it (`shore`), under the ground where that rises above it: the visible
+    // shoreline is then where the two surfaces cross (smooth) rather than the
+    // edge of the last wet voxel (steps). A second ring only shapes the far
+    // edge of that strip (kept level too) and draws nothing.
+    let holds_water = |v: Voxel| v.material == ft::WATER || v.water >= SHORE_WATER;
+    let dry = |v: Voxel| v.material != ft::AIR && !holds_water(v);
+    let mut shore = vec![false; N * N * N];
+    let mut ring = vec![false; N * N * N];
+    let spread = |from: &dyn Fn(usize) -> bool, wet: &[f32], x: usize, y: usize, z: usize| -> Option<f32> {
+        let mut level: Option<f32> = None;
+        for (dx, dz) in [(1isize, 0isize), (-1, 0), (0, 1), (0, -1)] {
+            let (nx, nz) = (x as isize + dx, z as isize + dz);
+            if !(0..N as isize).contains(&nx) || !(0..N as isize).contains(&nz) {
+                continue;
+            }
+            let j = at(nx as usize, y, nz as usize);
+            if from(j) && wet[j] >= ISO {
+                level = Some(level.map_or(wet[j], |l: f32| l.max(wet[j])));
+            }
+        }
+        level
+    };
+    let mut level1 = vec![0.0f32; N * N * N];
+    for y in 0..N {
+        for z in 0..N {
+            for x in 0..N {
+                let i = at(x, y, z);
+                if dry(voxels[i]) {
+                    if let Some(l) = spread(&|j| holds_water(voxels[j]), &wet, x, y, z) {
+                        shore[i] = true;
+                        level1[i] = l;
+                    }
+                }
+            }
+        }
+    }
+    for y in 0..N {
+        for z in 0..N {
+            for x in 0..N {
+                let i = at(x, y, z);
+                if dry(voxels[i]) && !shore[i] {
+                    if let Some(l) = spread(&|j| shore[j], &level1, x, y, z) {
+                        ring[i] = true;
+                        wet[i] = l;
+                    }
+                }
+            }
+        }
+    }
+    for i in 0..N * N * N {
+        if shore[i] {
+            wet[i] = level1[i];
+        }
+    }
+    // Whether the water may draw a face of voxel `i` across `axis`: not the
+    // second ring, and the shore strip only its top.
+    let water_face = |i: usize, axis: usize| !ring[i] && (!shore[i] || axis == 1);
+    // Ground voxels on the surface (a face-neighbour is not ground): the ones
+    // whose material shows, for the triangles' vote.
+    let mut surface = vec![false; N * N * N];
+    for y in 0..N {
+        for z in 0..N {
+            for x in 0..N {
+                let i = at(x, y, z);
+                if solid[i] < ISO {
+                    continue;
+                }
+                let open = |dx: isize, dy: isize, dz: isize| {
+                    let (nx, ny, nz) = (x as isize + dx, y as isize + dy, z as isize + dz);
+                    let inside = |v: isize| (0..N as isize).contains(&v);
+                    inside(nx) && inside(ny) && inside(nz) && solid[at(nx as usize, ny as usize, nz as usize)] < ISO
+                };
+                surface[i] = open(1, 0, 0) || open(-1, 0, 0) || open(0, 1, 0) || open(0, -1, 0) || open(0, 0, 1) || open(0, 0, -1);
+            }
+        }
+    }
     let mut out: Vec<(u8, CpuMesh)> = Vec::new();
-    let mut solid_meshes: HashMap<u8, Builder> = HashMap::new();
+    let mut ground = Builder::default();
+    let mut by_material: HashMap<u8, Vec<u32>> = HashMap::new();
+    // Each ground vertex's material (`None`: its cell is evenly split).
+    let mut vertex_material: Vec<Option<Option<u8>>> = Vec::new();
     let mut water = Builder::default();
     // Edges from voxel p to p + axis, p in the region (gathered 1..=REGION).
     for y in 1..=REGION {
@@ -460,16 +550,28 @@ pub fn mesh_voxels(voxels: &[Voxel]) -> Vec<(u8, CpuMesh)> {
                     let (sp, sq) = (solid[p] >= ISO, solid[q] >= ISO);
                     if sp != sq {
                         let inner = if sp { p } else { q };
-                        let material = voxels[inner].material;
-                        let b = solid_meshes.entry(material).or_default();
-                        b.quad(&solid, [x, y, z], axis, sp);
+                        let fallback = voxels[inner].material;
+                        let (ids, out_dir) = ground.quad_corners(&solid, [x, y, z], axis, sp);
+                        let corners = ids.map(|i| {
+                            let i = i as usize;
+                            if vertex_material.len() <= i {
+                                vertex_material.resize(i + 1, None);
+                            }
+                            *vertex_material[i].get_or_insert_with(|| cell_material(voxels, &solid, &surface, ground.cell[i]))
+                        });
+                        let flatness = ground.diagonals(ids);
+                        let (tris, mats) = paint_quad(corners.map(|m| m.unwrap_or(fallback)), fallback, flatness);
+                        let tris = ground.split(ids, out_dir, tris);
+                        for (tri, material) in tris.into_iter().zip(mats) {
+                            by_material.entry(material).or_default().extend_from_slice(&tri);
+                        }
                         // A shoreline: the ground's voxel holds water too and
                         // the other side is open air. The water's surface goes
                         // over it (above the ground's: the field is fuller), so
                         // a lake ends where the ground rises out of it rather
                         // than at the voxels' edges.
                         let outer = if sp { q } else { p };
-                        if voxels[inner].water >= SHORE_WATER && wet[outer] < ISO && wet[inner] >= ISO {
+                        if (voxels[inner].water >= SHORE_WATER || (shore[inner] && axis == 1)) && wet[outer] < ISO && wet[inner] >= ISO {
                             water.quad(&wet, [x, y, z], axis, sp);
                         }
                         continue;
@@ -478,19 +580,19 @@ pub fn mesh_voxels(voxels: &[Voxel]) -> Vec<(u8, CpuMesh)> {
                         continue;
                     }
                     let (wp, wq) = (wet[p] >= ISO, wet[q] >= ISO);
-                    if wp != wq {
+                    if wp != wq && water_face(if wp { p } else { q }, axis) {
                         water.quad(&wet, [x, y, z], axis, wp);
                     }
                 }
             }
         }
     }
-    let mut materials: Vec<u8> = solid_meshes.keys().copied().collect();
+    let mut materials: Vec<u8> = by_material.keys().copied().collect();
     materials.sort_unstable();
     for m in materials {
-        let b = solid_meshes.remove(&m).unwrap();
-        if !b.mesh.indices.is_empty() {
-            out.push((m, b.mesh));
+        let indices = by_material.remove(&m).unwrap();
+        if !indices.is_empty() {
+            out.push((m, ground.extract(&indices)));
         }
     }
     if !water.mesh.indices.is_empty() {
@@ -499,12 +601,89 @@ pub fn mesh_voxels(voxels: &[Voxel]) -> Vec<(u8, CpuMesh)> {
     out
 }
 
+/// The material a ground vertex leans to: of the ground voxels on the
+/// surface in its cell (2 x 2 x 2 voxels), the material with the most
+/// occupancy; `None` when two tie (or there are none), so the quads around
+/// it keep their own voxel's material there.
+fn cell_material(voxels: &[Voxel], solid: &[f32], surface: &[bool], c: [usize; 3]) -> Option<u8> {
+    const N: usize = REGION + 2;
+    let mut votes: [(u8, f32); 8] = [(0, 0.0); 8];
+    let mut n = 0usize;
+    for d in 0..8 {
+        let (x, y, z) = (c[0] + (d & 1), c[1] + ((d >> 1) & 1), c[2] + ((d >> 2) & 1));
+        if x >= N || y >= N || z >= N {
+            continue;
+        }
+        let i = x + N * (z + N * y);
+        if !surface[i] {
+            continue;
+        }
+        let m = voxels[i].material;
+        match votes[..n].iter_mut().find(|v| v.0 == m) {
+            Some(v) => v.1 += solid[i],
+            None => {
+                votes[n] = (m, solid[i]);
+                n += 1;
+            }
+        }
+    }
+    let votes = &mut votes[..n];
+    votes.sort_by(|a, b| b.1.total_cmp(&a.1));
+    match votes {
+        [] => None,
+        [one] => Some(one.0),
+        [first, second, ..] => (first.1 > second.1 + 1e-4).then_some(first.0),
+    }
+}
+
+/// How a ground quad is split and painted, from its corners' materials (in
+/// order around it, ties already given the quad's own voxel's material
+/// `fallback`) and `diagonals` (its 0-2 and 1-3 diagonals' squared lengths):
+/// which diagonal (`true`: 0-2) and each triangle's material.
+///
+/// One corner unlike the other three is a material edge cutting the quad's
+/// corner: the quad splits along the diagonal that cuts that corner off and
+/// the corner's triangle takes its material, so an edge running across the
+/// voxel grid becomes a line of 45-degree cuts rather than 4-stud steps (on
+/// quads flat enough for either diagonal; a steep one keeps its shorter
+/// diagonal, its shape matters more). Corners all alike paint the quad with
+/// their material (a lone voxel of one material in another's field blends
+/// away, as in Roblox); anything else (an edge straight through the quad) is
+/// painted with `fallback`, so straight edges along the grid stay straight.
+/// Both split along the shorter diagonal.
+fn paint_quad(m: [u8; 4], fallback: u8, diagonals: (f32, f32)) -> (bool, [u8; 2]) {
+    let shorter_first = diagonals.0 <= diagonals.1;
+    if m.iter().all(|&x| x == m[0]) {
+        return (shorter_first, [m[0]; 2]);
+    }
+    let either = (diagonals.0 - diagonals.1).abs() <= 0.35 * diagonals.0.max(diagonals.1);
+    if either {
+        for odd in 0..4 {
+            let rest = [m[(odd + 1) % 4], m[(odd + 2) % 4], m[(odd + 3) % 4]];
+            if rest.iter().all(|&x| x == rest[0]) && rest[0] != m[odd] {
+                // Cut corner `odd` off: split along the other diagonal. `split`
+                // makes [a, b, c], [a, c, d] from (0,1,2,3) or (1,2,3,0); the
+                // triangle without the diagonal's start holds b.
+                let first = odd % 2 == 1;
+                // first (0-2): triangles {0,1,2} and {0,2,3}: corner 1 in the first, 3 in the second.
+                // !first (1-3): triangles {1,2,3} and {1,3,0}: corner 2 in the first, 0 in the second.
+                let odd_in_first = matches!((first, odd), (true, 1) | (false, 2));
+                let mats = if odd_in_first { [m[odd], rest[0]] } else { [rest[0], m[odd]] };
+                return (first, mats);
+            }
+        }
+    }
+    (shorter_first, [fallback; 2])
+}
+
 /// One mesh being built: a vertex per surface cell (cells by their lowest
 /// gathered voxel), shared by the quads around it.
 #[derive(Default)]
 struct Builder {
     mesh: CpuMesh,
     cells: HashMap<u32, u32>,
+    /// Each vertex's cell (its lowest gathered voxel).
+    cell: Vec<[usize; 3]>,
 }
 
 impl Builder {
@@ -540,6 +719,7 @@ impl Builder {
         let position = (Vec3::new(c[0] as f32, c[1] as f32, c[2] as f32) - Vec3::splat(0.5) + f) * ft::VOXEL_STUDS;
         let normal = if normal == Vec3::ZERO { Vec3::Y } else { normal };
         self.mesh.vertices.push(Vertex { position: position.to_array(), normal: normal.to_array() });
+        self.cell.push(c);
         let i = (self.mesh.vertices.len() - 1) as u32;
         self.cells.insert(id, i);
         i
@@ -548,6 +728,21 @@ impl Builder {
     /// The quad across the edge from gathered voxel `p` along `axis`;
     /// `inside_first`: `p` is the inside one (the face looks along +axis).
     fn quad(&mut self, field: &[f32], p: [usize; 3], axis: usize, inside_first: bool) {
+        for tri in self.quad_triangles(field, p, axis, inside_first) {
+            self.mesh.indices.extend_from_slice(&tri);
+        }
+    }
+
+    /// `quad`'s two triangles (wound to face out), without adding them.
+    fn quad_triangles(&mut self, field: &[f32], p: [usize; 3], axis: usize, inside_first: bool) -> [[u32; 3]; 2] {
+        let (ids, out_dir) = self.quad_corners(field, p, axis, inside_first);
+        let (a, b) = self.diagonals(ids);
+        self.split(ids, out_dir, a <= b)
+    }
+
+    /// The four corner vertices of the quad across the edge from gathered
+    /// voxel `p` along `axis`, in order around it, and the way it faces.
+    fn quad_corners(&mut self, field: &[f32], p: [usize; 3], axis: usize, inside_first: bool) -> ([u32; 4], Vec3) {
         let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
         let cell = |du: usize, dv: usize| {
             let mut c = p;
@@ -556,23 +751,45 @@ impl Builder {
             c
         };
         let ids = [self.vertex(field, cell(0, 0)), self.vertex(field, cell(1, 0)), self.vertex(field, cell(1, 1)), self.vertex(field, cell(0, 1))];
-        let pos = |i: u32| Vec3::from(self.mesh.vertices[i as usize].position);
         let mut out_dir = Vec3::ZERO;
         out_dir[axis] = if inside_first { 1.0 } else { -1.0 };
-        // Split along the shorter diagonal.
-        let (a, b, c, d) = if pos(ids[0]).distance_squared(pos(ids[2])) <= pos(ids[1]).distance_squared(pos(ids[3])) {
-            (ids[0], ids[1], ids[2], ids[3])
-        } else {
-            (ids[1], ids[2], ids[3], ids[0])
-        };
-        for tri in [[a, b, c], [a, c, d]] {
+        (ids, out_dir)
+    }
+
+    /// The squared lengths of the quad's 0-2 and 1-3 diagonals.
+    fn diagonals(&self, ids: [u32; 4]) -> (f32, f32) {
+        let pos = |i: u32| Vec3::from(self.mesh.vertices[i as usize].position);
+        (pos(ids[0]).distance_squared(pos(ids[2])), pos(ids[1]).distance_squared(pos(ids[3])))
+    }
+
+    /// The quad's two triangles split along its 0-2 diagonal (`first`) or
+    /// its 1-3 one, wound to face along `out_dir`.
+    fn split(&self, ids: [u32; 4], out_dir: Vec3, first: bool) -> [[u32; 3]; 2] {
+        let pos = |i: u32| Vec3::from(self.mesh.vertices[i as usize].position);
+        let (a, b, c, d) = if first { (ids[0], ids[1], ids[2], ids[3]) } else { (ids[1], ids[2], ids[3], ids[0]) };
+        [[a, b, c], [a, c, d]].map(|tri| {
             let n = (pos(tri[1]) - pos(tri[0])).cross(pos(tri[2]) - pos(tri[0]));
             if n.dot(out_dir) >= 0.0 {
-                self.mesh.indices.extend_from_slice(&tri);
+                tri
             } else {
-                self.mesh.indices.extend_from_slice(&[tri[0], tri[2], tri[1]]);
+                [tri[0], tri[2], tri[1]]
             }
+        })
+    }
+
+    /// A mesh of just these triangles of the shared net (its vertices
+    /// renumbered, in first-use order).
+    fn extract(&self, indices: &[u32]) -> CpuMesh {
+        let mut map: HashMap<u32, u32> = HashMap::new();
+        let mut mesh = CpuMesh { vertices: Vec::new(), indices: Vec::with_capacity(indices.len()) };
+        for &i in indices {
+            let j = *map.entry(i).or_insert_with(|| {
+                mesh.vertices.push(self.mesh.vertices[i as usize]);
+                (mesh.vertices.len() - 1) as u32
+            });
+            mesh.indices.push(j);
         }
+        mesh
     }
 }
 
@@ -699,6 +916,14 @@ mod tests {
         let meshes = TerrainView::new().mesh_region(&dry, [0, 0, 0]);
         let water = &meshes.iter().find(|m| m.0 == ft::WATER).expect("water").1;
         assert!(top(water, 50.0).is_nan());
+        // But the water's surface goes on, level, over the first dry voxel (under
+        // the ground where it is higher), so the shore is where the surfaces cross.
+        let open = top(water, 20.0);
+        let over_first = water.vertices.iter().filter(|v| v.normal[1] > 0.9 && v.position[0] > 33.0 && v.position[0] < 37.0 && v.position[2] > 8.0 && v.position[2] < 56.0).map(|v| v.position[1]).collect::<Vec<_>>();
+        assert!(!over_first.is_empty() && over_first.iter().all(|y| (y - open).abs() < 0.05), "{open} {over_first:?}");
+        assert!(water.vertices.iter().all(|v| v.position[0] < 41.0), "water past the first dry voxel");
+        // No water walls on the strip's sides.
+        assert!(water.vertices.iter().all(|v| v.normal[1] > 0.0 || v.position[0] < 33.0));
     }
 
     #[test]
@@ -734,6 +959,75 @@ mod tests {
         view.dirty.clear();
         view.block_changed([1, 0, 1]);
         assert!(view.dirty.contains(&[0, 0, 0]) && view.dirty.contains(&[1, 0, 1]) && view.dirty.len() == 8);
+    }
+
+    #[test]
+    fn material_edges_follow_triangle_diagonals_and_share_their_vertices() {
+        // Flat ground, sand where x + z < 16 voxels, grass beyond: a diagonal edge.
+        let mut s = TerrainState::default();
+        s.blocks.insert([0, 0, 0], block(|x, y, z| match y {
+            0..=7 => Voxel { material: if x + z < 16 { 6 } else { 2 }, solid: 255, water: 0 },
+            _ => Voxel::AIR,
+        }));
+        let meshes = TerrainView::new().mesh_region(&s, [0, 0, 0]);
+        let get = |m: u8| &meshes.iter().find(|x| x.0 == m).expect("material").1;
+        let (sand, grass) = (get(6), get(2));
+        let tops = |m: &CpuMesh| -> Vec<(Vec3, [i32; 2])> {
+            m.indices.chunks(3).filter_map(|t| {
+                let p: Vec<Vec3> = t.iter().map(|&i| Vec3::from(m.vertices[i as usize].position)).collect();
+                let c = (p[0] + p[1] + p[2]) / 3.0;
+                // Top faces inside the block, away from its sides.
+                (p.iter().all(|v| (v.y - 32.0).abs() < 1e-3) && c.x > 4.0 && c.z > 4.0 && c.x < 60.0 && c.z < 60.0)
+                    .then(|| (c, [(c.x / 4.0 - 0.5).round() as i32, (c.z / 4.0 - 0.5).round() as i32]))
+            }).collect()
+        };
+        let (st, gt) = (tops(sand), tops(grass));
+        // Each side of the line keeps its material.
+        assert!(st.iter().all(|(c, _)| c.x + c.z < 16.0 * 4.0 + 6.0), "sand past the edge");
+        assert!(gt.iter().all(|(c, _)| c.x + c.z > 16.0 * 4.0 - 6.0), "grass past the edge");
+        // Along the edge, quads split between the two: one triangle sand, the other grass
+        // (a stepped edge would give whole quads to one material).
+        let split = st.iter().filter(|(_, q)| gt.iter().any(|(_, g)| g == q)).count();
+        assert!(split >= 8, "{split} split quads");
+        // The meshes meet on shared positions (no cracks): every grass vertex on the
+        // edge is also a sand vertex.
+        let key = |v: &Vertex| [(v.position[0] * 16.0) as i32, (v.position[1] * 16.0) as i32, (v.position[2] * 16.0) as i32];
+        let sand_keys: HashSet<[i32; 3]> = sand.vertices.iter().map(key).collect();
+        let shared = grass.vertices.iter().filter(|v| sand_keys.contains(&key(v))).count();
+        assert!(shared >= 16, "{shared}");
+        // A straight edge stays straight.
+        let mut s = TerrainState::default();
+        s.blocks.insert([0, 0, 0], block(|x, y, _| match y {
+            0..=7 => if x < 8 { GRASS } else { ROCK },
+            _ => Voxel::AIR,
+        }));
+        let meshes = TerrainView::new().mesh_region(&s, [0, 0, 0]);
+        let grass = &meshes.iter().find(|x| x.0 == 2).unwrap().1;
+        let rock = &meshes.iter().find(|x| x.0 == 8).unwrap().1;
+        assert!(tops(grass).iter().all(|(c, _)| c.x < 8.0 * 4.0 + 2.5), "grass over the rock");
+        assert!(tops(rock).iter().all(|(c, _)| c.x > 8.0 * 4.0 - 2.5), "rock over the grass");
+    }
+
+    #[test]
+    fn quads_cut_off_an_odd_corner_and_keep_straight_edges() {
+        let flat = (32.0, 32.0);
+        // One grass corner of four: split so the corner's triangle is alone.
+        for odd in 0..4 {
+            let mut m = [6u8; 4];
+            m[odd] = 2;
+            let (first, mats) = paint_quad(m, 6, flat);
+            assert_eq!(first, odd % 2 == 1, "corner {odd}");
+            let tris: [[usize; 3]; 2] = if first { [[0, 1, 2], [0, 2, 3]] } else { [[1, 2, 3], [1, 3, 0]] };
+            for (t, mat) in tris.iter().zip(mats) {
+                assert_eq!(mat, if t.contains(&odd) && !(t.contains(&((odd + 2) % 4))) { 2 } else { 6 }, "corner {odd} {t:?}");
+            }
+            // A steep quad keeps its shorter diagonal and its own material.
+            assert_eq!(paint_quad(m, 6, (16.0, 64.0)), (true, [6, 6]));
+        }
+        // Straight edge through the quad, or a checkerboard: the voxel's own material.
+        assert_eq!(paint_quad([6, 6, 2, 2], 2, flat).1, [2, 2]);
+        assert_eq!(paint_quad([6, 2, 6, 2], 6, flat).1, [6, 6]);
+        assert_eq!(paint_quad([8, 8, 8, 8], 6, flat).1, [8, 8]);
     }
 
     #[test]
