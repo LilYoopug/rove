@@ -7,6 +7,7 @@
 #include "ldebug.h"
 
 #include <string.h>
+#include <stdlib.h>
 
 LUAU_FASTFLAG(LuauBufferCage)
 LUAU_FASTFLAGVARIABLE(LuauBufferSweep)
@@ -229,9 +230,13 @@ struct lua_Page
 
     int flags;
 
+    // Rove: OS pages inside this page whose memory was handed back (bit i:
+    // the i-th whole OS page past the header's); see rove_discardpage
+    uint8_t rovediscarded;
+
     // provide additional padding based on current object size to provide 16 byte alignment of data
     // later static_assert checks that this requirement is held
-    char padding[sizeof(void*) == 8 ? 4 : 8];
+    char padding[sizeof(void*) == 8 ? 3 : 7];
 
     union
     {
@@ -358,6 +363,7 @@ static lua_Page* newpage(lua_State* L, lua_Page** pageset, int pageSize, int blo
     page->freeList = NULL;
     page->freeNext = (blockCount - 1) * blockSize;
     page->busyBlocks = 0;
+    page->rovediscarded = 0;
 
     if (FFlag::LuauCageSplitData)
         page->flags = path == AllocationPath::CagedRealloc ? 1 : 0;
@@ -454,6 +460,8 @@ static void freeclasspage(lua_State* L, lua_Page** freepageset, lua_Page** pages
     freepage<path, type>(L, pageset, page);
 }
 
+static bool rove_restorepage(lua_Page* page, bool gco);
+
 template<bool nothrow>
 static void* newblock(lua_State* L, int sizeClass)
 {
@@ -496,7 +504,8 @@ static void* newblock(lua_State* L, int sizeClass)
     metadata(block) = page;
 
     // if we allocate the last block out of a page, we need to remove it from free list
-    if (!page->freeList && page->freeNext < 0)
+    // (Rove: unless it still has free blocks whose memory was handed back)
+    if (!page->freeList && page->freeNext < 0 && !(LUAU_UNLIKELY(page->rovediscarded) && rove_restorepage(page, false)))
     {
         g->freepages[sizeClass] = page->next;
         if (page->next)
@@ -549,7 +558,8 @@ static LUAU_FORCEINLINE void* newgcoblock(lua_State* L, int sizeClass)
     }
 
     // if we allocate the last block out of a page, we need to remove it from free list
-    if (!page->freeList && page->freeNext < 0)
+    // (Rove: unless it still has free blocks whose memory was handed back)
+    if (!page->freeList && page->freeNext < 0 && !(LUAU_UNLIKELY(page->rovediscarded) && rove_restorepage(page, true)))
     {
         freepages[sizeClass] = page->next;
         if (page->next)
@@ -1137,3 +1147,327 @@ void luaM_visitgco(lua_State* L, void* context, bool (*visitor)(void* context, l
         }
     }
 }
+
+// Rove: bytes of free blocks in this state's partly used pages (the pages in
+// its free-page lists), and how many such pages there are. Diagnostics.
+extern "C" size_t rove_luau_free_page_slack(lua_State* L, size_t* pages)
+{
+    global_State* g = L->global;
+    size_t count = 0;
+    size_t freeblocks = 0;
+    for (int i = 0; i < LUA_SIZECLASSES; ++i)
+    {
+        lua_Page* lists[3 + TAGGED_PAGESET_SIZE] = {g->freepages[i], g->freegcopages[i], g->freegcopages_cage[i]};
+        for (int t = 0; t < TAGGED_PAGESET_SIZE; ++t)
+            lists[3 + t] = g->taggedpageset[t].freepages[i];
+        for (lua_Page* list : lists)
+            for (lua_Page* p = list; p; p = p->next)
+            {
+                int blockCount = (p->pageSize - int(offsetof(lua_Page, data))) / p->blockSize;
+                freeblocks += size_t(p->blockSize) * size_t(blockCount - p->busyBlocks);
+                count++;
+            }
+    }
+    if (pages)
+        *pages = count;
+    return freeblocks;
+}
+
+// Changes whenever this state's collector finishes a cycle (incremental or
+// full): the cycle's end time, as bits.
+extern "C" uint64_t rove_luau_cycle_mark(lua_State* L)
+{
+    uint64_t mark;
+    memcpy(&mark, &L->global->gcstats.endtimestamp, sizeof(mark));
+    return mark;
+}
+
+// Rove: hand back the memory of free blocks inside partly used pages.
+//
+// A page stays allocated while any of its blocks lives, so after a game
+// loads, thousands of pages hold a few live objects among free blocks that
+// still take resident memory (Brookhaven: 16 MB). Between frames, each whole
+// OS page inside a Luau page (never the first one, which holds the header)
+// whose blocks are all free is handed back to the OS (MADV_DONTNEED): its
+// blocks leave the page's free list and its bit is set in rovediscarded.
+// They stay free, so busyBlocks and every byte count are unchanged; the
+// sweep reads their type as LUA_TNIL (zero) and skips them as before. When
+// the page's linked free blocks run out, rove_restorepage links them again
+// (the page comes back as zero-filled memory on first write) before the page
+// would leave the free list. Only the blocks' memory changes hands: object
+// sizes, totalbytes (gcinfo, collectgarbage("count")) and collector pacing
+// are the same.
+#if defined(__linux__)
+#include <sys/mman.h>
+#include <time.h>
+#include <unistd.h>
+
+static size_t rove_ospagesize()
+{
+    static size_t size = 0;
+    if (size == 0)
+    {
+        long v = sysconf(_SC_PAGESIZE);
+        size = v > 0 ? size_t(v) : 4096;
+    }
+    return size;
+}
+
+static int rove_pagediscard_enabled()
+{
+    static int enabled = -1;
+    if (enabled < 0)
+    {
+        const char* v = getenv("ROVE_LUAU_PAGE_DISCARD");
+        enabled = (v && v[0] == '0' && v[1] == 0) ? 0 : 1;
+    }
+    return enabled;
+}
+
+// Geometry of the OS pages a page may hand back: the first one starts at
+// `first`, there are `count` (at most 8), each `os` bytes.
+struct RoveOsPages
+{
+    uintptr_t first;
+    int count;
+    size_t os;
+};
+
+static RoveOsPages rove_ospages(lua_Page* page)
+{
+    size_t os = rove_ospagesize();
+    uintptr_t begin = uintptr_t(page);
+    // keep the OS page with the header (and the allocator's own link)
+    uintptr_t first = (begin + offsetof(lua_Page, data) + os - 1) & ~uintptr_t(os - 1);
+    uintptr_t end = (begin + uintptr_t(page->pageSize)) & ~uintptr_t(os - 1);
+    int count = end > first ? int((end - first) / os) : 0;
+    return {first, count < 8 ? count : 8, os};
+}
+
+// Mask of the OS pages (bits as in rovediscarded) that block i overlaps.
+static unsigned rove_blockmask(lua_Page* page, const RoveOsPages& g, int i)
+{
+    uintptr_t lo = uintptr_t(page->data) + uintptr_t(i) * uintptr_t(page->blockSize);
+    uintptr_t hi = lo + uintptr_t(page->blockSize); // exclusive
+    if (g.count == 0 || hi <= g.first)
+        return 0;
+    uintptr_t limit = g.first + uintptr_t(g.count) * g.os;
+    if (lo >= limit)
+        return 0;
+    int a = lo <= g.first ? 0 : int((lo - g.first) / g.os);
+    int b = int(((hi < limit ? hi : limit) - 1 - g.first) / g.os);
+    return ((2u << b) - 1) & ~((1u << a) - 1);
+}
+
+static bool rove_blockfree(lua_Page* page, char* block, bool gco)
+{
+    if (gco)
+        return ((GCObject*)block)->gch.tt == LUA_TNIL;
+    return metadata(block) != (void*)page;
+}
+
+static void rove_linkfree(lua_Page* page, char* block, bool gco)
+{
+    if (gco)
+    {
+        ((GCObject*)block)->gch.tt = LUA_TNIL;
+        freegcolink(block) = page->freeList;
+    }
+    else
+    {
+        metadata(block) = page->freeList;
+    }
+    page->freeList = block;
+}
+
+static bool rove_restorepage(lua_Page* page, bool gco)
+{
+    RoveOsPages g = rove_ospages(page);
+    int blockCount = (page->pageSize - int(offsetof(lua_Page, data))) / page->blockSize;
+    int first = (page->freeNext + page->blockSize) / page->blockSize;
+    unsigned mask = page->rovediscarded;
+    page->rovediscarded = 0;
+    for (int i = blockCount - 1; i >= first; --i)
+        if (rove_blockmask(page, g, i) & mask)
+            rove_linkfree(page, page->data + size_t(i) * size_t(page->blockSize), gco);
+    return page->freeList != NULL;
+}
+
+// Hands back what it can of one page; returns the bytes handed back.
+static size_t rove_discardpage(lua_Page* page, bool gco)
+{
+    if (FFlag::LuauCageSplitData && page->flags != 0)
+        return 0; // caged pages keep their data elsewhere
+    RoveOsPages g = rove_ospages(page);
+    if (g.count == 0)
+        return 0;
+    int blockSize = page->blockSize;
+    int blockCount = (page->pageSize - int(offsetof(lua_Page, data))) / blockSize;
+    int first = (page->freeNext + blockSize) / blockSize; // blocks below were never allocated
+    unsigned old = page->rovediscarded;
+    // too few free blocks for one more whole OS page: nothing to read
+    size_t freebytes = size_t(blockCount - first - page->busyBlocks) * size_t(blockSize);
+    if (freebytes < g.os * size_t(__builtin_popcount(old) + 1))
+        return 0;
+    unsigned busy = 0;     // OS pages a live block touches
+    unsigned touched = 0;  // OS pages any allocated block touches
+    for (int i = first; i < blockCount; ++i)
+    {
+        unsigned m = rove_blockmask(page, g, i);
+        if (!m)
+            continue;
+        touched |= m;
+        if (m & old)
+            continue; // free by construction, and its memory is gone
+        if (!rove_blockfree(page, page->data + size_t(i) * size_t(blockSize), gco))
+            busy |= m;
+    }
+    // an OS page shared with blocks never allocated stays: they are not in
+    // the free list, so they could not be told apart from the handed back
+    unsigned shared = 0;
+    for (int i = 0; i < first && i < blockCount; ++i)
+        shared |= rove_blockmask(page, g, i);
+    unsigned fresh = touched & ~busy & ~shared & ~old & ((1u << g.count) - 1);
+    if (!fresh)
+        return 0;
+
+    // relink the free blocks that stay; keep at least one linked block (or
+    // never-allocated room) so the page never sits in the free list without one
+    for (;;)
+    {
+        unsigned mask = old | fresh;
+        page->freeList = NULL;
+        for (int i = blockCount - 1; i >= first; --i)
+        {
+            char* block = page->data + size_t(i) * size_t(blockSize);
+            unsigned m = rove_blockmask(page, g, i);
+            if (m & mask)
+                continue;
+            if (rove_blockfree(page, block, gco))
+                rove_linkfree(page, block, gco);
+        }
+        if (page->freeList || page->freeNext >= 0)
+            break;
+        // give up the highest new OS page and try again
+        int top = 31 - __builtin_clz(fresh);
+        fresh &= ~(1u << top);
+        if (!fresh)
+        {
+            // nothing new can go: put back the old state exactly
+            page->freeList = NULL;
+            for (int i = blockCount - 1; i >= first; --i)
+            {
+                char* block = page->data + size_t(i) * size_t(blockSize);
+                if (rove_blockmask(page, g, i) & old)
+                    continue;
+                if (rove_blockfree(page, block, gco))
+                    rove_linkfree(page, block, gco);
+            }
+            return 0;
+        }
+    }
+
+    page->rovediscarded = uint8_t(old | fresh);
+    size_t released = 0;
+    for (int b = 0; b < g.count; ++b)
+        if (fresh & (1u << b))
+        {
+            void* at = (void*)(g.first + uintptr_t(b) * g.os);
+            // on failure the memory simply stays; the blocks are still free
+            if (madvise(at, g.os, MADV_DONTNEED) == 0)
+                released += g.os;
+        }
+    return released;
+}
+
+// Hands back free memory inside partly used pages (see above), resuming at
+// *cursor (free-page list * 65536 + position in that list), until `budget`
+// pages were looked at or about 250 us went by; *cursor moves on and is 0
+// again once the last list is done. Returns the bytes handed back; *held
+// receives the bytes held back in the pages visited (counted from their
+// masks). The lists change between calls: a position past a list's end
+// moves on to the next list, so a round may skip or revisit a page, which
+// costs only a later round.
+extern "C" size_t rove_luau_discard_free_pages(lua_State* L, int* cursor, int budget, size_t* held)
+{
+    global_State* g = L->global;
+    size_t released = 0;
+    size_t kept = 0;
+    if (!rove_pagediscard_enabled())
+    {
+        *cursor = 0;
+        if (held)
+            *held = 0;
+        return 0;
+    }
+    const int lists = 2 * LUA_SIZECLASSES;
+    const int span = 65536;
+    int at = *cursor / span;
+    int pos = *cursor % span;
+    if (*cursor < 0 || at >= lists)
+        at = 0, pos = 0;
+    timespec t0;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    int seen = 0;
+    bool done = false;
+    while (!done)
+    {
+        bool gco = at >= LUA_SIZECLASSES;
+        lua_Page* p = gco ? g->freegcopages[at - LUA_SIZECLASSES] : g->freepages[at];
+        for (int skip = 0; p && skip < pos; ++skip)
+            p = p->next;
+        for (; p && pos < span - 1; p = p->next) // (a longer list is cut short)
+        {
+            if (seen >= budget)
+            {
+                done = true;
+                break;
+            }
+            released += rove_discardpage(p, gco);
+            kept += size_t(__builtin_popcount(p->rovediscarded)) * rove_ospagesize();
+            seen++;
+            pos++;
+            if ((seen & 7) == 0)
+            {
+                timespec t;
+                clock_gettime(CLOCK_MONOTONIC, &t);
+                long us = (t.tv_sec - t0.tv_sec) * 1000000L + (t.tv_nsec - t0.tv_nsec) / 1000;
+                if (us >= 250)
+                {
+                    done = true;
+                    break;
+                }
+            }
+        }
+        if (done)
+            break;
+        pos = 0;
+        if (++at >= lists)
+        {
+            at = 0;
+            break; // one full round per call at most
+        }
+    }
+    *cursor = at * span + pos;
+    if (held)
+        *held = kept;
+    return released;
+}
+#else
+static bool rove_restorepage(lua_Page* page, bool gco)
+{
+    (void)page;
+    (void)gco;
+    return false;
+}
+
+extern "C" size_t rove_luau_discard_free_pages(lua_State* L, int* cursor, int budget, size_t* held)
+{
+    (void)L;
+    (void)budget;
+    *cursor = 0;
+    if (held)
+        *held = 0;
+    return 0;
+}
+#endif
