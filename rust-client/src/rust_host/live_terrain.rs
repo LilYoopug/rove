@@ -500,10 +500,11 @@ mod tests {
         assert!(sent.blocks >= 1 && sent.waiting > 0, "{sent:?}");
         assert!(sent.bytes <= 4096 / 3 + 64);
         scene.apply(&frame);
-        // The nearest came first: blocks touching the origin.
-        for key in scene.terrain.blocks.keys() {
-            assert!(block_distance(*key, [0.0; 3]) < 1.0, "{key:?}");
-        }
+        // The nearest came first: no block left behind is nearer than one sent.
+        let sent_far = scene.terrain.blocks.keys().map(|k| block_distance(*k, [0.0; 3])).fold(0.0f32, f32::max);
+        let unsent_near = feed.blocks.keys().filter(|k| !scene.terrain.blocks.contains_key(*k)).map(|k| block_distance(*k, [0.0; 3])).fold(f32::INFINITY, f32::min);
+        assert!(sent_far <= unsent_near, "sent up to {sent_far}, left one at {unsent_near}");
+        assert!(scene.terrain.blocks.keys().any(|k| block_distance(*k, [0.0; 3]) < 1.0));
         view.commit();
         let mut pulls = 1;
         loop {
