@@ -1306,8 +1306,12 @@ impl CollisionWorld {
         let mut world = Self { colliders, ..Self::default() };
         let (mut left, mut right, mut back, mut front) = (i64::MAX, i64::MIN, i64::MAX, i64::MIN);
         let mut total = 0usize;
+        // Each collider's cells, worked out once: the index passes below
+        // read them again instead of recomputing the bounds (the same values).
+        let mut spans = Vec::with_capacity(world.colliders.len());
         for (index, c) in world.colliders.iter().enumerate() {
             let (x0, x1, z0, z1) = grid_span(c);
+            spans.push((x0, x1, z0, z1));
             let count = (x1 - x0 + 1).saturating_mul(z1 - z0 + 1);
             if count > MAX_CELLS_PER_COLLIDER || x0 < i32::MIN as i64 || x1 > i32::MAX as i64 || z0 < i32::MIN as i64 || z1 > i32::MAX as i64 {
                 world.large.push(index as u32);
@@ -1330,29 +1334,28 @@ impl CollisionWorld {
         // Never allocate the bounding rectangle of a sparse world.
         world.large.shrink_to_fit();
         if total >= 128 && area <= total as i64 {
-            world.build_dense(left, back, front - back + 1, area as usize);
+            world.build_dense(&spans, left, back, front - back + 1, area as usize);
         } else if right - left <= u16::MAX as i64 && front - back <= u16::MAX as i64 {
             // Pack relative cells above the collider ID. Numeric order is
             // exactly (x, z, id), with no truncation of world coordinates.
             world.base = (left as i32, back as i32);
             let width = (right - left + 1) as usize;
-            world.build_sparse::<_, true>(total, width,
+            world.build_sparse::<_, true>(&spans, total, width,
                 |x, z, id| ((x - left) as u64) << 48 | ((z - back) as u64) << 32 | id as u64,
                 |entry| (((left + (entry >> 48) as i64) as i32,
                     (back + (entry >> 32) as u16 as i64) as i32), entry as u32));
         } else {
-            world.build_sparse::<_, false>(total, 0, |x, z, id| ((x as i32, z as i32), id), |entry| entry);
+            world.build_sparse::<_, false>(&spans, total, 0, |x, z, id| ((x as i32, z as i32), id), |entry| entry);
         }
         world
     }
 
-    fn build_sparse<T: Ord + Copy, const PACKED: bool>(&mut self, total: usize, width: usize,
+    fn build_sparse<T: Ord + Copy, const PACKED: bool>(&mut self, spans: &[(i64, i64, i64, i64)], total: usize, width: usize,
         pack: impl Fn(i64, i64, u32) -> T, unpack: impl Fn(T) -> ((i32, i32), u32)) {
         let mut entries = Vec::with_capacity(total);
         let mut large = self.large.iter().copied().peekable();
-        for (index, c) in self.colliders.iter().enumerate() {
+        for (index, &(x0, x1, z0, z1)) in spans.iter().enumerate() {
             if large.next_if_eq(&(index as u32)).is_some() { continue; }
-            let (x0, x1, z0, z1) = grid_span(c);
             for x in x0..=x1 {
                 for z in z0..=z1 {
                     entries.push(pack(x, z, index as u32));
@@ -1407,12 +1410,11 @@ impl CollisionWorld {
         self.cell_starts.shrink_to_fit();
     }
 
-    fn build_dense(&mut self, left: i64, back: i64, depth: i64, area: usize) {
+    fn build_dense(&mut self, spans: &[(i64, i64, i64, i64)], left: i64, back: i64, depth: i64, area: usize) {
         let visit = |emit: &mut dyn FnMut(usize, u32)| {
             let mut large = self.large.iter().copied().peekable();
-            for (index, c) in self.colliders.iter().enumerate() {
+            for (index, &(x0, x1, z0, z1)) in spans.iter().enumerate() {
                 if large.next_if_eq(&(index as u32)).is_some() { continue; }
-                let (x0, x1, z0, z1) = grid_span(c);
                 for x in x0..=x1 {
                     let base = (x - left) * depth - back;
                     for z in z0..=z1 {
