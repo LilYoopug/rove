@@ -8,7 +8,7 @@ use rove_client_core::{
     runtime_delta::{ClassPropertyTypeIndex, RuntimeDeltaNormalizer},
     runtime_snapshot::{
         decode_name_hex, normalize_node_values, project_node_origin, project_node_property,
-        project_node_revision, projected_frame_winner,
+        project_node_revision, project_node_revision_sharing, projected_frame_winner,
     },
     schema::Schema,
     world::{ReadOnlyField, ReadOnlyNode, WorldView},
@@ -539,6 +539,21 @@ impl ProjectedNode {
             &self.node,
             self.context.property_types.get(self.class_name()),
             key,
+        )
+    }
+
+    /// `revision`, sharing the frame winner across reads of this node (see
+    /// `FrameWinner`).
+    pub fn revision_sharing(
+        &self,
+        key: &str,
+        winner: &rove_client_core::runtime_snapshot::FrameWinner,
+    ) -> Result<Option<Value>, String> {
+        project_node_revision_sharing(
+            &self.node,
+            self.context.property_types.get(self.class_name()),
+            key,
+            winner,
         )
     }
 

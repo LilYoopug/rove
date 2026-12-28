@@ -406,6 +406,9 @@ mod receipt_inputs_random_tests;
 #[cfg(test)]
 #[path = "joint_flush_inputs_random_tests.rs"]
 mod flush_inputs_random_tests;
+#[cfg(test)]
+#[path = "rigpose_identity_random_tests.rs"]
+mod rigpose_identity_random_tests;
 
 #[cfg(test)]
 fn pose_test_world() -> mlua::Result<(Lua, WorldRef)> {

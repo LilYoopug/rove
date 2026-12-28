@@ -10,6 +10,8 @@ mod smooth_damp;
 mod avatar;
 mod avatar_collision;
 #[cfg(test)]
+pub(crate) mod rigpose_identity;
+#[cfg(test)]
 mod stream_prefetch_tests;
 pub mod actor_shadow;
 mod actor_movement;

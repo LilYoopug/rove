@@ -143,6 +143,78 @@ impl Frame {
 // Keep the original representation for unchanged frames (including mirrored
 // script poses). Only synthesize a frame for split BasePart observations.
 pub(super) fn pose_property(ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Json> {
+    let value = pose_read(ctx, id, key).map(Pose::json);
+    #[cfg(test)]
+    if crate::rust_host::rigpose_identity::checking() {
+        pose_read_matches_unshared(ctx, id, key, &value);
+    }
+    value
+}
+
+/// What `pose_property` reads: a part's synthesized frame stays numbers until
+/// someone needs its JSON (the joint solver does not).
+enum Pose {
+    Part(CFrameValue),
+    Value(Json),
+}
+impl Pose {
+    fn json(self) -> Json {
+        match self {
+            Self::Part(cf) => encode_frame(&cf),
+            Self::Value(value) => value,
+        }
+    }
+}
+
+/// `pose_property`'s answer. A part whose split observations decide its frame
+/// is answered from them without first reading (and dropping) its stored
+/// CFrame: every read here is a pure read of the world, so only which ones are
+/// made changes, not what they answer.
+fn pose_read(ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Pose> {
+    use crate::rust_host::geometry;
+    if key == "CFrame" && world::is_a(ctx, id, "BasePart") {
+        let split = geometry::pose_components(&ctx.borrow(), id, true) != (false, false);
+        if split {
+            #[cfg(test)]
+            crate::rust_host::rigpose_identity::note("split");
+            let current = geometry::current_part_frame(&ctx.borrow(), id, true);
+            return match current {
+                Ok(cf) => Ok(Pose::Part(cf)),
+                Err(error) => match world::get_property(ctx, id, key) {
+                    Ok(_) => Err(error),
+                    raw => pose_fallback(ctx, id, key, raw),
+                },
+            };
+        }
+        let raw = world::get_property(ctx, id, key);
+        if raw.is_err() {
+            if let Ok(cf) = geometry::current_part_frame(&ctx.borrow(), id, true) {
+                return Ok(Pose::Part(cf));
+            }
+        }
+        return pose_fallback(ctx, id, key, raw);
+    }
+    pose_fallback(ctx, id, key, world::get_property(ctx, id, key))
+}
+
+// A part still arriving has no CFrame, Size or PivotOffset here yet. A script reads
+// its default for each (a real client never fails the read), and so do GetPivot,
+// GetBoundingBox, GetExtentsSize and WorldPivot instead of failing the whole model.
+// A move still refuses such a part: it must not write a made-up pose over the one
+// that is still to arrive (a weld partner's included).
+fn pose_fallback(ctx: &WorldRef, id: &str, key: &str, raw: mlua::Result<Json>) -> mlua::Result<Pose> {
+    match raw {
+        Err(error) if world::unavailable_in_snapshot(&error) && measuring() => {
+            world::effective_property(ctx, id, key).map(Pose::Value)
+        }
+        other => other.map(Pose::Value),
+    }
+}
+
+/// The `pose_property` this replaced, kept to check every read the tests make
+/// answers the same.
+#[cfg(test)]
+fn pose_property_unshared(ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Json> {
     let raw = world::get_property(ctx, id, key);
     if key == "CFrame" && world::is_a(ctx, id, "BasePart") {
         use crate::rust_host::geometry;
@@ -155,17 +227,23 @@ pub(super) fn pose_property(ctx: &WorldRef, id: &str, key: &str) -> mlua::Result
             }
         }
     }
-    // A part still arriving has no CFrame, Size or PivotOffset here yet. A script reads
-    // its default for each (a real client never fails the read), and so do GetPivot,
-    // GetBoundingBox, GetExtentsSize and WorldPivot instead of failing the whole model.
-    // A move still refuses such a part: it must not write a made-up pose over the one
-    // that is still to arrive (a weld partner's included).
     match raw {
         Err(error) if world::unavailable_in_snapshot(&error) && measuring() => {
             world::effective_property(ctx, id, key)
         }
         other => other,
     }
+}
+#[cfg(test)]
+fn pose_read_matches_unshared(ctx: &WorldRef, id: &str, key: &str, value: &mlua::Result<Json>) {
+    let old = pose_property_unshared(ctx, id, key);
+    let same = match (value, &old) {
+        (Ok(a), Ok(b)) => crate::rust_host::rigpose_identity::same_json(a, b),
+        (Err(a), Err(b)) => a.to_string() == b.to_string(),
+        _ => false,
+    };
+    assert!(same, "pose_property {id}.{key}: {value:?} vs unshared {old:?}");
+    crate::rust_host::rigpose_identity::note("pose_property");
 }
 
 thread_local! {
@@ -192,7 +270,35 @@ impl Drop for Measuring {
 }
 
 fn frame(ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Frame> {
-    Frame::decode_shorthand(&pose_property(ctx, id, key)?)
+    let pose = pose_read(ctx, id, key);
+    #[cfg(test)]
+    let checking = crate::rust_host::rigpose_identity::checking();
+    #[cfg(test)]
+    let old = if checking {
+        pose_property_unshared(ctx, id, key).and_then(|v| Frame::decode_shorthand(&v))
+    } else {
+        Err(err("unchecked"))
+    };
+    let frame = pose.and_then(|pose| match pose {
+        // A finite frame reads back from its JSON as the same numbers (each
+        // is stored as its f64), so skip the encoding; anything else takes the
+        // JSON's own path and its errors.
+        Pose::Part(cf) if cf.position.iter().chain(&cf.rotation).all(|v| v.is_finite()) => {
+            Frame::from_cf(&CFrameValue::new(cf.position, cf.rotation))
+        }
+        pose => Frame::decode_shorthand(&pose.json()),
+    });
+    #[cfg(test)]
+    if checking {
+        let same = match (&frame, &old) {
+            (Ok(a), Ok(b)) => crate::rust_host::rigpose_identity::same_frame(&a.p, &a.r, &b.p, &b.r),
+            (Err(a), Err(b)) => a.to_string() == b.to_string(),
+            _ => false,
+        };
+        assert!(same, "pivot frame {id}.{key}: {frame:?} vs unshared {old:?}");
+        crate::rust_host::rigpose_identity::note("frame");
+    }
+    frame
 }
 fn live(ctx: &WorldRef, id: &str) -> mlua::Result<()> {
     // Header-only check: do not expand a shared received record into a wrapper.
