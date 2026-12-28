@@ -4217,6 +4217,13 @@ fn received_surfaces_near(
     }
     // Parts that are gone (or no longer parts) were not visited this build.
     memo.parts.retain(|_, entry| entry.stamp == stamp);
+    // Their remembered failures go with them: a mark keeps its record's
+    // allocation, so a part that left (streamed out, destroyed) must not pin
+    // it until the memo fills.
+    if !memo.mesh_outcomes.is_empty() {
+        let parts = &memo.parts;
+        memo.mesh_outcomes.retain(|id, _| parts.contains_key(&**id));
+    }
     memo.floor_centers.retain(|key, saved| saved.is_some() && memo.parts.contains_key(key));
     memo.counts[0] = surfaces.len();
     if materials.capacity() > materials.len().saturating_mul(4).max(64) {
@@ -10754,6 +10761,81 @@ mod tests {
         // The cap refused some meshes, and the rebuilds skipped them.
         assert!(!kept.mesh_outcomes.is_empty());
         assert!(skips > 0);
+    }
+
+    #[test]
+    fn remembered_mesh_failures_follow_record_changes_removals_and_the_cap() {
+        // Every change a refused mesh can see: its size, its hull data
+        // (unusable and back), its CollisionFidelity (Box and back), its
+        // removal and a new part under the same id, and the scene dropping
+        // below the cap. After each, the kept memo builds what a fresh one
+        // builds, and parts that left take their entries with them.
+        use serde_json::json;
+        let mut parents = test_parents();
+        parents.insert("MeshPart".into(),"BasePart".into());
+        let mut source = received_world(7.).to_snapshot();
+        let nodes = source["nodes"].as_array_mut().unwrap();
+        let config = crate::physical_config::tests::platform_hex(5);
+        let mesh = |i:u32, size:[u32;3]| json!({"id":format!("mesh{i}"),"class_name":"MeshPart","parent":"1:4",
+            "properties":{"Anchored":true,"CanCollide":true,"Size":size,
+                "CFrame":{"position":[i%8*30,5,i/8*10],"rotation_id":2},
+                "PhysicalConfigData":{"$bytes_hex":config}}});
+        for i in 0..65_500u32 {
+            nodes.push(json!({"id":format!("p{i}"),"class_name":"Part","parent":"1:4",
+                "properties":{"Anchored":true,"CanCollide":true,"Size":[1,1,1],
+                    "CFrame":{"position":[(i%256)*2,100+(i/256)*2,40],"rotation_id":2}}}));
+        }
+        for i in 0..24 { nodes.push(mesh(i,[24+i%3,2,4])); }
+        let mut store = rove_client_core::world::WorldStore::from_snapshot(&source).unwrap();
+        let build = |memo:&mut ColliderMemo, view:&rove_client_core::world::WorldView| {
+            let (surfaces,_) = received_surfaces_memo(view,&parents,None,None,None,memo);
+            memo.finish_world(surfaces)
+        };
+        let mut kept = ColliderMemo::default();
+        let mut seq = 10u64;
+        let mut apply = |store:&mut rove_client_core::world::WorldStore, actions:Vec<serde_json::Value>| {
+            let actions:Vec<_> = actions.into_iter().map(|mut a| { seq += 1; a["sequence"] = json!(seq); a }).collect();
+            store.apply_delta(&json!({"version":1,"delta":true,"sequence":seq,"actions":actions})).unwrap();
+        };
+        let set = |id:&str, key:&str, value:serde_json::Value| json!({"kind":"set","id":id,"fields":{(key):value}});
+        let compare = |kept:&mut ColliderMemo, store:&rove_client_core::world::WorldStore, label:&str| -> usize {
+            let view = store.view();
+            let remembered = build(kept,&view);
+            let fresh = build(&mut ColliderMemo::default(),&view);
+            assert_eq!(remembered.len(),fresh.len(),"{label}");
+            for i in 0..fresh.len() as u32 { assert_eq!(remembered.collider(i),fresh.collider(i),"{label} collider {i}"); }
+            fresh.len()
+        };
+        compare(&mut kept,&store,"start");
+        compare(&mut kept,&store,"again");
+        let refused:Vec<String> = kept.mesh_outcomes.keys().map(|k| k.to_string()).collect();
+        assert!(refused.len() >= 4,"{refused:?}");
+        let (a,b,c,d) = (&refused[0],&refused[1],&refused[2],&refused[3]);
+        // A refused mesh shrinks, gets unusable hulls, turns Box, and is
+        // destroyed and made again (as a smaller mesh) under its id.
+        apply(&mut store,vec![set(a,"Size",json!([2,2,2]))]);
+        compare(&mut kept,&store,"resized");
+        apply(&mut store,vec![set(b,"PhysicalConfigData",json!({"$bytes_hex":"00"}))]);
+        compare(&mut kept,&store,"unusable hulls");
+        assert!(matches!(kept.mesh_outcomes.get(b.as_str()).map(|m| m.outcome),Some(MeshOutcome::Invalid)));
+        apply(&mut store,vec![set(c,"CollisionFidelity",json!({"$enum":2}))]);
+        compare(&mut kept,&store,"box fidelity");
+        apply(&mut store,vec![json!({"kind":"remove","id":d})]);
+        compare(&mut kept,&store,"destroyed");
+        assert!(!kept.mesh_outcomes.contains_key(d.as_str()),"a destroyed part keeps no entry");
+        let mut again = mesh(0,[3,2,3]);
+        again["id"] = json!(d);
+        apply(&mut store,vec![json!({"kind":"create","node":again})]);
+        compare(&mut kept,&store,"made again");
+        // The scene drops well below the cap: every mesh fits again, the
+        // ones the memo refused included, and back to their old data.
+        apply(&mut store,(0..2_000u32).map(|i| json!({"kind":"remove","id":format!("p{i}")})).collect());
+        let below = compare(&mut kept,&store,"below the cap");
+        apply(&mut store,vec![set(b,"PhysicalConfigData",json!({"$bytes_hex":config})),
+            set(c,"CollisionFidelity",json!({"$enum":0}))]);
+        let restored = compare(&mut kept,&store,"restored");
+        assert!(restored > below,"the restored meshes build again: {restored} vs {below}");
+        assert!(restored < 65_536 - 100);
     }
 
     #[test]
