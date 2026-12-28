@@ -15,7 +15,9 @@ const CACHE_ID_BYTES: usize = 128;
 pub(super) struct Inputs {
     cursor: Option<world::SyncCursor>,
     headers: Option<world::HeaderMark>,
-    sockets: InputMap<(Frame, bool)>,
+    /// An attachment's CFrame, and whether it sits right on a part as of the
+    /// header mark beside it (see `offset`).
+    sockets: InputMap<(Frame, bool, Option<world::HeaderMark>)>,
     endpoints: InputMap<[Option<Rc<str>>; 2]>,
     scores: InputMap<geometry::RootScore>,
     route: Option<Box<Route>>,
@@ -115,13 +117,10 @@ impl Inputs {
         if !known {
             *self = Self::default();
         }
-        // Whether the immediate parent is a part depends on both
-        // headers, not just on writes to the attachment itself.
-        let headers = nodes.header_mark();
-        if self.headers != Some(headers) {
-            self.sockets.clear();
-            self.headers = Some(headers);
-        }
+        // Whether the immediate parent is a part depends on both headers,
+        // not just on writes to the attachment itself: `offset` asks again
+        // when the mark moved. The CFrame only a general write changes.
+        self.headers = Some(nodes.header_mark());
         self.cursor = Some(nodes.sync_cursor());
     }
 
@@ -155,15 +154,22 @@ impl Inputs {
     fn offset(&mut self, ctx: &WorldRef, id: &str) -> mlua::Result<(Frame, bool)> {
         let direct = || ctx.borrow().nodes.live_parent_str(id)
             .is_some_and(|parent| world::is_a(ctx, &parent, "BasePart"));
-        if let Some(&(frame, held)) = self.sockets.get(id) {
-            // Receipt inputs outlive header changes: ask the headers again.
-            return Ok((frame, if self.receipt.is_some() { direct() } else { held }));
+        let headers = self.headers;
+        let receipt = self.receipt.is_some();
+        if let Some((frame, held, mark)) = self.sockets.get_mut(id) {
+            // Kept across header changes: ask the headers again once they
+            // moved (receipt inputs, which carry no mark, every time).
+            if receipt || *mark != headers || headers.is_none() {
+                *held = direct();
+                *mark = headers;
+            }
+            return Ok((*frame, *held));
         }
         #[cfg(test)]
         { self.reads += 1; }
         let offset = (frame(ctx, id, "CFrame")?, direct());
         if self.cursor.is_some() && id.len() <= CACHE_ID_BYTES && self.sockets.len() < 2 * self.limit() {
-            self.sockets.insert(id.into(), offset);
+            self.sockets.insert(id.into(), (offset.0, offset.1, headers));
         }
         Ok(offset)
     }
