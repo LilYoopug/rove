@@ -1490,7 +1490,8 @@ impl Viewer {
             renderer.upload_mesh(&gpu.device, key, &key.primitive().expect("a primitive"));
         }
         let mut view = SceneView::new();
-        view.material_cap = materials::backend_cap(gpu.backend);
+        view.material_cap = materials::adapter_cap(gpu.backend, &gpu.adapter_name);
+        renderer.set_detail_cap(&gpu.device, materials::quality_level(quality).min(view.material_cap));
         Viewer {
             view,
             gpu,
@@ -1535,6 +1536,7 @@ impl Viewer {
         let samples = if q.msaa() && self.gpu.msaa { 4 } else { 1 };
         self.renderer.set_samples(&self.gpu.device, samples);
         self.renderer.set_shadow_size(&self.gpu.device, q.shadow_size());
+        self.renderer.set_detail_cap(&self.gpu.device, materials::quality_level(q).min(self.view.material_cap));
     }
 
     /// The target's size in pixels and the canvas's in CSS pixels.

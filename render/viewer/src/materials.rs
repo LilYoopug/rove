@@ -93,6 +93,21 @@ pub fn backend_cap(backend: &str) -> u8 {
     }
 }
 
+/// The highest detail level for an adapter on a backend: a software
+/// rasteriser in a browser (SwiftShader, llvmpipe) shades every pattern of the
+/// material shader for each pixel, about ten times the plain colour's cost, so
+/// it draws flat colours whatever the quality. Native software adapters (the
+/// golden-image tests' lavapipe) keep the backend's cap.
+pub fn adapter_cap(backend: &str, adapter: &str) -> u8 {
+    let name = adapter.to_ascii_lowercase();
+    let web = backend == "webgl2" || backend == "webgpu";
+    if web && ["swiftshader", "llvmpipe", "softpipe", "software", "microsoft basic render"].iter().any(|s| name.contains(s)) {
+        detail::FLAT
+    } else {
+        backend_cap(backend)
+    }
+}
+
 /// `Enum.Material` values the view knows by name.
 pub mod value {
     pub const PLASTIC: u16 = 256;
@@ -295,6 +310,10 @@ mod tests {
         assert_eq!(detail_level(High, "webgl2"), detail::PATTERNS);
         assert_eq!(detail_level(Medium, "webgl2"), detail::PATTERNS);
         assert_eq!(detail_level(Low, "webgl2"), detail::FLAT);
+        assert_eq!(adapter_cap("webgl2", "ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero) (0x0000C0DE)), SwiftShader driver)"), detail::FLAT);
+        assert_eq!(adapter_cap("webgpu", "llvmpipe (LLVM 17.0.6, 256 bits)"), detail::FLAT);
+        assert_eq!(adapter_cap("webgl2", "ANGLE (Intel, Mesa Intel(R) UHD Graphics 620)"), detail::PATTERNS);
+        assert_eq!(adapter_cap("vulkan", "llvmpipe (LLVM 17.0.6, 256 bits)"), detail::FULL, "native lavapipe keeps every pattern (golden images)");
         // Lowering the quality never raises the detail.
         for b in ["webgpu", "webgl2", "gl"] {
             let mut q = High;

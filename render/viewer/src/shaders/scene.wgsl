@@ -638,19 +638,21 @@ fn weigh(a: Detail, b: Detail, w: f32) -> Detail {
     return Detail(a.tint + b.tint * w, a.height + b.height * w, a.rough + b.rough * w, a.metal + b.metal * w, a.glow + b.glow * w);
 }
 
+// Flat colours (level 0); cracked lava keeps a dim glow so it still reads as
+// lava. The flat shader (draw.rs `scene_source`) calls only this.
+fn surface_flat(kind: u32) -> Detail {
+    if (kind == 15u) {
+        return Detail(vec3<f32>(0.7), 0.0, 0.0, 1.0, 0.12);
+    }
+    return plain();
+}
+
 // The surface detail at a point of a part. On flat faces (and below level 2)
 // the face's own axis gives the coordinates; on curved surfaces at level 2
 // the three axes blend (triplanar) so there are no seams where they switch.
 fn surface(kind: u32, p: vec3<f32>, n: vec3<f32>, foot: f32, level: f32, curved: bool) -> Detail {
-    if (kind == 0u) {
-        return plain();
-    }
-    if (level < 0.5) {
-        // Flat colours; cracked lava keeps a dim glow so it still reads as lava.
-        if (kind == 15u) {
-            return Detail(vec3<f32>(0.7), 0.0, 0.0, 1.0, 0.12);
-        }
-        return plain();
+    if (kind == 0u || level < 0.5) {
+        return surface_flat(kind);
     }
     let fine = select(0.0, 1.0, level > 1.5);
     let a = abs(n);
@@ -703,6 +705,8 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     let mat_class = in.params.x;
     let reflectance = f32(in.params.y) / 255.0;
     let flags = in.params.z;
+    // The renderer swaps this line for a constant below its detail cap (draw.rs
+    // `scene_source`), so the flat and pattern-only shaders drop the rest.
     let level = frame.light_dir.w;
     var n = normalize(in.normal);
     var ln = in.local_normal;

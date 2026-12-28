@@ -269,6 +269,8 @@ pub struct Renderer {
     frame_group: wgpu::BindGroup,
     main_group: wgpu::BindGroup,
     scene_module: wgpu::ShaderModule,
+    /// The material detail cap `scene_module` was built for.
+    detail_cap: u8,
     sky_module: wgpu::ShaderModule,
     line_module: wgpu::ShaderModule,
     fx_module: wgpu::ShaderModule,
@@ -485,6 +487,22 @@ fn glow_pipes(device: &wgpu::Device, main_layout: &wgpu::BindGroupLayout, scene:
     }
 }
 
+/// The scene shader for a material detail cap (`materials::detail`): below
+/// the full level the per-frame level becomes a constant (or is clamped), so
+/// the compiler drops the patterns that can't run. A software rasteriser
+/// otherwise pays for every branch of the material shader on every pixel.
+pub fn scene_source(cap: u8) -> std::borrow::Cow<'static, str> {
+    const LINE: &str = "    let level = frame.light_dir.w;\n";
+    const SURFACE: &str = "surface(select(in.params.w, 0u, mat_class == CLASS_WATER), in.local, ln, foot, level, bend > foot * 0.002)";
+    const FLAT_SURFACE: &str = "surface_flat(select(in.params.w, 0u, mat_class == CLASS_WATER))";
+    let body = include_str!("shaders/scene.wgsl");
+    match cap {
+        c if c >= crate::materials::detail::FULL => body.into(),
+        c if c == crate::materials::detail::FLAT => body.replacen(LINE, "    let level = 0.0;\n", 1).replacen(SURFACE, FLAT_SURFACE, 1).into(),
+        _ => body.replacen(LINE, "    let level = min(frame.light_dir.w, 1.0);\n", 1).into(),
+    }
+}
+
 fn shader(device: &wgpu::Device, label: &str, body: &str) -> wgpu::ShaderModule {
     let source = format!("{}\n{}", include_str!("shaders/common.wgsl"), body);
     device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(source.into()) })
@@ -576,7 +594,7 @@ impl Renderer {
             compare: Some(wgpu::CompareFunction::LessEqual),
             ..Default::default()
         });
-        let scene_module = shader(device, "rove scene", include_str!("shaders/scene.wgsl"));
+        let scene_module = shader(device, "rove scene", &scene_source(crate::materials::detail::FULL));
         let sky_module = shader(device, "rove sky", include_str!("shaders/sky.wgsl"));
         let line_module = shader(device, "rove lines", include_str!("shaders/lines.wgsl"));
         let fx_module = shader(device, "rove effects", include_str!("shaders/effects.wgsl"));
@@ -611,6 +629,7 @@ impl Renderer {
             frame_group,
             main_group,
             scene_module,
+            detail_cap: crate::materials::detail::FULL,
             sky_module,
             line_module,
             fx_module,
@@ -650,6 +669,18 @@ impl Renderer {
         self.pipes = pipes(device, &self.main_layout, &self.scene_module, &self.sky_module, &self.line_module, &self.fx_module, self.format, samples);
         (self.gui.world, self.gui.top) = gui_pipelines(device, &self.gui.layout, &self.gui.module, self.format, samples);
         self.targets = None;
+    }
+
+    /// Build the scene shader for a material detail cap (the quality's level
+    /// on this device): the main, halo and glow pipelines are rebuilt with it.
+    pub fn set_detail_cap(&mut self, device: &wgpu::Device, cap: u8) {
+        if cap == self.detail_cap {
+            return;
+        }
+        self.detail_cap = cap;
+        self.scene_module = shader(device, "rove scene", &scene_source(cap));
+        self.pipes = pipes(device, &self.main_layout, &self.scene_module, &self.sky_module, &self.line_module, &self.fx_module, self.format, self.samples);
+        self.glow = glow_pipes(device, &self.main_layout, &self.scene_module, self.format, self.encode_srgb);
     }
 
     /// Change the shadow map's size (0 = off).
@@ -1218,7 +1249,14 @@ mod tests {
         ];
         let post: Shader =
             ("post", include_str!("shaders/post.wgsl"), &[(Vertex, "vs_post"), (Fragment, "fs_blur_h"), (Fragment, "fs_blur_v"), (Fragment, "fs_glow_add_srgb"), (Fragment, "fs_glow_add_linear")]);
-        for (name, body, entries) in shaders.into_iter().chain([post]) {
+        // The scene shader's flat and pattern-only variants (`scene_source`) too.
+        let flat = scene_source(crate::materials::detail::FLAT);
+        let patterns = scene_source(crate::materials::detail::PATTERNS);
+        assert!(!flat.contains("let level = frame.light_dir.w;") && !flat.contains("surface(select(") && flat.contains("surface_flat(select("), "the flat shader's swaps happened");
+        assert!(patterns.contains("let level = min(frame.light_dir.w, 1.0);"));
+        let scene_entries: &[(naga::ShaderStage, &str)] = &[(Vertex, "vs_main"), (Vertex, "vs_shadow"), (Fragment, "fs_main"), (Fragment, "fs_glow"), (Vertex, "vs_halo"), (Fragment, "fs_halo")];
+        let variants: [Shader; 2] = [("scene-flat", &flat, scene_entries), ("scene-patterns", &patterns, scene_entries)];
+        for (name, body, entries) in shaders.into_iter().chain(variants).chain([post]) {
             let source = if name == "post" { body.to_string() } else { format!("{}\n{}", include_str!("shaders/common.wgsl"), body) };
             let module = naga::front::wgsl::parse_str(&source).unwrap_or_else(|e| panic!("{name}: {}", e.emit_to_string(&source)));
             let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty())
