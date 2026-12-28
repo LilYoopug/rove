@@ -463,3 +463,45 @@ fn compact_cframe_userdata_gives_back_exactly_what_it_was_made_from() {
     // The common value is small: mlua keeps it in its own allocation.
     assert!(std::mem::size_of::<CFrameUd>() <= 56);
 }
+
+#[test]
+fn received_wire_forms_are_kept_compact_and_encode_back_exactly() {
+    let lua = Lua::new();
+    let pos = |v: f32| Json::from(v);
+    let received = [
+        // The replication decoder's forms (position from float32 wire values).
+        json!({"position":[pos(12.345678), pos(-0.0), pos(999.0)],"rotation_id":2,"packed_rotation":null}),
+        json!({"position":[pos(0.1), pos(2.5), pos(-3.75)],"rotation_id":0,"packed_rotation":"0000000000c0"}),
+        json!({"position":[pos(1.0), pos(2.0), pos(3.0)],"rotation_id":17}),
+        json!({"position":[pos(4.0), pos(5.0), pos(6.0)],"rotation_id":14,"packed_rotation":null}),
+    ];
+    for raw in received {
+        for input in [raw.clone(), json!({"$cframe": raw.clone()})] {
+            let Value::UserData(ud) = decode(&lua, &input).unwrap() else { panic!() };
+            {
+                let c = ud.borrow::<CFrameUd>().unwrap();
+                let extra = c.extra.as_deref().expect("a received form is kept");
+                assert!(matches!(extra.source, Source::Wire { .. }), "{raw}: {:?}", extra.source);
+            }
+            let back = encode(&ud).unwrap().unwrap();
+            assert_eq!(back, json!({"$cframe": raw.clone()}));
+            // Same text, so the same bytes reach the wire encoder.
+            assert_eq!(serde_json::to_string(&back).unwrap(), serde_json::to_string(&json!({"$cframe": raw.clone()})).unwrap());
+            assert_eq!(userdata_value(&ud).unwrap().source, raw);
+        }
+    }
+    // Forms the compact source cannot stand for are kept as they came.
+    let kept = [
+        json!({"position":[1,2,3],"rotation_id":2,"packed_rotation":null}), // integer position
+        json!({"position":[0.1,2.0,3.0],"rotation_id":2}),                  // not a float32 value
+        json!({"position":[pos(1.0), pos(2.0), pos(3.0)],"rotation_id":0,"packed_rotation":"0000000000c0ff"}),
+        json!({"position":[pos(1.0), pos(2.0), pos(3.0)],"rotation":14}),
+        json!({"position":[pos(1.0), pos(2.0), pos(3.0)],"rotation_id":2,"packed_rotation":null,"extra":1}),
+    ];
+    for raw in kept {
+        let Value::UserData(ud) = decode(&lua, &raw).unwrap() else { panic!() };
+        let back = encode(&ud).unwrap().unwrap();
+        assert_eq!(serde_json::to_string(&back["$cframe"]).unwrap(), serde_json::to_string(&raw).unwrap(), "{raw}");
+    }
+    assert!(std::mem::size_of::<CFrameExtra>() <= 32);
+}
