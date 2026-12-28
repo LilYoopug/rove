@@ -71,8 +71,6 @@ pub(crate) struct Collider {
     pub center: Vec3,
     pub rotation: [f64; 9],
     pub half: Vec3,
-    pub minimum: Vec3,
-    pub maximum: Vec3,
     /// A TrussPart: Humanoids climb it.
     pub climbable: bool,
     // The remaining six bytes fit in the existing aligned collider layout.
@@ -399,9 +397,9 @@ impl Collider {
         if gap >= radius { return None; }
         let reach = ((radius - gap) * (radius + gap)).sqrt();
         let (y, plane) = if dy > 0. {
-            (bottom[1] + height, self.minimum[1] - reach)
+            (bottom[1] + height, self.minimum()[1] - reach)
         } else {
-            (bottom[1], self.maximum[1] + reach)
+            (bottom[1], self.maximum()[1] + reach)
         };
         let t = (plane - y) / dy;
         if t < -1e-6 || t > limit { return None; }
@@ -415,7 +413,7 @@ impl Collider {
         -> Option<(f64, Vec3, f64)>
     {
         let y = self.center[1].clamp(bottom[1], bottom[1] + height);
-        let gap = y - y.clamp(self.minimum[1], self.maximum[1]);
+        let gap = y - y.clamp(self.minimum()[1], self.maximum()[1]);
         if gap.abs() >= radius { return None; }
         let reach = (radius * radius - gap * gap).sqrt();
         let r = self.half[1].min(self.half[2]) + reach;
@@ -673,6 +671,15 @@ impl Collider {
     /// The collider `new` makes for a size of twice `half` (no validation:
     /// `half` must come from a collider `new` made).
     pub(crate) fn from_half(kind: ShapeKind, center: Vec3, rotation: [f64; 9], half: Vec3, climbable: bool) -> Self {
+        Self { kind, center, rotation, half, climbable, source: [0;6] }
+    }
+
+    /// World bounds of the physical shape. Computed on demand from the
+    /// pose (a stored copy was 48 of 176 bytes per collider); the same
+    /// arithmetic in the same order, so the result is bit-identical.
+    #[inline]
+    pub(crate) fn bounds(&self) -> (Vec3, Vec3) {
+        let Self { kind, center, ref rotation, half, .. } = *self;
         // Bound the physical shape, not the enclosing rotated Size box.
         if matches!(kind, ShapeKind::Wedge | ShapeKind::CornerWedge) {
             // Project the rectangular base and the upper edge (wedge)
@@ -693,7 +700,7 @@ impl Collider {
                 minimum[i] += (-y - base).min(top_min);
                 maximum[i] += (-y + base).max(top_max);
             }
-            return Self { kind, center, rotation, half, minimum, maximum, climbable, source:[0;6] };
+            return (minimum, maximum);
         }
         // A cylinder projects to its axial segment plus the projected disk.
         let extent: Vec3 = match kind {
@@ -717,17 +724,13 @@ impl Collider {
             }
             _ => std::array::from_fn(|i| (0..3).map(|j| rotation[i * 3 + j].abs() * half[j]).sum()),
         };
-        Self {
-            kind,
-            center,
-            rotation,
-            half,
-            minimum: sub(center, extent),
-            maximum: std::array::from_fn(|i| center[i] + extent[i]),
-            climbable,
-            source: [0;6],
-        }
+        (sub(center, extent), std::array::from_fn(|i| center[i] + extent[i]))
     }
+
+    #[inline]
+    pub(crate) fn minimum(&self) -> Vec3 { self.bounds().0 }
+    #[inline]
+    pub(crate) fn maximum(&self) -> Vec3 { self.bounds().1 }
 
     /// An unrotated box (Terrain extent, tests, legacy surfaces).
     pub(crate) fn from_aabb(bounds: Aabb) -> Option<Self> {
@@ -737,7 +740,7 @@ impl Collider {
     }
 
     pub(crate) fn aabb(&self) -> Option<Aabb> {
-        Aabb::new(self.minimum, self.maximum).ok()
+        { let (minimum, maximum) = self.bounds(); Aabb::new(minimum, maximum).ok() }
     }
 
     fn to_local(&self, p: Vec3) -> Vec3 {
@@ -1146,7 +1149,7 @@ pub(crate) struct CollisionWorld {
 
 #[test]
 fn support_keys_fit_existing_collision_layout_and_keep_large_scopes() {
-    assert_eq!(std::mem::size_of::<Collider>(),176);
+    assert_eq!(std::mem::size_of::<Collider>(),128);
     let bounds = Aabb::new([0.;3],[1.;3]).unwrap();
     let mut scene = CollisionWorld::from_aabbs(&[bounds,bounds]);
     let small = (1u64<<48)-1;
@@ -1166,7 +1169,8 @@ fn cell_of(v: f64) -> i64 {
 }
 
 fn grid_span(c: &Collider) -> (i64, i64, i64, i64) {
-    (cell_of(c.minimum[0]), cell_of(c.maximum[0]), cell_of(c.minimum[2]), cell_of(c.maximum[2]))
+    let (minimum, maximum) = c.bounds();
+    (cell_of(minimum[0]), cell_of(maximum[0]), cell_of(minimum[2]), cell_of(maximum[2]))
 }
 
 impl CollisionWorld {
@@ -1198,17 +1202,18 @@ impl CollisionWorld {
         let mut result = Vec::new();
         let mut budget = 1_048_576usize;
         for (index, tank) in self.colliders.iter().enumerate() {
-            self.query(tank.minimum, tank.maximum, &mut nearby);
+            let (tank_min, tank_max) = tank.bounds();
+            self.query(tank_min, tank_max, &mut nearby);
             if nearby.len() > budget { return self; }
             budget -= nearby.len();
             pieces.clear();
-            pieces.push((tank.minimum, tank.maximum));
+            pieces.push((tank_min, tank_max));
             for &id in &nearby {
                 if id as usize >= index { continue; }
-                let other = self.collider(id);
+                let (other_min, other_max) = self.collider(id).bounds();
                 let overlaps = |a: Vec3, b: Vec3| (0..3).all(|i|
-                    a[i] < other.maximum[i] && b[i] > other.minimum[i]);
-                if !overlaps(tank.minimum, tank.maximum) { continue; }
+                    a[i] < other_max[i] && b[i] > other_min[i]);
+                if !overlaps(tank_min, tank_max) { continue; }
                 // Keep the original index intact on pathological fragmentation.
                 if pieces.len() > budget { return self; }
                 budget -= pieces.len();
@@ -1218,15 +1223,15 @@ impl CollisionWorld {
                         continue;
                     }
                     for i in 0..3 {
-                        if a[i] < other.minimum[i] {
+                        if a[i] < other_min[i] {
                             let mut end = b;
-                            end[i] = other.minimum[i];
+                            end[i] = other_min[i];
                             next.push((a,end));
                             a[i] = end[i];
                         }
-                        if b[i] > other.maximum[i] {
+                        if b[i] > other_max[i] {
                             let mut start = a;
-                            start[i] = other.maximum[i];
+                            start[i] = other_max[i];
                             next.push((start,b));
                             b[i] = start[i];
                         }
@@ -1237,7 +1242,7 @@ impl CollisionWorld {
             }
             let retained = if result.is_empty() { index } else { result.len() };
             if retained + pieces.len() > 65_536 { return self; }
-            if pieces.as_slice() == [(tank.minimum, tank.maximum)] {
+            if pieces.as_slice() == [(tank_min, tank_max)] {
                 if !result.is_empty() { result.push(*tank); }
                 continue;
             }
@@ -1269,9 +1274,9 @@ impl CollisionWorld {
         // Grid runs are disjoint from one another but may lie inside a
         // sloped shell. Count only the part not already in the shell.
         let tanks = scratch.iter().map(|&index| {
-            let c = self.collider(index);
-            let start = [0,1,2].map(|i| lo[i].max(c.minimum[i]));
-            let end = [0,1,2].map(|i| hi[i].min(c.maximum[i]));
+            let (cmin, cmax) = self.collider(index).bounds();
+            let start = [0,1,2].map(|i| lo[i].max(cmin[i]));
+            let end = [0,1,2].map(|i| hi[i].min(cmax[i]));
             let fraction = (0..3).map(|i| {
                 (end[i]-start[i]).max(0.) / (2. * half[i])
             }).product::<f64>();
@@ -1289,7 +1294,15 @@ impl CollisionWorld {
         &mut self.colliders
     }
 
-    pub(crate) fn new(colliders: Vec<Collider>) -> Self {
+    pub(crate) fn new(mut colliders: Vec<Collider>) -> Self {
+        // A scene lives until the next rebuild. Growth by doubling can leave
+        // up to half of a large vector unused; mimalloc keeps the block in
+        // place when shrinking by less than half, so copy it out instead.
+        if colliders.capacity() > colliders.len() + colliders.len() / 8 + 64 {
+            let mut exact = Vec::with_capacity(colliders.len());
+            exact.extend_from_slice(&colliders);
+            colliders = exact;
+        }
         let mut world = Self { colliders, ..Self::default() };
         let (mut left, mut right, mut back, mut front) = (i64::MAX, i64::MIN, i64::MAX, i64::MIN);
         let mut total = 0usize;
@@ -1527,11 +1540,12 @@ impl CollisionWorld {
                 let ids = &self.cell_items[self.cell_starts[k] as usize..self.cell_starts[k + 1] as usize];
                 for &i in ids {
                     let c = &self.colliders[i as usize];
-                    if (if x == x0 { c.maximum[0] >= lo[0] } else { c.minimum[0] >= x as f64 * CELL })
-                        && (if z == z0 { c.maximum[2] >= lo[2] } else { c.minimum[2] >= z as f64 * CELL })
-                        && (x != x1 || c.minimum[0] <= hi[0])
-                        && (z != z1 || c.minimum[2] <= hi[2])
-                        && c.minimum[1] <= hi[1] && c.maximum[1] >= lo[1]
+                    let (cmin, cmax) = c.bounds();
+                    if (if x == x0 { cmax[0] >= lo[0] } else { cmin[0] >= x as f64 * CELL })
+                        && (if z == z0 { cmax[2] >= lo[2] } else { cmin[2] >= z as f64 * CELL })
+                        && (x != x1 || cmin[0] <= hi[0])
+                        && (z != z1 || cmin[2] <= hi[2])
+                        && cmin[1] <= hi[1] && cmax[1] >= lo[1]
                     {
                         out.push(i);
                     }
@@ -1548,7 +1562,7 @@ impl CollisionWorld {
         if !(lo[0] <= hi[0] && lo[1] <= hi[1] && lo[2] <= hi[2]) {
             return;
         }
-        let overlaps = |c: &Collider| (0..3).all(|i| c.maximum[i] >= lo[i] && c.minimum[i] <= hi[i]);
+        let overlaps = |c: &Collider| { let (cmin, cmax) = c.bounds(); (0..3).all(|i| cmax[i] >= lo[i] && cmin[i] <= hi[i]) };
         // An indexed world always has a trailing start offset, even if
         // every collider was large. Only local sets omit this sentinel.
         if self.cell_starts.is_empty() {
@@ -1569,7 +1583,7 @@ impl CollisionWorld {
 
     /// Append only indexed parts. Segmented rays test oversized parts once.
     fn query_grid(&self, lo: Vec3, hi: Vec3, out: &mut Vec<u32>) {
-        let overlaps = |c: &Collider| (0..3).all(|i| c.maximum[i] >= lo[i] && c.minimum[i] <= hi[i]);
+        let overlaps = |c: &Collider| { let (cmin, cmax) = c.bounds(); (0..3).all(|i| cmax[i] >= lo[i] && cmin[i] <= hi[i]) };
         let (mut x0, mut x1, mut z0, mut z1) = (cell_of(lo[0]), cell_of(hi[0]), cell_of(lo[2]), cell_of(hi[2]));
         let cells = (x1 - x0 + 1).saturating_mul(z1 - z0 + 1);
         let limit = 4096.min(self.colliders.len() as i64);
@@ -1605,12 +1619,13 @@ impl CollisionWorld {
                 for (z, ids) in self.column(x as i32, z0c, z1c) {
                     for &i in ids {
                         let c = &self.colliders[i as usize];
+                        let (cmin, cmax) = c.bounds();
                         // Beyond the first column/row, membership in this
                         // cell already guarantees overlap along that axis.
-                        if (if x == x0 { c.maximum[0] >= lo[0] } else { c.minimum[0] >= x as f64 * CELL })
-                            && (if z == z0c { c.maximum[2] >= lo[2] } else { c.minimum[2] >= z as f64 * CELL })
-                            && c.minimum[0] <= hi[0] && c.minimum[2] <= hi[2]
-                            && c.minimum[1] <= hi[1] && c.maximum[1] >= lo[1]
+                        if (if x == x0 { cmax[0] >= lo[0] } else { cmin[0] >= x as f64 * CELL })
+                            && (if z == z0c { cmax[2] >= lo[2] } else { cmin[2] >= z as f64 * CELL })
+                            && cmin[0] <= hi[0] && cmin[2] <= hi[2]
+                            && cmin[1] <= hi[1] && cmax[1] >= lo[1]
                         {
                             out.push(i);
                         }
@@ -1622,9 +1637,10 @@ impl CollisionWorld {
                 self.packed_column(x as i32, z0c, z1c, |z, ids| {
                     for &i in ids {
                         let c = &self.colliders[i as usize];
-                        if (x == x0 || c.minimum[0] >= x as f64 * CELL)
-                            && (z == z0c || c.minimum[2] >= z as f64 * CELL)
-                            && overlaps(c)
+                        let (cmin, cmax) = c.bounds();
+                        if (x == x0 || cmin[0] >= x as f64 * CELL)
+                            && (z == z0c || cmin[2] >= z as f64 * CELL)
+                            && (0..3).all(|a| cmax[a] >= lo[a] && cmin[a] <= hi[a])
                         {
                             out.push(i);
                         }
@@ -1656,8 +1672,8 @@ impl CollisionWorld {
                 let lo: Vec3 = std::array::from_fn(|i| origin[i].min(end[i]));
                 let hi: Vec3 = std::array::from_fn(|i| origin[i].max(end[i]));
                 let large = self.large.iter().copied().filter(|&id| {
-                    let c = &self.colliders[id as usize];
-                    (0..3).all(|i| c.maximum[i] >= lo[i] && c.minimum[i] <= hi[i])
+                    let (cmin, cmax) = self.colliders[id as usize].bounds();
+                    (0..3).all(|i| cmax[i] >= lo[i] && cmin[i] <= hi[i])
                 });
                 let best = self.nearest(origin, dir, max, large, None);
                 let mut stop = best.map_or(max, |h| h.distance);
@@ -1711,7 +1727,8 @@ impl CollisionWorld {
     pub(crate) fn strip_ray(&self, origin: Vec3, dir: Vec3, max: f64, ids: &[u32]) -> Option<RayHit> {
         let rows = ids.iter().copied().filter(|&i| {
             let c = &self.colliders[i as usize];
-            c.minimum[1] <= origin[1] && origin[1] <= c.maximum[1]
+            let (cmin, cmax) = c.bounds();
+            cmin[1] <= origin[1] && origin[1] <= cmax[1]
         });
         self.nearest(origin, dir, max, rows, None)
     }
@@ -2012,7 +2029,7 @@ mod tests {
         let s = std::f64::consts::FRAC_1_SQRT_2;
         let c = Collider::new(ShapeKind::Capsule,[0.;3],[s,-s,0.,s,s,0.,0.,0.,1.],[4.,6.,2.],false).unwrap();
         let reach = 2.*s + 2.5_f64.sqrt();
-        assert!(length(sub(c.maximum,[reach,reach,1.]))<1e-8);
+        assert!(length(sub(c.maximum(),[reach,reach,1.]))<1e-8);
         let (normal,depth) = c.sphere_contact([2.2*s,2.2*s,0.],0.5).unwrap();
         assert!(length(sub(normal,[s,s,0.]))<1e-7 && (depth-0.3).abs()<1e-7);
     }
@@ -2650,7 +2667,7 @@ mod tests {
             for (x, expected) in [(3., 1.), (3.00000001, -1.)] {
                 let (_, hit) = world.falling_foot([x, 3., 0.], [-4., -3., 0.], -2., 0.8, &mut vec![]).unwrap();
                 assert!((hit.position[1] - expected).abs() < 1e-10);
-                assert_eq!(world.collider(hit.collider).maximum[1], expected);
+                assert_eq!(world.collider(hit.collider).maximum()[1], expected);
             }
         }
     }
@@ -2770,7 +2787,7 @@ mod tests {
             got.dedup();
             assert_eq!(n, got.len(), "query {q} returned an index twice");
             let expected: Vec<u32> = (0..colliders.len() as u32)
-                .filter(|&i| { let k = &colliders[i as usize]; (0..3).all(|a| k.maximum[a] >= lo[a] && k.minimum[a] <= hi[a]) })
+                .filter(|&i| { let k = &colliders[i as usize]; (0..3).all(|a| k.maximum()[a] >= lo[a] && k.minimum()[a] <= hi[a]) })
                 .collect();
             assert_eq!(got, expected, "query {q}");
         }
@@ -2807,7 +2824,7 @@ mod tests {
         assert_eq!(world.rows.len(), 201);
         let mut out = Vec::new();
         for (i, c) in world.colliders.iter().take(200).enumerate() {
-            world.query(c.minimum, c.maximum, &mut out);
+            world.query(c.minimum(), c.maximum(), &mut out);
             assert_eq!(out, [i as u32]);
         }
         let far = world.collider(200).center;
@@ -2889,8 +2906,8 @@ mod tests {
                 }
             }
             for i in 0..3 {
-                assert!((c.minimum[i] - min[i]).abs() < 1e-12);
-                assert!((c.maximum[i] - max[i]).abs() < 1e-12);
+                assert!((c.minimum()[i] - min[i]).abs() < 1e-12);
+                assert!((c.maximum()[i] - max[i]).abs() < 1e-12);
             }
             let world = CollisionWorld::new(vec![c]);
             let mut scratch = Vec::new();
@@ -2909,12 +2926,12 @@ mod tests {
     fn curved_grid_bounds_follow_physical_radius_and_rotated_axis() {
         let rot = [0.8, 0., 0.6, 0., 1., 0., -0.6, 0., 0.8];
         let ball = Collider::new(ShapeKind::Ball, [8.; 3], rot, [512., 4., 512.], false).unwrap();
-        assert_eq!(ball.minimum, [6.; 3]);
-        assert_eq!(ball.maximum, [10.; 3]);
+        assert_eq!(ball.minimum(), [6.; 3]);
+        assert_eq!(ball.maximum(), [10.; 3]);
         let cylinder = Collider::new(ShapeKind::Cylinder, [0.; 3], rot, [10., 4., 512.], false).unwrap();
         for (axis, extent) in [5.2, 2., 4.6].into_iter().enumerate() {
-            assert!((cylinder.maximum[axis] - extent).abs() < 1e-12);
-            assert!((cylinder.minimum[axis] + extent).abs() < 1e-12);
+            assert!((cylinder.maximum()[axis] - extent).abs() < 1e-12);
+            assert!((cylinder.minimum()[axis] + extent).abs() < 1e-12);
         }
         let world = CollisionWorld::new(vec![ball, cylinder]);
         assert!(world.large.is_empty());
@@ -3069,7 +3086,7 @@ mod tests {
         for (lo, hi) in [(-150., -100.), (-8., 8.), (0., 64.), (114., 148.), (160., 240.)] {
             world.query([lo, -2., lo], [hi, 2., hi], &mut hits);
             let expected: Vec<_> = world.colliders.iter().enumerate()
-                .filter(|(_, c)| [0, 2].iter().all(|&i| c.minimum[i] <= hi && c.maximum[i] >= lo))
+                .filter(|(_, c)| [0, 2].iter().all(|&i| c.minimum()[i] <= hi && c.maximum()[i] >= lo))
                 .map(|(i, _)| i as u32).collect();
             assert_eq!(hits, expected);
         }

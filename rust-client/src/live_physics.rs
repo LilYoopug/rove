@@ -678,7 +678,7 @@ impl LivePhysicsSimulator {
         let count = if let Some(p) = tanks {
             for (entry, &index) in cached.iter_mut().zip(&self.scratch) {
                 let tank = p.collider(index);
-                *entry = (tank.minimum, tank.maximum);
+                *entry = tank.bounds();
             }
             self.scratch.len()
         } else { 0 };
@@ -747,9 +747,9 @@ impl LivePhysicsSimulator {
             p.query(lo, hi, &mut self.scratch);
             let mut remaining = 32768usize;
             for &index in &self.scratch {
-                let tank = p.collider(index);
-                let start = [0,1,2].map(|i| lo[i].max(tank.minimum[i]));
-                let end = [0,1,2].map(|i| hi[i].min(tank.maximum[i]));
+                let (tank_min, tank_max) = p.collider(index).bounds();
+                let start = [0,1,2].map(|i| lo[i].max(tank_min[i]));
+                let end = [0,1,2].map(|i| hi[i].min(tank_max[i]));
                 if (0..3).any(|i| start[i] >= end[i]) || !grid.may_overlap(start,end) { continue; }
                 let last = end.map(|v| ((v / 4.).ceil() as i32).saturating_sub(1));
                 if !grid.visit(cells(start), last, remaining, |a,b,h| {
@@ -875,7 +875,8 @@ impl LivePhysicsSimulator {
             let point = old.support_point(self.motion.position, dims.root_half);
             // Rotated decks and curved tops leave empty corners inside
             // their world bounds. Only an unrotated block fills the box.
-            let left_bounds = [0,2].into_iter().any(|i| point[i] < c.minimum[i] || point[i] > c.maximum[i]);
+            let (cmin, cmax) = c.bounds();
+            let left_bounds = [0,2].into_iter().any(|i| point[i] < cmin[i] || point[i] > cmax[i]);
             let simple = c.kind == ShapeKind::Block && c.rotation == rove_client_core::physics::IDENTITY_ROTATION;
             if left_bounds || (!simple && !c.contains(point)) {
                 let next = humanoid_motion::probe_floor(&self.surfaces, self.motion.position,
@@ -2233,8 +2234,8 @@ fn resolve_snapshot_parts(
     let containing = scratch.iter().copied().find(|i| surfaces.collider(*i).contains(position));
     if let Some(index) = containing {
         let collider = *surfaces.collider(index);
-        let above = [position[0], collider.maximum[1] + 1.0, position[2]];
-        if let Some((distance, _)) = collider.raycast(above, [0.0, -1.0, 0.0], collider.maximum[1] - collider.minimum[1] + 2.0) {
+        let above = [position[0], collider.maximum()[1] + 1.0, position[2]];
+        if let Some((distance, _)) = collider.raycast(above, [0.0, -1.0, 0.0], collider.maximum()[1] - collider.minimum()[1] + 2.0) {
             let top = above[1] - distance + dims.leg + dims.root_half[1];
             if position[1] < top {
                 position[1] = top;
@@ -3647,7 +3648,9 @@ fn received_surfaces_near(
     memo.floor_grids.clear();
     let materials = &mut memo.floor_materials;
     materials.clear();
-    let mut surfaces = Vec::with_capacity(memo.counts[0]);
+    // Room for a little growth over the last build, so a scene that gains
+    // a few parts is not doubled (and then copied down) on every rebuild.
+    let mut surfaces = Vec::with_capacity(memo.counts[0] + memo.counts[0] / 32);
     let mut terrain_owner = None;
     memo.stamp = memo.stamp.wrapping_add(1);
     memo.mesh_templates.begin_build();
@@ -6280,7 +6283,7 @@ impl LocalPrediction {
                 if let Some(grid) = sim.surfaces.floor_grids.iter().find(|g| g.range.contains(&index)) {
                     let support = sim.surfaces.collider(floor.collider);
                     let point = floor.support_point(sim.state.center,sim.dimensions().root_half);
-                    return Some(grid.at(point, support.minimum, support.maximum));
+                    return Some(grid.at(point, support.minimum(), support.maximum()));
                 }
                 self.collider_memo.floor_materials.get(index).copied()
             }).filter(|&code| crate::rust_host::enums::catalog_name("Material", code.into()).is_some())
@@ -9079,7 +9082,7 @@ mod tests {
             sim.step_once([0.;3],None,None).unwrap();
             assert!(sim.state.grounded, "rear corner still supported on {:?}", deck.kind);
             sim.step_once([0.;3],None,None).unwrap();
-            assert!(sim.state.center[0] < deck.maximum[0] && sim.state.center[2] < deck.maximum[2]);
+            assert!(sim.state.center[0] < deck.maximum()[0] && sim.state.center[2] < deck.maximum()[2]);
             assert!(!sim.state.grounded && sim.motion.floor.is_none(), "{:?}", deck.kind);
             assert_eq!(sim.motion.state, humanoid_motion::FREEFALL);
             assert_eq!(sim.launch_drift, [120.,120.]);
@@ -10290,7 +10293,7 @@ mod tests {
         let mut world = rove_client_core::world::WorldStore::from_snapshot(&source).unwrap();
         let parents = test_parents();
         let near = |c: &Collider, min: [f64; 3], max: [f64; 3]| {
-            (0..3).all(|i| (c.minimum[i] - min[i]).abs() < 1e-3 && (c.maximum[i] - max[i]).abs() < 1e-3)
+            (0..3).all(|i| (c.minimum()[i] - min[i]).abs() < 1e-3 && (c.maximum()[i] - max[i]).abs() < 1e-3)
         };
         let closed = received_surfaces_excluding_and_terrain(&world.view(), &parents, None, None, None).0;
         assert!(closed.iter().any(|c| near(c, [20., 0., -0.25], [25., 8., 0.25])), "closed leaf: {closed:?}");
@@ -10416,7 +10419,7 @@ mod tests {
                 now += COLLIDER_REUSE_SECONDS + 0.01;
                 let surfaces = &prediction.cached_colliders.as_ref().unwrap().surfaces;
                 assert!((0..surfaces.len()).map(|i| surfaces.collider(i as u32)).any(|c| (0..3).all(|i|
-                    (c.center[i]-center[i]).abs()<1e-4 && (c.maximum[i]-c.center[i]-half[i]).abs()<1e-4
+                    (c.center[i]-center[i]).abs()<1e-4 && (c.maximum()[i]-c.center[i]-half[i]).abs()<1e-4
                 )), "{class} at {center:?}");
             };
             check(&world, [23.,4.,0.], [2.,0.5,0.5]);
@@ -11764,9 +11767,9 @@ mod tests {
         let view = world.view();
         let parents = test_parents();
         let none = received_surfaces_excluding_and_terrain(&view, &parents, None, None, None).0;
-        assert!(none.iter().all(|b| b.maximum[1] < 200.), "{none:?}");
+        assert!(none.iter().all(|b| b.maximum()[1] < 200.), "{none:?}");
         let floor = received_surfaces_excluding_and_terrain(&view, &parents, None, None, Some(4.0)).0;
-        assert!(floor.iter().any(|b| b.maximum[1] == 4.0));
+        assert!(floor.iter().any(|b| b.maximum()[1] == 4.0));
     }
 
     #[test]
