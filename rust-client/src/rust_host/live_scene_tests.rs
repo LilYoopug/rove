@@ -733,16 +733,25 @@ fn effects_follow_enabled_moves_and_removals() {
     run(&lua, "workspace.Pad.Sparks:Destroy()");
     let frame = viewer.pull(&world);
     assert!(matches!(effect_records(&frame).as_slice(), [Record::EffectDel { .. }]), "{:?}", effect_records(&frame));
+    // A beam's or trail's far end leaving the view keeps it (its first end is near), that end
+    // anchored in the world where the attachment is.
     run(&lua, "workspace.Post.Position = Vector3.new(800, 0, 0)");
     viewer.settle(&world);
     let left: Vec<&format::Effect> = viewer.scene.effects.values().collect();
-    assert_eq!(left.len(), 2, "the fire and the smoke stay; the beam and trail went with the post: {left:?}");
+    assert_eq!(left.len(), 4, "the fire, the smoke, the beam and the trail stay: {left:?}");
+    let beam = left.iter().find_map(|e| if let format::Effect::Beam(b) = e { Some(b) } else { None }).expect("the beam");
+    assert_eq!((beam.a0.part, beam.a1.part, beam.a1.offset.position), (viewer.part("Pad").id, 0, [800.0, 0.0, 0.0]));
+    // The part its first end hangs from leaving the view takes the effect.
+    run(&lua, "workspace.Pad.Position = Vector3.new(-900, 0, 0)");
+    viewer.settle(&world);
+    let left: Vec<&format::Effect> = viewer.scene.effects.values().collect();
+    assert_eq!(left.len(), 1, "only the smoke stays: {left:?}");
     // A restart sends them all again.
     viewer.ack = 0;
     viewer.settle(&world);
-    assert_eq!(viewer.scene.effects.len(), 2);
+    assert_eq!(viewer.scene.effects.len(), 1);
     // A new one comes with the next listing (twice a second).
-    run(&lua, "local s = Instance.new('Sparkles'); s.SparkleColor = Color3.new(0, 1, 0); s.Parent = workspace.Pad");
+    run(&lua, "local s = Instance.new('Sparkles'); s.SparkleColor = Color3.new(0, 1, 0); s.Parent = workspace.Ghost");
     std::thread::sleep(Duration::from_millis(550));
     viewer.settle(&world);
     let sparkles = viewer.scene.effects.values().find_map(|e| match e {
