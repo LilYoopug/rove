@@ -1523,7 +1523,8 @@ pub(crate) fn preempt_at_every_point(on: bool) {
 /// it started. `checkcaller()` is false exactly there. The origin does not
 /// change with the thread's identity number, which a script may set.
 pub(super) fn caller_is_game_script(lua: &Lua) -> bool {
-    let current = lua.current_thread();
+    // Inside an `oth` hook body the caller oracle reports the original thread.
+    let current = super::oth::effective_thread(lua);
     let Some(scheduler) = lua.app_data_ref::<SchedulerRef>() else {
         return false;
     };
@@ -1545,7 +1546,8 @@ pub(super) fn caller_is_game_script(lua: &Lua) -> bool {
 }
 
 pub fn thread_identity(lua: &Lua) -> i64 {
-    let current = lua.current_thread();
+    // Inside an `oth` hook body the identity oracle reports the original thread.
+    let current = super::oth::effective_thread(lua);
     if let Some(scheduler) = lua.app_data_ref::<SchedulerRef>() {
         let state = scheduler.borrow();
         if let Some(identity) = state
@@ -1842,6 +1844,46 @@ fn install_thread_context(
     }
     contexts.set(thread.clone(), context)?;
     Ok(())
+}
+
+/// Install a forged security context on `runner` for `trampoline_call`: the
+/// given identity (default: the caller's) and script with a matching
+/// `script:<id>` owner (default: inherit the caller's owner/script, so an
+/// un-forged trampoline reproduces the caller's context). The contexts table is
+/// weak-keyed, so this entry drops when the runner thread is collected.
+pub fn forge_runner_context(
+    lua: &Lua,
+    runner: &Thread,
+    identity: Option<i64>,
+    script: Option<Value>,
+) -> Result<()> {
+    let scheduler = lua
+        .app_data_ref::<SchedulerRef>()
+        .ok_or_else(|| mlua::Error::RuntimeError("scheduler is not installed".into()))?
+        .clone();
+    let caller = lua.current_thread();
+    let identity = identity.unwrap_or_else(|| thread_identity(lua));
+    let (owner, script) = match script {
+        Some(script) if !script.is_nil() => {
+            let owner = super::world::instance_id(&script)
+                .map(|id| format!("script:{id}"))
+                .unwrap_or_default();
+            (owner, Some(script))
+        }
+        _ => {
+            let ctx = current_context(lua, &caller);
+            let owner = ctx
+                .as_ref()
+                .and_then(|c| c.get::<Option<mlua::LuaString>>("owner").ok().flatten())
+                .and_then(|o| o.to_str().ok().map(|s| s.to_owned()))
+                .unwrap_or_default();
+            let script = ctx
+                .as_ref()
+                .and_then(|c| c.get::<Option<Value>>("script").ok().flatten());
+            (owner, script)
+        }
+    };
+    install_thread_context(lua, &scheduler, runner, identity, &owner, script)
 }
 
 /// Resume a suspended thread with the exact supplied tuple. No scheduler

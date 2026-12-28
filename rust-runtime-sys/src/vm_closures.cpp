@@ -38,6 +38,8 @@ extern "C" void rove_mark_preempted(lua_State* L);   // vendor/luau ldo.cpp
 // vendor/luau ldo.cpp / lvmexecute.cpp). Used so a wrapped function's frame is
 // invisible to debug.info/getfenv/debug.traceback, as in native executors.
 extern "C" void rove_hide_next_frame(lua_State* L); // vendor/luau ldo.cpp
+// Permanently hide a C function from the debug level walk (vendor/luau ldo.cpp).
+extern "C" void rove_hide_cfunction(lua_CFunction f);
 // The default Instance __namecall's C function; LOP_NAMECALL dispatches a
 // closure running it through __index (vendor/luau lvmexecute.cpp).
 extern "C" lua_CFunction rove_default_namecall;
@@ -206,6 +208,23 @@ int hook_target(lua_State* L) {
     // AWP trap walks getfenv(1..20) from inside a BindableEvent:Fire call
     // made through that hook; a visible hook frame is a foreign environment.
     if (lua_isLfunction(L, 1)) rove_hide_next_frame(L);
+    return lua_callyieldable(L, argc, LUA_MULTRET);
+}
+
+// trampoline_call's bottom frame: forwards its varargs to the target (upvalue
+// 1) with the target's own frame hidden, so the forged frames C1..Cn below are
+// what the debug level walk sees from inside the target. This C function is
+// itself registered hidden (rove_hide_cfunction), so it never appears either.
+int trampoline_hidden_call(lua_State* L) {
+    const int argc = lua_gettop(L);
+    // Hide this forwarder's own frame from the debug level walk (rove_hide_-
+    // cfunction only neutralizes the function value, not the frame), so that
+    // from inside the target debug.getinfo(1) lands on the deepest forged frame
+    // C1 rather than on this C forwarder.
+    L->ci->flags |= ROVE_CALLINFO_STACKHIDDEN;
+    lua_pushvalue(L, lua_upvalueindex(1));
+    lua_insert(L, 1);
+    rove_hide_next_frame(L);
     return lua_callyieldable(L, argc, LUA_MULTRET);
 }
 
@@ -2279,6 +2298,100 @@ int rove_task_wait(lua_State* L) {
 // Pushes task.wait, a C closure over the scheduler's yield marker (on top).
 extern "C" void rove_vm_make_task_wait(lua_State* L) {
     lua_pushcclosurek(L, rove_task_wait, "wait", 1, nullptr);
+}
+
+// trampoline_call: wrap the target (top of stack) in the hidden forwarding C
+// closure above, so the forged frame chain can call it with the target's own
+// frame hidden. Replaces the target on the stack with the wrapper.
+extern "C" void rove_vm_trampoline_hidden(lua_State* L) {
+    rove_hide_cfunction(trampoline_hidden_call);
+    lua_pushvalue(L, -1);  // target as the wrapper's upvalue
+    lua_pushcclosurek(L, trampoline_hidden_call, nullptr, 1, continuation);
+    lua_remove(L, -2);  // drop the original target, leaving the wrapper on top
+}
+
+// trampoline_call: build one forged frame. The 7 top-of-stack arguments are
+// (forward_to, source|nil, debugname|nil, linedefined, currentline, numparams,
+// is_vararg). Builds a Luau closure whose single vararg-forwarding body calls
+// forward_to, but whose prototype reports the FORGED source/name/line/arity to
+// debug.getinfo and native debug.info. Reuses the proven hookfunction
+// forwarding layout (PEF_HOOK_FORWARD + hook_numparams/PEF_HOOK_VARARG carry
+// the reported arity while the real proto stays numparams=0/vararg so every
+// argument forwards). Leaves only the forged closure on the stack.
+extern "C" void rove_vm_trampoline_frame(lua_State* L) {
+    const int base = lua_gettop(L) - 7;
+    const int forward = base + 1;
+    const int source_i = base + 2;
+    const int debug_i = base + 3;
+    const int linedefined = static_cast<int>(lua_tointeger(L, base + 4));
+    const int currentline = static_cast<int>(lua_tointeger(L, base + 5));
+    int numparams = static_cast<int>(lua_tointeger(L, base + 6));
+    const bool is_vararg = lua_toboolean(L, base + 7) != 0;
+    if (numparams < 0) numparams = 0;
+    if (numparams > 255) numparams = 255;
+
+    luaC_checkGC(L);
+    luaC_threadbarrier(L);
+
+    Proto* p = luaF_newproto(L);
+    p->funid = L->global->lastprotoid == 0 ? 0 : L->global->lastprotoid++;
+    p->nups = 0;
+    p->numparams = 0;
+    p->is_vararg = 1;
+    p->maxstacksize = 2;
+    p->execflags = static_cast<uint8_t>(PEF_HOOK_FORWARD | (is_vararg ? PEF_HOOK_VARARG : 0));
+    p->hook_numparams = static_cast<uint8_t>(numparams);
+
+    constexpr int kCodeCount = 5;
+    p->code = luaM_newarray(L, kCodeCount, Instruction, p->memcat);
+    p->sizecode = kCodeCount;
+    p->code[0] = LOP_PREPVARARGS;
+    p->code[1] = LOP_LOADK;
+    p->code[2] = LOP_GETVARARGS | (1u << 8);
+    p->code[3] = LOP_CALL;
+    p->code[4] = LOP_RETURN;
+    p->codeentry = p->code;
+
+    // Every pc maps to the forged current line; linedefined is a separate field.
+    // The frame only ever executes the CALL pc, so this mapping is exact.
+    p->linedefined = linedefined;
+    p->linegaplog2 = 3;
+    const int abs_offset = (kCodeCount + 3) & ~3;
+    const int intervals = ((kCodeCount - 1) >> 3) + 1;
+    const int size_lineinfo = abs_offset + intervals * static_cast<int>(sizeof(int));
+    p->lineinfo = luaM_newarray(L, size_lineinfo, uint8_t, p->memcat);
+    p->sizelineinfo = size_lineinfo;
+    std::memset(p->lineinfo, 0, size_lineinfo);
+    p->abslineinfo = reinterpret_cast<int*>(p->lineinfo + abs_offset);
+    for (int i = 0; i < intervals; ++i) p->abslineinfo[i] = currentline;
+
+    p->k = luaM_newarray(L, 1, TValue, p->memcat);
+    p->sizek = 1;
+    setobj(L, &p->k[0], luaA_toobject(L, forward));
+    luaC_barrier(L, p, &p->k[0]);
+
+    if (lua_isstring(L, source_i)) {
+        p->source = luaS_new(L, lua_tostring(L, source_i));
+    } else {
+        p->source = luaS_new(L, "=[C]");
+    }
+    luaC_objbarrier(L, p, p->source);
+    if (lua_isstring(L, debug_i) && lua_objlen(L, debug_i) > 0) {
+        p->debugname = luaS_new(L, lua_tostring(L, debug_i));
+        luaC_objbarrier(L, p, p->debugname);
+    }
+    p->userdata = &executor_prototype;
+
+    Closure* fwd = clvalue(luaA_toobject(L, forward));
+    LuaTable* env = fwd->isC ? L->gt : fwd->env;
+    Closure* cl = luaF_newLclosure(L, 0, env, p);
+    luaC_objbarrier(L, cl, p);
+    luaC_objbarrier(L, cl, cl->env);
+    TValue value{};
+    setclvalue(L, &value, cl);
+    luaA_pushvalue(L, &value);
+
+    for (int i = 0; i < 7; ++i) lua_remove(L, base + 1);
 }
 
 // Roblox's task scheduler resumes a thread (task.spawn, waits, event handlers)

@@ -7,6 +7,8 @@ use mlua::{Function, Lua, MultiValue, Table, Value};
 pub mod raw_vm_debug;
 #[path = "vm_closures.rs"]
 mod vm_closures;
+#[path = "trampoline.rs"]
+mod trampoline;
 
 fn err(message: &'static str) -> mlua::Error {
     mlua::Error::RuntimeError(message.to_owned())
@@ -312,6 +314,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     globals.set("setupval", setup_value.clone())?;
     globals.set("setupvals", setup_value)?;
     raw_vm_debug::install(lua)?;
+    trampoline::install(lua)?;
     Ok(())
 }
 

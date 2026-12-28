@@ -1340,7 +1340,8 @@ fn thread_script(lua: &Lua, thread: Thread) -> mlua::Result<Value> {
 /// the network inspector's remote spy; None when the thread has no script
 /// instance (Rove's own executor).
 pub(crate) fn calling_script_id(lua: &Lua) -> Option<String> {
-    let thread = current_thread(lua).ok()?;
+    // Inside an `oth` hook body the calling-script oracle reports the original.
+    let thread = crate::rust_host::oth::effective_thread(lua);
     let script = thread_script(lua, thread).ok()?;
     crate::rust_host::world::instance_id(&script)
 }
