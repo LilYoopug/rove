@@ -82,6 +82,10 @@ fn encoding_and_compression_take_buffers_and_answer_in_kind() {
         assert(not ok and tostring(e1):find("invalid argument #1 to 'base64encode' %(string expected, got table%)"), e1)
         local ok2, e2 = pcall(lz4compress)
         assert(not ok2 and tostring(e2):find("missing argument #1 to 'lz4compress'"), e2)
+        local ok3, e3 = pcall(base64decode, nil)
+        assert(not ok3 and tostring(e3):find("invalid argument #1 to 'base64decode' %(string expected, got nil%)"), e3)
+        assert(zstddecompress(zstdcompress("level", 3)) == "level")
+        assert(lz4decompress(lz4compress("sized"), 5) == "sized")
         assert(not pcall(zstdcompress, b, 99))
         assert(not pcall(lz4decompress, lz4compress(b), 3))
         -- Still executor functions, still C functions.

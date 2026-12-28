@@ -344,7 +344,12 @@ fn workspace_dir_from_env() -> Option<PathBuf> {
 
 /// The data argument of an encoding/compression global: a buffer, or a
 /// string (numbers coerce, as luaL_checkstring does). True for a buffer.
-fn codec_input(lua: &Lua, input: Value, name: &str) -> mlua::Result<(Vec<u8>, bool)> {
+/// `args` is the whole call: an explicit nil is "got nil", as
+/// luaL_checkstring words it, and only a missing argument is "missing".
+fn codec_input(lua: &Lua, args: &MultiValue, name: &str) -> mlua::Result<(Vec<u8>, bool)> {
+    let Some(input) = args.front().cloned() else {
+        return Err(err(format!("missing argument #1 to '{name}' (string expected)")));
+    };
     match input {
         Value::Buffer(buffer) => Ok((buffer.to_vec(), true)),
         Value::String(text) => Ok((text.as_bytes().to_vec(), false)),
@@ -352,7 +357,6 @@ fn codec_input(lua: &Lua, input: Value, name: &str) -> mlua::Result<(Vec<u8>, bo
             Some(text) => Ok((text.as_bytes().to_vec(), false)),
             None => Err(err(format!("invalid argument #1 to '{name}' (string expected, got number)"))),
         },
-        Value::Nil => Err(err(format!("missing argument #1 to '{name}' (string expected)"))),
         other => Err(err(format!(
             "invalid argument #1 to '{name}' (string expected, got {})",
             other.type_name()
@@ -4174,8 +4178,8 @@ pub fn install(lua: &Lua, world: &WorldRef) -> mlua::Result<()> {
     ] {
         set_executor_global(
             name,
-            lua.create_function(move |lua, input: Value| {
-                let (bytes, buffer) = codec_input(lua, input, name)?;
+            lua.create_function(move |lua, args: MultiValue| {
+                let (bytes, buffer) = codec_input(lua, &args, name)?;
                 codec_output(lua, codec(op, &bytes, 0)?, buffer)
             })?,
         )?;
@@ -4184,8 +4188,9 @@ pub fn install(lua: &Lua, world: &WorldRef) -> mlua::Result<()> {
     // library's default is used.
     set_executor_global(
         "zstdcompress",
-        lua.create_function(|lua, (input, level): (Value, Option<f64>)| {
-            let (bytes, buffer) = codec_input(lua, input, "zstdcompress")?;
+        lua.create_function(|lua, args: MultiValue| {
+            let (bytes, buffer) = codec_input(lua, &args, "zstdcompress")?;
+            let level: Option<f64> = lua.unpack(args.get(1).cloned().unwrap_or(Value::Nil))?;
             let level = match level {
                 None => 0,
                 Some(level) if level.is_finite() && (-7.0..=22.0).contains(&level) => level as i32,
@@ -4196,15 +4201,16 @@ pub fn install(lua: &Lua, world: &WorldRef) -> mlua::Result<()> {
     )?;
     set_executor_global(
         "lz4compress",
-        lua.create_function(|lua, input: Value| {
-            let (bytes, buffer) = codec_input(lua, input, "lz4compress")?;
+        lua.create_function(|lua, args: MultiValue| {
+            let (bytes, buffer) = codec_input(lua, &args, "lz4compress")?;
             codec_output(lua, lz4_compress(&bytes)?, buffer)
         })?,
     )?;
     set_executor_global(
         "lz4decompress",
-        lua.create_function(|lua, (input, expected): (Value, Option<usize>)| {
-            let (bytes, buffer) = codec_input(lua, input, "lz4decompress")?;
+        lua.create_function(|lua, args: MultiValue| {
+            let (bytes, buffer) = codec_input(lua, &args, "lz4decompress")?;
+            let expected: Option<usize> = lua.unpack(args.get(1).cloned().unwrap_or(Value::Nil))?;
             let output = lz4_decompress(&bytes)?;
             if let Some(expected) = expected {
                 if expected > 256 * 1024 || expected != output.len() {
