@@ -86,6 +86,18 @@ struct Settings {
 /// Luau's defaults (LUAI_GCGOAL, LUAI_GCSTEPMUL).
 const DEFAULT_GOAL: i32 = 200;
 const DEFAULT_STEPMUL: i32 = 200;
+/// The goal in lightweight mode (`ROVE_LIGHTWEIGHT=1`, the worker's
+/// `--lightweight` and `--afk`): a cycle starts once the heap is half again
+/// what the last one kept, not twice it. A busy client's frames leave no
+/// spare time for the idle steps above, so its heap otherwise climbs to the
+/// full 200% between cycles (Brookhaven: about 10 MB less per client in a
+/// paired test, CPU unchanged). Only `gcinfo`/`collectgarbage("count")` see
+/// the difference, and those already vary from frame to frame.
+const LIGHTWEIGHT_GOAL: i32 = 150;
+
+fn default_goal(lightweight: bool) -> i32 {
+    if lightweight { LIGHTWEIGHT_GOAL } else { DEFAULT_GOAL }
+}
 
 fn settings() -> &'static Settings {
     static SETTINGS: std::sync::OnceLock<Settings> = std::sync::OnceLock::new();
@@ -94,7 +106,8 @@ fn settings() -> &'static Settings {
         Settings {
             idle: read("ROVE_LUAU_IDLE_GC") != Some(0),
             fit: read("ROVE_LUAU_GC_FIT") != Some(0),
-            goal: read("ROVE_LUAU_GCGOAL").map_or(DEFAULT_GOAL, |v| v.clamp(110, 1000) as i32),
+            goal: read("ROVE_LUAU_GCGOAL").map_or(default_goal(rove_client_core::lightweight::enabled()),
+                |v| v.clamp(110, 1000) as i32),
             stepmul: read("ROVE_LUAU_GCSTEPMUL")
                 .map_or(DEFAULT_STEPMUL, |v| v.clamp(100, 2000) as i32),
             start_percent: read("ROVE_LUAU_IDLE_GC_START")
@@ -365,6 +378,18 @@ mod tests {
             lua.used_memory()
         );
         assert_eq!(lua.load("return #_G.keep").eval::<i64>().unwrap(), 50000);
+    }
+
+    #[test]
+    fn lightweight_mode_starts_cycles_sooner_and_full_mode_keeps_luaus_goal() {
+        assert_eq!(default_goal(false), DEFAULT_GOAL);
+        assert_eq!(default_goal(true), LIGHTWEIGHT_GOAL);
+        assert!((110..DEFAULT_GOAL).contains(&LIGHTWEIGHT_GOAL));
+        // The fit below still caps whichever goal is configured.
+        let lua = Lua::new();
+        lua.set_memory_limit(24 << 20).unwrap();
+        fit(&lua, LIGHTWEIGHT_GOAL, DEFAULT_STEPMUL);
+        assert_eq!(gc_param(&lua, mlua::ffi::LUA_GCSETGOAL), LIGHTWEIGHT_GOAL);
     }
 
     #[test]
