@@ -9465,24 +9465,62 @@ pub(crate) fn order_position(world: &World, id: &str) -> Option<u32> {
 
 fn order_positions(world: &World) -> std::cell::RefMut<'_, OrderPositions> {
     let mut cache = world.order_positions.borrow_mut();
-    if cache.epoch != Some(world.order_epoch) || cache.len > world.node_order.len() {
-        cache.first.clear();
-        cache.len = 0;
-        cache.epoch = Some(world.order_epoch);
-    }
-    let start = cache.len;
-    let order = &world.node_order;
-    let OrderPositions { hasher, first, .. } = &mut *cache;
-    first.reserve(order.len() - start, |&at| std::hash::BuildHasher::hash_one(&*hasher, order[at as usize].as_ref()));
-    for (at, id) in order.iter().enumerate().skip(start) {
-        let hash = std::hash::BuildHasher::hash_one(&*hasher, id.as_ref());
-        // The first position wins, as `entry().or_insert` did.
-        if first.find(hash, |&seen| order[seen as usize] == *id).is_none() {
-            first.insert_unique(hash, at as u32, |&at| std::hash::BuildHasher::hash_one(&*hasher, order[at as usize].as_ref()));
-        }
-    }
-    cache.len = order.len();
+    cache.extend_to(world.order_epoch, &world.node_order);
     cache
+}
+
+impl OrderPositions {
+    /// Bring the cache up to `order` (as it stands in `epoch`).
+    fn extend_to(&mut self, epoch: u64, order: &[Arc<str>]) {
+        if self.epoch != Some(epoch) || self.len > order.len() {
+            self.first.clear();
+            self.len = 0;
+            self.epoch = Some(epoch);
+        }
+        let start = self.len;
+        let Self { hasher, first, .. } = &mut *self;
+        let rehash = |&at: &u32| std::hash::BuildHasher::hash_one(&*hasher, order[at as usize].as_ref());
+        first.reserve(order.len() - start, rehash);
+        for (at, id) in order.iter().enumerate().skip(start) {
+            let hash = std::hash::BuildHasher::hash_one(&*hasher, id.as_ref());
+            // The first position wins, as `entry().or_insert` did.
+            if first.find(hash, |&seen| order[seen as usize] == *id).is_none() {
+                first.insert_unique(hash, at as u32, rehash);
+            }
+        }
+        self.len = order.len();
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn order_positions_give_each_id_its_first_position() {
+    let ids: Vec<Arc<str>> = (0..5000).map(|i| Arc::from(format!("1:{}", (i * 7919) % 3001))).collect();
+    let mut cache = OrderPositions::default();
+    let mut naive = std::collections::HashMap::<&str, u32>::new();
+    // Grown in steps within one epoch, like the world order.
+    for end in [0, 1, 17, 1000, 2999, 5000] {
+        cache.extend_to(1, &ids[..end]);
+        for (at, id) in ids[..end].iter().enumerate() {
+            naive.entry(id.as_ref()).or_insert(at as u32);
+        }
+        for id in ids.iter() {
+            assert_eq!(cache.get(&ids[..end], id), naive.get(id.as_ref()).copied(), "{id} at {end}");
+        }
+        assert_eq!(cache.get(&ids[..end], "1:99999"), None);
+    }
+    // A new epoch starts over from the order as it is then.
+    let reordered: Vec<Arc<str>> = ids.iter().rev().cloned().collect();
+    cache.extend_to(2, &reordered);
+    let mut naive = std::collections::HashMap::<&str, u32>::new();
+    for (at, id) in reordered.iter().enumerate() {
+        naive.entry(id.as_ref()).or_insert(at as u32);
+    }
+    assert!(reordered.iter().all(|id| cache.get(&reordered, id) == naive.get(id.as_ref()).copied()));
+    // A shorter order in the same epoch also starts over.
+    cache.extend_to(2, &reordered[..10]);
+    assert_eq!(cache.get(&reordered[..10], &reordered[20]), None);
+    assert_eq!(cache.get(&reordered[..10], &reordered[3]), Some(3));
 }
 
 /// Sort ids into world order (the order instances joined the world, which
