@@ -35,6 +35,7 @@ extern "C" {
     fn rlw_engine_free(e: *mut RawEngine);
     fn rlw_pc_new(e: *mut RawEngine, uris: *const c_char, user: *const c_char, pass: *const c_char, err: *mut c_char, n: usize) -> c_int;
     fn rlw_pc_add_send_audio(e: *mut RawEngine, pc: c_int, track: *const c_char, err: *mut c_char, n: usize) -> c_int;
+    fn rlw_engine_push_pcm(e: *mut RawEngine, pcm: *const i16, samples: usize);
     fn rlw_pc_create(e: *mut RawEngine, pc: c_int, ty: *const c_char, err: *mut c_char, n: usize) -> *mut c_char;
     fn rlw_pc_set_local(e: *mut RawEngine, pc: c_int, ty: *const c_char, sdp: *const c_char, err: *mut c_char, n: usize) -> c_int;
     fn rlw_pc_set_remote(e: *mut RawEngine, pc: c_int, ty: *const c_char, sdp: *const c_char, err: *mut c_char, n: usize) -> c_int;
@@ -161,6 +162,11 @@ impl Engine {
         } else {
             Ok(r)
         }
+    }
+
+    /// Queue 48 kHz mono samples as microphone input (sent in real time, 10 ms a frame).
+    pub fn push_pcm(&self, pcm: &[i16]) {
+        unsafe { rlw_engine_push_pcm(self.raw, pcm.as_ptr(), pcm.len()) }
     }
 
     pub fn add_send_audio(&self, pc: i32, track: &str) -> Result<(), String> {

@@ -89,6 +89,11 @@ mod imp {
         /// When the first TURN credentials came and their ttl (s), for the refresh request.
         turn_at: Option<(Instant, i64)>,
         turn_refreshed: bool,
+        /// The owner-approved one-off send test (ROVE_VOICE_SEND_CLIP): when the publisher
+        /// connected, the test's phase and when it entered it.
+        pub_connected_at: Option<Instant>,
+        send_phase: u8,
+        send_at: Option<Instant>,
     }
 
     /// The real client asks for new TURN credentials this long before they expire
@@ -147,6 +152,64 @@ mod imp {
             }
         }
         out
+    }
+
+    /// The owner-approved one-off send test (28 Dec): ROVE_VOICE_SEND_CLIP = a 48 kHz mono
+    /// 16-bit WAV. ROVE_VOICE_SEND_AFTER seconds (default 20) after the publisher connected,
+    /// optionally after moving next to ROVE_VOICE_SEND_NEAR_USER's character: unmute
+    /// (VoiceChatPlayerMuteStateChangedClientToServer(Unmuted), as the real client signals
+    /// it), play the clip once, mute again. Never runs without the variable.
+    fn send_test(lua: &Lua, ctx: &WorldRef, st: &mut State) {
+        let Some(clip) = std::env::var_os("ROVE_VOICE_SEND_CLIP") else { return };
+        let Some(connected) = st.pub_connected_at else { return };
+        let after = std::env::var("ROVE_VOICE_SEND_AFTER").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(20);
+        let near = std::env::var("ROVE_VOICE_SEND_NEAR_USER").ok().and_then(|v| v.parse::<i64>().ok());
+        let since = |st: &State| st.send_at.map(|t| t.elapsed()).unwrap_or_default();
+        match st.send_phase {
+            0 if connected.elapsed() >= Duration::from_secs(after.saturating_sub(6)) => {
+                if let Some(u) = near {
+                    let src = format!(
+                        "local P=game:GetService('Players') local me=P.LocalPlayer and P.LocalPlayer.Character local t=P:GetPlayerByUserId({u}) \
+                         if me and t and t.Character then me:PivotTo(t.Character:GetPivot()*CFrame.new(4,0,0)) return 'moved' end return 'no target'"
+                    );
+                    let r = lua.load(&src).eval::<String>().unwrap_or_else(|e| e.to_string());
+                    note(st, "send_test", json!({"step": "move_near", "result": r}));
+                }
+                st.send_phase = 1;
+                st.send_at = Some(Instant::now());
+            }
+            1 if since(st) >= Duration::from_secs(6) => {
+                let r = lua
+                    .load("local n=0 for _,d in ipairs(game:GetService('Players').LocalPlayer:GetChildren()) do if d:IsA('AudioDeviceInput') then d.Muted=false n=n+1 end end return tostring(n)")
+                    .eval::<String>()
+                    .unwrap_or_else(|e| e.to_string());
+                note(st, "send_test", json!({"step": "unmute", "device_inputs": r}));
+                send(lua, ctx, st, Outgoing { event: "VoiceChatPlayerMuteStateChangedClientToServer", args: vec![MuteState::Unmuted.to_json()] });
+                st.send_phase = 2;
+                st.send_at = Some(Instant::now());
+            }
+            2 if since(st) >= Duration::from_millis(1500) => {
+                let pcm: Vec<i16> = std::fs::read(&clip)
+                    .map(|b| b.get(44..).unwrap_or_default().chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect())
+                    .unwrap_or_default();
+                note(st, "send_test", json!({"step": "play", "samples": pcm.len()}));
+                if let Some(e) = st.engine.as_ref() {
+                    e.send(Command::SendPcm(pcm));
+                }
+                st.send_phase = 3;
+                st.send_at = Some(Instant::now());
+            }
+            3 if since(st) >= Duration::from_secs(3) => {
+                let r = lua
+                    .load("local n=0 for _,d in ipairs(game:GetService('Players').LocalPlayer:GetChildren()) do if d:IsA('AudioDeviceInput') then d.Muted=true n=n+1 end end return tostring(n)")
+                    .eval::<String>()
+                    .unwrap_or_else(|e| e.to_string());
+                note(st, "send_test", json!({"step": "mute", "device_inputs": r}));
+                send(lua, ctx, st, Outgoing { event: "VoiceChatPlayerMuteStateChangedClientToServer", args: vec![MuteState::Muted.to_json()] });
+                st.send_phase = 4;
+            }
+            _ => {}
+        }
     }
 
     /// Culling pass plus the subscription pause state, at the real job interval.
@@ -355,6 +418,7 @@ mod imp {
                 send(lua, ctx, &mut st, Outgoing { event: "UpdateTurnAuthInfoRequest", args: vec![] });
             }
         }
+        send_test(lua, ctx, &mut st);
         let events = st.engine.as_ref().map(|e| e.poll()).unwrap_or_default();
         for ev in events {
             let sid = st.session_id.clone();
@@ -377,7 +441,12 @@ mod imp {
                     send(lua, ctx, &mut st, o)
                 }
                 Event::FeedStarted { event_tag } => note(&mut st, "first_rtp", json!({"eventTag": event_tag})),
-                Event::State { path, state } => note(&mut st, "pc_state", json!({"path": format!("{path:?}"), "state": state})),
+                Event::State { path, state } => {
+                    if path == sig::ControlPath::Publish && state == "connected" && st.pub_connected_at.is_none() {
+                        st.pub_connected_at = Some(Instant::now());
+                    }
+                    note(&mut st, "pc_state", json!({"path": format!("{path:?}"), "state": state}))
+                }
                 Event::Log(s) => note(&mut st, "rtc", json!(s)),
                 Event::CullingChannel(open) => {
                     st.culling_open = open;

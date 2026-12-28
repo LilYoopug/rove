@@ -6,7 +6,8 @@
 //! in `libwebrtc-sys` (`voice_rtc_lw`). With feature `voice-listen-webrtc-rs` the phase-2
 //! webrtc-rs engine (`voice_rtc_rs`) is used instead.
 //!
-//! Either way it sends no audio: the publisher's track never gets a frame. It receives the
+//! It sends no audio unless a clip is queued with `Command::SendPcm` (libwebrtc engine
+//! only); otherwise the publisher's track never gets a frame. It receives the
 //! room's Opus streams, decodes them and writes a few seconds per speaker to WAV files plus
 //! a level summary.
 use crate::voice_signal::{ControlPath, IceCandidate};
@@ -23,6 +24,9 @@ pub enum Command {
     SsrcMap(Vec<(u32, i64)>),
     /// One culling transaction message for the subscriber's data channel.
     CullingSend(Vec<u8>),
+    /// 48 kHz mono samples for the publisher's track (only the one owner-approved send
+    /// test uses this; listen-only runs never queue any, so no RTP is sent).
+    SendPcm(Vec<i16>),
     Leave,
 }
 

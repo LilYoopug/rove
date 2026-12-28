@@ -67,6 +67,9 @@ int rlw_pc_new(rlw_engine* e, const char* turn_uris, const char* user, const cha
 // A send-only audio transceiver with track `track_id` and no stream (msid "-"); its
 // source never produces audio. Returns 0 or -1.
 int rlw_pc_add_send_audio(rlw_engine* e, int pc, const char* track_id, char* err, size_t err_len);
+/* Queue 48 kHz mono 16-bit samples as microphone input for every sending audio track
+   (played out in real time, 10 ms a frame). Nothing queued = no frames = no RTP. */
+void rlw_engine_push_pcm(rlw_engine* e, const int16_t* pcm48k_mono, size_t samples);
 // type: "offer" / "answer". The result is malloc'd (free with rlw_free), NULL on error.
 char* rlw_pc_create(rlw_engine* e, int pc, const char* type, char* err, size_t err_len);
 int rlw_pc_set_local(rlw_engine* e, int pc, const char* type, const char* sdp, char* err, size_t err_len);

@@ -81,9 +81,11 @@ class NoVideoDecoders : public webrtc::VideoDecoderFactory {
   }
 };
 
-// A playout-only audio device: pulls the mixed remote audio every 10 ms (which is what
-// makes NetEq decode and the per-track sinks fire) and throws it away. It never records,
-// so the publisher's send stream never gets a frame and sends no RTP.
+// A playout audio device: pulls the mixed remote audio every 10 ms (which is what makes
+// NetEq decode and the per-track sinks fire) and throws it away. Its "microphone" only
+// delivers frames that were queued with rlw_engine_push_pcm (48 kHz mono); with nothing
+// queued it delivers nothing, so a muted publisher's send stream gets no frame and sends
+// no RTP.
 class PlayoutAdm : public webrtc::webrtc_impl::AudioDeviceModuleDefault<webrtc::AudioDeviceModule> {
  public:
   ~PlayoutAdm() override { StopPlayout(); }
@@ -97,7 +99,7 @@ class PlayoutAdm : public webrtc::webrtc_impl::AudioDeviceModuleDefault<webrtc::
     return 0;
   }
   int32_t RecordingIsAvailable(bool* a) override {
-    *a = false;
+    *a = true;
     return 0;
   }
   bool PlayoutIsInitialized() const override { return play_init_; }
@@ -105,9 +107,27 @@ class PlayoutAdm : public webrtc::webrtc_impl::AudioDeviceModuleDefault<webrtc::
     play_init_ = true;
     return 0;
   }
-  bool RecordingIsInitialized() const override { return false; }
-  int32_t InitRecording() override { return -1; }
-  int32_t StartRecording() override { return -1; }
+  bool RecordingIsInitialized() const override { return rec_init_; }
+  int32_t InitRecording() override {
+    rec_init_ = true;
+    return 0;
+  }
+  int32_t StartRecording() override {
+    recording_ = true;
+    return 0;
+  }
+  int32_t StopRecording() override {
+    recording_ = false;
+    return 0;
+  }
+  bool Recording() const override { return recording_; }
+  // Queue 48 kHz mono samples for the "microphone" (whole 10 ms frames; the tail is
+  // padded with silence).
+  void Push(const int16_t* pcm, size_t n) {
+    std::lock_guard<std::mutex> l(mu_);
+    rec_q_.insert(rec_q_.end(), pcm, pcm + n);
+    while (rec_q_.size() % 480) rec_q_.push_back(0);
+  }
   int32_t StereoPlayoutIsAvailable(bool* a) const override {
     *a = true;
     return 0;
@@ -140,6 +160,11 @@ class PlayoutAdm : public webrtc::webrtc_impl::AudioDeviceModuleDefault<webrtc::
           size_t out = 0;
           int64_t elapsed = 0, ntp = 0;
           transport_->NeedMorePlayData(480, 4, 2, 48000, buf.data(), out, &elapsed, &ntp);
+          if (recording_ && rec_q_.size() >= 480) {
+            uint32_t mic = 0;
+            transport_->RecordedDataIsAvailable(rec_q_.data(), 480, 2, 1, 48000, 0, 0, 0, false, mic);
+            rec_q_.erase(rec_q_.begin(), rec_q_.begin() + 480);
+          }
         }
       }
       std::this_thread::sleep_until(next);
@@ -149,6 +174,9 @@ class PlayoutAdm : public webrtc::webrtc_impl::AudioDeviceModuleDefault<webrtc::
   webrtc::AudioTransport* transport_ = nullptr;
   std::atomic<bool> playing_{false};
   bool play_init_ = false;
+  std::atomic<bool> rec_init_{false};
+  std::atomic<bool> recording_{false};
+  std::vector<int16_t> rec_q_;
   std::thread thread_;
 };
 
@@ -547,6 +575,10 @@ int rlw_pc_new(rlw_engine* w, const char* turn_uris, const char* user, const cha
   std::lock_guard<std::mutex> l(e.mu);
   e.pcs[id] = std::move(p);
   return id;
+}
+
+void rlw_engine_push_pcm(rlw_engine* w, const int16_t* pcm48k_mono, size_t samples) {
+  if (w && w->e.adm && pcm48k_mono && samples) w->e.adm->Push(pcm48k_mono, samples);
 }
 
 int rlw_pc_add_send_audio(rlw_engine* w, int pc, const char* track_id, char* err, size_t err_len) {

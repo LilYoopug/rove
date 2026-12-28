@@ -82,6 +82,10 @@ impl Engine {
     }
 }
 
+fn unix_now() -> f64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
+}
+
 /// Per remote SSRC: one-second level windows and the first seconds of speech to WAV.
 #[derive(Default)]
 struct Track {
@@ -91,6 +95,8 @@ struct Track {
     wav: Option<WavWriter>,
     max_rms: f64,
     frames: u64,
+    wav_refused: bool,
+    speech_at: Option<f64>,
 }
 
 struct Audio {
@@ -117,9 +123,14 @@ impl Audio {
         }
         t.n += mono.len() as u64;
         // Only speech goes to the file (48 kHz mono, as the webrtc-rs engine wrote it).
-        if rms > -60.0 && rate == 48000 {
-            if t.wav.is_none() {
-                let user = self.users.lock().unwrap().get(&ssrc).copied().unwrap_or(0);
+        if rms > -60.0 && rate == 48000 && t.wav.is_none() && !t.wav_refused {
+            let user = self.users.lock().unwrap().get(&ssrc).copied().unwrap_or(0);
+            // ROVE_VOICE_WAV_USER: record only that user (the owner's send test).
+            let only = std::env::var("ROVE_VOICE_WAV_USER").ok().and_then(|v| v.parse::<i64>().ok());
+            if only.is_some_and(|u| u != user) {
+                t.wav_refused = true;
+            } else {
+                t.speech_at = Some(unix_now());
                 t.wav = WavWriter::create(&self.out_dir.join(format!("ssrc{ssrc}-user{user}.wav")), self.wav_seconds).ok();
             }
         }
@@ -144,10 +155,11 @@ impl Audio {
             let (pkts, bytes) = rtp.get(ssrc).copied().unwrap_or((0, 0));
             if pkts > 0 {
                 let _ = etx.send(Event::Log(format!(
-                    "level ssrc={ssrc} user={} pkts={pkts} bytes={bytes} decoded={} rms={rms:.1}dBFS peak={peak:.1}dBFS wav_s={:.2}",
+                    "level ssrc={ssrc} user={} pkts={pkts} bytes={bytes} decoded={} rms={rms:.1}dBFS peak={peak:.1}dBFS wav_s={:.2} speech_at={}",
                     users.get(ssrc).copied().unwrap_or(0),
                     t.frames,
-                    t.wav.as_ref().map(|w| w.samples() as f64 / 48000.0).unwrap_or(0.0)
+                    t.wav.as_ref().map(|w| w.samples() as f64 / 48000.0).unwrap_or(0.0),
+                    t.speech_at.map(|x| format!("{x:.3}")).unwrap_or_default()
                 )));
             }
             t.sum_sq = 0.0;
@@ -381,6 +393,10 @@ fn run(crx: Receiver<Command>, etx: Sender<Event>, out_dir: PathBuf, wav_seconds
                         eng.dc_send(pc, dc, &msg, true);
                     }
                 }
+                Command::SendPcm(pcm) => {
+                    log(&etx, format!("clip queued: {} samples at unix {:.3}", pcm.len(), unix_now()));
+                    eng.push_pcm(&pcm);
+                }
                 Command::Leave => {
                     for pc in [publisher.take(), subscriber.take()].into_iter().flatten() {
                         eng.close(pc);
@@ -438,7 +454,8 @@ mod tests {
         let stx = Mutex::new(stx);
         // The stand-in SFU gathers host candidates (the real Janus is ice-lite on a host address).
         let sfu = lw::Engine::new("WebrtcPortAllocatorUdpTcpStunEnabled/Enabled/", &[], move |ev| {
-            if !matches!(ev, lw::Ev::Audio { .. }) {
+            // Audio only when it is not silence (the send-clip check).
+            if !matches!(&ev, lw::Ev::Audio { pcm, .. } if !pcm.iter().any(|s| s.unsigned_abs() > 500)) {
                 let _ = stx.lock().unwrap().send(ev);
             }
         })
@@ -506,6 +523,10 @@ mod tests {
         assert!(next(&e, 15, &|ev| matches!(ev, Event::CullingChannel(true))).is_some(), "culling channel did not open");
         e.send(Command::CullingSend(vec![0, 0, 0, 0, 1, 0, 1, 1]));
         assert!(wait(&|ev| matches!(ev, lw::Ev::DcMessage { data, .. } if data == &[0, 0, 0, 0, 1, 0, 1, 1]), 10), "SFU did not get the culling message");
+        // A queued clip reaches the SFU's publisher-side track (the send test's path).
+        let tone: Vec<i16> = (0..24000).map(|i| ((i as f64 * 440.0 * std::f64::consts::TAU / 48000.0).sin() * 3000.0) as i16).collect();
+        e.send(Command::SendPcm(tone));
+        assert!(wait(&|ev| matches!(ev, lw::Ev::Audio { pcm, .. } if pcm.iter().any(|s| s.unsigned_abs() > 500)), 10), "SFU did not hear the clip");
         if let Some(st) = sfu.stats(spc) {
             eprintln!("SFU stats bytes {}", st.len());
         }

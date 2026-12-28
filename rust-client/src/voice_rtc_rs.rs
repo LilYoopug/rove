@@ -640,6 +640,7 @@ async fn run(crx: Receiver<Command>, etx: Sender<Event>, out_dir: PathBuf, wav_s
                         }
                     }
                 }
+                Command::SendPcm(_) => {}
                 Command::Leave => {
                     for pc in [publisher.take(), subscriber.take()].into_iter().flatten() {
                         let _ = pc.close().await;
