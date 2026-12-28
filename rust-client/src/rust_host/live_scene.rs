@@ -32,6 +32,9 @@ use serde_json::{json, Value as Json};
 use std::hash::{Hash, Hasher};
 use std::time::{Duration, Instant};
 
+#[path = "live_scene_effects.rs"]
+mod effects;
+
 /// Hash maps keyed by slots and ids, which every pull reads thousands of times.
 type HashMap<K, V> = std::collections::HashMap<K, V, foldhash::fast::RandomState>;
 type HashSet<K> = std::collections::HashSet<K, foldhash::fast::RandomState>;
@@ -102,6 +105,8 @@ pub(crate) struct Caps {
     pub clock: bool,
     /// `CharState` for the local character.
     pub char_state: bool,
+    /// Particle emitters, Fire / Smoke / Sparkles, beams and trails.
+    pub effects: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1418,6 +1423,8 @@ struct Shown {
     camera: Option<u64>,
     camera_at: Option<Instant>,
     focus: Option<([f32; 3], f32)>,
+    /// Effects the viewer holds, by instance id.
+    effects: HashMap<Box<str>, effects::ShownEffect>,
     /// The tracker's `seq` this frame was built at: parts read again since
     /// then are checked, and so are `recheck` (changes a frame had no room for).
     seq: u64,
@@ -1447,6 +1454,7 @@ impl Shown {
 enum Op {
     Part(u32, Option<ShownPart>),
     Char(u32, Option<ShownChar>),
+    Effect(Box<str>, Option<effects::ShownEffect>),
 }
 
 struct Pending {
@@ -1479,6 +1487,8 @@ pub(crate) struct View {
     char_state_sent: Option<(u64, Instant)>,
     /// Frames built (the `Clock` record's counter).
     frames: u32,
+    /// The world's effects (caps `effects`).
+    effects: effects::EffectScan,
 }
 
 /// What the build reads from the world for the scalar records.
@@ -1589,6 +1599,7 @@ impl View {
             char_eids: HashMap::default(),
             char_state_sent: None,
             frames: 0,
+            effects: effects::EffectScan::default(),
         }
     }
 
@@ -1648,6 +1659,12 @@ impl View {
                 }
                 Op::Char(slot, None) => {
                     c.chars.remove(&slot);
+                }
+                Op::Effect(key, Some(shown)) => {
+                    c.effects.insert(key, shown);
+                }
+                Op::Effect(key, None) => {
+                    c.effects.remove(&key);
                 }
             }
         }
@@ -2050,6 +2067,11 @@ impl View {
                     self.char_state_sent = Some((hash, now));
                 }
             }
+        }
+
+        // Effects on the parts in view (and on invisible parts near it), after the parts.
+        if settings.caps.effects && include.parts && !full {
+            self.build_effects(tracker, &w, &mut writer, &mut pending, &sent_parts, focus, now);
         }
 
         if more {

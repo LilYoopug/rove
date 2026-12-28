@@ -2,7 +2,7 @@
 //! shape, many materials, transparency, Neon, meshes (one that fails), and
 //! blocky characters walking about. No real players: the names are made up.
 //!
-//! `showcase()`, `sunset()` and `city(parts)` return recordings in the same
+//! `showcase()`, `sunset()`, `effects()` and `city(parts)` return recordings in the same
 //! format the session worker's recorder writes (`recording.rs`).
 
 use crate::recording::{Event, Meta, Recording};
@@ -158,6 +158,8 @@ struct Synth {
     atmosphere: Atmosphere,
     next: u32,
     focus: Vec3,
+    /// Effect records (caps `effects`), sent after the parts.
+    effects: Vec<Record>,
 }
 
 fn look(shape: Shape, size: [f32; 3], color: [u8; 3], material: u16) -> Look {
@@ -177,6 +179,7 @@ impl Synth {
             atmosphere: Atmosphere::default(),
             next: 1,
             focus: Vec3::ZERO,
+            effects: vec![],
         }
     }
 
@@ -318,6 +321,7 @@ impl Synth {
                 snapshot.push(Record::PartMesh { id: p.id, mesh: m });
             }
         }
+        snapshot.extend(self.effects.iter().cloned());
         if let Some(cam) = self.camera_record(0.0) {
             snapshot.push(cam);
         }
@@ -644,9 +648,213 @@ pub fn city(parts: usize) -> Recording {
     s.record(10.0, 10.0, 256 * 1024)
 }
 
+fn keys(pairs: &[(f32, f32)]) -> Vec<fmt::NumberKey> {
+    pairs.iter().map(|&(time, value)| fmt::NumberKey { time, value, envelope: 0.0 }).collect()
+}
+
+fn colors(pairs: &[(f32, [u8; 3])]) -> Vec<fmt::ColorKey> {
+    pairs.iter().map(|&(time, color)| fmt::ColorKey { time, color }).collect()
+}
+
+fn anchor(part: u32, at: Vec3, size: [f32; 3]) -> fmt::Anchor {
+    fmt::Anchor { part, offset: Cf::at(at).pose(), size }
+}
+
+/// A ParticleEmitter with Roblox's defaults (Rate 20, Lifetime 5-10, Speed 5, Size 1, the sparkle image).
+fn default_emitter(id: u32, anchor: fmt::Anchor) -> fmt::Emitter {
+    fmt::Emitter {
+        id,
+        anchor,
+        flags: fmt::effect_flags::ENABLED,
+        rate: 20.0,
+        lifetime: [5.0, 10.0],
+        speed: [5.0, 5.0],
+        spread: [0.0, 0.0],
+        rotation: [0.0, 0.0],
+        rot_speed: [0.0, 0.0],
+        acceleration: [0.0; 3],
+        drag: 0.0,
+        light_emission: 0.0,
+        light_influence: 0.0,
+        brightness: 1.0,
+        time_scale: 1.0,
+        z_offset: 0.0,
+        shape_partial: 1.0,
+        direction: 1,
+        shape: 0,
+        shape_in_out: 0,
+        orientation: 0,
+        sprite: fmt::sprite::SPARKLE,
+        texture: 0,
+        size: keys(&[(0.0, 1.0)]),
+        transparency: keys(&[(0.0, 0.0)]),
+        color: colors(&[(0.0, [255, 255, 255])]),
+    }
+}
+
+/// Effects: a campfire (Fire and Smoke), torches, Sparkles, a fountain, a portal, Roblox's
+/// default emitter, beams between pillars and trails on a spinner and a runner.
+pub fn effects() -> Recording {
+    let mut s = Synth::new(16.8);
+    s.lighting.brightness = 2.2;
+    s.still("Baseplate", look(Shape::Block, [512.0, 1.0, 512.0], [75, 151, 75], 1280), Vec3::new(0.0, -0.5, 0.0));
+    let mut fx: Vec<Record> = Vec::new();
+    let mut next = 1u32;
+    let mut id = || {
+        next += 1;
+        next - 1
+    };
+    // The campfire: logs in a ring, Fire and Smoke in an invisible part.
+    for k in 0..5 {
+        let a = k as f32 / 5.0 * TAU;
+        s.add("Log", look(Shape::Cylinder, [3.2, 0.7, 0.7], [105, 64, 40], 512), Motion::Still(Cf::new(Vec3::new(a.cos() * 1.1, 0.35, a.sin() * 1.1), Quat::from_rotation_y(-a))));
+    }
+    s.still("Embers", look(Shape::Block, [2.2, 0.3, 2.2], [255, 89, 0], 288), Vec3::new(0.0, 0.15, 0.0));
+    for k in 0..8 {
+        let a = k as f32 / 8.0 * TAU;
+        s.still("Stone", look(Shape::Ball, [1.0, 1.0, 1.0], [110, 105, 100], 1088), Vec3::new(a.cos() * 2.4, 0.3, a.sin() * 2.4));
+    }
+    fx.push(Record::Legacy(fmt::Legacy { id: id(), kind: fmt::LegacyKind::Fire, anchor: anchor(0, Vec3::new(0.0, 1.0, 0.0), [2.0, 2.0, 2.0]), enabled: true, color: [236, 139, 70], secondary: [139, 80, 55], size: 5.0, heat: 9.0, opacity: 0.0, time_scale: 1.0 }));
+    fx.push(Record::Legacy(fmt::Legacy { id: id(), kind: fmt::LegacyKind::Smoke, anchor: anchor(0, Vec3::new(0.0, 5.0, 0.0), [2.0, 2.0, 2.0]), enabled: true, color: [90, 88, 86], secondary: [0; 3], size: 3.0, heat: 3.0, opacity: 0.35, time_scale: 1.0 }));
+    // Torches.
+    for x in [-12.0f32, 12.0] {
+        let post = s.still("Torch", look(Shape::Block, [0.6, 5.0, 0.6], [105, 64, 40], 512), Vec3::new(x, 2.5, -6.0));
+        fx.push(Record::Legacy(fmt::Legacy { id: id(), kind: fmt::LegacyKind::Fire, anchor: anchor(post, Vec3::new(0.0, 3.0, 0.0), [0.6, 5.0, 0.6]), enabled: true, color: [255, 170, 60], secondary: [255, 90, 20], size: 2.0, heat: 6.0, opacity: 0.0, time_scale: 1.0 }));
+    }
+    // Sparkles on a ball.
+    let ball = s.still("Crystal", look(Shape::Ball, [3.0, 3.0, 3.0], [170, 0, 170], 288), Vec3::new(-16.0, 1.5, 6.0));
+    fx.push(Record::Legacy(fmt::Legacy { id: id(), kind: fmt::LegacyKind::Sparkles, anchor: anchor(ball, Vec3::ZERO, [3.0, 3.0, 3.0]), enabled: true, color: [144, 25, 255], secondary: [0; 3], size: 0.0, heat: 0.0, opacity: 0.0, time_scale: 1.0 }));
+    // Roblox's default ParticleEmitter, in a part.
+    let pad = s.still("Emitter pad", look(Shape::Block, [4.0, 1.0, 4.0], [163, 162, 165], 256), Vec3::new(16.0, 0.5, 6.0));
+    fx.push(Record::Emitter(default_emitter(id(), anchor(pad, Vec3::ZERO, [4.0, 1.0, 4.0]))));
+    // A fountain: water that falls back.
+    let basin = s.add("Fountain", look(Shape::Cylinder, [1.2, 6.0, 6.0], [200, 200, 205], 816), Motion::Still(Cf::new(Vec3::new(0.0, 0.6, 16.0), Quat::from_rotation_z(PI / 2.0))));
+    let _ = basin;
+    let spout = s.still("Spout", look(Shape::Block, [0.8, 2.0, 0.8], [200, 200, 205], 816), Vec3::new(0.0, 2.0, 16.0));
+    fx.push(Record::Emitter(fmt::Emitter {
+        anchor: anchor(spout, Vec3::new(0.0, 1.0, 0.0), [0.8, 2.0, 0.8]),
+        flags: fmt::effect_flags::ENABLED | fmt::effect_flags::POINT,
+        rate: 160.0,
+        lifetime: [1.2, 1.6],
+        speed: [16.0, 19.0],
+        spread: [12.0, 12.0],
+        acceleration: [0.0, -30.0, 0.0],
+        light_influence: 1.0,
+        sprite: fmt::sprite::ROUND,
+        texture: 1,
+        size: keys(&[(0.0, 0.35), (1.0, 0.7)]),
+        transparency: keys(&[(0.0, 0.2), (0.8, 0.4), (1.0, 1.0)]),
+        color: colors(&[(0.0, [190, 230, 255]), (1.0, [120, 170, 230])]),
+        ..default_emitter(id(), anchor(0, Vec3::ZERO, [0.0; 3]))
+    }));
+    // A portal: a ring of light drawn inward, and a pull of motes.
+    let frame_part = s.add("Portal", Look { transparency: 255, ..look(Shape::Cylinder, [0.6, 9.0, 9.0], [40, 40, 60], 1088) }, Motion::Still(Cf::new(Vec3::new(-14.0, 5.0, 22.0), Quat::from_rotation_y(PI / 2.0))));
+    fx.push(Record::Emitter(fmt::Emitter {
+        anchor: anchor(frame_part, Vec3::ZERO, [0.6, 9.0, 9.0]),
+        flags: fmt::effect_flags::ENABLED | fmt::effect_flags::SURFACE,
+        rate: 120.0,
+        lifetime: [0.8, 1.2],
+        speed: [2.0, 3.0],
+        shape: 1,
+        shape_in_out: 1,
+        light_emission: 1.0,
+        sprite: fmt::sprite::ROUND,
+        texture: 2,
+        size: keys(&[(0.0, 0.2), (0.4, 0.8), (1.0, 0.0)]),
+        transparency: keys(&[(0.0, 0.0), (1.0, 0.6)]),
+        color: colors(&[(0.0, [120, 60, 255]), (1.0, [0, 220, 255])]),
+        ..default_emitter(id(), anchor(0, Vec3::ZERO, [0.0; 3]))
+    }));
+    // Beams: a glowing arc between two pillars, facing the camera, and a flat rope.
+    let left = s.still("Pillar", look(Shape::Block, [1.5, 10.0, 1.5], [242, 243, 243], 784), Vec3::new(4.0, 5.0, 26.0));
+    let right = s.still("Pillar", look(Shape::Block, [1.5, 10.0, 1.5], [242, 243, 243], 784), Vec3::new(20.0, 5.0, 26.0));
+    let up = Quat::from_rotation_z(PI / 2.0);
+    let top = |part: u32| fmt::Anchor { part, offset: Cf::new(Vec3::new(0.0, 5.2, 0.0), up).pose(), size: [1.5, 10.0, 1.5] };
+    fx.push(Record::Beam(fmt::Beam {
+        id: id(),
+        a0: top(left),
+        a1: top(right),
+        flags: fmt::effect_flags::ENABLED | fmt::effect_flags::FACE_CAMERA,
+        width: [1.6, 0.6],
+        curve: [6.0, -6.0],
+        segments: 24,
+        light_emission: 1.0,
+        light_influence: 0.0,
+        brightness: 1.5,
+        texture_speed: 1.0,
+        texture_length: 1.0,
+        z_offset: 0.0,
+        texture: 3,
+        color: colors(&[(0.0, [0, 255, 255]), (1.0, [255, 0, 191])]),
+        transparency: keys(&[(0.0, 0.1), (1.0, 0.1)]),
+    }));
+    let mid = |part: u32| fmt::Anchor { part, offset: Cf::at(Vec3::new(0.0, 1.0, 0.0)).pose(), size: [1.5, 10.0, 1.5] };
+    fx.push(Record::Beam(fmt::Beam {
+        id: id(),
+        a0: mid(left),
+        a1: mid(right),
+        flags: fmt::effect_flags::ENABLED,
+        width: [0.5, 0.5],
+        curve: [0.0, 0.0],
+        segments: 10,
+        light_emission: 0.0,
+        light_influence: 1.0,
+        brightness: 1.0,
+        texture_speed: 0.0,
+        texture_length: 1.0,
+        z_offset: 0.0,
+        texture: 0,
+        color: colors(&[(0.0, [245, 205, 48])]),
+        transparency: keys(&[(0.0, 0.0)]),
+    }));
+    // A spinner with trails on both ends.
+    let spinner = s.add("Spinner", look(Shape::Block, [14.0, 0.6, 0.6], [196, 40, 28], 272), Motion::Spin { base: Cf::at(Vec3::new(18.0, 4.0, -14.0)), rate: 2.4 });
+    for side in [-1.0f32, 1.0] {
+        fx.push(Record::Trail(fmt::Trail {
+            id: id(),
+            a0: anchor(spinner, Vec3::new(side * 7.0, 0.8, 0.0), [14.0, 0.6, 0.6]),
+            a1: anchor(spinner, Vec3::new(side * 7.0, -0.8, 0.0), [14.0, 0.6, 0.6]),
+            flags: fmt::effect_flags::ENABLED,
+            lifetime: 0.7,
+            min_length: 0.1,
+            max_length: 0.0,
+            light_emission: 1.0,
+            light_influence: 0.0,
+            brightness: 1.0,
+            texture_length: 1.0,
+            texture: 0,
+            color: colors(&[(0.0, [255, 176, 0]), (1.0, [255, 0, 0])]),
+            transparency: keys(&[(0.0, 0.0), (1.0, 1.0)]),
+            width_scale: keys(&[(0.0, 1.0), (1.0, 0.2)]),
+        }));
+    }
+    // A runner with a trail at its back.
+    let runner = s.character("Player1", "Player One", true, [13, 105, 172], Path::Circle { centre: Vec3::new(0.0, 0.0, 2.0), radius: 10.0, speed: 14.0, phase: 0.6 }, [[245, 205, 48], [13, 105, 172], [75, 151, 75]]);
+    let torso = s.chars[runner].parts[1];
+    fx.push(Record::Trail(fmt::Trail {
+        id: id(),
+        a0: anchor(torso, Vec3::new(0.0, 0.9, 0.6), [2.0, 2.0, 1.0]),
+        a1: anchor(torso, Vec3::new(0.0, -0.9, 0.6), [2.0, 2.0, 1.0]),
+        flags: fmt::effect_flags::ENABLED,
+        lifetime: 1.2,
+        min_length: 0.1,
+        max_length: 0.0,
+        light_emission: 0.6,
+        light_influence: 0.3,
+        brightness: 1.0,
+        texture_length: 1.0,
+        texture: 4,
+        color: colors(&[(0.0, [0, 170, 255]), (1.0, [255, 255, 255])]),
+        transparency: keys(&[(0.0, 0.2), (1.0, 1.0)]),
+        width_scale: keys(&[(0.0, 1.0), (1.0, 0.0)]),
+    }));
+    s.effects = fx;
+    s.record(12.0, 20.0, 8 * 1024)
+}
+
 /// The fixtures the demo ships: (file name, recording).
 pub fn fixtures() -> Vec<(&'static str, Recording)> {
-    vec![("showcase.jsonl", showcase()), ("sunset.jsonl", sunset())]
+    vec![("showcase.jsonl", showcase()), ("sunset.jsonl", sunset()), ("effects.jsonl", effects())]
 }
 
 #[cfg(test)]
@@ -696,6 +904,22 @@ mod tests {
         // The snapshot arrives in parts a few ms apart.
         let scene = play(&city, 50.0);
         assert!(scene.parts.len() >= 5900 && scene.parts.len() <= 6100, "{}", scene.parts.len());
+    }
+
+    #[test]
+    fn the_effects_scene_carries_every_kind_of_effect() {
+        let scene = play(&effects(), 100.0);
+        let kinds = |f: fn(&fmt::Effect) -> bool| scene.effects.values().filter(|e| f(e)).count();
+        assert_eq!(kinds(|e| matches!(e, fmt::Effect::Emitter(_))), 3);
+        assert_eq!(kinds(|e| matches!(e, fmt::Effect::Legacy(_))), 5);
+        assert_eq!(kinds(|e| matches!(e, fmt::Effect::Beam(_))), 2);
+        assert_eq!(kinds(|e| matches!(e, fmt::Effect::Trail(_))), 3);
+        // Every anchor names a part of the scene (or is in the world).
+        for e in scene.effects.values() {
+            for a in e.anchors().into_iter().flatten() {
+                assert!(a.part == 0 || scene.parts.contains_key(&a.part), "{e:?}");
+            }
+        }
     }
 
     #[test]

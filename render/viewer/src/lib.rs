@@ -21,6 +21,7 @@
 
 pub mod camera;
 pub mod draw;
+pub mod effects;
 pub mod gpu;
 pub mod interp;
 pub mod lighting;
@@ -186,6 +187,8 @@ pub struct Stats {
     pub shadow_map: u32,
     pub width: u32,
     pub height: u32,
+    /// Effects drawn: emitters running, particles, beams, trails.
+    pub effects: effects::EffectStats,
 }
 
 const SELECTION_RGBA: [u8; 4] = [25, 153, 255, 255];
@@ -232,6 +235,8 @@ pub struct SceneView {
     /// moves with the character from there, so a camera worked out from the last
     /// frame's root doesn't trail the character by a frame.
     external_anchor: Option<Vec3>,
+    /// Particle emitters, beams and trails, simulated here.
+    pub effects: effects::Effects,
 }
 
 impl Default for SceneView {
@@ -263,6 +268,7 @@ impl Default for SceneView {
             predicted_root: 0,
             hide_local: false,
             external_anchor: None,
+            effects: effects::Effects::new(),
         }
     }
 }
@@ -764,7 +770,7 @@ impl SceneView {
         let t = self.draw_time;
         let hidden_group = if self.hide_local { self.scene.local_character().map(|c| c.id) } else { None };
         let clock = self.last_now.unwrap_or(0.0);
-        let SceneView { scene, interp, mesh_info, failed, arrived, list, picks, buckets, blend, selected_part, drawn, .. } = self;
+        let SceneView { scene, interp, mesh_info, failed, arrived, list, picks, buckets, blend, selected_part, drawn, effects, .. } = self;
         list.clear();
         picks.clear();
         blend.clear();
@@ -878,6 +884,11 @@ impl SceneView {
             }
             list.instances.push(*inst);
         }
+        // Effects: simulated to the view's clock around the parts as drawn.
+        let pose_of = |id: u32| drawn.get(&id).copied().or_else(|| interp.pose(id, t)).or_else(|| scene.parts.get(&id).map(|p| p.pose));
+        effects.frame(scene, &pose_of, clock, eye, quality);
+        std::mem::swap(&mut list.particles, &mut effects.particles);
+        std::mem::swap(&mut list.ribbons, &mut effects.ribbons);
 
         let view_proj = self.camera.view_projection();
         let shadows_on = env.shadows && quality.shadow_size() > 0;
@@ -1300,6 +1311,7 @@ impl Viewer {
             shadow_map: if self.quality.shadow_size() > 0 { self.renderer.shadow_size() } else { 0 },
             width: self.width,
             height: self.height,
+            effects: self.view.effects.stats,
         }
     }
 }

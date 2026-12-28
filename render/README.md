@@ -3,7 +3,7 @@
 A client's world in 3D, drawn the way Roblox Studio's viewport looks: parts with their shape, size, CFrame,
 colour, material (approximated), transparency and reflectance; MeshParts and SpecialMeshes with their real
 meshes; characters with name tags; Lighting (time of day, sun, ambient, fog, Atmosphere), a procedural sky and
-soft sun shadows. It runs in the browser (WebGPU, or WebGL2 where WebGPU isn't available) and natively.
+soft sun shadows; particle emitters, Fire / Smoke / Sparkles, beams and trails. It runs in the browser (WebGPU, or WebGL2 where WebGPU isn't available) and natively.
 
 ```
 render/
@@ -68,6 +68,35 @@ translates it to GLSL ES 3.00, the language WebGL2 runs.
   and is drawn out over ~150 ms, and over 6 studs it snaps. It stands down while the character is anchored,
   seated, platform-standing, dead or in a state it doesn't model, and for 3 s when corrections keep pulling it one
   way (over 4 studs in a second). The Game camera goes with the predicted root.
+
+## Effects
+
+A subscription that lists `caps: ["effects"]` gets the world's ParticleEmitters, Fire, Smoke, Sparkles, Beams and
+Trails (`Emitter`, `Legacy`, `Beam`, `Trail`, `EffectDel` and `EffectPose` records, tags 0x50-0x55). The worker
+(`rust-client/src/rust_host/live_scene_effects.rs`) lists them twice a second, sends the nearest 256 whose part is
+in or near the view, reads their properties when they come into view and again about once a second (`Enabled` on
+every pull), and anchors each to its part as streamed (an Attachment's CFrame relative to it) or, when the part
+isn't streamed (an invisible one), to a world pose it updates with `EffectPose`.
+
+The server never sends single particles, so the viewer (`effects.rs`) runs each emitter's steady emission itself:
+Rate, Lifetime, Speed, SpreadAngle, EmissionDirection, Shape / ShapeStyle / ShapeInOut (Box, Sphere, Cylinder,
+Disc; ShapePartial for discs), Acceleration, Drag, Rotation and RotSpeed, Size / Transparency / Color sequences with
+their envelopes, LightEmission, LightInfluence, Brightness, TimeScale, ZOffset, LockedToPart and the four
+Orientations. Each emitter has its own random sequence seeded by its id (the same particles on every run) and is run
+up to a steady state when it first comes into view. Fire, Smoke and Sparkles become layers of particles
+(`Params::from_legacy`: a flame layer and a hot core for Fire). Beams are cubic Béziers between their attachments
+(CurveSize along each attachment's X axis, Width0..Width1, Segments, FaceCamera, Color and Transparency along the
+beam); trails are laid down behind their two attachments as the drawn parts move (Lifetime, MinLength, MaxLength,
+WidthScale, FaceCamera, colour and transparency by age). `:Emit` bursts can't be seen and aren't drawn.
+
+Particles are instanced quads (48 bytes each, sorted far to near), ribbons a triangle list; both blend premultiplied,
+so LightEmission goes from ordinary blending (0) to additive (1) in one pipeline, tested against the scene's depth.
+No image is fetched yet: the shapes are drawn in the shader (a soft puff for an asset image, Roblox's four-point
+sparkle for the default image, a flame tongue, a smoke puff, a plain square for an empty Texture; ribbons solid, or
+soft across where an image would be). Budgets per tier (`effects::Budget`): Low 800 particles, emitters within 160
+studs, plain sprites, 8 beam segments, 32 trail points; Medium 3000 / 320 studs / 24 / 96; High 6000 / 500 studs /
+64 / 256. Over the budget every emitter gives up the same share of its Rate, and emitters past half the range thin
+out with distance.
 
 ## Build and test
 

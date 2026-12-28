@@ -7,6 +7,7 @@
 //! vertex attributes, one 400-byte uniform buffer, no storage buffers, no
 //! compute, index buffers used only as index buffers.
 
+use crate::effects::{ParticleInstance, RibbonVertex};
 use crate::meshes::{CpuMesh, MeshKey, Vertex};
 use std::collections::HashMap;
 use wgpu::util::DeviceExt;
@@ -80,6 +81,10 @@ pub struct DrawList {
     pub opaque: Vec<Batch>,
     pub blended: Vec<Batch>,
     pub lines: Vec<LineVertex>,
+    /// Particles, far to near (`effects.rs`).
+    pub particles: Vec<ParticleInstance>,
+    /// Beams' and trails' triangles.
+    pub ribbons: Vec<RibbonVertex>,
     /// An opaque part glows (Neon, cracked lava): the glow passes run on high quality.
     pub glowing: bool,
 }
@@ -90,6 +95,8 @@ impl DrawList {
         self.opaque.clear();
         self.blended.clear();
         self.lines.clear();
+        self.particles.clear();
+        self.ribbons.clear();
         self.glowing = false;
     }
 }
@@ -116,6 +123,8 @@ struct Pipes {
     blended_two_sided: wgpu::RenderPipeline,
     sky: wgpu::RenderPipeline,
     lines: wgpu::RenderPipeline,
+    particles: wgpu::RenderPipeline,
+    ribbons: wgpu::RenderPipeline,
 }
 
 struct Targets {
@@ -170,6 +179,7 @@ pub struct Renderer {
     scene_module: wgpu::ShaderModule,
     sky_module: wgpu::ShaderModule,
     line_module: wgpu::ShaderModule,
+    fx_module: wgpu::ShaderModule,
     shadow_pipe: wgpu::RenderPipeline,
     pipes: Pipes,
     shadow_size: u32,
@@ -178,6 +188,10 @@ pub struct Renderer {
     targets: Option<Targets>,
     instances: GrowBuffer,
     lines: GrowBuffer,
+    /// The particle quad's six corners.
+    quad: wgpu::Buffer,
+    particles: GrowBuffer,
+    ribbons: GrowBuffer,
     meshes: HashMap<MeshKey, GpuMesh>,
     /// GPU bytes held by mesh assets (primitives not counted).
     pub mesh_bytes: u64,
@@ -293,6 +307,12 @@ const VERTEX_ATTRIBUTES: [wgpu::VertexAttribute; 2] = wgpu::vertex_attr_array![0
 const INSTANCE_ATTRIBUTES: [wgpu::VertexAttribute; 6] =
     wgpu::vertex_attr_array![2 => Float32x4, 3 => Float32x3, 4 => Float32x3, 5 => Float32x3, 6 => Unorm8x4, 7 => Uint8x4];
 const LINE_ATTRIBUTES: [wgpu::VertexAttribute; 2] = wgpu::vertex_attr_array![0 => Float32x3, 1 => Unorm8x4];
+const QUAD_ATTRIBUTES: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![0 => Float32x2];
+const PARTICLE_ATTRIBUTES: [wgpu::VertexAttribute; 7] =
+    wgpu::vertex_attr_array![1 => Float32x3, 2 => Float32, 3 => Float32x3, 4 => Float32, 5 => Float32x2, 6 => Unorm8x4, 7 => Uint8x4];
+const RIBBON_ATTRIBUTES: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2, 2 => Unorm8x4, 3 => Uint8x4, 4 => Float32];
+/// Two triangles from -1 to 1.
+const QUAD: [[f32; 2]; 6] = [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]];
 
 fn part_buffers() -> [Option<wgpu::VertexBufferLayout<'static>>; 2] {
     [
@@ -360,6 +380,7 @@ impl Renderer {
         let scene_module = shader(device, "rove scene", include_str!("shaders/scene.wgsl"));
         let sky_module = shader(device, "rove sky", include_str!("shaders/sky.wgsl"));
         let line_module = shader(device, "rove lines", include_str!("shaders/lines.wgsl"));
+        let fx_module = shader(device, "rove effects", include_str!("shaders/effects.wgsl"));
 
         let shadow_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("rove shadow"), bind_group_layouts: &[Some(&frame_layout)], immediate_size: 0 });
         let buffers = part_buffers();
@@ -376,7 +397,7 @@ impl Renderer {
         });
         let (shadow_view, size) = shadow_texture(device, shadow_size);
         let main_group = main_group(device, &main_layout, &uniform, &shadow_view, &shadow_sampler);
-        let pipes = pipes(device, &main_layout, &scene_module, &sky_module, &line_module, format, samples);
+        let pipes = pipes(device, &main_layout, &scene_module, &sky_module, &line_module, &fx_module, format, samples);
         let encode_srgb = format.remove_srgb_suffix() == format;
         let glow = glow_pipes(device, &main_layout, &scene_module, format, encode_srgb);
         Renderer {
@@ -391,6 +412,7 @@ impl Renderer {
             scene_module,
             sky_module,
             line_module,
+            fx_module,
             shadow_pipe,
             pipes,
             shadow_size: size,
@@ -399,6 +421,9 @@ impl Renderer {
             targets: None,
             instances: GrowBuffer::new(device, "rove instances", wgpu::BufferUsages::VERTEX, 64 * 1024),
             lines: GrowBuffer::new(device, "rove lines", wgpu::BufferUsages::VERTEX, 4 * 1024),
+            quad: device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("rove particle quad"), contents: bytemuck::cast_slice(&QUAD), usage: wgpu::BufferUsages::VERTEX }),
+            particles: GrowBuffer::new(device, "rove particles", wgpu::BufferUsages::VERTEX, 16 * 1024),
+            ribbons: GrowBuffer::new(device, "rove ribbons", wgpu::BufferUsages::VERTEX, 4 * 1024),
             meshes: HashMap::new(),
             mesh_bytes: 0,
             glow,
@@ -420,7 +445,7 @@ impl Renderer {
             return;
         }
         self.samples = samples;
-        self.pipes = pipes(device, &self.main_layout, &self.scene_module, &self.sky_module, &self.line_module, self.format, samples);
+        self.pipes = pipes(device, &self.main_layout, &self.scene_module, &self.sky_module, &self.line_module, &self.fx_module, self.format, samples);
         self.targets = None;
     }
 
@@ -565,6 +590,8 @@ impl Renderer {
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(uniforms));
         self.instances.write(device, queue, bytemuck::cast_slice(&list.instances));
         self.lines.write(device, queue, bytemuck::cast_slice(&list.lines));
+        self.particles.write(device, queue, bytemuck::cast_slice(&list.particles));
+        self.ribbons.write(device, queue, bytemuck::cast_slice(&list.ribbons));
         let mut stats = DrawStats::default();
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("rove frame") });
 
@@ -626,6 +653,23 @@ impl Renderer {
                     current = Some(batch.two_sided);
                 }
                 draw_batch(&mut pass, &self.meshes, &self.instances.buffer, batch, &mut stats);
+            }
+            // Effects over the scene (tested against its depth, never writing it): ribbons, then
+            // particles far to near.
+            if !list.ribbons.is_empty() {
+                pass.set_pipeline(&self.pipes.ribbons);
+                pass.set_vertex_buffer(0, self.ribbons.buffer.slice(..(list.ribbons.len() * std::mem::size_of::<RibbonVertex>()) as u64));
+                pass.draw(0..list.ribbons.len() as u32, 0..1);
+                stats.draw_calls += 1;
+                stats.triangles += list.ribbons.len() as u64 / 3;
+            }
+            if !list.particles.is_empty() {
+                pass.set_pipeline(&self.pipes.particles);
+                pass.set_vertex_buffer(0, self.quad.slice(..));
+                pass.set_vertex_buffer(1, self.particles.buffer.slice(..(list.particles.len() * std::mem::size_of::<ParticleInstance>()) as u64));
+                pass.draw(0..6, 0..list.particles.len() as u32);
+                stats.draw_calls += 1;
+                stats.triangles += list.particles.len() as u64 * 2;
             }
             if !list.lines.is_empty() {
                 pass.set_pipeline(&self.pipes.lines);
@@ -733,6 +777,7 @@ fn pipes(
     scene: &wgpu::ShaderModule,
     sky: &wgpu::ShaderModule,
     lines: &wgpu::ShaderModule,
+    fx: &wgpu::ShaderModule,
     format: wgpu::TextureFormat,
     samples: u32,
 ) -> Pipes {
@@ -794,7 +839,45 @@ fn pipes(
         multiview_mask: None,
         cache: None,
     });
-    Pipes { opaque, opaque_two_sided, blended, blended_two_sided, sky, lines }
+    // Premultiplied: LightEmission 0 blends as usual, 1 adds.
+    let premultiplied = Some(wgpu::BlendState {
+        color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha, operation: wgpu::BlendOperation::Add },
+        alpha: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha, operation: wgpu::BlendOperation::Add },
+    });
+    let effect = |label: &str, vs: &str, fs: &str, buffers: &[Option<wgpu::VertexBufferLayout<'_>>]| {
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(label),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState { module: fx, entry_point: Some(vs), compilation_options: Default::default(), buffers },
+            primitive: primitive(wgpu::PrimitiveTopology::TriangleList, None),
+            depth_stencil: depth_state(DEPTH_FORMAT, false, wgpu::CompareFunction::Greater, wgpu::DepthBiasState::default()),
+            multisample: multisample(samples),
+            fragment: Some(wgpu::FragmentState {
+                module: fx,
+                entry_point: Some(fs),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState { format, blend: premultiplied, write_mask: wgpu::ColorWrites::ALL })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        })
+    };
+    let particles = effect(
+        "rove particles",
+        "vs_particle",
+        "fs_particle",
+        &[
+            Some(wgpu::VertexBufferLayout { array_stride: 8, step_mode: wgpu::VertexStepMode::Vertex, attributes: &QUAD_ATTRIBUTES }),
+            Some(wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<ParticleInstance>() as u64, step_mode: wgpu::VertexStepMode::Instance, attributes: &PARTICLE_ATTRIBUTES }),
+        ],
+    );
+    let ribbons = effect(
+        "rove ribbons",
+        "vs_ribbon",
+        "fs_ribbon",
+        &[Some(wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<RibbonVertex>() as u64, step_mode: wgpu::VertexStepMode::Vertex, attributes: &RIBBON_ATTRIBUTES })],
+    );
+    Pipes { opaque, opaque_two_sided, blended, blended_two_sided, sky, lines, particles, ribbons }
 }
 
 #[cfg(test)]
@@ -811,6 +894,10 @@ mod tests {
         assert_eq!(INSTANCE_ATTRIBUTES[1].offset, 16);
         assert_eq!(INSTANCE_ATTRIBUTES[4].offset, 52);
         assert_eq!(INSTANCE_ATTRIBUTES[5].offset, 56);
+        assert_eq!(std::mem::size_of::<ParticleInstance>(), 48);
+        assert_eq!(std::mem::size_of::<RibbonVertex>(), 32);
+        assert_eq!((PARTICLE_ATTRIBUTES[5].offset, PARTICLE_ATTRIBUTES[6].offset), (40, 44));
+        assert_eq!((RIBBON_ATTRIBUTES[2].offset, RIBBON_ATTRIBUTES[4].offset), (20, 28));
     }
 
     #[test]
@@ -820,10 +907,11 @@ mod tests {
         // naga (wgpu's shader compiler) checks them the way every backend will, and
         // writes the GLSL ES 3.00 that WebGL2 runs.
         type Shader<'a> = (&'a str, &'a str, &'a [(naga::ShaderStage, &'a str)]);
-        let shaders: [Shader; 3] = [
+        let shaders: [Shader; 4] = [
             ("scene", include_str!("shaders/scene.wgsl"), &[(Vertex, "vs_main"), (Vertex, "vs_shadow"), (Fragment, "fs_main"), (Fragment, "fs_glow")]),
             ("sky", include_str!("shaders/sky.wgsl"), &[(Vertex, "vs_sky"), (Fragment, "fs_sky")]),
             ("lines", include_str!("shaders/lines.wgsl"), &[(Vertex, "vs_line"), (Fragment, "fs_line")]),
+            ("effects", include_str!("shaders/effects.wgsl"), &[(Vertex, "vs_particle"), (Vertex, "vs_ribbon"), (Fragment, "fs_particle"), (Fragment, "fs_ribbon")]),
         ];
         let post: Shader =
             ("post", include_str!("shaders/post.wgsl"), &[(Vertex, "vs_post"), (Fragment, "fs_blur_h"), (Fragment, "fs_blur_v"), (Fragment, "fs_glow_add_srgb"), (Fragment, "fs_glow_add_linear")]);

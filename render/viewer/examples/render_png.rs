@@ -2,7 +2,7 @@
 //! Metal, DX12 or GL; lavapipe works: VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json).
 //!
 //! ```text
-//! cargo run --release --features native --example render_png -- <recording.jsonl | synthetic:showcase|sunset|city> <out.png>
+//! cargo run --release --features native --example render_png -- <recording.jsonl | synthetic:showcase|sunset|effects|city> <out.png>
 //!     [--t SECONDS]           the moment to draw (default: the end of the recording)
 //!     [--size 1280x720]
 //!     [--quality high]        low | medium | high
@@ -38,6 +38,7 @@ fn main() {
     let rec = match args[0].strip_prefix("synthetic:") {
         Some("showcase") => synth::showcase(),
         Some("sunset") => synth::sunset(),
+        Some("effects") => synth::effects(),
         Some(city) if city.starts_with("city") => synth::city(city.trim_start_matches("city").trim_start_matches('-').parse().unwrap_or(6000)),
         Some(other) => panic!("no synthetic scene {other:?}"),
         None => Recording::parse(&std::fs::read_to_string(&args[0]).unwrap_or_else(|e| panic!("{}: {e}", args[0]))).unwrap_or_else(|e| panic!("{}: {e}", args[0])),
@@ -116,7 +117,7 @@ fn main() {
     }
     let s = off.viewer.stats();
     println!(
-        "{{\"out\":{:?},\"t\":{:.1},\"size\":\"{w}x{h}\",\"backend\":{:?},\"adapter\":{:?},\"quality\":{:?},\"camera\":{:?},\"parts\":{},\"drawn\":{},\"meshes\":{},\"meshes_missing\":{},\"draw_calls\":{},\"triangles\":{},\"setup_ms\":{setup_ms:.0},\"first_frame_ms\":{first_ms:.1}{bench}}}",
+        "{{\"out\":{:?},\"t\":{:.1},\"size\":\"{w}x{h}\",\"backend\":{:?},\"adapter\":{:?},\"quality\":{:?},\"camera\":{:?},\"parts\":{},\"drawn\":{},\"meshes\":{},\"meshes_missing\":{},\"draw_calls\":{},\"triangles\":{},\"effects\":{:?},\"setup_ms\":{setup_ms:.0},\"first_frame_ms\":{first_ms:.1}{bench}}}",
         out.display().to_string(),
         t / 1000.0,
         s.backend,
@@ -128,6 +129,7 @@ fn main() {
         s.meshes,
         s.meshes_missing,
         s.draw_calls,
-        s.triangles
+        s.triangles,
+        s.effects
     );
 }

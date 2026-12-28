@@ -57,13 +57,21 @@ pub fn version() -> String {
     env!("CARGO_PKG_VERSION").to_string()
 }
 
-/// A synthetic recording (`.jsonl` text): "showcase", "sunset" or "city"
+/// The scene stream's newer records this module reads (`subscribe {caps}`): a page can
+/// list these instead of its own copy, so a newer module asks for what it can draw.
+#[wasm_bindgen]
+pub fn scene_caps() -> Array {
+    [crate::format::caps::CLOCK, crate::format::caps::CHAR_STATE, crate::format::caps::EFFECTS].into_iter().map(JsValue::from_str).collect()
+}
+
+/// A synthetic recording (`.jsonl` text): "showcase", "sunset", "effects" or "city"
 /// (about `parts` parts; default 6000). No real players in it.
 #[wasm_bindgen]
 pub fn synthetic(name: &str, parts: Option<u32>) -> Result<String, JsValue> {
     let rec = match name {
         "showcase" => crate::synth::showcase(),
         "sunset" => crate::synth::sunset(),
+        "effects" => crate::synth::effects(),
         "city" => crate::synth::city(parts.unwrap_or(6000).clamp(100, 50_000) as usize),
         _ => return Err(JsValue::from(js_sys::Error::new("Unknown synthetic scene"))),
     };
@@ -402,6 +410,10 @@ impl Viewer {
         set(&o, "shadow_map", s.shadow_map);
         set(&o, "width", s.width);
         set(&o, "height", s.height);
+        set(&o, "emitters", s.effects.emitters);
+        set(&o, "particles", s.effects.particles);
+        set(&o, "beams", s.effects.beams);
+        set(&o, "trails", s.effects.trails);
         set(&o, "camera", inner.viewer.view.camera.mode.name());
         o.into()
     }

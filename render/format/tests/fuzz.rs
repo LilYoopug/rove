@@ -8,7 +8,7 @@
 //! decodes or is refused with an error. `ROVE_FUZZ_ROUNDS=<n>` runs n times
 //! as many inputs (the default takes a few seconds).
 use rove_scene_format::{
-    self as format, mesh, quat, Atmosphere, Frame, Lighting, Look, MeshKind, MeshRef, Pose, Record, Scene, Shape, Sky,
+    self as format, mesh, quat, Anchor, Atmosphere, Beam, ColorKey, Emitter, Legacy, LegacyKind, NumberKey, Trail, Frame, Lighting, Look, MeshKind, MeshRef, Pose, Record, Scene, Shape, Sky,
     Writer, FLAG_MORE, FLAG_RESET, HEADER_BYTES, MAGIC,
 };
 
@@ -100,7 +100,7 @@ fn id(rng: &mut Rng) -> u32 {
 }
 
 fn record(rng: &mut Rng) -> Record {
-    match rng.below(15) {
+    match rng.below(17) {
         0 | 1 => Record::PartNew { id: id(rng), look: look(rng), pose: pose(rng), group: id(rng), name: rng.text(), instance: rng.text() },
         2 | 3 => Record::PartPose { id: id(rng), pose: pose(rng) },
         4 => Record::PartLook { id: id(rng), look: look(rng) },
@@ -187,17 +187,113 @@ fn record(rng: &mut Rng) -> Record {
                 }
             }
         }
+        14 | 15 => effect(rng),
         _ => {
             // A record kind from a later version (any tag the reader doesn't know).
             let tag = loop {
                 let t = rng.byte();
-                if !matches!(t, 0x01..=0x05 | 0x10..=0x12 | 0x20..=0x22 | 0x30 | 0x31 | 0x40) {
+                if !matches!(t, 0x01..=0x05 | 0x10..=0x12 | 0x20..=0x22 | 0x30 | 0x31 | 0x40 | 0x50..=0x55) {
                     break t;
                 }
             };
             let n = rng.below(200) as usize;
             Record::Unknown { tag, payload: rng.bytes(n) }
         }
+    }
+}
+
+fn anchor(rng: &mut Rng) -> Anchor {
+    Anchor { part: id(rng), offset: pose(rng), size: rng.vec3() }
+}
+
+fn numbers(rng: &mut Rng) -> Vec<NumberKey> {
+    (0..rng.below(22)).map(|_| NumberKey { time: rng.float(), value: rng.float(), envelope: rng.float() }).collect()
+}
+
+fn colors(rng: &mut Rng) -> Vec<ColorKey> {
+    (0..rng.below(22)).map(|_| ColorKey { time: rng.float(), color: [rng.byte(), rng.byte(), rng.byte()] }).collect()
+}
+
+fn effect(rng: &mut Rng) -> Record {
+    let pair = |rng: &mut Rng| [rng.float(), rng.float()];
+    match rng.below(6) {
+        0 => Record::Emitter(Emitter {
+            id: id(rng),
+            anchor: anchor(rng),
+            flags: rng.next() as u16,
+            rate: rng.float(),
+            lifetime: pair(rng),
+            speed: pair(rng),
+            spread: pair(rng),
+            rotation: pair(rng),
+            rot_speed: pair(rng),
+            acceleration: rng.vec3(),
+            drag: rng.float(),
+            light_emission: rng.float(),
+            light_influence: rng.float(),
+            brightness: rng.float(),
+            time_scale: rng.float(),
+            z_offset: rng.float(),
+            shape_partial: rng.float(),
+            direction: rng.byte(),
+            shape: rng.byte(),
+            shape_in_out: rng.byte(),
+            orientation: rng.byte(),
+            sprite: rng.byte(),
+            texture: rng.next(),
+            size: numbers(rng),
+            transparency: numbers(rng),
+            color: colors(rng),
+        }),
+        1 => Record::Legacy(Legacy {
+            id: id(rng),
+            kind: LegacyKind::from_u8(rng.below(3) as u8).unwrap(),
+            anchor: anchor(rng),
+            enabled: rng.chance(2),
+            color: [rng.byte(), rng.byte(), rng.byte()],
+            secondary: [rng.byte(), rng.byte(), rng.byte()],
+            size: rng.float(),
+            heat: rng.float(),
+            opacity: rng.float(),
+            time_scale: rng.float(),
+        }),
+        2 => Record::Beam(Beam {
+            id: id(rng),
+            a0: anchor(rng),
+            a1: anchor(rng),
+            flags: rng.next() as u16,
+            width: pair(rng),
+            curve: pair(rng),
+            segments: rng.next() as u16,
+            light_emission: rng.float(),
+            light_influence: rng.float(),
+            brightness: rng.float(),
+            texture_speed: rng.float(),
+            texture_length: rng.float(),
+            z_offset: rng.float(),
+            texture: rng.next(),
+            color: colors(rng),
+            transparency: numbers(rng),
+        }),
+        3 => Record::Trail(Trail {
+            id: id(rng),
+            a0: anchor(rng),
+            a1: anchor(rng),
+            flags: rng.next() as u16,
+            lifetime: rng.float(),
+            min_length: rng.float(),
+            max_length: rng.float(),
+            light_emission: rng.float(),
+            light_influence: rng.float(),
+            brightness: rng.float(),
+            texture_length: rng.float(),
+            texture: rng.next(),
+            color: colors(rng),
+            transparency: numbers(rng),
+            width_scale: numbers(rng),
+        }),
+        4 => Record::EffectPose { id: id(rng), a0: pose(rng), a1: pose(rng) },
+        _ => Record::EffectDel { id: id(rng) },
     }
 }
 
