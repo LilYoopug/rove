@@ -6730,7 +6730,8 @@ fn mass_frame(ctx: &WorldRef, id: &str, need_rotation: bool) -> mlua::Result<CFr
 pub(super) fn pose_components(w: &world::World, id: &str, need_rotation: bool) -> (bool, bool) {
     let data = world::local_data(w, id);
     let projected = w.nodes.projected(id);
-    let newer = |key| super::movement::independent_part_alias(data, projected, key);
+    let reads = super::movement::PartAliasReads::new(data, projected);
+    let newer = |key| reads.independent(key);
     (newer("Position"), need_rotation && (newer("Orientation") || newer("Rotation")))
 }
 

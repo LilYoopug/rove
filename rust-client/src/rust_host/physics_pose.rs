@@ -1,7 +1,7 @@
 //! Publish one canonical transform and two velocities. Derived values
 //! come from CFrame unless an independent received value would win.
 use super::world;
-use crate::rust_host::movement::{independent_part_alias, part_euler_angles};
+use crate::rust_host::movement::part_euler_angles;
 
 #[derive(Clone, Copy)]
 pub(super) struct Motion {
@@ -66,9 +66,10 @@ const ALIASES: [&str; 3] = ["Position", "Orientation", "Rotation"];
 fn explicit_aliases(w: &world::World, id: &str) -> u8 {
     let data = world::local_data(w, id);
     let projected = w.nodes.projected(id);
+    let reads = crate::rust_host::movement::PartAliasReads::new(data, projected);
     let mut mask = 0;
     for (i, key) in ALIASES.into_iter().enumerate() {
-        if independent_part_alias(data, projected, key) {
+        if reads.independent(key) {
             mask |= 1 << i;
         }
     }

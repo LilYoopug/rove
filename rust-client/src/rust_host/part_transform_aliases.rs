@@ -12,6 +12,69 @@ pub(crate) fn independent(
     projected: Option<&ProjectedNode>,
     key: &str,
 ) -> bool {
+    AliasReads::new(data, projected).independent(key)
+}
+
+/// `independent` for several aliases of one part: the reads every answer
+/// shares (the CFrame's revision and joint receipt, and the projected frame
+/// winner behind Position's and CFrame's revisions) are made once. Each is a
+/// pure read of the node, so the answers are those of `independent`. Hold it
+/// only while nothing writes the part.
+pub(crate) struct AliasReads<'a> {
+    data: Option<&'a world::NodeData>,
+    projected: Option<&'a ProjectedNode>,
+    winner: rove_client_core::runtime_snapshot::FrameWinner,
+    frame_received: std::cell::OnceCell<bool>,
+    frame_revision: std::cell::OnceCell<u64>,
+}
+
+impl<'a> AliasReads<'a> {
+    pub(crate) fn new(data: Option<&'a world::NodeData>, projected: Option<&'a ProjectedNode>) -> Self {
+        Self {
+            data,
+            projected,
+            winner: Default::default(),
+            frame_received: Default::default(),
+            frame_revision: Default::default(),
+        }
+    }
+
+    fn revision(&self, name: &str) -> u64 {
+        self.data.and_then(|d| d.revisions.get(name).copied())
+            .or_else(|| self.projected?.revision_sharing(name, &self.winner).ok().flatten()?.as_u64())
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn independent(&self, key: &str) -> bool {
+        let shared = self.independent_shared(key);
+        #[cfg(test)]
+        if crate::rust_host::rigpose_identity::checking() {
+            assert_eq!(shared, independent_unshared(self.data, self.projected, key), "independent alias {key}");
+            crate::rust_host::rigpose_identity::note("independent");
+        }
+        shared
+    }
+
+    fn independent_shared(&self, key: &str) -> bool {
+        let data = self.data;
+        if data.is_some_and(|d| received_joint_property_ref(d, key).is_some()) {
+            return true;
+        }
+        let seq = self.revision(key);
+        seq != 0
+            && (*self.frame_received.get_or_init(|| {
+                data.is_some_and(|d| received_joint_property_ref(d, "CFrame").is_some())
+            }) || seq > *self.frame_revision.get_or_init(|| self.revision("CFrame")))
+    }
+}
+
+/// The original `independent`, kept to prove `AliasReads` answers the same.
+#[cfg(test)]
+pub(crate) fn independent_unshared(
+    data: Option<&world::NodeData>,
+    projected: Option<&ProjectedNode>,
+    key: &str,
+) -> bool {
     if data.is_some_and(|d| received_joint_property_ref(d, key).is_some()) {
         return true;
     }

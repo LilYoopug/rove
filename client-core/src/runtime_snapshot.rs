@@ -1480,6 +1480,29 @@ pub fn project_node_revision(
     property_types: Option<&HashMap<String, u8>>,
     key: &str,
 ) -> Result<Option<Value>, String> {
+    project_node_revision_sharing(node, property_types, key, &FrameWinner::default())
+}
+
+/// `projected_frame_winner` of one node, read at most once for several
+/// revision reads of that node (it decodes CFrame and ReplicationPV). It is a
+/// pure function of the node, so sharing it never changes an answer; a cell
+/// must only ever be used with one node, with no write to it in between.
+#[derive(Default)]
+pub struct FrameWinner(std::cell::OnceCell<Result<Option<&'static str>, String>>);
+
+impl FrameWinner {
+    fn get(&self, node: &ReadOnlyNode) -> Result<Option<&'static str>, String> {
+        self.0.get_or_init(|| projected_frame_winner(node)).clone()
+    }
+}
+
+/// `project_node_revision`, taking the node's frame winner from `winner`.
+pub fn project_node_revision_sharing(
+    node: &ReadOnlyNode,
+    property_types: Option<&HashMap<String, u8>>,
+    key: &str,
+    winner: &FrameWinner,
+) -> Result<Option<Value>, String> {
     if let Some((_, revision)) = projected_velocity(node, key)? {
         return Ok(Some(Value::from(revision)));
     }
@@ -1489,7 +1512,7 @@ pub fn project_node_revision(
         )?)));
     }
     if key == "CFrame" || key == "Position" {
-        let winner = projected_frame_winner(node)?;
+        let winner = winner.get(node)?;
         if (key == "CFrame" && winner == Some("ReplicationPV")) || key == "Position" {
             if let Some(winner) = winner {
                 let revision = projected_revision(node, winner)?;
