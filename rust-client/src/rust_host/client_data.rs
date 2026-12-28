@@ -19,6 +19,9 @@ pub trait BadgeAwardReader: Send + Sync + 'static {
     /// An authenticated GET the real client makes for the local player
     /// (apis.roblox.com subscription reads). `path` is already validated.
     fn session_get(&self, _path: &str) -> Result<Value, ()> { Err(()) }
+    /// An authenticated voice.roblox.com GET the real client makes for the local player
+    /// (its voice settings). `path` is already validated.
+    fn voice_get(&self, _path: &str) -> Result<Value, ()> { Err(()) }
 }
 
 #[derive(Default)]

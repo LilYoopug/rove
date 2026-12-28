@@ -56,6 +56,8 @@ pub(crate) enum Request {
     BadgeAwards(u64, i64, Vec<i64>),
     PlayerPolicy(u64, i64),
     SessionGet(u64, String),
+    /// A voice.roblox.com read for the local player (`voice_chat`).
+    VoiceGet(u64, String),
     Friends(i64),
     FriendIds(i64),
     Thumbnail(i64, String),
@@ -80,6 +82,7 @@ impl Request {
             Request::BadgeAwards(..) => "host:badge-awards",
             Request::PlayerPolicy(..) => "host:player-policy",
             Request::SessionGet(..) => "host:session-get",
+            Request::VoiceGet(..) => "host:voice-get",
             Request::Friends(_) | Request::FriendIds(_) => "host:friends",
         }
     }
@@ -233,7 +236,7 @@ impl Https {
         let user_agent = || crate::client_version::current_app_user_agent();
         let result = match request {
             Request::GamePass(..) | Request::ItemOwnership(..) => return Err(FetchFailure::Other("unexpanded lookup".into())),
-            Request::Outfit(..) | Request::Avatar(..) | Request::FriendIds(_) | Request::Friends(_) | Request::Users(_) | Request::GroupRoles(_) | Request::GroupInfo(_) | Request::BadgeInfo(_) | Request::BadgeAwards(..) | Request::PlayerPolicy(..) | Request::SessionGet(..) | Request::Thumbnail(..) =>
+            Request::Outfit(..) | Request::Avatar(..) | Request::FriendIds(_) | Request::Friends(_) | Request::Users(_) | Request::GroupRoles(_) | Request::GroupInfo(_) | Request::BadgeInfo(_) | Request::BadgeAwards(..) | Request::PlayerPolicy(..) | Request::SessionGet(..) | Request::VoiceGet(..) | Request::Thumbnail(..) =>
                 return Err(FetchFailure::Other("unexpanded lookup".into())),
             Request::Get(url) => self.0.get(url).set("User-Agent", &user_agent()).set("Accept", "application/json").call(),
             Request::PostJson(url, body) => self
@@ -607,7 +610,7 @@ fn begin(lua: &Lua, start: Start, can_wait: bool, revision: LookupRevision) -> m
         let friends = if matches!(request, Request::Friends(_) | Request::FriendIds(_)) {
             lua.app_data_ref::<SessionFriends>().map(|s| s.clone())
         } else { None };
-        let reader = if matches!(request, Request::BadgeAwards(..) | Request::PlayerPolicy(..) | Request::SessionGet(..)) {
+        let reader = if matches!(request, Request::BadgeAwards(..) | Request::PlayerPolicy(..) | Request::SessionGet(..) | Request::VoiceGet(..)) {
             super::client_data::award_reader(lua)
         } else { None };
         std::thread::Builder::new()
@@ -624,6 +627,11 @@ fn begin(lua: &Lua, start: Start, can_wait: bool, revision: LookupRevision) -> m
                         Some((current, reader)) if current == *generation => reader.session_get(path)
                             .map_err(|_| "Roblox did not answer".to_string()),
                         _ => Err("Roblox did not answer".into()),
+                    },
+                    Request::VoiceGet(generation, path) => match reader {
+                        Some((current, reader)) if current == *generation => reader.voice_get(path)
+                            .map_err(|_| "HttpError: voice settings unavailable".to_string()),
+                        _ => Err("HttpError: voice settings unavailable".into()),
                     },
                     Request::PlayerPolicy(generation, user) => match reader {
                         Some((current, reader)) if current == *generation => reader.player_policy(*user)
@@ -1819,6 +1827,7 @@ const METHODS: &[(&str, &str, Starter)] = &[
     ("MarketplaceService", "GetProductInfo", |l,c,_,a| super::services::product_info::start(l,c,"GetProductInfo",a)),
     ("MarketplaceService", "GetProductInfoAsync", |l,c,_,a| super::services::product_info::start(l,c,"GetProductInfoAsync",a)),
     ("PolicyService", "GetPolicyInfoForPlayerAsync", super::services::policy_start),
+    ("VoiceChatService", "IsVoiceEnabledForUserIdAsync", super::voice_chat::is_voice_enabled_start),
     ("UserService", "GetUserInfosByUserIdsAsync", user_infos),
     ("Players", "GetFriendsAsync", super::services::friend_pages),
     ("Player", "IsFriendsWithAsync", super::services::friend_check),

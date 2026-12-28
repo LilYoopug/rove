@@ -35,6 +35,8 @@ const ALLOWED_HOSTS: &[&str] = &[
     "groups.roblox.com",
     "catalog.roblox.com",
     "economy.roblox.com",
+    // VoiceChatService's settings reads (`rust_host::voice_chat`).
+    "voice.roblox.com",
 ];
 
 #[derive(Clone, PartialEq, Eq)]
@@ -560,6 +562,11 @@ pub(crate) fn scripted_web_session(
     struct Scripted(Mutex<Vec<(u16, Option<String>, String)>>, Log);
     impl HttpTransport for Scripted {
         fn send(&self, host: &str, method: &str, path: &str, headers: &[(String, String)], body: Option<&[u8]>) -> Result<WireResponse, SessionError> {
+            // The voice settings reads every joined client sends (`rust_host::voice_chat`)
+            // go out on their own thread at no fixed moment; they take no scripted reply.
+            if host == "voice.roblox.com" {
+                return Err(SessionError::new("no scripted voice reply"));
+            }
             self.1.lock().unwrap().push((host.into(), method.into(), path.into(), headers.to_vec(), body.map(<[u8]>::to_vec)));
             let mut replies = self.0.lock().unwrap();
             if replies.is_empty() {
@@ -2118,6 +2125,14 @@ pub(crate) mod tests {
         assert!(requests[2].3.iter().all(|(k, _)| k != "X-CSRF-TOKEN"));
         assert_eq!(requests.len(), 4);
         assert!(requests[3].3.iter().all(|(k, _)| k != "X-CSRF-TOKEN"));
+    }
+    #[test]
+    fn voice_settings_paths_pass_as_the_client_writes_them() {
+        // The client's overlay read starts with two slashes (seen on a real 0.751 client).
+        for path in ["/v1/settings", "//v1/settings/verify/show-age-verification-overlay/13058?placeId=1818"] {
+            assert!(valid_path(path), "{path}");
+        }
+        assert!(ALLOWED_HOSTS.contains(&"voice.roblox.com"));
     }
     #[test]
     fn blocks_unlisted_hosts_paths_and_methods() {

@@ -288,6 +288,18 @@ impl AnimationAssetBackend {
         reply.data.filter(serde_json::Value::is_object).ok_or(())
     }
 
+    /// A voice.roblox.com GET with the session's account: the voice settings reads the
+    /// 0.751 client makes as it joins (see `rust_host::voice_chat`). Only those paths.
+    #[cfg(feature = "rust-host")]
+    pub(crate) fn voice_get(&self, path: &str) -> Result<serde_json::Value, ()> {
+        if !crate::rust_host::voice_chat::allowed_path(path) { return Err(()); }
+        let reply = self.account.as_ref().ok_or(())?
+            .send_request("voice.roblox.com", path, "GET", None, false, &[])
+            .map_err(|_| ())?;
+        if reply.challenge_present || reply.http_status != 200 { return Err(()); }
+        reply.data.filter(serde_json::Value::is_object).ok_or(())
+    }
+
     pub fn local(content_root: Option<PathBuf>) -> Self {
         Self::new(content_root, None)
     }
