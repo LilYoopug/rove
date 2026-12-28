@@ -104,6 +104,7 @@ pub(crate) mod player_lifecycle;
 pub(crate) mod program_context;
 pub mod remotes;
 pub mod render_steps;
+pub mod oth;
 pub mod scheduler;
 pub mod script_threads;
 pub mod sequences;
@@ -211,6 +212,10 @@ pub fn install_bindings(lua: &mlua::Lua, ctx: &world::WorldRef) -> mlua::Result<
     script_bytes::install(lua, ctx)?;
     derived_reads::install(ctx);
     script_threads::install(lua)?;
+    // `oth` reads the hook-thread origin registry the scheduler/script/debug
+    // oracles consult; it only needs its app-data table created before any hook
+    // runs, so install order relative to the scheduler does not matter.
+    oth::install(lua)?;
     utf8_ext::install(lua)?;
     // Roblox's deprecated global spellings, still present there: Game,
     // Workspace, Wait, Delay, Spawn, ypcall, elapsedTime and ElapsedTime.
@@ -355,6 +360,8 @@ mod env_fidelity_tests;
 mod errors_tests;
 #[cfg(test)]
 mod executor_members_tests;
+#[cfg(test)]
+mod executor_demand_tests;
 #[cfg(test)]
 mod host_helper_closures_tests;
 #[cfg(test)]

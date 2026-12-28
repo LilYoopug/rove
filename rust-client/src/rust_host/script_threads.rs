@@ -211,14 +211,6 @@ pub(crate) fn running_script_ids(lua: &Lua) -> mlua::Result<HashSet<String>> {
     Ok(seen)
 }
 
-fn current_thread(lua: &Lua) -> mlua::Result<Thread> {
-    unsafe {
-        lua.exec_raw::<Thread>((), |state| {
-            mlua::ffi::lua_pushthread(state);
-        })
-    }
-}
-
 pub fn install(lua: &Lua) -> mlua::Result<()> {
     let globals = lua.globals();
     let weak_table = || -> mlua::Result<Table> {
@@ -256,12 +248,15 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     super::closures::add_coroutine_hook(lua, super::closures::CoroutineHook::Resume, mark_started)?;
 
     let from_thread = lua.create_function(|lua, thread: Thread| {
+        // Asking about an `oth` hook thread reports the original caller's script.
+        let thread = super::oth::origin_of(lua, &thread).unwrap_or(thread);
         Ok(script_for_thread(lua, &thread).unwrap_or(Value::Nil))
     })?;
     super::closures::mark_executor_closure(lua, &from_thread)?;
     globals.set("getscriptfromthread", from_thread)?;
     let calling = lua.create_function(|lua, ()| {
-        let thread = current_thread(lua)?;
+        // Inside an `oth` hook body, report the original thread's script.
+        let thread = super::oth::effective_thread(lua);
         Ok(script_for_thread(lua, &thread).unwrap_or(Value::Nil))
     })?;
     super::closures::mark_executor_closure(lua, &calling)?;

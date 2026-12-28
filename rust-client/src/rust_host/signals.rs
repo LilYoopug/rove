@@ -99,6 +99,12 @@ struct ClosedEntry {
 
 pub struct SignalHub {
     signals: RawHashMap<SignalKey, Vec<ConnectionRecord>, foldhash::fast::RandomState>,
+    /// Per-signal `hooksignal` interposers (one slot per key; re-hooking
+    /// replaces). A hook stands in for each listed connection's dispatch when
+    /// the signal fires; `restoresignal` drops it. Independent of whether the
+    /// signal currently has any connection, so a hook set before any
+    /// `Connect` still intercepts connections added later.
+    signal_hooks: RawHashMap<SignalKey, Function, foldhash::fast::RandomState>,
     /// Share signal names with the primary index. The common single-signal
     /// instance needs no secondary allocation or scan at destruction.
     keyed_instances: RawHashMap<ClosedKey, InstanceSignals, foldhash::fast::RandomState>,
@@ -121,6 +127,7 @@ impl Default for SignalHub {
     fn default() -> Self {
         Self {
             signals: RawHashMap::with_hasher(Default::default()),
+            signal_hooks: RawHashMap::with_hasher(Default::default()),
             keyed_instances: RawHashMap::with_hasher(Default::default()),
             keys_by_name: RawHashMap::with_hasher(RandomState::new()),
             closed_instances: RawHashMap::with_hasher(RandomState::new()),
@@ -155,6 +162,20 @@ struct ConnectionRecord {
 
 enum Delivery {
     Callback(Function, Option<Thread>, Rc<Cell<bool>>, bool),
+    /// A connection whose dispatch a `hooksignal` hook stands in for. Carries
+    /// the hook, the 1-based `getconnections` index of the connection, the
+    /// connection id, the original callback (`PreservedInfo.Function`), and the
+    /// connection's creator/gate/parallel context, so the hook is scheduled
+    /// exactly as the original would have been.
+    HookedCallback {
+        hook: Function,
+        index: u64,
+        conn_id: u64,
+        original: Option<Function>,
+        creator: Option<Thread>,
+        gate: Rc<Cell<bool>>,
+        parallel: bool,
+    },
     Waiter(Thread),
 }
 
@@ -279,6 +300,22 @@ impl SignalHub {
             self.unindex(key);
             self.maybe_shrink_signals();
         }
+    }
+
+    /// Install (or replace) the `hooksignal` interposer for a signal.
+    fn set_hook(&mut self, key: SignalKey, hook: Function) {
+        self.signal_hooks.insert(key, hook);
+    }
+
+    /// Remove and return a signal's `hooksignal` interposer, if any.
+    fn take_hook(&mut self, key: SignalKeyRef<'_>) -> Option<Function> {
+        self.signal_hooks.remove(&key)
+    }
+
+    /// The `hooksignal` interposer for a signal, if one is installed. O(1) on
+    /// the common path (no hook ever set) via the emptiness check at callers.
+    fn hook_for(&self, key: &SignalKeyRef<'_>) -> Option<Function> {
+        self.signal_hooks.get(key).cloned()
     }
 
     fn retain_records(&mut self, mut keep: impl FnMut(&mut Vec<ConnectionRecord>) -> bool) {
@@ -1255,6 +1292,17 @@ fn detach_instance(lua: &Lua, ctx: &WorldRef, id: &str, close: bool) -> Result<u
         }
         let mut dropped = Vec::new();
         let instance = ClosedKeyRef(world_id, id);
+        // A destroyed instance's signals never fire again, so drop every
+        // `hooksignal` interposer on this instance. `keyed_instances` only names
+        // signals that have a connection/waiter record (`records_mut` registers
+        // the name), so a hook set before any Connect -- or one that outlived a
+        // full disconnect (which unindexes the name while the hook stays) -- is
+        // not covered by the `visit` below. Sweep `signal_hooks` directly so no
+        // hook leaks across the destroy (and no stale hook could interpose on a
+        // reused instance id).
+        if !state.signal_hooks.is_empty() {
+            state.signal_hooks.retain(|key, _| !(key.0 == world_id && &*key.1 == id));
+        }
         if let Some(entry) = state.keyed_instances.remove(&instance) {
             entry.visit(|name| {
                 if let Some(records) = state.signals.remove(&SignalKeyRef(world_id, id, name)) {
@@ -1454,6 +1502,36 @@ impl Listeners<'_> {
     }
 }
 
+/// Build the `(PreservedInfo, ...fireArgs)` tuple a `hooksignal` hook runs
+/// with. `PreservedInfo` is `{ Connection = <same userdata getconnections
+/// returns>, Index = <1-based getconnections index>, Function = <the original
+/// callback> }`; the hook suppresses the original by not calling `Function`
+/// (equivalently `Connection.Function`) and proxies it by calling it.
+fn preserved_hook_args(
+    lua: &Lua,
+    hub: &SignalHubRef,
+    key: &SignalKey,
+    index: u64,
+    conn_id: u64,
+    original: Option<Function>,
+    args: &MultiValue,
+) -> Result<MultiValue> {
+    let connection = lua.create_userdata(ConnectionHandle {
+        key: key.clone(),
+        id: conn_id,
+        hub: Rc::downgrade(hub),
+        foreign: None,
+        gate: None,
+    })?;
+    let preserved = lua.create_table()?;
+    preserved.raw_set("Connection", connection)?;
+    preserved.raw_set("Index", index)?;
+    preserved.raw_set("Function", original.map(Value::Function).unwrap_or(Value::Nil))?;
+    let mut hook_args = args.clone();
+    hook_args.push_front(Value::Table(preserved));
+    Ok(hook_args)
+}
+
 /// Fire a synthetic local event, preserving the full Luau argument tuple.
 /// Callbacks are queued on the local scheduler; waiters resume with that tuple.
 pub fn fire(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, args: MultiValue) -> Result<()> {
@@ -1462,11 +1540,23 @@ pub fn fire(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, args: MultiValue) ->
     let mut deliveries = Vec::new();
     {
         let mut state = hub.borrow_mut();
+        // `hooksignal` interposer for this signal, if any (empty-map check
+        // keeps the common no-hook path free of a lookup).
+        let hook = if state.signal_hooks.is_empty() { None } else { state.hook_for(&key_ref) };
         let remove_key = if let Some(records) = state.signals.get_mut(&key_ref) {
             records.retain(|record| record.is_live(lua));
             // Roblox (checked) runs an event's handlers newest connection
             // first, :Wait() callers in that same order among them.
+            // `gc_index` counts the connections `getconnections` lists, in the
+            // same newest-first order, so a hook's `PreservedInfo.Index` lines
+            // up with `getconnections(signal)[Index]`.
+            let mut gc_index: u64 = 0;
             for record in records.iter_mut().rev() {
+                let in_connections =
+                    record.connected && record.waiter.is_none() && !record.engine_internal();
+                if in_connections {
+                    gc_index += 1;
+                }
                 if !record.connected || !record.enabled || record.native {
                     continue;
                 }
@@ -1476,7 +1566,23 @@ pub fn fire(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, args: MultiValue) ->
                 }
                 if let Some(callback) = record.callback.clone() {
                     let gate = record.delivery_gate();
-                    deliveries.push(Delivery::Callback(callback, record.creator_thread.clone(), gate, record.parallel));
+                    match (in_connections, hook.as_ref()) {
+                        (true, Some(hook)) => deliveries.push(Delivery::HookedCallback {
+                            hook: hook.clone(),
+                            index: gc_index,
+                            conn_id: record.id,
+                            original: Some(callback),
+                            creator: record.creator_thread.clone(),
+                            gate,
+                            parallel: record.parallel,
+                        }),
+                        _ => deliveries.push(Delivery::Callback(
+                            callback,
+                            record.creator_thread.clone(),
+                            gate,
+                            record.parallel,
+                        )),
+                    }
                 } else if let Some(thread) = record.waiter.take() {
                     record.connected = false;
                     deliveries.push(Delivery::Waiter(thread));
@@ -1526,6 +1632,28 @@ pub fn fire(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, args: MultiValue) ->
                     gate,
                     depth,
                 )?;
+                if parallel {
+                    scheduler::start_parallel(lua, &thread)?;
+                } else if immediate {
+                    super::immediate_signals::push(lua, thread);
+                }
+            }
+            Delivery::HookedCallback { hook, index, conn_id, original, creator, gate, parallel } => {
+                if depth > scheduler::MAX_REENTRY_DEPTH {
+                    if !warned {
+                        warned = true;
+                        let warn: Option<mlua::Function> = lua.globals().get("warn").ok();
+                        if let Some(warn) = warn {
+                            let _ = warn.call::<()>(format!(
+                                "Maximum event re-entrancy depth exceeded for {key}"
+                            ));
+                        }
+                    }
+                    continue;
+                }
+                let signal_key = make_signal_key(ctx, id, key);
+                let hook_args = preserved_hook_args(lua, &hub, &signal_key, index, conn_id, original, &args)?;
+                let thread = scheduler::enqueue_gated(lua, hook, hook_args, creator.as_ref(), gate, depth)?;
                 if parallel {
                     scheduler::start_parallel(lua, &thread)?;
                 } else if immediate {
@@ -1620,17 +1748,29 @@ fn deliver_firesignal(lua: &Lua, hub: &SignalHubRef, kref: SignalKeyRef<'_>, arg
     {
         let mut state = hub.borrow_mut();
         state.prune_ref(lua, kref);
-        let ids = state
+        let hook = if state.signal_hooks.is_empty() { None } else { state.hook_for(&kref) };
+        // Each deliverable connection with its `getconnections` index (the
+        // same newest-first order; 0 for connections getconnections omits, such
+        // as engine-internal listeners and waiters, which are never hooked).
+        let mut gc_index: u64 = 0;
+        let plan = state
             .signals
             .get(&kref)
             .into_iter()
             .flatten()
             .rev()
-            .filter(|record| record.connected && record.enabled && !record.native)
-            .map(|record| record.id)
+            .filter_map(|record| {
+                let in_connections =
+                    record.connected && record.waiter.is_none() && !record.engine_internal();
+                if in_connections {
+                    gc_index += 1;
+                }
+                (record.connected && record.enabled && !record.native)
+                    .then_some((record.id, if in_connections { gc_index } else { 0 }))
+            })
             .collect::<Vec<_>>();
         let remove_key = if let Some(records) = state.signals.get_mut(&kref) {
-            for id in ids {
+            for (id, index) in plan {
                 let Some(record) = records.iter_mut().find(|record| record.id == id) else {
                     continue;
                 };
@@ -1642,7 +1782,23 @@ fn deliver_firesignal(lua: &Lua, hub: &SignalHubRef, kref: SignalKeyRef<'_>, arg
                 }
                 if let Some(callback) = record.callback.clone() {
                     let gate = record.delivery_gate();
-                    deliveries.push(Delivery::Callback(callback, record.creator_thread.clone(), gate, record.parallel));
+                    match (index, hook.as_ref()) {
+                        (index, Some(hook)) if index != 0 => deliveries.push(Delivery::HookedCallback {
+                            hook: hook.clone(),
+                            index,
+                            conn_id: record.id,
+                            original: Some(callback),
+                            creator: record.creator_thread.clone(),
+                            gate,
+                            parallel: record.parallel,
+                        }),
+                        _ => deliveries.push(Delivery::Callback(
+                            callback,
+                            record.creator_thread.clone(),
+                            gate,
+                            record.parallel,
+                        )),
+                    }
                 } else if let Some(thread) = record.waiter.take() {
                     record.connected = false;
                     deliveries.push(Delivery::Waiter(thread));
@@ -1662,6 +1818,14 @@ fn deliver_firesignal(lua: &Lua, hub: &SignalHubRef, kref: SignalKeyRef<'_>, arg
         match delivery {
             Delivery::Callback(callback, creator_thread, gate, parallel) => {
                 let thread = scheduler::enqueue_gated(lua, callback, args.clone(), creator_thread.as_ref(), gate, scheduler::current_depth(lua) + 1)?;
+                if parallel {
+                    scheduler::start_parallel(lua, &thread)?;
+                }
+            }
+            Delivery::HookedCallback { hook, index, conn_id, original, creator, gate, parallel } => {
+                let signal_key: SignalKey = (kref.0, Arc::from(kref.1), Arc::from(kref.2));
+                let hook_args = preserved_hook_args(lua, hub, &signal_key, index, conn_id, original, &args)?;
+                let thread = scheduler::enqueue_gated(lua, hook, hook_args, creator.as_ref(), gate, scheduler::current_depth(lua) + 1)?;
                 if parallel {
                     scheduler::start_parallel(lua, &thread)?;
                 }
@@ -2351,6 +2515,61 @@ fn disconnect_foreign(lua: &Lua, foreign: &ForeignConnection) -> Result<()> {
     Ok(())
 }
 
+/// Validate the signal argument of `hooksignal`/`restoresignal`. A value that
+/// is not an `RBXScriptSignal` userdata raises the standard named-argument
+/// error; a genuine signal from another VM keeps `signal_from_value`'s own
+/// "different Luau world" message.
+fn signal_arg(lua: &Lua, value: &Value, fname: &str) -> Result<(SignalHandle, SignalHubRef)> {
+    let is_signal = matches!(value, Value::UserData(ud) if ud.borrow::<SignalHandle>().is_ok());
+    if !is_signal {
+        return Err(mlua::Error::RuntimeError(format!(
+            "invalid argument #1 to '{fname}' (RBXScriptSignal expected, got {})",
+            world::luau_typeof(lua, value)
+        )));
+    }
+    signal_from_value(lua, value.clone())
+}
+
+/// `hooksignal(signal, hook)`: run `hook(PreservedInfo, ...)` in place of each
+/// of the signal's connections when it fires. Re-hooking replaces. Returns nil.
+fn hooksignal(lua: &Lua, mut args: MultiValue) -> Result<()> {
+    let Some(signal_value) = args.pop_front() else {
+        return Err(mlua::Error::RuntimeError(
+            "missing argument #1 to 'hooksignal' (RBXScriptSignal expected)".into(),
+        ));
+    };
+    let (handle, hub) = signal_arg(lua, &signal_value, "hooksignal")?;
+    let hook = match args.pop_front() {
+        Some(Value::Function(hook)) => hook,
+        None => {
+            return Err(mlua::Error::RuntimeError(
+                "missing argument #2 to 'hooksignal' (function expected)".into(),
+            ))
+        }
+        Some(other) => {
+            return Err(mlua::Error::RuntimeError(format!(
+                "invalid argument #2 to 'hooksignal' (function expected, got {})",
+                world::luau_typeof(lua, &other)
+            )))
+        }
+    };
+    hub.borrow_mut().set_hook(handle.key, hook);
+    Ok(())
+}
+
+/// `restoresignal(signal)`: undo a `hooksignal`. A signal that was never hooked
+/// is a no-op (the lenient default, unlike `restorefunction`). Returns nil.
+fn restoresignal(lua: &Lua, mut args: MultiValue) -> Result<()> {
+    let Some(signal_value) = args.pop_front() else {
+        return Err(mlua::Error::RuntimeError(
+            "missing argument #1 to 'restoresignal' (RBXScriptSignal expected)".into(),
+        ));
+    };
+    let (handle, hub) = signal_arg(lua, &signal_value, "restoresignal")?;
+    hub.borrow_mut().take_hook(key_ref(&handle.key));
+    Ok(())
+}
+
 /// Install the isolated hub. It only stores callbacks and delivers host-fired
 /// events; it does not create Roblox globals, methods, or remote bindings.
 pub fn install(lua: &Lua, _ctx: &WorldRef) -> Result<()> {
@@ -2374,12 +2593,20 @@ pub fn install(lua: &Lua, _ctx: &WorldRef) -> Result<()> {
         "getconnections",
         normalize_executor_lua_errors(lua, connections)?,
     )?;
+    let hook = lua.create_function(|lua, args: MultiValue| hooksignal(lua, args))?;
+    globals.set("hooksignal", normalize_executor_lua_errors(lua, hook)?)?;
+    let restore = lua.create_function(|lua, args: MultiValue| restoresignal(lua, args))?;
+    globals.set("restoresignal", normalize_executor_lua_errors(lua, restore)?)?;
     Ok(())
 }
 
 #[cfg(test)]
 #[path = "signals_listeners_tests.rs"]
 mod listeners_tests;
+
+#[cfg(test)]
+#[path = "signals_hooksignal_tests.rs"]
+mod hooksignal_tests;
 
 #[cfg(test)]
 pub(crate) fn borrowed_key_hashes_match(world_id: usize, id: &str, name: &str) -> bool {

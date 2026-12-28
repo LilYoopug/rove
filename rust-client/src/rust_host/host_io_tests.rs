@@ -1158,3 +1158,90 @@ fn request_options_index_sees_request_directly_above_it() {
         assert!(entry.ends_with("=true,true"), "{seen}");
     }
 }
+
+/// A buffer sent over a WebSocket goes as a binary frame unless the caller
+/// asks for text (sUNC v2.2.2's binary/text check), and a request Body may
+/// be a buffer (it is sent as its bytes).
+#[test]
+fn websocket_sends_a_buffer_as_binary_and_request_takes_a_buffer_body() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("ws://{}/echo", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        stream.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut socket = tungstenite::accept(stream).unwrap();
+        let first = socket.read().unwrap();
+        assert!(first.is_binary(), "{first:?}");
+        assert_eq!(first.into_data().as_ref(), b"\xff\0b");
+        let second = socket.read().unwrap();
+        assert!(second.is_text(), "{second:?}");
+        socket.send(tungstenite::Message::Text("done".into())).unwrap();
+        assert!(socket.read().unwrap().is_close());
+    });
+    let (lua, _world, scheduler) = fixture();
+    let function = lua
+        .load(
+            r#"
+        local socket = WebSocket.connect(...)
+        local messages = {}
+        socket.OnMessage:Connect(function(data) table.insert(messages, data) end)
+        socket:Send(buffer.fromstring("\255\0b"))
+        socket:Send(buffer.fromstring("text"), false)
+        assert(not pcall(socket.Send, socket, {}))
+        while #messages < 1 do task.wait(0.002) end
+        socket:Close()
+        return messages[1]
+    "#,
+        )
+        .into_function()
+        .unwrap();
+    let task = scheduler::enqueue_with_policy(
+        &lua,
+        function,
+        MultiValue::from_vec(vec![mlua::Value::String(lua.create_string(url).unwrap())]),
+        scheduler::TaskPolicy::default(),
+    )
+    .unwrap();
+    let result = drive(&lua, &scheduler, &task);
+    assert_eq!(result[0].as_string().unwrap().to_str().unwrap(), "done");
+    server.join().unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/post", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut input = Vec::new();
+        while !input.ends_with(b"\r\n\r\n") {
+            let mut byte = [0];
+            stream.read_exact(&mut byte).unwrap();
+            input.push(byte[0]);
+            assert!(input.len() < 16_384);
+        }
+        let head = String::from_utf8_lossy(&input).to_lowercase();
+        assert!(head.contains("content-length: 3"), "{head}");
+        let mut body = [0u8; 3];
+        stream.read_exact(&mut body).unwrap();
+        assert_eq!(&body, b"a\0z");
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            .unwrap();
+    });
+    let function = lua
+        .load("local url=...; local r=request({Url=url, Method='POST', Body=buffer.fromstring('a\\0z')}); return r.StatusCode, r.Body")
+        .into_function()
+        .unwrap();
+    let task = scheduler::enqueue_with_policy(
+        &lua,
+        function,
+        MultiValue::from_vec(vec![mlua::Value::String(lua.create_string(url).unwrap())]),
+        scheduler::TaskPolicy::default(),
+    )
+    .unwrap();
+    let result = drive(&lua, &scheduler, &task);
+    assert_eq!(result[0].as_i64(), Some(200));
+    assert_eq!(result[1].as_string().unwrap().to_str().unwrap(), "ok");
+    host::close(&lua);
+    server.join().unwrap();
+}

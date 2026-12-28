@@ -16,6 +16,9 @@ unsafe extern "C" {
     fn rove_vm_wrap_builtin_checked(state: *mut mlua::ffi::lua_State, index: i32, check: i32, name: *const std::ffi::c_char);
     fn rove_vm_coroutines_wrap(state: *mut mlua::ffi::lua_State);
     fn rove_vm_set_thread_ended(hook: Option<unsafe extern "C" fn(*mut mlua::ffi::lua_State, std::ffi::c_int)>);
+    fn rove_vm_trampoline_hidden(state: *mut mlua::ffi::lua_State);
+    fn rove_vm_trampoline_frame(state: *mut mlua::ffi::lua_State);
+    fn rove_vm_make_trampoline_entry(state: *mut mlua::ffi::lua_State);
 }
 
 /// Have the VM glue report every coroutine that ends out of the scheduler's
@@ -119,4 +122,42 @@ pub(super) fn register_then_yield(lua: &Lua, register: Function, name: &str) -> 
 
 pub(super) fn make_task_wait(lua: &Lua, marker: mlua::Value) -> mlua::Result<Function> {
     unsafe { lua.exec_raw::<Function>((marker,), |state| rove_vm_make_task_wait(state)) }
+}
+
+/// `trampoline_call`: wrap `target` in the hidden forwarding closure so the
+/// forged frame chain can call it with the target's own frame hidden.
+pub(super) fn trampoline_hidden(lua: &Lua, target: Function) -> mlua::Result<Function> {
+    unsafe { lua.exec_raw::<Function>((target,), |state| rove_vm_trampoline_hidden(state)) }
+}
+
+/// `trampoline_call`: build one forged frame that forwards all its varargs to
+/// `forward_to` while reporting the forged source/name/line/arity to the debug
+/// library.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn trampoline_frame(
+    lua: &Lua,
+    forward_to: Function,
+    source: Option<String>,
+    debugname: Option<String>,
+    linedefined: i32,
+    currentline: i32,
+    numparams: i32,
+    is_vararg: bool,
+) -> mlua::Result<Function> {
+    unsafe {
+        lua.exec_raw::<Function>(
+            (forward_to, source, debugname, linedefined, currentline, numparams, is_vararg),
+            |state| rove_vm_trampoline_frame(state),
+        )
+    }
+}
+
+/// `trampoline_call`: wrap the Rust `prepare` closure in the yieldable C entry
+/// closure that runs the forged chain inline on the caller's thread. The entry
+/// becomes `trampoline_call`'s script-visible function, so a yielding target can
+/// suspend the caller the way any yield does (the chain cannot yield across a
+/// plain mlua Rust closure, which is why the entry must be a native closure with
+/// a continuation).
+pub(super) fn make_trampoline_entry(lua: &Lua, prepare: Function) -> mlua::Result<Function> {
+    unsafe { lua.exec_raw::<Function>((prepare,), |state| rove_vm_make_trampoline_entry(state)) }
 }

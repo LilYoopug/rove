@@ -342,6 +342,37 @@ fn workspace_dir_from_env() -> Option<PathBuf> {
     Path::new(&dir).canonicalize().ok()
 }
 
+/// The data argument of an encoding/compression global: a buffer, or a
+/// string (numbers coerce, as luaL_checkstring does). True for a buffer.
+/// `args` is the whole call: an explicit nil is "got nil", as
+/// luaL_checkstring words it, and only a missing argument is "missing".
+fn codec_input(lua: &Lua, args: &MultiValue, name: &str) -> mlua::Result<(Vec<u8>, bool)> {
+    let Some(input) = args.front().cloned() else {
+        return Err(err(format!("missing argument #1 to '{name}' (string expected)")));
+    };
+    match input {
+        Value::Buffer(buffer) => Ok((buffer.to_vec(), true)),
+        Value::String(text) => Ok((text.as_bytes().to_vec(), false)),
+        Value::Integer(_) | Value::Number(_) => match lua.coerce_string(input)? {
+            Some(text) => Ok((text.as_bytes().to_vec(), false)),
+            None => Err(err(format!("invalid argument #1 to '{name}' (string expected, got number)"))),
+        },
+        other => Err(err(format!(
+            "invalid argument #1 to '{name}' (string expected, got {})",
+            other.type_name()
+        ))),
+    }
+}
+
+/// A codec result in the type its input came in.
+fn codec_output(lua: &Lua, bytes: Vec<u8>, buffer: bool) -> mlua::Result<Value> {
+    Ok(if buffer {
+        Value::Buffer(lua.create_buffer(bytes)?)
+    } else {
+        Value::String(lua.create_string(bytes)?)
+    })
+}
+
 fn err(message: impl Into<String>) -> mlua::Error {
     mlua::Error::RuntimeError(message.into())
 }
@@ -4138,6 +4169,8 @@ pub fn install(lua: &Lua, world: &WorldRef) -> mlua::Result<()> {
 
     // Reuse the crate's established bounded codec implementation; each call
     // copies its result out of the codec's owned allocation before returning.
+    // Each codec takes a string or a buffer and answers in the type it was
+    // given (sUNC v3, docs issue #256: Delta already does this).
     for (name, op) in [
         ("base64encode", 0u32),
         ("base64decode", 1u32),
@@ -4145,8 +4178,9 @@ pub fn install(lua: &Lua, world: &WorldRef) -> mlua::Result<()> {
     ] {
         set_executor_global(
             name,
-            lua.create_function(move |lua, input: mlua::LuaString| {
-                lua.create_string(codec(op, input.as_bytes().as_ref(), 0)?)
+            lua.create_function(move |lua, args: MultiValue| {
+                let (bytes, buffer) = codec_input(lua, &args, name)?;
+                codec_output(lua, codec(op, &bytes, 0)?, buffer)
             })?,
         )?;
     }
@@ -4154,31 +4188,36 @@ pub fn install(lua: &Lua, world: &WorldRef) -> mlua::Result<()> {
     // library's default is used.
     set_executor_global(
         "zstdcompress",
-        lua.create_function(|lua, (input, level): (mlua::LuaString, Option<f64>)| {
+        lua.create_function(|lua, args: MultiValue| {
+            let (bytes, buffer) = codec_input(lua, &args, "zstdcompress")?;
+            let level: Option<f64> = lua.unpack(args.get(1).cloned().unwrap_or(Value::Nil))?;
             let level = match level {
                 None => 0,
                 Some(level) if level.is_finite() && (-7.0..=22.0).contains(&level) => level as i32,
                 Some(_) => return Err(err("zstdcompress level must be from -7 to 22")),
             };
-            lua.create_string(codec(2, input.as_bytes().as_ref(), level)?)
+            codec_output(lua, codec(2, &bytes, level)?, buffer)
         })?,
     )?;
     set_executor_global(
         "lz4compress",
-        lua.create_function(|lua, input: mlua::LuaString| {
-            lua.create_string(lz4_compress(input.as_bytes().as_ref())?)
+        lua.create_function(|lua, args: MultiValue| {
+            let (bytes, buffer) = codec_input(lua, &args, "lz4compress")?;
+            codec_output(lua, lz4_compress(&bytes)?, buffer)
         })?,
     )?;
     set_executor_global(
         "lz4decompress",
-        lua.create_function(|lua, (input, expected): (mlua::LuaString, Option<usize>)| {
-            let output = lz4_decompress(input.as_bytes().as_ref())?;
+        lua.create_function(|lua, args: MultiValue| {
+            let (bytes, buffer) = codec_input(lua, &args, "lz4decompress")?;
+            let expected: Option<usize> = lua.unpack(args.get(1).cloned().unwrap_or(Value::Nil))?;
+            let output = lz4_decompress(&bytes)?;
             if let Some(expected) = expected {
                 if expected > 256 * 1024 || expected != output.len() {
                     return Err(err("malformed LZ4 data or incorrect decompressed size"));
                 }
             }
-            lua.create_string(output)
+            codec_output(lua, output, buffer)
         })?,
     )?;
     let encode: Function = globals.get("base64encode")?;

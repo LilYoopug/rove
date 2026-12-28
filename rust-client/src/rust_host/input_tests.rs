@@ -1472,3 +1472,60 @@ fn a_wheel_step_fires_pointer_action_after_input_changed() -> mlua::Result<()> {
     assert_eq!(seen, ["changed 1", "pointer 1 0 false", "changed -3", "pointer -3 0 true", "changed 0"]);
     Ok(())
 }
+
+/// Anti-AFK scripts press keys through VirtualUser on a client whose
+/// VirtualInputManager was never made (a lazy service). The real client's
+/// VirtualUser needs none; Rove's SetKeyDown/SetKeyUp failed with
+/// "VirtualInputManager service required" and TypeKey did nothing.
+/// The key argument is read as the real 0.751 VirtualUser reads it
+/// (sub_103F1CB2C; checked on the real client 28 Dec): "0x77", "w" and
+/// "119" are W, a KeyCode name ("Space") is "Unsupported key Space", and
+/// "W" is 87, which no KeyCode has. TypeKey is SetKeyDown then SetKeyUp.
+#[test]
+fn virtual_user_keys_need_no_virtual_input_manager() -> mlua::Result<()> {
+    let snapshot = json!({"version":1,"sequence":0,"input_capabilities":{"KeyboardEnabled":true,"MouseEnabled":true},
+        "services":{"UserInputService":"uis","VirtualUser":"vu"},"nodes":[
+        {"id":"game","class_name":"DataModel","name":"game","parent":null,"properties":{},"server_owned":true},
+            {"id":"uis","class_name":"UserInputService","name":"UserInputService","parent":"game","properties":{},"server_owned":true},
+            {"id":"vu","class_name":"VirtualUser","name":"VirtualUser","parent":"game","properties":{},"server_owned":true}
+    ]});
+    let ctx: WorldRef = Rc::new(RefCell::new(World::from_snapshot(&snapshot, None).unwrap()));
+    let lua = Lua::new();
+    let sched = install(&lua, &ctx)?;
+    lua.globals().set("uis", world::instance(&lua, &ctx, "uis")?)?;
+    lua.globals().set("vu", world::instance(&lua, &ctx, "vu")?)?;
+    lua.load(r#"
+        seen = {}
+        uis.InputBegan:Connect(function(i) table.insert(seen, "down " .. i.KeyCode.Name) end)
+        uis.InputEnded:Connect(function(i) table.insert(seen, "up " .. i.KeyCode.Name) end)
+        vu:CaptureController()
+        vu:SetKeyDown("w")
+        vu:SetKeyUp("w")
+        vu:SetKeyDown("0x20")
+        vu:SetKeyUp("0x20")
+        vu:TypeKey("119")
+        vu:SetKeyDown(119)
+        vu:SetKeyUp(119)
+        vu:SetKeyDown("W")
+        vu:SetKeyUp("W")
+    "#).exec()?;
+    for _ in 0..3 {
+        let step = scheduler::step(&lua, &sched, Instant::now(), Duration::from_millis(50));
+        assert!(step.errors.is_empty(), "{:?}", step.errors);
+    }
+    lua.load(r#"
+        assert(table.concat(seen, ",") == "down W,up W,down Space,up Space,down W,up W,down W,up W", table.concat(seen, ","))
+        -- Still no VirtualInputManager in the DataModel.
+        assert(game == nil or game:FindFirstChildOfClass("VirtualInputManager") == nil)
+        local function fails(key, want)
+            local ok, e = pcall(vu.SetKeyDown, vu, key)
+            assert(not ok and tostring(e):find(want, 1, true), tostring(e))
+        end
+        fails("Unknown", "Unsupported key Unknown")
+        fails("Space", "Unsupported key Space")
+        fails("", "Unsupported key ")
+        fails(nil, "Argument 1 missing or nil")
+    "#).exec()?;
+    assert!(!ctx.borrow().services.contains_key("VirtualInputManager"));
+    Ok(())
+}
