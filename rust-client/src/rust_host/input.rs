@@ -3449,40 +3449,45 @@ fn virtual_user_method(
             virtual_action(lua, ctx, &payload)?;
         }
         "TypeKey" | "SetKeyDown" | "SetKeyUp" => {
-            if args.len() != 1 {
-                return Err(mlua::Error::RuntimeError(format!(
-                    "{method} expects one key name"
-                )));
-            }
-            let Value::String(key) = &args[0] else {
-                return Err(mlua::Error::RuntimeError(
-                    "key must be a string KeyCode name".into(),
-                ));
+            // The argument is a string (a number coerces, as the real
+            // reflection cast does); nil or nothing is the cast's error.
+            let key = match args.first() {
+                None | Some(Value::Nil) => {
+                    return Err(mlua::Error::RuntimeError("Argument 1 missing or nil".into()));
+                }
+                Some(v @ (Value::Integer(_) | Value::Number(_))) => {
+                    lua.coerce_string(v.clone())?.map(|s| s.to_string_lossy()).unwrap_or_default()
+                }
+                Some(Value::String(key)) => key.to_string_lossy(),
+                Some(_) => {
+                    return Err(mlua::Error::RuntimeError("Unable to cast value to std::string".into()));
+                }
             };
-            let key = key.to_str()?.to_string();
-            if key.is_empty() || key == "Unknown" {
-                return Err(mlua::Error::RuntimeError(format!(
-                    "unknown key code {key:?}"
-                )));
-            }
+            let code = virtual_user_key_code(&key)?;
             // VirtualUser is its own input source: it needs no
             // VirtualInputManager (a lazy service the client makes only on
             // GetService, so making one here would show in the DataModel).
-            if method == "TypeKey" {
-                // TypeKey inserts literal text at the focused TextBox.
-                let mut a = MultiValue::new();
-                a.push_back(Value::String(lua.create_string(&key)?));
-                virtual_input_event(lua, ctx, a, "SendTextInputCharacterEvent", false)?;
+            // TypeKey is SetKeyDown then SetKeyUp (sub_103F1D0EC), not text.
+            let presses: &[bool] = match method {
+                "SetKeyDown" => &[true],
+                "SetKeyUp" => &[false],
+                _ => &[true, false],
+            };
+            // A code no KeyCode has (an upper-case letter is its ASCII
+            // value, 65-90) makes an input no game binding matches.
+            let Some(item) = super::enums::enum_item_by_value(lua, "KeyCode", code)? else {
+                return Ok(MultiValue::new());
+            };
+            if code == 0 {
                 return Ok(MultiValue::new());
             }
-            let down = method == "SetKeyDown";
-            let mut a = MultiValue::new();
-            a.push_back(Value::Boolean(down));
-            a.push_back(Value::UserData(super::enums::enum_item(
-                lua, "KeyCode", &key,
-            )?));
-            a.push_back(Value::Boolean(false));
-            virtual_input_event(lua, ctx, a, "SendKeyEvent", false)?;
+            for &down in presses {
+                let mut a = MultiValue::new();
+                a.push_back(Value::Boolean(down));
+                a.push_back(Value::UserData(item.clone()));
+                a.push_back(Value::Boolean(false));
+                virtual_input_event(lua, ctx, a, "SendKeyEvent", false)?;
+            }
         }
         "StartRecording" => {
             let manager = ctx
@@ -3806,6 +3811,44 @@ player_mode_method!(get_touch_camera_modes, 2, 2);
 player_mode_method!(register_touch_mode, 3, 0);
 player_mode_method!(clear_touch_modes, 3, 1);
 player_mode_method!(get_touch_modes, 3, 2);
+
+/// The real VirtualUser's key argument (0.751 sub_103F1CB2C): "0x.."
+/// is read by strtol (base 0), one character is its byte, three
+/// characters are read by strtol (so "119" is W and "abc" is 0), and
+/// anything else fails with "Unsupported key <key>".
+fn virtual_user_key_code(key: &str) -> mlua::Result<i32> {
+    fn strtol(text: &str) -> i32 {
+        let t = text.trim_start();
+        let (neg, t) = match t.as_bytes().first() {
+            Some(b'-') => (true, &t[1..]),
+            Some(b'+') => (false, &t[1..]),
+            _ => (false, t),
+        };
+        let (radix, digits) = if let Some(rest) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+            if rest.as_bytes().first().is_some_and(u8::is_ascii_hexdigit) { (16, rest) } else { (8, &t[..1]) }
+        } else if t.starts_with('0') {
+            (8, t)
+        } else {
+            (10, t)
+        };
+        let mut value: i64 = 0;
+        for c in digits.chars() {
+            let Some(d) = c.to_digit(radix) else { break };
+            value = value.saturating_mul(radix as i64).saturating_add(d as i64);
+        }
+        let value = if neg { -value } else { value };
+        value as i32
+    }
+    let bytes = key.as_bytes();
+    if bytes.starts_with(b"0x") {
+        return Ok(strtol(key));
+    }
+    match bytes.len() {
+        1 => Ok(bytes[0] as i8 as i32),
+        3 => Ok(strtol(key)),
+        _ => Err(mlua::Error::RuntimeError(format!("Unsupported key {key}"))),
+    }
+}
 
 fn virtual_method(
     lua: &Lua,
