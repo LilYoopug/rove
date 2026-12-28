@@ -8,12 +8,29 @@
 //! the forged `options`. The forged frames are REAL Luau frames built by
 //! `vm_closures::trampoline_frame` (the proven `hookfunction` forwarding
 //! layout), which is the only way native `debug.info` — preserved from the real
-//! debug table — agrees. `target` runs on a fresh thread carrying the forged
-//! security context, so identity/script just work and the caller's own context
-//! is never mutated.
+//! debug table — agrees.
+//!
+//! `target` runs INLINE on the caller's own running thread: the forged frames
+//! are pushed on top of the caller's real stack, so `coroutine.running()` and
+//! thread identity inside `target` are the caller's, a yielding target (task.
+//! wait, coroutine.yield, a yielding remote) suspends the caller the way any
+//! yield does, and `debug.getinfo` / `debug.traceback` climb from the forged
+//! frames straight into the caller's real frames. A guard forges the caller's
+//! identity/owner/script for the duration and restores it on every outcome
+//! (return, Lua error, or a yield that later completes), so the caller's own
+//! context is never left forged.
+//!
+//! The script-visible `trampoline_call` is a native closure with a continuation
+//! ([`vm_closures::make_trampoline_entry`]); the inline chain cannot yield
+//! across a plain mlua Rust closure, so this Rust code is the `prepare` step it
+//! calls (validate, build the chain, forge the context, hand back a `restore`
+//! closure) while the native entry runs the chain under a yieldable protected
+//! call and shapes the `(ok, ...)` result.
 
+use crate::rust_host::scheduler;
 use crate::rust_host::world::luau_typeof;
-use mlua::{Function, Lua, MultiValue, Table, Value};
+use mlua::{Function, Lua, MultiValue, Table, Thread, Value};
+use std::{cell::RefCell, rc::Rc};
 
 fn err(message: impl Into<String>) -> mlua::Error {
     mlua::Error::RuntimeError(message.into())
@@ -92,6 +109,17 @@ fn function_field(lua: &Lua, table: &Table, key: &str) -> mlua::Result<Option<Fu
     }
 }
 
+fn thread_field(lua: &Lua, table: &Table, key: &str) -> mlua::Result<Option<Thread>> {
+    match field(table, key)? {
+        None => Ok(None),
+        Some(Value::Thread(t)) => Ok(Some(t)),
+        Some(other) => Err(err(format!(
+            "invalid field '{key}' (thread expected, got {})",
+            luau_typeof(lua, &other)
+        ))),
+    }
+}
+
 /// Resolve frame `i`: a provided `func` (or the target for frame 1) gives the
 /// base source/name/line/arity; explicit entry fields override it
 /// (most-specific wins); `env` defaults to the options env, then the base
@@ -131,7 +159,13 @@ fn resolve_frame(
     Ok(Frame { source, name, linedefined: base_linedefined, currentline, numparams, is_vararg, env })
 }
 
-fn trampoline_call(lua: &Lua, mut args: MultiValue) -> mlua::Result<MultiValue> {
+/// The non-yielding `prepare` step the native `trampoline_call` entry calls on
+/// the caller's thread: validate the arguments, build the forged frame chain,
+/// forge the caller thread's security context, and return `(restore, chain)`.
+/// The native entry then runs `chain` under a yieldable protected call and runs
+/// `restore` on every outcome. Returning the two values in that order puts
+/// `restore` where the native `trampoline_finish` expects it (below the chain).
+fn prepare(lua: &Lua, mut args: MultiValue) -> mlua::Result<(Function, Function)> {
     let target = match args.pop_front() {
         Some(Value::Function(f)) => f,
         None => return Err(err("missing argument #1 to 'trampoline_call' (function expected)")),
@@ -164,7 +198,7 @@ fn trampoline_call(lua: &Lua, mut args: MultiValue) -> mlua::Result<MultiValue> 
     };
 
     // Options.
-    let (opt_identity, opt_script, opt_env) = match &options {
+    let (opt_identity, opt_script, opt_env, opt_thread) = match &options {
         Some(opts) => {
             let identity = number_field(lua, opts, "identity")?.map(i64::from);
             let script = field(opts, "script")?.filter(|v| !v.is_nil());
@@ -179,9 +213,10 @@ fn trampoline_call(lua: &Lua, mut args: MultiValue) -> mlua::Result<MultiValue> 
                 }
             }
             let env = table_field(lua, opts, "env")?;
-            (identity, script, env)
+            let thread = thread_field(lua, opts, "thread")?;
+            (identity, script, env, thread)
         }
-        None => (None, None, None),
+        None => (None, None, None, None),
     };
 
     let n = callstack.raw_len();
@@ -221,68 +256,80 @@ fn trampoline_call(lua: &Lua, mut args: MultiValue) -> mlua::Result<MultiValue> 
         forward
     };
 
-    // Run on a fresh thread carrying the forged security context, so identity /
-    // script / caller oracles read the forged values without touching the
-    // caller's own context. The forged chain runs under Luau's own `pcall` so a
-    // thrown error VALUE (a table, userdata, a string with no position prefix,
-    // ...) survives as a Lua value in the `(false, value)` result -- matching
-    // pcall's shape and Rove's own pcall -- instead of being flattened to a
-    // string. The returned tuple is already `(ok, ...results|error)`.
-    let guarded = pcall_guard(lua, runner_entry)?;
-    let runner = lua.create_thread(guarded)?;
-    crate::rust_host::scheduler::forge_runner_context(lua, &runner, opt_identity, opt_script)?;
-
-    match runner.resume::<MultiValue>(()) {
-        Ok(results) => {
-            if runner.status() == mlua::thread::ThreadStatus::Resumable {
-                // The target yielded (task.wait, a blocking WaitForChild, a
-                // yielding RemoteFunction:InvokeServer, coroutine.yield, ...)
-                // rather than finishing: `resume` cannot tell a yield from a
-                // return, so `results` is the yielded tuple, not the body's
-                // result. A trampoline_call cannot yield across its Rust
-                // boundary, so report the failure instead of falsely returning
-                // ok=true with the yielded values and leaving the runner
-                // suspended. Dropping `runner` lets the thread and its forged
-                // context (a weak-keyed entry) be collected.
-                let mut out = MultiValue::new();
-                out.push_back(Value::Boolean(false));
-                out.push_back(Value::String(
-                    lua.create_string("attempt to yield across trampoline_call")?,
-                ));
-                Ok(out)
-            } else {
-                // Finished: the inner pcall already produced the pcall-shaped
-                // `(ok, ...results|error)` tuple, with any error value intact.
-                Ok(results)
-            }
+    // Derive the forged security context. The base is `options.thread`'s context
+    // when given (Synapse/sUNC: the forged call runs as that thread for the
+    // identity/caller/script oracles, while execution stays inline on the real
+    // caller), otherwise the caller's own context, so an un-forged trampoline
+    // reproduces the caller's context. `options.identity` overrides the identity
+    // and `options.script` overrides the script (and its `script:<id>` owner).
+    //
+    // Both bases resolve `oth` hook threads the way the oracles do: inside a
+    // hook body the caller's reported context is the original thread's, so an
+    // un-forged trampoline there keeps reporting it; an `options.thread` that
+    // is a hook thread reports its original's (as getscriptfromthread does).
+    let caller = lua.current_thread();
+    let (base_identity, base_owner, base_script) = match &opt_thread {
+        Some(thread) => {
+            let thread = crate::rust_host::oth::origin_of(lua, thread).unwrap_or_else(|| thread.clone());
+            scheduler::context_of_thread(lua, &thread)
         }
-        // A failure outside the inner pcall (e.g. building the guard frame) is
-        // rare; keep the pcall shape rather than raising.
+        None => scheduler::context_of_thread(lua, &crate::rust_host::oth::effective_thread(lua)),
+    };
+    let identity = opt_identity.unwrap_or(base_identity);
+    let (owner, script): (String, Option<Value>) = match opt_script {
+        Some(script) => {
+            let owner = crate::rust_host::world::instance_id(&script)
+                .map(|id| format!("script:{id}"))
+                .unwrap_or_default();
+            (owner, Some(script))
+        }
+        None => (base_owner.to_string(), base_script),
+    };
+
+    // Forge the caller thread's context and hand the native entry a `restore`
+    // closure that reverts it. The entry runs the chain under a yieldable
+    // protected call, so a thrown error VALUE (a table, userdata, a bare string)
+    // survives as a Lua value in `(false, value)` -- matching pcall's shape --
+    // and a yielding target suspends the caller rather than failing.
+    //
+    // Everything fallible is done BEFORE the forge (the restore closure is
+    // built and marked first), so an error here can never leave the caller's
+    // context forged with no guard to undo it. `restore` runs on the caller's
+    // thread (the native entry calls it from its own frame) and holds no
+    // handle to that thread, so a caller abandoned mid-yield stays collectable.
+    let slot: Rc<RefCell<Option<(scheduler::SavedContext, bool)>>> = Rc::new(RefCell::new(None));
+    let restore_slot = Rc::clone(&slot);
+    let restore = lua.create_function(move |lua, ()| {
+        let Some((saved, oth_marked)) = restore_slot.borrow_mut().take() else {
+            return Ok(());
+        };
+        let restored = scheduler::restore_caller_context(lua, saved);
+        if oth_marked {
+            crate::rust_host::oth::end_forge(lua, &lua.current_thread())?;
+        }
+        restored
+    })?;
+    super::mark_executor_closure(lua, &restore)?;
+
+    // Inside an `oth` hook body the oracles redirect to the original thread;
+    // mark the hook thread so they report the forged context while it lasts.
+    let oth_marked = crate::rust_host::oth::begin_forge(lua, &caller)?;
+    match scheduler::forge_caller_context(lua, identity, &owner, script) {
+        Ok(saved) => *slot.borrow_mut() = Some((saved, oth_marked)),
         Err(error) => {
-            let mut out = MultiValue::new();
-            out.push_back(Value::Boolean(false));
-            out.push_back(Value::String(lua.create_string(error.to_string())?));
-            Ok(out)
+            if oth_marked {
+                crate::rust_host::oth::end_forge(lua, &caller)?;
+            }
+            return Err(error);
         }
     }
-}
 
-/// Wrap `chain` so the runner thread runs it under Luau's own `pcall`: a thrown
-/// error value survives as a Lua value (pcall shape), and a completed call can
-/// be told from a yield by the runner thread's status afterwards. The genuine
-/// `pcall` is captured now, so a script that later reassigns the global cannot
-/// change how a trampoline_call's errors are reported.
-fn pcall_guard(lua: &Lua, chain: Function) -> mlua::Result<Function> {
-    let pcall: Function = lua.globals().get("pcall")?;
-    let builder: Function = lua
-        .load("return function(pcall, chain) return function(...) return pcall(chain, ...) end end")
-        .set_name("=[C]")
-        .eval()?;
-    builder.call((pcall, chain))
+    Ok((restore, runner_entry))
 }
 
 pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
-    let function = lua.create_function(|lua, args: MultiValue| trampoline_call(lua, args))?;
+    let prepare_fn = lua.create_function(|lua, args: MultiValue| prepare(lua, args))?;
+    let function = super::vm_closures::make_trampoline_entry(lua, prepare_fn)?;
     super::mark_executor_closure(lua, &function)?;
     super::set_cname(lua, &function, "trampoline_call")?;
     lua.globals().set("trampoline_call", function)?;

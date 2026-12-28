@@ -1846,44 +1846,140 @@ fn install_thread_context(
     Ok(())
 }
 
-/// Install a forged security context on `runner` for `trampoline_call`: the
-/// given identity (default: the caller's) and script with a matching
-/// `script:<id>` owner (default: inherit the caller's owner/script, so an
-/// un-forged trampoline reproduces the caller's context). The contexts table is
-/// weak-keyed, so this entry drops when the runner thread is collected.
-pub fn forge_runner_context(
+/// The effective security context of `thread`: the identity, owner tag and
+/// script it reports to the identity/caller/script oracles. Reads the task
+/// cache first (as the oracles do) then the contexts table, defaulting to the
+/// plain-thread identity 8 with no owner/script. Used by `trampoline_call` to
+/// derive a forged context from `options.thread`.
+pub(super) fn context_of_thread(lua: &Lua, thread: &Thread) -> (i64, Arc<str>, Option<Value>) {
+    let Some(scheduler) = lua.app_data_ref::<SchedulerRef>() else {
+        return (8, empty_owner(), None);
+    };
+    let state = scheduler.borrow();
+    let key = thread_key(thread);
+    let script_from_contexts = |owner: &str| -> Option<Value> {
+        if !owner.starts_with("script:") {
+            return None;
+        }
+        state
+            .contexts
+            .as_ref()
+            .and_then(|c| c.get::<Option<Table>>(thread.clone()).ok().flatten())
+            .and_then(|ctx| ctx.get::<Value>("script").ok())
+            .filter(|v| !v.is_nil())
+    };
+    if let Some(task) = state.tasks.get(&key).filter(|t| t.context_cached) {
+        let owner = Arc::clone(&task.owner);
+        let script = script_from_contexts(&owner);
+        return (task.identity, owner, script);
+    }
+    if let Some(ctx) = state
+        .contexts
+        .as_ref()
+        .and_then(|c| c.get::<Option<Table>>(thread.clone()).ok().flatten())
+    {
+        let identity = ctx.get::<i64>("identity").unwrap_or(8);
+        let owner = context_owner_arc(&ctx);
+        let script = script_from_contexts(&owner);
+        return (identity, owner, script);
+    }
+    (8, empty_owner(), None)
+}
+
+/// The caller thread's security context before `trampoline_call` forged it, so
+/// [`restore_caller_context`] can put it back on any outcome. It deliberately
+/// holds no handle to the caller thread: the guard that owns it lives on that
+/// thread's own stack across a yield, and a strong (registry) reference back to
+/// the thread would keep a coroutine abandoned mid-yield alive forever.
+pub(super) struct SavedContext {
+    /// `(identity, owner, context_cached)` of the caller's task entry, if it had
+    /// one — the oracles read the cache first when it is marked cached.
+    task_saved: Option<(i64, Arc<str>, bool)>,
+    /// The caller's prior `contexts` table entry (the shared context table, kept
+    /// by reference), or `None` if the caller had none.
+    prev_context: Option<Table>,
+}
+
+/// Install a forged security context on the CALLER's own running thread for the
+/// duration of a `trampoline_call`, returning what to restore afterwards. The
+/// forged identity/owner/script are written to both the task cache (which the
+/// oracles consult first for a cached game-script thread) and the weak-keyed
+/// contexts table; the caller's `parallel` state is preserved so forging the
+/// identity does not change Actor execution state. Pairs with
+/// [`restore_caller_context`], which the trampoline's guard runs on a normal
+/// return, a Lua error, or after a yield completes.
+pub(super) fn forge_caller_context(
     lua: &Lua,
-    runner: &Thread,
-    identity: Option<i64>,
+    identity: i64,
+    owner: &str,
     script: Option<Value>,
-) -> Result<()> {
+) -> Result<SavedContext> {
     let scheduler = lua
         .app_data_ref::<SchedulerRef>()
         .ok_or_else(|| mlua::Error::RuntimeError("scheduler is not installed".into()))?
         .clone();
     let caller = lua.current_thread();
-    let identity = identity.unwrap_or_else(|| thread_identity(lua));
-    let (owner, script) = match script {
-        Some(script) if !script.is_nil() => {
-            let owner = super::world::instance_id(&script)
-                .map(|id| format!("script:{id}"))
-                .unwrap_or_default();
-            (owner, Some(script))
+    let key = thread_key(&caller);
+    let contexts = scheduler.borrow_mut().ensure_contexts(lua)?;
+
+    let prev_context: Option<Table> = contexts.get(caller.clone())?;
+
+    let forged = lua.create_table_with_capacity(0, 4)?;
+    forged.set("identity", identity)?;
+    if !owner.is_empty() {
+        forged.set("owner", owner)?;
+    }
+    if let Some(script) = &script {
+        forged.set("script", script.clone())?;
+    }
+    if let Some(prev) = &prev_context {
+        let parallel = prev.raw_get::<Value>("parallel")?;
+        if !parallel.is_nil() {
+            forged.raw_set("parallel", parallel)?;
         }
-        _ => {
-            let ctx = current_context(lua, &caller);
-            let owner = ctx
-                .as_ref()
-                .and_then(|c| c.get::<Option<mlua::LuaString>>("owner").ok().flatten())
-                .and_then(|o| o.to_str().ok().map(|s| s.to_owned()))
-                .unwrap_or_default();
-            let script = ctx
-                .as_ref()
-                .and_then(|c| c.get::<Option<Value>>("script").ok().flatten());
-            (owner, script)
-        }
+    }
+    contexts.set(caller.clone(), forged)?;
+
+    let task_saved = {
+        let mut state = scheduler.borrow_mut();
+        state.tasks.get_mut(&key).map(|task| {
+            let saved = (task.identity, Arc::clone(&task.owner), task.context_cached);
+            task.identity = identity;
+            task.owner = arc_owner_from_str(owner);
+            task.context_cached = true;
+            saved
+        })
     };
-    install_thread_context(lua, &scheduler, runner, identity, &owner, script)
+
+    Ok(SavedContext { task_saved, prev_context })
+}
+
+/// Revert the caller thread's security context forged by
+/// [`forge_caller_context`]. Safe to call once per forge, on any outcome. Must
+/// run on the thread that was forged (the trampoline's guard runs it from the
+/// entry's own frame on that thread).
+pub(super) fn restore_caller_context(lua: &Lua, saved: SavedContext) -> Result<()> {
+    let Some(scheduler) = lua.app_data_ref::<SchedulerRef>().map(|value| value.clone()) else {
+        return Ok(());
+    };
+    let thread = lua.current_thread();
+    let key = thread_key(&thread);
+    if let Some((identity, owner, cached)) = saved.task_saved {
+        let mut state = scheduler.borrow_mut();
+        if let Some(task) = state.tasks.get_mut(&key) {
+            task.identity = identity;
+            task.owner = owner;
+            task.context_cached = cached;
+        }
+    }
+    let contexts = scheduler.borrow().contexts.clone();
+    if let Some(contexts) = contexts {
+        match saved.prev_context {
+            Some(prev) => contexts.set(thread, prev)?,
+            None => contexts.set(thread, Value::Nil)?,
+        }
+    }
+    Ok(())
 }
 
 /// Resume a suspended thread with the exact supplied tuple. No scheduler

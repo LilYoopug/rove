@@ -2394,6 +2394,77 @@ extern "C" void rove_vm_trampoline_frame(lua_State* L) {
     for (int i = 0; i < 7; ++i) lua_remove(L, base + 1);
 }
 
+namespace {
+// trampoline_call: build the pcall-shaped (ok, ...) tuple once the forged chain
+// has completed (normally, with an error, or after any number of yields),
+// having first restored the caller's forged identity/script context. On entry
+// the `restore` closure (a host closure that reverts the caller thread's
+// security context) is at index 1; on success the chain's results follow it,
+// on failure the error object is the top value. `restore` is run on every
+// outcome so a yield that is never resumed is the only way the forged context
+// can outlive the call, and even then only on the (suspended) caller thread,
+// which nothing of the guard roots: its weak context entry drops when it is
+// collected.
+int trampoline_finish(lua_State* L, int status) {
+    // Room for the restore call and the status boolean, even when the chain
+    // returned up to the C stack limit (results fill the frame to its top).
+    lua_rawcheckstack(L, 2);
+    lua_pushvalue(L, 1);  // restore
+    lua_call(L, 0, 0);    // restore(): a host closure, does not yield or error
+    if (status == LUA_OK) {
+        lua_pushboolean(L, 1);
+        lua_insert(L, 2);  // [restore, true, results...]
+        lua_remove(L, 1);  // drop restore, leaving (ok, ...)
+        return lua_gettop(L);
+    }
+    // The error object is the TOP value. A synchronous failure leaves it right
+    // above `restore` (index 2), but one raised after a yield is handed over by
+    // the resume error handler with the unwound chain's slots still below it,
+    // so index 2 is then a stale slot (the chain function), not the error.
+    // Return the top as (false, errobj), as Luau's own pcall continuation does.
+    lua_pushboolean(L, 0);
+    lua_insert(L, -2);  // [..., false, errobj]
+    return 2;
+}
+
+// Continuation after the forged chain yielded and later resumed: lua_pcall-
+// yieldable re-enters here with the chain's final status.
+int trampoline_cont(lua_State* L, int status) { return trampoline_finish(L, status); }
+
+// trampoline_call's script-visible entry. Runs the forged chain INLINE on the
+// caller's own running thread (so coroutine.running(), thread identity and the
+// real caller frames below the forged frames are all the caller's), under a
+// yieldable protected call so a yielding target (task.wait, coroutine.yield, a
+// yielding remote) suspends the caller the way any yield would and resumes with
+// the forged context still in place. Upvalue 1 is the Rust `prepare` closure,
+// which validates the arguments, builds the forged frame chain and installs the
+// forged context on this thread, returning (restore, chain).
+int trampoline_entry(lua_State* L) {
+    // The forged chain is Rove's own machinery: it costs the caller no extra
+    // C-call depth, and this dispatch frame is hidden from the debug level walk
+    // so debug.getinfo/traceback from inside the target sees the forged frames
+    // and then the caller's real frames, with nothing of Rove between them.
+    rove_mark_host_frame(L);
+    L->ci->flags |= ROVE_CALLINFO_STACKHIDDEN;
+    const int nargs = lua_gettop(L);        // target, callstack, options
+    lua_pushvalue(L, lua_upvalueindex(1));  // prepare
+    lua_insert(L, 1);                        // prepare, target, callstack, options
+    lua_call(L, nargs, 2);                   // -> restore, chain (bad args raise here)
+    // Stack: [restore(1), chain(2)]. Run the chain yieldably; trampoline_finish
+    // (inline on completion, or via trampoline_cont after a yield) restores the
+    // context and shapes the result.
+    return lua_pcallyieldable(L, 0, LUA_MULTRET, 0);
+}
+} // namespace
+
+// trampoline_call: wrap the Rust `prepare` closure (on top of the stack) in the
+// yieldable entry C closure, replacing it on the stack. The entry carries a
+// continuation so a yield across the inline chain propagates to the caller's
+// resumer and re-enters at trampoline_finish on resume.
+extern "C" void rove_vm_make_trampoline_entry(lua_State* L) {
+    lua_pushcclosurek(L, trampoline_entry, "trampoline_call", 1, trampoline_cont);
+}
+
 // Roblox's task scheduler resumes a thread (task.spawn, waits, event handlers)
 // on a fresh C-call budget: the resumed thread does not inherit the nesting of
 // the code that resumed it. Nested scheduler resumptions are capped separately
