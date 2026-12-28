@@ -666,12 +666,19 @@ fn a_twenty_thousand_part_view_fills_in_and_its_deltas_stay_cheap() {
     // A Brookhaven-sized view (19 500 parts in view, 26 Dec 2026): it fills in within the
     // byte budget, and a pull that only moves a few characters costs little per part.
     let (lua, world) = setup();
+    // In frames of 4 000 parts: the pose journal empties when a frame ends (one
+    // script writing 20 000 parts in one go is past its limit).
+    for chunk in 0..5 {
+        run(&lua, &format!(r#"
+            for i = {} + 1, {} + 4000 do
+                local p = Instance.new("Part"); p.Anchored = true; p.Size = Vector3.new(2, 2, 2)
+                p.Position = Vector3.new((i % 150) * 3, 0, math.floor(i / 150) * 3)
+                p.Parent = workspace
+            end
+        "#, chunk * 4000, chunk * 4000));
+        world.borrow_mut().effects.remove("mutations");
+    }
     run(&lua, r#"
-        for i = 1, 20000 do
-            local p = Instance.new("Part"); p.Anchored = true; p.Size = Vector3.new(2, 2, 2)
-            p.Position = Vector3.new((i % 150) * 3, 0, math.floor(i / 150) * 3)
-            p.Parent = workspace
-        end
         _G.walkers = {}
         for c = 1, 20 do
             local m = Instance.new("Model"); m.Name = "W" .. c
