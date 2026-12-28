@@ -309,6 +309,65 @@ fn probe_preserved_info_connection_full_shape_matches_getconnections() -> mlua::
     Ok(())
 }
 
+/// Destroying an instance must drop a `hooksignal` interposer on it even when
+/// the signal has no connection/waiter record -- a hook set before any Connect
+/// (the supported "intercept connections added later" case) never registers the
+/// signal's name in `keyed_instances`, so the destroy sweep must reach it or the
+/// hook (and its SignalKey) leak for good.
+#[test]
+fn destroy_drops_a_hook_set_before_any_connect() -> mlua::Result<()> {
+    let (lua, world, _sched) = fixture();
+    put_signal(&lua, &world, "sig");
+    lua.load(r#"hooksignal(sig, function() end)"#).exec()?;
+    let hub = app_hub(&lua)?;
+    let world_id = world_key(&world);
+    assert!(
+        hub.borrow()
+            .hook_for(&SignalKeyRef(world_id, "inst", "Event"))
+            .is_some(),
+        "hook installed before any Connect"
+    );
+    // Destroy the instance.
+    cleanup_instance(&lua, &world, "inst")?;
+    assert!(
+        hub.borrow().signal_hooks.is_empty(),
+        "destroy swept the hooksignal interposer (no leak across destroys)"
+    );
+    Ok(())
+}
+
+/// The same leak also appears after connect-then-full-disconnect: the full
+/// disconnect unindexes the signal's name from `keyed_instances` while the hook
+/// stays, so a later destroy finds no `keyed_instances` entry to visit. The
+/// sweep must still remove the hook.
+#[test]
+fn destroy_drops_a_hook_that_outlived_a_full_disconnect() -> mlua::Result<()> {
+    let (lua, world, _sched) = fixture();
+    put_signal(&lua, &world, "sig");
+    lua.load(
+        r#"
+        local c = sig:Connect(function() end)
+        hooksignal(sig, function() end)
+        c:Disconnect()   -- removes the last record; unindexes the name
+    "#,
+    )
+    .exec()?;
+    let hub = app_hub(&lua)?;
+    let world_id = world_key(&world);
+    assert!(
+        hub.borrow()
+            .hook_for(&SignalKeyRef(world_id, "inst", "Event"))
+            .is_some(),
+        "hook survives a full disconnect"
+    );
+    cleanup_instance(&lua, &world, "inst")?;
+    assert!(
+        hub.borrow().signal_hooks.is_empty(),
+        "destroy swept the hook even with no surviving connection record"
+    );
+    Ok(())
+}
+
 /// Disabling a connection through PreservedInfo.Connection.Enabled must take
 /// effect: a hook that proxies Connection.Function should still fire (the hook
 /// stands in for dispatch), but getconnections must report Enabled=false after.

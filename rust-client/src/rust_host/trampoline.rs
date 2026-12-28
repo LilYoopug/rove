@@ -223,24 +223,62 @@ fn trampoline_call(lua: &Lua, mut args: MultiValue) -> mlua::Result<MultiValue> 
 
     // Run on a fresh thread carrying the forged security context, so identity /
     // script / caller oracles read the forged values without touching the
-    // caller's own context.
-    let runner = lua.create_thread(runner_entry)?;
+    // caller's own context. The forged chain runs under Luau's own `pcall` so a
+    // thrown error VALUE (a table, userdata, a string with no position prefix,
+    // ...) survives as a Lua value in the `(false, value)` result -- matching
+    // pcall's shape and Rove's own pcall -- instead of being flattened to a
+    // string. The returned tuple is already `(ok, ...results|error)`.
+    let guarded = pcall_guard(lua, runner_entry)?;
+    let runner = lua.create_thread(guarded)?;
     crate::rust_host::scheduler::forge_runner_context(lua, &runner, opt_identity, opt_script)?;
 
-    let mut out = MultiValue::new();
     match runner.resume::<MultiValue>(()) {
         Ok(results) => {
-            out.push_back(Value::Boolean(true));
-            for value in results {
-                out.push_back(value);
+            if runner.status() == mlua::thread::ThreadStatus::Resumable {
+                // The target yielded (task.wait, a blocking WaitForChild, a
+                // yielding RemoteFunction:InvokeServer, coroutine.yield, ...)
+                // rather than finishing: `resume` cannot tell a yield from a
+                // return, so `results` is the yielded tuple, not the body's
+                // result. A trampoline_call cannot yield across its Rust
+                // boundary, so report the failure instead of falsely returning
+                // ok=true with the yielded values and leaving the runner
+                // suspended. Dropping `runner` lets the thread and its forged
+                // context (a weak-keyed entry) be collected.
+                let mut out = MultiValue::new();
+                out.push_back(Value::Boolean(false));
+                out.push_back(Value::String(
+                    lua.create_string("attempt to yield across trampoline_call")?,
+                ));
+                Ok(out)
+            } else {
+                // Finished: the inner pcall already produced the pcall-shaped
+                // `(ok, ...results|error)` tuple, with any error value intact.
+                Ok(results)
             }
         }
+        // A failure outside the inner pcall (e.g. building the guard frame) is
+        // rare; keep the pcall shape rather than raising.
         Err(error) => {
+            let mut out = MultiValue::new();
             out.push_back(Value::Boolean(false));
             out.push_back(Value::String(lua.create_string(error.to_string())?));
+            Ok(out)
         }
     }
-    Ok(out)
+}
+
+/// Wrap `chain` so the runner thread runs it under Luau's own `pcall`: a thrown
+/// error value survives as a Lua value (pcall shape), and a completed call can
+/// be told from a yield by the runner thread's status afterwards. The genuine
+/// `pcall` is captured now, so a script that later reassigns the global cannot
+/// change how a trampoline_call's errors are reported.
+fn pcall_guard(lua: &Lua, chain: Function) -> mlua::Result<Function> {
+    let pcall: Function = lua.globals().get("pcall")?;
+    let builder: Function = lua
+        .load("return function(pcall, chain) return function(...) return pcall(chain, ...) end end")
+        .set_name("=[C]")
+        .eval()?;
+    builder.call((pcall, chain))
 }
 
 pub(super) fn install(lua: &Lua) -> mlua::Result<()> {

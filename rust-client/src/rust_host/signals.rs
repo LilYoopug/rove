@@ -1292,16 +1292,21 @@ fn detach_instance(lua: &Lua, ctx: &WorldRef, id: &str, close: bool) -> Result<u
         }
         let mut dropped = Vec::new();
         let instance = ClosedKeyRef(world_id, id);
+        // A destroyed instance's signals never fire again, so drop every
+        // `hooksignal` interposer on this instance. `keyed_instances` only names
+        // signals that have a connection/waiter record (`records_mut` registers
+        // the name), so a hook set before any Connect -- or one that outlived a
+        // full disconnect (which unindexes the name while the hook stays) -- is
+        // not covered by the `visit` below. Sweep `signal_hooks` directly so no
+        // hook leaks across the destroy (and no stale hook could interpose on a
+        // reused instance id).
+        if !state.signal_hooks.is_empty() {
+            state.signal_hooks.retain(|key, _| !(key.0 == world_id && &*key.1 == id));
+        }
         if let Some(entry) = state.keyed_instances.remove(&instance) {
-            let has_hooks = !state.signal_hooks.is_empty();
             entry.visit(|name| {
                 if let Some(records) = state.signals.remove(&SignalKeyRef(world_id, id, name)) {
                     dropped.push(records);
-                }
-                // A destroyed instance's signal never fires, so drop any
-                // `hooksignal` interposer on it too (no leak across destroys).
-                if has_hooks {
-                    state.signal_hooks.remove(&SignalKeyRef(world_id, id, name));
                 }
                 state.remove_named(instance, name);
             });

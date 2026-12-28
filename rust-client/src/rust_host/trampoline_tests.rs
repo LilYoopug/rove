@@ -90,6 +90,53 @@ fn return_shape_is_ok_then_results_and_errors_come_second() -> mlua::Result<()> 
 }
 
 #[test]
+fn error_value_is_preserved_not_stringified() -> mlua::Result<()> {
+    let (lua, _sched) = fixture();
+    // A target that errors with a non-string value must come back as
+    // (false, <the original value>), matching pcall's shape, not a string.
+    lua.load(
+        r#"
+        local payload = { code = 1, marker = "authored" }
+        local function boom() error(payload) end
+        local ok, err = trampoline_call(boom, {{ source = "=S", currentLine = 1 }})
+        assert(ok == false, "ok=false on error")
+        assert(type(err) == "table", "error value kept as a table, got " .. typeof(err))
+        assert(rawequal(err, payload), "the original error table is returned, not a copy/string")
+        assert(err.code == 1 and err.marker == "authored", "table fields intact")
+
+        -- A userdata error value (e.g. an Instance) is likewise preserved.
+        local proxy = newproxy()
+        local function boom2() error(proxy) end
+        local ok2, err2 = trampoline_call(boom2, {{ source = "=S", currentLine = 1 }})
+        assert(ok2 == false and rawequal(err2, proxy), "userdata error value preserved")
+    "#,
+    )
+    .exec()
+}
+
+#[test]
+fn yielding_target_does_not_report_ok_with_the_yielded_tuple() -> mlua::Result<()> {
+    let (lua, _sched) = fixture();
+    // A target that yields never completes across the trampoline's Rust
+    // boundary. It must NOT return (true, <yielded values>); it reports the
+    // failure instead, and the runner thread is not left dangling with the
+    // forged context.
+    lua.load(
+        r#"
+        local function yielder()
+            coroutine.yield("partial")   -- never resumed by trampoline_call
+            return "never reached"
+        end
+        local ok, err = trampoline_call(yielder, {{ source = "=S", currentLine = 1 }})
+        assert(ok == false, "a yield across trampoline_call is a failure, got ok=" .. tostring(ok))
+        assert(err ~= "partial", "the yielded value is not passed off as a result")
+        assert(type(err) == "string" and err:find("yield"), "error explains the yield, got " .. tostring(err))
+    "#,
+    )
+    .exec()
+}
+
+#[test]
 fn empty_callstack_runs_target_with_its_real_frame() -> mlua::Result<()> {
     let (lua, _sched) = fixture();
     lua.load(
