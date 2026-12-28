@@ -1801,6 +1801,7 @@ impl View {
                 Op::Char(slot, ch) => {
                     chars.insert(*slot, ch.as_ref());
                 }
+                Op::Light(..) | Op::Effect(..) | Op::Gui(..) => {}
             }
         }
         let held = self.committed.parts.iter().filter(|(slot, _)| !coming.contains_key(*slot)).map(|(_, part)| part);
