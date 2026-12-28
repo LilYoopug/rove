@@ -797,7 +797,7 @@ impl Motion {
                         [x + dx.max(0.) + hx, feet, z + dz.max(0.) + hz],
                         scratch,
                     );
-                    scratch.iter().any(|&i| i != f.collider && world.collider(i).maximum[1] > f.height + 1e-7)
+                    scratch.iter().any(|&i| i != f.collider && world.collider(i).maximum()[1] > f.height + 1e-7)
                 });
                 if check_corners {
                     for (i, (ox, oz)) in floor_corners(dims.root_half).into_iter().enumerate() {
@@ -1419,7 +1419,7 @@ impl Motion {
                 c.position[1] += lift;
                 if c.normal[1] == 0. {
                     let shape = world.collider(id);
-                    c.point[1] = (c.point[1] + lift).clamp(shape.minimum[1], shape.maximum[1]);
+                    c.point[1] = (c.point[1] + lift).clamp(shape.minimum()[1], shape.maximum()[1]);
                 }
                 c.velocity[1] = speed;
             }
@@ -1905,7 +1905,7 @@ fn side_chord(
                     // Map the hit on the extended face back to the actual
                     // collider so contact forces use the correct lever arm.
                     let y = center[1] + dir[1] * t - radius * n[1];
-                    center[1] += y.clamp(shape.minimum[1], shape.maximum[1]) - y;
+                    center[1] += y.clamp(shape.minimum()[1], shape.maximum()[1]) - y;
                     limit = t;
                     best = Some((id, center, n));
                 }
@@ -1952,7 +1952,7 @@ fn sweep_body_sides(
         let y = initial_y + (end[1] - initial_y) * elapsed - bend * elapsed * (1. - elapsed);
         if hit.normal[1] == 0. {
             let shape = world.collider(id);
-            hit.point[1] = (hit.point[1] + (y - start[1])).clamp(shape.minimum[1], shape.maximum[1]);
+            hit.point[1] = (hit.point[1] + (y - start[1])).clamp(shape.minimum()[1], shape.maximum()[1]);
         }
         start[1] = y;
         hit.position[1] = y;
@@ -2306,7 +2306,8 @@ pub(crate) fn ladder_ahead(world: &CollisionWorld, p: Vec3, dims: &Dimensions, d
     if dir[0] != 0. && dir[2] != 0. {
         scratch.retain(|&id| {
             let c = world.collider(id);
-            let extent = std::array::from_fn(|i| (c.maximum[i] - c.minimum[i]) * 0.5);
+            let (cmin, cmax) = c.bounds();
+            let extent = std::array::from_fn(|i| (cmax[i] - cmin[i]) * 0.5);
             ladder_strip_overlaps(p, dir, c.center, extent)
         });
     }
@@ -2335,8 +2336,8 @@ pub(crate) fn ladder_ahead(world: &CollisionWorld, p: Vec3, dims: &Dimensions, d
             if let Some(edges) = cylinder_rung(p,dir,reach,c.center,c.rotation,c.half) {
                 edges.for_each(add);
             } else {
-                add(c.minimum[1]);
-                add(c.maximum[1]);
+                add(c.minimum()[1]);
+                add(c.maximum()[1]);
             }
         } else if matches!(c.kind, crate::collision_world::ShapeKind::Wedge | crate::collision_world::ShapeKind::CornerWedge) {
             if !c.wedge_scan(p,dir,reach,|y| insert_ladder_cut(&mut cuts,&mut n,y)) {
@@ -2347,8 +2348,8 @@ pub(crate) fn ladder_ahead(world: &CollisionWorld, p: Vec3, dims: &Dimensions, d
                 add(y);
             }
         } else {
-            add(c.minimum[1]);
-            add(c.maximum[1]);
+            add(c.minimum()[1]);
+            add(c.maximum()[1]);
         }
         if n == cuts.len() { break; }
     }
@@ -2705,7 +2706,7 @@ mod tests {
         let mut cmd = input([0.; 3]);
         cmd.mover_velocity = Some([0., 0., 1200.]);
         for clearance in [0., 1e-8] {
-            let x = rail.maximum[0] + body_radius(&r15()) + clearance;
+            let x = rail.maximum()[0] + body_radius(&r15()) + clearance;
             let mut m = Motion::new([x, 3., -6.], [0.; 3], true);
             m.step(&world, &r15(), &params(), &cmd, DT, &mut vec![]);
             assert!((m.position[0] - x).abs() < 1e-9 && m.velocity[0].abs() < 1e-9, "{m:?}");

@@ -724,7 +724,7 @@ impl MeshPiece {
                 frame.center[i]+(0..3).map(|j|frame.rotation[3*i+j]*frame.half_size[j]*p[j]).sum::<f64>()
             )).collect();
             let hull = crate::rust_host::geometry::FixedGeometry::from_hulls(vec![points]);
-            hull.walk_faces(parent.minimum,parent.maximum,1e-6,|face|
+            hull.walk_faces(parent.minimum(),parent.maximum(),1e-6,|face|
                 crate::rust_host::frame_phases::local_physics::walk_triangle(face,&mut emit)).then_some(())?;
         }
         Some(())

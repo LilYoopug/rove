@@ -1988,7 +1988,8 @@ impl RayWindow {
 }
 
 struct CachedPart {
-    id: Box<str>,
+    /// Shares the received store's id allocation when the node has one.
+    id: std::sync::Arc<str>,
     pos: [f64; 3],
     ext: [f64; 3],
     size: [f64; 3],
@@ -2045,8 +2046,12 @@ fn decode_part_class(code: u8) -> PartClass {
 
 impl CachedPart {
     fn prepared(id: &str, class: PartClass, prep: RayPrep) -> Self {
+        Self::prepared_shared(id.into(), class, prep)
+    }
+
+    fn prepared_shared(id: std::sync::Arc<str>, class: PartClass, prep: RayPrep) -> Self {
         let mut part = Self {
-            id: id.into(), pos: [0.; 3], ext: [0.; 3], size: [0.; 3],
+            id, pos: [0.; 3], ext: [0.; 3], size: [0.; 3],
             rot: None, shape: 0, strict_shape: -1, class: 0, flags: 0,
             geometry_ready: Default::default(),
         };
@@ -2322,7 +2327,8 @@ impl RayCache {
             }
             (Some((part_class, prep)), None) => {
                 let Ok(row) = u32::try_from(self.parts.len()) else { return };
-                let part = CachedPart::prepared(id, part_class, prep);
+                let shared = world.nodes.shared_id(id).unwrap_or_else(|| id.into());
+                let part = CachedPart::prepared_shared(shared, part_class, prep);
                 if let Some(window) = self.window.as_deref_mut() {
                     if window.can_patch(self.parts.len()) && window.includes(&part) {
                         window.rows.push(row);
@@ -2397,7 +2403,13 @@ impl RayCache {
                 for id in world.nodes.ids() {
                     cache.set(world, id);
                 }
-                cache.parts.shrink_to_fit();
+                // shrink_to_fit keeps the block when it would shrink by less
+                // than half (mimalloc); move the rows to an exact one.
+                if cache.parts.capacity() > cache.parts.len() + cache.parts.len() / 8 + 64 {
+                    let mut exact = Vec::with_capacity(cache.parts.len());
+                    exact.append(&mut cache.parts);
+                    cache.parts = exact;
+                }
                 let mut index = std::mem::take(&mut cache.index);
                 let (parts, hasher) = (&cache.parts, &cache.hasher);
                 index.shrink_to_fit(|&i| hasher.hash_one(&*parts[i as usize].id));
