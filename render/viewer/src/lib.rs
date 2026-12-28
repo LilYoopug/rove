@@ -288,6 +288,8 @@ pub struct SceneView {
     predicted_root: u32,
     /// Don't draw the local character (the camera is inside its head: first person).
     pub hide_local: bool,
+    /// The highest material detail level the device gets (`materials::backend_cap`).
+    pub material_cap: u8,
     /// Where the local root was drawn when the page set the external pose: the pose
     /// moves with the character from there, so a camera worked out from the last
     /// frame's root doesn't trail the character by a frame.
@@ -326,6 +328,7 @@ impl Default for SceneView {
             drawn: FastMap::default(),
             predicted_root: 0,
             hide_local: false,
+            material_cap: materials::detail::FULL,
             external_anchor: None,
         }
     }
@@ -852,6 +855,7 @@ impl SceneView {
         let texel = shadows::texel_studs(reach.max(1.0), quality.shadow_size().max(1));
         let cull = cull::Cull::new(view_proj, eye, self.camera.fov_y, self.viewport.1, quality.lod_pixels(), quality.low_poly_pixels(), shadows_on.then_some((light, texel)));
         let glow_pass = quality == Quality::High;
+        let material_detail = materials::quality_level(quality).min(self.material_cap);
         let SceneView { scene, interp, mesh_info, failed, lods, arrived, list, picks, buckets, blend, shadow_buckets, glow_buckets, keys, selected_part, drawn, .. } = self;
         list.clear();
         picks.clear();
@@ -1055,7 +1059,7 @@ impl SceneView {
             inv_view_proj: view_proj.inverse().to_cols_array_2d(),
             light_proj: light.to_cols_array_2d(),
             camera: v4(eye, seconds % 3600.0),
-            light_dir: v4(env.light_dir, 0.0),
+            light_dir: v4(env.light_dir, material_detail as f32),
             light_color: v4(env.light_color, if shadows_on { 1.0 } else { 0.0 }),
             ambient: v4(env.ambient, env.env_diffuse),
             outdoor: v4(env.outdoor, env.env_specular),
@@ -1302,8 +1306,10 @@ impl Viewer {
         for key in MeshKey::PRIMITIVES {
             renderer.upload_mesh(&gpu.device, key, &key.primitive().expect("a primitive"));
         }
+        let mut view = SceneView::new();
+        view.material_cap = materials::backend_cap(gpu.backend);
         Viewer {
-            view: SceneView::new(),
+            view,
             gpu,
             renderer,
             quality,
@@ -1822,6 +1828,27 @@ mod tests {
         assert!(Quality::Low.low_poly_pixels() > Quality::High.low_poly_pixels());
         // Brookhaven's 19 500 parts in view (26 Dec 2026) fit every tier but low's.
         assert!(Quality::Medium.part_budget() >= 20_000);
+    }
+
+    #[test]
+    fn material_detail_follows_quality_and_the_device_cap() {
+        let mut v = view_with(vec![part(1, 0.0, 0, 512), part(2, 4.0, 0, 1056)]);
+        v.camera.set_mode(CameraMode::Fly);
+        v.camera.eye = Vec3::new(0.0, 4.0, 12.0);
+        let level = |v: &mut SceneView, q| v.build(q, true).light_dir[3];
+        assert_eq!(level(&mut v, Quality::High), materials::detail::FULL as f32);
+        assert_eq!(level(&mut v, Quality::Medium), materials::detail::PATTERNS as f32);
+        assert_eq!(level(&mut v, Quality::Low), materials::detail::FLAT as f32);
+        // A WebGL2 device stops at patterns, whatever the quality.
+        v.material_cap = materials::backend_cap("webgl2");
+        assert_eq!(level(&mut v, Quality::High), materials::detail::PATTERNS as f32);
+        assert_eq!(level(&mut v, Quality::Low), materials::detail::FLAT as f32);
+        // The instances still carry each part's pattern for the shader.
+        let pats: Vec<u8> = v.list.instances.iter().map(|i| i.params[3]).collect();
+        assert!(pats.contains(&materials::pattern::WOOD) && pats.contains(&materials::pattern::DIAMOND), "{pats:?}");
+        // The light direction itself is untouched.
+        let u = v.build(Quality::High, true);
+        assert!((Vec3::new(u.light_dir[0], u.light_dir[1], u.light_dir[2]).length() - 1.0).abs() < 1e-3);
     }
 
     #[test]
