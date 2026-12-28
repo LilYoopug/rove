@@ -409,6 +409,8 @@ impl Viewer {
         set(&o, "quality", s.quality.as_str());
         set(&o, "msaa", s.msaa);
         set(&o, "shadow_map", s.shadow_map);
+        set(&o, "lights", s.lights);
+        set(&o, "lights_drawn", s.lights_drawn);
         set(&o, "width", s.width);
         set(&o, "height", s.height);
         set(&o, "terrain_blocks", s.terrain_blocks);

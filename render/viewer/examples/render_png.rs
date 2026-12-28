@@ -2,7 +2,7 @@
 //! Metal, DX12 or GL; lavapipe works: VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json).
 //!
 //! ```text
-//! cargo run --release --features native --example render_png -- <recording.jsonl | synthetic:showcase|sunset|city> <out.png>
+//! cargo run --release --features native --example render_png -- <recording.jsonl | synthetic:showcase|sunset|night|city> <out.png>
 //!     [--t SECONDS]           the moment to draw (default: the end of the recording)
 //!     [--size 1280x720]
 //!     [--quality high]        low | medium | high
@@ -39,6 +39,7 @@ fn main() {
         Some("showcase") => synth::showcase(),
         Some("sunset") => synth::sunset(),
         Some("valley") => synth::valley(),
+        Some("night") => synth::night(),
         Some(city) if city.starts_with("city") => synth::city(city.trim_start_matches("city").trim_start_matches('-').parse().unwrap_or(6000)),
         Some(other) => panic!("no synthetic scene {other:?}"),
         None => Recording::parse(&std::fs::read_to_string(&args[0]).unwrap_or_else(|e| panic!("{}: {e}", args[0]))).unwrap_or_else(|e| panic!("{}: {e}", args[0])),
@@ -117,7 +118,7 @@ fn main() {
     }
     let s = off.viewer.stats();
     println!(
-        "{{\"out\":{:?},\"t\":{:.1},\"size\":\"{w}x{h}\",\"backend\":{:?},\"adapter\":{:?},\"quality\":{:?},\"camera\":{:?},\"parts\":{},\"drawn\":{},\"meshes\":{},\"meshes_missing\":{},\"draw_calls\":{},\"triangles\":{},\"build_ms\":{:.2},\"culled\":{},\"lod_dropped\":{},\"low_poly\":{},\"shadow_casters\":{},\"uploaded\":{},\"setup_ms\":{setup_ms:.0},\"first_frame_ms\":{first_ms:.1}{bench}}}",
+        "{{\"out\":{:?},\"t\":{:.1},\"size\":\"{w}x{h}\",\"backend\":{:?},\"adapter\":{:?},\"quality\":{:?},\"camera\":{:?},\"parts\":{},\"drawn\":{},\"meshes\":{},\"meshes_missing\":{},\"draw_calls\":{},\"triangles\":{},\"build_ms\":{:.2},\"culled\":{},\"lod_dropped\":{},\"low_poly\":{},\"shadow_casters\":{},\"uploaded\":{},\"lights\":{},\"lights_drawn\":{},\"setup_ms\":{setup_ms:.0},\"first_frame_ms\":{first_ms:.1}{bench}}}",
         out.display().to_string(),
         t / 1000.0,
         s.backend,
@@ -135,6 +136,8 @@ fn main() {
         s.lod_dropped,
         s.low_poly,
         s.shadow_casters,
-        s.uploaded
+        s.uploaded,
+        s.lights,
+        s.lights_drawn
     );
 }

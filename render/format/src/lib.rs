@@ -63,6 +63,8 @@ pub mod caps {
     pub const CHAR_STATE: &str = "char_state";
     /// `Record::Terrain`, `TerrainBlock` and `TerrainDel` (smooth terrain, `terrain.rs`).
     pub const TERRAIN: &str = "terrain";
+    /// `Record::Light` / `Record::LightDel`: PointLights, SpotLights and SurfaceLights.
+    pub const LIGHTS: &str = "lights";
 }
 
 /// Record tags.
@@ -93,6 +95,60 @@ pub mod tag {
     pub const TERRAIN_BLOCK: u8 = 0x51;
     /// A block of terrain left the view (or is all air now).
     pub const TERRAIN_DEL: u8 = 0x52;
+    /// A light (cap `lights`).
+    pub const LIGHT: u8 = 0x60;
+    pub const LIGHT_DEL: u8 = 0x61;
+}
+
+/// `Light::flags` bits.
+pub mod light_flags {
+    /// `Light.Shadows` (the view doesn't cast light shadows yet; kept for when it does).
+    pub const SHADOWS: u8 = 1 << 0;
+}
+
+/// Which kind of `Light` instance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum LightKind {
+    PointLight = 0,
+    SpotLight = 1,
+    SurfaceLight = 2,
+}
+
+impl LightKind {
+    pub fn from_u8(value: u8) -> Option<Self> {
+        Some(match value {
+            0 => Self::PointLight,
+            1 => Self::SpotLight,
+            2 => Self::SurfaceLight,
+            _ => return None,
+        })
+    }
+}
+
+/// A PointLight, SpotLight or SurfaceLight that is on (`Enabled`, a part
+/// to sit in). Lights that are off are not sent (or are deleted).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Light {
+    pub kind: LightKind,
+    /// `light_flags` bits.
+    pub flags: u8,
+    /// The part (stream id) it lights from, 0 when that part isn't in the
+    /// stream (an invisible lamp part): then `pose` is in world space.
+    pub part: u32,
+    /// Relative to `part` (an Attachment's CFrame, or identity), or the
+    /// world pose when `part` is 0.
+    pub pose: Pose,
+    /// `Light.Color`, 0..255.
+    pub color: [u8; 3],
+    pub brightness: f32,
+    /// Studs.
+    pub range: f32,
+    /// SpotLight / SurfaceLight `Angle`, degrees (the whole cone).
+    pub angle: f32,
+    /// SpotLight / SurfaceLight `Face` (`Enum.NormalId`: Right 0, Top 1,
+    /// Back 2, Left 3, Bottom 4, Front 5).
+    pub face: u8,
 }
 
 /// `Record::CharState` flag bits.
@@ -376,6 +432,10 @@ pub enum Record {
     TerrainBlock { key: [i32; 3], runs: Vec<u8> },
     /// A block of terrain the viewer drops.
     TerrainDel { key: [i32; 3] },
+    /// A light is on (or changed). `id` is the stream's own number for it.
+    Light { id: u32, light: Light },
+    /// A light went off or out of view.
+    LightDel { id: u32 },
     /// A record this version doesn't know (kept so a frame can be passed on).
     Unknown { tag: u8, payload: Vec<u8> },
 }
@@ -492,6 +552,8 @@ fn tag_of(record: &Record) -> u8 {
         Record::Terrain(_) => tag::TERRAIN,
         Record::TerrainBlock { .. } => tag::TERRAIN_BLOCK,
         Record::TerrainDel { .. } => tag::TERRAIN_DEL,
+        Record::Light { .. } => tag::LIGHT,
+        Record::LightDel { .. } => tag::LIGHT_DEL,
         Record::Unknown { tag, .. } => *tag,
     }
 }
@@ -524,7 +586,19 @@ fn payload(record: &Record, out: &mut Vec<u8>) {
             put_vec3(out, mesh.offset);
             put_vec3(out, mesh.vertex_color);
         }
-        Record::PartDel { id } | Record::CharacterDel { id } => put_u32(out, *id),
+        Record::PartDel { id } | Record::CharacterDel { id } | Record::LightDel { id } => put_u32(out, *id),
+        Record::Light { id, light } => {
+            put_u32(out, *id);
+            out.push(light.kind as u8);
+            out.push(light.flags);
+            put_u32(out, light.part);
+            put_pose(out, &light.pose);
+            out.extend_from_slice(&light.color);
+            put_f32(out, light.brightness);
+            put_f32(out, light.range);
+            put_f32(out, light.angle);
+            out.push(light.face);
+        }
         Record::Character { id, local, root, head, health, max_health, team_color, name, display_name } => {
             put_u32(out, *id);
             out.push(u8::from(*local));
@@ -879,6 +953,21 @@ fn record(tag: u8, payload: &[u8]) -> Result<Record, Error> {
                 Record::TerrainBlock { key, runs: r.take(rest)?.to_vec() }
             }
             tag::TERRAIN_DEL => Record::TerrainDel { key: [r.u32()? as i32, r.u32()? as i32, r.u32()? as i32] },
+            tag::LIGHT => Record::Light {
+                id: r.u32()?,
+                light: Light {
+                    kind: LightKind::from_u8(r.u8()?).ok_or(Error::BadRecord(tag))?,
+                    flags: r.u8()?,
+                    part: r.u32()?,
+                    pose: r.pose()?,
+                    color: r.rgb()?,
+                    brightness: r.f32()?,
+                    range: r.f32()?,
+                    angle: r.f32()?,
+                    face: r.u8()?,
+                },
+            },
+            tag::LIGHT_DEL => Record::LightDel { id: r.u32()? },
             other => return Ok(Record::Unknown { tag: other, payload: payload.to_vec() }),
         })
     })()
@@ -1314,6 +1403,8 @@ mod state {
         pub char_state: Option<CharState>,
         /// Smooth terrain (`caps: ["terrain"]`).
         pub terrain: terrain::TerrainState,
+        /// The lights that are on, by their stream id.
+        pub lights: HashMap<u32, Light>,
     }
 
     /// The local character's movement parameters (a `CharState` record).
@@ -1453,6 +1544,18 @@ mod state {
                             done.removed += 1;
                         }
                     }
+                    Record::Light { id, light } => {
+                        if self.lights.insert(*id, *light).is_none() {
+                            done.added += 1;
+                        } else {
+                            done.changed += 1;
+                        }
+                    }
+                    Record::LightDel { id } => {
+                        if self.lights.remove(id).is_some() {
+                            done.removed += 1;
+                        }
+                    }
                     Record::Unknown { .. } => {}
                 }
             }
@@ -1578,6 +1681,11 @@ mod tests {
                 Record::Terrain(terrain::TerrainLook { water_color: [1, 2, 3], wave_size: 0.4, ..terrain::TerrainLook::default() }),
                 Record::TerrainBlock { key: [-3, 0, 70_000], runs: terrain::encode_runs(&vec![terrain::Voxel { material: 8, solid: 200, water: 9 }; terrain::BLOCK_VOXELS]) },
                 Record::TerrainDel { key: [i32::MIN, -1, i32::MAX] },
+                Record::Light {
+                    id: 9,
+                    light: Light { kind: LightKind::SpotLight, flags: light_flags::SHADOWS, part: 1, pose, color: [255, 200, 120], brightness: 2.5, range: 24.0, angle: 45.0, face: 5 },
+                },
+                Record::LightDel { id: 9 },
                 Record::CharacterDel { id: 3 },
                 Record::PartDel { id: 1 },
             ],
@@ -1591,6 +1699,11 @@ mod tests {
             (Record::PartNew { pose: pa, .. }, Record::PartNew { pose: pb, .. })
             | (Record::PartPose { pose: pa, .. }, Record::PartPose { pose: pb, .. })
             | (Record::Camera { pose: pa, .. }, Record::Camera { pose: pb, .. }) => {
+                pa.position == pb.position && rot(pa).iter().zip(rot(pb)).all(|(x, y)| (x - y).abs() < 1e-4)
+            }
+            (Record::Light { id: ia, light: la }, Record::Light { id: ib, light: lb }) => {
+                let (pa, pb) = (&la.pose, &lb.pose);
+                ia == ib && Light { pose: Pose::IDENTITY, ..*la } == Light { pose: Pose::IDENTITY, ..*lb } &&
                 pa.position == pb.position && rot(pa).iter().zip(rot(pb)).all(|(x, y)| (x - y).abs() < 1e-4)
             }
             _ => a == b,
@@ -1702,11 +1815,42 @@ mod tests {
         assert_eq!(back.flags & FLAG_HOT, FLAG_HOT);
         assert!(!back.more() && !back.reset());
         // The new tags are reserved apart from every older one.
-        let all = [tag::PART_NEW, tag::PART_POSE, tag::PART_LOOK, tag::PART_MESH, tag::PART_DEL, tag::CHARACTER, tag::CHARACTER_DEL, tag::CHAR_STATE, tag::CHAR_RIG, tag::CHAR_JOINTS, tag::LIGHTING, tag::SKY, tag::ATMOSPHERE, tag::CAMERA, tag::FOCUS, tag::CLOCK];
+        let all = [tag::PART_NEW, tag::PART_POSE, tag::PART_LOOK, tag::PART_MESH, tag::PART_DEL, tag::CHARACTER, tag::CHARACTER_DEL, tag::CHAR_STATE, tag::CHAR_RIG, tag::CHAR_JOINTS, tag::LIGHTING, tag::SKY, tag::ATMOSPHERE, tag::CAMERA, tag::FOCUS, tag::CLOCK, tag::LIGHT, tag::LIGHT_DEL];
         let mut sorted = all.to_vec();
         sorted.sort_unstable();
         sorted.dedup();
         assert_eq!(sorted.len(), all.len());
+    }
+
+    #[test]
+    fn lights_come_and_go_in_the_scene_and_damaged_ones_are_refused() {
+        let point = Light { kind: LightKind::PointLight, flags: 0, part: 0, pose: Pose { position: [1.0, 2.0, 3.0], rotation: [0.0, 0.0, 0.0, 1.0] }, color: [255, 180, 90], brightness: 1.0, range: 8.0, angle: 90.0, face: 5 };
+        let mut scene = Scene::new();
+        let on = Frame { flags: FLAG_RESET, generation: 1, cursor: 1, records: vec![Record::Light { id: 4, light: point }, Record::Light { id: 5, light: Light { kind: LightKind::SurfaceLight, part: 2, ..point } }] };
+        let done = scene.apply(&decode(&encode(&on)).unwrap());
+        assert_eq!((done.added, scene.lights.len()), (2, 2));
+        assert_eq!(scene.lights[&4], point);
+        assert_eq!(scene.lights[&5].kind, LightKind::SurfaceLight);
+        let changed = Frame { flags: 0, generation: 1, cursor: 2, records: vec![Record::Light { id: 4, light: Light { brightness: 3.0, ..point } }, Record::LightDel { id: 5 }, Record::LightDel { id: 77 }] };
+        let done = scene.apply(&decode(&encode(&changed)).unwrap());
+        assert_eq!((done.changed, done.removed), (1, 1));
+        assert_eq!(scene.lights[&4].brightness, 3.0);
+        assert!(!scene.lights.contains_key(&5));
+        // A new generation forgets them.
+        scene.apply(&Frame { flags: 0, generation: 2, cursor: 3, records: vec![] });
+        assert!(scene.lights.is_empty());
+        // A light kind this version doesn't know, and a short payload: refused.
+        let mut payload = Vec::new();
+        super::payload(&Record::Light { id: 1, light: point }, &mut payload);
+        let mut bad_kind = payload.clone();
+        bad_kind[4] = 9;
+        for broken in [bad_kind, payload[..payload.len() - 1].to_vec()] {
+            let mut w = Writer::new(0, 0, 0, usize::MAX);
+            assert!(w.push(&Record::Unknown { tag: tag::LIGHT, payload: broken }));
+            assert_eq!(decode(&w.finish()), Err(Error::BadRecord(tag::LIGHT)));
+        }
+        // An old reader's view of them: records it skips.
+        assert!(!matches!(super::record(0x62, &[1, 2]).unwrap(), Record::Light { .. }));
     }
 
     #[test]

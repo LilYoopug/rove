@@ -19,7 +19,9 @@
 //!   size (distance over size: a far building before a near bolt), sends new
 //!   parts in that order (the view looks whole soonest), and writes
 //!   the records that turn what the viewer acknowledged into what the world
-//!   holds now, within a byte and a time budget.
+//!   holds now, within a byte and a time budget. A view that reads lights
+//!   (cap `lights`) also gets the PointLights, SpotLights and SurfaceLights
+//!   that are on near its focus, re-read four times a second.
 //!
 //! Exactly once over a lossy pull: a pull acknowledging the pending frame
 //! commits it and gets the next; one acknowledging the committed frame (the
@@ -27,7 +29,7 @@
 //! state; anything else starts over with `FLAG_RESET`.
 use super::world::{self, HeaderMark, SyncCursor, World, WorldRef};
 use crate::scene_format::{
-    self as format, part_flags, Atmosphere, Lighting, Look, MeshKind, MeshRef, Pose, Record, Shape, Sky, Writer,
+    self as format, part_flags, Atmosphere, Light, LightKind, Lighting, Look, MeshKind, MeshRef, Pose, Record, Shape, Sky, Writer,
 };
 use mlua::Lua;
 use serde_json::{json, Value as Json};
@@ -71,6 +73,13 @@ const MIN_CHANGED: usize = 256;
 /// What a pull spends at most reading newly arrived terrain packets.
 const TERRAIN_BUDGET: Duration = Duration::from_millis(2);
 const MIN_FRESH: usize = 256;
+/// The light classes a view with cap `lights` sends.
+const LIGHT_CLASSES: [&str; 3] = ["PointLight", "SpotLight", "SurfaceLight"];
+/// Lights a view sends at most, the nearest its focus first.
+pub(crate) const MAX_LIGHTS: usize = 256;
+/// Lights are looked for and read again this often (they rarely change; a
+/// light in a moving part follows the part in the viewer).
+const LIGHT_SCAN_EVERY: Duration = Duration::from_millis(250);
 
 /// What a subscription culls around.
 #[derive(Clone, Debug, PartialEq)]
@@ -108,6 +117,8 @@ pub(crate) struct Caps {
     pub char_state: bool,
     /// Smooth terrain (`Terrain`, `TerrainBlock`, `TerrainDel`).
     pub terrain: bool,
+    /// `Light` / `LightDel`: the lights that are on near the focus.
+    pub lights: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1435,6 +1446,8 @@ struct Shown {
     /// One bit per tracker slot in `parts` (any uid).
     bits: Vec<u64>,
     chars: HashMap<u32, ShownChar>,
+    /// Lights by their instance id.
+    lights: HashMap<Box<str>, ShownLight>,
     lighting: Option<u64>,
     sky: Option<u64>,
     atmosphere: Option<u64>,
@@ -1467,9 +1480,27 @@ impl Shown {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct ShownLight {
+    eid: u32,
+    hash: u64,
+}
+
 enum Op {
     Part(u32, Option<ShownPart>),
     Char(u32, Option<ShownChar>),
+    Light(Box<str>, Option<ShownLight>),
+}
+
+/// A light found by the last scan: the part it sits in (its tracker slot and
+/// that slot's uid) and its pose relative to the part (an Attachment's CFrame).
+#[derive(Clone, Debug)]
+struct LightRow {
+    id: Box<str>,
+    slot: u32,
+    uid: u64,
+    local: Pose,
+    light: Light,
 }
 
 struct Pending {
@@ -1504,6 +1535,9 @@ pub(crate) struct View {
     frames: u32,
     /// Terrain blocks the viewer holds (`caps.terrain`).
     terrain: super::live_terrain::TerrainView,
+    /// The lights near the focus as last read, and when (cap `lights`).
+    light_rows: Vec<LightRow>,
+    light_scan: Option<Instant>,
 }
 
 /// What the build reads from the world for the scalar records.
@@ -1615,6 +1649,8 @@ impl View {
             char_state_sent: None,
             frames: 0,
             terrain: Default::default(),
+            light_rows: Vec::new(),
+            light_scan: None,
         }
     }
 
@@ -1657,6 +1693,7 @@ impl View {
         self.char_eids.clear();
         self.char_state_sent = None;
         self.terrain.restart();
+        self.light_scan = None;
     }
 
     fn commit(&mut self, pending: Pending) {
@@ -1676,6 +1713,12 @@ impl View {
                 }
                 Op::Char(slot, None) => {
                     c.chars.remove(&slot);
+                }
+                Op::Light(id, Some(light)) => {
+                    c.lights.insert(id, light);
+                }
+                Op::Light(id, None) => {
+                    c.lights.remove(&id);
                 }
             }
         }
@@ -2110,6 +2153,54 @@ impl View {
             }
         }
 
+        // The lights near the focus, after the parts they sit in.
+        if settings.caps.lights && include.lighting && !full {
+            if self.light_scan.is_none_or(|at| now.duration_since(at) >= LIGHT_SCAN_EVERY) {
+                self.light_scan = Some(now);
+                self.light_rows = scan_lights(&w, tracker, focus, radius * STAY);
+            }
+            let mut wanted: HashMap<&str, (u64, Light)> = HashMap::default();
+            for row in &self.light_rows {
+                let Some(s) = tracker.slots.get(row.slot as usize).filter(|s| s.uid == row.uid) else { continue };
+                let part = sent_parts.get(&row.slot).copied().unwrap_or_else(|| {
+                    self.committed.parts.get(&row.slot).filter(|p| p.uid == row.uid && wants(&self.want, row.slot)).map_or(0, |p| p.eid)
+                });
+                let mut light = row.light;
+                light.part = part;
+                // In a part the viewer has: relative to it (it follows the part as drawn);
+                // else (an invisible lamp, a part out of the budget) where it is in the world.
+                light.pose = if part != 0 { row.local } else { pose_times(&Pose { position: s.position, rotation: s.rotation }, &row.local) };
+                wanted.insert(&row.id, (light_hash(&light), light));
+            }
+            let mut gone: Vec<(Box<str>, u32)> = self.committed.lights.iter().filter(|(id, _)| !wanted.contains_key(&***id)).map(|(id, l)| (id.clone(), l.eid)).collect();
+            gone.sort_unstable();
+            for (id, eid) in gone {
+                if !put!(writer, Record::LightDel { id: eid }, full) {
+                    break;
+                }
+                pending.ops.push(Op::Light(id, None));
+            }
+            let mut changed: Vec<(&str, u64, Light)> = wanted.iter().filter(|(id, (hash, _))| self.committed.lights.get(**id).is_none_or(|l| l.hash != *hash)).map(|(id, (h, l))| (*id, *h, *l)).collect();
+            changed.sort_unstable_by(|a, b| a.0.cmp(b.0));
+            for (id, hash, light) in changed {
+                if full {
+                    break;
+                }
+                let eid = match self.committed.lights.get(id) {
+                    Some(l) => l.eid,
+                    None => {
+                        let eid = self.next_eid;
+                        self.next_eid += 1;
+                        eid
+                    }
+                };
+                if !put!(writer, Record::Light { id: eid, light }, full) {
+                    break;
+                }
+                pending.ops.push(Op::Light(id.into(), Some(ShownLight { eid, hash })));
+            }
+        }
+
         if more {
             writer.set_flags(writer_flags(reset, true));
         }
@@ -2136,6 +2227,93 @@ impl View {
         self.pending = Some(pending);
         Built { bytes, cursor, more, reset, stats }
     }
+}
+
+/// `a` then `b` (b relative to a).
+fn pose_times(a: &Pose, b: &Pose) -> Pose {
+    let [x, y, z, w] = a.rotation;
+    let rotate = |v: [f32; 3]| -> [f32; 3] {
+        // v + 2w(q x v) + 2 q x (q x v)
+        let t = [2.0 * (y * v[2] - z * v[1]), 2.0 * (z * v[0] - x * v[2]), 2.0 * (x * v[1] - y * v[0])];
+        [v[0] + w * t[0] + (y * t[2] - z * t[1]), v[1] + w * t[1] + (z * t[0] - x * t[2]), v[2] + w * t[2] + (x * t[1] - y * t[0])]
+    };
+    let p = rotate(b.position);
+    let [bx, by, bz, bw] = b.rotation;
+    let q = [w * bx + x * bw + y * bz - z * by, w * by - x * bz + y * bw + z * bx, w * bz + x * by - y * bx + z * bw, w * bw - x * bx - y * by - z * bz];
+    Pose { position: [a.position[0] + p[0], a.position[1] + p[1], a.position[2] + p[2]], rotation: format::quat::normalize(q) }
+}
+
+fn light_hash(l: &Light) -> u64 {
+    let (p, r) = packed_pose(l.pose.position, l.pose.rotation);
+    hash_of((l.kind as u8, l.flags, l.part, p.map(|v| (v * 100.0) as i64), r, l.color, l.brightness.to_bits(), l.range.to_bits(), l.angle.to_bits(), l.face))
+}
+
+/// The lights that are on in parts under Workspace near `focus` (their reach
+/// overlapping `radius` around it), the nearest `MAX_LIGHTS`, with their
+/// properties read. A light sits in a part, or in an Attachment in a part.
+fn scan_lights(w: &World, tracker: &Tracker, focus: [f32; 3], radius: f32) -> Vec<LightRow> {
+    let mut near: Vec<(f32, &str, Option<Box<str>>, u8, u32)> = Vec::new();
+    for (k, class) in LIGHT_CLASSES.into_iter().enumerate() {
+        for id in w.nodes.live_class_ids(class) {
+            let Some(parent) = w.nodes.live_parent_str(id) else { continue };
+            let (part, attachment) = match tracker.index.get(parent.as_ref()) {
+                Some(&slot) => (slot, None),
+                None => {
+                    // An Attachment in a part (SurfaceLights need the part itself).
+                    if k == 2 || w.nodes.live_class_name(&parent) != Some("Attachment") {
+                        continue;
+                    }
+                    let Some(up) = w.nodes.live_parent_str(&parent) else { continue };
+                    let Some(&slot) = tracker.index.get(up.as_ref()) else { continue };
+                    (slot, Some(Box::<str>::from(parent.as_ref())))
+                }
+            };
+            let s = &tracker.slots[part as usize];
+            if !s.known {
+                continue;
+            }
+            let d = ((s.position[0] - focus[0]).powi(2) + (s.position[1] - focus[1]).powi(2) + (s.position[2] - focus[2]).powi(2)).sqrt() - s.radius;
+            // Range is at most 60: a light further than that past the radius lights nothing in view.
+            if d > radius + 60.0 {
+                continue;
+            }
+            near.push((d, id, attachment, k as u8, part));
+        }
+    }
+    near.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(b.1)));
+    let mut rows = Vec::new();
+    for (d, id, attachment, kind, slot) in near {
+        if rows.len() >= MAX_LIGHTS {
+            break;
+        }
+        if read_bool(w, id, "Enabled") == Some(false) {
+            continue;
+        }
+        let kind = LightKind::from_u8(kind).unwrap_or(LightKind::PointLight);
+        let brightness = read_f32(w, id, "Brightness").unwrap_or(1.0);
+        let range = read_f32(w, id, "Range").unwrap_or(if kind == LightKind::SpotLight { 16.0 } else { 8.0 }).clamp(0.0, 60.0);
+        if brightness <= 0.0 || range <= 0.0 || d > radius + range {
+            continue;
+        }
+        let local = match attachment.as_deref() {
+            None => Pose::IDENTITY,
+            Some(attachment) => prop(w, attachment, "CFrame").as_ref().and_then(frame_of).and_then(|(p, r)| pose_from(p, r)).map_or(Pose::IDENTITY, |(position, rotation)| Pose { position, rotation }),
+        };
+        let flags = if read_bool(w, id, "Shadows") == Some(true) { format::light_flags::SHADOWS } else { 0 };
+        let light = Light {
+            kind,
+            flags,
+            part: 0,
+            pose: local,
+            color: rgb8(read_color(w, id, "Color").unwrap_or([1.0; 3])),
+            brightness: brightness.min(1.0e4),
+            range,
+            angle: if kind == LightKind::PointLight { 0.0 } else { read_f32(w, id, "Angle").unwrap_or(90.0).clamp(0.0, 180.0) },
+            face: if kind == LightKind::PointLight { 0 } else { read_enum(w, id, "Face").unwrap_or(5).clamp(0, 5) as u8 },
+        };
+        rows.push(LightRow { id: id.into(), slot, uid: tracker.slots[slot as usize].uid, local, light });
+    }
+    rows
 }
 
 fn writer_flags(reset: bool, more: bool) -> u8 {

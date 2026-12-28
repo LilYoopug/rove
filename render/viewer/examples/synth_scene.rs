@@ -5,12 +5,21 @@
 //! ```text
 //! cargo run --example synth_scene                      # the fixtures
 //! cargo run --example synth_scene -- --city 20000 /tmp/city.jsonl
+//! cargo run --example synth_scene -- --scene night /tmp/night.jsonl
 //! ```
 
 use std::path::PathBuf;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("--scene") {
+        let name = args.get(1).cloned().unwrap_or_default();
+        let Some((_, rec)) = rove_render::synth::fixtures().into_iter().find(|(file, _)| file.trim_end_matches(".jsonl") == name) else { panic!("no synthetic scene {name:?}") };
+        let out = PathBuf::from(args.get(2).cloned().unwrap_or_else(|| format!("{name}.jsonl")));
+        std::fs::write(&out, rec.to_jsonl(0, &name)).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
+        println!("{}", out.display());
+        return;
+    }
     if args.first().map(String::as_str) == Some("--city") {
         let parts: usize = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(6000);
         let out = PathBuf::from(args.get(2).cloned().unwrap_or_else(|| format!("city-{parts}.jsonl")));

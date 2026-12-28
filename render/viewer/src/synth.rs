@@ -2,14 +2,14 @@
 //! shape, many materials, transparency, Neon, meshes (one that fails), and
 //! blocky characters walking about. No real players: the names are made up.
 //!
-//! `showcase()`, `sunset()`, `city(parts)` and `valley()` (smooth terrain
-//! and water) return recordings in the same
+//! `showcase()`, `sunset()`, `night()`, `city(parts)` and `valley()` (smooth
+//! terrain and water) return recordings in the same
 //! format the session worker's recorder writes (`recording.rs`).
 
 use crate::recording::{Event, Meta, Recording};
 use glam::{Mat3, Quat, Vec3};
 use rove_scene_format::{
-    self as fmt, mesh, part_flags, Atmosphere, Lighting, Look, MeshKind, MeshRef, Pose, Record, Shape, Sky, Writer, FLAG_MORE, FLAG_RESET,
+    self as fmt, mesh, part_flags, Atmosphere, Light, LightKind, Lighting, Look, MeshKind, MeshRef, Pose, Record, Shape, Sky, Writer, FLAG_MORE, FLAG_RESET,
 };
 use std::f32::consts::{PI, TAU};
 
@@ -157,6 +157,7 @@ struct Synth {
     lighting: Lighting,
     sky: Sky,
     atmosphere: Atmosphere,
+    lights: Vec<(u32, Light)>,
     next: u32,
     focus: Vec3,
     /// Terrain records (look and blocks), sent after the lighting.
@@ -178,6 +179,7 @@ impl Synth {
             lighting: Lighting { clock_time: clock, sun_direction: sun.to_array(), ..Lighting::default() },
             sky: Sky { present: true, sun_angular_size: 21.0, moon_angular_size: 11.0, star_count: 3000, celestial_bodies_shown: true, ..Sky::default() },
             atmosphere: Atmosphere::default(),
+            lights: vec![],
             next: 1,
             focus: Vec3::ZERO,
             terrain: Vec::new(),
@@ -322,6 +324,9 @@ impl Synth {
             if let Some(m) = p.mesh {
                 snapshot.push(Record::PartMesh { id: p.id, mesh: m });
             }
+        }
+        for (id, light) in &self.lights {
+            snapshot.push(Record::Light { id: *id, light: *light });
         }
         if let Some(cam) = self.camera_record(0.0) {
             snapshot.push(cam);
@@ -609,6 +614,75 @@ pub fn sunset() -> Recording {
     s.record(8.0, 10.0, 8 * 1024)
 }
 
+/// A light in part `part` (0: in the world at `at`), its own id.
+fn lamp(kind: LightKind, part: u32, at: Vec3, rotation: Quat, color: [u8; 3], brightness: f32, range: f32, angle: f32, face: u8) -> Light {
+    Light { kind, flags: 0, part, pose: Cf::new(at, rotation).pose(), color, brightness, range, angle, face }
+}
+
+impl Synth {
+    fn light(&mut self, light: Light) {
+        let id = 10_000 + self.lights.len() as u32;
+        self.lights.push((id, light));
+    }
+}
+
+/// Midnight on a street: lamp posts (Neon bulbs with PointLights), SpotLights
+/// on the buildings, SurfaceLights under shop signs, Neon signs, and a walker
+/// with a torch (a SpotLight on its torso).
+pub fn night() -> Recording {
+    let mut s = Synth::new(0.5);
+    s.lighting.brightness = 2.0;
+    s.lighting.ambient = [0.0, 0.0, 0.0];
+    s.lighting.outdoor_ambient = [0.5, 0.5, 0.5];
+    s.still("Road", look(Shape::Block, [400.0, 1.0, 400.0], [60, 60, 66], 1376), Vec3::new(0.0, -0.5, 0.0));
+    s.still("Pavement", look(Shape::Block, [6.0, 1.2, 200.0], [150, 150, 150], 1056), Vec3::new(-13.0, -0.3, 0.0));
+    s.still("Pavement", look(Shape::Block, [6.0, 1.2, 200.0], [150, 150, 150], 1056), Vec3::new(13.0, -0.3, 0.0));
+    let mut rng = Rng(0x0dd_ba11);
+    let wall = [[163, 162, 165], [138, 86, 62], [226, 220, 188], [99, 95, 98], [160, 95, 53]];
+    let warm = [255, 214, 160];
+    for side in [-1.0f32, 1.0] {
+        for k in 0..8 {
+            let h = rng.range(10.0, 34.0);
+            let w = rng.range(10.0, 14.0);
+            let c = wall[(rng.next() % wall.len() as u64) as usize];
+            let mat = [816u16, 848, 912, 800, 528][(rng.next() % 5) as usize];
+            let z = -70.0 + k as f32 * 18.0;
+            let front = side * (22.0 - w * 0.5);
+            let b = s.still("Building", look(Shape::Block, [w, h, 14.0], c, mat), Vec3::new(side * 22.0, h * 0.5, z));
+            match k % 3 {
+                0 => {
+                    let neon = [[255, 0, 191], [0, 255, 255], [255, 176, 0]][(k / 3 % 3) as usize];
+                    let sign = s.still("Sign", look(Shape::Block, [0.4, 1.6, 6.0], neon, 288), Vec3::new(front - side * 0.3, h.min(14.0) - 3.0, z));
+                    // A sign lights the wall and the pavement in its colour.
+                    s.light(lamp(LightKind::PointLight, sign, Vec3::ZERO, Quat::IDENTITY, neon, 1.2, 10.0, 90.0, 5));
+                }
+                1 => {
+                    // A shop awning with a SurfaceLight on its underside.
+                    let awning = s.still("Awning", look(Shape::Block, [2.4, 0.4, 8.0], [40, 40, 44], 1088), Vec3::new(front - side * 1.2, 7.0, z));
+                    s.light(lamp(LightKind::SurfaceLight, awning, Vec3::ZERO, Quat::IDENTITY, warm, 2.0, 12.0, 120.0, 4));
+                }
+                _ => {
+                    // A floodlight high on the wall, aimed down the facade.
+                    s.light(lamp(LightKind::SpotLight, b, Vec3::new(-side * (w * 0.5 + 0.5), h * 0.5 - 1.0, 0.0), Quat::IDENTITY, [200, 220, 255], 4.0, 24.0, 70.0, 4));
+                }
+            }
+        }
+        for k in 0..10 {
+            let z = -80.0 + k as f32 * 18.0;
+            s.add("Lamp post", look(Shape::Cylinder, [8.0, 0.5, 0.5], [40, 40, 40], 1088), Motion::Still(Cf::new(Vec3::new(side * 12.0, 4.0, z), Quat::from_rotation_z(PI / 2.0))));
+            let bulb = s.still("Lamp", look(Shape::Ball, [1.2, 1.2, 1.2], warm, 288), Vec3::new(side * 12.0, 8.4, z));
+            s.light(lamp(LightKind::PointLight, bulb, Vec3::ZERO, Quat::IDENTITY, warm, 1.5, 18.0, 90.0, 5));
+        }
+    }
+    // A light with no part in the stream (an invisible lamp): in the world.
+    s.light(lamp(LightKind::PointLight, 0, Vec3::new(0.0, 3.0, 40.0), Quat::IDENTITY, [120, 255, 140], 2.0, 14.0, 90.0, 5));
+    let walker = s.character("Player1", "Player One", true, [13, 105, 172], Path::Line { a: Vec3::new(-3.0, 0.0, -50.0), b: Vec3::new(3.0, 0.0, 60.0), speed: 10.0 }, [[245, 205, 48], [13, 105, 172], [75, 151, 75]]);
+    let torso = s.chars[walker].parts[1];
+    // A torch on the chest, aimed ahead and a little down.
+    s.light(lamp(LightKind::SpotLight, torso, Vec3::new(0.0, 0.3, -0.6), Quat::from_rotation_x(-0.35), [255, 244, 220], 3.0, 40.0, 50.0, 5));
+    s.record(8.0, 10.0, 8 * 1024)
+}
+
 /// A city of about `parts` parts on a grid (performance tests), a few of them moving.
 pub fn city(parts: usize) -> Recording {
     let mut s = Synth::new(13.0);
@@ -727,7 +801,7 @@ pub fn valley() -> Recording {
 
 /// The fixtures the demo ships: (file name, recording).
 pub fn fixtures() -> Vec<(&'static str, Recording)> {
-    vec![("showcase.jsonl", showcase()), ("sunset.jsonl", sunset())]
+    vec![("showcase.jsonl", showcase()), ("sunset.jsonl", sunset()), ("night.jsonl", night())]
 }
 
 #[cfg(test)]
@@ -777,6 +851,17 @@ mod tests {
         // The snapshot arrives in parts a few ms apart.
         let scene = play(&city, 50.0);
         assert!(scene.parts.len() >= 5900 && scene.parts.len() <= 6100, "{}", scene.parts.len());
+    }
+
+    #[test]
+    fn the_night_street_has_every_kind_of_light() {
+        let scene = play(&night(), 100.0);
+        let kinds: std::collections::HashSet<u8> = scene.lights.values().map(|l| l.kind as u8).collect();
+        assert_eq!(kinds.len(), 3);
+        assert!(scene.lights.len() > 25);
+        assert!(scene.lights.values().any(|l| l.part == 0));
+        assert!(scene.lights.values().filter(|l| l.part != 0).all(|l| scene.parts.contains_key(&l.part)));
+        assert!(scene.lighting.clock_time < 1.0);
     }
 
     #[test]

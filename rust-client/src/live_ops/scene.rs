@@ -242,6 +242,7 @@ mod imp {
                 Some(crate::scene_format::caps::CLOCK) => caps.clock = true,
                 Some(crate::scene_format::caps::CHAR_STATE) => caps.char_state = true,
                 Some(crate::scene_format::caps::TERRAIN) => caps.terrain = true,
+                Some(crate::scene_format::caps::LIGHTS) => caps.lights = true,
                 _ => {}
             }
         }
@@ -258,6 +259,9 @@ mod imp {
         }
         if caps.terrain {
             out.push(crate::scene_format::caps::TERRAIN);
+        }
+        if caps.lights {
+            out.push(crate::scene_format::caps::LIGHTS);
         }
         out
     }

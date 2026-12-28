@@ -38,7 +38,16 @@ and native; 0 on WebGL2), `culled`, `lod_dropped`, `low_poly`, `shadow_casters` 
 The GPU side (`draw.rs`) draws the sun's shadow map (`shadows.rs`: one directional map snapped to whole texels,
 PCF), then opaque parts, the sky where nothing was drawn (`sky.rs`, `shaders/sky.wgsl`), transparent parts and
 the selection box, and on high quality a Neon glow (Neon and cracked-lava surfaces drawn into a quarter-size
-image where every other part is black, so walls still hide them, blurred and added on top). Depth is reversed on a 32-bit float buffer, so a 2048-stud baseplate and a hand-sized part both
+image where every other part is black, so walls still hide them, blurred and added on top); below high, each
+Neon part gets a cheap halo instead (one camera-facing sprite per part, glowing by the distance from its box or
+ball, depth-tested and added on: one instanced draw that WebGL2 runs). Local lights (`lights.rs`): a
+subscription that lists the cap `lights` gets the PointLights, SpotLights and SurfaceLights that are on near its
+focus (`Light` / `LightDel` records, read again four times a second); a light in a part the viewer has follows the
+part as drawn, one in an invisible part comes in world space. Each frame the view keeps those whose reach is on
+screen, the nearest a point just ahead of the camera first, at most 4 / 12 / 32 (low / medium / high), faded by
+distance and near the budget's cut so none pops; the scene shader loops over them from a 2 KiB uniform block:
+Roblox's smooth falloff to zero at Range, a cone out of Face for spot and surface lights (a SurfaceLight lights
+from the nearest point of its face), highlights from medium up. Light Shadows aren't drawn. Depth is reversed on a 32-bit float buffer, so a 2048-stud baseplate and a hand-sized part both
 keep their precision. Materials (`materials.rs`) map each `Enum.Material` to a lighting class (Plastic,
 SmoothPlastic, Neon, Glass, Metal, ForceField, Ice, rough) and a procedural surface pattern drawn in the shader
 (`scene.wgsl` `pattern`): wood grain, staggered planks, running-bond brick, Voronoi cobblestone, pebble, slate, ice
@@ -161,6 +170,7 @@ WebGL2, so the demo retries on a fresh canvas; the app should do the same). wgpu
 it asks for a WebGPU device, and browsers that don't know one refuse the device; the module keeps only the limit
 names the adapter lists, so older browsers still get WebGPU.
 
-Quality: `high` (2048 shadow map with 9 taps, 4x MSAA, clouds, Neon glow, up to 2 device pixels per CSS pixel), `medium`
-(1024, 4 taps, 4x MSAA, 1.5), `low` (no shadows, no MSAA, 1); `auto` starts high and steps down after 2 seconds
+Quality: `high` (2048 shadow map with 9 taps, 4x MSAA, clouds, Neon bloom, 32 local lights, up to 2 device pixels per
+CSS pixel), `medium` (1024, 4 taps, 4x MSAA, Neon halos, 12 lights, 1.5), `low` (no shadows, no MSAA, Neon halos,
+4 lights without highlights, 1); `auto` starts high and steps down after 2 seconds
 under 20 fps.
