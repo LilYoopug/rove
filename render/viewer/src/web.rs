@@ -402,6 +402,9 @@ impl Viewer {
         set(&o, "shadow_map", s.shadow_map);
         set(&o, "width", s.width);
         set(&o, "height", s.height);
+        set(&o, "guis", s.guis);
+        set(&o, "guis_drawn", s.guis_drawn);
+        set(&o, "gui_quads", s.gui_quads);
         set(&o, "camera", inner.viewer.view.camera.mode.name());
         o.into()
     }

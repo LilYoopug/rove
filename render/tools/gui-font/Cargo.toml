@@ -1,0 +1,12 @@
+[package]
+name = "rove-gui-font"
+version = "0.1.0"
+edition = "2021"
+description = "Builds the 3D view's GUI text atlas (render/viewer/src/gui_font.bin): signed-distance glyphs of an open font"
+publish = false
+
+# A tool run by hand, not part of any build.
+[workspace]
+
+[dependencies]
+ab_glyph = "0.2"

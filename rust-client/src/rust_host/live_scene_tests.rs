@@ -562,7 +562,7 @@ fn a_viewer_that_asks_gets_the_clock_and_the_local_characters_movement() {
     assert!(!frame.records.iter().any(|r| matches!(r, Record::Clock { .. } | Record::CharState { .. })));
     assert!(old.scene.clock.is_none() && old.scene.char_state.is_none());
 
-    let mut new = Viewer::new(Settings { caps: Caps { clock: true, char_state: true }, ..settings(Focus::Character, 100.0) });
+    let mut new = Viewer::new(Settings { caps: Caps { clock: true, char_state: true, ..Caps::default() }, ..settings(Focus::Character, 100.0) });
     new.settle(&world);
     let first = new.scene.clock.expect("a clock");
     let me = new.scene.local_character().expect("the local character").id;
@@ -630,4 +630,138 @@ fn the_meshes_a_view_needs_are_those_of_the_parts_it_shows_now() {
     run(&lua, "workspace.Far.Position = Vector3.new(5000, 0, 0)");
     viewer.settle(&world);
     assert!(!viewer.view.mesh_uses().contains_key(&222), "culled: not needed");
+}
+
+fn gui_settings() -> Settings {
+    Settings { caps: Caps { guis: true, ..Caps::default() }, ..settings(Focus::Point([0.0, 0.0, 0.0]), 200.0) }
+}
+
+fn gui_named<'a>(viewer: &'a Viewer, text: &str) -> Option<&'a format::Gui> {
+    viewer.scene.guis.values().find(|g| g.elements.iter().any(|e| e.text == text))
+}
+
+#[test]
+fn billboard_and_surface_guis_come_with_the_parts_they_are_drawn_on() {
+    use format::gui::{element_flags as ef, kind, GuiKind, ROOT};
+    let (lua, world) = setup();
+    run(&lua, r#"
+        local stand = Instance.new("Part"); stand.Name = "Stand"; stand.Anchored = true
+        stand.Size = Vector3.new(4, 1, 2); stand.Position = Vector3.new(10, 0, 0); stand.Parent = workspace
+        local bb = Instance.new("BillboardGui"); bb.Size = UDim2.new(4, 0, 0, 50); bb.StudsOffset = Vector3.new(0, 3, 0)
+        bb.AlwaysOnTop = true; bb.MaxDistance = 80; bb.Parent = stand
+        local label = Instance.new("TextLabel"); label.Size = UDim2.new(1, 0, 1, 0); label.BackgroundTransparency = 1
+        label.Text = "<b>Shop</b>"; label.RichText = true; label.TextScaled = true; label.TextColor3 = Color3.new(1, 1, 0)
+        label.TextXAlignment = Enum.TextXAlignment.Left; label.Parent = bb
+        local stroke = Instance.new("UIStroke"); stroke.Thickness = 2; stroke.Parent = label
+
+        local board = Instance.new("Part"); board.Name = "Board"; board.Anchored = true
+        board.Size = Vector3.new(8, 6, 1); board.Position = Vector3.new(-10, 3, 0); board.Parent = workspace
+        local sg = Instance.new("SurfaceGui"); sg.Face = Enum.NormalId.Back; sg.CanvasSize = Vector2.new(400, 300); sg.Parent = board
+        local frame = Instance.new("Frame"); frame.Size = UDim2.new(1, 0, 1, 0); frame.BackgroundColor3 = Color3.new(0, 0, 0)
+        frame.BackgroundTransparency = 0.5; frame.Parent = sg
+        Instance.new("UICorner").Parent = frame
+        local list = Instance.new("UIListLayout"); list.SortOrder = Enum.SortOrder.LayoutOrder; list.Padding = UDim.new(0, 4); list.Parent = frame
+        for i, name in ipairs({"second", "first"}) do
+            local row = Instance.new("TextLabel"); row.Text = name; row.LayoutOrder = 3 - i; row.Size = UDim2.new(1, 0, 0, 30); row.Parent = frame
+        end
+        local hidden = Instance.new("TextLabel"); hidden.Text = "hidden"; hidden.Visible = false; hidden.Parent = frame
+        local off = Instance.new("SurfaceGui"); off.Enabled = false; off.Parent = board
+        local stray = Instance.new("TextLabel"); stray.Text = "stray"; stray.Parent = off
+    "#);
+    // A viewer that doesn't ask gets none.
+    let mut old = Viewer::new(settings(Focus::Point([0.0, 0.0, 0.0]), 200.0));
+    old.settle(&world);
+    assert!(old.scene.guis.is_empty());
+
+    let mut viewer = Viewer::new(gui_settings());
+    viewer.settle(&world);
+    assert_eq!(viewer.scene.guis.len(), 2, "{:?}", viewer.scene.guis);
+    let stand = viewer.part("Stand").id;
+    let bb = gui_named(&viewer, "Shop").expect("the billboard, its rich text shown plain");
+    assert_eq!((bb.kind, bb.part), (GuiKind::Billboard, stand));
+    assert_eq!(bb.size, format::UDim2::new(4.0, 0.0, 0.0, 50.0));
+    assert_eq!(bb.studs_offset, [0.0, 3.0, 0.0]);
+    assert_eq!(bb.max_distance, 80.0);
+    assert!(bb.flags & format::gui::flags::ALWAYS_ON_TOP != 0);
+    let label = &bb.elements[0];
+    assert_eq!((label.kind, label.parent, label.text_color, label.background[3]), (kind::TEXT, ROOT, [255, 255, 0, 255], 0));
+    assert!(label.flags & ef::TEXT_SCALED != 0);
+    assert_eq!(label.align & 15, 0, "left");
+    assert_eq!((label.stroke, label.stroke_size), ([0, 0, 0, 255], 2), "a UIStroke outlines the text");
+
+    let board = viewer.part("Board").id;
+    let sg = gui_named(&viewer, "first").expect("the surface GUI");
+    assert_eq!((sg.kind, sg.part, sg.face, sg.canvas_size), (GuiKind::Surface, board, 2, [400.0, 300.0]));
+    assert_eq!(sg.elements.len(), 3, "the frame and its two visible rows: {:?}", sg.elements);
+    let frame = &sg.elements[0];
+    assert_eq!((frame.background, frame.layout, frame.layout_padding), ([0, 0, 0, 128], format::gui::layout::VERTICAL, [0.0, 4.0]));
+    assert!(frame.flags & ef::CORNER != 0 && frame.corner == [0.0, 8.0]);
+    let index = |t: &str| sg.elements.iter().find(|e| e.text == t).map(|e| (e.parent, e.layout_index)).unwrap();
+    assert_eq!(index("first"), (0, 0));
+    assert_eq!(index("second"), (0, 1));
+    assert!(gui_named(&viewer, "stray").is_none(), "a disabled GUI isn't sent");
+
+    // A change shows (after the re-read interval); disabling takes it away; so does destroying the part.
+    run(&lua, r#"workspace.Stand.BillboardGui.TextLabel.Text = "Closed""#);
+    std::thread::sleep(Duration::from_millis(350));
+    viewer.pull(&world);
+    assert!(gui_named(&viewer, "Closed").is_some(), "{:?}", viewer.scene.guis);
+    run(&lua, "workspace.Board.SurfaceGui.Enabled = false");
+    // (The index looks the world up again once a second.)
+    std::thread::sleep(Duration::from_millis(1050));
+    viewer.pull(&world);
+    assert!(gui_named(&viewer, "first").is_none());
+    run(&lua, "workspace.Stand:Destroy()");
+    viewer.settle(&world);
+    assert!(viewer.scene.guis.is_empty(), "{:?}", viewer.scene.guis);
+}
+
+#[test]
+fn a_gui_keeps_its_invisible_part_in_view_and_an_attachment_places_it() {
+    let (lua, world) = setup();
+    run(&lua, r#"
+        local anchor = Instance.new("Part"); anchor.Name = "Anchor"; anchor.Transparency = 1; anchor.Anchored = true
+        anchor.Position = Vector3.new(0, 5, 0); anchor.Parent = workspace
+        local att = Instance.new("Attachment"); att.Position = Vector3.new(0, 2, 0); att.Parent = anchor
+        local bb = Instance.new("BillboardGui"); bb.Adornee = att; bb.Size = UDim2.new(0, 100, 0, 20); bb.Parent = anchor
+        local t = Instance.new("TextLabel"); t.Text = "Quest"; t.Parent = bb
+        local ghost = Instance.new("Part"); ghost.Name = "Ghost"; ghost.Transparency = 1; ghost.Anchored = true; ghost.Parent = workspace
+        -- Not drawn: a GUI outside the world, and one in a PlayerGui without an Adornee.
+        local away = Instance.new("BillboardGui"); away.Adornee = anchor; away.Parent = game.ReplicatedStorage
+        local a = Instance.new("TextLabel"); a.Text = "away"; a.Parent = away
+    "#);
+    let mut plain = Viewer::new(settings(Focus::Point([0.0, 0.0, 0.0]), 200.0));
+    plain.settle(&world);
+    assert!(plain.scene.parts.values().all(|p| p.name != "Anchor"), "an invisible part isn't sent for its own sake");
+    let mut viewer = Viewer::new(gui_settings());
+    viewer.settle(&world);
+    let anchor = viewer.part("Anchor").id;
+    let gui = gui_named(&viewer, "Quest").expect("the quest marker");
+    assert_eq!((gui.part, gui.offset), (anchor, [0.0, 2.0, 0.0]));
+    assert!(viewer.scene.parts.values().all(|p| p.name != "Ghost"), "an invisible part with no GUI stays out");
+    assert!(gui_named(&viewer, "away").is_none());
+}
+
+#[test]
+fn a_viewer_lists_guis_in_its_caps_and_the_record_survives_a_lost_reply() {
+    let (lua, world) = setup();
+    run(&lua, r#"
+        local p = Instance.new("Part"); p.Anchored = true; p.Parent = workspace
+        local bb = Instance.new("BillboardGui"); bb.Size = UDim2.new(2, 0, 1, 0); bb.Parent = p
+        local t = Instance.new("TextLabel"); t.Text = "Hi"; t.Parent = bb
+    "#);
+    let mut viewer = Viewer::new(gui_settings());
+    viewer.settle(&world);
+    let shown = viewer.scene.guis.clone();
+    assert_eq!(shown.len(), 1);
+    // A pull whose reply is lost: the next one, acknowledging the last frame
+    // the viewer applied, gets the pending frame rebuilt (nothing lost or doubled).
+    run(&lua, r#"workspace.Part.BillboardGui.TextLabel.Text = "Bye""#);
+    std::thread::sleep(Duration::from_millis(350));
+    viewer.tracker.refresh(&world, Duration::from_secs(5));
+    let lost = viewer.view.pull(&mut viewer.tracker, &world, viewer.ack, 1 << 20, viewer.generation, Duration::from_secs(5));
+    assert!(format::decode(&lost.bytes).unwrap().records.iter().any(|r| matches!(r, Record::Gui(_))));
+    viewer.pull(&world);
+    assert!(gui_named(&viewer, "Bye").is_some(), "{:?}", viewer.scene.guis);
+    assert_eq!(viewer.scene.guis.len(), 1);
 }

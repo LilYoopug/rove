@@ -5,6 +5,7 @@
 //! ```text
 //! cargo run --example synth_scene                      # the fixtures
 //! cargo run --example synth_scene -- --city 20000 /tmp/city.jsonl
+//! cargo run --example synth_scene -- --guis /tmp/guis.jsonl   # in-world GUIs
 //! ```
 
 use std::path::PathBuf;
@@ -15,6 +16,13 @@ fn main() {
         let parts: usize = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(6000);
         let out = PathBuf::from(args.get(2).cloned().unwrap_or_else(|| format!("city-{parts}.jsonl")));
         let text = rove_render::synth::city(parts).to_jsonl(0, "city");
+        std::fs::write(&out, &text).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
+        println!("{} ({} KB)", out.display(), text.len() / 1024);
+        return;
+    }
+    if args.first().map(String::as_str) == Some("--guis") {
+        let out = PathBuf::from(args.get(1).cloned().unwrap_or_else(|| "guis.jsonl".into()));
+        let text = rove_render::synth::guis().to_jsonl(0, "guis");
         std::fs::write(&out, &text).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
         println!("{} ({} KB)", out.display(), text.len() / 1024);
         return;

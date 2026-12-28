@@ -4,7 +4,8 @@
 //! parts with their shape, size, CFrame, colour, material (approximated),
 //! transparency and reflectance; MeshParts and SpecialMeshes with their real
 //! meshes; characters with name tags; Lighting (time of day, sun, ambient,
-//! fog, Atmosphere) and a procedural sky; soft sun shadows.
+//! fog, Atmosphere) and a procedural sky; soft sun shadows; BillboardGuis and
+//! SurfaceGuis with their frames and text (`gui.rs`).
 //!
 //! It reads the session worker's live scene stream (`RSC1` frames and `RSM1`
 //! meshes, crate `rove-scene-format`) and draws with wgpu:
@@ -22,6 +23,7 @@
 pub mod camera;
 pub mod draw;
 pub mod gpu;
+pub mod gui;
 pub mod interp;
 pub mod lighting;
 pub mod materials;
@@ -111,6 +113,15 @@ impl Quality {
             Quality::High => 2.0,
         }
     }
+    /// How much of the in-world GUIs a frame draws: the nearest GUIs, the
+    /// quads (boxes, outlines, glyphs) in all, and whether text outlines are drawn.
+    pub fn gui_budget(self) -> gui::Budget {
+        match self {
+            Quality::Low => gui::Budget { guis: 24, quads: 3_000, strokes: false },
+            Quality::Medium => gui::Budget { guis: 64, quads: 10_000, strokes: true },
+            Quality::High => gui::Budget { guis: 128, quads: 20_000, strokes: true },
+        }
+    }
     pub fn lower(self) -> Option<Quality> {
         match self {
             Quality::High => Some(Quality::Medium),
@@ -186,6 +197,10 @@ pub struct Stats {
     pub shadow_map: u32,
     pub width: u32,
     pub height: u32,
+    /// In-world GUIs the scene has, drawn in the last frame, and their quads.
+    pub guis: u32,
+    pub guis_drawn: u32,
+    pub gui_quads: u32,
 }
 
 const SELECTION_RGBA: [u8; 4] = [25, 153, 255, 255];
@@ -232,6 +247,8 @@ pub struct SceneView {
     /// moves with the character from there, so a camera worked out from the last
     /// frame's root doesn't trail the character by a frame.
     external_anchor: Option<Vec3>,
+    /// TextScaled sizes of the GUIs' text, worked out once per box.
+    gui_text: gui::ScaledCache,
 }
 
 impl Default for SceneView {
@@ -263,6 +280,7 @@ impl Default for SceneView {
             predicted_root: 0,
             hide_local: false,
             external_anchor: None,
+            gui_text: gui::ScaledCache::default(),
         }
     }
 }
@@ -879,6 +897,7 @@ impl SceneView {
             list.instances.push(*inst);
         }
 
+        self.build_guis(quality, &env, hidden_group);
         let view_proj = self.camera.view_projection();
         let shadows_on = env.shadows && quality.shadow_size() > 0;
         let reach = quality.shadow_reach();
@@ -904,6 +923,35 @@ impl SceneView {
             params: [env.exposure, if encode_srgb { 1.0 } else { 0.0 }, 1.0 / quality.shadow_size().max(1) as f32, quality.shadow_taps()],
             highlight: [0.0, 0.36, 1.0, texel * 1.5],
         }
+    }
+
+    /// The in-world GUIs of the frame (`list.gui`), on the parts the view has.
+    fn build_guis(&mut self, quality: Quality, env: &lighting::Environment, hidden_group: Option<u32>) {
+        let mut list = std::mem::take(&mut self.list.gui);
+        list.clear();
+        if !self.scene.guis.is_empty() {
+            let v = self.camera.view();
+            let right = Vec3::new(v.x_axis.x, v.y_axis.x, v.z_axis.x);
+            let up = Vec3::new(v.x_axis.y, v.y_axis.y, v.z_axis.y);
+            let back = Vec3::new(v.x_axis.z, v.y_axis.z, v.z_axis.z);
+            let view = gui::View { eye: self.camera.eye, right, up, forward: -back, fov_y: self.camera.fov_y, viewport_h: self.viewport.1 };
+            let mut cache = std::mem::take(&mut self.gui_text);
+            let anchor = |id: u32| {
+                let p = self.scene.parts.get(&id)?;
+                if hidden_group.is_some_and(|g| g != 0 && p.group == g) {
+                    return None;
+                }
+                Some(gui::Anchor { pose: self.pose_of(id)?, size: Vec3::from(p.look.size) })
+            };
+            gui::build(&self.scene.guis, anchor, &view, env, &quality.gui_budget(), &mut cache, &mut list);
+            self.gui_text = cache;
+        }
+        self.list.gui = list;
+    }
+
+    /// Image asset ids the scene's GUIs show (ImageLabel.Image), each once.
+    pub fn gui_images(&self) -> Vec<u64> {
+        gui::image_ids(&self.scene.guis)
     }
 
     /// The explorer id of the part under a point of the canvas (CSS pixels).
@@ -1298,6 +1346,9 @@ impl Viewer {
             quality: self.quality.name().to_string(),
             msaa: self.renderer.samples(),
             shadow_map: if self.quality.shadow_size() > 0 { self.renderer.shadow_size() } else { 0 },
+            guis: self.view.scene.guis.len() as u32,
+            guis_drawn: self.view.list.gui.drawn,
+            gui_quads: self.view.list.gui.quads.len() as u32,
             width: self.width,
             height: self.height,
         }
@@ -1524,6 +1575,35 @@ mod tests {
         assert!(mine.x > 300.0 && mine.x < 980.0 && mine.y > 0.0 && mine.y < 360.0, "{mine:?}");
         v.build(Quality::Medium, true);
         assert!(v.list.opaque.len() >= 5 && !v.list.blended.is_empty());
+    }
+
+    #[test]
+    fn in_world_guis_draw_within_each_quality_and_low_drops_text_outlines() {
+        let (low, mid, high) = (Quality::Low.gui_budget(), Quality::Medium.gui_budget(), Quality::High.gui_budget());
+        assert!(low.guis <= mid.guis && mid.guis <= high.guis);
+        assert!(low.quads <= mid.quads && mid.quads <= high.quads);
+        assert!(!low.strokes && high.strokes);
+        let rec = synth::guis();
+        let mut v = SceneView::new();
+        rec.play(0, 3000.0, &mut v);
+        v.viewport = (1280.0, 720.0);
+        v.update(3000.0);
+        v.update(3016.0);
+        assert!(!v.scene.guis.is_empty());
+        let mut quads = Vec::new();
+        for q in [Quality::Low, Quality::Medium, Quality::High] {
+            v.build(q, true);
+            let list = &v.list.gui;
+            assert!(list.drawn > 0 && list.drawn as usize <= q.gui_budget().guis, "{q:?}: {}", list.drawn);
+            assert!(list.quads.len() <= q.gui_budget().quads);
+            quads.push(list.quads.len());
+        }
+        // Low leaves the text outlines out: fewer quads than Medium.
+        assert!(quads[0] < quads[1], "{quads:?}");
+        // A new generation forgets them.
+        v.apply(&Frame { flags: FLAG_RESET, generation: 99, cursor: 1, records: vec![] }, 3100.0);
+        v.build(Quality::High, true);
+        assert!(v.scene.guis.is_empty() && v.list.gui.quads.is_empty());
     }
 
     #[test]

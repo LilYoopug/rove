@@ -18,6 +18,9 @@
 //!   to four times the radius), keeps the nearest `max_parts`, and writes
 //!   the records that turn what the viewer acknowledged into what the world
 //!   holds now, within a byte and a time budget.
+//! - In-world GUIs (caps `guis`, `live_scene_gui.rs`): the BillboardGuis and
+//!   SurfaceGuis on the parts a view shows (an invisible part a GUI is drawn
+//!   on is shown for it).
 //!
 //! Exactly once over a lossy pull: a pull acknowledging the pending frame
 //! commits it and gets the next; one acknowledging the committed frame (the
@@ -31,6 +34,9 @@ use mlua::Lua;
 use serde_json::{json, Value as Json};
 use std::hash::{Hash, Hasher};
 use std::time::{Duration, Instant};
+
+#[path = "live_scene_gui.rs"]
+mod gui;
 
 /// Hash maps keyed by slots and ids, which every pull reads thousands of times.
 type HashMap<K, V> = std::collections::HashMap<K, V, foldhash::fast::RandomState>;
@@ -102,6 +108,8 @@ pub(crate) struct Caps {
     pub clock: bool,
     /// `CharState` for the local character.
     pub char_state: bool,
+    /// `Gui` / `GuiDel`: BillboardGuis and SurfaceGuis on the parts in view.
+    pub guis: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -258,6 +266,8 @@ pub(crate) struct Tracker {
     workspace: Option<Box<str>>,
     local_character: Option<Box<str>>,
     chars: Vec<Option<CharSlot>>,
+    /// The world's in-world GUIs and the parts they are drawn on (read for views with `guis`).
+    guis: gui::GuiIndex,
     /// Character model id -> character slot.
     char_index: HashMap<Box<str>, u32>,
     /// Humanoid, player and model ids -> character slot (for the sync log).
@@ -1418,6 +1428,8 @@ struct Shown {
     camera: Option<u64>,
     camera_at: Option<Instant>,
     focus: Option<([f32; 3], f32)>,
+    /// GUIs by instance id.
+    guis: HashMap<Box<str>, gui::ShownGui>,
     /// The tracker's `seq` this frame was built at: parts read again since
     /// then are checked, and so are `recheck` (changes a frame had no room for).
     seq: u64,
@@ -1447,6 +1459,7 @@ impl Shown {
 enum Op {
     Part(u32, Option<ShownPart>),
     Char(u32, Option<ShownChar>),
+    Gui(Box<str>, Option<gui::ShownGui>),
 }
 
 struct Pending {
@@ -1479,6 +1492,8 @@ pub(crate) struct View {
     char_state_sent: Option<(u64, Instant)>,
     /// Frames built (the `Clock` record's counter).
     frames: u32,
+    /// What it read of the GUIs it shows.
+    gui_stream: gui::GuiStream,
 }
 
 /// What the build reads from the world for the scalar records.
@@ -1589,6 +1604,7 @@ impl View {
             char_eids: HashMap::default(),
             char_state_sent: None,
             frames: 0,
+            gui_stream: gui::GuiStream::default(),
         }
     }
 
@@ -1629,6 +1645,7 @@ impl View {
         self.meshes.clear();
         self.char_eids.clear();
         self.char_state_sent = None;
+        self.gui_stream.clear();
     }
 
     fn commit(&mut self, pending: Pending) {
@@ -1648,6 +1665,12 @@ impl View {
                 }
                 Op::Char(slot, None) => {
                     c.chars.remove(&slot);
+                }
+                Op::Gui(id, Some(shown)) => {
+                    c.guis.insert(id, shown);
+                }
+                Op::Gui(id, None) => {
+                    c.guis.remove(&id);
                 }
             }
         }
@@ -1729,6 +1752,10 @@ impl View {
                 }
             }
         }
+        if settings.caps.guis && include.parts {
+            let workspace = tracker.workspace.clone();
+            tracker.guis.refresh(&w, workspace.as_deref(), now, false);
+        }
         let focus = tracker.focus_point(&w, &settings.focus).unwrap_or_else(|| self.committed.focus.map_or([0.0; 3], |f| f.0));
         let radius = settings.radius;
         let focus_moved = self.committed.focus.is_none_or(|(p, r)| {
@@ -1759,7 +1786,8 @@ impl View {
                 }
                 continue;
             }
-            if !include.parts || s.hidden {
+            // An invisible part shows only for a GUI drawn on it.
+            if !include.parts || (s.hidden && !(settings.caps.guis && tracker.guis.parts.contains(&*s.id))) {
                 continue;
             }
             let d = distance(s, focus);
@@ -2050,6 +2078,27 @@ impl View {
                     self.char_state_sent = Some((hash, now));
                 }
             }
+        }
+
+        // In-world GUIs, on the parts the viewer holds after this frame.
+        if settings.caps.guis && include.parts && !full {
+            let mut candidates: Vec<gui::Candidate> = Vec::new();
+            for host in &tracker.guis.hosts {
+                let Some(&slot) = tracker.index.get(&*host.part) else { continue };
+                let s = &tracker.slots[slot as usize];
+                let eid = sent_parts.get(&slot).copied().or_else(|| {
+                    self.committed.parts.get(&slot).filter(|p| p.uid == s.uid && wants(&self.want, slot)).map(|p| p.eid)
+                });
+                let Some(part) = eid else { continue };
+                let d = ((s.position[0] - focus[0]).powi(2) + (s.position[1] - focus[1]).powi(2) + (s.position[2] - focus[2]).powi(2)).sqrt();
+                candidates.push(gui::Candidate { host, part, distance: d });
+            }
+            let mut ops = Vec::new();
+            if gui::write(&mut self.gui_stream, &self.committed.guis, candidates, &w, &mut writer, deadline, now, &mut ops) {
+                // What didn't fit comes in the next pull.
+                more = true;
+            }
+            pending.ops.extend(ops.into_iter().map(|(id, shown)| Op::Gui(id, shown)));
         }
 
         if more {

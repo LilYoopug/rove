@@ -2,7 +2,7 @@
 //! shape, many materials, transparency, Neon, meshes (one that fails), and
 //! blocky characters walking about. No real players: the names are made up.
 //!
-//! `showcase()`, `sunset()` and `city(parts)` return recordings in the same
+//! `showcase()`, `sunset()`, `guis()` and `city(parts)` return recordings in the same
 //! format the session worker's recorder writes (`recording.rs`).
 
 use crate::recording::{Event, Meta, Recording};
@@ -158,6 +158,7 @@ struct Synth {
     atmosphere: Atmosphere,
     next: u32,
     focus: Vec3,
+    guis: Vec<fmt::Gui>,
 }
 
 fn look(shape: Shape, size: [f32; 3], color: [u8; 3], material: u16) -> Look {
@@ -177,6 +178,7 @@ impl Synth {
             atmosphere: Atmosphere::default(),
             next: 1,
             focus: Vec3::ZERO,
+            guis: vec![],
         }
     }
 
@@ -320,6 +322,9 @@ impl Synth {
         }
         if let Some(cam) = self.camera_record(0.0) {
             snapshot.push(cam);
+        }
+        for g in &self.guis {
+            snapshot.push(Record::Gui(Box::new(g.clone())));
         }
         let mut t_ms = 0.0f64;
         let mut first = true;
@@ -642,6 +647,146 @@ pub fn city(parts: usize) -> Recording {
     }
     s.character("Player1", "Player One", true, [13, 105, 172], Path::Circle { centre: Vec3::new(7.0, 0.0, 7.0), radius: 30.0, speed: 14.0, phase: 0.0 }, [[245, 205, 48], [13, 105, 172], [75, 151, 75]]);
     s.record(10.0, 10.0, 256 * 1024)
+}
+
+/// In-world GUIs: shop signs and a leaderboard on parts (SurfaceGui), name
+/// plates with health bars and a quest marker over heads and an invisible part
+/// (BillboardGui), text of every alignment, scaled, wrapped and outlined.
+pub fn guis() -> Recording {
+    use fmt::gui::{element_flags as ef, flags as gf, kind, GuiElement, GuiKind, UDim2, ROOT};
+    let mut s = Synth::new(15.0);
+    s.still("Baseplate", look(Shape::Block, [256.0, 1.0, 256.0], [99, 95, 98], 256), Vec3::new(0.0, -0.5, 0.0));
+    let text = |parent: u8, t: &str, size: UDim2, pos: UDim2, color: [u8; 3], flags: u16, align: u8| GuiElement {
+        parent,
+        kind: kind::TEXT,
+        flags,
+        size,
+        position: pos,
+        background: [0, 0, 0, 0],
+        text_color: [color[0], color[1], color[2], 255],
+        text_size: 24,
+        align,
+        text: t.into(),
+        ..GuiElement::default()
+    };
+    let frame = |parent: u8, size: UDim2, pos: UDim2, bg: [u8; 4], corner: f32| GuiElement {
+        parent,
+        kind: kind::FRAME,
+        flags: if corner > 0.0 { ef::CORNER } else { 0 },
+        size,
+        position: pos,
+        background: bg,
+        corner: [0.0, corner],
+        ..GuiElement::default()
+    };
+    let full = UDim2::new(1.0, 0.0, 1.0, 0.0);
+    let centre = 2 | (1 << 4);
+    let mut next_gui = 1u32;
+    let mut gui = |part: u32, kind: GuiKind, elements: Vec<GuiElement>| {
+        let g = fmt::Gui { id: next_gui, kind, part, brightness: 1.0, face: 5, canvas_size: [800.0, 600.0], pixels_per_stud: 50.0, elements, ..fmt::Gui::default() };
+        next_gui += 1;
+        g
+    };
+
+    // A shop stall: a wooden sign with a big outlined title.
+    let stall = s.still("Stall", look(Shape::Block, [12.0, 6.0, 4.0], [160, 95, 53], 512), Vec3::new(-10.0, 3.0, -14.0));
+    let sign = s.still("Sign", look(Shape::Block, [12.0, 3.0, 0.6], [124, 92, 70], 512), Vec3::new(-10.0, 8.5, -12.5));
+    let mut title = text(ROOT, "SHOP", full, UDim2::default(), [255, 214, 64], ef::TEXT_SCALED | ef::BOLD, centre);
+    title.stroke = [60, 30, 10, 255];
+    title.stroke_size = 4;
+    // The sign faces the camera at +Z: its Back face.
+    let mut g = gui(sign, GuiKind::Surface, vec![title]);
+    g.face = 2;
+    g.canvas_size = [600.0, 150.0];
+    s.guis.push(g);
+    let mut prices = gui(stall, GuiKind::Surface, vec![
+        frame(ROOT, UDim2::new(0.9, 0.0, 0.8, 0.0), UDim2::new(0.05, 0.0, 0.1, 0.0), [20, 20, 24, 220], 24.0),
+        text(0, "Sword ........ 100", UDim2::new(1.0, -40.0, 0.3, 0.0), UDim2::new(0.0, 20.0, 0.05, 0.0), [240, 240, 240], ef::TEXT_SCALED, 1 << 4),
+        text(0, "Shield ....... 250", UDim2::new(1.0, -40.0, 0.3, 0.0), UDim2::new(0.0, 20.0, 0.35, 0.0), [240, 240, 240], ef::TEXT_SCALED, 1 << 4),
+        text(0, "Potion ......... 40", UDim2::new(1.0, -40.0, 0.3, 0.0), UDim2::new(0.0, 20.0, 0.65, 0.0), [120, 230, 120], ef::TEXT_SCALED, 1 << 4),
+    ]);
+    prices.face = 2;
+    prices.sizing_mode = 1;
+    s.guis.push(prices);
+
+    // A leaderboard on a dark slab.
+    let board = s.still("Leaderboard", look(Shape::Block, [10.0, 12.0, 1.0], [27, 42, 53], 272), Vec3::new(14.0, 6.0, -16.0));
+    let mut rows = vec![
+        frame(ROOT, full, UDim2::default(), [17, 24, 39, 255], 0.0),
+        frame(0, UDim2::new(1.0, 0.0, 0.14, 0.0), UDim2::default(), [37, 99, 235, 255], 0.0),
+        text(1, "Top Players", full, UDim2::default(), [255, 255, 255], ef::TEXT_SCALED | ef::BOLD, centre),
+    ];
+    for (i, (name, score)) in [("builderman", "12,400"), ("Guest_2", "9,870"), ("Noob_4", "7,215"), ("Player1", "5,002"), ("Builder_3", "1,337")].iter().enumerate() {
+        let y = 0.17 + i as f32 * 0.16;
+        let stripe = if i % 2 == 0 { [31, 41, 55, 255] } else { [17, 24, 39, 0] };
+        rows.push(frame(0, UDim2::new(0.94, 0.0, 0.14, 0.0), UDim2::new(0.03, 0.0, y, 0.0), stripe, 10.0));
+        let row = (rows.len() - 1) as u8;
+        rows.push(text(row, &format!("{}. {name}", i + 1), UDim2::new(0.6, 0.0, 1.0, 0.0), UDim2::new(0.04, 0.0, 0.0, 0.0), [229, 231, 235], 0, 1 << 4));
+        rows.push(text(row, score, UDim2::new(0.35, 0.0, 1.0, 0.0), UDim2::new(0.61, 0.0, 0.0, 0.0), [250, 204, 21], ef::BOLD, 1 | (1 << 4)));
+    }
+    let mut lb = gui(board, GuiKind::Surface, rows);
+    lb.face = 2;
+    lb.canvas_size = [500.0, 600.0];
+    for e in &mut lb.elements {
+        if e.kind == kind::TEXT && e.flags & ef::TEXT_SCALED == 0 {
+            e.text_size = 34;
+        }
+    }
+    s.guis.push(lb);
+
+    // A welcome mat on the floor (Top face).
+    let mat = s.still("Mat", look(Shape::Block, [10.0, 0.2, 4.0], [196, 40, 28], 1312), Vec3::new(0.0, 0.1, 2.0));
+    let mut welcome = gui(mat, GuiKind::Surface, vec![text(ROOT, "WELCOME", full, UDim2::default(), [255, 255, 255], ef::TEXT_SCALED | ef::BOLD, centre)]);
+    welcome.face = 1;
+    welcome.canvas_size = [500.0, 200.0];
+    s.guis.push(welcome);
+
+    // An NPC with a name plate and a health bar over its head.
+    let npc = s.character("Shopkeeper", "Shopkeeper", false, [255, 255, 255], Path::Idle { at: Vec3::new(-10.0, 0.0, -9.0), facing: 0.0, jump: false }, [[204, 142, 105], [13, 105, 172], [40, 40, 40]]);
+    let head = s.chars[npc].parts[2];
+    let mut name = text(ROOT, "Shopkeeper", UDim2::new(1.0, 0.0, 0.6, 0.0), UDim2::default(), [255, 255, 255], ef::TEXT_SCALED | ef::BOLD, centre);
+    name.stroke = [0, 0, 0, 160];
+    name.stroke_size = 1;
+    let mut plate = gui(head, GuiKind::Billboard, vec![
+        name,
+        frame(ROOT, UDim2::new(0.8, 0.0, 0.25, 0.0), UDim2::new(0.1, 0.0, 0.7, 0.0), [30, 30, 30, 200], 6.0),
+        frame(1, UDim2::new(0.72, 0.0, 1.0, 0.0), UDim2::default(), [70, 220, 90, 255], 6.0),
+    ]);
+    plate.size = UDim2::new(5.0, 0.0, 1.4, 0.0);
+    plate.studs_offset = [0.0, 2.6, 0.0];
+    plate.max_distance = 120.0;
+    s.guis.push(plate);
+
+    // A quest marker over an invisible part, always on top, fixed pixel size.
+    let mut hidden = look(Shape::Block, [1.0, 1.0, 1.0], [255, 255, 255], 256);
+    hidden.transparency = 255;
+    let marker = s.add("QuestAnchor", hidden, Motion::Bob { base: Cf::at(Vec3::new(6.0, 7.0, -8.0)), height: 0.8, period: 2.0 });
+    let mut bang = text(ROOT, "!", full, UDim2::default(), [255, 221, 0], ef::TEXT_SCALED | ef::BOLD, centre);
+    bang.stroke = [0, 0, 0, 255];
+    bang.stroke_size = 3;
+    let mut quest = gui(marker, GuiKind::Billboard, vec![bang, text(ROOT, "New quest", UDim2::new(1.0, 60.0, 0.0, 22.0), UDim2::new(-0.5, -30.0, 1.0, 0.0), [255, 255, 255], ef::BOLD, centre)]);
+    quest.size = UDim2::new(0.0, 48.0, 0.0, 64.0);
+    quest.flags = gf::ALWAYS_ON_TOP;
+    for e in &mut quest.elements {
+        e.stroke = [0, 0, 0, 255];
+        e.stroke_size = e.stroke_size.max(2);
+        e.text_size = 20;
+    }
+    s.guis.push(quest);
+
+    // A wrapped notice on a post.
+    let post = s.still("Notice", look(Shape::Block, [5.0, 4.0, 0.4], [226, 220, 188], 1312), Vec3::new(2.0, 4.0, -14.0));
+    let mut notice = gui(post, GuiKind::Surface, vec![
+        text(ROOT, "Rules", UDim2::new(1.0, 0.0, 0.25, 0.0), UDim2::default(), [60, 40, 20], ef::TEXT_SCALED | ef::BOLD, centre),
+        text(ROOT, "Be kind to other players. No exploiting. Have fun out there!", UDim2::new(0.9, 0.0, 0.7, 0.0), UDim2::new(0.05, 0.0, 0.27, 0.0), [40, 30, 20], ef::TEXT_WRAPPED, 0),
+    ]);
+    notice.face = 2;
+    notice.canvas_size = [400.0, 320.0];
+    notice.elements[1].text_size = 30;
+    s.guis.push(notice);
+
+    s.character("Player1", "Player One", true, [13, 105, 172], Path::Idle { at: Vec3::new(0.0, 0.0, 6.0), facing: 0.0, jump: false }, [[245, 205, 48], [13, 105, 172], [75, 151, 75]]);
+    s.record(6.0, 10.0, 16 * 1024)
 }
 
 /// The fixtures the demo ships: (file name, recording).
