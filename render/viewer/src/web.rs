@@ -282,6 +282,12 @@ impl Viewer {
         self.inner.as_ref().map_or(1024, |i| i.viewer.image_cap())
     }
 
+    /// The most pixels a side image `id` should be decoded at (a clothing
+    /// template comes whole; the renderer scales it after padding its faces).
+    pub fn image_cap_for(&self, id: f64) -> u32 {
+        self.inner.as_ref().map_or(1024, |i| i.viewer.image_cap_for(id.max(0.0) as u64))
+    }
+
     /// An image the page decoded (`createImageBitmap`, then a canvas's
     /// `getImageData`): its straight RGBA pixels, `width` x `height`, for asset `id`.
     pub fn add_image_rgba(&mut self, id: f64, width: u32, height: u32, rgba: &[u8]) -> Result<(), JsValue> {

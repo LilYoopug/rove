@@ -1461,6 +1461,20 @@ impl Viewer {
         budget_cap(base, self.renderer.image_bytes, IMAGE_BUDGET)
     }
 
+    /// The most pixels a side the page should decode image `id` at. A Shirt's or Pants'
+    /// template (585 x 559) comes whole: scaling it down before its faces are grown into
+    /// the see-through space between them (`textures::pad_template`) would blend that
+    /// space into every face's edge (a thin line of skin along sleeves and trouser legs);
+    /// `add_image_rgba` scales it to `image_cap` after padding.
+    pub fn image_cap_for(&self, id: u64) -> u32 {
+        let cap = self.image_cap();
+        if self.view.scene.looks.values().any(|l| l.shirt == id || l.pants == id) {
+            cap.max(1024).min(self.gpu.max_texture.max(1))
+        } else {
+            cap
+        }
+    }
+
     /// An image's straight (not premultiplied) RGBA pixels for asset `id`,
     /// decoded by the page; scaled down to the cap, uploaded with its mip levels.
     pub fn add_image_rgba(&mut self, id: u64, width: u32, height: u32, rgba: &[u8]) -> Result<(), String> {

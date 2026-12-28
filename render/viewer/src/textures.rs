@@ -227,6 +227,12 @@ pub fn decode(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
             use zune_jpeg::zune_core::{colorspace::ColorSpace, options::DecoderOptions};
             let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGBA);
             let mut decoder = zune_jpeg::JpegDecoder::new_with_options(std::io::Cursor::new(bytes), options);
+            // The size from the frame header first: a huge image is refused before any pixel is decoded.
+            decoder.decode_headers().map_err(|e| format!("That JPEG can't be read: {e:?}"))?;
+            let (w, h) = decoder.dimensions().ok_or("That JPEG can't be read")?;
+            if w == 0 || h == 0 || w as u32 > MAX_SIDE || h as u32 > MAX_SIDE {
+                return Err(format!("An image of {w} x {h} pixels can't be shown"));
+            }
             let pixels = decoder.decode().map_err(|e| format!("That JPEG can't be read: {e:?}"))?;
             let (w, h) = decoder.dimensions().ok_or("That JPEG can't be read")?;
             let (w, h) = (w as u32, h as u32);
@@ -409,5 +415,20 @@ mod tests {
         assert_eq!(px, vec![255, 0, 0, 255, 0, 255, 0, 128]);
         assert!(decode(b"nope").is_err());
         assert!(decode(&png[..20]).is_err());
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn a_huge_jpeg_is_refused_from_its_header() {
+        // SOI, a baseline frame header of 8192 x 16 (one component), a Huffman table, then SOS.
+        let mut jpeg = vec![0xff, 0xd8, 0xff, 0xc0, 0, 11, 8, 0, 16, 0x20, 0x00, 1, 1, 0x11, 0];
+        jpeg.extend_from_slice(&[0xff, 0xc4, 0, 20, 0x00, 1]);
+        jpeg.extend_from_slice(&[0; 15]);
+        jpeg.push(0);
+        jpeg.extend_from_slice(&[0xff, 0xda, 0, 8, 1, 1, 0x00, 0, 63, 0]);
+        jpeg.extend_from_slice(&[0; 64]);
+        jpeg.extend_from_slice(&[0xff, 0xd9]);
+        let error = decode(&jpeg).unwrap_err();
+        assert!(error.contains("8192 x 16"), "{error}");
     }
 }
