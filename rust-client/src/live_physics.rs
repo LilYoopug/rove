@@ -10703,6 +10703,60 @@ mod tests {
     }
 
     #[test]
+    fn a_scene_at_the_collider_cap_builds_the_same_world_with_remembered_mesh_outcomes() {
+        // Plain parts fill the scene to just under the cap, so the first
+        // meshes fit and the rest are refused. Rebuild after moving some:
+        // a memo that remembers the refusals must build the very world a
+        // fresh memo builds, while skipping the refused meshes' tessellation.
+        use serde_json::json;
+        let mut parents = test_parents();
+        parents.insert("MeshPart".into(),"BasePart".into());
+        let mut source = received_world(7.).to_snapshot();
+        let nodes = source["nodes"].as_array_mut().unwrap();
+        let config = crate::physical_config::tests::platform_hex(5);
+        for i in 0..65_500u32 {
+            nodes.push(json!({"id":format!("p{i}"),"class_name":"Part","parent":"1:4",
+                "properties":{"Anchored":true,"CanCollide":true,"Size":[1,1,1],
+                    "CFrame":{"position":[(i%256)*2,100+(i/256)*2,40],"rotation_id":2}}}));
+        }
+        for i in 0..24 {
+            nodes.push(json!({"id":format!("mesh{i}"),"class_name":"MeshPart","parent":"1:4",
+                "properties":{"Anchored":true,"CanCollide":true,"Size":[24+i%3,2,4],
+                    "CFrame":{"position":[i%8*30,5,i/8*10],"rotation_id":2},
+                    "PhysicalConfigData":{"$bytes_hex":config}}}));
+        }
+        let mut store = rove_client_core::world::WorldStore::from_snapshot(&source).unwrap();
+        let build = |memo:&mut ColliderMemo, view:&rove_client_core::world::WorldView| {
+            let (surfaces,_) = received_surfaces_memo(view,&parents,None,None,None,memo);
+            memo.finish_world(surfaces)
+        };
+        let mut kept = ColliderMemo::default();
+        let mut skips = 0;
+        for step in 0..3u32 {
+            if step > 0 {
+                // Move a few meshes and one part; the rest keep their records.
+                let seq = 10 + step * 100;
+                let mut actions:Vec<_> = (0..4u32).map(|j| json!({"sequence":seq+j,"kind":"set","id":format!("mesh{}",j*6),
+                    "fields":{"CFrame":{"position":[j*6%8*30,5+step,j*6/8*10],"rotation_id":2}}})).collect();
+                actions.push(json!({"sequence":seq+4,"kind":"set","id":"p0",
+                    "fields":{"CFrame":{"position":[0,100+step,40],"rotation_id":2}}}));
+                store.apply_delta(&json!({"version":1,"delta":true,"sequence":seq+4,"actions":actions})).unwrap();
+            }
+            let view = store.view();
+            let before = kept.outcome_skips;
+            let remembered = build(&mut kept,&view);
+            skips += kept.outcome_skips - before;
+            let fresh = build(&mut ColliderMemo::default(),&view);
+            assert_eq!(remembered.len(),fresh.len(),"step {step}");
+            for i in 0..fresh.len() as u32 { assert_eq!(remembered.collider(i),fresh.collider(i),"step {step} collider {i}"); }
+            assert!(fresh.len() >= 65_500 && fresh.len() <= 65_537,"{}",fresh.len());
+        }
+        // The cap refused some meshes, and the rebuilds skipped them.
+        assert!(!kept.mesh_outcomes.is_empty());
+        assert!(skips > 0);
+    }
+
+    #[test]
     fn loose_mesh_cache_respects_weld_creation_and_release() {
         use serde_json::json;
         let mut source = received_world(7.).to_snapshot();
