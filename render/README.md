@@ -30,7 +30,7 @@ use low-facet meshes, and a mesh asset of 192+ triangles gets a simplified index
 on a 14-cell grid, same vertex buffer) drawn when the part is under half that size on screen. Opaque batches put
 still parts before moving ones and sort near to far; the instance buffer is uploaded in 16 KiB chunks, only those
 that changed. Every part is still a pick and camera-wall target. The stream's `max_parts` follows the quality
-(12k / 24k / 40k; the worker's default is 20k) and the worker keeps and sends parts by apparent size (distance over
+(6k / 24k / 40k; the worker's default is 20k) and the worker keeps and sends parts by apparent size (distance over
 radius), meshes of the biggest-looking parts first. `viewer.stats()` reports `build_ms` (CPU), `gpu_ms` (WebGPU
 and native; 0 on WebGL2), `culled`, `lod_dropped`, `low_poly`, `shadow_casters` and `uploaded`;
 `cargo run --release --example build_bench -- <recording>` times the CPU side.

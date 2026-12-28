@@ -166,10 +166,12 @@ impl Quality {
     }
     /// The parts a view asks its stream for at most (`scene.subscribe`'s
     /// `max_parts`): the screen-size LOD keeps a big place cheap to draw, so
-    /// this only bounds memory and the stream's work.
+    /// this only bounds memory and the stream's work. Low keeps the stream's
+    /// old cap (6000): every frame still walks every part the scene holds, and
+    /// Low is the slow device's tier.
     pub fn part_budget(self) -> u32 {
         match self {
-            Quality::Low => 12_000,
+            Quality::Low => 6_000,
             Quality::Medium => 24_000,
             Quality::High => 40_000,
         }
