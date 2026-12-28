@@ -463,6 +463,20 @@ pub fn drain(lua: &Lua) -> Json {
     Json::Array(state.events.drain(..).collect())
 }
 
+impl crate::runtime_owner::Runtime {
+    /// The sources `queue_on_teleport` holds, oldest first, for the session
+    /// the teleport goes to (`live_runtime::TeleportSettings`).
+    pub(crate) fn teleport_queue_sources(&mut self) -> Result<Vec<String>, String> {
+        Ok(self
+            .with_host_world(|lua, _| {
+                Ok(lua.app_data_ref::<StateRef>().map_or_else(Vec::new, |state| {
+                    state.borrow().queued.iter().map(|(_, source)| source.clone()).collect()
+                }))
+            })?
+            .unwrap_or_default())
+    }
+}
+
 /// Applies a desktop/UI host command, including replies to suspended console
 /// input calls and acknowledgement of queued teleport source.
 pub fn command(lua: &Lua, command: &Json) -> Result<Json, String> {

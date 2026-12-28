@@ -66,8 +66,14 @@ impl crate::rust_host::client_data::BadgeAwardReader for SessionAwards {
 }
 
 /// Owned by one launch, never by the process or a public session report.
+/// The second slot carries the executor's `queue_on_teleport` sources (for
+/// the same account, to whichever place the teleport goes) into the next
+/// session, which runs them once and starts with an empty queue.
 #[derive(Clone, Default)]
-pub struct TeleportSettings(Arc<Mutex<Option<(u64, i64, TeleportPayload)>>>);
+pub struct TeleportSettings(
+    Arc<Mutex<Option<(u64, i64, TeleportPayload)>>>,
+    Arc<Mutex<Option<(u64, Vec<String>)>>>,
+);
 
 pub(crate) struct TeleportPayload {
     pub settings: serde_json::Map<String, Value>,
@@ -104,6 +110,23 @@ impl RuntimeConfig {
         let settings = vm.export_teleport_settings().ok().flatten();
         if let Ok(mut slot) = store.0.lock() {
             *slot = settings.map(|data| (user, universe, data));
+        }
+        let queued = vm.teleport_queue_sources().unwrap_or_default();
+        if let Ok(mut slot) = store.1.lock() {
+            *slot = (!queued.is_empty()).then_some((user, queued));
+        }
+    }
+
+    /// The `queue_on_teleport` sources the previous session of this account
+    /// handed over, once.
+    #[cfg(feature = "rust-host")]
+    fn take_teleport_queue(&self) -> Vec<String> {
+        let (Some(store), Some((user, _))) = (&self.teleport_settings, self.teleport_scope) else {
+            return Vec::new();
+        };
+        match store.1.lock().ok().and_then(|mut slot| slot.take()) {
+            Some((owner, sources)) if owner == user => sources,
+            _ => Vec::new(),
         }
     }
 
@@ -3158,6 +3181,27 @@ fn vm_loop(
                     } else if job.is_none() {
                         return Err("submitted source has no job id".into());
                     }
+                    // What the executor queued with queue_on_teleport in
+                    // the server it teleported from runs here, once, as
+                    // its own executor jobs (a real executor runs them when
+                    // it attaches to the new server).
+                    #[cfg(feature = "rust-host")]
+                    for queued in config.take_teleport_queue() {
+                        let response = vm.as_mut().unwrap().call(json!({"op":"execute",
+                            "timeout_ms":VM_SLICE_MS,"resume_across_frames":true,"source":queued}))?;
+                        observe_integrity_response(integrity, &response);
+                        forward_remote_io(
+                            vm.as_mut().unwrap(),
+                            remote_client_replies,
+                            remote_server_events,
+                            movement_intents,
+                            input_actions,
+                            remote_server,
+                        )?;
+                        if response["state_lost"] == true {
+                            return Err("queued teleport script lost the VM state".into());
+                        }
+                    }
                 }
             }
             }
@@ -4434,6 +4478,90 @@ mod tests {
             let empty = create(&source).export_teleport_settings().unwrap().unwrap();
             assert!(empty.settings.is_empty() && empty.screen.is_none());
         }
+    }
+
+    #[test]
+    #[cfg(feature = "rust-host")]
+    fn queue_on_teleport_sources_cross_to_the_same_accounts_next_session_once() {
+        let config = RuntimeConfig::owned_fixture("").with_teleport_settings(TeleportSettings::default());
+        let create = |config: &RuntimeConfig| {
+            let mut snapshot: Value = serde_json::from_str(include_str!(
+                "../../tools/fixtures/rust-rewrite/compact/snapshot.json"
+            )).unwrap();
+            snapshot["initial_replication_complete"] = json!(true);
+            config.create_vm(snapshot, None).unwrap()
+        };
+        let mut source = config.clone();
+        source.bind_teleport_scope(7, 123);
+        let mut vm = create(&source);
+        successful(&vm.call(json!({"op":"execute","timeout_ms":500,"source":r#"
+            queue_on_teleport("getgenv().first = 1")
+            queueonteleport("getgenv().second = 2")
+        "#})).unwrap()).unwrap();
+        // Another account's next session gets nothing, and the handoff is gone.
+        source.save_teleport_settings(&mut vm);
+        let mut other = config.clone();
+        other.bind_teleport_scope(8, 123);
+        assert!(other.take_teleport_queue().is_empty());
+        let mut target = config.clone();
+        target.bind_teleport_scope(7, 999);
+        assert!(target.take_teleport_queue().is_empty());
+        // The same account, in any experience, gets them in order, once.
+        source.save_teleport_settings(&mut vm);
+        assert_eq!(target.take_teleport_queue(), vec!["getgenv().first = 1".to_owned(), "getgenv().second = 2".to_owned()]);
+        assert!(target.take_teleport_queue().is_empty());
+        // A session whose queue was cleared hands over nothing, and drops an
+        // older handoff no session took.
+        source.save_teleport_settings(&mut vm);
+        successful(&vm.call(json!({"op":"execute","timeout_ms":500,"source":"clearteleportqueue()"})).unwrap()).unwrap();
+        source.save_teleport_settings(&mut vm);
+        assert!(target.take_teleport_queue().is_empty());
+    }
+
+    #[test]
+    #[cfg(feature = "rust-host")]
+    fn queued_teleport_scripts_run_once_in_the_next_live_session() {
+        let settings = TeleportSettings::default();
+        let mut snapshot: Value = serde_json::from_str(include_str!(
+            "../../tools/fixtures/rust-rewrite/compact/snapshot.json"
+        )).unwrap();
+        snapshot["initial_replication_complete"] = json!(true);
+        let mut source = RuntimeConfig::owned_fixture("").with_teleport_settings(settings.clone());
+        source.bind_teleport_scope(7, 123);
+        let mut vm = source.create_vm(snapshot.clone(), None).unwrap();
+        successful(&vm.call(json!({"op":"execute","timeout_ms":500,"source":r#"
+            queue_on_teleport("getgenv().fromQueue = (getgenv().fromQueue or 0) + 1; getgenv().queuedIdentity = getthreadidentity()")
+        "#})).unwrap()).unwrap();
+        source.save_teleport_settings(&mut vm);
+
+        let control = crate::dashboard::DashboardControl::new();
+        let mut config = RuntimeConfig::interactive(32, control.clone()).unwrap().with_teleport_settings(settings);
+        config.bind_teleport_scope(7, 456);
+        let engine = LiveRuntime::new(config, "queued-teleport-fixture".into()).unwrap();
+        engine.mailbox.push(Frame::Init(snapshot)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !control.ready() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(control.ready(), "live VM did not accept dashboard commands");
+        let probe = "task.wait(); return getgenv().fromQueue or 0, #getteleportqueue(), getgenv().queuedIdentity or 0";
+        let mut seen = None;
+        while seen.is_none() && Instant::now() < deadline {
+            control.execute(probe.into()).unwrap();
+            std::thread::sleep(Duration::from_millis(20));
+            for event in control.drain_events() {
+                let jobs = event["reply"]["completed_jobs"].as_array().cloned().unwrap_or_default();
+                for values in std::iter::once(event["reply"]["values"].clone()).chain(jobs.iter().map(|j| j["values"].clone())) {
+                    if values.as_array().is_some_and(|v| v.len() == 3 && v[0].as_f64() == Some(1.0)) {
+                        seen = Some(values);
+                    }
+                }
+            }
+        }
+        let report = engine.finish();
+        // Ran once, at the executor's identity, and the new queue starts empty.
+        assert_eq!(seen, Some(json!([1.0, 0.0, 8.0])), "{report}");
+        assert_eq!(report["ok"], true, "{report}");
     }
 
     #[test]
