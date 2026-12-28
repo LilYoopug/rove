@@ -2,7 +2,8 @@
 
 the original notices stay with the files:
 
-- `vendor/Tovek/LICENSE.txt`: MIT notice for the optional Tovek decompiler (V3, tag `v3.0`; same MIT terms as V2.7). `vendor/decompiler-installation.json` records the locally validated revision and checksum; the backend executable is not bundled.
+- `vendor/Tovek/LICENSE.txt`: MIT notice for the optional Tovek decompiler (V3, tag `v3.0`; same MIT terms as V2.7). `vendor/decompiler-installation.json` records the locally validated revision and checksums; the macOS arm64 build is checked in, the Linux build is installed beside it.
+- `vendor/Tovek/LIBRARY-NOTICES.md`: Tovek V3's binary holds a table of function hashes and variable names from public Luau libraries (MIT, Apache-2.0, MPL-2.0, BSD-3-Clause, Zlib; no source text), used to name variables in decompiled output. This is upstream's `docs/library/NOTICES.md` at `v3.0`, with the authors and licence texts.
 - `vendor/luau`: official luau vm and compiler; `LICENSE.txt` and `lua_LICENSE.txt`.
 - `rust-runtime-sys/vendor/mlua-sys`: pinned rust ffi dependency, mit license; the small compatibility change is documented in `PATCHES.md`.
 - `rust-runtime-sys/vendor/luau-Require`: optional official luau require library, with its own license and pinned source record.

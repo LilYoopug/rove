@@ -24,4 +24,4 @@ the [windows workflow](https://github.com/alexkkork/roblox-client/actions/workfl
 
 these are offline build and runtime checks, not a new live sunc score or a live windows game-session test.
 
-the optional decompiler needs the separately installed Tovek V3 backend. this repo includes its MIT notice and pinned installation metadata, not the executable.
+the optional decompiler uses the pinned Tovek V3 backend. this repo includes its MIT notice, the library notices for its name table, the pinned installation metadata and the macOS arm64 build; other platforms install theirs beside it.
