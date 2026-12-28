@@ -142,6 +142,7 @@ pub mod small_map;
 pub mod override_map;
 pub mod world;
 pub(crate) mod web_lookup;
+pub(crate) mod voice_chat;
 pub(crate) mod world_aliases;
 mod wrap_preview;
 

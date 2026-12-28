@@ -574,6 +574,14 @@ pub(crate) struct CameraObservation {
 pub(crate) fn viewport_size(ctx: &WorldRef, id: &str) -> [f64; 2] {
     surface(ctx, id).viewport()
 }
+/// The CurrentCamera, once it is the one the client keeps: not the camera this
+/// client made for itself while the place's own may still replace it.
+pub(crate) fn settled_camera(ctx: &WorldRef) -> Option<String> {
+    let id = current(ctx)?;
+    let w = ctx.borrow();
+    let complete = w.snapshot.get("initial_replication_complete").and_then(Json::as_bool) == Some(true);
+    ((w.camera_state.made.is_none() || complete) && w.nodes.is_live(&id)).then_some(id)
+}
 /// Stable accessor for the client-owned CurrentCamera.
 pub(crate) fn current_camera(ctx: &WorldRef) -> Option<String> {
     current(ctx)

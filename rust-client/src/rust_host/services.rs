@@ -455,12 +455,6 @@ fn chat_set_bubble_chat_settings(_: &Lua, _: &WorldRef, _: &str, args: MultiValu
     }
     Ok(MultiValue::new())
 }
-fn voice_is_enabled_for_user(_: &Lua, _: &WorldRef, _: &str, args: MultiValue) -> mlua::Result<MultiValue> {
-    if args.is_empty() || matches!(args.front(), Some(Value::Nil)) {
-        return Err(mlua::Error::RuntimeError("Argument 1 missing or nil".into()));
-    }
-    Ok(MultiValue::from_vec(vec![Value::Boolean(false)]))
-}
 
 fn ensure_enums(lua: &Lua) -> mlua::Result<()> {
     if matches!(lua.globals().get::<Value>("Enum")?, Value::Nil) {
@@ -1666,39 +1660,7 @@ fn players(
             // unknown id gives nil. Only a missing argument or an uncastable
             // value errors ("Unable to cast string to User"); extra
             // arguments are ignored.
-            let requested = match values.first() {
-                None | Some(Value::Nil) => {
-                    return Err(mlua::Error::RuntimeError("Argument 1 missing or nil".into()))
-                }
-                Some(value @ Value::UserData(_)) => super::scoped_user::argument(ctx, Some(value))?
-                    .ok_or_else(|| mlua::Error::runtime(format!("Unable to cast {} to User", world::luau_typeof(lua, value))))? as f64,
-                Some(Value::Integer(value)) => *value as f64,
-                Some(Value::Number(value)) => value.trunc(),
-                Some(Value::Boolean(value)) => f64::from(u8::from(*value)),
-                Some(Value::String(text)) => match text
-                    .to_str()
-                    .ok()
-                    .and_then(|t| t.trim().parse::<f64>().ok())
-                    .filter(|n| n.is_finite())
-                {
-                    Some(n) => n.trunc(),
-                    None => {
-                        return Err(mlua::Error::RuntimeError(
-                            "Unable to cast string to User".into(),
-                        ))
-                    }
-                },
-                Some(Value::Table(table)) => {
-                    let kind = if table.raw_len() > 0 { "Array" } else { "Dictionary" };
-                    return Err(mlua::Error::RuntimeError(format!("Unable to cast {kind} to User")));
-                }
-                Some(other) => {
-                    return Err(mlua::Error::RuntimeError(format!(
-                        "Unable to cast {} to User",
-                        world::luau_typeof(lua, other)
-                    )))
-                }
-            };
+            let requested = user_argument(lua, ctx, values.first())?;
             let found = list().into_iter().find(|player| {
                 world::get_property(ctx, player, "UserId")
                     .ok()
@@ -10142,6 +10104,45 @@ fn register_method_if_absent(
     world::register_method(ctx, class, name, method);
 }
 
+/// A `User` parameter as Roblox's reflection casts it (checked on a real client):
+/// 1.5 -> 1, "123" -> 123, true -> 1, a scoped User -> its id; nil or nothing gives
+/// "Argument 1 missing or nil" and other values "Unable to cast <type> to User".
+pub(super) fn user_argument(lua: &Lua, ctx: &WorldRef, value: Option<&Value>) -> mlua::Result<f64> {
+    Ok(match value {
+        None | Some(Value::Nil) => {
+            return Err(mlua::Error::RuntimeError("Argument 1 missing or nil".into()))
+        }
+        Some(value @ Value::UserData(_)) => super::scoped_user::argument(ctx, Some(value))?
+            .ok_or_else(|| mlua::Error::runtime(format!("Unable to cast {} to User", world::luau_typeof(lua, value))))? as f64,
+        Some(Value::Integer(value)) => *value as f64,
+        Some(Value::Number(value)) => value.trunc(),
+        Some(Value::Boolean(value)) => f64::from(u8::from(*value)),
+        Some(Value::String(text)) => match text
+            .to_str()
+            .ok()
+            .and_then(|t| t.trim().parse::<f64>().ok())
+            .filter(|n| n.is_finite())
+        {
+            Some(n) => n.trunc(),
+            None => {
+                return Err(mlua::Error::RuntimeError(
+                    "Unable to cast string to User".into(),
+                ))
+            }
+        },
+        Some(Value::Table(table)) => {
+            let kind = if table.raw_len() > 0 { "Array" } else { "Dictionary" };
+            return Err(mlua::Error::RuntimeError(format!("Unable to cast {kind} to User")));
+        }
+        Some(other) => {
+            return Err(mlua::Error::RuntimeError(format!(
+                "Unable to cast {} to User",
+                world::luau_typeof(lua, other)
+            )))
+        }
+    })
+}
+
 /// The local player's UserId, if there is one.
 pub(super) fn player_user_id_of_local(ctx: &WorldRef) -> Option<i64> {
     local_player_id(ctx).map(|id| player_user_id(ctx, &id))
@@ -10577,7 +10578,6 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     world::register_method(ctx, "TestService", "Message", test_service_message);
     world::register_method(ctx, "AssetService", "GetGamePlacesAsync", service_pages::places);
     world::register_method(ctx, "Chat", "SetBubbleChatSettings", chat_set_bubble_chat_settings);
-    world::register_method(ctx, "VoiceChatService", "IsVoiceEnabledForUserIdAsync", voice_is_enabled_for_user);
     for (name, method) in [
         ("GetTranslatorForPlayer", loc_translator as world::Method),
         ("GetTranslatorForPlayerAsync", loc_translator_async),
