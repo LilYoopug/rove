@@ -178,6 +178,62 @@ fn argument_type_errors_match_the_named_shape() -> mlua::Result<()> {
     .exec()
 }
 
+// --- fidelity probes (independent verification against the sUNC contract) ---
+
+/// With two hooks chained, each hook body runs on its own hook thread;
+/// is_hook_thread() is true in both, and get_original_thread() resolves to the
+/// root calling (main) thread through the hook-thread chain.
+#[test]
+fn probe_nested_hooks_resolve_original_thread_to_the_root() -> mlua::Result<()> {
+    let (lua, _sched) = fixture();
+    lua.load(
+        r#"
+        local main = getcurrentthread()
+        local function target() end
+        local seen = {}
+        local cb1
+        cb1 = oth.hook(target, function(...)
+            seen.h1_is_hook = oth.is_hook_thread()
+            seen.h1_orig = oth.get_original_thread()
+            return cb1(...)
+        end)
+        local cb2
+        cb2 = oth.hook(target, function(...)
+            seen.h2_is_hook = oth.is_hook_thread()
+            seen.h2_orig = oth.get_original_thread()
+            return cb2(...)
+        end)
+        target()
+        assert(seen.h2_is_hook == true, "outer hook runs on a hook thread")
+        assert(seen.h2_orig == main, "outer hook original thread is the calling (main) thread")
+        assert(seen.h1_is_hook == true, "inner hook runs on a hook thread")
+        assert(seen.h1_orig == main, "inner hook original thread resolves through the chain to main")
+    "#,
+    )
+    .exec()
+}
+
+/// get_root_callback() returns the true, unhooked original even while hooks are
+/// installed, and calling it does not run any hook body (is_hook_thread stays
+/// false on the calling thread).
+#[test]
+fn probe_root_callback_bypasses_all_hooks() -> mlua::Result<()> {
+    let (lua, _sched) = fixture();
+    lua.load(
+        r#"
+        local function target(x) return "O:" .. x end
+        oth.hook(target, function(x) error("hook must not run via root") end)
+        local root = oth.get_root_callback()
+        local original = root(target)
+        assert(original("q") == "O:q", "root callback reaches the unhooked original")
+        -- An unhooked function: root hands it straight back.
+        local plain = function() return 1 end
+        assert(root(plain) == plain, "root callback of an unhooked target is the target itself")
+    "#,
+    )
+    .exec()
+}
+
 #[test]
 fn returned_callbacks_are_executor_closures() -> mlua::Result<()> {
     let (lua, _sched) = fixture();

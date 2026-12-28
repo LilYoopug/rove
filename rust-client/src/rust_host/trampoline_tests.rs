@@ -182,6 +182,65 @@ fn trampoline_call_is_an_executor_closure() -> mlua::Result<()> {
         .exec()
 }
 
+// --- fidelity probes (independent verification against the sUNC contract) ---
+
+/// A fixture with the identity/caller/script oracles installed so the forged
+/// context and its restoration can be observed from Luau.
+fn fixture_with_oracles() -> (Lua, scheduler::SchedulerRef) {
+    let lua = Lua::new();
+    let sched = Rc::new(RefCell::new(Scheduler::new()));
+    scheduler::install(&lua, &sched).unwrap();
+    errors::install(&lua).unwrap();
+    closures::install(&lua).unwrap();
+    crate::rust_host::script_threads::install(&lua).unwrap();
+    (lua, sched)
+}
+
+/// The forged identity/caller/script are visible inside the target, and the
+/// caller's own context is untouched after trampoline_call returns (the target
+/// runs on a fresh thread, per the contract).
+#[test]
+fn probe_forged_context_is_isolated_to_the_target_thread() -> mlua::Result<()> {
+    let (lua, _sched) = fixture_with_oracles();
+    lua.load(
+        r#"
+        local before_id = getidentity()
+        local before_caller = checkcaller()
+        local before_script = getcallingscript()
+        local function target() return getidentity(), checkcaller(), getcallingscript() end
+        local ok, id, caller, scr = trampoline_call(target, {{}}, { identity = 4 })
+        assert(ok == true, "ok")
+        assert(id == 4, "forged identity inside target, got " .. tostring(id))
+        assert(type(caller) == "boolean", "checkcaller returns a boolean inside the target")
+        -- caller context must be unchanged afterwards
+        assert(getidentity() == before_id, "caller identity restored, got " .. tostring(getidentity()))
+        assert(checkcaller() == before_caller, "caller checkcaller restored")
+        assert(getcallingscript() == before_script, "caller script restored")
+    "#,
+    )
+    .exec()
+}
+
+/// debug.getinfo levels above the forged frames climb into the real stack
+/// without crashing, and an out-of-range level returns nil (Luau behaviour).
+#[test]
+fn probe_getinfo_above_forged_frames_is_safe() -> mlua::Result<()> {
+    let (lua, _sched) = fixture_with_oracles();
+    lua.load(
+        r#"
+        local function target()
+            -- Deep level beyond the forged frames must not panic; Luau returns nil.
+            local deep = debug.getinfo(50)
+            return deep == nil
+        end
+        local ok, nilled = trampoline_call(target, {{ source = "=S", currentLine = 1 }})
+        assert(ok == true, "target ran, got " .. tostring(nilled))
+        assert(nilled == true, "out-of-range debug.getinfo returns nil, not a crash")
+    "#,
+    )
+    .exec()
+}
+
 #[test]
 fn multiple_forged_frames_report_in_order() -> mlua::Result<()> {
     let (lua, _sched) = fixture();

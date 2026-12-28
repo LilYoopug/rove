@@ -252,3 +252,91 @@ fn isexecutorclosure_classifies_the_hook_globals() -> mlua::Result<()> {
     .exec()?;
     Ok(())
 }
+
+// --- fidelity probes (independent verification against the sUNC contract) ---
+
+/// PreservedInfo.Connection must expose the full getconnections Connection shape
+/// (Enabled, ForeignState, LuaConnection, Function, Thread, Connected) and every
+/// field must equal getconnections(sig)[Index].<field>. Contract: PreservedInfo
+/// = { Connection, Index } with Connection the same shape getconnections returns.
+#[test]
+fn probe_preserved_info_connection_full_shape_matches_getconnections() -> mlua::Result<()> {
+    let (lua, world, sched) = fixture();
+    put_signal(&lua, &world, "sig");
+    lua.load(
+        r#"
+        _G.cap = nil
+        _G.cb = function() end
+        sig:Connect(_G.cb)
+        hooksignal(sig, function(info, ...)
+            local c = info.Connection
+            _G.cap = {
+                Index = info.Index,
+                InfoFunction = info.Function,
+                Connected = c.Connected,
+                Enabled = c.Enabled,
+                ForeignState = c.ForeignState,
+                LuaConnection = c.LuaConnection,
+                Function = c.Function,
+                Thread = c.Thread,
+                tostr = tostring(c),
+                fntype = typeof(c.Function),
+            }
+        end)
+    "#,
+    )
+    .exec()?;
+    fire(&lua, &world, "inst", "Event", MultiValue::new())?;
+    drain(&lua, &sched);
+    lua.load(
+        r#"
+        local cap = _G.cap
+        assert(cap ~= nil, "hook ran")
+        local gc = getconnections(sig)[cap.Index]
+        assert(gc ~= nil, "getconnections has the same Index")
+        assert(cap.InfoFunction == _G.cb, "PreservedInfo.Function is the connected callback")
+        assert(cap.Function == _G.cb, "Connection.Function is the connected callback")
+        assert(cap.Function == gc.Function, "Connection.Function matches getconnections")
+        assert(cap.Connected == gc.Connected and cap.Connected == true, "Connected matches, got " .. tostring(cap.Connected))
+        assert(cap.Enabled == gc.Enabled and cap.Enabled == true, "Enabled matches, got " .. tostring(cap.Enabled))
+        assert(cap.ForeignState == gc.ForeignState and cap.ForeignState == false, "ForeignState matches, got " .. tostring(cap.ForeignState))
+        assert(cap.LuaConnection == gc.LuaConnection and cap.LuaConnection == true, "LuaConnection matches, got " .. tostring(cap.LuaConnection))
+        assert(cap.Thread == gc.Thread, "Thread field matches getconnections")
+        assert(cap.tostr == "Connection", "tostring is 'Connection', got " .. tostring(cap.tostr))
+    "#,
+    )
+    .exec()?;
+    Ok(())
+}
+
+/// Disabling a connection through PreservedInfo.Connection.Enabled must take
+/// effect: a hook that proxies Connection.Function should still fire (the hook
+/// stands in for dispatch), but getconnections must report Enabled=false after.
+#[test]
+fn probe_preserved_info_connection_enabled_is_writable() -> mlua::Result<()> {
+    let (lua, world, sched) = fixture();
+    put_signal(&lua, &world, "sig");
+    lua.load(
+        r#"
+        sig:Connect(function() end)
+        _G.before, _G.after = nil, nil
+        hooksignal(sig, function(info)
+            _G.before = info.Connection.Enabled
+            info.Connection.Enabled = false
+            _G.after = info.Connection.Enabled
+        end)
+    "#,
+    )
+    .exec()?;
+    fire(&lua, &world, "inst", "Event", MultiValue::new())?;
+    drain(&lua, &sched);
+    lua.load(
+        r#"
+        assert(_G.before == true, "connection started enabled")
+        assert(_G.after == false, "Connection.Enabled is writable through PreservedInfo")
+        assert(getconnections(sig)[1].Enabled == false, "disable persisted to getconnections")
+    "#,
+    )
+    .exec()?;
+    Ok(())
+}
