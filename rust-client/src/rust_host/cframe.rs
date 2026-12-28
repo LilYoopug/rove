@@ -67,9 +67,96 @@ pub struct CFrameUd {
 
 struct CFrameExtra {
     /// The exact components, when one of them is not a float32 value.
-    wide: Option<[f64; 12]>,
+    wide: Option<Box<[f64; 12]>>,
     rotation_known: bool,
-    source: Json,
+    source: Source,
+}
+
+/// The received wire form a CFrame keeps so an untouched value encodes back
+/// exactly. Nearly every one is the replication decoder's
+/// `{"position":[x,y,z],"rotation_id":n,"packed_rotation":null|"hex"}` whose
+/// position is the CFrame's own float32 components: that form is kept as the
+/// rotation id and the packed bytes (`Wire`) and rebuilt on read, equal to the
+/// received JSON (a serde_json map orders its keys, so the rebuilt map
+/// serializes to the same text). Kept whole, a received form was a
+/// three-key JSON map (about 850 bytes) per CFrame userdata; Brookhaven and
+/// Jailbreak read thousands of received CFrames between collections. Any
+/// other form is kept as it came (`Json`).
+#[derive(Debug, Clone, PartialEq)]
+enum Source {
+    Null,
+    Wire { rotation_id: u8, packed: Packed },
+    Json(Box<Json>),
+}
+
+/// The `packed_rotation` member of a `Wire` source.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Packed {
+    Absent,
+    Null,
+    /// Twelve ASCII characters, kept verbatim (the hex of the 6-byte quaternion).
+    Text([u8; 12]),
+}
+
+impl Source {
+    /// The compact form of `raw` for a CFrame whose components are exactly
+    /// `position` (float32 values), when rebuilding it gives back `raw`.
+    fn compact(raw: Json, position: [f64; 3]) -> Self {
+        let wire = (|| {
+            let obj = raw.as_object()?;
+            let pos = obj.get("position")?.as_array()?;
+            if pos.len() != 3
+                || !pos.iter().zip(position).all(|(v, p)| {
+                    matches!(v, Json::Number(n) if n.is_f64() && n.as_f64().is_some_and(|n| n.to_bits() == p.to_bits()))
+                })
+            {
+                return None;
+            }
+            let rotation_id = u8::try_from(obj.get("rotation_id")?.as_u64()?).ok()?;
+            let packed = match obj.get("packed_rotation") {
+                None => Packed::Absent,
+                Some(Json::Null) => Packed::Null,
+                Some(Json::String(text)) => Packed::Text(text.as_bytes().try_into().ok()?),
+                Some(_) => return None,
+            };
+            let members = 2 + usize::from(packed != Packed::Absent);
+            (obj.len() == members).then_some(Source::Wire { rotation_id, packed })
+        })();
+        match wire {
+            Some(wire) => {
+                debug_assert_eq!(wire.json(position), raw, "compact CFrame source rebuilds exactly");
+                wire
+            }
+            None if raw.is_null() => Source::Null,
+            None => Source::Json(Box::new(raw)),
+        }
+    }
+    fn is_null(&self) -> bool {
+        matches!(self, Source::Null)
+    }
+    /// The JSON this source stands for, for a CFrame at `position`.
+    fn json(&self, position: [f64; 3]) -> Json {
+        match self {
+            Source::Null => Json::Null,
+            Source::Json(raw) => (**raw).clone(),
+            Source::Wire { rotation_id, packed } => {
+                let mut obj = serde_json::Map::new();
+                obj.insert("position".to_owned(), Json::Array(position.map(json_num_out).to_vec()));
+                obj.insert("rotation_id".to_owned(), Json::from(*rotation_id));
+                match packed {
+                    Packed::Absent => {}
+                    Packed::Null => {
+                        obj.insert("packed_rotation".to_owned(), Json::Null);
+                    }
+                    Packed::Text(text) => {
+                        let text = std::str::from_utf8(text).expect("kept from a JSON string");
+                        obj.insert("packed_rotation".to_owned(), Json::String(text.to_owned()));
+                    }
+                }
+                Json::Object(obj)
+            }
+        }
+    }
 }
 
 impl From<CFrameValue> for CFrameUd {
@@ -87,9 +174,17 @@ impl From<CFrameValue> for CFrameUd {
                 let mut wide = [0f64; 12];
                 wide[..3].copy_from_slice(&c.position);
                 wide[3..].copy_from_slice(&c.rotation);
-                wide
+                Box::new(wide)
             });
-            Some(Box::new(CFrameExtra { wide, rotation_known: c.rotation_known, source: c.source }))
+            // Only exact float32 components can stand for the wire position.
+            let source = if exact {
+                Source::compact(c.source, c.position)
+            } else if c.source.is_null() {
+                Source::Null
+            } else {
+                Source::Json(Box::new(c.source))
+            };
+            Some(Box::new(CFrameExtra { wide, rotation_known: c.rotation_known, source }))
         };
         Self { values, extra }
     }
@@ -119,13 +214,17 @@ impl CFrameUd {
     fn source_is_null(&self) -> bool {
         self.extra.as_deref().is_none_or(|extra| extra.source.is_null())
     }
+    /// The received wire form this was made from, if any (else null).
+    fn source_json(&self) -> Json {
+        self.extra.as_deref().map_or(Json::Null, |extra| extra.source.json(self.position()))
+    }
     /// The exact value this was made from.
     pub fn value(&self) -> CFrameValue {
         CFrameValue {
             position: self.position(),
             rotation: self.rotation(),
             rotation_known: self.rotation_known(),
-            source: self.extra.as_deref().map_or(Json::Null, |extra| extra.source.clone()),
+            source: self.source_json(),
         }
     }
 }
@@ -1784,7 +1883,7 @@ fn encode(u: &AnyUserData) -> mlua::Result<Option<Json>> {
         );
         Json::Object(inner)
     } else {
-        c.value().source
+        c.source_json()
     };
     let mut outer = serde_json::Map::new();
     outer.insert("$cframe".to_owned(), raw);

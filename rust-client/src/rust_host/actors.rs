@@ -1490,6 +1490,7 @@ impl ActorVm {
         super::services::tick(&self.lua, &self.world)?;
         super::signals::end_frame(&self.lua);
         super::gc_pacing::after_frame(&self.lua, budget, report.execution_time);
+        crate::memory_maintenance::after_vm_frame(&self.lua);
         self.task_errors.extend(report.errors);
         if self.task_errors.len() > 64 {
             let remove = self.task_errors.len() - 64;

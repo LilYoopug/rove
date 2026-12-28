@@ -9,18 +9,23 @@ struct PreviewNode {
     properties: serde_json::Map<String, Json>,
     #[serde(skip_serializing_if = "Option::is_none")]
     attributes: Option<Box<serde_json::Map<String, Json>>>,
-    keys: Option<Arc<Data>>,
+    keys: Option<Stored>,
 }
 
+/// Serialized (for registered clips' references) with every key as `Data`.
 #[derive(Serialize)]
 pub(in crate::rust_host) struct CurvePreview {
     nodes: Vec<PreviewNode>,
     #[serde(skip)]
     joints: Vec<Joint>,
     #[serde(skip)]
-    numbers: Vec<Arc<Data>>,
+    numbers: Vec<Stored>,
+    /// What clip budgets count: keys as `Data` holds them.
     #[serde(skip)]
     pub(in crate::rust_host) bytes: usize,
+    /// For memory diagnostics: imported keys are kept packed (`Stored`).
+    #[serde(skip)]
+    pub(in crate::rust_host) heap_bytes: usize,
 }
 
 impl CurvePreview {
@@ -46,6 +51,7 @@ impl CurvePreview {
             keys: None,
         }];
         let mut bytes = 256 + nodes[0].name.len();
+        let mut heap = 0;
         let mut joints = BTreeMap::<Vec<String>, Joint>::new();
         let mut numbers = BTreeMap::new();
         // Keep auxiliary curves editable, but only bind axes below the
@@ -71,7 +77,8 @@ impl CurvePreview {
                         variant::decode_binary(&values::decode_hex(row[3].as_str()?, MAX_BYTES).ok()?)?
                     };
                     bytes += data.bytes();
-                    keys = Some(Arc::new(data));
+                    heap += data.bytes();
+                    keys = Some(Stored::Data(Arc::new(data)));
                 }
                 "MarkerCurve" => {
                     let data = if row[3].is_null() {
@@ -80,7 +87,8 @@ impl CurvePreview {
                         marker_data(&values::decode_hex(row[3].as_str()?, MAX_MARKER_BYTES).ok()?)?
                     };
                     bytes += data.bytes();
-                    keys = Some(Arc::new(data));
+                    heap += data.bytes();
+                    keys = Some(Stored::Data(Arc::new(data)));
                 }
                 "Vector3Curve" | "EulerRotationCurve" | "FloatCurve" | "RotationCurve" => {
                     let mut path = Vec::new();
@@ -100,25 +108,28 @@ impl CurvePreview {
                         && owner.parent.and_then(|i| nodes.get(i))
                             .is_some_and(|p| p.class == "Folder" && p.name == "Head");
                     if class == "RotationCurve" {
-                        let data = Arc::new(if row[3].is_null() {
-                            Data::Rotation(Vec::new())
+                        let data = if row[3].is_null() {
+                            Stored::Data(Arc::new(Data::Rotation(Vec::new())))
                         } else {
-                            rotation_data(&values::decode_hex(row[3].as_str()?, MAX_ROTATION_BYTES).ok()?)?
-                        });
+                            let raw = values::decode_hex(row[3].as_str()?, MAX_ROTATION_BYTES).ok()?;
+                            Stored::rotation(Some(&raw), rotation_data(&raw)?)
+                        };
                         bytes += data.bytes();
+                        heap += data.heap_bytes();
                         keys = Some(data.clone());
                         if owner.class == "Folder" && !facial_folder && name == "Rotation" && data.len().ok()? > 0 {
                             joints.entry(path).or_default().rotation = Some(data);
                         }
                     } else if class == "FloatCurve" {
-                        let data = Arc::new(if row[3].is_null() {
-                            Data::Float(Vec::new())
+                        let data = if row[3].is_null() {
+                            Stored::Data(Arc::new(Data::Float(Vec::new())))
                         } else {
-                            float_data(
+                            Stored::float(float_data(
                                 &values::decode_hex(row[3].as_str()?, 16 + MAX_KEYS * 18).ok()?,
-                            )?
-                        });
+                            )?)
+                        };
                         bytes += data.bytes();
+                        heap += data.heap_bytes();
                         keys = Some(data.clone());
                         if facial_folder && !row[3].is_null()
                         {
@@ -183,11 +194,17 @@ impl CurvePreview {
         if !joints.keys().cloned().eq(joint_paths) || !numbers.keys().cloned().eq(number_paths) {
             return None;
         }
-        bytes += joints.len() * std::mem::size_of::<Joint>()
+        let structure = joints.len() * BUDGET_JOINT_BYTES
             + numbers.len() * std::mem::size_of::<Arc<Data>>();
+        bytes += structure;
+        let heap_bytes = heap + structure + nodes.iter().map(|n| {
+            std::mem::size_of::<PreviewNode>() + n.name.len() + n.class.len()
+                + crate::json_bounds::serialized_len(&n.properties).unwrap_or(0)
+        }).sum::<usize>();
         Some(Self {
             nodes,
             bytes,
+            heap_bytes,
             joints: joints.into_values().collect(),
             numbers: numbers.into_values().collect(),
         })
@@ -236,7 +253,7 @@ impl CurvePreview {
                 let keys = data(ctx, &id)?;
                 keys.len()?;
                 bytes += keys.bytes();
-                Some(keys)
+                Some(Stored::Data(keys))
             } else {
                 None
             };
@@ -262,6 +279,7 @@ impl CurvePreview {
         }
         Ok(Self {
             nodes,
+            heap_bytes: bytes,
             bytes,
             joints: vec![],
             numbers: vec![],
@@ -273,10 +291,7 @@ impl CurvePreview {
     }
 
     pub(in crate::rust_host) fn number(&self, index: usize, time: f64) -> f64 {
-        let Data::Float(keys) = self.numbers[index].as_ref() else {
-            unreachable!()
-        };
-        sample_float(keys, time).unwrap_or_default()
+        self.numbers[index].sample_float(time).unwrap_or_default()
     }
 
     pub(in crate::rust_host) fn advance(
@@ -306,7 +321,7 @@ impl CurvePreview {
             w.curve_state.put(
                 &id,
                 Entry {
-                    data: keys.clone(),
+                    data: keys.data(),
                     received_revision: None,
                 },
             )?;
@@ -330,19 +345,20 @@ impl CurvePreview {
     }
 }
 
+/// A joint's size as clip budgets count it (seven `Arc<Data>` and an order),
+/// whatever form its keys are kept in.
+const BUDGET_JOINT_BYTES: usize = 7 * std::mem::size_of::<Option<Arc<Data>>>() + std::mem::size_of::<usize>();
+
 #[derive(Default)]
 struct Joint {
-    position: [Option<Arc<Data>>; 3],
-    angles: [Option<Arc<Data>>; 3],
+    position: [Option<Stored>; 3],
+    angles: [Option<Stored>; 3],
     order: usize,
-    rotation: Option<Arc<Data>>,
+    rotation: Option<Stored>,
 }
 
-fn values(axes: &[Option<Arc<Data>>; 3], t: f64) -> [f64; 3] {
-    std::array::from_fn(|i| match axes[i].as_deref() {
-        Some(Data::Float(keys)) => sample_float(keys, t).unwrap_or_default(),
-        _ => 0.,
-    })
+fn values(axes: &[Option<Stored>; 3], t: f64) -> [f64; 3] {
+    std::array::from_fn(|i| axes[i].as_ref().and_then(|keys| keys.sample_float(t)).unwrap_or_default())
 }
 
 fn scalar_changes(a: &FloatCurveKey, b: &FloatCurveKey) -> bool {
@@ -354,19 +370,19 @@ impl Joint {
     fn motion(&self, time: f64) -> animation_codec::PoseMotion {
         let mut motion = animation_codec::PoseMotion::default();
         for axis in self.position.iter().chain(self.angles.iter().filter(|_| self.rotation.is_none())).flatten() {
-            if let Data::Float(keys) = axis.as_ref() {
+            if let Data::Float(keys) = axis.data().as_ref() {
                 motion.include(keys,time,|k| k.time,|k| k.interpolation==0,scalar_changes);
             }
         }
-        if let Some(Data::Rotation(keys)) = self.rotation.as_deref() {
+        if let Some(Data::Rotation(keys)) = self.rotation.as_ref().map(Stored::data).as_deref() {
             motion.include(keys,time,|k| k.time,|k| k.interpolation==0,|a,b| a.rotation!=b.rotation);
         }
         motion
     }
     fn sample(&self, time: f64) -> mlua::Result<CFrameValue> {
         let position = values(&self.position, time);
-        let rotation = if let Some(Data::Rotation(keys)) = self.rotation.as_deref() {
-            sample_rotation(keys, time)?
+        let rotation = if let Some(rotation) = self.rotation.as_ref().and_then(|r| r.sample_rotation(time)) {
+            rotation?
         } else {
             let [x, y, z] = values(&self.angles, time);
             cframe::ordered_euler(x, y, z, self.order)?.rotation
@@ -454,7 +470,7 @@ pub(in crate::rust_host) fn animation_frames(
                 "RotationCurve" if name == "Rotation" && !path.is_empty() => {
                     let data = read(&child)?;
                     if data.len()? > 0 {
-                        joint.rotation = Some(data);
+                        joint.rotation = Some(Stored::Data(data));
                         active = true;
                     }
                 }
@@ -479,7 +495,7 @@ pub(in crate::rust_host) fn animation_frames(
                         if let Some(key) = axis_child(ctx, &child, axis) {
                             let data = read(&key)?;
                             active |= data.len()? > 0;
-                            axes[i] = Some(data);
+                            axes[i] = Some(Stored::Data(data));
                         }
                     }
                 }
@@ -502,7 +518,7 @@ pub(in crate::rust_host) fn animation_frames(
         let in_tree = node.parent.is_none_or(|p| event_parents[p]);
         event_parents.push(node.parent.is_none() || (in_tree && node.class == "Folder"));
         let Some(keys) = &node.keys else { continue };
-        if let Data::Marker(events) = keys.as_ref() {
+        if let Some(Data::Marker(events)) = keys.as_data() {
             if in_tree {
                 marker_count += events.len();
                 key_count += events.len();
@@ -580,8 +596,11 @@ pub(in crate::rust_host) fn animation_frames(
         .into_iter()
         .collect::<std::collections::BTreeMap<_, _>>()
         .into_values()
+        .map(Stored::Data)
         .collect();
-    preview.bytes += preview.joints.len() * std::mem::size_of::<Joint>()
+    let structure = preview.joints.len() * BUDGET_JOINT_BYTES
         + preview.numbers.len() * std::mem::size_of::<Arc<Data>>();
+    preview.bytes += structure;
+    preview.heap_bytes += structure;
     Ok((frames, preview))
 }

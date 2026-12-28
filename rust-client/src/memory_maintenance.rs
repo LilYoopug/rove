@@ -13,6 +13,63 @@ use std::{
 const THREAD_COLLECT_INTERVAL: Duration = Duration::from_millis(250);
 const PROCESS_RELIEF_INTERVAL: Duration = Duration::from_secs(2);
 
+/// Timings of the Luau page discards (diagnostics only).
+mod stats {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    /// Wall time (what the frame waits, page faults and preemption
+    /// included) and this thread's CPU time per call.
+    pub(super) struct Timing {
+        calls: AtomicU64,
+        nanos: AtomicU64,
+        max_nanos: AtomicU64,
+        cpu_nanos: AtomicU64,
+        max_cpu_nanos: AtomicU64,
+    }
+    impl Timing {
+        pub(super) const fn new() -> Self {
+            Self {
+                calls: AtomicU64::new(0),
+                nanos: AtomicU64::new(0),
+                max_nanos: AtomicU64::new(0),
+                cpu_nanos: AtomicU64::new(0),
+                max_cpu_nanos: AtomicU64::new(0),
+            }
+        }
+        pub(super) fn observe(&self, took: std::time::Duration, cpu_nanos: u64) {
+            let nanos = u64::try_from(took.as_nanos()).unwrap_or(u64::MAX);
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            self.nanos.fetch_add(nanos, Ordering::Relaxed);
+            self.max_nanos.fetch_max(nanos, Ordering::Relaxed);
+            self.cpu_nanos.fetch_add(cpu_nanos, Ordering::Relaxed);
+            self.max_cpu_nanos.fetch_max(cpu_nanos, Ordering::Relaxed);
+        }
+        pub(super) fn json(&self) -> serde_json::Value {
+            let calls = self.calls.load(Ordering::Relaxed);
+            let per_call = |total: u64| if calls == 0 { 0 } else { total / calls / 1000 };
+            serde_json::json!({
+                "calls": calls,
+                "mean_us": per_call(self.nanos.load(Ordering::Relaxed)),
+                "max_us": self.max_nanos.load(Ordering::Relaxed) / 1000,
+                "cpu_mean_us": per_call(self.cpu_nanos.load(Ordering::Relaxed)),
+                "cpu_max_us": self.max_cpu_nanos.load(Ordering::Relaxed) / 1000,
+            })
+        }
+    }
+    /// This thread's CPU time in ns (0 where it cannot be read).
+    pub(super) fn thread_cpu_nanos() -> u64 {
+        #[cfg(unix)]
+        {
+            let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+            // SAFETY: writes only `t`.
+            if unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) } == 0 {
+                return (t.tv_sec as u64).saturating_mul(1_000_000_000).saturating_add(t.tv_nsec as u64);
+            }
+        }
+        0
+    }
+    pub(super) static PAGE_DISCARD: Timing = Timing::new();
+}
+
 fn try_claim_thread_interval(
     last: &Cell<Option<Instant>>,
     now: Instant,
@@ -158,6 +215,127 @@ fn collect_thread_allocator() {
 
 #[cfg(any(not(feature = "allocator-mimalloc"), feature = "system-allocator"))]
 fn collect_thread_allocator() {}
+
+#[cfg(feature = "rust-host")]
+unsafe extern "C" {
+    fn rove_luau_free_page_slack(state: *mut mlua::ffi::lua_State, pages: *mut usize) -> usize;
+    fn rove_luau_cycle_mark(state: *mut mlua::ffi::lua_State) -> u64;
+    fn rove_luau_discard_free_pages(
+        state: *mut mlua::ffi::lua_State,
+        cursor: *mut std::ffi::c_int,
+        budget: std::ffi::c_int,
+        held: *mut usize,
+    ) -> usize;
+}
+
+/// The bytes of free blocks in `lua`'s partly used Luau pages, and how many
+/// such pages there are (diagnostics).
+#[cfg(feature = "rust-host")]
+fn free_page_slack(lua: &mlua::Lua) -> (usize, usize) {
+    let mut pages = 0;
+    // SAFETY: reads this VM's free-page lists on its own thread; raises no
+    // Lua error. Called directly, not through `exec_raw`, which would make a
+    // closure (Luau garbage scripts would see in gcinfo()) on every call.
+    let slack = unsafe { rove_luau_free_page_slack(lua.state(), &mut pages) };
+    (slack, pages)
+}
+
+/// Runs one step of a discard round (see [`after_vm_frame`]) over about
+/// `budget` pages from `cursor` on; returns the bytes handed back and those
+/// held back in the pages visited. `cursor` is 0 again once a round is done.
+#[cfg(feature = "rust-host")]
+fn discard_free_pages(lua: &mlua::Lua, cursor: &mut std::ffi::c_int, budget: std::ffi::c_int) -> (usize, usize) {
+    let mut held = 0;
+    // SAFETY: on this VM's own thread, outside any allocation of this state
+    // (between frames, or between script runs); raises no Lua error and
+    // allocates nothing in Luau. Only memory of free blocks is handed back;
+    // they leave the free lists first.
+    let released = unsafe { rove_luau_discard_free_pages(lua.state(), cursor, budget, &mut held) };
+    (released, held)
+}
+
+/// Luau page memory between frames, on the VM's own thread (root VM and
+/// Actors alike). A page stays allocated while any of its blocks lives, so
+/// partly used pages keep the memory of their free blocks resident. Once the
+/// VM's collector finished a cycle, a round over its pages with free blocks
+/// hands back to the OS every whole OS page inside them that holds only free
+/// blocks (`rove_luau_discard_free_pages` in vendor/luau/VM/src/lmem.cpp), a
+/// few dozen pages per frame. The blocks stay free and come back as fresh
+/// memory when the page needs them. Scripts see no difference: object
+/// sizes, `gcinfo()`, `collectgarbage("count")` and the collector's pacing
+/// are the same.
+#[cfg(feature = "rust-host")]
+pub(crate) fn after_vm_frame(lua: &mlua::Lua) {
+    /// Pages looked at per frame while a round is under way (a Brookhaven VM
+    /// has ~2000 pages with free blocks, so a round takes ~40 frames). Pages
+    /// with too few free blocks to free an OS page cost only a header read.
+    /// A step also stops after about 250 us (lmem.cpp), so it never takes
+    /// more than a small slice of a frame.
+    const DISCARD_PAGES_PER_FRAME: std::ffi::c_int = 48;
+    #[derive(Default)]
+    struct PageMemory {
+        mark: u64,
+        cycles: u64,
+        cursor: Option<std::ffi::c_int>,
+        round_held: usize,
+        held: usize,
+        released: u64,
+        last_report: Option<Instant>,
+    }
+    // SAFETY: reads a field of this VM's own state on its thread.
+    let mark = unsafe { rove_luau_cycle_mark(lua.state()) };
+    if lua.app_data_ref::<PageMemory>().is_none() {
+        lua.set_app_data(PageMemory { mark, ..PageMemory::default() });
+    }
+    let Some(mut memory) = lua.app_data_mut::<PageMemory>() else { return };
+    if memory.mark != mark {
+        memory.mark = mark;
+        memory.cycles += 1;
+        if memory.cursor.is_none() {
+            memory.cursor = Some(0);
+            memory.round_held = 0;
+        }
+    }
+    if let Some(mut cursor) = memory.cursor {
+        let started = Instant::now();
+        let cpu = stats::thread_cpu_nanos();
+        let (released, held) = discard_free_pages(lua, &mut cursor, DISCARD_PAGES_PER_FRAME);
+        stats::PAGE_DISCARD.observe(started.elapsed(), stats::thread_cpu_nanos().saturating_sub(cpu));
+        memory.released += released as u64;
+        memory.round_held += held;
+        if cursor == 0 {
+            memory.cursor = None;
+            memory.held = memory.round_held;
+        } else {
+            memory.cursor = Some(cursor);
+        }
+    }
+    if crate::memory_diagnostics::enabled()
+        && memory.last_report.is_none_or(|at| at.elapsed() >= Duration::from_secs(15))
+    {
+        memory.last_report = Some(Instant::now());
+        let (cycles, held, released) = (memory.cycles, memory.held, memory.released);
+        drop(memory);
+        let (slack, pages) = free_page_slack(lua);
+        // SAFETY: LUA_GCCOUNT/LUA_GCCOUNTB only read the collector's counters.
+        let totalbytes = unsafe {
+            let state = lua.state();
+            (mlua::ffi::lua_gc(state, mlua::ffi::LUA_GCCOUNT, 0) as usize) * 1024
+                + mlua::ffi::lua_gc(state, mlua::ffi::LUA_GCCOUNTB, 0) as usize
+        };
+        eprintln!("MEMORY_DIAG_ALLOC {}", serde_json::json!({
+            "cycles": cycles,
+            "vm_bytes": lua.used_memory(),
+            "totalbytes": totalbytes,
+            "free_page_slack": slack,
+            "free_pages": pages,
+            "discarded_held": held,
+            "discarded_total": released,
+            "rss": rove_client_core::memory::current_process_rss_bytes().ok(),
+            "page_discard": stats::PAGE_DISCARD.json(),
+        }));
+    }
+}
 
 fn relieve_os_allocator_zones() {
     #[cfg(target_os = "macos")]
@@ -445,6 +623,134 @@ mod cold_page_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Handing back the memory of free blocks inside partly used Luau pages
+    /// changes what stays resident, never the accounting: the same script
+    /// reads the same `gcinfo()` and `collectgarbage("count")` at every step,
+    /// and every live object keeps its contents.
+    #[cfg(all(feature = "rust-host", target_os = "linux"))]
+    mod page_memory {
+        use super::super::{discard_free_pages, free_page_slack};
+
+        const SCRIPT: &str = r#"
+            local trace = {}
+            local function note() trace[#trace + 1] = string.format("%d %.6f", gcinfo(), collectgarbage("count")) end
+            -- A dense young half and a sparse old half, as after a game loads;
+            -- tables (GCO pages) with array parts (non-GCO pages) and strings.
+            old = {}
+            for i = 1, 60000 do old[i] = { i, i * 2, tostring(i) } end
+            note()
+            for i = 1, 30000 do if i % 400 ~= 0 then old[i] = false end end
+            for i = 30001, 60000 do if i % 10 == 0 then old[i] = false end end
+            young = {}
+            local function check()
+                for i = 1, #old do
+                    local t = old[i]
+                    if t then assert(t[1] == i and t[2] == i * 2 and t[3] == tostring(i), i) end
+                end
+                for i = 1, #young do
+                    local t = young[i]
+                    if type(t) == "table" then assert(t[1] == i and t[2] == i, i) else assert(t == tostring(i - 20000), i) end
+                end
+            end
+            return note, trace, check
+        "#;
+
+        /// Discards until a whole round is done, in small steps; returns the
+        /// bytes handed back.
+        fn discard(lua: &mlua::Lua) -> usize {
+            let mut total = 0;
+            let mut cursor = 0;
+            loop {
+                total += discard_free_pages(lua, &mut cursor, 7).0;
+                if cursor == 0 {
+                    return total;
+                }
+            }
+        }
+
+        /// Runs the workload with the collector stopped (only full
+        /// collections run, between the steps), discarding after each one
+        /// when `discarded`. Returns the gcinfo trace and the bytes handed back.
+        fn run(discarded: bool) -> (Vec<String>, usize) {
+            let lua = mlua::Lua::new();
+            lua.gc_stop();
+            let (note, trace, check): (mlua::Function, mlua::Table, mlua::Function) =
+                lua.load(SCRIPT).eval().unwrap();
+            let released = std::cell::Cell::new(0);
+            let step = |code: &str| {
+                lua.load(code).exec().unwrap();
+                note.call::<()>(()).unwrap();
+                check.call::<()>(()).unwrap();
+            };
+            let collect = || {
+                lua.gc_collect().unwrap();
+                note.call::<()>(()).unwrap();
+                if discarded {
+                    released.set(released.get() + discard(&lua));
+                }
+                check.call::<()>(()).unwrap();
+            };
+            collect();
+            // New long-lived objects take free blocks back (handed back or
+            // not), then more old objects die.
+            step("for i = 1, 20000 do young[i] = { i, i } end");
+            collect();
+            step("for i = 1, 60000 do if i % 3 == 0 then old[i] = false end end");
+            collect();
+            step("for i = 1, 5000 do young[#young + 1] = tostring(i) end");
+            collect();
+            step("for i = 1, 60000 do old[i] = false end");
+            collect();
+            let trace = trace.sequence_values::<String>().collect::<mlua::Result<Vec<_>>>().unwrap();
+            (trace, released.get())
+        }
+
+        #[test]
+        fn handed_back_free_blocks_keep_gcinfo_contents_and_come_back() {
+            let (plain, none) = run(false);
+            let (trace, released) = run(true);
+            assert_eq!(none, 0);
+            assert_eq!(plain, trace, "gcinfo/collectgarbage(\"count\") trace changed");
+            assert!(released > 256 * 1024, "only {released} bytes handed back");
+        }
+
+        /// Random churn across many size classes with discards between steps
+        /// (and the collector running incrementally): every live object stays
+        /// intact, and the blocks handed back are used again.
+        #[test]
+        fn handed_back_pages_survive_random_churn() {
+            let lua = mlua::Lua::new();
+            lua.load(r#"
+                seed = 12345
+                function rnd(n) seed = (seed * 1103515245 + 12345) % 2147483648 return seed % n + 1 end
+                live = {}
+                function churn(rounds)
+                    for _ = 1, rounds do
+                        local k = rnd(4000)
+                        local v = table.create(rnd(40), k)
+                        v.tag = string.rep("x", rnd(60)) .. k
+                        live[k] = v
+                        if rnd(3) == 1 then live[rnd(4000)] = nil end
+                    end
+                    for k, v in live do
+                        assert(v[1] == k and v[#v] == k and v.tag:sub(-#tostring(k)) == tostring(k), k)
+                    end
+                end
+            "#).exec().unwrap();
+            let churn: mlua::Function = lua.globals().get("churn").unwrap();
+            let mut released = 0;
+            for _ in 0..40 {
+                churn.call::<()>(3000).unwrap();
+                released += discard(&lua);
+            }
+            lua.gc_collect().unwrap();
+            churn.call::<()>(1).unwrap();
+            assert!(released > 0);
+            let (slack, pages) = free_page_slack(&lua);
+            assert!(pages > 0 && slack > 0);
+        }
+    }
 
     #[test]
     fn cold_file_pages_skip_writable_anonymous_swapped_and_copied_mappings() {

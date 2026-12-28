@@ -1349,6 +1349,7 @@ impl Vm {
         }
         super::signals::end_frame(&self.lua);
         super::gc_pacing::after_frame(&self.lua, root_frame_budget, report.execution_time);
+        crate::memory_maintenance::after_vm_frame(&self.lua);
         let actor_memory = export_mutations.then(|| super::actors::memory_used(&self.lua));
         super::movement::flush_move_to_target(&self.lua, &self.world).map_err(|e| e.to_string())?;
         super::movement::discard_invalid_owned_part_intents(&self.lua,&self.world).map_err(|e|e.to_string())?;

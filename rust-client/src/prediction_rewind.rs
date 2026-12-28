@@ -728,8 +728,8 @@ impl Rewind {
                 // footprints and reject changes in face or contact height.
                 if !matches!(shape.kind,ShapeKind::Block | ShapeKind::Wedge | ShapeKind::CornerWedge)
                     || shape.rotation != candidate.rotation { return false; }
-                let top = shape.maximum[1].max(candidate.maximum[1]) + 1.;
-                let reach = top - shape.minimum[1].min(candidate.minimum[1]);
+                let top = shape.maximum()[1].max(candidate.maximum()[1]) + 1.;
+                let reach = top - shape.minimum()[1].min(candidate.minimum()[1]);
                 [shape.center,candidate.center].into_iter().all(|[x,_,z]| {
                     let hit = |c: &crate::collision_world::Collider|
                         c.raycast([x,top,z],[0.,-1.,0.],reach);
