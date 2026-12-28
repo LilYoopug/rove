@@ -748,8 +748,6 @@ dependencies = [
 [[package]]
 name = "dtls"
 version = "0.17.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6b280f710ac37ae28ea6cfa798e5e76a3112e9d05ee61677d30979c0efbba2a7"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -1169,6 +1167,7 @@ dependencies = [
  "rbx_binary",
  "rbx_dom_weak",
  "rbx_xml",
+ "rcgen 0.13.2",
  "rove-client-core",
  "rove-runtime-sys",
  "serde",
@@ -1177,6 +1176,7 @@ dependencies = [
  "sha2 0.10.9",
  "sha3",
  "symphonia",
+ "time",
  "tokio",
  "tungstenite",
  "unicode-bidi",
@@ -3392,8 +3392,6 @@ dependencies = [
 [[package]]
 name = "turn"
 version = "0.17.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "07e93eff0af663bd94b30ba5c9ab9c6a0ae0525e971a67b785e1affeb9c49406"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -3737,8 +3735,6 @@ dependencies = [
 [[package]]
 name = "webrtc-ice"
 version = "0.17.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b66760385508264525d708c0e695499aed7f7669af3e60bc36cb199b504ff0f0"
 dependencies = [
  "arc-swap",
  "async-trait",

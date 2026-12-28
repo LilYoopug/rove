@@ -59,6 +59,9 @@ unicode-normalization = "=0.1.26"
 # voice-listen (off by default): PROTOTYPE listen-only voice. webrtc-rs is not the real
 # client's libwebrtc, so its SDP/ICE/DTLS shape differs (see rust_host/voice_listen.rs).
 webrtc = { version = "=0.17.5", optional = true }
+# voice-listen: a libwebrtc-shaped DTLS certificate (CN=WebRTC, 30-day validity).
+rcgen = { version = "=0.13.2", optional = true }
+time = { version = "=0.3.55", optional = true }
 
 [features]
 default = ["rust-host"]
@@ -69,7 +72,7 @@ allocator-mimalloc-native = ["allocator-mimalloc", "mimalloc/override", "mimallo
 # allocation goes through the system malloc that the profiler intercepts.
 system-allocator = []
 # Off by default. PROTOTYPE listen-only voice chat (ROVE_VOICE_LISTEN=1 at run time too).
-voice-listen = ["rust-host", "dep:webrtc"]
+voice-listen = ["rust-host", "dep:webrtc", "dep:rcgen", "dep:time"]
 
 [build-dependencies]
 serde_json = "=1.0.154"
@@ -92,6 +95,11 @@ serde_json = { path = "../vendor/serde_json" }
 quinn-proto = { path = "../vendor/quinn-proto" }
 mlua-sys = { path = "../rust-runtime-sys/vendor/mlua-sys" }
 mlua = { path = "../rust-runtime-sys/vendor/mlua" }
+# voice-listen (prototype): webrtc-rs TURN/ICE/DTLS reshaped to the real client's
+# libwebrtc packets (captured 28 Dec 2026; each patch is marked "Rove:").
+turn = { path = "../vendor/webrtc-turn" }
+webrtc-ice = { path = "../vendor/webrtc-ice" }
+dtls = { path = "../vendor/webrtc-dtls" }
 
 # Local macOS page reclamation fix; other platforms use upstream behavior.
 libmimalloc-sys = { path = "vendor/libmimalloc-sys" }

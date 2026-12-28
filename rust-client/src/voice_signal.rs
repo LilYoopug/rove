@@ -149,11 +149,11 @@ pub fn decode(name: &str, args: &[Json]) -> Result<ServerEvent, String> {
             data_center_pop: if name == "UserTurnAuthV2" { args.get(6).and_then(Json::as_str).map(str::to_owned) } else { None },
         },
         "FetchUserTurnAuthOperationFailed" => ServerEvent::TurnAuthFailed { session_id: s(args, 0)? },
-        "PublishingHandshakeAcked" => ServerEvent::PublishAnswer { sdp: s(args, 0)?, session_id: s(args, 1)? },
+        "PublishingHandshakeAcked" => ServerEvent::PublishAnswer { sdp: sdp_arg(args, 0, true)?, session_id: s(args, 1)? },
         "PublishingHandshakeAckedWithBothSdp" => ServerEvent::PublishAnswer { sdp: s(args, 0)?, session_id: s(args, 2)? },
         "PublishingHandshakeCompleted" => ServerEvent::PublishCompleted { session_id: s(args, 0)? },
         "SubscriptionHandshakeInitiated" => ServerEvent::SubscribeOffer {
-            sdp: s(args, 0)?,
+            sdp: sdp_arg(args, 0, false)?,
             states: s(args, 1)?,
             is_new_connection: b(args, 2)?,
             session_id: s(args, 3)?,
@@ -195,6 +195,24 @@ pub fn decode(name: &str, args: &[Json]) -> Result<ServerEvent, String> {
 pub struct Outgoing {
     pub event: &'static str,
     pub args: Vec<Json>,
+}
+
+/// `sessionConfigFlags` the real 0.751 client sends in VoiceChatClientVoiceCapabilityWithConfig.
+///
+/// VoiceChatService's constructor fills the int64 at +0x4A0 (`sub_103A1F2B0`), and
+/// `triggerClientVoiceCapabilityEvent` (`sub_1052A8EE4`) always sends it:
+/// `0x2 | 0x8 | 0x400` always, `0x80` if FFlag VoiceChatEnableSdpCompressionMaster,
+/// `0x100` if VoiceChatEnableCompressRemoteEventPayload_Client, `0x200` if
+/// VoiceStreamSwitching, `0x800` if VoiceChatSdpTemplateV2. Read live on 28 Dec
+/// (lldb, real Mac client in Mic Up): 3210 = 0xC8A, i.e. SdpCompressionMaster
+/// and SdpTemplateV2 on, the other two off. The server answers it with UserTurnAuthV2.
+pub const REAL_CLIENT_SESSION_CONFIG_FLAGS: i64 = 0xC8A;
+
+/// The flags from their four FFlag inputs, as `sub_103A1F2B0` computes them.
+pub fn session_config_flags(sdp_compression: bool, compress_payload: bool, stream_switching: bool, sdp_template_v2: bool) -> i64 {
+    let mut v: i64 = 0x0A | if sdp_compression { 0x80 } else { 0 };
+    v |= (stream_switching as i64) << 9 | (compress_payload as i64) << 8;
+    v | if sdp_template_v2 { 0xC00 } else { 0x400 }
 }
 
 pub fn capability(config: Option<i64>) -> Outgoing {
@@ -622,13 +640,357 @@ pub fn libwebrtc_subscribe_answer(offer: &str, p: &LocalParams, cand: Option<&Re
 
 /// libwebrtc's per-session numbers: a positive 63-bit o= session id, and a 16-character
 /// RTCP CNAME from the base64 alphabet.
+/// `rtc::CreateRandomId64() & INT64_MAX` (webrtc_session_description_factory.cc): any
+/// 63-bit value, so about one in nine has fewer than 19 digits.
 pub fn libwebrtc_session_id(random: u64) -> u64 {
-    (random & 0x7fff_ffff_ffff_ffff).max(1_000_000_000_000_000_000)
+    random & 0x7fff_ffff_ffff_ffff
 }
 
 pub fn libwebrtc_cname(random: &[u8; 16]) -> String {
     const B64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     random.iter().map(|b| B64[(*b as usize) % 64] as char).collect()
+}
+
+/// An SDP argument: plain text, or the template-compressed form the server sends once the
+/// capability says `VoiceChatEnableSdpCompressionMaster` + `VoiceChatSdpTemplateV2`
+/// (captured 28 Dec 2026: a binary string, `"pro"`, version byte 6, then a protobuf).
+fn sdp_arg(args: &[Json], k: usize, publish_answer: bool) -> Result<String, String> {
+    let v = args.get(k).ok_or_else(|| format!("argument {} is missing", k + 1))?;
+    if let Some(t) = v.as_str() {
+        if t.len() > 4 && t.starts_with("pro") {
+            return decompress_sdp(t.as_bytes(), publish_answer).ok_or_else(|| format!("argument {} is a compressed SDP this build cannot expand", k + 1));
+        }
+        return Ok(t.to_owned());
+    }
+    let bytes = v.get("$bytes_hex").and_then(Json::as_str).and_then(unhex).ok_or_else(|| format!("argument {} is not an SDP", k + 1))?;
+    decompress_sdp(&bytes, publish_answer).ok_or_else(|| format!("argument {} is a compressed SDP this build cannot expand", k + 1))
+}
+
+fn pb_varint(b: &[u8], i: &mut usize) -> Option<u64> {
+    let mut r = 0u64;
+    for shift in (0..64).step_by(7) {
+        let x = *b.get(*i)?;
+        *i += 1;
+        r |= u64::from(x & 0x7f) << shift;
+        if x < 0x80 {
+            return Some(r);
+        }
+    }
+    None
+}
+
+/// (field, varint value or bytes) pairs of one protobuf message.
+fn pb_fields(b: &[u8]) -> Option<Vec<(u64, Result<u64, Vec<u8>>)>> {
+    let mut i = 0;
+    let mut out = Vec::new();
+    while i < b.len() {
+        let key = pb_varint(b, &mut i)?;
+        match key & 7 {
+            0 => out.push((key >> 3, Ok(pb_varint(b, &mut i)?))),
+            2 => {
+                let n = pb_varint(b, &mut i)? as usize;
+                let v = b.get(i..i.checked_add(n)?)?.to_vec();
+                i += n;
+                out.push((key >> 3, Err(v)));
+            }
+            5 => {
+                i += 4;
+                out.push((key >> 3, Ok(0)));
+            }
+            1 => {
+                i += 8;
+                out.push((key >> 3, Ok(0)));
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+/// The SDP-compression wire form (`sub_1052AF4E8` / receive `sub_10526E418`,
+/// `sub_105259FE4`): `"pro"`, a mode byte, then the payload. Mode 1 = plain text, 3/4 =
+/// one zstd frame, 6 = the v6 template protobuf (`grpc.SdpAnswer` / `grpc.SdpOffer` from the
+/// embedded `sdp_compression.proto`), 2 = the v1 template (not implemented here). Anything
+/// without the prefix is plain SDP. Decompressed output is capped at 256 KB.
+pub fn decompress_sdp(b: &[u8], publish_answer: bool) -> Option<String> {
+    let body = b.strip_prefix(b"pro")?;
+    let (&mode, body) = body.split_first()?;
+    match mode {
+        1 => String::from_utf8(body.to_vec()).ok(),
+        3 | 4 => {
+            let mut out = Vec::new();
+            let mut d = zstd::stream::read::Decoder::new(body).ok()?;
+            std::io::Read::read_to_end(&mut std::io::Read::take(&mut d, 256 * 1024), &mut out).ok()?;
+            String::from_utf8(out).ok()
+        }
+        6 => expand_v6(body, publish_answer),
+        _ => None,
+    }
+}
+
+/// What the real client sends for its own SDPs with the served flags
+/// (`FFlagVoiceChatEnableSdpCompressionMaster4` on, `FIntVoiceChatSdpCompressionMode` 2):
+/// mode 2 tries the v1 template and keeps it only if it decodes back to the same SDP,
+/// otherwise it falls back to zstd at level 3 (`pro\x03` + frame). A libwebrtc offer or
+/// answer carries lines the v1 template cannot rebuild (random cname, extra codecs,
+/// per-line fmtp), so Rove sends the zstd form. Not verified on the wire.
+pub fn compress_client_sdp(sdp: &str) -> Json {
+    match zstd::bulk::compress(sdp.as_bytes(), 3) {
+        Ok(z) => {
+            let mut b = b"pro\x03".to_vec();
+            b.extend_from_slice(&z);
+            json!({"$bytes_hex": hex_bytes(&b)})
+        }
+        Err(_) => {
+            let mut b = b"pro\x01".to_vec();
+            b.extend_from_slice(sdp.as_bytes());
+            json!({"$bytes_hex": hex_bytes(&b)})
+        }
+    }
+}
+
+/// Mode 6, the template the 0.751 client expands (`sub_1052B5AD4` publish answer,
+/// `sub_1052B686C` subscribe offer). `SdpAnswer`: 1 session_id, 2 session_ver, 3 ip4_addr,
+/// 4 sha256_fp, 5 ice_ufrag, 6 ice_pwd, 7 cand_port, 8 sctp_port, 9 room_id,
+/// 10 cand_foundation, 11 AnswerMedia{1 mid, 2 direction, 3 ssrc}, 13 cand_priority.
+/// `SdpOffer`: 1 session_id, 2 session_ver, 3 ip4_addr, 4 room_id, 5 sha256_fp,
+/// 6 ice_ufrag, 7 ice_pwd, 8 cand_port, 9 sctp_port, 10 cand_foundation,
+/// 11 OfferMedia{1 mid, 2 kind, 3 dir, 4 ssrc, 5 cname}, 12 opus_use_dtx, 13 cand_priority.
+/// Direction: 0 inactive, 1 recvonly, 2 sendonly, 3 sendrecv.
+fn expand_v6(body: &[u8], publish_answer: bool) -> Option<String> {
+    let fields = pb_fields(body)?;
+    let num = |f: u64| fields.iter().find(|(k, _)| *k == f).and_then(|(_, v)| v.as_ref().ok().copied()).unwrap_or(0);
+    let bytes = |f: u64| fields.iter().find(|(k, _)| *k == f).and_then(|(_, v)| v.as_ref().err().cloned()).unwrap_or_default();
+    let text = |f: u64| String::from_utf8(bytes(f)).ok();
+    let (fp_f, ufrag_f, pwd_f, port_f) = if publish_answer { (4, 5, 6, 7) } else { (5, 6, 7, 8) };
+    let ip = text(3)?;
+    let fp = bytes(fp_f);
+    if fp.is_empty() || fp.len() > 32 {
+        return None;
+    }
+    let fp = fp.iter().map(|x| format!("{x:02X}")).collect::<Vec<_>>().join(":");
+    let (ufrag, pwd) = (text(ufrag_f)?, text(pwd_f)?);
+    let (port, foundation, prio) = (num(port_f), num(10), num(13));
+    let medias: Vec<Vec<(u64, Result<u64, Vec<u8>>)>> =
+        fields.iter().filter(|(k, v)| *k == 11 && v.is_err()).filter_map(|(_, v)| pb_fields(v.as_ref().err()?)).collect();
+    let get = |m: &Vec<(u64, Result<u64, Vec<u8>>)>, f: u64| m.iter().find(|(k, _)| *k == f).and_then(|(_, v)| v.as_ref().ok().copied()).unwrap_or(0);
+    let cand = format!("a=candidate:{foundation} 1 udp {prio} {ip} {port} typ host\r\na=end-of-candidates\r\n");
+    let creds = format!("a=fingerprint:sha-256 {fp}\r\na=ice-ufrag:{ufrag}\r\na=ice-pwd:{pwd}\r\n");
+    let mut s = String::new();
+    if publish_answer {
+        if medias.len() != 1 {
+            return None;
+        }
+        let ssrc = get(&medias[0], 3);
+        s.push_str("v=0\r\no=- 0 0 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\na=group:BUNDLE 0\r\na=ice-lite\r\n");
+        s.push_str("m=audio 9 UDP/TLS/RTP/SAVPF 111\r\nc=IN IP4 0.0.0.0\r\na=mid:0\r\na=recvonly\r\na=rtcp-mux\r\n");
+        s.push_str(&format!("a=ssrc:{ssrc} cname:voice-server\r\na=ssrc:{ssrc} msid:- chat_audio\r\n"));
+        s.push_str(&format!("a=ice-ufrag:{ufrag}\r\na=ice-pwd:{pwd}\r\na=fingerprint:sha-256 {fp}\r\na=setup:passive\r\n"));
+        s.push_str("a=rtpmap:111 opus/48000/2\r\na=fmtp:111 minptime=10;useinbandfec=1\r\na=extmap:1 urn:ietf:params:rtp-hdrext:ssrc-audio-level\r\n");
+        s.push_str(&cand);
+        return Some(s);
+    }
+    if medias.len() > 512 {
+        return None;
+    }
+    let room = match fields.iter().find(|(k, _)| *k == 4) {
+        Some((_, Ok(n))) => n.to_string(),
+        Some((_, Err(b))) => String::from_utf8_lossy(b).into_owned(),
+        None => String::new(),
+    };
+    let mids: Vec<String> = medias.iter().map(|m| get(m, 1).to_string()).collect();
+    s.push_str(&format!(
+        "v=0\r\no=- {} {} IN IP4 0.0.0.0\r\ns=VideoRoom {room}\r\nt=0 0\r\na=group:BUNDLE 0{}\r\na=extmap-allow-mixed\r\na=msid-semantic: WMS *\r\na=ice-lite\r\n",
+        num(1),
+        num(2),
+        mids.iter().map(|m| format!(" {m}")).collect::<String>()
+    ));
+    s.push_str("m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=mid:0\r\na=sctp-port:5000\r\na=max-message-size:900\r\na=setup:passive\r\n");
+    s.push_str(&creds);
+    s.push_str(&cand);
+    for (m, mid) in medias.iter().zip(&mids) {
+        let sending = get(m, 3) == 2;
+        s.push_str(&format!("m=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:{mid}\r\na={}\r\na=setup:passive\r\n", if sending { "sendonly" } else { "inactive" }));
+        s.push_str(&creds);
+        s.push_str(&cand);
+        s.push_str("a=rtcp-mux\r\na=rtpmap:111 opus/48000/2\r\n");
+        if sending {
+            s.push_str("a=rtcp-fb:111 transport-cc\r\na=extmap:1 urn:ietf:params:rtp-hdrext:ssrc-audio-level\r\na=extmap:4 urn:ietf:params:rtp-hdrext:sdes:mid\r\na=fmtp:111 useinbandfec=1\r\n");
+            s.push_str(&format!("a=msid:roblox server{mid}\r\na=ssrc:{} cname:roblox\r\n", get(m, 4)));
+        }
+    }
+    Some(s)
+}
+
+/// `SubscribeStateChange(MuteState, userIds, sessionId)`. The real client's userIds
+/// is a binary string: each user id as 8 little-endian bytes, concatenated
+/// (`sub_1052A8D24`; the engine logs its user count as `len >> 3`). The bytes travel
+/// as `{"$bytes_hex": ...}`, which the sender turns into a Lua string as-is.
+pub fn subscribe_state_change(mute: MuteState, user_ids: &[i64], session_id: &str) -> Outgoing {
+    Outgoing { event: "SubscribeStateChange", args: vec![mute.to_json(), json!({"$bytes_hex": hex_bytes(&pack_user_ids(user_ids))}), json!(session_id)] }
+}
+
+pub fn pack_user_ids(user_ids: &[i64]) -> Vec<u8> {
+    user_ids.iter().flat_map(|u| u.to_le_bytes()).collect()
+}
+
+pub fn hex_bytes(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+pub fn unhex(s: &str) -> Option<Vec<u8>> {
+    if s.len() % 2 != 0 {
+        return None;
+    }
+    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok()).collect()
+}
+
+/// The culling data channel the real client opens on the subscriber connection
+/// (`WebRTCConnection::SetupDataChannelForCulling`, `sub_1052CA584`): in-band (DCEP),
+/// unordered, no retransmissions, binary messages.
+pub const CULLING_CHANNEL_LABEL: &str = "chat_manager_data_channel";
+
+/// The culling flags as Roblox serves them (clientsettingscdn MacDesktopClient and
+/// PCDesktopClient, 28 Dec 2026); compiled 0.751 defaults in brackets.
+pub const CULLING_JOB_STEP_MS: u64 = 33; // FIntVoiceChatCullingJobStepIntervalMs [33]
+pub const CULLING_MAX_AUDIBLE_STREAMS: usize = 100; // DFIntVoiceChatCullingMaxAudibleStreams [50]
+pub const CULLING_TIMED_LATCH_MS: u64 = 5000; // DFIntVoiceChatCullingTimedLatchThresholdMs [1000]
+pub const CULLING_AUDIBILITY_SCALAR: f64 = 1.10; // DFIntVoiceChatCullingAudibilityScalarHundredth [100]
+pub const CULLING_TRANSACTIONS_PER_MESSAGE: usize = 50; // FIntVoiceChatCullingTransactionsPerMessage [1]
+/// The Update state's cut-off: vfunc +0x200 = `sub_104C57E40`, `exp10f(-80 / 20)` with -80
+/// as a literal (VoiceChatMimimumAudibility x 1e-6 only feeds a telemetry counter).
+pub const CULLING_MIN_AUDIBILITY: f64 = 1e-4;
+pub const CULLING_MAX_QUEUE: usize = 5000;
+
+/// `StreamTransactionMessageSender`: per-SSRC transactions `[0x00][u32 ssrc BE][u16 txid
+/// BE][u8 1 = audible / 0 = culled]`, one per message, resent on every culling pass
+/// until the SFU acks `[0x00] + n x [u32 ssrc BE][u16 txid BE]`. A stream nobody culled
+/// yet counts as audible and costs no message.
+#[derive(Clone, Debug, Default)]
+pub struct CullingSender {
+    pending: std::collections::BTreeMap<u32, (u16, bool)>,
+    acked: std::collections::BTreeMap<u32, (u16, bool)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QueueResult {
+    Queued = 0,
+    AlreadyPending = 1,
+    AlreadyAcked = 2,
+    QueueFull = 3,
+}
+
+impl CullingSender {
+    pub fn queue(&mut self, ssrc: u32, audible: bool) -> QueueResult {
+        if let Some(p) = self.pending.get_mut(&ssrc) {
+            if p.1 != audible {
+                p.0 = p.0.wrapping_add(1);
+                p.1 = audible;
+                return QueueResult::Queued;
+            }
+            return QueueResult::AlreadyPending;
+        }
+        if let Some(a) = self.acked.get(&ssrc).copied() {
+            if a.1 == audible {
+                return QueueResult::AlreadyAcked;
+            }
+            self.pending.insert(ssrc, (a.0.wrapping_add(1), audible));
+            return QueueResult::Queued;
+        }
+        if self.pending.len() + self.acked.len() >= CULLING_MAX_QUEUE {
+            return QueueResult::QueueFull;
+        }
+        if audible {
+            self.acked.insert(ssrc, (1, true));
+        } else {
+            self.pending.insert(ssrc, (1, false));
+        }
+        QueueResult::Queued
+    }
+
+    /// Every pending transaction, `CULLING_TRANSACTIONS_PER_MESSAGE` to a message
+    /// (`[0x00]` + n x 7 bytes; sent again each pass until acked).
+    pub fn messages(&self) -> Vec<Vec<u8>> {
+        self.messages_of(CULLING_TRANSACTIONS_PER_MESSAGE)
+    }
+
+    pub fn messages_of(&self, per: usize) -> Vec<Vec<u8>> {
+        let all: Vec<_> = self.pending.iter().collect();
+        all.chunks(per.max(1))
+            .map(|chunk| {
+                let mut m = vec![0u8];
+                for (ssrc, (txid, audible)) in chunk {
+                    m.extend_from_slice(&ssrc.to_be_bytes());
+                    m.extend_from_slice(&txid.to_be_bytes());
+                    m.push(*audible as u8);
+                }
+                m
+            })
+            .collect()
+    }
+
+    /// Apply an ack; returns the (ssrc, audible) states it confirmed.
+    pub fn on_ack(&mut self, b: &[u8]) -> Vec<(u32, bool)> {
+        let mut out = Vec::new();
+        if b.first() != Some(&0) || b.len() == 1 || (b.len() - 1) % 6 != 0 {
+            return out;
+        }
+        for c in b[1..].chunks(6) {
+            let ssrc = u32::from_be_bytes([c[0], c[1], c[2], c[3]]);
+            let txid = u16::from_be_bytes([c[4], c[5]]);
+            if let Some((t, a)) = self.pending.get(&ssrc).copied() {
+                if t == txid {
+                    self.pending.remove(&ssrc);
+                    self.acked.insert(ssrc, (t, a));
+                    out.push((ssrc, a));
+                }
+            }
+        }
+        out
+    }
+
+    pub fn forget(&mut self, ssrc: u32) {
+        self.pending.remove(&ssrc);
+        self.acked.remove(&ssrc);
+    }
+}
+
+/// One stream as the culling Update/Send states see it.
+#[derive(Clone, Debug)]
+pub struct CullingStream {
+    pub ssrc: u32,
+    /// Audibility with the scalar applied, and raw (the real code keeps both).
+    pub scaled: f64,  // audibility x CULLING_AUDIBILITY_SCALAR
+    pub remote_muted: bool,
+    /// When this stream was last enqueued or acked.
+    pub last_change: Option<std::time::Instant>,
+}
+
+/// `ClientCullingUpdateAudibilityState` + `ClientCullingSendUpdateState`: sort by
+/// audibility, the loudest `CULLING_MAX_AUDIBLE_STREAMS` above the minimum stay audible;
+/// unculling goes out at once, culling only once the stream's state is older than the
+/// 1 s latch; remote-muted streams are skipped. Returns the ssrcs enqueued.
+pub fn culling_pass(streams: &mut [CullingStream], sender: &mut CullingSender, now: std::time::Instant) -> Vec<u32> {
+    streams.sort_by(|a, b| b.scaled.partial_cmp(&a.scaled).unwrap_or(std::cmp::Ordering::Equal));
+    let mut n = 0usize;
+    let mut enqueued = Vec::new();
+    for s in streams.iter_mut() {
+        let want = s.scaled > CULLING_MIN_AUDIBILITY && {
+            n += 1;
+            n <= CULLING_MAX_AUDIBLE_STREAMS
+        };
+        if s.ssrc == 0 || s.remote_muted {
+            continue;
+        }
+        let latched = s.last_change.is_some_and(|t| now.duration_since(t) <= std::time::Duration::from_millis(CULLING_TIMED_LATCH_MS));
+        if want || !latched {
+            if sender.queue(s.ssrc, want) == QueueResult::Queued {
+                s.last_change = Some(now);
+                enqueued.push(s.ssrc);
+            }
+        }
+    }
+    enqueued
 }
 
 #[cfg(test)]
@@ -677,6 +1039,9 @@ mod tests {
         assert_eq!(o.args[5], 5000);
         assert_eq!(capability(None).args.len(), 0);
         assert_eq!(capability(Some(3)).event, "VoiceChatClientVoiceCapabilityWithConfig");
+        assert_eq!(session_config_flags(true, false, false, true), REAL_CLIENT_SESSION_CONFIG_FLAGS);
+        assert_eq!(session_config_flags(false, false, false, false), 0x40A);
+        assert_eq!(capability(Some(REAL_CLIENT_SESSION_CONFIG_FLAGS)).args, vec![json!(3210)]);
         assert_eq!(subscribe_answer(4, "v=0", "", "sid").args[0], 4);
     }
 
@@ -757,7 +1122,7 @@ mod tests {
     #[test]
     fn libwebrtc_ids() {
         assert_eq!(libwebrtc_cname(&[0; 16]), "AAAAAAAAAAAAAAAA");
-        assert!(libwebrtc_session_id(5) >= 1_000_000_000_000_000_000);
+        assert_eq!(libwebrtc_session_id(5), 5);
         assert!(libwebrtc_session_id(u64::MAX) <= i64::MAX as u64);
     }
 
@@ -767,5 +1132,147 @@ mod tests {
         let states = r#"[{"userId":77,"feed":{"feedId":5,"isMuted":true,"tracks":[{"mid":"2","mediaType":"audio"}]}},{"userId":88,"feed":null}]"#;
         assert_eq!(ssrc_users(sdp, states), vec![(470524770, 77)]);
         assert!(ssrc_users(sdp, "not json").is_empty());
+    }
+
+    #[test]
+    fn subscribe_state_change_packs_user_ids_little_endian() {
+        let o = subscribe_state_change(MuteState::Muted, &[0x0102030405060708, 12114761595], "sid");
+        assert_eq!(o.event, "SubscribeStateChange");
+        assert_eq!(o.args[1]["$bytes_hex"], json!(format!("0807060504030201{}", hex_bytes(&12114761595i64.to_le_bytes()))));
+        assert_eq!(unhex(o.args[1]["$bytes_hex"].as_str().unwrap()).unwrap().len(), 16);
+    }
+
+    #[test]
+    fn culling_sender_matches_the_real_transactions() {
+        let mut c = CullingSender::default();
+        // New audible stream: nothing to send.
+        assert_eq!(c.queue(7, true), QueueResult::Queued);
+        assert!(c.messages().is_empty());
+        // Cull it: txid 2 (acked 1 + 1), 8-byte message, resent until acked.
+        assert_eq!(c.queue(7, false), QueueResult::Queued);
+        assert_eq!(c.messages(), vec![vec![0, 0, 0, 0, 7, 0, 2, 0]]);
+        assert_eq!(c.messages().len(), 1);
+        assert_eq!(c.on_ack(&[0, 0, 0, 0, 7, 0, 1]), vec![]);
+        assert_eq!(c.on_ack(&[0, 0, 0, 0, 7, 0, 2]), vec![(7, false)]);
+        assert!(c.messages().is_empty());
+        assert_eq!(c.queue(7, false), QueueResult::AlreadyAcked);
+        // New stream culled first: txid 1.
+        assert_eq!(c.queue(9, false), QueueResult::Queued);
+        assert_eq!(c.messages(), vec![vec![0, 0, 0, 0, 9, 0, 1, 0]]);
+        // Several pending transactions share one message ([0] + n x 7).
+        assert_eq!(c.queue(11, false), QueueResult::Queued);
+        assert_eq!(c.messages(), vec![vec![0, 0, 0, 0, 9, 0, 1, 0, 0, 0, 0, 11, 0, 1, 0]]);
+        assert_eq!(c.messages_of(1).len(), 2);
+        // Malformed acks are ignored.
+        assert!(c.on_ack(&[0]).is_empty() && c.on_ack(&[1, 0, 0, 0, 9, 0, 1]).is_empty());
+    }
+
+    #[test]
+    fn culling_pass_latches_culls_but_not_unculls() {
+        let t0 = std::time::Instant::now();
+        let mut c = CullingSender::default();
+        let mut s = vec![CullingStream { ssrc: 5, scaled: 0.0, remote_muted: false, last_change: Some(t0) }];
+        let l = CULLING_TIMED_LATCH_MS;
+        assert!(culling_pass(&mut s, &mut c, t0 + std::time::Duration::from_millis(l / 2)).is_empty());
+        assert_eq!(culling_pass(&mut s, &mut c, t0 + std::time::Duration::from_millis(l + 500)), vec![5]);
+        s[0].scaled = 0.5;
+        assert_eq!(culling_pass(&mut s, &mut c, t0 + std::time::Duration::from_millis(l + 600)), vec![5]);
+        assert_eq!(c.messages(), vec![vec![0, 0, 0, 0, 5, 0, 2, 1]]);
+        let mut muted = vec![CullingStream { ssrc: 6, scaled: 0.0, remote_muted: true, last_change: None }];
+        assert!(culling_pass(&mut muted, &mut c, t0).is_empty());
+    }
+
+    #[test]
+    fn compressed_sdps_expand_to_the_server_template() {
+        // Shapes as captured 28 Dec (values invented).
+        fn f(n: u64, v: &[u8]) -> Vec<u8> {
+            let mut o = vec![(n << 3 | 2) as u8, v.len() as u8];
+            o.extend_from_slice(v);
+            o
+        }
+        fn var(n: u64, mut v: u64) -> Vec<u8> {
+            let mut o = vec![(n << 3) as u8];
+            loop {
+                let b = (v & 0x7f) as u8;
+                v >>= 7;
+                if v == 0 {
+                    o.push(b);
+                    return o;
+                }
+                o.push(b | 0x80);
+            }
+        }
+        let fp = [0xabu8; 32];
+        let mut sub = b"pro\x06".to_vec();
+        sub.extend(f(3, b"10.0.0.1"));
+        sub.extend(f(5, &fp));
+        sub.extend(f(6, b"UFRAGufragUFRAGufragUFRAGufrag12"));
+        sub.extend(f(7, b"PWDpwdPWDpwdPWDpwdPWDpwdPWDpwd12"));
+        sub.extend(var(8, 32505));
+        sub.extend(var(10, 1));
+        let mut m1 = var(1, 1);
+        m1.extend(var(3, 2));
+        m1.extend(var(4, 259835477));
+        sub.extend(f(11, &m1));
+        let mut m2 = var(1, 2);
+        m2.extend(var(3, 3));
+        sub.extend(f(11, &m2));
+        sub.extend(var(13, 2130706431));
+        let s = decompress_sdp(&sub, false).unwrap();
+        assert!(s.contains("a=group:BUNDLE 0 1 2\r\n"));
+        assert!(s.contains("a=candidate:1 1 udp 2130706431 10.0.0.1 32505 typ host\r\n"));
+        assert!(s.contains("a=ice-ufrag:UFRAGufragUFRAGufragUFRAGufrag12\r\n"));
+        assert!(s.contains("a=msid:roblox server1\r\na=ssrc:259835477 cname:roblox\r\n"));
+        assert!(s.contains("a=mid:2\r\na=inactive\r\n"));
+        assert!(s.contains("s=VideoRoom \r\n") && s.contains("o=- 0 0 IN IP4 0.0.0.0\r\n"));
+        assert_eq!(s.matches("a=fingerprint:sha-256 AB:AB:").count(), 3);
+        let ssrcs = ssrc_users(&s, r#"[{"userId":7,"feed":{"tracks":[{"mid":"1"}]}}]"#);
+        assert_eq!(ssrcs, vec![(259835477, 7)]);
+        let ev = decode("SubscriptionHandshakeInitiated", &[json!({"$bytes_hex": hex_bytes(&sub)}), json!("[]"), json!(true), json!("sid"), json!(5.0)]).unwrap();
+        assert!(matches!(ev, ServerEvent::SubscribeOffer { .. }));
+        let mut pa = b"pro\x06".to_vec();
+        pa.extend(f(3, b"10.0.0.1"));
+        pa.extend(f(4, &fp));
+        pa.extend(f(5, b"UFRAGufragUFRAGufragUFRAGufrag12"));
+        pa.extend(f(6, b"PWDpwdPWDpwdPWDpwdPWDpwdPWDpwd12"));
+        pa.extend(var(7, 7370));
+        pa.extend(var(10, 1));
+        let mut pm = var(2, 1);
+        pm.extend(var(3, 1069102350));
+        pa.extend(f(11, &pm));
+        pa.extend(var(13, 2130706431));
+        let p = decompress_sdp(&pa, true).unwrap();
+        assert!(p.contains("a=ssrc:1069102350 cname:voice-server\r\n"));
+        assert!(p.contains(" 10.0.0.1 7370 typ host\r\n"));
+        assert!(decompress_sdp(b"pro\x05", true).is_none());
+        // The client's own form: zstd, and it round-trips.
+        let z = compress_client_sdp("v=0\r\ns=-\r\n");
+        let zb = unhex(z["$bytes_hex"].as_str().unwrap()).unwrap();
+        assert_eq!(&zb[..4], b"pro\x03");
+        assert_eq!(decompress_sdp(&zb, false).unwrap(), "v=0\r\ns=-\r\n");
+        assert_eq!(decompress_sdp(b"pro\x01v=0", false).unwrap(), "v=0");
+    }
+
+    /// `ROVE_SDP_SAMPLES=<voice-events.jsonl>`: expand every compressed SDP a live run logged
+    /// and parse it with webrtc's SDP parser (manual check; the samples hold ICE secrets).
+    #[test]
+    #[ignore]
+    fn compressed_sdp_samples() {
+        let Ok(path) = std::env::var("ROVE_SDP_SAMPLES") else { return };
+        for line in std::fs::read_to_string(path).unwrap().lines() {
+            let j: Json = serde_json::from_str(line).unwrap();
+            let ev = j["detail"]["event"].as_str().unwrap_or("");
+            let publish = ev == "PublishingHandshakeAcked";
+            if !publish && ev != "SubscriptionHandshakeInitiated" {
+                continue;
+            }
+            let Some(h) = j["detail"]["args"][0]["$bytes_hex"].as_str() else { continue };
+            let sdp = decompress_sdp(&unhex(h).unwrap(), publish).expect("expands");
+            let lines = sdp.lines().count();
+            let m = sdp.matches("\r\nm=").count();
+            let send = sdp.matches("a=sendonly").count();
+            println!("{ev}: {lines} lines, {m} m-lines, {send} sendonly");
+            println!("{}", redact_sdp(&sdp).lines().take(24).collect::<Vec<_>>().join("\n"));
+        }
     }
 }
