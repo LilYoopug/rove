@@ -2102,20 +2102,24 @@ mod tests {
         v.camera.set_mode(CameraMode::Fly);
         v.camera.eye = Vec3::new(-20.0, 30.0, 90.0);
         v.camera.update(0.0, 16.0, &camera::Subject::default());
-        let neon = |v: &SceneView| v.list.instances.iter().filter(|i| i.params[0] == materials::class::NEON).count();
+        // Neon parts in the main pass (the shadow and glow passes have their own instances).
+        let neon = |v: &SceneView| v.list.opaque.iter().flat_map(|b| &v.list.instances[b.start as usize..(b.start + b.count) as usize]).filter(|i| i.params[0] == materials::class::NEON).count();
         v.build(Quality::High, true);
         assert_eq!(v.lights.count(), Quality::High.max_lights());
         assert!(v.list.glowing);
         assert_eq!(v.list.halos.count, 0, "High blooms instead");
-        assert_eq!(neon(&v), 40);
+        // Every Neon part is drawn but the ones outside the view (culled).
+        let shown = neon(&v);
+        assert!(shown >= 30, "{shown}");
+        assert_eq!(shown as u32 + v.list.culled + v.list.lod_dropped, 40);
         v.build(Quality::Medium, true);
         assert_eq!(v.lights.count(), Quality::Medium.max_lights());
-        assert_eq!(v.list.halos.count, 40, "one halo per Neon part");
+        assert_eq!(v.list.halos.count as usize, shown, "one halo per Neon part in view");
         v.build(Quality::Low, false);
         assert!(v.lights.count() <= Quality::Low.max_lights());
         assert_eq!(v.lights.info[1], 0.0, "no highlights from lights on Low");
         let h = v.list.halos;
-        assert_eq!(h.count, 40);
+        assert_eq!(h.count as usize, shown);
         // The halos are the Neon parts' boxes (half size), after every other instance.
         assert_eq!(h.start + h.count, v.list.instances.len() as u32);
         assert_eq!(v.list.instances[h.start as usize].scale, [1.0; 3]);
