@@ -350,7 +350,8 @@ fn detached_keys_read_back_exactly_and_report_attached_storage() {
         assert!(lean.detached.is_some());
         let storage = |clip: &Clip| clip.storage_bytes(&mut Default::default());
         let held = |clip: &Clip| match &*clip.poses.borrow() {
-            Poses::Hot(data) | Poses::Lean(data) => data.storage_bytes(),
+            Poses::Hot(data) => data.storage_bytes(),
+            Poses::Lean(data) => data.storage_bytes(),
             Poses::Cold { bytes, .. } => bytes.len(),
         } + clip.detached.as_ref().map_or(0, |d| d.bytes.len());
         assert!(held(&lean) * 2 < held(&attached), "{} {}", held(&lean), held(&attached));
@@ -364,6 +365,10 @@ fn detached_keys_read_back_exactly_and_report_attached_storage() {
         }
         let same = |step: &str| assert_eq!(storage(&lean), storage(&attached), "{step}");
         same("detached");
+        // Built before any sweep: the attached clip still holds the keys it
+        // compiled, so the report stays the compiled one.
+        assert_eq!(clip_readout(&lean), before);
+        same("built before sweeping");
         for clip in [&attached, &lean] { clip.touch(10.); }
         assert_eq!(attached.sweep(20., 30.), lean.sweep(20., 30.));
         same("in use");

@@ -60,18 +60,29 @@ struct Detached {
     /// The size `cold::pack` gives the full channels (`None`: it would not
     /// pack them), found at the first sweep, as packing them was.
     packed: Cell<Option<Option<usize>>>,
+    /// Once the clip has counted as packed, the storage of the channels as
+    /// unpacking gives them back (the attached clip's channels from then on),
+    /// found when first reported.
+    decoded: Cell<Option<usize>>,
+    /// Whether the clip has counted as packed at least once.
+    was_cold: Cell<bool>,
 }
 /// A clip's channels, ready to sample.
 pub(super) struct PoseData {
     pub channels: Vec<Channel>,
     pub numbers: Vec<NumberChannel>,
 }
+// `Cold` and `Lean` fit beside the niche in `Hot`: the Animation memory tag
+// counts `size_of::<Clip>()`, which must not grow with a variant.
+const _: () = assert!(std::mem::size_of::<Poses>() == std::mem::size_of::<PoseData>());
 enum Poses {
     Hot(PoseData),
     /// `PoseData` encoded by `cold::encode` (`len` bytes) and compressed.
     Cold { len: usize, bytes: Box<[u8]> },
     /// The channels' paths without keys (see `Clip::detached`).
-    Lean(PoseData),
+    /// Boxed, so that `Poses` (and `Clip`, whose size the Animation memory
+    /// tag counts) stays the size it was before clips could detach keys.
+    Lean(Box<PoseData>),
 }
 impl PoseData {
     /// The same channels without keys.
@@ -1040,7 +1051,8 @@ impl Clip {
             }
         }
         Ref::map(self.poses.borrow(), |poses| match poses {
-            Poses::Hot(data) | Poses::Lean(data) => data,
+            Poses::Hot(data) => data,
+            Poses::Lean(data) => &**data,
             Poses::Cold { .. } => unreachable!("unpacked above"),
         })
     }
@@ -1075,8 +1087,9 @@ impl Clip {
         let hot_bytes = data.storage_bytes();
         let Poses::Hot(data) = std::mem::replace(self.poses.get_mut(), Poses::Cold { len: 0, bytes: Box::new([]) })
             else { unreachable!() };
-        *self.poses.get_mut() = Poses::Lean(data.strip(&self.times));
-        self.detached = Some(Box::new(Detached { len, bytes, hot_bytes, cold: Cell::new(false), packed: Cell::new(None) }));
+        *self.poses.get_mut() = Poses::Lean(Box::new(data.strip(&self.times)));
+        self.detached = Some(Box::new(Detached { len, bytes, hot_bytes, cold: Cell::new(false), packed: Cell::new(None),
+            decoded: Cell::new(None), was_cold: Cell::new(false) }));
         self.storage.set(None);
     }
     /// Notes that the clip is in use at playback clock `now`.
@@ -1117,7 +1130,7 @@ impl Clip {
             if let Poses::Hot(_) = &*poses {
                 let Poses::Hot(data) = std::mem::replace(&mut *poses, Poses::Cold { len: 0, bytes: Box::new([]) })
                     else { unreachable!() };
-                *poses = Poses::Lean(data.strip(&self.times));
+                *poses = Poses::Lean(Box::new(data.strip(&self.times)));
                 self.storage.set(None);
             }
             if packed.is_none() {
@@ -1126,6 +1139,7 @@ impl Clip {
                 return false;
             }
             detached.cold.set(true);
+            detached.was_cold.set(true);
             self.storage.set(None);
             return true;
         }
@@ -1167,7 +1181,11 @@ impl Clip {
     /// keys, number channels), when hot.
     pub fn channel_diagnostics(&self) -> Option<[usize; 5]> {
         let poses = self.poses.borrow();
-        let (Poses::Hot(data) | Poses::Lean(data)) = &*poses else { return None };
+        let data: &PoseData = match &*poses {
+            Poses::Hot(data) => data,
+            Poses::Lean(data) => data,
+            Poses::Cold { .. } => return None,
+        };
         let mut out = [data.channels.len(), 0, 0, 0, data.numbers.len()];
         for channel in &data.channels {
             match &channel.keys {

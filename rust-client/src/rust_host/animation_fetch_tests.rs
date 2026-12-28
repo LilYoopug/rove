@@ -2117,7 +2117,10 @@ fn detached_curve_clip_keys_change_nothing_scripts_read() {
             local function cf(c) local t = {c:GetComponents()}; for i, v in t do t[i] = hx(v) end; return table.concat(t, ":") end
             local out = {}
             local provider = game:GetService("AnimationClipProvider")
+            local stats = game:GetService("Stats")
+            local function tag(at) table.insert(out, at .. " " .. hx(stats:GetMemoryUsageMbForTag(Enum.DeveloperMemoryTag.Animation))) end
             local ev = provider:GetClipEvaluatorAsync("asset")
+            tag("loaded")
             for step = 0, 70 do
                 local s = ev:Sample(step / 17 - 0.1)
                 local keys = {}
@@ -2128,7 +2131,9 @@ fn detached_curve_clip_keys_change_nothing_scripts_read() {
                     table.insert(out, k .. "=" .. (typeof(v) == "CFrame" and cf(v) or typeof(v) == "number" and hx(v) or typeof(v)))
                 end
             end
+            tag("sampled")
             local seq = game:GetService("KeyframeSequenceProvider"):GetKeyframeSequenceAsync("asset")
+            tag("built")
             for _, kf in seq:GetKeyframes() do
                 table.insert(out, "kf " .. hx(kf.Time) .. " " .. kf.Name)
                 for _, p in kf:GetDescendants() do
@@ -2152,6 +2157,7 @@ fn detached_curve_clip_keys_change_nothing_scripts_read() {
             -- Editing the copy changes neither the clip nor its other readers.
             copy.HumanoidRootPart.LowerTorso.Position:X():SetKeys({})
             table.insert(out, cf(ev:Sample(1.3).LowerTorso))
+            tag("edited")
             result = table.concat(out, "\n")
         "#);
         complete(&lua, clip.clone());
