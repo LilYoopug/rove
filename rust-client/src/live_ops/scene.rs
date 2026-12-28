@@ -10,13 +10,14 @@
 //! by the engine's mesh reader and sent as RSM1 blobs.
 //!
 //! Verbs:
-//! - `subscribe {radius 64-2048 (384), max_parts 500-20000 (6000), focus
+//! - `subscribe {radius 64-2048 (384), max_parts 500-50000 (20000), focus
 //!   "character"|"camera"|{"position":[x,y,z]}, include [..]}` → `{sub, gen,
 //!   format, radius, max_parts, max_bytes}`; at most two per worker (a third
 //!   replaces the oldest).
 //! - `pull {sub, ack, max_bytes 16 KiB-2 MiB (512 KiB)}` → `{frame (base64),
 //!   cursor, more, gen, stats}`.
-//! - `focus {sub, focus, radius?}`, `unsubscribe {sub}` → `{}`.
+//! - `focus {sub, focus, radius?, max_parts?}`, `unsubscribe {sub}` → `{}`
+//!   (a viewer whose quality changed asks for its new part budget here).
 //! - `asset {kind:"mesh", id}` → `{state:"pending", retry_ms}` |
 //!   `{state:"ready", mesh (base64 RSM1), vertices, triangles}` |
 //!   `{state:"failed", error}`; only ids a live subscription has sent.
@@ -192,6 +193,19 @@ mod imp {
         }
     }
 
+    /// The parts a view holds at most. The viewer drops what is too small on
+    /// screen itself (by its quality), so the budget is about memory and the
+    /// stream's own work, not about drawing.
+    const DEFAULT_MAX_PARTS: usize = 20_000;
+    const MAX_MAX_PARTS: usize = 50_000;
+
+    fn parse_max_parts(v: &Value) -> Result<Option<usize>, String> {
+        match v {
+            Value::Null => Ok(None),
+            v => v.as_u64().map(|n| Some(n.clamp(500, MAX_MAX_PARTS as u64) as usize)).ok_or_else(|| format!("max_parts must be a whole number (500-{MAX_MAX_PARTS})")),
+        }
+    }
+
     fn parse_radius(v: &Value) -> Result<Option<f32>, String> {
         match v {
             Value::Null => Ok(None),
@@ -227,6 +241,10 @@ mod imp {
             match item.as_str() {
                 Some(crate::scene_format::caps::CLOCK) => caps.clock = true,
                 Some(crate::scene_format::caps::CHAR_STATE) => caps.char_state = true,
+                Some(crate::scene_format::caps::TERRAIN) => caps.terrain = true,
+                Some(crate::scene_format::caps::LIGHTS) => caps.lights = true,
+                Some(crate::scene_format::caps::EFFECTS) => caps.effects = true,
+                Some(crate::scene_format::caps::GUIS) => caps.guis = true,
                 _ => {}
             }
         }
@@ -240,6 +258,18 @@ mod imp {
         }
         if caps.char_state {
             out.push(crate::scene_format::caps::CHAR_STATE);
+        }
+        if caps.terrain {
+            out.push(crate::scene_format::caps::TERRAIN);
+        }
+        if caps.lights {
+            out.push(crate::scene_format::caps::LIGHTS);
+        }
+        if caps.effects {
+            out.push(crate::scene_format::caps::EFFECTS);
+        }
+        if caps.guis {
+            out.push(crate::scene_format::caps::GUIS);
         }
         out
     }
@@ -257,10 +287,7 @@ mod imp {
         match verb {
             "subscribe" => {
                 let radius = parse_radius(&args["radius"])?.unwrap_or(384.0);
-                let max_parts = match &args["max_parts"] {
-                    Value::Null => 6000,
-                    v => v.as_u64().ok_or("max_parts must be a whole number (500-20000)")?.clamp(500, 20_000) as usize,
-                };
+                let max_parts = parse_max_parts(&args["max_parts"])?.unwrap_or(DEFAULT_MAX_PARTS);
                 let focus = parse_focus(&args["focus"])?.unwrap_or(Focus::Character);
                 // "meshes" in include: meshes come with the frames.
                 let push = args["include"].as_array().is_some_and(|l| l.iter().any(|v| v == "meshes"));
@@ -428,10 +455,13 @@ mod imp {
                         "meshes_pending": pending,
                         "meshes_needed": needed,
                         "discovering": s.discovering,
+                        "terrain_blocks": s.terrain_blocks,
+                        "terrain_waiting": s.terrain_waiting,
                         "lightweight": rove_client_core::lightweight::enabled(),
                         "build_ms": (build_ms * 100.0).round() / 100.0,
                         "refresh_ms": (refresh_ms * 100.0).round() / 100.0,
                         "cpu_ms": (cpu_ms * 100.0).round() / 100.0,
+                        "phase_us": s.phase_us,
                     },
                 });
                 if !container.is_empty() {
@@ -445,12 +475,16 @@ mod imp {
             "focus" => {
                 let focus = parse_focus(&args["focus"])?;
                 let radius = parse_radius(&args["radius"])?;
+                let max_parts = parse_max_parts(&args["max_parts"])?;
                 let sub = find(state, args)?;
                 if let Some(focus) = focus {
                     sub.view.settings.focus = focus;
                 }
                 if let Some(radius) = radius {
                     sub.view.settings.radius = radius;
+                }
+                if let Some(max_parts) = max_parts {
+                    sub.view.settings.max_parts = max_parts;
                 }
                 sub.last_pull = Instant::now();
                 Ok(json!({}))
@@ -1213,7 +1247,7 @@ mod tests {
         let mut vm = fixture();
         let mut state = State::default();
         let sub = call(&mut state, &mut vm, "subscribe", json!({"radius": 2048, "focus": {"position": [0, 0, 0]}})).unwrap();
-        assert_eq!((sub["format"].clone(), sub["radius"].clone(), sub["max_parts"].clone()), (json!(1), json!(2048.0), json!(6000)));
+        assert_eq!((sub["format"].clone(), sub["radius"].clone(), sub["max_parts"].clone()), (json!(1), json!(2048.0), json!(20000)));
         assert_eq!(sub["max_bytes"], 512 * 1024);
         let (id, scene, ack, last) = snapshot(&mut state, &mut vm, json!({"radius": 2048, "focus": {"position": [0, 0, 0]}}));
         assert!(!scene.parts.is_empty());
@@ -1264,6 +1298,13 @@ mod tests {
         assert!(call(&mut state, &mut vm, "pull", json!({})).unwrap_err().contains("needs its sub"));
         let clamped = call(&mut state, &mut vm, "subscribe", json!({"radius": 5, "max_parts": 1})).unwrap();
         assert_eq!((clamped["radius"].clone(), clamped["max_parts"].clone()), (json!(64.0), json!(500)));
+        let big = call(&mut state, &mut vm, "subscribe", json!({"max_parts": 1_000_000})).unwrap();
+        assert_eq!(big["max_parts"], json!(50000));
+        assert!(call(&mut state, &mut vm, "subscribe", json!({"max_parts": "lots"})).unwrap_err().contains("max_parts must be"));
+        // A viewer whose quality changed asks for its new budget with `focus`.
+        call(&mut state, &mut vm, "focus", json!({"sub": big["sub"], "max_parts": 12000})).unwrap();
+        let listed = call(&mut state, &mut vm, "stats", json!({})).unwrap();
+        assert!(listed["subs"].as_array().unwrap().iter().any(|s| s["max_parts"] == json!(12000)), "{listed}");
         let first = clamped["sub"].as_u64().unwrap();
         call(&mut state, &mut vm, "subscribe", json!({})).unwrap();
         call(&mut state, &mut vm, "subscribe", json!({})).unwrap();

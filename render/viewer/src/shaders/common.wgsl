@@ -7,7 +7,7 @@ struct Frame {
     light_proj: mat4x4<f32>,
     // xyz camera position, w seconds since the viewer started (animations)
     camera: vec4<f32>,
-    // xyz toward the light that casts shadows (the sun, or the moon at night), w unused
+    // xyz toward the light that casts shadows (the sun, or the moon at night), w material detail level (materials.rs `detail`)
     light_dir: vec4<f32>,
     // rgb irradiance of that light, w 1 = shadows on
     light_color: vec4<f32>,

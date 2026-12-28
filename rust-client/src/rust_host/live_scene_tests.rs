@@ -3,7 +3,7 @@
 //! acknowledgements (rust_host::live_scene).
 use super::live_scene::{asset_id, Caps, Focus, Include, Settings, Tracker, View};
 use super::world::{World, WorldRef};
-use crate::scene_format::{self as format, part_flags, MeshKind, Record, Scene, Shape};
+use crate::scene_format::{self as format, part_flags, LightKind, MeshKind, Record, Scene, Shape};
 use mlua::Lua;
 use serde_json::json;
 use std::{cell::RefCell, rc::Rc, time::Duration};
@@ -562,7 +562,7 @@ fn a_viewer_that_asks_gets_the_clock_and_the_local_characters_movement() {
     assert!(!frame.records.iter().any(|r| matches!(r, Record::Clock { .. } | Record::CharState { .. })));
     assert!(old.scene.clock.is_none() && old.scene.char_state.is_none());
 
-    let mut new = Viewer::new(Settings { caps: Caps { clock: true, char_state: true }, ..settings(Focus::Character, 100.0) });
+    let mut new = Viewer::new(Settings { caps: Caps { clock: true, char_state: true, ..Caps::default() }, ..settings(Focus::Character, 100.0) });
     new.settle(&world);
     let first = new.scene.clock.expect("a clock");
     let me = new.scene.local_character().expect("the local character").id;
@@ -619,8 +619,9 @@ fn the_meshes_a_view_needs_are_those_of_the_parts_it_shows_now() {
     let mut ids: Vec<u64> = uses.keys().copied().collect();
     ids.sort_unstable();
     assert_eq!(ids, vec![111, 222, 444]);
-    // 222's nearest part is the twin, 2 studs away.
-    assert!((uses[&222] - 4.0).abs() < 1e-3 && (uses[&111] - 25.0).abs() < 1e-3, "{uses:?}");
+    // 222's nearest part is the twin, 2 studs away; the priority is the squared distance
+    // over the squared size (2x2x2: radius sqrt 3).
+    assert!((uses[&222] - 4.0 / 3.0).abs() < 1e-3 && (uses[&111] - 25.0 / 3.0).abs() < 1e-3, "{uses:?}");
     // Parts leave: their meshes go from what the view needs.
     run(&lua, "workspace.Near:Destroy(); workspace.Twin:Destroy(); workspace.Hat.Mesh.MeshId = 'rbxassetid://555'");
     viewer.settle(&world);
@@ -630,4 +631,410 @@ fn the_meshes_a_view_needs_are_those_of_the_parts_it_shows_now() {
     run(&lua, "workspace.Far.Position = Vector3.new(5000, 0, 0)");
     viewer.settle(&world);
     assert!(!viewer.view.mesh_uses().contains_key(&222), "culled: not needed");
+}
+
+#[test]
+fn over_the_budget_the_parts_that_look_biggest_stay_and_come_first() {
+    // 400 one-stud bolts near the focus and 100 forty-stud buildings far off, a
+    // budget of 300: the buildings look bigger than the far bolts, so they all stay
+    // (a count or distance cut kept the bolts and lost the town).
+    let (lua, world) = setup();
+    run(&lua, r#"
+        for i = 1, 400 do local p = Instance.new('Part'); p.Name = 'Bolt' .. i; p.Size = Vector3.new(1, 1, 1)
+            p.Position = Vector3.new(10 + (i % 20) * 2, 0, math.floor(i / 20) * 2); p.Anchored = true; p.Parent = workspace end
+        for i = 1, 100 do local p = Instance.new('Part'); p.Name = 'Tower' .. i; p.Size = Vector3.new(40, 40, 40)
+            p.Position = Vector3.new(250 + (i % 10) * 45, 20, math.floor(i / 10) * 45); p.Anchored = true; p.Parent = workspace end
+    "#);
+    let mut viewer = Viewer::new(Settings { radius: 900.0, max_parts: 300, focus: Focus::Point([0.0; 3]), include: Include::default(), caps: Caps::default() });
+    let (first, _) = viewer.pull_with(&world, 4096);
+    // The first frame (a few KiB) already holds towers: they come before most bolts.
+    let names: Vec<String> = first.records.iter().filter_map(|r| if let Record::PartNew { name, .. } = r { Some(name.clone()) } else { None }).collect();
+    assert!(names.iter().take(20).any(|n| n.starts_with("Tower")), "{names:?}");
+    viewer.settle(&world);
+    let (_, built) = viewer.pull_with(&world, 1 << 20);
+    let towers = viewer.scene.parts.values().filter(|p| p.name.starts_with("Tower")).count();
+    assert_eq!(towers, 100, "every building stays");
+    assert_eq!(viewer.scene.parts.len(), 300);
+    assert_eq!(built.stats.over_budget, 200);
+    // The bolts kept are the nearest ones.
+    assert!(viewer.scene.parts.values().any(|p| p.name == "Bolt1"));
+    assert!(!viewer.scene.parts.values().any(|p| p.name == "Bolt399"));
+}
+
+#[test]
+fn a_twenty_thousand_part_view_fills_in_and_its_deltas_stay_cheap() {
+    // A Brookhaven-sized view (19 500 parts in view, 26 Dec 2026): it fills in within the
+    // byte budget, and a pull that only moves a few characters costs little per part.
+    let (lua, world) = setup();
+    // In frames of 4 000 parts: the pose journal empties when a frame ends (one
+    // script writing 20 000 parts in one go is past its limit).
+    for chunk in 0..5 {
+        run(&lua, &format!(r#"
+            for i = {} + 1, {} + 4000 do
+                local p = Instance.new("Part"); p.Anchored = true; p.Size = Vector3.new(2, 2, 2)
+                p.Position = Vector3.new((i % 150) * 3, 0, math.floor(i / 150) * 3)
+                p.Parent = workspace
+            end
+        "#, chunk * 4000, chunk * 4000));
+        world.borrow_mut().effects.remove("mutations");
+    }
+    run(&lua, r#"
+        _G.walkers = {}
+        for c = 1, 20 do
+            local m = Instance.new("Model"); m.Name = "W" .. c
+            Instance.new("Humanoid", m)
+            for _, name in ipairs({"HumanoidRootPart", "Head", "UpperTorso", "LowerTorso"}) do
+                local p = Instance.new("Part"); p.Name = name; p.Position = Vector3.new(c * 4, 3, 10); p.Parent = m
+            end
+            m.Parent = workspace
+            table.insert(_G.walkers, m)
+        end
+    "#);
+    let mut viewer = Viewer::new(Settings { radius: 400.0, max_parts: 20_000, focus: Focus::Point([225.0, 0.0, 200.0]), include: Include::default(), caps: Caps::default() });
+    let pulls = viewer.settle(&world);
+    assert_eq!(viewer.scene.parts.len(), 20_000 + 80);
+    assert!(pulls >= 2, "the snapshot came in parts of at most 1 MiB: {pulls}");
+    let mut worst = 0.0f64;
+    let mut phases = [0u64; 4];
+    for step in 1..=5 {
+        run(&lua, &format!("for _, m in ipairs(_G.walkers) do for _, p in ipairs(m:GetChildren()) do if p:IsA('BasePart') then p.Position = p.Position + Vector3.new(0.5, 0, {step} * 0.1) end end end"));
+        let start = std::time::Instant::now();
+        let (frame, built) = viewer.pull_with(&world, 1 << 20);
+        worst = worst.max(start.elapsed().as_secs_f64() * 1000.0);
+        for (k, us) in built.stats.phase_us.iter().enumerate() {
+            phases[k] += *us as u64;
+        }
+        let poses = frame.records.iter().filter(|r| matches!(r, Record::PartPose { .. })).count();
+        assert_eq!(poses, 80, "only the walkers moved");
+        assert_eq!(built.stats.in_view, 20_080);
+    }
+    eprintln!("scene stream, 20 080 parts in view: worst delta pull {worst:.1} ms; phases (cull, left/changed, new, rest) {:?} us over 5 pulls (debug build)", phases);
+    assert!(worst < 1500.0, "a delta pull took {worst} ms");
+}
+
+#[test]
+fn a_viewer_that_asks_gets_the_lights_that_are_on_near_it() {
+    let (lua, world) = setup();
+    run(&lua, r#"
+        local lamp = Instance.new("Part"); lamp.Name = "Lamp"; lamp.Anchored = true; lamp.Position = Vector3.new(0, 8, 0)
+        local bulb = Instance.new("PointLight"); bulb.Name = "Bulb"; bulb.Brightness = 2; bulb.Range = 16; bulb.Color = Color3.new(1, 0.8, 0.5); bulb.Parent = lamp
+        lamp.Parent = workspace
+        local post = Instance.new("Part"); post.Name = "Post"; post.Anchored = true; post.Position = Vector3.new(10, 4, 0)
+        local a = Instance.new("Attachment"); a.CFrame = CFrame.new(0, 2, 0); a.Parent = post
+        local spot = Instance.new("SpotLight"); spot.Angle = 45; spot.Face = Enum.NormalId.Bottom; spot.Range = 20; spot.Parent = a
+        post.Parent = workspace
+        local sign = Instance.new("Part"); sign.Name = "Sign"; sign.Anchored = true; sign.Position = Vector3.new(-10, 4, 0)
+        local surface = Instance.new("SurfaceLight"); surface.Face = Enum.NormalId.Top; surface.Parent = sign
+        sign.Parent = workspace
+        local ghost = Instance.new("Part"); ghost.Name = "Ghost"; ghost.Anchored = true; ghost.Transparency = 1; ghost.Position = Vector3.new(0, 3, 20)
+        Instance.new("PointLight", ghost)
+        ghost.Parent = workspace
+        local off = Instance.new("Part"); off.Name = "Off"; off.Anchored = true; off.Position = Vector3.new(5, 1, 5)
+        local dark = Instance.new("PointLight"); dark.Enabled = false; dark.Parent = off
+        off.Parent = workspace
+        local far = Instance.new("Part"); far.Name = "Far"; far.Anchored = true; far.Position = Vector3.new(500, 1, 0)
+        Instance.new("PointLight", far)
+        far.Parent = workspace
+    "#);
+    // A viewer from before lights gets none.
+    let mut old = Viewer::new(settings(Focus::Point([0.0; 3]), 100.0));
+    old.settle(&world);
+    assert!(old.scene.lights.is_empty());
+
+    let mut viewer = Viewer::new(Settings { caps: Caps { lights: true, ..Caps::default() }, ..settings(Focus::Point([0.0; 3]), 100.0) });
+    viewer.settle(&world);
+    let lights = &viewer.scene.lights;
+    assert_eq!(lights.len(), 4, "the lamp, the spot, the surface light and the invisible lamp's: {lights:?}");
+    let eid = |name: &str| viewer.part(name).id;
+    let of = |part: u32| lights.values().find(|l| l.part == part).copied().unwrap_or_else(|| panic!("no light in {part}"));
+    let bulb = of(eid("Lamp"));
+    assert_eq!((bulb.kind, bulb.brightness, bulb.range, bulb.color), (LightKind::PointLight, 2.0, 16.0, [255, 204, 128]));
+    assert_eq!(bulb.pose.position, [0.0; 3], "relative to its part");
+    let spot = of(eid("Post"));
+    assert_eq!((spot.kind, spot.angle, spot.face, spot.range), (LightKind::SpotLight, 45.0, 4, 20.0));
+    assert_eq!(spot.pose.position, [0.0, 2.0, 0.0], "its Attachment's CFrame");
+    let surface = of(eid("Sign"));
+    assert_eq!((surface.kind, surface.face), (LightKind::SurfaceLight, 1));
+    // The invisible part isn't in the stream: its light stands in the world.
+    let ghost = of(0);
+    assert_eq!(ghost.pose.position, [0.0, 3.0, 20.0]);
+
+    // A change is sent again; a light turned off or destroyed goes.
+    run(&lua, "workspace.Lamp.Bulb.Brightness = 5");
+    std::thread::sleep(Duration::from_millis(260));
+    let frame = viewer.pull(&world);
+    assert!(frame.records.iter().any(|r| matches!(r, Record::Light { .. })), "{:?}", frame.records);
+    assert_eq!(viewer.scene.lights.values().find(|l| l.part == viewer.part("Lamp").id).unwrap().brightness, 5.0);
+    run(&lua, "workspace.Lamp.Bulb.Enabled = false; workspace.Sign.SurfaceLight:Destroy()");
+    std::thread::sleep(Duration::from_millis(260));
+    let frame = viewer.pull(&world);
+    assert_eq!(frame.records.iter().filter(|r| matches!(r, Record::LightDel { .. })).count(), 2, "{:?}", frame.records);
+    assert_eq!(viewer.scene.lights.len(), 2);
+    // Nothing changed: nothing sent.
+    std::thread::sleep(Duration::from_millis(260));
+    let quiet = viewer.pull(&world);
+    assert!(!quiet.records.iter().any(|r| matches!(r, Record::Light { .. } | Record::LightDel { .. })), "{:?}", quiet.records);
+}
+
+fn effects_settings() -> Settings {
+    Settings { caps: Caps { effects: true, ..Caps::default() }, ..settings(Focus::Point([0.0; 3]), 100.0) }
+}
+
+fn effect_records(frame: &format::Frame) -> Vec<&Record> {
+    frame.records.iter().filter(|r| matches!(r, Record::Emitter(_) | Record::Legacy(_) | Record::Beam(_) | Record::Trail(_) | Record::EffectDel { .. } | Record::EffectPose { .. })).collect()
+}
+
+const EFFECTS: &str = r#"
+    local p = Instance.new("Part"); p.Name = "Pad"; p.Anchored = true; p.Size = Vector3.new(4, 1, 2); p.Position = Vector3.new(0, 0, 0)
+    local e = Instance.new("ParticleEmitter"); e.Name = "Sparks"; e.Rate = 50; e.Lifetime = NumberRange.new(1, 2)
+    e.Speed = NumberRange.new(3); e.SpreadAngle = Vector2.new(10, 20); e.LightEmission = 1
+    e.Size = NumberSequence.new({NumberSequenceKeypoint.new(0, 1), NumberSequenceKeypoint.new(1, 0, 0.5)})
+    e.Color = ColorSequence.new(Color3.new(1, 0, 0), Color3.new(0, 0, 1))
+    e.EmissionDirection = Enum.NormalId.Front; e.Shape = Enum.ParticleEmitterShape.Sphere; e.Texture = "rbxassetid://987"
+    e.Parent = p
+    local a = Instance.new("Attachment"); a.Position = Vector3.new(0, 2, 0); a.Parent = p
+    local f = Instance.new("Fire"); f.Size = 7; f.Heat = 12; f.Parent = a
+    p.Parent = workspace
+    local q = Instance.new("Part"); q.Name = "Post"; q.Anchored = true; q.Position = Vector3.new(10, 0, 0); q.Parent = workspace
+    local b = Instance.new("Attachment"); b.Parent = q
+    local beam = Instance.new("Beam"); beam.Attachment0 = a; beam.Attachment1 = b; beam.Width0 = 2; beam.CurveSize0 = 3; beam.FaceCamera = true; beam.Parent = p
+    local t = Instance.new("Trail"); t.Attachment0 = a; t.Attachment1 = b; t.Lifetime = 3; t.Parent = q
+    local ghost = Instance.new("Part"); ghost.Name = "Ghost"; ghost.Anchored = true; ghost.Transparency = 1; ghost.Position = Vector3.new(0, 5, 5); ghost.Parent = workspace
+    local s = Instance.new("Smoke"); s.Opacity = 0.25; s.RiseVelocity = 4; s.Parent = ghost
+    local far = Instance.new("Part"); far.Name = "Far"; far.Anchored = true; far.Position = Vector3.new(900, 0, 0); far.Parent = workspace
+    Instance.new("Sparkles").Parent = far
+"#;
+
+#[test]
+fn effects_come_only_to_a_viewer_that_asks_anchored_to_their_parts() {
+    let (lua, world) = setup();
+    run(&lua, EFFECTS);
+    let mut plain = Viewer::new(settings(Focus::Point([0.0; 3]), 100.0));
+    plain.settle(&world);
+    assert!(plain.scene.effects.is_empty(), "a viewer without caps effects gets none");
+    let mut viewer = Viewer::new(effects_settings());
+    viewer.settle(&world);
+    let scene = &viewer.scene;
+    assert_eq!(scene.effects.len(), 5, "the far Sparkles are culled: {:?}", scene.effects.keys());
+    let pad = viewer.part("Pad").id;
+    let post = viewer.part("Post").id;
+    let mut kinds = (None, None, None, None, None);
+    for e in scene.effects.values() {
+        match e {
+            format::Effect::Emitter(e) => kinds.0 = Some(e.clone()),
+            format::Effect::Legacy(l) if l.kind == format::LegacyKind::Fire => kinds.1 = Some(*l),
+            format::Effect::Legacy(l) => kinds.2 = Some(*l),
+            format::Effect::Beam(b) => kinds.3 = Some(b.clone()),
+            format::Effect::Trail(t) => kinds.4 = Some(t.clone()),
+        }
+    }
+    let e = kinds.0.expect("the emitter");
+    assert_eq!((e.anchor.part, e.anchor.size), (pad, [4.0, 1.0, 2.0]));
+    assert_eq!((e.rate, e.lifetime, e.speed, e.spread, e.light_emission), (50.0, [1.0, 2.0], [3.0, 3.0], [10.0, 20.0], 1.0));
+    assert_eq!((e.direction, e.shape, e.texture, e.sprite), (5, 1, 987, format::sprite::ROUND));
+    assert_eq!(e.size.len(), 2);
+    assert_eq!((e.size[1].value, e.size[1].envelope), (0.0, 0.5));
+    assert_eq!(e.color.first().map(|c| c.color), Some([255, 0, 0]));
+    assert_eq!(e.color.last().map(|c| c.color), Some([0, 0, 255]));
+    assert!(e.flags & format::effect_flags::ENABLED != 0 && e.flags & format::effect_flags::POINT == 0);
+    let fire = kinds.1.expect("the fire, in an attachment");
+    assert_eq!((fire.anchor.part, fire.anchor.offset.position, fire.size, fire.heat), (pad, [0.0, 2.0, 0.0], 7.0, 12.0));
+    let smoke = kinds.2.expect("the smoke on an invisible part");
+    assert_eq!(smoke.anchor.part, 0, "its part isn't streamed: the anchor is in the world");
+    assert_eq!(smoke.anchor.offset.position, [0.0, 5.0, 5.0]);
+    assert_eq!((smoke.opacity, smoke.heat), (0.25, 4.0));
+    assert!(!scene.parts.values().any(|p| p.name == "Ghost"));
+    let beam = kinds.3.expect("the beam");
+    assert_eq!((beam.a0.part, beam.a1.part, beam.width, beam.curve), (pad, post, [2.0, 1.0], [3.0, 0.0]));
+    assert!(beam.flags & format::effect_flags::FACE_CAMERA != 0);
+    assert_eq!(beam.transparency.first().map(|k| k.value), Some(0.5), "Roblox's default");
+    let trail = kinds.4.expect("the trail");
+    assert_eq!((trail.a0.part, trail.a1.part, trail.lifetime), (pad, post, 3.0));
+    // Nothing changed: nothing is sent again.
+    let frame = viewer.pull(&world);
+    assert!(effect_records(&frame).is_empty(), "{:?}", effect_records(&frame));
+}
+
+#[test]
+fn effects_follow_enabled_moves_and_removals() {
+    let (lua, world) = setup();
+    run(&lua, EFFECTS);
+    let mut viewer = Viewer::new(effects_settings());
+    viewer.settle(&world);
+    // Enabled is read on every pull.
+    run(&lua, "workspace.Pad.Sparks.Enabled = false");
+    let frame = viewer.pull(&world);
+    let sent = effect_records(&frame);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    let Record::Emitter(e) = sent[0] else { panic!("{sent:?}") };
+    assert_eq!(e.flags & format::effect_flags::ENABLED, 0);
+    // An invisible part moving moves its effect's anchor alone.
+    run(&lua, "workspace.Ghost.Position = Vector3.new(3, 5, 5)");
+    let frame = viewer.pull(&world);
+    let sent = effect_records(&frame);
+    assert!(matches!(sent.as_slice(), [Record::EffectPose { a0, .. }] if a0.position == [3.0, 5.0, 5.0]), "{sent:?}");
+    // A destroyed effect leaves at once; a part leaving the view takes its effects.
+    run(&lua, "workspace.Pad.Sparks:Destroy()");
+    let frame = viewer.pull(&world);
+    assert!(matches!(effect_records(&frame).as_slice(), [Record::EffectDel { .. }]), "{:?}", effect_records(&frame));
+    // A beam's or trail's far end leaving the view keeps it (its first end is near), that end
+    // anchored in the world where the attachment is.
+    run(&lua, "workspace.Post.Position = Vector3.new(800, 0, 0)");
+    viewer.settle(&world);
+    let left: Vec<&format::Effect> = viewer.scene.effects.values().collect();
+    assert_eq!(left.len(), 4, "the fire, the smoke, the beam and the trail stay: {left:?}");
+    let beam = left.iter().find_map(|e| if let format::Effect::Beam(b) = e { Some(b) } else { None }).expect("the beam");
+    assert_eq!((beam.a0.part, beam.a1.part, beam.a1.offset.position), (viewer.part("Pad").id, 0, [800.0, 0.0, 0.0]));
+    // The part its first end hangs from leaving the view takes the effect.
+    run(&lua, "workspace.Pad.Position = Vector3.new(-900, 0, 0)");
+    viewer.settle(&world);
+    let left: Vec<&format::Effect> = viewer.scene.effects.values().collect();
+    assert_eq!(left.len(), 1, "only the smoke stays: {left:?}");
+    // A restart sends them all again.
+    viewer.ack = 0;
+    viewer.settle(&world);
+    assert_eq!(viewer.scene.effects.len(), 1);
+    // A new one comes with the next listing (twice a second).
+    run(&lua, "local s = Instance.new('Sparkles'); s.SparkleColor = Color3.new(0, 1, 0); s.Parent = workspace.Ghost");
+    std::thread::sleep(Duration::from_millis(550));
+    viewer.settle(&world);
+    let sparkles = viewer.scene.effects.values().find_map(|e| match e {
+        format::Effect::Legacy(l) if l.kind == format::LegacyKind::Sparkles => Some(*l),
+        _ => None,
+    });
+    assert_eq!(sparkles.map(|s| s.color), Some([0, 255, 0]));
+}
+
+fn gui_settings() -> Settings {
+    Settings { caps: Caps { guis: true, ..Caps::default() }, ..settings(Focus::Point([0.0, 0.0, 0.0]), 200.0) }
+}
+
+fn gui_named<'a>(viewer: &'a Viewer, text: &str) -> Option<&'a format::Gui> {
+    viewer.scene.guis.values().find(|g| g.elements.iter().any(|e| e.text == text))
+}
+
+#[test]
+fn billboard_and_surface_guis_come_with_the_parts_they_are_drawn_on() {
+    use format::gui::{element_flags as ef, kind, GuiKind, ROOT};
+    let (lua, world) = setup();
+    run(&lua, r#"
+        local stand = Instance.new("Part"); stand.Name = "Stand"; stand.Anchored = true
+        stand.Size = Vector3.new(4, 1, 2); stand.Position = Vector3.new(10, 0, 0); stand.Parent = workspace
+        local bb = Instance.new("BillboardGui"); bb.Size = UDim2.new(4, 0, 0, 50); bb.StudsOffset = Vector3.new(0, 3, 0)
+        bb.AlwaysOnTop = true; bb.MaxDistance = 80; bb.Parent = stand
+        local label = Instance.new("TextLabel"); label.Size = UDim2.new(1, 0, 1, 0); label.BackgroundTransparency = 1
+        label.Text = "<b>Shop</b>"; label.RichText = true; label.TextScaled = true; label.TextColor3 = Color3.new(1, 1, 0)
+        label.TextXAlignment = Enum.TextXAlignment.Left; label.Parent = bb
+        local stroke = Instance.new("UIStroke"); stroke.Thickness = 2; stroke.Parent = label
+
+        local board = Instance.new("Part"); board.Name = "Board"; board.Anchored = true
+        board.Size = Vector3.new(8, 6, 1); board.Position = Vector3.new(-10, 3, 0); board.Parent = workspace
+        local sg = Instance.new("SurfaceGui"); sg.Face = Enum.NormalId.Back; sg.CanvasSize = Vector2.new(400, 300); sg.Parent = board
+        local frame = Instance.new("Frame"); frame.Size = UDim2.new(1, 0, 1, 0); frame.BackgroundColor3 = Color3.new(0, 0, 0)
+        frame.BackgroundTransparency = 0.5; frame.Parent = sg
+        Instance.new("UICorner").Parent = frame
+        local list = Instance.new("UIListLayout"); list.SortOrder = Enum.SortOrder.LayoutOrder; list.Padding = UDim.new(0, 4); list.Parent = frame
+        for i, name in ipairs({"second", "first"}) do
+            local row = Instance.new("TextLabel"); row.Text = name; row.LayoutOrder = 3 - i; row.Size = UDim2.new(1, 0, 0, 30); row.Parent = frame
+        end
+        local hidden = Instance.new("TextLabel"); hidden.Text = "hidden"; hidden.Visible = false; hidden.Parent = frame
+        local off = Instance.new("SurfaceGui"); off.Enabled = false; off.Parent = board
+        local stray = Instance.new("TextLabel"); stray.Text = "stray"; stray.Parent = off
+    "#);
+    // A viewer that doesn't ask gets none.
+    let mut old = Viewer::new(settings(Focus::Point([0.0, 0.0, 0.0]), 200.0));
+    old.settle(&world);
+    assert!(old.scene.guis.is_empty());
+
+    let mut viewer = Viewer::new(gui_settings());
+    viewer.settle(&world);
+    assert_eq!(viewer.scene.guis.len(), 2, "{:?}", viewer.scene.guis);
+    let stand = viewer.part("Stand").id;
+    let bb = gui_named(&viewer, "Shop").expect("the billboard, its rich text shown plain");
+    assert_eq!((bb.kind, bb.part), (GuiKind::Billboard, stand));
+    assert_eq!(bb.size, format::UDim2::new(4.0, 0.0, 0.0, 50.0));
+    assert_eq!(bb.studs_offset, [0.0, 3.0, 0.0]);
+    assert_eq!(bb.max_distance, 80.0);
+    assert!(bb.flags & format::gui::flags::ALWAYS_ON_TOP != 0);
+    let label = &bb.elements[0];
+    assert_eq!((label.kind, label.parent, label.text_color, label.background[3]), (kind::TEXT, ROOT, [255, 255, 0, 255], 0));
+    assert!(label.flags & ef::TEXT_SCALED != 0);
+    assert_eq!(label.align & 15, 0, "left");
+    assert_eq!((label.stroke, label.stroke_size), ([0, 0, 0, 255], 2), "a UIStroke outlines the text");
+
+    let board = viewer.part("Board").id;
+    let sg = gui_named(&viewer, "first").expect("the surface GUI");
+    assert_eq!((sg.kind, sg.part, sg.face, sg.canvas_size), (GuiKind::Surface, board, 2, [400.0, 300.0]));
+    assert_eq!(sg.elements.len(), 3, "the frame and its two visible rows: {:?}", sg.elements);
+    let frame = &sg.elements[0];
+    assert_eq!((frame.background, frame.layout, frame.layout_padding), ([0, 0, 0, 128], format::gui::layout::VERTICAL, [0.0, 4.0]));
+    assert!(frame.flags & ef::CORNER != 0 && frame.corner == [0.0, 8.0]);
+    let index = |t: &str| sg.elements.iter().find(|e| e.text == t).map(|e| (e.parent, e.layout_index)).unwrap();
+    assert_eq!(index("first"), (0, 0));
+    assert_eq!(index("second"), (0, 1));
+    assert!(gui_named(&viewer, "stray").is_none(), "a disabled GUI isn't sent");
+
+    // A change shows (after the re-read interval); disabling takes it away; so does destroying the part.
+    run(&lua, r#"workspace.Stand.BillboardGui.TextLabel.Text = "Closed""#);
+    std::thread::sleep(Duration::from_millis(350));
+    viewer.pull(&world);
+    assert!(gui_named(&viewer, "Closed").is_some(), "{:?}", viewer.scene.guis);
+    run(&lua, "workspace.Board.SurfaceGui.Enabled = false");
+    // (The index looks the world up again once a second.)
+    std::thread::sleep(Duration::from_millis(1050));
+    viewer.pull(&world);
+    assert!(gui_named(&viewer, "first").is_none());
+    run(&lua, "workspace.Stand:Destroy()");
+    viewer.settle(&world);
+    assert!(viewer.scene.guis.is_empty(), "{:?}", viewer.scene.guis);
+}
+
+#[test]
+fn a_gui_keeps_its_invisible_part_in_view_and_an_attachment_places_it() {
+    let (lua, world) = setup();
+    run(&lua, r#"
+        local anchor = Instance.new("Part"); anchor.Name = "Anchor"; anchor.Transparency = 1; anchor.Anchored = true
+        anchor.Position = Vector3.new(0, 5, 0); anchor.Parent = workspace
+        local att = Instance.new("Attachment"); att.Position = Vector3.new(0, 2, 0); att.Parent = anchor
+        local bb = Instance.new("BillboardGui"); bb.Adornee = att; bb.Size = UDim2.new(0, 100, 0, 20); bb.Parent = anchor
+        local t = Instance.new("TextLabel"); t.Text = "Quest"; t.Parent = bb
+        local ghost = Instance.new("Part"); ghost.Name = "Ghost"; ghost.Transparency = 1; ghost.Anchored = true; ghost.Parent = workspace
+        -- Not drawn: a GUI outside the world, and one in a PlayerGui without an Adornee.
+        local away = Instance.new("BillboardGui"); away.Adornee = anchor; away.Parent = game.ReplicatedStorage
+        local a = Instance.new("TextLabel"); a.Text = "away"; a.Parent = away
+    "#);
+    let mut plain = Viewer::new(settings(Focus::Point([0.0, 0.0, 0.0]), 200.0));
+    plain.settle(&world);
+    assert!(plain.scene.parts.values().all(|p| p.name != "Anchor"), "an invisible part isn't sent for its own sake");
+    let mut viewer = Viewer::new(gui_settings());
+    viewer.settle(&world);
+    let anchor = viewer.part("Anchor").id;
+    let gui = gui_named(&viewer, "Quest").expect("the quest marker");
+    assert_eq!((gui.part, gui.offset), (anchor, [0.0, 2.0, 0.0]));
+    assert!(viewer.scene.parts.values().all(|p| p.name != "Ghost"), "an invisible part with no GUI stays out");
+    assert!(gui_named(&viewer, "away").is_none());
+}
+
+#[test]
+fn a_viewer_lists_guis_in_its_caps_and_the_record_survives_a_lost_reply() {
+    let (lua, world) = setup();
+    run(&lua, r#"
+        local p = Instance.new("Part"); p.Anchored = true; p.Parent = workspace
+        local bb = Instance.new("BillboardGui"); bb.Size = UDim2.new(2, 0, 1, 0); bb.Parent = p
+        local t = Instance.new("TextLabel"); t.Text = "Hi"; t.Parent = bb
+    "#);
+    let mut viewer = Viewer::new(gui_settings());
+    viewer.settle(&world);
+    let shown = viewer.scene.guis.clone();
+    assert_eq!(shown.len(), 1);
+    // A pull whose reply is lost: the next one, acknowledging the last frame
+    // the viewer applied, gets the pending frame rebuilt (nothing lost or doubled).
+    run(&lua, r#"workspace.Part.BillboardGui.TextLabel.Text = "Bye""#);
+    std::thread::sleep(Duration::from_millis(350));
+    viewer.tracker.refresh(&world, Duration::from_secs(5));
+    let lost = viewer.view.pull(&mut viewer.tracker, &world, viewer.ack, 1 << 20, viewer.generation, Duration::from_secs(5));
+    assert!(format::decode(&lost.bytes).unwrap().records.iter().any(|r| matches!(r, Record::Gui(_))));
+    viewer.pull(&world);
+    assert!(gui_named(&viewer, "Bye").is_some(), "{:?}", viewer.scene.guis);
+    assert_eq!(viewer.scene.guis.len(), 1);
 }

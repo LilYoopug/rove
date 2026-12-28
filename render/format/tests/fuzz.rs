@@ -8,7 +8,7 @@
 //! decodes or is refused with an error. `ROVE_FUZZ_ROUNDS=<n>` runs n times
 //! as many inputs (the default takes a few seconds).
 use rove_scene_format::{
-    self as format, mesh, quat, Atmosphere, Frame, Lighting, Look, MeshKind, MeshRef, Pose, Record, Scene, Shape, Sky,
+    self as format, mesh, quat, Anchor, Atmosphere, Beam, ColorKey, Emitter, Legacy, LegacyKind, NumberKey, Trail, Frame, Lighting, Look, MeshKind, MeshRef, Pose, Record, Scene, Shape, Sky,
     Writer, FLAG_MORE, FLAG_RESET, HEADER_BYTES, MAGIC,
 };
 
@@ -99,8 +99,77 @@ fn id(rng: &mut Rng) -> u32 {
     }
 }
 
+fn udim2(rng: &mut Rng) -> format::UDim2 {
+    format::UDim2::new(rng.float(), rng.float(), rng.float(), rng.float())
+}
+
+fn rgba(rng: &mut Rng) -> [u8; 4] {
+    [rng.byte(), rng.byte(), rng.byte(), rng.byte()]
+}
+
+fn gui_of(rng: &mut Rng) -> format::Gui {
+    let n = rng.below(80) as usize;
+    let elements = (0..n)
+        .map(|i| format::GuiElement {
+            parent: if rng.chance(4) { format::gui::ROOT } else { rng.below(i as u64 + 2) as u8 },
+            kind: rng.byte(),
+            flags: rng.next() as u16,
+            z_index: rng.next() as i16,
+            position: udim2(rng),
+            size: udim2(rng),
+            anchor: [rng.float(), rng.float()],
+            background: rgba(rng),
+            border: rgba(rng),
+            border_size: rng.byte(),
+            corner: [rng.float(), rng.float()],
+            text_color: rgba(rng),
+            stroke: rgba(rng),
+            stroke_size: rng.byte(),
+            text_size: rng.byte(),
+            max_text_size: rng.byte(),
+            align: rng.byte(),
+            layout: rng.byte(),
+            layout_align: rng.byte(),
+            layout_padding: [rng.float(), rng.float()],
+            layout_index: rng.byte(),
+            image: rng.next(),
+            image_color: rgba(rng),
+            text: if rng.chance(3) { rng.text() } else { String::new() },
+        })
+        .collect();
+    format::Gui {
+        id: id(rng),
+        kind: if rng.chance(2) { format::GuiKind::Billboard } else { format::GuiKind::Surface },
+        flags: rng.byte(),
+        part: id(rng),
+        offset: rng.vec3(),
+        size: udim2(rng),
+        studs_offset: rng.vec3(),
+        studs_offset_world: rng.vec3(),
+        extents_offset: rng.vec3(),
+        extents_offset_world: rng.vec3(),
+        size_offset: [rng.float(), rng.float()],
+        max_distance: rng.float(),
+        light_influence: rng.float(),
+        brightness: rng.float(),
+        face: rng.byte(),
+        canvas_size: [rng.float(), rng.float()],
+        pixels_per_stud: rng.float(),
+        sizing_mode: rng.byte(),
+        z_offset: rng.float(),
+        elements,
+    }
+}
+
 fn record(rng: &mut Rng) -> Record {
-    match rng.below(15) {
+    match rng.below(20) {
+        19 => {
+            if rng.chance(3) {
+                Record::GuiDel { id: id(rng) }
+            } else {
+                Record::Gui(Box::new(gui_of(rng)))
+            }
+        }
         0 | 1 => Record::PartNew { id: id(rng), look: look(rng), pose: pose(rng), group: id(rng), name: rng.text(), instance: rng.text() },
         2 | 3 => Record::PartPose { id: id(rng), pose: pose(rng) },
         4 => Record::PartLook { id: id(rng), look: look(rng) },
@@ -187,17 +256,147 @@ fn record(rng: &mut Rng) -> Record {
                 }
             }
         }
+        14 => match rng.below(3) {
+            0 => {
+                let mut colors = [[0u8; 3]; rove_scene_format::terrain::MATERIAL_COUNT];
+                for c in colors.iter_mut() {
+                    *c = [rng.byte(), rng.byte(), rng.byte()];
+                }
+                Record::Terrain(rove_scene_format::terrain::TerrainLook { water_color: [rng.byte(), rng.byte(), rng.byte()], water_transparency: rng.byte(), water_reflectance: rng.byte(), wave_size: rng.float(), wave_speed: rng.float(), colors })
+            }
+            1 => {
+                let n = rng.below(300) as usize;
+                Record::TerrainBlock { key: [rng.next() as i32, rng.next() as i32, rng.next() as i32], runs: rng.bytes(n) }
+            }
+            _ => Record::TerrainDel { key: [rng.next() as i32, rng.next() as i32, rng.next() as i32] },
+        },
+        15 => {
+            if rng.chance(3) {
+                Record::LightDel { id: id(rng) }
+            } else {
+                Record::Light {
+                    id: id(rng),
+                    light: format::Light {
+                        kind: format::LightKind::from_u8(rng.below(3) as u8).unwrap(),
+                        flags: rng.byte(),
+                        part: id(rng),
+                        pose: pose(rng),
+                        color: [rng.byte(), rng.byte(), rng.byte()],
+                        brightness: rng.float(),
+                        range: rng.float(),
+                        angle: rng.float(),
+                        face: rng.byte(),
+                    },
+                }
+            }
+        }
+        16 | 17 => effect(rng),
         _ => {
             // A record kind from a later version (any tag the reader doesn't know).
             let tag = loop {
                 let t = rng.byte();
-                if !matches!(t, 0x01..=0x05 | 0x10..=0x12 | 0x20..=0x22 | 0x30 | 0x31 | 0x40) {
+                if !matches!(t, 0x01..=0x05 | 0x10..=0x12 | 0x20..=0x22 | 0x30 | 0x31 | 0x40 | 0x50..=0x52 | 0x60 | 0x61 | 0x70..=0x75 | 0x80 | 0x81) {
                     break t;
                 }
             };
             let n = rng.below(200) as usize;
             Record::Unknown { tag, payload: rng.bytes(n) }
         }
+    }
+}
+
+fn anchor(rng: &mut Rng) -> Anchor {
+    Anchor { part: id(rng), offset: pose(rng), size: rng.vec3() }
+}
+
+fn numbers(rng: &mut Rng) -> Vec<NumberKey> {
+    (0..rng.below(22)).map(|_| NumberKey { time: rng.float(), value: rng.float(), envelope: rng.float() }).collect()
+}
+
+fn colors(rng: &mut Rng) -> Vec<ColorKey> {
+    (0..rng.below(22)).map(|_| ColorKey { time: rng.float(), color: [rng.byte(), rng.byte(), rng.byte()] }).collect()
+}
+
+fn effect(rng: &mut Rng) -> Record {
+    let pair = |rng: &mut Rng| [rng.float(), rng.float()];
+    match rng.below(6) {
+        0 => Record::Emitter(Emitter {
+            id: id(rng),
+            anchor: anchor(rng),
+            flags: rng.next() as u16,
+            rate: rng.float(),
+            lifetime: pair(rng),
+            speed: pair(rng),
+            spread: pair(rng),
+            rotation: pair(rng),
+            rot_speed: pair(rng),
+            acceleration: rng.vec3(),
+            drag: rng.float(),
+            light_emission: rng.float(),
+            light_influence: rng.float(),
+            brightness: rng.float(),
+            time_scale: rng.float(),
+            z_offset: rng.float(),
+            shape_partial: rng.float(),
+            direction: rng.byte(),
+            shape: rng.byte(),
+            shape_in_out: rng.byte(),
+            orientation: rng.byte(),
+            sprite: rng.byte(),
+            texture: rng.next(),
+            size: numbers(rng),
+            transparency: numbers(rng),
+            color: colors(rng),
+        }),
+        1 => Record::Legacy(Legacy {
+            id: id(rng),
+            kind: LegacyKind::from_u8(rng.below(3) as u8).unwrap(),
+            anchor: anchor(rng),
+            enabled: rng.chance(2),
+            color: [rng.byte(), rng.byte(), rng.byte()],
+            secondary: [rng.byte(), rng.byte(), rng.byte()],
+            size: rng.float(),
+            heat: rng.float(),
+            opacity: rng.float(),
+            time_scale: rng.float(),
+        }),
+        2 => Record::Beam(Beam {
+            id: id(rng),
+            a0: anchor(rng),
+            a1: anchor(rng),
+            flags: rng.next() as u16,
+            width: pair(rng),
+            curve: pair(rng),
+            segments: rng.next() as u16,
+            light_emission: rng.float(),
+            light_influence: rng.float(),
+            brightness: rng.float(),
+            texture_speed: rng.float(),
+            texture_length: rng.float(),
+            z_offset: rng.float(),
+            texture: rng.next(),
+            color: colors(rng),
+            transparency: numbers(rng),
+        }),
+        3 => Record::Trail(Trail {
+            id: id(rng),
+            a0: anchor(rng),
+            a1: anchor(rng),
+            flags: rng.next() as u16,
+            lifetime: rng.float(),
+            min_length: rng.float(),
+            max_length: rng.float(),
+            light_emission: rng.float(),
+            light_influence: rng.float(),
+            brightness: rng.float(),
+            texture_length: rng.float(),
+            texture: rng.next(),
+            color: colors(rng),
+            transparency: numbers(rng),
+            width_scale: numbers(rng),
+        }),
+        4 => Record::EffectPose { id: id(rng), a0: pose(rng), a1: pose(rng) },
+        _ => Record::EffectDel { id: id(rng) },
     }
 }
 
@@ -274,6 +473,7 @@ fn check_bounded(bytes: &[u8], frame: &Frame) {
             Record::PartNew { name, instance, .. } => name.len() + instance.len(),
             Record::Character { name, display_name, .. } => name.len() + display_name.len(),
             Record::Unknown { payload, .. } => payload.len(),
+            Record::Gui(g) => g.elements.iter().map(|e| e.text.len()).sum(),
             _ => 0,
         })
         .sum();

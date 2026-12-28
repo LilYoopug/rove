@@ -94,10 +94,44 @@ pub enum MeshKey {
     Rounded,
     /// A mesh asset (RSM1), by Roblox asset id.
     Asset(u64),
+    /// Fewer facets of the round shapes, for parts small on screen (`cull.rs`):
+    /// a far ball or pole looks the same with an eighth of the triangles.
+    BallLow,
+    CylinderXLow,
+    CylinderYLow,
+    /// A mesh asset's simplified triangles (`simplify`), for parts small on
+    /// screen: the same vertices, a fraction of the triangles.
+    AssetLow(u64),
+    /// One region's terrain of one material (`terrain::mesh_key`).
+    Terrain(u64),
 }
 
 impl MeshKey {
-    pub const PRIMITIVES: [MeshKey; 8] = [MeshKey::Block, MeshKey::Wedge, MeshKey::CornerWedge, MeshKey::CylinderX, MeshKey::CylinderY, MeshKey::Ball, MeshKey::Head, MeshKey::Rounded];
+    pub const PRIMITIVES: [MeshKey; 11] = [
+        MeshKey::Block,
+        MeshKey::Wedge,
+        MeshKey::CornerWedge,
+        MeshKey::CylinderX,
+        MeshKey::CylinderY,
+        MeshKey::Ball,
+        MeshKey::Head,
+        MeshKey::Rounded,
+        MeshKey::BallLow,
+        MeshKey::CylinderXLow,
+        MeshKey::CylinderYLow,
+    ];
+
+    /// The shape drawn for a part this key draws when it is small on screen:
+    /// the round shapes with fewer facets, the rounded stand-in as a plain box.
+    pub fn low_poly(self) -> MeshKey {
+        match self {
+            MeshKey::Ball => MeshKey::BallLow,
+            MeshKey::CylinderX => MeshKey::CylinderXLow,
+            MeshKey::CylinderY => MeshKey::CylinderYLow,
+            MeshKey::Rounded => MeshKey::Block,
+            other => other,
+        }
+    }
 
     /// The CPU mesh of a primitive (`None` for assets).
     pub fn primitive(self) -> Option<CpuMesh> {
@@ -110,7 +144,10 @@ impl MeshKey {
             MeshKey::Ball => sphere(32, 20),
             MeshKey::Head => head(28),
             MeshKey::Rounded => rounded_box(0.18, 4),
-            MeshKey::Asset(_) => return None,
+            MeshKey::BallLow => sphere(12, 8),
+            MeshKey::CylinderXLow => cylinder(true, 12),
+            MeshKey::CylinderYLow => cylinder(false, 12),
+            MeshKey::Asset(_) | MeshKey::AssetLow(_) | MeshKey::Terrain(_) => return None,
         })
     }
 }
@@ -360,6 +397,59 @@ pub fn smooth_normals(positions: &[[f32; 3]], indices: &[u32]) -> Vec<Vec3> {
     acc.into_iter().map(|v| v.normalize_or(Vec3::Y)).collect()
 }
 
+/// Grid cells along a mesh's longest side when it is simplified for parts
+/// small on screen (at most ~48 pixels across on low quality, 16 on high).
+pub const LOD_CELLS: u32 = 14;
+/// Meshes with fewer triangles than this are drawn whole at any size.
+pub const LOD_MIN_TRIANGLES: usize = 192;
+
+/// A mesh's triangles simplified by vertex clustering: the vertices in each
+/// cell of a grid with `cells` cells along the mesh's longest side become the
+/// cell's first vertex; triangles that collapse, and repeats, go. The indices
+/// refer to the mesh's own vertices (no new vertex data: the GPU keeps one
+/// vertex buffer and draws either index range). Empty when it saves little
+/// (under a third of the triangles) or the mesh is too small to bother.
+pub fn simplify(mesh: &CpuMesh, cells: u32) -> Vec<u32> {
+    if mesh.triangles() < LOD_MIN_TRIANGLES || cells == 0 {
+        return Vec::new();
+    }
+    let (lo, hi) = mesh.bounds();
+    let extent = (hi - lo).max_element();
+    if !(extent > 0.0) || !extent.is_finite() {
+        return Vec::new();
+    }
+    let step = extent / cells as f32;
+    let span = cells + 1;
+    let mut reps: crate::fasthash::FastMap<u32, u32> = Default::default();
+    let rep: Vec<u32> = mesh
+        .vertices
+        .iter()
+        .enumerate()
+        .map(|(i, v)| {
+            let c = ((Vec3::from(v.position) - lo) / step).floor().clamp(Vec3::ZERO, Vec3::splat(cells as f32));
+            let cell = (c.x as u32 * span + c.y as u32) * span + c.z as u32;
+            *reps.entry(cell).or_insert(i as u32)
+        })
+        .collect();
+    let mut seen: crate::fasthash::FastSet<(u32, u32, u32)> = Default::default();
+    let mut out = Vec::new();
+    for tri in mesh.indices.chunks_exact(3) {
+        let (Some(&a), Some(&b), Some(&c)) = (rep.get(tri[0] as usize), rep.get(tri[1] as usize), rep.get(tri[2] as usize)) else { continue };
+        if a == b || b == c || a == c {
+            continue;
+        }
+        // The same triangle with the same winding, whichever corner it starts at.
+        let key = if a < b && a < c { (a, b, c) } else if b < c { (b, c, a) } else { (c, a, b) };
+        if seen.insert(key) {
+            out.extend_from_slice(&[a, b, c]);
+        }
+    }
+    if out.is_empty() || out.len() * 3 > mesh.indices.len() * 2 {
+        return Vec::new();
+    }
+    out
+}
+
 /// What the view knows about a loaded mesh asset.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MeshInfo {
@@ -394,6 +484,17 @@ pub struct Geometry {
 impl Geometry {
     fn primitive(key: MeshKey, scale: Vec3) -> Geometry {
         Geometry { key, scale, offset: Vec3::ZERO, tint: Vec3::ONE, two_sided: false, waiting_for: None }
+    }
+
+    /// The box this geometry fills in its part's space (`vertex * scale + offset`):
+    /// a primitive is a unit shape; a mesh asset spans `info` (its own bounds).
+    pub fn local_bounds(&self, info: Option<MeshInfo>) -> (Vec3, Vec3) {
+        let (lo, hi) = match (self.key, info) {
+            (MeshKey::Asset(_), Some(i)) => (i.min, i.max),
+            _ => (Vec3::splat(-0.5), Vec3::splat(0.5)),
+        };
+        let (a, b) = (lo * self.scale + self.offset, hi * self.scale + self.offset);
+        (a.min(b), a.max(b))
     }
 }
 
@@ -511,6 +612,33 @@ mod tests {
     }
 
     #[test]
+    fn a_detailed_mesh_simplifies_to_a_fraction_of_its_triangles_on_its_own_vertices() {
+        // A 64 x 40 sphere (5 000 triangles) on a 14-cell grid.
+        let ball = sphere(64, 40);
+        let lod = simplify(&ball, LOD_CELLS);
+        assert!(!lod.is_empty());
+        let (full, low) = (ball.triangles(), lod.len() / 3);
+        assert!(low * 3 < full, "{low} of {full}");
+        assert!(low > 100, "still a ball: {low}");
+        assert!(lod.iter().all(|&i| (i as usize) < ball.vertices.len()), "indices into the same vertices");
+        // No collapsed or repeated triangles.
+        let mut seen = std::collections::HashSet::new();
+        for t in lod.chunks_exact(3) {
+            assert!(t[0] != t[1] && t[1] != t[2] && t[0] != t[2]);
+            let k = if t[0] < t[1] && t[0] < t[2] { (t[0], t[1], t[2]) } else if t[1] < t[2] { (t[1], t[2], t[0]) } else { (t[2], t[0], t[1]) };
+            assert!(seen.insert(k));
+        }
+        // It still spans the same box (a far part keeps its size and place).
+        let used: Vec<Vec3> = lod.iter().map(|&i| Vec3::from(ball.vertices[i as usize].position)).collect();
+        let (lo, hi) = used.iter().fold((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)), |(a, b), p| (a.min(*p), b.max(*p)));
+        assert!((hi - lo - Vec3::ONE).abs().max_element() < 0.1, "{lo} {hi}");
+        // Small meshes, and meshes the grid can't shrink much, are drawn whole.
+        assert!(simplify(&MeshKey::Block.primitive().unwrap(), LOD_CELLS).is_empty());
+        assert!(simplify(&sphere(64, 40), 1000).is_empty(), "a fine grid saves too little");
+        assert!(simplify(&CpuMesh::default(), LOD_CELLS).is_empty());
+    }
+
+    #[test]
     fn primitives_are_closed_unit_shapes_facing_out() {
         let block = block();
         assert_eq!((block.vertices.len(), block.triangles()), (24, 12));
@@ -522,6 +650,14 @@ mod tests {
             assert!((hi - lo - Vec3::ONE).abs().max_element() < 1e-4, "{key:?} is a unit shape: {lo} {hi}");
         }
         assert!(MeshKey::Asset(5).primitive().is_none());
+        // The low-facet shapes have far fewer triangles; everything else draws as itself.
+        for (full, low) in [(MeshKey::Ball, MeshKey::BallLow), (MeshKey::CylinderX, MeshKey::CylinderXLow), (MeshKey::CylinderY, MeshKey::CylinderYLow)] {
+            assert_eq!(full.low_poly(), low);
+            assert!(low.primitive().unwrap().triangles() * 2 < full.primitive().unwrap().triangles(), "{low:?}");
+        }
+        assert_eq!(MeshKey::Rounded.low_poly(), MeshKey::Block);
+        assert_eq!(MeshKey::Asset(5).low_poly(), MeshKey::Asset(5));
+        assert_eq!(MeshKey::Wedge.low_poly(), MeshKey::Wedge);
     }
 
     #[test]

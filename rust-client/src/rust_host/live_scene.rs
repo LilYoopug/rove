@@ -15,9 +15,16 @@
 //!   lazily, for parts a view shows.
 //! - `View`: one subscription. Culls the tracker around its focus (bounding
 //!   sphere, or box distance for big parts, with 10 % hysteresis; characters
-//!   to four times the radius), keeps the nearest `max_parts`, and writes
+//!   to four times the radius), keeps the `max_parts` biggest by apparent
+//!   size (distance over size: a far building before a near bolt), sends new
+//!   parts in that order (the view looks whole soonest), and writes
 //!   the records that turn what the viewer acknowledged into what the world
-//!   holds now, within a byte and a time budget.
+//!   holds now, within a byte and a time budget. A view that reads lights
+//!   (cap `lights`) also gets the PointLights, SpotLights and SurfaceLights
+//!   that are on near its focus, re-read four times a second.
+//! - In-world GUIs (caps `guis`, `live_scene_gui.rs`): the BillboardGuis and
+//!   SurfaceGuis on the parts a view shows (an invisible part a GUI is drawn
+//!   on is shown for it).
 //!
 //! Exactly once over a lossy pull: a pull acknowledging the pending frame
 //! commits it and gets the next; one acknowledging the committed frame (the
@@ -25,12 +32,17 @@
 //! state; anything else starts over with `FLAG_RESET`.
 use super::world::{self, HeaderMark, SyncCursor, World, WorldRef};
 use crate::scene_format::{
-    self as format, part_flags, Atmosphere, Lighting, Look, MeshKind, MeshRef, Pose, Record, Shape, Sky, Writer,
+    self as format, part_flags, Atmosphere, Light, LightKind, Lighting, Look, MeshKind, MeshRef, Pose, Record, Shape, Sky, Writer,
 };
 use mlua::Lua;
 use serde_json::{json, Value as Json};
 use std::hash::{Hash, Hasher};
 use std::time::{Duration, Instant};
+
+#[path = "live_scene_effects.rs"]
+mod effects;
+#[path = "live_scene_gui.rs"]
+mod gui;
 
 /// Hash maps keyed by slots and ids, which every pull reads thousands of times.
 type HashMap<K, V> = std::collections::HashMap<K, V, foldhash::fast::RandomState>;
@@ -66,7 +78,16 @@ const ROSTER_REFRESH: Duration = Duration::from_secs(1);
 /// budget can be gone before the first of them, and the view would then
 /// never fill in (a snapshot stuck at a few hundred parts, `more` forever).
 const MIN_CHANGED: usize = 256;
+/// What a pull spends at most reading newly arrived terrain packets.
+const TERRAIN_BUDGET: Duration = Duration::from_millis(2);
 const MIN_FRESH: usize = 256;
+/// The light classes a view with cap `lights` sends.
+const LIGHT_CLASSES: [&str; 3] = ["PointLight", "SpotLight", "SurfaceLight"];
+/// Lights a view sends at most, the nearest its focus first.
+pub(crate) const MAX_LIGHTS: usize = 256;
+/// Lights are looked for and read again this often (they rarely change; a
+/// light in a moving part follows the part in the viewer).
+const LIGHT_SCAN_EVERY: Duration = Duration::from_millis(250);
 
 /// What a subscription culls around.
 #[derive(Clone, Debug, PartialEq)]
@@ -102,6 +123,14 @@ pub(crate) struct Caps {
     pub clock: bool,
     /// `CharState` for the local character.
     pub char_state: bool,
+    /// Smooth terrain (`Terrain`, `TerrainBlock`, `TerrainDel`).
+    pub terrain: bool,
+    /// `Light` / `LightDel`: the lights that are on near the focus.
+    pub lights: bool,
+    /// Particle emitters, Fire / Smoke / Sparkles, beams and trails.
+    pub effects: bool,
+    /// `Gui` / `GuiDel`: BillboardGuis and SurfaceGuis on the parts in view.
+    pub guis: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -157,6 +186,12 @@ pub(crate) struct FrameStats {
     pub characters: usize,
     pub records: u32,
     pub discovering: bool,
+    /// Where the build's time went (µs): the scalar records and culling, parts
+    /// that left or changed, new parts, and the rest (characters, counts).
+    pub phase_us: [u32; 4],
+    /// Terrain blocks the viewer holds (as of the frame it acknowledged), and ones in range still to send.
+    pub terrain_blocks: usize,
+    pub terrain_waiting: usize,
 }
 
 /// One built frame.
@@ -258,6 +293,8 @@ pub(crate) struct Tracker {
     workspace: Option<Box<str>>,
     local_character: Option<Box<str>>,
     chars: Vec<Option<CharSlot>>,
+    /// The world's in-world GUIs and the parts they are drawn on (read for views with `guis`).
+    guis: gui::GuiIndex,
     /// Character model id -> character slot.
     char_index: HashMap<Box<str>, u32>,
     /// Humanoid, player and model ids -> character slot (for the sync log).
@@ -286,6 +323,8 @@ pub(crate) struct Tracker {
     /// Cumulative cost of settling parts: pose reads (ns, count), look
     /// reads (ns, count).
     pub(crate) reads: [u64; 4],
+    /// The session's terrain, read once a view asks for it.
+    pub(crate) terrain: Option<super::live_terrain::Feed>,
 }
 
 /// This thread's CPU time in ns (0 where it can't be read): costs that
@@ -1385,6 +1424,15 @@ struct ShownPart {
     /// will ask for, and what the view counts as loading.
     mesh_id: u64,
     group: u32,
+    /// Its bounding radius when sent (studs): the meshes of bigger parts come first.
+    size: f32,
+}
+
+/// How much a part matters to a view: its distance from the focus over its
+/// size (lower first), so parts are kept and sent by how big they look, not by
+/// count or distance alone (a far building before a near bolt).
+pub(crate) fn priority(distance: f32, radius: f32) -> f32 {
+    distance / radius.max(0.5)
 }
 
 /// The asset id of a mesh the renderer draws from a file (a MeshPart's mesh,
@@ -1412,12 +1460,18 @@ struct Shown {
     /// One bit per tracker slot in `parts` (any uid).
     bits: Vec<u64>,
     chars: HashMap<u32, ShownChar>,
+    /// Lights by their instance id.
+    lights: HashMap<Box<str>, ShownLight>,
     lighting: Option<u64>,
     sky: Option<u64>,
     atmosphere: Option<u64>,
     camera: Option<u64>,
     camera_at: Option<Instant>,
     focus: Option<([f32; 3], f32)>,
+    /// Effects the viewer holds, by instance id.
+    effects: HashMap<Box<str>, effects::ShownEffect>,
+    /// GUIs by instance id.
+    guis: HashMap<Box<str>, gui::ShownGui>,
     /// The tracker's `seq` this frame was built at: parts read again since
     /// then are checked, and so are `recheck` (changes a frame had no room for).
     seq: u64,
@@ -1444,9 +1498,29 @@ impl Shown {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct ShownLight {
+    eid: u32,
+    hash: u64,
+}
+
 enum Op {
     Part(u32, Option<ShownPart>),
     Char(u32, Option<ShownChar>),
+    Light(Box<str>, Option<ShownLight>),
+    Effect(Box<str>, Option<effects::ShownEffect>),
+    Gui(Box<str>, Option<gui::ShownGui>),
+}
+
+/// A light found by the last scan: the part it sits in (its tracker slot and
+/// that slot's uid) and its pose relative to the part (an Attachment's CFrame).
+#[derive(Clone, Debug)]
+struct LightRow {
+    id: Box<str>,
+    slot: u32,
+    uid: u64,
+    local: Pose,
+    light: Light,
 }
 
 struct Pending {
@@ -1479,6 +1553,15 @@ pub(crate) struct View {
     char_state_sent: Option<(u64, Instant)>,
     /// Frames built (the `Clock` record's counter).
     frames: u32,
+    /// Terrain blocks the viewer holds (`caps.terrain`).
+    terrain: super::live_terrain::TerrainView,
+    /// The lights near the focus as last read, and when (cap `lights`).
+    light_rows: Vec<LightRow>,
+    light_scan: Option<Instant>,
+    /// The world's effects (caps `effects`).
+    effects: effects::EffectScan,
+    /// What it read of the GUIs it shows.
+    gui_stream: gui::GuiStream,
 }
 
 /// What the build reads from the world for the scalar records.
@@ -1589,6 +1672,11 @@ impl View {
             char_eids: HashMap::default(),
             char_state_sent: None,
             frames: 0,
+            terrain: Default::default(),
+            light_rows: Vec::new(),
+            light_scan: None,
+            effects: effects::EffectScan::default(),
+            gui_stream: gui::GuiStream::default(),
         }
     }
 
@@ -1598,8 +1686,9 @@ impl View {
     }
 
     /// The meshes the viewer draws parts with, as of the frames it holds and
-    /// the one on its way, each with the squared distance of its nearest part
-    /// from the view's focus: what it needs, nearest first.
+    /// the one on its way, each with the priority of the part that looks
+    /// biggest from the view's focus (squared distance over squared size): what
+    /// it needs, lowest first.
     pub(crate) fn mesh_uses(&self) -> HashMap<u64, f32> {
         let focus = self.committed.focus.map_or([0.0; 3], |f| f.0);
         let d2 = |p: &[f32; 3]| (0..3).map(|k| (p[k] - focus[k]) * (p[k] - focus[k])).sum::<f32>();
@@ -1615,7 +1704,7 @@ impl View {
         let held = self.committed.parts.iter().filter(|(slot, _)| !coming.contains_key(*slot)).map(|(_, part)| part);
         for part in held.chain(coming.values().flatten().copied()) {
             if part.mesh_id != 0 {
-                let d = d2(&part.position);
+                let d = d2(&part.position) / part.size.max(0.5).powi(2);
                 uses.entry(part.mesh_id).and_modify(|e| *e = e.min(d)).or_insert(d);
             }
         }
@@ -1629,6 +1718,9 @@ impl View {
         self.meshes.clear();
         self.char_eids.clear();
         self.char_state_sent = None;
+        self.terrain.restart();
+        self.light_scan = None;
+        self.gui_stream.clear();
     }
 
     fn commit(&mut self, pending: Pending) {
@@ -1648,6 +1740,24 @@ impl View {
                 }
                 Op::Char(slot, None) => {
                     c.chars.remove(&slot);
+                }
+                Op::Light(id, Some(light)) => {
+                    c.lights.insert(id, light);
+                }
+                Op::Light(id, None) => {
+                    c.lights.remove(&id);
+                }
+                Op::Effect(key, Some(shown)) => {
+                    c.effects.insert(key, shown);
+                }
+                Op::Effect(key, None) => {
+                    c.effects.remove(&key);
+                }
+                Op::Gui(id, Some(shown)) => {
+                    c.guis.insert(id, shown);
+                }
+                Op::Gui(id, None) => {
+                    c.guis.remove(&id);
                 }
             }
         }
@@ -1676,15 +1786,25 @@ impl View {
     /// next frame within `max_bytes` and `budget`.
     pub(crate) fn pull(&mut self, tracker: &mut Tracker, world: &WorldRef, ack: u64, max_bytes: usize, generation: u32, budget: Duration) -> Built {
         match self.pending.take() {
-            Some(pending) if ack == pending.cursor && ack != 0 => self.commit(pending),
-            _ if ack == self.committed.cursor => {}
+            Some(pending) if ack == pending.cursor && ack != 0 => {
+                self.terrain.commit();
+                self.commit(pending)
+            }
+            _ if ack == self.committed.cursor => self.terrain.drop_pending(),
             _ => self.restart(),
         }
         self.build(tracker, world, max_bytes, generation, budget)
     }
 
     fn build(&mut self, tracker: &mut Tracker, world: &WorldRef, max_bytes: usize, generation: u32, budget: Duration) -> Built {
-        let deadline = Instant::now() + budget;
+        let started = Instant::now();
+        let deadline = started + budget;
+        let mut lap = started;
+        let mut phase = |k: usize, stats: &mut FrameStats| {
+            let now = Instant::now();
+            stats.phase_us[k] = now.duration_since(lap).as_micros().min(u32::MAX as u128) as u32;
+            lap = now;
+        };
         let reset = self.committed.cursor == 0;
         let cursor = self.next_cursor;
         self.next_cursor += 1;
@@ -1729,6 +1849,10 @@ impl View {
                 }
             }
         }
+        if settings.caps.guis && include.parts {
+            let workspace = tracker.workspace.clone();
+            tracker.guis.refresh(&w, workspace.as_deref(), now, false);
+        }
         let focus = tracker.focus_point(&w, &settings.focus).unwrap_or_else(|| self.committed.focus.map_or([0.0; 3], |f| f.0));
         let radius = settings.radius;
         let focus_moved = self.committed.focus.is_none_or(|(p, r)| {
@@ -1736,6 +1860,17 @@ impl View {
         });
         if focus_moved && put!(writer, Record::Focus { position: focus, radius }, full) {
             pending.focus = Some((focus, radius));
+        }
+
+        // Terrain around the focus, within a share of the frame (`live_terrain`).
+        if settings.caps.terrain {
+            let feed = tracker.terrain.get_or_insert_with(super::live_terrain::Feed::new);
+            let caught_up = feed.advance(Instant::now() + TERRAIN_BUDGET);
+            let look = if feed.is_empty() { None } else { super::live_terrain::look(&w) };
+            let sent = self.terrain.build(feed, look, &mut writer, focus, super::live_terrain::radius_for(radius), &mut full);
+            stats.terrain_blocks = self.terrain.held();
+            stats.terrain_waiting = sent.waiting;
+            more |= sent.waiting > 0 || !caught_up;
         }
 
         // What should be in view: the nearest parts within the radius and the
@@ -1759,14 +1894,16 @@ impl View {
                 }
                 continue;
             }
-            if !include.parts || s.hidden {
+            // An invisible part shows only for a GUI drawn on it.
+            if !include.parts || (s.hidden && !(settings.caps.guis && tracker.guis.parts.contains(&*s.id))) {
                 continue;
             }
             let d = distance(s, focus);
             let shown = self.committed.has(slot) && self.committed.parts.get(&slot).is_some_and(|p| p.uid == s.uid);
             if d <= if shown { radius * STAY } else { radius } {
                 // What is shown is a little stickier at the budget's edge.
-                candidates.push((if shown { d * 0.95 } else { d }, slot));
+                let k = priority(d, s.radius);
+                candidates.push((if shown { k * 0.95 } else { k }, slot));
             } else {
                 stats.culled += 1;
             }
@@ -1807,6 +1944,7 @@ impl View {
         let wants = |want: &Vec<u64>, slot: u32| want.get(slot as usize / 64).is_some_and(|w| w & (1 << (slot % 64)) != 0);
         let wanted_chars: HashSet<u32> = char_candidates.iter().map(|c| c.1).collect();
 
+        phase(0, &mut stats);
         // Parts that left the view, then characters.
         let mut gone: Vec<(u32, u32)> = Vec::new();
         for (&slot, part) in &self.committed.parts {
@@ -1889,20 +2027,25 @@ impl View {
                 (s.position, s.rotation, s.character)
             };
             let group = if character == 0 { 0 } else { groups.get(&(character - 1)).copied().unwrap_or(0) };
-            let info = tracker.slot_look(&w, slot).clone();
+            // The look's numbers only: its name (a heap string) is copied only for a part sent anew.
+            let (look, look_h, name_h) = {
+                let info = tracker.slot_look(&w, slot);
+                (info.look, info.hash, info.name_hash)
+            };
             let mesh = tracker.slot_mesh(&w, slot);
             let mesh_h = mesh_hash(&mesh);
             let (p, r) = packed_pose(position, rotation);
             let mut next = shown;
             let pose = Pose { position, rotation };
-            let renew = group != shown.group || info.name_hash != shown.name || (shown.mesh != 0 && mesh.is_none());
+            let renew = group != shown.group || name_h != shown.name || (shown.mesh != 0 && mesh.is_none());
             if renew {
-                let record = Record::PartNew { id: shown.eid, look: info.look, pose, group, name: info.name.to_string(), instance: tracker.slots[slot as usize].id.to_string() };
+                let name = tracker.slot_look(&w, slot).name.to_string();
+                let record = Record::PartNew { id: shown.eid, look, pose, group, name, instance: tracker.slots[slot as usize].id.to_string() };
                 if !put!(writer, record, full) {
                     pending.recheck.extend_from_slice(&changed_slots[n..]);
                     break;
                 }
-                next = ShownPart { uid: shown.uid, eid: shown.eid, position: p, rotation: r, look: info.hash, name: info.name_hash, mesh: 0, mesh_id: 0, group };
+                next = ShownPart { uid: shown.uid, eid: shown.eid, position: p, rotation: r, look: look_h, name: name_h, mesh: 0, mesh_id: 0, group, size: shown.size };
                 if let Some(mesh) = mesh {
                     if put!(writer, Record::PartMesh { id: shown.eid, mesh }, full) {
                         next.mesh = mesh_h;
@@ -1922,8 +2065,8 @@ impl View {
                 next.position = p;
                 next.rotation = r;
             }
-            if info.hash != shown.look && !full && put!(writer, Record::PartLook { id: shown.eid, look: info.look }, full) {
-                next.look = info.hash;
+            if look_h != shown.look && !full && put!(writer, Record::PartLook { id: shown.eid, look }, full) {
+                next.look = look_h;
             }
             if mesh_h != shown.mesh && !full {
                 if let Some(mesh) = mesh {
@@ -1945,7 +2088,8 @@ impl View {
             }
         }
 
-        // New parts: characters' first, then the nearest.
+        phase(1, &mut stats);
+        // New parts: characters' first, then by how big they look.
         let mut fresh: Vec<(f32, u32)> = wanted_parts
             .iter()
             .copied()
@@ -1959,9 +2103,9 @@ impl View {
                 break;
             }
             tracker.settle(&w, slot);
-            let (position, rotation, character, uid) = {
+            let (position, rotation, character, uid, size) = {
                 let s = &tracker.slots[slot as usize];
-                (s.position, s.rotation, s.character, s.uid)
+                (s.position, s.rotation, s.character, s.uid, s.radius)
             };
             let group = if character == 0 { 0 } else { groups.get(&(character - 1)).copied().unwrap_or(0) };
             let info = tracker.slot_look(&w, slot).clone();
@@ -1975,7 +2119,7 @@ impl View {
             }
             self.next_eid += 1;
             let (p, r) = packed_pose(position, rotation);
-            let mut shown = ShownPart { uid, eid, position: p, rotation: r, look: info.hash, name: info.name_hash, mesh: 0, mesh_id: 0, group };
+            let mut shown = ShownPart { uid, eid, position: p, rotation: r, look: info.hash, name: info.name_hash, mesh: 0, mesh_id: 0, group, size };
             if let Some(mesh) = mesh {
                 if put!(writer, Record::PartMesh { id: eid, mesh }, full) {
                     shown.mesh = mesh_hash(&Some(mesh));
@@ -1992,6 +2136,7 @@ impl View {
             pending.ops.push(Op::Part(slot, Some(shown)));
         }
 
+        phase(2, &mut stats);
         // Character records, after their parts (root and head name part ids).
         let mut rows: Vec<(u32, u64, bool, u32, u32)> = Vec::new();
         for &(_, c) in &char_candidates {
@@ -2052,6 +2197,78 @@ impl View {
             }
         }
 
+        // The lights near the focus, after the parts they sit in.
+        if settings.caps.lights && include.lighting && !full {
+            if self.light_scan.is_none_or(|at| now.duration_since(at) >= LIGHT_SCAN_EVERY) {
+                self.light_scan = Some(now);
+                self.light_rows = scan_lights(&w, tracker, focus, radius * STAY);
+            }
+            let mut wanted: HashMap<&str, (u64, Light)> = HashMap::default();
+            for row in &self.light_rows {
+                let Some(s) = tracker.slots.get(row.slot as usize).filter(|s| s.uid == row.uid) else { continue };
+                let part = sent_parts.get(&row.slot).copied().unwrap_or_else(|| {
+                    self.committed.parts.get(&row.slot).filter(|p| p.uid == row.uid && wants(&self.want, row.slot)).map_or(0, |p| p.eid)
+                });
+                let mut light = row.light;
+                light.part = part;
+                // In a part the viewer has: relative to it (it follows the part as drawn);
+                // else (an invisible lamp, a part out of the budget) where it is in the world.
+                light.pose = if part != 0 { row.local } else { pose_times(&Pose { position: s.position, rotation: s.rotation }, &row.local) };
+                wanted.insert(&row.id, (light_hash(&light), light));
+            }
+            let mut gone: Vec<(Box<str>, u32)> = self.committed.lights.iter().filter(|(id, _)| !wanted.contains_key(&***id)).map(|(id, l)| (id.clone(), l.eid)).collect();
+            gone.sort_unstable();
+            for (id, eid) in gone {
+                if !put!(writer, Record::LightDel { id: eid }, full) {
+                    break;
+                }
+                pending.ops.push(Op::Light(id, None));
+            }
+            let mut changed: Vec<(&str, u64, Light)> = wanted.iter().filter(|(id, (hash, _))| self.committed.lights.get(**id).is_none_or(|l| l.hash != *hash)).map(|(id, (h, l))| (*id, *h, *l)).collect();
+            changed.sort_unstable_by(|a, b| a.0.cmp(b.0));
+            for (id, hash, light) in changed {
+                if full {
+                    break;
+                }
+                let eid = match self.committed.lights.get(id) {
+                    Some(l) => l.eid,
+                    None => {
+                        let eid = self.next_eid;
+                        self.next_eid += 1;
+                        eid
+                    }
+                };
+                if !put!(writer, Record::Light { id: eid, light }, full) {
+                    break;
+                }
+                pending.ops.push(Op::Light(id.into(), Some(ShownLight { eid, hash })));
+            }
+        }
+        // Effects on the parts in view (and on invisible parts near it), after the parts.
+        if settings.caps.effects && include.parts && !full {
+            self.build_effects(tracker, &w, &mut writer, &mut pending, &sent_parts, focus, now);
+        }
+        // In-world GUIs, on the parts the viewer holds after this frame.
+        if settings.caps.guis && include.parts && !full {
+            let mut candidates: Vec<gui::Candidate> = Vec::new();
+            for host in &tracker.guis.hosts {
+                let Some(&slot) = tracker.index.get(&*host.part) else { continue };
+                let s = &tracker.slots[slot as usize];
+                let eid = sent_parts.get(&slot).copied().or_else(|| {
+                    self.committed.parts.get(&slot).filter(|p| p.uid == s.uid && wants(&self.want, slot)).map(|p| p.eid)
+                });
+                let Some(part) = eid else { continue };
+                let d = ((s.position[0] - focus[0]).powi(2) + (s.position[1] - focus[1]).powi(2) + (s.position[2] - focus[2]).powi(2)).sqrt();
+                candidates.push(gui::Candidate { host, part, distance: d });
+            }
+            let mut ops = Vec::new();
+            if gui::write(&mut self.gui_stream, &self.committed.guis, candidates, &w, &mut writer, deadline, now, &mut ops) {
+                // What didn't fit comes in the next pull.
+                more = true;
+            }
+            pending.ops.extend(ops.into_iter().map(|(id, shown)| Op::Gui(id, shown)));
+        }
+
         if more {
             writer.set_flags(writer_flags(reset, true));
         }
@@ -2069,6 +2286,7 @@ impl View {
             }
         }
         stats.in_view = in_view.max(0) as usize;
+        phase(3, &mut stats);
         drop(w);
         let bytes = writer.finish();
         pending.seq = tracker.seq;
@@ -2077,6 +2295,93 @@ impl View {
         self.pending = Some(pending);
         Built { bytes, cursor, more, reset, stats }
     }
+}
+
+/// `a` then `b` (b relative to a).
+fn pose_times(a: &Pose, b: &Pose) -> Pose {
+    let [x, y, z, w] = a.rotation;
+    let rotate = |v: [f32; 3]| -> [f32; 3] {
+        // v + 2w(q x v) + 2 q x (q x v)
+        let t = [2.0 * (y * v[2] - z * v[1]), 2.0 * (z * v[0] - x * v[2]), 2.0 * (x * v[1] - y * v[0])];
+        [v[0] + w * t[0] + (y * t[2] - z * t[1]), v[1] + w * t[1] + (z * t[0] - x * t[2]), v[2] + w * t[2] + (x * t[1] - y * t[0])]
+    };
+    let p = rotate(b.position);
+    let [bx, by, bz, bw] = b.rotation;
+    let q = [w * bx + x * bw + y * bz - z * by, w * by - x * bz + y * bw + z * bx, w * bz + x * by - y * bx + z * bw, w * bw - x * bx - y * by - z * bz];
+    Pose { position: [a.position[0] + p[0], a.position[1] + p[1], a.position[2] + p[2]], rotation: format::quat::normalize(q) }
+}
+
+fn light_hash(l: &Light) -> u64 {
+    let (p, r) = packed_pose(l.pose.position, l.pose.rotation);
+    hash_of((l.kind as u8, l.flags, l.part, p.map(|v| (v * 100.0) as i64), r, l.color, l.brightness.to_bits(), l.range.to_bits(), l.angle.to_bits(), l.face))
+}
+
+/// The lights that are on in parts under Workspace near `focus` (their reach
+/// overlapping `radius` around it), the nearest `MAX_LIGHTS`, with their
+/// properties read. A light sits in a part, or in an Attachment in a part.
+fn scan_lights(w: &World, tracker: &Tracker, focus: [f32; 3], radius: f32) -> Vec<LightRow> {
+    let mut near: Vec<(f32, &str, Option<Box<str>>, u8, u32)> = Vec::new();
+    for (k, class) in LIGHT_CLASSES.into_iter().enumerate() {
+        for id in w.nodes.live_class_ids(class) {
+            let Some(parent) = w.nodes.live_parent_str(id) else { continue };
+            let (part, attachment) = match tracker.index.get(parent.as_ref()) {
+                Some(&slot) => (slot, None),
+                None => {
+                    // An Attachment in a part (SurfaceLights need the part itself).
+                    if k == 2 || w.nodes.live_class_name(&parent) != Some("Attachment") {
+                        continue;
+                    }
+                    let Some(up) = w.nodes.live_parent_str(&parent) else { continue };
+                    let Some(&slot) = tracker.index.get(up.as_ref()) else { continue };
+                    (slot, Some(Box::<str>::from(parent.as_ref())))
+                }
+            };
+            let s = &tracker.slots[part as usize];
+            if !s.known {
+                continue;
+            }
+            let d = ((s.position[0] - focus[0]).powi(2) + (s.position[1] - focus[1]).powi(2) + (s.position[2] - focus[2]).powi(2)).sqrt() - s.radius;
+            // Range is at most 60: a light further than that past the radius lights nothing in view.
+            if d > radius + 60.0 {
+                continue;
+            }
+            near.push((d, id, attachment, k as u8, part));
+        }
+    }
+    near.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(b.1)));
+    let mut rows = Vec::new();
+    for (d, id, attachment, kind, slot) in near {
+        if rows.len() >= MAX_LIGHTS {
+            break;
+        }
+        if read_bool(w, id, "Enabled") == Some(false) {
+            continue;
+        }
+        let kind = LightKind::from_u8(kind).unwrap_or(LightKind::PointLight);
+        let brightness = read_f32(w, id, "Brightness").unwrap_or(1.0);
+        let range = read_f32(w, id, "Range").unwrap_or(if kind == LightKind::SpotLight { 16.0 } else { 8.0 }).clamp(0.0, 60.0);
+        if brightness <= 0.0 || range <= 0.0 || d > radius + range {
+            continue;
+        }
+        let local = match attachment.as_deref() {
+            None => Pose::IDENTITY,
+            Some(attachment) => prop(w, attachment, "CFrame").as_ref().and_then(frame_of).and_then(|(p, r)| pose_from(p, r)).map_or(Pose::IDENTITY, |(position, rotation)| Pose { position, rotation }),
+        };
+        let flags = if read_bool(w, id, "Shadows") == Some(true) { format::light_flags::SHADOWS } else { 0 };
+        let light = Light {
+            kind,
+            flags,
+            part: 0,
+            pose: local,
+            color: rgb8(read_color(w, id, "Color").unwrap_or([1.0; 3])),
+            brightness: brightness.min(1.0e4),
+            range,
+            angle: if kind == LightKind::PointLight { 0.0 } else { read_f32(w, id, "Angle").unwrap_or(90.0).clamp(0.0, 180.0) },
+            face: if kind == LightKind::PointLight { 0 } else { read_enum(w, id, "Face").unwrap_or(5).clamp(0, 5) as u8 },
+        };
+        rows.push(LightRow { id: id.into(), slot, uid: tracker.slots[slot as usize].uid, local, light });
+    }
+    rows
 }
 
 fn writer_flags(reset: bool, more: bool) -> u8 {

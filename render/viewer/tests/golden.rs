@@ -45,6 +45,15 @@ fn fixture_scenes_match_their_golden_images() {
     std::fs::create_dir_all(&dir).unwrap();
     let showcase = synth::showcase();
     let sunset = synth::sunset();
+    let night = synth::night();
+    let effects = synth::effects();
+    fn effects_camera(c: &mut rove_render::camera::Camera) {
+        c.set_mode(CameraMode::Orbit);
+        c.orbit_centre = Some(glam::Vec3::new(4.0, 3.0, 8.0));
+        c.yaw = 0.35;
+        c.pitch = -0.3;
+        c.distance = 34.0;
+    }
     type Setup = Box<dyn Fn(&mut rove_render::camera::Camera)>;
     type Case<'a> = (&'a str, &'a Recording, f64, Quality, Setup);
     let cases: Vec<Case> = vec![
@@ -64,6 +73,10 @@ fn fixture_scenes_match_their_golden_images() {
         ),
         ("showcase-low", &showcase, 4000.0, Quality::Low, Box::new(|c| c.set_mode(CameraMode::Game))),
         ("sunset-game", &sunset, 5000.0, Quality::High, Box::new(|c| c.set_mode(CameraMode::Game))),
+        ("night-game", &night, 6000.0, Quality::High, Box::new(|c| c.set_mode(CameraMode::Game))),
+        ("night-low", &night, 6000.0, Quality::Low, Box::new(|c| c.set_mode(CameraMode::Game))),
+        ("effects-high", &effects, 6000.0, Quality::High, Box::new(effects_camera)),
+        ("effects-low", &effects, 6000.0, Quality::Low, Box::new(effects_camera)),
     ];
     let mut failures = vec![];
     for (name, rec, t, quality, setup) in cases {

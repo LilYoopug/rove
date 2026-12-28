@@ -27,6 +27,14 @@ pub struct Target {
 
 /// Distance along `ray` to an oriented box, if it hits (0 when the ray starts inside).
 pub fn ray_box(ray: &Ray, centre: Vec3, rotation: Quat, half: Vec3) -> Option<f32> {
+    // Most parts are nowhere near the ray: its bounding sphere says so without turning
+    // the ray into the box's frame.
+    let oc = ray.origin - centre;
+    let b = oc.dot(ray.dir);
+    let c = oc.length_squared() - half.length_squared();
+    if c > 0.0 && (b > 0.0 || b * b < c) {
+        return None;
+    }
     let inv = rotation.conjugate();
     let o = inv * (ray.origin - centre);
     let d = inv * ray.dir;
