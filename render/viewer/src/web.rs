@@ -388,6 +388,14 @@ impl Viewer {
         let o = Object::new();
         set(&o, "fps", s.fps);
         set(&o, "frame_ms", s.frame_ms);
+        set(&o, "build_ms", s.build_ms);
+        set(&o, "gpu_ms", s.gpu_ms);
+        set(&o, "culled", s.culled);
+        set(&o, "lod_dropped", s.lod_dropped);
+        set(&o, "low_poly", s.low_poly);
+        set(&o, "shadow_casters", s.shadow_casters);
+        set(&o, "uploaded", s.uploaded as f64);
+        set(&o, "part_budget", inner.viewer.part_budget());
         set(&o, "parts", s.parts);
         set(&o, "drawn", s.drawn);
         set(&o, "meshes", s.meshes);
@@ -520,6 +528,12 @@ impl Viewer {
         set(&o, "stale_samples", n as u32);
         set(&o, "moving", ip.moving() as u32);
         o.into()
+    }
+
+    /// The parts the stream should send at most for the quality now: pass it to
+    /// `scene_subscribe` (and `scene_focus`) as `max_parts`.
+    pub fn part_budget(&self) -> u32 {
+        self.inner.as_ref().map_or(Quality::Medium.part_budget(), |i| i.viewer.part_budget())
     }
 
     pub fn set_quality(&mut self, quality: &str) -> Result<(), JsValue> {

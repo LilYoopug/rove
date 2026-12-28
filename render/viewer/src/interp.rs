@@ -28,7 +28,7 @@
 //! follow their root wherever it is drawn (a predicted root too).
 
 use rove_scene_format::Pose;
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 
 /// Samples kept per moving part.
 const SAMPLES: usize = 6;
@@ -190,9 +190,9 @@ struct Clock {
 /// Pose histories of the parts (and the client's camera) that are moving.
 #[derive(Clone, Debug)]
 pub struct Interp {
-    tracks: HashMap<u32, Track>,
+    tracks: crate::fasthash::FastMap<u32, Track>,
     /// Character parts relative to the part they hang from.
-    rel: HashMap<u32, Track>,
+    rel: crate::fasthash::FastMap<u32, Track>,
     camera: Track,
     last_frame: Option<f64>,
     /// Average time between frames that carried motion (ms).
@@ -210,8 +210,8 @@ pub struct Interp {
 impl Default for Interp {
     fn default() -> Self {
         Interp {
-            tracks: HashMap::new(),
-            rel: HashMap::new(),
+            tracks: Default::default(),
+            rel: Default::default(),
             camera: Track::default(),
             last_frame: None,
             interval: 100.0,

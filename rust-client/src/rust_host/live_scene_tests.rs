@@ -619,8 +619,9 @@ fn the_meshes_a_view_needs_are_those_of_the_parts_it_shows_now() {
     let mut ids: Vec<u64> = uses.keys().copied().collect();
     ids.sort_unstable();
     assert_eq!(ids, vec![111, 222, 444]);
-    // 222's nearest part is the twin, 2 studs away.
-    assert!((uses[&222] - 4.0).abs() < 1e-3 && (uses[&111] - 25.0).abs() < 1e-3, "{uses:?}");
+    // 222's nearest part is the twin, 2 studs away; the priority is the squared distance
+    // over the squared size (2x2x2: radius sqrt 3).
+    assert!((uses[&222] - 4.0 / 3.0).abs() < 1e-3 && (uses[&111] - 25.0 / 3.0).abs() < 1e-3, "{uses:?}");
     // Parts leave: their meshes go from what the view needs.
     run(&lua, "workspace.Near:Destroy(); workspace.Twin:Destroy(); workspace.Hat.Mesh.MeshId = 'rbxassetid://555'");
     viewer.settle(&world);
@@ -630,4 +631,83 @@ fn the_meshes_a_view_needs_are_those_of_the_parts_it_shows_now() {
     run(&lua, "workspace.Far.Position = Vector3.new(5000, 0, 0)");
     viewer.settle(&world);
     assert!(!viewer.view.mesh_uses().contains_key(&222), "culled: not needed");
+}
+
+#[test]
+fn over_the_budget_the_parts_that_look_biggest_stay_and_come_first() {
+    // 400 one-stud bolts near the focus and 100 forty-stud buildings far off, a
+    // budget of 300: the buildings look bigger than the far bolts, so they all stay
+    // (a count or distance cut kept the bolts and lost the town).
+    let (lua, world) = setup();
+    run(&lua, r#"
+        for i = 1, 400 do local p = Instance.new('Part'); p.Name = 'Bolt' .. i; p.Size = Vector3.new(1, 1, 1)
+            p.Position = Vector3.new(10 + (i % 20) * 2, 0, math.floor(i / 20) * 2); p.Anchored = true; p.Parent = workspace end
+        for i = 1, 100 do local p = Instance.new('Part'); p.Name = 'Tower' .. i; p.Size = Vector3.new(40, 40, 40)
+            p.Position = Vector3.new(250 + (i % 10) * 45, 20, math.floor(i / 10) * 45); p.Anchored = true; p.Parent = workspace end
+    "#);
+    let mut viewer = Viewer::new(Settings { radius: 900.0, max_parts: 300, focus: Focus::Point([0.0; 3]), include: Include::default(), caps: Caps::default() });
+    let (first, _) = viewer.pull_with(&world, 4096);
+    // The first frame (a few KiB) already holds towers: they come before most bolts.
+    let names: Vec<String> = first.records.iter().filter_map(|r| if let Record::PartNew { name, .. } = r { Some(name.clone()) } else { None }).collect();
+    assert!(names.iter().take(20).any(|n| n.starts_with("Tower")), "{names:?}");
+    viewer.settle(&world);
+    let (_, built) = viewer.pull_with(&world, 1 << 20);
+    let towers = viewer.scene.parts.values().filter(|p| p.name.starts_with("Tower")).count();
+    assert_eq!(towers, 100, "every building stays");
+    assert_eq!(viewer.scene.parts.len(), 300);
+    assert_eq!(built.stats.over_budget, 200);
+    // The bolts kept are the nearest ones.
+    assert!(viewer.scene.parts.values().any(|p| p.name == "Bolt1"));
+    assert!(!viewer.scene.parts.values().any(|p| p.name == "Bolt399"));
+}
+
+#[test]
+fn a_twenty_thousand_part_view_fills_in_and_its_deltas_stay_cheap() {
+    // A Brookhaven-sized view (19 500 parts in view, 26 Dec 2026): it fills in within the
+    // byte budget, and a pull that only moves a few characters costs little per part.
+    let (lua, world) = setup();
+    // In frames of 4 000 parts: the pose journal empties when a frame ends (one
+    // script writing 20 000 parts in one go is past its limit).
+    for chunk in 0..5 {
+        run(&lua, &format!(r#"
+            for i = {} + 1, {} + 4000 do
+                local p = Instance.new("Part"); p.Anchored = true; p.Size = Vector3.new(2, 2, 2)
+                p.Position = Vector3.new((i % 150) * 3, 0, math.floor(i / 150) * 3)
+                p.Parent = workspace
+            end
+        "#, chunk * 4000, chunk * 4000));
+        world.borrow_mut().effects.remove("mutations");
+    }
+    run(&lua, r#"
+        _G.walkers = {}
+        for c = 1, 20 do
+            local m = Instance.new("Model"); m.Name = "W" .. c
+            Instance.new("Humanoid", m)
+            for _, name in ipairs({"HumanoidRootPart", "Head", "UpperTorso", "LowerTorso"}) do
+                local p = Instance.new("Part"); p.Name = name; p.Position = Vector3.new(c * 4, 3, 10); p.Parent = m
+            end
+            m.Parent = workspace
+            table.insert(_G.walkers, m)
+        end
+    "#);
+    let mut viewer = Viewer::new(Settings { radius: 400.0, max_parts: 20_000, focus: Focus::Point([225.0, 0.0, 200.0]), include: Include::default(), caps: Caps::default() });
+    let pulls = viewer.settle(&world);
+    assert_eq!(viewer.scene.parts.len(), 20_000 + 80);
+    assert!(pulls >= 2, "the snapshot came in parts of at most 1 MiB: {pulls}");
+    let mut worst = 0.0f64;
+    let mut phases = [0u64; 4];
+    for step in 1..=5 {
+        run(&lua, &format!("for _, m in ipairs(_G.walkers) do for _, p in ipairs(m:GetChildren()) do if p:IsA('BasePart') then p.Position = p.Position + Vector3.new(0.5, 0, {step} * 0.1) end end end"));
+        let start = std::time::Instant::now();
+        let (frame, built) = viewer.pull_with(&world, 1 << 20);
+        worst = worst.max(start.elapsed().as_secs_f64() * 1000.0);
+        for (k, us) in built.stats.phase_us.iter().enumerate() {
+            phases[k] += *us as u64;
+        }
+        let poses = frame.records.iter().filter(|r| matches!(r, Record::PartPose { .. })).count();
+        assert_eq!(poses, 80, "only the walkers moved");
+        assert_eq!(built.stats.in_view, 20_080);
+    }
+    eprintln!("scene stream, 20 080 parts in view: worst delta pull {worst:.1} ms; phases (cull, left/changed, new, rest) {:?} us over 5 pulls (debug build)", phases);
+    assert!(worst < 1500.0, "a delta pull took {worst} ms");
 }

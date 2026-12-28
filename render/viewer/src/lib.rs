@@ -20,7 +20,9 @@
 //! unit-testable); [`Viewer`] adds the GPU device and the renderer.
 
 pub mod camera;
+pub mod cull;
 pub mod draw;
+pub mod fasthash;
 pub mod gpu;
 pub mod interp;
 pub mod lighting;
@@ -43,10 +45,11 @@ pub use gpu::Gpu;
 pub use rove_scene_format as format;
 
 use draw::{flags, Batch, DrawList, DrawStats, Instance, LineVertex, Uniforms};
+use fasthash::{FastMap, FastSet};
 use format::{part_flags, Record, Shape};
 use glam::{Mat4, Quat, Vec3, Vec4};
 use meshes::{MeshInfo, MeshKey};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 /// How much work each frame does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -109,6 +112,35 @@ impl Quality {
             Quality::Low => 1.0,
             Quality::Medium => 1.5,
             Quality::High => 2.0,
+        }
+    }
+    /// Parts whose bounding sphere covers less than this radius on screen (CSS
+    /// pixels) aren't drawn: distance LOD by screen size, not by count, so a far
+    /// bolt goes and a far building stays.
+    pub fn lod_pixels(self) -> f32 {
+        match self {
+            Quality::Low => 1.25,
+            Quality::Medium => 0.8,
+            Quality::High => 0.5,
+        }
+    }
+    /// Balls and cylinders smaller than this on screen (radius, CSS pixels) are
+    /// drawn with fewer facets.
+    pub fn low_poly_pixels(self) -> f32 {
+        match self {
+            Quality::Low => 48.0,
+            Quality::Medium => 28.0,
+            Quality::High => 16.0,
+        }
+    }
+    /// The parts a view asks its stream for at most (`scene.subscribe`'s
+    /// `max_parts`): the screen-size LOD keeps a big place cheap to draw, so
+    /// this only bounds memory and the stream's work.
+    pub fn part_budget(self) -> u32 {
+        match self {
+            Quality::Low => 12_000,
+            Quality::Medium => 24_000,
+            Quality::High => 40_000,
         }
     }
     pub fn lower(self) -> Option<Quality> {
@@ -179,6 +211,19 @@ pub struct Stats {
     pub moving: u32,
     pub draw_calls: u32,
     pub triangles: u64,
+    /// The CPU time of the last frame's draw list (`SceneView::build`), ms, smoothed.
+    pub build_ms: f64,
+    /// How long the GPU took with the last frames (submit to done), ms, smoothed;
+    /// 0 where the backend can't tell (WebGL2, whose fences only report at the next frame).
+    pub gpu_ms: f64,
+    /// Parts the last frame left out (outside the view, too small on screen), drew with
+    /// fewer facets, and drew into the shadow map.
+    pub culled: u32,
+    pub lod_dropped: u32,
+    pub low_poly: u32,
+    pub shadow_casters: u32,
+    /// Instance bytes the last frame uploaded (only what changed).
+    pub uploaded: u64,
     pub backend: String,
     pub adapter: String,
     pub quality: String,
@@ -196,10 +241,13 @@ pub struct SceneView {
     pub scene: format::Scene,
     pub interp: interp::Interp,
     pub camera: camera::Camera,
-    mesh_info: HashMap<u64, MeshInfo>,
-    failed: HashSet<u64>,
+    mesh_info: FastMap<u64, MeshInfo>,
+    failed: FastSet<u64>,
+    /// Mesh assets that have simplified triangles for parts small on screen
+    /// (`meshes::simplify`, drawn as `MeshKey::AssetLow`).
+    lods: FastSet<u64>,
     /// When each mesh arrived (the view's clock, ms): it fades in from there.
-    arrived: HashMap<u64, f64>,
+    arrived: FastMap<u64, f64>,
     selected: Option<String>,
     selected_part: Option<u32>,
     last_now: Option<f64>,
@@ -209,8 +257,20 @@ pub struct SceneView {
     /// The frame being drawn.
     pub list: DrawList,
     picks: Vec<picking::Target>,
-    buckets: BTreeMap<(bool, MeshKey), Vec<Instance>>,
+    /// Opaque instances by (moving, two-sided, mesh): still parts first, so a
+    /// frame where only characters move leaves the start of the instance
+    /// buffer as it was (and the renderer uploads only what changed). Each
+    /// with how far it is (its sphere's near side) and its id: drawn near to
+    /// far, so the depth test skips the shading of what is hidden.
+    buckets: FastMap<(bool, bool, MeshKey), Vec<(f32, u32, Instance)>>,
     blend: Vec<(f32, u32, MeshKey, bool, Instance)>,
+    /// The sun's shadow casters inside the shadow map's box, by mesh.
+    shadow_buckets: FastMap<MeshKey, Vec<Instance>>,
+    /// What the quarter-size glow image draws: what glows, and the parts big
+    /// enough there to hide it.
+    glow_buckets: FastMap<(bool, MeshKey), Vec<Instance>>,
+    /// The bucket keys of the frame being built, in draw order.
+    keys: Vec<(bool, bool, MeshKey)>,
     /// Canvas size in CSS pixels (picking and labels).
     pub viewport: (f32, f32),
     /// The driven character, predicted (`predict.rs`).
@@ -223,7 +283,7 @@ pub struct SceneView {
     members: HashMap<u32, Vec<u32>>,
     rig_dirty: bool,
     /// Character parts' poses at the draw time (limbs follow their parents), this frame.
-    drawn: HashMap<u32, format::Pose>,
+    drawn: FastMap<u32, format::Pose>,
     /// The local character's root part id the predictor follows.
     predicted_root: u32,
     /// Don't draw the local character (the camera is inside its head: first person).
@@ -240,9 +300,10 @@ impl Default for SceneView {
             scene: format::Scene::new(),
             interp: interp::Interp::new(),
             camera: camera::Camera::new(),
-            mesh_info: HashMap::new(),
-            failed: HashSet::new(),
-            arrived: HashMap::new(),
+            mesh_info: FastMap::default(),
+            failed: FastSet::default(),
+            lods: FastSet::default(),
+            arrived: FastMap::default(),
             selected: None,
             selected_part: None,
             last_now: None,
@@ -251,15 +312,18 @@ impl Default for SceneView {
             prev_more: false,
             list: DrawList::default(),
             picks: Vec::new(),
-            buckets: BTreeMap::new(),
+            buckets: FastMap::default(),
             blend: Vec::new(),
+            shadow_buckets: FastMap::default(),
+            glow_buckets: FastMap::default(),
+            keys: Vec::new(),
             viewport: (1280.0, 720.0),
             predictor: predict::Predictor::new(),
             predicted: None,
             rig: HashMap::new(),
             members: HashMap::new(),
             rig_dirty: false,
-            drawn: HashMap::new(),
+            drawn: FastMap::default(),
             predicted_root: 0,
             hide_local: false,
             external_anchor: None,
@@ -458,6 +522,16 @@ impl SceneView {
 
     pub fn forget_mesh(&mut self, id: u64) {
         self.mesh_info.remove(&id);
+        self.lods.remove(&id);
+    }
+
+    /// Mesh asset `id` has simplified triangles: parts small on screen draw them.
+    pub fn set_mesh_lod(&mut self, id: u64, has: bool) {
+        if has {
+            self.lods.insert(id);
+        } else {
+            self.lods.remove(&id);
+        }
     }
 
     /// Mesh asset ids the scene's parts draw with (MeshParts, FileMeshes).
@@ -758,23 +832,43 @@ impl SceneView {
     }
 
     /// Builds the draw list and the frame's uniforms.
+    ///
+    /// Every part is a pick target (clicks, the camera's walls and the
+    /// prediction see the whole scene), but only what the frame needs is
+    /// drawn (`cull.rs`): parts in the camera's view and big enough on screen
+    /// for `quality`, round shapes with fewer facets when small, the sun's
+    /// shadow casters inside the shadow map's box, and on high quality a glow
+    /// image of what glows and what hides it.
     pub fn build(&mut self, quality: Quality, encode_srgb: bool) -> Uniforms {
         let env = lighting::environment(&self.scene.lighting, &self.scene.atmosphere, &self.scene.sky);
         let eye = self.camera.eye;
         let t = self.draw_time;
         let hidden_group = if self.hide_local { self.scene.local_character().map(|c| c.id) } else { None };
         let clock = self.last_now.unwrap_or(0.0);
-        let SceneView { scene, interp, mesh_info, failed, arrived, list, picks, buckets, blend, selected_part, drawn, .. } = self;
+        let view_proj = self.camera.view_projection();
+        let shadows_on = env.shadows && quality.shadow_size() > 0;
+        let reach = quality.shadow_reach();
+        let light = if shadows_on { shadows::light_matrix(self.camera.focus_point(), env.light_dir, reach, quality.shadow_size()) } else { Mat4::IDENTITY };
+        let texel = shadows::texel_studs(reach.max(1.0), quality.shadow_size().max(1));
+        let cull = cull::Cull::new(view_proj, eye, self.camera.fov_y, self.viewport.1, quality.lod_pixels(), quality.low_poly_pixels(), shadows_on.then_some((light, texel)));
+        let glow_pass = quality == Quality::High;
+        let SceneView { scene, interp, mesh_info, failed, lods, arrived, list, picks, buckets, blend, shadow_buckets, glow_buckets, keys, selected_part, drawn, .. } = self;
         list.clear();
         picks.clear();
         blend.clear();
         for b in buckets.values_mut() {
             b.clear();
         }
-        let mut ids: Vec<u32> = scene.parts.keys().copied().collect();
-        ids.sort_unstable();
-        for id in ids {
-            let p = &scene.parts[&id];
+        for b in glow_buckets.values_mut().chain(shadow_buckets.values_mut()) {
+            b.clear();
+        }
+        let mut glowing = false;
+        // In the map's own order: a walk through memory, where looking each id up
+        // in turn was a cache miss per part (a third of the frame at 20 000 parts).
+        // The draw order doesn't depend on it: batches go by mesh, near to far.
+        let nobody_moves = drawn.is_empty() && interp.moving() == 0;
+        for p in scene.parts.values() {
+            let id = p.id;
             let mut opacity = 1.0 - p.look.transparency as f32 / 255.0;
             let mat = materials::material(p.look.material);
             if opacity < 0.015 && mat.class != materials::class::FORCEFIELD {
@@ -783,7 +877,11 @@ impl SceneView {
             if hidden_group.is_some_and(|g| g != 0 && p.group == g) {
                 continue;
             }
-            let pose = drawn.get(&id).copied().or_else(|| interp.pose(id, t)).unwrap_or(p.pose);
+            let tracked = if nobody_moves { None } else { drawn.get(&id).copied().or_else(|| interp.pose(id, t)) };
+            let (pose, moving) = match tracked {
+                Some(pose) => (pose, true),
+                None => (p.pose, false),
+            };
             let mut geo = meshes::geometry(&p.look, p.mesh.as_ref(), |mid| mesh_info.get(&mid).copied());
             // Shadows only from what is really there.
             let mut ghost = false;
@@ -818,19 +916,71 @@ impl SceneView {
             }
             let tint = |c: u8, k: f32| (c as f32 * k).round().clamp(0.0, 255.0) as u8;
             let truss = p.look.shape == Shape::Truss && geo.key == MeshKey::Block;
+            let character = p.look.flags & part_flags::CHARACTER != 0;
+            let selected = *selected_part == Some(id);
             let mut fl = 0u8;
-            if *selected_part == Some(id) {
+            if selected {
                 fl |= flags::SELECTED;
             }
             if !ghost && p.look.flags & part_flags::CAST_SHADOW != 0 && materials::shadows(&mat, opacity) {
                 fl |= flags::CAST_SHADOW;
             }
-            if p.look.flags & part_flags::CHARACTER != 0 {
+            if character {
                 fl |= flags::CHARACTER;
             }
             if truss {
                 fl |= flags::TRUSS;
             }
+            let origin = Vec3::from(pose.position);
+            let rotation = quat(pose.rotation);
+            picks.push(picking::Target {
+                id,
+                centre: origin,
+                rotation,
+                half: Vec3::from(p.look.size) * 0.5,
+                ball: geo.key == MeshKey::Ball && p.look.shape == Shape::Ball,
+                solid: !ghost && opacity >= 0.5 && !character && mat.class != materials::class::FORCEFIELD,
+            });
+            if selected {
+                selection_box(&mut list.lines, origin, rotation, Vec3::from(p.look.size) * 0.5 + Vec3::splat(0.06));
+            }
+            // What the frame needs of it: in view and big enough, in the sun's box.
+            let info = match geo.key {
+                MeshKey::Asset(mid) => mesh_info.get(&mid).copied(),
+                _ => None,
+            };
+            let (lo, hi) = geo.local_bounds(info);
+            let (centre, radius) = cull::bounds(origin, rotation, lo, hi);
+            let verdict = cull.part(centre, radius, character || selected);
+            let blended = materials::blended(&mat, opacity);
+            let casts = !blended && fl & flags::CAST_SHADOW != 0 && verdict.in_light;
+            if !verdict.visible {
+                if verdict.off_screen {
+                    list.culled += 1;
+                } else {
+                    list.lod_dropped += 1;
+                }
+                if !casts {
+                    continue;
+                }
+            }
+            let low_key = match geo.key {
+                MeshKey::Asset(mid) if lods.contains(&mid) => MeshKey::AssetLow(mid),
+                k => k.low_poly(),
+            };
+            // A simplified mesh asset loses more than a low-facet ball: it waits
+            // until the part is half as big on screen.
+            let low = match low_key {
+                MeshKey::AssetLow(_) => verdict.pixels < cull.low_poly_pixels * ASSET_LOD_SCALE,
+                _ => verdict.low_poly,
+            };
+            let key = if low { low_key } else { geo.key };
+            if key != geo.key && verdict.visible {
+                list.low_poly += 1;
+            }
+            // The shadow map has its own scale: a part off screen but near the
+            // camera keeps its full shape there.
+            let shadow_key = if cull.shadow_low_poly(if matches!(low_key, MeshKey::AssetLow(_)) { radius / ASSET_LOD_SCALE } else { radius }) { low_key } else { geo.key };
             let inst = Instance {
                 rotation: pose.rotation,
                 origin: pose.position,
@@ -839,36 +989,41 @@ impl SceneView {
                 color: [tint(p.look.color[0], geo.tint.x), tint(p.look.color[1], geo.tint.y), tint(p.look.color[2], geo.tint.z), (opacity * 255.0).round() as u8],
                 params: [mat.class, p.look.reflectance, fl, mat.pattern],
             };
-            let two_sided = geo.two_sided || truss;
-            if !materials::blended(&mat, opacity) && (mat.class == materials::class::NEON || mat.pattern == materials::pattern::LAVA) {
-                list.glowing = true;
+            if casts {
+                shadow_buckets.entry(shadow_key).or_default().push(inst);
             }
-            if materials::blended(&mat, opacity) {
-                blend.push((eye.distance_squared(Vec3::from(pose.position)), id, geo.key, two_sided, inst));
-            } else {
-                buckets.entry((two_sided, geo.key)).or_default().push(inst);
-            }
-            picks.push(picking::Target {
-                id,
-                centre: Vec3::from(pose.position),
-                rotation: quat(pose.rotation),
-                half: Vec3::from(p.look.size) * 0.5,
-                ball: geo.key == MeshKey::Ball && p.look.shape == Shape::Ball,
-                solid: !ghost && opacity >= 0.5 && p.look.flags & part_flags::CHARACTER == 0 && mat.class != materials::class::FORCEFIELD,
-            });
-            if *selected_part == Some(id) {
-                selection_box(&mut list.lines, Vec3::from(pose.position), quat(pose.rotation), Vec3::from(p.look.size) * 0.5 + Vec3::splat(0.06));
-            }
-        }
-        for ((two_sided, key), insts) in buckets.iter() {
-            if insts.is_empty() {
+            if !verdict.visible {
                 continue;
             }
+            let two_sided = geo.two_sided || truss;
+            if blended {
+                blend.push((eye.distance_squared(origin), id, key, two_sided, inst));
+                continue;
+            }
+            let near = ((centre - eye).length() - radius).max(0.0);
+            buckets.entry((moving, two_sided, key)).or_default().push((near, id, inst));
+            if glow_pass {
+                let glows = mat.class == materials::class::NEON || mat.pattern == materials::pattern::LAVA;
+                glowing |= glows;
+                // The glow image is a quarter of the frame's size: what is smaller than
+                // a pixel there neither glows visibly nor hides a glow.
+                if glows || verdict.pixels >= GLOW_OCCLUDER_PIXELS {
+                    glow_buckets.entry((two_sided, key)).or_default().push(inst);
+                }
+            }
+        }
+        list.glowing = glowing;
+        keys.clear();
+        keys.extend(buckets.iter().filter(|(_, v)| !v.is_empty()).map(|(k, _)| *k));
+        keys.sort_unstable();
+        for k in keys.iter() {
+            let (_, two_sided, key) = k;
+            let insts = buckets.get_mut(k).expect("a bucket key");
+            insts.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
             let start = list.instances.len() as u32;
-            list.instances.extend_from_slice(insts);
+            list.instances.extend(insts.iter().map(|e| e.2));
             list.opaque.push(Batch { key: *key, two_sided: *two_sided, start, count: insts.len() as u32 });
         }
-        buckets.retain(|_, v| !v.is_empty());
         // Transparent parts: far to near.
         blend.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
         for (_, _, key, two_sided, inst) in blend.iter() {
@@ -878,12 +1033,21 @@ impl SceneView {
             }
             list.instances.push(*inst);
         }
-
-        let view_proj = self.camera.view_projection();
-        let shadows_on = env.shadows && quality.shadow_size() > 0;
-        let reach = quality.shadow_reach();
-        let light = if shadows_on { shadows::light_matrix(self.camera.focus_point(), env.light_dir, reach, quality.shadow_size()) } else { Mat4::IDENTITY };
-        let texel = shadows::texel_studs(reach.max(1.0), quality.shadow_size().max(1));
+        for (key, insts) in shadow_buckets.iter() {
+            push_batches(&mut list.instances, &mut list.shadow, *key, false, insts);
+        }
+        if glowing {
+            for ((two_sided, key), insts) in glow_buckets.iter() {
+                push_batches(&mut list.instances, &mut list.glow, *key, *two_sided, insts);
+            }
+        }
+        // Batches in key order, whatever order the map gave the parts in (shadow
+        // and glow batches each sort by the key their instances run in).
+        list.shadow.sort_by_key(|b| b.key);
+        list.glow.sort_by_key(|b| (b.two_sided, b.key));
+        buckets.retain(|_, v| !v.is_empty());
+        shadow_buckets.retain(|_, v| !v.is_empty());
+        glow_buckets.retain(|_, v| !v.is_empty());
         let seconds = ((self.last_now.unwrap_or(0.0) - self.started.unwrap_or(0.0)) / 1000.0) as f32;
         let v4 = |v: Vec3, w: f32| [v.x, v.y, v.z, w];
         Uniforms {
@@ -1004,6 +1168,24 @@ impl SceneView {
     }
 }
 
+/// Mesh assets draw their simplified triangles below this share of the
+/// quality's low-facet size (`Quality::low_poly_pixels`).
+const ASSET_LOD_SCALE: f32 = 0.5;
+
+/// Parts smaller than this on screen (radius, CSS pixels) neither glow visibly
+/// nor hide a glow in the quarter-size glow image.
+const GLOW_OCCLUDER_PIXELS: f32 = 3.0;
+
+/// Appends one batch of `insts` (nothing when empty).
+fn push_batches(instances: &mut Vec<Instance>, batches: &mut Vec<Batch>, key: MeshKey, two_sided: bool, insts: &[Instance]) {
+    if insts.is_empty() {
+        return;
+    }
+    let start = instances.len() as u32;
+    instances.extend_from_slice(insts);
+    batches.push(Batch { key, two_sided, start, count: insts.len() as u32 });
+}
+
 fn selection_box(lines: &mut Vec<LineVertex>, centre: Vec3, rotation: Quat, half: Vec3) {
     let corner = |sx: f32, sy: f32, sz: f32| centre + rotation * (half * Vec3::new(sx, sy, sz));
     let c = [
@@ -1076,6 +1258,36 @@ pub struct Viewer {
     width: u32,
     height: u32,
     mesh_used: HashMap<u64, f64>,
+    build_ms: f64,
+    /// The newest GPU time (ms, f64 bits; set by the queue's "work done" callback).
+    gpu_done: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    gpu_ms: f64,
+    gpu_waiting: bool,
+}
+
+/// A clock in ms for the view's own timings (performance.now() in the browser).
+pub fn clock_ms() -> f64 {
+    #[cfg(all(feature = "web", target_arch = "wasm32"))]
+    {
+        web_sys::window().and_then(|w| w.performance()).map(|p| p.now()).unwrap_or(0.0)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        EPOCH.get_or_init(std::time::Instant::now).elapsed().as_secs_f64() * 1000.0
+    }
+    #[cfg(all(not(feature = "web"), target_arch = "wasm32"))]
+    {
+        0.0
+    }
+}
+
+fn smooth(old: f64, new: f64, k: f64) -> f64 {
+    if old == 0.0 {
+        new
+    } else {
+        old + (new - old) * k
+    }
 }
 
 impl Viewer {
@@ -1103,7 +1315,17 @@ impl Viewer {
             width: 1,
             height: 1,
             mesh_used: HashMap::new(),
+            build_ms: 0.0,
+            gpu_done: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            gpu_ms: 0.0,
+            gpu_waiting: false,
         }
+    }
+
+    /// The parts this view's stream should send at most, for its quality now
+    /// (the page passes it to `scene.subscribe` as `max_parts`).
+    pub fn part_budget(&self) -> u32 {
+        self.quality.part_budget()
     }
 
     pub fn quality(&self) -> Quality {
@@ -1150,8 +1372,10 @@ impl Viewer {
             self.view.mesh_failed(id);
             return Ok(());
         }
-        self.renderer.upload_mesh(&self.gpu.device, MeshKey::Asset(id), &cpu);
+        let lod = meshes::simplify(&cpu, meshes::LOD_CELLS);
+        self.renderer.upload_mesh_with_lod(&self.gpu.device, MeshKey::Asset(id), &cpu, &lod);
         self.view.add_mesh_info(id, MeshInfo::of(&cpu));
+        self.view.set_mesh_lod(id, !lod.is_empty());
         self.mesh_used.insert(id, self.view.now());
         self.evict_meshes();
         Ok(())
@@ -1226,15 +1450,43 @@ impl Viewer {
             }
         }
         self.view.update(now);
+        let started = clock_ms();
         let uniforms = self.view.build(self.quality, self.renderer.encode_srgb);
+        self.build_ms = smooth(self.build_ms, clock_ms() - started, 0.1);
         let shadows = uniforms.light_color[3] > 0.5;
-        for b in self.view.list.opaque.iter().chain(&self.view.list.blended) {
-            if let MeshKey::Asset(id) = b.key {
+        let list = &self.view.list;
+        for b in list.opaque.iter().chain(&list.blended).chain(&list.shadow).chain(&list.glow) {
+            if let MeshKey::Asset(id) | MeshKey::AssetLow(id) = b.key {
                 self.mesh_used.insert(id, now);
             }
         }
         let glow = self.quality == Quality::High;
         self.last = self.renderer.render(&self.gpu.device, &self.gpu.queue, target, self.width, self.height, &uniforms, &self.view.list, shadows, glow);
+        self.time_gpu();
+    }
+
+    /// How long the GPU takes with a frame: the time from its submit to the
+    /// queue's "work done", one frame in flight at a time. WebGL2's fences report
+    /// only when polled (the next frame), which would read as the frame interval.
+    fn time_gpu(&mut self) {
+        use std::sync::atomic::Ordering;
+        if self.gpu.backend == "webgl2" || self.gpu.backend == "gl" {
+            return;
+        }
+        let done = f64::from_bits(self.gpu_done.swap(0, Ordering::AcqRel));
+        if done > 0.0 {
+            self.gpu_ms = smooth(self.gpu_ms, done, 0.1);
+            self.gpu_waiting = false;
+        }
+        if !self.gpu_waiting {
+            self.gpu_waiting = true;
+            let started = clock_ms();
+            let slot = self.gpu_done.clone();
+            self.gpu.queue.on_submitted_work_done(move || {
+                let ms = (clock_ms() - started).max(0.001);
+                slot.store(ms.to_bits(), Ordering::Release);
+            });
+        }
     }
 
     /// The platform measured `ms` of CPU time for the last `frame`.
@@ -1282,12 +1534,20 @@ impl Viewer {
     }
 
     pub fn stats(&self) -> Stats {
-        let (parts, drawn) = self.view.counts();
+        let (parts, _) = self.view.counts();
+        let list = &self.view.list;
         Stats {
             fps: self.fps,
             frame_ms: self.cpu_ms,
+            build_ms: self.build_ms,
+            gpu_ms: self.gpu_ms,
+            culled: list.culled,
+            lod_dropped: list.lod_dropped,
+            low_poly: list.low_poly,
+            shadow_casters: list.shadow.iter().map(|b| b.count).sum(),
+            uploaded: self.last.uploaded,
             parts,
-            drawn,
+            drawn: list.drawn(),
             meshes: self.view.loaded_meshes() as u32,
             meshes_missing: self.view.missing_meshes().len() as u32,
             moving: self.view.interp.moving() as u32,
@@ -1326,7 +1586,11 @@ impl recording::Sink for SceneView {
     }
     fn mesh(&mut self, id: u64, bytes: &[u8]) {
         match format::mesh::decode(bytes) {
-            Ok(m) => self.add_mesh_info(id, MeshInfo::of(&meshes::from_rsm1(&m))),
+            Ok(m) => {
+                let cpu = meshes::from_rsm1(&m);
+                self.add_mesh_info(id, MeshInfo::of(&cpu));
+                self.set_mesh_lod(id, !meshes::simplify(&cpu, meshes::LOD_CELLS).is_empty());
+            }
             Err(_) => self.mesh_failed(id),
         }
     }
@@ -1363,19 +1627,201 @@ mod tests {
     fn opaque_parts_batch_by_mesh_and_transparent_ones_sort_far_to_near() {
         let mut v = view_with(vec![part(1, 0.0, 0, 256), part(2, 4.0, 0, 256), part(3, -50.0, 128, 256), part(4, 50.0, 128, 256), part(5, 8.0, 255, 256), part(6, 9.0, 0, 1584)]);
         v.camera.set_mode(CameraMode::Fly);
-        v.camera.eye = Vec3::new(45.0, 1.0, 10.0);
+        // Looking at the middle of the row from (45, 1, 60): every part is in view.
+        v.camera.yaw = 45f32.atan2(60.0);
+        v.camera.pitch = 0.0;
+        v.update(32.0);
+        v.camera.eye = Vec3::new(45.0, 1.0, 60.0);
+        v.update(48.0);
+        v.camera.eye = Vec3::new(45.0, 1.0, 60.0);
         let u = v.build(Quality::High, true);
         // Two opaque blocks in one batch; the invisible part isn't drawn.
         assert_eq!(v.list.opaque, vec![Batch { key: MeshKey::Block, two_sided: false, start: 0, count: 2 }]);
         // Transparent: part 3 (far) first, then the force field (6), then 4 (near).
         assert_eq!(v.list.blended.iter().map(|b| b.count).sum::<u32>(), 3);
-        let order: Vec<f32> = v.list.instances[2..].iter().map(|i| i.origin[0]).collect();
+        let order: Vec<f32> = v.list.instances[2..5].iter().map(|i| i.origin[0]).collect();
         assert_eq!(order, vec![-50.0, 9.0, 50.0]);
         assert_eq!(v.counts(), (6, 5));
         assert_eq!(u.params[1], 1.0, "the shader encodes sRGB");
         assert_eq!(u.light_color[3], 1.0, "shadows on at high quality");
         let low = v.build(Quality::Low, false);
         assert_eq!((low.light_color[3], low.params[3]), (0.0, 0.0));
+    }
+
+    fn sized(id: u32, at: [f32; 3], size: f32, shape: Shape, material: u16) -> Record {
+        Record::PartNew {
+            id,
+            look: Look { shape, flags: part_flags::CAST_SHADOW, size: [size; 3], color: [200, 100, 50], transparency: 0, reflectance: 0, material },
+            pose: Pose { position: at, rotation: [0.0, 0.0, 0.0, 1.0] },
+            group: 0,
+            name: format!("P{id}"),
+            instance: format!("i{id}"),
+        }
+    }
+
+    /// A view looking down -Z from (0, 1, 0), 1280 x 720.
+    fn looking_north(records: Vec<Record>) -> SceneView {
+        let mut v = view_with(records);
+        v.camera.set_mode(CameraMode::Fly);
+        v.camera.eye = Vec3::new(0.0, 1.0, 0.0);
+        v.camera.yaw = 0.0;
+        v.camera.pitch = 0.0;
+        v.viewport = (1280.0, 720.0);
+        v.update(32.0);
+        v.camera.eye = Vec3::new(0.0, 1.0, 0.0);
+        v
+    }
+
+    fn drawn_ids(v: &SceneView, batches: &[Batch]) -> Vec<f32> {
+        let mut xs: Vec<f32> = batches.iter().flat_map(|b| v.list.instances[b.start as usize..(b.start + b.count) as usize].iter().map(|i| i.origin[2])).collect();
+        xs.sort_by(f32::total_cmp);
+        xs
+    }
+
+    #[test]
+    fn parts_behind_the_camera_are_not_drawn_but_still_stop_rays_and_clicks() {
+        let mut v = looking_north(vec![sized(1, [0.0, 1.0, -20.0], 2.0, Shape::Block, 256), sized(2, [0.0, 1.0, 20.0], 2.0, Shape::Block, 256)]);
+        v.build(Quality::Low, true);
+        assert_eq!(drawn_ids(&v, &v.list.opaque), vec![-20.0], "only the part in front");
+        assert_eq!((v.list.culled, v.list.lod_dropped), (1, 0));
+        // Both are still in the world the camera and the prediction see.
+        assert_eq!(v.counts(), (2, 2));
+        assert!(v.raycast(Vec3::new(0.0, 1.0, 0.0), Vec3::Z, 100.0).is_some(), "the part behind stops a ray");
+    }
+
+    #[test]
+    fn small_far_parts_drop_by_screen_size_first_on_low_quality() {
+        // On a 720-pixel view a 1-stud block 500 studs away is about 0.9 pixels across
+        // its radius: drawn on medium and high, left out on low; a 0.1-stud bolt there is
+        // left out everywhere, and a 40-stud tower there is drawn everywhere.
+        let mut v = looking_north(vec![
+            sized(1, [0.0, 1.0, -500.0], 1.0, Shape::Block, 256),
+            sized(2, [3.0, 1.0, -500.0], 0.1, Shape::Block, 256),
+            sized(3, [-60.0, 20.0, -500.0], 40.0, Shape::Block, 256),
+        ]);
+        let mut drawn = Vec::new();
+        for q in [Quality::High, Quality::Medium, Quality::Low] {
+            v.build(q, true);
+            drawn.push((v.list.drawn(), v.list.lod_dropped));
+        }
+        assert_eq!(drawn, vec![(2, 1), (2, 1), (1, 2)]);
+        // The selection is drawn whatever its size.
+        v.select(Some("i2"));
+        v.build(Quality::Low, true);
+        assert_eq!(v.list.drawn(), 2);
+    }
+
+    #[test]
+    fn far_balls_and_cylinders_draw_with_fewer_facets() {
+        let mut v = looking_north(vec![sized(1, [0.0, 1.0, -8.0], 2.0, Shape::Ball, 256), sized(2, [0.0, 1.0, -300.0], 2.0, Shape::Ball, 256), sized(3, [4.0, 1.0, -300.0], 2.0, Shape::Cylinder, 256)]);
+        v.build(Quality::High, true);
+        let mut keys: Vec<(MeshKey, u32)> = v.list.opaque.iter().map(|b| (b.key, b.count)).collect();
+        keys.sort();
+        assert_eq!(keys, vec![(MeshKey::Ball, 1), (MeshKey::BallLow, 1), (MeshKey::CylinderXLow, 1)]);
+        assert_eq!(v.list.low_poly, 2);
+    }
+
+    #[test]
+    fn far_mesh_parts_draw_their_simplified_triangles_when_the_mesh_has_them() {
+        let mesh = |id: u64| format::MeshRef { kind: format::MeshKind::MeshPart, mesh_type: 0, mesh: id, texture: 0, scale: [1.0; 3], offset: [0.0; 3], vertex_color: [1.0; 3] };
+        let mut v = looking_north(vec![
+            sized(1, [0.0, 1.0, -8.0], 2.0, Shape::Block, 256),
+            Record::PartMesh { id: 1, mesh: mesh(70) },
+            sized(2, [0.0, 1.0, -300.0], 2.0, Shape::Block, 256),
+            Record::PartMesh { id: 2, mesh: mesh(70) },
+            sized(3, [3.0, 1.0, -300.0], 2.0, Shape::Block, 256),
+            Record::PartMesh { id: 3, mesh: mesh(71) },
+        ]);
+        let info = MeshInfo { min: Vec3::splat(-1.0), max: Vec3::splat(1.0), vertices: 3, triangles: 1 };
+        v.add_mesh_info(70, info);
+        v.add_mesh_info(71, info);
+        v.set_mesh_lod(70, true);
+        v.update(32.0 + MESH_FADE_MS + 1.0);
+        v.camera.eye = Vec3::new(0.0, 1.0, 0.0);
+        v.build(Quality::High, true);
+        let mut keys: Vec<(MeshKey, u32)> = v.list.opaque.iter().map(|b| (b.key, b.count)).collect();
+        keys.sort();
+        // The near one whole, the far one simplified; 71 has no simplified triangles.
+        assert_eq!(keys, vec![(MeshKey::Asset(70), 1), (MeshKey::Asset(71), 1), (MeshKey::AssetLow(70), 1)]);
+        assert_eq!(v.list.low_poly, 1);
+        v.forget_mesh(70);
+        v.add_mesh_info(70, info);
+        v.build(Quality::High, true);
+        assert!(v.list.opaque.iter().all(|b| !matches!(b.key, MeshKey::AssetLow(_))), "forgotten with its mesh");
+    }
+
+    #[test]
+    fn the_shadow_pass_draws_only_casters_in_the_suns_box_even_off_screen() {
+        let mut v = looking_north(vec![
+            sized(1, [0.0, 1.0, -20.0], 2.0, Shape::Block, 256),
+            // Behind the camera, near: casts into the view.
+            sized(2, [0.0, 1.0, 20.0], 2.0, Shape::Block, 256),
+            // Far beyond the shadow map's reach (160 studs on high).
+            sized(3, [0.0, 1.0, -900.0], 30.0, Shape::Block, 256),
+            // A part that doesn't cast shadows (CastShadow off).
+            Record::PartNew {
+                id: 4,
+                look: Look { shape: Shape::Block, flags: 0, size: [2.0; 3], color: [9; 3], transparency: 0, reflectance: 0, material: 256 },
+                pose: Pose { position: [2.0, 1.0, -20.0], rotation: [0.0, 0.0, 0.0, 1.0] },
+                group: 0,
+                name: "NoShadow".into(),
+                instance: "i4".into(),
+            },
+        ]);
+        v.build(Quality::High, true);
+        assert_eq!(drawn_ids(&v, &v.list.shadow), vec![-20.0, 20.0]);
+        assert!(v.list.shadow.iter().all(|b| b.count > 0));
+        assert_eq!(drawn_ids(&v, &v.list.opaque), vec![-900.0, -20.0, -20.0]);
+        v.build(Quality::Low, true);
+        assert!(v.list.shadow.is_empty(), "no shadow map on low quality");
+    }
+
+    #[test]
+    fn the_glow_image_draws_what_glows_and_what_is_big_enough_to_hide_it() {
+        let neon = sized(1, [0.0, 1.0, -30.0], 2.0, Shape::Block, 288);
+        let wall = sized(2, [0.0, 1.0, -10.0], 8.0, Shape::Block, 256);
+        let pebble = sized(3, [6.0, 1.0, -200.0], 0.5, Shape::Block, 256);
+        let mut v = looking_north(vec![neon, wall, pebble]);
+        v.build(Quality::High, true);
+        assert!(v.list.glowing);
+        assert_eq!(drawn_ids(&v, &v.list.glow), vec![-30.0, -10.0]);
+        v.build(Quality::Medium, true);
+        assert!(v.list.glow.is_empty(), "no glow below high quality");
+        // Nothing glows: no glow image at all.
+        let mut plain = looking_north(vec![sized(2, [0.0, 1.0, -10.0], 8.0, Shape::Block, 256)]);
+        plain.build(Quality::High, true);
+        assert!(!plain.list.glowing && plain.list.glow.is_empty());
+    }
+
+    #[test]
+    fn moving_parts_come_after_still_ones_so_a_still_world_uploads_nothing_new() {
+        let mut v = looking_north(vec![sized(1, [0.0, 1.0, -20.0], 2.0, Shape::Block, 256), sized(2, [3.0, 1.0, -20.0], 2.0, Shape::Block, 256), sized(3, [-3.0, 1.0, -20.0], 2.0, Shape::Block, 256)]);
+        v.interp.fixed_delay = Some(100.0);
+        let moved = encode(&Frame { flags: 0, generation: 1, cursor: 2, records: vec![Record::PartPose { id: 1, pose: Pose { position: [0.0, 4.0, -20.0], rotation: [0.0, 0.0, 0.0, 1.0] } }] });
+        v.apply_frame_at(&moved, 1000.0).unwrap();
+        v.update(1050.0);
+        v.build(Quality::Low, true);
+        // Two batches of blocks: the still pair first, then the mover.
+        assert_eq!(v.list.opaque.iter().map(|b| (b.key, b.count)).collect::<Vec<_>>(), vec![(MeshKey::Block, 2), (MeshKey::Block, 1)]);
+        let still: Vec<[f32; 3]> = v.list.instances[..2].iter().map(|i| i.origin).collect();
+        v.update(1070.0);
+        v.build(Quality::Low, true);
+        assert_eq!(v.list.instances[..2].iter().map(|i| i.origin).collect::<Vec<_>>(), still, "the still parts' instances stay put");
+        let a = bytemuck::cast_slice::<Instance, u8>(&v.list.instances).to_vec();
+        v.update(1090.0);
+        v.build(Quality::Low, true);
+        let b = bytemuck::cast_slice::<Instance, u8>(&v.list.instances).to_vec();
+        let changed: usize = draw::changed_ranges(&a, &b, 60).iter().map(|r| r.len()).sum();
+        assert!(changed <= 60, "only the mover's instance changed: {changed} bytes");
+    }
+
+    #[test]
+    fn part_budgets_and_lod_follow_the_quality() {
+        assert!(Quality::Low.part_budget() < Quality::Medium.part_budget() && Quality::Medium.part_budget() < Quality::High.part_budget());
+        assert!(Quality::Low.lod_pixels() > Quality::Medium.lod_pixels() && Quality::Medium.lod_pixels() > Quality::High.lod_pixels());
+        assert!(Quality::Low.low_poly_pixels() > Quality::High.low_poly_pixels());
+        // Brookhaven's 19 500 parts in view (26 Dec 2026) fit every tier but low's.
+        assert!(Quality::Medium.part_budget() >= 20_000);
     }
 
     #[test]
@@ -1427,7 +1873,8 @@ mod tests {
         v.select(Some("i1"));
         v.build(Quality::Low, true);
         assert_eq!(v.list.lines.len(), 24, "a selection box");
-        assert_eq!(v.list.instances[0].params[2] & flags::SELECTED, flags::SELECTED);
+        let sel = v.list.instances.iter().find(|i| i.origin[0] == 10.0).unwrap();
+        assert_eq!(sel.params[2] & flags::SELECTED, flags::SELECTED);
     }
 
     #[test]
@@ -1523,7 +1970,8 @@ mod tests {
         assert!(mine.visible, "{mine:?}");
         assert!(mine.x > 300.0 && mine.x < 980.0 && mine.y > 0.0 && mine.y < 360.0, "{mine:?}");
         v.build(Quality::Medium, true);
-        assert!(v.list.opaque.len() >= 5 && !v.list.blended.is_empty());
+        assert!(v.list.opaque.len() >= 5, "{:?}", v.list.opaque);
+        assert!(v.list.culled > 0, "the showcase behind the camera isn't drawn");
     }
 
     #[test]
