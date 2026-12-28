@@ -116,7 +116,7 @@ fn main() {
     }
     let s = off.viewer.stats();
     println!(
-        "{{\"out\":{:?},\"t\":{:.1},\"size\":\"{w}x{h}\",\"backend\":{:?},\"adapter\":{:?},\"quality\":{:?},\"camera\":{:?},\"parts\":{},\"drawn\":{},\"meshes\":{},\"meshes_missing\":{},\"draw_calls\":{},\"triangles\":{},\"setup_ms\":{setup_ms:.0},\"first_frame_ms\":{first_ms:.1}{bench}}}",
+        "{{\"out\":{:?},\"t\":{:.1},\"size\":\"{w}x{h}\",\"backend\":{:?},\"adapter\":{:?},\"quality\":{:?},\"camera\":{:?},\"parts\":{},\"drawn\":{},\"meshes\":{},\"meshes_missing\":{},\"draw_calls\":{},\"triangles\":{},\"build_ms\":{:.2},\"culled\":{},\"lod_dropped\":{},\"low_poly\":{},\"shadow_casters\":{},\"uploaded\":{},\"setup_ms\":{setup_ms:.0},\"first_frame_ms\":{first_ms:.1}{bench}}}",
         out.display().to_string(),
         t / 1000.0,
         s.backend,
@@ -128,6 +128,12 @@ fn main() {
         s.meshes,
         s.meshes_missing,
         s.draw_calls,
-        s.triangles
+        s.triangles,
+        s.build_ms,
+        s.culled,
+        s.lod_dropped,
+        s.low_poly,
+        s.shadow_casters,
+        s.uploaded
     );
 }

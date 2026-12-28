@@ -15,7 +15,9 @@
 //!   lazily, for parts a view shows.
 //! - `View`: one subscription. Culls the tracker around its focus (bounding
 //!   sphere, or box distance for big parts, with 10 % hysteresis; characters
-//!   to four times the radius), keeps the nearest `max_parts`, and writes
+//!   to four times the radius), keeps the `max_parts` biggest by apparent
+//!   size (distance over size: a far building before a near bolt), sends new
+//!   parts in that order (the view looks whole soonest), and writes
 //!   the records that turn what the viewer acknowledged into what the world
 //!   holds now, within a byte and a time budget.
 //!
@@ -157,6 +159,9 @@ pub(crate) struct FrameStats {
     pub characters: usize,
     pub records: u32,
     pub discovering: bool,
+    /// Where the build's time went (µs): the scalar records and culling, parts
+    /// that left or changed, new parts, and the rest (characters, counts).
+    pub phase_us: [u32; 4],
 }
 
 /// One built frame.
@@ -1385,6 +1390,15 @@ struct ShownPart {
     /// will ask for, and what the view counts as loading.
     mesh_id: u64,
     group: u32,
+    /// Its bounding radius when sent (studs): the meshes of bigger parts come first.
+    size: f32,
+}
+
+/// How much a part matters to a view: its distance from the focus over its
+/// size (lower first), so parts are kept and sent by how big they look, not by
+/// count or distance alone (a far building before a near bolt).
+pub(crate) fn priority(distance: f32, radius: f32) -> f32 {
+    distance / radius.max(0.5)
 }
 
 /// The asset id of a mesh the renderer draws from a file (a MeshPart's mesh,
@@ -1598,8 +1612,9 @@ impl View {
     }
 
     /// The meshes the viewer draws parts with, as of the frames it holds and
-    /// the one on its way, each with the squared distance of its nearest part
-    /// from the view's focus: what it needs, nearest first.
+    /// the one on its way, each with the priority of the part that looks
+    /// biggest from the view's focus (squared distance over squared size): what
+    /// it needs, lowest first.
     pub(crate) fn mesh_uses(&self) -> HashMap<u64, f32> {
         let focus = self.committed.focus.map_or([0.0; 3], |f| f.0);
         let d2 = |p: &[f32; 3]| (0..3).map(|k| (p[k] - focus[k]) * (p[k] - focus[k])).sum::<f32>();
@@ -1615,7 +1630,7 @@ impl View {
         let held = self.committed.parts.iter().filter(|(slot, _)| !coming.contains_key(*slot)).map(|(_, part)| part);
         for part in held.chain(coming.values().flatten().copied()) {
             if part.mesh_id != 0 {
-                let d = d2(&part.position);
+                let d = d2(&part.position) / part.size.max(0.5).powi(2);
                 uses.entry(part.mesh_id).and_modify(|e| *e = e.min(d)).or_insert(d);
             }
         }
@@ -1684,7 +1699,14 @@ impl View {
     }
 
     fn build(&mut self, tracker: &mut Tracker, world: &WorldRef, max_bytes: usize, generation: u32, budget: Duration) -> Built {
-        let deadline = Instant::now() + budget;
+        let started = Instant::now();
+        let deadline = started + budget;
+        let mut lap = started;
+        let mut phase = |k: usize, stats: &mut FrameStats| {
+            let now = Instant::now();
+            stats.phase_us[k] = now.duration_since(lap).as_micros().min(u32::MAX as u128) as u32;
+            lap = now;
+        };
         let reset = self.committed.cursor == 0;
         let cursor = self.next_cursor;
         self.next_cursor += 1;
@@ -1766,7 +1788,8 @@ impl View {
             let shown = self.committed.has(slot) && self.committed.parts.get(&slot).is_some_and(|p| p.uid == s.uid);
             if d <= if shown { radius * STAY } else { radius } {
                 // What is shown is a little stickier at the budget's edge.
-                candidates.push((if shown { d * 0.95 } else { d }, slot));
+                let k = priority(d, s.radius);
+                candidates.push((if shown { k * 0.95 } else { k }, slot));
             } else {
                 stats.culled += 1;
             }
@@ -1807,6 +1830,7 @@ impl View {
         let wants = |want: &Vec<u64>, slot: u32| want.get(slot as usize / 64).is_some_and(|w| w & (1 << (slot % 64)) != 0);
         let wanted_chars: HashSet<u32> = char_candidates.iter().map(|c| c.1).collect();
 
+        phase(0, &mut stats);
         // Parts that left the view, then characters.
         let mut gone: Vec<(u32, u32)> = Vec::new();
         for (&slot, part) in &self.committed.parts {
@@ -1889,20 +1913,25 @@ impl View {
                 (s.position, s.rotation, s.character)
             };
             let group = if character == 0 { 0 } else { groups.get(&(character - 1)).copied().unwrap_or(0) };
-            let info = tracker.slot_look(&w, slot).clone();
+            // The look's numbers only: its name (a heap string) is copied only for a part sent anew.
+            let (look, look_h, name_h) = {
+                let info = tracker.slot_look(&w, slot);
+                (info.look, info.hash, info.name_hash)
+            };
             let mesh = tracker.slot_mesh(&w, slot);
             let mesh_h = mesh_hash(&mesh);
             let (p, r) = packed_pose(position, rotation);
             let mut next = shown;
             let pose = Pose { position, rotation };
-            let renew = group != shown.group || info.name_hash != shown.name || (shown.mesh != 0 && mesh.is_none());
+            let renew = group != shown.group || name_h != shown.name || (shown.mesh != 0 && mesh.is_none());
             if renew {
-                let record = Record::PartNew { id: shown.eid, look: info.look, pose, group, name: info.name.to_string(), instance: tracker.slots[slot as usize].id.to_string() };
+                let name = tracker.slot_look(&w, slot).name.to_string();
+                let record = Record::PartNew { id: shown.eid, look, pose, group, name, instance: tracker.slots[slot as usize].id.to_string() };
                 if !put!(writer, record, full) {
                     pending.recheck.extend_from_slice(&changed_slots[n..]);
                     break;
                 }
-                next = ShownPart { uid: shown.uid, eid: shown.eid, position: p, rotation: r, look: info.hash, name: info.name_hash, mesh: 0, mesh_id: 0, group };
+                next = ShownPart { uid: shown.uid, eid: shown.eid, position: p, rotation: r, look: look_h, name: name_h, mesh: 0, mesh_id: 0, group, size: shown.size };
                 if let Some(mesh) = mesh {
                     if put!(writer, Record::PartMesh { id: shown.eid, mesh }, full) {
                         next.mesh = mesh_h;
@@ -1922,8 +1951,8 @@ impl View {
                 next.position = p;
                 next.rotation = r;
             }
-            if info.hash != shown.look && !full && put!(writer, Record::PartLook { id: shown.eid, look: info.look }, full) {
-                next.look = info.hash;
+            if look_h != shown.look && !full && put!(writer, Record::PartLook { id: shown.eid, look }, full) {
+                next.look = look_h;
             }
             if mesh_h != shown.mesh && !full {
                 if let Some(mesh) = mesh {
@@ -1945,7 +1974,8 @@ impl View {
             }
         }
 
-        // New parts: characters' first, then the nearest.
+        phase(1, &mut stats);
+        // New parts: characters' first, then by how big they look.
         let mut fresh: Vec<(f32, u32)> = wanted_parts
             .iter()
             .copied()
@@ -1959,9 +1989,9 @@ impl View {
                 break;
             }
             tracker.settle(&w, slot);
-            let (position, rotation, character, uid) = {
+            let (position, rotation, character, uid, size) = {
                 let s = &tracker.slots[slot as usize];
-                (s.position, s.rotation, s.character, s.uid)
+                (s.position, s.rotation, s.character, s.uid, s.radius)
             };
             let group = if character == 0 { 0 } else { groups.get(&(character - 1)).copied().unwrap_or(0) };
             let info = tracker.slot_look(&w, slot).clone();
@@ -1975,7 +2005,7 @@ impl View {
             }
             self.next_eid += 1;
             let (p, r) = packed_pose(position, rotation);
-            let mut shown = ShownPart { uid, eid, position: p, rotation: r, look: info.hash, name: info.name_hash, mesh: 0, mesh_id: 0, group };
+            let mut shown = ShownPart { uid, eid, position: p, rotation: r, look: info.hash, name: info.name_hash, mesh: 0, mesh_id: 0, group, size };
             if let Some(mesh) = mesh {
                 if put!(writer, Record::PartMesh { id: eid, mesh }, full) {
                     shown.mesh = mesh_hash(&Some(mesh));
@@ -1992,6 +2022,7 @@ impl View {
             pending.ops.push(Op::Part(slot, Some(shown)));
         }
 
+        phase(2, &mut stats);
         // Character records, after their parts (root and head name part ids).
         let mut rows: Vec<(u32, u64, bool, u32, u32)> = Vec::new();
         for &(_, c) in &char_candidates {
@@ -2069,6 +2100,7 @@ impl View {
             }
         }
         stats.in_view = in_view.max(0) as usize;
+        phase(3, &mut stats);
         drop(w);
         let bytes = writer.finish();
         pending.seq = tracker.seq;

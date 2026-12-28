@@ -22,6 +22,19 @@ focus. `SceneView` (viewer/src/lib.rs) applies them to a `format::Scene`, keeps 
 and the character, as Roblox's camera does) and builds the frame's draw list on the
 CPU: opaque parts in instanced batches by mesh, transparent parts sorted far to near.
 
+What a frame leaves out (`cull.rs`): parts outside the camera's view (bounding sphere against the frustum), parts
+too small on screen for the quality (radius under 1.25 / 0.8 / 0.5 CSS pixels on low / medium / high: distance LOD by
+screen size, not by count, so a far bolt goes and a far building stays), and, for the shadow map, everything outside
+the sun's box or smaller than half a shadow texel (casters behind the camera still cast). Small balls and cylinders
+use low-facet meshes, and a mesh asset of 192+ triangles gets a simplified index range on load (vertex clustering
+on a 14-cell grid, same vertex buffer) drawn when the part is under half that size on screen. Opaque batches put
+still parts before moving ones and sort near to far; the instance buffer is uploaded in 16 KiB chunks, only those
+that changed. Every part is still a pick and camera-wall target. The stream's `max_parts` follows the quality
+(12k / 24k / 40k; the worker's default is 20k) and the worker keeps and sends parts by apparent size (distance over
+radius), meshes of the biggest-looking parts first. `viewer.stats()` reports `build_ms` (CPU), `gpu_ms` (WebGPU
+and native; 0 on WebGL2), `culled`, `lod_dropped`, `low_poly`, `shadow_casters` and `uploaded`;
+`cargo run --release --example build_bench -- <recording>` times the CPU side.
+
 The GPU side (`draw.rs`) draws the sun's shadow map (`shadows.rs`: one directional map snapped to whole texels,
 PCF), then opaque parts, the sky where nothing was drawn (`sky.rs`, `shaders/sky.wgsl`), transparent parts and
 the selection box, and on high quality a Neon glow (Neon and cracked-lava surfaces drawn into a quarter-size

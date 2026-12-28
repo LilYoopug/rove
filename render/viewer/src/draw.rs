@@ -79,9 +79,18 @@ pub struct DrawList {
     pub instances: Vec<Instance>,
     pub opaque: Vec<Batch>,
     pub blended: Vec<Batch>,
+    /// The sun's shadow casters inside the shadow map's box (some off screen).
+    pub shadow: Vec<Batch>,
+    /// The glow image's parts: what glows and what is big enough to hide it.
+    pub glow: Vec<Batch>,
     pub lines: Vec<LineVertex>,
-    /// An opaque part glows (Neon, cracked lava): the glow passes run on high quality.
+    /// An opaque part in view glows (Neon, cracked lava): the glow passes run on high quality.
     pub glowing: bool,
+    /// Parts left out: outside the camera's view, and too small on screen;
+    /// parts drawn with their low-facet shape.
+    pub culled: u32,
+    pub lod_dropped: u32,
+    pub low_poly: u32,
 }
 
 impl DrawList {
@@ -89,8 +98,18 @@ impl DrawList {
         self.instances.clear();
         self.opaque.clear();
         self.blended.clear();
+        self.shadow.clear();
+        self.glow.clear();
         self.lines.clear();
         self.glowing = false;
+        self.culled = 0;
+        self.lod_dropped = 0;
+        self.low_poly = 0;
+    }
+
+    /// Instances the main pass draws (opaque and transparent).
+    pub fn drawn(&self) -> u32 {
+        self.opaque.iter().chain(&self.blended).map(|b| b.count).sum()
     }
 }
 
@@ -99,6 +118,8 @@ pub struct DrawStats {
     pub draw_calls: u32,
     pub triangles: u64,
     pub instances: u32,
+    /// Instance bytes written to the GPU this frame (only what changed).
+    pub uploaded: u64,
 }
 
 struct GpuMesh {
@@ -106,6 +127,9 @@ struct GpuMesh {
     index: wgpu::Buffer,
     format: wgpu::IndexFormat,
     count: u32,
+    /// The simplified triangles (`meshes::simplify`), after the full ones in
+    /// the same index buffer: (first index, count); 0 count when there are none.
+    lod: (u32, u32),
     bytes: u64,
 }
 
@@ -131,12 +155,64 @@ struct GrowBuffer {
     capacity: u64,
     usage: wgpu::BufferUsages,
     label: &'static str,
+    /// What the buffer holds now (`write_changed`): a frame writes only the
+    /// chunks that differ from it.
+    held: Vec<u8>,
+}
+
+/// Bytes compared (and written) together by `write_changed`.
+pub const UPLOAD_CHUNK: usize = 16 * 1024;
+
+/// The byte ranges of `new` that differ from `old`, by `UPLOAD_CHUNK`
+/// chunks, neighbouring chunks merged (what a frame must upload).
+pub fn changed_ranges(old: &[u8], new: &[u8], chunk: usize) -> Vec<std::ops::Range<usize>> {
+    let mut out: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut at = 0;
+    while at < new.len() {
+        let end = (at + chunk).min(new.len());
+        if old.get(at..end) != Some(&new[at..end]) {
+            match out.last_mut() {
+                Some(r) if r.end == at => r.end = end,
+                _ => out.push(at..end),
+            }
+        }
+        at = end;
+    }
+    out
 }
 
 impl GrowBuffer {
     fn new(device: &wgpu::Device, label: &'static str, usage: wgpu::BufferUsages, capacity: u64) -> Self {
         let buffer = device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size: capacity, usage: usage | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-        GrowBuffer { buffer, capacity, usage, label }
+        GrowBuffer { buffer, capacity, usage, label, held: Vec::new() }
+    }
+
+    /// Like `write`, but writes only the chunks that changed since the last
+    /// `write_changed` (a still scene uploads nothing): the bytes written.
+    fn write_changed(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, bytes: &[u8]) -> u64 {
+        if bytes.is_empty() {
+            return 0;
+        }
+        let needed = (bytes.len() as u64).next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT);
+        if needed > self.capacity {
+            *self = GrowBuffer::new(device, self.label, self.usage, needed.max(self.capacity * 2));
+        }
+        let mut written = 0;
+        for r in changed_ranges(&self.held, bytes, UPLOAD_CHUNK) {
+            // Chunks start on multiples of 16 KiB; the last may need padding to 4 bytes.
+            let end = (r.end as u64).next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT) as usize;
+            if end == r.end {
+                queue.write_buffer(&self.buffer, r.start as u64, &bytes[r.clone()]);
+            } else {
+                let mut padded = bytes[r.clone()].to_vec();
+                padded.resize(end - r.start, 0);
+                queue.write_buffer(&self.buffer, r.start as u64, &padded);
+            }
+            written += (end - r.start) as u64;
+        }
+        self.held.clear();
+        self.held.extend_from_slice(bytes);
+        written
     }
 
     fn write(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, bytes: &[u8]) {
@@ -442,20 +518,29 @@ impl Renderer {
     }
 
     pub fn upload_mesh(&mut self, device: &wgpu::Device, key: MeshKey, mesh: &CpuMesh) {
+        self.upload_mesh_with_lod(device, key, mesh, &[]);
+    }
+
+    /// A mesh and its simplified triangles (`lod`, indices into the same
+    /// vertices; empty: none), drawn for `MeshKey::AssetLow` batches.
+    pub fn upload_mesh_with_lod(&mut self, device: &wgpu::Device, key: MeshKey, mesh: &CpuMesh, lod: &[u32]) {
         if mesh.vertices.is_empty() || mesh.indices.is_empty() {
             return;
         }
         let vertex = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("rove mesh vertices"), contents: bytemuck::cast_slice(&mesh.vertices), usage: wgpu::BufferUsages::VERTEX });
+        let all = mesh.indices.iter().chain(lod);
         let (index, format, index_bytes) = if mesh.vertices.len() <= u16::MAX as usize + 1 {
-            let short: Vec<u16> = mesh.indices.iter().map(|i| *i as u16).collect();
+            let short: Vec<u16> = all.map(|i| *i as u16).collect();
             let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("rove mesh indices"), contents: bytemuck::cast_slice(&short), usage: wgpu::BufferUsages::INDEX });
             (buf, wgpu::IndexFormat::Uint16, short.len() as u64 * 2)
         } else {
-            let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("rove mesh indices"), contents: bytemuck::cast_slice(&mesh.indices), usage: wgpu::BufferUsages::INDEX });
-            (buf, wgpu::IndexFormat::Uint32, mesh.indices.len() as u64 * 4)
+            let long: Vec<u32> = all.copied().collect();
+            let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("rove mesh indices"), contents: bytemuck::cast_slice(&long), usage: wgpu::BufferUsages::INDEX });
+            (buf, wgpu::IndexFormat::Uint32, long.len() as u64 * 4)
         };
         let bytes = (mesh.vertices.len() * std::mem::size_of::<Vertex>()) as u64 + index_bytes;
-        if let Some(old) = self.meshes.insert(key, GpuMesh { vertex, index, format, count: mesh.indices.len() as u32, bytes }) {
+        let count = mesh.indices.len() as u32;
+        if let Some(old) = self.meshes.insert(key, GpuMesh { vertex, index, format, count, lod: (count, lod.len() as u32), bytes }) {
             if matches!(key, MeshKey::Asset(_)) {
                 self.mesh_bytes -= old.bytes;
             }
@@ -563,7 +648,7 @@ impl Renderer {
             self.ensure_glow_targets(device, width, height);
         }
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(uniforms));
-        self.instances.write(device, queue, bytemuck::cast_slice(&list.instances));
+        let uploaded = self.instances.write_changed(device, queue, bytemuck::cast_slice(&list.instances));
         self.lines.write(device, queue, bytemuck::cast_slice(&list.lines));
         let mut stats = DrawStats::default();
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("rove frame") });
@@ -581,7 +666,7 @@ impl Renderer {
             });
             pass.set_pipeline(&self.shadow_pipe);
             pass.set_bind_group(0, &self.frame_group, &[]);
-            for batch in &list.opaque {
+            for batch in &list.shadow {
                 draw_batch(&mut pass, &self.meshes, &self.instances.buffer, batch, &mut stats);
             }
         }
@@ -654,7 +739,7 @@ impl Renderer {
                 });
                 pass.set_bind_group(0, &self.main_group, &[]);
                 let mut current: Option<bool> = None;
-                for batch in &list.opaque {
+                for batch in &list.glow {
                     if current != Some(batch.two_sided) {
                         pass.set_pipeline(if batch.two_sided { &self.glow.parts_two_sided } else { &self.glow.parts });
                         current = Some(batch.two_sided);
@@ -681,6 +766,7 @@ impl Renderer {
         }
         queue.submit([encoder.finish()]);
         stats.instances = list.instances.len() as u32;
+        stats.uploaded = uploaded;
         stats
     }
 }
@@ -689,14 +775,21 @@ fn draw_batch(pass: &mut wgpu::RenderPass<'_>, meshes: &HashMap<MeshKey, GpuMesh
     if batch.count == 0 {
         return;
     }
-    let Some(mesh) = meshes.get(&batch.key) else { return };
+    // A simplified asset draws its own index range of the asset's buffers (the
+    // whole mesh if it has none).
+    let (key, low) = match batch.key {
+        MeshKey::AssetLow(id) => (MeshKey::Asset(id), true),
+        k => (k, false),
+    };
+    let Some(mesh) = meshes.get(&key) else { return };
+    let range = if low && mesh.lod.1 > 0 { mesh.lod.0..mesh.lod.0 + mesh.lod.1 } else { 0..mesh.count };
     let stride = std::mem::size_of::<Instance>() as u64;
     pass.set_vertex_buffer(0, mesh.vertex.slice(..));
     pass.set_vertex_buffer(1, instances.slice(batch.start as u64 * stride..(batch.start + batch.count) as u64 * stride));
     pass.set_index_buffer(mesh.index.slice(..), mesh.format);
-    pass.draw_indexed(0..mesh.count, 0, 0..batch.count);
     stats.draw_calls += 1;
-    stats.triangles += (mesh.count / 3) as u64 * batch.count as u64;
+    stats.triangles += (range.len() / 3) as u64 * batch.count as u64;
+    pass.draw_indexed(range, 0, 0..batch.count);
 }
 
 fn shadow_texture(device: &wgpu::Device, size: u32) -> (wgpu::TextureView, u32) {
@@ -811,6 +904,24 @@ mod tests {
         assert_eq!(INSTANCE_ATTRIBUTES[1].offset, 16);
         assert_eq!(INSTANCE_ATTRIBUTES[4].offset, 52);
         assert_eq!(INSTANCE_ATTRIBUTES[5].offset, 56);
+    }
+
+    #[test]
+    fn only_the_chunks_that_changed_are_uploaded() {
+        let old: Vec<u8> = (0..100u32).map(|i| i as u8).collect();
+        assert!(changed_ranges(&old, &old, 10).is_empty(), "a still frame uploads nothing");
+        let mut new = old.clone();
+        new[3] = 255;
+        new[15] = 255;
+        new[57] = 255;
+        // Chunks 0 and 1 merge; chunk 5 alone.
+        assert_eq!(changed_ranges(&old, &new, 10), vec![0..20, 50..60]);
+        // Grown: the new tail is uploaded; shrunk: nothing past the end.
+        let mut longer = old.clone();
+        longer.extend_from_slice(&[1, 2, 3, 4, 5]);
+        assert_eq!(changed_ranges(&old, &longer, 10), vec![100..105]);
+        assert!(changed_ranges(&old, &old[..42], 10).is_empty());
+        assert_eq!(changed_ranges(&[], &old[..25], 10), vec![0..25]);
     }
 
     #[test]
