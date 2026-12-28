@@ -775,3 +775,132 @@ fn a_viewer_that_asks_gets_the_lights_that_are_on_near_it() {
     let quiet = viewer.pull(&world);
     assert!(!quiet.records.iter().any(|r| matches!(r, Record::Light { .. } | Record::LightDel { .. })), "{:?}", quiet.records);
 }
+
+fn effects_settings() -> Settings {
+    Settings { caps: Caps { effects: true, ..Caps::default() }, ..settings(Focus::Point([0.0; 3]), 100.0) }
+}
+
+fn effect_records(frame: &format::Frame) -> Vec<&Record> {
+    frame.records.iter().filter(|r| matches!(r, Record::Emitter(_) | Record::Legacy(_) | Record::Beam(_) | Record::Trail(_) | Record::EffectDel { .. } | Record::EffectPose { .. })).collect()
+}
+
+const EFFECTS: &str = r#"
+    local p = Instance.new("Part"); p.Name = "Pad"; p.Anchored = true; p.Size = Vector3.new(4, 1, 2); p.Position = Vector3.new(0, 0, 0)
+    local e = Instance.new("ParticleEmitter"); e.Name = "Sparks"; e.Rate = 50; e.Lifetime = NumberRange.new(1, 2)
+    e.Speed = NumberRange.new(3); e.SpreadAngle = Vector2.new(10, 20); e.LightEmission = 1
+    e.Size = NumberSequence.new({NumberSequenceKeypoint.new(0, 1), NumberSequenceKeypoint.new(1, 0, 0.5)})
+    e.Color = ColorSequence.new(Color3.new(1, 0, 0), Color3.new(0, 0, 1))
+    e.EmissionDirection = Enum.NormalId.Front; e.Shape = Enum.ParticleEmitterShape.Sphere; e.Texture = "rbxassetid://987"
+    e.Parent = p
+    local a = Instance.new("Attachment"); a.Position = Vector3.new(0, 2, 0); a.Parent = p
+    local f = Instance.new("Fire"); f.Size = 7; f.Heat = 12; f.Parent = a
+    p.Parent = workspace
+    local q = Instance.new("Part"); q.Name = "Post"; q.Anchored = true; q.Position = Vector3.new(10, 0, 0); q.Parent = workspace
+    local b = Instance.new("Attachment"); b.Parent = q
+    local beam = Instance.new("Beam"); beam.Attachment0 = a; beam.Attachment1 = b; beam.Width0 = 2; beam.CurveSize0 = 3; beam.FaceCamera = true; beam.Parent = p
+    local t = Instance.new("Trail"); t.Attachment0 = a; t.Attachment1 = b; t.Lifetime = 3; t.Parent = q
+    local ghost = Instance.new("Part"); ghost.Name = "Ghost"; ghost.Anchored = true; ghost.Transparency = 1; ghost.Position = Vector3.new(0, 5, 5); ghost.Parent = workspace
+    local s = Instance.new("Smoke"); s.Opacity = 0.25; s.RiseVelocity = 4; s.Parent = ghost
+    local far = Instance.new("Part"); far.Name = "Far"; far.Anchored = true; far.Position = Vector3.new(900, 0, 0); far.Parent = workspace
+    Instance.new("Sparkles").Parent = far
+"#;
+
+#[test]
+fn effects_come_only_to_a_viewer_that_asks_anchored_to_their_parts() {
+    let (lua, world) = setup();
+    run(&lua, EFFECTS);
+    let mut plain = Viewer::new(settings(Focus::Point([0.0; 3]), 100.0));
+    plain.settle(&world);
+    assert!(plain.scene.effects.is_empty(), "a viewer without caps effects gets none");
+    let mut viewer = Viewer::new(effects_settings());
+    viewer.settle(&world);
+    let scene = &viewer.scene;
+    assert_eq!(scene.effects.len(), 5, "the far Sparkles are culled: {:?}", scene.effects.keys());
+    let pad = viewer.part("Pad").id;
+    let post = viewer.part("Post").id;
+    let mut kinds = (None, None, None, None, None);
+    for e in scene.effects.values() {
+        match e {
+            format::Effect::Emitter(e) => kinds.0 = Some(e.clone()),
+            format::Effect::Legacy(l) if l.kind == format::LegacyKind::Fire => kinds.1 = Some(*l),
+            format::Effect::Legacy(l) => kinds.2 = Some(*l),
+            format::Effect::Beam(b) => kinds.3 = Some(b.clone()),
+            format::Effect::Trail(t) => kinds.4 = Some(t.clone()),
+        }
+    }
+    let e = kinds.0.expect("the emitter");
+    assert_eq!((e.anchor.part, e.anchor.size), (pad, [4.0, 1.0, 2.0]));
+    assert_eq!((e.rate, e.lifetime, e.speed, e.spread, e.light_emission), (50.0, [1.0, 2.0], [3.0, 3.0], [10.0, 20.0], 1.0));
+    assert_eq!((e.direction, e.shape, e.texture, e.sprite), (5, 1, 987, format::sprite::ROUND));
+    assert_eq!(e.size.len(), 2);
+    assert_eq!((e.size[1].value, e.size[1].envelope), (0.0, 0.5));
+    assert_eq!(e.color.first().map(|c| c.color), Some([255, 0, 0]));
+    assert_eq!(e.color.last().map(|c| c.color), Some([0, 0, 255]));
+    assert!(e.flags & format::effect_flags::ENABLED != 0 && e.flags & format::effect_flags::POINT == 0);
+    let fire = kinds.1.expect("the fire, in an attachment");
+    assert_eq!((fire.anchor.part, fire.anchor.offset.position, fire.size, fire.heat), (pad, [0.0, 2.0, 0.0], 7.0, 12.0));
+    let smoke = kinds.2.expect("the smoke on an invisible part");
+    assert_eq!(smoke.anchor.part, 0, "its part isn't streamed: the anchor is in the world");
+    assert_eq!(smoke.anchor.offset.position, [0.0, 5.0, 5.0]);
+    assert_eq!((smoke.opacity, smoke.heat), (0.25, 4.0));
+    assert!(!scene.parts.values().any(|p| p.name == "Ghost"));
+    let beam = kinds.3.expect("the beam");
+    assert_eq!((beam.a0.part, beam.a1.part, beam.width, beam.curve), (pad, post, [2.0, 1.0], [3.0, 0.0]));
+    assert!(beam.flags & format::effect_flags::FACE_CAMERA != 0);
+    assert_eq!(beam.transparency.first().map(|k| k.value), Some(0.5), "Roblox's default");
+    let trail = kinds.4.expect("the trail");
+    assert_eq!((trail.a0.part, trail.a1.part, trail.lifetime), (pad, post, 3.0));
+    // Nothing changed: nothing is sent again.
+    let frame = viewer.pull(&world);
+    assert!(effect_records(&frame).is_empty(), "{:?}", effect_records(&frame));
+}
+
+#[test]
+fn effects_follow_enabled_moves_and_removals() {
+    let (lua, world) = setup();
+    run(&lua, EFFECTS);
+    let mut viewer = Viewer::new(effects_settings());
+    viewer.settle(&world);
+    // Enabled is read on every pull.
+    run(&lua, "workspace.Pad.Sparks.Enabled = false");
+    let frame = viewer.pull(&world);
+    let sent = effect_records(&frame);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    let Record::Emitter(e) = sent[0] else { panic!("{sent:?}") };
+    assert_eq!(e.flags & format::effect_flags::ENABLED, 0);
+    // An invisible part moving moves its effect's anchor alone.
+    run(&lua, "workspace.Ghost.Position = Vector3.new(3, 5, 5)");
+    let frame = viewer.pull(&world);
+    let sent = effect_records(&frame);
+    assert!(matches!(sent.as_slice(), [Record::EffectPose { a0, .. }] if a0.position == [3.0, 5.0, 5.0]), "{sent:?}");
+    // A destroyed effect leaves at once; a part leaving the view takes its effects.
+    run(&lua, "workspace.Pad.Sparks:Destroy()");
+    let frame = viewer.pull(&world);
+    assert!(matches!(effect_records(&frame).as_slice(), [Record::EffectDel { .. }]), "{:?}", effect_records(&frame));
+    // A beam's or trail's far end leaving the view keeps it (its first end is near), that end
+    // anchored in the world where the attachment is.
+    run(&lua, "workspace.Post.Position = Vector3.new(800, 0, 0)");
+    viewer.settle(&world);
+    let left: Vec<&format::Effect> = viewer.scene.effects.values().collect();
+    assert_eq!(left.len(), 4, "the fire, the smoke, the beam and the trail stay: {left:?}");
+    let beam = left.iter().find_map(|e| if let format::Effect::Beam(b) = e { Some(b) } else { None }).expect("the beam");
+    assert_eq!((beam.a0.part, beam.a1.part, beam.a1.offset.position), (viewer.part("Pad").id, 0, [800.0, 0.0, 0.0]));
+    // The part its first end hangs from leaving the view takes the effect.
+    run(&lua, "workspace.Pad.Position = Vector3.new(-900, 0, 0)");
+    viewer.settle(&world);
+    let left: Vec<&format::Effect> = viewer.scene.effects.values().collect();
+    assert_eq!(left.len(), 1, "only the smoke stays: {left:?}");
+    // A restart sends them all again.
+    viewer.ack = 0;
+    viewer.settle(&world);
+    assert_eq!(viewer.scene.effects.len(), 1);
+    // A new one comes with the next listing (twice a second).
+    run(&lua, "local s = Instance.new('Sparkles'); s.SparkleColor = Color3.new(0, 1, 0); s.Parent = workspace.Ghost");
+    std::thread::sleep(Duration::from_millis(550));
+    viewer.settle(&world);
+    let sparkles = viewer.scene.effects.values().find_map(|e| match e {
+        format::Effect::Legacy(l) if l.kind == format::LegacyKind::Sparkles => Some(*l),
+        _ => None,
+    });
+    assert_eq!(sparkles.map(|s| s.color), Some([0, 255, 0]));
+}

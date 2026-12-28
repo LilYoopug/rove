@@ -26,7 +26,7 @@
 //! older generation is gone, and the frame carries `FLAG_RESET`.
 #![forbid(unsafe_code)]
 
-pub use state::{Applied, CharState, Scene, SceneCharacter, ScenePart};
+pub use state::{Applied, CharState, Effect, Scene, SceneCharacter, ScenePart};
 
 pub mod terrain;
 
@@ -65,6 +65,9 @@ pub mod caps {
     pub const TERRAIN: &str = "terrain";
     /// `Record::Light` / `Record::LightDel`: PointLights, SpotLights and SurfaceLights.
     pub const LIGHTS: &str = "lights";
+    /// `Record::Emitter`, `Legacy`, `Beam`, `Trail` and `EffectDel`: the
+    /// world's particle emitters, Fire / Smoke / Sparkles, beams and trails.
+    pub const EFFECTS: &str = "effects";
 }
 
 /// Record tags.
@@ -98,6 +101,18 @@ pub mod tag {
     /// A light (cap `lights`).
     pub const LIGHT: u8 = 0x60;
     pub const LIGHT_DEL: u8 = 0x61;
+    /// A ParticleEmitter (caps `effects`).
+    pub const EMITTER: u8 = 0x70;
+    /// A Fire, Smoke or Sparkles (caps `effects`).
+    pub const LEGACY: u8 = 0x71;
+    /// A Beam (caps `effects`).
+    pub const BEAM: u8 = 0x72;
+    /// A Trail (caps `effects`).
+    pub const TRAIL: u8 = 0x73;
+    /// An effect left the view.
+    pub const EFFECT_DEL: u8 = 0x74;
+    /// Where the anchors of an effect on a part the stream doesn't send are now.
+    pub const EFFECT_POSE: u8 = 0x75;
 }
 
 /// `Light::flags` bits.
@@ -372,6 +387,197 @@ pub struct Atmosphere {
     pub haze: f32,
 }
 
+/// `Emitter::flags`, `Beam::flags` and `Trail::flags` bits.
+pub mod effect_flags {
+    /// `Enabled`.
+    pub const ENABLED: u16 = 1 << 0;
+    /// The emitter is in an Attachment: it emits from a point, not the part's shape.
+    pub const POINT: u16 = 1 << 1;
+    /// `LockedToPart`: its particles move with it.
+    pub const LOCKED: u16 = 1 << 2;
+    /// `ShapeStyle` Surface (else Volume).
+    pub const SURFACE: u16 = 1 << 3;
+    /// `FaceCamera` (beams and trails).
+    pub const FACE_CAMERA: u16 = 1 << 4;
+    /// `TextureMode` Wrap (else Stretch; Tile is sent as Wrap).
+    pub const WRAP: u16 = 1 << 5;
+}
+
+/// What an emitter's particles look like until its image can be drawn: the
+/// view draws a shape of its own for each (no Roblox image is shipped).
+pub mod sprite {
+    /// A soft round puff (an image from an asset, not drawn yet).
+    pub const ROUND: u8 = 0;
+    /// Roblox's default particle (`rbxasset://textures/particles/sparkles_main.dds`): a four-point star.
+    pub const SPARKLE: u8 = 1;
+    /// A flame tongue (Fire, and the built-in fire images).
+    pub const FIRE: u8 = 2;
+    /// A smoke puff (Smoke, and the built-in smoke images).
+    pub const SMOKE: u8 = 3;
+    /// No image at all (`Texture` empty): Roblox draws a plain square.
+    pub const SQUARE: u8 = 4;
+}
+
+/// A `NumberSequence` keypoint.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct NumberKey {
+    pub time: f32,
+    pub value: f32,
+    pub envelope: f32,
+}
+
+/// A `ColorSequence` keypoint (sRGB, 0..255).
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct ColorKey {
+    pub time: f32,
+    pub color: [u8; 3],
+}
+
+/// Keypoints a sequence carries at most (Roblox allows 20).
+pub const MAX_KEYS: usize = 20;
+
+/// Where an effect is: an Attachment's (or the parent part's) CFrame. With
+/// `part` a part of the stream, `offset` is relative to that part, so the
+/// effect moves with the part as drawn; with `part` 0 (no anchor, or a part
+/// the stream doesn't send, an invisible one), `offset` is in the world.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Anchor {
+    pub part: u32,
+    pub offset: Pose,
+    /// The part's size (an emitter in a part emits from its shape).
+    pub size: [f32; 3],
+}
+
+impl Default for Anchor {
+    fn default() -> Self {
+        Anchor { part: 0, offset: Pose::IDENTITY, size: [0.0; 3] }
+    }
+}
+
+/// A `ParticleEmitter`'s properties (Roblox's names and units: studs,
+/// seconds, degrees).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Emitter {
+    pub id: u32,
+    pub anchor: Anchor,
+    /// `effect_flags` bits.
+    pub flags: u16,
+    pub rate: f32,
+    pub lifetime: [f32; 2],
+    pub speed: [f32; 2],
+    pub spread: [f32; 2],
+    pub rotation: [f32; 2],
+    pub rot_speed: [f32; 2],
+    pub acceleration: [f32; 3],
+    pub drag: f32,
+    pub light_emission: f32,
+    pub light_influence: f32,
+    pub brightness: f32,
+    pub time_scale: f32,
+    pub z_offset: f32,
+    pub shape_partial: f32,
+    /// `Enum.NormalId`: Right 0, Top 1, Back 2, Left 3, Bottom 4, Front 5.
+    pub direction: u8,
+    /// `Enum.ParticleEmitterShape`: Box 0, Sphere 1, Cylinder 2, Disc 3.
+    pub shape: u8,
+    /// `Enum.ParticleEmitterShapeInOut`: Outward 0, Inward 1, InAndOut 2.
+    pub shape_in_out: u8,
+    /// `Enum.ParticleOrientation`: FacingCamera 0, FacingCameraWorldUp 1,
+    /// VelocityParallel 2, VelocityPerpendicular 3.
+    pub orientation: u8,
+    /// `sprite` value: what to draw until the texture can be.
+    pub sprite: u8,
+    /// `Texture` asset id (0 = none or a built-in one).
+    pub texture: u64,
+    pub size: Vec<NumberKey>,
+    pub transparency: Vec<NumberKey>,
+    pub color: Vec<ColorKey>,
+}
+
+/// Which legacy effect a `Legacy` record is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum LegacyKind {
+    Fire = 0,
+    Smoke = 1,
+    Sparkles = 2,
+}
+
+impl LegacyKind {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        Some(match v {
+            0 => Self::Fire,
+            1 => Self::Smoke,
+            2 => Self::Sparkles,
+            _ => return None,
+        })
+    }
+}
+
+/// A `Fire`, `Smoke` or `Sparkles`: their own few properties (the view
+/// turns them into particles the way Roblox draws them).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Legacy {
+    pub id: u32,
+    pub kind: LegacyKind,
+    pub anchor: Anchor,
+    pub enabled: bool,
+    /// Fire `Color`, Smoke `Color`, Sparkles `SparkleColor`.
+    pub color: [u8; 3],
+    /// Fire `SecondaryColor`.
+    pub secondary: [u8; 3],
+    /// Fire and Smoke `Size`.
+    pub size: f32,
+    /// Fire `Heat`, Smoke `RiseVelocity`.
+    pub heat: f32,
+    /// Smoke `Opacity`.
+    pub opacity: f32,
+    pub time_scale: f32,
+}
+
+/// A `Beam` between two attachments.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Beam {
+    pub id: u32,
+    pub a0: Anchor,
+    pub a1: Anchor,
+    /// `effect_flags` bits (ENABLED, FACE_CAMERA, WRAP).
+    pub flags: u16,
+    pub width: [f32; 2],
+    pub curve: [f32; 2],
+    pub segments: u16,
+    pub light_emission: f32,
+    pub light_influence: f32,
+    pub brightness: f32,
+    pub texture_speed: f32,
+    pub texture_length: f32,
+    pub z_offset: f32,
+    pub texture: u64,
+    pub color: Vec<ColorKey>,
+    pub transparency: Vec<NumberKey>,
+}
+
+/// A `Trail` drawn behind two attachments as they move.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Trail {
+    pub id: u32,
+    pub a0: Anchor,
+    pub a1: Anchor,
+    /// `effect_flags` bits (ENABLED, FACE_CAMERA, WRAP).
+    pub flags: u16,
+    pub lifetime: f32,
+    pub min_length: f32,
+    pub max_length: f32,
+    pub light_emission: f32,
+    pub light_influence: f32,
+    pub brightness: f32,
+    pub texture_length: f32,
+    pub texture: u64,
+    pub color: Vec<ColorKey>,
+    pub transparency: Vec<NumberKey>,
+    pub width_scale: Vec<NumberKey>,
+}
+
 /// One change in the scene.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Record {
@@ -436,6 +642,19 @@ pub enum Record {
     Light { id: u32, light: Light },
     /// A light went off or out of view.
     LightDel { id: u32 },
+    /// A ParticleEmitter is in view or changed (caps `effects`).
+    Emitter(Emitter),
+    /// A Fire, Smoke or Sparkles is in view or changed (caps `effects`).
+    Legacy(Legacy),
+    /// A Beam is in view or changed (caps `effects`).
+    Beam(Beam),
+    /// A Trail is in view or changed (caps `effects`).
+    Trail(Trail),
+    /// An effect left the view (its part did, it was destroyed, or it's over the budget).
+    EffectDel { id: u32 },
+    /// The world poses of an effect's anchors that have no part of the stream
+    /// (`Anchor::part` 0): the anchor moved. `a1` is unused by emitters.
+    EffectPose { id: u32, a0: Pose, a1: Pose },
     /// A record this version doesn't know (kept so a frame can be passed on).
     Unknown { tag: u8, payload: Vec<u8> },
 }
@@ -533,6 +752,33 @@ fn put_look(out: &mut Vec<u8>, look: &Look) {
     put_u16(out, look.material);
 }
 
+fn put_numbers(out: &mut Vec<u8>, keys: &[NumberKey]) {
+    let keys = &keys[..keys.len().min(MAX_KEYS)];
+    out.push(keys.len() as u8);
+    for k in keys {
+        put_f32(out, k.time);
+        put_f32(out, k.value);
+        put_f32(out, k.envelope);
+    }
+}
+fn put_colors(out: &mut Vec<u8>, keys: &[ColorKey]) {
+    let keys = &keys[..keys.len().min(MAX_KEYS)];
+    out.push(keys.len() as u8);
+    for k in keys {
+        put_f32(out, k.time);
+        out.extend_from_slice(&k.color);
+    }
+}
+fn put_range(out: &mut Vec<u8>, r: [f32; 2]) {
+    put_f32(out, r[0]);
+    put_f32(out, r[1]);
+}
+fn put_anchor(out: &mut Vec<u8>, a: &Anchor) {
+    put_u32(out, a.part);
+    put_pose(out, &a.offset);
+    put_vec3(out, a.size);
+}
+
 fn tag_of(record: &Record) -> u8 {
     match record {
         Record::PartNew { .. } => tag::PART_NEW,
@@ -554,6 +800,12 @@ fn tag_of(record: &Record) -> u8 {
         Record::TerrainDel { .. } => tag::TERRAIN_DEL,
         Record::Light { .. } => tag::LIGHT,
         Record::LightDel { .. } => tag::LIGHT_DEL,
+        Record::Emitter(_) => tag::EMITTER,
+        Record::Legacy(_) => tag::LEGACY,
+        Record::Beam(_) => tag::BEAM,
+        Record::Trail(_) => tag::TRAIL,
+        Record::EffectDel { .. } => tag::EFFECT_DEL,
+        Record::EffectPose { .. } => tag::EFFECT_POSE,
         Record::Unknown { tag, .. } => *tag,
     }
 }
@@ -690,8 +942,78 @@ fn payload(record: &Record, out: &mut Vec<u8>) {
                 out.extend_from_slice(&k.to_le_bytes());
             }
         }
+        Record::Emitter(e) => {
+            put_u32(out, e.id);
+            put_anchor(out, &e.anchor);
+            put_u16(out, e.flags);
+            put_f32(out, e.rate);
+            for r in [e.lifetime, e.speed, e.spread, e.rotation, e.rot_speed] {
+                put_range(out, r);
+            }
+            put_vec3(out, e.acceleration);
+            for v in [e.drag, e.light_emission, e.light_influence, e.brightness, e.time_scale, e.z_offset, e.shape_partial] {
+                put_f32(out, v);
+            }
+            out.extend_from_slice(&[e.direction, e.shape, e.shape_in_out, e.orientation, e.sprite]);
+            put_u64(out, e.texture);
+            put_numbers(out, &e.size);
+            put_numbers(out, &e.transparency);
+            put_colors(out, &e.color);
+        }
+        Record::Legacy(l) => {
+            put_u32(out, l.id);
+            out.push(l.kind as u8);
+            put_anchor(out, &l.anchor);
+            out.push(u8::from(l.enabled));
+            out.extend_from_slice(&l.color);
+            out.extend_from_slice(&l.secondary);
+            for v in [l.size, l.heat, l.opacity, l.time_scale] {
+                put_f32(out, v);
+            }
+        }
+        Record::Beam(b) => {
+            put_u32(out, b.id);
+            put_anchor(out, &b.a0);
+            put_anchor(out, &b.a1);
+            put_u16(out, b.flags);
+            put_range(out, b.width);
+            put_range(out, b.curve);
+            put_u16(out, b.segments);
+            for v in [b.light_emission, b.light_influence, b.brightness, b.texture_speed, b.texture_length, b.z_offset] {
+                put_f32(out, v);
+            }
+            put_u64(out, b.texture);
+            put_colors(out, &b.color);
+            put_numbers(out, &b.transparency);
+        }
+        Record::Trail(t) => {
+            put_u32(out, t.id);
+            put_anchor(out, &t.a0);
+            put_anchor(out, &t.a1);
+            put_u16(out, t.flags);
+            for v in [t.lifetime, t.min_length, t.max_length, t.light_emission, t.light_influence, t.brightness, t.texture_length] {
+                put_f32(out, v);
+            }
+            put_u64(out, t.texture);
+            put_colors(out, &t.color);
+            put_numbers(out, &t.transparency);
+            put_numbers(out, &t.width_scale);
+        }
+        Record::EffectDel { id } => put_u32(out, *id),
+        Record::EffectPose { id, a0, a1 } => {
+            put_u32(out, *id);
+            put_pose(out, a0);
+            put_pose(out, a1);
+        }
         Record::Unknown { payload, .. } => out.extend_from_slice(&payload[..payload.len().min(u16::MAX as usize)]),
     }
+}
+
+/// A record's payload bytes (what `Writer::push` writes after the tag and length):
+/// a cheap way for a writer to tell whether a record changed.
+pub fn payload_bytes(record: &Record, out: &mut Vec<u8>) {
+    out.clear();
+    payload(record, out);
 }
 
 /// The bytes one record takes in a frame (tag, length and payload).
@@ -839,6 +1161,26 @@ impl<'a> Reader<'a> {
             material: self.u16()?,
         })
     }
+    fn range(&mut self) -> Result<[f32; 2], Error> {
+        Ok([self.f32()?, self.f32()?])
+    }
+    fn numbers(&mut self) -> Result<Vec<NumberKey>, Error> {
+        let n = self.u8()? as usize;
+        if n > MAX_KEYS {
+            return Err(Error::TooLarge);
+        }
+        (0..n).map(|_| Ok(NumberKey { time: self.f32()?, value: self.f32()?, envelope: self.f32()? })).collect()
+    }
+    fn colors(&mut self) -> Result<Vec<ColorKey>, Error> {
+        let n = self.u8()? as usize;
+        if n > MAX_KEYS {
+            return Err(Error::TooLarge);
+        }
+        (0..n).map(|_| Ok(ColorKey { time: self.f32()?, color: self.rgb()? })).collect()
+    }
+    fn anchor(&mut self) -> Result<Anchor, Error> {
+        Ok(Anchor { part: self.u32()?, offset: self.pose()?, size: self.vec3()? })
+    }
     pub(crate) fn done(&self) -> bool {
         self.at == self.bytes.len()
     }
@@ -968,6 +1310,83 @@ fn record(tag: u8, payload: &[u8]) -> Result<Record, Error> {
                 },
             },
             tag::LIGHT_DEL => Record::LightDel { id: r.u32()? },
+            tag::EMITTER => Record::Emitter(Emitter {
+                id: r.u32()?,
+                anchor: r.anchor()?,
+                flags: r.u16()?,
+                rate: r.f32()?,
+                lifetime: r.range()?,
+                speed: r.range()?,
+                spread: r.range()?,
+                rotation: r.range()?,
+                rot_speed: r.range()?,
+                acceleration: r.vec3()?,
+                drag: r.f32()?,
+                light_emission: r.f32()?,
+                light_influence: r.f32()?,
+                brightness: r.f32()?,
+                time_scale: r.f32()?,
+                z_offset: r.f32()?,
+                shape_partial: r.f32()?,
+                direction: r.u8()?,
+                shape: r.u8()?,
+                shape_in_out: r.u8()?,
+                orientation: r.u8()?,
+                sprite: r.u8()?,
+                texture: r.u64()?,
+                size: r.numbers()?,
+                transparency: r.numbers()?,
+                color: r.colors()?,
+            }),
+            tag::LEGACY => Record::Legacy(Legacy {
+                id: r.u32()?,
+                kind: LegacyKind::from_u8(r.u8()?).ok_or(Error::BadRecord(tag))?,
+                anchor: r.anchor()?,
+                enabled: r.u8()? != 0,
+                color: r.rgb()?,
+                secondary: r.rgb()?,
+                size: r.f32()?,
+                heat: r.f32()?,
+                opacity: r.f32()?,
+                time_scale: r.f32()?,
+            }),
+            tag::BEAM => Record::Beam(Beam {
+                id: r.u32()?,
+                a0: r.anchor()?,
+                a1: r.anchor()?,
+                flags: r.u16()?,
+                width: r.range()?,
+                curve: r.range()?,
+                segments: r.u16()?,
+                light_emission: r.f32()?,
+                light_influence: r.f32()?,
+                brightness: r.f32()?,
+                texture_speed: r.f32()?,
+                texture_length: r.f32()?,
+                z_offset: r.f32()?,
+                texture: r.u64()?,
+                color: r.colors()?,
+                transparency: r.numbers()?,
+            }),
+            tag::TRAIL => Record::Trail(Trail {
+                id: r.u32()?,
+                a0: r.anchor()?,
+                a1: r.anchor()?,
+                flags: r.u16()?,
+                lifetime: r.f32()?,
+                min_length: r.f32()?,
+                max_length: r.f32()?,
+                light_emission: r.f32()?,
+                light_influence: r.f32()?,
+                brightness: r.f32()?,
+                texture_length: r.f32()?,
+                texture: r.u64()?,
+                color: r.colors()?,
+                transparency: r.numbers()?,
+                width_scale: r.numbers()?,
+            }),
+            tag::EFFECT_DEL => Record::EffectDel { id: r.u32()? },
+            tag::EFFECT_POSE => Record::EffectPose { id: r.u32()?, a0: r.pose()?, a1: r.pose()? },
             other => return Ok(Record::Unknown { tag: other, payload: payload.to_vec() }),
         })
     })()
@@ -1405,6 +1824,45 @@ mod state {
         pub terrain: terrain::TerrainState,
         /// The lights that are on, by their stream id.
         pub lights: HashMap<u32, Light>,
+        /// Particle emitters, legacy effects, beams and trails (caps `effects`), by id.
+        pub effects: HashMap<u32, Effect>,
+    }
+
+    /// An effect as the viewer holds it.
+    #[derive(Clone, Debug, PartialEq)]
+    pub enum Effect {
+        Emitter(Emitter),
+        Legacy(Legacy),
+        Beam(Beam),
+        Trail(Trail),
+    }
+
+    impl Effect {
+        pub fn id(&self) -> u32 {
+            match self {
+                Effect::Emitter(e) => e.id,
+                Effect::Legacy(l) => l.id,
+                Effect::Beam(b) => b.id,
+                Effect::Trail(t) => t.id,
+            }
+        }
+        /// Its anchors: one for an emitter, two for a beam or a trail.
+        pub fn anchors(&self) -> [Option<&Anchor>; 2] {
+            match self {
+                Effect::Emitter(e) => [Some(&e.anchor), None],
+                Effect::Legacy(l) => [Some(&l.anchor), None],
+                Effect::Beam(b) => [Some(&b.a0), Some(&b.a1)],
+                Effect::Trail(t) => [Some(&t.a0), Some(&t.a1)],
+            }
+        }
+        fn anchors_mut(&mut self) -> [Option<&mut Anchor>; 2] {
+            match self {
+                Effect::Emitter(e) => [Some(&mut e.anchor), None],
+                Effect::Legacy(l) => [Some(&mut l.anchor), None],
+                Effect::Beam(b) => [Some(&mut b.a0), Some(&mut b.a1)],
+                Effect::Trail(t) => [Some(&mut t.a0), Some(&mut t.a1)],
+            }
+        }
     }
 
     /// The local character's movement parameters (a `CharState` record).
@@ -1551,9 +2009,38 @@ mod state {
                             done.changed += 1;
                         }
                     }
+                    Record::Emitter(_) | Record::Legacy(_) | Record::Beam(_) | Record::Trail(_) => {
+                        let effect = match record {
+                            Record::Emitter(e) => Effect::Emitter(e.clone()),
+                            Record::Legacy(l) => Effect::Legacy(*l),
+                            Record::Beam(b) => Effect::Beam(b.clone()),
+                            Record::Trail(t) => Effect::Trail(t.clone()),
+                            _ => unreachable!(),
+                        };
+                        if self.effects.insert(effect.id(), effect).is_none() {
+                            done.added += 1;
+                        } else {
+                            done.changed += 1;
+                        }
+                    }
                     Record::LightDel { id } => {
                         if self.lights.remove(id).is_some() {
                             done.removed += 1;
+                        }
+                    }
+                    Record::EffectDel { id } => {
+                        if self.effects.remove(id).is_some() {
+                            done.removed += 1;
+                        }
+                    }
+                    Record::EffectPose { id, a0, a1 } => {
+                        if let Some(e) = self.effects.get_mut(id) {
+                            for (anchor, pose) in e.anchors_mut().into_iter().zip([a0, a1]) {
+                                if let Some(anchor) = anchor.filter(|a| a.part == 0) {
+                                    anchor.offset = *pose;
+                                }
+                            }
+                            done.moved += 1;
                         }
                     }
                     Record::Unknown { .. } => {}
@@ -1815,11 +2302,137 @@ mod tests {
         assert_eq!(back.flags & FLAG_HOT, FLAG_HOT);
         assert!(!back.more() && !back.reset());
         // The new tags are reserved apart from every older one.
-        let all = [tag::PART_NEW, tag::PART_POSE, tag::PART_LOOK, tag::PART_MESH, tag::PART_DEL, tag::CHARACTER, tag::CHARACTER_DEL, tag::CHAR_STATE, tag::CHAR_RIG, tag::CHAR_JOINTS, tag::LIGHTING, tag::SKY, tag::ATMOSPHERE, tag::CAMERA, tag::FOCUS, tag::CLOCK, tag::LIGHT, tag::LIGHT_DEL];
+        let all = [tag::PART_NEW, tag::PART_POSE, tag::PART_LOOK, tag::PART_MESH, tag::PART_DEL, tag::CHARACTER, tag::CHARACTER_DEL, tag::CHAR_STATE, tag::CHAR_RIG, tag::CHAR_JOINTS, tag::LIGHTING, tag::SKY, tag::ATMOSPHERE, tag::CAMERA, tag::FOCUS, tag::CLOCK, tag::LIGHT, tag::LIGHT_DEL, tag::TERRAIN, tag::TERRAIN_BLOCK, tag::TERRAIN_DEL, tag::EMITTER, tag::LEGACY, tag::BEAM, tag::TRAIL, tag::EFFECT_DEL, tag::EFFECT_POSE];
         let mut sorted = all.to_vec();
         sorted.sort_unstable();
         sorted.dedup();
         assert_eq!(sorted.len(), all.len());
+    }
+
+    fn anchor(part: u32, x: f32) -> Anchor {
+        Anchor { part, offset: Pose { position: [x, 1.5, -2.0], rotation: [0.0, 0.0, 0.0, 1.0] }, size: [4.0, 1.0, 2.0] }
+    }
+
+    pub(super) fn effects() -> Vec<Record> {
+        let n = |time: f32, value: f32, envelope: f32| NumberKey { time, value, envelope };
+        let c = |time: f32, color: [u8; 3]| ColorKey { time, color };
+        vec![
+            Record::Emitter(Emitter {
+                id: 1,
+                anchor: anchor(5, 0.0),
+                flags: effect_flags::ENABLED | effect_flags::LOCKED,
+                rate: 20.0,
+                lifetime: [5.0, 10.0],
+                speed: [5.0, 5.0],
+                spread: [15.0, 0.0],
+                rotation: [0.0, 90.0],
+                rot_speed: [-30.0, 30.0],
+                acceleration: [0.0, -2.0, 0.0],
+                drag: 0.5,
+                light_emission: 1.0,
+                light_influence: 0.0,
+                brightness: 2.0,
+                time_scale: 1.0,
+                z_offset: 0.25,
+                shape_partial: 1.0,
+                direction: 1,
+                shape: 0,
+                shape_in_out: 0,
+                orientation: 2,
+                sprite: sprite::SPARKLE,
+                texture: 123_456,
+                size: vec![n(0.0, 1.0, 0.0), n(1.0, 0.0, 0.5)],
+                transparency: vec![n(0.0, 0.0, 0.0), n(0.5, 0.2, 0.1), n(1.0, 1.0, 0.0)],
+                color: vec![c(0.0, [255, 128, 0]), c(1.0, [10, 20, 30])],
+            }),
+            Record::Legacy(Legacy { id: 2, kind: LegacyKind::Fire, anchor: anchor(0, 9.0), enabled: true, color: [236, 139, 70], secondary: [139, 80, 55], size: 5.0, heat: 9.0, opacity: 0.0, time_scale: 1.0 }),
+            Record::Beam(Beam {
+                id: 3,
+                a0: anchor(5, 1.0),
+                a1: anchor(6, -1.0),
+                flags: effect_flags::ENABLED | effect_flags::FACE_CAMERA,
+                width: [1.0, 0.5],
+                curve: [2.0, -2.0],
+                segments: 10,
+                light_emission: 0.0,
+                light_influence: 1.0,
+                brightness: 1.0,
+                texture_speed: 1.0,
+                texture_length: 1.0,
+                z_offset: 0.0,
+                texture: 0,
+                color: vec![c(0.0, [255, 255, 255])],
+                transparency: vec![n(0.0, 0.5, 0.0), n(1.0, 0.5, 0.0)],
+            }),
+            Record::Trail(Trail {
+                id: 4,
+                a0: anchor(5, 0.0),
+                a1: anchor(5, 2.0),
+                flags: effect_flags::ENABLED | effect_flags::WRAP,
+                lifetime: 2.0,
+                min_length: 0.1,
+                max_length: 0.0,
+                light_emission: 0.5,
+                light_influence: 1.0,
+                brightness: 1.0,
+                texture_length: 1.0,
+                texture: 77,
+                color: vec![c(0.0, [0, 255, 0]), c(1.0, [0, 0, 255])],
+                transparency: vec![],
+                width_scale: vec![n(0.0, 1.0, 0.0), n(1.0, 0.0, 0.0)],
+            }),
+            Record::EffectPose { id: 2, a0: Pose { position: [10.0, 0.0, 0.0], rotation: [0.0, 0.0, 0.0, 1.0] }, a1: Pose::IDENTITY },
+            Record::EffectDel { id: 3 },
+        ]
+    }
+
+    #[test]
+    fn effects_survive_a_round_trip_and_the_scene_keeps_them() {
+        let frame = Frame { flags: FLAG_RESET, generation: 1, cursor: 1, records: effects() };
+        let back = decode(&encode(&frame)).unwrap();
+        assert_eq!(back.records, frame.records);
+        let mut scene = Scene::new();
+        let done = scene.apply(&back);
+        assert_eq!((done.added, done.removed, done.moved), (4, 1, 1));
+        let mut ids: Vec<u32> = scene.effects.keys().copied().collect();
+        ids.sort_unstable();
+        assert_eq!(ids, vec![1, 2, 4], "the beam left");
+        // A part-less anchor moves to the pose sent; one on a part keeps its offset.
+        let Effect::Legacy(fire) = &scene.effects[&2] else { panic!() };
+        assert_eq!(fire.anchor.offset.position, [10.0, 0.0, 0.0]);
+        scene.apply(&Frame { flags: 0, generation: 1, cursor: 2, records: vec![Record::EffectPose { id: 1, a0: Pose::IDENTITY, a1: Pose::IDENTITY }] });
+        let Effect::Emitter(e) = &scene.effects[&1] else { panic!() };
+        assert_eq!(e.anchor.offset.position, [0.0, 1.5, -2.0]);
+        assert_eq!(scene.effects[&4].anchors()[1].unwrap().offset.position[0], 2.0);
+        // A reset forgets them.
+        scene.apply(&Frame { flags: FLAG_RESET, generation: 1, cursor: 3, records: vec![] });
+        assert!(scene.effects.is_empty());
+    }
+
+    #[test]
+    fn sequences_are_capped_at_twenty_keys_and_damage_is_refused() {
+        let mut records = effects();
+        let Record::Emitter(e) = &mut records[0] else { panic!() };
+        e.size = (0..30).map(|i| NumberKey { time: i as f32 / 29.0, value: 1.0, envelope: 0.0 }).collect();
+        let back = decode(&encode(&Frame { records: records.clone(), ..Frame::default() })).unwrap();
+        let Record::Emitter(b) = &back.records[0] else { panic!() };
+        assert_eq!(b.size.len(), MAX_KEYS);
+        // A record cut short, and one whose key count is past the cap.
+        for cut in [1usize, 9] {
+            let mut payload = Vec::new();
+            super::payload(&records[3], &mut payload);
+            payload.truncate(payload.len() - cut);
+            let mut w = Writer::new(0, 0, 0, usize::MAX);
+            assert!(w.push(&Record::Unknown { tag: tag::TRAIL, payload }));
+            assert_eq!(decode(&w.finish()), Err(Error::BadRecord(tag::TRAIL)));
+        }
+        let mut payload = Vec::new();
+        super::payload(&Record::Beam(Beam { color: vec![], transparency: vec![], ..match &records[2] { Record::Beam(b) => b.clone(), _ => unreachable!() } }), &mut payload);
+        let at = payload.len() - 2;
+        payload[at] = 21;
+        let mut w = Writer::new(0, 0, 0, usize::MAX);
+        assert!(w.push(&Record::Unknown { tag: tag::BEAM, payload }));
+        assert_eq!(decode(&w.finish()), Err(Error::BadRecord(tag::BEAM)));
     }
 
     #[test]

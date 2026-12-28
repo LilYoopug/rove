@@ -25,6 +25,7 @@ pub mod camera;
 pub mod cull;
 pub mod draw;
 pub mod fasthash;
+pub mod effects;
 pub mod gpu;
 pub mod interp;
 pub mod lighting;
@@ -266,6 +267,8 @@ pub struct Stats {
     pub terrain_blocks: u32,
     pub terrain_regions: u32,
     pub terrain_waiting: u32,
+    /// Effects drawn: emitters running, particles, beams, trails.
+    pub effects: effects::EffectStats,
 }
 
 const SELECTION_RGBA: [u8; 4] = [25, 153, 255, 255];
@@ -335,6 +338,8 @@ pub struct SceneView {
     external_anchor: Option<Vec3>,
     /// Smooth terrain's meshes (`terrain.rs`).
     pub terrain: terrain::TerrainView,
+    /// Particle emitters, beams and trails, simulated here.
+    pub effects: effects::Effects,
 }
 
 impl Default for SceneView {
@@ -375,6 +380,7 @@ impl Default for SceneView {
             material_cap: materials::detail::FULL,
             external_anchor: None,
             terrain: terrain::TerrainView::new(),
+            effects: effects::Effects::new(),
         }
     }
 }
@@ -912,7 +918,7 @@ impl SceneView {
         let cull = cull::Cull::new(view_proj, eye, self.camera.fov_y, self.viewport.1, quality.lod_pixels(), quality.low_poly_pixels(), shadows_on.then_some((light, texel)));
         let glow_pass = quality.bloom();
         let material_detail = materials::quality_level(quality).min(self.material_cap);
-        let SceneView { scene, interp, mesh_info, failed, lods, arrived, list, picks, buckets, blend, shadow_buckets, glow_buckets, keys, selected_part, drawn, terrain, placed, halos, .. } = self;
+        let SceneView { scene, interp, mesh_info, failed, lods, arrived, list, picks, buckets, blend, shadow_buckets, glow_buckets, keys, selected_part, drawn, terrain, placed, halos, effects, .. } = self;
         list.clear();
         picks.clear();
         blend.clear();
@@ -1137,6 +1143,11 @@ impl SceneView {
         buckets.retain(|_, v| !v.is_empty());
         shadow_buckets.retain(|_, v| !v.is_empty());
         glow_buckets.retain(|_, v| !v.is_empty());
+        // Effects: simulated to the view's clock around the parts as drawn.
+        let pose_of = |id: u32| drawn.get(&id).copied().or_else(|| interp.pose(id, t)).or_else(|| scene.parts.get(&id).map(|p| p.pose));
+        effects.frame(scene, &pose_of, clock, eye, quality);
+        std::mem::swap(&mut list.particles, &mut effects.particles);
+        std::mem::swap(&mut list.ribbons, &mut effects.ribbons);
 
         // Neon halos, the nearest first, after every other instance.
         if !halos.is_empty() {
@@ -1701,6 +1712,7 @@ impl Viewer {
             terrain_blocks: self.view.terrain.stats.blocks,
             terrain_regions: self.view.terrain.stats.regions,
             terrain_waiting: self.view.terrain.stats.waiting,
+            effects: self.view.effects.stats,
         }
     }
 }
