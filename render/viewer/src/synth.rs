@@ -924,8 +924,10 @@ pub fn crowd(n: usize, outfits: usize, dressed: bool) -> Recording {
 }
 
 /// The fixtures the demo ships: (file name, recording).
+/// The outfit scene is not among them: its clothing templates are megabytes of
+/// RGBA as JSON lines; the module makes it itself (`synthetic("outfit")`).
 pub fn fixtures() -> Vec<(&'static str, Recording)> {
-    vec![("showcase.jsonl", showcase()), ("sunset.jsonl", sunset()), ("outfit.jsonl", outfit())]
+    vec![("showcase.jsonl", showcase()), ("sunset.jsonl", sunset())]
 }
 
 #[cfg(test)]
