@@ -99,8 +99,77 @@ fn id(rng: &mut Rng) -> u32 {
     }
 }
 
+fn udim2(rng: &mut Rng) -> format::UDim2 {
+    format::UDim2::new(rng.float(), rng.float(), rng.float(), rng.float())
+}
+
+fn rgba(rng: &mut Rng) -> [u8; 4] {
+    [rng.byte(), rng.byte(), rng.byte(), rng.byte()]
+}
+
+fn gui_of(rng: &mut Rng) -> format::Gui {
+    let n = rng.below(80) as usize;
+    let elements = (0..n)
+        .map(|i| format::GuiElement {
+            parent: if rng.chance(4) { format::gui::ROOT } else { rng.below(i as u64 + 2) as u8 },
+            kind: rng.byte(),
+            flags: rng.next() as u16,
+            z_index: rng.next() as i16,
+            position: udim2(rng),
+            size: udim2(rng),
+            anchor: [rng.float(), rng.float()],
+            background: rgba(rng),
+            border: rgba(rng),
+            border_size: rng.byte(),
+            corner: [rng.float(), rng.float()],
+            text_color: rgba(rng),
+            stroke: rgba(rng),
+            stroke_size: rng.byte(),
+            text_size: rng.byte(),
+            max_text_size: rng.byte(),
+            align: rng.byte(),
+            layout: rng.byte(),
+            layout_align: rng.byte(),
+            layout_padding: [rng.float(), rng.float()],
+            layout_index: rng.byte(),
+            image: rng.next(),
+            image_color: rgba(rng),
+            text: if rng.chance(3) { rng.text() } else { String::new() },
+        })
+        .collect();
+    format::Gui {
+        id: id(rng),
+        kind: if rng.chance(2) { format::GuiKind::Billboard } else { format::GuiKind::Surface },
+        flags: rng.byte(),
+        part: id(rng),
+        offset: rng.vec3(),
+        size: udim2(rng),
+        studs_offset: rng.vec3(),
+        studs_offset_world: rng.vec3(),
+        extents_offset: rng.vec3(),
+        extents_offset_world: rng.vec3(),
+        size_offset: [rng.float(), rng.float()],
+        max_distance: rng.float(),
+        light_influence: rng.float(),
+        brightness: rng.float(),
+        face: rng.byte(),
+        canvas_size: [rng.float(), rng.float()],
+        pixels_per_stud: rng.float(),
+        sizing_mode: rng.byte(),
+        z_offset: rng.float(),
+        elements,
+    }
+}
+
 fn record(rng: &mut Rng) -> Record {
-    match rng.below(19) {
+    match rng.below(20) {
+        19 => {
+            if rng.chance(3) {
+                Record::GuiDel { id: id(rng) }
+            } else {
+                Record::Gui(Box::new(gui_of(rng)))
+            }
+        }
         0 | 1 => Record::PartNew { id: id(rng), look: look(rng), pose: pose(rng), group: id(rng), name: rng.text(), instance: rng.text() },
         2 | 3 => Record::PartPose { id: id(rng), pose: pose(rng) },
         4 => Record::PartLook { id: id(rng), look: look(rng) },
@@ -226,7 +295,7 @@ fn record(rng: &mut Rng) -> Record {
             // A record kind from a later version (any tag the reader doesn't know).
             let tag = loop {
                 let t = rng.byte();
-                if !matches!(t, 0x01..=0x05 | 0x10..=0x12 | 0x20..=0x22 | 0x30 | 0x31 | 0x40 | 0x50..=0x52 | 0x60 | 0x61 | 0x70..=0x75) {
+                if !matches!(t, 0x01..=0x05 | 0x10..=0x12 | 0x20..=0x22 | 0x30 | 0x31 | 0x40 | 0x50..=0x52 | 0x60 | 0x61 | 0x70..=0x75 | 0x80 | 0x81) {
                     break t;
                 }
             };
@@ -404,6 +473,7 @@ fn check_bounded(bytes: &[u8], frame: &Frame) {
             Record::PartNew { name, instance, .. } => name.len() + instance.len(),
             Record::Character { name, display_name, .. } => name.len() + display_name.len(),
             Record::Unknown { payload, .. } => payload.len(),
+            Record::Gui(g) => g.elements.iter().map(|e| e.text.len()).sum(),
             _ => 0,
         })
         .sum();

@@ -106,6 +106,8 @@ pub struct DrawList {
     pub low_poly: u32,
     /// Neon halo sprites (below High): instances whose `scale` is the part's half size.
     pub halos: Batch,
+    /// In-world GUIs (BillboardGui, SurfaceGui), drawn over the parts.
+    pub gui: crate::gui::GuiList,
 }
 
 impl DrawList {
@@ -119,6 +121,7 @@ impl DrawList {
         self.particles.clear();
         self.ribbons.clear();
         self.glowing = false;
+        self.gui.clear();
         self.halos = Batch::default();
         self.culled = 0;
         self.lod_dropped = 0;
@@ -286,6 +289,101 @@ pub struct Renderer {
     pub mesh_bytes: u64,
     glow: GlowPipes,
     glow_targets: Option<GlowTargets>,
+    gui: GuiPipes,
+}
+
+/// In-world GUIs: the text atlas and the two pipelines (depth-tested, AlwaysOnTop).
+struct GuiPipes {
+    module: wgpu::ShaderModule,
+    layout: wgpu::BindGroupLayout,
+    group: wgpu::BindGroup,
+    world: wgpu::RenderPipeline,
+    top: wgpu::RenderPipeline,
+    instances: GrowBuffer,
+    /// The atlas texture until its texels are written (the first frame with GUIs).
+    atlas: Option<wgpu::Texture>,
+}
+
+const GUI_ATTRIBUTES: [wgpu::VertexAttribute; 8] = wgpu::vertex_attr_array![
+    0 => Float32x3, 1 => Float32x3, 2 => Float32x3, 3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Unorm8x4, 7 => Float32x4
+];
+
+fn gui_pipelines(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, module: &wgpu::ShaderModule, format: wgpu::TextureFormat, samples: u32) -> (wgpu::RenderPipeline, wgpu::RenderPipeline) {
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("rove gui"), bind_group_layouts: &[Some(layout)], immediate_size: 0 });
+    let buffers = [Some(wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<crate::gui::GuiQuad>() as u64, step_mode: wgpu::VertexStepMode::Instance, attributes: &GUI_ATTRIBUTES })];
+    let pipe = |label: &str, compare: wgpu::CompareFunction| {
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(label),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState { module, entry_point: Some("vs_gui"), compilation_options: Default::default(), buffers: &buffers },
+            primitive: primitive(wgpu::PrimitiveTopology::TriangleList, None),
+            depth_stencil: depth_state(DEPTH_FORMAT, false, compare, wgpu::DepthBiasState::default()),
+            multisample: multisample(samples),
+            fragment: Some(wgpu::FragmentState {
+                module,
+                entry_point: Some("fs_gui"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState { format, blend: Some(wgpu::BlendState::ALPHA_BLENDING), write_mask: wgpu::ColorWrites::ALL })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        })
+    };
+    (pipe("rove gui", wgpu::CompareFunction::GreaterEqual), pipe("rove gui (on top)", wgpu::CompareFunction::Always))
+}
+
+fn gui_pipes(device: &wgpu::Device, uniform: &wgpu::Buffer, format: wgpu::TextureFormat, samples: u32) -> GuiPipes {
+    let module = shader(device, "rove gui", include_str!("shaders/gui.wgsl"));
+    let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("rove gui"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: wgpu::BufferSize::new(std::mem::size_of::<Uniforms>() as u64) },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry { binding: 2, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
+        ],
+    });
+    let font = crate::gui::font();
+    let atlas = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("rove gui text"),
+            size: wgpu::Extent3d { width: font.width, height: font.height, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+    let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("rove gui text"),
+        address_mode_u: wgpu::AddressMode::ClampToEdge,
+        address_mode_v: wgpu::AddressMode::ClampToEdge,
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        ..Default::default()
+    });
+    let view = atlas.create_view(&wgpu::TextureViewDescriptor::default());
+    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("rove gui"),
+        layout: &layout,
+        entries: &[
+            wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&view) },
+            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&sampler) },
+        ],
+    });
+    let (world, top) = gui_pipelines(device, &layout, &module, format, samples);
+    GuiPipes { module, layout, group, world, top, instances: GrowBuffer::new(device, "rove gui quads", wgpu::BufferUsages::VERTEX, 16 * 1024), atlas: Some(atlas) }
 }
 
 /// The glow image's format (a quarter of the frame's size).
@@ -501,6 +599,7 @@ impl Renderer {
         let pipes = pipes(device, &main_layout, &scene_module, &sky_module, &line_module, &fx_module, format, samples);
         let encode_srgb = format.remove_srgb_suffix() == format;
         let glow = glow_pipes(device, &main_layout, &scene_module, format, encode_srgb);
+        let gui = gui_pipes(device, &uniform, format, samples);
         Renderer {
             format,
             encode_srgb,
@@ -530,6 +629,7 @@ impl Renderer {
             mesh_bytes: 0,
             glow,
             glow_targets: None,
+            gui,
         }
     }
 
@@ -548,6 +648,7 @@ impl Renderer {
         }
         self.samples = samples;
         self.pipes = pipes(device, &self.main_layout, &self.scene_module, &self.sky_module, &self.line_module, &self.fx_module, self.format, samples);
+        (self.gui.world, self.gui.top) = gui_pipelines(device, &self.gui.layout, &self.gui.module, self.format, samples);
         self.targets = None;
     }
 
@@ -704,6 +805,18 @@ impl Renderer {
         self.lines.write(device, queue, bytemuck::cast_slice(&list.lines));
         self.particles.write(device, queue, bytemuck::cast_slice(&list.particles));
         self.ribbons.write(device, queue, bytemuck::cast_slice(&list.ribbons));
+        self.gui.instances.write(device, queue, bytemuck::cast_slice(&list.gui.quads));
+        if !list.gui.quads.is_empty() {
+            if let Some(atlas) = self.gui.atlas.take() {
+                let font = crate::gui::font();
+                queue.write_texture(
+                    atlas.as_image_copy(),
+                    &font.pixels,
+                    wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(font.width), rows_per_image: Some(font.height) },
+                    wgpu::Extent3d { width: font.width, height: font.height, depth_or_array_layers: 1 },
+                );
+            }
+        }
         let mut stats = DrawStats::default();
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("rove frame") });
 
@@ -791,6 +904,24 @@ impl Renderer {
                 pass.draw(0..6, 0..list.particles.len() as u32);
                 stats.draw_calls += 1;
                 stats.triangles += list.particles.len() as u64 * 2;
+            }
+            // GUIs over the parts: the depth-tested ones, then AlwaysOnTop.
+            // (Ranges by buffer offset: WebGL2 has no first instance.)
+            let quads = list.gui.quads.len() as u64;
+            if quads > 0 {
+                let stride = std::mem::size_of::<crate::gui::GuiQuad>() as u64;
+                let world = (list.gui.world as u64).min(quads);
+                pass.set_bind_group(0, &self.gui.group, &[]);
+                for (pipe, from, to) in [(&self.gui.world, 0, world), (&self.gui.top, world, quads)] {
+                    if to > from {
+                        pass.set_pipeline(pipe);
+                        pass.set_vertex_buffer(0, self.gui.instances.buffer.slice(from * stride..to * stride));
+                        pass.draw(0..6, 0..(to - from) as u32);
+                        stats.draw_calls += 1;
+                        stats.triangles += (to - from) * 2;
+                    }
+                }
+                pass.set_bind_group(0, &self.main_group, &[]);
             }
             if !list.lines.is_empty() {
                 pass.set_pipeline(&self.pipes.lines);
@@ -1049,6 +1180,8 @@ mod tests {
         assert_eq!(std::mem::size_of::<RibbonVertex>(), 32);
         assert_eq!((PARTICLE_ATTRIBUTES[5].offset, PARTICLE_ATTRIBUTES[6].offset), (40, 44));
         assert_eq!((RIBBON_ATTRIBUTES[2].offset, RIBBON_ATTRIBUTES[4].offset), (20, 28));
+        // The GUI quad's attributes follow gui::GuiQuad's fields.
+        assert_eq!(GUI_ATTRIBUTES.map(|a| a.offset), [0, 12, 24, 36, 52, 68, 84, 88]);
     }
 
     #[test]
@@ -1076,7 +1209,8 @@ mod tests {
         // naga (wgpu's shader compiler) checks them the way every backend will, and
         // writes the GLSL ES 3.00 that WebGL2 runs.
         type Shader<'a> = (&'a str, &'a str, &'a [(naga::ShaderStage, &'a str)]);
-        let shaders: [Shader; 4] = [
+        let shaders: [Shader; 5] = [
+            ("gui", include_str!("shaders/gui.wgsl"), &[(Vertex, "vs_gui"), (Fragment, "fs_gui")]),
             ("scene", include_str!("shaders/scene.wgsl"), &[(Vertex, "vs_main"), (Vertex, "vs_shadow"), (Fragment, "fs_main"), (Fragment, "fs_glow"), (Vertex, "vs_halo"), (Fragment, "fs_halo")]),
             ("sky", include_str!("shaders/sky.wgsl"), &[(Vertex, "vs_sky"), (Fragment, "fs_sky")]),
             ("lines", include_str!("shaders/lines.wgsl"), &[(Vertex, "vs_line"), (Fragment, "fs_line")]),

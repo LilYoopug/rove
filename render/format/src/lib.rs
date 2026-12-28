@@ -26,6 +26,7 @@
 //! older generation is gone, and the frame carries `FLAG_RESET`.
 #![forbid(unsafe_code)]
 
+pub use gui::{Gui, GuiElement, GuiKind, UDim2};
 pub use state::{Applied, CharState, Effect, Scene, SceneCharacter, ScenePart};
 
 pub mod terrain;
@@ -68,6 +69,9 @@ pub mod caps {
     /// `Record::Emitter`, `Legacy`, `Beam`, `Trail` and `EffectDel`: the
     /// world's particle emitters, Fire / Smoke / Sparkles, beams and trails.
     pub const EFFECTS: &str = "effects";
+    /// `Record::Gui` / `Record::GuiDel`: BillboardGuis and SurfaceGuis on the
+    /// parts in view.
+    pub const GUIS: &str = "guis";
 }
 
 /// Record tags.
@@ -113,6 +117,9 @@ pub mod tag {
     pub const EFFECT_DEL: u8 = 0x74;
     /// Where the anchors of an effect on a part the stream doesn't send are now.
     pub const EFFECT_POSE: u8 = 0x75;
+    /// A BillboardGui or SurfaceGui on a part in view, with its elements.
+    pub const GUI: u8 = 0x80;
+    pub const GUI_DEL: u8 = 0x81;
 }
 
 /// `Light::flags` bits.
@@ -655,6 +662,11 @@ pub enum Record {
     /// The world poses of an effect's anchors that have no part of the stream
     /// (`Anchor::part` 0): the anchor moved. `a1` is unused by emitters.
     EffectPose { id: u32, a0: Pose, a1: Pose },
+    /// A BillboardGui or SurfaceGui on a part in view (caps `guis`): sent
+    /// whole when it appears or anything in it changes.
+    Gui(Box<gui::Gui>),
+    /// A GUI left the view (or its part did, or it was disabled).
+    GuiDel { id: u32 },
     /// A record this version doesn't know (kept so a frame can be passed on).
     Unknown { tag: u8, payload: Vec<u8> },
 }
@@ -806,6 +818,8 @@ fn tag_of(record: &Record) -> u8 {
         Record::Trail(_) => tag::TRAIL,
         Record::EffectDel { .. } => tag::EFFECT_DEL,
         Record::EffectPose { .. } => tag::EFFECT_POSE,
+        Record::Gui(_) => tag::GUI,
+        Record::GuiDel { .. } => tag::GUI_DEL,
         Record::Unknown { tag, .. } => *tag,
     }
 }
@@ -838,7 +852,7 @@ fn payload(record: &Record, out: &mut Vec<u8>) {
             put_vec3(out, mesh.offset);
             put_vec3(out, mesh.vertex_color);
         }
-        Record::PartDel { id } | Record::CharacterDel { id } | Record::LightDel { id } => put_u32(out, *id),
+        Record::PartDel { id } | Record::CharacterDel { id } | Record::LightDel { id } | Record::GuiDel { id } => put_u32(out, *id),
         Record::Light { id, light } => {
             put_u32(out, *id);
             out.push(light.kind as u8);
@@ -851,6 +865,7 @@ fn payload(record: &Record, out: &mut Vec<u8>) {
             put_f32(out, light.angle);
             out.push(light.face);
         }
+        Record::Gui(g) => gui::put(out, g),
         Record::Character { id, local, root, head, health, max_health, team_color, name, display_name } => {
             put_u32(out, *id);
             out.push(u8::from(*local));
@@ -1136,11 +1151,11 @@ impl<'a> Reader<'a> {
     pub(crate) fn vec3(&mut self) -> Result<[f32; 3], Error> {
         Ok([self.f32()?, self.f32()?, self.f32()?])
     }
-    fn rgb(&mut self) -> Result<[u8; 3], Error> {
+    pub(crate) fn rgb(&mut self) -> Result<[u8; 3], Error> {
         let s = self.take(3)?;
         Ok([s[0], s[1], s[2]])
     }
-    fn str(&mut self) -> Result<String, Error> {
+    pub(crate) fn str(&mut self) -> Result<String, Error> {
         let n = self.u8()? as usize;
         Ok(String::from_utf8_lossy(self.take(n)?).into_owned())
     }
@@ -1387,6 +1402,8 @@ fn record(tag: u8, payload: &[u8]) -> Result<Record, Error> {
             }),
             tag::EFFECT_DEL => Record::EffectDel { id: r.u32()? },
             tag::EFFECT_POSE => Record::EffectPose { id: r.u32()?, a0: r.pose()?, a1: r.pose()? },
+            tag::GUI => Record::Gui(Box::new(gui::read(&mut r)?)),
+            tag::GUI_DEL => Record::GuiDel { id: r.u32()? },
             other => return Ok(Record::Unknown { tag: other, payload: payload.to_vec() }),
         })
     })()
@@ -1759,6 +1776,450 @@ pub mod mesh {
     }
 }
 
+// ---------------------------------------------------------------- in-world GUIs
+
+/// In-world GUIs (`Record::Gui`, caps `guis`): a BillboardGui or SurfaceGui
+/// on a part in view and its GuiObjects, flattened.
+///
+/// ```text
+/// gui     = id:u32 kind:u8 flags:u8 part:u32 offset:f32x3 size:udim2
+///           studs_offset:f32x3 studs_offset_world:f32x3 extents_offset:f32x3
+///           extents_offset_world:f32x3 size_offset:f32x2 max_distance:f32
+///           light_influence:f32 brightness:f32 face:u8 canvas_size:f32x2
+///           pixels_per_stud:f32 sizing_mode:u8 z_offset:f32
+///           count:u8 element[count]
+/// udim2   = x_scale:f32 x_offset:f32 y_scale:f32 y_offset:f32
+/// element = parent:u8 kind:u8 flags:u16 z_index:i16 position:udim2 size:udim2
+///           anchor:f32x2 background:u8x4 border:u8x4 border_size:u8
+///           corner:f32x2 text_color:u8x4 stroke:u8x4 stroke_size:u8
+///           text_size:u8 max_text_size:u8 align:u8 layout:u8 layout_align:u8
+///           layout_padding:f32x2 layout_index:u8 image:u64 image_color:u8x4
+///           text:str
+/// ```
+///
+/// Colours are sRGB bytes with the alpha byte the object's opacity
+/// ((1 - Transparency) * 255). Elements come parents first, each sibling
+/// group in Roblox's draw order (ZIndex, then tree order), so drawing them
+/// in order draws them as Roblox does with `ZIndexBehavior.Sibling`; a GUI
+/// with [`flags::GLOBAL_Z`] sorts them by `z_index` first.
+pub mod gui {
+    use super::{put_f32, put_str, put_u16, put_u32, put_u64, put_vec3, Error, Reader};
+
+    /// `GuiElement::layout`: how a UIListLayout child places its siblings.
+    pub mod layout {
+        pub const NONE: u8 = 0;
+        /// Top to bottom (`FillDirection.Vertical`).
+        pub const VERTICAL: u8 = 1;
+        /// Left to right (`FillDirection.Horizontal`).
+        pub const HORIZONTAL: u8 = 2;
+    }
+
+    /// `GuiElement::layout_index` of an element its parent doesn't lay out.
+    pub const UNLISTED: u8 = 255;
+
+    /// Elements one GUI carries at most (the rest are not sent): the record
+    /// stays far below a record's 64 KiB.
+    pub const MAX_ELEMENTS: usize = 64;
+    /// `GuiElement::parent` of a top-level element (its parent is the GUI).
+    pub const ROOT: u8 = 255;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+    #[repr(u8)]
+    pub enum GuiKind {
+        /// A `BillboardGui`: faces the camera over its part.
+        #[default]
+        Billboard = 0,
+        /// A `SurfaceGui`: lies on one face of its part.
+        Surface = 1,
+    }
+
+    /// `Gui::flags` bits.
+    pub mod flags {
+        /// `AlwaysOnTop`: drawn over the world.
+        pub const ALWAYS_ON_TOP: u8 = 1;
+        /// `ClipsDescendants`: nothing is drawn outside the GUI's canvas.
+        pub const CLIPS: u8 = 2;
+        /// `ZIndexBehavior.Global`.
+        pub const GLOBAL_Z: u8 = 4;
+    }
+
+    /// What an element draws.
+    pub mod kind {
+        /// A Frame (and ScrollingFrame, CanvasGroup, ViewportFrame): its box.
+        pub const FRAME: u8 = 0;
+        /// A TextLabel, TextButton or TextBox: its box and its text.
+        pub const TEXT: u8 = 1;
+        /// An ImageLabel or ImageButton: its box and its image.
+        pub const IMAGE: u8 = 2;
+    }
+
+    /// `GuiElement::flags` bits.
+    pub mod element_flags {
+        pub const TEXT_SCALED: u16 = 1 << 0;
+        pub const TEXT_WRAPPED: u16 = 1 << 1;
+        /// `ClipsDescendants`.
+        pub const CLIPS: u16 = 1 << 2;
+        /// The font is bold (`FontFace.Weight` 600 or more, or a bold `Font`).
+        pub const BOLD: u16 = 1 << 3;
+        pub const ITALIC: u16 = 1 << 4;
+        /// A UICorner child: `corner` is its CornerRadius.
+        pub const CORNER: u16 = 1 << 5;
+        /// A UIStroke child with ApplyStrokeMode Border: `stroke` outlines the box.
+        pub const STROKE_BORDER: u16 = 1 << 6;
+        /// A monospaced font (Code, RobotoMono, ...).
+        pub const MONO: u16 = 1 << 7;
+    }
+
+    /// A Roblox UDim2: per axis a scale (of the parent's size) and an offset (pixels).
+    #[derive(Clone, Copy, Debug, PartialEq, Default)]
+    pub struct UDim2 {
+        pub scale: [f32; 2],
+        pub offset: [f32; 2],
+    }
+
+    impl UDim2 {
+        pub const fn new(xs: f32, xo: f32, ys: f32, yo: f32) -> Self {
+            UDim2 { scale: [xs, ys], offset: [xo, yo] }
+        }
+        /// Pixels along both axes inside a parent `parent` pixels big.
+        pub fn resolve(&self, parent: [f32; 2]) -> [f32; 2] {
+            [self.scale[0] * parent[0] + self.offset[0], self.scale[1] * parent[1] + self.offset[1]]
+        }
+    }
+
+    /// One GuiObject.
+    #[derive(Clone, Debug, PartialEq, Default)]
+    pub struct GuiElement {
+        /// The element it is inside (an earlier index), or [`ROOT`].
+        pub parent: u8,
+        /// [`kind`].
+        pub kind: u8,
+        /// [`element_flags`].
+        pub flags: u16,
+        pub z_index: i16,
+        pub position: UDim2,
+        pub size: UDim2,
+        pub anchor: [f32; 2],
+        /// `BackgroundColor3`, alpha = 1 - BackgroundTransparency.
+        pub background: [u8; 4],
+        /// `BorderColor3` (or a Border UIStroke's colour), alpha = the box's opacity.
+        pub border: [u8; 4],
+        /// `BorderSizePixel` (or the Border UIStroke's Thickness).
+        pub border_size: u8,
+        /// UICorner `CornerRadius` (scale of the box's shorter side, pixels).
+        pub corner: [f32; 2],
+        /// `TextColor3`, alpha = 1 - TextTransparency.
+        pub text_color: [u8; 4],
+        /// The text's outline: `TextStrokeColor3` / a Contextual UIStroke; alpha 0 = none.
+        pub stroke: [u8; 4],
+        /// The outline's thickness, pixels.
+        pub stroke_size: u8,
+        pub text_size: u8,
+        /// UITextSizeConstraint `MaxTextSize` (0 = none).
+        pub max_text_size: u8,
+        /// `TextXAlignment` (Left 0, Right 1, Center 2) | `TextYAlignment` (Top 0, Center 1, Bottom 2) << 4.
+        pub align: u8,
+        /// A UIListLayout child: [`layout`] direction of this element's children.
+        pub layout: u8,
+        /// The list's alignment: horizontal (Left 0, Center 1, Right 2) | vertical (Top 0, Center 1, Bottom 2) << 4.
+        pub layout_align: u8,
+        /// The list's `Padding` between children (scale of the parent's size along the list, pixels).
+        pub layout_padding: [f32; 2],
+        /// Its place in its parent's list (by LayoutOrder or Name), or [`UNLISTED`].
+        pub layout_index: u8,
+        /// The image's asset id (0 = none): `ImageLabel.Image`.
+        pub image: u64,
+        /// `ImageColor3`, alpha = 1 - ImageTransparency.
+        pub image_color: [u8; 4],
+        /// The text as shown (RichText tags taken out), at most 255 bytes.
+        pub text: String,
+    }
+
+    /// A BillboardGui or SurfaceGui.
+    #[derive(Clone, Debug, PartialEq, Default)]
+    pub struct Gui {
+        pub id: u32,
+        pub kind: GuiKind,
+        /// [`flags`].
+        pub flags: u8,
+        /// The part it is drawn on (stream id): its Adornee, else its parent.
+        pub part: u32,
+        /// Where on the part, in the part's frame (an Attachment adornee's position).
+        pub offset: [f32; 3],
+        /// BillboardGui `Size`: scale in studs, offset in pixels.
+        pub size: UDim2,
+        pub studs_offset: [f32; 3],
+        pub studs_offset_world: [f32; 3],
+        pub extents_offset: [f32; 3],
+        pub extents_offset_world: [f32; 3],
+        pub size_offset: [f32; 2],
+        /// Studs from the camera beyond which it isn't drawn (0 = no limit).
+        pub max_distance: f32,
+        pub light_influence: f32,
+        pub brightness: f32,
+        /// SurfaceGui `Face` (`Enum.NormalId`: Right 0, Top 1, Back 2, Left 3, Bottom 4, Front 5).
+        pub face: u8,
+        pub canvas_size: [f32; 2],
+        pub pixels_per_stud: f32,
+        /// `SurfaceGuiSizingMode`: FixedSize 0, PixelsPerStud 1.
+        pub sizing_mode: u8,
+        pub z_offset: f32,
+        pub elements: Vec<GuiElement>,
+    }
+
+    fn put_udim2(out: &mut Vec<u8>, u: &UDim2) {
+        put_f32(out, u.scale[0]);
+        put_f32(out, u.offset[0]);
+        put_f32(out, u.scale[1]);
+        put_f32(out, u.offset[1]);
+    }
+
+    fn put_vec2(out: &mut Vec<u8>, v: [f32; 2]) {
+        put_f32(out, v[0]);
+        put_f32(out, v[1]);
+    }
+
+    pub(crate) fn put(out: &mut Vec<u8>, g: &Gui) {
+        put_u32(out, g.id);
+        out.push(g.kind as u8);
+        out.push(g.flags);
+        put_u32(out, g.part);
+        put_vec3(out, g.offset);
+        put_udim2(out, &g.size);
+        put_vec3(out, g.studs_offset);
+        put_vec3(out, g.studs_offset_world);
+        put_vec3(out, g.extents_offset);
+        put_vec3(out, g.extents_offset_world);
+        put_vec2(out, g.size_offset);
+        put_f32(out, g.max_distance);
+        put_f32(out, g.light_influence);
+        put_f32(out, g.brightness);
+        out.push(g.face);
+        put_vec2(out, g.canvas_size);
+        put_f32(out, g.pixels_per_stud);
+        out.push(g.sizing_mode);
+        put_f32(out, g.z_offset);
+        let n = g.elements.len().min(MAX_ELEMENTS);
+        out.push(n as u8);
+        for (i, e) in g.elements[..n].iter().enumerate() {
+            // A parent must come first: anything else hangs from the GUI.
+            out.push(if (e.parent as usize) < i { e.parent } else { ROOT });
+            out.push(e.kind);
+            put_u16(out, e.flags);
+            out.extend_from_slice(&e.z_index.to_le_bytes());
+            put_udim2(out, &e.position);
+            put_udim2(out, &e.size);
+            put_vec2(out, e.anchor);
+            out.extend_from_slice(&e.background);
+            out.extend_from_slice(&e.border);
+            out.push(e.border_size);
+            put_vec2(out, e.corner);
+            out.extend_from_slice(&e.text_color);
+            out.extend_from_slice(&e.stroke);
+            out.push(e.stroke_size);
+            out.push(e.text_size);
+            out.push(e.max_text_size);
+            out.push(e.align);
+            out.push(e.layout);
+            out.push(e.layout_align);
+            put_vec2(out, e.layout_padding);
+            out.push(e.layout_index);
+            put_u64(out, e.image);
+            out.extend_from_slice(&e.image_color);
+            put_str(out, &e.text);
+        }
+    }
+
+    fn udim2(r: &mut Reader) -> Result<UDim2, Error> {
+        let (xs, xo, ys, yo) = (r.f32()?, r.f32()?, r.f32()?, r.f32()?);
+        Ok(UDim2::new(xs, xo, ys, yo))
+    }
+
+    fn vec2(r: &mut Reader) -> Result<[f32; 2], Error> {
+        Ok([r.f32()?, r.f32()?])
+    }
+
+    fn rgba(r: &mut Reader) -> Result<[u8; 4], Error> {
+        let s = r.take(4)?;
+        Ok([s[0], s[1], s[2], s[3]])
+    }
+
+    pub(crate) fn read(r: &mut Reader) -> Result<Gui, Error> {
+        let id = r.u32()?;
+        let kind = match r.u8()? {
+            0 => GuiKind::Billboard,
+            1 => GuiKind::Surface,
+            _ => return Err(Error::BadRecord(super::tag::GUI)),
+        };
+        let mut g = Gui {
+            id,
+            kind,
+            flags: r.u8()?,
+            part: r.u32()?,
+            offset: r.vec3()?,
+            size: udim2(r)?,
+            studs_offset: r.vec3()?,
+            studs_offset_world: r.vec3()?,
+            extents_offset: r.vec3()?,
+            extents_offset_world: r.vec3()?,
+            size_offset: vec2(r)?,
+            max_distance: r.f32()?,
+            light_influence: r.f32()?,
+            brightness: r.f32()?,
+            face: r.u8()?,
+            canvas_size: vec2(r)?,
+            pixels_per_stud: r.f32()?,
+            sizing_mode: r.u8()?,
+            z_offset: r.f32()?,
+            elements: Vec::new(),
+        };
+        let n = r.u8()? as usize;
+        if n > MAX_ELEMENTS {
+            return Err(Error::TooLarge);
+        }
+        g.elements.reserve(n);
+        for i in 0..n {
+            let parent = r.u8()?;
+            let e = GuiElement {
+                parent: if (parent as usize) < i { parent } else { ROOT },
+                kind: r.u8()?,
+                flags: r.u16()?,
+                z_index: r.i16()?,
+                position: udim2(r)?,
+                size: udim2(r)?,
+                anchor: vec2(r)?,
+                background: rgba(r)?,
+                border: rgba(r)?,
+                border_size: r.u8()?,
+                corner: vec2(r)?,
+                text_color: rgba(r)?,
+                stroke: rgba(r)?,
+                stroke_size: r.u8()?,
+                text_size: r.u8()?,
+                max_text_size: r.u8()?,
+                align: r.u8()?,
+                layout: r.u8()?,
+                layout_align: r.u8()?,
+                layout_padding: vec2(r)?,
+                layout_index: r.u8()?,
+                image: r.u64()?,
+                image_color: rgba(r)?,
+                text: r.str()?,
+            };
+            g.elements.push(e);
+        }
+        Ok(g)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::super::*;
+        use super::*;
+
+        pub(crate) fn sample() -> Gui {
+            let label = GuiElement {
+                parent: 0,
+                kind: kind::TEXT,
+                flags: element_flags::TEXT_SCALED | element_flags::BOLD,
+                z_index: 2,
+                position: UDim2::new(0.0, 4.0, 0.5, 0.0),
+                size: UDim2::new(1.0, -8.0, 0.5, 0.0),
+                anchor: [0.0, 0.5],
+                background: [0, 0, 0, 0],
+                border: [27, 42, 53, 255],
+                border_size: 0,
+                corner: [0.0, 0.0],
+                text_color: [255, 255, 255, 255],
+                stroke: [0, 0, 0, 128],
+                stroke_size: 1,
+                text_size: 14,
+                max_text_size: 40,
+                align: 2 | (1 << 4),
+                layout: 0,
+                layout_align: 0,
+                layout_padding: [0.0, 0.0],
+                layout_index: 1,
+                image: 0,
+                image_color: [255, 255, 255, 255],
+                text: "Shop ✓".into(),
+            };
+            let frame = GuiElement { parent: ROOT, kind: kind::FRAME, flags: element_flags::CORNER, background: [40, 40, 40, 200], corner: [0.0, 8.0], size: UDim2::new(1.0, 0.0, 1.0, 0.0), layout: layout::VERTICAL, layout_align: 1 | (1 << 4), layout_padding: [0.0, 4.0], layout_index: UNLISTED, ..label.clone() };
+            Gui {
+                id: 7,
+                kind: GuiKind::Billboard,
+                flags: flags::ALWAYS_ON_TOP,
+                part: 3,
+                offset: [0.0, 1.0, 0.0],
+                size: UDim2::new(4.0, 0.0, 0.0, 50.0),
+                studs_offset: [0.0, 2.5, 0.0],
+                max_distance: 100.0,
+                light_influence: 0.0,
+                brightness: 1.0,
+                face: 5,
+                canvas_size: [800.0, 600.0],
+                pixels_per_stud: 50.0,
+                elements: vec![frame, label],
+                ..Gui::default()
+            }
+        }
+
+        #[test]
+        fn a_gui_survives_a_round_trip_and_the_scene_keeps_it() {
+            let mut surface = sample();
+            surface.id = 8;
+            surface.kind = GuiKind::Surface;
+            surface.face = 1;
+            surface.sizing_mode = 1;
+            let frame = Frame { flags: FLAG_RESET, generation: 1, cursor: 1, records: vec![Record::Gui(Box::new(sample())), Record::Gui(Box::new(surface.clone()))] };
+            let back = decode(&encode(&frame)).unwrap();
+            assert_eq!(back.records, frame.records);
+            let mut scene = Scene::new();
+            let done = scene.apply(&back);
+            assert_eq!(done.added, 2);
+            assert_eq!(scene.guis[&8], surface);
+            let done = scene.apply(&Frame { flags: 0, generation: 1, cursor: 2, records: vec![Record::GuiDel { id: 7 }, Record::GuiDel { id: 99 }] });
+            assert_eq!(done.removed, 1);
+            assert_eq!(scene.guis.keys().copied().collect::<Vec<_>>(), vec![8]);
+            // A reset forgets them.
+            scene.apply(&Frame { flags: FLAG_RESET, generation: 1, cursor: 3, records: vec![] });
+            assert!(scene.guis.is_empty());
+        }
+
+        #[test]
+        fn elements_past_the_cap_or_with_a_later_parent_are_kept_in_shape() {
+            let mut g = sample();
+            g.elements[0].parent = 5; // a parent after it: hangs from the GUI
+            let one = g.elements[1].clone();
+            g.elements.extend(std::iter::repeat_n(one, 100));
+            let Record::Gui(back) = &decode(&encode(&Frame { records: vec![Record::Gui(Box::new(g))], ..Frame::default() })).unwrap().records[0] else { panic!() };
+            assert_eq!(back.elements.len(), MAX_ELEMENTS);
+            assert_eq!(back.elements[0].parent, ROOT);
+            assert_eq!(back.elements[1].parent, 0);
+            // The biggest GUI (every text at the longest) still fits one record.
+            let mut big = sample();
+            big.elements = vec![GuiElement { text: "W".repeat(300), ..GuiElement::default() }; MAX_ELEMENTS];
+            assert!(record_len(&Record::Gui(Box::new(big))) < u16::MAX as usize);
+        }
+
+        #[test]
+        fn a_damaged_gui_is_refused() {
+            let rec = Record::Gui(Box::new(sample()));
+            let mut payload = Vec::new();
+            super::super::payload(&rec, &mut payload);
+            for cut in [1, 10, payload.len() - 1] {
+                let mut w = Writer::new(0, 0, 0, usize::MAX);
+                assert!(w.push(&Record::Unknown { tag: tag::GUI, payload: payload[..cut].to_vec() }));
+                assert_eq!(decode(&w.finish()), Err(Error::BadRecord(tag::GUI)));
+            }
+            let mut bad_kind = payload.clone();
+            bad_kind[4] = 9;
+            let mut w = Writer::new(0, 0, 0, usize::MAX);
+            assert!(w.push(&Record::Unknown { tag: tag::GUI, payload: bad_kind }));
+            assert_eq!(decode(&w.finish()), Err(Error::BadRecord(tag::GUI)));
+        }
+    }
+}
+
 // ---------------------------------------------------------------- what a viewer keeps
 
 mod state {
@@ -1826,6 +2287,8 @@ mod state {
         pub lights: HashMap<u32, Light>,
         /// Particle emitters, legacy effects, beams and trails (caps `effects`), by id.
         pub effects: HashMap<u32, Effect>,
+        /// In-world GUIs by their stream id (`Record::Gui`).
+        pub guis: HashMap<u32, gui::Gui>,
     }
 
     /// An effect as the viewer holds it.
@@ -2009,6 +2472,13 @@ mod state {
                             done.changed += 1;
                         }
                     }
+                    Record::Gui(g) => {
+                        if self.guis.insert(g.id, (**g).clone()).is_none() {
+                            done.added += 1;
+                        } else {
+                            done.changed += 1;
+                        }
+                    }
                     Record::Emitter(_) | Record::Legacy(_) | Record::Beam(_) | Record::Trail(_) => {
                         let effect = match record {
                             Record::Emitter(e) => Effect::Emitter(e.clone()),
@@ -2041,6 +2511,11 @@ mod state {
                                 }
                             }
                             done.moved += 1;
+                        }
+                    }
+                    Record::GuiDel { id } => {
+                        if self.guis.remove(id).is_some() {
+                            done.removed += 1;
                         }
                     }
                     Record::Unknown { .. } => {}

@@ -244,6 +244,7 @@ mod imp {
                 Some(crate::scene_format::caps::TERRAIN) => caps.terrain = true,
                 Some(crate::scene_format::caps::LIGHTS) => caps.lights = true,
                 Some(crate::scene_format::caps::EFFECTS) => caps.effects = true,
+                Some(crate::scene_format::caps::GUIS) => caps.guis = true,
                 _ => {}
             }
         }
@@ -266,6 +267,9 @@ mod imp {
         }
         if caps.effects {
             out.push(crate::scene_format::caps::EFFECTS);
+        }
+        if caps.guis {
+            out.push(crate::scene_format::caps::GUIS);
         }
         out
     }

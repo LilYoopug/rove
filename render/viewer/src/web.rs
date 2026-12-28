@@ -428,6 +428,9 @@ impl Viewer {
         set(&o, "particles", s.effects.particles);
         set(&o, "beams", s.effects.beams);
         set(&o, "trails", s.effects.trails);
+        set(&o, "guis", s.guis);
+        set(&o, "guis_drawn", s.guis_drawn);
+        set(&o, "gui_quads", s.gui_quads);
         set(&o, "camera", inner.viewer.view.camera.mode.name());
         o.into()
     }
