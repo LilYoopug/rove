@@ -58,15 +58,76 @@ pub(crate) fn origin_of(lua: &Lua, thread: &Thread) -> Option<Thread> {
     (steps > 0).then_some(current)
 }
 
+/// App-data: a weak-keyed `hook thread -> depth` table of the `trampoline_call`
+/// forges active ON that hook thread. A trampoline_call made inside a hook body
+/// forges the hook thread's own context; while it runs, the oracles must report
+/// that forged context rather than redirect to the original thread (otherwise
+/// `options.identity`/`script`/`thread` would silently do nothing in a hook).
+struct OthForgedThreads(Table);
+
+fn forged_registry(lua: &Lua) -> Option<Table> {
+    lua.app_data_ref::<OthForgedThreads>().map(|r| r.0.clone())
+}
+
+/// Mark `thread` (the caller of a `trampoline_call`) as carrying a forged
+/// context, if it is an `oth` hook thread. Returns whether it was marked; a
+/// marked thread must be unmarked with [`end_forge`] when the forge is undone.
+pub(crate) fn begin_forge(lua: &Lua, thread: &Thread) -> Result<bool> {
+    if origin_of(lua, thread).is_none() {
+        return Ok(false);
+    }
+    let Some(forged) = forged_registry(lua) else {
+        return Ok(false);
+    };
+    let depth = forged.raw_get::<Option<i64>>(thread.clone())?.unwrap_or(0);
+    forged.raw_set(thread.clone(), depth + 1)?;
+    Ok(true)
+}
+
+/// Undo one [`begin_forge`] mark on `thread`.
+pub(crate) fn end_forge(lua: &Lua, thread: &Thread) -> Result<()> {
+    let Some(forged) = forged_registry(lua) else {
+        return Ok(());
+    };
+    let depth = forged.raw_get::<Option<i64>>(thread.clone())?.unwrap_or(0);
+    if depth > 1 {
+        forged.raw_set(thread.clone(), depth - 1)
+    } else {
+        forged.raw_set(thread.clone(), Value::Nil)
+    }
+}
+
 /// The thread whose security context the identity/caller/script oracles should
 /// report for the running thread: the original caller when running inside an
-/// `oth` hook, otherwise the running thread itself. Cheap on the common path.
+/// `oth` hook, otherwise the running thread itself. A hook thread carrying a
+/// `trampoline_call` forge reports its own (forged) context, and so do the hook
+/// threads it starts. Cheap on the common path.
 pub(crate) fn effective_thread(lua: &Lua) -> Thread {
     let current = lua.current_thread();
     if !OTH_ACTIVE.load(Ordering::Relaxed) {
         return current;
     }
-    origin_of(lua, &current).unwrap_or(current)
+    let Some(table) = registry(lua) else {
+        return current;
+    };
+    let forged = forged_registry(lua);
+    let is_forged = |thread: &Thread| {
+        forged
+            .as_ref()
+            .is_some_and(|f| f.raw_get::<Option<i64>>(thread.clone()).ok().flatten().is_some())
+    };
+    let mut thread = current;
+    for _ in 0..=4096 {
+        if is_forged(&thread) {
+            return thread;
+        }
+        match table.get::<Option<Thread>>(thread.clone()).ok().flatten() {
+            Some(parent) => thread = parent,
+            None => return thread,
+        }
+    }
+    // A corrupt cycle must never hang the oracle.
+    thread
 }
 
 fn weak_key_table(lua: &Lua) -> Result<Table> {
@@ -216,6 +277,9 @@ return oth
 pub fn install(lua: &Lua) -> Result<()> {
     if lua.app_data_ref::<OthHookThreads>().is_none() {
         lua.set_app_data(OthHookThreads(weak_key_table(lua)?));
+    }
+    if lua.app_data_ref::<OthForgedThreads>().is_none() {
+        lua.set_app_data(OthForgedThreads(weak_key_table(lua)?));
     }
 
     let helpers = lua.create_table()?;

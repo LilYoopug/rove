@@ -496,3 +496,264 @@ fn multiple_forged_frames_report_in_order() -> mlua::Result<()> {
     )
     .exec()
 }
+
+// --- adversarial review probes ---
+
+/// An error raised AFTER the target yielded and was resumed goes through
+/// Luau's resume error handler, which leaves the error object at the stack top
+/// (not at the pcall slot): the original error value must still come back.
+#[test]
+fn error_after_a_yield_returns_the_original_error_value() -> mlua::Result<()> {
+    let (lua, _sched) = fixture();
+    lua.load(
+        r#"
+        local sentinel = { tag = "after-yield" }
+        local results
+        local co = coroutine.create(function()
+            local before = getidentity()
+            results = table.pack(trampoline_call(function(a, b)
+                local pad1, pad2, pad3 = "x", "y", "z"
+                coroutine.yield()
+                error(sentinel)
+            end, {{ source = "=S", currentLine = 1 }}, { identity = 3 }))
+            results.after = getidentity()
+            results.before = before
+        end)
+        assert(coroutine.resume(co))
+        assert(coroutine.resume(co))
+        assert(results.n == 2, "(false, err) after a post-yield error, got n=" .. tostring(results.n))
+        assert(results[1] == false, "ok=false")
+        assert(results[2] == sentinel, "the original error value survives a yield, got " .. tostring(results[2]))
+        assert(results.after == results.before, "identity restored after a post-yield error")
+    "#,
+    )
+    .exec()
+}
+
+#[test]
+fn string_error_after_a_yield_keeps_its_message() -> mlua::Result<()> {
+    let (lua, _sched) = fixture();
+    lua.load(
+        r#"
+        local results
+        local co = coroutine.create(function()
+            results = table.pack(trampoline_call(function()
+                coroutine.yield()
+                error("late failure", 0)
+            end, {{ source = "=S", currentLine = 1 }, { source = "=T", currentLine = 2 }}))
+        end)
+        assert(coroutine.resume(co))
+        assert(coroutine.resume(co))
+        assert(results[1] == false and results[2] == "late failure", "got " .. tostring(results[2]))
+        assert(results.n == 2)
+    "#,
+    )
+    .exec()
+}
+
+/// A target returning close to the C stack limit: the result shaping pushes two
+/// extra slots and must grow the stack rather than write past it.
+#[test]
+fn a_target_returning_thousands_of_values_is_shaped_safely() -> mlua::Result<()> {
+    let (lua, _sched) = fixture();
+    lua.load(
+        r#"
+        local t = table.create(7990, 1)
+        local r = table.pack(trampoline_call(function() return table.unpack(t) end, {{}}))
+        assert(r[1] == true and r.n == 7991, "n=" .. tostring(r.n))
+        local co = coroutine.create(function()
+            return table.pack(trampoline_call(function() coroutine.yield() return table.unpack(t) end, {{}}))
+        end)
+        coroutine.resume(co)
+        local ok, r2 = coroutine.resume(co)
+        assert(ok and r2[1] == true and r2.n == 7991, tostring(r2))
+    "#,
+    )
+    .exec()
+}
+
+/// Nested trampoline_calls that each yield restore LIFO, ending at the
+/// caller's own identity.
+#[test]
+fn nested_yielding_trampolines_restore_in_order() -> mlua::Result<()> {
+    let (lua, _sched) = fixture();
+    lua.load(
+        r#"
+        local seen = {}
+        local co = coroutine.create(function()
+            seen.outer_before = getidentity()
+            local ok = trampoline_call(function()
+                seen.outer_in = getidentity()
+                coroutine.yield()
+                local ok2 = trampoline_call(function()
+                    seen.inner_in = getidentity()
+                    coroutine.yield()
+                    error({})
+                end, {{}}, { identity = 2 })
+                seen.inner_ok = ok2
+                seen.after_inner = getidentity()
+                coroutine.yield()
+                return
+            end, {{}}, { identity = 6 })
+            seen.outer_ok = ok
+            seen.final = getidentity()
+        end)
+        while coroutine.status(co) ~= "dead" do assert(coroutine.resume(co)) end
+        assert(seen.outer_in == 6 and seen.inner_in == 2, "forged identities")
+        assert(seen.inner_ok == false, "inner error caught")
+        assert(seen.after_inner == 6, "inner restore lands on the outer forged identity, got " .. tostring(seen.after_inner))
+        assert(seen.outer_ok == true)
+        assert(seen.final == seen.outer_before, "outer restore lands on the caller identity")
+    "#,
+    )
+    .exec()
+}
+
+/// A coroutine abandoned while its trampoline target is suspended must be
+/// collectable: nothing held for the restore may root the caller thread.
+#[test]
+fn an_abandoned_suspended_caller_is_collected() -> mlua::Result<()> {
+    let (lua, _sched) = fixture();
+    lua.load(
+        r#"
+        local weak = setmetatable({}, { __mode = "k" })
+        do
+            local co = coroutine.create(function()
+                trampoline_call(function() coroutine.yield() end, {{}}, { identity = 3 })
+            end)
+            assert(coroutine.resume(co))
+            weak[co] = true
+            co = nil
+        end
+        for _ = 1, 4 do collectgarbage("collect") end
+        assert(next(weak) == nil, "the abandoned caller thread was collected")
+    "#,
+    )
+    .exec()
+}
+
+/// setthreadidentity inside the target only lasts for the call: the caller's
+/// own identity comes back afterwards, also when the target then errors.
+#[test]
+fn identity_set_inside_the_target_is_scoped_to_the_call() -> mlua::Result<()> {
+    let (lua, _sched) = fixture();
+    lua.load(
+        r#"
+        local before = getidentity()
+        local ok = trampoline_call(function() setthreadidentity(2) error("x") end, {{}})
+        assert(ok == false)
+        assert(getidentity() == before, "got " .. tostring(getidentity()))
+    "#,
+    )
+    .exec()
+}
+
+/// A scheduled game-script task with a cached context: options.script forges
+/// the caller/script oracles and the task cache comes back exactly.
+#[test]
+fn scheduled_task_cache_is_restored_after_a_yielding_forge() -> mlua::Result<()> {
+    let (lua, sched) = fixture_with_oracles();
+    let body = lua
+        .load(
+            r#"
+            local before = { getidentity(), checkcaller() }
+            local ok, id, cc = trampoline_call(function()
+                task.wait()
+                return getidentity(), checkcaller()
+            end, {{}}, { identity = 7 })
+            _G.st = { ok = ok, id = id, cc = cc, b_id = before[1], b_cc = before[2], a_id = getidentity(), a_cc = checkcaller() }
+        "#,
+        )
+        .into_function()?;
+    scheduler::enqueue_owned(&lua, body, MultiValue::new(), "script:game".into())?;
+    let mut steps = 0;
+    while lua.globals().get::<mlua::Value>("st")?.is_nil() && steps < 200 {
+        scheduler::step(&lua, &sched, Instant::now(), Duration::from_millis(5));
+        steps += 1;
+    }
+    lua.load(
+        r#"
+        assert(st.ok == true and st.id == 7, "forged across task.wait, got " .. tostring(st.id))
+        assert(st.a_id == st.b_id, "identity restored")
+        assert(st.a_cc == st.b_cc and st.cc == st.b_cc, "checkcaller unchanged/restored")
+    "#,
+    )
+    .exec()
+}
+
+/// Inside an `oth` hook body the oracles report the original thread; a forged
+/// identity from trampoline_call there must still be what the target sees, and
+/// an un-forged trampoline must reproduce the hook body's reported context.
+#[test]
+fn forged_identity_applies_inside_an_oth_hook_body() -> mlua::Result<()> {
+    let (lua, _sched) = fixture_with_oracles();
+    crate::rust_host::oth::install(&lua)?;
+    lua.load(
+        r#"
+        local function hooked() end
+        local seen = {}
+        oth.hook(hooked, function()
+            seen.body = getidentity()
+            local ok, id = trampoline_call(function() return getidentity() end, {{}}, { identity = 3 })
+            seen.forged = id
+            local ok2, id2, cc2 = trampoline_call(function() return getidentity(), checkcaller() end, {{}})
+            seen.plain = id2
+            seen.plain_cc = cc2
+            seen.after = getidentity()
+        end)
+        hooked()
+        assert(seen.forged == 3, "forged identity inside an oth hook, got " .. tostring(seen.forged))
+        assert(seen.plain == seen.body, "un-forged trampoline keeps the hook body's identity, got " .. tostring(seen.plain))
+        assert(seen.plain_cc == true, "un-forged trampoline keeps checkcaller")
+        assert(seen.after == seen.body, "restored inside the hook body")
+        assert(getidentity() == 8, "original thread untouched")
+    "#,
+    )
+    .exec()
+}
+
+#[test]
+fn trampoline_call_classification_is_unchanged() -> mlua::Result<()> {
+    let (lua, _sched) = fixture();
+    lua.load(
+        r#"
+        assert(iscclosure(trampoline_call) and not islclosure(trampoline_call))
+        assert(isexecutorclosure(trampoline_call))
+        assert(debug.info(trampoline_call, "s") == "[C]")
+        assert(debug.info(trampoline_call, "n") == "trampoline_call", tostring(debug.info(trampoline_call, "n")))
+    "#,
+    )
+    .exec()
+}
+
+/// A hook body started from inside a forged trampoline on a hook thread reports
+/// the forged context (its caller's), and the plain hook redirect is intact
+/// again once the trampoline returns.
+#[test]
+fn oth_hook_inside_a_forged_hook_body_reports_the_forge() -> mlua::Result<()> {
+    let (lua, _sched) = fixture_with_oracles();
+    crate::rust_host::oth::install(&lua)?;
+    lua.load(
+        r#"
+        local outer, inner = function() end, function() end
+        local seen = {}
+        oth.hook(inner, function() seen.inner = getidentity() end)
+        oth.hook(outer, function()
+            trampoline_call(function() inner() end, {{}}, { identity = 4 })
+            inner()
+            seen.after = seen.inner
+        end)
+        local first
+        oth.hook(inner, function() seen.inner = getidentity() end)
+        outer()
+        assert(seen.after == 8, "redirect intact after the trampoline, got " .. tostring(seen.after))
+        seen = {}
+        oth.hook(outer, function()
+            trampoline_call(function() inner() end, {{}}, { identity = 4 })
+        end)
+        outer()
+        assert(seen.inner == 4, "nested hook body reports the forged caller, got " .. tostring(seen.inner))
+    "#,
+    )
+    .exec()
+}

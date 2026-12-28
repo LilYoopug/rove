@@ -1887,9 +1887,11 @@ pub(super) fn context_of_thread(lua: &Lua, thread: &Thread) -> (i64, Arc<str>, O
 }
 
 /// The caller thread's security context before `trampoline_call` forged it, so
-/// [`restore_caller_context`] can put it back on any outcome.
+/// [`restore_caller_context`] can put it back on any outcome. It deliberately
+/// holds no handle to the caller thread: the guard that owns it lives on that
+/// thread's own stack across a yield, and a strong (registry) reference back to
+/// the thread would keep a coroutine abandoned mid-yield alive forever.
 pub(super) struct SavedContext {
-    thread: Thread,
     /// `(identity, owner, context_cached)` of the caller's task entry, if it had
     /// one — the oracles read the cache first when it is marked cached.
     task_saved: Option<(i64, Arc<str>, bool)>,
@@ -1949,16 +1951,19 @@ pub(super) fn forge_caller_context(
         })
     };
 
-    Ok(SavedContext { thread: caller, task_saved, prev_context })
+    Ok(SavedContext { task_saved, prev_context })
 }
 
 /// Revert the caller thread's security context forged by
-/// [`forge_caller_context`]. Safe to call once per forge, on any outcome.
+/// [`forge_caller_context`]. Safe to call once per forge, on any outcome. Must
+/// run on the thread that was forged (the trampoline's guard runs it from the
+/// entry's own frame on that thread).
 pub(super) fn restore_caller_context(lua: &Lua, saved: SavedContext) -> Result<()> {
     let Some(scheduler) = lua.app_data_ref::<SchedulerRef>().map(|value| value.clone()) else {
         return Ok(());
     };
-    let key = thread_key(&saved.thread);
+    let thread = lua.current_thread();
+    let key = thread_key(&thread);
     if let Some((identity, owner, cached)) = saved.task_saved {
         let mut state = scheduler.borrow_mut();
         if let Some(task) = state.tasks.get_mut(&key) {
@@ -1970,8 +1975,8 @@ pub(super) fn restore_caller_context(lua: &Lua, saved: SavedContext) -> Result<(
     let contexts = scheduler.borrow().contexts.clone();
     if let Some(contexts) = contexts {
         match saved.prev_context {
-            Some(prev) => contexts.set(saved.thread.clone(), prev)?,
-            None => contexts.set(saved.thread.clone(), Value::Nil)?,
+            Some(prev) => contexts.set(thread, prev)?,
+            None => contexts.set(thread, Value::Nil)?,
         }
     }
     Ok(())

@@ -2398,28 +2398,33 @@ namespace {
 // trampoline_call: build the pcall-shaped (ok, ...) tuple once the forged chain
 // has completed (normally, with an error, or after any number of yields),
 // having first restored the caller's forged identity/script context. On entry
-// the stack is [restore, <results> | <error object>] with the `restore` closure
-// (a host closure that reverts the caller thread's security context) at index 1
-// and, after a protected call, either the chain's results or a single error
-// object above it. `restore` is run on every outcome so a yield that is never
-// resumed is the only way the forged context can outlive the call, and even
-// then only on the (suspended) caller thread, whose weak context entry drops
-// when it is collected.
+// the `restore` closure (a host closure that reverts the caller thread's
+// security context) is at index 1; on success the chain's results follow it,
+// on failure the error object is the top value. `restore` is run on every
+// outcome so a yield that is never resumed is the only way the forged context
+// can outlive the call, and even then only on the (suspended) caller thread,
+// which nothing of the guard roots: its weak context entry drops when it is
+// collected.
 int trampoline_finish(lua_State* L, int status) {
+    // Room for the restore call and the status boolean, even when the chain
+    // returned up to the C stack limit (results fill the frame to its top).
+    lua_rawcheckstack(L, 2);
     lua_pushvalue(L, 1);  // restore
     lua_call(L, 0, 0);    // restore(): a host closure, does not yield or error
     if (status == LUA_OK) {
         lua_pushboolean(L, 1);
         lua_insert(L, 2);  // [restore, true, results...]
-    } else {
-        // A protected call leaves exactly one error object; keep it verbatim
-        // (a table/userdata/string survives as a Lua value, pcall-shaped).
-        lua_settop(L, 2);
-        lua_pushboolean(L, 0);
-        lua_insert(L, 2);  // [restore, false, errobj]
+        lua_remove(L, 1);  // drop restore, leaving (ok, ...)
+        return lua_gettop(L);
     }
-    lua_remove(L, 1);  // drop restore, leaving (ok, ...)
-    return lua_gettop(L);
+    // The error object is the TOP value. A synchronous failure leaves it right
+    // above `restore` (index 2), but one raised after a yield is handed over by
+    // the resume error handler with the unwound chain's slots still below it,
+    // so index 2 is then a stale slot (the chain function), not the error.
+    // Return the top as (false, errobj), as Luau's own pcall continuation does.
+    lua_pushboolean(L, 0);
+    lua_insert(L, -2);  // [..., false, errobj]
+    return 2;
 }
 
 // Continuation after the forged chain yielded and later resumed: lua_pcall-

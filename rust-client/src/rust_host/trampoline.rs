@@ -30,7 +30,7 @@
 use crate::rust_host::scheduler;
 use crate::rust_host::world::luau_typeof;
 use mlua::{Function, Lua, MultiValue, Table, Thread, Value};
-use std::cell::RefCell;
+use std::{cell::RefCell, rc::Rc};
 
 fn err(message: impl Into<String>) -> mlua::Error {
     mlua::Error::RuntimeError(message.into())
@@ -262,10 +262,18 @@ fn prepare(lua: &Lua, mut args: MultiValue) -> mlua::Result<(Function, Function)
     // caller), otherwise the caller's own context, so an un-forged trampoline
     // reproduces the caller's context. `options.identity` overrides the identity
     // and `options.script` overrides the script (and its `script:<id>` owner).
+    //
+    // Both bases resolve `oth` hook threads the way the oracles do: inside a
+    // hook body the caller's reported context is the original thread's, so an
+    // un-forged trampoline there keeps reporting it; an `options.thread` that
+    // is a hook thread reports its original's (as getscriptfromthread does).
     let caller = lua.current_thread();
     let (base_identity, base_owner, base_script) = match &opt_thread {
-        Some(thread) => scheduler::context_of_thread(lua, thread),
-        None => scheduler::context_of_thread(lua, &caller),
+        Some(thread) => {
+            let thread = crate::rust_host::oth::origin_of(lua, thread).unwrap_or_else(|| thread.clone());
+            scheduler::context_of_thread(lua, &thread)
+        }
+        None => scheduler::context_of_thread(lua, &crate::rust_host::oth::effective_thread(lua)),
     };
     let identity = opt_identity.unwrap_or(base_identity);
     let (owner, script): (String, Option<Value>) = match opt_script {
@@ -283,15 +291,38 @@ fn prepare(lua: &Lua, mut args: MultiValue) -> mlua::Result<(Function, Function)
     // protected call, so a thrown error VALUE (a table, userdata, a bare string)
     // survives as a Lua value in `(false, value)` -- matching pcall's shape --
     // and a yielding target suspends the caller rather than failing.
-    let saved = scheduler::forge_caller_context(lua, identity, &owner, script)?;
-    let saved = RefCell::new(Some(saved));
+    //
+    // Everything fallible is done BEFORE the forge (the restore closure is
+    // built and marked first), so an error here can never leave the caller's
+    // context forged with no guard to undo it. `restore` runs on the caller's
+    // thread (the native entry calls it from its own frame) and holds no
+    // handle to that thread, so a caller abandoned mid-yield stays collectable.
+    let slot: Rc<RefCell<Option<(scheduler::SavedContext, bool)>>> = Rc::new(RefCell::new(None));
+    let restore_slot = Rc::clone(&slot);
     let restore = lua.create_function(move |lua, ()| {
-        if let Some(saved) = saved.borrow_mut().take() {
-            scheduler::restore_caller_context(lua, saved)?;
+        let Some((saved, oth_marked)) = restore_slot.borrow_mut().take() else {
+            return Ok(());
+        };
+        let restored = scheduler::restore_caller_context(lua, saved);
+        if oth_marked {
+            crate::rust_host::oth::end_forge(lua, &lua.current_thread())?;
         }
-        Ok(())
+        restored
     })?;
     super::mark_executor_closure(lua, &restore)?;
+
+    // Inside an `oth` hook body the oracles redirect to the original thread;
+    // mark the hook thread so they report the forged context while it lasts.
+    let oth_marked = crate::rust_host::oth::begin_forge(lua, &caller)?;
+    match scheduler::forge_caller_context(lua, identity, &owner, script) {
+        Ok(saved) => *slot.borrow_mut() = Some((saved, oth_marked)),
+        Err(error) => {
+            if oth_marked {
+                crate::rust_host::oth::end_forge(lua, &caller)?;
+            }
+            return Err(error);
+        }
+    }
 
     Ok((restore, runner_entry))
 }
