@@ -3465,25 +3465,15 @@ fn virtual_user_method(
                     "unknown key code {key:?}"
                 )));
             }
-            let manager = ctx
-                .borrow()
-                .services
-                .get("VirtualInputManager")
-                .cloned()
-                .unwrap_or_default();
+            // VirtualUser is its own input source: it needs no
+            // VirtualInputManager (a lazy service the client makes only on
+            // GetService, so making one here would show in the DataModel).
             if method == "TypeKey" {
                 // TypeKey inserts literal text at the focused TextBox.
-                if world::is_a(ctx, &manager, "VirtualInputManager") {
-                    let mut a = MultiValue::new();
-                    a.push_back(Value::String(lua.create_string(&key)?));
-                    virtual_method(lua, ctx, &manager, a, "SendTextInputCharacterEvent")?;
-                }
+                let mut a = MultiValue::new();
+                a.push_back(Value::String(lua.create_string(&key)?));
+                virtual_input_event(lua, ctx, a, "SendTextInputCharacterEvent", false)?;
                 return Ok(MultiValue::new());
-            }
-            if !world::is_a(ctx, &manager, "VirtualInputManager") {
-                return Err(mlua::Error::RuntimeError(
-                    "VirtualInputManager service required".into(),
-                ));
             }
             let down = method == "SetKeyDown";
             let mut a = MultiValue::new();
@@ -3492,7 +3482,7 @@ fn virtual_user_method(
                 lua, "KeyCode", &key,
             )?));
             a.push_back(Value::Boolean(false));
-            virtual_method(lua, ctx, &manager, a, "SendKeyEvent")?;
+            virtual_input_event(lua, ctx, a, "SendKeyEvent", false)?;
         }
         "StartRecording" => {
             let manager = ctx
@@ -3835,6 +3825,14 @@ fn virtual_input(
             "live VirtualInputManager receiver required".into(),
         ));
     }
+    virtual_input_event(lua, ctx, args, operation, playback)
+}
+
+/// The input a VirtualInputManager method sends, without a manager: what
+/// VirtualUser's key methods send on a client that never made one.
+fn virtual_input_event(
+    lua: &Lua, ctx: &WorldRef, args: MultiValue, operation: &str, playback: bool,
+) -> mlua::Result<MultiValue> {
     let args: Vec<Value> = args.into_iter().collect();
     let mut event = serde_json::Map::new();
     let mut key_for_text: Option<String> = None;
