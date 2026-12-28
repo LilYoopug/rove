@@ -18,12 +18,14 @@ const MAX_BYTECODE: usize = 512 * 1024;
 const MAX_SOURCE: u64 = 4 * 1024 * 1024;
 
 fn supported_header(bytecode: &[u8]) -> bool {
-    if bytecode.len() < 2 || !(4..=14).contains(&bytecode[0]) {
-        return false;
+    match bytecode {
+        // Version 3 has no type-information byte; the pinned parser (Tovek V3) reads it too.
+        [3, _, ..] => true,
+        // Luau versions 4 through 14 store a type-information version in byte 1.
+        // The pinned parser accepts versions 0 through 3, including version 0.
+        [4..=14, types, ..] => *types <= 3,
+        _ => false,
     }
-    // Luau versions 4 through 14 store a type-information version in byte 1.
-    // The pinned parser accepts versions 0 through 3, including version 0.
-    bytecode[1] <= 3
 }
 struct Temporary(PathBuf);
 impl Drop for Temporary {
@@ -240,7 +242,7 @@ fn locate_binary() -> Result<PathBuf, String> {
     let binary = root.join(
         pinned["binary"]
             .as_str()
-            .unwrap_or("vendor/Tovek/target/fastrel/luau-lifter"),
+            .unwrap_or("vendor/Tovek/target/release/luau-lifter"),
     );
     let contents = fs::read(&binary).map_err(|_| "pinned Tovek binary is unavailable")?;
     if !native_executable(&contents) {
@@ -325,7 +327,7 @@ fn run_tovek(bytecode: &[u8]) -> Result<String, String> {
         return Err("decompiler returned invalid or oversized source".into());
     }
     Ok(format!(
-        "-- Reconstructed locally by Tovek V2.7; original source may differ.\n{source}"
+        "-- Reconstructed locally by Tovek V3; original source may differ.\n{source}"
     ))
 }
 
@@ -359,10 +361,12 @@ mod tests {
 
     #[test]
     fn header_matches_pinned_tovek_parser_versions() {
+        assert!(supported_header(&[3, 0]));
         assert!(supported_header(&[4, 0]));
         assert!(supported_header(&[6, 3]));
         assert!(supported_header(&[14, 3]));
-        assert!(!supported_header(&[3, 3]));
+        assert!(!supported_header(&[2, 0]));
+        assert!(!supported_header(&[3]));
         assert!(!supported_header(&[15, 3]));
         assert!(!supported_header(&[6, 4]));
         assert!(!supported_header(&[6]));

@@ -193,7 +193,7 @@ toolchain, cmake and the SDK sysroot:
 ./bin/cargo build --release --bin rove --manifest-path rust-client/Cargo.toml --target-dir rust-client/target-arm
 ```
 
-The pinned Tovek decompiler binary is checked in, so `decompile()` works.
+The pinned Tovek V3 decompiler binary (macOS arm64) is checked in, so `decompile()` works; the Linux build is installed beside it (see `vendor/decompiler-installation.json`).
 
 ## memory work (Waves 1–5)
 

@@ -2,7 +2,7 @@
 
 the original notices stay with the files:
 
-- `vendor/Tovek/LICENSE.txt`: MIT notice for the optional Tovek decompiler. `vendor/decompiler-installation.json` records the locally validated revision and checksum; the backend executable is not bundled.
+- `vendor/Tovek/LICENSE.txt`: MIT notice for the optional Tovek decompiler (V3, tag `v3.0`; same MIT terms as V2.7). `vendor/decompiler-installation.json` records the locally validated revision and checksum; the backend executable is not bundled.
 - `vendor/luau`: official luau vm and compiler; `LICENSE.txt` and `lua_LICENSE.txt`.
 - `rust-runtime-sys/vendor/mlua-sys`: pinned rust ffi dependency, mit license; the small compatibility change is documented in `PATCHES.md`.
 - `rust-runtime-sys/vendor/luau-Require`: optional official luau require library, with its own license and pinned source record.
