@@ -2436,8 +2436,13 @@ pub(crate) struct ColliderMemo {
     // colliders are appended after all ordinary parts have been placed.
     mesh_floors: HashMap<u32, MeshFloor>,
     mesh_templates: MeshTemplates,
+    /// Mesh parts whose template build failed, by part: the record and size it
+    /// failed for, and how (see `MeshOutcome`).
+    mesh_outcomes: HashMap<Arc<str>, MeshOutcomeMemo, foldhash::fast::RandomState>,
     #[cfg(test)]
     template_hits: usize,
+    #[cfg(test)]
+    outcome_skips: usize,
     #[cfg(test)]
     disable_template: bool,
     #[cfg(test)]
@@ -2457,6 +2462,19 @@ pub(crate) struct ColliderMemo {
     /// The last build's surface and unanchored counts, to size this one.
     counts: [usize; 2],
 }
+
+/// A failed mesh build is a pure function of the part's record (its hull data
+/// and collision mode) and its collider's half size: the same record and size
+/// fail the same way, so the build is skipped instead of re-tessellated.
+struct MeshOutcomeMemo {
+    record: rove_client_core::world::RecordMark,
+    half: [u64; 3],
+    outcome: MeshOutcome,
+}
+
+/// Remembered failed mesh builds (about 80 bytes each); past this the memo
+/// starts over, which only costs the builds it saved.
+const MESH_OUTCOMES_MAX: usize = 65_536;
 
 struct WeldMemo {
     record: rove_client_core::world::RecordMark,
@@ -3122,6 +3140,31 @@ struct MeshTemplates {
     build: u64,
 }
 
+/// How a mesh's template build ends when it makes no template. Without this a
+/// scene at the 65,536-collider cap (Brookhaven) re-tessellated every mesh hull
+/// it could no longer place, on every rebuild (four a second), only to drop it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MeshOutcome {
+    /// A hull is unusable or nothing was emitted: the build always fails.
+    Invalid,
+    /// A valid build emits this many colliders (the first replaces the part's
+    /// own box). It fails only when they do not fit under the cap.
+    Colliders(usize),
+}
+
+impl MeshOutcome {
+    /// The build's result at `start` colliders, exactly as `build_into` would
+    /// decide it: the first collider replaces the part's box, and extra `j`
+    /// (1-based) is refused when the scene already holds 65,536, which it does
+    /// at that point when `start + j - 1 >= 65,536`.
+    fn fails_at(self, start: usize) -> bool {
+        match self {
+            MeshOutcome::Invalid => true,
+            MeshOutcome::Colliders(n) => n >= 2 && start + n - 2 >= 65_536,
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct MeshTemplateKey {
     source: usize,
@@ -3226,29 +3269,41 @@ impl MeshTemplate {
     // of local shapes and leave the parent box intact on a partial decode.
     fn build_into(hulls: &Arc<crate::physical_config::Hulls>, parent: &Collider,
         surfaces: &mut Vec<Collider>, index: usize, cache: &mut MeshTemplates) -> Option<()> {
+        Self::try_build_into(hulls,parent,surfaces,index,cache).ok()
+    }
+
+    /// `build_into`, saying how a failed build ends (see `MeshOutcome`).
+    fn try_build_into(hulls: &Arc<crate::physical_config::Hulls>, parent: &Collider,
+        surfaces: &mut Vec<Collider>, index: usize, cache: &mut MeshTemplates) -> Result<(), MeshOutcome> {
         const LIMIT: usize = MeshTemplates::MAX_PIECES;
         let half = parent.half;
         let frame = Collider::from_half(ShapeKind::Block,[0.;3],crate::physics_sender::IDENTITY,half,false);
-        let pieces = crate::owned_part_scene::MeshPiece::from_hulls(hulls)?;
+        let pieces = crate::owned_part_scene::MeshPiece::from_hulls(hulls).ok_or(MeshOutcome::Invalid)?;
         let mut local = Vec::new();
         let mut first = None;
         let start = surfaces.len();
         let mut overflow = false;
+        // Colliders the build emits; once over the cap only counted, so a
+        // failed build still learns its whole outcome (once per pair).
+        let mut emitted = 0usize;
         for piece in pieces {
             let valid = piece.walk(&frame,|c| {
+                emitted += 1;
+                if overflow { return; }
                 if first.is_some() && surfaces.len() >= 65_536 { overflow = true; return; }
                 let p = LocalPiece {kind:c.kind, center:c.center, rotation:c.rotation, half:c.half};
                 let collider = p.placed(parent);
                 if first.is_none() { first = Some(collider); } else { surfaces.push(collider); }
                 if local.len() < LIMIT { local.push(p); }
             });
-            if overflow || valid.is_none() { surfaces.truncate(start); return None; }
+            if valid.is_none() { surfaces.truncate(start); return Err(MeshOutcome::Invalid); }
         }
-        surfaces[index] = first?;
+        if overflow { surfaces.truncate(start); return Err(MeshOutcome::Colliders(emitted)); }
+        surfaces[index] = first.ok_or(MeshOutcome::Invalid)?;
         if surfaces.len()-start < LIMIT {
             cache.insert(Self {source:Arc::downgrade(hulls),half,pieces:local.into_boxed_slice(),used:0});
         }
-        Some(())
+        Ok(())
     }
 }
 
@@ -4105,22 +4160,44 @@ fn received_surfaces_near(
             source
         } else {
             let Some(node) = view.read_only_node(&id) else { continue };
-            let Some(hulls) = crate::owned_part_scene::MeshPiece::source(&node) else { continue };
             if rove_client_core::physics::OrientedBox::new(parent.center,parent.half,parent.rotation).is_err() {
                 continue;
             }
+            // The same record and size failed before: it fails again here
+            // (Brookhaven's scene sits at the collider cap, and every mesh past
+            // it was decoded and tessellated four times a second to be dropped).
+            let half = parent.half.map(|h| (h + 0.0).to_bits());
+            if memo.mesh_outcomes.get(&id).is_some_and(|m| m.record.is(&node) && m.half == half
+                && m.outcome.fails_at(start))
+            {
+                #[cfg(test)]
+                { memo.outcome_skips += 1; }
+                continue;
+            }
+            let failed = |outcomes: &mut HashMap<Arc<str>, MeshOutcomeMemo, foldhash::fast::RandomState>, outcome: MeshOutcome| {
+                if outcomes.len() >= MESH_OUTCOMES_MAX { outcomes.clear(); }
+                outcomes.insert(id.clone(), MeshOutcomeMemo { record: node.record_mark(), half, outcome });
+            };
+            let Some(hulls) = crate::owned_part_scene::MeshPiece::source(&node) else {
+                failed(&mut memo.mesh_outcomes, MeshOutcome::Invalid);
+                continue;
+            };
             #[cfg(test)]
             if memo.disable_template { memo.mesh_templates.clear(); }
             #[cfg(test)]
             if memo.single_template { memo.mesh_templates.keep_one(); }
             if let Some(template) = memo.mesh_templates.get(&hulls,parent.half) {
-                if start + template.pieces.len() - 1 > 65_536 { continue; }
+                if start + template.pieces.len() - 1 > 65_536 {
+                    failed(&mut memo.mesh_outcomes, MeshOutcome::Colliders(template.pieces.len()));
+                    continue;
+                }
                 surfaces[index as usize] = template.pieces[0].placed(&parent);
                 surfaces.extend(template.pieces[1..].iter().map(|p|p.placed(&parent)));
                 #[cfg(test)]
                 { memo.template_hits += 1; }
-            } else if MeshTemplate::build_into(&hulls,&parent,&mut surfaces,index as usize,
-                &mut memo.mesh_templates).is_none() {
+            } else if let Err(outcome) = MeshTemplate::try_build_into(&hulls,&parent,&mut surfaces,index as usize,
+                &mut memo.mesh_templates) {
+                failed(&mut memo.mesh_outcomes, outcome);
                 continue;
             }
             Arc::downgrade(&hulls)
@@ -10584,6 +10661,45 @@ mod tests {
         assert_eq!(full.len(),65_535);
         assert_eq!(full[0],parent);
         assert!(cache.entries.is_empty());
+    }
+
+    #[test]
+    fn remembered_mesh_outcomes_decide_builds_exactly_as_a_fresh_build() {
+        // A failed build's outcome, learned once, says whether a build at any
+        // other collider count fails, exactly as building it again would.
+        let value = serde_json::json!({"$bytes_hex":crate::physical_config::tests::platform_hex(5)});
+        let hulls = crate::physical_config::collision_hulls(&value,None).unwrap();
+        let parent = Collider::from_half(ShapeKind::Block,[30.,5.,0.],
+            [0.,0.,1.,0.,1.,0.,-1.,0.,0.],[12.,1.,2.],false);
+        let mut probe = vec![parent];
+        MeshTemplate::build_into(&hulls,&parent,&mut probe,0,&mut MeshTemplates::default()).unwrap();
+        let n = probe.len();
+        assert!(n >= 3);
+        // Learned over the cap: the whole count, though the build stopped early.
+        let mut over = vec![parent;65_536];
+        let outcome = MeshTemplate::try_build_into(&hulls,&parent,&mut over,0,&mut MeshTemplates::default()).unwrap_err();
+        assert_eq!(outcome,MeshOutcome::Colliders(n));
+        assert_eq!(over.len(),65_536);
+        for start in (65_536-n-2)..=(65_536+2) {
+            let mut fresh = vec![parent;start];
+            let built = MeshTemplate::build_into(&hulls,&parent,&mut fresh,0,&mut MeshTemplates::default());
+            assert_eq!(built.is_none(),outcome.fails_at(start),"start={start}");
+            if built.is_none() { assert_eq!(fresh,vec![parent;start]); }
+        }
+        // A template hit refuses the same starts the remembered outcome does.
+        for start in (65_536-n-2)..=(65_536+2) {
+            if outcome.fails_at(start) { assert!(start + n - 1 > 65_536,"start={start}"); }
+        }
+        // An unusable hull set fails at any size.
+        let mut bad = (*hulls).clone();
+        for hull in &mut bad.hulls { hull.truncate(3); }
+        let bad = Arc::new(bad);
+        let mut surfaces = vec![parent];
+        assert_eq!(MeshTemplate::try_build_into(&bad,&parent,&mut surfaces,0,&mut MeshTemplates::default()),
+            Err(MeshOutcome::Invalid));
+        assert_eq!(surfaces,vec![parent]);
+        assert!(MeshOutcome::Invalid.fails_at(0));
+        assert!(!MeshOutcome::Colliders(1).fails_at(70_000));
     }
 
     #[test]
