@@ -28,6 +28,9 @@ mod prediction_move_target;
 pub(crate) mod prediction_facing;
 #[path = "prediction_rewind.rs"]
 mod prediction_rewind;
+#[cfg(test)]
+#[path = "collider_rebuild_tests.rs"]
+mod collider_rebuild_tests;
 const DEFAULT_WORLD_BOUNDS: [f32; 6] = [-1.0e6, -1.0e6, -1.0e6, 1.0e6, 1.0e6, 1.0e6];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2356,6 +2359,32 @@ fn is_descendant_memo<'v>(
     distance.is_some_and(|d| d <= BOUND)
 }
 
+/// `is_descendant_memo` for a node visited from this view, starting from the
+/// parent its record holds (the parent `view.parent` would look up again).
+/// The first step answers from the memo without that lookup; otherwise the
+/// walk is `is_descendant_memo`'s own.
+fn node_is_descendant_memo<'v>(
+    view: &'v WorldView,
+    node: &ReadOnlyNode,
+    ancestor: &str,
+    known: &mut HashMap<&'v str, Option<usize>, foldhash::fast::RandomState>,
+) -> bool {
+    if node.id() == ancestor {
+        return true;
+    }
+    let rove_client_core::world::ReadOnlyField::Value(parent) = node.parent() else {
+        // No parent: the walk resolves to "not below" at its first step.
+        return false;
+    };
+    if parent == ancestor {
+        return true;
+    }
+    if let Some(&found) = known.get(parent) {
+        return found.is_some_and(|rest| 1 + rest <= 64);
+    }
+    is_descendant_memo(view, node.id(), ancestor, known)
+}
+
 fn is_descendant_of(view: &WorldView, id: &str, ancestor: &str) -> bool {
     if id == ancestor {
         return true;
@@ -2647,9 +2676,9 @@ impl ColliderMemo {
         // A collision index is local to one build. Keep the compact source
         // key alongside each part, including all pieces of a mesh floor.
         if !self.parts.is_empty() && world.len() != 0 {
-            for (id,part) in &self.parts {
+            for part in self.parts.values() {
                 if part.floor_index == u32::MAX { continue; }
-                let Some(key) = received_instance_key(id) else { continue };
+                let Some(key) = part.key else { continue };
                 world.set_support_key(part.floor_index,key);
                 if let Some(mesh) = self.mesh_floors.get(&part.floor_index) {
                     for i in mesh.extra.clone() { world.set_support_key(i,key); }
@@ -3120,6 +3149,35 @@ struct MemoEntry {
     collider: Option<Box<MemoCollider>>,
     /// Build stamp of the last build that saw the part.
     stamp: u32,
+    /// What the build reads from the record besides the collider.
+    facts: PartFacts,
+    /// `received_instance_key` of the id the entry is keyed by.
+    key: Option<u64>,
+}
+
+/// Reads a rebuild makes of every part record that depend on the record
+/// alone. Records are replaced, never edited, so they are kept with the
+/// record mark and read again only when it changes.
+#[derive(Clone, Copy, Debug)]
+struct PartFacts {
+    /// The Material code a floor records, when the record has one.
+    material: Option<u16>,
+    /// The record has PhysicalConfigData (a mesh collider source).
+    mesh: bool,
+    /// `SurfaceMotion::floor` can give motion or touch the center memo:
+    /// without these properties it returns None and changes nothing.
+    may_move: bool,
+}
+
+impl PartFacts {
+    fn of(node: &ReadOnlyNode) -> Self {
+        Self {
+            material: node.property("Material").map(|raw| surface_material(&raw)),
+            mesh: node.has_property("PhysicalConfigData"),
+            may_move: ["AssemblyCenterOfMass", "AssemblyLinearVelocity", "AssemblyAngularVelocity",
+                    "Velocity", "RotVelocity", "ReplicationPV"].iter().any(|key| node.has_property(key)),
+        }
+    }
 }
 
 // Repeated platforms and moving assemblies share a local-space tessellation.
@@ -3751,7 +3809,7 @@ fn received_surfaces_near(
             let (Some(root), Some(ws)) = (exclude_root, workspace) else { return };
             memo.pair_rules.insert(node.shared_id());
             if node.property_bool("Enabled") == Some(false)
-                || !is_descendant_memo(view, node.id(), ws, &mut in_workspace_known) { return; }
+                || !node_is_descendant_memo(view, &node, ws, &mut in_workspace_known) { return; }
             if let (Some(a), Some(b)) = (received_reference(node.property("Part0")),
                 received_reference(node.property("Part1"))) {
                 if a == root { blocked.insert(b); }
@@ -3766,7 +3824,7 @@ fn received_surfaces_near(
             return;
         }
         if mount_link(node.class_name()) {
-            if workspace.is_some_and(|ws| !is_descendant_memo(view, node.id(), ws, &mut in_workspace_known)) {
+            if workspace.is_some_and(|ws| !node_is_descendant_memo(view, &node, ws, &mut in_workspace_known)) {
                 return;
             }
             // Socket offsets also depend on ancestor frames, not just the
@@ -3815,7 +3873,7 @@ fn received_surfaces_near(
         // The server's session-local network id: Terrain is always server-owned.
         if node.class_name() == "Terrain" {
             memo.terrain_ids.push(node.shared_id());
-            if workspace.is_some_and(|ws| !is_descendant_memo(view, node.id(), ws, &mut in_workspace_known)) {
+            if workspace.is_some_and(|ws| !node_is_descendant_memo(view, &node, ws, &mut in_workspace_known)) {
                 return;
             }
             if terrain_owner.is_none() {
@@ -3937,8 +3995,10 @@ fn received_surfaces_near(
             return;
         }
         let mut old_index = u32::MAX;
-        let collider = match parts.get_mut(node.id()) {
-            Some(entry) => {
+        // One lookup per part: the entry stays borrowed for this visit.
+        let entry = match parts.entry(node.shared_id()) {
+            std::collections::hash_map::Entry::Occupied(slot) => {
+                let entry = slot.into_mut();
                 if !entry.record.is(&node) {
                     let updated = MemoCollider::of(part_collider(view, &node));
                     if previous.is_some() && entry.floor_index != u32::MAX
@@ -3951,6 +4011,7 @@ fn received_surfaces_near(
                     }
                     entry.collider = updated;
                     entry.record = node.record_mark();
+                    entry.facts = PartFacts::of(&node);
                 } else {
                     old_index = entry.floor_index;
                 }
@@ -3959,22 +4020,24 @@ fn received_surfaces_near(
                 entry.component = 0;
                 entry.welded_floor = false;
                 entry.inherits_motion = false;
-                entry.collider.as_deref().map(MemoCollider::collider)
+                entry
             }
-            None => {
-                let collider = part_collider(view, &node);
-                parts.insert(node.shared_id(), MemoEntry {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                let key = received_instance_key(slot.key());
+                slot.insert(MemoEntry {
                     component: 0,
                     welded_floor: false,
                     inherits_motion: false,
                     floor_index: u32::MAX,
                     record: node.record_mark(),
-                    collider: MemoCollider::of(collider),
+                    collider: MemoCollider::of(part_collider(view, &node)),
                     stamp,
-                });
-                collider
+                    facts: PartFacts::of(&node),
+                    key,
+                })
             }
         };
+        let collider = entry.collider.as_deref().map(MemoCollider::collider);
         if let Some((bounds, anchored)) = collider {
             // Keep excluded parts in the weld graph: a nonblocking root
             // can still place a collidable deck.
@@ -3983,23 +4046,25 @@ fn received_surfaces_near(
             // it is checked on every build (only for colliders).
             let in_character = exclude_character.is_some_and(|char_id| {
                 matches!(node.parent(), rove_client_core::world::ReadOnlyField::Value(p) if p == char_id)
-                    || is_descendant_memo(view, node.id(), char_id, &mut in_character_known)
+                    || node_is_descendant_memo(view, &node, char_id, &mut in_character_known)
             });
-            let in_workspace = workspace.is_none_or(|ws| is_descendant_memo(view, node.id(), ws, &mut in_workspace_known));
+            let in_workspace = workspace.is_none_or(|ws| node_is_descendant_memo(view, &node, ws, &mut in_workspace_known));
             if !in_character && in_workspace && surfaces.len() + unanchored.len() < 65_536 {
-                if node.has_property("PhysicalConfigData") {
+                if entry.facts.mesh {
                     let reuse = if previous.is_some() {
                         memo.mesh_floors.get(&old_index).map(|m| (old_index,m.extra.clone(),m.source.clone()))
                     } else { None };
                     mesh_parts.push((node.shared_id(),reuse));
                 }
                 if anchored {
-                    if let Some(raw) = node.property("Material") {
-                        record_material(materials, surfaces.len(), surface_material(&raw));
+                    if let Some(code) = entry.facts.material {
+                        record_material(materials, surfaces.len(), code);
                     }
-                    parts.get_mut(node.id()).unwrap().floor_index = surfaces.len() as u32;
-                    SurfaceMotion::collect(floor_motion, surfaces.len(),
-                        SurfaceMotion::floor(view, &node, (bounds.center,bounds.rotation), &mut memo.floor_centers));
+                    entry.floor_index = surfaces.len() as u32;
+                    if entry.facts.may_move {
+                        SurfaceMotion::collect(floor_motion, surfaces.len(),
+                            SurfaceMotion::floor(view, &node, (bounds.center,bounds.rotation), &mut memo.floor_centers));
+                    }
                     surfaces.push(bounds);
                 } else {
                     unanchored.push((bounds, node.shared_id()));
@@ -4119,10 +4184,13 @@ fn received_surfaces_near(
                     memo.floor_groups[word] |= 1u64 << (part.component % 64);
                 }
             }
-            if let Some(raw) = view.read_only_node(id).and_then(|node| node.property("Material")) {
-                record_material(materials, surfaces.len(), surface_material(&raw));
+            // The facts were read from this record in this build's scan.
+            let facts = parts.get(id).map(|part| part.facts);
+            if let Some(code) = facts.and_then(|f| f.material) {
+                record_material(materials, surfaces.len(), code);
             }
             SurfaceMotion::collect(floor_motion, surfaces.len(), inherited.or_else(|| {
+                if !facts?.may_move { return None; }
                 SurfaceMotion::floor(view, &view.read_only_node(id)?, (bounds.center,bounds.rotation), &mut memo.floor_centers)
             }));
             surfaces.push(bounds);
