@@ -19,6 +19,9 @@ const CLASS_METAL: u32 = 4u;
 const CLASS_FORCEFIELD: u32 = 5u;
 const CLASS_ICE: u32 = 6u;
 const CLASS_ROUGH: u32 = 7u;
+// Terrain water (terrain.rs): params.y WaterReflectance, params.w the waves
+// (size in sixteenths of a stud in the high nibble, speed in the low one).
+const CLASS_WATER: u32 = 8u;
 
 struct VertexIn {
     @location(0) position: vec3<f32>,
@@ -55,10 +58,30 @@ fn part_space(v: VertexIn) -> vec3<f32> {
     return v.position * v.scale + v.offset;
 }
 
+// Water's surface: height (studs, before the size) and its slope along x and z.
+fn wave(p: vec2<f32>, speed: f32) -> vec3<f32> {
+    let t = frame.camera.w * (0.35 + speed * 0.05);
+    var h = vec3<f32>(0.0);
+    let dirs = array<vec2<f32>, 3>(vec2<f32>(0.8, 0.6), vec2<f32>(-0.55, 0.83), vec2<f32>(0.2, -0.98));
+    let lengths = array<f32, 3>(19.0, 11.0, 6.5);
+    for (var i = 0; i < 3; i = i + 1) {
+        let k = 6.2832 / lengths[i];
+        let a = 1.0 / f32(i + 1);
+        let phase = dot(dirs[i], p) * k + t * sqrt(k * 9.8) * 0.6;
+        h = h + vec3<f32>(a * sin(phase), a * k * cos(phase) * dirs[i].x, a * k * cos(phase) * dirs[i].y);
+    }
+    return h * 0.55;
+}
+
 @vertex
 fn vs_main(v: VertexIn) -> VertexOut {
     let local = part_space(v);
-    let world = v.origin + rotate(v.rotation, local);
+    var world = v.origin + rotate(v.rotation, local);
+    if (v.params.x == CLASS_WATER && v.normal.y > 0.5) {
+        // The surface rises and falls with the waves (off on low quality: size 0).
+        let size = f32(v.params.w >> 4u) / 15.0;
+        world.y = world.y + wave(world.xz, f32(v.params.w & 15u) / 15.0 * 100.0).x * size;
+    }
     // Normals go through the inverse scale (a flattened sphere's normals tilt).
     let s = select(v.scale, vec3<f32>(0.0001), abs(v.scale) < vec3<f32>(0.0001));
     let local_normal = normalize(v.normal / s);
@@ -620,7 +643,8 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     let foot = max(length(dlx), length(dly));
     // Curved where the normal turns from pixel to pixel (a radius under ~500 studs).
     let bend = length(dpdxFine(ln)) + length(dpdyFine(ln));
-    let d = surface(in.params.w, in.local, ln, foot, level, bend > foot * 0.002);
+    // Water's params.w holds its waves, not a pattern.
+    let d = surface(select(in.params.w, 0u, mat_class == CLASS_WATER), in.local, ln, foot, level, bend > foot * 0.002);
     let dwx = dpdxFine(in.world);
     let dwy = dpdyFine(in.world);
     let dhx = dpdxFine(d.height);
@@ -648,6 +672,9 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     let to_cam = frame.camera.xyz - in.world;
     let dist = length(to_cam);
     let v = to_cam / max(dist, 0.0001);
+    if (mat_class == CLASS_WATER) {
+        return water(in, n, v, dist);
+    }
     var albedo = to_linear(in.color.rgb) * d.tint;
     var alpha = in.color.a;
 
@@ -736,6 +763,42 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     if ((flags & FLAG_SELECTED) != 0u) {
         color = mix(color, frame.highlight.rgb, 0.22) + frame.highlight.rgb * 0.25 * pow(1.0 - ndv, 2.0);
     }
+    color = mix(color, frame.fog_color.rgb, fog_amount(dist));
+    return vec4<f32>(finish(color), alpha);
+}
+
+// Terrain water: its colour lit like a surface, the sky reflected by the
+// Fresnel term (WaterReflectance), the sun's glint, ripples from the waves,
+// more opaque at grazing angles.
+fn water(in: VertexOut, face: vec3<f32>, v: vec3<f32>, dist: f32) -> vec4<f32> {
+    let size = f32(in.params.w >> 4u) / 15.0;
+    let speed = f32(in.params.w & 15u) / 15.0 * 100.0;
+    var n = face;
+    if (abs(face.y) > 0.3) {
+        // Ripples: the waves' slope plus finer detail, fading with distance.
+        let w = wave(in.world.xz, speed) * (0.25 + size * 1.5);
+        let fine = wave(in.world.zx * 2.7 + vec2<f32>(13.0, 7.0), speed * 1.6) * (0.08 + size * 0.4);
+        let fade = 1.0 - smoothstep(80.0, 600.0, dist);
+        n = normalize(face + sign(face.y) * vec3<f32>(-(w.y + fine.z), 0.0, -(w.z + fine.y)) * fade);
+    }
+    let albedo = to_linear(in.color.rgb);
+    let l = frame.light_dir.xyz;
+    let ndl = max(dot(n, l), 0.0);
+    var shadow = 1.0;
+    if (ndl > 0.0) {
+        shadow = shadow_at(in.world, face);
+    }
+    let ambient = frame.ambient.rgb * 0.6 + frame.outdoor.rgb * 0.9;
+    var color = albedo * (ambient + frame.light_color.rgb * (0.35 + 0.65 * ndl) * shadow);
+    let ndv = max(dot(n, v), 0.0);
+    let fresnel = 0.02 + 0.98 * pow(1.0 - ndv, 5.0);
+    let reflectance = f32(in.params.y) / 255.0;
+    let sky = sky_color(reflect(-v, n));
+    color = mix(color, sky, clamp(fresnel * reflectance * 0.9 + 0.05 * reflectance, 0.0, 1.0));
+    let h = normalize(l + v);
+    // A small sharp glint: the ripples break it into sparkles rather than a soft patch.
+    color = color + frame.light_color.rgb * pow(max(dot(n, h), 0.0), 1600.0) * 4.0 * shadow * reflectance;
+    let alpha = clamp(in.color.a + fresnel * (1.0 - in.color.a) * reflectance, 0.0, 1.0);
     color = mix(color, frame.fog_color.rgb, fog_amount(dist));
     return vec4<f32>(finish(color), alpha);
 }

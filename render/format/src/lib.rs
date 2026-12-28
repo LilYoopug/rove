@@ -28,6 +28,8 @@
 
 pub use state::{Applied, CharState, Scene, SceneCharacter, ScenePart};
 
+pub mod terrain;
+
 /// The first bytes of every frame.
 pub const MAGIC: [u8; 4] = *b"RSC1";
 /// The payload layouts below. Readers refuse other versions.
@@ -59,6 +61,8 @@ pub mod caps {
     pub const CLOCK: &str = "clock";
     /// `Record::CharState` for the local character.
     pub const CHAR_STATE: &str = "char_state";
+    /// `Record::Terrain`, `TerrainBlock` and `TerrainDel` (smooth terrain, `terrain.rs`).
+    pub const TERRAIN: &str = "terrain";
 }
 
 /// Record tags.
@@ -83,6 +87,12 @@ pub mod tag {
     pub const FOCUS: u8 = 0x31;
     /// When the worker built the frame (its own clock).
     pub const CLOCK: u8 = 0x40;
+    /// Terrain's water and material colours.
+    pub const TERRAIN: u8 = 0x50;
+    /// One 16^3 block of terrain voxels.
+    pub const TERRAIN_BLOCK: u8 = 0x51;
+    /// A block of terrain left the view (or is all air now).
+    pub const TERRAIN_DEL: u8 = 0x52;
 }
 
 /// `Record::CharState` flag bits.
@@ -359,6 +369,13 @@ pub enum Record {
         gravity: f32,
         hip_height: f32,
     },
+    /// Terrain's water and material colours (`terrain::TerrainLook`).
+    Terrain(terrain::TerrainLook),
+    /// One block of terrain voxels (block coordinates: voxel / 16), as runs
+    /// (`terrain::encode_runs`). Replaces what the viewer held there.
+    TerrainBlock { key: [i32; 3], runs: Vec<u8> },
+    /// A block of terrain the viewer drops.
+    TerrainDel { key: [i32; 3] },
     /// A record this version doesn't know (kept so a frame can be passed on).
     Unknown { tag: u8, payload: Vec<u8> },
 }
@@ -472,6 +489,9 @@ fn tag_of(record: &Record) -> u8 {
         Record::Focus { .. } => tag::FOCUS,
         Record::Clock { .. } => tag::CLOCK,
         Record::CharState { .. } => tag::CHAR_STATE,
+        Record::Terrain(_) => tag::TERRAIN,
+        Record::TerrainBlock { .. } => tag::TERRAIN_BLOCK,
+        Record::TerrainDel { .. } => tag::TERRAIN_DEL,
         Record::Unknown { tag, .. } => *tag,
     }
 }
@@ -574,6 +594,27 @@ fn payload(record: &Record, out: &mut Vec<u8>) {
             put_f32(out, *jump_height);
             put_f32(out, *gravity);
             put_f32(out, *hip_height);
+        }
+        Record::Terrain(t) => {
+            out.extend_from_slice(&t.water_color);
+            out.push(t.water_transparency);
+            out.push(t.water_reflectance);
+            put_f32(out, t.wave_size);
+            put_f32(out, t.wave_speed);
+            for c in &t.colors {
+                out.extend_from_slice(c);
+            }
+        }
+        Record::TerrainBlock { key, runs } => {
+            for k in key {
+                out.extend_from_slice(&k.to_le_bytes());
+            }
+            out.extend_from_slice(&runs[..runs.len().min(terrain::MAX_RUN_BYTES)]);
+        }
+        Record::TerrainDel { key } => {
+            for k in key {
+                out.extend_from_slice(&k.to_le_bytes());
+            }
         }
         Record::Unknown { payload, .. } => out.extend_from_slice(&payload[..payload.len().min(u16::MAX as usize)]),
     }
@@ -817,6 +858,27 @@ fn record(tag: u8, payload: &[u8]) -> Result<Record, Error> {
                 gravity: r.f32()?,
                 hip_height: r.f32()?,
             },
+            tag::TERRAIN => {
+                let water_color = r.rgb()?;
+                let water_transparency = r.u8()?;
+                let water_reflectance = r.u8()?;
+                let wave_size = r.f32()?;
+                let wave_speed = r.f32()?;
+                let mut colors = [[0u8; 3]; terrain::MATERIAL_COUNT];
+                for c in colors.iter_mut() {
+                    *c = r.rgb()?;
+                }
+                Record::Terrain(terrain::TerrainLook { water_color, water_transparency, water_reflectance, wave_size, wave_speed, colors })
+            }
+            tag::TERRAIN_BLOCK => {
+                let key = [r.u32()? as i32, r.u32()? as i32, r.u32()? as i32];
+                let rest = payload.len() - 12;
+                if rest > terrain::MAX_RUN_BYTES {
+                    return Err(Error::BadRecord(tag));
+                }
+                Record::TerrainBlock { key, runs: r.take(rest)?.to_vec() }
+            }
+            tag::TERRAIN_DEL => Record::TerrainDel { key: [r.u32()? as i32, r.u32()? as i32, r.u32()? as i32] },
             other => return Ok(Record::Unknown { tag: other, payload: payload.to_vec() }),
         })
     })()
@@ -1250,6 +1312,8 @@ mod state {
         pub clock: Option<(u64, u32)>,
         /// The local character's movement (the newest `CharState`).
         pub char_state: Option<CharState>,
+        /// Smooth terrain (`caps: ["terrain"]`).
+        pub terrain: terrain::TerrainState,
     }
 
     /// The local character's movement parameters (a `CharState` record).
@@ -1371,6 +1435,23 @@ mod state {
                             gravity: *gravity,
                             hip_height: *hip_height,
                         });
+                    }
+                    Record::Terrain(look) => {
+                        self.terrain.look = *look;
+                        done.changed += 1;
+                    }
+                    Record::TerrainBlock { key, runs } => {
+                        if terrain::runs_are_air(runs) {
+                            self.terrain.blocks.remove(key);
+                        } else {
+                            self.terrain.blocks.insert(*key, runs.clone());
+                        }
+                        done.changed += 1;
+                    }
+                    Record::TerrainDel { key } => {
+                        if self.terrain.blocks.remove(key).is_some() {
+                            done.removed += 1;
+                        }
                     }
                     Record::Unknown { .. } => {}
                 }
@@ -1494,6 +1575,9 @@ mod tests {
                 Record::Focus { position: [0.0, 5.0, 0.0], radius: 256.0 },
                 Record::Clock { server_us: 9_876_543_210, frame: 4242 },
                 Record::CharState { id: 3, flags: char_flags::USE_JUMP_POWER | char_flags::AUTO_ROTATE, state: 8, walk_speed: 16.0, jump_power: 50.0, jump_height: 7.2, gravity: 196.2, hip_height: 2.0 },
+                Record::Terrain(terrain::TerrainLook { water_color: [1, 2, 3], wave_size: 0.4, ..terrain::TerrainLook::default() }),
+                Record::TerrainBlock { key: [-3, 0, 70_000], runs: terrain::encode_runs(&vec![terrain::Voxel { material: 8, solid: 200, water: 9 }; terrain::BLOCK_VOXELS]) },
+                Record::TerrainDel { key: [i32::MIN, -1, i32::MAX] },
                 Record::CharacterDel { id: 3 },
                 Record::PartDel { id: 1 },
             ],
@@ -1524,6 +1608,32 @@ mod tests {
         for (a, b) in frame.records.iter().zip(&back.records) {
             assert!(close(a, b), "{a:?} != {b:?}");
         }
+    }
+
+    #[test]
+    fn terrain_blocks_apply_replace_and_leave() {
+        use terrain::{encode_runs, Voxel, BLOCK_VOXELS};
+        let rock = encode_runs(&vec![Voxel { material: 8, solid: 255, water: 0 }; BLOCK_VOXELS]);
+        let air = encode_runs(&vec![Voxel::AIR; BLOCK_VOXELS]);
+        let mut scene = Scene::new();
+        let f = |cursor, records| Frame { flags: if cursor == 1 { FLAG_RESET } else { 0 }, generation: 1, cursor, records };
+        scene.apply(&decode(&encode(&f(1, vec![Record::TerrainBlock { key: [0, 0, 0], runs: rock.clone() }, Record::TerrainBlock { key: [1, 0, 0], runs: rock.clone() }]))).unwrap());
+        assert_eq!(scene.terrain.blocks.len(), 2);
+        // An all-air block and a delete both leave nothing behind.
+        scene.apply(&f(2, vec![Record::TerrainBlock { key: [0, 0, 0], runs: air }, Record::TerrainDel { key: [1, 0, 0] }]));
+        assert!(scene.terrain.blocks.is_empty());
+        // Oversized runs are refused, not truncated.
+        let mut bytes = encode(&f(3, vec![Record::TerrainDel { key: [0; 3] }]));
+        let big = vec![0u8; terrain::MAX_RUN_BYTES + 13];
+        bytes[20..24].copy_from_slice(&2u32.to_le_bytes());
+        bytes.push(tag::TERRAIN_BLOCK);
+        bytes.extend_from_slice(&(big.len() as u16).to_le_bytes());
+        bytes.extend_from_slice(&big);
+        assert_eq!(decode(&bytes), Err(Error::BadRecord(tag::TERRAIN_BLOCK)));
+        // A reset drops the terrain too.
+        scene.apply(&f(4, vec![Record::TerrainBlock { key: [5, 5, 5], runs: rock }]));
+        scene.apply(&Frame { flags: FLAG_RESET, generation: 1, cursor: 5, records: vec![] });
+        assert!(scene.terrain.blocks.is_empty());
     }
 
     #[test]

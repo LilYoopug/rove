@@ -22,10 +22,12 @@ struct Store {
     bytes: usize,
     limit: usize,
     dropped: u64,
+    /// Moves on with every `reset`: a reader of `packets_since` starts over.
+    epoch: u64,
 }
 
 static STORE: LazyLock<Mutex<Store>> = LazyLock::new(|| {
-    Mutex::new(Store { packets: Vec::new(), bytes: 0, limit: SESSION_LIMIT, dropped: 0 })
+    Mutex::new(Store { packets: Vec::new(), bytes: 0, limit: SESSION_LIMIT, dropped: 0, epoch: 1 })
 });
 
 /// Start a new session's store (save sessions keep more).
@@ -34,6 +36,7 @@ pub fn reset(save_session: bool) {
         store.packets = Vec::new();
         store.bytes = 0;
         store.dropped = 0;
+        store.epoch += 1;
         store.limit = if save_session { SAVE_LIMIT } else { SESSION_LIMIT };
     }
 }
@@ -53,6 +56,16 @@ pub fn observe_cluster(payload: &[u8]) {
 /// (packets kept, bytes kept, packets dropped over the limit)
 pub fn stats() -> (usize, usize, u64) {
     STORE.lock().map_or((0, 0, 0), |s| (s.packets.len(), s.bytes, s.dropped))
+}
+
+/// The kept packets from index `from` on, at most `max` of them, for a
+/// reader that has read the ones before (the live 3D view): the store's epoch
+/// and the packets. A reader whose epoch is not the store's starts again at 0.
+pub fn packets_since(epoch: u64, from: usize, max: usize) -> (u64, usize, Vec<Vec<u8>>) {
+    let Ok(store) = STORE.lock() else { return (epoch, from, Vec::new()) };
+    let from = if store.epoch == epoch { from.min(store.packets.len()) } else { 0 };
+    let end = from.saturating_add(max).min(store.packets.len());
+    (store.epoch, from, store.packets[from..end].to_vec())
 }
 
 /// A copy of the kept cluster packets, oldest first.
@@ -602,6 +615,17 @@ fn write_entry(grid: &mut Grid, entry: &ClusterEntry) {
         }
         by += block;
     }
+}
+
+/// One full-resolution chunk of a cluster packet: log2 of its side in
+/// voxels, its position (units of its side) and its voxels (X fastest, then
+/// Z, then Y), or `None` when the chunk is all air.
+pub type ClusterChunk = (u8, [i32; 3], Option<Vec<Voxel>>);
+
+/// The full-resolution chunks of one cluster packet, in order (coarser LOD
+/// chunks are left out, as `apply_cluster_packet` leaves them out).
+pub fn cluster_chunks(packet: &[u8]) -> Result<Vec<ClusterChunk>, String> {
+    Ok(cluster_entries(packet, false)?.0.into_iter().map(|e| (e.log2, e.position, e.cells)).collect())
 }
 
 /// Apply one cluster packet (id 141) to `grid`. Only full-resolution (LOD 0)

@@ -102,6 +102,8 @@ pub enum MeshKey {
     /// A mesh asset's simplified triangles (`simplify`), for parts small on
     /// screen: the same vertices, a fraction of the triangles.
     AssetLow(u64),
+    /// One region's terrain of one material (`terrain::mesh_key`).
+    Terrain(u64),
 }
 
 impl MeshKey {
@@ -145,7 +147,7 @@ impl MeshKey {
             MeshKey::BallLow => sphere(12, 8),
             MeshKey::CylinderXLow => cylinder(true, 12),
             MeshKey::CylinderYLow => cylinder(false, 12),
-            MeshKey::Asset(_) | MeshKey::AssetLow(_) => return None,
+            MeshKey::Asset(_) | MeshKey::AssetLow(_) | MeshKey::Terrain(_) => return None,
         })
     }
 }

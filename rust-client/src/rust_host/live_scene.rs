@@ -68,6 +68,8 @@ const ROSTER_REFRESH: Duration = Duration::from_secs(1);
 /// budget can be gone before the first of them, and the view would then
 /// never fill in (a snapshot stuck at a few hundred parts, `more` forever).
 const MIN_CHANGED: usize = 256;
+/// What a pull spends at most reading newly arrived terrain packets.
+const TERRAIN_BUDGET: Duration = Duration::from_millis(2);
 const MIN_FRESH: usize = 256;
 
 /// What a subscription culls around.
@@ -104,6 +106,8 @@ pub(crate) struct Caps {
     pub clock: bool,
     /// `CharState` for the local character.
     pub char_state: bool,
+    /// Smooth terrain (`Terrain`, `TerrainBlock`, `TerrainDel`).
+    pub terrain: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -162,6 +166,9 @@ pub(crate) struct FrameStats {
     /// Where the build's time went (µs): the scalar records and culling, parts
     /// that left or changed, new parts, and the rest (characters, counts).
     pub phase_us: [u32; 4],
+    /// Terrain blocks the viewer holds (as of the frame it acknowledged), and ones in range still to send.
+    pub terrain_blocks: usize,
+    pub terrain_waiting: usize,
 }
 
 /// One built frame.
@@ -291,6 +298,8 @@ pub(crate) struct Tracker {
     /// Cumulative cost of settling parts: pose reads (ns, count), look
     /// reads (ns, count).
     pub(crate) reads: [u64; 4],
+    /// The session's terrain, read once a view asks for it.
+    pub(crate) terrain: Option<super::live_terrain::Feed>,
 }
 
 /// This thread's CPU time in ns (0 where it can't be read): costs that
@@ -1493,6 +1502,8 @@ pub(crate) struct View {
     char_state_sent: Option<(u64, Instant)>,
     /// Frames built (the `Clock` record's counter).
     frames: u32,
+    /// Terrain blocks the viewer holds (`caps.terrain`).
+    terrain: super::live_terrain::TerrainView,
 }
 
 /// What the build reads from the world for the scalar records.
@@ -1603,6 +1614,7 @@ impl View {
             char_eids: HashMap::default(),
             char_state_sent: None,
             frames: 0,
+            terrain: Default::default(),
         }
     }
 
@@ -1644,6 +1656,7 @@ impl View {
         self.meshes.clear();
         self.char_eids.clear();
         self.char_state_sent = None;
+        self.terrain.restart();
     }
 
     fn commit(&mut self, pending: Pending) {
@@ -1691,8 +1704,11 @@ impl View {
     /// next frame within `max_bytes` and `budget`.
     pub(crate) fn pull(&mut self, tracker: &mut Tracker, world: &WorldRef, ack: u64, max_bytes: usize, generation: u32, budget: Duration) -> Built {
         match self.pending.take() {
-            Some(pending) if ack == pending.cursor && ack != 0 => self.commit(pending),
-            _ if ack == self.committed.cursor => {}
+            Some(pending) if ack == pending.cursor && ack != 0 => {
+                self.terrain.commit();
+                self.commit(pending)
+            }
+            _ if ack == self.committed.cursor => self.terrain.drop_pending(),
             _ => self.restart(),
         }
         self.build(tracker, world, max_bytes, generation, budget)
@@ -1758,6 +1774,17 @@ impl View {
         });
         if focus_moved && put!(writer, Record::Focus { position: focus, radius }, full) {
             pending.focus = Some((focus, radius));
+        }
+
+        // Terrain around the focus, within a share of the frame (`live_terrain`).
+        if settings.caps.terrain {
+            let feed = tracker.terrain.get_or_insert_with(super::live_terrain::Feed::new);
+            let caught_up = feed.advance(Instant::now() + TERRAIN_BUDGET);
+            let look = if feed.is_empty() { None } else { super::live_terrain::look(&w) };
+            let sent = self.terrain.build(feed, look, &mut writer, focus, super::live_terrain::radius_for(radius), &mut full);
+            stats.terrain_blocks = self.terrain.held();
+            stats.terrain_waiting = sent.waiting;
+            more |= sent.waiting > 0 || !caught_up;
         }
 
         // What should be in view: the nearest parts within the radius and the

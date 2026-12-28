@@ -34,6 +34,7 @@ pub mod recording;
 pub mod shadows;
 pub mod sky;
 pub mod synth;
+pub mod terrain;
 
 #[cfg(feature = "native")]
 pub mod native;
@@ -231,6 +232,10 @@ pub struct Stats {
     pub shadow_map: u32,
     pub width: u32,
     pub height: u32,
+    /// Terrain blocks held, regions meshed, and regions in range still to mesh.
+    pub terrain_blocks: u32,
+    pub terrain_regions: u32,
+    pub terrain_waiting: u32,
 }
 
 const SELECTION_RGBA: [u8; 4] = [25, 153, 255, 255];
@@ -294,6 +299,8 @@ pub struct SceneView {
     /// moves with the character from there, so a camera worked out from the last
     /// frame's root doesn't trail the character by a frame.
     external_anchor: Option<Vec3>,
+    /// Smooth terrain's meshes (`terrain.rs`).
+    pub terrain: terrain::TerrainView,
 }
 
 impl Default for SceneView {
@@ -330,6 +337,7 @@ impl Default for SceneView {
             hide_local: false,
             material_cap: materials::detail::FULL,
             external_anchor: None,
+            terrain: terrain::TerrainView::new(),
         }
     }
 }
@@ -402,6 +410,7 @@ impl SceneView {
             self.rig.clear();
             self.members.clear();
             self.drawn.clear();
+            self.terrain.clear();
         }
         // The worker's clock, when the frame carries it (it comes first).
         let clock = frame.records.iter().find_map(|r| match r {
@@ -426,6 +435,7 @@ impl SceneView {
                     self.rig_dirty = true;
                 }
                 Record::Character { .. } | Record::CharacterDel { .. } => self.rig_dirty = true,
+                Record::TerrainBlock { key, .. } | Record::TerrainDel { key } => self.terrain.block_changed(*key),
                 Record::PartPose { id, pose } if !reset => {
                     if let Some(p) = self.scene.parts.get(id) {
                         if p.group != 0 {
@@ -484,7 +494,11 @@ impl SceneView {
                 let pos = Vec3::from(p.pose.position);
                 let yaw = camera::yaw_of(quat(p.pose.rotation));
                 let picks = &self.picks;
-                let world = |o: Vec3, d: Vec3, max: f32| picking::clearance(&picking::Ray { origin: o, dir: d }, picks.iter()).filter(|h| *h <= max);
+                let (terrain, ground) = (&self.terrain, &self.scene.terrain);
+                let world = |o: Vec3, d: Vec3, max: f32| {
+                    let part = picking::clearance(&picking::Ray { origin: o, dir: d }, picks.iter());
+                    nearer(part, terrain.raycast(ground, o, d, max)).filter(|h| *h <= max)
+                };
                 self.predictor.server_sample(t, pos, yaw, &world);
             }
         } else if self.predicted_root != 0 {
@@ -690,7 +704,11 @@ impl SceneView {
                 let stream = self.interp.pose(p.id, t).unwrap_or(p.pose);
                 let centre = Vec3::from(stream.position);
                 let near: Vec<&picking::Target> = self.picks.iter().filter(|k| k.solid && (k.centre - centre).length() < 48.0 + k.half.length()).collect();
-                let world = |o: Vec3, d: Vec3, max: f32| picking::clearance(&picking::Ray { origin: o, dir: d }, near.iter().copied()).filter(|h| *h <= max);
+                let (terrain, ground) = (&self.terrain, &self.scene.terrain);
+                let world = |o: Vec3, d: Vec3, max: f32| {
+                    let part = picking::clearance(&picking::Ray { origin: o, dir: d }, near.iter().copied());
+                    nearer(part, terrain.raycast(ground, o, d, max)).filter(|h| *h <= max)
+                };
                 let root = self.predictor.step(now, Some((centre, camera::yaw_of(quat(stream.rotation)))), &world);
                 if let Some(r) = root {
                     self.drawn.insert(p.id, format::Pose { position: r.position.to_array(), rotation: self.predictor.rotation().to_array() });
@@ -822,7 +840,7 @@ impl SceneView {
             return;
         }
         let ray = picking::Ray { origin: target, dir: along / dist };
-        if let Some(hit) = picking::clearance(&ray, &self.picks) {
+        if let Some(hit) = nearer(picking::clearance(&ray, &self.picks), self.terrain.raycast(&self.scene.terrain, ray.origin, ray.dir, dist)) {
             if hit < dist {
                 self.camera.eye = target + ray.dir * (hit - 0.4).max(0.5);
             }
@@ -848,6 +866,7 @@ impl SceneView {
         let t = self.draw_time;
         let hidden_group = if self.hide_local { self.scene.local_character().map(|c| c.id) } else { None };
         let clock = self.last_now.unwrap_or(0.0);
+        self.terrain.step(&self.scene.terrain, eye, quality);
         let view_proj = self.camera.view_projection();
         let shadows_on = env.shadows && quality.shadow_size() > 0;
         let reach = quality.shadow_reach();
@@ -856,7 +875,7 @@ impl SceneView {
         let cull = cull::Cull::new(view_proj, eye, self.camera.fov_y, self.viewport.1, quality.lod_pixels(), quality.low_poly_pixels(), shadows_on.then_some((light, texel)));
         let glow_pass = quality == Quality::High;
         let material_detail = materials::quality_level(quality).min(self.material_cap);
-        let SceneView { scene, interp, mesh_info, failed, lods, arrived, list, picks, buckets, blend, shadow_buckets, glow_buckets, keys, selected_part, drawn, .. } = self;
+        let SceneView { scene, interp, mesh_info, failed, lods, arrived, list, picks, buckets, blend, shadow_buckets, glow_buckets, keys, selected_part, drawn, terrain, .. } = self;
         list.clear();
         picks.clear();
         blend.clear();
@@ -1016,6 +1035,24 @@ impl SceneView {
                 }
             }
         }
+        // Terrain: opaque by material, water with the see-through parts. Its
+        // regions cast shadows and, on high, hide the glow like any big part.
+        terrain.draw(&scene.terrain.look, eye, view_proj, quality, |key, inst, blended, d2| {
+            if blended {
+                blend.push((d2, u32::MAX, key, true, inst));
+                return;
+            }
+            if inst.params[3] == materials::pattern::LAVA {
+                glowing = true;
+            }
+            if shadows_on {
+                shadow_buckets.entry(key).or_default().push(inst);
+            }
+            buckets.entry((false, false, key)).or_default().push((d2.max(0.0).sqrt(), u32::MAX, inst));
+            if glow_pass {
+                glow_buckets.entry((false, key)).or_default().push(inst);
+            }
+        });
         list.glowing = glowing;
         keys.clear();
         keys.extend(buckets.iter().filter(|(_, v)| !v.is_empty()).map(|(k, _)| *k));
@@ -1086,7 +1123,12 @@ impl SceneView {
     /// camera pass) and the point of the world where it meets it.
     pub fn pick_point(&self, x: f32, y: f32) -> Option<(String, Vec3)> {
         let ray = self.screen_ray(x, y)?;
-        let (id, along) = picking::nearest(&ray, self.picks.iter().filter(|t| t.solid))?;
+        let part = picking::nearest(&ray, self.picks.iter().filter(|t| t.solid));
+        let ground = self.terrain.raycast(&self.scene.terrain, ray.origin, ray.dir, part.map_or(4096.0, |p| p.1));
+        if let Some(along) = ground.filter(|g| part.is_none_or(|p| *g < p.1)) {
+            return Some((String::new(), ray.origin + ray.dir * along));
+        }
+        let (id, along) = part?;
         let part = self.scene.parts.get(&id)?;
         Some((part.instance.clone(), ray.origin + ray.dir * along))
     }
@@ -1107,7 +1149,8 @@ impl SceneView {
         if dir == Vec3::ZERO || !origin.is_finite() {
             return None;
         }
-        picking::clearance(&picking::Ray { origin, dir }, self.picks.iter()).filter(|d| *d <= max)
+        let part = picking::clearance(&picking::Ray { origin, dir }, self.picks.iter());
+        nearer(part, self.terrain.raycast(&self.scene.terrain, origin, dir, max)).filter(|d| *d <= max)
     }
 
     /// A world point on the canvas: CSS pixels and whether it is in front of the camera and on
@@ -1188,6 +1231,14 @@ fn push_batches(instances: &mut Vec<Instance>, batches: &mut Vec<Batch>, key: Me
     let start = instances.len() as u32;
     instances.extend_from_slice(insts);
     batches.push(Batch { key, two_sided, start, count: insts.len() as u32 });
+}
+
+/// The nearer of two hits.
+fn nearer(a: Option<f32>, b: Option<f32>) -> Option<f32> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
 }
 
 fn selection_box(lines: &mut Vec<LineVertex>, centre: Vec3, rotation: Quat, half: Vec3) {
@@ -1459,6 +1510,12 @@ impl Viewer {
         let started = clock_ms();
         let uniforms = self.view.build(self.quality, self.renderer.encode_srgb);
         self.build_ms = smooth(self.build_ms, clock_ms() - started, 0.1);
+        for (key, mesh) in self.view.terrain.uploads.drain(..) {
+            match mesh {
+                Some(mesh) => self.renderer.upload_mesh(&self.gpu.device, key, &mesh),
+                None => self.renderer.remove_mesh(key),
+            }
+        }
         let shadows = uniforms.light_color[3] > 0.5;
         let list = &self.view.list;
         for b in list.opaque.iter().chain(&list.blended).chain(&list.shadow).chain(&list.glow) {
@@ -1566,6 +1623,9 @@ impl Viewer {
             shadow_map: if self.quality.shadow_size() > 0 { self.renderer.shadow_size() } else { 0 },
             width: self.width,
             height: self.height,
+            terrain_blocks: self.view.terrain.stats.blocks,
+            terrain_regions: self.view.terrain.stats.regions,
+            terrain_waiting: self.view.terrain.stats.waiting,
         }
     }
 }
