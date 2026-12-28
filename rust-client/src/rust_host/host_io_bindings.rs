@@ -883,6 +883,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
       local networkStart, networkAbandon, socketRead = __network_start, __network_abandon, __socket_read
       __network_start, __network_abandon, __socket_read = nil, nil, nil
       local isyieldable, yield = coroutine.isyieldable, coroutine.yield
+      local bufferToString = buffer.tostring
       local rawInput = rconsoleinput
       rconsoleinput = function()
         local waitMarker, id = rawInput()
@@ -974,7 +975,9 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         assert(type(method)=="string","HTTP method must be text"); method=string.upper(method)
         assert(methods[method],"Invalid HTTP method")
         local req={operation="http",Url=options.Url,Method=method,Headers=mergeHeaders(options.Headers,options.Cookies),Identify=identify==true,RobloxHeaders=robloxHeaders==true}
-        if options.Body~=nil then req.BodyBase64=base64encode(options.Body) end
+        local body=options.Body
+        if type(body)=="buffer" then body=bufferToString(body) end
+        if body~=nil then req.BodyBase64=base64encode(body) end
         local result=await(req, robloxErrors); result.Body=base64decode(result.BodyBase64 or ""); result.BodyBase64=nil
         return result
       end
@@ -1019,6 +1022,12 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         end
         function socket:Send(data, binary)
           assert(active, "WebSocket is closed")
+          -- A buffer goes as a binary frame (sUNC v2.2.2's binary/text
+          -- check; docs issue #268), unless the caller asks for text.
+          if type(data)=="buffer" then
+            data=bufferToString(data)
+            if binary==nil then binary=true end
+          end
           assert(type(data)=="string", "WebSocket payload must be a string")
           assert(#data<=1024*1024, "WebSocket payload exceeds 1 MiB")
           await({operation="send", id=id, BodyBase64=base64encode(data), binary=binary==true})

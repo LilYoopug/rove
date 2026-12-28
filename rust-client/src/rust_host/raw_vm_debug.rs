@@ -399,7 +399,7 @@ fn filter_gc(
                 }
             };
             let valid = match key.as_str() {
-                "Name" | "Hash" => matches!(value, Value::String(_)),
+                "Name" | "Hash" | "Source" => matches!(value, Value::String(_)),
                 "IgnoreExecutor" => matches!(value, Value::Boolean(_)),
                 "Constants" | "Upvalues" | "Keys" | "Values" | "KeyValuePairs" | "Metatable"
                 | "Environment" => {
@@ -429,6 +429,13 @@ fn filter_gc(
     };
     let expected_hash = match &options {
         Some(opts) => opts.raw_get::<Option<String>>("Hash")?,
+        None => None,
+    };
+    // `Source` is what debug.info(f, "s") gives (the short source: a game
+    // script's full name, "[C]" for a C function); sUNC's next update adds
+    // it (docs issues #228/#245).
+    let expected_source = match &options {
+        Some(opts) => opts.raw_get::<Option<String>>("Source")?,
         None => None,
     };
     let expected_environment = match &options {
@@ -538,6 +545,11 @@ fn filter_gc(
             } else if expected_name
                 .as_ref()
                 .is_some_and(|name| info.name.as_deref().unwrap_or("") != name.as_str())
+            {
+                false
+            } else if expected_source
+                .as_ref()
+                .is_some_and(|source| info.short_src.as_deref().unwrap_or("") != source.as_str())
             {
                 false
             } else if ignore_executor
