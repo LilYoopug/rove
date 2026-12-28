@@ -70,6 +70,12 @@ pub enum ServerEvent {
     RetryJoin { config: Option<i64> },
     Migration { reason: i64 },
     MuteStatus { user_id: i64, muted: bool, session_id: String },
+    /// `VoiceChatPlayerMuteStateChangedServerToClient(muteState)`. NOTE (s2 capture, 28 Dec):
+    /// the listener got it 0.15 s after *another* player's ClientToServer mute changes, so
+    /// it is not an order about the local player's own microphone.
+    MuteStateServer { muted: bool },
+    /// `VoiceChatSampleTaggedEventServerToClient(tag, value)`.
+    SampleTagged { tag: i64, value: String },
     /// Known but not acted on (compressed-SDP variants are reported, see `needs_sdp`).
     Other(String),
 }
@@ -185,6 +191,11 @@ pub fn decode(name: &str, args: &[Json]) -> Result<ServerEvent, String> {
         "ClientRetryJoinWithConfig" => ServerEvent::RetryJoin { config: Some(i(args, 0)?) },
         "VoiceMigration" => ServerEvent::Migration { reason: i(args, 0)? },
         "VoiceChatplayerMuteStatusChangedEvent" => ServerEvent::MuteStatus { user_id: i(args, 0)?, muted: b(args, 1)?, session_id: s(args, 2)? },
+        "VoiceChatPlayerMuteStateChangedServerToClient" => ServerEvent::MuteStateServer { muted: i(args, 0)? != 0 },
+        "VoiceChatSampleTaggedEventServerToClient" => ServerEvent::SampleTagged {
+            tag: i(args, 0)?,
+            value: args.get(1).map(|v| v.as_str().map(str::to_owned).unwrap_or_else(|| v.to_string())).unwrap_or_default(),
+        },
         other if SERVER_EVENTS.contains(&other) => ServerEvent::Other(other.to_owned()),
         other => return Err(format!("not a VoiceChatService server event: {other}")),
     })
@@ -228,6 +239,23 @@ pub fn publish_offer(sdp: &str, mute: MuteState, session_id: &str) -> Outgoing {
 
 pub fn subscribe_answer(event_tag: i64, sdp: &str, users_to_mute: &str, session_id: &str) -> Outgoing {
     Outgoing { event: "SubscriptionHandshakeAcked", args: vec![json!(event_tag), json!(sdp), json!(users_to_mute), json!(session_id)] }
+}
+
+/// `PublishStateChange(muteState, sessionId)`: the publisher's mute state to RCC.
+pub fn publish_state_change(mute: MuteState, session_id: &str) -> Outgoing {
+    Outgoing { event: "PublishStateChange", args: vec![mute.to_json(), json!(session_id)] }
+}
+
+/// `VoiceChatPlayerMuteStateChangedClientToServer(muteState)` (one Enum.MuteState: IDA
+/// InitFunc_5245 / sub_100D8D008).
+pub fn mute_state_changed(mute: MuteState) -> Outgoing {
+    Outgoing { event: "VoiceChatPlayerMuteStateChangedClientToServer", args: vec![mute.to_json()] }
+}
+
+/// `ACSCleanup()`: what `sendOnPlayerModeratedEvent` sends once when the local player is
+/// moderated out of voice.
+pub fn acs_cleanup() -> Outgoing {
+    Outgoing { event: "ACSCleanup", args: vec![] }
 }
 
 pub fn feed_started(event_tag: i64, session_id: &str) -> Outgoing {

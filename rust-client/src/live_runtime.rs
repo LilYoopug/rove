@@ -62,6 +62,9 @@ impl crate::rust_host::client_data::BadgeAwardReader for SessionAwards {
     fn voice_get(&self, path: &str) -> Result<Value, ()> {
         self.assets.voice_get(path)
     }
+    fn voice_post(&self, path: &str, body: &Value) -> Result<Value, ()> {
+        self.assets.voice_post(path, body)
+    }
     fn player_policy(&self, local_user: i64) -> Result<Value, ()> {
         if u64::try_from(local_user) != Ok(self.user) { return Err(()); }
         self.assets.player_policy()

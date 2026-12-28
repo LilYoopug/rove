@@ -35,7 +35,12 @@ extern "C" {
     fn rlw_engine_free(e: *mut RawEngine);
     fn rlw_pc_new(e: *mut RawEngine, uris: *const c_char, user: *const c_char, pass: *const c_char, err: *mut c_char, n: usize) -> c_int;
     fn rlw_pc_add_send_audio(e: *mut RawEngine, pc: c_int, track: *const c_char, err: *mut c_char, n: usize) -> c_int;
-    fn rlw_engine_push_pcm(e: *mut RawEngine, pcm: *const i16, samples: usize);
+    fn rlw_engine_push_pcm(e: *mut RawEngine, pcm: *const i16, samples: usize) -> usize;
+    fn rlw_engine_clear_pcm(e: *mut RawEngine);
+    fn rlw_engine_trim_pcm(e: *mut RawEngine, keep: usize) -> usize;
+    fn rlw_engine_set_capture(e: *mut RawEngine, on: c_int);
+    fn rlw_engine_capture_stats(e: *mut RawEngine, queued: *mut u64, sent: *mut u64, rms: *mut f32, peak: *mut f32);
+    fn rlw_pc_set_send_enabled(e: *mut RawEngine, pc: c_int, on: c_int) -> c_int;
     fn rlw_pc_create(e: *mut RawEngine, pc: c_int, ty: *const c_char, err: *mut c_char, n: usize) -> *mut c_char;
     fn rlw_pc_set_local(e: *mut RawEngine, pc: c_int, ty: *const c_char, sdp: *const c_char, err: *mut c_char, n: usize) -> c_int;
     fn rlw_pc_set_remote(e: *mut RawEngine, pc: c_int, ty: *const c_char, sdp: *const c_char, err: *mut c_char, n: usize) -> c_int;
@@ -165,8 +170,41 @@ impl Engine {
     }
 
     /// Queue 48 kHz mono samples as microphone input (sent in real time, 10 ms a frame).
-    pub fn push_pcm(&self, pcm: &[i16]) {
+    /// Queue 48 kHz mono samples for capture; returns how many were taken (none past
+    /// 30.5 s queued). They are sent only while capture is on.
+    pub fn push_pcm(&self, pcm: &[i16]) -> usize {
+        if pcm.is_empty() {
+            return 0;
+        }
         unsafe { rlw_engine_push_pcm(self.raw, pcm.as_ptr(), pcm.len()) }
+    }
+
+    /// Drop everything queued for capture.
+    pub fn clear_pcm(&self) {
+        unsafe { rlw_engine_clear_pcm(self.raw) }
+    }
+
+    /// Keep at most `keep` queued samples (the newest); returns how many were dropped.
+    pub fn trim_pcm(&self, keep: usize) -> usize {
+        unsafe { rlw_engine_trim_pcm(self.raw, keep) }
+    }
+
+    /// The microphone switch: on = 10 ms frames reach the encoder (queued audio or
+    /// silence), off = nothing does and the queue is cleared.
+    pub fn set_capture(&self, on: bool) {
+        unsafe { rlw_engine_set_capture(self.raw, on as c_int) }
+    }
+
+    /// (queued samples, frames fed to the encoder so far, last frame's RMS dBFS, peak dBFS).
+    pub fn capture_stats(&self) -> (u64, u64, f32, f32) {
+        let (mut q, mut s, mut r, mut p) = (0u64, 0u64, -120f32, -120f32);
+        unsafe { rlw_engine_capture_stats(self.raw, &mut q, &mut s, &mut r, &mut p) };
+        (q, s, r, p)
+    }
+
+    /// The publisher's audio track enabled flag (publisher pause/resume).
+    pub fn set_send_enabled(&self, pc: i32, on: bool) -> bool {
+        unsafe { rlw_pc_set_send_enabled(self.raw, pc, on as c_int) == 0 }
     }
 
     pub fn add_send_audio(&self, pc: i32, track: &str) -> Result<(), String> {

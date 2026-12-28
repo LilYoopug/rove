@@ -2032,8 +2032,16 @@ pub fn process_delta_events(
                 signals::fire(lua, ctx, id, name, values)?;
             }
         } else if class == "VoiceChatService" && super::voice_listen::enabled() {
-            // The listen-only voice prototype's control plane (off by default).
+            // Voice (ROVE_VOICE=1 only): Rove's control plane takes the event, and, as on a
+            // real client, CoreScripts and game scripts still see it.
             super::voice_listen::receive(lua, ctx, name, args);
+            if signals::has_receivers(lua, ctx, id, name)? {
+                let mut values = MultiValue::new();
+                for value in args {
+                    values.push_back(values::from_json(lua, value)?);
+                }
+                signals::fire(lua, ctx, id, name, values)?;
+            }
         } else if matches!(class.as_str(), "Seat" | "VehicleSeat")
             && matches!(name, "RemoteCreateSeatWeld" | "RemoteDestroySeatWeld")
         {

@@ -39,6 +39,8 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 const SETTINGS: &str = "/v1/settings";
+/// What the voice suspension notice posts once the person has seen it (voice send only).
+pub(crate) const INFORMED_OF_BAN: &str = "/v1/moderation/informed-of-ban";
 const OVERLAY: &str = "//v1/settings/verify/show-age-verification-overlay/";
 /// The overlay read leaves about 0.3 s before the two settings reads on a real client.
 const SETTINGS_AFTER_OVERLAY: Duration = Duration::from_millis(300);
@@ -57,8 +59,10 @@ pub(crate) fn allowed_path(path: &str) -> bool {
     decimal(universe) && decimal(place)
 }
 
-/// The join reads' answer for the local player, filled by their thread.
+/// The join reads' answer for the local player, filled by their thread: isVoiceEnabled
+/// and the whole settings row (voice send reads isBanned and its details from it).
 type JoinReply = Arc<OnceLock<Option<bool>>>;
+type JoinRow = Arc<OnceLock<Json>>;
 
 #[derive(Default)]
 struct VoiceState {
@@ -66,6 +70,8 @@ struct VoiceState {
     cache: HashMap<i64, bool>,
     /// The join reads: started for this local player, and their reply.
     join: Option<(i64, JoinReply)>,
+    /// The engine's join read's settings row and when it arrived.
+    join_row: Option<JoinRow>,
     listener_started: bool,
 }
 
@@ -129,6 +135,11 @@ pub(crate) fn cached_enabled(lua: &Lua, user: i64) -> Option<bool> {
     state(lua).borrow().cache.get(&user).copied()
 }
 
+/// The engine's join-time `/v1/settings` row (None until it answered).
+pub(crate) fn join_settings(lua: &Lua) -> Option<Json> {
+    state(lua).borrow().join_row.as_ref().and_then(|r| r.get().cloned())
+}
+
 /// The join reads' answer becomes the cached one, as the engine's own call leaves it.
 fn absorb_join_reply(lua: &Lua) {
     let state = state(lua);
@@ -163,8 +174,11 @@ pub(crate) fn step(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     if !join_started {
         if let Some((_, reader)) = client_data::award_reader(lua) {
             let reply = JoinReply::default();
-            start_join_reads(reader, game_id(ctx, "GameId"), game_id(ctx, "PlaceId"), reply.clone());
-            state.borrow_mut().join = Some((user, reply));
+            let row = JoinRow::default();
+            start_join_reads(reader, game_id(ctx, "GameId"), game_id(ctx, "PlaceId"), reply.clone(), row.clone());
+            let mut s = state.borrow_mut();
+            s.join = Some((user, reply));
+            s.join_row = Some(row);
         }
     }
     absorb_join_reply(lua);
@@ -177,7 +191,7 @@ pub(crate) fn step(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     Ok(())
 }
 
-fn start_join_reads(reader: Arc<dyn client_data::BadgeAwardReader>, universe: i64, place: i64, reply: JoinReply) {
+fn start_join_reads(reader: Arc<dyn client_data::BadgeAwardReader>, universe: i64, place: i64, reply: JoinReply, row: JoinRow) {
     let spawned = std::thread::Builder::new().name("rove-voice-settings".into()).spawn(move || {
         if universe > 0 && place > 0 {
             let _ = reader.voice_get(&format!("{OVERLAY}{universe}?placeId={place}"));
@@ -189,7 +203,11 @@ fn start_join_reads(reader: Arc<dyn client_data::BadgeAwardReader>, universe: i6
         let _ = std::thread::Builder::new().name("rove-voice-settings".into()).spawn(move || {
             let _ = manager.voice_get(SETTINGS);
         });
-        let enabled = reader.voice_get(SETTINGS).ok().and_then(|row| row.get("isVoiceEnabled").and_then(Json::as_bool));
+        let got = reader.voice_get(SETTINGS).ok();
+        let enabled = got.as_ref().and_then(|r| r.get("isVoiceEnabled").and_then(Json::as_bool));
+        if let Some(r) = got {
+            let _ = row.set(r);
+        }
         let _ = reply.set(enabled);
     });
     if spawned.is_err() {

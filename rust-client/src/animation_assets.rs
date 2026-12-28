@@ -300,6 +300,18 @@ impl AnimationAssetBackend {
         reply.data.filter(serde_json::Value::is_object).ok_or(())
     }
 
+    /// The one voice.roblox.com POST Rove makes: the account's owner saw Roblox's voice
+    /// suspension notice (`voice.ack_ban`), as the real client's CoreScripts post it.
+    #[cfg(feature = "rust-host")]
+    pub(crate) fn voice_post(&self, path: &str, body: &serde_json::Value) -> Result<serde_json::Value, ()> {
+        if path != crate::rust_host::voice_chat::INFORMED_OF_BAN { return Err(()); }
+        let reply = self.account.as_ref().ok_or(())?
+            .send_request("voice.roblox.com", path, "POST", Some(body), true, &[])
+            .map_err(|_| ())?;
+        if reply.challenge_present || !(200..300).contains(&reply.http_status) { return Err(()); }
+        Ok(reply.data.unwrap_or(serde_json::Value::Null))
+    }
+
     pub fn local(content_root: Option<PathBuf>) -> Self {
         Self::new(content_root, None)
     }

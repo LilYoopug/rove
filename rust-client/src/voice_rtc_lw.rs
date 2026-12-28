@@ -9,10 +9,11 @@
 //! - the one SDP edit the real client makes: the first `a=fmtp:111` line becomes
 //!   `maxaveragebitrate=26000;usedtx=1;useinbandfec=1;minptime=10` (captured: the
 //!   publisher offer and only the first audio line of each subscriber answer carry it);
-//! - a send-only `chat_audio` track that never gets a frame (no RTP is ever sent);
+//! - a send-only `chat_audio` track that gets frames only while Rove captures (voice
+//!   send: a clip or push-to-talk the user started), so a muted client sends no RTP;
 //! - the culling data channel, opened in-band after the first subscriber answer.
 use crate::voice_audio::{levels, WavWriter};
-use crate::voice_rtc::{Command, Event};
+use crate::voice_rtc::{Command, Event, PeerLevel, Vad};
 use crate::voice_signal::ControlPath;
 use rove_libwebrtc_sys as lw;
 use std::collections::HashMap;
@@ -62,15 +63,27 @@ pub fn roblox_munge(sdp: &str) -> String {
 pub struct Engine {
     tx: Sender<Command>,
     rx: Receiver<Event>,
+    fast: u64,
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        crate::voice_rtc::unregister_fast(self.fast);
+    }
 }
 
 impl Engine {
-    pub fn start(out_dir: PathBuf, wav_seconds: u32) -> std::io::Result<Self> {
+    /// `debug`: a directory and seconds per speaker for received-audio WAVs (only with
+    /// ROVE_VOICE_DEBUG_DIR); None writes nothing.
+    pub fn start(debug: Option<(PathBuf, u32)>) -> std::io::Result<Self> {
         let (tx, crx) = channel::<Command>();
         let (etx, rx) = channel::<Event>();
-        std::fs::create_dir_all(&out_dir)?;
-        std::thread::Builder::new().name("rove-voice-lwrtc".into()).spawn(move || run(crx, etx, out_dir, wav_seconds))?;
-        Ok(Self { tx, rx })
+        if let Some((dir, _)) = &debug {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::thread::Builder::new().name("rove-voice-lwrtc".into()).spawn(move || run(crx, etx, debug))?;
+        let fast = crate::voice_rtc::register_fast(tx.clone());
+        Ok(Self { tx, rx, fast })
     }
 
     pub fn send(&self, c: Command) {
@@ -97,16 +110,35 @@ struct Track {
     frames: u64,
     wav_refused: bool,
     speech_at: Option<f64>,
+    vad: Vad,
 }
 
 struct Audio {
-    out_dir: PathBuf,
-    wav_seconds: u32,
+    /// Debug only (ROVE_VOICE_DEBUG_DIR): where received speech goes, seconds per speaker.
+    debug: Option<(PathBuf, u32)>,
     users: Mutex<HashMap<u32, i64>>,
     tracks: Mutex<HashMap<u32, Track>>,
+    t0: Instant,
 }
 
 impl Audio {
+    /// The remote speakers' levels now (one per mapped stream).
+    fn peers(&self) -> Vec<PeerLevel> {
+        let now = self.t0.elapsed().as_millis() as u64;
+        let users = self.users.lock().unwrap().clone();
+        let tracks = self.tracks.lock().unwrap();
+        let mut out: Vec<PeerLevel> = tracks
+            .iter()
+            .filter_map(|(ssrc, t)| {
+                let user = *users.get(ssrc)?;
+                let speaking = t.vad.speaking(now);
+                Some(PeerLevel { user_id: user, rms_dbfs: if speaking { t.vad.rms_dbfs.max(-90.0) } else { -90.0 }, speaking })
+            })
+            .collect();
+        out.sort_by_key(|p| p.user_id);
+        out
+    }
+
     fn on_pcm(&self, ssrc: u32, rate: i32, channels: i32, pcm: &[i16]) {
         if ssrc == 0 || channels <= 0 {
             return;
@@ -114,8 +146,11 @@ impl Audio {
         let ch = channels as usize;
         let mono: Vec<i16> = pcm.chunks(ch).map(|f| (f.iter().map(|s| *s as i32).sum::<i32>() / ch as i32) as i16).collect();
         let (rms, _) = levels(&mono);
+        let now = self.t0.elapsed().as_millis() as u64;
         let mut tracks = self.tracks.lock().unwrap();
         let t = tracks.entry(ssrc).or_default();
+        t.vad.update(rms as f32, now);
+        let Some((out_dir, wav_seconds)) = self.debug.as_ref() else { return };
         t.frames += 1;
         for s in &mono {
             t.sum_sq += (*s as f64) * (*s as f64);
@@ -131,7 +166,7 @@ impl Audio {
                 t.wav_refused = true;
             } else {
                 t.speech_at = Some(unix_now());
-                t.wav = WavWriter::create(&self.out_dir.join(format!("ssrc{ssrc}-user{user}.wav")), self.wav_seconds).ok();
+                t.wav = WavWriter::create(&out_dir.join(format!("ssrc{ssrc}-user{user}.wav")), *wav_seconds).ok();
             }
         }
         if let Some(w) = t.wav.as_mut() {
@@ -235,13 +270,13 @@ pub fn other_interfaces() -> Vec<String> {
     vec![]
 }
 
-fn run(crx: Receiver<Command>, etx: Sender<Event>, out_dir: PathBuf, wav_seconds: u32) {
+fn run(crx: Receiver<Command>, etx: Sender<Event>, debug: Option<(PathBuf, u32)>) {
     let log = |etx: &Sender<Event>, s: String| {
         let _ = etx.send(Event::Log(s));
     };
     // libwebrtc's own log (stderr) only on request: ROVE_LWRTC_LOG=0..3.
     lw::set_log_level(std::env::var("ROVE_LWRTC_LOG").ok().and_then(|l| l.parse().ok()).unwrap_or(-1));
-    let audio = Arc::new(Audio { out_dir, wav_seconds, users: Mutex::default(), tracks: Mutex::default() });
+    let audio = Arc::new(Audio { debug, users: Mutex::default(), tracks: Mutex::default(), t0: Instant::now() });
     let (ltx, lrx) = channel::<lw::Ev>();
     let a2 = audio.clone();
     let ltx2 = Mutex::new(ltx);
@@ -264,6 +299,10 @@ fn run(crx: Receiver<Command>, etx: Sender<Event>, out_dir: PathBuf, wav_seconds
     let mut feed_tag: Option<i64> = None;
     let mut feed_reported = false;
     let mut last_window = Instant::now();
+    let mut last_level = Instant::now();
+    let mut last_peers: Vec<(i64, bool, i32)> = Vec::new();
+    let mut capture_on = false;
+    let mut dropped: u64 = 0;
     let path_of = |pc: i32, publisher: Option<i32>| if Some(pc) == publisher { ControlPath::Publish } else { ControlPath::Subscribe };
 
     // Handle one libwebrtc event (returns true if the subscriber finished gathering).
@@ -315,6 +354,20 @@ fn run(crx: Receiver<Command>, etx: Sender<Event>, out_dir: PathBuf, wav_seconds
     loop {
         while let Ok(ev) = lrx.try_recv() {
             on_lw(ev, publisher, culling_dc, &etx);
+        }
+        if last_level.elapsed() >= Duration::from_millis(100) {
+            last_level = Instant::now();
+            // Speaker levels: only when someone starts or stops speaking or moves 3 dB.
+            let peers = audio.peers();
+            let key: Vec<(i64, bool, i32)> = peers.iter().map(|p| (p.user_id, p.speaking, (p.rms_dbfs / 3.0).round() as i32)).collect();
+            if key != last_peers {
+                last_peers = key;
+                let _ = etx.send(Event::Peers(peers));
+            }
+            if capture_on {
+                let (queued, sent, rms, peak) = eng.capture_stats();
+                let _ = etx.send(Event::Capture { queued_ms: (queued / 48) as u32, sent_frames: sent, rms_dbfs: rms, peak_dbfs: peak, dropped });
+            }
         }
         if last_window.elapsed() >= Duration::from_secs(1) {
             last_window = Instant::now();
@@ -393,11 +446,38 @@ fn run(crx: Receiver<Command>, etx: Sender<Event>, out_dir: PathBuf, wav_seconds
                         eng.dc_send(pc, dc, &msg, true);
                     }
                 }
-                Command::SendPcm(pcm) => {
-                    log(&etx, format!("clip queued: {} samples at unix {:.3}", pcm.len(), unix_now()));
-                    eng.push_pcm(&pcm);
+                Command::PushPcm { mut pcm, keep } => {
+                    // The last line of defence: nothing above -3.01 dBFS reaches the encoder.
+                    voice_dsp::clamp(&mut pcm);
+                    let taken = eng.push_pcm(&pcm);
+                    dropped += (pcm.len() - taken) as u64;
+                    if let Some(keep) = keep {
+                        dropped += eng.trim_pcm(keep) as u64;
+                    }
+                }
+                Command::ClearPcm => eng.clear_pcm(),
+                Command::SetCapture(on) => {
+                    eng.set_capture(on);
+                    if on && !capture_on {
+                        dropped = 0;
+                    }
+                    capture_on = on;
+                    if !on {
+                        // A last report so the control plane sees the queue empty.
+                        let (_, sent, rms, peak) = eng.capture_stats();
+                        let _ = etx.send(Event::Capture { queued_ms: 0, sent_frames: sent, rms_dbfs: rms, peak_dbfs: peak, dropped });
+                    }
+                }
+                Command::SetSendEnabled(on) => {
+                    if let Some(pc) = publisher {
+                        if !eng.set_send_enabled(pc, on) {
+                            log(&etx, "publisher track: set_enabled failed".into());
+                        }
+                    }
                 }
                 Command::Leave => {
+                    eng.set_capture(false);
+                    capture_on = false;
                     for pc in [publisher.take(), subscriber.take()].into_iter().flatten() {
                         eng.close(pc);
                     }
@@ -411,6 +491,7 @@ fn run(crx: Receiver<Command>, etx: Sender<Event>, out_dir: PathBuf, wav_seconds
             log(&etx, format!("rtc error: {e}"));
         }
     }
+    eng.set_capture(false);
     for pc in [publisher, subscriber].into_iter().flatten() {
         eng.close(pc);
     }
@@ -472,7 +553,7 @@ mod tests {
             false
         };
         let dir = std::env::temp_dir().join(format!("rove-lw-harness-{}", std::process::id()));
-        let e = Engine::start(dir.clone(), 2).unwrap();
+        let e = Engine::start(Some((dir.clone(), 2))).unwrap();
         // Every engine event seen so far: a wait matches past events too.
         let seen = std::cell::RefCell::new(Vec::<Event>::new());
         let next = |e: &Engine, secs: u64, f: &dyn Fn(&Event) -> bool| -> Option<Event> {
@@ -525,8 +606,27 @@ mod tests {
         assert!(wait(&|ev| matches!(ev, lw::Ev::DcMessage { data, .. } if data == &[0, 0, 0, 0, 1, 0, 1, 1]), 10), "SFU did not get the culling message");
         // A queued clip reaches the SFU's publisher-side track (the send test's path).
         let tone: Vec<i16> = (0..24000).map(|i| ((i as f64 * 440.0 * std::f64::consts::TAU / 48000.0).sin() * 3000.0) as i16).collect();
-        e.send(Command::SendPcm(tone));
+        // Queued while capture is off: nothing is sent (the queue is dropped).
+        e.send(Command::PushPcm { pcm: tone.clone(), keep: None });
+        assert!(!wait(&|ev| matches!(ev, lw::Ev::Audio { pcm, .. } if pcm.iter().any(|s| s.unsigned_abs() > 500)), 2), "audio went out with capture off");
+        e.send(Command::SetSendEnabled(true));
+        e.send(Command::SetCapture(true));
+        e.send(Command::PushPcm { pcm: tone, keep: None });
         assert!(wait(&|ev| matches!(ev, lw::Ev::Audio { pcm, .. } if pcm.iter().any(|s| s.unsigned_abs() > 500)), 10), "SFU did not hear the clip");
+        assert!(next(&e, 3, &|ev| matches!(ev, Event::Capture { sent_frames, .. } if *sent_frames > 0)).is_some(), "no capture report");
+        // Push-to-talk frames through the fast path (the stdin thread's), then an instant stop.
+        let frame: Vec<i16> = (0..960).map(|i| ((i as f64 * 300.0 * std::f64::consts::TAU / 48000.0).sin() * 4000.0) as i16).collect();
+        for _ in 0..25 {
+            assert!(crate::voice_rtc::fast_send(Command::PushPcm { pcm: frame.clone(), keep: Some(19_200) }));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(wait(&|ev| matches!(ev, lw::Ev::Audio { pcm, .. } if pcm.iter().any(|s| s.unsigned_abs() > 500)), 5), "SFU did not hear push-to-talk");
+        assert!(crate::voice_rtc::fast_send(Command::ClearPcm));
+        assert!(crate::voice_rtc::fast_send(Command::SetCapture(false)));
+        e.send(Command::SetSendEnabled(false));
+        std::thread::sleep(Duration::from_millis(400));
+        while srx.try_recv().is_ok() {}
+        assert!(!wait(&|ev| matches!(ev, lw::Ev::Audio { pcm, .. } if pcm.iter().any(|s| s.unsigned_abs() > 500)), 2), "audio after mute");
         if let Some(st) = sfu.stats(spc) {
             eprintln!("SFU stats bytes {}", st.len());
         }

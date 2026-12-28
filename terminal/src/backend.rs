@@ -450,6 +450,16 @@ pub fn worker(target: Target, options: Options) -> Result<(), String> {
                     }
                     Ok(())
                 }
+                // Voice send: clip upload, push-to-talk audio and the instant stop, on this
+                // thread so a stop or a frame never waits for the Luau engine.
+                Ok(Some(value)) if value["op"].as_str().is_some_and(headless_luau::voice_ops::handles) => {
+                    if let Some(reply) = headless_luau::voice_ops::handle(&value) {
+                        if send_stdout(&reply).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(())
+                }
                 Ok(Some(value)) => match value["op"].as_str() {
                     // The person's answer to Roblox's check (or closing it),
                     // for the join waiting in `ask_person`.

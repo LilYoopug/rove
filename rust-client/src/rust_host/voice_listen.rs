@@ -1,22 +1,31 @@
-//! PROTOTYPE listen-only voice chat (off unless built with the `voice-listen` feature AND
-//! run with ROVE_VOICE_LISTEN=1). It does the control plane a 0.751 client does with
-//! the game server, joins the room muted, and hands the media to `voice_rtc` (webrtc-rs,
-//! not libwebrtc: see that module), which writes what it hears to WAV files in
-//! ROVE_VOICE_DIR (default ./rove-voice-<userId>-<unix>).
+//! Voice chat (off unless built with the `voice-listen` feature AND run with ROVE_VOICE=1;
+//! the older ROVE_VOICE_LISTEN=1 is the same switch). It does the control plane a 0.751
+//! client does with the game server, joins the room muted, hands the media to `voice_rtc`
+//! (libwebrtc M154), and talks only when the user asks: a clip played, push-to-talk held,
+//! or `voice.play` from a script the user allowed (DESIGN §1.3, `voice_talk`).
 //!
 //! What it sends, in the order the real client's engine does (VoiceChatService hidden
 //! events, ~/relcheck/voice-p1/captures/NOTES.md): the voice capability, one
 //! UpdateTurnAuthInfoRequest for the publish operation (after JoinedVoice) and one for the
 //! subscribe operation (after the first SubscriptionHandshakeInitiated), the publisher
-//! offer (always muted; no microphone audio is ever written to its track), the subscriber
-//! answers, and the stream-switch ack. It never sends SubscriberAudioQualitySample (the 5% recording upload), any
-//! report, a mute-state change, or SetUserActive.
+//! offer (muted), the subscriber answers, and the stream-switch ack; while the user talks,
+//! the real client's unmute and mute events (PublishStateChange,
+//! VoiceChatPlayerMuteStateChangedClientToServer, the device's Muted). It never sends
+//! SubscriberAudioQualitySample (the 5% recording upload of others' audio) or
+//! VoiceChatSampleTaggedEventClientToServer.
+//!
+//! Safety (DESIGN §0, G1-G9): only an account Roblox voice-enabled (its own settings
+//! answer; nothing is spoofed); every sample passes the -3.01 dBFS clamp; transitions are
+//! debounced and bucketed; airtime is 120 s per 10 minutes; stop always works (also from
+//! the stdin thread, `voice_ops`); a ban, a moderation or a server mute stops the talk at
+//! once; received audio becomes levels only (WAVs and the event log only with
+//! ROVE_VOICE_DEBUG_DIR).
 use super::world::WorldRef;
 use mlua::{Lua, Value};
-use serde_json::Value as Json;
+use serde_json::{json, Value as Json};
 
 pub(crate) fn enabled() -> bool {
-    cfg!(feature = "voice-listen-core") && std::env::var("ROVE_VOICE_LISTEN").is_ok_and(|v| v == "1")
+    crate::voice_ops::enabled()
 }
 
 #[cfg(not(feature = "voice-listen-core"))]
@@ -27,8 +36,34 @@ pub(crate) fn step(_: &Lua, _: &WorldRef) -> mlua::Result<()> {
 #[cfg(not(feature = "voice-listen-core"))]
 pub(crate) fn receive(_: &Lua, _: &WorldRef, _: &str, _: &[Json]) {}
 
-#[cfg(feature = "voice-listen-core")]
-pub(crate) use imp::{receive, step};
+#[cfg(not(feature = "voice-listen-core"))]
+pub(crate) fn install(_: &Lua, _: &WorldRef) -> mlua::Result<()> {
+    Ok(())
+}
+
+/// `live_voice_<verb>` (live_ops `voice.*`): without voice built in, the status says so
+/// and everything else is refused (stop always succeeds).
+#[cfg(not(feature = "voice-listen-core"))]
+pub(crate) fn request(_: &Lua, _: &WorldRef, verb: &str, _: &Json) -> Result<Json, String> {
+    let data = match verb {
+        "status" => off_status(),
+        "stop" => json!({"stopped": false}),
+        "events" => json!([]),
+        "clip_drop" | "scripts" => json!({}),
+        _ => return Err(UNAVAILABLE.into()),
+    };
+    Ok(json!({"ok": true, "values": [], "data": data}))
+}
+
+#[allow(dead_code)]
+const UNAVAILABLE: &str = "voice_unavailable: This client has no voice (start it with voice on, on a worker built with voice)";
+
+#[allow(dead_code)]
+fn off_status() -> Json {
+    json!({"state":"off","enabled":false,"eligible":null,"banned":false,"talking":false,"source":null,"talk_id":null,
+           "clip":null,"played_ms":0,"duration_ms":0,"locked":false,"airtime_left_ms":120000,"scripts_may_talk":false,
+           "clips":[],"session_id_set":false,"send":false})
+}
 
 #[allow(dead_code)]
 fn to_lua(lua: &Lua, args: &[Json]) -> mlua::Result<Vec<Value>> {
@@ -42,20 +77,58 @@ fn to_lua(lua: &Lua, args: &[Json]) -> mlua::Result<Vec<Value>> {
 }
 
 #[cfg(feature = "voice-listen-core")]
+pub(crate) use imp::{install, receive, request, step};
+
+#[cfg(feature = "voice-listen-core")]
 mod imp {
     use super::*;
-    use crate::voice_rtc::{Command, Engine, Event};
+    use crate::voice_ops;
+    use crate::voice_rtc::{Command, Engine, Event, PeerLevel};
     use crate::voice_signal::{self as sig, MuteState, Outgoing, ServerEvent};
-    use serde_json::json;
+    use crate::voice_talk::{CaptureReport, Conditions, EndReason, Refusal, Source, Step, Talk, TxEnd};
     use std::cell::RefCell;
+    use std::collections::VecDeque;
     use std::io::Write;
     use std::path::PathBuf;
     use std::rc::Rc;
+    use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
     /// The capability event goes out this long after the local player exists (the real
     /// client's CoreScripts need the voice settings first; ~2-3 s on a Mac).
     const CAPABILITY_AFTER: Duration = Duration::from_secs(3);
+    /// A talk starts on a settings answer at most this old; an older one is read again.
+    const SETTINGS_FRESH: Duration = Duration::from_secs(30);
+    /// While talking and for a minute after, Roblox's settings are read this often (the
+    /// stopgap for the realtime moderation channel Rove lacks; DESIGN §1.8.5).
+    const SETTINGS_POLL: Duration = Duration::from_secs(60);
+    const EVENTS_PER_SECOND: f64 = 10.0;
+    const MAX_EVENT_BYTES: usize = 8 * 1024;
+    const MAX_OUTBOX: usize = 64;
+
+    /// Roblox's own `GET voice.roblox.com/v1/settings` answer.
+    #[derive(Clone, Debug)]
+    struct Settings {
+        at: Instant,
+        enabled: bool,
+        banned: bool,
+        until: Json,
+        reason: Json,
+    }
+
+    impl Settings {
+        fn from_row(row: &Json, at: Instant) -> Option<Self> {
+            Some(Settings {
+                at,
+                enabled: row.get("isVoiceEnabled")?.as_bool()?,
+                banned: row.get("isBanned").and_then(Json::as_bool).unwrap_or(false),
+                until: row.get("bannedUntil").cloned().unwrap_or(Json::Null),
+                reason: row.get("banReason").cloned().unwrap_or(Json::Null),
+            })
+        }
+    }
+
+    type Pending<T> = Arc<Mutex<Option<T>>>;
 
     #[derive(Default)]
     struct State {
@@ -67,8 +140,8 @@ mod imp {
         session_id: String,
         engine: Option<Engine>,
         published: bool,
-        out_dir: Option<PathBuf>,
         log: Option<std::fs::File>,
+        debug_dir: Option<PathBuf>,
         /// Server events received before VoiceChatService existed locally, in order.
         queued: Vec<sig::Outgoing>,
         /// A subscription offer that came before the TURN credentials (the SFU's only
@@ -89,11 +162,36 @@ mod imp {
         /// When the first TURN credentials came and their ttl (s), for the refresh request.
         turn_at: Option<(Instant, i64)>,
         turn_refreshed: bool,
-        /// The owner-approved one-off send test (ROVE_VOICE_SEND_CLIP): when the publisher
-        /// connected, the test's phase and when it entered it.
+        /// When the publisher connected (talks need it: "Mute called too soon" otherwise).
         pub_connected_at: Option<Instant>,
-        send_phase: u8,
-        send_at: Option<Instant>,
+        // ---- voice send
+        /// off | waiting | connecting | connected | left | failed
+        voice_state: &'static str,
+        talk: Talk,
+        capture: Option<CaptureReport>,
+        self_rms: f32,
+        self_peak: f32,
+        speakers: Vec<PeerLevel>,
+        speakers_changed: bool,
+        settings: Option<Settings>,
+        settings_pending: Option<Pending<Option<Json>>>,
+        settings_polled: Option<Instant>,
+        last_talk_end: Option<Instant>,
+        last_tx: Option<Instant>,
+        /// The ACSCleanup a moderation sends was sent (once per VM).
+        acs_sent: bool,
+        /// When Rove's own last mute went out (an echo of it is not a server mute).
+        own_mute_at: Option<Instant>,
+        outbox: VecDeque<Json>,
+        tokens: f64,
+        tokens_at: Option<Instant>,
+        last_status: Json,
+        /// Speaking changes for voice.Speaking (fired after the state is released).
+        speaking_changes: Vec<(i64, bool)>,
+        was_speaking: std::collections::HashMap<i64, bool>,
+        /// Tests: act as if a sending engine runs.
+        #[cfg(test)]
+        fake_engine: bool,
     }
 
     /// The real client asks for new TURN credentials this long before they expire
@@ -152,64 +250,6 @@ mod imp {
             }
         }
         out
-    }
-
-    /// The owner-approved one-off send test (28 Dec): ROVE_VOICE_SEND_CLIP = a 48 kHz mono
-    /// 16-bit WAV. ROVE_VOICE_SEND_AFTER seconds (default 20) after the publisher connected,
-    /// optionally after moving next to ROVE_VOICE_SEND_NEAR_USER's character: unmute
-    /// (VoiceChatPlayerMuteStateChangedClientToServer(Unmuted), as the real client signals
-    /// it), play the clip once, mute again. Never runs without the variable.
-    fn send_test(lua: &Lua, ctx: &WorldRef, st: &mut State) {
-        let Some(clip) = std::env::var_os("ROVE_VOICE_SEND_CLIP") else { return };
-        let Some(connected) = st.pub_connected_at else { return };
-        let after = std::env::var("ROVE_VOICE_SEND_AFTER").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(20);
-        let near = std::env::var("ROVE_VOICE_SEND_NEAR_USER").ok().and_then(|v| v.parse::<i64>().ok());
-        let since = |st: &State| st.send_at.map(|t| t.elapsed()).unwrap_or_default();
-        match st.send_phase {
-            0 if connected.elapsed() >= Duration::from_secs(after.saturating_sub(6)) => {
-                if let Some(u) = near {
-                    let src = format!(
-                        "local P=game:GetService('Players') local me=P.LocalPlayer and P.LocalPlayer.Character local t=P:GetPlayerByUserId({u}) \
-                         if me and t and t.Character then me:PivotTo(t.Character:GetPivot()*CFrame.new(4,0,0)) return 'moved' end return 'no target'"
-                    );
-                    let r = lua.load(&src).eval::<String>().unwrap_or_else(|e| e.to_string());
-                    note(st, "send_test", json!({"step": "move_near", "result": r}));
-                }
-                st.send_phase = 1;
-                st.send_at = Some(Instant::now());
-            }
-            1 if since(st) >= Duration::from_secs(6) => {
-                let r = lua
-                    .load("local n=0 for _,d in ipairs(game:GetService('Players').LocalPlayer:GetChildren()) do if d:IsA('AudioDeviceInput') then d.Muted=false n=n+1 end end return tostring(n)")
-                    .eval::<String>()
-                    .unwrap_or_else(|e| e.to_string());
-                note(st, "send_test", json!({"step": "unmute", "device_inputs": r}));
-                send(lua, ctx, st, Outgoing { event: "VoiceChatPlayerMuteStateChangedClientToServer", args: vec![MuteState::Unmuted.to_json()] });
-                st.send_phase = 2;
-                st.send_at = Some(Instant::now());
-            }
-            2 if since(st) >= Duration::from_millis(1500) => {
-                let pcm: Vec<i16> = std::fs::read(&clip)
-                    .map(|b| b.get(44..).unwrap_or_default().chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect())
-                    .unwrap_or_default();
-                note(st, "send_test", json!({"step": "play", "samples": pcm.len()}));
-                if let Some(e) = st.engine.as_ref() {
-                    e.send(Command::SendPcm(pcm));
-                }
-                st.send_phase = 3;
-                st.send_at = Some(Instant::now());
-            }
-            3 if since(st) >= Duration::from_secs(3) => {
-                let r = lua
-                    .load("local n=0 for _,d in ipairs(game:GetService('Players').LocalPlayer:GetChildren()) do if d:IsA('AudioDeviceInput') then d.Muted=true n=n+1 end end return tostring(n)")
-                    .eval::<String>()
-                    .unwrap_or_else(|e| e.to_string());
-                note(st, "send_test", json!({"step": "mute", "device_inputs": r}));
-                send(lua, ctx, st, Outgoing { event: "VoiceChatPlayerMuteStateChangedClientToServer", args: vec![MuteState::Muted.to_json()] });
-                st.send_phase = 4;
-            }
-            _ => {}
-        }
     }
 
     /// Culling pass plus the subscription pause state, at the real job interval.
@@ -363,6 +403,303 @@ mod imp {
         )
     }
 
+
+    #[cfg(test)]
+    fn fake_engine(st: &State) -> bool {
+        st.fake_engine
+    }
+    #[cfg(not(test))]
+    fn fake_engine(_: &State) -> bool {
+        false
+    }
+
+    fn now_ms() -> u64 {
+        voice_ops::now_ms()
+    }
+
+    fn conditions(st: &State) -> Conditions {
+        Conditions {
+            send_engine: crate::voice_ops::can_send() && (st.engine.is_some() || cfg!(test) && fake_engine(st)),
+            eligible: st.settings.as_ref().map(|s| s.enabled),
+            banned: st.settings.as_ref().is_some_and(|s| s.banned),
+            connected: st.pub_connected_at.is_some() && !st.session_id.is_empty() && st.voice_state == "connected",
+        }
+    }
+
+    // ---------------------------------------------------------------- events
+
+    fn emit(st: &mut State, ty: &str, mut data: Json, critical: bool) {
+        data["type"] = json!(ty);
+        let now = Instant::now();
+        let at = st.tokens_at.get_or_insert(now);
+        st.tokens = (st.tokens + now.duration_since(*at).as_secs_f64() * EVENTS_PER_SECOND).min(EVENTS_PER_SECOND);
+        st.tokens_at = Some(now);
+        if st.tokens < 1.0 && !critical {
+            return;
+        }
+        st.tokens -= 1.0;
+        if serde_json::to_vec(&data).map_or(usize::MAX, |b| b.len()) > MAX_EVENT_BYTES {
+            if ty != "speakers" {
+                return;
+            }
+            // A crowded room: keep the speaking ones first.
+            if let Some(list) = data.get_mut("speakers").and_then(Json::as_array_mut) {
+                list.sort_by_key(|s| !s["speaking"].as_bool().unwrap_or(false));
+                list.truncate(60);
+            }
+        }
+        if st.outbox.len() >= MAX_OUTBOX {
+            st.outbox.pop_front();
+        }
+        st.outbox.push_back(data);
+    }
+
+    fn notice(st: &mut State, kind: &str, message: &str, extra: Json) {
+        let mut data = json!({"kind": kind, "message": message});
+        if let Json::Object(m) = extra {
+            for (k, v) in m {
+                data[k] = v;
+            }
+        }
+        note(st, "notice", data.clone());
+        emit(st, "notice", data, true);
+    }
+
+    fn status(st: &State) -> Json {
+        let now = now_ms();
+        let cur = st.talk.current();
+        let clips: Vec<Json> = voice_ops::clips().into_iter().map(|(id, ms)| json!({"id": id, "duration_ms": ms})).collect();
+        json!({
+            "state": st.voice_state,
+            "enabled": true,
+            "send": crate::voice_ops::can_send(),
+            "eligible": st.settings.as_ref().map(|s| s.enabled),
+            "banned": st.settings.as_ref().is_some_and(|s| s.banned),
+            "talking": cur.is_some(),
+            "source": cur.map(|c| c.source.name()),
+            "talk_id": cur.map(|c| c.talk_id.clone()),
+            "clip": cur.and_then(|c| c.clip.clone()),
+            "played_ms": cur.map(|c| c.played_ms).unwrap_or(0),
+            "duration_ms": cur.map(|c| c.duration_ms).unwrap_or(0),
+            "locked": st.talk.locked().is_some(),
+            "server_muted": st.talk.server_muted(),
+            "airtime_left_ms": st.talk.airtime_left(now),
+            "scripts_may_talk": st.talk.scripts_may_talk,
+            "clips": clips,
+            "session_id_set": !st.session_id.is_empty(),
+        })
+    }
+
+    /// A `state` event when anything but the progress counters changed.
+    fn status_event(st: &mut State) {
+        voice_ops::set_capability_state(st.settings.as_ref().map(|s| s.enabled), st.voice_state);
+        let mut s = status(st);
+        let mut key = s.clone();
+        for k in ["played_ms", "airtime_left_ms"] {
+            key[k] = Json::Null;
+        }
+        if key != st.last_status {
+            st.last_status = key;
+            s["type"] = json!("state");
+            emit(st, "state", s, true);
+        }
+    }
+
+    fn player_names(ctx: &WorldRef) -> std::collections::HashMap<i64, String> {
+        player_ids(ctx)
+            .into_iter()
+            .map(|p| {
+                let name = super::super::world::get_property(ctx, &p, "Name").ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default();
+                (super::super::services::player_user_id(ctx, &p), name)
+            })
+            .collect()
+    }
+
+    fn speakers_event(ctx: &WorldRef, st: &mut State) {
+        if !st.speakers_changed {
+            return;
+        }
+        st.speakers_changed = false;
+        let names = player_names(ctx);
+        let list: Vec<Json> = st
+            .speakers
+            .iter()
+            .map(|p| json!({"user_id": p.user_id, "name": names.get(&p.user_id).cloned().unwrap_or_default(), "speaking": p.speaking,
+                            "rms_dbfs": (p.rms_dbfs * 10.0).round() / 10.0, "muted": st.remote_muted.contains(&p.user_id)}))
+            .collect();
+        let talking = st.talk.talking();
+        let data = json!({"speakers": list, "self": {"speaking": talking && st.self_rms > crate::voice_rtc::VAD_THRESHOLD_DBFS,
+                                                     "rms_dbfs": if talking { (st.self_rms * 10.0).round() / 10.0 } else { -90.0 }}});
+        emit(st, "speakers", data, false);
+        for p in st.speakers.clone() {
+            let was = st.was_speaking.insert(p.user_id, p.speaking).unwrap_or(false);
+            if was != p.speaking {
+                st.speaking_changes.push((p.user_id, p.speaking));
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- transitions
+
+    /// Carry out a transition's steps in order (`voice_talk::UNMUTE_STEPS` / `MUTE_STEPS`).
+    fn run_steps(lua: &Lua, ctx: &WorldRef, st: &mut State, steps: &[Step]) {
+        let sid = st.session_id.clone();
+        for s in steps {
+            match *s {
+                Step::SendEnabled(on) => {
+                    if let Some(e) = st.engine.as_ref() {
+                        e.send(Command::SetSendEnabled(on));
+                    }
+                }
+                Step::PublishStateChange(m) => send(lua, ctx, st, sig::publish_state_change(m, &sid)),
+                Step::MuteStateChanged(m) => {
+                    if m == MuteState::Muted {
+                        st.own_mute_at = Some(Instant::now());
+                    }
+                    send(lua, ctx, st, sig::mute_state_changed(m))
+                }
+                Step::DeviceMuted(muted) => {
+                    // The local player's own voice device (RbxDefaultVoiceDevice), set the
+                    // way the engine's ToggleMic leaves it.
+                    let src = format!(
+                        "local p=game:GetService('Players').LocalPlayer local n=0 if p then for _,d in ipairs(p:GetChildren()) do \
+                         if d:IsA('AudioDeviceInput') and d.Muted ~= {muted} then d.Muted={muted} n=n+1 end end end return n"
+                    );
+                    let r = lua.load(&src).eval::<i64>().map_err(|e| e.to_string());
+                    note(st, "device_muted", json!({"muted": muted, "result": format!("{r:?}")}));
+                }
+                Step::Capture(on) => {
+                    if let Some(e) = st.engine.as_ref() {
+                        e.send(Command::SetCapture(on));
+                    }
+                    if !on {
+                        st.capture = None;
+                    }
+                }
+                Step::ClearPcm => {
+                    if let Some(e) = st.engine.as_ref() {
+                        e.send(Command::ClearPcm);
+                    }
+                }
+            }
+        }
+    }
+
+    fn finish(lua: &Lua, ctx: &WorldRef, st: &mut State, ended: Option<(Vec<Step>, TxEnd)>) {
+        let Some((steps, end)) = ended else { return };
+        voice_ops::talk_end();
+        run_steps(lua, ctx, st, &steps);
+        st.last_talk_end = Some(Instant::now());
+        let data = json!({"talk_id": end.talk_id, "source": end.source.name(), "played_ms": end.played_ms, "reason": end.reason.name()});
+        note(st, "tx_end", data.clone());
+        emit(st, "tx_end", data, true);
+        status_event(st);
+    }
+
+    fn end_talk(lua: &Lua, ctx: &WorldRef, st: &mut State, reason: EndReason) {
+        let ended = st.talk.end(now_ms(), reason);
+        finish(lua, ctx, st, ended);
+    }
+
+    /// Start talking: every precondition, then the unmute steps. A stale settings answer
+    /// is read again in the background (and its answer stops the talk if Roblox says so).
+    fn start_talk(lua: &Lua, ctx: &WorldRef, st: &mut State, source: Source, talk_id: &str, clip: Option<(&str, u32)>, max_ms: u64) -> Result<Vec<Step>, Refusal> {
+        if st.settings.as_ref().is_none_or(|s| s.at.elapsed() > SETTINGS_FRESH) {
+            read_settings(lua, st);
+        }
+        let was_locked = st.talk.locked().is_some();
+        let r = st.talk.start(now_ms(), conditions(st), source, talk_id, clip, max_ms);
+        if !was_locked && st.talk.locked() == Some("voice_banned") {
+            ban_notice(st);
+        }
+        let steps = r?;
+        if !steps.is_empty() {
+            run_steps(lua, ctx, st, &steps);
+            note(st, "talk", json!({"talk_id": talk_id, "source": source.name()}));
+            st.last_tx = None;
+        }
+        Ok(steps)
+    }
+
+    fn ban_notice(st: &mut State) {
+        let (until, reason) = st.settings.as_ref().map(|s| (s.until.clone(), s.reason.clone())).unwrap_or((Json::Null, Json::Null));
+        notice(st, "voice_banned", "Roblox has suspended voice chat on this account", json!({"until": until, "reason": reason}));
+    }
+
+    // ---------------------------------------------------------------- moderation
+
+    fn read_settings(lua: &Lua, st: &mut State) {
+        if st.settings_pending.is_some() {
+            return;
+        }
+        let Some((_, reader)) = super::super::client_data::award_reader(lua) else { return };
+        let slot: Pending<Option<Json>> = Arc::default();
+        let out = slot.clone();
+        st.settings_polled = Some(Instant::now());
+        let spawned = std::thread::Builder::new().name("rove-voice-settings".into()).spawn(move || {
+            let row = reader.voice_get("/v1/settings").ok();
+            if let Ok(mut o) = out.lock() {
+                *o = Some(row);
+            }
+        });
+        if spawned.is_ok() {
+            st.settings_pending = Some(slot);
+        }
+    }
+
+    /// Take in a settings answer: a ban or a removal from voice stops the talk and locks.
+    fn settings_tick(lua: &Lua, ctx: &WorldRef, st: &mut State) {
+        if st.settings.is_none() {
+            if let Some(s) = super::super::voice_chat::join_settings(lua).and_then(|row| Settings::from_row(&row, Instant::now())) {
+                st.settings = Some(s);
+            } else if let Some(true) = super::super::voice_chat::cached_enabled(lua, st.user) {
+                st.settings = Some(Settings { at: Instant::now(), enabled: true, banned: false, until: Json::Null, reason: Json::Null });
+            }
+        }
+        if let Some(p) = st.settings_pending.clone() {
+            let got = p.lock().ok().and_then(|mut g| g.take());
+            if let Some(row) = got {
+                st.settings_pending = None;
+                if let Some(new) = row.as_ref().and_then(|r| Settings::from_row(r, Instant::now())) {
+                    let was = st.settings.clone();
+                    st.settings = Some(new.clone());
+                    if new.banned && !st.talk.locked().is_some_and(|c| c == "voice_banned") {
+                        let ended = st.talk.lock(now_ms(), "voice_banned", EndReason::Banned);
+                        finish(lua, ctx, st, ended);
+                        ban_notice(st);
+                    } else if !new.enabled && was.is_some_and(|w| w.enabled) {
+                        moderated(lua, ctx, st, "Roblox removed this account from voice chat");
+                    }
+                    status_event(st);
+                }
+            }
+        }
+        // While talking, and for a minute after, re-read every minute.
+        let recent = st.talk.talking() || st.last_talk_end.is_some_and(|t| t.elapsed() < SETTINGS_POLL);
+        if recent && st.settings_polled.is_none_or(|t| t.elapsed() >= SETTINGS_POLL) {
+            read_settings(lua, st);
+        }
+    }
+
+    /// The `LocalPlayerModerated` path: mute now, ACSCleanup once (as
+    /// sendOnPlayerModeratedEvent does), leave voice, lock for the VM.
+    fn moderated(lua: &Lua, ctx: &WorldRef, st: &mut State, message: &str) {
+        let ended = st.talk.lock(now_ms(), "voice_locked", EndReason::Moderated);
+        finish(lua, ctx, st, ended);
+        if !st.acs_sent {
+            st.acs_sent = true;
+            send(lua, ctx, st, sig::acs_cleanup());
+        }
+        if let Some(e) = st.engine.as_ref() {
+            e.send(Command::Leave);
+        }
+        st.voice_state = "left";
+        notice(st, "moderated", message, json!({}));
+        status_event(st);
+    }
+
+    // ---------------------------------------------------------------- per frame
+
     pub(crate) fn step(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         if !enabled() || super::super::world::uses_actor_namespace(ctx) {
             return Ok(());
@@ -371,17 +708,29 @@ mod imp {
             return Ok(());
         };
         let stref = state(lua);
-        let mut st = stref.borrow_mut();
+        let changes = {
+            let mut st = stref.borrow_mut();
+            step_inner(lua, ctx, &mut st, user);
+            std::mem::take(&mut st.speaking_changes)
+        };
+        fire_speaking(lua, &changes);
+        Ok(())
+    }
+
+    fn step_inner(lua: &Lua, ctx: &WorldRef, st: &mut State, user: i64) {
         if st.user != user {
-            *st = State { user, since: Some(Instant::now()), ..Default::default() };
-            let dir = std::env::var_os("ROVE_VOICE_DIR").map(PathBuf::from).unwrap_or_else(|| {
+            // A new local player (first frame, or a new VM after a teleport): clips and any
+            // talk belonged to the old one.
+            voice_ops::clear_clips();
+            *st = State { user, since: Some(Instant::now()), voice_state: "waiting", tokens: EVENTS_PER_SECOND, ..Default::default() };
+            if let Some(dir) = crate::voice_rtc::debug_dir() {
                 let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-                PathBuf::from(format!("rove-voice-{user}-{t}"))
-            });
-            let _ = std::fs::create_dir_all(&dir);
-            st.log = std::fs::File::create(dir.join("voice-events.jsonl")).ok();
-            st.out_dir = Some(dir);
-            note(&mut st, "start", json!({"user": user}));
+                let dir = dir.join(format!("rove-voice-{user}-{t}"));
+                let _ = std::fs::create_dir_all(&dir);
+                st.log = std::fs::File::create(dir.join("voice-events.jsonl")).ok();
+                st.debug_dir = Some(dir);
+            }
+            note(st, "start", json!({"user": user}));
         }
         // Only for an account the voice settings call voice-enabled (the join reads of
         // `voice_chat` primed the answer); the server would refuse anyone else anyway.
@@ -390,6 +739,7 @@ mod imp {
             let eligible = super::super::voice_chat::cached_enabled(lua, user);
             if ready && eligible == Some(true) && service(ctx).is_some() {
                 st.capability_sent = true;
+                st.voice_state = "connecting";
                 // The real client always sends the WithConfig form (and so gets UserTurnAuthV2).
                 // ROVE_VOICE_CAPABILITY_FLAGS overrides the value; "none" sends the plain event.
                 let flags = match std::env::var("ROVE_VOICE_CAPABILITY_FLAGS").ok().as_deref() {
@@ -398,68 +748,125 @@ mod imp {
                     None => Some(sig::REAL_CLIENT_SESSION_CONFIG_FLAGS),
                 };
                 st.compress_sdp = flags.is_some_and(|f| f & 0x80 != 0);
-                send(lua, ctx, &mut st, sig::capability(flags));
+                send(lua, ctx, st, sig::capability(flags));
             } else if ready && eligible == Some(false) {
                 st.capability_sent = true;
-                note(&mut st, "not_eligible", json!({}));
+                note(st, "not_eligible", json!({}));
             }
         }
         let queued = std::mem::take(&mut st.queued);
         for o in queued {
-            send(lua, ctx, &mut st, o);
+            send(lua, ctx, st, o);
         }
         if !st.session_id.is_empty() {
-            control_tick(lua, ctx, &mut st);
+            control_tick(lua, ctx, st);
         }
         if let Some((at, ttl)) = st.turn_at {
             let life = Duration::from_secs(ttl.max(0) as u64);
             if !st.turn_refreshed && life > TURN_REFRESH_BUFFER && at.elapsed() >= life - TURN_REFRESH_BUFFER {
                 st.turn_refreshed = true;
-                send(lua, ctx, &mut st, Outgoing { event: "UpdateTurnAuthInfoRequest", args: vec![] });
+                send(lua, ctx, st, Outgoing { event: "UpdateTurnAuthInfoRequest", args: vec![] });
             }
         }
-        send_test(lua, ctx, &mut st);
         let events = st.engine.as_ref().map(|e| e.poll()).unwrap_or_default();
         for ev in events {
-            let sid = st.session_id.clone();
-            match ev {
-                Event::PublishOffer(sdp) => {
-                    let mut o = sig::publish_offer(&sdp, MuteState::Muted, &sid);
-                    if st.compress_sdp {
-                        o.args[0] = sig::compress_client_sdp(&sdp);
-                    }
-                    send(lua, ctx, &mut st, o)
-                }
-                Event::Candidates { path, candidates, .. } => {
-                    note(&mut st, "candidates_not_sent", json!({"path": format!("{path:?}"), "count": candidates.len()}));
-                }
-                Event::SubscribeAnswer { event_tag, sdp } => {
-                    let mut o = sig::subscribe_answer(event_tag, &sdp, "", &sid);
-                    if st.compress_sdp {
-                        o.args[1] = sig::compress_client_sdp(&sdp);
-                    }
-                    send(lua, ctx, &mut st, o)
-                }
-                Event::FeedStarted { event_tag } => note(&mut st, "first_rtp", json!({"eventTag": event_tag})),
-                Event::State { path, state } => {
-                    if path == sig::ControlPath::Publish && state == "connected" && st.pub_connected_at.is_none() {
-                        st.pub_connected_at = Some(Instant::now());
-                    }
-                    note(&mut st, "pc_state", json!({"path": format!("{path:?}"), "state": state}))
-                }
-                Event::Log(s) => note(&mut st, "rtc", json!(s)),
-                Event::CullingChannel(open) => {
-                    st.culling_open = open;
-                    note(&mut st, "culling_channel", json!(open));
-                }
-                Event::CullingAck(b) => {
-                    for (ssrc, _) in st.culling.on_ack(&b) {
-                        st.cull_changed.insert(ssrc, Instant::now());
-                    }
-                }
+            engine_event(lua, ctx, st, ev);
+        }
+        settings_tick(lua, ctx, st);
+        talk_tick(lua, ctx, st);
+        speakers_event(ctx, st);
+        status_event(st);
+    }
+
+    fn talk_tick(lua: &Lua, ctx: &WorldRef, st: &mut State) {
+        if voice_ops::take_stop() {
+            end_talk(lua, ctx, st, EndReason::Stopped);
+        }
+        let ended = st.talk.tick(now_ms(), st.capture, voice_ops::last_frame_ms());
+        if ended.is_some() {
+            finish(lua, ctx, st, ended);
+            return;
+        }
+        // Draining push-to-talk takes no more frames.
+        if st.talk.current().is_some_and(|c| c.draining() && c.source == Source::Ptt) {
+            voice_ops::talk_end();
+        }
+        if let Some(c) = st.talk.current().cloned() {
+            if st.last_tx.is_none_or(|t| t.elapsed() >= Duration::from_millis(100)) {
+                st.last_tx = Some(Instant::now());
+                let queued = st.capture.map(|c| c.queued_ms).unwrap_or(0);
+                let data = json!({"talk_id": c.talk_id, "source": c.source.name(), "talking": !c.draining(), "played_ms": c.played_ms,
+                                  "queued_ms": queued, "rms_dbfs": (st.self_rms * 10.0).round() / 10.0, "peak_dbfs": (st.self_peak * 10.0).round() / 10.0,
+                                  "dropped": voice_ops::dropped_frames()});
+                emit(st, "tx", data, false);
             }
         }
-        Ok(())
+    }
+
+    fn engine_event(lua: &Lua, ctx: &WorldRef, st: &mut State, ev: Event) {
+        let sid = st.session_id.clone();
+        match ev {
+            Event::PublishOffer(sdp) => {
+                let mut o = sig::publish_offer(&sdp, MuteState::Muted, &sid);
+                if st.compress_sdp {
+                    o.args[0] = sig::compress_client_sdp(&sdp);
+                }
+                send(lua, ctx, st, o)
+            }
+            Event::Candidates { path, candidates, .. } => {
+                note(st, "candidates_not_sent", json!({"path": format!("{path:?}"), "count": candidates.len()}));
+            }
+            Event::SubscribeAnswer { event_tag, sdp } => {
+                let mut o = sig::subscribe_answer(event_tag, &sdp, "", &sid);
+                if st.compress_sdp {
+                    o.args[1] = sig::compress_client_sdp(&sdp);
+                }
+                send(lua, ctx, st, o)
+            }
+            Event::FeedStarted { event_tag } => note(st, "first_rtp", json!({"eventTag": event_tag})),
+            Event::State { path, state } => {
+                if path == sig::ControlPath::Publish {
+                    if state == "connected" {
+                        if st.pub_connected_at.is_none() {
+                            st.pub_connected_at = Some(Instant::now());
+                        }
+                        if st.voice_state == "connecting" {
+                            st.voice_state = "connected";
+                        }
+                    } else if state == "failed" || state == "closed" {
+                        if st.talk.talking() {
+                            end_talk(lua, ctx, st, EndReason::Error);
+                        }
+                        if st.voice_state != "left" {
+                            st.voice_state = "failed";
+                            emit(st, "error", json!({"code": "voice_publish_failed", "message": format!("The voice connection {state}")}), true);
+                        }
+                    }
+                }
+                note(st, "pc_state", json!({"path": format!("{path:?}"), "state": state}))
+            }
+            Event::Log(s) => note(st, "rtc", json!(s)),
+            Event::CullingChannel(open) => {
+                st.culling_open = open;
+                note(st, "culling_channel", json!(open));
+            }
+            Event::CullingAck(b) => {
+                for (ssrc, _) in st.culling.on_ack(&b) {
+                    st.cull_changed.insert(ssrc, Instant::now());
+                }
+            }
+            Event::Capture { queued_ms, sent_frames, rms_dbfs, peak_dbfs, .. } => {
+                if st.talk.talking() {
+                    st.capture = Some(CaptureReport { queued_ms, sent_frames });
+                    st.self_rms = rms_dbfs;
+                    st.self_peak = peak_dbfs;
+                }
+            }
+            Event::Peers(peers) => {
+                st.speakers = peers;
+                st.speakers_changed = true;
+            }
+        }
     }
 
     pub(crate) fn receive(lua: &Lua, ctx: &WorldRef, name: &str, args: &[Json]) {
@@ -468,29 +875,39 @@ mod imp {
         }
         let stref = state(lua);
         let mut st = stref.borrow_mut();
+        receive_inner(lua, ctx, &mut st, name, args);
+    }
+
+    fn receive_inner(lua: &Lua, ctx: &WorldRef, st: &mut State, name: &str, args: &[Json]) {
         let shown = redact_args(name, args);
-        note(&mut st, "received", json!({"event": name, "args": shown}));
+        note(st, "received", json!({"event": name, "args": shown}));
         let ev = match sig::decode(name, args) {
             Ok(ev) => ev,
             Err(e) => {
-                note(&mut st, "decode_failed", json!({"event": name, "error": e}));
+                note(st, "decode_failed", json!({"event": name, "error": e}));
                 return;
             }
         };
         match ev {
             ServerEvent::Joined { session_id, .. } => {
                 st.session_id = session_id;
+                if st.voice_state == "waiting" {
+                    st.voice_state = "connecting";
+                }
                 // The server sends no TURN credentials unprompted: ask for them
                 // (UpdateTurnAuthInfoRequest, the event the client's TurnAuth operation sends).
                 if !st.have_turn && std::env::var("ROVE_VOICE_NO_TURN_REQUEST").is_err() {
-                    send(lua, ctx, &mut st, Outgoing { event: "UpdateTurnAuthInfoRequest", args: vec![] });
+                    send(lua, ctx, st, Outgoing { event: "UpdateTurnAuthInfoRequest", args: vec![] });
                 }
                 if st.engine.is_none() {
-                    let dir = st.out_dir.clone().unwrap_or_else(|| PathBuf::from("rove-voice"));
                     let secs = std::env::var("ROVE_VOICE_WAV_SECONDS").ok().and_then(|v| v.parse().ok()).unwrap_or(5);
-                    match Engine::start(dir, secs) {
+                    match Engine::start(st.debug_dir.clone().map(|d| (d, secs))) {
                         Ok(e) => st.engine = Some(e),
-                        Err(e) => note(&mut st, "engine_failed", json!(e.to_string())),
+                        Err(e) => {
+                            note(st, "engine_failed", json!(e.to_string()));
+                            st.voice_state = "failed";
+                            emit(st, "error", json!({"code": "voice_engine_failed", "message": e.to_string()}), true);
+                        }
                     }
                 }
             }
@@ -537,7 +954,7 @@ mod imp {
                 // real client's does (a second UpdateTurnAuthInfoRequest right after the offer).
                 if !st.sub_turn_requested {
                     st.sub_turn_requested = true;
-                    send(lua, ctx, &mut st, Outgoing { event: "UpdateTurnAuthInfoRequest", args: vec![] });
+                    send(lua, ctx, st, Outgoing { event: "UpdateTurnAuthInfoRequest", args: vec![] });
                 }
                 if !st.have_turn {
                     st.pending_sub = Some((sdp, event_tag));
@@ -556,13 +973,19 @@ mod imp {
                     e.send(Command::SsrcMap(ssrcs.iter().zip(user_ids.iter()).map(|(s, u)| (*s as u32, *u)).collect()));
                 }
                 let sid = st.session_id.clone();
-                send(lua, ctx, &mut st, sig::stream_switch_ack(event_tag, &sid));
+                send(lua, ctx, st, sig::stream_switch_ack(event_tag, &sid));
             }
             ServerEvent::SetupFailed { .. } | ServerEvent::TurnAuthFailed { .. } | ServerEvent::Migration { .. } | ServerEvent::RetryJoin { .. } => {
-                // The prototype does not retry: it leaves and stays out.
+                // No automatic rejoin: stop talking, leave and stay out.
+                if st.talk.talking() {
+                    end_talk(lua, ctx, st, EndReason::Error);
+                }
                 if let Some(e) = st.engine.as_ref() {
                     e.send(Command::Leave);
                 }
+                st.voice_state = "failed";
+                let kind = if name == "VoiceMigration" { "migration" } else { "setup_failed" };
+                notice(st, kind, &format!("Voice stopped: the server sent {name}; Rove does not rejoin voice by itself"), json!({}));
             }
             ServerEvent::MuteStatus { user_id, muted, .. } => {
                 if muted {
@@ -570,8 +993,575 @@ mod imp {
                 } else {
                     st.remote_muted.remove(&user_id);
                 }
+                if user_id == st.user {
+                    // Our own player muted by the server without Rove asking (not the echo
+                    // of Rove's own mute within a second): stop now and wait for an unmute.
+                    let echo = st.own_mute_at.is_some_and(|t| t.elapsed() < Duration::from_secs(1));
+                    if muted && !echo && (st.talk.talking() || !st.talk.server_muted()) {
+                        let ended = st.talk.server_mute(now_ms());
+                        finish(lua, ctx, st, ended);
+                        notice(st, "server_muted", "The game server muted you in voice chat", json!({}));
+                    } else if !muted {
+                        st.talk.server_unmute();
+                    }
+                    status_event(st);
+                }
+                st.speakers_changed = true;
+            }
+            ServerEvent::SampleTagged { tag, value } => {
+                // Delivered to scripts too (remotes.rs fires it); Rove never sends the
+                // ClientToServer form.
+                notice(st, "server_tag", "The voice server tagged a sample", json!({"raw": {"tag": tag, "value": value}}));
+            }
+            ServerEvent::MuteStateServer { muted } => {
+                // s2 (28 Dec): this follows other players' own mute changes, so it is
+                // recorded, not obeyed as an order about our microphone.
+                note(st, "mute_state_server", json!({"muted": muted}));
             }
             _ => {}
+        }
+    }
+
+    // ---------------------------------------------------------------- live requests
+
+    fn new_talk_id() -> String {
+        let mut b = [0u8; 8];
+        let _ = getrandom_fill(&mut b);
+        format!("t_{}", b.iter().map(|x| format!("{x:02x}")).collect::<String>())
+    }
+
+    fn getrandom_fill(b: &mut [u8]) -> std::io::Result<()> {
+        use std::io::Read;
+        std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(b)).or_else(|_| {
+            let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+            for (i, x) in b.iter_mut().enumerate() {
+                *x = (t >> (i * 8 % 64)) as u8 ^ (i as u8).wrapping_mul(151);
+            }
+            Ok(())
+        })
+    }
+
+    fn talk_id_arg(args: &Json) -> Result<String, String> {
+        match args.get("talk_id").and_then(Json::as_str) {
+            Some(id) if voice_ops::valid_talk_id(id) => Ok(id.to_owned()),
+            Some(_) => Err("bad_request: A talk_id looks like t_ and up to 62 letters, digits, _ or -".into()),
+            None => Ok(new_talk_id()),
+        }
+    }
+
+    /// Play a stored clip (the API, the web app's soundboard, or a script's buffer).
+    fn play(lua: &Lua, ctx: &WorldRef, st: &mut State, clip_id: &str, pcm: Arc<Vec<i16>>, talk_id: &str, source: Source) -> Result<Json, String> {
+        let duration_ms = (pcm.len() / 48) as u32;
+        start_talk(lua, ctx, st, source, talk_id, Some((clip_id, duration_ms)), 0).map_err(|r| r.wire())?;
+        voice_ops::set_playing(Some(clip_id));
+        if let Some(e) = st.engine.as_ref() {
+            e.send(Command::PushPcm { pcm: pcm.to_vec(), keep: None });
+        }
+        status_event(st);
+        Ok(json!({"talk_id": talk_id, "duration_ms": duration_ms}))
+    }
+
+    pub(crate) fn request(lua: &Lua, ctx: &WorldRef, verb: &str, args: &Json) -> Result<Json, String> {
+        let data = if !enabled() {
+            match verb {
+                "status" => off_status(),
+                "stop" => json!({"stopped": false}),
+                "events" => json!([]),
+                "clip_drop" | "scripts" => json!({}),
+                _ => return Err(UNAVAILABLE.into()),
+            }
+        } else {
+            let stref = state(lua);
+            let mut st = stref.borrow_mut();
+            request_inner(lua, ctx, &mut st, verb, args)?
+        };
+        Ok(json!({"ok": true, "values": [], "data": data}))
+    }
+
+    fn request_inner(lua: &Lua, ctx: &WorldRef, st: &mut State, verb: &str, args: &Json) -> Result<Json, String> {
+        if st.user == 0 && !matches!(verb, "status" | "stop" | "events" | "clip_drop" | "scripts") {
+            return Err("voice_not_connected: The game hasn't loaded a local player yet".into());
+        }
+        Ok(match verb {
+            "status" => {
+                if st.user == 0 {
+                    let mut s = off_status();
+                    s["state"] = json!("waiting");
+                    s["enabled"] = json!(true);
+                    s
+                } else {
+                    status(st)
+                }
+            }
+            "events" => Json::Array(st.outbox.drain(..).collect()),
+            "play" => {
+                let clip_id = args.get("clip").and_then(Json::as_str).ok_or("bad_request: play needs a clip")?.to_owned();
+                let talk_id = talk_id_arg(args)?;
+                let pcm = voice_ops::clip(&clip_id).ok_or("voice_clip_missing: That clip isn't on this client; send it again")?;
+                play(lua, ctx, st, &clip_id, pcm, &talk_id, Source::Clip)?
+            }
+            "ptt_start" => {
+                let talk_id = talk_id_arg(args)?;
+                let max_ms = args.get("max_ms").and_then(Json::as_u64).unwrap_or(crate::voice_talk::PTT_MAX_MS).min(crate::voice_talk::PTT_MAX_MS);
+                let steps = start_talk(lua, ctx, st, Source::Ptt, &talk_id, None, max_ms).map_err(|r| r.wire())?;
+                if !steps.is_empty() {
+                    voice_ops::talk_begin(&talk_id);
+                }
+                status_event(st);
+                json!({"talk_id": talk_id, "max_ms": st.talk.current().map(|c| c.max_ms).unwrap_or(max_ms)})
+            }
+            "ptt_stop" => {
+                let talk_id = args.get("talk_id").and_then(Json::as_str).unwrap_or("");
+                let cur = st.talk.current().filter(|c| c.source == Source::Ptt && (talk_id.is_empty() || c.talk_id == talk_id)).map(|c| c.played_ms);
+                if cur.is_some() {
+                    voice_ops::talk_end();
+                    end_talk(lua, ctx, st, EndReason::Released);
+                }
+                json!({"played_ms": cur.unwrap_or(0)})
+            }
+            "stop" => {
+                let talking = st.talk.talking();
+                if let Some(reason) = args.get("reason").and_then(Json::as_str) {
+                    note(st, "stop", json!({"reason": reason.chars().take(64).collect::<String>()}));
+                }
+                end_talk(lua, ctx, st, EndReason::Stopped);
+                json!({"stopped": talking})
+            }
+            "clip_drop" => {
+                if let Some(c) = args.get("clip").and_then(Json::as_str) {
+                    voice_ops::clip_drop(c);
+                }
+                status_event(st);
+                json!({})
+            }
+            "scripts" => {
+                let allow = args.get("allow").and_then(Json::as_bool).ok_or("bad_request: scripts needs allow: true or false")?;
+                st.talk.scripts_may_talk = allow;
+                if !allow && st.talk.current().is_some_and(|c| c.source == Source::Script) {
+                    end_talk(lua, ctx, st, EndReason::Stopped);
+                }
+                status_event(st);
+                json!({"scripts_may_talk": allow})
+            }
+            "ack_ban" => {
+                if !st.settings.as_ref().is_some_and(|s| s.banned) {
+                    return Err("voice_not_banned: Roblox hasn't suspended voice on this account".into());
+                }
+                let Some((_, reader)) = super::super::client_data::award_reader(lua) else {
+                    return Err("voice_unavailable: No account on this client".into());
+                };
+                let _ = std::thread::Builder::new().name("rove-voice-ack-ban".into()).spawn(move || {
+                    let _ = reader.voice_post(super::super::voice_chat::INFORMED_OF_BAN, &json!({"informedOfBan": true}));
+                });
+                note(st, "ack_ban", json!({}));
+                json!({})
+            }
+            "leave" => {
+                end_talk(lua, ctx, st, EndReason::Left);
+                if let Some(e) = st.engine.as_ref() {
+                    e.send(Command::Leave);
+                }
+                st.voice_state = "left";
+                status_event(st);
+                json!({})
+            }
+            _ => return Err(format!("bad_request: Unknown voice request voice.{verb}")),
+        })
+    }
+
+    // ---------------------------------------------------------------- executor library
+
+    const SCRIPTS_OFF: &str = "Scripts can't talk on this client; turn it on in the Voice tab";
+    const MAX_SCRIPT_FILE: usize = 10 * 1024 * 1024;
+
+    fn lua_err(msg: impl Into<String>) -> mlua::Error {
+        mlua::Error::RuntimeError(msg.into())
+    }
+
+    fn speaking_handlers(lua: &Lua) -> mlua::Result<mlua::Table> {
+        let reg: Option<mlua::Table> = lua.named_registry_value("rove_voice_speaking")?;
+        match reg {
+            Some(t) => Ok(t),
+            None => {
+                let t = lua.create_table()?;
+                lua.set_named_registry_value("rove_voice_speaking", &t)?;
+                Ok(t)
+            }
+        }
+    }
+
+    fn fire_speaking(lua: &Lua, changes: &[(i64, bool)]) {
+        if changes.is_empty() {
+            return;
+        }
+        let Ok(handlers) = speaking_handlers(lua) else { return };
+        let fns: Vec<mlua::Function> = handlers.pairs::<Value, mlua::Function>().filter_map(|p| p.ok().map(|(_, f)| f)).collect();
+        for (user, speaking) in changes {
+            for f in &fns {
+                if let Ok(th) = lua.create_thread(f.clone()) {
+                    let _ = th.resume::<()>((*user, *speaking));
+                }
+            }
+        }
+    }
+
+    /// The executor's `voice` library (executor environment only; installed only on a
+    /// worker with voice on). DESIGN §1.7.
+    pub(crate) fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
+        if !enabled() {
+            return Ok(());
+        }
+        let globals = lua.globals();
+        let lib = lua.create_table()?;
+        macro_rules! reader {
+            ($name:literal, $body:expr) => {{
+                let f = lua.create_function(move |lua, ()| {
+                    let s = state(lua);
+                    let st = s.try_borrow().map_err(|_| lua_err("voice is busy; try again"))?;
+                    let body: &dyn Fn(&Lua, &State) -> mlua::Result<Value> = &$body;
+                    body(lua, &st)
+                })?;
+                super::super::closures::mark_executor_closure(lua, &f)?;
+                lib.set($name, f)?;
+            }};
+        }
+        reader!("isconnected", |_, st: &State| Ok(Value::Boolean(conditions(st).connected)));
+        reader!("iseligible", |_, st: &State| Ok(st.settings.as_ref().map(|s| Value::Boolean(s.enabled)).unwrap_or(Value::Nil)));
+        reader!("istalking", |_, st: &State| Ok(Value::Boolean(st.talk.talking())));
+        reader!("state", |lua: &Lua, st: &State| {
+            let mut s = if st.user == 0 { off_status() } else { status(st) };
+            if let Json::Object(m) = &mut s {
+                m.remove("clips");
+            }
+            super::super::values::from_json(lua, &s)
+        });
+        let names_ctx = ctx.clone();
+        let names_of = move || player_names(&names_ctx);
+        let speakers = lua.create_function(move |lua, ()| {
+            let s = state(lua);
+            let st = s.try_borrow().map_err(|_| lua_err("voice is busy; try again"))?;
+            let names = names_of();
+            let t = lua.create_table()?;
+            for (i, p) in st.speakers.iter().enumerate() {
+                let row = lua.create_table()?;
+                row.set("UserId", p.user_id)?;
+                row.set("Name", names.get(&p.user_id).cloned().unwrap_or_default())?;
+                row.set("Speaking", p.speaking)?;
+                row.set("Level", p.rms_dbfs)?;
+                t.set(i + 1, row)?;
+            }
+            Ok(Value::Table(t))
+        })?;
+        super::super::closures::mark_executor_closure(lua, &speakers)?;
+        lib.set("speakers", speakers)?;
+        for name in ["stop", "mute"] {
+            let f = lua.create_function(|lua, ()| {
+                voice_ops::stop_now();
+                let s = state(lua);
+                let talking = s.try_borrow().map(|st| st.talk.talking()).unwrap_or(false);
+                Ok(talking)
+            })?;
+            super::super::closures::mark_executor_closure(lua, &f)?;
+            lib.set(name, f)?;
+        }
+        let play_ctx = ctx.clone();
+        let play = lua.create_function(move |lua, src: Value| {
+            let ctx = play_ctx.clone();
+            {
+                let s = state(lua);
+                let st = s.try_borrow().map_err(|_| lua_err("voice is busy; try again"))?;
+                if !st.talk.scripts_may_talk {
+                    return Err(lua_err(SCRIPTS_OFF));
+                }
+            }
+            let pcm: Vec<i16> = match src {
+                Value::String(path) => {
+                    let path = path.to_str()?.to_string();
+                    if !path.to_ascii_lowercase().ends_with(".wav") {
+                        return Err(lua_err("voice.play takes a .wav file in the workspace or a buffer of 48 kHz mono 16-bit samples"));
+                    }
+                    let readfile: mlua::Function = lua.globals().get("readfile")?;
+                    let bytes: mlua::LuaString = readfile.call(path)?;
+                    let bytes = bytes.as_bytes();
+                    if bytes.len() > MAX_SCRIPT_FILE {
+                        return Err(lua_err("voice.play: the file is over 10 MiB"));
+                    }
+                    let (samples, rate, ch) = voice_dsp::read_wav(&bytes).map_err(|e| lua_err(format!("voice.play: {e}")))?;
+                    let mono = voice_dsp::to_mono_48k(&samples, rate, ch);
+                    voice_dsp::normalize_clip(&mono).map_err(|e| lua_err(format!("voice.play: {e}")))?.0
+                }
+                Value::Buffer(b) => {
+                    let raw = b.to_vec();
+                    if raw.len() % 2 != 0 || raw.len() / 2 > voice_dsp::MAX_CLIP_SAMPLES {
+                        return Err(lua_err("voice.play: a buffer holds whole 16-bit samples, at most 30 s at 48 kHz"));
+                    }
+                    let f: Vec<f32> = raw.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0).collect();
+                    voice_dsp::normalize_clip(&f).map_err(|e| lua_err(format!("voice.play: {e}")))?.0
+                }
+                _ => return Err(lua_err("voice.play takes a .wav file in the workspace or a buffer of 48 kHz mono 16-bit samples")),
+            };
+            let s = state(lua);
+            let mut st = s.try_borrow_mut().map_err(|_| lua_err("voice is busy; try again"))?;
+            if st.user == 0 {
+                return Err(lua_err("voice_not_connected: not in voice yet"));
+            }
+            let talk_id = new_talk_id();
+            match play(lua, &ctx, &mut st, "script", Arc::new(pcm), &talk_id, Source::Script) {
+                Ok(_) => Ok(talk_id),
+                Err(e) => Err(lua_err(e)),
+            }
+        })?;
+        super::super::closures::mark_executor_closure(lua, &play)?;
+        lib.set("play", play)?;
+        // voice.Speaking: Connect(function(userId, speaking)) -> {Disconnect}
+        let signal = lua.create_table()?;
+        let connect = lua.create_function(|lua, (_self, f): (Value, mlua::Function)| {
+            let handlers = speaking_handlers(lua)?;
+            let key = lua.create_table()?;
+            handlers.set(key.clone(), f)?;
+            let conn = lua.create_table()?;
+            let disconnect = lua.create_function(move |lua, _: Value| {
+                speaking_handlers(lua)?.set(key.clone(), Value::Nil)?;
+                Ok(())
+            })?;
+            conn.set("Disconnect", disconnect)?;
+            Ok(conn)
+        })?;
+        super::super::closures::mark_executor_closure(lua, &connect)?;
+        signal.set("Connect", connect)?;
+        lib.set("Speaking", signal)?;
+        lib.set_readonly(true);
+        globals.set("voice", lib)?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::sync::atomic::Ordering;
+
+        struct Guard(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                voice_ops::FORCE_ENABLED.store(false, Ordering::Release);
+                voice_ops::test_reset();
+            }
+        }
+
+        fn on() -> Guard {
+            let g = voice_ops::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            voice_ops::FORCE_ENABLED.store(true, Ordering::Release);
+            voice_ops::test_reset();
+            Guard(g)
+        }
+
+        /// A session in voice: settings say voice-enabled, the publisher is up, an engine
+        /// stands in (no libwebrtc), and VoiceChatService is absent so every event Rove
+        /// sends waits in `queued` where the test reads it.
+        fn connected() -> State {
+            State {
+                user: 19,
+                voice_state: "connected",
+                session_id: "sid".into(),
+                pub_connected_at: Some(Instant::now()),
+                settings: Some(Settings { at: Instant::now(), enabled: true, banned: false, until: Json::Null, reason: Json::Null }),
+                tokens: EVENTS_PER_SECOND,
+                fake_engine: true,
+                ..Default::default()
+            }
+        }
+
+        fn req(lua: &Lua, ctx: &WorldRef, st: &mut State, verb: &str, args: Json) -> Result<Json, String> {
+            request_inner(lua, ctx, st, verb, &args)
+        }
+
+        fn sent(st: &mut State) -> Vec<(String, Json)> {
+            st.queued.drain(..).map(|o| (o.event.to_owned(), Json::Array(o.args))).collect()
+        }
+
+        fn events(st: &mut State, ty: &str) -> Vec<Json> {
+            st.outbox.iter().filter(|e| e["type"] == ty).cloned().collect()
+        }
+
+        fn setup() -> (Lua, WorldRef) {
+            super::super::super::editable_tests::setup().unwrap()
+        }
+
+        #[test]
+        fn without_an_engine_nothing_talks() {
+            let _g = on();
+            let (lua, ctx) = setup();
+            let mut st = State { user: 19, voice_state: "connecting", tokens: 10.0, ..Default::default() };
+            let s = req(&lua, &ctx, &mut st, "status", json!({})).unwrap();
+            assert_eq!((s["state"].clone(), s["talking"].clone(), s["eligible"].clone()), (json!("connecting"), json!(false), Json::Null));
+            assert!(req(&lua, &ctx, &mut st, "play", json!({"clip":"c_0123456789ab"})).unwrap_err().starts_with("voice_clip_missing"));
+            voice_ops::test_store("c_0123456789ab", &[100; 4800]);
+            assert!(req(&lua, &ctx, &mut st, "play", json!({"clip":"c_0123456789ab"})).unwrap_err().starts_with("voice_unavailable"));
+            assert!(req(&lua, &ctx, &mut st, "ptt_start", json!({})).unwrap_err().starts_with("voice_unavailable"));
+            assert_eq!(req(&lua, &ctx, &mut st, "stop", json!({})).unwrap(), json!({"stopped": false}));
+            assert!(req(&lua, &ctx, &mut st, "ack_ban", json!({})).unwrap_err().starts_with("voice_not_banned"));
+            assert_eq!(req(&lua, &ctx, &mut st, "scripts", json!({"allow": true})).unwrap(), json!({"scripts_may_talk": true}));
+            assert!(req(&lua, &ctx, &mut st, "ptt_start", json!({"talk_id":"bad id"})).unwrap_err().starts_with("bad_request"));
+            assert!(sent(&mut st).is_empty(), "nothing was sent to the server");
+        }
+
+        #[test]
+        fn a_clip_unmutes_plays_and_mutes_in_the_real_clients_order() {
+            let _g = on();
+            let (lua, ctx) = setup();
+            let mut st = connected();
+            voice_ops::test_store("c_0123456789ab", &[1000; 9600]);
+            let r = req(&lua, &ctx, &mut st, "play", json!({"clip":"c_0123456789ab","talk_id":"t_one"})).unwrap();
+            assert_eq!(r, json!({"talk_id":"t_one","duration_ms":200}));
+            let out = sent(&mut st);
+            let names: Vec<&str> = out.iter().map(|(n, _)| n.as_str()).collect();
+            assert_eq!(names, ["PublishStateChange", "VoiceChatPlayerMuteStateChangedClientToServer"]);
+            assert_eq!(out[0].1[0]["$enum"]["name"], "Unmuted");
+            assert_eq!(out[0].1[1], "sid");
+            assert_eq!(out[1].1[0]["$enum"]["name"], "Unmuted");
+            // A second talk while this one plays is refused.
+            assert!(req(&lua, &ctx, &mut st, "ptt_start", json!({})).unwrap_err().starts_with("voice_busy"));
+            assert_eq!(req(&lua, &ctx, &mut st, "status", json!({})).unwrap()["source"], "clip");
+            // The engine reports the clip fed (20 frames of 10 ms) and the queue empty.
+            st.capture = Some(CaptureReport { queued_ms: 200, sent_frames: 5 });
+            talk_tick(&lua, &ctx, &mut st);
+            st.capture = Some(CaptureReport { queued_ms: 0, sent_frames: 25 });
+            talk_tick(&lua, &ctx, &mut st);
+            assert!(st.talk.current().unwrap().draining());
+            std::thread::sleep(Duration::from_millis(220));
+            talk_tick(&lua, &ctx, &mut st);
+            assert!(!st.talk.talking());
+            let out = sent(&mut st);
+            let names: Vec<&str> = out.iter().map(|(n, _)| n.as_str()).collect();
+            assert_eq!(names, ["PublishStateChange", "VoiceChatPlayerMuteStateChangedClientToServer"]);
+            assert!(out.iter().all(|(_, a)| a[0]["$enum"]["name"] == "Muted"));
+            let end = events(&mut st, "tx_end");
+            assert_eq!((end[0]["reason"].clone(), end[0]["played_ms"].clone()), (json!("done"), json!(200)));
+            assert!(!events(&mut st, "tx").is_empty());
+        }
+
+        #[test]
+        fn the_input_thread_stop_mutes_on_the_next_frame() {
+            let _g = on();
+            let (lua, ctx) = setup();
+            let mut st = connected();
+            req(&lua, &ctx, &mut st, "ptt_start", json!({"talk_id":"t_p"})).unwrap();
+            sent(&mut st);
+            voice_ops::handle(&json!({"op":"voice_stop","id":1}));
+            talk_tick(&lua, &ctx, &mut st);
+            assert!(!st.talk.talking());
+            let names: Vec<String> = sent(&mut st).into_iter().map(|(n, _)| n).collect();
+            assert_eq!(names, ["PublishStateChange", "VoiceChatPlayerMuteStateChangedClientToServer"]);
+            assert_eq!(events(&mut st, "tx_end")[0]["reason"], "stopped");
+        }
+
+        #[test]
+        fn a_ban_answer_stops_the_talk_and_locks_voice() {
+            let _g = on();
+            let (lua, ctx) = setup();
+            let mut st = connected();
+            req(&lua, &ctx, &mut st, "ptt_start", json!({"talk_id":"t_b"})).unwrap();
+            sent(&mut st);
+            let slot: Pending<Option<Json>> = Arc::new(Mutex::new(Some(Some(json!({"isVoiceEnabled": false, "isBanned": true, "bannedUntil": {"Seconds": 1}, "banReason": 7})))));
+            st.settings_pending = Some(slot);
+            settings_tick(&lua, &ctx, &mut st);
+            assert!(!st.talk.talking());
+            assert_eq!(st.talk.locked(), Some("voice_banned"));
+            assert_eq!(events(&mut st, "tx_end")[0]["reason"], "banned");
+            let n = events(&mut st, "notice");
+            assert_eq!((n[0]["kind"].clone(), n[0]["reason"].clone()), (json!("voice_banned"), json!(7)));
+            assert!(sent(&mut st).iter().any(|(n, a)| n == "VoiceChatPlayerMuteStateChangedClientToServer" && a[0]["$enum"]["name"] == "Muted"));
+            std::thread::sleep(Duration::from_millis(520));
+            assert!(req(&lua, &ctx, &mut st, "ptt_start", json!({})).unwrap_err().starts_with("voice_banned"));
+            // The person saw the notice: only now is informed-of-ban posted (no account here).
+            assert!(req(&lua, &ctx, &mut st, "ack_ban", json!({})).unwrap_err().starts_with("voice_unavailable"));
+        }
+
+        #[test]
+        fn removal_from_voice_sends_acs_cleanup_once_and_leaves() {
+            let _g = on();
+            let (lua, ctx) = setup();
+            let mut st = connected();
+            req(&lua, &ctx, &mut st, "ptt_start", json!({"talk_id":"t_m"})).unwrap();
+            sent(&mut st);
+            for _ in 0..2 {
+                st.settings = Some(Settings { at: Instant::now(), enabled: true, banned: false, until: Json::Null, reason: Json::Null });
+                st.settings_pending = Some(Arc::new(Mutex::new(Some(Some(json!({"isVoiceEnabled": false, "isBanned": false}))))));
+                settings_tick(&lua, &ctx, &mut st);
+            }
+            let names: Vec<String> = sent(&mut st).into_iter().map(|(n, _)| n).collect();
+            assert_eq!(names.iter().filter(|n| *n == "ACSCleanup").count(), 1, "{names:?}");
+            assert_eq!(st.voice_state, "left");
+            assert_eq!(st.talk.locked(), Some("voice_locked"));
+            assert_eq!(events(&mut st, "notice")[0]["kind"], "moderated");
+        }
+
+        #[test]
+        fn server_mutes_of_our_own_player_stop_and_hold_talks() {
+            let _g = on();
+            let (lua, ctx) = setup();
+            let mut st = connected();
+            req(&lua, &ctx, &mut st, "ptt_start", json!({"talk_id":"t_s"})).unwrap();
+            // The broadcast ServerToClient mute state is not an order about our microphone.
+            receive_inner(&lua, &ctx, &mut st, "VoiceChatPlayerMuteStateChangedServerToClient", &[json!(1)]);
+            assert!(st.talk.talking());
+            // Another player's mute changes nothing for us.
+            receive_inner(&lua, &ctx, &mut st, "VoiceChatplayerMuteStatusChangedEvent", &[json!(77), json!(true), json!("sid")]);
+            assert!(st.talk.talking());
+            receive_inner(&lua, &ctx, &mut st, "VoiceChatplayerMuteStatusChangedEvent", &[json!(19), json!(true), json!("sid")]);
+            assert!(!st.talk.talking());
+            assert_eq!(events(&mut st, "tx_end")[0]["reason"], "server_muted");
+            assert_eq!(events(&mut st, "notice")[0]["kind"], "server_muted");
+            std::thread::sleep(Duration::from_millis(520));
+            assert!(req(&lua, &ctx, &mut st, "ptt_start", json!({})).unwrap_err().starts_with("voice_locked"));
+            receive_inner(&lua, &ctx, &mut st, "VoiceChatplayerMuteStatusChangedEvent", &[json!(19), json!(false), json!("sid")]);
+            assert!(req(&lua, &ctx, &mut st, "ptt_start", json!({})).is_ok());
+            receive_inner(&lua, &ctx, &mut st, "VoiceChatSampleTaggedEventServerToClient", &[json!(3), json!("x")]);
+            let tag = events(&mut st, "notice").into_iter().find(|n| n["kind"] == "server_tag").unwrap();
+            assert_eq!(tag["raw"], json!({"tag": 3, "value": "x"}));
+            assert!(!sent(&mut st).iter().any(|(n, _)| n == "VoiceChatSampleTaggedEventClientToServer"));
+        }
+
+        #[test]
+        fn events_are_rate_limited_but_never_the_important_ones() {
+            let _g = on();
+            let mut st = connected();
+            for i in 0..40 {
+                emit(&mut st, "tx", json!({"n": i}), false);
+            }
+            assert!(st.outbox.len() <= 11, "{}", st.outbox.len());
+            for _ in 0..5 {
+                emit(&mut st, "notice", json!({"kind":"server_muted"}), true);
+            }
+            assert_eq!(events(&mut st, "notice").len(), 5);
+        }
+
+        #[test]
+        fn scripts_may_talk_only_when_the_user_allows_it() {
+            let _g = on();
+            let (lua, ctx) = setup();
+            *state(&lua).borrow_mut() = connected();
+            install(&lua, &ctx).unwrap();
+            let play = "local b = buffer.create(9600) for i = 0, 4799 do buffer.writei16(b, i * 2, (i % 40 < 20) and 3000 or -3000) end return voice.play(b)";
+            let r: mlua::Result<String> = lua.load(play).eval();
+            assert!(r.unwrap_err().to_string().contains("Scripts can't talk"));
+            assert!(!lua.load("return voice.istalking()").eval::<bool>().unwrap());
+            assert!(lua.load("return voice.isconnected()").eval::<bool>().unwrap());
+            assert!(lua.load("return voice.iseligible()").eval::<bool>().unwrap());
+            state(&lua).borrow_mut().talk.scripts_may_talk = true;
+            let id: String = lua.load(play).eval().unwrap();
+            assert!(id.starts_with("t_"));
+            assert!(lua.load("return voice.istalking()").eval::<bool>().unwrap());
+            assert_eq!(lua.load("return voice.state().source").eval::<String>().unwrap(), "script");
+            lua.load("voice.stop()").exec().unwrap();
+            {
+                let s = state(&lua);
+                let mut st = s.borrow_mut();
+                talk_tick(&lua, &ctx, &mut st);
+                assert!(!st.talk.talking());
+            }
+            let n: i64 = lua.load("local n = 0 local c = voice.Speaking:Connect(function(u, s) n = n + 1 end) c:Disconnect() return n").eval().unwrap();
+            assert_eq!(n, 0);
         }
     }
 }

@@ -3,7 +3,7 @@
 //
 // Only what listen-only voice needs: a factory with Roblox's field-trial string, peer
 // connections that use a TURN relay only, offer/answer, an audio send transceiver that
-// never gets a frame, remote audio delivered as decoded 16-bit PCM per track, a data
+// is fed only while Rove captures (voice send), remote audio delivered as decoded 16-bit PCM per track, a data
 // channel, candidates, state changes and stats. Every call is synchronous; events arrive
 // on libwebrtc's threads through one callback.
 #ifndef ROVE_LWRTC_H_
@@ -65,11 +65,25 @@ void rlw_engine_free(rlw_engine* e);
 int rlw_pc_new(rlw_engine* e, const char* turn_uris, const char* user, const char* pass,
                char* err, size_t err_len);
 // A send-only audio transceiver with track `track_id` and no stream (msid "-"); its
-// source never produces audio. Returns 0 or -1.
+// source gets audio only while capture is on (rlw_engine_set_capture). Returns 0 or -1.
 int rlw_pc_add_send_audio(rlw_engine* e, int pc, const char* track_id, char* err, size_t err_len);
-/* Queue 48 kHz mono 16-bit samples as microphone input for every sending audio track
-   (played out in real time, 10 ms a frame). Nothing queued = no frames = no RTP. */
-void rlw_engine_push_pcm(rlw_engine* e, const int16_t* pcm48k_mono, size_t samples);
+// Rove's microphone (voice send). Nothing reaches the encoder unless capture is on.
+// Queue 48 kHz mono s16 samples for capture. Returns samples accepted;
+// refuses (returns 0) while capture is off and past the cap of 30.5 s queued
+// (1,464,000 samples).
+size_t rlw_engine_push_pcm(rlw_engine* e, const int16_t* pcm48k_mono, size_t samples);
+// Drop everything queued, now.
+void rlw_engine_clear_pcm(rlw_engine* e);
+// Drop the oldest queued samples so at most `keep` remain (push-to-talk latency bound).
+// Returns how many were dropped.
+size_t rlw_engine_trim_pcm(rlw_engine* e, size_t keep);
+// on: every 10 ms the encoder gets 480 queued samples, or 480 zeros when the queue is
+// empty. off: nothing is fed and the queue is cleared.
+void rlw_engine_set_capture(rlw_engine* e, int on);
+void rlw_engine_capture_stats(rlw_engine* e, uint64_t* queued_samples, uint64_t* sent_frames,
+                              float* last_rms_dbfs, float* last_peak_dbfs);
+// The publisher's audio track enabled flag (publisher pause/resume). Returns 0 or -1.
+int rlw_pc_set_send_enabled(rlw_engine* e, int pc, int on);
 // type: "offer" / "answer". The result is malloc'd (free with rlw_free), NULL on error.
 char* rlw_pc_create(rlw_engine* e, int pc, const char* type, char* err, size_t err_len);
 int rlw_pc_set_local(rlw_engine* e, int pc, const char* type, const char* sdp, char* err, size_t err_len);

@@ -192,6 +192,8 @@ pub fn install_bindings(lua: &mlua::Lua, ctx: &world::WorldRef) -> mlua::Result<
     pathfinding::install(lua, ctx)?;
     service_requests::install(lua, ctx)?;
     source_helpers::install(lua, ctx)?;
+    // The executor's `voice` library, only on a worker started with voice on.
+    voice_listen::install(lua, ctx)?;
     signal_lib::install(lua)?;
     decompile_binding::install(lua, ctx)?;
     host_io_bindings::install(lua, ctx)?;

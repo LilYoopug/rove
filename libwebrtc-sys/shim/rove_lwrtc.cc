@@ -4,7 +4,9 @@
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
+#include <cmath>
 #include <cstring>
+#include <deque>
 #include <future>
 #include <map>
 #include <memory>
@@ -82,12 +84,17 @@ class NoVideoDecoders : public webrtc::VideoDecoderFactory {
 };
 
 // A playout audio device: pulls the mixed remote audio every 10 ms (which is what makes
-// NetEq decode and the per-track sinks fire) and throws it away. Its "microphone" only
-// delivers frames that were queued with rlw_engine_push_pcm (48 kHz mono); with nothing
-// queued it delivers nothing, so a muted publisher's send stream gets no frame and sends
-// no RTP.
+// NetEq decode and the per-track sinks fire) and throws it away. Its "microphone" is
+// Rove's capture switch (rlw_engine_set_capture):
+// - capture off (the default, and whenever muted): nothing reaches the encoder, the queue
+//   is empty, so a muted publisher sends no RTP;
+// - capture on (only while the user talks: a clip or push-to-talk): every 10 ms it
+//   delivers 480 queued samples (48 kHz mono), or 480 zeros when the queue has run dry,
+//   as an unmuted real microphone keeps delivering (APM and Opus DTX handle silence).
 class PlayoutAdm : public webrtc::webrtc_impl::AudioDeviceModuleDefault<webrtc::AudioDeviceModule> {
  public:
+  // 30.5 s at 48 kHz: the most that may wait to be sent.
+  static constexpr size_t kMaxQueued = 1464000;
   ~PlayoutAdm() override { StopPlayout(); }
   int32_t RegisterAudioCallback(webrtc::AudioTransport* t) override {
     std::lock_guard<std::mutex> l(mu_);
@@ -121,12 +128,43 @@ class PlayoutAdm : public webrtc::webrtc_impl::AudioDeviceModuleDefault<webrtc::
     return 0;
   }
   bool Recording() const override { return recording_; }
-  // Queue 48 kHz mono samples for the "microphone" (whole 10 ms frames; the tail is
-  // padded with silence).
-  void Push(const int16_t* pcm, size_t n) {
-    std::lock_guard<std::mutex> l(mu_);
-    rec_q_.insert(rec_q_.end(), pcm, pcm + n);
-    while (rec_q_.size() % 480) rec_q_.push_back(0);
+  // Queue 48 kHz mono samples for the "microphone". Returns how many were taken: none
+  // while capture is off, none past kMaxQueued.
+  size_t Push(const int16_t* pcm, size_t n) {
+    std::lock_guard<std::mutex> l(q_mu_);
+    if (!capture_) return 0;
+    size_t room = q_.size() >= kMaxQueued ? 0 : kMaxQueued - q_.size();
+    size_t take = n < room ? n : room;
+    q_.insert(q_.end(), pcm, pcm + take);
+    return take;
+  }
+  void Clear() {
+    std::lock_guard<std::mutex> l(q_mu_);
+    q_.clear();
+    q_.shrink_to_fit();
+  }
+  // Drop the oldest samples so at most `keep` stay queued (bounded push-to-talk latency).
+  size_t Trim(size_t keep) {
+    std::lock_guard<std::mutex> l(q_mu_);
+    if (q_.size() <= keep) return 0;
+    size_t drop = q_.size() - keep;
+    q_.erase(q_.begin(), q_.begin() + drop);
+    return drop;
+  }
+  void SetCapture(bool on) {
+    std::lock_guard<std::mutex> l(q_mu_);
+    capture_ = on;
+    if (!on) {
+      q_.clear();
+      q_.shrink_to_fit();
+    }
+  }
+  void Stats(uint64_t* queued, uint64_t* sent, float* rms, float* peak) {
+    std::lock_guard<std::mutex> l(q_mu_);
+    if (queued) *queued = q_.size();
+    if (sent) *sent = sent_frames_;
+    if (rms) *rms = last_rms_;
+    if (peak) *peak = last_peak_;
   }
   int32_t StereoPlayoutIsAvailable(bool* a) const override {
     *a = true;
@@ -149,21 +187,41 @@ class PlayoutAdm : public webrtc::webrtc_impl::AudioDeviceModuleDefault<webrtc::
   bool Playing() const override { return playing_; }
 
  private:
+  static float Db(double x) { return x > 0 ? static_cast<float>(20.0 * std::log10(x)) : -120.0f; }
   void Loop() {
     std::vector<int16_t> buf(480 * 2);
+    std::vector<int16_t> mic(480);
     auto next = std::chrono::steady_clock::now();
     while (playing_) {
       next += std::chrono::milliseconds(10);
+      bool feed = false;
+      if (capture_ && recording_) {
+        std::lock_guard<std::mutex> l(q_mu_);
+        size_t n = q_.size() < 480 ? q_.size() : 480;
+        std::copy(q_.begin(), q_.begin() + n, mic.begin());
+        std::fill(mic.begin() + n, mic.end(), 0);
+        q_.erase(q_.begin(), q_.begin() + n);
+        double sum = 0;
+        int peak = 0;
+        for (int16_t v : mic) {
+          sum += static_cast<double>(v) * v;
+          int a = v < 0 ? -static_cast<int>(v) : v;
+          if (a > peak) peak = a;
+        }
+        last_rms_ = Db(std::sqrt(sum / 480.0) / 32768.0);
+        last_peak_ = Db(peak / 32768.0);
+        sent_frames_++;
+        feed = true;
+      }
       {
         std::lock_guard<std::mutex> l(mu_);
         if (transport_) {
           size_t out = 0;
           int64_t elapsed = 0, ntp = 0;
           transport_->NeedMorePlayData(480, 4, 2, 48000, buf.data(), out, &elapsed, &ntp);
-          if (recording_ && rec_q_.size() >= 480) {
-            uint32_t mic = 0;
-            transport_->RecordedDataIsAvailable(rec_q_.data(), 480, 2, 1, 48000, 0, 0, 0, false, mic);
-            rec_q_.erase(rec_q_.begin(), rec_q_.begin() + 480);
+          if (feed) {
+            uint32_t level = 0;
+            transport_->RecordedDataIsAvailable(mic.data(), 480, 2, 1, 48000, 0, 0, 0, false, level);
           }
         }
       }
@@ -176,7 +234,12 @@ class PlayoutAdm : public webrtc::webrtc_impl::AudioDeviceModuleDefault<webrtc::
   bool play_init_ = false;
   std::atomic<bool> rec_init_{false};
   std::atomic<bool> recording_{false};
-  std::vector<int16_t> rec_q_;
+  std::atomic<bool> capture_{false};
+  std::mutex q_mu_;
+  std::deque<int16_t> q_;
+  uint64_t sent_frames_ = 0;
+  float last_rms_ = -120.0f;
+  float last_peak_ = -120.0f;
   std::thread thread_;
 };
 
@@ -304,6 +367,8 @@ struct Pc {
   std::map<std::string, scoped_refptr<webrtc::RtpReceiverInterface>> receivers;
   std::map<int, std::unique_ptr<DcObserver>> dcs;
   int next_dc = 0;
+  // The publisher's microphone track (rlw_pc_add_send_audio).
+  scoped_refptr<webrtc::AudioTrackInterface> send_track;
 };
 
 struct Engine {
@@ -577,8 +642,43 @@ int rlw_pc_new(rlw_engine* w, const char* turn_uris, const char* user, const cha
   return id;
 }
 
-void rlw_engine_push_pcm(rlw_engine* w, const int16_t* pcm48k_mono, size_t samples) {
-  if (w && w->e.adm && pcm48k_mono && samples) w->e.adm->Push(pcm48k_mono, samples);
+size_t rlw_engine_push_pcm(rlw_engine* w, const int16_t* pcm48k_mono, size_t samples) {
+  if (!w || !w->e.adm || !pcm48k_mono || !samples) return 0;
+  return w->e.adm->Push(pcm48k_mono, samples);
+}
+
+void rlw_engine_clear_pcm(rlw_engine* w) {
+  if (w && w->e.adm) w->e.adm->Clear();
+}
+
+size_t rlw_engine_trim_pcm(rlw_engine* w, size_t keep) {
+  if (!w || !w->e.adm) return 0;
+  return w->e.adm->Trim(keep);
+}
+
+void rlw_engine_set_capture(rlw_engine* w, int on) {
+  if (w && w->e.adm) w->e.adm->SetCapture(on != 0);
+}
+
+void rlw_engine_capture_stats(rlw_engine* w, uint64_t* queued_samples, uint64_t* sent_frames,
+                              float* last_rms_dbfs, float* last_peak_dbfs) {
+  if (!w || !w->e.adm) {
+    if (queued_samples) *queued_samples = 0;
+    if (sent_frames) *sent_frames = 0;
+    if (last_rms_dbfs) *last_rms_dbfs = -120.0f;
+    if (last_peak_dbfs) *last_peak_dbfs = -120.0f;
+    return;
+  }
+  w->e.adm->Stats(queued_samples, sent_frames, last_rms_dbfs, last_peak_dbfs);
+}
+
+int rlw_pc_set_send_enabled(rlw_engine* w, int pc, int on) {
+  if (!w) return -1;
+  Pc* p = w->e.get(pc);
+  if (!p || !p->send_track) return -1;
+  auto track = p->send_track;
+  w->e.signaling->BlockingCall([&] { track->set_enabled(on != 0); });
+  return 0;
 }
 
 int rlw_pc_add_send_audio(rlw_engine* w, int pc, const char* track_id, char* err, size_t err_len) {
@@ -595,6 +695,7 @@ int rlw_pc_add_send_audio(rlw_engine* w, int pc, const char* track_id, char* err
     set_err(err, err_len, r.error().message());
     return -1;
   }
+  p->send_track = track;
   return 0;
 }
 

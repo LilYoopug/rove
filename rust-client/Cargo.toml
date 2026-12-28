@@ -59,6 +59,9 @@ unicode-normalization = "=0.1.26"
 # voice-listen (off by default): PROTOTYPE listen-only voice on Google's libwebrtc M154
 # (the real client's milestone) through a C shim; needs ROVE_LIBWEBRTC_DIR + RBX_OPENSSL_DIR.
 rove-libwebrtc-sys = { path = "../libwebrtc-sys", optional = true }
+# Voice send: clip normalisation, the PTT leveller and the hard clamp (pure Rust, no deps;
+# shared with rove-web).
+voice-dsp = { path = "../voice-dsp" }
 # voice-listen-webrtc-rs (fallback): the phase-2 webrtc-rs engine, reshaped toward libwebrtc.
 webrtc = { version = "=0.17.5", optional = true }
 # voice-listen: a libwebrtc-shaped DTLS certificate (CN=WebRTC, 30-day validity).
@@ -73,7 +76,8 @@ allocator-mimalloc-native = ["allocator-mimalloc", "mimalloc/override", "mimallo
 # Off by default. Heap profiling only (heaptrack): leave mimalloc unlinked so every
 # allocation goes through the system malloc that the profiler intercepts.
 system-allocator = []
-# Off by default. PROTOTYPE listen-only voice chat (ROVE_VOICE_LISTEN=1 at run time too).
+# Off by default. Voice chat: listening and, on an explicit user action, talking
+# (ROVE_VOICE=1 at run time too; ROVE_VOICE_LISTEN=1 is the same).
 # Default media engine: libwebrtc M154 (libwebrtc-sys). The control plane is shared.
 voice-listen = ["voice-listen-core", "dep:rove-libwebrtc-sys"]
 # Fallback media engine: webrtc-rs (phase 2), kept until the libwebrtc one is proven.

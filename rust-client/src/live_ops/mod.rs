@@ -27,6 +27,8 @@ pub mod explore;
 pub mod input;
 /// `scene.*`: the live 3D view's stream (features wave C, C2).
 pub mod scene;
+/// `voice.*`: voice chat (status, clips, push-to-talk, stop).
+pub mod voice;
 pub mod world;
 
 use crate::runtime_owner::Runtime;
@@ -67,6 +69,7 @@ pub struct Groups {
     pub explore: explore::State,
     pub scene: scene::State,
     pub hud: hud::State,
+    pub voice: voice::State,
 }
 
 pub struct LiveOps {
@@ -108,6 +111,7 @@ impl LiveOps {
             "explore": explore::CAPABLE,
             "scene": scene::CAPABLE,
             "hud": hud::CAPABLE,
+            "voice": voice_capability(),
             "presence_only": self.presence_only.load(Ordering::Acquire),
         })
     }
@@ -138,7 +142,7 @@ impl LiveOps {
             return self.reply(id, Err(PRESENCE_ONLY.into()));
         }
         let group = action.split('.').next().unwrap_or("");
-        if !matches!(group, "world" | "input" | "chat" | "explore" | "scene" | "hud") {
+        if !matches!(group, "world" | "input" | "chat" | "explore" | "scene" | "hud" | "voice") {
             return self.reply(id, Err(format!("Unknown live action {action}")));
         }
         let Ok(mut queue) = self.queue.lock() else {
@@ -189,6 +193,7 @@ impl LiveOps {
                     "explore" => explore::run(&mut groups.explore, vm, verb, &request.args, &emit),
                     "scene" => scene::run(&mut groups.scene, vm, verb, &request.args, &emit),
                     "hud" => hud::run(&mut groups.hud, vm, verb, &request.args, &emit),
+                    "voice" => voice::run(&mut groups.voice, vm, verb, &request.args, &emit),
                     _ => Err(format!("Unknown live action {}", request.action)),
                 }
             };
@@ -200,6 +205,7 @@ impl LiveOps {
             chat::tick(&mut groups.chat, vm, &emit);
             explore::tick(&mut groups.explore, vm, &emit);
             scene::tick(&mut groups.scene, vm, &emit);
+            voice::tick(&mut groups.voice, vm, &emit);
         }
     }
 
@@ -222,6 +228,7 @@ impl LiveOps {
             chat::reset(&mut groups.chat);
             explore::reset(&mut groups.explore);
             scene::reset(&mut groups.scene);
+            voice::reset(&mut groups.voice);
         }
     }
 
@@ -245,6 +252,18 @@ impl LiveOps {
             (self.sink)(&bytes);
         }
     }
+}
+
+/// `voice` in `live.status` and telemetry (DESIGN §1.1).
+fn voice_capability() -> Value {
+    let (eligible, state) = crate::voice_ops::capability_state();
+    json!({
+        "compiled": cfg!(feature = "voice-listen-core"),
+        "enabled": crate::voice_ops::enabled(),
+        "send": crate::voice_ops::enabled() && crate::voice_ops::can_send(),
+        "eligible": eligible,
+        "state": if crate::voice_ops::enabled() { state } else { "off" },
+    })
 }
 
 #[cfg(test)]

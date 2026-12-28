@@ -28,5 +28,9 @@ pub fn request(lua: &Lua, world: &WorldRef, name: &str, command: &Json) -> Resul
     if let Some(verb) = name.strip_prefix("hud_") {
         return super::live_hud::request(lua, world, verb, command);
     }
+    // Voice chat (voice.*): status, clips, push-to-talk, stop.
+    if let Some(verb) = name.strip_prefix("voice_") {
+        return super::voice_listen::request(lua, world, verb, command);
+    }
     Err(format!("unsupported live request: {name}"))
 }

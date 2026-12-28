@@ -22,6 +22,8 @@ pub trait BadgeAwardReader: Send + Sync + 'static {
     /// An authenticated voice.roblox.com GET the real client makes for the local player
     /// (its voice settings). `path` is already validated.
     fn voice_get(&self, _path: &str) -> Result<Value, ()> { Err(()) }
+    /// voice.roblox.com/v1/moderation/informed-of-ban only (`voice.ack_ban`).
+    fn voice_post(&self, _path: &str, _body: &Value) -> Result<Value, ()> { Err(()) }
 }
 
 #[derive(Default)]

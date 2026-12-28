@@ -44,10 +44,17 @@ pub struct Engine {
 }
 
 impl Engine {
-    pub fn start(out_dir: PathBuf, wav_seconds: u32) -> std::io::Result<Self> {
+    /// `debug`: received-audio WAVs (ROVE_VOICE_DEBUG_DIR only). This engine cannot send.
+    pub fn start(debug: Option<(PathBuf, u32)>) -> std::io::Result<Self> {
         let (tx, crx) = channel::<Command>();
         let (etx, rx) = channel::<Event>();
-        std::fs::create_dir_all(&out_dir)?;
+        if let Some((dir, _)) = &debug {
+            std::fs::create_dir_all(dir)?;
+        }
+        let (out_dir, wav_seconds) = match debug {
+            Some((d, s)) => (Some(d), s),
+            None => (None, 0),
+        };
         std::thread::Builder::new().name("rove-voice-rtc".into()).spawn(move || {
             let rt = match tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build() {
                 Ok(rt) => rt,
@@ -72,7 +79,7 @@ impl Engine {
 
 struct Shared {
     etx: Sender<Event>,
-    out_dir: PathBuf,
+    out_dir: Option<PathBuf>,
     wav_seconds: u32,
     ssrc_users: Mutex<HashMap<u32, i64>>,
     feed_tag: Mutex<Option<i64>>,
@@ -465,10 +472,10 @@ async fn on_tracks(sh: &Arc<Shared>, pc: &Arc<RTCPeerConnection>) {
                             decoded += 1;
                             let (rms, _) = levels(&pcm);
                             // Only speech goes to the file; a silent stream writes nothing.
-                            if rms > -60.0 {
+                            if let (true, Some(dir)) = (rms > -60.0, sh.out_dir.as_ref()) {
                                 if wav.is_none() {
                                     let user = sh.ssrc_users.lock().unwrap().get(&ssrc).copied().unwrap_or(0);
-                                    let p = sh.out_dir.join(format!("ssrc{ssrc}-user{user}.wav"));
+                                    let p = dir.join(format!("ssrc{ssrc}-user{user}.wav"));
                                     wav = WavWriter::create(&p, sh.wav_seconds).ok();
                                 }
                                 if let Some(w) = wav.as_mut() {
@@ -493,7 +500,7 @@ async fn on_tracks(sh: &Arc<Shared>, pc: &Arc<RTCPeerConnection>) {
     }));
 }
 
-async fn run(crx: Receiver<Command>, etx: Sender<Event>, out_dir: PathBuf, wav_seconds: u32) {
+async fn run(crx: Receiver<Command>, etx: Sender<Event>, out_dir: Option<PathBuf>, wav_seconds: u32) {
     let sh = Arc::new(Shared { etx, out_dir, wav_seconds, ssrc_users: Mutex::default(), feed_tag: Mutex::default(), feed_reported: Mutex::default(), rtp_stats: Mutex::default(), t0: Instant::now() });
     let sub_rtcp = Arc::new(Mutex::new(RtcpSchedule::default()));
     if !crate::voice_audio::opus_available() {
@@ -640,7 +647,8 @@ async fn run(crx: Receiver<Command>, etx: Sender<Event>, out_dir: PathBuf, wav_s
                         }
                     }
                 }
-                Command::SendPcm(_) => {}
+                // This engine cannot send (`voice_rtc::SEND_CAPABLE` is false).
+                Command::PushPcm { .. } | Command::ClearPcm | Command::SetCapture(_) | Command::SetSendEnabled(_) => {}
                 Command::Leave => {
                     for pc in [publisher.take(), subscriber.take()].into_iter().flatten() {
                         let _ = pc.close().await;
@@ -785,7 +793,7 @@ mod tests {
             .unwrap();
             let secs: u64 = std::env::var("HARNESS_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(20);
             let dir = std::env::temp_dir().join(format!("rove-voice-harness-{}", std::process::id()));
-            let engine = Engine::start(dir.clone(), 0).unwrap();
+            let engine = Engine::start(Some((dir.clone(), 0))).unwrap();
             engine.send(Command::Turn { uris: vec!["turn:127.0.0.1:34780?transport=udp".into()], user: "1798450000:12114761595".into(), password: "harness-pw".into() });
             engine.send(Command::StartPublish);
             let Some(Event::PublishOffer(offer)) = wait_for(&engine, 10, |e| matches!(e, Event::PublishOffer(_))).await else { panic!("no offer") };
