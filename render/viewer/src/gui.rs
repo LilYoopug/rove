@@ -389,15 +389,18 @@ impl View {
 }
 
 /// `Enum.NormalId` -> the face's outward normal, the canvas's right and its
-/// down, in the part's frame (a face reads upright from outside it; Top and
-/// Bottom read from the part's front).
+/// down, in the part's frame (a face reads upright from outside it). On Top
+/// and Bottom the canvas's up is the part's -X, so its width runs along Z:
+/// Roblox's way, and what places are built for (Brookhaven's standing signs
+/// are parts lying on their side, local -X up, their long side along Z, with
+/// the text on Top; drawn along X it squeezed into columns).
 pub fn face_axes(face: u8) -> (Vec3, Vec3, Vec3) {
     match face {
         0 => (Vec3::X, Vec3::NEG_Z, Vec3::NEG_Y),
-        1 => (Vec3::Y, Vec3::NEG_X, Vec3::NEG_Z),
+        1 => (Vec3::Y, Vec3::NEG_Z, Vec3::X),
         2 => (Vec3::Z, Vec3::X, Vec3::NEG_Y),
         3 => (Vec3::NEG_X, Vec3::Z, Vec3::NEG_Y),
-        4 => (Vec3::NEG_Y, Vec3::X, Vec3::NEG_Z),
+        4 => (Vec3::NEG_Y, Vec3::Z, Vec3::X),
         _ => (Vec3::NEG_Z, Vec3::NEG_X, Vec3::NEG_Y),
     }
 }
@@ -637,7 +640,11 @@ pub fn emit(gui: &Gui, at: &Placement, light: f32, budget: &Budget, room: usize,
             continue;
         }
         let wrap = e.flags & (ef::TEXT_WRAPPED | ef::TEXT_SCALED) != 0;
-        let placed = layout(face, &e.text, size, rect[0], rect[1], w, h, wrap, e.align);
+        // TextScaled picked its size for the box rounded to whole pixels: lay out in
+        // that width too, or a word that fits it by a fraction of a pixel more than
+        // the exact box is broken between its letters.
+        let lw = if e.flags & ef::TEXT_SCALED != 0 { w.round().max(w) } else { w };
+        let placed = layout(face, &e.text, size, rect[0] - (lw - w) * 0.5, rect[1], lw, h, wrap, e.align);
         let em = em_for(face, size);
         let tclip = intersect(clip, if e.flags & ef::CLIPS != 0 { rect } else { clip });
         // Outlines first (all of them, so no outline covers a neighbour's fill), then the glyphs.
@@ -819,6 +826,17 @@ mod tests {
         let long = scaled_size(face, "the quick brown fox jumps over the lazy dog", 100.0, 100.0, 100.0);
         assert!(long < 30.0 && long > 8.0, "{long}");
         assert_eq!(scaled_size(face, "", 100.0, 100.0, 100.0), 1.0);
+        // A scaled word in a box a fraction of a pixel narrower than the whole-pixel
+        // width its size was picked for stays one word (the draw lays out in that width).
+        let mut broke_before = 0;
+        for k in 0..200 {
+            let w = 40.0 + k as f32 * 0.13;
+            let size = scaled_size(face, "800687846", w.round(), 300.0, 100.0);
+            let lines = |lw: f32| layout(face, "800687846", size, 0.0, 0.0, lw, 300.0, true, 0).iter().map(|p| p.baseline.to_bits()).collect::<std::collections::BTreeSet<_>>().len();
+            broke_before += usize::from(lines(w) > 1);
+            assert_eq!(lines(w.round().max(w)), 1, "w {w} size {size}");
+        }
+        assert!(broke_before > 0, "the exact width broke some of these words");
     }
 
     #[test]
@@ -876,6 +894,15 @@ mod tests {
             let (n, r, d) = face_axes(f);
             assert!((r.cross(-d) - n).length() < 1e-6, "face {f}");
         }
+        // Top: a sign lying on its side (local -X up, as Brookhaven builds them) reads
+        // upright, its canvas's width along the part's Z.
+        let sign = Pose { position: [0.0, 0.0, 0.0], rotation: Quat::from_rotation_z(-std::f32::consts::FRAC_PI_2).to_array() };
+        let lying = Vec3::new(2.8, 0.2, 8.5);
+        // The camera 12 studs out along the top's normal (world +X), looking back at it.
+        let facing = View { eye: Vec3::new(12.0, 0.0, 0.0), right: Vec3::NEG_Z, up: Vec3::Y, forward: Vec3::NEG_X, ..view() };
+        let top = place(&Gui { face: 1, sizing_mode: 1, pixels_per_stud: 10.0, ..gui.clone() }, &sign, lying, &facing).expect("the top faces the camera");
+        assert_eq!(top.size, [85.0, 28.0]);
+        assert!(top.axis_y.normalize().dot(Vec3::NEG_Y) > 0.999, "down is down: {:?}", top.axis_y);
     }
 
     #[test]

@@ -1097,8 +1097,8 @@ pub fn guis() -> Recording {
     }
     s.guis.push(lb);
 
-    // A welcome mat on the floor (Top face).
-    let mat = s.still("Mat", look(Shape::Block, [10.0, 0.2, 4.0], [196, 40, 28], 1312), Vec3::new(0.0, 0.1, 2.0));
+    // A welcome mat on the floor (Top face: its canvas's width runs along Z).
+    let mat = s.still("Mat", look(Shape::Block, [4.0, 0.2, 10.0], [196, 40, 28], 1312), Vec3::new(0.0, 0.1, 2.0));
     let mut welcome = gui(mat, GuiKind::Surface, vec![text(ROOT, "WELCOME", full, UDim2::default(), [255, 255, 255], ef::TEXT_SCALED | ef::BOLD, centre)]);
     welcome.face = 1;
     welcome.canvas_size = [500.0, 200.0];
