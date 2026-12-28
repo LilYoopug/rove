@@ -718,7 +718,7 @@ impl Builder {
         // Gathered voxel g has its centre at (g - 1 + 0.5) voxels from the region's corner.
         let position = (Vec3::new(c[0] as f32, c[1] as f32, c[2] as f32) - Vec3::splat(0.5) + f) * ft::VOXEL_STUDS;
         let normal = if normal == Vec3::ZERO { Vec3::Y } else { normal };
-        self.mesh.vertices.push(Vertex { position: position.to_array(), normal: normal.to_array() });
+        self.mesh.vertices.push(Vertex { position: position.to_array(), normal: normal.to_array(), uv: [0.0; 2] });
         self.cell.push(c);
         let i = (self.mesh.vertices.len() - 1) as u32;
         self.cells.insert(id, i);

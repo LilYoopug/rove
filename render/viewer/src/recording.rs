@@ -6,6 +6,9 @@
 //! {"kind":"frame","t":<ms since start>,"frame":"<base64 RSC1>","cursor":n,"more":bool,"stats":{...}}
 //! {"kind":"mesh","t":<ms>,"id":<asset id>,"mesh":"<base64 RSM1>","vertices":n,"triangles":n}
 //! {"kind":"mesh_failed","t":<ms>,"id":<asset id>,"error":"..."}
+//! {"kind":"image","t":<ms>,"id":<asset id>,"image":"<base64 PNG/JPEG>"}
+//! {"kind":"image","t":<ms>,"id":<asset id>,"width":w,"height":h,"rgba":"<base64 pixels>"}
+//! {"kind":"image_failed","t":<ms>,"id":<asset id>,"error":"..."}
 //! {"kind":"end","t":<ms>,"frames":n,"bytes":n,"meshes":n}
 //! ```
 //!
@@ -279,13 +282,24 @@ pub enum Event {
     Frame { t: f64, bytes: Vec<u8>, more: bool },
     Mesh { t: f64, id: u64, bytes: Vec<u8> },
     MeshFailed { t: f64, id: u64, error: String },
+    /// An image file as Roblox delivers it (PNG or JPEG).
+    Image { t: f64, id: u64, bytes: Vec<u8> },
+    /// An image's straight RGBA pixels (the synthetic scenes make their own).
+    ImageRgba { t: f64, id: u64, width: u32, height: u32, rgba: Vec<u8> },
+    ImageFailed { t: f64, id: u64, error: String },
     End { t: f64 },
 }
 
 impl Event {
     pub fn t(&self) -> f64 {
         match self {
-            Event::Frame { t, .. } | Event::Mesh { t, .. } | Event::MeshFailed { t, .. } | Event::End { t } => *t,
+            Event::Frame { t, .. }
+            | Event::Mesh { t, .. }
+            | Event::MeshFailed { t, .. }
+            | Event::Image { t, .. }
+            | Event::ImageRgba { t, .. }
+            | Event::ImageFailed { t, .. }
+            | Event::End { t } => *t,
         }
     }
 }
@@ -310,6 +324,9 @@ pub trait Sink {
     fn frame(&mut self, bytes: &[u8], t: f64);
     fn mesh(&mut self, id: u64, bytes: &[u8]);
     fn mesh_failed(&mut self, id: u64);
+    fn image(&mut self, _id: u64, _bytes: &[u8]) {}
+    fn image_rgba(&mut self, _id: u64, _width: u32, _height: u32, _rgba: &[u8]) {}
+    fn image_failed(&mut self, _id: u64) {}
 }
 
 impl Recording {
@@ -338,6 +355,12 @@ impl Recording {
                 Some("frame") => rec.events.push(Event::Frame { t, bytes: field("frame")?, more: v.get("more").and_then(Json::as_bool).unwrap_or(false) }),
                 Some("mesh") => rec.events.push(Event::Mesh { t, id, bytes: field("mesh")? }),
                 Some("mesh_failed") => rec.events.push(Event::MeshFailed { t, id, error: v.get("error").and_then(Json::as_str).unwrap_or("").to_string() }),
+                Some("image") if v.get("rgba").is_some() => {
+                    let dim = |k: &str| v.get(k).and_then(Json::as_f64).unwrap_or(0.0).clamp(0.0, 1.0e5) as u32;
+                    rec.events.push(Event::ImageRgba { t, id, width: dim("width"), height: dim("height"), rgba: field("rgba")? })
+                }
+                Some("image") => rec.events.push(Event::Image { t, id, bytes: field("image")? }),
+                Some("image_failed") => rec.events.push(Event::ImageFailed { t, id, error: v.get("error").and_then(Json::as_str).unwrap_or("").to_string() }),
                 Some("end") => rec.events.push(Event::End { t }),
                 _ => {}
             }
@@ -362,6 +385,9 @@ impl Recording {
                 Event::Frame { t, bytes, .. } => sink.frame(bytes, *t),
                 Event::Mesh { id, bytes, .. } => sink.mesh(*id, bytes),
                 Event::MeshFailed { id, .. } => sink.mesh_failed(*id),
+                Event::Image { id, bytes, .. } => sink.image(*id, bytes),
+                Event::ImageRgba { id, width, height, rgba, .. } => sink.image_rgba(*id, *width, *height, rgba),
+                Event::ImageFailed { id, .. } => sink.image_failed(*id),
                 Event::End { .. } => {}
             }
             i += 1;
@@ -396,6 +422,15 @@ impl Recording {
                 }
                 Event::MeshFailed { t, id, error } => {
                     let _ = writeln!(out, "{{\"kind\":\"mesh_failed\",\"t\":{t},\"id\":{id},\"error\":{}}}", json_string(error));
+                }
+                Event::Image { t, id, bytes: b } => {
+                    let _ = writeln!(out, "{{\"kind\":\"image\",\"t\":{t},\"id\":{id},\"image\":\"{}\"}}", base64_encode(b));
+                }
+                Event::ImageRgba { t, id, width, height, rgba } => {
+                    let _ = writeln!(out, "{{\"kind\":\"image\",\"t\":{t},\"id\":{id},\"width\":{width},\"height\":{height},\"rgba\":\"{}\"}}", base64_encode(rgba));
+                }
+                Event::ImageFailed { t, id, error } => {
+                    let _ = writeln!(out, "{{\"kind\":\"image_failed\",\"t\":{t},\"id\":{id},\"error\":{}}}", json_string(error));
                 }
                 Event::End { t } => {
                     let _ = writeln!(out, "{{\"kind\":\"end\",\"t\":{t},\"frames\":{frames},\"bytes\":{bytes},\"meshes\":{meshes}}}");
@@ -440,6 +475,9 @@ mod tests {
         let mut rec = Recording { meta: Meta { place_id: 1, seconds: 1.0, radius: 384.0, lightweight: false }, events: vec![] };
         rec.events.push(Event::Frame { t: 0.0, bytes: frame.clone(), more: false });
         rec.events.push(Event::MeshFailed { t: 50.0, id: 9, error: "too large".into() });
+        rec.events.push(Event::Image { t: 60.0, id: 5, bytes: b"\x89PNG\r\n\x1a\nzz".to_vec() });
+        rec.events.push(Event::ImageRgba { t: 70.0, id: 6, width: 1, height: 1, rgba: vec![1, 2, 3, 4] });
+        rec.events.push(Event::ImageFailed { t: 80.0, id: 7, error: "gone".into() });
         rec.events.push(Event::Frame { t: 100.0, bytes: frame.clone(), more: false });
         rec.events.push(Event::End { t: 100.0 });
         let text = rec.to_jsonl(1, "test");
@@ -461,9 +499,9 @@ mod tests {
             }
         }
         let mut log = Log(vec![]);
-        let next = back.play(0, 60.0, &mut log);
+        let next = back.play(0, 55.0, &mut log);
         assert_eq!((next, log.0.clone()), (2, vec![format!("frame {} @0", frame.len()), "failed 9".to_string()]));
         let next = back.play(next, f64::INFINITY, &mut log);
-        assert_eq!(next, 4);
+        assert_eq!(next, 7);
     }
 }

@@ -21,7 +21,7 @@ fi
 
 cargo build --profile wasm --target wasm32-unknown-unknown --features web --lib --locked
 rm -rf "$here/pkg"
-wasm-bindgen --target web --out-dir "$here/pkg" target/wasm32-unknown-unknown/wasm/rove_render.wasm
+wasm-bindgen --target web --out-dir "$here/pkg" "${CARGO_TARGET_DIR:-target}/wasm32-unknown-unknown/wasm/rove_render.wasm"
 
 if command -v wasm-opt >/dev/null 2>&1; then
     wasm-opt -Oz \

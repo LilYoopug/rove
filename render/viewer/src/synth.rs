@@ -71,6 +71,8 @@ enum Motion {
     Slide { a: Vec3, b: Vec3, period: f32, phase: f32 },
     /// One limb of a character.
     Limb { ch: usize, limb: usize },
+    /// Fixed to a character's limb (an accessory on the head).
+    Attached { ch: usize, limb: usize, offset: Cf },
 }
 
 struct Part {
@@ -149,6 +151,9 @@ impl Character {
     }
 }
 
+/// An image's width, height and RGBA pixels.
+type Pixels = (u32, u32, Vec<u8>);
+
 /// A scene being built.
 struct Synth {
     parts: Vec<Part>,
@@ -165,6 +170,9 @@ struct Synth {
     /// Effect records (caps `effects`), sent after the parts.
     effects: Vec<Record>,
     guis: Vec<fmt::Gui>,
+    /// What the characters wear, and the images (id, when, width, height, RGBA; None = fails).
+    looks: Vec<fmt::CharLook>,
+    images: Vec<(u64, f64, Option<Pixels>)>,
 }
 
 fn look(shape: Shape, size: [f32; 3], color: [u8; 3], material: u16) -> Look {
@@ -188,6 +196,8 @@ impl Synth {
             terrain: Vec::new(),
             effects: vec![],
             guis: vec![],
+            looks: vec![],
+            images: vec![],
         }
     }
 
@@ -276,6 +286,7 @@ impl Synth {
                 Cf::new(a.lerp(b, u), looking(dir)).pose()
             }
             Motion::Limb { ch, limb } => self.chars[ch].limb(t, limb).pose(),
+            Motion::Attached { ch, limb, offset } => self.chars[ch].limb(t, limb).then(offset).pose(),
         }
     }
 
@@ -323,6 +334,9 @@ impl Synth {
         for c in &self.chars {
             snapshot.push(self.character_record(c, 0.0));
         }
+        for l in &self.looks {
+            snapshot.push(Record::CharLook(*l));
+        }
         for i in order {
             let p = &self.parts[i];
             snapshot.push(Record::PartNew { id: p.id, look: p.look, pose: self.pose_at(p, 0.0), group: p.group, name: p.name.clone(), instance: format!("synth:{}", p.id) });
@@ -369,6 +383,12 @@ impl Synth {
             match mesh {
                 Some(m) => events.push(Event::Mesh { t: *at, id: *id, bytes: mesh::encode(m).expect("synthetic meshes are valid") }),
                 None => events.push(Event::MeshFailed { t: *at, id: *id, error: "That mesh could not be decoded".into() }),
+            }
+        }
+        for (id, at, image) in &self.images {
+            match image {
+                Some((width, height, rgba)) => events.push(Event::ImageRgba { t: *at, id: *id, width: *width, height: *height, rgba: rgba.clone() }),
+                None => events.push(Event::ImageFailed { t: *at, id: *id, error: "Roblox didn't deliver this image (HTTP 403)".into() }),
             }
         }
         let steps = (seconds * hz) as u32;
@@ -1152,7 +1172,268 @@ pub fn guis() -> Recording {
     s.record(6.0, 10.0, 16 * 1024)
 }
 
+/// An RGBA canvas for the synthetic images.
+struct Canvas {
+    w: u32,
+    h: u32,
+    px: Vec<u8>,
+}
+
+impl Canvas {
+    fn new(w: u32, h: u32) -> Canvas {
+        Canvas { w, h, px: vec![0; (w * h * 4) as usize] }
+    }
+    fn fill(&mut self, rect: [f32; 4], c: [u8; 4]) {
+        let [x, y, w, h] = rect.map(|v| v.round() as i64);
+        for yy in y.max(0)..(y + h).min(self.h as i64) {
+            for xx in x.max(0)..(x + w).min(self.w as i64) {
+                let at = ((yy as u32 * self.w + xx as u32) * 4) as usize;
+                self.px[at..at + 4].copy_from_slice(&c);
+            }
+        }
+    }
+    /// A filled circle.
+    fn disc(&mut self, cx: f32, cy: f32, r: f32, c: [u8; 4]) {
+        for y in 0..self.h {
+            for x in 0..self.w {
+                if (x as f32 + 0.5 - cx).powi(2) + (y as f32 + 0.5 - cy).powi(2) <= r * r {
+                    let at = ((y * self.w + x) * 4) as usize;
+                    self.px[at..at + 4].copy_from_slice(&c);
+                }
+            }
+        }
+    }
+    fn image(self) -> Option<(u32, u32, Vec<u8>)> {
+        Some((self.w, self.h, self.px))
+    }
+}
+
+/// A shirt template drawn here (585 x 559): every face its own shade so the
+/// orientation shows (a yellow collar band at the top of the torso front,
+/// darker back, short sleeves: the skin shows below them).
+pub fn synthetic_shirt() -> (u32, u32, Vec<u8>) {
+    use crate::textures::template::{LEFT_LIMB, RIGHT_LIMB, TORSO};
+    let mut c = Canvas::new(585, 559);
+    let shade = |k: u8| [20, 60 + k, 170 + k / 2, 255];
+    c.fill(TORSO.front, shade(40));
+    let [fx, fy, fw, _] = TORSO.front;
+    c.fill([fx, fy, fw, 14.0], [250, 210, 40, 255]);
+    // Buttons down the middle of the front.
+    for k in 0..4 {
+        c.disc(fx + fw * 0.5, fy + 30.0 + 26.0 * k as f32, 4.0, [240, 240, 240, 255]);
+    }
+    c.fill(TORSO.back, shade(0));
+    c.fill(TORSO.right, shade(20));
+    c.fill(TORSO.left, shade(60));
+    c.fill(TORSO.top, shade(80));
+    c.fill(TORSO.bottom, shade(10));
+    for limb in [RIGHT_LIMB, LEFT_LIMB] {
+        for (k, face) in [limb.front, limb.back, limb.right, limb.left].into_iter().enumerate() {
+            // Short sleeves: the top 45% of each face.
+            c.fill([face[0], face[1], face[2], face[3] * 0.45], shade(10 + 15 * k as u8));
+        }
+        c.fill(limb.top, shade(80));
+        // A red cuff on the front of the sleeve.
+        c.fill([limb.front[0], limb.front[1] + limb.front[3] * 0.38, limb.front[2], 8.0], [200, 30, 30, 255]);
+    }
+    c.image().unwrap()
+}
+
+/// Pants (585 x 559): dark trousers with a light stripe down each leg's
+/// front and a brown belt round the bottom of the torso.
+pub fn synthetic_pants() -> (u32, u32, Vec<u8>) {
+    use crate::textures::template::{LEFT_LIMB, RIGHT_LIMB, TORSO};
+    let mut c = Canvas::new(585, 559);
+    for face in [TORSO.front, TORSO.back, TORSO.right, TORSO.left] {
+        c.fill([face[0], face[1] + face[3] * 0.72, face[2], face[3] * 0.28], [110, 70, 30, 255]);
+    }
+    c.fill(TORSO.bottom, [50, 50, 60, 255]);
+    for limb in [RIGHT_LIMB, LEFT_LIMB] {
+        for face in [limb.front, limb.back, limb.right, limb.left, limb.bottom] {
+            c.fill(face, [50, 50, 60, 255]);
+        }
+        let f = limb.front;
+        c.fill([f[0] + f[2] * 0.42, f[1], f[2] * 0.16, f[3]], [200, 200, 210, 255]);
+    }
+    c.image().unwrap()
+}
+
+/// A T-shirt picture: a white disc with a red one inside, on see-through.
+pub fn synthetic_graphic() -> (u32, u32, Vec<u8>) {
+    let mut c = Canvas::new(128, 128);
+    c.disc(64.0, 64.0, 40.0, [245, 245, 245, 255]);
+    c.disc(64.0, 64.0, 22.0, [220, 40, 40, 255]);
+    c.image().unwrap()
+}
+
+/// A face: two eyes and a smile on see-through (128 x 128).
+pub fn synthetic_face() -> (u32, u32, Vec<u8>) {
+    let mut c = Canvas::new(128, 128);
+    c.fill([40.0, 38.0, 10.0, 22.0], [20, 20, 20, 255]);
+    c.fill([78.0, 38.0, 10.0, 22.0], [20, 20, 20, 255]);
+    for k in 0..40 {
+        let x = 44.0 + k as f32;
+        let y = 82.0 + ((k as f32 - 20.0) / 20.0).powi(2) * -10.0 + 10.0;
+        c.fill([x, y, 2.0, 4.0], [20, 20, 20, 255]);
+    }
+    c.image().unwrap()
+}
+
+/// A checkerboard with a see-through band (a hat's texture).
+fn synthetic_checker() -> (u32, u32, Vec<u8>) {
+    let mut c = Canvas::new(64, 64);
+    for y in 0..8 {
+        for x in 0..8 {
+            let on = (x + y) % 2 == 0;
+            c.fill([x as f32 * 8.0, y as f32 * 8.0, 8.0, 8.0], if on { [240, 240, 240, 255] } else { [180, 40, 160, 255] });
+        }
+    }
+    c.image().unwrap()
+}
+
+/// A box mesh whose faces carry a template region, as an RSM1 mesh (the
+/// R15-like body parts of the outfit scene).
+fn template_mesh(region: crate::textures::template::Region) -> mesh::Mesh {
+    let cpu = crate::meshes::template_box(region);
+    mesh::Mesh {
+        positions: cpu.vertices.iter().map(|v| v.position).collect(),
+        normals: cpu.vertices.iter().map(|v| v.normal).collect(),
+        uvs: cpu.vertices.iter().map(|v| v.uv).collect(),
+        indices: cpu.indices.clone(),
+    }
+}
+
+/// A sphere mesh with longitude / latitude texture coordinates.
+fn ball_mesh() -> mesh::Mesh {
+    let cpu = crate::meshes::sphere(24, 16);
+    let mut m = mesh::Mesh::default();
+    for v in &cpu.vertices {
+        let p = Vec3::from(v.position);
+        m.positions.push(v.position);
+        m.normals.push(v.normal);
+        m.uvs.push([0.5 + p.z.atan2(p.x) / TAU, 0.5 - p.y]);
+    }
+    m.indices = cpu.indices.clone();
+    m
+}
+
+/// Two characters dressed in clothes drawn here, side by side, facing the
+/// camera: an R6 one (plain-box body parts wearing the templates) with a
+/// textured hat (a FileMesh) and an R15-like one (MeshPart body pieces whose
+/// own texture coordinates point into the templates, a MeshPart head) with a
+/// textured MeshPart accessory, plus one accessory whose image fails (drawn
+/// in its own colour). 4 s at 10 pulls a second.
+pub fn outfit() -> Recording {
+    let mut s = Synth::new(13.0);
+    s.lighting.brightness = 2.5;
+    s.still("Baseplate", look(Shape::Block, [128.0, 1.0, 128.0], [99, 95, 98], 256), Vec3::new(0.0, -0.5, 0.0));
+    let skin = [[245, 205, 48], [245, 205, 48], [245, 205, 48]];
+    let r6 = s.character("Outfit_R6", "Classic", true, [13, 105, 172], Path::Idle { at: Vec3::new(-3.0, 0.0, 0.0), facing: PI, jump: false }, skin);
+    let brown = [[160, 110, 80], [160, 110, 80], [160, 110, 80]];
+    let r15 = s.character("Outfit_R15", "Meshes", false, [196, 40, 28], Path::Idle { at: Vec3::new(3.0, 0.0, 0.0), facing: PI, jump: false }, brown);
+    // The R15-like one: MeshPart body pieces with template coordinates and a ball head.
+    let names = [(1, "UpperTorso", 2101u64), (3, "LeftUpperArm", 2103), (4, "RightUpperArm", 2102), (5, "LeftUpperLeg", 2103), (6, "RightUpperLeg", 2102), (2, "Head", 2104)];
+    for (limb, name, mesh_id) in names {
+        let pid = s.chars[r15].parts[limb];
+        let p = s.parts.iter_mut().find(|p| p.id == pid).unwrap();
+        p.name = name.to_string();
+        p.look.shape = Shape::Mesh;
+        if limb == 2 {
+            p.look.size = [1.2, 1.2, 1.2];
+        }
+        p.mesh = Some(mesh_part(MeshKind::MeshPart, mesh_id));
+    }
+    s.meshes.push((2101, 300.0, Some(template_mesh(crate::textures::template::TORSO))));
+    s.meshes.push((2102, 300.0, Some(template_mesh(crate::textures::template::RIGHT_LIMB))));
+    s.meshes.push((2103, 300.0, Some(template_mesh(crate::textures::template::LEFT_LIMB))));
+    s.meshes.push((2104, 300.0, Some(ball_mesh())));
+    // Accessories: a ring "hat" on the R6 head (a FileMesh with a texture), a ring on the
+    // R15 one (a MeshPart with a texture over its colour) and one whose image fails.
+    let flags = part_flags::CAST_SHADOW | part_flags::CHARACTER;
+    let acc = |s: &mut Synth, ch: usize, offset: Vec3, color: [u8; 3]| -> u32 {
+        let id = s.id();
+        let group = s.chars[ch].id;
+        let lk = Look { shape: Shape::Block, flags: if s.chars[ch].local { flags | part_flags::LOCAL_CHARACTER } else { flags }, size: [1.0, 1.0, 1.0], color, transparency: 0, reflectance: 0, material: 256 };
+        s.parts.push(Part { id, look: lk, name: "Handle".into(), group, mesh: None, motion: Motion::Attached { ch, limb: 2, offset: Cf::at(offset) } });
+        id
+    };
+    let hat = acc(&mut s, r6, Vec3::new(0.0, 0.75, 0.0), [255, 255, 255]);
+    s.with_mesh(hat, MeshRef { texture: 2201, scale: [0.9, 0.9, 0.9], vertex_color: [1.0, 1.0, 1.0], ..mesh_part(MeshKind::SpecialMesh, 2001) });
+    let halo = acc(&mut s, r15, Vec3::new(0.0, 0.95, 0.0), [40, 200, 90]);
+    s.with_mesh(halo, MeshRef { texture: 2201, ..mesh_part(MeshKind::MeshPart, 2001) });
+    if let Some(p) = s.parts.iter_mut().find(|p| p.id == halo) {
+        p.look.size = [1.6, 0.6, 1.6];
+    }
+    let broken = acc(&mut s, r15, Vec3::new(0.0, 0.2, -0.75), [255, 120, 0]);
+    s.with_mesh(broken, MeshRef { texture: 2299, ..mesh_part(MeshKind::MeshPart, 2001) });
+    if let Some(p) = s.parts.iter_mut().find(|p| p.id == broken) {
+        p.look.size = [0.6, 0.2, 0.6];
+    }
+    s.meshes.push((2001, 300.0, Some(torus_mesh())));
+    for (k, ch) in [r6, r15].into_iter().enumerate() {
+        s.looks.push(fmt::CharLook {
+            id: s.chars[ch].id,
+            shirt: 2301,
+            pants: 2302,
+            graphic: if k == 0 { 2303 } else { 0 },
+            face: 2304,
+            shirt_color: [255; 3],
+            pants_color: [255; 3],
+            graphic_color: [255; 3],
+            face_color: [255; 3],
+            face_transparency: 0,
+        });
+    }
+    s.images.push((2301, 400.0, Some(synthetic_shirt())));
+    s.images.push((2302, 450.0, Some(synthetic_pants())));
+    s.images.push((2303, 500.0, synthetic_graphic().into()));
+    s.images.push((2304, 550.0, synthetic_face().into()));
+    s.images.push((2201, 600.0, synthetic_checker().into()));
+    s.images.push((2299, 650.0, None));
+    s.record(4.0, 10.0, 256 * 1024)
+}
+
+/// A crowd for measuring what clothing costs: `n` R6 characters walking in
+/// circles, each in one of `outfits` outfits (a shirt, pants and a face of its
+/// own: 3 images per outfit), or, `dressed` false, the same crowd in plain
+/// colours (what the 3D view drew before textures).
+pub fn crowd(n: usize, outfits: usize, dressed: bool) -> Recording {
+    let mut s = Synth::new(30.0);
+    s.lighting.brightness = 2.5;
+    s.still("Baseplate", look(Shape::Block, [256.0, 1.0, 256.0], [99, 95, 98], 256), Vec3::new(0.0, -0.5, 0.0));
+    let (shirt, pants, face) = (synthetic_shirt(), synthetic_pants(), synthetic_face());
+    // Each outfit's images: the shared drawings tinted its own way.
+    let tint = |img: &(u32, u32, Vec<u8>), k: usize| -> (u32, u32, Vec<u8>) {
+        let mut px = img.2.clone();
+        for p in px.chunks_exact_mut(4) {
+            p[0] = p[0].wrapping_add((k * 53) as u8);
+            p[1] = p[1].wrapping_add((k * 97) as u8);
+        }
+        (img.0, img.1, px)
+    };
+    for k in 0..n {
+        let ring = 6.0 + (k / 12) as f32 * 4.0;
+        let a = (k % 12) as f32 / 12.0 * TAU;
+        let ch = s.character(&format!("Crowd_{k}"), "Crowd", k == 0, [255, 255, 255], Path::Circle { centre: Vec3::new(a.cos() * ring, 0.0, a.sin() * ring), radius: 3.0, speed: 6.0, phase: a }, [[245, 205, 48], [13, 105, 172], [75, 151, 75]]);
+        if dressed {
+            let o = (k % outfits) as u64;
+            s.looks.push(fmt::CharLook { id: s.chars[ch].id, shirt: 3000 + o * 3, pants: 3001 + o * 3, face: 3002 + o * 3, shirt_color: [255; 3], pants_color: [255; 3], graphic_color: [255; 3], face_color: [255; 3], ..fmt::CharLook::default() });
+        }
+    }
+    if dressed {
+        for o in 0..outfits {
+            let at = 200.0 + o as f64 * 10.0;
+            s.images.push((3000 + o as u64 * 3, at, Some(tint(&shirt, o))));
+            s.images.push((3001 + o as u64 * 3, at, Some(tint(&pants, o))));
+            s.images.push((3002 + o as u64 * 3, at, Some(face.clone())));
+        }
+    }
+    s.record(4.0, 10.0, 256 * 1024)
+}
+
 /// The fixtures the demo ships: (file name, recording).
+/// The outfit scene is not among them: its clothing templates are megabytes of
+/// RGBA as JSON lines; the module makes it itself (`synthetic("outfit")`).
 pub fn fixtures() -> Vec<(&'static str, Recording)> {
     vec![("showcase.jsonl", showcase()), ("sunset.jsonl", sunset()), ("night.jsonl", night()), ("effects.jsonl", effects())]
 }

@@ -240,6 +240,18 @@ fn record(rng: &mut Rng) -> Record {
                 Record::Focus { position: rng.vec3(), radius: rng.float() }
             }
         }
+        13 if rng.chance(3) => Record::CharLook(rove_scene_format::CharLook {
+            id: id(rng),
+            shirt: rng.next(),
+            pants: rng.next(),
+            graphic: rng.next(),
+            face: rng.next(),
+            shirt_color: [rng.byte(), rng.byte(), rng.byte()],
+            pants_color: [rng.byte(), rng.byte(), rng.byte()],
+            graphic_color: [rng.byte(), rng.byte(), rng.byte()],
+            face_color: [rng.byte(), rng.byte(), rng.byte()],
+            face_transparency: rng.byte(),
+        }),
         13 => {
             if rng.chance(2) {
                 Record::Clock { server_us: rng.next(), frame: rng.next() as u32 }
@@ -295,7 +307,7 @@ fn record(rng: &mut Rng) -> Record {
             // A record kind from a later version (any tag the reader doesn't know).
             let tag = loop {
                 let t = rng.byte();
-                if !matches!(t, 0x01..=0x05 | 0x10..=0x12 | 0x20..=0x22 | 0x30 | 0x31 | 0x40 | 0x50..=0x52 | 0x60 | 0x61 | 0x70..=0x75 | 0x80 | 0x81) {
+                if !matches!(t, 0x01..=0x05 | 0x10..=0x12 | 0x15 | 0x20..=0x22 | 0x30 | 0x31 | 0x40 | 0x50..=0x52 | 0x60 | 0x61 | 0x70..=0x75 | 0x80 | 0x81) {
                     break t;
                 }
             };

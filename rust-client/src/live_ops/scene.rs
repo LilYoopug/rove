@@ -21,6 +21,8 @@
 //! - `asset {kind:"mesh", id}` → `{state:"pending", retry_ms}` |
 //!   `{state:"ready", mesh (base64 RSM1), vertices, triangles}` |
 //!   `{state:"failed", error}`; only ids a live subscription has sent.
+//!   `kind:"image"` (a view with the "images" cap): `{state:"ready", image
+//!   (base64 PNG or JPEG as Roblox delivers it), width, height}`.
 //! - `stats` → `{subs, cache_meshes, cache_bytes, ...}`.
 //!
 //! Nothing is pushed as an event: frames are pulled, so a busy scene never
@@ -112,6 +114,8 @@ mod imp {
     /// The blob container in a pull's `mesh`: "RMB1", then per mesh
     /// `id:u64 len:u32 rsm1[len]` (little-endian).
     const PUSH_MAGIC: &[u8; 4] = b"RMB1";
+    /// A pull's `image` holds the images the same way ("RIB1", PNG or JPEG bytes).
+    use crate::scene_format::IMAGE_MAGIC;
 
     struct Sub {
         id: u32,
@@ -139,11 +143,12 @@ mod imp {
         at: Instant,
         sent_bytes: u64,
         sent_meshes: u64,
+        sent_images: u64,
     }
 
     impl Pushed {
         fn new(on: bool) -> Self {
-            Pushed { on, delivered: HashSet::new(), sending: None, tokens: PUSH_BURST, at: Instant::now(), sent_bytes: 0, sent_meshes: 0 }
+            Pushed { on, delivered: HashSet::new(), sending: None, tokens: PUSH_BURST, at: Instant::now(), sent_bytes: 0, sent_meshes: 0, sent_images: 0 }
         }
     }
 
@@ -245,6 +250,8 @@ mod imp {
                 Some(crate::scene_format::caps::LIGHTS) => caps.lights = true,
                 Some(crate::scene_format::caps::EFFECTS) => caps.effects = true,
                 Some(crate::scene_format::caps::GUIS) => caps.guis = true,
+                Some(crate::scene_format::caps::CHAR_LOOK) => caps.char_look = true,
+                Some(crate::scene_format::caps::IMAGES) => caps.images = true,
                 _ => {}
             }
         }
@@ -270,6 +277,12 @@ mod imp {
         }
         if caps.guis {
             out.push(crate::scene_format::caps::GUIS);
+        }
+        if caps.char_look {
+            out.push(crate::scene_format::caps::CHAR_LOOK);
+        }
+        if caps.images {
+            out.push(crate::scene_format::caps::IMAGES);
         }
         out
     }
@@ -376,7 +389,14 @@ mod imp {
                 // those first (before any page asks), and a pushing view gets them.
                 let uses = sub.view.mesh_uses();
                 let needed = uses.len();
-                let mut order: Vec<(f32, u64)> = uses.into_iter().filter(|(id, _)| !sub.push.delivered.contains(id)).map(|(id, d)| (d, id)).collect();
+                // Images (a viewer with the "images" cap) queue with the meshes as cache keys
+                // of their own (meshes::image_key), counted twice as far (four times the
+                // squared distance): a part without its mesh is a stand-in box, one without
+                // its texture only plainer, so the meshes around a point come before its images.
+                let image_uses = if sub.view.settings.caps.images { sub.view.image_uses() } else { Default::default() };
+                let images_needed = image_uses.len();
+                let keyed = uses.into_iter().chain(image_uses.into_iter().map(|(id, d)| (meshes::image_key(id), d * 4.0 + 16.0)));
+                let mut order: Vec<(f32, u64)> = keyed.filter(|(id, _)| !sub.push.delivered.contains(id)).map(|(id, d)| (d, id)).collect();
                 order.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
                 let ids: Vec<u64> = order.into_iter().map(|(_, id)| id).collect();
                 let cache = state.meshes.get_or_insert_with(|| Arc::new(Cache::new())).clone();
@@ -389,6 +409,9 @@ mod imp {
                 }
                 let mut container: Vec<u8> = Vec::new();
                 let mut failed: Vec<Value> = Vec::new();
+                let mut images: Vec<u8> = Vec::new();
+                let mut images_failed: Vec<Value> = Vec::new();
+                let mut images_waiting = 0usize;
                 let pending = if rove_client_core::lightweight::enabled() {
                     // A lightweight client has no meshes to give (the page says so).
                     0
@@ -399,34 +422,47 @@ mod imp {
                     p.at = now;
                     let mut sending = Vec::new();
                     let mut waiting = 0usize;
-                    cache.resolve_each(&ids, |id, resolved| {
+                    let mut pushed = 0usize;
+                    cache.resolve_each(&ids, |key, resolved| {
+                        let image = meshes::image_of(key);
+                        let (id, out, out_failed, magic) = match image {
+                            Some(id) => (id, &mut images, &mut images_failed, IMAGE_MAGIC),
+                            None => (key, &mut container, &mut failed, PUSH_MAGIC),
+                        };
+                        let mut wait = || if image.is_some() { images_waiting += 1 } else { waiting += 1 };
                         match resolved {
                             Some(meshes::Resolved::Ready(blob)) => {
-                                let room = container.len() < PUSH_PER_PULL && p.tokens > 0.0;
+                                // Meshes and images share the pull's room and the view's rate.
+                                let room = pushed < PUSH_PER_PULL && p.tokens > 0.0;
                                 if !room {
-                                    waiting += 1;
+                                    wait();
                                     return true;
                                 }
-                                if container.is_empty() {
-                                    container.extend_from_slice(PUSH_MAGIC);
+                                if out.is_empty() {
+                                    out.extend_from_slice(magic);
                                 }
-                                container.extend_from_slice(&id.to_le_bytes());
-                                container.extend_from_slice(&(blob.len() as u32).to_le_bytes());
-                                container.extend_from_slice(&blob);
+                                out.extend_from_slice(&id.to_le_bytes());
+                                out.extend_from_slice(&(blob.len() as u32).to_le_bytes());
+                                out.extend_from_slice(&blob);
+                                pushed += blob.len() + 12;
                                 p.tokens -= blob.len() as f64;
                                 p.sent_bytes += blob.len() as u64;
-                                p.sent_meshes += 1;
-                                sending.push(id);
+                                if image.is_some() {
+                                    p.sent_images += 1;
+                                } else {
+                                    p.sent_meshes += 1;
+                                }
+                                sending.push(key);
                             }
                             Some(meshes::Resolved::Failed(error)) => {
-                                if failed.len() < 256 {
-                                    failed.push(json!({"id": id, "error": error}));
-                                    sending.push(id);
+                                if out_failed.len() < 256 {
+                                    out_failed.push(json!({"id": id, "error": error}));
+                                    sending.push(key);
                                 } else {
-                                    waiting += 1;
+                                    wait();
                                 }
                             }
-                            None => waiting += 1,
+                            None => wait(),
                         }
                         true
                     });
@@ -435,7 +471,8 @@ mod imp {
                     }
                     waiting
                 } else {
-                    cache.pending_of(ids.iter())
+                    images_waiting = cache.pending_of(ids.iter().filter(|k| meshes::image_of(**k).is_some()));
+                    cache.pending_of(ids.iter().filter(|k| meshes::image_of(**k).is_none()))
                 };
                 let s = built.stats;
                 let mut answer = json!({
@@ -454,6 +491,8 @@ mod imp {
                         "records": s.records,
                         "meshes_pending": pending,
                         "meshes_needed": needed,
+                        "images_pending": images_waiting,
+                        "images_needed": images_needed,
                         "discovering": s.discovering,
                         "terrain_blocks": s.terrain_blocks,
                         "terrain_waiting": s.terrain_waiting,
@@ -469,6 +508,12 @@ mod imp {
                 }
                 if !failed.is_empty() {
                     answer["mesh_failed"] = Value::Array(failed);
+                }
+                if !images.is_empty() {
+                    answer["image"] = json!(base64::engine::general_purpose::STANDARD.encode(&images));
+                }
+                if !images_failed.is_empty() {
+                    answer["image_failed"] = Value::Array(images_failed);
                 }
                 Ok(answer)
             }
@@ -500,9 +545,26 @@ mod imp {
                 }
                 Ok(json!({}))
             }
+            "asset" if args["kind"].as_str() == Some("image") => {
+                let id = args["id"].as_u64().filter(|id| *id > 0 && meshes::image_of(meshes::image_key(*id)) == Some(*id)).ok_or("scene.asset needs an image asset id")?;
+                if !state.subs.iter().any(|s| s.view.settings.caps.images && s.view.images.contains(&id)) {
+                    return Err("That image isn't in a view of this client".into());
+                }
+                if rove_client_core::lightweight::enabled() {
+                    return Ok(json!({"state": "failed", "error": "A lightweight client doesn't load images"}));
+                }
+                let cache = state.meshes.get_or_insert_with(|| Arc::new(Cache::new()));
+                Ok(match cache.request(meshes::image_key(id), || vm.asset_backend()) {
+                    meshes::Answer::Pending(retry) => json!({"state": "pending", "retry_ms": retry}),
+                    meshes::Answer::Ready { blob, vertices, triangles } => {
+                        json!({"state": "ready", "image": base64::engine::general_purpose::STANDARD.encode(&blob), "width": vertices, "height": triangles})
+                    }
+                    meshes::Answer::Failed(error) => json!({"state": "failed", "error": error}),
+                })
+            }
             "asset" => {
                 if args["kind"].as_str() != Some("mesh") {
-                    return Err(r#"scene.asset needs kind "mesh""#.into());
+                    return Err(r#"scene.asset needs kind "mesh" or "image""#.into());
                 }
                 let id = args["id"].as_u64().filter(|id| *id > 0).ok_or("scene.asset needs a mesh asset id")?;
                 if !state.subs.iter().any(|s| s.view.meshes.contains(&id)) {
@@ -534,6 +596,8 @@ mod imp {
                             "meshes_sent": s.push.sent_meshes,
                             "mesh_bytes_sent": s.push.sent_bytes,
                             "meshes_delivered": s.push.delivered.len(),
+                            "images_sent": s.push.sent_images,
+                            "images": s.view.settings.caps.images,
                         })
                     })
                     .collect();
@@ -646,6 +710,91 @@ pub(crate) mod meshes {
     const FAILURE_TTL: Duration = Duration::from_secs(600);
     const IDLE_EXIT: Duration = Duration::from_secs(20);
 
+    /// Images share the cache under keys of their own: the asset id with the top bit set
+    /// (asset ids are far below 2^63).
+    const IMAGE_BIT: u64 = 1 << 63;
+    pub(crate) const MAX_IMAGE_BYTES: usize = 4 * 1024 * 1024;
+    pub(crate) const MAX_IMAGE_SIDE: u32 = 4096;
+
+    pub(crate) fn image_key(id: u64) -> u64 {
+        id | IMAGE_BIT
+    }
+
+    /// The image asset id of a cache key (None: a mesh's).
+    pub(crate) fn image_of(key: u64) -> Option<u64> {
+        (key & IMAGE_BIT != 0).then_some(key & !IMAGE_BIT)
+    }
+
+    /// A JPEG's size from its frame header.
+    fn jpeg_size(raw: &[u8]) -> Option<(u32, u32)> {
+        let mut at = 2;
+        while at + 4 <= raw.len() {
+            if raw[at] != 0xff {
+                return None;
+            }
+            let marker = raw[at + 1];
+            if marker == 0xff {
+                at += 1;
+                continue;
+            }
+            if matches!(marker, 0xd0..=0xd9 | 0x01) {
+                at += 2;
+                continue;
+            }
+            let len = u16::from_be_bytes([raw[at + 2], raw[at + 3]]) as usize;
+            let sof = matches!(marker, 0xc0..=0xcf) && !matches!(marker, 0xc4 | 0xc8 | 0xcc);
+            if sof && at + 9 <= raw.len() {
+                let h = u16::from_be_bytes([raw[at + 5], raw[at + 6]]) as u32;
+                let w = u16::from_be_bytes([raw[at + 7], raw[at + 8]]) as u32;
+                return Some((w, h));
+            }
+            at += 2 + len;
+        }
+        None
+    }
+
+    /// The image asset an XML asset points at (a Decal's Texture, a Shirt's or
+    /// Pants' template, a ShirtGraphic's Graphic): a game may name the catalog
+    /// item instead of its image.
+    pub(crate) fn image_in_xml(xml: &[u8]) -> Option<u64> {
+        let text = std::str::from_utf8(&xml[..xml.len().min(256 * 1024)]).ok()?;
+        for name in ["Texture", "ShirtTemplate", "PantsTemplate", "Graphic", "ColorMap"] {
+            let Some(at) = text.find(&format!("name=\"{name}\"")) else { continue };
+            let rest = &text[at..];
+            let end = rest.find("</Content>").unwrap_or(rest.len().min(512));
+            let rest = &rest[..end];
+            let Some(url) = rest.find("<url>").map(|u| &rest[u + 5..]) else { continue };
+            let url = &url[..url.find("</url>").unwrap_or(url.len())];
+            let id = crate::rust_host::live_scene::asset_id(url);
+            if id != 0 {
+                return Some(id);
+            }
+        }
+        None
+    }
+
+    /// An image for the viewer: PNG or JPEG bytes as Roblox delivers them
+    /// (the browser decodes them), checked against the limits; (bytes, width, height).
+    pub(crate) fn image_blob(raw: Vec<u8>) -> Result<(Vec<u8>, u32, u32), String> {
+        if raw.len() > MAX_IMAGE_BYTES {
+            return Err("This image is too large to show".into());
+        }
+        let (w, h) = if raw.starts_with(&[0xff, 0xd8]) {
+            jpeg_size(&raw).ok_or("Rove can't read this image (a broken JPEG)")?
+        } else {
+            match crate::render_assets::image_info(&raw) {
+                Ok((_, Some(w), Some(h))) => (w, h),
+                Ok(_) => return Err("Rove can't read this image".into()),
+                Err(_) if raw.starts_with(b"<roblox") => return Err("This asset isn't an image".into()),
+                Err(_) => return Err("Rove can't show this image format".into()),
+            }
+        };
+        if w == 0 || h == 0 || w > MAX_IMAGE_SIDE || h > MAX_IMAGE_SIDE {
+            return Err("This image is too large to show".into());
+        }
+        Ok((raw, w, h))
+    }
+
     pub(crate) enum Answer {
         Pending(u64),
         Ready { blob: Arc<[u8]>, vertices: u32, triangles: u32 },
@@ -715,7 +864,7 @@ pub(crate) mod meshes {
 
     /// A mesh blob from Roblox mesh bytes: decoded by the 3D view's reader
     /// (versions 1.00-7.00, first LOD), checked against the limits. Texture
-    /// coordinates stay behind: the renderer draws colour, not textures.
+    /// coordinates come along (textures and clothing are drawn with them).
     pub(crate) fn blob(raw: &[u8]) -> Result<(Vec<u8>, u32, u32), String> {
         // Text meshes (versions 1.00 and 1.01) saved with Windows line
         // endings: the decoder reads "version 1.00\r" as an unknown version
@@ -754,7 +903,12 @@ pub(crate) mod meshes {
         } else {
             Vec::new()
         };
-        let mesh = rsm::Mesh { positions, normals, uvs: Vec::new(), indices: decoded.indices.to_vec() };
+        let uvs: Vec<[f32; 2]> = if decoded.uv.len() == n * 2 {
+            decoded.uv.chunks_exact(2).map(|p| [p[0] as f32, p[1] as f32]).collect()
+        } else {
+            Vec::new()
+        };
+        let mesh = rsm::Mesh { positions, normals, uvs, indices: decoded.indices.to_vec() };
         let triangles = mesh.triangles() as u32;
         let bytes = rsm::encode(&mesh).map_err(|e| format!("Rove can't read this mesh ({e})"))?;
         if bytes.len() > MAX_BLOB {
@@ -763,15 +917,16 @@ pub(crate) mod meshes {
         Ok((bytes, n as u32, triangles))
     }
 
-    /// The sentence for a download error, and whether trying again may work.
-    fn sentence(error: &AssetError) -> (String, bool) {
+    /// The sentence for a download error ("mesh" or "image"), and whether trying again may work.
+    fn sentence(error: &AssetError, what: &str) -> (String, bool) {
+        let plural = if what == "image" { "Images" } else { "Meshes" };
         match error {
-            AssetError::Http(status) => (format!("Roblox didn't deliver this mesh (HTTP {status})"), *status == 429 || *status >= 500),
-            AssetError::AuthenticationRequired => ("Meshes need a signed-in client".into(), false),
-            AssetError::Challenge => ("Roblox asked this account for a challenge; meshes are paused".into(), false),
-            AssetError::TooLarge => ("This mesh is too large to show".into(), false),
-            AssetError::InvalidDelivery => ("Roblox has no file for this mesh".into(), false),
-            other => (format!("Couldn't download this mesh ({other})"), matches!(other, AssetError::DownloadFailed | AssetError::DeliveryFailed | AssetError::InvalidRedirect)),
+            AssetError::Http(status) => (format!("Roblox didn't deliver this {what} (HTTP {status})"), *status == 429 || *status >= 500),
+            AssetError::AuthenticationRequired => (format!("{plural} need a signed-in client"), false),
+            AssetError::Challenge => (format!("Roblox asked this account for a challenge; {} are paused", plural.to_lowercase()), false),
+            AssetError::TooLarge => (format!("This {what} is too large to show"), false),
+            AssetError::InvalidDelivery => (format!("Roblox has no file for this {what}"), false),
+            other => (format!("Couldn't download this {what} ({other})"), matches!(other, AssetError::DownloadFailed | AssetError::DeliveryFailed | AssetError::InvalidRedirect)),
         }
     }
 
@@ -1071,21 +1226,43 @@ pub(crate) mod meshes {
                         };
                     }
                 };
-                let references: Vec<String> = batch.iter().map(|(id, _)| format!("rbxassetid://{id}")).collect();
+                // Images and meshes come through the same batched delivery request.
+                let references: Vec<String> = batch.iter().map(|(key, _)| format!("rbxassetid://{}", image_of(*key).unwrap_or(*key))).collect();
                 type Got = Result<(Vec<u8>, u32, u32), (String, bool)>;
-                let mut results: Vec<Option<Got>> = (0..batch.len()).map(|_| None).collect();
+                let mut raw: Vec<Option<Result<Vec<u8>, AssetError>>> = (0..batch.len()).map(|_| None).collect();
                 let mut limited = false;
                 backend.content_bytes_each(&references, &mut |index, bytes| {
                     limited |= matches!(bytes, Err(AssetError::Http(429)));
-                    if let Some(slot) = results.get_mut(index) {
-                        *slot = Some(bytes.map_err(|e| sentence(&e)).and_then(|raw| {
-                            // A reader fault must not end this thread (its batch would wait forever).
-                            std::panic::catch_unwind(|| blob(&raw))
-                                .unwrap_or_else(|_| Err("Rove can't read this mesh (the reader failed)".into()))
-                                .map_err(|e| (e, false))
-                        }));
+                    if let Some(slot) = raw.get_mut(index) {
+                        *slot = Some(bytes);
                     }
                 });
+                let results: Vec<Option<Got>> = batch
+                    .iter()
+                    .zip(raw)
+                    .map(|((key, _), bytes)| {
+                        let bytes = bytes?;
+                        Some(match image_of(*key) {
+                            Some(_) => bytes
+                                .and_then(|raw| match raw.starts_with(b"<roblox").then(|| image_in_xml(&raw)).flatten() {
+                                    // A Decal / Shirt / Pants asset: the image it names.
+                                    Some(image) => backend.platform_image_bytes(&format!("rbxassetid://{image}")),
+                                    None => Ok(raw),
+                                })
+                                .map_err(|e| {
+                                    limited |= matches!(e, AssetError::Http(429));
+                                    sentence(&e, "image")
+                                })
+                                .and_then(|raw| image_blob(raw).map_err(|e| (e, false))),
+                            None => bytes.map_err(|e| sentence(&e, "mesh")).and_then(|raw| {
+                                // A reader fault must not end this thread (its batch would wait forever).
+                                std::panic::catch_unwind(|| blob(&raw))
+                                    .unwrap_or_else(|_| Err("Rove can't read this mesh (the reader failed)".into()))
+                                    .map_err(|e| (e, false))
+                            }),
+                        })
+                    })
+                    .collect();
                 let Ok(mut inner) = self.inner.lock() else { return };
                 inner.fetches += 1;
                 if limited {
@@ -1095,7 +1272,8 @@ pub(crate) mod meshes {
                 }
                 let now = Instant::now();
                 for ((id, attempt), result) in batch.into_iter().zip(results) {
-                    let result = result.unwrap_or_else(|| Err(("Roblox didn't answer for this mesh".into(), true)));
+                    let what = if image_of(id).is_some() { "image" } else { "mesh" };
+                    let result = result.unwrap_or_else(|| Err((format!("Roblox didn't answer for this {what}"), true)));
                     // A teleport dropped what was waiting: a mesh that came keeps (the same id
                     // is the same mesh anywhere), a failure goes.
                     let current = inner.entries.contains_key(&id);
@@ -1279,6 +1457,12 @@ mod tests {
         let reply = call(&mut state, &mut vm, "pull", json!({"sub": plain["sub"], "ack": 0})).unwrap();
         assert!(!frame_of(&reply).records.iter().any(|r| matches!(r, format::Record::Clock { .. })));
         assert!(call(&mut state, &mut vm, "subscribe", json!({"caps": "clock"})).unwrap_err().contains("caps must be a list"));
+        let mut state = State::default();
+        let looks = call(&mut state, &mut vm, "subscribe", json!({"radius": 256, "caps": ["char_look", "images"]})).unwrap();
+        assert_eq!(looks["caps"], json!(["char_look", "images"]));
+        // An image no view has sent can't be fetched through this client.
+        assert!(call(&mut state, &mut vm, "asset", json!({"kind": "image", "id": 5})).unwrap_err().contains("isn't in a view"));
+        assert!(call(&mut state, &mut vm, "asset", json!({"kind": "sound", "id": 5})).unwrap_err().contains("\"image\""));
     }
 
     #[test]
@@ -1413,9 +1597,39 @@ mod tests {
                     }
                 }
                 "rbxassetid://5" => Err(AssetError::DownloadFailed),
+                "rbxassetid://20" => Ok(png(585, 559)),
+                // A Shirt asset (the catalog item) instead of its template image.
+                "rbxassetid://21" => Ok(br#"<roblox><Item class="Shirt"><Properties><Content name="ShirtTemplate"><url>http://www.roblox.com/asset/?id=20</url></Content></Properties></Item></roblox>"#.to_vec()),
+                "rbxassetid://22" => Ok(jpeg(128, 64)),
+                "rbxassetid://23" => Ok(png(8192, 16)),
+                "rbxassetid://24" => Ok(b"GIF89a....".to_vec()),
                 _ => Err(AssetError::Http(403)),
             }
         }
+        fn platform_image_bytes(&self, reference: &str) -> Result<Vec<u8>, AssetError> {
+            self.content_bytes(reference)
+        }
+    }
+
+    /// A PNG's signature and header (all the worker reads of it).
+    fn png(w: u32, h: u32) -> Vec<u8> {
+        let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+        out.extend_from_slice(&13u32.to_be_bytes());
+        out.extend_from_slice(b"IHDR");
+        out.extend_from_slice(&w.to_be_bytes());
+        out.extend_from_slice(&h.to_be_bytes());
+        out.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        out.extend_from_slice(b"IDAT....IEND");
+        out
+    }
+
+    /// A JPEG's start, an APP0 segment and a baseline frame header.
+    fn jpeg(w: u16, h: u16) -> Vec<u8> {
+        let mut out = vec![0xff, 0xd8, 0xff, 0xe0, 0, 6, b'J', b'F', b'I', b'F', 0xff, 0xc0, 0, 11, 8];
+        out.extend_from_slice(&h.to_be_bytes());
+        out.extend_from_slice(&w.to_be_bytes());
+        out.extend_from_slice(&[1, 1, 0x11, 0, 0xff, 0xd9]);
+        out
     }
 
     fn wait(cache: &Arc<Cache>, id: u64) -> Answer {
@@ -1441,7 +1655,7 @@ mod tests {
         let mesh = format::mesh::decode(&blob).unwrap();
         assert_eq!(mesh.positions, vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]]);
         assert_eq!(mesh.indices, vec![0, 1, 2]);
-        assert!(mesh.uvs.is_empty(), "the renderer draws no textures: no texture coordinates are sent");
+        assert_eq!(mesh.uvs, vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]], "texture coordinates come along");
         let Answer::Failed(unreadable) = wait(&cache, 2) else { panic!() };
         assert!(unreadable.contains("can't read this mesh") && unreadable.contains("version 9.00"), "{unreadable}");
         let Answer::Failed(refused) = wait(&cache, 3) else { panic!() };
@@ -1490,6 +1704,56 @@ mod tests {
         assert!(matches!(cache.request(10, || Arc::new(Fake)), Answer::Ready { .. }));
         assert_eq!(cache.pending_of([10u64, 11].iter()), 0);
         cache.forget(1);
+    }
+
+    fn wait_image(cache: &Arc<Cache>, id: u64) -> Answer {
+        let start = Instant::now();
+        loop {
+            match cache.request(meshes::image_key(id), || Arc::new(Fake)) {
+                Answer::Pending(_) => {
+                    assert!(start.elapsed() < Duration::from_secs(15), "image {id} never arrived");
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                answer => return answer,
+            }
+        }
+    }
+
+    #[test]
+    fn images_come_through_the_mesh_cache_as_roblox_delivers_them() {
+        let cache = Arc::new(Cache::new());
+        let Answer::Ready { blob, vertices, triangles } = wait_image(&cache, 20) else { panic!("image 20 is a PNG") };
+        assert_eq!((vertices, triangles), (585, 559), "width and height");
+        assert_eq!(&blob[..], &png(585, 559)[..], "the bytes as delivered (the browser decodes them)");
+        // A Shirt asset: the template it names.
+        let Answer::Ready { blob, .. } = wait_image(&cache, 21) else { panic!("image 21 names image 20") };
+        assert_eq!(&blob[..], &png(585, 559)[..]);
+        let Answer::Ready { vertices, triangles, .. } = wait_image(&cache, 22) else { panic!("image 22 is a JPEG") };
+        assert_eq!((vertices, triangles), (128, 64));
+        let Answer::Failed(big) = wait_image(&cache, 23) else { panic!() };
+        assert_eq!(big, "This image is too large to show");
+        let Answer::Failed(gif) = wait_image(&cache, 24) else { panic!() };
+        assert_eq!(gif, "Rove can't show this image format");
+        let Answer::Failed(refused) = wait_image(&cache, 25) else { panic!() };
+        assert_eq!(refused, "Roblox didn't deliver this image (HTTP 403)");
+        // An image and a mesh with the same id are different entries.
+        let Answer::Ready { .. } = wait(&cache, 1) else { panic!() };
+        assert!(matches!(wait_image(&cache, 1), Answer::Failed(_)), "mesh 1 isn't an image");
+        cache.close();
+    }
+
+    #[test]
+    fn image_keys_and_xml_references() {
+        assert_eq!(meshes::image_of(meshes::image_key(123)), Some(123));
+        assert_eq!(meshes::image_of(123), None);
+        let decal = br#"<roblox><Item class="Decal"><Properties><token name="Face">5</token><Content name="Texture"><url>rbxassetid://456</url></Content></Properties></Item></roblox>"#;
+        assert_eq!(meshes::image_in_xml(decal), Some(456));
+        let pants = br#"<Content name="PantsTemplate"><url>http://www.roblox.com/asset/?id=789</url></Content>"#;
+        assert_eq!(meshes::image_in_xml(pants), Some(789));
+        assert_eq!(meshes::image_in_xml(br#"<Content name="Texture"><null></null></Content>"#), None);
+        assert!(meshes::image_blob(png(1024, 1024)).is_ok());
+        assert!(meshes::image_blob(png(0, 10)).is_err());
+        assert!(meshes::image_blob(vec![0xff, 0xd8, 0xff, 0xd9]).is_err(), "a JPEG without a frame");
     }
 
     #[test]

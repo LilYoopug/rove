@@ -72,6 +72,11 @@ pub mod caps {
     /// `Record::Gui` / `Record::GuiDel`: BillboardGuis and SurfaceGuis on the
     /// parts in view.
     pub const GUIS: &str = "guis";
+    /// `Record::CharLook` for every character (clothing and face).
+    pub const CHAR_LOOK: &str = "char_look";
+    /// Texture images (PNG/JPEG, Roblox's own bytes) come with the frames
+    /// (a pull's `image` field: see [`image_container`]).
+    pub const IMAGES: &str = "images";
 }
 
 /// Record tags.
@@ -89,6 +94,8 @@ pub mod tag {
     pub const CHAR_RIG: u8 = 0x13;
     /// Reserved: a character's joint transforms, every frame.
     pub const CHAR_JOINTS: u8 = 0x14;
+    /// What a character wears: its Shirt, Pants, ShirtGraphic and face images.
+    pub const CHAR_LOOK: u8 = 0x15;
     pub const LIGHTING: u8 = 0x20;
     pub const SKY: u8 = 0x21;
     pub const ATMOSPHERE: u8 = 0x22;
@@ -307,6 +314,90 @@ impl MeshKind {
     }
 }
 
+/// `MeshRef::mesh_type` bits for a MeshPart (its mesh type is otherwise 0):
+/// how its texture (`MeshRef::texture`) meets the part's colour.
+pub mod mesh_part {
+    /// The texture is a `SurfaceAppearance.ColorMap` (it overrides `TextureID`).
+    pub const SURFACE_APPEARANCE: u8 = 1;
+    /// Its alpha cuts the surface out (`SurfaceAppearance.AlphaMode`
+    /// Transparency) instead of showing the part's colour through
+    /// (`TextureID`, AlphaMode Overlay).
+    pub const ALPHA_CUTOUT: u8 = 2;
+}
+
+/// What a character wears (`Record::CharLook`): image asset ids (0 = none,
+/// or a local `rbxasset://` file such as the default face) and their tints.
+/// The body's skin is the parts' own colour (BodyColors paints the parts).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Hash)]
+pub struct CharLook {
+    /// The `Character` record's id.
+    pub id: u32,
+    /// `Shirt.ShirtTemplate`: Roblox's 585 x 559 clothing template.
+    pub shirt: u64,
+    /// `Pants.PantsTemplate`: the same template layout.
+    pub pants: u64,
+    /// `ShirtGraphic.Graphic`: the T-shirt image on the torso's front.
+    pub graphic: u64,
+    /// The head's front Decal (`face`): its `Texture`.
+    pub face: u64,
+    pub shirt_color: [u8; 3],
+    pub pants_color: [u8; 3],
+    pub graphic_color: [u8; 3],
+    pub face_color: [u8; 3],
+    /// The face Decal's `Transparency` * 255.
+    pub face_transparency: u8,
+}
+
+impl CharLook {
+    /// The image ids it uses (each non-zero one once).
+    pub fn images(&self) -> impl Iterator<Item = u64> {
+        let all = [self.shirt, self.pants, self.graphic, self.face];
+        let mut out = [0u64; 4];
+        let mut n = 0;
+        for id in all {
+            if id != 0 && !out[..n].contains(&id) {
+                out[n] = id;
+                n += 1;
+            }
+        }
+        out.into_iter().take(n)
+    }
+}
+
+/// The images that come with a pull (its `image` field, base64): "RIB1",
+/// then per image `id:u64 len:u32 bytes[len]` (little-endian), the bytes
+/// being Roblox's own PNG or JPEG file. Answers each image, or an error when
+/// the container is damaged.
+pub fn image_container(bytes: &[u8]) -> Result<Vec<(u64, &[u8])>, Error> {
+    let Some(mut rest) = bytes.strip_prefix(IMAGE_MAGIC) else { return Err(Error::BadMagic) };
+    let mut out = Vec::new();
+    while !rest.is_empty() {
+        if rest.len() < 12 {
+            return Err(Error::Truncated);
+        }
+        let id = u64::from_le_bytes(rest[..8].try_into().unwrap());
+        let len = u32::from_le_bytes(rest[8..12].try_into().unwrap()) as usize;
+        let end = len.checked_add(12).ok_or(Error::Truncated)?;
+        let blob = rest.get(12..end).ok_or(Error::Truncated)?;
+        out.push((id, blob));
+        rest = &rest[end..];
+    }
+    Ok(out)
+}
+
+/// The first bytes of an image container.
+pub const IMAGE_MAGIC: &[u8; 4] = b"RIB1";
+
+/// Appends one image to a container (`out` empty: the magic first).
+pub fn push_image(out: &mut Vec<u8>, id: u64, bytes: &[u8]) {
+    if out.is_empty() {
+        out.extend_from_slice(IMAGE_MAGIC);
+    }
+    out.extend_from_slice(&id.to_le_bytes());
+    out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(bytes);
+}
+
 /// A part's mesh. Asset ids are Roblox asset ids (`rbxassetid://N`); 0 = none.
 /// Local `rbxasset://` meshes are not streamed in version 1 (id 0), and a
 /// client in lightweight mode has no mesh ids at all (every mesh is 0): draw
@@ -316,9 +407,13 @@ impl MeshKind {
 pub struct MeshRef {
     pub kind: MeshKind,
     /// `Enum.MeshType` for SpecialMesh (Head 0, Torso 1, Wedge 2, Sphere 3,
-    /// Cylinder 4, FileMesh 5, Brick 6, ...); 0 otherwise.
+    /// Cylinder 4, FileMesh 5, Brick 6, ...); for a MeshPart the
+    /// [`mesh_part`] bits (0 = TextureID over the part's colour).
     pub mesh_type: u8,
     pub mesh: u64,
+    /// The image drawn on the mesh with its texture coordinates
+    /// (`MeshPart.TextureID` or a SurfaceAppearance's ColorMap,
+    /// `SpecialMesh.TextureId`).
     pub texture: u64,
     pub scale: [f32; 3],
     pub offset: [f32; 3],
@@ -667,6 +762,9 @@ pub enum Record {
     Gui(Box<gui::Gui>),
     /// A GUI left the view (or its part did, or it was disabled).
     GuiDel { id: u32 },
+    /// What a character wears (caps `char_look`): sent after its
+    /// `Character` record, and again when it changes.
+    CharLook(CharLook),
     /// A record this version doesn't know (kept so a frame can be passed on).
     Unknown { tag: u8, payload: Vec<u8> },
 }
@@ -820,6 +918,7 @@ fn tag_of(record: &Record) -> u8 {
         Record::EffectPose { .. } => tag::EFFECT_POSE,
         Record::Gui(_) => tag::GUI,
         Record::GuiDel { .. } => tag::GUI_DEL,
+        Record::CharLook(_) => tag::CHAR_LOOK,
         Record::Unknown { tag, .. } => *tag,
     }
 }
@@ -1019,6 +1118,16 @@ fn payload(record: &Record, out: &mut Vec<u8>) {
             put_u32(out, *id);
             put_pose(out, a0);
             put_pose(out, a1);
+        }
+        Record::CharLook(l) => {
+            put_u32(out, l.id);
+            for id in [l.shirt, l.pants, l.graphic, l.face] {
+                put_u64(out, id);
+            }
+            for c in [l.shirt_color, l.pants_color, l.graphic_color, l.face_color] {
+                out.extend_from_slice(&c);
+            }
+            out.push(l.face_transparency);
         }
         Record::Unknown { payload, .. } => out.extend_from_slice(&payload[..payload.len().min(u16::MAX as usize)]),
     }
@@ -1404,6 +1513,18 @@ fn record(tag: u8, payload: &[u8]) -> Result<Record, Error> {
             tag::EFFECT_POSE => Record::EffectPose { id: r.u32()?, a0: r.pose()?, a1: r.pose()? },
             tag::GUI => Record::Gui(Box::new(gui::read(&mut r)?)),
             tag::GUI_DEL => Record::GuiDel { id: r.u32()? },
+            tag::CHAR_LOOK => Record::CharLook(CharLook {
+                id: r.u32()?,
+                shirt: r.u64()?,
+                pants: r.u64()?,
+                graphic: r.u64()?,
+                face: r.u64()?,
+                shirt_color: r.rgb()?,
+                pants_color: r.rgb()?,
+                graphic_color: r.rgb()?,
+                face_color: r.rgb()?,
+                face_transparency: r.u8()?,
+            }),
             other => return Ok(Record::Unknown { tag: other, payload: payload.to_vec() }),
         })
     })()
@@ -2289,6 +2410,8 @@ mod state {
         pub effects: HashMap<u32, Effect>,
         /// In-world GUIs by their stream id (`Record::Gui`).
         pub guis: HashMap<u32, gui::Gui>,
+        /// What each character wears (by `Character` id), once sent.
+        pub looks: HashMap<u32, CharLook>,
     }
 
     /// An effect as the viewer holds it.
@@ -2410,8 +2533,14 @@ mod state {
                         done.changed += 1;
                     }
                     Record::CharacterDel { id } => {
+                        self.looks.remove(id);
                         if self.characters.remove(id).is_some() {
                             done.removed += 1;
+                        }
+                    }
+                    Record::CharLook(look) => {
+                        if self.looks.insert(look.id, *look) != Some(*look) {
+                            done.changed += 1;
                         }
                     }
                     Record::Lighting(l) => {
@@ -2536,6 +2665,16 @@ mod state {
             ids
         }
 
+        /// The image ids the scene draws with: mesh textures and what the
+        /// characters wear (each once).
+        pub fn image_ids(&self) -> Vec<u64> {
+            let mut ids: Vec<u64> = self.parts.values().filter_map(|p| p.mesh).map(|m| m.texture).filter(|id| *id != 0).collect();
+            ids.extend(self.looks.values().flat_map(|l| l.images()));
+            ids.sort_unstable();
+            ids.dedup();
+            ids
+        }
+
         /// The local player's character, if it is in view.
         pub fn local_character(&self) -> Option<&SceneCharacter> {
             self.characters.values().find(|c| c.local)
@@ -2648,6 +2787,7 @@ mod tests {
                     light: Light { kind: LightKind::SpotLight, flags: light_flags::SHADOWS, part: 1, pose, color: [255, 200, 120], brightness: 2.5, range: 24.0, angle: 45.0, face: 5 },
                 },
                 Record::LightDel { id: 9 },
+                Record::CharLook(CharLook { id: 3, shirt: 607_785_314, pants: 9, graphic: 0, face: 144_075_659, shirt_color: [255, 250, 240], pants_color: [1, 2, 3], graphic_color: [255; 3], face_color: [200, 100, 50], face_transparency: 64 }),
                 Record::CharacterDel { id: 3 },
                 Record::PartDel { id: 1 },
             ],
@@ -2777,7 +2917,7 @@ mod tests {
         assert_eq!(back.flags & FLAG_HOT, FLAG_HOT);
         assert!(!back.more() && !back.reset());
         // The new tags are reserved apart from every older one.
-        let all = [tag::PART_NEW, tag::PART_POSE, tag::PART_LOOK, tag::PART_MESH, tag::PART_DEL, tag::CHARACTER, tag::CHARACTER_DEL, tag::CHAR_STATE, tag::CHAR_RIG, tag::CHAR_JOINTS, tag::LIGHTING, tag::SKY, tag::ATMOSPHERE, tag::CAMERA, tag::FOCUS, tag::CLOCK, tag::LIGHT, tag::LIGHT_DEL, tag::TERRAIN, tag::TERRAIN_BLOCK, tag::TERRAIN_DEL, tag::EMITTER, tag::LEGACY, tag::BEAM, tag::TRAIL, tag::EFFECT_DEL, tag::EFFECT_POSE];
+        let all = [tag::PART_NEW, tag::PART_POSE, tag::PART_LOOK, tag::PART_MESH, tag::PART_DEL, tag::CHARACTER, tag::CHARACTER_DEL, tag::CHAR_STATE, tag::CHAR_RIG, tag::CHAR_JOINTS, tag::LIGHTING, tag::SKY, tag::ATMOSPHERE, tag::CAMERA, tag::FOCUS, tag::CLOCK, tag::LIGHT, tag::LIGHT_DEL, tag::TERRAIN, tag::TERRAIN_BLOCK, tag::TERRAIN_DEL, tag::EMITTER, tag::LEGACY, tag::BEAM, tag::TRAIL, tag::EFFECT_DEL, tag::EFFECT_POSE, tag::CHAR_LOOK];
         let mut sorted = all.to_vec();
         sorted.sort_unstable();
         sorted.dedup();
@@ -2942,8 +3082,52 @@ mod tests {
     }
 
     #[test]
+    fn character_looks_are_kept_until_the_character_goes_and_list_their_images() {
+        let look = CharLook { id: 3, shirt: 11, pants: 12, graphic: 0, face: 11, ..CharLook::default() };
+        assert_eq!(look.images().collect::<Vec<_>>(), vec![11, 12]);
+        let mut scene = Scene::new();
+        let character = Record::Character { id: 3, local: false, root: 0, head: 0, health: 100.0, max_health: 100.0, team_color: [255; 3], name: "a".into(), display_name: "a".into() };
+        let mesh = MeshRef { kind: MeshKind::MeshPart, mesh_type: mesh_part::SURFACE_APPEARANCE, mesh: 5, texture: 13, scale: [1.0; 3], offset: [0.0; 3], vertex_color: [1.0; 3] };
+        let frame = Frame { flags: FLAG_RESET, generation: 1, cursor: 1, records: vec![Record::PartNew { id: 1, look: look_of(), pose: Pose::IDENTITY, group: 3, name: "Handle".into(), instance: "x".into() }, Record::PartMesh { id: 1, mesh }, character.clone(), Record::CharLook(look)] };
+        scene.apply(&decode(&encode(&frame)).unwrap());
+        assert_eq!(scene.looks.get(&3), Some(&look));
+        assert_eq!(scene.image_ids(), vec![11, 12, 13]);
+        // A Character record again (health changed) keeps the look; the look itself can change.
+        let changed = CharLook { shirt: 21, ..look };
+        let applied = scene.apply(&Frame { flags: 0, generation: 1, cursor: 2, records: vec![character, Record::CharLook(changed)] });
+        assert_eq!(applied.changed, 2);
+        assert_eq!(scene.looks[&3].shirt, 21);
+        scene.apply(&Frame { flags: 0, generation: 1, cursor: 3, records: vec![Record::CharacterDel { id: 3 }] });
+        assert!(scene.looks.is_empty());
+        // A viewer from before CharLook skips it.
+        let old_reader = decode(&encode(&Frame { flags: 0, generation: 1, cursor: 4, records: vec![Record::CharLook(look)] })).unwrap();
+        assert!(matches!(old_reader.records[0], Record::CharLook(_)));
+    }
+
+    fn look_of() -> Look {
+        Look { shape: Shape::Mesh, flags: part_flags::CHARACTER, size: [1.0; 3], color: [255; 3], transparency: 0, reflectance: 0, material: 256 }
+    }
+
+    #[test]
+    fn image_containers_round_trip_and_refuse_damage() {
+        let mut out = Vec::new();
+        push_image(&mut out, 7, b"\x89PNG");
+        push_image(&mut out, u64::MAX - 1, &[]);
+        push_image(&mut out, 9, &[0xff, 0xd8, 0xff, 0xd9]);
+        let images = image_container(&out).unwrap();
+        assert_eq!(images, vec![(7, &b"\x89PNG"[..]), (u64::MAX - 1, &[][..]), (9, &[0xff, 0xd8, 0xff, 0xd9][..])]);
+        assert_eq!(image_container(b"RMB1"), Err(Error::BadMagic));
+        assert_eq!(image_container(&out[..out.len() - 1]), Err(Error::Truncated));
+        let mut huge = b"RIB1".to_vec();
+        huge.extend_from_slice(&1u64.to_le_bytes());
+        huge.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(image_container(&huge), Err(Error::Truncated));
+        assert_eq!(image_container(b"RIB1"), Ok(vec![]));
+    }
+
+    #[test]
     fn a_truncated_clock_or_char_state_is_refused_not_misread() {
-        for rec in [Record::Clock { server_us: 1, frame: 2 }, Record::CharState { id: 1, flags: 0, state: 255, walk_speed: 16.0, jump_power: 50.0, jump_height: 7.2, gravity: 196.2, hip_height: 2.0 }] {
+        for rec in [Record::CharLook(CharLook::default()), Record::Clock { server_us: 1, frame: 2 }, Record::CharState { id: 1, flags: 0, state: 255, walk_speed: 16.0, jump_power: 50.0, jump_height: 7.2, gravity: 196.2, hip_height: 2.0 }] {
             let tag = super::tag_of(&rec);
             let mut payload = Vec::new();
             super::payload(&rec, &mut payload);

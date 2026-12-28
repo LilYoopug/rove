@@ -65,7 +65,7 @@ pub fn scene_caps() -> Array {
     [caps::CLOCK, caps::CHAR_STATE, caps::TERRAIN, caps::LIGHTS, caps::EFFECTS, caps::GUIS].into_iter().map(JsValue::from_str).collect()
 }
 
-/// A synthetic recording (`.jsonl` text): "showcase", "sunset", "effects" or "city"
+/// A synthetic recording (`.jsonl` text): "showcase", "sunset", "effects", "outfit" or "city"
 /// (about `parts` parts; default 6000). No real players in it.
 #[wasm_bindgen]
 pub fn synthetic(name: &str, parts: Option<u32>) -> Result<String, JsValue> {
@@ -74,6 +74,7 @@ pub fn synthetic(name: &str, parts: Option<u32>) -> Result<String, JsValue> {
         "sunset" => crate::synth::sunset(),
         "valley" => crate::synth::valley(),
         "effects" => crate::synth::effects(),
+        "outfit" => crate::synth::outfit(),
         "city" => crate::synth::city(parts.unwrap_or(6000).clamp(100, 50_000) as usize),
         _ => return Err(JsValue::from(js_sys::Error::new("Unknown synthetic scene"))),
     };
@@ -274,6 +275,55 @@ impl Viewer {
         }
     }
 
+    /// Image ids the scene draws with and the view doesn't have, nearest the camera first.
+    pub fn missing_images(&self) -> Array {
+        let out = Array::new();
+        if let Some(inner) = &self.inner {
+            for id in inner.viewer.missing_images() {
+                out.push(&JsValue::from_f64(id as f64));
+            }
+        }
+        out
+    }
+
+    /// The most pixels a side an image is uploaded with now: decode it at most
+    /// this large (`createImageBitmap`'s resizeWidth / resizeHeight).
+    pub fn image_cap(&self) -> u32 {
+        self.inner.as_ref().map_or(1024, |i| i.viewer.image_cap())
+    }
+
+    /// The most pixels a side image `id` should be decoded at (a clothing
+    /// template comes whole; the renderer scales it after padding its faces).
+    pub fn image_cap_for(&self, id: f64) -> u32 {
+        self.inner.as_ref().map_or(1024, |i| i.viewer.image_cap_for(id.max(0.0) as u64))
+    }
+
+    /// An image the page decoded (`createImageBitmap`, then a canvas's
+    /// `getImageData`): its straight RGBA pixels, `width` x `height`, for asset `id`.
+    pub fn add_image_rgba(&mut self, id: f64, width: u32, height: u32, rgba: &[u8]) -> Result<(), JsValue> {
+        let Some(inner) = self.inner.as_mut() else { return Ok(()) };
+        inner.viewer.add_image_rgba(id.max(0.0) as u64, width, height, rgba).map_err(|e| error(&e))
+    }
+
+    /// The worker couldn't give that image, or the browser couldn't decode it: draw without it.
+    pub fn image_failed(&mut self, id: f64) {
+        if let Some(inner) = self.inner.as_mut() {
+            inner.viewer.image_failed(id.max(0.0) as u64);
+        }
+    }
+
+    /// `{needed, ready, failed, missing}` for the images the scene draws with.
+    pub fn image_progress(&self) -> JsValue {
+        let Some(inner) = &self.inner else { return JsValue::NULL };
+        let p = inner.viewer.image_progress();
+        let o = Object::new();
+        set(&o, "needed", p.needed);
+        set(&o, "ready", p.ready);
+        set(&o, "failed", p.failed);
+        set(&o, "missing", p.missing);
+        o.into()
+    }
+
     /// "follow" | "orbit" | "fly" | "game".
     pub fn set_camera(&mut self, mode: &str) -> Result<(), JsValue> {
         let mode = CameraMode::parse(mode).ok_or_else(|| error("Unknown camera mode"))?;
@@ -410,6 +460,10 @@ impl Viewer {
         set(&o, "drawn", s.drawn);
         set(&o, "meshes", s.meshes);
         set(&o, "meshes_missing", s.meshes_missing);
+        set(&o, "images", s.images);
+        set(&o, "images_missing", s.images_missing);
+        set(&o, "mesh_bytes", s.mesh_bytes as f64);
+        set(&o, "image_bytes", s.image_bytes as f64);
         set(&o, "moving", s.moving);
         set(&o, "draw_calls", s.draw_calls);
         set(&o, "triangles", s.triangles as f64);
