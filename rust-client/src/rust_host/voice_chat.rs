@@ -123,6 +123,12 @@ pub(super) fn is_voice_enabled_start(lua: &Lua, ctx: &WorldRef, _: &str, args: M
     })))
 }
 
+/// The local player's voice eligibility once the settings read has answered (None before).
+pub(crate) fn cached_enabled(lua: &Lua, user: i64) -> Option<bool> {
+    absorb_join_reply(lua);
+    state(lua).borrow().cache.get(&user).copied()
+}
+
 /// The join reads' answer becomes the cached one, as the engine's own call leaves it.
 fn absorb_join_reply(lua: &Lua) {
     let state = state(lua);

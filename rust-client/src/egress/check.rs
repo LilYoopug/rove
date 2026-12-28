@@ -333,7 +333,7 @@ mod tests {
             relay.send_to(&reply, client).unwrap();
         });
         let (mapped, _) = udp_exit(&spec, &association, Instant::now() + Duration::from_secs(5)).unwrap();
-        assert_eq!(mapped, "198.51.100.20:40000".parse().unwrap());
+        assert_eq!(mapped, "198.51.100.20:40000".parse::<std::net::SocketAddr>().unwrap());
         echo.join().unwrap();
         assert_eq!(seen.lock().unwrap().commands, vec![(3, 1)]);
     }

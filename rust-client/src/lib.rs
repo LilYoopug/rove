@@ -38,6 +38,14 @@ pub mod connection_probe;
 mod decompiler;
 pub mod executor_identity;
 pub mod session_control;
+pub mod voice_audio;
+pub mod voice_signal;
+#[cfg(feature = "voice-listen-core")]
+pub mod voice_rtc;
+#[cfg(all(feature = "voice-listen", not(feature = "voice-listen-webrtc-rs")))]
+pub mod voice_rtc_lw;
+#[cfg(feature = "voice-listen-webrtc-rs")]
+pub mod voice_rtc_rs;
 pub mod purchases;
 pub mod net_inspector;
 pub mod engine_attributes;

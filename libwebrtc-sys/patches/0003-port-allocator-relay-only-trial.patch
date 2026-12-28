@@ -1,0 +1,20 @@
+diff --git a/pc/peer_connection.cc b/pc/peer_connection.cc
+index d9c2357..7021415 100644
+--- a/pc/peer_connection.cc
++++ b/pc/peer_connection.cc
+@@ -2369,6 +2369,15 @@ PeerConnection::InitializePortAllocator_n(
+     RTC_LOG(LS_INFO) << "Disable candidates on link-local network interfaces.";
+   }
+ 
++  // Rove: the 0.751 client's libwebrtc gathers only TURN relay candidates unless the
++  // field trial WebrtcPortAllocatorUdpTcpStunEnabled is enabled (observed behaviour of
++  // its InitializePortAllocator_n; reimplemented here, no Roblox code).
++  if (!trials().IsEnabled("WebrtcPortAllocatorUdpTcpStunEnabled")) {
++    port_allocator_flags |= PORTALLOCATOR_DISABLE_UDP |
++                            PORTALLOCATOR_DISABLE_STUN |
++                            PORTALLOCATOR_DISABLE_TCP;
++  }
++
+   port_allocator_->set_flags(port_allocator_flags);
+   // No step delay is used while allocating ports.
+   port_allocator_->set_step_delay(kMinimumStepDelay);

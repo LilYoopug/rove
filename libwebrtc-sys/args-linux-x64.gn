@@ -1,0 +1,29 @@
+# Rove listen-only voice: libwebrtc M154 (branch-heads/8037) against OpenSSL 3.5.0,
+# the same TLS library and version the real 0.751 client links (strings: "OpenSSL 3.5.0 8 Apr 2025").
+is_debug = false
+is_component_build = false
+target_os = "linux"
+target_cpu = "x64"
+rtc_build_ssl = false
+rtc_ssl_root = "@OPENSSL_INCLUDE@"
+libsrtp_build_boringssl = false
+libsrtp_ssl_root = "@OPENSSL_INCLUDE@"
+use_custom_libcxx = false
+use_sysroot = false
+use_siso = false
+use_remoteexec = false
+clang_use_chrome_plugins = false
+treat_warnings_as_errors = false
+symbol_level = 0
+rtc_include_tests = false
+rtc_build_examples = false
+rtc_build_tools = false
+rtc_enable_protobuf = false
+rtc_include_pulse_audio = false
+rtc_include_internal_audio_device = false
+rtc_use_x11 = false
+rtc_use_pipewire = false
+use_glib = false
+rtc_use_h264 = false
+enable_libaom = false
+rtc_include_dav1d_in_internal_decoder_factory = false

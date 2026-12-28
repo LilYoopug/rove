@@ -1,0 +1,10 @@
+[package]
+name = "rove-libwebrtc-sys"
+version = "0.1.0"
+edition = "2021"
+description = "Rove's listen-only voice shim over Google's libwebrtc M154 (the milestone the real Roblox 0.751 client ships), built against OpenSSL 3.5."
+license-file = "../LICENSE"
+links = "rove_lwrtc"
+
+[dependencies]
+libc = "=0.2.191"

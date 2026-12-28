@@ -543,6 +543,7 @@ pub(crate) fn step(
     observe(lua, "ordinary_tasks", stage);
     // The client's voice CoreScripts start once LocalPlayer exists (`voice_chat`).
     super::voice_chat::step(lua, ctx)?;
+    super::voice_listen::step(lua, ctx)?;
     let stage = Instant::now();
     let heartbeat_step = scheduler::step_phase(lua, scheduler, tail.saturating_sub(spent), || dispatch(&["Heartbeat"]))?;
     spent += heartbeat_step.execution_time;

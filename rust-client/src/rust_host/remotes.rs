@@ -2031,6 +2031,9 @@ pub fn process_delta_events(
                 }
                 signals::fire(lua, ctx, id, name, values)?;
             }
+        } else if class == "VoiceChatService" && super::voice_listen::enabled() {
+            // The listen-only voice prototype's control plane (off by default).
+            super::voice_listen::receive(lua, ctx, name, args);
         } else if matches!(class.as_str(), "Seat" | "VehicleSeat")
             && matches!(name, "RemoteCreateSeatWeld" | "RemoteDestroySeatWeld")
         {

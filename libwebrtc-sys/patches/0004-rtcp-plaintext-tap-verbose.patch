@@ -1,0 +1,26 @@
+diff --git a/pc/srtp_session.cc b/pc/srtp_session.cc
+index be702c7..038b150 100644
+--- a/pc/srtp_session.cc
++++ b/pc/srtp_session.cc
+@@ -26,6 +26,7 @@
+ #include "rtc_base/copy_on_write_buffer.h"
+ #include "rtc_base/ip_address.h"
+ #include "rtc_base/logging.h"
++#include "rtc_base/string_encode.h"
+ #include "rtc_base/synchronization/mutex.h"
+ #include "rtc_base/text2pcap.h"
+ #include "rtc_base/thread_annotations.h"
+@@ -255,6 +256,13 @@ bool SrtpSession::ProtectRtp(CopyOnWriteBuffer& buffer, int64_t* index) {
+ 
+ bool SrtpSession::ProtectRtcp(CopyOnWriteBuffer& buffer) {
+   RTC_DCHECK_RUN_ON(&thread_checker_);
++  // Rove: plaintext RTCP tap for wire comparison, verbose logging only.
++  if (RTC_LOG_CHECK_LEVEL(LS_VERBOSE)) {
++    RTC_LOG(LS_VERBOSE) << "ROVE-RTCP-OUT "
++                        << hex_encode(absl::string_view(
++                               reinterpret_cast<const char*>(buffer.cdata()),
++                               buffer.size()));
++  }
+   if (!session_) {
+     RTC_LOG(LS_WARNING) << "Failed to protect SRTCP packet: no SRTP Session";
+     return false;
