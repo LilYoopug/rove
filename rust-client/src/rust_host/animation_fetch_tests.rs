@@ -2049,3 +2049,125 @@ fn evaluator_samples_compact_pose_and_manual_step_is_scoped() {
     assert_eq!(lua.globals().get::<f64>("evaluated").unwrap(),0.5);
     assert_eq!(ensure_store(&lua).clock,0.);
 }
+
+/// A CurveAnimation big enough that its compiled keys are kept only packed
+/// (`Clip::detach_keys`): playback, evaluators, editable copies and
+/// KeyframeSequences read exactly what they read with the keys attached.
+#[test]
+fn detached_curve_clip_keys_change_nothing_scripts_read() {
+    use base64::Engine;
+    let encode = base64::engine::general_purpose::STANDARD;
+    let ticks = |n: usize| (0..n).map(|i| (i * 7200 / n) as u32 + (i as u32 % 3)).collect::<Vec<_>>();
+    let float_curve = |seed: f32, n: usize| {
+        let mut bytes = vec![2, 0, 0, 0];
+        bytes.extend((n as u32).to_le_bytes());
+        for i in 0..n {
+            bytes.extend([(i % 3) as u8, (i % 4) as u8]);
+            for v in [(seed * i as f32).sin() * 0.7, seed * 0.25 - i as f32 * 0.01, (i as f32 * 0.37).cos()] {
+                bytes.extend(v.to_le_bytes());
+            }
+        }
+        bytes.extend(1u32.to_le_bytes());
+        bytes.extend((n as u32).to_le_bytes());
+        for t in ticks(n) { bytes.extend(t.to_le_bytes()); }
+        encode.encode(bytes)
+    };
+    let rotation_curve = |n: usize| {
+        let mut bytes = vec![1, 0, 0, 0];
+        bytes.extend((n as u32).to_le_bytes());
+        for i in 0..n {
+            bytes.push(12 + (i % 3) as u8);
+            let a = i as f32 * 0.4;
+            for v in [a.sin() * 0.3, (a * 0.5).cos(), 0.1, a.cos(), 0.5, -0.25] {
+                bytes.extend(v.to_le_bytes());
+            }
+        }
+        bytes.extend(1u32.to_le_bytes());
+        bytes.extend((n as u32).to_le_bytes());
+        for t in ticks(n) { bytes.extend(t.to_le_bytes()); }
+        encode.encode(bytes)
+    };
+    let axes = |seed: f32| ["X", "Y", "Z"].iter().enumerate().map(|(i, axis)| format!(
+        r#"<Item class="FloatCurve" referent="{axis}{seed}"><Properties><string name="Name">{axis}</string>
+        <BinaryString name="ValuesAndTimes">{}</BinaryString></Properties></Item>"#,
+        float_curve(seed + i as f32, 9 + i * 4))).collect::<String>();
+    let xml = format!(r#"<roblox version="4"><Item class="CurveAnimation" referent="a">
+        <Properties><string name="Name">Big</string></Properties>
+        <Item class="Folder" referent="hrp"><Properties><string name="Name">HumanoidRootPart</string></Properties>
+        <Item class="Folder" referent="lt"><Properties><string name="Name">LowerTorso</string></Properties>
+        <Item class="Vector3Curve" referent="p1"><Properties><string name="Name">Position</string></Properties>{}</Item>
+        <Item class="EulerRotationCurve" referent="r1"><Properties><string name="Name">Rotation</string>
+        <token name="RotationOrder">2</token></Properties>{}</Item>
+        <Item class="Folder" referent="ut"><Properties><string name="Name">UpperTorso</string></Properties>
+        <Item class="RotationCurve" referent="r2"><Properties><string name="Name">Rotation</string>
+        <BinaryString name="ValuesAndTimes">{}</BinaryString></Properties></Item>
+        <Item class="Vector3Curve" referent="p2"><Properties><string name="Name">Position</string></Properties>{}</Item>
+        <Item class="Folder" referent="head"><Properties><string name="Name">Head</string></Properties>
+        <Item class="Folder" referent="face"><Properties><string name="Name">FaceControls</string></Properties>
+        <Item class="FloatCurve" referent="jaw"><Properties><string name="Name">JawDrop</string>
+        <BinaryString name="ValuesAndTimes">{}</BinaryString></Properties></Item></Item></Item>
+        </Item></Item></Item></Item></roblox>"#,
+        axes(1.), axes(2.5), rotation_curve(23), axes(4.), float_curve(0.3, 11));
+    let (clip, _) = animation_codec::decode_packed(xml.as_bytes()).unwrap();
+    let readout = |detach: bool| {
+        super::animation_clip::DETACH.with(|d| d.set(detach));
+        let (lua, ctx, scheduler) = setup();
+        start(&lua, &scheduler, r#"
+            local function hx(v) return (string.gsub(string.pack("<d", v), ".", function(c) return string.format("%02x", string.byte(c)) end)) end
+            local function cf(c) local t = {c:GetComponents()}; for i, v in t do t[i] = hx(v) end; return table.concat(t, ":") end
+            local out = {}
+            local provider = game:GetService("AnimationClipProvider")
+            local stats = game:GetService("Stats")
+            local function tag(at) table.insert(out, at .. " " .. hx(stats:GetMemoryUsageMbForTag(Enum.DeveloperMemoryTag.Animation))) end
+            local ev = provider:GetClipEvaluatorAsync("asset")
+            tag("loaded")
+            for step = 0, 70 do
+                local s = ev:Sample(step / 17 - 0.1)
+                local keys = {}
+                for k in s do table.insert(keys, k) end
+                table.sort(keys)
+                for _, k in keys do
+                    local v = s[k]
+                    table.insert(out, k .. "=" .. (typeof(v) == "CFrame" and cf(v) or typeof(v) == "number" and hx(v) or typeof(v)))
+                end
+            end
+            tag("sampled")
+            local seq = game:GetService("KeyframeSequenceProvider"):GetKeyframeSequenceAsync("asset")
+            tag("built")
+            for _, kf in seq:GetKeyframes() do
+                table.insert(out, "kf " .. hx(kf.Time) .. " " .. kf.Name)
+                for _, p in kf:GetDescendants() do
+                    if p:IsA("Pose") then
+                        table.insert(out, p:GetFullName() .. cf(p.CFrame) .. hx(p.Weight) .. p.EasingStyle.Name .. p.EasingDirection.Name)
+                    elseif p:IsA("NumberPose") then
+                        table.insert(out, p:GetFullName() .. hx(p.Value))
+                    end
+                end
+            end
+            local copy = provider:GetAnimationClipAsync("asset")
+            for _, n in copy:GetDescendants() do
+                table.insert(out, n:GetFullName() .. n.ClassName)
+                if n:IsA("FloatCurve") or n:IsA("RotationCurve") then
+                    for _, k in n:GetKeys() do
+                        local v = typeof(k.Value) == "CFrame" and cf(k.Value) or hx(k.Value)
+                        table.insert(out, hx(k.Time) .. v .. k.Interpolation.Name .. tostring(k.LeftTangent and hx(k.LeftTangent)) .. tostring(k.RightTangent and hx(k.RightTangent)))
+                    end
+                end
+            end
+            -- Editing the copy changes neither the clip nor its other readers.
+            copy.HumanoidRootPart.LowerTorso.Position:X():SetKeys({})
+            table.insert(out, cf(ev:Sample(1.3).LowerTorso))
+            tag("edited")
+            result = table.concat(out, "\n")
+        "#);
+        complete(&lua, clip.clone());
+        finish(&lua, &ctx, &scheduler);
+        let (_, _, detached) = ensure_store(&lua).animation_clips["asset"].curve_diagnostics();
+        assert_eq!(detached, detach);
+        lua.globals().get::<String>("result").unwrap()
+    };
+    let attached = readout(false);
+    let detached = readout(true);
+    assert!(attached.lines().count() > 1000, "{}", attached.lines().count());
+    assert!(attached == detached, "detaching changed what scripts read");
+}

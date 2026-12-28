@@ -288,6 +288,240 @@ fn rotation_data(bytes: &[u8]) -> Option<Data> {
     Some(data)
 }
 
+const TICKS_PER_SECOND: f64 = 2400.0;
+
+/// A FloatCurve key as an asset stores it (float32 value and tangents, 2400 Hz
+/// ticks): 20 bytes, not the 56 of `FloatCurveKey`. `key` widens it back.
+/// Imported animation curves are only sampled until a script asks for an
+/// editable copy, so they keep this form; `pack_float` keeps it only when
+/// every key widens back to exactly the key it replaces.
+#[derive(Clone, Copy)]
+struct PackedFloat {
+    ticks: i32,
+    value: f32,
+    left: f32,
+    right: f32,
+    mode: u8,
+    has_left: bool,
+}
+impl PackedFloat {
+    fn time(&self) -> f64 {
+        self.ticks as f64 / TICKS_PER_SECOND
+    }
+    fn key(&self) -> FloatCurveKey {
+        FloatCurveKey {
+            time: self.time(),
+            value: f64::from(self.value),
+            interpolation: i32::from(self.mode),
+            left: self.has_left.then(|| f64::from(self.left)),
+            right: (self.mode == 2).then(|| f64::from(self.right)),
+        }
+    }
+}
+/// The float32 that widens to exactly `value` (bit for bit), if any.
+fn exact_f32(value: f64) -> Option<f32> {
+    let single = value as f32;
+    (f64::from(single).to_bits() == value.to_bits()).then_some(single)
+}
+fn ticks(time: f64) -> Option<i32> {
+    let scaled = (time * TICKS_PER_SECOND).round();
+    let ticks = (scaled >= i32::MIN as f64 && scaled <= i32::MAX as f64).then(|| scaled as i32)?;
+    ((ticks as f64 / TICKS_PER_SECOND).to_bits() == time.to_bits()).then_some(ticks)
+}
+fn same_option(a: Option<f64>, b: Option<f64>) -> bool {
+    a.map(f64::to_bits) == b.map(f64::to_bits)
+}
+fn pack_float(keys: &[FloatCurveKey]) -> Option<Box<[PackedFloat]>> {
+    keys.iter()
+        .map(|k| {
+            let packed = PackedFloat {
+                ticks: ticks(k.time)?,
+                value: exact_f32(k.value)?,
+                left: k.left.map_or(Some(0.), exact_f32)?,
+                right: k.right.map_or(Some(0.), exact_f32)?,
+                mode: u8::try_from(k.interpolation).ok().filter(|m| *m <= 2)?,
+                has_left: k.left.is_some(),
+            };
+            let back = packed.key();
+            (back.time.to_bits() == k.time.to_bits()
+                && back.value.to_bits() == k.value.to_bits()
+                && back.interpolation == k.interpolation
+                && same_option(back.left, k.left)
+                && same_option(back.right, k.right))
+            .then_some(packed)
+        })
+        .collect()
+}
+
+/// A RotationCurve key as an asset stores it (float32 quaternion and
+/// tangents): 32 bytes, not the 120 of `RotationKey`. `key` normalizes the
+/// quaternion and builds the matrix exactly as loading did.
+#[derive(Clone, Copy)]
+struct PackedRotation {
+    ticks: i32,
+    quaternion: [f32; 4],
+    left: f32,
+    right: f32,
+    mode: u8,
+    has_left: bool,
+}
+impl PackedRotation {
+    fn time(&self) -> f64 {
+        self.ticks as f64 / TICKS_PER_SECOND
+    }
+    fn key(&self) -> RotationKey {
+        RotationKey {
+            time: self.time(),
+            rotation: cframe::quat_matrix(stored_quaternion(self.quaternion)),
+            interpolation: i32::from(self.mode),
+            left: self.has_left.then(|| f64::from(self.left)),
+            right: (self.mode == 2).then(|| f64::from(self.right)),
+        }
+    }
+}
+/// `animation_codec::decode_rotation_keys`'s normalization of a stored key.
+fn stored_quaternion(q: [f32; 4]) -> [f64; 4] {
+    let q = q.map(f64::from);
+    let norm = q.iter().map(|v| v * v).sum::<f64>().sqrt();
+    let mut quaternion = q.map(|v| v / norm);
+    let [x, y, z, w] = quaternion.map(f64::abs);
+    let pivot = if w > 0.5 { 3 } else if x >= y && x >= z { 0 } else if y >= z { 1 } else { 2 };
+    if quaternion[pivot] < 0. {
+        quaternion = quaternion.map(|v| -v);
+    }
+    quaternion
+}
+/// `bytes` is the RotationCurve value `keys` was decoded from (by
+/// `rotation_data`), whose keys are in stored order.
+fn pack_rotation(bytes: &[u8], keys: &[RotationKey]) -> Option<Box<[PackedRotation]>> {
+    let f32_at = |at: usize| Some(f32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?));
+    keys.iter()
+        .enumerate()
+        .map(|(i, k)| {
+            let at = 8 + 25 * i;
+            let packed = PackedRotation {
+                ticks: ticks(k.time)?,
+                quaternion: [f32_at(at + 1)?, f32_at(at + 5)?, f32_at(at + 9)?, f32_at(at + 13)?],
+                left: k.left.map_or(Some(0.), exact_f32)?,
+                right: k.right.map_or(Some(0.), exact_f32)?,
+                mode: u8::try_from(k.interpolation).ok().filter(|m| *m <= 2)?,
+                has_left: k.left.is_some(),
+            };
+            let back = packed.key();
+            (back.time.to_bits() == k.time.to_bits()
+                && back.rotation.iter().zip(k.rotation).all(|(a, b)| a.to_bits() == b.to_bits())
+                && back.interpolation == k.interpolation
+                && same_option(back.left, k.left)
+                && same_option(back.right, k.right))
+            .then_some(packed)
+        })
+        .collect()
+}
+
+impl Serialize for Stored {
+    /// As the decoded keys: references hash previews in this form.
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Data(data) => data.as_ref().serialize(serializer),
+            packed => packed.data().as_ref().serialize(serializer),
+        }
+    }
+}
+/// Keys of an imported curve: decoded, or packed as the asset stores them.
+#[derive(Clone)]
+enum Stored {
+    Data(Arc<Data>),
+    Float(Arc<[PackedFloat]>),
+    Rotation(Arc<[PackedRotation]>),
+}
+impl Stored {
+    fn float(data: Data) -> Self {
+        match &data {
+            Data::Float(keys) => match pack_float(keys) {
+                Some(packed) => Self::Float(packed.into()),
+                None => Self::Data(Arc::new(data)),
+            },
+            _ => Self::Data(Arc::new(data)),
+        }
+    }
+    fn rotation(bytes: Option<&[u8]>, data: Data) -> Self {
+        match (&data, bytes) {
+            (Data::Rotation(keys), Some(bytes)) => match pack_rotation(bytes, keys) {
+                Some(packed) => Self::Rotation(packed.into()),
+                None => Self::Data(Arc::new(data)),
+            },
+            _ => Self::Data(Arc::new(data)),
+        }
+    }
+    /// The keys as `Data`, as loading made them.
+    fn data(&self) -> Arc<Data> {
+        match self {
+            Self::Data(data) => data.clone(),
+            Self::Float(keys) => Arc::new(Data::Float(keys.iter().map(PackedFloat::key).collect())),
+            Self::Rotation(keys) => {
+                Arc::new(Data::Rotation(keys.iter().map(PackedRotation::key).collect()))
+            }
+        }
+    }
+    fn as_data(&self) -> Option<&Data> {
+        match self {
+            Self::Data(data) => Some(data),
+            _ => None,
+        }
+    }
+    fn time(&self, index: usize) -> f64 {
+        match self {
+            Self::Data(data) => data.time(index),
+            Self::Float(keys) => keys[index].time(),
+            Self::Rotation(keys) => keys[index].time(),
+        }
+    }
+    fn len(&self) -> mlua::Result<usize> {
+        match self {
+            Self::Data(data) => data.len(),
+            Self::Float(keys) => Ok(keys.len()),
+            Self::Rotation(keys) => Ok(keys.len()),
+        }
+    }
+    /// `Data::bytes` of the decoded keys: what clip budgets count.
+    fn bytes(&self) -> usize {
+        match self {
+            Self::Data(data) => data.bytes(),
+            Self::Float(keys) => keys.len() * std::mem::size_of::<FloatCurveKey>() + 128,
+            Self::Rotation(keys) => keys.len() * std::mem::size_of::<RotationKey>() + 128,
+        }
+    }
+    /// Bytes actually held.
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Data(data) => data.bytes(),
+            Self::Float(keys) => std::mem::size_of_val(&**keys) + 16,
+            Self::Rotation(keys) => std::mem::size_of_val(&**keys) + 16,
+        }
+    }
+    fn sample_float(&self, time: f64) -> Option<f64> {
+        match self {
+            Self::Data(data) => match data.as_ref() {
+                Data::Float(keys) => sample_float(keys, time),
+                _ => None,
+            },
+            Self::Float(keys) => sample_packed_float(keys, time),
+            Self::Rotation(_) => None,
+        }
+    }
+    /// `None` when these are not rotation keys.
+    fn sample_rotation(&self, time: f64) -> Option<mlua::Result<[f64; 9]>> {
+        match self {
+            Self::Data(data) => match data.as_ref() {
+                Data::Rotation(keys) => Some(sample_rotation(keys, time)),
+                _ => None,
+            },
+            Self::Rotation(keys) => Some(sample_packed_rotation(keys, time)),
+            Self::Float(_) => None,
+        }
+    }
+}
+
 fn received_keys(ctx: &WorldRef, id: &str, class: &str) -> Option<Data> {
     let raw = world::get_property(ctx, id, "ValuesAndTimes").ok()?;
     if class == "ValueCurve" {
@@ -898,7 +1132,18 @@ fn hermite(a: f64, b: f64, left: f64, right: f64, dt: f64, t: f64) -> f64 {
 fn sample_float(keys: &[FloatCurveKey], time: f64) -> Option<f64> {
     let end = keys.partition_point(|k| k.time <= time);
     let a = keys.get(end.saturating_sub(1))?;
-    let Some(b) = keys.get(end).filter(|_| end > 0) else {
+    interpolate_float(a, keys.get(end).filter(|_| end > 0), time)
+}
+/// `sample_float` on keys as `PackedFloat` holds them: the same keys, widened
+/// back exactly, through the same arithmetic.
+fn sample_packed_float(keys: &[PackedFloat], time: f64) -> Option<f64> {
+    let end = keys.partition_point(|k| k.time() <= time);
+    let a = keys.get(end.saturating_sub(1))?.key();
+    let b = keys.get(end).filter(|_| end > 0).map(PackedFloat::key);
+    interpolate_float(&a, b.as_ref(), time)
+}
+fn interpolate_float(a: &FloatCurveKey, b: Option<&FloatCurveKey>, time: f64) -> Option<f64> {
+    let Some(b) = b else {
         return Some(a.value);
     };
     let dt = b.time - a.time;
@@ -938,8 +1183,18 @@ fn sample(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result
 
 fn sample_rotation(keys: &[RotationKey], time: f64) -> mlua::Result<[f64; 9]> {
     let end = keys.partition_point(|k| k.time <= time);
-    let rotation = if let Some(a) = keys.get(end.saturating_sub(1)) {
-        if let Some(b) = keys.get(end).filter(|_| end > 0) {
+    interpolate_rotation(keys.get(end.saturating_sub(1)), keys.get(end).filter(|_| end > 0), time)
+}
+/// `sample_rotation` on keys as `PackedRotation` holds them.
+fn sample_packed_rotation(keys: &[PackedRotation], time: f64) -> mlua::Result<[f64; 9]> {
+    let end = keys.partition_point(|k| k.time() <= time);
+    let a = keys.get(end.saturating_sub(1)).map(PackedRotation::key);
+    let b = keys.get(end).filter(|_| end > 0).map(PackedRotation::key);
+    interpolate_rotation(a.as_ref(), b.as_ref(), time)
+}
+fn interpolate_rotation(a: Option<&RotationKey>, b: Option<&RotationKey>, time: f64) -> mlua::Result<[f64; 9]> {
+    let rotation = if let Some(a) = a {
+        if let Some(b) = b {
             let dt = b.time - a.time;
             let t = (time - a.time) / dt;
             let alpha = match a.interpolation {
@@ -1097,4 +1352,117 @@ pub(crate) fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     world::register_method(ctx, "EulerRotationCurve", "GetAnglesAtTime", angles);
     world::register_method(ctx, "EulerRotationCurve", "GetRotationAtTime", rotation);
     Ok(())
+}
+
+#[cfg(test)]
+mod packed_tests {
+    use super::*;
+
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self) -> u32 {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (self.0 >> 33) as u32
+        }
+        fn float(&mut self) -> f32 {
+            match self.next() % 8 {
+                // Subnormals, signed zeros and large values as well as ordinary ones.
+                0 => f32::from_bits(self.next() & 0x807f_ffff),
+                1 => -0.,
+                2 => (self.next() as f32) * 1e3,
+                _ => (self.next() as f32 / u32::MAX as f32 - 0.5) * 8.,
+            }
+        }
+    }
+
+    fn float_bytes(rng: &mut Lcg, n: usize) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend(2u32.to_le_bytes());
+        bytes.extend((n as u32).to_le_bytes());
+        for _ in 0..n {
+            bytes.push((rng.next() % 3) as u8);
+            bytes.push((rng.next() % 4) as u8);
+            for _ in 0..3 {
+                bytes.extend(rng.float().to_le_bytes());
+            }
+        }
+        bytes.extend(1u32.to_le_bytes());
+        bytes.extend((n as u32).to_le_bytes());
+        let mut tick = -((rng.next() % 4800) as i32);
+        for _ in 0..n {
+            tick += 1 + (rng.next() % 900) as i32;
+            bytes.extend(tick.to_le_bytes());
+        }
+        bytes
+    }
+
+    fn rotation_bytes(rng: &mut Lcg, n: usize) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend(1u32.to_le_bytes());
+        bytes.extend((n as u32).to_le_bytes());
+        for i in 0..n {
+            bytes.push(12 + (rng.next() % 3) as u8);
+            // Some keys at exact half turns and with negative scalars.
+            let q: [f32; 4] = if i % 5 == 0 { [0., 1., 0., 0.] } else { std::array::from_fn(|_| rng.float() + 0.01) };
+            for v in q {
+                bytes.extend(v.to_le_bytes());
+            }
+            for _ in 0..2 {
+                bytes.extend(rng.float().to_le_bytes());
+            }
+        }
+        bytes.extend(1u32.to_le_bytes());
+        bytes.extend((n as u32).to_le_bytes());
+        let mut tick = 0i32;
+        for _ in 0..n {
+            tick += 1 + (rng.next() % 900) as i32;
+            bytes.extend(tick.to_le_bytes());
+        }
+        bytes
+    }
+
+    fn times(keys: usize) -> Vec<f64> {
+        (0..keys * 40).map(|i| i as f64 / 97. - 2.5).collect()
+    }
+
+    /// Imported curves keep their keys as the asset stores them; widened back,
+    /// they are exactly the decoded keys, so every sample is bit-identical.
+    #[test]
+    fn packed_float_curves_widen_back_to_the_decoded_keys() {
+        let mut rng = Lcg(7);
+        for n in [0, 1, 2, 3, 17, 200] {
+            let Some(Data::Float(keys)) = float_data(&float_bytes(&mut rng, n)) else { panic!("decodes") };
+            let stored = Stored::float(Data::Float(keys.clone()));
+            let Stored::Float(packed) = &stored else { panic!("packs") };
+            assert_eq!(packed.iter().map(PackedFloat::key).collect::<Vec<_>>(), keys);
+            assert_eq!(*stored.data(), Data::Float(keys.clone()));
+            assert_eq!(stored.bytes(), Data::Float(keys.clone()).bytes());
+            assert_eq!(serde_json::to_value(&stored).unwrap(), serde_json::to_value(Data::Float(keys.clone())).unwrap());
+            for t in times(n.max(1)) {
+                let (a, b) = (sample_float(&keys, t), stored.sample_float(t));
+                assert_eq!(a.map(f64::to_bits), b.map(f64::to_bits), "{t}");
+            }
+        }
+        // Keys no float32 holds stay decoded.
+        let wide = vec![FloatCurveKey { time: 0.1, value: 0.1, interpolation: 1, left: None, right: None }];
+        assert!(matches!(Stored::float(Data::Float(wide)), Stored::Data(_)));
+    }
+
+    #[test]
+    fn packed_rotation_curves_widen_back_to_the_decoded_keys() {
+        let mut rng = Lcg(11);
+        for n in [1, 2, 5, 64] {
+            let bytes = rotation_bytes(&mut rng, n);
+            let Some(Data::Rotation(keys)) = rotation_data(&bytes) else { panic!("decodes") };
+            let stored = Stored::rotation(Some(&bytes), Data::Rotation(keys.clone()));
+            let Stored::Rotation(packed) = &stored else { panic!("packs") };
+            assert_eq!(packed.iter().map(PackedRotation::key).collect::<Vec<_>>(), keys);
+            assert_eq!(serde_json::to_value(&stored).unwrap(), serde_json::to_value(Data::Rotation(keys.clone())).unwrap());
+            for t in times(n) {
+                let a = sample_rotation(&keys, t).unwrap();
+                let b = stored.sample_rotation(t).unwrap().unwrap();
+                assert_eq!(a.map(f64::to_bits), b.map(f64::to_bits), "{t}");
+            }
+        }
+    }
 }

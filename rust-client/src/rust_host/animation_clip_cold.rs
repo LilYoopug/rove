@@ -18,13 +18,23 @@ const MIN_BYTES: usize = 4096;
 /// `None` when the clip is small, compression gains nothing, or the encoding
 /// would not give back exactly these channels.
 pub(super) fn pack(data: &PoseData, times: &Rc<[f64]>) -> Option<(usize, Box<[u8]>)> {
+    pack_with(data, times, false)
+}
+
+/// As `pack`, but full-width keys are written as byte planes too (sampled
+/// curve clips hold only those, and they compress poorly key by key).
+pub(super) fn pack_planar(data: &PoseData, times: &Rc<[f64]>) -> Option<(usize, Box<[u8]>)> {
+    pack_with(data, times, true)
+}
+
+fn pack_with(data: &PoseData, times: &Rc<[f64]>, planar: bool) -> Option<(usize, Box<[u8]>)> {
     let mut raw = Vec::new();
-    encode(data, &mut raw);
+    encode_with(data, &mut raw, planar);
     if raw.len() < MIN_BYTES {
         return None;
     }
     let mut check = Vec::with_capacity(raw.len());
-    encode(&decode_raw(&raw, times)?, &mut check);
+    encode_with(&decode_raw(&raw, times)?, &mut check, planar);
     if check != raw {
         return None;
     }
@@ -56,6 +66,10 @@ fn decode_raw(raw: &[u8], times: &Rc<[f64]>) -> Option<PoseData> {
 }
 
 fn encode(data: &PoseData, out: &mut Vec<u8>) {
+    encode_with(data, out, false)
+}
+
+fn encode_with(data: &PoseData, out: &mut Vec<u8>, planar: bool) {
     put_u32(out, data.channels.len() as u32);
     for channel in &data.channels {
         put_path(out, &channel.path);
@@ -88,6 +102,16 @@ fn encode(data: &PoseData, out: &mut Vec<u8>) {
                     put_u32(out, e.len() as u32);
                     out.extend_from_slice(e);
                 }
+            }
+            Keys::Wide(keys) if planar => {
+                out.push(2);
+                put_u32(out, keys.len() as u32);
+                for field in 0..15 {
+                    put_planes(out, keys.iter().map(move |k| wide_fields(k)[field].to_bits().to_le_bytes()));
+                }
+                put_planes(out, keys.iter().map(|k| k.frame_index.to_le_bytes()));
+                out.extend(keys.iter().map(|k| k.style));
+                out.extend(keys.iter().map(|k| k.direction));
             }
             Keys::Wide(keys) => {
                 out.push(1);
@@ -124,6 +148,13 @@ fn encode(data: &PoseData, out: &mut Vec<u8>) {
             out.extend_from_slice(e);
         }
     }
+}
+
+/// A full-width key's floats in `encode` order.
+fn wide_fields(k: &Key) -> [f64; 15] {
+    let p = k.frame.position;
+    let r = k.frame.rotation;
+    [k.time, p[0], p[1], p[2], r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], k.weight, k.mask_weight]
 }
 
 fn put_frames(out: &mut Vec<u8>, frames: &Frames) {
@@ -296,6 +327,31 @@ impl Reader<'_> {
                         })
                     })
                     .collect::<Option<Box<[Key]>>>()?;
+                Some(Keys::Wide(keys))
+            }
+            2 => {
+                let n = self.len()?;
+                let fields = (0..15).map(|_| self.f64s(n)).collect::<Option<Vec<_>>>()?;
+                let frames = self.planes::<4>(n)?;
+                let styles = self.take(n)?.to_vec();
+                let directions = self.take(n)?;
+                let keys = (0..n)
+                    .map(|i| {
+                        let v: [f64; 15] = std::array::from_fn(|f| fields[f][i]);
+                        Key {
+                            time: v[0],
+                            frame: KeyFrame {
+                                position: [v[1], v[2], v[3]],
+                                rotation: std::array::from_fn(|j| v[4 + j]),
+                            },
+                            weight: v[13],
+                            mask_weight: v[14],
+                            frame_index: u32::from_le_bytes(frames[i]),
+                            style: styles[i],
+                            direction: directions[i],
+                        }
+                    })
+                    .collect();
                 Some(Keys::Wide(keys))
             }
             _ => None,

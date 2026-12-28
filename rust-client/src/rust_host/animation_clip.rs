@@ -40,16 +40,72 @@ pub(super) struct Clip {
     /// Playback clock time this clip was last seen in use (`Clip::sweep`).
     last_used: Cell<f64>,
     storage: Cell<Option<usize>>,
+    /// Set by `detach_keys`: the full channels, packed, of a clip that
+    /// samples through `curves`.
+    detached: Option<Box<Detached>>,
+}
+/// The full channels of a clip sampled through its curves (`Clip::curves`).
+/// Playback reads only their paths there, so `poses` holds just those
+/// (`Poses::Lean`); a KeyframeSequence built from the clip unpacks this.
+struct Detached {
+    /// `cold::pack_planar` of the full channels.
+    len: usize,
+    bytes: Box<[u8]>,
+    /// The full channels' storage while hot.
+    hot_bytes: usize,
+    /// Whether the clip counts as packed: as if `sweep` had packed the full
+    /// channels and `poses` not yet unpacked them, so storage reports stay
+    /// what they were with the keys attached.
+    cold: Cell<bool>,
+    /// The size `cold::pack` gives the full channels (`None`: it would not
+    /// pack them), found at the first sweep, as packing them was.
+    packed: Cell<Option<Option<usize>>>,
+    /// Once the clip has counted as packed, the storage of the channels as
+    /// unpacking gives them back (the attached clip's channels from then on),
+    /// found when first reported.
+    decoded: Cell<Option<usize>>,
+    /// Whether the clip has counted as packed at least once.
+    was_cold: Cell<bool>,
 }
 /// A clip's channels, ready to sample.
 pub(super) struct PoseData {
     pub channels: Vec<Channel>,
     pub numbers: Vec<NumberChannel>,
 }
+// `Cold` and `Lean` fit beside the niche in `Hot`: the Animation memory tag
+// counts `size_of::<Clip>()`, which must not grow with a variant.
+const _: () = assert!(std::mem::size_of::<Poses>() == std::mem::size_of::<PoseData>());
 enum Poses {
     Hot(PoseData),
     /// `PoseData` encoded by `cold::encode` (`len` bytes) and compressed.
     Cold { len: usize, bytes: Box<[u8]> },
+    /// The channels' paths without keys (see `Clip::detached`).
+    /// Boxed, so that `Poses` (and `Clip`, whose size the Animation memory
+    /// tag counts) stays the size it was before clips could detach keys.
+    Lean(Box<PoseData>),
+}
+impl PoseData {
+    /// The same channels without keys.
+    fn strip(self, times: &Rc<[f64]>) -> Self {
+        Self {
+            channels: self.channels.into_iter()
+                .map(|c| Channel { path: c.path, keys: Keys::Wide(Box::new([])) })
+                .collect(),
+            numbers: self.numbers.into_iter()
+                .map(|c| NumberChannel {
+                    path: c.path,
+                    binds_face_float: c.binds_face_float,
+                    keys: NumberKeys {
+                        times: times.clone(),
+                        frames: Frames::Run { start: 0, len: 0 },
+                        values: Box::new([]),
+                        weights: None,
+                        easing: None,
+                    },
+                })
+                .collect(),
+        }
+    }
 }
 /// A keyframe without its poses. Dense default animations have thousands of
 /// keyframes; as JSON objects each took ~700 bytes (a map node plus two empty
@@ -877,8 +933,22 @@ impl Clip {
             poses: RefCell::new(Poses::Hot(poses)),
             last_used: Cell::new(f64::NEG_INFINITY),
             storage: Cell::new(None),
+            detached: None,
         })
     }
+}
+
+#[cfg(not(test))]
+fn detach_enabled() -> bool {
+    true
+}
+#[cfg(test)]
+thread_local! {
+    pub(super) static DETACH: Cell<bool> = const { Cell::new(true) };
+}
+#[cfg(test)]
+fn detach_enabled() -> bool {
+    DETACH.with(Cell::get)
 }
 
 impl Clip {
@@ -903,7 +973,7 @@ impl Clip {
     /// Only preview builds need this transpose. Loaded clips have at most
     /// 20,000 frames and 4,096 channels. Keep dense clips allocation-free.
     pub fn sparse_preview(&self) -> Option<Vec<(u16,u16)>> {
-        let poses = self.poses();
+        let poses = self.full_poses();
         let frames = self.keyframes.len();
         let visits = frames * poses.channels.len();
         if visits < 4096 || frames > u16::MAX as usize { return None; }
@@ -952,7 +1022,7 @@ impl Clip {
     pub fn keyframe_json(&self, index: usize) -> Option<Json> {
         let frame = self.keyframes.get(index)?;
         Some(match frame.numbers {
-            Some(_) => frame.json(&self.poses().numbers),
+            Some(_) => frame.json(&self.full_poses().numbers),
             None => frame.json(&[]),
         })
     }
@@ -975,10 +1045,52 @@ impl Clip {
                 self.storage.set(None);
             }
         }
+        if let Some(detached) = &self.detached {
+            if detached.cold.replace(false) {
+                self.storage.set(None);
+            }
+        }
         Ref::map(self.poses.borrow(), |poses| match poses {
             Poses::Hot(data) => data,
+            Poses::Lean(data) => &**data,
             Poses::Cold { .. } => unreachable!("unpacked above"),
         })
+    }
+    /// The pose channels with their keys, for builders that read keys
+    /// (`poses` may hold only the paths of a clip sampled through `curves`).
+    pub fn full_poses(&self) -> Ref<'_, PoseData> {
+        if let Some(detached) = &self.detached {
+            if matches!(*self.poses.borrow(), Poses::Lean(_)) {
+                // Checked when it was packed, as for `Poses::Cold`.
+                let data = cold::decode(&detached.bytes, detached.len, &self.times)
+                    .expect("a packed animation clip unpacks");
+                *self.poses.borrow_mut() = Poses::Hot(data);
+                self.storage.set(None);
+            }
+        }
+        self.poses()
+    }
+    /// For a clip sampled through `curves` (an imported CurveAnimation):
+    /// sampling never reads the channels' keys, so keep them only packed, as
+    /// sweeping the clip would. Keeps them as they are when packing would not.
+    pub fn detach_keys(&mut self) {
+        if self.curves.is_some() && detach_enabled() {
+            self.detach();
+        }
+    }
+    fn detach(&mut self) {
+        if self.detached.is_some() {
+            return;
+        }
+        let Poses::Hot(data) = self.poses.get_mut() else { return };
+        let Some((len, bytes)) = cold::pack_planar(data, &self.times) else { return };
+        let hot_bytes = data.storage_bytes();
+        let Poses::Hot(data) = std::mem::replace(self.poses.get_mut(), Poses::Cold { len: 0, bytes: Box::new([]) })
+            else { unreachable!() };
+        *self.poses.get_mut() = Poses::Lean(Box::new(data.strip(&self.times)));
+        self.detached = Some(Box::new(Detached { len, bytes, hot_bytes, cold: Cell::new(false), packed: Cell::new(None),
+            decoded: Cell::new(None), was_cold: Cell::new(false) }));
+        self.storage.set(None);
     }
     /// Notes that the clip is in use at playback clock `now`.
     pub fn touch(&self, now: f64) {
@@ -999,6 +1111,38 @@ impl Clip {
         let Ok(mut poses) = self.poses.try_borrow_mut() else {
             return false;
         };
+        if let Some(detached) = &self.detached {
+            // What packing the full channels did before: count them packed
+            // until read again. A KeyframeSequence build unpacked them; keep
+            // only their paths again.
+            if detached.cold.get() {
+                return false;
+            }
+            let packed = detached.packed.get().unwrap_or_else(|| {
+                let full = match &*poses {
+                    Poses::Hot(data) => cold::pack(data, &self.times),
+                    _ => cold::decode(&detached.bytes, detached.len, &self.times)
+                        .and_then(|data| cold::pack(&data, &self.times)),
+                };
+                full.map(|(_, bytes)| bytes.len())
+            });
+            detached.packed.set(Some(packed));
+            if let Poses::Hot(_) = &*poses {
+                let Poses::Hot(data) = std::mem::replace(&mut *poses, Poses::Cold { len: 0, bytes: Box::new([]) })
+                    else { unreachable!() };
+                *poses = Poses::Lean(Box::new(data.strip(&self.times)));
+                self.storage.set(None);
+            }
+            if packed.is_none() {
+                // Not worth it or not exact: counted as it is, and not retried.
+                self.last_used.set(f64::INFINITY);
+                return false;
+            }
+            detached.cold.set(true);
+            detached.was_cold.set(true);
+            self.storage.set(None);
+            return true;
+        }
         let Poses::Hot(data) = &*poses else {
             return false;
         };
@@ -1022,13 +1166,26 @@ impl Clip {
         match &*self.poses.borrow() {
             Poses::Cold { len, bytes } => (true, *len, bytes.len(), self.keyframes.len(), timeline),
             Poses::Hot(data) => (false, cold::encoded_len(data), 0, self.keyframes.len(), timeline),
+            // Held: the paths and the packed keys.
+            Poses::Lean(data) => (false, cold::encoded_len(data),
+                self.detached.as_ref().map_or(0, |d| d.bytes.len()), self.keyframes.len(), timeline),
         }
+    }
+    /// For memory diagnostics: (curve bytes as budgets count them, curve
+    /// bytes held, keys detached).
+    pub fn curve_diagnostics(&self) -> (usize, usize, bool) {
+        let (bytes, heap) = self.curves.as_ref().map_or((0, 0), |c| (c.bytes, c.heap_bytes));
+        (bytes, heap, self.detached.is_some())
     }
     /// For memory diagnostics: (channels, wide channels, narrow keys, wide
     /// keys, number channels), when hot.
     pub fn channel_diagnostics(&self) -> Option<[usize; 5]> {
         let poses = self.poses.borrow();
-        let Poses::Hot(data) = &*poses else { return None };
+        let data: &PoseData = match &*poses {
+            Poses::Hot(data) => data,
+            Poses::Lean(data) => data,
+            Poses::Cold { .. } => return None,
+        };
         let mut out = [data.channels.len(), 0, 0, 0, data.numbers.len()];
         for channel in &data.channels {
             match &channel.keys {

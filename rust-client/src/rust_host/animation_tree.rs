@@ -208,7 +208,7 @@ impl Builder {
                 )?);
                 return Ok(false);
             };
-            let poses = clip.poses();
+            let poses = clip.full_poses();
             let layout = frame.field("preview_layout").filter(|_| clip.local_attributes)
                 .and_then(Json::as_str).map(str::as_bytes);
             let next = layout.and_then(|bytes| bytes.get(self.layout_row*2..self.layout_row*2+2));
