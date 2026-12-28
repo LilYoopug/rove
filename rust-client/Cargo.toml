@@ -56,8 +56,10 @@ harfrust = "=0.16.0"
 libc = "=0.2.191"
 tokio = { version = "=1.50.0", features = ["rt", "net", "time"] }
 unicode-normalization = "=0.1.26"
-# voice-listen (off by default): PROTOTYPE listen-only voice. webrtc-rs is not the real
-# client's libwebrtc, so its SDP/ICE/DTLS shape differs (see rust_host/voice_listen.rs).
+# voice-listen (off by default): PROTOTYPE listen-only voice on Google's libwebrtc M154
+# (the real client's milestone) through a C shim; needs ROVE_LIBWEBRTC_DIR + RBX_OPENSSL_DIR.
+rove-libwebrtc-sys = { path = "../libwebrtc-sys", optional = true }
+# voice-listen-webrtc-rs (fallback): the phase-2 webrtc-rs engine, reshaped toward libwebrtc.
 webrtc = { version = "=0.17.5", optional = true }
 # voice-listen: a libwebrtc-shaped DTLS certificate (CN=WebRTC, 30-day validity).
 rcgen = { version = "=0.13.2", optional = true }
@@ -72,7 +74,11 @@ allocator-mimalloc-native = ["allocator-mimalloc", "mimalloc/override", "mimallo
 # allocation goes through the system malloc that the profiler intercepts.
 system-allocator = []
 # Off by default. PROTOTYPE listen-only voice chat (ROVE_VOICE_LISTEN=1 at run time too).
-voice-listen = ["rust-host", "dep:webrtc", "dep:rcgen", "dep:time"]
+# Default media engine: libwebrtc M154 (libwebrtc-sys). The control plane is shared.
+voice-listen = ["voice-listen-core", "dep:rove-libwebrtc-sys"]
+# Fallback media engine: webrtc-rs (phase 2), kept until the libwebrtc one is proven.
+voice-listen-webrtc-rs = ["voice-listen-core", "dep:webrtc", "dep:rcgen", "dep:time"]
+voice-listen-core = ["rust-host"]
 
 [build-dependencies]
 serde_json = "=1.0.154"

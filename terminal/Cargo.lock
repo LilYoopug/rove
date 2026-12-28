@@ -1304,6 +1304,7 @@ dependencies = [
  "rbx_xml",
  "rcgen 0.13.2",
  "rove-client-core",
+ "rove-libwebrtc-sys",
  "rove-runtime-sys",
  "serde",
  "serde_json",
@@ -2854,6 +2855,13 @@ dependencies = [
  "windows-sys 0.61.2",
  "wtransport",
  "zstd",
+]
+
+[[package]]
+name = "rove-libwebrtc-sys"
+version = "0.1.0"
+dependencies = [
+ "libc",
 ]
 
 [[package]]

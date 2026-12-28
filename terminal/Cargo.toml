@@ -27,6 +27,8 @@ embedded-worker = ["dep:headless-luau", "dep:rove-client-core"]
 heap-profile = ["embedded-worker", "headless-luau/system-allocator"]
 # Off by default. PROTOTYPE listen-only voice (also needs ROVE_VOICE_LISTEN=1 at run time).
 voice-listen = ["embedded-worker", "headless-luau/voice-listen"]
+# The phase-2 webrtc-rs media engine instead of libwebrtc (fallback).
+voice-listen-webrtc-rs = ["embedded-worker", "headless-luau/voice-listen-webrtc-rs"]
 
 [[test]]
 name = "worker"

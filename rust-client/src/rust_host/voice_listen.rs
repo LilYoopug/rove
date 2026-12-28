@@ -16,18 +16,18 @@ use mlua::{Lua, Value};
 use serde_json::Value as Json;
 
 pub(crate) fn enabled() -> bool {
-    cfg!(feature = "voice-listen") && std::env::var("ROVE_VOICE_LISTEN").is_ok_and(|v| v == "1")
+    cfg!(feature = "voice-listen-core") && std::env::var("ROVE_VOICE_LISTEN").is_ok_and(|v| v == "1")
 }
 
-#[cfg(not(feature = "voice-listen"))]
+#[cfg(not(feature = "voice-listen-core"))]
 pub(crate) fn step(_: &Lua, _: &WorldRef) -> mlua::Result<()> {
     Ok(())
 }
 
-#[cfg(not(feature = "voice-listen"))]
+#[cfg(not(feature = "voice-listen-core"))]
 pub(crate) fn receive(_: &Lua, _: &WorldRef, _: &str, _: &[Json]) {}
 
-#[cfg(feature = "voice-listen")]
+#[cfg(feature = "voice-listen-core")]
 pub(crate) use imp::{receive, step};
 
 #[allow(dead_code)]
@@ -41,7 +41,7 @@ fn to_lua(lua: &Lua, args: &[Json]) -> mlua::Result<Vec<Value>> {
         .collect()
 }
 
-#[cfg(feature = "voice-listen")]
+#[cfg(feature = "voice-listen-core")]
 mod imp {
     use super::*;
     use crate::voice_rtc::{Command, Engine, Event};
@@ -228,7 +228,15 @@ mod imp {
         if !enq.is_empty() {
             let audible = streams.iter().filter(|s| s.scaled > sig::CULLING_MIN_AUDIBILITY).count();
             let culled: Vec<u32> = enq.iter().copied().filter(|s| streams.iter().any(|x| x.ssrc == *s && x.scaled <= sig::CULLING_MIN_AUDIBILITY)).collect();
-            note(st, "culling", json!({"enqueued": enq.len(), "culled": culled.len(), "streams": streams.len(), "audible": audible, "listeners": listeners.len()}));
+            // Why streams are inaudible: no character here (not streamed in / no Player),
+            // or a character without an AudioEmitter, or too far.
+            let users: Vec<i64> = st.ssrc_user.values().copied().collect();
+            let with_char = users.iter().filter(|u| user_chars.contains_key(u)).count();
+            let with_emitter = users
+                .iter()
+                .filter(|u| user_chars.get(u).is_some_and(|c| super::super::world::descendants(ctx, c).iter().any(|d| super::super::world::is_a(ctx, d, "AudioEmitter"))))
+                .count();
+            note(st, "culling", json!({"enqueued": enq.len(), "culled": culled.len(), "streams": streams.len(), "audible": audible, "listeners": listeners.len(), "with_character": with_char, "with_emitter": with_emitter}));
         }
     }
 
