@@ -641,7 +641,23 @@ impl<'a> Renderer<'a> {
                     first = false;
                     s.push_str(&self.val(x, seq).s);
                 }
-                for (k, x) in hash {
+                // A request table reads Url, Method, Headers, Body first (hash order otherwise;
+                // the same order in both passes).
+                let rank = |k: &Value| match k {
+                    Value::Str { s, .. } => match s.to_ascii_lowercase().as_str() {
+                        "url" => 0,
+                        "method" => 1,
+                        "headers" => 2,
+                        "body" => 3,
+                        _ => 4,
+                    },
+                    _ => 4,
+                };
+                let mut order: Vec<&(Value, Value)> = hash.iter().collect();
+                if order.iter().any(|(k, _)| rank(k) == 0) {
+                    order.sort_by_key(|(k, _)| rank(k));
+                }
+                for (k, x) in order {
                     if !first {
                         s.push_str(", ");
                     }

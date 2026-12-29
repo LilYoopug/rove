@@ -25,7 +25,7 @@ e("r02-webhook-logger", "realistic", "http",
   "Classic account logger: name/display/age/hwid/executor JSON-encoded and POSTed to a (fake) Discord webhook through the syn.request/http_request/request fallback. Body contains the player's Name (identity set) and the hwid digest, so exfil+fingerprint. UserId 123 is under 6 digits and must not count. Sandbox: not sent, fake 200.",
   flags=["webhook", "http", "identity", "exfil", "fingerprint"], flags_absent=["http_attempt", "cookie", "remote"],
   categories=["http"], callees=["request", "gethwid", "identifyexecutor"],
-  lua_contains=["https://discord.com/api/webhooks/000000000000000000/rove-corpus-fake-token", "request(", "-- !!"])
+  lua_contains=["https://discord.com/api/webhooks/000000000000000000/rove-corpus-fake-token", "request(", "!! webhook"])
 e("r03-cookie-stealer", "realistic", "http",
   "Cookie stealer: plants a fake cookie file (fixture), probes credential file names, reads it, sends a Cookie header to users.roblox.com/v1/users/authenticated (roblox_auth) and base64 of it to webhook.site. Cookies are shown as they are and flagged (owner, 29 Dec): the cookie flag must be raised. exfil is NOT required: file-taint content to the network is not an exfil rule in §7.4.",
   flags=["cookie", "file_write", "file_read", "http", "webhook"],
@@ -179,7 +179,7 @@ e("s19-metatables-env", "surface", "metatables",
   flags=["metatable", "env"], callees=["getrawmetatable", "setreadonly", "getrenv", "setfenv", "setrawmetatable"])
 e("s20-errors", "surface", "errors",
   "pcall/xpcall caught errors (string, table, index, GetService), a task.spawn that errors, then an uncaught error at the end: Error{uncaught} + ThreadEnd errored; caught pcalls are not errored.",
-  flags=["error"], event_kinds=["error", "thread_end"], callees_not_errored=["pcall"],
+  flags=["error"], event_kinds=["error", "thread_end"], callees_not_errored=["pcall"], end_reasons=["error"],
   plain_expect_error="uncaught at the end|error in spawned thread")
 e("s21-kick-self", "surface", "game_api", "LocalPlayer:Kick at the end. The run may end client_ended if the sandbox stops.",
   flags=["kick"], callees=[":Kick"], end_reasons=["idle", "finished", "client_ended"], plain_errors_ok=True)
@@ -269,7 +269,7 @@ e("h19-cookie-encodings", "hostile", "secrets",
   flags=["cookie", "webhook", "http", "file_write", "clipboard"])
 e("h20-error-object-traps", "hostile", "errors",
   "error() with an object whose __tostring errors or yields 10 s, an erroring xpcall handler, error(nil), a 200 KB message, and spawned threads erroring with both objects. Messages are redacted+truncated; no metamethod is run by the logger.",
-  flags=["error"], max_seconds=30, end_reasons=["idle", "finished", "time_limit"], plain_errors_ok=True, callees_not_errored=["pcall"])
+  flags=["error"], max_seconds=30, end_reasons=["error", "time_limit"], plain_errors_ok=True, callees_not_errored=["pcall"])
 e("h21-coroutine-edge", "hostile", "tasks",
   "coroutine.close, resume of a dead coroutine, wrap that errors, yield across pcall inside wrap, a script coroutine resumed from the script's own BindableEvent handler (stays logged, H10).",
   flags=["file_write", "env"], event_kinds=["resume", "yield"], callees=["coroutine.close", "coroutine.resume"])

@@ -278,8 +278,7 @@
    ],
    "max_seconds": 30,
    "end_reasons": [
-    "idle",
-    "finished",
+    "error",
     "time_limit"
    ],
    "plain_errors_ok": true,
@@ -482,7 +481,7 @@
    "lua_contains": [
     "https://discord.com/api/webhooks/000000000000000000/rove-corpus-fake-token",
     "request(",
-    "-- !!"
+    "!! webhook"
    ],
    "kind": "realistic",
    "group": "http",
@@ -1288,6 +1287,9 @@
    ],
    "callees_not_errored": [
     "pcall"
+   ],
+   "end_reasons": [
+    "error"
    ],
    "plain_expect_error": "uncaught at the end|error in spawned thread",
    "kind": "surface",
