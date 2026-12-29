@@ -2058,3 +2058,104 @@ fn a_game_scripts_global_reads_cost_no_c_call_depth_at_the_limit() {
     "#,
     );
 }
+
+/// Place 5971639715 (29 Dec): the server re-creates a client Script named
+/// `effect` a few times a second and removes each copy after it has run.
+/// Every finished, removed copy kept its Lifecycle entry (thread,
+/// environment, and through its `script` global the removed node), ~3.5 KB
+/// each. They now go once ended and gone: entries, registry values and the
+/// world stay flat, each copy still runs exactly once, and a removed script
+/// that is still running keeps running.
+#[test]
+fn finished_scripts_the_server_removes_do_not_accumulate() {
+    let (lua, world) = session(&json!({
+        "local_player":"player","initial_replication_complete":true,
+        "services":{"Workspace":"ws","Players":"players"},
+        "nodes":[
+            {"id":"root","class_name":"DataModel","name":"game","server_owned":true},
+            {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"root","server_owned":true},
+            {"id":"players","class_name":"Players","name":"Players","parent":"root","server_owned":true},
+            {"id":"player","class_name":"Player","name":"Local","parent":"players","server_owned":true},
+            {"id":"hand","class_name":"Part","name":"RightHand","parent":"ws","server_owned":true},
+            {"id":"looper","class_name":"Script","name":"looper","parent":"hand","server_owned":true,
+                "properties":{"RunContext":{"$enum":{"type":"RunContext","name":"Client","value":2}}}},
+            {"id":"done","class_name":"Script","name":"done","parent":"hand","server_owned":true,
+                "properties":{"RunContext":{"$enum":{"type":"RunContext","name":"Client","value":2}}}}
+        ],
+        "script_sources":{
+            "looper":{"source":"shared.loops = 0; while true do task.wait(); shared.loops += 1 end"},
+            "done":{"source":"shared.done = (shared.done or 0) + 1"}
+        }
+    }));
+    let lifecycle = lua.app_data_ref::<Rc<RefCell<Lifecycle>>>().unwrap().clone();
+    reconcile(&lua, &world).unwrap();
+    assert!(run_scheduler(&lua).is_empty());
+    let mut sequence = world.borrow().sequence;
+    let mut deliver = |actions: Vec<Json>, sources: Json| {
+        let first = sequence + 1;
+        let actions: Vec<Json> = actions
+            .into_iter()
+            .enumerate()
+            .map(|(i, mut action)| {
+                action["sequence"] = json!(first + i as u64);
+                action
+            })
+            .collect();
+        sequence = first + actions.len() as u64 - 1;
+        world::apply_delta_with_lua(&lua, &world, &json!({
+            "version":1,"delta":true,"sequence":sequence,"actions":actions,"script_sources":sources
+        }), None).unwrap();
+    };
+    // The looping script is removed by the server while it runs: it keeps
+    // running, so it keeps its entry.
+    deliver(vec![json!({"kind":"remove","id":"looper"})], json!({"$catalog_delta":true,"upsert":{},"remove":[]}));
+    const ROUNDS: usize = 60;
+    const PER_ROUND: usize = 20;
+    let mut samples = Vec::new();
+    for round in 0..ROUNDS {
+        let ids: Vec<String> = (0..PER_ROUND).map(|i| format!("effect{round}_{i}")).collect();
+        let creates = ids.iter().map(|id| json!({"kind":"create","node":{
+            "id":id,"class_name":"Script","name":"effect","parent":"hand","server_owned":true,
+            "properties":{"RunContext":{"$enum":{"type":"RunContext","name":"Client","value":2}}}}})).collect();
+        let upsert: serde_json::Map<String, Json> = ids.iter()
+            .map(|id| (id.clone(), json!({"source":"shared.effects = (shared.effects or 0) + 1; local s = script; local t = {} for i = 1, 32 do t[i] = s.Name .. i end"})))
+            .collect();
+        deliver(creates, json!({"$catalog_delta":true,"upsert":upsert,"remove":[]}));
+        reconcile(&lua, &world).unwrap();
+        let errors = run_scheduler(&lua);
+        assert!(errors.is_empty(), "{errors:?}");
+        deliver(
+            ids.iter().map(|id| json!({"kind":"remove","id":id})).collect(),
+            json!({"$catalog_delta":true,"upsert":{},"remove":ids}),
+        );
+        reconcile(&lua, &world).unwrap();
+        lua.gc_collect().unwrap();
+        lua.gc_collect().unwrap();
+        world::retire_unreachable_removals(&lua, &world);
+        let destroyed = world.borrow().nodes.destroyed_ids();
+        world.borrow_mut().forget_destroyed(&destroyed);
+        reconcile(&lua, &world).unwrap();
+        lua.gc_collect().unwrap();
+        let guard = lifecycle.borrow();
+        samples.push((
+            guard.scripts.len(),
+            guard.chunk_names.len(),
+            world.borrow().nodes.len(),
+            lua.used_memory(),
+        ));
+    }
+    let effects: i64 = lua.load("return shared.effects").eval().unwrap();
+    assert_eq!(effects, (ROUNDS * PER_ROUND) as i64, "each copy runs exactly once");
+    assert_eq!(lua.load("return shared.done").eval::<i64>().unwrap(), 1, "a finished script in the game does not run again");
+    let guard = lifecycle.borrow();
+    assert!(guard.scripts.contains_key("looper"), "a removed script that still runs is kept");
+    assert!(guard.scripts.contains_key("done"), "a finished script still in the game is kept");
+    assert!(guard.scripts.len() <= 2 + PER_ROUND, "{samples:?}");
+    assert!(guard.chunk_names.len() <= 256 + PER_ROUND, "{samples:?}");
+    drop(guard);
+    let (early, late) = (samples[10], samples[ROUNDS - 1]);
+    assert!(late.2 <= early.2, "world nodes {samples:?}");
+    assert!(late.3 <= early.3 + early.3 / 20, "Luau heap {samples:?}");
+    let loops: i64 = lua.load("return shared.loops").eval().unwrap();
+    assert!(loops >= ROUNDS as i64, "the removed looping script kept running: {loops}");
+}
