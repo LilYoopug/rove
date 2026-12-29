@@ -204,7 +204,10 @@ def fetch_chunked(w, action, run):
             meta = data
         text = data.get("text", "")
         if data.get("enc") == "zstd+b64":
-            raw = subprocess.run(["zstd", "-d", "-q", "-c"], input=base64.b64decode(text),
+            # The worker puts the frame in "data" ("text" accepted too).
+            blob = data.get("data") or text
+            text = ""
+            raw = subprocess.run(["zstd", "-d", "-q", "-c"], input=base64.b64decode(blob),
                                  stdout=subprocess.PIPE, check=True).stdout
             parts.append(raw)
         else:

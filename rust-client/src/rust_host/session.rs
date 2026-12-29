@@ -553,6 +553,26 @@ impl Vm {
         resumable: bool,
         envlog: Option<super::envlog::Options>,
     ) -> Result<u64, String> {
+        let run = envlog.as_ref().map(|o| o.run.clone());
+        let result = self.start_logged_inner(source, args, budget, resumable, envlog);
+        if let (Some(run), Err(error)) = (&run, &result) {
+            // envlog::start reports its own refusals; the rest (a compile
+            // error, the job limit) happen before the logger is reached.
+            if !super::envlog::reported(run) {
+                super::envlog::start_failed(run, error);
+            }
+        }
+        result
+    }
+
+    fn start_logged_inner(
+        &mut self,
+        source: &str,
+        args: MultiValue,
+        budget: u64,
+        resumable: bool,
+        envlog: Option<super::envlog::Options>,
+    ) -> Result<u64, String> {
         self.reserve_root_memory()?;
         if source.len() > MAX_SOURCE {
             return Err("source exceeds 100 MiB".into());

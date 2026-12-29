@@ -36,6 +36,8 @@ thread_local! {
     /// Top-level executor function names of the last set-up run (the .lua
     /// keeps them as known names: no comment per read, never shadowed).
     static EXECUTOR_NAMES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    /// The last run id that got a started or start_failed push.
+    static REPORTED: RefCell<String> = const { RefCell::new(String::new()) };
     /// Sandbox HTTP replies by fake job id.
     static FAKE_JOBS: RefCell<HashMap<u64, Json>> = RefCell::new(HashMap::new());
     /// Network jobs started by a logged call: job -> (tid, token).
@@ -233,6 +235,27 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
 /// executor closure, with its environment set). Called by the session's
 /// execute before the root thread is created.
 pub(crate) fn start(lua: &Lua, function: &Function, env: &Table, source: &str, opts: Options) -> Result<(), String> {
+    let run = opts.run.clone();
+    let result = start_checked(lua, function, env, source, opts);
+    if let Err(error) = &result {
+        start_failed(&run, error);
+    }
+    result
+}
+
+/// Tells the app a run never started (also for a script that does not
+/// compile: the execute fails before the logger is reached).
+pub(crate) fn start_failed(run: &str, error: &str) {
+    REPORTED.with(|r| *r.borrow_mut() = run.to_owned());
+    push(json!({"type":"start_failed","run":run,"error":error}));
+}
+
+/// Whether `run` already got its started or start_failed push.
+pub(crate) fn reported(run: &str) -> bool {
+    REPORTED.with(|r| *r.borrow() == run)
+}
+
+fn start_checked(lua: &Lua, function: &Function, env: &Table, source: &str, opts: Options) -> Result<(), String> {
     if RUN.with(|r| r.borrow().is_some()) {
         return Err("busy: an env log is running".into());
     }
@@ -251,7 +274,6 @@ pub(crate) fn start(lua: &Lua, function: &Function, env: &Table, source: &str, o
         }
         ACTIVE.with(|a| a.set(false));
         RUN.with(|r| r.borrow_mut().take());
-        push(json!({"type":"start_failed","error":error}));
     }
     result
 }
@@ -346,6 +368,7 @@ fn start_inner(lua: &Lua, function: &Function, env: &Table, source: &str, opts: 
     }
     SANDBOX.with(|s| s.set(sandbox));
     ALLOW_NETWORK.with(|s| s.set(run.opts.allow_network));
+    REPORTED.with(|r| *r.borrow_mut() = run.opts.run.clone());
     push(json!({"type":"started","run":run.opts.run,"mode":if sandbox {"sandbox"} else {"client"},"tid":1}));
     RUN.with(|r| *r.borrow_mut() = Some(run));
     ACTIVE.with(|a| a.set(true));
