@@ -73,6 +73,8 @@ pub(crate) mod joint_graph;
 pub mod lifecycle;
 /// Native requests of the app's live control (`live_<group>_<verb>`, features wave A).
 pub mod live;
+/// The app's script debugger for the user's own executor runs (`live_debug_*`, debug hooks).
+pub mod debugger;
 pub mod live_chat;
 /// Native `live_hud_<verb>` requests: the CoreGui hotbar for the 3D view's play mode.
 pub mod live_hud;

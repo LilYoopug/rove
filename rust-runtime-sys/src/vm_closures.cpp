@@ -1657,7 +1657,12 @@ int co_resume(lua_State* L, lua_State* co, int narg, bool can_yield) {
             lua_rawgetfield(co, LUA_REGISTRYINDEX, kPreemptMarker);
             const bool preempted = !lua_isnil(co, -1) && lua_rawequal(co, -1, -2);
             lua_pop(co, preempted ? 2 : 1);
-            if (preempted) return CoPreempted;
+            if (preempted) {
+                // A debugger pause in co is passed up as a preemption; note
+                // that L holds it (see rove_debug_relay_moved).
+                if (co->rovecalls & ROVE_THREAD_DEBUGPAUSED) L->rovecalls |= ROVE_THREAD_DEBUGRELAY;
+                return CoPreempted;
+            }
         }
         // task.wait inside co yields (marker, seconds) meant for the scheduler. Script code
         // resumed co, so the scheduler never sees it: hand the wait over, and report an
@@ -1741,12 +1746,39 @@ int rove_cocreate(lua_State* L) {
     return 1;
 }
 
+static inline void rove_debug_script_resume(lua_State* co);
+
 int rove_coresume(lua_State* L) {
     lua_State* co = lua_tothread(L, 1);
     luaL_argexpected(L, co, 1, "thread");
     run_co_hooks(L, kCoResumeHooks, 1);
     const int narg = lua_gettop(L) - 1;
+    rove_debug_script_resume(co);
     return co_resume_finish(L, co, co_resume(L, co, narg, lua_isyieldable(L) != 0));
+}
+
+// The script debugger: L passed up a pause of co (ROVE_THREAD_DEBUGRELAY)
+// and, while it was paused, another of the script's threads resumed co
+// itself. co has moved on, so L's resume of it ends here with no values
+// instead of resuming co a second time. False without a debug run.
+static bool rove_debug_relay_moved(lua_State* L, lua_State* co) {
+    if (LUAU_LIKELY(!(L->rovecalls & ROVE_THREAD_DEBUGRELAY))) return false;
+    L->rovecalls &= ~ROVE_THREAD_DEBUGRELAY;
+    if (!(co->rovecalls & ROVE_THREAD_DEBUGMOVED)) {
+        // The debugger let co go: L resumes it as usual.
+        co->rovecalls &= ~ROVE_THREAD_DEBUGPAUSED;
+        return false;
+    }
+    co->rovecalls &= ~ROVE_THREAD_DEBUGMOVED;
+    return true;
+}
+
+// The script debugger: a script's own coroutine.resume (or wrapped call) of
+// a coroutine the debugger paused moves it on; note that for the parent
+// that passed the pause up, and for the debugger. False without a debug run.
+static inline void rove_debug_script_resume(lua_State* co) {
+    if (LUAU_UNLIKELY(co->rovecalls & ROVE_THREAD_DEBUGPAUSED))
+        co->rovecalls = uint8_t((co->rovecalls & ~ROVE_THREAD_DEBUGPAUSED) | ROVE_THREAD_DEBUGMOVED);
 }
 
 // Runs when this thread continues after a debugger break or a preemption.
@@ -1755,6 +1787,7 @@ int rove_coresume_cont(lua_State* L, int) {
     luaL_argexpected(L, co, 1, "thread");
     if (co->status == LUA_BREAK) return lua_break(L);
     lua_settop(L, 1);
+    if (rove_debug_relay_moved(L, co)) return co_resume_finish(L, co, 0);
     return co_resume_finish(L, co, co_resume(L, co, 0, lua_isyieldable(L) != 0));
 }
 
@@ -1764,6 +1797,7 @@ int rove_auxwrap(lua_State* L) {
     run_co_hooks(L, kCoResumeHooks, -1);
     lua_pop(L, 1);
     const int narg = lua_gettop(L);
+    rove_debug_script_resume(co);
     // A synchronous wrap shares its caller's native stack: the coroutine
     // inherits this thread's C-call depth plus one, as in Luau's own auxwrap
     // (checked on a Roblox server: 199 nested wraps call through, the 200th
@@ -1776,6 +1810,7 @@ int rove_auxwrap_cont(lua_State* L, int) {
     lua_State* co = lua_tothread(L, lua_upvalueindex(1));
     if (co->status == LUA_BREAK) return lua_break(L);
     lua_settop(L, 0);
+    if (rove_debug_relay_moved(L, co)) return co_wrap_finish(L, 0);
     return co_wrap_finish(L, co_resume(L, co, 0, lua_isyieldable(L) != 0));
 }
 
@@ -2942,4 +2977,81 @@ extern "C" void rove_vm_rebind_constant_closures(lua_State* L) {
     if (!lua_isLfunction(L, -1)) return;
     Closure* f = clvalue(luaA_toobject(L, -1));
     rebind_constant_closures(L, f->l.p, f->env, 0);
+}
+
+
+// ---------------------------------------------------------------------------
+// The script debugger (rust-client rust_host/debugger.rs). Read-only helpers
+// and the thread marks; nothing here runs unless a debug run is attached.
+
+// The running Luau function's proto and the index of the instruction it is
+// at, as seen inside a debug hook (luau_callhook has moved savedpc on by one).
+// Returns 0 when the top frame is not Luau.
+extern "C" int rove_dbg_where(lua_State* L, const void** proto, int* pc) {
+    if (L->ci == L->base_ci || !isLua(L->ci) || !L->ci->p) return 0;
+    Proto* p = L->ci->p;
+    *proto = p;
+    *pc = int(L->ci->savedpc - p->code) - 1;
+    return 1;
+}
+
+// The proto of a Luau closure (a function's lua_topointer), or NULL for a C function.
+extern "C" const void* rove_dbg_closure_proto(const void* closure) {
+    const Closure* cl = static_cast<const Closure*>(closure);
+    if (!cl || cl->isC) return nullptr;
+    return cl->l.p;
+}
+
+static int rove_dbg_walk(Proto* p, const void** out, int cap, int n, int depth) {
+    if (n < cap) out[n] = p;
+    n++;
+    if (depth > 200) return n;
+    for (int i = 0; i < p->sizep; i++) n = rove_dbg_walk(p->p[i], out, cap, n, depth + 1);
+    return n;
+}
+
+// Every proto of a function's tree (itself and all nested ones) into out;
+// returns how many there are (more than cap when out was too small).
+extern "C" int rove_dbg_proto_tree(const void* proto, const void** out, int cap) {
+    if (!proto) return 0;
+    return rove_dbg_walk(const_cast<Proto*>(static_cast<const Proto*>(proto)), out, cap, 0, 0);
+}
+
+// Whether a proto's code holds a debugger break instruction (tests).
+extern "C" int rove_dbg_proto_has_break(const void* proto) {
+    const Proto* p = static_cast<const Proto*>(proto);
+    for (int i = 0; i < p->sizecode; i++)
+        if (LUAU_INSN_OP(p->code[i]) == LOP_BREAK) return 1;
+    return 0;
+}
+
+// The chunk name a proto was loaded under ("=Name", "@file"), or NULL.
+extern "C" const char* rove_dbg_proto_source(const void* proto) {
+    const Proto* p = static_cast<const Proto*>(proto);
+    return p && p->source ? getstr(p->source) : nullptr;
+}
+
+// pc is a proto's closing RETURN, alone on its line (for a script's body,
+// the blank line after its last statement): a step does not stop there.
+extern "C" int rove_dbg_lone_final_return(const void* proto, int pc) {
+    const Proto* p = static_cast<const Proto*>(proto);
+    if (!p || pc != p->sizecode - 1 || LUAU_INSN_OP(p->code[pc]) != LOP_RETURN) return 0;
+    const int line = luaG_getline(const_cast<Proto*>(p), pc);
+    for (int i = 0; i < pc; i++)
+        if (luaG_getline(const_cast<Proto*>(p), i) == line) return 0;
+    return 1;
+}
+
+extern "C" int rove_dbg_singlestep(lua_State* L) { return L->singlestep ? 1 : 0; }
+
+extern "C" int rove_dbg_flags(lua_State* L) { return L->rovecalls & ROVE_THREAD_DEBUGBITS; }
+
+extern "C" void rove_dbg_set_flags(lua_State* L, int set, int clear) {
+    L->rovecalls = uint8_t((L->rovecalls | (set & ROVE_THREAD_DEBUGBITS)) & ~(clear & ROVE_THREAD_DEBUGBITS));
+}
+
+// A thread's coroutine status without needing a running state: 0 running,
+// 1 suspended, 2 normal, 3 finished, 4 error (lua_costatus's order).
+extern "C" int rove_dbg_costatus(lua_State* co) {
+    return lua_costatus(co->global->mainthread, co);
 }

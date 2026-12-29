@@ -474,10 +474,14 @@ pub fn worker(target: Target, options: Options) -> Result<(), String> {
                     Some("challenge_cancel") => challenge_inbox()
                         .deliver(headless_luau::generic_challenge::ChallengeReply::Cancelled)
                         .map_err(str::to_owned),
+                    // With a `debug` object: a script debugger run (live_ops/debug.rs).
                     Some("execute") => value["source"]
                         .as_str()
                         .ok_or_else(|| "Missing source".to_owned())
-                        .and_then(|s| input_control.execute(s.to_owned())),
+                        .and_then(|s| match value.get("debug").filter(|d| d.is_object()) {
+                            Some(debug) => input_control.execute_debug(s.to_owned(), debug.clone()),
+                            None => input_control.execute(s.to_owned()),
+                        }),
                     Some("status") => value["job_id"]
                         .as_u64()
                         .ok_or_else(|| "Missing job ID".to_owned())

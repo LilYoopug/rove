@@ -222,7 +222,12 @@ LUAU_NOINLINE void luau_callhook(lua_State* L, lua_Hook hook, void* userdata)
     L->ci->savedpc = oldsavedpc;
 
     L->ci->top = restorestack(L, ci_top);
-    L->top = restorestack(L, top);
+    // Rove: a hook that yields by itself (the script debugger's pause) hands
+    // the values it yielded to the resumer, like a preemption does; the
+    // resumer takes them, and the thread restarts this instruction with the
+    // stack as it was. Without a debugger no hook is ever installed.
+    if (!(L->status == LUA_YIELD && status != LUA_YIELD))
+        L->top = restorestack(L, top);
 
     // note that we only restore the paused state if the hook hasn't yielded by itself
     if (status == LUA_YIELD && L->status != LUA_YIELD)

@@ -100,6 +100,13 @@ typedef struct CallInfo
 // Rove: lua_State::rovecalls bits.
 #define ROVE_THREAD_SUSPENDEDCALLS 1 // some frame may carry ROVE_CALLINFO_SUSPENDEDCALL
 #define ROVE_THREAD_PREEMPTED 2      // the last yield was a host preemption
+// The script debugger's marks (rust-client rust_host/debugger.rs). They are
+// kept across resumes (rove_settle_suspended_calls) and only ever set while
+// a debug run is attached.
+#define ROVE_THREAD_DEBUGPAUSED 4    // the thread is paused by the debugger
+#define ROVE_THREAD_DEBUGRELAY 8     // the thread yielded to pass a child's debugger pause up
+#define ROVE_THREAD_DEBUGMOVED 16    // a script resumed this paused child itself
+#define ROVE_THREAD_DEBUGBITS (ROVE_THREAD_DEBUGPAUSED | ROVE_THREAD_DEBUGRELAY | ROVE_THREAD_DEBUGMOVED)
 
 #define TAGGED_PAGESET_BASE (LUA_TSTRING)
 #define TAGGED_PAGESET_SIZE (LUA_T_COUNT - TAGGED_PAGESET_BASE)

@@ -364,6 +364,8 @@ fn luau_pages_released() -> u64 {
 
 impl Drop for Vm {
     fn drop(&mut self) {
+        // The script debugger's run ends with the VM (no Lua call is made).
+        super::debugger::vm_closing(&self.lua);
         crate::memory_diagnostics::heap("vm_before_drop");
         if std::env::var_os("ROVE_MEMORY_DIAGNOSTICS").is_some() {
             let w = self.world.borrow();
@@ -535,27 +537,65 @@ impl Vm {
         args: MultiValue,
         budget: u64,
         resumable: bool,
+        debug: Option<&Json>,
     ) -> Result<u64, String> {
-        self.reserve_root_memory()?;
+        // A debug run (the app's script debugger) is the same job, loaded
+        // the same way; the debugger only adds its breakpoints and hooks.
+        let run = match debug {
+            Some(debug) => Some(super::debugger::begin(&self.lua, debug)?),
+            None => None,
+        };
+        let lua = self.lua.clone();
+        let refused = |run: Option<super::debugger::Begin>, error: String| {
+            if let Some(run) = run {
+                super::debugger::start_failed(&lua, run, "refused", &error);
+            }
+            error
+        };
+        if let Err(error) = self.reserve_root_memory() {
+            return Err(refused(run, error));
+        }
         if source.len() > MAX_SOURCE {
-            return Err("source exceeds 100 MiB".into());
+            return Err(refused(run, "source exceeds 100 MiB".into()));
         }
         if self.jobs.len() >= 128 {
-            return Err("too many active source jobs".into());
+            return Err(refused(run, "too many active source jobs".into()));
         }
         let chunk_name = source_helpers::executor_chunk_name(&self.lua);
-        let function = super::integrity::load_source(&self.lua, &chunk_name, source)
-            .map_err(|e| e.to_string())?;
-        super::closures::mark_executor_closure(&self.lua, &function)
-            .map_err(|e| e.to_string())?;
-        let environment = self.authored_environment.clone();
-        if !function
-            .set_environment(environment.clone())
-            .map_err(|e| e.to_string())?
-        {
-            return Err("could not set authored function environment".into());
+        let function = match super::integrity::load_source(&self.lua, &chunk_name, source) {
+            Ok(function) => function,
+            Err(error) => {
+                let error = error.to_string();
+                if let Some(run) = run {
+                    super::debugger::start_failed(&self.lua, run, "compile", &error);
+                }
+                return Err(error);
+            }
+        };
+        if let Err(error) = super::closures::mark_executor_closure(&self.lua, &function) {
+            return Err(refused(run, error.to_string()));
         }
-        self.start_function(function, args, budget, resumable)
+        let environment = self.authored_environment.clone();
+        match function.set_environment(environment.clone()) {
+            Ok(true) => {}
+            Ok(false) => return Err(refused(run, "could not set authored function environment".into())),
+            Err(error) => return Err(refused(run, error.to_string())),
+        }
+        let Some(run) = run else {
+            return self.start_function(function, args, budget, resumable);
+        };
+        let prepared = super::debugger::prepare(&self.lua, run, &function);
+        match self.start_function(function, args, budget, resumable) {
+            Ok(id) => {
+                let thread = self.jobs.get(&id).cloned();
+                super::debugger::attach(&self.lua, prepared, thread, id);
+                Ok(id)
+            }
+            Err(error) => {
+                super::debugger::abort(&self.lua, prepared, &error);
+                Err(error)
+            }
+        }
     }
 
     fn start_function(
@@ -758,6 +798,7 @@ impl Vm {
                     MultiValue::new(),
                     budget,
                     command["resume_across_frames"].as_bool().unwrap_or(false),
+                    command.get("debug").filter(|debug| debug.is_object()),
                 ) {
                     Ok(id) => started_job = Some(id),
                     Err(error) => {

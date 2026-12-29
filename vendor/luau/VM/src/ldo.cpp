@@ -343,19 +343,21 @@ extern "C" void rove_host_call_leave(lua_State* L)
 static void rove_settle_suspended_calls(lua_State* L)
 {
     const uint8_t marks = L->rovecalls;
+    // The debugger's marks outlive the resume (they are 0 without a debug run).
+    const uint8_t debug = marks & ROVE_THREAD_DEBUGBITS;
     if (LUAU_LIKELY(!(marks & ROVE_THREAD_SUSPENDEDCALLS)))
     {
-        L->rovecalls = 0;
+        L->rovecalls = debug;
         return;
     }
     if (marks & ROVE_THREAD_PREEMPTED)
     {
-        L->rovecalls = ROVE_THREAD_SUSPENDEDCALLS;
+        L->rovecalls = ROVE_THREAD_SUSPENDEDCALLS | debug;
         return;
     }
     for (CallInfo* ci = L->base_ci + 1; ci <= L->ci; ci++)
         ci->flags &= ~ROVE_CALLINFO_SUSPENDEDCALL;
-    L->rovecalls = 0;
+    L->rovecalls = debug;
 }
 
 // Rove: the C-call levels owed by suspended calls below `top`, which runs

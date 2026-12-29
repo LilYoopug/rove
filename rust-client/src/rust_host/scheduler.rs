@@ -257,6 +257,10 @@ struct SuspendedQueues {
 
 #[derive(Default)]
 pub struct Scheduler {
+    /// Tasks the script debugger parked (rust_host/debugger.rs): only the
+    /// debugger resumes them; a script's or the engine's resume does nothing.
+    /// Empty unless a debug run has a paused thread.
+    debug_parked: HashSet<usize>,
     /// Milliseconds of resumes per owning script ("script:<id>" or another
     /// owner), for the session's diagnostics: which game scripts use the
     /// client's time. At most 8192 owners are counted.
@@ -358,6 +362,9 @@ impl Drop for VmSchedulerEntry {
 
 /// The VM's own notice of a thread it made (`parent` set) or is freeing.
 unsafe extern "C-unwind" fn thread_event(parent: *mut mlua::ffi::lua_State, thread: *mut mlua::ffi::lua_State) {
+    if super::debugger::active() {
+        super::debugger::on_thread_event(parent, thread);
+    }
     thread_changed(thread, Ended::Gone, parent.is_null());
 }
 
@@ -631,6 +638,12 @@ impl Scheduler {
         }
     }
 
+    /// Whether the script debugger holds this task paused (see `debug_parked`).
+    #[inline]
+    fn debug_held(&self, key: usize) -> bool {
+        !self.debug_parked.is_empty() && self.debug_parked.contains(&key)
+    }
+
     #[inline]
     fn set_task_parked(&mut self, key: usize, parked: bool) -> &mut TaskState {
         self.settle_freed();
@@ -649,6 +662,9 @@ impl Scheduler {
     #[inline]
     fn remove_task(&mut self, key: usize) -> Option<TaskState> {
         let removed = self.tasks.remove(&key);
+        if !self.debug_parked.is_empty() {
+            self.debug_parked.remove(&key);
+        }
         if !self.waits.is_empty() {
             self.waits.remove(&key);
         }
@@ -851,6 +867,9 @@ impl Scheduler {
     ) -> Result<()> {
         self.settle_freed();
         let key = thread_key(&thread);
+        if self.debug_held(key) {
+            return Ok(());
+        }
         let is_active = self.tasks.contains_key(&key);
         if !is_active {
             // Thread pointers are reused after a coroutine is collected. A new
@@ -1478,6 +1497,9 @@ fn enqueue_inner(
             }
         };
         contexts.raw_set(thread.clone(), context)?;
+        if super::debugger::active() {
+            super::debugger::on_enqueue(&parent_thread, &thread, &function, &child_owner);
+        }
         if let Some(task) = state.tasks.get_mut(&thread_key(&thread)) {
             task.retain_outcome = retain_outcome;
             task.interactive_eligible = retain_outcome;
@@ -1996,6 +2018,9 @@ pub fn resume(lua: &Lua, thread: Thread, args: MultiValue) -> Result<()> {
     let policy = {
         let mut state = scheduler.borrow_mut();
         state.settle_freed();
+        if state.debug_held(key) {
+            return Ok(());
+        }
         state.remove_queued_thread(key);
         if let Some(policy) = state.tasks.get(&key).map(|task| task.policy) {
             state.set_task_parked(key, false);
@@ -2023,6 +2048,9 @@ pub fn resume_late(lua: &Lua, thread: Thread, args: MultiValue) -> Result<()> {
     let mut state = scheduler.borrow_mut();
     state.settle_freed();
     let key = thread_key(&thread);
+    if state.debug_held(key) {
+        return Ok(());
+    }
     state.remove_queued_thread(key);
     let policy = if let Some(policy) = state.tasks.get(&key).map(|task| task.policy) {
         state.set_task_parked(key, false);
@@ -2879,7 +2907,10 @@ pub(crate) fn frame_callback_batch(
 pub(crate) fn frame_callback_unfinished(scheduler: &SchedulerRef, thread: &Thread, yields: u64) -> bool {
     let state = scheduler.borrow();
     let key = thread_key(thread);
-    state.tasks.get(&key).is_some_and(|task| !task.cancelled)
+    // A callback the script debugger paused (parked like a preemption) does
+    // not hold the next frame back: the client goes on while it waits.
+    !state.debug_held(key)
+        && state.tasks.get(&key).is_some_and(|task| !task.cancelled)
         && state.diagnostics.get(&key).is_none_or(|d| d.yields <= yields)
 }
 
@@ -3501,7 +3532,13 @@ fn step_with_limits_for(
         // What queues this entry again says how its next run starts: after a
         // preemption it continues this one, after a yield it is a new one.
         item.preempted = false;
+        let debugging = super::debugger::active();
+        let resume_guard = debugging.then(|| super::debugger::ResumeGuard::enter(key));
         let result = item.thread.resume::<MultiValue>(item.args);
+        drop(resume_guard);
+        // A thread the script debugger paused in this resume (it yielded
+        // like a preemption; see below).
+        let mut debug_paused = if debugging { super::debugger::take_paused_in_resume() } else { None };
         let was_preempted = interrupt.preempted();
         let was_aborted = interrupt.aborted();
         // A host that needs the frame to end (a full mutation journal) cuts
@@ -3532,6 +3569,9 @@ fn step_with_limits_for(
                 }
                 None => {}
             }
+        }
+        if debug_paused.is_some() && (was_aborted || state.tasks.get(&key).is_some_and(|task| task.cancelled)) {
+            super::debugger::pause_lost(debug_paused.take().unwrap());
         }
         if state.tasks.get(&key).is_some_and(|task| task.cancelled) {
             state.set_diagnostic_state(key, TaskStateKind::Cancelled);
@@ -3575,6 +3615,12 @@ fn step_with_limits_for(
         let output = match result {
             Ok(values) => values,
             Err(error) => {
+                if let Some(paused) = debug_paused {
+                    super::debugger::pause_lost(paused);
+                }
+                if debugging {
+                    super::debugger::on_uncaught(lua, &item.thread, &error);
+                }
                 let captured = captured_script_error(&item.thread);
                 drop(state);
                 // Roblox (checked) reports a game script's error as the
@@ -3603,6 +3649,12 @@ fn step_with_limits_for(
                 continue;
             }
         };
+        if debug_paused.is_some() && !matches!(output.front(), Some(Value::Table(table)) if state.preempt_marker.as_ref().is_some_and(|marker| marker.to_pointer() == table.to_pointer())) {
+            // Something between the paused thread and this resume took its
+            // pause for its own (a host function's resume): the thread ran
+            // on, so the debugger forgets the pause.
+            super::debugger::pause_lost(debug_paused.take().unwrap());
+        }
         if item.thread.status() == ThreadStatus::Finished {
             state.set_diagnostic_state(key, TaskStateKind::Completed);
             state.diagnostics.entry(key).or_default().execution_ms +=
@@ -3616,6 +3668,23 @@ fn step_with_limits_for(
         let propagated_preemption = output.front().is_some_and(|value| {
             matches!(value, Value::Table(table) if state.preempt_marker.as_ref().is_some_and(|marker| marker.to_pointer() == table.to_pointer()))
         });
+        if let Some(paused) = debug_paused {
+            // The script debugger paused this task (a breakpoint, a step, the
+            // pause button): it waits, parked, for the debugger's continue.
+            // No budget runs meanwhile; resumed, it gets a fresh slice.
+            {
+                state.debug_parked.insert(key);
+                let task = state.set_task_parked(key, true);
+                task.uninterrupted = Duration::ZERO;
+                task.cpu_elapsed = task.cpu_elapsed.saturating_add(elapsed);
+                task.interactive_eligible = false;
+            }
+            state.diagnostics.entry(key).or_default().execution_ms += elapsed.as_secs_f64() * 1000.0;
+            state.set_diagnostic_state(key, TaskStateKind::Waiting);
+            drop(state);
+            super::debugger::on_parked(paused, item.thread.clone());
+            continue;
+        }
         if was_preempted || propagated_preemption {
             let (uninterrupted, cpu_elapsed) = {
                 let task = state.tasks.entry(key).or_default();
@@ -4767,4 +4836,36 @@ mod parallel_luau_tests {
             "a0:false,a1:true,b0:false,a2:true,a3:false,b1:false"
         );
     }
+}
+
+/// The script debugger lets a task it parked go (`debug_parked` off), so the
+/// next `resume` runs it. Whether the task was held.
+pub(super) fn debug_release(lua: &Lua, key: usize) -> bool {
+    let Some(scheduler) = lua.app_data_ref::<SchedulerRef>().map(|s| s.clone()) else { return false };
+    let Ok(mut state) = scheduler.try_borrow_mut() else { return false };
+    state.debug_parked.remove(&key)
+}
+
+/// `task.cancel(thread)` for the script debugger's stop: closes a suspended
+/// thread and retires its scheduler records.
+pub(super) fn debug_cancel(lua: &Lua, thread: &Thread) -> Result<()> {
+    debug_release(lua, thread_key(thread));
+    if !matches!(thread.status(), ThreadStatus::Resumable) {
+        return Ok(());
+    }
+    let close: Function = lua.named_registry_value("Rove.CloseScheduledThread")?;
+    close.call::<()>(thread.clone())?;
+    retire_closed(lua, &[thread_key(thread)])
+}
+
+/// Run `f` (the script debugger's watch or condition) under its own deadline,
+/// nested in whatever resume is running: a thread `f` resumes is preempted
+/// once `budget` has passed. Returns `f`'s result and whether it was cut.
+pub(super) fn with_eval_deadline<R>(lua: &Lua, budget: Duration, f: impl FnOnce() -> R) -> Result<(R, bool)> {
+    let now = Instant::now();
+    let interrupt = deadline_interrupt::DeadlineInterrupt::new(lua, now + budget, now + budget * 2)?;
+    let result = f();
+    let cut = interrupt.preempted() || interrupt.aborted();
+    drop(interrupt);
+    Ok((result, cut))
 }
