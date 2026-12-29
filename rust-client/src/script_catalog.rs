@@ -334,7 +334,13 @@ impl Catalog {
                 .filter_map(|id| self.kept.get(id).map(|k| k.size))
                 .sum();
             let room = (MAX_CATALOG - BLOCKED_RESERVE).saturating_sub(self.bytes.saturating_sub(freed));
-            let mut waiting: Vec<_> = self.waiting.iter().map(|(id, need)| (id.clone(), *need)).collect();
+            // Most frames have no room: then skip copying and sorting the ids.
+            let smallest = self.waiting.values().copied().min().unwrap_or(usize::MAX);
+            let mut waiting: Vec<_> = if smallest <= room {
+                self.waiting.iter().map(|(id, need)| (id.clone(), *need)).collect()
+            } else {
+                Vec::new()
+            };
             waiting.sort();
             let mut claimed = 0usize;
             for (id, need) in waiting {
@@ -347,7 +353,14 @@ impl Catalog {
         }
         let mut upsert = Map::new();
         let mut removed = Vec::new();
-        for id in ids {
+        // Removals first, so the room they free is there for the held-back
+        // scripts retried in this same update, whatever their ids sort as.
+        let (gone, present): (Vec<_>, Vec<_>) = ids.into_iter().partition(|id| {
+            view.lookup_node(id)
+                .filter(|n| matches!(n.class_name(), "Script" | "LocalScript" | "ModuleScript"))
+                .is_none()
+        });
+        for id in gone.into_iter().chain(present) {
             let node = view
                 .lookup_node(&id)
                 .filter(|n| matches!(n.class_name(), "Script" | "LocalScript" | "ModuleScript"));
@@ -623,7 +636,7 @@ mod integration_tests {
     fn a_catalog_over_16_mib_admits_its_late_entries_and_a_late_module_still_runs() {
         // Blox Fruits ships about 51 MB of scripts. The first frame used to stop
         // at 16 MiB and every later receipt at 24 MiB of JSON; the scripts past
-        // either bound never ran. Now one 64 MiB budget covers them all.
+        // either bound never ran. Now one 128 MiB budget covers them all.
         let chunk = "a".repeat(1024 * 1024);
         let mut nodes = vec![json!({"id":"workspace","class_name":"Workspace","name":"Workspace","properties":{}})];
         nodes.extend(modules("m", 0..20, &chunk));
@@ -694,32 +707,38 @@ mod integration_tests {
     }
     #[test]
     fn scripts_held_back_for_the_budget_are_admitted_once_removals_make_room() {
-        let chunk = "a".repeat(4 * 1024 * 1024);
+        // Scripts just under the 8 MiB script bound: 15 fill the 128 MiB budget.
+        let chunk = "a".repeat(8 * 1024 * 1024 - 64);
         let mut store = WorldStore::from_snapshot(&json!({"version":1,"nodes":[]})).unwrap();
         let mut catalog = Catalog::new(Path::new("/nonexistent"), false);
         catalog.update(&view(&store), &json!({}), true).unwrap();
         let mut seq = 0;
-        // 17 x 4 MiB: the last ones don't fit the 64 MiB budget.
-        let delta = creates(modules("b", 0..17, &chunk), &mut seq);
+        let delta = creates(modules("z", 0..15, &chunk), &mut seq);
+        store.apply_delta(&delta).unwrap();
+        catalog.update(&view(&store), &delta, false).unwrap().unwrap();
+        assert_eq!(catalog.report()["blocked"], json!({}));
+        // Two more don't fit. Their ids sort before the ones removed below,
+        // so the removals must be counted before they are retried.
+        let delta = creates(modules("a", 0..2, &chunk), &mut seq);
         store.apply_delta(&delta).unwrap();
         catalog.update(&view(&store), &delta, false).unwrap().unwrap();
         let report = catalog.report();
         let held = report["blocked"]["catalog_size_limit"].as_u64().unwrap();
-        assert!(held >= 1, "{report}");
+        assert_eq!(held, 2, "{report}");
         assert_eq!(report["waiting"], held);
         assert!(report["bytes"].as_u64().unwrap() <= MAX_CATALOG as u64);
         // An unrelated update with no room retries nothing.
         let count = catalog.preparations;
         seq += 1;
-        let rename = json!({"version":1,"delta":true,"sequence":seq,"actions":[{"kind":"set","sequence":seq,"id":"b0","fields":{"Name":"B0"}}]});
+        let rename = json!({"version":1,"delta":true,"sequence":seq,"actions":[{"kind":"set","sequence":seq,"id":"z0","fields":{"Name":"Z0"}}]});
         store.apply_delta(&rename).unwrap();
         catalog.update(&view(&store), &rename, false).unwrap();
         assert_eq!(catalog.preparations, count + 1);
         // Removing scripts makes room: the held-back ones come in, unchanged.
-        let removals: Vec<_> = (0..held as usize + 1)
+        let removals: Vec<_> = (0..held as usize)
             .map(|i| {
                 seq += 1;
-                json!({"kind":"remove","sequence":seq,"id":format!("b{i}")})
+                json!({"kind":"remove","sequence":seq,"id":format!("z{i}")})
             })
             .collect();
         let remove = json!({"version":1,"delta":true,"sequence":seq,"actions":removals});
