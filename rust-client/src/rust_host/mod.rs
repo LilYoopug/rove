@@ -55,6 +55,10 @@ pub mod geometry;
 pub mod gui;
 pub(crate) mod hierarchy_events;
 pub mod host_io_bindings;
+/// The env logger's engine side (DESIGN ~/relcheck/envlog/DESIGN.md §3).
+pub(crate) mod envlog;
+/// Thread births, frees and resumes for the engine tracers (env log, debugger).
+pub(crate) mod trace_registry;
 pub(crate) mod humanoid_health;
 pub(crate) mod humanoid_state;
 mod instance_place;
@@ -234,6 +238,8 @@ pub fn install_bindings(lua: &mlua::Lua, ctx: &world::WorldRef) -> mlua::Result<
         enums::api_class_is_service("Workspace"),
     );
     install_legacy_globals(lua)?;
+    // The env logger's view of the VM, before any script runs.
+    envlog::vm_installed(lua)?;
     // Roblox locks the string metatable: getmetatable("") is
     // "The metatable is locked" (indexing strings still works).
     if let Ok(Some(mt)) = lua

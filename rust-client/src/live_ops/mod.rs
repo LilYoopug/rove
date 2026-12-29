@@ -22,6 +22,8 @@
 pub mod chat;
 /// `debug.*`: the script debugger for the user's own runs.
 pub mod debug;
+/// `envlog.*`: the env logger's runs (pages, summary, .lua, JSON, stop).
+pub mod envlog;
 /// `hud.*`: the CoreGui hotbar and chat settings for the 3D view's play mode.
 pub mod hud;
 /// `explore.*`: the game explorer (features wave C, C1).
@@ -73,6 +75,7 @@ pub struct Groups {
     pub hud: hud::State,
     pub voice: voice::State,
     pub debug: debug::State,
+    pub envlog: envlog::State,
 }
 
 pub struct LiveOps {
@@ -116,6 +119,7 @@ impl LiveOps {
             "hud": hud::CAPABLE,
             "voice": voice_capability(),
             "debug": debug::CAPABLE,
+            "envlog": envlog::CAPABLE,
             "presence_only": self.presence_only.load(Ordering::Acquire),
         })
     }
@@ -146,7 +150,7 @@ impl LiveOps {
             return self.reply(id, Err(PRESENCE_ONLY.into()));
         }
         let group = action.split('.').next().unwrap_or("");
-        if !matches!(group, "world" | "input" | "chat" | "explore" | "scene" | "hud" | "voice" | "debug") {
+        if !matches!(group, "world" | "input" | "chat" | "explore" | "scene" | "hud" | "voice" | "debug" | "envlog") {
             return self.reply(id, Err(format!("Unknown live action {action}")));
         }
         let Ok(mut queue) = self.queue.lock() else {
@@ -199,6 +203,7 @@ impl LiveOps {
                     "hud" => hud::run(&mut groups.hud, vm, verb, &request.args, &emit),
                     "voice" => voice::run(&mut groups.voice, vm, verb, &request.args, &emit),
                     "debug" => debug::run(&mut groups.debug, vm, verb, &request.args, &emit),
+                    "envlog" => envlog::run(&mut groups.envlog, vm, verb, &request.args, &emit),
                     _ => Err(format!("Unknown live action {}", request.action)),
                 }
             };
@@ -212,6 +217,7 @@ impl LiveOps {
             scene::tick(&mut groups.scene, vm, &emit);
             voice::tick(&mut groups.voice, vm, &emit);
             debug::tick(&mut groups.debug, vm, &emit);
+            envlog::tick(&mut groups.envlog, vm, &emit);
         }
     }
 

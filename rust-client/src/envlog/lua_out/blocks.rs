@@ -1,0 +1,2265 @@
+//! The walker: events to statements, thread bodies to blocks, values to
+//! expressions, with locals bound for repeated values.
+//!
+//! It runs twice over the same structure. The plan pass records every
+//! binding candidate (a value a later statement uses) and every use, with
+//! its function and block. `allocate` then decides, per candidate, a local,
+//! a field of the `R` table (out of scope, or over the 150-local / 180-upvalue
+//! budgets) or nothing. The print pass replays the candidates in the same
+//! order and writes the text. The two passes call `def_or_ref` in exactly
+//! the same sequence: nothing before a `def_or_ref` call ever depends on a
+//! decision.
+
+use std::collections::{HashMap, HashSet};
+
+use super::analyze::{callee_name, Analysis, TopItem};
+use super::collapse::{self, Pending};
+use super::instance;
+use super::literal::{self, is_dotted, is_ident, long_comment, lua_bytes, lua_string, member, num, num32};
+use super::names::{call_hint, lower_first, sanitize, Namer};
+use super::{LuaOptions, ReadsMode};
+use crate::envlog::model::*;
+
+pub const MAX_LOCALS: u32 = 150;
+pub const MAX_UPVALUES: usize = 180;
+pub const MAX_DEPTH: usize = 100;
+pub const MAX_ARGS: usize = 32;
+pub const MAX_RUNS_SHOWN: usize = 20;
+
+const BODY_OPEN: char = '\u{1}';
+const BODY_CLOSE: char = '\u{2}';
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Mode {
+    Plan,
+    Print,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum VKey {
+    Iref(u128),
+    Path(u128),
+    Vid(Vid),
+    Tid(u32),
+    Hash(u128),
+}
+
+/// A small fast hasher for the renderer's maps (keys are already hashes).
+#[derive(Default, Clone, Copy)]
+pub struct FxHasher(u64);
+impl std::hash::Hasher for FxHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        let mut c = bytes.chunks_exact(8);
+        for w in &mut c {
+            self.write_u64(u64::from_le_bytes(w.try_into().unwrap()));
+        }
+        for &b in c.remainder() {
+            self.write_u64(b as u64);
+        }
+    }
+    fn write_u8(&mut self, i: u8) {
+        self.write_u64(i as u64);
+    }
+    fn write_u32(&mut self, i: u32) {
+        self.write_u64(i as u64);
+    }
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    fn write_u128(&mut self, i: u128) {
+        self.write_u64(i as u64);
+        self.write_u64((i >> 64) as u64);
+    }
+    fn write_usize(&mut self, i: usize) {
+        self.write_u64(i as u64);
+    }
+    fn write_isize(&mut self, i: isize) {
+        self.write_u64(i as u64);
+    }
+}
+pub type FxBuild = std::hash::BuildHasherDefault<FxHasher>;
+pub type FxMap<K, V> = HashMap<K, V, FxBuild>;
+
+#[derive(Debug)]
+pub struct DefRec {
+    pub fn_id: u32,
+    pub block: u32,
+    pub derivable: bool,
+    pub always: bool,
+    pub hint: String,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct RefRec {
+    pub fn_id: u32,
+    pub block: u32,
+    pub out_of_scope: bool,
+}
+
+#[derive(Debug, Default)]
+pub struct Plan {
+    pub defs: Vec<DefRec>,
+    pub refs: Vec<Vec<RefRec>>,
+    /// One entry per `def_or_ref` call: the new candidate, or None for a use.
+    pub def_calls: Vec<Option<u32>>,
+    pub fn_parent: Vec<Option<u32>>,
+    pub block_parent: Vec<Option<u32>>,
+    pub fn_params: Vec<u32>,
+    pub leftover: Vec<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Decision {
+    None,
+    Local(String),
+    R(String),
+}
+
+#[derive(Debug, Default)]
+pub struct Decisions {
+    pub dec: Vec<Decision>,
+    pub allowed: HashSet<(u32, u32)>,
+}
+
+/// Decide every candidate: local, R field or nothing.
+pub fn allocate(plan: &Plan, namer: &mut Namer, force_r: bool) -> Decisions {
+    let nfn = plan.fn_parent.len();
+    let mut locals: Vec<u32> = plan.fn_params.clone();
+    locals.resize(nfn.max(1), 0);
+    // `R` is a local of the main function.
+    locals[0] += 1;
+    let mut caps: Vec<HashSet<u32>> = vec![HashSet::new(); nfn.max(1)];
+    let mut d = Decisions { dec: Vec::with_capacity(plan.defs.len()), allowed: HashSet::new() };
+    let is_desc = |mut b: u32, anc: u32| -> bool {
+        loop {
+            if b == anc {
+                return true;
+            }
+            match plan.block_parent.get(b as usize).copied().flatten() {
+                Some(p) => b = p,
+                None => return false,
+            }
+        }
+    };
+    for (id, def) in plan.defs.iter().enumerate() {
+        let refs = &plan.refs[id];
+        if refs.is_empty() && !def.always {
+            d.dec.push(Decision::None);
+            continue;
+        }
+        if force_r || locals[def.fn_id as usize] >= MAX_LOCALS {
+            d.dec.push(Decision::R(namer.alloc(&def.hint)));
+            continue;
+        }
+        let mut need_r = false;
+        let mut commit: Vec<(u32, u32)> = Vec::new();
+        for r in refs {
+            if r.out_of_scope || !is_desc(r.block, def.block) {
+                if !def.derivable {
+                    need_r = true;
+                }
+                continue;
+            }
+            if r.fn_id == def.fn_id {
+                continue;
+            }
+            let mut chain = Vec::new();
+            let mut f = r.fn_id;
+            let mut ok = true;
+            while f != def.fn_id {
+                let c = &caps[f as usize];
+                if !c.contains(&(id as u32)) && c.len() >= MAX_UPVALUES {
+                    ok = false;
+                    break;
+                }
+                chain.push(f);
+                match plan.fn_parent[f as usize] {
+                    Some(p) => f = p,
+                    None => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok {
+                for f in chain {
+                    commit.push((id as u32, f));
+                }
+            } else if !def.derivable {
+                need_r = true;
+            }
+        }
+        if need_r {
+            d.dec.push(Decision::R(namer.alloc(&def.hint)));
+            continue;
+        }
+        locals[def.fn_id as usize] += 1;
+        for (b, f) in commit {
+            caps[f as usize].insert(b);
+            d.allowed.insert((b, f));
+        }
+        d.dec.push(Decision::Local(namer.alloc(&def.hint)));
+    }
+    d
+}
+
+/// An expression and whether it can be called / indexed as is.
+#[derive(Clone, Debug)]
+pub struct Expr {
+    pub s: String,
+    pub prefix: bool,
+}
+
+impl Expr {
+    fn p(s: String) -> Self {
+        Self { s, prefix: true }
+    }
+    fn v(s: String) -> Self {
+        Self { s, prefix: false }
+    }
+    fn as_prefix(&self) -> String {
+        if self.prefix { self.s.clone() } else { format!("({})", self.s) }
+    }
+}
+
+/// A body to splice into a statement at a marker.
+#[derive(Clone, Debug)]
+pub(super) enum Body {
+    /// A function body: these groups' runs.
+    Func { groups: Vec<usize>, depth_note: Option<String> },
+    /// A `do … end` block.
+    Do { groups: Vec<usize> },
+    /// Past the depth limit: the body's statements go in the current block.
+    Flat { groups: Vec<usize> },
+    /// No logged body (the function was handed over, nothing ran in it).
+    Empty(String),
+}
+
+#[derive(Clone, Debug)]
+pub struct Stmt {
+    pub seq: u64,
+    pub code: String,
+    pub comment: String,
+    pub simple: bool,
+    pub(super) bodies: Vec<Body>,
+}
+
+impl Stmt {
+    fn comment_only(seq: u64, comment: String) -> Self {
+        Self { seq, code: String::new(), comment, simple: false, bodies: Vec::new() }
+    }
+}
+
+/// The note the worker puts on a sink event that had no logged call.
+pub const ORPHAN_NOTE: &str = "outside a logged call";
+
+pub struct Out {
+    pub lines: Vec<String>,
+    pub line_map: Vec<(u32, u64)>,
+    pub stmts: usize,
+    pub bytes: usize,
+    pub cut_at: Option<u64>,
+    /// (first line, last line, seq) of each top-level statement, 0-based.
+    pub top_ranges: Vec<(usize, usize, u64)>,
+    pending: Vec<Option<Pending>>,
+}
+
+pub struct Renderer<'a> {
+    pub mode: Mode,
+    log: &'a EnvLog,
+    an: &'a Analysis,
+    opts: &'a LuaOptions,
+    plan: Plan,
+    dec: Option<&'a Decisions>,
+    call_ix: usize,
+    // scopes
+    fn_stack: Vec<u32>,
+    block_stack: Vec<u32>,
+    next_fn: u32,
+    next_block: u32,
+    /// key -> visible candidates (plan) or bindings (print): (def id, block).
+    visible: FxMap<VKey, Vec<u32>>,
+    block_keys: Vec<Vec<VKey>>,
+    /// Non-derivable keys' latest candidate, visible or not (plan only).
+    any_scope: FxMap<VKey, u32>,
+    /// R fields, visible everywhere after their assignment (print only).
+    rmap: FxMap<VKey, String>,
+    pub r_used: bool,
+    // statement building
+    pre: Vec<Stmt>,
+    pub(super) bodies: Vec<Body>,
+    owned: Vec<usize>,
+    rendered_groups: HashSet<usize>,
+    depth: usize,
+    pub out: Out,
+    reads_seen: HashSet<String>,
+    flat: bool,
+    pub fallback_bad: HashSet<u64>,
+}
+
+impl<'a> Renderer<'a> {
+    pub fn new(mode: Mode, log: &'a EnvLog, an: &'a Analysis, opts: &'a LuaOptions, plan: Option<Plan>, dec: Option<&'a Decisions>) -> Self {
+        let mut r = Self {
+            mode,
+            log,
+            an,
+            opts,
+            plan: plan.unwrap_or_default(),
+            dec,
+            call_ix: 0,
+            fn_stack: Vec::new(),
+            block_stack: Vec::new(),
+            next_fn: 0,
+            next_block: 0,
+            visible: FxMap::default(),
+            block_keys: Vec::new(),
+            any_scope: FxMap::default(),
+            rmap: FxMap::default(),
+            r_used: false,
+            pre: Vec::new(),
+            bodies: Vec::new(),
+            owned: Vec::new(),
+            rendered_groups: HashSet::new(),
+            depth: 0,
+            out: Out { lines: Vec::new(), line_map: Vec::new(), stmts: 0, bytes: 0, cut_at: None, top_ranges: Vec::new(), pending: vec![None] },
+            reads_seen: HashSet::new(),
+            flat: false,
+            fallback_bad: HashSet::new(),
+        };
+        if mode == Mode::Plan {
+            r.plan.fn_parent.clear();
+            r.plan.block_parent.clear();
+            r.plan.fn_params.clear();
+        }
+        r.open_fn(0);
+        r
+    }
+
+    pub fn into_plan(self) -> Plan {
+        self.plan
+    }
+
+    // ---------------------------------------------------------------- scopes
+
+    fn open_fn(&mut self, params: u32) {
+        let id = self.next_fn;
+        self.next_fn += 1;
+        if self.mode == Mode::Plan {
+            self.plan.fn_parent.push(self.fn_stack.last().copied());
+            self.plan.fn_params.push(params);
+        }
+        self.fn_stack.push(id);
+        self.open_block();
+    }
+
+    fn close_fn(&mut self) {
+        self.close_block();
+        self.fn_stack.pop();
+    }
+
+    fn open_block(&mut self) {
+        let id = self.next_block;
+        self.next_block += 1;
+        if self.mode == Mode::Plan {
+            self.plan.block_parent.push(self.block_stack.last().copied());
+        }
+        self.block_stack.push(id);
+        self.block_keys.push(Vec::new());
+        self.out.pending.push(None);
+    }
+
+    fn close_block(&mut self) {
+        self.flush_pending();
+        self.out.pending.pop();
+        self.block_stack.pop();
+        if let Some(keys) = self.block_keys.pop() {
+            for k in keys {
+                if let Some(v) = self.visible.get_mut(&k) {
+                    v.pop();
+                    if v.is_empty() {
+                        self.visible.remove(&k);
+                    }
+                }
+            }
+        }
+    }
+
+    fn cur_fn(&self) -> u32 {
+        *self.fn_stack.last().unwrap_or(&0)
+    }
+
+    fn cur_block(&self) -> u32 {
+        *self.block_stack.last().unwrap_or(&0)
+    }
+
+    fn make_visible(&mut self, keys: &[VKey], id: u32) {
+        for k in keys {
+            self.visible.entry(*k).or_default().push(id);
+            if let Some(b) = self.block_keys.last_mut() {
+                b.push(*k);
+            }
+        }
+    }
+
+    // -------------------------------------------------------------- bindings
+
+    /// Register a binding candidate for a value with these keys, unless one
+    /// is already visible (then this is a use of it). Returns the decision
+    /// for a new candidate, or None for a use.
+    fn def_or_ref(&mut self, keys: &[VKey], derivable: bool, hint: &str, always: bool) -> Option<Decision> {
+        match self.mode {
+            Mode::Plan => {
+                for k in keys {
+                    if let Some(&id) = self.visible.get(k).and_then(|v| v.last()) {
+                        self.record_ref(id, false);
+                        self.plan.def_calls.push(None);
+                        return None;
+                    }
+                }
+                let id = self.plan.defs.len() as u32;
+                self.plan.defs.push(DefRec { fn_id: self.cur_fn(), block: self.cur_block(), derivable, always, hint: hint.to_string() });
+                self.plan.refs.push(Vec::new());
+                self.plan.def_calls.push(Some(id));
+                self.make_visible(keys, id);
+                if !derivable {
+                    for k in keys {
+                        self.any_scope.insert(*k, id);
+                    }
+                }
+                Some(Decision::None)
+            }
+            Mode::Print => {
+                let ix = self.call_ix;
+                self.call_ix += 1;
+                let Some(Some(id)) = self.plan.def_calls.get(ix).copied() else { return None };
+                let dec = self.dec.map(|d| d.dec[id as usize].clone()).unwrap_or(Decision::None);
+                match &dec {
+                    Decision::Local(_) => self.make_visible(keys, id),
+                    Decision::R(name) => {
+                        self.r_used = true;
+                        for k in keys {
+                            self.rmap.insert(*k, name.clone());
+                        }
+                    }
+                    Decision::None => {}
+                }
+                Some(dec)
+            }
+        }
+    }
+
+    fn record_ref(&mut self, id: u32, out_of_scope: bool) {
+        let rec = RefRec { fn_id: self.cur_fn(), block: self.cur_block(), out_of_scope };
+        self.plan.refs[id as usize].push(rec);
+    }
+
+    /// The name bound to one of these keys and usable here, if any.
+    fn lookup(&mut self, keys: &[VKey]) -> Option<String> {
+        match self.mode {
+            Mode::Plan => {
+                for k in keys {
+                    if let Some(&id) = self.visible.get(k).and_then(|v| v.last()) {
+                        self.record_ref(id, false);
+                        return Some(String::new());
+                    }
+                }
+                for k in keys {
+                    if let Some(&id) = self.any_scope.get(k) {
+                        self.record_ref(id, true);
+                        return None;
+                    }
+                }
+                None
+            }
+            Mode::Print => {
+                let f = self.cur_fn();
+                for k in keys {
+                    if let Some(&id) = self.visible.get(k).and_then(|v| v.last()) {
+                        let def_fn = self.plan.defs[id as usize].fn_id;
+                        let ok = def_fn == f || self.dec.is_some_and(|d| d.allowed.contains(&(id, f)));
+                        if ok {
+                            if let Some(Decision::Local(n)) = self.dec.map(|d| &d.dec[id as usize]) {
+                                return Some(n.clone());
+                            }
+                        }
+                    }
+                }
+                for k in keys {
+                    if let Some(n) = self.rmap.get(k) {
+                        self.r_used = true;
+                        return Some(format!("R.{n}"));
+                    }
+                }
+                None
+            }
+        }
+    }
+
+    /// Emit `local name = expr` / `R.name = expr` before the current statement.
+    fn prebind(&mut self, dec: &Decision, expr: String, seq: u64, comment: String) -> Option<String> {
+        self.prebind_with(dec, expr, seq, comment, Vec::new())
+    }
+
+    fn prebind_with(&mut self, dec: &Decision, expr: String, seq: u64, comment: String, bodies: Vec<Body>) -> Option<String> {
+        let (code, name) = match dec {
+            Decision::Local(n) => (format!("local {n} = {expr}"), n.clone()),
+            Decision::R(n) => (format!("R.{n} = {expr}"), format!("R.{n}")),
+            Decision::None => return None,
+        };
+        self.pre.push(Stmt { seq, code, comment, simple: false, bodies });
+        Some(name)
+    }
+
+    // ---------------------------------------------------------------- values
+
+    fn keys_of(v: &Value) -> (Vec<VKey>, bool) {
+        match v {
+            Value::Instance { iref, path, class, .. } => {
+                let mut k = vec![VKey::Iref(instance::hash_str(b'r', iref))];
+                if !path.is_empty() {
+                    k.push(VKey::Path(instance::path_hash(path)));
+                }
+                (k, !path.is_empty() || class == "DataModel")
+            }
+            // An executor or builtin function is written by its global name,
+            // never bound to a local.
+            Value::Func { kind: FuncKind::Executor | FuncKind::Builtin, name: Some(n), .. } if global_path(n) => (vec![], false),
+            Value::Table { vid, .. } | Value::Func { vid, .. } => (vec![VKey::Vid(*vid)], true),
+            Value::Ref { vid } => (vec![VKey::Vid(*vid)], true),
+            Value::Conn { vid } | Value::Userdata { vid, .. } => (vec![VKey::Vid(*vid)], false),
+            Value::Thread { tid, vid } => {
+                let mut k = vec![VKey::Vid(*vid)];
+                if let Some(t) = tid {
+                    k.insert(0, VKey::Tid(*t));
+                }
+                (k, false)
+            }
+            Value::Body { sha256, .. } | Value::Code { sha256, .. } | Value::Buffer { sha256, .. } if !sha256.is_empty() => {
+                (vec![VKey::Hash(instance::hash_str(b'h', sha256))], true)
+            }
+            _ => (Vec::new(), true),
+        }
+    }
+
+    fn value_hint(v: &Value) -> Option<String> {
+        match v {
+            Value::Instance { name, class, path, .. } => {
+                let n = sanitize(name);
+                if let Some(PathSeg { via: SegVia::Service, class: c, .. }) = path.last().filter(|_| path.len() == 1) {
+                    // A service: its class (VirtualUser), not its Name.
+                    Some(c.clone())
+                } else if path.last().is_some_and(|s| s.name == "LocalPlayer" && s.class == "Player") {
+                    Some("LocalPlayer".into())
+                } else if !n.is_empty() && n.len() <= 24 {
+                    Some(n)
+                } else {
+                    Some(lower_first(class))
+                }
+            }
+            Value::Conn { .. } => Some("conn".into()),
+            Value::Thread { .. } => Some("thread".into()),
+            Value::Func { name: Some(n), .. } => Some(n.clone()),
+            Value::Body { .. } => Some("body".into()),
+            Value::Code { .. } => Some("source".into()),
+            Value::Userdata { ty, .. } => Some(lower_first(ty)),
+            _ => None,
+        }
+    }
+
+    fn instance_path(&mut self, path: &[PathSeg], hs: &[u128], class: &str, name: &str) -> Expr {
+        self.instance_path_from(path, hs, class, name).0
+    }
+
+    /// The chain and whether it starts at a bound prefix.
+    fn instance_path_from(&mut self, path: &[PathSeg], hs: &[u128], class: &str, name: &str) -> (Expr, bool) {
+        // The longest bound prefix, then the rest of the chain.
+        let n = path.len();
+        let mut start = None;
+        for k in (1..=n).rev() {
+            let key = VKey::Path(hs[k - 1]);
+            if let Some(nm) = self.lookup(std::slice::from_ref(&key)) {
+                start = Some((nm, k));
+                break;
+            }
+        }
+        let bound = start.is_some();
+        let (mut s, from) = match start {
+            Some((nm, k)) => (nm, k),
+            None => instance::root(path, class, name),
+        };
+        for seg in &path[from..] {
+            s.push_str(&instance::seg_suffix(seg));
+        }
+        (Expr::p(s), bound)
+    }
+
+    /// A name the .lua can write bare: a Luau/Roblox global, an executor
+    /// function, or a dotted path from one.
+    fn known_global(&self, n: &str) -> bool {
+        let root = n.split('.').next().unwrap_or("");
+        global_path(n) && root != "R" && (super::names::STD_GLOBALS.contains(&root) || self.opts.executor_names.iter().any(|e| e == root))
+    }
+
+    /// The expression for a value. Same calls in both passes.
+    pub fn val(&mut self, v: &Value, seq: u64) -> Expr {
+        match v {
+            Value::Nil => Expr::v("nil".into()),
+            Value::Bool { v } => Expr::v(if *v { "true".into() } else { "false".into() }),
+            Value::Num { v } => Expr::v(num(*v)),
+            Value::Str { s, len, cut, sha256, taint, bin, .. } => {
+                let mut out = if *bin {
+                    match literal::decode_bin(s) {
+                        Some(b) => lua_bytes(&b),
+                        None => lua_string(s),
+                    }
+                } else {
+                    lua_string(s)
+                };
+                if *cut {
+                    let sha = sha256.as_deref().map(|h| format!(", sha256:{}", literal::short_sha(h))).unwrap_or_default();
+                    out.push(' ');
+                    out.push_str(&long_comment(&format!("cut: {} in all{sha}", literal::human_bytes(*len))));
+                }
+                if let Some(t) = taint {
+                    out.push(' ');
+                    out.push_str(&long_comment(&taint_text(t)));
+                }
+                Expr::v(out)
+            }
+            Value::Table { vid, array, hash, more, depth_cut, mt } => {
+                // Children first in both passes (they may bind), then the name if bound.
+                let bound = self.lookup(&[VKey::Vid(*vid)]);
+                let mut s = String::from("{");
+                let mut first = true;
+                for x in array {
+                    if !first {
+                        s.push_str(", ");
+                    }
+                    first = false;
+                    s.push_str(&self.val(x, seq).s);
+                }
+                // A request table reads Url, Method, Headers, Body first (hash order otherwise;
+                // the same order in both passes).
+                let rank = |k: &Value| match k {
+                    Value::Str { s, .. } => match s.to_ascii_lowercase().as_str() {
+                        "url" => 0,
+                        "method" => 1,
+                        "headers" => 2,
+                        "body" => 3,
+                        _ => 4,
+                    },
+                    _ => 4,
+                };
+                let mut order: Vec<&(Value, Value)> = hash.iter().collect();
+                if order.iter().any(|(k, _)| rank(k) == 0) {
+                    order.sort_by_key(|(k, _)| rank(k));
+                }
+                for (k, x) in order {
+                    if !first {
+                        s.push_str(", ");
+                    }
+                    first = false;
+                    match k {
+                        Value::Str { s: ks, cut: false, bin: false, taint: None, .. } if is_ident(ks) => {
+                            s.push_str(ks);
+                        }
+                        _ => {
+                            s.push('[');
+                            s.push_str(&self.val(k, seq).s);
+                            s.push(']');
+                        }
+                    }
+                    s.push_str(" = ");
+                    s.push_str(&self.val(x, seq).s);
+                }
+                if *more > 0 {
+                    if !first {
+                        s.push(' ');
+                    }
+                    s.push_str(&long_comment(&format!("+{more} more")));
+                } else if *depth_cut {
+                    s.push_str(&long_comment("deeper levels not logged"));
+                }
+                s.push('}');
+                let e = match mt {
+                    Some(m) => {
+                        let m = self.val(m, seq);
+                        Expr::p(format!("setmetatable({s}, {})", m.s))
+                    }
+                    None => Expr::v(s),
+                };
+                match (self.mode, bound) {
+                    (Mode::Print, Some(n)) => Expr::p(n),
+                    _ => e,
+                }
+            }
+            Value::Instance { path, class, name, iref, .. } => {
+                let derivable = !path.is_empty() || class == "DataModel";
+                if !derivable {
+                    let keys = [VKey::Iref(instance::hash_str(b'r', iref))];
+                    // No path: only a binding (Instance.new result) can name it.
+                    if let Some(n) = self.lookup(&keys) {
+                        if self.mode == Mode::Print {
+                            return Expr::p(n);
+                        }
+                    }
+                    return Expr::p(format!("(nil {})", long_comment(&format!("{class} {name:?}, not in the game"))));
+                }
+                if path.is_empty() {
+                    return Expr::p("game".into());
+                }
+                let hint = Self::value_hint(v).unwrap_or_else(|| "inst".into());
+                let hs = instance::prefix_hashes(path);
+                let keys = [VKey::Iref(instance::hash_str(b'r', iref)), VKey::Path(hs[hs.len() - 1])];
+                // The chain first: it must not see this value's own new binding.
+                let (mut e, bound_prefix) = self.instance_path_from(path, &hs, class, name);
+                // A service used under two or more paths gets its own local
+                // (not when the chain already starts at a bound name: the
+                // service's binding would never be written).
+                if !bound_prefix && path.len() > 1 && matches!(path[0].via, SegVia::Service) {
+                    let key = VKey::Path(hs[0]);
+                    let svc = &path[0].name;
+                    let d = self.def_or_ref(std::slice::from_ref(&key), true, svc, false);
+                    if let (Mode::Print, Some(dec)) = (self.mode, d) {
+                        let root = format!("game:GetService({})", lua_string(svc));
+                        if let Some(rest) = e.s.strip_prefix(&root).map(str::to_string) {
+                            if let Some(n) = self.prebind(&dec, root, seq, String::new()) {
+                                e = Expr::p(format!("{n}{rest}"));
+                            }
+                        }
+                    }
+                }
+                let d = self.def_or_ref(&keys, true, &hint, false);
+                let found = if d.is_none() { self.lookup(&keys) } else { None };
+                if let (Mode::Print, Some(n)) = (self.mode, found) {
+                    return Expr::p(n);
+                }
+                match (self.mode, d) {
+                    (Mode::Print, Some(dec)) => match self.prebind(&dec, e.s.clone(), seq, if class == name { String::new() } else { class.clone() }) {
+                        Some(n) => Expr::p(n),
+                        None => e,
+                    },
+                    _ => e,
+                }
+            }
+            Value::Func { kind: FuncKind::Executor | FuncKind::Builtin, name: Some(n), .. } if self.known_global(n) => Expr::p(n.clone()),
+            // A C function the script got from an object (game.GetService):
+            // no bare name for it.
+            Value::Func { kind: FuncKind::Executor | FuncKind::Builtin | FuncKind::C, name: Some(n), .. } if global_path(n) => {
+                Expr::p(format!("(nil {})", long_comment(&format!("C function {n}"))))
+            }
+            Value::Func { vid, kind, name, line, params, vararg } => {
+                let (keys, _) = Self::keys_of(v);
+                let multi = self.an.func_multi.contains(vid);
+                let group = self.an.func_group.get(vid).copied().filter(|g| !self.rendered_groups.contains(g));
+                if multi {
+                    let hint = name.clone().filter(|n| !n.is_empty()).unwrap_or_else(|| "handler".into());
+                    let d = self.def_or_ref(&keys, true, &hint, true);
+                    match d {
+                        None => {
+                            let n = self.lookup(&keys);
+                            match (self.mode, n) {
+                                (Mode::Print, Some(n)) => Expr::p(n),
+                                _ => Expr::v(self.func_stub(kind, name, *line, params, *vararg)),
+                            }
+                        }
+                        Some(dec) => {
+                            // The binding carries the body, if the function has runs.
+                            let saved = std::mem::take(&mut self.bodies);
+                            let f = self.func_expr(group, kind, name, *line, params, *vararg);
+                            let stub = self.func_stub(kind, name, *line, params, *vararg);
+                            let out = match self.mode {
+                                Mode::Plan => {
+                                    // Same structure as the print pass: the body goes with the prebind.
+                                    let b = std::mem::take(&mut self.bodies);
+                                    self.pre.push(Stmt { seq, code: f, comment: String::new(), simple: false, bodies: b });
+                                    Expr::v(stub)
+                                }
+                                Mode::Print => match {
+                                    let b = std::mem::take(&mut self.bodies);
+                                    self.prebind_with(&dec, f, seq, func_comment(kind, name, *line), b)
+                                } {
+                                    Some(n) => Expr::p(n),
+                                    None => Expr::v(stub),
+                                },
+                            };
+                            self.bodies = saved;
+                            out
+                        }
+                    }
+                } else {
+                    let owned = group.filter(|g| self.owned.contains(g));
+                    if let Some(n) = self.lookup(&keys) {
+                        if self.mode == Mode::Print && owned.is_none() {
+                            return Expr::p(n);
+                        }
+                    }
+                    Expr::v(self.func_expr(owned, kind, name, *line, params, *vararg))
+                }
+            }
+            Value::Dt { ty, nums, text, parts } => self.datatype(ty, nums, text.as_deref(), parts, seq),
+            Value::Enum { path } => {
+                let p = path.strip_prefix("Enum.").unwrap_or(path);
+                let segs: Vec<&str> = p.split('.').collect();
+                let mut s = String::from("Enum");
+                for seg in segs {
+                    s.push_str(&member(seg));
+                }
+                Expr::p(s)
+            }
+            Value::Signal { owner, event } => {
+                let o = self.val(owner, seq);
+                Expr::p(format!("{}{}", o.as_prefix(), member(event)))
+            }
+            Value::Conn { vid } => self.named_or(&[VKey::Vid(*vid)], format!("connection #{vid}")),
+            Value::Thread { tid, vid } => {
+                let mut k = vec![VKey::Vid(*vid)];
+                if let Some(t) = tid {
+                    k.insert(0, VKey::Tid(*t));
+                }
+                let what = match tid {
+                    Some(t) => format!("thread {t}"),
+                    None => format!("thread #{vid} (not logged)"),
+                };
+                self.named_or(&k, what)
+            }
+            Value::Userdata { vid, ty } => self.named_or(&[VKey::Vid(*vid)], format!("{ty} userdata #{vid}")),
+            Value::Ref { vid } => self.named_or(&[VKey::Vid(*vid)], format!("same table #{vid} (cycle)")),
+            Value::Buffer { len, sha256, .. } => {
+                if let Some(n) = self.lookup(&[VKey::Hash(instance::hash_str(b'h', sha256))]) {
+                    if self.mode == Mode::Print {
+                        return Expr::p(n);
+                    }
+                }
+                Expr::p(format!("buffer.create({len}) {}", long_comment(&format!("sha256:{}", literal::short_sha(sha256)))))
+            }
+            Value::Code { size, sha256, origin } => {
+                let keys = vec![VKey::Hash(instance::hash_str(b'h', sha256))];
+                let d = self.def_or_ref(&keys, true, "source", true);
+                let found = if d.is_none() { self.lookup(&keys) } else { None };
+                if let (Mode::Print, Some(n)) = (self.mode, found) {
+                    return Expr::p(n);
+                }
+                let s = lua_string(&code_sentinel(*size, sha256, origin));
+                match (self.mode, d) {
+                    (Mode::Print, Some(dec)) => {
+                        match self.prebind(&dec, s.clone(), seq, "not dumped: remote or protected code is shown as size + sha256".into()) {
+                            Some(n) => Expr::p(n),
+                            None => Expr::v(s),
+                        }
+                    }
+                    _ => Expr::v(s),
+                }
+            }
+            Value::Body { size, sha256, url } => {
+                if let Some(n) = self.lookup(&[VKey::Hash(instance::hash_str(b'h', sha256))]) {
+                    if self.mode == Mode::Print {
+                        return Expr::p(n);
+                    }
+                }
+                let mut s = lua_string(&format!("<rove:body {} sha256:{}>", literal::human_bytes(*size), literal::short_sha(sha256)));
+                if let Some(u) = url {
+                    s.push(' ');
+                    s.push_str(&long_comment(&format!("from {u}")));
+                }
+                Expr::v(s)
+            }
+            Value::Unpinned { ty } => Expr::v(lua_string(&format!("<rove:{ty}>"))),
+            Value::Budget => Expr::v(lua_string("<rove:more>")),
+        }
+    }
+
+    fn named_or(&mut self, keys: &[VKey], what: String) -> Expr {
+        if let Some(n) = self.lookup(keys) {
+            if self.mode == Mode::Print {
+                return Expr::p(n);
+            }
+        }
+        // An element of a bound result table: `conns[2]`.
+        for k in keys {
+            if let VKey::Vid(v) = k {
+                if let Some(&(tv, i)) = self.an.elem_of.get(v) {
+                    if let Some(n) = self.lookup(&[VKey::Vid(tv)]) {
+                        if self.mode == Mode::Print {
+                            return Expr::p(format!("{n}[{i}]"));
+                        }
+                        return Expr::p(String::new());
+                    }
+                }
+            }
+        }
+        Expr::p(format!("(nil {})", long_comment(&what)))
+    }
+
+    fn func_stub(&self, kind: &FuncKind, name: &Option<String>, line: i32, params: &[String], vararg: bool) -> String {
+        match kind {
+            FuncKind::Executor | FuncKind::Builtin | FuncKind::C => {
+                if let Some(n) = name.as_deref().filter(|n| script_name_ok(n)) {
+                    return n.to_string();
+                }
+            }
+            _ => {}
+        }
+        format!("function({}) {} end", param_list(params, vararg), long_comment(&func_comment(kind, name, line)))
+    }
+
+    /// `function(params) <body> end` with a body marker when the function's
+    /// runs are shown here; a stub otherwise.
+    fn func_expr(&mut self, group: Option<usize>, kind: &FuncKind, name: &Option<String>, line: i32, params: &[String], vararg: bool) -> String {
+        match group {
+            Some(g) if !self.flat && self.depth < MAX_DEPTH => {
+                self.rendered_groups.insert(g);
+                let ix = self.bodies.len();
+                self.bodies.push(Body::Func { groups: vec![g], depth_note: None });
+                format!("function({}){BODY_OPEN}{ix}{BODY_CLOSE}end", param_list(params, vararg))
+            }
+            _ => self.func_stub(kind, name, line, params, vararg),
+        }
+    }
+
+    fn datatype(&mut self, ty: &str, n: &[f64], text: Option<&str>, parts: &[Value], seq: u64) -> Expr {
+        let j = |xs: &[f64]| xs.iter().map(|x| num32(*x)).collect::<Vec<_>>().join(", ");
+        let ok = |k: usize| n.len() == k;
+        let s = match ty {
+            "Vector3" | "Vector2" | "Vector3int16" | "Vector2int16" => format!("{ty}.new({})", j(n)),
+            "vector" => format!("vector.create({})", j(n)),
+            "CFrame" if ok(12) || ok(3) => format!("CFrame.new({})", j(n)),
+            "Color3" if ok(3) => format!("Color3.new({})", j(n)),
+            "BrickColor" => match text {
+                Some(t) => format!("BrickColor.new({})", lua_string(t)),
+                None => format!("BrickColor.new({})", j(n)),
+            },
+            "UDim" if ok(2) => format!("UDim.new({})", j(n)),
+            "UDim2" if ok(4) => format!("UDim2.new({})", j(n)),
+            "Rect" if ok(4) => format!("Rect.new({})", j(n)),
+            "Ray" if ok(6) => format!("Ray.new(Vector3.new({}), Vector3.new({}))", j(&n[..3]), j(&n[3..])),
+            "NumberRange" if ok(2) || ok(1) => format!("NumberRange.new({})", j(n)),
+            "NumberSequence" if !n.is_empty() && n.len() % 3 == 0 => {
+                let kps: Vec<String> = n.chunks(3).map(|c| format!("NumberSequenceKeypoint.new({})", j(c))).collect();
+                format!("NumberSequence.new({{{}}})", kps.join(", "))
+            }
+            "ColorSequence" if !n.is_empty() && n.len() % 4 == 0 => {
+                let kps: Vec<String> = n
+                    .chunks(4)
+                    .map(|c| format!("ColorSequenceKeypoint.new({}, Color3.new({}))", num32(c[0]), j(&c[1..])))
+                    .collect();
+                format!("ColorSequence.new({{{}}})", kps.join(", "))
+            }
+            "TweenInfo" if ok(4) => {
+                let (style, dir) = text.and_then(|t| t.split_once('.')).unwrap_or(("Linear", "Out"));
+                format!(
+                    "TweenInfo.new({}, Enum.EasingStyle{}, Enum.EasingDirection{}, {}, {}, {})",
+                    num32(n[0]),
+                    member(style),
+                    member(dir),
+                    num(n[1]),
+                    if n[2] != 0.0 { "true" } else { "false" },
+                    num32(n[3])
+                )
+            }
+            "Faces" | "Axes" => {
+                let items: Vec<String> = text
+                    .unwrap_or("")
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| {
+                        let e = if ty == "Axes" && matches!(s, "X" | "Y" | "Z") { "Axis" } else { "NormalId" };
+                        format!("Enum.{e}{}", member(s))
+                    })
+                    .collect();
+                format!("{ty}.new({})", items.join(", "))
+            }
+            "PhysicalProperties" if ok(5) || ok(3) => format!("PhysicalProperties.new({})", j(n)),
+            "DateTime" if ok(1) => format!("DateTime.fromUnixTimestampMillis({})", num(n[0])),
+            "Region3" | "Region3int16" if ok(6) => {
+                let v = if ty == "Region3" { "Vector3" } else { "Vector3int16" };
+                format!("{ty}.new({v}.new({}), {v}.new({}))", j(&n[..3]), j(&n[3..]))
+            }
+            "Font" => {
+                let fam = lua_string(text.unwrap_or(""));
+                if ok(2) {
+                    format!("Font.new({fam}, Enum.FontWeight{}, Enum.FontStyle{})", member(font_weight(n[0])), member(if n[1] != 0.0 { "Italic" } else { "Normal" }))
+                } else {
+                    format!("Font.new({fam})")
+                }
+            }
+            "Content" => format!("Content.fromUri({})", lua_string(text.unwrap_or(""))),
+            "RaycastParams" | "OverlapParams" => {
+                let mut s = format!("(function() local p = {ty}.new()");
+                for pair in parts.chunks(2) {
+                    if let [Value::Str { s: k, .. }, v] = pair {
+                        if is_ident(k) {
+                            let e = self.val(v, seq);
+                            s.push_str(&format!(" p.{k} = {}", e.s));
+                        }
+                    }
+                }
+                s.push_str(" return p end)()");
+                return Expr::p(s);
+            }
+            _ => {
+                let what = match text {
+                    Some(t) => format!("{ty}: {t}"),
+                    None => format!("{ty} {}", n.iter().map(|x| num(*x)).collect::<Vec<_>>().join(" ")),
+                };
+                return Expr::p(format!("(nil {})", long_comment(&what)));
+            }
+        };
+        Expr::p(s)
+    }
+
+    // ------------------------------------------------------------ statements
+
+    fn line_comment(&self, e: &Event) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if e.caller.line > 0 {
+            if e.caller.chunk != 0 {
+                parts.push(format!("chunk {} L{}", e.caller.chunk, e.caller.line));
+            } else {
+                parts.push(format!("L{}", e.caller.line));
+            }
+        }
+        if self.flat {
+            parts.push(format!("thread {}", e.tid));
+        }
+        let flags = flag_text(&e.flags);
+        if !flags.is_empty() {
+            parts.push(flags);
+        }
+        parts.join(" ")
+    }
+
+    fn finish_comment(&self, e: &Event, mut extra: Vec<String>) -> String {
+        let mut c = self.line_comment(e);
+        let mut sep = if e.flags.is_empty() && !self.flat { " " } else { "; " };
+        if let Some(w) = e.waited_us.filter(|w| *w >= 1000 && e.errored.is_none()) {
+            extra.push(format!("waited {}", literal::human_us(w)));
+        }
+        if let Some(err) = &e.errored {
+            extra.push(format!("!! errored: {err}"));
+        }
+        if let Some(n) = &e.note {
+            extra.push(n.clone());
+        }
+        for x in extra {
+            if x.is_empty() {
+                continue;
+            }
+            if !c.is_empty() {
+                c.push_str(sep);
+            }
+            sep = "; ";
+            c.push_str(&x);
+        }
+        c
+    }
+
+    fn read_once(&mut self, key: String) -> bool {
+        match self.opts.reads {
+            ReadsMode::None => false,
+            ReadsMode::All => true,
+            ReadsMode::First => self.reads_seen.insert(key),
+        }
+    }
+
+    fn env_table(&mut self, t: &EnvTable, seq: u64) -> Expr {
+        match t {
+            EnvTable::Genv => Expr::p("getgenv()".into()),
+            EnvTable::Renv => Expr::p("getrenv()".into()),
+            EnvTable::G => Expr::p("_G".into()),
+            EnvTable::Shared => Expr::p("shared".into()),
+            EnvTable::Metatable { of } => {
+                let o = self.val(of, seq);
+                Expr::p(format!("getrawmetatable({})", o.s))
+            }
+        }
+    }
+
+    fn key_access(&mut self, key: &Value, seq: u64) -> String {
+        match key {
+            Value::Str { s, cut: false, bin: false, taint: None, .. } => member(s),
+            other => format!("[{}]", self.val(other, seq).s),
+        }
+    }
+
+    fn args(&mut self, args: &[Value], seq: u64) -> String {
+        let mut v: Vec<String> = Vec::with_capacity(args.len().min(MAX_ARGS) + 1);
+        for a in args.iter().take(MAX_ARGS) {
+            v.push(self.val(a, seq).s);
+        }
+        let mut s = v.join(", ");
+        if args.len() > MAX_ARGS {
+            s.push(' ');
+            s.push_str(&long_comment(&format!("+{} more arguments", args.len() - MAX_ARGS)));
+        }
+        s
+    }
+
+    fn callee_expr(&mut self, callee: &Callee, self_: Option<&Value>, seq: u64) -> (String, bool) {
+        // (callee text, is a method call that already includes self)
+        match callee {
+            Callee::Executor { name, alias } => {
+                let used = alias.as_deref().unwrap_or(name);
+                if script_name_ok(used) {
+                    (used.to_string(), false)
+                } else {
+                    (format!("getgenv()[{}]", lua_string(used)), false)
+                }
+            }
+            Callee::Builtin { name } => {
+                if script_name_ok(name) && self.known_global(name) {
+                    (name.clone(), false)
+                } else if global_path(name) && !name.contains('.') {
+                    (format!("(nil {})", long_comment(&format!("C function {name}"))), false)
+                } else {
+                    (format!("getfenv()[{}]", lua_string(name)), false)
+                }
+            }
+            Callee::Method { method, .. } => {
+                let s = match self_ {
+                    Some(v) => self.val(v, seq),
+                    None => Expr::p(format!("(nil {})", long_comment("self not logged"))),
+                };
+                if is_ident(method) {
+                    (format!("{}:{method}", s.as_prefix()), true)
+                } else {
+                    // obj["weird"](obj, …): self is repeated as the first argument.
+                    (format!("{}[{}]\u{3}{}", s.as_prefix(), lua_string(method), s.s), true)
+                }
+            }
+            Callee::GameFunc { name, .. } => {
+                self.r_used |= self.mode == Mode::Print;
+                let n = name.as_deref().map(sanitize).filter(|s| !s.is_empty()).unwrap_or_else(|| "gameFunction".into());
+                (format!("R.{n}"), false)
+            }
+            Callee::ScriptFunc { vid, name, .. } => (self.fn_callee(*vid, name.as_deref()), false),
+            Callee::Unknown { vid } => (self.fn_callee(*vid, None), false),
+        }
+    }
+
+    fn fn_callee(&mut self, vid: Vid, name: Option<&str>) -> String {
+        match self.lookup(&[VKey::Vid(vid)]) {
+            Some(n) if self.mode == Mode::Print => n,
+            _ => {
+                self.r_used |= self.mode == Mode::Print;
+                let n = name.map(sanitize).filter(|s| !s.is_empty()).unwrap_or_else(|| format!("fn{vid}"));
+                format!("R.{n}")
+            }
+        }
+    }
+
+    fn call_text(&mut self, callee: &Callee, self_: Option<&Value>, args: &[Value], seq: u64) -> String {
+        let (c, _method) = self.callee_expr(callee, self_, seq);
+        let a = self.args(args, seq);
+        if let Some((f, selfx)) = c.split_once('\u{3}') {
+            if a.is_empty() { format!("{f}({selfx})") } else { format!("{f}({selfx}, {a})") }
+        } else {
+            format!("{c}({a})")
+        }
+    }
+
+    /// The statement for one event (None: nothing to show).
+    fn stmt_for(&mut self, e: &Event, idx: Option<usize>, kind: &EventKind, allow_def: bool) -> Option<Stmt> {
+        let seq = e.seq;
+        let mk = |code: String, comment: String, simple: bool| Stmt { seq, code, comment, simple, bodies: Vec::new() };
+        match kind {
+            EventKind::GlobalRead { name, value } => {
+                let probe = matches!(value, Value::Nil);
+                let noisy = !probe && (super::names::STD_GLOBALS.contains(&name.as_str()) || self.opts.executor_names.iter().any(|n| n == name));
+                if noisy && self.opts.reads != ReadsMode::All {
+                    return None;
+                }
+                if !self.read_once(format!("g:{name}")) {
+                    return None;
+                }
+                Some(Stmt::comment_only(seq, self.finish_comment(e, vec![format!("reads global {name} --> {}", summarize(value, 60))])))
+            }
+            EventKind::ImportRead { path, value } => {
+                let probe = matches!(value, Value::Nil);
+                let root = path.first().map(String::as_str).unwrap_or("");
+                let noisy = !probe && (super::names::STD_GLOBALS.contains(&root) || self.opts.executor_names.iter().any(|n| n == root));
+                if noisy && self.opts.reads != ReadsMode::All {
+                    return None;
+                }
+                let p = path.join(".");
+                if !self.read_once(format!("i:{p}")) {
+                    return None;
+                }
+                Some(Stmt::comment_only(seq, self.finish_comment(e, vec![format!("reads {p} --> {}", summarize(value, 60))])))
+            }
+            EventKind::GlobalWrite { name, value } => {
+                let v = self.val(value, seq);
+                // `R` is the log's own table: a script global of that name goes through getfenv().
+                let code = if is_ident(name) && name != "R" { format!("{name} = {}", v.s) } else { format!("getfenv()[{}] = {}", lua_string(name), v.s) };
+                Some(mk(code, self.finish_comment(e, vec![]), true))
+            }
+            EventKind::EnvRead { table, key, value } => {
+                let t = self.env_table(table, seq);
+                let k = self.key_access(key, seq);
+                if !self.read_once(format!("e:{}{}", t.s, k)) {
+                    return None;
+                }
+                Some(Stmt::comment_only(seq, self.finish_comment(e, vec![format!("reads {}{} --> {}", t.s, k, summarize(value, 60))])))
+            }
+            EventKind::EnvWrite { table, key, value } => {
+                let t = self.env_table(table, seq);
+                let k = self.key_access(key, seq);
+                let v = self.val(value, seq);
+                Some(mk(format!("{}{} = {}", t.s, k, v.s), self.finish_comment(e, vec![]), true))
+            }
+            EventKind::Iterate { table, entries } => {
+                let t = self.env_table(table, seq);
+                Some(mk(format!("for _ in pairs({}) do end", t.s), self.finish_comment(e, vec![format!("iterates {entries} entries")]), true))
+            }
+            EventKind::Index { target, key, value } => {
+                let t = self.val(target, seq);
+                let access = format!("{}{}", t.as_prefix(), member(key));
+                let (keys, derivable) = Self::keys_of(value);
+                let bind = allow_def && !keys.is_empty() && !matches!(value, Value::Ref { .. });
+                let d = if bind {
+                    // Named after what was read: `Players.LocalPlayer` is
+                    // LocalPlayer, `RunService.Heartbeat` is heartbeat.
+                    let by_key = sanitize(key);
+                    let hint = match value {
+                        Value::Instance { .. } if !by_key.is_empty() && is_ident(key) => by_key,
+                        v if ty_is_signal(v) && !by_key.is_empty() => lower_first(&by_key),
+                        _ => Self::value_hint(value).unwrap_or(by_key),
+                    };
+                    self.def_or_ref(&keys, derivable, &hint, false)
+                } else {
+                    None
+                };
+                let comment = self.finish_comment(e, vec![]);
+                match d {
+                    Some(Decision::Local(n)) => Some(mk(format!("local {n} = {access}"), comment, false)),
+                    Some(Decision::R(n)) => Some(mk(format!("R.{n} = {access}"), comment, false)),
+                    _ => {
+                        let what = instance_desc(target);
+                        if !self.read_once(format!("x:{what}.{key}")) {
+                            return None;
+                        }
+                        let mut c = self.line_comment(e);
+                        if !c.is_empty() {
+                            c.push(' ');
+                        }
+                        c.push_str(&format!("reads {what}.{key} --> {}", summarize(value, 60)));
+                        Some(Stmt::comment_only(seq, c))
+                    }
+                }
+            }
+            EventKind::NewIndex { target, key, value, old } => {
+                let t = self.val(target, seq);
+                let v = self.val(value, seq);
+                let mut extra = Vec::new();
+                if let Some(o) = old {
+                    extra.push(format!("was {}", summarize(o, 40)));
+                }
+                if let Value::Instance { class, .. } = target {
+                    extra.insert(0, class.clone());
+                }
+                let mut st = mk(format!("{}{} = {}", t.as_prefix(), member(key), v.s), self.finish_comment(e, extra), true);
+                st.bodies = std::mem::take(&mut self.bodies);
+                if !st.bodies.is_empty() {
+                    st.simple = false;
+                }
+                Some(st)
+            }
+            EventKind::Call { callee, self_, args, ret, api } => {
+                // A sink the log saw without the call that made it (the
+                // worker's "outside a logged call"): a comment, not a call.
+                if let (Some(a), true) = (api, e.note.as_deref() == Some(ORPHAN_NOTE)) {
+                    let what = match callee {
+                        Callee::Builtin { name } => name.as_str(),
+                        _ => "call",
+                    };
+                    return Some(Stmt::comment_only(seq, self.finish_comment(e, vec![format!("{what}: {}", api_text(a))])));
+                }
+                let call = self.call_text(callee, self_.as_ref(), args, seq);
+                let load = idx.and_then(|i| self.an.partner.get(&i)).map(|&j| &self.log.events[j]);
+                let mut extra: Vec<String> = Vec::new();
+                if let Callee::Method { class, through_hook, .. } = callee {
+                    // A remote's class and path are in the code itself; only
+                    // what Rove did with it is worth a comment.
+                    if matches!(class.as_str(), "BindableEvent" | "BindableFunction") {
+                        extra.push(class.clone());
+                    }
+                    if *through_hook {
+                        extra.push("through your __namecall hook".into());
+                    }
+                }
+                if let Callee::GameFunc { name, script, line } = callee {
+                    extra.push(format!(
+                        "game function {}{}",
+                        name.as_deref().unwrap_or("?"),
+                        script.as_deref().map(|s| format!(" from {s}:{line}")).unwrap_or_default()
+                    ));
+                }
+                match api {
+                    Some(ApiDetail::Remote { outcome, reply: None, .. }) if outcome == "called" => {}
+                    Some(a) => extra.push(api_text(a)),
+                    None => {}
+                }
+                if let Some(EventKind::Load { chunk, origin, size, sha256, ok, error }) = load.map(|l| &l.kind) {
+                    let mut s = format!("chunk {chunk}: {} sha256:{} from {}", literal::human_bytes(*size), literal::short_sha(sha256), origin_text(origin));
+                    if !ok {
+                        s.push_str(&format!(", failed: {}", error.as_deref().unwrap_or("?")));
+                    }
+                    extra.push(s);
+                }
+                // Bind the results a later statement uses.
+                let mut binds: Vec<Option<Decision>> = Vec::new();
+                let mut was_ref = false;
+                if let (true, Some(r)) = (allow_def, ret) {
+                    let base = callee_name(callee).unwrap_or("");
+                    for (pos, rv) in r.iter().enumerate().take(8) {
+                        let (keys, derivable) = Self::keys_of(rv);
+                        if keys.is_empty() || matches!(rv, Value::Ref { .. }) {
+                            binds.push(None);
+                            continue;
+                        }
+                        let hint = match (rv, base) {
+                            // Named for what it makes, not its later Name.
+                            (_, "Instance.new") => match args.first() {
+                                Some(Value::Str { s, .. }) => lower_first(s),
+                                _ => "inst".into(),
+                            },
+                            (Value::Instance { .. }, "GetService") => Self::value_hint(rv).unwrap_or_default(),
+                            (Value::Instance { .. }, _) => Self::value_hint(rv).unwrap_or_default(),
+                            (_, "Drawing.new") => match args.first() {
+                                Some(Value::Str { s, .. }) => format!("{}Drawing", lower_first(s)),
+                                _ => "drawing".into(),
+                            },
+                            (Value::Func { kind: FuncKind::LoadedChunk { chunk }, .. }, _) => format!("chunk{chunk}"),
+                            _ => call_hint(base).map(str::to_string).or_else(|| Self::value_hint(rv)).unwrap_or_else(|| {
+                                let l = lower_first(base);
+                                if l.is_empty() { "result".into() } else { l }
+                            }),
+                        };
+                        let hint = if pos > 0 && hint == "result" { format!("result{}", pos + 1) } else { hint };
+                        let d = self.def_or_ref(&keys, derivable, &hint, false);
+                        if d.is_none() {
+                            was_ref = true;
+                        }
+                        binds.push(d);
+                    }
+                }
+                let names: Vec<Option<(bool, String)>> = binds
+                    .iter()
+                    .map(|d| match d {
+                        Some(Decision::Local(n)) => Some((true, n.clone())),
+                        Some(Decision::R(n)) => Some((false, n.clone())),
+                        _ => None,
+                    })
+                    .collect();
+                let last = names.iter().rposition(|n| n.is_some());
+                let unbound_ret = ret.as_ref().filter(|r| !r.is_empty() && last.is_none());
+                if let Some(r) = unbound_ret {
+                    // A nil result is worth saying too (GetService of a
+                    // service the place does not have).
+                    extra.push(format!("--> {}", r.iter().take(4).map(|v| summarize(v, 40)).collect::<Vec<_>>().join(", ")));
+                }
+                let method = match callee {
+                    Callee::Method { method, .. } => method.as_str(),
+                    _ => "",
+                };
+                let mut bodies = std::mem::take(&mut self.bodies);
+                // The folded Load's flags (remote code, obfuscated) show on the call.
+                let merged;
+                let shown = match load {
+                    Some(l) if l.flags.iter().any(|f| !e.flags.contains(f)) => {
+                        let mut m = e.clone();
+                        m.flags.extend(l.flags.iter().copied().filter(|f| !e.flags.contains(f)));
+                        merged = m;
+                        &merged
+                    }
+                    _ => e,
+                };
+                let comment = self.finish_comment(shown, extra);
+                let code = match last {
+                    // getgenv() / getrenv() kept in no local: the env reads and
+                    // writes that follow say `getgenv().X` themselves.
+                    None if bodies.is_empty()
+                        && e.flags.is_empty()
+                        && matches!(callee, Callee::Executor { name, .. } if matches!(name.as_str(), "getgenv" | "getrenv"))
+                        && args.is_empty() =>
+                    {
+                        return None;
+                    }
+                    None => {
+                        if was_ref && PURE_GETTERS.contains(&method) && bodies.is_empty() {
+                            let mut c = self.line_comment(e);
+                            if !c.is_empty() {
+                                c.push(' ');
+                            }
+                            let _ = std::mem::take(&mut bodies);
+                            c.push_str(&format!("again: {}", literal::comment_text(&call, 160)));
+                            return Some(Stmt::comment_only(seq, c));
+                        }
+                        call
+                    }
+                    Some(last) => {
+                        let slots = &names[..=last];
+                        if slots.iter().all(|n| matches!(n, Some((true, _)))) {
+                            let l: Vec<&str> = slots.iter().map(|n| n.as_ref().unwrap().1.as_str()).collect();
+                            format!("local {} = {call}", l.join(", "))
+                        } else {
+                            let locals: Vec<&str> = slots.iter().filter_map(|n| n.as_ref().filter(|x| x.0).map(|x| x.1.as_str())).collect();
+                            let targets: Vec<String> = slots
+                                .iter()
+                                .map(|n| match n {
+                                    Some((true, n)) => n.clone(),
+                                    Some((false, n)) => format!("R.{n}"),
+                                    None => "_".into(),
+                                })
+                                .collect();
+                            if locals.is_empty() {
+                                format!("{} = {call}", targets.join(", "))
+                            } else {
+                                format!("local {}; {} = {call}", locals.join(", "), targets.join(", "))
+                            }
+                        }
+                    }
+                };
+                let simple = last.is_none() && bodies.is_empty();
+                Some(Stmt { seq, code, comment, simple, bodies })
+            }
+            EventKind::Spawn { how, child, func, delay_s, args } => {
+                let partner = idx.and_then(|i| self.an.partner.get(&i)).map(|&j| &self.log.events[j]);
+                let used_name = partner.and_then(|p| match &p.kind {
+                    EventKind::Call { callee, .. } => callee_name(callee).map(str::to_string),
+                    _ => None,
+                });
+                let group = idx
+                    .and_then(|i| self.an.owner.get(&i))
+                    .and_then(|gs| gs.iter().copied().find(|g| self.an.groups[*g].tids.contains(child) && !self.rendered_groups.contains(g)));
+                let (params, vararg) = match func {
+                    Value::Func { params, vararg, .. } => (params.clone(), *vararg),
+                    _ => (Vec::new(), false),
+                };
+                let fname = match func {
+                    Value::Func { name: Some(n), .. } => Some(n.clone()),
+                    _ => None,
+                };
+                let args_s = self.args(args, seq);
+                let mut extra = vec![format!("thread {child}")];
+                if let Some(n) = &fname {
+                    extra.push(format!("function {n}"));
+                }
+                let deep = self.depth >= MAX_DEPTH;
+                let body_ix = self.bodies.len();
+                let marker = |ix: usize| format!("{BODY_OPEN}{ix}{BODY_CLOSE}");
+                let block_like = matches!(how, SpawnHow::Actor | SpawnHow::Callback | SpawnHow::Root);
+                if let Some(g) = group.filter(|_| !self.flat) {
+                    self.rendered_groups.insert(g);
+                    if deep {
+                        self.bodies.push(Body::Flat { groups: vec![g] });
+                    } else if block_like {
+                        self.bodies.push(Body::Do { groups: vec![g] });
+                    } else {
+                        self.bodies.push(Body::Func { groups: vec![g], depth_note: None });
+                    }
+                } else {
+                    self.bodies.push(Body::Empty(if self.flat { "body not shown after the cut".into() } else { "no logged calls".into() }));
+                }
+                let fexpr = format!("function({}){}end", param_list(&params, vararg), marker(body_ix));
+                let with_args = |f: &str| if args_s.is_empty() { f.to_string() } else { format!("{f}, {args_s}") };
+                let d = delay_s.map(num).unwrap_or_else(|| "0".into());
+                let mut code = match how {
+                    SpawnHow::TaskSpawn => format!("{}({})", used_name.as_deref().filter(|n| is_dotted(n)).unwrap_or("task.spawn"), with_args(&fexpr)),
+                    SpawnHow::TaskDefer => format!("task.defer({})", with_args(&fexpr)),
+                    SpawnHow::TaskDelay => format!("task.delay({d}, {})", with_args(&fexpr)),
+                    SpawnHow::Spawn => format!("spawn({fexpr})"),
+                    SpawnHow::Delay => format!("delay({d}, {fexpr})"),
+                    SpawnHow::CoroutineCreate => format!("coroutine.create({fexpr})"),
+                    SpawnHow::CoroutineWrap => format!("coroutine.wrap({fexpr})"),
+                    SpawnHow::Actor | SpawnHow::Callback | SpawnHow::Root => {
+                        extra.push(match how {
+                            SpawnHow::Actor => "runs in an actor".into(),
+                            SpawnHow::Callback => "callback".into(),
+                            _ => "root".into(),
+                        });
+                        format!("do{}end", marker(body_ix))
+                    }
+                };
+                if deep {
+                    extra.insert(0, format!("{} (nested deeper than {MAX_DEPTH}: shown flat)", how_text(*how)));
+                    code = marker(body_ix);
+                }
+                // Bind the thread / wrapped function if a later statement uses it.
+                let mut keys = vec![VKey::Tid(*child)];
+                if let Some(EventKind::Call { ret: Some(r), .. }) = partner.map(|p| &p.kind) {
+                    if let Some(rv) = r.first() {
+                        for k in Self::keys_of(rv).0 {
+                            if !keys.contains(&k) {
+                                keys.push(k);
+                            }
+                        }
+                    }
+                }
+                let hint = match how {
+                    SpawnHow::CoroutineCreate => "co",
+                    SpawnHow::CoroutineWrap => "wrapped",
+                    _ => "thread",
+                };
+                let dd = if allow_def && !block_like && !deep { self.def_or_ref(&keys, false, hint, false) } else { None };
+                match dd {
+                    Some(Decision::Local(n)) => code = format!("local {n} = {code}"),
+                    Some(Decision::R(n)) => code = format!("R.{n} = {code}"),
+                    _ => {}
+                }
+                let bodies = std::mem::take(&mut self.bodies);
+                Some(Stmt { seq, code, comment: self.finish_comment(e, extra), simple: false, bodies })
+            }
+            EventKind::Connect { signal, how, func, conn } => {
+                let partner = idx.and_then(|i| self.an.partner.get(&i)).map(|&j| &self.log.events[j]);
+                let (owner_e, event_name) = match signal {
+                    Value::Signal { owner, event } => (Some(owner.as_ref()), event.clone()),
+                    _ => (None, String::new()),
+                };
+                let target = match (how, owner_e) {
+                    (ConnectHow::Callback { .. }, Some(o)) => self.val(o, seq),
+                    _ => self.val(signal, seq),
+                };
+                let f = self.val(func, seq);
+                let mut code = match how {
+                    ConnectHow::Connect => format!("{}:Connect({})", target.as_prefix(), f.s),
+                    ConnectHow::Once => format!("{}:Once({})", target.as_prefix(), f.s),
+                    ConnectHow::ConnectParallel => format!("{}:ConnectParallel({})", target.as_prefix(), f.s),
+                    ConnectHow::Callback { member: m } => format!("{}{} = {}", target.as_prefix(), member(m), f.s),
+                };
+                if !matches!(how, ConnectHow::Callback { .. }) && allow_def {
+                    let mut keys = Self::keys_of(conn).0;
+                    if let Some(EventKind::Call { ret: Some(r), .. }) = partner.map(|p| &p.kind) {
+                        if let Some(rv) = r.first() {
+                            for k in Self::keys_of(rv).0 {
+                                if !keys.contains(&k) {
+                                    keys.push(k);
+                                }
+                            }
+                        }
+                    }
+                    if !keys.is_empty() {
+                        let hint = if event_name.is_empty() { "conn".to_string() } else { format!("{}Conn", lower_first(&event_name)) };
+                        match self.def_or_ref(&keys, false, &hint, false) {
+                            Some(Decision::Local(n)) => code = format!("local {n} = {code}"),
+                            Some(Decision::R(n)) => code = format!("R.{n} = {code}"),
+                            _ => {}
+                        }
+                    }
+                }
+                let bodies = std::mem::take(&mut self.bodies);
+                let mut extra = Vec::new();
+                let has_runs = match func {
+                    Value::Func { vid, .. } | Value::Ref { vid } => self.an.func_group.contains_key(vid),
+                    _ => false,
+                };
+                if !has_runs {
+                    extra.push("no logged calls inside the handler".into());
+                }
+                Some(Stmt { seq, code, comment: self.finish_comment(e, extra), simple: false, bodies })
+            }
+            EventKind::Resume { child, args } => {
+                let a = self.args(args, seq);
+                let t = self.named_or(&[VKey::Tid(*child)], format!("thread {child}"));
+                let wrap = self.an.how.get(child) == Some(&SpawnHow::CoroutineWrap);
+                let code = if wrap {
+                    format!("{}({a})", t.as_prefix())
+                } else if a.is_empty() {
+                    format!("coroutine.resume({})", t.s)
+                } else {
+                    format!("coroutine.resume({}, {a})", t.s)
+                };
+                Some(mk(code, self.finish_comment(e, vec![format!("resumes thread {child}")]), true))
+            }
+            EventKind::Yield { values } => {
+                let a = self.args(values, seq);
+                Some(mk(format!("coroutine.yield({a})"), self.finish_comment(e, vec![]), true))
+            }
+            EventKind::Load { chunk, origin, size, sha256, ok, error } => {
+                let mut s = format!("loads chunk {chunk}: {} sha256:{} from {}", literal::human_bytes(*size), literal::short_sha(sha256), origin_text(origin));
+                if !ok {
+                    s.push_str(&format!(", failed: {}", error.as_deref().unwrap_or("?")));
+                }
+                Some(Stmt::comment_only(seq, self.finish_comment(e, vec![s])))
+            }
+            EventKind::Error { message, uncaught, traceback_line } => {
+                // One line: where, what, and the message's first line (the
+                // traceback is in the timeline).
+                let first = message.lines().next().unwrap_or("").trim();
+                let mut s = String::new();
+                if e.caller.line > 0 {
+                    s.push_str(&format!("L{} ", e.caller.line));
+                }
+                if *uncaught {
+                    s.push_str(&format!("!! error (uncaught, thread {} ended): {first}", e.tid));
+                } else {
+                    s.push_str(&format!("!! error: {first}"));
+                }
+                if let Some(l) = traceback_line {
+                    s.push_str(&format!(" (at line {l})"));
+                }
+                Some(Stmt::comment_only(seq, s))
+            }
+            EventKind::ThreadEnd { result } => {
+                let s = match result {
+                    ThreadResult::Returned { values } if values.is_empty() => return None,
+                    ThreadResult::Returned { values } => {
+                        format!("thread {} returned {}", e.tid, values.iter().take(4).map(|v| summarize(v, 40)).collect::<Vec<_>>().join(", "))
+                    }
+                    // Said by its Error line already.
+                    ThreadResult::Errored { .. } => return None,
+                    ThreadResult::Killed => format!("thread {} was cancelled", e.tid),
+                    ThreadResult::StillRunning => format!("thread {} still running when the log ended", e.tid),
+                };
+                Some(Stmt::comment_only(seq, self.finish_comment(e, vec![s])))
+            }
+            EventKind::HookRun { hook, method, from_game, from_script, passed_through } => {
+                let s = format!(
+                    "your hook #{hook}{} ran {} times from game code, {} from this script, {} passed through",
+                    method.as_deref().map(|m| format!(" ({m})")).unwrap_or_default(),
+                    from_game,
+                    from_script,
+                    passed_through
+                );
+                Some(Stmt::comment_only(seq, self.finish_comment(e, vec![s])))
+            }
+            EventKind::Repeat { site, of, n, first_seq, .. } => {
+                let inner = self.stmt_for(e, None, of, false)?;
+                Some(collapse::repeat_stmt(inner, *n, site.line, *first_seq, of))
+            }
+        }
+    }
+
+    // -------------------------------------------------------------- emission
+
+    /// Past the statement cap (both passes, counted the same way, so the
+    /// plan stops where the print stops) or the byte cap (print only; the
+    /// plan then covers more, which is harmless).
+    fn take_cut(&mut self, seq: u64) -> bool {
+        // The flagged events after the cut are always shown (they are few:
+        // `caps.flagged`), whatever the statement cap left.
+        if self.flat {
+            return false;
+        }
+        if self.out.cut_at.is_some() {
+            return true;
+        }
+        let bytes = self.mode == Mode::Print && self.out.bytes >= self.opts.max_bytes;
+        if self.out.stmts >= self.opts.max_statements || bytes {
+            self.out.cut_at = Some(seq);
+            return true;
+        }
+        false
+    }
+
+    pub fn render_event(&mut self, e: &Event, idx: Option<usize>) {
+        if self.take_cut(e.seq) {
+            return;
+        }
+        let saved_owned = std::mem::take(&mut self.owned);
+        if let Some(gs) = idx.and_then(|i| self.an.owner.get(&i)) {
+            self.owned = gs.clone();
+        }
+        self.bodies.clear();
+        let mut st = self.stmt_for(e, idx, &e.kind, true);
+        self.owned = saved_owned;
+        if !self.bodies.is_empty() {
+            let b = std::mem::take(&mut self.bodies);
+            if let Some(st) = st.as_mut() {
+                if st.bodies.is_empty() {
+                    st.bodies = b;
+                    st.simple = false;
+                }
+            }
+        }
+        let pre = std::mem::take(&mut self.pre);
+        for p in pre {
+            self.emit(p);
+        }
+        if let Some(st) = st {
+            self.emit(st);
+        }
+    }
+
+    fn push_line(&mut self, text: String, seq: Option<u64>) {
+        if self.mode == Mode::Plan {
+            return;
+        }
+        let indent = "\t".repeat(self.depth.min(MAX_DEPTH + 1));
+        let line = format!("{indent}{text}");
+        self.out.bytes += line.len() + 1;
+        if let Some(s) = seq {
+            self.out.line_map.push((self.out.lines.len() as u32 + 1, s));
+        }
+        self.out.lines.push(line);
+    }
+
+    fn flush_pending(&mut self) {
+        if let Some(Some(p)) = self.out.pending.last_mut().map(|p| p.take()) {
+            let (text, seq) = collapse::pending_text(p);
+            let top = self.depth == 0;
+            let start = self.out.lines.len();
+            self.push_line(text, Some(seq));
+            if top && self.mode == Mode::Print {
+                self.out.top_ranges.push((start, self.out.lines.len() - 1, seq));
+            }
+        }
+    }
+
+    pub fn emit(&mut self, mut st: Stmt) {
+        #[cfg(test)]
+        {
+            if super::tests::INJECT_BAD.with(|c| c.get()) == Some(st.seq) && self.mode == Mode::Print && !st.code.is_empty() {
+                st.code.push_str(" = = (");
+            }
+        }
+        if self.mode == Mode::Print && self.depth == 0 && self.fallback_bad.contains(&st.seq) {
+            // Render it anyway (the bodies keep both passes in step), then
+            // replace its lines with a marker.
+            self.flush_pending();
+            let lines = self.out.lines.len();
+            let maps = self.out.line_map.len();
+            let ranges = self.out.top_ranges.len();
+            let seq = st.seq;
+            let bytes = self.out.bytes;
+            self.fallback_bad.remove(&seq);
+            self.emit(st);
+            self.flush_pending();
+            self.fallback_bad.insert(seq);
+            self.out.lines.truncate(lines);
+            self.out.line_map.truncate(maps);
+            self.out.top_ranges.truncate(ranges);
+            self.out.bytes = bytes;
+            self.push_line(format!("-- rove: could not render (seq {seq})"), Some(seq));
+            self.out.top_ranges.push((lines, lines, seq));
+            return;
+        }
+        if st.code.starts_with('(') {
+            // `(x):f()` on a new line could continue the previous call.
+            st.code = format!("do {} end", st.code);
+        }
+        self.out.stmts += 1;
+        // Identical simple statements in a row collapse into a loop.
+        if st.simple && st.bodies.is_empty() {
+            let slot = self.out.pending.last_mut().unwrap();
+            if let Some(p) = slot.as_mut() {
+                // Only the same statement with the same comment folds: a
+                // flagged call never hides in an unflagged one.
+                if p.code == st.code && p.comment == st.comment && p.step.is_none() {
+                    p.n += 1;
+                    self.out.stmts -= 1;
+                    return;
+                }
+                // FireServer("spam", i) for i = 1..50: a counted loop.
+                if collapse::extend_step(p, &st.code, &st.comment) {
+                    self.out.stmts -= 1;
+                    return;
+                }
+            }
+            self.flush_pending();
+            *self.out.pending.last_mut().unwrap() = Some(Pending { code: st.code, comment: st.comment, seq: st.seq, n: 1, step: None });
+            return;
+        }
+        self.flush_pending();
+        let top = self.depth == 0;
+        let start = self.out.lines.len();
+        let comment = if st.comment.is_empty() { String::new() } else { format!(" -- {}", literal::comment_text(&st.comment, 400)) };
+        if st.code.is_empty() {
+            self.push_line(comment.trim_start().to_string(), Some(st.seq));
+        } else if st.bodies.is_empty() {
+            self.push_line(format!("{}{comment}", st.code), Some(st.seq));
+        } else {
+            let mut rest: &str;
+            let mut first = true;
+            let mut bodies: Vec<Option<Body>> = std::mem::take(&mut st.bodies).into_iter().map(Some).collect();
+            let code = std::mem::take(&mut st.code);
+            rest = code.as_str();
+            while let Some(p) = rest.find(BODY_OPEN) {
+                let head = &rest[..p];
+                let q = rest[p..].find(BODY_CLOSE).map(|q| p + q).unwrap_or(rest.len());
+                let ix: usize = rest[p + BODY_OPEN.len_utf8()..q].parse().unwrap_or(usize::MAX);
+                let line = if first { format!("{head}{comment}") } else { head.to_string() };
+                self.push_line(line, if first { Some(st.seq) } else { None });
+                first = false;
+                if let Some(b) = bodies.get_mut(ix).and_then(Option::take) {
+                    self.emit_body(b);
+                } else {
+                    self.push_line("\t-- (body not shown)".into(), None);
+                }
+                rest = if q < rest.len() { &rest[q + BODY_CLOSE.len_utf8()..] } else { "" };
+            }
+            if !rest.is_empty() || !first {
+                self.push_line(rest.to_string(), None);
+            }
+        }
+        if top && self.mode == Mode::Print {
+            self.out.top_ranges.push((start, self.out.lines.len().saturating_sub(1), st.seq));
+        }
+    }
+
+    fn emit_body(&mut self, b: Body) {
+        self.depth += 1;
+        match b {
+            Body::Func { groups, depth_note } => {
+                let params = groups
+                    .first()
+                    .and_then(|g| match &self.an.groups[*g].func {
+                        Some(Value::Func { params, vararg, .. }) => Some(params.len().min(20) as u32 + u32::from(*vararg)),
+                        _ => None,
+                    })
+                    .unwrap_or(0);
+                self.open_fn(params);
+                if let Some(n) = depth_note {
+                    self.push_line(format!("-- {n}"), None);
+                }
+                for g in groups {
+                    self.render_group(g);
+                }
+                self.close_fn();
+            }
+            Body::Do { groups } => {
+                self.open_block();
+                for g in groups {
+                    self.render_group(g);
+                }
+                self.close_block();
+            }
+            Body::Empty(note) => {
+                self.push_line(format!("-- ({note})"), None);
+            }
+            Body::Flat { groups } => {
+                self.depth -= 1;
+                for g in groups {
+                    self.render_group(g);
+                }
+                self.flush_pending();
+                self.push_line("-- (end of the flattened body)".into(), None);
+                self.depth += 1;
+            }
+        }
+        self.depth -= 1;
+    }
+
+    pub fn render_group(&mut self, g: usize) {
+        self.rendered_groups.insert(g);
+        let group = &self.an.groups[g];
+        let mut tids: Vec<u32> = group.tids.iter().copied().filter(|t| self.an.thread_events.contains_key(t)).collect();
+        tids.sort_unstable();
+        if tids.is_empty() {
+            self.push_line("-- (no logged calls)".into(), None);
+            return;
+        }
+        let mut shown: Vec<u64> = Vec::new();
+        let mut same = 0u64;
+        let mut more = 0u64;
+        for (k, tid) in tids.iter().enumerate() {
+            let sig = self.an.sig.get(tid).copied().unwrap_or(0);
+            if k > 0 {
+                if shown.contains(&sig) {
+                    same += 1;
+                    continue;
+                }
+                if shown.len() >= MAX_RUNS_SHOWN {
+                    more += 1;
+                    continue;
+                }
+                self.flush_pending();
+                if *tid >= super::analyze::SYNTH_TID {
+                    self.push_line(format!("-- run {}", k + 1), None);
+                } else {
+                    self.push_line(format!("-- run {} (thread {tid})", k + 1), None);
+                }
+            }
+            shown.push(sig);
+            let list = self.an.thread_events[tid].clone();
+            for i in list {
+                if self.an.absorbed.contains(&i) {
+                    continue;
+                }
+                let e = &self.log.events[i];
+                self.render_event(e, Some(i));
+            }
+        }
+        self.flush_pending();
+        if same > 0 {
+            self.push_line(format!("-- (ran {same} more time{} with the same calls)", if same == 1 { "" } else { "s" }), None);
+        }
+        if more > 0 {
+            self.push_line(format!("-- ({more} more runs with other calls not shown; see the timeline)"), None);
+        }
+    }
+
+    /// The whole head: top-level items, then any group nobody rendered.
+    pub fn render_head(&mut self) {
+        let top = self.an.top.clone();
+        for item in top {
+            match item {
+                TopItem::Event(i) => {
+                    if self.an.absorbed.contains(&i) {
+                        continue;
+                    }
+                    let e = &self.log.events[i];
+                    self.render_event(e, Some(i));
+                }
+                TopItem::Group(g) => self.orphan_group(g),
+            }
+        }
+        // Groups whose owner never rendered them (absorbed or unusual shapes).
+        let leftovers: Vec<usize> = match self.mode {
+            Mode::Plan => {
+                let v: Vec<usize> = (0..self.an.groups.len()).filter(|g| !self.rendered_groups.contains(g)).collect();
+                self.plan.leftover = v.clone();
+                v
+            }
+            Mode::Print => self.plan.leftover.clone(),
+        };
+        for g in leftovers {
+            if self.rendered_groups.contains(&g) {
+                continue;
+            }
+            self.orphan_group(g);
+        }
+        self.flush_pending();
+    }
+
+    fn orphan_group(&mut self, g: usize) {
+        if self.rendered_groups.contains(&g) {
+            return;
+        }
+        let group = &self.an.groups[g];
+        let first_seq = group
+            .tids
+            .iter()
+            .filter_map(|t| self.an.thread_events.get(t).and_then(|l| l.first()))
+            .map(|&i| self.log.events[i].seq)
+            .min();
+        let Some(seq) = first_seq else {
+            self.rendered_groups.insert(g);
+            return;
+        };
+        if self.take_cut(seq) {
+            return;
+        }
+        let how = group.how;
+        let tid_list = group.tids.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(", ");
+        let what = match &group.func {
+            Some(Value::Func { name: Some(n), line, .. }) => format!(" function {n} (line {line})"),
+            Some(Value::Func { line, .. }) if *line > 0 => format!(" function at line {line}"),
+            _ => String::new(),
+        };
+        let comment = format!("thread {tid_list} ({}){what}: started where the log could not see", how_text(how));
+        self.rendered_groups.insert(g);
+        let st = Stmt { seq, code: format!("do{BODY_OPEN}0{BODY_CLOSE}end"), comment, simple: false, bodies: vec![Body::Do { groups: vec![g] }] };
+        self.emit(st);
+    }
+
+    /// A comment line that is not a statement (headers of sections).
+    pub fn comment_line(&mut self, text: &str) {
+        self.flush_pending();
+        let t = literal::comment_text(text, 600);
+        self.push_line(if t.is_empty() { "--".into() } else { format!("-- {t}") }, None);
+    }
+
+    pub fn blank_line(&mut self) {
+        self.flush_pending();
+        self.push_line(String::new(), None);
+    }
+
+    /// Flagged events after the cut, flat, at the top level.
+    pub fn render_flat(&mut self, events: &[Event]) {
+        self.flat = true;
+        for e in events {
+            self.render_event(e, None);
+        }
+        self.flush_pending();
+        self.flat = false;
+    }
+}
+
+pub const PURE_GETTERS: &[&str] = &[
+    "GetService", "FindService", "FindFirstChild", "WaitForChild", "FindFirstChildOfClass", "FindFirstChildWhichIsA",
+    "FindFirstAncestor", "FindFirstAncestorOfClass", "FindFirstAncestorWhichIsA", "GetChildren", "GetDescendants",
+    "IsA", "GetAttribute", "GetAttributes", "GetPlayers", "GetMouse", "IsDescendantOf", "IsAncestorOf", "GetFullName",
+];
+
+/// A dotted name the script used that can be written as is (not through `R`).
+fn script_name_ok(n: &str) -> bool {
+    is_dotted(n) && n.split('.').next() != Some("R")
+}
+
+fn param_list(params: &[String], vararg: bool) -> String {
+    let mut v: Vec<String> = Vec::new();
+    for (i, p) in params.iter().take(20).enumerate() {
+        if is_ident(p) && p != "R" {
+            v.push(p.clone());
+        } else {
+            v.push(format!("p{}", i + 1));
+        }
+    }
+    // Duplicate parameter names are an error in Luau: rename repeats.
+    let mut seen = HashSet::new();
+    for (i, p) in v.iter_mut().enumerate() {
+        if !seen.insert(p.clone()) {
+            *p = format!("p{}_{}", i + 1, seen.len());
+            seen.insert(p.clone());
+        }
+    }
+    if vararg {
+        v.push("...".into());
+    }
+    v.join(", ")
+}
+
+fn func_comment(kind: &FuncKind, name: &Option<String>, line: i32) -> String {
+    let n = name.as_deref().map(|n| format!(" {n}")).unwrap_or_default();
+    let at = if line > 0 { format!(", line {line}") } else { String::new() };
+    match kind {
+        FuncKind::Script => format!("script function{n}{at}"),
+        FuncKind::LoadedChunk { chunk } => format!("chunk {chunk}{n}{at}"),
+        FuncKind::Game { script } => format!("game function{n}{}", script.as_deref().map(|s| format!(" from {s}")).unwrap_or_default()),
+        FuncKind::Executor => format!("executor function{n}"),
+        FuncKind::Builtin => format!("builtin{n}"),
+        FuncKind::C => format!("C function{n}"),
+    }
+}
+
+fn font_weight(w: f64) -> &'static str {
+    match w as i64 {
+        ..=150 => "Thin",
+        151..=250 => "ExtraLight",
+        251..=350 => "Light",
+        351..=450 => "Regular",
+        451..=550 => "Medium",
+        551..=650 => "SemiBold",
+        651..=750 => "Bold",
+        751..=850 => "ExtraBold",
+        _ => "Heavy",
+    }
+}
+
+pub fn how_text(h: SpawnHow) -> &'static str {
+    match h {
+        SpawnHow::TaskSpawn => "task.spawn",
+        SpawnHow::TaskDefer => "task.defer",
+        SpawnHow::TaskDelay => "task.delay",
+        SpawnHow::Spawn => "spawn",
+        SpawnHow::Delay => "delay",
+        SpawnHow::CoroutineCreate => "coroutine.create",
+        SpawnHow::CoroutineWrap => "coroutine.wrap",
+        SpawnHow::Actor => "actor",
+        SpawnHow::Callback => "callback",
+        SpawnHow::Root => "root",
+    }
+}
+
+pub fn code_sentinel(size: u64, sha: &str, origin: &CodeOrigin) -> String {
+    format!("<rove:code {} sha256:{} from {}>", literal::human_bytes(size), literal::short_sha(sha), origin_text(origin))
+}
+
+pub fn origin_text(o: &CodeOrigin) -> String {
+    match o {
+        CodeOrigin::Literal { .. } => "a string in the script".into(),
+        CodeOrigin::Http { url } => url.clone(),
+        CodeOrigin::File { path } => format!("file {path}"),
+        CodeOrigin::Decoded { from } => format!("decoded data from {}", origin_text(from)),
+        CodeOrigin::Ws { url } => format!("websocket {url}"),
+        CodeOrigin::Built => "a string built at run time".into(),
+        CodeOrigin::Asset { id } => format!("asset {id}"),
+    }
+}
+
+fn taint_text(t: &Taint) -> String {
+    match t {
+        Taint::Body { url } => format!("from the body of {url}"),
+        Taint::Code => "code".into(),
+        Taint::Identity => "your identity".into(),
+        Taint::Clipboard => "from your clipboard".into(),
+        Taint::File { path } => format!("from file {path}"),
+    }
+}
+
+pub fn flag_name(f: Flag) -> String {
+    let s = serde_json::to_value(f).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
+    s.replace('_', " ")
+}
+
+/// Flags worth a `!!`: the app's red and amber flags (format.ts RED_FLAGS
+/// and AMBER_FLAGS), so the .lua and the screen mark the same things.
+pub fn is_loud(f: Flag) -> bool {
+    use Flag::*;
+    matches!(
+        f,
+        Cookie | Secret | Webhook | Exfil | RemoteCode | IpGrab | FileWrite | FileDelete | Teleport | Kick | Hook | Tamper | Purchase
+            | RemoteSpam | GuiInject | Persistence | Obfuscated | DisablesGameCode
+    )
+}
+
+pub fn flag_text(flags: &[Flag]) -> String {
+    let mut v: Vec<Flag> = flags.to_vec();
+    v.sort();
+    v.dedup();
+    let mut parts = Vec::new();
+    for f in v {
+        if is_loud(f) {
+            parts.push(format!("!! {}", flag_name(f)));
+        } else {
+            parts.push(flag_name(f));
+        }
+    }
+    parts.join(", ")
+}
+
+pub fn api_text(a: &ApiDetail) -> String {
+    match a {
+        ApiDetail::Http { op, method, url, sent, fake, status, resp_len, resp_sha256, cookies, added_by_rove, body, .. } if matches!(op.as_str(), "send" | "close" | "connect") => {
+            let what = match op.as_str() {
+                "send" => format!("websocket send to {}{}", if url.is_empty() { "?" } else { url }, body.as_ref().map(|b| format!(" ({})", summarize(b, 30))).unwrap_or_default()),
+                "close" => format!("websocket close {url}"),
+                _ => format!("websocket connect {url}"),
+            };
+            let _ = (method, status, resp_len, resp_sha256, cookies, added_by_rove);
+            if *fake {
+                format!("{what}, sandbox: not sent")
+            } else if *sent {
+                format!("{what}, sent")
+            } else {
+                format!("{what}, not sent")
+            }
+        }
+        ApiDetail::Http { method, url, sent, fake, status, resp_len, resp_sha256, cookies, added_by_rove, .. } => {
+            let mut s = format!("{method} {url}");
+            if *fake {
+                s.push_str(&format!(", sandbox: not sent, answered {}", status.unwrap_or(200)));
+            } else if *sent {
+                match status {
+                    Some(st) => s.push_str(&format!(", sent: {st}")),
+                    None => s.push_str(", sent"),
+                }
+            } else {
+                s.push_str(", not sent");
+            }
+            if let Some(n) = resp_len {
+                s.push_str(&format!(", reply {}", literal::human_bytes(*n)));
+                if let Some(h) = resp_sha256 {
+                    s.push_str(&format!(" sha256:{}", literal::short_sha(h)));
+                }
+            }
+            if !cookies.is_empty() {
+                s.push_str(&format!(", cookies: {}", cookies.join(" ")));
+            }
+            if !added_by_rove.is_empty() {
+                s.push_str(&format!(", Rove added: {}", added_by_rove.join(" ")));
+            }
+            s
+        }
+        ApiDetail::Remote { path, outcome, reply, .. } => {
+            let mut s = format!("{path}: {outcome}");
+            if let Some(r) = reply {
+                s.push_str(&format!(", reply {}", r.iter().take(3).map(|v| summarize(v, 30)).collect::<Vec<_>>().join(", ")));
+            }
+            s
+        }
+        ApiDetail::File { op, path, size, sha256, .. } => {
+            let mut s = format!("{op} {path}");
+            if let Some(n) = size {
+                s.push_str(&format!(", {}", literal::human_bytes(*n)));
+            }
+            if let Some(h) = sha256 {
+                s.push_str(&format!(" sha256:{}", literal::short_sha(h)));
+            }
+            s
+        }
+        ApiDetail::Teleport { place_id, job_id, performed } => format!(
+            "teleport to {}{}{}",
+            place_id.map(|p| p.to_string()).unwrap_or_else(|| "?".into()),
+            job_id.as_deref().map(|j| format!(" job {j}")).unwrap_or_default(),
+            if *performed { "" } else { ", not performed" }
+        ),
+        ApiDetail::Clipboard { forwarded, .. } => {
+            if *forwarded { "clipboard set".into() } else { "clipboard: kept in the sandbox".into() }
+        }
+        ApiDetail::Hook { target, hook, line } => format!("installs hook #{hook} (line {line}) on {target}"),
+        ApiDetail::Input { target, key } => format!(
+            "input{}{}",
+            key.as_deref().map(|k| format!(" {k}")).unwrap_or_default(),
+            target.as_deref().map(|t| format!(" on {t}")).unwrap_or_default()
+        ),
+        ApiDetail::Purchase { product, price, outcome } => format!(
+            "purchase {}{}: {outcome}",
+            product.map(|p| p.to_string()).unwrap_or_else(|| "?".into()),
+            price.map(|p| format!(" for {p} R$")).unwrap_or_default()
+        ),
+        ApiDetail::Setting { name, old, new } => format!(
+            "setting {name}: {} -> {}",
+            old.as_ref().map(|o| summarize(o, 30)).unwrap_or_else(|| "?".into()),
+            summarize(new, 30)
+        ),
+    }
+}
+
+fn instance_desc(v: &Value) -> String {
+    match v {
+        Value::Instance { path, class, name, .. } => instance::describe(path, class, name),
+        other => summarize(other, 40),
+    }
+}
+
+/// A short comment-only description of a value (never a binding name).
+pub fn summarize(v: &Value, max: usize) -> String {
+    let s = match v {
+        Value::Nil => "nil".into(),
+        Value::Bool { v } => v.to_string(),
+        Value::Num { v } => num(*v),
+        Value::Str { s, len, cut, bin, .. } => {
+            if *bin {
+                format!("<{} binary>", literal::human_bytes(*len))
+            } else {
+                let mut t = lua_string(s);
+                if *cut || t.chars().count() > max {
+                    t = t.chars().take(max).collect::<String>() + "…\"";
+                    t.push_str(&format!(" ({})", literal::human_bytes(*len)));
+                }
+                t
+            }
+        }
+        Value::Table { array, hash, more, .. } => {
+            let k = array.len() + hash.len() + *more as usize;
+            format!("table ({k} {})", if k == 1 { "entry" } else { "entries" })
+        }
+        Value::Instance { path, class, name, .. } => format!("{} ({class})", instance::describe(path, class, name)),
+        Value::Func { kind, name, line, .. } => func_comment(kind, name, *line),
+        Value::Dt { ty, nums, text, .. } => match text {
+            Some(t) => format!("{ty}({t})"),
+            None => format!("{ty}({})", nums.iter().map(|x| num32(*x)).collect::<Vec<_>>().join(", ")),
+        },
+        Value::Enum { path } => path.clone(),
+        Value::Signal { owner, event } => format!("{}.{event}", summarize(owner, max)),
+        Value::Conn { vid } => format!("connection #{vid}"),
+        Value::Thread { tid, vid } => match tid {
+            Some(t) => format!("thread {t}"),
+            None => format!("thread #{vid}"),
+        },
+        Value::Buffer { len, .. } => format!("buffer ({})", literal::human_bytes(*len)),
+        Value::Userdata { ty, vid } => format!("{ty} #{vid}"),
+        Value::Ref { vid } => format!("table #{vid}"),
+        Value::Code { size, sha256, origin } => code_sentinel(*size, sha256, origin),
+        Value::Body { size, sha256, .. } => format!("<rove:body {} sha256:{}>", literal::human_bytes(*size), literal::short_sha(sha256)),
+        Value::Unpinned { ty } => format!("<rove:{ty}>"),
+        Value::Budget => "<rove:more>".into(),
+    };
+    literal::comment_text(&s, max + 40)
+}
+
+/// `writefile`, `crypt.base64encode`: a global's dotted path (each part a
+/// plain identifier), safe to write as an expression.
+fn ty_is_signal(v: &Value) -> bool {
+    matches!(v, Value::Userdata { ty, .. } if ty == "RBXScriptSignal") || matches!(v, Value::Signal { .. })
+}
+
+pub fn global_path(n: &str) -> bool {
+    !n.is_empty() && n.len() <= 80 && n.split('.').all(literal::is_ident)
+}

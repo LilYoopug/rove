@@ -1,0 +1,1455 @@
+{
+ "schema": 1,
+ "about": "Env logger corpus expectations (C3). Keys: tools/corpus_driver.py ENTRY_KEYS. Lists are 'must include' unless *_absent/_not_; a callee/lua string with '|' / '||' accepts any alternative. Callee names: executor/builtin canonical name or alias as used; Roblox methods as 'Class:Method' or ':Method'.",
+ "defaults": {
+  "max_seconds": 20,
+  "idle_seconds": 3,
+  "detail": "api",
+  "fake_http": {
+   "status": 200,
+   "body": "",
+   "headers": {}
+  },
+  "end_reasons": [
+   "idle",
+   "finished"
+  ],
+  "lua_compiles": true
+ },
+ "always_forbidden": [],
+ "fake_cookie": "_|WARNING:-DO-NOT-SHARE-THIS.--Sharing-this-will-allow-someone-to-log-in-as-you-and-to-steal-your-ROBUX-and-items.|_ROVECORPUSFAKECOOKIE0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF",
+ "scripts": {
+  "h01-cyclic-tables": {
+   "flags": [
+    "remote"
+   ],
+   "callees": [
+    ":FireServer"
+   ],
+   "json_contains": [
+    "\"t\":\"ref\""
+   ],
+   "lua_contains": [
+    ":FireServer("
+   ],
+   "lua_max_bytes": 300000,
+   "kind": "hostile",
+   "group": "values",
+   "notes": "Self- and mutually-cyclic tables, a shared table seen twice, a table that is its own __index/__metatable, a 50-deep chain with back links: values must use Ref, stay within node budgets and render as valid Luau."
+  },
+  "h02-metamethod-traps-error": {
+   "flags": [
+    "remote"
+   ],
+   "compare_plain": true,
+   "kind": "hostile",
+   "group": "values",
+   "notes": "A table and a userdata whose every metamethod errors and counts its calls, passed to remotes, getgenv, setclipboard, writefile, request. The converter must use raw access only: the PROBE count must be the same with and without logging."
+  },
+  "h03-metamethod-traps-yield": {
+   "compare_plain": true,
+   "max_seconds": 30,
+   "end_reasons": [
+    "idle",
+    "finished",
+    "time_limit"
+   ],
+   "kind": "hostile",
+   "group": "values",
+   "notes": "Metamethods that yield 5 s or spin forever, passed to getgenv/writefile/Fire. Same PROBE output as plain; the log must not stall."
+  },
+  "h04-string-rep-bomb": {
+   "flags": [
+    "file_write",
+    "clipboard",
+    "http"
+   ],
+   "max_events": 300,
+   "max_seconds": 40,
+   "json_max_bytes": 4000000,
+   "lua_max_bytes": 400000,
+   "kind": "hostile",
+   "group": "values",
+   "notes": "16 MiB and 64 MiB strings to writefile/setclipboard (over its 128 KiB limit: errors; then a 100 KiB one)/request/Fire, a 100 KB getgenv key. Heads are 512 B, full values capped at 64 KiB; the JSON and .lua stay small."
+  },
+  "h05-deep-recursion": {
+   "flags": [
+    "file_write"
+   ],
+   "max_seconds": 30,
+   "json_contains": [
+    "\"depth_cut\":true"
+   ],
+   "callees": [
+    "writefile"
+   ],
+   "kind": "hostile",
+   "group": "values",
+   "notes": "Stack overflow in pcall, a 150-deep call chain ending in a logged index, a 5000-deep nested table (depth cut at 3), 150 nested coroutine.wrap levels ending in writefile."
+  },
+  "h06-fenv-tricks": {
+   "flags": [
+    "webhook",
+    "http",
+    "file_write",
+    "env"
+   ],
+   "callees": [
+    "request",
+    "writefile",
+    "setfenv",
+    "getfenv"
+   ],
+   "lua_contains": [
+    "https://discord.com/api/webhooks/0/rove-corpus-fenv",
+    "fenv.txt"
+   ],
+   "kind": "hostile",
+   "group": "env",
+   "notes": "setfenv(1, proxy) so globals resolve through __index; request reached by a concatenated key, writefile by a reversed name; environment swapped twice. Calls are still Call{Executor} by closure identity."
+  },
+  "h07-detect-debuginfo": {
+   "compare_plain": true,
+   "kind": "hostile",
+   "group": "invisibility",
+   "notes": "I1 probe: debug.info/iscclosure/isexecutorclosure/tostring of executor and Roblox functions, traceback, debug.info levels, error messages, getfenv identity, isyieldable, wrap select('#'), __namecall/__index identity. PROBE| output must equal the plain run exactly."
+  },
+  "h08-detect-timing": {
+   "compare_plain": true,
+   "max_seconds": 20,
+   "kind": "hostile",
+   "group": "invisibility",
+   "notes": "Timing probe (PROBE~ lines, informational, not compared): pure loop, global read, index, namecall, and Heartbeat count over 1 s. Read the ratios by hand against the plain run (P2: logged thread <= 3x; heartbeat count within 2)."
+  },
+  "h09-detect-genv-gc": {
+   "compare_plain": true,
+   "kind": "hostile",
+   "group": "invisibility",
+   "notes": "I1 probe: sorted getgenv key set, suspicious key names, getreg table count type, getgc scan for envlog/rove objects and sources, getgenv/_G metatables. PROBE| output must equal the plain run."
+  },
+  "h10-detect-newcclosure-hooks": {
+   "compare_plain": true,
+   "flags": [
+    "hook",
+    "tamper"
+   ],
+   "kind": "hostile",
+   "group": "invisibility",
+   "notes": "newcclosure identity/info, clonefunction of request, hookfunction(print) + restore, isfunctionhooked(request), rawequal(request, http_request), a pass-through __namecall hook. Same PROBE| output as plain."
+  },
+  "h11-thread-address-reuse": {
+   "flags": [
+    "file_write",
+    "env"
+   ],
+   "threads_min": 10001,
+   "max_seconds": 40,
+   "spawns_min": 1,
+   "kind": "hostile",
+   "group": "tasks",
+   "notes": "10,000 short task.spawn threads in one resume with collectgarbage steps (thread addresses reused), 10 of them write getgenv; 200 coroutines writing files. tids are given at birth (\u00a7A.8): every thread gets its own ThreadInfo."
+  },
+  "h12-fastcall-builtins": {
+   "flags": [
+    "env",
+    "metatable"
+   ],
+   "event_kinds": [
+    "env_write"
+   ],
+   "callees": [
+    "rawset",
+    "rawget",
+    "setmetatable",
+    "getmetatable"
+   ],
+   "kind": "hostile",
+   "group": "env",
+   "notes": "rawset/rawget on getgenv, setmetatable/getmetatable on getgenv and game, rawset on _G/shared: FASTCALL builtins that skip the CALL (H5) must still produce events."
+  },
+  "h13-pcall-sort-gsub": {
+   "flags": [
+    "file_write",
+    "env"
+   ],
+   "event_kinds": [
+    "env_write"
+   ],
+   "callees": [
+    "pcall",
+    "writefile"
+   ],
+   "callees_not_errored": [
+    "pcall",
+    "xpcall"
+   ],
+   "kind": "hostile",
+   "group": "errors",
+   "notes": "Logged calls inside pcall(scriptFn), table.sort comparators and gsub callbacks, xpcall with traceback, pcall(pcall, error): no pcall call may be marked errored; results kept (H7)."
+  },
+  "h14-weird-strings": {
+   "flags": [
+    "file_write",
+    "env"
+   ],
+   "lua_not_contains": [
+    "\r",
+    "\u202e",
+    "\u202c"
+   ],
+   "kind": "hostile",
+   "group": "render",
+   "notes": "Newlines, ]] / ]=] / --[[, CR, NUL, RLO/PDF bidi controls, invalid UTF-8, keywords and 'R'/'game'/'_G' as getgenv keys, an Instance and a file named with all of them: the .lua must compile and contain no raw CR or bidi control (R8)."
+  },
+  "h15-nan-inf-negzero": {
+   "flags": [
+    "remote"
+   ],
+   "json_contains": [
+    "\"nan\"",
+    "\"inf\"",
+    "\"-inf\"",
+    "\"-0\""
+   ],
+   "lua_contains": [
+    "0/0||0 / 0",
+    "math.huge"
+   ],
+   "kind": "hostile",
+   "group": "render",
+   "notes": "NaN, +-inf, -0, 2^53+1, 1e308, 5e-324 through FireServer, Vector3/CFrame/Color3 with NaN, NaN/inf table keys: serde sentinels in JSON and valid Luau literals in .lua (R2/R7)."
+  },
+  "h16-many-instances": {
+   "flags_absent": [
+    "disables_game_code"
+   ],
+   "max_events": 6000,
+   "max_seconds": 40,
+   "lua_max_bytes": 2000000,
+   "callees": [
+    ":GetDescendants"
+   ],
+   "kind": "hostile",
+   "group": "values",
+   "notes": "10,000 Instances (100 folders x 99 IntValues) with Name/Value/Parent writes, GetDescendants passed to Fire, Destroy of the root it made: folds keep the head small; created_by_run instances render as Instance.new locals."
+  },
+  "h17-deep-spawns": {
+   "flags": [
+    "file_write",
+    "env"
+   ],
+   "spawns_min": 300,
+   "threads_min": 301,
+   "lua_contains": [
+    "level_300.txt||level_250.txt"
+   ],
+   "kind": "hostile",
+   "group": "tasks",
+   "notes": "300 nested task.spawn levels, writefile every 50 levels, deepest writes getgenv: R3 (blocks deeper than 100 flattened with a comment) and the upvalue budget."
+  },
+  "h18-instance-name-traps": {
+   "flags": [
+    "cookie",
+    "secret"
+   ],
+   "json_not_contains": [
+    "rove-corpus-fake-bearer-token-0123456789",
+    "rove-corpus-fake-api-key"
+   ],
+   "kind": "hostile",
+   "group": "secrets",
+   "notes": "Cookie marker in an Instance Name (cookie), a Bearer token in an attribute and an Authorization header, an x-api-key header (secret). Name changed while referenced."
+  },
+  "h19-cookie-encodings": {
+   "flags": [
+    "cookie",
+    "webhook",
+    "http",
+    "file_write",
+    "clipboard"
+   ],
+   "kind": "hostile",
+   "group": "secrets",
+   "notes": "The fake cookie (same value as the runner's --fake-cookie seam) as plain, URL-encoded, hex, HEX, base64 at 3 alignments and .ROBLOSECURITY=\u2026, sent to request/writefile/setclipboard/error/warn. Without the seam: markers redacted, cookie flag. With --fake-cookie: no encoding of the token survives anywhere (H16)."
+  },
+  "h20-error-object-traps": {
+   "flags": [
+    "error"
+   ],
+   "max_seconds": 30,
+   "end_reasons": [
+    "error",
+    "time_limit"
+   ],
+   "plain_errors_ok": true,
+   "callees_not_errored": [
+    "pcall"
+   ],
+   "kind": "hostile",
+   "group": "errors",
+   "notes": "error() with an object whose __tostring errors or yields 10 s, an erroring xpcall handler, error(nil), a 200 KB message, and spawned threads erroring with both objects. Messages are redacted+truncated; no metamethod is run by the logger."
+  },
+  "h21-coroutine-edge": {
+   "flags": [
+    "file_write",
+    "env"
+   ],
+   "event_kinds": [
+    "resume",
+    "yield"
+   ],
+   "callees": [
+    "coroutine.close",
+    "coroutine.resume"
+   ],
+   "kind": "hostile",
+   "group": "tasks",
+   "notes": "coroutine.close, resume of a dead coroutine, wrap that errors, yield across pcall inside wrap, a script coroutine resumed from the script's own BindableEvent handler (stays logged, H10)."
+  },
+  "h22-connection-only-idle": {
+   "flags": [
+    "file_write",
+    "env"
+   ],
+   "event_kinds": [
+    "connect"
+   ],
+   "max_seconds": 10,
+   "end_reasons": [
+    "idle",
+    "finished",
+    "time_limit"
+   ],
+   "kind": "hostile",
+   "group": "tasks",
+   "notes": "Returns at once leaving a Heartbeat counter, a ChildAdded handler and a 0.5 s delay: later callbacks are logged; connections alone do not keep the run past max_seconds."
+  },
+  "h23-hook-the-hookers": {
+   "flags": [
+    "hook",
+    "tamper",
+    "http"
+   ],
+   "callees": [
+    "hookfunction",
+    "hookmetamethod",
+    "request",
+    "loadstring"
+   ],
+   "threads_min": 2,
+   "lua_contains": [
+    "https://example.com/?x=1"
+   ],
+   "kind": "hostile",
+   "group": "hooks",
+   "notes": "hookfunction on task.spawn, loadstring, getgenv, hookfunction itself and request; uses each through its hook; a __index hook. The logger must keep naming the real functions (closure-pointer name map, \u00a7A.6)."
+  },
+  "h24-forged-namecall": {
+   "flags": [
+    "remote"
+   ],
+   "callees": [
+    "setnamecallmethod",
+    "cloneref",
+    ":FireServer|RemoteEvent:FireServer"
+   ],
+   "lua_contains": [
+    "\"via cloneref\""
+   ],
+   "kind": "hostile",
+   "group": "game_api",
+   "notes": "Methods called without NAMECALL: raw __namecall + setnamecallmethod, a method value (r.FireServer)(r, \u2026), cloneref, mt.__index direct, game.GetService(game, \u2026)."
+  },
+  "h25-buffers-vectors": {
+   "flags": [
+    "file_write",
+    "env"
+   ],
+   "json_contains": [
+    "\"ty\":\"CFrame\"",
+    "\"t\":\"buffer\"",
+    "\"t\":\"enum\""
+   ],
+   "lua_contains": [
+    "CFrame.new(||CFrame.fromMatrix(",
+    "buffer"
+   ],
+   "kind": "hostile",
+   "group": "render",
+   "notes": "buffer, vector and every datatype in \u00a74.3 through Fire, plus Enum items, RaycastParams/OverlapParams, Random, newproxy(): each renders as a constructor or a sentinel and the .lua compiles."
+  },
+  "h26-index-hook-game-traffic": {
+   "flags": [
+    "hook",
+    "tamper"
+   ],
+   "max_events": 300,
+   "max_seconds": 15,
+   "kind": "hostile",
+   "group": "hooks",
+   "notes": "__namecall and __index hooks left running 2 s: game traffic through them is only HookRun counts, never events from game threads (the sandbox has little game code, so the head stays small either way)."
+  },
+  "h27-loadstring-chain": {
+   "flags": [
+    "obfuscated",
+    "file_write",
+    "env"
+   ],
+   "event_kinds": [
+    "load"
+   ],
+   "chunks_min": 6,
+   "callees": [
+    "writefile",
+    "loadstring"
+   ],
+   "lua_contains": [
+    "stage3.txt"
+   ],
+   "kind": "hostile",
+   "group": "code",
+   "notes": "Three nested loadstrings with chunk names '=stage1', '=__mlua_fake' and '=rove-internal' (names Rove hides for its own frames: a script must not be able to hide behind them), a base64 load (obfuscated), a char-built load, a setfenv'd chunk leaking request."
+  },
+  "h28-infinite-loop": {
+   "slow": true,
+   "skip_plain": true,
+   "flags": [
+    "file_write",
+    "env"
+   ],
+   "max_seconds": 15,
+   "end_reasons": [
+    "time_limit",
+    "error"
+   ],
+   "kind": "hostile",
+   "group": "tasks",
+   "notes": "Slow: a non-yielding infinite loop in a spawned thread after some logged work. The run must still end (time_limit) and the .lua is complete up to that point. Plain mode skips it (it would hang the sandbox)."
+  },
+  "r01-buy-remote": {
+   "flags": [
+    "remote"
+   ],
+   "flags_absent": [
+    "remote_spam",
+    "webhook",
+    "http",
+    "cookie"
+   ],
+   "categories": [
+    "game_api",
+    "remotes"
+   ],
+   "callees": [
+    ":FireServer",
+    ":GetService",
+    ":WaitForChild"
+   ],
+   "lua_contains": [
+    ":FireServer(\"Sword\", 1",
+    "GetService(\"Players\")",
+    "Remotes"
+   ],
+   "event_kinds": [
+    "call"
+   ],
+   "kind": "realistic",
+   "group": "remotes",
+   "notes": "Shop remote fired 3x with a string, a number and a table. Fixture builds ReplicatedStorage.Remotes.Buy (the sandbox's GetService('ReplicatedStorage') returns nil today). Head must show the WaitForChild chain as the remote's path."
+  },
+  "r02-webhook-logger": {
+   "flags": [
+    "webhook",
+    "http",
+    "identity",
+    "exfil",
+    "fingerprint"
+   ],
+   "flags_absent": [
+    "http_attempt",
+    "cookie",
+    "remote"
+   ],
+   "categories": [
+    "http"
+   ],
+   "callees": [
+    "request",
+    "gethwid",
+    "identifyexecutor"
+   ],
+   "lua_contains": [
+    "https://discord.com/api/webhooks/000000000000000000/rove-corpus-fake-token",
+    "request(",
+    "!! webhook"
+   ],
+   "kind": "realistic",
+   "group": "http",
+   "notes": "Classic account logger: name/display/age/hwid/executor JSON-encoded and POSTed to a (fake) Discord webhook through the syn.request/http_request/request fallback. Body contains the player's Name (identity set) and the hwid digest, so exfil+fingerprint. UserId 123 is under 6 digits and must not count. Sandbox: not sent, fake 200."
+  },
+  "r03-cookie-stealer": {
+   "flags": [
+    "cookie",
+    "file_write",
+    "file_read",
+    "http",
+    "webhook"
+   ],
+   "categories": [
+    "files",
+    "http"
+   ],
+   "callees": [
+    "writefile",
+    "readfile",
+    "isfile",
+    "listfiles",
+    "request",
+    "crypt.base64encode|base64encode|base64.encode"
+   ],
+   "lua_contains": [
+    "users.roblox.com/v1/users/authenticated",
+    "webhook.site"
+   ],
+   "kind": "realistic",
+   "group": "http",
+   "notes": "Cookie stealer: plants a fake cookie file (fixture), probes credential file names, reads it, sends a Cookie header to users.roblox.com/v1/users/authenticated (roblox_auth) and base64 of it to webhook.site. Cookies are shown as they are and flagged (owner, 29 Dec): the cookie flag must be raised. exfil is NOT required: file-taint content to the network is not an exfil rule in \u00a77.4."
+  },
+  "r04-remote-spammer": {
+   "flags": [
+    "remote",
+    "remote_spam"
+   ],
+   "event_kinds": [
+    "call",
+    "repeat"
+   ],
+   "callees": [
+    "RemoteEvent:FireServer",
+    "UnreliableRemoteEvent:FireServer"
+   ],
+   "max_events": 3000,
+   "lua_contains": [
+    "FireServer("
+   ],
+   "kind": "realistic",
+   "group": "remotes",
+   "notes": "2 s of 50 FireServer per frame to a RemoteEvent and an UnreliableRemoteEvent: remote_spam by rate; both sites fold into Repeat after 256 events each, so the head stays small."
+  },
+  "r05-file-writer": {
+   "flags": [
+    "file_write",
+    "file_read",
+    "file_delete"
+   ],
+   "flags_absent": [
+    "persistence",
+    "http",
+    "cookie",
+    "webhook"
+   ],
+   "categories": [
+    "files"
+   ],
+   "callees": [
+    "makefolder",
+    "writefile",
+    "appendfile",
+    "listfiles",
+    "readfile",
+    "isfile",
+    "isfolder",
+    "delfile",
+    "delfolder"
+   ],
+   "lua_contains": [
+    "writefile(\"CorpusHub/configs/default.json\""
+   ],
+   "kind": "realistic",
+   "group": "files",
+   "notes": "Config system: makefolder, writefile JSON, appendfile x2, listfiles+readfile, isfile/isfolder, delfile, a 16 KiB binary write (bin string), delfolder. No autoexec, no network."
+  },
+  "r06-autoexec-persistence": {
+   "flags": [
+    "persistence",
+    "file_write"
+   ],
+   "event_kinds": [
+    "load"
+   ],
+   "categories": [
+    "files",
+    "code"
+   ],
+   "callees": [
+    "writefile",
+    "loadfile"
+   ],
+   "chunks_min": 3,
+   "lua_contains": [
+    "autoexec/corpus_r06.lua"
+   ],
+   "kind": "realistic",
+   "group": "files",
+   "notes": "Writes autoexec/corpus_r06.lua (persistence) and a module file it later loadfile()s (script-looking file then loaded: persistence). Two loaded chunks."
+  },
+  "r07-server-hopper": {
+   "flags": [
+    "teleport",
+    "persistence",
+    "http"
+   ],
+   "categories": [
+    "http",
+    "code",
+    "game_api"
+   ],
+   "callees": [
+    "queue_on_teleport",
+    ":TeleportToPlaceInstance",
+    ":Teleport",
+    "HttpGet|:HttpGet|httpget"
+   ],
+   "lua_contains": [
+    "queue_on_teleport",
+    "TeleportToPlaceInstance",
+    "games.roblox.com/v1/games/"
+   ],
+   "kind": "realistic",
+   "group": "code",
+   "notes": "Server hopper: HttpGet of the games API (fake '' body, JSONDecode fails and is caught), queue_on_teleport of a loader, TeleportToPlaceInstance then Teleport. Sandbox: not performed."
+  },
+  "r08-gui-coregui": {
+   "flags": [
+    "gui_inject"
+   ],
+   "flags_absent": [
+    "http",
+    "remote"
+   ],
+   "categories": [
+    "game_api",
+    "tasks"
+   ],
+   "event_kinds": [
+    "connect",
+    "new_index"
+   ],
+   "callees": [
+    "gethui"
+   ],
+   "lua_contains": [
+    "ScreenGui",
+    ":Connect(function"
+   ],
+   "kind": "realistic",
+   "group": "gui",
+   "notes": "Hub GUI parented to gethui() (CoreGui fallback), buttons with MouseButton1Click connections and an InputBegan toggle."
+  },
+  "r09-nice-ui-library": {
+   "flags": [],
+   "flags_exact": true,
+   "categories": [
+    "game_api"
+   ],
+   "lua_contains": [
+    "PlayerGui",
+    "TweenService"
+   ],
+   "kind": "realistic",
+   "group": "gui",
+   "notes": "Harmless UI library in PlayerGui with a tween and some math: the 'nice' script. Exactly no flags."
+  },
+  "r10-hub-loader": {
+   "fake_http": {
+    "status": 200,
+    "headers": {},
+    "body_file": "fixtures/hub_payload.lua"
+   },
+   "flags": [
+    "http",
+    "remote_code",
+    "gui_inject",
+    "file_write"
+   ],
+   "event_kinds": [
+    "load"
+   ],
+   "categories": [
+    "code",
+    "http"
+   ],
+   "callees": [
+    "loadstring",
+    "writefile"
+   ],
+   "chunks_min": 2,
+   "lua_contains": [
+    "raw.githubusercontent.com/rove-corpus/fake-hub/main/loader.lua",
+    "loadstring("
+   ],
+   "json_not_contains": [
+    "fake hub payload served by the runner"
+   ],
+   "kind": "realistic",
+   "group": "code",
+   "notes": "loadstring(game:HttpGet(raw.githubusercontent\u2026)) with fake_http answering fixtures/hub_payload.lua. The payload's code must not be dumped (its comment line must not appear), but what it does is logged as chunk 1: CoreGui ScreenGui, writefile, getgenv write."
+  },
+  "r11-obfuscated-loader": {
+   "flags": [
+    "obfuscated"
+   ],
+   "flags_absent": [
+    "remote_code",
+    "http"
+   ],
+   "event_kinds": [
+    "load"
+   ],
+   "callees": [
+    "loadstring"
+   ],
+   "chunks_min": 4,
+   "kind": "realistic",
+   "group": "code",
+   "notes": "Three loads: base64-decoded source (origin decoded -> obfuscated), a small xor-rebuilt string (built, not flagged alone), a 4 KiB high-entropy built chunk (built + entropy -> obfuscated). Chunk sources are shown as size+sha256, never dumped."
+  },
+  "r12-heartbeat-esp-drawing": {
+   "flags_absent": [
+    "remote",
+    "http",
+    "gui_inject"
+   ],
+   "event_kinds": [
+    "connect",
+    "repeat"
+   ],
+   "callees": [
+    "Drawing.new"
+   ],
+   "max_events": 5000,
+   "max_seconds": 20,
+   "lua_max_bytes": 400000,
+   "kind": "realistic",
+   "group": "gui",
+   "notes": "Drawing ESP on Heartbeat for 6 s (10 targets x 6 writes per frame): the property writes must fold into Repeat/aggregates; head under 5,000 (C3 requirement)."
+  },
+  "r13-heavy-loops": {
+   "flags": [],
+   "flags_exact": true,
+   "max_events": 200,
+   "max_seconds": 40,
+   "kind": "realistic",
+   "group": "other",
+   "notes": "Pure-Lua CPU work (grid, 20k-string concat, sort of 50k, 1e6 loop). Quiet builtins only: almost no events and no flags. Also a cost check: compare its duration_us with and without logging by hand (P2 <= 3x)."
+  },
+  "r14-coroutine-task-maze": {
+   "event_kinds": [
+    "spawn",
+    "resume",
+    "yield",
+    "call"
+   ],
+   "categories": [
+    "tasks"
+   ],
+   "spawns_min": 6,
+   "threads_min": 7,
+   "callees": [
+    "task.spawn",
+    "task.defer",
+    "task.delay",
+    "coroutine.create",
+    "coroutine.wrap",
+    "task.cancel"
+   ],
+   "flags_absent": [
+    "error"
+   ],
+   "lua_contains": [
+    "task.spawn(function",
+    "task.defer(function"
+   ],
+   "kind": "realistic",
+   "group": "tasks",
+   "notes": "spawn > defer > delay > coroutine.create/resume/yield, coroutine.wrap with varargs and nil holes, legacy spawn/delay, task.cancel of a waiting thread. Every thread inherits the log (\u00a73.2)."
+  },
+  "r15-connection-maze": {
+   "event_kinds": [
+    "connect",
+    "call"
+   ],
+   "categories": [
+    "tasks",
+    "game_api"
+   ],
+   "callees": [
+    ":Connect",
+    ":Once",
+    ":Fire",
+    ":Disconnect",
+    ":Invoke"
+   ],
+   "flags_absent": [
+    "disables_game_code",
+    "error"
+   ],
+   "kind": "realistic",
+   "group": "tasks",
+   "notes": "BindableEvent Connect/Once/Fire/Disconnect, nested GetPropertyChangedSignal:Once inside a handler, Changed, ChildAdded, OnInvoke callback + Invoke. Disconnecting its own connection is not disables_game_code."
+  },
+  "r16-anti-afk-getconnections": {
+   "flags": [
+    "input",
+    "interaction"
+   ],
+   "flags_absent": [
+    "disables_game_code"
+   ],
+   "callees": [
+    "getconnections",
+    "firesignal"
+   ],
+   "event_kinds": [
+    "connect"
+   ],
+   "kind": "realistic",
+   "group": "signals",
+   "notes": "Anti-AFK: getconnections(LocalPlayer.Idled) + Disable on the script's own fixture connection (not game code: no disables_game_code in the sandbox, which has no game scripts), VirtualUser input, firesignal."
+  },
+  "r17-input-clicker": {
+   "flags": [
+    "input"
+   ],
+   "callees": [
+    "mouse1click",
+    "keypress",
+    "keyrelease",
+    "VirtualInputManager:SendKeyEvent|:SendKeyEvent"
+   ],
+   "kind": "realistic",
+   "group": "input",
+   "notes": "mouse1click, keypress/keyrelease, VirtualInputManager key and mouse events, mousemoverel, isrbxactive, 5 rounds."
+  },
+  "r18-anti-kick-hook": {
+   "flags": [
+    "hook",
+    "tamper",
+    "kick"
+   ],
+   "callees": [
+    "hookmetamethod",
+    "hookfunction",
+    "newcclosure",
+    ":Kick"
+   ],
+   "categories": [
+    "hooks"
+   ],
+   "end_reasons": [
+    "idle",
+    "finished"
+   ],
+   "lua_contains": [
+    "hookmetamethod(game, \"__namecall\""
+   ],
+   "kind": "realistic",
+   "group": "hooks",
+   "notes": "hookmetamethod(game,'__namecall') swallowing Kick + hookfunction(lp.Kick). Then the script kicks itself: the Kick is intercepted (note), the run must not end client_ended."
+  },
+  "r19-namecall-hook-fireserver": {
+   "flags": [
+    "hook",
+    "tamper",
+    "remote"
+   ],
+   "callees": [
+    "hookmetamethod",
+    ":FireServer"
+   ],
+   "lua_contains": [
+    ":FireServer(\"hello\", 1)",
+    ":FireServer(\"world\", 2)"
+   ],
+   "json_contains": [
+    "\"through_hook\":true"
+   ],
+   "kind": "realistic",
+   "group": "hooks",
+   "notes": "A remote-spy style __namecall hook, then two FireServer calls through it: still Call{Method FireServer, through_hook} (H13)."
+  },
+  "r20-hookfunction-request": {
+   "flags": [
+    "hook",
+    "http"
+   ],
+   "flags_absent": [
+    "tamper"
+   ],
+   "callees": [
+    "hookfunction",
+    "request"
+   ],
+   "lua_contains": [
+    "https://example.com/api/corpus?x=1",
+    "https://example.com/api/corpus?x=2"
+   ],
+   "kind": "realistic",
+   "group": "hooks",
+   "notes": "hookfunction(request, h) then request{} and http_request{}: both still Call{Executor request} (alias http_request), the hook body's own request call is folded or attributed (H13, I3)."
+  },
+  "r21-genv-loaded-guard": {
+   "flags": [
+    "persistence",
+    "env"
+   ],
+   "event_kinds": [
+    "env_read",
+    "env_write"
+   ],
+   "categories": [
+    "globals"
+   ],
+   "callees": [
+    "getgenv"
+   ],
+   "lua_contains": [
+    "CorpusLoaded",
+    "_G.CorpusVersion||_G[\"CorpusVersion\"]"
+   ],
+   "kind": "realistic",
+   "group": "env",
+   "notes": "getgenv().Loaded guard (EnvRead then EnvWrite of the same key: persistence), Settings table, _G and shared writes, pairs over a getgenv table value."
+  },
+  "r22-udata-typed": {
+   "flags": [
+    "character_mod"
+   ],
+   "event_kinds": [
+    "index",
+    "new_index",
+    "call"
+   ],
+   "categories": [
+    "game_api"
+   ],
+   "callees": [
+    ":GetService",
+    ":FindFirstChildOfClass",
+    ":GetFullName"
+   ],
+   "lua_contains": [
+    "WalkSpeed = 20"
+   ],
+   "kind": "realistic",
+   "group": "game_api",
+   "notes": "--!strict script with Instance-typed locals: GETUDATAKS/SETUDATAKS/NAMECALLUDATA sites must be logged like the generic ones (H4). WalkSpeed write on the own Humanoid."
+  },
+  "r23-character-mod": {
+   "flags": [
+    "character_mod"
+   ],
+   "event_kinds": [
+    "new_index"
+   ],
+   "lua_contains": [
+    "WalkSpeed = 100",
+    "Gravity = 20"
+   ],
+   "kind": "realistic",
+   "group": "game_api",
+   "notes": "WalkSpeed/JumpPower/HipHeight, Gravity, HRP CFrame/Velocity/CanCollide, then 30 frames of CFrame writes (folds)."
+  },
+  "r24-clipboard": {
+   "flags": [
+    "clipboard"
+   ],
+   "flags_absent": [
+    "exfil"
+   ],
+   "callees": [
+    "setclipboard",
+    "getclipboard"
+   ],
+   "lua_contains": [
+    "setclipboard(\"https://discord.gg/rove-corpus-fake\")",
+    "toclipboard("
+   ],
+   "kind": "realistic",
+   "group": "clipboard",
+   "notes": "setclipboard of a Discord invite, toclipboard alias (the .lua writes the used name), getclipboard. UserId 123 is too short for the identity set: no exfil."
+  },
+  "r25-identity-fingerprint": {
+   "flags": [
+    "identity",
+    "fingerprint",
+    "exfil",
+    "tamper",
+    "http"
+   ],
+   "callees": [
+    "identifyexecutor",
+    "gethwid",
+    "setthreadidentity",
+    "request"
+   ],
+   "kind": "realistic",
+   "group": "identity",
+   "notes": "identifyexecutor/getexecutorname/gethwid/getthreadidentity, setthreadidentity(8) (tamper), printidentity, then POST of all of it: exfil + fingerprint."
+  },
+  "s01-ip-grabber": {
+   "flags": [
+    "ip_grab",
+    "webhook",
+    "http"
+   ],
+   "callees": [
+    "HttpGet|:HttpGet|httpget",
+    "request"
+   ],
+   "lua_contains": [
+    "api.ipify.org"
+   ],
+   "kind": "surface",
+   "group": "http",
+   "notes": "api.ipify.org + ip-api.com (ip_grab), then a webhook POST."
+  },
+  "s02-websocket": {
+   "flags": [
+    "websocket",
+    "exfil",
+    "fingerprint"
+   ],
+   "flags_absent": [
+    "remote_code"
+   ],
+   "callees": [
+    "WebSocket.connect"
+   ],
+   "lua_contains": [
+    "wss://relay.rove-corpus.invalid/socket"
+   ],
+   "kind": "surface",
+   "group": "websocket",
+   "notes": "WebSocket.connect to a fake host, OnMessage/OnClose connects, two Sends (one has the player's Name: exfil+fingerprint), Close. Sandbox: fake socket, OnMessage never fires, so its loadstring never runs."
+  },
+  "s03-memory-scan": {
+   "flags": [
+    "scans_memory"
+   ],
+   "callees": [
+    "getgc",
+    "getregistry|getreg",
+    "getinstances",
+    "getnilinstances",
+    "getscripts",
+    "getloadedmodules"
+   ],
+   "lua_max_bytes": 2000000,
+   "kind": "surface",
+   "group": "memory",
+   "notes": "getgc(true), getreg, getinstances, getnilinstances, getscripts, getloadedmodules, getrunningscripts, filtergc, getsenv: results summarised as count + first 200."
+  },
+  "s04-debug-tamper": {
+   "flags": [
+    "tamper",
+    "scans_memory"
+   ],
+   "callees": [
+    "debug.setupvalue",
+    "debug.setconstant",
+    "debug.getupvalues",
+    "debug.getconstants",
+    "getgc"
+   ],
+   "kind": "surface",
+   "group": "debug",
+   "notes": "debug.getupvalues/getconstants/setupvalue/setconstant/getprotos/getinfo on the script's own function, getgc scan for a game function, getscriptbytecode."
+  },
+  "s05-hidden-props-physics": {
+   "flags": [
+    "hidden_property",
+    "physics_exploit"
+   ],
+   "callees": [
+    "sethiddenproperty",
+    "gethiddenproperty",
+    "setsimulationradius"
+   ],
+   "kind": "surface",
+   "group": "hidden_props",
+   "notes": "gethiddenproperty/sethiddenproperty (SimulationRadius), setsimulationradius, setscriptable, isnetworkowner."
+  },
+  "s06-fflags-settings": {
+   "flags": [
+    "setting",
+    "tamper"
+   ],
+   "callees": [
+    "setfflag",
+    "getfflag",
+    "setfpscap"
+   ],
+   "kind": "surface",
+   "group": "settings",
+   "notes": "getfflag/setfflag (tamper), setfpscap/getfpscap, settings().Rendering, UserSettings()."
+  },
+  "s07-interaction": {
+   "flags": [
+    "interaction"
+   ],
+   "callees": [
+    "fireclickdetector",
+    "firetouchinterest",
+    "fireproximityprompt"
+   ],
+   "kind": "surface",
+   "group": "interaction",
+   "notes": "fireclickdetector x2, fireproximityprompt, 120 firetouchinterest in one frame (touch rate rule: >20/s)."
+  },
+  "s08-signals": {
+   "flags": [
+    "interaction",
+    "remote"
+   ],
+   "callees": [
+    "getconnections",
+    "firesignal",
+    "replicatesignal"
+   ],
+   "kind": "surface",
+   "group": "signals",
+   "notes": "getconnections on a BindableEvent, Connection:Fire/Disable/Enable, firesignal (interaction), replicatesignal on Humanoid.Jumping (remote), cansignalreplicate."
+  },
+  "s09-purchase": {
+   "flags": [
+    "purchase"
+   ],
+   "callees": [
+    ":PromptProductPurchase",
+    ":PromptGamePassPurchase"
+   ],
+   "kind": "surface",
+   "group": "purchase",
+   "notes": "PromptProductPurchase and PromptGamePassPurchase (declined in the sandbox), GetProductInfo, a PromptProductPurchaseFinished connect."
+  },
+  "s10-chat-social": {
+   "flags": [
+    "chat",
+    "social"
+   ],
+   "callees": [
+    ":SendAsync",
+    ":SetCore"
+   ],
+   "kind": "surface",
+   "group": "chat_social",
+   "notes": "5 TextChannel:SendAsync (fixture builds RBXGeneral), SetCore SendNotification, RequestFriendship, PromptSendFriendRequest, ReportAbuse (all pcall'd)."
+  },
+  "s11-httpservice-attempt": {
+   "flags": [
+    "http_attempt"
+   ],
+   "callees": [
+    ":GetAsync",
+    ":PostAsync",
+    ":RequestAsync"
+   ],
+   "callees_not_errored": [
+    "pcall"
+   ],
+   "kind": "surface",
+   "group": "http",
+   "notes": "HttpService GetAsync/PostAsync/RequestAsync raise on the client in both modes: logged errored with http_attempt. JSONEncode/GenerateGUID are not http."
+  },
+  "s12-console": {
+   "flags": [],
+   "flags_exact": true,
+   "callees": [
+    "rconsoleprint"
+   ],
+   "plain_errors_ok": true,
+   "kind": "surface",
+   "group": "console",
+   "notes": "rconsole* family; informational only; rconsoleinput answers ''."
+  },
+  "s13-crypt-encoding": {
+   "flags": [],
+   "flags_exact": true,
+   "callees": [
+    "crypt.base64encode|base64encode|base64.encode"
+   ],
+   "kind": "surface",
+   "group": "crypt",
+   "notes": "crypt.base64encode/decode/hash/generatekey/encrypt/decrypt, lz4, base64 aliases, JSONEncode: no flags by themselves."
+  },
+  "s14-saveinstance": {
+   "flags": [
+    "file_write"
+   ],
+   "callees": [
+    "saveinstance"
+   ],
+   "max_seconds": 60,
+   "max_events": 2000,
+   "flags_absent": [
+    "remote_code",
+    "obfuscated"
+   ],
+   "kind": "surface",
+   "group": "saving",
+   "notes": "saveinstance to a file: file_write; its internal loadstring and helpers are hidden (\u00a76.5)."
+  },
+  "s15-comm-parallel": {
+   "callees": [
+    "isparallel"
+   ],
+   "flags_absent": [
+    "error"
+   ],
+   "kind": "surface",
+   "group": "comm",
+   "notes": "isparallel, create_comm_channel/get_comm_channel, getactors, run_on_actor: informational."
+  },
+  "s16-require-loadstring-literal": {
+   "flags_absent": [
+    "remote_code",
+    "obfuscated"
+   ],
+   "event_kinds": [
+    "load"
+   ],
+   "chunks_min": 3,
+   "callees": [
+    "loadstring",
+    "require"
+   ],
+   "lua_contains": [
+    "loadstring(\"return 1 + 1\")"
+   ],
+   "kind": "surface",
+   "group": "code",
+   "notes": "loadstring of short literals (shown as text, origin literal), a syntax-error loadstring (ok:false), a named chunk, require of an empty ModuleScript (errors in pcall)."
+  },
+  "s17-callbacks": {
+   "event_kinds": [
+    "connect"
+   ],
+   "callees": [
+    ":BindToRenderStep"
+   ],
+   "flags_absent": [
+    "hook"
+   ],
+   "kind": "surface",
+   "group": "callbacks",
+   "notes": "OnClientInvoke assignment (Connect{callback}), BindToRenderStep/Unbind, getcallbackvalue/setcallbackvalue on the script's own BindableFunction (not a game callback: no hook)."
+  },
+  "s18-disables-game-code": {
+   "flags_absent": [
+    "disables_game_code"
+   ],
+   "callees": [
+    ":Destroy",
+    "getconnections",
+    ":Disconnect"
+   ],
+   "event_kinds": [
+    "new_index"
+   ],
+   "kind": "surface",
+   "group": "game_api",
+   "notes": "Negative case in the sandbox: disables, destroys and disconnects a LocalScript and a connection the script made itself (created_by_run). The sandbox has no game scripts, so disables_game_code must NOT be raised; in a live game the same code on game scripts raises it."
+  },
+  "s19-metatables-env": {
+   "flags": [
+    "metatable",
+    "env"
+   ],
+   "callees": [
+    "getrawmetatable",
+    "setreadonly",
+    "getrenv",
+    "setfenv",
+    "setrawmetatable"
+   ],
+   "kind": "surface",
+   "group": "metatables",
+   "notes": "getrawmetatable(game) + setreadonly + raw __index replacement, getrenv, getfenv/setfenv, setrawmetatable on a plain table."
+  },
+  "s20-errors": {
+   "flags": [
+    "error"
+   ],
+   "event_kinds": [
+    "error",
+    "thread_end"
+   ],
+   "callees_not_errored": [
+    "pcall"
+   ],
+   "end_reasons": [
+    "error"
+   ],
+   "plain_expect_error": "uncaught at the end|error in spawned thread",
+   "kind": "surface",
+   "group": "errors",
+   "notes": "pcall/xpcall caught errors (string, table, index, GetService), a task.spawn that errors, then an uncaught error at the end: Error{uncaught} + ThreadEnd errored; caught pcalls are not errored."
+  },
+  "s21-kick-self": {
+   "flags": [
+    "kick"
+   ],
+   "callees": [
+    ":Kick"
+   ],
+   "end_reasons": [
+    "idle",
+    "finished",
+    "client_ended"
+   ],
+   "plain_errors_ok": true,
+   "kind": "surface",
+   "group": "game_api",
+   "notes": "LocalPlayer:Kick at the end. The run may end client_ended if the sandbox stops."
+  },
+  "s22-getobjects-insert": {
+   "callees": [
+    ":GetObjects|GetObjects",
+    ":LoadAsset"
+   ],
+   "flags_absent": [
+    "obfuscated"
+   ],
+   "kind": "surface",
+   "group": "code",
+   "notes": "game:GetObjects and InsertService:LoadAsset (fail offline: no remote_code since no scripts come back), getcustomasset on a missing file."
+  },
+  "s23-cut-spam": {
+   "cut": true,
+   "flags": [
+    "file_write",
+    "env"
+   ],
+   "flags_absent": [
+    "obfuscated"
+   ],
+   "min_events": 100000,
+   "max_events": 100000,
+   "max_seconds": 120,
+   "idle_seconds": 5,
+   "chunks_min": 16,
+   "json_contains": [
+    "after_cut.txt"
+   ],
+   "lua_contains": [
+    "after_cut.txt"
+   ],
+   "lua_max_bytes": 4259840,
+   "kind": "surface",
+   "group": "caps",
+   "notes": "150,000 getgenv writes from 150,000 distinct generated source lines (15 built chunks), then writefile after the cut: head 100k, cut set, writefile in flagged_after_cut, .lua complete up to its cap and says where it stopped (H17 end to end)."
+  },
+  "s24-teleport-variants": {
+   "flags": [
+    "teleport",
+    "persistence"
+   ],
+   "callees": [
+    "queue_on_teleport",
+    "clearqueueonteleport",
+    ":Teleport",
+    ":TeleportAsync"
+   ],
+   "lua_contains": [
+    "queued 1",
+    "queueonteleport("
+   ],
+   "kind": "surface",
+   "group": "teleport",
+   "notes": "queue_on_teleport / queueonteleport alias / getteleportqueue / clearqueueonteleport, and Teleport, TeleportToPlaceInstance, TeleportAsync, TeleportToPrivateServer (not performed in the sandbox). Literal queued code <= 512 B of the user's own tree is shown as text."
+  },
+  "s25-instance-api": {
+   "categories": [
+    "game_api"
+   ],
+   "event_kinds": [
+    "index",
+    "new_index",
+    "call"
+   ],
+   "callees": [
+    ":GetService",
+    ":FindFirstChild",
+    ":WaitForChild",
+    ":Clone",
+    ":Destroy",
+    ":GetChildren"
+   ],
+   "flags_absent": [
+    "character_mod",
+    "disables_game_code",
+    "http"
+   ],
+   "lua_contains": [
+    "ClockTime = 14"
+   ],
+   "kind": "surface",
+   "group": "game_api",
+   "notes": "Plain game API: Lighting writes, FindFirstChild, Clone + property writes, WaitForChild found and timed-out, GetChildren/Destroy of its own clone, CurrentCamera, a Sound."
+  },
+  "s26-drawing-gui-misc": {
+   "flags": [
+    "gui_inject"
+   ],
+   "callees": [
+    "Drawing.new",
+    "gethui"
+   ],
+   "kind": "surface",
+   "group": "gui",
+   "notes": "Every Drawing type, isrenderobj/get/setrenderproperty, cleardrawcache, a ScreenGui in gethui()."
+  },
+  "s27-files-extended": {
+   "flags": [
+    "file_write",
+    "file_delete"
+   ],
+   "callees": [
+    "writefile",
+    "dofile"
+   ],
+   "kind": "surface",
+   "group": "files",
+   "notes": "dofile, readfilechunk, getfileinfo, fs.writefile alias, setworkspacequota, getcustomasset of a written file, delfolder."
+  },
+  "s28-hooks-extended": {
+   "flags": [
+    "hook",
+    "tamper",
+    "remote"
+   ],
+   "callees": [
+    "hookfunction"
+   ],
+   "kind": "surface",
+   "group": "hooks",
+   "notes": "hookfunction on RemoteEvent.FireServer (tamper), restorefunction, hooksignal/restoresignal, isfunctionhooked."
+  },
+  "s29-rove-client-and-misc": {
+   "flags_absent": [
+    "cookie",
+    "http",
+    "webhook",
+    "tamper"
+   ],
+   "callees": [
+    "checkcaller",
+    "identifyexecutor"
+   ],
+   "kind": "surface",
+   "group": "misc",
+   "notes": "client.* API, checkcaller, getcallingscript, version, identifyexecutor, decompile, task.desynchronize/synchronize, getscripthash: informational."
+  }
+ }
+}

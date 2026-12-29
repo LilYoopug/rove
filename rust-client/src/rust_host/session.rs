@@ -145,6 +145,12 @@ impl Response {
 }
 
 impl Session {
+    /// Tests: the session VM's Lua state.
+    #[cfg(test)]
+    pub(crate) fn test_lua(&self) -> Option<&Lua> {
+        self.vm.as_ref().map(|vm| &vm.lua)
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -538,6 +544,36 @@ impl Vm {
         budget: u64,
         resumable: bool,
         debug: Option<&Json>,
+        envlog: Option<super::envlog::Options>,
+    ) -> Result<u64, String> {
+        // A debug run and an env-log run are each a whole run of their own.
+        if debug.is_some() && envlog.is_some() {
+            let error = String::from("a run is either debugged or env-logged, not both");
+            if let Some(options) = &envlog {
+                super::envlog::start_failed(&options.run, &error);
+            }
+            return Err(error);
+        }
+        let run = envlog.as_ref().map(|o| o.run.clone());
+        let result = self.start_inner(source, args, budget, resumable, debug, envlog);
+        if let (Some(run), Err(error)) = (&run, &result) {
+            // envlog::start reports its own refusals; the rest (a compile
+            // error, the job limit) happen before the logger is reached.
+            if !super::envlog::reported(run) {
+                super::envlog::start_failed(run, error);
+            }
+        }
+        result
+    }
+
+    fn start_inner(
+        &mut self,
+        source: &str,
+        args: MultiValue,
+        budget: u64,
+        resumable: bool,
+        debug: Option<&Json>,
+        envlog: Option<super::envlog::Options>,
     ) -> Result<u64, String> {
         // A debug run (the app's script debugger) is the same job, loaded
         // the same way; the debugger only adds its breakpoints and hooks.
@@ -582,6 +618,14 @@ impl Vm {
             Err(error) => return Err(refused(run, error.to_string())),
         }
         let Some(run) = run else {
+            if let Some(options) = envlog {
+                super::envlog::start(&self.lua, &function, &environment, source, options)?;
+                let started = self.start_function(function, args, budget, resumable);
+                if started.is_err() {
+                    super::envlog::stop(&self.lua, "error");
+                }
+                return started;
+            }
             return self.start_function(function, args, budget, resumable);
         };
         let prepared = super::debugger::prepare(&self.lua, run, &function);
@@ -725,6 +769,10 @@ impl Vm {
         if !(1..=2000).contains(&budget) {
             return Err("CPU step budget must be 1..2000 ms".into());
         }
+        // An env-log run's time limit and idle end (one load without a run).
+        if super::envlog::active() {
+            super::envlog::tick(&self.lua);
+        }
         if op == "render" {
             super::drawing::publish(&self.lua).map_err(|e| e.to_string())?;
             let parts = command.get("parts").and_then(Json::as_bool).unwrap_or(true);
@@ -793,12 +841,22 @@ impl Vm {
                     .get("source")
                     .and_then(Json::as_str)
                     .ok_or("execute requires source text")?;
+                // An env-log run (DESIGN envlog §3.8): the same start, with the
+                // hooks armed around the root function before its first resume.
+                let envlog = match command.get("envlog").filter(|v| !v.is_null()) {
+                    Some(options) => Some(
+                        serde_json::from_value::<super::envlog::Options>(options.clone())
+                            .map_err(|e| format!("invalid envlog options: {e}"))?,
+                    ),
+                    None => None,
+                };
                 match self.start(
                     source,
                     MultiValue::new(),
                     budget,
                     command["resume_across_frames"].as_bool().unwrap_or(false),
                     command.get("debug").filter(|debug| debug.is_object()),
+                    envlog,
                 ) {
                     Ok(id) => started_job = Some(id),
                     Err(error) => {

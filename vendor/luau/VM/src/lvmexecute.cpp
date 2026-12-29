@@ -170,6 +170,11 @@ LUAU_FASTFLAG(LuauRuntimeFeedback)
 // rust-runtime-sys vm_closures.cpp). LOP_NAMECALL treats a __namecall closure
 // running this function as absent and dispatches through __index.
 extern "C" lua_CFunction rove_default_namecall = nullptr;
+
+// Rove env logger (rust-runtime-sys vm_envlog.cpp): the ops it records, and
+// its hook. Only the single-step interpreter reaches it.
+extern "C" bool rove_envlog_ops[256];
+extern "C" void rove_envlog_op(lua_State* L, const Instruction* pc);
 extern "C" bool rove_is_builtin_index(lua_CFunction fn);
 
 // Rove: the C function a hookfunction'd C closure runs (set by rust-runtime-sys
@@ -349,6 +354,16 @@ reentry:
         // ... and singlestep logic :)
         if (SingleStep)
         {
+            // Rove env logger: the run's threads in the script's own code
+            // (rust-runtime-sys vm_envlog.cpp). A plain call: no hook frame,
+            // no lua_Debug, nothing a script can observe.
+            if ((L->rovecalls & ROVE_THREAD_ENVLOG) && (cl->l.p->execflags & PEF_ROVE_ENVLOG) &&
+                (rove_envlog_ops[LUAU_INSN_OP(*pc)] ||
+                    ((L->rovecalls & ROVE_THREAD_ENVPENDING) && int(L->ci - L->base_ci) <= L->rovependingci)))
+            {
+                VM_PROTECT(rove_envlog_op(L, pc));
+            }
+
             if (L->global->cb.debugstep && !luau_skipstep(LUAU_INSN_OP(*pc)))
             {
                 VM_PROTECT(luau_callhook(L, L->global->cb.debugstep, NULL));

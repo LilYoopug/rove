@@ -1500,6 +1500,9 @@ fn enqueue_inner(
         if super::debugger::active() {
             super::debugger::on_enqueue(&parent_thread, &thread, &function, &child_owner);
         }
+        if super::trace_registry::active() {
+            super::trace_registry::on_enqueue(lua, &parent_thread, &thread, &function);
+        }
         if let Some(task) = state.tasks.get_mut(&thread_key(&thread)) {
             task.retain_outcome = retain_outcome;
             task.interactive_eligible = retain_outcome;
@@ -2367,9 +2370,9 @@ fn install_mode(lua: &Lua, scheduler: &SchedulerRef, actor: bool) -> Result<()> 
                 }
                 Some(s) => s.min(MAX_WAIT_SECONDS),
             };
-            let (thread, fresh) = match target {
-                Value::Function(function) => (lua.create_thread(function)?, true),
-                Value::Thread(thread) if thread.is_resumable() => (thread, false),
+            let (thread, fresh, created_from) = match target {
+                Value::Function(function) => (lua.create_thread(function.clone())?, true, Some(function)),
+                Value::Thread(thread) if thread.is_resumable() => (thread, false, None),
                 Value::Thread(_) => {
                     return Err(mlua::Error::RuntimeError("cannot resume dead coroutine".into()))
                 }
@@ -2419,6 +2422,13 @@ fn install_mode(lua: &Lua, scheduler: &SchedulerRef, actor: bool) -> Result<()> 
                     task.identity = identity;
                     task.owner = owner;
                     task.context_cached = true;
+                }
+            }
+            // task.delay / spawn / delay threads are births too (the env log
+            // follows them like task.spawn's).
+            if let Some(function) = &created_from {
+                if super::trace_registry::active() {
+                    super::trace_registry::on_enqueue(lua, &parent, &thread, function);
                 }
             }
             if retain_script {
@@ -3551,6 +3561,9 @@ fn step_with_limits_for(
             state.runs.pop();
             state.active_policy = previous_policy;
             state.current_depth = previous_depth;
+        }
+        if super::trace_registry::active() {
+            super::trace_registry::after_resume(lua, &item.thread, &result);
         }
         let elapsed = started.elapsed();
         report.execution_time += elapsed;

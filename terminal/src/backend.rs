@@ -478,9 +478,15 @@ pub fn worker(target: Target, options: Options) -> Result<(), String> {
                     Some("execute") => value["source"]
                         .as_str()
                         .ok_or_else(|| "Missing source".to_owned())
-                        .and_then(|s| match value.get("debug").filter(|d| d.is_object()) {
-                            Some(debug) => input_control.execute_debug(s.to_owned(), debug.clone()),
-                            None => input_control.execute(s.to_owned()),
+                        .and_then(|s| {
+                            if let Some(debug) = value.get("debug").filter(|d| d.is_object()) {
+                                return input_control.execute_debug(s.to_owned(), debug.clone());
+                            }
+                            match value.get("envlog").filter(|v| !v.is_null()) {
+                                // An env-log run (rove-web's Env log button).
+                                Some(options) => input_control.execute_logged(s.to_owned(), options.clone()),
+                                None => input_control.execute(s.to_owned()),
+                            }
                         }),
                     Some("status") => value["job_id"]
                         .as_u64()

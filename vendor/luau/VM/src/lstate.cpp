@@ -130,14 +130,22 @@ lua_State* luaE_newthread(lua_State* L)
     L1->activememcat = L->activememcat; // inherit the active memory category
     stack_init(L1, L);                  // init stack
     L1->gt = L->gt;                     // share table of globals
-    L1->singlestep = L->singlestep;
+    // Rove: a thread the env log steps does not pass that on to threads made
+    // while it runs (the host makes game handler threads on it too).
+    L1->singlestep = L->singlestep && !(L->rovecalls & ROVE_THREAD_ENVLOG);
     LUAU_ASSERT(iswhite(obj2gco(L1)));
     return L1;
 }
 
+// Rove env logger (rust-runtime-sys vm_envlog.cpp): forget a freed thread
+// before its address can be handed out again.
+extern "C" void rove_envlog_freethread(global_State* g, lua_State* L1);
+
 void luaE_freethread(lua_State* L, lua_State* L1, lua_Page* page)
 {
     global_State* g = L->global;
+    if (LUAU_UNLIKELY(g->rovepins != NULL))
+        rove_envlog_freethread(g, L1);
     if (g->cb.userthread)
         g->cb.userthread(NULL, L1);
 
@@ -169,6 +177,7 @@ void lua_resetthread(lua_State* L)
     L->top = L->ci->base;
     L->nCcalls = L->baseCcalls = 0;
     L->rovecalls = 0;
+    L->rovependingci = INT_MAX;
     // clear thread stack
     if (L->stacksize != BASIC_STACK_SIZE + EXTRA_STACK)
         luaD_reallocstack(L, BASIC_STACK_SIZE, 0);
@@ -226,6 +235,7 @@ lua_State* lua_newstate(lua_Alloc allocator, void* ud)
     g->cb = lua_Callbacks();
     g->roveInterruptCountdown = 0;
     g->roveHostThread = NULL;
+    g->rovepins = NULL;
     g->ecb = lua_ExecutionCallbacks();
     g->gcstats = GCStats();
 

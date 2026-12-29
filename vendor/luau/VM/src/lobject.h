@@ -379,6 +379,7 @@ enum ProtoExecFlag
     PEF_DEBUGLOCKED = 1 << 1, // bytecode can have breakpoints in it
     PEF_HOOK_FORWARD = 1 << 2, // forwarding stub preserves target signature in hook_numparams / PEF_HOOK_VARARG
     PEF_HOOK_VARARG = 1 << 3,  // original hooked prototype was variadic
+    PEF_ROVE_ENVLOG = 1 << 4,  // Rove: code of the env-log run's script (its root tree and the chunks its threads load)
 };
 
 /*

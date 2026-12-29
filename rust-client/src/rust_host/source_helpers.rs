@@ -243,6 +243,40 @@ impl DiskMirror {
     }
 }
 
+/// The env logger's sandbox workspace (DESIGN envlog §6.2): while a sandbox
+/// run is on, file writes land in a scratch copy of the workspace and never
+/// reach the disk; `restore` puts the real workspace back.
+pub(crate) struct WorkspaceOverlay {
+    files: HashMap<String, Vec<u8>>,
+    folders: HashSet<String>,
+    disk: Option<DiskMirror>,
+}
+
+pub(crate) fn sandbox_workspace_begin(lua: &Lua) -> Option<WorkspaceOverlay> {
+    let state = lua.app_data_ref::<Rc<RefCell<LocalState>>>()?.clone();
+    let mut state = state.try_borrow_mut().ok()?;
+    sync_disk(&mut state);
+    // The scratch workspace starts empty: an untrusted script must not read
+    // the person's real files (keys, configs, webhooks) and send them out.
+    let files = std::mem::take(&mut state.files);
+    let folders = std::mem::replace(&mut state.folders, HashSet::from([String::new()]));
+    for (_, revision) in state.assets.values_mut() {
+        *revision = revision.wrapping_add(1);
+    }
+    Some(WorkspaceOverlay { files, folders, disk: state.disk.take() })
+}
+
+pub(crate) fn sandbox_workspace_end(lua: &Lua, saved: WorkspaceOverlay) {
+    let Some(state) = lua.app_data_ref::<Rc<RefCell<LocalState>>>().map(|s| s.clone()) else { return };
+    let Ok(mut state) = state.try_borrow_mut() else { return };
+    state.files = saved.files;
+    state.folders = saved.folders;
+    state.disk = saved.disk;
+    for (_, revision) in state.assets.values_mut() {
+        *revision = revision.wrapping_add(1);
+    }
+}
+
 fn sync_disk(state: &mut LocalState) {
     let Some(disk) = state.disk.as_mut() else { return };
     if disk.scanned_at.is_some_and(|at| at.elapsed() < Duration::from_secs(1)) {
@@ -3806,6 +3840,10 @@ pub fn install(lua: &Lua, world: &WorldRef) -> mlua::Result<()> {
                         }
                     }
                     super::closures::mark_executor_closure(lua, &function)?;
+                    // Env log: the chunk is the logged script's own code.
+                    if super::envlog::active() {
+                        super::envlog::loaded(lua, Some(&function), source.as_ref(), &name, None, None);
+                    }
                     Ok(MultiValue::from_vec(vec![Value::Function(function)]))
                 }
                 Err(e) => {
@@ -3815,6 +3853,9 @@ pub fn install(lua: &Lua, world: &WorldRef) -> mlua::Result<()> {
                         mlua::Error::SyntaxError { message, .. } => format!("{}:{message}", chunk_id(&name)),
                         e => e.to_string(),
                     };
+                    if super::envlog::active() {
+                        super::envlog::loaded(lua, None, source.as_ref(), &name, None, Some(&message));
+                    }
                     Ok(MultiValue::from_vec(vec![Value::Nil, Value::String(lua.create_string(message)?)]))
                 }
             }
@@ -3933,6 +3974,9 @@ pub fn install(lua: &Lua, world: &WorldRef) -> mlua::Result<()> {
     set_executor_global(
         "readfile",
         lua.create_function(move |lua, path: String| {
+            if super::envlog::active() {
+                super::envlog::file_op(lua, "read", &path, None);
+            }
             let path = norm_path(&path)?;
             sync_disk(&mut state_read.borrow_mut());
             let bytes = state_read
@@ -4025,7 +4069,10 @@ pub fn install(lua: &Lua, world: &WorldRef) -> mlua::Result<()> {
     let state_write = state.clone();
     set_executor_global(
         "writefile",
-        lua.create_function(move |_, (path, data): (String, mlua::LuaString)| {
+        lua.create_function(move |lua, (path, data): (String, mlua::LuaString)| {
+            if super::envlog::active() {
+                super::envlog::file_op(lua, "write", &path, Some(&data.as_bytes()));
+            }
             let mut state = state_write.borrow_mut();
             store_workspace_file(&mut state, &path, data.as_bytes().to_vec())?;
             Ok(())
@@ -4034,7 +4081,10 @@ pub fn install(lua: &Lua, world: &WorldRef) -> mlua::Result<()> {
     let state_append = state.clone();
     set_executor_global(
         "appendfile",
-        lua.create_function(move |_, (path, data): (String, mlua::LuaString)| {
+        lua.create_function(move |lua, (path, data): (String, mlua::LuaString)| {
+            if super::envlog::active() {
+                super::envlog::file_op(lua, "append", &path, Some(&data.as_bytes()));
+            }
             append_workspace_file(&mut state_append.borrow_mut(), &path, data.as_bytes().as_ref())
         })?,
     )?;
@@ -4066,7 +4116,10 @@ pub fn install(lua: &Lua, world: &WorldRef) -> mlua::Result<()> {
     let state_delete = state.clone();
     set_executor_global(
         "delfile",
-        lua.create_function(move |_, path: String| {
+        lua.create_function(move |lua, path: String| {
+            if super::envlog::active() {
+                super::envlog::file_op(lua, "delete", &path, None);
+            }
             let path = norm_path(&path)?;
             let mut state = state_delete.borrow_mut();
             sync_disk(&mut state);

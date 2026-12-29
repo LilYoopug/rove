@@ -1,0 +1,344 @@
+//! The `.lua` reconstruction (DESIGN §13, `SPEC.md`): an env log as a
+//! readable, valid Luau file of what the script did, in order. Pure: no Lua
+//! state, no World, no I/O. Deterministic: the same log and options give the
+//! same bytes.
+//!
+//! Pipeline: `analyze` (which thread bodies go in which statement, folded
+//! neighbours, reserved names) -> plan pass (binding candidates and their
+//! uses) -> `allocate` (local, `R` field or nothing, within the Luau local
+//! and upvalue budgets) -> print pass -> `check` (compile with Luau; on a
+//! failure the offending top-level statement becomes a marker comment).
+
+mod analyze;
+pub(crate) mod blocks;
+mod check;
+mod collapse;
+mod instance;
+mod literal;
+mod names;
+#[cfg(test)]
+mod tests;
+
+use std::collections::HashSet;
+
+use self::blocks::{allocate, flag_name, is_loud, Mode, Renderer};
+use self::literal::{comment_text, human_bytes, human_us, short_sha};
+use super::model::{EnvLog, ModeInfo, RunStateKind, SpawnHow};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ReadsMode {
+    None,
+    #[default]
+    First,
+    All,
+}
+
+#[derive(Clone, Debug)]
+pub struct LuaOptions {
+    pub reads: ReadsMode,
+    pub max_statements: usize,
+    pub max_bytes: usize,
+    pub date_utc: String,
+    pub executor_names: Vec<String>,
+    /// Line 2 `do return end -- Rove: this file is a log; delete this line to run it`.
+    pub guard: bool,
+}
+
+impl Default for LuaOptions {
+    fn default() -> Self {
+        Self {
+            reads: ReadsMode::First,
+            max_statements: 20_000,
+            max_bytes: 4 << 20,
+            date_utc: String::new(),
+            executor_names: Vec::new(),
+            guard: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LuaOutput {
+    pub text: String,
+    /// (line in `text`, event seq)
+    pub line_map: Vec<(u32, u64)>,
+    pub complete: bool,
+    pub cut_at_seq: Option<u64>,
+    pub fallback_used: bool,
+}
+
+pub const GUARD_LINE: &str = "do return end -- Rove: this file is a log; delete this line to run it";
+
+pub fn render(log: &EnvLog, opts: &LuaOptions) -> LuaOutput {
+    let an = analyze::analyze(log, &opts.executor_names);
+    let mut bad: HashSet<u64> = HashSet::new();
+    let mut fallback = false;
+    for force_r in [false, true] {
+        for _attempt in 0..24 {
+            let (mut out, header_lines, ranges) = render_pass(log, opts, &an, force_r, &bad);
+            match check::compile(&out.text) {
+                Ok(()) => {
+                    out.fallback_used = fallback;
+                    return out;
+                }
+                Err((line, _msg)) => {
+                    fallback = true;
+                    // Find the top-level statement holding the error line.
+                    let hit = line.and_then(|l| {
+                        let body_line = l.checked_sub(header_lines + 2)?;
+                        ranges.iter().find(|(a, b, _)| *a <= body_line && body_line <= *b).map(|r| r.2)
+                    });
+                    match hit {
+                        Some(seq) if bad.insert(seq) => continue,
+                        _ => break,
+                    }
+                }
+            }
+        }
+    }
+    // Nothing helped: a header and a note, still valid Luau.
+    let mut text = header(log, opts, false).join("\n");
+    text.push_str("\n-- rove: could not render this log as Luau; use the timeline or the JSON export\n");
+    LuaOutput { text, line_map: Vec::new(), complete: false, cut_at_seq: None, fallback_used: true }
+}
+
+fn render_pass(log: &EnvLog, opts: &LuaOptions, an: &analyze::Analysis, force_r: bool, bad: &HashSet<u64>) -> (LuaOutput, usize, Vec<(usize, usize, u64)>) {
+    // Plan.
+    let mut p = Renderer::new(Mode::Plan, log, an, opts, None, None);
+    p.render_head();
+    if !log.flagged_after_cut.is_empty() {
+        p.render_flat(&log.flagged_after_cut);
+    }
+    let plan = p.into_plan();
+    let mut namer = names::Namer::new(an.reserved.iter().map(String::as_str));
+    let dec = allocate(&plan, &mut namer, force_r);
+
+    // Print.
+    let mut r = Renderer::new(Mode::Print, log, an, opts, Some(plan), Some(&dec));
+    r.fallback_bad = bad.clone();
+    r.render_head();
+    let body_cut = r.out.cut_at;
+    // The .lua's own cut is where the body stopped: said there, before the
+    // event cap's section.
+    if let Some(seq) = body_cut {
+        r.blank_line();
+        r.comment_line(&format!(
+            "===== .lua cut: {} statements or {} reached at seq {seq}; the timeline and the JSON export have the rest. Open blocks were closed. =====",
+            thousands(opts.max_statements as u64),
+            human_bytes(opts.max_bytes as u64)
+        ));
+    }
+    if let Some(c) = &log.cut {
+        r.blank_line();
+        r.comment_line(&format!(
+            "===== cut: {} at seq {} (kept {} of {} events) =====",
+            c.reason,
+            c.at_seq,
+            thousands(c.kept),
+            thousands(c.total)
+        ));
+        if !c.top_after.is_empty() {
+            let top: Vec<String> = c.top_after.iter().take(10).map(|(n, k)| format!("{n} x{}", thousands(*k))).collect();
+            r.comment_line(&format!("Most frequent after the cut: {}", top.join(", ")));
+        }
+        if !log.counters.after_cut.is_empty() {
+            let mut v: Vec<&(String, Option<super::model::Flag>, u64)> = log.counters.after_cut.iter().collect();
+            v.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(&b.0)));
+            let top: Vec<String> = v
+                .iter()
+                .take(10)
+                .map(|(n, f, k)| match f {
+                    Some(f) => format!("{n} ({}) x{}", flag_name(*f), thousands(*k)),
+                    None => format!("{n} x{}", thousands(*k)),
+                })
+                .collect();
+            r.comment_line(&format!("Counted after the cut: {}", top.join(", ")));
+        }
+        if !log.flagged_after_cut.is_empty() {
+            r.comment_line(&format!("Flagged events after the cut ({}), in order:", log.flagged_after_cut.len()));
+            r.render_flat(&log.flagged_after_cut);
+        }
+    }
+    let cut_at = body_cut;
+    r.blank_line();
+    for line in footer(log) {
+        r.comment_line(&line);
+    }
+    let r_used = r.r_used;
+    let mut head = header(log, opts, true);
+    if r_used {
+        head.push("local R = {} -- what the log cannot name as a local: game functions, overflow".into());
+    }
+    let n_head = head.len();
+    let mut text = String::with_capacity(r.out.bytes + 1024);
+    for h in &head {
+        text.push_str(h);
+        text.push('\n');
+    }
+    text.push('\n');
+    for l in &r.out.lines {
+        text.push_str(l);
+        text.push('\n');
+    }
+    let offset = n_head as u32 + 1;
+    let line_map = r.out.line_map.iter().map(|(l, s)| (l + offset, *s)).collect();
+    let ranges = std::mem::take(&mut r.out.top_ranges);
+    (LuaOutput { text, line_map, complete: cut_at.is_none(), cut_at_seq: cut_at, fallback_used: false }, n_head, ranges)
+}
+
+fn thousands(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// `2026-12-29 05:00 UTC` from unix milliseconds.
+fn utc_date(ms: u64) -> String {
+    let secs = (ms / 1000) as i64;
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    // Civil-from-days (H. Hinnant).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}-{m:02}-{d:02} {:02}:{:02} UTC", rem / 3600, (rem % 3600) / 60)
+}
+
+fn header(log: &EnvLog, opts: &LuaOptions, with_guard: bool) -> Vec<String> {
+    let name = comment_text(&log.script.name, 80);
+    let (mode, place) = match &log.mode {
+        ModeInfo::Sandbox { allow_network, fake_status } => (
+            "sandbox".to_string(),
+            if *allow_network { "offline, network allowed".to_string() } else { format!("offline, network off (answered {fake_status})") },
+        ),
+        ModeInfo::Client { place_id, place_name, job_prefix, .. } => {
+            let mut p = String::from("place ");
+            match (place_name, place_id) {
+                (Some(n), Some(id)) => p.push_str(&format!("{} ({id})", comment_text(n, 60))),
+                (Some(n), None) => p.push_str(&comment_text(n, 60)),
+                (None, Some(id)) => p.push_str(&id.to_string()),
+                (None, None) => p.push('?'),
+            }
+            if let Some(j) = job_prefix {
+                p.push_str(&format!(", server {}", comment_text(j, 12)));
+            }
+            ("live game".to_string(), p)
+        }
+    };
+    let date = if opts.date_utc.is_empty() { utc_date(log.started_unix_ms) } else { comment_text(&opts.date_utc, 40) };
+    let mut h = vec![format!("-- Rove env log: {name}, {mode}, {place}, {date}")];
+    if opts.guard && with_guard {
+        h.push(GUARD_LINE.to_string());
+    }
+    let state = match &log.state {
+        RunStateKind::Running => "still running".to_string(),
+        RunStateKind::Ended { reason } => format!("ended: {}", comment_text(reason, 60)),
+    };
+    let events = log.cut.as_ref().map(|c| c.total).unwrap_or(log.events.len() as u64);
+    let mut line = format!(
+        "-- Script {name}: {}, sha256 {}. {} events, {} thread{}, {}, {state}.",
+        human_bytes(log.script.size),
+        short_sha(&log.script.sha256),
+        thousands(events),
+        log.threads.len().max(1),
+        if log.threads.len() <= 1 { "" } else { "s" },
+        human_us(log.duration_us)
+    );
+    if let ModeInfo::Client { account_display: Some(a), .. } = &log.mode {
+        line.push_str(&format!(" Account: {}.", comment_text(a, 40)));
+    }
+    h.push(line);
+    if log.flags.is_empty() {
+        h.push("-- Flags: none".into());
+    } else {
+        let v: Vec<String> = log
+            .flags
+            .iter()
+            .map(|f| {
+                let bang = if is_loud(f.flag) { "!! " } else { "" };
+                let name = flag_name(f.flag);
+                let label = if f.label.is_empty() || f.label.eq_ignore_ascii_case(&name) { String::new() } else { format!(" ({})", comment_text(&f.label, 60)) };
+                format!("{bang}{} x{}{label}", flag_name(f.flag), thousands(f.n))
+            })
+            .collect();
+        h.push(format!("-- Flags: {}", v.join(", ")));
+    }
+    h.push(
+        "-- Read it top to bottom: each statement is something the script did, in order. \"L12\" is the line in the script, \"!!\" marks what to check, and remote code and bodies show as size + sha256."
+            .into(),
+    );
+    h
+}
+
+fn footer(log: &EnvLog) -> Vec<String> {
+    let mut f = vec!["===== summary =====".to_string()];
+    let mut by_how: std::collections::BTreeMap<&'static str, u32> = std::collections::BTreeMap::new();
+    for t in &log.threads {
+        if t.how != SpawnHow::Root {
+            *by_how.entry(blocks::how_text(t.how)).or_default() += 1;
+        }
+    }
+    if !by_how.is_empty() {
+        let v: Vec<String> = by_how.iter().map(|(k, n)| format!("{n} {k}")).collect();
+        f.push(format!("Threads: {} besides the script's own ({})", log.threads.iter().filter(|t| t.how != SpawnHow::Root).count(), v.join(", ")));
+    }
+    for h in &log.counters.hook_runs {
+        f.push(format!(
+            "Your hook #{}{} ran {} times from game code, {} from this script, {} passed through",
+            h.hook,
+            h.method.as_deref().map(|m| format!(" ({m})")).unwrap_or_default(),
+            thousands(h.from_game),
+            thousands(h.from_script),
+            thousands(h.passed_through)
+        ));
+    }
+    if !log.counters.quiet.is_empty() {
+        let mut v: Vec<&(String, u64)> = log.counters.quiet.iter().collect();
+        v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        let top: Vec<String> = v.iter().take(12).map(|(n, k)| format!("{n} x{}", thousands(*k))).collect();
+        f.push(format!("Quiet calls (counted, not shown): {}", top.join(", ")));
+    }
+    if log.counters.reads > 0 {
+        f.push(format!("Repeated reads folded: {}", thousands(log.counters.reads)));
+    }
+    if !log.counters.repeats.is_empty() {
+        let mut v: Vec<_> = log.counters.repeats.iter().collect();
+        v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        let top: Vec<String> = v.iter().take(10).map(|(s, n)| format!("L{} x{}", s.line, thousands(*n))).collect();
+        f.push(format!("Busiest lines: {}", top.join(", ")));
+    }
+    if log.counters.raw_overflow > 0 || log.counters.unpinned > 0 {
+        f.push(format!("Not recorded: {} over the per-frame buffer, {} values freed before they were read", log.counters.raw_overflow, log.counters.unpinned));
+    }
+    f.push(match &log.state {
+        RunStateKind::Running => format!("End of log so far ({} in).", human_us(log.duration_us)),
+        RunStateKind::Ended { reason } => format!("End of log: {} after {}.", reason, human_us(log.duration_us)),
+    });
+    f
+}
+
+pub fn render_text(log: &EnvLog) -> String {
+    super::text_out::render(log)
+}
+
+pub fn render_json(log: &EnvLog) -> String {
+    super::json_out::render(log)
+}
+
+#[cfg(test)]
+fn render_pass_for_tests(log: &EnvLog, opts: &LuaOptions, an: &analyze::Analysis) -> (LuaOutput, usize, Vec<(usize, usize, u64)>) {
+    render_pass(log, opts, an, false, &HashSet::new())
+}

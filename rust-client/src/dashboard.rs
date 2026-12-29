@@ -14,8 +14,9 @@ const MAX_EVENTS: usize = 128;
 const MAX_EVENT_BYTES: usize = 512 * 1024;
 
 enum Command {
-    /// A console script; with the script debugger's `debug` object, a debug run.
-    Execute(String, Option<Value>),
+    /// A console script; with the script debugger's `debug` object, a debug
+    /// run; with the env logger's options, a logged run.
+    Execute(String, Option<Value>, Option<Value>),
     Status(u64),
 }
 
@@ -66,7 +67,7 @@ impl DashboardControl {
         if source.is_empty() || source.len() > MAX_DASHBOARD_SOURCE_BYTES {
             return Err("Console source must be 1 byte to 1 MiB".into());
         }
-        self.enqueue(Command::Execute(source, None))
+        self.enqueue(Command::Execute(source, None, None))
     }
     /// A debug run (the app's script debugger): the same job as `execute`,
     /// with its breakpoints set before it first runs. `debug` is the execute
@@ -78,7 +79,19 @@ impl DashboardControl {
         if !debug.is_object() {
             return Err("A debug run's options must be an object".into());
         }
-        self.enqueue(Command::Execute(source, Some(debug)))
+        self.enqueue(Command::Execute(source, Some(debug), None))
+    }
+    /// Execute under the env logger (DESIGN envlog §3.8): `options` is the
+    /// execute op's `envlog` object; the run's events come back as
+    /// `live_event envlog` pushes and `envlog.*` live requests.
+    pub fn execute_logged(&self, source: String, options: Value) -> Result<(), String> {
+        if source.is_empty() || source.len() > MAX_DASHBOARD_SOURCE_BYTES {
+            return Err("Console source must be 1 byte to 1 MiB".into());
+        }
+        if !options.is_object() || options.to_string().len() > 32 * 1024 {
+            return Err("envlog options must be an object under 32 KiB".into());
+        }
+        self.enqueue(Command::Execute(source, None, Some(options)))
     }
     pub fn status(&self, job: u64) -> Result<(), String> {
         self.enqueue(Command::Status(job))
@@ -310,13 +323,19 @@ impl DashboardPump {
                 .pop_front();
             if let Some(command) = command {
                 match command {
-                    Command::Execute(source, debug) => {
+                    Command::Execute(source, debug, envlog) => {
                         // One normal authored job per turn; yielding still uses the live scheduler.
-                        let mut command = json!({"op":"execute", "source":source, "timeout_ms":50, "resume_across_frames":true});
+                        let mut request = json!({"op":"execute", "source":source, "timeout_ms":50, "resume_across_frames":true});
                         if let Some(debug) = debug {
-                            command["debug"] = debug;
+                            request["debug"] = debug;
                         }
-                        let response = vm.call(command)?;
+                        if let Some(options) = envlog {
+                            request["envlog"] = options;
+                        }
+                        let response = vm.call(request)?;
+                        if let Some(error) = response.get("error").and_then(Value::as_str).filter(|_| request_had_envlog(&response)) {
+                            self.control.emit(json!({"kind":"live_event","event":"envlog","data":{"type":"start_failed","error":error}}));
+                        }
                         if response["state_lost"] == true {
                             return Err("Console script lost VM state".into());
                         }
@@ -506,4 +525,10 @@ mod tests {
             .iter()
             .any(|r| r["reply"]["values"] == json!(["still alive"])));
     }
+}
+
+/// Whether an execute reply is a failed env-log start (busy, bad options).
+fn request_had_envlog(response: &Value) -> bool {
+    response["ok"] == false && response["state"] == "failed"
+        && response["error"].as_str().is_some_and(|e| e.contains("env log") || e.contains("envlog"))
 }

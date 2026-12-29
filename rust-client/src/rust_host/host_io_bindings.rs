@@ -212,7 +212,17 @@ fn network_start(lua: &Lua, request: Value) -> mlua::Result<(u64, bool)> {
         .clone();
     let managed = scheduler::is_running(&scheduler_ref, &thread);
     let mut budget = 0;
-    let request = value_to_json(&request, 0, &mut budget)?;
+    let request = match value_to_json(&request, 0, &mut budget) {
+        Ok(json) => json,
+        Err(error) => {
+            // The env log still shows the attempt (a refused request is
+            // still an HTTP call the script made).
+            if super::envlog::active() {
+                super::envlog::network_refused(lua, &request, &error.to_string());
+            }
+            return Err(error);
+        }
+    };
     let operation = request
         .get("operation")
         .and_then(Json::as_str)
@@ -223,7 +233,7 @@ fn network_start(lua: &Lua, request: Value) -> mlua::Result<(u64, bool)> {
     let state = state(lua)?;
     let socket = request.get("id").and_then(Json::as_u64);
     if matches!(operation, "send" | "close")
-        && !socket.is_some_and(|id| state.borrow().sockets.contains(&id))
+        && !socket.is_some_and(|id| state.borrow().sockets.contains(&id) || (super::envlog::gate() && super::envlog::is_fake_socket(id)))
     {
         return Err(err("WebSocket belongs to another VM or is closed"));
     }
@@ -234,12 +244,23 @@ fn network_start(lua: &Lua, request: Value) -> mlua::Result<(u64, bool)> {
         return Err(err("network job limit exceeded"));
     }
     let operation = operation.to_owned();
-    let started = crate::network::operation(json!({"operation":"start","request":request}))
-        .map_err(|error| err(format!("network: {error}")))?;
-    let id = started
-        .get("id")
-        .and_then(Json::as_u64)
-        .ok_or_else(|| err("network start returned no job ID"))?;
+    // Env log: the call is annotated; in the sandbox it is answered by a
+    // fake job and never sent (DESIGN envlog §6.1).
+    let fake = if super::envlog::gate() { super::envlog::network_start(lua, &request) } else { None };
+    let id = match fake {
+        Some(id) => id,
+        None => {
+            let started = crate::network::operation(json!({"operation":"start","request":request}))
+                .map_err(|error| err(format!("network: {error}")))?;
+            started
+                .get("id")
+                .and_then(Json::as_u64)
+                .ok_or_else(|| err("network start returned no job ID"))?
+        }
+    };
+    if super::envlog::active() {
+        super::envlog::network_job(lua, id);
+    }
     let ticket = scheduler::begin_wait(lua, &thread)?;
     if !managed {
         scheduler::park(lua, &thread)?;
@@ -284,6 +305,10 @@ fn network_abandon(lua: &Lua, id: u64) -> mlua::Result<()> {
 }
 
 fn socket_read(lua: &Lua, id: u64) -> mlua::Result<()> {
+    if super::envlog::is_fake_socket(id) {
+        // An env-log sandbox socket: no message ever comes, the reader waits.
+        return Ok(());
+    }
     let state = state(lua)?;
     if !state.borrow().sockets.contains(&id) {
         return Err(err("WebSocket belongs to another VM or is closed"));
@@ -340,7 +365,10 @@ pub fn pump(lua: &Lua) -> mlua::Result<usize> {
             completed.push(id);
             continue;
         }
-        let result = crate::network::operation(json!({"operation":"result","id":id}));
+        let result = match super::envlog::fake_result(id) {
+            Some(value) => Ok(json!({"ready":true,"value":value})),
+            None => crate::network::operation(json!({"operation":"result","id":id})),
+        };
         let result = match result {
             Ok(result) if result.get("ready").and_then(Json::as_bool) == Some(false) => continue,
             Ok(result) => result
@@ -349,6 +377,9 @@ pub fn pump(lua: &Lua) -> mlua::Result<usize> {
                 .ok_or_else(|| err("network completion has no value"))?,
             Err(error) => json!({"error":error}),
         };
+        if super::envlog::active() {
+            super::envlog::network_result(id, &result);
+        }
         let operation = state.borrow().network_operations.get(&id).cloned();
         let connected = if operation.as_ref().is_some_and(|(op, _)| op == "connect") {
             result.get("id").and_then(Json::as_u64)
@@ -365,6 +396,8 @@ pub fn pump(lua: &Lua) -> mlua::Result<usize> {
             // The thread left this wait before its answer came: the answer
             // goes nowhere, and a connection made for it is closed.
             let _ = crate::network::operation(json!({"operation":"discard_network_job","id":id}));
+        } else if id & super::envlog::FAKE_BIT != 0 {
+            // An env-log sandbox answer: no network job behind it.
         } else if let Some(socket) = connected {
             crate::network::operation(json!({"operation":"claim_network_job","id":id}))
                 .map_err(err)?;
@@ -609,6 +642,14 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         }
         // getclipboard reads this VM's own copy, whichever clipboard the text goes to.
         super::source_helpers::set_clipboard_text(lua, &text);
+        // Env-log sandbox: the text stays in the VM's copy (DESIGN envlog §6.3).
+        if super::envlog::gate() {
+            let held = super::envlog::sandboxed(lua);
+            super::envlog::clipboard(lua, text.as_bytes(), !held);
+            if held {
+                return Ok(());
+            }
+        }
         if crate::session_control::clipboard_to_host() {
             crate::session_control::push_clipboard(text.clone());
             if !crate::session_control::clipboard_to_system() {
@@ -633,6 +674,17 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         marked_function(lua, |lua, request: Value| network_start(lua, request))?,
     )?;
     globals.set("__network_abandon", marked_function(lua, network_abandon)?)?;
+    // A request refused before it starts (its body over the codec limit):
+    // the env log still shows the attempt. Nothing else happens.
+    globals.set(
+        "__network_refused",
+        marked_function(lua, |lua, (request, error): (Value, String)| {
+            if super::envlog::active() {
+                super::envlog::network_refused(lua, &request, &error);
+            }
+            Ok(())
+        })?,
+    )?;
     globals.set("__socket_read", marked_function(lua, socket_read)?)?;
     let emit_method = marked_function(lua, {
         let state = state.clone();
@@ -856,6 +908,10 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     globals.set(
         "rconsoleinput",
         marked_function(lua, move |lua, ()| {
+            // Env log sandbox: the console answers '' at once (DESIGN envlog §6.1).
+            if super::envlog::gate() && super::envlog::sandboxed(lua) {
+                return Ok((Value::Nil, 0u64, Some(lua.create_string("")?)));
+            }
             let state = state_input.clone();
             if state.borrow().inputs.len() >= CONSOLE_INPUT_LIMIT {
                 return Err(err("console input limit exceeded"));
@@ -878,7 +934,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
                 .marker
                 .clone()
                 .ok_or_else(|| err("console marker missing"))?;
-            Ok((marker, id))
+            Ok((Value::Table(marker), id, None::<mlua::String>))
         })?,
     )?;
     // The authored Lua wrapper performs the actual yield in Luau so the
@@ -888,13 +944,15 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         .load(
             r#"
       local marker = ...
-      local networkStart, networkAbandon, socketRead = __network_start, __network_abandon, __socket_read
-      __network_start, __network_abandon, __socket_read = nil, nil, nil
+      local networkStart, networkAbandon, socketRead, networkRefused = __network_start, __network_abandon, __socket_read, __network_refused
+      __network_start, __network_abandon, __socket_read, __network_refused = nil, nil, nil, nil
       local isyieldable, yield = coroutine.isyieldable, coroutine.yield
+      local protect = pcall
       local bufferToString = buffer.tostring
       local rawInput = rconsoleinput
       rconsoleinput = function()
-        local waitMarker, id = rawInput()
+        local waitMarker, id, now = rawInput()
+        if now ~= nil then return now end
         local value = coroutine.yield(waitMarker, id)
         if type(value)=="table" and value.__console_error then error(value.__console_error, 2) end
         return value
@@ -985,7 +1043,11 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         local req={operation="http",Url=options.Url,Method=method,Headers=mergeHeaders(options.Headers,options.Cookies),Identify=identify==true,RobloxHeaders=robloxHeaders==true}
         local body=options.Body
         if type(body)=="buffer" then body=bufferToString(body) end
-        if body~=nil then req.BodyBase64=base64encode(body) end
+        if body~=nil then
+          local ok, encoded = protect(base64encode, body)
+          if not ok then networkRefused(req, tostring(encoded)); error(encoded, 0) end
+          req.BodyBase64 = encoded
+        end
         local result=await(req, robloxErrors); result.Body=base64decode(result.BodyBase64 or ""); result.BodyBase64=nil
         return result
       end

@@ -143,7 +143,7 @@ static int auxresume(lua_State* L, lua_State* co, int narg)
             luaL_error(L, "too many arguments to resume");
     }
 
-    co->singlestep = L->singlestep;
+    co->singlestep = rove_child_singlestep(L, co);
 
     int status = lua_resume(co, L, narg);
 
@@ -329,11 +329,16 @@ static int auxwrapcont(lua_State* L, int status)
     }
 }
 
+// Rove env logger (rust-runtime-sys vm_envlog.cpp).
+extern "C" void rove_envlog_inherit(lua_State* parent, lua_State* child, uint32_t how);
+
 static int cocreate(lua_State* L)
 {
     luaL_checktype(L, 1, LUA_TFUNCTION);
     lua_State* NL = lua_newthread(L);
     lua_xpush(L, NL, 1); // push function on top of NL
+    if (LUAU_UNLIKELY(L->rovecalls & ROVE_THREAD_ENVLOG))
+        rove_envlog_inherit(L, NL, 5);
     return 1;
 }
 
