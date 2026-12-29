@@ -5,7 +5,9 @@
 //! ```text
 //! Ready ─start(source)→ [unmute steps] Talking ─end→ Draining ─(queue empty + 200 ms)→ [mute steps] Ready
 //! any ─stop / moderation / leave / error→ [mute steps, at once] Ready or Locked
-//! Locked: refused for the rest of the VM (banned, moderated, server-muted 3x in 10 min)
+//! Locked: refused for the rest of the VM (moderated, server-muted 3x in 10 min); banned
+//!         and the rate limits / airtime carry over to the next VM of the same account
+//!         in this worker (`Carry`), so a teleport resets neither
 //! ```
 //!
 //! Transmission only ever starts from `start`, which the worker calls only for an explicit
@@ -221,7 +223,43 @@ impl Default for Talk {
     }
 }
 
+/// What outlives one VM (a teleport) for the same account in this worker: the transition
+/// bucket, the airtime spent (the talk running at the time counts up to then) and a ban.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Carry {
+    tokens: f64,
+    tokens_at: u64,
+    last_transition: Option<u64>,
+    intervals: Vec<(u64, u64)>,
+    banned: bool,
+}
+
 impl Talk {
+    /// The limits to hand to the next VM (see `Carry`).
+    pub fn carry(&self, now: u64) -> Carry {
+        let from = now.saturating_sub(AIRTIME_WINDOW_MS);
+        let mut intervals: Vec<(u64, u64)> = self.intervals.iter().copied().filter(|(_, b)| *b > from).collect();
+        let mut last_transition = self.last_transition;
+        if let Some(c) = &self.current {
+            intervals.push((c.started_ms, now));
+            // The talk was cut by the VM going away: that is a transition too.
+            last_transition = Some(now);
+        }
+        Carry { tokens: self.tokens, tokens_at: self.tokens_at, last_transition, intervals, banned: self.locked == Some("voice_banned") }
+    }
+
+    /// A new VM's talk state, starting from what the last one left (no talk, not muted).
+    pub fn restore(c: Carry) -> Self {
+        Talk {
+            tokens: c.tokens,
+            tokens_at: c.tokens_at,
+            last_transition: c.last_transition,
+            intervals: c.intervals,
+            locked: c.banned.then_some("voice_banned"),
+            ..Talk::default()
+        }
+    }
+
     pub fn current(&self) -> Option<&Current> {
         self.current.as_ref()
     }
@@ -602,6 +640,34 @@ mod tests {
         let (_, e) = t.lock(10, "voice_locked", EndReason::Moderated).unwrap();
         assert_eq!(e.reason, EndReason::Moderated);
         assert_eq!(t.locked(), Some("voice_locked"));
+    }
+
+    #[test]
+    fn limits_and_a_ban_carry_over_to_the_next_vm() {
+        let mut t = Talk::default();
+        t.start(0, ok(), Source::Clip, "a", Some(("c", 30_000)), 0).unwrap();
+        t.end(30_000, EndReason::Stopped);
+        t.start(31_000, ok(), Source::Clip, "b", Some(("c", 30_000)), 0).unwrap();
+        t.end(61_000, EndReason::Stopped);
+        t.start(62_000, ok(), Source::Ptt, "c", None, 60_000).unwrap();
+        // The VM goes away 50 s into push-to-talk (a teleport): 110 s are spent.
+        let mut n = Talk::restore(t.carry(112_000));
+        assert!(!n.talking());
+        assert_eq!(n.airtime_left(112_000), 10_000);
+        assert_eq!(n.start(112_100, ok(), Source::Ptt, "d", None, 60_000).unwrap_err().code, "voice_rate_limited");
+        assert_eq!(n.start(113_000, ok(), Source::Clip, "e", Some(("c", 20_000)), 0).unwrap_err().code, "voice_airtime");
+        assert!(n.start(113_000, ok(), Source::Ptt, "f", None, 60_000).is_ok());
+        // A ban stays; a server-mute lock does not.
+        let mut b = Talk::default();
+        assert_eq!(b.start(0, Conditions { banned: true, ..ok() }, Source::Clip, "a", Some(("c", 1000)), 0).unwrap_err().code, "voice_banned");
+        assert_eq!(Talk::restore(b.carry(10)).start(5_000, ok(), Source::Clip, "a", Some(("c", 1000)), 0).unwrap_err().code, "voice_banned");
+        let mut m = Talk::default();
+        for at in [0, 1_000, 2_000] {
+            m.server_mute(at);
+            m.server_unmute();
+        }
+        assert_eq!(m.locked(), Some("voice_locked"));
+        assert!(Talk::restore(m.carry(3_000)).start(5_000, ok(), Source::Clip, "a", Some(("c", 1000)), 0).is_ok());
     }
 
     #[test]

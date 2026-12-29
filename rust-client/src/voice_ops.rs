@@ -11,7 +11,8 @@
 //!   flag); levelled, clamped and queued with at most 400 ms waiting.
 //! - `{"op":"voice_stop","id"?,"reason"?}`: the microphone goes off at once (queue
 //!   dropped, capture off) from this thread; the VM thread then sends the mute events.
-//!   Always answered ok.
+//!   Answered ok when it has an id (no reply without one). A stop only ends what talks
+//!   when it arrives: a talk started after it is not muted by it.
 use base64::Engine as _;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -320,12 +321,18 @@ pub(crate) fn clip_drop(id: &str) {
     }
 }
 
-/// A new VM (teleport): the clips belonged to the old one.
+/// A new VM (teleport): the clips belonged to the old one, and so did any talk. Its
+/// engine (if it still runs; the new VM's starts later) gets its microphone switched off.
 pub(crate) fn clear_clips() {
     if let Ok(mut s) = CLIPS.lock() {
         s.clear();
     }
     talk_end();
+    #[cfg(feature = "voice-listen-core")]
+    {
+        crate::voice_rtc::fast_send(crate::voice_rtc::Command::ClearPcm);
+        crate::voice_rtc::fast_send(crate::voice_rtc::Command::SetCapture(false));
+    }
     TALK.stop_requested.store(false, Ordering::Release);
 }
 

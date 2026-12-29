@@ -85,7 +85,7 @@ mod imp {
     use crate::voice_ops;
     use crate::voice_rtc::{Command, Engine, Event, PeerLevel};
     use crate::voice_signal::{self as sig, MuteState, Outgoing, ServerEvent};
-    use crate::voice_talk::{CaptureReport, Conditions, EndReason, Refusal, Source, Step, Talk, TxEnd};
+    use crate::voice_talk::{CaptureReport, Carry, Conditions, EndReason, Refusal, Source, Step, Talk, TxEnd};
     use std::cell::RefCell;
     use std::collections::VecDeque;
     use std::io::Write;
@@ -192,6 +192,23 @@ mod imp {
         /// Tests: act as if a sending engine runs.
         #[cfg(test)]
         fake_engine: bool,
+    }
+
+    /// The account's talk limits (bucket, airtime, a ban) as the last VM left them, so a
+    /// new VM of the same account (a teleport) starts from them, not from a fresh budget.
+    static CARRY: Mutex<Option<(i64, Carry)>> = Mutex::new(None);
+
+    fn carried(user: i64) -> Talk {
+        match CARRY.lock().ok().and_then(|c| c.clone()) {
+            Some((u, c)) if u == user => Talk::restore(c),
+            _ => Talk::default(),
+        }
+    }
+
+    fn save_carry(st: &State) {
+        if let Ok(mut c) = CARRY.lock() {
+            *c = Some((st.user, st.talk.carry(now_ms())));
+        }
     }
 
     /// The real client asks for new TURN credentials this long before they expire
@@ -604,6 +621,11 @@ mod imp {
     /// Start talking: every precondition, then the unmute steps. A stale settings answer
     /// is read again in the background (and its answer stops the talk if Roblox says so).
     fn start_talk(lua: &Lua, ctx: &WorldRef, st: &mut State, source: Source, talk_id: &str, clip: Option<(&str, u32)>, max_ms: u64) -> Result<Vec<Step>, Refusal> {
+        // A stop that came before this request (stdin, or a voice.stop earlier in this
+        // batch) is for what talked then; it must not mute the talk started now.
+        if voice_ops::take_stop() {
+            end_talk(lua, ctx, st, EndReason::Stopped);
+        }
         if st.settings.as_ref().is_none_or(|s| s.at.elapsed() > SETTINGS_FRESH) {
             read_settings(lua, st);
         }
@@ -617,6 +639,7 @@ mod imp {
             run_steps(lua, ctx, st, &steps);
             note(st, "talk", json!({"talk_id": talk_id, "source": source.name()}));
             st.last_tx = None;
+            save_carry(st);
         }
         Ok(steps)
     }
@@ -722,7 +745,7 @@ mod imp {
             // A new local player (first frame, or a new VM after a teleport): clips and any
             // talk belonged to the old one.
             voice_ops::clear_clips();
-            *st = State { user, since: Some(Instant::now()), voice_state: "waiting", tokens: EVENTS_PER_SECOND, ..Default::default() };
+            *st = State { user, since: Some(Instant::now()), voice_state: "waiting", tokens: EVENTS_PER_SECOND, talk: carried(user), ..Default::default() };
             if let Some(dir) = crate::voice_rtc::debug_dir() {
                 let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
                 let dir = dir.join(format!("rove-voice-{user}-{t}"));
@@ -776,6 +799,7 @@ mod imp {
         talk_tick(lua, ctx, st);
         speakers_event(ctx, st);
         status_event(st);
+        save_carry(st);
     }
 
     fn talk_tick(lua: &Lua, ctx: &WorldRef, st: &mut State) {
@@ -1173,6 +1197,7 @@ mod imp {
 
     const SCRIPTS_OFF: &str = "Scripts can't talk on this client; turn it on in the Voice tab";
     const MAX_SCRIPT_FILE: usize = 10 * 1024 * 1024;
+    const MAX_SCRIPT_INPUT_SECS: u64 = 60;
 
     fn lua_err(msg: impl Into<String>) -> mlua::Error {
         mlua::Error::RuntimeError(msg.into())
@@ -1287,6 +1312,13 @@ mod imp {
                         return Err(lua_err("voice.play: the file is over 10 MiB"));
                     }
                     let (samples, rate, ch) = voice_dsp::read_wav(&bytes).map_err(|e| lua_err(format!("voice.play: {e}")))?;
+                    // Before resampling: a low-rate file under 10 MiB can hold hours, which
+                    // would take gigabytes and stall the game at 48 kHz. 60 s leaves room
+                    // for the silence normalize_clip trims; it still caps the clip at 30 s.
+                    let frames = samples.len() / (ch.max(1) as usize);
+                    if frames as u64 > rate as u64 * MAX_SCRIPT_INPUT_SECS {
+                        return Err(lua_err(format!("voice.play: the file is over {MAX_SCRIPT_INPUT_SECS} s; a clip is at most 30 s")));
+                    }
                     let mono = voice_dsp::to_mono_48k(&samples, rate, ch);
                     voice_dsp::normalize_clip(&mono).map_err(|e| lua_err(format!("voice.play: {e}")))?.0
                 }
@@ -1352,6 +1384,7 @@ mod imp {
             let g = voice_ops::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             voice_ops::FORCE_ENABLED.store(true, Ordering::Release);
             voice_ops::test_reset();
+            *CARRY.lock().unwrap() = None;
             Guard(g)
         }
 
@@ -1453,6 +1486,46 @@ mod imp {
             let names: Vec<String> = sent(&mut st).into_iter().map(|(n, _)| n).collect();
             assert_eq!(names, ["PublishStateChange", "VoiceChatPlayerMuteStateChangedClientToServer"]);
             assert_eq!(events(&mut st, "tx_end")[0]["reason"], "stopped");
+        }
+
+        #[test]
+        fn a_stop_from_before_a_play_does_not_mute_it() {
+            let _g = on();
+            let (lua, ctx) = setup();
+            let mut st = connected();
+            voice_ops::test_store("c_0123456789ab", &[1000; 48_000]);
+            // Stop pressed while nothing talks (stdin), then play in the same frame.
+            voice_ops::handle(&json!({"op":"voice_stop","id":1}));
+            req(&lua, &ctx, &mut st, "play", json!({"clip":"c_0123456789ab"})).unwrap();
+            talk_tick(&lua, &ctx, &mut st);
+            assert!(st.talk.talking(), "the earlier stop muted the new clip");
+            assert!(events(&mut st, "tx_end").is_empty());
+            // A stop after the play still ends it.
+            voice_ops::handle(&json!({"op":"voice_stop","id":2}));
+            talk_tick(&lua, &ctx, &mut st);
+            assert!(!st.talk.talking());
+            assert_eq!(events(&mut st, "tx_end")[0]["reason"], "stopped");
+        }
+
+        #[test]
+        fn a_new_vm_of_the_same_account_keeps_the_airtime_spent() {
+            let _g = on();
+            let (lua, ctx) = setup();
+            let mut st = connected();
+            voice_ops::test_store("c_0123456789ab", &[1000; 48_000]);
+            req(&lua, &ctx, &mut st, "play", json!({"clip":"c_0123456789ab"})).unwrap();
+            save_carry(&st);
+            // The next VM (a teleport) of user 19 starts from the carried limits: the
+            // transition a moment ago still counts, and so does the airtime.
+            let n = carried(19);
+            assert!(!n.talking());
+            assert!(n.airtime_left(now_ms()) <= crate::voice_talk::AIRTIME_BUDGET_MS);
+            let mut st2 = State { talk: n, ..connected() };
+            voice_ops::test_store("c_0123456789ab", &[1000; 48_000]);
+            let e = req(&lua, &ctx, &mut st2, "play", json!({"clip":"c_0123456789ab"})).unwrap_err();
+            assert!(e.starts_with("voice_rate_limited"), "{e}");
+            // Another account starts fresh.
+            assert!(carried(20).start(now_ms(), Conditions { send_engine: true, eligible: Some(true), banned: false, connected: true }, Source::Ptt, "t_x", None, 1000).is_ok());
         }
 
         #[test]
@@ -1562,6 +1635,40 @@ mod imp {
             }
             let n: i64 = lua.load("local n = 0 local c = voice.Speaking:Connect(function(u, s) n = n + 1 end) c:Disconnect() return n").eval().unwrap();
             assert_eq!(n, 0);
+        }
+
+        #[test]
+        fn a_long_low_rate_wav_is_refused_before_resampling() {
+            let _g = on();
+            let (lua, ctx) = setup();
+            *state(&lua).borrow_mut() = connected();
+            state(&lua).borrow_mut().talk.scripts_may_talk = true;
+            install(&lua, &ctx).unwrap();
+            // 2 hours of 8-bit mono at 1 kHz is 7.2 MB: under the 10 MiB file cap, but 345 M
+            // samples at 48 kHz.
+            let (rate, n) = (1_000u32, 7_200_000u32);
+            let mut wav = Vec::new();
+            wav.extend_from_slice(b"RIFF");
+            wav.extend_from_slice(&(36 + n).to_le_bytes());
+            wav.extend_from_slice(b"WAVEfmt ");
+            wav.extend_from_slice(&16u32.to_le_bytes());
+            wav.extend_from_slice(&1u16.to_le_bytes());
+            wav.extend_from_slice(&1u16.to_le_bytes());
+            wav.extend_from_slice(&rate.to_le_bytes());
+            wav.extend_from_slice(&rate.to_le_bytes());
+            wav.extend_from_slice(&1u16.to_le_bytes());
+            wav.extend_from_slice(&8u16.to_le_bytes());
+            wav.extend_from_slice(b"data");
+            wav.extend_from_slice(&n.to_le_bytes());
+            wav.extend((0..n).map(|i| if i % 4 < 2 { 160u8 } else { 96u8 }));
+            let bytes = lua.create_string(&wav).unwrap();
+            lua.globals().set("readfile", lua.create_function(move |_, _: String| Ok(bytes.clone())).unwrap()).unwrap();
+            let started = Instant::now();
+            let r: mlua::Result<String> = lua.load("return voice.play('long.wav')").eval();
+            let e = r.unwrap_err().to_string();
+            assert!(e.contains("over 60 s"), "{e}");
+            assert!(started.elapsed() < Duration::from_secs(5), "it resampled first");
+            assert!(!state(&lua).borrow().talk.talking());
         }
     }
 }
