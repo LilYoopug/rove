@@ -103,6 +103,14 @@ struct ChatState {
     sent: VecDeque<Instant>,
     /// Lines in each history file this client appended to (counted once).
     history_lines: HashMap<PathBuf, usize>,
+    /// TextChatMessage and ChatWindowMessageProperties instances the engine
+    /// made, until `sweep_messages` lets go of them.
+    messages: Vec<String>,
+    /// Tracked count at which the next sweep is due.
+    sweep_at: usize,
+    /// A weak table holding one table: empty once a collection has run since
+    /// the last sweep, so the sweep only looks after handles can have died.
+    gc_marker: Option<mlua::Table>,
 }
 #[derive(Default)]
 struct ChatStates(RefCell<HashMap<usize, ChatState>>);
@@ -115,6 +123,115 @@ fn states(lua: &Lua) -> Rc<ChatStates> {
 }
 fn wk(ctx: &WorldRef) -> usize {
     Rc::as_ptr(ctx) as usize
+}
+
+/// Tracked messages before the first sweep (and the floor afterwards).
+/// Forgetting renumbers the world order, so sweeps are batched.
+const MESSAGE_SWEEP_AT: usize = 128;
+
+/// Make a message instance (TextChatMessage, or the
+/// ChatWindowMessageProperties DeriveNewMessageProperties returns) and keep
+/// track of it so it can be let go of once nothing reaches it.
+pub(super) fn create_message(
+    lua: &Lua, ctx: &WorldRef, class: &str, properties: Map<String, Json>,
+) -> mlua::Result<Value> {
+    let instance = world::create_internal_node(lua, ctx, class, None, properties)?;
+    if let Some(id) = world::instance_id_in(&instance, ctx) {
+        let due = {
+            let all = states(lua);
+            let mut all = all.0.borrow_mut();
+            let state = all.entry(wk(ctx)).or_default();
+            state.messages.push(id);
+            state.messages.len() >= state.sweep_at.max(MESSAGE_SWEEP_AT)
+        };
+        if due {
+            sweep_messages(lua, ctx, false)?;
+        }
+    }
+    Ok(instance)
+}
+
+/// On Roblox every chat message is an ordinary nil-parented instance that is
+/// freed once nothing references it; here each one stayed in the world for
+/// the whole session (PS99: +150 per 10 minutes). Forget the tracked ones no
+/// Luau handle, signal, tag, child, ObjectValue or kept message reaches. A
+/// message a script still holds stays fully readable. Without `force` this
+/// waits for a Luau collection since the last sweep.
+pub(super) fn sweep_messages(lua: &Lua, ctx: &WorldRef, force: bool) -> mlua::Result<usize> {
+    let data = states(lua);
+    let ids = {
+        let mut all = data.0.borrow_mut();
+        let Some(state) = all.get_mut(&wk(ctx)) else { return Ok(0) };
+        if !force {
+            if let Some(marker) = &state.gc_marker {
+                if !marker.raw_get::<Value>(1)?.is_nil() {
+                    return Ok(0);
+                }
+            }
+        }
+        if state.gc_marker.is_none() {
+            let marker = lua.create_table()?;
+            let meta = lua.create_table()?;
+            meta.set("__mode", "v")?;
+            marker.set_metatable(Some(meta))?;
+            state.gc_marker = Some(marker);
+        }
+        state.gc_marker.as_ref().unwrap().raw_set(1, lua.create_table()?)?;
+        state.messages.clone()
+    };
+    let cache = world::instance_cache_table(lua, ctx)?;
+    let mut gone = Vec::new();
+    {
+        let w = ctx.borrow();
+        for id in &ids {
+            if !matches!(w.nodes.live_class_name(id), Some("TextChatMessage" | "ChatWindowMessageProperties"))
+                || w.nodes.parent(id).flatten().is_some()
+                || world::instance_belongs_to(&cache.raw_get_existing_str::<Value>(id.as_bytes())?, ctx)
+                || signals::has_instance_signals(lua, ctx, id)
+                || w.nodes.tags_of(id).is_some_and(|tags| !tags.is_empty())
+                || !w.live_children(id).is_empty()
+            { continue; }
+            gone.push(id.clone());
+        }
+        super::pathfinding::protect_object_references(&w, "TextChatMessage", &mut gone);
+        super::pathfinding::protect_object_references(&w, "ChatWindowMessageProperties", &mut gone);
+    }
+    // A kept message keeps the styles it names (and a kept style its prefix
+    // style), as a property reference does on Roblox.
+    let mut candidates: std::collections::HashSet<String> = gone.drain(..).collect();
+    let mut kept: Vec<&String> = ids.iter().filter(|id| !candidates.contains(*id)).collect();
+    while let Some(id) = kept.pop() {
+        for key in ["ChatWindowMessageProperties", "BubbleChatMessageProperties", "PrefixTextProperties"] {
+            let target = world::stored_property(ctx, id, key).and_then(|v| wire_ref(&v));
+            if let Some(target) = target {
+                if let Some(target) = ids.iter().find(|t| **t == target) {
+                    if candidates.remove(target) {
+                        kept.push(target);
+                    }
+                }
+            }
+        }
+    }
+    let gone: Vec<String> = ids.iter().filter(|id| candidates.contains(*id)).cloned().collect();
+    if !gone.is_empty() {
+        ctx.borrow_mut().forget_unreferenced_paths(&gone);
+    }
+    let w = ctx.borrow();
+    let mut all = data.0.borrow_mut();
+    if let Some(state) = all.get_mut(&wk(ctx)) {
+        state.messages.retain(|id| w.nodes.live_class_name(id).is_some());
+        state.sweep_at = (state.messages.len() * 2).max(MESSAGE_SWEEP_AT);
+        if state.messages.capacity() > state.messages.len().saturating_mul(4).max(256) {
+            state.messages.shrink_to_fit();
+        }
+    }
+    Ok(gone.len())
+}
+
+/// How many message instances this world still tracks.
+#[cfg(test)]
+fn tracked_messages(lua: &Lua, ctx: &WorldRef) -> usize {
+    states(lua).0.borrow().get(&wk(ctx)).map_or(0, |s| s.messages.len())
 }
 
 fn error(message: impl Into<String>) -> mlua::Error {
@@ -881,7 +998,7 @@ fn display_bubble(lua: &Lua, ctx: &WorldRef, service: &str, args: MultiValue) ->
         message_id: new_guid()?, text_source: None, text_channel: None,
         timestamp_ms: now_ms(), status: STATUS_SUCCESS,
     };
-    let message = world::create_internal_node(lua, ctx, "TextChatMessage", None, bubble.properties())?;
+    let message = create_message(lua, ctx, "TextChatMessage", bubble.properties())?;
     if let Value::Function(callback) = callback {
         display_style(lua, ctx, service, &message, Some(target.clone()), callback)?;
     }
@@ -918,7 +1035,7 @@ fn deliver(lua: &Lua, ctx: &WorldRef, message: &ChatMessage) -> mlua::Result<()>
         .is_some_and(|user| muted(lua, ctx, user)) {
         return Ok(());
     }
-    let instance = world::create_internal_node(lua, ctx, "TextChatMessage", None, message.properties())?;
+    let instance = create_message(lua, ctx, "TextChatMessage", message.properties())?;
     let channel = message
         .text_channel
         .as_deref()
@@ -1319,7 +1436,7 @@ pub(super) fn send_text(lua: &Lua, ctx: &WorldRef, channel: &str, text: String, 
         timestamp_ms: now_ms(),
         status,
     };
-    let instance = world::create_internal_node(lua, ctx, "TextChatMessage", None, message.properties())?;
+    let instance = create_message(lua, ctx, "TextChatMessage", message.properties())?;
     if status != STATUS_SENDING {
         record(lua, ctx, "refused", &message);
         return Ok(Sent { instance, status, message_id: message.message_id, local_command: false });
@@ -1382,7 +1499,7 @@ fn display_system_message(lua: &Lua, ctx: &WorldRef, channel: &str, args: MultiV
         timestamp_ms: now_ms(),
         status: STATUS_SUCCESS,
     };
-    let instance = world::create_internal_node(lua, ctx, "TextChatMessage", None, message.properties())?;
+    let instance = create_message(lua, ctx, "TextChatMessage", message.properties())?;
     run_incoming_callbacks(lua, ctx, Some(channel), &instance)?;
     if let Some(service) = service_id(ctx) {
         if let Value::Function(callback) = callback_members::assigned(lua, &service, "OnChatWindowAdded")? {
@@ -1507,7 +1624,7 @@ fn derive_message_properties(
         properties.insert(key.into(), json!(""));
     }
     properties.insert("PrefixTextProperties".into(), Json::Null);
-    let message = world::create_internal_node(lua, ctx, "ChatWindowMessageProperties", None, properties)?;
+    let message = create_message(lua, ctx, "ChatWindowMessageProperties", properties)?;
     Ok(MultiValue::from_vec(vec![message]))
 }
 
@@ -2149,6 +2266,96 @@ mod tests {
         assert_eq!(entries, 1);
         let text: String = lua.load("return getchatlog()[1].text").eval().unwrap();
         assert_eq!(text, "hello");
+    }
+
+    fn live_count(ctx: &WorldRef, class: &str) -> usize {
+        let w = ctx.borrow();
+        w.nodes.ids().filter(|id| w.nodes.live_class_name(id) == Some(class)).count()
+    }
+
+    #[test]
+    fn messages_nothing_holds_are_let_go_of_and_held_ones_stay_readable() {
+        // PS99 (29 Dec): every chat or system message left a nil-parented
+        // TextChatMessage in the world for the whole session.
+        let (lua, ctx, sched) = runtime_with_nodes(vec![json!({"id":"cwc","class_name":"ChatWindowConfiguration",
+            "name":"ChatWindowConfiguration","parent":"tcs","server_owned":true,"properties":{}})]);
+        lua.load(r#"
+            local chat = game:GetService("TextChatService")
+            local window = chat.ChatWindowConfiguration
+            window.TextSize = 14
+            window.TextColor3 = Color3.fromRGB(255, 255, 255)
+            window.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+            window.TextStrokeTransparency = 0.5
+            window.FontFace = Font.fromEnum(Enum.Font.Code)
+            chat.OnChatWindowAdded = function(m)
+                local style = window:DeriveNewMessageProperties()
+                style.PrefixTextProperties = window:DeriveNewMessageProperties()
+                style.PrefixTextProperties.TextSize = 31
+                return style
+            end
+            count = 0
+            chat.TextChannels.RBXGeneral.MessageReceived:Connect(function(m)
+                count += 1
+                if m.Text == "keep 500" then held = m end
+            end)
+        "#).exec().unwrap();
+        let before = live_count(&ctx, "TextChatMessage");
+        let mut peak = 0;
+        for n in 0..1000 {
+            let text = if n == 500 { "keep 500".to_string() } else { format!("msg {n}") };
+            let map = json!({"$remote_map":[
+                ["text",text],["prefixText",""],["metadata",""],["translation",""],
+                ["messageId",format!("11883406876-{{{n}}}")],["textSource",{"$ref":"src_them"}],
+                ["textChannel",{"$ref":"general"}],["timestamp",1764950000123i64],
+                ["status",{"$enum":{"type":"TextChatMessageStatus","value":2}}]]});
+            receive(&lua, &ctx, "ServerToClientMessageReplicateSignalV2", &[map]).unwrap();
+            if n % 50 == 0 {
+                step(&lua, &sched);
+                lua.gc_collect().unwrap();
+            }
+            peak = peak.max(live_count(&ctx, "TextChatMessage"));
+        }
+        step(&lua, &sched);
+        assert_eq!(lua.globals().get::<i64>("count").unwrap(), 1000);
+        // Bounded while it runs: a sweep after each collection once the
+        // tracked list reaches its batch size.
+        assert!(peak < 200, "peak {peak}");
+        lua.gc_collect().unwrap();
+        lua.gc_collect().unwrap();
+        sweep_messages(&lua, &ctx, true).unwrap();
+        assert_eq!(live_count(&ctx, "TextChatMessage") - before, 1);
+        // The held message, its window style and that style's prefix style.
+        assert_eq!(live_count(&ctx, "ChatWindowMessageProperties"), 2);
+        assert_eq!(tracked_messages(&lua, &ctx), 3);
+        lua.load(r#"
+            assert(held.Text == "keep 500" and held.Parent == nil)
+            assert(held.TextSource.Name == "RavenPaws72" and held.TextChannel.Name == "RBXGeneral")
+            assert(held.ChatWindowMessageProperties.PrefixTextProperties.TextSize == 31)
+            held = nil
+        "#).exec().unwrap();
+        lua.gc_collect().unwrap();
+        lua.gc_collect().unwrap();
+        sweep_messages(&lua, &ctx, true).unwrap();
+        assert_eq!(live_count(&ctx, "TextChatMessage"), before);
+        assert_eq!(live_count(&ctx, "ChatWindowMessageProperties"), 0);
+        assert_eq!(tracked_messages(&lua, &ctx), 0);
+    }
+
+    #[test]
+    fn a_message_an_object_value_or_signal_holds_is_kept() {
+        let (lua, ctx, _sched) = runtime();
+        lua.load(r#"
+            local general = game:GetService("TextChatService").TextChannels.RBXGeneral
+            ref = Instance.new("ObjectValue")
+            ref.Value = general:DisplaySystemMessage("by value")
+            general:DisplaySystemMessage("by signal").Changed:Connect(function() end)
+            for i = 1, 300 do general:DisplaySystemMessage("drop " .. i) end
+        "#).exec().unwrap();
+        lua.gc_collect().unwrap();
+        lua.gc_collect().unwrap();
+        sweep_messages(&lua, &ctx, true).unwrap();
+        assert_eq!(live_count(&ctx, "TextChatMessage"), 2);
+        lua.load(r#"assert(ref.Value.Text == "by value")"#).exec().unwrap();
     }
 
     #[test]

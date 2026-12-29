@@ -564,7 +564,7 @@ pub fn complete_chat(lua: &Lua, ctx: &WorldRef, rows: &[Json]) -> mlua::Result<u
                     .unwrap_or(Json::Null),
             );
         }
-        let instance = world::create_internal_node(lua, ctx, "TextChatMessage", None, props)?;
+        let instance = super::text_chat::create_message(lua, ctx, "TextChatMessage", props)?;
         let mut args = MultiValue::new();
         args.push_back(instance.clone());
         if p.kind != "universe" {
