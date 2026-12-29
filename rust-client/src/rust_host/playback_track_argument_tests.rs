@@ -299,3 +299,67 @@ fn ap3_negative_weight_keeps_weight_current_at_zero() {
     step(&lua, &ctx, 0.2).unwrap();
     lua.load("assert(tr.WeightCurrent == 0 and tr.WeightTarget == -1, tostring(tr.WeightCurrent))").exec().unwrap();
 }
+
+/// ap4-real.txt / ap5-real.txt (a local rig, loaded looped clip of Length
+/// 3.7666666507720947): TimePosition = Length wraps to 0 at speed 1 and -1;
+/// Play with a negative speed starts at Length; Stop and AdjustWeight with an
+/// infinite or NaN fade are ignored and a huge finite one is kept. The real
+/// rig was not stepped, so WeightCurrent is left out of these rows.
+#[test]
+fn ap4_ap5_loaded_track_rows_match_the_real_client() {
+    let (lua, ctx) = rig_world();
+    lua.load("tr = animator:LoadAnimation(workspace.Clip); tr:Play()").exec().unwrap();
+    load_clip(&lua, true, 3.7666666507720947);
+    step(&lua, &ctx, 0.).unwrap();
+    lua.load(r#"
+        tr.TimePosition = 0
+        function st()
+            return string.format("WT=%s S=%s TP=%s playing=%s", tostring(tr.WeightTarget),
+                tostring(tr.Speed), tostring(tr.TimePosition), tostring(tr.IsPlaying))
+        end
+        local L = tr.Length
+        rec("TP=Length looped playing", function() tr.TimePosition = L end)
+        rec("TP=L/2", function() tr.TimePosition = L / 2 end)
+        rec("AdjustSpeed(-1)", function() tr:AdjustSpeed(-1) end)
+        rec("rev TP=Length", function() tr.TimePosition = L end)
+        rec("AdjustSpeed(1)", function() tr:AdjustSpeed(1) end)
+        rec("Stop(inf)", function() tr:Stop(inf) end)
+        rec("Stop(-inf)", function() tr:Stop(-inf) end)
+        rec("AdjustWeight(0.5,inf)", function() tr:AdjustWeight(0.5, inf) end)
+        rec("AdjustWeight(0.5,nan)", function() tr:AdjustWeight(0.5, nan) end)
+        rec("AdjustWeight(-inf)", function() tr:AdjustWeight(-inf) end)
+        rec("AdjustWeight(0.5,1e9)", function() tr:AdjustWeight(0.5, 1e9) end)
+        rec("AdjustWeight(1,0)", function() tr:AdjustWeight(1, 0) end)
+        rec("TP=inf playing", function() tr.TimePosition = inf end)
+        rec("TP=-inf playing", function() tr.TimePosition = -inf end)
+        rec("TP=nan playing", function() tr.TimePosition = nan end)
+        rec("AdjustSpeed(nan)", function() tr:AdjustSpeed(nan) end)
+        rec("Play(0.1,1,inf) playing", function() tr:Play(0.1, 1, inf) end)
+        rec("Play(0.1,1,-2) playing", function() tr:Play(0.1, 1, -2) end)
+        rec("Stop(1e9)", function() tr:Stop(1e9) end)
+    "#).exec().unwrap();
+    assert_rows(lines(&lua), r#"
+        TP=Length looped playing | ok=true | WT=1 S=1 TP=0 playing=true
+        TP=L/2 | ok=true | WT=1 S=1 TP=1.8833333253860474 playing=true
+        AdjustSpeed(-1) | ok=true | WT=1 S=-1 TP=1.8833333253860474 playing=true
+        rev TP=Length | ok=true | WT=1 S=-1 TP=0 playing=true
+        AdjustSpeed(1) | ok=true | WT=1 S=1 TP=0 playing=true
+        Stop(inf) | ok=true | WT=1 S=1 TP=0 playing=true
+        Stop(-inf) | ok=true | WT=1 S=1 TP=0 playing=true
+        AdjustWeight(0.5,inf) | ok=true | WT=1 S=1 TP=0 playing=true
+        AdjustWeight(0.5,nan) | ok=true | WT=1 S=1 TP=0 playing=true
+        AdjustWeight(-inf) | ok=true | WT=1 S=1 TP=0 playing=true
+        AdjustWeight(0.5,1e9) | ok=true | WT=0.5 S=1 TP=0 playing=true
+        AdjustWeight(1,0) | ok=true | WT=1 S=1 TP=0 playing=true
+        TP=inf playing | ok=true | WT=1 S=1 TP=0 playing=true
+        TP=-inf playing | ok=true | WT=1 S=1 TP=0 playing=true
+        TP=nan playing | ok=true | WT=1 S=1 TP=0 playing=true
+        AdjustSpeed(nan) | ok=true | WT=1 S=1 TP=0 playing=true
+        Play(0.1,1,inf) playing | ok=true | WT=1 S=1 TP=0 playing=true
+        Play(0.1,1,-2) playing | ok=true | WT=1 S=-2 TP=3.7666666507720947 playing=true
+        Stop(1e9) | ok=true | WT=0 S=-2 TP=3.7666666507720947 playing=false
+    "#);
+    // ap5 "Stop(1e9) +0.1s": still fading out, so still listed.
+    step(&lua, &ctx, 0.1).unwrap();
+    lua.load("assert(not tr.IsPlaying and animator:GetPlayingAnimationTracks()[1] == tr)").exec().unwrap();
+}

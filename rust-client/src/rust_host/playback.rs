@@ -3394,18 +3394,17 @@ fn track_number(value: Option<f64>, default: f64) -> Option<f64> {
 }
 
 /// Where a script's finite TimePosition puts the track, playing or not (real
-/// 0.751, probes ap1/ap3): before the asset loads (Length 0) the value as
+/// 0.751, probes ap1/ap3/ap4): before the asset loads (Length 0) the value as
 /// given, -1 and 1e9 included; once loaded a looped track wraps it into
-/// [0, Length) (-1 reads Length - 1, 5 reads 5 - Length) and any other clamps
-/// it to [0, Length]. A value already in [0, Length] is kept (Length itself
-/// on a looped track was not probed; reverse playback sets it). Animation
-/// graphs were not probed either: they keep the old clamp, floored at 0.
+/// [0, Length) (-1 reads Length - 1, 5 reads 5 - Length, Length itself reads
+/// 0, at speed 1 or -1) and any other clamps it to [0, Length]. Animation
+/// graphs were not probed: they keep the old clamp, floored at 0.
 fn script_time_position(t: &TrackState, value: f64) -> f64 {
     match t.length {
         Some(length) if length > 0. && length.is_finite() => {
             if t.graph_source.is_some() {
                 value.clamp(0., length)
-            } else if t.looped && !(0. ..=length).contains(&value) {
+            } else if t.looped && !(0. ..length).contains(&value) {
                 value.rem_euclid(length)
             } else {
                 value.clamp(0., length)
@@ -3701,7 +3700,14 @@ impl UserData for TrackHandle {
                 let before = TrackProperties::read(&t);
                 t.playing = true;
                 t.active = true;
-                t.position = 0.;
+                // A loaded clip played backwards starts at its end (real
+                // 0.751, ap5: Play(0.1, 1, -2) reads TimePosition = Length);
+                // one still loading starts at 0 (ap1: Play(-1, -1, -1)).
+                // Animation graphs were not probed and start at 0.
+                t.position = match t.length {
+                    Some(length) if speed < 0. && t.graph_source.is_none() && length.is_finite() => length.max(0.),
+                    _ => 0.,
+                };
                 if let Some(g) = &t.graph_source {
                     g.reset_clock();
                 }
