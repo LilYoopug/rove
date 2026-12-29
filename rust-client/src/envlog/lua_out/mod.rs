@@ -10,7 +10,7 @@
 //! failure the offending top-level statement becomes a marker comment).
 
 mod analyze;
-mod blocks;
+pub(crate) mod blocks;
 mod check;
 mod collapse;
 mod instance;

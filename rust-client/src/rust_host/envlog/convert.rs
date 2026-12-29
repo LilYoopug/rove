@@ -42,6 +42,14 @@ impl<'a> Conv<'a> {
 
     /// A redacted string value: the first `value_max` bytes.
     pub fn string(&mut self, run: &mut Run, bytes: &[u8]) -> model::Value {
+        // A whole HTTP response body: size + sha256 + URL, never the text.
+        if let Some(url) = super::body_url(bytes) {
+            let (clean, redaction) = redact::redact_str(&run.secrets, url.as_bytes());
+            if redaction.is_some() {
+                self.redacted = self.redacted.or(redaction);
+            }
+            return model::Value::Body { size: bytes.len() as u64, sha256: super::sha256_hex(bytes), url: Some(String::from_utf8_lossy(&clean).into_owned()) };
+        }
         let caps = run.builder.caps().clone();
         let (clean, redaction) = redact::redact_str(&run.secrets, bytes);
         if redaction.is_some() {
@@ -152,7 +160,24 @@ impl<'a> Conv<'a> {
                 array.push(self.value_at(run, &v, depth + 1));
             } else {
                 let key = self.value_at(run, &k, depth + 1);
-                let value = self.value_at(run, &v, depth + 1);
+                // Header-like keys hold secrets by name (§7.1): Authorization,
+                // x-api-key, Cookie, whatever their value looks like.
+                let by_key = match (&k, &v) {
+                    (Value::String(name), Value::String(text)) => {
+                        name.to_str().ok().and_then(|n| redact::secret_header(&n)).map(|kind| (kind, text.as_bytes().len()))
+                    }
+                    _ => None,
+                };
+                let value = match by_key {
+                    Some((kind, len)) => {
+                        self.redacted = match (self.redacted, kind) {
+                            (Some(model::Redaction::Cookie), _) | (_, model::Redaction::Cookie) => Some(model::Redaction::Cookie),
+                            (a, b) => a.or(Some(b)),
+                        };
+                        model::Value::Str { s: redact::placeholder(kind).into(), len: len as u64, cut: false, sha256: None, taint: None, redacted: Some(kind), bin: false }
+                    }
+                    None => self.value_at(run, &v, depth + 1),
+                };
                 hash.push((key, value));
             }
         }
@@ -173,7 +198,7 @@ impl<'a> Conv<'a> {
         let line = info.line_defined.map_or(-1, |l| l as i32);
         let mut marked = false;
         let mut chunk = 0u32;
-        let is_c = info.what == "C";
+        let is_c = info.what == "C" || info.source.as_deref() == Some("=[C]");
         if !is_c {
             unsafe {
                 let _ = self.lua.exec_raw::<()>((f.clone(),), |state| {
@@ -196,24 +221,53 @@ impl<'a> Conv<'a> {
         } else {
             FuncKind::Game { script: info.source.clone().filter(|s| !s.starts_with("=rove")) }
         };
-        let name = named.map(|n| n.name).or(info.name.clone());
+        let name = named.map(|n| n.name).or_else(|| run.flush.method_names.get(&ptr).cloned()).or(info.name.clone());
         model::Value::Func { vid, kind, name, line, params: vec![], vararg: false }
     }
 
     fn userdata(&mut self, run: &mut Run, v: &Value, ud: &mlua::AnyUserData) -> model::Value {
         if let Some(id) = world::instance_id(v) {
-            return self.instance(&id);
+            let mut out = self.instance(&id);
+            if let model::Value::Instance { iref, created_by_run, .. } = &mut out {
+                *created_by_run = run.flush.created.contains(iref.as_str());
+            }
+            return out;
         }
         // Datatypes through the host's own codecs (no metamethod).
         if let Ok(json) = super::super::values::to_json(self.lua, v) {
             if let Some((tag, payload)) = json.as_object().and_then(|o| (o.len() == 1).then(|| o.iter().next()).flatten()) {
                 let ty = datatype_name(tag);
+                if ty == "EnumItem" || ty == "Enum" {
+                    // {"$enum":{"type":"Material","value":256}} -> Enum.Material.Metal
+                    let et = payload.get("type").and_then(|t| t.as_str()).unwrap_or("");
+                    let path = match (payload.get("value").and_then(|v| v.as_i64()), payload.get("name").and_then(|n| n.as_str())) {
+                        (_, Some(name)) if !et.is_empty() => format!("Enum.{et}.{name}"),
+                        (Some(v), _) if !et.is_empty() => match super::super::enums::catalog_name(et, v) {
+                            Some(name) => format!("Enum.{et}.{name}"),
+                            None => format!("Enum.{et}.{v}"),
+                        },
+                        _ => payload.as_str().map(str::to_owned).unwrap_or_else(|| payload.to_string()),
+                    };
+                    return model::Value::Enum { path };
+                }
+                if ty == "TweenInfo" {
+                    // §4.3: time repeat reverses delay, text = Style.Direction.
+                    let num = |k: &str| payload.get(k).and_then(|v| v.as_f64().or_else(|| v.get("$enum").and_then(|e| e.get("value")).and_then(|x| x.as_f64())));
+                    let enum_name = |k: &str, et: &str| -> String {
+                        let v = num(k).unwrap_or(0.0) as i64;
+                        super::super::enums::catalog_name(et, v).map(|n| n.to_string()).unwrap_or_else(|| v.to_string())
+                    };
+                    let reverses = payload.get("reverses").and_then(|v| v.as_bool()).map_or(0.0, |b| b as u8 as f64);
+                    let nums = vec![num("time").unwrap_or(1.0), num("repeat_count").unwrap_or(0.0), reverses, num("delay_time").unwrap_or(0.0)];
+                    let text = format!("{}.{}", enum_name("easing_style", "EasingStyle"), enum_name("easing_direction", "EasingDirection"));
+                    return model::Value::Dt { ty, nums, text: Some(text), parts: vec![] };
+                }
                 let mut nums = Vec::new();
                 collect_nums(payload, &mut nums);
-                let text = payload.as_str().map(str::to_owned).or_else(|| payload.get("name").and_then(|n| n.as_str()).map(str::to_owned));
-                if ty == "EnumItem" || ty == "Enum" {
-                    return model::Value::Enum { path: text.unwrap_or_else(|| payload.to_string()) };
+                if ty == "PhysicalProperties" {
+                    nums.truncate(5);
                 }
+                let text = payload.as_str().map(str::to_owned).or_else(|| payload.get("name").and_then(|n| n.as_str()).map(str::to_owned));
                 return model::Value::Dt { ty, nums, text, parts: vec![] };
             }
         }
@@ -276,8 +330,16 @@ impl<'a> Conv<'a> {
 }
 
 fn datatype_name(tag: &str) -> String {
-    let t = tag.trim_start_matches('$');
+    let lower = tag.trim_start_matches('$').replace('_', "").to_ascii_lowercase();
+    let t = lower.as_str();
     match t {
+        "vector3int16" => "Vector3int16",
+        "vector2int16" => "Vector2int16",
+        "region3" => "Region3",
+        "region3int16" => "Region3int16",
+        "datetime" => "DateTime",
+        "tweeninfo" => "TweenInfo",
+        "physicalproperties" => "PhysicalProperties",
         "vector3" => "Vector3",
         "vector2" => "Vector2",
         "cframe" => "CFrame",

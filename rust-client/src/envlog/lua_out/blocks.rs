@@ -253,6 +253,9 @@ impl Stmt {
     }
 }
 
+/// The note the worker puts on a sink event that had no logged call.
+pub const ORPHAN_NOTE: &str = "outside a logged call";
+
 pub struct Out {
     pub lines: Vec<String>,
     pub line_map: Vec<(u32, u64)>,
@@ -521,6 +524,9 @@ impl<'a> Renderer<'a> {
                 }
                 (k, !path.is_empty() || class == "DataModel")
             }
+            // An executor or builtin function is written by its global name,
+            // never bound to a local.
+            Value::Func { kind: FuncKind::Executor | FuncKind::Builtin, name: Some(n), .. } if global_path(n) => (vec![], false),
             Value::Table { vid, .. } | Value::Func { vid, .. } => (vec![VKey::Vid(*vid)], true),
             Value::Ref { vid } => (vec![VKey::Vid(*vid)], true),
             Value::Conn { vid } | Value::Userdata { vid, .. } => (vec![VKey::Vid(*vid)], false),
@@ -705,6 +711,7 @@ impl<'a> Renderer<'a> {
                     _ => e,
                 }
             }
+            Value::Func { kind: FuncKind::Executor | FuncKind::Builtin, name: Some(n), .. } if global_path(n) => Expr::p(n.clone()),
             Value::Func { vid, kind, name, line, params, vararg } => {
                 let (keys, _) = Self::keys_of(v);
                 let multi = self.an.func_multi.contains(vid);
@@ -1201,6 +1208,15 @@ impl<'a> Renderer<'a> {
                 Some(st)
             }
             EventKind::Call { callee, self_, args, ret, api } => {
+                // A sink the log saw without the call that made it (the
+                // worker's "outside a logged call"): a comment, not a call.
+                if let (Some(a), true) = (api, e.note.as_deref() == Some(ORPHAN_NOTE)) {
+                    let what = match callee {
+                        Callee::Builtin { name } => name.as_str(),
+                        _ => "call",
+                    };
+                    return Some(Stmt::comment_only(seq, self.finish_comment(e, vec![format!("{what}: {}", api_text(a))])));
+                }
                 let call = self.call_text(callee, self_.as_ref(), args, seq);
                 let load = idx.and_then(|i| self.an.partner.get(&i)).map(|&j| &self.log.events[j]);
                 let mut extra: Vec<String> = Vec::new();
@@ -1285,8 +1301,28 @@ impl<'a> Renderer<'a> {
                     _ => "",
                 };
                 let mut bodies = std::mem::take(&mut self.bodies);
-                let comment = self.finish_comment(e, extra);
+                // The folded Load's flags (remote code, obfuscated) show on the call.
+                let merged;
+                let shown = match load {
+                    Some(l) if l.flags.iter().any(|f| !e.flags.contains(f)) => {
+                        let mut m = e.clone();
+                        m.flags.extend(l.flags.iter().copied().filter(|f| !e.flags.contains(f)));
+                        merged = m;
+                        &merged
+                    }
+                    _ => e,
+                };
+                let comment = self.finish_comment(shown, extra);
                 let code = match last {
+                    // getgenv() / getrenv() kept in no local: the env reads and
+                    // writes that follow say `getgenv().X` themselves.
+                    None if bodies.is_empty()
+                        && e.flags.is_empty()
+                        && matches!(callee, Callee::Executor { name, .. } if matches!(name.as_str(), "getgenv" | "getrenv"))
+                        && args.is_empty() =>
+                    {
+                        return None;
+                    }
                     None => {
                         if was_ref && PURE_GETTERS.contains(&method) && bodies.is_empty() {
                             let mut c = self.line_comment(e);
@@ -1977,7 +2013,7 @@ pub fn flag_text(flags: &[Flag]) -> String {
     parts.join(", ")
 }
 
-fn api_text(a: &ApiDetail) -> String {
+pub fn api_text(a: &ApiDetail) -> String {
     match a {
         ApiDetail::Http { method, url, sent, fake, status, resp_len, resp_sha256, cookies, added_by_rove, .. } => {
             let mut s = format!("{method} {url}");
@@ -2101,4 +2137,10 @@ pub fn summarize(v: &Value, max: usize) -> String {
         Value::Budget => "<rove:more>".into(),
     };
     literal::comment_text(&s, max + 40)
+}
+
+/// `writefile`, `crypt.base64encode`: a global's dotted path (each part a
+/// plain identifier), safe to write as an expression.
+pub fn global_path(n: &str) -> bool {
+    !n.is_empty() && n.len() <= 80 && n.split('.').all(literal::is_ident)
 }

@@ -65,6 +65,16 @@ pub(crate) struct FlushState {
     closure_chunk: HashMap<usize, u32>,
     site_counts: HashMap<Site, u64>,
     repeats: HashMap<Site, RepeatAgg>,
+    /// A __namecall hook was installed by the script.
+    pub namecall_hooked: bool,
+    /// The last `_G` read: (tid, table pointer).
+    pub g_alias: Option<(u32, usize)>,
+    /// Functions read as `instance.Method`, by pointer.
+    pub method_names: HashMap<usize, String>,
+    /// sha256 of decoder outputs (base64, crypt, lz4, zstd).
+    pub decoded: std::collections::HashSet<String>,
+    /// irefs of the Instances the run created.
+    pub created: std::collections::HashSet<String>,
     prop_writes: HashMap<(String, String), u64>,
     read_names: HashMap<usize, String>,
     born: HashMap<u32, Vec<(u32, u32)>>,
@@ -212,7 +222,9 @@ pub(crate) fn flush(lua: &Lua, run: &mut Run) {
     let world = world_guard.as_deref();
     let mut conv = Conv::new(lua, world, run);
     let mut by_token: HashMap<u32, Vec<Annotation>> = HashMap::new();
-    for (token, _tid, a) in annotations {
+    let mut token_tid: HashMap<u32, u32> = HashMap::new();
+    for (token, tid, a) in annotations {
+        token_tid.entry(token).or_insert(tid);
         by_token.entry(token).or_default().push(a);
     }
     // Annotations for calls still pending from an earlier flush.
@@ -278,13 +290,13 @@ pub(crate) fn flush(lua: &Lua, run: &mut Run) {
                 done.push((order, event(r, caller.clone(), EventKind::GlobalWrite { name, value }, &conv)));
             }
             raw::REC_GETKEY if n >= 2 => {
-                let env = conv.env_table(run, ptr_of(&values[v0]));
+                let env = g_alias(run, r.tid, ptr_of(&values[v0]), conv.env_table(run, ptr_of(&values[v0])));
                 let target = if env.is_some() { Value::Nil } else { val(&mut conv, run, v0) };
                 let key = val(&mut conv, run, v0 + 1);
                 run.flush.pending.insert(r.token, new_pending(PendKind::Key { target, key, env }));
             }
             raw::REC_SETKEY if n >= 3 => {
-                let env = conv.env_table(run, ptr_of(&values[v0]));
+                let env = g_alias(run, r.tid, ptr_of(&values[v0]), conv.env_table(run, ptr_of(&values[v0])));
                 let key = val(&mut conv, run, v0 + 1);
                 let value = val(&mut conv, run, v0 + 2);
                 let kind = match env {
@@ -292,7 +304,16 @@ pub(crate) fn flush(lua: &Lua, run: &mut Run) {
                     None => {
                         let target = val(&mut conv, run, v0);
                         let key = key_text(&key);
-                        EventKind::NewIndex { target, key, value, old: None }
+                        // Callback members (OnInvoke = fn) are connections (§4.2).
+                        let callback = matches!(key.as_str(), "OnInvoke" | "OnClientInvoke" | "OnServerInvoke")
+                            && matches!(target, Value::Instance { .. })
+                            && matches!(value, Value::Func { .. });
+                        if callback {
+                            let signal = Value::Signal { owner: Box::new(target.clone()), event: key.clone() };
+                            EventKind::Connect { signal, how: ConnectHow::Callback { member: key }, func: value, conn: Value::Nil }
+                        } else {
+                            EventKind::NewIndex { target, key, value, old: None }
+                        }
                     }
                 };
                 done.push((order, event(r, caller.clone(), kind, &conv)));
@@ -315,7 +336,11 @@ pub(crate) fn flush(lua: &Lua, run: &mut Run) {
                             if literal {
                                 args.push(conv.string(run, &bytes));
                             } else {
-                                args.push(convert::code(&bytes, CodeOrigin::Built));
+                                let origin = match super::body_url(&bytes) {
+                                    Some(url) => CodeOrigin::Http { url: redact_text(run, &url) },
+                                    None => CodeOrigin::Built,
+                                };
+                                args.push(convert::code(&bytes, origin));
                             }
                             continue;
                         }
@@ -334,7 +359,7 @@ pub(crate) fn flush(lua: &Lua, run: &mut Run) {
                     if !args.is_empty() {
                         args.remove(0);
                     }
-                    (Callee::Method { class, method: method.clone().unwrap_or_default(), through_hook: r.flags & raw::F_THROUGH_HOOK != 0 }, self_v)
+                    (Callee::Method { class, method: method.clone().unwrap_or_default(), through_hook: r.flags & raw::F_THROUGH_HOOK != 0 || run.flush.namecall_hooked }, self_v)
                 } else {
                     (callee_of(&mut conv, run, callee_v, named.as_ref(), used), None)
                 };
@@ -347,13 +372,46 @@ pub(crate) fn flush(lua: &Lua, run: &mut Run) {
                     Callee::Executor { name, .. } | Callee::Builtin { name } => Some(name.clone()),
                     _ => method.clone(),
                 };
+                // hookmetamethod(x, "__namecall", …): later namecalls run the
+                // script's hook (Rove wraps it in a C closure, so the VM's own
+                // through-hook test misses them).
+                if name.as_deref().is_some_and(|n| super::canonical(n) == "hookmetamethod")
+                    && matches!(raw_args.get(1), Some(LValue::String(m)) if m.as_bytes() == b"__namecall".as_slice())
+                {
+                    run.flush.namecall_hooked = true;
+                }
+                let env_flags = raw_env_flags(&mut conv, run, name.as_deref(), &raw_args, |c, run, i| val_of(c, run, &raw_args, i));
                 let mut p = new_pending(PendKind::Call { callee, callee_ptr, self_, args, raw_args, name });
-                p.redacted = conv.redacted.is_some();
+                for (f, w) in env_flags {
+                    if !p.flags.contains(&f) {
+                        p.flags.push(f);
+                    }
+                    if let Some(kind) = w {
+                        done.push((order, event(r, caller.clone(), kind, &conv)));
+                    }
+                }
+                // Only the cookie counts here: a secret in the args raises
+                // `secret` below (with the results' redactions).
+                p.redacted = conv.redacted == Some(Redaction::Cookie);
+                if conv.redacted == Some(Redaction::Secret) && !p.flags.contains(&Flag::Secret) {
+                    p.flags.push(Flag::Secret);
+                }
                 run.flush.pending.insert(r.token, p);
             }
             raw::REC_FASTCALL => {
                 let args: Vec<Value> = (0..n).map(|i| val(&mut conv, run, v0 + i)).collect();
-                run.flush.pending.insert(r.token, new_pending(PendKind::Fast { name: builtin_name(r.aux), args }));
+                let raw_args: Vec<LValue> = values[v0..v0 + n].to_vec();
+                let env_flags = raw_env_flags(&mut conv, run, Some(builtin_name(r.aux)), &raw_args, |c, run, i| val_of(c, run, &raw_args, i));
+                let mut p = new_pending(PendKind::Fast { name: builtin_name(r.aux), args });
+                for (f, w) in env_flags {
+                    if !p.flags.contains(&f) {
+                        p.flags.push(f);
+                    }
+                    if let Some(kind) = w {
+                        done.push((order, event(r, caller.clone(), kind, &conv)));
+                    }
+                }
+                run.flush.pending.insert(r.token, p);
             }
             raw::REC_ITERATE if n >= 1 => {
                 let entries = match &values[v0] {
@@ -420,13 +478,23 @@ pub(crate) fn flush(lua: &Lua, run: &mut Run) {
         }
     }
     run.flush.order += recs.len() as u64 + 1;
-    // Annotations with no call to land on (a sink outside any logged call).
-    for (_, list) in by_token {
+    // Annotations for a call still waiting (a request that yields until the
+    // reply) land on it now; the rest had no call to land on (a sink
+    // outside any logged call).
+    for (token, list) in by_token {
+        if let Some(mut p) = run.flush.pending.remove(&token) {
+            for a in list {
+                apply_annotation(run, &mut p, a);
+            }
+            run.flush.pending.insert(token, p);
+            continue;
+        }
         for a in list {
             if let Annotation::Api(mut api) = a {
                 redact_api(run, &mut api);
                 let kind = EventKind::Call { callee: Callee::Builtin { name: api_name(&api).into() }, self_: None, args: vec![], ret: None, api: Some(api) };
-                done.push((u64::MAX, Event { seq: 0, t_us: 0, tid: 0, cat: Category::Other, caller: Caller::default(), kind, flags: vec![], note: Some("outside a logged call".into()), waited_us: None, errored: None }));
+                let tid = token_tid.get(&token).copied().unwrap_or(0);
+                done.push((u64::MAX, Event { seq: 0, t_us: 0, tid, cat: Category::Other, caller: Caller::default(), kind, flags: vec![], note: Some("outside a logged call".into()), waited_us: None, errored: None }));
             }
         }
     }
@@ -549,10 +617,17 @@ fn redact_api(run: &Run, api: &mut ApiDetail) -> Option<Redaction> {
         }
     };
     match api {
-        ApiDetail::Http { url, headers, body, .. } => {
+        ApiDetail::Http { url, headers, cookies, body, .. } => {
             note(redact_string(run, url));
             for (_, v) in headers.iter_mut() {
+                // Values already replaced by key (Authorization, Cookie, …).
+                if let Value::Str { redacted: Some(k), .. } = v {
+                    note(Some(*k));
+                }
                 note(redact_value(run, v));
+            }
+            for c in cookies.iter_mut() {
+                note(redact_string(run, c));
             }
             if let Some(b) = body {
                 note(redact_value(run, b));
@@ -620,6 +695,42 @@ fn apply_annotation(run: &Run, p: &mut PendingEv, a: Annotation) {
     }
 }
 
+/// `_G` is getgenv() in Rove: an access right after a `_G` read on the
+/// same thread shows as `_G.X`, the way the script wrote it.
+fn g_alias(run: &mut Run, tid: u32, ptr: usize, env: Option<EnvTable>) -> Option<EnvTable> {
+    match (env, run.flush.g_alias.take()) {
+        (Some(EnvTable::Genv), Some((t, p))) if t == tid && p == ptr => Some(EnvTable::G),
+        (env, _) => env,
+    }
+}
+
+fn val_of(conv: &mut Conv, run: &mut Run, raw: &[LValue], i: usize) -> Value {
+    raw.get(i).map_or(Value::Nil, |v| conv.value(run, v))
+}
+
+/// rawset / setmetatable on a watched env table (getgenv(), _G, shared):
+/// the write is an EnvWrite, the metatable change raises `metatable`.
+fn raw_env_flags(
+    conv: &mut Conv,
+    run: &mut Run,
+    name: Option<&str>,
+    raw: &[LValue],
+    val: impl Fn(&mut Conv, &mut Run, usize) -> Value,
+) -> Vec<(Flag, Option<EventKind>)> {
+    let Some(name) = name else { return vec![] };
+    let Some(first) = raw.first() else { return vec![] };
+    let Some(table) = conv.env_table(run, ptr_of(first)) else { return vec![] };
+    match name {
+        "rawset" if raw.len() >= 3 => {
+            let key = val(conv, run, 1);
+            let value = val(conv, run, 2);
+            vec![(Flag::Env, Some(EventKind::EnvWrite { table, key, value }))]
+        }
+        "setmetatable" | "setrawmetatable" => vec![(Flag::Metatable, None), (Flag::Env, None)],
+        _ => vec![],
+    }
+}
+
 fn spawn_how(name: &str) -> Option<SpawnHow> {
     Some(match name {
         "task.spawn" => SpawnHow::TaskSpawn,
@@ -650,9 +761,25 @@ fn finish_pending(conv: &mut Conv, run: &mut Run, p: PendingEv, status: u32, res
         }
         values.push(body_safe(conv, run, v, body_len, &p.api));
     }
+    // Decoder output (base64, crypt, lz4/zstd): code later loaded from it is
+    // `decoded` (§7.4), flagged obfuscated.
+    if let PendKind::Call { name: Some(n), .. } = &p.kind {
+        let short = n.rsplit('.').next().unwrap_or(n);
+        if matches!(short, "base64decode" | "base64_decode" | "decode" | "decrypt" | "lz4decompress" | "zstddecompress" | "decompress" | "unbase64") {
+            if let Some(LValue::String(out)) = results.first() {
+                let bytes = out.as_bytes();
+                if bytes.len() >= 8 && run.flush.decoded.len() < 10_000 {
+                    run.flush.decoded.insert(super::sha256_hex(&bytes));
+                }
+            }
+        }
+    }
     let mut flags = p.flags.clone();
     if p.redacted || conv.redacted == Some(Redaction::Cookie) {
         flags.push(Flag::Cookie);
+    }
+    if conv.redacted == Some(Redaction::Secret) && !flags.contains(&Flag::Secret) {
+        flags.push(Flag::Secret);
     }
     let note = (!p.notes.is_empty()).then(|| p.notes.join("; "));
     let mk = |kind: EventKind, flags: Vec<Flag>, note: Option<String>, errored: Option<String>| Event {
@@ -676,6 +803,11 @@ fn finish_pending(conv: &mut Conv, run: &mut Run, p: PendingEv, status: u32, res
             if let LValue::Function(_) | LValue::Table(_) = results.first().unwrap_or(&LValue::Nil) {
                 run.flush.read_names.insert(results.first().map(ptr_of).unwrap_or(0), name.clone());
             }
+            if name == "_G" {
+                if let Some(t @ LValue::Table(_)) = results.first() {
+                    run.flush.g_alias = Some((p.tid, ptr_of(t)));
+                }
+            }
             done.push((p.order, mk(EventKind::GlobalRead { name, value: value0 }, flags, note, None)));
         }
         PendKind::Import { path } => {
@@ -685,11 +817,23 @@ fn finish_pending(conv: &mut Conv, run: &mut Run, p: PendingEv, status: u32, res
             if let Some(v) = results.first().filter(|v| matches!(v, LValue::Function(_))) {
                 run.flush.read_names.insert(ptr_of(v), path.join("."));
             }
+            if path.len() == 1 && path[0] == "_G" {
+                if let Some(t @ LValue::Table(_)) = results.first() {
+                    run.flush.g_alias = Some((p.tid, ptr_of(t)));
+                }
+            }
             done.push((p.order, mk(EventKind::ImportRead { path, value: value0 }, flags, note, None)));
         }
         PendKind::Key { target, key, env } => {
             if status != raw::RES_OK {
                 return;
+            }
+            // `channel.SendAsync` read off an Instance: the function is that
+            // method (pcall(channel.SendAsync, channel, …) classifies as it).
+            if let (Value::Instance { .. }, Value::Str { s: method, .. }, Some(f @ LValue::Function(_))) = (&target, &key, results.first()) {
+                if run.flush.method_names.len() < 10_000 {
+                    run.flush.method_names.insert(ptr_of(f), method.clone());
+                }
             }
             let kind = match env {
                 Some(table) => EventKind::EnvRead { table, key, value: value0 },
@@ -738,11 +882,28 @@ fn finish_pending(conv: &mut Conv, run: &mut Run, p: PendingEv, status: u32, res
                 }
             }
             let call_name = name.clone().unwrap_or_default();
+            // Instances the run makes are its own (not game code: destroying
+            // or disabling them raises nothing).
+            if matches!(call_name.as_str(), "Instance.new" | "Clone" | "fromExisting") {
+                for v in values.iter_mut() {
+                    if let Value::Instance { iref, created_by_run, .. } = v {
+                        *created_by_run = true;
+                        if run.flush.created.len() < 200_000 {
+                            run.flush.created.insert(iref.clone());
+                        }
+                    }
+                }
+            }
             let kind = EventKind::Call { callee, self_, args: args.clone(), ret: ok.then(|| values.clone()), api };
             let mut ev = mk(kind, flags, note, if ok { None } else { errored.or(Some("error".into())) });
             let order = p.order;
             done.push((order, ev.clone()));
-            for load in p.loads {
+            for mut load in p.loads {
+                if let EventKind::Load { origin, sha256, .. } = &mut load {
+                    if matches!(origin, CodeOrigin::Built | CodeOrigin::Literal { .. }) && run.flush.decoded.contains(sha256.as_str()) {
+                        *origin = CodeOrigin::Decoded { from: Box::new(CodeOrigin::Built) };
+                    }
+                }
                 ev.kind = load;
                 ev.flags.clear();
                 done.push((order, ev.clone()));
@@ -764,6 +925,12 @@ fn finish_pending(conv: &mut Conv, run: &mut Run, p: PendingEv, status: u32, res
                     let (func, rest) = if delay_s.is_some() { (args.get(1).cloned(), args.get(2..).map(<[Value]>::to_vec)) } else { (args.first().cloned(), args.get(1..).map(<[Value]>::to_vec)) };
                     let kind = EventKind::Spawn { how, child, func: func.unwrap_or(Value::Nil), delay_s, args: rest.unwrap_or_default() };
                     done.push((order, Event { kind, flags: vec![], note: None, errored: None, ..ev.clone() }));
+                }
+            }
+            if call_name == "coroutine.yield" {
+                // The yield is the event (§4.2), not a call to coroutine.yield.
+                if let Some((_, last)) = done.iter_mut().rev().find(|(o, e)| *o == order && matches!(e.kind, EventKind::Call { .. })) {
+                    last.kind = EventKind::Yield { values: args.clone() };
                 }
             }
             if call_name == "coroutine.resume" {
@@ -809,8 +976,17 @@ fn body_safe(conv: &mut Conv, run: &mut Run, v: &LValue, body_len: Option<u64>, 
 
 /// Volume control (§3.3.5), then the builder.
 fn submit(run: &mut Run, ev: Event) {
-    let exempt = !ev.flags.is_empty()
-        || matches!(&ev.kind, EventKind::Call { api: Some(_), .. } | EventKind::Error { .. } | EventKind::Load { .. } | EventKind::ThreadEnd { .. } | EventKind::Spawn { .. })
+    // Kept one by one: what changes things outside the script (files,
+    // requests, clipboard, hooks, teleports, purchases), code loads,
+    // errors and thread changes. Remote calls, input and settings are
+    // budgeted like the rest: a spam loop turns into one Repeat.
+    let api_exempt = matches!(
+        &ev.kind,
+        EventKind::Call { api: Some(ApiDetail::Http { .. } | ApiDetail::File { .. } | ApiDetail::Clipboard { .. } | ApiDetail::Hook { .. } | ApiDetail::Teleport { .. } | ApiDetail::Purchase { .. }), .. }
+    );
+    let exempt = ev.flags.iter().any(|f| *f <= Flag::Clipboard)
+        || api_exempt
+        || matches!(&ev.kind, EventKind::Error { .. } | EventKind::Load { .. } | EventKind::ThreadEnd { .. } | EventKind::Spawn { .. })
         || ev.caller.line < 0;
     let site = Site { chunk: ev.caller.chunk, line: ev.caller.line, pc: 0 };
     let budget = run.builder.caps().site_budget as u64;
@@ -834,6 +1010,9 @@ fn submit(run: &mut Run, ev: Event) {
         }
     }
     if over {
+        if is_remote_call(&ev.kind) && run.flagged.insert(Flag::RemoteSpam) {
+            super::push(json!({"type":"flag","run":run.opts.run,"flag":Flag::RemoteSpam,"seq":0,"label":classify::flag_label(Flag::RemoteSpam)}));
+        }
         let agg = run.flush.repeats.entry(site_key).or_default();
         agg.n += 1;
         agg.of = Some(ev.kind);
@@ -865,8 +1044,14 @@ fn site_pc(ev: &Event) -> u32 {
     ev.kind.tag().bytes().fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32))
 }
 
+fn is_remote_call(kind: &EventKind) -> bool {
+    matches!(kind, EventKind::Call { callee: Callee::Method { class, method, .. }, .. }
+        if matches!(class.as_str(), "RemoteEvent" | "UnreliableRemoteEvent" | "RemoteFunction") && matches!(method.as_str(), "FireServer" | "InvokeServer"))
+}
+
 /// Run end: what is still pending closes `never returned`, repeats land.
 pub(crate) fn finish(run: &mut Run) {
+    let budget = run.builder.caps().site_budget as u64;
     let pending: Vec<(u32, PendingEv)> = run.flush.pending.drain().collect();
     let mut events: Vec<(u64, Event)> = Vec::new();
     for (_, p) in pending {
@@ -886,9 +1071,12 @@ pub(crate) fn finish(run: &mut Run) {
             continue;
         }
         let Some(of) = agg.of else { continue };
+        // A remote fired past its site budget is spam by definition (§7.5:
+        // more than 50 identical calls or 20 a second).
+        let flags = if is_remote_call(&of) && agg.n + budget > 50 { vec![Flag::RemoteSpam] } else { vec![] };
         let kind = EventKind::Repeat { site, of: Box::new(of), n: agg.n, first_seq: agg.first_seq, last_seq: agg.last_seq };
         run.flush.events += 1;
-        run.builder.push(Event { seq: 0, t_us: 0, tid: agg.tid, cat: Category::Other, caller: agg.caller, kind, flags: vec![], note: None, waited_us: None, errored: None });
+        run.builder.push(Event { seq: 0, t_us: 0, tid: agg.tid, cat: Category::Other, caller: agg.caller, kind, flags, note: None, waited_us: None, errored: None });
     }
     for tid in run.flush.alive.drain().collect::<Vec<_>>() {
         run.builder.thread_end(tid, ThreadResult::StillRunning);

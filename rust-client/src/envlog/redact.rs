@@ -110,6 +110,21 @@ impl SecretMatcher {
                 }
             }
         }
+        // `Bearer <token>` anywhere (an Authorization value copied into a
+        // string, an attribute, a body): the token is a secret (§7.1).
+        let mut i = 0;
+        while i + 7 < s.len() {
+            if s[i..i + 7].eq_ignore_ascii_case(b"bearer ") {
+                let start = i + 7;
+                let end = start + s[start..].iter().take_while(|b| b.is_ascii_alphanumeric() || b"-._~+/=".contains(b)).count();
+                if end - start >= 8 {
+                    hits.push((start..end, Redaction::Secret));
+                    i = end;
+                    continue;
+                }
+            }
+            i += 1;
+        }
         hits.sort_by_key(|(r, _)| (r.start, std::cmp::Reverse(r.end)));
         let mut merged: Vec<(Range<usize>, Redaction)> = Vec::new();
         for (r, k) in hits {

@@ -28,6 +28,8 @@
 #include <unordered_set>
 #include <vector>
 
+LUAU_FASTFLAG(LuauFastpcall)
+
 // Record kinds (mirrored in rust_host/envlog/raw.rs).
 enum RoveEnvRecOp : uint8_t
 {
@@ -539,6 +541,74 @@ static void rec_call(RoveEnvlog* E, lua_State* L, RoveThread* t, const Instructi
     push_pending(E, L, t, REC_CALL, pc + 1, ra, nresults, r->token, at);
 }
 
+// FASTPCALL (pcall/xpcall in a safe env): the VM skips the GETIMPORT and the
+// CALL that follow it, so the protected call is recorded here as the pcall
+// CALL would have been: callee pcall/xpcall (the import's cached constant,
+// no lookup), args = the target and its arguments, results at the CALL's A.
+static void rec_fastpcall(RoveEnvlog* E, lua_State* L, RoveThread* t, const Instruction* pc, Proto* p, StkId base)
+{
+    Instruction insn = pc[0];
+    int skip = LUAU_INSN_C(insn);
+    const Instruction* call = pc + 1 + skip;
+    if (LUAU_INSN_OP(*call) != LOP_CALL)
+        return;
+    StkId ra = base + LUAU_INSN_A(*call);
+    int nparams = int(LUAU_INSN_B(*call)) - 1;
+    int nresults = int(LUAU_INSN_C(*call)) - 1;
+    StkId top = nparams < 0 ? L->top : ra + 1 + nparams;
+    if (top <= ra + 1)
+        return;
+    // The protected target: a call into the script's own function is no
+    // event by itself (its body is), as for a plain CALL.
+    // Only when the VM takes the fast path (else the fallback CALL that
+    // follows is recorded as usual): the checks of LOP_FASTPCALL and
+    // luauPF_pcall / luauPF_xpcall.
+    int pfid = LUAU_INSN_A(insn);
+    int n = int(top - ra - 1);
+    if (!FFlag::LuauFastpcall || !clvalue(L->ci->func)->env->safeenv || L->nCcalls > L->baseCcalls)
+        return;
+    if (pfid == 0 && (n < 1 || !ttisfunction(ra + 1) || L->global->builtinPcall == nullptr))
+        return;
+    if (pfid == 1 && (n < 2 || !ttisfunction(ra + 1) || !ttisfunction(ra + 2) || L->global->builtinXpcall == nullptr))
+        return;
+    if (pfid != 0 && pfid != 1)
+        return;
+    const TValue* target = ra + 1;
+    t->has_nc = false;
+    if (ttisfunction(target))
+    {
+        Closure* f = clvalue(target);
+        if (f->isC && E->quiet.count(f))
+        {
+            E->quiet_counts[f]++;
+            return;
+        }
+    }
+    // The fallback's GETIMPORT holds pcall/xpcall as a resolved constant.
+    TValue callee;
+    setnilvalue(&callee);
+    if (skip >= 1 && LUAU_INSN_OP(pc[1]) == LOP_GETIMPORT)
+    {
+        int kd = LUAU_INSN_D(pc[1]);
+        if (kd >= 0 && kd < p->sizek && ttisfunction(&p->k[kd]))
+            callee = p->k[kd];
+    }
+    if (ttisnil(&callee))
+        setclvalue(L, &callee, pfid == 0 ? L->global->builtinPcall : L->global->builtinXpcall);
+    RoveEnvRec* r = new_rec(E, L, REC_CALL, t->tid, pc);
+    if (!r)
+        return;
+    add_val(E, L, r, &callee);
+    TValue method;
+    setnilvalue(&method);
+    add_val(E, L, r, &method);
+    for (StkId a = ra + 1; a < top; a++)
+        add_val(E, L, r, a);
+    r->token = ++E->next_token;
+    size_t at = E->recs.size() - 1;
+    push_pending(E, L, t, REC_CALL, call + 1, ra, nresults, r->token, at);
+}
+
 static bool interesting_builtin(int bfid)
 {
     return bfid == LBF_RAWSET || bfid == LBF_RAWGET || bfid == LBF_RAWEQUAL || bfid == LBF_SETMETATABLE || bfid == LBF_GETMETATABLE;
@@ -688,6 +758,9 @@ extern "C" void rove_envlog_op(lua_State* L, const Instruction* pc)
     case LOP_CALL:
         rec_call(E, L, t, pc, base);
         break;
+    case LOP_FASTPCALL:
+        rec_fastpcall(E, L, t, pc, p, base);
+        break;
     case LOP_FASTCALL:
     case LOP_FASTCALL1:
     case LOP_FASTCALL2:
@@ -727,7 +800,7 @@ extern "C" int rove_envlog_begin(lua_State* L)
     g->rovepins = E;
     static const LuauOpcode ops[] = {LOP_GETGLOBAL, LOP_SETGLOBAL, LOP_GETIMPORT, LOP_GETTABLEKS, LOP_GETUDATAKS, LOP_GETTABLE, LOP_SETTABLEKS,
         LOP_SETUDATAKS, LOP_SETTABLE, LOP_NAMECALL, LOP_NAMECALLUDATA, LOP_CALL, LOP_FASTCALL, LOP_FASTCALL1, LOP_FASTCALL2, LOP_FASTCALL2K,
-        LOP_FASTCALL3, LOP_FORGPREP, LOP_FORGPREP_NEXT, LOP_FORGPREP_INEXT};
+        LOP_FASTCALL3, LOP_FASTPCALL, LOP_FORGPREP, LOP_FORGPREP_NEXT, LOP_FORGPREP_INEXT};
     for (LuauOpcode op : ops)
         rove_envlog_ops[op] = true;
     return 1;
@@ -791,6 +864,23 @@ extern "C" int rove_envlog_fn_marked(lua_State* L, int idx)
 {
     const TValue* o = luaA_toobject(L, idx);
     return o && ttisfunction(o) && !clvalue(o)->isC && (clvalue(o)->l.p->execflags & PEF_ROVE_ENVLOG) != 0;
+}
+
+// Whether the nearest Luau frame under the running C function is the
+// script's own code (a sink called by Rove's helper Luau, such as the
+// bundled saveinstance, is not the script loading code).
+extern "C" int rove_envlog_caller_marked(lua_State* L)
+{
+    for (CallInfo* ci = L->ci; ci > L->base_ci; ci--)
+    {
+        if (!ttisfunction(ci->func))
+            continue;
+        Closure* cl = clvalue(ci->func);
+        if (cl->isC)
+            continue;
+        return (cl->l.p->execflags & PEF_ROVE_ENVLOG) != 0;
+    }
+    return 0;
 }
 
 extern "C" void rove_envlog_watch(lua_State* L, int idx)

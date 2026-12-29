@@ -31,7 +31,8 @@ pub fn category(kind: &EventKind) -> Category {
                     }
                 }
                 Callee::Executor { name, .. } => match name.as_str() {
-                    "loadstring" | "load" | "loadfile" | "dofile" | "require" => Category::Code,
+                    "loadstring" | "load" | "loadfile" | "dofile" | "require" | "queue_on_teleport" | "run_on_actor" => Category::Code,
+                    "hookfunction" | "replaceclosure" | "hookmetamethod" | "hooksignal" | "restorefunction" | "restoresignal" => Category::Hooks,
                     _ => Category::Executor,
                 },
                 Callee::Builtin { name } if name.starts_with("task.") || name.starts_with("coroutine.") => Category::Tasks,
@@ -81,12 +82,18 @@ pub fn url_class(url: &str) -> Option<UrlClass> {
 pub fn flags_for(ev: &Event) -> Vec<Flag> {
     let mut out = Vec::new();
     match &ev.kind {
-        EventKind::Call { callee, api, .. } => {
+        EventKind::Call { callee, self_, args, api, .. } => {
             match api {
-                Some(ApiDetail::Http { url_class, op, .. }) => {
+                Some(ApiDetail::Http { url_class, op, method, body, .. }) => {
                     out.push(if op == "connect" || op == "send" { Flag::Websocket } else { Flag::Http });
                     match url_class {
-                        Some(UrlClass::Webhook) => out.push(Flag::Webhook),
+                        Some(UrlClass::Webhook) => {
+                            out.push(Flag::Webhook);
+                            // Data posted to a webhook leaves for good.
+                            if body.is_some() || method.eq_ignore_ascii_case("POST") {
+                                out.push(Flag::Exfil);
+                            }
+                        }
                         Some(UrlClass::IpGrab) => out.push(Flag::IpGrab),
                         Some(UrlClass::RobloxAuth) => out.push(Flag::Cookie),
                         _ => {}
@@ -106,20 +113,28 @@ pub fn flags_for(ev: &Event) -> Vec<Flag> {
                 Some(ApiDetail::Setting { .. }) => out.push(Flag::Setting),
                 None => {}
             }
-            if let Callee::Executor { name, .. } = callee {
-                match name.as_str() {
-                    "queue_on_teleport" => out.push(Flag::Persistence),
-                    "getrawmetatable" | "setrawmetatable" | "hookmetamethod" => out.push(Flag::Metatable),
-                    "getgc" | "getreg" | "getregistry" | "filtergc" => out.push(Flag::ScansMemory),
-                    "gethwid" => out.push(Flag::Fingerprint),
-                    "getconnections" => out.push(Flag::DisablesGameCode),
-                    _ => {}
+            match callee {
+                Callee::Executor { name, .. } | Callee::Builtin { name } => executor_flags(name, args, &mut out),
+                Callee::Method { class, method, .. } => method_flags(class, method, self_.as_ref(), args, &mut out),
+                _ => {}
+            }
+            // pcall(f, ...) / xpcall(f, h, ...): what f is.
+            if let Callee::Builtin { name } = callee {
+                if name == "pcall" || name == "xpcall" {
+                    if let Some(Value::Func { name: Some(inner), .. }) = args.first() {
+                        let rest: &[Value] = if name == "xpcall" { args.get(2..).unwrap_or(&[]) } else { args.get(1..).unwrap_or(&[]) };
+                        executor_flags(inner, rest, &mut out);
+                        if let Some(Value::Instance { class, .. }) = rest.first() {
+                            method_flags(class, inner, rest.first(), rest.get(1..).unwrap_or(&[]), &mut out);
+                        }
+                    }
                 }
             }
-            if let Callee::Method { method, .. } = callee {
-                if method == "Kick" {
-                    out.push(Flag::Kick);
-                }
+        }
+        EventKind::NewIndex { target, key, value, .. } => newindex_flags(target, key, value, &mut out),
+        EventKind::Index { target: Value::Instance { class, .. }, key, .. } if class == "Player" => {
+            if matches!(key.as_str(), "UserId" | "AccountAge" | "MembershipType") {
+                out.push(Flag::Identity);
             }
         }
         EventKind::Load { origin, .. } => match origin {
@@ -129,9 +144,162 @@ pub fn flags_for(ev: &Event) -> Vec<Flag> {
         },
         EventKind::EnvWrite { .. } => out.push(Flag::Env),
         EventKind::Error { .. } => out.push(Flag::Error),
+        EventKind::Repeat { of, .. } => {
+            let inner = Event { kind: (**of).clone(), flags: Vec::new(), ..ev.clone() };
+            out.extend(flags_for(&inner));
+        }
         _ => {}
     }
+    out.sort();
+    out.dedup();
     out
+}
+
+fn str_arg(args: &[Value], i: usize) -> Option<&str> {
+    match args.get(i) {
+        Some(Value::Str { s, .. }) => Some(s.as_str()),
+        _ => None,
+    }
+}
+
+fn func_name(v: Option<&Value>) -> Option<&str> {
+    match v {
+        Some(Value::Func { name: Some(n), .. }) => Some(n.as_str()),
+        _ => None,
+    }
+}
+
+/// Executor functions by name (§16).
+fn executor_flags(name: &str, args: &[Value], out: &mut Vec<Flag>) {
+    let short = name.rsplit('.').next().unwrap_or(name);
+    match short {
+        "queue_on_teleport" | "queueonteleport" => out.push(Flag::Persistence),
+        "getrawmetatable" | "setreadonly" | "make_writeable" | "makewriteable" | "make_readonly" | "makereadonly" | "isreadonly" => out.push(Flag::Metatable),
+        "setrawmetatable" => {
+            out.push(Flag::Metatable);
+            if matches!(args.first(), Some(Value::Instance { .. })) {
+                out.push(Flag::Tamper);
+            }
+        }
+        "hookmetamethod" => {
+            out.push(Flag::Hook);
+            out.push(Flag::Metatable);
+            if matches!(str_arg(args, 1), Some("__namecall" | "__index" | "__newindex")) {
+                out.push(Flag::Tamper);
+            }
+        }
+        "hookfunction" | "replaceclosure" | "detour_function" | "hookfunc" => {
+            out.push(Flag::Hook);
+            let target = func_name(args.first()).map(|n| n.rsplit(['.', ':']).next().unwrap_or(n));
+            if matches!(target, Some("Kick" | "FireServer" | "InvokeServer" | "namecall" | "__namecall" | "__index" | "require" | "error"))
+                || matches!(args.first(), Some(Value::Func { kind: FuncKind::Game { .. }, .. }))
+            {
+                out.push(Flag::Tamper);
+            }
+        }
+        "hooksignal" | "restorefunction" | "restoresignal" => out.push(Flag::Hook),
+        "getgc" | "filtergc" | "getreg" | "getregistry" | "getinstances" | "getnilinstances" | "getinstancelist" | "getscripts"
+        | "getrunningscripts" | "getloadedmodules" | "getscriptclosure" | "getscriptfunction" | "getallthreads" | "getthreads"
+        | "getsenv" | "getmenv" => out.push(Flag::ScansMemory),
+        "gethwid" => {
+            out.push(Flag::Identity);
+            out.push(Flag::Fingerprint);
+        }
+        "setthreadidentity" | "setidentity" | "setthreadcontext" | "set_thread_identity" => out.push(Flag::Tamper),
+        "setconstant" | "setupvalue" | "setupval" | "setstack" | "setproto" | "setupvalues" => out.push(Flag::Tamper),
+        "firesignal" | "fireclickdetector" | "fireproximityprompt" | "firetouchinterest" | "firetouchtransmitter" => out.push(Flag::Interaction),
+        "replicatesignal" => out.push(Flag::Remote),
+        "keypress" | "keyrelease" | "keytap" | "mouse1click" | "mouse1press" | "mouse1release" | "mouse2click" | "mouse2press" | "mouse2release"
+        | "mousemoveabs" | "mousemoverel" | "mousescroll" => out.push(Flag::Input),
+        "gethiddenproperty" | "sethiddenproperty" | "gethiddenproperties" | "setscriptable" => {
+            out.push(Flag::HiddenProperty);
+            if short == "sethiddenproperty" && matches!(str_arg(args, 1), Some(p) if p.contains("Simulation") || p.contains("Physics") || p.contains("Network")) {
+                out.push(Flag::PhysicsExploit);
+            }
+        }
+        "setsimulationradius" | "set_simulation_radius" | "stepphysics" | "setphysicsenabled" => out.push(Flag::PhysicsExploit),
+        "setfflag" => {
+            out.push(Flag::Setting);
+            out.push(Flag::Tamper);
+        }
+        "getfflag" => out.push(Flag::Setting),
+        "setfpscap" | "setworkspacequota" => out.push(Flag::Setting),
+        "gethui" | "get_hidden_gui" | "gethiddengui" | "protect_gui" | "protectgui" => out.push(Flag::GuiInject),
+        "confirmpurchase" => out.push(Flag::Purchase),
+        "delfile" | "delfolder" => out.push(Flag::FileDelete),
+        "saveinstance" | "synsaveinstance" | "saveplace" => out.push(Flag::FileWrite),
+        _ => {}
+    }
+}
+
+/// Roblox methods with their own meaning (§16, "Roblox APIs").
+fn method_flags(class: &str, method: &str, self_: Option<&Value>, args: &[Value], out: &mut Vec<Flag>) {
+    let service = match self_ {
+        Some(Value::Instance { class, .. }) => class.as_str(),
+        _ => class,
+    };
+    match (service, method) {
+        ("RemoteEvent" | "UnreliableRemoteEvent", "FireServer") | ("RemoteFunction", "InvokeServer") => {
+            out.push(Flag::Remote);
+            if matches!(self_, Some(Value::Instance { name, .. }) if name == "SayMessageRequest") {
+                out.push(Flag::Chat);
+            }
+        }
+        ("TeleportService", m) if m.starts_with("Teleport") => out.push(Flag::Teleport),
+        ("Player", "Kick") => out.push(Flag::Kick),
+        ("MarketplaceService", m) if m.starts_with("Prompt") => out.push(Flag::Purchase),
+        ("TextChannel", "SendAsync") | ("TextChatService", "SendAsync") | ("Chat", "Chat") => out.push(Flag::Chat),
+        ("Players", "ReportAbuse") | ("Player", "RequestFriendship") | ("Player", "RevokeFriendship") => out.push(Flag::Social),
+        ("SocialService", _) => out.push(Flag::Social),
+        ("StarterGui", "SetCore") => {
+            if matches!(str_arg(args, 0), Some(n) if n.contains("Friend") || n.contains("Block")) {
+                out.push(Flag::Social);
+            }
+        }
+        ("VirtualInputManager" | "VirtualUser", _) => out.push(Flag::Input),
+        ("HttpService", "GetAsync" | "PostAsync" | "RequestAsync" | "GetSecret") => out.push(Flag::HttpAttempt),
+        ("InsertService", "LoadAsset" | "LoadAssetVersion") | ("DataModel", "GetObjects") => out.push(Flag::RemoteCode),
+        // A game script (not one the run made) destroyed.
+        ("LocalScript" | "Script" | "ModuleScript", "Destroy") => {
+            if matches!(self_, Some(Value::Instance { created_by_run: false, .. })) {
+                out.push(Flag::DisablesGameCode)
+            }
+        }
+        _ => {}
+    }
+}
+
+fn is_character_part(v: &Value) -> bool {
+    match v {
+        Value::Instance { name, .. } => matches!(name.as_str(), "HumanoidRootPart" | "Torso" | "UpperTorso" | "LowerTorso" | "Head"),
+        _ => false,
+    }
+}
+
+/// Property writes (§16): character mods, GUI injection, disabling scripts.
+fn newindex_flags(target: &Value, key: &str, value: &Value, out: &mut Vec<Flag>) {
+    let Value::Instance { class, .. } = target else { return };
+    match (class.as_str(), key) {
+        ("Humanoid", "WalkSpeed" | "JumpPower" | "JumpHeight" | "HipHeight" | "Health" | "MaxHealth" | "UseJumpPower" | "PlatformStand" | "Sit") => {
+            out.push(Flag::CharacterMod)
+        }
+        ("Workspace", "Gravity") => out.push(Flag::CharacterMod),
+        (_, "CFrame" | "Velocity" | "AssemblyLinearVelocity" | "Position") if is_character_part(target) => out.push(Flag::CharacterMod),
+        (_, "CanCollide") if is_character_part(target) => out.push(Flag::CharacterMod),
+        (_, "Parent") => {
+            if let Value::Instance { class: parent, path, .. } = value {
+                if parent == "CoreGui" || path.iter().any(|seg| seg.class == "CoreGui") {
+                    out.push(Flag::GuiInject);
+                }
+            }
+        }
+        ("LocalScript" | "Script" | "ModuleScript", "Disabled" | "Enabled") => {
+            if matches!(target, Value::Instance { created_by_run: false, .. }) {
+                out.push(Flag::DisablesGameCode)
+            }
+        }
+        _ => {}
+    }
 }
 
 /// A short label for the summary and the `flag` push.

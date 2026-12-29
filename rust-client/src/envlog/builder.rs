@@ -22,6 +22,58 @@ pub struct EnvLogBuilder {
     side_bytes: usize,
     bumps: HashMap<String, u64>,
     hook_runs: HashMap<(Vid, Option<String>), HookRunCount>,
+    /// After the cut: (callee display, its loudest flag) -> count.
+    after_cut: HashMap<(String, Option<Flag>), u64>,
+    /// Rates (§7.5): per remote, the times of its recent calls (µs).
+    remote_times: HashMap<String, std::collections::VecDeque<u64>>,
+    /// Identical remote calls (path + args) -> count.
+    remote_same: HashMap<u64, u64>,
+    touch_times: std::collections::VecDeque<u64>,
+    chat_times: std::collections::VecDeque<u64>,
+    /// getgenv() guard: env keys read, for "already loaded" checks.
+    env_reads: std::collections::HashSet<String>,
+    /// §7.4 identity set: hwid, LocalPlayer UserId (6+ digits), Name and
+    /// DisplayName (3+ chars), at most 64 values.
+    identity: Vec<String>,
+}
+
+/// Every string in a value (table entries included), with a byte budget.
+fn strings_in<'a>(v: &'a Value, out: &mut Vec<&'a str>, budget: &mut usize) {
+    if *budget == 0 {
+        return;
+    }
+    *budget -= 1;
+    match v {
+        Value::Str { s, .. } => out.push(s.as_str()),
+        Value::Table { array, hash, .. } => {
+            for x in array {
+                strings_in(x, out, budget);
+            }
+            for (k, x) in hash {
+                strings_in(k, out, budget);
+                strings_in(x, out, budget);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// `needle` in `hay` on word boundaries (names), or anywhere (digests).
+fn contains_word(hay: &str, needle: &str) -> bool {
+    let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+    let mut from = 0;
+    while let Some(at) = hay[from..].find(needle) {
+        let start = from + at;
+        let end = start + needle.len();
+        if !word(hay[..start].chars().next_back()) && !word(hay[end..].chars().next()) {
+            return true;
+        }
+        from = start + 1;
+        while !hay.is_char_boundary(from) {
+            from += 1;
+        }
+    }
+    false
 }
 
 impl EnvLogBuilder {
@@ -53,7 +105,46 @@ impl EnvLogBuilder {
             side_bytes: 0,
             bumps: HashMap::new(),
             hook_runs: HashMap::new(),
+            after_cut: HashMap::new(),
+            remote_times: HashMap::new(),
+            remote_same: HashMap::new(),
+            touch_times: std::collections::VecDeque::new(),
+            chat_times: std::collections::VecDeque::new(),
+            env_reads: std::collections::HashSet::new(),
+            identity: Vec::new(),
         }
+    }
+
+    fn learn_identity(&mut self, v: &str) {
+        if self.identity.len() < 64 && !self.identity.iter().any(|x| x == v) {
+            self.identity.push(v.to_owned());
+        }
+    }
+
+    /// Outgoing data at a network, ws, file or clipboard sink that carries
+    /// an identity value: exfil + fingerprint (§7.4).
+    fn sends_identity(&self, ev: &Event) -> bool {
+        if self.identity.is_empty() {
+            return false;
+        }
+        let EventKind::Call { callee, self_, args, api, .. } = &ev.kind else { return false };
+        let sink = match api {
+            Some(ApiDetail::Http { .. } | ApiDetail::File { .. } | ApiDetail::Clipboard { .. }) => true,
+            _ => matches!(callee, Callee::Method { method, .. } if method == "Send")
+                && matches!(self_, Some(Value::Userdata { ty, .. }) if ty.contains("WebSocket")),
+        };
+        if !sink {
+            return false;
+        }
+        let mut strs = Vec::new();
+        let mut budget = 4000;
+        for a in args {
+            strings_in(a, &mut strs, &mut budget);
+        }
+        if let Some(ApiDetail::Http { body: Some(b), .. }) = api {
+            strings_in(b, &mut strs, &mut budget);
+        }
+        strs.iter().any(|s| self.identity.iter().any(|id| contains_word(s, id)))
     }
 
     pub fn caps(&self) -> &Caps {
@@ -102,6 +193,7 @@ impl EnvLogBuilder {
                 ev.flags.push(flag);
             }
         }
+        self.rate_flags(&mut ev);
         for flag in &ev.flags {
             match self.log.flags.iter_mut().find(|f| f.flag == *flag) {
                 Some(f) => f.n += 1,
@@ -111,8 +203,141 @@ impl EnvLogBuilder {
         self.log.flags.sort_by_key(|f| f.flag);
         self.log.duration_us = self.log.duration_us.max(ev.t_us);
         let seq = ev.seq;
-        self.log.events.push(ev);
+        if self.log.cut.is_none() && self.log.events.len() < self.caps.events {
+            self.log.events.push(ev);
+            return seq;
+        }
+        // Past the cap (§8): the head stays as it is, the tail ring keeps
+        // the latest events, flagged ones are kept apart for the .lua, and
+        // everything is counted by callee.
+        let kept = self.log.events.len() as u64;
+        let cut = self.log.cut.get_or_insert_with(|| CutInfo {
+            at_seq: seq,
+            at_t_us: ev.t_us,
+            reason: format!("event cap {} reached", group_thousands(kept)),
+            kept,
+            total: kept,
+            top_after: Vec::new(),
+        });
+        cut.total += 1;
+        let loudest = ev.flags.iter().copied().min();
+        *self.after_cut.entry((display_of(&ev.kind), loudest)).or_default() += 1;
+        if cut.total % 1024 == 0 {
+            self.refresh_after_cut();
+        }
+        if ev.flags.iter().any(|f| *f <= Flag::RemoteSpam) && self.log.flagged_after_cut.len() < self.caps.flagged {
+            self.log.flagged_after_cut.push(ev.clone());
+        }
+        self.log.tail.push(ev);
+        if self.log.tail.len() >= self.caps.tail.max(1) * 2 {
+            let extra = self.log.tail.len() - self.caps.tail;
+            self.log.tail.drain(..extra);
+        }
         seq
+    }
+
+    fn refresh_after_cut(&mut self) {
+        let mut v: Vec<(String, Option<Flag>, u64)> = self.after_cut.iter().map(|((d, f), n)| (d.clone(), *f, *n)).collect();
+        v.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+        if let Some(cut) = &mut self.log.cut {
+            cut.top_after = v.iter().take(10).map(|(d, _, n)| (d.clone(), *n)).collect();
+        }
+        v.truncate(200);
+        self.log.counters.after_cut = v;
+    }
+
+    /// Rate and sequence flags (§7.5) that one event cannot raise alone;
+    /// added to `ev` before it is pushed.
+    pub fn rate_flags(&mut self, ev: &mut Event) {
+        const SECOND: u64 = 1_000_000;
+        let t = ev.t_us;
+        let mut adds: Vec<Flag> = Vec::new();
+        let window = |q: &mut std::collections::VecDeque<u64>, t: u64, span: u64| {
+            q.push_back(t);
+            while q.front().is_some_and(|f| t.saturating_sub(*f) > span) {
+                q.pop_front();
+            }
+            q.len()
+        };
+        match &ev.kind {
+            EventKind::Call { callee: Callee::Method { class, method, .. }, self_, args, .. } => {
+                let remote = matches!(class.as_str(), "RemoteEvent" | "UnreliableRemoteEvent" | "RemoteFunction")
+                    && matches!(method.as_str(), "FireServer" | "InvokeServer");
+                if remote {
+                    let key = self_.as_ref().map(value_key).unwrap_or_default();
+                    let q = self.remote_times.entry(key.clone()).or_default();
+                    let in_second = window(q, t, SECOND);
+                    let same = {
+                        use std::hash::{Hash, Hasher};
+                        let mut h = std::collections::hash_map::DefaultHasher::new();
+                        key.hash(&mut h);
+                        serde_json::to_string(args).unwrap_or_default().hash(&mut h);
+                        let n = self.remote_same.entry(h.finish()).or_default();
+                        *n += 1;
+                        *n
+                    };
+                    if in_second > 20 || same > 50 {
+                        adds.push(Flag::RemoteSpam);
+                    }
+                }
+                let chat = (method == "SendAsync" && class.contains("TextChannel"))
+                    || (method == "FireServer" && self_.as_ref().is_some_and(|s| matches!(s, Value::Instance { name, .. } if name == "SayMessageRequest")));
+                if chat && window(&mut self.chat_times, t, 10 * SECOND) > 3 {
+                    adds.push(Flag::Chat);
+                }
+            }
+            EventKind::Call { callee: Callee::Executor { name, .. }, .. } if name == "firetouchinterest" => {
+                if window(&mut self.touch_times, t, SECOND) > 20 {
+                    adds.push(Flag::Interaction);
+                }
+            }
+            EventKind::Call { callee: Callee::Executor { name, .. }, ret: Some(r), .. } if name == "gethwid" || name.ends_with(".gethwid") => {
+                if let Some(Value::Str { s, .. }) = r.first() {
+                    if s.len() >= 8 {
+                        let s = s.clone();
+                        self.learn_identity(&s);
+                    }
+                }
+            }
+            EventKind::Index { target: Value::Instance { class, .. }, key, value } if class == "Player" => {
+                match (key.as_str(), value) {
+                    ("Name" | "DisplayName", Value::Str { s, .. }) if s.chars().count() >= 3 => {
+                        let s = s.clone();
+                        self.learn_identity(&s);
+                    }
+                    ("UserId", Value::Num { v }) if v.fract() == 0.0 && *v >= 100_000.0 && *v < 1e15 => {
+                        let text = format!("{}", *v as i64);
+                        self.learn_identity(&text);
+                    }
+                    _ => {}
+                }
+            }
+            EventKind::EnvRead { key, .. } => {
+                if let Value::Str { s, .. } = key {
+                    if self.env_reads.len() < 10_000 {
+                        self.env_reads.insert(s.clone());
+                    }
+                }
+            }
+            EventKind::EnvWrite { key, .. } => {
+                // getgenv().Loaded guard: read the key, then set it.
+                if let Value::Str { s, .. } = key {
+                    if self.env_reads.contains(s) {
+                        adds.push(Flag::Persistence);
+                    }
+                }
+            }
+            _ => {}
+        }
+        if self.sends_identity(ev) {
+            adds.push(Flag::Exfil);
+            adds.push(Flag::Fingerprint);
+        }
+        for f in adds {
+            if !ev.flags.contains(&f) {
+                ev.flags.push(f);
+            }
+        }
     }
 
     /// A counted, not logged, occurrence (quiet builtins, dropped repeats).
@@ -190,6 +415,13 @@ impl EnvLogBuilder {
 
     pub fn finish(mut self, state: RunStateKind) -> EnvLog {
         self.log.state = state;
+        if self.log.cut.is_some() {
+            self.refresh_after_cut();
+            if self.log.tail.len() > self.caps.tail {
+                let extra = self.log.tail.len() - self.caps.tail;
+                self.log.tail.drain(..extra);
+            }
+        }
         self.log
     }
 
@@ -220,5 +452,41 @@ impl EnvLogBuilder {
             state: self.log.state.clone(),
             restart: false,
         }
+    }
+}
+
+/// `100000` -> `100,000`.
+fn group_thousands(n: u64) -> String {
+    let d = n.to_string();
+    let mut out = String::new();
+    for (i, c) in d.chars().enumerate() {
+        if i > 0 && (d.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// What the cut's counters call an event: its callee, or its kind.
+fn display_of(kind: &EventKind) -> String {
+    match kind {
+        EventKind::Call { callee, .. } => match callee {
+            Callee::Executor { name, .. } | Callee::Builtin { name } => name.clone(),
+            Callee::Method { class, method, .. } => format!("{class}:{method}"),
+            Callee::GameFunc { name, .. } => name.clone().unwrap_or_else(|| "game function".into()),
+            Callee::ScriptFunc { name, .. } => name.clone().unwrap_or_else(|| "script function".into()),
+            Callee::Unknown { .. } => "call".into(),
+        },
+        EventKind::Repeat { of, .. } => display_of(of),
+        other => other.tag().to_owned(),
+    }
+}
+
+/// A stable key for a value (an Instance's path, else its vid).
+fn value_key(v: &Value) -> String {
+    match v {
+        Value::Instance { iref, name, .. } => format!("{iref} {name}"),
+        other => serde_json::to_string(other).unwrap_or_default(),
     }
 }

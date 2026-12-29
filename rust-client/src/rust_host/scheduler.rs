@@ -2342,9 +2342,9 @@ fn install_mode(lua: &Lua, scheduler: &SchedulerRef, actor: bool) -> Result<()> 
                 }
                 Some(s) => s.min(MAX_WAIT_SECONDS),
             };
-            let (thread, fresh) = match target {
-                Value::Function(function) => (lua.create_thread(function)?, true),
-                Value::Thread(thread) if thread.is_resumable() => (thread, false),
+            let (thread, fresh, created_from) = match target {
+                Value::Function(function) => (lua.create_thread(function.clone())?, true, Some(function)),
+                Value::Thread(thread) if thread.is_resumable() => (thread, false, None),
                 Value::Thread(_) => {
                     return Err(mlua::Error::RuntimeError("cannot resume dead coroutine".into()))
                 }
@@ -2394,6 +2394,13 @@ fn install_mode(lua: &Lua, scheduler: &SchedulerRef, actor: bool) -> Result<()> 
                     task.identity = identity;
                     task.owner = owner;
                     task.context_cached = true;
+                }
+            }
+            // task.delay / spawn / delay threads are births too (the env log
+            // follows them like task.spawn's).
+            if let Some(function) = &created_from {
+                if super::trace_registry::active() {
+                    super::trace_registry::on_enqueue(lua, &parent, &thread, function);
                 }
             }
             if retain_script {

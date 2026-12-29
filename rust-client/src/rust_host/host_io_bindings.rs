@@ -223,7 +223,7 @@ fn network_start(lua: &Lua, request: Value) -> mlua::Result<(u64, bool)> {
     let state = state(lua)?;
     let socket = request.get("id").and_then(Json::as_u64);
     if matches!(operation, "send" | "close")
-        && !socket.is_some_and(|id| state.borrow().sockets.contains(&id))
+        && !socket.is_some_and(|id| state.borrow().sockets.contains(&id) || (super::envlog::active() && super::envlog::is_fake_socket(id)))
     {
         return Err(err("WebSocket belongs to another VM or is closed"));
     }
@@ -295,6 +295,10 @@ fn network_abandon(lua: &Lua, id: u64) -> mlua::Result<()> {
 }
 
 fn socket_read(lua: &Lua, id: u64) -> mlua::Result<()> {
+    if super::envlog::is_fake_socket(id) {
+        // An env-log sandbox socket: no message ever comes, the reader waits.
+        return Ok(());
+    }
     let state = state(lua)?;
     if !state.borrow().sockets.contains(&id) {
         return Err(err("WebSocket belongs to another VM or is closed"));
@@ -875,6 +879,10 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     globals.set(
         "rconsoleinput",
         marked_function(lua, move |lua, ()| {
+            // Env log sandbox: the console answers '' at once (DESIGN envlog §6.1).
+            if super::envlog::active() && super::envlog::sandboxed(lua) {
+                return Ok((Value::Nil, 0u64, Some(lua.create_string("")?)));
+            }
             let state = state_input.clone();
             if state.borrow().inputs.len() >= CONSOLE_INPUT_LIMIT {
                 return Err(err("console input limit exceeded"));
@@ -897,7 +905,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
                 .marker
                 .clone()
                 .ok_or_else(|| err("console marker missing"))?;
-            Ok((marker, id))
+            Ok((Value::Table(marker), id, None::<mlua::String>))
         })?,
     )?;
     // The authored Lua wrapper performs the actual yield in Luau so the
@@ -913,7 +921,8 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
       local bufferToString = buffer.tostring
       local rawInput = rconsoleinput
       rconsoleinput = function()
-        local waitMarker, id = rawInput()
+        local waitMarker, id, now = rawInput()
+        if now ~= nil then return now end
         local value = coroutine.yield(waitMarker, id)
         if type(value)=="table" and value.__console_error then error(value.__console_error, 2) end
         return value

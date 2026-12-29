@@ -490,7 +490,7 @@
    "lua_contains": [
     "https://discord.com/api/webhooks/000000000000000000/rove-corpus-fake-token",
     "request(",
-    "-- !!"
+    " !! webhook"
    ],
    "kind": "realistic",
    "group": "http",

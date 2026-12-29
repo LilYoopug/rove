@@ -365,6 +365,15 @@ def callee_names(kind):
     elif via == "method":
         out.add("%s:%s" % (c.get("class"), c.get("method")))
         out.add(":%s" % c.get("method"))
+    # pcall(f, ...) / xpcall(f, h, ...): the call is f's too (the worker
+    # logs the protected call as pcall with f as its first argument).
+    if via == "builtin" and c.get("name") in ("pcall", "xpcall"):
+        args = kind.get("args") or []
+        f = args[0] if args else None
+        if isinstance(f, dict) and f.get("t") == "func" and f.get("name"):
+            n = f["name"]
+            out.add(n)
+            out.add(":%s" % n.split(".")[-1].split(":")[-1])
     return out
 
 
@@ -387,6 +396,10 @@ def collect(log):
             kinds.add(cur.get("k"))
             if cur.get("k") == "call":
                 callees |= callee_names(cur)
+            if cur.get("k") == "connect":
+                # :Connect / :Once fold into the Connect event.
+                how = (cur.get("how") or {}).get("t")
+                callees.add({"once": ":Once", "connect_parallel": ":ConnectParallel"}.get(how, ":Connect"))
             if cur.get("k") == "spawn":
                 spawns += 1
             if cur.get("k") == "repeat":

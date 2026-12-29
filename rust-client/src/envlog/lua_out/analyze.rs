@@ -245,6 +245,23 @@ pub fn analyze(log: &EnvLog, executor_names: &[String]) -> Analysis {
                         }
                     }
                 }
+                // coroutine.resume(co, …): the call shows (with what it
+                // returned); its Resume event is absorbed.
+                EventKind::Resume { .. } => {
+                    for n in neighbours.into_iter().flatten() {
+                        let Some(&j) = list.get(n) else { continue };
+                        if a.absorbed.contains(&j) || a.partner.contains_key(&j) {
+                            continue;
+                        }
+                        let ej = &events[j];
+                        if let EventKind::Call { callee, .. } = &ej.kind {
+                            if line_of(ej) == line_of(e) && canonical_name(callee) == Some("coroutine.resume") {
+                                a.absorbed.insert(i);
+                                break;
+                            }
+                        }
+                    }
+                }
                 EventKind::Load { .. } => {
                     for n in neighbours.into_iter().flatten() {
                         let Some(&j) = list.get(n) else { continue };

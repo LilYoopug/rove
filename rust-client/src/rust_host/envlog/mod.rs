@@ -36,6 +36,13 @@ thread_local! {
     /// Top-level executor function names of the last set-up run (the .lua
     /// keeps them as known names: no comment per read, never shadowed).
     static EXECUTOR_NAMES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    /// HTTP response bodies the run received, by (length, hash) -> URL
+    /// (DESIGN §7.3/§7.4: a body shows as size + sha256 wherever it appears
+    /// whole: a call's result, a loadstring argument, a print).
+    static BODIES: RefCell<HashMap<(usize, u64), String>> = RefCell::new(HashMap::new());
+    /// The URL of the request being started, for its job's reply.
+    static LAST_URL: RefCell<String> = const { RefCell::new(String::new()) };
+    static JOB_URLS: RefCell<HashMap<u64, String>> = RefCell::new(HashMap::new());
     /// The last run id that got a started or start_failed push.
     static REPORTED: RefCell<String> = const { RefCell::new(String::new()) };
     /// Sandbox HTTP replies by fake job id.
@@ -60,6 +67,12 @@ pub(crate) static PUSHES_PENDING: std::sync::atomic::AtomicBool = std::sync::ato
 
 /// High bit of a sandbox fake network job id (§6.1).
 pub(crate) const FAKE_BIT: u64 = 1 << 62;
+/// Sandbox WebSocket ids (exact as Luau numbers, far above real socket ids).
+pub(crate) const FAKE_SOCKET: u64 = 1 << 50;
+
+pub(crate) fn is_fake_socket(id: u64) -> bool {
+    id >= FAKE_SOCKET && id < FAKE_SOCKET * 2
+}
 const KEEP_FINISHED: Duration = Duration::from_secs(24 * 3600);
 const MAX_FINISHED: usize = 3;
 
@@ -125,7 +138,10 @@ pub(crate) enum Annotation {
 pub(crate) struct Finished {
     pub log: EnvLog,
     pub ended: Instant,
-    pub lua: Option<String>,
+    /// The rendered .lua, made once on first request (a finished log does
+    /// not change; chunked reads and the line map come from one render).
+    pub lua: Option<std::rc::Rc<crate::envlog::LuaOutput>>,
+    pub json: Option<std::rc::Rc<String>>,
 }
 
 /// Run state on the VM thread.
@@ -136,6 +152,10 @@ pub(crate) struct Run {
     pub secrets: SecretMatcher,
     pub started: Instant,
     pub last_event: Instant,
+    /// When the scheduler last resumed a logged thread: a thread waiting on
+    /// something that never comes (a dead coroutine, a console read, a
+    /// remote reply in the sandbox) does not keep the run from ending idle.
+    pub last_resume: Instant,
     pub max_seconds: u64,
     /// The run's own Lua roots (Rove-internal: not visible to scripts).
     pub root: Option<Function>,
@@ -268,7 +288,7 @@ fn start_checked(lua: &Lua, function: &Function, env: &Table, source: &str, opts
         return Err("busy: an env log is running".into());
     }
     let result = start_inner(lua, function, env, source, opts);
-    if let Err(error) = &result {
+    if result.is_err() {
         unsafe {
             let _ = lua.exec_raw::<()>((), |state| raw::rove_envlog_end(state));
         }
@@ -338,6 +358,7 @@ fn start_inner(lua: &Lua, function: &Function, env: &Table, source: &str, opts: 
         secrets,
         started: now,
         last_event: now,
+        last_resume: now,
         root: Some(function.clone()),
         root_thread: None,
         root_done: false,
@@ -386,6 +407,9 @@ fn sanitize_name(name: &str) -> String {
 
 /// Canonical names for aliases (§6.6): (alias, shown).
 const ALIASES: &[(&str, &str)] = &[
+    ("ypcall", "pcall"),
+    ("saveplace", "saveinstance"),
+    ("synsaveinstance", "saveinstance"),
     ("http_request", "request"),
     ("http.request", "request"),
     ("syn.request", "request"),
@@ -488,7 +512,10 @@ fn collect_names(lua: &Lua, env: &Table, run: &mut Run) -> mlua::Result<()> {
             && is_executor.as_ref().is_some_and(|check| check.call::<bool>(f.clone()).unwrap_or(false));
         // One function under several names: the canonical one is shown.
         let shown = canonical(&name).to_owned();
-        let score = |n: &str| (canonical(n) == n) as u8 * 2 + n.contains('.') as u8;
+        // A library function keeps its dotted name (string.format); an
+        // executor function also reachable as a global keeps the global
+        // (dofile, not filesystem.dofile).
+        let score = |n: &str| (canonical(n) == n) as u8 * 2 + if executor { !n.contains('.') as u8 } else { n.contains('.') as u8 };
         let better = run.names.get(&ptr).is_none_or(|old| score(&name) > score(&old.name));
         if better {
             run.names.insert(ptr, Name { name: if score(&name) >= 2 { name } else { shown }, executor });
@@ -606,6 +633,13 @@ pub(crate) fn after_resume(lua: &Lua, thread: &Thread, result: &mlua::Result<mlu
     let state = thread.to_pointer() as *mut mlua::ffi::lua_State;
     let logged = traced_raw(state);
     if logged {
+        RUN.with(|r| {
+            if let Ok(mut r) = r.try_borrow_mut() {
+                if let Some(run) = r.as_mut() {
+                    run.last_resume = Instant::now();
+                }
+            }
+        });
         let message = match result {
             Err(error) => Some(error.to_string()),
             Ok(_) => None,
@@ -654,7 +688,10 @@ fn check_limits(lua: &Lua) {
         if now.duration_since(run.started) >= Duration::from_secs(run.max_seconds) {
             return Some("time_limit");
         }
-        if run.root_done && run.flush.live_threads() == 0 && now.duration_since(run.last_event) >= Duration::from_secs(run.opts.idle_seconds.max(1)) {
+        let idle = Duration::from_secs(run.opts.idle_seconds.max(1));
+        let quiet_threads = run.flush.live_threads() == 0 || now.duration_since(run.last_resume) >= idle;
+        // idle_seconds 0: "Stop when idle" is off (the app's switch).
+        if run.opts.idle_seconds > 0 && run.root_done && quiet_threads && now.duration_since(run.last_event) >= idle {
             return Some("idle");
         }
         if run.flush.memory_estimate() > 256 << 20 {
@@ -694,6 +731,9 @@ pub(crate) fn stop(lua: &Lua, reason: &str) -> Option<String> {
     }
     ANNOTATIONS.with(|a| a.borrow_mut().clear());
     JOBS.with(|j| j.borrow_mut().clear());
+    BODIES.with(|b| b.borrow_mut().clear());
+    JOB_URLS.with(|j| j.borrow_mut().clear());
+    LAST_URL.with(|u| u.borrow_mut().clear());
     let id = run.opts.run.clone();
     let duration = run.started.elapsed().as_micros() as u64;
     run.builder.set_duration(duration);
@@ -706,7 +746,7 @@ pub(crate) fn stop(lua: &Lua, reason: &str) -> Option<String> {
         while f.len() >= MAX_FINISHED {
             f.pop_front();
         }
-        f.push_back(Finished { log, ended: Instant::now(), lua: None });
+        f.push_back(Finished { log, ended: Instant::now(), lua: None, json: None });
     });
     Some(id)
 }
@@ -731,6 +771,41 @@ pub(crate) fn take_pushes() -> Vec<Json> {
 
 /// The sandbox gate for a logged network operation: `Some(fake job id)`
 /// when the request must not be sent (§6.1). Annotates the call.
+fn body_key(bytes: &[u8]) -> (usize, u64) {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut h);
+    (bytes.len(), h.finish())
+}
+
+/// A response body to treat as protected from now on (16 bytes or more).
+fn remember_body(bytes: &[u8], url: &str) {
+    if bytes.len() < 16 {
+        return;
+    }
+    BODIES.with(|b| {
+        let mut b = b.borrow_mut();
+        if b.len() < 4096 {
+            b.insert(body_key(bytes), url.to_owned());
+        }
+    });
+}
+
+/// The URL whose response body `bytes` is, if it is one (whole).
+pub(crate) fn body_url(bytes: &[u8]) -> Option<String> {
+    if bytes.len() < 16 {
+        return None;
+    }
+    BODIES.with(|b| {
+        let b = b.borrow();
+        if b.is_empty() {
+            return None;
+        }
+        b.get(&body_key(bytes)).cloned()
+    })
+}
+
+
 pub(crate) fn network_start(lua: &Lua, request: &Json) -> Option<u64> {
     if !ACTIVE.with(Cell::get) {
         return None;
@@ -772,12 +847,14 @@ pub(crate) fn network_start(lua: &Lua, request: &Json) -> Option<u64> {
     .collect();
     let detail = flush::http_detail(operation, &url, &method, headers, cookies, body.as_deref(), rove_added, !sandboxed, sandboxed);
     annotate(state, Annotation::Api(detail));
+    LAST_URL.with(|u| *u.borrow_mut() = url.clone());
     if !sandboxed {
         NETWORK_CALLS.with(|n| n.set(n.get() + 1));
         return None;
     }
     if operation == "http" {
         let fake = RUN.with(|r| r.try_borrow().ok().and_then(|r| r.as_ref().map(|run| run.opts.fake_http.clone()))).unwrap_or_default();
+        remember_body(fake.body.as_bytes(), &url);
         use base64::Engine as _;
         let reply = json!({
             "StatusCode": fake.status,
@@ -786,7 +863,6 @@ pub(crate) fn network_start(lua: &Lua, request: &Json) -> Option<u64> {
             "Headers": fake.headers,
             "BodyBase64": base64::engine::general_purpose::STANDARD.encode(fake.body.as_bytes()),
         });
-        annotate(state, Annotation::Note(format!("sandbox: not sent, answered {} {:?}", fake.status, fake.body.chars().take(32).collect::<String>())));
         annotate(state, Annotation::HttpResult { status: Some(fake.status), resp_headers: Vec::new(), resp_len: fake.body.len() as u64, resp_sha256: sha256_hex(fake.body.as_bytes()) });
         let id = FAKE_BIT | FAKE_JOBS.with(|j| {
             let mut j = j.borrow_mut();
@@ -797,9 +873,11 @@ pub(crate) fn network_start(lua: &Lua, request: &Json) -> Option<u64> {
         return Some(id);
     }
     if operation == "connect" {
-        annotate(state, Annotation::Note("sandbox: not connected".into()));
-        let id = FAKE_BIT | (FAKE_JOBS.with(|j| j.borrow().len() as u64) + 1_000_000);
-        FAKE_JOBS.with(|j| j.borrow_mut().insert(id, json!({"error":"sandbox: WebSocket not connected"})));
+        // A fake socket (§6.1): Send is logged and dropped, OnMessage never fires.
+        annotate(state, Annotation::Note("sandbox: fake socket".into()));
+        let n = FAKE_JOBS.with(|j| j.borrow().len() as u64);
+        let id = FAKE_BIT | (n + 1_000_000);
+        FAKE_JOBS.with(|j| j.borrow_mut().insert(id, json!({"id": FAKE_SOCKET + n})));
         return Some(id);
     }
     // send / close on a socket the sandbox never made: answered at once.
@@ -810,6 +888,15 @@ pub(crate) fn network_start(lua: &Lua, request: &Json) -> Option<u64> {
 
 /// A network job a logged call started (async results come back to it).
 pub(crate) fn network_job(lua: &Lua, id: u64) {
+    let url = LAST_URL.with(|u| std::mem::take(&mut *u.borrow_mut()));
+    if !url.is_empty() && id & FAKE_BIT == 0 {
+        JOB_URLS.with(|j| {
+            let mut j = j.borrow_mut();
+            if j.len() < 4096 {
+                j.insert(id, url);
+            }
+        });
+    }
     if let Some((tid, token)) = call_site(lua) {
         JOBS.with(|j| j.borrow_mut().insert(id, (tid, token)));
     }
@@ -828,11 +915,16 @@ pub(crate) fn network_result(id: u64, result: &Json) {
     if !ACTIVE.with(Cell::get) {
         return;
     }
-    let Some((tid, token)) = JOBS.with(|j| j.borrow_mut().remove(&id)) else { return };
+    let url = JOB_URLS.with(|j| j.borrow_mut().remove(&id));
+    let job = JOBS.with(|j| j.borrow_mut().remove(&id));
     let body = result.get("BodyBase64").and_then(Json::as_str).and_then(|b| {
         use base64::Engine as _;
         base64::engine::general_purpose::STANDARD.decode(b).ok()
     }).unwrap_or_default();
+    if let Some(url) = &url {
+        remember_body(&body, url);
+    }
+    let Some((tid, token)) = job else { return };
     let resp_headers = result.get("Headers").and_then(Json::as_object).map(|h| h.keys().cloned().collect()).unwrap_or_default();
     let status = result.get("StatusCode").and_then(Json::as_u64).map(|s| s as u16);
     ANNOTATIONS.with(|a| {
@@ -948,6 +1040,11 @@ pub(crate) fn loaded(lua: &Lua, function: Option<&Function>, source: &[u8], name
     if !traced(lua) {
         return;
     }
+    // Code Rove's own helpers load on the script's thread (the bundled
+    // saveinstance, …) is not the script's: not marked, no Load event.
+    if unsafe { raw::rove_envlog_caller_marked(lua.current_state_ptr()) } == 0 {
+        return;
+    }
     let chunk = RUN.with(|r| {
         let Ok(mut r) = r.try_borrow_mut() else { return None };
         let run = r.as_mut()?;
@@ -965,14 +1062,23 @@ pub(crate) fn loaded(lua: &Lua, function: Option<&Function>, source: &[u8], name
         }
     }
     let origin = origin_hint.unwrap_or_else(|| {
-        if source.len() <= 512 && std::str::from_utf8(source).is_ok() {
+        if let Some(url) = body_url(source) {
+            let url = RUN.with(|r| {
+                let r = r.try_borrow().ok()?;
+                let run = r.as_ref()?;
+                Some(String::from_utf8_lossy(&crate::envlog::redact::redact_str(&run.secrets, url.as_bytes()).0).into_owned())
+            });
+            CodeOrigin::Http { url: url.unwrap_or_default() }
+        } else if source.len() <= 512 && std::str::from_utf8(source).is_ok() {
             CodeOrigin::Literal { text: None }
-        } else if crate::envlog::classify::looks_obfuscated(source) {
-            CodeOrigin::Built
         } else {
             CodeOrigin::Built
         }
     });
+    // Code built at run time that looks packed (§7.4 `built`).
+    if matches!(origin, CodeOrigin::Built) && crate::envlog::classify::looks_obfuscated(source) {
+        annotate_lua(lua, Annotation::Flag(Flag::Obfuscated));
+    }
     let sha = sha256_hex(source);
     RUN.with(|r| {
         if let Ok(mut r) = r.try_borrow_mut() {
@@ -1004,6 +1110,51 @@ fn find_log<R>(id: &str, f: impl FnOnce(&EnvLog, Option<&EnvLogBuilder>) -> R) -
         let mut fin = fin.borrow_mut();
         fin.retain(|x| x.ended.elapsed() < KEEP_FINISHED);
         fin.iter().find(|x| x.log.run == id).map(|x| f(&x.log, None))
+    })
+}
+
+fn lua_options() -> crate::envlog::LuaOptions {
+    crate::envlog::LuaOptions { executor_names: EXECUTOR_NAMES.with(|e| e.borrow().clone()), ..Default::default() }
+}
+
+/// The run's .lua: rendered from the live snapshot while it runs (a
+/// preview), once and kept for a finished run.
+fn lua_output(id: &str) -> Option<std::rc::Rc<crate::envlog::LuaOutput>> {
+    let live = RUN.with(|r| {
+        let r = r.try_borrow().ok()?;
+        let run = r.as_ref().filter(|run| run.opts.run == id)?;
+        Some(std::rc::Rc::new(crate::envlog::render(run.builder.snapshot(), &lua_options())))
+    });
+    if live.is_some() {
+        return live;
+    }
+    FINISHED.with(|fin| {
+        let mut fin = fin.borrow_mut();
+        let x = fin.iter_mut().find(|x| x.log.run == id)?;
+        if x.lua.is_none() {
+            x.lua = Some(std::rc::Rc::new(crate::envlog::render(&x.log, &lua_options())));
+        }
+        x.lua.clone()
+    })
+}
+
+/// The run's JSON export: kept for a finished run while it is being read.
+fn json_output(id: &str) -> Option<std::rc::Rc<String>> {
+    let live = RUN.with(|r| {
+        let r = r.try_borrow().ok()?;
+        let run = r.as_ref().filter(|run| run.opts.run == id)?;
+        Some(std::rc::Rc::new(crate::envlog::json_out::render(run.builder.snapshot())))
+    });
+    if live.is_some() {
+        return live;
+    }
+    FINISHED.with(|fin| {
+        let mut fin = fin.borrow_mut();
+        let x = fin.iter_mut().find(|x| x.log.run == id)?;
+        if x.json.is_none() {
+            x.json = Some(std::rc::Rc::new(crate::envlog::json_out::render(&x.log)));
+        }
+        x.json.clone()
     })
 }
 
@@ -1063,29 +1214,36 @@ pub(crate) fn live_request(lua: &Lua, verb: &str, args: &Json) -> Result<Json, S
             })
             .ok_or_else(missing)
         }
-        "lua" | "text" | "json" => {
+        "lua" => {
             let offset = args.get("offset").and_then(Json::as_u64).unwrap_or(0) as usize;
-            find_log(run, |log, _| match verb {
-                "lua" => {
-                    let opts = crate::envlog::LuaOptions { executor_names: EXECUTOR_NAMES.with(|e| e.borrow().clone()), ..Default::default() };
-                    let out = crate::envlog::render(log, &opts);
-                    let mut reply = chunked(&out.text, offset);
-                    reply["cut_at_seq"] = json!(out.cut_at_seq);
-                    if offset == 0 {
-                        reply["line_map"] = json!(out.line_map);
-                    }
-                    reply
+            let out = lua_output(run).ok_or_else(missing)?;
+            let mut reply = chunked(&out.text, offset);
+            reply["cut_at_seq"] = json!(out.cut_at_seq);
+            if offset == 0 {
+                reply["line_map"] = json!(out.line_map);
+            }
+            Ok(reply)
+        }
+        "text" | "json" => {
+            let offset = args.get("offset").and_then(Json::as_u64).unwrap_or(0) as usize;
+            if verb == "json" {
+                let text = json_output(run).ok_or_else(missing)?;
+                let start = offset.min(text.len());
+                let end = (start + CHUNK).min(text.len());
+                let compressed = zstd::encode_all(&text.as_bytes()[start..end], 3).unwrap_or_default();
+                use base64::Engine as _;
+                let complete = end == text.len();
+                if complete {
+                    // Read to the end: the copy goes (it is made again if asked).
+                    FINISHED.with(|f| {
+                        if let Some(x) = f.borrow_mut().iter_mut().find(|x| x.log.run == run) {
+                            x.json = None;
+                        }
+                    });
                 }
-                "text" => chunked(&crate::envlog::text_out::render(log), offset),
-                _ => {
-                    let text = crate::envlog::json_out::render(log);
-                    let start = offset.min(text.len());
-                    let end = (start + CHUNK).min(text.len());
-                    let compressed = zstd::encode_all(&text.as_bytes()[start..end], 3).unwrap_or_default();
-                    use base64::Engine as _;
-                    json!({"enc":"zstd+b64","data":base64::engine::general_purpose::STANDARD.encode(compressed),"bytes":end - start,"offset":start,"complete":end == text.len(),"total_bytes":text.len()})
-                }
-            })
+                return Ok(json!({"enc":"zstd+b64","data":base64::engine::general_purpose::STANDARD.encode(compressed),"bytes":end - start,"offset":start,"complete":complete,"total_bytes":text.len()}));
+            }
+            find_log(run, |log, _| chunked(&crate::envlog::text_out::render(log), offset))
             .ok_or_else(missing)
         }
         "stop" => {
