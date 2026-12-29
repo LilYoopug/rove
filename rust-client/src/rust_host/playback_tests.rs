@@ -1843,6 +1843,9 @@ fn plain_clip_loop_boundaries_and_large_clock_steps() -> mlua::Result<()> {
             return events
         end
         f, r = watch(forward), watch(reverse)
+        -- Still loading: kept as given (real 0.751). Once loaded, 1 on a
+        -- looped clip of Length 1 would read 0.
+        reverse.TimePosition = 1
     "#).exec()?;
     complete_animation_requests(&lua, &json!([{"reference":"rbxassetid://12345","clip":{
         "version":1,"kind":"KeyframeSequence","length":1.0,"looped":true,"priority":null,
@@ -1850,7 +1853,6 @@ fn plain_clip_loop_boundaries_and_large_clock_steps() -> mlua::Result<()> {
             {"time":0.0,"name":"Keyframe","markers":[{"name":"hit","value":"a"}]},
             {"time":1.0,"name":"Keyframe","markers":[{"name":"hit","value":"b"}]}
         ]}}]))?;
-    lua.load("reverse.TimePosition = 1").exec()?;
     step(&lua, &ctx, 2.)?;
     super::super::scheduler::step(&lua, &scheduler, Instant::now(), Duration::from_millis(50));
     lua.load(r#"
@@ -1864,14 +1866,14 @@ fn plain_clip_loop_boundaries_and_large_clock_steps() -> mlua::Result<()> {
         forward:Destroy()
         reverse:Destroy()
         fast = newTrack(1000)
+        -- A loaded clip played backwards starts at its end.
         back = newTrack(-1000)
-        back.TimePosition = 1
+        assert(back.TimePosition == 1)
         observed = newTrack(1000)
         positions = 0
         observed:GetPropertyChangedSignal("TimePosition"):Connect(function() positions += 1 end)
         observed.Stopped:Connect(function() positions = -100 end)
         counted = newTrack(-300)
-        counted.TimePosition = 1
         count = 0
         counted.DidLoop:Connect(function() count += 1 end)
         extreme = newTrack(100000)
