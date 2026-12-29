@@ -1124,6 +1124,9 @@ fn e2e_e1_post_mortem_locals_of_a_vm_raised_error_are_the_frames_own() {
     let frame = json!({"stop":stop["stop"],"thread":stop["thread"],"level":0});
     let w = rig.ok("eval", json!({"frame":frame,"expr":"total * 10 + a","context":"watch"}));
     assert_eq!(w["result"]["value"], "67", "{w}");
+    // The main thread is over: the run says idle (handlers could still stop), not running.
+    assert!(rig.until(5, |e| e["type"] == "state" && e["state"] == "idle").is_some(), "{:?}", rig.events);
+    assert_eq!(rig.ok("runs", json!({}))["runs"][0]["state"], "idle");
     rig.ok("detach", json!({}));
 }
 

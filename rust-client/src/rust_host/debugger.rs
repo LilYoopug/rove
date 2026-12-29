@@ -2837,6 +2837,11 @@ pub fn tick(lua: &Lua) -> Vec<Json> {
     let _ = with_state(lua, |d| {
         let Some(run) = d.run.as_mut() else { return };
         let mut events = Vec::new();
+        // A main thread that died of an error keeps its row for its post-mortem
+        // stop, but the main thread is done: the run is idle, not running.
+        if !run.root_done && run.threads.get(&run.root_thread).is_some_and(|t| t.dead_stop.is_some()) {
+            run.root_done = true;
+        }
         let dead: Vec<usize> = run
             .threads
             .iter()
