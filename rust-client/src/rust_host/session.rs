@@ -347,6 +347,7 @@ struct Vm {
     last_prune: Instant,
     nodes_pruned: u64,
     last_destroyed_sweep: Instant,
+    last_removal_sample: Instant,
     destroyed_forgotten: u64,
     /// Instances of trees the server removed, let go of once unreachable.
     removals_retired: u64,
@@ -507,6 +508,7 @@ impl Vm {
             actor_io: super::actor_io::ActorIoRouter::default(),
             last_prune: Instant::now(),
             last_destroyed_sweep: Instant::now(),
+            last_removal_sample: Instant::now(),
             destroyed_forgotten: 0,
             removals_retired: 0,
             last_diagnostics: None,
@@ -1020,6 +1022,17 @@ impl Vm {
         if export_mutations {
             response["destroyed_forgotten"] = json!(self.destroyed_forgotten);
             response["removals_retired"] = json!(self.removals_retired);
+            let counts = self.world.borrow().removal_counts;
+            response["removals"] = json!({
+                "received": counts.received,
+                "not_live": counts.not_live,
+                "retired_roots": counts.retired_roots,
+                "detached_roots": self.world.borrow().received_detached.len(),
+                "held_roots": counts.held_roots,
+                "held_nodes": counts.held_nodes,
+                "split_roots": counts.split_roots,
+                "whole_root_held": counts.whole_root_held, "whole_humanoid": counts.whole_humanoid,
+            });
         }
         response["wrappers_compacted"] = json!(self.wrappers_compacted);
         if op == "gui_action" {
@@ -1147,6 +1160,23 @@ impl Vm {
         self.last_destroyed_sweep = now;
         // Trees the server removed are let go of first, once nothing reaches them.
         self.removals_retired += super::world::retire_unreachable_removals(&self.lua, &self.world) as u64;
+        if now.duration_since(self.last_removal_sample) >= Duration::from_secs(30)
+            && std::env::var_os("ROVE_MEMORY_DIAGNOSTICS").is_some()
+        {
+            self.last_removal_sample = now;
+            let world = self.world.borrow();
+            let counts = world.removal_counts;
+            eprintln!("MEMORY_SAMPLE_REMOVALS {}", json!({
+                "node_count": world.nodes.len(),
+                "destroyed_pending": world.nodes.destroyed_ids().len(),
+                "detached_roots": world.received_detached.len(),
+                "received": counts.received, "not_live": counts.not_live,
+                "retired_roots": counts.retired_roots, "split_roots": counts.split_roots,
+                "held_roots": counts.held_roots, "held_nodes": counts.held_nodes,
+                "whole_root_held": counts.whole_root_held, "whole_humanoid": counts.whole_humanoid,
+                "removals_retired": self.removals_retired, "destroyed_forgotten": self.destroyed_forgotten,
+            }));
+        }
         let destroyed = self.world.borrow().nodes.destroyed_ids();
         if destroyed.is_empty() {
             return;

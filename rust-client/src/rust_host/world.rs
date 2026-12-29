@@ -593,6 +593,10 @@ pub struct World {
     /// `remove` action and `retire_unreachable_removals`). Actor forks share
     /// root's: their instances are root's.
     pub(crate) received_detached: Arc<std::collections::HashSet<String>>,
+    /// What replicated removals did to the trees above, for the memory
+    /// diagnostics (whether every removal reaches `received_detached`, and
+    /// how much of it a live handle holds back).
+    pub(crate) removal_counts: RemovalCounts,
     /// Instances of such trees destroyed because the server named them again
     /// (`retire_reused_removal`), whose bindings go once their batch commits.
     pub(crate) reused_removals: Vec<String>,
@@ -1091,6 +1095,7 @@ impl World {
             received_removal_parents: Vec::new(),
             destroying: Vec::new(),
             received_detached: self.received_detached.clone(),
+            removal_counts: RemovalCounts::default(),
             reused_removals: Vec::new(),
             variant_order: Default::default(),
             actor_sync_stamp: None,
@@ -1636,6 +1641,7 @@ impl World {
             received_removal_parents: Vec::new(),
             destroying: Vec::new(),
             received_detached: Default::default(),
+            removal_counts: RemovalCounts::default(),
             reused_removals: Vec::new(),
             variant_order: Default::default(),
             actor_sync_stamp: None,
@@ -2081,6 +2087,7 @@ impl World {
             }));
         let before_catalog = self.script_catalog.clone();
         let detached_before = self.received_detached.clone();
+        let removal_counts_before = self.removal_counts;
         let reused_before = self.reused_removals.len();
         if let Some(root) = delta.as_object() {
             for key in root.keys() {
@@ -2102,6 +2109,7 @@ impl World {
             self.sequence = before_sequence;
             self.script_catalog = before_catalog;
             self.received_detached = detached_before;
+            self.removal_counts = removal_counts_before;
             self.reused_removals.truncate(reused_before);
             self.node_order.truncate(before_order_len);
             self.order_epoch = self.order_epoch.wrapping_add(1);
@@ -3089,8 +3097,10 @@ impl World {
                         }
                         for root in listed {
                             if !self.nodes.is_live(&root) {
+                                self.removal_counts.not_live += 1;
                                 continue;
                             }
+                            self.removal_counts.received += 1;
                             remember_node(&self.nodes, before_nodes, &root);
                             if let Some(parent) = self.nodes.parent(&root).flatten() {
                                 self.received_removal_parents.push((action_sequence, root.clone(), parent, true));
@@ -8405,18 +8415,34 @@ fn cleanup_destroyed_bindings(lua: &Lua, ctx: &WorldRef, id: &str, replaced: boo
     cleanup_bindings(lua, ctx, id, replaced, false);
 }
 
-/// Let go of the trees replicated removals took out of the DataModel that no
+/// Let go of what replicated removals took out of the DataModel that no
 /// script can reach any more, as a real client frees an instance once
-/// nothing references it: the root is still parentless and no Luau handle to
-/// it or anything under it is alive, here or in an Actor's VM. Each instance
-/// in such a tree is destroyed without events (nothing can observe it), with
-/// everything connected to it, so the next sweep forgets it like any
-/// destroyed instance. A thread left waiting on one of its signals goes with
-/// it (real 0.751 client: a waiter connected to a live instance is kept, and
-/// one that only the instance's own connections reach is collected with it).
+/// nothing references it. A removed tree with no live Luau handle to it or
+/// anything under it, here or in an Actor's VM, goes whole. Each instance in
+/// it is destroyed without events (nothing can observe it), with everything
+/// connected to it, so the next sweep forgets it like any destroyed
+/// instance. A thread left waiting on one of its signals goes with it (real
+/// 0.751 client: a waiter connected to a live instance is kept, and one that
+/// only the instance's own connections reach is collected with it).
+///
+/// A handle keeps only the instance and what is under it (real 0.751 client,
+/// probes t3held2-4, 29 Dec 2026): once nothing holds a removed tree's
+/// ancestors, they are freed, and a held descendant reads a nil Parent, with
+/// no AncestryChanged, Parent or Destroying signal, its own children intact.
+/// Siblings go with the ancestors, and an ObjectValue or Weld that pointed at
+/// a freed instance reads nil. So a held instance under the removed root
+/// becomes the root of its own removed tree, silently, and the rest goes.
+/// A tree with a Humanoid stays whole while any of it is held: a held part of
+/// a removed character kept the whole character on the real client (probe
+/// t3held).
 /// Returns how many instances it destroyed.
 pub(crate) fn retire_unreachable_removals(lua: &Lua, ctx: &WorldRef) -> usize {
     if ctx.borrow().received_detached.is_empty() {
+        let mut world = ctx.borrow_mut();
+        world.removal_counts.held_roots = 0;
+        world.removal_counts.held_nodes = 0;
+        world.removal_counts.whole_root_held = [0; 2];
+        world.removal_counts.whole_humanoid = [0; 2];
         return 0;
     }
     let Ok(cache) = instance_cache_table(lua, ctx) else { return 0 };
@@ -8428,9 +8454,16 @@ pub(crate) fn retire_unreachable_removals(lua: &Lua, ctx: &WorldRef) -> usize {
         Ok(())
     });
     let pinned: std::collections::HashSet<String> = super::gui::stale_page_ids(lua).into_iter().collect();
-    let roots: Vec<String> = ctx.borrow().received_detached.iter().cloned().collect();
+    let held = |id: &str| {
+        pinned.contains(id)
+            || caches.iter().any(|cache| !cache.raw_get::<Value>(id).is_ok_and(|handle| handle.is_nil()))
+    };
+    let mut roots: Vec<String> = ctx.borrow().received_detached.iter().cloned().collect();
     let mut retired = 0;
-    for root in roots {
+    let (mut held_roots, mut held_nodes, mut retired_roots, mut split_roots) = (0u64, 0u64, 0u64, 0u64);
+    // Of the trees kept whole: [root held, with a Humanoid] x [trees, instances].
+    let mut whole = [[0u64; 2]; 2];
+    while let Some(root) = roots.pop() {
         let tree = {
             let world = ctx.borrow();
             // Destroyed by a script since (the destroyed sweep has it), or put
@@ -8454,36 +8487,132 @@ pub(crate) fn retire_unreachable_removals(lua: &Lua, ctx: &WorldRef) -> usize {
             }
             continue;
         };
-        let reachable = tree.iter().any(|id| {
-            pinned.contains(id)
-                || caches.iter().any(|cache| !cache.raw_get::<Value>(id.as_str()).is_ok_and(|handle| handle.is_nil()))
-        });
-        if reachable {
+        let holds: Vec<&String> = tree.iter().filter(|id| held(id)).collect();
+        if !holds.is_empty() {
+            let (keep_whole, tops) = {
+                let world = ctx.borrow();
+                let root_held = holds.first().is_some_and(|id| **id == root);
+                let keep_whole = root_held
+                    || tree.iter().any(|id| world.nodes.class_name(id) == Some("Humanoid"));
+                if keep_whole {
+                    let kind = usize::from(!root_held);
+                    whole[kind][0] += 1;
+                    whole[kind][1] += tree.len() as u64;
+                }
+                // The held instances no other held instance is above: each
+                // keeps itself and what is under it.
+                let held_set: std::collections::HashSet<&str> = holds.iter().map(|id| id.as_str()).collect();
+                let tops: Vec<String> = if keep_whole {
+                    Vec::new()
+                } else {
+                    holds
+                        .iter()
+                        .filter(|id| {
+                            let mut cursor = world.nodes.live_parent_str(id.as_str());
+                            while let Some(parent) = cursor {
+                                if held_set.contains(parent.as_ref()) {
+                                    return false;
+                                }
+                                if parent.as_ref() == root.as_str() {
+                                    break;
+                                }
+                                cursor = world.nodes.live_parent_str(&parent);
+                            }
+                            true
+                        })
+                        .map(|id| (*id).clone())
+                        .collect()
+                };
+                (keep_whole, tops)
+            };
+            if keep_whole {
+                held_roots += 1;
+                held_nodes += tree.len() as u64;
+                continue;
+            }
+            // Each held instance is cut loose from the freed ancestors, as
+            // the real client does: silently, its subtree whole.
+            let mut kept: std::collections::HashSet<String> = std::collections::HashSet::new();
+            {
+                let mut world = ctx.borrow_mut();
+                for top in &tops {
+                    kept.insert(top.clone());
+                    kept.extend(indexed_subtree(&world, top, 400_000).unwrap_or_default());
+                    if !world.nodes.detach_stub_in_place(top) {
+                        if let Some(node) = world.nodes.get_mut(top) {
+                            node.parent = None;
+                            node.local_overrides.insert("Parent".into(), Json::Null);
+                        }
+                    }
+                    Arc::make_mut(&mut world.received_detached).insert(top.clone());
+                }
+            }
+            split_roots += tops.len() as u64;
+            // Swept again next time, once their handles may be gone.
+            held_roots += tops.len() as u64;
+            held_nodes += kept.len() as u64;
+            let gone: Vec<String> = tree.into_iter().filter(|id| !kept.contains(id)).collect();
+            Arc::make_mut(&mut ctx.borrow_mut().received_detached).remove(&root);
+            retired += retire_tree(lua, ctx, &gone);
+            retired_roots += 1;
             continue;
         }
         Arc::make_mut(&mut ctx.borrow_mut().received_detached).remove(&root);
-        for id in &tree {
-            cleanup_destroyed_bindings(lua, ctx, id, false);
-            let mut world = ctx.borrow_mut();
-            if !world.nodes.destroy_stub_in_place(id) {
-                if let Some(node) = world.nodes.get_mut(id) {
-                    node.destroyed = true;
-                    node.parent = None;
-                    node.local_overrides.insert("Parent".into(), Json::Null);
-                }
-            }
-            world.nodes.compact_destroyed(id);
-            world.release_instance_storage(id);
-        }
-        // What a received removal's commit releases for a destroyed instance.
-        let gone: std::collections::HashSet<String> = tree.iter().cloned().collect();
-        let mut world = ctx.borrow_mut();
-        world.scale_state.remove_destroyed(&gone);
-        world.curve_state.remove_destroyed(&gone);
-        drop(world);
-        retired += tree.len();
+        retired += retire_tree(lua, ctx, &tree);
+        retired_roots += 1;
     }
+    let mut world = ctx.borrow_mut();
+    world.removal_counts.held_roots = held_roots;
+    world.removal_counts.held_nodes = held_nodes;
+    world.removal_counts.retired_roots += retired_roots;
+    world.removal_counts.split_roots += split_roots;
+    world.removal_counts.whole_root_held = whole[0];
+    world.removal_counts.whole_humanoid = whole[1];
+    drop(world);
     retired
+}
+
+/// Destroy, without events, instances of removed trees nothing reaches.
+fn retire_tree(lua: &Lua, ctx: &WorldRef, tree: &[String]) -> usize {
+    for id in tree {
+        cleanup_destroyed_bindings(lua, ctx, id, false);
+        let mut world = ctx.borrow_mut();
+        if !world.nodes.destroy_stub_in_place(id) {
+            if let Some(node) = world.nodes.get_mut(id) {
+                node.destroyed = true;
+                node.parent = None;
+                node.local_overrides.insert("Parent".into(), Json::Null);
+            }
+        }
+        world.nodes.compact_destroyed(id);
+        world.release_instance_storage(id);
+    }
+    // What a received removal's commit releases for a destroyed instance.
+    let gone: std::collections::HashSet<String> = tree.iter().cloned().collect();
+    let mut world = ctx.borrow_mut();
+    world.scale_state.remove_destroyed(&gone);
+    world.curve_state.remove_destroyed(&gone);
+    tree.len()
+}
+
+/// Counters for replicated removals (`World::removal_counts`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RemovalCounts {
+    /// Removal roots that took a live instance out of the DataModel.
+    pub(crate) received: u64,
+    /// Removal roots for an instance this VM no longer had.
+    pub(crate) not_live: u64,
+    /// Removed trees let go of because nothing reached them any more.
+    pub(crate) retired_roots: u64,
+    /// At the last sweep: removed trees a live handle still holds, and their instances.
+    pub(crate) held_roots: u64,
+    pub(crate) held_nodes: u64,
+    /// Held instances cut loose from a removed tree whose rest was let go of.
+    pub(crate) split_roots: u64,
+    /// At the last sweep, of the trees kept whole: [trees, instances] whose
+    /// root is held, and with a Humanoid.
+    pub(crate) whole_root_held: [u64; 2],
+    pub(crate) whole_humanoid: [u64; 2],
 }
 
 fn cleanup_bindings(lua: &Lua, ctx: &WorldRef, id: &str, replaced: bool, removed: bool) {
