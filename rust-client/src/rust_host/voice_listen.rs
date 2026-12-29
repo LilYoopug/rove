@@ -684,10 +684,22 @@ mod imp {
     }
 
     fn finish(lua: &Lua, ctx: &WorldRef, st: &mut State, ended: Option<(Vec<Step>, TxEnd)>) {
-        let Some((steps, end)) = ended else { return };
+        finish_warned(lua, ctx, st, ended, |_| {});
+    }
+
+    /// `finish` for an end Roblox caused: the mute runs first, then the warning goes out,
+    /// then the end and the status, so whoever reads the events (rove-web, the app) has
+    /// Roblox's words before the end and the status flags that mean the same thing (they
+    /// are folded into it, not shown as a second warning).
+    fn finish_warned(lua: &Lua, ctx: &WorldRef, st: &mut State, ended: Option<(Vec<Step>, TxEnd)>, warning: impl FnOnce(&mut State)) {
+        let Some((steps, end)) = ended else {
+            warning(st);
+            return;
+        };
         voice_ops::talk_end();
         run_steps(lua, ctx, st, &steps);
         st.last_talk_end = Some(Instant::now());
+        warning(st);
         tx_end_event(st, &end);
         status_event(st);
     }
@@ -786,8 +798,7 @@ mod imp {
                     st.settings = Some(new.clone());
                     if new.banned {
                         let ended = st.talk.end(now_ms(), EndReason::Banned);
-                        finish(lua, ctx, st, ended);
-                        ban_warning(st);
+                        finish_warned(lua, ctx, st, ended, ban_warning);
                     } else {
                         st.ban_warned = false;
                         if !new.enabled && was.is_some_and(|w| w.enabled) {
@@ -810,7 +821,7 @@ mod imp {
     /// real client leaves too), warn. No Rove-side lock.
     fn moderated(lua: &Lua, ctx: &WorldRef, st: &mut State, message: &str, roblox: Json) {
         let ended = st.talk.end(now_ms(), EndReason::Moderated);
-        finish(lua, ctx, st, ended);
+        finish_warned(lua, ctx, st, ended, |st| warn(st, "moderated", message, json!({"roblox": roblox})));
         if !st.acs_sent {
             st.acs_sent = true;
             send(lua, ctx, st, sig::acs_cleanup());
@@ -819,7 +830,6 @@ mod imp {
             e.send(Command::Leave);
         }
         st.voice_state = "left";
-        warn(st, "moderated", message, json!({"roblox": roblox}));
         status_event(st);
     }
 
@@ -1134,8 +1144,8 @@ mod imp {
                     let echo = st.own_mute_at.is_some_and(|t| t.elapsed() < Duration::from_secs(1));
                     if muted && !echo && (st.talk.talking() || !st.talk.server_muted()) {
                         let ended = st.talk.server_mute(now_ms());
-                        finish(lua, ctx, st, ended);
-                        warn(st, "server_muted", "The game server muted you in voice chat", json!({"roblox": {"event": "VoiceChatplayerMuteStatusChangedEvent", "userId": user_id, "muted": true}}));
+                        let roblox = json!({"roblox": {"event": "VoiceChatplayerMuteStatusChangedEvent", "userId": user_id, "muted": true}});
+                        finish_warned(lua, ctx, st, ended, |st| warn(st, "server_muted", "The game server muted you in voice chat", roblox));
                     } else if !muted {
                         st.talk.server_unmute();
                     }
@@ -1190,7 +1200,7 @@ mod imp {
         let (_, warning) = start_talk(lua, ctx, st, source, talk_id, Some((clip_id, duration_ms)), None).map_err(|r| r.wire())?;
         voice_ops::set_playing(Some(clip_id));
         if let Some(e) = st.engine.as_ref() {
-            e.send(Command::PushPcm { pcm: pcm.to_vec(), keep: None });
+            e.send(Command::PushClip(pcm));
         }
         status_event(st);
         let mut r = json!({"talk_id": talk_id, "duration_ms": duration_ms});
@@ -1538,6 +1548,16 @@ mod imp {
             st.outbox.iter().filter(|e| e["type"] == ty).cloned().collect()
         }
 
+        /// Roblox's words go out before the end and the status they explain.
+        fn warned_before_end(st: &State) {
+            let at = |ty: &str| st.outbox.iter().position(|e| e["type"] == ty);
+            let (w, end) = (at("warning").expect("a warning"), at("tx_end").expect("an end"));
+            assert!(w < end, "warning at {w}, tx_end at {end}");
+            if let Some(state) = at("state") {
+                assert!(w < state, "warning at {w}, state at {state}");
+            }
+        }
+
         fn setup() -> (Lua, WorldRef) {
             super::super::super::editable_tests::setup().unwrap()
         }
@@ -1698,11 +1718,13 @@ mod imp {
             let mut st = connected();
             req(&lua, &ctx, &mut st, "ptt_start", json!({"talk_id":"t_b"})).unwrap();
             sent(&mut st);
+            st.outbox.clear();
             let slot: Pending<Option<Json>> = Arc::new(Mutex::new(Some(Some(json!({"isVoiceEnabled": false, "isBanned": true, "bannedUntil": {"Seconds": 1}, "banReason": 7})))));
             st.settings_pending = Some(slot);
             settings_tick(&lua, &ctx, &mut st);
             assert!(!st.talk.talking());
             assert_eq!(events(&mut st, "tx_end")[0]["reason"], "banned");
+            warned_before_end(&st);
             let w = events(&mut st, "warning");
             assert_eq!(w.len(), 1);
             assert_eq!((w[0]["kind"].clone(), w[0]["reason"].clone()), (json!("voice_banned"), json!(7)));
@@ -1738,6 +1760,7 @@ mod imp {
             let mut st = connected();
             req(&lua, &ctx, &mut st, "ptt_start", json!({"talk_id":"t_m"})).unwrap();
             sent(&mut st);
+            st.outbox.clear();
             for _ in 0..2 {
                 st.settings = Some(Settings { at: Instant::now(), enabled: true, banned: false, until: Json::Null, reason: Json::Null });
                 st.settings_pending = Some(Arc::new(Mutex::new(Some(Some(json!({"isVoiceEnabled": false, "isBanned": false}))))));
@@ -1747,6 +1770,7 @@ mod imp {
             assert_eq!(names.iter().filter(|n| *n == "ACSCleanup").count(), 1, "{names:?}");
             assert_eq!(st.voice_state, "left");
             assert_eq!(events(&mut st, "tx_end")[0]["reason"], "moderated");
+            warned_before_end(&st);
             let w = events(&mut st, "warning");
             assert_eq!((w[0]["kind"].clone(), w[0]["message"].clone()), (json!("moderated"), json!("Roblox removed this account from voice chat")));
             assert_eq!(w[0]["roblox"]["isVoiceEnabled"], false);
@@ -1767,9 +1791,11 @@ mod imp {
             // Another player's mute changes nothing for us.
             receive_inner(&lua, &ctx, &mut st, "VoiceChatplayerMuteStatusChangedEvent", &[json!(77), json!(true), json!("sid")]);
             assert!(st.talk.talking());
+            st.outbox.clear();
             receive_inner(&lua, &ctx, &mut st, "VoiceChatplayerMuteStatusChangedEvent", &[json!(19), json!(true), json!("sid")]);
             assert!(!st.talk.talking());
             assert_eq!(events(&mut st, "tx_end")[0]["reason"], "server_muted");
+            warned_before_end(&st);
             let w = events(&mut st, "warning");
             assert_eq!((w[0]["kind"].clone(), w[0]["roblox"]["muted"].clone()), (json!("server_muted"), json!(true)));
             assert!(req(&lua, &ctx, &mut st, "ptt_start", json!({})).unwrap_err().starts_with("voice_server_muted"));

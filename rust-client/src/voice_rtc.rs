@@ -29,6 +29,11 @@ pub enum Command {
     /// 48 kHz mono samples for the microphone queue (already clamped by the caller).
     /// `keep`: after queueing, drop the oldest so at most this many stay (push-to-talk).
     PushPcm { pcm: Vec<i16>, keep: Option<usize> },
+    /// A whole clip (up to 10 minutes), shared with the clip store: the engine feeds it to
+    /// the microphone queue a few seconds at a time as the queue drains (the shim's queue
+    /// holds at most 30.5 s, so pushing a longer clip at once would cut it off there).
+    /// `ClearPcm`, capture off and `Leave` drop what is left of it.
+    PushClip(std::sync::Arc<Vec<i16>>),
     /// Drop everything queued, now.
     ClearPcm,
     /// The microphone switch (see the shim: on = 10 ms frames reach the encoder).

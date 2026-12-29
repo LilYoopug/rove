@@ -648,7 +648,7 @@ async fn run(crx: Receiver<Command>, etx: Sender<Event>, out_dir: Option<PathBuf
                     }
                 }
                 // This engine cannot send (`voice_rtc::SEND_CAPABLE` is false).
-                Command::PushPcm { .. } | Command::ClearPcm | Command::SetCapture(_) | Command::SetSendEnabled(_) => {}
+                Command::PushPcm { .. } | Command::PushClip(_) | Command::ClearPcm | Command::SetCapture(_) | Command::SetSendEnabled(_) => {}
                 Command::Leave => {
                     for pc in [publisher.take(), subscriber.take()].into_iter().flatten() {
                         let _ = pc.close().await;

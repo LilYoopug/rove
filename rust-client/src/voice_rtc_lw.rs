@@ -270,6 +270,45 @@ pub fn other_interfaces() -> Vec<String> {
     vec![]
 }
 
+/// Top the microphone queue up from the clip being fed: once fewer than `FEED_LOW` samples
+/// wait, the next `FEED_CHUNK` go in (each clamped: the last line of defence, as for
+/// `PushPcm`). Nothing is fed while capture is off (the clip is dropped then).
+const FEED_LOW: u64 = 3 * 48_000;
+const FEED_CHUNK: usize = 6 * 48_000;
+
+/// The microphone queue as `feed_clip` sees it (the engine's; a fake one in the tests).
+trait MicQueue {
+    fn queued(&self) -> u64;
+    fn push(&self, pcm: &[i16]) -> usize;
+}
+
+impl MicQueue for lw::Engine {
+    fn queued(&self) -> u64 {
+        self.capture_stats().0
+    }
+    fn push(&self, pcm: &[i16]) -> usize {
+        self.push_pcm(pcm)
+    }
+}
+
+fn feed_clip(eng: &impl MicQueue, feeding: &mut Option<(Arc<Vec<i16>>, usize)>, capture_on: bool) {
+    let Some((pcm, at)) = feeding.as_mut() else { return };
+    if !capture_on {
+        *feeding = None;
+        return;
+    }
+    if eng.queued() >= FEED_LOW {
+        return;
+    }
+    let end = (*at + FEED_CHUNK).min(pcm.len());
+    let mut chunk = pcm[*at..end].to_vec();
+    voice_dsp::clamp(&mut chunk);
+    *at += eng.push(&chunk);
+    if *at >= pcm.len() {
+        *feeding = None;
+    }
+}
+
 fn run(crx: Receiver<Command>, etx: Sender<Event>, debug: Option<(PathBuf, u32)>) {
     let log = |etx: &Sender<Event>, s: String| {
         let _ = etx.send(Event::Log(s));
@@ -303,6 +342,9 @@ fn run(crx: Receiver<Command>, etx: Sender<Event>, debug: Option<(PathBuf, u32)>
     let mut last_peers: Vec<(i64, bool, i32)> = Vec::new();
     let mut capture_on = false;
     let mut dropped: u64 = 0;
+    // The clip being fed (PushClip) and how far: the shim's queue holds at most 30.5 s, so
+    // a longer clip goes in a few seconds at a time as the queue drains.
+    let mut feeding: Option<(Arc<Vec<i16>>, usize)> = None;
     let path_of = |pc: i32, publisher: Option<i32>| if Some(pc) == publisher { ControlPath::Publish } else { ControlPath::Subscribe };
 
     // Handle one libwebrtc event (returns true if the subscriber finished gathering).
@@ -355,6 +397,7 @@ fn run(crx: Receiver<Command>, etx: Sender<Event>, debug: Option<(PathBuf, u32)>
         while let Ok(ev) = lrx.try_recv() {
             on_lw(ev, publisher, culling_dc, &etx);
         }
+        feed_clip(&*eng, &mut feeding, capture_on);
         if last_level.elapsed() >= Duration::from_millis(100) {
             last_level = Instant::now();
             // Speaker levels: only when someone starts or stops speaking or moves 3 dB.
@@ -366,6 +409,8 @@ fn run(crx: Receiver<Command>, etx: Sender<Event>, debug: Option<(PathBuf, u32)>
             }
             if capture_on {
                 let (queued, sent, rms, peak) = eng.capture_stats();
+                // What still waits to be fed counts as queued (the talk isn't done yet).
+                let queued = queued + feeding.as_ref().map_or(0, |(pcm, at)| pcm.len().saturating_sub(*at) as u64);
                 let _ = etx.send(Event::Capture { queued_ms: (queued / 48) as u32, sent_frames: sent, rms_dbfs: rms, peak_dbfs: peak, dropped });
             }
         }
@@ -455,8 +500,18 @@ fn run(crx: Receiver<Command>, etx: Sender<Event>, debug: Option<(PathBuf, u32)>
                         dropped += eng.trim_pcm(keep) as u64;
                     }
                 }
-                Command::ClearPcm => eng.clear_pcm(),
+                Command::PushClip(pcm) => {
+                    feeding = Some((pcm, 0));
+                    feed_clip(&*eng, &mut feeding, capture_on);
+                }
+                Command::ClearPcm => {
+                    feeding = None;
+                    eng.clear_pcm();
+                }
                 Command::SetCapture(on) => {
+                    if !on {
+                        feeding = None;
+                    }
                     eng.set_capture(on);
                     if on && !capture_on {
                         dropped = 0;
@@ -476,6 +531,7 @@ fn run(crx: Receiver<Command>, etx: Sender<Event>, debug: Option<(PathBuf, u32)>
                     }
                 }
                 Command::Leave => {
+                    feeding = None;
                     eng.set_capture(false);
                     capture_on = false;
                     for pc in [publisher.take(), subscriber.take()].into_iter().flatten() {
@@ -506,6 +562,50 @@ fn run(crx: Receiver<Command>, etx: Sender<Event>, debug: Option<(PathBuf, u32)>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The shim's queue: at most 30.5 s.
+    struct FakeQueue {
+        q: std::cell::RefCell<std::collections::VecDeque<i16>>,
+    }
+
+    impl MicQueue for FakeQueue {
+        fn queued(&self) -> u64 {
+            self.q.borrow().len() as u64
+        }
+        fn push(&self, pcm: &[i16]) -> usize {
+            let mut q = self.q.borrow_mut();
+            let take = pcm.len().min(1_464_000usize.saturating_sub(q.len()));
+            q.extend(pcm[..take].iter().copied());
+            take
+        }
+    }
+
+    #[test]
+    fn a_clip_longer_than_the_shims_queue_is_fed_whole_as_it_drains() {
+        // A 2-minute clip (the shim's queue holds 30.5 s): every sample reaches the
+        // encoder, in order, clamped, and the queue never holds more than a few seconds.
+        let n = 120 * 48_000;
+        let clip: Arc<Vec<i16>> = Arc::new((0..n).map(|i| if i % 7 == 0 { i16::MAX } else { (i % 1000) as i16 }).collect());
+        let fake = FakeQueue { q: Default::default() };
+        let mut feeding = Some((clip.clone(), 0));
+        let mut sent: Vec<i16> = Vec::with_capacity(n);
+        let mut most = 0;
+        while feeding.is_some() || !fake.q.borrow().is_empty() {
+            feed_clip(&fake, &mut feeding, true);
+            most = most.max(fake.q.borrow().len());
+            // 100 ms of 10 ms frames between two looks (the engine looks every 20 ms or less).
+            let mut q = fake.q.borrow_mut();
+            let k = q.len().min(4_800);
+            sent.extend(q.drain(..k));
+        }
+        assert_eq!(sent.len(), n);
+        assert!(sent.iter().zip(clip.iter()).all(|(a, b)| *a == (*b).min(voice_dsp::CEILING)), "in order and clamped");
+        assert!(most as u64 <= FEED_LOW + FEED_CHUNK as u64, "{most}");
+        // Capture off drops what is left.
+        let mut feeding = Some((clip, 0));
+        feed_clip(&fake, &mut feeding, false);
+        assert!(feeding.is_none());
+    }
 
     #[test]
     fn munge_replaces_only_the_first_opus_fmtp() {
