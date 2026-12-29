@@ -429,6 +429,8 @@ mod bindable_lifecycle_tests;
 #[cfg(test)]
 mod non_finite_writes_tests;
 #[cfg(test)]
+mod model_primary_part_tests;
+#[cfg(test)]
 mod gui_layout_memory_tests;
 #[cfg(test)]
 mod gui_layout_rules_tests;
