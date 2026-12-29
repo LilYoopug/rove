@@ -8563,10 +8563,16 @@ pub fn set_property(
         super::gui::layout_memory::before_write(ctx, id, key, &value);
         None
     };
+    // A model's PrimaryPart that this takes out of the model reads nil after.
+    let primary_leaving = (key == "Parent")
+        .then(|| super::movement::primary_part_before_removal(ctx, id, ref_id(&value).as_deref()));
     let text_twin = text_wrap_twin(ctx, id, key, &value);
     set_property_value(lua, ctx, id, key, value)?;
     if let Some(leaving) = gui_leaving {
         super::gui::layout_memory::after_parent_change(ctx, id, leaving);
+    }
+    if let Some(leaving) = primary_leaving {
+        super::movement::primary_part_after_removal(lua, ctx, leaving, true)?;
     }
     if let Some((twin, on)) = text_twin {
         if get_property(ctx, id, twin).ok() != Some(Json::Bool(on)) {
@@ -11651,6 +11657,7 @@ fn destroy_tree(lua: &Lua, ctx: &WorldRef, root_id: &str, journal: bool, inline:
         }
     }
     let neck = journal.then(|| super::humanoid_health::neck_before(lua, ctx, root_id, true)).flatten();
+    let primary_leaving = super::movement::primary_part_before_removal(ctx, root_id, None);
     super::gui::note_page_destroying(lua, ctx, root_id);
     let material_before = super::material_history::capture(&ctx.borrow(), None);
     let mut removes_model = false;
@@ -11837,6 +11844,8 @@ fn destroy_tree(lua: &Lua, ctx: &WorldRef, root_id: &str, journal: bool, inline:
         motion.apply(lua, ctx)?;
     }
     super::humanoid_health::check_neck(lua, ctx, neck)?;
+    // A received removal leaves the WorldPivot to the server's.
+    super::movement::primary_part_after_removal(lua, ctx, primary_leaving, journal)?;
     live_collections::refresh(lua, ctx)?;
     super::audio_wiring::publish(lua, ctx, wiring)?;
     Ok(())

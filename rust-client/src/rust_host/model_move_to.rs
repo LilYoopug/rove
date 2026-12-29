@@ -702,11 +702,9 @@ fn move_to(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Resul
 }
 
 pub(super) fn move_root(ctx: &WorldRef, id: &str, ids: &[String]) -> mlua::Result<Option<String>> {
-    let primary = primary(ctx, id)?;
-    if primary.as_ref().is_some_and(|part| !ids.contains(part)) {
-        return Err(err("MoveTo requires PrimaryPart inside the model"));
-    }
-    let root = primary
+    // A PrimaryPart outside the model is the root too: the model's parts move
+    // as it would, it stays (real 0.751 client, 29 Dec 2026, probe pp3 d7).
+    let root = primary(ctx, id)?
         .or_else(|| {
             character_velocity::character_root_of_model(ctx, id)
                 .filter(|part| ids.contains(part))

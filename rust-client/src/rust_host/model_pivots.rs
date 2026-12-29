@@ -26,6 +26,8 @@ pub(crate) mod bulk_move;
 pub(crate) mod joint_poses;
 #[path = "model_scaling.rs"]
 pub(crate) mod scaling;
+#[path = "model_primary_part.rs"]
+pub(crate) mod primary_part;
 
 // Keep cached transforms as numbers, not JSON copies of the received scene.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -525,8 +527,18 @@ fn primary(ctx: &WorldRef, id: &str) -> mlua::Result<Option<String>> {
     let w = ctx.borrow();
     // A reference can arrive before its target while streaming; fall back to
     // descendant bounds rather than failing the pivot query.
-    if !w.nodes.is_live(id) {
+    if !w.nodes.contains_key(id) {
         return Ok(None);
+    }
+    if !w.nodes.is_live(id) {
+        drop(w);
+        // A destroyed part still names the pivot (an outside one stays the
+        // PrimaryPart: real 0.751 client, 29 Dec 2026, probe pp4 f2), while
+        // its pose is still known.
+        let known = world::is_a(ctx, id, "BasePart")
+            && frame(ctx, id, "CFrame").is_ok()
+            && frame(ctx, id, "PivotOffset").is_ok();
+        return Ok(known.then(|| id.into()));
     }
     drop(w);
     if !world::is_a(ctx, id, "BasePart") {
@@ -1353,6 +1365,9 @@ fn get_bounds(
     args: MultiValue,
     size_only: bool,
 ) -> mlua::Result<MultiValue> {
+    if model(ctx, id) && args.is_empty() {
+        primary_part::drop_outside(lua, ctx, id)?;
+    }
     let _measuring = Measuring::enter();
     if !model(ctx, id) || !args.is_empty() {
         return Err(err("model bounds expect a Model and no arguments"));
@@ -1466,9 +1481,10 @@ fn pivot_to(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Resu
     } else {
         None
     };
-    if primary.as_ref().is_some_and(|part| !ids.contains(part)) {
-        return Err(err("PivotTo requires PrimaryPart inside the model"));
-    }
+    // A PrimaryPart outside the model is the pivot PivotTo moves from, and
+    // stays where it is: only the model's own parts move (real 0.751 client,
+    // 29 Dec 2026, probe pp3 d3).
+    let _ = primary;
     let source = pivot(ctx, id, Some(&ids))?;
     let current = records(ctx, &ids, false)?;
     let digest = actor_pose_digest(ctx, &current, Some(source));
@@ -1547,14 +1563,16 @@ fn legacy_move(
         }
         return Ok(MultiValue::new());
     }
-    let ids = descendants(ctx, id)?;
+    let mut ids = descendants(ctx, id)?;
     let mut target = Frame::identity();
     let mut source = Frame::identity();
     let mut exact = None;
     if primary_mode {
         let primary = primary(ctx, id)?.ok_or_else(|| err("Model:SetPrimaryPartCFrame() failed because no PrimaryPart has been set, or the PrimaryPart no longer exists. Please set Model.PrimaryPart before using this."))?;
-        if !ids.contains(&primary) {
-            return Err(err("PrimaryPart must be inside the model"));
+        // One outside the model is taken as well, and goes to the target with
+        // the model's parts (real 0.751 client, 29 Dec 2026, probe pp4 f1).
+        if !ids.contains(&primary) && ctx.borrow().nodes.is_live(&primary) {
+            ids.push(primary.clone());
         }
         let cf = cframe_arg(&args[0])?;
         if cf.rotation_known && !finite_f32_frame(&cf) {
@@ -1600,8 +1618,9 @@ fn get_world_pivot(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Option<V
     if !model(ctx, id) {
         return Ok(None);
     }
-    let _measuring = Measuring::enter();
     readable(ctx, id)?;
+    primary_part::drop_outside(lua, ctx, id)?;
+    let _measuring = Measuring::enter();
     if let Some(cf) = stored_non_finite(ctx, id, "WorldPivot") {
         return Ok(Some(Value::UserData(crate::rust_host::cframe::new_userdata(lua, cf.to_f32())?)));
     }
@@ -1626,9 +1645,13 @@ fn set_world_pivot(lua: &Lua, ctx: &WorldRef, id: &str, value: Value) -> mlua::R
         world::set_property(lua, ctx, id, "WorldPivot", raw_frame_json(&cf))?;
         return Ok(true);
     }
-    let value = Frame::from_cf(&cf)?;
+    write_world_pivot(lua, ctx, id, Frame::from_cf(&cf)?)?;
+    Ok(true)
+}
+/// Set a model's WorldPivot as a script's write of it does.
+fn write_world_pivot(lua: &Lua, ctx: &WorldRef, id: &str, value: Frame) -> mlua::Result<()> {
     if store_detached_pivot(ctx, id, value)? {
-        return Ok(true);
+        return Ok(());
     }
     let before = world_pivot(ctx, id, None).ok();
     let record = Record {
@@ -1644,8 +1667,7 @@ fn set_world_pivot(lua: &Lua, ctx: &WorldRef, id: &str, value: Value) -> mlua::R
     if before.is_some_and(|v| v != value) && !changes.iter().any(|(_, key)| key == "WorldPivot") {
         changes.push((id.into(), "WorldPivot".into()));
     }
-    world::pose_events(lua, ctx, changes)?;
-    Ok(true)
+    world::pose_events(lua, ctx, changes)
 }
 fn set_offset(lua: &Lua, ctx: &WorldRef, id: &str, value: Value) -> mlua::Result<bool> {
     if !world::is_a(ctx, id, "BasePart") {
