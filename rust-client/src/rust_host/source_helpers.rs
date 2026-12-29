@@ -3888,6 +3888,7 @@ pub fn install(lua: &Lua, world: &WorldRef) -> mlua::Result<()> {
         Ok(())
     })?;
     super::closures::mark_executor_closure(lua, &set_clipboard)?;
+    super::closures::set_cname(lua, &set_clipboard, "setclipboard")?;
     for name in ["setclipboard", "toclipboard", "setrbxclipboard"] {
         globals.set(name, set_clipboard.clone())?;
     }
