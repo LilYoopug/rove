@@ -3387,12 +3387,35 @@ fn track_userdata(lua: &Lua, state: &Rc<RefCell<TrackState>>) -> mlua::Result<An
     cache.raw_set(key, &ud)?;
     Ok(ud)
 }
-fn stop_track(lua: &Lua, s: &TrackHandle, fade: Option<f64>) -> mlua::Result<()> {
-    let mut t = s.state.borrow_mut();
-    let fade = fade.unwrap_or(0.1);
-    if !fade.is_finite() || fade < 0. || fade > 1e6 {
-        return Err(err("fade must be finite and nonnegative"));
+/// An optional AnimationTrack number argument: its default when omitted,
+/// None when it is not finite (Roblox ignores such a call).
+fn track_number(value: Option<f64>, default: f64) -> Option<f64> {
+    Some(value.unwrap_or(default)).filter(|n| n.is_finite())
+}
+
+/// Where a script's finite TimePosition puts the track, playing or not (real
+/// 0.751, probes ap1/ap3): before the asset loads (Length 0) the value as
+/// given, -1 and 1e9 included; once loaded a looped track wraps it into
+/// [0, Length) (-1 reads Length - 1) and any other clamps it to [0, Length].
+fn script_time_position(t: &TrackState, value: f64) -> f64 {
+    match t.length {
+        Some(length) if length > 0. && length.is_finite() => {
+            if t.looped {
+                value.rem_euclid(length)
+            } else {
+                value.clamp(0., length)
+            }
+        }
+        _ => value,
     }
+}
+
+fn stop_track(lua: &Lua, s: &TrackHandle, fade: Option<f64>) -> mlua::Result<()> {
+    // Roblox 0.751 ignores Stop with a non-finite fade (the track keeps
+    // playing) and takes a negative one as no fade.
+    let Some(fade) = track_number(fade, 0.1) else { return Ok(()) };
+    let fade = fade.max(0.);
+    let mut t = s.state.borrow_mut();
     if !t.playing {
         return Ok(());
     }
@@ -3568,15 +3591,14 @@ impl UserData for TrackHandle {
             Ok(())
         });
         f.add_field_method_set("TimePosition", |lua, s, value: f64| {
-            if !value.is_finite() || value < 0. || value > 1e6 {
-                return Err(err("TimePosition must be a finite nonnegative number"));
+            // Roblox 0.751 ignores a non-finite TimePosition and takes any
+            // finite one, playing or not (see script_time_position).
+            if !value.is_finite() {
+                return Ok(());
             }
             let mut t = s.state.borrow_mut();
-            if !t.playing {
-                return Err(err("TimePosition requires a playing track"));
-            }
             let before = t.position;
-            t.position = t.length.map_or(value, |length| value.min(length));
+            t.position = script_time_position(&t, value);
             if let Some(g) = &t.graph_source {
                 g.reset_clock();
                 g.prepare_clock(0., t.parameters.as_deref());
@@ -3592,7 +3614,9 @@ impl UserData for TrackHandle {
             )?;
             if snapshot.position != before {
                 world::emit_named_change(lua, &snapshot.world, &snapshot.id, "TimePosition", "property:TimePosition")?;
-                animation_replication::send(&snapshot, CombinedUpdate::time_position(&snapshot, value))?;
+                if snapshot.playing {
+                    animation_replication::send(&snapshot, CombinedUpdate::time_position(&snapshot, value))?;
+                }
             }
             Ok(())
         });
@@ -3656,20 +3680,18 @@ impl UserData for TrackHandle {
                     )?;
                     return Ok(());
                 }
-                let fade = fade.unwrap_or(0.1);
-                let weight = weight.unwrap_or(1.);
-                let speed = speed.unwrap_or(1.);
-                if !fade.is_finite()
-                    || !weight.is_finite()
-                    || !speed.is_finite()
-                    || fade < 0.
-                    || weight < 0.
-                    || fade > 1e6
-                    || weight > 1e6
-                    || speed.abs() > 1e6
-                {
-                    return Err(err("animation playback arguments are out of range"));
-                }
+                // Roblox 0.751 ignores the whole Play when any argument is
+                // not finite, and stores finite ones as given (WeightTarget
+                // and Speed read back -1 or 1e7); a negative fade is no fade.
+                let (Some(fade), Some(weight), Some(speed)) = (
+                    track_number(fade, 0.1),
+                    track_number(weight, 1.),
+                    track_number(speed, 1.),
+                ) else {
+                    return Ok(());
+                };
+                let snap = fade == 0.;
+                let fade = fade.max(0.);
                 let before = TrackProperties::read(&t);
                 t.playing = true;
                 t.active = true;
@@ -3689,8 +3711,11 @@ impl UserData for TrackHandle {
                 // being stepped: IsPlaying and WeightTarget read what Play
                 // set, WeightCurrent and TimePosition stay put (see stepped).
                 // Nothing about one whose Animator is destroyed goes anywhere.
-                if t.fade_duration == 0. && stepped(&t) {
-                    t.weight = t.target_weight;
+                // A negative fade counts as none, but WeightCurrent only
+                // moves at the next step: Roblox 0.751 reads the old weight
+                // right after AdjustWeight(1, -1).
+                if snap && stepped(&t) {
+                    t.weight = t.target_weight.max(0.);
                 }
                 before.emit(lua, &t)?;
                 if !t.world.borrow().nodes.is_live(&t.animator) {
@@ -3763,9 +3788,11 @@ impl UserData for TrackHandle {
         m.add_method("ClearAllChildren", |_, _, ()| Ok(()));
         playback_attribute_methods!(m);
         m.add_method("AdjustSpeed", |lua, s, speed: Option<f64>| super::immediate_signals::api_call(lua, || {
+            // Roblox 0.751 ignores NaN and stores anything else, playing or
+            // not, infinities included (Speed reads inf).
             let speed = speed.unwrap_or(1.);
-            if !speed.is_finite() || speed.abs() > 1e6 {
-                return Err(err("animation speed is out of range"));
+            if speed.is_nan() {
+                return Ok(());
             }
             let mut t = s.state.borrow_mut();
             let changed = t.speed != speed;
@@ -3782,14 +3809,14 @@ impl UserData for TrackHandle {
         m.add_method(
             "AdjustWeight",
             |lua, s, (weight, fade): (Option<f64>, Option<f64>)| super::immediate_signals::api_call(lua, || {
-                let weight = weight.unwrap_or(1.);
-                if !weight.is_finite() || weight < 0. || weight > 1e6 {
-                    return Err(err("animation weight must be finite and nonnegative"));
-                }
-                let fade = fade.unwrap_or(0.1);
-                if !fade.is_finite() || fade < 0. || fade > 1e6 {
-                    return Err(err("fade must be finite and nonnegative"));
-                }
+                // Roblox 0.751 ignores the call when either argument is not
+                // finite and stores a finite weight as given (WeightTarget
+                // reads -1 or 1e7); a negative fade is no fade.
+                let (Some(weight), Some(fade)) = (track_number(weight, 1.), track_number(fade, 0.1)) else {
+                    return Ok(());
+                };
+                let snap = fade == 0.;
+                let fade = fade.max(0.);
                 let mut t = s.state.borrow_mut();
                 if !t.playing {
                     return Ok(());
@@ -3800,8 +3827,8 @@ impl UserData for TrackHandle {
                 t.target_weight = weight;
                 t.fade_duration = fade;
                 t.fade_elapsed = 0.;
-                if t.fade_duration == 0. && stepped(&t) {
-                    t.weight = t.target_weight;
+                if snap && stepped(&t) {
+                    t.weight = t.target_weight.max(0.);
                 }
                 before.emit(lua, &t)?;
                 if !t.world.borrow().nodes.is_live(&t.animator) {
@@ -5149,7 +5176,14 @@ fn advance_tracks(
         if t.fade_duration > 0. && t.fade_elapsed < t.fade_duration {
             t.fade_elapsed = (t.fade_elapsed + elapsed).min(t.fade_duration);
             let a = t.fade_elapsed / t.fade_duration;
-            t.weight = t.fade_from + (t.target_weight - t.fade_from) * a;
+            // WeightTarget keeps a negative weight as given; WeightCurrent
+            // stays at or above 0 (real 0.751: Play(0, -1, 1) reads
+            // WeightCurrent 0, WeightTarget -1).
+            t.weight = (t.fade_from + (t.target_weight - t.fade_from) * a).max(0.);
+        } else if t.fade_duration <= 0. && t.weight != t.target_weight {
+            // A negative fade (Play/AdjustWeight) counts as none: the weight
+            // the call left in place reaches its target at this step.
+            t.weight = t.target_weight.max(0.);
         }
         if !t.playing {
             if t.active && t.fade_elapsed >= t.fade_duration {
@@ -5161,7 +5195,9 @@ fn advance_tracks(
             source.prepare_clock(t.position, t.parameters.as_deref());
             source.rate(t.parameters.as_deref(), clips)
         });
-        if rate == 0. {
+        // AdjustSpeed stores an infinite speed as Roblox does; such a clock
+        // has no next position, so the track holds where it is.
+        if rate == 0. || !t.speed.is_finite() {
             finish_track!();
         }
         let Some(clip) = clips.get(t.timeline()) else {
@@ -5289,6 +5325,9 @@ mod tests;
 #[cfg(test)]
 #[path = "sound_count_tests.rs"]
 mod sound_count_tests;
+#[cfg(test)]
+#[path = "playback_track_argument_tests.rs"]
+mod track_argument_tests;
 
 
 // ---------------------------------------------------------------------------
