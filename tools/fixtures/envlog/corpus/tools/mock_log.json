@@ -1,0 +1,161 @@
+{
+ "r01-buy-remote": {
+  "log": {
+   "events": [
+    {
+     "seq": 1,
+     "t_us": 10,
+     "tid": 1,
+     "cat": "game_api",
+     "caller": {
+      "chunk": 0,
+      "line": 11,
+      "func": null,
+      "linedefined": 0,
+      "closure": null
+     },
+     "kind": {
+      "k": "call",
+      "callee": {
+       "via": "method",
+       "class": "DataModel",
+       "method": "GetService",
+       "through_hook": false
+      },
+      "self_": null,
+      "args": [],
+      "ret": null,
+      "api": null
+     },
+     "flags": [],
+     "note": null,
+     "waited_us": null,
+     "errored": null
+    },
+    {
+     "seq": 2,
+     "t_us": 20,
+     "tid": 1,
+     "cat": "game_api",
+     "caller": {
+      "chunk": 0,
+      "line": 12,
+      "func": null,
+      "linedefined": 0,
+      "closure": null
+     },
+     "kind": {
+      "k": "call",
+      "callee": {
+       "via": "method",
+       "class": "Instance",
+       "method": "WaitForChild",
+       "through_hook": false
+      },
+      "self_": null,
+      "args": [],
+      "ret": null,
+      "api": null
+     },
+     "flags": [],
+     "note": null,
+     "waited_us": null,
+     "errored": null
+    },
+    {
+     "seq": 3,
+     "t_us": 30,
+     "tid": 1,
+     "cat": "remotes",
+     "caller": {
+      "chunk": 0,
+      "line": 13,
+      "func": null,
+      "linedefined": 0,
+      "closure": null
+     },
+     "kind": {
+      "k": "call",
+      "callee": {
+       "via": "method",
+       "class": "RemoteEvent",
+       "method": "FireServer",
+       "through_hook": false
+      },
+      "self_": null,
+      "args": [],
+      "ret": null,
+      "api": null
+     },
+     "flags": [
+      "remote"
+     ],
+     "note": null,
+     "waited_us": null,
+     "errored": null
+    }
+   ],
+   "flags": [
+    {
+     "flag": "remote",
+     "n": 1,
+     "first_seq": 3,
+     "label": "remote"
+    }
+   ]
+  },
+  "lua": "-- Rove env log: r01-buy-remote.luau, sandbox, sandbox, mock\ndo return end -- Rove: this file is a log; delete this line to run it\nlocal Players = game:GetService(\"Players\")\nlocal Buy = RS:WaitForChild(\"Remotes\"):WaitForChild(\"Buy\")\nBuy:FireServer(\"Sword\", 1, {})\n"
+ },
+ "h18-instance-name-traps": {
+  "log": {
+   "events": [
+    {
+     "seq": 1,
+     "t_us": 10,
+     "tid": 1,
+     "cat": "http",
+     "caller": {
+      "chunk": 0,
+      "line": 11,
+      "func": null,
+      "linedefined": 0,
+      "closure": null
+     },
+     "kind": {
+      "k": "call",
+      "callee": {
+       "via": "executor",
+       "name": "request",
+       "alias": null
+      },
+      "self_": null,
+      "args": [],
+      "ret": null,
+      "api": null
+     },
+     "flags": [
+      "http"
+     ],
+     "note": null,
+     "waited_us": null,
+     "errored": null
+    }
+   ],
+   "flags": [
+    {
+     "flag": "cookie",
+     "n": 1,
+     "first_seq": 1,
+     "label": ""
+    },
+    {
+     "flag": "secret",
+     "n": 1,
+     "first_seq": 1,
+     "label": ""
+    }
+   ]
+  },
+  "lua": "-- Rove env log: h18\ndo return end\nrequest({Headers = {Authorization = \"Bearer rove-corpus-fake-bearer-token-0123456789\"}})\n"
+ }
+}

@@ -33,6 +33,9 @@ thread_local! {
     static RUN: RefCell<Option<Run>> = const { RefCell::new(None) };
     /// Annotations from sinks: (call token, tid, what).
     static ANNOTATIONS: RefCell<Vec<(u32, u32, Annotation)>> = const { RefCell::new(Vec::new()) };
+    /// Top-level executor function names of the last set-up run (the .lua
+    /// keeps them as known names: no comment per read, never shadowed).
+    static EXECUTOR_NAMES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     /// Sandbox HTTP replies by fake job id.
     static FAKE_JOBS: RefCell<HashMap<u64, Json>> = RefCell::new(HashMap::new());
     /// Network jobs started by a logged call: job -> (tid, token).
@@ -279,7 +282,10 @@ fn start_inner(lua: &Lua, function: &Function, env: &Table, source: &str, opts: 
         sha256: sha256_hex(source.as_bytes()),
         source_shown: true,
     };
-    let cookie = TEST_COOKIE.with(|c| c.borrow().clone()).or_else(|| {
+    // ROVE_ENVLOG_TEST_COOKIE: a stand-in cookie for the corpus runner's
+    // leak checks (it only adds a value to redact).
+    let env_test_cookie = std::env::var("ROVE_ENVLOG_TEST_COOKIE").ok().filter(|v| v.len() >= 8).map(String::into_bytes);
+    let cookie = TEST_COOKIE.with(|c| c.borrow().clone()).or(env_test_cookie).or_else(|| {
         if sandbox {
             None
         } else {
@@ -501,6 +507,10 @@ fn collect_names(lua: &Lua, env: &Table, run: &mut Run) -> mlua::Result<()> {
     for f in quiet {
         unsafe { lua.exec_raw::<()>((f,), |state| raw::rove_envlog_quiet_fn(state, -1))? };
     }
+    let mut exec_names: Vec<String> = run.names.values().filter(|n| n.executor && !n.name.contains('.')).map(|n| n.name.clone()).collect();
+    exec_names.sort();
+    exec_names.dedup();
+    EXECUTOR_NAMES.with(|e| *e.borrow_mut() = exec_names);
     // Datatype userdata are not tracked (cf.Position.X in a loop is no event).
     let samples = "local out = {}
         local function add(f, ...) local ok, v = pcall(f, ...) if ok and type(v) == 'userdata' then out[#out + 1] = v end end
@@ -1034,7 +1044,8 @@ pub(crate) fn live_request(lua: &Lua, verb: &str, args: &Json) -> Result<Json, S
             let offset = args.get("offset").and_then(Json::as_u64).unwrap_or(0) as usize;
             find_log(run, |log, _| match verb {
                 "lua" => {
-                    let out = crate::envlog::render(log, &crate::envlog::LuaOptions::default());
+                    let opts = crate::envlog::LuaOptions { executor_names: EXECUTOR_NAMES.with(|e| e.borrow().clone()), ..Default::default() };
+                    let out = crate::envlog::render(log, &opts);
                     let mut reply = chunked(&out.text, offset);
                     reply["cut_at_seq"] = json!(out.cut_at_seq);
                     if offset == 0 {
