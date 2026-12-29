@@ -136,6 +136,7 @@ pub(crate) fn cached_enabled(lua: &Lua, user: i64) -> Option<bool> {
 }
 
 /// The engine's join-time `/v1/settings` row (None until it answered).
+#[cfg_attr(not(feature = "voice-listen-core"), allow(dead_code))]
 pub(crate) fn join_settings(lua: &Lua) -> Option<Json> {
     state(lua).borrow().join_row.as_ref().and_then(|r| r.get().cloned())
 }

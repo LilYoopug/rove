@@ -4,7 +4,7 @@
 //! audio, clip uploads and the instant stop go through the stdin thread (`voice_ops`).
 //!
 //! Errors are `<code>: <message>` (codes as DESIGN §2.7, e.g. `voice_not_eligible`,
-//! `voice_rate_limited: ... [retry_after_ms=400]`). Events go out as
+//! `voice_rate_limited: ... retry_after_ms=400`). Events go out as
 //! `live_event` `voice` with `data.type` in state | tx | tx_end | speakers | notice | error.
 use super::Emit;
 use crate::runtime_owner::Runtime;

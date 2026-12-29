@@ -759,6 +759,45 @@ mod tests {
         assert_eq!(d1 + d2, 0);
     }
 
+    /// What one idle engine costs (factory, its threads, a muted publisher with its offer,
+    /// a subscriber): RSS and threads before and after. `-- --ignored lw_engine_idle_cost --nocapture`.
+    #[test]
+    #[ignore]
+    fn lw_engine_idle_cost() {
+        let status = || {
+            let s = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+            let field = |k: &str| s.lines().find(|l| l.starts_with(k)).and_then(|l| l.split_whitespace().nth(1)).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+            (field("VmRSS:"), field("Threads:"))
+        };
+        let cpu = || {
+            let s = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
+            let f: Vec<&str> = s.rsplit(')').next().unwrap_or("").split_whitespace().collect();
+            f.get(11).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0) + f.get(12).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0)
+        };
+        std::thread::sleep(Duration::from_millis(500));
+        let (rss0, th0) = status();
+        let e = Engine::start(None).unwrap();
+        e.send(Command::Turn { uris: vec!["turn:127.0.0.1:9?transport=udp".into()], user: "u".into(), password: "p".into() });
+        e.send(Command::StartPublish);
+        std::thread::sleep(Duration::from_secs(3));
+        let _ = e.poll();
+        let (rss1, th1) = status();
+        let c0 = cpu();
+        std::thread::sleep(Duration::from_secs(10));
+        let c1 = cpu();
+        let _ = e.poll();
+        let (rss2, th2) = status();
+        eprintln!("IDLE ENGINE: rss {rss0} -> {rss1} -> {rss2} kB (+{} kB), threads {th0} -> {th1} -> {th2} (+{}), cpu {:.2}% of a core over 10 s",
+            rss2.saturating_sub(rss0), th2.saturating_sub(th0), (c1 - c0) as f64 / 100.0 / 10.0 * 100.0);
+        // Capture on with an empty queue (a held push-to-talk with nothing coming): silence frames.
+        e.send(Command::SetCapture(true));
+        let c2 = cpu();
+        std::thread::sleep(Duration::from_secs(5));
+        let c3 = cpu();
+        eprintln!("CAPTURE ON (silence): cpu {:.2}% of a core over 5 s", (c3 - c2) as f64 / 100.0 / 5.0 * 100.0);
+        e.send(Command::SetCapture(false));
+    }
+
     #[test]
     fn inbound_rtp_reads_libwebrtc_stats_json() {
         let j = r#"[{"id":"IT01A1","type":"inbound-rtp","ssrc":123,"packetsReceived":5,"bytesReceived":400},{"id":"x","type":"transport"}]"#;

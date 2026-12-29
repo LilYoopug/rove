@@ -107,10 +107,10 @@ impl Refusal {
     fn new(code: &'static str, message: impl Into<String>) -> Self {
         Refusal { code, message: message.into(), retry_after_ms: None }
     }
-    /// The live_reply error text: `<code>: <message>` plus ` [retry_after_ms=N]`.
+    /// The live_reply error text: `<code>: <message>` plus ` retry_after_ms=N` (what rove-web reads).
     pub fn wire(&self) -> String {
         match self.retry_after_ms {
-            Some(ms) => format!("{}: {} [retry_after_ms={ms}]", self.code, self.message),
+            Some(ms) => format!("{}: {} retry_after_ms={ms}", self.code, self.message),
             None => format!("{}: {}", self.code, self.message),
         }
     }
@@ -607,7 +607,7 @@ mod tests {
     #[test]
     fn refusals_have_a_wire_form() {
         let r = Refusal { code: "voice_rate_limited", message: "Wait".into(), retry_after_ms: Some(400) };
-        assert_eq!(r.wire(), "voice_rate_limited: Wait [retry_after_ms=400]");
+        assert_eq!(r.wire(), "voice_rate_limited: Wait retry_after_ms=400");
         assert_eq!(Refusal::new("voice_busy", "Busy").wire(), "voice_busy: Busy");
     }
 }

@@ -324,6 +324,30 @@ mod tests {
     }
 
     #[test]
+    fn voice_is_reported_and_routed() {
+        let _voice = crate::voice_ops::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let fixture = serde_json::from_str(include_str!("../../../tools/fixtures/rust-rewrite/compact/snapshot.json")).unwrap();
+        let mut vm = Runtime::new(fixture, 32).unwrap();
+        let (live, lines) = collector();
+        live.submit(json!({"op":"live","id":1,"action":"live.status"}), || true);
+        live.submit(json!({"op":"live","id":2,"action":"voice.status","args":{}}), || true);
+        live.submit(json!({"op":"live","id":3,"action":"voice.play","args":{"clip":"c_0123456789ab"}}), || true);
+        live.submit(json!({"op":"live","id":4,"action":"voice.stop","args":{}}), || true);
+        live.submit(json!({"op":"live","id":5,"action":"voice.telepathy","args":{}}), || true);
+        live.poll(&mut vm, true);
+        let lines = lines.lock().unwrap();
+        let by_id = |id: u64| lines.iter().find(|l| l["id"] == id).cloned().unwrap();
+        let cap = &by_id(1)["data"]["voice"];
+        assert_eq!(cap["compiled"], cfg!(feature = "voice-listen-core"), "{cap}");
+        // Not started with ROVE_VOICE=1: off, nothing can talk, stop still succeeds.
+        assert_eq!(cap["enabled"], false);
+        assert_eq!((by_id(2)["ok"].clone(), by_id(2)["data"]["state"].clone()), (json!(true), json!("off")));
+        assert!(by_id(3)["error"].as_str().unwrap().starts_with("voice_unavailable"), "{}", by_id(3));
+        assert_eq!(by_id(4)["data"], json!({"stopped": false}));
+        assert!(by_id(5)["error"].as_str().unwrap().starts_with("bad_request"));
+    }
+
+    #[test]
     fn queued_requests_run_on_the_owner_thread_and_unbuilt_groups_say_so() {
         let fixture = serde_json::from_str(include_str!("../../../tools/fixtures/rust-rewrite/compact/snapshot.json")).unwrap();
         let mut vm = Runtime::new(fixture, 32).unwrap();
