@@ -15,11 +15,17 @@
 //! VoiceChatSampleTaggedEventClientToServer.
 //!
 //! Safety (DESIGN §0, G1-G9): only an account Roblox voice-enabled (its own settings
-//! answer; nothing is spoofed); every sample passes the -3.01 dBFS clamp; transitions are
-//! debounced and bucketed; airtime is 120 s per 10 minutes; stop always works (also from
-//! the stdin thread, `voice_ops`); a ban, a moderation or a server mute stops the talk at
-//! once; received audio becomes levels only (WAVs and the event log only with
-//! ROVE_VOICE_DEBUG_DIR).
+//! answer; nothing is spoofed); every sample passes the -3.01 dBFS clamp; talks start only
+//! on a user's action; stop always works (also from the stdin thread, `voice_ops`); a ban,
+//! a removal or a server mute stops the talk at once; received audio becomes levels only
+//! (WAVs and the event log only with ROVE_VOICE_DEBUG_DIR).
+//!
+//! Rove puts no limit of its own on talking (owner decision, 29 Dec: no rate limit, no
+//! airtime budget, no push-to-talk cap, no lock; it is the account owner's call). Every
+//! moderation-related signal from Roblox (a ban or a removal in its settings answer, a
+//! server mute of our player, the server ending voice, a tagged sample) becomes a
+//! `warning` event with Roblox's own words and when it came, is kept in the status
+//! (`warnings`), and is shown again on the next talk.
 use super::world::WorldRef;
 use mlua::{Lua, Value};
 use serde_json::{json, Value as Json};
@@ -61,8 +67,8 @@ const UNAVAILABLE: &str = "voice_unavailable: This client has no voice (start it
 #[allow(dead_code)]
 fn off_status() -> Json {
     json!({"state":"off","enabled":false,"eligible":null,"banned":false,"talking":false,"source":null,"talk_id":null,
-           "clip":null,"played_ms":0,"duration_ms":0,"locked":false,"airtime_left_ms":120000,"scripts_may_talk":false,
-           "clips":[],"session_id_set":false,"send":false})
+           "clip":null,"played_ms":0,"duration_ms":0,"server_muted":false,"scripts_may_talk":false,
+           "clips":[],"session_id_set":false,"send":false,"warnings":[],"warning_count":0})
 }
 
 #[allow(dead_code)]
@@ -85,7 +91,7 @@ mod imp {
     use crate::voice_ops;
     use crate::voice_rtc::{Command, Engine, Event, PeerLevel};
     use crate::voice_signal::{self as sig, MuteState, Outgoing, ServerEvent};
-    use crate::voice_talk::{CaptureReport, Carry, Conditions, EndReason, Refusal, Source, Step, Talk, TxEnd};
+    use crate::voice_talk::{CaptureReport, Conditions, EndReason, Refusal, Source, Step, Talk, TxEnd};
     use std::cell::RefCell;
     use std::collections::VecDeque;
     use std::io::Write;
@@ -105,6 +111,10 @@ mod imp {
     const EVENTS_PER_SECOND: f64 = 10.0;
     const MAX_EVENT_BYTES: usize = 8 * 1024;
     const MAX_OUTBOX: usize = 64;
+    /// Warnings kept for the status (the newest last).
+    const MAX_WARNINGS: usize = 20;
+    /// How many of them the status shows.
+    const STATUS_WARNINGS: usize = 5;
 
     /// Roblox's own `GET voice.roblox.com/v1/settings` answer.
     #[derive(Clone, Debug)]
@@ -180,6 +190,13 @@ mod imp {
         last_tx: Option<Instant>,
         /// The ACSCleanup a moderation sends was sent (once per VM).
         acs_sent: bool,
+        /// Every warning Roblox gave this account in this worker (the newest last).
+        warnings: VecDeque<Json>,
+        warning_count: u64,
+        /// A warning came since the last talk started: the next talk shows it again.
+        warn_on_next_talk: bool,
+        /// The current ban was warned about (reset when Roblox lifts it).
+        ban_warned: bool,
         /// When Rove's own last mute went out (an echo of it is not a server mute).
         own_mute_at: Option<Instant>,
         outbox: VecDeque<Json>,
@@ -194,20 +211,27 @@ mod imp {
         fake_engine: bool,
     }
 
-    /// The account's talk limits (bucket, airtime, a ban) as the last VM left them, so a
-    /// new VM of the same account (a teleport) starts from them, not from a fresh budget.
+    /// The account's warnings as the last VM left them, so a new VM of the same account
+    /// (a teleport) still shows them. Nothing else carries over: Rove keeps no limit.
+    #[derive(Clone, Default)]
+    struct Carry {
+        warnings: VecDeque<Json>,
+        count: u64,
+        warn_on_next_talk: bool,
+    }
+
     static CARRY: Mutex<Option<(i64, Carry)>> = Mutex::new(None);
 
-    fn carried(user: i64) -> Talk {
+    fn carried(user: i64) -> Carry {
         match CARRY.lock().ok().and_then(|c| c.clone()) {
-            Some((u, c)) if u == user => Talk::restore(c),
-            _ => Talk::default(),
+            Some((u, c)) if u == user => c,
+            _ => Carry::default(),
         }
     }
 
     fn save_carry(st: &State) {
         if let Ok(mut c) = CARRY.lock() {
-            *c = Some((st.user, st.talk.carry(now_ms())));
+            *c = Some((st.user, Carry { warnings: st.warnings.clone(), count: st.warning_count, warn_on_next_talk: st.warn_on_next_talk }));
         }
     }
 
@@ -493,19 +517,47 @@ mod imp {
         st.outbox.push_back(data);
     }
 
-    fn notice(st: &mut State, kind: &str, message: &str, extra: Json) {
-        let mut data = json!({"kind": kind, "message": message});
+    fn unix_ms() -> u64 {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+    }
+
+    /// A moderation-related signal from Roblox: a `warning` event (and the older `notice`
+    /// form of it), kept for the status, and shown again when the next talk starts. It
+    /// warns; it never blocks anything (what Roblox itself stops is its own state).
+    /// `roblox` is what Roblox sent, as it sent it.
+    fn warn(st: &mut State, kind: &str, message: &str, extra: Json) {
+        st.warning_count += 1;
+        let mut data = json!({"kind": kind, "message": message, "at": unix_ms(), "n": st.warning_count});
         if let Json::Object(m) = extra {
             for (k, v) in m {
                 data[k] = v;
             }
         }
-        note(st, "notice", data.clone());
+        if st.warnings.len() >= MAX_WARNINGS {
+            st.warnings.pop_front();
+        }
+        st.warnings.push_back(data.clone());
+        st.warn_on_next_talk = true;
+        note(st, "warning", data.clone());
+        emit(st, "warning", data.clone(), true);
         emit(st, "notice", data, true);
+        save_carry(st);
+    }
+
+    /// The talk that just started comes after a warning: show the newest one again.
+    fn rewarn(st: &mut State, talk_id: &str) -> Option<Json> {
+        if !std::mem::take(&mut st.warn_on_next_talk) {
+            return None;
+        }
+        let mut w = st.warnings.back()?.clone();
+        w["repeat"] = json!(true);
+        w["talk_id"] = json!(talk_id);
+        emit(st, "warning", w.clone(), true);
+        save_carry(st);
+        Some(w)
     }
 
     fn status(st: &State) -> Json {
-        let now = now_ms();
         let cur = st.talk.current();
         let clips: Vec<Json> = voice_ops::clips().into_iter().map(|(id, ms)| json!({"id": id, "duration_ms": ms})).collect();
         json!({
@@ -520,10 +572,10 @@ mod imp {
             "clip": cur.and_then(|c| c.clip.clone()),
             "played_ms": cur.map(|c| c.played_ms).unwrap_or(0),
             "duration_ms": cur.map(|c| c.duration_ms).unwrap_or(0),
-            "locked": st.talk.locked().is_some(),
             "server_muted": st.talk.server_muted(),
-            "airtime_left_ms": st.talk.airtime_left(now),
             "scripts_may_talk": st.talk.scripts_may_talk,
+            "warnings": st.warnings.iter().rev().take(STATUS_WARNINGS).rev().cloned().collect::<Vec<_>>(),
+            "warning_count": st.warning_count,
             "clips": clips,
             "session_id_set": !st.session_id.is_empty(),
         })
@@ -534,9 +586,7 @@ mod imp {
         voice_ops::set_capability_state(st.settings.as_ref().map(|s| s.enabled), st.voice_state);
         let mut s = status(st);
         let mut key = s.clone();
-        for k in ["played_ms", "airtime_left_ms"] {
-            key[k] = Json::Null;
-        }
+        key["played_ms"] = Json::Null;
         if key != st.last_status {
             st.last_status = key;
             s["type"] = json!("state");
@@ -638,10 +688,14 @@ mod imp {
         voice_ops::talk_end();
         run_steps(lua, ctx, st, &steps);
         st.last_talk_end = Some(Instant::now());
+        tx_end_event(st, &end);
+        status_event(st);
+    }
+
+    fn tx_end_event(st: &mut State, end: &TxEnd) {
         let data = json!({"talk_id": end.talk_id, "source": end.source.name(), "played_ms": end.played_ms, "reason": end.reason.name()});
         note(st, "tx_end", data.clone());
         emit(st, "tx_end", data, true);
-        status_event(st);
     }
 
     fn end_talk(lua: &Lua, ctx: &WorldRef, st: &mut State, reason: EndReason) {
@@ -649,9 +703,11 @@ mod imp {
         finish(lua, ctx, st, ended);
     }
 
-    /// Start talking: every precondition, then the unmute steps. A stale settings answer
-    /// is read again in the background (and its answer stops the talk if Roblox says so).
-    fn start_talk(lua: &Lua, ctx: &WorldRef, st: &mut State, source: Source, talk_id: &str, clip: Option<(&str, u32)>, max_ms: u64) -> Result<Vec<Step>, Refusal> {
+    /// Start talking: every precondition, then the unmute steps (or, over a talk already
+    /// going, the queue cleared: the new talk replaces it). A stale settings answer is
+    /// read again in the background (and its answer stops the talk if Roblox says so).
+    /// Ok: the steps run, and the warning shown again if one came since the last talk.
+    fn start_talk(lua: &Lua, ctx: &WorldRef, st: &mut State, source: Source, talk_id: &str, clip: Option<(&str, u32)>, max_ms: Option<u64>) -> Result<(Vec<Step>, Option<Json>), Refusal> {
         // A stop that came before this request (stdin, or a voice.stop earlier in this
         // batch) is for what talked then; it must not mute the talk started now.
         if voice_ops::take_stop() {
@@ -660,24 +716,34 @@ mod imp {
         if st.settings.as_ref().is_none_or(|s| s.at.elapsed() > SETTINGS_FRESH) {
             read_settings(lua, st);
         }
-        let was_locked = st.talk.locked().is_some();
-        let r = st.talk.start(now_ms(), conditions(st), source, talk_id, clip, max_ms);
-        if !was_locked && st.talk.locked() == Some("voice_banned") {
-            ban_notice(st);
+        let cond = conditions(st);
+        if cond.banned {
+            ban_warning(st);
         }
-        let steps = r?;
-        if !steps.is_empty() {
-            run_steps(lua, ctx, st, &steps);
-            note(st, "talk", json!({"talk_id": talk_id, "source": source.name()}));
+        let started = st.talk.start(now_ms(), cond, source, talk_id, clip, max_ms)?;
+        let mut warning = None;
+        if !started.steps.is_empty() {
+            if let Some(old) = &started.replaced {
+                // The old talk's audio goes; the microphone stays open for the new one.
+                voice_ops::talk_end();
+                st.capture = None;
+                tx_end_event(st, old);
+            }
+            run_steps(lua, ctx, st, &started.steps);
+            note(st, "talk", json!({"talk_id": talk_id, "source": source.name(), "replaced": started.replaced.as_ref().map(|r| r.talk_id.clone())}));
             st.last_tx = None;
-            save_carry(st);
+            warning = rewarn(st, talk_id);
         }
-        Ok(steps)
+        Ok((started.steps, warning))
     }
 
-    fn ban_notice(st: &mut State) {
+    /// Roblox's ban, warned about once per ban (the settings answer, Roblox's own words).
+    fn ban_warning(st: &mut State) {
+        if std::mem::replace(&mut st.ban_warned, true) {
+            return;
+        }
         let (until, reason) = st.settings.as_ref().map(|s| (s.until.clone(), s.reason.clone())).unwrap_or((Json::Null, Json::Null));
-        notice(st, "voice_banned", "Roblox has suspended voice chat on this account", json!({"until": until, "reason": reason}));
+        warn(st, "voice_banned", "Roblox has suspended voice chat on this account", json!({"until": until, "reason": reason, "roblox": {"isBanned": true, "bannedUntil": until, "banReason": reason}}));
     }
 
     // ---------------------------------------------------------------- moderation
@@ -701,7 +767,8 @@ mod imp {
         }
     }
 
-    /// Take in a settings answer: a ban or a removal from voice stops the talk and locks.
+    /// Take in a settings answer: a ban or a removal from voice stops the talk (Roblox's
+    /// state) and warns; nothing is locked on Rove's side.
     fn settings_tick(lua: &Lua, ctx: &WorldRef, st: &mut State) {
         if st.settings.is_none() {
             if let Some(s) = super::super::voice_chat::join_settings(lua).and_then(|row| Settings::from_row(&row, Instant::now())) {
@@ -717,12 +784,15 @@ mod imp {
                 if let Some(new) = row.as_ref().and_then(|r| Settings::from_row(r, Instant::now())) {
                     let was = st.settings.clone();
                     st.settings = Some(new.clone());
-                    if new.banned && !st.talk.locked().is_some_and(|c| c == "voice_banned") {
-                        let ended = st.talk.lock(now_ms(), "voice_banned", EndReason::Banned);
+                    if new.banned {
+                        let ended = st.talk.end(now_ms(), EndReason::Banned);
                         finish(lua, ctx, st, ended);
-                        ban_notice(st);
-                    } else if !new.enabled && was.is_some_and(|w| w.enabled) {
-                        moderated(lua, ctx, st, "Roblox removed this account from voice chat");
+                        ban_warning(st);
+                    } else {
+                        st.ban_warned = false;
+                        if !new.enabled && was.is_some_and(|w| w.enabled) {
+                            moderated(lua, ctx, st, "Roblox removed this account from voice chat", json!({"isVoiceEnabled": false, "isBanned": false}));
+                        }
                     }
                     status_event(st);
                 }
@@ -736,9 +806,10 @@ mod imp {
     }
 
     /// The `LocalPlayerModerated` path: mute now, ACSCleanup once (as
-    /// sendOnPlayerModeratedEvent does), leave voice, lock for the VM.
-    fn moderated(lua: &Lua, ctx: &WorldRef, st: &mut State, message: &str) {
-        let ended = st.talk.lock(now_ms(), "voice_locked", EndReason::Moderated);
+    /// sendOnPlayerModeratedEvent does), leave voice (Roblox took the account out; the
+    /// real client leaves too), warn. No Rove-side lock.
+    fn moderated(lua: &Lua, ctx: &WorldRef, st: &mut State, message: &str, roblox: Json) {
+        let ended = st.talk.end(now_ms(), EndReason::Moderated);
         finish(lua, ctx, st, ended);
         if !st.acs_sent {
             st.acs_sent = true;
@@ -748,7 +819,7 @@ mod imp {
             e.send(Command::Leave);
         }
         st.voice_state = "left";
-        notice(st, "moderated", message, json!({}));
+        warn(st, "moderated", message, json!({"roblox": roblox}));
         status_event(st);
     }
 
@@ -776,7 +847,17 @@ mod imp {
             // A new local player (first frame, or a new VM after a teleport): clips and any
             // talk belonged to the old one.
             voice_ops::clear_clips();
-            *st = State { user, since: Some(Instant::now()), voice_state: "waiting", tokens: EVENTS_PER_SECOND, talk: carried(user), ..Default::default() };
+            let c = carried(user);
+            *st = State {
+                user,
+                since: Some(Instant::now()),
+                voice_state: "waiting",
+                tokens: EVENTS_PER_SECOND,
+                warnings: c.warnings,
+                warning_count: c.count,
+                warn_on_next_talk: c.warn_on_next_talk,
+                ..Default::default()
+            };
             if let Some(dir) = crate::voice_rtc::debug_dir() {
                 let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
                 let dir = dir.join(format!("rove-voice-{user}-{t}"));
@@ -830,7 +911,6 @@ mod imp {
         talk_tick(lua, ctx, st);
         speakers_event(ctx, st);
         status_event(st);
-        save_carry(st);
     }
 
     fn talk_tick(lua: &Lua, ctx: &WorldRef, st: &mut State) {
@@ -1040,7 +1120,7 @@ mod imp {
                 }
                 st.voice_state = "failed";
                 let kind = if name == "VoiceMigration" { "migration" } else { "setup_failed" };
-                notice(st, kind, &format!("Voice stopped: the server sent {name}; Rove does not rejoin voice by itself"), json!({}));
+                warn(st, kind, &format!("Voice stopped: the server sent {name}; Rove does not rejoin voice by itself"), json!({"roblox": {"event": name}}));
             }
             ServerEvent::MuteStatus { user_id, muted, .. } => {
                 if muted {
@@ -1055,7 +1135,7 @@ mod imp {
                     if muted && !echo && (st.talk.talking() || !st.talk.server_muted()) {
                         let ended = st.talk.server_mute(now_ms());
                         finish(lua, ctx, st, ended);
-                        notice(st, "server_muted", "The game server muted you in voice chat", json!({}));
+                        warn(st, "server_muted", "The game server muted you in voice chat", json!({"roblox": {"event": "VoiceChatplayerMuteStatusChangedEvent", "userId": user_id, "muted": true}}));
                     } else if !muted {
                         st.talk.server_unmute();
                     }
@@ -1066,7 +1146,7 @@ mod imp {
             ServerEvent::SampleTagged { tag, value } => {
                 // Delivered to scripts too (remotes.rs fires it); Rove never sends the
                 // ClientToServer form.
-                notice(st, "server_tag", "The voice server tagged a sample", json!({"raw": {"tag": tag, "value": value}}));
+                warn(st, "server_tag", "The voice server tagged a sample", json!({"raw": {"tag": tag, "value": value}, "roblox": {"event": "VoiceChatSampleTaggedEventServerToClient", "tag": tag, "value": value}}));
             }
             ServerEvent::MuteStateServer { muted } => {
                 // s2 (28 Dec): this follows other players' own mute changes, so it is
@@ -1107,13 +1187,17 @@ mod imp {
     /// Play a stored clip (the API, the web app's soundboard, or a script's buffer).
     fn play(lua: &Lua, ctx: &WorldRef, st: &mut State, clip_id: &str, pcm: Arc<Vec<i16>>, talk_id: &str, source: Source) -> Result<Json, String> {
         let duration_ms = (pcm.len() / 48) as u32;
-        start_talk(lua, ctx, st, source, talk_id, Some((clip_id, duration_ms)), 0).map_err(|r| r.wire())?;
+        let (_, warning) = start_talk(lua, ctx, st, source, talk_id, Some((clip_id, duration_ms)), None).map_err(|r| r.wire())?;
         voice_ops::set_playing(Some(clip_id));
         if let Some(e) = st.engine.as_ref() {
             e.send(Command::PushPcm { pcm: pcm.to_vec(), keep: None });
         }
         status_event(st);
-        Ok(json!({"talk_id": talk_id, "duration_ms": duration_ms}))
+        let mut r = json!({"talk_id": talk_id, "duration_ms": duration_ms});
+        if let Some(w) = warning {
+            r["warning"] = w;
+        }
+        Ok(r)
     }
 
     pub(crate) fn request(lua: &Lua, ctx: &WorldRef, verb: &str, args: &Json) -> Result<Json, String> {
@@ -1157,13 +1241,18 @@ mod imp {
             }
             "ptt_start" => {
                 let talk_id = talk_id_arg(args)?;
-                let max_ms = args.get("max_ms").and_then(Json::as_u64).unwrap_or(crate::voice_talk::PTT_MAX_MS).min(crate::voice_talk::PTT_MAX_MS);
-                let steps = start_talk(lua, ctx, st, Source::Ptt, &talk_id, None, max_ms).map_err(|r| r.wire())?;
+                // No cap of Rove's own: only one the caller asks for itself.
+                let max_ms = args.get("max_ms").and_then(Json::as_u64).filter(|m| *m > 0);
+                let (steps, warning) = start_talk(lua, ctx, st, Source::Ptt, &talk_id, None, max_ms).map_err(|r| r.wire())?;
                 if !steps.is_empty() {
                     voice_ops::talk_begin(&talk_id);
                 }
                 status_event(st);
-                json!({"talk_id": talk_id, "max_ms": st.talk.current().map(|c| c.max_ms).unwrap_or(max_ms)})
+                let mut r = json!({"talk_id": talk_id, "max_ms": st.talk.current().and_then(|c| c.max_ms)});
+                if let Some(w) = warning {
+                    r["warning"] = w;
+                }
+                r
             }
             "ptt_stop" => {
                 let talk_id = args.get("talk_id").and_then(Json::as_str).unwrap_or("");
@@ -1227,8 +1316,10 @@ mod imp {
     // ---------------------------------------------------------------- executor library
 
     const SCRIPTS_OFF: &str = "Scripts can't talk on this client; turn it on in the Voice tab";
-    const MAX_SCRIPT_FILE: usize = 10 * 1024 * 1024;
-    const MAX_SCRIPT_INPUT_SECS: u64 = 60;
+    /// Memory safety for a script's WAV (the same 50 MiB as an upload).
+    const MAX_SCRIPT_FILE: usize = 50 * 1024 * 1024;
+    /// A clip is at most 10 minutes; 30 s more leaves room for the silence trimmed.
+    const MAX_SCRIPT_INPUT_SECS: u64 = 630;
 
     fn lua_err(msg: impl Into<String>) -> mlua::Error {
         mlua::Error::RuntimeError(msg.into())
@@ -1340,15 +1431,15 @@ mod imp {
                     let bytes: mlua::LuaString = readfile.call(path)?;
                     let bytes = bytes.as_bytes();
                     if bytes.len() > MAX_SCRIPT_FILE {
-                        return Err(lua_err("voice.play: the file is over 10 MiB"));
+                        return Err(lua_err("voice.play: the file is over 50 MiB"));
                     }
                     let (samples, rate, ch) = voice_dsp::read_wav(&bytes).map_err(|e| lua_err(format!("voice.play: {e}")))?;
                     // Before resampling: a low-rate file under 10 MiB can hold hours, which
-                    // would take gigabytes and stall the game at 48 kHz. 60 s leaves room
-                    // for the silence normalize_clip trims; it still caps the clip at 30 s.
+                    // would take gigabytes and stall the game at 48 kHz. 630 s leaves room
+                    // for the silence normalize_clip trims; it still caps the clip at 10 minutes.
                     let frames = samples.len() / (ch.max(1) as usize);
                     if frames as u64 > rate as u64 * MAX_SCRIPT_INPUT_SECS {
-                        return Err(lua_err(format!("voice.play: the file is over {MAX_SCRIPT_INPUT_SECS} s; a clip is at most 30 s")));
+                        return Err(lua_err(format!("voice.play: the file is over {MAX_SCRIPT_INPUT_SECS} s; a clip is at most 10 minutes")));
                     }
                     let mono = voice_dsp::to_mono_48k(&samples, rate, ch);
                     voice_dsp::normalize_clip(&mono).map_err(|e| lua_err(format!("voice.play: {e}")))?.0
@@ -1356,7 +1447,7 @@ mod imp {
                 Value::Buffer(b) => {
                     let raw = b.to_vec();
                     if raw.len() % 2 != 0 || raw.len() / 2 > voice_dsp::MAX_CLIP_SAMPLES {
-                        return Err(lua_err("voice.play: a buffer holds whole 16-bit samples, at most 30 s at 48 kHz"));
+                        return Err(lua_err("voice.play: a buffer holds whole 16-bit samples, at most 10 minutes at 48 kHz"));
                     }
                     let f: Vec<f32> = raw.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0).collect();
                     voice_dsp::normalize_clip(&f).map_err(|e| lua_err(format!("voice.play: {e}")))?.0
@@ -1483,8 +1574,6 @@ mod imp {
             assert_eq!(out[0].1[0]["$enum"]["name"], "Unmuted");
             assert_eq!(out[0].1[1], "sid");
             assert_eq!(out[1].1[0]["$enum"]["name"], "Unmuted");
-            // A second talk while this one plays is refused.
-            assert!(req(&lua, &ctx, &mut st, "ptt_start", json!({})).unwrap_err().starts_with("voice_busy"));
             assert_eq!(req(&lua, &ctx, &mut st, "status", json!({})).unwrap()["source"], "clip");
             // The engine reports the clip fed (20 frames of 10 ms) and the queue empty.
             st.capture = Some(CaptureReport { queued_ms: 200, sent_frames: 5 });
@@ -1565,28 +1654,45 @@ mod imp {
         }
 
         #[test]
-        fn a_new_vm_of_the_same_account_keeps_the_airtime_spent() {
+        fn a_new_talk_replaces_the_one_playing_without_a_mute() {
             let _g = on();
             let (lua, ctx) = setup();
             let mut st = connected();
             voice_ops::test_store("c_0123456789ab", &[1000; 48_000]);
-            req(&lua, &ctx, &mut st, "play", json!({"clip":"c_0123456789ab"})).unwrap();
-            save_carry(&st);
-            // The next VM (a teleport) of user 19 starts from the carried limits: the
-            // transition a moment ago still counts, and so does the airtime.
-            let n = carried(19);
-            assert!(!n.talking());
-            assert!(n.airtime_left(now_ms()) <= crate::voice_talk::AIRTIME_BUDGET_MS);
-            let mut st2 = State { talk: n, ..connected() };
-            voice_ops::test_store("c_0123456789ab", &[1000; 48_000]);
-            let e = req(&lua, &ctx, &mut st2, "play", json!({"clip":"c_0123456789ab"})).unwrap_err();
-            assert!(e.starts_with("voice_rate_limited"), "{e}");
-            // Another account starts fresh.
-            assert!(carried(20).start(now_ms(), Conditions { send_engine: true, eligible: Some(true), banned: false, connected: true }, Source::Ptt, "t_x", None, 1000).is_ok());
+            voice_ops::test_store("c_bbbbbbbbbbbb", &[1000; 9_600]);
+            req(&lua, &ctx, &mut st, "play", json!({"clip":"c_0123456789ab","talk_id":"t_a"})).unwrap();
+            sent(&mut st);
+            // Straight away, again and again: no spacing, no budget.
+            req(&lua, &ctx, &mut st, "play", json!({"clip":"c_bbbbbbbbbbbb","talk_id":"t_b"})).unwrap();
+            assert!(sent(&mut st).is_empty(), "the microphone stayed open: no mute or unmute events");
+            assert_eq!(events(&mut st, "tx_end")[0], json!({"type":"tx_end","talk_id":"t_a","source":"clip","played_ms":0,"reason":"replaced"}));
+            let r = req(&lua, &ctx, &mut st, "ptt_start", json!({"talk_id":"t_p"})).unwrap();
+            assert_eq!(r["max_ms"], Json::Null, "push-to-talk has no cap of Rove's own");
+            assert_eq!(st.talk.current().unwrap().source, Source::Ptt);
+            for i in 0..20 {
+                req(&lua, &ctx, &mut st, "play", json!({"clip":"c_bbbbbbbbbbbb","talk_id":format!("t_r{i}")})).unwrap();
+            }
+            assert_eq!(st.talk.current().unwrap().talk_id, "t_r19");
+            assert!(sent(&mut st).is_empty());
+            let s = req(&lua, &ctx, &mut st, "status", json!({})).unwrap();
+            assert!(s.get("airtime_left_ms").is_none() && s.get("locked").is_none(), "{s}");
         }
 
         #[test]
-        fn a_ban_answer_stops_the_talk_and_locks_voice() {
+        fn warnings_carry_over_to_the_next_vm_of_the_account() {
+            let _g = on();
+            let (lua, ctx) = setup();
+            let mut st = connected();
+            receive_inner(&lua, &ctx, &mut st, "VoiceChatplayerMuteStatusChangedEvent", &[json!(19), json!(true), json!("sid")]);
+            assert_eq!(st.warnings.len(), 1);
+            let c = carried(19);
+            assert_eq!((c.warnings.len(), c.count, c.warn_on_next_talk), (1, 1, true));
+            assert_eq!(c.warnings[0]["kind"], "server_muted");
+            assert!(carried(20).warnings.is_empty(), "another account starts clean");
+        }
+
+        #[test]
+        fn a_ban_answer_stops_the_talk_and_warns_without_a_lock() {
             let _g = on();
             let (lua, ctx) = setup();
             let mut st = connected();
@@ -1596,19 +1702,37 @@ mod imp {
             st.settings_pending = Some(slot);
             settings_tick(&lua, &ctx, &mut st);
             assert!(!st.talk.talking());
-            assert_eq!(st.talk.locked(), Some("voice_banned"));
             assert_eq!(events(&mut st, "tx_end")[0]["reason"], "banned");
-            let n = events(&mut st, "notice");
-            assert_eq!((n[0]["kind"].clone(), n[0]["reason"].clone()), (json!("voice_banned"), json!(7)));
+            let w = events(&mut st, "warning");
+            assert_eq!(w.len(), 1);
+            assert_eq!((w[0]["kind"].clone(), w[0]["reason"].clone()), (json!("voice_banned"), json!(7)));
+            assert_eq!(w[0]["roblox"], json!({"isBanned": true, "bannedUntil": {"Seconds": 1}, "banReason": 7}));
+            assert!(w[0]["at"].as_u64().unwrap() > 1_700_000_000_000);
+            // The older notice form goes out too.
+            assert_eq!(events(&mut st, "notice")[0]["kind"], "voice_banned");
             assert!(sent(&mut st).iter().any(|(n, a)| n == "VoiceChatPlayerMuteStateChangedClientToServer" && a[0]["$enum"]["name"] == "Muted"));
-            std::thread::sleep(Duration::from_millis(520));
+            // While Roblox says banned it can't transmit (Roblox's state), and that is
+            // warned about once, not on every try.
             assert!(req(&lua, &ctx, &mut st, "ptt_start", json!({})).unwrap_err().starts_with("voice_banned"));
-            // The person saw the notice: only now is informed-of-ban posted (no account here).
+            assert_eq!(events(&mut st, "warning").len(), 1);
+            let s = req(&lua, &ctx, &mut st, "status", json!({})).unwrap();
+            assert_eq!((s["banned"].clone(), s["warnings"][0]["kind"].clone(), s["warning_count"].clone()), (json!(true), json!("voice_banned"), json!(1)));
+            // The person saw the warning: only now is informed-of-ban posted (no account here).
             assert!(req(&lua, &ctx, &mut st, "ack_ban", json!({})).unwrap_err().starts_with("voice_unavailable"));
+            // Roblox lifts it: talking works at once, and the first talk shows the warning again.
+            st.settings_pending = Some(Arc::new(Mutex::new(Some(Some(json!({"isVoiceEnabled": true, "isBanned": false}))))));
+            settings_tick(&lua, &ctx, &mut st);
+            let r = req(&lua, &ctx, &mut st, "ptt_start", json!({"talk_id":"t_c"})).unwrap();
+            assert_eq!((r["warning"]["kind"].clone(), r["warning"]["repeat"].clone(), r["warning"]["talk_id"].clone()), (json!("voice_banned"), json!(true), json!("t_c")));
+            assert_eq!(events(&mut st, "warning").len(), 2);
+            // Only the first talk after it.
+            req(&lua, &ctx, &mut st, "ptt_stop", json!({})).unwrap();
+            st.talk.end(now_ms(), EndReason::Stopped);
+            assert!(req(&lua, &ctx, &mut st, "ptt_start", json!({"talk_id":"t_d"})).unwrap().get("warning").is_none());
         }
 
         #[test]
-        fn removal_from_voice_sends_acs_cleanup_once_and_leaves() {
+        fn removal_from_voice_sends_acs_cleanup_once_leaves_and_warns() {
             let _g = on();
             let (lua, ctx) = setup();
             let mut st = connected();
@@ -1622,12 +1746,17 @@ mod imp {
             let names: Vec<String> = sent(&mut st).into_iter().map(|(n, _)| n).collect();
             assert_eq!(names.iter().filter(|n| *n == "ACSCleanup").count(), 1, "{names:?}");
             assert_eq!(st.voice_state, "left");
-            assert_eq!(st.talk.locked(), Some("voice_locked"));
-            assert_eq!(events(&mut st, "notice")[0]["kind"], "moderated");
+            assert_eq!(events(&mut st, "tx_end")[0]["reason"], "moderated");
+            let w = events(&mut st, "warning");
+            assert_eq!((w[0]["kind"].clone(), w[0]["message"].clone()), (json!("moderated"), json!("Roblox removed this account from voice chat")));
+            assert_eq!(w[0]["roblox"]["isVoiceEnabled"], false);
+            // Roblox turned voice off for the account (its doing, not a Rove lock): a talk
+            // can't go until Roblox turns it on again.
+            assert!(req(&lua, &ctx, &mut st, "ptt_start", json!({})).unwrap_err().starts_with("voice_not_eligible"));
         }
 
         #[test]
-        fn server_mutes_of_our_own_player_stop_and_hold_talks() {
+        fn server_mutes_of_our_own_player_stop_talks_until_unmuted_and_warn() {
             let _g = on();
             let (lua, ctx) = setup();
             let mut st = connected();
@@ -1641,15 +1770,29 @@ mod imp {
             receive_inner(&lua, &ctx, &mut st, "VoiceChatplayerMuteStatusChangedEvent", &[json!(19), json!(true), json!("sid")]);
             assert!(!st.talk.talking());
             assert_eq!(events(&mut st, "tx_end")[0]["reason"], "server_muted");
-            assert_eq!(events(&mut st, "notice")[0]["kind"], "server_muted");
-            std::thread::sleep(Duration::from_millis(520));
-            assert!(req(&lua, &ctx, &mut st, "ptt_start", json!({})).unwrap_err().starts_with("voice_locked"));
+            let w = events(&mut st, "warning");
+            assert_eq!((w[0]["kind"].clone(), w[0]["roblox"]["muted"].clone()), (json!("server_muted"), json!(true)));
+            assert!(req(&lua, &ctx, &mut st, "ptt_start", json!({})).unwrap_err().starts_with("voice_server_muted"));
+            assert_eq!(req(&lua, &ctx, &mut st, "status", json!({})).unwrap()["server_muted"], true);
             receive_inner(&lua, &ctx, &mut st, "VoiceChatplayerMuteStatusChangedEvent", &[json!(19), json!(false), json!("sid")]);
-            assert!(req(&lua, &ctx, &mut st, "ptt_start", json!({})).is_ok());
+            // No wait after an unmute, and the talk carries the warning again.
+            let r = req(&lua, &ctx, &mut st, "ptt_start", json!({"talk_id":"t_t"})).unwrap();
+            assert_eq!((r["warning"]["kind"].clone(), r["warning"]["repeat"].clone()), (json!("server_muted"), json!(true)));
+            // Muted again and again: every time a warning, never a lock.
+            for _ in 0..4 {
+                // (Not within a second of Rove's own mute, which would be its echo.)
+                st.own_mute_at = None;
+                receive_inner(&lua, &ctx, &mut st, "VoiceChatplayerMuteStatusChangedEvent", &[json!(19), json!(true), json!("sid")]);
+                receive_inner(&lua, &ctx, &mut st, "VoiceChatplayerMuteStatusChangedEvent", &[json!(19), json!(false), json!("sid")]);
+            }
+            assert!(req(&lua, &ctx, &mut st, "ptt_start", json!({"talk_id":"t_u"})).is_ok());
             receive_inner(&lua, &ctx, &mut st, "VoiceChatSampleTaggedEventServerToClient", &[json!(3), json!("x")]);
-            let tag = events(&mut st, "notice").into_iter().find(|n| n["kind"] == "server_tag").unwrap();
+            let tag = events(&mut st, "warning").into_iter().find(|n| n["kind"] == "server_tag").unwrap();
             assert_eq!(tag["raw"], json!({"tag": 3, "value": "x"}));
             assert!(!sent(&mut st).iter().any(|(n, _)| n == "VoiceChatSampleTaggedEventClientToServer"));
+            let s = req(&lua, &ctx, &mut st, "status", json!({})).unwrap();
+            assert_eq!(s["warnings"].as_array().unwrap().len(), 5, "the status shows the newest five");
+            assert_eq!(s["warnings"][4]["kind"], "server_tag");
         }
 
         #[test]
@@ -1701,7 +1844,7 @@ mod imp {
             *state(&lua).borrow_mut() = connected();
             state(&lua).borrow_mut().talk.scripts_may_talk = true;
             install(&lua, &ctx).unwrap();
-            // 2 hours of 8-bit mono at 1 kHz is 7.2 MB: under the 10 MiB file cap, but 345 M
+            // 2 hours of 8-bit mono at 1 kHz is 7.2 MB: under the 50 MiB file cap, but 345 M
             // samples at 48 kHz.
             let (rate, n) = (1_000u32, 7_200_000u32);
             let mut wav = Vec::new();
@@ -1723,7 +1866,7 @@ mod imp {
             let started = Instant::now();
             let r: mlua::Result<String> = lua.load("return voice.play('long.wav')").eval();
             let e = r.unwrap_err().to_string();
-            assert!(e.contains("over 60 s"), "{e}");
+            assert!(e.contains("over 630 s"), "{e}");
             assert!(started.elapsed() < Duration::from_secs(5), "it resampled first");
             assert!(!state(&lua).borrow().talk.talking());
         }
