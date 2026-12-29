@@ -1,0 +1,31 @@
+# Rove voice on macOS arm64: libwebrtc M154 (branch-heads/8037) against OpenSSL 3.5.0, the
+# same TLS library and version the real 0.751 client links. The SDK's libc++
+# (use_custom_libcxx=false), so the archive links into Rust with plain -lc++;
+# mac_deployment_target is the desktop app's minimumSystemVersion (build-libwebrtc.sh
+# fills it in from MACOSX_DEPLOYMENT_TARGET, default 12.0). The SDK is xcrun's default
+# macosx SDK (build/config/apple/sdk_info.py links it into the out dir; an absolute
+# mac_sdk_path breaks gn gen); build-libwebrtc.sh records which one in build-info.txt.
+is_debug = false
+is_component_build = false
+target_os = "mac"
+target_cpu = "arm64"
+mac_deployment_target = "@MAC_DEPLOYMENT_TARGET@"
+rtc_build_ssl = false
+rtc_ssl_root = "@OPENSSL_INCLUDE@"
+libsrtp_build_boringssl = false
+libsrtp_ssl_root = "@OPENSSL_INCLUDE@"
+use_custom_libcxx = false
+use_siso = false
+use_remoteexec = false
+clang_use_chrome_plugins = false
+treat_warnings_as_errors = false
+symbol_level = 0
+enable_dsyms = false
+rtc_include_tests = false
+rtc_build_examples = false
+rtc_build_tools = false
+rtc_enable_protobuf = false
+rtc_include_internal_audio_device = false
+rtc_use_h264 = false
+enable_libaom = false
+rtc_include_dav1d_in_internal_decoder_factory = false
