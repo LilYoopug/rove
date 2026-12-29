@@ -57,9 +57,9 @@ echo "built $OUT/librove_lwrtc.a"
 # Other targets (not built yet; what they need):
 # - macOS arm64/x64: target_os="mac", use_custom_libcxx=false links the system libc++;
 #   OpenSSL 3.5 static per arch; frameworks as in build.rs.
-# - Windows x64: clang-cl from the checkout, use_custom_libcxx=false (MSVC STL),
-#   is_clang=true; OpenSSL built `no-legacy no-module no-apps` (see rbx-rtcio CI notes);
-#   rtc_include_internal_audio_device=false keeps the WASAPI/CoreAudio ADM out.
+# - Windows x64: built by build-libwebrtc-win.ps1 (args-win-x64.gn): clang-cl from the
+#   checkout, MSVC STL, static CRT, OpenSSL 3.5.0 `VC-WIN64A no-shared no-legacy no-module
+#   no-apps`; out: rove_lwrtc.lib.
 # - Android arm64: target_os="android" with the checkout's NDK (checkout_android=True,
 #   +~10 GB); link c++_shared.
 # The shim itself is portable C++ (no OS calls besides std::thread).

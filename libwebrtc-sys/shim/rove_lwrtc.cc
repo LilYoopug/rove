@@ -41,6 +41,9 @@
 #include "rtc_base/logging.h"
 #include "rtc_base/network.h"
 #include "rtc_base/ssl_adapter.h"
+#if defined(WEBRTC_WIN)
+#include <winsock2.h>
+#endif
 #include "rtc_base/thread.h"
 
 // call/version.cc of the tree this is built from (internal linkage there, so copied).
@@ -532,7 +535,15 @@ const char* rlw_version(void) { return ROVE_LWRTC_STAMP; }
 rlw_engine* rlw_engine_new(const char* field_trials, const char* ignore_networks, rlw_event_cb cb,
                            void* user) {
   static std::once_flag ssl_once;
-  std::call_once(ssl_once, [] { webrtc::InitializeSSL(); });
+  std::call_once(ssl_once, [] {
+#if defined(WEBRTC_WIN)
+    // libwebrtc's sockets need Winsock started, and nothing in the engine starts it (an app
+    // that opened a socket first did it by luck). Balanced by nothing: it lasts the process.
+    WSADATA wsa;
+    WSAStartup(MAKEWORD(2, 2), &wsa);
+#endif
+    webrtc::InitializeSSL();
+  });
   auto* w = new rlw_engine();
   Engine& e = w->e;
   e.cb = cb;

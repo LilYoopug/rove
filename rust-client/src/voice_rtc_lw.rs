@@ -265,7 +265,70 @@ pub fn other_interfaces() -> Vec<String> {
     names.into_iter().filter(|(n, s)| !s && n != "lo").map(|(n, _)| n).collect()
 }
 
-#[cfg(not(unix))]
+/// The Windows twin of the rule above. libwebrtc's Windows network list (release builds,
+/// `BasicNetworkManager::CreateNetworks`) names each network by the position of its adapter
+/// among the adapters that are up, in `GetAdaptersAddresses` order ("0", "1", ...; the
+/// friendly name only in debug builds), so the ignore list holds those positions for every
+/// adapter that is up but does not carry the route to the internet (`GetBestInterfaceEx`),
+/// such as Hyper-V/VirtualBox host adapters, VPNs and spare NICs. The enumeration uses
+/// libwebrtc's own flags so the positions line up. (No packet is sent.)
+#[cfg(windows)]
+pub fn other_interfaces() -> Vec<String> {
+    use windows_sys::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, NO_ERROR};
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetAdaptersAddresses, GetBestInterfaceEx, GAA_FLAG_INCLUDE_PREFIX, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST, IF_TYPE_SOFTWARE_LOOPBACK, IP_ADAPTER_ADDRESSES_LH,
+    };
+    use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_UNSPEC, SOCKADDR, SOCKADDR_IN};
+    let mut best: u32 = 0;
+    unsafe {
+        let mut dst: SOCKADDR_IN = std::mem::zeroed();
+        dst.sin_family = AF_INET;
+        dst.sin_port = 53u16.to_be();
+        dst.sin_addr.S_un.S_addr = u32::from_ne_bytes([8, 8, 8, 8]);
+        if GetBestInterfaceEx(&dst as *const SOCKADDR_IN as *const SOCKADDR, &mut best) != NO_ERROR {
+            return vec![];
+        }
+    }
+    let flags = GAA_FLAG_SKIP_DNS_SERVER | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_INCLUDE_PREFIX;
+    let mut adapters: Vec<(u32, bool, bool)> = Vec::new();
+    unsafe {
+        let mut size: u32 = 16384;
+        let mut buf: Vec<u64> = Vec::new();
+        let mut ret = ERROR_BUFFER_OVERFLOW;
+        for _ in 0..4 {
+            buf = vec![0u64; (size as usize).div_ceil(8)];
+            ret = GetAdaptersAddresses(AF_UNSPEC as u32, flags, std::ptr::null(), buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH, &mut size);
+            if ret != ERROR_BUFFER_OVERFLOW {
+                break;
+            }
+        }
+        if ret != NO_ERROR {
+            return vec![];
+        }
+        let mut cur = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
+        while !cur.is_null() {
+            let a = &*cur;
+            adapters.push((a.Anonymous1.Anonymous.IfIndex, a.OperStatus == IfOperStatusUp, a.IfType == IF_TYPE_SOFTWARE_LOOPBACK));
+            cur = a.Next;
+        }
+    }
+    windows_ignore_names(&adapters, best)
+}
+
+/// libwebrtc's Windows network names for `(IfIndex, up, loopback)` adapters in enumeration
+/// order, minus the one carrying the default route (`best`) and loopback. Empty when no up
+/// adapter carries it (then nothing is ignored, as on Unix).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn windows_ignore_names(adapters: &[(u32, bool, bool)], best: u32) -> Vec<String> {
+    let up: Vec<(usize, &(u32, bool, bool))> = adapters.iter().filter(|a| a.1).enumerate().collect();
+    if !up.iter().any(|(_, a)| a.0 == best) {
+        return vec![];
+    }
+    up.into_iter().filter(|(_, a)| a.0 != best && !a.2).map(|(i, _)| i.to_string()).collect()
+}
+
+#[cfg(not(any(unix, windows)))]
 pub fn other_interfaces() -> Vec<String> {
     vec![]
 }
@@ -508,6 +571,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn windows_ignore_list_names_up_adapters_by_position_except_the_default_route() {
+        // (IfIndex, up, loopback) in GetAdaptersAddresses order: a down Wi-Fi, the route
+        // NIC, a VirtualBox host adapter, loopback. Down adapters take no position.
+        let a = [(7, false, false), (4, true, false), (11, true, false), (1, true, true)];
+        assert_eq!(windows_ignore_names(&a, 4), vec!["1".to_string()]);
+        assert_eq!(windows_ignore_names(&a, 11), vec!["0".to_string()]);
+        // The route adapter is not among the up ones: ignore nothing.
+        assert!(windows_ignore_names(&a, 7).is_empty());
+        assert!(windows_ignore_names(&a, 99).is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_other_interfaces_keeps_one_up_adapter() {
+        // Whatever this host has, the list never names every up adapter.
+        let names = other_interfaces();
+        eprintln!("ignored on this host: {names:?}");
+        assert!(names.iter().all(|n| n.parse::<usize>().is_ok()), "{names:?}");
+    }
+
+    #[test]
     fn munge_replaces_only_the_first_opus_fmtp() {
         let sdp = "m=audio 9 x 111\r\na=fmtp:111 minptime=10;useinbandfec=1\r\nm=audio 9 x 111\r\na=fmtp:111 minptime=10;useinbandfec=1\r\n";
         let m = roblox_munge(sdp);
@@ -519,17 +603,21 @@ mod tests {
     /// role differs from Janus's), and the real Rove engine driven through its commands.
     /// Run with `-- --ignored lw_wire_harness` (needs /usr/bin/turnserver; set
     /// ROVE_HARNESS_IP to a non-loopback address of this host). Capture with
-    /// `tcpdump -i any -w x.pcap udp port 3479`.
+    /// `tcpdump -i any -w x.pcap udp port 3479`. Where there is no coturn (Windows), run it
+    /// on another host with the same arguments and set ROVE_HARNESS_EXTERNAL_TURN=1 with
+    /// ROVE_HARNESS_IP = that host's address.
     #[test]
     #[ignore]
     fn lw_wire_harness() {
         let ip = std::env::var("ROVE_HARNESS_IP").expect("ROVE_HARNESS_IP");
         let secs: u64 = std::env::var("ROVE_HARNESS_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(20);
-        let mut turn = std::process::Command::new("turnserver")
-            .args(["-n", "--listening-ip", &ip, "--relay-ip", &ip, "--listening-port", "3479", "--allow-loopback-peers", "--lt-cred-mech", "--user", "rove:harness", "--realm", "rbx", "--no-tcp", "--no-tls", "--no-dtls", "--no-cli", "--min-port", "50000", "--max-port", "50100", "--log-file", "stdout", "--simple-log"])
-            .stdout(std::process::Stdio::null())
-            .spawn()
-            .expect("turnserver");
+        let mut turn = (std::env::var("ROVE_HARNESS_EXTERNAL_TURN").as_deref() != Ok("1")).then(|| {
+            std::process::Command::new("turnserver")
+                .args(["-n", "--listening-ip", &ip, "--relay-ip", &ip, "--listening-port", "3479", "--allow-loopback-peers", "--lt-cred-mech", "--user", "rove:harness", "--realm", "rbx", "--no-tcp", "--no-tls", "--no-dtls", "--no-cli", "--min-port", "50000", "--max-port", "50100", "--log-file", "stdout", "--simple-log"])
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .expect("turnserver")
+        });
         std::thread::sleep(Duration::from_millis(500));
         let (stx, srx) = channel::<lw::Ev>();
         let stx = Mutex::new(stx);
@@ -633,7 +721,9 @@ mod tests {
         let _ = next(&e, secs, &|_| false);
         e.send(Command::Leave);
         let _ = next(&e, 2, &|_| false);
-        let _ = turn.kill();
+        if let Some(t) = turn.as_mut() {
+            let _ = t.kill();
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 
