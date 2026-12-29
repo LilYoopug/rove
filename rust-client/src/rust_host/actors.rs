@@ -411,6 +411,27 @@ pub(crate) fn foreign_connections(
     Ok(result)
 }
 
+/// Whether a live Actor VM has a script connection or waiter on `signal_name`
+/// of `instance_id`. A RemoteEvent queues a server event only when no VM has
+/// one (0.751 keeps one OnClientEvent signal per RemoteEvent).
+pub(crate) fn any_actor_has_connections(root_lua: &Lua, instance_id: &str, signal_name: &str) -> bool {
+    if actor_id(root_lua).is_some() {
+        return false;
+    }
+    let Some(runtime) = root_lua.app_data_ref::<RuntimeRef>().map(|r| r.clone()) else {
+        return false;
+    };
+    let actors = match runtime.try_borrow() {
+        Ok(runtime) => runtime.actors.values().cloned().collect::<Vec<_>>(),
+        Err(_) => return false,
+    };
+    actors.iter().any(|actor| {
+        actor.try_borrow().is_ok_and(|actor| {
+            signals::has_connections(&actor.lua, &actor.world, instance_id, signal_name).unwrap_or(false)
+        })
+    })
+}
+
 /// The Actor side of an executor `firesignal` called in the root VM: every Actor
 /// VM whose world has the instance runs the connections it made to that signal,
 /// queued in its own threads. Arguments cross like any event between VMs: copied
@@ -2214,6 +2235,7 @@ fn ensure_actor_inner(
         comm_channels,
         memory_limit,
     )?));
+    super::remotes::share_event_backlog(root_lua, &actor.borrow().lua);
     if let Some(before) = diag_before {
         let after = crate::memory_diagnostics::thread_heap_used_bytes();
         let vm = actor.borrow();
