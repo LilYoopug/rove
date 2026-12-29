@@ -364,3 +364,181 @@ fn removal_and_wait_rounds_let_go_of_what_nothing_reaches() {
         );
     }
 }
+
+/// What a script still holds of a removed tree whose root nothing holds
+/// (real 0.751 client, probes t3held2-4, 29 Dec 2026): the held instance
+/// keeps itself and what is under it, and reads a nil Parent once the
+/// ancestors are let go of, with no AncestryChanged, Parent or Destroying
+/// signal; its siblings and the root go. When the script lets go of it too,
+/// it goes.
+#[test]
+fn a_held_child_keeps_only_itself_and_what_is_under_it() {
+    for behavior in [IMMEDIATE, DEFERRED] {
+        let (lua, ctx, sched) = runtime(behavior);
+        receive(
+            &lua,
+            &ctx,
+            json!([
+                {"kind":"create","node":{"id":"m","class_name":"Model","name":"House","parent":"ws","properties":{}}},
+                {"kind":"create","node":{"id":"s1","class_name":"Part","name":"S1","parent":"m","properties":{}}},
+                {"kind":"create","node":{"id":"s2","class_name":"Part","name":"S2","parent":"m","properties":{}}},
+                {"kind":"create","node":{"id":"s3","class_name":"Part","name":"S3","parent":"m","properties":{}}},
+                {"kind":"create","node":{"id":"t","class_name":"Folder","name":"T","parent":"s2","properties":{}}},
+                {"kind":"create","node":{"id":"w","class_name":"Weld","name":"W","parent":"s2",
+                    "properties":{"Part0":{"$ref":"s2"},"Part1":{"$ref":"s1"}}}}
+            ]),
+        );
+        lua.load(
+            r#"
+            local house = workspace.House
+            held = house.S2
+            weak = setmetatable({ house = house, s1 = house.S1 }, { __mode = "v" })
+            house = nil
+        "#,
+        )
+        .exec()
+        .unwrap();
+        receive(&lua, &ctx, json!([{"kind":"remove","id":"m"}]));
+        pump(&lua, &sched);
+        // The removal itself: the held part is still under the house.
+        assert_eq!(eval(&lua, "return held.Parent.Name .. ' ' .. tostring(held.Parent.Parent)"), "House nil", "behavior {behavior}");
+        lua.load(
+            r#"
+            W("anc", held.AncestryChanged)
+            W("par", held:GetPropertyChangedSignal("Parent"))
+            W("des", held.Destroying)
+            took()
+        "#,
+        )
+        .exec()
+        .unwrap();
+        lua.gc_collect().unwrap();
+        lua.gc_collect().unwrap();
+        assert_eq!(world::retire_unreachable_removals(&lua, &ctx), 3, "behavior {behavior}: the house, S1 and S3");
+        pump(&lua, &sched);
+        assert_eq!(
+            eval(
+                &lua,
+                "local kids = {} for _, c in held:GetChildren() do table.insert(kids, c.Name) end table.sort(kids)
+                 return tostring(held.Parent) .. ' ' .. table.concat(kids, ',') .. ' ' .. held.Name .. ' [' .. took() .. '] '
+                    .. statuses({'anc', 'par', 'des'})"
+            ),
+            "nil T,W S2 [] anc=s par=s des=s",
+            "behavior {behavior}: cut loose silently, its subtree whole"
+        );
+        lua.gc_collect().unwrap();
+        lua.gc_collect().unwrap();
+        assert_eq!(eval(&lua, "return tostring(weak.house) .. ' ' .. tostring(weak.s1)"), "nil nil", "behavior {behavior}");
+        {
+            let world = ctx.borrow();
+            assert!(world.received_detached.contains("s2"), "behavior {behavior}");
+            assert!(!world.received_detached.contains("m"), "behavior {behavior}");
+            assert_eq!(world.removal_counts.split_roots, 1);
+            assert_eq!((world.removal_counts.held_roots, world.removal_counts.held_nodes), (1, 3));
+            for id in ["m", "s1", "s3"] {
+                assert!(!world.nodes.is_live(id), "behavior {behavior}: {id}");
+            }
+            for id in ["s2", "t", "w"] {
+                assert!(world.nodes.is_live(id), "behavior {behavior}: {id}");
+            }
+        }
+        // Holding on: nothing more goes.
+        assert_eq!(world::retire_unreachable_removals(&lua, &ctx), 0, "behavior {behavior}");
+        // Let go of: the rest goes, with what waited on it.
+        lua.load("held = nil threads = {}").exec().unwrap();
+        lua.gc_collect().unwrap();
+        lua.gc_collect().unwrap();
+        assert_eq!(world::retire_unreachable_removals(&lua, &ctx), 3, "behavior {behavior}: S2, T and W");
+        assert!(ctx.borrow().received_detached.is_empty(), "behavior {behavior}");
+        let destroyed = ctx.borrow().nodes.destroyed_ids();
+        ctx.borrow_mut().forget_destroyed(&destroyed);
+        for id in ["m", "s1", "s2", "s3", "t", "w"] {
+            assert!(!ctx.borrow().nodes.contains_key(id), "behavior {behavior}: {id} forgotten");
+        }
+    }
+}
+
+/// A held part of a removed character keeps the whole character (real 0.751
+/// client, probe t3held: the old character's Head, held after a respawn,
+/// still reads the model with all its children).
+#[test]
+fn a_held_part_of_a_removed_character_keeps_the_character_whole() {
+    let (lua, ctx, sched) = runtime(DEFERRED);
+    receive(
+        &lua,
+        &ctx,
+        json!([
+            {"kind":"create","node":{"id":"npc","class_name":"Model","name":"Npc","parent":"ws","properties":{}}},
+            {"kind":"create","node":{"id":"npc_head","class_name":"Part","name":"Head","parent":"npc","properties":{}}},
+            {"kind":"create","node":{"id":"npc_torso","class_name":"Part","name":"Torso","parent":"npc","properties":{}}},
+            {"kind":"create","node":{"id":"npc_hum","class_name":"Humanoid","name":"Humanoid","parent":"npc","properties":{}}}
+        ]),
+    );
+    lua.load("held = workspace.Npc.Head").exec().unwrap();
+    receive(&lua, &ctx, json!([{"kind":"remove","id":"npc"}]));
+    pump(&lua, &sched);
+    lua.gc_collect().unwrap();
+    lua.gc_collect().unwrap();
+    assert_eq!(world::retire_unreachable_removals(&lua, &ctx), 0);
+    assert_eq!(eval(&lua, "return held.Parent.Name .. ' ' .. #held.Parent:GetChildren()"), "Npc 3");
+    assert_eq!(ctx.borrow().removal_counts.held_nodes, 4);
+    assert_eq!(ctx.borrow().removal_counts.whole_humanoid, [1, 4]);
+    assert_eq!(ctx.borrow().removal_counts.whole_root_held, [0, 0]);
+}
+
+/// Brookhaven-like soak: round after round the server sends houses and
+/// removes them again, and a script keeps one part of every house for good
+/// (a connection whose function captures it, a table of doors). Only what is
+/// held stays: the instance records grow by the held parts alone, not by
+/// whole houses (before 29 Dec each kept house stayed whole: about 4k extra
+/// records per 10 min in Brookhaven).
+#[test]
+fn removed_houses_with_one_held_part_release_the_rest() {
+    const HOUSES: usize = 20;
+    const PARTS: usize = 30;
+    const ROUNDS: usize = 8;
+    let (lua, ctx, sched) = runtime(DEFERRED);
+    lua.load("keep = {}").exec().unwrap();
+    let mut records = Vec::new();
+    for round in 0..ROUNDS {
+        let mut create = Vec::new();
+        for h in 0..HOUSES {
+            let id = format!("h{round}_{h}");
+            create.push(json!({"kind":"create","node":{"id":id,"class_name":"Model","name":"House","parent":"ws","properties":{}}}));
+            for p in 0..PARTS {
+                let name = if p == 7 { "Door" } else { "Wall" };
+                create.push(json!({"kind":"create","node":{"id":format!("{id}_p{p}"),"class_name":"Part","name":name,"parent":id,"properties":{}}}));
+            }
+        }
+        receive(&lua, &ctx, Json::Array(create));
+        lua.load(
+            "for _, m in workspace:GetChildren() do if m.Name == 'House' then
+                local door = m.Door
+                door.Touched:Connect(function() return door end)
+                table.insert(keep, door)
+            end end",
+        )
+        .exec()
+        .unwrap();
+        pump(&lua, &sched);
+        let removes: Vec<Json> = (0..HOUSES).map(|h| json!({"kind":"remove","id":format!("h{round}_{h}")})).collect();
+        receive(&lua, &ctx, Json::Array(removes));
+        pump(&lua, &sched);
+        lua.gc_collect().unwrap();
+        lua.gc_collect().unwrap();
+        world::retire_unreachable_removals(&lua, &ctx);
+        let destroyed = ctx.borrow().nodes.destroyed_ids();
+        ctx.borrow_mut().forget_destroyed(&destroyed);
+        records.push(ctx.borrow().nodes.len());
+    }
+    let growth = records[ROUNDS - 1] - records[0];
+    // What a held door keeps under it (the TouchTransmitter its Touched connection made).
+    let under = eval(&lua, "local n = {} for _, d in keep[1]:GetDescendants() do table.insert(n, d.ClassName) end return table.concat(n, ',')");
+    let per_door = 1 + under.split(',').filter(|s| !s.is_empty()).count();
+    eprintln!("RAM_T3_SOAK records per round {records:?} growth {growth} over {} rounds; each door keeps [{under}]", ROUNDS - 1);
+    // Every round leaves its 20 doors (held for good), with what is under
+    // them, and nothing else (8a687fcde: whole houses, 640 records a round).
+    assert_eq!(growth, HOUSES * (ROUNDS - 1) * per_door, "{records:?}");
+    assert!(per_door <= 2, "{under}");
+    assert_eq!(eval(&lua, "return tostring(#keep) .. ' ' .. tostring(keep[1].Parent) .. ' ' .. keep[#keep].Name"), format!("{} nil Door", HOUSES * ROUNDS));
+}
