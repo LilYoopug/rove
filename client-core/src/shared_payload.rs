@@ -104,7 +104,34 @@ impl SharedPayload {
     pub fn is_compressed(&self) -> bool {
         matches!(&self.storage, Storage::Zstd(_))
     }
+
+    /// Payload bytes held in process memory. A payload paged to the private
+    /// property file counts 0 here: its bytes are on disk (page cache), and
+    /// only this struct stays resident. The difference between
+    /// `stored_bytes` and this is what paging keeps out of RSS.
+    pub fn resident_bytes(&self) -> usize {
+        match &self.storage {
+            Storage::Raw(bytes) | Storage::Zstd(bytes) => match bytes {
+                StoredBytes::Memory(memory) => memory.len(),
+                #[cfg(any(unix, windows))]
+                StoredBytes::Paged { .. } => 0,
+            },
+        }
+    }
+
+    /// Whether the retained representation lives in the private property file.
+    pub fn is_paged(&self) -> bool {
+        match &self.storage {
+            Storage::Raw(bytes) | Storage::Zstd(bytes) => !matches!(bytes, StoredBytes::Memory(_)),
+        }
+    }
 }
+
+/// Fixed resident cost of one dictionary entry besides its payload bytes: the
+/// `Arc<SharedPayload>` allocation (two counters + the struct) and the map slot
+/// (16-byte key + pointer). Allocator rounding and hash-table slack come on top.
+pub const SHARED_ENTRY_OVERHEAD_BYTES: usize =
+    2 * std::mem::size_of::<usize>() + std::mem::size_of::<SharedPayload>() + 16 + std::mem::size_of::<usize>();
 
 pub(crate) fn digest_raw(raw: &[u8]) -> [u8; 16] {
     type Blake2b128 = Blake2b<U16>;
@@ -188,6 +215,12 @@ mod tests {
         assert_eq!(payload.digest(), digest_raw(&raw));
         assert_eq!(payload.len(), raw.len());
         assert_eq!(payload.stored_bytes(), raw.len());
+        // Paging is off in these unit tests: resident == stored, nothing paged.
+        if !payload.is_paged() {
+            assert_eq!(payload.resident_bytes(), payload.stored_bytes());
+        } else {
+            assert_eq!(payload.resident_bytes(), 0);
+        }
 
         let repeated = vec![0x5a; 16 * 1024];
         let compressed = SharedPayload::from_raw(repeated.clone());

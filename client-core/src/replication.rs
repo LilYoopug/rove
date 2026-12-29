@@ -228,6 +228,8 @@ pub struct ReplicationDecoder {
     shared: HashMap<[u8; 16], Arc<SharedPayload>>,
     shared_bytes: usize,
     shared_stored_bytes: usize,
+    /// Part of `shared_stored_bytes` held in process memory (not paged).
+    shared_resident_bytes: usize,
     max_shared_stored_bytes: usize,
     sequence: u64,
     generation: u64,
@@ -245,6 +247,7 @@ impl ReplicationDecoder {
             shared: HashMap::new(),
             shared_bytes: 0,
             shared_stored_bytes: 0,
+            shared_resident_bytes: 0,
             max_shared_stored_bytes: MAX_SESSION_SHARED_STORED_BYTES,
             sequence: 0,
             generation: 0,
@@ -269,6 +272,20 @@ impl ReplicationDecoder {
     /// Retained raw-or-compressed payload bytes, excluding allocator overhead.
     pub fn shared_string_stored_bytes(&self) -> usize {
         self.shared_stored_bytes
+    }
+    /// Retained payload bytes that live in process memory. Payloads of 64 B or
+    /// more go to the private property file when paging is on (the Rust host
+    /// default), so this stays near zero and the dictionary's RSS cost is its
+    /// per-entry overhead: `shared_string_resident_estimate`.
+    pub fn shared_string_resident_bytes(&self) -> usize {
+        self.shared_resident_bytes
+    }
+    /// Resident payload bytes plus the fixed per-entry cost of the dictionary.
+    /// The dictionary is insert-only for the session, as in the real client,
+    /// so this is the number that must stay small as distinct content grows.
+    pub fn shared_string_resident_estimate(&self) -> usize {
+        self.shared_resident_bytes
+            .saturating_add(self.shared.len().saturating_mul(crate::shared_payload::SHARED_ENTRY_OVERHEAD_BYTES))
     }
     /// Resolve an exact shared-string payload against committed state and the
     /// additions staged by `transaction`. Building the staged digest index is
@@ -327,6 +344,7 @@ impl ReplicationDecoder {
         self.shared.shrink_to(0);
         self.shared_bytes = 0;
         self.shared_stored_bytes = 0;
+        self.shared_resident_bytes = 0;
         self.sequence = 0;
         self.generation = self.generation.wrapping_add(1);
         self.last_region = None;
@@ -896,6 +914,7 @@ impl ReplicationDecoder {
                 if !self.shared.contains_key(key) {
                     self.shared_bytes += value.len();
                     self.shared_stored_bytes += value.stored_bytes();
+                    self.shared_resident_bytes += value.resident_bytes();
                     self.shared.insert(*key, value.clone());
                 }
             }
@@ -3611,6 +3630,11 @@ mod tests {
         assert_eq!(decoder.shared_string_count(), 1);
         assert_eq!(decoder.shared_string_payload_bytes(), payload.len());
         assert_eq!(decoder.shared_string_stored_bytes(), payload.stored_bytes());
+        assert_eq!(decoder.shared_string_resident_bytes(), payload.resident_bytes());
+        assert_eq!(
+            decoder.shared_string_resident_estimate(),
+            payload.resident_bytes() + crate::shared_payload::SHARED_ENTRY_OVERHEAD_BYTES
+        );
 
         let duplicate = PacketTransaction {
             world_delta: json!({"version":1,"delta":true,"sequence":2,"actions":[]}),
