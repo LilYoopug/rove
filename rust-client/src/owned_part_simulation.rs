@@ -566,6 +566,23 @@ impl Simulation {
             if !is_a(node.class_name(), "BasePart", parents) {
                 continue;
             }
+            // Most candidates are the server's parts streaming in: settle
+            // them on the owner alone. One owned by another id is not
+            // rechecked (handing it over later writes its owner, a fresh
+            // candidate), unless this client's own id is not known yet.
+            let current = node.property("NetworkOwnerV3").as_ref().and_then(super::owner);
+            if current != Some(scope) {
+                if fresh && current.is_some() {
+                    *self.grant_rejected.entry("ownership_not_current").or_default() += 1;
+                    if scope == u64::MAX && self.grant_retries.len() < GRANT_LIMIT {
+                        self.grant_retries.insert(id, now + GRANT_RETRY_SECONDS);
+                    }
+                }
+                if current.is_none() {
+                    *self.grant_rejected.entry("grant_fields_missing").or_default() += u64::from(fresh);
+                }
+                continue;
+            }
 
             let (Some(created), Some(cframe), Some(received_owner)) = (
                 node.created_sequence(),
@@ -6944,6 +6961,27 @@ mod scene_cache_tests {
     fn creations(nodes: &Value) -> Vec<Value> {
         nodes.as_array().unwrap()[1..].iter().enumerate()
             .map(|(i, n)| json!({"kind":"create","sequence":2 + i,"id":n["id"],"node":n})).collect()
+    }
+
+    #[test]
+    fn parts_streaming_in_with_another_owner_are_not_rechecked_every_tick() {
+        // Fisch, 29 Dec 2026: 59k parts streamed in within minutes, and each
+        // one the server owned was rechecked every tick for two seconds.
+        let parents = HashMap::from([("Part".into(), "BasePart".into())]);
+        let mut nodes = launched_part([0., 50., 0.], [0., -1., 0.]);
+        nodes[1]["properties"]["NetworkOwnerV3"] = json!(2);
+        let store = created(nodes.clone());
+        for (scope, retried) in [(9, 0), (u64::MAX, 1)] {
+            let mut sim = Simulation::default();
+            let mut owner = OwnedPartPoses::default();
+            sim.observe_scene_actions(&creations(&nodes));
+            let step = sim.advance(&mut owner, &store.view(), &parents, scope, true, 0.);
+            assert!(step.parts.is_empty() && sim.bodies.is_empty());
+            // Only while this client's own id is unknown can it still turn
+            // out to be ours.
+            assert_eq!(sim.grant_retries.len(), retried, "{scope}");
+            assert_eq!(sim.grant_rejected.get("ownership_not_current"), Some(&1));
+        }
     }
 
     #[test]
