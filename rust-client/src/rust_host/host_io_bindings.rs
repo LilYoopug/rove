@@ -212,7 +212,17 @@ fn network_start(lua: &Lua, request: Value) -> mlua::Result<(u64, bool)> {
         .clone();
     let managed = scheduler::is_running(&scheduler_ref, &thread);
     let mut budget = 0;
-    let request = value_to_json(&request, 0, &mut budget)?;
+    let request = match value_to_json(&request, 0, &mut budget) {
+        Ok(json) => json,
+        Err(error) => {
+            // The env log still shows the attempt (a refused request is
+            // still an HTTP call the script made).
+            if super::envlog::active() {
+                super::envlog::network_refused(lua, &request, &error.to_string());
+            }
+            return Err(error);
+        }
+    };
     let operation = request
         .get("operation")
         .and_then(Json::as_str)
@@ -661,6 +671,17 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         marked_function(lua, |lua, request: Value| network_start(lua, request))?,
     )?;
     globals.set("__network_abandon", marked_function(lua, network_abandon)?)?;
+    // A request refused before it starts (its body over the codec limit):
+    // the env log still shows the attempt. Nothing else happens.
+    globals.set(
+        "__network_refused",
+        marked_function(lua, |lua, (request, error): (Value, String)| {
+            if super::envlog::active() {
+                super::envlog::network_refused(lua, &request, &error);
+            }
+            Ok(())
+        })?,
+    )?;
     globals.set("__socket_read", marked_function(lua, socket_read)?)?;
     let emit_method = marked_function(lua, {
         let state = state.clone();
@@ -915,9 +936,10 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         .load(
             r#"
       local marker = ...
-      local networkStart, networkAbandon, socketRead = __network_start, __network_abandon, __socket_read
-      __network_start, __network_abandon, __socket_read = nil, nil, nil
+      local networkStart, networkAbandon, socketRead, networkRefused = __network_start, __network_abandon, __socket_read, __network_refused
+      __network_start, __network_abandon, __socket_read, __network_refused = nil, nil, nil, nil
       local isyieldable, yield = coroutine.isyieldable, coroutine.yield
+      local protect = pcall
       local bufferToString = buffer.tostring
       local rawInput = rconsoleinput
       rconsoleinput = function()
@@ -1013,7 +1035,11 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         local req={operation="http",Url=options.Url,Method=method,Headers=mergeHeaders(options.Headers,options.Cookies),Identify=identify==true,RobloxHeaders=robloxHeaders==true}
         local body=options.Body
         if type(body)=="buffer" then body=bufferToString(body) end
-        if body~=nil then req.BodyBase64=base64encode(body) end
+        if body~=nil then
+          local ok, encoded = protect(base64encode, body)
+          if not ok then networkRefused(req, tostring(encoded)); error(encoded, 0) end
+          req.BodyBase64 = encoded
+        end
         local result=await(req, robloxErrors); result.Body=base64decode(result.BodyBase64 or ""); result.BodyBase64=nil
         return result
       end

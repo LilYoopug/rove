@@ -466,7 +466,7 @@ const NAMED_LIBS: &[&str] = &["crypt", "base64", "Drawing", "debug", "http", "fs
     "coroutine", "os", "syn", "fluxus", "lz4", "zstd", "Instance", "game"];
 /// Internal names hidden from the log (§6.5).
 pub(crate) fn hidden_name(name: &str) -> bool {
-    name.starts_with("__rove_") || name.starts_with("__mlua_") || matches!(name, "__network_start" | "__network_abandon" | "__socket_read" | "__game_http_get" | "__game_http_post")
+    name.starts_with("__rove_") || name.starts_with("__mlua_") || matches!(name, "__network_start" | "__network_abandon" | "__socket_read" | "__network_refused" | "__game_http_get" | "__game_http_post")
 }
 
 fn collect_names(lua: &Lua, env: &Table, run: &mut Run) -> mlua::Result<()> {
@@ -805,6 +805,41 @@ pub(crate) fn body_url(bytes: &[u8]) -> Option<String> {
     })
 }
 
+
+/// A network request the host refused before it started (an option over
+/// the size limit): logged as an HTTP call that was not sent.
+pub(crate) fn network_refused(lua: &Lua, request: &mlua::Value, error: &str) {
+    if !ACTIVE.with(Cell::get) {
+        return;
+    }
+    let state = lua.current_state_ptr();
+    if !traced_raw(state) {
+        return;
+    }
+    let mlua::Value::Table(t) = request else { return };
+    let text = |k: &str| -> Option<String> {
+        match t.raw_get::<mlua::Value>(k).ok()? {
+            mlua::Value::String(s) if s.as_bytes().len() <= 8192 => Some(s.to_string_lossy().to_string()),
+            _ => None,
+        }
+    };
+    let operation = text("operation").unwrap_or_else(|| "http".into());
+    let url = text("Url").unwrap_or_default();
+    let method = text("Method").unwrap_or_else(|| "GET".into());
+    let mut headers = Vec::new();
+    if let Ok(mlua::Value::Table(h)) = t.raw_get::<mlua::Value>("Headers") {
+        for (k, v) in h.pairs::<String, mlua::Value>().flatten().take(64) {
+            if let mlua::Value::String(v) = v {
+                if v.as_bytes().len() <= 8192 {
+                    headers.push((k, v.to_string_lossy().to_string()));
+                }
+            }
+        }
+    }
+    let detail = flush::http_detail(&operation, &url, &method, headers, Vec::new(), None, Vec::new(), false, false);
+    annotate(state, Annotation::Api(detail));
+    annotate(state, Annotation::Note(format!("refused before sending: {error}")));
+}
 
 pub(crate) fn network_start(lua: &Lua, request: &Json) -> Option<u64> {
     if !ACTIVE.with(Cell::get) {
