@@ -124,6 +124,32 @@ pub(super) fn json_fits(value: &Json, limit: usize) -> bool {
     crate::json_bounds::encoded_within(value, limit)
 }
 
+/// Whether a snapshot or delta fits `limit` leaving out its `script_sources`:
+/// the script catalog has its own bounds (per entry, and the session budget
+/// `script_catalog::MAX_CATALOG`), and a place's scripts arrive in a few big
+/// receipts that a world bound would cut short.
+pub(super) fn json_fits_beside_catalog(value: &Json, limit: usize) -> bool {
+    let Some(root) = value.as_object().filter(|root| root.contains_key("script_sources")) else {
+        return json_fits(value, limit);
+    };
+    let mut used = 2usize;
+    for (key, value) in root {
+        if key == "script_sources" {
+            continue;
+        }
+        let Some(left) = limit.checked_sub(used + key.len() + 4) else {
+            return false;
+        };
+        let size = match crate::json_bounds::upper_bound(value, left) {
+            Some(size) => size,
+            None if json_fits(value, left) => crate::json_bounds::encoded_len(value),
+            None => return false,
+        };
+        used += size + key.len() + 4;
+    }
+    used <= limit
+}
+
 fn json_parser_depth(value: &Json, remaining: usize) -> bool {
     match value {
         Json::Array(values) => remaining > 1 && values.iter().all(|v| json_parser_depth(v, remaining - 1)),
@@ -462,9 +488,7 @@ impl Vm {
         if !(8..=1536).contains(&memory) {
             return Err("Lua memory limit must be 8..512 MiB".into());
         }
-        if !snapshot.is_object()
-            || !json_fits(snapshot, MAX_SNAPSHOT)
-        {
+        if !snapshot.is_object() || !json_fits_beside_catalog(snapshot, MAX_SNAPSHOT) {
             return Err("world snapshot must be an object no larger than 8 MiB".into());
         }
         let world = Rc::new(RefCell::new(world::World::from_snapshot(snapshot, shared)?));
