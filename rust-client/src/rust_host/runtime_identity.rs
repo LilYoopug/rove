@@ -228,6 +228,40 @@ mod tests {
     }
 
     #[test]
+    fn executor_aliases_report_macsploits_names() {
+        // debug.info(f, "n") for a function read under an alias is the name
+        // MacSploit gives the shared function (its init script:
+        // `toclipboard = setclipboard`, `queueonteleport = queue_on_teleport`,
+        // `getexecutorname = identifyexecutor`, ...; its C registrations:
+        // getupvalue, clear_teleport_queue). Rove's own aliases used to name
+        // these by whichever key the globals table iterated first.
+        let (lua, _world) = setup();
+        for (key, want) in [
+            ("getupvalue", "getupvalue"),
+            ("getupval", "getupvalue"),
+            ("setclipboard", "setclipboard"),
+            ("toclipboard", "setclipboard"),
+            ("setrbxclipboard", "setclipboard"),
+            ("rconsolewarn", "rconsolewarn"),
+            ("consolewarn", "rconsolewarn"),
+            ("rconsoleerr", "rconsoleerr"),
+            ("clear_teleport_queue", "clear_teleport_queue"),
+            ("cleartpqueue", "clear_teleport_queue"),
+            ("getexecutorname", "identifyexecutor"),
+            ("queueonteleport", "queue_on_teleport"),
+            ("hookfunc", "hookfunction"),
+            ("checkclosure", "isexecutorclosure"),
+            ("base64_encode", "base64encode"),
+        ] {
+            let name: String = lua
+                .load(format!("return debug.info(getfenv(0)[{key:?}], 'n')"))
+                .eval()
+                .unwrap();
+            assert_eq!(name, want, "debug.info({key}, 'n')");
+        }
+    }
+
+    #[test]
     fn gethui_reports_its_name_as_gethui_not_the_internal_alias() {
         // An anti-cheat that reads debug.info(gethui,"n") must see "gethui",
         // the name real executors report — not the internal "get_hidden_gui"
