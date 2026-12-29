@@ -9,7 +9,7 @@ pub mod gen {
 use gen::{DATA_FILES, UI_ASSETS, WORKER};
 use sha2::{Digest, Sha256};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// Cache root for the extracted worker: ROVE_WEB_CACHE, else the platform's
 /// user cache dir, else the temp dir.
