@@ -1279,6 +1279,16 @@ async fn ui_asset(OriginalUri(uri): OriginalUri) -> Response {
                 Err(_) => {}
             }
         }
+        // SPA routes on the override get its own index.html first.
+        let last = normalized.rsplit('/').next().unwrap_or("");
+        if !last.contains('.') {
+            let index = PathBuf::from(&dir).join("index.html");
+            if index.is_file() {
+                if let Ok(bytes) = tokio::fs::read(&index).await {
+                    return asset_response(bytes, "text/html; charset=utf-8", normalized);
+                }
+            }
+        }
     }
 
     let found = embedded::asset(normalized).or_else(|| {

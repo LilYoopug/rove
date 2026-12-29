@@ -7,6 +7,7 @@ pub mod gen {
 }
 
 use gen::{DATA_FILES, UI_ASSETS, WORKER};
+use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -34,6 +35,19 @@ fn cache_root() -> PathBuf {
     std::env::temp_dir().join("rove-web")
 }
 
+/// Short content hash of everything embedded for the worker: the binary
+/// plus every data file's path and bytes. Changes whenever either does.
+fn payload_tag(worker: &[u8]) -> String {
+    let mut hash = Sha256::new();
+    hash.update(worker);
+    for (path, bytes) in DATA_FILES {
+        hash.update(path.as_bytes());
+        hash.update(bytes);
+    }
+    let digest = hash.finalize();
+    digest[..8].iter().map(|b| format!("{b:02x}")).collect()
+}
+
 fn worker_file_name() -> &'static str {
     if cfg!(windows) {
         "rove-session-worker.exe"
@@ -44,9 +58,13 @@ fn worker_file_name() -> &'static str {
 
 /// Path of the embedded session worker, extracting it (and its data bundle)
 /// on first use. `None` when this build has no worker embedded.
+///
+/// The extraction directory is keyed by a hash of the embedded payloads, so
+/// upgrading rove-web extracts the new worker and data instead of reusing a
+/// stale copy.
 pub fn worker_path() -> Option<PathBuf> {
     let bytes = WORKER?;
-    let dir = cache_root().join("runtime");
+    let dir = cache_root().join(format!("runtime-{}", payload_tag(bytes)));
     let exe = dir.join(worker_file_name());
     if exe.is_file() {
         return Some(exe);
