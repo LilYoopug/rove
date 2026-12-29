@@ -2897,15 +2897,24 @@ fn vm_loop(
     // A delta applied between frames whose frame has not run yet.
     let mut deferred_pending = false;
     let result = (|| -> Result<(), String> {
-        while let Some(batch) = queue.next_queued_with_wait(vm.as_ref().map_or(Duration::from_millis(20), |vm| {
-            let normal = vm.idle_poll_interval();
-            if afk.enabled() {
-                let now = Instant::now();
-                afk.wait(now, &pacing, normal, afk.timer(now, &pacing, vm))
-            } else {
-                pacing.wait(Instant::now(), normal)
+        loop {
+            let idle_wait = |vm: Option<&Runtime>, afk: &AfkPacing, pacing: &FramePacing| {
+                vm.map_or(Duration::from_millis(20), |vm| {
+                    let normal = vm.idle_poll_interval();
+                    if afk.enabled() {
+                        let now = Instant::now();
+                        afk.wait(now, pacing, normal, afk.timer(now, pacing, vm))
+                    } else {
+                        pacing.wait(Instant::now(), normal)
+                    }
+                })
+            };
+            let mut wait = idle_wait(vm.as_ref(), &afk, &pacing);
+            if crate::memory_maintenance::before_idle_wait(wait) {
+                // The deep collect took part of the wait; keep the frame time.
+                wait = idle_wait(vm.as_ref(), &afk, &pacing);
             }
-        }))? {
+            let Some(batch) = queue.next_queued_with_wait(wait)? else { break };
             crate::memory_maintenance::between_batches();
             let _completion = (!batch.is_empty()).then(|| BatchCompletion(queue));
             if let Some(vm) = vm.as_mut() {

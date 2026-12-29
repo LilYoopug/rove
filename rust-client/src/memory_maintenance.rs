@@ -12,6 +12,18 @@ use std::{
 
 const THREAD_COLLECT_INTERVAL: Duration = Duration::from_millis(250);
 const PROCESS_RELIEF_INTERVAL: Duration = Duration::from_secs(2);
+/// How often each long-lived thread also runs a deep (forced) collect while
+/// it is about to wait anyway (see [`before_idle_wait`]).
+const FORCED_COLLECT_INTERVAL: Duration = Duration::from_secs(45);
+/// A thread that never waits gets its deep collect between batches once it
+/// is this much overdue, so a busy thread is not skipped forever.
+const FORCED_COLLECT_OVERDUE: Duration = Duration::from_secs(180);
+/// The shortest wait a deep collect may take time from. It costs far less:
+/// ~40 us of CPU on average, 0.4 ms at most, over a 44-minute Jailbreak
+/// session (`forced_collect` in `MEMORY_SAMPLE_THREAD`).
+const IDLE_COLLECT_MIN_WAIT: Duration = Duration::from_millis(2);
+/// The network thread's maintenance tick (see [`network_tick`]).
+pub(crate) const NETWORK_TICK_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Timings of the Luau page discards (diagnostics only).
 mod stats {
@@ -68,6 +80,8 @@ mod stats {
         0
     }
     pub(super) static PAGE_DISCARD: Timing = Timing::new();
+    /// The deep collects of every thread.
+    pub(super) static FORCED_COLLECT: Timing = Timing::new();
 }
 
 fn try_claim_thread_interval(
@@ -151,20 +165,272 @@ pub(crate) unsafe fn unmap_read_only_file(start: *mut u8, len: usize) {
     unsafe { cold_file_pages::unmap(start, len) };
 }
 
+thread_local! {
+    static LAST_THREAD_COLLECT: Cell<Option<Instant>> = const { Cell::new(None) };
+    /// When this thread last ran (or, before its first, started counting
+    /// towards) a deep collect.
+    static LAST_FORCED_COLLECT: Cell<Option<Instant>> = const { Cell::new(None) };
+    /// Set on the thread that runs [`network_tick`] (diagnostics label).
+    static NETWORK_THREAD: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether a deep collect is due on this thread at `now`: `after` since the
+/// last one (the first call starts the clock and is never due).
+fn forced_collect_due(last: &Cell<Option<Instant>>, now: Instant, after: Duration) -> bool {
+    match last.get() {
+        None => {
+            last.set(Some(now));
+            false
+        }
+        Some(before) => now.saturating_duration_since(before) >= after,
+    }
+}
+
 pub(crate) fn between_batches() {
     configure_allocator_once();
     let now = Instant::now();
-    thread_local! {
-        static LAST_THREAD_COLLECT: Cell<Option<Instant>> = const { Cell::new(None) };
-    }
     static PROCESS_RELIEF_GATE: ProcessIntervalGate = ProcessIntervalGate::new();
 
-    if LAST_THREAD_COLLECT.with(|last| try_claim_thread_interval(last, now, THREAD_COLLECT_INTERVAL))
+    if LAST_FORCED_COLLECT.with(|last| forced_collect_due(last, now, FORCED_COLLECT_OVERDUE)) {
+        // This thread has not waited long enough for a deep collect in
+        // minutes (it is always busy): take one here.
+        forced_collect(now);
+    } else if LAST_THREAD_COLLECT
+        .with(|last| try_claim_thread_interval(last, now, THREAD_COLLECT_INTERVAL))
     {
         collect_thread_allocator();
     }
     if PROCESS_RELIEF_GATE.try_claim(now, PROCESS_RELIEF_INTERVAL) {
         relieve_os_allocator_zones();
+    }
+}
+
+/// Called by a long-lived thread (VM, world) just before it waits `wait` for
+/// work. About every 45 s, and only when that wait is long enough to absorb
+/// it, runs a deep collect of this thread's heap: frees from other threads
+/// still parked on its full pages, retired pages, abandoned segments and
+/// arena purges ([`between_batches`] only does the cheap part). Returns
+/// whether it ran, so the caller can shorten the wait by what it took and
+/// keep its frame deadline. Not visible to scripts: no Luau memory, count or
+/// collector pacing is touched.
+pub(crate) fn before_idle_wait(wait: Duration) -> bool {
+    if wait < IDLE_COLLECT_MIN_WAIT {
+        return false;
+    }
+    configure_allocator_once();
+    let now = Instant::now();
+    if !LAST_FORCED_COLLECT.with(|last| forced_collect_due(last, now, FORCED_COLLECT_INTERVAL)) {
+        return false;
+    }
+    forced_collect(now);
+    true
+}
+
+/// The network (transport) thread's maintenance, once a [`NETWORK_TICK_INTERVAL`]
+/// from its own runtime. That thread allocates every received message and
+/// the world and VM threads free them. A block freed by another thread goes
+/// back to its owner's pages only when the owner collects or takes the
+/// allocator's slow path; this thread never ran [`between_batches`], so after
+/// a burst of large messages and a quiet spell all of it stayed counted and
+/// committed (offline: 24 MB of 100 KB-1 MB messages, kept until a collect).
+pub(crate) fn network_tick() {
+    NETWORK_THREAD.with(|network| network.set(true));
+    // The tick is this thread's interval: collect on every one.
+    LAST_THREAD_COLLECT.with(|last| last.set(None));
+    between_batches();
+    before_idle_wait(NETWORK_TICK_INTERVAL);
+}
+
+fn forced_collect(now: Instant) {
+    LAST_FORCED_COLLECT.with(|last| last.set(Some(now)));
+    LAST_THREAD_COLLECT.with(|last| last.set(Some(now)));
+    let sample = crate::memory_diagnostics::enabled().then(heap_sample::take);
+    let started = Instant::now();
+    let cpu = stats::thread_cpu_nanos();
+    collect_thread_allocator_forced();
+    let took = started.elapsed();
+    stats::FORCED_COLLECT.observe(took, stats::thread_cpu_nanos().saturating_sub(cpu));
+    if let Some(before) = sample {
+        heap_sample::report(before, heap_sample::take(), took);
+    }
+}
+
+/// Diagnostics (`ROVE_MEMORY_DIAGNOSTICS`): remembers where a received message
+/// of 256 KB or more was allocated (address, length, packet id, channel and
+/// when), so the network thread's heap sample can say which of its large
+/// blocks still alive are received messages, and how old. Nothing else of
+/// the message is read.
+pub(crate) fn note_large_receive(payload: &[u8], application: u8, channel: u32) {
+    if payload.len() >= heap_sample::LARGE_BLOCK && crate::memory_diagnostics::enabled() {
+        heap_sample::note_receive(payload.as_ptr() as usize, payload.len(), payload[0], application, channel);
+    }
+}
+
+/// Per-thread heap samples around each deep collect (`ROVE_MEMORY_DIAGNOSTICS`):
+/// what the thread's heap counts as used and committed before and after, and
+/// its blocks of 256 KB and more by size. Used that drops at the collect was
+/// memory freed elsewhere and not yet taken back; used that stays and grows
+/// is held. One `MEMORY_SAMPLE_THREAD` line per collect (~every 45 s).
+mod heap_sample {
+    pub(super) struct Sample {
+        pub(super) used: usize,
+        pub(super) committed: usize,
+        large: [(usize, usize); 16],
+        /// Addresses of live large blocks (network thread only).
+        blocks: Vec<usize>,
+    }
+    /// Blocks this size and larger are listed by size.
+    pub(super) const LARGE_BLOCK: usize = 256 * 1024;
+    /// Received large messages remembered (oldest dropped first).
+    const RECEIVES_KEPT: usize = 4096;
+
+    struct Receive {
+        address: usize,
+        len: usize,
+        kind: u8,
+        application: u8,
+        channel: u32,
+        at: std::time::Instant,
+    }
+    /// The large received messages.
+    struct Receives {
+        list: std::collections::VecDeque<Receive>,
+        total: u64,
+    }
+    static RECEIVES: std::sync::Mutex<Receives> = std::sync::Mutex::new(Receives {
+        list: std::collections::VecDeque::new(),
+        total: 0,
+    });
+    fn receives() -> std::sync::MutexGuard<'static, Receives> {
+        RECEIVES.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+    pub(super) fn note_receive(address: usize, len: usize, kind: u8, application: u8, channel: u32) {
+        let mut receives = receives();
+        receives.total += 1;
+        // A new block at a remembered address replaces the old entry.
+        receives.list.retain(|r| r.address != address);
+        if receives.list.len() >= RECEIVES_KEPT {
+            receives.list.pop_front();
+        }
+        receives.list.push_back(Receive { address, len, kind, application, channel, at: std::time::Instant::now() });
+    }
+
+    #[cfg(all(feature = "allocator-mimalloc-native", not(feature = "system-allocator")))]
+    pub(super) fn take() -> Sample {
+        use std::ffi::c_void;
+        #[repr(C)]
+        struct Area {
+            blocks: *mut c_void,
+            reserved: usize,
+            committed: usize,
+            used: usize,
+            block_size: usize,
+            full_block_size: usize,
+            heap_tag: i32,
+        }
+        type Visitor =
+            unsafe extern "C" fn(*const c_void, *const Area, *mut c_void, usize, *mut c_void) -> bool;
+        // The same entry points as `memory_diagnostics`, with this module's
+        // own (identical) area layout.
+        #[allow(clashing_extern_declarations)]
+        #[link(name = "mimalloc", kind = "static")]
+        unsafe extern "C" {
+            fn mi_heap_get_default() -> *mut c_void;
+            fn mi_heap_visit_blocks(heap: *const c_void, visit_blocks: bool, visitor: Visitor, arg: *mut c_void) -> bool;
+        }
+        unsafe extern "C" fn visit(_: *const c_void, area: *const Area, _: *mut c_void, _: usize, arg: *mut c_void) -> bool {
+            // Runs synchronously on the owning thread inside the allocator:
+            // no allocation, formatting or locking here.
+            // SAFETY: mimalloc passes a valid area; `arg` is the sample below.
+            let (area, sample) = unsafe { (&*area, &mut *arg.cast::<Sample>()) };
+            sample.used += area.used * area.full_block_size;
+            sample.committed += area.committed;
+            if area.full_block_size >= LARGE_BLOCK && area.used > 0 {
+                let size = area.full_block_size;
+                if let Some(slot) = sample.large.iter_mut().find(|(s, _)| *s == size || *s == 0) {
+                    slot.0 = size;
+                    slot.1 += area.used;
+                }
+            }
+            true
+        }
+        let mut sample = Sample { used: 0, committed: 0, large: [(0, 0); 16], blocks: Vec::new() };
+        // SAFETY: visits this thread's own default heap (page areas only, not
+        // blocks); the callback borrows `sample` for this call only.
+        unsafe { mi_heap_visit_blocks(mi_heap_get_default(), false, visit, (&mut sample as *mut Sample).cast()) };
+        sample.large.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        // On the network thread (which allocates received messages): the
+        // addresses of its live large blocks (a walk over every block of its
+        // heap, a few ms for its ~10-40 MB; only with diagnostics on).
+        if super::NETWORK_THREAD.with(std::cell::Cell::get) {
+            struct Blocks {
+                out: [usize; 256],
+                len: usize,
+            }
+            unsafe extern "C" fn block(_: *const c_void, area: *const Area, block: *mut c_void, _: usize, arg: *mut c_void) -> bool {
+                // SAFETY: as in `visit`; no allocation here either.
+                let (area, blocks) = unsafe { (&*area, &mut *arg.cast::<Blocks>()) };
+                if !block.is_null() && area.full_block_size >= LARGE_BLOCK && blocks.len < blocks.out.len() {
+                    blocks.out[blocks.len] = block as usize;
+                    blocks.len += 1;
+                }
+                true
+            }
+            let mut blocks = Blocks { out: [0; 256], len: 0 };
+            // SAFETY: as above; block addresses are only recorded.
+            unsafe { mi_heap_visit_blocks(mi_heap_get_default(), true, block, (&mut blocks as *mut Blocks).cast()) };
+            sample.blocks = blocks.out[..blocks.len].to_vec();
+        }
+        sample
+    }
+
+    /// The live large blocks that are remembered received messages, as
+    /// `[len, packet id, application, channel, age s]`, and how many large
+    /// blocks are something else.
+    fn held_receives(blocks: &[usize]) -> (Vec<serde_json::Value>, usize) {
+        let receives = receives();
+        let mut held = Vec::new();
+        let mut other = 0;
+        for &address in blocks {
+            match receives.list.iter().find(|r| r.address == address) {
+                Some(r) => held.push(serde_json::json!([r.len, r.kind, r.application, r.channel, r.at.elapsed().as_secs()])),
+                None => other += 1,
+            }
+        }
+        (held, other)
+    }
+
+    #[cfg(any(not(feature = "allocator-mimalloc-native"), feature = "system-allocator"))]
+    pub(super) fn take() -> Sample {
+        Sample { used: 0, committed: 0, large: [(0, 0); 16], blocks: Vec::new() }
+    }
+    pub(super) fn report(before: Sample, after: Sample, took: std::time::Duration) {
+        let thread = std::thread::current();
+        let large = |s: &Sample| {
+            s.large
+                .iter()
+                .filter(|(size, _)| *size != 0)
+                .map(|(size, count)| serde_json::json!([size, count]))
+                .collect::<Vec<_>>()
+        };
+        let (held, other) = held_receives(&after.blocks);
+        let received_large = receives().total;
+        eprintln!("MEMORY_SAMPLE_THREAD {}", serde_json::json!({
+            "thread": if super::NETWORK_THREAD.with(std::cell::Cell::get) { "network" } else { thread.name().unwrap_or("unnamed") },
+            "thread_id": format!("{:?}", thread.id()),
+            "used_before": before.used,
+            "committed_before": before.committed,
+            "used_after": after.used,
+            "committed_after": after.committed,
+            "large_before": large(&before),
+            "large_after": large(&after),
+            "collect_us": took.as_micros() as u64,
+            "large_received_total": received_large,
+            "large_blocks_received": held,
+            "large_blocks_other": other,
+            "rss": rove_client_core::memory::current_process_rss_bytes().ok(),
+            "forced_collect": super::stats::FORCED_COLLECT.json(),
+        }));
     }
 }
 
@@ -215,6 +481,21 @@ fn collect_thread_allocator() {
 
 #[cfg(any(not(feature = "allocator-mimalloc"), feature = "system-allocator"))]
 fn collect_thread_allocator() {}
+
+#[cfg(all(feature = "allocator-mimalloc", not(feature = "system-allocator")))]
+fn collect_thread_allocator_forced() {
+    #[link(name = "mimalloc", kind = "static")]
+    unsafe extern "C" {
+        fn mi_collect(force: bool);
+    }
+    // SAFETY: as above; the forced form also visits full pages, frees
+    // retired pages now, and purges abandoned segments and arenas. Live
+    // blocks are never moved or touched.
+    unsafe { mi_collect(true) };
+}
+
+#[cfg(any(not(feature = "allocator-mimalloc"), feature = "system-allocator"))]
+fn collect_thread_allocator_forced() {}
 
 #[cfg(feature = "rust-host")]
 unsafe extern "C" {
@@ -884,6 +1165,97 @@ Swap:                  0 kB
             start + PROCESS_RELIEF_INTERVAL + Duration::from_millis(500),
             PROCESS_RELIEF_INTERVAL
         ));
+    }
+
+    #[test]
+    fn forced_collect_clock_starts_at_first_call_and_runs_once_per_interval() {
+        let last = Cell::new(None);
+        let start = Instant::now();
+        // The first call only starts the clock: a thread's first batch or
+        // wait is never slowed by a deep collect.
+        assert!(!forced_collect_due(&last, start, FORCED_COLLECT_INTERVAL));
+        assert!(!forced_collect_due(&last, start + FORCED_COLLECT_INTERVAL / 2, FORCED_COLLECT_INTERVAL));
+        assert!(forced_collect_due(&last, start + FORCED_COLLECT_INTERVAL, FORCED_COLLECT_INTERVAL));
+        // A busy thread takes it between batches only once well overdue.
+        assert!(!forced_collect_due(&last, start + FORCED_COLLECT_INTERVAL, FORCED_COLLECT_OVERDUE));
+        assert!(forced_collect_due(&last, start + FORCED_COLLECT_OVERDUE, FORCED_COLLECT_OVERDUE));
+    }
+
+    #[test]
+    fn idle_collect_never_takes_a_short_wait_and_runs_once_per_interval() {
+        std::thread::spawn(|| {
+            // A wait too short to absorb a deep collect never runs one.
+            assert!(!before_idle_wait(Duration::from_micros(500)));
+            assert!(!before_idle_wait(Duration::ZERO));
+            // First long wait starts the clock; the next one is not due yet.
+            assert!(!before_idle_wait(Duration::from_millis(10)));
+            assert!(!before_idle_wait(Duration::from_millis(10)));
+            // Once due, it runs, and the clock restarts.
+            LAST_FORCED_COLLECT.with(|last| last.set(Some(Instant::now() - FORCED_COLLECT_INTERVAL)));
+            assert!(before_idle_wait(Duration::from_millis(10)));
+            assert!(!before_idle_wait(Duration::from_millis(10)));
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// The network thread allocates received messages and other threads free
+    /// them. Until the allocating thread collects, what they freed stays
+    /// counted (and committed) on its heap; when it then sends nothing of
+    /// that size for a while, nothing collects it. The network tick does, and
+    /// across rounds of differently sized bursts its heap stays at baseline.
+    #[cfg(all(feature = "allocator-mimalloc-native", not(feature = "system-allocator")))]
+    #[test]
+    fn network_tick_takes_back_messages_other_threads_freed() {
+        std::thread::spawn(|| {
+            const MB: usize = 1 << 20;
+            // Starts this thread's collect clocks.
+            network_tick();
+            let base = heap_sample::take();
+            let (to_world, world) = std::sync::mpsc::channel::<Vec<Vec<u8>>>();
+            let (freed, wait_freed) = std::sync::mpsc::channel::<()>();
+            let world = std::thread::spawn(move || {
+                for batch in world {
+                    for message in &batch {
+                        assert!(message.iter().all(|b| *b == message[0]));
+                    }
+                    drop(batch);
+                    freed.send(()).unwrap();
+                }
+            });
+            for round in 0..6usize {
+                // A burst of ~24 MB of large received messages, a different
+                // size range each round (as a game streams in new content).
+                let size = 96 * 1024 + round * 160 * 1024;
+                let batch: Vec<Vec<u8>> =
+                    (0..24 * MB / size).map(|i| vec![(round * 31 + i) as u8; size + i * 64]).collect();
+                let live: usize = batch.iter().map(Vec::len).sum();
+                to_world.send(batch).unwrap();
+                wait_freed.recv().unwrap();
+                // Nothing allocated here since: the freed messages still count.
+                let before = heap_sample::take();
+                assert!(
+                    before.used >= base.used + live / 2,
+                    "round {round}: expected the freed burst to stay counted until a collect ({} -> {})",
+                    base.used,
+                    before.used
+                );
+                network_tick();
+                let after = heap_sample::take();
+                assert!(
+                    after.used <= base.used + MB && after.committed <= base.committed + 2 * MB,
+                    "round {round}: tick left used {} committed {} (base {} / {})",
+                    after.used,
+                    after.committed,
+                    base.used,
+                    base.committed
+                );
+            }
+            drop(to_world);
+            world.join().unwrap();
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]
