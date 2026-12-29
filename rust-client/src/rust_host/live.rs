@@ -32,5 +32,9 @@ pub fn request(lua: &Lua, world: &WorldRef, name: &str, command: &Json) -> Resul
     if let Some(verb) = name.strip_prefix("voice_") {
         return super::voice_listen::request(lua, world, verb, command);
     }
+    // The script debugger (debug.*).
+    if let Some(verb) = name.strip_prefix("debug_") {
+        return super::debugger::request(lua, world, verb, command).map(|data| serde_json::json!({"ok":true,"data":data}));
+    }
     Err(format!("unsupported live request: {name}"))
 }
