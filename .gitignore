@@ -34,3 +34,7 @@ desktop/dist-web/
 *.orig
 /0
 /SESSION_SUMMARY.md
+
+# web-desktop workflow staging (built artifacts, embedded at compile time)
+desktop/web-server/ui-dist/
+desktop/web-server/embedded/

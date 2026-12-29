@@ -1,0 +1,162 @@
+name: Web desktop single binary
+
+# Builds the desktop app's web UI into rove-web, the one-binary server:
+#   rove-web[-target]   serves the UI at / and the API under /api on
+#                       127.0.0.1:$PORT (default 8790). The session worker
+#                       and its data bundle are embedded, so the binary is
+#                       all a user needs; ROVE_WORKER_BIN / a worker beside
+#                       the binary still override it.
+#
+# Start it from the Actions tab ("Run workflow"); each target is an artifact
+# named rove-web-<target-triple>.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: web-desktop-${{ github.ref }}
+  cancel-in-progress: true
+
+# .cargo/config.toml points CMAKE at a Mac path; an environment variable wins.
+env:
+  CMAKE: cmake
+
+jobs:
+  ui:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            ui/package-lock.json
+            desktop/package-lock.json
+
+      - name: Install ui deps (three, for the ../ui imports)
+        working-directory: ui
+        run: npm ci
+
+      - name: Build the web UI
+        working-directory: desktop
+        env:
+          VITE_ROVE_WEB: "1"
+          # VITE_ROVE_API stays unset on purpose: the page and the API are
+          # the same origin (this binary), so every call is relative.
+        run: |
+          npm ci
+          npm run build
+
+      - name: Stage UI assets for embedding
+        run: |
+          mkdir -p desktop/web-server/ui-dist
+          cp -r desktop/dist/. desktop/web-server/ui-dist/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rove-web-ui-dist
+          path: desktop/web-server/ui-dist
+          if-no-files-found: error
+
+  binary:
+    needs: ui
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+          - os: macos-14
+            target: aarch64-apple-darwin
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: rove-web-ui-dist
+          path: desktop/web-server/ui-dist
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache the cargo downloads
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: web-desktop-${{ matrix.target }}-${{ hashFiles('terminal/Cargo.lock', 'desktop/web-server/Cargo.lock') }}
+          restore-keys: web-desktop-${{ matrix.target }}-
+
+      - name: OpenSSL 3.5 static (rbx-rtcio, for the worker)
+        uses: ./.github/actions/openssl
+
+      - name: Linux build tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang cmake binutils pkg-config libssl-dev
+
+      - name: Link with Rust's own LLD on Linux
+        if: runner.os == 'Linux'
+        run: |
+          gccld="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/^host: //p')/bin/gcc-ld"
+          test -x "$gccld/ld.lld"
+          echo "RUSTFLAGS=-C link-arg=-fuse-ld=lld -C link-arg=-B$gccld" >> "$GITHUB_ENV"
+
+      - name: Session worker
+        run: |
+          cargo build --release --locked --features embedded-worker \
+            --manifest-path terminal/Cargo.toml --target ${{ matrix.target }}
+
+      - name: Stage worker and data for embedding
+        shell: bash
+        run: |
+          set -euo pipefail
+          T="${{ matrix.target }}"
+          DIR="desktop/web-server/embedded/$T"
+          mkdir -p "$DIR/data/vendor"
+          if [ "$T" = "x86_64-pc-windows-msvc" ]; then
+            cp "terminal/target/$T/release/rove-terminal.exe" "$DIR/rove-session-worker.exe"
+          else
+            cp "terminal/target/$T/release/rove-terminal" "$DIR/rove-session-worker"
+          fi
+          cp -r vendor/roblox-player-scripts-751 "$DIR/data/vendor/"
+
+      - name: rove-web (UI + API + embedded worker)
+        run: |
+          cargo build --release --locked \
+            --manifest-path desktop/web-server/Cargo.toml --target ${{ matrix.target }}
+
+      - name: Stage artifact
+        shell: bash
+        run: |
+          set -euo pipefail
+          T="${{ matrix.target }}"
+          mkdir -p dist
+          if [ "$T" = "x86_64-pc-windows-msvc" ]; then
+            cp "desktop/web-server/target/$T/release/rove-web.exe" "dist/rove-web.exe"
+          else
+            cp "desktop/web-server/target/$T/release/rove-web" "dist/rove-web-$T"
+          fi
+          ls -lh dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rove-web-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
