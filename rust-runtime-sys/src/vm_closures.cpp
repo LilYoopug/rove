@@ -3042,6 +3042,17 @@ extern "C" int rove_dbg_lone_final_return(const void* proto, int pc) {
     return 1;
 }
 
+// A thread that died of an error raised by the VM inside a Luau frame (indexing nil,
+// arithmetic on a table) keeps that frame's call info, but its top can sit inside the
+// frame's registers: a value pushed there writes over the frame's locals. Raises top to
+// the innermost frame's top (the GC always marks up to it, so those slots hold valid
+// values) and returns 1 when it moved; lua_settop(L, <old gettop>) puts it back.
+extern "C" int rove_dbg_lift_top(lua_State* L) {
+    if (L->ci == L->base_ci || L->top >= L->ci->top) return 0;
+    L->top = L->ci->top;
+    return 1;
+}
+
 extern "C" int rove_dbg_singlestep(lua_State* L) { return L->singlestep ? 1 : 0; }
 
 extern "C" int rove_dbg_flags(lua_State* L) { return L->rovecalls & ROVE_THREAD_DEBUGBITS; }

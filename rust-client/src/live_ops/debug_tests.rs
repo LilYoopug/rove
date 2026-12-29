@@ -1105,3 +1105,42 @@ fn review_r3_caught_error_snapshots_are_bounded() {
     assert!((1..=20).contains(&caught), "{caught} caught snapshots");
     rig.ok("detach", json!({}));
 }
+
+#[test]
+fn e2e_e1_post_mortem_locals_of_a_vm_raised_error_are_the_frames_own() {
+    // The VM raises the error inside the script's own frame (no error() frame above it): the dead
+    // thread's top sits inside that frame's registers. The snapshot must not push over them.
+    let source = "local a = 7\nlocal t = {x = 1}\nlocal total = 6\nlocal bad = nil\nprint(bad.field)\n";
+    let mut rig = Rig::new();
+    rig.start(source, json!({"pause_on":{"uncaught":true}}));
+    let stop = rig.stopped(5);
+    assert_eq!((stop["reason"].as_str(), stopped_line(&stop)), (Some("exception"), 5), "{stop}");
+    let locals = rig.locals(&stop);
+    for want in [("a", "7"), ("total", "6"), ("bad", "nil")] {
+        assert!(locals.contains(&(want.0.into(), want.1.into())), "{want:?} in {locals:?}");
+    }
+    let t = locals.iter().find(|(n, _)| n == "t").map(|(_, v)| v.clone()).unwrap_or_default();
+    assert!(t.contains("1 entr"), "t = {t}");
+    let frame = json!({"stop":stop["stop"],"thread":stop["thread"],"level":0});
+    let w = rig.ok("eval", json!({"frame":frame,"expr":"total * 10 + a","context":"watch"}));
+    assert_eq!(w["result"]["value"], "67", "{w}");
+    rig.ok("detach", json!({}));
+}
+
+#[test]
+fn e2e_e2_caught_snapshot_locals_of_a_vm_raised_error_are_the_frames_own() {
+    let source = "local ok = pcall(function()\n  local k = 41\n  local z = nil\n  return z.y\nend)\ngetgenv().e2 = ok\n";
+    let mut rig = Rig::new();
+    rig.start(source, json!({"pause_on":{"uncaught":true,"caught":true}}));
+    for _ in 0..3 {
+        rig.frame();
+    }
+    assert_eq!(rig.global("e2"), json!(false));
+    let caught = rig.events.iter().find(|e| e["type"] == "caught").cloned().unwrap_or_else(|| panic!("{:?}", rig.events));
+    let snap = &caught["snapshot"];
+    let level = snap["frames"].as_array().unwrap().iter().position(|f| f["source"] == "script").unwrap();
+    let frame = json!({"stop":snap["stop"],"thread":caught["thread"],"level":level});
+    let locals = rig.vars_of(frame, "Locals");
+    assert!(locals.contains(&("k".into(), "41".into())) && locals.contains(&("z".into(), "nil".into())), "{locals:?}");
+    rig.ok("detach", json!({}));
+}

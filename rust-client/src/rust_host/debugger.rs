@@ -39,6 +39,7 @@ unsafe extern "C" {
     fn rove_dbg_proto_has_break(proto: *const c_void) -> c_int;
     fn rove_dbg_lone_final_return(proto: *const c_void, pc: c_int) -> c_int;
     fn rove_dbg_singlestep(l: *mut ffi::lua_State) -> c_int;
+    fn rove_dbg_lift_top(l: *mut ffi::lua_State) -> c_int;
     fn rove_dbg_flags(l: *mut ffi::lua_State) -> c_int;
     fn rove_dbg_set_flags(l: *mut ffi::lua_State, set: c_int, clear: c_int);
     fn rove_dbg_costatus(l: *mut ffi::lua_State) -> c_int;
@@ -1276,7 +1277,12 @@ fn hidden_source(source: &str) -> bool {
 /// registry table. Raw API only.
 unsafe fn snapshot(l: *mut ffi::lua_State, protos: &HashSet<usize>, tid: u32) -> Option<Holder> {
     unsafe {
+        // A thread dead of a VM-raised error can have its top inside its last
+        // frame's registers: lift it first so nothing below is pushed over.
+        let old_top = ffi::lua_gettop(l);
+        rove_dbg_lift_top(l);
         if ffi::lua_checkstack(l, 8) == 0 {
+            ffi::lua_settop(l, old_top);
             return None;
         }
         let base = ffi::lua_gettop(l);
@@ -1393,7 +1399,7 @@ unsafe fn snapshot(l: *mut ffi::lua_State, protos: &HashSet<usize>, tid: u32) ->
             level += 1;
         }
         let reg = store_put_raw(l, snap);
-        ffi::lua_settop(l, base);
+        ffi::lua_settop(l, old_top);
         Some(Holder { reg, frames, total, tid, expires: None })
     }
 }
