@@ -548,3 +548,73 @@ fn mp3_assets_read_the_client_length() {
     s.until("game:GetService('SoundService').Sound.IsLoaded");
     assert_eq!(s.eval::<String>("string.format('%.10g', game:GetService('SoundService').Sound.TimeLength)"), "48.56163265");
 }
+
+/// Jailbreak's Std.Audio plays a Sound on an effect part and waits
+/// `if not s.IsLoaded then s.Loaded:Wait() end` in a thread that holds it.
+/// A Sound that leaves the DataModel before it loads never loads and never
+/// fires Loaded or Ended, here as on the real 0.751 client (probe t5snd in
+/// Jailbreak, 29 Dec 2026, tests/fixtures/real-client/sound-waiters): its
+/// waiter is collected when the Sound or its part is destroyed (D, S: 0 of
+/// 200 left after full collections) and kept while the part is only
+/// unparented (U: 200 of 200), as for any `:Wait()` on a live orphan.
+#[test]
+fn waiters_on_sounds_that_never_load_go_with_them_like_the_client() {
+    let s = setup(Vec::new());
+    s.run(r#"
+        weak = setmetatable({}, {__mode = "v"})
+        local function waiter(sound)
+            return task.spawn(function()
+                local keep = sound
+                if not keep.IsLoaded then keep.Loaded:Wait() end
+                keep.Name = "loaded"
+            end)
+        end
+        for i = 1, 200 do
+            local p = Instance.new("Part")
+            local d = Instance.new("Sound")
+            d.SoundId = "rbxassetid://71"
+            d.Parent = p
+            d:Play()
+            weak["D" .. i] = waiter(d)
+            weak["Ds" .. i] = d
+            p:Destroy()
+            local p2 = Instance.new("Part")
+            local u = Instance.new("Sound")
+            u.SoundId = "rbxassetid://71"
+            u.Parent = p2
+            u:Play()
+            weak["U" .. i] = waiter(u)
+            weak["Us" .. i] = u
+            local d2 = Instance.new("Sound")
+            d2.SoundId = "rbxassetid://71"
+            weak["S" .. i] = waiter(d2)
+            weak["Ss" .. i] = d2
+            d2:Destroy()
+        end
+        -- One that loads in the DataModel goes on and finishes.
+        live = Instance.new("Sound")
+        live.SoundId = "rbxassetid://71"
+        live.Parent = workspace
+        weak.L = waiter(live)
+        function count(prefix)
+            local n = 0
+            for i = 1, 200 do if weak[prefix .. i] ~= nil then n += 1 end end
+            return n
+        end
+    "#);
+    s.until("live.Name == 'loaded'");
+    for _ in 0..3 {
+        s.frame();
+    }
+    s.lua.gc_collect().unwrap();
+    s.lua.gc_collect().unwrap();
+    assert_eq!(
+        s.eval::<String>(r#"return string.format("D=%d Ds=%d U=%d Us=%d S=%d Ss=%d", count("D"), count("Ds"), count("U"), count("Us"), count("S"), count("Ss"))"#),
+        "D=0 Ds=0 U=200 Us=200 S=0 Ss=0"
+    );
+    assert_eq!(
+        s.eval::<String>(r#"local u = weak.Us1 return tostring(u.IsLoaded) .. tostring(u.IsPlaying) .. u.TimeLength .. coroutine.status(weak.U1)"#),
+        "falsetrue0suspended"
+    );
+    assert!(s.eval::<bool>("weak.L == nil or coroutine.status(weak.L) == 'dead'"));
+}
