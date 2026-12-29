@@ -487,3 +487,7 @@ impl ActorIoRouter {
 #[cfg(test)]
 #[path = "actor_io_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "remote_backlog_tests.rs"]
+mod backlog_tests;
