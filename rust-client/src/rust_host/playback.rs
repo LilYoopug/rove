@@ -3396,16 +3396,22 @@ fn track_number(value: Option<f64>, default: f64) -> Option<f64> {
 /// Where a script's finite TimePosition puts the track, playing or not (real
 /// 0.751, probes ap1/ap3): before the asset loads (Length 0) the value as
 /// given, -1 and 1e9 included; once loaded a looped track wraps it into
-/// [0, Length) (-1 reads Length - 1) and any other clamps it to [0, Length].
+/// [0, Length) (-1 reads Length - 1, 5 reads 5 - Length) and any other clamps
+/// it to [0, Length]. A value already in [0, Length] is kept (Length itself
+/// on a looped track was not probed; reverse playback sets it). Animation
+/// graphs were not probed either: they keep the old clamp, floored at 0.
 fn script_time_position(t: &TrackState, value: f64) -> f64 {
     match t.length {
         Some(length) if length > 0. && length.is_finite() => {
-            if t.looped {
+            if t.graph_source.is_some() {
+                value.clamp(0., length)
+            } else if t.looped && !(0. ..=length).contains(&value) {
                 value.rem_euclid(length)
             } else {
                 value.clamp(0., length)
             }
         }
+        _ if t.graph_source.is_some() => value.max(0.),
         _ => value,
     }
 }
