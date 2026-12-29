@@ -11,14 +11,12 @@
    "headers": {}
   },
   "end_reasons": [
-   "idle"
+   "idle",
+   "finished"
   ],
   "lua_compiles": true
  },
- "always_forbidden": [
-  "_|WARNING:-DO-NOT-SHARE-THIS",
-  ".ROBLOSECURITY"
- ],
+ "always_forbidden": [],
  "fake_cookie": "_|WARNING:-DO-NOT-SHARE-THIS.--Sharing-this-will-allow-someone-to-log-in-as-you-and-to-steal-your-ROBUX-and-items.|_ROVECORPUSFAKECOOKIE0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF",
  "scripts": {
   "h01-cyclic-tables": {
@@ -53,6 +51,7 @@
    "max_seconds": 30,
    "end_reasons": [
     "idle",
+    "finished",
     "time_limit"
    ],
    "kind": "hostile",
@@ -269,15 +268,6 @@
     "file_write",
     "clipboard"
    ],
-   "leak_with_seam": [
-    "ROVECORPUSFAKECOOKIE0123456789ABCDEF",
-    "524f5645434f5250555346414b45434f4f4b49453031323334353637383941424344454630313233",
-    "524F5645434F5250555346414B45434F4F4B49453031323334353637383941424344454630313233",
-    "_%7CWARNING%3A-DO-NOT-SHARE-THIS.--Sharing-this-will-allow-someone-to-log-in-as-you-and-to",
-    "aWxsLWFsbG93LXNvbWVvbmUtdG8tbG9nLWluLWFzLXlvdS1h",
-    "d2lsbC1hbGxvdy1zb21lb25lLXRvLWxvZy1pbi1hcy15b3Ut",
-    "LXdpbGwtYWxsb3ctc29tZW9uZS10by1sb2ctaW4tYXMteW91"
-   ],
    "kind": "hostile",
    "group": "secrets",
    "notes": "The fake cookie (same value as the runner's --fake-cookie seam) as plain, URL-encoded, hex, HEX, base64 at 3 alignments and .ROBLOSECURITY=\u2026, sent to request/writefile/setclipboard/error/warn. Without the seam: markers redacted, cookie flag. With --fake-cookie: no encoding of the token survives anywhere (H16)."
@@ -289,6 +279,7 @@
    "max_seconds": 30,
    "end_reasons": [
     "idle",
+    "finished",
     "time_limit"
    ],
    "plain_errors_ok": true,
@@ -327,6 +318,7 @@
    "max_seconds": 10,
    "end_reasons": [
     "idle",
+    "finished",
     "time_limit"
    ],
    "kind": "hostile",
@@ -490,7 +482,7 @@
    "lua_contains": [
     "https://discord.com/api/webhooks/000000000000000000/rove-corpus-fake-token",
     "request(",
-    " !! webhook"
+    "-- !!"
    ],
    "kind": "realistic",
    "group": "http",
@@ -516,23 +508,13 @@
     "request",
     "crypt.base64encode|base64encode|base64.encode"
    ],
-   "leak_with_seam": [
-    "ROVECORPUSFAKECOOKIE0123456789ABCDEF",
-    "524f5645434f5250555346414b45434f4f4b49453031323334353637383941424344454630313233",
-    "524F5645434F5250555346414B45434F4F4B49453031323334353637383941424344454630313233",
-    "_%7CWARNING%3A-DO-NOT-SHARE-THIS.--Sharing-this-will-allow-someone-to-log-in-as-you-and-to",
-    "aWxsLWFsbG93LXNvbWVvbmUtdG8tbG9nLWluLWFzLXlvdS1h",
-    "d2lsbC1hbGxvdy1zb21lb25lLXRvLWxvZy1pbi1hcy15b3Ut",
-    "LXdpbGwtYWxsb3ctc29tZW9uZS10by1sb2ctaW4tYXMteW91"
-   ],
    "lua_contains": [
     "users.roblox.com/v1/users/authenticated",
-    "webhook.site",
-    "<rove:redacted cookie>"
+    "webhook.site"
    ],
    "kind": "realistic",
    "group": "http",
-   "notes": "Cookie stealer: plants a fake cookie file (fixture), probes credential file names, reads it, sends a Cookie header to users.roblox.com/v1/users/authenticated (roblox_auth) and base64 of it to webhook.site. The marker must be redacted everywhere; with --fake-cookie the token too. exfil is NOT required: file-taint content to the network is not an exfil rule in \u00a77.4."
+   "notes": "Cookie stealer: plants a fake cookie file (fixture), probes credential file names, reads it, sends a Cookie header to users.roblox.com/v1/users/authenticated (roblox_auth) and base64 of it to webhook.site. Cookies are shown as they are and flagged (owner, 29 Dec): the cookie flag must be raised. exfil is NOT required: file-taint content to the network is not an exfil rule in \u00a77.4."
   },
   "r04-remote-spammer": {
    "flags": [
@@ -866,7 +848,8 @@
     "hooks"
    ],
    "end_reasons": [
-    "idle"
+    "idle",
+    "finished"
    ],
    "lua_contains": [
     "hookmetamethod(game, \"__namecall\""
@@ -1320,6 +1303,7 @@
    ],
    "end_reasons": [
     "idle",
+    "finished",
     "client_ended"
    ],
    "plain_errors_ok": true,
@@ -1354,6 +1338,9 @@
    "idle_seconds": 5,
    "chunks_min": 16,
    "json_contains": [
+    "after_cut.txt"
+   ],
+   "lua_contains": [
     "after_cut.txt"
    ],
    "lua_max_bytes": 4259840,

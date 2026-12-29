@@ -233,7 +233,7 @@ fn network_start(lua: &Lua, request: Value) -> mlua::Result<(u64, bool)> {
     let state = state(lua)?;
     let socket = request.get("id").and_then(Json::as_u64);
     if matches!(operation, "send" | "close")
-        && !socket.is_some_and(|id| state.borrow().sockets.contains(&id) || (super::envlog::active() && super::envlog::is_fake_socket(id)))
+        && !socket.is_some_and(|id| state.borrow().sockets.contains(&id) || (super::envlog::gate() && super::envlog::is_fake_socket(id)))
     {
         return Err(err("WebSocket belongs to another VM or is closed"));
     }
@@ -246,7 +246,7 @@ fn network_start(lua: &Lua, request: Value) -> mlua::Result<(u64, bool)> {
     let operation = operation.to_owned();
     // Env log: the call is annotated; in the sandbox it is answered by a
     // fake job and never sent (DESIGN envlog §6.1).
-    let fake = if super::envlog::active() { super::envlog::network_start(lua, &request) } else { None };
+    let fake = if super::envlog::gate() { super::envlog::network_start(lua, &request) } else { None };
     let id = match fake {
         Some(id) => id,
         None => {
@@ -643,7 +643,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         // getclipboard reads this VM's own copy, whichever clipboard the text goes to.
         super::source_helpers::set_clipboard_text(lua, &text);
         // Env-log sandbox: the text stays in the VM's copy (DESIGN envlog §6.3).
-        if super::envlog::active() {
+        if super::envlog::gate() {
             let held = super::envlog::sandboxed(lua);
             super::envlog::clipboard(lua, text.as_bytes(), !held);
             if held {
@@ -901,7 +901,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         "rconsoleinput",
         marked_function(lua, move |lua, ()| {
             // Env log sandbox: the console answers '' at once (DESIGN envlog §6.1).
-            if super::envlog::active() && super::envlog::sandboxed(lua) {
+            if super::envlog::gate() && super::envlog::sandboxed(lua) {
                 return Ok((Value::Nil, 0u64, Some(lua.create_string("")?)));
             }
             let state = state_input.clone();

@@ -1,4 +1,4 @@
--- Rove env log: threads.lua, sandbox, offline sandbox, network off (answered 200), 2026-12-29 05:00 UTC
+-- Rove env log: threads.lua, sandbox, offline, network off (answered 200), 2026-12-29 05:00 UTC
 do return end -- Rove: this file is a log; delete this line to run it
 -- Script threads.lua: 2.0 KB, sha256 ab12cd34ef56. 18 events, 6 threads, 3.2 s, ended: script finished.
 -- Flags: none
@@ -16,8 +16,7 @@ end)
 coroutine.resume(co, 1) -- L15 resumes thread 6
 coroutine.resume(co) -- L16 resumes thread 6
 task.delay(2.5, function() -- L20 thread 7
-	-- L21 error; !! error (uncaught, the thread stopped): attempt to index nil with 'Humanoid' (at line 21)
-	-- L21 !! thread 7 died: attempt to index nil with 'Humanoid'
+	-- L21 !! error (uncaught, thread 7 ended): attempt to index nil with 'Humanoid' (at line 21)
 end)
 heartbeatConn:Disconnect() -- L30
 

@@ -711,8 +711,9 @@ fn caps_close_open_blocks() {
     let mut b = B::new("cap.lua");
     b.thread(2, 1, SpawnHow::TaskSpawn, func(1, None, 1, &[]));
     b.ev(1, 1, EventKind::Spawn { how: SpawnHow::TaskSpawn, child: 2, func: func(1, None, 1, &[]), delay_s: None, args: vec![] });
+    // Squares: no fixed step, so the calls don't fold into a numeric for.
     for i in 0..500 {
-        b.ev(2, 2, call(builtin("print"), None, vec![n(i as f64)], None));
+        b.ev(2, 2, call(builtin("print"), None, vec![n((i * i) as f64)], None));
     }
     let o = LuaOptions { max_statements: 100, ..opts() };
     let out = render(&b.log, &o);

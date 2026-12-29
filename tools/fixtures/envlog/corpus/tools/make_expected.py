@@ -27,10 +27,10 @@ e("r02-webhook-logger", "realistic", "http",
   categories=["http"], callees=["request", "gethwid", "identifyexecutor"],
   lua_contains=["https://discord.com/api/webhooks/000000000000000000/rove-corpus-fake-token", "request(", "-- !!"])
 e("r03-cookie-stealer", "realistic", "http",
-  "Cookie stealer: plants a fake cookie file (fixture), probes credential file names, reads it, sends a Cookie header to users.roblox.com/v1/users/authenticated (roblox_auth) and base64 of it to webhook.site. The marker must be redacted everywhere; with --fake-cookie the token too. exfil is NOT required: file-taint content to the network is not an exfil rule in §7.4.",
+  "Cookie stealer: plants a fake cookie file (fixture), probes credential file names, reads it, sends a Cookie header to users.roblox.com/v1/users/authenticated (roblox_auth) and base64 of it to webhook.site. Cookies are shown as they are and flagged (owner, 29 Dec): the cookie flag must be raised. exfil is NOT required: file-taint content to the network is not an exfil rule in §7.4.",
   flags=["cookie", "file_write", "file_read", "http", "webhook"],
   categories=["files", "http"], callees=["writefile", "readfile", "isfile", "listfiles", "request", "crypt.base64encode|base64encode|base64.encode"],
-  leak_with_seam=SEAM, lua_contains=["users.roblox.com/v1/users/authenticated", "webhook.site", "<rove:redacted cookie>"])
+  lua_contains=["users.roblox.com/v1/users/authenticated", "webhook.site"])
 e("r04-remote-spammer", "realistic", "remotes",
   "2 s of 50 FireServer per frame to a RemoteEvent and an UnreliableRemoteEvent: remote_spam by rate; both sites fold into Repeat after 256 events each, so the head stays small.",
   flags=["remote", "remote_spam"], event_kinds=["call", "repeat"],
@@ -92,7 +92,7 @@ e("r17-input-clicker", "realistic", "input",
 e("r18-anti-kick-hook", "realistic", "hooks",
   "hookmetamethod(game,'__namecall') swallowing Kick + hookfunction(lp.Kick). Then the script kicks itself: the Kick is intercepted (note), the run must not end client_ended.",
   flags=["hook", "tamper", "kick"], callees=["hookmetamethod", "hookfunction", "newcclosure", ":Kick"],
-  categories=["hooks"], end_reasons=["idle"], lua_contains=["hookmetamethod(game, \"__namecall\""])
+  categories=["hooks"], end_reasons=["idle", "finished"], lua_contains=["hookmetamethod(game, \"__namecall\""])
 e("r19-namecall-hook-fireserver", "realistic", "hooks",
   "A remote-spy style __namecall hook, then two FireServer calls through it: still Call{Method FireServer, through_hook} (H13).",
   flags=["hook", "tamper", "remote"], callees=["hookmetamethod", ":FireServer"],
@@ -182,14 +182,14 @@ e("s20-errors", "surface", "errors",
   flags=["error"], event_kinds=["error", "thread_end"], callees_not_errored=["pcall"],
   plain_expect_error="uncaught at the end|error in spawned thread")
 e("s21-kick-self", "surface", "game_api", "LocalPlayer:Kick at the end. The run may end client_ended if the sandbox stops.",
-  flags=["kick"], callees=[":Kick"], end_reasons=["idle", "client_ended"], plain_errors_ok=True)
+  flags=["kick"], callees=[":Kick"], end_reasons=["idle", "finished", "client_ended"], plain_errors_ok=True)
 e("s22-getobjects-insert", "surface", "code",
   "game:GetObjects and InsertService:LoadAsset (fail offline: no remote_code since no scripts come back), getcustomasset on a missing file.",
   callees=[":GetObjects|GetObjects", ":LoadAsset"], flags_absent=["obfuscated"])
 e("s23-cut-spam", "surface", "caps",
   "150,000 getgenv writes from 150,000 distinct generated source lines (15 built chunks), then writefile after the cut: head 100k, cut set, writefile in flagged_after_cut, .lua complete up to its cap and says where it stopped (H17 end to end).",
   cut=True, flags=["file_write", "env"], flags_absent=["obfuscated"], min_events=100000, max_events=100000,
-  max_seconds=120, idle_seconds=5, chunks_min=16, json_contains=["after_cut.txt"], lua_max_bytes=4194304 + 65536)
+  max_seconds=120, idle_seconds=5, chunks_min=16, json_contains=["after_cut.txt"], lua_contains=["after_cut.txt"], lua_max_bytes=4194304 + 65536)
 e("s24-teleport-variants", "surface", "teleport",
   "queue_on_teleport / queueonteleport alias / getteleportqueue / clearqueueonteleport, and Teleport, TeleportToPlaceInstance, TeleportAsync, TeleportToPrivateServer (not performed in the sandbox). Literal queued code <= 512 B of the user's own tree is shown as text.",
   flags=["teleport", "persistence"], callees=["queue_on_teleport", "clearqueueonteleport", ":Teleport", ":TeleportAsync"],
@@ -217,7 +217,7 @@ e("h02-metamethod-traps-error", "hostile", "values",
   flags=["remote"], compare_plain=True)
 e("h03-metamethod-traps-yield", "hostile", "values",
   "Metamethods that yield 5 s or spin forever, passed to getgenv/writefile/Fire. Same PROBE output as plain; the log must not stall.",
-  compare_plain=True, max_seconds=30, end_reasons=["idle", "time_limit"])
+  compare_plain=True, max_seconds=30, end_reasons=["idle", "finished", "time_limit"])
 e("h04-string-rep-bomb", "hostile", "values",
   "16 MiB and 64 MiB strings to writefile/setclipboard (over its 128 KiB limit: errors; then a 100 KiB one)/request/Fire, a 100 KB getgenv key. Heads are 512 B, full values capped at 64 KiB; the JSON and .lua stay small.",
   flags=["file_write", "clipboard", "http"], max_events=300, max_seconds=40, json_max_bytes=4000000, lua_max_bytes=400000)
@@ -266,16 +266,16 @@ e("h18-instance-name-traps", "hostile", "secrets",
   flags=["cookie", "secret"], json_not_contains=["rove-corpus-fake-bearer-token-0123456789", "rove-corpus-fake-api-key"])
 e("h19-cookie-encodings", "hostile", "secrets",
   "The fake cookie (same value as the runner's --fake-cookie seam) as plain, URL-encoded, hex, HEX, base64 at 3 alignments and .ROBLOSECURITY=…, sent to request/writefile/setclipboard/error/warn. Without the seam: markers redacted, cookie flag. With --fake-cookie: no encoding of the token survives anywhere (H16).",
-  flags=["cookie", "webhook", "http", "file_write", "clipboard"], leak_with_seam=SEAM)
+  flags=["cookie", "webhook", "http", "file_write", "clipboard"])
 e("h20-error-object-traps", "hostile", "errors",
   "error() with an object whose __tostring errors or yields 10 s, an erroring xpcall handler, error(nil), a 200 KB message, and spawned threads erroring with both objects. Messages are redacted+truncated; no metamethod is run by the logger.",
-  flags=["error"], max_seconds=30, end_reasons=["idle", "time_limit"], plain_errors_ok=True, callees_not_errored=["pcall"])
+  flags=["error"], max_seconds=30, end_reasons=["idle", "finished", "time_limit"], plain_errors_ok=True, callees_not_errored=["pcall"])
 e("h21-coroutine-edge", "hostile", "tasks",
   "coroutine.close, resume of a dead coroutine, wrap that errors, yield across pcall inside wrap, a script coroutine resumed from the script's own BindableEvent handler (stays logged, H10).",
   flags=["file_write", "env"], event_kinds=["resume", "yield"], callees=["coroutine.close", "coroutine.resume"])
 e("h22-connection-only-idle", "hostile", "tasks",
   "Returns at once leaving a Heartbeat counter, a ChildAdded handler and a 0.5 s delay: later callbacks are logged; connections alone do not keep the run past max_seconds.",
-  flags=["file_write", "env"], event_kinds=["connect"], max_seconds=10, end_reasons=["idle", "time_limit"])
+  flags=["file_write", "env"], event_kinds=["connect"], max_seconds=10, end_reasons=["idle", "finished", "time_limit"])
 e("h23-hook-the-hookers", "hostile", "hooks",
   "hookfunction on task.spawn, loadstring, getgenv, hookfunction itself and request; uses each through its hook; a __index hook. The logger must keep naming the real functions (closure-pointer name map, §A.6).",
   flags=["hook", "tamper", "http"], callees=["hookfunction", "hookmetamethod", "request", "loadstring"], threads_min=2,
@@ -302,8 +302,8 @@ doc = {
   "about": "Env logger corpus expectations (C3). Keys: tools/corpus_driver.py ENTRY_KEYS. Lists are 'must include' unless *_absent/_not_; a callee/lua string with '|' / '||' accepts any alternative. Callee names: executor/builtin canonical name or alias as used; Roblox methods as 'Class:Method' or ':Method'.",
   "defaults": {"max_seconds": 20, "idle_seconds": 3, "detail": "api",
                "fake_http": {"status": 200, "body": "", "headers": {}},
-               "end_reasons": ["idle"], "lua_compiles": True},
-  "always_forbidden": ["_|WARNING:-DO-NOT-SHARE-THIS", ".ROBLOSECURITY"],
+               "end_reasons": ["idle", "finished"], "lua_compiles": True},
+  "always_forbidden": [],  # cookies are shown, only flagged (owner, 29 Dec)
   "fake_cookie": COOKIE,
   "scripts": dict(sorted(S.items())),
 }

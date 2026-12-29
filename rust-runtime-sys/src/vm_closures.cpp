@@ -685,23 +685,32 @@ int instance_namecall(lua_State* L) {
     return lua_callyieldable(L, argc, LUA_MULTRET);
 }
 
-int isexecutorclosure(lua_State* L) {
-    if (!lua_isfunction(L, 1)) {
-        lua_pushboolean(L, 0);
-        return 1;
+static bool is_executor_closure_at(lua_State* L, int idx) {
+    if (!lua_isfunction(L, idx)) {
+        return false;
     }
-    Closure* closure = clvalue(luaA_toobject(L, 1));
+    idx = lua_absindex(L, idx);
+    Closure* closure = clvalue(luaA_toobject(L, idx));
     if (!closure->isC) {
-        lua_pushboolean(L, closure->l.p->userdata == &executor_prototype);
-        return 1;
+        return closure->l.p->userdata == &executor_prototype;
     }
     registry_table(L, kOwned);
-    lua_pushvalue(L, 1);
+    lua_pushvalue(L, idx);
     lua_rawget(L, -2);
     const bool result = lua_toboolean(L, -1);
     lua_pop(L, 2);
-    lua_pushboolean(L, result);
+    return result;
+}
+
+int isexecutorclosure(lua_State* L) {
+    lua_pushboolean(L, is_executor_closure_at(L, 1));
     return 1;
+}
+
+// The same check for the host (the env logger's name map): no Luau call, so
+// a hook a script put on isexecutorclosure never sees it.
+extern "C" int rove_vm_is_executor_closure(lua_State* L, int idx) {
+    return is_executor_closure_at(L, idx) ? 1 : 0;
 }
 
 // Pushes a C closure that forwards to the Lua function at fn exactly like

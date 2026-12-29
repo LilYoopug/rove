@@ -11,6 +11,7 @@
 // the same frame (ROVE_THREAD_ENVPENDING makes every op of that thread reach
 // the hook while it waits). The Rust side drains the records after each
 // resume and turns them into events.
+#include <climits>
 #include "lstate.h"
 #include "lobject.h"
 #include "lgc.h"
@@ -272,9 +273,15 @@ static RoveThread* thread_of(RoveEnvlog* E, lua_State* L)
 static void set_pending_bit(lua_State* L, RoveThread* t)
 {
     if (t->pending.empty())
+    {
         L->rovecalls &= ~ROVE_THREAD_ENVPENDING;
+        L->rovependingci = INT_MAX;
+    }
     else
+    {
         L->rovecalls |= ROVE_THREAD_ENVPENDING;
+        L->rovependingci = t->pending.back().ci;
+    }
 }
 
 static void push_pending(RoveEnvlog* E, lua_State* L, RoveThread* t, uint8_t kind, const Instruction* expect, StkId ra, int nres, uint32_t token, size_t rec)
@@ -291,6 +298,7 @@ static void push_pending(RoveEnvlog* E, lua_State* L, RoveThread* t, uint8_t kin
     p.t0 = now_us(E);
     t->pending.push_back(p);
     L->rovecalls |= ROVE_THREAD_ENVPENDING;
+    L->rovependingci = p.ci;
 }
 
 static uint64_t value_bits(const TValue* o)
@@ -907,9 +915,10 @@ extern "C" void rove_envlog_quiet_mt(lua_State* L, int idx)
 {
     RoveEnvlog* E = envlog_of(L);
     const TValue* o = luaA_toobject(L, idx);
-    if (!E || !o || !ttisuserdata(o) || !uvalue(o)->metatable)
+    // A datatype value, or its metatable itself.
+    if (!E || !o || !((ttisuserdata(o) && uvalue(o)->metatable) || ttistable(o)))
         return;
-    LuaTable* mt = uvalue(o)->metatable;
+    LuaTable* mt = ttistable(o) ? hvalue(o) : uvalue(o)->metatable;
     for (int i = 0; i < E->nquiet_mt; i++)
         if (E->quiet_mt[i] == mt)
             return;
@@ -955,7 +964,16 @@ static uint32_t register_thread(RoveEnvlog* E, lua_State* L1)
 // The thread joins the run's set (tid assigned now, at its birth) and steps.
 // Records its birth with `how` and the function at the top of `parent`'s
 // stack slot fn_idx (0: none).
+extern "C" uint32_t rove_envlog_adopt_fn(lua_State* parent, lua_State* child, uint32_t how, lua_State* fnL, int fn_idx);
+
 extern "C" uint32_t rove_envlog_adopt(lua_State* parent, lua_State* child, uint32_t how, int fn_idx)
+{
+    return rove_envlog_adopt_fn(parent, child, how, parent, fn_idx);
+}
+
+// As rove_envlog_adopt, with the thread's function at fn_idx on fnL's stack
+// (the host pushes it on its own state).
+extern "C" uint32_t rove_envlog_adopt_fn(lua_State* parent, lua_State* child, uint32_t how, lua_State* fnL, int fn_idx)
 {
     RoveEnvlog* E = envlog_of(child);
     if (!E)
@@ -1004,10 +1022,10 @@ extern "C" uint32_t rove_envlog_adopt(lua_State* parent, lua_State* child, uint3
             }
         }
     }
-    if (fn_idx != 0 && parent)
+    if (fn_idx != 0 && fnL)
     {
-        const TValue* f = luaA_toobject(parent, fn_idx);
-        if (f)
+        const TValue* f = luaA_toobject(fnL, fn_idx);
+        if (f && ttisfunction(f))
             add_val(E, child, r, f);
     }
     return tid;
@@ -1212,4 +1230,23 @@ extern "C" void rove_envlog_markpins(global_State* g, void (*mark)(global_State*
 extern "C" size_t rove_envlog_totalbytes(lua_State* L)
 {
     return L->global->totalbytes;
+}
+
+// A Luau function's parameters for the log (`function(a, b, ...)`): up to
+// `max` names (NULL where the debug info has none), the count and vararg.
+extern "C" int rove_envlog_fn_params(lua_State* L, int idx, int* nparams, int* vararg, const char** names, size_t* lens, int max)
+{
+    const TValue* o = luaA_toobject(L, idx);
+    if (!o || !ttisfunction(o) || clvalue(o)->isC)
+        return 0;
+    const Proto* p = clvalue(o)->l.p;
+    *nparams = p->numparams;
+    *vararg = p->is_vararg;
+    for (int i = 0; i < p->numparams && i < max; i++)
+    {
+        const LocVar* v = luaF_findlocal(p, i, 0);
+        names[i] = v && v->varname ? getstr(v->varname) : nullptr;
+        lens[i] = v && v->varname ? v->varname->len : 0;
+    }
+    return 1;
 }

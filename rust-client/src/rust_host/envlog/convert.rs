@@ -113,6 +113,20 @@ impl<'a> Conv<'a> {
             Value::LightUserData(_) => model::Value::Userdata { vid: 0, ty: "lightuserdata".into() },
             Value::Buffer(b) => {
                 let bytes = b.to_vec();
+                if super::body_url(&bytes).is_some() {
+                    return model::Value::Buffer { len: bytes.len() as u64, sha256: super::sha256_hex(&bytes), head: None };
+                }
+                // A secret anywhere in the buffer: no head at all.
+                let hits = run.secrets.scan(&bytes);
+                if let Some(kind) = hits.iter().map(|(_, k)| *k).max_by_key(|k| (*k == model::Redaction::Cookie) as u8) {
+                    self.redacted = match (self.redacted, kind) {
+                        (Some(model::Redaction::Cookie), _) | (_, model::Redaction::Cookie) => Some(model::Redaction::Cookie),
+                        (a, b) => a.or(Some(b)),
+                    };
+                    if kind != model::Redaction::Cookie {
+                        return model::Value::Buffer { len: bytes.len() as u64, sha256: super::sha256_hex(&bytes), head: None };
+                    }
+                }
                 let head = base64::engine::general_purpose::STANDARD.encode(&bytes[..bytes.len().min(48)]);
                 model::Value::Buffer { len: bytes.len() as u64, sha256: super::sha256_hex(&bytes), head: Some(head) }
             }
@@ -174,7 +188,15 @@ impl<'a> Conv<'a> {
                             (Some(model::Redaction::Cookie), _) | (_, model::Redaction::Cookie) => Some(model::Redaction::Cookie),
                             (a, b) => a.or(Some(b)),
                         };
-                        model::Value::Str { s: redact::placeholder(kind).into(), len: len as u64, cut: false, sha256: None, taint: None, redacted: Some(kind), bin: false }
+                        if kind == model::Redaction::Cookie {
+                            // Shown as it is, only flagged (see redact_str).
+                            match self.value_at(run, &v, depth + 1) {
+                                model::Value::Str { s, len, cut, sha256, taint, bin, .. } => model::Value::Str { s, len, cut, sha256, taint, redacted: Some(kind), bin },
+                                other => other,
+                            }
+                        } else {
+                            model::Value::Str { s: redact::placeholder(kind).into(), len: len as u64, cut: false, sha256: None, taint: None, redacted: Some(kind), bin: false }
+                        }
                     }
                     None => self.value_at(run, &v, depth + 1),
                 };
@@ -222,7 +244,32 @@ impl<'a> Conv<'a> {
             FuncKind::Game { script: info.source.clone().filter(|s| !s.starts_with("=rove")) }
         };
         let name = named.map(|n| n.name).or_else(|| run.flush.method_names.get(&ptr).cloned()).or(info.name.clone());
-        model::Value::Func { vid, kind, name, line, params: vec![], vararg: false }
+        let (mut params, mut vararg) = (Vec::new(), false);
+        if !is_c {
+            let mut names = [std::ptr::null::<std::ffi::c_char>(); 16];
+            let mut lens = [0usize; 16];
+            let (mut np, mut va) = (0i32, 0i32);
+            let mut ok = 0;
+            unsafe {
+                let _ = self.lua.exec_raw::<()>((f.clone(),), |state| {
+                    ok = raw::rove_envlog_fn_params(state, -1, &mut np, &mut va, names.as_mut_ptr(), lens.as_mut_ptr(), 16);
+                });
+            }
+            if ok != 0 {
+                vararg = va != 0;
+                for i in 0..(np.max(0) as usize).min(16) {
+                    let name = if names[i].is_null() {
+                        None
+                    } else {
+                        std::str::from_utf8(unsafe { std::slice::from_raw_parts(names[i] as *const u8, lens[i]) }).ok().map(str::to_owned)
+                    };
+                    // Only plain identifiers (they are printed into the .lua).
+                    let name = name.filter(|n| !n.is_empty() && n.len() <= 64 && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') && !n.as_bytes()[0].is_ascii_digit());
+                    params.push(name.unwrap_or_else(|| format!("arg{}", i + 1)));
+                }
+            }
+        }
+        model::Value::Func { vid, kind, name, line, params, vararg }
     }
 
     fn userdata(&mut self, run: &mut Run, v: &Value, ud: &mlua::AnyUserData) -> model::Value {
@@ -295,6 +342,7 @@ impl<'a> Conv<'a> {
         let class = world.nodes.class_name(id).unwrap_or("Instance").to_owned();
         let name = world.nodes.header_name(id).map(|n| n.into_owned()).unwrap_or_default();
         let mut path = Vec::new();
+        let local_player = super::super::services::live_local_player(world).map(str::to_owned);
         let mut current = Some(id.to_owned());
         let mut in_datamodel = false;
         let mut guard = 0;
@@ -310,7 +358,13 @@ impl<'a> Conv<'a> {
             }
             let parent = world.nodes.parent_str(&at).flatten().map(|p| p.into_owned());
             let parent_is_game = parent.as_deref().and_then(|p| world.nodes.class_name(p)) == Some("DataModel");
-            let seg_name = world.nodes.header_name(&at).map(|n| n.into_owned()).unwrap_or_default();
+            // The local player is `Players.LocalPlayer` (in the .lua too:
+            // the account's name is not part of what the script did).
+            let seg_name = if local_player.as_deref() == Some(at.as_str()) && class_at == "Player" {
+                "LocalPlayer".to_owned()
+            } else {
+                world.nodes.header_name(&at).map(|n| n.into_owned()).unwrap_or_default()
+            };
             path.push(PathSeg {
                 name: seg_name,
                 via: if parent_is_game {

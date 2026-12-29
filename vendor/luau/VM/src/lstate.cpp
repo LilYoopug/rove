@@ -177,6 +177,7 @@ void lua_resetthread(lua_State* L)
     L->top = L->ci->base;
     L->nCcalls = L->baseCcalls = 0;
     L->rovecalls = 0;
+    L->rovependingci = INT_MAX;
     // clear thread stack
     if (L->stacksize != BASIC_STACK_SIZE + EXTRA_STACK)
         luaD_reallocstack(L, BASIC_STACK_SIZE, 0);

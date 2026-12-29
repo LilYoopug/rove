@@ -1202,6 +1202,9 @@ fn sandbox_snapshot_with(animate_source: Option<&str>) -> Result<Value, String> 
             }));
         }
     }
+    // Every joined game has ReplicatedStorage (the server replicates it);
+    // scripts reach their remotes through it, so the sandbox has it too.
+    add_replicated_storage(&mut snapshot)?;
     let Some(source) = animate_source else {
         return Ok(snapshot);
     };
@@ -1221,6 +1224,17 @@ fn sandbox_snapshot_with(animate_source: Option<&str>) -> Result<Value, String> 
         snapshot["script_sources"][animate.as_str()] = json!({"source":source});
     }
     Ok(snapshot)
+}
+
+fn add_replicated_storage(snapshot: &mut Value) -> Result<(), String> {
+    if snapshot["services"].get("ReplicatedStorage").is_some() {
+        return Ok(());
+    }
+    let id = "scope:replicated-storage";
+    snapshot["services"]["ReplicatedStorage"] = json!(id);
+    let nodes = snapshot["nodes"].as_array_mut().ok_or("Sandbox nodes missing")?;
+    nodes.push(json!({"id":id,"class_name":"ReplicatedStorage","name":"ReplicatedStorage","parent":null,"properties":{}}));
+    Ok(())
 }
 
 pub fn successful(response: &Value) -> Result<(), String> {
@@ -1286,6 +1300,7 @@ mod tests {
             "id":format!("{player}:gui"),"class_name":"PlayerGui","name":"PlayerGui",
             "parent":player,"properties":{}
         }));
+        add_replicated_storage(&mut expected).unwrap();
         assert_eq!(sandbox_snapshot_with(None).unwrap(), expected);
         let mut runtime = Runtime::new(sandbox_snapshot_with(None).unwrap(), 64).unwrap();
         runtime.poll().unwrap();

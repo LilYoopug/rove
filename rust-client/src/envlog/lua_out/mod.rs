@@ -118,6 +118,16 @@ fn render_pass(log: &EnvLog, opts: &LuaOptions, an: &analyze::Analysis, force_r:
     r.fallback_bad = bad.clone();
     r.render_head();
     let body_cut = r.out.cut_at;
+    // The .lua's own cut is where the body stopped: said there, before the
+    // event cap's section.
+    if let Some(seq) = body_cut {
+        r.blank_line();
+        r.comment_line(&format!(
+            "===== .lua cut: {} statements or {} reached at seq {seq}; the timeline and the JSON export have the rest. Open blocks were closed. =====",
+            thousands(opts.max_statements as u64),
+            human_bytes(opts.max_bytes as u64)
+        ));
+    }
     if let Some(c) = &log.cut {
         r.blank_line();
         r.comment_line(&format!(
@@ -149,15 +159,7 @@ fn render_pass(log: &EnvLog, opts: &LuaOptions, an: &analyze::Analysis, force_r:
             r.render_flat(&log.flagged_after_cut);
         }
     }
-    let cut_at = r.out.cut_at.or(body_cut);
-    if let Some(seq) = cut_at {
-        r.blank_line();
-        r.comment_line(&format!(
-            "===== .lua cut: {} statements or {} reached at seq {seq}; the timeline and the JSON export have the rest. Open blocks were closed. =====",
-            thousands(opts.max_statements as u64),
-            human_bytes(opts.max_bytes as u64)
-        ));
-    }
+    let cut_at = body_cut;
     r.blank_line();
     for line in footer(log) {
         r.comment_line(&line);
@@ -220,7 +222,7 @@ fn header(log: &EnvLog, opts: &LuaOptions, with_guard: bool) -> Vec<String> {
     let (mode, place) = match &log.mode {
         ModeInfo::Sandbox { allow_network, fake_status } => (
             "sandbox".to_string(),
-            if *allow_network { "offline sandbox, network allowed".to_string() } else { format!("offline sandbox, network off (answered {fake_status})") },
+            if *allow_network { "offline, network allowed".to_string() } else { format!("offline, network off (answered {fake_status})") },
         ),
         ModeInfo::Client { place_id, place_name, job_prefix, .. } => {
             let mut p = String::from("place ");
@@ -247,11 +249,12 @@ fn header(log: &EnvLog, opts: &LuaOptions, with_guard: bool) -> Vec<String> {
     };
     let events = log.cut.as_ref().map(|c| c.total).unwrap_or(log.events.len() as u64);
     let mut line = format!(
-        "-- Script {name}: {}, sha256 {}. {} events, {} threads, {}, {state}.",
+        "-- Script {name}: {}, sha256 {}. {} events, {} thread{}, {}, {state}.",
         human_bytes(log.script.size),
         short_sha(&log.script.sha256),
         thousands(events),
         log.threads.len().max(1),
+        if log.threads.len() <= 1 { "" } else { "s" },
         human_us(log.duration_us)
     );
     if let ModeInfo::Client { account_display: Some(a), .. } = &log.mode {
@@ -266,7 +269,8 @@ fn header(log: &EnvLog, opts: &LuaOptions, with_guard: bool) -> Vec<String> {
             .iter()
             .map(|f| {
                 let bang = if is_loud(f.flag) { "!! " } else { "" };
-                let label = if f.label.is_empty() { String::new() } else { format!(" ({})", comment_text(&f.label, 60)) };
+                let name = flag_name(f.flag);
+                let label = if f.label.is_empty() || f.label.eq_ignore_ascii_case(&name) { String::new() } else { format!(" ({})", comment_text(&f.label, 60)) };
                 format!("{bang}{} x{}{label}", flag_name(f.flag), thousands(f.n))
             })
             .collect();

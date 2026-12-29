@@ -353,7 +353,8 @@ reentry:
             // (rust-runtime-sys vm_envlog.cpp). A plain call: no hook frame,
             // no lua_Debug, nothing a script can observe.
             if ((L->rovecalls & ROVE_THREAD_ENVLOG) && (cl->l.p->execflags & PEF_ROVE_ENVLOG) &&
-                (rove_envlog_ops[LUAU_INSN_OP(*pc)] || (L->rovecalls & ROVE_THREAD_ENVPENDING)))
+                (rove_envlog_ops[LUAU_INSN_OP(*pc)] ||
+                    ((L->rovecalls & ROVE_THREAD_ENVPENDING) && int(L->ci - L->base_ci) <= L->rovependingci)))
             {
                 VM_PROTECT(rove_envlog_op(L, pc));
             }

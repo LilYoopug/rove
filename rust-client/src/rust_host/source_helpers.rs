@@ -256,7 +256,14 @@ pub(crate) fn sandbox_workspace_begin(lua: &Lua) -> Option<WorkspaceOverlay> {
     let state = lua.app_data_ref::<Rc<RefCell<LocalState>>>()?.clone();
     let mut state = state.try_borrow_mut().ok()?;
     sync_disk(&mut state);
-    Some(WorkspaceOverlay { files: state.files.clone(), folders: state.folders.clone(), disk: state.disk.take() })
+    // The scratch workspace starts empty: an untrusted script must not read
+    // the person's real files (keys, configs, webhooks) and send them out.
+    let files = std::mem::take(&mut state.files);
+    let folders = std::mem::replace(&mut state.folders, HashSet::from([String::new()]));
+    for (_, revision) in state.assets.values_mut() {
+        *revision = revision.wrapping_add(1);
+    }
+    Some(WorkspaceOverlay { files, folders, disk: state.disk.take() })
 }
 
 pub(crate) fn sandbox_workspace_end(lua: &Lua, saved: WorkspaceOverlay) {

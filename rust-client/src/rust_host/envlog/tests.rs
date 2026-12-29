@@ -229,13 +229,19 @@ fn h14_sandbox_network_is_answered_and_never_sent() {
 #[test]
 fn h15_sandbox_files_stay_in_the_scratch_workspace() {
     let mut s = session();
-    let (reply, log) = run_logged_with(&mut s, "writefile('envlog_probe.txt', 'hello') return readfile('envlog_probe.txt')", json!({}), 2, 0);
+    // A file in the real workspace before the run.
+    let real = command(&mut s, json!({"op":"execute","source":"writefile('envlog_real.txt', 'mine') return isfile('envlog_real.txt')","timeout_ms":100}));
+    assert_eq!(real["values"], json!([true]), "{real}");
+    let (reply, log) = run_logged_with(&mut s, "writefile('envlog_probe.txt', 'hello') return isfile('envlog_real.txt'), readfile('envlog_probe.txt')", json!({}), 2, 0);
     assert_eq!(reply["ok"], true, "{reply}");
+    // S2: the scratch workspace starts empty, so the person's files aren't readable.
+    assert_eq!(reply["values"], json!([false, "hello"]), "{reply}");
     assert!(!calls(&log, "writefile").is_empty(), "{}", dump(&log));
     assert!(log.events.iter().any(|e| matches!(&e.kind, EventKind::Call { api: Some(ApiDetail::File { op, path, .. }), .. } if op == "write" && path == "envlog_probe.txt")), "{}", dump(&log));
-    // After the run the file is gone (scratch copy).
-    let after = command(&mut s, json!({"op":"execute","source":"return isfile('envlog_probe.txt')","timeout_ms":100}));
-    assert_eq!(after["values"], json!([false]), "{after}");
+    // S1: after the run this VM stays on its scratch copy (its leftover
+    // threads must never reach the real workspace).
+    let after = command(&mut s, json!({"op":"execute","source":"return isfile('envlog_probe.txt'), isfile('envlog_real.txt')","timeout_ms":100}));
+    assert_eq!(after["values"], json!([true, false]), "{after}");
 }
 
 #[test]
@@ -245,8 +251,11 @@ fn h16_the_cookie_is_redacted_in_every_value() {
     let source = format!("local c = '{cookie}' getgenv().stash = c setclipboard(c) return #c");
     let (_, log) = run_logged(&source);
     super::set_test_cookie(None);
+    // Owner decision (29 Dec): a cookie is shown as it is and only flagged,
+    // with `redacted: cookie` kept on every value that holds it.
     let text = serde_json::to_string(&log).unwrap();
-    assert!(!text.contains("ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789"), "cookie leaked: {text}");
+    assert!(text.contains("ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789"), "{text}");
+    assert!(text.matches(r#""redacted":"cookie""#).count() >= 3, "{text}");
     assert!(log.flags.iter().any(|f| f.flag == Flag::Cookie), "{:?}", log.flags);
 }
 

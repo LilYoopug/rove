@@ -52,6 +52,9 @@ pub struct Analysis {
     /// Per-thread call signature, for "ran N more times with the same calls".
     pub sig: HashMap<u32, u64>,
     pub how: HashMap<u32, SpawnHow>,
+    /// A value first seen as an element of a call's result table
+    /// (getconnections(...)[i]): vid -> (table vid, 1-based index).
+    pub elem_of: HashMap<Vid, (Vid, usize)>,
 }
 
 pub fn callee_name(c: &Callee) -> Option<&str> {
@@ -182,6 +185,10 @@ fn line_of(e: &Event) -> i32 {
     e.caller.line
 }
 
+/// Thread ids from here up are the analysis' own (a function's body run on
+/// its caller's thread), never a real thread.
+pub const SYNTH_TID: u32 = 0x4000_0000;
+
 pub fn analyze(log: &EnvLog, executor_names: &[String]) -> Analysis {
     let mut a = Analysis { root_tid: 1, ..Default::default() };
     let events = &log.events;
@@ -194,6 +201,25 @@ pub fn analyze(log: &EnvLog, executor_names: &[String]) -> Analysis {
     }
     for (i, e) in events.iter().enumerate() {
         a.thread_events.entry(e.tid).or_default().push(i);
+        if let EventKind::Call { ret: Some(r), .. } = &e.kind {
+            if let Some(Value::Table { vid: tv, array, .. }) = r.first() {
+                for (k, el) in array.iter().enumerate().take(64) {
+                    if let Value::Conn { vid } | Value::Userdata { vid, .. } | Value::Table { vid, .. } = el {
+                        a.elem_of.entry(*vid).or_insert((*tv, k + 1));
+                    }
+                }
+            }
+        }
+    }
+    // A Repeat (landed at the end of the run) reads where its site last ran.
+    for list in a.thread_events.values_mut() {
+        let repeats: Vec<usize> = list.iter().copied().filter(|&i| matches!(events[i].kind, EventKind::Repeat { last_seq, .. } if last_seq > 0)).collect();
+        for r in repeats {
+            let EventKind::Repeat { last_seq, .. } = events[r].kind else { continue };
+            list.retain(|&i| i != r);
+            let at = list.iter().position(|&i| events[i].seq > last_seq).unwrap_or(list.len());
+            list.insert(at, r);
+        }
     }
 
     // Absorb the Call next to each Spawn / Connect, and each Load next to its Call.
@@ -283,6 +309,47 @@ pub fn analyze(log: &EnvLog, executor_names: &[String]) -> Analysis {
         }
     }
 
+    // A script function handed to a call (pcall, xpcall, hookfunction,
+    // newcclosure, ...) that ran on the same thread: its events are its body,
+    // shown inside the function literal, not after the call. They move to a
+    // synthetic thread grouped by the function.
+    let mut synthetic: HashMap<u32, Vid> = HashMap::new();
+    let mut synth_func: HashMap<Vid, Value> = HashMap::new();
+    let mut next_synth = SYNTH_TID;
+    for tid in &tids {
+        let list = a.thread_events[tid].clone();
+        let mut offered: HashSet<Vid> = HashSet::new();
+        let mut moved: HashMap<Vid, Vec<usize>> = HashMap::new();
+        let mut keep: Vec<usize> = Vec::with_capacity(list.len());
+        for &i in &list {
+            let e = &events[i];
+            if let Some(c) = e.caller.closure.filter(|c| offered.contains(c)) {
+                moved.entry(c).or_default().push(i);
+                continue;
+            }
+            keep.push(i);
+            if let EventKind::Call { args, .. } = &e.kind {
+                for v in args {
+                    if let Value::Func { vid, kind: crate::envlog::model::FuncKind::Script | crate::envlog::model::FuncKind::LoadedChunk { .. }, .. } = v {
+                        offered.insert(*vid);
+                        synth_func.entry(*vid).or_insert_with(|| v.clone());
+                    }
+                }
+            }
+        }
+        if moved.is_empty() {
+            continue;
+        }
+        a.thread_events.insert(*tid, keep);
+        let mut by_vid: Vec<(Vid, Vec<usize>)> = moved.into_iter().collect();
+        by_vid.sort_by_key(|(_, l)| l[0]);
+        for (vid, l) in by_vid {
+            synthetic.insert(next_synth, vid);
+            a.thread_events.insert(next_synth, l);
+            next_synth += 1;
+        }
+    }
+
     // Groups: a Spawn owns its child; every other thread groups by its function.
     let mut child_owner: HashMap<u32, usize> = HashMap::new();
     for (i, e) in events.iter().enumerate() {
@@ -294,6 +361,7 @@ pub fn analyze(log: &EnvLog, executor_names: &[String]) -> Analysis {
     }
     let info: HashMap<u32, &crate::envlog::model::ThreadInfo> = log.threads.iter().map(|t| (t.tid, t)).collect();
     let mut all_tids: Vec<u32> = tids.clone();
+    all_tids.extend(synthetic.keys().copied());
     for t in &log.threads {
         if !a.thread_events.contains_key(&t.tid) {
             all_tids.push(t.tid);
@@ -316,6 +384,8 @@ pub fn analyze(log: &EnvLog, executor_names: &[String]) -> Analysis {
         }
         let key = if child_owner.contains_key(&tid) {
             Key::Spawned(tid)
+        } else if let Some(v) = synthetic.get(&tid) {
+            Key::Func(*v)
         } else if let Some(v) = info.get(&tid).and_then(|t| func_vid(&t.func)) {
             Key::Func(v)
         } else {
@@ -332,7 +402,10 @@ pub fn analyze(log: &EnvLog, executor_names: &[String]) -> Analysis {
         }
         let first = tids_in[0];
         let how = info.get(&first).map(|t| t.how).unwrap_or(SpawnHow::Callback);
-        let func = info.get(&first).map(|t| t.func.clone());
+        let func = match synthetic.get(&first) {
+            Some(v) => synth_func.get(v).cloned(),
+            None => info.get(&first).map(|t| t.func.clone()),
+        };
         let gid = a.groups.len();
         a.groups.push(Group { tids: tids_in.clone(), how, func });
         match key {

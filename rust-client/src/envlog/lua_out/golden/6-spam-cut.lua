@@ -1,13 +1,13 @@
--- Rove env log: spam.lua, sandbox, offline sandbox, network off (answered 200), 2026-12-29 05:00 UTC
+-- Rove env log: spam.lua, sandbox, offline, network off (answered 200), 2026-12-29 05:00 UTC
 do return end -- Rove: this file is a log; delete this line to run it
--- Script spam.lua: 2.0 KB, sha256 ab12cd34ef56. 160,000 events, 1 threads, 3.2 s, ended: script finished.
+-- Script spam.lua: 2.0 KB, sha256 ab12cd34ef56. 160,000 events, 1 thread, 3.2 s, ended: script finished.
 -- Flags: !! remote spam x2 (Spams a remote), !! file write x1 (Writes files)
 -- Read it top to bottom: each statement is something the script did, in order. "L12" is the line in the script, "!!" marks what to check, and remote code and bodies show as size + sha256.
 
-for _ = 1, 5000 do game:GetService("ReplicatedStorage"):FindFirstChild("Click"):FireServer("click", 1) end -- x5000, L3 !! remote spam, remote; RemoteEvent
 local lineDrawing = Drawing.new("Line") -- L6
-lineDrawing.From = Vector2.new(100.5, 200.25) -- L7 x3600 (last value shown)
 for _ = 1, 3 do print("tick") end -- x3, L9
+for _ = 1, 5000 do game:GetService("ReplicatedStorage"):FindFirstChild("Click"):FireServer("click", 1) end -- x5000, L3 !! remote spam, remote
+lineDrawing.From = Vector2.new(100.5, 200.25) -- L7 x3600 (last value shown)
 
 -- ===== cut: event cap 100,000 reached at seq 100001 (kept 100,000 of 160,000 events) =====
 -- Most frequent after the cut: Click:FireServer x59,000

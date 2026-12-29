@@ -396,6 +396,11 @@ struct lua_State
     LuaTable* finalizers; // optional table of all the callbacks to run when this thread completes (see coroutine.finally)
 
     void* userdata;
+
+    // Rove env logger: the call-frame index (ci - base_ci) of the innermost
+    // call the hook waits on while ROVE_THREAD_ENVPENDING is set; frames
+    // deeper than it (the callee) do not step through the hook.
+    int rovependingci;
 };
 // clang-format on
 

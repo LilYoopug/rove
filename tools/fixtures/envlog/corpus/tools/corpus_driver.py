@@ -28,6 +28,7 @@ import os
 import queue
 import re
 import subprocess
+import tempfile
 import sys
 import threading
 import time
@@ -44,7 +45,7 @@ error""".split())
 CATEGORIES = set("globals executor game_api remotes http files tasks code errors hooks other".split())
 KINDS = set("""global_read import_read global_write env_read env_write iterate index new_index call spawn
 connect resume yield load error thread_end hook_run repeat""".split())
-END_REASONS = set("stopped time_limit idle memory client_ended error".split())
+END_REASONS = set("stopped time_limit idle finished memory client_ended error".split())
 ENTRY_KEYS = set("""kind group notes flags flags_absent flags_exact categories categories_absent callees
 callees_absent event_kinds lua_contains lua_not_contains json_contains json_not_contains
 leak_with_seam min_events max_events end_reasons cut compare_plain probes slow fake_http
@@ -194,6 +195,34 @@ def compile_in_worker(w, lua_text):
             return m.group(1) == "true", m.group(2)
         time.sleep(0.2)
     return None, "compile check timed out"
+
+
+# Real capitalised globals (Roblox datatypes and libraries, executor libraries):
+# luau-analyze doesn't know them, but they are not names the .lua made up.
+REAL_CAP_GLOBALS = set("""
+Axes BrickColor CatalogSearchParams CFrame Color3 ColorSequence ColorSequenceKeypoint Content DateTime DockWidgetPluginGuiInfo
+Drawing Enum Faces FloatCurveKey Font Instance NumberRange NumberSequence NumberSequenceKeypoint OverlapParams PathWaypoint
+PhysicalProperties Random Ray RaycastParams Rect Region3 Region3int16 RotationCurveKey SharedTable TweenInfo UDim UDim2
+Vector2 Vector2int16 Vector3 Vector3int16 WebSocket Workspace Game Wait Delay Spawn ElapsedTime Version Stats Settings
+PluginManager UserSettings DebuggerManager Path2DControlPoint SecurityCapabilities ValueCurveKey
+""".split())
+
+
+def luau_analyze_unknowns(binary, lua_text, tmpdir):
+    """Capitalised names the .lua uses but never defines (luau-analyze 'Unknown global'),
+    other than real Roblox/executor globals: a local it forgot to bind (Workspace_2),
+    a C function written as a bare name (GetService), ... (output review #6)."""
+    fd, path = tempfile.mkstemp(suffix=".lua", dir=tmpdir)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", errors="surrogateescape") as f:
+            f.write(lua_text)
+        out = subprocess.run([binary, path], capture_output=True, text=True, timeout=120).stdout
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return None, str(e)
+    finally:
+        os.unlink(path)
+    names = set(re.findall(r"Unknown global '([A-Z][A-Za-z0-9_]*)'", out))
+    return sorted(n for n in names if n not in REAL_CAP_GLOBALS), None
 
 
 def fetch_chunked(w, action, run):
@@ -510,6 +539,12 @@ def check_envlog(entry, res, args, global_forbidden):
     if entry.get("lua_compiles", True):
         if res.get("compiles") is not True:
             fails.append(".lua does not compile: %s" % res.get("compile_error"))
+    if args.luau_analyze and lua:
+        bad, err = luau_analyze_unknowns(args.luau_analyze, lua, args.out)
+        if err:
+            notes.append("luau-analyze: %s" % err)
+        elif bad:
+            fails.append(".lua uses undefined names: %s" % ", ".join(bad[:8]))
     for k, v in (entry.get("probes") or {}).items():
         got = probe_lines(res.get("output", "")).get(k)
         if got != v:
@@ -595,8 +630,14 @@ def main():
     ap.add_argument("--jobs", type=int, default=4)
     ap.add_argument("--out", default=os.path.join(CORPUS, "out"))
     ap.add_argument("--data-root", default=os.environ.get("ROVE_DATA_ROOT", os.path.expanduser("~/rove-upstream/data")))
-    ap.add_argument("--fake-cookie", action="store_true",
-                    help="seed ROVE_ENVLOG_TEST_COOKIE and check the leak_with_seam strings too")
+    # On by default (the cookie-redaction checks are the point of the corpus);
+    # --no-fake-cookie runs without the seeded cookie.
+    ap.add_argument("--fake-cookie", dest="fake_cookie", action="store_true", default=True,
+                    help="seed ROVE_ENVLOG_TEST_COOKIE and check the leak_with_seam strings too (default)")
+    ap.add_argument("--no-fake-cookie", dest="fake_cookie", action="store_false")
+    ap.add_argument("--luau-analyze", default=os.environ.get("LUAU_ANALYZE") or next(
+        (c for c in (os.path.expanduser("~/relcheck/tovek-v3/luau-dl/bin/luau-analyze"),) if os.path.exists(c)), ""),
+        help="luau-analyze binary: fail a .lua that uses names it never defines ('' to skip)")
     ap.add_argument("--include-slow", action="store_true")
     ap.add_argument("--list", action="store_true")
     args = ap.parse_args()

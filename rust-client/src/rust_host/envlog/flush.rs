@@ -45,6 +45,9 @@ struct PendingEv {
     notes: Vec<String>,
     loads: Vec<EventKind>,
     redacted: bool,
+    /// Past its site budget: the args and results were not converted (the
+    /// event only counts toward its Repeat).
+    light: bool,
 }
 
 #[derive(Default)]
@@ -81,7 +84,15 @@ pub(crate) struct FlushState {
     threads: HashMap<u32, ThreadInfo>,
     order: u64,
     events: usize,
-    raw_values: usize,
+    /// Value bytes the kept events hold (an estimate).
+    kept_bytes: usize,
+    /// REC_CALLs seen per site key (before conversion: decides `light`).
+    call_seen: HashMap<Site, u64>,
+    /// Orders of light events in the current flush.
+    light: HashSet<u64>,
+    /// The script left something that can run later (a connection, a
+    /// callback, a hook): the run cannot end just because its threads did.
+    pub lingering: bool,
     pub source: Option<String>,
 }
 
@@ -89,8 +100,9 @@ impl FlushState {
     pub fn live_threads(&self) -> usize {
         self.alive.len()
     }
+    /// What the run keeps (events and their values): the memory end.
     pub fn memory_estimate(&self) -> usize {
-        self.events * 600 + self.raw_values * 64
+        self.events * 256 + self.kept_bytes
     }
     pub fn chunk_of_function(&self, ptr: usize) -> Option<u32> {
         self.closure_chunk.get(&ptr).copied()
@@ -124,6 +136,8 @@ pub(crate) fn http_detail(
         .into_iter()
         .map(|(k, v)| {
             let value = match crate::envlog::redact::secret_header(&k) {
+                // A Cookie header is shown as it is, only flagged (see redact_str).
+                Some(kind) if kind == Redaction::Cookie => Value::Str { len: v.len() as u64, s: v, cut: false, sha256: None, taint: None, redacted: Some(kind), bin: false },
                 Some(kind) => Value::Str { s: crate::envlog::redact::placeholder(kind).into(), len: v.len() as u64, cut: false, sha256: None, taint: None, redacted: Some(kind), bin: false },
                 None => Value::str(v),
             };
@@ -136,10 +150,7 @@ pub(crate) fn http_detail(
         method: method.into(),
         headers,
         cookies,
-        body: body.map(|b| match std::str::from_utf8(&b[..b.len().min(512)]) {
-            Ok(text) => Value::Str { s: text.into(), len: b.len() as u64, cut: b.len() > 512, sha256: Some(super::sha256_hex(b)), taint: None, redacted: None, bin: false },
-            Err(_) => Value::Buffer { len: b.len() as u64, sha256: super::sha256_hex(b), head: None },
-        }),
+        body: body.map(|b| super::preview(b, 512)),
         added_by_rove,
         sent,
         fake,
@@ -215,7 +226,6 @@ pub(crate) fn flush(lua: &Lua, run: &mut Run) {
     run.builder.reads(drain.reads_dropped);
     run.builder.raw_overflow(drain.overflow);
     run.builder.unpinned(drain.unpinned);
-    run.flush.raw_values += raws.len();
 
     let world_rc = world_ref(lua);
     let world_guard = world_rc.as_ref().and_then(|w| w.try_borrow().ok());
@@ -268,7 +278,7 @@ pub(crate) fn flush(lua: &Lua, run: &mut Run) {
         conv.reset(run);
         conv.redacted = None;
         let order = run.flush.order + index as u64 + 1;
-        let new_pending = |kind: PendKind| PendingEv { order, token: r.token, tid: r.tid, caller: caller.clone(), site, t_us: r.t_us, kind, api: None, flags: Vec::new(), notes: Vec::new(), loads: Vec::new(), redacted: false };
+        let new_pending = |kind: PendKind| PendingEv { order, token: r.token, tid: r.tid, caller: caller.clone(), site, t_us: r.t_us, kind, api: None, flags: Vec::new(), notes: Vec::new(), loads: Vec::new(), redacted: false, light: false };
         match r.op {
             raw::REC_GETGLOBAL if n >= 1 => {
                 let name = values.get(v0).and_then(str_of).unwrap_or_default();
@@ -327,6 +337,41 @@ pub(crate) fn flush(lua: &Lua, run: &mut Run) {
                 let named = run.names.get(&callee_ptr).cloned();
                 let used = run.flush.read_names.get(&callee_ptr).cloned();
                 let code_arg = matches!(named.as_ref().map(|n| super::canonical(&n.name)), Some("loadstring" | "load" | "queue_on_teleport" | "run_on_actor"));
+                let namecall = r.flags & raw::F_NAMECALL != 0;
+                // Past the site's budget a plain call only counts toward its
+                // Repeat: skip converting its values (P3), unless it may be
+                // kept on its own (a secret in a string argument, a table).
+                let seen = run.flush.call_seen.entry(Site { pc: tag_pc("call"), ..site }).or_default();
+                *seen += 1;
+                let light = *seen > run.builder.caps().site_budget as u64 + 1
+                    && light_callee(namecall, method.as_deref(), named.as_ref())
+                    && raw_args.iter().all(|a| match a {
+                        LValue::Table(_) | LValue::Function(_) | LValue::Thread(_) => false,
+                        LValue::String(s) => run.secrets.scan(&s.as_bytes()).is_empty() && super::body_url(&s.as_bytes()).is_none(),
+                        _ => true,
+                    });
+                if light {
+                    let self_v = if namecall { raw_args.first().map(|a| conv.value(run, a)) } else { None };
+                    let callee = if namecall {
+                        let class = match &self_v {
+                            Some(Value::Instance { class, .. }) => class.clone(),
+                            Some(Value::Userdata { ty, .. }) => ty.clone(),
+                            Some(Value::Table { .. }) => "table".into(),
+                            _ => "Instance".into(),
+                        };
+                        Callee::Method { class, method: method.clone().unwrap_or_default(), through_hook: r.flags & raw::F_THROUGH_HOOK != 0 || run.flush.namecall_hooked }
+                    } else {
+                        callee_of(&mut conv, run, callee_v, named.as_ref(), used.clone())
+                    };
+                    let name = match &callee {
+                        Callee::Executor { name, .. } | Callee::Builtin { name } => Some(name.clone()),
+                        _ => method.clone(),
+                    };
+                    let mut p = new_pending(PendKind::Call { callee, callee_ptr, self_: self_v, args: Vec::new(), raw_args: Vec::new(), name });
+                    p.light = true;
+                    run.flush.pending.insert(r.token, p);
+                    continue;
+                }
                 for (i, a) in raw_args.iter().enumerate() {
                     let idx = v0 + 2 + i;
                     if code_arg && i == if named.as_ref().is_some_and(|n| n.name == "run_on_actor") { 1 } else { 0 } {
@@ -338,6 +383,8 @@ pub(crate) fn flush(lua: &Lua, run: &mut Run) {
                             } else {
                                 let origin = match super::body_url(&bytes) {
                                     Some(url) => CodeOrigin::Http { url: redact_text(run, &url) },
+                                    // The output of a decoder the script called (base64 of a literal).
+                                    None if run.flush.decoded.contains(&super::sha256_hex(&bytes)) => CodeOrigin::Decoded { from: Box::new(CodeOrigin::Built) },
                                     None => CodeOrigin::Built,
                                 };
                                 args.push(convert::code(&bytes, origin));
@@ -347,7 +394,6 @@ pub(crate) fn flush(lua: &Lua, run: &mut Run) {
                     }
                     args.push(val(&mut conv, run, idx));
                 }
-                let namecall = r.flags & raw::F_NAMECALL != 0;
                 let (callee, self_) = if namecall {
                     let self_v = args.first().cloned();
                     let class = match &self_v {
@@ -429,8 +475,11 @@ pub(crate) fn flush(lua: &Lua, run: &mut Run) {
                         apply_annotation(run, &mut p, a);
                     }
                 }
-                let results: Vec<LValue> = values[v0..v0 + n].to_vec();
-                let raw_results: Vec<RawVal> = raws[v0..v0 + n].to_vec();
+                let (results, raw_results): (Vec<LValue>, Vec<RawVal>) =
+                    if p.light { (Vec::new(), Vec::new()) } else { (values[v0..v0 + n].to_vec(), raws[v0..v0 + n].to_vec()) };
+                if p.light {
+                    run.flush.light.insert(p.order);
+                }
                 let waited = (r.pc > 1000).then_some(r.pc as u64);
                 finish_pending(&mut conv, run, p, r.aux, &results, &raw_results, waited, &mut done);
             }
@@ -447,7 +496,10 @@ pub(crate) fn flush(lua: &Lua, run: &mut Run) {
                     7 => SpawnHow::Actor,
                     8 => SpawnHow::Callback,
                     9 => SpawnHow::Root,
-                    _ => SpawnHow::TaskSpawn,
+                    // A logged parent made it outside a spawn call (it fired
+                    // a signal or a callback): a handler run. A spawn call
+                    // sets the real kind when it returns (spawn_how).
+                    _ => SpawnHow::Callback,
                 };
                 let info = ThreadInfo { tid: r.tid, parent: (r.extra != 0).then_some(r.extra), how, at: caller.clone(), func, runs: 0, ended: None };
                 run.flush.alive.insert(r.tid);
@@ -501,13 +553,16 @@ pub(crate) fn flush(lua: &Lua, run: &mut Run) {
     drop(conv);
     drop(world_guard);
     done.sort_by_key(|(o, _)| *o);
-    for (_, ev) in done {
-        submit(run, ev);
+    for (o, ev) in done {
+        let light = !run.flush.light.is_empty() && run.flush.light.remove(&o);
+        submit_inner(run, ev, light);
     }
+    run.flush.light.clear();
     if run.last_progress.elapsed().as_millis() >= 500 {
         run.last_progress = Instant::now();
         let log = run.builder.snapshot();
-        super::push(json!({"type":"progress","run":log.run,"events":log.events.len(),"total":log.events.len() + log.tail.len(),"threads":log.threads.len(),"state":"running"}));
+        let total = log.cut.as_ref().map_or(log.events.len() as u64, |c| c.total);
+        super::push(json!({"type":"progress","run":log.run,"events":log.events.len(),"total":total,"threads":log.threads.len(),"state":"running"}));
     }
 }
 
@@ -595,7 +650,8 @@ fn redact_value(run: &Run, v: &mut Value) -> Option<Redaction> {
                 *s = String::from_utf8_lossy(&clean).into_owned();
                 *redacted = r;
             }
-            r
+            // A sink's preview was redacted before it was cut.
+            r.or(*redacted)
         }
         _ => None,
     }
@@ -651,12 +707,12 @@ fn apply_annotation(run: &Run, p: &mut PendingEv, a: Annotation) {
         Annotation::Api(mut api) => {
             match redact_api(run, &mut api) {
                 Some(Redaction::Cookie) => p.redacted = true,
-                Some(_) => {
+                Some(Redaction::Secret) => {
                     if !p.flags.contains(&Flag::Secret) {
                         p.flags.push(Flag::Secret);
                     }
                 }
-                None => {}
+                _ => {}
             }
             Annotation::Api(api)
         }
@@ -882,6 +938,24 @@ fn finish_pending(conv: &mut Conv, run: &mut Run, p: PendingEv, status: u32, res
                 }
             }
             let call_name = name.clone().unwrap_or_default();
+            // A WebSocket: its Send / Close / OnMessage are logged calls
+            // on it (the hook only records methods of watched tables).
+            if super::canonical(&call_name) == "WebSocket.connect" && ok {
+                if let Some(LValue::Table(t)) = results.first() {
+                    unsafe {
+                        let _ = conv.lua.exec_raw::<()>((t.clone(),), |s| raw::rove_envlog_watch(s, -1));
+                    }
+                }
+            }
+            // hookfunction(f, hook) returns the original: it keeps f's name
+            // (task.spawn, not the legacy `spawn` its C name reads as).
+            if super::canonical(&call_name) == "hookfunction" && ok {
+                if let (Some(target), Some(LValue::Function(orig))) = (raw_args.first(), results.first()) {
+                    if let Some(n) = run.names.get(&ptr_of(target)).cloned() {
+                        run.names.entry(orig.to_pointer() as usize).or_insert(n);
+                    }
+                }
+            }
             // Instances the run makes are its own (not game code: destroying
             // or disabling them raises nothing).
             if matches!(call_name.as_str(), "Instance.new" | "Clone" | "fromExisting") {
@@ -974,8 +1048,61 @@ fn body_safe(conv: &mut Conv, run: &mut Run, v: &LValue, body_len: Option<u64>, 
     }
 }
 
+/// Calls that may be counted without converting their values once their
+/// site is over budget: nothing about them but the count is used then.
+fn light_callee(namecall: bool, method: Option<&str>, named: Option<&super::Name>) -> bool {
+    if namecall {
+        return !matches!(
+            method.unwrap_or(""),
+            "Connect" | "connect" | "Once" | "ConnectParallel" | "Clone" | "HttpGet" | "HttpGetAsync" | "HttpPost" | "HttpPostAsync"
+                | "GetObjects" | "Teleport" | "TeleportAsync" | "TeleportToPlaceInstance" | "TeleportToPrivateServer" | "TeleportPartyAsync"
+                | "Kick" | "Destroy" | "Remove" | "Wait" | "wait" | "InvokeServer" | "Invoke" | "SetCore" | "PromptPurchase"
+                | "PromptProductPurchase" | "PromptGamePassPurchase" | "PromptPremiumPurchase" | "PromptBundlePurchase"
+        ) && !method.unwrap_or("").starts_with("Prompt");
+    }
+    match named {
+        Some(n) if !n.executor => {
+            let c = super::canonical(&n.name);
+            !(c.starts_with("task.") || c.starts_with("coroutine.") || matches!(c, "Instance.new" | "spawn" | "delay" | "require" | "loadstring" | "load" | "error" | "pcall" | "xpcall" | "setmetatable" | "rawset" | "print" | "warn"))
+        }
+        Some(n) => matches!(
+            super::canonical(&n.name),
+            "identifyexecutor" | "getexecutorname" | "checkcaller" | "iscclosure" | "islclosure" | "isexecutorclosure" | "getthreadidentity" | "getnamecallmethod"
+        ),
+        None => false,
+    }
+}
+
+fn tag_pc(tag: &str) -> u32 {
+    tag.bytes().fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32))
+}
+
+/// A rough size of what an event's values keep.
+fn value_bytes(v: &Value) -> usize {
+    match v {
+        Value::Str { s, .. } => 32 + s.len(),
+        Value::Table { array, hash, .. } => 48 + array.iter().map(value_bytes).sum::<usize>() + hash.iter().map(|(k, v)| value_bytes(k) + value_bytes(v)).sum::<usize>(),
+        _ => 32,
+    }
+}
+
+fn event_bytes(ev: &Event) -> usize {
+    match &ev.kind {
+        EventKind::Call { self_, args, ret, .. } => {
+            self_.iter().map(value_bytes).sum::<usize>() + args.iter().map(value_bytes).sum::<usize>() + ret.iter().flatten().map(value_bytes).sum::<usize>()
+        }
+        EventKind::NewIndex { target, value, .. } => value_bytes(target) + value_bytes(value),
+        EventKind::Index { target, value, .. } => value_bytes(target) + value_bytes(value),
+        _ => 64,
+    }
+}
+
 /// Volume control (§3.3.5), then the builder.
 fn submit(run: &mut Run, ev: Event) {
+    submit_inner(run, ev, false)
+}
+
+fn submit_inner(run: &mut Run, ev: Event, light: bool) {
     // Kept one by one: what changes things outside the script (files,
     // requests, clipboard, hooks, teleports, purchases), code loads,
     // errors and thread changes. Remote calls, input and settings are
@@ -1015,12 +1142,30 @@ fn submit(run: &mut Run, ev: Event) {
         }
         let agg = run.flush.repeats.entry(site_key).or_default();
         agg.n += 1;
-        agg.of = Some(ev.kind);
+        // One converted sample stands for the repeat (a light one has no values).
+        if agg.of.is_none() || !light {
+            agg.of = Some(ev.kind);
+        }
         agg.tid = ev.tid;
         agg.caller = ev.caller;
         return;
     }
+    if !run.flush.lingering {
+        run.flush.lingering = match &ev.kind {
+            EventKind::Connect { .. } => true,
+            EventKind::Call { api: Some(ApiDetail::Hook { .. }), .. } => true,
+            EventKind::Call { callee: Callee::Executor { name, .. }, .. } => {
+                matches!(super::canonical(name), "hookfunction" | "hookmetamethod" | "WebSocket.connect" | "setfflag" | "queue_on_teleport" | "Drawing.new")
+                    || name.contains("hook")
+            }
+            EventKind::NewIndex { value: Value::Func { .. }, .. } | EventKind::EnvWrite { value: Value::Func { .. }, .. } | EventKind::GlobalWrite { value: Value::Func { .. }, .. } => true,
+            _ => false,
+        };
+    }
     run.flush.events += 1;
+    if run.flush.kept_bytes < usize::MAX / 2 {
+        run.flush.kept_bytes += event_bytes(&ev);
+    }
     run.last_event = Instant::now();
     let flags = ev.flags.clone();
     let seq = run.builder.push(ev);
@@ -1041,7 +1186,7 @@ fn submit(run: &mut Run, ev: Event) {
 
 fn site_pc(ev: &Event) -> u32 {
     // Distinguish sites on one line by the event's kind tag.
-    ev.kind.tag().bytes().fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32))
+    tag_pc(ev.kind.tag())
 }
 
 fn is_remote_call(kind: &EventKind) -> bool {

@@ -43,6 +43,8 @@ thread_local! {
     /// The URL of the request being started, for its job's reply.
     static LAST_URL: RefCell<String> = const { RefCell::new(String::new()) };
     static JOB_URLS: RefCell<HashMap<u64, String>> = RefCell::new(HashMap::new());
+    /// WebSocket id -> its URL (for Send / Close).
+    static SOCKET_URLS: RefCell<HashMap<u64, String>> = RefCell::new(HashMap::new());
     /// The last run id that got a started or start_failed push.
     static REPORTED: RefCell<String> = const { RefCell::new(String::new()) };
     /// Sandbox HTTP replies by fake job id.
@@ -60,6 +62,13 @@ thread_local! {
     static TEST_COOKIE: RefCell<Option<Vec<u8>>> = const { RefCell::new(None) };
     /// Test seam: real network operations attempted while logging (H14).
     static NETWORK_CALLS: Cell<u64> = const { Cell::new(0) };
+    /// VMs that ran a sandbox env log: their effects stay held for the rest
+    /// of the VM's life, run over or not (a thread the script left behind
+    /// must not reach the network, the clipboard or the real workspace).
+    /// vm -> (allow_network, the real workspace, never put back).
+    static LATCHED: RefCell<HashMap<usize, (bool, Option<super::source_helpers::WorkspaceOverlay>)>> = RefCell::new(HashMap::new());
+    /// Some VM on this thread is latched (the sinks' second load).
+    static LATCH_ANY: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Pushes are pending (checked by live_ops each frame without a VM call).
@@ -161,6 +170,8 @@ pub(crate) struct Run {
     pub root: Option<Function>,
     pub root_thread: Option<Thread>,
     pub root_done: bool,
+    /// The root thread died of an uncaught error.
+    pub root_error: bool,
     pub pending_root: bool,
     /// Closure / proto pointer -> public name (§3.7.2 name map).
     pub names: HashMap<usize, Name>,
@@ -193,6 +204,22 @@ fn vm_key(lua: &Lua) -> usize {
 #[inline]
 pub(crate) fn active() -> bool {
     ACTIVE.with(Cell::get)
+}
+
+/// Whether the effect gates must look: a run is active or a VM on this
+/// thread ran a sandbox env log (two `Cell` loads when off).
+#[inline]
+pub(crate) fn gate() -> bool {
+    ACTIVE.with(Cell::get) || LATCH_ANY.with(Cell::get)
+}
+
+/// `Some(allow_network)` when `lua`'s VM ran a sandbox env log.
+fn latched(lua: &Lua) -> Option<bool> {
+    if !LATCH_ANY.with(Cell::get) {
+        return None;
+    }
+    let vm = vm_key(lua);
+    LATCHED.with(|l| l.borrow().get(&vm).map(|(allow, _)| *allow))
 }
 
 /// Whether `state` (the calling Lua state) is a thread of the running env log.
@@ -302,14 +329,15 @@ fn start_inner(lua: &Lua, function: &Function, env: &Table, source: &str, opts: 
     let e = |e: mlua::Error| e.to_string();
     // The prelude's keys (Execute's prelude, instances.rs), set as it does:
     // in getgenv(), falling back to _G, before the run starts.
+    // (The genv the VM was built with: no Luau call a script could hook.)
     if !opts.env.is_empty() {
-        let target: Table = match env.get::<Value>("getgenv").map_err(e)? {
-            Value::Function(getgenv) => getgenv.call::<Table>(()).map_err(e)?,
-            _ => env.raw_get::<Table>("_G").map_err(e)?,
+        let target: Table = match vm_tables(lua).and_then(|t| t.genv) {
+            Some(genv) => genv,
+            None => env.raw_get::<Table>("_G").map_err(e)?,
         };
         for (key, value) in &opts.env {
             let value = super::values::from_json(lua, value).map_err(e)?;
-            target.set(key.as_str(), value).map_err(e)?;
+            target.raw_set(key.as_str(), value).map_err(e)?;
         }
     }
     let sandbox = opts.mode != "client";
@@ -339,6 +367,7 @@ fn start_inner(lua: &Lua, function: &Function, env: &Table, source: &str, opts: 
         .map(|(_, v)| v.into_bytes())
         .collect();
     let extra_refs: Vec<&[u8]> = extra.iter().map(Vec::as_slice).collect();
+    // The HWID and cookies are shown as they are (owner, 29 Dec); a cookie still raises the `cookie` flag.
     let secrets = SecretMatcher::new(cookie.as_deref(), &extra_refs);
     let mut builder = EnvLogBuilder::new(opts.run.clone(), script, mode, opts.caps.clone());
     builder.chunk(ChunkInfo {
@@ -362,6 +391,7 @@ fn start_inner(lua: &Lua, function: &Function, env: &Table, source: &str, opts: 
         root: Some(function.clone()),
         root_thread: None,
         root_done: false,
+        root_error: false,
         pending_root: true,
         names: HashMap::new(),
         watched: Vec::new(),
@@ -385,7 +415,19 @@ fn start_inner(lua: &Lua, function: &Function, env: &Table, source: &str, opts: 
         .map_err(e)?;
     }
     if sandbox {
-        run.workspace = super::source_helpers::sandbox_workspace_begin(lua);
+        let vm = run.vm;
+        let already = LATCHED.with(|l| l.borrow().contains_key(&vm));
+        if !already {
+            run.workspace = super::source_helpers::sandbox_workspace_begin(lua);
+        }
+        let allow = run.opts.allow_network;
+        LATCHED.with(|l| {
+            let mut l = l.borrow_mut();
+            let entry = l.entry(vm).or_insert((allow, None));
+            // Network stays fake if any sandbox run on this VM said so.
+            entry.0 = entry.0 && allow;
+        });
+        LATCH_ANY.with(|a| a.set(true));
     }
     SANDBOX.with(|s| s.set(sandbox));
     ALLOW_NETWORK.with(|s| s.set(run.opts.allow_network));
@@ -469,18 +511,80 @@ pub(crate) fn hidden_name(name: &str) -> bool {
     name.starts_with("__rove_") || name.starts_with("__mlua_") || matches!(name, "__network_start" | "__network_abandon" | "__socket_read" | "__network_refused" | "__game_http_get" | "__game_http_post")
 }
 
+/// What the env logger reads from a VM at start, taken when the VM was built
+/// (before any script ran): starting a run calls no Luau function, so a
+/// script that ran earlier cannot see or steer it (DESIGN §3.7.2).
+#[derive(Clone, Default)]
+pub(crate) struct VmTables {
+    pub genv: Option<Table>,
+    pub renv: Option<Table>,
+    /// One value of each datatype (their metatables are quiet).
+    pub samples: Vec<Value>,
+}
+
+fn vm_tables(lua: &Lua) -> Option<VmTables> {
+    lua.app_data_ref::<VmTables>().map(|t| t.clone())
+}
+
+/// Called once when the VM's bindings are installed, before any script.
+pub(crate) fn vm_installed(lua: &Lua) -> mlua::Result<()> {
+    let globals = lua.globals();
+    let table_of = |name: &str| -> Option<Table> {
+        match globals.raw_get::<Value>(name).ok()? {
+            Value::Function(f) => f.call::<Value>(()).ok().and_then(|v| v.as_table().cloned()),
+            _ => None,
+        }
+    };
+    let genv = table_of("getgenv");
+    let renv = table_of("getrenv");
+    // Datatype userdata are not tracked (cf.Position.X in a loop is no event).
+    let source = "local out = {}
+        local function add(f, ...) local ok, v = pcall(f, ...) if ok and type(v) == 'userdata' then out[#out + 1] = v end end
+        add(Vector3.new) add(Vector2.new) add(CFrame.new) add(Color3.new) add(UDim.new) add(UDim2.new)
+        add(BrickColor.new, 1) add(Ray.new, Vector3.new(), Vector3.new()) add(Rect.new) add(NumberRange.new, 0)
+        add(NumberSequence.new, 0) add(ColorSequence.new, Color3.new()) add(TweenInfo.new) add(Random.new)
+        add(DateTime.now) add(Region3.new, Vector3.new(), Vector3.new()) add(Vector3int16.new) add(Vector2int16.new)
+        add(PhysicalProperties.new, 1, 1, 1) add(RaycastParams.new) add(OverlapParams.new) add(Font.fromEnum, Enum.Font.Arial)
+        add(NumberSequenceKeypoint.new, 0, 0) add(ColorSequenceKeypoint.new, 0, Color3.new()) add(Faces.new) add(Axes.new)
+        add(function() return CatalogSearchParams.new() end) add(function() return PathWaypoint.new() end)
+        return out";
+    // Only their metatables are kept (the registry holds those anyway; no
+    // new object stays alive for getgc to find).
+    let mut samples = Vec::new();
+    if let Ok(list) = lua.load(source).set_name("=[C]").call::<Table>(()) {
+        for v in list.sequence_values::<Value>().flatten() {
+            let mt = unsafe {
+                lua.exec_raw::<Value>((v,), |state| {
+                    if mlua::ffi::lua_getmetatable(state, -1) == 0 {
+                        mlua::ffi::lua_pushnil(state);
+                    }
+                    mlua::ffi::lua_remove(state, -2);
+                })
+            };
+            if let Ok(Value::Table(mt)) = mt {
+                if !samples.iter().any(|s: &Value| s.to_pointer() == mt.to_pointer()) {
+                    samples.push(Value::Table(mt));
+                }
+            }
+        }
+    }
+    lua.set_app_data(VmTables { genv, renv, samples });
+    Ok(())
+}
+
 fn collect_names(lua: &Lua, env: &Table, run: &mut Run) -> mlua::Result<()> {
-    // The executor env, the Roblox env, _G and shared are watched tables.
-    let genv: Option<Table> = match env.get::<Value>("getgenv")? {
-        Value::Function(f) => f.call::<Value>(()).ok().and_then(|v| v.as_table().cloned()),
-        _ => None,
+    // The executor env, the Roblox env, _G and shared are watched tables
+    // (read raw, from what the VM was built with).
+    let tables = vm_tables(lua).unwrap_or_default();
+    let genv: Option<Table> = tables.genv.clone();
+    let renv: Option<Table> = tables.renv.clone();
+    let raw_table = |name: &str| -> Option<Table> {
+        env.raw_get::<Value>(name).ok().and_then(|v| v.as_table().cloned())
+            .or_else(|| genv.as_ref().and_then(|g| g.raw_get::<Value>(name).ok()).and_then(|v| v.as_table().cloned()))
+            .or_else(|| lua.globals().raw_get::<Value>(name).ok().and_then(|v| v.as_table().cloned()))
     };
-    let renv: Option<Table> = match env.get::<Value>("getrenv")? {
-        Value::Function(f) => f.call::<Value>(()).ok().and_then(|v| v.as_table().cloned()),
-        _ => None,
-    };
-    let g: Option<Table> = env.get::<Value>("_G").ok().and_then(|v| v.as_table().cloned());
-    let shared: Option<Table> = env.get::<Value>("shared").ok().and_then(|v| v.as_table().cloned());
+    let g: Option<Table> = raw_table("_G");
+    let shared: Option<Table> = raw_table("shared");
     let watch = |t: &Table, which: EnvTable, run: &mut Run| -> mlua::Result<()> {
         let ptr = t.to_pointer() as usize;
         if !run.watched.iter().any(|(p, _)| *p == ptr) {
@@ -503,13 +607,19 @@ fn collect_names(lua: &Lua, env: &Table, run: &mut Run) -> mlua::Result<()> {
     }
     watch(env, EnvTable::Genv, run)?;
 
-    // Executor functions are the ones Rove marked (isexecutorclosure).
-    let is_executor: Option<Function> = env.get::<Value>("isexecutorclosure").ok().and_then(|v| v.as_function().cloned());
+    // Executor functions are the ones Rove marked (the C check behind
+    // isexecutorclosure, called directly).
+    let is_executor = |f: &Function| -> bool {
+        let mut yes = false;
+        unsafe {
+            let _ = lua.exec_raw::<()>((f.clone(),), |state| yes = raw::rove_vm_is_executor_closure(state, -1) != 0);
+        }
+        yes
+    };
     let mut quiet: Vec<Function> = Vec::new();
     let add = |name: String, f: &Function, run: &mut Run| {
         let ptr = f.to_pointer() as usize;
-        let executor = !QUIET_FNS.contains(&name.as_str())
-            && is_executor.as_ref().is_some_and(|check| check.call::<bool>(f.clone()).unwrap_or(false));
+        let executor = !QUIET_FNS.contains(&name.as_str()) && is_executor(f);
         // One function under several names: the canonical one is shown.
         let shown = canonical(&name).to_owned();
         // A library function keeps its dotted name (string.format); an
@@ -561,21 +671,8 @@ fn collect_names(lua: &Lua, env: &Table, run: &mut Run) -> mlua::Result<()> {
     exec_names.sort();
     exec_names.dedup();
     EXECUTOR_NAMES.with(|e| *e.borrow_mut() = exec_names);
-    // Datatype userdata are not tracked (cf.Position.X in a loop is no event).
-    let samples = "local out = {}
-        local function add(f, ...) local ok, v = pcall(f, ...) if ok and type(v) == 'userdata' then out[#out + 1] = v end end
-        add(Vector3.new) add(Vector2.new) add(CFrame.new) add(Color3.new) add(UDim.new) add(UDim2.new)
-        add(BrickColor.new, 1) add(Ray.new, Vector3.new(), Vector3.new()) add(Rect.new) add(NumberRange.new, 0)
-        add(NumberSequence.new, 0) add(ColorSequence.new, Color3.new()) add(TweenInfo.new) add(Random.new)
-        add(DateTime.now) add(Region3.new, Vector3.new(), Vector3.new()) add(Vector3int16.new) add(Vector2int16.new)
-        add(PhysicalProperties.new, 1, 1, 1) add(RaycastParams.new) add(OverlapParams.new) add(Font.fromEnum, Enum.Font.Arial)
-        add(NumberSequenceKeypoint.new, 0, 0) add(ColorSequenceKeypoint.new, 0, Color3.new()) add(Faces.new) add(Axes.new)
-        add(function() return CatalogSearchParams.new() end) add(function() return PathWaypoint.new() end)
-        return out";
-    if let Ok(list) = lua.load(samples).set_name("=rove-envlog").set_environment(env.clone()).call::<Table>(()) {
-        for v in list.sequence_values::<Value>().flatten() {
-            unsafe { lua.exec_raw::<()>((v,), |state| raw::rove_envlog_quiet_mt(state, -1))? };
-        }
+    for v in tables.samples {
+        unsafe { lua.exec_raw::<()>((v,), |state| raw::rove_envlog_quiet_mt(state, -1))? };
     }
     Ok(())
 }
@@ -613,8 +710,8 @@ pub(crate) fn on_enqueue(lua: &Lua, parent: &Thread, child: &Thread, function: &
         8 // a callback (a connection, OnClientInvoke, ...)
     };
     unsafe {
-        let _ = lua.exec_raw::<()>((function,), |_state| {
-            raw::rove_envlog_adopt(if parent_logged || root { parent_ptr } else { std::ptr::null_mut() }, child_ptr, how, -1);
+        let _ = lua.exec_raw::<()>((function,), |state| {
+            raw::rove_envlog_adopt_fn(if parent_logged || root { parent_ptr } else { std::ptr::null_mut() }, child_ptr, how, state, -1);
         });
     }
     if root {
@@ -658,6 +755,7 @@ pub(crate) fn after_resume(lua: &Lua, thread: &Thread, result: &mlua::Result<mlu
                         run.flush.end_messages.insert(tid, message.clone());
                         if tid == 1 {
                             run.root_done = true;
+                            run.root_error = message.is_some();
                         }
                     }
                 }
@@ -688,11 +786,22 @@ fn check_limits(lua: &Lua) {
         if now.duration_since(run.started) >= Duration::from_secs(run.max_seconds) {
             return Some("time_limit");
         }
+        // Nothing of the script is left: every logged thread ended and it
+        // left no handler, hook or reply that could run later. End at once
+        // (after a short grace for the last flush), not after the idle wait.
+        let nothing_left = run.root_done
+            && run.flush.live_threads() == 0
+            && !run.flush.lingering
+            && JOBS.with(|j| j.borrow().is_empty())
+            && now.duration_since(run.last_event) >= Duration::from_millis(250);
+        if nothing_left {
+            return Some(if run.root_error { "error" } else { "finished" });
+        }
         let idle = Duration::from_secs(run.opts.idle_seconds.max(1));
         let quiet_threads = run.flush.live_threads() == 0 || now.duration_since(run.last_resume) >= idle;
         // idle_seconds 0: "Stop when idle" is off (the app's switch).
         if run.opts.idle_seconds > 0 && run.root_done && quiet_threads && now.duration_since(run.last_event) >= idle {
-            return Some("idle");
+            return Some(if run.root_error { "error" } else { "idle" });
         }
         if run.flush.memory_estimate() > 256 << 20 {
             return Some("memory");
@@ -726,20 +835,31 @@ pub(crate) fn stop(lua: &Lua, reason: &str) -> Option<String> {
     }
     ACTIVE.with(|a| a.set(false));
     SANDBOX.with(|s| s.set(false));
+    // A sandbox run's workspace is never put back: the VM keeps the scratch
+    // copy (and no disk) for the rest of its life, so a thread the script
+    // left behind cannot write the person's real files.
     if let Some(saved) = run.workspace.take() {
-        super::source_helpers::sandbox_workspace_end(lua, saved);
+        let vm = run.vm;
+        LATCHED.with(|l| {
+            if let Some(entry) = l.borrow_mut().get_mut(&vm) {
+                entry.1 = Some(saved);
+            }
+        });
     }
     ANNOTATIONS.with(|a| a.borrow_mut().clear());
     JOBS.with(|j| j.borrow_mut().clear());
     BODIES.with(|b| b.borrow_mut().clear());
     JOB_URLS.with(|j| j.borrow_mut().clear());
+    SOCKET_URLS.with(|j| j.borrow_mut().clear());
     LAST_URL.with(|u| u.borrow_mut().clear());
     let id = run.opts.run.clone();
     let duration = run.started.elapsed().as_micros() as u64;
     run.builder.set_duration(duration);
     let log = run.builder.finish(RunStateKind::Ended { reason: reason.into() });
     let flags: Vec<Json> = log.flags.iter().map(|f| json!({"flag":f.flag,"n":f.n})).collect();
-    push(json!({"type":"ended","run":id,"reason":reason,"events":log.events.len(),"total":log.events.len() + log.tail.len(),"flags":flags}));
+    // `total`: every event the run made (past the cut too), `events`: kept.
+    let total = log.cut.as_ref().map_or(log.events.len() as u64, |c| c.total);
+    push(json!({"type":"ended","run":id,"reason":reason,"events":log.events.len(),"total":total,"flags":flags}));
     FINISHED.with(|f| {
         let mut f = f.borrow_mut();
         f.retain(|x| x.ended.elapsed() < KEEP_FINISHED && x.log.run != id);
@@ -842,17 +962,29 @@ pub(crate) fn network_refused(lua: &Lua, request: &mlua::Value, error: &str) {
 }
 
 pub(crate) fn network_start(lua: &Lua, request: &Json) -> Option<u64> {
-    if !ACTIVE.with(Cell::get) {
-        return None;
-    }
-    let state = lua.current_state_ptr();
-    if !traced_raw(state) {
-        return None;
-    }
     let operation = request.get("operation").and_then(Json::as_str).unwrap_or("");
-    let sandboxed = SANDBOX.with(Cell::get) && !ALLOW_NETWORK.with(Cell::get) && operation != "decompile";
-    let url = request.get("Url").and_then(Json::as_str).unwrap_or("").to_owned();
-    let method = request.get("Method").and_then(Json::as_str).unwrap_or("GET").to_owned();
+    let latch = latched(lua);
+    let state = lua.current_state_ptr();
+    if !traced(lua) {
+        // Not the logged script (or the run is over): a sandbox VM still
+        // answers with fake replies, unlogged.
+        return match latch {
+            Some(false) if operation != "decompile" => Some(fake_job(None, request, operation)),
+            _ => None,
+        };
+    }
+    let sandboxed = latch == Some(false) && operation != "decompile";
+    let socket = request.get("id").and_then(Json::as_u64);
+    let url = match (operation, socket) {
+        ("send" | "close", Some(id)) => SOCKET_URLS.with(|u| u.borrow().get(&id).cloned()).unwrap_or_default(),
+        _ => request.get("Url").and_then(Json::as_str).unwrap_or("").to_owned(),
+    };
+    let method = match operation {
+        "send" => "SEND".to_owned(),
+        "close" => "CLOSE".to_owned(),
+        "connect" => "CONNECT".to_owned(),
+        _ => request.get("Method").and_then(Json::as_str).unwrap_or("GET").to_owned(),
+    };
     let mut headers = Vec::new();
     let mut cookies = Vec::new();
     if let Some(h) = request.get("Headers").and_then(Json::as_object) {
@@ -867,6 +999,9 @@ pub(crate) fn network_start(lua: &Lua, request: &Json) -> Option<u64> {
     let body = request.get("BodyBase64").and_then(Json::as_str).and_then(|b| {
         use base64::Engine as _;
         base64::engine::general_purpose::STANDARD.decode(b).ok()
+    }).or_else(|| {
+        // A WebSocket message.
+        ["Message", "message", "Data", "data"].iter().find_map(|k| request.get(*k).and_then(Json::as_str)).map(|m| m.as_bytes().to_vec())
     });
     let rove_added: Vec<String> = if request.get("Identify").and_then(Json::as_bool) == Some(true) {
         vec!["Rove-Fingerprint".into(), "Rove-User-Identifier".into()]
@@ -887,38 +1022,67 @@ pub(crate) fn network_start(lua: &Lua, request: &Json) -> Option<u64> {
         NETWORK_CALLS.with(|n| n.set(n.get() + 1));
         return None;
     }
+    Some(fake_job(Some(state), request, operation))
+}
+
+/// The sandbox's fake answer to a network operation; `state`: the logged
+/// call to annotate (None once the run is over or for unlogged threads).
+fn fake_job(state: Option<*mut mlua::ffi::lua_State>, request: &Json, operation: &str) -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) & ((1 << 40) - 1);
     if operation == "http" {
+        let url = request.get("Url").and_then(Json::as_str).unwrap_or("");
         let fake = RUN.with(|r| r.try_borrow().ok().and_then(|r| r.as_ref().map(|run| run.opts.fake_http.clone()))).unwrap_or_default();
-        remember_body(fake.body.as_bytes(), &url);
+        let body = fake_body(&fake, url);
+        if state.is_some() {
+            remember_body(body.as_bytes(), url);
+        }
         use base64::Engine as _;
         let reply = json!({
             "StatusCode": fake.status,
             "StatusMessage": if fake.status < 400 { "OK" } else { "Error" },
             "Success": (200..300).contains(&fake.status),
             "Headers": fake.headers,
-            "BodyBase64": base64::engine::general_purpose::STANDARD.encode(fake.body.as_bytes()),
+            "BodyBase64": base64::engine::general_purpose::STANDARD.encode(body.as_bytes()),
         });
-        annotate(state, Annotation::HttpResult { status: Some(fake.status), resp_headers: Vec::new(), resp_len: fake.body.len() as u64, resp_sha256: sha256_hex(fake.body.as_bytes()) });
-        let id = FAKE_BIT | FAKE_JOBS.with(|j| {
-            let mut j = j.borrow_mut();
-            let id = j.len() as u64 + 1 + (unsafe { raw::rove_envlog_token(state) } as u64) * 4096;
-            j.insert(FAKE_BIT | id, reply);
-            id
-        });
-        return Some(id);
+        if let Some(state) = state {
+            annotate(state, Annotation::HttpResult { status: Some(fake.status), resp_headers: Vec::new(), resp_len: body.len() as u64, resp_sha256: sha256_hex(body.as_bytes()) });
+        }
+        let id = FAKE_BIT | n;
+        FAKE_JOBS.with(|j| j.borrow_mut().insert(id, reply));
+        return id;
     }
+    let id = FAKE_BIT | n;
     if operation == "connect" {
         // A fake socket (§6.1): Send is logged and dropped, OnMessage never fires.
-        annotate(state, Annotation::Note("sandbox: fake socket".into()));
-        let n = FAKE_JOBS.with(|j| j.borrow().len() as u64);
-        let id = FAKE_BIT | (n + 1_000_000);
-        FAKE_JOBS.with(|j| j.borrow_mut().insert(id, json!({"id": FAKE_SOCKET + n})));
-        return Some(id);
+        if let Some(state) = state {
+            annotate(state, Annotation::Note("sandbox: fake socket".into()));
+        }
+        let socket = FAKE_SOCKET + (n & 0xffff_ffff);
+        let url = request.get("Url").and_then(Json::as_str).unwrap_or("").to_owned();
+        SOCKET_URLS.with(|u| {
+            let mut u = u.borrow_mut();
+            if u.len() < 1024 {
+                u.insert(socket, url);
+            }
+        });
+        FAKE_JOBS.with(|j| j.borrow_mut().insert(id, json!({"id": socket})));
+        return id;
     }
     // send / close on a socket the sandbox never made: answered at once.
-    let id = FAKE_BIT | (FAKE_JOBS.with(|j| j.borrow().len() as u64) + 2_000_000);
     FAKE_JOBS.with(|j| j.borrow_mut().insert(id, json!({})));
-    Some(id)
+    id
+}
+
+/// The sandbox's fake reply body. With none configured each request gets
+/// its own short Luau comment (16 bytes or more, valid code), so a
+/// `loadstring(game:HttpGet(url))` is still seen as remote code from `url`.
+fn fake_body(fake: &FakeHttp, url: &str) -> String {
+    if !fake.body.is_empty() {
+        return fake.body.clone();
+    }
+    let shown: String = url.chars().filter(|c| !c.is_control() && *c != ']').take(200).collect();
+    format!("-- Rove sandbox: fake reply, nothing fetched from {shown}\n")
 }
 
 /// A network job a logged call started (async results come back to it).
@@ -958,6 +1122,15 @@ pub(crate) fn network_result(id: u64, result: &Json) {
     }).unwrap_or_default();
     if let Some(url) = &url {
         remember_body(&body, url);
+        // A real WebSocket opened: its id, for Send / Close.
+        if let Some(socket) = result.get("id").and_then(Json::as_u64) {
+            SOCKET_URLS.with(|u| {
+                let mut u = u.borrow_mut();
+                if u.len() < 1024 {
+                    u.insert(socket, url.clone());
+                }
+            });
+        }
     }
     let Some((tid, token)) = job else { return };
     let resp_headers = result.get("Headers").and_then(Json::as_object).map(|h| h.keys().cloned().collect()).unwrap_or_default();
@@ -972,7 +1145,7 @@ pub(crate) fn network_result(id: u64, result: &Json) {
 /// Whether effects that leave the VM are held back for the calling thread
 /// (sandbox: clipboard, teleport, remotes, purchases).
 pub(crate) fn sandboxed(lua: &Lua) -> bool {
-    ACTIVE.with(Cell::get) && SANDBOX.with(Cell::get) && traced(lua)
+    latched(lua).is_some() || (ACTIVE.with(Cell::get) && SANDBOX.with(Cell::get) && traced(lua))
 }
 
 /// A file operation by the logged script.
@@ -980,13 +1153,7 @@ pub(crate) fn file_op(lua: &Lua, op: &str, path: &str, data: Option<&[u8]>) {
     if !traced(lua) {
         return;
     }
-    let head = data.map(|d| {
-        let cut = &d[..d.len().min(512)];
-        match std::str::from_utf8(cut) {
-            Ok(text) => Value_str(text, d.len()),
-            Err(_) => crate::envlog::model::Value::Buffer { len: d.len() as u64, sha256: sha256_hex(d), head: None },
-        }
-    });
+    let head = data.map(|d| preview(d, 512));
     let detail = ApiDetail::File {
         op: op.into(),
         path: path.into(),
@@ -1002,6 +1169,31 @@ pub(crate) fn file_op(lua: &Lua, op: &str, path: &str, data: Option<&[u8]>) {
     if (op == "write" || op == "append") && lower.starts_with("autoexec") {
         annotate_lua(lua, Annotation::Flag(Flag::Persistence));
     }
+}
+
+/// A sink's bounded view of bytes the script handed over: an HTTP response
+/// body as size + sha256 + URL (never its text), anything else redacted
+/// whole first and cut after, so a secret cut at the edge cannot survive.
+pub(crate) fn preview(bytes: &[u8], max: usize) -> crate::envlog::model::Value {
+    use crate::envlog::model::Value as V;
+    let secrets = |f: &dyn Fn(&SecretMatcher) -> (Vec<u8>, Option<Redaction>)| -> Option<(Vec<u8>, Option<Redaction>)> {
+        RUN.with(|r| r.try_borrow().ok().and_then(|r| r.as_ref().map(|run| f(&run.secrets))))
+    };
+    if let Some(url) = body_url(bytes) {
+        let url = secrets(&|m| crate::envlog::redact::redact_str(m, url.as_bytes())).map(|(u, _)| String::from_utf8_lossy(&u).into_owned()).unwrap_or_default();
+        return V::Body { size: bytes.len() as u64, sha256: sha256_hex(bytes), url: Some(url) };
+    }
+    let (clean, redaction) = secrets(&|m| crate::envlog::redact::redact_str(m, bytes)).unwrap_or_else(|| {
+        // No run to redact with: show nothing rather than something unchecked.
+        (Vec::new(), Some(Redaction::Secret))
+    });
+    let shown = &clean[..clean.len().min(max)];
+    let text = match std::str::from_utf8(shown) {
+        Ok(t) => t,
+        Err(e) if e.error_len().is_none() => std::str::from_utf8(&shown[..e.valid_up_to()]).unwrap_or(""),
+        Err(_) => return V::Buffer { len: bytes.len() as u64, sha256: sha256_hex(bytes), head: None },
+    };
+    V::Str { s: text.into(), len: bytes.len() as u64, cut: clean.len() > text.len(), sha256: Some(sha256_hex(bytes)), taint: None, redacted: redaction, bin: false }
 }
 
 #[allow(non_snake_case)]
@@ -1026,8 +1218,7 @@ pub(crate) fn teleport(lua: &Lua, place_id: Option<i64>, job_id: Option<String>,
 /// setclipboard by the logged script; `forwarded`: it reached the OS.
 pub(crate) fn clipboard(lua: &Lua, text: &[u8], forwarded: bool) {
     if traced(lua) {
-        let shown = String::from_utf8_lossy(&text[..text.len().min(512)]).into_owned();
-        annotate_lua(lua, Annotation::Api(ApiDetail::Clipboard { text: Value_str(&shown, text.len()), forwarded }));
+        annotate_lua(lua, Annotation::Api(ApiDetail::Clipboard { text: preview(text, 512), forwarded }));
     }
 }
 
@@ -1069,6 +1260,19 @@ pub(crate) fn watch_metatable(lua: &Lua, mt: &Table) {
     }
 }
 
+/// loadfile's chunk name (`@path`, a workspace-relative path).
+fn is_loadfile_name(name: &str) -> bool {
+    name.len() > 1 && name.len() <= 512 && !name.contains('\n')
+}
+
+/// The same rule as the flush's: a string of the script's own source.
+fn is_script_literal(source: &[u8]) -> bool {
+    source.len() <= 512
+        && std::str::from_utf8(source).is_ok_and(|text| {
+            RUN.with(|r| r.try_borrow().ok().and_then(|r| r.as_ref().and_then(|run| run.flush.source.as_deref().map(|src| src.contains(text))))).unwrap_or(false)
+        })
+}
+
 /// loadstring / loadfile by the logged script: mark the chunk as its code
 /// and record what was loaded (code is never kept, only size + sha256).
 pub(crate) fn loaded(lua: &Lua, function: Option<&Function>, source: &[u8], name: &str, origin_hint: Option<CodeOrigin>, error: Option<&str>) {
@@ -1104,7 +1308,9 @@ pub(crate) fn loaded(lua: &Lua, function: Option<&Function>, source: &[u8], name
                 Some(String::from_utf8_lossy(&crate::envlog::redact::redact_str(&run.secrets, url.as_bytes()).0).into_owned())
             });
             CodeOrigin::Http { url: url.unwrap_or_default() }
-        } else if source.len() <= 512 && std::str::from_utf8(source).is_ok() {
+        } else if let Some(path) = name.strip_prefix('@').filter(|_| unsafe { raw::rove_envlog_caller_marked(lua.current_state_ptr()) } != 0 && is_loadfile_name(name)) {
+            CodeOrigin::File { path: path.to_owned() }
+        } else if is_script_literal(source) {
             CodeOrigin::Literal { text: None }
         } else {
             CodeOrigin::Built
@@ -1381,5 +1587,13 @@ pub(crate) fn finished_log(run: &str) -> Option<EnvLog> {
 pub(crate) fn vm_closed(lua: &Lua) {
     if RUN.with(|r| r.borrow().as_ref().is_some_and(|run| run.vm == vm_key(lua))) {
         stop(lua, "client_ended");
+    }
+    if LATCH_ANY.with(Cell::get) {
+        let vm = vm_key(lua);
+        LATCHED.with(|l| {
+            let mut l = l.borrow_mut();
+            l.remove(&vm);
+            LATCH_ANY.with(|a| a.set(!l.is_empty()));
+        });
     }
 }

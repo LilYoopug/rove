@@ -89,9 +89,12 @@ unsafe extern "C-unwind" {
     pub fn rove_envlog_caller_marked(state: *mut lua_State) -> c_int;
     pub fn rove_envlog_watch(state: *mut lua_State, idx: c_int);
     pub fn rove_envlog_quiet_mt(state: *mut lua_State, idx: c_int);
+    pub fn rove_envlog_fn_params(state: *mut lua_State, idx: c_int, nparams: *mut c_int, vararg: *mut c_int, names: *mut *const std::ffi::c_char, lens: *mut usize, max: c_int) -> c_int;
+    pub fn rove_vm_is_executor_closure(state: *mut lua_State, idx: c_int) -> c_int;
     pub fn rove_envlog_quiet_fn(state: *mut lua_State, idx: c_int);
     pub fn rove_envlog_hold(state: *mut lua_State, idx: c_int);
     pub fn rove_envlog_adopt(parent: *mut lua_State, child: *mut lua_State, how: u32, fn_idx: c_int) -> u32;
+    pub fn rove_envlog_adopt_fn(parent: *mut lua_State, child: *mut lua_State, how: u32, fn_state: *mut lua_State, fn_idx: c_int) -> u32;
     pub fn rove_envlog_tid(state: *mut lua_State) -> u32;
     pub fn rove_envlog_token(state: *mut lua_State) -> u32;
     pub fn rove_envlog_thread_end(state: *mut lua_State, status: c_int);

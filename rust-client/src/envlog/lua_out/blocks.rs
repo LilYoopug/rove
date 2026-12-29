@@ -548,10 +548,13 @@ impl<'a> Renderer<'a> {
         match v {
             Value::Instance { name, class, path, .. } => {
                 let n = sanitize(name);
-                if !n.is_empty() && n.len() <= 24 {
+                if let Some(PathSeg { via: SegVia::Service, class: c, .. }) = path.last().filter(|_| path.len() == 1) {
+                    // A service: its class (VirtualUser), not its Name.
+                    Some(c.clone())
+                } else if path.last().is_some_and(|s| s.name == "LocalPlayer" && s.class == "Player") {
+                    Some("LocalPlayer".into())
+                } else if !n.is_empty() && n.len() <= 24 {
                     Some(n)
-                } else if let Some(PathSeg { via: SegVia::Service, name, .. }) = path.last() {
-                    Some(name.clone())
                 } else {
                     Some(lower_first(class))
                 }
@@ -567,6 +570,11 @@ impl<'a> Renderer<'a> {
     }
 
     fn instance_path(&mut self, path: &[PathSeg], hs: &[u128], class: &str, name: &str) -> Expr {
+        self.instance_path_from(path, hs, class, name).0
+    }
+
+    /// The chain and whether it starts at a bound prefix.
+    fn instance_path_from(&mut self, path: &[PathSeg], hs: &[u128], class: &str, name: &str) -> (Expr, bool) {
         // The longest bound prefix, then the rest of the chain.
         let n = path.len();
         let mut start = None;
@@ -577,6 +585,7 @@ impl<'a> Renderer<'a> {
                 break;
             }
         }
+        let bound = start.is_some();
         let (mut s, from) = match start {
             Some((nm, k)) => (nm, k),
             None => instance::root(path, class, name),
@@ -584,7 +593,14 @@ impl<'a> Renderer<'a> {
         for seg in &path[from..] {
             s.push_str(&instance::seg_suffix(seg));
         }
-        Expr::p(s)
+        (Expr::p(s), bound)
+    }
+
+    /// A name the .lua can write bare: a Luau/Roblox global, an executor
+    /// function, or a dotted path from one.
+    fn known_global(&self, n: &str) -> bool {
+        let root = n.split('.').next().unwrap_or("");
+        global_path(n) && root != "R" && (super::names::STD_GLOBALS.contains(&root) || self.opts.executor_names.iter().any(|e| e == root))
     }
 
     /// The expression for a value. Same calls in both passes.
@@ -683,9 +699,11 @@ impl<'a> Renderer<'a> {
                 let hs = instance::prefix_hashes(path);
                 let keys = [VKey::Iref(instance::hash_str(b'r', iref)), VKey::Path(hs[hs.len() - 1])];
                 // The chain first: it must not see this value's own new binding.
-                let mut e = self.instance_path(path, &hs, class, name);
-                // A service used under two or more paths gets its own local.
-                if path.len() > 1 && matches!(path[0].via, SegVia::Service) {
+                let (mut e, bound_prefix) = self.instance_path_from(path, &hs, class, name);
+                // A service used under two or more paths gets its own local
+                // (not when the chain already starts at a bound name: the
+                // service's binding would never be written).
+                if !bound_prefix && path.len() > 1 && matches!(path[0].via, SegVia::Service) {
                     let key = VKey::Path(hs[0]);
                     let svc = &path[0].name;
                     let d = self.def_or_ref(std::slice::from_ref(&key), true, svc, false);
@@ -711,7 +729,12 @@ impl<'a> Renderer<'a> {
                     _ => e,
                 }
             }
-            Value::Func { kind: FuncKind::Executor | FuncKind::Builtin, name: Some(n), .. } if global_path(n) => Expr::p(n.clone()),
+            Value::Func { kind: FuncKind::Executor | FuncKind::Builtin, name: Some(n), .. } if self.known_global(n) => Expr::p(n.clone()),
+            // A C function the script got from an object (game.GetService):
+            // no bare name for it.
+            Value::Func { kind: FuncKind::Executor | FuncKind::Builtin | FuncKind::C, name: Some(n), .. } if global_path(n) => {
+                Expr::p(format!("(nil {})", long_comment(&format!("C function {n}"))))
+            }
             Value::Func { vid, kind, name, line, params, vararg } => {
                 let (keys, _) = Self::keys_of(v);
                 let multi = self.an.func_multi.contains(vid);
@@ -837,6 +860,19 @@ impl<'a> Renderer<'a> {
         if let Some(n) = self.lookup(keys) {
             if self.mode == Mode::Print {
                 return Expr::p(n);
+            }
+        }
+        // An element of a bound result table: `conns[2]`.
+        for k in keys {
+            if let VKey::Vid(v) = k {
+                if let Some(&(tv, i)) = self.an.elem_of.get(v) {
+                    if let Some(n) = self.lookup(&[VKey::Vid(tv)]) {
+                        if self.mode == Mode::Print {
+                            return Expr::p(format!("{n}[{i}]"));
+                        }
+                        return Expr::p(String::new());
+                    }
+                }
             }
         }
         Expr::p(format!("(nil {})", long_comment(&what)))
@@ -984,7 +1020,7 @@ impl<'a> Renderer<'a> {
     fn finish_comment(&self, e: &Event, mut extra: Vec<String>) -> String {
         let mut c = self.line_comment(e);
         let mut sep = if e.flags.is_empty() && !self.flat { " " } else { "; " };
-        if let Some(w) = e.waited_us.filter(|w| *w >= 1000) {
+        if let Some(w) = e.waited_us.filter(|w| *w >= 1000 && e.errored.is_none()) {
             extra.push(format!("waited {}", literal::human_us(w)));
         }
         if let Some(err) = &e.errored {
@@ -1059,8 +1095,10 @@ impl<'a> Renderer<'a> {
                 }
             }
             Callee::Builtin { name } => {
-                if script_name_ok(name) {
+                if script_name_ok(name) && self.known_global(name) {
                     (name.clone(), false)
+                } else if global_path(name) && !name.contains('.') {
+                    (format!("(nil {})", long_comment(&format!("C function {name}"))), false)
                 } else {
                     (format!("getfenv()[{}]", lua_string(name)), false)
                 }
@@ -1167,7 +1205,14 @@ impl<'a> Renderer<'a> {
                 let (keys, derivable) = Self::keys_of(value);
                 let bind = allow_def && !keys.is_empty() && !matches!(value, Value::Ref { .. });
                 let d = if bind {
-                    let hint = Self::value_hint(value).unwrap_or_else(|| sanitize(key));
+                    // Named after what was read: `Players.LocalPlayer` is
+                    // LocalPlayer, `RunService.Heartbeat` is heartbeat.
+                    let by_key = sanitize(key);
+                    let hint = match value {
+                        Value::Instance { .. } if !by_key.is_empty() && is_ident(key) => by_key,
+                        v if ty_is_signal(v) && !by_key.is_empty() => lower_first(&by_key),
+                        _ => Self::value_hint(value).unwrap_or(by_key),
+                    };
                     self.def_or_ref(&keys, derivable, &hint, false)
                 } else {
                     None
@@ -1221,7 +1266,9 @@ impl<'a> Renderer<'a> {
                 let load = idx.and_then(|i| self.an.partner.get(&i)).map(|&j| &self.log.events[j]);
                 let mut extra: Vec<String> = Vec::new();
                 if let Callee::Method { class, through_hook, .. } = callee {
-                    if matches!(class.as_str(), "RemoteEvent" | "RemoteFunction" | "UnreliableRemoteEvent" | "BindableEvent" | "BindableFunction") {
+                    // A remote's class and path are in the code itself; only
+                    // what Rove did with it is worth a comment.
+                    if matches!(class.as_str(), "BindableEvent" | "BindableFunction") {
                         extra.push(class.clone());
                     }
                     if *through_hook {
@@ -1235,8 +1282,10 @@ impl<'a> Renderer<'a> {
                         script.as_deref().map(|s| format!(" from {s}:{line}")).unwrap_or_default()
                     ));
                 }
-                if let Some(a) = api {
-                    extra.push(api_text(a));
+                match api {
+                    Some(ApiDetail::Remote { outcome, reply: None, .. }) if outcome == "called" => {}
+                    Some(a) => extra.push(api_text(a)),
+                    None => {}
                 }
                 if let Some(EventKind::Load { chunk, origin, size, sha256, ok, error }) = load.map(|l| &l.kind) {
                     let mut s = format!("chunk {chunk}: {} sha256:{} from {}", literal::human_bytes(*size), literal::short_sha(sha256), origin_text(origin));
@@ -1257,12 +1306,13 @@ impl<'a> Renderer<'a> {
                             continue;
                         }
                         let hint = match (rv, base) {
-                            (Value::Instance { .. }, "GetService") => Self::value_hint(rv).unwrap_or_default(),
-                            (Value::Instance { .. }, _) => Self::value_hint(rv).unwrap_or_default(),
+                            // Named for what it makes, not its later Name.
                             (_, "Instance.new") => match args.first() {
                                 Some(Value::Str { s, .. }) => lower_first(s),
                                 _ => "inst".into(),
                             },
+                            (Value::Instance { .. }, "GetService") => Self::value_hint(rv).unwrap_or_default(),
+                            (Value::Instance { .. }, _) => Self::value_hint(rv).unwrap_or_default(),
                             (_, "Drawing.new") => match args.first() {
                                 Some(Value::Str { s, .. }) => format!("{}Drawing", lower_first(s)),
                                 _ => "drawing".into(),
@@ -1292,9 +1342,9 @@ impl<'a> Renderer<'a> {
                 let last = names.iter().rposition(|n| n.is_some());
                 let unbound_ret = ret.as_ref().filter(|r| !r.is_empty() && last.is_none());
                 if let Some(r) = unbound_ret {
-                    if !r.iter().all(|v| matches!(v, Value::Nil)) {
-                        extra.push(format!("--> {}", r.iter().take(4).map(|v| summarize(v, 40)).collect::<Vec<_>>().join(", ")));
-                    }
+                    // A nil result is worth saying too (GetService of a
+                    // service the place does not have).
+                    extra.push(format!("--> {}", r.iter().take(4).map(|v| summarize(v, 40)).collect::<Vec<_>>().join(", ")));
                 }
                 let method = match callee {
                     Callee::Method { method, .. } => method.as_str(),
@@ -1492,7 +1542,7 @@ impl<'a> Renderer<'a> {
                     _ => false,
                 };
                 if !has_runs {
-                    extra.push("handler never ran while logged".into());
+                    extra.push("no logged calls inside the handler".into());
                 }
                 Some(Stmt { seq, code, comment: self.finish_comment(e, extra), simple: false, bodies })
             }
@@ -1521,11 +1571,22 @@ impl<'a> Renderer<'a> {
                 Some(Stmt::comment_only(seq, self.finish_comment(e, vec![s])))
             }
             EventKind::Error { message, uncaught, traceback_line } => {
-                let mut s = format!("!! error{}: {message}", if *uncaught { " (uncaught, the thread stopped)" } else { "" });
+                // One line: where, what, and the message's first line (the
+                // traceback is in the timeline).
+                let first = message.lines().next().unwrap_or("").trim();
+                let mut s = String::new();
+                if e.caller.line > 0 {
+                    s.push_str(&format!("L{} ", e.caller.line));
+                }
+                if *uncaught {
+                    s.push_str(&format!("!! error (uncaught, thread {} ended): {first}", e.tid));
+                } else {
+                    s.push_str(&format!("!! error: {first}"));
+                }
                 if let Some(l) = traceback_line {
                     s.push_str(&format!(" (at line {l})"));
                 }
-                Some(Stmt::comment_only(seq, self.finish_comment(e, vec![s])))
+                Some(Stmt::comment_only(seq, s))
             }
             EventKind::ThreadEnd { result } => {
                 let s = match result {
@@ -1533,7 +1594,8 @@ impl<'a> Renderer<'a> {
                     ThreadResult::Returned { values } => {
                         format!("thread {} returned {}", e.tid, values.iter().take(4).map(|v| summarize(v, 40)).collect::<Vec<_>>().join(", "))
                     }
-                    ThreadResult::Errored { message } => format!("!! thread {} died: {message}", e.tid),
+                    // Said by its Error line already.
+                    ThreadResult::Errored { .. } => return None,
                     ThreadResult::Killed => format!("thread {} was cancelled", e.tid),
                     ThreadResult::StillRunning => format!("thread {} still running when the log ended", e.tid),
                 };
@@ -1562,6 +1624,11 @@ impl<'a> Renderer<'a> {
     /// plan stops where the print stops) or the byte cap (print only; the
     /// plan then covers more, which is harmless).
     fn take_cut(&mut self, seq: u64) -> bool {
+        // The flagged events after the cut are always shown (they are few:
+        // `caps.flagged`), whatever the statement cap left.
+        if self.flat {
+            return false;
+        }
         if self.out.cut_at.is_some() {
             return true;
         }
@@ -1664,14 +1731,21 @@ impl<'a> Renderer<'a> {
         if st.simple && st.bodies.is_empty() {
             let slot = self.out.pending.last_mut().unwrap();
             if let Some(p) = slot.as_mut() {
-                if p.code == st.code {
+                // Only the same statement with the same comment folds: a
+                // flagged call never hides in an unflagged one.
+                if p.code == st.code && p.comment == st.comment && p.step.is_none() {
                     p.n += 1;
+                    self.out.stmts -= 1;
+                    return;
+                }
+                // FireServer("spam", i) for i = 1..50: a counted loop.
+                if collapse::extend_step(p, &st.code, &st.comment) {
                     self.out.stmts -= 1;
                     return;
                 }
             }
             self.flush_pending();
-            *self.out.pending.last_mut().unwrap() = Some(Pending { code: st.code, comment: st.comment, seq: st.seq, n: 1 });
+            *self.out.pending.last_mut().unwrap() = Some(Pending { code: st.code, comment: st.comment, seq: st.seq, n: 1, step: None });
             return;
         }
         self.flush_pending();
@@ -1778,7 +1852,11 @@ impl<'a> Renderer<'a> {
                     continue;
                 }
                 self.flush_pending();
-                self.push_line(format!("-- run {} (thread {tid})", k + 1), None);
+                if *tid >= super::analyze::SYNTH_TID {
+                    self.push_line(format!("-- run {}", k + 1), None);
+                } else {
+                    self.push_line(format!("-- run {} (thread {tid})", k + 1), None);
+                }
             }
             shown.push(sig);
             let list = self.an.thread_events[tid].clone();
@@ -1993,9 +2071,15 @@ pub fn flag_name(f: Flag) -> String {
     s.replace('_', " ")
 }
 
-/// Flags worth a `!!`: everything from cookie down to remote spam, plus IP grabs and fingerprinting.
+/// Flags worth a `!!`: the app's red and amber flags (format.ts RED_FLAGS
+/// and AMBER_FLAGS), so the .lua and the screen mark the same things.
 pub fn is_loud(f: Flag) -> bool {
-    f <= Flag::RemoteSpam || matches!(f, Flag::IpGrab | Flag::Fingerprint)
+    use Flag::*;
+    matches!(
+        f,
+        Cookie | Secret | Webhook | Exfil | RemoteCode | IpGrab | FileWrite | FileDelete | Teleport | Kick | Hook | Tamper | Purchase
+            | RemoteSpam | GuiInject | Persistence | Obfuscated | DisablesGameCode
+    )
 }
 
 pub fn flag_text(flags: &[Flag]) -> String {
@@ -2015,6 +2099,21 @@ pub fn flag_text(flags: &[Flag]) -> String {
 
 pub fn api_text(a: &ApiDetail) -> String {
     match a {
+        ApiDetail::Http { op, method, url, sent, fake, status, resp_len, resp_sha256, cookies, added_by_rove, body, .. } if matches!(op.as_str(), "send" | "close" | "connect") => {
+            let what = match op.as_str() {
+                "send" => format!("websocket send to {}{}", if url.is_empty() { "?" } else { url }, body.as_ref().map(|b| format!(" ({})", summarize(b, 30))).unwrap_or_default()),
+                "close" => format!("websocket close {url}"),
+                _ => format!("websocket connect {url}"),
+            };
+            let _ = (method, status, resp_len, resp_sha256, cookies, added_by_rove);
+            if *fake {
+                format!("{what}, sandbox: not sent")
+            } else if *sent {
+                format!("{what}, sent")
+            } else {
+                format!("{what}, not sent")
+            }
+        }
         ApiDetail::Http { method, url, sent, fake, status, resp_len, resp_sha256, cookies, added_by_rove, .. } => {
             let mut s = format!("{method} {url}");
             if *fake {
@@ -2141,6 +2240,10 @@ pub fn summarize(v: &Value, max: usize) -> String {
 
 /// `writefile`, `crypt.base64encode`: a global's dotted path (each part a
 /// plain identifier), safe to write as an expression.
+fn ty_is_signal(v: &Value) -> bool {
+    matches!(v, Value::Userdata { ty, .. } if ty == "RBXScriptSignal") || matches!(v, Value::Signal { .. })
+}
+
 pub fn global_path(n: &str) -> bool {
     !n.is_empty() && n.len() <= 80 && n.split('.').all(literal::is_ident)
 }

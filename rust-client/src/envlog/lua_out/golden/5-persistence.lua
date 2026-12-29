@@ -1,6 +1,6 @@
--- Rove env log: server-hop.lua, sandbox, offline sandbox, network off (answered 200), 2026-12-29 05:00 UTC
+-- Rove env log: server-hop.lua, sandbox, offline, network off (answered 200), 2026-12-29 05:00 UTC
 do return end -- Rove: this file is a log; delete this line to run it
--- Script server-hop.lua: 2.0 KB, sha256 ab12cd34ef56. 7 events, 1 threads, 3.2 s, ended: script finished.
+-- Script server-hop.lua: 2.0 KB, sha256 ab12cd34ef56. 7 events, 1 thread, 3.2 s, ended: script finished.
 -- Flags: !! persistence x3 (Stays after you leave), !! teleport x1 (Teleports you)
 -- Read it top to bottom: each statement is something the script did, in order. "L12" is the line in the script, "!!" marks what to check, and remote code and bodies show as size + sha256.
 

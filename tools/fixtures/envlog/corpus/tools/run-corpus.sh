@@ -2,7 +2,7 @@
 # Run the env logger corpus through fresh offline sandbox workers and check expected.json.
 #
 #   tools/run-corpus.sh [--worker BIN] [--mode envlog|plain|both|validate] [--only GLOB]...
-#                       [--jobs N] [--out DIR] [--fake-cookie] [--include-slow] [--list]
+#                       [--jobs N] [--out DIR] [--no-fake-cookie] [--include-slow] [--list]
 #
 #   envlog    (default) env-log each script and check flags/categories/callees/.lua/leaks
 #   both      envlog, plus a plain run of the compare_plain scripts (I1: PROBE| lines equal)
