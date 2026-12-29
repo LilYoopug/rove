@@ -633,3 +633,383 @@ fn member_signals_and_frame_callbacks_skip_departed_members() -> Result<()> {
     drain(&lua, &queue);
     lua.load("assert(#events == 4 and ticks[a] == 0.75)").exec()
 }
+
+// Relational queries (ancestry steps, :has) recheck only the branch a write
+// touches, and give exactly what a fresh QueryDescendants gives.
+#[test]
+fn relational_selectors_track_edits_without_rescanning() -> Result<()> {
+    let (lua, world, _queue) = setup()?;
+    lua.load(
+        r##"
+        enemies=Instance.new("Folder",folder) enemies.Name="Enemies"
+        qs={
+            cs:CreateCollection("#Enemies > Model > Part",folder),
+            cs:CreateCollection("Model:has(Humanoid)",folder),
+            cs:CreateCollection("Model >> Part.Hit[$Hp>0]",folder),
+            cs:CreateCollection("Part:not(Model > Part)",folder),
+            cs:CreateCollection("Model:has(> Part[Transparency<0.5])",folder),
+        }
+        local function check(where)
+            for i,q in qs do
+                local want = folder:QueryDescendants(q.Query)
+                assert(q:GetCount()==#want, where..": "..q.Query.." has "..q:GetCount().." want "..#want)
+                local set={} for _,x in want do set[x]=true end
+                q:ForEach(function(x) assert(set[x], where..": stray member "..x:GetFullName()) end)
+            end
+        end
+        check("start")
+        for i=1,40 do
+            local m=Instance.new("Model",enemies) m.Name="E"..i
+            local p=Instance.new("Part",m) p:AddTag("Hit") p:SetAttribute("Hp",i%3)
+            check("create "..i)
+            if i%2==0 then Instance.new("Humanoid",m) end
+            check("humanoid "..i)
+            p.Transparency=(i%4)/4
+            check("transparency "..i)
+            if i%5==0 then m.Parent=folder end
+            check("move "..i)
+            if i%7==0 then p.Parent=folder end
+            check("leaf move "..i)
+            if i%6==0 then m:Destroy() end
+            check("destroy "..i)
+            if i%9==0 then enemies.Name="Other" check("rename "..i) enemies.Name="Enemies" end
+            check("rename back "..i)
+        end
+        for _,m in enemies:GetChildren() do
+            local h=m:FindFirstChildOfClass("Humanoid") if h then h:Destroy() end
+        end
+        check("humanoids gone")
+    "##,
+    )
+    .exec()?;
+    // Each collection scanned the world once, when it was created.
+    assert_eq!(super::live_collections::scan_counts(&lua, &world), vec![1; 5]);
+    Ok(())
+}
+
+// The incremental path gives the same events in the same order as a full
+// scan. [Mass<0] never matches a part but forces the full-scan path.
+#[test]
+fn relational_events_keep_full_scan_order() -> Result<()> {
+    let (lua, world, _queue) = setup()?;
+    lua.load(
+        r##"
+        local function log(q, out)
+            function q.OnAdded(x) table.insert(out, "+"..x.Name) end
+            function q.OnRemoved(x) table.insert(out, "-"..x.Name) end
+        end
+        fast, slow = {}, {}
+        log(cs:CreateCollection("Model >> Part, Model:has(Part)",folder), fast)
+        log(cs:CreateCollection("Model >> Part, Model:has(Part), Part[Mass<0]",folder), slow)
+        local function same(where)
+            assert(table.concat(fast,",")==table.concat(slow,","), where..": "..table.concat(fast,",").." vs "..table.concat(slow,","))
+        end
+        local root=Instance.new("Model") root.Name="R"
+        for i=1,3 do
+            local m=Instance.new("Model",root) m.Name="M"..i
+            for j=1,3 do local p=Instance.new("Part",m) p.Name="P"..i..j end
+            local deep=Instance.new("Folder",m) local p=Instance.new("Part",deep) p.Name="D"..i
+        end
+        root.Parent=folder
+        same("subtree arrives")
+        assert(#fast==16, table.concat(fast,","))
+        assert(fast[1]=="+R" and fast[2]=="+M1" and fast[3]=="+P11", table.concat(fast,","))
+        root.M2.Parent=workspace
+        same("branch leaves")
+        root.M1.P11:Destroy()
+        same("leaf destroyed")
+        root.Parent=nil
+        same("all leave")
+    "##,
+    )
+    .exec()?;
+    let counts = super::live_collections::scan_counts(&lua, &world);
+    assert_eq!(counts[0], 1, "{counts:?}");
+    assert!(counts[1] > 1, "{counts:?}");
+    Ok(())
+}
+
+// A write is seen by the next read, and many writes in one script step cost
+// one branch each, not one scan of the world each.
+#[test]
+fn many_writes_cost_their_branch_not_the_world() -> Result<()> {
+    let (lua, world, _queue) = setup()?;
+    let nodes: usize = std::env::var("ROVE_COLLECTION_BENCH_NODES").ok().and_then(|v| v.parse().ok()).unwrap_or(20_000);
+    let writes: usize = std::env::var("ROVE_COLLECTION_BENCH_WRITES").ok().and_then(|v| v.parse().ok()).unwrap_or(2_000);
+    lua.globals().set("NODES", nodes)?;
+    lua.globals().set("WRITES", writes)?;
+    lua.load(
+        r##"
+        enemies=Instance.new("Folder",folder) enemies.Name="Enemies"
+        parts={}
+        local n=0
+        while n<NODES do
+            local m=Instance.new("Model",enemies)
+            for j=1,9 do parts[#parts+1]=Instance.new("Part",m) end
+            Instance.new("Humanoid",m)
+            n+=11
+        end
+        q=cs:CreateCollection("#Enemies > Model > Part[Transparency<0.5]",folder)
+        h=cs:CreateCollection("Model:has(Humanoid)",folder)
+        assert(q:GetCount()==#parts)
+    "##,
+    )
+    .exec()?;
+    let started = Instant::now();
+    lua.load(
+        r##"
+        for i=1,WRITES do
+            local p=parts[(i*7919)%#parts+1]
+            p.Transparency = if p.Transparency<0.5 then 1 else 0
+            p:SetAttribute("N", i)
+        end
+        -- A read right after a write sees it.
+        local p=parts[1]
+        local before=q:GetCount()
+        p.Transparency = if p.Transparency<0.5 then 1 else 0
+        assert(q:GetCount()==before+(if p.Transparency<0.5 then 1 else -1))
+        assert(q:GetCount()==#folder:QueryDescendants(q.Query))
+    "##,
+    )
+    .exec()?;
+    let took = started.elapsed();
+    eprintln!("collections bench: {nodes} nodes, {writes} writes x2: {took:?}");
+    assert_eq!(super::live_collections::scan_counts(&lua, &world), vec![1, 1]);
+    Ok(())
+}
+
+// Auto-localization style queries (an ancestor step reads a property): a
+// write to a container rechecks its branch only when it changes what that
+// step reads, so tweening a big frame costs one node per write.
+#[test]
+fn ancestor_steps_recheck_a_branch_only_when_what_they_read_changes() -> Result<()> {
+    let (lua, world, _queue) = setup()?;
+    lua.load(
+        r##"
+        gui=Instance.new("ScreenGui",folder)
+        frame=Instance.new("Frame",gui)
+        for i=1,200 do local f=Instance.new("Frame",frame) Instance.new("TextLabel",f) Instance.new("TextButton",f) end
+        q=cs:CreateCollection("TextLabel:not([AutoLocalize = false], [AutoLocalize = false]:not(.Overridden) >> TextLabel), TextButton:not([AutoLocalize = false], [AutoLocalize = false]:not(.Overridden) >> TextButton)", gui)
+        function check(where)
+            local want = gui:QueryDescendants(q.Query)
+            assert(q:GetCount()==#want, where..": has "..q:GetCount().." want "..#want)
+            local set={} for _,x in want do set[x]=true end
+            q:ForEach(function(x) assert(set[x], where..": stray "..x:GetFullName()) end)
+        end
+        check("start")
+        assert(q:GetCount()==400)
+        frame.Position=UDim2.new(0,1,0,0)
+    "##,
+    )
+    .exec()?;
+    let checks = || super::live_collections::check_counts(&lua, &world)[0];
+    let before = checks();
+    lua.load(r##"for i=2,500 do frame.Position=UDim2.new(0,i,0,0) end check("tween")"##).exec()?;
+    assert!(checks() - before < 1000, "{} rechecks for 499 tween writes", checks() - before);
+    lua.load(
+        r##"
+        frame.AutoLocalize=false check("off") assert(q:GetCount()==0)
+        frame:AddTag("Overridden") check("overridden") assert(q:GetCount()==400)
+        frame:RemoveTag("Overridden") check("not overridden")
+        frame.AutoLocalize=true check("on") assert(q:GetCount()==400)
+        local inner=frame:GetChildren()[3]
+        inner.AutoLocalize=false check("inner off") assert(q:GetCount()==398)
+        inner.Parent=gui check("inner moved")
+        frame.AutoLocalize=false check("outer off")
+        inner.Parent=frame check("inner back")
+        inner.AutoLocalize=true frame.AutoLocalize=true check("all on") assert(q:GetCount()==400)
+        inner.TextLabel.AutoLocalize=false check("leaf off") assert(q:GetCount()==399)
+    "##,
+    )
+    .exec()?;
+    assert_eq!(super::live_collections::scan_counts(&lua, &world), vec![1]);
+    Ok(())
+}
+
+// Randomised check of the incremental path against a full scan: batches of
+// replicated creates, moves (also out of the root and back), renames,
+// property and attribute writes and destroys, each applied in one delta (one
+// refresh). After every batch each collection must hold what a fresh
+// QueryDescendants gives, and its OnAdded/OnRemoved log must equal that of a
+// twin forced onto the full scan (", Part[Mass<0]" never matches).
+#[test]
+fn relational_collections_match_a_full_scan_under_random_batches() -> Result<()> {
+    let (lua, world, queue) = setup()?;
+    let apply = |seq: u64, actions: Vec<serde_json::Value>| {
+        super::apply_delta_with_lua(&lua, &world, &json!({"version":1,"delta":true,"sequence":seq,"actions":actions}), None)
+    };
+    let classes = ["Model", "Folder", "Part", "Humanoid"];
+    let names = ["A", "B", "C", "D"];
+    let mut rng: u64 = std::env::var("ROVE_COLLECTION_FUZZ_SEED").ok().and_then(|v| v.parse().ok()).unwrap_or(0x9e37_79b9_7f4a_7c15);
+    let mut next = move |n: u64| {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng % n
+    };
+    let rounds: usize = std::env::var("ROVE_COLLECTION_FUZZ_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(120);
+    // parent of every live node of ours ("R" is the root, "ws" is outside it).
+    let mut parent: std::collections::BTreeMap<String, String> = Default::default();
+    let mut class: std::collections::HashMap<String, &str> = Default::default();
+    let mut seq = 1u64;
+    let mut actions = vec![json!({"sequence":2,"kind":"create","node":{"id":"R","class_name":"Folder","name":"R","parent":"ws"}})];
+    seq += 1;
+    for i in 0..40 {
+        seq += 1;
+        let id = format!("n{i}");
+        let c = classes[next(3) as usize];
+        let p = if i == 0 { "R".to_owned() } else if next(4) == 0 { "R".to_owned() } else { format!("n{}", next(i)) };
+        let p = if class.get(&p).is_some_and(|c| *c == "Part" || *c == "Humanoid") { "R".to_owned() } else { p };
+        actions.push(json!({"sequence":seq,"kind":"create","node":{"id":id,"class_name":c,"name":names[next(4) as usize],"parent":p,
+            "attributes":{"K":id},"attributes_known":true,"properties":{"Transparency":0.0}}}));
+        parent.insert(id.clone(), p);
+        class.insert(id, c);
+    }
+    apply(seq, actions)?;
+    lua.load(
+        r##"
+        R=workspace.R
+        local queries={
+            "Model >> Part[Transparency<0.5]",
+            "Part:not([$Hp>0] >> Part)",
+            "#A > Model > Part",
+            "Model:has(Humanoid)",
+            "Model:has(> Part[Transparency<0.5])",
+            "Part:not([$Hp>0]:not(#B) >> Part)",
+            "Model:has(Part[$Hp>0]):not(#C >> Model)",
+            "Folder > Model >> Part:not(#A)",
+            "Model:not(:has(Humanoid))",
+            "[$Hp>0] >> [$Hp>0] >> Part",
+            "Folder:has(Model > Humanoid) >> Part",
+            "Model:not(#A > Model, Folder[$Hp>1] >> Model)",
+            "Part, Model >> Humanoid:not(#D)",
+        }
+        pairs_={}
+        local function key(x) local ok,k=pcall(function() return x:GetAttribute("K") end) return tostring(ok and k or "?") end
+        for _,text in queries do
+            local fast,slow={log={}},{log={}}
+            fast.q=cs:CreateCollection(text,R)
+            slow.q=cs:CreateCollection(text..", Part[Mass<0]",R)
+            for _,t in {fast,slow} do
+                function t.q.OnAdded(x) table.insert(t.log,"+"..key(x)) end
+                function t.q.OnRemoved(x) table.insert(t.log,"-"..key(x)) end
+            end
+            table.insert(pairs_,{text=text,fast=fast,slow=slow})
+        end
+        function check(where)
+            for _,p in pairs_ do
+                local want=R:QueryDescendants(p.text)
+                for _,t in {p.fast,p.slow} do
+                    assert(t.q:GetCount()==#want, where..": "..t.q.Query.." has "..t.q:GetCount().." want "..#want)
+                    local set={} for _,x in want do set[x]=true end
+                    t.q:ForEach(function(x) assert(set[x], where..": stray "..key(x).." in "..t.q.Query) end)
+                end
+                local a,b=table.concat(p.fast.log,","),table.concat(p.slow.log,",")
+                assert(a==b, where..": "..p.text.." events\n fast "..a.."\n slow "..b)
+            end
+        end
+        check("start")
+    "##,
+    )
+    .exec()?;
+    let mut fresh = 40usize;
+    let mut stats = [0usize; 6];
+    for round in 0..rounds {
+        let mut actions = Vec::new();
+        for _ in 0..1 + next(5) {
+            seq += 1;
+            let ids: Vec<String> = parent.keys().cloned().collect();
+            if ids.is_empty() {
+                break;
+            }
+            let id = ids[next(ids.len() as u64) as usize].clone();
+            match next(10) {
+                0 | 1 => {
+                    // Move: to R, to the world outside the root, or under a
+                    // container that is not in id's own subtree.
+                    let candidates: Vec<&String> = ids
+                        .iter()
+                        .filter(|p| {
+                            matches!(class[p.as_str()], "Model" | "Folder") && {
+                                // Not id itself nor one of its descendants.
+                                let mut c = Some((*p).clone());
+                                let mut inside = false;
+                                while let Some(x) = c.take() {
+                                    if x == id {
+                                        inside = true;
+                                        break;
+                                    }
+                                    c = parent.get(&x).cloned();
+                                }
+                                !inside
+                            }
+                        })
+                        .collect();
+                    let to = match next(6) {
+                        0 => "R".to_owned(),
+                        1 => "ws".to_owned(),
+                        _ if !candidates.is_empty() => candidates[next(candidates.len() as u64) as usize].clone(),
+                        _ => "R".to_owned(),
+                    };
+                    actions.push(json!({"sequence":seq,"kind":"set","id":id,"fields":{"Parent":to}}));
+                    parent.insert(id, to);
+                    stats[0] += 1;
+                }
+                2 => {
+                    actions.push(json!({"sequence":seq,"kind":"set","id":id,"fields":{"Name":names[next(4) as usize]}}));
+                    stats[1] += 1;
+                }
+                3 | 4 if class[id.as_str()] == "Part" => {
+                    actions.push(json!({"sequence":seq,"kind":"set","id":id,"fields":{"Transparency":(next(4) as f64)/4.0}}));
+                    stats[2] += 1;
+                }
+                3..=5 => {
+                    actions.push(json!({"sequence":seq,"kind":"attribute","id":id,
+                        "attribute_update":{"name":"Hp","known":true,"value":next(3)}}));
+                    stats[3] += 1;
+                }
+                6 => {
+                    // Destroy the node and its subtree.
+                    let mut gone = vec![id.clone()];
+                    let mut i = 0;
+                    while i < gone.len() {
+                        let p = gone[i].clone();
+                        gone.extend(parent.iter().filter(|(_, v)| **v == p).map(|(k, _)| k.clone()));
+                        i += 1;
+                    }
+                    for g in gone {
+                        parent.remove(&g);
+                    }
+                    actions.push(json!({"sequence":seq,"kind":"destroy","id":id}));
+                    stats[4] += 1;
+                }
+                _ => {
+                    let new = format!("n{fresh}");
+                    fresh += 1;
+                    let c = classes[next(4) as usize];
+                    let p = if matches!(class[id.as_str()], "Model" | "Folder") { id.clone() } else { "R".to_owned() };
+                    actions.push(json!({"sequence":seq,"kind":"create","node":{"id":new,"class_name":c,
+                        "name":names[next(4) as usize],"parent":p,"attributes":{"K":new},"attributes_known":true,"properties":{"Transparency":0.0}}}));
+                    parent.insert(new.clone(), p);
+                    class.insert(new, c);
+                    stats[5] += 1;
+                }
+            }
+        }
+        if actions.is_empty() {
+            break;
+        }
+        apply(seq, actions)?;
+        drain(&lua, &queue);
+        lua.load(format!("check('round {round}')")).exec()?;
+    }
+    eprintln!("collection fuzz: moves/renames/props/attrs/destroys/creates {stats:?}");
+    // The fast twins (even slots) stay off the full scan, except the two
+    // that need it: a :has() under :not() after a move, a :has() on an ancestor.
+    let scans = super::live_collections::scan_counts(&lua, &world);
+    for (i, n) in scans.iter().enumerate().step_by(2) {
+        assert!(*n == 1 || i == 16 || i == 20, "{scans:?}");
+    }
+    Ok(())
+}
+

@@ -1,6 +1,9 @@
 //! Live CollectionService queries. Only created collections own a cursor;
 //! an idle game has no collection scans or RunService connections.
-use super::{world_queries::Selector, HeaderMark, SyncCursor, World, WorldRef};
+use super::{
+    world_queries::{Inputs, Plan, Selector},
+    HeaderMark, SyncCursor, World, WorldRef,
+};
 use crate::rust_host::{enums, scheduler, signals};
 use mlua::{
     AnyUserData, Function, Lua, MetaMethod, MultiValue, Result, Thread, UserData, UserDataFields,
@@ -34,8 +37,9 @@ struct State {
     root: String,
     text: String,
     selector: Selector,
-    inputs: super::world_queries::Inputs,
-    independent: bool,
+    inputs: Inputs,
+    // None: a change anywhere can flip any match (see Selector::plan).
+    plan: Option<Plan>,
     enabled: Cell<bool>,
     // Defer re-enabling until the previous generation is fully disconnected.
     disabling: Cell<Option<bool>>,
@@ -45,6 +49,8 @@ struct State {
     // Keep the binding internally for teardown, but do not expose it yet.
     initializing: RefCell<Option<String>>,
     epoch: Cell<Option<(u64, SyncCursor, HeaderMark)>>,
+    // Per written node, what its descendants read of it (Selector::signature).
+    signatures: RefCell<std::collections::HashMap<String, u64>>,
     // Keep a generation gate per member. Leaving and rejoining must not
     // deliver an event queued for the previous membership.
     members: RefCell<BTreeMap<String, Option<Rc<Cell<bool>>>>>,
@@ -52,6 +58,8 @@ struct State {
     run_service: RefCell<Option<(String, Rc<Cell<bool>>)>>,
     #[cfg(test)]
     scans: Cell<usize>,
+    #[cfg(test)]
+    checks: Cell<usize>,
 }
 
 #[derive(Clone)]
@@ -102,6 +110,182 @@ fn is_signal(key: &str) -> bool {
 #[cfg(test)]
 pub(super) fn scan_counts(lua: &Lua, ctx: &WorldRef) -> Vec<usize> {
     active(lua, ctx).iter().map(|c| c.0.scans.get()).collect()
+}
+
+/// How many nodes each collection rechecked one by one.
+#[cfg(test)]
+pub(super) fn check_counts(lua: &Lua, ctx: &WorldRef) -> Vec<usize> {
+    active(lua, ctx).iter().map(|c| c.0.checks.get()).collect()
+}
+
+/// Every node whose membership the changes since (`cursor`, `header`) can
+/// have flipped; None when only a full scan can say (the journal moved on, or
+/// the change touches too much). Also the written nodes whose branch must be
+/// rechecked too if what their descendants read of them changed (`signature`).
+fn affected(
+    w: &World,
+    root: &str,
+    plan: Plan,
+    inputs: Inputs,
+    cursor: SyncCursor,
+    header: HeaderMark,
+    members: &BTreeMap<String, Option<Rc<Cell<bool>>>>,
+    signatures: &mut std::collections::HashMap<String, u64>,
+) -> Option<(Vec<String>, Vec<String>)> {
+    const BRANCH: usize = 4096;
+    let limit = 8192usize.max(w.node_order.len() / 8);
+    let mut moved = Vec::new();
+    w.nodes.header_changes_since(header, |id| {
+        moved.push(id.to_owned());
+        false
+    })?;
+    let mut written = Vec::new();
+    if !inputs.visit(w, cursor, |id| {
+        if written.last().map(String::as_str) != Some(id) {
+            written.push(id.to_owned())
+        }
+    }) {
+        return None;
+    }
+    let any_moved = !moved.is_empty();
+    if plan.negated_subtree && any_moved {
+        return None;
+    }
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    let mut push = |id: String, out: &mut Vec<String>| {
+        if seen.insert(id.clone()) {
+            out.push(id);
+        }
+    };
+    let under_root = |id: &str| {
+        let mut cursor = std::borrow::Cow::Borrowed(id);
+        for _ in 0..BRANCH {
+            match w.nodes.live_parent_str(&cursor) {
+                Some(parent) if parent == root => return true,
+                Some(parent) => cursor = std::borrow::Cow::Owned(parent.into_owned()),
+                None => return false,
+            }
+        }
+        false
+    };
+    let mut left_root = false;
+    let mut branches: Vec<String> = Vec::new();
+    let mut branched = HashSet::new();
+    if signatures.len() > 65_536 {
+        signatures.clear();
+    }
+    let changes = moved.into_iter().map(|id| (id, true)).chain(written.into_iter().map(|id| (id, false)));
+    for (id, header) in changes {
+        if !w.nodes.is_live(&id) {
+            // A destroy detaches every child, all logged above.
+            signatures.remove(&id);
+            push(id, &mut out);
+            continue;
+        }
+        // A write outside the root cannot change a match: every step stops
+        // at the root. A node moved outside it (or the root itself moved)
+        // can only take members along, found below without its branch.
+        if !under_root(&id) {
+            left_root |= header;
+            continue;
+        }
+        if plan.subtree {
+            // A :has() reads the subtree: the new ancestors may gain or lose
+            // a match. Outermost first, as a scan visits them.
+            // (Under the root, checked above, so the walk ends there.)
+            let mut chain = Vec::new();
+            let mut cursor = w.nodes.live_parent(&id);
+            while let Some(parent) = cursor.take().filter(|p| p != root) {
+                if chain.len() >= BRANCH {
+                    return None;
+                }
+                cursor = w.nodes.live_parent(&parent);
+                chain.push(parent);
+            }
+            for ancestor in chain.into_iter().rev() {
+                push(ancestor, &mut out);
+            }
+        }
+        push(id.clone(), &mut out);
+        // A moved, renamed or reclassed node changes the scope and ancestry
+        // of its whole branch. A written one only when a step reads an
+        // ancestor and the write changed what it reads.
+        if header {
+            let branch = super::indexed_subtree(w, &id, BRANCH)?;
+            if branch.len() > BRANCH {
+                return None;
+            }
+            signatures.remove(&id);
+            for node in branch {
+                signatures.remove(&node);
+                push(node, &mut out);
+            }
+        } else if plan.ancestry && branched.insert(id.clone()) {
+            branches.push(id.clone());
+        }
+        if out.len() > limit {
+            return None;
+        }
+    }
+    if left_root {
+        for id in members.keys() {
+            if !under_root(id) {
+                push(id.clone(), &mut out);
+            }
+        }
+    }
+    // The old ancestors of a moved node are unknown here. A :has() match can
+    // only be lost by them, and those are members.
+    if plan.subtree && any_moved {
+        for id in members.keys() {
+            push(id.clone(), &mut out);
+        }
+    }
+    (out.len() <= limit).then_some((out, branches))
+}
+
+/// `ids` (all under `root`) in the order a scan of `root` visits them.
+fn world_order(ctx: &WorldRef, root: &str, ids: Vec<String>) -> Vec<String> {
+    if ids.len() < 2 {
+        return ids;
+    }
+    let w = ctx.borrow();
+    let wanted: HashSet<&str> = ids.iter().map(String::as_str).collect();
+    // The branches that lead to the ids, then a walk of just those.
+    let mut below: std::collections::HashMap<String, Vec<String>> = Default::default();
+    for id in &ids {
+        let mut child = id.clone();
+        while child != root {
+            let Some(parent) = w.nodes.live_parent(&child) else { break };
+            let kids = below.entry(parent.clone()).or_default();
+            if kids.contains(&child) {
+                break;
+            }
+            kids.push(child);
+            child = parent;
+        }
+    }
+    let mut out = Vec::with_capacity(ids.len());
+    let mut pending = vec![root.to_owned()];
+    while let Some(node) = pending.pop() {
+        if node != root && wanted.contains(node.as_str()) {
+            out.push(node.clone());
+        }
+        let Some(mut kids) = below.remove(&node) else { continue };
+        if kids.len() > 1 {
+            let order = w.nodes.children(&node, &w.node_order);
+            let rank: std::collections::HashMap<&str, usize> =
+                order.iter().enumerate().map(|(i, id)| (id.as_str(), i)).collect();
+            kids.sort_by_key(|id| rank.get(id.as_str()).copied().unwrap_or(usize::MAX));
+        }
+        pending.extend(kids.into_iter().rev());
+    }
+    if out.len() != ids.len() {
+        // Something moved under us: keep every id, in the order given.
+        return ids;
+    }
+    out
 }
 
 impl Collection {
@@ -270,9 +454,9 @@ impl Collection {
             if s.epoch.get().is_some_and(|(old, _, _)| old == epoch) {
                 return Ok(());
             }
-            // Relational queries require a full scan only when an input
-            // changed. Advance the cursor even when skipping a batch.
-            if !s.independent && s.inputs != super::world_queries::Inputs::Properties {
+            // A full-scan query skips batches that touch none of its inputs.
+            // Property comparisons can read computed values: always rescan.
+            if s.plan.is_none() && s.inputs != Inputs::Properties {
                 if let Some((_, cursor, header)) = s.epoch.get() {
                     let mut changed = false;
                     if w.nodes.header_mark() == header
@@ -284,92 +468,114 @@ impl Collection {
                     }
                 }
             }
-            let mut dirty = HashSet::new();
-            let incremental = s.independent
-                && s.epoch.get().is_some_and(|(_, cursor, header)| {
-                    let mut changed = Vec::new();
-                    let known = w
-                        .nodes
-                        .header_changes_since(header, |id| {
-                            changed.push(id.to_owned());
-                            false
-                        })
-                        .is_some();
-                    if !known
-                        || !s.inputs.visit(&w, cursor, |id| {
-                            if !dirty.contains(id) {
-                                dirty.insert(id.to_owned());
-                            }
-                        })
-                    {
-                        return false;
-                    }
-                    // A moved ancestor changes the scope of every descendant.
-                    // Revisit just that branch. Do not walk the whole workspace
-                    // for every new part, name assignment or leaf reparent.
-                    for id in changed {
-                        if !w.nodes.is_live(&id) {
-                            // A destroy detaches every child, all logged above.
-                            dirty.insert(id);
-                            continue;
-                        }
-                        let Some(branch) = super::indexed_subtree(&w, &id, 4096) else {
-                            return false;
-                        };
-                        if branch.len() > 4096 {
-                            return false;
-                        }
-                        dirty.extend(branch);
-                        dirty.insert(id);
-                        if dirty.len() > 8192 {
-                            return false;
-                        }
-                    }
-                    true
-                });
+            // Only the nodes a change can flip are rechecked, so the cost of a
+            // write is its own branch, not the whole world (Blox Fruits: a
+            // relational query rescanned 130k nodes on every property write).
+            let found = s.plan.zip(s.epoch.get()).and_then(|(plan, (_, cursor, header))| {
+                let members = s.members.borrow();
+                affected(&w, &s.root, plan, s.inputs, cursor, header, &members, &mut s.signatures.borrow_mut())
+            });
             let next = (epoch, w.nodes.sync_cursor(), w.nodes.header_mark());
             drop(w);
+            let dirty = match found {
+                Some((dirty, branches)) => self.with_branches(ctx, dirty, branches)?,
+                None => None,
+            };
             // A callback may disable and re-enable this collection. Do not
             // overwrite the resulting invalidation after delivering events.
             s.epoch.set(Some(next));
-            if incremental {
-                for id in dirty {
-                    if s.selector.matches_one(ctx, &s.root, &id)? {
-                        self.join(lua, ctx, &id)?;
-                    } else {
-                        self.leave(lua, ctx, &id)?;
+            // The same events, in the same order, as a full scan: departures
+            // in member order, then arrivals in world order.
+            let (matching, removed) = match dirty {
+                Some(dirty) => {
+                    let mut matching = Vec::new();
+                    let mut removed = Vec::new();
+                    #[cfg(test)]
+                    s.checks.set(s.checks.get() + dirty.len());
+                    for id in dirty {
+                        if s.selector.matches_one(ctx, &s.root, &id)? {
+                            if !s.members.borrow().contains_key(&id) {
+                                matching.push(id);
+                            }
+                        } else if s.members.borrow().contains_key(&id) {
+                            removed.push(id);
+                        }
                     }
+                    removed.sort_unstable();
+                    (world_order(ctx, &s.root, matching), removed)
                 }
-            } else {
-                #[cfg(test)]
-                s.scans.set(s.scans.get() + 1);
-                let matching = s.selector.select(ctx, &s.root, true)?;
-                let set: HashSet<&str> = matching.iter().map(String::as_str).collect();
-                let removed = s
-                    .members
-                    .borrow()
-                    .keys()
-                    .filter(|id| !set.contains(id.as_str()))
-                    .cloned()
-                    .collect::<Vec<_>>();
-                for id in removed {
-                    if ctx.borrow().nodes.epoch() == epoch
-                        || !s.selector.matches_one(ctx, &s.root, &id)?
-                    {
-                        self.leave(lua, ctx, &id)?;
-                    }
+                None => {
+                    #[cfg(test)]
+                    s.scans.set(s.scans.get() + 1);
+                    // Writes the journal lost may have changed any signature.
+                    s.signatures.borrow_mut().clear();
+                    let matching = s.selector.select(ctx, &s.root, true)?;
+                    let set: HashSet<&str> = matching.iter().map(String::as_str).collect();
+                    let removed = s
+                        .members
+                        .borrow()
+                        .keys()
+                        .filter(|id| !set.contains(id.as_str()))
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    (matching, removed)
                 }
-                for id in matching {
-                    if !s.members.borrow().contains_key(&id)
-                        && (ctx.borrow().nodes.epoch() == epoch
-                            || s.selector.matches_one(ctx, &s.root, &id)?)
-                    {
-                        self.join(lua, ctx, &id)?;
-                    }
+            };
+            for id in removed {
+                if ctx.borrow().nodes.epoch() == epoch
+                    || !s.selector.matches_one(ctx, &s.root, &id)?
+                {
+                    self.leave(lua, ctx, &id)?;
+                }
+            }
+            for id in matching {
+                if !s.members.borrow().contains_key(&id)
+                    && (ctx.borrow().nodes.epoch() == epoch
+                        || s.selector.matches_one(ctx, &s.root, &id)?)
+                {
+                    self.join(lua, ctx, &id)?;
                 }
             }
         }
         Err(err("Collection callback re-entry limit exceeded"))
+    }
+
+    /// `dirty` plus the branch of each written node in `branches` whose
+    /// signature changed (or is not known yet); None: rescan in full.
+    fn with_branches(
+        &self, ctx: &WorldRef, mut dirty: Vec<String>, branches: Vec<String>,
+    ) -> Result<Option<Vec<String>>> {
+        let s = &self.0;
+        if branches.is_empty() {
+            return Ok(Some(dirty));
+        }
+        let limit = 8192usize.max(ctx.borrow().node_order.len() / 8);
+        let mut seen: HashSet<String> = dirty.iter().cloned().collect();
+        for id in branches {
+            let signature = s.selector.signature(ctx, &s.root, &id).ok();
+            let previous = match signature {
+                Some(value) => s.signatures.borrow_mut().insert(id.clone(), value),
+                None => s.signatures.borrow_mut().remove(&id),
+            };
+            if signature.is_some() && previous == signature {
+                continue;
+            }
+            let w = ctx.borrow();
+            let Some(branch) = super::indexed_subtree(&w, &id, 4096).filter(|b| b.len() <= 4096) else {
+                return Ok(None);
+            };
+            let mut signatures = s.signatures.borrow_mut();
+            for node in branch {
+                signatures.remove(&node);
+                if seen.insert(node.clone()) {
+                    dirty.push(node);
+                }
+            }
+            if dirty.len() > limit {
+                return Ok(None);
+            }
+        }
+        Ok(Some(dirty))
     }
 
     fn bind_step(&self, lua: &Lua, ctx: &WorldRef, key: &str) -> Result<()> {
@@ -631,7 +837,7 @@ fn create(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> Result<MultiV
         world: Rc::downgrade(ctx),
         root,
         text,
-        independent: selector.independent(),
+        plan: selector.plan(),
         inputs: selector.inputs(),
         selector,
         enabled: Cell::new(true),
@@ -640,11 +846,14 @@ fn create(lua: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> Result<MultiV
         syncing: Cell::new(false),
         initializing: RefCell::new(None),
         epoch: Cell::new(None),
+        signatures: Default::default(),
         members: Default::default(),
         callbacks: Default::default(),
         run_service: Default::default(),
         #[cfg(test)]
         scans: Cell::new(0),
+        #[cfg(test)]
+        checks: Cell::new(0),
     }));
     c.sync(lua, ctx)?;
     let ud = lua.create_userdata(c.clone())?;

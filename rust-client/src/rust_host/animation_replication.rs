@@ -205,6 +205,11 @@ pub(super) fn send(t: &TrackState, update: CombinedUpdate) -> mlua::Result<()> {
     if t.id.starts_with(REPLICATED_TRACK_PREFIX) || !signature_matches(ctx) {
         return Ok(());
     }
+    // A track a script set to an infinite speed has no value the event's
+    // float arguments can carry; send nothing rather than a made-up number.
+    if ![update.fade, update.weight, update.speed, update.time_position].iter().all(|n| n.is_finite()) {
+        return Ok(());
+    }
     if !animator_is_local_character(ctx, &t.animator) || server_authority(ctx) {
         return Ok(());
     }

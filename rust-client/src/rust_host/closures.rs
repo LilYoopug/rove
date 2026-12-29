@@ -220,6 +220,9 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         read_upvalue(lua, function, index)
     })?;
     mark_executor_closure(lua, &get_upvalue)?;
+    // Reports "getupvalue" (MacSploit registers it under that name), not the
+    // getupval alias that would otherwise name it.
+    set_cname(lua, &get_upvalue, "getupvalue")?;
     globals.set("getupvalue", get_upvalue.clone())?;
 
     let debug: Table = globals.get("debug")?;

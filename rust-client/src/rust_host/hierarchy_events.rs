@@ -214,6 +214,7 @@ pub(super) fn unparent_destroyed(lua: &Lua, ctx: &WorldRef, id: &str, step: &dyn
         }
     }
     ctx.borrow_mut().nodes.destroy_by_script(id);
+    super::movement::primary_part_at_unparent(lua, ctx, id)?;
     // What runs from here on sees the moved instance at its new parent.
     super::removal_view::detached(lua);
     if fired(lua, ctx, &old, "ChildRemoved", &[Some(id)])? {
@@ -268,6 +269,7 @@ impl Change {
                 fire(lua, ctx, ancestor, "DescendantRemoving", &[Some(id)])?;
             }
         }
+        super::movement::primary_part_at_unparent(lua, ctx, &self.id)?;
         // What runs from here on sees the moved instance at its new parent.
         super::removal_view::detached(lua);
         if self.child_removed {

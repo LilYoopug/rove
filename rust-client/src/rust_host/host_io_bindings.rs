@@ -622,6 +622,9 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         let _ = crate::host_io::set_clipboard(text.as_bytes());
         Ok(())
     })?;
+    // MacSploit: `getgenv().toclipboard = setclipboard`, so the function
+    // reports "setclipboard" whichever name it is read under.
+    super::closures::set_cname(lua, &set_clipboard, "setclipboard")?;
     globals.set("setclipboard", set_clipboard.clone())?;
     globals.set("toclipboard", set_clipboard.clone())?;
     globals.set("setrbxclipboard", set_clipboard)?;
@@ -693,16 +696,19 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
             )
         })?,
     )?;
-    for (names, level) in [
-        (&["rconsolewarn", "consolewarn"][..], "warn"),
-        (&["rconsoleinfo", "consoleinfo"][..], "info"),
-        (&["rconsoleerror", "rconsoleerr", "consoleerror"][..], "error"),
+    // Each reports the name MacSploit gives it (rconsolewarn and rconsoleerr
+    // are its own; consolewarn is not one of its names).
+    for (names, level, cname) in [
+        (&["rconsolewarn", "consolewarn"][..], "warn", "rconsolewarn"),
+        (&["rconsoleinfo", "consoleinfo"][..], "info", "rconsoleinfo"),
+        (&["rconsoleerror", "rconsoleerr", "consoleerror"][..], "error", "rconsoleerr"),
     ] {
         let state = state.clone();
         let func = marked_function(lua, move |lua, args: Variadic<Value>| {
             let text = tostring_all(lua, args)?;
             write_console(&mut state.borrow_mut(), text, json!({"level":level}))
         })?;
+        super::closures::set_cname(lua, &func, cname)?;
         for &name in names {
             globals.set(name, func.clone())?;
         }
@@ -823,6 +829,8 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         state.queued_bytes = 0;
         Ok(())
     })?;
+    // MacSploit registers this as clear_teleport_queue.
+    super::closures::set_cname(lua, &clear_queue, "clear_teleport_queue")?;
     for name in [
         "clearteleportqueue",
         "clear_teleport_queue",

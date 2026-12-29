@@ -769,10 +769,9 @@ fn apply(
         return Ok(());
     }
     let ids = descendants(ctx, root)?;
+    // A PrimaryPart outside the model is the pivot it scales about, and stays
+    // as it is (real 0.751 client, 29 Dec 2026, probe pp3 d11).
     let root_primary = primary(ctx, root)?;
-    if root_primary.as_ref().is_some_and(|p| !ids.contains(p)) {
-        return Err(err("ScaleTo PrimaryPart must be inside the model"));
-    }
     let pivot = pivot(ctx, root, Some(&ids))?;
     let old = replay
         .map(Arc::new)

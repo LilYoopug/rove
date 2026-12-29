@@ -96,6 +96,11 @@ pub(crate) fn record_into(
             frame.rotation[3], frame.rotation[4], frame.rotation[5],
             frame.rotation[6], frame.rotation[7], frame.rotation[8],
         ];
+        // The real ReplicationPV AdaptivePV writer (`sub_104A14E90`) sends the
+        // angular velocity too, under the same 2^-12 zero cutoff as the other
+        // vectors (applied in write_adaptive_pv). The GameNetPVHeader* cutoffs
+        // (1e-6, 1e-2, never angular) belong to the LOD writer's header
+        // (`sub_105162FB8`), not to this format.
         let rot_mode = rove_client_core::instance_state::choose_rot_mode(matrix);
         rove_client_core::instance_state::write_adaptive_pv(
             frame.position,

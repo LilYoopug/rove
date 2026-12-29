@@ -54,6 +54,10 @@ pub(super) use pivots::{animated_spatial_frame, move_members_match, spatial_fram
 #[path = "tool_grip.rs"]
 mod tool_grip;
 pub(crate) use pivots::scaling::scale_or_one as model_scale_or_one;
+pub(crate) use pivots::primary_part::{
+    at_unparent as primary_part_at_unparent, before_removal as primary_part_before_removal,
+    finish as primary_part_finish, note as primary_part_note,
+};
 #[path = "part_transform_aliases.rs"]
 mod part_aliases;
 pub(crate) use part_aliases::{
