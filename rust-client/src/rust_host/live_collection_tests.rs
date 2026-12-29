@@ -825,3 +825,191 @@ fn ancestor_steps_recheck_a_branch_only_when_what_they_read_changes() -> Result<
     assert_eq!(super::live_collections::scan_counts(&lua, &world), vec![1]);
     Ok(())
 }
+
+// Randomised check of the incremental path against a full scan: batches of
+// replicated creates, moves (also out of the root and back), renames,
+// property and attribute writes and destroys, each applied in one delta (one
+// refresh). After every batch each collection must hold what a fresh
+// QueryDescendants gives, and its OnAdded/OnRemoved log must equal that of a
+// twin forced onto the full scan (", Part[Mass<0]" never matches).
+#[test]
+fn relational_collections_match_a_full_scan_under_random_batches() -> Result<()> {
+    let (lua, world, queue) = setup()?;
+    let apply = |seq: u64, actions: Vec<serde_json::Value>| {
+        super::apply_delta_with_lua(&lua, &world, &json!({"version":1,"delta":true,"sequence":seq,"actions":actions}), None)
+    };
+    let classes = ["Model", "Folder", "Part", "Humanoid"];
+    let names = ["A", "B", "C", "D"];
+    let mut rng: u64 = std::env::var("ROVE_COLLECTION_FUZZ_SEED").ok().and_then(|v| v.parse().ok()).unwrap_or(0x9e37_79b9_7f4a_7c15);
+    let mut next = move |n: u64| {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng % n
+    };
+    let rounds: usize = std::env::var("ROVE_COLLECTION_FUZZ_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(120);
+    // parent of every live node of ours ("R" is the root, "ws" is outside it).
+    let mut parent: std::collections::BTreeMap<String, String> = Default::default();
+    let mut class: std::collections::HashMap<String, &str> = Default::default();
+    let mut seq = 1u64;
+    let mut actions = vec![json!({"sequence":2,"kind":"create","node":{"id":"R","class_name":"Folder","name":"R","parent":"ws"}})];
+    seq += 1;
+    for i in 0..40 {
+        seq += 1;
+        let id = format!("n{i}");
+        let c = classes[next(3) as usize];
+        let p = if i == 0 { "R".to_owned() } else if next(4) == 0 { "R".to_owned() } else { format!("n{}", next(i)) };
+        let p = if class.get(&p).is_some_and(|c| *c == "Part" || *c == "Humanoid") { "R".to_owned() } else { p };
+        actions.push(json!({"sequence":seq,"kind":"create","node":{"id":id,"class_name":c,"name":names[next(4) as usize],"parent":p,
+            "attributes":{"K":id},"attributes_known":true,"properties":{"Transparency":0.0}}}));
+        parent.insert(id.clone(), p);
+        class.insert(id, c);
+    }
+    apply(seq, actions)?;
+    lua.load(
+        r##"
+        R=workspace.R
+        local queries={
+            "Model >> Part[Transparency<0.5]",
+            "Part:not([$Hp>0] >> Part)",
+            "#A > Model > Part",
+            "Model:has(Humanoid)",
+            "Model:has(> Part[Transparency<0.5])",
+            "Part:not([$Hp>0]:not(#B) >> Part)",
+            "Model:has(Part[$Hp>0]):not(#C >> Model)",
+            "Folder > Model >> Part:not(#A)",
+            "Model:not(:has(Humanoid))",
+            "[$Hp>0] >> [$Hp>0] >> Part",
+            "Folder:has(Model > Humanoid) >> Part",
+            "Model:not(#A > Model, Folder[$Hp>1] >> Model)",
+            "Part, Model >> Humanoid:not(#D)",
+        }
+        pairs_={}
+        local function key(x) local ok,k=pcall(function() return x:GetAttribute("K") end) return tostring(ok and k or "?") end
+        for _,text in queries do
+            local fast,slow={log={}},{log={}}
+            fast.q=cs:CreateCollection(text,R)
+            slow.q=cs:CreateCollection(text..", Part[Mass<0]",R)
+            for _,t in {fast,slow} do
+                function t.q.OnAdded(x) table.insert(t.log,"+"..key(x)) end
+                function t.q.OnRemoved(x) table.insert(t.log,"-"..key(x)) end
+            end
+            table.insert(pairs_,{text=text,fast=fast,slow=slow})
+        end
+        function check(where)
+            for _,p in pairs_ do
+                local want=R:QueryDescendants(p.text)
+                for _,t in {p.fast,p.slow} do
+                    assert(t.q:GetCount()==#want, where..": "..t.q.Query.." has "..t.q:GetCount().." want "..#want)
+                    local set={} for _,x in want do set[x]=true end
+                    t.q:ForEach(function(x) assert(set[x], where..": stray "..key(x).." in "..t.q.Query) end)
+                end
+                local a,b=table.concat(p.fast.log,","),table.concat(p.slow.log,",")
+                assert(a==b, where..": "..p.text.." events\n fast "..a.."\n slow "..b)
+            end
+        end
+        check("start")
+    "##,
+    )
+    .exec()?;
+    let mut fresh = 40usize;
+    let mut stats = [0usize; 6];
+    for round in 0..rounds {
+        let mut actions = Vec::new();
+        for _ in 0..1 + next(5) {
+            seq += 1;
+            let ids: Vec<String> = parent.keys().cloned().collect();
+            if ids.is_empty() {
+                break;
+            }
+            let id = ids[next(ids.len() as u64) as usize].clone();
+            match next(10) {
+                0 | 1 => {
+                    // Move: to R, to the world outside the root, or under a
+                    // container that is not in id's own subtree.
+                    let candidates: Vec<&String> = ids
+                        .iter()
+                        .filter(|p| {
+                            matches!(class[p.as_str()], "Model" | "Folder") && {
+                                // Not id itself nor one of its descendants.
+                                let mut c = Some((*p).clone());
+                                let mut inside = false;
+                                while let Some(x) = c.take() {
+                                    if x == id {
+                                        inside = true;
+                                        break;
+                                    }
+                                    c = parent.get(&x).cloned();
+                                }
+                                !inside
+                            }
+                        })
+                        .collect();
+                    let to = match next(6) {
+                        0 => "R".to_owned(),
+                        1 => "ws".to_owned(),
+                        _ if !candidates.is_empty() => candidates[next(candidates.len() as u64) as usize].clone(),
+                        _ => "R".to_owned(),
+                    };
+                    actions.push(json!({"sequence":seq,"kind":"set","id":id,"fields":{"Parent":to}}));
+                    parent.insert(id, to);
+                    stats[0] += 1;
+                }
+                2 => {
+                    actions.push(json!({"sequence":seq,"kind":"set","id":id,"fields":{"Name":names[next(4) as usize]}}));
+                    stats[1] += 1;
+                }
+                3 | 4 if class[id.as_str()] == "Part" => {
+                    actions.push(json!({"sequence":seq,"kind":"set","id":id,"fields":{"Transparency":(next(4) as f64)/4.0}}));
+                    stats[2] += 1;
+                }
+                3..=5 => {
+                    actions.push(json!({"sequence":seq,"kind":"attribute","id":id,
+                        "attribute_update":{"name":"Hp","known":true,"value":next(3)}}));
+                    stats[3] += 1;
+                }
+                6 => {
+                    // Destroy the node and its subtree.
+                    let mut gone = vec![id.clone()];
+                    let mut i = 0;
+                    while i < gone.len() {
+                        let p = gone[i].clone();
+                        gone.extend(parent.iter().filter(|(_, v)| **v == p).map(|(k, _)| k.clone()));
+                        i += 1;
+                    }
+                    for g in gone {
+                        parent.remove(&g);
+                    }
+                    actions.push(json!({"sequence":seq,"kind":"destroy","id":id}));
+                    stats[4] += 1;
+                }
+                _ => {
+                    let new = format!("n{fresh}");
+                    fresh += 1;
+                    let c = classes[next(4) as usize];
+                    let p = if matches!(class[id.as_str()], "Model" | "Folder") { id.clone() } else { "R".to_owned() };
+                    actions.push(json!({"sequence":seq,"kind":"create","node":{"id":new,"class_name":c,
+                        "name":names[next(4) as usize],"parent":p,"attributes":{"K":new},"attributes_known":true,"properties":{"Transparency":0.0}}}));
+                    parent.insert(new.clone(), p);
+                    class.insert(new, c);
+                    stats[5] += 1;
+                }
+            }
+        }
+        if actions.is_empty() {
+            break;
+        }
+        apply(seq, actions)?;
+        drain(&lua, &queue);
+        lua.load(format!("check('round {round}')")).exec()?;
+    }
+    eprintln!("collection fuzz: moves/renames/props/attrs/destroys/creates {stats:?}");
+    // The fast twins (even slots) stay off the full scan, except the two
+    // that need it: a :has() under :not() after a move, a :has() on an ancestor.
+    let scans = super::live_collections::scan_counts(&lua, &world);
+    for (i, n) in scans.iter().enumerate().step_by(2) {
+        assert!(*n == 1 || i == 16 || i == 20, "{scans:?}");
+    }
+    Ok(())
+}
+
