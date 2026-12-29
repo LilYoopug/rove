@@ -7070,9 +7070,23 @@ mod scene_cache_tests {
 
     #[test]
     fn a_bobber_in_the_own_characters_tool_hangs_from_the_predicted_rod_tip() {
+        check_bobber(None);
+    }
+
+    #[test]
+    fn a_bobber_carrying_massless_welded_bait_is_simulated_as_its_root() {
+        // Fisch's Flimsy Rod bobber (Rove, 29 Dec 2026): Model "Stock" with a
+        // massless Sphere on WeldConstraint "BobberWeld" and a massless Ball
+        // welded to the Sphere.
+        check_bobber(Some(true));
+        // Bait with mass makes it a real multi-part assembly: not simulated.
+        check_bobber(Some(false));
+    }
+
+    fn check_bobber(bait_massless: Option<bool>) {
         let parents = HashMap::from([("Part".into(), "BasePart".into()), ("Model".into(), "PVInstance".into()),
-            ("RopeConstraint".into(), "Constraint".into())]);
-        let nodes = json!([
+            ("RopeConstraint".into(), "Constraint".into()), ("Weld".into(), "JointInstance".into())]);
+        let mut nodes = json!([
             {"id":"1:1","class_name":"Workspace","received_creation_complete":true,"properties":{"Gravity":196.2}},
             {"id":"1:2","class_name":"Players","properties":{}},
             {"id":"1:3","class_name":"Player","parent":"1:2","properties":{"Character":{"$ref":"1:10"}}},
@@ -7097,6 +7111,21 @@ mod scene_cache_tests {
                 "AssemblyLinearVelocity":{"$vector3":[0,-3,0]},"AssemblyAngularVelocity":{"$vector3":[0,0,0]},
                 "CFrame":{"$cframe":{"position":[0,3,0],"rotation":[1,0,0,0,1,0,0,0,1]}}}}
         ]);
+        if let Some(massless) = bait_massless {
+            let bait = |id: &str, y: f64| json!({"id":id,"class_name":"Part","parent":"1:20","received_creation_complete":true,
+                "properties":{"NetworkOwnerV3":9,"Anchored":false,"CanCollide":false,"Massless":massless,
+                    "Size":{"$vector3":[0.3,0.3,0.3]},"AssemblyLinearVelocity":{"$vector3":[20,0,0]},
+                    "AssemblyAngularVelocity":{"$vector3":[0,0,0]},
+                    "CFrame":{"$cframe":{"position":[0,y,0],"rotation":[1,0,0,0,1,0,0,0,1]}}}});
+            let rows = nodes.as_array_mut().unwrap();
+            rows.push(json!({"id":"1:20","class_name":"Model","parent":"1:14","properties":{}}));
+            rows.push(bait("1:21", 9.6));
+            rows.push(bait("1:22", 9.3));
+            rows.push(json!({"id":"1:23","class_name":"WeldConstraint","parent":"1:14","received_creation_complete":true,
+                "properties":{"Part0":{"$ref":"1:21"},"Part1":{"$ref":"1:14"}}}));
+            rows.push(json!({"id":"1:24","class_name":"Weld","parent":"1:21","received_creation_complete":true,
+                "properties":{"Part0":{"$ref":"1:21"},"Part1":{"$ref":"1:22"}}}));
+        }
         let store = created(nodes.clone());
         let view = store.view();
         let bobber = |step: &Step| step.parts.iter().find(|p| p.id == 1u64 << 32 | 14).cloned();
@@ -7115,6 +7144,16 @@ mod scene_cache_tests {
                 last = bobber(&step).or(last);
             }
             assert_eq!(sim.grant_rejected.get("character_pose_excluded"), Some(&1), "{:?}", sim.grant_rejected);
+            if let Some(massless) = bait_massless {
+                // The bait is never sent itself: the server moves it with
+                // the bobber it is welded to.
+                assert_eq!(sim.grant_rejected.get("connected_assembly_unsupported"),
+                    Some(&if massless { 2 } else { 3 }), "{:?}", sim.grant_rejected);
+                if !massless {
+                    assert!(last.is_none());
+                    return;
+                }
+            }
             let p = last.expect("the bobber is sent");
             if kinematic {
                 // Swung down on its 5-stud rope from the tip at (0,10,0).
