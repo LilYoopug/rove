@@ -32,5 +32,10 @@ pub fn request(lua: &Lua, world: &WorldRef, name: &str, command: &Json) -> Resul
     if let Some(verb) = name.strip_prefix("voice_") {
         return super::voice_listen::request(lua, world, verb, command);
     }
+    // The env logger's runs (envlog.*).
+    if let Some(verb) = name.strip_prefix("envlog_") {
+        let _ = world;
+        return super::envlog::live_request(lua, verb, command).map(|data| serde_json::json!({ "data": data }));
+    }
     Err(format!("unsupported live request: {name}"))
 }

@@ -101,6 +101,16 @@ impl fmt::Debug for AuthenticatedIdentity {
     }
 }
 
+/// The last session cookie this process loaded, only for the env logger's
+/// secret matcher (it redacts the value wherever a logged script puts it).
+static REDACTION_COOKIE: std::sync::Mutex<Option<Vec<u8>>> = std::sync::Mutex::new(None);
+
+/// The account's session cookie, for building the env logger's redaction
+/// matcher only (never logged, never sent). None without an account.
+pub fn session_cookie_for_redaction() -> Option<Vec<u8>> {
+    REDACTION_COOKIE.lock().ok().and_then(|c| c.clone())
+}
+
 /// A locally loaded account session. Its identity is absent until Roblox
 /// confirms it with the authenticated-user endpoint.
 pub struct AccountSession {
@@ -159,6 +169,9 @@ impl AccountSession {
     /// store. The string is not retained by this module after RobloxSession
     /// has taken its redacted secret copy; no network request is performed.
     pub fn from_cookie(cookie: &str) -> Result<Self, AccountError> {
+        if let Ok(mut held) = REDACTION_COOKIE.lock() {
+            *held = Some(cookie.as_bytes().to_vec());
+        }
         Ok(Self {
             session: RobloxSession::new(cookie)?,
             identity: None,

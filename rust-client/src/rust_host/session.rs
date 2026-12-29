@@ -145,6 +145,12 @@ impl Response {
 }
 
 impl Session {
+    /// Tests: the session VM's Lua state.
+    #[cfg(test)]
+    pub(crate) fn test_lua(&self) -> Option<&Lua> {
+        self.vm.as_ref().map(|vm| &vm.lua)
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -536,6 +542,17 @@ impl Vm {
         budget: u64,
         resumable: bool,
     ) -> Result<u64, String> {
+        self.start_logged(source, args, budget, resumable, None)
+    }
+
+    fn start_logged(
+        &mut self,
+        source: &str,
+        args: MultiValue,
+        budget: u64,
+        resumable: bool,
+        envlog: Option<super::envlog::Options>,
+    ) -> Result<u64, String> {
         self.reserve_root_memory()?;
         if source.len() > MAX_SOURCE {
             return Err("source exceeds 100 MiB".into());
@@ -554,6 +571,14 @@ impl Vm {
             .map_err(|e| e.to_string())?
         {
             return Err("could not set authored function environment".into());
+        }
+        if let Some(options) = envlog {
+            super::envlog::start(&self.lua, &function, &environment, source, options)?;
+            let started = self.start_function(function, args, budget, resumable);
+            if started.is_err() {
+                super::envlog::stop(&self.lua, "error");
+            }
+            return started;
         }
         self.start_function(function, args, budget, resumable)
     }
@@ -685,6 +710,10 @@ impl Vm {
         if !(1..=2000).contains(&budget) {
             return Err("CPU step budget must be 1..2000 ms".into());
         }
+        // An env-log run's time limit and idle end (one load without a run).
+        if super::envlog::active() {
+            super::envlog::tick(&self.lua);
+        }
         if op == "render" {
             super::drawing::publish(&self.lua).map_err(|e| e.to_string())?;
             let parts = command.get("parts").and_then(Json::as_bool).unwrap_or(true);
@@ -753,11 +782,21 @@ impl Vm {
                     .get("source")
                     .and_then(Json::as_str)
                     .ok_or("execute requires source text")?;
-                match self.start(
+                // An env-log run (DESIGN envlog §3.8): the same start, with the
+                // hooks armed around the root function before its first resume.
+                let envlog = match command.get("envlog").filter(|v| !v.is_null()) {
+                    Some(options) => Some(
+                        serde_json::from_value::<super::envlog::Options>(options.clone())
+                            .map_err(|e| format!("invalid envlog options: {e}"))?,
+                    ),
+                    None => None,
+                };
+                match self.start_logged(
                     source,
                     MultiValue::new(),
                     budget,
                     command["resume_across_frames"].as_bool().unwrap_or(false),
+                    envlog,
                 ) {
                     Ok(id) => started_job = Some(id),
                     Err(error) => {

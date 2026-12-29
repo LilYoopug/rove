@@ -51,6 +51,8 @@ pub mod voice_rtc_lw;
 pub mod voice_rtc_rs;
 pub mod purchases;
 pub mod net_inspector;
+/// The env logger's pure core (schema, builder, redaction, renderers).
+pub mod envlog;
 pub mod engine_attributes;
 // Only the legacy C++ host installs callback tables. The Rust host calls the
 // shared engine operations directly and must not link those old entry points.

@@ -1478,6 +1478,9 @@ fn enqueue_inner(
             }
         };
         contexts.raw_set(thread.clone(), context)?;
+        if super::trace_registry::active() {
+            super::trace_registry::on_enqueue(lua, &parent_thread, &thread, &function);
+        }
         if let Some(task) = state.tasks.get_mut(&thread_key(&thread)) {
             task.retain_outcome = retain_outcome;
             task.interactive_eligible = retain_outcome;
@@ -3514,6 +3517,9 @@ fn step_with_limits_for(
             state.runs.pop();
             state.active_policy = previous_policy;
             state.current_depth = previous_depth;
+        }
+        if super::trace_registry::active() {
+            super::trace_registry::after_resume(lua, &item.thread, &result);
         }
         let elapsed = started.elapsed();
         report.execution_time += elapsed;

@@ -20,6 +20,8 @@
 //! preview; every request gets exactly one reply. A session in AFK mode
 //! (`--join-only`) has no VM: its requests are answered at once with why.
 pub mod chat;
+/// `envlog.*`: the env logger's runs (pages, summary, .lua, JSON, stop).
+pub mod envlog;
 /// `hud.*`: the CoreGui hotbar and chat settings for the 3D view's play mode.
 pub mod hud;
 /// `explore.*`: the game explorer (features wave C, C1).
@@ -70,6 +72,7 @@ pub struct Groups {
     pub scene: scene::State,
     pub hud: hud::State,
     pub voice: voice::State,
+    pub envlog: envlog::State,
 }
 
 pub struct LiveOps {
@@ -112,6 +115,7 @@ impl LiveOps {
             "scene": scene::CAPABLE,
             "hud": hud::CAPABLE,
             "voice": voice_capability(),
+            "envlog": envlog::CAPABLE,
             "presence_only": self.presence_only.load(Ordering::Acquire),
         })
     }
@@ -142,7 +146,7 @@ impl LiveOps {
             return self.reply(id, Err(PRESENCE_ONLY.into()));
         }
         let group = action.split('.').next().unwrap_or("");
-        if !matches!(group, "world" | "input" | "chat" | "explore" | "scene" | "hud" | "voice") {
+        if !matches!(group, "world" | "input" | "chat" | "explore" | "scene" | "hud" | "voice" | "envlog") {
             return self.reply(id, Err(format!("Unknown live action {action}")));
         }
         let Ok(mut queue) = self.queue.lock() else {
@@ -194,6 +198,7 @@ impl LiveOps {
                     "scene" => scene::run(&mut groups.scene, vm, verb, &request.args, &emit),
                     "hud" => hud::run(&mut groups.hud, vm, verb, &request.args, &emit),
                     "voice" => voice::run(&mut groups.voice, vm, verb, &request.args, &emit),
+                    "envlog" => envlog::run(&mut groups.envlog, vm, verb, &request.args, &emit),
                     _ => Err(format!("Unknown live action {}", request.action)),
                 }
             };
@@ -206,6 +211,7 @@ impl LiveOps {
             explore::tick(&mut groups.explore, vm, &emit);
             scene::tick(&mut groups.scene, vm, &emit);
             voice::tick(&mut groups.voice, vm, &emit);
+            envlog::tick(&mut groups.envlog, vm, &emit);
         }
     }
 

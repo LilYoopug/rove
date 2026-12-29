@@ -21,7 +21,8 @@ foreach(lib Common Ast Bytecode Compiler Config VM)
         list(APPEND sources "${CMAKE_CURRENT_SOURCE_DIR}/src/vm_closures.cpp"
             "${CMAKE_CURRENT_SOURCE_DIR}/src/vm_inspection.cpp"
             "${CMAKE_CURRENT_SOURCE_DIR}/src/native_stack.cpp"
-            "${CMAKE_CURRENT_SOURCE_DIR}/src/vm_userdata.cpp")
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/vm_userdata.cpp"
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/vm_envlog.cpp")
     endif()
     add_library(Luau.${lib} STATIC ${sources})
     foreach(headers Common Ast Bytecode Compiler Config VM)

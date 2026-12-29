@@ -55,6 +55,10 @@ pub mod geometry;
 pub mod gui;
 pub(crate) mod hierarchy_events;
 pub mod host_io_bindings;
+/// The env logger's engine side (DESIGN ~/relcheck/envlog/DESIGN.md §3).
+pub(crate) mod envlog;
+/// Thread births, frees and resumes for the engine tracers (env log, debugger).
+pub(crate) mod trace_registry;
 pub(crate) mod humanoid_health;
 pub(crate) mod humanoid_state;
 mod instance_place;

@@ -1,0 +1,316 @@
+//! Lua values -> `model::Value` (DESIGN §4.3, §4.4): bounded, redacted, raw
+//! reads only (no metamethod runs: `raw_get`/`lua_next`, the raw metatable,
+//! the host's own datatype codecs, never `__tostring`).
+use super::{raw, Run};
+use crate::envlog::model::{self, CodeOrigin, EnvTable, FuncKind, PathSeg, SegVia, Taint};
+use crate::envlog::redact;
+use crate::rust_host::world::{self, World};
+use base64::Engine as _;
+use mlua::{Lua, Value};
+use std::collections::HashSet;
+
+/// One event's conversion budget and the tables already shown in it.
+pub(crate) struct Conv<'a> {
+    pub lua: &'a Lua,
+    pub world: Option<&'a World>,
+    pub nodes: usize,
+    pub seen: HashSet<usize>,
+    pub redacted: Option<model::Redaction>,
+}
+
+impl<'a> Conv<'a> {
+    pub fn new(lua: &'a Lua, world: Option<&'a World>, run: &Run) -> Self {
+        Self { lua, world, nodes: run.builder.caps().nodes_per_event, seen: HashSet::new(), redacted: None }
+    }
+
+    pub fn reset(&mut self, run: &Run) {
+        self.nodes = run.builder.caps().nodes_per_event;
+        self.seen.clear();
+    }
+
+    fn vid(run: &mut Run, ptr: usize) -> model::Vid {
+        if let Some(v) = run.vids.get(&ptr) {
+            return *v;
+        }
+        let v = run.next_vid;
+        run.next_vid += 1;
+        if run.vids.len() < 1_000_000 {
+            run.vids.insert(ptr, v);
+        }
+        v
+    }
+
+    /// A redacted string value: the first `value_max` bytes.
+    pub fn string(&mut self, run: &mut Run, bytes: &[u8]) -> model::Value {
+        let caps = run.builder.caps().clone();
+        let (clean, redaction) = redact::redact_str(&run.secrets, bytes);
+        if redaction.is_some() {
+            self.redacted = match (self.redacted, redaction) {
+                (Some(model::Redaction::Cookie), _) | (_, Some(model::Redaction::Cookie)) => Some(model::Redaction::Cookie),
+                (a, b) => a.or(b),
+            };
+        }
+        let len = bytes.len() as u64;
+        let cut = clean.len() > caps.value_max;
+        let shown = &clean[..clean.len().min(caps.value_max)];
+        let sha256 = cut.then(|| super::sha256_hex(&clean));
+        match std::str::from_utf8(shown) {
+            Ok(text) => model::Value::Str { s: text.to_owned(), len, cut, sha256, taint: None, redacted: redaction, bin: false },
+            Err(e) if e.error_len().is_none() && cut => {
+                // Cut inside a UTF-8 sequence: back up to the boundary.
+                let text = std::str::from_utf8(&shown[..e.valid_up_to()]).unwrap_or("");
+                model::Value::Str { s: text.to_owned(), len, cut, sha256, taint: None, redacted: redaction, bin: false }
+            }
+            Err(_) => model::Value::Str {
+                s: base64::engine::general_purpose::STANDARD.encode(shown),
+                len,
+                cut,
+                sha256,
+                taint: None,
+                redacted: redaction,
+                bin: true,
+            },
+        }
+    }
+
+    pub fn value(&mut self, run: &mut Run, v: &Value) -> model::Value {
+        self.value_at(run, v, 0)
+    }
+
+    fn value_at(&mut self, run: &mut Run, v: &Value, depth: usize) -> model::Value {
+        if self.nodes == 0 {
+            return model::Value::Budget;
+        }
+        self.nodes -= 1;
+        match v {
+            Value::Nil => model::Value::Nil,
+            Value::Boolean(b) => model::Value::Bool { v: *b },
+            Value::Integer(i) => model::Value::Num { v: *i as f64 },
+            Value::Number(n) => model::Value::Num { v: *n },
+            Value::Vector(vec) => model::Value::Dt { ty: "Vector3".into(), nums: vec![vec.x() as f64, vec.y() as f64, vec.z() as f64], text: None, parts: vec![] },
+            Value::String(s) => {
+                let bytes = s.as_bytes().to_vec();
+                // A constant of the user's own script is theirs to see; any
+                // other string the script got is shown bounded as well.
+                self.string(run, &bytes)
+            }
+            Value::Table(t) => self.table(run, t, depth),
+            Value::Function(f) => self.function(run, f),
+            Value::Thread(t) => {
+                let ptr = t.to_pointer() as usize;
+                let tid = unsafe { raw::rove_envlog_tid(t.to_pointer() as *mut mlua::ffi::lua_State) };
+                model::Value::Thread { tid: (tid != 0).then_some(tid), vid: Self::vid(run, ptr) }
+            }
+            Value::UserData(ud) => self.userdata(run, v, ud),
+            Value::LightUserData(_) => model::Value::Userdata { vid: 0, ty: "lightuserdata".into() },
+            Value::Buffer(b) => {
+                let bytes = b.to_vec();
+                let head = base64::engine::general_purpose::STANDARD.encode(&bytes[..bytes.len().min(48)]);
+                model::Value::Buffer { len: bytes.len() as u64, sha256: super::sha256_hex(&bytes), head: Some(head) }
+            }
+            _ => model::Value::Unpinned { ty: v.type_name().into() },
+        }
+    }
+
+    pub fn env_table(&self, run: &Run, ptr: usize) -> Option<EnvTable> {
+        run.watched.iter().find(|(p, _)| *p == ptr).map(|(_, which)| which.clone())
+    }
+
+    fn table(&mut self, run: &mut Run, t: &mlua::Table, depth: usize) -> model::Value {
+        let ptr = t.to_pointer() as usize;
+        let vid = Self::vid(run, ptr);
+        if !self.seen.insert(ptr) {
+            return model::Value::Ref { vid };
+        }
+        let caps = run.builder.caps().clone();
+        // The executor env and other watched tables are named, not dumped.
+        if self.env_table(run, ptr).is_some() {
+            return model::Value::Table { vid, array: vec![], hash: vec![], more: 0, depth_cut: true, mt: None };
+        }
+        if depth >= caps.depth {
+            return model::Value::Table { vid, array: vec![], hash: vec![], more: 0, depth_cut: true, mt: None };
+        }
+        let mut array = Vec::new();
+        let mut hash = Vec::new();
+        let mut more = 0u32;
+        let mut node_budget = caps.nodes_per_value;
+        let mut next_index = 1i64;
+        for pair in t.pairs::<Value, Value>() {
+            let Ok((k, v)) = pair else { break };
+            if array.len() + hash.len() >= caps.entries || node_budget == 0 || self.nodes == 0 {
+                more = more.saturating_add(1);
+                continue;
+            }
+            node_budget = node_budget.saturating_sub(1);
+            let is_next = match &k {
+                Value::Integer(i) => *i == next_index,
+                Value::Number(n) => *n == next_index as f64,
+                _ => false,
+            };
+            if is_next && hash.is_empty() {
+                next_index += 1;
+                array.push(self.value_at(run, &v, depth + 1));
+            } else {
+                let key = self.value_at(run, &k, depth + 1);
+                let value = self.value_at(run, &v, depth + 1);
+                hash.push((key, value));
+            }
+        }
+        let mt = t.metatable().and_then(|mt| {
+            let mptr = mt.to_pointer() as usize;
+            let interesting = self.env_table(run, mptr).is_some()
+                || matches!(mt.raw_get::<Value>("__index"), Ok(Value::Function(_)))
+                || matches!(mt.raw_get::<Value>("__namecall"), Ok(Value::Function(_)));
+            interesting.then(|| Box::new(self.table(run, &mt, caps.depth.saturating_sub(1).max(depth + 1))))
+        });
+        model::Value::Table { vid, array, hash, more, depth_cut: false, mt }
+    }
+
+    pub fn function(&mut self, run: &mut Run, f: &mlua::Function) -> model::Value {
+        let ptr = f.to_pointer() as usize;
+        let vid = Self::vid(run, ptr);
+        let info = f.info();
+        let line = info.line_defined.map_or(-1, |l| l as i32);
+        let mut marked = false;
+        let mut chunk = 0u32;
+        let is_c = info.what == "C";
+        if !is_c {
+            unsafe {
+                let _ = self.lua.exec_raw::<()>((f.clone(),), |state| {
+                    marked = raw::rove_envlog_fn_marked(state, -1) != 0;
+                });
+            }
+            if marked {
+                if let Some(c) = run.flush.chunk_of_function(ptr) {
+                    chunk = c;
+                }
+            }
+        }
+        let named = run.names.get(&ptr).cloned();
+        let kind = if let Some(n) = &named {
+            if n.executor { FuncKind::Executor } else { FuncKind::Builtin }
+        } else if marked {
+            if chunk == 0 { FuncKind::Script } else { FuncKind::LoadedChunk { chunk } }
+        } else if is_c {
+            FuncKind::C
+        } else {
+            FuncKind::Game { script: info.source.clone().filter(|s| !s.starts_with("=rove")) }
+        };
+        let name = named.map(|n| n.name).or(info.name.clone());
+        model::Value::Func { vid, kind, name, line, params: vec![], vararg: false }
+    }
+
+    fn userdata(&mut self, run: &mut Run, v: &Value, ud: &mlua::AnyUserData) -> model::Value {
+        if let Some(id) = world::instance_id(v) {
+            return self.instance(&id);
+        }
+        // Datatypes through the host's own codecs (no metamethod).
+        if let Ok(json) = super::super::values::to_json(self.lua, v) {
+            if let Some((tag, payload)) = json.as_object().and_then(|o| (o.len() == 1).then(|| o.iter().next()).flatten()) {
+                let ty = datatype_name(tag);
+                let mut nums = Vec::new();
+                collect_nums(payload, &mut nums);
+                let text = payload.as_str().map(str::to_owned).or_else(|| payload.get("name").and_then(|n| n.as_str()).map(str::to_owned));
+                if ty == "EnumItem" || ty == "Enum" {
+                    return model::Value::Enum { path: text.unwrap_or_else(|| payload.to_string()) };
+                }
+                return model::Value::Dt { ty, nums, text, parts: vec![] };
+            }
+        }
+        let ptr = ud.to_pointer() as usize;
+        let ty = ud
+            .metatable()
+            .ok()
+            .and_then(|mt| mt.get::<Value>("__type").ok())
+            .and_then(|t| match t {
+                Value::String(s) => s.to_str().ok().map(|s| s.to_string()),
+                _ => None,
+            })
+            .or_else(|| ud.type_name().ok().map(|s| s.to_string_lossy().to_string()))
+            .unwrap_or_else(|| "userdata".into());
+        match ty.as_str() {
+            "RBXScriptConnection" => model::Value::Conn { vid: Self::vid(run, ptr) },
+            _ => model::Value::Userdata { vid: Self::vid(run, ptr), ty },
+        }
+    }
+
+    pub fn instance(&mut self, id: &str) -> model::Value {
+        let Some(world) = self.world else {
+            return model::Value::Instance { iref: format!("iref:{id}"), class: "Instance".into(), name: String::new(), path: vec![], in_datamodel: false, created_by_run: false };
+        };
+        let class = world.nodes.class_name(id).unwrap_or("Instance").to_owned();
+        let name = world.nodes.header_name(id).map(|n| n.into_owned()).unwrap_or_default();
+        let mut path = Vec::new();
+        let mut current = Some(id.to_owned());
+        let mut in_datamodel = false;
+        let mut guard = 0;
+        while let Some(at) = current {
+            guard += 1;
+            if guard > 300 {
+                break;
+            }
+            let class_at = world.nodes.class_name(&at).unwrap_or("Instance").to_owned();
+            if class_at == "DataModel" {
+                in_datamodel = true;
+                break;
+            }
+            let parent = world.nodes.parent_str(&at).flatten().map(|p| p.into_owned());
+            let parent_is_game = parent.as_deref().and_then(|p| world.nodes.class_name(p)) == Some("DataModel");
+            let seg_name = world.nodes.header_name(&at).map(|n| n.into_owned()).unwrap_or_default();
+            path.push(PathSeg {
+                name: seg_name,
+                via: if parent_is_game {
+                    SegVia::Service
+                } else if parent.is_none() {
+                    SegVia::NilParent
+                } else {
+                    SegVia::Index
+                },
+                class: class_at,
+            });
+            current = parent;
+        }
+        path.reverse();
+        model::Value::Instance { iref: format!("iref:{id}"), class, name, path, in_datamodel, created_by_run: false }
+    }
+}
+
+fn datatype_name(tag: &str) -> String {
+    let t = tag.trim_start_matches('$');
+    match t {
+        "vector3" => "Vector3",
+        "vector2" => "Vector2",
+        "cframe" => "CFrame",
+        "color3" => "Color3",
+        "udim" => "UDim",
+        "udim2" => "UDim2",
+        "brickcolor" => "BrickColor",
+        "rect" => "Rect",
+        "ray" => "Ray",
+        "numberrange" => "NumberRange",
+        "numbersequence" => "NumberSequence",
+        "colorsequence" => "ColorSequence",
+        "enum" | "enumitem" => "EnumItem",
+        other => return other.to_owned(),
+    }
+    .to_owned()
+}
+
+fn collect_nums(v: &serde_json::Value, out: &mut Vec<f64>) {
+    if out.len() > 64 {
+        return;
+    }
+    match v {
+        serde_json::Value::Number(n) => out.push(n.as_f64().unwrap_or(0.0)),
+        serde_json::Value::Array(a) => a.iter().for_each(|x| collect_nums(x, out)),
+        serde_json::Value::Object(o) => o.values().for_each(|x| collect_nums(x, out)),
+        _ => {}
+    }
+}
+
+/// Code shown as size + sha256 + origin, never dumped (§7.3).
+pub(crate) fn code(bytes: &[u8], origin: CodeOrigin) -> model::Value {
+    model::Value::Code { size: bytes.len() as u64, sha256: super::sha256_hex(bytes), origin }
+}
+
+pub(crate) fn _taint_unused(_: Taint) {}

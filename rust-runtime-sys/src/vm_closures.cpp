@@ -22,6 +22,10 @@
 #include <utility>
 #include <string>
 
+// Rove env logger (vm_envlog.cpp).
+extern "C" void rove_envlog_inherit(lua_State* parent, lua_State* child, uint32_t how);
+extern "C" void rove_envlog_thread_end(lua_State* L, int status);
+
 extern "C" void rove_vm_closures_mark(lua_State* L, int index);
 extern "C" void rove_vm_name_unnamed(lua_State* L, int index);
 extern "C" void rove_vm_name_aliases(lua_State* L, int index);
@@ -1637,7 +1641,7 @@ int co_resume(lua_State* L, lua_State* co, int narg, bool can_yield) {
     } else if ((co->top - co->base) > LUAI_MAXCSTACK) {
         luaL_error(L, "too many arguments to resume");
     }
-    co->singlestep = L->singlestep;
+    co->singlestep = rove_child_singlestep(L, co);
     // A host preemption inside co can only be passed up if this thread can
     // yield; otherwise co runs on (the hard execution budget still applies).
     const bool hold = !can_yield;
@@ -1648,6 +1652,9 @@ int co_resume(lua_State* L, lua_State* co, int narg, bool can_yield) {
     // A resume the VM refused to start ("C stack overflow" at the C-call
     // limit) also returns an error but leaves co suspended as it was.
     void (*const ended)(lua_State*, int) = rove_thread_ended.load(std::memory_order_relaxed);
+    if (LUAU_UNLIKELY(co->rovecalls & ROVE_THREAD_ENVLOG) &&
+        (status == LUA_OK || (status != LUA_YIELD && status != LUA_BREAK && co->status == status)))
+        rove_envlog_thread_end(co, status == LUA_OK ? 0 : 1);
     if (ended && (status == LUA_OK || (status != LUA_YIELD && status != LUA_BREAK && co->status == status)))
         ended(co, 0);
     if (status == LUA_OK || status == LUA_YIELD) {
@@ -1733,12 +1740,20 @@ int co_wrap_finish(lua_State* L, int r) {
     return r;
 }
 
-int rove_cocreate(lua_State* L) {
+// Rove env logger (vm_envlog.cpp): a coroutine of a logged thread is logged.
+static const uint32_t kEnvlogCoroutineCreate = 5, kEnvlogCoroutineWrap = 6;
+
+static int rove_cocreate_as(lua_State* L, uint32_t how) {
     luaL_checktype(L, 1, LUA_TFUNCTION);
     lua_State* NL = lua_newthread(L);
     lua_xpush(L, NL, 1);
+    if (LUAU_UNLIKELY(L->rovecalls & ROVE_THREAD_ENVLOG)) rove_envlog_inherit(L, NL, how);
     run_co_hooks(L, kCoCreateHooks, -1);
     return 1;
+}
+
+int rove_cocreate(lua_State* L) {
+    return rove_cocreate_as(L, kEnvlogCoroutineCreate);
 }
 
 int rove_coresume(lua_State* L) {
@@ -1780,7 +1795,7 @@ int rove_auxwrap_cont(lua_State* L, int) {
 }
 
 int rove_cowrap(lua_State* L) {
-    rove_cocreate(L);
+    rove_cocreate_as(L, kEnvlogCoroutineWrap);
     lua_pushcclosurek(L, rove_auxwrap, nullptr, 1, rove_auxwrap_cont);
     return 1;
 }

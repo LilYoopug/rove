@@ -234,12 +234,23 @@ fn network_start(lua: &Lua, request: Value) -> mlua::Result<(u64, bool)> {
         return Err(err("network job limit exceeded"));
     }
     let operation = operation.to_owned();
-    let started = crate::network::operation(json!({"operation":"start","request":request}))
-        .map_err(|error| err(format!("network: {error}")))?;
-    let id = started
-        .get("id")
-        .and_then(Json::as_u64)
-        .ok_or_else(|| err("network start returned no job ID"))?;
+    // Env log: the call is annotated; in the sandbox it is answered by a
+    // fake job and never sent (DESIGN envlog §6.1).
+    let fake = if super::envlog::active() { super::envlog::network_start(lua, &request) } else { None };
+    let id = match fake {
+        Some(id) => id,
+        None => {
+            let started = crate::network::operation(json!({"operation":"start","request":request}))
+                .map_err(|error| err(format!("network: {error}")))?;
+            started
+                .get("id")
+                .and_then(Json::as_u64)
+                .ok_or_else(|| err("network start returned no job ID"))?
+        }
+    };
+    if super::envlog::active() {
+        super::envlog::network_job(lua, id);
+    }
     let ticket = scheduler::begin_wait(lua, &thread)?;
     if !managed {
         scheduler::park(lua, &thread)?;
@@ -340,7 +351,10 @@ pub fn pump(lua: &Lua) -> mlua::Result<usize> {
             completed.push(id);
             continue;
         }
-        let result = crate::network::operation(json!({"operation":"result","id":id}));
+        let result = match super::envlog::fake_result(id) {
+            Some(value) => Ok(json!({"ready":true,"value":value})),
+            None => crate::network::operation(json!({"operation":"result","id":id})),
+        };
         let result = match result {
             Ok(result) if result.get("ready").and_then(Json::as_bool) == Some(false) => continue,
             Ok(result) => result
@@ -349,6 +363,9 @@ pub fn pump(lua: &Lua) -> mlua::Result<usize> {
                 .ok_or_else(|| err("network completion has no value"))?,
             Err(error) => json!({"error":error}),
         };
+        if super::envlog::active() {
+            super::envlog::network_result(id, &result);
+        }
         let operation = state.borrow().network_operations.get(&id).cloned();
         let connected = if operation.as_ref().is_some_and(|(op, _)| op == "connect") {
             result.get("id").and_then(Json::as_u64)
@@ -365,6 +382,8 @@ pub fn pump(lua: &Lua) -> mlua::Result<usize> {
             // The thread left this wait before its answer came: the answer
             // goes nowhere, and a connection made for it is closed.
             let _ = crate::network::operation(json!({"operation":"discard_network_job","id":id}));
+        } else if id & super::envlog::FAKE_BIT != 0 {
+            // An env-log sandbox answer: no network job behind it.
         } else if let Some(socket) = connected {
             crate::network::operation(json!({"operation":"claim_network_job","id":id}))
                 .map_err(err)?;
@@ -609,6 +628,14 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         }
         // getclipboard reads this VM's own copy, whichever clipboard the text goes to.
         super::source_helpers::set_clipboard_text(lua, &text);
+        // Env-log sandbox: the text stays in the VM's copy (DESIGN envlog §6.3).
+        if super::envlog::active() {
+            let held = super::envlog::sandboxed(lua);
+            super::envlog::clipboard(lua, text.as_bytes(), !held);
+            if held {
+                return Ok(());
+            }
+        }
         if crate::session_control::clipboard_to_host() {
             crate::session_control::push_clipboard(text.clone());
             if !crate::session_control::clipboard_to_system() {

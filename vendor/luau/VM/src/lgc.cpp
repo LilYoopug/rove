@@ -964,6 +964,15 @@ static void markfastpcalls(global_State* g)
 }
 
 // mark root set
+// Rove env logger: the run's pin lists are GC roots (vm_envlog.cpp).
+extern "C" void rove_envlog_markpins(global_State* g, void (*mark)(global_State*, GCObject*));
+
+static void rove_markpin(global_State* g, GCObject* o)
+{
+    if (iswhite(o))
+        reallymarkobject(g, o);
+}
+
 static void markroot(lua_State* L)
 {
     global_State* g = L->global;
@@ -976,6 +985,8 @@ static void markroot(lua_State* L)
     markvalue(g, registry(L));
     if (g->roveHostThread)
         markobject(g, g->roveHostThread);
+    if (g->rovepins)
+        rove_envlog_markpins(g, rove_markpin);
     if (FFlag::LuauGcTraceUdata)
     {
         markvalue(g, &g->weakregistry);
@@ -1078,6 +1089,8 @@ static size_t atomic(lua_State* L)
     markobject(g, L); // mark running thread
     if (g->roveHostThread)
         markobject(g, g->roveHostThread); // Rove: it may have been set during this cycle
+    if (g->rovepins)
+        rove_envlog_markpins(g, rove_markpin); // Rove: pins made during this cycle
     markmt(g);        // mark basic metatables (again)
 
     marktaggetmt(g); // mark tagged userdata metatables (again)
