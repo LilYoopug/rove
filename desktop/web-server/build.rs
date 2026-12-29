@@ -110,7 +110,7 @@ fn main() {
         let url = format!("/{}", rel);
         let mime = mime_for(path);
         gen.push_str(&format!(
-            "    UiAsset {{ path: \"{}\", mime: \"{}\", bytes: &include_bytes!(\"{}\")[..] }},\n",
+            "    UiAsset {{ path: \"{}\", mime: \"{}\", bytes: include_bytes!(\"{}\") }},\n",
             url,
             mime,
             abs(path)
@@ -120,7 +120,7 @@ fn main() {
 
     if worker.is_file() {
         gen.push_str(&format!(
-            "pub static WORKER: Option<&'static [u8]> = Some(&include_bytes!(\"{}\")[..]);\n",
+            "pub static WORKER: Option<&'static [u8]> = Some(include_bytes!(\"{}\"));\n",
             abs(&worker)
         ));
     } else {
@@ -130,7 +130,7 @@ fn main() {
     gen.push_str("pub static DATA_FILES: &[(&'static str, &'static [u8])] = &[\n");
     for (rel, path) in &data_files {
         gen.push_str(&format!(
-            "    (\"{}\", &include_bytes!(\"{}\")[..]),\n",
+            "    (\"{}\", include_bytes!(\"{}\")),\n",
             rel,
             abs(path)
         ));
