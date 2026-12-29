@@ -3,7 +3,7 @@
 //! next to `op:"net"`, never waiting for the VM.
 //!
 //! - `{"op":"voice_clip","id","clip":"c_<12 hex>","seq":n,"last":bool,"pcm":"<base64 s16le 48k mono>"}`
-//!   stores a clip (≤ 30 s, ≤ 192,000 bytes a line, seq 0..14) for `voice.play`; replies
+//!   stores a clip (≤ 10 minutes, ≤ 192,000 bytes a line, seq 0..299) for `voice.play`; replies
 //!   with a `live_reply` (`{"clip","seq","complete"}` or `voice_clip_too_long`,
 //!   `voice_clip_bad_seq`, `voice_clip_store_full`).
 //! - `{"op":"voice_frames","talk_id","seq","pcm":"<base64, 1..5 × 960 samples>"}`: push-to-
@@ -20,8 +20,13 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 pub const MAX_LINE_PCM_BYTES: usize = 192_000;
-pub const MAX_SEQ: u64 = 14;
+/// 300 lines of 2 s: a 10-minute clip.
+pub const MAX_SEQ: u64 = 299;
 pub const MAX_CLIPS: usize = 4;
+/// Memory safety, not a talk limit: all stored clips together hold at most two
+/// 10-minute clips' samples (about 110 MiB); the least recently used clip that isn't
+/// playing makes room for a new one.
+pub const MAX_STORE_SAMPLES: usize = 2 * voice_dsp::MAX_CLIP_SAMPLES;
 /// At most this much push-to-talk audio waits to be sent (400 ms).
 pub const PTT_MAX_QUEUED: usize = 19_200;
 
@@ -78,7 +83,8 @@ pub fn now_ms() -> u64 {
 #[derive(Debug)]
 struct StoredClip {
     id: String,
-    pcm: Vec<i16>,
+    /// Shared with what plays it (no copy per play).
+    pcm: Arc<Vec<i16>>,
     next_seq: u64,
     complete: bool,
     used_at: u64,
@@ -155,7 +161,7 @@ fn store_clip(request: &Value) -> Result<Value, String> {
 
 fn store_clip_unchecked(request: &Value) -> Result<Value, String> {
     let clip = request["clip"].as_str().filter(|c| valid_clip_id(c)).ok_or("bad_request: A clip id looks like c_ and 12 hex digits")?;
-    let seq = request["seq"].as_u64().filter(|s| *s <= MAX_SEQ).ok_or("voice_clip_bad_seq: seq must be 0 to 14")?;
+    let seq = request["seq"].as_u64().filter(|s| *s <= MAX_SEQ).ok_or("voice_clip_bad_seq: seq must be 0 to 299")?;
     let last = request["last"].as_bool().unwrap_or(false);
     let b64 = request["pcm"].as_str().ok_or("bad_request: pcm is missing")?;
     if b64.len() > MAX_LINE_PCM_BYTES / 3 * 4 + 4 {
@@ -182,7 +188,7 @@ fn store_clip_unchecked(request: &Value) -> Result<Value, String> {
                 None => return Err("voice_clip_store_full: Every stored clip is in use".into()),
             }
         }
-        store.push(StoredClip { id: clip.to_owned(), pcm: Vec::new(), next_seq: 0, complete: false, used_at: now });
+        store.push(StoredClip { id: clip.to_owned(), pcm: Arc::new(Vec::new()), next_seq: 0, complete: false, used_at: now });
     }
     let Some(pos) = store.iter().position(|c| c.id == clip) else {
         return Err("voice_clip_bad_seq: Send this clip from seq 0".into());
@@ -195,9 +201,27 @@ fn store_clip_unchecked(request: &Value) -> Result<Value, String> {
     }
     if entry.pcm.len() + pcm.len() > voice_dsp::MAX_CLIP_SAMPLES {
         store.remove(pos);
-        return Err("voice_clip_too_long: A clip is at most 30 s".into());
+        return Err("voice_clip_too_long: A clip is at most 10 minutes".into());
     }
-    entry.pcm.extend_from_slice(&pcm);
+    // Room in memory: the least recently used other clips that aren't playing go first.
+    let mut pos = pos;
+    while store.iter().map(|c| c.pcm.len()).sum::<usize>() + pcm.len() > store_budget() {
+        let victim = store.iter().enumerate().filter(|(i, c)| *i != pos && Some(&c.id) != playing.as_ref()).min_by_key(|(_, c)| c.used_at).map(|(i, _)| i);
+        match victim {
+            Some(i) => {
+                store.remove(i);
+                if i < pos {
+                    pos -= 1;
+                }
+            }
+            None => {
+                store.remove(pos);
+                return Err("voice_clip_store_full: The clips stored on this client fill its memory; drop one or wait for the playing clip to end".into());
+            }
+        }
+    }
+    let entry = &mut store[pos];
+    Arc::make_mut(&mut entry.pcm).extend_from_slice(&pcm);
     entry.next_seq += 1;
     entry.used_at = now;
     if last {
@@ -307,7 +331,7 @@ pub(crate) fn clip(id: &str) -> Option<Arc<Vec<i16>>> {
     let mut store = CLIPS.lock().ok()?;
     let c = store.iter_mut().find(|c| c.id == id && c.complete)?;
     c.used_at = now_ms();
-    Some(Arc::new(c.pcm.clone()))
+    Some(c.pcm.clone())
 }
 
 /// The stored, complete clips: (id, duration ms).
@@ -336,6 +360,21 @@ pub(crate) fn clear_clips() {
     TALK.stop_requested.store(false, Ordering::Release);
 }
 
+fn store_budget() -> usize {
+    #[cfg(test)]
+    {
+        let b = TEST_STORE_BUDGET.load(Ordering::Relaxed);
+        if b > 0 {
+            return b;
+        }
+    }
+    MAX_STORE_SAMPLES
+}
+
+/// Tests: a smaller clip memory budget (0: the real one).
+#[cfg(test)]
+pub(crate) static TEST_STORE_BUDGET: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// Tests: act as if started with ROVE_VOICE=1.
 #[cfg(test)]
 pub(crate) static FORCE_ENABLED: AtomicBool = AtomicBool::new(false);
@@ -355,6 +394,7 @@ pub(crate) fn test_reset() {
     clear_clips();
     TALK.dropped.store(0, Ordering::Relaxed);
     TALK.frames.store(0, Ordering::Relaxed);
+    TEST_STORE_BUDGET.store(0, Ordering::Relaxed);
 }
 
 #[cfg(test)]
@@ -412,20 +452,20 @@ mod tests {
     }
 
     #[test]
-    fn clips_are_capped_at_30s_and_the_store_at_four() {
+    fn clips_are_capped_at_10_minutes_and_the_store_at_four() {
         let _g = lock();
         test_reset();
         let c = "c_cccccccccccc";
-        // 15 lines of 2 s (seq 0..14) are exactly 30 s; a 16th can't be sent.
-        for seq in 0..15u64 {
-            put(c, seq, seq == 14, &[1; 96_000]).unwrap();
+        // 300 lines of 2 s (seq 0..299) are exactly 10 minutes; a 301st can't be sent.
+        for seq in 0..300u64 {
+            put(c, seq, seq == 299, &[1; 96_000]).unwrap();
         }
-        assert_eq!(clips(), vec![(c.to_owned(), 30_000)]);
+        assert_eq!(clips(), vec![(c.to_owned(), 600_000)]);
+        // Playing it shares the stored samples (no copy).
+        assert!(Arc::ptr_eq(&clip(c).unwrap(), &clip(c).unwrap()));
         let d = "c_dddddddddddd";
-        for seq in 0..15u64 {
-            put(d, seq, false, &[1; 96_000]).unwrap();
-        }
-        assert!(put(d, 15, true, &[1; 10]).unwrap_err().starts_with("voice_clip_bad_seq"));
+        put(d, 0, false, &[1; 96_000]).unwrap();
+        assert!(put(d, 300, true, &[1; 10]).unwrap_err().starts_with("voice_clip_bad_seq"));
         clear_clips();
         let r = store_clip_unchecked(&json!({"clip":c,"seq":0,"last":true,"pcm":"A".repeat(300_000)}));
         assert!(r.unwrap_err().starts_with("voice_clip_too_long"));
@@ -445,6 +485,28 @@ mod tests {
         assert_eq!(clips().len(), 3);
         clear_clips();
         assert!(clips().is_empty());
+    }
+
+    #[test]
+    fn the_clip_memory_budget_drops_the_least_recently_used_clip() {
+        let _g = lock();
+        test_reset();
+        TEST_STORE_BUDGET.store(10_000, Ordering::Relaxed);
+        let (a, b, c) = ("c_00000000000a", "c_00000000000b", "c_00000000000c");
+        put(a, 0, true, &[1; 4_000]).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        put(b, 0, true, &[1; 4_000]).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        // b plays: a (older, idle) goes to make room for c.
+        set_playing(Some(b));
+        put(c, 0, false, &[1; 3_000]).unwrap();
+        let have: Vec<String> = clips().into_iter().map(|x| x.0).collect();
+        assert_eq!(have, vec![b.to_owned()], "a dropped, c not complete yet");
+        // c growing past what is left with b playing: refused, c dropped, b kept.
+        assert!(put(c, 1, true, &[1; 4_000]).unwrap_err().starts_with("voice_clip_store_full"));
+        assert_eq!(clips(), vec![(b.to_owned(), 83)]);
+        set_playing(None);
+        test_reset();
     }
 
     #[test]

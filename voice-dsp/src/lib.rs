@@ -14,8 +14,8 @@
 pub const RATE: u32 = 48_000;
 /// 20 ms at 48 kHz.
 pub const FRAME: usize = 960;
-/// 30 s at 48 kHz.
-pub const MAX_CLIP_SAMPLES: usize = 30 * 48_000;
+/// 10 minutes at 48 kHz (owner decision 29 Dec: was 30 s).
+pub const MAX_CLIP_SAMPLES: usize = 600 * 48_000;
 /// -3.01 dBFS: the hard clamp every sample passes.
 pub const CEILING: i16 = 23_170;
 pub const TARGET_LUFS: f32 = -18.0;
@@ -48,7 +48,7 @@ pub enum DspError {
     Silent,
     /// Under 100 ms after trimming.
     TooShort,
-    /// Over 30 s after trimming.
+    /// Over 10 minutes after trimming.
     TooLong { ms: u32 },
 }
 
@@ -57,7 +57,7 @@ impl std::fmt::Display for DspError {
         match self {
             DspError::Silent => write!(f, "The clip is silent"),
             DspError::TooShort => write!(f, "The clip is shorter than 0.1 s"),
-            DspError::TooLong { ms } => write!(f, "The clip is {:.1} s long; the limit is 30 s", *ms as f64 / 1000.0),
+            DspError::TooLong { ms } => write!(f, "The clip is {:.1} s long; the limit is 10 minutes", *ms as f64 / 1000.0),
         }
     }
 }
@@ -394,7 +394,7 @@ fn to_i16_clamped(x: &[f64]) -> Vec<i16> {
 /// Trim leading/trailing < -50 dBFS (keep 20 ms), 10 ms fades, BS.1770 integrated
 /// loudness (K-weighted, -70 LUFS abs gate, -10 LU rel gate) to TARGET_LUFS
 /// (gain ≤ MAX_GAIN_DB), lookahead limiter (5 ms, 4× oversampled true-peak, -3 dBTP,
-/// 50 ms release), clamp to CEILING. Rejects < 100 ms (TooShort), > 30 s after
+/// 50 ms release), clamp to CEILING. Rejects < 100 ms (TooShort), > 10 minutes after
 /// trim (TooLong), loudness < -60 LUFS (Silent).
 pub fn normalize_clip(mono48: &[f32]) -> Result<(Vec<i16>, ClipReport), DspError> {
     let thr = db_to_lin(TRIM_DBFS as f64) as f32;

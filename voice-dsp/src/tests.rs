@@ -95,12 +95,12 @@ fn silence_short_and_long_clips_are_refused() {
     assert_eq!(normalize_clip(&vec![0.0001; 48_000]), Err(DspError::Silent));
     assert_eq!(normalize_clip(&[]), Err(DspError::Silent));
     assert_eq!(normalize_clip(&sine(440.0, 0.5, 48_000, 0.05)), Err(DspError::TooShort));
-    match normalize_clip(&sine(440.0, 0.5, 48_000, 31.0)) {
-        Err(DspError::TooLong { ms }) => assert!((30_990..=31_000).contains(&ms), "{ms}"),
+    match normalize_clip(&sine(440.0, 0.5, 48_000, 601.0)) {
+        Err(DspError::TooLong { ms }) => assert!((600_990..=601_000).contains(&ms), "{ms}"),
         other => panic!("{other:?}"),
     }
-    // Exactly 30 s is fine.
-    assert!(normalize_clip(&sine(440.0, 0.5, 48_000, 30.0)).is_ok());
+    // Exactly 10 minutes is fine.
+    assert!(normalize_clip(&sine(440.0, 0.5, 48_000, 600.0)).is_ok());
 }
 
 #[test]
