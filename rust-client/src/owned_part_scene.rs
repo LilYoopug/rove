@@ -1342,6 +1342,16 @@ pub(crate) struct Scene {
     groups: HashMap<Arc<str>, ReceivedGroups>,
     pair_rules: HashSet<Arc<str>>,
     exclusions: HashMap<Arc<str>, HashSet<Arc<str>>>,
+    /// Parts another simulator moves this tick (the own character, posed from
+    /// its predicted root): a constraint from a simulated body to one of them
+    /// pulls at that pose, as against a moving anchored part. Set per tick.
+    pub kinematic: HashMap<String, KinematicSupport>,
+}
+/// A part moved by the character controller, at its predicted pose.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct KinematicSupport {
+    pub frame: crate::character_contacts::Frame,
+    pub linear: [f64; 3],
 }
 pub(crate) enum TouchFilter {
     All,
@@ -1992,18 +2002,26 @@ impl Scene {
                     let (mut a,mut b,settings) = ends?;
                     let reversed = a.0!=id;
                     if reversed { std::mem::swap(&mut a,&mut b); }
-                    if !one_way && !fixed_support(view,&b.0) {
+                    let kinematic = self.kinematic.get(b.0.as_str()).copied();
+                    if !one_way && !fixed_support(view,&b.0) && kinematic.is_none() {
                         return Err("distance_requires_coupled_body");
                     }
                     let missing = "distance_reference_unavailable";
-                    let base = support_frame(view,&b.0).ok_or(missing)?;
+                    let base = match kinematic {
+                        Some(k) => k.frame,
+                        None => support_frame(view,&b.0).ok_or(missing)?,
+                    };
                     let goal = crate::character_contacts::mul(&base,&b.1);
                     let drives = joint_drives(view,force,a.1,goal,reversed,settings,start).ok_or(missing)?;
                     let node = view.read_only_node(&b.0).ok_or(missing)?;
                     let center = self.support_center(&node,base).or_else(||
                         drives.iter().flatten().any(|d| d.centered)
                             .then(|| shape_center(view,&node,base.0,Some(base))));
-                    let motion = crate::live_physics::SurfaceMotion::received_with_center(view,&node,base.0,center);
+                    let motion = match kinematic {
+                        Some(k) => Some(crate::live_physics::SurfaceMotion {
+                            linear: k.linear, spin: [0.;3], center: center.unwrap_or(base.0) }),
+                        None => crate::live_physics::SurfaceMotion::received_with_center(view,&node,base.0,center),
+                    };
                     for mut d in drives.into_iter().flatten() {
                         if let Some(center) = center.filter(|_| d.centered) {
                             d.target = center;
@@ -2068,9 +2086,12 @@ impl Scene {
                         1 => {
                             let (b,part) = second.ok_or(missing)?;
                             let (offset,axes) = attachment_pose(view,b,part).ok_or(missing)?;
-                            let frame = if part != id { Some(support_frame(view,part).ok_or(missing)?) } else { None };
+                            let kinematic = self.kinematic.get(part).copied().filter(|_| part != id);
+                            let frame = if part != id {
+                                Some(match kinematic { Some(k) => k.frame, None => support_frame(view,part).ok_or(missing)? })
+                            } else { None };
                             if spin || linear {
-                                let anchored = fixed_support(view,part);
+                                let anchored = fixed_support(view,part) || kinematic.is_some();
                                 let reaction = if spin { "ReactionTorqueEnabled" } else { "ReactionForceEnabled" };
                                 if !anchored && field(view,force,reaction)
                                     .and_then(|v| v.as_bool()).ok_or(missing)? {
@@ -2079,8 +2100,12 @@ impl Scene {
                                 }
                                 let node = view.read_only_node(part).ok_or(missing)?;
                                 let base = frame.ok_or(missing)?;
-                                let motion = crate::live_physics::SurfaceMotion::received_with_center(
-                                    view,&node,base.0,self.support_center(&node,base));
+                                let motion = match kinematic {
+                                    Some(k) => Some(crate::live_physics::SurfaceMotion {
+                                        linear: k.linear, spin: [0.;3], center: base.0 }),
+                                    None => crate::live_physics::SurfaceMotion::received_with_center(
+                                        view,&node,base.0,self.support_center(&node,base)),
+                                };
                                 if !anchored {
                                     let has_linear = node.has_property("AssemblyLinearVelocity") || node.has_property("Velocity");
                                     let has_spin = node.has_property("AssemblyAngularVelocity") || node.has_property("RotVelocity");
@@ -2095,7 +2120,7 @@ impl Scene {
                                     }
                                 }
                             }
-                            if !spin && !linear && part != id {
+                            if !spin && !linear && part != id && kinematic.is_none() {
                                 let node = view.read_only_node(part).ok_or(missing)?;
                                 let base = frame.ok_or(missing)?;
                                 if let Some(m) = crate::live_physics::SurfaceMotion::received_with_center(

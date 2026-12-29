@@ -278,6 +278,15 @@ impl CharacterPartsCache {
         self.structure.as_ref().map_or_else(Vec::new, |s| s.pose(root_pose))
     }
 
+    /// Every part the character's joints reach (and the root), posed from
+    /// `root_pose`: where the character controller has put them.
+    pub(crate) fn posed_parts(&mut self, view: &WorldView, parents: &HashMap<String, String>,
+        character: &str, root: &str, root_pose: Frame) -> Vec<(String, Frame)> {
+        self.refresh(view, parents, character, root);
+        self.structure.as_ref().map_or_else(Vec::new, |s|
+            s.offsets.iter().map(|(id, offset)| (id.clone(), mul(&root_pose, offset))).collect())
+    }
+
     /// Seat welds can bind a limb even when it has no touch primitive.
     pub(crate) fn limb_offset(&mut self, view: &WorldView, parents: &HashMap<String, String>,
         character: &str, root: &str, limb: &str) -> Option<Frame> {

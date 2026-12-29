@@ -2180,7 +2180,15 @@ impl ReceivedWorld {
             &mut self.server_network_owner,
         )
         .unwrap_or(u64::MAX);
-        self.owned_parts.legacy_pv_confirmed = self.core.instance_state_legacy_pv_confirmed();
+        refresh_kinematic_supports(
+            &mut self.owned_parts.kinematic_supports,
+            &mut self.character_parts_cache,
+            &self.prediction,
+            &self.rpc_class_parents,
+            &view,
+            &player,
+            local_owner,
+        );
         // Frames are built only once the connection's PV format is known: a
         // record in the other format ends the session (260).
         let pv_format = self.core.instance_state_pv_send_format();
@@ -4114,6 +4122,37 @@ const OWNED_OUTPUT_BACKLOG: usize = 8;
 /// The longest owned-part output waits in the world for a send loop that is
 /// behind before a copy of its poses (and its contacts) goes anyway.
 const OWNED_OUTPUT_HOLD: Duration = Duration::from_millis(250);
+
+/// The own character's parts where the character controller put them (last
+/// tick's predicted root): what a rope or drive from an owned part to the
+/// character (a fishing bobber's rope to the rod tip) pulls at. Empty while
+/// this client does not simulate the character.
+fn refresh_kinematic_supports(
+    supports: &mut HashMap<String, crate::owned_part_scene::KinematicSupport>,
+    cache: &mut crate::character_contacts::CharacterPartsCache,
+    prediction: &LocalPrediction,
+    parents: &HashMap<String, String>,
+    view: &rove_client_core::world::WorldView,
+    player: &str,
+    local_owner: u64,
+) {
+    supports.clear();
+    if local_owner == u64::MAX || prediction.server_authority() {
+        return;
+    }
+    let Some(frame) = prediction.last_frame().copied() else { return };
+    let guid = |id: u64| format!("{}:{}", id >> 32, id as u32);
+    let root = guid(frame.binding.root_part_id);
+    let character = guid(frame.binding.character_id);
+    if locate_character(view, player).as_deref() != Some(character.as_str())
+        || network_owner_id(view, &root) != Some(local_owner)
+    {
+        return;
+    }
+    for (id, pose) in cache.posed_parts(view, parents, &character, &root, (frame.position, frame.rotation)) {
+        supports.insert(id, crate::owned_part_scene::KinematicSupport { frame: pose, linear: frame.velocity });
+    }
+}
 
 /// This physics tick's owned-part poses and contacts for the send loop.
 /// With no permit free (the send loop lags), they wait in the world for the

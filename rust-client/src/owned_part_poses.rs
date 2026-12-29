@@ -43,11 +43,10 @@ struct TopologyCache {
 #[derive(Default)]
 pub(crate) struct OwnedPartPoses {
     pub python_submitted_model: bool,
-    /// The server's own records show legacy PV: parts it hands over are sent
-    /// only then (an AdaptivePV server such as Crossroads ends the session on
-    /// a legacy record, and a part handed over at spawn would go out before
-    /// any record arrived).
-    pub legacy_pv_confirmed: bool,
+    /// The own character's parts at their predicted poses (the previous
+    /// tick's): a rope or drive from an owned part to one of them (a fishing
+    /// bobber's rope to the rod tip) pulls at that pose.
+    pub kinematic_supports: HashMap<String, crate::owned_part_scene::KinematicSupport>,
     pending: BTreeMap<String, Value>,
     topology: RefCell<TopologyCache>,
     accepted: u64,
@@ -398,8 +397,12 @@ impl OwnedPartPoses {
             let topology = self.topology.borrow();
             let mut cursor = id;
             let mut in_workspace = false;
-            for _ in 0..256 {
-                if topology.characters.contains(cursor) {
+            for depth in 0..256 {
+                // The character's own parts (its model's children: the root
+                // and limbs) move with the character controller. A part deeper
+                // in it that no joint connects (a Tool's fishing bobber on a
+                // rope) is an assembly of its own, simulated like any other.
+                if depth <= 1 && topology.characters.contains(cursor) {
                     return Err("character_pose_excluded");
                 }
                 if view.class_name(cursor) == Some("Workspace") {
