@@ -29,7 +29,7 @@ pub const VERSION_URL: &str = "https://clientsettings.roblox.com/v2/client-versi
 /// supported version (`supported_version`, from the repository's
 /// supported-roblox.json) is the build Rove was checked against and changes
 /// only when it is checked again; this one may follow Roblox ahead of it.
-pub const FALLBACK_VERSION: &str = "0.751.0.7511605";
+pub const FALLBACK_VERSION: &str = "0.751.0.7511608";
 
 /// How long a fetched version stays good before another attempt.
 pub const VERSION_TTL: Duration = Duration::from_secs(6 * 60 * 60);

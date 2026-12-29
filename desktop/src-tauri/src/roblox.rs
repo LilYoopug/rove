@@ -1841,7 +1841,7 @@ mod tests {
         let head = read.join().unwrap();
         assert_eq!(head[0], "GET /v2/client-version/MacPlayer HTTP/1.1");
         assert!(
-            head.contains(&"user-agent: Roblox/DarwinRobloxApp/0.751.0.7511605 (GlobalDist; RobloxDirectDownload)".to_owned()),
+            head.contains(&"user-agent: Roblox/DarwinRobloxApp/0.751.0.7511608 (GlobalDist; RobloxDirectDownload)".to_owned()),
             "{head:?}"
         );
         assert_eq!(roblox_user_agent::VERSION_URL, "https://clientsettings.roblox.com/v2/client-version/MacPlayer");

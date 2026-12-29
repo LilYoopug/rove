@@ -120,8 +120,8 @@ mod tests {
         let supported = parse(SOURCE).expect("supported-roblox.json parses");
         assert!(valid_version(&supported.version));
         assert_eq!(supported_version(), Some(supported.version.as_str()));
-        // Checked against 0.751.0.7511605: login keys, git hash, API, player scripts.
-        assert_eq!(supported_version(), Some("0.751.0.7511605"));
+        // Checked against 0.751.0.7511608: login keys, git hash, API, player scripts.
+        assert_eq!(supported_version(), Some("0.751.0.7511608"));
         let set = supported_since().expect("the file says when it was set");
         assert!(
             set.len() == 10

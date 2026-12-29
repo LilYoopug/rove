@@ -1123,6 +1123,8 @@ const CLIENT_GIT_HASHES: &[(&str, &str)] = &[
     ("0.751.0.7511587", "b255d6d43711c7d38147611b1b20f03862d82c28"),
     // The 0.751.0.7511605 binary's own build string, in place of the one above.
     ("0.751.0.7511605", "73ab4c4ef732352377aab7e22e3a9a1dd46310ce"),
+    // The 0.751.0.7511608 build string, the same in the Mac and Windows binaries.
+    ("0.751.0.7511608", "8103ba16c15ba5b51910099a97e143be9f6db7b2"),
 ];
 
 /// The git hash of the client build `version` names.
@@ -1158,6 +1160,7 @@ fn analytics_noop(_lua: &Lua, _ctx: &WorldRef, _id: &str, _args: MultiValue) -> 
 fn client_git_hash_names_the_build_the_reported_version_names() {
     assert_eq!(client_git_hash("0.751.0.7511587"), "b255d6d43711c7d38147611b1b20f03862d82c28");
     assert_eq!(client_git_hash("0.751.0.7511605"), "73ab4c4ef732352377aab7e22e3a9a1dd46310ce");
+    assert_eq!(client_git_hash("0.751.0.7511608"), "8103ba16c15ba5b51910099a97e143be9f6db7b2");
     // A newer build Rove has not read yet gets the newest hash it knows.
-    assert_eq!(client_git_hash("0.752.0.7520001"), "73ab4c4ef732352377aab7e22e3a9a1dd46310ce");
+    assert_eq!(client_git_hash("0.752.0.7520001"), "8103ba16c15ba5b51910099a97e143be9f6db7b2");
 }

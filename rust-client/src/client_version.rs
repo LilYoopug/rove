@@ -332,7 +332,7 @@ mod tests {
             wire::lines(&request),
             [
                 format!("Host: {}", base.trim_start_matches("http://")),
-                "User-Agent: Roblox/DarwinRobloxApp/0.751.0.7511605 (GlobalDist; RobloxDirectDownload)".to_owned(),
+                "User-Agent: Roblox/DarwinRobloxApp/0.751.0.7511608 (GlobalDist; RobloxDirectDownload)".to_owned(),
                 "Accept: */*".to_owned(),
                 "accept-encoding: gzip".to_owned(),
             ]
