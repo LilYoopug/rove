@@ -718,6 +718,18 @@ fn property_is_known(class: &str, key: &str) -> bool {
 
 pub(super) struct Selector(Vec<Vec<Step>>);
 
+/// The nodes whose match a change to node X can flip (see `Selector::plan`):
+/// X itself always; X's subtree when a step reads an ancestor (`ancestry`) or
+/// X's header changed; X's ancestors when a :has() reads the candidate's subtree.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub(super) struct Plan {
+    pub(super) ancestry: bool,
+    pub(super) subtree: bool,
+    /// A :has() under :not(): a node leaving the subtree can make its old
+    /// ancestors match, and the header log does not keep the old parent.
+    pub(super) negated_subtree: bool,
+}
+
 // Each level includes the changes of the previous level. Property
 // comparisons can read computed values, so they need the complete journal.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -758,23 +770,97 @@ impl Selector {
         dependencies(&self.0)
     }
 
-    // A local filter depends only on the candidate. Ancestry, children and
-    // spatial joins can invalidate other candidates, so refresh those in full.
-    pub(super) fn independent(&self) -> bool {
-        fn local(list: &[Vec<Step>]) -> bool {
+    /// Which nodes a write can move in or out of a live collection, or None
+    /// when it can be any node (a radius join, or an assembly property such
+    /// as Mass that a weld elsewhere changes) and only a full scan is right.
+    pub(super) fn plan(&self) -> Option<Plan> {
+        const ASSEMBLY: [&str; 5] = ["Mass", "AssemblyMass", "Active", "AssemblyRootPart", "AreHingesDetected"];
+        fn assembly(key: &str) -> bool {
+            ASSEMBLY.iter().any(|name| key.eq_ignore_ascii_case(name))
+        }
+        // Inside :has(), every filter reads the subtree it searches (its scope).
+        fn contained(list: &[Vec<Step>]) -> bool {
+            list.iter().flatten().flat_map(|step| &step.filters).all(|filter| match filter {
+                Filter::InRadius(..) => false,
+                Filter::Property(key, _) => !assembly(key),
+                Filter::Not(inner) | Filter::Has(inner) => contained(inner),
+                _ => true,
+            })
+        }
+        // `candidate`: the filter reads the instance being matched, not one of
+        // its ancestors, so a :has() there depends on that instance's subtree.
+        fn walk(list: &[Vec<Step>], candidate: bool, negated: bool, plan: &mut Plan) -> bool {
             list.iter().all(|chain| {
-                chain.len() == 1 && chain[0].filters.iter().all(|filter| match filter {
-                    Filter::Not(inner) => local(inner),
-                    // A material variant, welded neighbor or joint can
-                    // change the result without writing to the candidate.
-                    Filter::Property(key, _) if ["Mass", "AssemblyMass", "Active", "AssemblyRootPart", "AreHingesDetected"]
-                        .iter().any(|name| key.eq_ignore_ascii_case(name)) => false,
-                    Filter::Has(_) | Filter::InRadius(..) => false,
-                    _ => true,
+                if chain.len() > 1 {
+                    plan.ancestry = true;
+                }
+                chain.iter().enumerate().all(|(index, step)| {
+                    let here = candidate && index + 1 == chain.len();
+                    step.filters.iter().all(|filter| match filter {
+                        Filter::InRadius(..) => false,
+                        Filter::Property(key, _) => !assembly(key),
+                        Filter::Not(inner) => walk(inner, here, !negated, plan),
+                        Filter::Has(inner) => {
+                            plan.subtree = true;
+                            plan.negated_subtree |= negated;
+                            here && contained(inner)
+                        }
+                        _ => true,
+                    })
                 })
             })
         }
-        local(&self.0)
+        let mut plan = Plan::default();
+        walk(&self.0, true, false, &mut plan).then_some(plan)
+    }
+
+    /// What `id`'s descendants can read of it: one bit per step that matches
+    /// an ancestor of the candidate (set when `id` passes that step's
+    /// filters). A write that leaves this unchanged cannot flip a match below
+    /// `id`, so its branch need not be rechecked. For a `plan()` query.
+    pub(super) fn signature(&self, ctx: &WorldRef, root: &str, id: &str) -> mlua::Result<u64> {
+        fn walk(
+            eval: &mut Eval, list: &[Vec<Step>], candidate: bool, id: &str, root: &str,
+            bit: &mut u32, out: &mut u64,
+        ) -> Result<(), String> {
+            for chain in list {
+                for (index, step) in chain.iter().enumerate() {
+                    let here = candidate && index + 1 == chain.len();
+                    if !here {
+                        if *bit >= 64 {
+                            return Err("selector has too many steps for a signature".into());
+                        }
+                        let mut all = true;
+                        for filter in &step.filters {
+                            if !eval.match_filter(id, filter, root)? {
+                                all = false;
+                                break;
+                            }
+                        }
+                        if all {
+                            *out |= 1u64 << *bit;
+                        }
+                        *bit += 1;
+                    }
+                    for filter in &step.filters {
+                        if let Filter::Not(inner) = filter {
+                            walk(eval, inner, here, id, root, bit, out)?;
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+        let mut eval = Eval {
+            ctx,
+            live: true,
+            work: 0,
+            matches: Default::default(),
+            nearby: Default::default(),
+        };
+        let (mut bit, mut out) = (0, 0);
+        walk(&mut eval, &self.0, true, id, root, &mut bit, &mut out).map_err(failed)?;
+        Ok(out)
     }
 
     pub(super) fn matches_one(&self, ctx: &WorldRef, root: &str, id: &str) -> mlua::Result<bool> {
