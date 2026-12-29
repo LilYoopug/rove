@@ -1253,10 +1253,13 @@ pub fn read_adaptive_pv(r: &mut Reader<'_>) -> Result<Value, WireError> {
 // decoder helper so an encode -> decode round-trip reproduces the input within
 // one quantization/lattice cell (see the tests at the bottom of this module).
 //
-// NOTE: component rounding uses round-half-away-from-zero and rot_mode is chosen
-// by `choose_rot_mode` (identity -> 0, else medium). Those two policy choices
-// are round-trip-correct but not yet confirmed byte-identical to the real
-// client for a given input; confirming them needs a client-authority capture.
+// The policy choices follow the real 0.751 encoder (MacPlayer arm64):
+// `sub_104A14E90` builds the value (position + rotation in `sub_104A14BEC`,
+// then linear and angular velocity), `sub_104A15EA8` quantizes a vector (zero
+// when max |v| <= 2^-12, bucket = clamp(ilogb + 1, 0, 2^bits - 1), the
+// 12/20/28/36/44/52-bit widths), `sub_104A16034` rounds half away from zero and
+// `sub_10469AF20` writes the header and fields in this order. `choose_rot_mode`
+// mirrors the table choice in `sub_104A14BEC`.
 // ---------------------------------------------------------------------------
 
 /// Set `width` bits of `value` (two's-complement, LSB-first) at `bit_offset`,
@@ -1388,20 +1391,47 @@ impl SphericalRotTable {
     }
 }
 
-/// Pick a rotation mode for a matrix. Identity -> mode 0 (no bytes). Otherwise
-/// the medium-precision (14,26) table. The non-identity choice is round-trip
-/// correct but not yet confirmed to match the real client's per-LOD selection.
+/// Pick a rotation mode for a matrix, as the real 0.751 client does in
+/// `sub_104A14BEC` (MacPlayer arm64): a rotation exactly equal to identity
+/// (`sub_102BE159C`, an exact `f32` compare of all nine entries, no tolerance)
+/// is mode 0 with no bytes. Any other rotation takes the first lattice whose
+/// angular tolerance (`unk_106114520` = 0.00296706, 0.000488692, 8.37758e-5,
+/// one per table) times the encoder's fixed factor 10.0 (`FMOV S0, #10.0` at
+/// every caller of `sub_104A14E90`) is at most 0.01. That is the (14,26) table,
+/// mode `(14 + 26) / 8 - 3 = 2`, for every part: the choice does not depend on
+/// the part, its distance or its LOD.
 pub fn choose_rot_mode(matrix: [f64; 9]) -> u8 {
-    const IDENTITY: [f64; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
-    let near_identity = matrix
+    const IDENTITY: [f32; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+    let identity = matrix
         .iter()
         .zip(IDENTITY.iter())
-        .all(|(a, b)| (a - b).abs() < 1e-6);
-    if near_identity {
-        0
-    } else {
-        2
+        .all(|(&a, &b)| a as f32 == b);
+    if identity {
+        return 0;
     }
+    const FACTOR: f32 = 10.0;
+    let index = ADAPTIVE_ROT_TOLERANCES
+        .iter()
+        .position(|&tolerance| FACTOR * tolerance <= 0.01)
+        .unwrap_or(ADAPTIVE_ROT_TOLERANCES.len() - 1);
+    let (angle_bits, sphere_bits) = ADAPTIVE_ROT_TABLE_BITS[index];
+    ((angle_bits + sphere_bits) >> 3) as u8 - 3
+}
+
+/// Per-table angular tolerances the real encoder reads (`unk_106114520`),
+/// in the order of `ADAPTIVE_ROT_TABLE_BITS` (`sub_104A14FA4`).
+const ADAPTIVE_ROT_TOLERANCES: [f32; 3] = [0.002_967_059_8, 0.000_488_692_25, 8.377_580_5e-5];
+const ADAPTIVE_ROT_TABLE_BITS: [(u32, u32); 3] = [(11, 21), (14, 26), (16, 32)];
+
+/// The real encoder's zero cutoff for every AdaptivePV vector
+/// (`sub_104A15EA8`): a vector whose largest component magnitude is at most
+/// 2^-12 is sent as its header's zero flag with no bytes. The same cutoff holds
+/// for position, linear and angular velocity; angular velocity is sent like
+/// linear velocity (`sub_104A14E90` encodes both).
+pub const ADAPTIVE_PV_ZERO_CUTOFF: f64 = 1.0 / 4096.0;
+
+fn adaptive_vec3_is_zero(values: &[f64; 3]) -> bool {
+    values.iter().fold(0.0f64, |a, &v| a.max(v.abs())) <= ADAPTIVE_PV_ZERO_CUTOFF
 }
 
 /// Encode an `AdaptivePV` value (PropertyType 57), the exact inverse of
@@ -1416,9 +1446,9 @@ pub fn write_adaptive_pv(
     if rot_mode > 3 {
         return Err("adaptive_pv_bad_rot_mode");
     }
-    let pos_zero = position.iter().all(|&v| v == 0.0);
-    let linvel_zero = linear.iter().all(|&v| v == 0.0);
-    let angvel_zero = angular.iter().all(|&v| v == 0.0);
+    let pos_zero = adaptive_vec3_is_zero(&position);
+    let linvel_zero = adaptive_vec3_is_zero(&linear);
+    let angvel_zero = adaptive_vec3_is_zero(&angular);
 
     let mut posbytes = Vec::new();
     let pos_hi2 = if pos_zero {
@@ -1641,6 +1671,76 @@ mod adaptive_pv_encode_tests {
         assert_eq!(b[0] & 0x01, 0x01, "pos zero");
         assert_eq!(b[0] & 0x20, 0x00, "linvel not zero");
         assert_eq!(b[0] & 0x40, 0x40, "angvel zero");
+    }
+
+    #[test]
+    fn zero_cutoff_is_two_to_the_minus_twelve_for_every_vector() {
+        // sub_104A15EA8: a vector is zero when max |v| <= 2^-12, for position,
+        // linear and angular velocity alike (angular velocity is sent).
+        let cut = ADAPTIVE_PV_ZERO_CUTOFF;
+        assert_eq!(cut, 0.000_244_140_625);
+        let under = [cut * 0.99, -cut * 0.5, 0.0];
+        let at = [0.0, -cut, cut * 0.25];
+        let over = [cut * 1.01, 0.0, -cut * 0.01];
+        for (field, bit) in [(0usize, 0x01u8), (1, 0x20), (2, 0x40)] {
+            for (sample, zero) in [(under, true), (at, true), (over, false)] {
+                let mut v = [[0.0; 3]; 3];
+                v[field] = sample;
+                let bytes = write_adaptive_pv(v[0], v[1], v[2], IDENTITY_MATRIX, 0).unwrap();
+                assert_eq!(bytes[0] & bit != 0, zero, "field {field} sample {sample:?}");
+                if zero {
+                    assert_eq!(bytes.len(), 1, "a zero vector writes no bytes");
+                }
+                let decoded = decode(&bytes);
+                let got = match field {
+                    0 => vec3(&decoded["position"]),
+                    f => vec3(&decoded["decoded_velocities"].as_array().unwrap()[f - 1]),
+                };
+                // Bucket 0 quantizes in steps of 2^-11 (12-bit components), so
+                // a value is within half a step, 2^-12, of what was written.
+                for i in 0..3 {
+                    let want = if zero { 0.0 } else { sample[i] };
+                    assert!((got[i] - want).abs() <= cut, "field {field}[{i}] {} vs {want}", got[i]);
+                }
+                if !zero {
+                    assert_ne!(got, [0.0; 3], "field {field}: a vector over the cutoff is not zero");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn angular_velocity_is_sent_like_linear_velocity() {
+        let bytes = write_adaptive_pv([1.0; 3], [0.0; 3], [0.25, -2.0, 0.0], IDENTITY_MATRIX, 0).unwrap();
+        assert_eq!(bytes[0] & 0x40, 0, "angular velocity present");
+        let ga = vec3(&decode(&bytes)["decoded_velocities"].as_array().unwrap()[1]);
+        assert!((ga[0] - 0.25).abs() < 1e-3 && (ga[1] + 2.0).abs() < 1e-3 && ga[2] == 0.0, "{ga:?}");
+    }
+
+    #[test]
+    fn rot_mode_identity_is_exact_and_others_take_table_two() {
+        // sub_102BE159C compares the f32 matrix with identity exactly.
+        assert_eq!(choose_rot_mode(IDENTITY_MATRIX), 0);
+        // Below f32 resolution the stored CFrame is still identity.
+        let mut m = IDENTITY_MATRIX;
+        m[0] = 1.0 + 1e-12;
+        m[1] = 1e-50;
+        assert_eq!(choose_rot_mode(m), 0);
+        // Any representable difference is a rotation (no 1e-6 tolerance).
+        for (i, d) in [(1usize, 1e-7), (5, -1e-9), (0, -1e-6), (8, -2e-6)] {
+            let mut m = IDENTITY_MATRIX;
+            m[i] += d;
+            assert_eq!(choose_rot_mode(m), 2, "entry {i} off by {d}");
+        }
+        let m = rodrigues_f32_matrix([0.0, 0.0, 0.004]);
+        assert_eq!(choose_rot_mode(m), 2);
+        // The table choice: 10 * tolerance <= 0.01 first holds for the
+        // (14,26) table; the coarser (11,21) one sits just over the edge.
+        assert!(10.0 * ADAPTIVE_ROT_TOLERANCES[0] > 0.01);
+        assert!(10.0 * ADAPTIVE_ROT_TOLERANCES[1] <= 0.01);
+        assert_eq!(ADAPTIVE_ROT_TABLE_BITS[1], (14, 26));
+        let t = &adaptive_rot_tables()[1];
+        assert_eq!((t.angle_bits, t.sphere_bits), (14, 26));
     }
 
     #[test]
