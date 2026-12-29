@@ -12,6 +12,8 @@ name: Web desktop single binary
 
 on:
   workflow_dispatch:
+  push:
+    branches: [web-single-binary]
 
 permissions:
   contents: read
