@@ -1547,7 +1547,7 @@ fn summary(log: &EnvLog) -> Json {
         if let EventKind::Call { api: Some(api), .. } = &e.kind {
             match api {
                 ApiDetail::File { op, path, size, sha256, head } if op != "read" => files.push(json!({"op":op,"path":path,"size":size,"sha256":sha256,"head":head,"seq":e.seq})),
-                ApiDetail::Http { url, method, sent, status, url_class, .. } => requests.push(json!({"url":url,"method":method,"sent":sent,"status":status,"class":url_class,"seq":e.seq})),
+                ApiDetail::Http { url, method, sent, fake, status, url_class, .. } => requests.push(json!({"url":url,"method":method,"sent":sent,"fake":fake,"status":status,"url_class":url_class,"seq":e.seq})),
                 _ => {}
             }
         }
@@ -1555,7 +1555,9 @@ fn summary(log: &EnvLog) -> Json {
     json!({
         "state": log.state,
         "events": log.events.len(),
-        "total": log.events.len() + log.tail.len(),
+        // After a cut the kept events are only part of the run: the cut
+        // knows the real total (the ended push and the .lua say the same).
+        "total": log.cut.as_ref().map_or((log.events.len() + log.tail.len()) as u64, |c| c.total),
         "threads": log.threads.len(),
         "flags": log.flags,
         "counts": counts,
