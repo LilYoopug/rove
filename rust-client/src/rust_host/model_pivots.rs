@@ -1669,6 +1669,27 @@ fn write_world_pivot(lua: &Lua, ctx: &WorldRef, id: &str, value: Frame) -> mlua:
     }
     world::pose_events(lua, ctx, changes)
 }
+/// Set a model's WorldPivot as the engine does when its PrimaryPart leaves
+/// it: the WorldPivot signal fires even when the pivot was already there
+/// (real 0.751 client, probe pv2 h6).
+pub(crate) fn engine_world_pivot(lua: &Lua, ctx: &WorldRef, id: &str, value: Frame) -> mlua::Result<()> {
+    if !store_detached_pivot(ctx, id, value)? {
+        let before = world_pivot(ctx, id, None).ok();
+        let record = Record {
+            id: id.into(),
+            parent: None,
+            kind: Kind::Model,
+            frame: value,
+        };
+        let digest = actor_pose_digest(ctx, &[], before);
+        let mut changes = world::apply_model_pose(
+            ctx, writes(&[record]), id, digest, world::ModelMove::SetWorldPivot,
+        )?;
+        changes.retain(|(changed, key)| !(changed == id && key == "WorldPivot"));
+        world::pose_events(lua, ctx, changes)?;
+    }
+    crate::rust_host::signals::fire(lua, ctx, id, "property:WorldPivot", MultiValue::new())
+}
 fn set_offset(lua: &Lua, ctx: &WorldRef, id: &str, value: Value) -> mlua::Result<bool> {
     if !world::is_a(ctx, id, "BasePart") {
         return Ok(false);

@@ -6,7 +6,9 @@
 //!   model, or destroyed, the model's PrimaryPart reads nil at once, before
 //!   any frame, and stays nil when the part is put back; its WorldPivot is
 //!   left where the part's pivot (CFrame * PivotOffset) was at that moment
-//!   (a WorldPivot set before is replaced); Changed fires for both;
+//!   (a WorldPivot set before is replaced); the WorldPivot then the
+//!   PrimaryPart signal fire, between DescendantRemoving and ChildRemoved,
+//!   and no Changed (probes pv1, pv2, pv3 in relcheck/engine-sweep/ppv);
 //! - a part outside the model can be assigned, and reads back. GetPivot,
 //!   PivotTo, MoveTo, ScaleTo and Get/SetPrimaryPartCFrame then work from it
 //!   (PivotTo moves the model's own parts only). Reading the model's
@@ -51,7 +53,13 @@ pub(crate) fn before_removal(ctx: &WorldRef, moved: &str, new_parent: Option<&st
     let mut out = Vec::new();
     let models = {
         let w = ctx.borrow();
-        if !w.nodes.is_live(moved) {
+        // A write the setter refuses (a locked Parent, an unknown parent)
+        // leaves the PrimaryPart alone; a move under itself ends below at the
+        // models it is already in.
+        if !w.nodes.is_live(moved)
+            || w.nodes.parent_locked(moved)
+            || new_parent.is_some_and(|parent| !w.nodes.contains_key(parent))
+        {
             return Leaving(out);
         }
         // The models above `moved` (most reparents have none but Workspace).
@@ -101,9 +109,86 @@ pub(crate) fn before_removal(ctx: &WorldRef, moved: &str, new_parent: Option<&st
     Leaving(out)
 }
 
-/// After the move or destroy: clear each model's PrimaryPart that left it,
-/// leaving its WorldPivot at the part's last pivot (with `pivot_too`).
-pub(crate) fn after_removal(lua: &Lua, ctx: &WorldRef, leaving: Leaving, pivot_too: bool) -> mlua::Result<()> {
+/// A move or destroy whose PrimaryPart clears are still to be made.
+struct Pending {
+    token: u64,
+    moved: String,
+    leaving: Leaving,
+    pivot_too: bool,
+}
+
+thread_local! {
+    /// Innermost last: a handler a move runs may move something else.
+    static PENDING: std::cell::RefCell<Vec<Pending>> = const { std::cell::RefCell::new(Vec::new()) };
+    static NEXT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The clears `note` keeps for one move or destroy; dropped (an error cut the
+/// move short) it forgets them.
+pub(crate) struct Noted(Option<u64>);
+
+impl Drop for Noted {
+    fn drop(&mut self) {
+        if let Some(token) = self.0 {
+            PENDING.with(|pending| pending.borrow_mut().retain(|p| p.token != token));
+        }
+    }
+}
+
+/// Keep `leaving` for the move (or destroy, `pivot_too` false for one the
+/// engine makes for the server) of `moved`: `at_unparent` makes the clears
+/// where a real client makes them, `finish` if the move published nothing.
+pub(crate) fn note(moved: &str, leaving: Leaving, pivot_too: bool) -> Noted {
+    if leaving.0.is_empty() {
+        return Noted(None);
+    }
+    let token = NEXT.with(|next| {
+        next.set(next.get().wrapping_add(1));
+        next.get()
+    });
+    PENDING.with(|pending| pending.borrow_mut().push(Pending { token, moved: moved.to_owned(), leaving, pivot_too }));
+    Noted(Some(token))
+}
+
+/// `moved` has just left its parent, after its DescendantRemoving and before
+/// its ChildRemoved and AncestryChanged: each model it took its PrimaryPart
+/// from clears it here (real 0.751 client, probe pv2: DescendantRemoving,
+/// WorldPivot, PrimaryPart, ChildRemoved, AncestryChanged, Parent; after
+/// Destroying for a Destroy).
+pub(crate) fn at_unparent(lua: &Lua, ctx: &WorldRef, moved: &str) -> mlua::Result<()> {
+    let taken = PENDING.with(|pending| {
+        let mut pending = pending.borrow_mut();
+        if pending.is_empty() {
+            return None;
+        }
+        let at = pending.iter().rposition(|p| p.moved == moved)?;
+        Some(pending.remove(at))
+    });
+    match taken {
+        Some(p) => clear(lua, ctx, p.leaving, p.pivot_too),
+        None => Ok(()),
+    }
+}
+
+/// After the move or destroy: the clears `at_unparent` did not make.
+pub(crate) fn finish(lua: &Lua, ctx: &WorldRef, mut noted: Noted) -> mlua::Result<()> {
+    let Some(token) = noted.0.take() else { return Ok(()) };
+    let taken = PENDING.with(|pending| {
+        let mut pending = pending.borrow_mut();
+        let at = pending.iter().position(|p| p.token == token)?;
+        Some(pending.remove(at))
+    });
+    match taken {
+        Some(p) => clear(lua, ctx, p.leaving, p.pivot_too),
+        None => Ok(()),
+    }
+}
+
+/// Clear each model's PrimaryPart that left it, leaving its WorldPivot at the
+/// part's last pivot (with `pivot_too`). Like the real client's clear, this
+/// fires the WorldPivot signal (even when the pivot was already there) and
+/// then the PrimaryPart signal, and no Changed (probes pv2 h6, pv3 i1 i3).
+fn clear(lua: &Lua, ctx: &WorldRef, leaving: Leaving, pivot_too: bool) -> mlua::Result<()> {
     for (model, part, pivot) in leaving.0 {
         if !ctx.borrow().nodes.is_live(&model) || stored(ctx, &model).as_deref() != Some(part.as_str()) {
             continue;
@@ -111,10 +196,12 @@ pub(crate) fn after_removal(lua: &Lua, ctx: &WorldRef, leaving: Leaving, pivot_t
         if ctx.borrow().nodes.is_live(&part) && within(ctx, &part, &model) {
             continue;
         }
-        world::set_property(lua, ctx, &model, "PrimaryPart", Json::Null)?;
         if pivot_too {
-            write_world_pivot(lua, ctx, &model, pivot)?;
+            super::engine_world_pivot(lua, ctx, &model, pivot)?;
         }
+        world::without_changed(&model, "PrimaryPart", || {
+            world::set_property(lua, ctx, &model, "PrimaryPart", Json::Null)
+        })?;
     }
     Ok(())
 }

@@ -273,8 +273,9 @@ fn primary_part_outside_the_model_is_used_until_world_pivot_is_read() {
 
 #[test]
 fn primary_part_cleared_by_leaving_fires_changed_but_a_world_pivot_read_does_not() {
-    // pp4 f8 and f9: the removal fires PrimaryPart and WorldPivot Changed
-    // (deferred, after the frame); the WorldPivot read drops it silently.
+    // pp4 f8 and f9: the removal fires the PrimaryPart and WorldPivot
+    // signals (deferred, after the frame); the WorldPivot read drops it
+    // silently.
     check(
         r#"
         local m, pa = mk(false)
@@ -294,6 +295,162 @@ fn primary_part_cleared_by_leaving_fires_changed_but_a_world_pivot_read_does_not
         &[
             "f8 Changed fired after frame | ok=true | true wp true",
             "f9 WorldPivot-read clear fires Changed | ok=true | false",
+        ],
+    );
+}
+
+const ORDER: &str = r#"
+    function watch(order, tag, sig)
+        sig:Connect(function(k) order[#order + 1] = k ~= nil and type(k) == "string" and tag .. ":" .. k or tag end)
+    end
+    function std(order, m, pa)
+        watch(order, "DR", m.DescendantRemoving)
+        watch(order, "PP", m:GetPropertyChangedSignal("PrimaryPart"))
+        watch(order, "WP", m:GetPropertyChangedSignal("WorldPivot"))
+        watch(order, "CR", m.ChildRemoved)
+        watch(order, "AC", pa.AncestryChanged)
+        watch(order, "PA", pa:GetPropertyChangedSignal("Parent"))
+        watch(order, "MC", m.Changed)
+    end
+"#;
+
+#[test]
+fn primary_part_clear_fires_world_pivot_then_primary_part_before_child_removed_and_no_changed() {
+    // pv2 h1, h2, h3, h6 and pv3 i1, i3, i4 (real client): the clear comes
+    // after DescendantRemoving (and Destroying) and before ChildRemoved;
+    // WorldPivot's signal fires even when the pivot was already there; no
+    // Changed fires for the clear, nor for a script's WorldPivot write.
+    check(
+        &format!(r#"{ORDER}
+        local m1, a1 = mk(false) o1 = {{}} std(o1, m1, a1)
+        a1.Parent = workspace
+        local m2, a2 = mk(false) o2 = {{}} std(o2, m2, a2) watch(o2, "DS", a2.Destroying)
+        a2:Destroy()
+        local m3, a3 = mk(false)
+        local f = Instance.new("Folder") f.Parent = m3 a3.Parent = f
+        o3 = {{}}
+        watch(o3, "DR", m3.DescendantRemoving)
+        watch(o3, "PP", m3:GetPropertyChangedSignal("PrimaryPart"))
+        watch(o3, "WP", m3:GetPropertyChangedSignal("WorldPivot"))
+        watch(o3, "CR", m3.ChildRemoved)
+        watch(o3, "MC", m3.Changed)
+        f.Parent = workspace
+        local m6, a6 = mk(false)
+        m6.WorldPivot = a6:GetPivot()
+        o6 = {{}}
+        watch(o6, "WP", m6:GetPropertyChangedSignal("WorldPivot"))
+        watch(o6, "PP", m6:GetPropertyChangedSignal("PrimaryPart"))
+        a6.Parent = workspace
+        local m4 = mk(false) o4 = {{}}
+        watch(o4, "MC", m4.Changed)
+        m4.WorldPivot = CFrame.new(1, 2, 3)
+        m4.PrimaryPart = nil
+        "#),
+        Some(r#"
+        rec("h1 reparent order", function() return table.concat(o1, ",") end)
+        rec("h2 destroy order", function() return table.concat(o2, ",") end)
+        rec("h3 folder out order", function() return table.concat(o3, ",") end)
+        rec("h6 WorldPivot already there", function() return table.concat(o6, ",") end)
+        rec("i2 i4 script writes", function() return table.concat(o4, ",") end)
+        "#),
+        &[
+            "h1 reparent order | ok=true | DR,WP,PP,CR,AC,PA",
+            "h2 destroy order | ok=true | DS,DR,WP,PP,CR,AC,PA",
+            // DescendantRemoving fires for the folder and for A; the real
+            // probe's Wait saw the first only.
+            "h3 folder out order | ok=true | DR,DR,WP,PP,CR",
+            "h6 WorldPivot already there | ok=true | WP,PP",
+            "i2 i4 script writes | ok=true | MC:PrimaryPart",
+        ],
+    );
+}
+
+#[test]
+fn primary_part_clears_through_nested_models_clear_all_children_and_moves_between_models() {
+    // pv1 g1, g2, g4, g7, g9, g12, g13 and pv2 h4 (real client rows).
+    check(
+        r#"
+        local function part(name, x, parent)
+            local p = Instance.new("Part") p.Anchored = true p.Name = name p.Position = Vector3.new(x, 500, 0) p.Parent = parent
+            return p
+        end
+        do local o = Instance.new("Model") local n = Instance.new("Model") n.Parent = o
+            local a = part("A", 10, n) part("B", 14, o)
+            o.Parent = workspace o.PrimaryPart = a n.PrimaryPart = a
+            n.Parent = workspace
+            rec("g1 inner model moved out", function() return "O " .. pp(o) .. " N " .. pp(n) .. " Opivot " .. P(o:GetPivot()) end) end
+        do local m, pa = mk(false) m.Parent = nil pa.Parent = workspace
+            rec("g2 model in nil, part out", function() return pp(m) .. " " .. P(m:GetPivot()) end) end
+        do local m, pa = mk(false) pa.PivotOffset = CFrame.new(0, 0, 3) m:ClearAllChildren()
+            rec("g4 ClearAllChildren", function() return pp(m) .. " " .. P(m:GetPivot()) end) end
+        do local o = Instance.new("Model") local n = Instance.new("Model") n.Parent = o
+            local a = part("A", 10, n) part("B", 14, o)
+            o.Parent = workspace o.PrimaryPart = a
+            n:Destroy()
+            rec("g7 inner model destroyed", function() return pp(o) .. " " .. P(o:GetPivot()) .. " wp " .. P(o.WorldPivot) end) end
+        do local m, pa, pb, o = mk(true) o.Parent = m
+            rec("g9 outside moved in", function() return pp(m) end)
+            o.Parent = workspace
+            rec("g9 moved back out", function() return pp(m) .. " wp " .. P(m.WorldPivot) end) end
+        do local m, pa = mk(false) local k = Instance.new("Model") k.Parent = workspace pa.Parent = k
+            rec("g12 to another model", function() return "M " .. pp(m) .. " K " .. pp(k) end) end
+        do local m, pa = mk(false)
+            local f1 = Instance.new("Folder") f1.Parent = m local f2 = Instance.new("Folder") f2.Parent = m
+            pa.Parent = f1 f1.Parent = f2
+            rec("g13 folder within model", function() return pp(m) end) end
+        do local m, pa = mk(false) local f = Instance.new("Folder") f.Parent = m pa.Parent = f
+            pcall(function() f.Parent = pa end)
+            rec("h4 after a circular write", function() return pp(m) end) end
+        "#,
+        None,
+        &[
+            "g1 inner model moved out | ok=true | O nil N A Opivot 10, 500, 0",
+            "g2 model in nil, part out | ok=true | nil 0, 500, 0",
+            "g4 ClearAllChildren | ok=true | nil 0, 500, 3",
+            "g7 inner model destroyed | ok=true | nil 10, 500, 0 wp 10, 500, 0",
+            "g9 outside moved in | ok=true | O",
+            "g9 moved back out | ok=true | nil wp 100, 500, 0",
+            "g12 to another model | ok=true | M nil K nil",
+            "g13 folder within model | ok=true | A",
+            "h4 after a circular write | ok=true | A",
+        ],
+    );
+}
+
+#[test]
+fn world_pivot_moves_fire_its_signal_and_no_changed() {
+    // pv4 j1-j5 (real client): PivotTo, MoveTo and a WorldPivot write fire
+    // the WorldPivot signal and no Model.Changed, with or without a
+    // PrimaryPart.
+    check(
+        r#"
+        seen = {}
+        local function probe(name, primary, act)
+            local m = mk(nil)
+            if primary then m.PrimaryPart = m.A end
+            local row = {mc = "none", wp = false}
+            seen[#seen + 1] = {name, row}
+            m.Changed:Connect(function(k) if row.mc == "none" then row.mc = k end end)
+            m:GetPropertyChangedSignal("WorldPivot"):Connect(function() row.wp = true end)
+            act(m)
+        end
+        probe("j1 PivotTo with PP", true, function(m) m:PivotTo(CFrame.new(0, 600, 0)) end)
+        probe("j2 PivotTo no PP", false, function(m) m:PivotTo(CFrame.new(0, 600, 0)) end)
+        probe("j3 WorldPivot write with PP", true, function(m) m.WorldPivot = CFrame.new(1, 2, 3) end)
+        probe("j4 WorldPivot write no PP", false, function(m) m.WorldPivot = CFrame.new(1, 2, 3) end)
+        probe("j5 MoveTo no PP", false, function(m) m:MoveTo(Vector3.new(0, 700, 0)) end)
+        "#,
+        Some(r#"
+        for _, s in ipairs(seen) do
+            rec(s[1], function() return "Changed " .. s[2].mc .. " wpsignal " .. tostring(s[2].wp) end)
+        end
+        "#),
+        &[
+            "j1 PivotTo with PP | ok=true | Changed none wpsignal true",
+            "j2 PivotTo no PP | ok=true | Changed none wpsignal true",
+            "j3 WorldPivot write with PP | ok=true | Changed none wpsignal true",
+            "j4 WorldPivot write no PP | ok=true | Changed none wpsignal true",
+            "j5 MoveTo no PP | ok=true | Changed none wpsignal true",
         ],
     );
 }

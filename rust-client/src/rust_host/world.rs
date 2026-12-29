@@ -8330,7 +8330,32 @@ pub(crate) fn emit_property_changed_value(
     if super::signals::none_keyed(lua, ctx, std::iter::once(id)) {
         return Ok(());
     }
+    // A model's WorldPivot fires its own signal and no Changed, written by a
+    // script or moved by the engine (real 0.751 client, probe pv3 i1, i4);
+    // neither does the engine's clear of a PrimaryPart (`without_changed`).
+    if (key == "WorldPivot" && is_a(ctx, id, "Model")) || quiet_change(id, key) {
+        return with_property_signal(key, |signal| super::signals::fire(lua, ctx, id, signal, MultiValue::new()));
+    }
     with_property_signal(key, |signal| emit_named_change(lua, ctx, id, key, signal))
+}
+
+thread_local! {
+    /// The (instance, property) whose write `without_changed` is making.
+    static QUIET_CHANGE: std::cell::RefCell<Option<(String, &'static str)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn quiet_change(id: &str, key: &str) -> bool {
+    QUIET_CHANGE.with(|quiet| quiet.borrow().as_ref().is_some_and(|(q_id, q_key)| q_id == id && *q_key == key))
+}
+
+/// `f`, a write of `id`'s `key` the engine makes, whose change fires the
+/// property's own signal but no Changed.
+pub(crate) fn without_changed<R>(id: &str, key: &'static str, f: impl FnOnce() -> R) -> R {
+    let before = QUIET_CHANGE.with(|quiet| quiet.replace(Some((id.to_owned(), key))));
+    let result = f();
+    QUIET_CHANGE.with(|quiet| *quiet.borrow_mut() = before);
+    result
 }
 
 /// `f` with the name of `key`'s property signal ("property:Transparency"),
@@ -8563,16 +8588,19 @@ pub fn set_property(
         super::gui::layout_memory::before_write(ctx, id, key, &value);
         None
     };
-    // A model's PrimaryPart that this takes out of the model reads nil after.
-    let primary_leaving = (key == "Parent")
-        .then(|| super::movement::primary_part_before_removal(ctx, id, ref_id(&value).as_deref()));
+    // A model's PrimaryPart that this takes out of the model reads nil after
+    // (cleared as the move unparents it: `primary_part_at_unparent`).
+    let primary_leaving = (key == "Parent").then(|| {
+        let leaving = super::movement::primary_part_before_removal(ctx, id, ref_id(&value).as_deref());
+        super::movement::primary_part_note(id, leaving, true)
+    });
     let text_twin = text_wrap_twin(ctx, id, key, &value);
     set_property_value(lua, ctx, id, key, value)?;
     if let Some(leaving) = gui_leaving {
         super::gui::layout_memory::after_parent_change(ctx, id, leaving);
     }
-    if let Some(leaving) = primary_leaving {
-        super::movement::primary_part_after_removal(lua, ctx, leaving, true)?;
+    if let Some(noted) = primary_leaving {
+        super::movement::primary_part_finish(lua, ctx, noted)?;
     }
     if let Some((twin, on)) = text_twin {
         if get_property(ctx, id, twin).ok() != Some(Json::Bool(on)) {
@@ -11657,7 +11685,12 @@ fn destroy_tree(lua: &Lua, ctx: &WorldRef, root_id: &str, journal: bool, inline:
         }
     }
     let neck = journal.then(|| super::humanoid_health::neck_before(lua, ctx, root_id, true)).flatten();
-    let primary_leaving = super::movement::primary_part_before_removal(ctx, root_id, None);
+    // A received removal leaves the WorldPivot to the server's.
+    let primary_leaving = super::movement::primary_part_note(
+        root_id,
+        super::movement::primary_part_before_removal(ctx, root_id, None),
+        journal,
+    );
     super::gui::note_page_destroying(lua, ctx, root_id);
     let material_before = super::material_history::capture(&ctx.borrow(), None);
     let mut removes_model = false;
@@ -11844,8 +11877,7 @@ fn destroy_tree(lua: &Lua, ctx: &WorldRef, root_id: &str, journal: bool, inline:
         motion.apply(lua, ctx)?;
     }
     super::humanoid_health::check_neck(lua, ctx, neck)?;
-    // A received removal leaves the WorldPivot to the server's.
-    super::movement::primary_part_after_removal(lua, ctx, primary_leaving, journal)?;
+    super::movement::primary_part_finish(lua, ctx, primary_leaving)?;
     live_collections::refresh(lua, ctx)?;
     super::audio_wiring::publish(lua, ctx, wiring)?;
     Ok(())
