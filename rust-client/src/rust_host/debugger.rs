@@ -69,6 +69,8 @@ const STRING_READABLE: usize = 1024 * 1024;
 const LOGS_PER_SECOND: u32 = 50;
 const THREAD_EVENTS_PER_SECOND: u32 = 20;
 const CAUGHT_LIFETIME: Duration = Duration::from_secs(60);
+const CAUGHT_PER_SECOND: u32 = 20;
+const MAX_CAUGHT_HELD: usize = 256;
 const WATCH_BUDGET: Duration = Duration::from_millis(50);
 const CONDITION_BUDGET: Duration = Duration::from_millis(10);
 const DEFAULT_IDLE: Duration = Duration::from_secs(600);
@@ -344,6 +346,10 @@ struct Run {
     pending_unpark: Vec<usize>,
     /// The proto of the run's root function (the script's body).
     root_proto: usize,
+    /// Whether the run's threads single-step (`set_singlestep`).
+    stepping: bool,
+    /// Caught-error snapshots this second (start, count).
+    caught_window: (Instant, u32),
 }
 
 fn now_ms() -> u64 {
@@ -394,11 +400,11 @@ fn with_state_raw<R>(l: *mut ffi::lua_State, f: impl FnOnce(&mut Debugger) -> R)
 
 impl Debugger {
     fn settle_freed(&mut self) {
-        let freed = FREED.with(|f| f.try_borrow_mut().map(|mut f| std::mem::take(&mut *f)).unwrap_or_default());
-        if let Some(run) = self.run.as_mut() {
-            for thread in freed {
-                run.forget_thread(thread);
-            }
+        match self.run.as_mut() {
+            Some(run) => run.settle_freed(),
+            None => FREED.with(|f| {
+                let _ = f.try_borrow_mut().map(|mut f| f.clear());
+            }),
         }
     }
 
@@ -412,6 +418,17 @@ impl Debugger {
 }
 
 impl Run {
+    /// Forgets the threads the VM freed while the state was borrowed. Any
+    /// allocation (a snapshot's tables, a resume) can run a GC step that
+    /// frees one of `threads`: call this before touching their pointers
+    /// after Lua may have run.
+    fn settle_freed(&mut self) {
+        let freed = FREED.with(|f| f.try_borrow_mut().map(|mut f| std::mem::take(&mut *f)).unwrap_or_default());
+        for thread in freed {
+            self.forget_thread(thread);
+        }
+    }
+
     fn forget_thread(&mut self, thread: usize) {
         if self.threads.remove(&thread).is_some() {
             self.paused.retain(|p| p.thread != thread);
@@ -456,7 +473,9 @@ impl Run {
         Some(tid)
     }
 
-    fn set_singlestep(&self, on: bool) {
+    fn set_singlestep(&mut self, on: bool) {
+        self.settle_freed();
+        self.stepping = on;
         for thread in self.threads.keys() {
             unsafe { ffi::lua_singlestep(*thread as *mut ffi::lua_State, on as c_int) };
         }
@@ -746,6 +765,8 @@ pub fn attach(lua: &Lua, prepared: Prepared, root: Option<Thread>, job: u64) {
             pending_release: Vec::new(),
             pending_unpark: Vec::new(),
             root_proto: 0,
+            stepping: false,
+            caught_window: (Instant::now(), 0),
         };
         if let Ok(function) = store_get::<Function>(lua, run.root_fn) {
             run.root_proto = unsafe { rove_dbg_closure_proto(function.to_pointer()) } as usize;
@@ -1193,6 +1214,16 @@ unsafe extern "C-unwind" fn dbg_caught(l: *mut ffi::lua_State) {
             return;
         }
         run.last_caught = Some((key, line, now));
+        // Each snapshot holds a whole stack for a minute: past 20 a second
+        // or 256 held, more caught errors give none (a script catching
+        // errors at many lines, or in many threads, would hold gigabytes).
+        if now.duration_since(run.caught_window.0) >= Duration::from_secs(1) {
+            run.caught_window = (now, 0);
+        }
+        if run.caught_window.1 >= CAUGHT_PER_SECOND || run.holders.values().filter(|h| h.expires.is_some()).count() >= MAX_CAUGHT_HELD {
+            return;
+        }
+        run.caught_window.1 += 1;
         let text = unsafe {
             if ffi::lua_type(l, -1) == ffi::LUA_TSTRING {
                 let mut len = 0usize;
@@ -1658,11 +1689,18 @@ fn value_text(lua: &Lua, w: Option<&world::World>, value: &Value) -> String {
         Value::Function(f) => function_text(f),
         Value::Thread(t) => format!("thread: {}", thread_status_text(t)),
         Value::Buffer(b) => format!("buffer ({} bytes)", b.len()),
-        Value::UserData(_) => {
+        Value::UserData(ud) => {
             if let Some(id) = world::instance_id(value) {
                 return w.map_or_else(|| "Instance".into(), |w| instance_text(w, &id));
             }
             let kind = type_name(lua, value);
+            // Only a host type's own __tostring runs. A script's userdata
+            // (newproxy) can carry any native function there (a
+            // coroutine.wrap of its own code, print): looking at it must
+            // run nothing.
+            if ud.type_id().is_none() || !ud.rove_typeof_is_own() {
+                return kind;
+            }
             if let Value::Function(tostring) = meta_field(lua, value, c"__tostring") {
                 if is_c_function(lua, &tostring) {
                     if let Ok(text) = tostring.call::<mlua::String>(value.clone()) {
@@ -2689,6 +2727,10 @@ fn eval_command(lua: &Lua, world: &WorldRef, run: &mut Run, args: &Json) -> Resu
 fn end_run(lua: &Lua, reason: &str, stop: bool) {
     let taken = with_state(lua, |d| d.run.take()).ok().flatten();
     let Some(mut run) = taken else { return };
+    // The run's threads, held, before any Lua runs: once the run is out of
+    // the state a GC step's frees are not seen, and closing one thread runs
+    // Lua (a raw pointer kept past that could be a freed thread).
+    let cancel: Vec<Thread> = if stop { run.threads.keys().filter_map(|ptr| thread_from_ptr(lua, *ptr)).collect() } else { Vec::new() };
     if let Ok(function) = store_get::<Function>(lua, run.root_fn) {
         for line in &run.patched {
             patch_line(lua, &function, *line, false);
@@ -2725,11 +2767,8 @@ fn end_run(lua: &Lua, reason: &str, stop: bool) {
     }
     if stop {
         // Cancel the run's threads (event handlers it connected stay).
-        let threads: Vec<usize> = run.threads.keys().copied().collect();
-        for ptr in threads {
-            if let Some(thread) = thread_from_ptr(lua, ptr) {
-                let _ = super::scheduler::debug_cancel(lua, &thread);
-            }
+        for thread in &cancel {
+            let _ = super::scheduler::debug_cancel(lua, thread);
         }
     }
     store_drop(lua);
@@ -2805,6 +2844,11 @@ pub fn tick(lua: &Lua) -> Vec<Json> {
             }
             run.thread_event(&mut events, tid, "exited", &name);
             run.forget_thread(ptr);
+        }
+        // A step whose thread ended (a handler stepped past its end) is over:
+        // the run's threads stop single-stepping.
+        if run.stepping && run.step.is_none() && !run.pause_requested {
+            run.set_singlestep(false);
         }
         // Threads with a post-mortem stop leave once it has.
         let now = Instant::now();

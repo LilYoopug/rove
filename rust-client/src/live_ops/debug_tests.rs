@@ -1040,3 +1040,68 @@ game:GetService("RunService").Heartbeat:Connect(function() beats += 1 out[1] = t
     assert_eq!(rig.global("t4b"), json!(1.0));
     rig.ok("detach", json!({}));
 }
+
+#[test]
+fn review_r1_a_native_tostring_a_script_planted_never_runs() {
+    let mut rig = Rig::new();
+    let source = r#"local p = newproxy(true)
+getmetatable(p).__tostring = coroutine.wrap(function() getgenv().r1ran = true end)
+local holder = {p}
+getgenv().r1 = true
+"#;
+    rig.start(source, json!({"breakpoints":[bp(1, 4)]}));
+    let stop = rig.stopped(5);
+    let locals = rig.locals(&stop);
+    let frame = json!({"stop":stop["stop"],"thread":stop["thread"],"level":0});
+    let scopes = rig.ok("scopes", json!({"frame":frame}));
+    let r = scopes["scopes"][0]["ref"].clone();
+    let kids = rig.ok("children", json!({"ref":r}))["children"].as_array().unwrap().clone();
+    let holder = kids.iter().find(|v| v["name"] == "holder").unwrap().clone();
+    let _ = rig.ok("children", json!({"ref":holder["ref"]}));
+    rig.resume(&stop, "continue");
+    for _ in 0..3 {
+        rig.frame();
+    }
+    assert_eq!(rig.global("r1"), json!(true));
+    assert_eq!(rig.global("r1ran"), json!(null), "{locals:?}");
+    rig.ok("detach", json!({}));
+}
+
+#[test]
+fn review_r2_a_spawned_function_counts_one_hit_per_pass() {
+    let source = "task.spawn(function()\n  getgenv().r2 = (getgenv().r2 or 0) + 1\nend)\ngetgenv().r2done = true\n";
+    let mut rig = Rig::new();
+    rig.start(source, json!({"breakpoints":[{"bp":1,"line":2,"enabled":true,"hit":"1"}]}));
+    let stop = rig.until(10, |e| e["type"] == "stopped");
+    let all = rig.events.clone();
+    assert!(stop.is_some(), "no stop for hit 1; events {all:?}");
+    let stop = stop.unwrap();
+    rig.resume(&stop, "continue");
+    for _ in 0..5 {
+        rig.frame();
+    }
+    assert_eq!(rig.global("r2"), json!(1.0));
+    rig.ok("detach", json!({}));
+    let mut rig = Rig::new();
+    rig.start(source, json!({"breakpoints":[{"bp":1,"line":2,"enabled":true,"log":"pass"}]}));
+    for _ in 0..5 {
+        rig.frame();
+    }
+    let logs = rig.events.iter().filter(|e| e["type"] == "log").count();
+    assert_eq!(logs, 1, "{:?}", rig.events);
+    rig.ok("detach", json!({}));
+}
+
+#[test]
+fn review_r3_caught_error_snapshots_are_bounded() {
+    let mut rig = Rig::new();
+    let source = "for i = 1, 200 do\n  task.spawn(function() pcall(error, 'x') end)\nend\ngetgenv().r3 = true\n";
+    rig.start(source, json!({"pause_on":{"uncaught":true,"caught":true}}));
+    for _ in 0..3 {
+        rig.frame();
+    }
+    assert_eq!(rig.global("r3"), json!(true));
+    let caught = rig.events.iter().filter(|e| e["type"] == "caught").count();
+    assert!((1..=20).contains(&caught), "{caught} caught snapshots");
+    rig.ok("detach", json!({}));
+}
