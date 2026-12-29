@@ -396,6 +396,28 @@ mod imp {
         }
     }
 
+    /// `RobloxReplicatedStorage.SetUserActive:FireServer(active)`, as the real
+    /// client fires it on every mic toggle. The remote is the server's (it exists
+    /// in voice places on the new audio API); without it nothing is fired.
+    fn set_user_active(lua: &Lua, ctx: &WorldRef, active: bool) -> Result<bool, String> {
+        let storage = {
+            let world = ctx.borrow();
+            world.services.get("RobloxReplicatedStorage").cloned().or_else(|| {
+                world.nodes.class_ids("RobloxReplicatedStorage").into_iter().find(|id| world.nodes.is_live(id))
+            })
+        };
+        let Some(storage) = storage else { return Ok(false) };
+        let remote = super::super::world::children(ctx, &storage).into_iter().find(|c| {
+            super::super::world::is_a(ctx, c, "RemoteEvent") && ctx.borrow().nodes.get(c).is_some_and(|n| n.name == "SetUserActive")
+        });
+        let Some(remote) = remote else { return Ok(false) };
+        let handle = super::super::world::instance(lua, ctx, &remote).map_err(|e| e.to_string())?;
+        lua.load("local r, a = ... r:FireServer(a)")
+            .call::<()>((handle, active))
+            .map(|_| true)
+            .map_err(|e| e.to_string())
+    }
+
     /// What the log keeps of an event's arguments: SDPs with ICE secrets reduced to
     /// their lengths, TURN passwords dropped.
     fn redact_args(event: &str, args: &[Json]) -> Json {
@@ -576,14 +598,23 @@ mod imp {
                     send(lua, ctx, st, sig::mute_state_changed(m))
                 }
                 Step::DeviceMuted(muted) => {
-                    // The local player's own voice device (RbxDefaultVoiceDevice), set the
-                    // way the engine's ToggleMic leaves it.
+                    // The local player's own voice device, the way the real client's mic
+                    // toggle (CoreVoiceManager SetAndSyncActive) leaves it: `Active`
+                    // follows the microphone, set locally and synced through the
+                    // server's `RobloxReplicatedStorage.SetUserActive` RemoteEvent
+                    // (ServerCoreScripts/VoiceDefault.lua sets Active on the player's
+                    // devices). Other clients pause a stream whose device isn't Active
+                    // (SubscribeStateChange), so without it nobody hears us (live MIC UP
+                    // 29 Dec: real players' devices flip Active and keep Muted false).
+                    // `Muted` is the game's to set and is left alone.
+                    let active = !muted;
                     let src = format!(
                         "local p=game:GetService('Players').LocalPlayer local n=0 if p then for _,d in ipairs(p:GetChildren()) do \
-                         if d:IsA('AudioDeviceInput') and d.Muted ~= {muted} then d.Muted={muted} n=n+1 end end end return n"
+                         if d:IsA('AudioDeviceInput') and d.Active ~= {active} then d.Active={active} n=n+1 end end end return n"
                     );
                     let r = lua.load(&src).eval::<i64>().map_err(|e| e.to_string());
-                    note(st, "device_muted", json!({"muted": muted, "result": format!("{r:?}")}));
+                    let synced = set_user_active(lua, ctx, active);
+                    note(st, "device_active", json!({"active": active, "result": format!("{r:?}"), "synced": synced}));
                 }
                 Step::Capture(on) => {
                     if let Some(e) = st.engine.as_ref() {
@@ -1471,6 +1502,32 @@ mod imp {
             let end = events(&mut st, "tx_end");
             assert_eq!((end[0]["reason"].clone(), end[0]["played_ms"].clone()), (json!("done"), json!(200)));
             assert!(!events(&mut st, "tx").is_empty());
+        }
+
+        #[test]
+        fn the_mic_toggle_sets_active_and_syncs_it_through_set_user_active() {
+            let _g = on();
+            let snapshot = json!({"version":1,"sequence":0,"persistent":true,"local_player":"me",
+                "services":{"Players":"players","RobloxReplicatedStorage":"rrs"},
+                "nodes":[{"id":"game","class_name":"DataModel","name":"game"},
+                    {"id":"players","class_name":"Players","name":"Players","parent":"game","server_owned":true,"properties":{}},
+                    {"id":"me","class_name":"Player","name":"Me","parent":"players","server_owned":true,"properties":{"UserId":19}},
+                    {"id":"adi","class_name":"AudioDeviceInput","name":"AudioDeviceInput","parent":"me","server_owned":true,"properties":{"Active":false,"Muted":false}},
+                    {"id":"rrs","class_name":"RobloxReplicatedStorage","name":"RobloxReplicatedStorage","parent":"game","server_owned":true,"properties":{}},
+                    {"id":"sua","class_name":"RemoteEvent","name":"SetUserActive","parent":"rrs","server_owned":true,"properties":{}}]});
+            let ctx = std::rc::Rc::new(std::cell::RefCell::new(super::super::super::world::World::from_snapshot(&snapshot, None).unwrap()));
+            let lua = Lua::new();
+            super::super::super::install_bindings(&lua, &ctx).unwrap();
+            let mut st = connected();
+            run_steps(&lua, &ctx, &mut st, &[Step::DeviceMuted(false)]);
+            run_steps(&lua, &ctx, &mut st, &[Step::DeviceMuted(true)]);
+            let fired = ctx.borrow().effects["remote_server_events"].clone();
+            assert_eq!(fired, json!([{"node":"sua","arguments":[true]},{"node":"sua","arguments":[false]}]), "{fired}");
+            // Muted is the game's: never touched.
+            assert_eq!(super::super::super::world::stored_property(&ctx, "adi", "Muted"), Some(json!(false)));
+            // No remote (not a voice place on the new audio API): nothing fired, no error.
+            let (lua2, ctx2) = setup();
+            assert_eq!(set_user_active(&lua2, &ctx2, true), Ok(false));
         }
 
         #[test]
