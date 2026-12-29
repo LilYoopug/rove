@@ -11,9 +11,9 @@ use super::*;
 use futures::future::BoxFuture;
 use std::sync::atomic::AtomicBool;
 
-const EXPLORE_LUA: &str = include_str!("../../src/wizard-ai/explore.lua");
-const CHAT_LUA: &str = include_str!("../../src/wizard-ai/chat.lua");
-const TEST_LUA: &str = include_str!("../../src/wizard-ai/test-run.lua");
+const EXPLORE_LUA: &str = include_str!("../lua/explore.lua");
+const CHAT_LUA: &str = include_str!("../lua/chat.lua");
+const TEST_LUA: &str = include_str!("../lua/test-run.lua");
 
 const MAX_RESULT: usize = 12_000;
 

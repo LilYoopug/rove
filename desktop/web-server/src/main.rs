@@ -40,11 +40,12 @@ mod loadtest;
 #[path = "../../src-tauri/src/loadtest_owner.rs"]
 mod loadtest_owner;
 mod loadtest_web;
+mod embedded;
 
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
-        ConnectInfo, Path as UrlPath, Query, State as AxState,
+        ConnectInfo, OriginalUri, Path as UrlPath, Query, State as AxState,
     },
     http::{HeaderMap, HeaderValue, Method, StatusCode},
     response::{IntoResponse, Response},
@@ -59,7 +60,7 @@ use serde_json::{json, Map, Value};
 use std::{
     collections::{HashMap, HashSet},
     net::{IpAddr, SocketAddr},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
@@ -110,12 +111,36 @@ fn env_num(name: &str, default: usize) -> usize {
     std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
 }
 
+/// The session worker to spawn: ROVE_WORKER_BIN when set, then one beside
+/// this binary, then the worker embedded at build time (extracted to the
+/// cache dir on first run), then the server's usual install path.
+fn worker_path() -> PathBuf {
+    if let Some(worker) = std::env::var_os("ROVE_WORKER_BIN") {
+        return PathBuf::from(worker);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let name = if cfg!(windows) {
+                "rove-session-worker.exe"
+            } else {
+                "rove-session-worker"
+            };
+            let beside = dir.join(name);
+            if beside.is_file() {
+                return beside;
+            }
+        }
+    }
+    if let Some(worker) = embedded::worker_path() {
+        return worker;
+    }
+    PathBuf::from("/home/rove/rove/bin/rove-session-worker")
+}
+
 impl Config {
     fn from_env() -> Self {
         Self {
-            worker: std::env::var_os("ROVE_WORKER_BIN")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| "/home/rove/rove/bin/rove-session-worker".into()),
+            worker: worker_path(),
             // RAM-backed (systemd RuntimeDirectory under /run): cookie handoff
             // files never reach the disk.
             data_root: std::env::var_os("ROVE_WEB_DATA").map(PathBuf::from).unwrap_or_else(|| "/run/rove-web".into()),
@@ -1223,6 +1248,108 @@ async fn forward_to_peer(
     }
     // No older version has it: the session ended.
     fail(StatusCode::UNAUTHORIZED, "session-expired")
+}
+
+/// GET fallback for the web build of the desktop app: exact asset matches
+/// from the embedded UI (or ROVE_WEB_UI_DIR on disk), with unknown
+/// extension-less paths falling back to index.html for the SPA router.
+/// /api/* misses stay 404s.
+async fn ui_asset(OriginalUri(uri): OriginalUri) -> Response {
+    let path = uri.path();
+    if path.starts_with("/api/") || path == "/api" {
+        return fail(StatusCode::NOT_FOUND, "Not found");
+    }
+    // Reject anything that isn't a clean absolute path.
+    if !path.starts_with('/') || path.split('/').any(|p| p == "..") {
+        return fail(StatusCode::BAD_REQUEST, "Bad path");
+    }
+    let normalized = if path.len() > 1 { path.trim_end_matches('/') } else { path };
+    let normalized = if normalized.is_empty() { "/" } else { normalized };
+
+    // Disk override for development: ROVE_WEB_UI_DIR points at a vite build.
+    if let Ok(dir) = std::env::var("ROVE_WEB_UI_DIR") {
+        let rel = normalized.trim_start_matches('/');
+        let file = PathBuf::from(&dir).join(rel);
+        if file.is_file() {
+            match tokio::fs::read(&file).await {
+                Ok(bytes) => {
+                    let mime = mime_for_path(&file);
+                    return asset_response(bytes, mime, normalized);
+                }
+                Err(_) => {}
+            }
+        }
+        // SPA routes on the override get its own index.html first.
+        let last = normalized.rsplit('/').next().unwrap_or("");
+        if !last.contains('.') {
+            let index = PathBuf::from(&dir).join("index.html");
+            if index.is_file() {
+                if let Ok(bytes) = tokio::fs::read(&index).await {
+                    return asset_response(bytes, "text/html; charset=utf-8", normalized);
+                }
+            }
+        }
+    }
+
+    let found = embedded::asset(normalized).or_else(|| {
+        // SPA fallback: routes without a file extension get index.html.
+        let last = normalized.rsplit('/').next().unwrap_or("");
+        if !last.contains('.') {
+            embedded::index_html()
+        } else {
+            None
+        }
+    });
+    match found {
+        Some(asset) => asset_response(asset.bytes.to_vec(), asset.mime, normalized),
+        None => fail(StatusCode::NOT_FOUND, "Not found"),
+    }
+}
+
+fn mime_for_path(path: &Path) -> &'static str {
+    match path.extension().and_then(|e| e.to_str()).unwrap_or("") {
+        "html" | "htm" => "text/html; charset=utf-8",
+        "js" | "mjs" => "text/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "json" | "map" => "application/json; charset=utf-8",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "avif" => "image/avif",
+        "ico" => "image/x-icon",
+        "woff" => "font/woff",
+        "woff2" => "font/woff2",
+        "ttf" => "font/ttf",
+        "otf" => "font/otf",
+        "txt" => "text/plain; charset=utf-8",
+        "wasm" => "application/wasm",
+        "mp3" => "audio/mpeg",
+        "ogg" => "audio/ogg",
+        "wav" => "audio/wav",
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        "webmanifest" => "application/manifest+json",
+        _ => "application/octet-stream",
+    }
+}
+
+fn asset_response(bytes: Vec<u8>, mime: &'static str, path: &str) -> Response {
+    let cache = if path.starts_with("/assets/") {
+        "public, max-age=31536000, immutable"
+    } else {
+        "no-cache"
+    };
+    (
+        StatusCode::OK,
+        [
+            (axum::http::header::CONTENT_TYPE, HeaderValue::from_static(mime)),
+            (axum::http::header::CACHE_CONTROL, HeaderValue::from_static(cache)),
+        ],
+        bytes,
+    )
+        .into_response()
 }
 
 async fn rpc(
@@ -2551,6 +2678,7 @@ async fn main() {
         .allow_headers([axum::http::header::CONTENT_TYPE, "x-rove-session".parse().unwrap(), "x-rove-reports".parse().unwrap()])
         .max_age(Duration::from_secs(600));
     let router = Router::new()
+        .fallback(get(ui_asset))
         .route("/health", get(|| async { "ok" }))
         .route("/api/status", get(status))
         .route("/api/session", post(new_session))

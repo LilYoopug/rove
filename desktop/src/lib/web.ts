@@ -197,8 +197,12 @@ let socket: WebSocket | null = null;
 let backoff = 800;
 
 function connect() {
-  if (socket || !api()) return;
-  const ws = new WebSocket(api().replace(/^http/, "ws") + "/api/events");
+  if (socket) return;
+  // Same-origin builds (rove-web serving the UI itself) have an empty API
+  // base: the page's own origin is the server then.
+  const base = api() || (typeof location === "undefined" ? "" : location.origin);
+  if (!base) return;
+  const ws = new WebSocket(base.replace(/^http/, "ws") + "/api/events");
   socket = ws;
   ws.onopen = async () => {
     try {
