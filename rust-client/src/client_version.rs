@@ -88,9 +88,38 @@ pub fn current_version() -> String {
 /// The whole build Rove presents now (version, git hash, login keys), after
 /// reading Roblox's live version if it has gone stale.
 pub fn current_build() -> &'static RobloxBuild {
+    if let Some(build) = pinned() {
+        return build;
+    }
     // Refreshing here keeps `user_agent()` synchronous at the call site.
     let live = version_in(cache(), &READING, fetch);
     presented_for(&live)
+}
+
+/// The build this process logged in as, once it has (`login_build`).
+static PINNED: Mutex<Option<&'static RobloxBuild>> = Mutex::new(None);
+
+fn pinned() -> Option<&'static RobloxBuild> {
+    *PINNED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The build a game login is sent as, the same for every login of this
+/// process: the first one takes the build presented now (`known_build`, the
+/// one the join's User-Agent just named) and pins it, so from then on the
+/// User-Agent, `version()`, RunService:GetRobloxVersion, ClientGitHash, the
+/// session report and any later login (a teleport, a rejoin) all present that
+/// build even when Roblox's live version moves under the session (a refresh
+/// after the TTL, the 60 s retry after a failed first read, or Roblox rolling
+/// the Mac client forward and back as on 29 Dec). A real client is one binary
+/// for its whole run; a session worker is one process per session.
+pub fn login_build() -> &'static RobloxBuild {
+    let mut pinned = PINNED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(build) = *pinned {
+        return build;
+    }
+    let build = known_build_unpinned();
+    *pinned = Some(build);
+    build
 }
 
 /// The build presented while the cache holds `live` (Roblox's version, or the
@@ -155,6 +184,10 @@ pub fn known_version() -> String {
 /// touching the network. The login packets take every build value from one
 /// call of this, the same build the User-Agent named.
 pub fn known_build() -> &'static RobloxBuild {
+    pinned().unwrap_or_else(known_build_unpinned)
+}
+
+fn known_build_unpinned() -> &'static RobloxBuild {
     let live = cache()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -182,11 +215,13 @@ pub fn invalidate() {
     *cache().lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
-/// Seed the cache directly (tests, or a version learned elsewhere).
+/// Seed the cache directly (tests, or a version learned elsewhere). Also
+/// drops a login's pin (`login_build`): only tests seed after logging in.
 pub fn seed(version: &str) {
     if !valid_version(version) {
         return;
     }
+    *PINNED.lock().unwrap_or_else(|e| e.into_inner()) = None;
     // After a read already under way, which would otherwise land on top.
     let _reading = READING.lock().unwrap_or_else(|e| e.into_inner());
     *cache().lock().unwrap_or_else(|e| e.into_inner()) = Some(Cached {
@@ -323,8 +358,39 @@ mod tests {
         }
         // Nothing read: the newest baked build.
         *cache().lock().unwrap() = None;
+        *PINNED.lock().unwrap() = None;
         assert_eq!(known_build(), roblox_builds::NEWEST);
         assert_eq!(fetched_version(), None);
+    }
+
+    /// Once a login has been sent, the process keeps presenting that build
+    /// whatever Roblox's live version does afterwards (a refresh, a roll
+    /// forward or back): the User-Agent, version() and a later login (a
+    /// teleport) all stay on the build the first login used.
+    #[test]
+    fn a_login_pins_its_build_for_the_rest_of_the_process() {
+        let _turn = seeding_turn();
+        seed("0.751.0.7511608");
+        let first = login_build();
+        assert_eq!(first.version, "0.751.0.7511608");
+        for moved in ["0.753.0.7530000", "0.754.0.7540001", "0.751.0.7511605"] {
+            // Roblox's version moves under the session (what a refresh writes).
+            *cache().lock().unwrap() = Some(Cached { version: moved.to_owned(), fetched: Instant::now(), ok: true });
+            assert_eq!(fetched_version().as_deref(), Some(moved));
+            assert_eq!(known_build(), first, "{moved}");
+            assert_eq!(current_build(), first, "{moved}");
+            assert_eq!(login_build(), first, "{moved}");
+            assert_eq!(known_version(), "0.751.0.7511608");
+            assert_eq!(current_version(), "0.751.0.7511608");
+            assert_eq!(user_agent(), app_user_agent("0.751.0.7511608"));
+            assert_eq!(known_app_user_agent(), app_user_agent("0.751.0.7511608"));
+        }
+        // An unbaked live version before any login: the newest, pinned whole.
+        seed("0.754.0.7540001");
+        assert_eq!(login_build(), roblox_builds::NEWEST);
+        seed("0.751.0.7511608");
+        assert_eq!(known_build().version, "0.751.0.7511608");
+        *PINNED.lock().unwrap() = None;
     }
 
     #[test]

@@ -930,8 +930,9 @@ impl IssuedJoinAllocation {
             .ok_or_else(|| SessionError::new("Issued client ticket missing"))?;
         // One build for the whole login: the one the User-Agent gamejoin
         // just got names (its version in UserAgentStr, its keys and words),
-        // read without touching the network on the way into the game.
-        let build = crate::client_version::known_build();
+        // read without touching the network on the way into the game, and
+        // pinned for the rest of this process (`login_build`).
+        let build = crate::client_version::login_build();
         let encode = || -> Result<Vec<Vec<u8>>, crate::login::LoginCodecError> {
             Ok(vec![
                 crate::login::issued_early_auth(ticket)?,
