@@ -1,6 +1,6 @@
 # Env logger corpus (C3)
 
-82 Luau scripts for the env logger (`../DESIGN.md` §12.4 C3, §16 coverage), with
+87 Luau scripts for the env logger (`../DESIGN.md` §12.4 C3, §16 coverage), with
 expectations, and a runner that sends each one through a fresh offline sandbox worker
 with env logging and checks the result.
 
@@ -15,6 +15,9 @@ with env logging and checks the result.
   callbacks, game-code disabling (negative in the sandbox), metatables/env, errors, kick,
   GetObjects, the 100k cut, teleports, plain game API, Drawing, extra file and hook calls,
   Rove client API).
+- `scripts/s51`-`s55-id-*.luau`: 5 identity and order checks (owner's list, 30 Dec): TweenInfo values,
+  one variable per object whatever its path, one id per function across GC address reuse, calls past
+  a line's budget kept in place, names the `.lua` uses always defined (`local conn; conn = ...`).
 - `scripts/h*.luau`: 28 hostile cases (cyclic tables, erroring and yielding metamethod traps,
   64 MiB strings, deep recursion, getfenv/setfenv tricks, logger detection through debug.info,
   timing, getgenv/getreg/getgc and newcclosure/hook checks, thread address reuse, FASTCALL

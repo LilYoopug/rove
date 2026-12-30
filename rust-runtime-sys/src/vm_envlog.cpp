@@ -54,6 +54,7 @@ enum RoveEnvResult : uint32_t
     RES_ERRORED = 1,
     RES_LOST = 2,
     RES_NEVER = 3,
+    RES_DROP = 4, // the record never happened (a fast call's fallback ran)
 };
 
 #define REC_F_NAMECALL 1
@@ -96,6 +97,7 @@ struct RovePending
     const Closure* cl;
     uint8_t kind; // the request's RoveEnvRecOp
     uint64_t t0;
+    const Instruction* at; // the instruction that made it
 };
 
 struct RoveNamecall
@@ -115,6 +117,10 @@ struct RoveThread
     RoveNamecall nc;
     bool has_nc;
     bool ended = false;
+    // The CALL waiting on the top pending was dispatched again before it
+    // ran (its VM_INTERRUPT yielded: the scheduler's time slice): the
+    // re-dispatch is the same call, not a second one.
+    bool redo = false;
 };
 
 struct RoveSeen
@@ -149,6 +155,11 @@ struct RoveEnvlog
     uint64_t overflow;
     uint64_t unpinned;
     std::chrono::steady_clock::time_point t0;
+    // Objects Rust gave a per-run identity (a vid, a method name) by
+    // address, and those of them the GC freed since Rust last asked: their
+    // addresses can be handed out again, so Rust forgets them.
+    std::unordered_set<const void*> ided;
+    std::vector<const void*> freed;
 };
 
 extern "C" bool rove_envlog_ops[256] = {};
@@ -284,9 +295,10 @@ static void set_pending_bit(lua_State* L, RoveThread* t)
     }
 }
 
-static void push_pending(RoveEnvlog* E, lua_State* L, RoveThread* t, uint8_t kind, const Instruction* expect, StkId ra, int nres, uint32_t token, size_t rec)
+static void push_pending(RoveEnvlog* E, lua_State* L, RoveThread* t, uint8_t kind, const Instruction* expect, StkId ra, int nres, uint32_t token, size_t rec, const Instruction* at)
 {
     RovePending p;
+    p.at = at;
     p.ci = int(L->ci - L->base_ci);
     p.expect = expect;
     p.ra = savestack(L, ra);
@@ -375,6 +387,32 @@ static void settle(RoveEnvlog* E, lua_State* L, RoveThread* t, const Instruction
         RovePending p = t->pending.back();
         if (ci > p.ci)
             break; // a callback of the call runs deeper
+        if (ci == p.ci && cl == p.cl && pc == p.at && LUAU_INSN_OP(*pc) == LOP_CALL)
+        {
+            // CALL's interrupt yielded before the call ran (lvmexecute
+            // VM_INTERRUPT: savedpc--, exit) and the resume dispatches it
+            // again: still the same pending call.
+            t->redo = true;
+            break;
+        }
+        if (ci == p.ci && cl == p.cl && pc > p.at && pc < p.expect)
+        {
+            LuauOpcode made = LuauOpcode(LUAU_INSN_OP(*p.at));
+            if (made == LOP_FASTPCALL || made == LOP_FASTCALL || made == LOP_FASTCALL1 || made == LOP_FASTCALL2 || made == LOP_FASTCALL2K ||
+                made == LOP_FASTCALL3)
+            {
+                // The fast path was not taken (or FASTPCALL's interrupt
+                // yielded, which resumes at the fallback): the fallback
+                // (GETIMPORT, CALL) runs and is recorded as itself; this
+                // record never happened.
+                t->pending.pop_back();
+                if (p.rec != UINT32_MAX && p.rec < E->recs.size())
+                    E->recs[p.rec].op = REC_DROPPED;
+                else
+                    close_pending(E, L, t, p, RES_DROP, pc);
+                break;
+            }
+        }
         t->pending.pop_back();
         if (ci == p.ci && cl == p.cl)
             close_pending(E, L, t, p, pc == p.expect ? RES_OK : RES_LOST, pc);
@@ -403,7 +441,7 @@ static void rec_getglobal(RoveEnvlog* E, lua_State* L, RoveThread* t, const Inst
     add_val(E, L, r, kv);
     r->token = ++E->next_token;
     size_t at = E->recs.size() - 1;
-    push_pending(E, L, t, REC_GETGLOBAL, pc + 2, base + LUAU_INSN_A(insn), 1, r->token, at);
+    push_pending(E, L, t, REC_GETGLOBAL, pc + 2, base + LUAU_INSN_A(insn), 1, r->token, at, pc);
 }
 
 static void rec_setglobal(RoveEnvlog* E, lua_State* L, RoveThread* t, const Instruction* pc, Proto* p, StkId base)
@@ -433,7 +471,7 @@ static void rec_getimport(RoveEnvlog* E, lua_State* L, RoveThread* t, const Inst
             add_val(E, L, r, kv);
     r->token = ++E->next_token;
     size_t at = E->recs.size() - 1;
-    push_pending(E, L, t, REC_GETIMPORT, pc + 2, base + LUAU_INSN_A(insn), 1, r->token, at);
+    push_pending(E, L, t, REC_GETIMPORT, pc + 2, base + LUAU_INSN_A(insn), 1, r->token, at, pc);
 }
 
 static void rec_getkey(RoveEnvlog* E, lua_State* L, RoveThread* t, const Instruction* pc, StkId target, const TValue* key, StkId ra, int width)
@@ -451,7 +489,7 @@ static void rec_getkey(RoveEnvlog* E, lua_State* L, RoveThread* t, const Instruc
     add_val(E, L, r, key);
     r->token = ++E->next_token;
     size_t at = E->recs.size() - 1;
-    push_pending(E, L, t, REC_GETKEY, pc + width, ra, 1, r->token, at);
+    push_pending(E, L, t, REC_GETKEY, pc + width, ra, 1, r->token, at, pc);
 }
 
 static void rec_setkey(RoveEnvlog* E, lua_State* L, RoveThread* t, const Instruction* pc, StkId target, const TValue* key, StkId value)
@@ -546,7 +584,7 @@ static void rec_call(RoveEnvlog* E, lua_State* L, RoveThread* t, const Instructi
         add_val(E, L, r, a);
     r->token = ++E->next_token;
     size_t at = E->recs.size() - 1;
-    push_pending(E, L, t, REC_CALL, pc + 1, ra, nresults, r->token, at);
+    push_pending(E, L, t, REC_CALL, pc + 1, ra, nresults, r->token, at, pc);
 }
 
 // FASTPCALL (pcall/xpcall in a safe env): the VM skips the GETIMPORT and the
@@ -614,7 +652,7 @@ static void rec_fastpcall(RoveEnvlog* E, lua_State* L, RoveThread* t, const Inst
         add_val(E, L, r, a);
     r->token = ++E->next_token;
     size_t at = E->recs.size() - 1;
-    push_pending(E, L, t, REC_CALL, call + 1, ra, nresults, r->token, at);
+    push_pending(E, L, t, REC_CALL, call + 1, ra, nresults, r->token, at, pc);
 }
 
 static bool interesting_builtin(int bfid)
@@ -688,7 +726,7 @@ static void rec_fastcall(RoveEnvlog* E, lua_State* L, RoveThread* t, const Instr
     size_t at = E->recs.size() - 1;
     // Success jumps over the CALL; a fallback dispatches it (this record is
     // then closed `lost` and the CALL is logged instead).
-    push_pending(E, L, t, REC_FASTCALL, call + 1, ra, nresults, r->token, at);
+    push_pending(E, L, t, REC_FASTCALL, call + 1, ra, nresults, r->token, at, pc);
 }
 
 static void rec_iterate(RoveEnvlog* E, lua_State* L, RoveThread* t, const Instruction* pc, StkId base)
@@ -764,6 +802,11 @@ extern "C" void rove_envlog_op(lua_State* L, const Instruction* pc)
         rec_namecall(E, L, t, pc, p, base, true);
         break;
     case LOP_CALL:
+        if (t->redo)
+        {
+            t->redo = false;
+            break;
+        }
         rec_call(E, L, t, pc, base);
         break;
     case LOP_FASTPCALL:
@@ -1108,6 +1151,40 @@ extern "C" void rove_envlog_freethread(global_State* g, lua_State* L1)
     if (!E)
         return;
     E->threads.erase(L1);
+    if (!E->ided.empty() && E->ided.erase(L1))
+        E->freed.push_back(L1);
+}
+
+// The GC frees a function, table or userdata (lgc.cpp freeobj). No Lua
+// allocation, no call into Lua.
+extern "C" void rove_envlog_freeobj(global_State* g, GCObject* o)
+{
+    RoveEnvlog* E = g->rovepins;
+    if (!E || E->ided.empty())
+        return;
+    if (E->ided.erase(o))
+        E->freed.push_back(o);
+}
+
+// Rust keeps something keyed by this object's address: tell it when the
+// address is freed (rove_envlog_take_freed).
+extern "C" void rove_envlog_track(lua_State* L, const void* p)
+{
+    RoveEnvlog* E = L->global->rovepins;
+    if (E && p && E->ided.size() < 4000000)
+        E->ided.insert(p);
+}
+
+// Hands the freed tracked addresses to `fn` and forgets them.
+extern "C" void rove_envlog_take_freed(lua_State* L, void (*fn)(const void*, void*), void* user)
+{
+    RoveEnvlog* E = L->global->rovepins;
+    if (!E || E->freed.empty())
+        return;
+    std::vector<const void*> list;
+    list.swap(E->freed);
+    for (const void* p : list)
+        fn(p, user);
 }
 
 // ---------------------------------------------------------------------------

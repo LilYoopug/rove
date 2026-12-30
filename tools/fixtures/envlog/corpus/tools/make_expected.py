@@ -208,6 +208,33 @@ e("s28-hooks-extended", "surface", "hooks", "hookfunction on RemoteEvent.FireSer
 e("s29-rove-client-and-misc", "surface", "misc", "client.* API, checkcaller, getcallingscript, version, identifyexecutor, decompile, task.desynchronize/synchronize, getscripthash: informational.",
   flags_absent=["cookie", "http", "webhook", "tamper"], callees=["checkcaller", "identifyexecutor"])
 
+# Identity and order (owner's list, 30 Dec; envfix2-identity).
+e("s51-id-tweeninfo", "surface", "render",
+  "TweenInfo values come from the TweenInfo (the log used to say 1, Linear, In, 0, false, 0 for every one).",
+  flags=[], flags_exact=True, callees=[":Create"],
+  lua_contains=["local tween = TweenService:Create(part, TweenInfo.new(2.5, Enum.EasingStyle.Quad, Enum.EasingDirection.Out, 3, true, 0.25)", "tween:Play()",
+                "TweenInfo.new(0.75, Enum.EasingStyle.Bounce, Enum.EasingDirection.InOut, 0, false, 0)"],
+  lua_not_contains=["Enum.EasingStyle.Linear"])
+e("s52-id-objects", "surface", "render",
+  "Every object its own variable: two unnamed BindableEvents, a clone next to its original (same path), three TextButtons in one ScreenGui (same path). No binding by name or path.",
+  flags_absent=["remote", "http"], callees=[":Fire", ":Clone", ":SetAttribute"],
+  lua_contains=["local bindableEvent_2 = Instance.new(\"BindableEvent\")", "bindableEvent:Fire(\"first\")", "bindableEvent_2:Fire(\"second\")",
+                "local clone = folder:Clone()", "clone:SetAttribute(\"Copy\", true)", "folder:SetAttribute(\"Copy\", false)",
+                "textButton_3.Text = \"Button 3\"", "textButton_2.Visible = false", "textButton_3.Visible = false"])
+e("s53-id-function-reuse", "surface", "render",
+  "30 handlers, each dropped and collected before the next is made (often at the same address): every Connect keeps its own function id (one per function, never reused), so no handler's body shows inside another's. The coroutine.wrap is named for what made it.",
+  flags_absent=["remote"], event_kinds=["connect"], callees=[":Connect", ":Disconnect"],
+  lua_contains=["local wrapped = coroutine.wrap(function()", 'print("handler", 30)'], lua_not_contains=["Connect_", "-- run 2", "more time"])
+e("s54-id-order-past-budget", "surface", "render",
+  "400 SetAttribute calls from one line with a print every 100: the calls past the 256-event budget land in place (before each later print), never at the bottom.",
+  event_kinds=["repeat"], callees=[":SetAttribute", "print"],
+  lua_contains=['print("checkpoint", 300)', 'print("checkpoint", 400)', 'print("done") -- L8\n\n-- ===== summary'])
+e("s55-id-defined-names", "surface", "render",
+  "Names the .lua uses are defined: a raw __namecall taken from getrawmetatable(game) and called (written as the metatable's field, never an unset R.fn), and a connection its own handler disconnects (declared first: `local conn; conn = ...`). The hook's call of its original is item 7 (hook bodies).",
+  flags=["hook", "metatable"], callees=["hookfunction", "setnamecallmethod"],
+  lua_contains=["local mt = getrawmetatable(game)", "mt.__namecall(game, \"Players\")", "local conn; conn = "],
+  lua_not_contains=["R.fn", "R.gameFunction"])
+
 # ---------------------------------------------------------------- hostile
 e("h01-cyclic-tables", "hostile", "values",
   "Self- and mutually-cyclic tables, a shared table seen twice, a table that is its own __index/__metatable, a 50-deep chain with back links: values must use Ref, stay within node budgets and render as valid Luau.",
@@ -257,7 +284,10 @@ e("h15-nan-inf-negzero", "hostile", "render",
   flags=["remote"], json_contains=['"nan"', '"inf"', '"-inf"', '"-0"'], lua_contains=["0/0||0 / 0", "math.huge"])
 e("h16-many-instances", "hostile", "values",
   "10,000 Instances (100 folders x 99 IntValues) with Name/Value/Parent writes, GetDescendants passed to Fire, Destroy of the root it made: folds keep the head small; created_by_run instances render as Instance.new locals.",
-  flags_absent=["disables_game_code"], max_events=6000, max_seconds=40, lua_max_bytes=2000000, callees=[":GetDescendants"])
+  flags_absent=["disables_game_code"], max_events=6000, max_seconds=40, lua_max_bytes=2000000, callees=[":GetDescendants"],
+  # A CALL the scheduler's time slice interrupted is dispatched again on resume: the same call,
+  # never a second one that "errored; lost" (envfix2-identity, 30 Dec).
+  lua_not_contains=["; lost"])
 e("h17-deep-spawns", "hostile", "tasks",
   "300 nested task.spawn levels, writefile every 50 levels, deepest writes getgenv: R3 (blocks deeper than 100 flattened with a comment) and the upvalue budget.",
   flags=["file_write", "env"], spawns_min=300, threads_min=301, lua_contains=["level_300.txt||level_250.txt"])
